@@ -68,6 +68,11 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
   seconds for a megabyte; when the link was slow, the twelve were still filling and took most of it.
   The test now waits until the server has sent all the stalled downloads may hold, and stops when
   the server sends nothing for ten seconds.
+- macOS: per-app routing finds the app that owns a connection on a link-local IPv6 address
+  (`fe80::…%en0`, as devices on the local network use). It missed every such TCP connection and
+  every UDP socket bound to such an address, because macOS keeps the interface number inside the
+  address, and routed them as an unknown app. The core's list of open TCP connections also gave
+  such an address with that number in it (`fe80:1::1` for `fe80::1`).
 
 ## 0.6.5 - 2026-11-26
 

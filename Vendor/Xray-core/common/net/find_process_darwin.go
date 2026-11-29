@@ -8,6 +8,7 @@ import (
 	"net"
 	"net/netip"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"syscall"
 	"unsafe"
@@ -87,6 +88,7 @@ func darwinSocketPID(table []byte, network string, src netip.Addr, srcPort uint1
 	if network == "udp" {
 		protocol = unix.IPPROTO_UDP
 	}
+	srcScope, dstScope := darwinZoneIndex(src), darwinZoneIndex(dst)
 	var pcb, socket []byte
 	var found int32
 	complete := headerSize == len(table) // an empty kernel table has no footer
@@ -138,12 +140,12 @@ func darwinSocketPID(table []byte, network string, src netip.Addr, srcPort uint1
 			flag = 1 // INP_IPV4
 		}
 		if entry[44]&flag == 0 || binary.BigEndian.Uint16(entry[18:20]) != srcPort ||
-			!darwinAddrMatchesOrUnspecified(entry[64:80], src) {
+			!darwinAddrMatchesOrUnspecified(entry[64:80], src, srcScope) {
 			continue
 		}
 		foreignPort := binary.BigEndian.Uint16(entry[16:18])
 		if dst.IsValid() && !(network == "udp" && foreignPort == 0 && darwinBytesAreZero(entry[48:64])) &&
-			(foreignPort != dstPort || !darwinAddrMatches(entry[48:64], dst)) {
+			(foreignPort != dstPort || !darwinAddrMatches(entry[48:64], dst, dstScope)) {
 			continue
 		}
 		// e_pid is populated only for delegated sockets; ordinary sockets use last_pid.
@@ -165,17 +167,65 @@ func darwinSocketPID(table []byte, network string, src netip.Addr, srcPort uint1
 	return found, nil
 }
 
-func darwinAddrMatches(raw []byte, addr netip.Addr) bool {
+// darwinAddrMatches compares a socket table address with addr (Elarni: scoped addresses). XNU
+// keeps the interface index of a scoped IPv6 address in its bytes 2-3: fe80::1 on lo0 is
+// fe80:1::1 in the table. Such an address matches addr without those bytes, and only on the
+// interface scope names when it names one (0: any interface).
+func darwinAddrMatches(raw []byte, addr netip.Addr, scope uint16) bool {
 	if addr.Is4() {
 		ip := addr.As4()
 		return bytes.Equal(raw[12:16], ip[:])
 	}
 	ip := addr.As16()
-	return bytes.Equal(raw, ip[:])
+	if !darwinScopeEmbedded(raw) {
+		return bytes.Equal(raw, ip[:])
+	}
+	return bytes.Equal(raw[:2], ip[:2]) && ip[2] == 0 && ip[3] == 0 && bytes.Equal(raw[4:16], ip[4:]) &&
+		(scope == 0 || binary.BigEndian.Uint16(raw[2:4]) == scope)
 }
 
-func darwinAddrMatchesOrUnspecified(raw []byte, addr netip.Addr) bool {
-	if darwinAddrMatches(raw, addr) {
+// darwinScopeEmbedded reports whether XNU keeps the interface index in bytes 2-3 of this IPv6
+// address, as IN6_IS_SCOPE_EMBED in bsd/netinet6/in6.h tells: a link-local unicast address
+// (fe80::/10), an interface-local multicast group (ff01::/16, also with flags: ff11::/16 ...),
+// or a link-local group (ff02::/16, ff12::/16 ...) that is not unicast-prefix-based (ff32::/16).
+func darwinScopeEmbedded(raw []byte) bool {
+	switch {
+	case raw[0] == 0xfe:
+		return raw[1]&0xc0 == 0x80
+	case raw[0] != 0xff:
+		return false
+	case raw[1]&0x0f == 0x01:
+		return true
+	default:
+		return raw[1]&0x0f == 0x02 && raw[1]&0xf0 != 0x30
+	}
+}
+
+// darwinZoneIndex returns the interface index addr's zone names, by name or by number as
+// package net reads a zone, or 0 when addr has no zone or it names no interface.
+func darwinZoneIndex(addr netip.Addr) uint16 {
+	zone := addr.Zone()
+	if zone == "" {
+		return 0
+	}
+	ifi, err := net.InterfaceByName(zone)
+	if err != nil {
+		index, numberErr := strconv.Atoi(zone)
+		if numberErr != nil {
+			return 0
+		}
+		if ifi, err = net.InterfaceByIndex(index); err != nil {
+			return 0
+		}
+	}
+	if ifi.Index <= 0 || ifi.Index > 0xffff {
+		return 0
+	}
+	return uint16(ifi.Index)
+}
+
+func darwinAddrMatchesOrUnspecified(raw []byte, addr netip.Addr, scope uint16) bool {
+	if darwinAddrMatches(raw, addr, scope) {
 		return true
 	}
 	if addr.Is4() {
