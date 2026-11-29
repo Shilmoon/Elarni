@@ -1571,7 +1571,7 @@ abstract class AppLocalizations {
   /// No description provided for @perAppProfileTooLarge.
   ///
   /// In en, this message translates to:
-  /// **'The profile exceeds 512 KB.'**
+  /// **'The profile exceeds 2 MB.'**
   String get perAppProfileTooLarge;
 
   /// No description provided for @perAppUnixPathsOnWindows.

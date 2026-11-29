@@ -896,7 +896,7 @@ class AppLocalizationsRu extends AppLocalizations {
       'Неподдерживаемый профиль маршрутизации приложений.';
 
   @override
-  String get perAppProfileTooLarge => 'Профиль больше 512 КБ.';
+  String get perAppProfileTooLarge => 'Профиль больше 2 МБ.';
 
   @override
   String get perAppUnixPathsOnWindows =>

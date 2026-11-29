@@ -245,7 +245,7 @@
   "localProxy": "Локальный прокси",
   "perAppOtherPlatformProfile": "Это профиль {profilePlatform}. Импортируйте профиль {platform} или выберите приложения на этом устройстве.",
   "perAppUnsupportedProfile": "Неподдерживаемый профиль маршрутизации приложений.",
-  "perAppProfileTooLarge": "Профиль больше 512 КБ.",
+  "perAppProfileTooLarge": "Профиль больше 2 МБ.",
   "perAppUnixPathsOnWindows": "Пути исполняемых файлов macOS и Unix нельзя использовать в профиле Windows. Выберите приложения на этом компьютере.",
   "perAppMacBundlesOnLinux": "Пакеты приложений macOS нельзя использовать в профиле Linux. Выберите исполняемые файлы Linux.",
   "perAppWindowsPathsElsewhere": "Пути исполняемых файлов Windows нельзя использовать в профиле {platform}. Выберите приложения на этом устройстве.",

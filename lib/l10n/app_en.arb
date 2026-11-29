@@ -391,7 +391,7 @@
     }
   },
   "perAppUnsupportedProfile": "Unsupported per-app routing profile.",
-  "perAppProfileTooLarge": "The profile exceeds 512 KB.",
+  "perAppProfileTooLarge": "The profile exceeds 2 MB.",
   "perAppUnixPathsOnWindows": "macOS or Unix executable paths cannot be used in a Windows profile. Select the apps on this PC.",
   "perAppMacBundlesOnLinux": "macOS app bundles cannot be used in a Linux profile. Select the Linux executables.",
   "perAppWindowsPathsElsewhere": "Windows executable paths cannot be used in a {platform} profile. Select the apps on this device.",

@@ -888,7 +888,7 @@ class AppLocalizationsEn extends AppLocalizations {
   String get perAppUnsupportedProfile => 'Unsupported per-app routing profile.';
 
   @override
-  String get perAppProfileTooLarge => 'The profile exceeds 512 KB.';
+  String get perAppProfileTooLarge => 'The profile exceeds 2 MB.';
 
   @override
   String get perAppUnixPathsOnWindows =>

@@ -42,6 +42,12 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
 
 ### Fixed
 
+- Desktop per-app routing keeps an app's target when two spellings of its rule become one. On
+  Windows, where rules ignore letter case, a pasted routing profile that listed `Browser.exe` and
+  `browser.exe` kept the first and dropped a Block written for the second, so in "Bypass selected"
+  the app went direct; "Edit executable rules", "Choose app file" and a suggested rule dropped
+  such a target too. A copied routing profile also loads back now: up to 2 MB is read, where 256
+  long rules with their targets passed 512 KB and were refused.
 - For contributors: the path-change burst tests of Hysteria, gRPC and TUIC
   (`TestBurstOfPathChangesRetiresOnceMore`) no longer fail on a runner whose timers run late.
   They sent ten signals over 90% of one check whatever the time taken, and a signal sent after

@@ -73,7 +73,10 @@ void main() {
         }
       }
       expect(
-        () => PerAppProfile.decode('x' * (512 * 1024 + 1), platform: 'macos'),
+        () => PerAppProfile.decode(
+          'x' * (2 * 1024 * 1024 + 1),
+          platform: 'macos',
+        ),
         throwsFormatException,
       );
       // The JSON parser's English would reach the interface as is.
@@ -609,6 +612,263 @@ void main() {
       'existing.exe',
       'tool.exe',
     ]);
+  });
+
+  // Windows rules compare without letter case, so the editor keeps one
+  // spelling of a program. In Bypass mode a program without a target goes
+  // direct: a Block written under the spelling that went became Direct.
+  testWidgets('a Windows profile that spells an app twice keeps its target', (
+    tester,
+  ) async {
+    final profile = PerAppProfile(
+      'windows',
+      'bypass',
+      [
+        'Browser.exe',
+        'browser.exe',
+        'Mail.exe',
+        'MAIL.EXE',
+        'mail.exe',
+        'Notes.exe',
+        'notes.exe',
+        'Game.exe',
+        'Game.exe',
+      ],
+      {
+        'browser.exe': 'block',
+        // The list's order decides, not the map's.
+        'mail.exe': 'block',
+        'MAIL.EXE': 'routing',
+        'Notes.exe': 'routing',
+        'notes.exe': 'block',
+        'Game.exe': 'block',
+      },
+    );
+    final saved = await _showEditor(
+      tester,
+      'windows',
+      const TunnelSettings(),
+      clipboard: profile.encode(),
+    );
+    await _tapAll(tester, [
+      'Add apps',
+      'Paste routing profile',
+      'Load profile',
+      'Done',
+      'Save changes',
+    ]);
+    expect(saved()!.perAppMode, 'bypass');
+    expect(saved()!.perAppProcesses, [
+      'Browser.exe',
+      'Mail.exe',
+      'Notes.exe',
+      'Game.exe',
+    ]);
+    expect(saved()!.perAppTargets, {
+      'Browser.exe': 'block',
+      'Mail.exe': 'routing',
+      'Notes.exe': 'routing',
+      'Game.exe': 'block',
+    });
+  });
+
+  testWidgets('Windows rule edits keep the target of a merged spelling', (
+    tester,
+  ) async {
+    final saved = await _showEditor(
+      tester,
+      'windows',
+      const TunnelSettings(
+        xrayTunEnabled: true,
+        perAppMode: 'bypass',
+        perAppProcesses: ['Browser.exe', 'browser.exe', 'Mail.exe', 'mail.exe'],
+        perAppTargets: {
+          'Browser.exe': 'routing',
+          'browser.exe': 'block',
+          'mail.exe': 'block',
+        },
+      ),
+    );
+    // The first spelling keeps its own target; one without takes the other's.
+    await _tapAll(tester, [
+      'Add apps',
+      'Edit executable rules',
+      'Update draft',
+      'Done',
+      'Save changes',
+    ]);
+    expect(saved()!.perAppProcesses, ['Browser.exe', 'Mail.exe']);
+    expect(saved()!.perAppTargets, {
+      'Browser.exe': 'routing',
+      'Mail.exe': 'block',
+    });
+    // A rule written again in other letter case is the same rule.
+    await _tapAll(tester, ['Add apps', 'Edit executable rules']);
+    await tester.enterText(
+      find.widgetWithText(TextField, 'Executable names or full paths'),
+      'BROWSER.EXE\nmail.exe',
+    );
+    await _tapAll(tester, ['Update draft', 'Done', 'Save changes']);
+    expect(saved()!.perAppProcesses, ['BROWSER.EXE', 'mail.exe']);
+    expect(saved()!.perAppTargets, {
+      'BROWSER.EXE': 'routing',
+      'mail.exe': 'block',
+    });
+  });
+
+  testWidgets('a Windows app file chosen again keeps the listed target', (
+    tester,
+  ) async {
+    final saved = await _showEditor(
+      tester,
+      'windows',
+      const TunnelSettings(
+        xrayTunEnabled: true,
+        perAppMode: 'bypass',
+        perAppProcesses: ['Browser.exe', 'browser.exe'],
+        perAppTargets: {'browser.exe': 'block'},
+      ),
+      picked: ['BROWSER.EXE', 'Helper.exe'],
+    );
+    await _tapAll(tester, [
+      'Add apps',
+      'Choose app file',
+      'Done',
+      'Save changes',
+    ]);
+    expect(saved()!.perAppProcesses, ['Browser.exe', 'Helper.exe']);
+    expect(saved()!.perAppTargets, {'Browser.exe': 'block'});
+  });
+
+  testWidgets('a suggested Windows rule already listed takes the target', (
+    tester,
+  ) async {
+    final saved = await _showEditor(
+      tester,
+      'windows',
+      const TunnelSettings(
+        xrayTunEnabled: true,
+        perAppMode: 'bypass',
+        perAppProcesses: [r'C:\Tools', r'c:\tools\'],
+        perAppTargets: {r'C:\Tools': 'block'},
+      ),
+      checkRules: (rules, {apps = const []}) async => ProcessRuleChecks({
+        r'C:\Tools': const ProcessRuleCheck(r'C:\Tools', 0, [
+          ('folder', r'C:\Tools\'),
+        ]),
+        r'c:\tools\': const ProcessRuleCheck(r'c:\tools\', 2, []),
+      }),
+    );
+    await tester.tap(find.byKey(const Key(r'per-app-use:C:\Tools:folder')));
+    await tester.pumpAndSettle();
+    await _tapAll(tester, ['Save changes']);
+    expect(saved()!.perAppProcesses, [r'c:\tools\']);
+    expect(saved()!.perAppTargets, {r'c:\tools\': 'block'});
+  });
+
+  for (final platform in ['linux', 'macos']) {
+    testWidgets(
+      'letter case makes two rules on ${PerAppProfile.platformLabel(platform)}',
+      (tester) async {
+        final profile = PerAppProfile(
+          platform,
+          'bypass',
+          ['Browser', 'browser', 'Browser'],
+          {'Browser': 'routing', 'browser': 'block'},
+        );
+        final saved = await _showEditor(
+          tester,
+          platform,
+          const TunnelSettings(),
+          clipboard: profile.encode(),
+        );
+        await _tapAll(tester, [
+          'Add apps',
+          'Paste routing profile',
+          'Load profile',
+          'Edit executable rules',
+          'Update draft',
+          'Done',
+          'Save changes',
+        ]);
+        expect(saved()!.perAppProcesses, ['Browser', 'browser']);
+        expect(saved()!.perAppTargets, {
+          'Browser': 'routing',
+          'browser': 'block',
+        });
+      },
+    );
+  }
+
+  // 256 rules of 1024 bytes, each also a target's key, escaped and indented,
+  // are more than 512 KB: such a copied profile could not be pasted back.
+  test('a profile of the longest rules loads back on its platform', () {
+    final linux = [
+      for (var i = 0; i < 256; i++)
+        '/${'${'a' * 240}/' * 4}${'x' * 55}${'$i'.padLeft(3, '0')}',
+    ];
+    // JSON doubles each backslash.
+    final windows = [
+      for (var i = 0; i < 256; i++) 'C:${r'\' * 1018}${'$i'.padLeft(4, '0')}',
+    ];
+    const kinds = ['block', 'routing', 'proxy:socks5://127.0.0.1:1080'];
+    for (final (platform, processes, size) in [
+      ('linux', linux, 1023),
+      ('windows', windows, 1024),
+    ]) {
+      expect(processes.map((rule) => utf8.encode(rule).length).toSet(), {size});
+      final targets = {
+        for (final (i, rule) in processes.indexed)
+          rule: platform == 'linux' ? 'block' : kinds[i % 3],
+      };
+      final text = PerAppProfile(
+        platform,
+        'bypass',
+        processes,
+        targets,
+      ).encode();
+      expect(utf8.encode(text).length, greaterThan(512 * 1024));
+      final imported = PerAppProfile.decode(text, platform: platform);
+      expect(imported.mode, 'bypass');
+      expect(imported.processes, processes);
+      expect(imported.targets, targets);
+    }
+    // The limit, 2 MiB, covers them all; JSON may end in spaces.
+    const limit = 2 * 1024 * 1024;
+    final text = PerAppProfile('linux', 'bypass', linux).encode();
+    final full = text + ' ' * (limit - utf8.encode(text).length);
+    expect(PerAppProfile.decode(full, platform: 'linux').processes, linux);
+    expect(
+      () => PerAppProfile.decode('$full ', platform: 'linux'),
+      throwsA(
+        isA<FormatException>().having(
+          (error) => error.message,
+          'message',
+          'The profile exceeds 2 MB.',
+        ),
+      ),
+    );
+  });
+
+  testWidgets('a profile of the longest rules pastes into the field', (
+    tester,
+  ) async {
+    final rules = [
+      for (var i = 0; i < 256; i++)
+        '/${'${'a' * 240}/' * 4}${'x' * 55}${'$i'.padLeft(3, '0')}',
+    ];
+    final targets = {for (final rule in rules) rule: 'block'};
+    final saved = await _showEditor(tester, 'linux', const TunnelSettings());
+    await _tapAll(tester, ['Add apps', 'Paste routing profile']);
+    // Typed or pasted into the field, the text is cut at its limit.
+    await tester.enterText(
+      find.widgetWithText(TextField, 'Routing profile JSON'),
+      PerAppProfile('linux', 'proxyOnly', rules, targets).encode(),
+    );
+    await _tapAll(tester, ['Load profile', 'Done', 'Save changes']);
+    expect(saved()!.perAppMode, 'proxyOnly');
+    expect(saved()!.perAppProcesses, rules);
+    expect(saved()!.perAppTargets, targets);
   });
 
   testWidgets(
@@ -2260,4 +2520,73 @@ void main() {
     expect(checks.rules['/opt/b']!.follows, isFalse);
     expect(checks.rules['/opt/b']!.versions, isEmpty);
   });
+}
+
+/// Shows the editor of [platform] over [settings], with [clipboard] to paste
+/// and [picked] for "Choose app file"; the result reads what Save saved.
+Future<TunnelSettings? Function()> _showEditor(
+  WidgetTester tester,
+  String platform,
+  TunnelSettings settings, {
+  String? clipboard,
+  List<String> picked = const [],
+  Future<ProcessRuleChecks> Function(List<String> rules, {List<String> apps})?
+  checkRules,
+}) async {
+  await tester.binding.setSurfaceSize(const Size(1000, 1100));
+  addTearDown(() => tester.binding.setSurfaceSize(null));
+  final messenger = tester.binding.defaultBinaryMessenger;
+  messenger.setMockMethodCallHandler(
+    DesktopIntegration.channel,
+    (call) async => switch (call.method) {
+      'routingApplications' => [],
+      'pickRoutingApplications' => [
+        for (final process in picked) {'process': process},
+      ],
+      _ => null,
+    },
+  );
+  messenger.setMockMethodCallHandler(
+    SystemChannels.platform,
+    (call) async => call.method == 'Clipboard.getData' && clipboard != null
+        ? {'text': clipboard}
+        : null,
+  );
+  addTearDown(() {
+    messenger.setMockMethodCallHandler(DesktopIntegration.channel, null);
+    messenger.setMockMethodCallHandler(SystemChannels.platform, null);
+  });
+  TunnelSettings? saved;
+  await tester.pumpWidget(
+    MaterialApp(
+      home: Scaffold(
+        body: SingleChildScrollView(
+          child: PerAppRoutingEditor(
+            settings: settings,
+            windows: platform == 'windows',
+            linux: platform == 'linux',
+            checkRules: checkRules,
+            onSave: (value) async => saved = value,
+          ),
+        ),
+      ),
+    ),
+  );
+  await tester.pumpAndSettle();
+  return () => saved;
+}
+
+/// Taps each button in turn; the tools open when one of theirs is next.
+Future<void> _tapAll(WidgetTester tester, List<String> labels) async {
+  for (final label in labels) {
+    if (find.text(label).evaluate().isEmpty &&
+        find.text('Profile & executable tools').evaluate().isNotEmpty) {
+      await tester.ensureVisible(find.text('Profile & executable tools'));
+      await tester.tap(find.text('Profile & executable tools'));
+      await tester.pumpAndSettle();
+    }
+    await tester.ensureVisible(find.text(label));
+    await tester.tap(find.text(label));
+    await tester.pumpAndSettle();
+  }
 }

@@ -124,8 +124,13 @@ final class PerAppProfile {
     });
   }
 
+  /// The longest profile [decode] reads, in UTF-8 bytes; JSON escaping at most
+  /// doubles a rule, and each rule is listed and keys its target.
+  // 256 × (2 × 1024 escaped + 8 listed + 2 × 1024 escaped + 12 as a key) = 1,053,696 bytes; 2 MiB leaves ~4 KB per target.
+  static const maxBytes = 2 * 1024 * 1024;
+
   static PerAppProfile decode(String text, {required String platform}) {
-    if (text.length > 512 * 1024 || utf8.encode(text).length > 512 * 1024) {
+    if (text.length > maxBytes || utf8.encode(text).length > maxBytes) {
       throw FormatException(l10n.perAppProfileTooLarge);
     }
     final Object? value;
@@ -481,19 +486,51 @@ class _PerAppRoutingEditorState extends State<PerAppRoutingEditor> {
     super.dispose();
   }
 
-  List<String> _rules(String text) {
-    final seen = <String>{};
+  /// The rules of [text], one a line, each once as rules compare here, and
+  /// [targets] keyed by the spelling that stays, as the core takes them. The
+  /// first spelling stays with its own target, else the first, in list
+  /// order, of the spellings merged into it, else one written for another
+  /// spelling of it: on Windows a Block under "browser.exe" stays with
+  /// "Browser.exe" instead of leaving it to the mode.
+  ({List<String> rules, Map<String, String> targets}) _rules(
+    String text,
+    Map<String, String> targets,
+  ) {
     // Explorer's "Copy as path" wraps the path in double quotes, which no
     // process path has.
     String unquoted(String rule) =>
         rule.length > 1 && rule.startsWith('"') && rule.endsWith('"')
         ? rule.substring(1, rule.length - 1).trim()
         : rule;
-    return text
-        .split('\n')
-        .map((s) => unquoted(s.trim()))
-        .where((s) => s.isNotEmpty && seen.add(identity(s)))
-        .toList();
+    // By identity: the spelling that stays and its target.
+    final kept = <String, String>{}, chosen = <String, String>{};
+    for (final line in text.split('\n')) {
+      final rule = unquoted(line.trim());
+      if (rule.isEmpty) continue;
+      final same = identity(rule);
+      kept.putIfAbsent(same, () => rule);
+      if (targets[rule] ?? targets[line] case final target?) {
+        chosen.putIfAbsent(same, () => target);
+      }
+    }
+    final others = <String, String>{};
+    for (final MapEntry(:key, :value) in targets.entries) {
+      final same = identity(key);
+      if (kept.containsKey(same)) {
+        chosen.putIfAbsent(same, () => value);
+      } else {
+        // A rule taken off the list; saving drops its target.
+        others[key] = value;
+      }
+    }
+    return (
+      rules: kept.values.toList(),
+      targets: {
+        ...others,
+        for (final MapEntry(key: same, value: rule) in kept.entries)
+          if (chosen[same] case final target?) rule: target,
+      },
+    );
   }
 
   // Unidentified traffic leads the list; apps follow by name.
@@ -714,23 +751,25 @@ class _PerAppRoutingEditorState extends State<PerAppRoutingEditor> {
     }
     if (index < 0) return;
     // Another rule for the same app, not the one being replaced: the core
-    // answers that a path's rule and its "exact:" rule name one app.
+    // answers that a path's rule and its "exact:" rule name one app. That
+    // rule stays, as it is written, with its own target, else this one's.
     final present = [
       for (var i = 0; i < selections.length; i++)
         if (i != index) selections[i],
-    ].any((value) => identity(value) == identity(rule));
+    ].where((value) => identity(value) == identity(rule)).firstOrNull;
     setState(() {
       final next = List.of(selections);
-      if (present) {
+      final replaced = next[index], kept = present ?? rule;
+      if (present != null) {
         next.removeAt(index);
       } else {
         next[index] = rule;
       }
-      final target = targets[old];
+      final target = targets[replaced];
       targets = {
         for (final MapEntry(:key, :value) in targets.entries)
-          if (key != old) key: value,
-        if (target != null && !targets.containsKey(rule)) rule: target,
+          if (key != replaced || key == kept) key: value,
+        if (target != null && !targets.containsKey(kept)) kept: target,
       };
       selections = next;
     });
@@ -1052,7 +1091,9 @@ class _PerAppRoutingEditorState extends State<PerAppRoutingEditor> {
         final rule = await _connectionRule(connection);
         if (!mounted) return;
         setState(() {
-          selections = _rules([...selections, rule].join('\n'));
+          final listed = _rules([...selections, rule].join('\n'), targets);
+          selections = listed.rules;
+          targets = listed.targets;
           if (!apps.any((app) => identity(app.process) == identity(rule))) {
             apps = [...apps, _RoutingApp(_name(rule), rule)]..sort(_byName);
           }
@@ -1288,9 +1329,12 @@ class _PerAppRoutingEditorState extends State<PerAppRoutingEditor> {
     final values = await _nativeApps('pickRoutingApplications');
     if (!mounted) return;
     setState(() {
-      selections = _rules(
+      final listed = _rules(
         [...selections, ...values.map((app) => app.process)].join('\n'),
+        targets,
       );
+      selections = listed.rules;
+      targets = listed.targets;
       final known = apps.map((app) => identity(app.process)).toSet();
       apps.addAll(values.where((app) => known.add(identity(app.process))));
       apps.sort(_byName);
@@ -1307,14 +1351,15 @@ class _PerAppRoutingEditorState extends State<PerAppRoutingEditor> {
   });
 
   void _updateRules() {
-    final values = _rules(input.text);
-    final error = PerAppProfile(platform, mode, values).validationError;
+    final listed = _rules(input.text, targets);
+    final error = PerAppProfile(platform, mode, listed.rules).validationError;
     if (error != null) {
       setState(() => notice = error);
       return;
     }
     setState(() {
-      selections = values;
+      selections = listed.rules;
+      targets = listed.targets;
       view = _AppView.picker;
       notice = null;
     });
@@ -2187,7 +2232,7 @@ class _PerAppRoutingEditorState extends State<PerAppRoutingEditor> {
             enabled: enabled,
             minLines: 5,
             maxLines: 10,
-            maxLength: rules ? 262400 : 524288,
+            maxLength: rules ? 262400 : PerAppProfile.maxBytes,
             decoration: InputDecoration(
               labelText: rules
                   ? l10n.executableNamesOrPaths
@@ -2217,12 +2262,14 @@ class _PerAppRoutingEditorState extends State<PerAppRoutingEditor> {
                               input.text,
                               platform: platform,
                             );
+                            final listed = _rules(
+                              imported.processes.join('\n'),
+                              imported.targets,
+                            );
                             setState(() {
                               mode = imported.mode;
-                              selections = _rules(
-                                imported.processes.join('\n'),
-                              );
-                              targets = Map.of(imported.targets);
+                              selections = listed.rules;
+                              targets = listed.targets;
                               view = _AppView.picker;
                               notice = l10n.perAppProfileLoaded(platformName);
                             });
