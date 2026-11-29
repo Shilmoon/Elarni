@@ -11,6 +11,7 @@
 <link rel="icon" href="/favicon.ico" sizes="48x48">
 <link rel="icon" type="image/png" sizes="96x96" href="/assets/favicon-96.png">
 <link rel="apple-touch-icon" href="/assets/apple-touch-icon.png">
+<link rel="preload" href="/fonts/onest-latin.woff2" as="font" type="font/woff2" crossorigin>
 <meta property="og:type" content="website">
 <meta property="og:site_name" content="Elarni">
 <meta property="og:title" content="Elarni: open-source VPN and proxy client">
@@ -51,159 +52,177 @@
 }
 </script>
 <style>
-  :root {
-    --bg: #F5F6F1; --surface: #ffffff; --line: #dfe3da; --text: #16211d; --muted: #55635d;
-    --accent: #284D42; --on-accent: #F5F6F1; --link: #1f5e4c; --chip: #e7ebe3;
-  }
-  @media (prefers-color-scheme: dark) {
-    :root {
-      --bg: #0e1513; --surface: #151e1b; --line: #26322e; --text: #e9eee9; --muted: #9eaca5;
-      --accent: #8FA79B; --on-accent: #0e1513; --link: #a9c4b7; --chip: #1c2824;
-    }
-  }
-  * { box-sizing: border-box; }
-  html { -webkit-text-size-adjust: 100%; scroll-behavior: smooth; }
-  body {
-    margin: 0; background: var(--bg); color: var(--text);
-    font: 17px/1.55 -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
-  }
-  a { color: var(--link); text-underline-offset: 3px; }
-  .wrap { max-width: 1080px; margin: 0 auto; padding: 0 24px; }
-  header .wrap { display: flex; align-items: center; justify-content: space-between; height: 72px; }
-  .brand { display: flex; align-items: center; gap: 12px; font-weight: 650; font-size: 20px; color: var(--text); text-decoration: none; }
-  .brand img { width: 36px; height: 36px; border-radius: 9px; display: block; }
-  nav { display: flex; gap: 26px; }
-  nav a { color: var(--muted); text-decoration: none; font-size: 16px; }
-  nav a:hover, footer a:hover { color: var(--text); }
-  .hero { text-align: center; padding-top: 56px; padding-bottom: 8px; }
-  h1 { font-size: clamp(34px, 5.4vw, 56px); line-height: 1.08; letter-spacing: -0.02em; margin: 0 auto 20px; max-width: 16em; font-weight: 700; }
-  .lead { font-size: clamp(18px, 2.1vw, 21px); color: var(--muted); max-width: 37em; margin: 0 auto; }
-  .actions { display: flex; gap: 12px; justify-content: center; flex-wrap: wrap; margin: 32px 0 14px; }
-  .button { display: inline-block; padding: 13px 26px; border-radius: 12px; font-weight: 600; text-decoration: none; border: 1.5px solid var(--accent); }
-  .button.primary { background: var(--accent); color: var(--on-accent); }
-  .button.plain { color: var(--text); border-color: var(--line); background: var(--surface); }
-  .button:hover { filter: brightness(1.08); }
-  .under { color: var(--muted); font-size: 15px; margin: 0; }
-  .shot { margin: 44px auto 0; }
-  .shot img { display: block; width: 100%; height: auto; }
-  section { padding: 72px 0 0; }
-  h2 { font-size: clamp(26px, 3.2vw, 34px); letter-spacing: -0.015em; margin: 0 0 10px; }
-  .intro { color: var(--muted); margin: 0 0 30px; max-width: 42em; }
-  .grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 16px; }
-  .card { background: var(--surface); border: 1px solid var(--line); border-radius: 16px; padding: 22px 22px 20px; }
-  .card h3 { margin: 0 0 8px; font-size: 18px; }
-  .card p { margin: 0; color: var(--muted); font-size: 16px; }
-  code { font: 0.92em ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; background: var(--chip); padding: 1px 6px; border-radius: 6px; }
-  .platforms { list-style: none; margin: 0; padding: 0; background: var(--surface); border: 1px solid var(--line); border-radius: 16px; }
-  .platforms li { display: grid; grid-template-columns: 150px 1fr auto; gap: 16px; align-items: center; padding: 18px 22px; border-top: 1px solid var(--line); }
-  .platforms li:first-child { border-top: 0; }
-  .platforms strong { font-size: 18px; }
-  .platforms span { color: var(--muted); font-size: 16px; }
-  .platforms a { font-weight: 600; white-space: nowrap; }
-  .note { color: var(--muted); font-size: 15px; margin: 16px 0 0; max-width: 52em; }
-  footer { margin-top: 88px; border-top: 1px solid var(--line); }
-  footer .wrap { display: flex; justify-content: space-between; flex-wrap: wrap; gap: 12px 26px; padding-top: 26px; padding-bottom: 40px; color: var(--muted); font-size: 15px; }
-  footer nav { gap: 22px; flex-wrap: wrap; }
-  footer a { color: var(--muted); font-size: 15px; }
-  @media (max-width: 860px) {
-    .grid { grid-template-columns: 1fr 1fr; }
-  }
-  @media (max-width: 600px) {
-    body { font-size: 16px; }
-    header nav a.optional { display: none; }
-    .hero { padding-top: 34px; }
-    .wrap { padding: 0 18px; }
-    .grid { grid-template-columns: 1fr; }
-    .platforms li { grid-template-columns: 1fr; gap: 4px; }
-    section { padding-top: 56px; }
-  }
+@font-face {font-family:'Onest';font-style:normal;font-weight:400 800;font-display:swap;src:url(/fonts/onest-cyrillic.woff2) format('woff2');unicode-range:U+0301, U+0400-045F, U+0490-0491, U+04B0-04B1, U+2116}
+@font-face {font-family:'Onest';font-style:normal;font-weight:400 800;font-display:swap;src:url(/fonts/onest-latin-ext.woff2) format('woff2');unicode-range:U+0100-02BA, U+02BD-02C5, U+02C7-02CC, U+02CE-02D7, U+02DD-02FF, U+0304, U+0308, U+0329, U+1D00-1DBF, U+1E00-1E9F, U+1EF2-1EFF, U+2020, U+20A0-20AB, U+20AD-20C4, U+2113, U+2C60-2C7F, U+A720-A7FF}
+@font-face {font-family:'Onest';font-style:normal;font-weight:400 800;font-display:swap;src:url(/fonts/onest-latin.woff2) format('woff2');unicode-range:U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC, U+0304, U+0308, U+0329, U+2000-206F, U+20AC, U+2122, U+2191, U+2193, U+2212, U+2215, U+FEFF, U+FFFD}
+@font-face {font-family:'JetBrains Mono';font-style:normal;font-weight:400 600;font-display:swap;src:url(/fonts/jetbrains-mono-latin.woff2) format('woff2');unicode-range:U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC, U+0304, U+0308, U+0329, U+2000-206F, U+20AC, U+2122, U+2191, U+2193, U+2212, U+2215, U+FEFF, U+FFFD}
+*{box-sizing:border-box}
+html{-webkit-text-size-adjust:100%}
+body{margin:0;background:var(--bg);color:var(--ink);font:400 18px/1.55 var(--sans);overflow-x:clip}
+a{color:var(--link);text-decoration-thickness:1px;text-underline-offset:3px}
+code,pre{font-family:var(--mono);font-size:.9em}
+.w{max-width:1160px;margin:0 auto;padding:0 32px}
+.top-bar{display:flex;justify-content:space-between;align-items:center;height:76px}
+.brand{display:flex;gap:11px;align-items:center;font-weight:600;font-size:21px;color:inherit;text-decoration:none;letter-spacing:-.01em}
+.brand img{width:32px;height:32px;display:block}
+.top-bar nav{display:flex;gap:28px;font-size:16px}
+.top-bar nav a{color:inherit;text-decoration:none}
+.top-bar nav a:hover{text-decoration:underline}
+h1{margin:0 0 24px}
+h2{font-weight:var(--h-weight);font-size:clamp(26px,2.7vw,32px);line-height:1.15;letter-spacing:-.02em;margin:0 0 22px}
+.lede{font-size:20px;line-height:1.5;margin:0 0 30px;max-width:31em}
+.actions{display:flex;gap:22px;align-items:center;flex-wrap:wrap}
+.btn{display:inline-block;background:var(--btn);color:var(--btn-ink);font-weight:600;padding:13px 22px;border-radius:7px;text-decoration:none}
+.btn:hover{filter:brightness(1.1)}
+section{padding-top:104px}
+table{border-collapse:collapse;width:100%}
+.files th,.files td{text-align:left;padding:15px 18px 15px 0;border-top:1px solid var(--rule);vertical-align:baseline;font-weight:400}
+.files th{font-weight:600;width:150px}
+.files td:nth-child(2){color:var(--muted);width:31%}
+.files td:last-child{text-align:right;padding-right:0;white-space:nowrap}
+.files tr:last-child>*{border-bottom:1px solid var(--rule)}
+.small{font-size:16px;color:var(--muted);max-width:46em;margin:18px 0 0}
+.does{display:grid;grid-template-columns:1fr 1fr;gap:38px 72px}
+.does h3{font-size:19px;font-weight:600;margin:0 0 6px;letter-spacing:-.005em}
+.does p{margin:0;color:var(--muted);font-size:17px}
+.scroll{overflow-x:auto}
+.matrix{min-width:720px}
+.matrix th,.matrix td{padding:13px 16px 13px 0;border-top:1px solid var(--rule);text-align:left;font-size:16px;vertical-align:baseline;font-weight:400}
+.matrix thead th{border-top:0;font-weight:600}
+.matrix tbody th{font-weight:600;width:180px}
+.matrix tbody tr:last-child>*{border-bottom:1px solid var(--rule)}
+.matrix .no{color:var(--muted)}
+.verify p{max-width:40em;margin:0 0 16px}
+pre{background:var(--field);border:1px solid var(--rule);border-radius:8px;padding:16px 18px;overflow-x:auto;line-height:1.65;margin:0 0 16px;max-width:46em}
+footer{margin-top:112px;border-top:1px solid var(--rule)}
+footer .w{display:flex;justify-content:space-between;gap:14px 28px;flex-wrap:wrap;padding-top:26px;padding-bottom:44px;font-size:15px;color:var(--muted)}
+footer nav{display:flex;gap:22px;flex-wrap:wrap}
+footer a{color:var(--muted)}
+@media (max-width:860px){
+  body{font-size:17px}
+  .w{padding:0 20px}
+  section{padding-top:72px}
+  .does{grid-template-columns:1fr;gap:28px}
+  .files,.files tbody,.files tr,.files th,.files td{display:block;width:auto!important}
+  .files th{padding:16px 0 0;border-top:1px solid var(--rule)}
+  .files td{border:0!important;padding:2px 0;text-align:left!important}
+  .files td:last-child{padding-bottom:16px}
+  .files tr:last-child{border-bottom:1px solid var(--rule)}
+  .top-bar nav{gap:20px}
+}
+
+:root{--sans:"Onest",system-ui,sans-serif;--mono:"JetBrains Mono",ui-monospace,monospace;--h-weight:700;--bg:#F5F6F1;--ink:#14201b;--muted:#4f5d57;--rule:#d3d9cf;--link:#1d5a48;--btn:#284D42;--btn-ink:#F5F6F1;--field:#ffffff;}
+@media (prefers-color-scheme:dark){:root{--bg:#0f1614;--ink:#e7ece8;--muted:#9baba4;--rule:#27322e;--link:#a9c6b8;--btn:#8FA79B;--btn-ink:#0f1614;--field:#161f1c;}}
+.top{background:#284D42;color:#F5F6F1}
+.hero{display:grid;grid-template-columns:minmax(0,6fr) minmax(0,6fr);gap:56px;align-items:start;padding-top:64px}
+h1{font-weight:700;font-size:clamp(40px,5.4vw,70px);line-height:1.0;letter-spacing:-.035em;margin-bottom:28px}
+.top .lede{color:#cfdcd5}
+.top .btn{background:#F5F6F1;color:#1c3a31}
+.top .ghost{color:#F5F6F1}
+.shots{position:relative;margin-right:-230px;margin-bottom:-96px;align-self:end}
+.shots .desk{display:block;width:100%;height:auto;border-radius:10px;box-shadow:0 30px 70px rgba(5,18,14,.45)}
+.shots .phone{position:absolute;left:-12px;bottom:-46px;width:25%;height:auto;border-radius:20px;box-shadow:0 0 0 1px rgba(0,0,0,.6),0 22px 46px rgba(5,18,14,.5)}
+.top .hero{padding-bottom:0;align-items:stretch}
+.top .hero>div:first-child{padding-bottom:104px}
+.feature{padding-top:250px}
+.feature .w{display:grid;grid-template-columns:minmax(0,5fr) minmax(0,7fr);gap:72px;align-items:start}
+.feature h2{font-size:clamp(30px,3.6vw,46px);line-height:1.05;letter-spacing:-.03em;margin-bottom:20px}
+.feature p{margin:0;color:var(--muted);max-width:26em}
+.feature dl{margin:0;display:grid;grid-template-columns:170px 1fr}
+.feature dt,.feature dd{margin:0;padding:17px 0;border-top:1px solid var(--rule)}
+.feature dt{font-weight:600}
+.feature dd{color:var(--muted)}
+.feature dl>:nth-last-child(-n+2){border-bottom:1px solid var(--rule)}
+@media (max-width:860px){
+  .hero{grid-template-columns:1fr;gap:44px;padding-top:28px}
+  .top .hero>div:first-child{padding-bottom:0}
+  .shots{margin-right:-90px;margin-bottom:-60px}
+  .shots .phone{left:-6px;bottom:-34px;width:28%}
+  .feature{padding-top:170px}
+  .feature .w{grid-template-columns:1fr;gap:28px}
+  .feature dl{grid-template-columns:1fr}
+  .feature dd{border-top:0;padding-top:0}
+  .feature dl>dt:nth-last-child(2){border-bottom:0}
+}
+:focus-visible{outline:2px solid currentColor;outline-offset:3px}
 </style>
 </head>
 <body>
-<header>
-  <div class="wrap">
-    <a class="brand" href="/"><img src="/assets/icon-192.png" alt="" width="36" height="36">Elarni</a>
-    <nav>
-      <a class="optional" href="#features">Features</a>
-      <a href="#download">Download</a>
-      <a href="https://github.com/Shilmoon/Elarni">GitHub</a>
-    </nav>
+<div class="top">
+<header><div class="w top-bar">
+  <a class="brand" href="/"><img src="/assets/mark-white.png" alt="" style="border-radius:0">Elarni</a>
+  <nav><a href="#download">Download</a><a href="https://github.com/Shilmoon/Elarni">Source</a></nav>
+</div></header>
+<div class="w hero">
+  <div>
+    <h1>A VPN client for the server you already have.</h1>
+    <p class="lede">Elarni runs on Windows, macOS, Linux, Android and iPhone and speaks nine protocols, VLESS, Hysteria2 and WireGuard among them. Add a share link or your provider's subscription, then connect the whole device or only the apps you choose.</p>
+    <div class="actions"><a class="btn" href="#download">Download</a><a class="ghost" href="https://github.com/Shilmoon/Elarni">Source on GitHub</a></div>
   </div>
-</header>
-
+  <div class="shots">
+    <img class="desk" fetchpriority="high" src="/assets/desktop.webp" width="2240" height="1480" alt="Elarni on a desktop, connected to a server, with the server list grouped by country">
+    <img class="phone" src="/assets/phone.webp" width="1080" height="2400" alt="Elarni on Android, connected to the same server">
+  </div>
+</div>
+</div>
 <main>
-  <div class="wrap hero">
-    <h1>Elarni, an open-source VPN and proxy client</h1>
-    <p class="lead">One app for Windows, macOS, Linux, Android and iPhone. Add a server link or a subscription, connect, and choose which apps and sites go through the tunnel.</p>
-    <div class="actions">
-      <a class="button primary" href="#download">Download</a>
-      <a class="button plain" href="https://github.com/Shilmoon/Elarni">Source on GitHub</a>
-    </div>
-    <p class="under">Free, GPL-3.0-or-later. Elarni is a client: you bring your own server or a provider's subscription.</p>
-    <div class="shot">
-      <img src="/assets/elarni-desktop-android.webp" width="2560" height="1408" alt="Elarni connected to a server, on macOS and on Android, each with its server list grouped by country">
-    </div>
+<section class="feature"><div class="w">
+  <div>
+    <h2>Decide app by app what goes through the tunnel.</h2>
+    <p>Per-app routing works on Windows, macOS, Linux and Android, in system VPN mode.</p>
   </div>
+  <dl>
+    <dt>Bypass</dt><dd>The apps you list connect directly. Everything else follows your routing.</dd>
+    <dt>Only listed</dt><dd>The apps you list follow your routing. Everything else connects directly.</dd>
+    <dt>A target per app</dt><dd>Direct, blocked, a server from any subscription, or a local SOCKS5 or HTTP proxy.</dd>
+  </dl>
+</div></section>
+<section><div class="w">
+  <h2>And the rest</h2>
+  <div class="does"><div><h3>Nine protocols</h3><p>VLESS, VMess, Trojan, Shadowsocks, SOCKS, Hysteria2, TUIC, ShadowQUIC and WireGuard.</p></div><div><h3>Links and subscriptions</h3><p>A server comes in as a share link, a subscription, a QR code or a config file. A subscription shows the time and data it has left.</p></div><div><h3>System VPN or local proxy</h3><p>Send the whole device through the tunnel, or run only a SOCKS and HTTP listener for the programs you point at it.</p></div><div><h3>Routing profiles</h3><p>A profile carries routing rules and DNS settings. Elarni also reads the routing that providers publish for Happ.</p></div><div><h3>Encrypted storage</h3><p>Profiles are encrypted on disk. A backup is encrypted with a password and restores on another device.</p></div><div><h3>Command line</h3><p><code>elarni-cli</code> controls the running app, or runs it without a window. On a Linux server it starts at boot as a service.</p></div><div><h3>Signed updates</h3><p>Each release has a signed <code>SHA256SUMS</code>. An installed copy accepts an update only when that signature and the file's checksum check out.</p></div><div><h3>Open source</h3><p>GPL-3.0-or-later, on a fork of Xray-core. Every release ships its source archives and build provenance.</p></div></div>
+</div></section>
 
-  <section id="features">
-    <div class="wrap">
-      <h2>Features</h2>
-      <p class="intro">Built on a fork of Xray-core, with a native app on each platform.</p>
-      <div class="grid">
-        <div class="card">
-          <h3>Nine protocols</h3>
-          <p>VLESS, VMess, Trojan, Shadowsocks, SOCKS, Hysteria2, TUIC, ShadowQUIC and WireGuard.</p>
-        </div>
-        <div class="card">
-          <h3>Import anything</h3>
-          <p>Share links, subscriptions, QR codes and config files. A subscription shows its remaining time and data.</p>
-        </div>
-        <div class="card">
-          <h3>Whole device or one app</h3>
-          <p>A system VPN (TUN) or a local SOCKS/HTTP proxy, with per-app routing.</p>
-        </div>
-        <div class="card">
-          <h3>Routing profiles</h3>
-          <p>Rules and DNS per profile, and Happ-compatible provider routing.</p>
-        </div>
-        <div class="card">
-          <h3>Encrypted storage</h3>
-          <p>Profiles are stored encrypted, and backups are portable encrypted files.</p>
-        </div>
-        <div class="card">
-          <h3>Runs without a window</h3>
-          <p><code>elarni-cli</code> for headless control, and a boot service for Linux servers.</p>
-        </div>
-      </div>
-    </div>
-  </section>
+<section id="download"><div class="w">
+  <h2>Download</h2>
+  <table class="files"><tbody>
+    <tr><th scope="row">Windows</th><td>x64</td><td>MSI installer or portable ZIP</td><td><a href="https://github.com/Shilmoon/Elarni/releases/latest">Latest release</a></td></tr>
+    <tr><th scope="row">Linux</th><td>Ubuntu 22.04 or newer, x86-64</td><td><code>.deb</code>, AppImage or portable archive</td><td><a href="https://github.com/Shilmoon/Elarni/releases/latest">Latest release</a></td></tr>
+    <tr><th scope="row">Android</th><td>Android 11 or newer, ARM64</td><td>APK</td><td><a href="https://github.com/Shilmoon/Elarni/releases/latest">Latest release</a></td></tr>
+    <tr><th scope="row">macOS</th><td>Apple Silicon, macOS 13 or newer</td><td>No published build yet</td><td><a href="https://github.com/Shilmoon/Elarni/blob/main/docs/RELEASING.md#macos">Build from source</a></td></tr>
+    <tr><th scope="row">iPhone</th><td>iOS 18 or newer</td><td>No published build yet</td><td><a href="https://github.com/Shilmoon/Elarni/blob/main/ios/README.md">Build with Xcode</a></td></tr>
+  </tbody></table>
+  <p class="small">The Windows build is not code-signed, so SmartScreen asks before the first run. Installs from the MSI, the <code>.deb</code>, the AppImage and the APK check for a new release once a day and update themselves; you can turn that off in Settings.</p>
+</div></section>
 
-  <section id="download">
-    <div class="wrap">
-      <h2>Download</h2>
-      <p class="intro">Builds are on the GitHub Releases page. Installs from the MSI, the <code>.deb</code>, the AppImage and the APK update themselves with signed releases.</p>
-      <ul class="platforms">
-        <li><strong>Windows</strong><span>x64. MSI installer or portable ZIP.</span><a href="https://github.com/Shilmoon/Elarni/releases/latest">Get the latest release</a></li>
-        <li><strong>Linux</strong><span>Ubuntu 22.04 or newer, x86-64. <code>.deb</code>, AppImage or portable archive.</span><a href="https://github.com/Shilmoon/Elarni/releases/latest">Get the latest release</a></li>
-        <li><strong>Android</strong><span>Android 11 or newer, ARM64. APK.</span><a href="https://github.com/Shilmoon/Elarni/releases/latest">Get the latest release</a></li>
-        <li><strong>macOS</strong><span>Apple Silicon, macOS 13 or newer. Built from source for now.</span><a href="https://github.com/Shilmoon/Elarni/blob/main/docs/RELEASING.md#macos">Build guide</a></li>
-        <li><strong>iPhone</strong><span>iOS 18 or newer. Built from source with Xcode for now.</span><a href="https://github.com/Shilmoon/Elarni/blob/main/ios/README.md">Build guide</a></li>
-      </ul>
-      <p class="note">Each release carries a <code>SHA256SUMS</code> file with a signature and build provenance, so you can check a download before you run it.</p>
-    </div>
-  </section>
+
+<section><div class="w">
+  <h2>What works where</h2>
+  <div class="scroll"><table class="matrix">
+    <thead><tr><th></th><th scope="col">Windows</th><th scope="col">macOS</th><th scope="col">Linux</th><th scope="col">Android</th><th scope="col">iPhone</th></tr></thead>
+    <tbody>
+      <tr><th scope="row">System VPN</th><td>Yes</td><td>Yes</td><td>Yes</td><td>Yes</td><td>Yes</td></tr>
+      <tr><th scope="row">Per-app routing</th><td>Yes</td><td>Yes</td><td>Yes</td><td>Yes</td><td class="no">No</td></tr>
+      <tr><th scope="row"><code>elarni-cli</code></th><td>Yes</td><td>Yes</td><td>Yes</td><td class="no">No</td><td class="no">No</td></tr>
+      <tr><th scope="row">Updates itself</th><td>MSI</td><td class="no">No</td><td><code>.deb</code>, AppImage</td><td>APK</td><td class="no">No</td></tr>
+      <tr><th scope="row">Published build</th><td>Yes</td><td class="no">Source only</td><td>Yes</td><td>Yes</td><td class="no">Source only</td></tr>
+    </tbody>
+  </table></div>
+</div></section>
+
+
+<section class="verify"><div class="w">
+  <h2>Check a download</h2>
+  <p>Put <code>SHA256SUMS</code> next to the file you downloaded, then:</p>
+  <pre><code>sha256sum -c --ignore-missing SHA256SUMS
+gh attestation verify &lt;file&gt; --repo Shilmoon/elarni</code></pre>
+  <p class="small">The <a href="https://github.com/Shilmoon/Elarni/blob/main/docs/RELEASING.md">release guide</a> has the Sigstore check for <code>SHA256SUMS</code> itself.</p>
+</div></section>
+
 </main>
 
-<footer>
-  <div class="wrap">
-    <span>Elarni is free software under GPL-3.0-or-later.</span>
-    <nav>
-      <a href="https://github.com/Shilmoon/Elarni">Source</a>
-      <a href="https://github.com/Shilmoon/Elarni/releases">Releases</a>
-      <a href="https://github.com/Shilmoon/Elarni/blob/main/CHANGELOG.md">Changelog</a>
-      <a href="https://github.com/Shilmoon/Elarni/blob/main/SECURITY.md">Security</a>
-    </nav>
-  </div>
-</footer>
+<footer><div class="w">
+  <span>Elarni is free software under GPL-3.0-or-later.</span>
+  <nav><a href="https://github.com/Shilmoon/Elarni">Source</a><a href="https://github.com/Shilmoon/Elarni/releases">Releases</a><a href="https://github.com/Shilmoon/Elarni/blob/main/CHANGELOG.md">Changelog</a><a href="https://github.com/Shilmoon/Elarni/blob/main/SECURITY.md">Security</a></nav>
+</div></footer>
 </body>
 </html>

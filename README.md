@@ -1,12 +1,15 @@
 # elarni.app
 
 This branch is the website at <https://elarni.app>, served by GitHub Pages as it is: plain
-HTML and CSS, no build step. The app's source is on the
+HTML and CSS: no build step, no scripts, no requests to other sites. The app's source is on the
 [`main`](https://github.com/Shilmoon/Elarni) branch.
 
 - `index.html`: the one page. Download links point at the latest release, so a release needs
   no change here.
-- `assets/elarni-desktop-android.webp`: the same screenshot as the README on `main`
-  (`docs/images/`). Replace both together.
+- `assets/desktop.webp`, `assets/phone.webp`: the two captures on the page. The README
+  screenshot on `main` (`docs/images/`) is composed from the same two, and
+  `assets/elarni-desktop-android.webp` is a copy of it for search engines. Replace them together.
 - `assets/og.png`: the 1200x630 link preview.
+- `fonts/`: Onest and JetBrains Mono, served from here, each with its license (SIL Open Font
+  License 1.1).
 - `CNAME`: the custom domain. GitHub Pages drops the domain when this file is missing.
