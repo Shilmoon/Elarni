@@ -113,18 +113,16 @@ footer a{color:var(--muted)}
 
 :root{--sans:"Onest",system-ui,sans-serif;--mono:"JetBrains Mono",ui-monospace,monospace;--h-weight:700;--bg:#F5F6F1;--ink:#14201b;--muted:#4f5d57;--rule:#d3d9cf;--link:#1d5a48;--btn:#284D42;--btn-ink:#F5F6F1;--field:#ffffff;}
 @media (prefers-color-scheme:dark){:root{--bg:#0f1614;--ink:#e7ece8;--muted:#9baba4;--rule:#27322e;--link:#a9c6b8;--btn:#8FA79B;--btn-ink:#0f1614;--field:#161f1c;}}
-.top{background:#284D42;color:#F5F6F1}
+.top{background:#284D42;color:#F5F6F1;--h1:clamp(40px,5.4vw,70px)}
 .hero{display:grid;grid-template-columns:minmax(0,6fr) minmax(0,6fr);gap:56px;align-items:start;padding-top:64px}
-h1{font-weight:700;font-size:clamp(40px,5.4vw,70px);line-height:1.0;letter-spacing:-.035em;margin-bottom:28px}
+h1{font-weight:700;font-size:var(--h1);line-height:1.0;letter-spacing:-.035em;margin-bottom:28px}
 .top .lede{color:#cfdcd5}
 .top .btn{background:#F5F6F1;color:#1c3a31}
 .top .ghost{color:#F5F6F1}
-.shots{position:relative;margin-right:-230px;margin-bottom:-96px;align-self:end}
+.shots{position:relative;margin-right:-230px;margin-top:calc(var(--h1)*.115);padding-bottom:46px}
 .shots .desk{display:block;width:100%;height:auto;border-radius:10px;box-shadow:0 30px 70px rgba(5,18,14,.45)}
-.shots .phone{position:absolute;left:-12px;bottom:-46px;width:25%;height:auto;border-radius:20px;box-shadow:0 0 0 1px rgba(0,0,0,.6),0 22px 46px rgba(5,18,14,.5)}
-.top .hero{padding-bottom:0;align-items:stretch}
-.top .hero>div:first-child{padding-bottom:104px}
-.feature{padding-top:250px}
+.shots .phone{position:absolute;left:-12px;bottom:0;width:25%;height:auto;border-radius:20px;box-shadow:0 0 0 1px rgba(0,0,0,.6),0 22px 46px rgba(5,18,14,.5)}
+.top .hero{padding-bottom:72px}
 .feature .w{display:grid;grid-template-columns:minmax(0,5fr) minmax(0,7fr);gap:72px;align-items:start}
 .feature h2{font-size:clamp(30px,3.6vw,46px);line-height:1.05;letter-spacing:-.03em;margin-bottom:20px}
 .feature p{margin:0;color:var(--muted);max-width:26em}
@@ -135,8 +133,8 @@ h1{font-weight:700;font-size:clamp(40px,5.4vw,70px);line-height:1.0;letter-spaci
 .feature dl>:nth-last-child(-n+2){border-bottom:1px solid var(--rule)}
 @media (max-width:860px){
   .hero{grid-template-columns:1fr;gap:44px;padding-top:28px}
-  .top .hero>div:first-child{padding-bottom:0}
-  .shots{margin-right:-90px;margin-bottom:-60px}
+  .top .hero{padding-bottom:0}
+  .shots{margin-right:-90px;margin-top:0;margin-bottom:-60px;padding-bottom:0}
   .shots .phone{left:-6px;bottom:-34px;width:28%}
   .feature{padding-top:170px}
   .feature .w{grid-template-columns:1fr;gap:28px}
