@@ -149,6 +149,23 @@ it takes shows **Started by** with the listed app in **Recent connections**.
   program that did.
 - Android routes by package, so it has no such option.
 
+## When two rules match one program
+
+A program can match more than one listed rule, such as a program inside a listed folder. The
+more specific rule decides:
+
+- A named app (a service, a Flatpak, an AppImage) beats a program's path, a path beats a bare
+  name, and all of them beat a folder. In Bypass, with `C:\Games\` set to Block and
+  `C:\Games\Game\game.exe` listed as well, the game connects directly.
+- A deeper folder beats the folder around it. Of two paths, or of two folders equally deep, the
+  `exact:` one wins over the one that follows updates.
+- A rule that matches the program itself, even a folder, beats a `children:` rule, which
+  matches it through the app that started it. An app listed beside its own `children:` rule
+  keeps its own target; the `children:` rule takes only the programs the app starts.
+
+The order of the list does not matter, nor does the order in which targets were set. An app
+without a target of its own takes the mode's and still beats a broader rule with one.
+
 ## Changing the rules while connected
 
 On Windows and Linux a change of the mode, the app list or an app's target goes to the

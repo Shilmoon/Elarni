@@ -1,4 +1,5 @@
-use std::collections::BTreeSet;
+use std::cmp::Reverse;
+use std::collections::{BTreeMap, BTreeSet};
 use std::net::IpAddr;
 
 use serde_json::{Value, json};
@@ -1310,9 +1311,9 @@ pub(crate) fn apply_per_app_routing(
         PerAppMode::ProxyOnly => (reentry.as_str(), direct_tag.as_str()),
         PerAppMode::Off => unreachable!(),
     };
-    // Apps with the same target share one rule, in the order they were listed.
+    // Each target's outbound tag; the servers and proxies are numbered in the targets' order.
     let mut extra = Vec::new();
-    let mut groups: Vec<(String, Vec<&str>)> = Vec::new();
+    let mut tags: BTreeMap<&str, String> = BTreeMap::new();
     for item in &runtime.per_app_targets {
         let tag = match item.target.as_str() {
             "direct" => direct_tag.clone(),
@@ -1343,31 +1344,61 @@ pub(crate) fn apply_per_app_routing(
                 }
             }
         };
-        match groups.iter_mut().find(|(existing, _)| *existing == tag) {
-            Some((_, processes)) => processes.push(&item.process),
-            None => groups.push((tag, vec![&item.process])),
+        tags.insert(&item.process, tag);
+    }
+    // The router takes the first rule that matches, so the more specific rule comes first,
+    // whatever the order of the list and of the targets. First the rules that match a program by
+    // itself (its name, path or folder), then the "children:" rules, which match it through what
+    // started it (Claude Code listed on its own, started by a listed Claude); within each, by
+    // per_app_rule_order, then in the list's order. A listed rule without a target of its own
+    // takes the mode's.
+    let tag_of = |rule: &str| {
+        tags.get(rule)
+            .cloned()
+            .unwrap_or_else(|| selected.to_owned())
+    };
+    let mut entries: Vec<(&str, String, _)> = Vec::new();
+    for (position, rule) in runtime.per_app_processes.iter().enumerate() {
+        let tag = tag_of(rule);
+        if let Some(program) = rule.strip_prefix("children:") {
+            // "children:X" also matches X itself, unless X is listed on its own.
+            if !runtime.per_app_processes.iter().any(|name| name == program) {
+                entries.push((
+                    program,
+                    tag.clone(),
+                    (false, per_app_rule_order(program), position),
+                ));
+            }
+            entries.push((rule, tag, (true, per_app_rule_order(rule), position)));
+        } else {
+            entries.push((rule, tag, (false, per_app_rule_order(rule), position)));
         }
     }
-    let mut others: Vec<&str> = runtime
-        .per_app_processes
-        .iter()
-        .map(String::as_str)
-        .filter(|name| !targeted.contains(name))
-        .collect();
     // "-1" names the owner of a flow the lookup could not find, on every platform; a listed
     // app's flow must not leave the tunnel for that. Listing "-1" gives it a target instead.
     if runtime.per_app_mode == PerAppMode::ProxyOnly
         && !runtime.per_app_processes.iter().any(|name| name == "-1")
     {
-        others.push("-1");
+        let position = runtime.per_app_processes.len();
+        entries.push((
+            "-1",
+            selected.to_owned(),
+            (false, per_app_rule_order("-1"), position),
+        ));
     }
-    if !others.is_empty() {
-        groups.push((selected.to_owned(), others));
+    entries.sort_by_key(|(_, _, order)| *order);
+    // Neighbours with the same target share one rule.
+    let mut listed: Vec<(String, Vec<&str>)> = Vec::new();
+    for (process, tag, _) in entries {
+        match listed.last_mut() {
+            Some((last, processes)) if *last == tag => processes.push(process),
+            _ => listed.push((tag, vec![process])),
+        }
     }
     let outbounds = config["outbounds"]
         .as_array()
         .ok_or(CompileError::InvalidOutbound)?;
-    if groups.iter().any(|(tag, _)| *tag == block_tag)
+    if listed.iter().any(|(tag, _)| *tag == block_tag)
         && outbounds
             .iter()
             .all(|outbound| outbound["tag"] != block_tag.as_str())
@@ -1375,38 +1406,16 @@ pub(crate) fn apply_per_app_routing(
         return Err(CompileError::InvalidOutbound);
     }
     // Rule tags let the connections view tell a per-app decision from normal routing. Xray
-    // refuses two rules with one tag, so each target's rule is numbered.
+    // refuses two rules with one tag, so each listed rule is numbered.
     let mut gate = vec![
         json!({"type":"field", "inboundTag":[tun_tag], "network":"tcp,udp",
         "port":53, "outboundTag":reentry, "ruleTag":format!("{PER_APP_RULE_PREFIX}dns")}),
     ];
-    // A listed program takes its own target before a rule that matches the program that started
-    // it ("children:"): Claude Code listed on its own, started by a listed Claude.
-    let direct = groups.iter().map(|(tag, processes)| {
-        let own: Vec<&str> = processes
-            .iter()
-            .map(|process| process.strip_prefix("children:").unwrap_or(process))
-            .collect();
-        (tag, own)
-    });
-    let started = groups.iter().filter_map(|(tag, processes)| {
-        let children: Vec<&str> = processes
-            .iter()
-            .copied()
-            .filter(|process| process.starts_with("children:"))
-            .collect();
-        (!children.is_empty()).then_some((tag, children))
-    });
-    gate.extend(
-        direct
-            .chain(started)
-            .enumerate()
-            .map(|(index, (tag, processes))| {
-                json!({"type":"field", "inboundTag":[tun_tag],
+    gate.extend(listed.iter().enumerate().map(|(index, (tag, processes))| {
+        json!({"type":"field", "inboundTag":[tun_tag],
         "network":"tcp,udp", "process":processes, "outboundTag":tag,
         "ruleTag":format!("{PER_APP_RULE_PREFIX}listed-{index}")})
-            }),
-    );
+    }));
     gate.push(
         json!({"type":"field", "inboundTag":[tun_tag], "network":"tcp,udp",
         "outboundTag":remaining, "ruleTag":format!("{PER_APP_RULE_PREFIX}other")}),
@@ -1425,6 +1434,40 @@ pub(crate) fn apply_per_app_routing(
     outbounds
         .push(json!({"tag":reentry, "protocol":"loopback", "settings":{"inboundTag":reentry}}));
     Ok(())
+}
+
+/// How specific a listed per-app rule is, the most specific first, judged without "children:":
+/// 0. a named app: `service:`, `flatpak:`, or an `appimage:` image;
+/// 1. a program's path, an `exact:` one first;
+/// 2. a bare name, which matches in any folder (an Android package, "-1");
+/// 3. a folder, the deeper one first, then an `exact:` one.
+fn per_app_rule_order(rule: &str) -> (u8, Reverse<usize>, bool) {
+    let inner = rule.strip_prefix("children:").unwrap_or(rule);
+    let separator = |c: char| c == '/' || c == '\\';
+    if inner.starts_with("service:")
+        || inner.starts_with("flatpak:")
+        || inner
+            .strip_prefix("appimage:")
+            .is_some_and(|image| !image.ends_with(separator))
+    {
+        return (0, Reverse(0), false);
+    }
+    let (path, exact) = match inner.strip_prefix("exact:") {
+        Some(path) => (path, true),
+        None => (inner, false),
+    };
+    if path.ends_with(separator) {
+        let folder = path.strip_prefix("appimage:").unwrap_or(path);
+        let depth = folder
+            .split(separator)
+            .filter(|part| !part.is_empty())
+            .count();
+        (3, Reverse(depth), !exact)
+    } else if path.contains(separator) {
+        (1, Reverse(0), !exact)
+    } else {
+        (2, Reverse(0), false)
+    }
 }
 
 /// Names FakeDNS must not answer, because the address is what the asker needs:

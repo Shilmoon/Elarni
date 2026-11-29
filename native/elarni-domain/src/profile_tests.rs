@@ -164,7 +164,8 @@ fn per_app_policy_gates_tun_then_preserves_provider_and_app_routing() {
         assert_ne!(entry, "elarni-apps-0");
         assert_eq!(rules[0]["port"], 53);
         // In "Only listed" a flow whose owner the lookup could not find ("-1") stays proxied.
-        let mut listed = runtime.per_app_processes.clone();
+        // A program's path comes before a bare name.
+        let mut listed = vec!["C:/Apps/Browser/browser.exe".to_owned(), "curl".to_owned()];
         if mode == PerAppMode::ProxyOnly {
             listed.push("-1".into());
         }
@@ -355,8 +356,8 @@ fn compile_per_app(runtime: &RuntimeOptions) -> Result<Value, crate::compiler::C
     Ok(config)
 }
 
-// Apps sent to the same server or local proxy share one outbound and one rule; a second
-// handler for the same target would open its own connections to it.
+// Apps sent to the same server or local proxy share one outbound; a second handler for the
+// same target would open its own connections to it. Their rules keep the list's order.
 #[test]
 fn per_app_targets_that_are_the_same_share_one_outbound() {
     let server = json!({"outbounds":[node("proxy", "nl.example.com")]});
@@ -381,10 +382,12 @@ fn per_app_targets_that_are_the_same_share_one_outbound() {
     assert_eq!(
         listed,
         [
-            (&json!(["curl", "browser"]), "elarni-app-0"),
-            (&json!(["telegram", "steam"]), "elarni-app-1"),
+            (&json!(["curl"]), "elarni-app-0"),
             // The same address over another protocol is another target.
             (&json!(["game.exe"]), "elarni-app-2"),
+            (&json!(["telegram"]), "elarni-app-1"),
+            (&json!(["browser"]), "elarni-app-0"),
+            (&json!(["steam"]), "elarni-app-1"),
         ]
     );
     let app_tags: Vec<&str> = config["outbounds"]
@@ -2930,7 +2933,12 @@ fn listed_unknown_owner_takes_its_own_target() {
             })
             .collect();
         assert_eq!(unknown.len(), 1, "{mode:?}");
-        assert_eq!(unknown[0]["process"], json!(["-1"]), "{mode:?}");
+        // In Bypass telegram goes direct too, and the neighbours share the rule.
+        let shared = match mode {
+            PerAppMode::Bypass => json!(["-1", "telegram"]),
+            _ => json!(["-1"]),
+        };
+        assert_eq!(unknown[0]["process"], shared, "{mode:?}");
         assert_eq!(unknown[0]["outboundTag"], "elarni-direct", "{mode:?}");
     }
     // Listed without a target, it follows the mode like any listed app.
@@ -2947,7 +2955,8 @@ fn listed_unknown_owner_takes_its_own_target() {
 }
 
 // "children:<rule>" also takes the programs a listed app starts. A program listed on its own
-// keeps its own target: every app's direct rule comes before any rule that matches parents.
+// keeps its own target: every rule that matches a program by itself comes before any rule that
+// matches parents.
 #[test]
 fn per_app_children_rules_follow_the_direct_ones() {
     let mut runtime = per_app_runtime(json!([
@@ -2975,12 +2984,13 @@ fn per_app_children_rules_follow_the_direct_ones() {
         processes,
         [
             &json!(["/opt/claude/claude"]),
-            &json!(["/home/u/.local/bin/claude-code"]),
-            &json!(["telegram"]),
+            // Both go direct, so they share a rule.
+            &json!(["/home/u/.local/bin/claude-code", "telegram"]),
             &json!(["children:/opt/claude/claude"]),
         ]
     );
-    assert_eq!(listed[0]["outboundTag"], listed[3]["outboundTag"]);
+    assert_eq!(listed[0]["outboundTag"], listed[2]["outboundTag"]);
+    assert_ne!(listed[0]["outboundTag"], "elarni-direct");
     assert_eq!(listed[1]["outboundTag"], "elarni-direct");
     for invalid in [
         "children:",
@@ -3001,6 +3011,285 @@ fn per_app_children_rules_follow_the_direct_ones() {
         runtime.per_app_processes = vec![valid.into()];
         assert!(compile_per_app(&runtime).is_ok(), "{valid}");
     }
+}
+
+/// The listed per-app rules in the router's order: each rule's programs and its target
+/// ("direct", "block", "routing" for the re-entry, or the outbound's tag). Their tags are
+/// numbered from 0 without a gap, between the DNS rule and the rule for the other programs.
+fn listed_per_app_rules(mode: &str, processes: &[&str], targets: Value) -> Vec<(Value, String)> {
+    let runtime: RuntimeOptions = serde_json::from_value(json!({
+        "perAppMode": mode, "perAppProcesses": processes, "perAppTargets": targets}))
+    .unwrap();
+    let config = compile_per_app(&runtime).unwrap();
+    let rules = after_own_subnet_block(&config);
+    assert_eq!(rules[0]["ruleTag"], "elarni-per-app-dns");
+    let reentry = rules[0]["outboundTag"].as_str().unwrap();
+    let count = rules
+        .iter()
+        .position(|rule| rule["ruleTag"] == "elarni-per-app-other")
+        .unwrap()
+        - 1;
+    rules[1..=count]
+        .iter()
+        .enumerate()
+        .map(|(index, rule)| {
+            assert_eq!(rule["ruleTag"], format!("elarni-per-app-listed-{index}"));
+            assert_eq!(rule["inboundTag"], json!(["elarni-tun"]));
+            let target = match rule["outboundTag"].as_str().unwrap() {
+                tag if tag == reentry => "routing",
+                "elarni-direct" => "direct",
+                "elarni-block" => "block",
+                tag => tag,
+            };
+            (rule["process"].clone(), target.to_owned())
+        })
+        .collect()
+}
+
+fn per_app_rules(rules: &[(Value, &str)]) -> Vec<(Value, String)> {
+    rules
+        .iter()
+        .map(|(processes, target)| (processes.clone(), (*target).to_owned()))
+        .collect()
+}
+
+// The router takes the first rule that matches: a program listed inside a listed folder keeps
+// its own target, whichever was listed or given a target first. In Bypass the editor saves no
+// target for Direct, so the program's rule must win without one.
+#[test]
+fn per_app_program_inside_a_listed_folder_keeps_its_own_target() {
+    let folder = r"C:\Games\";
+    let program = r"C:\Games\x.exe";
+    for processes in [[folder, program], [program, folder]] {
+        assert_eq!(
+            listed_per_app_rules(
+                "bypass",
+                &processes,
+                json!([{"process": folder, "target": "block"}])
+            ),
+            per_app_rules(&[(json!([program]), "direct"), (json!([folder]), "block")]),
+            "{processes:?}"
+        );
+    }
+    for target in ["routing", "direct"] {
+        let folder_first = json!([{"process": folder, "target": "block"},
+            {"process": program, "target": target}]);
+        let program_first = json!([{"process": program, "target": target},
+            {"process": folder, "target": "block"}]);
+        let expected = per_app_rules(&[(json!([program]), target), (json!([folder]), "block")]);
+        for targets in [folder_first, program_first] {
+            assert_eq!(
+                listed_per_app_rules("bypass", &[folder, program], targets.clone()),
+                expected,
+                "{targets}"
+            );
+        }
+    }
+}
+
+// "children:X" also takes X itself, unless X is listed on its own: then X keeps its own target.
+#[test]
+fn per_app_program_listed_beside_its_children_rule_keeps_its_own_target() {
+    let blocked = json!({"process": "children:/opt/a", "target": "block"});
+    let direct = json!({"process": "/opt/a", "target": "direct"});
+    for processes in [["children:/opt/a", "/opt/a"], ["/opt/a", "children:/opt/a"]] {
+        for targets in [
+            json!([blocked.clone(), direct.clone()]),
+            json!([direct.clone(), blocked.clone()]),
+        ] {
+            for mode in ["bypass", "proxyOnly"] {
+                let rules = listed_per_app_rules(mode, &processes, targets.clone());
+                assert_eq!(
+                    rules[0],
+                    (json!(["/opt/a"]), "direct".to_owned()),
+                    "{mode} {processes:?} {targets}"
+                );
+                assert_eq!(
+                    rules.last().unwrap(),
+                    &(json!(["children:/opt/a"]), "block".to_owned()),
+                    "{mode} {processes:?} {targets}"
+                );
+                let holding = rules
+                    .iter()
+                    .filter(|(names, _)| names.as_array().unwrap().contains(&json!("/opt/a")))
+                    .count();
+                assert_eq!(holding, 1, "{mode} {processes:?} {targets}");
+            }
+        }
+    }
+    // Not listed on its own, X takes the target of its "children:" rule, before every folder.
+    assert_eq!(
+        listed_per_app_rules(
+            "bypass",
+            &["/opt/", "children:/opt/a"],
+            json!([{"process": "children:/opt/a", "target": "block"}])
+        ),
+        per_app_rules(&[
+            (json!(["/opt/a"]), "block"),
+            (json!(["/opt/"]), "direct"),
+            (json!(["children:/opt/a"]), "block"),
+        ])
+    );
+}
+
+// A deeper folder wins over the folder around it; an "exact:" folder over the same folder
+// that follows updates.
+#[test]
+fn per_app_deeper_folder_wins() {
+    let targets = json!([{"process": "/a/", "target": "block"},
+        {"process": "/a/b/", "target": "routing"}]);
+    for processes in [["/a/", "/a/b/"], ["/a/b/", "/a/"]] {
+        assert_eq!(
+            listed_per_app_rules("bypass", &processes, targets.clone()),
+            per_app_rules(&[(json!(["/a/b/"]), "routing"), (json!(["/a/"]), "block")]),
+            "{processes:?}"
+        );
+    }
+    assert_eq!(
+        listed_per_app_rules(
+            "bypass",
+            &[
+                r"C:\Games\",
+                r"C:\Games\Steam\steamapps\common\",
+                "C:/Games/Steam/"
+            ],
+            json!([{"process": r"C:\Games\Steam\steamapps\common\", "target": "block"},
+                {"process": "C:/Games/Steam/", "target": "routing"}])
+        ),
+        per_app_rules(&[
+            (json!([r"C:\Games\Steam\steamapps\common\"]), "block"),
+            (json!(["C:/Games/Steam/"]), "routing"),
+            (json!([r"C:\Games\"]), "direct"),
+        ])
+    );
+    for processes in [
+        ["/opt/python/", "exact:/opt/python/"],
+        ["exact:/opt/python/", "/opt/python/"],
+    ] {
+        assert_eq!(
+            listed_per_app_rules(
+                "bypass",
+                &processes,
+                json!([{"process": "/opt/python/", "target": "block"}])
+            ),
+            per_app_rules(&[
+                (json!(["exact:/opt/python/"]), "direct"),
+                (json!(["/opt/python/"]), "block"),
+            ]),
+            "{processes:?}"
+        );
+    }
+    // An AppImage folder is a folder; one image is a named app.
+    assert_eq!(
+        listed_per_app_rules(
+            "bypass",
+            &[
+                "appimage:/opt/apps/",
+                "/opt/",
+                "appimage:/opt/apps/x.AppImage"
+            ],
+            json!([{"process": "appimage:/opt/apps/", "target": "block"},
+                {"process": "/opt/", "target": "routing"}])
+        ),
+        per_app_rules(&[
+            (json!(["appimage:/opt/apps/x.AppImage"]), "direct"),
+            (json!(["appimage:/opt/apps/"]), "block"),
+            (json!(["/opt/"]), "routing"),
+        ])
+    );
+}
+
+// A named app (a service, a Flatpak, an AppImage) before a program path, a path before a bare
+// name, and an "exact:" path before one that follows updates.
+#[test]
+fn per_app_named_app_then_path_then_bare_name() {
+    let svchost = r"C:\Windows\System32\svchost.exe";
+    assert_eq!(
+        listed_per_app_rules(
+            "bypass",
+            &[svchost, "service:DoSvc"],
+            json!([{"process": svchost, "target": "direct"},
+                {"process": "service:DoSvc", "target": "block"}])
+        ),
+        per_app_rules(&[
+            (json!(["service:DoSvc"]), "block"),
+            (json!([svchost]), "direct"),
+        ])
+    );
+    for processes in [["curl", "/usr/bin/curl"], ["/usr/bin/curl", "curl"]] {
+        assert_eq!(
+            listed_per_app_rules(
+                "bypass",
+                &processes,
+                json!([{"process": "curl", "target": "block"},
+                    {"process": "/usr/bin/curl", "target": "routing"}])
+            ),
+            per_app_rules(&[
+                (json!(["/usr/bin/curl"]), "routing"),
+                (json!(["curl"]), "block"),
+            ]),
+            "{processes:?}"
+        );
+    }
+    // The 3.12 rule follows updates, so it also matches 3.13; the "exact:" rule names only 3.13.
+    assert_eq!(
+        listed_per_app_rules(
+            "bypass",
+            &[
+                "/opt/python/3.12/bin/python",
+                "exact:/opt/python/3.13/bin/python",
+                "flatpak:org.mozilla.firefox",
+            ],
+            json!([{"process": "/opt/python/3.12/bin/python", "target": "block"},
+                {"process": "flatpak:org.mozilla.firefox", "target": "routing"}])
+        ),
+        per_app_rules(&[
+            (json!(["flatpak:org.mozilla.firefox"]), "routing"),
+            (json!(["exact:/opt/python/3.13/bin/python"]), "direct"),
+            (json!(["/opt/python/3.12/bin/python"]), "block"),
+        ])
+    );
+}
+
+// Neighbours with one target share a router rule; the same target after another one is a rule
+// of its own, so the order holds.
+#[test]
+fn per_app_neighbours_with_one_target_share_a_rule() {
+    assert_eq!(
+        listed_per_app_rules(
+            "bypass",
+            &["curl", "wget", "steam", "telegram"],
+            json!([{"process": "steam", "target": "block"}])
+        ),
+        per_app_rules(&[
+            (json!(["curl", "wget"]), "direct"),
+            (json!(["steam"]), "block"),
+            (json!(["telegram"]), "direct"),
+        ])
+    );
+    assert_eq!(
+        listed_per_app_rules(
+            "bypass",
+            &["/opt/games/", "curl", "/usr/bin/git"],
+            json!([{"process": "/opt/games/", "target": "block"}])
+        ),
+        per_app_rules(&[
+            (json!(["/usr/bin/git", "curl"]), "direct"),
+            (json!(["/opt/games/"]), "block"),
+        ])
+    );
+    // "Only listed" still adds the unidentified owner ("-1") with the mode's target.
+    assert_eq!(
+        listed_per_app_rules(
+            "proxyOnly",
+            &["/opt/games/", "curl"],
+            json!([{"process": "/opt/games/", "target": "block"}])
+        ),
+        per_app_rules(&[
+            (json!(["curl", "-1"]), "routing"),
+            (json!(["/opt/games/"]), "block"),
+        ])
+    );
 }
 
 // Xray and the Go importer ignore top-level keys they do not know: Happ JSON subscriptions

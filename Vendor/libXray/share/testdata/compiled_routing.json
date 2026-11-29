@@ -759,11 +759,23 @@
             "elarni-tun"
           ],
           "network": "tcp,udp",
+          "outboundTag": "elarni-apps-0",
+          "process": [
+            "/opt/listed"
+          ],
+          "ruleTag": "elarni-per-app-listed-0",
+          "type": "field"
+        },
+        {
+          "inboundTag": [
+            "elarni-tun"
+          ],
+          "network": "tcp,udp",
           "outboundTag": "elarni-block",
           "process": [
             "/opt/blocked"
           ],
-          "ruleTag": "elarni-per-app-listed-0",
+          "ruleTag": "elarni-per-app-listed-1",
           "type": "field"
         },
         {
@@ -775,7 +787,7 @@
           "process": [
             "/opt/direct"
           ],
-          "ruleTag": "elarni-per-app-listed-1",
+          "ruleTag": "elarni-per-app-listed-2",
           "type": "field"
         },
         {
@@ -785,10 +797,9 @@
           "network": "tcp,udp",
           "outboundTag": "elarni-apps-0",
           "process": [
-            "/opt/listed",
             "-1"
           ],
-          "ruleTag": "elarni-per-app-listed-2",
+          "ruleTag": "elarni-per-app-listed-3",
           "type": "field"
         },
         {
@@ -800,7 +811,7 @@
           "process": [
             "children:/opt/direct"
           ],
-          "ruleTag": "elarni-per-app-listed-3",
+          "ruleTag": "elarni-per-app-listed-4",
           "type": "field"
         },
         {

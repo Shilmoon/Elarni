@@ -42,6 +42,14 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
 
 ### Fixed
 
+- **Per-app routing: the more specific rule wins.** A program listed inside a listed folder
+  took the folder's target unless its own target had been set first, so in Bypass a program
+  listed inside a folder set to Block was blocked. A `children:` rule set to Block also blocked
+  its app when the app was listed on its own with Direct, and macOS, which takes the targets in
+  another order, could route one profile differently. Now a named app or a program beats a
+  folder, a deeper folder beats the folder around it, and the program itself beats the rule of
+  what started it, whatever the order of the list and of setting targets. See "When two rules
+  match one program" in `docs/PER_APP_ROUTING.md`.
 - For contributors: the path-change burst tests of Hysteria, gRPC and TUIC
   (`TestBurstOfPathChangesRetiresOnceMore`) no longer fail on a runner whose timers run late.
   They sent ten signals over 90% of one check whatever the time taken, and a signal sent after

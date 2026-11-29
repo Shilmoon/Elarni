@@ -208,8 +208,10 @@ func TestCompiledPerAppRoutingWithSeveralTargetsStarts(t *testing.T) {
 			listed++
 		}
 	}
-	if listed != 4 {
-		t.Fatalf("%d per-app rules for three targets and a children rule", listed)
+	// /opt/listed, /opt/blocked, /opt/direct, the unidentified owner "-1" (the target of
+	// /opt/listed again, after the other two), and the children rule.
+	if listed != 5 {
+		t.Fatalf("%d per-app rules, want 5: three targets in four rules and a children rule", listed)
 	}
 	_, stop := startTrafficCore(t, config)
 	stop()
