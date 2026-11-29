@@ -58,90 +58,98 @@
 @font-face {font-family:'JetBrains Mono';font-style:normal;font-weight:400 600;font-display:swap;src:url(/fonts/jetbrains-mono-latin.woff2) format('woff2');unicode-range:U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC, U+0304, U+0308, U+0329, U+2000-206F, U+20AC, U+2122, U+2191, U+2193, U+2212, U+2215, U+FEFF, U+FFFD}
 *{box-sizing:border-box}
 html{-webkit-text-size-adjust:100%}
-body{margin:0;background:var(--bg);color:var(--ink);font:400 18px/1.55 var(--sans);overflow-x:clip}
-a{color:var(--link);text-decoration-thickness:1px;text-underline-offset:3px}
+body{margin:0;background:var(--bg);color:var(--ink);font:400 calc(18*var(--u))/1.55 var(--sans);overflow-x:clip}
+a{color:var(--link);text-decoration-thickness:1px;text-underline-offset:calc(3*var(--u))}
 code,pre{font-family:var(--mono);font-size:.9em}
-.w{max-width:1160px;margin:0 auto;padding:0 32px}
-.top-bar{display:flex;justify-content:space-between;align-items:center;height:76px}
-.brand{display:flex;gap:11px;align-items:center;font-weight:600;font-size:21px;color:inherit;text-decoration:none;letter-spacing:-.01em}
-.brand img{width:32px;height:32px;display:block}
-.top-bar nav{display:flex;gap:28px;font-size:16px}
+.w{max-width:calc(1160*var(--u));margin:0 auto;padding:0 calc(32*var(--u))}
+.top-bar{display:flex;justify-content:space-between;align-items:center;height:calc(76*var(--u))}
+.brand{display:flex;gap:calc(11*var(--u));align-items:center;font-weight:600;font-size:calc(21*var(--u));color:inherit;text-decoration:none;letter-spacing:-.01em}
+.brand img{width:calc(32*var(--u));height:calc(32*var(--u));display:block}
+.top-bar nav{display:flex;gap:calc(28*var(--u));font-size:calc(16*var(--u))}
 .top-bar nav a{color:inherit;text-decoration:none}
 .top-bar nav a:hover{text-decoration:underline}
-h1{margin:0 0 24px}
-h2{font-weight:var(--h-weight);font-size:clamp(26px,2.7vw,32px);line-height:1.15;letter-spacing:-.02em;margin:0 0 22px}
-.lede{font-size:20px;line-height:1.5;margin:0 0 30px;max-width:31em}
-.actions{display:flex;gap:22px;align-items:center;flex-wrap:wrap}
-.btn{display:inline-block;background:var(--btn);color:var(--btn-ink);font-weight:600;padding:13px 22px;border-radius:7px;text-decoration:none}
+h1{margin:0 0 calc(24*var(--u))}
+h2{font-weight:var(--h-weight);font-size:clamp(calc(26*var(--u)),2.7vw,calc(32*var(--u)));line-height:1.15;letter-spacing:-.02em;margin:0 0 calc(22*var(--u))}
+.lede{font-size:calc(20*var(--u));line-height:1.5;margin:0 0 calc(30*var(--u));max-width:31em}
+.actions{display:flex;gap:calc(22*var(--u));align-items:center;flex-wrap:wrap}
+.btn{display:inline-block;background:var(--btn);color:var(--btn-ink);font-weight:600;padding:calc(13*var(--u)) calc(22*var(--u));border-radius:calc(7*var(--u));text-decoration:none}
 .btn:hover{filter:brightness(1.1)}
-section{padding-top:104px}
+section{padding-top:calc(104*var(--u))}
 table{border-collapse:collapse;width:100%}
-.files th,.files td{text-align:left;padding:15px 18px 15px 0;border-top:1px solid var(--rule);vertical-align:baseline;font-weight:400}
-.files th{font-weight:600;width:150px}
+.files th,.files td{text-align:left;padding:calc(15*var(--u)) calc(18*var(--u)) calc(15*var(--u)) 0;border-top:1px solid var(--rule);vertical-align:baseline;font-weight:400}
+.files th{font-weight:600;width:calc(150*var(--u))}
 .files td:nth-child(2){color:var(--muted);width:31%}
 .files td:last-child{text-align:right;padding-right:0;white-space:nowrap}
 .files tr:last-child>*{border-bottom:1px solid var(--rule)}
-.small{font-size:16px;color:var(--muted);max-width:46em;margin:18px 0 0}
-.does{display:grid;grid-template-columns:1fr 1fr;gap:38px 72px}
-.does h3{font-size:19px;font-weight:600;margin:0 0 6px;letter-spacing:-.005em}
-.does p{margin:0;color:var(--muted);font-size:17px}
+.small{font-size:calc(16*var(--u));color:var(--muted);max-width:46em;margin:calc(18*var(--u)) 0 0}
+.does{display:grid;grid-template-columns:1fr 1fr;gap:calc(38*var(--u)) calc(72*var(--u))}
+.does h3{font-size:calc(19*var(--u));font-weight:600;margin:0 0 calc(6*var(--u));letter-spacing:-.005em}
+.does p{margin:0;color:var(--muted);font-size:calc(17*var(--u))}
 .scroll{overflow-x:auto}
-.matrix{min-width:720px}
-.matrix th,.matrix td{padding:13px 16px 13px 0;border-top:1px solid var(--rule);text-align:left;font-size:16px;vertical-align:baseline;font-weight:400}
+.matrix{min-width:calc(720*var(--u))}
+.matrix th,.matrix td{padding:calc(13*var(--u)) calc(16*var(--u)) calc(13*var(--u)) 0;border-top:1px solid var(--rule);text-align:left;font-size:calc(16*var(--u));vertical-align:baseline;font-weight:400}
 .matrix thead th{border-top:0;font-weight:600}
-.matrix tbody th{font-weight:600;width:180px}
+.matrix tbody th{font-weight:600;width:calc(180*var(--u))}
 .matrix tbody tr:last-child>*{border-bottom:1px solid var(--rule)}
 .matrix .no{color:var(--muted)}
-.verify p{max-width:40em;margin:0 0 16px}
-pre{background:var(--field);border:1px solid var(--rule);border-radius:8px;padding:16px 18px;overflow-x:auto;line-height:1.65;margin:0 0 16px;max-width:46em}
-footer{margin-top:112px;border-top:1px solid var(--rule)}
-footer .w{display:flex;justify-content:space-between;gap:14px 28px;flex-wrap:wrap;padding-top:26px;padding-bottom:44px;font-size:15px;color:var(--muted)}
-footer nav{display:flex;gap:22px;flex-wrap:wrap}
+.verify p{max-width:40em;margin:0 0 calc(16*var(--u))}
+pre{background:var(--field);border:1px solid var(--rule);border-radius:calc(8*var(--u));padding:calc(16*var(--u)) calc(18*var(--u));overflow-x:auto;line-height:1.65;margin:0 0 calc(16*var(--u));max-width:46em}
+footer{margin-top:calc(112*var(--u));border-top:1px solid var(--rule)}
+footer .w{display:flex;justify-content:space-between;gap:calc(14*var(--u)) calc(28*var(--u));flex-wrap:wrap;padding-top:calc(26*var(--u));padding-bottom:calc(44*var(--u));font-size:calc(15*var(--u));color:var(--muted)}
+footer nav{display:flex;gap:calc(22*var(--u));flex-wrap:wrap}
 footer a{color:var(--muted)}
 @media (max-width:860px){
-  body{font-size:17px}
-  .w{padding:0 20px}
-  section{padding-top:72px}
-  .does{grid-template-columns:1fr;gap:28px}
+  body{font-size:calc(17*var(--u))}
+  .w{padding:0 calc(20*var(--u))}
+  section{padding-top:calc(72*var(--u))}
+  .does{grid-template-columns:1fr;gap:calc(28*var(--u))}
   .files,.files tbody,.files tr,.files th,.files td{display:block;width:auto!important}
-  .files th{padding:16px 0 0;border-top:1px solid var(--rule)}
-  .files td{border:0!important;padding:2px 0;text-align:left!important}
-  .files td:last-child{padding-bottom:16px}
+  .files th{padding:calc(16*var(--u)) 0 0;border-top:1px solid var(--rule)}
+  .files td{border:0!important;padding:calc(2*var(--u)) 0;text-align:left!important}
+  .files td:last-child{padding-bottom:calc(16*var(--u))}
   .files tr:last-child{border-bottom:1px solid var(--rule)}
-  .top-bar nav{gap:20px}
+  .top-bar nav{gap:calc(20*var(--u))}
 }
 
 :root{--sans:"Onest",system-ui,sans-serif;--mono:"JetBrains Mono",ui-monospace,monospace;--h-weight:700;--bg:#F5F6F1;--ink:#14201b;--muted:#4f5d57;--rule:#d3d9cf;--link:#1d5a48;--btn:#284D42;--btn-ink:#F5F6F1;--field:#ffffff;}
 @media (prefers-color-scheme:dark){:root{--bg:#0f1614;--ink:#e7ece8;--muted:#9baba4;--rule:#27322e;--link:#a9c6b8;--btn:#8FA79B;--btn-ink:#0f1614;--field:#161f1c;}}
-.top{background:#284D42;color:#F5F6F1;--h1:clamp(40px,5.4vw,70px)}
-.hero{display:grid;grid-template-columns:minmax(0,6fr) minmax(0,6fr);gap:56px;align-items:start;padding-top:64px}
-h1{font-weight:700;font-size:var(--h1);line-height:1.0;letter-spacing:-.035em;margin-bottom:28px}
+.w{max-width:calc(1286*var(--u))}
+.top{background:#284D42;color:#F5F6F1;--h1:clamp(calc(40*var(--u)),5vw,calc(68*var(--u)))}
+.hero{display:grid;grid-template-columns:minmax(0,3fr) minmax(0,4fr);gap:calc(56*var(--u));align-items:start;padding-top:calc(64*var(--u))}
+h1{font-weight:700;font-size:var(--h1);line-height:1.0;letter-spacing:-.035em;margin-bottom:calc(28*var(--u))}
 .top .lede{color:#cfdcd5}
 .top .btn{background:#F5F6F1;color:#1c3a31}
 .top .ghost{color:#F5F6F1}
-.shots{position:relative;margin-right:-230px;margin-top:calc(var(--h1)*.115);padding-bottom:46px}
-.shots .desk{display:block;width:100%;height:auto;border-radius:10px;box-shadow:0 30px 70px rgba(5,18,14,.45)}
-.shots .phone{position:absolute;left:-12px;bottom:0;width:25%;height:auto;border-radius:20px;box-shadow:0 0 0 1px rgba(0,0,0,.6),0 22px 46px rgba(5,18,14,.5)}
-.top .hero{padding-bottom:72px}
-.feature .w{display:grid;grid-template-columns:minmax(0,5fr) minmax(0,7fr);gap:72px;align-items:start}
-.feature h2{font-size:clamp(30px,3.6vw,46px);line-height:1.05;letter-spacing:-.03em;margin-bottom:20px}
+.shots{position:relative;margin-top:calc(var(--h1)*.115);padding-bottom:calc(46*var(--u))}
+.shots .desk{display:block;width:100%;height:auto;border-radius:calc(10*var(--u));box-shadow:0 calc(30*var(--u)) calc(70*var(--u)) rgba(5,18,14,.45)}
+.shots .phone{position:absolute;left:calc(-12*var(--u));bottom:0;width:25%;height:auto;border-radius:calc(20*var(--u));box-shadow:0 0 0 1px rgba(0,0,0,.6),0 calc(22*var(--u)) calc(46*var(--u)) rgba(5,18,14,.5)}
+.top .hero{padding-bottom:calc(72*var(--u))}
+.feature .w{display:grid;grid-template-columns:minmax(0,5fr) minmax(0,7fr);gap:calc(72*var(--u));align-items:start}
+.feature h2{font-size:clamp(calc(30*var(--u)),3.6vw,calc(46*var(--u)));line-height:1.05;letter-spacing:-.03em;margin-bottom:calc(20*var(--u))}
 .feature p{margin:0;color:var(--muted);max-width:26em}
-.feature dl{margin:0;display:grid;grid-template-columns:170px 1fr}
-.feature dt,.feature dd{margin:0;padding:17px 0;border-top:1px solid var(--rule)}
+.feature dl{margin:0;display:grid;grid-template-columns:calc(170*var(--u)) 1fr}
+.feature dt,.feature dd{margin:0;padding:calc(17*var(--u)) 0;border-top:1px solid var(--rule)}
 .feature dt{font-weight:600}
 .feature dd{color:var(--muted)}
 .feature dl>:nth-last-child(-n+2){border-bottom:1px solid var(--rule)}
+@media (min-width:861px) and (min-aspect-ratio:5/4){
+  .top{min-height:100vh;min-height:100svh;display:flex;flex-direction:column}
+  .top .hero{flex:1;width:100%;align-content:center}
+}
 @media (max-width:860px){
-  .hero{grid-template-columns:1fr;gap:44px;padding-top:28px}
-  .top .hero{padding-bottom:0}
-  .shots{margin-right:-90px;margin-top:0;margin-bottom:-60px;padding-bottom:0}
-  .shots .phone{left:-6px;bottom:-34px;width:28%}
-  .feature{padding-top:170px}
-  .feature .w{grid-template-columns:1fr;gap:28px}
+  h1{text-wrap:balance}
+  .hero{grid-template-columns:1fr;gap:calc(36*var(--u));padding-top:calc(28*var(--u))}
+  .top .lede{font-size:calc(18*var(--u));margin-bottom:calc(26*var(--u))}
+  .top .hero{padding-bottom:calc(44*var(--u))}
+  .shots{margin-top:0;padding-bottom:calc(34*var(--u))}
+  .shots .phone{left:calc(16*var(--u));width:28%}
+  .feature .w{grid-template-columns:1fr;gap:calc(28*var(--u))}
   .feature dl{grid-template-columns:1fr}
   .feature dd{border-top:0;padding-top:0}
   .feature dl>dt:nth-last-child(2){border-bottom:0}
 }
+:root{--u:1px}
+@media (min-width:1367px){:root{--u:clamp(1px,min(calc(100vw/1366),calc(100vh/768)),1.9px)}}
 :focus-visible{outline:2px solid currentColor;outline-offset:3px}
 </style>
 </head>
@@ -154,7 +162,7 @@ h1{font-weight:700;font-size:var(--h1);line-height:1.0;letter-spacing:-.035em;ma
 <div class="w hero">
   <div>
     <h1>A VPN client for the server you already have.</h1>
-    <p class="lede">Elarni runs on Windows, macOS, Linux, Android and iPhone and speaks nine protocols, VLESS, Hysteria2 and WireGuard among them. Add a share link or your provider's subscription, then connect the whole device or only the apps you choose.</p>
+    <p class="lede">An open-source client for Windows, macOS, Linux, Android and iPhone. VLESS, Hysteria2, WireGuard and six more protocols.</p>
     <div class="actions"><a class="btn" href="#download">Download</a><a class="ghost" href="https://github.com/Shilmoon/Elarni">Source on GitHub</a></div>
   </div>
   <div class="shots">
@@ -177,7 +185,7 @@ h1{font-weight:700;font-size:var(--h1);line-height:1.0;letter-spacing:-.035em;ma
 </div></section>
 <section><div class="w">
   <h2>And the rest</h2>
-  <div class="does"><div><h3>Nine protocols</h3><p>VLESS, VMess, Trojan, Shadowsocks, SOCKS, Hysteria2, TUIC, ShadowQUIC and WireGuard.</p></div><div><h3>Links and subscriptions</h3><p>A server comes in as a share link, a subscription, a QR code or a config file. A subscription shows the time and data it has left.</p></div><div><h3>System VPN or local proxy</h3><p>Send the whole device through the tunnel, or run only a SOCKS and HTTP listener for the programs you point at it.</p></div><div><h3>Routing profiles</h3><p>A profile carries routing rules and DNS settings. Elarni also reads the routing that providers publish for Happ.</p></div><div><h3>Encrypted storage</h3><p>Profiles are encrypted on disk. A backup is encrypted with a password and restores on another device.</p></div><div><h3>Command line</h3><p><code>elarni-cli</code> controls the running app, or runs it without a window. On a Linux server it starts at boot as a service.</p></div><div><h3>Signed updates</h3><p>Each release has a signed <code>SHA256SUMS</code>. An installed copy accepts an update only when that signature and the file's checksum check out.</p></div><div><h3>Open source</h3><p>GPL-3.0-or-later, on a fork of Xray-core. Every release ships its source archives and build provenance.</p></div></div>
+  <div class="does"><div><h3>Nine protocols</h3><p>VLESS, VMess, Trojan, Shadowsocks, SOCKS, Hysteria2, TUIC, ShadowQUIC and WireGuard.</p></div><div><h3>Links and subscriptions</h3><p>Share links, subscriptions, QR codes and config files.</p></div><div><h3>System VPN or local proxy</h3><p>The whole device through the tunnel, or only a local SOCKS and HTTP proxy.</p></div><div><h3>Routing profiles</h3><p>Routing rules and DNS in each profile, and the routing that providers publish for Happ.</p></div><div><h3>Encrypted storage</h3><p>Profiles are encrypted on disk, backups with a password.</p></div><div><h3>Command line</h3><p><code>elarni-cli</code> controls the app or runs it without a window, on Linux also as a boot service.</p></div><div><h3>Signed updates</h3><p>An installed copy accepts an update only when the release signature and the checksum check out.</p></div><div><h3>Open source</h3><p>GPL-3.0-or-later, on a fork of Xray-core. Each release has its sources and build provenance.</p></div></div>
 </div></section>
 
 <section id="download"><div class="w">
@@ -189,7 +197,7 @@ h1{font-weight:700;font-size:var(--h1);line-height:1.0;letter-spacing:-.035em;ma
     <tr><th scope="row">macOS</th><td>Apple Silicon, macOS 13 or newer</td><td>No published build yet</td><td><a href="https://github.com/Shilmoon/Elarni/blob/main/docs/RELEASING.md#macos">Build from source</a></td></tr>
     <tr><th scope="row">iPhone</th><td>iOS 18 or newer</td><td>No published build yet</td><td><a href="https://github.com/Shilmoon/Elarni/blob/main/ios/README.md">Build with Xcode</a></td></tr>
   </tbody></table>
-  <p class="small">The Windows build is not code-signed, so SmartScreen asks before the first run. Installs from the MSI, the <code>.deb</code>, the AppImage and the APK check for a new release once a day and update themselves; you can turn that off in Settings.</p>
+  <p class="small">The Windows build is not code-signed, so SmartScreen asks before the first run. MSI, <code>.deb</code>, AppImage and APK installs update themselves.</p>
 </div></section>
 
 
