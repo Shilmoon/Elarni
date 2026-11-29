@@ -39,4 +39,10 @@ the supplied proportions; do not stretch, rotate or outline it.
   the master's mark as an alpha mask for Android themed icons; regenerate it when the
   master changes.
 
+- `docs/images/elarni-desktop-android.webp`: the README screenshot, the macOS window and an
+  Android phone on an evergreen background. It shows example profiles only: made-up server
+  names, no real address, provider or account. Keep it that way when it is retaken. The website
+  <https://elarni.app> (the `gh-pages` branch) carries a copy and the two captures it is composed
+  from: replace them together.
+
 `scripts/export-brand-icons` regenerates the platform icons from the masters.

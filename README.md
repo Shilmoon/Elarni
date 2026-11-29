@@ -4,10 +4,14 @@
 
 # Elarni
 
-A cross-platform routing client on a forked Xray core.
+A VPN and proxy client for Windows, macOS, Linux, Android and iPhone, built on a forked Xray core.
+
+[Website](https://elarni.app) · [Download](https://github.com/Shilmoon/elarni/releases/latest) · [Changelog](CHANGELOG.md)
 
 [![Checks](https://github.com/Shilmoon/elarni/actions/workflows/checks.yml/badge.svg)](https://github.com/Shilmoon/elarni/actions/workflows/checks.yml)
 [![License: GPL-3.0-or-later](https://img.shields.io/badge/license-GPL--3.0--or--later-blue.svg)](LICENSE)
+
+<img src="docs/images/elarni-desktop-android.webp" alt="Elarni connected to a server, on macOS and on Android, each with its server list grouped by country" width="900">
 
 </div>
 
@@ -21,7 +25,9 @@ A cross-platform routing client on a forked Xray core.
 
 ## Download
 
-Builds are on the [Releases](../../releases) page, each with a `SHA256SUMS` file.
+Windows, Linux and Android builds are on the
+[Releases](https://github.com/Shilmoon/elarni/releases) page, each with a `SHA256SUMS` file.
+macOS and iPhone have no published build yet: build them from source with the guides below.
 Desktop and Android release builds check that page once a day. An install from the
 MSI, the `.deb`, the AppImage or the APK then updates itself with the signed release
 (turn **Install updates automatically** off in Settings to be asked first); the
