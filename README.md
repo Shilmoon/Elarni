@@ -6,6 +6,8 @@
 
 A VPN and proxy client for Windows, macOS, Linux, Android and iPhone, built on a forked Xray core.
 
+[Website](https://elarni.app) · [Download](../../releases/latest) · [Changelog](CHANGELOG.md)
+
 [![Checks](https://github.com/Shilmoon/elarni/actions/workflows/checks.yml/badge.svg)](https://github.com/Shilmoon/elarni/actions/workflows/checks.yml)
 [![License: GPL-3.0-or-later](https://img.shields.io/badge/license-GPL--3.0--or--later-blue.svg)](LICENSE)
 
