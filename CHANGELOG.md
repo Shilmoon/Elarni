@@ -6,6 +6,8 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
 
 ### Changed
 
+- The README shows the desktop and Android apps in one screenshot, and its first line now says
+  what Elarni is: a VPN and proxy client for five platforms.
 - For contributors: the Supply chain checks run on a pull request only when it changes the locked
   dependencies, the Go version or the Gradle wrapper, and daily on `main` instead of weekly. A
   newly published advisory used to fail every open pull request, whatever it changed.

@@ -4,10 +4,12 @@
 
 # Elarni
 
-A cross-platform routing client on a forked Xray core.
+A VPN and proxy client for Windows, macOS, Linux, Android and iPhone, built on a forked Xray core.
 
 [![Checks](https://github.com/Shilmoon/elarni/actions/workflows/checks.yml/badge.svg)](https://github.com/Shilmoon/elarni/actions/workflows/checks.yml)
 [![License: GPL-3.0-or-later](https://img.shields.io/badge/license-GPL--3.0--or--later-blue.svg)](LICENSE)
+
+<img src="docs/images/elarni-desktop-android.webp" alt="Elarni connected to a server, on macOS and on Android, each with its server list grouped by country" width="900">
 
 </div>
 
