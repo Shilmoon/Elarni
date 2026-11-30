@@ -77,3 +77,83 @@ func (s *settledAdapters) update(now time.Time, qualifying []uint64) (passed []u
 func (s *settledAdapters) pending() bool {
 	return len(s.since) > len(s.passed)
 }
+
+// otherVPNWatch keeps the DNS guard's permits for other VPNs' adapters in step with the
+// adapters and routes of this PC, from the tunnel's one-second loop.
+type otherVPNWatch struct {
+	tunnel  uint64
+	settled settledAdapters
+	changes func() uint64 // route and adapter notifications from Windows so far
+	read    func() ([]networkAdapter, error)
+	apply   func(others []uint64) error
+	report  func(warning bool, line string)
+	seen    uint64    // changes at the last read
+	readAt  time.Time // of the last read
+	unread  bool      // the last read failed: the next tick reads again
+	failed  bool      // the last apply failed: the next tick applies again
+}
+
+// A route or adapter change that Windows did not announce is still picked up.
+const otherVPNReadEvery = 10 * time.Second
+
+// start takes the first reading, before the guard is in place. An adapter that is already there
+// passes with a later reading of the loop, after its settle time.
+func (w *otherVPNWatch) start(now time.Time) {
+	w.seen, w.readAt = w.changes(), now
+	adapters, err := w.read()
+	w.unread = err != nil
+	w.settled.update(now, otherVPNAdapters(adapters, w.tunnel))
+}
+
+func (w *otherVPNWatch) tick(now time.Time) {
+	changes := w.changes()
+	if changes == w.seen && !w.settled.pending() && !w.unread && !w.failed && now.Sub(w.readAt) < otherVPNReadEvery {
+		return
+	}
+	w.seen, w.readAt = changes, now
+	adapters, err := w.read()
+	if err != nil {
+		// What the adapters are now is unknown, so no permit stays on what they were: one of
+		// them may carry the default route by now.
+		if adapters = nil; !w.unread {
+			w.report(true, "this PC's adapters could not be read; DNS servers of another VPN stay blocked until they can: "+err.Error())
+		}
+	}
+	w.unread = err != nil
+	others, changed := w.settled.update(now, otherVPNAdapters(adapters, w.tunnel))
+	if !changed && !w.failed {
+		return
+	}
+	if err := w.apply(others); err != nil {
+		// The guard stays as it was until the next tick installs it again.
+		if !w.failed {
+			w.report(true, "the DNS guard could not follow a change of this PC's adapters; names of another VPN may not resolve: "+err.Error())
+		}
+		w.failed = true
+		return
+	}
+	w.failed = false
+	var names []string
+	for _, luid := range others {
+		for _, adapter := range adapters {
+			if adapter.luid == luid {
+				names = append(names, adapter.name)
+			}
+		}
+	}
+	w.report(false, otherVPNLine(names))
+}
+
+func otherVPNLine(names []string) string {
+	if len(names) == 0 {
+		return "no other VPN's adapter is up: DNS lookups leave through the tunnel only"
+	}
+	line := "DNS servers of these adapters stay reachable beside the tunnel:"
+	for i, name := range names {
+		if i > 0 {
+			line += ","
+		}
+		line += " " + name
+	}
+	return line
+}
