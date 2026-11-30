@@ -6,6 +6,10 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
 
 ### Changed
 
+- A new page, [docs/OTHER_VPNS.md](docs/OTHER_VPNS.md), says what to expect when Elarni runs
+  beside Tailscale, WireGuard, OpenVPN or a company VPN on Windows and Linux: what works with a
+  split tunnel, the two cases that cannot work (the kill switch, two VPNs that take all traffic)
+  and the known delays.
 - Elarni has a website, <https://elarni.app>. The README links it, shows the desktop and Android
   apps in one screenshot, says in its first line what Elarni is, and names the platforms that have
   a published build.
@@ -63,6 +67,32 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
   port again: the first is handled as before, each further one is looked up by the profile's DNS,
   and its answers still reach the app from the address the app sent to. A name that the rules
   block or send another way keeps a flow of its own, with its own route.
+- Windows, Linux: Elarni says when another VPN cannot work beside it. With the kill switch on,
+  nothing gets through another VPN's adapter (Tailscale, WireGuard, OpenVPN, a company client),
+  and beside a second VPN that also takes all traffic, sites or that VPN's network stop opening;
+  both programs kept showing "connected". In VPN mode a notice now names the other VPN and what
+  to change, once while the cause lasts. A VPN that is started later is noticed within a minute.
+- Windows, Linux: in System proxy mode the names of another VPN's network open. Beside Tailscale
+  or a company VPN, a name such as `git.corp.internal` got "503 Service Unavailable" in the
+  browser: the request went to Elarni's server, which cannot look that name up. The names that
+  Windows and systemd-resolved hold for another VPN's network (its name rules and DNS suffix, a
+  device's search and routing domains) and the addresses 100.64.0.0/10 now stay direct, and the
+  list follows a VPN that comes or goes within 30 seconds.
+- Linux: the names of another VPN's network resolve while Elarni is connected. Beside Tailscale,
+  WireGuard or OpenVPN with a split tunnel, a company name such as `git.corp.internal` failed,
+  because every lookup on port 53 was redirected into Elarni's tunnel. A lookup that leaves
+  through another VPN's device (WireGuard, TUN or TAP, IPsec) is now left to that VPN. With
+  Block traffic without VPN nothing changes: there nothing leaves outside the tunnel.
+- Linux: lookups through systemd-resolved, which most desktop programs use, go through the
+  tunnel. Its own questions to the network's DNS server were let past the tunnel, so the
+  provider saw every name. This holds while systemd-resolved uses neither DNS over TLS nor
+  strict DNSSEC validation; with either, its lookups leave directly as before.
+- Windows: the names of another VPN's network resolve while Elarni is connected. Beside
+  Tailscale, WireGuard or OpenVPN with a split tunnel, a company name such as
+  `git.corp.internal` failed after 12 seconds, because the DNS leak guard blocked port 53 on
+  every adapter but Elarni's. The guard now lets a lookup leave through another VPN's adapter:
+  one that is up, is not a network card, has an address and holds no default route. With
+  Block traffic without VPN nothing changes: there nothing leaves outside the tunnel.
 - Windows and Linux: with the Kill switch on, traffic no longer leaves outside the tunnel while
   Elarni starts again after an update, after the app or the Linux service was killed, or after
   the service was restarted. Every start cleared the block the earlier run had left before its

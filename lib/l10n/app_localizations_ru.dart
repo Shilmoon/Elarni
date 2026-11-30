@@ -1282,6 +1282,16 @@ class AppLocalizationsRu extends AppLocalizations {
   }
 
   @override
+  String otherVpnBlocked(String name) {
+    return '«Kill switch» блокирует $name: пока Elarni подключён, через него ничего не проходит. Чтобы пользоваться обоими, выключите «Kill switch».';
+  }
+
+  @override
+  String otherVpnFullTunnel(String name) {
+    return '$name забирает весь трафик, и Elarni тоже. Два VPN не могут делать это одновременно: сайты или сеть $name могут перестать открываться. Оставьте $name только его собственную сеть или отключите один из двух.';
+  }
+
+  @override
   String get systemProxyChanged =>
       'Другая программа изменила системный прокси. Elarni настроил его снова.';
 

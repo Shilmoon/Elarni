@@ -52,6 +52,7 @@ See [CONTRIBUTING.md](CONTRIBUTING.md) for the layout, toolchains and checks.
 
 [Headless control](docs/HEADLESS.md) ·
 [Per-app routing](docs/PER_APP_ROUTING.md) ·
+[Beside another VPN](docs/OTHER_VPNS.md) ·
 [Subscription providers](docs/PROVIDERS.md) ·
 [Diagnostics](docs/DIAGNOSTICS.md) ·
 [Testing](docs/TESTING.md) ·

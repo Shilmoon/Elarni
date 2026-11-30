@@ -1020,7 +1020,16 @@ func runVPNTunnel(pipe io.Writer, parent windows.Handle, request vpnCommand, com
 	if err != nil {
 		return fail("routes", err)
 	}
-	if err := protectDNS(uint64(iface.InterfaceLUID), protected, placement.named); err != nil {
+	// Without protected routes the DNS servers of other VPNs' adapters stay reachable; the loop
+	// below follows those adapters as they come, go and change their routes.
+	var others *otherVPNWatch
+	if len(protected) == 0 {
+		others = newOtherVPNWatch(uint64(iface.InterfaceLUID), func(adapters []uint64) error {
+			return protectDNS(uint64(iface.InterfaceLUID), adapters, nil, placement.named)
+		})
+		others.start(time.Now())
+	}
+	if err := protectDNS(uint64(iface.InterfaceLUID), nil, protected, placement.named); err != nil {
 		return fail("dns", err)
 	}
 	// It also replaced any guard a lost tunnel kept.
@@ -1078,6 +1087,9 @@ func runVPNTunnel(pipe io.Writer, parent windows.Handle, request vpnCommand, com
 			}
 			if sleep.resumed() {
 				physicalNetwork.resume()
+			}
+			if others != nil {
+				others.tick(now)
 			}
 			var reply vpnReply
 			if logs := xray.ReadLogs(logCursor).Entries; len(logs) > 0 {

@@ -101,6 +101,11 @@ next to it; a core built by hand has no ShadowQUIC in its elevated helper.
 These change routes, DNS or adapters. Run them only on a test machine without
 another VPN, against a release build.
 
+Beside another VPN nothing here runs: [OTHER_VPNS.md](OTHER_VPNS.md) says what was measured by
+hand, with a second VPN (Tailscale, WireGuard, OpenVPN) started before and after Elarni on a
+Windows and a Linux test machine. Repeat those cases when the DNS guard, the routes or the name
+rules of either platform change.
+
 - Linux: `scripts/check-headless`, `check-linux-vpn`, `check-linux-elevation`
   (as root), `check-linux-storage` and `check-linux-desktop` (as a normal user).
 - Windows: `python scripts/check-windows-vpn` from an elevated terminal.
