@@ -754,16 +754,21 @@ fn a_per_app_targets_name_leaves_out_its_secrets() {
     let compiled = |server: &Value| {
         let config = compile_per_app(&per_app_runtime(json!([{"process": "telegram",
             "target": "server", "server": server}])))
-        .unwrap_or_else(|error| panic!("{server}: {error}"));
+        .unwrap_or_else(|error| panic!("{}: {error}", server["protocol"]));
         per_app_outbound_of(&config, "telegram").clone()
     };
-    for (server, secrets) in shapes {
+    // The messages name the protocol only: these settings hold credentials.
+    for (server, fields) in shapes {
         let first = compiled(&server);
-        for pointer in secrets {
+        for pointer in fields {
             let mut changed = server.clone();
             *changed.pointer_mut(pointer).unwrap() = json!("another-secret");
             let outbound = compiled(&changed);
-            assert_eq!(outbound["tag"], first["tag"], "{pointer} of {server}");
+            assert_eq!(
+                outbound["tag"], first["tag"],
+                "{pointer} of {}",
+                server["protocol"]
+            );
             assert_eq!(
                 outbound.pointer(pointer),
                 Some(&json!("another-secret")),
@@ -786,7 +791,12 @@ fn a_per_app_targets_name_leaves_out_its_secrets() {
         } else {
             json!(4443)
         };
-        assert_ne!(compiled(&elsewhere)["tag"], first["tag"], "{server}");
+        assert_ne!(
+            compiled(&elsewhere)["tag"],
+            first["tag"],
+            "{}",
+            server["protocol"]
+        );
     }
 }
 
