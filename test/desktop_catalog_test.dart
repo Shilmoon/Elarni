@@ -564,16 +564,29 @@ void main() {
       ]).backup().document;
       device.restoreBackup(backup);
       final targets = device.settings.perAppTargets;
-      // The first shown server with that configuration, before hidden ones.
+      // The first shown server with that configuration, not a hidden one.
       expect(targets['telegram.exe'], 'node:${restoredID(device, 'other-a')}');
-      // A server only hidden in the backup is taken when no shown one has it.
-      expect(targets['game.exe'], 'node:${restoredID(device, 'other-h')}');
+      // A server only hidden in the backup is no target: per-app routing
+      // compiles shown servers alone, so every Connect would fail for it.
+      expect(targets['game.exe'], 'routing');
       expect(targets['mail.exe'], 'direct');
       expect(device.settings.perAppProcesses, [
         'telegram.exe',
         'game.exe',
         'mail.exe',
       ]);
+      // What Connect checks: no target names a server that is not there.
+      expect(device.missingPerAppTargets(device.settings), isEmpty);
+      expect(
+        device
+            .perAppTargets(device.settings)
+            .map((target) => [target['process'], target['target']]),
+        [
+          ['telegram.exe', 'server'],
+          ['game.exe', 'routing'],
+          ['mail.exe', 'direct'],
+        ],
+      );
     });
 
     test('of the device itself follows the backup\'s IDs as before, '
@@ -666,6 +679,41 @@ void main() {
         'game.exe': 'routing',
       });
       expect(device.settings.perAppProcesses, ['telegram.exe', 'game.exe']);
+    });
+
+    // Only the core's refusal means a server matches none. Any other error
+    // turned the app's server into the routing rules without a trace.
+    test('an error other than the core refusing a configuration fails the '
+        'restore', () {
+      final device = DesktopCatalog(
+        {
+          ...DesktopCatalog.empty(),
+          'subscriptions': [
+            source('mine', [node('device-a', 'a.example')]),
+          ],
+          'settings': TunnelSettings(
+            xrayTunEnabled: true,
+            perAppMode: 'bypass',
+            perAppProcesses: ['telegram.exe'],
+            perAppTargets: {'telegram.exe': 'node:device-a'},
+          ).toMap(),
+        },
+        (method, payload) async => throw StateError(method),
+        (operation, payload) => throw StateError('$operation fixture'),
+      );
+      final backup = catalogOf([
+        source('other', [node('other-a', 'a.example')]),
+      ]).backup().document;
+      expect(
+        () => device.restoreBackup(backup),
+        throwsA(
+          isA<StateError>().having(
+            (error) => error.message,
+            'message',
+            'catalogIdentity fixture',
+          ),
+        ),
+      );
     });
   });
 

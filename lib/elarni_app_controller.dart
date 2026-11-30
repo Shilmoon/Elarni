@@ -33,6 +33,20 @@ extension _HomeController on _ElarniHomeState {
     if (issue.code == 'storage_unavailable') _checkStorage();
   }
 
+  /// Notes the local port failure [error] names, which the window's own
+  /// operation says, so recovery's status does not say it again.
+  void _saidListener(Object error) {
+    if (error is PlatformException && error.code == 'listener_unavailable')
+      _listenerSaid = (port: error.details, reason: error.message);
+  }
+
+  /// A connection that came up, or one that was stopped, ends a local port's
+  /// streak: that port failing again later is said again.
+  void _endListenerStreak(TunnelState state) {
+    if (state == TunnelState.connected || state == TunnelState.disconnected)
+      _listenerSaid = null;
+  }
+
   /// Whether [error] says the desktop core's catalog could not be read or
   /// saved; then the core is asked why, which words the message.
   bool _storageFailed(Object error) {
@@ -143,16 +157,18 @@ extension _HomeController on _ElarniHomeState {
       // A connect the window did not start (a saved connection, recovery)
       // failed on a local port; only this status says which one and why.
       // Recovery retries it, so the window says so when the port or why
-      // first shows, not at every retry.
-      if (value['listener'] case final Map listener
-          when previous['listener'] is! Map ||
-              (previous['listener']! as Map)['port'] != listener['port'] ||
-              (previous['listener']! as Map)['reason'] != listener['reason'])
-        _set(
-          () => _recordIssue(
-            ConnectionIssue.listenerPort(listener['port'], listener['reason']),
-          ),
-        );
+      // first shows, not at every retry, nor after its own Connect said it.
+      if (value['listener'] case final Map listener) {
+        final failure = (port: listener['port'], reason: listener['reason']);
+        if (failure != _listenerSaid) {
+          _listenerSaid = failure;
+          _set(
+            () => _recordIssue(
+              ConnectionIssue.listenerPort(failure.port, failure.reason),
+            ),
+          );
+        }
+      }
       if (changed && value['status'] == 'selected')
         await _refreshSubscriptions();
     } on Object {
@@ -911,6 +927,8 @@ extension _HomeController on _ElarniHomeState {
   Future<bool> _saveSettings(
     TunnelSettings value, {
     void Function(ConnectionIssue issue)? refused,
+    // The caller keeps _busy set across this save and what follows it.
+    bool held = false,
   }) async {
     if (!_settingsLoaded) {
       // The change was made on defaults; show the stored settings instead.
@@ -937,7 +955,7 @@ extension _HomeController on _ElarniHomeState {
       return false;
     }
     _set(() {
-      _busy = true;
+      if (!held) _busy = true;
       _message = null;
     });
     try {
@@ -951,6 +969,7 @@ extension _HomeController on _ElarniHomeState {
     } on Object catch (error) {
       if (mounted) {
         final issue = ConnectionIssue.from(error);
+        _saidListener(error);
         if (refused != null) {
           refused(issue);
         } else {
@@ -970,7 +989,7 @@ extension _HomeController on _ElarniHomeState {
       await _refreshSettings();
       return false;
     } finally {
-      if (mounted) _set(() => _busy = false);
+      if (mounted && !held) _set(() => _busy = false);
     }
   }
 
@@ -1531,11 +1550,14 @@ extension _HomeController on _ElarniHomeState {
   Future<bool> _saveSubscription(
     Future<SubscriptionSnapshot> Function() save,
     String failure, {
-    // A refused delete or hide says why, when the backend names a known reason.
-    bool sayWhy = false,
+    // Words a refused delete or hide by the backend's reason; [failure]
+    // otherwise.
+    Future<String> Function(Object error)? why,
+    // The caller keeps _busy set across this save and what follows it.
+    bool held = false,
   }) async {
     _set(() {
-      _busy = true;
+      if (!held) _busy = true;
       _message = null;
     });
     try {
@@ -1543,11 +1565,11 @@ extension _HomeController on _ElarniHomeState {
       if (mounted) _set(() => _applySnapshot(value));
       return true;
     } on Object catch (error) {
-      if (mounted)
-        _set(() => _message = sayWhy ? _failedWhy(error, failure) : failure);
+      final message = why == null || !mounted ? failure : await why(error);
+      if (mounted) _set(() => _message = message);
       return false;
     } finally {
-      if (mounted) _set(() => _busy = false);
+      if (mounted && !held) _set(() => _busy = false);
     }
   }
 
@@ -1565,6 +1587,7 @@ extension _HomeController on _ElarniHomeState {
       _busy = true;
       if (_state == TunnelState.connected) _state = TunnelState.reconnecting;
       _message = null;
+      _connectNotice = null;
     });
     final revision = _stateRevision;
     try {
@@ -1575,12 +1598,18 @@ extension _HomeController on _ElarniHomeState {
           _state = _parseState(value.state);
           _stateAvailable = true;
           _lastKnownState = _state;
-          _message = null;
+          _endListenerStreak(_state);
+          // A notice the backend sent while the tunnel restarted on the new
+          // server stays, as after Connect.
+          _message = _connectNotice;
         });
       }
     } on Object catch (error) {
       if (!mounted || revision != _stateRevision) return;
-      _set(() => _recordIssue(ConnectionIssue.from(error)));
+      _set(() {
+        _saidListener(error);
+        _recordIssue(ConnectionIssue.from(error));
+      });
       await _refreshState();
       if (!mounted || revision != _stateRevision) return;
       await _refreshSubscriptions();
@@ -1622,6 +1651,7 @@ extension _HomeController on _ElarniHomeState {
           _state = _parseState(state);
           _stateAvailable = true;
           _lastKnownState = _state;
+          _endListenerStreak(_state);
           // A notice the backend sent while connecting stays.
           _message = _connectNotice;
         });
@@ -1659,6 +1689,7 @@ extension _HomeController on _ElarniHomeState {
           _connectFailed = true;
           _state = TunnelState.failed;
           _stateAvailable = false;
+          _saidListener(error);
           _recordIssue(ConnectionIssue.from(error));
         });
         await _refreshState();
@@ -1685,6 +1716,7 @@ extension _HomeController on _ElarniHomeState {
           _state = _parseState(state);
           _stateAvailable = true;
           _lastKnownState = _state;
+          _endListenerStreak(_state);
           _message = null;
         });
         await _pollTransition(revision);
@@ -1714,6 +1746,7 @@ extension _HomeController on _ElarniHomeState {
       if (!mounted || revision != _stateRevision || onlyWhenIdle && _busy)
         return;
       final state = _parseState(value);
+      _endListenerStreak(state);
       final liveness = state == TunnelState.connected
           ? widget.tunnelControl.liveness
           : null;

@@ -436,6 +436,11 @@ class _ElarniHomeState extends State<ElarniHome> {
   Map<String, String> _inboundLogin = const {};
   bool _showInboundPassword = false, _loginNoticeHidden = false;
   Map<String, Object?> _automation = {};
+  // The local port failure the window last said, after its own operation or
+  // from recovery's status. Each is said once, until a connection comes up or
+  // is stopped: every start clears the port from the status, so its absence
+  // does not end the streak.
+  ({Object? port, Object? reason})? _listenerSaid;
   final List<ConnectionIssue> _recentIssues = [];
   String? _message;
   // The last backend notice since the latest Connect began, which that

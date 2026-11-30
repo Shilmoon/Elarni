@@ -1,6 +1,9 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:elarni/desktop_integration.dart';
 import 'package:elarni/elarni_app.dart';
 import 'package:elarni/tunnel_channel.dart';
 import 'support/fake_tunnel_control.dart';
@@ -16,29 +19,30 @@ SubscriptionNode _node(String id, String name, {bool selected = false}) =>
       selected: selected,
     );
 
-SubscriptionSnapshot _fixture({bool local = true}) => SubscriptionSnapshot(
-  selectedNodeId: 'a',
-  subscriptions: [
-    SubscriptionGroup(
-      id: 'source',
-      name: 'Personal subscription',
-      status: 'ready',
-      isLocal: local,
-      nodes: [
-        _node('a', 'Current server', selected: true),
-        _node('b', 'Replacement server'),
-        _node('c', 'Spare server'),
+SubscriptionSnapshot _fixture({bool local = true, String selected = 'a'}) =>
+    SubscriptionSnapshot(
+      selectedNodeId: selected,
+      subscriptions: [
+        SubscriptionGroup(
+          id: 'source',
+          name: 'Personal subscription',
+          status: 'ready',
+          isLocal: local,
+          nodes: [
+            _node('a', 'Current server', selected: selected == 'a'),
+            _node('b', 'Replacement server', selected: selected == 'b'),
+            _node('c', 'Spare server', selected: selected == 'c'),
+          ],
+        ),
+        SubscriptionGroup(
+          id: 'other',
+          name: 'Work subscription',
+          status: 'ready',
+          isLocal: true,
+          nodes: [_node('w', 'Work server')],
+        ),
       ],
-    ),
-    SubscriptionGroup(
-      id: 'other',
-      name: 'Work subscription',
-      status: 'ready',
-      isLocal: true,
-      nodes: [_node('w', 'Work server')],
-    ),
-  ],
-);
+    );
 
 const _targets = {
   'C:/Apps/Telegram/telegram.exe': 'node:b',
@@ -59,20 +63,26 @@ final _settings = TunnelSettings(
 final class _DeleteControl extends FakeTunnelControl {
   final calls = <String>[];
   final saved = <Map<String, String>>[];
-  // Thrown by the next saves, in turn.
-  final saveFailures = <Object>[];
+  // Thrown by the next saves, in turn; null lets that save through.
+  final saveFailures = <Object?>[];
   Object? deleteFailure;
+  // Runs as each save or delete begins.
+  void Function()? onCall;
 
   @override
   Future<TunnelSettings> updateTunnelSettings(TunnelSettings value) async {
     calls.add('save');
+    onCall?.call();
     saved.add(value.perAppTargets);
-    if (saveFailures.isNotEmpty) throw saveFailures.removeAt(0);
+    if (saveFailures.isNotEmpty) {
+      if (saveFailures.removeAt(0) case final error?) throw error;
+    }
     return settings = value;
   }
 
   Future<SubscriptionSnapshot> _delete(String call) async {
     calls.add(call);
+    onCall?.call();
     if (deleteFailure case final error?) throw error;
     return snapshot;
   }
@@ -272,7 +282,7 @@ void main() {
         expect(
           find.text(
             'Delete failed. Another operation is in progress. '
-            'Wait for it to finish, then retry.',
+            'Wait for it to finish, then delete again.',
           ),
           findsOneWidget,
         );
@@ -280,6 +290,160 @@ void main() {
         await tester.pumpWidget(const SizedBox());
       },
     );
+
+    // The delete and the restore can both fail, as when another operation
+    // holds the core; the apps then stayed on the routing rules unsaid.
+    testWidgets(
+      'a ${kind.name} delete whose apps cannot be given back names them, '
+      'and holds off Connect throughout',
+      (tester) async {
+        final messenger = tester.binding.defaultBinaryMessenger;
+        messenger.setMockMethodCallHandler(
+          DesktopIntegration.channel,
+          (call) async => call.method == 'getPreferences' ? '{}' : null,
+        );
+        addTearDown(
+          () => messenger.setMockMethodCallHandler(
+            DesktopIntegration.channel,
+            null,
+          ),
+        );
+        Future<void> trayConnect() async {
+          const channel = DesktopIntegration.channel;
+          await messenger.handlePlatformMessage(
+            channel.name,
+            channel.codec.encodeMethodCall(
+              const MethodCall('action', 'connect'),
+            ),
+            null,
+          );
+        }
+
+        final control = await _open(tester);
+        control
+          ..deleteFailure = PlatformException(code: 'busy')
+          ..saveFailures.addAll([null, PlatformException(code: 'busy')])
+          // A tray Connect as each step begins.
+          ..onCall = () => unawaited(trayConnect());
+        await _ask(tester, kind);
+        await _confirm(tester);
+        expect(control.calls, ['save', expected.call, 'save']);
+        expect(control.connectCalls, 0);
+        final moved = {
+          ..._targets,
+          for (final rule in expected.rules) rule: 'routing',
+        };
+        expect(control.settings.perAppTargets, moved);
+        expect(
+          find.text(
+            'Delete failed. Another operation is in progress. Wait for it to '
+            'finish, then delete again. Per-app routing was not restored: '
+            '${expected.apps} still follow the routing rules. Choose their '
+            'server again in Per-app routing.',
+          ),
+          findsOneWidget,
+        );
+        // Once it ends, the tray's Connect goes through.
+        control.onCall = null;
+        await trayConnect();
+        await tester.pumpAndSettle();
+        expect(control.connectCalls, 1);
+        expect(tester.takeException(), isNull);
+        await tester.pumpWidget(const SizedBox());
+      },
+    );
+  }
+
+  // A refusal said the Connect text for its code, which sent the user to the
+  // wrong fix. The backend keeps the selected server and a subscription's
+  // last one, and refuses a server already gone the same way; the window
+  // offers none of these, so only a list out of date sends one. [selected]
+  // is the backend's selection by the time of the delete: the tray or a
+  // failover can select one of the servers being deleted.
+  for (final (name, kind, local, error, selected, text) in [
+    (
+      'servers one of which was selected meanwhile',
+      _Delete.servers,
+      true,
+      'invalid_profile',
+      'b',
+      'Delete failed. The selected server cannot be deleted: select another '
+          'server first.',
+    ),
+    (
+      'a server selected meanwhile',
+      _Delete.server,
+      false,
+      'invalid_profile',
+      'b',
+      'Hide failed. The selected server cannot be hidden: select another '
+          'server first.',
+    ),
+    (
+      'a server the backend no longer has',
+      _Delete.server,
+      true,
+      'invalid_profile',
+      'a',
+      'Delete failed: the server list changed meanwhile. Check it, then '
+          'delete again.',
+    ),
+    (
+      'servers the backend no longer has',
+      _Delete.servers,
+      false,
+      'invalid_profile',
+      'a',
+      'Hide failed: the server list changed meanwhile. Check it, then hide '
+          'again.',
+    ),
+    (
+      'a server, stopped by another action,',
+      _Delete.server,
+      true,
+      'cancelled',
+      'a',
+      'Delete was stopped by another action, and nothing was deleted. Delete '
+          'again.',
+    ),
+    (
+      'a server, while another operation runs,',
+      _Delete.server,
+      false,
+      'busy',
+      'a',
+      'Hide failed. Another operation is in progress. Wait for it to finish, '
+          'then hide again.',
+    ),
+    // The subscription's own delete has no such reason: it is already gone.
+    (
+      'a subscription already gone',
+      _Delete.subscription,
+      true,
+      'invalid_profile',
+      'a',
+      'Delete failed.',
+    ),
+  ]) {
+    testWidgets('a refused ${local ? 'delete' : 'hide'} of $name says why in '
+        'words about it', (tester) async {
+      final control = await _open(tester, local: local);
+      control
+        ..deleteFailure = PlatformException(code: error)
+        ..onCall = () {
+          if (control.calls.last.startsWith('delete'))
+            control.snapshot = _fixture(local: local, selected: selected);
+        };
+      await _ask(tester, kind, local: local);
+      await _confirm(tester, local: local);
+      expect(find.text(text), findsOneWidget);
+      expect(find.textContaining('selected configuration'), findsNothing);
+      expect(find.textContaining('manual action'), findsNothing);
+      // Moved apps are given back.
+      expect(control.settings.perAppTargets, _targets);
+      expect(tester.takeException(), isNull);
+      await tester.pumpWidget(const SizedBox());
+    });
   }
 
   testWidgets(

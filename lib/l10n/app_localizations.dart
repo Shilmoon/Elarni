@@ -587,7 +587,7 @@ abstract class AppLocalizations {
   /// No description provided for @issueListenerPortUnavailable.
   ///
   /// In en, this message translates to:
-  /// **'Port {port} is occupied or unavailable. Choose another listener port.'**
+  /// **'Port {port} is occupied or unavailable. Close the program that uses it, or choose another port in Settings › Connection, under Local proxy.'**
   String issueListenerPortUnavailable(int port);
 
   /// No description provided for @issueListenerPortReserved.
@@ -5053,6 +5053,60 @@ abstract class AppLocalizations {
   /// In en, this message translates to:
   /// **'Per-app routing sends these apps through it: {apps}. They will follow the routing rules instead.'**
   String perAppTargetsFollowRouting(String apps);
+
+  /// No description provided for @perAppTargetsNotRestored.
+  ///
+  /// In en, this message translates to:
+  /// **'Per-app routing was not restored: {apps} still follow the routing rules. Choose their server again in Per-app routing.'**
+  String perAppTargetsNotRestored(String apps);
+
+  /// No description provided for @deleteSelectedRefused.
+  ///
+  /// In en, this message translates to:
+  /// **'Delete failed. The selected server cannot be deleted: select another server first.'**
+  String get deleteSelectedRefused;
+
+  /// No description provided for @hideSelectedRefused.
+  ///
+  /// In en, this message translates to:
+  /// **'Hide failed. The selected server cannot be hidden: select another server first.'**
+  String get hideSelectedRefused;
+
+  /// No description provided for @deleteServersChanged.
+  ///
+  /// In en, this message translates to:
+  /// **'Delete failed: the server list changed meanwhile. Check it, then delete again.'**
+  String get deleteServersChanged;
+
+  /// No description provided for @hideServersChanged.
+  ///
+  /// In en, this message translates to:
+  /// **'Hide failed: the server list changed meanwhile. Check it, then hide again.'**
+  String get hideServersChanged;
+
+  /// No description provided for @deleteBusy.
+  ///
+  /// In en, this message translates to:
+  /// **'Delete failed. Another operation is in progress. Wait for it to finish, then delete again.'**
+  String get deleteBusy;
+
+  /// No description provided for @hideBusy.
+  ///
+  /// In en, this message translates to:
+  /// **'Hide failed. Another operation is in progress. Wait for it to finish, then hide again.'**
+  String get hideBusy;
+
+  /// No description provided for @deleteCancelled.
+  ///
+  /// In en, this message translates to:
+  /// **'Delete was stopped by another action, and nothing was deleted. Delete again.'**
+  String get deleteCancelled;
+
+  /// No description provided for @hideCancelled.
+  ///
+  /// In en, this message translates to:
+  /// **'Hide was stopped by another action, and nothing was hidden. Hide again.'**
+  String get hideCancelled;
 
   /// No description provided for @hideServerQuestion.
   ///

@@ -2028,6 +2028,50 @@ void main() {
     });
   }
 
+  // A server switch restarts the tunnel, which sends the same notice; the
+  // switch cleared it as soon as it returned.
+  testWidgets('a per_app_target_unresolved notice sent while switching '
+      'servers stays', (tester) async {
+    final control = FakeTunnelControl()..phase = 'connected';
+    control.onSelect = () async {
+      control.importListener?.call('per_app_target_unresolved');
+      return NodeSelectionResult(
+        state: 'connected',
+        subscriptions: control.snapshot,
+      );
+    };
+    await pumpApp(tester, control, windows: true);
+    // A notice from before the switch is not shown again after it.
+    control.importListener?.call('managed_list_missing');
+    await tester.pumpAndSettle();
+    final node = find.descendant(
+      of: find.byKey(const ValueKey('node:b')),
+      matching: find.text('Node B'),
+    );
+    await reveal(tester, node);
+    await tester.tap(node);
+    await tester.pumpAndSettle();
+    expect(control.selectedIDs, ['b']);
+    expect(
+      find.text(
+        'A server that an app is routed through could not be found by its '
+        'address. That app has no network until you reconnect or choose '
+        'another server for it in Per-app routing.',
+      ),
+      findsOneWidget,
+    );
+    expect(find.textContaining('domain list'), findsNothing);
+    // A switch without a notice ends with no message.
+    control.onSelect = null;
+    await reveal(tester, node);
+    await tester.tap(node);
+    await tester.pumpAndSettle();
+    expect(control.selectedIDs, ['b', 'b']);
+    expect(find.byTooltip('Dismiss message'), findsNothing);
+    expect(tester.takeException(), isNull);
+    await tester.pumpWidget(const SizedBox());
+  });
+
   testWidgets('a Connect without a notice ends with no message', (
     tester,
   ) async {
@@ -3167,7 +3211,9 @@ void main() {
     expect(find.textContaining('native text'), findsNothing);
     // The port the platform names is said in the interface's own words.
     const named =
-        'Port 10808 is occupied or unavailable. Choose another listener port.';
+        'Port 10808 is occupied or unavailable. Close the program that uses '
+        'it, or choose another port in Settings › Connection, under Local '
+        'proxy.';
     control.onUpdate = (_) async => throw PlatformException(
       code: 'listener_unavailable',
       message: 'native text',
@@ -3234,8 +3280,9 @@ void main() {
           message: 'native text',
           details: 10808,
         ),
-        'Not saved. Port 10808 is occupied or unavailable. Choose another '
-            'listener port. Your draft is kept.',
+        'Not saved. Port 10808 is occupied or unavailable. Close the program '
+            'that uses it, or choose another port in Settings › Connection, '
+            'under Local proxy. Your draft is kept.',
       ),
       // Without a known cause, the editor's own text.
       (
@@ -3310,6 +3357,9 @@ void main() {
   testWidgets('recovery names a local port it cannot use once per port', (
     tester,
   ) async {
+    // The window polls the connection state, as on a desktop whose host
+    // answers.
+    answerDesktopHost(tester);
     final control = FakeTunnelControl()
       ..phase = 'failed'
       ..automation = {
@@ -3331,9 +3381,13 @@ void main() {
       matching: find.text(text),
     );
     const port10891 =
-        'Port 10891 is occupied or unavailable. Choose another listener port.';
+        'Port 10891 is occupied or unavailable. Close the program that uses '
+        'it, or choose another port in Settings › Connection, under Local '
+        'proxy.';
     const port10892 =
-        'Port 10892 is occupied or unavailable. Choose another listener port.';
+        'Port 10892 is occupied or unavailable. Close the program that uses '
+        'it, or choose another port in Settings › Connection, under Local '
+        'proxy.';
     const connectionFailed =
         'The selected server could not establish working access. Retry this '
         'server and check its configuration or subscription.';
@@ -3390,8 +3444,8 @@ void main() {
     await tester.pumpAndSettle();
     await closeSettings(tester);
 
-    // A start that gets past the ports ends the streak without a word; the
-    // port failing again later is said again.
+    // Every start clears the port from the status until it fails on it
+    // again, so a status without it does not end the streak.
     await tester.tap(dismiss);
     await tester.pumpAndSettle();
     control.automation = {
@@ -3406,7 +3460,67 @@ void main() {
       'attempts': 11,
       'listener': {'port': 10892, 'reason': 'taken'},
     });
+    expect(dismiss, findsNothing);
+
+    // A connection that comes up ends it without a word; the port failing
+    // again later is said again.
+    control.phase = 'connected';
+    control.automation = {
+      ...control.automation,
+      'status': 'selected',
+      'attempts': 0,
+    }..remove('listener');
+    await poll({});
+    expect(dismiss, findsNothing);
+    control.phase = 'failed';
+    await poll({
+      'status': 'listener_unavailable',
+      'attempts': 1,
+      'listener': {'port': 10892, 'reason': 'taken'},
+    });
     expect(find.text(port10892), findsOneWidget);
+  });
+
+  // The window's own Connect said the port, and the next recovery poll said
+  // it again: a dismissed message came back, replacing any shown since.
+  testWidgets('a port the window\'s Connect named is not said again by '
+      'recovery', (tester) async {
+    final control = FakeTunnelControl()
+      ..phase = 'failed'
+      ..onConnect = () => Future.error(
+        PlatformException(
+          code: 'listener_unavailable',
+          message: 'reserved',
+          details: 10890,
+        ),
+      );
+    await pumpApp(tester, control);
+    await tester.tap(find.text('Connect'));
+    await tester.pumpAndSettle();
+    expect(find.text(reservedPort10890), findsOneWidget);
+    await tester.tap(find.byTooltip('Dismiss message'));
+    await tester.pumpAndSettle();
+    // Recovery's next attempt fails on the same port.
+    control.automation = {
+      ...control.automation,
+      'status': 'listener_unavailable',
+      'attempts': 1,
+      'listener': {'port': 10890, 'reason': 'reserved'},
+    };
+    for (var i = 0; i < 3; i++) {
+      await tester.pump(const Duration(seconds: 5));
+      await tester.pumpAndSettle();
+      expect(find.byTooltip('Dismiss message'), findsNothing, reason: '$i');
+    }
+    // Nor after a status without the port, as while the next start runs.
+    final status = control.automation;
+    control.automation = {};
+    await tester.pump(const Duration(seconds: 5));
+    await tester.pumpAndSettle();
+    control.automation = status;
+    await tester.pump(const Duration(seconds: 5));
+    await tester.pumpAndSettle();
+    expect(find.byTooltip('Dismiss message'), findsNothing);
   });
 
   testWidgets('Advanced settings choose the TLS fingerprint', (tester) async {
@@ -3692,6 +3806,49 @@ void main() {
     await restore();
     expect(control.restoredPasswords, hasLength(2));
     expect(find.text(restored), findsOneWidget);
+    expect(tester.takeException(), isNull);
+  });
+
+  // With Per-app routing off, targets left from before routed no app through
+  // a server, but the message said they had been.
+  testWidgets('a restore names no app while Per-app routing is off', (
+    tester,
+  ) async {
+    final control = _RestoringControl()
+      ..settings = const TunnelSettings(
+        xrayTunEnabled: true,
+        perAppMode: 'off',
+        perAppProcesses: ['children:game.exe'],
+        perAppTargets: {'children:game.exe': 'node:b'},
+      );
+    control.restored = control.settings.copyWith(
+      perAppTargets: {'children:game.exe': 'routing'},
+    );
+    await pumpApp(tester, control, windows: true);
+    await openSettings(tester);
+    await selectCategory(tester, SettingsCategory.backup);
+    final button = find.widgetWithText(OutlinedButton, 'Restore');
+    await tester.ensureVisible(button);
+    await tester.tap(button);
+    await tester.pumpAndSettle();
+    await tester.enterText(
+      find.descendant(
+        of: find.byType(AlertDialog),
+        matching: find.byType(TextField),
+      ),
+      'synthetic backup password',
+    );
+    await tester.tap(find.text('Choose backup and restore'));
+    await tester.pumpAndSettle();
+    expect(control.restoredPasswords, hasLength(1));
+    expect(
+      find.text(
+        'Backup restored. Refresh subscription and routing data before '
+        'connecting.',
+      ),
+      findsOneWidget,
+    );
+    expect(find.textContaining('game.exe'), findsNothing);
     expect(tester.takeException(), isNull);
   });
 

@@ -223,10 +223,15 @@ final class DesktopProxy {
   // The addresses each server name last resolved to, for starts under a kept
   // kill switch.
   final _hostAddresses = <String, List<InternetAddress>>{};
-  // Where the OS proxy was last sent, and the listener port the last start
-  // could not use, with why.
+  // Where the OS proxy was last sent, and the listener port the current start
+  // could not use, with why: every Connect, start and Disconnect clears it, so
+  // a later failure for another reason is not taken for this one.
   int? _proxyPort;
   ({int port, String reason})? _listenerFailure;
+  // The failure the log last has a line for, and that line's seq. Retries
+  // that fail the same way add none until Disconnect or a start that gets
+  // past the ports.
+  ({int port, String reason, int seq})? _listenerLogged;
   Future<CatalogMap>? _disconnecting;
   Future<Process>? _process, _lease;
   StreamIterator<List<int>>? _leaseOutput;

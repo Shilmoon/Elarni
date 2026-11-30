@@ -168,7 +168,9 @@ void main() {
         'for itself. Choose another port in Settings › Connection, under '
         'Local proxy.';
     const named =
-        'Port 10891 is occupied or unavailable. Choose another listener port.';
+        'Port 10891 is occupied or unavailable. Close the program that uses '
+        'it, or choose another port in Settings › Connection, under Local '
+        'proxy.';
     const generic =
         'A local proxy port is occupied or unavailable. Close the conflicting '
         'app or change the listener port in Connection settings.';
@@ -204,7 +206,9 @@ void main() {
     );
     expect(
       ConnectionIssue.from(failure(10891, 'taken')).description,
-      'Порт 10891 занят или недоступен. Выберите другой порт.',
+      'Порт 10891 занят или недоступен. Закройте программу, которая его '
+      'использует, или выберите другой порт в «Настройки › Подключение», в '
+      'разделе «Локальный прокси».',
     );
     expect(
       ConnectionIssue.from(failure(null, 'reserved')).description,
