@@ -514,9 +514,11 @@ class Repository(private val app: ElarniApplication) {
         // OutOfMemoryError is no Exception; the process must outlive a catalog too large for the heap.
         try { candidate.validateNodes { check(generation) } } catch (_: OutOfMemoryError) { throw AppFailure("input_too_large") }
         val wasRunning = engine.running
-        // A server an app is pinned to can leave with a refresh. That fails the next Connect, which names the app's
-        // rule; it must not fail the refresh, so the running tunnel then stays as it is, even when the refresh also
-        // took the selected server. Another change that would restart the tunnel without that server fails instead.
+        // A delete or hide gives the apps routed through its servers the routing rules in the same change, and a restore
+        // those whose server the backup lacks, so only a refresh leaves an app's target without its server. The refresh
+        // says so, naming the app, and must not fail: the running tunnel then stays as it is, even when the refresh also
+        // took the selected server. The next Connect fails, and its message names the app. Another change that would
+        // restart the tunnel without that server fails instead.
         fun runtime(catalog: Catalog) = try { Catalog.canonical(catalog.compile(catalog.selected, app)) }
             catch (error: AppFailure) { if (error.code != "per_app_target_missing") throw error; null }
         val next by lazy { runtime(candidate) }
@@ -577,9 +579,15 @@ class Repository(private val app: ElarniApplication) {
             throw error
         }
     }
-    /** The result of a refresh that applied, which says when it replaced the selected server [before], one now gone. */
-    private fun replacing(before: String, refresh: () -> JSONObject) =
-        refresh().also { if (catalog.replacedSelection(before)) it.put("selectedServerReplaced", true) }
+    /** The result of a refresh that applied, which says when it replaced the selected server [before], one now gone, and
+     *  names the apps whose server it took ("perAppTargetsLeft"); one whose server was gone before is not named again. */
+    private fun replacing(before: String, refresh: () -> JSONObject): JSONObject {
+        val dangling = catalog.danglingTargets()
+        return refresh().also { result ->
+            if (catalog.replacedSelection(before)) result.put("selectedServerReplaced", true)
+            catalog.danglingTargets().filter { it !in dangling }.takeIf { it.isNotEmpty() }?.let { result.put("perAppTargetsLeft", JSONArray(it)) }
+        }
+    }
     private fun canonicalRouting(value: Catalog) = Catalog.canonical(obj("settings" to Settings.runtime(value.settings), "routes" to JSONArray(value.routes.map { obj("id" to it.string("id"), "enabled" to it.optBoolean("enabled", true), "model" to it.mapObject("routeModel"), "assets" to it.string("assetRevision")) }), "assignments" to value.assignments))
     /** [unless] is asked once the command has the lock: a command that waited for it does not start after its Cancel. */
     suspend fun execute(command: String, args: JSONObject = JSONObject(), unless: () -> Boolean = { false }): JSONObject = withContext(Dispatchers.IO) {
@@ -796,6 +804,8 @@ class Repository(private val app: ElarniApplication) {
                     if (source.has("url")) source.put("hiddenNodes", JSONArray(source.objects("hiddenNodes") + candidate.node(nodeID)))
                     source.put("nodes", JSONArray(source.objects("nodes").filter { it.string("id") != nodeID }))
                 }
+                // Hidden or deleted, the server carries no app: an app routed through it follows the routing rules, in this same change.
+                candidate.routeInstead(ids)
             }
             "showNode" -> {
                 val source = candidate.sources.firstOrNull { it.objects("hiddenNodes").any { node -> node.string("id") == id } } ?: throw AppFailure("not_found")
@@ -803,7 +813,7 @@ class Repository(private val app: ElarniApplication) {
                 source.put("hiddenNodes", JSONArray(hidden)).put("nodes", JSONArray(source.objects("nodes") + shown))
             }
             "deleteSource" -> {
-                candidate.source(id)
+                candidate.routeInstead(candidate.source(id).objects("nodes").map { it.string("id") })
                 candidate.data.put("subscriptions", JSONArray(candidate.sources.filter { it.string("id") != id }))
                 candidate.assignments.remove(id)
                 val removed = candidate.routes.filter { it.string("providerSubscriptionId") == id }.map { it.string("id") }.toSet()
@@ -830,7 +840,10 @@ class Repository(private val app: ElarniApplication) {
                 // Requiring a login without a saved one generates it, as on a fresh install.
                 if (args.getJSONObject("settings").optBoolean("inboundAuthEnabled") && candidate.data.optJSONObject("inboundCredentials") == null)
                     candidate.data.put("inboundCredentials", Catalog.generatedLogin())
-                candidate.data.put("settings", Settings.normalize(candidate.settings.merge(args.getJSONObject("settings")), candidate.data.optJSONObject("inboundCredentials")))
+                val saved = candidate.settings
+                candidate.data.put("settings", Settings.normalize(saved.copy().merge(args.getJSONObject("settings")), candidate.data.optJSONObject("inboundCredentials")))
+                // A server target chosen now names a shown server. One a refresh took meanwhile blocks no other save.
+                if (Catalog.newDanglingTargets(saved, candidate.settings, candidate.targetServers).isNotEmpty()) throw AppFailure("per_app_target_missing")
                 candidate.ensureControlKey()
             }
             // Apps that hold the old key stop working until they get this one.
@@ -872,7 +885,10 @@ class Repository(private val app: ElarniApplication) {
                 if (mutable.value.connection in listOf("connected", "connecting", "paused", "disconnecting")) throw AppFailure("disconnect_first")
                 val backup = Native.call("openCatalogBackup", obj("text" to args.getString("text"), "password" to args.getString("password"))).getJSONObject("catalog")
                 Native.call("validateCatalogBackup", obj("catalog" to backup))
-                candidate.restoreBackup(backup)
+                // The apps whose server the backup does not have, which the message after the restore names.
+                val routed = candidate.restoreBackup(backup)
+                check(generation)
+                return apply(candidate, generation).also { if (routed.isNotEmpty()) it.put("perAppTargetsRouted", JSONArray(routed)) }
             }
             else -> throw AppFailure("unsupported_operation")
         }
@@ -965,10 +981,17 @@ class Repository(private val app: ElarniApplication) {
             publish()
         }
     }
-    /** Restarts the core on the current network; a Disconnect or Cancel meanwhile is no failure. */
+    /** Restarts the core on the current network; a Disconnect or Cancel meanwhile is no failure. A per-app server target
+     *  that a refresh took fails the start before it stops the old core, which then carries traffic as before: the state
+     *  stays Connected and says why, as after a change that fails so ([apply]), and no retry can succeed until the target changes. */
     private fun restart(generation: Long) {
         try { state("connecting"); start(catalog, generation); automation.healthy(Automation.clock()); state("connected") }
-        catch (error: Exception) { if (code(error) != "cancelled") { state("failed"); automation.schedule(Automation.clock()); report(error) } }
+        catch (error: Exception) {
+            if (code(error) == "cancelled") return
+            if (code(error) == "per_app_target_missing" && engine.running) state("connected")
+            else { state("failed"); automation.schedule(Automation.clock()) }
+            report(error)
+        }
     }
     /** Follows Android's Block connections without VPN switched while connected, at the 2 s tick: on, it blocks every app the
      *  split tunnel leaves out, so the tunnel is built again with every app in it and the core routes each one by its rule;

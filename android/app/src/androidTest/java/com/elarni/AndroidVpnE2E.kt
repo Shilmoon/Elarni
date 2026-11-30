@@ -557,6 +557,38 @@ class AndroidVpnE2E {
                 assertTrue("Only-listed mode must take the installed app into the tunnel", inTunnel)
                 assertTrue("Other apps must stay out", traffic("b", "tcp", httpPort).contains("direct:elarni-synthetic"))
                 assertFalse(inTunnel)
+                // A refresh that takes a listed app's server keeps the running tunnel. A restart for a listed app removed then
+                // cannot build the tunnel, which fails before the old one stops: the old one still carries traffic, and the
+                // state said Failed.
+                SocksFixture().use { appServer -> HTTPFixture().use { feed ->
+                    feed.body = "socks://127.0.0.1:${upstream.port}#Feed%20kept\nsocks://127.0.0.1:${appServer.port}#Feed%20app%20server"
+                    call("approveSource", obj("token" to call("import", obj("text" to feed.url)).getJSONObject("warning").getString("token")))
+                    val subscription = snapshot().sources.single { it.string("url") == feed.url }.getString("id")
+                    val appNode = snapshot().source(subscription).objects("nodes").single { it.string("name") == "Feed app server" }.getString("id")
+                    call("settings", obj("settings" to obj("perAppMode" to "bypass", "perAppTargets" to obj(listed to "node:$appNode"))))
+                    assertTrue(traffic("a", "tcp", httpPort).contains("proxy:elarni-synthetic"))
+                    assertTrue("The app's own server must carry its traffic", inTunnel && appServer.requests > 0)
+                    feed.body = "socks://127.0.0.1:${upstream.port}#Feed%20kept"
+                    val left = call("refresh", obj("id" to subscription)).strings("perAppTargetsLeft")
+                    assertEquals("connected", repo.state.value.connection)
+                    val kept = tunnel()
+                    val reports = repo.state.value.event
+                    assertTrue(shell("pm uninstall $listed").contains("Success"))
+                    ui.waitUntil(15_000) { repo.state.value.event > reports && repo.state.value.error == "per_app_target_missing" && repo.state.value.connection != "connecting" }
+                    val shown = repo.state.value.connection
+                    assertEquals("The old tunnel stays", kept, tunnel())
+                    assertTrue(Native.call("getXrayState").getBoolean("running"))
+                    assertTrue("The old tunnel still carries traffic (state $shown)", traffic("b", "tcp", httpPort).contains("proxy:elarni-synthetic") && inTunnel)
+                    assertEquals("The state must say what the tunnel does", "connected", shown)
+                    assertEquals("connected", repo.state.value.connection)
+                    assertEquals("The refresh names the app it left without its server", listOf(listed), left)
+                    assertTrue(shell("pm install -r $copy").contains("Success"))
+                    call("settings", obj("settings" to obj("perAppTargets" to JSONObject())))
+                    ui.waitUntil(15_000) { repo.state.value.connection == "connected" && !repo.engine.listedAppsChanged() }
+                    assertTrue("Without its own target the app bypasses the tunnel", traffic("a", "tcp", httpPort).contains("direct:elarni-synthetic"))
+                    assertTrue(traffic("b", "tcp", httpPort).contains("proxy:elarni-synthetic"))
+                    call("deleteSource", obj("id" to subscription))
+                } }
             } finally {
                 if (!installed()) shell("pm install -r $copy")
                 shell("rm $copy")

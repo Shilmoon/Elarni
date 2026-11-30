@@ -548,11 +548,17 @@ class AndroidUIE2E {
         ui.onNodeWithText("Name").performTextReplacement("Held group")
         click("Save")
         ui.waitUntil(5000) { snapshot().source(source).string("name") == "Held group" }
+        // An app routed through one of its servers follows the routing rules once it is gone, and the dialog says so.
+        val app = call("apps").objects("apps").first()
+        call("settings", obj("settings" to obj("perAppMode" to "bypass", "perAppProcesses" to JSONArray(listOf(app.string("package"))),
+            "perAppTargets" to obj(app.string("package") to "node:${snapshot().nodes.single().string("id")}"))))
         ui.onNode(hasText("Held group") and hasClickAction()).performTouchInput { longClick() }
         ui.onNode(hasText("Delete subscription") and inMenu).performClick()
         ui.onNodeWithText("Delete this subscription and its servers?").assertExists()
+        ui.onNode(hasText("Per-app routing sends these apps through it: ${app.string("name")}. They will follow the routing rules.", substring = true) and hasAnyAncestor(isDialog())).assertExists()
         ui.onNode(hasText("Delete") and hasAnyAncestor(isDialog())).performClick()
         ui.waitUntil(5000) { snapshot().sources.isEmpty() }
+        assertEquals("routing", snapshot().settings.getJSONObject("perAppTargets").getString(app.string("package")))
     }
 
     @Test fun countryGroupsAndServerFilters() {
@@ -938,6 +944,21 @@ class AndroidUIE2E {
         ui.waitUntil(10_000) { ui.onAllNodesWithText("Selected apps · 1").fetchSemanticsNodes().isNotEmpty() }
         click("Save changes")
         ui.waitUntil(10_000) { snapshot().settings.strings("perAppProcesses") == listOf(installed) }
+        // Its target, perhaps a server that is gone, could be changed only by unticking it; a row without one stays as it was.
+        val bare = "com.example.elarni.notinstalled.bare"
+        call("settings", obj("settings" to obj("perAppMode" to "bypass", "perAppProcesses" to JSONArray(listOf(installed, missing, bare)), "perAppTargets" to obj(missing to "block"))))
+        click("Per-app routing")
+        ui.waitUntil(10_000) { ui.onAllNodesWithText("Selected apps · 3").fetchSemanticsNodes().isNotEmpty() }
+        list.performScrollToNode(hasTestTag("per-app-target-$missing"))
+        ui.onNode(hasText("Block") and hasAnyAncestor(hasTestTag("per-app-target-$missing"))).assertExists()
+        ui.onNode(hasClickAction() and hasAnyAncestor(hasTestTag("per-app-target-$missing"))).performClick()
+        click("Follow routing rules")
+        ui.onNode(hasText("Follow routing rules") and hasAnyAncestor(hasTestTag("per-app-target-$missing"))).assertExists()
+        list.performScrollToNode(hasTestTag("per-app-missing-$bare"))
+        ui.onAllNodesWithTag("per-app-target-$bare").assertCountEquals(0)
+        click("Save changes")
+        ui.waitUntil(10_000) { snapshot().settings.getJSONObject("perAppTargets").let { it.length() == 1 && it.optString(missing) == "routing" } }
+        assertEquals(listOf(installed, missing, bare), snapshot().settings.strings("perAppProcesses"))
     }
 
     // Packages that share a UID share one rule, and the editor showed each as an app of its own.
@@ -1323,14 +1344,22 @@ class AndroidUIE2E {
             feed.body = "socks://127.0.0.1:18100#Kept%20server\nsocks://127.0.0.1:18101#Unwanted%20server"
             feed.headers = mapOf("profile-title" to "Northwind")
             call("approveSource", obj("token" to call("import", obj("text" to feed.url)).getJSONObject("warning").getString("token")))
+            // An app routed through the server follows the routing rules once it is hidden, and the dialog says so.
+            val app = call("apps").objects("apps").first()
+            val listed = app.string("package")
+            fun target() = snapshot().settings.getJSONObject("perAppTargets").getString(listed)
+            call("settings", obj("settings" to obj("perAppMode" to "bypass", "perAppProcesses" to JSONArray(listOf(listed)),
+                "perAppTargets" to obj(listed to "node:${snapshot().nodes.single { it.string("name") == "Unwanted server" }.string("id")}"))))
             ui.onNode(hasText("Subscriptions") and hasClickAction()).performClick()
             click("Northwind")
             click("Unwanted server")
             ui.onAllNodesWithText("Delete server").assertCountEquals(0)
             click("Hide server")
-            ui.onNodeWithText("Unwanted server stays hidden after refreshes. Show it again from Hidden servers.").assertExists()
+            ui.onNodeWithText("Unwanted server stays hidden after refreshes. Show it again from Hidden servers. " +
+                "Per-app routing sends these apps through it: ${app.string("name")}. They will follow the routing rules.").assertExists()
             click("Hide")
             ui.waitUntil(5000) { snapshot().nodes.map { it.string("name") } == listOf("Kept server") }
+            assertEquals("routing", target())
             click("Northwind")
             val before = feed.requests.get()
             click("Refresh")
@@ -1341,6 +1370,44 @@ class AndroidUIE2E {
             ui.onNode(hasText("Show again") and hasAnySibling(hasText("Unwanted server"))).performClick()
             ui.waitUntil(5000) { snapshot().nodes.map { it.string("name") } == listOf("Kept server", "Unwanted server") }
             ui.onAllNodesWithText("Hidden servers", substring = true).assertCountEquals(0)
+            assertEquals("Showing the server again gives it no app back", "routing", target())
+        }
+    }
+    // A refresh that took an app's server said nothing, and Connect then failed naming no app.
+    @Test fun perAppTargetWhoseServerLeftIsNamedByTheRefreshAndByConnect() {
+        fun shell(command: String) = android.os.ParcelFileDescriptor.AutoCloseInputStream(InstrumentationRegistry.getInstrumentation().uiAutomation
+            .executeShellCommand(command)).bufferedReader().use { it.readText() }
+        HTTPFixture().use { feed ->
+            feed.body = "socks://127.0.0.1:18100#Feed%20selected\nsocks://127.0.0.1:18101#Feed%20app%20server"
+            feed.headers = mapOf("profile-title" to "Northwind")
+            call("approveSource", obj("token" to call("import", obj("text" to feed.url)).getJSONObject("warning").getString("token")))
+            fun fed(name: String) = snapshot().nodes.single { it.string("name") == name }.string("id")
+            call("select", obj("id" to fed("Feed selected")))
+            val app = call("apps").objects("apps").first()
+            val label = app.string("name")
+            call("settings", obj("settings" to obj("perAppMode" to "bypass", "perAppProcesses" to JSONArray(listOf(app.string("package"))),
+                "perAppTargets" to obj(app.string("package") to "node:${fed("Feed app server")}"), "xrayTunEnabled" to true)))
+            // The refresh takes the selected server too: both notices are one message, so neither replaces the other.
+            feed.body = "socks://127.0.0.1:18102#Feed%20replacement"
+            ui.onNode(hasText("Subscriptions") and hasClickAction()).performClick()
+            click("Northwind")
+            click("Refresh")
+            val notice = "The server you had selected is gone from its subscription. Elarni selected another server. " +
+                "$label: its server left the subscription. Choose another target for it in Per-app routing."
+            ui.waitUntil(10_000) { ui.onAllNodesWithText(notice).fetchSemanticsNodes().isNotEmpty() }
+            assertEquals(listOf("Feed replacement"), snapshot().nodes.map { it.string("name") })
+            ui.onAllNodesWithContentDescription("Dismiss").fetchSemanticsNodes().takeIf { it.isNotEmpty() }?.let { ui.onNodeWithContentDescription("Dismiss").performClick() }
+            // Connect fails, and says which app's target to change.
+            shell("appops set ${ui.activity.packageName} ACTIVATE_VPN allow")
+            InstrumentationRegistry.getInstrumentation().uiAutomation.grantRuntimePermission(ui.activity.packageName, android.Manifest.permission.POST_NOTIFICATIONS)
+            ui.onNode(hasText("Home") and hasClickAction()).performClick()
+            click("Connect")
+            val message = "$label uses a server in Per-app routing that no longer exists. Choose another target for it in Per-app routing."
+            ui.waitUntil(20_000) { ui.onAllNodesWithText(message).fetchSemanticsNodes().isNotEmpty() }
+            assertEquals("per_app_target_missing", repo.state.value.error)
+            ui.onNode(hasText("Settings") and hasClickAction()).performClick()
+            click("Backup and repair"); click("Troubleshooting")
+            ui.waitUntil(5000) { ui.onAllNodesWithText(message).fetchSemanticsNodes().isNotEmpty() }
         }
     }
     @Test fun homePullDownRefreshesSubscriptions() {

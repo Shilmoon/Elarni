@@ -26,6 +26,16 @@ class Catalog(val data: JSONObject, private val snapshot: Boolean = false) {
     val selected get() = data.string("selectedNodeId")
     val nodes get() = once("nodes") { sources.flatMap { it.objects("nodes") } }
     val selectedName get() = nodes.firstOrNull { it.string("id") == selected }?.string("name")
+    /** The servers a per-app target can name: the shown ones that a tunnel compiles. */
+    val targetServers get() = once("targetServers") { nodes.filter { it.string("format") == "xrayProfile" }.map { it.string("id") }.toSet() }
+    /** The listed apps whose server target is none of [targetServers]: compiling the tunnel fails for them. */
+    fun danglingTargets() = Catalog.danglingTargets(settings, targetServers)
+    /** Gives the apps routed through [ids], servers that leave the shown ones, the routing rules instead ([Catalog.routeInstead]). */
+    fun routeInstead(ids: Collection<String>) {
+        val value = data.mapObject("settings")
+        val moved = Catalog.routeInstead(value, ids)
+        if (moved !== value) data.put("settings", moved)
+    }
     fun copy() = Catalog(data.copy())
     fun source(id: String) = sources.firstOrNull { it.string("id") == id } ?: throw AppFailure("not_found")
     fun nodeOrNull(id: String): JSONObject? = if (read != null) once("nodeIndex") { nodes.associateBy { it.string("id") } }[id] else nodes.firstOrNull { it.string("id") == id }
@@ -611,8 +621,11 @@ class Catalog(val data: JSONObject, private val snapshot: Boolean = false) {
             } }))
         return Backup(document, excluded)
     }
-    fun restoreBackup(backup: JSONObject) {
+    /** Returns the apps, listed ones in list order first, whose server target the backup does not have or hides: they follow the routing rules now. */
+    fun restoreBackup(backup: JSONObject): List<String> {
         val sourceIDs = mutableMapOf<String, String>(); val nodeIDs = mutableMapOf<String, String>(); val routeIDs = mutableMapOf<String, String>()
+        // A per-app target can name a server of this catalog that the backup holds under another ID; its configuration finds it again below.
+        val previous = sources.flatMap { it.objects("nodes") + it.objects("hiddenNodes") }
         data.put("subscriptions", JSONArray()).put("profiles", JSONArray()).put("assignments", JSONObject()).put("selectedNodeId", JSONObject.NULL)
         backup.objects("subscriptions").forEach { raw ->
             val id = newId(); sourceIDs[raw.getString("id")] = id
@@ -643,13 +656,15 @@ class Catalog(val data: JSONObject, private val snapshot: Boolean = false) {
         backup.mapObject("assignments").let { it.keys().forEach { key -> assignments.put(sourceIDs[key] ?: throw AppFailure("invalid_backup"), routeIDs[it.getString(key)] ?: throw AppFailure("invalid_backup")) } }
         data.put("selectedNodeId", nodeIDs[backup.string("selectedNodeId")] ?: JSONObject.NULL)
             .put("connectionIntent", false).remove("automation")
-        // Settings outlive a restore, but its servers have new IDs. A target the backup lacks fails its app's connect until another is chosen.
-        data.mapObject("settings").optJSONObject("perAppTargets")?.let { targets ->
-            targets.keys().asSequence().toList().forEach { app ->
-                val target = targets.getString(app)
-                if (target.startsWith("node:")) nodeIDs[target.substring(5)]?.let { targets.put(app, "node:$it") }
-            }
-        }
+        // Settings outlive a restore, but its servers have new IDs: each server target follows its server ([restoreTargets]).
+        val targets = data.mapObject("settings").optJSONObject("perAppTargets") ?: return emptyList()
+        // A server's configuration, or null where the core cannot read it: such a server matches none, and the restore goes on.
+        fun identity(node: JSONObject) = try { node.string("format") + "\n" + Native.domain("catalogIdentity", node.getJSONObject("config")).getString("identity") }
+            catch (_: Exception) { null }
+        // The servers a target can name ([targetServers]): a hidden one carries no app.
+        val moved = restoreTargets(targets, nodeIDs, previous, sources.flatMap { it.objects("nodes") }.filter { it.string("format") == "xrayProfile" }, ::identity)
+        val listed = data.mapObject("settings").strings("perAppProcesses")
+        return moved.sortedBy { app -> listed.indexOf(app).let { if (it < 0) Int.MAX_VALUE else it } }
     }
     /** One side of [pairByStableIdentity]: a refresh's position or a stored node, its key, its provider name and its place in the feed. */
     data class Pairing<T>(val value: T, val key: String, val name: String, val order: Int = 0)
@@ -752,6 +767,63 @@ class Catalog(val data: JSONObject, private val snapshot: Boolean = false) {
          */
         fun listedUids(settings: JSONObject, uid: (String) -> Int?): Map<String, Int?>? =
             if (settings.string("perAppMode") == "off") null else settings.strings("perAppProcesses").associateWith(uid)
+        /** The listed apps, each once and in list order, whose target is one of the servers [ids]. With per-app routing off
+         *  too: the targets wait for a mode that sends them. */
+        fun appsRoutedThrough(settings: JSONObject, ids: Collection<String>): List<String> {
+            val targets = settings.optJSONObject("perAppTargets") ?: return emptyList()
+            val servers = ids.mapTo(HashSet()) { "node:$it" }
+            return settings.strings("perAppProcesses").distinct().filter { targets.string(it) in servers }
+        }
+        /** [settings] with every target that names one of the servers [ids] following the routing rules, or [settings]
+         *  itself when none names one. The entry stays: without one, Bypass would send its app around the VPN. */
+        fun routeInstead(settings: JSONObject, ids: Collection<String>): JSONObject {
+            val targets = settings.optJSONObject("perAppTargets") ?: return settings
+            val servers = ids.mapTo(HashSet()) { "node:$it" }
+            val moved = targets.keys().asSequence().filter { targets.string(it) in servers }.toList()
+            if (moved.isEmpty()) return settings
+            val value = settings.copy()
+            value.getJSONObject("perAppTargets").let { next -> moved.forEach { next.put(it, "routing") } }
+            return value
+        }
+        /** The listed apps, in list order, whose server target is none of [servers]: compiling the tunnel fails for them.
+         *  Per-app routing off sends no target. */
+        fun danglingTargets(settings: JSONObject, servers: Set<String>): List<String> {
+            if (settings.string("perAppMode", "off") == "off") return emptyList()
+            val targets = settings.optJSONObject("perAppTargets") ?: return emptyList()
+            return settings.strings("perAppProcesses").distinct().filter { app -> targets.string(app).let { it.startsWith("node:") && it.substring(5) !in servers } }
+        }
+        /** The apps whose server target in [next] is new or changed from [saved] and is none of [servers]. One already saved
+         *  stays: a refresh can take its server, which must not block a save of anything else. */
+        fun newDanglingTargets(saved: JSONObject, next: JSONObject, servers: Set<String>): List<String> {
+            val before = saved.optJSONObject("perAppTargets")
+            val targets = next.optJSONObject("perAppTargets") ?: return emptyList()
+            return targets.keys().asSequence().filter { app ->
+                val target = targets.string(app)
+                target.startsWith("node:") && target != before?.string(app) && target.substring(5) !in servers
+            }.toList()
+        }
+        /**
+         * Points each server target in [targets] at a restored [shown] server, as a target names only a shown one: the one the
+         * backup's own ID names ([nodeIDs]), else the first with the configuration ([identity]) of the device's former server
+         * it named ([previous]); a server whose configuration cannot be read matches none. A server the backup hides is none of
+         * them, even where its ID names it. Any other target follows the routing rules, as after a delete or hide. Returns the
+         * apps whose target that was.
+         */
+        fun restoreTargets(targets: JSONObject, nodeIDs: Map<String, String>, previous: List<JSONObject>, shown: List<JSONObject>,
+            identity: (JSONObject) -> String?): List<String> {
+            val shownIDs = shown.mapTo(HashSet()) { it.string("id") }
+            // Built only when a target needs it.
+            val restored by lazy { HashMap<String, String>().also { found -> shown.forEach { node -> identity(node)?.let { found.putIfAbsent(it, node.string("id")) } } } }
+            val moved = mutableListOf<String>()
+            targets.keys().asSequence().toList().forEach { app ->
+                val target = targets.string(app)
+                if (!target.startsWith("node:")) return@forEach
+                val id = target.substring(5)
+                val found = nodeIDs[id]?.takeIf { it in shownIDs } ?: previous.firstOrNull { it.string("id") == id }?.let(identity)?.let { restored[it] }
+                if (found != null) targets.put(app, "node:$found") else { targets.put(app, "routing"); moved += app }
+            }
+            return moved
+        }
         // Subscriptions, managed lists and geodata retry a failed refresh after 60, 300, then 1800 s.
         fun retryDelay(failures: Int) = listOf(60, 300, 1800)[(failures - 1).coerceIn(0, 2)]
         private val deviceReplies = setOf("hwid_required", "hwid_limit")

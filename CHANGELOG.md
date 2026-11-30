@@ -67,6 +67,16 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
   network for up to 30 seconds; turned off, they stayed in the VPN until the next reconnect. Neither
   was said. Elarni now builds the tunnel again within a few seconds of either switch and says what
   changed: with the setting on, those apps pass through Elarni, which sends them directly.
+- **Android: An app routed through a server that is deleted, hidden or gone is named.** Deleting
+  or hiding a server that Per-app routing sent an app through, or deleting its subscription, left
+  the app's target pointing at nothing, and every Connect then failed with a message that named
+  no app. The confirmation now names those apps, and they follow the routing rules afterwards. A
+  refresh you start that takes such a server says so, Connect's message names the app, and an app
+  that is listed but not installed keeps its target picker. A target for a server that is gone
+  or hidden is refused when saved. Restoring a backup from another device keeps an app's target on
+  the same server; an app whose server the backup lacks or hides follows the routing rules, and the
+  message after the restore names it. A tunnel restart for another network or an app installed
+  or removed that fails this way keeps the connection up, which Home showed as Failed.
 - For contributors: the path-change burst tests of Hysteria, gRPC and TUIC
   (`TestBurstOfPathChangesRetiresOnceMore`) no longer fail on a runner whose timers run late.
   They sent ten signals over 90% of one check whatever the time taken, and a signal sent after

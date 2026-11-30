@@ -1153,9 +1153,85 @@ class AndroidE2E {
         assertNotEquals(second, restored)
         assertEquals("Second Android server", snapshot().node(restored).getString("name"))
         assertTrue(outbound(snapshot(), apps[1]).toString().contains("18081"))
-        // Without its server the app has nowhere to go, so connecting fails instead of sending it another way.
-        call("deleteNode", obj("id" to restored))
-        assertEquals("per_app_target_missing", expectFailure { snapshot().let { it.compile(it.selected, ui.activity) } })
+        // A backup made on another device names its servers by IDs that this device's targets do not use: restored again,
+        // this backup is one. A target finds the restored server with its server's configuration; one whose server the
+        // backup lacks follows the routing rules, and the message after the restore names its app.
+        call("import", obj("text" to link("Third Android server", 18082)))
+        val third = snapshot().nodes.single { it.getString("name") == "Third Android server" }.getString("id")
+        save(obj(served to "node:$restored", proxied to "node:$third"))
+        val done = java.util.concurrent.CompletableFuture<JSONObject>()
+        ui.runOnUiThread { ui.activity.run("restore", obj("text" to backup, "password" to "synthetic password only"), { done.completeExceptionally(AssertionError("The restore failed: ${repo.state.value.error}")) }) { done.complete(it) } }
+        val result = done.get(30, java.util.concurrent.TimeUnit.SECONDS)
+        assertEquals("The restore names the app it gave the routing rules", listOf(proxied), result.strings("perAppTargetsRouted"))
+        val targets = snapshot().settings.getJSONObject("perAppTargets")
+        val found = targets.getString(served).removePrefix("node:")
+        assertNotEquals("A server of the restored catalog", restored, found)
+        assertEquals("Second Android server", snapshot().node(found).getString("name"))
+        assertTrue(outbound(snapshot(), apps[1]).toString().contains("18081"))
+        assertEquals("routing", targets.getString(proxied))
+        val message = "These apps were routed through servers that are missing or hidden in the backup: ${apps[2].getString("name")}. They follow the routing rules now."
+        runCatching { ui.waitUntil(10_000) { ui.onAllNodesWithText(message).fetchSemanticsNodes().isNotEmpty() } }
+        assertTrue("The message after the restore names the app", ui.onAllNodesWithText(message).fetchSemanticsNodes().isNotEmpty())
+        // Without its server the app follows the routing rules from the same change on, so Connect still works; the entry
+        // stays, or Bypass would send the app around the VPN.
+        call("deleteNode", obj("id" to found))
+        assertEquals("routing", snapshot().settings.getJSONObject("perAppTargets").getString(served))
+        snapshot().let { it.compile(it.selected, ui.activity) }
+    }
+    // Deleting several servers or a subscription, or hiding a server, left an app routed through one of them naming nothing,
+    // and every Connect failed. A save takes only a server that is shown; one a refresh took meanwhile blocks nothing else.
+    @Test fun e_perAppTargetWhoseServerGoesFollowsTheRoutingRules() {
+        HTTPFixture().use { feed ->
+            call("import", obj("text" to link()))
+            call("import", obj("text" to link("Bulk target", 18081)))
+            val local = snapshot().nodes.associate { it.getString("name") to it.getString("id") }
+            call("select", obj("id" to local.getValue("Synthetic Android server")))
+            feed.body = listOf(link("Feed target", 18082), link("Feed hidden", 18083), link("Feed kept", 18084)).joinToString("\n")
+            call("approveSource", obj("token" to call("import", obj("text" to feed.url)).getJSONObject("warning").getString("token")))
+            val subscription = snapshot().sources.single { it.string("url") == feed.url }.getString("id")
+            fun fed(name: String) = snapshot().source(subscription).objects("nodes").single { it.getString("name") == name }.getString("id")
+            val app = call("apps").objects("apps").first().getString("package")
+            fun target(value: String) = call("settings", obj("settings" to obj("perAppMode" to "bypass", "perAppProcesses" to JSONArray(listOf(app)), "perAppTargets" to obj(app to value))))
+            fun saved() = snapshot().settings.getJSONObject("perAppTargets").getString(app)
+            fun compiles() = snapshot().let { it.compile(it.selected, ui.activity) }
+            assertEquals("A server that does not exist", "per_app_target_missing", expectFailure { target("node:not-a-server") })
+            assertFalse(snapshot().settings.getJSONObject("perAppTargets").has(app))
+            target("node:${local.getValue("Bulk target")}")
+            call("deleteNodes", obj("ids" to JSONArray(listOf(local.getValue("Bulk target")))))
+            assertEquals("routing", saved())
+            compiles()
+            val hidden = fed("Feed hidden")
+            target("node:$hidden")
+            call("deleteNode", obj("id" to hidden))
+            assertEquals("A hidden server carries no app", "routing", saved())
+            compiles()
+            assertEquals("A hidden server cannot be chosen", "per_app_target_missing", expectFailure { target("node:$hidden") })
+            call("showNode", obj("id" to hidden))
+            assertEquals("Showing the server again gives it no app back", "routing", saved())
+            // A refresh that takes the server keeps the target, as it keeps a running tunnel, and names the app.
+            target("node:${fed("Feed target")}")
+            val gone = saved()
+            feed.body = listOf(link("Feed hidden", 18083), link("Feed kept", 18084)).joinToString("\n")
+            val refreshed = call("refresh", obj("id" to subscription))
+            assertEquals("The refresh names the app it left without its server", listOf(app), refreshed.strings("perAppTargetsLeft"))
+            assertFalse(refreshed.optBoolean("selectedServerReplaced"))
+            assertEquals(gone, saved())
+            assertEquals("per_app_target_missing", expectFailure { compiles() })
+            assertFalse("A target that already had no server is not named again", call("refresh", obj("id" to subscription)).has("perAppTargetsLeft"))
+            // The target whose server left blocks no other save while disconnected, nor the editor's save of the same list.
+            call("settings", obj("settings" to obj("sniffingEnabled" to false)))
+            assertFalse(snapshot().settings.getBoolean("sniffingEnabled"))
+            call("settings", obj("settings" to obj("perAppMode" to "proxyOnly", "perAppProcesses" to JSONArray(listOf(app)), "perAppTargets" to obj(app to gone))))
+            assertEquals("proxyOnly", snapshot().settings.getString("perAppMode"))
+            assertEquals(gone, saved())
+            assertEquals("Another server that is gone", "per_app_target_missing", expectFailure { target("node:not-a-server") })
+            assertEquals(gone, saved())
+            target("node:${fed("Feed kept")}")
+            compiles()
+            call("deleteSource", obj("id" to subscription))
+            assertEquals("routing", saved())
+            compiles()
+        }
     }
     @Test fun e_routingEditKeepsDownloadedGeofiles() {
         HTTPFixture().use { feed ->

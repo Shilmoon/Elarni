@@ -529,6 +529,18 @@ private fun targetMap(value: JSONObject?) = value?.let { map -> map.keys().asSeq
         target.startsWith("node:") -> servers.firstOrNull { "node:${it.first}" == target }?.let { tr(R.string.server, it.second) } ?: tr(R.string.missing_server)
         else -> target
     }
+    // The target picker of a listed app's row.
+    val targetControl: @Composable (String) -> Unit = { name ->
+        val current = targets[name] ?: modeTarget
+        // A deleted server stays shown until another target replaces it.
+        val choices = listOf("direct", "routing", "block") + servers.map { "node:${it.first}" } +
+            listOfNotNull(current.takeIf { it.startsWith("proxy:") || it.startsWith("node:") && servers.none { server -> "node:${server.first}" == it } }) + "ask-proxy"
+        Box(Modifier.testTag("per-app-target-$name")) {
+            ChoiceField(tr(R.string.traffic), current, choices, choices.map { if (it == "ask-proxy") tr(R.string.local_proxy_2) else label(it) }, enabled = !busy) { value ->
+                if (value == "ask-proxy") proxyFor = name else setTarget(name, value)
+            }
+        }
+    }
     val list = androidx.compose.foundation.lazy.rememberLazyListState()
     // With the keyboard open the search field filled the visible list, and what it found stayed below.
     LaunchedEffect(query) { if (query.isNotEmpty()) list.animateScrollToItem(1) }
@@ -551,22 +563,18 @@ private fun targetMap(value: JSONObject?) = value?.let { map -> map.keys().asSeq
         if (loading) item { Text(tr(R.string.loading_app_list), style = MaterialTheme.typography.bodySmall) }
         val selectedSection: () -> Unit = {
             if (selectedApps.isNotEmpty() || missingApps.isNotEmpty()) item { Text(tr(R.string.selected_apps, selectedApps.size + missingApps.size), style = MaterialTheme.typography.titleMedium) }
-            items(missingApps.toList(), key = { "missing-$it" }) { name -> MissingAppRow(name, !busy) { select(name, false) } }
+            items(missingApps.toList(), key = { "missing-$it" }) { name ->
+                Column {
+                    MissingAppRow(name, !busy) { select(name, false) }
+                    // Its target, perhaps a server that is gone, is changed or cleared here; unticking it was the only way.
+                    if (mode != "off" && name in targets) targetControl(name)
+                }
+            }
             items(selectedApps, key = { it.string("package") }) { app ->
                 val name = app.string("package")
                 Column {
                     InstalledAppRow(app, true, !busy, activity, sharing[name].orEmpty()) { select(name, it) }
-                    if (mode != "off") {
-                        val current = targets[name] ?: modeTarget
-                        // A deleted server stays shown until another target replaces it.
-                        val choices = listOf("direct", "routing", "block") + servers.map { "node:${it.first}" } +
-                            listOfNotNull(current.takeIf { it.startsWith("proxy:") || it.startsWith("node:") && servers.none { server -> "node:${server.first}" == it } }) + "ask-proxy"
-                        Box(Modifier.testTag("per-app-target-$name")) {
-                            ChoiceField(tr(R.string.traffic), current, choices, choices.map { if (it == "ask-proxy") tr(R.string.local_proxy_2) else label(it) }, enabled = !busy) { value ->
-                                if (value == "ask-proxy") proxyFor = name else setTarget(name, value)
-                            }
-                        }
-                    }
+                    if (mode != "off") targetControl(name)
                 }
             }
             if (selectedApps.isNotEmpty() && mode != "off") item {
@@ -1101,7 +1109,7 @@ fun backupLeftOut(excluded: List<JSONObject>): String? {
         val scopedIds = remember(catalog, sourceId) { catalog.sources.firstOrNull { it.string("id") == sourceId }?.objects("nodes")?.map { it.string("id") }?.toSet() ?: emptySet() }
         state.pings.filterKeys { (id.isEmpty() || it == id) && (sourceId.isEmpty() || it in scopedIds) }.forEach { (key, result) ->
             val node = catalog.nodeOrNull(key)
-            Text("${node?.string("name") ?: tr(R.string.server_word)}: ${if (result.string("status") == "success") tr(R.string.ms_value, result.optLong("latencyMs")) else errorMessage(result.string("error"))}")
+            Text("${node?.string("name") ?: tr(R.string.server_word)}: ${if (result.string("status") == "success") tr(R.string.ms_value, result.optLong("latencyMs")) else errorMessage(result.string("error"), catalog = catalog)}")
             Text("${pingScope(result)} · ${date(result.optDouble("timestamp"))}${if (node == null || !pingFresh(node, result, clock)) " · " + tr(R.string.outdated) else ""}", style = MaterialTheme.typography.bodySmall)
         }
     }

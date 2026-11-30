@@ -169,9 +169,21 @@ else (the server, the routing profile, routes, DNS, listeners) restarts the tunn
 
 On Windows, Linux and Android, when a subscription refresh removes the server an app is
 routed through, the refresh still applies, and a running connection keeps its old settings
-until it ends; on Windows and Linux a notice says to choose another server for that app. A
-change that would restart the tunnel without that server fails before the connection stops,
-and so does the next Connect, which names the app's rule.
+until it ends; a notice says to choose another server for that app (on Android, after a
+refresh you started, and it names the app). A change that would restart the tunnel without
+that server fails before the connection stops, and so does the next Connect, which names the
+app's rule. On Android, a restart of the tunnel for another network or for a listed app
+installed or removed fails the same way: the running connection stays, and Home says why.
+
+On Android, when you delete or hide a server an app is routed through, or delete its
+subscription, the confirmation names those apps, and they follow your routing rules from then
+on; showing the server again does not route them through it again. A server target is saved
+only for a server that is shown. An app that is listed but not installed keeps its target
+picker, so its target can be changed without unticking it. Restoring a backup keeps an app's
+server target on its server: the backup's copy of it, or else the backup's server with the same
+configuration, which also finds it in a backup made on another device. Only a server the backup
+shows counts: when the backup has no such server, or only hides it, the app follows your routing
+rules, and the message after the restore names it.
 
 ## Apps that were running before you connected
 

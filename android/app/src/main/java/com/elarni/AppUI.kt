@@ -325,7 +325,7 @@ private val LocalReselect = compositionLocalOf { 0 }
                     val unreadable = error in Repository.unreadable && activity.repository.catalogUnreadable
                     val retry = !unreadable && error == "storage_unavailable" && activity.repository.catalogUnavailable
                     val action = if (unreadable) tr(R.string.reset_elarni) else if (retry) tr(R.string.retry) else null
-                    if (snackbar.showSnackbar(errorMessage(error, unreadable), action, withDismissAction = true) == SnackbarResult.ActionPerformed) {
+                    if (snackbar.showSnackbar(errorMessage(error, unreadable, catalog), action, withDismissAction = true) == SnackbarResult.ActionPerformed) {
                         if (unreadable) confirmReset() else activity.repository.scope.launch { activity.repository.retryOpen() }
                     }
                     // A notice says that something is back to normal: once shown, it is no longer the state's error.
@@ -1094,7 +1094,11 @@ private fun quota(metadata: JSONObject): Triple<String, String, Float?> {
             SettingsTile(tr(R.string.share), enabled = !busy) { if (remote) activity.run("share", obj("id" to id, "subscription" to true)) { activity.interaction.share = it } else sharing = true }
         }
         SettingsGroup {
-            SettingsTile(tr(R.string.delete_subscription), enabled = !busy, titleColor = MaterialTheme.colorScheme.error) { confirm(tr(R.string.delete_this_subscription_and_its_servers), tr(R.string.if_it_contains_the_selected_server), tr(R.string.delete)) { activity.run("deleteSource", obj("id" to id)) { navigate("", "") } } }
+            SettingsTile(tr(R.string.delete_subscription), enabled = !busy, titleColor = MaterialTheme.colorScheme.error) {
+                confirm(tr(R.string.delete_this_subscription_and_its_servers), routedApps(tr(R.string.if_it_contains_the_selected_server), catalog, nodes.map { it.string("id") }), tr(R.string.delete)) {
+                    activity.run("deleteSource", obj("id" to id)) { navigate("", "") }
+                }
+            }
         }
         SettingsGroup(tr(R.string.servers)) {
             SettingsTile(tr(R.string.browse_subscription_servers), trPlural(R.plurals.server_count, nodes.size)) { navigate("sourceNodes", id) }
@@ -1108,7 +1112,7 @@ private fun quota(metadata: JSONObject): Triple<String, String, Float?> {
                         chosen = (chosen + nodes.filter { node -> node.string("id") != catalog.selected && pings[node.string("id")]?.let { pingUnreachable(node, it, time) } == true }.map { it.string("id") }).distinct()
                     }) { Text(tr(R.string.select_unreachable)) }
                     TextButton({
-                        confirm(if (remote) tr(R.string.hide, count) else tr(R.string.delete_2, count), if (remote) tr(R.string.they_stay_hidden_after_refreshes_show) else tr(R.string.they_are_removed_from, source.string("name")), if (remote) tr(R.string.hide_2) else tr(R.string.delete)) {
+                        confirm(if (remote) tr(R.string.hide, count) else tr(R.string.delete_2, count), routedApps(if (remote) tr(R.string.they_stay_hidden_after_refreshes_show) else tr(R.string.they_are_removed_from, source.string("name")), catalog, ids), if (remote) tr(R.string.hide_2) else tr(R.string.delete)) {
                             activity.run("deleteNodes", obj("ids" to JSONArray(ids))) { selecting = false; chosen = emptyList() }
                         }
                     }, enabled = !busy && ids.isNotEmpty() && ids.size < nodes.size) { Text(if (remote) tr(R.string.hide_2) else tr(R.string.delete), color = MaterialTheme.colorScheme.error) }
@@ -1179,7 +1183,8 @@ private fun quota(metadata: JSONObject): Triple<String, String, Float?> {
     }
     if (renaming) RenameSourceDialog(source, activity, busy) { renaming = false }
     if (sharing) ShareServersSheet(catalog, source, activity, busy) { sharing = false }
-    if (deleting) AlertDialog(onDismissRequest = { deleting = false }, title = { Text(tr(R.string.delete_this_subscription_and_its_servers)) }, text = { Text(tr(R.string.if_it_contains_the_selected_server)) },
+    if (deleting) AlertDialog(onDismissRequest = { deleting = false }, title = { Text(tr(R.string.delete_this_subscription_and_its_servers)) },
+        text = { Text(routedApps(tr(R.string.if_it_contains_the_selected_server), catalog, source.objects("nodes").map { it.string("id") })) },
         confirmButton = { TextButton({ deleting = false; activity.run("deleteSource", obj("id" to id)) }) { Text(tr(R.string.delete)) } }, dismissButton = { TextButton({ deleting = false }) { Text(tr(R.string.cancel)) } })
 }
 
@@ -1244,8 +1249,8 @@ private fun quota(metadata: JSONObject): Triple<String, String, Float?> {
                 if (refusal == null) navigate("nodeConfig", id) else activity.repository.report(AppFailure(refusal))
             }
             SettingsTile(if (remote) tr(R.string.hide_server_2) else tr(R.string.delete_server_2), enabled = !state.busy, titleColor = MaterialTheme.colorScheme.error) {
-                if (remote) confirm(tr(R.string.hide_server), tr(R.string.stays_hidden_after_refreshes_show_it, node.string("name")), tr(R.string.hide_2)) { activity.run("deleteNode", obj("id" to id)) { navigate("", "") } }
-                else confirm(tr(R.string.delete_server), tr(R.string.delete_2, node.string("name")), tr(R.string.delete)) { activity.run("deleteNode", obj("id" to id)) { navigate("", "") } }
+                if (remote) confirm(tr(R.string.hide_server), routedApps(tr(R.string.stays_hidden_after_refreshes_show_it, node.string("name")), catalog, listOf(id)), tr(R.string.hide_2)) { activity.run("deleteNode", obj("id" to id)) { navigate("", "") } }
+                else confirm(tr(R.string.delete_server), routedApps(tr(R.string.delete_2, node.string("name")), catalog, listOf(id)), tr(R.string.delete)) { activity.run("deleteNode", obj("id" to id)) { navigate("", "") } }
             }
         }
     }
@@ -1429,6 +1434,8 @@ fun pingScope(result: JSONObject) = when (result.string("protocol")) { "tcp" -> 
 
 @Composable private fun DiagnosticsScreen(page: String, state: AppState, activity: MainActivity, navigate: (String, String) -> Unit, reset: () -> Unit) {
     var info by remember(page) { mutableStateOf<JSONObject?>(null) }
+    // Names the apps a per-app server target leaves without a server.
+    val catalog = remember(state.catalog) { Catalog(state.catalog, snapshot = true) }
     fun refresh() { activity.run(if (page == "diagnostics") "read" else page) { info = it } }
     LaunchedEffect(page) { refresh() }
     SettingsColumn {
@@ -1439,7 +1446,7 @@ fun pingScope(result: JSONObject) = when (result.string("protocol")) { "tcp" -> 
                 if (state.whitelistMode) SettingsTile(tr(R.string.whitelist_mode_russian_entry_servers_first))
                 // As on the error's snackbar: only an unreadable catalog needs it.
                 val unreadable = state.error in Repository.unreadable && activity.repository.catalogUnreadable
-                state.error?.let { SettingsTile(errorMessage(it, unreadable), titleColor = MaterialTheme.colorScheme.error) }
+                state.error?.let { SettingsTile(errorMessage(it, unreadable, catalog), titleColor = MaterialTheme.colorScheme.error) }
                 // The reset stays while the catalog cannot be read, whatever error came since.
                 if (activity.repository.catalogUnreadable) SettingsTile(tr(R.string.reset_elarni), enabled = !state.busy, titleColor = MaterialTheme.colorScheme.error, onClick = reset)
                 // Storage that was unavailable may open now, whatever error came since; a reset would delete what it holds,
@@ -1457,7 +1464,7 @@ fun pingScope(result: JSONObject) = when (result.string("protocol")) { "tcp" -> 
             }
             SettingsGroup(tr(R.string.recent_issues)) {
                 if (state.issues.isEmpty()) SettingsTile(tr(R.string.no_issues_recorded_in_this_app))
-                state.issues.forEach { SettingsTile(errorMessage(it.string("code")), date(it.optDouble("timestamp"))) }
+                state.issues.forEach { SettingsTile(errorMessage(it.string("code"), catalog = catalog), date(it.optDouble("timestamp"))) }
             }
             SettingsGroup {
                 SettingsTile(tr(R.string.export_diagnostics)) { activity.run("diagnostics") { activity.save(it.getString("text"), "elarni-diagnostics.json") } }
@@ -1575,8 +1582,22 @@ private fun refreshFailure(code: String, provider: String) = when (code) {
     else -> errorMessage(code)
 }
 
-/** [unreadable]: the code is the saved catalog's own, which cannot be read, rather than a refused change's. */
-fun errorMessage(code: String, unreadable: Boolean = false): String = when (code) {
+/** Apps by their label, or by package name when not installed, in [packages]' order: three, then how many more. */
+fun appNames(packages: List<String>): String {
+    val apps = packages.distinct()
+    val manager = ElarniApplication.instance.packageManager
+    val names = apps.take(3).joinToString(", ") { name ->
+        runCatching { manager.getApplicationLabel(manager.getApplicationInfo(name, 0)).toString() }.getOrNull()?.takeIf(String::isNotBlank) ?: name
+    }
+    return if (apps.size > 3) trPlural(R.plurals.names_and_more, apps.size - 3, names, apps.size - 3) else names
+}
+/** A delete's or hide's question [text], and the apps routed through the servers [ids] that then follow the routing rules. */
+private fun routedApps(text: String, catalog: Catalog, ids: Collection<String>) =
+    Catalog.appsRoutedThrough(catalog.settings, ids).takeIf { it.isNotEmpty() }?.let { "$text ${tr(R.string.per_app_apps_follow_routing, appNames(it))}" } ?: text
+
+/** [unreadable]: the code is the saved catalog's own, which cannot be read, rather than a refused change's. [catalog]: the
+ *  screen's snapshot, which names the apps whose server target has no server now; without it, or without such an app, the text names none. */
+fun errorMessage(code: String, unreadable: Boolean = false, catalog: Catalog? = null): String = when (code) {
     "cancelled", "fetch_cancelled", "probe_cancelled" -> tr(R.string.operation_cancelled_your_saved_configuration_is)
     "no_selection" -> tr(R.string.select_a_server_before_connecting)
     "vpn_consent_required" -> tr(R.string.allow_elarni_to_create_a_vpn)
@@ -1594,7 +1615,9 @@ fun errorMessage(code: String, unreadable: Boolean = false): String = when (code
     "invalid_settings" -> tr(R.string.some_settings_are_invalid_check_port)
     "invalid_update_feed" -> tr(R.string.use_an_https_address_for_the)
     "invalid_trusted_wifi" -> tr(R.string.use_up_to_64_wi_fi)
-    "per_app_target_missing" -> tr(R.string.an_app_in_per_app_routing)
+    // The code itself names no app: it goes into the issue list and the diagnostics export.
+    "per_app_target_missing" -> catalog?.danglingTargets()?.takeIf { it.isNotEmpty() }?.let { tr(R.string.per_app_target_missing_named, appNames(it)) }
+        ?: tr(R.string.an_app_in_per_app_routing)
     "per_app_none_installed" -> tr(R.string.none_of_the_apps_chosen_for_the_vpn)
     "per_app_lockdown_on" -> tr(R.string.android_s_block_connections_without_vpn)
     "per_app_lockdown_off" -> tr(R.string.block_connections_without_vpn_is_off)
