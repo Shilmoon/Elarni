@@ -8,6 +8,9 @@ extension _ProxyRuntime on DesktopProxy {
         !{'disconnected', 'prepared', 'failed'}.contains(_state))
       throw desktopError('busy');
     final done = _operation = Completer<void>(), generation = _generation;
+    // Before any check can fail: an earlier port failure must not stand for
+    // this attempt's, which would drop the Block without VPN system proxy.
+    _listenerFailure = null;
     try {
       await _stopProcess(hold: true);
       _checkGeneration(generation);
@@ -291,6 +294,7 @@ extension _ProxyRuntime on DesktopProxy {
     int generation, {
     String? preparedConfig,
   }) async {
+    _listenerFailure = null;
     if (catalog.selected == null) throw desktopError('invalid_profile');
     _state = 'connecting';
     final config =
@@ -316,14 +320,21 @@ extension _ProxyRuntime on DesktopProxy {
         // bind. The local proxy core runs as this user and would fail the same way.
         final code = error.osError?.errorCode;
         if (code != 13 || !catalog.settings.xrayTunEnabled) {
-          final previous = _listenerFailure;
           final failure = _listenerFailure = (
             port: port,
             reason: listenerFailureReason(code),
           );
           // No core ran, so this line is the log's only trace of the failure.
-          // Retries that fail the same way add none.
-          if (failure != previous && catalog.settings.logLevel != 'none')
+          // Retries that fail the same way add none while their line is still
+          // in the log; a level that allowed no line then leaves it unwritten.
+          final logged = _listenerLogged;
+          final written =
+              logged != null &&
+              logged.port == port &&
+              logged.reason == failure.reason &&
+              _logs.isNotEmpty &&
+              (_logs.first['seq']! as int) <= logged.seq;
+          if (!written && catalog.settings.logLevel != 'none') {
             _appendLogs({
               'entries': [
                 {
@@ -335,11 +346,17 @@ extension _ProxyRuntime on DesktopProxy {
                 },
               ],
             });
+            _listenerLogged = (
+              port: port,
+              reason: failure.reason,
+              seq: _logSeq,
+            );
+          }
           throw desktopError('listener_unavailable', listener: failure);
         }
       }
     }
-    _listenerFailure = null;
+    _listenerLogged = null;
     final tunnel = catalog.settings.xrayTunEnabled;
     try {
       await _startCore(catalog, config);
@@ -890,6 +907,8 @@ extension _ProxyRuntime on DesktopProxy {
           _listener?.call('vpn_guard_stale');
       }
     }
+    // After the operation it waited for, which may have failed on a port.
+    _listenerFailure = _listenerLogged = null;
     _state = 'disconnected';
     await _syncSystemProxy();
   }

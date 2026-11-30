@@ -299,7 +299,7 @@ class AppLocalizationsEn extends AppLocalizations {
 
   @override
   String issueListenerPortUnavailable(int port) {
-    return 'Port $port is occupied or unavailable. Choose another listener port.';
+    return 'Port $port is occupied or unavailable. Close the program that uses it, or choose another port in Settings › Connection, under Local proxy.';
   }
 
   @override
@@ -2947,6 +2947,43 @@ class AppLocalizationsEn extends AppLocalizations {
   String perAppTargetsFollowRouting(String apps) {
     return 'Per-app routing sends these apps through it: $apps. They will follow the routing rules instead.';
   }
+
+  @override
+  String perAppTargetsNotRestored(String apps) {
+    return 'Per-app routing was not restored: $apps still follow the routing rules. Choose their server again in Per-app routing.';
+  }
+
+  @override
+  String get deleteSelectedRefused =>
+      'Delete failed. The selected server cannot be deleted: select another server first.';
+
+  @override
+  String get hideSelectedRefused =>
+      'Hide failed. The selected server cannot be hidden: select another server first.';
+
+  @override
+  String get deleteServersChanged =>
+      'Delete failed: the server list changed meanwhile. Check it, then delete again.';
+
+  @override
+  String get hideServersChanged =>
+      'Hide failed: the server list changed meanwhile. Check it, then hide again.';
+
+  @override
+  String get deleteBusy =>
+      'Delete failed. Another operation is in progress. Wait for it to finish, then delete again.';
+
+  @override
+  String get hideBusy =>
+      'Hide failed. Another operation is in progress. Wait for it to finish, then hide again.';
+
+  @override
+  String get deleteCancelled =>
+      'Delete was stopped by another action, and nothing was deleted. Delete again.';
+
+  @override
+  String get hideCancelled =>
+      'Hide was stopped by another action, and nothing was hidden. Hide again.';
 
   @override
   String get hideServerQuestion => 'Hide server?';

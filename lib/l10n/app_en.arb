@@ -85,7 +85,7 @@
   "issueCheckTargetFailedRemedy": "Check the test URL and DNS settings. This does not prove the server is down.",
   "issueCheckTargetFailed": "The connection check could not verify its target.",
   "issueListenerUnavailableRemedy": "Close the conflicting app or change the listener port in Connection settings.",
-  "issueListenerPortUnavailable": "Port {port} is occupied or unavailable. Choose another listener port.",
+  "issueListenerPortUnavailable": "Port {port} is occupied or unavailable. Close the program that uses it, or choose another port in Settings › Connection, under Local proxy.",
   "@issueListenerPortUnavailable": {
     "placeholders": {
       "port": {
@@ -1648,6 +1648,22 @@
       }
     }
   },
+  "perAppTargetsNotRestored": "Per-app routing was not restored: {apps} still follow the routing rules. Choose their server again in Per-app routing.",
+  "@perAppTargetsNotRestored": {
+    "placeholders": {
+      "apps": {
+        "type": "String"
+      }
+    }
+  },
+  "deleteSelectedRefused": "Delete failed. The selected server cannot be deleted: select another server first.",
+  "hideSelectedRefused": "Hide failed. The selected server cannot be hidden: select another server first.",
+  "deleteServersChanged": "Delete failed: the server list changed meanwhile. Check it, then delete again.",
+  "hideServersChanged": "Hide failed: the server list changed meanwhile. Check it, then hide again.",
+  "deleteBusy": "Delete failed. Another operation is in progress. Wait for it to finish, then delete again.",
+  "hideBusy": "Hide failed. Another operation is in progress. Wait for it to finish, then hide again.",
+  "deleteCancelled": "Delete was stopped by another action, and nothing was deleted. Delete again.",
+  "hideCancelled": "Hide was stopped by another action, and nothing was hidden. Hide again.",
   "hideServerQuestion": "Hide server?",
   "configNotSaved": "Config not saved. It must be valid Xray JSON for one server.",
   "copyConfigFailed": "Could not copy the config.",

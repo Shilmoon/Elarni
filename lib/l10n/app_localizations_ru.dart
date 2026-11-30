@@ -297,7 +297,7 @@ class AppLocalizationsRu extends AppLocalizations {
 
   @override
   String issueListenerPortUnavailable(int port) {
-    return 'Порт $port занят или недоступен. Выберите другой порт.';
+    return 'Порт $port занят или недоступен. Закройте программу, которая его использует, или выберите другой порт в «Настройки › Подключение», в разделе «Локальный прокси».';
   }
 
   @override
@@ -2985,6 +2985,43 @@ class AppLocalizationsRu extends AppLocalizations {
   String perAppTargetsFollowRouting(String apps) {
     return '«Маршрутизация приложений» направляет через него эти приложения: $apps. Вместо этого они пойдут по правилам маршрутизации.';
   }
+
+  @override
+  String perAppTargetsNotRestored(String apps) {
+    return '«Маршрутизация приложений» не восстановлена: $apps по-прежнему идут по правилам маршрутизации. Снова выберите для них сервер в «Маршрутизации приложений».';
+  }
+
+  @override
+  String get deleteSelectedRefused =>
+      'Не удалось удалить. Выбранный сервер удалить нельзя: сначала выберите другой сервер.';
+
+  @override
+  String get hideSelectedRefused =>
+      'Не удалось скрыть. Выбранный сервер скрыть нельзя: сначала выберите другой сервер.';
+
+  @override
+  String get deleteServersChanged =>
+      'Не удалось удалить: список серверов тем временем изменился. Проверьте его и удалите ещё раз.';
+
+  @override
+  String get hideServersChanged =>
+      'Не удалось скрыть: список серверов тем временем изменился. Проверьте его и скройте ещё раз.';
+
+  @override
+  String get deleteBusy =>
+      'Не удалось удалить. Выполняется другая операция. Дождитесь её завершения и удалите ещё раз.';
+
+  @override
+  String get hideBusy =>
+      'Не удалось скрыть. Выполняется другая операция. Дождитесь её завершения и скройте ещё раз.';
+
+  @override
+  String get deleteCancelled =>
+      'Удаление прервано другим действием, ничего не удалено. Удалите ещё раз.';
+
+  @override
+  String get hideCancelled =>
+      'Скрытие прервано другим действием, ничего не скрыто. Скройте ещё раз.';
 
   @override
   String get hideServerQuestion => 'Скрыть сервер?';

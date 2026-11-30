@@ -3696,6 +3696,171 @@ rules:
     );
   }
 
+  // The port failure outlived the start it came from: a later Connect that
+  // failed for another reason still counted as one, and System proxy mode
+  // dropped its Block without VPN, so apps went direct.
+  test(
+    'a failure after a held port keeps the Block without VPN system proxy and no longer names the port',
+    () async {
+      final os = FakeSystemProxy();
+      final backup = File.fromUri(temporary.uri.resolve('system-proxy.json'));
+      await backend.dispose();
+      backend = createBackend(systemProxy: SystemProxySession(os, backup));
+      Map<String, Object?> server(String name, String address) => {
+        'remarks': name,
+        // '#3' answers NXDOMAIN from the profile's own hosts table.
+        if (address != '127.0.0.1')
+          'dns': {
+            'hosts': {address: '#3'},
+          },
+        'outbounds': [
+          {
+            'protocol': 'vless',
+            'settings': {
+              'vnext': [
+                {
+                  'address': address,
+                  'port': Uri.parse(profile).port,
+                  'users': [
+                    {'id': userID, 'encryption': 'none'},
+                  ],
+                },
+              ],
+            },
+          },
+        ],
+      };
+      final imported = await backend.control.importClientProfiles(
+        content: jsonEncode([
+          server('Working', '127.0.0.1'),
+          server('Unresolved', 'server.elarni.test'),
+        ]),
+      );
+      final nodes = imported.snapshot.subscriptions.single.nodes;
+      await backend.control.selectNode(
+        nodes.singleWhere((node) => node.name == 'Working').id,
+      );
+      final settings = (await backend.control.tunnelSettings()).copyWith(
+        systemProxyEnabled: true,
+        blockWithoutVPN: true,
+      );
+      await backend.control.updateTunnelSettings(settings);
+
+      // A held port fails the start, and the OS proxy is not pointed at the
+      // program that holds it.
+      final release = await holdPort(settings.httpPort);
+      await expectLater(
+        backend.control.connect(),
+        throwsA(
+          isA<PlatformException>().having(
+            (e) => e.code,
+            'code',
+            'listener_unavailable',
+          ),
+        ),
+      );
+      expect(await backend.control.state(), 'failed');
+      expect(os.current, {'user': 'pac'});
+      expect((await backend.control.automationStatus())['listener'], {
+        'port': settings.httpPort,
+        'reason': 'taken',
+      });
+
+      // A selection made while failed starts nothing, so the port failure
+      // still stands for the state.
+      await backend.control.selectNode(
+        nodes.singleWhere((node) => node.name == 'Unresolved').id,
+      );
+      expect(await backend.control.state(), 'failed');
+      expect(os.current, {'user': 'pac'});
+
+      // Freed, the next start fails on the server name, which is looked up
+      // before the ports: the block holds, and the status names no port.
+      await release();
+      await expectLater(
+        backend.control.connect(),
+        throwsA(
+          isA<PlatformException>().having(
+            (e) => e.code,
+            'code',
+            'connection_failed',
+          ),
+        ),
+      );
+      expect(await backend.control.state(), 'failed');
+      expect(os.current, {'port': settings.httpPort});
+      expect(
+        await backend.control.automationStatus(),
+        isNot(contains('listener')),
+      );
+
+      expect(await backend.control.disconnect(), 'disconnected');
+      expect(os.current, {'user': 'pac'});
+      expect(await backup.exists(), isFalse);
+    },
+  );
+
+  // The held port's line, the log's only trace of it, was written only when
+  // the failure differed from the one before: never after a level of None
+  // was raised, and not again after Disconnect.
+  test(
+    'a held port is logged once the log level allows it, and again after Disconnect',
+    () async {
+      await prepare();
+      final settings = (await backend.control.tunnelSettings()).copyWith(
+        logLevel: 'none',
+      );
+      await backend.control.updateTunnelSettings(settings);
+      final port = settings.socksPort;
+      final code = Platform.isWindows
+          ? 10048
+          : Platform.isLinux
+          ? 98
+          : 48;
+      final line = [
+        'error',
+        'Local proxy port $port cannot be used: taken (OS error $code).',
+      ];
+      Future<List<Object?>> lines() async => [
+        for (final entry
+            in (await backend.control.readLogs())['entries']! as List)
+          if ((catalogMap(entry)['text']! as String).contains('$port'))
+            [catalogMap(entry)['level'], catalogMap(entry)['text']],
+      ];
+      Future<void> failsOnPort() => expectLater(
+        backend.control.connect(),
+        throwsA(
+          isA<PlatformException>().having(
+            (e) => e.code,
+            'code',
+            'listener_unavailable',
+          ),
+        ),
+      );
+
+      final release = await holdPort(port);
+      await failsOnPort();
+      expect(await lines(), isEmpty, reason: 'None keeps no line');
+
+      await backend.control.updateTunnelSettings(
+        settings.copyWith(logLevel: 'error'),
+      );
+      await failsOnPort();
+      expect(await lines(), [line]);
+      // A retry that fails the same way adds none.
+      await failsOnPort();
+      expect(await lines(), [line]);
+
+      // Disconnect ends the streak: the next failure is logged again.
+      expect(await backend.control.disconnect(), 'disconnected');
+      await failsOnPort();
+      expect(await lines(), [line, line]);
+
+      await release();
+      expect(await backend.control.connect(), 'connected');
+    },
+  );
+
   // F-26: recovery retried such a port every minute for hours (497 attempts)
   // and ended "exhausted", which named neither the port nor why. The program
   // holding it can exit at any time, so recovery keeps its schedule; its

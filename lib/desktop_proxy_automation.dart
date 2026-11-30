@@ -214,7 +214,7 @@ extension _ProxyAutomation on DesktopProxy {
     'diagnostics': [],
     'whitelistMode': _automation.whitelist,
     // The local port the last start could not use and why, which the window
-    // names; gone once a start gets past the ports.
+    // names; gone while the next start runs, and after Disconnect.
     if (_listenerFailure case final failure?)
       'listener': {'port': failure.port, 'reason': failure.reason},
   };

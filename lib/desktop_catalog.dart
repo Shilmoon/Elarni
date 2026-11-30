@@ -456,22 +456,19 @@ final class DesktopCatalog {
     // Per-app server targets name servers by ID, which the restore renumbered.
     final settings = catalogMap(data['settings'] ?? {});
     if (settings['perAppTargets'] case final Map targets) {
-      // A server's configuration, or null where the core cannot read it:
-      // such a server matches none, and the restore goes on.
+      // A server's identity, or null where the core refuses its
+      // configuration: such a server matches none, and the restore goes on.
       String? identity(CatalogMap node) {
         try {
-          final value = domain(
-            'catalogIdentity',
-            catalogMap(node['config']),
-          )['identity'];
-          return value is String ? '${node['format']}\n$value' : null;
-        } on Object {
+          return catalogIdentity(node);
+        } on PlatformException {
           return null;
         }
       }
 
-      // Each restored configuration's server: the first shown one, else the
-      // first hidden one. Built only when a target needs it.
+      // Each restored configuration's first shown server. A hidden one is no
+      // target: per-app routing compiles only shown servers, so every
+      // Connect would fail for it. Built only when a target needs it.
       Map<String, String>? restored;
       String? sameServer(String id) {
         final old = previous.where((node) => node['id'] == id).firstOrNull;
@@ -479,11 +476,10 @@ final class DesktopCatalog {
         if (key == null) return null;
         if (restored == null) {
           final found = restored = <String, String>{};
-          for (final list in ['nodes', 'hiddenNodes'])
-            for (final source in sources)
-              for (final node in catalogList(source[list] ?? []))
-                if (identity(node) case final same?)
-                  found.putIfAbsent(same, () => node['id']! as String);
+          for (final source in sources)
+            for (final node in catalogList(source['nodes']))
+              if (identity(node) case final same?)
+                found.putIfAbsent(same, () => node['id']! as String);
         }
         return restored![key];
       }
@@ -863,6 +859,13 @@ final class DesktopCatalog {
     }
     return jsonEncode(canonical(root));
   }
+
+  /// What two servers share when they are the same server: their format and
+  /// the core's identity of their configuration. A profile import skips a
+  /// server it already has by it, and a restore finds an app's server by it.
+  String catalogIdentity(CatalogMap node) =>
+      '${node['format']}\n'
+      '${domain('catalogIdentity', catalogMap(node['config']))['identity']! as String}';
 
   List<CatalogMap> parseNodes(CatalogMap imported, List<CatalogMap> previous) {
     final keys =
@@ -1247,12 +1250,10 @@ final class DesktopCatalog {
               .firstOrNull;
     final id = group?['id'] as String? ?? desktopID();
     final kept = catalogList(group?['nodes']);
-    String key(CatalogMap node) =>
-        '${node['format']}\n${domain('catalogIdentity', catalogMap(node['config']))['identity']}';
-    final known = {for (final node in kept) key(node): node};
+    final known = {for (final node in kept) catalogIdentity(node): node};
     final added = <CatalogMap>[];
     for (final node in parseNodes(imported, [])) {
-      known.putIfAbsent(key(node), () {
+      known.putIfAbsent(catalogIdentity(node), () {
         added.add(node..['hideURL'] = imported['hideURL'] == true);
         return node;
       });

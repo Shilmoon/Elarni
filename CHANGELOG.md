@@ -126,8 +126,11 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
 - Windows and Linux name the local proxy port that cannot be used, and why: Windows refuses ports
   in the ranges Hyper-V, WSL or Docker reserve, which can include the default ports, and ports
   another program holds. Connect, saved connections that start with Elarni, Troubleshoot
-  connection and the log now say which port and where to change it, instead of only that a port
-  is unavailable.
+  connection and the log now say which port, that closing the program that uses it helps, and
+  where to change it, instead of only that a port is unavailable. Each port is said once while
+  recovery retries it, also after your own Connect said it. In System proxy mode with Block
+  without VPN, a Connect that fails for another reason after a port failure keeps the block: the
+  system proxy was given back and apps went direct.
 - Desktop per-app routing keeps an app's target when two spellings of its rule become one. On
   Windows, where rules ignore letter case, a pasted routing profile that listed `Browser.exe` and
   `browser.exe` kept the first and dropped a Block written for the second, so in "Bypass selected"
@@ -162,17 +165,20 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
   through, or deleting its subscription, no longer breaks Connect. Every later Connect failed
   with "uses a server that no longer exists" and did not say which app; the confirmation now
   names those apps, and they follow your routing rules from then on. A delete that is refused
-  says why, where it only said "Delete failed." or "Hide failed.".
+  says why in words about the delete (the selected server stays, another operation runs, or
+  another action stopped it), where it only said "Delete failed." or "Hide failed.". If the apps
+  cannot be given their server back after a failed delete, the message names them.
 - On Windows and Linux, the message for a per-app server that no longer exists names the app,
   and a subscription refresh that removes such a server says so also when you are not
   connected. A per-app server whose address cannot be found when the tunnel starts is now
   reported: the tunnel starts, but that app has no network.
-- A notice that arrives while connecting, such as one for a domain list that is not downloaded
-  yet, is no longer cleared when the connection is up.
+- A notice that arrives while connecting or switching servers, such as one for a domain list
+  that is not downloaded yet, is no longer cleared when the connection is up.
 - On Windows, Linux and macOS, restoring a backup made on another device keeps an app's per-app
   server target when the backup has the same server. The target kept this device's old server
   ID, and every Connect failed with "uses a server that no longer exists". An app whose server the
-  backup does not have follows the routing rules, and the message after the restore names it.
+  backup does not have, or has only among hidden servers, follows the routing rules, and the
+  message after the restore names it, unless Per-app routing is off.
 - On desktop, saving Per-app routing in System proxy or Local proxy only mode, or with Xray TUN
   off on macOS, no longer switches the whole connection to System-wide VPN without a word. A
   connected tunnel restarted as a VPN, which on Windows needs the elevated helper. The editor
