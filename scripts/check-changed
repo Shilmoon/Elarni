@@ -30,6 +30,23 @@ QUIET = ('.md', '.txt', 'LICENSE', '.gitignore', '.gitattributes')
 # Go's timing tests (TestRealtimeFlowSkipsDownloadQueues) miss their bounds while other suites load the CPU,
 # so go (about 30 s) runs alone before the rest start.
 ALONE_FIRST = 'go'
+# Under a memory cap these do not fit together: the Flutter tests' processes (about 2 GB), the Go race tests with their
+# linker (about 2 GB) and the desktop flow's shards as they start (six alive, about 0.8 GB each) filled the Linux
+# container's 8 GB, and the kernel killed a race test ("signal: killed"). The Rust tests and clippy, which start with
+# them, can outlast both (rustc and its linker after a Cargo.lock or toolchain change), and the shards would start
+# beside their builds. There the desktop flow starts once the other four have ended; with ROOMY or more, or no cap,
+# they all run together.
+AFTER = {'windows': ('flutter', 'race', 'rust', 'lint')}
+ROOMY = 12 << 30
+
+
+def memory_cap():
+    """The memory limit of this process's cgroup in bytes; None without one."""
+    try:
+        text = Path(os.environ.get('ELARNI_MEMORY_MAX_FILE', '/sys/fs/cgroup/memory.max')).read_text().strip()
+    except OSError:
+        return None
+    return int(text) if text.isdigit() else None
 
 
 def changed(base):
@@ -140,10 +157,14 @@ def main():
     environment = dict(os.environ, ELARNI_FLUTTER_REPORTER='failures-only', CARGO_TERM_QUIET='true')
     environment.pop('ELARNI_CHECK_REPORT', None)
     started = time.monotonic()
+    cap = memory_cap()
+    after = AFTER if cap is not None and cap < ROOMY else {}
     waiting, pending = list(selected), {}
     failed = []
     while waiting or pending:
         for name in list(waiting):
+            if any(other in waiting or other in pending for other in after.get(name, ())):
+                continue
             if name == ALONE_FIRST or (ALONE_FIRST not in waiting and ALONE_FIRST not in pending):
                 waiting.remove(name)
                 log = tempfile.TemporaryFile()

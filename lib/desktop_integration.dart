@@ -88,6 +88,10 @@ final class DesktopIntegration extends ChangeNotifier {
 
   /// Ends the app; with [restart], starts it again once this process is gone.
   Future<void> Function({required bool restart})? onQuit;
+
+  /// Asked before an update that ends this process starts, as a quit asks:
+  /// false keeps the app, and the release waits for the user.
+  Future<bool> Function()? beforeQuit;
   UpdateStage updateStage = UpdateStage.none;
   String? updateVersion;
 
@@ -656,6 +660,13 @@ final class DesktopIntegration extends ChangeNotifier {
         updateStage != UpdateStage.ready ||
         !user && updateVersion == dismissedUpdate)
       return;
+    // Asked after the download, so nothing is edited between the answer and
+    // the install. Only the automatic AppImage swap keeps this process.
+    if ((user || updateSupport?.kind != 'appimage') && !await _quitAllowed()) {
+      if (!_closed) notifyListeners();
+      return;
+    }
+    if (_closed || updateStage != UpdateStage.ready) return;
     updateStage = UpdateStage.installing;
     notifyListeners();
     if (reconnect) await _store(reconnectAfterUpdate: true);
@@ -690,8 +701,21 @@ final class DesktopIntegration extends ChangeNotifier {
   /// Starts the installed build; [reconnect]: the VPN is on now.
   Future<void> restartForUpdate({required bool reconnect}) async {
     if (_closed || updateStage != UpdateStage.installed) return;
+    if (!await _quitAllowed() ||
+        _closed ||
+        updateStage != UpdateStage.installed)
+      return;
     if (reconnect) await _store(reconnectAfterUpdate: true);
     await onQuit?.call(restart: true);
+  }
+
+  // A step that fails lets the update go on, as it lets a quit.
+  Future<bool> _quitAllowed() async {
+    try {
+      return await beforeQuit?.call() ?? true;
+    } on Object {
+      return true;
+    }
   }
 
   Future<void> remindExpiring(

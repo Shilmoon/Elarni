@@ -27,7 +27,7 @@ type ProcessRuleCheckRequest struct {
 }
 
 type ProcessRuleWarning struct {
-	// missing, moved, folder, notFolder, script, symlink, case, launcher or bundleName. Flatpak,
+	// missing, moved, folder, notFolder, script, symlink, case, launcher, wsl or bundleName. Flatpak,
 	// AppImage and service rules can be missing; an AppImage or exact rule's path can also need
 	// a fix.
 	Code       string `json:"code"`
@@ -151,13 +151,18 @@ func checkProcessRules(rules []string) ProcessRuleCheckResponse {
 			check.Versions = versions.told()
 			check.Follows = router.RuleNamesBuild(rule)
 		}
-		if len(check.Warnings) == 1 && check.Warnings[0].Code == "missing" {
+		// A missing path, beside the notice a rule for a WSL host also gets.
+		if missing := slices.IndexFunc(check.Warnings, func(warning ProcessRuleWarning) bool {
+			return warning.Code == "missing"
+		}); missing >= 0 {
 			// What runs is here, wherever the rule's path points: routing compares paths without
 			// version numbers, and this check may not see every folder.
 			if check.Running > 0 {
-				check.Warnings = nil
+				if check.Warnings = slices.Delete(check.Warnings, missing, missing+1); len(check.Warnings) == 0 {
+					check.Warnings = nil
+				}
 			} else if moved := movedProgram(rule, processes); moved != "" {
-				check.Warnings = []ProcessRuleWarning{{Code: "moved", Suggestion: moved}}
+				check.Warnings[missing] = ProcessRuleWarning{Code: "moved", Suggestion: moved}
 			}
 		}
 		response.Rules = append(response.Rules, check)
@@ -165,9 +170,9 @@ func checkProcessRules(rules []string) ProcessRuleCheckResponse {
 	return response
 }
 
-// localRule reports a rule's path that the check may look for on the disk (localRulePath). Tests
-// replace it.
-var localRule = localRulePath
+// localRule reports a rule's path that the check may look for on the disk, as routing does
+// (router.LocalRulePath). Tests replace it.
+var localRule = router.LocalRulePath
 
 // ruleVersions collects the paths a rule names on this computer, in the order they were found.
 type ruleVersions struct {
@@ -214,6 +219,12 @@ func (v *ruleVersions) told() []ProcessRuleVersion {
 }
 
 func processRuleWarnings(rule string) []ProcessRuleWarning {
+	return ruleWarnings(rule, true)
+}
+
+// ruleWarnings checks a rule; throughLinks tells a rule that routing also matches at the path its
+// links lead to, as it matches path rules (router.RuleLinkTarget).
+func ruleWarnings(rule string, throughLinks bool) (warnings []ProcessRuleWarning) {
 	warn := func(code, suggestion string) []ProcessRuleWarning {
 		return []ProcessRuleWarning{{Code: code, Suggestion: suggestion}}
 	}
@@ -237,18 +248,24 @@ func processRuleWarnings(rule string) []ProcessRuleWarning {
 		}
 		return warn("missing", "")
 	}
-	if image, ok := strings.CutPrefix(rule, "appimage:"); ok {
+	named, exactImage := strings.CutPrefix(rule, "exact:")
+	if image, ok := strings.CutPrefix(named, "appimage:"); ok {
 		if runtime.GOOS != "linux" || !strings.HasPrefix(image, "/") {
 			return nil
 		}
-		// The image is a file the app runs from; its suggestions stay AppImage rules.
-		warnings := processRuleWarnings(image)
+		// The image is a file the app runs from, which the process names by its own path, not
+		// through a link; its suggestions stay AppImage rules, exact ones exact.
+		kind := "appimage:"
+		if exactImage {
+			image, kind = "exact:"+image, "exact:appimage:"
+		}
+		warnings := ruleWarnings(image, false)
 		for i := range warnings {
 			if warnings[i].Code == "script" {
 				return nil
 			}
 			if warnings[i].Suggestion != "" {
-				warnings[i].Suggestion = "appimage:" + warnings[i].Suggestion
+				warnings[i].Suggestion = kind + strings.TrimPrefix(warnings[i].Suggestion, "exact:")
 			}
 		}
 		return warnings
@@ -281,6 +298,8 @@ func processRuleWarnings(rule string) []ProcessRuleWarning {
 			return warn("bundleName", existingDir(filepath.Join("/Applications", rule), "/"))
 		case windows && windowsLauncher(lower):
 			return warn("launcher", "")
+		case windows && windowsSubsystemHost(lower):
+			return warn("wsl", "")
 		}
 		return nil
 	}
@@ -289,6 +308,11 @@ func processRuleWarnings(rule string) []ProcessRuleWarning {
 	}
 	sep := string(filepath.Separator)
 	folder := strings.HasSuffix(slashed, "/")
+	// Known by its name, wherever its file is, and told after what the file's checks find: a
+	// wrong path is still reported, and a right one catches the host's own traffic.
+	if windows && !folder && windowsSubsystemHost(strings.ToLower(rule)) {
+		defer func() { warnings = append(warnings, ProcessRuleWarning{Code: "wsl"}) }()
+	}
 	suffix := "" // a suggestion for a folder rule stays a folder rule
 	if folder {
 		suffix = sep
@@ -315,12 +339,32 @@ func processRuleWarnings(rule string) []ProcessRuleWarning {
 		if real := realCase(path); real != "" && real != path {
 			return warn("case", real+suffix)
 		}
-		if info.Mode()&fs.ModeSymlink != 0 {
-			// The process is the link's target; macOS and Linux report that path.
-			if target, err := filepath.EvalSymlinks(path); err == nil {
-				return warn("symlink", target+suffix)
+	}
+	// A link, or on Windows a junction (Go reports it as irregular, as other reparse points that
+	// are no links). The system reports the process at the link's target.
+	if info.Mode()&(fs.ModeSymlink|fs.ModeIrregular) != 0 {
+		if _, err := os.Readlink(path); err == nil {
+			target, err := os.Stat(path)
+			switch {
+			case errors.Is(err, fs.ErrNotExist):
+				return warn("missing", "") // the link leads nowhere
+			case err != nil:
+				return nil // unreadable here
+			case !windows && !target.IsDir() && launcherLink(path):
+				// Snap's /snap/bin/<app> leads to snap, which starts the app as another program.
+				return warn("launcher", "")
+			case throughLinks && router.RuleLinkTarget(path) != "":
+				// Routing matches the program there: the checks below are of what it leads to.
+				info = target
+			case windows:
+				// Routing does not follow it there: off this computer's local fixed drives.
+				return warn("symlink", "")
+			default:
+				if real, err := filepath.EvalSymlinks(path); err == nil {
+					return warn("symlink", real+suffix)
+				}
+				return nil
 			}
-			return nil
 		}
 	}
 	switch {
@@ -339,6 +383,8 @@ func processRuleWarnings(rule string) []ProcessRuleWarning {
 		}
 	case script(path):
 		return warn("script", "")
+	case commandShim(path):
+		return warn("launcher", "")
 	}
 	return nil
 }
@@ -529,6 +575,58 @@ func flatpakInstalled(id string) bool {
 func windowsLauncher(name string) bool {
 	for _, extension := range []string{".lnk", ".url", ".bat", ".cmd", ".ps1", ".vbs"} {
 		if strings.HasSuffix(name, extension) {
+			return true
+		}
+	}
+	return false
+}
+
+// launcherLink reports a link to a program that only starts the app it is named after, never
+// running as that app: snap, flatpak and env, as the Linux app list's launcher() knows them.
+// Routing would match the launcher, not the app.
+func launcherLink(path string) bool {
+	real, err := filepath.EvalSymlinks(path)
+	return err == nil && slices.Contains([]string{"env", "flatpak", "snap"}, filepath.Base(real))
+}
+
+// windowsSubsystemHost reports a program that runs WSL, by the base name of a lower-case file name
+// or path: WSL's own programs, its bash.exe (a bare name, or in Windows' system folder, not Git's)
+// and a distribution's launcher. Linux programs in WSL send their traffic as no Windows program,
+// so a rule for one of these matches none of it: that traffic is unidentified (rule "-1").
+func windowsSubsystemHost(name string) bool {
+	at := strings.LastIndexAny(name, `/\`)
+	folder, name := name[:at+1], name[at+1:]
+	if slices.Contains([]string{"wsl.exe", "wslhost.exe", "wslrelay.exe", "vmmem", "vmmem.exe", "vmmemwsl", "vmmemwsl.exe"}, name) {
+		return true
+	}
+	if name == "bash.exe" {
+		parent := strings.TrimRight(folder, `/\`)
+		parent = parent[strings.LastIndexAny(parent, `/\`)+1:]
+		return folder == "" || slices.Contains([]string{"system32", "sysnative", "syswow64"}, parent)
+	}
+	return wslDistributionLauncher(name)
+}
+
+// wslDistributionLauncher reports, by a lower-case file name, the launcher a WSL distribution
+// installs: ubuntu.exe, ubuntu2204.exe, debian.exe, kali.exe, opensuse-leap-15.6.exe and others.
+func wslDistributionLauncher(name string) bool {
+	base, ok := strings.CutSuffix(name, ".exe")
+	if !ok || base == "" {
+		return false
+	}
+	if slices.Contains([]string{"ubuntu", "debian", "kali", "archlinux", "alpine"}, base) {
+		return true
+	}
+	if release, ok := strings.CutPrefix(base, "ubuntu"); ok && strings.Trim(release, "0123456789") == "" {
+		return true
+	}
+	for _, prefix := range []string{"opensuse-", "sles-"} {
+		if strings.HasPrefix(base, prefix) && len(base) > len(prefix) {
+			return true
+		}
+	}
+	for _, prefix := range []string{"oraclelinux", "almalinux", "fedora"} {
+		if strings.HasPrefix(base, prefix) {
 			return true
 		}
 	}

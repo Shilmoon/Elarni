@@ -43,6 +43,9 @@ type Inbound struct {
 	Gateway net.Destination
 	// Tag of the inbound proxy that handles the connection.
 	Tag string
+	// OriginTag is the tag of the inbound the connection first came in by, set when a loopback
+	// outbound re-enters routing (Elarni).
+	OriginTag string
 	// Name of the inbound proxy that handles the connection.
 	Name string
 	// User is the user that authenticates for the inbound. May be nil if the protocol allows anonymous traffic.

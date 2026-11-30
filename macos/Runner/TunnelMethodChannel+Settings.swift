@@ -25,16 +25,28 @@ extension TunnelMethodChannel {
     }
     let selected = try? await loadManager()
     try Task.checkCancellation()
-    let active = selected?.connection.status == .connected || selected?.connection.status == .reasserting
+    let status = selected?.connection.status
+    let active = status == .connected || status == .reasserting
+    let settling = status == .connecting || status == .disconnecting
     var connectionSettings = settings
     connectionSettings.onDemandEnabled = previous.onDemandEnabled
     connectionSettings.connectOnUntrustedWiFi = previous.connectOnUntrustedWiFi
     connectionSettings.trustedWiFiNetworks = previous.trustedWiFiNetworks
     connectionSettings.subscriptionAutoUpdateHours = previous.subscriptionAutoUpdateHours
     connectionSettings.logLevel = previous.logLevel
-    let policyOnly = active && connectionSettings == previous
-    let reconnect = selected?.connection.status == .connected && !policyOnly
+    // A change of On Demand or trusted networks alone leaves the plan and the listeners to a tunnel that runs,
+    // starts or stops: a starting core may already hold its port, and may be reading the plan.
+    let policyOnly = (active || settling) && connectionSettings == previous
+    // The provider reads its plan only when it starts, so a reconnecting tunnel restarts as a connected one does.
+    let reconnect = active && !policyOnly
     if active && commands.intent != .connected { throw RunnerTunnelError.connectionIntentRequired }
+    // Whether a tunnel that is starting or stopping reads the new plan depends on timing. A start can go on
+    // failing, so that refusal says the way out: wait until it connects, or disconnect first.
+    if settling && !policyOnly {
+      throw status == .connecting ? RunnerTunnelError.settingsBusyConnecting : RunnerTunnelError.busy
+    }
+    // Settings the new plan cannot carry, such as an app's deleted server, fail before the tunnel stops.
+    if reconnect { _ = try connectionPlanSettings(settings, store: subscriptionStore()) }
     if reconnect, let selected { try await stopForRestart(selected) }
     if settings.connectOnUntrustedWiFi && !previous.connectOnUntrustedWiFi { commands.armUntrustedWiFi() }
     do {
@@ -50,6 +62,7 @@ extension TunnelMethodChannel {
       try await applyOnDemand(settings.onDemandEnabled, updatePlan: !policyOnly && !synchronized)
       if reconnect {
         try await connect()
+        // A tunnel that was reconnecting is waited for too: a new plan that fails to start restores the old settings.
         try await waitForConnected()
       }
       return settings.channelMap
@@ -70,18 +83,44 @@ extension TunnelMethodChannel {
     }
   }
 
-  /// The provider's settings: a per-app server target names its server's keychain entry.
+  /// The provider's settings: a per-app server target names its server's keychain entry. Without
+  /// one of those servers, the error names every rule routed through one that is gone. A server that
+  /// dials through another one cannot be a target, since the provider builds a target's outbound alone;
+  /// that error names every rule routed through such a server. A catalog that cannot be read fails as it is.
   func connectionPlanSettings(_ settings: AppTunnelSettings,
-                              store: @autoclosure () -> SubscriptionStore?) throws -> [String: Any] {
+                              store: @autoclosure () throws -> SubscriptionStore) throws -> [String: Any] {
     var map = settings.connectionPlanMap
     guard (settings.perAppMode ?? "off") != "off", !settings.perAppTargets.isEmpty else { return map }
-    map["perAppTargets"] = try settings.perAppTargets.mapValues { (target: String) throws -> String in
-      guard target.hasPrefix("node:") else { return target }
-      guard let ref = try? store()?.outboundRef(nodeID: String(target.dropFirst(5))) else {
-        throw RunnerTunnelError.perAppTargetMissing
-      }
-      return "server:" + ref
+    var targets = settings.perAppTargets.filter { !$0.value.hasPrefix("node:") }
+    let servers = settings.perAppTargets.filter { $0.value.hasPrefix("node:") }.mapValues { String($0.dropFirst(5)) }
+    guard !servers.isEmpty else {
+      map["perAppTargets"] = targets
+      return map
     }
+    // Read once, before the rules: an unreadable catalog is no server that is gone.
+    let catalog = try store()
+    var missing: Set<String> = []
+    for (rule, node) in servers {
+      do { targets[rule] = "server:" + (try catalog.outboundRef(nodeID: node)) }
+      catch SubscriptionError.notFound { missing.insert(rule) }
+    }
+    // In the order of the app list, each rule once.
+    func named(_ rules: Set<String>) -> [String] {
+      var named: Set<String> = []
+      return (settings.perAppProcesses ?? []).filter { rules.contains($0) && named.insert($0).inserted }
+    }
+    guard missing.isEmpty else { throw RunnerTunnelError.perAppTargetMissing(named(missing)) }
+    var chained: Set<String> = []
+    for (rule, node) in servers {
+      guard let config = try? catalog.outbound(nodeID: node) else { continue }
+      // A profile's first outbound is the server, as the compiler takes it.
+      let outbound = config["outbounds"] == nil ? config : (config["outbounds"] as? [Any])?.first as? [String: Any]
+      let sockopt = (outbound?["streamSettings"] as? [String: Any])?["sockopt"] as? [String: Any]
+      // Any value but null, as the compiler judges it.
+      if let dialer = sockopt?["dialerProxy"], !(dialer is NSNull) { chained.insert(rule) }
+    }
+    guard chained.isEmpty else { throw RunnerTunnelError.perAppTargetChained(named(chained)) }
+    map["perAppTargets"] = targets
     return map
   }
   @MainActor
@@ -94,7 +133,7 @@ extension TunnelMethodChannel {
       if updatePlan, let provider = tunnelProtocol as? NETunnelProviderProtocol,
          let payload = provider.providerConfiguration?["planPayload"] as? Data,
          var plan = try JSONSerialization.jsonObject(with: payload) as? [String: Any] {
-        plan["settings"] = try connectionPlanSettings(settingsStore.current, store: try? subscriptionStore())
+        plan["settings"] = try connectionPlanSettings(settingsStore.current, store: subscriptionStore())
         plan["socksPort"] = settingsStore.current.socksPort
         plan["backend"] = settingsStore.current.xrayTunEnabled ? "xrayTun" : "nativeTun2Proxy"
         let updated = try JSONSerialization.data(withJSONObject: plan, options: [.sortedKeys])
@@ -271,12 +310,14 @@ struct AppTunnelSettings: Codable, Equatable {
     return true
   }
 
-  /// These settings after a restore renumbered servers; a target the backup lacks stays missing.
+  /// These settings after a restore renumbered servers ([nodeIDs] from the old IDs to the new ones). A
+  /// server target that did not come back follows the routing rules, as after a delete: with no target,
+  /// Bypass would send its app around the VPN.
   func remappingPerAppServers(_ nodeIDs: [String: String]) -> AppTunnelSettings {
     var result = self
     result.perAppTargets = perAppTargets.mapValues { target in
-      guard target.hasPrefix("node:"), let id = nodeIDs[String(target.dropFirst(5))] else { return target }
-      return "node:" + id
+      guard target.hasPrefix("node:") else { return target }
+      return nodeIDs[String(target.dropFirst(5))].map { "node:" + $0 } ?? "routing"
     }
     return result
   }

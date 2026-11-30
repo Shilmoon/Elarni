@@ -2176,11 +2176,9 @@ for line in sys.stdin:
         await expectLater(
           backend.control.connect(),
           throwsA(
-            isA<PlatformException>().having(
-              (error) => error.code,
-              'code',
-              'per_app_target_missing',
-            ),
+            isA<PlatformException>()
+                .having((error) => error.code, 'code', 'per_app_target_missing')
+                .having((error) => error.details, 'details', ['fixture.exe']),
           ),
         );
       } finally {
@@ -2188,6 +2186,231 @@ for line in sys.stdin:
       }
     },
   );
+
+  // The same refresh with the tunnel down said nothing until a Connect failed.
+  test(
+    'a scheduled refresh that drops a per-app server while disconnected says so once',
+    () async {
+      var now = DateTime.now();
+      await backend.dispose();
+      backend = createBackend(
+        clock: () => now,
+        refreshInterval: const Duration(milliseconds: 50),
+      );
+      final pinnedProfile = profile
+          .replaceFirst(userID, '00000000-0000-4000-8000-000000000002')
+          .replaceFirst('#Fixture', '#Pinned');
+      var listed = true;
+      final feed = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+      addTearDown(() => feed.close(force: true));
+      feed.listen((request) async {
+        request.response.write(listed ? '$profile\n$pinnedProfile' : profile);
+        await request.response.close();
+      });
+      final added = await backend.control.addSubscription(
+        'http://127.0.0.1:${feed.port}/feed',
+      );
+      final nodes = (await backend.control.refreshSubscription(
+        added.snapshot.subscriptions.single.id,
+        challenge: added.warning!.challenge,
+      )).snapshot.subscriptions.single.nodes;
+      final pinned = nodes.singleWhere((node) => node.name == 'Pinned').id;
+      await backend.control.selectNode(
+        nodes.singleWhere((node) => node.name == 'Fixture').id,
+      );
+      await backend.control.updateTunnelSettings(
+        (await backend.control.tunnelSettings()).copyWith(
+          xrayTunEnabled: true,
+          perAppMode: 'bypass',
+          perAppProcesses: ['fixture.exe'],
+          perAppTargets: {'fixture.exe': 'node:$pinned'},
+        ),
+      );
+      final notices = <String>[];
+      var noticed = Completer<String?>();
+      backend.control.setImportListener((notice) {
+        if (notice != null) notices.add(notice);
+        if (!noticed.isCompleted &&
+            (notice == null ||
+                {
+                  'per_app_target_gone',
+                  'scheduled_refresh_failed',
+                }.contains(notice)))
+          noticed.complete(notice);
+      });
+      try {
+        expect(await backend.control.state(), isNot('connected'));
+        // The provider drops the server; the scheduled refresh runs.
+        listed = false;
+        noticed = Completer<String?>();
+        now = now.add(const Duration(hours: 5));
+        expect(
+          await noticed.future.timeout(
+            const Duration(seconds: 20),
+            onTimeout: () => fail('No scheduled refresh: $notices'),
+          ),
+          'per_app_target_gone',
+        );
+        expect(
+          (await backend.control.subscriptions()).subscriptions.single.nodes
+              .map((node) => node.name),
+          ['Fixture'],
+        );
+        // The next refresh finds it gone already: nothing new to say.
+        noticed = Completer<String?>();
+        now = now.add(const Duration(hours: 5));
+        await noticed.future.timeout(
+          const Duration(seconds: 20),
+          onTimeout: () => fail('No second scheduled refresh: $notices'),
+        );
+        expect(notices, ['per_app_target_gone']);
+        await expectLater(
+          backend.control.connect(),
+          throwsA(
+            isA<PlatformException>()
+                .having((error) => error.code, 'code', 'per_app_target_missing')
+                .having((error) => error.details, 'details', ['fixture.exe']),
+          ),
+        );
+      } finally {
+        backend.control.setImportListener(null);
+      }
+    },
+  );
+
+  // A per-app server whose name did not resolve was closed in the tunnel: the
+  // app had no network, and nothing said why.
+  test(
+    'a per-app server that does not resolve is reported, and the tunnel starts',
+    () async {
+      await prepare();
+      final named =
+          (await backend.control.importClientProfiles(
+                content: profile
+                    .replaceFirst('127.0.0.1', 'server.invalid')
+                    .replaceFirst('#Fixture', '#Named'),
+              )).snapshot.subscriptions
+              .expand((source) => source.nodes)
+              .singleWhere((node) => node.name == 'Named')
+              .id;
+      await backend.control.updateTunnelSettings(
+        (await backend.control.tunnelSettings()).copyWith(
+          xrayTunEnabled: true,
+          perAppMode: 'bypass',
+          perAppProcesses: ['fixture.exe'],
+          perAppTargets: {'fixture.exe': 'node:$named'},
+        ),
+      );
+      final started = File.fromUri(temporary.uri.resolve('vpn-unresolved'));
+      await useStub('''
+import json, socket, subprocess, sys
+listeners = []
+for line in sys.stdin:
+    request = json.loads(line)
+    method = request['method']
+    if method == 'runVPN':
+        config = json.loads(request['payload']['configJSON'])
+        with open(${jsonEncode(started.path)}, 'w') as started:
+            json.dump([[outbound.get('tag'), outbound['protocol']] for outbound in config['outbounds']], started)
+        for inbound in config['inbounds']:
+            if inbound['protocol'] in ('socks', 'http'):
+                listener = socket.socket()
+                listener.bind(('127.0.0.1', inbound['port']))
+                listener.listen(32)
+                listeners.append(listener)
+        print(json.dumps({'success': True, 'data': {}}), flush=True)
+    elif method == 'stopVPN':
+        for listener in listeners: listener.close()
+        listeners.clear()
+        print(json.dumps({'success': True, 'data': {}}), flush=True)
+    else:
+        child = subprocess.Popen([${jsonEncode(corePath)}], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+        child.stdin.write(line)
+        child.stdin.flush()
+        print(child.stdout.readline(), end='', flush=True)
+        child.stdin.close()
+        child.wait(timeout=10)
+        break
+''');
+      final notices = <String>[];
+      backend.control.setImportListener((notice) {
+        if (notice != null) notices.add(notice);
+      });
+      try {
+        await backend.control.connect();
+        expect(await backend.control.state(), 'connected');
+        expect(notices, ['per_app_target_unresolved']);
+        // Only the app's server is closed.
+        final outbounds = (jsonDecode(await started.readAsString()) as List)
+            .cast<List>();
+        expect(outbounds.first.last, isNot('blackhole'));
+        // The app's outbound is named after its settings: elarni-app-<hash>.
+        final apps = outbounds.where(
+          (outbound) => '${outbound.first}'.startsWith('elarni-app-'),
+        );
+        expect(apps, hasLength(1));
+        expect(apps.single.last, 'blackhole');
+        await backend.control.disconnect();
+      } finally {
+        backend.control.setImportListener(null);
+      }
+    },
+  );
+
+  // A per-app target's outbound is built alone, so a server that dials
+  // through another one cannot be a target. The compiler's own status for it
+  // reaches the save, which called it an unusable profile before.
+  test('a chained per-app server is refused with its own code', () async {
+    await prepare();
+    final chained = jsonEncode([
+      {
+        'remarks': 'Chained',
+        'outbounds': [
+          {
+            'tag': 'proxy',
+            'protocol': 'vless',
+            'settings': {
+              'vnext': [
+                {
+                  'address': '127.0.0.1',
+                  'port': Uri.parse(profile).port,
+                  'users': [
+                    {'id': userID, 'encryption': 'none'},
+                  ],
+                },
+              ],
+            },
+            'streamSettings': {
+              'sockopt': {'dialerProxy': 'hop'},
+            },
+          },
+          {'tag': 'hop', 'protocol': 'freedom'},
+        ],
+      },
+    ]);
+    final nodes = (await backend.control.importClientProfiles(
+      content: chained,
+    )).snapshot.subscriptions.single.nodes;
+    expect(nodes.map((node) => node.name), ['Fixture', 'Chained']);
+    final before = await backend.control.tunnelSettings();
+    await expectLater(
+      backend.control.updateTunnelSettings(
+        before.copyWith(
+          xrayTunEnabled: true,
+          perAppMode: 'bypass',
+          perAppProcesses: ['fixture.exe'],
+          perAppTargets: {'fixture.exe': 'node:${nodes.last.id}'},
+        ),
+      ),
+      throwsA(
+        isA<PlatformException>()
+            .having((error) => error.code, 'code', 'per_app_target_chained')
+            // The window names the app, as it does for a server that is gone.
+            .having((error) => error.details, 'details', ['fixture.exe']),
+      ),
+    );
+    expect((await backend.control.tunnelSettings()).toMap(), before.toMap());
+  });
 
   // A crashed Windows helper leaves its kill switch, which lets the next
   // helper through: clearing it before the reconnect let traffic out until the
@@ -2265,7 +2488,7 @@ for line in sys.stdin:
         'stopVPN',
       ]);
     },
-    skip: !Platform.isWindows,
+    skip: !Platform.isWindows && !Platform.isLinux,
   );
 
   // Sleep cancels an ICMP probe's stop or restore without disconnecting; the
@@ -3395,6 +3618,367 @@ rules:
     },
   );
 
+  // Holds [port] in another program until the returned function, or the
+  // test's end, releases it. Within this process the Dart VM refuses a second
+  // bind itself, without the OS error a user would get.
+  Future<Future<void> Function()> holdPort(int port) async {
+    final holder = await Process.start(python, [
+      '-c',
+      "import socket, sys; s = socket.socket(); s.bind(('127.0.0.1', $port)); "
+          "s.listen(); print('ready', flush=True); sys.stdin.read()",
+    ]);
+    unawaited(holder.stderr.drain<void>());
+    Future<void> release() async {
+      holder.kill();
+      await holder.exitCode;
+    }
+
+    addTearDown(release);
+    expect(
+      await holder.stdout
+          .transform(utf8.decoder)
+          .transform(const LineSplitter())
+          .first
+          .timeout(const Duration(seconds: 10)),
+      'ready',
+    );
+    return release;
+  }
+
+  // F-26: Windows had reserved the default ports for Hyper-V, WSL or Docker.
+  // Connect failed with a code alone and the log stayed empty.
+  for (final http in [false, true]) {
+    test(
+      'a ${http ? 'HTTP' : 'SOCKS'} port another program holds fails Connect naming it',
+      () async {
+        await prepare();
+        final settings = await backend.control.tunnelSettings();
+        expect(settings.httpInboundEnabled, isTrue);
+        final port = http ? settings.httpPort : settings.socksPort;
+        final release = await holdPort(port);
+        final before = launches;
+        await expectLater(
+          backend.control.connect(),
+          throwsA(
+            isA<PlatformException>()
+                .having((e) => e.code, 'code', 'listener_unavailable')
+                .having((e) => e.details, 'details', port)
+                .having((e) => e.message, 'message', 'taken'),
+          ),
+        );
+        expect(launches, before, reason: 'the port is checked before launch');
+        expect(await backend.control.state(), 'failed');
+        // One line per failed start, with the OS error.
+        final code = Platform.isWindows
+            ? 10048
+            : Platform.isLinux
+            ? 98
+            : 48;
+        expect(
+          [
+            for (final line
+                in (await backend.control.readLogs())['entries']! as List)
+              if ((catalogMap(line)['text']! as String).contains('$port'))
+                [catalogMap(line)['level'], catalogMap(line)['text']],
+          ],
+          [
+            [
+              'error',
+              'Local proxy port $port cannot be used: taken (OS error $code).',
+            ],
+          ],
+        );
+        await release();
+        expect(await backend.control.connect(), 'connected');
+        await checkSocks(settings.socksPort, target.port);
+      },
+    );
+  }
+
+  // The port failure outlived the start it came from: a later Connect that
+  // failed for another reason still counted as one, and System proxy mode
+  // dropped its Block without VPN, so apps went direct.
+  test(
+    'a failure after a held port keeps the Block without VPN system proxy and no longer names the port',
+    () async {
+      final os = FakeSystemProxy();
+      final backup = File.fromUri(temporary.uri.resolve('system-proxy.json'));
+      await backend.dispose();
+      backend = createBackend(systemProxy: SystemProxySession(os, backup));
+      Map<String, Object?> server(String name, String address) => {
+        'remarks': name,
+        // '#3' answers NXDOMAIN from the profile's own hosts table.
+        if (address != '127.0.0.1')
+          'dns': {
+            'hosts': {address: '#3'},
+          },
+        'outbounds': [
+          {
+            'protocol': 'vless',
+            'settings': {
+              'vnext': [
+                {
+                  'address': address,
+                  'port': Uri.parse(profile).port,
+                  'users': [
+                    {'id': userID, 'encryption': 'none'},
+                  ],
+                },
+              ],
+            },
+          },
+        ],
+      };
+      final imported = await backend.control.importClientProfiles(
+        content: jsonEncode([
+          server('Working', '127.0.0.1'),
+          server('Unresolved', 'server.elarni.test'),
+        ]),
+      );
+      final nodes = imported.snapshot.subscriptions.single.nodes;
+      await backend.control.selectNode(
+        nodes.singleWhere((node) => node.name == 'Working').id,
+      );
+      final settings = (await backend.control.tunnelSettings()).copyWith(
+        systemProxyEnabled: true,
+        blockWithoutVPN: true,
+      );
+      await backend.control.updateTunnelSettings(settings);
+
+      // A held port fails the start, and the OS proxy is not pointed at the
+      // program that holds it.
+      final release = await holdPort(settings.httpPort);
+      await expectLater(
+        backend.control.connect(),
+        throwsA(
+          isA<PlatformException>().having(
+            (e) => e.code,
+            'code',
+            'listener_unavailable',
+          ),
+        ),
+      );
+      expect(await backend.control.state(), 'failed');
+      expect(os.current, {'user': 'pac'});
+      expect((await backend.control.automationStatus())['listener'], {
+        'port': settings.httpPort,
+        'reason': 'taken',
+      });
+
+      // A selection made while failed starts nothing, so the port failure
+      // still stands for the state.
+      await backend.control.selectNode(
+        nodes.singleWhere((node) => node.name == 'Unresolved').id,
+      );
+      expect(await backend.control.state(), 'failed');
+      expect(os.current, {'user': 'pac'});
+
+      // Freed, the next start fails on the server name, which is looked up
+      // before the ports: the block holds, and the status names no port.
+      await release();
+      await expectLater(
+        backend.control.connect(),
+        throwsA(
+          isA<PlatformException>().having(
+            (e) => e.code,
+            'code',
+            'connection_failed',
+          ),
+        ),
+      );
+      expect(await backend.control.state(), 'failed');
+      expect(os.current, {'port': settings.httpPort});
+      expect(
+        await backend.control.automationStatus(),
+        isNot(contains('listener')),
+      );
+
+      expect(await backend.control.disconnect(), 'disconnected');
+      expect(os.current, {'user': 'pac'});
+      expect(await backup.exists(), isFalse);
+    },
+  );
+
+  // The held port's line, the log's only trace of it, was written only when
+  // the failure differed from the one before: never after a level of None
+  // was raised, and not again after Disconnect.
+  test(
+    'a held port is logged once the log level allows it, and again after Disconnect',
+    () async {
+      await prepare();
+      final settings = (await backend.control.tunnelSettings()).copyWith(
+        logLevel: 'none',
+      );
+      await backend.control.updateTunnelSettings(settings);
+      final port = settings.socksPort;
+      final code = Platform.isWindows
+          ? 10048
+          : Platform.isLinux
+          ? 98
+          : 48;
+      final line = [
+        'error',
+        'Local proxy port $port cannot be used: taken (OS error $code).',
+      ];
+      Future<List<Object?>> lines() async => [
+        for (final entry
+            in (await backend.control.readLogs())['entries']! as List)
+          if ((catalogMap(entry)['text']! as String).contains('$port'))
+            [catalogMap(entry)['level'], catalogMap(entry)['text']],
+      ];
+      Future<void> failsOnPort() => expectLater(
+        backend.control.connect(),
+        throwsA(
+          isA<PlatformException>().having(
+            (e) => e.code,
+            'code',
+            'listener_unavailable',
+          ),
+        ),
+      );
+
+      final release = await holdPort(port);
+      await failsOnPort();
+      expect(await lines(), isEmpty, reason: 'None keeps no line');
+
+      await backend.control.updateTunnelSettings(
+        settings.copyWith(logLevel: 'error'),
+      );
+      await failsOnPort();
+      expect(await lines(), [line]);
+      // A retry that fails the same way adds none.
+      await failsOnPort();
+      expect(await lines(), [line]);
+
+      // Disconnect ends the streak: the next failure is logged again.
+      expect(await backend.control.disconnect(), 'disconnected');
+      await failsOnPort();
+      expect(await lines(), [line, line]);
+
+      await release();
+      expect(await backend.control.connect(), 'connected');
+    },
+  );
+
+  // F-26: recovery retried such a port every minute for hours (497 attempts)
+  // and ended "exhausted", which named neither the port nor why. The program
+  // holding it can exit at any time, so recovery keeps its schedule; its
+  // status names the port, and the log says why once.
+  test(
+    'recovery keeps retrying a held local port and connects once it is free',
+    () async {
+      await backend.dispose();
+      backend = createBackend(
+        automationProbeSeconds: 2,
+        automationRetrySeconds: 1,
+      );
+      // A backup, so a move to it would show. Nothing listens on port 1.
+      final backup = Uri.parse(
+        profile,
+      ).replace(port: 1, fragment: 'Backup').toString();
+      final imported = await backend.control.importClientProfiles(
+        content: '$profile\n$backup',
+      );
+      final group = imported.snapshot.subscriptions.single;
+      final primary = group.nodes.singleWhere((n) => n.name == 'Fixture').id;
+      final other = group.nodes.singleWhere((n) => n.name == 'Backup').id;
+      await backend.control.selectNode(primary);
+      await backend.control.configureAutomation(
+        AutomationConfiguration(
+          enabled: true,
+          policy: AutomationSelectionPolicy.orderedFallback,
+          subscriptionId: group.id,
+          nodeIds: [primary, other],
+          targets: [
+            AutomationTarget(
+              id: 'fixture',
+              url: 'http://127.0.0.1:${target.port}/fixture',
+              expectedStatus: 200,
+              expectedBody: body,
+            ),
+          ],
+        ),
+      );
+      final settings = await backend.control.tunnelSettings();
+      final release = await holdPort(settings.socksPort);
+      // The saved connection at the next start, as after a reboot: nobody
+      // presses Connect.
+      await backend.dispose();
+      storedCatalog!['committed'] = {
+        ...catalogMap(storedCatalog!['committed']),
+        'connectionIntent': true,
+      };
+      backend = createBackend(
+        automationProbeSeconds: 2,
+        automationRetrySeconds: 1,
+      );
+      Future<Map<String, Object?>> statusOnce(
+        bool Function(Map<String, Object?> status) reached,
+      ) async {
+        for (var i = 0; i < 150; i++) {
+          final status = await backend.control.automationStatus();
+          if (reached(status)) return status;
+          await Future<void>.delayed(const Duration(milliseconds: 100));
+        }
+        fail(
+          'recovery did not get there: '
+          '${await backend.control.automationStatus()}',
+        );
+      }
+
+      // Two attempts failed one second apart, and the next is due in four.
+      final status = await statusOnce(
+        (status) =>
+            (status['attempts']! as int) >= 2 && status['pendingRetry'] == true,
+      );
+      expect(status['attempts'], 2);
+      expect(status['status'], 'listener_unavailable');
+      expect(status['listener'], {
+        'port': settings.socksPort,
+        'reason': 'taken',
+      });
+      expect(await backend.control.state(), 'failed');
+      expect((await backend.control.subscriptions()).selectedNodeId, primary);
+      final code = Platform.isWindows
+          ? 10048
+          : Platform.isLinux
+          ? 98
+          : 48;
+      expect(
+        [
+          for (final line
+              in (await backend.control.readLogs())['entries']! as List)
+            if ((catalogMap(line)['text']! as String).contains(
+              '${settings.socksPort}',
+            ))
+              [catalogMap(line)['level'], catalogMap(line)['text']],
+        ],
+        [
+          [
+            'error',
+            'Local proxy port ${settings.socksPort} cannot be used: taken '
+                '(OS error $code).',
+          ],
+        ],
+        reason: 'one line for the streak, not one per attempt',
+      );
+
+      // The program holding it exits, and the next attempt connects.
+      await release();
+      await statusOnce((status) => !status.containsKey('listener'));
+      for (
+        var i = 0;
+        i < 150 && await backend.control.state() != 'connected';
+        i++
+      )
+        await Future<void>.delayed(const Duration(milliseconds: 100));
+      expect(await backend.control.state(), 'connected');
+      await checkSocks(settings.socksPort, target.port);
+      expect((await backend.control.subscriptions()).selectedNodeId, primary);
+    },
+    timeout: const Timeout(Duration(seconds: 120)),
+  );
+
   test(
     'unexpected helper death clears connected state and permits explicit retry',
     () async {
@@ -3650,10 +4234,7 @@ if tunnel: note('closed')
     // The user's stop of a running tunnel says so too.
     expect(await backend.control.connect(), 'connected');
     expect(await backend.control.disconnect(), 'disconnected');
-    expect((await events.readAsLines()).skip(2), [
-      'runVPN',
-      'stopVPN release',
-    ]);
+    expect((await events.readAsLines()).skip(2), ['runVPN', 'stopVPN release']);
     expect(messages, ['connection_stopped_blocked']);
   });
 
@@ -3679,10 +4260,7 @@ if tunnel: note('closed')
     expect(await backend.control.disconnect(), 'disconnected');
     expect(await backend.control.state(), 'disconnected');
     expect((await events.readAsLines()).skip(2), ['runVPN', 'clearVPNGuard']);
-    expect(messages.skip(1), [
-      'connection_stopped_blocked',
-      'vpn_guard_stale',
-    ]);
+    expect(messages.skip(1), ['connection_stopped_blocked', 'vpn_guard_stale']);
   });
 
   // The helper takes a closed input for a lost tunnel and keeps its block, so
@@ -3713,6 +4291,59 @@ if tunnel: note('closed')
       backend = createBackend();
     }
   });
+
+  // Regression: every start cleared the block an earlier run had left, before
+  // the saved connection was back: after an update, or after the app was
+  // killed, traffic left outside for 0.75 to 3.6 s (measured on 0.6.5).
+  test(
+    'a start keeps the block an earlier run left until it is connected again',
+    () async {
+      final (:events, lose: _, decline: _, messages: _) =
+          await useBlockingHelper();
+      // Nothing resolves under the block, so a server by name is the harder
+      // case. The real core reads its link; the helper stub answers no import.
+      final helperStub = stub;
+      stub = null;
+      await backend.control.selectNode(
+        (await backend.control.importClientProfiles(
+              content: profile
+                  .replaceFirst('127.0.0.1', 'localhost')
+                  .replaceFirst('#Fixture', '#Named'),
+            )).snapshot.subscriptions
+            .expand((source) => source.nodes)
+            .singleWhere((node) => node.name == 'Named')
+            .id,
+      );
+      stub = helperStub;
+      Future<void> quit({required bool keepBlock}) async {
+        final helper = lastProcess!;
+        await backend.dispose(keepBlock: keepBlock);
+        await helper.exitCode.timeout(const Duration(seconds: 10));
+        await events.writeAsString('');
+        staleGuard = true;
+        backend = createBackend();
+      }
+
+      expect(await backend.control.connect(), 'connected');
+      await quit(keepBlock: true);
+      // The saved connection comes back by itself, under the block.
+      for (var i = 0; i < 500; i++) {
+        if (await backend.control.state() == 'connected') break;
+        await Future<void>.delayed(const Duration(milliseconds: 20));
+      }
+      expect(await backend.control.state(), 'connected');
+      expect(await events.readAsLines(), ['runVPN']);
+      // Its tunnel's own block replaced the one that was left.
+      staleGuard = false;
+      // After a Disconnect there is nothing to return to: what a start finds
+      // then is a crashed helper's, and goes.
+      expect(await backend.control.disconnect(), 'disconnected');
+      await quit(keepBlock: false);
+      expect(await backend.control.state(), 'prepared');
+      expect(await events.readAsLines(), ['clearVPNGuard']);
+    },
+    skip: !Platform.isWindows && !Platform.isLinux,
+  );
 
   test(
     'sleep during connect leaves a state that accepts a new connect',
@@ -7533,13 +8164,16 @@ if tunnel: note('closed')
     test('of a feed from this device are servers', () async {
       final catalog = await refreshed('http://127.0.0.1:2096/feed', mixed);
       final group = shown(catalog);
-      expect([for (final node in group.nodes) node.name], [
-        '📊 10GB left',
-        'DE-1',
-        'Device limit reached',
-        'NL-1',
-        '✖ Package Ended',
-      ]);
+      expect(
+        [for (final node in group.nodes) node.name],
+        [
+          '📊 10GB left',
+          'DE-1',
+          'Device limit reached',
+          'NL-1',
+          '✖ Package Ended',
+        ],
+      );
       expect(group.notices, isEmpty);
     });
 

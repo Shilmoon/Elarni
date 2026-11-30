@@ -6,6 +6,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
 import 'elarni_app.dart';
+import 'desktop_integration.dart' show DesktopIntegration;
 import 'desktop_proxy.dart';
 import 'desktop_camera.dart';
 import 'headless.dart';
@@ -148,10 +149,23 @@ Future<void> main(List<String> arguments) async {
       await desktop?.dispose(keepBlock: keepBlock);
     }
   }();
-  if (desktop != null)
+  final quitGate = QuitGate();
+  if (desktop != null) {
     AppLifecycleListener(
-      onExitRequested: () => quitDesktop(desktop.releaseSystemProxy, close),
+      onExitRequested: () => quitDesktop(
+        desktop.releaseSystemProxy,
+        close,
+        beforeQuit: () => askBeforeQuit(quitGate.allows),
+      ),
     );
+  } else {
+    // macOS releases nothing here; the window still saves its edits first.
+    AppLifecycleListener(
+      onExitRequested: () async => await askBeforeQuit(quitGate.allows)
+          ? AppExitResponse.exit
+          : AppExitResponse.cancel,
+    );
+  }
   runApp(
     ElarniApp(
       tunnelControl: desktop?.control,
@@ -159,6 +173,7 @@ Future<void> main(List<String> arguments) async {
       windows: Platform.isWindows,
       linux: Platform.isLinux,
       onDispose: close,
+      quitGate: quitGate,
       onQuit: desktop == null
           ? null
           : ({required bool restart}) async {
@@ -192,15 +207,24 @@ Future<void> main(List<String> arguments) async {
   if (desktop != null) unawaited(desktop.handleLinks(arguments));
 }
 
-/// Answers a quit of the window on Windows and Linux: puts the user's proxy
-/// setting back, then disconnects, which stops the VPN helper normally and lifts
-/// the kill switch. A disconnect that fails or takes longer than
-/// [timeout] does not keep the app from quitting.
+/// Answers a quit of the window on Windows and Linux: asks [beforeQuit] first,
+/// whose false cancels the quit with nothing released, then puts the user's
+/// proxy setting back, then disconnects, which stops the VPN helper normally and
+/// lifts the kill switch. A first step or a disconnect that fails or takes
+/// longer than [timeout] does not keep the app from quitting.
 Future<AppExitResponse> quitDesktop(
   Future<void> Function() releaseSystemProxy,
   Future<void> Function() close, {
+  Future<bool> Function()? beforeQuit,
   Duration timeout = const Duration(seconds: 8),
 }) async {
+  try {
+    if (beforeQuit != null && !await beforeQuit().timeout(timeout))
+      return AppExitResponse.cancel;
+  } on Object {
+    // A first step that breaks or hangs, such as a save to a core that does
+    // not answer, must not keep the proxy set or the app running.
+  }
   await releaseSystemProxy();
   try {
     await close().timeout(timeout);
@@ -208,6 +232,27 @@ Future<AppExitResponse> quitDesktop(
     // A core that does not answer must not keep the app from quitting.
   }
   return AppExitResponse.exit;
+}
+
+/// Asks [step] whether a quit of the window may go on. A quit it refuses
+/// shows the window over [channel], since it may be hidden in the tray or
+/// closed on macOS, so the reason the page gives is in view; a window that
+/// cannot be shown keeps the quit cancelled. A step that fails lets it go on.
+Future<bool> askBeforeQuit(
+  Future<bool> Function() step, {
+  MethodChannel channel = DesktopIntegration.channel,
+}) async {
+  try {
+    if (await step()) return true;
+  } on Object {
+    return true;
+  }
+  try {
+    await channel.invokeMethod<void>('quitCancelled');
+  } on Object {
+    // The tray or the Dock still brings the window back.
+  }
+  return false;
 }
 
 /// What starts this build again after an update: the AppImage it runs from,

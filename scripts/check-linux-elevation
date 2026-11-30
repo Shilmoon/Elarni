@@ -116,13 +116,13 @@ def isolated(core, user, protocol='vless', appimage=None):
                 assert sentinel.read_text()=='private headless state'
                 for address in (vpn['TARGET4'],vpn['TARGET6']):
                     vpn['check_http'](address);vpn['check_udp'](address)
-                for kind in (1,28):vpn['check_dns']('127.0.0.1',kind)
+                for kind in (1,28):vpn['check_dns'](vpn['STUB_DNS'],kind)
                 owner.request('stopVPN',{});vpn['wait_clean']()
                 again=owner.request('runVPN',request)
                 assert ready['helperPid']==again['helperPid'],'Reconnect did not reuse elevated owner'
                 for address in (vpn['TARGET4'],vpn['TARGET6']):
                     vpn['check_http'](address);vpn['check_udp'](address)
-                for kind in (1,28):vpn['check_dns']('127.0.0.1',kind)
+                for kind in (1,28):vpn['check_dns'](vpn['STUB_DNS'],kind)
                 owner.close();vpn['wait_clean']()
                 assert not Path('/proc/'+str(ready['helperPid'])).exists(),'Privileged owner survived exit'
                 print('elevation-success-traffic-reconnect-cleanup: passed',flush=True)

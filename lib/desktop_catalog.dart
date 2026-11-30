@@ -21,12 +21,25 @@ String desktopID() => List.generate(
   32,
   (_) => _secureRandom.nextInt(256),
 ).map((byte) => byte.toRadixString(16).padLeft(2, '0')).join();
+
+/// [listener]: the local proxy port that could not be bound, and why
+/// ('reserved', 'taken' or 'unavailable'). The window words it from the port
+/// in details and the reason in message.
 PlatformException desktopError(
   String code, {
   Object? missing,
+  ({int port, String reason})? listener,
 }) => PlatformException(
   code: code,
+  // The port a listener failure names, or the per-app rules whose server is
+  // gone or connects through another server, which the window names.
+  details:
+      listener?.port ??
+      (const {'per_app_target_missing', 'per_app_target_chained'}.contains(code)
+          ? missing
+          : null),
   message: switch (code) {
+    _ when listener != null => listener.reason,
     'missing_geodata' =>
       'Proxy rules and servers need codes the geofiles lack: '
           '${(missing as List? ?? []).join(', ')}. '
@@ -56,6 +69,8 @@ PlatformException desktopError(
     'invalid_settings' => 'The connection settings are invalid.',
     'per_app_target_missing' =>
       'An app in Per-app routing uses a server that no longer exists. Choose another target for it in Per-app routing.',
+    'per_app_target_chained' =>
+      "An app in Per-app routing is routed through a server that connects through another server. Such a server cannot be an app's target. Choose another server for that app in Per-app routing.",
     'invalid_configuration' => 'The connection configuration is invalid.',
     'approval_required' =>
       'This source needs approval before it can be contacted.',
@@ -95,6 +110,39 @@ PlatformException desktopError(
     _ => 'The operation failed. Endpoint details were redacted.',
   },
 );
+
+/// Whether one of the endpoints at [paths] ("/outbounds/<index>/...", as
+/// profileEndpoints names them) of a compiled [config] belongs to a server or
+/// proxy that only per-app routing uses. The compiler adds those outbounds as
+/// "elarni-app-N", or as "elarni-app-<16 hex digits>" with "-N" after a name
+/// that would repeat; "elarniN-" replaces "elarni-" beside a profile's own
+/// "elarni-" tags. Only its rules for listed apps, "elarni-per-app-listed-N",
+/// send to them.
+bool perAppOnlyEndpoint(CatalogMap config, Iterable<String> paths) {
+  final routing = config['routing'], outbounds = config['outbounds'];
+  final rules = routing is Map ? routing['rules'] : null;
+  if (rules is! List || outbounds is! List) return false;
+  final appTag = RegExp(r'^elarni\d*-app-[0-9a-f]+(-\d+)?$');
+  final tags = {
+    for (final rule in rules)
+      if (rule
+          case {
+            'ruleTag': final String ruleTag,
+            'outboundTag': final String tag,
+          }
+          when ruleTag.startsWith('elarni-per-app-listed-') &&
+              appTag.hasMatch(tag))
+        tag,
+  };
+  return paths.any((path) {
+    final index = int.tryParse(path.split('/').elementAtOrNull(2) ?? '');
+    return index != null &&
+        index >= 0 &&
+        index < outbounds.length &&
+        outbounds[index] is Map &&
+        tags.contains((outbounds[index] as Map)['tag']);
+  });
+}
 
 // The encrypted catalog is a value: edit a copy, validate it, then publish it.
 // Runtime and storage ownership remain in DesktopProxy.
@@ -180,7 +228,9 @@ final class DesktopCatalog {
       final metadata = catalogMap(source['metadata'] ?? {});
       final reason =
           metadata['hideURL'] == true ||
-              catalogList(source['nodes']).any((node) => node['hideURL'] == true)
+              catalogList(
+                source['nodes'],
+              ).any((node) => node['hideURL'] == true)
           ? 'sharing_disabled'
           : source['url'] != null && metadata['hideURL'] == null
           ? 'sharing_refresh_required'
@@ -202,9 +252,8 @@ final class DesktopCatalog {
     final document = {
       'version': 1,
       if (included.any(
-        (source) => catalogList(
-          source['nodes'],
-        ).any((node) => node['id'] == selected),
+        (source) =>
+            catalogList(source['nodes']).any((node) => node['id'] == selected),
       ))
         'selectedNodeId': selected,
       'subscriptions': [
@@ -271,6 +320,14 @@ final class DesktopCatalog {
     final sourceIDs = <String, String>{},
         nodeIDs = <String, String>{},
         routeIDs = <String, String>{};
+    // A per-app target can name a server of this catalog that the backup
+    // holds under another ID; its configuration finds it again below.
+    final previous = [
+      for (final source in sources) ...[
+        ...catalogList(source['nodes']),
+        ...catalogList(source['hiddenNodes'] ?? []),
+      ],
+    ];
     data['subscriptions'] = <Object?>[];
     data['profiles'] = <Object?>[];
     data['assignments'] = <String, Object?>{};
@@ -402,10 +459,44 @@ final class DesktopCatalog {
     // Per-app server targets name servers by ID, which the restore renumbered.
     final settings = catalogMap(data['settings'] ?? {});
     if (settings['perAppTargets'] case final Map targets) {
+      // A server's identity, or null where the core refuses its
+      // configuration: such a server matches none, and the restore goes on.
+      String? identity(CatalogMap node) {
+        try {
+          return catalogIdentity(node);
+        } on PlatformException {
+          return null;
+        }
+      }
+
+      // Each restored configuration's first shown server. A hidden one is no
+      // target: per-app routing compiles only shown servers, so every
+      // Connect would fail for it. Built only when a target needs it.
+      Map<String, String>? restored;
+      String? sameServer(String id) {
+        final old = previous.where((node) => node['id'] == id).firstOrNull;
+        final key = old == null ? null : identity(old);
+        if (key == null) return null;
+        if (restored == null) {
+          final found = restored = <String, String>{};
+          for (final source in sources)
+            for (final node in catalogList(source['nodes']))
+              if (identity(node) case final same?)
+                found.putIfAbsent(same, () => node['id']! as String);
+        }
+        return restored![key];
+      }
+
+      // A target that names no restored server follows the routing rules, as
+      // after a delete: with none, Bypass would send its app around the VPN.
+      String placed(String id) => switch (nodeIDs[id] ?? sameServer(id)) {
+        final String found => 'node:$found',
+        null => 'routing',
+      };
       settings['perAppTargets'] = {
         for (final MapEntry(:key, :value) in targets.entries)
           key: value is String && value.startsWith('node:')
-              ? 'node:${nodeIDs[value.substring(5)] ?? value.substring(5)}'
+              ? placed(value.substring(5))
               : value,
       };
       data['settings'] = settings;
@@ -416,26 +507,73 @@ final class DesktopCatalog {
   }
 
   /// The core's per-app targets for these settings, with each server's profile.
-  List<CatalogMap> perAppTargets(TunnelSettings settings) => [
+  /// A server that is gone fails them; the error's details name its rules.
+  List<CatalogMap> perAppTargets(TunnelSettings settings) {
+    final missing = missingPerAppTargets(settings);
+    if (missing.isNotEmpty)
+      throw desktopError('per_app_target_missing', missing: missing);
+    return [
+      if (settings.perAppMode != 'off')
+        for (final MapEntry(key: process, :value)
+            in settings.perAppTargets.entries)
+          if (value.startsWith('node:'))
+            {
+              'process': process,
+              'target': 'server',
+              'server': _perAppServer(value)!,
+            }
+          else if (value.startsWith('proxy:'))
+            {'process': process, 'target': 'proxy', 'proxy': value.substring(6)}
+          else
+            {'process': process, 'target': value},
+    ];
+  }
+
+  /// The per-app rules whose server is gone, in the settings' order. Off
+  /// sends no target, so none is missing then.
+  List<String> missingPerAppTargets(TunnelSettings settings) => [
     if (settings.perAppMode != 'off')
       for (final MapEntry(key: process, :value)
           in settings.perAppTargets.entries)
-        if (value.startsWith('node:'))
-          {
-            'process': process,
-            'target': 'server',
-            'server':
-                sources
-                    .expand((source) => catalogList(source['nodes']))
-                    .where((node) => node['id'] == value.substring(5))
-                    .firstOrNull?['config'] ??
-                (throw desktopError('per_app_target_missing')),
-          }
-        else if (value.startsWith('proxy:'))
-          {'process': process, 'target': 'proxy', 'proxy': value.substring(6)}
-        else
-          {'process': process, 'target': value},
+        if (value.startsWith('node:') && _perAppServer(value) == null) process,
   ];
+
+  /// The rules among the core's per-app [targets] whose server connects
+  /// through another one, in their order. The compiler refuses such a server
+  /// as a target, as one whose first outbound names a dialerProxy, but does
+  /// not say for which rule.
+  static List<String> chainedPerAppTargets(Iterable<CatalogMap> targets) => [
+    for (final target in targets)
+      if (target['target'] == 'server' && _dialsThrough(target['server']))
+        target['process']! as String,
+  ];
+
+  static bool _dialsThrough(Object? server) {
+    final outbounds = server is Map ? server['outbounds'] : null;
+    final outbound = outbounds == null
+        ? server
+        : outbounds is List && outbounds.isNotEmpty
+        ? outbounds.first
+        : null;
+    final stream = outbound is Map ? outbound['streamSettings'] : null;
+    final sockopt = stream is Map ? stream['sockopt'] : null;
+    // Any value but null, as the compiler judges it.
+    return sockopt is Map && sockopt['dialerProxy'] != null;
+  }
+
+  /// The per-app rules whose server [before] had and this catalog lacks.
+  List<String> perAppTargetsGoneSince(DesktopCatalog before) {
+    final missing = before.missingPerAppTargets(before.settings);
+    return [
+      for (final rule in missingPerAppTargets(settings))
+        if (!missing.contains(rule)) rule,
+    ];
+  }
+
+  Object? _perAppServer(String target) => sources
+      .expand((source) => catalogList(source['nodes']))
+      .where((node) => node['id'] == target.substring(5))
+      .firstOrNull?['config'];
 
   List<CatalogMap> get sources => catalogList(data['subscriptions']);
   List<CatalogMap> get routes => catalogList(data['profiles']);
@@ -747,6 +885,13 @@ final class DesktopCatalog {
     }
     return jsonEncode(canonical(root));
   }
+
+  /// What two servers share when they are the same server: their format and
+  /// the core's identity of their configuration. A profile import skips a
+  /// server it already has by it, and a restore finds an app's server by it.
+  String catalogIdentity(CatalogMap node) =>
+      '${node['format']}\n'
+      '${domain('catalogIdentity', catalogMap(node['config']))['identity']! as String}';
 
   List<CatalogMap> parseNodes(CatalogMap imported, List<CatalogMap> previous) {
     final keys =
@@ -1131,12 +1276,10 @@ final class DesktopCatalog {
               .firstOrNull;
     final id = group?['id'] as String? ?? desktopID();
     final kept = catalogList(group?['nodes']);
-    String key(CatalogMap node) =>
-        '${node['format']}\n${domain('catalogIdentity', catalogMap(node['config']))['identity']}';
-    final known = {for (final node in kept) key(node): node};
+    final known = {for (final node in kept) catalogIdentity(node): node};
     final added = <CatalogMap>[];
     for (final node in parseNodes(imported, [])) {
-      known.putIfAbsent(key(node), () {
+      known.putIfAbsent(catalogIdentity(node), () {
         added.add(node..['hideURL'] = imported['hideURL'] == true);
         return node;
       });

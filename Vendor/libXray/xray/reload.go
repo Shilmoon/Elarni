@@ -6,8 +6,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
+	"strings"
 
 	"github.com/xtls/libxray/share"
+	"github.com/xtls/xray-core/app/dispatcher"
 	"github.com/xtls/xray-core/app/router"
 	"github.com/xtls/xray-core/common"
 	"github.com/xtls/xray-core/core"
@@ -132,11 +135,48 @@ func routingDiff(running, next string) (routingChange, error) {
 	return change, nil
 }
 
+// perAppRules returns the per-app rules of a configuration in their order, each as canonical
+// JSON; ok is false when its rules cannot be read.
+func perAppRules(configJSON string) (rules []string, ok bool) {
+	var config struct {
+		Routing struct {
+			Rules []json.RawMessage `json:"rules"`
+		} `json:"routing"`
+	}
+	if json.Unmarshal([]byte(configJSON), &config) != nil {
+		return nil, false
+	}
+	for _, raw := range config.Routing.Rules {
+		var rule struct {
+			RuleTag string `json:"ruleTag"`
+		}
+		if json.Unmarshal(raw, &rule) != nil {
+			return nil, false
+		}
+		if strings.HasPrefix(rule.RuleTag, "elarni-per-app-") {
+			rules = append(rules, canonical(raw))
+		}
+	}
+	return rules, true
+}
+
+// perAppRulesChanged reports whether next has other per-app rules than running, or either one's
+// rules cannot be read. Only such a change asks the open connections where they go now: that
+// asks the rules once for each of them, and may look up the program that owns each one.
+func perAppRulesChanged(running, next string) bool {
+	before, okBefore := perAppRules(running)
+	after, okAfter := perAppRules(next)
+	return !okBefore || !okAfter || !slices.Equal(before, after)
+}
+
 // ReloadRouting gives the running core the routing rules of configJSON, with the outbounds they
-// newly name, and takes away the outbounds it no longer has. Connections already open keep the
-// route they were given, unless it led through an outbound that is taken away and kept them in
-// a session of its own; new ones follow the new rules. ErrRestartNeeded says the configuration
-// differs in more than that, and nothing was changed.
+// newly name, and takes away the outbounds it no longer has. New connections follow the new
+// rules. When the per-app rules change, an open connection is ended when the new rules give it
+// another route and a per-app rule gave it the old one or gives it the new one, so its app
+// reconnects by the new rule; other open connections keep the route they were given, unless it
+// led through an outbound that is taken away and kept them in a session of its own.
+// ErrRestartNeeded says the configuration differs in more than that, and nothing was changed; a
+// reload that fails ends no connection.
 func ReloadRouting(configJSON string) error {
 	coreServerMu.Lock()
 	running, alive := runningConfig, coreServer != nil && coreServer.IsRunning()
@@ -221,5 +261,13 @@ func ReloadRouting(configJSON string) error {
 	runningConfig = configJSON
 	replacedGate = &PerAppGate{rules: tunnelRules, rest: tunnelRest}
 	tunnelRules, tunnelRest = perAppGate(configJSON)
+	// The rules and outbounds are in place: an app whose per-app route changed reconnects by the
+	// new one, and the other apps' connections stay.
+	if !perAppRulesChanged(running, configJSON) {
+		return nil
+	}
+	if open, ok := coreServer.GetFeature(routing.DispatcherType()).(*dispatcher.DefaultDispatcher); ok {
+		open.CloseMovedPerAppConnections()
+	}
 	return nil
 }

@@ -22,8 +22,8 @@ import java.io.File
 /** Called only by the repository actor. Native asset readers and the core share one owner. */
 class Engine(private val app: ElarniApplication, private val assets: RoutingAssets) {
     companion object {
-        // Android excludes this app from its own VPN; while the core runs, the app's
-        // subscription and resource fetches use its SOCKS inbound to stay in the tunnel.
+        // Android excludes this app from its own VPN (unless Only listed apps has none installed, when the tunnel goes with
+        // its core); while the core runs, the app's subscription and resource fetches use its SOCKS inbound to stay in the tunnel.
         @Volatile var fetchProxy: String? = null
             private set
         // VPN mode always authenticates its listeners: other apps, including ones
@@ -46,6 +46,12 @@ class Engine(private val app: ElarniApplication, private val assets: RoutingAsse
         /** Whether looking a server's name up failed with [error]: no answer in 5 s, or none at all, as before the network is up. */
         fun lookupFailed(error: Exception) = error is java.util.concurrent.TimeoutException ||
             error is java.util.concurrent.ExecutionException && error.cause is java.net.UnknownHostException
+        /** A physical network's kind, in the order [preferredPhysical] takes them. */
+        enum class Transport { Ethernet, WiFi, Cellular, Other }
+        /** Of [networks] in list order, the one the system would make the default in the common case: validated before not
+         *  validated, then by [transport] (Ethernet, Wi-Fi, mobile data, other); equal ones keep their order. Null for none. */
+        fun <T> preferredPhysical(networks: List<T>, validated: (T) -> Boolean, transport: (T) -> Transport): T? =
+            networks.minWithOrNull(compareBy<T>({ !validated(it) }, { transport(it) }))
         private fun sessionCredentials(): JSONObject {
             val random = java.security.SecureRandom()
             fun token() = ByteArray(16).also(random::nextBytes).joinToString("") { "%02x".format(it) }
@@ -68,9 +74,26 @@ class Engine(private val app: ElarniApplication, private val assets: RoutingAsse
     fun listedAppsChanged() = running && listedUids?.let { it != it.keys.associateWith(::uid) } == true
     private val dns = Executors.newFixedThreadPool(32)
     private val connectivity get() = app.getSystemService(ConnectivityManager::class.java)
-    private fun isPhysical(network: Network): Boolean =
-        connectivity.getNetworkCapabilities(network)?.let { it.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) && it.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN) } == true
-    fun physical(): Network? = connectivity.activeNetwork?.takeIf(::isPhysical) ?: connectivity.allNetworks.firstOrNull(::isPhysical)
+    private fun isPhysical(capabilities: NetworkCapabilities?) =
+        capabilities?.let { it.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) && it.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN) } == true
+    /** The default network when it is physical. Inside this app's own VPN (Only listed apps with none of its apps installed)
+     *  the default is the VPN, and the physical networks come in no defined order: the one the system would choose is taken,
+     *  as the core's protected sockets use it. The VPN's underlying networks would say which that is, but this app cannot read
+     *  them (a system-only API), so it is guessed as the system ranks networks in the common case ([preferredPhysical]).
+     *  Android's avoidance of a bad Wi-Fi network is not followed. */
+    fun physical(): Network? {
+        val connectivity = connectivity
+        connectivity.activeNetwork?.takeIf { isPhysical(connectivity.getNetworkCapabilities(it)) }?.let { return it }
+        val networks = connectivity.allNetworks.mapNotNull { network -> connectivity.getNetworkCapabilities(network)?.takeIf(::isPhysical)?.let { network to it } }
+        return preferredPhysical(networks, { it.second.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED) }) { (_, capabilities) ->
+            when {
+                capabilities.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) -> Transport.Ethernet
+                capabilities.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) -> Transport.WiFi
+                capabilities.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) -> Transport.Cellular
+                else -> Transport.Other
+            }
+        }?.first
+    }
     fun attach(owner: ElarniVpnService) { service = owner }
     fun detach(owner: ElarniVpnService) { if (service === owner) service = null }
     /** [answers]: names looked up before, by [lookUp]; another name is looked up now. */
@@ -140,7 +163,7 @@ class Engine(private val app: ElarniApplication, private val assets: RoutingAsse
         }
     }
     // keepTunnel leaves a failed start's interface up, so traffic is dropped
-    // instead of leaving the device while automatic recovery retries. answers: as for addresses().
+    // instead of leaving the device while automatic recovery retries; not one this app alone enters ([stop]). answers: as for addresses().
     fun start(catalog: Catalog, keepTunnel: Boolean = false, answers: Map<String, Result<List<InetAddress>>> = emptyMap(), valid: () -> Unit) = synchronized(Native.runtimeLock) {
         val owner = service ?: throw AppFailure("service_unavailable")
         // Read before the tunnel and rules resolve them, so an install meanwhile shows up as a change.
@@ -156,7 +179,7 @@ class Engine(private val app: ElarniApplication, private val assets: RoutingAsse
         val vpn = setting.getBoolean("xrayTunEnabled")
         // Keep the service's old descriptor until Android hands over to the new
         // interface. Closing it first temporarily removes the app's VPN routes.
-        stop(releaseTunnel = !vpn)
+        halt(releaseTunnel = !vpn)
         try {
             owner.foreground(vpn)
             app.vpnOwner = if (vpn) owner else null
@@ -181,7 +204,11 @@ class Engine(private val app: ElarniApplication, private val assets: RoutingAsse
             activeAssets = directory; running = true; sessionAuth = auth; fetchProxy = socksProxy(catalog); this.network = network; listedUids = uids
         } catch (error: Exception) { stop(releaseTunnel = !keepTunnel); throw error }
     }
-    fun stop(releaseTunnel: Boolean = true) = synchronized(Native.runtimeLock) {
+    /** Stops the core; [releaseTunnel] false keeps its interface for recovery to retry in, so the apps in it are not sent
+     *  around the VPN meanwhile. A tunnel this app alone enters ([ElarniVpnService.selfOnly]) holds no other app's traffic
+     *  and is released anyway: without a core, the app's own refreshes and server checks would go into it and fail. */
+    fun stop(releaseTunnel: Boolean = true) = halt(releaseTunnel || service?.selfOnly == true)
+    private fun halt(releaseTunnel: Boolean) = synchronized(Native.runtimeLock) {
         try { Native.call("stopXray") }
         finally {
             running = false; activeAssets = ""; fetchProxy = null; sessionAuth = null; listedUids = null

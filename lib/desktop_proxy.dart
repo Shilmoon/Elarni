@@ -223,10 +223,15 @@ final class DesktopProxy {
   // The addresses each server name last resolved to, for starts under a kept
   // kill switch.
   final _hostAddresses = <String, List<InternetAddress>>{};
-  // Where the OS proxy was last sent, and whether the last start found a
-  // listener port taken by another program.
+  // Where the OS proxy was last sent, and the listener port the current start
+  // could not use, with why: every Connect, start and Disconnect clears it, so
+  // a later failure for another reason is not taken for this one.
   int? _proxyPort;
-  var _listenerTaken = false;
+  ({int port, String reason})? _listenerFailure;
+  // The failure the log last has a line for, and that line's seq. Retries
+  // that fail the same way add none until Disconnect or a start that gets
+  // past the ports.
+  ({int port, String reason, int seq})? _listenerLogged;
   Future<CatalogMap>? _disconnecting;
   Future<Process>? _process, _lease;
   StreamIterator<List<int>>? _leaseOutput;
@@ -283,6 +288,10 @@ final class DesktopProxy {
   CatalogMap? _vpnLogin;
   // The address each server endpoint of the last prepared tunnel resolved to.
   Map<String, String> _tunnelAddresses = {};
+  // The names that tunnel's servers were looked up by, with their addresses.
+  // Saved with a connection under the Kill switch setting: the start after
+  // this app is killed, or quits for an update, can look nothing up.
+  Map<String, List<String>> _tunnelNames = {};
   final Map<
     String,
     ({String id, String format, List<String> chain, DateTime expires})
@@ -470,10 +479,6 @@ final class DesktopProxy {
           await _save({'version': 1, 'committed': _catalog!.data});
         }
         await _retireAssets();
-        // Before links, refreshes or recovery resolve names. A declined repair
-        // here is asked again, and reported, by the next Connect.
-        if (Platform.isWindows || Platform.isLinux)
-          await _clearStaleGuard().catchError((Object _) {});
         _automation = DesktopAutomation(
           switch (_catalog!.data['automationEpisode']) {
             final Map episode => catalogMap(episode),
@@ -488,6 +493,8 @@ final class DesktopProxy {
           _automation.intent = false;
           _automation.status = 'unreadableConfiguration';
         }
+        // Before links, refreshes or recovery resolve names.
+        if (Platform.isWindows || Platform.isLinux) await _settleLeftGuard();
         _initFailure = null;
         _rejectedRevision = '';
         if (!_disposed) {
@@ -499,7 +506,13 @@ final class DesktopProxy {
             });
             scheduleMicrotask(() => unawaited(_takeLinks()));
           }
-          _state = _catalog!.selected == null ? 'disconnected' : 'prepared';
+          // A block kept from an earlier run is reported as one a lost tunnel
+          // left, with its Reconnect and Lift block, until the reconnect.
+          _state = _guardKept
+              ? 'failed'
+              : _catalog!.selected == null
+              ? 'disconnected'
+              : 'prepared';
           _timer = Timer.periodic(
             _refreshInterval,
             (_) => unawaited(_refreshDue()),
@@ -766,6 +779,8 @@ final class DesktopProxy {
         'operation': operation,
         'payload': payload,
       });
+    } on PerAppTargetChained {
+      throw desktopError('per_app_target_chained');
     } on Object {
       throw desktopError(
         operation == 'compileProfile'
@@ -811,17 +826,29 @@ final class DesktopProxy {
     );
   }
 
-  // The compiler turns on the counters the tunnel reads.
+  // The compiler turns on the counters the tunnel reads. It refuses a chained
+  // per-app server without naming its rules, so they are named here.
   static String _compileIn(
     DomainRequest request,
     CatalogMap context,
     CatalogMap node,
-  ) =>
-      request('compileProfile', {
+  ) {
+    try {
+      return request('compileProfile', {
             ...context,
             'profile': node['config'],
           })['configUtf8']!
           as String;
+    } on PlatformException catch (error) {
+      if (error.code != 'per_app_target_chained') rethrow;
+      throw desktopError(
+        'per_app_target_chained',
+        missing: DesktopCatalog.chainedPerAppTargets(
+          catalogList(catalogMap(context['runtime'])['perAppTargets']),
+        ),
+      );
+    }
+  }
 
   // Everything a compile takes besides the server's own config.
   static CatalogMap _compileContext(
@@ -925,7 +952,7 @@ final class DesktopProxy {
           'connecting' => _proxyPort != null,
           // Never a port another program holds: the setting would hand it
           // this user's traffic.
-          'failed' => settings.blockWithoutVPN && !_listenerTaken,
+          'failed' => settings.blockWithoutVPN && _listenerFailure == null,
           _ => false,
         };
     final code = await _systemProxy?.sync(

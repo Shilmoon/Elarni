@@ -259,7 +259,7 @@ def check(bundle):
                 for address in (vpn['TARGET4'], vpn['TARGET6']):
                     vpn['check_http'](address)
                     vpn['check_udp'](address)
-                for address in ('127.0.0.1', '::1', vpn['PEER4']):
+                for address in (vpn['STUB_DNS'], vpn['PEER4']):
                     for kind in (1, 28): vpn['check_dns'](address, kind)
             def owned_pid(executable, argument):
                 matches = []

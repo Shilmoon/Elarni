@@ -236,6 +236,30 @@ abstract class AppLocalizations {
   /// **'An app in Per-app routing uses a server that no longer exists.'**
   String get issuePerAppTargetMissing;
 
+  /// No description provided for @issuePerAppTargetMissingNamed.
+  ///
+  /// In en, this message translates to:
+  /// **'{apps} in Per-app routing: the server no longer exists.'**
+  String issuePerAppTargetMissingNamed(String apps);
+
+  /// No description provided for @issuePerAppTargetChainedRemedy.
+  ///
+  /// In en, this message translates to:
+  /// **'Choose another server for that app in Per-app routing.'**
+  String get issuePerAppTargetChainedRemedy;
+
+  /// No description provided for @issuePerAppTargetChained.
+  ///
+  /// In en, this message translates to:
+  /// **'An app in Per-app routing is routed through a server that connects through another server. Such a server cannot be an app\'s target.'**
+  String get issuePerAppTargetChained;
+
+  /// No description provided for @issuePerAppTargetChainedNamed.
+  ///
+  /// In en, this message translates to:
+  /// **'{apps} in Per-app routing: the server connects through another server, so it cannot be an app\'s target.'**
+  String issuePerAppTargetChainedNamed(String apps);
+
   /// No description provided for @issueAssetsMissingRemedy.
   ///
   /// In en, this message translates to:
@@ -337,6 +361,18 @@ abstract class AppLocalizations {
   /// In en, this message translates to:
   /// **'Another operation is in progress.'**
   String get issueBusy;
+
+  /// No description provided for @issueSettingsBusyConnectingRemedy.
+  ///
+  /// In en, this message translates to:
+  /// **'Wait until it connects, or disconnect first, then change the setting.'**
+  String get issueSettingsBusyConnectingRemedy;
+
+  /// No description provided for @issueSettingsBusyConnecting.
+  ///
+  /// In en, this message translates to:
+  /// **'The connection is still starting, so its settings cannot change now.'**
+  String get issueSettingsBusyConnecting;
 
   /// No description provided for @issueVpnGuardStaleRemedy.
   ///
@@ -551,8 +587,14 @@ abstract class AppLocalizations {
   /// No description provided for @issueListenerPortUnavailable.
   ///
   /// In en, this message translates to:
-  /// **'Port {port} is occupied or unavailable. Choose another listener port.'**
+  /// **'Port {port} is occupied or unavailable. Close the program that uses it, or choose another port in Settings › Connection, under Local proxy.'**
   String issueListenerPortUnavailable(int port);
+
+  /// No description provided for @issueListenerPortReserved.
+  ///
+  /// In en, this message translates to:
+  /// **'Windows refused local port {port}: it is in a reserved port range (Hyper-V, WSL and Docker reserve them) or another program holds it for itself. Choose another port in Settings › Connection, under Local proxy.'**
+  String issueListenerPortReserved(int port);
 
   /// No description provided for @issueListenerUnavailable.
   ///
@@ -751,6 +793,12 @@ abstract class AppLocalizations {
   /// In en, this message translates to:
   /// **'That is Elarni\'s own proxy port. Use the other app\'s port.'**
   String get proxyIsOwnPort;
+
+  /// No description provided for @proxyHttpNoUdp.
+  ///
+  /// In en, this message translates to:
+  /// **'An HTTP proxy carries no UDP: this app\'s UDP traffic (calls, QUIC) is dropped.'**
+  String get proxyHttpNoUdp;
 
   /// No description provided for @routeEnforcementWithIncludeAll.
   ///
@@ -1334,6 +1382,24 @@ abstract class AppLocalizations {
   /// **'Installed and running apps'**
   String get installedAndRunningApps;
 
+  /// No description provided for @perAppGroupApps.
+  ///
+  /// In en, this message translates to:
+  /// **'Apps'**
+  String get perAppGroupApps;
+
+  /// No description provided for @perAppGroupRunning.
+  ///
+  /// In en, this message translates to:
+  /// **'Running'**
+  String get perAppGroupRunning;
+
+  /// No description provided for @perAppGroupServices.
+  ///
+  /// In en, this message translates to:
+  /// **'Services'**
+  String get perAppGroupServices;
+
   /// No description provided for @refreshAppList.
   ///
   /// In en, this message translates to:
@@ -1363,6 +1429,12 @@ abstract class AppLocalizations {
   /// In en, this message translates to:
   /// **'Each app can connect directly, follow your routing rules, be blocked, use a server from any subscription, or use a local SOCKS5 or HTTP proxy such as ByeByeDPI. VPN traffic only; DNS and local proxy rules are unchanged.'**
   String get perAppTargetsHelp;
+
+  /// No description provided for @perAppRoutesNarrowed.
+  ///
+  /// In en, this message translates to:
+  /// **'Your included or excluded routes keep some addresses outside the VPN. Block, server and local proxy targets act only on traffic that goes through the VPN. When the routing profile uses Fake DNS, connections by name go through it too.'**
+  String get perAppRoutesNarrowed;
 
   /// No description provided for @targetDirect.
   ///
@@ -1448,6 +1520,18 @@ abstract class AppLocalizations {
   /// **'All apps follow your routing rules. Your app selections are kept.'**
   String get perAppOffHelp;
 
+  /// No description provided for @perAppNeedsVpnMode.
+  ///
+  /// In en, this message translates to:
+  /// **'Per-app routing works only in the {mode} connection mode. What you set here is saved and starts to apply when you switch to it.'**
+  String perAppNeedsVpnMode(String mode);
+
+  /// No description provided for @perAppNeedsXrayTun.
+  ///
+  /// In en, this message translates to:
+  /// **'Per-app routing works only with Xray TUN on. What you set here is saved and starts to apply when you turn it on.'**
+  String get perAppNeedsXrayTun;
+
   /// No description provided for @perAppOnlyHelp.
   ///
   /// In en, this message translates to:
@@ -1514,6 +1598,18 @@ abstract class AppLocalizations {
   /// **'Server · {name}'**
   String targetServer(Object name);
 
+  /// No description provided for @serverInSubscription.
+  ///
+  /// In en, this message translates to:
+  /// **'{name} ({subscription})'**
+  String serverInSubscription(String name, String subscription);
+
+  /// No description provided for @serverPlace.
+  ///
+  /// In en, this message translates to:
+  /// **'#{place}'**
+  String serverPlace(int place);
+
   /// No description provided for @targetLocalProxy.
   ///
   /// In en, this message translates to:
@@ -1571,7 +1667,7 @@ abstract class AppLocalizations {
   /// No description provided for @perAppProfileTooLarge.
   ///
   /// In en, this message translates to:
-  /// **'The profile exceeds 512 KB.'**
+  /// **'The profile exceeds 2 MB.'**
   String get perAppProfileTooLarge;
 
   /// No description provided for @perAppUnixPathsOnWindows.
@@ -1711,6 +1807,36 @@ abstract class AppLocalizations {
   /// In en, this message translates to:
   /// **'Use a supported mode and up to 256 names or paths, each at most 1024 bytes without control characters, with targets only for listed apps. An active mode needs at least one app.'**
   String get perAppInvalidProfile;
+
+  /// No description provided for @perAppNeedsOneApp.
+  ///
+  /// In en, this message translates to:
+  /// **'Add at least one app, or set the mode to Off.'**
+  String get perAppNeedsOneApp;
+
+  /// No description provided for @perAppTooManyRules.
+  ///
+  /// In en, this message translates to:
+  /// **'{count, plural, one{This list has {count} name or path; the limit is 256. Remove some to save.} other{This list has {count} names or paths; the limit is 256. Remove some to save.}}'**
+  String perAppTooManyRules(int count);
+
+  /// No description provided for @perAppTargetOwnPort.
+  ///
+  /// In en, this message translates to:
+  /// **'{app}: the proxy address is Elarni\'s own proxy port. Use the other app\'s port.'**
+  String perAppTargetOwnPort(String app);
+
+  /// No description provided for @perAppPickerRefused.
+  ///
+  /// In en, this message translates to:
+  /// **'Those files could not be added. Choose up to 256 program files at a time, each with a path of at most 1024 bytes.'**
+  String get perAppPickerRefused;
+
+  /// No description provided for @perAppNotSaved.
+  ///
+  /// In en, this message translates to:
+  /// **'Not saved. {reason} Your draft is kept.'**
+  String perAppNotSaved(String reason);
 
   /// No description provided for @perAppUnsupportedPlatform.
   ///
@@ -2066,6 +2192,18 @@ abstract class AppLocalizations {
   /// **'A server that an app is routed through is gone from its subscription. The connection keeps the old settings; choose another server for that app in Per-app routing.'**
   String get perAppTargetGoneKept;
 
+  /// No description provided for @perAppTargetGone.
+  ///
+  /// In en, this message translates to:
+  /// **'A server that an app is routed through is gone from its subscription. Choose another server for that app in Per-app routing.'**
+  String get perAppTargetGone;
+
+  /// No description provided for @perAppTargetUnresolved.
+  ///
+  /// In en, this message translates to:
+  /// **'A server that an app is routed through could not be found by its address. That app has no network until you reconnect or choose another server for it in Per-app routing.'**
+  String get perAppTargetUnresolved;
+
   /// No description provided for @selectedServerReplaced.
   ///
   /// In en, this message translates to:
@@ -2275,6 +2413,12 @@ abstract class AppLocalizations {
   /// In en, this message translates to:
   /// **'Settings were reloaded. Make the change again.'**
   String get settingsReloaded;
+
+  /// No description provided for @settingsReloadedSaveAgain.
+  ///
+  /// In en, this message translates to:
+  /// **'Settings were reloaded. Save again.'**
+  String get settingsReloadedSaveAgain;
 
   /// No description provided for @pingFailedForNode.
   ///
@@ -4904,6 +5048,66 @@ abstract class AppLocalizations {
   /// **'Delete server?'**
   String get deleteServerQuestion;
 
+  /// No description provided for @perAppTargetsFollowRouting.
+  ///
+  /// In en, this message translates to:
+  /// **'Per-app routing sends these apps through it: {apps}. They will follow the routing rules instead.'**
+  String perAppTargetsFollowRouting(String apps);
+
+  /// No description provided for @perAppTargetsNotRestored.
+  ///
+  /// In en, this message translates to:
+  /// **'Per-app routing was not restored: {apps} still follow the routing rules. Choose their server again in Per-app routing.'**
+  String perAppTargetsNotRestored(String apps);
+
+  /// No description provided for @deleteSelectedRefused.
+  ///
+  /// In en, this message translates to:
+  /// **'Delete failed. The selected server cannot be deleted: select another server first.'**
+  String get deleteSelectedRefused;
+
+  /// No description provided for @hideSelectedRefused.
+  ///
+  /// In en, this message translates to:
+  /// **'Hide failed. The selected server cannot be hidden: select another server first.'**
+  String get hideSelectedRefused;
+
+  /// No description provided for @deleteServersChanged.
+  ///
+  /// In en, this message translates to:
+  /// **'Delete failed: the server list changed meanwhile. Check it, then delete again.'**
+  String get deleteServersChanged;
+
+  /// No description provided for @hideServersChanged.
+  ///
+  /// In en, this message translates to:
+  /// **'Hide failed: the server list changed meanwhile. Check it, then hide again.'**
+  String get hideServersChanged;
+
+  /// No description provided for @deleteBusy.
+  ///
+  /// In en, this message translates to:
+  /// **'Delete failed. Another operation is in progress. Wait for it to finish, then delete again.'**
+  String get deleteBusy;
+
+  /// No description provided for @hideBusy.
+  ///
+  /// In en, this message translates to:
+  /// **'Hide failed. Another operation is in progress. Wait for it to finish, then hide again.'**
+  String get hideBusy;
+
+  /// No description provided for @deleteCancelled.
+  ///
+  /// In en, this message translates to:
+  /// **'Delete was stopped by another action, and nothing was deleted. Delete again.'**
+  String get deleteCancelled;
+
+  /// No description provided for @hideCancelled.
+  ///
+  /// In en, this message translates to:
+  /// **'Hide was stopped by another action, and nothing was hidden. Hide again.'**
+  String get hideCancelled;
+
   /// No description provided for @hideServerQuestion.
   ///
   /// In en, this message translates to:
@@ -5203,6 +5407,12 @@ abstract class AppLocalizations {
   /// In en, this message translates to:
   /// **'Backup restored. Refresh subscription and routing data before connecting.'**
   String get backupRestored;
+
+  /// No description provided for @backupRestoredPerAppTargets.
+  ///
+  /// In en, this message translates to:
+  /// **'These apps were routed through servers the backup does not have: {apps}. They follow the routing rules now.'**
+  String backupRestoredPerAppTargets(String apps);
 
   /// No description provided for @resetElarni.
   ///
@@ -5708,6 +5918,12 @@ abstract class AppLocalizations {
   /// **'A launcher: it starts another program, which this rule does not match.'**
   String get perAppWarningLauncher;
 
+  /// No description provided for @perAppWarningWsl.
+  ///
+  /// In en, this message translates to:
+  /// **'Linux programs in WSL do not send their traffic as this program, so this rule does not catch them. The Unidentified traffic row does.'**
+  String get perAppWarningWsl;
+
   /// No description provided for @perAppWarningBundleName.
   ///
   /// In en, this message translates to:
@@ -5798,6 +6014,12 @@ abstract class AppLocalizations {
   /// **'Per-app routing is off, so apps are not named. Turn it on and save to see them.'**
   String get perAppConnectionsOff;
 
+  /// No description provided for @perAppConnectionsNotApplied.
+  ///
+  /// In en, this message translates to:
+  /// **'Per-app routing does not apply now, so apps are not named.'**
+  String get perAppConnectionsNotApplied;
+
   /// No description provided for @perAppConnectionsEmpty.
   ///
   /// In en, this message translates to:
@@ -5827,6 +6049,18 @@ abstract class AppLocalizations {
   /// In en, this message translates to:
   /// **'Through a server'**
   String get perAppConnectionProxy;
+
+  /// No description provided for @perAppConnectionServer.
+  ///
+  /// In en, this message translates to:
+  /// **'Through {name}'**
+  String perAppConnectionServer(String name);
+
+  /// No description provided for @perAppConnectionLocalProxy.
+  ///
+  /// In en, this message translates to:
+  /// **'Through the proxy {address}'**
+  String perAppConnectionLocalProxy(String address);
 
   /// No description provided for @perAppConnectionBlocked.
   ///
@@ -5863,6 +6097,12 @@ abstract class AppLocalizations {
   /// In en, this message translates to:
   /// **'Add to list'**
   String get perAppConnectionAdd;
+
+  /// No description provided for @perAppConnectionServiceHost.
+  ///
+  /// In en, this message translates to:
+  /// **'A shared Windows service host. Add the service itself from Add apps.'**
+  String get perAppConnectionServiceHost;
 
   /// No description provided for @perAppConnectionAdded.
   ///

@@ -8,16 +8,18 @@ extension _ProxyRuntime on DesktopProxy {
         !{'disconnected', 'prepared', 'failed'}.contains(_state))
       throw desktopError('busy');
     final done = _operation = Completer<void>(), generation = _generation;
+    // Before any check can fail: an earlier port failure must not stand for
+    // this attempt's, which would drop the Block without VPN system proxy.
+    _listenerFailure = null;
     try {
       await _stopProcess(hold: true);
       _checkGeneration(generation);
       if (Platform.isWindows || Platform.isLinux) {
         final settings = _catalog!.settings;
-        // A crashed Windows helper's kill switch lets the next helper through,
-        // so with the Kill switch setting it stays until the new tunnel
-        // replaces it. A dead Linux supervisor's rejects the next one's traffic.
-        if (Platform.isWindows &&
-            settings.xrayTunEnabled &&
+        // A crashed helper's kill switch lets the next helper through (on
+        // Linux the next supervisor takes it over), so with the Kill switch
+        // setting it stays until the new tunnel replaces it.
+        if (settings.xrayTunEnabled &&
             settings.blockWithoutVPN &&
             await _staleGuard()) {
           _guardKept = _guardStale = true;
@@ -28,7 +30,7 @@ extension _ProxyRuntime on DesktopProxy {
       }
       final candidate = _catalog!.copy();
       await _start(candidate, generation);
-      candidate.recordSuccess(candidate.selected!);
+      _recordConnection(candidate);
       // Only bookkeeping: a storage hiccup must not stop a working connection.
       String? unsaved;
       try {
@@ -197,6 +199,55 @@ extension _ProxyRuntime on DesktopProxy {
   Future<bool> _staleGuard() async =>
       (await _storage('staleVPNGuard', {}))['stale'] == true;
 
+  // At start a guard is one an earlier run left: a crashed helper's, or the
+  // kill switch of an app that was killed or quit for an update. With the
+  // Kill switch setting and a connection to return to it stays, as after a
+  // lost tunnel, until the reconnect's tunnel replaces it: cleared here, it
+  // let traffic out until that tunnel was up. Disconnect and Repair VPN setup
+  // lift it. Any other is cleared; a declined repair is asked again, and
+  // reported, by the next Connect.
+  Future<void> _settleLeftGuard() async {
+    try {
+      final catalog = _catalog!, settings = catalog.settings;
+      if (!_automation.intent ||
+          catalog.selected == null ||
+          !settings.xrayTunEnabled ||
+          !settings.blockWithoutVPN) {
+        await _clearStaleGuard();
+      } else if (await _staleGuard()) {
+        _guardKept = true;
+        // The names the lost connection's servers resolved to.
+        if (catalog.data['connectionAddresses'] case final Map saved)
+          for (final MapEntry(:key, :value) in saved.entries) {
+            final addresses = [
+              if (value is List)
+                for (final address in value)
+                  if (InternetAddress.tryParse('$address') case final parsed?)
+                    parsed,
+            ];
+            if (key is String && addresses.isNotEmpty)
+              _hostAddresses[key] = addresses;
+          }
+      }
+    } on Object {
+      // The app opens either way.
+    }
+  }
+
+  // A connection that is up: the server's success, and under the Kill switch
+  // setting what [_settleLeftGuard] needs to return to it.
+  void _recordConnection(DesktopCatalog candidate) {
+    candidate.recordSuccess(candidate.selected!);
+    final settings = candidate.settings;
+    if (settings.xrayTunEnabled &&
+        settings.blockWithoutVPN &&
+        _tunnelNames.isNotEmpty) {
+      candidate.data['connectionAddresses'] = _tunnelNames;
+    } else {
+      candidate.data.remove('connectionAddresses');
+    }
+  }
+
   Future<void> _clearStaleGuard() async {
     if (!await _staleGuard()) return;
     try {
@@ -243,6 +294,7 @@ extension _ProxyRuntime on DesktopProxy {
     int generation, {
     String? preparedConfig,
   }) async {
+    _listenerFailure = null;
     if (catalog.selected == null) throw desktopError('invalid_profile');
     _state = 'connecting';
     final config =
@@ -266,14 +318,45 @@ extension _ProxyRuntime on DesktopProxy {
       } on SocketException catch (error) {
         // Linux EACCES only means a low port, which the elevated VPN core may
         // bind. The local proxy core runs as this user and would fail the same way.
-        if (error.osError?.errorCode != 13 ||
-            !catalog.settings.xrayTunEnabled) {
-          _listenerTaken = true;
-          throw desktopError('listener_unavailable');
+        final code = error.osError?.errorCode;
+        if (code != 13 || !catalog.settings.xrayTunEnabled) {
+          final failure = _listenerFailure = (
+            port: port,
+            reason: listenerFailureReason(code),
+          );
+          // No core ran, so this line is the log's only trace of the failure.
+          // Retries that fail the same way add none while their line is still
+          // in the log; a level that allowed no line then leaves it unwritten.
+          final logged = _listenerLogged;
+          final written =
+              logged != null &&
+              logged.port == port &&
+              logged.reason == failure.reason &&
+              _logs.isNotEmpty &&
+              (_logs.first['seq']! as int) <= logged.seq;
+          if (!written && catalog.settings.logLevel != 'none') {
+            _appendLogs({
+              'entries': [
+                {
+                  'time': DateTime.now().millisecondsSinceEpoch,
+                  'level': 'error',
+                  'text':
+                      'Local proxy port $port cannot be used: '
+                      '${failure.reason} (OS error ${code ?? 'none'}).',
+                },
+              ],
+            });
+            _listenerLogged = (
+              port: port,
+              reason: failure.reason,
+              seq: _logSeq,
+            );
+          }
+          throw desktopError('listener_unavailable', listener: failure);
         }
       }
     }
-    _listenerTaken = false;
+    _listenerLogged = null;
     final tunnel = catalog.settings.xrayTunEnabled;
     try {
       await _startCore(catalog, config);
@@ -824,10 +907,22 @@ extension _ProxyRuntime on DesktopProxy {
           _listener?.call('vpn_guard_stale');
       }
     }
+    // After the operation it waited for, which may have failed on a port.
+    _listenerFailure = _listenerLogged = null;
     _state = 'disconnected';
     await _syncSystemProxy();
   }
 }
+
+/// Why a local proxy port could not be bound, from the bind's OS error. Windows
+/// answers WSAEACCES for a port in a range it reserved (Hyper-V, WSL and Docker
+/// reserve them) and for one another program holds for itself; 'reserved'
+/// covers both. Every system refuses a port another program listens on.
+String listenerFailureReason(int? errorCode) => switch (errorCode) {
+  10013 => 'reserved',
+  10048 || 98 || 48 => 'taken',
+  _ => 'unavailable',
+};
 
 /// The code a core's failed reply surfaces as: the app words these codes itself;
 /// any other is the generic failure of a connection or of another operation.

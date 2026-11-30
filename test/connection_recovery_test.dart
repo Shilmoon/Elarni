@@ -8,7 +8,8 @@ import 'package:elarni/connection_support.dart';
 import 'package:elarni/connection_recovery.dart';
 import 'package:elarni/desktop_catalog.dart' show desktopError;
 import 'package:elarni/desktop_integration.dart';
-import 'package:elarni/desktop_proxy.dart' show desktopFailureCode;
+import 'package:elarni/desktop_proxy.dart'
+    show desktopFailureCode, listenerFailureReason;
 import 'package:elarni/elarni_app.dart';
 import 'package:elarni/strings.dart' show appLocale;
 import 'package:elarni/tunnel_channel.dart';
@@ -112,6 +113,32 @@ void main() {
     expect(descriptions, hasLength(4));
   });
 
+  // The Windows and Linux evidence export used to name these "operation
+  // failed", while the window said what failed.
+  test('each worded issue keeps its code in the evidence export', () {
+    const worded = [
+      'per_app_target_missing',
+      'assets_missing',
+      'missing_geodata',
+    ];
+    for (final code in worded) {
+      expect(ConnectionIssue.forCode(code).code, code, reason: code);
+    }
+    for (final code in {...supportIssueCodes, ...worded}) {
+      expect(
+        connectionDiagnostics(
+          platform: 'windows',
+          state: 'disconnected',
+          provider: const {},
+          automation: const {},
+          issueCodes: [code],
+        )['recentIssues'],
+        [code],
+        reason: code,
+      );
+    }
+  });
+
   // N3-58: antivirus removed the helper's wintun.dll and the app blamed the server.
   // An adapter Wintun could not create (N6-03) sends the same code with its Windows
   // error, a 32-bit number of up to 10 digits.
@@ -185,6 +212,26 @@ void main() {
       russian.description,
       isNot(ConnectionIssue.forCode('operation_failed').description),
     );
+  });
+
+  // F-26: Windows had reserved the default ports for Hyper-V, WSL or Docker,
+  // and the failure said neither which port nor why.
+  test('a local port bind error names why the port cannot be used', () {
+    // WSAEACCES: an excluded port range.
+    expect(listenerFailureReason(10013), 'reserved');
+    // WSAEADDRINUSE, then Linux and macOS EADDRINUSE.
+    for (final code in [10048, 98, 48])
+      expect(listenerFailureReason(code), 'taken', reason: '$code');
+    // No OS error (the Dart VM's own refusal), a low port, a missing address.
+    for (final code in [null, -1, 13, 10049, 49])
+      expect(listenerFailureReason(code), 'unavailable', reason: '$code');
+    final error = desktopError(
+      'listener_unavailable',
+      listener: (port: 10890, reason: 'reserved'),
+    );
+    expect(error.code, 'listener_unavailable');
+    expect(error.details, 10890);
+    expect(error.message, 'reserved');
   });
 
   for (final windows in [false, true]) {

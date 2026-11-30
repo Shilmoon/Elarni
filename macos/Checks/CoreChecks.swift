@@ -609,12 +609,12 @@ struct CoreChecks {
         provider: ["endpoint": secret, "generation": 7, "memoryBytes": secret,
           "counters": ["uplinkBytes": 12, "destination": secret]],
         automation: ["policy": secret, "status": secret, "configuration": ["targets": [secret]], "attempts": 2],
-        issueCodes: ["permission_denied", secret])
+        issueCodes: ["permission_denied", secret, "per_app_target_missing", "per_app_target_chained"])
       let text = String(data: try JSONSerialization.data(withJSONObject: snapshot), encoding: .utf8)!
       try expect(!text.contains(secret), "support export exposed a secret")
       try expect(snapshot["state"] as? String == "unavailable", "unknown state became disconnected")
       try expect((snapshot["provider"] as? [String: Any])?["generation"] as? Int == 7, "useful diagnostic lost")
-      try expect(snapshot["recentIssues"] as? [String] == ["permission_denied", "operation_failed"], "safe cause codes lost")
+      try expect(snapshot["recentIssues"] as? [String] == ["permission_denied", "operation_failed", "per_app_target_missing", "per_app_target_chained"], "safe cause codes lost")
     }
     try check("debug switch faults bind to one operation, generation and expiry") {
       let instance = UUID().uuidString

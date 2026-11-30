@@ -1,8 +1,9 @@
-//go:build !windows
+//go:build !windows && !darwin
 
 package libXray
 
-func localRulePath(string) bool { return true }
-
 // Service rules name Windows services.
 func serviceInstalled(string) bool { return true }
+
+// Command shims are macOS's.
+func commandShim(string) bool { return false }

@@ -60,6 +60,9 @@ class InteractionModel : ViewModel() {
     /** "saving" from a flipped switch until its save ends, then "saved" for a moment; the top bar shows it. */
     var saveStatus by mutableStateOf("")
     var lastErrorEvent = -1L
+    /** The state's event when this screen first showed it; an event from before shows only while its error stands
+     *  ([Repository.eventMessage]). */
+    var openedEvent: Long? = null
     var consentGeneration: Long? = null
     private val drafts = mutableMapOf<String, MutableState<String>>()
     private val fieldDrafts = mutableMapOf<String, SnapshotStateMap<String, String>>()
@@ -237,7 +240,7 @@ class MainActivity : ComponentActivity() {
                         if (move != null) interaction.leave = move else interaction.dismissEditor = true
                     }
                     if (result.optBoolean("reconnectAfterReview")) interaction.notice = tr(R.string.destination_approved_tap_connect)
-                    if (result.optBoolean("selectedServerReplaced")) interaction.notice = tr(R.string.selected_server_replaced)
+                    resultNotice(result)?.let { interaction.notice = it }
                     done(result)
                 }
             }
@@ -258,11 +261,17 @@ class MainActivity : ComponentActivity() {
             for (id in ids) {
                 if (ended() || repository.state.value.approval != null) break
                 try {
-                    if (repository.execute("refresh", obj("id" to id), ended).optBoolean("selectedServerReplaced"))
-                        withContext(Dispatchers.Main) { interaction.notice = tr(R.string.selected_server_replaced) }
+                    resultNotice(repository.execute("refresh", obj("id" to id), ended))?.let { withContext(Dispatchers.Main) { interaction.notice = it } }
                 } catch (_: AppFailure) { }
             }
         }
+    /** What a refresh or restore that applied did beside it, as one notice: a second notice would replace the first before
+     *  it shows. A refresh replaced the selected server, or took an app's server; a restore found no server for an app. */
+    private fun resultNotice(result: JSONObject): String? = listOfNotNull(
+        tr(R.string.selected_server_replaced).takeIf { result.optBoolean("selectedServerReplaced") },
+        result.strings("perAppTargetsLeft").takeIf { it.isNotEmpty() }?.let { appsText(R.plurals.per_app_target_server_left, it) },
+        result.strings("perAppTargetsRouted").takeIf { it.isNotEmpty() }?.let { appsText(R.plurals.backup_restored_per_app_targets, it) },
+    ).joinToString(" ").ifEmpty { null }
     /** Saves an editor's draft and closes the editor, or with [move] makes that move, once the draft is stored. */
     fun saveReviewed(command: String, args: JSONObject, move: String? = null) {
         interaction.reviewingEditor = true; interaction.leaveAfterSave = move

@@ -6,6 +6,7 @@ import (
 	"net"
 	"net/netip"
 	"os"
+	"slices"
 	"strconv"
 	"strings"
 	"syscall"
@@ -47,6 +48,29 @@ func TestProcNetTCPListsARepeatedSocketOnce(t *testing.T) {
 	entries := procNetTCP(table)
 	if len(entries) != 2 || entries[0].inode != "2222" || entries[1].inode != "4444" {
 		t.Fatalf("entries %+v", entries)
+	}
+}
+
+// The mover leaves alone a connection this host accepted: one on a port a socket listens on, at
+// its address or a wildcard. The tables list the listeners among the connections.
+func TestProcNetListeningReadsTheListeningSockets(t *testing.T) {
+	table := []byte(`  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode
+   0: 00000000:0016 00000000:0000 0A 00000000:00000000 00:00000000 00000000     0        0 1111 1 0000000000000000 100 0 0 10 0
+   1: 027100CB:08C0 00000000:0000 0A 00000000:00000000 00:00000000 00000000     0        0 1112 1 0000000000000000 100 0 0 10 0
+   2: 0100007F:C350 0100007F:1F90 01 00000000:00000000 00:00000000 00000000  1000        0 2222 1 0000000000000000 20 4 30 10 -1
+   3: 0100007F:C351 0100007F:1F90 06 00000000:00000000 03:00000000 00000000     0        0 0 3 0000000000000000
+`)
+	if got, want := procNetListening(table), []netip.AddrPort{netip.MustParseAddrPort("0.0.0.0:22"), netip.MustParseAddrPort("203.0.113.2:2240")}; !slices.Equal(got, want) {
+		t.Fatalf("listening %v, want %v", got, want)
+	}
+	ipv6 := []byte(`  sl  local_address                         remote_address                        st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode
+   0: 00000000000000000000000000000000:01BB 00000000000000000000000000000000:0000 0A 00000000:00000000 00:00000000 00000000     0        0 3331 1 0000000000000000 100 0 0 10 0
+   1: 0000000000000000FFFF00000100007F:1F90 00000000000000000000000000000000:0000 0A 00000000:00000000 00:00000000 00000000     0        0 3332 1 0000000000000000 100 0 0 10 0
+   2: 00000000000000000000000001000000:0019 00000000000000000000000000000000:0000 0A 00000000:00000000 00:00000000 00000000     0        0 3333 1 0000000000000000 100 0 0 10 0
+   3: 00000000000000000000000001000000:C350 0000000000000000FFFF00000100007F:01BB 01 00000000:00000000 00:00000000 00000000  1000        0 3334 1 0000000000000000 20 4 30 10 -1
+`)
+	if got, want := procNetListening(ipv6), []netip.AddrPort{netip.MustParseAddrPort("[::]:443"), netip.MustParseAddrPort("127.0.0.1:8080"), netip.MustParseAddrPort("[::1]:25")}; !slices.Equal(got, want) {
+		t.Fatalf("listening %v, want %v", got, want)
 	}
 }
 

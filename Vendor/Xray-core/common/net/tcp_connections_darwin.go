@@ -4,6 +4,7 @@ package net
 
 import (
 	"encoding/binary"
+	"net"
 	"net/netip"
 
 	"golang.org/x/sys/unix"
@@ -36,6 +37,7 @@ func darwinTCPConnections(table []byte) ([]TCPConnection, error) {
 	generation := binary.NativeEndian.Uint64(table[8:16])
 	var pcb, socket []byte
 	var connections []TCPConnection
+	zones := map[uint16]string{}
 	complete := headerSize == len(table)
 	for offset := (headerSize + 7) &^ 7; offset < len(table); {
 		if len(table)-offset < 8 {
@@ -82,7 +84,7 @@ func darwinTCPConnections(table []byte) ([]TCPConnection, error) {
 			case entry[44]&1 != 0: // INP_IPV4
 				local, remote = netip.AddrFrom4([4]byte(entry[76:80])), netip.AddrFrom4([4]byte(entry[60:64]))
 			case entry[44]&2 != 0: // INP_IPV6
-				local, remote = netip.AddrFrom16([16]byte(entry[64:80])), netip.AddrFrom16([16]byte(entry[48:64]))
+				local, remote = darwinTableAddr(entry[64:80], zones), darwinTableAddr(entry[48:64], zones)
 			default:
 				continue
 			}
@@ -104,6 +106,29 @@ func darwinTCPConnections(table []byte) ([]TCPConnection, error) {
 		return nil, invalid
 	}
 	return connections, nil
+}
+
+// darwinTableAddr returns an IPv6 socket table address as the system reports it (Elarni): a
+// scoped address without the interface index XNU keeps in its bytes 2-3, with the interface's
+// name for its zone. zones holds the names already looked up.
+func darwinTableAddr(raw []byte, zones map[uint16]string) netip.Addr {
+	ip := [16]byte(raw)
+	if !darwinScopeEmbedded(raw) {
+		return netip.AddrFrom16(ip)
+	}
+	index := binary.BigEndian.Uint16(ip[2:4])
+	ip[2], ip[3] = 0, 0
+	if index == 0 {
+		return netip.AddrFrom16(ip)
+	}
+	zone, known := zones[index]
+	if !known {
+		if ifi, err := net.InterfaceByIndex(int(index)); err == nil {
+			zone = ifi.Name
+		}
+		zones[index] = zone
+	}
+	return netip.AddrFrom16(ip).WithZone(zone)
 }
 
 // ResetTCPConnection: macOS lets no program reset another's connection.

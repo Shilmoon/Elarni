@@ -82,7 +82,21 @@ extension _ProxyCatalog on DesktopProxy {
       if (unavailable.isEmpty || error.code != 'invalid_routing') rethrow;
       throw desktopError('connection_failed');
     }
-    if (catalog.settings.xrayTunEnabled) _tunnelAddresses = addresses;
+    // The tunnel closes a server an app is routed through that did not
+    // resolve: that app has no network, the others connect as before.
+    if (perAppOnlyEndpoint(config, unavailable))
+      _listener?.call('per_app_target_unresolved');
+    if (catalog.settings.xrayTunEnabled) {
+      _tunnelAddresses = addresses;
+      _tunnelNames = {
+        for (final endpoint in endpoints.where((e) => e['physical'] == true))
+          if ((mappings[endpoint['host']] as Map?)?['alias'] as String? ??
+                  endpoint['host']! as String
+              case final name)
+            if (_hostAddresses[name] case final found?)
+              name: [for (final address in found) address.address],
+      };
+    }
     return jsonEncode(prepared['config']);
   }
 
@@ -452,7 +466,7 @@ extension _ProxyCatalog on DesktopProxy {
           runtimeChanged &&
           candidate.selected != null &&
           _state == 'connected')
-        candidate.recordSuccess(candidate.selected!);
+        _recordConnection(candidate);
       await _save({'version': 1, 'committed': candidate.data});
       _checkGeneration(generation);
       _catalog = candidate;
@@ -462,7 +476,19 @@ extension _ProxyCatalog on DesktopProxy {
         _state = candidate.selected == null ? 'disconnected' : 'prepared';
       // A changed mode or kill switch moves the OS proxy now, not a tick later.
       await _syncSystemProxy();
-      _listener?.call(targetGone ? 'per_app_target_missing' : null);
+      // With the tunnel down, a refresh that took an app's server would only
+      // show at the next Connect, which it fails.
+      final targetLeft =
+          subscriptionRefresh &&
+          !wasConnected &&
+          candidate.perAppTargetsGoneSince(before).isNotEmpty;
+      _listener?.call(
+        targetGone
+            ? 'per_app_target_missing'
+            : targetLeft
+            ? 'per_app_target_gone'
+            : null,
+      );
       return _currentResult(result, candidate);
     } on Object catch (error) {
       if (checkpoint) {

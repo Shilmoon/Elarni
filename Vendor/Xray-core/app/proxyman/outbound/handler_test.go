@@ -6,9 +6,14 @@ import (
 
 	"github.com/xtls/xray-core/app/proxyman"
 	"github.com/xtls/xray-core/common/net"
+	"github.com/xtls/xray-core/common/protocol"
+	"github.com/xtls/xray-core/common/serial"
 	"github.com/xtls/xray-core/common/session"
+	"github.com/xtls/xray-core/core"
 	"github.com/xtls/xray-core/features/dns"
 	"github.com/xtls/xray-core/features/outbound"
+	"github.com/xtls/xray-core/proxy/freedom"
+	"github.com/xtls/xray-core/proxy/socks"
 	"github.com/xtls/xray-core/transport"
 	"github.com/xtls/xray-core/transport/internet"
 	"github.com/xtls/xray-core/transport/pipe"
@@ -46,5 +51,39 @@ func TestTargetStrategyResolvesWithTheCoresOwnDNS(t *testing.T) {
 	h.Dispatch(ctx, &transport.Link{Reader: reader, Writer: writer})
 	if got := recorder.target.Address.String(); got != "127.0.0.1" {
 		t.Fatalf("resolved with another core's DNS: %s", got)
+	}
+}
+
+// Routing asks the handler, not its proxy, whether an outbound is a proxy on this device: the
+// router may not import the proxy packages.
+func TestHandlerAnswersItsProxysLoopbackServer(t *testing.T) {
+	instance, err := core.New(&core.Config{
+		App: []*serial.TypedMessage{serial.ToTypedMessage(&proxyman.OutboundConfig{})},
+		Outbound: []*core.OutboundHandlerConfig{
+			{Tag: "local-proxy", ProxySettings: serial.ToTypedMessage(&socks.ClientConfig{
+				Server: &protocol.ServerEndpoint{Address: net.NewIPOrDomain(net.LocalHostIP), Port: 1080},
+			})},
+			{Tag: "direct", ProxySettings: serial.ToTypedMessage(&freedom.Config{})},
+		},
+	})
+	if err != nil {
+		t.Fatalf("core.New: %v", err)
+	}
+	t.Cleanup(func() { _ = instance.Close() })
+	handlers := instance.GetFeature(outbound.ManagerType()).(outbound.Manager)
+	answer := func(tag string) (net.Destination, bool) {
+		handler, ok := handlers.GetHandler(tag).(interface {
+			LoopbackServer() (net.Destination, bool)
+		})
+		if !ok {
+			t.Fatalf("the %s handler (%T) does not answer LoopbackServer", tag, handlers.GetHandler(tag))
+		}
+		return handler.LoopbackServer()
+	}
+	if server, ok := answer("local-proxy"); !ok || server != net.TCPDestination(net.LocalHostIP, 1080) {
+		t.Errorf("SOCKS client to 127.0.0.1:1080: LoopbackServer() = %v, %v; want 127.0.0.1:1080, true", server, ok)
+	}
+	if server, ok := answer("direct"); ok {
+		t.Errorf("freedom: LoopbackServer() = %v, true; want false", server)
 	}
 }

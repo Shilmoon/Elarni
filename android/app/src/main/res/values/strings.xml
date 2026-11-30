@@ -36,7 +36,19 @@
     <string name="check_the_automation_s_group_selected">Check the automation\'s group, selected servers, and distinct HTTP health targets.</string>
     <string name="select_installed_android_apps_and_a">Select installed Android apps and a valid routing mode. Profiles from other operating systems cannot be used here.</string>
     <string name="an_app_in_per_app_routing">An app in Per-app routing uses a server that no longer exists. Choose another target for it in Per-app routing.</string>
+    <string name="per_app_needs_vpn">Per-app routing works only with System VPN on. Set Per-app routing to Off before you turn System VPN off.</string>
+    <string name="per_app_needs_app">Add at least one app, or set Per-app routing to Off.</string>
+    <string name="per_app_proxy_own_port">An app in Per-app routing uses a local proxy on that port. Choose another port, or change that app\'s target first.</string>
+    <string name="per_app_turn_on_system_vpn_first">Per-app routing works only with System VPN on. Turn it on in Settings &gt; Connection first.</string>
+    <string name="per_app_leave_needs_vpn_title">Turn on System VPN?</string>
+    <string name="per_app_leave_needs_vpn">This mode of Per-app routing works only with System VPN on, and it is off. Turn it on and save your changes, or discard them.</string>
+    <string name="turn_system_vpn_on_and_save">Turn System VPN on and save</string>
+    <string name="discard_changes">Discard changes</string>
+    <string name="keep_editing">Keep editing</string>
+    <string name="an_app_in_per_app_routing_is">An app in Per-app routing is routed through a server that connects through another server. Such a server cannot be an app\'s target. Choose another server for that app in Per-app routing.</string>
     <string name="none_of_the_apps_chosen_for_the_vpn">None of the apps chosen for the VPN is installed. Choose apps in Per-app routing or turn it off.</string>
+    <string name="android_s_block_connections_without_vpn">Android\'s \"Block connections without VPN\" is on. Apps that per-app routing keeps out of the VPN now pass through Elarni, which sends them directly.</string>
+    <string name="block_connections_without_vpn_is_off">\"Block connections without VPN\" is off. Per-app routing keeps its apps out of the VPN again.</string>
     <string name="use_up_to_64_wi_fi">Use up to 64 Wi-Fi names of at most 32 bytes each, without tabs.</string>
     <string name="use_an_https_address_for_the">Use an https:// address for the update feed, or leave it empty.</string>
     <string name="some_settings_are_invalid_check_port">Some settings are invalid. Check port numbers, ranges, DNS addresses, and required login details.</string>
@@ -462,6 +474,10 @@
     <string name="android_packages_one_per_line">Android packages · one per line</string>
     <string name="package_profile_tools">Package &amp; profile tools</string>
     <string name="not_currently_visible_remove_unavailable_apps">Not currently visible: %1$s. Remove unavailable apps before connecting.</string>
+    <string name="listed_apps">Listed: %1$s.</string>
+    <string name="not_an_android_package_name">Not an Android package name: %1$s. Use names such as com.example.app, one per line.</string>
+    <string name="elarni_itself_cannot_be_listed">Elarni itself cannot be listed. Remove %1$s.</string>
+    <string name="up_to_256_apps_can_be_listed">Up to 256 apps can be listed. Remove some, then try again.</string>
     <string name="no_other_installed_apps">No other installed apps.</string>
     <string name="the_system_on_this_phone_keeps">The system on this phone keeps Elarni from reading the installed apps. Allow it in Elarni\'s app settings, then come back here.</string>
     <string name="open_app_settings">Open app settings</string>
@@ -469,11 +485,14 @@
     <string name="show_more">Show more</string>
     <string name="installed_apps">Installed apps</string>
     <string name="each_app_can_connect_directly_follow">Each app can connect directly, follow your routing rules, be blocked, use a server from any subscription, or use a local SOCKS5 or HTTP proxy such as ByeByeDPI. VPN traffic only; DNS and local proxy rules are unchanged.</string>
+    <string name="apps_in_a_work_profile_or_private_space">Apps in a work profile or Private Space are outside this VPN: Android gives each profile its own.</string>
     <string name="follow_routing_rules">Follow routing rules</string>
     <string name="other_apps">Other apps</string>
     <string name="traffic">Traffic</string>
     <string name="local_proxy_2">Local proxy…</string>
     <string name="app_not_installed">Not installed on this device, so this rule matches nothing.</string>
+    <string name="shares_one_rule_with">Shares one rule with %1$s: Android runs them as one app.</string>
+    <string name="traffic_as_set_for">Traffic: %1$s, as set for %2$s.</string>
     <string name="selected_apps">Selected apps · %1$s</string>
     <string name="loading_app_list">Loading app list…</string>
     <string name="search_installed_apps">Search installed apps</string>
@@ -481,6 +500,7 @@
     <string name="bypass_listed_apps">Bypass listed apps</string>
     <string name="only_listed_apps">Only listed apps</string>
     <string name="server">Server · %1$s</string>
+    <string name="server_in_subscription">%1$s (%2$s)</string>
     <string name="missing_server">Missing server</string>
     <string name="local_proxy">Local proxy · %1$s</string>
     <string name="couldn_t_load_installed_apps_reopen">Couldn’t load installed apps. Reopen this screen to try again.</string>
@@ -728,6 +748,30 @@
         <item quantity="one">Showing %1$d of %2$d apps</item>
         <item quantity="other">Showing %1$d of %2$d apps</item>
     </plurals>
+    <plurals name="per_app_target_missing_named">
+        <item quantity="one">%1$d app in Per-app routing (%2$s) uses a server that no longer exists. Choose another target for it in Per-app routing.</item>
+        <item quantity="other">%1$d apps in Per-app routing (%2$s) use servers that no longer exist. Choose another target for each of them in Per-app routing.</item>
+    </plurals>
+    <plurals name="per_app_target_server_left">
+        <item quantity="one">%1$d app in Per-app routing (%2$s) lost its server, which left the subscription. Choose another target for it in Per-app routing.</item>
+        <item quantity="other">%1$d apps in Per-app routing (%2$s) lost their servers, which left the subscription. Choose another target for each of them in Per-app routing.</item>
+    </plurals>
+    <plurals name="backup_restored_per_app_targets">
+        <item quantity="one">%1$d app (%2$s) was routed through a server that is missing or hidden in the backup. It follows the routing rules now.</item>
+        <item quantity="other">%1$d apps (%2$s) were routed through servers that are missing or hidden in the backup. They follow the routing rules now.</item>
+    </plurals>
+    <plurals name="per_app_apps_follow_routing">
+        <item quantity="one">Per-app routing sends %1$d app through it (%2$s). That app will follow the routing rules.</item>
+        <item quantity="other">Per-app routing sends %1$d apps through it (%2$s). Those apps will follow the routing rules.</item>
+    </plurals>
+    <plurals name="per_app_apps_follow_routing_servers">
+        <item quantity="one">Per-app routing sends %1$d app through them (%2$s). That app will follow the routing rules.</item>
+        <item quantity="other">Per-app routing sends %1$d apps through them (%2$s). Those apps will follow the routing rules.</item>
+    </plurals>
+    <plurals name="names_and_more">
+        <item quantity="one">%1$s and %2$d more</item>
+        <item quantity="other">%1$s and %2$d more</item>
+    </plurals>
     <plurals name="expiring_subscriptions">
         <item quantity="one">%d subscription(s) expire within three days or have expired.</item>
         <item quantity="other">%d subscription(s) expire within three days or have expired.</item>
@@ -770,6 +814,8 @@
     <string name="unidentified_traffic">Unidentified traffic</string>
     <string name="connection_uid">UID %1$s</string>
     <string name="connection_through_server">Through a server</string>
+    <string name="connection_through_named">Through %1$s</string>
+    <string name="connection_through_proxy">Through the proxy %1$s</string>
     <string name="connection_blocked">Blocked</string>
     <string name="connection_dns">DNS</string>
     <string name="connection_routing">Routing</string>

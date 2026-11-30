@@ -659,11 +659,12 @@ extension TunnelMethodChannel {
       reply.finish(.failure(CancellationError()))
     }
   }
-  /// The plan, or nil when nothing runs and only a per-app target's server is gone: Connect
-  /// reports that, and the saved plan keeps what it had until then.
+  /// The plan, or nil when nothing runs and only a per-app target's server is gone or chained:
+  /// Connect reports that, and the saved plan keeps what it had until then.
   func planUnlessTargetMissing(secretRef: String, routingRevision: RuntimeRoutingRevision?, active: Bool) throws -> Data? {
     do { return try makePlan(secretRef: secretRef, routingRevision: routingRevision) }
     catch RunnerTunnelError.perAppTargetMissing where !active { return nil }
+    catch RunnerTunnelError.perAppTargetChained where !active { return nil }
   }
   func makePlan(
     secretRef: String,

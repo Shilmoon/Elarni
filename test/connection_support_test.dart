@@ -1,6 +1,7 @@
 import 'package:elarni/connection_support.dart';
 import 'package:elarni/desktop_catalog.dart';
 import 'package:elarni/strings.dart' show appLocale;
+import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
 import 'package:flutter_test/flutter_test.dart';
 
@@ -20,6 +21,12 @@ void main() {
     // A refresh took a per-app server; the running tunnel kept its settings.
     'per_app_target_missing':
         'A server that an app is routed through is gone from its subscription. The connection keeps the old settings; choose another server for that app in Per-app routing.',
+    // A refresh took a per-app server while the tunnel was down.
+    'per_app_target_gone':
+        'A server that an app is routed through is gone from its subscription. Choose another server for that app in Per-app routing.',
+    // The tunnel started without a per-app server whose name did not resolve.
+    'per_app_target_unresolved':
+        'A server that an app is routed through could not be found by its address. That app has no network until you reconnect or choose another server for it in Per-app routing.',
     'managed_list_missing':
         'A domain list of the routing profile is not downloaded yet, so its rules do not apply. Elarni downloads it now that the connection is up.',
     'connection_stopped':
@@ -78,6 +85,43 @@ void main() {
     }
   });
 
+  // The backends name the rules whose server is gone; an older one names none.
+  test('a per-app server that is gone names its apps when the rules are known', () {
+    const remedy = 'Choose another target for it in Per-app routing.';
+    final named = ConnectionIssue.from(
+      PlatformException(
+        code: 'per_app_target_missing',
+        details: ['C:/Apps/Telegram/telegram.exe', 'children:steam.exe'],
+      ),
+    );
+    expect(named.code, 'per_app_target_missing');
+    expect(
+      named.description,
+      'telegram.exe, steam.exe in Per-app routing: the server no longer exists. '
+      '$remedy',
+    );
+    for (final details in [null, <String>[], 'telegram.exe']) {
+      final unnamed = ConnectionIssue.from(
+        PlatformException(code: 'per_app_target_missing', details: details),
+      );
+      expect(unnamed.code, 'per_app_target_missing');
+      expect(
+        unnamed.description,
+        'An app in Per-app routing uses a server that no longer exists. $remedy',
+        reason: '$details',
+      );
+    }
+    appLocale = const Locale('ru');
+    final russian = ConnectionIssue.from(
+      PlatformException(
+        code: 'per_app_target_missing',
+        details: ['C:/Apps/Telegram/telegram.exe'],
+      ),
+    ).description;
+    expect(russian, startsWith('telegram.exe '));
+    expect(russian, isNot(contains('Per-app routing')));
+  });
+
   test('a failure code has its own text, or none for the caller to fill', () {
     expect(
       failureText('route_model_too_large'),
@@ -105,5 +149,160 @@ void main() {
     appLocale = const Locale('ru');
     for (final MapEntry(:key, :value) in english.entries)
       expect(failureText(key), allOf(isNotNull, isNot(value)), reason: key);
+  });
+
+  // F-26: Windows had reserved the default ports for Hyper-V, WSL or Docker,
+  // and the failure said neither which port nor where to change it.
+  test('a local port failure names the port, why, and where to change it', () {
+    PlatformException failure(Object? port, String? reason) =>
+        PlatformException(
+          code: 'listener_unavailable',
+          message: reason,
+          details: port,
+        );
+    // Windows refuses a reserved port and one another program holds for
+    // itself alike, so the text names both.
+    const reserved =
+        'Windows refused local port 10890: it is in a reserved port range '
+        '(Hyper-V, WSL and Docker reserve them) or another program holds it '
+        'for itself. Choose another port in Settings › Connection, under '
+        'Local proxy.';
+    const named =
+        'Port 10891 is occupied or unavailable. Close the program that uses '
+        'it, or choose another port in Settings › Connection, under Local '
+        'proxy.';
+    const generic =
+        'A local proxy port is occupied or unavailable. Close the conflicting '
+        'app or change the listener port in Connection settings.';
+    final issue = ConnectionIssue.from(failure(10890, 'reserved'));
+    expect(issue.code, 'listener_unavailable');
+    expect(issue.description, reserved);
+    // macOS sends its own English text with the port.
+    for (final reason in ['taken', 'unavailable', null, named])
+      expect(
+        ConnectionIssue.from(failure(10891, reason)).description,
+        named,
+        reason: reason,
+      );
+    // An older backend names no port.
+    for (final reason in ['reserved', 'taken', null])
+      expect(
+        ConnectionIssue.from(failure(null, reason)).description,
+        generic,
+        reason: reason,
+      );
+    expect(
+      ConnectionIssue.from(failure('10890', 'reserved')).description,
+      generic,
+    );
+
+    appLocale = const Locale('ru');
+    expect(
+      ConnectionIssue.from(failure(10890, 'reserved')).description,
+      'Windows не дала занять локальный порт 10890: он входит в '
+      'зарезервированный диапазон (их резервируют Hyper-V, WSL и Docker) или '
+      'его держит другая программа. Выберите другой порт в «Настройки › '
+      'Подключение», в разделе «Локальный прокси».',
+    );
+    expect(
+      ConnectionIssue.from(failure(10891, 'taken')).description,
+      'Порт 10891 занят или недоступен. Закройте программу, которая его '
+      'использует, или выберите другой порт в «Настройки › Подключение», в '
+      'разделе «Локальный прокси».',
+    );
+    expect(
+      ConnectionIssue.from(failure(null, 'reserved')).description,
+      'Порт локального прокси занят или недоступен. Закройте мешающее '
+      'приложение или смените порт в настройках подключения.',
+    );
+  });
+
+  // A chained server as an app's target was called an unusable profile, which
+  // sent the user to the server rather than to Per-app routing.
+  test('a chained per-app target says what to change', () {
+    const english =
+        'An app in Per-app routing is routed through a server that connects '
+        'through another server. Such a server cannot be an app\'s target. '
+        'Choose another server for that app in Per-app routing.';
+    const russian =
+        'Приложение в «Маршрутизации приложений» направлено через сервер, '
+        'который подключается через другой сервер. Такой сервер не может быть '
+        'целью приложения. Выберите для этого приложения другой сервер в '
+        '«Маршрутизации приложений».';
+    final issue = ConnectionIssue.from(
+      PlatformException(code: 'per_app_target_chained', message: 'native'),
+    );
+    expect(issue.code, 'per_app_target_chained');
+    expect(issue.description, english);
+    expect(failureText('per_app_target_chained'), english);
+    appLocale = const Locale('ru');
+    expect(failureText('per_app_target_chained'), russian);
+  });
+
+  // With several apps on different servers, "an app" left the user to open
+  // every target to find the chained one.
+  test('a chained per-app target names its apps when the rules are known', () {
+    const remedy = 'Choose another server for that app in Per-app routing.';
+    final named = ConnectionIssue.from(
+      desktopError(
+        'per_app_target_chained',
+        missing: ['C:/Apps/Telegram/telegram.exe', 'children:steam.exe'],
+      ),
+    );
+    expect(named.code, 'per_app_target_chained');
+    expect(
+      named.description,
+      'telegram.exe, steam.exe in Per-app routing: the server connects '
+      'through another server, so it cannot be an app\'s target. $remedy',
+    );
+    // macOS sends its rules the same way.
+    expect(
+      ConnectionIssue.from(
+        PlatformException(
+          code: 'per_app_target_chained',
+          message: 'native',
+          details: ['/Applications/Telegram.app/'],
+        ),
+      ).description,
+      startsWith('Telegram in Per-app routing: '),
+    );
+    for (final details in [null, <String>[], 'telegram.exe']) {
+      expect(
+        ConnectionIssue.from(
+          PlatformException(code: 'per_app_target_chained', details: details),
+        ).description,
+        startsWith('An app in Per-app routing is routed through a server'),
+        reason: '$details',
+      );
+    }
+    appLocale = const Locale('ru');
+    final russian = ConnectionIssue.from(
+      desktopError(
+        'per_app_target_chained',
+        missing: ['C:/Apps/Telegram/telegram.exe'],
+      ),
+    ).description;
+    expect(russian, startsWith('telegram.exe '));
+    expect(russian, isNot(contains('Per-app routing')));
+  });
+
+  // macOS refused a settings change while the tunnel starts as busy, whose
+  // text says to wait: a start that keeps failing never ends.
+  test('a settings change refused while connecting says how to make it', () {
+    final issue = ConnectionIssue.from(
+      PlatformException(code: 'settings_busy_connecting', message: 'native'),
+    );
+    expect(issue.code, 'settings_busy_connecting');
+    expect(
+      issue.description,
+      'The connection is still starting, so its settings cannot change now. '
+      'Wait until it connects, or disconnect first, then change the setting.',
+    );
+    expect(supportIssueCode('settings_busy_connecting'), issue.code);
+    expect(supportIssueCodes, contains(issue.code));
+    appLocale = const Locale('ru');
+    final russian = ConnectionIssue.forCode('settings_busy_connecting');
+    expect(russian.description, isNot(issue.description));
+    expect(russian.remedy, contains('отключитесь'));
   });
 }

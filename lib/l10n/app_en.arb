@@ -23,6 +23,24 @@
   "issueCancelled": "The operation was cancelled.",
   "issuePerAppTargetMissingRemedy": "Choose another target for it in Per-app routing.",
   "issuePerAppTargetMissing": "An app in Per-app routing uses a server that no longer exists.",
+  "issuePerAppTargetMissingNamed": "{apps} in Per-app routing: the server no longer exists.",
+  "@issuePerAppTargetMissingNamed": {
+    "placeholders": {
+      "apps": {
+        "type": "String"
+      }
+    }
+  },
+  "issuePerAppTargetChainedRemedy": "Choose another server for that app in Per-app routing.",
+  "issuePerAppTargetChained": "An app in Per-app routing is routed through a server that connects through another server. Such a server cannot be an app's target.",
+  "issuePerAppTargetChainedNamed": "{apps} in Per-app routing: the server connects through another server, so it cannot be an app's target.",
+  "@issuePerAppTargetChainedNamed": {
+    "placeholders": {
+      "apps": {
+        "type": "String"
+      }
+    }
+  },
   "issueAssetsMissingRemedy": "Open Routing and use Refresh routing data, then connect again.",
   "issueAssetsMissing": "The routing profile’s geofiles are missing.",
   "issueMissingGeodataRemedy": "Open Routing and use Refresh routing data, then connect again. If that does not help, fix the profile or its geofile links.",
@@ -40,6 +58,8 @@
   "issueStorageCorrupt": "Elarni cannot read its saved data on this computer.",
   "issueBusyRemedy": "Wait for it to finish, then retry.",
   "issueBusy": "Another operation is in progress.",
+  "issueSettingsBusyConnectingRemedy": "Wait until it connects, or disconnect first, then change the setting.",
+  "issueSettingsBusyConnecting": "The connection is still starting, so its settings cannot change now.",
   "issueVpnGuardStaleRemedy": "Use Repair VPN setup and allow the administrator permission request.",
   "issueVpnGuardStale": "DNS is blocked by a crashed tunnel.",
   "issueVpnGuardBusyRemedy": "Disconnect the other user or the system service, then retry.",
@@ -75,8 +95,16 @@
   "issueCheckTargetFailedRemedy": "Check the test URL and DNS settings. This does not prove the server is down.",
   "issueCheckTargetFailed": "The connection check could not verify its target.",
   "issueListenerUnavailableRemedy": "Close the conflicting app or change the listener port in Connection settings.",
-  "issueListenerPortUnavailable": "Port {port} is occupied or unavailable. Choose another listener port.",
+  "issueListenerPortUnavailable": "Port {port} is occupied or unavailable. Close the program that uses it, or choose another port in Settings › Connection, under Local proxy.",
   "@issueListenerPortUnavailable": {
+    "placeholders": {
+      "port": {
+        "type": "int"
+      }
+    }
+  },
+  "issueListenerPortReserved": "Windows refused local port {port}: it is in a reserved port range (Hyper-V, WSL and Docker reserve them) or another program holds it for itself. Choose another port in Settings › Connection, under Local proxy.",
+  "@issueListenerPortReserved": {
     "placeholders": {
       "port": {
         "type": "int"
@@ -130,6 +158,7 @@
   "proxyNeedsPort": "Add the proxy port, such as 127.0.0.1:1080.",
   "proxyAddressOnly": "Use only the address and port, without a login or path.",
   "proxyIsOwnPort": "That is Elarni's own proxy port. Use the other app's port.",
+  "proxyHttpNoUdp": "An HTTP proxy carries no UDP: this app's UDP traffic (calls, QUIC) is dropped.",
   "routeEnforcementWithIncludeAll": "Enforce tunnel routes cannot be combined with Include all networks. Turn one of them off.",
   "routeEnforcementWithBlock": "Enforce tunnel routes cannot be combined with the kill switch. Turn one of them off.",
   "routeEnforcementDefaultRoutes": "Enforce tunnel routes needs specific included routes. Replace 0.0.0.0/0 and ::/0 with specific routes, or turn enforcement off.",
@@ -321,11 +350,15 @@
   "noAppsFound": "No apps found. Choose an app file below.",
   "loadingApps": "Loading apps…",
   "installedAndRunningApps": "Installed and running apps",
+  "perAppGroupApps": "Apps",
+  "perAppGroupRunning": "Running",
+  "perAppGroupServices": "Services",
   "refreshAppList": "Refresh app list",
   "searchApps": "Search apps",
   "addApps": "Add apps",
   "saveChanges": "Save changes",
   "perAppTargetsHelp": "Each app can connect directly, follow your routing rules, be blocked, use a server from any subscription, or use a local SOCKS5 or HTTP proxy such as ByeByeDPI. VPN traffic only; DNS and local proxy rules are unchanged.",
+  "perAppRoutesNarrowed": "Your included or excluded routes keep some addresses outside the VPN. Block, server and local proxy targets act only on traffic that goes through the VPN. When the routing profile uses Fake DNS, connections by name go through it too.",
   "targetDirect": "Direct",
   "targetFollowRouting": "Follow routing rules",
   "otherApps": "Other apps",
@@ -347,6 +380,15 @@
   "perAppRouting": "Per-app routing",
   "perAppRoutingIntro": "Choose which apps use the VPN. Applies to every subscription.",
   "perAppOffHelp": "All apps follow your routing rules. Your app selections are kept.",
+  "perAppNeedsVpnMode": "Per-app routing works only in the {mode} connection mode. What you set here is saved and starts to apply when you switch to it.",
+  "@perAppNeedsVpnMode": {
+    "placeholders": {
+      "mode": {
+        "type": "String"
+      }
+    }
+  },
+  "perAppNeedsXrayTun": "Per-app routing works only with Xray TUN on. What you set here is saved and starts to apply when you turn it on.",
   "perAppOnlyHelp": "Selected apps follow your routing rules unless you choose another target for them. All other apps connect directly.",
   "perAppBypassHelp": "Selected apps connect directly unless you choose another target for them. Other apps follow your routing rules.",
   "macRulesCaseSensitive": "Names and paths are case-sensitive. A path ending in / includes executables inside that folder.",
@@ -362,6 +404,25 @@
     "placeholders": {
       "name": {
         "type": "Object"
+      }
+    }
+  },
+  "serverInSubscription": "{name} ({subscription})",
+  "@serverInSubscription": {
+    "placeholders": {
+      "name": {
+        "type": "String"
+      },
+      "subscription": {
+        "type": "String"
+      }
+    }
+  },
+  "serverPlace": "#{place}",
+  "@serverPlace": {
+    "placeholders": {
+      "place": {
+        "type": "int"
       }
     }
   },
@@ -391,7 +452,7 @@
     }
   },
   "perAppUnsupportedProfile": "Unsupported per-app routing profile.",
-  "perAppProfileTooLarge": "The profile exceeds 512 KB.",
+  "perAppProfileTooLarge": "The profile exceeds 2 MB.",
   "perAppUnixPathsOnWindows": "macOS or Unix executable paths cannot be used in a Windows profile. Select the apps on this PC.",
   "perAppMacBundlesOnLinux": "macOS app bundles cannot be used in a Linux profile. Select the Linux executables.",
   "perAppWindowsPathsElsewhere": "Windows executable paths cannot be used in a {platform} profile. Select the apps on this device.",
@@ -450,6 +511,32 @@
   },
   "perAppAndroidPackages": "Use Android package names such as com.example.app. Select the apps on this device.",
   "perAppInvalidProfile": "Use a supported mode and up to 256 names or paths, each at most 1024 bytes without control characters, with targets only for listed apps. An active mode needs at least one app.",
+  "perAppNeedsOneApp": "Add at least one app, or set the mode to Off.",
+  "perAppTooManyRules": "{count, plural, one{This list has {count} name or path; the limit is 256. Remove some to save.} other{This list has {count} names or paths; the limit is 256. Remove some to save.}}",
+  "@perAppTooManyRules": {
+    "placeholders": {
+      "count": {
+        "type": "int"
+      }
+    }
+  },
+  "perAppTargetOwnPort": "{app}: the proxy address is Elarni's own proxy port. Use the other app's port.",
+  "@perAppTargetOwnPort": {
+    "placeholders": {
+      "app": {
+        "type": "String"
+      }
+    }
+  },
+  "perAppPickerRefused": "Those files could not be added. Choose up to 256 program files at a time, each with a path of at most 1024 bytes.",
+  "perAppNotSaved": "Not saved. {reason} Your draft is kept.",
+  "@perAppNotSaved": {
+    "placeholders": {
+      "reason": {
+        "type": "String"
+      }
+    }
+  },
   "perAppUnsupportedPlatform": "Unsupported profile platform.",
   "targetBlock": "Block",
   "validateAndSave": "Validate and save",
@@ -537,6 +624,8 @@
   "scheduledRefreshFailed": "A scheduled subscription or routing refresh failed.",
   "scheduledRefreshNeedsReview": "A subscription was not updated because the network answered unexpectedly. Elarni tries again in two hours; open Subscriptions to review it now.",
   "perAppTargetGoneKept": "A server that an app is routed through is gone from its subscription. The connection keeps the old settings; choose another server for that app in Per-app routing.",
+  "perAppTargetGone": "A server that an app is routed through is gone from its subscription. Choose another server for that app in Per-app routing.",
+  "perAppTargetUnresolved": "A server that an app is routed through could not be found by its address. That app has no network until you reconnect or choose another server for it in Per-app routing.",
   "selectedServerReplaced": "The server you had selected is gone from its subscription. Elarni selected another server.",
   "managedListMissing": "A domain list of the routing profile is not downloaded yet, so its rules do not apply. Elarni downloads it now that the connection is up.",
   "groupSelectionFailed": "Group selection failed. The saved selection was restored.",
@@ -579,6 +668,7 @@
   },
   "settingNotAppliedCheck": "Setting could not be applied. Check the current settings and tunnel state before reconnecting.",
   "settingsReloaded": "Settings were reloaded. Make the change again.",
+  "settingsReloadedSaveAgain": "Settings were reloaded. Save again.",
   "pingFailedForNode": "Ping failed for this node.",
   "pingIcmpRestoreFailed": "ICMP finished, but the previous tunnel connection could not be restored.",
   "pingIcmpNoReplyRestored": "No ICMP reply. The previous tunnel connection was restored.",
@@ -1569,6 +1659,30 @@
     }
   },
   "deleteServerQuestion": "Delete server?",
+  "perAppTargetsFollowRouting": "Per-app routing sends these apps through it: {apps}. They will follow the routing rules instead.",
+  "@perAppTargetsFollowRouting": {
+    "placeholders": {
+      "apps": {
+        "type": "String"
+      }
+    }
+  },
+  "perAppTargetsNotRestored": "Per-app routing was not restored: {apps} still follow the routing rules. Choose their server again in Per-app routing.",
+  "@perAppTargetsNotRestored": {
+    "placeholders": {
+      "apps": {
+        "type": "String"
+      }
+    }
+  },
+  "deleteSelectedRefused": "Delete failed. The selected server cannot be deleted: select another server first.",
+  "hideSelectedRefused": "Hide failed. The selected server cannot be hidden: select another server first.",
+  "deleteServersChanged": "Delete failed: the server list changed meanwhile. Check it, then delete again.",
+  "hideServersChanged": "Hide failed: the server list changed meanwhile. Check it, then hide again.",
+  "deleteBusy": "Delete failed. Another operation is in progress. Wait for it to finish, then delete again.",
+  "hideBusy": "Hide failed. Another operation is in progress. Wait for it to finish, then hide again.",
+  "deleteCancelled": "Delete was stopped by another action, and nothing was deleted. Delete again.",
+  "hideCancelled": "Hide was stopped by another action, and nothing was hidden. Hide again.",
   "hideServerQuestion": "Hide server?",
   "configNotSaved": "Config not saved. It must be valid Xray JSON for one server.",
   "copyConfigFailed": "Could not copy the config.",
@@ -1677,6 +1791,14 @@
     }
   },
   "backupRestored": "Backup restored. Refresh subscription and routing data before connecting.",
+  "backupRestoredPerAppTargets": "These apps were routed through servers the backup does not have: {apps}. They follow the routing rules now.",
+  "@backupRestoredPerAppTargets": {
+    "placeholders": {
+      "apps": {
+        "type": "String"
+      }
+    }
+  },
   "resetElarni": "Reset Elarni",
   "resetElarniHelp": "Saved data cannot be read. Reset sets it aside and starts empty.",
   "resetElarniQuestion": "Reset Elarni?",
@@ -1812,6 +1934,7 @@
   "perAppWarningSymlink": "A link: the program runs as the file it points to.",
   "perAppWarningCase": "The letter case differs from the file on disk, and rules compare it.",
   "perAppWarningLauncher": "A launcher: it starts another program, which this rule does not match.",
+  "perAppWarningWsl": "Linux programs in WSL do not send their traffic as this program, so this rule does not catch them. The Unidentified traffic row does.",
   "perAppWarningBundleName": "A bare name matches a program file, not an app bundle. Pick the app from the list.",
   "perAppWarningMoved": "Not found here. The same program now runs from another folder.",
   "perAppWarningUnknown": "This rule may not match any program.",
@@ -1858,17 +1981,35 @@
   "perAppConnectionsHelp": "Connections apps opened while Elarni is connected, newest first, with where each one went. It names the program behind an app's traffic, such as a helper or updater, so you can add it. Kept in memory until you disconnect.",
   "perAppConnectionsDisconnected": "Connect to see which apps open connections and where they go.",
   "perAppConnectionsOff": "Per-app routing is off, so apps are not named. Turn it on and save to see them.",
+  "perAppConnectionsNotApplied": "Per-app routing does not apply now, so apps are not named.",
   "perAppConnectionsEmpty": "No connections yet.",
   "perAppConnectionsSearch": "Search apps and addresses",
   "perAppConnectionNoApp": "App not looked up",
   "perAppConnectionDirect": "Direct",
   "perAppConnectionProxy": "Through a server",
+  "perAppConnectionServer": "Through {name}",
+  "@perAppConnectionServer": {
+    "placeholders": {
+      "name": {
+        "type": "String"
+      }
+    }
+  },
+  "perAppConnectionLocalProxy": "Through the proxy {address}",
+  "@perAppConnectionLocalProxy": {
+    "placeholders": {
+      "address": {
+        "type": "String"
+      }
+    }
+  },
   "perAppConnectionBlocked": "Blocked",
   "perAppConnectionDns": "DNS",
   "perAppConnectionRouting": "Routing",
   "perAppConnectionListed": "Per-app rule",
   "perAppConnectionNotListed": "Not listed",
   "perAppConnectionAdd": "Add to list",
+  "perAppConnectionServiceHost": "A shared Windows service host. Add the service itself from Add apps.",
   "perAppConnectionAdded": "{name} added. Save changes to apply.",
   "@perAppConnectionAdded": {
     "placeholders": {

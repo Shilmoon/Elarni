@@ -719,16 +719,34 @@ extension _HomeEditors on _ElarniHomeState {
     _set(() => _busy = true);
     try {
       var excluded = const <BackupExclusion>[];
+      var moved = const <String>[];
       if (restore) {
+        final before = _settings.perAppTargets;
         await widget.tunnelControl.restoreCatalogBackup(secret);
         await _load();
+        // The rules whose server the backup did not have: the restore gave
+        // them the routing target. With Per-app routing off no app was
+        // routed through a server, so none is named.
+        moved = [
+          if (_settings.perAppMode != 'off')
+            for (final MapEntry(:key, :value) in before.entries)
+              if (value.startsWith('node:') &&
+                  _settings.perAppTargets[key] == 'routing')
+                key,
+        ];
       } else {
         excluded = await widget.tunnelControl.exportCatalogBackup(secret);
       }
       if (mounted)
         _set(
           () => _message = restore
-              ? l10n.backupRestored
+              ? [
+                  l10n.backupRestored,
+                  if (moved.isNotEmpty)
+                    l10n.backupRestoredPerAppTargets(
+                      moved.map(perAppRuleName).toSet().join(', '),
+                    ),
+                ].join(' ')
               : _backupLeftOut(excluded) ?? l10n.encryptedBackupSaved,
         );
     } on PlatformException catch (error) {
@@ -1320,20 +1338,134 @@ extension _HomeEditors on _ElarniHomeState {
     controller.dispose();
   }
 
+  // The per-app rules routed through one of the servers [ids], which a
+  // delete or hide leaves without their server.
+  List<String> _perAppRulesThrough(Iterable<String> ids) {
+    final targets = {for (final id in ids) 'node:$id'};
+    return [
+      for (final MapEntry(:key, :value) in _settings.perAppTargets.entries)
+        if (targets.contains(value)) key,
+    ];
+  }
+
+  // A delete's question, and the apps it moves to the routing rules.
+  Widget _deleteQuestion(String question, List<String> rules) => rules.isEmpty
+      ? Text(question)
+      : Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Text(question),
+            const SizedBox(height: 12),
+            Text(
+              l10n.perAppTargetsFollowRouting(
+                rules.map(perAppRuleName).toSet().join(', '),
+              ),
+            ),
+          ],
+        );
+
+  // Before a delete takes the servers [ids], the per-app rules routed through
+  // them follow the routing rules, or every later Connect would fail for a
+  // server that no longer exists. A delete that fails gives them back.
+  // [delete] runs with _busy held, which stays set from the move to the
+  // restore: a Connect started in between would fail both of those.
+  Future<bool> _deleteMovingApps(
+    Iterable<String> ids,
+    Future<bool> Function() delete,
+  ) async {
+    final rules = _perAppRulesThrough(ids);
+    _set(() {
+      _busy = true;
+      _message = null;
+    });
+    try {
+      if (rules.isEmpty) return await delete();
+      final previous = _settings;
+      final moved = previous.copyWith(
+        perAppTargets: {
+          ...previous.perAppTargets,
+          for (final rule in rules) rule: 'routing',
+        },
+      );
+      // A failed save says why, and nothing is deleted.
+      if (!await _saveSettings(moved, held: true) || !mounted) return false;
+      if (await delete()) return true;
+      if (!mounted) return false;
+      try {
+        final restored = await widget.tunnelControl.updateTunnelSettings(
+          previous,
+        );
+        if (mounted) {
+          _set(() => _settings = restored);
+          _configureMonitoring();
+        }
+      } on Object {
+        if (!mounted) return false;
+        await _refreshSettings();
+        // After the delete's failure: the apps stay on the routing rules
+        // although their server is still there.
+        if (mounted)
+          _set(() {
+            final kept = l10n.perAppTargetsNotRestored(
+              rules.map(perAppRuleName).toSet().join(', '),
+            );
+            _message = _message == null ? kept : '$_message $kept';
+          });
+      }
+      return false;
+    } finally {
+      if (mounted) _set(() => _busy = false);
+    }
+  }
+
+  // Why a delete or hide of the servers [ids] in [group] failed, in words
+  // about it; without a group, why the delete of a whole subscription did.
+  Future<String> _deleteFailedWhy(
+    Object error, {
+    SubscriptionGroup? group,
+    Iterable<String> ids = const [],
+  }) async {
+    final hide = group != null && !group.isLocal;
+    final failure = hide ? l10n.hideFailed : l10n.deleteFailed;
+    final code = error is PlatformException ? error.code : '';
+    // The desktop backend keeps the selected server and a subscription's
+    // last one, and refuses a server already gone the same way. The window
+    // offers none of these, so its list was out of date: the current one
+    // says which it was, and is the one the user checks.
+    if (code == 'invalid_profile' && group != null) {
+      await _refreshSubscriptions();
+      return ids.contains(_subscriptions.selectedNodeId)
+          ? (hide ? l10n.hideSelectedRefused : l10n.deleteSelectedRefused)
+          : (hide ? l10n.hideServersChanged : l10n.deleteServersChanged);
+    }
+    return switch (code) {
+      'busy' => hide ? l10n.hideBusy : l10n.deleteBusy,
+      // A Disconnect or a sleep stopped it, and its change was undone.
+      'cancelled' ||
+      'operation_cancelled' => hide ? l10n.hideCancelled : l10n.deleteCancelled,
+      // A subscription already gone.
+      'invalid_profile' => failure,
+      _ => _failedWhy(error, failure),
+    };
+  }
+
   Future<void> _deleteNode(
     SubscriptionNode node,
     SubscriptionGroup group,
   ) async {
+    final ids = [node.id];
     final confirmed = await showDialog<bool>(
       context: context,
       builder: (context) => AlertDialog(
         title: Text(
           group.isLocal ? l10n.deleteServerQuestion : l10n.hideServerQuestion,
         ),
-        content: Text(
+        content: _deleteQuestion(
           group.isLocal
               ? l10n.deleteNamedQuestion(node.name)
               : l10n.serverStaysHidden(node.name),
+          _perAppRulesThrough(ids),
         ),
         actions: <Widget>[
           TextButton(
@@ -1348,9 +1480,14 @@ extension _HomeEditors on _ElarniHomeState {
       ),
     );
     if (confirmed != true || _busy) return;
-    await _saveSubscription(
-      () => widget.tunnelControl.deleteNode(node.id),
-      group.isLocal ? l10n.deleteFailed : l10n.hideFailed,
+    await _deleteMovingApps(
+      ids,
+      () => _saveSubscription(
+        () => widget.tunnelControl.deleteNode(node.id),
+        group.isLocal ? l10n.deleteFailed : l10n.hideFailed,
+        why: (error) => _deleteFailedWhy(error, group: group, ids: ids),
+        held: true,
+      ),
     );
   }
 
@@ -1369,10 +1506,11 @@ extension _HomeEditors on _ElarniHomeState {
               ? l10n.deleteCountQuestion(count)
               : l10n.hideCountQuestion(count),
         ),
-        content: Text(
+        content: _deleteQuestion(
           group.isLocal
               ? l10n.serversRemovedFrom(group.name)
               : l10n.serversStayHidden,
+          _perAppRulesThrough(ids),
         ),
         actions: <Widget>[
           TextButton(
@@ -1387,9 +1525,14 @@ extension _HomeEditors on _ElarniHomeState {
       ),
     );
     if (confirmed != true || _busy) return;
-    if (await _saveSubscription(
-          () => widget.tunnelControl.deleteNodes(ids),
-          group.isLocal ? l10n.deleteFailed : l10n.hideFailed,
+    if (await _deleteMovingApps(
+          ids,
+          () => _saveSubscription(
+            () => widget.tunnelControl.deleteNodes(ids),
+            group.isLocal ? l10n.deleteFailed : l10n.hideFailed,
+            why: (error) => _deleteFailedWhy(error, group: group, ids: ids),
+            held: true,
+          ),
         ) &&
         mounted) {
       _set(() {
@@ -1541,11 +1684,15 @@ extension _HomeEditors on _ElarniHomeState {
   }
 
   Future<void> _deleteSubscription(SubscriptionGroup group) async {
+    final ids = [for (final node in group.nodes) node.id];
     final confirmed = await showDialog<bool>(
       context: context,
       builder: (context) => AlertDialog(
         title: Text(l10n.deleteSubscriptionQuestion),
-        content: Text(l10n.deleteSubscriptionNamedQuestion(group.name)),
+        content: _deleteQuestion(
+          l10n.deleteSubscriptionNamedQuestion(group.name),
+          _perAppRulesThrough(ids),
+        ),
         actions: <Widget>[
           TextButton(
             onPressed: () => Navigator.pop(context, false),
@@ -1560,16 +1707,19 @@ extension _HomeEditors on _ElarniHomeState {
     );
     // A tray Connect may have started while the dialog was open.
     if (confirmed != true || _busy) return;
-    _set(() => _busy = true);
-    try {
-      final value = await widget.tunnelControl.deleteSubscription(group.id);
-      if (mounted) _set(() => _applySnapshot(value));
-      await _refreshState();
-    } on Object {
-      if (mounted) _set(() => _message = l10n.deleteFailed);
-    } finally {
-      if (mounted) _set(() => _busy = false);
-    }
+    await _deleteMovingApps(ids, () async {
+      try {
+        final value = await widget.tunnelControl.deleteSubscription(group.id);
+        if (mounted) _set(() => _applySnapshot(value));
+        await _refreshState();
+        return true;
+      } on Object catch (error) {
+        if (!mounted) return false;
+        final message = await _deleteFailedWhy(error);
+        if (mounted) _set(() => _message = message);
+        return false;
+      }
+    });
   }
 
   Future<void> _editRouting(RoutingProfile profile) async {

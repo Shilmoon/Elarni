@@ -84,6 +84,24 @@ class AppLocalizationsRu extends AppLocalizations {
       'Приложение в «Маршрутизации приложений» использует сервер, которого больше нет.';
 
   @override
+  String issuePerAppTargetMissingNamed(String apps) {
+    return '$apps в «Маршрутизации приложений»: сервера больше нет.';
+  }
+
+  @override
+  String get issuePerAppTargetChainedRemedy =>
+      'Выберите для этого приложения другой сервер в «Маршрутизации приложений».';
+
+  @override
+  String get issuePerAppTargetChained =>
+      'Приложение в «Маршрутизации приложений» направлено через сервер, который подключается через другой сервер. Такой сервер не может быть целью приложения.';
+
+  @override
+  String issuePerAppTargetChainedNamed(String apps) {
+    return '$apps в «Маршрутизации приложений»: сервер подключается через другой сервер, поэтому не может быть целью приложения.';
+  }
+
+  @override
   String get issueAssetsMissingRemedy =>
       'Откройте «Маршрутизацию», нажмите «Обновить данные маршрутизации» и подключитесь снова.';
 
@@ -146,6 +164,14 @@ class AppLocalizationsRu extends AppLocalizations {
 
   @override
   String get issueBusy => 'Выполняется другая операция.';
+
+  @override
+  String get issueSettingsBusyConnectingRemedy =>
+      'Дождитесь подключения или сначала отключитесь, затем измените настройку.';
+
+  @override
+  String get issueSettingsBusyConnecting =>
+      'Подключение ещё устанавливается, поэтому его настройки сейчас нельзя изменить.';
 
   @override
   String get issueVpnGuardStaleRemedy =>
@@ -284,7 +310,12 @@ class AppLocalizationsRu extends AppLocalizations {
 
   @override
   String issueListenerPortUnavailable(int port) {
-    return 'Порт $port занят или недоступен. Выберите другой порт.';
+    return 'Порт $port занят или недоступен. Закройте программу, которая его использует, или выберите другой порт в «Настройки › Подключение», в разделе «Локальный прокси».';
+  }
+
+  @override
+  String issueListenerPortReserved(int port) {
+    return 'Windows не дала занять локальный порт $port: он входит в зарезервированный диапазон (их резервируют Hyper-V, WSL и Docker) или его держит другая программа. Выберите другой порт в «Настройки › Подключение», в разделе «Локальный прокси».';
   }
 
   @override
@@ -405,6 +436,10 @@ class AppLocalizationsRu extends AppLocalizations {
   @override
   String get proxyIsOwnPort =>
       'Это собственный порт прокси Elarni. Укажите порт другого приложения.';
+
+  @override
+  String get proxyHttpNoUdp =>
+      'HTTP-прокси не передаёт UDP: UDP-трафик этого приложения (звонки, QUIC) отбрасывается.';
 
   @override
   String get routeEnforcementWithIncludeAll =>
@@ -755,6 +790,15 @@ class AppLocalizationsRu extends AppLocalizations {
   String get installedAndRunningApps => 'Установленные и запущенные приложения';
 
   @override
+  String get perAppGroupApps => 'Приложения';
+
+  @override
+  String get perAppGroupRunning => 'Запущенные';
+
+  @override
+  String get perAppGroupServices => 'Службы';
+
+  @override
   String get refreshAppList => 'Обновить список приложений';
 
   @override
@@ -769,6 +813,10 @@ class AppLocalizationsRu extends AppLocalizations {
   @override
   String get perAppTargetsHelp =>
       'Каждое приложение может подключаться напрямую, идти по вашим правилам маршрутизации, быть заблокированным, использовать сервер из любой подписки или локальный SOCKS5- или HTTP-прокси, например ByeByeDPI. Только трафик VPN; правила DNS и локального прокси не меняются.';
+
+  @override
+  String get perAppRoutesNarrowed =>
+      'Включённые или исключённые маршруты оставляют часть адресов вне VPN. «Блокировать», сервер и локальный прокси действуют только на трафик, который идёт через VPN. Если профиль маршрутизации использует Fake DNS, соединения по имени тоже идут через VPN.';
 
   @override
   String get targetDirect => 'Напрямую';
@@ -819,6 +867,15 @@ class AppLocalizationsRu extends AppLocalizations {
       'Все приложения идут по вашим правилам маршрутизации. Выбор приложений сохранён.';
 
   @override
+  String perAppNeedsVpnMode(String mode) {
+    return 'Маршрутизация приложений работает только в режиме подключения «$mode». То, что вы зададите здесь, сохранится и начнёт действовать, когда вы переключитесь на этот режим.';
+  }
+
+  @override
+  String get perAppNeedsXrayTun =>
+      'Маршрутизация приложений работает только при включённом Xray TUN. То, что вы зададите здесь, сохранится и начнёт действовать, когда вы его включите.';
+
+  @override
   String get perAppOnlyHelp =>
       'Выбранные приложения идут по вашим правилам маршрутизации, если вы не выбрали для них другую цель. Все остальные приложения подключаются напрямую.';
 
@@ -861,6 +918,16 @@ class AppLocalizationsRu extends AppLocalizations {
   }
 
   @override
+  String serverInSubscription(String name, String subscription) {
+    return '$name ($subscription)';
+  }
+
+  @override
+  String serverPlace(int place) {
+    return '№ $place';
+  }
+
+  @override
   String targetLocalProxy(Object address) {
     return 'Локальный прокси · $address';
   }
@@ -896,7 +963,7 @@ class AppLocalizationsRu extends AppLocalizations {
       'Неподдерживаемый профиль маршрутизации приложений.';
 
   @override
-  String get perAppProfileTooLarge => 'Профиль больше 512 КБ.';
+  String get perAppProfileTooLarge => 'Профиль больше 2 МБ.';
 
   @override
   String get perAppUnixPathsOnWindows =>
@@ -992,6 +1059,41 @@ class AppLocalizationsRu extends AppLocalizations {
   @override
   String get perAppInvalidProfile =>
       'Укажите поддерживаемый режим и до 256 имён или путей, каждое не длиннее 1024 байт и без управляющих символов, с целями только для указанных приложений. Активному режиму нужно хотя бы одно приложение.';
+
+  @override
+  String get perAppNeedsOneApp =>
+      'Добавьте хотя бы одно приложение или выберите режим «Выкл.»';
+
+  @override
+  String perAppTooManyRules(int count) {
+    String _temp0 = intl.Intl.pluralLogic(
+      count,
+      locale: localeName,
+      other:
+          'В списке $count имени или пути, а предел — 256. Удалите часть, чтобы сохранить.',
+      many:
+          'В списке $count имён или путей, а предел — 256. Удалите часть, чтобы сохранить.',
+      few:
+          'В списке $count имени или пути, а предел — 256. Удалите часть, чтобы сохранить.',
+      one:
+          'В списке $count имя или путь, а предел — 256. Удалите часть, чтобы сохранить.',
+    );
+    return '$_temp0';
+  }
+
+  @override
+  String perAppTargetOwnPort(String app) {
+    return '$app: адрес прокси — собственный порт Elarni. Укажите порт другого приложения.';
+  }
+
+  @override
+  String get perAppPickerRefused =>
+      'Эти файлы не удалось добавить. Выбирайте до 256 файлов программ за раз, путь каждого — не длиннее 1024 байт.';
+
+  @override
+  String perAppNotSaved(String reason) {
+    return 'Не сохранено. $reason Черновик остался.';
+  }
 
   @override
   String get perAppUnsupportedPlatform => 'Неподдерживаемая платформа профиля.';
@@ -1200,6 +1302,14 @@ class AppLocalizationsRu extends AppLocalizations {
       'Сервер, через который направлено приложение, пропал из подписки. Подключение работает с прежними настройками; выберите для этого приложения другой сервер в «Маршрутизации приложений».';
 
   @override
+  String get perAppTargetGone =>
+      'Сервер, через который направлено приложение, пропал из подписки. Выберите для этого приложения другой сервер в «Маршрутизации приложений».';
+
+  @override
+  String get perAppTargetUnresolved =>
+      'Не удалось найти по адресу сервер, через который направлено приложение. У этого приложения нет сети, пока вы не переподключитесь или не выберете для него другой сервер в «Маршрутизации приложений».';
+
+  @override
   String get selectedServerReplaced =>
       'Выбранного сервера больше нет в его подписке. Elarni выбрал другой сервер.';
 
@@ -1328,6 +1438,10 @@ class AppLocalizationsRu extends AppLocalizations {
   @override
   String get settingsReloaded =>
       'Настройки перезагружены. Повторите изменение.';
+
+  @override
+  String get settingsReloadedSaveAgain =>
+      'Настройки перезагружены. Сохраните ещё раз.';
 
   @override
   String get pingFailedForNode => 'Проверка этого сервера не удалась.';
@@ -2902,6 +3016,48 @@ class AppLocalizationsRu extends AppLocalizations {
   String get deleteServerQuestion => 'Удалить сервер?';
 
   @override
+  String perAppTargetsFollowRouting(String apps) {
+    return '«Маршрутизация приложений» направляет через него эти приложения: $apps. Вместо этого они пойдут по правилам маршрутизации.';
+  }
+
+  @override
+  String perAppTargetsNotRestored(String apps) {
+    return '«Маршрутизация приложений» не восстановлена: $apps по-прежнему идут по правилам маршрутизации. Снова выберите для них сервер в «Маршрутизации приложений».';
+  }
+
+  @override
+  String get deleteSelectedRefused =>
+      'Не удалось удалить. Выбранный сервер удалить нельзя: сначала выберите другой сервер.';
+
+  @override
+  String get hideSelectedRefused =>
+      'Не удалось скрыть. Выбранный сервер скрыть нельзя: сначала выберите другой сервер.';
+
+  @override
+  String get deleteServersChanged =>
+      'Не удалось удалить: список серверов тем временем изменился. Проверьте его и удалите ещё раз.';
+
+  @override
+  String get hideServersChanged =>
+      'Не удалось скрыть: список серверов тем временем изменился. Проверьте его и скройте ещё раз.';
+
+  @override
+  String get deleteBusy =>
+      'Не удалось удалить. Выполняется другая операция. Дождитесь её завершения и удалите ещё раз.';
+
+  @override
+  String get hideBusy =>
+      'Не удалось скрыть. Выполняется другая операция. Дождитесь её завершения и скройте ещё раз.';
+
+  @override
+  String get deleteCancelled =>
+      'Удаление прервано другим действием, ничего не удалено. Удалите ещё раз.';
+
+  @override
+  String get hideCancelled =>
+      'Скрытие прервано другим действием, ничего не скрыто. Скройте ещё раз.';
+
+  @override
   String get hideServerQuestion => 'Скрыть сервер?';
 
   @override
@@ -3124,6 +3280,11 @@ class AppLocalizationsRu extends AppLocalizations {
   @override
   String get backupRestored =>
       'Копия восстановлена. Перед подключением обновите подписки и данные маршрутизации.';
+
+  @override
+  String backupRestoredPerAppTargets(String apps) {
+    return 'Эти приложения шли через серверы, которых нет в копии: $apps. Теперь они следуют правилам маршрутизации.';
+  }
 
   @override
   String get resetElarni => 'Сбросить Elarni';
@@ -3427,6 +3588,10 @@ class AppLocalizationsRu extends AppLocalizations {
       'Ярлык или загрузчик: он запускает другую программу, которой это правило не соответствует.';
 
   @override
+  String get perAppWarningWsl =>
+      'Программы Linux в WSL отправляют трафик не от имени этой программы, поэтому правило их не ловит. Их трафик попадает в строку «Неопознанный трафик».';
+
+  @override
   String get perAppWarningBundleName =>
       'Имя без пути соответствует файлу программы, а не пакету приложения. Выберите приложение из списка.';
 
@@ -3487,6 +3652,10 @@ class AppLocalizationsRu extends AppLocalizations {
       'Маршрутизация по приложениям выключена, поэтому приложения не определяются. Включите её и сохраните.';
 
   @override
+  String get perAppConnectionsNotApplied =>
+      'Маршрутизация приложений сейчас не действует, поэтому приложения не названы.';
+
+  @override
   String get perAppConnectionsEmpty => 'Подключений пока нет.';
 
   @override
@@ -3500,6 +3669,16 @@ class AppLocalizationsRu extends AppLocalizations {
 
   @override
   String get perAppConnectionProxy => 'Через сервер';
+
+  @override
+  String perAppConnectionServer(String name) {
+    return 'Через $name';
+  }
+
+  @override
+  String perAppConnectionLocalProxy(String address) {
+    return 'Через прокси $address';
+  }
 
   @override
   String get perAppConnectionBlocked => 'Заблокировано';
@@ -3518,6 +3697,10 @@ class AppLocalizationsRu extends AppLocalizations {
 
   @override
   String get perAppConnectionAdd => 'Добавить в список';
+
+  @override
+  String get perAppConnectionServiceHost =>
+      'Общий хост служб Windows. Добавьте саму службу через «Добавить приложения».';
 
   @override
   String perAppConnectionAdded(String name) {
