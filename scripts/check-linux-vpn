@@ -430,9 +430,7 @@ def isolated_main(core, selected, protocol='vless'):
                 check_http(address,expected); check_udp(address,expected)
             if case not in ('exclusions',):
                 before = counts()
-                # Since 0.6.5 a lookup to loopback reaches the resolver the user runs there; only the
-                # systemd-resolved stub's address is still answered by the tunnel's DNS.
-                for address in ('127.0.0.53',PEER4):
+                for address in ('127.0.0.1','::1',PEER4):
                     print(case+': testing DNS '+address,flush=True)
                     for kind in (1,28): check_dns(address,kind)
                 after = counts()
@@ -486,7 +484,7 @@ def isolated_main(core, selected, protocol='vless'):
                     ready=restarted
                     check_http(TARGET4); check_http(TARGET6)
                     check_udp(TARGET4); check_udp(TARGET6)
-                    for kind in (1,28):check_dns('127.0.0.53',kind)
+                    for kind in (1,28):check_dns('127.0.0.1',kind)
                 if protocol == 'vless':
                     probe=Core(core);owners.append(probe)
                     result=probe.request('pingEndpoint',{'address':PEER4,'port':18080,'timeout':2})
