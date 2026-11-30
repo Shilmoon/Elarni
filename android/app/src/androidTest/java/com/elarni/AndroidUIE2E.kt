@@ -1508,7 +1508,8 @@ class AndroidUIE2E {
             ui.onAllNodesWithContentDescription("Dismiss").fetchSemanticsNodes().takeIf { it.isNotEmpty() }?.let { ui.onNodeWithContentDescription("Dismiss").performClick() }
             // Connect fails, and says which app's target to change.
             shell("appops set ${ui.activity.packageName} ACTIVATE_VPN allow")
-            InstrumentationRegistry.getInstrumentation().uiAutomation.grantRuntimePermission(ui.activity.packageName, android.Manifest.permission.POST_NOTIFICATIONS)
+            // Android 13 added the permission; an older system knows none of that name.
+            if (android.os.Build.VERSION.SDK_INT >= 33) InstrumentationRegistry.getInstrumentation().uiAutomation.grantRuntimePermission(ui.activity.packageName, android.Manifest.permission.POST_NOTIFICATIONS)
             ui.onNode(hasText("Home") and hasClickAction()).performClick()
             click("Connect")
             val message = "$label uses a server in Per-app routing that no longer exists. Choose another target for it in Per-app routing."
