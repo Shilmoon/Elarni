@@ -1048,7 +1048,19 @@ class AppLocalizationsRu extends AppLocalizations {
 
   @override
   String perAppTooManyRules(int count) {
-    return 'В списке $count имён и путей, а предел — 256. Удалите часть, чтобы сохранить.';
+    String _temp0 = intl.Intl.pluralLogic(
+      count,
+      locale: localeName,
+      other:
+          'В списке $count имени или пути, а предел — 256. Удалите часть, чтобы сохранить.',
+      many:
+          'В списке $count имён или путей, а предел — 256. Удалите часть, чтобы сохранить.',
+      few:
+          'В списке $count имени или пути, а предел — 256. Удалите часть, чтобы сохранить.',
+      one:
+          'В списке $count имя или путь, а предел — 256. Удалите часть, чтобы сохранить.',
+    );
+    return '$_temp0';
   }
 
   @override
@@ -1408,6 +1420,10 @@ class AppLocalizationsRu extends AppLocalizations {
   @override
   String get settingsReloaded =>
       'Настройки перезагружены. Повторите изменение.';
+
+  @override
+  String get settingsReloadedSaveAgain =>
+      'Настройки перезагружены. Сохраните ещё раз.';
 
   @override
   String get pingFailedForNode => 'Проверка этого сервера не удалась.';

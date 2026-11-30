@@ -5,11 +5,44 @@ import FlutterMacOS
 @main
 #endif
 class AppDelegate: FlutterAppDelegate {
+  // Set once log out, restart or shut down begins, and cleared again 60 s later.
+  private var sessionEnding = false
+  private var sessionEndingReset: DispatchWorkItem?
+  private var powerOffObserver: NSObjectProtocol?
+
   override func applicationWillFinishLaunching(_ notification: Notification) {
     if ProcessInfo.processInfo.environment["ELARNI_HEADLESS"] == "1" {
       NSApp.setActivationPolicy(.prohibited)
     }
+    // Posted when the user asks to log out, restart or shut down. Without a queue the flag is set as
+    // the notification is posted, not in a later turn of the run loop.
+    powerOffObserver = NSWorkspace.shared.notificationCenter.addObserver(
+      forName: NSWorkspace.willPowerOffNotification, object: nil, queue: nil
+    ) { [weak self] _ in
+      self?.sessionEndingBegan()
+    }
     super.applicationWillFinishLaunching(notification)
+  }
+
+  private func sessionEndingBegan() {
+    sessionEnding = true
+    // Another app can cancel the log out, and no notification says so. Without a reset the flag
+    // would stay set and every later Cmd+Q would skip the draft check. A log out that goes on has
+    // quit this app long before 60 s, since it quits at once. A repeated notification starts the
+    // 60 s again.
+    sessionEndingReset?.cancel()
+    let reset = DispatchWorkItem { [weak self] in self?.sessionEnding = false }
+    sessionEndingReset = reset
+    DispatchQueue.main.asyncAfter(deadline: .now() + 60, execute: reset)
+  }
+
+  // A quit asks Dart first, which saves unsaved per-app edits and keeps the app running when it
+  // cannot. Log out, restart and shut down quit at once instead, as before that step: the end of
+  // the session is not held up for a draft. A log out another app cancels skips that step for
+  // quits in the next 60 s.
+  override func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+    if sessionEnding { return .terminateNow }
+    return super.applicationShouldTerminate(sender)
   }
   override func application(_ application: NSApplication, open urls: [URL]) {
     for url in urls where ["elarni", "happ", "incy", "vless", "vmess", "trojan", "ss", "socks", "socks5", "hy2", "hysteria2", "tuic", "sq", "shadowquic", "vpn", "wireguard"].contains(url.scheme?.lowercased() ?? "") {

@@ -124,6 +124,25 @@ void main() {
     },
   );
 
+  test(
+    'a first step that hangs past the timeout still gives the proxy back and lets the app exit',
+    () async {
+      final calls = <String>[];
+      final response = await quitDesktop(
+        () async => calls.add('release'),
+        () async => calls.add('close'),
+        beforeQuit: () {
+          calls.add('ask');
+          // A save to a core that does not answer.
+          return Completer<bool>().future;
+        },
+        timeout: const Duration(milliseconds: 20),
+      );
+      expect(response, AppExitResponse.exit);
+      expect(calls, ['ask', 'release', 'close']);
+    },
+  );
+
   group('a quit the window cancels', () {
     late List<String> shown;
     setUp(() {

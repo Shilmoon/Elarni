@@ -134,29 +134,32 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
   the app went direct; "Edit executable rules", "Choose app file" and a suggested rule dropped
   such a target too. A copied routing profile also loads back now: up to 2 MB is read, where 256
   long rules with their targets passed 512 KB and were refused.
-- **The desktop per-app editor says why it does not take a list, next to the list.** Save and a
-  pasted routing profile check a local proxy against the ports Elarni listens on and name the app
-  whose proxy is on one of them: with SOCKS moved to 1080, Save refused a proxy on 10890, while
-  one on the new port passed the editor and was refused afterwards. A 257th rule is said when it
-  is added and the rule checks shown stay, where they vanished without a word; a file choice the
-  system refused says which files can be added; and a save that was refused says why in the
-  editor, once, instead of "The operation failed. Try again" there and a second message over the
-  page. The proxy dialog says that an HTTP proxy carries no UDP, and on Windows and Linux Export
-  diagnostics keeps the codes of missing routing data and of a missing per-app server instead of
-  "operation failed".
+- **The desktop per-app editor says why it does not take a list, next to the list.** Save, Update
+  draft and a pasted routing profile check a local proxy against the ports Elarni listens on and
+  name the app whose proxy is on one of them: with SOCKS moved to 1080, Save refused a proxy on
+  10890, while one on the new port passed the editor and was refused afterwards. A list over 256
+  rules is said when it grows past the limit and for as long as it stays there, and the rule
+  checks shown stay, where they vanished without a word; a file choice the system refused says
+  which files can be added; and a save that was refused, also one made before the settings were
+  read, says why in the editor, once, instead of "The operation failed. Try again" there and a
+  second message over the page. The proxy dialog says that an HTTP proxy carries no UDP, and on
+  Windows and Linux Export diagnostics keeps the codes of missing routing data and of a missing
+  per-app server instead of "operation failed".
 - Import, Quit and an update that restarts the app no longer lose unsaved per-app routing edits on
   the desktop. They save the list first, as leaving the page does; a list that cannot be saved
   stops them and keeps the page open with the reason, the window is shown when a Quit from the
   tray or menu bar is stopped, and the update waits for Install or Restart. An import opened Home,
   and a quit or an update ended the app, and the edits were gone without a word. On Linux, closing
-  the window after such a stopped Quit hides it to the tray again instead of quitting.
-- The desktop per-app editor keeps up while its lists change. It waits for an app list that
-  Windows is still reading instead of calling it unavailable, checks the rules again after a
-  check failed, keeps the names of apps added from a file or a connection when the app list
-  arrives, and an open Details shows a check that ends and holds its switches during a save. A
-  removed app no longer gets its old target back when it is added again, removing the last app
-  says at once that an active mode needs one, and Details of Unidentified traffic no longer shows
-  help meant for programs.
+  the window after such a stopped Quit hides it to the tray again instead of quitting. A save that
+  does not finish, as with a core that does not answer, does not hold up a Quit on Windows and
+  Linux, and on macOS log out, restart and shut down quit without asking the page.
+- The desktop per-app editor keeps up while its lists change. It waits up to a minute for an app
+  list that Windows is still reading instead of calling it unavailable, checks the rules again
+  after a check failed, keeps the names of apps added from a file or a connection when the app
+  list arrives, and an open Details shows a check that ends and holds its switches during a save.
+  A removed app, also one taken off in Edit executable rules, no longer gets its old target back
+  when it is added again; an active mode without an app is said at once and for as long as it is
+  so; and Details of Unidentified traffic no longer shows help meant for programs.
 - On Windows, Linux and macOS, deleting or hiding a server that per-app routing sends an app
   through, or deleting its subscription, no longer breaks Connect. Every later Connect failed
   with "uses a server that no longer exists" and did not say which app; the confirmation now
@@ -176,8 +179,9 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
   off on macOS, no longer switches the whole connection to System-wide VPN without a word. A
   connected tunnel restarted as a VPN, which on Windows needs the elevated helper. The editor
   now says that per-app routing works only in System-wide VPN mode (on macOS, with Xray TUN on);
-  what you save there starts to apply when you switch to it, as after leaving it. Recent
-  connections no longer ask to turn per-app routing on and save there, which would name no app.
+  what you save there starts to apply when you switch to it, as after leaving it; a save whose
+  mode could not be kept for that says it did not complete. Recent connections no longer ask to
+  turn per-app routing on and save there, which would name no app.
 - On Windows, Recent connections in Per-app routing no longer offer "Add to list" for a shared
   Windows service host (`svchost.exe`) whose service is not named. The rule it added was the
   host's path, which took every Windows service; the row now says to add the service itself

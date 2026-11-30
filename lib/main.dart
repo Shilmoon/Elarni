@@ -210,8 +210,8 @@ Future<void> main(List<String> arguments) async {
 /// Answers a quit of the window on Windows and Linux: asks [beforeQuit] first,
 /// whose false cancels the quit with nothing released, then puts the user's
 /// proxy setting back, then disconnects, which stops the VPN helper normally and
-/// lifts the kill switch. A disconnect that fails or takes longer than
-/// [timeout] does not keep the app from quitting.
+/// lifts the kill switch. A first step or a disconnect that fails or takes
+/// longer than [timeout] does not keep the app from quitting.
 Future<AppExitResponse> quitDesktop(
   Future<void> Function() releaseSystemProxy,
   Future<void> Function() close, {
@@ -219,10 +219,11 @@ Future<AppExitResponse> quitDesktop(
   Duration timeout = const Duration(seconds: 8),
 }) async {
   try {
-    if (beforeQuit != null && !await beforeQuit())
+    if (beforeQuit != null && !await beforeQuit().timeout(timeout))
       return AppExitResponse.cancel;
   } on Object {
-    // A first step that breaks must not keep the proxy set or the app running.
+    // A first step that breaks or hangs, such as a save to a core that does
+    // not answer, must not keep the proxy set or the app running.
   }
   await releaseSystemProxy();
   try {

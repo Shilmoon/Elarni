@@ -2,6 +2,7 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:ui' show AppExitResponse;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import '../lib/desktop_proxy.dart';
@@ -222,9 +223,6 @@ Future<void> exercise() async {
   stage('tray-connect');
   await until(() => events.contains('action:connect'));
   passed.add('notifications-tray');
-  // A quit Dart cancelled for edits it could not save shows the window.
-  await desktop.invokeMethod<void>('quitCancelled');
-  passed.add('quit-cancelled');
   stage('camera-start');
   Uint8List? frame;
   for (var i = 0; i < 100 && frame == null; i++) {
@@ -289,6 +287,34 @@ Future<void> exercise() async {
     await proxy.dispose();
   }
   passed.add('controller-import-persistence');
+  // A tray Quit that Dart cancels, as it does for edits it could not save,
+  // shows the window; a close after it hides the window to the tray again
+  // instead of quitting the app.
+  var exitRequests = 0;
+  final quit = AppLifecycleListener(
+    onExitRequested: () async {
+      exitRequests++;
+      return AppExitResponse.cancel;
+    },
+  );
+  try {
+    stage('tray-quit');
+    await until(() => exitRequests == 1);
+    await desktop.invokeMethod<void>('quitCancelled');
+    check(
+      !events.contains('action:closedToTray'),
+      'The cancelled quit hid the window',
+    );
+    stage('close-window');
+    await until(() => events.contains('action:closedToTray'));
+    check(
+      exitRequests == 1,
+      'A close after a cancelled quit asked to quit the app',
+    );
+  } finally {
+    quit.dispose();
+  }
+  passed.add('quit-cancelled');
   stage('done');
 }
 

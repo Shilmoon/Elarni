@@ -1038,7 +1038,15 @@ class AppLocalizationsEn extends AppLocalizations {
 
   @override
   String perAppTooManyRules(int count) {
-    return 'This list has $count names or paths; the limit is 256. Remove some to save.';
+    String _temp0 = intl.Intl.pluralLogic(
+      count,
+      locale: localeName,
+      other:
+          'This list has $count names or paths; the limit is 256. Remove some to save.',
+      one:
+          'This list has $count name or path; the limit is 256. Remove some to save.',
+    );
+    return '$_temp0';
   }
 
   @override
@@ -1393,6 +1401,9 @@ class AppLocalizationsEn extends AppLocalizations {
   @override
   String get settingsReloaded =>
       'Settings were reloaded. Make the change again.';
+
+  @override
+  String get settingsReloadedSaveAgain => 'Settings were reloaded. Save again.';
 
   @override
   String get pingFailedForNode => 'Ping failed for this node.';

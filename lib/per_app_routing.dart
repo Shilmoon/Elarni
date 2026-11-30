@@ -92,9 +92,13 @@ final class PerAppProfile {
   /// it is saved into, a local proxy on one of their own proxy ports is
   /// refused, named by [name], else by its rule. Without them that check is
   /// left to the settings it is saved into; every other check stays.
+  /// [edited] marks the editor's own draft, whose mode the editor sets: an
+  /// active mode without an app asks for one there. A loaded or pasted
+  /// profile brings its own mode, and is refused as invalid.
   String? validationErrorFor(
     TunnelSettings? settings, {
     String Function(String rule)? name,
+    bool edited = false,
   }) {
     if (!{'macos', 'windows', 'linux', 'android'}.contains(platform)) {
       return l10n.perAppUnsupportedPlatform;
@@ -110,7 +114,7 @@ final class PerAppProfile {
     switch (invalid) {
       case null:
         break;
-      case (cause: 'empty', rule: _):
+      case (cause: 'empty', rule: _) when edited:
         return l10n.perAppNeedsOneApp;
       case (cause: 'count', rule: _):
         return l10n.perAppTooManyRules(processes.length);
@@ -266,8 +270,9 @@ class _ProxyDialogState extends State<_ProxyDialog> {
           TextField(
             controller: address,
             autofocus: true,
-            // Xray's HTTP client takes no UDP.
-            onChanged: (_) => setState(() {}),
+            // Xray's HTTP client takes no UDP. An edit clears the last
+            // refusal, which would hide that hint and may no longer hold.
+            onChanged: (_) => setState(() => error = null),
             decoration: InputDecoration(
               labelText: l10n.proxyAddress,
               errorText: error,
@@ -436,6 +441,7 @@ class PerAppRoutingEditor extends StatefulWidget {
     required this.onSave,
     this.linux = false,
     this.enabled = true,
+    this.settingsLoaded = true,
     this.advancedRoutes,
     this.draft,
     this.onCancel,
@@ -443,11 +449,16 @@ class PerAppRoutingEditor extends StatefulWidget {
     this.checkRules,
     this.readConnections,
     this.appListRetryDelay = const Duration(seconds: 1),
+    this.appListWait = const Duration(seconds: 60),
     this.checkRetryDelay = const Duration(seconds: 2),
   });
 
   final TunnelSettings settings;
   final bool windows, linux, enabled;
+
+  /// Whether [settings] were read; before that they are defaults, which say
+  /// nothing of the connection mode.
+  final bool settingsLoaded;
 
   /// The servers an app can be sent through, as (ID, name, subscription name).
   final List<(String, String, String)> servers;
@@ -471,6 +482,11 @@ class PerAppRoutingEditor extends StatefulWidget {
   /// How long the editor waits before it asks again for an app list that
   /// the host is still scanning; tests pass a shorter one.
   final Duration appListRetryDelay;
+
+  /// How long after its first ask the editor still waits for an app list
+  /// that the host is scanning, such as a first scan on Windows that draws
+  /// every icon; tests pass a shorter one.
+  final Duration appListWait;
 
   /// How long the editor waits before it checks a list again whose check
   /// failed; tests pass a shorter one.
@@ -508,12 +524,14 @@ class _PerAppRoutingEditorState extends State<PerAppRoutingEditor> {
   // refresh, or when the list changes.
   List<String>? _failedRules;
   Timer? _checkRetry;
-  // Asks again for an app list the host is still reading.
-  Timer? _appsRetry;
+  // Asks again for an app list the host is still reading, while the wait
+  // that started with its first ask lasts. A timer, not the wall clock, ends
+  // the wait: tests run timers on their own clock.
+  Timer? _appsRetry, _appsWait;
   // Apps added from a file or a connection; a reload keeps those the host
   // does not list.
   final _added = <_RoutingApp>[];
-  // The editor's state an open Details dialog follows, set after each build.
+  // The editor's state an open Details dialog follows, set where it changes.
   final _detailsShown = ValueNotifier<(bool, ProcessRuleChecks?)>((true, null));
   // The connections view's list by key, in the order of their last change.
   final _connections = <int, RecentConnection>{};
@@ -561,6 +579,7 @@ class _PerAppRoutingEditorState extends State<PerAppRoutingEditor> {
     search.addListener(() => draft.search = search.text);
     input.addListener(() => draft.input = input.text);
     draft.save = _save;
+    _detailsChanged();
     _loadApps();
     if (view == _AppView.connections) _watchConnections();
   }
@@ -574,7 +593,17 @@ class _PerAppRoutingEditorState extends State<PerAppRoutingEditor> {
                 widget.settings.perAppProcesses.join('\n'))) {
       draft.reset(widget.settings);
     }
+    // The page is built now; an open Details follows after this frame.
+    if (oldWidget.enabled != widget.enabled) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted) _detailsChanged();
+      });
+    }
   }
+
+  /// Tells an open Details dialog that [enabled] or [checks] changed. Call
+  /// where they change, outside a build.
+  void _detailsChanged() => _detailsShown.value = (enabled, checks);
 
   @override
   void dispose() {
@@ -582,6 +611,7 @@ class _PerAppRoutingEditorState extends State<PerAppRoutingEditor> {
     _connectionsTimer?.cancel();
     _checkRetry?.cancel();
     _appsRetry?.cancel();
+    _appsWait?.cancel();
     _detailsShown.dispose();
     search.dispose();
     input.dispose();
@@ -590,11 +620,12 @@ class _PerAppRoutingEditorState extends State<PerAppRoutingEditor> {
   }
 
   /// The rules of [text], one a line, each once as rules compare here, and
-  /// [targets] keyed by the spelling that stays, as the core takes them. The
-  /// first spelling stays with its own target, else the first, in list
-  /// order, of the spellings merged into it, else one written for another
-  /// spelling of it: on Windows a Block under "browser.exe" stays with
-  /// "Browser.exe" instead of leaving it to the mode.
+  /// their [targets] keyed by the spelling that stays, as the core takes
+  /// them. The first spelling stays with its own target, else the first, in
+  /// list order, of the spellings merged into it, else one written for
+  /// another spelling of it: on Windows a Block under "browser.exe" stays
+  /// with "Browser.exe" instead of leaving it to the mode. A target of a rule
+  /// taken off the list is left out.
   ({List<String> rules, Map<String, String> targets}) _rules(
     String text,
     Map<String, String> targets,
@@ -616,20 +647,13 @@ class _PerAppRoutingEditorState extends State<PerAppRoutingEditor> {
         chosen.putIfAbsent(same, () => target);
       }
     }
-    final others = <String, String>{};
     for (final MapEntry(:key, :value) in targets.entries) {
       final same = identity(key);
-      if (kept.containsKey(same)) {
-        chosen.putIfAbsent(same, () => value);
-      } else {
-        // A rule taken off the list; saving drops its target.
-        others[key] = value;
-      }
+      if (kept.containsKey(same)) chosen.putIfAbsent(same, () => value);
     }
     return (
       rules: kept.values.toList(),
       targets: {
-        ...others,
         for (final MapEntry(key: same, value: rule) in kept.entries)
           if (chosen[same] case final target?) rule: target,
       },
@@ -747,11 +771,14 @@ class _PerAppRoutingEditorState extends State<PerAppRoutingEditor> {
   }
 
   /// Reads the host's app list. While the host is still reading its apps it
-  /// answers "busy": the list stays loading and is asked for again, at most
-  /// ten times, [tries] counting those asked.
-  Future<void> _loadApps([int tries = 0]) async {
+  /// answers "busy": the list stays loading and is asked for [again] until
+  /// [PerAppRoutingEditor.appListWait] has passed since the first ask, however
+  /// many asks that takes.
+  Future<void> _loadApps({bool again = false}) async {
     _appsRetry?.cancel();
-    if (tries == 0) {
+    if (!again) {
+      _appsWait?.cancel();
+      _appsWait = Timer(widget.appListWait, () {});
       setState(() {
         loading = true;
         notice = null;
@@ -780,12 +807,12 @@ class _PerAppRoutingEditorState extends State<PerAppRoutingEditor> {
     } on Object catch (error) {
       if (error is PlatformException &&
           error.code == 'busy' &&
-          tries < 10 &&
+          (_appsWait?.isActive ?? false) &&
           mounted) {
         waiting = true;
         _appsRetry = Timer(
           widget.appListRetryDelay,
-          () => _loadApps(tries + 1),
+          () => _loadApps(again: true),
         );
       } else if (mounted) {
         setState(() {
@@ -830,8 +857,9 @@ class _PerAppRoutingEditorState extends State<PerAppRoutingEditor> {
     if (_failedRules != null && !retry) return;
     if (listEquals(rules, _checkedRules)) return;
     _checkedRules = rules;
-    // The core checks no more rules than routing takes; the notice says why,
-    // and the last list's checks stay until the list is within the limit.
+    // The core checks no more rules than routing takes. The line under the
+    // editor says so while the list is over the limit, and the last list's
+    // checks stay until it is within it.
     if (rules.length > 256) return;
     _checking = true;
     try {
@@ -852,6 +880,7 @@ class _PerAppRoutingEditorState extends State<PerAppRoutingEditor> {
               _written(innerRule(app)): _written(innerRule(rule)),
           };
         });
+        _detailsChanged();
       }
     } on Object {
       if (mounted) {
@@ -859,6 +888,7 @@ class _PerAppRoutingEditorState extends State<PerAppRoutingEditor> {
           checks = null;
           _same = const {};
         });
+        _detailsChanged();
       }
       // Unless a refresh asked again meanwhile, this list is checked once
       // more after a while; the build that shows a change checks it at once.
@@ -879,24 +909,24 @@ class _PerAppRoutingEditorState extends State<PerAppRoutingEditor> {
     }
   }
 
-  // The notice that the list is over the limit, while it is shown.
-  String? _overLimit;
-
-  /// Says as the list grows past 256 rules, or loses its last app while the
-  /// mode is active, that Save will refuse it; once it can be saved again,
-  /// that notice goes. Call within setState.
+  /// Follows a change of the list or of the mode; call within setState. A
+  /// rule taken off the list, by any of the ways to take one off, takes its
+  /// target with it, so added again it follows the mode.
   void _countChanged() {
-    if (selections.length > 256) {
-      notice = _overLimit = l10n.perAppTooManyRules(selections.length);
-    } else if (notice != null && notice == _overLimit) {
-      notice = _overLimit = null;
-    }
-    if (selections.isEmpty && mode != 'off') {
-      notice = l10n.perAppNeedsOneApp;
-    } else if (notice == l10n.perAppNeedsOneApp) {
-      notice = null;
-    }
+    targets = {
+      for (final MapEntry(:key, :value) in targets.entries)
+        if (selections.contains(key)) key: value,
+    };
   }
+
+  /// Why Save refuses the list as it is: more rules than routing takes, or
+  /// no app while the mode is active. Worked out on each build, it is said
+  /// for as long as it holds, whatever else is said or cleared meanwhile.
+  String? get _listProblem => selections.length > 256
+      ? l10n.perAppTooManyRules(selections.length)
+      : selections.isEmpty && mode != 'off'
+      ? l10n.perAppNeedsOneApp
+      : null;
 
   /// Replaces a rule in place; its target moves with it.
   void _replaceRule(String old, String rule) {
@@ -1118,11 +1148,16 @@ class _PerAppRoutingEditorState extends State<PerAppRoutingEditor> {
       working = true;
       notice = null;
     });
+    // An open Details holds its switches from this frame on.
+    _detailsChanged();
     try {
       await action();
       return true;
     } on FormatException catch (error) {
-      if (mounted) setState(() => notice = error.message);
+      // The line on the list already says that one, and goes with it.
+      if (mounted && error.message != _listProblem) {
+        setState(() => notice = error.message);
+      }
     } on PlatformException catch (error) {
       if (mounted)
         setState(
@@ -1138,7 +1173,10 @@ class _PerAppRoutingEditorState extends State<PerAppRoutingEditor> {
     } on Object {
       if (mounted) setState(() => notice = l10n.perAppOperationFailed);
     } finally {
-      if (mounted) setState(() => working = false);
+      if (mounted) {
+        setState(() => working = false);
+        _detailsChanged();
+      }
     }
     return false;
   }
@@ -1488,14 +1526,16 @@ class _PerAppRoutingEditorState extends State<PerAppRoutingEditor> {
           ),
         ],
         // Outside VPN mode turning per-app routing on and saving names no app.
-        if (!widget.settings.xrayTunEnabled) ...[
+        // Settings not read yet are defaults, which say nothing of either.
+        if (widget.settingsLoaded && !widget.settings.xrayTunEnabled) ...[
           const SizedBox(height: 8),
           Text(
             l10n.perAppConnectionsNotApplied,
             key: const Key('per-app-connections-not-applied'),
             style: subtle,
           ),
-        ] else if (widget.settings.perAppMode == 'off') ...[
+        ] else if (widget.settingsLoaded &&
+            widget.settings.perAppMode == 'off') ...[
           const SizedBox(height: 8),
           Text(
             l10n.perAppConnectionsOff,
@@ -1578,11 +1618,13 @@ class _PerAppRoutingEditorState extends State<PerAppRoutingEditor> {
 
   void _updateRules() {
     final listed = _rules(input.text, targets);
+    // Checked as Save checks it, targets included.
     final error = PerAppProfile(
       platform,
       mode,
       listed.rules,
-    ).validationErrorFor(draft.settings);
+      listed.targets,
+    ).validationErrorFor(draft.settings, name: _appName, edited: true);
     if (error != null) {
       setState(() => notice = error);
       return;
@@ -1592,6 +1634,7 @@ class _PerAppRoutingEditorState extends State<PerAppRoutingEditor> {
       targets = listed.targets;
       view = _AppView.picker;
       notice = null;
+      _countChanged();
     });
   }
 
@@ -1702,7 +1745,11 @@ class _PerAppRoutingEditorState extends State<PerAppRoutingEditor> {
   String _appName(String rule) => _app(rule).name;
 
   Future<bool> _save() => _operation(() async {
-    final error = profile.validationErrorFor(draft.settings, name: _appName);
+    final error = profile.validationErrorFor(
+      draft.settings,
+      name: _appName,
+      edited: true,
+    );
     if (error != null) throw FormatException(error);
     await widget.onSave(draft.applyTo(widget.settings));
   });
@@ -1794,15 +1841,27 @@ class _PerAppRoutingEditorState extends State<PerAppRoutingEditor> {
     );
   }
 
-  Widget _notice() => notice == null
-      ? const SizedBox.shrink()
-      : Padding(
-          padding: const EdgeInsets.only(top: 12),
-          child: Semantics(
-            liveRegion: true,
-            child: Text(notice!, key: const Key('per-app-notice')),
-          ),
-        );
+  /// The line on why Save refuses the list, then the last notice unless it
+  /// says the same, as a refused Save does.
+  Widget _notice() {
+    final problem = _listProblem;
+    Widget line(String text, Key key) => Padding(
+      padding: const EdgeInsets.only(top: 12),
+      child: Semantics(
+        liveRegion: true,
+        child: Text(text, key: key),
+      ),
+    );
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        if (problem != null) line(problem, const Key('per-app-list-problem')),
+        if (notice != null && notice != problem)
+          line(notice!, const Key('per-app-notice')),
+      ],
+    );
+  }
 
   Widget _footer(List<Widget> children) => Padding(
     padding: const EdgeInsets.only(top: 16),
@@ -1928,8 +1987,9 @@ class _PerAppRoutingEditorState extends State<PerAppRoutingEditor> {
                 ),
               ),
               actions: [
+                // Closing changes nothing; a save holds only the switches.
                 TextButton(
-                  onPressed: enabled ? () => Navigator.pop(context) : null,
+                  onPressed: () => Navigator.pop(context),
                   child: Text(l10n.done),
                 ),
               ],
@@ -1980,14 +2040,9 @@ class _PerAppRoutingEditorState extends State<PerAppRoutingEditor> {
         icon: const Icon(CupertinoIcons.xmark, size: 16),
         onPressed: enabled
             ? () => setState(() {
-                bool same(String value) =>
-                    identity(value) == identity(app.process);
-                selections.removeWhere(same);
-                // Added again, the app follows the mode.
-                targets = {
-                  for (final MapEntry(:key, :value) in targets.entries)
-                    if (!same(key)) key: value,
-                };
+                selections.removeWhere(
+                  (value) => identity(value) == identity(app.process),
+                );
                 _countChanged();
               })
             : null,
@@ -2093,10 +2148,7 @@ class _PerAppRoutingEditorState extends State<PerAppRoutingEditor> {
                 onChanged: enabled
                     ? (value) => setState(() {
                         mode = value!;
-                        // Off needs no app.
-                        if (mode == 'off' && notice == l10n.perAppNeedsOneApp) {
-                          notice = null;
-                        }
+                        _countChanged();
                       })
                     : null,
               ),
@@ -2364,14 +2416,6 @@ class _PerAppRoutingEditorState extends State<PerAppRoutingEditor> {
                               );
                               if (checked == true) {
                                 selections.add(app.process);
-                              } else {
-                                // Ticked again, the app follows the mode.
-                                targets = {
-                                  for (final MapEntry(:key, :value)
-                                      in targets.entries)
-                                    if (row(key) != row(app.process))
-                                      key: value,
-                                };
                               }
                               _countChanged();
                             })
@@ -2645,6 +2689,7 @@ class _PerAppRoutingEditorState extends State<PerAppRoutingEditor> {
                               targets = listed.targets;
                               view = _AppView.picker;
                               notice = l10n.perAppProfileLoaded(platformName);
+                              _countChanged();
                             });
                           })
                   : null,
@@ -2657,13 +2702,6 @@ class _PerAppRoutingEditorState extends State<PerAppRoutingEditor> {
 
   @override
   Widget build(BuildContext context) {
-    // An open Details dialog is rebuilt after this frame, not within it.
-    final shown = (enabled, checks);
-    if (shown != _detailsShown.value) {
-      WidgetsBinding.instance.addPostFrameCallback((_) {
-        if (mounted) _detailsShown.value = (enabled, checks);
-      });
-    }
     return FocusTraversalGroup(
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,

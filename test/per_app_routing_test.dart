@@ -8,6 +8,7 @@ import 'package:elarni/desktop_integration.dart';
 import 'package:elarni/elarni_widgets.dart';
 import 'package:elarni/per_app_presets.dart';
 import 'package:elarni/per_app_routing.dart';
+import 'package:elarni/strings.dart' show lookupAppLocalizations;
 import 'package:elarni/tunnel_channel.dart';
 
 void main() {
@@ -2369,15 +2370,18 @@ void main() {
 
   // Outside VPN mode per-app routing does not apply whatever its mode, and
   // turning it on and saving names no app there; in VPN mode only Off says so.
-  for (final (vpn, mode, note) in [
-    (true, 'off', 'per-app-connections-off'),
-    (false, 'off', 'per-app-connections-not-applied'),
-    (false, 'bypass', 'per-app-connections-not-applied'),
-    (true, 'bypass', null),
+  // Settings not read yet are defaults, which say neither.
+  for (final (vpn, mode, loaded, note) in [
+    (true, 'off', true, 'per-app-connections-off'),
+    (false, 'off', true, 'per-app-connections-not-applied'),
+    (false, 'bypass', true, 'per-app-connections-not-applied'),
+    (true, 'bypass', true, null),
+    (false, 'off', false, null),
+    (true, 'off', false, null),
   ])
     testWidgets(
       'recent connections say why apps are not named, VPN mode: $vpn, '
-      'mode: $mode',
+      'mode: $mode, settings loaded: $loaded',
       (tester) async {
         await tester.binding.setSurfaceSize(const Size(1000, 1400));
         addTearDown(() => tester.binding.setSurfaceSize(null));
@@ -2403,6 +2407,7 @@ void main() {
                     perAppProcesses: [if (mode != 'off') 'curl'],
                   ),
                   windows: true,
+                  settingsLoaded: loaded,
                   readConnections: ({int epoch = 0, int after = 0}) async =>
                       throw PlatformException(code: 'not_running'),
                   onSave: (_) async {},
@@ -2428,7 +2433,9 @@ void main() {
           find.text(
             'Per-app routing does not apply now, so apps are not named.',
           ),
-          vpn ? findsNothing : findsOneWidget,
+          note == 'per-app-connections-not-applied'
+              ? findsOneWidget
+              : findsNothing,
         );
         await tester.tap(find.text('Done'));
         await tester.pumpAndSettle();
@@ -2549,12 +2556,42 @@ void main() {
     expect(asked, isNotEmpty);
     await _tapAll(tester, ['Add apps', 'Choose app file']);
     expect(find.text(over), findsOneWidget);
-    await _tapAll(tester, ['Done']);
+    // It stays while the list is over the limit: through a refresh, the
+    // tools and Done, which clear other notices.
+    await tester.tap(find.byTooltip('Refresh app list'));
+    await tester.pumpAndSettle();
+    expect(find.text(over), findsOneWidget);
+    await _tapAll(tester, ['Edit executable rules', 'Back to apps', 'Done']);
+    expect(find.text(over), findsOneWidget);
     expect(find.byKey(warning), findsOneWidget);
     await _tapAll(tester, ['Save changes']);
     expect(find.text(over), findsOneWidget);
     expect(saved(), isNull);
     expect(asked, everyElement(256));
+    // Within the limit again, it goes and the list is checked.
+    final checked = asked.length;
+    await tester.tap(find.byTooltip('Remove extra'));
+    await tester.pumpAndSettle();
+    expect(find.text(over), findsNothing);
+    expect(asked.length, greaterThan(checked));
+    expect(asked, everyElement(256));
+  });
+
+  test('the limit is said in each form the count takes', () {
+    final en = lookupAppLocalizations(const Locale('en'));
+    expect(
+      en.perAppTooManyRules(257),
+      'This list has 257 names or paths; the limit is 256. Remove some to '
+      'save.',
+    );
+    final ru = lookupAppLocalizations(const Locale('ru'));
+    String says(int count) => ru
+        .perAppTooManyRules(count)
+        .replaceFirst(', а предел — 256. Удалите часть, чтобы сохранить.', '');
+    expect(says(261), 'В списке 261 имя или путь');
+    expect(says(262), 'В списке 262 имени или пути');
+    expect(says(265), 'В списке 265 имён или путей');
+    expect(says(311), 'В списке 311 имён или путей');
   });
 
   // A profile is data: whether its proxy port is Elarni's own depends on the
@@ -2739,6 +2776,12 @@ void main() {
     await tester.pumpAndSettle();
     expect(find.textContaining('this device'), findsOneWidget);
     expect(find.text(hint), findsNothing);
+    // Fixed, the address no longer shows that refusal, and the hint is back.
+    await tester.enterText(address, 'http://127.0.0.1:8080');
+    // The refusal fades out.
+    await tester.pumpAndSettle();
+    expect(find.textContaining('this device'), findsNothing);
+    expect(find.text(hint), findsOneWidget);
   });
 
   test('presets find their apps by name or rule and take the host rules', () {
@@ -3438,9 +3481,10 @@ void main() {
   });
 
   // Windows answers "busy" while another scan of its apps runs, such as the
-  // one of the page opened a moment ago: that list is still coming.
+  // one of the page opened a moment ago: that list is still coming. A first
+  // scan that draws every icon took longer than ten asks.
   testWidgets(
-    'an app list the host is still scanning is asked for again, and is unavailable only after the last try',
+    'an app list the host is still scanning is asked for again, and is unavailable only once the wait has passed',
     (tester) async {
       await tester.binding.setSurfaceSize(const Size(1000, 1400));
       addTearDown(() => tester.binding.setSurfaceSize(null));
@@ -3480,6 +3524,7 @@ void main() {
                 windows: false,
                 linux: true,
                 appListRetryDelay: const Duration(milliseconds: 10),
+                appListWait: const Duration(milliseconds: 500),
                 onSave: (_) async {},
               ),
             ),
@@ -3499,28 +3544,38 @@ void main() {
       await tester.tap(find.text('Add apps'));
       await tester.pumpAndSettle();
       expect(find.text('Browser'), findsOneWidget);
-      // Still busy after the tenth try, the list is unavailable.
-      busy = 100;
+      // Still busy, the list is asked for until the wait has passed, however
+      // many asks that takes, and only then is unavailable.
+      busy = 1000;
       await tester.tap(find.byTooltip('Refresh app list'));
+      await tester.pump();
+      final refreshed = asks;
+      for (var i = 0; i < 40; i++) {
+        await tester.pump(const Duration(milliseconds: 10));
+      }
+      expect(asks - refreshed, greaterThan(11));
+      expect(find.text(unavailable), findsNothing);
       await tester.pumpAndSettle();
-      expect(asks, 4 + 11);
       expect(find.text(unavailable), findsOneWidget);
+      final waited = asks;
+      await tester.pump(const Duration(seconds: 1));
+      expect(asks, waited);
       // Another error says so at once.
       busy = 0;
       error = 'applications_unavailable';
       await tester.tap(find.byTooltip('Refresh app list'));
       await tester.pumpAndSettle();
-      expect(asks, 16);
+      expect(asks, waited + 1);
       expect(find.text(unavailable), findsOneWidget);
       // A page that goes stops asking.
       error = null;
-      busy = 100;
+      busy = 1000;
       await tester.tap(find.byTooltip('Refresh app list'));
       await tester.pump();
-      expect(asks, 17);
+      expect(asks, waited + 2);
       await tester.pumpWidget(const SizedBox());
       await tester.pump(const Duration(seconds: 1));
-      expect(asks, 17);
+      expect(asks, waited + 2);
     },
   );
 
@@ -3681,6 +3736,70 @@ void main() {
   );
 
   testWidgets(
+    'a rule taken off in the rules editor takes its target too, so added again it follows the mode',
+    (tester) async {
+      final saved = await _showEditor(
+        tester,
+        'linux',
+        const TunnelSettings(
+          xrayTunEnabled: true,
+          perAppMode: 'bypass',
+          perAppProcesses: ['/usr/bin/curl', '/usr/bin/wget'],
+          perAppTargets: {'/usr/bin/curl': 'block', '/usr/bin/wget': 'block'},
+        ),
+        apps: [
+          {'name': 'Curl', 'process': '/usr/bin/curl'},
+          {'name': 'Wget', 'process': '/usr/bin/wget'},
+        ],
+      );
+      String? target(String process) => tester
+          .widget<ElarniSelect<String>>(
+            find.byKey(Key('per-app-target:$process')),
+          )
+          .value;
+      expect(target('/usr/bin/curl'), 'block');
+      await _tapAll(tester, ['Add apps', 'Edit executable rules']);
+      await tester.enterText(
+        find.widgetWithText(TextField, 'Executable names or full paths'),
+        '/usr/bin/wget',
+      );
+      await _tapAll(tester, ['Update draft', 'Curl', 'Done']);
+      expect(target('/usr/bin/curl'), 'direct');
+      expect(target('/usr/bin/wget'), 'block');
+      await _tapAll(tester, ['Save changes']);
+      expect(saved()!.perAppProcesses, ['/usr/bin/wget', '/usr/bin/curl']);
+      expect(saved()!.perAppTargets, {'/usr/bin/wget': 'block'});
+    },
+  );
+
+  // Update draft checks the list as Save does, the targets it keeps too.
+  testWidgets('Update draft refuses a kept target on an own proxy port', (
+    tester,
+  ) async {
+    final saved = await _showEditor(
+      tester,
+      'windows',
+      const TunnelSettings(
+        xrayTunEnabled: true,
+        perAppMode: 'bypass',
+        perAppProcesses: ['game.exe'],
+        perAppTargets: {'game.exe': 'proxy:socks5://127.0.0.1:10890'},
+      ),
+    );
+    const own = "the proxy address is Elarni's own proxy port";
+    await _tapAll(tester, ['Add apps', 'Edit executable rules']);
+    await tester.enterText(
+      find.widgetWithText(TextField, 'Executable names or full paths'),
+      'game.exe\ntool.exe',
+    );
+    await _tapAll(tester, ['Update draft']);
+    expect(find.textContaining(own), findsOneWidget);
+    // The rules editor stays open with the text, and the list is unchanged.
+    expect(find.text('Update draft'), findsOneWidget);
+    expect(saved(), isNull);
+  });
+
+  testWidgets(
     'removing the last app says at once that an active mode needs one, as Save and Update draft do',
     (tester) async {
       await tester.binding.setSurfaceSize(const Size(1000, 1400));
@@ -3728,7 +3847,7 @@ void main() {
       await tester.pumpAndSettle();
       expect(find.text(needed), findsOneWidget);
       expect(saved, isNull);
-      // Off needs no app, so the notice goes.
+      // Off needs no app, so the line goes; an active mode again needs one.
       Future<void> chooseMode(String label) async {
         await tester.tap(find.byKey(const Key('per-app-routing-mode')));
         await tester.pumpAndSettle();
@@ -3739,7 +3858,19 @@ void main() {
       await chooseMode('Off');
       expect(find.text(needed), findsNothing);
       await chooseMode('Bypass selected');
-      // Unticked in the app list, and an empty list in the rules editor.
+      expect(find.text(needed), findsOneWidget);
+      // It stays through the app list, a refresh, Done and the rules editor.
+      await tester.tap(find.text('Add apps'));
+      await tester.pumpAndSettle();
+      expect(find.text(needed), findsOneWidget);
+      await tester.tap(find.byTooltip('Refresh app list'));
+      await tester.pumpAndSettle();
+      expect(find.text(needed), findsOneWidget);
+      await tester.tap(find.text('Done'));
+      await tester.pumpAndSettle();
+      expect(find.text(needed), findsOneWidget);
+      // Ticked in the app list it goes; unticked and with an empty list in
+      // the rules editor it is back.
       await tester.tap(find.text('Add apps'));
       await tester.pumpAndSettle();
       await tester.tap(find.text('Curl'));
@@ -3753,6 +3884,31 @@ void main() {
       expect(saved, isNull);
     },
   );
+
+  // Only the editor's own draft has a mode the editor set; a profile that
+  // brings an active mode without an app is not one to load.
+  test('only the editor draft is asked for an app; an empty profile is invalid', () {
+    const empty = PerAppProfile('linux', 'bypass', []);
+    expect(
+      empty.validationErrorFor(const TunnelSettings(), edited: true),
+      'Add at least one app, or set the mode to Off.',
+    );
+    final invalid = lookupAppLocalizations(
+      const Locale('en'),
+    ).perAppInvalidProfile;
+    expect(empty.validationErrorFor(const TunnelSettings()), invalid);
+    expect(empty.validationError, invalid);
+    expect(
+      () => PerAppProfile.decode(
+        '{"format":"elarni-per-app","version":1,"platform":"linux",'
+        '"mode":"bypass","processes":[]}',
+        platform: 'linux',
+      ),
+      throwsA(
+        isA<FormatException>().having((e) => e.message, 'message', invalid),
+      ),
+    );
+  });
 
   testWidgets(
     'Details of unidentified traffic says nothing of letter case or started programs',
@@ -3840,22 +3996,22 @@ void main() {
       final checked = Completer<ProcessRuleChecks>();
       final saving = Completer<void>();
       final draft = PerAppRoutingDraft(settings);
-      await tester.pumpWidget(
-        MaterialApp(
-          home: Scaffold(
-            body: SingleChildScrollView(
-              child: PerAppRoutingEditor(
-                settings: settings,
-                windows: false,
-                linux: true,
-                draft: draft,
-                checkRules: (rules, {apps = const []}) => checked.future,
-                onSave: (_) => saving.future,
-              ),
+      Widget page({bool enabled = true}) => MaterialApp(
+        home: Scaffold(
+          body: SingleChildScrollView(
+            child: PerAppRoutingEditor(
+              settings: settings,
+              windows: false,
+              linux: true,
+              enabled: enabled,
+              draft: draft,
+              checkRules: (rules, {apps = const []}) => checked.future,
+              onSave: (_) => saving.future,
             ),
           ),
         ),
       );
+      await tester.pumpWidget(page());
       await tester.pumpAndSettle();
       await tester.tap(find.text('Details'));
       await tester.pumpAndSettle();
@@ -3880,7 +4036,7 @@ void main() {
       await tester.pumpAndSettle();
       expect(find.byKey(follow), findsOneWidget);
       // A save, such as the one a quit asks for, holds the switches until
-      // it ends.
+      // it ends; Done, which changes nothing, still closes the dialog.
       final saved = draft.save!();
       await tester.pump();
       await tester.pump();
@@ -3890,13 +4046,21 @@ void main() {
           tester.widget<TextButton>(find.widgetWithText(TextButton, 'Done'));
       expect(tile(children).onChanged, isNull);
       expect(tile(follow).onChanged, isNull);
-      expect(done().onPressed, isNull);
+      expect(done().onPressed, isNotNull);
       saving.complete();
       await tester.pumpAndSettle();
       expect(await saved, isTrue);
       expect(tile(children).onChanged, isNotNull);
       expect(tile(follow).onChanged, isNotNull);
       expect(done().onPressed, isNotNull);
+      // A page busy with another change holds them as well, until it is not.
+      await tester.pumpWidget(page(enabled: false));
+      await tester.pump();
+      expect(tile(children).onChanged, isNull);
+      expect(done().onPressed, isNotNull);
+      await tester.pumpWidget(page());
+      await tester.pump();
+      expect(tile(children).onChanged, isNotNull);
     },
   );
 
