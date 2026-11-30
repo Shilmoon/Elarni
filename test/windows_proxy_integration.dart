@@ -2176,13 +2176,181 @@ for line in sys.stdin:
         await expectLater(
           backend.control.connect(),
           throwsA(
-            isA<PlatformException>().having(
-              (error) => error.code,
-              'code',
-              'per_app_target_missing',
-            ),
+            isA<PlatformException>()
+                .having((error) => error.code, 'code', 'per_app_target_missing')
+                .having((error) => error.details, 'details', ['fixture.exe']),
           ),
         );
+      } finally {
+        backend.control.setImportListener(null);
+      }
+    },
+  );
+
+  // The same refresh with the tunnel down said nothing until a Connect failed.
+  test(
+    'a scheduled refresh that drops a per-app server while disconnected says so once',
+    () async {
+      var now = DateTime.now();
+      await backend.dispose();
+      backend = createBackend(
+        clock: () => now,
+        refreshInterval: const Duration(milliseconds: 50),
+      );
+      final pinnedProfile = profile
+          .replaceFirst(userID, '00000000-0000-4000-8000-000000000002')
+          .replaceFirst('#Fixture', '#Pinned');
+      var listed = true;
+      final feed = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+      addTearDown(() => feed.close(force: true));
+      feed.listen((request) async {
+        request.response.write(listed ? '$profile\n$pinnedProfile' : profile);
+        await request.response.close();
+      });
+      final added = await backend.control.addSubscription(
+        'http://127.0.0.1:${feed.port}/feed',
+      );
+      final nodes = (await backend.control.refreshSubscription(
+        added.snapshot.subscriptions.single.id,
+        challenge: added.warning!.challenge,
+      )).snapshot.subscriptions.single.nodes;
+      final pinned = nodes.singleWhere((node) => node.name == 'Pinned').id;
+      await backend.control.selectNode(
+        nodes.singleWhere((node) => node.name == 'Fixture').id,
+      );
+      await backend.control.updateTunnelSettings(
+        (await backend.control.tunnelSettings()).copyWith(
+          xrayTunEnabled: true,
+          perAppMode: 'bypass',
+          perAppProcesses: ['fixture.exe'],
+          perAppTargets: {'fixture.exe': 'node:$pinned'},
+        ),
+      );
+      final notices = <String>[];
+      var noticed = Completer<String?>();
+      backend.control.setImportListener((notice) {
+        if (notice != null) notices.add(notice);
+        if (!noticed.isCompleted &&
+            (notice == null ||
+                {
+                  'per_app_target_gone',
+                  'scheduled_refresh_failed',
+                }.contains(notice)))
+          noticed.complete(notice);
+      });
+      try {
+        expect(await backend.control.state(), isNot('connected'));
+        // The provider drops the server; the scheduled refresh runs.
+        listed = false;
+        noticed = Completer<String?>();
+        now = now.add(const Duration(hours: 5));
+        expect(
+          await noticed.future.timeout(
+            const Duration(seconds: 20),
+            onTimeout: () => fail('No scheduled refresh: $notices'),
+          ),
+          'per_app_target_gone',
+        );
+        expect(
+          (await backend.control.subscriptions()).subscriptions.single.nodes
+              .map((node) => node.name),
+          ['Fixture'],
+        );
+        // The next refresh finds it gone already: nothing new to say.
+        noticed = Completer<String?>();
+        now = now.add(const Duration(hours: 5));
+        await noticed.future.timeout(
+          const Duration(seconds: 20),
+          onTimeout: () => fail('No second scheduled refresh: $notices'),
+        );
+        expect(notices, ['per_app_target_gone']);
+        await expectLater(
+          backend.control.connect(),
+          throwsA(
+            isA<PlatformException>()
+                .having((error) => error.code, 'code', 'per_app_target_missing')
+                .having((error) => error.details, 'details', ['fixture.exe']),
+          ),
+        );
+      } finally {
+        backend.control.setImportListener(null);
+      }
+    },
+  );
+
+  // A per-app server whose name did not resolve was closed in the tunnel: the
+  // app had no network, and nothing said why.
+  test(
+    'a per-app server that does not resolve is reported, and the tunnel starts',
+    () async {
+      await prepare();
+      final named =
+          (await backend.control.importClientProfiles(
+                content: profile
+                    .replaceFirst('127.0.0.1', 'server.invalid')
+                    .replaceFirst('#Fixture', '#Named'),
+              )).snapshot.subscriptions
+              .expand((source) => source.nodes)
+              .singleWhere((node) => node.name == 'Named')
+              .id;
+      await backend.control.updateTunnelSettings(
+        (await backend.control.tunnelSettings()).copyWith(
+          xrayTunEnabled: true,
+          perAppMode: 'bypass',
+          perAppProcesses: ['fixture.exe'],
+          perAppTargets: {'fixture.exe': 'node:$named'},
+        ),
+      );
+      final started = File.fromUri(temporary.uri.resolve('vpn-unresolved'));
+      await useStub('''
+import json, socket, subprocess, sys
+listeners = []
+for line in sys.stdin:
+    request = json.loads(line)
+    method = request['method']
+    if method == 'runVPN':
+        config = json.loads(request['payload']['configJSON'])
+        with open(${jsonEncode(started.path)}, 'w') as started:
+            json.dump([[outbound.get('tag'), outbound['protocol']] for outbound in config['outbounds']], started)
+        for inbound in config['inbounds']:
+            if inbound['protocol'] in ('socks', 'http'):
+                listener = socket.socket()
+                listener.bind(('127.0.0.1', inbound['port']))
+                listener.listen(32)
+                listeners.append(listener)
+        print(json.dumps({'success': True, 'data': {}}), flush=True)
+    elif method == 'stopVPN':
+        for listener in listeners: listener.close()
+        listeners.clear()
+        print(json.dumps({'success': True, 'data': {}}), flush=True)
+    else:
+        child = subprocess.Popen([${jsonEncode(corePath)}], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+        child.stdin.write(line)
+        child.stdin.flush()
+        print(child.stdout.readline(), end='', flush=True)
+        child.stdin.close()
+        child.wait(timeout=10)
+        break
+''');
+      final notices = <String>[];
+      backend.control.setImportListener((notice) {
+        if (notice != null) notices.add(notice);
+      });
+      try {
+        await backend.control.connect();
+        expect(await backend.control.state(), 'connected');
+        expect(notices, ['per_app_target_unresolved']);
+        // Only the app's server is closed.
+        final outbounds = (jsonDecode(await started.readAsString()) as List)
+            .cast<List>();
+        expect(outbounds.first.last, isNot('blackhole'));
+        expect(
+          outbounds.where((outbound) => outbound.first == 'elarni-app-0'),
+          [
+            ['elarni-app-0', 'blackhole'],
+          ],
+        );
+        await backend.control.disconnect();
       } finally {
         backend.control.setImportListener(null);
       }

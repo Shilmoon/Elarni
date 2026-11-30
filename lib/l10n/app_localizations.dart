@@ -236,6 +236,12 @@ abstract class AppLocalizations {
   /// **'An app in Per-app routing uses a server that no longer exists.'**
   String get issuePerAppTargetMissing;
 
+  /// No description provided for @issuePerAppTargetMissingNamed.
+  ///
+  /// In en, this message translates to:
+  /// **'{apps} in Per-app routing: the server no longer exists.'**
+  String issuePerAppTargetMissingNamed(String apps);
+
   /// No description provided for @issueAssetsMissingRemedy.
   ///
   /// In en, this message translates to:
@@ -2065,6 +2071,18 @@ abstract class AppLocalizations {
   /// In en, this message translates to:
   /// **'A server that an app is routed through is gone from its subscription. The connection keeps the old settings; choose another server for that app in Per-app routing.'**
   String get perAppTargetGoneKept;
+
+  /// No description provided for @perAppTargetGone.
+  ///
+  /// In en, this message translates to:
+  /// **'A server that an app is routed through is gone from its subscription. Choose another server for that app in Per-app routing.'**
+  String get perAppTargetGone;
+
+  /// No description provided for @perAppTargetUnresolved.
+  ///
+  /// In en, this message translates to:
+  /// **'A server that an app is routed through could not be found by its address. That app has no network until you reconnect or choose another server for it in Per-app routing.'**
+  String get perAppTargetUnresolved;
 
   /// No description provided for @selectedServerReplaced.
   ///
@@ -4903,6 +4921,12 @@ abstract class AppLocalizations {
   /// In en, this message translates to:
   /// **'Delete server?'**
   String get deleteServerQuestion;
+
+  /// No description provided for @perAppTargetsFollowRouting.
+  ///
+  /// In en, this message translates to:
+  /// **'Per-app routing sends these apps through it: {apps}. They will follow the routing rules instead.'**
+  String perAppTargetsFollowRouting(String apps);
 
   /// No description provided for @hideServerQuestion.
   ///

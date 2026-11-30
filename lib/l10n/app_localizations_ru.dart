@@ -84,6 +84,11 @@ class AppLocalizationsRu extends AppLocalizations {
       'Приложение в «Маршрутизации приложений» использует сервер, которого больше нет.';
 
   @override
+  String issuePerAppTargetMissingNamed(String apps) {
+    return '$apps в «Маршрутизации приложений»: сервера больше нет.';
+  }
+
+  @override
   String get issueAssetsMissingRemedy =>
       'Откройте «Маршрутизацию», нажмите «Обновить данные маршрутизации» и подключитесь снова.';
 
@@ -1198,6 +1203,14 @@ class AppLocalizationsRu extends AppLocalizations {
   @override
   String get perAppTargetGoneKept =>
       'Сервер, через который направлено приложение, пропал из подписки. Подключение работает с прежними настройками; выберите для этого приложения другой сервер в «Маршрутизации приложений».';
+
+  @override
+  String get perAppTargetGone =>
+      'Сервер, через который направлено приложение, пропал из подписки. Выберите для этого приложения другой сервер в «Маршрутизации приложений».';
+
+  @override
+  String get perAppTargetUnresolved =>
+      'Не удалось найти по адресу сервер, через который направлено приложение. У этого приложения нет сети, пока вы не переподключитесь или не выберете для него другой сервер в «Маршрутизации приложений».';
 
   @override
   String get selectedServerReplaced =>
@@ -2900,6 +2913,11 @@ class AppLocalizationsRu extends AppLocalizations {
 
   @override
   String get deleteServerQuestion => 'Удалить сервер?';
+
+  @override
+  String perAppTargetsFollowRouting(String apps) {
+    return '«Маршрутизация приложений» направляет через него эти приложения: $apps. Вместо этого они пойдут по правилам маршрутизации.';
+  }
 
   @override
   String get hideServerQuestion => 'Скрыть сервер?';

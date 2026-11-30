@@ -24,6 +24,37 @@ String rulePath(String rule) {
   return inner.startsWith('exact:') ? inner.substring(6) : inner;
 }
 
+/// The name Per-app routing shows for a rule that no app on this computer
+/// answers: its file or package without the path.
+String perAppRuleName(String process) {
+  if (process == unknownOwnerRule) return l10n.perAppUnknownOwner;
+  if (process != rulePath(process)) return perAppRuleName(rulePath(process));
+  for (final kind in ['flatpak:', 'service:']) {
+    if (process.startsWith(kind)) return process.substring(kind.length);
+  }
+  if (process.startsWith('appimage:')) {
+    // An image, or a folder of images, is named after its file.
+    final parts = process
+        .substring(9)
+        .split('/')
+        .where((part) => part.isNotEmpty)
+        .toList();
+    final file = parts.lastOrNull ?? process;
+    return file.toLowerCase().endsWith('.appimage') && file.length > 9
+        ? file.substring(0, file.length - 9)
+        : file;
+  }
+  final parts = process
+      .replaceAll('\\', '/')
+      .split('/')
+      .where((part) => part.isNotEmpty)
+      .toList();
+  // A folder of versions, such as Claude Code's .../claude/versions/, is named after its owner.
+  if (parts.length > 1 && parts.last == 'versions') parts.removeLast();
+  final name = parts.lastOrNull ?? process;
+  return name.endsWith('.app') ? name.substring(0, name.length - 4) : name;
+}
+
 /// A routing-only exchange format. Runtime settings and credentials never enter it.
 final class PerAppProfile {
   const PerAppProfile(
@@ -556,7 +587,7 @@ class _PerAppRoutingEditorState extends State<PerAppRoutingEditor> {
         hosted = app;
       }
     }
-    if (hosted == null) return _RoutingApp(_name(process), process);
+    if (hosted == null) return _RoutingApp(perAppRuleName(process), process);
     if (hosted.process == process) return hosted;
     final suggested = _written(hosted.process) == _written(inner)
         ? hosted.suggested
@@ -567,35 +598,6 @@ class _PerAppRoutingEditorState extends State<PerAppRoutingEditor> {
       hosted.icon,
       suggested == null || inner == process ? suggested : 'children:$suggested',
     );
-  }
-
-  String _name(String process) {
-    if (process == unknownOwnerRule) return l10n.perAppUnknownOwner;
-    if (process != rulePath(process)) return _name(rulePath(process));
-    for (final kind in ['flatpak:', 'service:']) {
-      if (process.startsWith(kind)) return process.substring(kind.length);
-    }
-    if (process.startsWith('appimage:')) {
-      // An image, or a folder of images, is named after its file.
-      final parts = process
-          .substring(9)
-          .split('/')
-          .where((part) => part.isNotEmpty)
-          .toList();
-      final file = parts.lastOrNull ?? process;
-      return file.toLowerCase().endsWith('.appimage') && file.length > 9
-          ? file.substring(0, file.length - 9)
-          : file;
-    }
-    final parts = process
-        .replaceAll('\\', '/')
-        .split('/')
-        .where((part) => part.isNotEmpty)
-        .toList();
-    // A folder of versions, such as Claude Code's .../claude/versions/, is named after its owner.
-    if (parts.length > 1 && parts.last == 'versions') parts.removeLast();
-    final name = parts.lastOrNull ?? process;
-    return name.endsWith('.app') ? name.substring(0, name.length - 4) : name;
   }
 
   /// What kind of app a rule names, when its path does not.
@@ -648,7 +650,7 @@ class _PerAppRoutingEditorState extends State<PerAppRoutingEditor> {
         _RoutingApp(
           item['name'] is String && (item['name'] as String).isNotEmpty
               ? item['name'] as String
-              : _name(process),
+              : perAppRuleName(process),
           process,
           bytes is Uint8List && bytes.isNotEmpty && bytes.length <= 65536
               ? bytes
@@ -1046,7 +1048,7 @@ class _PerAppRoutingEditorState extends State<PerAppRoutingEditor> {
         'found' when connection.app.isNotEmpty => _app(connection.app).name,
         // A program in a folder of versions, such as Claude Code's
         // .../claude/versions/2.1.300, is named after the folder's owner.
-        'found' when connection.path.isNotEmpty => _name(
+        'found' when connection.path.isNotEmpty => perAppRuleName(
           RegExp(r'[\\/]versions[\\/][^\\/]+$').hasMatch(connection.path)
               ? connection.path.substring(
                   0,
@@ -1095,11 +1097,14 @@ class _PerAppRoutingEditorState extends State<PerAppRoutingEditor> {
           selections = listed.rules;
           targets = listed.targets;
           if (!apps.any((app) => identity(app.process) == identity(rule))) {
-            apps = [...apps, _RoutingApp(_name(rule), rule)]..sort(_byName);
+            apps = [...apps, _RoutingApp(perAppRuleName(rule), rule)]
+              ..sort(_byName);
           }
         });
         if (mounted) {
-          setState(() => notice = l10n.perAppConnectionAdded(_name(rule)));
+          setState(
+            () => notice = l10n.perAppConnectionAdded(perAppRuleName(rule)),
+          );
         }
       });
 
@@ -1146,7 +1151,7 @@ class _PerAppRoutingEditorState extends State<PerAppRoutingEditor> {
           .where((app) => _coversPath(innerRule(app.process), via))
           .firstOrNull
           ?.name ??
-      _name(via);
+      perAppRuleName(via);
 
   String _connectionRoute(RecentConnection connection) =>
       switch (connection.kind) {

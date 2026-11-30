@@ -1460,8 +1460,10 @@ extension _HomeController on _ElarniHomeState {
 
   Future<bool> _saveSubscription(
     Future<SubscriptionSnapshot> Function() save,
-    String failure,
-  ) async {
+    String failure, {
+    // A refused delete or hide says why, when the backend names a known reason.
+    bool sayWhy = false,
+  }) async {
     _set(() {
       _busy = true;
       _message = null;
@@ -1470,12 +1472,21 @@ extension _HomeController on _ElarniHomeState {
       final value = await save();
       if (mounted) _set(() => _applySnapshot(value));
       return true;
-    } on Object {
-      if (mounted) _set(() => _message = failure);
+    } on Object catch (error) {
+      if (mounted)
+        _set(() => _message = sayWhy ? _failedWhy(error, failure) : failure);
       return false;
     } finally {
       if (mounted) _set(() => _busy = false);
     }
+  }
+
+  /// [failure], followed by what the error's code says, if it is a known one.
+  String _failedWhy(Object error, String failure) {
+    final issue = ConnectionIssue.from(error);
+    return issue.code == 'operation_failed'
+        ? failure
+        : '$failure ${issue.description}';
   }
 
   Future<void> _selectNode(String id) async {
@@ -1519,6 +1530,7 @@ extension _HomeController on _ElarniHomeState {
       _state = needsStop ? TunnelState.reconnecting : TunnelState.connecting;
       _busy = true;
       _message = null;
+      _connectNotice = null;
     });
     final revision = _stateRevision;
     try {
@@ -1540,7 +1552,8 @@ extension _HomeController on _ElarniHomeState {
           _state = _parseState(state);
           _stateAvailable = true;
           _lastKnownState = _state;
-          _message = null;
+          // A notice the backend sent while connecting stays.
+          _message = _connectNotice;
         });
         await _pollTransition(revision);
         if (mounted && revision == _stateRevision) {
@@ -1553,7 +1566,7 @@ extension _HomeController on _ElarniHomeState {
                   TunnelState.invalid,
                 }.contains(_state);
             _message = switch (_state) {
-              TunnelState.connected => null,
+              TunnelState.connected => _connectNotice,
               TunnelState.failed ||
               TunnelState.invalid ||
               TunnelState.disconnected => ConnectionIssue.forCode(

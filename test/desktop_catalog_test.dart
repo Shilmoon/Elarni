@@ -414,6 +414,267 @@ void main() {
     },
   );
 
+  // Connect names the apps whose server is gone, so the user knows which rule
+  // to fix; the rules travel in the error's details, the text stays English.
+  test('a per-app server that is gone names its rules in the error', () {
+    final catalog = DesktopCatalog(
+      {
+        ...DesktopCatalog.empty(),
+        'subscriptions': [
+          {
+            'id': 'provider',
+            'name': 'Provider',
+            'nodes': [
+              {
+                'id': 'nl-4',
+                'name': 'NL-4',
+                'format': 'xrayProfile',
+                'config': {'protocol': 'vless'},
+              },
+            ],
+          },
+        ],
+      },
+      (method, payload) async => throw StateError(method),
+      (operation, payload) => throw StateError(operation),
+    );
+    const settings = TunnelSettings(
+      xrayTunEnabled: true,
+      perAppMode: 'bypass',
+      perAppProcesses: [
+        'telegram.exe',
+        'children:C:/Games/game.exe',
+        'browser.exe',
+        'steam.exe',
+      ],
+      perAppTargets: {
+        'telegram.exe': 'node:gone',
+        'children:C:/Games/game.exe': 'node:also-gone',
+        'browser.exe': 'node:nl-4',
+        'steam.exe': 'direct',
+      },
+    );
+    expect(
+      () => catalog.perAppTargets(settings),
+      throwsA(
+        isA<PlatformException>()
+            .having((error) => error.code, 'code', 'per_app_target_missing')
+            .having((error) => error.details, 'details', [
+              'telegram.exe',
+              'children:C:/Games/game.exe',
+            ])
+            .having(
+              (error) => error.message,
+              'message',
+              desktopError('per_app_target_missing').message,
+            ),
+      ),
+    );
+    // A subscription refresh compares these before and after.
+    expect(catalog.missingPerAppTargets(settings), [
+      'telegram.exe',
+      'children:C:/Games/game.exe',
+    ]);
+    // Off sends no target, so none is missing.
+    expect(
+      catalog.missingPerAppTargets(settings.copyWith(perAppMode: 'off')),
+      isEmpty,
+    );
+    expect(
+      catalog.missingPerAppTargets(
+        settings.copyWith(
+          perAppTargets: {'browser.exe': 'node:nl-4', 'steam.exe': 'direct'},
+        ),
+      ),
+      isEmpty,
+    );
+  });
+
+  // A refresh while the tunnel is down says once that it took a per-app
+  // server: only for a rule whose server was there before it.
+  test('the per-app rules a change left without their server', () {
+    DesktopCatalog catalog(List<String> nodes, TunnelSettings settings) =>
+        DesktopCatalog(
+          {
+            ...DesktopCatalog.empty(),
+            'settings': settings.toMap(),
+            'subscriptions': [
+              {
+                'id': 'provider',
+                'name': 'Provider',
+                'nodes': [
+                  for (final id in nodes)
+                    {
+                      'id': id,
+                      'name': id,
+                      'format': 'xrayProfile',
+                      'config': {'protocol': 'vless'},
+                    },
+                ],
+              },
+            ],
+          },
+          (method, payload) async => throw StateError(method),
+          (operation, payload) => throw StateError(operation),
+        );
+    const settings = TunnelSettings(
+      xrayTunEnabled: true,
+      perAppMode: 'bypass',
+      perAppProcesses: ['telegram.exe', 'game.exe', 'steam.exe'],
+      perAppTargets: {
+        'telegram.exe': 'node:nl-4',
+        'game.exe': 'node:gone',
+        'steam.exe': 'node:de-1',
+      },
+    );
+    final before = catalog(['nl-4', 'de-1'], settings);
+    expect(before.missingPerAppTargets(before.settings), ['game.exe']);
+    // The same servers: game.exe was missing before too.
+    expect(
+      catalog(['nl-4', 'de-1'], settings).perAppTargetsGoneSince(before),
+      isEmpty,
+    );
+    final refreshed = catalog(['de-1'], settings);
+    expect(refreshed.missingPerAppTargets(refreshed.settings), [
+      'telegram.exe',
+      'game.exe',
+    ]);
+    // game.exe's server was already gone.
+    expect(refreshed.perAppTargetsGoneSince(before), ['telegram.exe']);
+    expect(refreshed.perAppTargetsGoneSince(refreshed), isEmpty);
+    final off = settings.copyWith(perAppMode: 'off');
+    expect(
+      catalog(['de-1'], off).perAppTargetsGoneSince(catalog(['nl-4'], off)),
+      isEmpty,
+    );
+  });
+
+  // A per-app server whose name does not resolve is closed in the tunnel;
+  // the window says that app has no network.
+  test('an endpoint of a server only per-app routing uses', () {
+    CatalogMap outbound(String tag, String protocol) => {
+      'tag': tag,
+      'protocol': protocol,
+      'settings': {
+        'vnext': [
+          {'address': '$tag.example', 'port': 443},
+        ],
+      },
+    };
+    // elarni1- is chosen beside a profile's own elarni- tags, such as one
+    // that looks like the compiler's.
+    String own(String prefix) =>
+        prefix == 'elarni-' ? 'provider-app' : 'elarni-app-0';
+    CatalogMap config(String prefix) => {
+      'outbounds': [
+        outbound('proxy', 'vless'),
+        outbound(own(prefix), 'vless'),
+        {'tag': '${prefix}direct', 'protocol': 'freedom'},
+        outbound('${prefix}app-0', 'vless'),
+        outbound('${prefix}app-1', 'socks'),
+        {
+          'tag': 'elarni-apps-0',
+          'protocol': 'loopback',
+          'settings': {'inboundTag': 'elarni-apps-0'},
+        },
+      ],
+      'routing': {
+        'rules': [
+          {'ruleTag': 'elarni-per-app-dns', 'outboundTag': 'elarni-apps-0'},
+          {
+            'ruleTag': 'elarni-per-app-listed-0',
+            'outboundTag': '${prefix}app-0',
+          },
+          {
+            'ruleTag': 'elarni-per-app-listed-1',
+            'outboundTag': '${prefix}direct',
+          },
+          {'ruleTag': 'elarni-per-app-other', 'outboundTag': 'elarni-apps-0'},
+          {'ruleTag': 'provider-rule', 'outboundTag': own(prefix)},
+          {'outboundTag': 'proxy'},
+        ],
+      },
+    };
+    String path(int index) => '/outbounds/$index/settings/vnext/0/address';
+    for (final prefix in ['elarni-', 'elarni1-']) {
+      final compiled = config(prefix);
+      expect(perAppOnlyEndpoint(compiled, [path(3)]), isTrue, reason: prefix);
+      expect(
+        perAppOnlyEndpoint(compiled, [path(0), path(3)]),
+        isTrue,
+        reason: prefix,
+      );
+      // The selected server, the profile's own outbounds, and those no
+      // listed app's rule sends to.
+      expect(
+        perAppOnlyEndpoint(compiled, [
+          path(0),
+          path(1),
+          path(2),
+          path(4),
+          path(5),
+        ]),
+        isFalse,
+        reason: prefix,
+      );
+      expect(perAppOnlyEndpoint(compiled, []), isFalse, reason: prefix);
+      expect(
+        perAppOnlyEndpoint(compiled, ['/outbounds/99/address', 'host']),
+        isFalse,
+        reason: prefix,
+      );
+    }
+    // Without per-app routing there is no such rule.
+    expect(
+      perAppOnlyEndpoint(
+        {
+          'outbounds': config('elarni-')['outbounds'],
+          'routing': {'rules': []},
+        },
+        [path(3)],
+      ),
+      isFalse,
+    );
+    // The compiler may name them by 16 hex digits of the target instead,
+    // with "-N" after a name that would repeat.
+    final hashed = {
+      'outbounds': [
+        outbound('proxy', 'vless'),
+        outbound('elarni-app-9f86d081884c7d65', 'vless'),
+        outbound('elarni2-app-9f86d081884c7d65-1', 'vless'),
+        outbound('elarni-app-gateway', 'vless'),
+        outbound('elarni-app-4e07408562bedb8b', 'vless'),
+      ],
+      'routing': {
+        'rules': [
+          {
+            'ruleTag': 'elarni-per-app-listed-0',
+            'outboundTag': 'elarni-app-9f86d081884c7d65',
+          },
+          {
+            'ruleTag': 'elarni-per-app-listed-1',
+            'outboundTag': 'elarni2-app-9f86d081884c7d65-1',
+          },
+          {
+            'ruleTag': 'elarni-per-app-listed-2',
+            'outboundTag': 'elarni-app-gateway',
+          },
+          {
+            'ruleTag': 'provider-rule',
+            'outboundTag': 'elarni-app-4e07408562bedb8b',
+          },
+          {'outboundTag': 'proxy'},
+        ],
+      },
+    };
+    expect(perAppOnlyEndpoint(hashed, [path(1)]), isTrue);
+    expect(perAppOnlyEndpoint(hashed, [path(2)]), isTrue);
+    // No hex after "app-", or only the profile's own rule sends to it.
+    expect(perAppOnlyEndpoint(hashed, [path(3)]), isFalse);
+    expect(perAppOnlyEndpoint(hashed, [path(4)]), isFalse);
+    expect(perAppOnlyEndpoint(hashed, [path(0)]), isFalse);
+  });
+
   // Bulk tests cap probes per SNI, the name TSPU counts handshakes by.
   test('each server names the SNI its probes handshake with', () {
     CatalogMap node(String id, CatalogMap outbound) => {

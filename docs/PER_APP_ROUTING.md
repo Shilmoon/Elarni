@@ -169,9 +169,16 @@ else (the server, the routing profile, routes, DNS, listeners) restarts the tunn
 
 On Windows, Linux and Android, when a subscription refresh removes the server an app is
 routed through, the refresh still applies, and a running connection keeps its old settings
-until it ends; on Windows and Linux a notice says to choose another server for that app. A
-change that would restart the tunnel without that server fails before the connection stops,
-and so does the next Connect, which names the app's rule.
+until it ends; on Windows and Linux a notice says to choose another server for that app, also
+when you are not connected. A change that would restart the tunnel without that server fails
+before the connection stops, and so does the next Connect; on Windows and Linux its message
+names the app.
+
+On Windows, Linux and macOS, when you delete or hide a server an app is routed through, or
+delete its subscription, the confirmation names those apps, and they follow your routing rules
+from then on. On Windows and Linux, when the address of such a server cannot be found as the
+tunnel starts, the tunnel starts without it: that app has no network until you reconnect or
+choose another server, and a notice says so.
 
 ## Apps that were running before you connected
 

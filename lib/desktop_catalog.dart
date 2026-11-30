@@ -94,7 +94,42 @@ PlatformException desktopError(
       'Select a server first. This routing link turns its profile on for the selected server’s subscription.',
     _ => 'The operation failed. Endpoint details were redacted.',
   },
+  // The per-app rules whose server is gone, which the window names.
+  details: code == 'per_app_target_missing' ? missing : null,
 );
+
+/// Whether one of the endpoints at [paths] ("/outbounds/<index>/...", as
+/// profileEndpoints names them) of a compiled [config] belongs to a server or
+/// proxy that only per-app routing uses. The compiler adds those outbounds as
+/// "elarni-app-N", or as "elarni-app-<16 hex digits>" with "-N" after a name
+/// that would repeat; "elarniN-" replaces "elarni-" beside a profile's own
+/// "elarni-" tags. Only its rules for listed apps, "elarni-per-app-listed-N",
+/// send to them.
+bool perAppOnlyEndpoint(CatalogMap config, Iterable<String> paths) {
+  final routing = config['routing'], outbounds = config['outbounds'];
+  final rules = routing is Map ? routing['rules'] : null;
+  if (rules is! List || outbounds is! List) return false;
+  final appTag = RegExp(r'^elarni\d*-app-[0-9a-f]+(-\d+)?$');
+  final tags = {
+    for (final rule in rules)
+      if (rule
+          case {
+            'ruleTag': final String ruleTag,
+            'outboundTag': final String tag,
+          }
+          when ruleTag.startsWith('elarni-per-app-listed-') &&
+              appTag.hasMatch(tag))
+        tag,
+  };
+  return paths.any((path) {
+    final index = int.tryParse(path.split('/').elementAtOrNull(2) ?? '');
+    return index != null &&
+        index >= 0 &&
+        index < outbounds.length &&
+        outbounds[index] is Map &&
+        tags.contains((outbounds[index] as Map)['tag']);
+  });
+}
 
 // The encrypted catalog is a value: edit a copy, validate it, then publish it.
 // Runtime and storage ownership remain in DesktopProxy.
@@ -416,26 +451,50 @@ final class DesktopCatalog {
   }
 
   /// The core's per-app targets for these settings, with each server's profile.
-  List<CatalogMap> perAppTargets(TunnelSettings settings) => [
+  /// A server that is gone fails them; the error's details name its rules.
+  List<CatalogMap> perAppTargets(TunnelSettings settings) {
+    final missing = missingPerAppTargets(settings);
+    if (missing.isNotEmpty)
+      throw desktopError('per_app_target_missing', missing: missing);
+    return [
+      if (settings.perAppMode != 'off')
+        for (final MapEntry(key: process, :value)
+            in settings.perAppTargets.entries)
+          if (value.startsWith('node:'))
+            {
+              'process': process,
+              'target': 'server',
+              'server': _perAppServer(value)!,
+            }
+          else if (value.startsWith('proxy:'))
+            {'process': process, 'target': 'proxy', 'proxy': value.substring(6)}
+          else
+            {'process': process, 'target': value},
+    ];
+  }
+
+  /// The per-app rules whose server is gone, in the settings' order. Off
+  /// sends no target, so none is missing then.
+  List<String> missingPerAppTargets(TunnelSettings settings) => [
     if (settings.perAppMode != 'off')
       for (final MapEntry(key: process, :value)
           in settings.perAppTargets.entries)
-        if (value.startsWith('node:'))
-          {
-            'process': process,
-            'target': 'server',
-            'server':
-                sources
-                    .expand((source) => catalogList(source['nodes']))
-                    .where((node) => node['id'] == value.substring(5))
-                    .firstOrNull?['config'] ??
-                (throw desktopError('per_app_target_missing')),
-          }
-        else if (value.startsWith('proxy:'))
-          {'process': process, 'target': 'proxy', 'proxy': value.substring(6)}
-        else
-          {'process': process, 'target': value},
+        if (value.startsWith('node:') && _perAppServer(value) == null) process,
   ];
+
+  /// The per-app rules whose server [before] had and this catalog lacks.
+  List<String> perAppTargetsGoneSince(DesktopCatalog before) {
+    final missing = before.missingPerAppTargets(before.settings);
+    return [
+      for (final rule in missingPerAppTargets(settings))
+        if (!missing.contains(rule)) rule,
+    ];
+  }
+
+  Object? _perAppServer(String target) => sources
+      .expand((source) => catalogList(source['nodes']))
+      .where((node) => node['id'] == target.substring(5))
+      .firstOrNull?['config'];
 
   List<CatalogMap> get sources => catalogList(data['subscriptions']);
   List<CatalogMap> get routes => catalogList(data['profiles']);

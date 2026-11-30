@@ -1,6 +1,7 @@
 import 'package:elarni/connection_support.dart';
 import 'package:elarni/desktop_catalog.dart';
 import 'package:elarni/strings.dart' show appLocale;
+import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
 import 'package:flutter_test/flutter_test.dart';
 
@@ -20,6 +21,12 @@ void main() {
     // A refresh took a per-app server; the running tunnel kept its settings.
     'per_app_target_missing':
         'A server that an app is routed through is gone from its subscription. The connection keeps the old settings; choose another server for that app in Per-app routing.',
+    // A refresh took a per-app server while the tunnel was down.
+    'per_app_target_gone':
+        'A server that an app is routed through is gone from its subscription. Choose another server for that app in Per-app routing.',
+    // The tunnel started without a per-app server whose name did not resolve.
+    'per_app_target_unresolved':
+        'A server that an app is routed through could not be found by its address. That app has no network until you reconnect or choose another server for it in Per-app routing.',
     'managed_list_missing':
         'A domain list of the routing profile is not downloaded yet, so its rules do not apply. Elarni downloads it now that the connection is up.',
     'connection_stopped':
@@ -76,6 +83,43 @@ void main() {
       appLocale = const Locale('ru');
       expect(listenerNotice(value), value);
     }
+  });
+
+  // Windows and Linux name the rules whose server is gone; macOS names none.
+  test('a per-app server that is gone names its apps when the rules are known', () {
+    const remedy = 'Choose another target for it in Per-app routing.';
+    final named = ConnectionIssue.from(
+      PlatformException(
+        code: 'per_app_target_missing',
+        details: ['C:/Apps/Telegram/telegram.exe', 'children:steam.exe'],
+      ),
+    );
+    expect(named.code, 'per_app_target_missing');
+    expect(
+      named.description,
+      'telegram.exe, steam.exe in Per-app routing: the server no longer exists. '
+      '$remedy',
+    );
+    for (final details in [null, <String>[], 'telegram.exe']) {
+      final unnamed = ConnectionIssue.from(
+        PlatformException(code: 'per_app_target_missing', details: details),
+      );
+      expect(unnamed.code, 'per_app_target_missing');
+      expect(
+        unnamed.description,
+        'An app in Per-app routing uses a server that no longer exists. $remedy',
+        reason: '$details',
+      );
+    }
+    appLocale = const Locale('ru');
+    final russian = ConnectionIssue.from(
+      PlatformException(
+        code: 'per_app_target_missing',
+        details: ['C:/Apps/Telegram/telegram.exe'],
+      ),
+    ).description;
+    expect(russian, startsWith('telegram.exe '));
+    expect(russian, isNot(contains('Per-app routing')));
   });
 
   test('a failure code has its own text, or none for the caller to fill', () {

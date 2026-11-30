@@ -411,6 +411,9 @@ class _ElarniHomeState extends State<ElarniHome> {
   Map<String, Object?> _automation = {};
   final List<ConnectionIssue> _recentIssues = [];
   String? _message;
+  // The last backend notice since the latest Connect began, which that
+  // Connect shows again once it is up instead of clearing it.
+  String? _connectNotice;
 
   /// A button for the message it was made with; a later message hides it.
   ({String message, String label, VoidCallback onPressed})? _messageAction;
@@ -503,7 +506,7 @@ class _ElarniHomeState extends State<ElarniHome> {
       if (!mounted) return;
       if (error != null)
         setState(() {
-          _message = listenerNotice(error);
+          _message = _connectNotice = listenerNotice(error);
         });
       _load();
     });
@@ -2033,7 +2036,11 @@ class _ElarniHomeState extends State<ElarniHome> {
                             IconButton(
                               tooltip: l10n.dismissMessage,
                               icon: const Icon(CupertinoIcons.xmark, size: 18),
-                              onPressed: () => setState(() => _message = null),
+                              // A dismissed notice is not shown again by the
+                              // Connect it arrived in.
+                              onPressed: () => setState(
+                                () => _message = _connectNotice = null,
+                              ),
                             ),
                           ],
                         ),

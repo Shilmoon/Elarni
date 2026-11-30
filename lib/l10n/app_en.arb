@@ -23,6 +23,14 @@
   "issueCancelled": "The operation was cancelled.",
   "issuePerAppTargetMissingRemedy": "Choose another target for it in Per-app routing.",
   "issuePerAppTargetMissing": "An app in Per-app routing uses a server that no longer exists.",
+  "issuePerAppTargetMissingNamed": "{apps} in Per-app routing: the server no longer exists.",
+  "@issuePerAppTargetMissingNamed": {
+    "placeholders": {
+      "apps": {
+        "type": "String"
+      }
+    }
+  },
   "issueAssetsMissingRemedy": "Open Routing and use Refresh routing data, then connect again.",
   "issueAssetsMissing": "The routing profile’s geofiles are missing.",
   "issueMissingGeodataRemedy": "Open Routing and use Refresh routing data, then connect again. If that does not help, fix the profile or its geofile links.",
@@ -537,6 +545,8 @@
   "scheduledRefreshFailed": "A scheduled subscription or routing refresh failed.",
   "scheduledRefreshNeedsReview": "A subscription was not updated because the network answered unexpectedly. Elarni tries again in two hours; open Subscriptions to review it now.",
   "perAppTargetGoneKept": "A server that an app is routed through is gone from its subscription. The connection keeps the old settings; choose another server for that app in Per-app routing.",
+  "perAppTargetGone": "A server that an app is routed through is gone from its subscription. Choose another server for that app in Per-app routing.",
+  "perAppTargetUnresolved": "A server that an app is routed through could not be found by its address. That app has no network until you reconnect or choose another server for it in Per-app routing.",
   "selectedServerReplaced": "The server you had selected is gone from its subscription. Elarni selected another server.",
   "managedListMissing": "A domain list of the routing profile is not downloaded yet, so its rules do not apply. Elarni downloads it now that the connection is up.",
   "groupSelectionFailed": "Group selection failed. The saved selection was restored.",
@@ -1569,6 +1579,14 @@
     }
   },
   "deleteServerQuestion": "Delete server?",
+  "perAppTargetsFollowRouting": "Per-app routing sends these apps through it: {apps}. They will follow the routing rules instead.",
+  "@perAppTargetsFollowRouting": {
+    "placeholders": {
+      "apps": {
+        "type": "String"
+      }
+    }
+  },
   "hideServerQuestion": "Hide server?",
   "configNotSaved": "Config not saved. It must be valid Xray JSON for one server.",
   "copyConfigFailed": "Could not copy the config.",

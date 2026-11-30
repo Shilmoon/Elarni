@@ -1956,6 +1956,119 @@ void main() {
     await tester.pumpWidget(const SizedBox());
   });
 
+  // A notice sent while Connect ran, such as a per-app server whose address
+  // was not found, was cleared as soon as the connection was up.
+  for (final (code, notice) in [
+    (
+      'per_app_target_unresolved',
+      'A server that an app is routed through could not be found by its '
+          'address. That app has no network until you reconnect or choose '
+          'another server for it in Per-app routing.',
+    ),
+    (
+      'managed_list_missing',
+      'A domain list of the routing profile is not downloaded yet, so its '
+          'rules do not apply. Elarni downloads it now that the connection '
+          'is up.',
+    ),
+  ]) {
+    testWidgets('a $code notice sent while connecting stays once connected', (
+      tester,
+    ) async {
+      final control = FakeTunnelControl();
+      control.onConnect = () async {
+        control.importListener?.call(code);
+        return control.phase = 'connected';
+      };
+      await pumpApp(tester, control, windows: true);
+      await tester.tap(find.text('Connect'));
+      await tester.pumpAndSettle();
+      expect(find.text('Disconnect'), findsWidgets);
+      expect(find.text(notice), findsOneWidget);
+      expect(tester.takeException(), isNull);
+      await tester.pumpWidget(const SizedBox());
+    });
+  }
+
+  testWidgets('a Connect without a notice ends with no message', (
+    tester,
+  ) async {
+    final control = FakeTunnelControl();
+    await pumpApp(tester, control, windows: true);
+    // A notice from before the Connect is not shown again after it.
+    control.importListener?.call('managed_list_missing');
+    await tester.pumpAndSettle();
+    expect(find.byTooltip('Dismiss message'), findsOneWidget);
+    await tester.tap(find.text('Connect'));
+    await tester.pumpAndSettle();
+    expect(find.text('Disconnect'), findsWidgets);
+    expect(find.byTooltip('Dismiss message'), findsNothing);
+    await tester.pumpWidget(const SizedBox());
+  });
+
+  testWidgets('a notice dismissed while connecting stays away', (tester) async {
+    final control = FakeTunnelControl();
+    final connected = Completer<void>();
+    control.onConnect = () async {
+      control.importListener?.call('managed_list_missing');
+      await connected.future;
+      return control.phase = 'connected';
+    };
+    await pumpApp(tester, control, windows: true);
+    await tester.tap(find.text('Connect'));
+    await tester.pump();
+    await tester.pump();
+    await tester.tap(find.byTooltip('Dismiss message'));
+    await tester.pump();
+    expect(find.byTooltip('Dismiss message'), findsNothing);
+    connected.complete();
+    await tester.pumpAndSettle();
+    expect(find.text('Disconnect'), findsWidgets);
+    expect(find.byTooltip('Dismiss message'), findsNothing);
+    expect(tester.takeException(), isNull);
+    await tester.pumpWidget(const SizedBox());
+  });
+
+  // A Connect that throws, and one that ends in the failed state.
+  for (final (name, fail) in [
+    (
+      'throws',
+      (FakeTunnelControl control) async =>
+          throw PlatformException(code: 'connection_failed'),
+    ),
+    (
+      'ends failed',
+      (FakeTunnelControl control) async => control.phase = 'failed',
+    ),
+  ]) {
+    testWidgets(
+      'a Connect that $name shows its failure, not a notice sent meanwhile',
+      (tester) async {
+        final control = FakeTunnelControl();
+        control.onConnect = () async {
+          control.importListener?.call('per_app_target_unresolved');
+          return fail(control);
+        };
+        await pumpApp(tester, control, windows: true);
+        await tester.tap(find.text('Connect'));
+        await tester.pumpAndSettle();
+        expect(
+          find.text(
+            'The selected server could not establish working access. '
+            'Retry this server and check its configuration or subscription.',
+          ),
+          findsOneWidget,
+        );
+        expect(
+          find.textContaining('could not be found by its address'),
+          findsNothing,
+        );
+        expect(tester.takeException(), isNull);
+        await tester.pumpWidget(const SizedBox());
+      },
+    );
+  }
+
   testWidgets(
     'profile group selector sends the node group and selected member',
     (tester) async {

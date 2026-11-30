@@ -84,6 +84,11 @@ class AppLocalizationsEn extends AppLocalizations {
       'An app in Per-app routing uses a server that no longer exists.';
 
   @override
+  String issuePerAppTargetMissingNamed(String apps) {
+    return '$apps in Per-app routing: the server no longer exists.';
+  }
+
+  @override
   String get issueAssetsMissingRemedy =>
       'Open Routing and use Refresh routing data, then connect again.';
 
@@ -1187,6 +1192,14 @@ class AppLocalizationsEn extends AppLocalizations {
   @override
   String get perAppTargetGoneKept =>
       'A server that an app is routed through is gone from its subscription. The connection keeps the old settings; choose another server for that app in Per-app routing.';
+
+  @override
+  String get perAppTargetGone =>
+      'A server that an app is routed through is gone from its subscription. Choose another server for that app in Per-app routing.';
+
+  @override
+  String get perAppTargetUnresolved =>
+      'A server that an app is routed through could not be found by its address. That app has no network until you reconnect or choose another server for it in Per-app routing.';
 
   @override
   String get selectedServerReplaced =>
@@ -2862,6 +2875,11 @@ class AppLocalizationsEn extends AppLocalizations {
 
   @override
   String get deleteServerQuestion => 'Delete server?';
+
+  @override
+  String perAppTargetsFollowRouting(String apps) {
+    return 'Per-app routing sends these apps through it: $apps. They will follow the routing rules instead.';
+  }
 
   @override
   String get hideServerQuestion => 'Hide server?';

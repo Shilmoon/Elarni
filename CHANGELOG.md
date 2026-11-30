@@ -48,6 +48,17 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
   the app went direct; "Edit executable rules", "Choose app file" and a suggested rule dropped
   such a target too. A copied routing profile also loads back now: up to 2 MB is read, where 256
   long rules with their targets passed 512 KB and were refused.
+- On Windows, Linux and macOS, deleting or hiding a server that per-app routing sends an app
+  through, or deleting its subscription, no longer breaks Connect. Every later Connect failed
+  with "uses a server that no longer exists" and did not say which app; the confirmation now
+  names those apps, and they follow your routing rules from then on. A delete that is refused
+  says why, where it only said "Delete failed." or "Hide failed.".
+- On Windows and Linux, the message for a per-app server that no longer exists names the app,
+  and a subscription refresh that removes such a server says so also when you are not
+  connected. A per-app server whose address cannot be found when the tunnel starts is now
+  reported: the tunnel starts, but that app has no network.
+- A notice that arrives while connecting, such as one for a domain list that is not downloaded
+  yet, is no longer cleared when the connection is up.
 - For contributors: the path-change burst tests of Hysteria, gRPC and TUIC
   (`TestBurstOfPathChangesRetiresOnceMore`) no longer fail on a runner whose timers run late.
   They sent ten signals over 90% of one check whatever the time taken, and a signal sent after
