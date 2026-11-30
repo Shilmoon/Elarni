@@ -42,6 +42,11 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
 
 ### Fixed
 
+- Windows and Linux name the local proxy port that cannot be used, and why: Windows refuses ports
+  in the ranges Hyper-V, WSL or Docker reserve, which can include the default ports, and ports
+  another program holds. Connect, saved connections that start with Elarni, Troubleshoot
+  connection and the log now say which port and where to change it, instead of only that a port
+  is unavailable.
 - Desktop per-app routing keeps an app's target when two spellings of its rule become one. On
   Windows, where rules ignore letter case, a pasted routing profile that listed `Browser.exe` and
   `browser.exe` kept the first and dropped a Block written for the second, so in "Bypass selected"

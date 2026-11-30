@@ -290,6 +290,11 @@ class AppLocalizationsEn extends AppLocalizations {
   }
 
   @override
+  String issueListenerPortReserved(int port) {
+    return 'Windows refused local port $port: it is in a reserved port range (Hyper-V, WSL and Docker reserve them) or another program holds it for itself. Choose another port in Settings › Connection, under Local proxy.';
+  }
+
+  @override
   String get issueListenerUnavailable =>
       'A local proxy port is occupied or unavailable.';
 

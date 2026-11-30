@@ -76,6 +76,7 @@
   "issueCheckTargetFailed": "Проверка соединения не смогла проверить целевой адрес.",
   "issueListenerUnavailableRemedy": "Закройте мешающее приложение или смените порт в настройках подключения.",
   "issueListenerPortUnavailable": "Порт {port} занят или недоступен. Выберите другой порт.",
+  "issueListenerPortReserved": "Windows не дала занять локальный порт {port}: он входит в зарезервированный диапазон (их резервируют Hyper-V, WSL и Docker) или его держит другая программа. Выберите другой порт в «Настройки › Подключение», в разделе «Локальный прокси».",
   "issueListenerUnavailable": "Порт локального прокси занят или недоступен.",
   "issueVpnConfigurationFailedRemedy": "Проверьте разрешения VPN в системных настройках и повторите попытку.",
   "issueVpnConfigurationFailed": "Системе не удалось подготовить VPN.",

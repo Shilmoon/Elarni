@@ -213,6 +213,10 @@ extension _ProxyAutomation on DesktopProxy {
     'candidateFailures': Map<String, Object?>.from(_candidateFailures),
     'diagnostics': [],
     'whitelistMode': _automation.whitelist,
+    // The local port the last start could not use and why, which the window
+    // names; gone once a start gets past the ports.
+    if (_listenerFailure case final failure?)
+      'listener': {'port': failure.port, 'reason': failure.reason},
   };
 
   static String _serverRevision(DesktopCatalog catalog) {

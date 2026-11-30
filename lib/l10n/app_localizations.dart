@@ -554,6 +554,12 @@ abstract class AppLocalizations {
   /// **'Port {port} is occupied or unavailable. Choose another listener port.'**
   String issueListenerPortUnavailable(int port);
 
+  /// No description provided for @issueListenerPortReserved.
+  ///
+  /// In en, this message translates to:
+  /// **'Windows refused local port {port}: it is in a reserved port range (Hyper-V, WSL and Docker reserve them) or another program holds it for itself. Choose another port in Settings › Connection, under Local proxy.'**
+  String issueListenerPortReserved(int port);
+
   /// No description provided for @issueListenerUnavailable.
   ///
   /// In en, this message translates to:

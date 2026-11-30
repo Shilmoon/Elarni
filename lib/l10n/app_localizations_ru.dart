@@ -288,6 +288,11 @@ class AppLocalizationsRu extends AppLocalizations {
   }
 
   @override
+  String issueListenerPortReserved(int port) {
+    return 'Windows не дала занять локальный порт $port: он входит в зарезервированный диапазон (их резервируют Hyper-V, WSL и Docker) или его держит другая программа. Выберите другой порт в «Настройки › Подключение», в разделе «Локальный прокси».';
+  }
+
+  @override
   String get issueListenerUnavailable =>
       'Порт локального прокси занят или недоступен.';
 
