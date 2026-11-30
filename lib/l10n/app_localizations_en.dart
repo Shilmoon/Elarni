@@ -817,6 +817,15 @@ class AppLocalizationsEn extends AppLocalizations {
       'All apps follow your routing rules. Your app selections are kept.';
 
   @override
+  String perAppNeedsVpnMode(String mode) {
+    return 'Per-app routing works only in the $mode connection mode. What you set here is saved and starts to apply when you switch to it.';
+  }
+
+  @override
+  String get perAppNeedsXrayTun =>
+      'Per-app routing works only with Xray TUN on. What you set here is saved and starts to apply when you turn it on.';
+
+  @override
   String get perAppOnlyHelp =>
       'Selected apps follow your routing rules unless you choose another target for them. All other apps connect directly.';
 
@@ -3446,6 +3455,10 @@ class AppLocalizationsEn extends AppLocalizations {
   @override
   String get perAppConnectionsOff =>
       'Per-app routing is off, so apps are not named. Turn it on and save to see them.';
+
+  @override
+  String get perAppConnectionsNotApplied =>
+      'Per-app routing does not apply now, so apps are not named.';
 
   @override
   String get perAppConnectionsEmpty => 'No connections yet.';

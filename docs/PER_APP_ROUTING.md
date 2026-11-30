@@ -3,7 +3,9 @@
 Desktop: Routing › Per-app routing. Android: Settings › Apps & routes. It needs
 system VPN mode. On desktop, leaving VPN mode (for System proxy or Local proxy only, or
 turning Xray TUN off on macOS) turns it off and keeps the app list and targets; returning to
-VPN mode turns it on again with the mode it had.
+VPN mode turns it on again with the mode it had. Outside VPN mode the editor still takes the
+list, the targets and the mode, and saves them the same way without changing the connection
+mode: they start to apply when you switch to VPN mode.
 
 - **Bypass:** listed apps connect directly; everything else uses normal routing.
 - **Only listed:** listed apps use normal routing; everything else connects directly.

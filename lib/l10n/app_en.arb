@@ -355,6 +355,15 @@
   "perAppRouting": "Per-app routing",
   "perAppRoutingIntro": "Choose which apps use the VPN. Applies to every subscription.",
   "perAppOffHelp": "All apps follow your routing rules. Your app selections are kept.",
+  "perAppNeedsVpnMode": "Per-app routing works only in the {mode} connection mode. What you set here is saved and starts to apply when you switch to it.",
+  "@perAppNeedsVpnMode": {
+    "placeholders": {
+      "mode": {
+        "type": "String"
+      }
+    }
+  },
+  "perAppNeedsXrayTun": "Per-app routing works only with Xray TUN on. What you set here is saved and starts to apply when you turn it on.",
   "perAppOnlyHelp": "Selected apps follow your routing rules unless you choose another target for them. All other apps connect directly.",
   "perAppBypassHelp": "Selected apps connect directly unless you choose another target for them. Other apps follow your routing rules.",
   "macRulesCaseSensitive": "Names and paths are case-sensitive. A path ending in / includes executables inside that folder.",
@@ -1884,6 +1893,7 @@
   "perAppConnectionsHelp": "Connections apps opened while Elarni is connected, newest first, with where each one went. It names the program behind an app's traffic, such as a helper or updater, so you can add it. Kept in memory until you disconnect.",
   "perAppConnectionsDisconnected": "Connect to see which apps open connections and where they go.",
   "perAppConnectionsOff": "Per-app routing is off, so apps are not named. Turn it on and save to see them.",
+  "perAppConnectionsNotApplied": "Per-app routing does not apply now, so apps are not named.",
   "perAppConnectionsEmpty": "No connections yet.",
   "perAppConnectionsSearch": "Search apps and addresses",
   "perAppConnectionNoApp": "App not looked up",

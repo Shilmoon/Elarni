@@ -63,6 +63,12 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
   server target when the backup has the same server. The target kept this device's old server
   ID, and every Connect failed with "uses a server that no longer exists". An app whose server the
   backup does not have follows the routing rules, and the message after the restore names it.
+- On desktop, saving Per-app routing in System proxy or Local proxy only mode, or with Xray TUN
+  off on macOS, no longer switches the whole connection to System-wide VPN without a word. A
+  connected tunnel restarted as a VPN, which on Windows needs the elevated helper. The editor
+  now says that per-app routing works only in System-wide VPN mode (on macOS, with Xray TUN on);
+  what you save there starts to apply when you switch to it, as after leaving it. Recent
+  connections no longer ask to turn per-app routing on and save there, which would name no app.
 - For contributors: the path-change burst tests of Hysteria, gRPC and TUIC
   (`TestBurstOfPathChangesRetiresOnceMore`) no longer fail on a runner whose timers run late.
   They sent ten signals over 90% of one check whatever the time taken, and a signal sent after

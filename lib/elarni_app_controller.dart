@@ -832,6 +832,29 @@ extension _HomeController on _ElarniHomeState {
     }
   }
 
+  /// What the per-app editor edits. Outside VPN mode per-app routing is saved
+  /// off and the mode it resumes with is remembered, as [_saveVpnMode] does;
+  /// the editor shows that mode. One object per change of either, so the
+  /// editor's draft only rebases when something changed.
+  TunnelSettings get _perAppSettings {
+    final settings = _settings, paused = widget.desktop.pausedPerAppMode;
+    if (_perAppShown case (
+      final from,
+      final mode,
+      final shown,
+    ) when identical(from, settings) && mode == paused)
+      return shown;
+    final shown = settings.xrayTunEnabled
+        ? settings
+        : settings.copyWith(
+            perAppMode: paused.isNotEmpty && settings.perAppProcesses.isNotEmpty
+                ? paused
+                : 'off',
+          );
+    _perAppShown = (settings, paused, shown);
+    return shown;
+  }
+
   /// Saves a switch into or out of VPN mode. Per-app routing works only in VPN
   /// mode, so leaving it turns per-app routing off and remembers its mode, which
   /// the switch back turns on again if nothing set another meanwhile. The app

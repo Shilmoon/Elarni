@@ -361,7 +361,8 @@ class PerAppRoutingDraft {
         for (final MapEntry(:key, :value) in targets.entries)
           if (processes.contains(key)) key: value,
       },
-      xrayTunEnabled: mode == 'off' ? saved.xrayTunEnabled : true,
+      // The connection mode stays: outside VPN mode the app saves per-app
+      // routing paused, as leaving VPN mode does.
       enforceRoutes: settings.enforceRoutes == _saved.enforceRoutes
           ? saved.enforceRoutes
           : settings.enforceRoutes,
@@ -1279,7 +1280,15 @@ class _PerAppRoutingEditorState extends State<PerAppRoutingEditor> {
             key: const Key('per-app-connections-restart'),
           ),
         ],
-        if (widget.settings.perAppMode == 'off') ...[
+        // Outside VPN mode turning per-app routing on and saving names no app.
+        if (!widget.settings.xrayTunEnabled) ...[
+          const SizedBox(height: 8),
+          Text(
+            l10n.perAppConnectionsNotApplied,
+            key: const Key('per-app-connections-not-applied'),
+            style: subtle,
+          ),
+        ] else if (widget.settings.perAppMode == 'off') ...[
           const SizedBox(height: 8),
           Text(
             l10n.perAppConnectionsOff,

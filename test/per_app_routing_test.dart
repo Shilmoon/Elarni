@@ -552,6 +552,23 @@ void main() {
     );
   }
 
+  // Per-app routing works only in VPN mode. A draft saved in a proxy mode
+  // switched the whole connection to VPN mode without a word.
+  test('a per-app draft keeps the connection mode', () {
+    for (final vpn in [false, true]) {
+      final saved = TunnelSettings(xrayTunEnabled: vpn);
+      final draft = PerAppRoutingDraft(saved)
+        ..settings = saved.copyWith(
+          perAppMode: 'bypass',
+          perAppProcesses: ['curl'],
+        );
+      final applied = draft.applyTo(saved);
+      expect(applied.xrayTunEnabled, vpn, reason: 'VPN mode: $vpn');
+      expect(applied.perAppMode, 'bypass', reason: 'VPN mode: $vpn');
+      expect(applied.perAppProcesses, ['curl'], reason: 'VPN mode: $vpn');
+    }
+  });
+
   // Explorer's "Copy as path" wraps the path in double quotes; a rule with
   // them never matches the app.
   testWidgets('a pasted quoted Windows path is saved without its quotes', (
@@ -1748,6 +1765,74 @@ void main() {
     await tester.tap(find.text('Done'));
     await tester.pumpAndSettle();
   });
+
+  // Outside VPN mode per-app routing does not apply whatever its mode, and
+  // turning it on and saving names no app there; in VPN mode only Off says so.
+  for (final (vpn, mode, note) in [
+    (true, 'off', 'per-app-connections-off'),
+    (false, 'off', 'per-app-connections-not-applied'),
+    (false, 'bypass', 'per-app-connections-not-applied'),
+    (true, 'bypass', null),
+  ])
+    testWidgets(
+      'recent connections say why apps are not named, VPN mode: $vpn, '
+      'mode: $mode',
+      (tester) async {
+        await tester.binding.setSurfaceSize(const Size(1000, 1400));
+        addTearDown(() => tester.binding.setSurfaceSize(null));
+        final messenger = tester.binding.defaultBinaryMessenger;
+        messenger.setMockMethodCallHandler(
+          DesktopIntegration.channel,
+          (call) async => call.method == 'routingApplications' ? [] : null,
+        );
+        addTearDown(
+          () => messenger.setMockMethodCallHandler(
+            DesktopIntegration.channel,
+            null,
+          ),
+        );
+        await tester.pumpWidget(
+          MaterialApp(
+            home: Scaffold(
+              body: SingleChildScrollView(
+                child: PerAppRoutingEditor(
+                  settings: TunnelSettings(
+                    xrayTunEnabled: vpn,
+                    perAppMode: mode,
+                    perAppProcesses: [if (mode != 'off') 'curl'],
+                  ),
+                  windows: true,
+                  readConnections: ({int epoch = 0, int after = 0}) async =>
+                      throw PlatformException(code: 'not_running'),
+                  onSave: (_) async {},
+                ),
+              ),
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+        await tester.tap(find.byKey(const Key('per-app-connections')));
+        await tester.pumpAndSettle();
+        for (final key in [
+          'per-app-connections-off',
+          'per-app-connections-not-applied',
+        ]) {
+          expect(
+            find.byKey(Key(key)),
+            key == note ? findsOneWidget : findsNothing,
+            reason: key,
+          );
+        }
+        expect(
+          find.text(
+            'Per-app routing does not apply now, so apps are not named.',
+          ),
+          vpn ? findsNothing : findsOneWidget,
+        );
+        await tester.tap(find.text('Done'));
+        await tester.pumpAndSettle();
+      },
+    );
 
   // A Snap or script launcher's rule would name /usr/bin/snap or /bin/sh.
   testWidgets('a launcher chosen on Linux explains why it is refused', (

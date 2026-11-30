@@ -339,6 +339,8 @@ class _ElarniHomeState extends State<ElarniHome> {
   bool _settingsLoaded = false;
   bool _importing = false;
   PerAppRoutingDraft? _perAppDraft;
+  // The settings and paused mode [_perAppSettings] was built from, and it.
+  (TunnelSettings, String, TunnelSettings)? _perAppShown;
   Map<String, Object?> _metrics = const <String, Object?>{};
   bool _metricsLoading = false;
   Map<String, Object?> _systemInfo = const <String, Object?>{};
@@ -737,10 +739,11 @@ class _ElarniHomeState extends State<ElarniHome> {
       onTap: onPressed,
       trailing: OutlinedButton(onPressed: onPressed, child: Text(label)),
     );
+    final perAppSettings = _perAppSettings;
     if (_page == DesktopPage.routing) {
-      _perAppDraft ??= PerAppRoutingDraft(_settings);
+      _perAppDraft ??= PerAppRoutingDraft(perAppSettings);
     }
-    _perAppDraft?.rebase(_settings);
+    _perAppDraft?.rebase(perAppSettings);
     final appRoutes = _perAppDraft?.settings ?? _settings;
     Widget routeToggle(
       String title,
@@ -764,7 +767,7 @@ class _ElarniHomeState extends State<ElarniHome> {
             },
     );
     Widget perAppRouting() => PerAppRoutingEditor(
-      settings: _settings,
+      settings: perAppSettings,
       windows: widget.windows,
       linux: widget.linux,
       servers: [
@@ -778,14 +781,24 @@ class _ElarniHomeState extends State<ElarniHome> {
       readConnections: widget.tunnelControl.readConnections,
       onCancel: () => setState(() {}),
       onSave: (_) async {
-        final settings = _perAppDraft!.applyTo(_settings);
+        final shown = _perAppSettings;
+        final edited = _perAppDraft!.applyTo(shown);
+        // Outside VPN mode it is saved paused, as leaving VPN mode saves it,
+        // and VPN mode starts with the mode chosen here.
+        final paused = !shown.xrayTunEnabled;
+        final settings = paused ? edited.copyWith(perAppMode: 'off') : edited;
         final routeError = settings.routeEnforcementError;
         if (routeError != null)
           throw FormatException(routeEnforcementText(routeError));
         if (!await _saveSettings(settings)) {
           throw StateError('Settings were not saved');
         }
-        if (mounted) setState(() => _perAppDraft!.reset(_settings));
+        if (paused) {
+          await widget.desktop.rememberPerAppMode(
+            edited.perAppMode == 'off' ? '' : edited.perAppMode,
+          );
+        }
+        if (mounted) setState(() => _perAppDraft!.reset(_perAppSettings));
       },
       advancedRoutes: ExpansionTile(
         key: const Key('advanced-network-routes'),
@@ -1943,6 +1956,26 @@ class _ElarniHomeState extends State<ElarniHome> {
                                     ).colorScheme.onSurfaceVariant,
                                   ),
                                 ),
+                                // Defaults shown before a load name no mode.
+                                if (_settingsLoaded &&
+                                    !_settings.xrayTunEnabled) ...[
+                                  const SizedBox(height: 8),
+                                  Text(
+                                    // macOS has no connection mode, only the
+                                    // Xray TUN switch.
+                                    widget.desktopCore
+                                        ? l10n.perAppNeedsVpnMode(
+                                            l10n.systemWideVpn,
+                                          )
+                                        : l10n.perAppNeedsXrayTun,
+                                    key: const Key('per-app-needs-vpn-mode'),
+                                    style: TextStyle(
+                                      color: Theme.of(
+                                        context,
+                                      ).colorScheme.onSurfaceVariant,
+                                    ),
+                                  ),
+                                ],
                                 const SizedBox(height: 16),
                                 perAppRouting(),
                               ],

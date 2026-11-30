@@ -128,6 +128,39 @@ Future<void> openPerAppRouting(WidgetTester tester) async {
   await tester.pumpAndSettle();
 }
 
+/// Answers the desktop host as the per-app editor and the preferences use it:
+/// no apps to list, and preferences kept in memory. Returns them as stored.
+Map<String, Object?> Function() desktopPreferences(
+  WidgetTester tester, [
+  String initial = '{}',
+]) {
+  var stored = initial;
+  final messenger = tester.binding.defaultBinaryMessenger;
+  messenger.setMockMethodCallHandler(DesktopIntegration.channel, (call) async {
+    switch (call.method) {
+      case 'routingApplications':
+        return [];
+      case 'getPreferences':
+        return stored;
+      case 'setPreferences':
+        stored = (call.arguments as Map)['json'] as String;
+    }
+    return null;
+  });
+  addTearDown(
+    () => messenger.setMockMethodCallHandler(DesktopIntegration.channel, null),
+  );
+  return () => jsonDecode(stored) as Map<String, Object?>;
+}
+
+const perAppNeedsVpnModeText =
+    'Per-app routing works only in the System-wide VPN connection mode. What '
+    'you set here is saved and starts to apply when you switch to it.';
+// macOS has no connection mode, only the Xray TUN switch.
+const perAppNeedsXrayTunText =
+    'Per-app routing works only with Xray TUN on. What you set here is saved '
+    'and starts to apply when you turn it on.';
+
 // Troubleshoot and recovery live in Settings, not on Home.
 Future<void> openTroubleshoot(WidgetTester tester) async {
   await openSettings(tester);
@@ -2273,54 +2306,221 @@ void main() {
     );
   }
 
-  testWidgets('per-app editor saves selections and enables the TUN backend', (
+  // Per-app routing works only in VPN mode. Saving it in a proxy mode switched
+  // the whole connection to VPN mode without a word; there it is saved
+  // paused, as leaving VPN mode pauses it. On macOS the same goes for Xray
+  // TUN off.
+  for (final (mac, vpn) in [(false, false), (false, true), (true, false)])
+    testWidgets(
+      vpn
+          ? 'per-app editor saves selections in VPN mode'
+          : mac
+          ? 'per-app editor saves selections paused with Xray TUN off on macOS'
+          : 'per-app editor saves selections paused outside VPN mode',
+      (tester) async {
+        final preferences = desktopPreferences(tester);
+        final control = FakeTunnelControl()
+          ..settings = TunnelSettings(xrayTunEnabled: vpn);
+        await pumpApp(tester, control, windows: !mac);
+        await openPerAppRouting(tester);
+        final needsVpn = find.text(perAppNeedsVpnModeText);
+        final needsTun = find.text(perAppNeedsXrayTunText);
+        void expectLine() {
+          expect(needsVpn, !vpn && !mac ? findsOneWidget : findsNothing);
+          expect(needsTun, !vpn && mac ? findsOneWidget : findsNothing);
+        }
+
+        // Said before anything is saved.
+        expectLine();
+        expect(find.text('Routing mode'), findsNothing);
+        await tester.tap(find.byKey(const Key('per-app-routing-mode')));
+        await tester.pumpAndSettle();
+        await tester.tap(find.text('Bypass selected'));
+        await tester.pumpAndSettle();
+        await tester.sendKeyEvent(LogicalKeyboardKey.arrowDown);
+        await tester.pumpAndSettle();
+        expect(
+          find.widgetWithText(MenuItemButton, 'Bypass selected'),
+          findsOneWidget,
+        );
+        await tester.sendKeyEvent(LogicalKeyboardKey.escape);
+        await tester.pumpAndSettle();
+        await tester.tap(find.text('Add apps'));
+        await tester.pumpAndSettle();
+        await tester.tap(find.text('Profile & executable tools'));
+        await tester.pumpAndSettle();
+        // The line outside VPN mode moves it below the window.
+        await reveal(tester, find.text('Edit executable rules'));
+        await tester.tap(find.text('Edit executable rules'));
+        await tester.pumpAndSettle();
+        await tester.enterText(
+          find.widgetWithText(TextField, 'Executable names or full paths'),
+          'curl\nbrowser.exe',
+        );
+        await tester.tap(find.text('Update draft'));
+        await tester.pumpAndSettle();
+        await reveal(tester, find.text('Done'));
+        await tester.tap(find.text('Done'));
+        await tester.pumpAndSettle();
+        final target = find.byKey(const Key('per-app-target:curl'));
+        await reveal(tester, target);
+        await tester.tap(target);
+        await tester.pumpAndSettle();
+        await tester.tap(find.widgetWithText(MenuItemButton, 'Block').last);
+        await tester.pumpAndSettle();
+        await reveal(tester, find.text('Save changes'));
+        await tester.tap(find.text('Save changes'));
+        await tester.pumpAndSettle();
+        expect(control.settings.perAppProcesses, ['curl', 'browser.exe']);
+        expect(control.settings.perAppTargets, {'curl': 'block'});
+        expect(control.settings.xrayTunEnabled, vpn);
+        expect(control.settings.perAppMode, vpn ? 'bypass' : 'off');
+        expect(preferences()['pausedPerAppMode'] ?? '', vpn ? '' : 'bypass');
+        expectLine();
+        expect(tester.takeException(), isNull);
+      },
+    );
+
+  // Saved outside VPN mode, per-app routing waits for VPN mode as after
+  // leaving it: shown as saved, applied when VPN mode starts and paused again
+  // when it ends. A refused save keeps nothing.
+  testWidgets('per-app routing saved outside VPN mode starts with VPN mode', (
     tester,
   ) async {
-    const desktop = MethodChannel('com.elarni/desktop');
-    final messenger =
-        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
-    messenger.setMockMethodCallHandler(
-      desktop,
-      (call) async => call.method == 'routingApplications' ? [] : null,
-    );
-    addTearDown(() => messenger.setMockMethodCallHandler(desktop, null));
-    final control = FakeTunnelControl();
-    await pumpApp(tester, control);
+    final preferences = desktopPreferences(tester);
+    final updates = <TunnelSettings>[];
+    Object? refusal;
+    final control = FakeTunnelControl()
+      ..settings = const TunnelSettings(
+        perAppProcesses: ['fixture.exe'],
+        perAppTargets: {'fixture.exe': 'direct'},
+      );
+    control.onUpdate = (value) async {
+      updates.add(value);
+      if (refusal case final error?) {
+        refusal = null;
+        throw error;
+      }
+      return control.settings = value;
+    };
+    final modeSelect = find.byKey(const Key('per-app-routing-mode'));
+    String? shownMode() =>
+        tester.widget<ElarniSelect<String>>(modeSelect).value;
+    Future<void> pickMode(String label) async {
+      await tester.tap(modeSelect);
+      await tester.pumpAndSettle();
+      await tester.tap(find.widgetWithText(MenuItemButton, label).last);
+      await tester.pumpAndSettle();
+    }
+
+    Future<void> save() async {
+      await reveal(tester, find.text('Save changes'));
+      await tester.tap(find.text('Save changes'));
+      await tester.pumpAndSettle();
+    }
+
+    Future<void> choose(String current, String mode) async {
+      await openSettings(tester);
+      await selectCategory(tester, SettingsCategory.connection);
+      await tester.tap(find.text(current));
+      await tester.pumpAndSettle();
+      await tester.tap(find.widgetWithText(MenuItemButton, mode));
+      await tester.pumpAndSettle();
+    }
+
+    (bool, String) connection() =>
+        (control.settings.xrayTunEnabled, control.settings.perAppMode);
+
+    await pumpApp(tester, control, windows: true);
     await openPerAppRouting(tester);
-    expect(find.text('Routing mode'), findsNothing);
-    await tester.tap(find.byKey(const Key('per-app-routing-mode')));
+    expect(find.text(perAppNeedsVpnModeText), findsOneWidget);
+    expect(shownMode(), 'off');
+    await pickMode('Only selected');
+    refusal = PlatformException(code: 'invalid_settings');
+    await save();
+    expect(updates, hasLength(1));
+    expect(connection(), (false, 'off'));
+    expect(preferences()['pausedPerAppMode'] ?? '', '');
+    expect(find.textContaining('Setting could not be applied'), findsOneWidget);
+    // The refused edit is still there to save.
+    expect(shownMode(), 'proxyOnly');
+    // The notice covers Save changes until it is dismissed.
+    await tester.tap(find.byTooltip('Dismiss message'));
     await tester.pumpAndSettle();
-    await tester.tap(find.text('Bypass selected'));
-    await tester.pumpAndSettle();
-    await tester.sendKeyEvent(LogicalKeyboardKey.arrowDown);
-    await tester.pumpAndSettle();
-    expect(
-      find.widgetWithText(MenuItemButton, 'Bypass selected'),
-      findsOneWidget,
+    await save();
+    expect(updates, hasLength(2));
+    expect(connection(), (false, 'off'));
+    expect(control.settings.perAppProcesses, ['fixture.exe']);
+    expect(control.settings.perAppTargets, {'fixture.exe': 'direct'});
+    expect(preferences()['pausedPerAppMode'], 'proxyOnly');
+
+    // Shown as saved, with nothing left to save: leaving the page saves no
+    // edit, also after a restart.
+    await openSettings(tester);
+    await openPerAppRouting(tester);
+    expect(shownMode(), 'proxyOnly');
+    await tester.pumpWidget(const SizedBox());
+    await pumpApp(tester, control, windows: true);
+    await openPerAppRouting(tester);
+    expect(shownMode(), 'proxyOnly');
+    expect(find.text(perAppNeedsVpnModeText), findsOneWidget);
+    await openSettings(tester);
+    expect(updates, hasLength(2));
+
+    await choose('Local proxy only', 'System-wide VPN');
+    expect(connection(), (true, 'proxyOnly'));
+    expect(control.settings.perAppProcesses, ['fixture.exe']);
+    expect(control.settings.perAppTargets, {'fixture.exe': 'direct'});
+    expect(preferences()['pausedPerAppMode'], '');
+    await openPerAppRouting(tester);
+    expect(find.text(perAppNeedsVpnModeText), findsNothing);
+    expect(shownMode(), 'proxyOnly');
+    await choose('System-wide VPN', 'Local proxy only');
+    expect(connection(), (false, 'off'));
+    expect(preferences()['pausedPerAppMode'], 'proxyOnly');
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('per-app routing turned off outside VPN mode stays off', (
+    tester,
+  ) async {
+    final preferences = desktopPreferences(
+      tester,
+      jsonEncode({'pausedPerAppMode': 'bypass'}),
     );
-    await tester.sendKeyEvent(LogicalKeyboardKey.escape);
+    final control = FakeTunnelControl()
+      ..settings = const TunnelSettings(
+        systemProxyEnabled: true,
+        perAppProcesses: ['fixture.exe'],
+      );
+    final modeSelect = find.byKey(const Key('per-app-routing-mode'));
+    await pumpApp(tester, control, windows: true);
+    await openPerAppRouting(tester);
+    expect(tester.widget<ElarniSelect<String>>(modeSelect).value, 'bypass');
+    await tester.tap(modeSelect);
     await tester.pumpAndSettle();
-    await tester.tap(find.text('Add apps'));
-    await tester.pumpAndSettle();
-    await tester.tap(find.text('Profile & executable tools'));
-    await tester.pumpAndSettle();
-    await tester.tap(find.text('Edit executable rules'));
-    await tester.pumpAndSettle();
-    await tester.enterText(
-      find.widgetWithText(TextField, 'Executable names or full paths'),
-      'curl\nbrowser.exe',
-    );
-    await tester.tap(find.text('Update draft'));
-    await tester.pumpAndSettle();
-    await reveal(tester, find.text('Done'));
-    await tester.tap(find.text('Done'));
+    await tester.tap(find.widgetWithText(MenuItemButton, 'Off').last);
     await tester.pumpAndSettle();
     await reveal(tester, find.text('Save changes'));
     await tester.tap(find.text('Save changes'));
     await tester.pumpAndSettle();
-    expect(control.settings.perAppMode, 'bypass');
-    expect(control.settings.perAppProcesses, ['curl', 'browser.exe']);
-    expect(control.settings.xrayTunEnabled, isTrue);
+    expect(preferences()['pausedPerAppMode'], '');
+    expect(
+      (control.settings.xrayTunEnabled, control.settings.perAppMode),
+      (false, 'off'),
+    );
+    expect(control.settings.perAppProcesses, ['fixture.exe']);
+    await openSettings(tester);
+    await selectCategory(tester, SettingsCategory.connection);
+    await tester.tap(find.text('System proxy'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.widgetWithText(MenuItemButton, 'System-wide VPN'));
+    await tester.pumpAndSettle();
+    expect(
+      (control.settings.xrayTunEnabled, control.settings.perAppMode),
+      (true, 'off'),
+    );
+    expect(tester.takeException(), isNull);
   });
 
   testWidgets('route toggle keeps per-app edits made since the last rebuild', (

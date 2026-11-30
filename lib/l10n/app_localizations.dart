@@ -1454,6 +1454,18 @@ abstract class AppLocalizations {
   /// **'All apps follow your routing rules. Your app selections are kept.'**
   String get perAppOffHelp;
 
+  /// No description provided for @perAppNeedsVpnMode.
+  ///
+  /// In en, this message translates to:
+  /// **'Per-app routing works only in the {mode} connection mode. What you set here is saved and starts to apply when you switch to it.'**
+  String perAppNeedsVpnMode(String mode);
+
+  /// No description provided for @perAppNeedsXrayTun.
+  ///
+  /// In en, this message translates to:
+  /// **'Per-app routing works only with Xray TUN on. What you set here is saved and starts to apply when you turn it on.'**
+  String get perAppNeedsXrayTun;
+
   /// No description provided for @perAppOnlyHelp.
   ///
   /// In en, this message translates to:
@@ -5827,6 +5839,12 @@ abstract class AppLocalizations {
   /// In en, this message translates to:
   /// **'Per-app routing is off, so apps are not named. Turn it on and save to see them.'**
   String get perAppConnectionsOff;
+
+  /// No description provided for @perAppConnectionsNotApplied.
+  ///
+  /// In en, this message translates to:
+  /// **'Per-app routing does not apply now, so apps are not named.'**
+  String get perAppConnectionsNotApplied;
 
   /// No description provided for @perAppConnectionsEmpty.
   ///

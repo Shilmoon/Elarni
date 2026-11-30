@@ -824,6 +824,15 @@ class AppLocalizationsRu extends AppLocalizations {
       'Все приложения идут по вашим правилам маршрутизации. Выбор приложений сохранён.';
 
   @override
+  String perAppNeedsVpnMode(String mode) {
+    return 'Маршрутизация приложений работает только в режиме подключения «$mode». То, что вы зададите здесь, сохранится и начнёт действовать, когда вы переключитесь на этот режим.';
+  }
+
+  @override
+  String get perAppNeedsXrayTun =>
+      'Маршрутизация приложений работает только при включённом Xray TUN. То, что вы зададите здесь, сохранится и начнёт действовать, когда вы его включите.';
+
+  @override
   String get perAppOnlyHelp =>
       'Выбранные приложения идут по вашим правилам маршрутизации, если вы не выбрали для них другую цель. Все остальные приложения подключаются напрямую.';
 
@@ -3508,6 +3517,10 @@ class AppLocalizationsRu extends AppLocalizations {
   @override
   String get perAppConnectionsOff =>
       'Маршрутизация по приложениям выключена, поэтому приложения не определяются. Включите её и сохраните.';
+
+  @override
+  String get perAppConnectionsNotApplied =>
+      'Маршрутизация приложений сейчас не действует, поэтому приложения не названы.';
 
   @override
   String get perAppConnectionsEmpty => 'Подключений пока нет.';
