@@ -228,7 +228,7 @@ func TestAAAAAnswersOfACoreFollowTheRouteOfEachName(t *testing.T) {
 
 const askerHelperEnv = "ELARNI_TEST_DNS_ASKER_HELPER"
 
-// TestUnlistedAskerHelper is the program that unlistedAsker starts; in a test run it does nothing.
+// TestUnlistedAskerHelper is the program that askerProgram starts; in a test run it does nothing.
 func TestUnlistedAskerHelper(t *testing.T) {
 	if os.Getenv(askerHelperEnv) != "1" {
 		return
@@ -243,15 +243,15 @@ func TestUnlistedAskerHelper(t *testing.T) {
 	os.Exit(0)
 }
 
-// unlistedAsker starts a copy of this test binary under another name, a program that no rule
-// lists, which holds a UDP socket on loopback until the test ends, and returns its address.
-func unlistedAsker(t *testing.T) net.Destination {
+// askerProgram starts a copy of this test binary as the program name, which holds a UDP socket on
+// loopback until the test ends, and returns its address.
+func askerProgram(t *testing.T, name string) net.Destination {
 	t.Helper()
 	exe, err := os.Executable()
 	if err != nil {
 		t.Fatal(err)
 	}
-	program := filepath.Join(t.TempDir(), "unlisted-asker"+filepath.Ext(exe))
+	program := filepath.Join(t.TempDir(), name+filepath.Ext(exe))
 	from, err := os.Open(exe)
 	if err != nil {
 		t.Fatal(err)
@@ -288,28 +288,27 @@ func unlistedAsker(t *testing.T) net.Destination {
 	})
 	line, err := bufio.NewReader(stdout).ReadString('\n')
 	if err != nil {
-		t.Fatal("the unlisted program did not start: ", err)
+		t.Fatal("the program ", name, " did not start: ", err)
 	}
 	dest, err := net.ParseDestination("udp:" + strings.TrimSpace(line))
 	if err != nil {
-		t.Fatal("the unlisted program wrote ", line)
+		t.Fatal("the program ", name, " wrote ", line)
 	}
 	return dest
 }
 
 // Elarni: per-app routing sends a listed program by its own target and every other connection
-// by a catch-all, and re-enters every DNS query into the ordinary rules through a loopback, where
-// the DNS outbound checks the ordinary route. That route has no IPv6, so every AAAA answer lost its
-// public address, also for the listed program, whose own target (direct here) carries IPv6. The
-// listed program that asks from its own socket keeps the address; a program that is not listed,
-// asking from its own socket in another process, gets an empty answer although its catch-all
-// sends it direct too, as "Only listed" does with the system resolver; so does a query without
-// a source. The core here is built as the compiler builds a per-app config: the TUN's port-53
-// rule, the listed program's rule, the catch-all, and the loopback into the ordinary rules.
+// by a catch-all, and the DNS outbound checks the route of the inbound its queries come in by.
+// That route has no IPv6, so every AAAA answer lost its public address, also for the listed
+// program whose own target, direct, carries IPv6. The listed program that asks from its own socket
+// keeps the address. A program listed with a second server keeps nothing: the check knows nothing
+// of that server's IPv6, and this one has none either. A program that is not listed, asking from
+// its own socket in another process, gets an empty answer, also where its catch-all sends it
+// direct too, as "Only listed" does with the system resolver; so does a query without a source.
+// The cores here are built as the per-app configs are: with the compiler's loopback that re-enters
+// the TUN's queries into the ordinary rules (macOS), and with the TUN's own port-53 rule in front
+// of the per-app rules, which sends them to the DNS outbound as they came in (Windows and Linux).
 func TestAListedProgramKeepsTheIPv6ThatItsOwnTargetCarries(t *testing.T) {
-	v6, v4 := tlsService(t), tlsService(t)
-	server := freePort(t)
-	resolver := aaaaResolver(t, map[string]string{"mixed.example.test.": "2a00:1450:4001::7"})
 	exe, err := os.Executable()
 	if err != nil {
 		t.Fatal(err)
@@ -320,76 +319,101 @@ func TestAListedProgramKeepsTheIPv6ThatItsOwnTargetCarries(t *testing.T) {
 	}
 	t.Cleanup(func() { socket.Close() })
 	listed := net.DestinationFromAddr(socket.LocalAddr())
-	unlisted := unlistedAsker(t)
-	// the process rules see these programs behind the two sockets, as the query's lookup finds them;
+	unlisted := askerProgram(t, "unlisted-asker")
+	secondServer := askerProgram(t, "second-server-asker")
+	// the process rules see these programs behind the sockets, as the query's lookup finds them;
 	// Windows reports a name without ".exe", and a rule's name is compared without it too
-	for source, want := range map[net.Destination]string{listed: filepath.Base(exe), unlisted: "unlisted-asker" + filepath.Ext(exe)} {
+	for source, want := range map[net.Destination]string{listed: filepath.Base(exe), unlisted: "unlisted-asker" + filepath.Ext(exe), secondServer: "second-server-asker" + filepath.Ext(exe)} {
 		want = strings.TrimSuffix(want, ".exe")
 		if _, name, _, err := net.FindProcess("udp", source.Address.String(), uint16(source.Port), "192.0.2.53", 53); err != nil || !strings.EqualFold(strings.TrimSuffix(name, ".exe"), want) {
 			t.Fatalf("the socket %v belongs to %q (%v), want %q", source, name, err, want)
 		}
 	}
 
-	config, err := serial.DecodeJSONConfig(strings.NewReader(fmt.Sprintf(`{
-		"log": {"loglevel": "warning"},
-		"dns": {"servers": [{"address": "127.0.0.1", "port": %d}]},
-		"inbounds": [{"tag": "server-in", "listen": "127.0.0.1", "port": %d, "protocol": "socks", "settings": {"auth": "noauth"}}],
-		"routing": {"rules": [
+	for _, layout := range []struct {
+		name string
+		// the rules from the TUN, with the listed programs' rules as %[1]q and %[2]q
+		rules string
+		// the inbound whose route the DNS outbound checks
+		checked string
+	}{
+		{"re-entered through a loopback", `
 			{"type": "field", "inboundTag": ["tun"], "network": "tcp,udp", "port": 53, "outboundTag": "reentry"},
-			{"type": "field", "inboundTag": ["tun"], "network": "tcp,udp", "process": [%q], "outboundTag": "direct"},
+			{"type": "field", "inboundTag": ["tun"], "network": "tcp,udp", "process": [%[1]q], "outboundTag": "direct"},
+			{"type": "field", "inboundTag": ["tun"], "network": "tcp,udp", "process": [%[2]q], "outboundTag": "second-server"},
 			{"type": "field", "inboundTag": ["tun"], "network": "tcp,udp", "outboundTag": "direct"},
 			{"type": "field", "inboundTag": ["ordinary"], "port": 53, "outboundTag": "dns-out"},
-			{"type": "field", "inboundTag": ["ordinary"], "outboundTag": "server"},
-			{"type": "field", "inboundTag": ["server-in"], "port": %d, "outboundTag": "block"},
-			{"type": "field", "inboundTag": ["server-in"], "outboundTag": "direct"}
-		]},
-		"outbounds": [
-			{"tag": "direct", "protocol": "freedom"},
-			{"tag": "block", "protocol": "blackhole"},
-			{"tag": "server", "protocol": "socks", "settings": {"servers": [{"address": "127.0.0.1", "port": %d}]}},
-			{"tag": "reentry", "protocol": "loopback", "settings": {"inboundTag": "ordinary"}},
-			{"tag": "dns-out", "protocol": "dns", "settings": {"checkIPv6": true}}
-		]
-	}`, resolver, server, filepath.Base(exe), v6.Port, server)))
-	if err != nil {
-		t.Fatal(err)
-	}
-	built, err := config.Build()
-	if err != nil {
-		t.Fatal(err)
-	}
-	instance, err := core.New(built)
-	if err != nil {
-		t.Fatal(err)
-	}
-	handler := instance.GetFeature(outbound.ManagerType()).(outbound.Manager).GetHandler("dns-out").(*proxyman_outbound.Handler).GetOutbound().(*dns_proxy.Handler)
-	handler.SetIPv6Services(v6, v4, 2*time.Second)
-	if err := instance.Start(); err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { instance.Close() })
-
-	tun := func(source net.Destination) *session.Inbound { return &session.Inbound{Tag: "tun", Source: source} }
-	if n := lookupFrom(t, instance, tun(listed), "mixed.example.test."); n != 1 {
-		t.Fatalf("the first answer, before the check ended, has %d records, want 1", n)
-	}
-	for deadline := time.Now().Add(20 * time.Second); handler.IPv6State("ordinary") != "not reachable"; time.Sleep(5 * time.Millisecond) {
-		if time.Now().After(deadline) {
-			t.Fatalf("public IPv6 for the ordinary route is %q, want %q", handler.IPv6State("ordinary"), "not reachable")
-		}
-	}
-	for _, c := range []struct {
-		asker   string
-		inbound *session.Inbound
-		records int
-	}{
-		{"the listed program", tun(listed), 1},
-		{"a program that is not listed", tun(unlisted), 0},
-		{"a query without a source", &session.Inbound{Tag: "tun"}, 0},
-		{"the listed program again", tun(listed), 1},
+			{"type": "field", "inboundTag": ["ordinary"], "outboundTag": "server"},`, "ordinary"},
+		{"sent by the TUN's own rule", `
+			{"type": "field", "inboundTag": ["tun"], "network": "tcp,udp", "port": 53, "outboundTag": "dns-out"},
+			{"type": "field", "inboundTag": ["tun"], "network": "tcp,udp", "process": [%[1]q], "outboundTag": "direct"},
+			{"type": "field", "inboundTag": ["tun"], "network": "tcp,udp", "process": [%[2]q], "outboundTag": "second-server"},
+			{"type": "field", "inboundTag": ["tun"], "network": "tcp,udp", "outboundTag": "server"},`, "tun"},
 	} {
-		if n := lookupFrom(t, instance, c.inbound, "mixed.example.test."); n != c.records {
-			t.Errorf("after the check, the answer to %s has %d records, want %d", c.asker, n, c.records)
-		}
+		t.Run(layout.name, func(t *testing.T) {
+			v6, v4 := tlsService(t), tlsService(t)
+			server := freePort(t)
+			resolver := aaaaResolver(t, map[string]string{"mixed.example.test.": "2a00:1450:4001::7"})
+			rules := fmt.Sprintf(layout.rules, filepath.Base(exe), "second-server-asker"+filepath.Ext(exe))
+			config, err := serial.DecodeJSONConfig(strings.NewReader(fmt.Sprintf(`{
+				"log": {"loglevel": "warning"},
+				"dns": {"servers": [{"address": "127.0.0.1", "port": %d}]},
+				"inbounds": [{"tag": "server-in", "listen": "127.0.0.1", "port": %d, "protocol": "socks", "settings": {"auth": "noauth"}}],
+				"routing": {"rules": [%s
+					{"type": "field", "inboundTag": ["server-in"], "port": %d, "outboundTag": "block"},
+					{"type": "field", "inboundTag": ["server-in"], "outboundTag": "direct"}
+				]},
+				"outbounds": [
+					{"tag": "direct", "protocol": "freedom"},
+					{"tag": "block", "protocol": "blackhole"},
+					{"tag": "server", "protocol": "socks", "settings": {"servers": [{"address": "127.0.0.1", "port": %d}]}},
+					{"tag": "second-server", "protocol": "socks", "settings": {"servers": [{"address": "127.0.0.1", "port": %d}]}},
+					{"tag": "reentry", "protocol": "loopback", "settings": {"inboundTag": "ordinary"}},
+					{"tag": "dns-out", "protocol": "dns", "settings": {"checkIPv6": true}}
+				]
+			}`, resolver, server, rules, v6.Port, server, server)))
+			if err != nil {
+				t.Fatal(err)
+			}
+			built, err := config.Build()
+			if err != nil {
+				t.Fatal(err)
+			}
+			instance, err := core.New(built)
+			if err != nil {
+				t.Fatal(err)
+			}
+			handler := instance.GetFeature(outbound.ManagerType()).(outbound.Manager).GetHandler("dns-out").(*proxyman_outbound.Handler).GetOutbound().(*dns_proxy.Handler)
+			handler.SetIPv6Services(v6, v4, 2*time.Second)
+			if err := instance.Start(); err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { instance.Close() })
+
+			tun := func(source net.Destination) *session.Inbound { return &session.Inbound{Tag: "tun", Source: source} }
+			if n := lookupFrom(t, instance, tun(listed), "mixed.example.test."); n != 1 {
+				t.Fatalf("the first answer, before the check ended, has %d records, want 1", n)
+			}
+			for deadline := time.Now().Add(20 * time.Second); handler.IPv6State(layout.checked) != "not reachable"; time.Sleep(5 * time.Millisecond) {
+				if time.Now().After(deadline) {
+					t.Fatalf("public IPv6 for the route of %s is %q, want %q", layout.checked, handler.IPv6State(layout.checked), "not reachable")
+				}
+			}
+			for _, c := range []struct {
+				asker   string
+				inbound *session.Inbound
+				records int
+			}{
+				{"the listed program sent direct", tun(listed), 1},
+				{"the program listed with a second server", tun(secondServer), 0},
+				{"a program that is not listed", tun(unlisted), 0},
+				{"a query without a source", &session.Inbound{Tag: "tun"}, 0},
+				{"the listed program sent direct again", tun(listed), 1},
+			} {
+				if n := lookupFrom(t, instance, c.inbound, "mixed.example.test."); n != c.records {
+					t.Errorf("after the check, the answer to %s has %d records, want %d", c.asker, n, c.records)
+				}
+			}
+		})
 	}
 }

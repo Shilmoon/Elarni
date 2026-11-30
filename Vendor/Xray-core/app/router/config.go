@@ -22,8 +22,9 @@ type Rule struct {
 	matchesDomain bool
 	// Elarni: the rule stands for "no rule matched" (RoutingRule.fallback).
 	fallback bool
-	// Elarni: set on a process rule to an outbound tag; true skips the rule for a connection that
-	// matched it, in every pass: the connection's owner serves the rule's loopback proxy (own_proxy.go).
+	// Elarni: set on a process rule whose target leads only to loopback proxies; true skips the rule
+	// for a connection that matched it, in every pass: the connection's owner serves those proxies
+	// (own_proxy.go).
 	skip func(routing.Context) bool
 }
 

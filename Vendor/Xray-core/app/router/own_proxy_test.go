@@ -3,7 +3,9 @@ package router
 import (
 	"context"
 	"fmt"
+	"maps"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -81,14 +83,23 @@ const (
 	fromUnfound
 	fromAndroidUnknown
 	fromProxyOtherCase
+	fromProxyStranger
+	fromReusedPID
+	fromPythonProxy
+	fromPythonWorker
+	fromPythonScript
 )
 
 const (
-	proxyPID = 4242
-	curlPID  = 5151
+	proxyPID  = 4242
+	curlPID   = 5151
+	pythonPID = 6060
 )
 
-var proxyServing = proxyProgram{pid: proxyPID, name: "proxy", path: "/opt/proxy/proxy"}
+var (
+	proxyServing  = proxyProgram{pid: proxyPID, name: "proxy", path: "/opt/proxy/proxy"}
+	pythonServing = proxyProgram{pid: pythonPID, name: "python3", path: "/usr/bin/python3"}
+)
 
 var testOwners = map[net.Port]testOwner{
 	fromProxy:          {proxyPID, "proxy", "/opt/proxy/proxy", nil},
@@ -97,6 +108,36 @@ var testOwners = map[net.Port]testOwner{
 	fromUnfound:        {0, "", "", errors.New("connection not found")},
 	fromAndroidUnknown: {-1, "-1", "", nil},
 	fromProxyOtherCase: {proxyPID + 2, "proxy", "/OPT/Proxy/proxy", nil},
+	fromProxyStranger:  {proxyPID + 3, "proxy", "/opt/proxy/proxy", nil},
+	// the proxy's PID, which a later program holds since the proxy's answer came in
+	fromReusedPID:    {proxyPID, "curl", "/usr/bin/curl", nil},
+	fromPythonProxy:  {pythonPID, "python3", "/usr/bin/python3", nil},
+	fromPythonWorker: {pythonPID + 1, "python3", "/usr/bin/python3", nil},
+	fromPythonScript: {pythonPID + 2, "python3", "/usr/bin/python3", nil},
+}
+
+// testParents is who started each test process: the proxies' workers and the program in other
+// letters are the proxies' children, the stranger and the other script were started by the shell.
+var testParents = map[int]int{
+	proxyPID + 1:  proxyPID,
+	proxyPID + 2:  proxyPID,
+	proxyPID + 3:  1,
+	pythonPID + 1: pythonPID,
+	pythonPID + 2: 1,
+}
+
+// parentsOf makes the parent lookup answer with testParents.
+func parentsOf(t *testing.T) {
+	t.Helper()
+	previous := parentProcess
+	parentProcess = func(pid int) (net.Process, bool) {
+		parent, ok := testParents[pid]
+		if !ok {
+			return net.Process{}, false
+		}
+		return net.Process{PID: parent}, true
+	}
+	t.Cleanup(func() { parentProcess = previous })
 }
 
 // ownersByPort makes the process lookup answer with testOwners and counts its calls.
@@ -181,7 +222,10 @@ func ownProxyRouter(t *testing.T, config *Config, resolver *countingDNS, serves 
 	r.ownProxies.serves = serves
 	r.ownProxies.now = clock.Now
 	// The router holds the socket-owner prefetch while it has process rules.
-	t.Cleanup(func() { r.Close() })
+	t.Cleanup(func() {
+		r.Close()
+		r.ownProxies.refreshes.Wait()
+	})
 	return r
 }
 
@@ -211,11 +255,19 @@ func perAppRules(target isRoutingRule_TargetTag) *Config {
 			{Process: []string{"proxy", "curl", "-1"}, TargetTag: target},
 			{Networks: allNetworks, TargetTag: &RoutingRule_Tag{Tag: "unlisted"}},
 		},
-		BalancingRule: []*BalancingRule{{Tag: "pool", OutboundSelector: []string{"local-proxy"}}},
+		BalancingRule: []*BalancingRule{
+			{Tag: "pool", OutboundSelector: []string{"local-proxy"}},
+			{Tag: "proxies", OutboundSelector: []string{"local-proxy", "other-proxy"}},
+			{Tag: "mixed", OutboundSelector: []string{"local-proxy", "server"}},
+		},
 	}
 }
 
 func toTag(tag string) isRoutingRule_TargetTag { return &RoutingRule_Tag{Tag: tag} }
+
+func toBalancer(tag string) isRoutingRule_TargetTag {
+	return &RoutingRule_BalancingTag{BalancingTag: tag}
+}
 
 // F-12: the user listed proxy.exe with the target 127.0.0.1:1080, where proxy.exe listens, and every
 // connection the proxy opened was sent back to it, about 700 a second, until something ran out. A
@@ -234,18 +286,22 @@ func TestProcessRuleIsSkippedForTheProgramThatServesItsProxy(t *testing.T) {
 		probes int
 	}{
 		{"the proxy's own connection takes the next rule", toTag("local-proxy"), fromProxy, "unlisted", 1},
-		{"a worker of the proxy, the same program in another process, takes the next rule", toTag("local-proxy"), fromProxyWorker, "unlisted", 1},
-		{"the same path in other letters", toTag("local-proxy"), fromProxyOtherCase, sameInOtherCase, 1},
+		{"a worker the proxy started, the same program in another process, takes the next rule", toTag("local-proxy"), fromProxyWorker, "unlisted", 1},
+		{"a child with the same path in other letters", toTag("local-proxy"), fromProxyOtherCase, sameInOtherCase, 1},
+		{"the same program that the proxy did not start keeps the rule", toTag("local-proxy"), fromProxyStranger, "local-proxy", 1},
+		{"the proxy's PID held by another program keeps the rule", toTag("local-proxy"), fromReusedPID, "local-proxy", 1},
 		{"another listed program still goes to the proxy", toTag("local-proxy"), fromCurl, "local-proxy", 1},
 		{"a connection whose owner was not found keeps the rule", toTag("local-proxy"), fromUnfound, "local-proxy", 0},
 		{"Android's unknown owner keeps the rule", toTag("local-proxy"), fromAndroidUnknown, "local-proxy", 0},
 		{"a proxy on another host is no loopback proxy", toTag("remote-proxy"), fromProxy, "remote-proxy", 0},
 		{"a server outbound is no proxy", toTag("server"), fromProxy, "server", 0},
 		{"an outbound that does not exist", toTag("gone"), fromProxy, "gone", 0},
-		{"a balancer's rule is not read", &RoutingRule_BalancingTag{BalancingTag: "pool"}, fromProxy, "local-proxy", 0},
+		{"a balancer that can pick only the proxy", toBalancer("pool"), fromProxy, "unlisted", 1},
+		{"another listed program through that balancer", toBalancer("pool"), fromCurl, "local-proxy", 1},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			lookups := ownersByPort(t)
+			parentsOf(t)
 			servers := newTestServers()
 			r := ownProxyRouter(t, perAppRules(c.target), nil, servers.serves, &testClock{now: time.Unix(1_700_000_000, 0)})
 			if tag := routeTag(t, r, connectionFrom(c.from, nil)); tag != c.tag {
@@ -261,21 +317,160 @@ func TestProcessRuleIsSkippedForTheProgramThatServesItsProxy(t *testing.T) {
 	}
 }
 
-// Rules without a process condition, and balancers' rules, take no guard: their routing costs what
-// it did.
-func TestOnlyProcessRulesToAnOutboundCarryTheGuard(t *testing.T) {
-	config := perAppRules(toTag("local-proxy"))
-	config.Rule = append(config.Rule, &RoutingRule{Process: []string{"curl"}, TargetTag: &RoutingRule_BalancingTag{BalancingTag: "pool"}})
-	r := ownProxyRouter(t, config, nil, newTestServers().serves, &testClock{})
-	rules := *r.rules.Load()
-	if rules[0].skip == nil || rules[1].skip != nil || rules[2].skip != nil {
-		t.Fatalf("guards on the process rule, the catch-all, the balancer's rule: %t %t %t", rules[0].skip != nil, rules[1].skip != nil, rules[2].skip != nil)
+// A balancer of loopback proxies is skipped only for the program that serves every one of them:
+// for another program its pick could still be that program's own port.
+func TestBalancerRuleIsSkippedForTheProgramThatServesAllItsProxies(t *testing.T) {
+	other := proxyProgram{pid: 777, name: "other", path: "/opt/other/other"}
+	for _, c := range []struct {
+		name  string
+		other proxyProgram
+		tags  []string
+	}{
+		{"the program serves both proxies", proxyServing, []string{"unlisted"}},
+		{"another program serves one of them", other, []string{"local-proxy", "other-proxy"}},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			ownersByPort(t)
+			servers := newTestServers()
+			servers.set(otherProxy, &c.other)
+			r := ownProxyRouter(t, perAppRules(toBalancer("proxies")), nil, servers.serves, &testClock{now: time.Unix(1_700_000_000, 0)})
+			if tag := routeTag(t, r, connectionFrom(fromProxy, nil)); !slices.Contains(c.tags, tag) {
+				t.Errorf("routed to %s, want one of %v", tag, c.tags)
+			}
+		})
 	}
+}
+
+// Rules without a process condition take no guard, nor do process rules whose target can lead to
+// anything but loopback proxies: their routing costs what it did.
+func TestOnlyProcessRulesToLoopbackProxiesCarryTheGuard(t *testing.T) {
+	config := perAppRules(toTag("local-proxy"))
+	config.Rule = append(config.Rule,
+		&RoutingRule{Process: []string{"curl"}, TargetTag: toBalancer("pool")},
+		&RoutingRule{Process: []string{"curl"}, TargetTag: toBalancer("proxies")},
+		&RoutingRule{Process: []string{"curl"}, TargetTag: toBalancer("mixed")},
+		&RoutingRule{Process: []string{"curl"}, TargetTag: toTag("server")},
+	)
+	names := []string{"the process rule", "the catch-all", "a balancer of the proxy", "a balancer of two proxies", "a balancer of a proxy and a server", "a process rule to a server"}
+	want := []bool{true, false, true, true, false, false}
+	r := ownProxyRouter(t, config, nil, newTestServers().serves, &testClock{})
+	check := func(when string) {
+		t.Helper()
+		for i, rule := range *r.rules.Load() {
+			if guarded := rule.skip != nil; guarded != want[i] {
+				t.Errorf("%s: %s guarded: %t, want %t", when, names[i], guarded, want[i])
+			}
+		}
+	}
+	check("loaded")
 	if err := r.ReloadRules(config, false); err != nil {
 		t.Fatal(err)
 	}
-	if rules := *r.rules.Load(); rules[0].skip == nil {
-		t.Fatal("a reload dropped the guard")
+	check("reloaded")
+
+	// A balancer can also pick its fallback. Built here, as one with a fallback needs a running
+	// core's observatory.
+	for _, c := range []struct {
+		name      string
+		selectors []string
+		fallback  string
+		guarded   bool
+	}{
+		{"a fallback to a server", []string{"local-proxy"}, "server", false},
+		{"a fallback to the proxy", []string{"local-proxy"}, "local-proxy", true},
+		{"nothing to select, a fallback to the proxy", nil, "local-proxy", true},
+		{"nothing to select, no fallback: the first outbound", nil, "", false},
+	} {
+		rule := &Rule{matchesProcess: true, Balancer: &Balancer{selectors: c.selectors, ohm: ownProxyHandlers(), fallbackTag: c.fallback}}
+		r.ownProxies.guard(rule)
+		if guarded := rule.skip != nil; guarded != c.guarded {
+			t.Errorf("%s: guarded %t, want %t", c.name, guarded, c.guarded)
+		}
+	}
+}
+
+// The core adds its outbounds after the router loaded its rules: the guard is settled when the
+// router starts, and the rules that decisions may already use are replaced, not changed.
+func TestTheGuardIsSettledWhenTheRouterStarts(t *testing.T) {
+	ownersByPort(t)
+	handlers := testHandlers{}
+	r := new(Router)
+	common.Must(r.Init(context.Background(), perAppRules(toTag("local-proxy")), &countingDNS{}, handlers, nil))
+	t.Cleanup(func() { r.Close() })
+	r.ownProxies.serves = newTestServers().serves
+	r.ownProxies.now = (&testClock{now: time.Unix(1_700_000_000, 0)}).Now
+	loaded := *r.rules.Load()
+	if loaded[0].skip != nil {
+		t.Fatal("the process rule is guarded before its outbound exists")
+	}
+	maps.Copy(handlers, ownProxyHandlers())
+	common.Must(r.Start())
+	if (*r.rules.Load())[0].skip == nil {
+		t.Fatal("the process rule is not guarded once the router started")
+	}
+	if loaded[0].skip != nil {
+		t.Error("the rule in use was changed")
+	}
+	if tag := routeTag(t, r, connectionFrom(fromProxy, nil)); tag != "unlisted" {
+		t.Errorf("the proxy's own connection routed to %s, want unlisted", tag)
+	}
+}
+
+// The proxy runs under an interpreter: its workers are the interpreter too, and so is every other
+// script on the device. Only the proxy and what it started skip its rule.
+func TestOtherScriptsOfTheProxysInterpreterKeepTheRule(t *testing.T) {
+	for _, c := range []struct {
+		name string
+		from net.Port
+		tag  string
+	}{
+		{"the proxy", fromPythonProxy, "unlisted"},
+		{"a worker the proxy started", fromPythonWorker, "unlisted"},
+		{"another script", fromPythonScript, "local-proxy"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			ownersByPort(t)
+			parentsOf(t)
+			servers := newTestServers()
+			servers.set(localProxy, &pythonServing)
+			config := &Config{Rule: []*RoutingRule{
+				{Process: []string{"python3"}, TargetTag: toTag("local-proxy")},
+				{Networks: allNetworks, TargetTag: toTag("unlisted")},
+			}}
+			r := ownProxyRouter(t, config, nil, servers.serves, &testClock{now: time.Unix(1_700_000_000, 0)})
+			if tag := routeTag(t, r, connectionFrom(c.from, nil)); tag != c.tag {
+				t.Errorf("routed to %s, want %s", tag, c.tag)
+			}
+		})
+	}
+}
+
+// Which process is the proxy: the probed PID unless the owner's path says that PID now runs another
+// program; a process the proxy started with the same executable; without paths (Android), the PID.
+func TestTheProxyProgramIsItsProcessAndWhatItStarted(t *testing.T) {
+	parentsOf(t)
+	for _, c := range []struct {
+		name    string
+		program proxyProgram
+		pid     int
+		path    string
+		runs    bool
+	}{
+		{"the probed process", proxyServing, proxyPID, "/opt/proxy/proxy", true},
+		{"the probed PID without a path", proxyServing, proxyPID, "", true},
+		{"a probe without a path", proxyProgram{pid: proxyPID, name: "proxy"}, proxyPID, "/opt/proxy/proxy", true},
+		{"the probed PID in another program", proxyServing, proxyPID, "/usr/bin/curl", false},
+		{"a child with the same path", proxyServing, proxyPID + 1, "/opt/proxy/proxy", true},
+		{"a child with another path", proxyServing, proxyPID + 1, "/usr/bin/curl", false},
+		{"a child without a path", proxyServing, proxyPID + 1, "", false},
+		{"the same path, started by another", proxyServing, proxyPID + 3, "/opt/proxy/proxy", false},
+		{"the same path, parent unknown", proxyServing, 9999, "/opt/proxy/proxy", false},
+		{"no owner", proxyServing, 0, "/opt/proxy/proxy", false},
+		{"Android's unknown owner", proxyProgram{pid: -1, name: "-1"}, -1, "", false},
+	} {
+		if runs := c.program.runs(c.pid, c.path); runs != c.runs {
+			t.Errorf("%s: runs %t, want %t", c.name, runs, c.runs)
+		}
 	}
 }
 
@@ -309,8 +504,8 @@ func (w *warningsTap) count(part string) int {
 	return n
 }
 
-// Who serves a proxy is kept for 15 seconds, "nobody" for 1 second, and the user is told once per
-// 15 seconds per proxy.
+// Who serves a proxy stands for 15 seconds, "nobody" for 1 second; an older answer is used once
+// more while it is asked again. The user is told once per 15 seconds per proxy.
 func TestTheProgramServingAProxyIsAskedAgainWhenItsAnswerAges(t *testing.T) {
 	ownersByPort(t)
 	warnings := tapWarnings(t)
@@ -324,6 +519,7 @@ func TestTheProgramServingAProxyIsAskedAgainWhenItsAnswerAges(t *testing.T) {
 		if got := routeTag(t, r, connectionFrom(fromProxy, nil)); got != tag {
 			t.Errorf("%s: routed to %s, want %s", name, got, tag)
 		}
+		r.ownProxies.refreshes.Wait()
 		if got := servers.asked(localProxy); got != probes {
 			t.Errorf("%s: %d probes, want %d", name, got, probes)
 		}
@@ -336,12 +532,15 @@ func TestTheProgramServingAProxyIsAskedAgainWhenItsAnswerAges(t *testing.T) {
 	step("an answer 15 s old is asked again", time.Second, "unlisted", 2, 2)
 	servers.set(localProxy, nil)
 	step("still kept when the proxy stops", 14*time.Second, "unlisted", 2, 2)
-	step("nobody serves it", time.Second, "local-proxy", 3, 2)
-	step("nobody is kept for a second", 900*time.Millisecond, "local-proxy", 3, 2)
-	step("and asked again after it", 100*time.Millisecond, "local-proxy", 4, 2)
+	step("used once more while asked again", time.Second, "unlisted", 3, 3)
+	step("nobody serves it", 0, "local-proxy", 3, 3)
+	step("nobody is kept for a second", 900*time.Millisecond, "local-proxy", 3, 3)
+	step("and asked again after it", 100*time.Millisecond, "local-proxy", 4, 3)
 	servers.set(localProxy, &proxyServing)
-	step("the proxy is back, told again 15 s after the last time", time.Second, "unlisted", 5, 3)
-	step("not told again within 15 s", 13*time.Second, "unlisted", 5, 3)
+	step("the proxy is back, nobody is used once more", time.Second, "local-proxy", 5, 3)
+	step("the proxy's answer is in", 0, "unlisted", 5, 3)
+	step("not told again within 15 s", 12*time.Second, "unlisted", 5, 3)
+	step("told again 15 s after the last time", time.Second, "unlisted", 5, 4)
 	warnings.mu.Lock()
 	defer warnings.mu.Unlock()
 	if len(warnings.messages) == 0 || !strings.Contains(warnings.messages[0], "/opt/proxy/proxy") || !strings.Contains(warnings.messages[0], localProxy.NetAddr()) {
@@ -416,6 +615,70 @@ func TestConcurrentDecisionsShareOneProbe(t *testing.T) {
 	}
 	if probes := servers.asked(localProxy); probes != 1 {
 		t.Errorf("%d probes for %d concurrent decisions, want 1", probes, decisions)
+	}
+}
+
+// An answer that aged is used while one probe asks again in the background: decisions do not wait
+// for that probe, and they do not start one each.
+func TestAnAgedAnswerIsUsedWhileItIsAskedAgain(t *testing.T) {
+	ownersByPort(t)
+	clock := &testClock{now: time.Unix(1_700_000_000, 0)}
+	servers := newTestServers()
+	var probes atomic.Int32
+	asking, release := make(chan struct{}), make(chan struct{})
+	serves := func(server net.Destination) (proxyProgram, bool) {
+		if probes.Add(1) == 2 {
+			close(asking)
+			<-release
+		}
+		return servers.serves(server)
+	}
+	r := ownProxyRouter(t, perAppRules(toTag("local-proxy")), nil, serves, clock)
+	if tag := routeTag(t, r, connectionFrom(fromProxy, nil)); tag != "unlisted" {
+		t.Fatalf("the proxy's own connection routed to %s, want unlisted", tag)
+	}
+	clock.advance(proxyOwnerFresh)
+	servers.set(localProxy, nil)
+
+	const decisions = 16
+	tags := make(chan string, decisions)
+	var wg sync.WaitGroup
+	for range decisions {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			tags <- routeTag(t, r, connectionFrom(fromProxy, nil))
+		}()
+	}
+	decided := make(chan struct{})
+	go func() {
+		wg.Wait()
+		close(decided)
+	}()
+	select {
+	case <-decided:
+	case <-time.After(10 * time.Second):
+		close(release)
+		t.Fatal("decisions waited for the probe of an aged answer")
+	}
+	select {
+	case <-asking:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the aged answer was not asked again")
+	}
+	close(tags)
+	for tag := range tags {
+		if tag != "unlisted" {
+			t.Errorf("a decision during the probe routed to %s, want unlisted by the old answer", tag)
+		}
+	}
+	close(release)
+	r.ownProxies.refreshes.Wait()
+	if n := probes.Load(); n != 2 {
+		t.Errorf("%d probes, want 2: one more for all decisions with the aged answer", n)
+	}
+	if tag := routeTag(t, r, connectionFrom(fromProxy, nil)); tag != "local-proxy" {
+		t.Errorf("after the probe routed to %s, want local-proxy: nobody serves the proxy now", tag)
 	}
 }
 

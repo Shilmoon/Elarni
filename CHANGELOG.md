@@ -107,16 +107,19 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
   closes them as before. A kept connection needs the reverse-path filter in loose mode or off
   (`rp_filter` 2 or 0, the default on Debian, Ubuntu and Fedora); in strict mode it stops getting
   answers.
-- **A listed app on a target of its own keeps IPv6 in DNS answers.** With the IP type
+- **A listed app that connects directly keeps IPv6 in DNS answers.** With the IP type
   "Automatic", Elarni's DNS leaves public IPv6 addresses out of its answers while the server
-  has no IPv6. It did so also for an app that per-app routing sends direct or to another server,
-  so such an app lost the IPv6 its own target could reach. An app that a per-app rule lists and
-  that asks DNS itself now keeps those addresses unless its own target is that server. Queries
-  the system resolver makes for apps are judged by normal routing as before.
+  has no IPv6. It did so also for an app that per-app routing sends direct, so such an app lost
+  the IPv6 its own network could reach. An app that a per-app rule sends direct (Bypass, or the
+  target Direct) and that asks DNS itself now keeps those addresses. An app listed with another
+  server or a local proxy still gets answers without them, unless Elarni found IPv6 working
+  through that target: Elarni cannot tell whether it has IPv6. Queries the system resolver
+  makes for apps are judged by normal routing as before.
 - **Per-app routing: a local proxy listed with its own port as its target no longer loops.**
   Every connection the proxy opened was sent back to it, about 700 a second, until something ran
-  out. Its connections, and those of other copies of the same program, now follow the rule for
-  apps that are not listed, and the log says so.
+  out. Its connections, and those of the worker processes it starts from the same program, now
+  follow the rule for apps that are not listed, and the log says so. Other processes of the same
+  program, such as other scripts run by the same Python, keep the app's rule.
 - Windows and Linux name the local proxy port that cannot be used, and why: Windows refuses ports
   in the ranges Hyper-V, WSL or Docker reserve, which can include the default ports, and ports
   another program holds. Connect, saved connections that start with Elarni, Troubleshoot

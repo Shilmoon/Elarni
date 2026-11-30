@@ -12,7 +12,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"strconv"
 	"testing"
 	"time"
 
@@ -124,55 +123,69 @@ func linkLocalLoopback(t *testing.T) *net.Interface {
 	return nil
 }
 
-// otherInterface returns an interface of this Mac other than lo0.
-func otherInterface(t *testing.T, lo0 *net.Interface) net.Interface {
-	t.Helper()
-	interfaces, err := net.Interfaces()
-	if err != nil {
-		t.Fatal(err)
-	}
-	for _, other := range interfaces {
-		if other.Index != lo0.Index {
-			return other
-		}
-	}
-	t.Fatal("no interface besides lo0")
-	return net.Interface{}
+// darwinEmbedded returns address as XNU keeps it in a socket table, with the interface index in
+// bytes 2-3.
+func darwinEmbedded(address string, index uint16) [16]byte {
+	ip := netip.MustParseAddr(address).As16()
+	binary.BigEndian.PutUint16(ip[2:], index)
+	return ip
 }
 
+func darwinPlain(address string) [16]byte { return netip.MustParseAddr(address).As16() }
+
 // XNU keeps the interface index of a link-local or interface/link-local multicast address in
-// the address's bytes 2-3, so fe80::1 on lo0 (index 1) is fe80:1::1 in the socket table. The
-// owner of such a socket is found for the address as the system reports it, and for that address
-// on its own interface, not on another; every other address compares whole.
+// the address's bytes 2-3, so fe80::1 on lo0 (index 1) is fe80:1::1 in the socket table. Such an
+// address matches the address as the system reports it, whatever interface index the table
+// carries (routing asks with a packet's address, which names no interface); every other address
+// compares whole. The tables are built here, so no interface of this host is needed.
 func TestDarwinSocketTableScopedAddresses(t *testing.T) {
-	lo0 := linkLocalLoopback(t)
-	other := otherInterface(t, lo0)
-	index := uint16(lo0.Index)
-	embedded := func(address string, index uint16) [16]byte {
-		ip := netip.MustParseAddr(address).As16()
-		binary.BigEndian.PutUint16(ip[2:], index)
-		return ip
+	for _, tc := range []struct {
+		name    string
+		raw     [16]byte
+		address string
+		scoped  bool
+		matches bool
+	}{
+		{"link-local on index 1", darwinEmbedded("fe80::1", 1), "fe80::1", true, true},
+		{"link-local on index 7", darwinEmbedded("fe80::1", 7), "fe80::1", true, true},
+		{"link-local on index 0x1234", darwinEmbedded("fe80::1", 0x1234), "fe80::1", true, true},
+		{"link-local without an index", darwinPlain("fe80::1"), "fe80::1", true, true},
+		{"upper link-local prefix", darwinEmbedded("febf::1", 3), "febf::1", true, true},
+		{"another link-local address", darwinEmbedded("fe80::1", 1), "fe80::2", true, false},
+		{"asked with bytes 2-3 set", darwinEmbedded("fe80::1", 1), "fe80:1::1", true, false},
+		{"site-local unicast compares whole", darwinEmbedded("fec0::1", 1), "fec0::1", false, false},
+		{"global compares whole", darwinEmbedded("2001:db8::1", 1), "2001:db8::1", false, false},
+		{"global", darwinPlain("2001:db8::1"), "2001:db8::1", false, true},
+		{"interface-local group", darwinEmbedded("ff01::1", 4), "ff01::1", true, true},
+		{"interface-local group with flags", darwinEmbedded("ff11::1", 4), "ff11::1", true, true},
+		{"link-local group", darwinEmbedded("ff02::fb", 4), "ff02::fb", true, true},
+		{"transient link-local group", darwinEmbedded("ff12::1:3", 4), "ff12::1:3", true, true},
+		{"unicast-prefix-based group", darwinPlain("ff32:40:fd00::1"), "ff32:40:fd00::1", false, true},
+		{"unicast-prefix-based group compares whole", darwinPlain("ff32:40:fd00::1"), "ff32:0:fd00::1", false, false},
+		{"site-local group compares whole", darwinEmbedded("ff05::1", 4), "ff05::1", false, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if scoped := darwinScopeEmbedded(tc.raw[:]); scoped != tc.scoped {
+				t.Fatalf("darwinScopeEmbedded(%x) = %t; want %t", tc.raw, scoped, tc.scoped)
+			}
+			if matches := darwinAddrMatches(tc.raw[:], netip.MustParseAddr(tc.address)); matches != tc.matches {
+				t.Fatalf("darwinAddrMatches(%x, %s) = %t; want %t", tc.raw, tc.address, matches, tc.matches)
+			}
+		})
 	}
-	plain := func(address string) [16]byte { return netip.MustParseAddr(address).As16() }
-	local := darwinIPv6Table(unix.IPPROTO_TCP, embedded("fe80::1", index), plain("2001:db8::9"), 0x1234, 443)
-	foreign := darwinIPv6Table(unix.IPPROTO_TCP, plain("2001:db8::2"), embedded("fe80::9", index), 0x1234, 443)
+	const index = 7
+	local := darwinIPv6Table(unix.IPPROTO_TCP, darwinEmbedded("fe80::1", index), darwinPlain("2001:db8::9"), 0x1234, 443)
+	foreign := darwinIPv6Table(unix.IPPROTO_TCP, darwinPlain("2001:db8::2"), darwinEmbedded("fe80::9", index), 0x1234, 443)
 	for _, tc := range []struct {
 		name     string
 		table    []byte
 		src, dst string
 		pid      int32
 	}{
-		{"local without a zone", local, "fe80::1", "2001:db8::9", 123},
-		{"local on its interface", local, "fe80::1%lo0", "2001:db8::9", 123},
-		{"local on its interface by number", local, "fe80::1%" + strconv.Itoa(lo0.Index), "2001:db8::9", 123},
-		{"local on another interface", local, "fe80::1%" + other.Name, "2001:db8::9", 0},
-		{"local on another interface by number", local, "fe80::1%" + strconv.Itoa(other.Index), "2001:db8::9", 0},
-		{"local with a zone that names no interface", local, "fe80::1%elarni-none0", "2001:db8::9", 123},
+		{"scoped local", local, "fe80::1", "2001:db8::9", 123},
 		{"another local address", local, "fe80::2", "2001:db8::9", 0},
 		{"global foreign compares whole", local, "fe80::1", "2001::9", 0},
-		{"foreign without a zone", foreign, "2001:db8::2", "fe80::9", 123},
-		{"foreign on its interface", foreign, "2001:db8::2", "fe80::9%lo0", 123},
-		{"foreign on another interface", foreign, "2001:db8::2", "fe80::9%" + other.Name, 0},
+		{"scoped foreign", foreign, "2001:db8::2", "fe80::9", 123},
 		{"another foreign address", foreign, "2001:db8::2", "fe80::8", 0},
 		{"global local compares whole", foreign, "2001::2", "fe80::9", 0},
 	} {
@@ -191,16 +204,15 @@ func TestDarwinSocketTableScopedAddresses(t *testing.T) {
 		foreign     [16]byte
 		pid         int32
 	}{
-		{"link-local group", "ff02::fb", embedded("ff02::fb", index), 123},
-		{"link-local group on another interface", "ff02::fb%" + other.Name, embedded("ff02::fb", index), 0},
-		{"transient link-local group", "ff12::1:3", embedded("ff12::1:3", index), 123},
-		{"interface-local group", "ff01::1", embedded("ff01::1", index), 123},
-		{"unicast-prefix-based group", "ff32:40:fd00::1", plain("ff32:40:fd00::1"), 123},
-		{"unicast-prefix-based group compares whole", "ff32:0:fd00::1", plain("ff32:40:fd00::1"), 0},
-		{"site-local group compares whole", "ff05::1", embedded("ff05::1", index), 0},
+		{"link-local group", "ff02::fb", darwinEmbedded("ff02::fb", index), 123},
+		{"transient link-local group", "ff12::1:3", darwinEmbedded("ff12::1:3", index), 123},
+		{"interface-local group", "ff01::1", darwinEmbedded("ff01::1", index), 123},
+		{"unicast-prefix-based group", "ff32:40:fd00::1", darwinPlain("ff32:40:fd00::1"), 123},
+		{"unicast-prefix-based group compares whole", "ff32:0:fd00::1", darwinPlain("ff32:40:fd00::1"), 0},
+		{"site-local group compares whole", "ff05::1", darwinEmbedded("ff05::1", index), 0},
 	} {
-		t.Run(tc.name, func(t *testing.T) {
-			table := darwinIPv6Table(unix.IPPROTO_UDP, embedded("fe80::1", index), tc.foreign, 0x1234, 5353)
+		t.Run("UDP to a "+tc.name, func(t *testing.T) {
+			table := darwinIPv6Table(unix.IPPROTO_UDP, darwinEmbedded("fe80::1", index), tc.foreign, 0x1234, 5353)
 			pid, err := darwinSocketPID(table, "udp", netip.MustParseAddr("fe80::1"), 0x1234, netip.MustParseAddr(tc.group), 5353)
 			if pid != tc.pid || err != nil {
 				t.Fatalf("pid=%d err=%v; want pid=%d", pid, err, tc.pid)
@@ -255,8 +267,7 @@ func TestFindProcessLinkLocalChild(t *testing.T) {
 // Another program's sockets on the link-local fe80::1%lo0 belong to it: a TCP connection, a
 // connected UDP socket and an unconnected UDP socket bound to that address.
 func TestFindProcessOfLinkLocalSockets(t *testing.T) {
-	lo0 := linkLocalLoopback(t)
-	other := otherInterface(t, lo0)
+	linkLocalLoopback(t)
 	listener, err := net.Listen("tcp", "[fe80::1%lo0]:0")
 	if err != nil {
 		t.Fatal(err)
@@ -328,20 +339,6 @@ func TestFindProcessOfLinkLocalSockets(t *testing.T) {
 		if err != nil || pid != cmd.Process.Pid || name != filepath.Base(executable) {
 			t.Errorf("%s from %s attributed to pid=%d name=%s err=%v; want pid=%d name=%s",
 				c.name, source, pid, name, err, cmd.Process.Pid, filepath.Base(executable))
-			continue
-		}
-		// With the zone: the socket's own interface finds it, another does not.
-		table, err := darwinSocketTables[c.network].get()
-		if err != nil {
-			t.Fatal(err)
-		}
-		target := netip.MustParseAddr("fe80::1%lo0")
-		if pid, err := darwinSocketPID(table, c.network, source.Addr(), source.Port(), target, targetPort[c.network]); err != nil || pid != int32(cmd.Process.Pid) {
-			t.Errorf("%s from %s: pid=%d err=%v; want %d", c.name, source, pid, err, cmd.Process.Pid)
-		}
-		elsewhere := source.Addr().WithZone(other.Name)
-		if pid, err := darwinSocketPID(table, c.network, elsewhere, source.Port(), target, targetPort[c.network]); err != nil || pid != 0 {
-			t.Errorf("%s from %s found on %s: pid=%d err=%v", c.name, source, other.Name, pid, err)
 		}
 	}
 }

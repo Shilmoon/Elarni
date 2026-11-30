@@ -212,7 +212,8 @@ func (h *Handler) Process(ctx context.Context, link *transport.Link, d internet.
 	srcNetwork := ob.Target.Network
 	inboundTag := ""
 	// Elarni: who asks, for the IPv6 check. The query's socket sent it to the address the
-	// dispatcher was given, before any sniffing changed the target.
+	// dispatcher was given, before any sniffing changed the target. A query that no loopback
+	// re-entered, as Windows and Linux send the TUN's here, came in by its own inbound.
 	var asker dnsAsker
 	if inbound := session.InboundFromContext(ctx); inbound != nil {
 		inboundTag = inbound.Tag
@@ -220,7 +221,11 @@ func (h *Handler) Process(ctx context.Context, link *transport.Link, d internet.
 		if ob.OriginalTarget.IsValid() {
 			server = ob.OriginalTarget
 		}
-		asker = dnsAsker{tag: inbound.OriginTag, source: inbound.Source, network: srcNetwork, server: server}
+		origin := inbound.OriginTag
+		if origin == "" {
+			origin = inbound.Tag
+		}
+		asker = dnsAsker{tag: origin, source: inbound.Source, network: srcNetwork, server: server}
 	}
 
 	dest := ob.Target

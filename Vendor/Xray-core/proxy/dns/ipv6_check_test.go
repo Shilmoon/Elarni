@@ -20,6 +20,7 @@ import (
 	"github.com/xtls/xray-core/features/routing"
 	routing_session "github.com/xtls/xray-core/features/routing/session"
 	"github.com/xtls/xray-core/proxy"
+	"github.com/xtls/xray-core/proxy/freedom"
 	"github.com/xtls/xray-core/transport/internet"
 	"golang.org/x/net/dns/dnsmessage"
 )
@@ -505,12 +506,15 @@ func testAsker(port net.Port) dnsAsker {
 // Elarni: per-app routing sends a listed program by its own target, but every DNS query comes in
 // by the ordinary route. The check found that route without IPv6 and took the public IPv6 out of
 // every answer, so a listed program whose own target carries IPv6 lost it. An address stays for
-// an asker whose first routing decision a rule that matches its program took, when that route does
-// not end at the outbound without IPv6. A catch-all that takes every other program, the system
-// resolver too, does not speak for the asker, and an asker that routing cannot be asked for is
-// answered as before. Routing is asked only for an address about to be dropped, once per answer.
+// an asker whose first routing decision a rule that matches its program took, when that route
+// ends at an outbound that connects directly or at one the check found reaching IPv6. Another
+// server or a local proxy is not known to carry IPv6 and is answered as the route without it;
+// so is a direct route that the check found without IPv6 for another inbound. A catch-all that
+// takes every other program, the system resolver too, does not speak for the asker, and an asker
+// that routing cannot be asked for is answered as before. Routing is asked only for an address
+// about to be dropped, once per answer.
 func TestAnAskerKeepsTheIPv6ThatTheRuleOfItsProgramCarries(t *testing.T) {
-	const listed, unlisted, listedToTheServer = 50001, 50002, 50003
+	const listed, unlisted, listedToTheServer, listedToAnotherServer, listedToALocalProxy, listedToAProbedServer = 50001, 50002, 50003, 50004, 50005, 50006
 	public, other, lan := net.ParseIP("2a00:1450:4001::7"), net.ParseIP("2a00:1450:4001::8"), net.ParseIP("fd00::7")
 	route := &fakeRoute{meets: withoutIPv6, via: func(_ string, _ net.Destination, name string) string {
 		if name == "direct.test" {
@@ -520,26 +524,32 @@ func TestAnAskerKeepsTheIPv6ThatTheRuleOfItsProgramCarries(t *testing.T) {
 	}}
 	check := testIPv6Check(t, route)
 	lookups, routes := 0, 0
-	check.ownRoute = func(from dnsAsker) func(net.Destination, string) (string, bool) {
+	check.ownRoute = func(from dnsAsker) func(net.Destination, string) askerRoute {
 		lookups++
 		if from.tag != "tun" || from.network != net.Network_UDP || from.server != testAsker(0).server {
 			t.Errorf("the asker is %+v", from)
 		}
-		return func(dest net.Destination, name string) (string, bool) {
+		return func(dest net.Destination, name string) askerRoute {
 			routes++
 			if dest.Network != net.Network_TCP || dest.Port != 443 || name != "example.test" {
 				t.Errorf("the asker's route to %v for %q was asked", dest, name)
 			}
 			switch from.source.Port {
 			case listed:
-				return "direct", true
+				return askerRoute{outbound: "direct", direct: true, byProcess: true}
 			case unlisted:
-				return "direct", false
+				return askerRoute{outbound: "direct", direct: true}
 			case listedToTheServer:
-				return "proxy", true
+				return askerRoute{outbound: "proxy", byProcess: true}
+			case listedToAnotherServer:
+				return askerRoute{outbound: "elarni-app-second", byProcess: true}
+			case listedToALocalProxy:
+				return askerRoute{outbound: "elarni-app-local-proxy", byProcess: true}
+			case listedToAProbedServer:
+				return askerRoute{outbound: "with-ipv6", byProcess: true}
 			}
 			t.Errorf("the route of %v was asked", from.source)
-			return "", false
+			return askerRoute{}
 		}
 	}
 	ask := func(from dnsAsker, domain string, ips ...net.IP) []net.IP {
@@ -552,29 +562,48 @@ func TestAnAskerKeepsTheIPv6ThatTheRuleOfItsProgramCarries(t *testing.T) {
 	if state := settled(t, check, "apps"); state != ipv6Dead {
 		t.Fatalf("IPv6 is %v, want %v", state, ipv6Dead)
 	}
+	// the check found IPv6 through "with-ipv6" for the traffic of another inbound
+	check.mu.Lock()
+	check.routes["other-apps"] = &ipv6Route{state: ipv6Alive, outbound: "with-ipv6", checked: check.now()}
+	check.mu.Unlock()
+	answers := func(name string, from dnsAsker, want []net.IP) {
+		t.Helper()
+		lookups, routes = 0, 0
+		got := ask(from, "Example.Test.", public, other, lan)
+		if !slices.EqualFunc(got, want, net.IP.Equal) || lookups != 1 || routes != 2 {
+			t.Errorf("%s: the answer is %v after %d lookups and %d routes, want %v after 1 and 2", name, got, lookups, routes, want)
+		}
+	}
 	for _, c := range []struct {
 		name string
 		from dnsAsker
 		want []net.IP
 	}{
-		{"a listed program on a target of its own", testAsker(listed), []net.IP{public, other, lan}},
+		{"a listed program sent direct", testAsker(listed), []net.IP{public, other, lan}},
 		{"a program the catch-all sends to the same target", testAsker(unlisted), []net.IP{lan}},
 		{"a listed program sent to the server without IPv6", testAsker(listedToTheServer), []net.IP{lan}},
+		{"a listed program sent to another server", testAsker(listedToAnotherServer), []net.IP{lan}},
+		{"a listed program sent to a local proxy", testAsker(listedToALocalProxy), []net.IP{lan}},
+		{"a listed program sent to a server the check found with IPv6", testAsker(listedToAProbedServer), []net.IP{public, other, lan}},
 	} {
-		lookups, routes = 0, 0
-		got := ask(c.from, "Example.Test.", public, other, lan)
-		if !slices.EqualFunc(got, c.want, net.IP.Equal) || lookups != 1 || routes != 2 {
-			t.Errorf("%s: the answer is %v after %d lookups and %d routes, want %v after 1 and 2", c.name, got, lookups, routes, c.want)
-		}
+		answers(c.name, c.from, c.want)
 	}
+	// the check found no IPv6 through "direct" for the traffic of a third inbound
+	check.mu.Lock()
+	check.routes["direct-apps"] = &ipv6Route{state: ipv6Dead, outbound: "direct", checked: check.now()}
+	check.mu.Unlock()
+	answers("a listed program sent direct, which has no IPv6", testAsker(listed), []net.IP{lan})
+	check.mu.Lock()
+	delete(check.routes, "direct-apps")
+	check.mu.Unlock()
 
 	lookups, routes = 0, 0
-	withoutOrigin, withoutSource := testAsker(listed), testAsker(listed)
-	withoutOrigin.tag, withoutSource.source = "", net.Destination{}
+	withoutTag, withoutSource := testAsker(listed), testAsker(listed)
+	withoutTag.tag, withoutSource.source = "", net.Destination{}
 	for _, c := range []struct {
 		name string
 		from dnsAsker
-	}{{"no asker", dnsAsker{}}, {"no loopback re-entered", withoutOrigin}, {"no source", withoutSource}} {
+	}{{"no asker", dnsAsker{}}, {"no inbound", withoutTag}, {"no source", withoutSource}} {
 		if got := ask(c.from, "example.test.", public); len(got) != 0 {
 			t.Errorf("%s: the answer is %v, want an empty one", c.name, got)
 		}
@@ -622,28 +651,33 @@ func (fakeDecision) GetRuleTag() string             { return "" }
 func (d fakeDecision) MatchedProcess() bool         { return d.byProcess }
 
 // fakeOutbounds has an outbound for every tag; those in loopbacks re-enter routing as the
-// inbound they name
+// inbound they name, and those in direct are freedom outbounds
 type fakeOutbounds struct {
 	outbound.Manager
 	loopbacks map[string]string
+	direct    map[string]bool
 }
 
 func (m fakeOutbounds) GetHandler(tag string) outbound.Handler {
-	return fakeOutbound{tag: tag, next: m.loopbacks[tag]}
+	return fakeOutbound{tag: tag, next: m.loopbacks[tag], direct: m.direct[tag]}
 }
 
 type fakeOutbound struct {
 	outbound.Handler
 	tag, next string
+	direct    bool
 }
 
 func (o fakeOutbound) Tag() string { return o.tag }
 
 func (o fakeOutbound) GetOutbound() proxy.Outbound {
-	if o.next == "" {
-		return nil
+	switch {
+	case o.direct:
+		return &freedom.Handler{}
+	case o.next != "":
+		return fakeLoopback{next: o.next}
 	}
-	return fakeLoopback{next: o.next}
+	return nil
 }
 
 type fakeLoopback struct {
@@ -655,10 +689,11 @@ func (l fakeLoopback) InboundTag() string { return l.next }
 
 // Elarni: the asker's own route is asked as the dispatcher routes the asker's traffic: from the
 // inbound the query first came in by, with the query socket's source, on through loopbacks, with
-// the program that owns that socket. The process rules get the program from one lookup of the
-// query's own socket, for every address of an answer: the destination routing is asked for is
-// not one the asker connected to. Only routing with process rules makes it look up anything, and
-// an asker whose program was not found is not routed.
+// the program that owns that socket, and it tells whether its outbound connects directly. The
+// process rules get the program from one lookup of the query's own socket, for every address of
+// an answer: the destination routing is asked for is not one the asker connected to. Only routing
+// with process rules makes it look up anything, and an asker whose program was not found is not
+// routed.
 func TestTheOwnRouteOfAnAskerIsThatOfTheProgramBehindItsSocket(t *testing.T) {
 	var lookups []string
 	find := func(network, srcIP string, srcPort uint16, dstIP string, dstPort uint16) (int, string, string, error) {
@@ -668,6 +703,7 @@ func TestTheOwnRouteOfAnAskerIsThatOfTheProgramBehindItsSocket(t *testing.T) {
 	from := testAsker(50001)
 	dest := net.TCPDestination(net.ParseAddress("2a00:1450:4001::7"), 443)
 	router := &fakeRouter{processRules: true}
+	appsTo := "proxy"
 	router.pick = func(ctx *routing_session.Context) (string, bool) {
 		if ctx.Inbound.Source != from.source || ctx.Outbound.Target != dest {
 			t.Errorf("%s: routed from %v to %v", ctx.Inbound.Tag, ctx.Inbound.Source, ctx.Outbound.Target)
@@ -683,21 +719,26 @@ func TestTheOwnRouteOfAnAskerIsThatOfTheProgramBehindItsSocket(t *testing.T) {
 		case "tun":
 			return "reentry", true
 		case "apps":
-			return "proxy", false
+			return appsTo, false
 		}
 		t.Errorf("routed from %q", ctx.Inbound.Tag)
 		return "", false
 	}
-	own := ownRouteThrough(router, fakeOutbounds{loopbacks: map[string]string{"reentry": "apps"}}, find)
+	own := ownRouteThrough(router, fakeOutbounds{loopbacks: map[string]string{"reentry": "apps"}, direct: map[string]bool{"direct": true}}, find)
 	routes := own(from)
 	for range 2 {
-		if via, byProcess := routes(dest, "example.test"); via != "proxy" || !byProcess {
-			t.Fatalf("the own route ends at %q, taken by a process rule %t; want proxy, true", via, byProcess)
+		if got := routes(dest, "example.test"); got != (askerRoute{outbound: "proxy", byProcess: true}) {
+			t.Fatalf("the own route is %+v; want it to end at proxy, not direct, taken by a process rule", got)
 		}
 	}
 	if want := []string{"udp 127.0.0.1:50001 192.0.2.53:53"}; !slices.Equal(lookups, want) || router.picks != 4 {
 		t.Fatalf("lookups %v and %d routing decisions, want %v and 4", lookups, router.picks, want)
 	}
+	appsTo = "direct"
+	if got := routes(dest, "example.test"); got != (askerRoute{outbound: "direct", direct: true, byProcess: true}) {
+		t.Fatalf("the own route is %+v; want it to end at direct, which connects directly, taken by a process rule", got)
+	}
+	appsTo = "proxy"
 	overTCP := from
 	overTCP.network = net.Network_TCP
 	own(overTCP)
@@ -707,16 +748,16 @@ func TestTheOwnRouteOfAnAskerIsThatOfTheProgramBehindItsSocket(t *testing.T) {
 
 	router.picks, lookups = 0, nil
 	router.processRules = false
-	if via, byProcess := own(from)(dest, "example.test"); via != "" || byProcess || len(lookups) != 0 || router.picks != 0 {
-		t.Fatalf("without process rules: %q, %t after lookups %v and %d routing decisions, want none", via, byProcess, lookups, router.picks)
+	if got := own(from)(dest, "example.test"); got != (askerRoute{}) || len(lookups) != 0 || router.picks != 0 {
+		t.Fatalf("without process rules: %+v after lookups %v and %d routing decisions, want none", got, lookups, router.picks)
 	}
 	router.processRules = true
 	notFound := ownRouteThrough(router, fakeOutbounds{}, func(string, string, uint16, string, uint16) (int, string, string, error) {
 		lookups = append(lookups, "failed")
 		return 0, "", "", errors.New("connection not found")
 	})
-	if via, byProcess := notFound(from)(dest, "example.test"); via != "" || byProcess || len(lookups) != 1 || router.picks != 0 {
-		t.Fatalf("a program not found: %q, %t after lookups %v and %d routing decisions, want one lookup and none", via, byProcess, lookups, router.picks)
+	if got := notFound(from)(dest, "example.test"); got != (askerRoute{}) || len(lookups) != 1 || router.picks != 0 {
+		t.Fatalf("a program not found: %+v after lookups %v and %d routing decisions, want one lookup and none", got, lookups, router.picks)
 	}
 	if ownRouteThrough(routing.DefaultRouter{}, fakeOutbounds{}, find) != nil {
 		t.Fatal("routing that cannot tell whether it has process rules is asked for askers")
