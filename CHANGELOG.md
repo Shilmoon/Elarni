@@ -62,6 +62,11 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
   and went direct through it, while Home said Connected. Now no other app enters, the connection
   stays up, Home says that none of the chosen apps is installed, and the app takes its route as
   soon as it is installed again.
+- **Android: Per-app routing follows "Block connections without VPN" within seconds, both ways.**
+  Turned on while connected, the setting cut the apps per-app routing kept out of the VPN off the
+  network for up to 30 seconds; turned off, they stayed in the VPN until the next reconnect. Neither
+  was said. Elarni now builds the tunnel again within a few seconds of either switch and says what
+  changed: with the setting on, those apps pass through Elarni, which sends them directly.
 - For contributors: the path-change burst tests of Hysteria, gRPC and TUIC
   (`TestBurstOfPathChangesRetiresOnceMore`) no longer fail on a runner whose timers run late.
   They sent ten signals over 90% of one check whatever the time taken, and a signal sent after

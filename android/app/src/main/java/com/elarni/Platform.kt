@@ -239,17 +239,24 @@ class ElarniVpnService : VpnService() {
         else startForeground(1, notification)
         foregroundStarted = true
     }
-    /** Whether the tunnel keeps per-app listed apps out; lockdown turned on meanwhile blocks them until the next start. */
+    /** Whether the tunnel keeps per-app listed apps out (or lets only them in); lockdown turned on meanwhile blocks the
+     *  apps it leaves out until the tunnel is built again ([Repository.lockdownSwitch]). */
     var splitsApps = false
         private set
+    /** Whether the settings have app lists that this tunnel was built without, because lockdown was on. */
+    var splitDropped = false
+        private set
+    /** Android's Block connections without VPN, as the app lists read it. A test replaces the reading: it cannot switch the setting. */
+    var readLockdown: () -> Boolean = { isLockdownEnabled }
     fun establishTunnel(settings: JSONObject): Int {
         if (prepare(this) != null) throw AppFailure("vpn_consent_required")
         fun interfaceNames() = java.net.NetworkInterface.getNetworkInterfaces().asSequence().map { it.name }.toSet()
         var interfaces = interfaceNames()
-        var apps = Catalog.tunnelApps(settings, packageName) { runCatching { packageManager.getApplicationInfo(it, 0).uid }.getOrNull() }.takeUnless { isLockdownEnabled }
+        val lists = Catalog.tunnelApps(settings, packageName) { runCatching { packageManager.getApplicationInfo(it, 0).uid }.getOrNull() }
+        var apps = lists.takeUnless { readLockdown() }
         var replacement = tunnel(settings, apps)
         // Lockdown reads false until this app's VPN exists, and it blocks every app the lists leave out.
-        if (apps != null && isLockdownEnabled) {
+        if (apps != null && readLockdown()) {
             apps = null; interfaces = interfaceNames()
             val split = replacement
             replacement = try { tunnel(settings, null) } finally { runCatching { split.close() } }
@@ -257,7 +264,7 @@ class ElarniVpnService : VpnService() {
         // A failed start can keep its interface; only the newest predecessor is still needed.
         previousDescriptor?.let { runCatching { it.close() } }
         previousDescriptor = descriptor
-        descriptor = replacement; splitsApps = apps != null
+        descriptor = replacement; splitsApps = apps != null; splitDropped = lists != null && apps == null
         tunnelInterface = java.net.NetworkInterface.getNetworkInterfaces().asSequence().firstOrNull {
             it.name !in interfaces && it.inetAddresses.asSequence().any { address -> address.hostAddress == "198.51.100.253" }
         }?.name ?: throw AppFailure("vpn_network_unavailable")
@@ -300,7 +307,7 @@ class ElarniVpnService : VpnService() {
     fun closeTunnel() {
         val previousInterface = tunnelInterface
         runCatching { previousDescriptor?.close() }; previousDescriptor = null
-        runCatching { descriptor?.close() }; descriptor = null; tunnelInterface = null; splitsApps = false
+        runCatching { descriptor?.close() }; descriptor = null; tunnelInterface = null; splitsApps = false; splitDropped = false
         if (previousInterface != null) {
             // Do not publish disconnected while Android is still removing this
             // network's UID routes. A following Connect can otherwise race it.

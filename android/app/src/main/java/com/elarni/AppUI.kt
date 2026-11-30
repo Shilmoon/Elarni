@@ -328,12 +328,15 @@ private val LocalReselect = compositionLocalOf { 0 }
                     if (snackbar.showSnackbar(errorMessage(error, unreadable), action, withDismissAction = true) == SnackbarResult.ActionPerformed) {
                         if (unreadable) confirmReset() else activity.repository.scope.launch { activity.repository.retryOpen() }
                     }
+                    // A notice says that something is back to normal: once shown, it is no longer the state's error.
+                    if (error in Repository.notices) activity.repository.clearError(error)
                 } else {
                     val support = source.mapObject("links").string("support").takeIf { error in providerFaults && it.isNotEmpty() }
                     val result = snackbar.showSnackbar(tr(R.string.the_last_working_servers_were_kept, refreshFailure(error, source.string("name"))), support?.let { tr(R.string.contact_provider) }, withDismissAction = true)
                     if (result == SnackbarResult.ActionPerformed && support != null) activity.openURL(support)
                 }
-            }
+            // A rotation cut the notice's message short: it does not come back, so it must not stay as the error either.
+            } else if (error in Repository.notices) activity.repository.clearError(error)
         }
     }
     BackHandler(detail.isNotEmpty() || page != "home") { if (detail.isNotEmpty()) leave("back") else primary("home") }
@@ -1593,6 +1596,8 @@ fun errorMessage(code: String, unreadable: Boolean = false): String = when (code
     "invalid_trusted_wifi" -> tr(R.string.use_up_to_64_wi_fi)
     "per_app_target_missing" -> tr(R.string.an_app_in_per_app_routing)
     "per_app_none_installed" -> tr(R.string.none_of_the_apps_chosen_for_the_vpn)
+    "per_app_lockdown_on" -> tr(R.string.android_s_block_connections_without_vpn)
+    "per_app_lockdown_off" -> tr(R.string.block_connections_without_vpn_is_off)
     "invalid_per_app", "app_unavailable" -> tr(R.string.select_installed_android_apps_and_a)
     "invalid_automation" -> tr(R.string.check_the_automation_s_group_selected)
     "inbound_credentials_required" -> tr(R.string.save_a_proxy_username_and_password)

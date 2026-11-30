@@ -208,7 +208,17 @@ app's user ID and changes nothing. When the last installed app of **Only listed*
 removed while connected, the connection stays up and no other app enters the VPN; Home
 says that none of the chosen apps is installed, and the app takes its route as soon as
 it is installed again. With Android's **Block connections without VPN** on, every app
-enters the VPN as before, because Android blocks whatever a VPN leaves out.
+enters the VPN as before, because Android blocks whatever a VPN leaves out (see below).
+
+## Block connections without VPN on Android
+
+Android's **Block connections without VPN** blocks every app a VPN leaves out. While it is
+on, Elarni builds the VPN with every app in it and routes each app by its rule: an app that
+per-app routing keeps out of the VPN (listed in **Bypass**, not listed in **Only listed**)
+passes through Elarni, which sends it directly. When the setting is turned on or off while
+connected, Elarni builds the tunnel again within a few seconds, which resets the tunnel's
+open connections, and says that the setting changed. Turned off, per-app routing keeps its
+apps out of the VPN again.
 
 ## Second copies, shared user IDs and profiles on Android
 

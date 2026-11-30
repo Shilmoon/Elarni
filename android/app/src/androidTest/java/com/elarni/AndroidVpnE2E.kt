@@ -563,6 +563,68 @@ class AndroidVpnE2E {
             }
         }
     }
+    // Android's Block connections without VPN blocks every app a split tunnel leaves out, so with it on the tunnel takes
+    // every app and the core routes each one by its rule. Switched while connected, it is followed within seconds, both
+    // ways, and the app says so once. A test cannot switch the setting, so it replaces the service's reading of it.
+    @Test fun lockdownSwitchedWhileConnectedIsFollowedBothWays() {
+        fun tunnel() = NetworkInterface.getNetworkInterfaces().asSequence().firstOrNull { it.inetAddresses.asSequence().any { address -> address.hostAddress == "198.51.100.253" } }?.index
+        SocksFixture().use { upstream ->
+            call("import", obj("text" to "socks://127.0.0.1:${upstream.port}#Lockdown"))
+            call("select", obj("id" to snapshot().nodes.single().getString("id")))
+            call("settings", obj("settings" to obj("perAppMode" to "bypass", "perAppProcesses" to JSONArray(listOf("com.elarni.traffic.a")))))
+            connect()
+            val service = repo.engine.service!!
+            val reading = service.readLockdown
+            try {
+                assertTrue(traffic("a", "tcp", httpPort).contains("direct:elarni-synthetic"))
+                assertFalse("A bypassed app stays out of the split tunnel", inTunnel)
+                for ((lockdown, notice) in listOf(true to "per_app_lockdown_on", false to "per_app_lockdown_off")) {
+                    val before = tunnel(); val events = repo.state.value.event
+                    val switched = android.os.SystemClock.elapsedRealtime()
+                    service.readLockdown = { lockdown }
+                    // Two 2 s ticks and a rebuild; the 30 s maintenance pass would miss it.
+                    runCatching { ui.waitUntil(10_000) { repo.state.value.error == notice } }
+                    val seconds = (android.os.SystemClock.elapsedRealtime() - switched) / 1000.0
+                    measured("lockdown ${if (lockdown) "on" else "off"} followed in $seconds s")
+                    assertEquals("The app says that lockdown is ${if (lockdown) "on" else "off"} (after $seconds s)", notice, repo.state.value.error)
+                    assertEquals("The connection stays up", "connected", repo.state.value.connection)
+                    val rebuilt = tunnel()
+                    assertTrue("The tunnel is built again", rebuilt != null && rebuilt != before)
+                    assertEquals("The notice comes once", events + 1, repo.state.value.event)
+                    assertEquals(if (lockdown) "With lockdown the tunnel has no app lists" else "Without lockdown the split comes back", !lockdown, service.splitsApps)
+                    // Only the notice the app showed leaves the state's error.
+                    if (!lockdown) { repo.clearError("per_app_lockdown_on"); assertEquals("Another code clears nothing", notice, repo.state.value.error) }
+                    // Home shows the message once. Lockdown on is still true afterwards, so it stays the state's error; off says that
+                    // things are back to normal, so once shown it leaves Troubleshooting's error line and the export's error.
+                    val text = errorMessage(notice)
+                    runCatching { ui.waitUntil(10_000) { ui.onAllNodesWithText(text).fetchSemanticsNodes().isNotEmpty() } }
+                    assertTrue("Home shows the message", ui.onAllNodesWithText(text).fetchSemanticsNodes().isNotEmpty())
+                    runCatching { ui.waitUntil(20_000) { ui.onAllNodesWithText(text).fetchSemanticsNodes().isEmpty() } }
+                    assertTrue("The message goes away by itself", ui.onAllNodesWithText(text).fetchSemanticsNodes().isEmpty())
+                    if (lockdown) assertEquals("The on message stays the state's error", notice, repo.state.value.error)
+                    else {
+                        runCatching { ui.waitUntil(5_000) { repo.state.value.error == null } }
+                        assertNull("Once shown, the off message is no longer the state's error", repo.state.value.error)
+                        val export = JSONObject(call("diagnostics").getString("text"))
+                        assertTrue("The export has no error: $export", export.isNull("error"))
+                        assertEquals("Recent issues keep the message", notice, export.getJSONArray("recentIssues").getJSONObject(0).getString("code"))
+                        assertEquals(notice, repo.state.value.issues.first().getString("code"))
+                    }
+                    // The monitor's 2 s tick decides again on the same reading: no second rebuild and no second notice.
+                    assertNull("The rebuilt tunnel fits the reading", Repository.lockdownSwitch(repo.engine.running, service.splitsApps, service.splitDropped, service.readLockdown()))
+                    repeat(3) { runBlocking { repo.tick() } }
+                    assertEquals("The tunnel is not built again for the same reading", rebuilt, tunnel())
+                    assertEquals("No second notice for the same switch", events + 1, repo.state.value.event)
+                    assertTrue("The bypassed app still goes direct", traffic("a", "tcp", httpPort).contains("direct:elarni-synthetic"))
+                    assertEquals(if (lockdown) "With lockdown the bypassed app passes through Elarni" else "Without lockdown the bypassed app leaves the tunnel", lockdown, inTunnel)
+                    assertTrue("Other apps keep the server", traffic("b", "tcp", httpPort).contains("proxy:elarni-synthetic"))
+                    assertTrue(inTunnel)
+                }
+            } finally {
+                service.readLockdown = reading
+            }
+        }
+    }
     // A restore clears the connection intent, so it waits for Disconnect instead of leaving the running VPN unrecorded.
     @Test fun restoreWhileConnectedAsksToDisconnectFirst() {
         SocksFixture().use { upstream ->

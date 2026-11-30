@@ -88,7 +88,29 @@ class Repository(private val app: ElarniApplication) {
     /** The saved catalog cannot be read, which only a reset gets past: it is damaged, or its key is gone for good.
      *  A refused change reports the same code and needs none. */
     val catalogUnreadable get() = loadFailed && storageFailure in unreadable
-    companion object { /** The codes a saved catalog that cannot be read fails with. */ val unreadable = setOf("storage_corrupt", "storage_locked") }
+    companion object {
+        /** The codes a saved catalog that cannot be read fails with. */
+        val unreadable = setOf("storage_corrupt", "storage_locked")
+        /** Whether a [running] tunnel is built again for Android's Block connections without VPN ([lockdown]), which blocks
+         *  every app a VPN leaves out: true when it came on over a tunnel that [splitsApps], false when it went off under one
+         *  whose app lists were dropped for it ([splitDropped]); null when the tunnel fits, as one without app lists always does. */
+        fun lockdownSwitch(running: Boolean, splitsApps: Boolean, splitDropped: Boolean, lockdown: Boolean): Boolean? = when {
+            !running -> null
+            lockdown && splitsApps -> true
+            !lockdown && splitDropped -> false
+            else -> null
+        }
+        /** What the state says once the tunnel was built again for lockdown turned [on] or off. Off, Only listed apps with none
+         *  of its apps installed ([noListedAppInstalled]) says that, as [packagesChanged] does for that tunnel. */
+        fun lockdownNotice(on: Boolean, noListedAppInstalled: Boolean) = when {
+            on -> "per_app_lockdown_on"
+            noListedAppInstalled -> "per_app_none_installed"
+            else -> "per_app_lockdown_off"
+        }
+        /** The codes [report] passes on that say something is back to normal: once the app has shown one, it is no longer the
+         *  state's error ([clearError]); its recent issue stays. */
+        val notices = setOf("per_app_lockdown_off")
+    }
     private var automation = Automation(JSONObject())
     private var approval: Approval? = null
     /** Routes whose background refresh raised an approval, until when the other routes go first. */
@@ -211,6 +233,8 @@ class Repository(private val app: ElarniApplication) {
         val issue = obj("code" to code, "timestamp" to now())
         mutable.update { it.copy(error = code, errorSource = source, event = it.event + 1, issues = (listOf(issue) + it.issues).take(40)) }
     }
+    /** The state's error is no longer [code], if it still is: the app showed that notice ([notices]). A newer error stays. */
+    fun clearError(code: String) = mutable.update { it.copy(error = it.error.takeUnless { error -> error == code }) }
     private var published: String? = null
     private fun publish(loading: Boolean = mutable.value.loading) {
         // The 2 s tick publishes too; an unchanged state must not re-parse the
@@ -946,6 +970,17 @@ class Repository(private val app: ElarniApplication) {
         try { state("connecting"); start(catalog, generation); automation.healthy(Automation.clock()); state("connected") }
         catch (error: Exception) { if (code(error) != "cancelled") { state("failed"); automation.schedule(Automation.clock()); report(error) } }
     }
+    /** Follows Android's Block connections without VPN switched while connected, at the 2 s tick: on, it blocks every app the
+     *  split tunnel leaves out, so the tunnel is built again with every app in it and the core routes each one by its rule;
+     *  off, the split comes back. The rebuilt tunnel, which read the switch again, says once what changed ([lockdownNotice]);
+     *  a restart that fails is reported as [restart] reports it. */
+    private fun lockdownSwitched(generation: Long) {
+        val service = engine.service ?: return
+        val on = lockdownSwitch(engine.running, service.splitsApps, service.splitDropped, service.readLockdown()) ?: return
+        restart(generation)
+        if (engine.running && mutable.value.connection == "connected" && engine.service?.let { if (on) it.splitDropped else it.splitsApps } == true)
+            report(AppFailure(lockdownNotice(on, engine.noListedAppInstalled(catalog.settings))))
+    }
     /** The user still wants the connection, and neither the screen pause nor a Disconnect holds it. */
     private fun connectionWanted() = automation.intent && !automation.sleeping && !stopRequested.get()
     /** Restarts the core inside the interface it has, so nothing leaves outside the VPN meanwhile. Without recovery to
@@ -985,6 +1020,7 @@ class Repository(private val app: ElarniApplication) {
             // An approval gates only applying its candidate; recovery keeps running on the applied catalog.
             if (storageFailure != null || stopRequested.get()) return
             val time = Automation.clock(); val generation = epoch.get()
+            lockdownSwitched(generation)
             // A start that waits for the network tries again when it is due. Recovery, once turned on, retries instead.
             waiting?.let { pending ->
                 if (engine.running || engine.service !== pending.owner || wantsRecovery()) { waiting = null; startRetry.reset() }
@@ -1113,8 +1149,6 @@ class Repository(private val app: ElarniApplication) {
         if (wait) mutex.lock() else if (!mutex.tryLock()) return
         val generation = epoch.get()
         try {
-            // Turning lockdown on while connected blocks the apps a split tunnel leaves out, until the tunnel is built again.
-            if (engine.running && engine.service?.let { it.splitsApps && it.isLockdownEnabled } == true) restart(generation)
             // An unanswered approval lapses like a rejection, so background refresh resumes.
             if (approval?.let { it.expires < time } == true) approval = null
             if (storageFailure != null || approval != null) return
