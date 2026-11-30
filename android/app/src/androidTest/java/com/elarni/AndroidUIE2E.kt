@@ -62,7 +62,7 @@ class AndroidUIE2E {
     private fun click(text: String) {
         dismissKeyboard()
         // A disabled control keeps its click action but ignores the tap: editors disable theirs while the
-        // repository is busy, as the per-app editor is while it loads the installed apps.
+        // repository is busy, as it is while a command or a subscription refresh runs.
         val match = hasText(text) and hasClickAction() and isEnabled()
         // A menu composes its items a frame or more after the click that opened it: look again before
         // scrolling the list for a node that is not there yet.
@@ -1058,7 +1058,7 @@ class AndroidUIE2E {
         ui.onNode(hasText("Settings") and hasClickAction()).performClick()
         click("Apps & routes")
         click("Per-app routing")
-        // The editor disables the button while it loads the installed apps; a tap in that window does nothing.
+        // The editor disables the button while the repository is busy; a tap in that window does nothing.
         fun openConnections() {
             ui.waitUntil(10_000) { ui.onAllNodes(hasTestTag("per-app-connections") and isEnabled()).fetchSemanticsNodes().isNotEmpty() }
             ui.onNodeWithTag("per-app-connections").performScrollTo().performClick()
@@ -1244,6 +1244,46 @@ class AndroidUIE2E {
         ui.waitUntil(10_000) { ui.onAllNodesWithTag("per-app-list").fetchSemanticsNodes().isEmpty() }
         assertEquals(listOf(app), snapshot().settings.strings("perAppProcesses"))
         assertFalse(snapshot().settings.getBoolean("xrayTunEnabled"))
+    }
+
+    // The per-app editor read the installed apps under the repository's lock: opened during a subscription refresh, it said
+    // "Loading app list…" until the refresh ended, and a Connect or Stop waited behind its scan of every app's label.
+    @Test fun perAppEditorListsTheAppsWhileARefreshHoldsTheRepository() {
+        HTTPFixture().use { feed ->
+            feed.body = "socks://127.0.0.1:18100#Fixture"
+            call("approveSource", obj("token" to call("import", obj("text" to feed.url)).getJSONObject("warning").getString("token")))
+            val source = snapshot().sources.single()
+            val app = call("apps").objects("apps").first().string("package")
+            // Without System VPN a Connect needs no consent, only the local proxy; its server is never reached here.
+            call("settings", obj("settings" to obj("perAppMode" to "off", "perAppProcesses" to JSONArray(listOf(app)), "xrayTunEnabled" to false)))
+            call("select", obj("id" to source.objects("nodes").single().string("id")))
+            runBlocking { repo.requestConnect() }
+            runCatching { ui.waitUntil(15_000) { repo.state.value.connection == "connected" } }
+            assertEquals("Connection error: ${repo.state.value.error}", "connected", repo.state.value.connection)
+            // The feed holds its answer past the download's own limit, so only Stop ends this refresh.
+            feed.stall = 60_000
+            val requests = feed.requests.get()
+            val refresh = java.util.concurrent.Executors.newSingleThreadExecutor().submit<String> {
+                try { call("refresh", obj("id" to source.string("id"))); "completed" } catch (error: AppFailure) { error.code }
+            }
+            ui.waitUntil(10_000) { feed.requests.get() > requests }
+            ui.onNode(hasText("Settings") and hasClickAction()).performClick()
+            click("Apps & routes")
+            click("Per-app routing")
+            fun listed() = ui.onAllNodesWithText("Selected apps · 1").fetchSemanticsNodes().isNotEmpty()
+            runCatching { ui.waitUntil(10_000) { listed() } }
+            assertTrue("The editor listed no installed app while the refresh held the repository", listed())
+            ui.onNodeWithText("Loading app list…").assertDoesNotExist()
+            assertFalse("The refresh ended before the list showed: ${if (refresh.isDone) refresh.get() else ""}", refresh.isDone)
+            assertTrue("The refresh holds the repository", repo.state.value.working)
+            // Stop, with the editor open, ends the refresh's download and then the connection.
+            repo.requestStop()
+            assertEquals("cancelled", refresh.get(15, java.util.concurrent.TimeUnit.SECONDS))
+            runCatching { ui.waitUntil(10_000) { repo.state.value.connection == "disconnected" } }
+            assertEquals("disconnected", repo.state.value.connection)
+            assertFalse(Native.call("getXrayState").getBoolean("running"))
+            ui.onNodeWithTag("per-app-list").assertExists()
+        }
     }
 
     @Test fun perAppRussianAppsPresetAddsInstalledAppsToBypass() {

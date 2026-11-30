@@ -87,6 +87,10 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
   the next action that works. Two subscriptions' servers of one name show their subscription in the
   target menu, and Recent connections names an app's own server or local proxy instead of "Through
   a server".
+- **Android: Per-app routing lists the installed apps during a subscription update.** Opened while
+  a subscription updated, it said "Loading app list…" until the update ended, and while it read
+  the apps, Connect and Stop waited for it. The list now loads at once, and Connect and Stop no
+  longer wait for it.
 - For contributors: the path-change burst tests of Hysteria, gRPC and TUIC
   (`TestBurstOfPathChangesRetiresOnceMore`) no longer fail on a runner whose timers run late.
   They sent ten signals over 90% of one check whatever the time taken, and a signal sent after

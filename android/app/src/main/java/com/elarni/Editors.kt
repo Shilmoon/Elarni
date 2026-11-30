@@ -513,7 +513,8 @@ private fun targetMap(value: JSONObject?) = value?.let { map -> map.keys().asSeq
     LaunchedEffect(reads) {
         // A read that works after one that failed shows the apps, and the chosen ones that are not installed, again.
         loading = true; loadError = null
-        try { apps = activity.repository.execute("apps").objects("apps").distinctBy { it.string("package") } }
+        // Without the repository's lock, so a refresh that holds it does not keep the list waiting.
+        try { apps = activity.repository.installedApps(saved.strings("perAppProcesses")).objects("apps").distinctBy { it.string("package") } }
         catch (_: Exception) { loadError = tr(R.string.couldn_t_load_installed_apps_reopen) }
         finally { loading = false }
     }

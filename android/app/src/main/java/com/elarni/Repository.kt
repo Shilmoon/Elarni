@@ -706,7 +706,7 @@ class Repository(private val app: ElarniApplication) {
                 engine.stop(); engine.service?.finish(); approval = null; state("disconnected"); persist(catalog)
                 return obj("repaired" to true)
             }
-            "apps" -> return installedApps()
+            "apps" -> return appList(catalog.settings.strings("perAppProcesses"))
             "ping" -> {
                 val sourceId = args.string("sourceId")
                 val scope = if (sourceId.isEmpty()) catalog.nodes else catalog.source(sourceId).objects("nodes")
@@ -943,11 +943,23 @@ class Repository(private val app: ElarniApplication) {
         publish(); return obj("warning" to warning)
     }
     private fun name(text: String) = text.trim().takeIf { it.isNotEmpty() && it.length <= 1024 && it.none(Char::isISOControl) } ?: throw AppFailure("invalid_input")
-    private fun installedApps(): JSONObject {
+    /** The installed apps the per-app editor lists, read without the lock: a refresh or a Connect that holds it kept the
+     *  editor on "Loading app list…", and a Connect or Stop waited behind this scan of every app's label. [listed] are the
+     *  packages of the catalog the editor shows, as nothing of [catalog] is read outside the lock. The state takes the read
+     *  as it takes the "apps" command, except that the repository is not busy meanwhile. */
+    suspend fun installedApps(listed: List<String>): JSONObject = withContext(Dispatchers.IO) {
+        ready.await()
+        storageFailure?.let { throw AppFailure(it) }
+        // A read moves no connection, so its failure is marked as refused ([refusedMark]), as the command's is.
+        try { appList(listed).also { mutable.update { succeeded(it) } } }
+        catch (error: Exception) { val code = code(error); report(error, null, code); throw AppFailure(code) }
+    }
+    /** The apps allowed the network, and those of [listed] that are not, without Elarni; reads only the package manager. */
+    private fun appList(listed: List<String>): JSONObject {
         val networkApps = app.packageManager.getInstalledApplications(0).filter {
             app.packageManager.checkPermission(android.Manifest.permission.INTERNET, it.packageName) == PackageManager.PERMISSION_GRANTED
         }
-        val selected = catalog.settings.strings("perAppProcesses").mapNotNull { runCatching { app.packageManager.getApplicationInfo(it, 0) }.getOrNull() }
+        val selected = listed.mapNotNull { runCatching { app.packageManager.getApplicationInfo(it, 0) }.getOrNull() }
         return obj("apps" to JSONArray((networkApps + selected).distinctBy { it.packageName }.filter { it.packageName != app.packageName }.map {
             obj("package" to it.packageName, "name" to app.packageManager.getApplicationLabel(it).toString(), "uid" to it.uid)
         }.sortedBy { it.string("name").lowercase() }))
