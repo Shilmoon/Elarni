@@ -17,9 +17,10 @@ import (
 // Elarni: a listed app that was running before the tunnel started may keep connections that
 // skip per-app routing: Windows keeps a connection on the network it opened it on. After the
 // tunnel is up, its owner asks the core to reset them, so the app reconnects through the tunnel,
-// and the connections view lists them, with those this system would not reset. On Windows the
-// same holds for every program: a connection opened before the tunnel, or between two tunnels,
-// runs outside it for as long as it lives, so the core resets those too.
+// and the connections view lists them, with those this system would not reset. On Windows, and
+// on Linux while a per-app gate is on, the same holds for every program: a connection opened
+// before the tunnel, or between two tunnels, runs outside it for as long as it lives, so the core
+// resets those too.
 
 // perAppRule is one listed rule of the per-app gate: the router tries them in order, own rules
 // before "children:" rules, and the first that matches a program decides where its traffic goes.
@@ -60,6 +61,13 @@ func perAppGate(configJSON string) (rules []perAppRule, rest bool) {
 		}
 	}
 	return rules, rest
+}
+
+// HasPerAppGate reports whether the configuration routes by program: its per-app gate lists one,
+// or sends the programs it does not list direct.
+func HasPerAppGate(configJSON string) bool {
+	rules, rest := perAppGate(configJSON)
+	return len(rules) > 0 || !rest
 }
 
 // perAppTunnel tells which programs the per-app gate sends into the tunnel.
@@ -125,11 +133,13 @@ var outsideTunnel = func(connection xnet.TCPConnection, tunnel []netip.Prefix, r
 // started and run outside the tunnel, whose addresses tunnel holds, and lists them in the recent
 // connections: reset, or kept where this system does not let the core reset them.
 //
-// routed is for a system that keeps a connection on the network it was opened on (Windows): it
-// tells whether the system now routes an address into the tunnel. With it, the connections to
+// routed is for a system that keeps a connection on the network it was opened on (Windows, and
+// Linux while a per-app gate is on): it tells whether the system now routes an address into the
+// tunnel. With it, the connections to
 // those addresses are reset for every program the tunnel takes, listed or not, and only those:
 // one to an excluded route keeps its way. They are not listed unless a listed app owns them, and
-// this program's other processes keep theirs, which they bind to the physical network.
+// this program's other processes keep theirs, which they bind to the physical network. On Linux a
+// connection this host accepted is kept too, and listed as kept: see acceptedHere.
 func MoveOpenedConnections(tunnel []netip.Prefix, routed func(netip.Addr) bool) (reset, kept int) {
 	return MoveOpenedConnectionsSince(tunnel, routed, nil)
 }
@@ -166,6 +176,12 @@ func MoveOpenedConnectionsSince(tunnel []netip.Prefix, routed func(netip.Addr) b
 	connections, err := xnet.EstablishedTCPConnections()
 	if err != nil || len(connections) == 0 {
 		return 0, 0
+	}
+	var listening map[netip.AddrPort]struct{}
+	if routed != nil && listeningHere != nil {
+		if listening, err = listeningHere(); err != nil {
+			return 0, 0
+		}
 	}
 	listed, err := xnet.ListProcesses()
 	if err != nil {
@@ -219,7 +235,7 @@ func MoveOpenedConnectionsSince(tunnel []netip.Prefix, routed func(netip.Addr) b
 			continue
 		}
 		before := "reset"
-		if xnet.ResetTCPConnection(connection) != nil {
+		if acceptedHere(connection, listening) || xnet.ResetTCPConnection(connection) != nil {
 			before = "kept"
 			keeps = append(keeps, connection)
 			kept++
@@ -245,4 +261,18 @@ func MoveOpenedConnectionsSince(tunnel []netip.Prefix, routed func(netip.Addr) b
 		}
 	}
 	return reset, kept
+}
+
+// acceptedHere reports whether this host accepted connection: a socket in listening listens on its
+// local port, at its local address or at the wildcard address of either family. Its peer reached a
+// service here from outside, and the firewall answers it there (answerInbound, KeepOlder on Linux),
+// so a reset would only cut the session: the peer would not reconnect through the tunnel.
+func acceptedHere(connection xnet.TCPConnection, listening map[netip.AddrPort]struct{}) bool {
+	port := connection.Local.Port()
+	for _, address := range []netip.Addr{connection.Local.Addr().Unmap(), netip.IPv4Unspecified(), netip.IPv6Unspecified()} {
+		if _, ok := listening[netip.AddrPortFrom(address, port)]; ok {
+			return true
+		}
+	}
+	return false
 }

@@ -39,6 +39,8 @@ type linuxNetwork struct {
 	Mark     uint32 `json:"mark"`
 	DNSPort  int    `json:"dnsPort"`
 	NoIPv6   bool   `json:"noIPv6,omitempty"`
+	// KeepOlder is set by the worker for the whole tunnel, before its firewall goes in: see firewall.
+	KeepOlder bool `json:"keepOlder,omitempty"`
 }
 
 // Records outlive both root processes, so the next supervisor can reap a table
@@ -487,8 +489,9 @@ func linuxGuardedRoutes(network linuxNetwork, policy *share.WindowsRoutePolicy) 
 	return append(guarded, ipv6...), err
 }
 
-// The conntrack marks of answerInbound, Elarni's own values; no network's Mark equals them. They
-// outlive the table, so a connection keeps its tag through a restart and under the next supervisor.
+// The conntrack marks of answerInbound and KeepOlder, Elarni's own values; no network's Mark equals
+// them. They outlive the table, so a connection keeps its tag through a restart and under the next
+// supervisor.
 const (
 	// linuxInboundFlow tags a connection whose first packet came from outside, not through the
 	// tunnel, to one of this host's addresses.
@@ -496,6 +499,8 @@ const (
 	// linuxSeenFlow tags every other connection that began while the firewall was in, those that
 	// came in through the tunnel among them: they never take the core's mark.
 	linuxSeenFlow = 0x52560002
+	// linuxOlderFlow tags a TCP connection of this host that began before the firewall.
+	linuxOlderFlow = 0x52560003
 )
 
 func (network linuxNetwork) firewall(protected []netip.Prefix, answerInbound bool) string {
@@ -513,7 +518,9 @@ func (network linuxNetwork) firewall(protected []netip.Prefix, answerInbound boo
 		// the tunnel before it. That holds as well for a connection that began while another
 		// program had removed the table, until the keeper put it back: one of those that came in
 		// through the tunnel then is answered outside. So is one that a tunnel without this
-		// setting let in, when a tunnel with it replaces that one.
+		// setting let in, when a tunnel with it replaces that one. A connection that a tunnel with a
+		// per-app gate tagged as older (KeepOlder below) began before a firewall too: the tag
+		// outlives that table, so the reply rules take it as one with no tag.
 		fmt.Fprintf(&script, "add chain inet %s inbound { type filter hook prerouting priority mangle; policy accept; }\n", name)
 		fmt.Fprintf(&script, "add rule inet %s inbound ct state new ct mark 0 iifname != { \"lo\", %q } fib daddr type local ct mark set %d comment \"elarni inbound\"\n", name, name, linuxInboundFlow)
 		fmt.Fprintf(&script, "add rule inet %s inbound ct state new ct mark 0 ct mark set %d\n", name, linuxSeenFlow)
@@ -522,13 +529,40 @@ func (network linuxNetwork) firewall(protected []netip.Prefix, answerInbound boo
 		// the forward guard below still rejects forwarded traffic outside the tunnel, so there only
 		// this host's own services answer.
 		fmt.Fprintf(&script, "add rule inet %s inbound ct mark %d meta mark 0 fib daddr type != local meta mark set %d\n", name, linuxInboundFlow, network.Mark)
-		fmt.Fprintf(&script, "add rule inet %s inbound ct mark 0 ct direction reply iifname != { \"lo\", %q } meta mark 0 fib daddr type != local meta mark set %d\n", name, name, network.Mark)
+		fmt.Fprintf(&script, "add rule inet %s inbound ct mark { 0, %d } ct direction reply iifname != { \"lo\", %q } meta mark 0 fib daddr type != local meta mark set %d\n", name, linuxOlderFlow, name, network.Mark)
 		// The host's replies are routed before the output hook; a route chain looks again. What the
 		// host opens is tagged too, so no tag means older than the firewall here as well.
 		fmt.Fprintf(&script, "add chain inet %s inbound_reply { type route hook output priority mangle; policy accept; }\n", name)
 		fmt.Fprintf(&script, "add rule inet %s inbound_reply ct state new ct mark 0 ct mark set %d comment \"elarni inbound_reply\"\n", name, linuxSeenFlow)
 		fmt.Fprintf(&script, "add rule inet %s inbound_reply ct mark %d meta mark 0 meta mark set %d\n", name, linuxInboundFlow, network.Mark)
-		fmt.Fprintf(&script, "add rule inet %s inbound_reply ct mark 0 ct direction reply meta mark 0 meta mark set %d\n", name, network.Mark)
+		fmt.Fprintf(&script, "add rule inet %s inbound_reply ct mark { 0, %d } ct direction reply meta mark 0 meta mark set %d\n", name, linuxOlderFlow, network.Mark)
+	}
+	if network.KeepOlder {
+		// With a per-app gate, a TCP connection this host had open before the firewall keeps the
+		// network it was opened on, as Windows keeps it. The policy rule would send its next packet
+		// into the tunnel, whose stack resets a connection it does not know, and an app the gate
+		// sends direct would lose its call, download or SSH session. The core resets instead those
+		// of the programs the tunnel takes, which reconnect through it (moveOpenedConnections).
+		// A connection that begins while the firewall is in starts with a SYN, from either side: one
+		// tagged here keeps the way the policy rule gives it. older_in runs after inbound, which tags
+		// first when answerInbound is on. Without it, the replies to a connection that came in would
+		// look older than the firewall and leave outside the tunnel with that setting off.
+		fmt.Fprintf(&script, "add chain inet %s older_in { type filter hook prerouting priority mangle + 1; policy accept; }\n", name)
+		fmt.Fprintf(&script, "add rule inet %s older_in meta l4proto tcp ct mark 0 tcp flags & (syn | ack) == syn ct mark set %d comment \"elarni older_in\"\n", name, linuxSeenFlow)
+		// Any other TCP packet this host sends with no tag belongs to a connection older than the
+		// firewall, also one that conntrack picks up only now, mid-stream. older runs before
+		// inbound_reply, which would tag such a packet as a new connection's.
+		fmt.Fprintf(&script, "add chain inet %s older { type route hook output priority mangle - 1; policy accept; }\n", name)
+		fmt.Fprintf(&script, "add rule inet %s older meta l4proto tcp ct mark 0 tcp flags & (syn | ack) == syn ct mark set %d comment \"elarni older\"\n", name, linuxSeenFlow)
+		fmt.Fprintf(&script, "add rule inet %s older meta l4proto tcp ct mark 0 ct mark set %d\n", name, linuxOlderFlow)
+		// What the policy rule sends of it into the tunnel takes the core's mark, so the route chain
+		// sends it by the main table, from the address it has; the guard lets it out as it does the
+		// core's own traffic. One from the tunnel's own addresses went through a tunnel from the
+		// start and stays there.
+		for _, family := range []struct{ name, gateway string }{{"ip", share.TunGateway4}, {"ip6", share.TunGateway6}} {
+			fmt.Fprintf(&script, "add rule inet %s older ct mark %d meta mark 0 oifname %q %s saddr != %s meta mark set %d\n",
+				name, linuxOlderFlow, name, family.name, netip.MustParsePrefix(family.gateway).Masked(), network.Mark)
+		}
 	}
 	fmt.Fprintf(&script, "add chain inet %s dns { type nat hook output priority -100; policy accept; }\n", name)
 	fmt.Fprintf(&script, "add rule inet %s dns meta mark %d return comment \"elarni dns\"\n", name, network.Mark)

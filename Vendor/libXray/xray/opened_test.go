@@ -55,8 +55,16 @@ func holdConnection(t *testing.T, binary []byte, path string, listener net.Liste
 	if err := os.WriteFile(path, binary, 0o700); err != nil {
 		t.Fatal(err)
 	}
+	return holdThrough(t, path, listener.Addr().String(), accepted)
+}
+
+// holdThrough starts the program at path, which holds a connection to address, and waits for
+// the connection to arrive at the listener behind accepted: address is that listener, or an
+// inbound of a core that routes to it.
+func holdThrough(t *testing.T, path, address string, accepted <-chan net.Conn) *heldConnection {
+	t.Helper()
 	command := exec.Command(path, "-test.run=^TestHelperHoldsAConnection$")
-	command.Env = append(os.Environ(), "ELARNI_HOLD_CONNECTION="+listener.Addr().String())
+	command.Env = append(os.Environ(), "ELARNI_HOLD_CONNECTION="+address)
 	output, err := command.StdoutPipe()
 	if err != nil {
 		t.Fatal(err)
@@ -317,6 +325,35 @@ func TestPerAppRulesKeepTheRoutersOrderAndTargets(t *testing.T) {
 	}
 }
 
+// Linux keeps the connections opened before the tunnel only while a per-app gate decides by
+// program: one that lists a program, or one that sends the programs it does not list direct.
+func TestHasPerAppGateFindsAGateThatDecidesByProgram(t *testing.T) {
+	outbounds := `"outbounds":[{"tag":"elarni-direct","protocol":"freedom"},{"tag":"elarni-apps-0","protocol":"loopback"}]`
+	for _, c := range []struct {
+		name, rules string
+		want        bool
+	}{
+		{"only listed apps use the tunnel", `{"ruleTag":"elarni-per-app-listed-0","process":["/opt/a"],"outboundTag":"elarni-apps-0"},
+			{"ruleTag":"elarni-per-app-other","outboundTag":"elarni-direct"}`, true},
+		{"listed apps skip the tunnel", `{"ruleTag":"elarni-per-app-listed-0","process":["/opt/a"],"outboundTag":"elarni-direct"},
+			{"ruleTag":"elarni-per-app-other","outboundTag":"elarni-apps-0"}`, true},
+		{"the other apps go direct and none is listed", `{"ruleTag":"elarni-per-app-other","outboundTag":"elarni-direct"}`, true},
+		{"a gate that lists nothing and takes the rest", `{"ruleTag":"elarni-per-app-dns","port":53,"outboundTag":"elarni-apps-0"},
+			{"ruleTag":"elarni-per-app-other","outboundTag":"elarni-apps-0"}`, false},
+		{"a listed rule without a program", `{"ruleTag":"elarni-per-app-listed-0","outboundTag":"elarni-direct"}`, false},
+		{"the user's own process rule", `{"process":["/opt/a"],"outboundTag":"elarni-direct"}`, false},
+		{"no rules", ``, false},
+	} {
+		config := `{` + outbounds + `,"routing":{"rules":[` + c.rules + `]}}`
+		if got := HasPerAppGate(config); got != c.want {
+			t.Errorf("%s: %t, want %t", c.name, got, c.want)
+		}
+	}
+	if HasPerAppGate("{") {
+		t.Error("a gate in invalid JSON")
+	}
+}
+
 // Windows keeps a connection on the network it was opened on: one opened before the tunnel, or
 // between two tunnels, would run outside it for as long as it lives. Where the system now routes
 // its destination into the tunnel, the core resets it for every program the tunnel takes, not
@@ -447,6 +484,46 @@ func TestPerAppTunnelFollowsTheFirstMatchingRule(t *testing.T) {
 	for name, want := range map[string]bool{"helper": false, "tool": true, "other": false} {
 		if got := gate.takes(xnet.Process{Name: name}); got != want {
 			t.Errorf("%s: tunnel %t, want %t", name, got, want)
+		}
+	}
+}
+
+// The mover leaves alone a connection this host accepted, which its peer opened from outside: one
+// on a port a socket listens on, at the connection's own address or a wildcard of either family.
+// What this host opened has another local port, even to a service on the same port elsewhere.
+func TestAcceptedHereFindsTheConnectionsOfAListeningPort(t *testing.T) {
+	connection := func(local string) xnet.TCPConnection {
+		return xnet.TCPConnection{Local: netip.MustParseAddrPort(local), Remote: netip.MustParseAddrPort("192.0.2.10:50000")}
+	}
+	listening := func(addresses ...string) map[netip.AddrPort]struct{} {
+		set := map[netip.AddrPort]struct{}{}
+		for _, address := range addresses {
+			set[netip.MustParseAddrPort(address)] = struct{}{}
+		}
+		return set
+	}
+	for _, test := range []struct {
+		local     string
+		listening map[netip.AddrPort]struct{}
+		want      bool
+	}{
+		{"203.0.113.2:22", listening("203.0.113.2:22"), true},
+		{"203.0.113.2:22", listening("0.0.0.0:22"), true},
+		{"203.0.113.2:22", listening("[::]:22"), true},
+		// A dual-stack socket's IPv4 connection is listed with the IPv4-mapped address.
+		{"[::ffff:203.0.113.2]:22", listening("203.0.113.2:22"), true},
+		{"[::ffff:203.0.113.2]:22", listening("[::]:22"), true},
+		{"[2001:db8::2]:22", listening("[2001:db8::2]:22"), true},
+		{"[2001:db8::2]:22", listening("[::]:22"), true},
+		{"[2001:db8::2]:22", listening("0.0.0.0:22"), true},
+		// A connection this host opened: another port, or the port of a listener on another address.
+		{"203.0.113.2:41000", listening("0.0.0.0:22", "[::]:22", "203.0.113.2:22"), false},
+		{"203.0.113.2:22", listening("127.0.0.1:22", "[2001:db8::2]:22"), false},
+		{"[2001:db8::2]:22", listening("[2001:db8::3]:22", "203.0.113.2:22"), false},
+		{"203.0.113.2:22", nil, false},
+	} {
+		if got := acceptedHere(connection(test.local), test.listening); got != test.want {
+			t.Errorf("%s with listeners %v: accepted %t, want %t", test.local, test.listening, got, test.want)
 		}
 	}
 }

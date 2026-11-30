@@ -180,13 +180,16 @@ programs it starts**, and changing a local proxy's port: each server and local p
 use is named after its settings, so the running tunnel adds the new ones and closes the ones
 no app uses any more, and the others stay as they are.
 
-A connection that is already open keeps the route it was given; the app's next connection
-follows the new rules, so restart the app, or let it reconnect, to move what it has open. An
-app the change puts into the tunnel has the connections it opened outside the tunnel closed,
-as when the tunnel starts (see below). The other exception is a server that the change
-leaves without any rule: it is closed, and with it the connections that shared one session to
-it (WireGuard, TUIC, ShadowQUIC, XHTTP or a multiplexed transport). A change of anything
-else (the server, the routing profile, routes, DNS, listeners) restarts the tunnel.
+A connection that is already open is closed when the change gives its app another target: for
+example an app set to Block or moved from Direct to a server, or the apps that are not listed
+when the mode changes. Turning per-app routing off closes most connections open in the tunnel.
+The app reconnects, and its new connection follows the new rules. The connections of apps
+whose target the change leaves as it is stay open. An app the change puts into the tunnel also
+has the connections it opened outside the tunnel closed, as when the tunnel starts (see
+below). A server that the change leaves without any rule is closed, and with it the
+connections that shared one session to it (WireGuard, TUIC, ShadowQUIC, XHTTP or a
+multiplexed transport). A change of anything else (the server, the routing profile, routes,
+DNS, listeners) restarts the tunnel.
 
 ## A server that leaves its subscription
 
@@ -199,15 +202,15 @@ and so does the next Connect, which names the app's rule.
 ## Apps that were running before you connected
 
 A connection an app opened before Elarni connected can keep its old route: Windows keeps
-a connection on the network it was opened on. A listed app's such connections would skip
-per-app routing until the app reconnects. When the tunnel starts, Elarni looks for them:
+a connection on the network it was opened on, and so does Linux for TCP while per-app routing
+is on. A listed app's such connections would skip per-app routing until the app reconnects.
+When the tunnel starts, Elarni looks for them:
 
 - On Windows (IPv4) and Linux it closes them, and the app reconnects through per-app
   routing. Connections to this computer and to local networks are left alone, as are apps
   whose target is Direct.
-- Windows cannot close IPv6 connections, macOS lets no program close another's, and some
-  Linux kernels are built without it. Those stay open, and **Recent connections** asks you to
-  restart those apps.
+- Windows cannot close IPv6 connections, and macOS lets no program close another's. Those
+  stay open, and **Recent connections** asks you to restart those apps.
 
 **Recent connections** lists each such connection as open before Elarni connected, and
 whether it was closed. Android needs nothing: it closes the apps' connections itself when
@@ -220,6 +223,20 @@ Elarni closes the IPv4 connections whose destination Windows now sends into the 
 the apps reconnect through it; **Recent connections** lists only those of listed apps. Left
 alone are connections to an excluded route, to this computer and to local networks, and those
 of apps that skip the tunnel (target Direct, or unlisted while only listed apps use it).
+
+Linux does the same for TCP while per-app routing is on: a TCP connection opened before Elarni
+connected, by an app that skips the tunnel, keeps working, so a call, a download or an SSH
+session does not drop, and Elarni closes those of the apps the tunnel takes whose destination
+Linux now sends into it. A session that came in to a service on this computer, on a port an app
+listens on, stays open even when the tunnel takes that app: its peer could not reconnect through
+the tunnel. With the kill switch on, a connection that an app the tunnel takes had open before
+Connect is closed right after the tunnel starts, not before, so for that moment it can still carry
+data on its old path. A UDP flow moves into the tunnel at its next packet. Without per-app
+routing, or on a kernel that does not let Elarni close another program's connection, every
+connection opened before Elarni connected moves into the tunnel at its next packet, which
+closes a TCP one, and the app reconnects through the tunnel. Keeping a connection needs the
+kernel's reverse-path filter in loose mode or off (`rp_filter` 2 or 0, the default on Debian,
+Ubuntu and Fedora): in strict mode the connection stops getting answers instead.
 
 ## Apps installed while connected
 
