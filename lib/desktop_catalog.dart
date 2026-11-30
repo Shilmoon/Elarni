@@ -32,9 +32,12 @@ PlatformException desktopError(
 }) => PlatformException(
   code: code,
   // The port a listener failure names, or the per-app rules whose server is
-  // gone, which the window names.
+  // gone or connects through another server, which the window names.
   details:
-      listener?.port ?? (code == 'per_app_target_missing' ? missing : null),
+      listener?.port ??
+      (const {'per_app_target_missing', 'per_app_target_chained'}.contains(code)
+          ? missing
+          : null),
   message: switch (code) {
     _ when listener != null => listener.reason,
     'missing_geodata' =>
@@ -538,6 +541,29 @@ final class DesktopCatalog {
           in settings.perAppTargets.entries)
         if (value.startsWith('node:') && _perAppServer(value) == null) process,
   ];
+
+  /// The rules among the core's per-app [targets] whose server connects
+  /// through another one, in their order. The compiler refuses such a server
+  /// as a target, as one whose first outbound names a dialerProxy, but does
+  /// not say for which rule.
+  static List<String> chainedPerAppTargets(Iterable<CatalogMap> targets) => [
+    for (final target in targets)
+      if (target['target'] == 'server' && _dialsThrough(target['server']))
+        target['process']! as String,
+  ];
+
+  static bool _dialsThrough(Object? server) {
+    final outbounds = server is Map ? server['outbounds'] : null;
+    final outbound = outbounds == null
+        ? server
+        : outbounds is List && outbounds.isNotEmpty
+        ? outbounds.first
+        : null;
+    final stream = outbound is Map ? outbound['streamSettings'] : null;
+    final sockopt = stream is Map ? stream['sockopt'] : null;
+    // Any value but null, as the compiler judges it.
+    return sockopt is Map && sockopt['dialerProxy'] != null;
+  }
 
   /// The per-app rules whose server [before] had and this catalog lacks.
   List<String> perAppTargetsGoneSince(DesktopCatalog before) {

@@ -35,6 +35,7 @@ const supportIssueCodes = {
   'operation_failed',
   'export_failed',
   'busy',
+  'settings_busy_connecting',
   'storage_unavailable',
   'vpn_firewall_unavailable',
   'vpn_guard_busy',
@@ -174,6 +175,7 @@ String supportIssueCode(String code) => switch (code.replaceFirst(
   'vpn_guard_busy' => 'vpn_guard_busy',
   'vpn_guard_stale' => 'vpn_guard_stale',
   'busy' => 'busy',
+  'settings_busy_connecting' => 'settings_busy_connecting',
   'storage_busy' ||
   'storage_corrupt' ||
   'storage_conflict' ||

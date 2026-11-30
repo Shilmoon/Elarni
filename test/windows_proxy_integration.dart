@@ -2403,11 +2403,10 @@ for line in sys.stdin:
         ),
       ),
       throwsA(
-        isA<PlatformException>().having(
-          (error) => error.code,
-          'code',
-          'per_app_target_chained',
-        ),
+        isA<PlatformException>()
+            .having((error) => error.code, 'code', 'per_app_target_chained')
+            // The window names the app, as it does for a server that is gone.
+            .having((error) => error.details, 'details', ['fixture.exe']),
       ),
     );
     expect((await backend.control.tunnelSettings()).toMap(), before.toMap());

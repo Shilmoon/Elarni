@@ -121,7 +121,7 @@ enum ConnectionSupportSnapshot {
       "connection_failed", "unsupported_policy", "recovery_exhausted", "missing_credentials", "invalid_recovery",
       "invalid_configuration", "recovery_required", "previous_restored", "status_unavailable", "check_failed",
       "provider_unavailable", "disconnect_unconfirmed", "cancelled", "operation_failed", "export_failed",
-      "per_app_target_missing", "per_app_target_chained"]
+      "per_app_target_missing", "per_app_target_chained", "settings_busy_connecting"]
     return ["schemaVersion": 2, "platform": "macos", "state": states.contains(state) ? state : "unavailable",
       "recentIssues": issueCodes.prefix(8).map { issueAllowlist.contains($0) ? $0 : "operation_failed" },
       "endpoint": "[REDACTED]", "provider": counters,

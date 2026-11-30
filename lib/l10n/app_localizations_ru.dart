@@ -97,6 +97,11 @@ class AppLocalizationsRu extends AppLocalizations {
       'Приложение в «Маршрутизации приложений» направлено через сервер, который подключается через другой сервер. Такой сервер не может быть целью приложения.';
 
   @override
+  String issuePerAppTargetChainedNamed(String apps) {
+    return '$apps в «Маршрутизации приложений»: сервер подключается через другой сервер, поэтому не может быть целью приложения.';
+  }
+
+  @override
   String get issueAssetsMissingRemedy =>
       'Откройте «Маршрутизацию», нажмите «Обновить данные маршрутизации» и подключитесь снова.';
 
@@ -159,6 +164,14 @@ class AppLocalizationsRu extends AppLocalizations {
 
   @override
   String get issueBusy => 'Выполняется другая операция.';
+
+  @override
+  String get issueSettingsBusyConnectingRemedy =>
+      'Дождитесь подключения или сначала отключитесь, затем измените настройку.';
+
+  @override
+  String get issueSettingsBusyConnecting =>
+      'Подключение ещё устанавливается, поэтому его настройки сейчас нельзя изменить.';
 
   @override
   String get issueVpnGuardStaleRemedy =>

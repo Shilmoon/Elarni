@@ -97,6 +97,11 @@ class AppLocalizationsEn extends AppLocalizations {
       'An app in Per-app routing is routed through a server that connects through another server. Such a server cannot be an app\'s target.';
 
   @override
+  String issuePerAppTargetChainedNamed(String apps) {
+    return '$apps in Per-app routing: the server connects through another server, so it cannot be an app\'s target.';
+  }
+
+  @override
   String get issueAssetsMissingRemedy =>
       'Open Routing and use Refresh routing data, then connect again.';
 
@@ -161,6 +166,14 @@ class AppLocalizationsEn extends AppLocalizations {
 
   @override
   String get issueBusy => 'Another operation is in progress.';
+
+  @override
+  String get issueSettingsBusyConnectingRemedy =>
+      'Wait until it connects, or disconnect first, then change the setting.';
+
+  @override
+  String get issueSettingsBusyConnecting =>
+      'The connection is still starting, so its settings cannot change now.';
 
   @override
   String get issueVpnGuardStaleRemedy =>
