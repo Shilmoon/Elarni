@@ -378,6 +378,9 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
   every UDP socket bound to such an address, because macOS keeps the interface number inside the
   address, and routed them as an unknown app. The core's list of open TCP connections also gave
   such an address with that number in it (`fe80:1::1` for `fe80::1`).
+- The DTLS library that the core's STUN code brings along is updated to pion/dtls 3.1.13
+  (GHSA-7c2r-jhm9-43vf, a DTLS peer could pass for another). Elarni does not use it for DTLS:
+  the core only reads and writes STUN messages, so no connection was exposed. All platforms.
 
 ## 0.6.5 - 2026-11-26
 
