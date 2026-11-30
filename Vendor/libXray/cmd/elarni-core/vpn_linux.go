@@ -12,6 +12,7 @@ import (
 	"io"
 	"math"
 	"net"
+	"net/netip"
 	"os"
 	"os/exec"
 	"os/signal"
@@ -963,6 +964,12 @@ func linuxWorker(ctx context.Context, input io.Reader, output io.Writer) (code i
 	case <-time.After(30 * time.Second):
 		return 1
 	}
+	// With a per-app gate the connections opened before the tunnel keep their network, as on
+	// Windows, and the mover resets those of the programs the tunnel takes. Where it cannot, a
+	// listed app's would go on outside the tunnel, so they all go into it, as without a gate. This
+	// holds for the whole tunnel: a reload keeps the firewall. command.Network stays as the
+	// supervisor sent it, which a reload's network is compared with.
+	network.KeepOlder = xray.HasPerAppGate(string(config)) && linuxResetsConnections()
 	if err := network.install(command.Request.RoutePolicy); err != nil {
 		return 1
 	}
@@ -991,8 +998,14 @@ func linuxWorker(ctx context.Context, input io.Reader, output io.Writer) (code i
 	if linuxWriteFrame(output, linuxReply{Ready: true}) != nil {
 		return 1
 	}
-	// A listed app's connections opened before the tunnel are not routed per app.
-	go moveOpenedConnections(nil, nil)
+	// A listed app's connections opened before the tunnel are not routed per app. With KeepOlder
+	// every program's stay outside the tunnel, so, as on Windows, those of each program the tunnel
+	// takes are reset where the system now routes their destination into it.
+	var routed func(netip.Addr) bool
+	if network.KeepOlder {
+		routed = linuxRoutedInto(network.Name)
+	}
+	go moveOpenedConnections(routed, nil)
 	ticker := time.NewTicker(time.Second)
 	defer ticker.Stop()
 	var gate metricsGate
@@ -1025,7 +1038,7 @@ func linuxWorker(ctx context.Context, input io.Reader, output io.Writer) (code i
 			} else {
 				// As at the start, for the apps the change put into the tunnel: they have
 				// connections outside it. The other apps' are left as they are.
-				go moveOpenedConnections(nil, xray.ReplacedPerAppGate())
+				go moveOpenedConnections(routed, xray.ReplacedPerAppGate())
 			}
 			if linuxWriteFrame(output, reply) != nil {
 				return 1
@@ -1078,6 +1091,39 @@ func linuxPhysicalPath(mark uint32) (path [2]linuxRoute) {
 		}
 	}
 	return path
+}
+
+// linuxResetsConnections reports whether this kernel lets the core reset another program's TCP
+// connection (SOCK_DESTROY, which needs CAP_NET_ADMIN and CONFIG_INET_DIAG_DESTROY): it resets
+// one of its own on loopback.
+func linuxResetsConnections() bool {
+	listener, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		return false
+	}
+	defer listener.Close()
+	client, err := net.DialTimeout("tcp4", listener.Addr().String(), time.Second)
+	if err != nil {
+		return false
+	}
+	defer client.Close()
+	return xnet.ResetTCPConnection(xnet.TCPConnection{Local: client.LocalAddr().(*net.TCPAddr).AddrPort(),
+		Remote: client.RemoteAddr().(*net.TCPAddr).AddrPort()}) == nil
+}
+
+// linuxRoutedInto tells whether the kernel now sends a new connection to an address into the link:
+// the route of an unmarked socket, which leaves out an excluded route and a longer physical one (a
+// local network).
+func linuxRoutedInto(name string) func(netip.Addr) bool {
+	link, err := netlink.LinkByName(name)
+	if err != nil {
+		return func(netip.Addr) bool { return false }
+	}
+	index := link.Attrs().Index
+	return func(address netip.Addr) bool {
+		routes, err := netlink.RouteGet(net.IP(address.Unmap().AsSlice()))
+		return err == nil && len(routes) > 0 && routes[0].LinkIndex == index
+	}
 }
 
 // linuxSuspended is the time this boot spent suspended: CLOCK_MONOTONIC stops then,

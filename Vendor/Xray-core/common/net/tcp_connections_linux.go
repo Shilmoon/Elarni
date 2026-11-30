@@ -73,6 +73,44 @@ func EstablishedTCPConnections() ([]TCPConnection, error) {
 	return owned, nil
 }
 
+// ListeningTCPAddresses lists the local addresses of the TCP sockets that listen in this network
+// namespace, from the tables EstablishedTCPConnections reads: a wildcard as 0.0.0.0 or ::, an
+// IPv4-mapped address as IPv4.
+func ListeningTCPAddresses() (map[netip.AddrPort]struct{}, error) {
+	listening := map[netip.AddrPort]struct{}{}
+	for _, file := range []string{"/proc/net/tcp", "/proc/net/tcp6"} {
+		data, err := os.ReadFile(file)
+		if err != nil {
+			if os.IsNotExist(err) {
+				continue // no IPv6
+			}
+			return nil, err
+		}
+		for _, address := range procNetListening(data) {
+			listening[address] = struct{}{}
+		}
+	}
+	return listening, nil
+}
+
+// procNetListening reads the local addresses of the listening entries of /proc/net/tcp or tcp6.
+func procNetListening(data []byte) []netip.AddrPort {
+	var listening []netip.AddrPort
+	lines := bufio.NewScanner(bytes.NewReader(data))
+	lines.Buffer(make([]byte, 0, 4096), 1<<20)
+	lines.Scan() // the header
+	for lines.Scan() {
+		fields := strings.Fields(lines.Text())
+		if len(fields) < 4 || fields[3] != "0A" { // TCP_LISTEN
+			continue
+		}
+		if local, ok := procNetAddress(fields[1]); ok {
+			listening = append(listening, netip.AddrPortFrom(local.Addr().Unmap(), local.Port()))
+		}
+	}
+	return listening
+}
+
 type procNetEntry struct {
 	TCPConnection
 	inode string

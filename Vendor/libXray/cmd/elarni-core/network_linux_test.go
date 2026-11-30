@@ -3,7 +3,9 @@
 package main
 
 import (
+	"bufio"
 	"bytes"
+	"context"
 	"encoding/binary"
 	"encoding/json"
 	"errors"
@@ -13,6 +15,7 @@ import (
 	"net/netip"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"reflect"
 	"runtime"
 	"slices"
@@ -23,6 +26,8 @@ import (
 
 	"github.com/vishvananda/netlink"
 	"github.com/xtls/libxray/share"
+	"github.com/xtls/libxray/xray"
+	xnet "github.com/xtls/xray-core/common/net"
 	"golang.org/x/sys/unix"
 )
 
@@ -140,19 +145,20 @@ func TestLinuxInboundRepliesFollowWhereTheConnectionBegan(t *testing.T) {
 		`add rule inet rv0123456789ab inbound ct state new ct mark 0 iifname != { "lo", "rv0123456789ab" } fib daddr type local ct mark set 1381367809 comment "elarni inbound"`,
 		"add rule inet rv0123456789ab inbound ct state new ct mark 0 ct mark set 1381367810",
 		"add rule inet rv0123456789ab inbound ct mark 1381367809 meta mark 0 fib daddr type != local meta mark set 1381379809",
-		`add rule inet rv0123456789ab inbound ct mark 0 ct direction reply iifname != { "lo", "rv0123456789ab" } meta mark 0 fib daddr type != local meta mark set 1381379809`,
+		`add rule inet rv0123456789ab inbound ct mark { 0, 1381367811 } ct direction reply iifname != { "lo", "rv0123456789ab" } meta mark 0 fib daddr type != local meta mark set 1381379809`,
 		"add chain inet rv0123456789ab inbound_reply { type route hook output priority mangle; policy accept; }",
 		`add rule inet rv0123456789ab inbound_reply ct state new ct mark 0 ct mark set 1381367810 comment "elarni inbound_reply"`,
 		"add rule inet rv0123456789ab inbound_reply ct mark 1381367809 meta mark 0 meta mark set 1381379809",
-		"add rule inet rv0123456789ab inbound_reply ct mark 0 ct direction reply meta mark 0 meta mark set 1381379809",
+		"add rule inet rv0123456789ab inbound_reply ct mark { 0, 1381367811 } ct direction reply meta mark 0 meta mark set 1381379809",
 	}
 	for _, protected := range [][]netip.Prefix{nil, {netip.MustParsePrefix("0.0.0.0/0")}} {
 		script := network.firewall(protected, true)
 		if got := chains(script); !reflect.DeepEqual(got, want) {
 			t.Fatalf("inbound rules:\n%s\nwant:\n%s", strings.Join(got, "\n"), strings.Join(want, "\n"))
 		}
-		// Every rule keyed on the reply direction is limited to connections older than the firewall.
-		if strings.Count(script, "ct direction reply") != 2 || strings.Count(script, "ct mark 0 ct direction reply") != 2 {
+		// Every rule keyed on the reply direction is limited to connections older than the firewall:
+		// no tag, or the one a per-app gate's chains gave them, which outlives that table.
+		if strings.Count(script, "ct direction reply") != 2 || strings.Count(script, fmt.Sprintf("ct mark { 0, %d } ct direction reply", linuxOlderFlow)) != 2 {
 			t.Fatalf("a reply-direction rule is not limited to older connections:\n%s", script)
 		}
 		// Replies are marked only where the setting asks for it.
@@ -161,7 +167,7 @@ func TestLinuxInboundRepliesFollowWhereTheConnectionBegan(t *testing.T) {
 		}
 	}
 	// Each tag is one of Elarni's own values, not the mark of any network.
-	for _, tag := range []uint32{linuxInboundFlow, linuxSeenFlow} {
+	for _, tag := range []uint32{linuxInboundFlow, linuxSeenFlow, linuxOlderFlow} {
 		if table := tag &^ 0x52560000; tag&0xffff0000 != 0x52560000 || table >= 12000 && table < 28000 {
 			t.Errorf("tag %#x can be a network's mark", tag)
 		}
@@ -171,19 +177,22 @@ func TestLinuxInboundRepliesFollowWhereTheConnectionBegan(t *testing.T) {
 // 145.4: the keeper looks for the one marker rule of each chain, so a flushed table or a removed
 // chain is put back; the marker is the rule the chain begins with.
 func TestLinuxFirewallMarksEachChain(t *testing.T) {
-	network := linuxNetwork{Name: "rv0123456789ab", Mark: 0x52562ee1, DNSPort: 35123}
 	for _, test := range []struct {
 		protected []netip.Prefix
 		inbound   bool
+		keepOlder bool
 		want      []string
 	}{
-		{nil, false, []string{"elarni dns"}},
-		{[]netip.Prefix{netip.MustParsePrefix("0.0.0.0/0")}, false, []string{"elarni dns", "elarni guard", "elarni forward_guard"}},
-		{[]netip.Prefix{netip.MustParsePrefix("0.0.0.0/0")}, true, []string{"elarni inbound", "elarni inbound_reply", "elarni dns", "elarni guard", "elarni forward_guard"}},
+		{nil, false, false, []string{"elarni dns"}},
+		{[]netip.Prefix{netip.MustParsePrefix("0.0.0.0/0")}, false, false, []string{"elarni dns", "elarni guard", "elarni forward_guard"}},
+		{[]netip.Prefix{netip.MustParsePrefix("0.0.0.0/0")}, true, false, []string{"elarni inbound", "elarni inbound_reply", "elarni dns", "elarni guard", "elarni forward_guard"}},
+		{nil, false, true, []string{"elarni older_in", "elarni older", "elarni dns"}},
+		{[]netip.Prefix{netip.MustParsePrefix("0.0.0.0/0")}, true, true, []string{"elarni inbound", "elarni inbound_reply", "elarni older_in", "elarni older", "elarni dns", "elarni guard", "elarni forward_guard"}},
 	} {
+		network := linuxNetwork{Name: "rv0123456789ab", Mark: 0x52562ee1, DNSPort: 35123, KeepOlder: test.keepOlder}
 		script := network.firewall(test.protected, test.inbound)
 		if got := firewallMarkers(script); !reflect.DeepEqual(got, test.want) {
-			t.Errorf("markers of %v %v: %q, want %q", test.protected, test.inbound, got, test.want)
+			t.Errorf("markers of %v %v %v: %q, want %q", test.protected, test.inbound, test.keepOlder, got, test.want)
 		}
 		if chains := strings.Count(script, "add chain inet "+network.Name+" "); chains != len(test.want) {
 			t.Errorf("%d chains, %d markers:\n%s", chains, len(test.want), script)
@@ -197,6 +206,51 @@ func TestLinuxFirewallMarksEachChain(t *testing.T) {
 			if at < 0 || at+1 >= len(lines) || !strings.HasPrefix(lines[at+1], "add rule inet "+network.Name+" "+chain+" ") || !strings.HasSuffix(lines[at+1], ` comment "`+marker+`"`) {
 				t.Errorf("the first rule of %s is not its marker:\n%s", chain, script)
 			}
+		}
+	}
+}
+
+// F-09: with a per-app gate, a TCP connection this host had open before the firewall keeps the
+// network it was opened on, as on Windows; one that begins while the firewall is in, from either
+// side, keeps the way the policy rule gives it. Without a gate the firewall is what it was, and
+// with one only these chains are added: answerInbound's rules stay as they are.
+func TestLinuxFirewallKeepsOlderConnectionsOnlyWithAPerAppGate(t *testing.T) {
+	network := linuxNetwork{Name: "rv0123456789ab", Mark: 0x52562ee1, DNSPort: 35123}
+	older := network
+	older.KeepOlder = true
+	want := strings.Join([]string{
+		// After answerInbound's inbound chain (mangle), which tags first when that setting is on.
+		"add chain inet rv0123456789ab older_in { type filter hook prerouting priority mangle + 1; policy accept; }",
+		`add rule inet rv0123456789ab older_in meta l4proto tcp ct mark 0 tcp flags & (syn | ack) == syn ct mark set 1381367810 comment "elarni older_in"`,
+		// Before answerInbound's inbound_reply chain (mangle), which would tag a mid-stream pickup as new.
+		"add chain inet rv0123456789ab older { type route hook output priority mangle - 1; policy accept; }",
+		`add rule inet rv0123456789ab older meta l4proto tcp ct mark 0 tcp flags & (syn | ack) == syn ct mark set 1381367810 comment "elarni older"`,
+		"add rule inet rv0123456789ab older meta l4proto tcp ct mark 0 ct mark set 1381367811",
+		`add rule inet rv0123456789ab older ct mark 1381367811 meta mark 0 oifname "rv0123456789ab" ip saddr != 198.51.100.252/30 meta mark set 1381379809`,
+		`add rule inet rv0123456789ab older ct mark 1381367811 meta mark 0 oifname "rv0123456789ab" ip6 saddr != fd76:6f75:7465::/126 meta mark set 1381379809`,
+	}, "\n") + "\n"
+	for _, protected := range [][]netip.Prefix{nil, {netip.MustParsePrefix("0.0.0.0/0")}} {
+		for _, answerInbound := range []bool{false, true} {
+			without, with := network.firewall(protected, answerInbound), older.firewall(protected, answerInbound)
+			// Without a gate the older tag is only matched, by answerInbound's two reply rules: an
+			// earlier tunnel with a gate may have left it on a connection.
+			replies := 0
+			if answerInbound {
+				replies = 2
+			}
+			if strings.Contains(without, "older") || strings.Count(without, "1381367811") != replies ||
+				strings.Count(without, "ct mark { 0, 1381367811 } ct direction reply") != replies {
+				t.Fatalf("older connections are kept without a per-app gate (answerInbound %t):\n%s", answerInbound, without)
+			}
+			if strings.Count(with, want) != 1 || strings.Replace(with, want, "", 1) != without {
+				t.Fatalf("with a per-app gate (answerInbound %t, guard %v):\n%s\nwant the firewall without one and:\n%s", answerInbound, protected, with, want)
+			}
+		}
+	}
+	// The tunnel's own addresses are the gateways the core gives its interface.
+	for _, gateway := range []string{share.TunGateway4, share.TunGateway6} {
+		if prefix := netip.MustParsePrefix(gateway).Masked().String(); !strings.Contains(want, " saddr != "+prefix+" ") {
+			t.Errorf("the tunnel's addresses %s are not left out", prefix)
 		}
 	}
 }
@@ -321,7 +375,9 @@ func TestLinuxFirewallIsPutBackAfterAFlush(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer network.cleanup()
-	// Every chain the firewall can have: the guard and the inbound chains too.
+	// Every chain the firewall can have: the guard, the inbound chains and those that keep older
+	// connections too.
+	network.KeepOlder = true
 	policy := &share.WindowsRoutePolicy{IncludedRoutes: []string{"0.0.0.0/0"}, BlockWithoutVPN: true, AnswerInbound: true}
 	protected, err := linuxGuardedRoutes(network, policy)
 	if err != nil {
@@ -351,6 +407,7 @@ func TestLinuxFirewallIsPutBackAfterAFlush(t *testing.T) {
 	}{
 		{"flush table inet " + network.Name + "\n", firewallIncomplete},
 		{"delete chain inet " + network.Name + " inbound_reply\n", firewallIncomplete},
+		{"delete chain inet " + network.Name + " older\n", firewallIncomplete},
 		{"flush chain inet " + network.Name + " forward_guard\n", firewallIncomplete},
 		{"flush ruleset\n", firewallMissing},
 	} {
@@ -548,11 +605,31 @@ func TestLinuxLongerPhysicalRoutesOutrankTheTunnel(t *testing.T) {
 	}
 }
 
-// A server answers the connections that reach it from outside: without the mark their replies
-// follow the policy rule into the tunnel. Private namespaces stand for the host, a remote client
-// beyond its gateway, a container behind a forwarded port and what lies beyond the tunnel; root is
-// needed, as above.
-func TestLinuxAnswersInboundConnectionsOutsideTheTunnel(t *testing.T) {
+// linuxPaths are private namespaces that stand for the host, a remote client beyond its gateway, a
+// container behind a forwarded port and what lies beyond the tunnel; root is needed, as above. The
+// test's thread is left in the host's namespace.
+type linuxPaths struct {
+	client, container, beyond, host int
+	// The tunnel's address on the host, and a peer beyond the tunnel, as the internet behind the
+	// core; peer is a UDP socket of the peer.
+	tunAddress, peerAddress netip.Addr
+	peer                    *net.UDPConn
+	enter                   func(namespace int)
+	address                 func(name string, addresses ...string) int
+	route                   func(link int, destination, via string)
+	echo                    func(listen string)
+	udp                     func(listen string) *net.UDPConn
+	rpFilterOff             func(names ...string)
+	// dial connects from the client's own address, 192.0.2.10, which only a default route reaches.
+	dial     func(network, target string) (net.Conn, error)
+	answers  func(connection net.Conn) error
+	answered func(network, target string) error
+	// tunnel puts in a network whose tunnel leads to the namespace beyond it, as tun0 there.
+	tunnel func(policy *share.WindowsRoutePolicy, keepOlder bool) (linuxNetwork, int)
+	remove func(network linuxNetwork, index int)
+}
+
+func newLinuxPaths(t *testing.T) linuxPaths {
 	runtime.LockOSThread()
 	namespace := func() int {
 		if err := unix.Unshare(unix.CLONE_NEWNET); err != nil {
@@ -721,11 +798,12 @@ func TestLinuxAnswersInboundConnectionsOutsideTheTunnel(t *testing.T) {
 	}
 	// The tunnel leads to the namespace beyond it; from there the way back to the host's tunnel
 	// address and to the container is through the tunnel.
-	tunnel := func(policy *share.WindowsRoutePolicy) (linuxNetwork, int) {
+	tunnel := func(policy *share.WindowsRoutePolicy, keepOlder bool) (linuxNetwork, int) {
 		network, err := reserveLinuxNetwork()
 		if err != nil {
 			t.Fatal(err)
 		}
+		network.KeepOlder = keepOlder
 		attrs := netlink.NewLinkAttrs()
 		attrs.Name = network.Name
 		if err := netlink.LinkAdd(&netlink.Veth{LinkAttrs: attrs, PeerName: "tun0", PeerNamespace: netlink.NsFd(beyond)}); err != nil {
@@ -751,6 +829,18 @@ func TestLinuxAnswersInboundConnectionsOutsideTheTunnel(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	return linuxPaths{client: client, container: container, beyond: beyond, host: host,
+		tunAddress: tunAddress, peerAddress: peerAddress, peer: peer,
+		enter: enter, address: address, route: route, echo: echo, udp: udp, rpFilterOff: rpFilterOff,
+		dial: dial, answers: answers, answered: answered, tunnel: tunnel, remove: remove}
+}
+
+// A server answers the connections that reach it from outside: without the mark their replies
+// follow the policy rule into the tunnel.
+func TestLinuxAnswersInboundConnectionsOutsideTheTunnel(t *testing.T) {
+	paths := newLinuxPaths(t)
+	enter, udp, dial, answers, answered, tunnel, remove := paths.enter, paths.udp, paths.dial, paths.answers, paths.answered, paths.tunnel, paths.remove
+	container, host, tunAddress, peerAddress, peer := paths.container, paths.host, paths.tunAddress, paths.peerAddress, paths.peer
 
 	// Sessions opened before the tunnel, as the SSH session that starts it: one where the client
 	// speaks next, and one where the server does. The tunnel resets a connection it does not know.
@@ -786,7 +876,7 @@ func TestLinuxAnswersInboundConnectionsOutsideTheTunnel(t *testing.T) {
 		t.Fatal("the UDP service does not answer without the tunnel:", err)
 	}
 	routes := []string{"0.0.0.0/0", "::/0"}
-	network, index := tunnel(&share.WindowsRoutePolicy{IncludedRoutes: routes})
+	network, index := tunnel(&share.WindowsRoutePolicy{IncludedRoutes: routes}, false)
 	for _, target := range []string{"tcp4 203.0.113.2:2222", "udp4 203.0.113.2:5300"} {
 		kind, address, _ := strings.Cut(target, " ")
 		if answered(kind, address) == nil {
@@ -806,11 +896,24 @@ func TestLinuxAnswersInboundConnectionsOutsideTheTunnel(t *testing.T) {
 		fmt.Sprintf("add rule inet probe out ip daddr %s udp dport 3478 ct mark != %d drop\n", peerAddress, linuxSeenFlow)); err != nil {
 		t.Fatal(err)
 	}
-	for i, policy := range []*share.WindowsRoutePolicy{
-		{IncludedRoutes: routes, AnswerInbound: true},
-		{IncludedRoutes: routes, AnswerInbound: true, BlockWithoutVPN: true},
+	// The same with the chains a per-app gate adds, which keep the host's older TCP connections
+	// outside the tunnel. They tag the early sessions as older ones, and the tag outlives their
+	// table: a tunnel without a gate after them answers those sessions as it answers untagged ones.
+	type inboundCase struct {
+		share.WindowsRoutePolicy
+		KeepOlder bool
+		// AfterOlder names a case that follows the ones that tagged the early sessions.
+		AfterOlder bool
+	}
+	for i, policy := range []inboundCase{
+		{share.WindowsRoutePolicy{IncludedRoutes: routes, AnswerInbound: true}, false, false},
+		{share.WindowsRoutePolicy{IncludedRoutes: routes, AnswerInbound: true, BlockWithoutVPN: true}, false, false},
+		{share.WindowsRoutePolicy{IncludedRoutes: routes, AnswerInbound: true}, true, false},
+		{share.WindowsRoutePolicy{IncludedRoutes: routes, AnswerInbound: true, BlockWithoutVPN: true}, true, false},
+		{share.WindowsRoutePolicy{IncludedRoutes: routes, AnswerInbound: true}, false, true},
+		{share.WindowsRoutePolicy{IncludedRoutes: routes, AnswerInbound: true, BlockWithoutVPN: true}, false, true},
 	} {
-		network, index := tunnel(policy)
+		network, index := tunnel(&policy.WindowsRoutePolicy, policy.KeepOlder)
 		if err := answers(early); err != nil {
 			t.Errorf("%+v: the session opened before the tunnel stopped: %v", policy, err)
 		}
@@ -883,6 +986,327 @@ func TestLinuxAnswersInboundConnectionsOutsideTheTunnel(t *testing.T) {
 		}
 		remove(network, index)
 	}
+}
+
+// F-09: with a per-app gate, a TCP connection the host had open before the tunnel keeps the network
+// it was opened on, as on Windows, and the core resets those of the programs the tunnel takes
+// (moveOpenedConnections). Without one the policy rule sends its next packet into the tunnel, whose
+// stack resets a connection it does not know: here the namespace beyond the tunnel has the client's
+// address too, and its kernel resets it. What begins while the tunnel is up keeps the way the policy
+// rule gives it.
+func TestLinuxKeepsConnectionsOpenedBeforeAPerAppTunnel(t *testing.T) {
+	paths := newLinuxPaths(t)
+	enter, address, route, echo, dial, answers, answered := paths.enter, paths.address, paths.route, paths.echo, paths.dial, paths.answers, paths.answered
+	// The client's own address: only the default route leads to it, so the tunnel takes it.
+	const far = "192.0.2.10"
+	enter(paths.client)
+	echo(far + ":2227")
+	echo(far + ":2228")
+	enter(paths.beyond)
+	address("lo", far+"/32")
+	arrived := make(chan netip.Addr, 4)
+	listener, err := net.Listen("tcp4", far+":2227")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { listener.Close() })
+	go func() {
+		for {
+			connection, err := listener.Accept()
+			if err != nil {
+				return
+			}
+			arrived <- connection.RemoteAddr().(*net.TCPAddr).AddrPort().Addr().Unmap()
+			go func() {
+				defer connection.Close()
+				io.Copy(connection, connection)
+			}()
+		}
+	}()
+	enter(paths.host)
+	open := func(target string) net.Conn {
+		t.Helper()
+		connection, err := (&net.Dialer{Timeout: 500 * time.Millisecond}).Dial("tcp4", target)
+		if err == nil {
+			err = answers(connection)
+		}
+		if err != nil {
+			t.Fatal(target, err)
+		}
+		t.Cleanup(func() { connection.Close() })
+		return connection
+	}
+	// What beyond the tunnel answers the host's physical address goes back through the tunnel.
+	tunnel := func(keepOlder bool) (linuxNetwork, int) {
+		network, index := paths.tunnel(&share.WindowsRoutePolicy{IncludedRoutes: []string{"0.0.0.0/0", "::/0"}}, keepOlder)
+		enter(paths.beyond)
+		route(address("tun0"), "203.0.113.0/24", paths.tunAddress.String())
+		enter(paths.host)
+		return network, index
+	}
+
+	// Without a per-app gate, as before: the connection's next packet goes into the tunnel.
+	before := open(far + ":2227")
+	network, index := tunnel(false)
+	if err := answers(before); !errors.Is(err, unix.ECONNRESET) {
+		t.Fatalf("without a per-app gate, a connection opened before the tunnel: %v, want it reset beyond the tunnel", err)
+	}
+	paths.remove(network, index)
+
+	// With one, the host's older connections keep the network they were opened on: one conntrack
+	// followed from its start, one it picks up only once the tunnel is up, mid-stream, as on a host
+	// where nothing used conntrack before the tunnel's firewall, and one the client opened, as an SSH
+	// session. A reply means the client took it from the host's physical address.
+	tracked := open(far + ":2227")
+	if err := nft("add table inet untracked\n" +
+		"add chain inet untracked out { type filter hook output priority raw; policy accept; }\n" +
+		"add chain inet untracked in { type filter hook prerouting priority raw; policy accept; }\n" +
+		"add rule inet untracked out tcp dport 2228 notrack\n" +
+		"add rule inet untracked in tcp sport 2228 notrack\n"); err != nil {
+		t.Fatal(err)
+	}
+	untracked := open(far + ":2228")
+	// The first packet of it that conntrack sees is new, carries no SYN, and is tagged older.
+	if err := nft("delete table inet untracked\n" +
+		"add table inet pickup\n" +
+		"add chain inet pickup out { type filter hook output priority filter; policy accept; }\n" +
+		fmt.Sprintf("add rule inet pickup out tcp dport 2228 ct state new tcp flags & (syn | ack) == ack ct mark %d counter\n", linuxOlderFlow)); err != nil {
+		t.Fatal(err)
+	}
+	session, err := dial("tcp4", "203.0.113.2:2222")
+	if err == nil {
+		err = answers(session)
+	}
+	if err != nil {
+		t.Fatal("the client's session before the tunnel:", err)
+	}
+	defer session.Close()
+	network, index = tunnel(true)
+	for name, connection := range map[string]net.Conn{"tracked": tracked, "picked up mid-stream": untracked, "opened by the client": session} {
+		if err := answers(connection); err != nil {
+			t.Errorf("a connection opened before the tunnel (%s) stopped: %v", name, err)
+		}
+	}
+	if listing, err := exec.Command(linuxTool("nft"), "list", "table", "inet", "pickup").Output(); err != nil || !strings.Contains(string(listing), "counter packets ") || strings.Contains(string(listing), "counter packets 0 ") {
+		t.Errorf("conntrack did not pick the untracked connection up mid-stream under the tunnel's firewall: %v\n%s", err, listing)
+	}
+	// What begins now keeps the way the policy rule gives it: the host's new connection enters the
+	// tunnel, from the tunnel's address, and the client's new one is not answered outside it.
+	open(far + ":2227")
+	select {
+	case from := <-arrived:
+		if from != paths.tunAddress {
+			t.Errorf("a connection opened after the tunnel arrived beyond it from %s, want %s", from, paths.tunAddress)
+		}
+	case <-time.After(2 * time.Second):
+		t.Error("a connection opened after the tunnel did not go through it")
+	}
+	if err := answered("tcp4", "203.0.113.2:2222"); err == nil {
+		t.Error("with answerInbound off, a connection that came in after the tunnel was answered outside it")
+	}
+	// The core resets the older connections of the programs the tunnel takes, where the system now
+	// routes their destination into it: the client's address, not the host's own network or itself.
+	routed := linuxRoutedInto(network.Name)
+	for destination, want := range map[string]bool{far: true, "::ffff:" + far: true, "203.0.113.1": false, "127.0.0.1": false} {
+		if got := routed(netip.MustParseAddr(destination)); got != want {
+			t.Errorf("%s routed into the tunnel: %t, want %t", destination, got, want)
+		}
+	}
+	if linuxRoutedInto(network.Name + "x")(netip.MustParseAddr(far)) {
+		t.Error("an address is routed into a link that is not there")
+	}
+	paths.remove(network, index)
+}
+
+// F-09: a session this host accepted before a per-app tunnel stays outside it under the firewall
+// (KeepOlder), and the core's mover keeps it too, also for a program the tunnel takes: its peer
+// reached a service here and would not reconnect through the tunnel. What that program opened
+// itself to an address the tunnel now routes is still reset. With answerInbound on and off, and a
+// listener on every address of both families, then on the host's own address.
+func TestLinuxMoverKeepsTheSessionsThisHostAccepted(t *testing.T) {
+	paths := newLinuxPaths(t)
+	const far = "192.0.2.10"
+	paths.enter(paths.client)
+	paths.echo(far + ":2241")
+	paths.enter(paths.host)
+	self, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	binary, err := os.ReadFile(self)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Another program than this one, whose connections the mover leaves alone as its own.
+	app := filepath.Join(t.TempDir(), "listening-app")
+	if err := os.WriteFile(app, binary, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for i, answerInbound := range []bool{true, false} {
+		port := 2242 + i
+		listen := [...]string{fmt.Sprintf("tcp :%d", port), fmt.Sprintf("tcp4 203.0.113.2:%d", port)}[i]
+		// The app and the mover start in the host's namespace: they fork from this thread.
+		helper := exec.Command(app, "-test.run=^TestLinuxListeningAppFixture$")
+		helper.Env = append(os.Environ(), "ELARNI_LINUX_LISTENING_APP="+listen+" "+far+":2241")
+		input, err := helper.StdinPipe()
+		if err != nil {
+			t.Fatal(err)
+		}
+		output, err := helper.StdoutPipe()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := helper.Start(); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() {
+			if helper.ProcessState == nil {
+				helper.Process.Kill()
+				helper.Wait()
+			}
+		})
+		lines := make(chan string, 8)
+		go func() {
+			scanner := bufio.NewScanner(output)
+			for scanner.Scan() {
+				lines <- scanner.Text()
+			}
+			close(lines)
+		}()
+		next := func() string {
+			select {
+			case line, ok := <-lines:
+				if !ok {
+					return "(the app ended)"
+				}
+				return line
+			case <-time.After(5 * time.Second):
+				return "(nothing from the app)"
+			}
+		}
+		if line := next(); !strings.HasPrefix(line, "ready ") {
+			t.Fatalf("%s: the app did not start: %s", listen, line)
+		} else {
+			t.Logf("%s: the app is %s", listen, line)
+		}
+		session, err := paths.dial("tcp4", fmt.Sprintf("203.0.113.2:%d", port))
+		if err == nil {
+			err = paths.answers(session)
+		}
+		if err != nil {
+			t.Fatalf("%s: the client's session to the app before the tunnel: %v", listen, err)
+		}
+		network, index := paths.tunnel(&share.WindowsRoutePolicy{IncludedRoutes: []string{"0.0.0.0/0", "::/0"}, AnswerInbound: answerInbound}, true)
+		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+		mover := exec.CommandContext(ctx, self, "-test.run=^TestLinuxMoverFixture$")
+		mover.Env = append(os.Environ(), "ELARNI_LINUX_MOVER="+network.Name)
+		moved, err := mover.Output()
+		cancel()
+		reset, kept := -1, -1
+		for _, line := range strings.Split(string(moved), "\n") {
+			if strings.HasPrefix(line, "moved ") {
+				fmt.Sscanf(line, "moved %d %d", &reset, &kept)
+			}
+		}
+		if err != nil || reset < 0 {
+			t.Fatalf("%s: the mover: %v\n%s", listen, err, moved)
+		}
+		// The app's own connection is reset and the session it accepted is kept, and counted so.
+		if reset != 1 || kept != 1 {
+			t.Errorf("%s (answerInbound %t): the mover reset %d and kept %d, want 1 and 1", listen, answerInbound, reset, kept)
+		}
+		if err := paths.answers(session); err != nil {
+			t.Errorf("%s (answerInbound %t): the session the app accepted before the tunnel stopped: %v", listen, answerInbound, err)
+		}
+		var other []string
+		line := next()
+		for ; !strings.HasPrefix(line, "outgoing") && !strings.HasPrefix(line, "("); line = next() {
+			other = append(other, line)
+		}
+		if line != "outgoing aborted" {
+			t.Errorf("%s (answerInbound %t): the app's own connection to an address the tunnel routes: %s, want it reset (%v)", listen, answerInbound, line, other)
+		}
+		session.Close()
+		paths.remove(network, index)
+		input.Close()
+		helper.Wait()
+	}
+}
+
+// TestLinuxListeningAppFixture is a program the tunnel takes, which a test starts: it listens on
+// ELARNI_LINUX_LISTENING_APP's network and address and answers each connection it accepts, and
+// holds one it opens itself to the target. It prints "ready <address>", then "outgoing aborted"
+// once the core resets the one it opened; it ends with its input.
+func TestLinuxListeningAppFixture(t *testing.T) {
+	fields := strings.Fields(os.Getenv("ELARNI_LINUX_LISTENING_APP"))
+	if len(fields) != 3 {
+		return
+	}
+	listener, err := net.Listen(fields[0], fields[1])
+	if err != nil {
+		fmt.Println("listen", err)
+		os.Exit(2)
+	}
+	outgoing, err := net.DialTimeout("tcp4", fields[2], 2*time.Second)
+	if err != nil {
+		fmt.Println("dial", err)
+		os.Exit(3)
+	}
+	go func() {
+		for {
+			connection, err := listener.Accept()
+			if err != nil {
+				return
+			}
+			go func() {
+				_, err := io.Copy(connection, connection)
+				fmt.Println("session", err)
+			}()
+		}
+	}()
+	go func() {
+		_, err := outgoing.Read(make([]byte, 1))
+		if errors.Is(err, unix.ECONNABORTED) {
+			fmt.Println("outgoing aborted")
+		} else {
+			fmt.Println("outgoing", err)
+		}
+	}()
+	fmt.Println("ready", listener.Addr())
+	io.Copy(io.Discard, os.Stdin)
+	os.Exit(0)
+}
+
+// TestLinuxMoverFixture runs the core's mover in a process of its own, which a test starts in the
+// namespace whose connections it moves: /proc/net shows a process's first thread's. A core whose
+// per-app gate sends every program but a listed one into the tunnel, then one pass of
+// xray.MoveOpenedConnections with the routes into the link ELARNI_LINUX_MOVER names, as the worker
+// runs it; it prints "moved <reset> <kept>".
+func TestLinuxMoverFixture(t *testing.T) {
+	name := os.Getenv("ELARNI_LINUX_MOVER")
+	if name == "" {
+		return
+	}
+	config := `{"inbounds":[{"tag":"elarni-tun","listen":"127.0.0.1","port":0,"protocol":"dokodemo-door","settings":{"network":"tcp","address":"127.0.0.1","port":9}}],` +
+		`"outbounds":[{"tag":"elarni-direct","protocol":"freedom"},{"tag":"elarni-apps-0","protocol":"loopback","settings":{"inboundTag":"elarni-apps-0"}}],` +
+		`"routing":{"rules":[{"type":"field","inboundTag":["elarni-tun"],"process":["/nonexistent/selected-app"],"outboundTag":"elarni-direct","ruleTag":"elarni-per-app-listed-0"},` +
+		`{"type":"field","inboundTag":["elarni-tun"],"outboundTag":"elarni-apps-0","ruleTag":"elarni-per-app-other"}]}}`
+	if !xray.HasPerAppGate(config) {
+		fmt.Println("no per-app gate")
+		os.Exit(2)
+	}
+	if err := xray.RunXrayFromJSON(config); err != nil {
+		fmt.Println("core", err)
+		os.Exit(3)
+	}
+	var tunnel []netip.Prefix
+	for _, gateway := range []string{share.TunGateway4, share.TunGateway6} {
+		tunnel = append(tunnel, netip.MustParsePrefix(gateway).Masked())
+	}
+	reset, kept := xray.MoveOpenedConnections(tunnel, linuxRoutedInto(name))
+	xray.StopXray()
+	fmt.Println("moved", reset, kept)
+	os.Exit(0)
 }
 
 // A helper killed with its supervisor leaves the policy rule and the DNS redirect.
@@ -1199,4 +1623,36 @@ func TestLinuxPhysicalPathFollowsTheMarkedRoute(t *testing.T) {
 	if want := (linuxRoute{routes[0].LinkIndex, routes[0].Gw.String(), routes[0].Src.String()}); path[0] != want || want.link == 0 {
 		t.Fatalf("marked path %+v, want %+v", path[0], want)
 	}
+}
+
+// A per-app tunnel keeps the connections opened before it only where the core can reset another
+// program's (SOCK_DESTROY: root, and a kernel built with it): the probe says what a reset of a
+// connection here says, and leaves nothing open.
+func TestLinuxResetProbeAgreesWithAReset(t *testing.T) {
+	listener, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+	client, err := net.Dial("tcp4", listener.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+	resets := xnet.ResetTCPConnection(xnet.TCPConnection{Local: client.LocalAddr().(*net.TCPAddr).AddrPort(), Remote: client.RemoteAddr().(*net.TCPAddr).AddrPort()}) == nil
+	descriptors := func() int {
+		entries, err := os.ReadDir("/proc/self/fd")
+		if err != nil {
+			t.Fatal(err)
+		}
+		return len(entries)
+	}
+	open := descriptors()
+	if got := linuxResetsConnections(); got != resets {
+		t.Fatalf("the probe says the core can reset connections: %t, a reset here: %t", got, resets)
+	}
+	if left := descriptors() - open; left != 0 {
+		t.Fatalf("the probe left %d descriptors open", left)
+	}
+	t.Logf("connections can be reset here: %t", resets)
 }

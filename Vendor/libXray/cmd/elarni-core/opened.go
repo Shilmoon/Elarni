@@ -20,8 +20,8 @@ const openedSettle = time.Second
 // are its gateways (share.WindowsTunnelConfig, also on Linux).
 //
 // routed is set on Windows, which keeps every program's connection on the network it was opened
-// on: see xray.MoveOpenedConnections. A second pass then takes those whose handshake ended after
-// the first.
+// on, and on Linux while a per-app gate keeps them there too (linuxNetwork.KeepOlder): see
+// xray.MoveOpenedConnections. A second pass then takes those whose handshake ended after the first.
 //
 // since is set after a reload, to the per-app gate it replaced: only the programs the reload put
 // into the tunnel are looked at, see xray.MoveOpenedConnectionsSince.

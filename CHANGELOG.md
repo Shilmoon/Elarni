@@ -46,6 +46,16 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
   open.** An app set to Block, or moved from Direct to a server, kept what it had open on the
   old route until it was restarted. Its open connections are now closed and it reconnects by
   the new rule; the connections of apps whose target did not change stay open.
+- **Linux: Connect with per-app routing on no longer cuts other apps' open connections.** In
+  "Only selected apps" mode an app that is not listed, or one set to Direct, lost the TCP
+  connections it had open before Connect (a call, a download, an SSH session); Windows kept
+  them. Linux now keeps them on the network they were opened on, as Windows does, and closes only
+  those of the apps the tunnel takes, which reconnect through it; a session that came in to a
+  service on this computer stays open for those apps too. UDP flows still move into the
+  tunnel. On a kernel that does not let Elarni close another program's connection, Connect
+  closes them as before. A kept connection needs the reverse-path filter in loose mode or off
+  (`rp_filter` 2 or 0, the default on Debian, Ubuntu and Fedora); in strict mode it stops getting
+  answers.
 - For contributors: the path-change burst tests of Hysteria, gRPC and TUIC
   (`TestBurstOfPathChangesRetiresOnceMore`) no longer fail on a runner whose timers run late.
   They sent ten signals over 90% of one check whatever the time taken, and a signal sent after

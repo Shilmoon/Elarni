@@ -28,6 +28,25 @@ CLIENT6, PEER6 = 'fd42:726f:7574::1', 'fd42:726f:7574::2'
 TARGET4, TARGET6 = '198.18.77.2', '2001:db8:77::2'
 USER_ID = '00000000-0000-4000-8000-000000000001'
 FIXTURE_FREEDOM = {'finalRules': [{'action':'allow','ip':[TARGET4+'/32',TARGET6+'/128',PEER4+'/32']}]}
+# The listed program of per-app-only-kept: a copy of this interpreter in the private /run, so the
+# per-app rule tells it from the test, which is not listed. It holds a connection to each target
+# from before Connect, prints how each ended, then the path a new request takes.
+LISTED_APP = '/run/elarni-listed/elarni-listed-app'
+LISTED_HOLDER = '''
+import http.client, socket, sys
+held = [(address, socket.create_connection((address, 18081), timeout=5)) for address in sys.argv[1:]]
+print('ready', flush=True)
+for address, connection in held:
+    connection.settimeout(None)
+    try:
+        print('closed', address, 'EOF' if connection.recv(1) == b'' else 'data', flush=True)
+    except OSError as error:
+        print('closed', address, type(error).__name__, flush=True)
+for address, _ in held:
+    request = http.client.HTTPConnection(address, 18081, timeout=5)
+    request.request('GET', '/fixture')
+    print('reconnected', address, request.getresponse().getheader('X-Elarni-Path'), flush=True)
+'''
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / 'scripts'))
 from shadowquic_fixture import shadowquic_outbound, shadowquic_peer
@@ -219,6 +238,20 @@ def check_http(address, expected='proxy', interface=None, allowed=True):
         connection.close()
 
 
+def output_lines(process):
+    lines = queue.Queue()
+    def read():
+        for line in process.stdout: lines.put(line.strip())
+        lines.put(None)
+    threading.Thread(target=read, daemon=True).start()
+    return lines
+
+
+def next_line(lines, timeout=20):
+    try: return lines.get(timeout=timeout)
+    except queue.Empty: return None
+
+
 def check_udp(address, expected='proxy'):
     family = socket.AF_INET if ':' not in address else socket.AF_INET6
     with socket.socket(family, socket.SOCK_DGRAM) as client:
@@ -363,6 +396,7 @@ def isolated_main(core, selected, protocol='vless'):
     print('Tunnel protocol: ' + protocol, flush=True)
     policy = {'includedRoutes':[TARGET4+'/32',TARGET6+'/128'], 'excludedRoutes':[], 'includeAllNetworks':False,'enforceRoutes':False,'hideVPNIcon':False}
     owners = []
+    holders = []
     passed = []
     trace = tempfile.TemporaryFile(mode='w+')
     capture = subprocess.Popen(['tcpdump','--immediate-mode','-nn','-l','-i','any','-c','160','tcp port 18080 or tcp port 18081 or udp'],stdout=trace,stderr=trace,text=True)
@@ -389,6 +423,12 @@ def isolated_main(core, selected, protocol='vless'):
                     current['routing']={'rules':[
                         {'type':'field','process':[process],'outboundTag':'proxy'},
                         {'type':'field','network':'tcp,udp','outboundTag':'direct'}]}
+                if case=='per-app-only-kept':
+                    # The compiler's rule tags: the tunnel keeps older connections only for a
+                    # per-app gate (xray.HasPerAppGate).
+                    current['routing']={'rules':[
+                        {'type':'field','network':'tcp,udp','process':[LISTED_APP],'outboundTag':'proxy','ruleTag':'elarni-per-app-listed-0'},
+                        {'type':'field','network':'tcp,udp','outboundTag':'direct','ruleTag':'elarni-per-app-other'}]}
             # The router a reload hands its rules to exists only when the configuration has a routing section.
             if case == 'per-app-reload': current['routing'] = {'rules': []}
             if case=='session-limits':
@@ -399,8 +439,19 @@ def isolated_main(core, selected, protocol='vless'):
             if case == 'startup-cancel':
                 owner.send('runVPN', options); owner.close(); wait_clean()
                 passed.append(case); print(case+': passed',flush=True); continue
+            if case == 'per-app-only-kept':
+                # Connections opened before Connect: the listed program's, and this unlisted one's.
+                Path(LISTED_APP).parent.mkdir(exist_ok=True)
+                Path(LISTED_APP).write_bytes(Path(sys.executable).resolve().read_bytes())
+                Path(LISTED_APP).chmod(0o755)
+                listed = subprocess.Popen([LISTED_APP,'-c',LISTED_HOLDER,TARGET4,TARGET6],stdout=subprocess.PIPE,text=True,
+                                          env=dict(os.environ,PYTHONHOME=sys.base_prefix+':'+sys.base_exec_prefix))
+                holders.append(listed)
+                listed_lines = output_lines(listed)
+                assert next_line(listed_lines) == 'ready', 'The listed program did not connect before Connect'
+                kept = [(address, socket.create_connection((address, 18081), timeout=5)) for address in (TARGET4, TARGET6)]
             ready = owner.request('runVPN', options)
-            expected = 'direct' if case in ('exclusions','per-app-path','per-app-name','per-app-folder','per-app-only-other') else 'proxy'
+            expected = 'direct' if case in ('exclusions','per-app-path','per-app-name','per-app-folder','per-app-only-other','per-app-only-kept') else 'proxy'
             if case=='session-limits':
                 check_limits(owner)
                 owner.close();wait_clean()
@@ -416,6 +467,26 @@ def isolated_main(core, selected, protocol='vless'):
                 after = counts()
                 assert after['profileDNS'] > before['profileDNS'], 'DNS did not use the configured profile server'
                 assert after['physicalDNS'] == before['physicalDNS'], 'Application DNS bypassed capture'
+            if case == 'per-app-only-kept':
+                # Connect leaves an unlisted program's connections on the network they were opened
+                # on: they still carry data.
+                for address, held in kept:
+                    try:
+                        held.sendall(b'GET /fixture HTTP/1.0\r\n\r\n')
+                        answer = b''
+                        while chunk := held.recv(65536): answer += chunk
+                    except OSError as error:
+                        raise AssertionError('Connect cut an unlisted program\'s connection to '+address+' opened before it: '+repr(error)) from error
+                    finally:
+                        held.close()
+                    assert b'X-Elarni-Path: direct' in answer and answer.endswith(BODY), 'An unlisted program\'s connection to '+address+' from before Connect: '+repr(answer)
+                # The listed program's are reset (SOCK_DESTROY, not the tunnel's RST), and it
+                # reconnects through the tunnel.
+                ended = [next_line(listed_lines) for _ in range(4)]
+                assert ended == [*('closed '+address+' ConnectionAbortedError' for address in (TARGET4, TARGET6)),
+                                 *('reconnected '+address+' proxy' for address in (TARGET4, TARGET6))], \
+                    'The listed program\'s connections from before Connect: '+repr(ended)
+                assert listed.wait(timeout=5) == 0, 'The listed program failed'
             if case == 'include-all' or case.startswith('block-'):
                 # LAN discovery stays on the physical network unless the kill switch
                 # keeps everything in the tunnel.
@@ -554,6 +625,7 @@ def isolated_main(core, selected, protocol='vless'):
         if len(passed)!=len(selected):print(trace.read(),flush=True)
         trace.close()
         for owner in reversed(owners): owner.close()
+        for holder in holders: holder.kill(); holder.wait(timeout=3)
         peer.stdin.close()
         try: peer.wait(timeout=10)
         except subprocess.TimeoutExpired: peer.kill();peer.wait(timeout=3)
@@ -564,7 +636,7 @@ def isolated_main(core, selected, protocol='vless'):
 if __name__ == '__main__':
     from check_report import record_check
     record_check(ROOT)
-    cases=['graceful','reconnect','startup-cancel','include-all','enforcement','exclusions','per-app-path','per-app-name','per-app-folder','per-app-case','per-app-only-selected','per-app-only-other','per-app-reload','session-limits','physical-probes','worker-death','supervisor-death','launcher-death','block-worker-death','block-launcher-death']
+    cases=['graceful','reconnect','startup-cancel','include-all','enforcement','exclusions','per-app-path','per-app-name','per-app-folder','per-app-case','per-app-only-selected','per-app-only-other','per-app-only-kept','per-app-reload','session-limits','physical-probes','worker-death','supervisor-death','launcher-death','block-worker-death','block-launcher-death']
     parser=argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--core',type=Path,default=ROOT/'build/linux/x64/release/bundle/elarni-core')
     parser.add_argument('--case',choices=cases,action='append')
