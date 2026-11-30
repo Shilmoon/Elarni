@@ -66,8 +66,10 @@ func (d *DefaultDispatcher) dispatchTracked(ctx context.Context, decision *routi
 	}
 	// The outbound returns once its context ends (task.Run), and cutting the link stops the
 	// inbound's side of a pipe. The link's ends are taken now: the outbound wraps them as it goes.
-	// The context is left to its parent when the dispatch returns: an outbound may hand the
-	// connection on (Mux.Cool) and return at once.
+	// The context ends with the entry, when the link ends, not when the dispatch returns: an
+	// outbound may hand the connection on (Mux.Cool) and return at once. A context that is never
+	// cancelled stays in its parent, with its values, until the parent ends; core.Dial's caller
+	// may keep that parent far longer than the connection, and its values hold the core.
 	ctx, cancel := context.WithCancel(ctx)
 	ctx = context.WithValue(ctx, openKey{}, true)
 	reader, writer := link.Reader, link.Writer
@@ -83,6 +85,7 @@ func (d *DefaultDispatcher) dispatchTracked(ctx context.Context, decision *routi
 	d.open.entries[open] = struct{}{}
 	d.open.Unlock()
 	remove := func() {
+		cancel()
 		d.open.Lock()
 		delete(d.open.entries, open)
 		d.open.Unlock()
@@ -174,14 +177,8 @@ func (d *DefaultDispatcher) CloseMovedPerAppConnections() int {
 	// Before the list is read: a connection routed by the old rules and put on the list after
 	// this read sees the change and checks itself (dispatchTracked).
 	d.generation.Add(1)
-	d.open.Lock()
-	open := make([]*openConnection, 0, len(d.open.entries))
-	for connection := range d.open.entries {
-		open = append(open, connection)
-	}
-	d.open.Unlock()
 	ended := 0
-	for _, connection := range open {
+	for _, connection := range d.open.list() {
 		if d.moved(connection) {
 			ended++
 		}
@@ -190,6 +187,32 @@ func (d *DefaultDispatcher) CloseMovedPerAppConnections() int {
 		errors.LogInfo(context.Background(), "the routing change ended ", ended, " open connections that per-app rules now route elsewhere")
 	}
 	return ended
+}
+
+// endOpenConnections ends every connection that is kept, when the core stops (Close). Its
+// outbounds stop with it, but an inbound may still hold its side of a link that an outbound
+// handed on, as core.Dial's caller holds its connection, and the entry, its goroutine and its
+// context would keep the stopped core until then.
+func (d *DefaultDispatcher) endOpenConnections() {
+	d.rerouting.Lock()
+	defer d.rerouting.Unlock()
+	for _, connection := range d.open.list() {
+		if !connection.ended {
+			connection.ended = true
+			connection.end()
+		}
+	}
+}
+
+// list copies the open connections, so that they are checked without the lock.
+func (o *openConnections) list() []*openConnection {
+	o.Lock()
+	defer o.Unlock()
+	open := make([]*openConnection, 0, len(o.entries))
+	for connection := range o.entries {
+		open = append(open, connection)
+	}
+	return open
 }
 
 // recheck is moved for a connection that a change may have missed, under the lock of a change,

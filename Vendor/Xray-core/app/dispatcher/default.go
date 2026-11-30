@@ -150,6 +150,8 @@ func (d *DefaultDispatcher) Start() error {
 // Close implements common.Closable.
 func (d *DefaultDispatcher) Close() error {
 	d.recent.close()
+	// Elarni: a stopped core keeps none of its connections (open_connections.go).
+	d.endOpenConnections()
 	return nil
 }
 

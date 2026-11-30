@@ -254,8 +254,9 @@ func (f *openFixture) dispatch(inbound string, port net.Port) *heldOpen {
 }
 
 // routeNow routes a connection from the app at port as Dispatch does, on a link of two pipes,
-// but in this goroutine: its dispatch has returned when routeNow does. It returns the app's side.
-func (f *openFixture) routeNow(t *testing.T, ctx context.Context, port net.Port) *transport.Link {
+// but in this goroutine: its dispatch has returned when routeNow does. It returns the app's side
+// and what the outbound got.
+func (f *openFixture) routeNow(t *testing.T, ctx context.Context, port net.Port) (*transport.Link, openedOutbound) {
 	t.Helper()
 	ctx = c.ContextWithID(ctx, session.NewID())
 	ctx = session.ContextWithInbound(ctx, &session.Inbound{Tag: "elarni-tun", Source: net.TCPDestination(net.LocalHostIP, port)})
@@ -268,11 +269,12 @@ func (f *openFixture) routeNow(t *testing.T, ctx context.Context, port net.Port)
 	})
 	f.d.routedDispatch(ctx, outbound, openTarget)
 	select {
-	case <-f.opened:
+	case opened := <-f.opened:
+		return app, opened
 	case <-time.After(5 * time.Second):
 		t.Fatalf("no outbound took the connection from port %d", port)
+		return nil, openedOutbound{}
 	}
-	return app
 }
 
 // open opens a connection from the app at port and waits until its outbound holds it.
@@ -558,7 +560,7 @@ func TestAConnectionAnOutboundHandedOnIsKeptUntilItsLinkEnds(t *testing.T) {
 	f := newOpenFixture(t, fromInbound("elarni-per-app-other", "elarni-tun", "elarni-mux"))
 	f.handlers.handlers["elarni-mux"] = &earlyHandler{tag: "elarni-mux", opened: f.opened}
 
-	moved := f.routeNow(t, context.Background(), 50001)
+	moved, _ := f.routeNow(t, context.Background(), 50001)
 	if n := f.tracked(); n != 1 {
 		t.Fatalf("%d connections tracked after the outbound handed one on", n)
 	}
@@ -573,7 +575,7 @@ func TestAConnectionAnOutboundHandedOnIsKeptUntilItsLinkEnds(t *testing.T) {
 
 	// The app closes its side, and the session then closes the link.
 	f.rules(t, fromInbound("elarni-per-app-other", "elarni-tun", "elarni-mux"))
-	closedByApp := f.routeNow(t, context.Background(), 50002)
+	closedByApp, _ := f.routeNow(t, context.Background(), 50002)
 	if n := f.tracked(); n != 1 {
 		t.Fatalf("%d connections tracked after the outbound handed one on", n)
 	}
@@ -587,6 +589,83 @@ func TestAConnectionAnOutboundHandedOnIsKeptUntilItsLinkEnds(t *testing.T) {
 		t.Fatalf("%d connections tracked after the outbound handed one on", n)
 	}
 	cancel()
+	f.trackedSoon(t, 0)
+}
+
+// The context a kept connection's outbound gets ends with the connection. The inbound's context
+// may outlive it by far, as the context of core.Dial's caller does, and a context made from it
+// that is never cancelled stays in it, and keeps its values, among them the core, until it ends.
+func TestAConnectionThatEndedLeavesNoContextInItsInbounds(t *testing.T) {
+	f := newOpenFixture(t, fromInbound("elarni-per-app-other", "elarni-tun", "elarni-mux"), fromInbound("", "elarni-socks", "elarni-direct"))
+	f.handlers.handlers["elarni-mux"] = &earlyHandler{tag: "elarni-mux", opened: f.opened}
+	inbound, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	endsSoon := func(name string, outbound openedOutbound) {
+		t.Helper()
+		select {
+		case <-outbound.ctx.Done():
+		case <-time.After(5 * time.Second):
+			t.Fatalf("%s ended, and its outbound's context did not", name)
+		}
+	}
+
+	// An outbound handed the connection on, and the link ends after the dispatch returned.
+	handedOn, outbound := f.routeNow(t, inbound, 50001)
+	common.Must(common.Close(handedOn.Writer))
+	f.trackedSoon(t, 0)
+	endsSoon("a connection an outbound handed on", outbound)
+
+	// The outbound held the connection until it ended, on a link that is not made of pipes: the
+	// inbound holds such a link until the dispatch returns.
+	ctx := c.ContextWithID(inbound, session.NewID())
+	ctx = session.ContextWithInbound(ctx, &session.Inbound{Tag: "elarni-socks", Source: net.TCPDestination(net.LocalHostIP, 50002)})
+	uplinkReader, uplinkWriter := pipe.New(pipe.WithoutSizeLimit())
+	downlinkReader, downlinkWriter := pipe.New(pipe.WithoutSizeLimit())
+	defer common.Interrupt(downlinkReader)
+	returned := make(chan struct{})
+	go func() {
+		defer close(returned)
+		_ = f.d.DispatchLink(ctx, openTarget, &transport.Link{Reader: struct{ *pipe.Reader }{uplinkReader}, Writer: downlinkWriter})
+	}()
+	select {
+	case outbound = <-f.opened:
+	case <-time.After(5 * time.Second):
+		t.Fatal("no outbound took the connection")
+	}
+	if n := f.tracked(); n != 1 {
+		t.Fatalf("%d connections tracked, want 1", n)
+	}
+	common.Must(uplinkWriter.Close())
+	select {
+	case <-returned:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the dispatch did not return when the app closed its connection")
+	}
+	if n := f.tracked(); n != 0 {
+		t.Fatalf("%d connections tracked after the only one ended", n)
+	}
+	endsSoon("a connection its outbound held", outbound)
+}
+
+// Stopping the core ends the connections it keeps, and they leave the list. Its outbounds stop
+// with it, but an inbound may hold its side of a link open after that, as core.Dial's caller
+// holds its connection, and an entry would keep the stopped core.
+func TestStoppingTheCoreEndsTheConnectionsItKeeps(t *testing.T) {
+	f := newOpenFixture(t, fromInbound("elarni-per-app-other", "elarni-tun", "elarni-mux"), fromInbound("", "elarni-socks", "elarni-direct"))
+	f.handlers.handlers["elarni-mux"] = &earlyHandler{tag: "elarni-mux", opened: f.opened}
+	handedOn, outbound := f.routeNow(t, context.Background(), 50001)
+	held := f.open(t, "elarni-socks", 50002)
+	if n := f.tracked(); n != 2 {
+		t.Fatalf("%d connections tracked, want 2", n)
+	}
+	common.Must(f.d.Close())
+	held.endedAndGone(t, "the connection its outbound held")
+	if outbound.ctx.Err() == nil {
+		t.Fatal("the connection an outbound handed on was not ended")
+	}
+	if _, err := handedOn.Reader.(*pipe.Reader).ReadMultiBufferTimeout(5 * time.Second); err == nil || err == buf.ErrReadTimeout {
+		t.Fatalf("the app still waits for a reply from a stopped core: %v", err)
+	}
 	f.trackedSoon(t, 0)
 }
 
