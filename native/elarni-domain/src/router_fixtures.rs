@@ -110,8 +110,8 @@ fn compiled_fixtures() -> Value {
         None,
     )
     .unwrap();
-    // Per-app routing with several targets: each target's apps share a rule of their own, and
-    // a "children:" rule adds one more.
+    // Per-app routing with several targets: neighbouring rules share a router rule only when
+    // they have one target, and a "children:" rule adds one more after them.
     let per_app = compile_profile(
         // The provider's rule carries a name the per-app rules use.
         json!({"outbounds": [client("proxy"),

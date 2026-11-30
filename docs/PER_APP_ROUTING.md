@@ -149,13 +149,31 @@ it takes shows **Started by** with the listed app in **Recent connections**.
   program that did.
 - Android routes by package, so it has no such option.
 
+## When two rules match one program
+
+A program can match more than one listed rule, such as a program inside a listed folder. The
+more specific rule decides:
+
+- A named app (a service, a Flatpak, an AppImage) beats a program's path, a path beats a bare
+  name, and all of them beat a folder. In Bypass, with `C:\Games\` set to Block and
+  `C:\Games\Game\game.exe` listed as well, the game connects directly.
+- A deeper folder beats the folder around it. Of two paths, or of two folders equally deep, the
+  `exact:` one wins over the one that follows updates.
+- A rule that matches the program itself, even a folder, beats a `children:` rule, which
+  matches it through the app that started it. An app listed beside its own `children:` rule
+  keeps its own target; the `children:` rule takes only the programs the app starts.
+
+The order of the list does not matter, nor does the order in which targets were set. An app
+without a target of its own takes the mode's and still beats a broader rule with one.
+
 ## Changing the rules while connected
 
 On Windows and Linux a change of the mode, the app list or an app's target goes to the
-running tunnel, which is not restarted: other apps' connections are not cut. The tunnel does
-restart when the change gives another server to an app that already had one, or takes away a
-server that an earlier app in the list used: the servers the apps use are numbered in order,
-and the running tunnel cannot renumber them.
+running tunnel, which is not restarted: other apps' connections are not cut. That includes
+giving an app another server or local proxy, taking an app's server away, switching **Include
+programs it starts**, and changing a local proxy's port: each server and local proxy the apps
+use is named after its settings, so the running tunnel adds the new ones and closes the ones
+no app uses any more, and the others stay as they are.
 
 A connection that is already open keeps the route it was given; the app's next connection
 follows the new rules, so restart the app, or let it reconnect, to move what it has open. An
