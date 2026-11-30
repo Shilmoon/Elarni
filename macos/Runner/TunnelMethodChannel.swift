@@ -1299,14 +1299,27 @@ final class TunnelMethodChannel {
             let subscriptionID = try store.subscriptionID(nodeID: node)
             try await store.routing.prepareAssets(subscriptionID: subscriptionID)
             let revision = try store.routing.runtimeRevision(subscriptionID: subscriptionID)
-            if let plan = try planUnlessTargetMissing(secretRef: store.outboundRef(nodeID: node),
-                                                      routingRevision: revision, active: active) {
-              try await applyRefreshPlan(plan, previous: previousPlan, selected: active ? selected : nil, health: nil)
+            let plan: Data?
+            var targetMissing = false
+            do {
+              plan = try planUnlessTargetMissing(secretRef: store.outboundRef(nodeID: node),
+                                                 routingRevision: revision, active: active)
+            } catch RunnerTunnelError.perAppTargetMissing where active && !Self.publishingEdit {
+              // An app's server is gone too. As when only that server left, the replacement is selected but
+              // nothing reaches the provider: the tunnel runs on, keeping the old plan's secret and routing files
+              // until a Stop.
+              plan = nil
+              targetMissing = true
             }
-            applied = true
+            if !targetMissing {
+              if let plan {
+                try await applyRefreshPlan(plan, previous: previousPlan, selected: active ? selected : nil, health: nil)
+              }
+              applied = true
+            }
             try store.commitSelection(nodeID: node)
             replaced = true
-            released = true
+            if targetMissing { perAppTargetGone = true } else { released = true }
           } catch is CancellationError { throw CancellationError() }
           catch RunnerTunnelError.nodeSwitchRestoreFailed { throw RunnerTunnelError.nodeSwitchRestoreFailed }
           catch {}
@@ -1358,11 +1371,12 @@ final class TunnelMethodChannel {
     // The refresh result or the scheduled refresh's reload says which server took over.
     if removed, let previousNames, let node = store.selectedNodeID(), node != previousNode,
        let next = store.names(nodeID: node) {
-      refreshNotices[candidate.subscriptionID] = active
-        ? String(localized: "\(previousNames.server) is gone from \(previousNames.subscription). Connected to \(next.server).")
-        : String(localized: "\(previousNames.server) is gone from \(previousNames.subscription). \(next.server) is selected now.")
-    }
-    if perAppTargetGone {
+      refreshNotices[candidate.subscriptionID] = perAppTargetGone
+        ? String(localized: "\(previousNames.server) is gone from \(previousNames.subscription), and so is a server that an app is routed through. The connection keeps the old settings; choose another server for that app in Per-app routing. \(next.server) is selected now.")
+        : active
+          ? String(localized: "\(previousNames.server) is gone from \(previousNames.subscription). Connected to \(next.server).")
+          : String(localized: "\(previousNames.server) is gone from \(previousNames.subscription). \(next.server) is selected now.")
+    } else if perAppTargetGone {
       refreshNotices[candidate.subscriptionID] = String(localized: "A server that an app is routed through is gone from its subscription. The connection keeps the old settings; choose another server for that app in Per-app routing.")
     }
     if released {

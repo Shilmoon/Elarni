@@ -47,6 +47,10 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
   tunnel reconnects after a network change now restarts it on the new settings instead of being
   left for the next Connect, and one made while it connects or disconnects is refused until it
   is done.
+- macOS: a subscription refresh that removes both the selected server and a server an app in
+  Per-app routing is routed through no longer disconnects. The connection keeps its old
+  settings, the replacement server is selected, and a notice says to choose another server for
+  that app.
 - For contributors: the path-change burst tests of Hysteria, gRPC and TUIC
   (`TestBurstOfPathChangesRetiresOnceMore`) no longer fail on a runner whose timers run late.
   They sent ten signals over 90% of one check whatever the time taken, and a signal sent after

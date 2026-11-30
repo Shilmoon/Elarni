@@ -1,6 +1,16 @@
 {
   "sourceLanguage" : "en",
   "strings" : {
+    "%@ is gone from %@, and so is a server that an app is routed through. The connection keeps the old settings; choose another server for that app in Per-app routing. %@ is selected now." : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%1$@ удалён из %2$@, как и сервер, через который направлено приложение. Подключение работает со старыми настройками; выберите для этого приложения другой сервер в разделе «Маршрутизация приложений». Теперь выбран %3$@."
+          }
+        }
+      }
+    },
     "%@ is gone from %@. %@ is selected now." : {
       "localizations" : {
         "ru" : {

@@ -214,6 +214,7 @@ struct NativeControlChecks {
     await record { try await reassertingSettingsCheck(defaults: defaults) }
     await record { try await settlingSettingsCheck(defaults: defaults) }
     await record { try await settlingOnDemandCheck(defaults: defaults) }
+    await record { try await perAppTargetSelectionRefreshCheck(defaults: defaults) }
     await record { try await failedDeletionCheck(defaults: defaults) }
     await record { try await coreLogCheck(defaults: defaults) }
     await record { try await nodeConfigCheck(defaults: defaults) }
@@ -237,7 +238,7 @@ struct NativeControlChecks {
     print("PASS production ICMP probe supports Automatic IPv4/IPv6, address fallback and explicit family")
     guard keychainCalls == 0 else { throw Failure(message: "fixture unexpectedly needed credentials") }
     guard selectionFailures.isEmpty else { throw Failure(message: selectionFailures.joined(separator: "; ")) }
-    print("30 native control checks passed; no VPN preferences or credentials used; ICMP uses loopback only")
+    print("31 native control checks passed; no VPN preferences or credentials used; ICMP uses loopback only")
   }
 
   // Claude Code as the Claude app installs it, claude-code/<version>/<build>/claude.app, gets a new
@@ -1085,6 +1086,101 @@ struct NativeControlChecks {
     do { _ = try await messenger.call("connect"); throw Failure(message: "Connect accepted a per-app target a refresh dropped") }
     catch let failure as Failure where failure.message == "connect: per_app_target_missing" {}
     print("PASS a refresh that drops a per-app target's server publishes while connected, keeps the tunnel and says why")
+  }
+
+  // While connected, an update that drops both the selected server and the server an app is routed through
+  // keeps the tunnel as when only the app's server left: the replacement is selected without reaching the
+  // provider, the notice says both, and the dropped servers' secrets stay until a Stop.
+  static func perAppTargetSelectionRefreshCheck(defaults: UserDefaults) async throws {
+    let directory = FileManager.default.temporaryDirectory.appendingPathComponent("elarni-per-app-selection-refresh-\(UUID())")
+    defer { try? FileManager.default.removeItem(at: directory) }
+    var values: [String: Data] = [:]
+    func key(_ query: CFDictionary) -> String { (query as NSDictionary)[kSecAttrAccount] as! String }
+    let secrets = SubscriptionSecretAccess(add: { query, _ in
+      let account = key(query)
+      guard values[account] == nil else { return errSecDuplicateItem }
+      values[account] = (query as NSDictionary)[kSecValueData] as? Data
+      return errSecSuccess
+    }, copy: { query, output in
+      guard let data = values[key(query)] else { return errSecItemNotFound }
+      output?.pointee = data as CFData; return errSecSuccess
+    }, update: { query, attributes in
+      values[key(query)] = (attributes as NSDictionary)[kSecValueData] as? Data; return errSecSuccess
+    }, delete: { query in values.removeValue(forKey: key(query)); return errSecSuccess },
+      accessGroup: { "TEST.com.elarni.per-app-selection-refresh-checks" })
+    let store = try SubscriptionStore(directory: directory,
+      routing: RoutingStore(directory: directory.appendingPathComponent("routing")), secretAccess: secrets)
+    store.publishRefresh = { candidate in
+      _ = try store.beginPublication(candidate); try store.finishPublication(candidate)
+    }
+    let id = try store.registerProfiles("socks://127.0.0.1:1080#Selected\nsocks://127.0.0.1:1081#Routed\nsocks://127.0.0.1:1082#Fallback")
+    _ = try await store.refresh(id: id)
+    let nodes = (store.snapshot()["subscriptions"] as! [[String: Any]])[0]["nodes"] as! [[String: Any]]
+    guard nodes.count == 3 else { throw Failure(message: "per-app selection refresh fixture import") }
+    let selected = nodes[0]["id"] as! String, routed = nodes[1]["id"] as! String, fallback = nodes[2]["id"] as! String
+    try store.commitSelection(nodeID: selected)
+    let selectedRef = try store.outboundRef(nodeID: selected), routedRef = try store.outboundRef(nodeID: routed)
+    guard let previous = store.names(nodeID: selected), let next = store.names(nodeID: fallback) else {
+      throw Failure(message: "per-app selection refresh fixture names")
+    }
+    let kept = ["ElarniTunnelSettingsV1", "ElarniConnectionIntentV1", TunnelMethodChannel.automationKey]
+      .map { ($0, defaults.object(forKey: $0)) }
+    defer { for (key, value) in kept { defaults.set(value, forKey: key) } }
+    defaults.removeObject(forKey: TunnelMethodChannel.automationKey)
+    try TunnelCommandCoordinator(defaults: defaults).persist(.connected)
+    let manager = SwitchManager(plan: Data("{}".utf8))
+    let session = manager.fixtureSession
+    session.fixtureStatus = .disconnected
+    // A start would be a failure this check reports, not a crash of the fixture.
+    session.startable = true
+    let messenger = ControlMessenger()
+    let controller = TunnelMethodChannel(messenger: messenger, defaults: defaults, observesSystem: false,
+      makeSubscriptions: { store }, loadPreferences: { [manager] })
+    defer { withExtendedLifetime(controller) {} }
+    let app = "/Applications/A.app/"
+    _ = try await messenger.call("updateTunnelSettings", arguments: ["xrayTunEnabled": true, "includeAllNetworks": false,
+      "perAppMode": "bypass", "perAppProcesses": [app], "perAppTargets": [app: "node:\(routed)"]])
+    func savedPlan() -> Data? {
+      (manager.protocolConfiguration as? NETunnelProviderProtocol)?.providerConfiguration?["planPayload"] as? Data
+    }
+    guard let running = savedPlan(), String(decoding: running, as: UTF8.self).contains("server:\(routedRef)"),
+          String(decoding: running, as: UTF8.self).contains(selectedRef) else {
+      throw Failure(message: "the per-app selection refresh fixture's plan does not run the selected server and route the app")
+    }
+    // The tunnel now runs this plan, and the provider's next list keeps only the third server.
+    session.fixtureStatus = .connected
+    values["subscription.\(id).source"] = Data("socks://127.0.0.1:1082#Fallback".utf8)
+    let reply: [String: Any]
+    do { reply = try await messenger.call("refreshSubscription", arguments: ["id": id]) }
+    catch let failure as Failure { throw Failure(message: "a refresh that dropped the selected and an app's server: \(failure.message)") }
+    let notice = "\(previous.server) is gone from \(previous.subscription), and so is a server that an app is routed through. " +
+      "The connection keeps the old settings; choose another server for that app in Per-app routing. \(next.server) is selected now."
+    guard store.names(nodeID: selected) == nil, store.names(nodeID: routed) == nil, store.selectedNodeID() == fallback,
+          reply["notice"] as? String == notice, !store.publicationInProgress, !store.runtimeReconciliationRequired else {
+      throw Failure(message: "a refresh that dropped the selected and an app's server did not select the replacement " +
+        "with its notice: \(String(describing: reply["notice"])), selection \(store.selectedNodeID() == fallback ? "replacement" : "other"), " +
+        "\(session.stops) stops, recovery \(controller.automationStatus), " +
+        "intent \(String(describing: TunnelCommandCoordinator(defaults: defaults).intent))")
+    }
+    guard session.stops == 0, session.starts == 0, session.switches == 0, session.fixtureStatus == .connected,
+          savedPlan() == running, TunnelCommandCoordinator(defaults: defaults).intent == .connected,
+          controller.automationStatus != "selectedNodeRemoved", values[selectedRef] != nil, values[routedRef] != nil else {
+      throw Failure(message: "a refresh that dropped the selected and an app's server changed the running tunnel, its plan " +
+        "or intent, or took the dropped servers' secrets: \(session.stops) stops, \(session.starts) starts, " +
+        "\(session.switches) switches, status \(session.fixtureStatus.rawValue), recovery \(controller.automationStatus)")
+    }
+    // The window's next poll finds the old plan still running.
+    let state = try await messenger.call("state")
+    guard state["state"] as? String == "connected", session.stops == 0, session.switches == 0, savedPlan() == running else {
+      throw Failure(message: "the state after the refresh changed the running tunnel: \(state["state"] ?? "none")")
+    }
+    _ = try await messenger.call("disconnect")
+    guard values[selectedRef] == nil, values[routedRef] == nil else {
+      throw Failure(message: "the dropped servers' secrets outlived the tunnel")
+    }
+    do { _ = try await messenger.call("connect"); throw Failure(message: "Connect accepted a per-app target a refresh dropped") }
+    catch let failure as Failure where failure.message == "connect: per_app_target_missing" {}
+    print("PASS a refresh that drops the selected and an app's server while connected selects the replacement, keeps the tunnel and says both")
   }
 
   // The provider's saved plan settings.

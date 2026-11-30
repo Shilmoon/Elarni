@@ -171,11 +171,13 @@ tunnel is reconnecting is applied by restarting it.
 
 ## A server that leaves its subscription
 
-On Windows, Linux and Android, when a subscription refresh removes the server an app is
-routed through, the refresh still applies, and a running connection keeps its old settings
-until it ends; on Windows and Linux a notice says to choose another server for that app. A
-change that would restart the tunnel without that server fails before the connection stops,
-and so does the next Connect, which names the app's rule.
+On Windows, macOS, Linux and Android, when a subscription refresh removes the server an app
+is routed through, the refresh still applies, and a running connection keeps its old settings
+until it ends; on Windows, macOS and Linux a notice says to choose another server for that
+app. On macOS, when the same refresh also removes the selected server, the server that
+replaces it is selected without touching the connection, and the notice says both. A change
+that would restart the tunnel without that server fails before the connection stops, and so
+does the next Connect, which names the app's rule.
 
 ## Apps that were running before you connected
 
