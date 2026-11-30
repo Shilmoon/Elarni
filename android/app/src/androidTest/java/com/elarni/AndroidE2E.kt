@@ -1124,10 +1124,28 @@ class AndroidE2E {
         // A target names a listed app, and a proxy runs on this device, without a login, on a port that is not Elarni's own.
         for (bad in listOf(obj("com.elarni.unlisted" to "block"), obj(blocked to "server"), obj(blocked to "node:"), obj(blocked to 7),
             obj(blocked to "proxy:socks5://10.0.2.2:1080"), obj(blocked to "proxy:socks5://127.0.0.1"), obj(blocked to "proxy:https://127.0.0.1:1080"),
-            obj(blocked to "proxy:socks5://user:secret@127.0.0.1:1080"), obj(blocked to "proxy:socks5://127.0.0.1:${snapshot().settings.getInt("socksPort")}"))) {
+            obj(blocked to "proxy:socks5://user:secret@127.0.0.1:1080"))) {
             assertEquals("$bad", "invalid_per_app", expectFailure { save(bad) })
         }
+        // A state the user reaches says what it is.
+        val socks = snapshot().settings.getInt("socksPort")
+        assertEquals("per_app_proxy_own_port", expectFailure { save(obj(blocked to "proxy:socks5://127.0.0.1:$socks")) })
         save(obj(blocked to "block", served to "node:$second", proxied to "proxy:socks5://127.0.0.1:1080"))
+        assertEquals("Elarni's SOCKS port onto the app's proxy", "per_app_proxy_own_port", expectFailure { call("settings", obj("settings" to obj("socksPort" to 1080))) })
+        assertEquals("per_app_proxy_own_port", expectFailure { call("settings", obj("settings" to obj("httpInboundEnabled" to true, "httpPort" to 1080))) })
+        assertEquals("per_app_needs_vpn", expectFailure { call("settings", obj("settings" to obj("xrayTunEnabled" to false))) })
+        assertEquals("per_app_needs_app", expectFailure { call("settings", obj("settings" to obj("perAppProcesses" to JSONArray(), "perAppTargets" to JSONObject()))) })
+        assertEquals(socks, snapshot().settings.getInt("socksPort"))
+        assertTrue(snapshot().settings.getBoolean("xrayTunEnabled"))
+        // A profile is loaded into these settings, with their ports: with SOCKS moved, its old port is free and the new one is Elarni's.
+        call("settings", obj("settings" to obj("socksPort" to socks + 60)))
+        fun profile(port: Int) = obj("format" to "elarni-per-app", "version" to 2, "platform" to "android", "mode" to "bypass",
+            "processes" to JSONArray(listOf(blocked, served, proxied)), "targets" to obj(proxied to "proxy:socks5://127.0.0.1:$port")).toString()
+        assertEquals("per_app_proxy_own_port", expectFailure { call("importPerApp", obj("text" to profile(socks + 60))) })
+        call("importPerApp", obj("text" to profile(socks)))
+        assertEquals(obj(proxied to "proxy:socks5://127.0.0.1:$socks").toString(), snapshot().settings.getJSONObject("perAppTargets").toString())
+        save(obj(blocked to "block", served to "node:$second", proxied to "proxy:socks5://127.0.0.1:1080"))
+        call("settings", obj("settings" to obj("socksPort" to socks)))
         fun outbound(catalog: Catalog, app: JSONObject): JSONObject {
             val config = catalog.compile(catalog.selected, ui.activity)
             val uid = app.getInt("uid").toString()

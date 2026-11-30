@@ -1137,6 +1137,115 @@ class AndroidUIE2E {
         assertEquals(obj(second to "proxy:socks5://127.0.0.1:1080").toString(), snapshot().settings.getJSONObject("perAppTargets").toString())
     }
 
+    // Two subscriptions' "Germany 1" read the same in the target menu.
+    @Test fun perAppTargetMenuNamesTheSubscriptionOfARepeatedServerName() {
+        HTTPFixture().use { north -> HTTPFixture().use { south ->
+            north.body = "socks://127.0.0.1:18100#Germany%201\nsocks://127.0.0.1:18101#Paris"
+            north.headers = mapOf("profile-title" to "Northwind")
+            south.body = "socks://127.0.0.1:18102#Germany%201"
+            south.headers = mapOf("profile-title" to "Southwind")
+            for (feed in listOf(north, south)) call("approveSource", obj("token" to call("import", obj("text" to feed.url)).getJSONObject("warning").getString("token")))
+            val southern = snapshot().sources.single { it.string("name") == "Southwind" }.objects("nodes").single().string("id")
+            val app = call("apps").objects("apps").first().string("package")
+            call("settings", obj("settings" to obj("perAppMode" to "bypass", "perAppProcesses" to JSONArray(listOf(app)), "xrayTunEnabled" to true)))
+            ui.onNode(hasText("Settings") and hasClickAction()).performClick()
+            click("Apps & routes")
+            click("Per-app routing")
+            ui.waitUntil(10_000) { ui.onAllNodesWithText("Selected apps · 1").fetchSemanticsNodes().isNotEmpty() }
+            val target = hasAnyAncestor(hasTestTag("per-app-target-$app"))
+            ui.onNodeWithTag("per-app-list").performScrollToNode(hasTestTag("per-app-target-$app"))
+            ui.onNode(hasClickAction() and target).performClick()
+            for (label in listOf("Server · Germany 1 (Northwind)", "Server · Germany 1 (Southwind)", "Server · Paris"))
+                ui.waitUntil(5000) { ui.onAllNodesWithText(label).fetchSemanticsNodes().isNotEmpty() }
+            ui.onAllNodesWithText("Server · Germany 1").assertCountEquals(0)
+            click("Server · Germany 1 (Southwind)")
+            ui.onNode(hasText("Server · Germany 1 (Southwind)") and target).assertExists()
+            click("Save changes")
+            ui.waitUntil(10_000) { snapshot().settings.mapObject("perAppTargets").length() == 1 }
+            assertEquals("What is saved names the server", "node:$southern", snapshot().settings.getJSONObject("perAppTargets").getString(app))
+        } }
+    }
+
+    // Turning System VPN off with per-app routing on was refused with "Select installed Android apps and a valid routing mode".
+    @Test fun systemVpnSwitchRefusedWhilePerAppRoutingIsOnSaysWhy() {
+        val app = call("apps").objects("apps").first().string("package")
+        call("settings", obj("settings" to obj("perAppMode" to "bypass", "perAppProcesses" to JSONArray(listOf(app)), "xrayTunEnabled" to true)))
+        autoApplyMillis = 100
+        try {
+            ui.onNode(hasText("Settings") and hasClickAction()).performClick()
+            click("Connection")
+            click("System VPN")
+            val message = "Per-app routing works only with System VPN on. Set Per-app routing to Off before you turn System VPN off."
+            ui.waitUntil(10_000) { ui.onAllNodesWithText(message).fetchSemanticsNodes().isNotEmpty() }
+            // The refused switch goes back.
+            ui.waitUntil(5000) { runCatching { ui.onNode(hasText("System VPN") and hasClickAction()).assertIsOn() }.isSuccess }
+            assertTrue(snapshot().settings.getBoolean("xrayTunEnabled"))
+            assertEquals("bypass", snapshot().settings.getString("perAppMode"))
+        } finally { autoApplyMillis = 1000 }
+    }
+
+    // The snackbar read the state's error when it came to show it: a command that worked first, as this test's read does,
+    // cleared that error and the refusal's message never showed. Troubleshooting kept a refusal's error after later commands.
+    @Test fun aRefusalsMessageShowsOnceAndLeavesTroubleshootingWithTheNextCommand() {
+        val app = call("apps").objects("apps").first().string("package")
+        call("settings", obj("settings" to obj("perAppMode" to "bypass", "perAppProcesses" to JSONArray(listOf(app)), "xrayTunEnabled" to true)))
+        val message = "Per-app routing works only with System VPN on. Set Per-app routing to Off before you turn System VPN off."
+        fun refuse() = assertEquals("per_app_needs_vpn", (runCatching { call("settings", obj("settings" to obj("xrayTunEnabled" to false))) }.exceptionOrNull() as? AppFailure)?.code)
+        refuse()
+        // A command that works before the app has shown the refusal.
+        snapshot()
+        assertNull("The command that worked cleared the refusal's error", repo.state.value.error)
+        ui.waitUntil(10_000) { ui.onAllNodesWithText(message).fetchSemanticsNodes().isNotEmpty() }
+        ui.onNodeWithContentDescription("Dismiss").performClick()
+        ui.waitUntil(5000) { ui.onAllNodesWithText(message).fetchSemanticsNodes().isEmpty() }
+        ui.onNode(hasText("Settings") and hasClickAction()).performClick()
+        click("Backup and repair"); click("Troubleshooting")
+        ui.waitUntil(5000) { ui.onAllNodesWithText("Connection recovery").fetchSemanticsNodes().isNotEmpty() }
+        // Recent issues keeps each refusal with its message; the state's error, listed above them, is one tile more.
+        fun shown() = ui.onAllNodesWithText(message).fetchSemanticsNodes().size
+        fun recorded() = repo.state.value.issues.count { it.string("code") == "per_app_needs_vpn" }
+        assertTrue(recorded() > 0)
+        assertEquals("Only Recent issues name the refusal", recorded(), shown())
+        // Refused while Troubleshooting is open, it is the state's error until a command works.
+        refuse()
+        ui.waitUntil(10_000) { ui.onAllNodesWithContentDescription("Dismiss").fetchSemanticsNodes().isNotEmpty() }
+        ui.onNodeWithContentDescription("Dismiss").performClick()
+        ui.waitUntil(5000) { ui.onAllNodesWithContentDescription("Dismiss").fetchSemanticsNodes().isEmpty() }
+        ui.waitUntil(5000) { shown() == recorded() + 1 }
+        snapshot()
+        ui.waitUntil(5000) { shown() == recorded() }
+        assertTrue(snapshot().settings.getBoolean("xrayTunEnabled"))
+    }
+
+    // Saving per-app routing while System VPN was off turned System VPN on without a word.
+    @Test fun perAppEditorLeavesSystemVpnOffAndSaysWhy() {
+        val app = call("apps").objects("apps").first().string("package")
+        call("settings", obj("settings" to obj("perAppMode" to "off", "perAppProcesses" to JSONArray(listOf(app)), "xrayTunEnabled" to false)))
+        ui.onNode(hasText("Settings") and hasClickAction()).performClick()
+        click("Apps & routes")
+        click("Per-app routing")
+        ui.waitUntil(10_000) { ui.onAllNodes(hasTestTag("per-app-connections") and isEnabled()).fetchSemanticsNodes().isNotEmpty() }
+        val line = "Per-app routing works only with System VPN on. Turn it on in Settings > Connection first."
+        ui.onNodeWithText(line).assertDoesNotExist()
+        click("Off"); click("Bypass listed apps")
+        ui.onNodeWithText(line).assertIsDisplayed()
+        // Saved from further down the list, the refusal brings the line into view.
+        ui.onNodeWithTag("per-app-list").performScrollToNode(hasText("Package & profile tools", substring = true))
+        click("Save changes")
+        ui.waitUntil(5000) { runCatching { ui.onNodeWithText(line).assertIsDisplayed() }.isSuccess }
+        ui.waitForIdle()
+        assertEquals("Nothing was sent", "off", snapshot().settings.getString("perAppMode"))
+        assertFalse(snapshot().settings.getBoolean("xrayTunEnabled"))
+        ui.onNodeWithTag("per-app-list").assertExists()
+        // Off saves as before, and leaves System VPN alone.
+        click("Bypass listed apps"); click("Off")
+        ui.onNodeWithText(line).assertDoesNotExist()
+        click("Save changes")
+        ui.waitUntil(10_000) { ui.onAllNodesWithTag("per-app-list").fetchSemanticsNodes().isEmpty() }
+        assertEquals(listOf(app), snapshot().settings.strings("perAppProcesses"))
+        assertFalse(snapshot().settings.getBoolean("xrayTunEnabled"))
+    }
+
     @Test fun perAppRussianAppsPresetAddsInstalledAppsToBypass() {
         val apps = call("apps").objects("apps").map { it.string("package") }
         // Installed apps stand in for the Russian ones, which the emulator lacks.

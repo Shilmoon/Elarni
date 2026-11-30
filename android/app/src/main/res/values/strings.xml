@@ -39,6 +39,10 @@
     <string name="per_app_target_missing_named">%1$s uses a server in Per-app routing that no longer exists. Choose another target for it in Per-app routing.</string>
     <string name="per_app_apps_follow_routing">Per-app routing sends these apps through it: %1$s. They will follow the routing rules.</string>
     <string name="per_app_target_server_left">%1$s: its server left the subscription. Choose another target for it in Per-app routing.</string>
+    <string name="per_app_needs_vpn">Per-app routing works only with System VPN on. Set Per-app routing to Off before you turn System VPN off.</string>
+    <string name="per_app_needs_app">Add at least one app, or set Per-app routing to Off.</string>
+    <string name="per_app_proxy_own_port">An app in Per-app routing uses a local proxy on that port. Choose another port, or change that app\'s target first.</string>
+    <string name="per_app_turn_on_system_vpn_first">Per-app routing works only with System VPN on. Turn it on in Settings &gt; Connection first.</string>
     <string name="backup_restored_per_app_targets">These apps were routed through servers that are missing or hidden in the backup: %1$s. They follow the routing rules now.</string>
     <string name="none_of_the_apps_chosen_for_the_vpn">None of the apps chosen for the VPN is installed. Choose apps in Per-app routing or turn it off.</string>
     <string name="android_s_block_connections_without_vpn">Android\'s \"Block connections without VPN\" is on. Apps that per-app routing keeps out of the VPN now pass through Elarni, which sends them directly.</string>
@@ -492,6 +496,7 @@
     <string name="bypass_listed_apps">Bypass listed apps</string>
     <string name="only_listed_apps">Only listed apps</string>
     <string name="server">Server · %1$s</string>
+    <string name="server_in_subscription">Server · %1$s (%2$s)</string>
     <string name="missing_server">Missing server</string>
     <string name="local_proxy">Local proxy · %1$s</string>
     <string name="couldn_t_load_installed_apps_reopen">Couldn’t load installed apps. Reopen this screen to try again.</string>
@@ -785,6 +790,8 @@
     <string name="unidentified_traffic">Unidentified traffic</string>
     <string name="connection_uid">UID %1$s</string>
     <string name="connection_through_server">Through a server</string>
+    <string name="connection_through_named">Through %1$s</string>
+    <string name="connection_through_proxy">Through the proxy %1$s</string>
     <string name="connection_blocked">Blocked</string>
     <string name="connection_dns">DNS</string>
     <string name="connection_routing">Routing</string>

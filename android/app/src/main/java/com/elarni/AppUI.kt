@@ -314,11 +314,13 @@ private val LocalReselect = compositionLocalOf { 0 }
         activity.interaction.importDestination?.let { destination -> activity.interaction.importDestination = null; primary(destination) }
     }
     LaunchedEffect(state.event) {
-        state.error?.let { error ->
+        // The event's own code: a command that worked since may have cleared the state's error, which Troubleshooting shows.
+        val opened = activity.interaction.openedEvent ?: state.event.also { activity.interaction.openedEvent = it }
+        Repository.eventMessage(state, opened)?.let { error ->
             if (activity.interaction.lastErrorEvent != state.event) {
                 activity.interaction.lastErrorEvent = state.event
                 // A failed refresh names its provider and offers its support link.
-                val source = state.errorSource?.let { id -> catalog.sources.firstOrNull { it.string("id") == id } }
+                val source = state.eventSource?.let { id -> catalog.sources.firstOrNull { it.string("id") == id } }
                 if (source == null) {
                     // Only a reset gets past a saved catalog that cannot be read, damaged or with its key gone; unavailable storage can come
                     // back by itself, so it offers Retry, and Troubleshooting the reset as well.
@@ -386,7 +388,9 @@ private val LocalReselect = compositionLocalOf { 0 }
                                 "routeDNS" -> RoutingEditor(catalog.routes.firstOrNull { it.string("id") == id }, state.busy, activity, initialSection = "dns") { back() }
                                 "routeJSON" -> RoutingEditor(catalog.routes.firstOrNull { it.string("id") == id }, state.busy, activity, initialSection = "json") { back() }
                                 "routeDetail" -> RoutingDetailScreen(catalog, id, state.busy, activity, ::navigate) { titleText, text, action -> confirmation = Confirmation(titleText, text, action) }
-                                "perApp" -> PerAppEditor(catalog.settings, catalog.nodes.filter { it.string("format") == "xrayProfile" }.map { it.string("id") to it.string("name") }, state.busy, activity) { back() }
+                                // Each server with its subscription's name (Catalog.sourceFor, in one pass).
+                                "perApp" -> PerAppEditor(catalog.settings, catalog.sources.flatMap { source -> source.objects("nodes").filter { it.string("format") == "xrayProfile" }
+                                    .map { PerAppList.TargetServer(it.string("id"), it.string("name"), source.string("name")) } }, state.busy, activity) { back() }
                                 "automation" -> AutomationEditor(catalog, state.busy, activity) { back() }
                                 "trustedWiFi" -> TrustedWiFiEditor(catalog, state.busy, activity)
                                 "settingsEditor" -> SettingsEditor(catalog, id, state.busy, activity, { destination, target -> leave("open $destination $target") }, { leave("tab home") }) { back() }
@@ -1621,6 +1625,10 @@ fun errorMessage(code: String, unreadable: Boolean = false, catalog: Catalog? = 
     "per_app_none_installed" -> tr(R.string.none_of_the_apps_chosen_for_the_vpn)
     "per_app_lockdown_on" -> tr(R.string.android_s_block_connections_without_vpn)
     "per_app_lockdown_off" -> tr(R.string.block_connections_without_vpn_is_off)
+    "per_app_needs_vpn" -> tr(R.string.per_app_needs_vpn)
+    "per_app_needs_app" -> tr(R.string.per_app_needs_app)
+    "per_app_proxy_own_port" -> tr(R.string.per_app_proxy_own_port)
+    "per_app_too_many" -> tr(R.string.up_to_256_apps_can_be_listed)
     "invalid_per_app", "app_unavailable" -> tr(R.string.select_installed_android_apps_and_a)
     "invalid_automation" -> tr(R.string.check_the_automation_s_group_selected)
     "inbound_credentials_required" -> tr(R.string.save_a_proxy_username_and_password)

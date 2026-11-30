@@ -38,7 +38,13 @@ data class AppState(
     val error: String? = null,
     /** The subscription whose refresh failed with this error, if one did. */
     val errorSource: String? = null,
+    /** The [error] a refused command reported ([Repository.refusedMark]), which the next command that works clears. */
+    val refused: String? = null,
     val event: Long = 0,
+    /** The code [event] was reported with, and its subscription, which the event's snackbar shows: a command that worked
+     *  since may have cleared [error], and the clears of [error] leave these. Only [Repository.reported] sets them. */
+    val eventError: String? = null,
+    val eventSource: String? = null,
     val issues: List<JSONObject> = emptyList(),
     val approval: JSONObject? = null,
     val metrics: JSONObject = JSONObject(),
@@ -110,6 +116,24 @@ class Repository(private val app: ElarniApplication) {
         /** The codes [report] passes on that say something is back to normal: once the app has shown one, it is no longer the
          *  state's error ([clearError]); its recent issue stays. */
         val notices = setOf("per_app_lockdown_off")
+        /** The mark a command's failure leaves with the [code] it reports: the code when the connection state is the same
+         *  [before] and [after] the command, so refusing was all it did; null when the command moved the connection, as a
+         *  failed Connect does. Every other report leaves no mark. */
+        fun refusedMark(code: String, before: String, after: String): String? = code.takeIf { before == after }
+        /** The state's error once a command worked: the one a refused command left ([refused], its mark) goes; any other stays,
+         *  such as a failed Connect's, the package watcher's or a notice the app has not shown yet. */
+        fun errorAfterSuccess(error: String?, refused: String?): String? = error.takeUnless { refused != null && it == refused }
+        /** The state once [code] is reported: the state's error, and a new event that carries the code and its [source]. [refused]
+         *  is the code's mark ([refusedMark]), null for any other report; an [issue] goes first in the recent issues. */
+        fun reported(state: AppState, code: String, source: String?, refused: String?, issue: JSONObject? = null) = state.copy(
+            error = code, errorSource = source, refused = refused, event = state.event + 1, eventError = code, eventSource = source,
+            issues = if (issue == null) state.issues else (listOf(issue) + state.issues).take(40))
+        /** The state once a command worked: the error a refused command left goes ([errorAfterSuccess]); its event keeps its code. */
+        fun succeeded(state: AppState) = state.copy(error = errorAfterSuccess(state.error, state.refused), refused = null)
+        /** The code the snackbar shows for the state's event: the event's own. An event from before the screen [opened] shows only
+         *  while it is still the state's error, so a notice shown on an earlier screen, or a refusal cleared since, does not
+         *  come back when Elarni is opened again. */
+        fun eventMessage(state: AppState, opened: Long): String? = state.eventError?.takeIf { state.event != opened || it == state.error }
     }
     private var automation = Automation(JSONObject())
     private var approval: Approval? = null
@@ -157,7 +181,11 @@ class Repository(private val app: ElarniApplication) {
             automation = Automation(catalog.data.mapObject("automationEpisode"))
             automation.intent = catalog.data.optBoolean("connectionIntent")
             retireAssets()
-        } catch (error: Exception) { loadFailed = true; storageFailure = code(error); mutable.update { it.copy(error = storageFailure, event = it.event + 1) } }
+        } catch (error: Exception) {
+            val failure = code(error)
+            // An event like a report's, without a recent issue.
+            loadFailed = true; storageFailure = failure; mutable.update { reported(it, failure, null, null) }
+        }
     }
     /** The saved catalog failed to open only because storage was unavailable, which can pass: [retryOpen] tries again. */
     val catalogUnavailable get() = loadFailed && storageFailure == "storage_unavailable"
@@ -228,10 +256,11 @@ class Repository(private val app: ElarniApplication) {
     suspend fun awaitReady() = ready.await()
     private fun check(generation: Long) { if (generation != epoch.get()) throw AppFailure("cancelled") }
     private fun code(error: Exception) = (error as? AppFailure)?.code ?: "operation_failed"
-    fun report(error: Exception, source: String? = null) {
+    /** Makes [error] the state's error; [refused] marks it as a refused command's ([execute]), and any other report clears the mark. */
+    fun report(error: Exception, source: String? = null, refused: String? = null) {
         val code = code(error)
         val issue = obj("code" to code, "timestamp" to now())
-        mutable.update { it.copy(error = code, errorSource = source, event = it.event + 1, issues = (listOf(issue) + it.issues).take(40)) }
+        mutable.update { reported(it, code, source, refused, issue) }
     }
     /** The state's error is no longer [code], if it still is: the app showed that notice ([notices]). A newer error stays. */
     fun clearError(code: String) = mutable.update { it.copy(error = it.error.takeUnless { error -> error == code }) }
@@ -589,15 +618,21 @@ class Repository(private val app: ElarniApplication) {
         }
     }
     private fun canonicalRouting(value: Catalog) = Catalog.canonical(obj("settings" to Settings.runtime(value.settings), "routes" to JSONArray(value.routes.map { obj("id" to it.string("id"), "enabled" to it.optBoolean("enabled", true), "model" to it.mapObject("routeModel"), "assets" to it.string("assetRevision")) }), "assignments" to value.assignments))
-    /** [unless] is asked once the command has the lock: a command that waited for it does not start after its Cancel. */
+    /** [unless] is asked once the command has the lock: a command that waited for it does not start after its Cancel.
+     *  A refused command's error stays the state's until a later command works ([refusedMark], [errorAfterSuccess]). */
     suspend fun execute(command: String, args: JSONObject = JSONObject(), unless: () -> Boolean = { false }): JSONObject = withContext(Dispatchers.IO) {
         ready.await(); mutex.withLock {
             storageFailure?.let { throw AppFailure(it) }
             if (unless()) throw AppFailure("cancelled")
             val generation = epoch.get()
             mutable.update { it.copy(working = true) }
-            try { dispatch(command, args, generation) }
-            catch (error: Exception) { report(error, args.string("id").takeIf { command == "refresh" && it.isNotEmpty() }); throw AppFailure(code(error)) }
+            val before = mutable.value.connection
+            try { dispatch(command, args, generation).also { mutable.update { succeeded(it) } } }
+            catch (error: Exception) {
+                val code = code(error)
+                report(error, args.string("id").takeIf { command == "refresh" && it.isNotEmpty() }, refusedMark(code, before, mutable.value.connection))
+                throw AppFailure(code)
+            }
             finally { mutable.update { it.copy(working = false) }; publish() }
         }
     }
@@ -858,7 +893,7 @@ class Repository(private val app: ElarniApplication) {
                 Automation.validate(config, candidate); candidate.data.put("automation", config); automation.rearm(Automation.clock())
             }
             "importPerApp" -> {
-                val value = Settings.perAppProfile(args.getString("text"))
+                val value = Settings.perAppProfile(args.getString("text"), candidate.settings)
                 candidate.data.put("settings", Settings.normalize(candidate.settings.put("perAppMode", value.getString("mode")).put("perAppProcesses", value.getJSONArray("processes")).put("perAppTargets", value.optJSONObject("targets") ?: JSONObject()).put("xrayTunEnabled", true), candidate.data.optJSONObject("inboundCredentials")))
             }
             // The editor's "New profile" starts every draft under one name, so a new profile never replaces another.

@@ -333,17 +333,41 @@ class AndroidVpnE2E {
                 call("import", obj("text" to obj("remarks" to "Second SOCKS upstream", "outbounds" to JSONArray(listOf(obj("protocol" to "socks", "settings" to obj("servers" to servers))))).toString()))
                 val secondID = snapshot().nodes.single { it.getString("id") != id }.getString("id")
                 fun target(value: String) = call("settings", obj("settings" to obj("perAppTargets" to obj("com.elarni.traffic.a" to value))))
+                // The core's recent connection of the app carries its own outbound's tag, by which Recent connections names the
+                // saved target as the editor's dialog does: the server's name or the proxy's address.
+                val appUid = ui.activity.packageManager.getApplicationInfo("com.elarni.traffic.a", 0).uid.toString()
+                fun named(): String? {
+                    val row = Native.call("readConnections", obj("epoch" to 0, "after" to 0)).objects("connections")
+                        .lastOrNull { it.string("name") == appUid && it.optInt("port") == httpPort }
+                    assertNotNull("The core must list the app's connection", row)
+                    assertEquals("found", row!!.string("owner"))
+                    assertEquals("proxy", row.string("kind"))
+                    val outbound = row.string("outbound")
+                    assertTrue("An app's own target has its own outbound, not $outbound", Regex("^elarni\\d*-app-").containsMatchIn(outbound))
+                    val saved = snapshot()
+                    val packages = call("apps").objects("apps").filter { it.optInt("uid").toString() == appUid }.map { it.string("package") }
+                    val targets = saved.settings.getJSONObject("perAppTargets").let { map -> map.keys().asSequence().associateWith(map::getString) }
+                    val servers = saved.sources.flatMap { source -> source.objects("nodes").filter { it.string("format") == "xrayProfile" }
+                        .map { PerAppList.TargetServer(it.string("id"), it.string("name"), source.string("name")) } }
+                    return when (val through = PerAppList.connectionTarget(outbound, packages, saved.settings.strings("perAppProcesses"), targets, servers.mapTo(HashSet()) { it.id })) {
+                        is PerAppList.Through.Server -> PerAppList.serverLabels(servers, { it }) { name, subscription -> "$name ($subscription)" }.getValue(through.id)
+                        is PerAppList.Through.Proxy -> through.address
+                        null -> null
+                    }
+                }
                 target("node:$secondID")
                 val selectedRequests = upstream.requests
                 assertTrue(traffic("a", "tcp", httpPort).contains("proxy:elarni-synthetic"))
                 assertTrue("An app with its own target must enter the tunnel", inTunnel)
                 assertTrue("The app's own server must carry its traffic", other.requests > 0)
+                assertEquals("Recent connections names the app's server", "Second SOCKS upstream", named())
                 assertEquals("The app's traffic must skip the selected server", selectedRequests, upstream.requests)
                 assertTrue(traffic("b", "tcp", httpPort).contains("proxy:elarni-synthetic"))
                 assertTrue("Unlisted apps keep the selected server", upstream.requests > selectedRequests)
                 target("proxy:socks5://127.0.0.1:${local.port}")
                 assertTrue(traffic("a", "tcp", httpPort).contains("proxy:elarni-synthetic"))
                 assertTrue("The app's local proxy must carry its traffic", local.requests > 0)
+                assertEquals("Recent connections names the app's local proxy", "127.0.0.1:${local.port}", named())
                 target("block")
                 assertFalse("A blocked app must not reach the network", traffic("a", "tcp", httpPort, expectReply = false).contains("elarni-synthetic"))
                 call("settings", obj("settings" to obj("perAppTargets" to JSONObject())))

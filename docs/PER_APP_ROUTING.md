@@ -3,7 +3,10 @@
 Desktop: Routing › Per-app routing. Android: Settings › Apps & routes. It needs
 system VPN mode. On desktop, leaving VPN mode (for System proxy or Local proxy only, or
 turning Xray TUN off on macOS) turns it off and keeps the app list and targets; returning to
-VPN mode turns it on again with the mode it had.
+VPN mode turns it on again with the mode it had. On Android, System VPN cannot be turned
+off while per-app routing is on, and the message says to set Per-app routing to Off first.
+The editor never turns System VPN on: while it is off, the editor says to turn it on in
+Settings › Connection and saves only Off.
 
 - **Bypass:** listed apps connect directly; everything else uses normal routing.
 - **Only listed:** listed apps use normal routing; everything else connects directly.
@@ -11,7 +14,10 @@ VPN mode turns it on again with the mode it had.
 
 Each listed app can also take a target of its own: Direct, Follow routing rules, Block,
 a server from any subscription, or a local SOCKS5 or HTTP proxy without a login (for
-example ByeByeDPI). Per-app routing covers only traffic that enters the VPN:
+example ByeByeDPI). On Android, a server whose name another subscription's server shares
+shows its subscription's name, and a proxy cannot use Elarni's own SOCKS or HTTP port:
+moving that port onto an app's proxy, or loading a profile whose proxy uses it, is refused
+and says so. Per-app routing covers only traffic that enters the VPN:
 
 - DNS queries are not per-app: every app's queries that enter the VPN go to the
   resolver your routing profile sets. On Android, apps kept out of the VPN use the
@@ -279,7 +285,9 @@ start the tunnel as before.
 **Recent connections** in the per-app editor lists the connections apps opened while
 Elarni is connected, newest first: the app per-app routing found for each, its address,
 and where it went (direct, through a server, blocked or DNS), with **Per-app rule** when a
-listed app's rule took it and **Not listed** when it was passed on. It shows which program
+listed app's rule took it and **Not listed** when it was passed on. On Android, a connection
+through a listed app's own server or local proxy names it ("Through the proxy 127.0.0.1:1080")
+by the saved targets. It shows which program
 makes an app's connections, such as a helper, updater or a new version's folder, and
 **Add to list** adds that program with the same update-proof rule as the app list gives it,
 including a Flatpak, AppImage or service rule. A svchost process that runs several services

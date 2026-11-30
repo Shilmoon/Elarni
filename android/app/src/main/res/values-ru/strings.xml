@@ -39,6 +39,10 @@
     <string name="per_app_target_missing_named">%1$s в «Маршрутизации приложений» использует сервер, которого больше нет. Выберите для него другую цель в «Маршрутизации приложений».</string>
     <string name="per_app_apps_follow_routing">«Маршрутизация приложений» направляет через него эти приложения: %1$s. Они будут следовать правилам маршрутизации.</string>
     <string name="per_app_target_server_left">%1$s: его сервера больше нет в подписке. Выберите для него другую цель в «Маршрутизации приложений».</string>
+    <string name="per_app_needs_vpn">«Маршрутизация приложений» работает только с включённым «Системным VPN». Прежде чем выключить «Системный VPN», выберите режим «Выкл.» в «Маршрутизации приложений».</string>
+    <string name="per_app_needs_app">Добавьте хотя бы одно приложение или выберите режим «Выкл.» в «Маршрутизации приложений».</string>
+    <string name="per_app_proxy_own_port">Приложение в «Маршрутизации приложений» использует локальный прокси на этом порту. Выберите другой порт или сначала измените цель этого приложения.</string>
+    <string name="per_app_turn_on_system_vpn_first">«Маршрутизация приложений» работает только с включённым «Системным VPN». Сначала включите его в «Настройки › Подключение».</string>
     <string name="backup_restored_per_app_targets">Эти приложения шли через серверы, которых нет в копии или которые в ней скрыты: %1$s. Теперь они следуют правилам маршрутизации.</string>
     <string name="none_of_the_apps_chosen_for_the_vpn">Ни одно из приложений, выбранных для VPN, не установлено. Выберите приложения в «Маршрутизации приложений» или выключите её.</string>
     <string name="android_s_block_connections_without_vpn">В Android включена «Блокировка соединений без VPN». Приложения, которые маршрутизация приложений оставляет вне VPN, теперь идут через Elarni, и он отправляет их напрямую.</string>
@@ -492,6 +496,7 @@
     <string name="bypass_listed_apps">Выбранные приложения в обход</string>
     <string name="only_listed_apps">Только выбранные приложения</string>
     <string name="server">Сервер · %1$s</string>
+    <string name="server_in_subscription">Сервер · %1$s (%2$s)</string>
     <string name="missing_server">Сервер не найден</string>
     <string name="local_proxy">Локальный прокси · %1$s</string>
     <string name="couldn_t_load_installed_apps_reopen">Не удалось загрузить установленные приложения. Откройте этот экран снова, чтобы повторить.</string>
@@ -821,6 +826,8 @@
     <string name="unidentified_traffic">Неопознанный трафик</string>
     <string name="connection_uid">UID %1$s</string>
     <string name="connection_through_server">Через сервер</string>
+    <string name="connection_through_named">Через %1$s</string>
+    <string name="connection_through_proxy">Через прокси %1$s</string>
     <string name="connection_blocked">Заблокировано</string>
     <string name="connection_dns">DNS</string>
     <string name="connection_routing">Маршрутизация</string>

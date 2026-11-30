@@ -77,6 +77,16 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
   the same server; an app whose server the backup lacks or hides follows the routing rules, and the
   message after the restore names it. A tunnel restart for another network or an app installed
   or removed that fails this way keeps the connection up, which Home showed as Failed.
+- **Android: Per-app routing says why it refuses a change, and no longer turns System VPN on.**
+  Turning System VPN off with per-app routing on, moving Elarni's SOCKS or HTTP port onto an
+  app's local proxy, or saving a mode without apps all said "Select installed Android apps and a
+  valid routing mode"; each now says what to change. Saving per-app routing while System VPN was
+  off turned it on without a word: the editor now says to turn it on in Settings › Connection
+  and saves only Off. "Load into draft" checks a proxy against your own ports, not the default
+  ones. A refused change's message still shows once, but no longer stays in Troubleshooting after
+  the next action that works. Two subscriptions' servers of one name show their subscription in the
+  target menu, and Recent connections names an app's own server or local proxy instead of "Through
+  a server".
 - For contributors: the path-change burst tests of Hysteria, gRPC and TUIC
   (`TestBurstOfPathChangesRetiresOnceMore`) no longer fail on a runner whose timers run late.
   They sent ten signals over 90% of one check whatever the time taken, and a signal sent after
