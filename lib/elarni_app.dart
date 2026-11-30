@@ -116,6 +116,16 @@ class _ConnectionRevealClipper extends CustomClipper<Rect> {
       oldClipper.progress != progress;
 }
 
+/// What a quit asks the window before anything is released: the per-app page
+/// saves its unsaved edits first, as leaving it does, and edits it cannot
+/// save cancel the quit, with the page open and the reason in the editor.
+final class QuitGate {
+  Future<bool> Function()? _ask;
+
+  /// Whether the quit may go on; true while no page answers.
+  Future<bool> allows() async => await _ask?.call() ?? true;
+}
+
 class ElarniApp extends StatefulWidget {
   const ElarniApp({
     super.key,
@@ -124,6 +134,7 @@ class ElarniApp extends StatefulWidget {
     this.linux = false,
     this.onDispose,
     this.onQuit,
+    this.quitGate,
     this.navigatorKey,
     this.clock,
   });
@@ -140,6 +151,11 @@ class ElarniApp extends StatefulWidget {
 
   /// Ends the app for an update; with restart, starts it again after it exited.
   final Future<void> Function({required bool restart})? onQuit;
+
+  /// Answered by the app's page while it is built, the window shown or
+  /// hidden in the tray; a quit, and an update that ends the app, ask it
+  /// first.
+  final QuitGate? quitGate;
   final GlobalKey<NavigatorState>? navigatorKey;
 
   /// Times the traffic rates on Home; tests pass their own.
@@ -160,6 +176,7 @@ class _ElarniAppState extends State<ElarniApp> {
     // page, and so does a recording build, which a release would end.
     desktop
       ..onQuit = widget.onQuit
+      ..beforeQuit = widget.quitGate?.allows
       ..updateControl = widget.desktopCore && !recordingBuild ? control : null
       ..addListener(_desktopChanged);
     unawaited(desktop.load());
@@ -200,6 +217,7 @@ class _ElarniAppState extends State<ElarniApp> {
         windows: widget.windows,
         linux: widget.linux,
         onDispose: widget.onDispose,
+        quitGate: widget.quitGate,
         desktop: desktop,
         clock: widget.clock,
       ),
@@ -293,6 +311,7 @@ class ElarniHome extends StatefulWidget {
     this.windows = false,
     this.linux = false,
     this.onDispose,
+    this.quitGate,
     this.clock,
     super.key,
   });
@@ -307,6 +326,9 @@ class ElarniHome extends StatefulWidget {
       ? 'Windows'
       : 'macOS';
   final Future<void> Function()? onDispose;
+
+  /// See [ElarniApp.quitGate].
+  final QuitGate? quitGate;
 
   /// Times the traffic rates; [DateTime.now] when null.
   final DateTime Function()? clock;
@@ -387,6 +409,8 @@ class _ElarniHomeState extends State<ElarniHome> {
   // Only the rate line listens, so a new rate does not rebuild Home.
   final _trafficRate = ValueNotifier<({double down, double up})?>(null);
   AppLifecycleListener? _lifecycle;
+  // A quit asks what leaving the page asks; kept to unregister only this one.
+  late final Future<bool> Function() _askQuit = _leavePerApp;
   Timer? _localStateTimer;
   Timer? _routeToggleTimer;
   // Bumped when a tab change is refused, so the tab bar shows the open tab again.
@@ -481,6 +505,7 @@ class _ElarniHomeState extends State<ElarniHome> {
   @override
   void initState() {
     super.initState();
+    widget.quitGate?._ask = _askQuit;
     widget.desktop.onAction = (action) {
       if (action == 'settings' && mounted) {
         unawaited(_navigate(DesktopPage.settings));
@@ -532,6 +557,8 @@ class _ElarniHomeState extends State<ElarniHome> {
 
   @override
   void dispose() {
+    if (widget.quitGate case final gate? when identical(gate._ask, _askQuit))
+      gate._ask = null;
     widget.desktop.onAction = null;
     widget.desktop.removeListener(_restorePingSettings);
     _lifecycle?.dispose();

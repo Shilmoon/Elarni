@@ -10,7 +10,7 @@ import 'package:elarni/elarni_app.dart';
 import 'package:elarni/elarni_widgets.dart';
 import 'package:elarni/main.dart' show relaunchTarget;
 import 'package:elarni/update_check.dart';
-import 'elarni_app_test.dart' show selectCategory, reveal;
+import 'elarni_app_test.dart' show openPerAppRouting, selectCategory, reveal;
 import 'support/fake_tunnel_control.dart';
 
 void main() {
@@ -488,10 +488,13 @@ void main() {
     });
 
     // The desktop integration alone, as the app starts it on Windows and Linux.
-    Future<DesktopIntegration> start() async {
+    Future<DesktopIntegration> start({
+      Future<bool> Function()? beforeQuit,
+    }) async {
       final desktop = DesktopIntegration()
         ..updateControl = control
-        ..onQuit = quit;
+        ..onQuit = quit
+        ..beforeQuit = beforeQuit;
       addTearDown(desktop.dispose);
       await desktop.load();
       desktop.appVersion = '0.6.1';
@@ -804,6 +807,73 @@ void main() {
       },
     );
 
+    test(
+      'an install that ends the app asks the window first, and a refused one stays ready with nothing stored',
+      () async {
+        control.updateStatusValue = {'kind': 'msi', 'silent': true};
+        var allow = false, asks = 0;
+        final desktop = await start(
+          beforeQuit: () async {
+            asks++;
+            return allow;
+          },
+        );
+        // The download asks nothing.
+        expect(desktop.updateStage, UpdateStage.ready);
+        expect(asks, 0);
+        var notified = 0;
+        desktop.addListener(() => notified++);
+        final writes = stored.length;
+        await desktop.installUpdate(reconnect: true);
+        expect(asks, 1);
+        expect(control.installRelaunches, isEmpty);
+        expect(desktop.updateStage, UpdateStage.ready);
+        expect(stored, hasLength(writes));
+        expect(quits, isEmpty);
+        expect(notified, greaterThan(0));
+        // Allowed, it installs as before.
+        allow = true;
+        await desktop.installUpdate(reconnect: true);
+        expect(asks, 2);
+        expect(control.installRelaunches, [true]);
+        expect(saved()['reconnectAfterUpdate'], isTrue);
+        expect(quits, [false]);
+        expect(desktop.updateStage, UpdateStage.installing);
+      },
+    );
+
+    test(
+      'the automatic AppImage swap asks nothing; Restart asks, and a refused one keeps the build waiting',
+      () async {
+        control
+          ..updateStatusValue = {'kind': 'appimage', 'silent': true}
+          ..installUpdateValue = {'restart': true};
+        var asks = 0;
+        Future<bool> Function() answer = () async => false;
+        final desktop = await start(
+          beforeQuit: () {
+            asks++;
+            return answer();
+          },
+        );
+        expect(control.installRelaunches, [true]);
+        expect(desktop.updateStage, UpdateStage.installed);
+        expect(asks, 0);
+        final writes = stored.length;
+        await desktop.restartForUpdate(reconnect: true);
+        expect(asks, 1);
+        expect(quits, isEmpty);
+        expect(desktop.updateStage, UpdateStage.installed);
+        expect(stored, hasLength(writes));
+        // A step that fails lets the restart go on.
+        answer = () async => throw StateError('window gone');
+        await desktop.restartForUpdate(reconnect: true);
+        expect(asks, 2);
+        expect(quits, [true]);
+        expect(saved()['reconnectAfterUpdate'], isTrue);
+      },
+    );
+
     testWidgets('an installed AppImage offers Restart on Home', (tester) async {
       control
         ..updateStatusValue = {'kind': 'appimage', 'silent': true}
@@ -1046,6 +1116,68 @@ void main() {
           await tester.pumpWidget(const SizedBox());
         },
       );
+
+    testWidgets(
+      'an Install that ends the app saves the per-app list edited during its download, and a refused list keeps the release waiting',
+      (tester) async {
+        await tester.binding.setSurfaceSize(const Size(1280, 1100));
+        addTearDown(() => tester.binding.setSurfaceSize(null));
+        stored = [
+          jsonEncode({'updateFeedURL': feedURL, 'autoUpdate': false}),
+        ];
+        messenger.setMockMethodCallHandler(channel, (call) async {
+          if (call.method == 'getPreferences') return stored.last;
+          if (call.method == 'setPreferences')
+            stored.add((call.arguments as Map)['json'] as String);
+          if (call.method == 'routingApplications')
+            return [
+              {'name': 'Example Browser', 'process': 'browser.exe'},
+            ];
+          return null;
+        });
+        final downloading = Completer<void>();
+        control.updateStatusValue = {'kind': 'msi', 'silent': false};
+        control.onDownloadUpdate = () => downloading.future;
+        control.onUpdate = (_) async =>
+            throw PlatformException(code: 'rejected');
+        await tester.pumpWidget(
+          ElarniApp(
+            tunnelControl: control,
+            windows: true,
+            onQuit: quit,
+            quitGate: QuitGate(),
+          ),
+        );
+        await tester.pumpAndSettle();
+        await tester.tap(find.text('Install'));
+        await settle(tester);
+        expect(control.downloadedAssets, [assets]);
+        // The list is edited while the release downloads.
+        await openPerAppRouting(tester);
+        await tester.tap(find.text('Add apps'));
+        await tester.pumpAndSettle();
+        await tester.tap(find.text('Example Browser'));
+        await tester.pumpAndSettle();
+        downloading.complete();
+        await tester.pumpAndSettle();
+        expect(control.installRelaunches, isEmpty);
+        expect(quits, isEmpty);
+        expect(find.textContaining('draft is kept'), findsOneWidget);
+        expect(find.widgetWithText(Tab, 'Per-app routing'), findsOneWidget);
+        expect(find.text('Example Browser'), findsOneWidget);
+        // Saved on the way to Home, the release still waits for Install.
+        control.onUpdate = null;
+        await tester.tap(find.byKey(const Key('nav-home')));
+        await tester.pumpAndSettle();
+        expect(control.settings.perAppProcesses, ['browser.exe']);
+        expect(find.text('Elarni 0.7.0 is ready to install'), findsOneWidget);
+        await tester.tap(find.text('Install'));
+        await settle(tester);
+        expect(control.installRelaunches, [true]);
+        expect(quits, [false]);
+        await tester.pumpWidget(const SizedBox());
+      },
+    );
 
     testWidgets(
       'the automatic install switch shows only where Elarni replaces itself',

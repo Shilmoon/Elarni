@@ -182,6 +182,10 @@ class MainFlutterWindow: NSWindow, UNUserNotificationCenterDelegate {
         UNUserNotificationCenter.current().requestAuthorization(options: [.alert]) { allowed, _ in
           DispatchQueue.main.async { result(allowed) }
         }
+      case "quitCancelled":
+        // Dart kept the app for edits it could not save: the window, maybe closed, shows why.
+        self.desktopShow()
+        result(nil)
       case "showExpiryReminder":
         guard let count = arguments["count"] as? Int, (1...1024).contains(count) else {
           return result(FlutterError(code: "invalid_request", message: "Invalid reminder.", details: nil))

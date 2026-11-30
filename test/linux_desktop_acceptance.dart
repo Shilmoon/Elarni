@@ -222,6 +222,9 @@ Future<void> exercise() async {
   stage('tray-connect');
   await until(() => events.contains('action:connect'));
   passed.add('notifications-tray');
+  // A quit Dart cancelled for edits it could not save shows the window.
+  await desktop.invokeMethod<void>('quitCancelled');
+  passed.add('quit-cancelled');
   stage('camera-start');
   Uint8List? frame;
   for (var i = 0; i < 100 && frame == null; i++) {

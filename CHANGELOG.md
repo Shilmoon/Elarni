@@ -63,6 +63,12 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
   page. The proxy dialog says that an HTTP proxy carries no UDP, and on Windows and Linux Export
   diagnostics keeps the codes of missing routing data and of a missing per-app server instead of
   "operation failed".
+- Import, Quit and an update that restarts the app no longer lose unsaved per-app routing edits on
+  the desktop. They save the list first, as leaving the page does; a list that cannot be saved
+  stops them and keeps the page open with the reason, the window is shown when a Quit from the
+  tray or menu bar is stopped, and the update waits for Install or Restart. An import opened Home,
+  and a quit or an update ended the app, and the edits were gone without a word. On Linux, closing
+  the window after such a stopped Quit hides it to the tray again instead of quitting.
 - For contributors: the path-change burst tests of Hysteria, gRPC and TUIC
   (`TestBurstOfPathChangesRetiresOnceMore`) no longer fail on a runner whose timers run late.
   They sent ten signals over 90% of one check whatever the time taken, and a signal sent after

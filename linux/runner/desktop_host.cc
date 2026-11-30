@@ -711,6 +711,7 @@ void tray_action(GtkMenuItem* item, gpointer data) {
     notify(host->desktop, "action", action);
   } else if (g_object_get_data(G_OBJECT(item), "quit")) {
     // Closing the window sends Dart the exit request, which restores the system proxy and disconnects.
+    // A quit Dart cancels clears the flag again (quitCancelled), so a later close hides to the tray.
     host->quitting = true;
     gtk_window_close(host->window);
   } else gtk_window_present(host->window);
@@ -739,6 +740,11 @@ void desktop_call(FlMethodChannel*, FlMethodCall* call, gpointer data) {
     else success(call);
   } else if (method == "requestNotifications") {
     g_autoptr(FlValue) value = fl_value_new_bool(true); success(call, value);
+  } else if (method == "quitCancelled") {
+    // Dart kept the app for edits it could not save: the window shows why, and its close hides it again.
+    host->quitting = false;
+    gtk_window_present(host->window);
+    success(call);
   } else if (method == "showTrayHint") {
     // Shown once, when a close first hid the window to the tray.
     g_autoptr(GNotification) notification = g_notification_new("Elarni");
@@ -848,6 +854,7 @@ void sleep_changed(GDBusConnection*, const gchar*, const gchar*, const gchar*, c
 }
 void quit_action(GSimpleAction*, GVariant*, gpointer data) {
   auto* host = static_cast<DesktopHost*>(data);
+  // Cleared by quitCancelled when Dart cancels the quit.
   host->quitting = true;
   gtk_window_close(host->window);
 }

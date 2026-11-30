@@ -1027,8 +1027,8 @@ extension _HomeController on _ElarniHomeState {
   }
 
   /// Leaving the per-app page saves its unsaved edits first, as "Save changes"
-  /// does. Edits that cannot be saved keep the page open, where the editor
-  /// says why; Cancel drops them.
+  /// does; so do an import, which lands on Home, and a quit. Edits that cannot
+  /// be saved keep the page open, where the editor says why; Cancel drops them.
   Future<bool> _leavePerApp() async {
     final draft = _perAppDraft;
     if (_page != DesktopPage.routing || _routingTab != 1) return true;
@@ -1378,6 +1378,8 @@ extension _HomeController on _ElarniHomeState {
 
   Future<void> _importProfiles(String source) async {
     if (_busy) return;
+    // Before the clipboard is read or a file is asked for.
+    if (!await _leavePerApp() || !mounted || _busy) return;
     _set(() {
       _busy = _importing = true;
       _message = null;
