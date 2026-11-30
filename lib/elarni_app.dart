@@ -804,6 +804,7 @@ class _ElarniHomeState extends State<ElarniHome> {
             if (node.isVPN) (node.id, node.name, group.name, node.protocol),
       ],
       enabled: !_busy,
+      settingsLoaded: _settingsLoaded,
       draft: _perAppDraft,
       checkRules: widget.tunnelControl.checkProcessRules,
       readConnections: widget.tunnelControl.readConnections,
@@ -827,10 +828,13 @@ class _ElarniHomeState extends State<ElarniHome> {
           }
           throw StateError('Settings were not saved');
         }
-        if (paused) {
-          await widget.desktop.rememberPerAppMode(
-            edited.perAppMode == 'off' ? '' : edited.perAppMode,
-          );
+        // Unremembered, the chosen mode would be lost on entering VPN mode:
+        // the save did not complete, and the draft stays.
+        if (paused &&
+            !await widget.desktop.rememberPerAppMode(
+              edited.perAppMode == 'off' ? '' : edited.perAppMode,
+            )) {
+          throw StateError('The per-app mode was not remembered');
         }
         if (mounted) setState(() => _perAppDraft!.reset(_perAppSettings));
       },

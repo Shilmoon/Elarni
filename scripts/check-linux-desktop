@@ -187,6 +187,14 @@ def session(args):
             elif stage=='camera-removed':
                 camera.terminate();camera.wait(timeout=5)
                 (fixture/'camera-removed').touch()
+            elif stage=='tray-quit':
+                # The harness cancels this quit, as the app does for edits it could not save.
+                click_tray('Quit Elarni')
+            elif stage=='close-window':
+                # The cancelled quit presented the window; give it the focus first.
+                time.sleep(.5)
+                if args.display=='wayland': click_button('Close')
+                else: keys('key','--clearmodifiers','alt+F4')
             if stage:handled.add(stage)
             time.sleep(.05)
         if app.poll() is None: raise AssertionError('Native desktop checks exceeded time limit at '+stage)

@@ -1817,7 +1817,7 @@ abstract class AppLocalizations {
   /// No description provided for @perAppTooManyRules.
   ///
   /// In en, this message translates to:
-  /// **'This list has {count} names or paths; the limit is 256. Remove some to save.'**
+  /// **'{count, plural, one{This list has {count} name or path; the limit is 256. Remove some to save.} other{This list has {count} names or paths; the limit is 256. Remove some to save.}}'**
   String perAppTooManyRules(int count);
 
   /// No description provided for @perAppTargetOwnPort.
@@ -2413,6 +2413,12 @@ abstract class AppLocalizations {
   /// In en, this message translates to:
   /// **'Settings were reloaded. Make the change again.'**
   String get settingsReloaded;
+
+  /// No description provided for @settingsReloadedSaveAgain.
+  ///
+  /// In en, this message translates to:
+  /// **'Settings were reloaded. Save again.'**
+  String get settingsReloadedSaveAgain;
 
   /// No description provided for @pingFailedForNode.
   ///

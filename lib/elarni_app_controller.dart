@@ -300,7 +300,9 @@ extension _HomeController on _ElarniHomeState {
     }
   }
 
-  Future<void> _refreshSettings() async {
+  /// Reads the settings again. A failure is said over the page unless
+  /// [quiet], whose caller says it where the edit is.
+  Future<void> _refreshSettings({bool quiet = false}) async {
     try {
       final value = await widget.tunnelControl.tunnelSettings();
       if (mounted) {
@@ -312,7 +314,7 @@ extension _HomeController on _ElarniHomeState {
         await _loadInboundLogin();
       }
     } on Object catch (error) {
-      if (mounted && !_storageFailed(error)) {
+      if (mounted && !_storageFailed(error) && !quiet) {
         _set(() => _message = l10n.tunnelSettingsNotLoaded);
       }
     }
@@ -912,9 +914,26 @@ extension _HomeController on _ElarniHomeState {
   }) async {
     if (!_settingsLoaded) {
       // The change was made on defaults; show the stored settings instead.
-      await _refreshSettings();
-      if (mounted && _settingsLoaded)
+      await _refreshSettings(quiet: refused != null);
+      if (!mounted) return false;
+      if (refused != null) {
+        // An editor that keeps its draft saves it again on the read settings.
+        refused(
+          _settingsLoaded
+              ? ConnectionIssue(
+                  'settings_reloaded',
+                  l10n.settingsReloadedSaveAgain,
+                  '',
+                )
+              : ConnectionIssue(
+                  'settings_unavailable',
+                  l10n.tunnelSettingsNotLoaded,
+                  '',
+                ),
+        );
+      } else if (_settingsLoaded) {
         _set(() => _message = l10n.settingsReloaded);
+      }
       return false;
     }
     _set(() {

@@ -512,7 +512,7 @@
   "perAppAndroidPackages": "Use Android package names such as com.example.app. Select the apps on this device.",
   "perAppInvalidProfile": "Use a supported mode and up to 256 names or paths, each at most 1024 bytes without control characters, with targets only for listed apps. An active mode needs at least one app.",
   "perAppNeedsOneApp": "Add at least one app, or set the mode to Off.",
-  "perAppTooManyRules": "This list has {count} names or paths; the limit is 256. Remove some to save.",
+  "perAppTooManyRules": "{count, plural, one{This list has {count} name or path; the limit is 256. Remove some to save.} other{This list has {count} names or paths; the limit is 256. Remove some to save.}}",
   "@perAppTooManyRules": {
     "placeholders": {
       "count": {
@@ -668,6 +668,7 @@
   },
   "settingNotAppliedCheck": "Setting could not be applied. Check the current settings and tunnel state before reconnecting.",
   "settingsReloaded": "Settings were reloaded. Make the change again.",
+  "settingsReloadedSaveAgain": "Settings were reloaded. Save again.",
   "pingFailedForNode": "Ping failed for this node.",
   "pingIcmpRestoreFailed": "ICMP finished, but the previous tunnel connection could not be restored.",
   "pingIcmpNoReplyRestored": "No ICMP reply. The previous tunnel connection was restored.",

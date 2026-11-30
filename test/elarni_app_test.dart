@@ -2533,6 +2533,154 @@ void main() {
     expect(tester.takeException(), isNull);
   });
 
+  // Unremembered, the mode chosen outside VPN mode would not start with it.
+  testWidgets(
+    'a per-app mode that could not be remembered outside VPN mode is a save that did not complete',
+    (tester) async {
+      var stored = '{}';
+      var failing = false;
+      final messenger = tester.binding.defaultBinaryMessenger;
+      messenger.setMockMethodCallHandler(DesktopIntegration.channel, (
+        call,
+      ) async {
+        switch (call.method) {
+          case 'routingApplications':
+            return [];
+          case 'getPreferences':
+            return stored;
+          case 'setPreferences':
+            if (failing) throw PlatformException(code: 'preferences_failed');
+            stored = (call.arguments as Map)['json'] as String;
+        }
+        return null;
+      });
+      addTearDown(
+        () => messenger.setMockMethodCallHandler(
+          DesktopIntegration.channel,
+          null,
+        ),
+      );
+      final control = FakeTunnelControl()
+        ..settings = const TunnelSettings(perAppProcesses: ['fixture.exe']);
+      final modeSelect = find.byKey(const Key('per-app-routing-mode'));
+      Future<void> save() async {
+        await reveal(tester, find.text('Save changes'));
+        await tester.tap(find.text('Save changes'));
+        await tester.pumpAndSettle();
+      }
+
+      await pumpApp(tester, control, windows: true);
+      await openPerAppRouting(tester);
+      await tester.tap(modeSelect);
+      await tester.pumpAndSettle();
+      await tester.tap(find.widgetWithText(MenuItemButton, 'Only selected').last);
+      await tester.pumpAndSettle();
+      failing = true;
+      await save();
+      const failed = 'The operation failed. Try again; your draft is kept.';
+      expect(find.text(failed), findsOneWidget);
+      expect(tester.widget<ElarniSelect<String>>(modeSelect).value, 'proxyOnly');
+      expect(jsonDecode(stored)['pausedPerAppMode'] ?? '', '');
+      // Saved again once the mode can be remembered.
+      failing = false;
+      await save();
+      expect(find.text(failed), findsNothing);
+      expect(jsonDecode(stored)['pausedPerAppMode'], 'proxyOnly');
+      expect(
+        (control.settings.xrayTunEnabled, control.settings.perAppMode),
+        (false, 'off'),
+      );
+      expect(tester.takeException(), isNull);
+    },
+  );
+
+  // Before the settings are read, an edit is on defaults: Save reads them
+  // first, and the editor alone says why nothing was saved.
+  for (final readable in [false, true])
+    testWidgets(
+      'a per-app save before the settings are read is refused in the editor, '
+      'settings readable then: $readable',
+      (tester) async {
+        desktopPreferences(tester);
+        const notLoaded = 'Tunnel settings could not be loaded.';
+        final updates = <TunnelSettings>[];
+        var reads = 0;
+        final control = FakeTunnelControl()
+          ..onUpdate = (value) async {
+            updates.add(value);
+            return value;
+          };
+        control.onSettings = () async {
+          reads++;
+          if (reads == 1 || !readable) {
+            throw PlatformException(code: 'core_unavailable');
+          }
+          return control.settings;
+        };
+        await pumpApp(tester, control, windows: true);
+        // The first read failed, and the page said so.
+        expect(find.text(notLoaded), findsOneWidget);
+        await tester.tap(find.byTooltip('Dismiss message'));
+        await tester.pumpAndSettle();
+        await openPerAppRouting(tester);
+        await tester.tap(find.text('Add apps'));
+        await tester.pumpAndSettle();
+        await tester.tap(find.text('Profile & executable tools'));
+        await tester.pumpAndSettle();
+        await reveal(tester, find.text('Edit executable rules'));
+        await tester.tap(find.text('Edit executable rules'));
+        await tester.pumpAndSettle();
+        await tester.enterText(
+          find.widgetWithText(TextField, 'Executable names or full paths'),
+          'curl',
+        );
+        await tester.tap(find.text('Update draft'));
+        await tester.pumpAndSettle();
+        await reveal(tester, find.text('Done'));
+        await tester.tap(find.text('Done'));
+        await tester.pumpAndSettle();
+        await reveal(tester, find.text('Save changes'));
+        final readsBefore = reads;
+        await tester.tap(find.text('Save changes'));
+        // Before the page's next poll of unread settings, which says so over
+        // the page by itself.
+        await tester.pump();
+        await tester.pump();
+        expect(reads, readsBefore + 1);
+        expect(updates, isEmpty);
+        final refusal = find.text(
+          readable
+              ? 'Not saved. Settings were reloaded. Save again. Your draft is '
+                    'kept.'
+              : 'Not saved. Tunnel settings could not be loaded. Your draft '
+                    'is kept.',
+        );
+        expect(refusal, findsOneWidget);
+        expect(
+          find.text('The operation failed. Try again; your draft is kept.'),
+          findsNothing,
+        );
+        // Nothing is said over the page.
+        expect(
+          find.text('Settings were reloaded. Make the change again.'),
+          findsNothing,
+        );
+        expect(find.text(notLoaded), findsNothing);
+        await tester.pumpAndSettle();
+        expect(refusal, findsOneWidget);
+        expect(updates, isEmpty);
+        expect(find.text('curl'), findsWidgets);
+        if (readable) {
+          // The draft is still there, and saves on the read settings.
+          await reveal(tester, find.text('Save changes'));
+          await tester.tap(find.text('Save changes'));
+          await tester.pumpAndSettle();
+          expect(updates.single.perAppProcesses, ['curl']);
+        }
+        expect(tester.takeException(), isNull);
+      },
+    );
+
   testWidgets('route toggle keeps per-app edits made since the last rebuild', (
     tester,
   ) async {
