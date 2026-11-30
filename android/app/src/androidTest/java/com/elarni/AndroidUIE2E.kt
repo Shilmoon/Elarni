@@ -954,6 +954,15 @@ class AndroidUIE2E {
         ui.onNode(hasClickAction() and hasAnyAncestor(hasTestTag("per-app-target-$missing"))).performClick()
         click("Follow routing rules")
         ui.onNode(hasText("Follow routing rules") and hasAnyAncestor(hasTestTag("per-app-target-$missing"))).assertExists()
+        // Bypass's own target takes the app out of the targets; its picker stays, so it can be changed again.
+        ui.onNode(hasClickAction() and hasAnyAncestor(hasTestTag("per-app-target-$missing"))).performClick()
+        // The installed app's picker also says Direct: the menu's item is the one in the popup.
+        ui.waitUntil(5000) { ui.onAllNodes(hasText("Direct") and hasAnyAncestor(isPopup())).fetchSemanticsNodes().isNotEmpty() }
+        ui.onNode(hasText("Direct") and hasAnyAncestor(isPopup())).performClick()
+        ui.onNode(hasText("Direct") and hasAnyAncestor(hasTestTag("per-app-target-$missing"))).assertExists()
+        ui.onNode(hasClickAction() and hasAnyAncestor(hasTestTag("per-app-target-$missing"))).performClick()
+        click("Follow routing rules")
+        ui.onNode(hasText("Follow routing rules") and hasAnyAncestor(hasTestTag("per-app-target-$missing"))).assertExists()
         list.performScrollToNode(hasTestTag("per-app-missing-$bare"))
         ui.onAllNodesWithTag("per-app-target-$bare").assertCountEquals(0)
         click("Save changes")
