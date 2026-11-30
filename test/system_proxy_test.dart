@@ -2,6 +2,7 @@ import 'dart:convert';
 import 'dart:io';
 
 import 'package:elarni/system_proxy.dart';
+import 'package:flutter/foundation.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 // An OS setting that is either the user's own or a port Elarni pointed it at.
@@ -21,10 +22,10 @@ final class _FakeOS implements SystemProxy {
   }
 
   @override
-  Future<void> point(int port) async {
+  Future<void> point(int port, List<String> direct) async {
     points++;
     // A half-applied change, as when one gsettings call of several fails.
-    current = {'port': port};
+    current = {'port': port, if (direct.isNotEmpty) 'direct': direct};
     if (pointFailure case final failure?) throw failure;
   }
 
@@ -39,8 +40,9 @@ final class _FakeOS implements SystemProxy {
   bool pointsAt(ProxySettings settings, int port) => settings['port'] == port;
 
   @override
-  bool matchesPoint(ProxySettings settings, int port) =>
-      settings['port'] == port;
+  bool matchesPoint(ProxySettings settings, int port, List<String> direct) =>
+      settings['port'] == port &&
+      listEquals((settings['direct'] as List?) ?? const [], direct);
 }
 
 void main() {
@@ -282,6 +284,143 @@ void main() {
       },
     );
 
+    // X-09: a name of another VPN's network asked through the proxy is looked
+    // up by Elarni's server, which does not know it.
+    group('beside another VPN', () {
+      var names = <String>[];
+      Object? namesFailure;
+      setUp(() {
+        names = ['corp.internal'];
+        namesFailure = null;
+        session = SystemProxySession(
+          os,
+          backup,
+          clock: () => now,
+          direct: () async {
+            if (namesFailure case final failure?) throw failure;
+            return names;
+          },
+        );
+      });
+
+      test('the names of its network stay direct', () async {
+        expect(await session.sync(10891), isNull);
+        expect(os.current, {
+          'port': 10891,
+          'direct': ['corp.internal'],
+        });
+        now = const Duration(seconds: 30);
+        expect(await session.sync(10891), isNull);
+        expect(os.points, 1, reason: 'the same names are left alone');
+      });
+
+      test('a VPN that comes or goes later is followed quietly', () async {
+        names = [];
+        expect(await session.sync(10891), isNull);
+        expect(os.current, {'port': 10891});
+        // Any number of times: it is not another program's change.
+        for (final (index, next) in [
+          ['corp.internal'],
+          ['corp.internal', 'tail.example'],
+          <String>[],
+          ['corp.internal'],
+        ].indexed) {
+          names = next;
+          now = Duration(seconds: 29 + 30 * index);
+          expect(await session.sync(10891), isNull);
+          expect(os.points, 1 + index, reason: 'not before the check');
+          now = Duration(seconds: 30 + 30 * index);
+          expect(await session.sync(10891), isNull);
+          expect(os.current, {
+            'port': 10891,
+            if (next.isNotEmpty) 'direct': next,
+          });
+        }
+        // The user's own setting comes back as before.
+        expect(await session.sync(null), isNull);
+        expect(os.current, {'user': 'pac'});
+      });
+
+      test('names that cannot be read leave the setting as it is', () async {
+        expect(await session.sync(10891), isNull);
+        namesFailure = const OSError('core failed');
+        now = const Duration(seconds: 30);
+        expect(await session.sync(10891), isNull);
+        expect(os.points, 1);
+        expect(os.current, {
+          'port': 10891,
+          'direct': ['corp.internal'],
+        });
+        // Nor do they keep the proxy from being set.
+        expect(await session.sync(null), isNull);
+        expect(await session.sync(10891), isNull);
+        expect(os.current, {'port': 10891});
+      });
+
+      test('another program\'s change is still set back, with the names of '
+          'now', () async {
+        expect(await session.sync(10891), isNull);
+        os.current = {'other': 'vpn'};
+        names = ['corp.internal', 'tail.example'];
+        now = const Duration(seconds: 30);
+        expect(await session.sync(10891), 'system_proxy_changed');
+        expect(os.current, {
+          'port': 10891,
+          'direct': ['corp.internal', 'tail.example'],
+        });
+      });
+
+      test('a failed update of the names is not another program\'s '
+          'change', () async {
+        expect(await session.sync(10891), isNull);
+        names = [];
+        os.pointFailure = const OSError('gsettings failed');
+        now = const Duration(seconds: 30);
+        expect(await session.sync(10891), 'system_proxy_not_set:10891');
+        os.pointFailure = null;
+        for (var check = 2; check <= 5; check++) {
+          names = check.isEven ? ['corp.internal'] : [];
+          os.pointFailure = const OSError('gsettings failed');
+          now = Duration(seconds: 30 * check);
+          expect(await session.sync(10891), isNull, reason: 'reported once');
+        }
+        os.pointFailure = null;
+        names = ['corp.internal'];
+        now = const Duration(seconds: 180);
+        expect(await session.sync(10891), isNull);
+        expect(os.current, {
+          'port': 10891,
+          'direct': ['corp.internal'],
+        });
+      });
+
+      test('only host names are taken, in one order', () async {
+        names = [
+          'Tail.Example.',
+          '.corp.internal',
+          'corp.internal',
+          "it's",
+          'two words',
+          '*.wild.example',
+          '-dash.example',
+          '',
+          'xn--e1afmkfd.example',
+        ];
+        expect(await session.sync(10891), isNull);
+        expect(os.current['direct'], [
+          'corp.internal',
+          'tail.example',
+          'xn--e1afmkfd.example',
+        ]);
+        names = [for (var i = 10; i < 60; i++) 'net$i.example'];
+        now = const Duration(seconds: 30);
+        expect(await session.sync(10891), isNull);
+        expect(os.current['direct'], [
+          for (var i = 10; i < 26; i++) 'net$i.example',
+        ]);
+      });
+    });
+
     test(
       'a setting that cannot be read back is read at the next check',
       () async {
@@ -394,13 +533,15 @@ void main() {
       }, run: run);
       final before = await linux.read();
       expect(linux.pointsAt(before, 10891), isFalse);
-      await linux.point(10891);
+      await linux.point(10891, const []);
       expect(gsettings['org.gnome.system.proxy.http host'], "'127.0.0.1'");
       expect(gsettings['org.gnome.system.proxy.https port'], '10891');
       expect(gsettings['org.gnome.system.proxy.socks host'], "''");
       expect(
         gsettings['org.gnome.system.proxy ignore-hosts'],
-        contains("'192.168.0.0/16'"),
+        "['localhost', '127.0.0.0/8', '::1', '10.0.0.0/8', '100.64.0.0/10', "
+        "'172.16.0.0/12', '192.168.0.0/16']",
+        reason: 'the addresses a VPN such as Tailscale gives its machines too',
       );
       expect(
         calls.last,
@@ -422,7 +563,7 @@ void main() {
       final before = await linux.read();
       expect((before['kde'] as Map)['ProxyType'], '0');
       calls.clear();
-      await linux.point(10891);
+      await linux.point(10891, const []);
       expect(
         calls,
         containsAllInOrder([
@@ -447,21 +588,49 @@ void main() {
         'XDG_CURRENT_DESKTOP': 'KDE',
         'KDE_SESSION_VERSION': '6',
       }, run: run);
-      expect(linux.matchesPoint(await linux.read(), 10891), isFalse);
-      await linux.point(10891);
-      expect(linux.matchesPoint(await linux.read(), 10891), isTrue);
-      expect(linux.matchesPoint(await linux.read(), 20891), isFalse);
+      expect(linux.matchesPoint(await linux.read(), 10891, const []), isFalse);
+      await linux.point(10891, const []);
+      expect(linux.matchesPoint(await linux.read(), 10891, const []), isTrue);
+      expect(linux.matchesPoint(await linux.read(), 20891, const []), isFalse);
 
       // HTTP still goes here, so a restore gives the user's setting back,
       // but HTTPS no longer does.
       gsettings['org.gnome.system.proxy.https port'] = '7890';
       final https = await linux.read();
       expect(linux.pointsAt(https, 10891), isTrue);
-      expect(linux.matchesPoint(https, 10891), isFalse);
-      await linux.point(10891);
+      expect(linux.matchesPoint(https, 10891, const []), isFalse);
+      await linux.point(10891, const []);
 
       kioslaverc['ProxyType'] = '0';
-      expect(linux.matchesPoint(await linux.read(), 10891), isFalse);
+      expect(linux.matchesPoint(await linux.read(), 10891, const []), isFalse);
+    });
+
+    test('the names of another VPN\'s network stay direct', () async {
+      final linux = LinuxSystemProxy({
+        'XDG_CURRENT_DESKTOP': 'KDE',
+        'KDE_SESSION_VERSION': '6',
+      }, run: run);
+      const names = ['corp.internal', 'tail.example'];
+      await linux.point(10891, names);
+      // GNOME, Chromium and Firefox match a name and, with the star, what is
+      // under it; KDE matches the end of a name.
+      expect(
+        gsettings['org.gnome.system.proxy ignore-hosts'],
+        endsWith(
+          "'192.168.0.0/16', 'corp.internal', '*.corp.internal', "
+          "'tail.example', '*.tail.example']",
+        ),
+      );
+      expect(
+        kioslaverc['NoProxyFor'],
+        endsWith(
+          '192.168.0.0/16,corp.internal,.corp.internal,tail.example,.tail.example',
+        ),
+      );
+      final pointed = await linux.read();
+      expect(linux.matchesPoint(pointed, 10891, names), isTrue);
+      expect(linux.matchesPoint(pointed, 10891, const []), isFalse);
+      expect(linux.matchesPoint(pointed, 10891, ['corp.internal']), isFalse);
     });
 
     test('a failing command is an error, not a silent success', () async {
@@ -469,7 +638,7 @@ void main() {
         const {},
         run: (command, args) async => ProcessResult(0, 1, '', 'no schema'),
       );
-      await expectLater(linux.point(10891), throwsA(isA<OSError>()));
+      await expectLater(linux.point(10891, const []), throwsA(isA<OSError>()));
     });
   });
 
@@ -479,13 +648,28 @@ void main() {
       'flags': 3, // Direct and proxy, as the Windows settings write it.
       'server': '127.0.0.1:10891',
       'bypass':
-          'localhost;127.*;10.*;${[for (var i = 16; i < 32; i++) '172.$i.*'].join(';')};192.168.*;<local>',
+          'localhost;127.*;10.*;${[for (var i = 64; i < 128; i++) '100.$i.*'].join(';')};${[for (var i = 16; i < 32; i++) '172.$i.*'].join(';')};192.168.*;<local>',
       // Elarni leaves the script address; its flag is off.
       'autoConfigURL': 'http://wpad.example/proxy.pac',
     };
-    expect(windows.matchesPoint(pointed, 10891), isTrue);
-    expect(windows.matchesPoint({...pointed, 'flags': 2}, 10891), isTrue);
-    expect(windows.matchesPoint(pointed, 20891), isFalse);
+    const none = <String>[];
+    expect(windows.matchesPoint(pointed, 10891, none), isTrue);
+    expect(windows.matchesPoint({...pointed, 'flags': 2}, 10891, none), isTrue);
+    expect(windows.matchesPoint(pointed, 20891, none), isFalse);
+    // The names of another VPN's network come before <local>, each for
+    // itself and for what is under it.
+    final named = {
+      ...pointed,
+      'bypass': (pointed['bypass'] as String).replaceFirst(
+        '<local>',
+        'corp.internal;*.corp.internal;tail.example;*.tail.example;<local>',
+      ),
+    };
+    const names = ['corp.internal', 'tail.example'];
+    expect(windows.matchesPoint(named, 10891, names), isTrue);
+    expect(windows.matchesPoint(named, 10891, none), isFalse);
+    expect(windows.matchesPoint(pointed, 10891, names), isFalse);
+    expect((named['bypass'] as String).length, lessThan(2064));
     for (final (name, change) in <(String, ProxySettings)>[
       ('automatic detection', {'flags': 3 | 8}),
       ('a setup script', {'flags': 3 | 4}),
@@ -494,7 +678,7 @@ void main() {
       ('another bypass list', {'bypass': '<local>'}),
     ]) {
       expect(
-        windows.matchesPoint({...pointed, ...change}, 10891),
+        windows.matchesPoint({...pointed, ...change}, 10891, none),
         isFalse,
         reason: name,
       );

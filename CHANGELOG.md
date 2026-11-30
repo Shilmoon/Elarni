@@ -42,6 +42,12 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
 
 ### Fixed
 
+- Windows, Linux: in System proxy mode the names of another VPN's network open. Beside Tailscale
+  or a company VPN, a name such as `git.corp.internal` got "503 Service Unavailable" in the
+  browser: the request went to Elarni's server, which cannot look that name up. The names that
+  Windows and systemd-resolved hold for another VPN's network (its name rules and DNS suffix, a
+  device's search and routing domains) and the addresses 100.64.0.0/10 now stay direct, and the
+  list follows a VPN that comes or goes within 30 seconds.
 - Linux: the names of another VPN's network resolve while Elarni is connected. Beside Tailscale,
   WireGuard or OpenVPN with a split tunnel, a company name such as `git.corp.internal` failed,
   because every lookup on port 53 was redirected into Elarni's tunnel. A lookup that leaves

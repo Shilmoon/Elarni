@@ -21,13 +21,14 @@ Future<void> main(List<String> arguments) async {
     );
   final navigator = GlobalKey<NavigatorState>();
   final camera = DesktopCamera(navigator, linux: Platform.isLinux);
+  // The daemon has no desktop session whose proxy it could set.
+  final systemProxy = headless
+      ? null
+      : SystemProxySession.forPlatform(Platform.environment);
   final desktop = Platform.isWindows || Platform.isLinux
       ? DesktopProxy(
           unattended: headless,
-          // The daemon has no desktop session whose proxy it could set.
-          systemProxy: headless
-              ? null
-              : SystemProxySession.forPlatform(Platform.environment),
+          systemProxy: systemProxy,
           cameraScan: camera.scan,
           cancelCamera: camera.cancel,
           confirmLink: headless
@@ -46,6 +47,7 @@ Future<void> main(List<String> arguments) async {
               .toFilePath(),
         )
       : null;
+  systemProxy?.direct = desktop?.otherVPNNames;
   final done = Completer<void>();
   // Binding runs a Windows ACL check that can take seconds; the GUI starts first.
   // Future.sync also routes a missing HOME or LOCALAPPDATA to the handler below.

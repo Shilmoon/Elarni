@@ -384,6 +384,13 @@ final class DesktopProxy {
     }
   }
 
+  /// The names of the networks of other VPNs that are up on this machine, for
+  /// the system proxy's list of what stays direct.
+  Future<List<String>> otherVPNNames() async => [
+    ...((await _storage('otherVPNNames', {}))['names'] as List? ?? const [])
+        .whereType<String>(),
+  ];
+
   // On Windows the lease core answers storage requests, one at a time.
   Future<CatalogMap> _storage(String method, CatalogMap payload) {
     if (_catalogIO != null) return _catalogIO(method, payload);

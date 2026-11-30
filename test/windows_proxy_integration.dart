@@ -168,7 +168,8 @@ final class FakeSystemProxy implements SystemProxy {
   }
 
   @override
-  Future<void> point(int port) async => current = {'port': port};
+  Future<void> point(int port, List<String> direct) async =>
+      current = {'port': port};
 
   @override
   Future<void> write(ProxySettings settings) async {
@@ -180,7 +181,7 @@ final class FakeSystemProxy implements SystemProxy {
   bool pointsAt(ProxySettings settings, int port) => settings['port'] == port;
 
   @override
-  bool matchesPoint(ProxySettings settings, int port) =>
+  bool matchesPoint(ProxySettings settings, int port, List<String> direct) =>
       settings['port'] == port;
 }
 
