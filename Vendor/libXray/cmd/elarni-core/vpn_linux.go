@@ -29,6 +29,7 @@ import (
 	"github.com/xtls/libxray/geo"
 	"github.com/xtls/libxray/share"
 	"github.com/xtls/libxray/xray"
+	"github.com/xtls/xray-core/common/log"
 	xnet "github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/platform/filesystem"
 	"github.com/xtls/xray-core/proxy/tun"
@@ -987,12 +988,18 @@ func linuxWorker(ctx context.Context, input io.Reader, output io.Writer) (code i
 	case <-time.After(30 * time.Second):
 		return 1
 	}
-	// With a per-app gate the connections opened before the tunnel keep their network, as on
-	// Windows, and the mover resets those of the programs the tunnel takes. Where it cannot, a
-	// listed app's would go on outside the tunnel, so they all go into it, as without a gate. This
-	// holds for the whole tunnel: a reload keeps the firewall. command.Network stays as the
-	// supervisor sent it, which a reload's network is compared with.
-	network.KeepOlder = xray.HasPerAppGate(string(config)) && linuxResetsConnections()
+	// With a per-app gate the connections opened before the tunnel that the mover leaves outside it
+	// keep their network, as on Windows, and the mover resets those of the programs the tunnel
+	// takes. Where it cannot reset them, a listed app's would go on outside the tunnel, so they all go
+	// into it, as without a gate; so they do where a strict reverse-path filter would drop the kept
+	// ones' replies. This holds for the whole tunnel: a reload keeps the firewall. command.Network
+	// stays as the supervisor sent it, which a reload's network is compared with.
+	network.KeepOlder = xray.HasPerAppGate(string(config)) && !linuxStrictReversePath(os.ReadFile, linuxPhysicalName(network.Mark)) &&
+		linuxResetsConnections()
+	if network.KeepOlder {
+		// Before the firewall goes in: those it keeps from the start.
+		network.older = &linuxOlder{connections: xray.OpenedOutside(tunnelPrefixes())}
+	}
 	if err := network.install(command.Request.RoutePolicy); err != nil {
 		return 1
 	}
@@ -1022,13 +1029,24 @@ func linuxWorker(ctx context.Context, input io.Reader, output io.Writer) (code i
 		return 1
 	}
 	// A listed app's connections opened before the tunnel are not routed per app. With KeepOlder
-	// every program's stay outside the tunnel, so, as on Windows, those of each program the tunnel
-	// takes are reset where the system now routes their destination into it.
-	var routed func(netip.Addr) bool
+	// the ones the mover leaves outside the tunnel stay there, so, as on Windows, those of each
+	// program the tunnel takes are reset where the system now routes their destination into it, and
+	// the firewall keeps what each pass leaves outside. Without it the firewall moves every one into
+	// the tunnel, which cuts those the core could not reset.
+	routed := linuxRoutedInto(network.Name)
+	cut := routed
+	var keep func([]xnet.TCPConnection)
 	if network.KeepOlder {
-		routed = linuxRoutedInto(network.Name)
+		keep = func(outside []xnet.TCPConnection) {
+			if err := network.keepOlder(outside); err != nil {
+				log.Record(&log.GeneralMessage{Severity: log.Severity_Warning,
+					Content: "The connections open before the VPN that stay outside it could not be updated: " + err.Error()})
+			}
+		}
+	} else {
+		routed = nil
 	}
-	go moveOpenedConnections(routed, nil)
+	go moveOpenedConnections(routed, cut, keep, nil)
 	ticker := time.NewTicker(time.Second)
 	defer ticker.Stop()
 	var gate metricsGate
@@ -1036,6 +1054,12 @@ func linuxWorker(ctx context.Context, input io.Reader, output io.Writer) (code i
 	// A reload keeps the route policy (sameSession), so the firewall it put back is the same.
 	firewall := firewallKeeper{check: network.firewallCheck(command.Request.RoutePolicy),
 		restore: func() error { return network.restoreFirewall(command.Request.RoutePolicy) }}
+	if network.KeepOlder {
+		// A connection opened while the table was missing got no tag, and looks older than the
+		// firewall once it is back: a mover pass runs, as at the start, and hands the firewall what
+		// it leaves outside the tunnel.
+		firewall.afterRestore = func() { go moveOpenedConnections(routed, cut, keep, nil) }
+	}
 	for {
 		select {
 		case <-ctx.Done():
@@ -1061,7 +1085,7 @@ func linuxWorker(ctx context.Context, input io.Reader, output io.Writer) (code i
 			} else {
 				// As at the start, for the apps the change put into the tunnel: they have
 				// connections outside it. The other apps' are left as they are.
-				go moveOpenedConnections(routed, xray.ReplacedPerAppGate())
+				go moveOpenedConnections(routed, cut, keep, xray.ReplacedPerAppGate())
 			}
 			if linuxWriteFrame(output, reply) != nil {
 				return 1
@@ -1114,6 +1138,45 @@ func linuxPhysicalPath(mark uint32) (path [2]linuxRoute) {
 		}
 	}
 	return path
+}
+
+// linuxStrictReversePath reports whether the IPv4 reverse-path filter is strict (1) on the physical
+// interface iface: the kernel takes the higher of the values for all interfaces and for iface. A
+// kept connection's replies then fail the check, whose route points into the tunnel, and are
+// dropped: the connection hangs instead of reconnecting. A value it cannot read, or no interface,
+// counts as strict. read is os.ReadFile, which a test replaces.
+func linuxStrictReversePath(read func(string) ([]byte, error), iface string) bool {
+	// No interface name is empty, "." or "..", or holds a slash; a VLAN's holds a dot.
+	if iface == "" || iface == "." || iface == ".." || strings.Contains(iface, "/") {
+		return true
+	}
+	mode := 0
+	for _, name := range []string{"all", iface} {
+		text, err := read("/proc/sys/net/ipv4/conf/" + name + "/rp_filter")
+		if err != nil {
+			return true
+		}
+		value, err := strconv.Atoi(strings.TrimSpace(string(text)))
+		if err != nil {
+			return true
+		}
+		mode = max(mode, value)
+	}
+	return mode == 1
+}
+
+// linuxPhysicalName is the name of the interface the kernel sends marked IPv4 sockets out of, or ""
+// when it has none.
+func linuxPhysicalName(mark uint32) string {
+	index := linuxPhysicalPath(mark)[0].link
+	if index == 0 {
+		return ""
+	}
+	link, err := netlink.LinkByIndex(index)
+	if err != nil {
+		return ""
+	}
+	return link.Attrs().Name
 }
 
 // linuxResetsConnections reports whether this kernel lets the core reset another program's TCP

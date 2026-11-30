@@ -96,17 +96,18 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
 - **Windows and Linux: a per-app change while connected also moves the connections already
   open.** An app set to Block, or moved from Direct to a server, kept what it had open on the
   old route until it was restarted. Its open connections are now closed and it reconnects by
-  the new rule; the connections of apps whose target did not change stay open.
+  the new rule, also when the change turns per-app routing on (an app set to Block in the new
+  mode); the connections of apps whose target did not change stay open.
 - **Linux: Connect with per-app routing on no longer cuts other apps' open connections.** In
   "Only selected apps" mode an app that is not listed, or one set to Direct, lost the TCP
   connections it had open before Connect (a call, a download, an SSH session); Windows kept
   them. Linux now keeps them on the network they were opened on, as Windows does, and closes only
   those of the apps the tunnel takes, which reconnect through it; a session that came in to a
-  service on this computer stays open for those apps too. UDP flows still move into the
-  tunnel. On a kernel that does not let Elarni close another program's connection, Connect
-  closes them as before. A kept connection needs the reverse-path filter in loose mode or off
-  (`rp_filter` 2 or 0, the default on Debian, Ubuntu and Fedora); in strict mode it stops getting
-  answers.
+  service on this computer stays open for those apps too. A connection whose app Elarni cannot
+  find, or that it could not close, still moves into the tunnel, and so do UDP flows. On a
+  kernel that does not let Elarni close another program's connection, or with the reverse-path
+  filter in strict mode (`rp_filter` 1), where a kept connection would get no answers, Connect
+  closes them as before.
 - **A listed app on a target of its own keeps IPv6 in DNS answers.** With the IP type
   "Automatic", Elarni's DNS leaves public IPv6 addresses out of its answers while the server
   has no IPv6. It did so also for an app that per-app routing sends direct or to another server,

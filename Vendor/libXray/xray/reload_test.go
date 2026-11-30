@@ -266,3 +266,37 @@ func TestReloadRoutingTakesPerAppTargetChanges(t *testing.T) {
 		}
 	}
 }
+
+// 178.1: a reload asks the open connections where they go now only when it changes the per-app
+// rules: a rule of another tag, the outbounds and how a rule is written leave them as they are.
+func TestOnlyAChangeOfThePerAppRulesReroutes(t *testing.T) {
+	config := func(rules ...string) string {
+		return `{"outbounds":[{"tag":"elarni-direct","protocol":"freedom"}],"routing":{"rules":[` + strings.Join(rules, ",") + `]}}`
+	}
+	const (
+		listed = `{"ruleTag":"elarni-per-app-listed-0","inboundTag":["elarni-tun"],"process":["/opt/app"],"outboundTag":"elarni-direct"}`
+		other  = `{"ruleTag":"elarni-per-app-other","inboundTag":["elarni-tun"],"outboundTag":"elarni-apps-0"}`
+		normal = `{"inboundTag":["elarni-apps-0"],"outboundTag":"elarni-direct"}`
+	)
+	for _, test := range []struct {
+		name          string
+		before, after string
+		changed       bool
+	}{
+		{"the same rules", config(listed, other, normal), config(listed, other, normal), false},
+		{"the same rules written another way", config(listed, other),
+			config(`{"outboundTag":"elarni-direct","process":["/opt/app"],"inboundTag":["elarni-tun"],"ruleTag":"elarni-per-app-listed-0"}`, other), false},
+		{"another outbound list", config(listed, other),
+			`{"outbounds":[{"tag":"elarni-direct","protocol":"freedom"},{"tag":"elarni-app-0","protocol":"freedom"}],"routing":{"rules":[` + listed + "," + other + `]}}`, false},
+		{"a rule of normal routing", config(listed, other, normal), config(listed, other), false},
+		{"an app's target", config(listed, other), config(strings.Replace(listed, `"elarni-direct"`, `"elarni-block"`, 1), other), true},
+		{"per-app routing turned on", config(normal), config(listed, other, normal), true},
+		{"per-app routing turned off", config(listed, other, normal), config(normal), true},
+		{"the rules' order", config(listed, other), config(other, listed), true},
+		{"rules that cannot be read", config(listed, other), `{"routing":{"rules":[1]}}`, true},
+	} {
+		if got := perAppRulesChanged(test.before, test.after); got != test.changed {
+			t.Errorf("%s: changed %t, want %t", test.name, got, test.changed)
+		}
+	}
+}

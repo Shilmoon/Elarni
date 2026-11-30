@@ -23,12 +23,14 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
 	"github.com/vishvananda/netlink"
 	"github.com/vishvananda/netlink/nl"
 	"github.com/xtls/libxray/share"
+	xnet "github.com/xtls/xray-core/common/net"
 	"golang.org/x/sys/unix"
 )
 
@@ -41,6 +43,17 @@ type linuxNetwork struct {
 	NoIPv6   bool   `json:"noIPv6,omitempty"`
 	// KeepOlder is set by the worker for the whole tunnel, before its firewall goes in: see firewall.
 	KeepOlder bool `json:"keepOlder,omitempty"`
+	// older is set with KeepOlder: the connections that keep their network.
+	older *linuxOlder
+}
+
+// linuxOlder holds the connections open before the firewall that keep the network they were
+// opened on under KeepOlder: those the mover left outside the tunnel (xray.OpenedOutside before
+// the firewall goes in, then each pass's outside list). They are the elements of the firewall's
+// older sets, which install, restoreFirewall and keepOlder write under the lock.
+type linuxOlder struct {
+	sync.Mutex
+	connections []xnet.TCPConnection
 }
 
 // Records outlive both root processes, so the next supervisor can reap a table
@@ -441,7 +454,13 @@ func (network linuxNetwork) install(policy *share.WindowsRoutePolicy) error {
 			return errors.New("vpn_routes_failed")
 		}
 	}
-	if err := nft(network.firewall(protected, policy != nil && policy.AnswerInbound)); err != nil {
+	script := network.firewall(protected, policy != nil && policy.AnswerInbound)
+	if older := network.older; older != nil {
+		older.Lock()
+		defer older.Unlock()
+		script += network.olderElements(older.connections)
+	}
+	if err := nft(script); err != nil {
 		return err
 	}
 	for _, family := range network.families() {
@@ -557,11 +576,17 @@ func (network linuxNetwork) firewall(protected []netip.Prefix, answerInbound boo
 		fmt.Fprintf(&script, "add rule inet %s older meta l4proto tcp ct mark 0 ct mark set %d\n", name, linuxOlderFlow)
 		// What the policy rule sends of it into the tunnel takes the core's mark, so the route chain
 		// sends it by the main table, from the address it has; the guard lets it out as it does the
-		// core's own traffic. One from the tunnel's own addresses went through a tunnel from the
-		// start and stays there.
-		for _, family := range []struct{ name, gateway string }{{"ip", share.TunGateway4}, {"ip6", share.TunGateway6}} {
-			fmt.Fprintf(&script, "add rule inet %s older ct mark %d meta mark 0 oifname %q %s saddr != %s meta mark set %d\n",
-				name, linuxOlderFlow, name, family.name, netip.MustParsePrefix(family.gateway).Masked(), network.Mark)
+		// core's own traffic. Only a connection in the older sets does: one the mover leaves outside
+		// the tunnel, of a program the per-app gate sends direct or a session this host accepted
+		// (linuxOlder). Any other goes into the tunnel, which cuts it, as without a gate: one whose
+		// program the mover cannot find (an NFS mount's), or that it could not reset. One from the
+		// tunnel's own addresses went through a tunnel from the start and stays there.
+		for _, family := range []struct{ name, gateway, set, kind string }{
+			{"ip", share.TunGateway4, "older4", "ipv4_addr"}, {"ip6", share.TunGateway6, "older6", "ipv6_addr"},
+		} {
+			fmt.Fprintf(&script, "add set inet %s %s { type %s . inet_service . %s . inet_service; }\n", name, family.set, family.kind, family.kind)
+			fmt.Fprintf(&script, "add rule inet %s older ct mark %d meta mark 0 oifname %q %s saddr != %s %s saddr . tcp sport . %s daddr . tcp dport @%s meta mark set %d\n",
+				name, linuxOlderFlow, name, family.name, netip.MustParsePrefix(family.gateway).Masked(), family.name, family.name, family.set, network.Mark)
 		}
 	}
 	fmt.Fprintf(&script, "add chain inet %s dns { type nat hook output priority -100; policy accept; }\n", name)
@@ -682,12 +707,65 @@ func (network linuxNetwork) restoredFirewall(protected []netip.Prefix, answerInb
 	return "add table inet " + name + "\ndelete table inet " + name + "\nadd table inet " + name + "\n" + network.firewall(protected, answerInbound)
 }
 
+// olderElements is the script that puts connections into the older sets (KeepOlder), each as its
+// local address and port, then its remote ones; an IPv4 connection of a dual-stack socket goes
+// into older4. It is empty without any.
+func (network linuxNetwork) olderElements(connections []xnet.TCPConnection) string {
+	var older4, older6 []string
+	seen := map[string]bool{}
+	for _, connection := range connections {
+		// A zone is not part of a packet's address, and nft would not read it.
+		local, remote := connection.Local.Addr().Unmap().WithZone(""), connection.Remote.Addr().Unmap().WithZone("")
+		element := fmt.Sprintf("%s . %d . %s . %d", local, connection.Local.Port(), remote, connection.Remote.Port())
+		switch {
+		case seen[element] || !local.IsValid() || !remote.IsValid():
+		case local.Is4() && remote.Is4():
+			older4 = append(older4, element)
+		case local.Is6() && remote.Is6():
+			older6 = append(older6, element)
+		}
+		seen[element] = true
+	}
+	var script strings.Builder
+	for _, set := range []struct {
+		name     string
+		elements []string
+	}{{"older4", older4}, {"older6", older6}} {
+		if len(set.elements) > 0 {
+			fmt.Fprintf(&script, "add element inet %s %s { %s }\n", network.Name, set.name, strings.Join(set.elements, ", "))
+		}
+	}
+	return script.String()
+}
+
+// keepOlder makes connections the ones of those open before the firewall that keep their network
+// (KeepOlder): a mover pass's outside list. Any other older connection goes into the tunnel at its
+// next packet, which cuts it. It does nothing without KeepOlder. If the table is missing, the
+// keeper puts it back with these.
+func (network linuxNetwork) keepOlder(connections []xnet.TCPConnection) error {
+	older := network.older
+	if older == nil {
+		return nil
+	}
+	older.Lock()
+	defer older.Unlock()
+	older.connections = connections
+	// One transaction: no packet sees the sets empty.
+	return nft(fmt.Sprintf("flush set inet %s older4\nflush set inet %s older6\n", network.Name, network.Name) + network.olderElements(connections))
+}
+
 func (network linuxNetwork) restoreFirewall(policy *share.WindowsRoutePolicy) error {
 	protected, err := linuxGuardedRoutes(network, policy)
 	if err != nil {
 		return err
 	}
-	detail, err := nftWithOutput(network.restoredFirewall(protected, policy != nil && policy.AnswerInbound))
+	script := network.restoredFirewall(protected, policy != nil && policy.AnswerInbound)
+	if older := network.older; older != nil {
+		older.Lock()
+		defer older.Unlock()
+		script += network.olderElements(older.connections)
+	}
+	detail, err := nftWithOutput(script)
 	if err != nil && detail != "" {
 		// nft repeats the rule it rejected, which can hold every guarded route.
 		if len(detail) > 512 {

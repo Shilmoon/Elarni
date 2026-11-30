@@ -92,23 +92,41 @@ func (r *Router) Init(ctx context.Context, config *Config, d dns.Client, ohm out
 
 // PickRoute implements routing.Router.
 func (r *Router) PickRoute(ctx routing.Context) (routing.Route, error) {
-	if r.script != nil {
-		return r.script.pickRoute(ctx)
-	}
-
-	originalCtx := ctx
-	rule, ctx, err := r.pickRouteInternal(ctx)
+	route, rule, err := r.matchRoute(ctx)
 	if err != nil {
 		return nil, err
+	}
+	if rule != nil && rule.Webhook != nil {
+		rule.Webhook.Fire(ctx, route.GetOutboundTag())
+	}
+	return route, nil
+}
+
+// MatchRoute is the route PickRoute gives ctx, without telling the rule's webhook (Elarni): the
+// dispatcher asks it again for a connection that is already open, after a change of the rules,
+// and that is no new connection.
+func (r *Router) MatchRoute(ctx routing.Context) (routing.Route, error) {
+	route, _, err := r.matchRoute(ctx)
+	return route, err
+}
+
+// matchRoute picks the rule and the outbound of ctx; the rule is nil for a routing script's
+// decision.
+func (r *Router) matchRoute(ctx routing.Context) (routing.Route, *Rule, error) {
+	if r.script != nil {
+		route, err := r.script.pickRoute(ctx)
+		return route, nil, err
+	}
+
+	rule, ctx, err := r.pickRouteInternal(ctx)
+	if err != nil {
+		return nil, nil, err
 	}
 	tag, err := rule.GetTag()
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	if rule.Webhook != nil {
-		rule.Webhook.Fire(originalCtx, tag)
-	}
-	return &Route{Context: ctx, outboundTag: tag, ruleTag: rule.RuleTag, matchedProcess: rule.matchesProcess}, nil
+	return &Route{Context: ctx, outboundTag: tag, ruleTag: rule.RuleTag, matchedProcess: rule.matchesProcess}, rule, nil
 }
 
 // AddRule implements routing.Router.

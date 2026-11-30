@@ -95,6 +95,36 @@ func TestFirewallKeeperRestoresOnlyWhatItKnowsIsGone(t *testing.T) {
 	}
 }
 
+// 200.2: a connection opened while the table was missing got no tag; once it is back, its next
+// packet looks older than the firewall. A mover pass runs after each restore that worked, as after
+// a reload, and only then: not while the table is whole, not when nothing is known, and not after a
+// restore that failed, which ends the tunnel.
+func TestFirewallKeeperRunsTheMoverAfterARestore(t *testing.T) {
+	for _, test := range []struct {
+		state  firewallState
+		failed bool
+		passes int
+	}{{firewallMissing, false, 1}, {firewallIncomplete, false, 1}, {firewallWhole, false, 0}, {firewallUnknown, false, 0}, {firewallMissing, true, 0}} {
+		passes := 0
+		keeper := firewallKeeper{
+			check: func() firewallState { return test.state },
+			restore: func() error {
+				if test.failed {
+					return errors.New("vpn_firewall_failed")
+				}
+				return nil
+			},
+			afterRestore: func() { passes++ },
+		}
+		_ = keeper.keep(time.Unix(1_800_000_000, 0))
+		// Within the second nothing is restored, so nothing runs again either.
+		_ = keeper.keep(time.Unix(1_800_000_000, 400_000_000))
+		if passes != test.passes {
+			t.Errorf("state %d, restore failed %t: %d mover passes, want %d", test.state, test.failed, passes, test.passes)
+		}
+	}
+}
+
 // The supervisor deletes the table before it stops the worker; a paused keeper must not put it back.
 func TestFirewallKeeperPausedPutsNothingBack(t *testing.T) {
 	checks, restores := 0, 0
