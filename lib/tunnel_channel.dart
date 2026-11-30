@@ -1296,37 +1296,61 @@ final class TunnelSettings {
   /// proxy:<URL>. Apps without one take the mode's.
   final Map<String, String> perAppTargets;
 
-  bool get validPerApp =>
-      {'off', 'bypass', 'proxyOnly'}.contains(perAppMode) &&
-      (perAppMode == 'off' || (xrayTunEnabled && perAppProcesses.isNotEmpty)) &&
-      perAppProcesses.length <= 256 &&
-      perAppProcesses.every(
-        (name) =>
-            name.isNotEmpty &&
-            utf8.encode(name).length <= 1024 &&
-            name == name.trim() &&
-            !RegExp(r'[\x00-\x1f\x7f-\x9f]').hasMatch(name) &&
-            // "children:" wraps one rule of a program.
-            !(name.startsWith('children:') &&
-                (name.length == 9 ||
-                    name == 'children:-1' ||
-                    name.startsWith('children:children:'))) &&
-            // "exact:" names a path.
-            name != 'exact:' &&
-            name != 'children:exact:',
-      ) &&
-      perAppTargets.entries.every(
-        (entry) =>
-            perAppProcesses.contains(entry.key) &&
-            switch (entry.value) {
-              'direct' || 'routing' || 'block' => true,
-              final value when value.startsWith('node:') =>
-                value.length > 5 && value.length <= 133,
-              final value when value.startsWith('proxy:') =>
-                perAppProxyError(value.substring(6), this) == null,
-              _ => false,
-            },
-      );
+  bool get validPerApp => perAppError == null;
+
+  /// Why the per-app part cannot be saved, or null when it can: mode (one the
+  /// core does not know, or an active one without the TUN), empty (an active
+  /// mode without apps), count (more than 256 rules), rule, target, or
+  /// ownPort with the rule whose local proxy is on one of these settings' own
+  /// proxy ports. ownPort is said only when nothing else is wrong.
+  ({String cause, String? rule})? get perAppError {
+    if (!{'off', 'bypass', 'proxyOnly'}.contains(perAppMode) ||
+        perAppMode != 'off' && !xrayTunEnabled) {
+      return (cause: 'mode', rule: null);
+    }
+    if (perAppMode != 'off' && perAppProcesses.isEmpty) {
+      return (cause: 'empty', rule: null);
+    }
+    if (perAppProcesses.length > 256) return (cause: 'count', rule: null);
+    if (!perAppProcesses.every(_validPerAppRule)) {
+      return (cause: 'rule', rule: null);
+    }
+    String? ownPort;
+    for (final MapEntry(key: rule, value: target) in perAppTargets.entries) {
+      final problem = !perAppProcesses.contains(rule)
+          ? 'unlisted'
+          : switch (target) {
+              'direct' || 'routing' || 'block' => null,
+              _ when target.startsWith('node:') =>
+                target.length > 5 && target.length <= 133 ? null : 'node',
+              _ when target.startsWith('proxy:') => perAppProxyError(
+                target.substring(6),
+                this,
+              ),
+              _ => 'unknown',
+            };
+      if (problem == 'ownPort') {
+        ownPort ??= rule;
+      } else if (problem != null) {
+        return (cause: 'target', rule: null);
+      }
+    }
+    return ownPort == null ? null : (cause: 'ownPort', rule: ownPort);
+  }
+
+  static bool _validPerAppRule(String name) =>
+      name.isNotEmpty &&
+      utf8.encode(name).length <= 1024 &&
+      name == name.trim() &&
+      !RegExp(r'[\x00-\x1f\x7f-\x9f]').hasMatch(name) &&
+      // "children:" wraps one rule of a program.
+      !(name.startsWith('children:') &&
+          (name.length == 9 ||
+              name == 'children:-1' ||
+              name.startsWith('children:children:'))) &&
+      // "exact:" names a path.
+      name != 'exact:' &&
+      name != 'children:exact:';
 
   /// Why a per-app proxy target is refused, as a code the interface words
   /// (scheme, notLocal, noPort, extra, ownPort), or null. The core takes

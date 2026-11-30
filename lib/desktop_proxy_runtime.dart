@@ -314,14 +314,32 @@ extension _ProxyRuntime on DesktopProxy {
       } on SocketException catch (error) {
         // Linux EACCES only means a low port, which the elevated VPN core may
         // bind. The local proxy core runs as this user and would fail the same way.
-        if (error.osError?.errorCode != 13 ||
-            !catalog.settings.xrayTunEnabled) {
-          _listenerTaken = true;
-          throw desktopError('listener_unavailable');
+        final code = error.osError?.errorCode;
+        if (code != 13 || !catalog.settings.xrayTunEnabled) {
+          final previous = _listenerFailure;
+          final failure = _listenerFailure = (
+            port: port,
+            reason: listenerFailureReason(code),
+          );
+          // No core ran, so this line is the log's only trace of the failure.
+          // Retries that fail the same way add none.
+          if (failure != previous && catalog.settings.logLevel != 'none')
+            _appendLogs({
+              'entries': [
+                {
+                  'time': DateTime.now().millisecondsSinceEpoch,
+                  'level': 'error',
+                  'text':
+                      'Local proxy port $port cannot be used: '
+                      '${failure.reason} (OS error ${code ?? 'none'}).',
+                },
+              ],
+            });
+          throw desktopError('listener_unavailable', listener: failure);
         }
       }
     }
-    _listenerTaken = false;
+    _listenerFailure = null;
     final tunnel = catalog.settings.xrayTunEnabled;
     try {
       await _startCore(catalog, config);
@@ -876,6 +894,16 @@ extension _ProxyRuntime on DesktopProxy {
     await _syncSystemProxy();
   }
 }
+
+/// Why a local proxy port could not be bound, from the bind's OS error. Windows
+/// answers WSAEACCES for a port in a range it reserved (Hyper-V, WSL and Docker
+/// reserve them) and for one another program holds for itself; 'reserved'
+/// covers both. Every system refuses a port another program listens on.
+String listenerFailureReason(int? errorCode) => switch (errorCode) {
+  10013 => 'reserved',
+  10048 || 98 || 48 => 'taken',
+  _ => 'unavailable',
+};
 
 /// The code a core's failed reply surfaces as: the app words these codes itself;
 /// any other is the generic failure of a connection or of another operation.

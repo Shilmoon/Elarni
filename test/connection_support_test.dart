@@ -1,6 +1,7 @@
 import 'package:elarni/connection_support.dart';
 import 'package:elarni/desktop_catalog.dart';
 import 'package:elarni/strings.dart' show appLocale;
+import 'package:flutter/services.dart' show PlatformException;
 import 'package:flutter/widgets.dart';
 import 'package:flutter_test/flutter_test.dart';
 
@@ -105,5 +106,67 @@ void main() {
     appLocale = const Locale('ru');
     for (final MapEntry(:key, :value) in english.entries)
       expect(failureText(key), allOf(isNotNull, isNot(value)), reason: key);
+  });
+
+  // F-26: Windows had reserved the default ports for Hyper-V, WSL or Docker,
+  // and the failure said neither which port nor where to change it.
+  test('a local port failure names the port, why, and where to change it', () {
+    PlatformException failure(Object? port, String? reason) =>
+        PlatformException(
+          code: 'listener_unavailable',
+          message: reason,
+          details: port,
+        );
+    // Windows refuses a reserved port and one another program holds for
+    // itself alike, so the text names both.
+    const reserved =
+        'Windows refused local port 10890: it is in a reserved port range '
+        '(Hyper-V, WSL and Docker reserve them) or another program holds it '
+        'for itself. Choose another port in Settings › Connection, under '
+        'Local proxy.';
+    const named =
+        'Port 10891 is occupied or unavailable. Choose another listener port.';
+    const generic =
+        'A local proxy port is occupied or unavailable. Close the conflicting '
+        'app or change the listener port in Connection settings.';
+    final issue = ConnectionIssue.from(failure(10890, 'reserved'));
+    expect(issue.code, 'listener_unavailable');
+    expect(issue.description, reserved);
+    // macOS sends its own English text with the port.
+    for (final reason in ['taken', 'unavailable', null, named])
+      expect(
+        ConnectionIssue.from(failure(10891, reason)).description,
+        named,
+        reason: reason,
+      );
+    // An older backend names no port.
+    for (final reason in ['reserved', 'taken', null])
+      expect(
+        ConnectionIssue.from(failure(null, reason)).description,
+        generic,
+        reason: reason,
+      );
+    expect(
+      ConnectionIssue.from(failure('10890', 'reserved')).description,
+      generic,
+    );
+
+    appLocale = const Locale('ru');
+    expect(
+      ConnectionIssue.from(failure(10890, 'reserved')).description,
+      'Windows не дала занять локальный порт 10890: он входит в '
+      'зарезервированный диапазон (их резервируют Hyper-V, WSL и Docker) или '
+      'его держит другая программа. Выберите другой порт в «Настройки › '
+      'Подключение», в разделе «Локальный прокси».',
+    );
+    expect(
+      ConnectionIssue.from(failure(10891, 'taken')).description,
+      'Порт 10891 занят или недоступен. Выберите другой порт.',
+    );
+    expect(
+      ConnectionIssue.from(failure(null, 'reserved')).description,
+      'Порт локального прокси занят или недоступен. Закройте мешающее '
+      'приложение или смените порт в настройках подключения.',
+    );
   });
 }

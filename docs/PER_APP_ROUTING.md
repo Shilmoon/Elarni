@@ -11,7 +11,8 @@ VPN mode turns it on again with the mode it had.
 
 Each listed app can also take a target of its own: Direct, Follow routing rules, Block,
 a server from any subscription, or a local SOCKS5 or HTTP proxy without a login (for
-example ByeByeDPI). A proxy program listed with its own port as its target is not sent
+example ByeByeDPI). An HTTP proxy carries no UDP, so that app's UDP traffic (calls, QUIC)
+is dropped. A proxy program listed with its own port as its target is not sent
 back to itself: its connections, and those of other copies of the same program, follow the
 rule for apps that are not listed, and the log says so. Per-app routing covers only traffic
 that enters the VPN:
@@ -98,6 +99,11 @@ name, and a rule saved from the copy's path matches its next start.
 The app list shows running programs and installed apps: on Windows the Start menu's
 programs and installed Microsoft Store apps, such as Claude, on macOS the Applications
 folders, and on Linux the apps with a desktop entry. **Choose app file** adds any other program.
+The list shows one group at a time and opens on **Apps**, the installed apps; **Running** holds
+the programs that run but are not installed apps, and on Windows **Services** holds the services.
+Each tab shows how many apps it has. A search looks in every group: when the chosen tab has no
+match, the list shows the first tab that has one, and it is back on the chosen tab once that
+matches again or the search is cleared.
 
 **Presets** under the app list add a group of apps at once: Discord, Telegram, Claude
 (the app with the programs it starts, and Claude Code), Steam with the games it starts,

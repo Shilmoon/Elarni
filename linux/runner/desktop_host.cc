@@ -449,6 +449,8 @@ void set_icon(FlValue* item, GIcon* icon, const char* path) {
 struct ListedApp {
   std::string name, process, suggested, icon_path;
   std::shared_ptr<GIcon> icon;
+  // Found only among the running programs: no desktop entry names it.
+  bool running = false;
 };
 using AppList = std::vector<ListedApp>;
 std::shared_ptr<GIcon> icon_ref(GIcon* icon) {
@@ -461,6 +463,7 @@ FlValue* app_value(const ListedApp& app) {
   fl_value_set_string_take(item, "process", fl_value_new_string(app.process.c_str()));
   if (!app.suggested.empty()) fl_value_set_string_take(item, "suggested", fl_value_new_string(app.suggested.c_str()));
   if (app.suggested.empty()) set_icon(item, app.icon.get(), app.icon_path.empty() ? nullptr : app.icon_path.c_str());
+  if (app.running) fl_value_set_string_take(item, "running", fl_value_new_bool(true));
   return item;
 }
 // An app the core names by more than a path: "flatpak:<app id>" or "appimage:<file>".
@@ -564,7 +567,11 @@ AppList applications(const std::vector<std::string>& selected) {
                g_file_test(image.c_str(), G_FILE_TEST_IS_REGULAR) ? image.c_str() : nullptr);
       continue;
     }
+    // A program no desktop entry names is marked, so the app list shows it apart; an AppImage
+    // file is an app of its own.
+    const auto listed = list.size();
     add_app(list, seen, nullptr, binary, nullptr, true);
+    if (list.size() > listed && list.back().process.compare(0, 9, "appimage:") != 0) list.back().running = true;
   }
   for (const auto& saved : selected) {
     const char* path = saved.c_str();
@@ -711,6 +718,7 @@ void tray_action(GtkMenuItem* item, gpointer data) {
     notify(host->desktop, "action", action);
   } else if (g_object_get_data(G_OBJECT(item), "quit")) {
     // Closing the window sends Dart the exit request, which restores the system proxy and disconnects.
+    // A quit Dart cancels clears the flag again (quitCancelled), so a later close hides to the tray.
     host->quitting = true;
     gtk_window_close(host->window);
   } else gtk_window_present(host->window);
@@ -739,6 +747,11 @@ void desktop_call(FlMethodChannel*, FlMethodCall* call, gpointer data) {
     else success(call);
   } else if (method == "requestNotifications") {
     g_autoptr(FlValue) value = fl_value_new_bool(true); success(call, value);
+  } else if (method == "quitCancelled") {
+    // Dart kept the app for edits it could not save: the window shows why, and its close hides it again.
+    host->quitting = false;
+    gtk_window_present(host->window);
+    success(call);
   } else if (method == "showTrayHint") {
     // Shown once, when a close first hid the window to the tray.
     g_autoptr(GNotification) notification = g_notification_new("Elarni");
@@ -848,6 +861,7 @@ void sleep_changed(GDBusConnection*, const gchar*, const gchar*, const gchar*, c
 }
 void quit_action(GSimpleAction*, GVariant*, gpointer data) {
   auto* host = static_cast<DesktopHost*>(data);
+  // Cleared by quitCancelled when Dart cancels the quit.
   host->quitting = true;
   gtk_window_close(host->window);
 }

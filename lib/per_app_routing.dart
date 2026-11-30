@@ -53,17 +53,42 @@ final class PerAppProfile {
 
   String get platformName => platformLabel(platform);
 
-  String? get validationError {
+  /// Why the profile cannot be used as data, copied or read: no port is
+  /// Elarni's own until it is saved into settings.
+  String? get validationError => validationErrorFor(null);
+
+  /// Why the profile cannot be used, or null. With [settings], the settings
+  /// it is saved into, a local proxy on one of their own proxy ports is
+  /// refused, named by [name], else by its rule. Without them that check is
+  /// left to the settings it is saved into; every other check stays.
+  String? validationErrorFor(
+    TunnelSettings? settings, {
+    String Function(String rule)? name,
+  }) {
     if (!{'macos', 'windows', 'linux', 'android'}.contains(platform)) {
       return l10n.perAppUnsupportedPlatform;
     }
-    if (!TunnelSettings(
-      xrayTunEnabled: true,
-      perAppMode: mode,
-      perAppProcesses: processes,
-      perAppTargets: targets,
-    ).validPerApp) {
-      return l10n.perAppInvalidProfile;
+    final invalid = (settings ?? const TunnelSettings())
+        .copyWith(
+          xrayTunEnabled: true,
+          perAppMode: mode,
+          perAppProcesses: processes,
+          perAppTargets: targets,
+        )
+        .perAppError;
+    switch (invalid) {
+      case null:
+        break;
+      case (cause: 'empty', rule: _):
+        return l10n.perAppNeedsOneApp;
+      case (cause: 'count', rule: _):
+        return l10n.perAppTooManyRules(processes.length);
+      case (cause: 'ownPort', :final rule?):
+        if (settings != null) {
+          return l10n.perAppTargetOwnPort(name?.call(rule) ?? rule);
+        }
+      default:
+        return l10n.perAppInvalidProfile;
     }
     // A "children:" rule is checked as the rule it wraps.
     final rules = processes.map(innerRule).toList();
@@ -124,8 +149,13 @@ final class PerAppProfile {
     });
   }
 
+  /// The longest profile [decode] reads, in UTF-8 bytes; JSON escaping at most
+  /// doubles a rule, and each rule is listed and keys its target.
+  // 256 × (2 × 1024 escaped + 8 listed + 2 × 1024 escaped + 12 as a key) = 1,053,696 bytes; 2 MiB leaves ~4 KB per target.
+  static const maxBytes = 2 * 1024 * 1024;
+
   static PerAppProfile decode(String text, {required String platform}) {
-    if (text.length > 512 * 1024 || utf8.encode(text).length > 512 * 1024) {
+    if (text.length > maxBytes || utf8.encode(text).length > maxBytes) {
       throw FormatException(l10n.perAppProfileTooLarge);
     }
     final Object? value;
@@ -205,9 +235,15 @@ class _ProxyDialogState extends State<_ProxyDialog> {
           TextField(
             controller: address,
             autofocus: true,
+            // Xray's HTTP client takes no UDP.
+            onChanged: (_) => setState(() {}),
             decoration: InputDecoration(
               labelText: l10n.proxyAddress,
               errorText: error,
+              helperText: Uri.tryParse(address.text.trim())?.scheme == 'http'
+                  ? l10n.proxyHttpNoUdp
+                  : null,
+              helperMaxLines: 3,
             ),
           ),
         ],
@@ -248,13 +284,23 @@ class _ProxyDialogState extends State<_ProxyDialog> {
 /// Native metadata is optional. Rules remain usable when an app is not running
 /// or its icon cannot be read, and metadata never enters a routing profile.
 final class _RoutingApp {
-  const _RoutingApp(this.name, this.process, [this.icon, this.suggested]);
+  const _RoutingApp(
+    this.name,
+    this.process, [
+    this.icon,
+    this.suggested,
+    this.running = false,
+  ]);
   final String name, process;
   final Uint8List? icon;
 
   /// The rule the host's app list gives this saved rule's program, when it is
   /// another one, such as the app's folder: "Add to list" saves it.
   final String? suggested;
+
+  /// Whether the host found this program only among the running ones, not
+  /// among the installed apps.
+  final bool running;
 }
 
 /// The rule for traffic whose app the lookup could not find: WSL, virtual
@@ -262,6 +308,10 @@ final class _RoutingApp {
 const unknownOwnerRule = '-1';
 
 enum _AppView { selected, picker, rules, paste, help, connections }
+
+/// The groups of the app list, one shown at a time: installed apps, programs
+/// that are only running, and Windows services.
+enum _AppGroup { apps, running, services }
 
 // Owned by the settings screen, so switching pages does not discard edits.
 // Only this form's fields are merged into the latest saved settings.
@@ -360,6 +410,8 @@ class PerAppRoutingEditor extends StatefulWidget {
     this.servers = const [],
     this.checkRules,
     this.readConnections,
+    this.appListRetryDelay = const Duration(seconds: 1),
+    this.checkRetryDelay = const Duration(seconds: 2),
   });
 
   final TunnelSettings settings;
@@ -383,6 +435,14 @@ class PerAppRoutingEditor extends StatefulWidget {
   /// The running core's recent connections, for the connections view.
   final Future<RecentConnections> Function({int epoch, int after})?
   readConnections;
+
+  /// How long the editor waits before it asks again for an app list that
+  /// the host is still scanning; tests pass a shorter one.
+  final Duration appListRetryDelay;
+
+  /// How long the editor waits before it checks a list again whose check
+  /// failed; tests pass a shorter one.
+  final Duration checkRetryDelay;
 
   @override
   State<PerAppRoutingEditor> createState() => _PerAppRoutingEditorState();
@@ -412,6 +472,17 @@ class _PerAppRoutingEditorState extends State<PerAppRoutingEditor> {
   Map<String, String> _same = const {};
   List<String>? _checkedRules;
   bool _checking = false;
+  // The list whose check failed, checked again once after a while, by a
+  // refresh, or when the list changes.
+  List<String>? _failedRules;
+  Timer? _checkRetry;
+  // Asks again for an app list the host is still reading.
+  Timer? _appsRetry;
+  // Apps added from a file or a connection; a reload keeps those the host
+  // does not list.
+  final _added = <_RoutingApp>[];
+  // The editor's state an open Details dialog follows, set after each build.
+  final _detailsShown = ValueNotifier<(bool, ProcessRuleChecks?)>((true, null));
   // The connections view's list by key, in the order of their last change.
   final _connections = <int, RecentConnection>{};
   final connectionSearch = TextEditingController();
@@ -421,6 +492,8 @@ class _PerAppRoutingEditorState extends State<PerAppRoutingEditor> {
   // The open preset and the rules chosen from it.
   String? _preset;
   Set<String>? _presetChosen;
+  // The app list's chosen group; a search can show another one.
+  _AppGroup _group = _AppGroup.apps;
   bool get toolsExpanded => draft.toolsExpanded;
   set toolsExpanded(bool value) => draft.toolsExpanded = value;
 
@@ -475,25 +548,60 @@ class _PerAppRoutingEditorState extends State<PerAppRoutingEditor> {
   void dispose() {
     if (draft.save == _save) draft.save = null;
     _connectionsTimer?.cancel();
+    _checkRetry?.cancel();
+    _appsRetry?.cancel();
+    _detailsShown.dispose();
     search.dispose();
     input.dispose();
     connectionSearch.dispose();
     super.dispose();
   }
 
-  List<String> _rules(String text) {
-    final seen = <String>{};
+  /// The rules of [text], one a line, each once as rules compare here, and
+  /// [targets] keyed by the spelling that stays, as the core takes them. The
+  /// first spelling stays with its own target, else the first, in list
+  /// order, of the spellings merged into it, else one written for another
+  /// spelling of it: on Windows a Block under "browser.exe" stays with
+  /// "Browser.exe" instead of leaving it to the mode.
+  ({List<String> rules, Map<String, String> targets}) _rules(
+    String text,
+    Map<String, String> targets,
+  ) {
     // Explorer's "Copy as path" wraps the path in double quotes, which no
     // process path has.
     String unquoted(String rule) =>
         rule.length > 1 && rule.startsWith('"') && rule.endsWith('"')
         ? rule.substring(1, rule.length - 1).trim()
         : rule;
-    return text
-        .split('\n')
-        .map((s) => unquoted(s.trim()))
-        .where((s) => s.isNotEmpty && seen.add(identity(s)))
-        .toList();
+    // By identity: the spelling that stays and its target.
+    final kept = <String, String>{}, chosen = <String, String>{};
+    for (final line in text.split('\n')) {
+      final rule = unquoted(line.trim());
+      if (rule.isEmpty) continue;
+      final same = identity(rule);
+      kept.putIfAbsent(same, () => rule);
+      if (targets[rule] ?? targets[line] case final target?) {
+        chosen.putIfAbsent(same, () => target);
+      }
+    }
+    final others = <String, String>{};
+    for (final MapEntry(:key, :value) in targets.entries) {
+      final same = identity(key);
+      if (kept.containsKey(same)) {
+        chosen.putIfAbsent(same, () => value);
+      } else {
+        // A rule taken off the list; saving drops its target.
+        others[key] = value;
+      }
+    }
+    return (
+      rules: kept.values.toList(),
+      targets: {
+        ...others,
+        for (final MapEntry(key: same, value: rule) in kept.entries)
+          if (chosen[same] case final target?) rule: target,
+      },
+    );
   }
 
   // Unidentified traffic leads the list; apps follow by name.
@@ -561,6 +669,15 @@ class _PerAppRoutingEditorState extends State<PerAppRoutingEditor> {
     return name.endsWith('.app') ? name.substring(0, name.length - 4) : name;
   }
 
+  /// The app list's group of [app]. Unidentified traffic, a chosen file and a
+  /// saved rule that the host did not mark as running are apps.
+  _AppGroup _groupOf(_RoutingApp app) =>
+      innerRule(app.process).startsWith('service:')
+      ? _AppGroup.services
+      : app.running
+      ? _AppGroup.running
+      : _AppGroup.apps;
+
   /// What kind of app a rule names, when its path does not.
   String? _kind(String rule) => _innerKind(innerRule(rule));
 
@@ -619,60 +736,101 @@ class _PerAppRoutingEditorState extends State<PerAppRoutingEditor> {
           suggested is String && suggested.isNotEmpty && suggested != process
               ? suggested
               : null,
+          item['running'] == true,
         ),
       );
     }
     return result;
   }
 
-  Future<void> _loadApps() async {
-    setState(() {
-      loading = true;
-      notice = null;
-      appListFailed = false;
-      _checkedRules = null; // a refresh counts the running programs again
-    });
+  /// Reads the host's app list. While the host is still reading its apps it
+  /// answers "busy": the list stays loading and is asked for again, at most
+  /// ten times, [tries] counting those asked.
+  Future<void> _loadApps([int tries = 0]) async {
+    _appsRetry?.cancel();
+    if (tries == 0) {
+      setState(() {
+        loading = true;
+        notice = null;
+        appListFailed = false;
+        _checkAgain(); // a refresh counts the running programs again
+      });
+    }
     final unknown = _RoutingApp(l10n.perAppUnknownOwner, unknownOwnerRule);
+    var waiting = false;
     try {
       // Hosts list saved rules too, "-1" among them.
       final values = (await _nativeApps(
         'routingApplications',
       )).where((app) => app.process != unknownOwnerRule).toList();
-      values.sort(_byName);
       if (mounted) {
         setState(() {
-          apps = [unknown, ...values];
-          _checkedRules = null; // the core is asked about these apps
+          final hosted = {for (final app in values) identity(app.process)};
+          apps = [
+            unknown,
+            ...values,
+            ..._added.where((app) => !hosted.contains(identity(app.process))),
+          ]..sort(_byName);
+          _checkAgain(); // the core is asked about these apps
         });
       }
-    } on Object {
-      if (mounted) {
+    } on Object catch (error) {
+      if (error is PlatformException &&
+          error.code == 'busy' &&
+          tries < 10 &&
+          mounted) {
+        waiting = true;
+        _appsRetry = Timer(
+          widget.appListRetryDelay,
+          () => _loadApps(tries + 1),
+        );
+      } else if (mounted) {
         setState(() {
-          apps = [unknown];
+          apps = [unknown, ..._added]..sort(_byName);
           appListFailed = true;
         });
       }
     } finally {
-      if (mounted) setState(() => loading = false);
+      if (mounted && !waiting) setState(() => loading = false);
     }
   }
 
-  // Checks follow the list after each change; one runs at a time.
+  /// Checks the list again at once, also one whose check failed. Call within
+  /// setState.
+  void _checkAgain() {
+    _checkedRules = null;
+    _failedRules = null;
+    _checkRetry?.cancel();
+  }
+
+  // Checks follow the list after each change; one runs at a time. A list
+  // whose check failed waits for its one retry unless it changes.
   void _ensureChecks() {
+    if (_failedRules != null && !listEquals(_failedRules, selections)) {
+      _checkRetry?.cancel();
+      _failedRules = null;
+    }
     if (widget.checkRules == null ||
         _checking ||
+        _failedRules != null ||
         listEquals(_checkedRules, selections))
       return;
     WidgetsBinding.instance.addPostFrameCallback((_) => _runChecks());
+    // Called as a check ends, outside a frame, the next one waits for one.
+    WidgetsBinding.instance.ensureVisualUpdate();
   }
 
-  Future<void> _runChecks() async {
+  Future<void> _runChecks({bool retry = false}) async {
     final check = widget.checkRules;
     final rules = List.of(selections);
     if (check == null || _checking || !mounted) return;
+    if (_failedRules != null && !retry) return;
     if (listEquals(rules, _checkedRules)) return;
-    _checking = true;
     _checkedRules = rules;
+    // The core checks no more rules than routing takes; the notice says why,
+    // and the last list's checks stay until the list is within the limit.
+    if (rules.length > 256) return;
+    _checking = true;
     try {
       final asked = rules.where((rule) => rule != unknownOwnerRule).toList();
       final listed = {
@@ -682,6 +840,7 @@ class _PerAppRoutingEditorState extends State<PerAppRoutingEditor> {
       final result = asked.isEmpty
           ? const ProcessRuleChecks({})
           : await check(asked, apps: listed);
+      _failedRules = null;
       if (mounted && listEquals(rules, _checkedRules)) {
         setState(() {
           checks = result;
@@ -698,9 +857,41 @@ class _PerAppRoutingEditorState extends State<PerAppRoutingEditor> {
           _same = const {};
         });
       }
+      // Unless a refresh asked again meanwhile, this list is checked once
+      // more after a while; the build that shows a change checks it at once.
+      if (mounted && listEquals(rules, _checkedRules)) {
+        _checkedRules = null;
+        _failedRules = rules;
+        if (!retry) {
+          _checkRetry = Timer(widget.checkRetryDelay, () {
+            if (mounted && listEquals(_failedRules, selections)) {
+              _runChecks(retry: true);
+            }
+          });
+        }
+      }
     } finally {
       _checking = false;
       if (mounted) _ensureChecks();
+    }
+  }
+
+  // The notice that the list is over the limit, while it is shown.
+  String? _overLimit;
+
+  /// Says as the list grows past 256 rules, or loses its last app while the
+  /// mode is active, that Save will refuse it; once it can be saved again,
+  /// that notice goes. Call within setState.
+  void _countChanged() {
+    if (selections.length > 256) {
+      notice = _overLimit = l10n.perAppTooManyRules(selections.length);
+    } else if (notice != null && notice == _overLimit) {
+      notice = _overLimit = null;
+    }
+    if (selections.isEmpty && mode != 'off') {
+      notice = l10n.perAppNeedsOneApp;
+    } else if (notice == l10n.perAppNeedsOneApp) {
+      notice = null;
     }
   }
 
@@ -714,23 +905,25 @@ class _PerAppRoutingEditorState extends State<PerAppRoutingEditor> {
     }
     if (index < 0) return;
     // Another rule for the same app, not the one being replaced: the core
-    // answers that a path's rule and its "exact:" rule name one app.
+    // answers that a path's rule and its "exact:" rule name one app. That
+    // rule stays, as it is written, with its own target, else this one's.
     final present = [
       for (var i = 0; i < selections.length; i++)
         if (i != index) selections[i],
-    ].any((value) => identity(value) == identity(rule));
+    ].where((value) => identity(value) == identity(rule)).firstOrNull;
     setState(() {
       final next = List.of(selections);
-      if (present) {
+      final replaced = next[index], kept = present ?? rule;
+      if (present != null) {
         next.removeAt(index);
       } else {
         next[index] = rule;
       }
-      final target = targets[old];
+      final target = targets[replaced];
       targets = {
         for (final MapEntry(:key, :value) in targets.entries)
-          if (key != old) key: value,
-        if (target != null && !targets.containsKey(rule)) rule: target,
+          if (key != replaced || key == kept) key: value,
+        if (target != null && !targets.containsKey(kept)) kept: target,
       };
       selections = next;
     });
@@ -930,9 +1123,14 @@ class _PerAppRoutingEditorState extends State<PerAppRoutingEditor> {
     } on PlatformException catch (error) {
       if (mounted)
         setState(
-          () => notice = error.code == 'launcher_application'
-              ? l10n.perAppLauncherRule
-              : l10n.perAppOperationFailed,
+          () => notice = switch (error.code) {
+            'launcher_application' => l10n.perAppLauncherRule,
+            // The file picker took none of the chosen files: too many, a
+            // path too long, or no program.
+            'invalid_applications' ||
+            'picker_failed' => l10n.perAppPickerRefused,
+            _ => l10n.perAppOperationFailed,
+          },
         );
     } on Object {
       if (mounted) setState(() => notice = l10n.perAppOperationFailed);
@@ -1053,13 +1251,19 @@ class _PerAppRoutingEditorState extends State<PerAppRoutingEditor> {
         final rule = await _connectionRule(connection);
         if (!mounted) return;
         setState(() {
-          selections = _rules([...selections, rule].join('\n'));
+          final listed = _rules([...selections, rule].join('\n'), targets);
+          selections = listed.rules;
+          targets = listed.targets;
           if (!apps.any((app) => identity(app.process) == identity(rule))) {
             apps = [...apps, _RoutingApp(_name(rule), rule)]..sort(_byName);
+            _added.add(_RoutingApp(_name(rule), rule));
           }
         });
         if (mounted) {
-          setState(() => notice = l10n.perAppConnectionAdded(_name(rule)));
+          setState(() {
+            notice = l10n.perAppConnectionAdded(_name(rule));
+            _countChanged();
+          });
         }
       });
 
@@ -1289,12 +1493,20 @@ class _PerAppRoutingEditorState extends State<PerAppRoutingEditor> {
     final values = await _nativeApps('pickRoutingApplications');
     if (!mounted) return;
     setState(() {
-      selections = _rules(
+      final listed = _rules(
         [...selections, ...values.map((app) => app.process)].join('\n'),
+        targets,
       );
+      selections = listed.rules;
+      targets = listed.targets;
       final known = apps.map((app) => identity(app.process)).toSet();
-      apps.addAll(values.where((app) => known.add(identity(app.process))));
+      final chosen = values
+          .where((app) => known.add(identity(app.process)))
+          .toList();
+      apps.addAll(chosen);
+      _added.addAll(chosen);
       apps.sort(_byName);
+      _countChanged();
     });
   });
 
@@ -1308,14 +1520,19 @@ class _PerAppRoutingEditorState extends State<PerAppRoutingEditor> {
   });
 
   void _updateRules() {
-    final values = _rules(input.text);
-    final error = PerAppProfile(platform, mode, values).validationError;
+    final listed = _rules(input.text, targets);
+    final error = PerAppProfile(
+      platform,
+      mode,
+      listed.rules,
+    ).validationErrorFor(draft.settings);
     if (error != null) {
       setState(() => notice = error);
       return;
     }
     setState(() {
-      selections = values;
+      selections = listed.rules;
+      targets = listed.targets;
       view = _AppView.picker;
       notice = null;
     });
@@ -1397,8 +1614,11 @@ class _PerAppRoutingEditorState extends State<PerAppRoutingEditor> {
     ),
   );
 
+  /// The name this editor shows for [rule]'s app.
+  String _appName(String rule) => _app(rule).name;
+
   Future<bool> _save() => _operation(() async {
-    final error = profile.validationError;
+    final error = profile.validationErrorFor(draft.settings, name: _appName);
     if (error != null) throw FormatException(error);
     await widget.onSave(draft.applyTo(widget.settings));
   });
@@ -1527,104 +1747,111 @@ class _PerAppRoutingEditorState extends State<PerAppRoutingEditor> {
     var followable = false;
     showDialog<void>(
       context: context,
-      builder: (context) => StatefulBuilder(
-        builder: (context, update) {
-          void replace(String rule) {
-            _replaceRule(current, rule);
-            update(() => current = rule);
-          }
+      // The dialog follows the editor: a check that ends while it is open,
+      // and a save that holds its switches.
+      builder: (context) => ListenableBuilder(
+        listenable: _detailsShown,
+        builder: (context, _) => StatefulBuilder(
+          builder: (context, update) {
+            void replace(String rule) {
+              _replaceRule(current, rule);
+              update(() => current = rule);
+            }
 
-          final inner = innerRule(current);
-          final included = inner != current;
-          final exact = inner.startsWith('exact:');
-          final check = checks?.rules[current];
-          final versions = check?.versions ?? const <ProcessRuleVersion>[];
-          // A rule follows when it names a build, and since it took a folder
-          // that replaced its own.
-          followable =
-              followable ||
-              exact ||
-              check?.follows == true ||
-              versions.any((version) => !version.own);
-          return AlertDialog(
-            title: Text(app.name),
-            content: SizedBox(
-              width: 480,
-              child: Column(
-                mainAxisSize: MainAxisSize.min,
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Text(
-                    platformName,
-                    style: Theme.of(context).textTheme.labelLarge,
-                  ),
-                  const SizedBox(height: 12),
-                  SelectableText(current),
-                  const SizedBox(height: 12),
-                  Text(
-                    widget.linux
-                        ? l10n.linuxRulesCaseSensitive
-                        : widget.windows
-                        ? l10n.windowsRulesCaseInsensitive
-                        : current.endsWith('.app/')
-                        ? l10n.macBundleRuleHelp
-                        : l10n.macRulesCaseSensitive,
-                  ),
-                  if (current != unknownOwnerRule) ...[
-                    const SizedBox(height: 12),
-                    SwitchListTile(
-                      key: const Key('per-app-include-children'),
-                      contentPadding: EdgeInsets.zero,
-                      title: Text(l10n.perAppIncludeChildren),
-                      subtitle: Text(l10n.perAppIncludeChildrenHelp),
-                      value: included,
-                      onChanged: enabled
-                          ? (value) =>
-                                replace(value ? 'children:$inner' : inner)
-                          : null,
+            final inner = innerRule(current);
+            final included = inner != current;
+            final exact = inner.startsWith('exact:');
+            final check = checks?.rules[current];
+            final versions = check?.versions ?? const <ProcessRuleVersion>[];
+            // A rule follows when it names a build, and since it took a folder
+            // that replaced its own.
+            followable =
+                followable ||
+                exact ||
+                check?.follows == true ||
+                versions.any((version) => !version.own);
+            return AlertDialog(
+              title: Text(app.name),
+              content: SizedBox(
+                width: 480,
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      platformName,
+                      style: Theme.of(context).textTheme.labelLarge,
                     ),
-                    if (followable)
+                    const SizedBox(height: 12),
+                    SelectableText(current),
+                    // Unidentified traffic has no name or path to spell and
+                    // starts no programs.
+                    if (current != unknownOwnerRule) ...[
+                      const SizedBox(height: 12),
+                      Text(
+                        widget.linux
+                            ? l10n.linuxRulesCaseSensitive
+                            : widget.windows
+                            ? l10n.windowsRulesCaseInsensitive
+                            : current.endsWith('.app/')
+                            ? l10n.macBundleRuleHelp
+                            : l10n.macRulesCaseSensitive,
+                      ),
+                      const SizedBox(height: 12),
                       SwitchListTile(
-                        key: const Key('per-app-follow-updates'),
+                        key: const Key('per-app-include-children'),
                         contentPadding: EdgeInsets.zero,
-                        title: Text(l10n.perAppFollowUpdates),
-                        subtitle: Column(
-                          crossAxisAlignment: CrossAxisAlignment.start,
-                          children: [
-                            Text(l10n.perAppFollowUpdatesHelp),
-                            if (!exact && versions.isNotEmpty)
-                              Text(
-                                l10n.perAppMatchesNow(
-                                  _versionLabels(rulePath(current), [
-                                    for (final version in versions)
-                                      version.path,
-                                  ]).join(', '),
-                                ),
-                              ),
-                          ],
-                        ),
-                        value: !exact,
+                        title: Text(l10n.perAppIncludeChildren),
+                        subtitle: Text(l10n.perAppIncludeChildrenHelp),
+                        value: included,
                         onChanged: enabled
-                            ? (value) => replace(
-                                value
-                                    ? '${included ? 'children:' : ''}'
-                                          '${rulePath(current)}'
-                                    : _exactRule(current),
-                              )
+                            ? (value) =>
+                                  replace(value ? 'children:$inner' : inner)
                             : null,
                       ),
+                      if (followable)
+                        SwitchListTile(
+                          key: const Key('per-app-follow-updates'),
+                          contentPadding: EdgeInsets.zero,
+                          title: Text(l10n.perAppFollowUpdates),
+                          subtitle: Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              Text(l10n.perAppFollowUpdatesHelp),
+                              if (!exact && versions.isNotEmpty)
+                                Text(
+                                  l10n.perAppMatchesNow(
+                                    _versionLabels(rulePath(current), [
+                                      for (final version in versions)
+                                        version.path,
+                                    ]).join(', '),
+                                  ),
+                                ),
+                            ],
+                          ),
+                          value: !exact,
+                          onChanged: enabled
+                              ? (value) => replace(
+                                  value
+                                      ? '${included ? 'children:' : ''}'
+                                            '${rulePath(current)}'
+                                      : _exactRule(current),
+                                )
+                              : null,
+                        ),
+                    ],
                   ],
-                ],
+                ),
               ),
-            ),
-            actions: [
-              TextButton(
-                onPressed: () => Navigator.pop(context),
-                child: Text(l10n.done),
-              ),
-            ],
-          );
-        },
+              actions: [
+                TextButton(
+                  onPressed: enabled ? () => Navigator.pop(context) : null,
+                  child: Text(l10n.done),
+                ),
+              ],
+            );
+          },
+        ),
       ),
     );
   }
@@ -1653,6 +1880,7 @@ class _PerAppRoutingEditorState extends State<PerAppRoutingEditor> {
       onPressed: enabled
           ? () {
               search.clear();
+              _group = _AppGroup.apps; // the list opens on the installed apps
               _show(_AppView.picker);
             }
           : null,
@@ -1667,11 +1895,17 @@ class _PerAppRoutingEditorState extends State<PerAppRoutingEditor> {
         tooltip: l10n.removeApp(app.name),
         icon: const Icon(CupertinoIcons.xmark, size: 16),
         onPressed: enabled
-            ? () => setState(
-                () => selections.removeWhere(
-                  (value) => identity(value) == identity(app.process),
-                ),
-              )
+            ? () => setState(() {
+                bool same(String value) =>
+                    identity(value) == identity(app.process);
+                selections.removeWhere(same);
+                // Added again, the app follows the mode.
+                targets = {
+                  for (final MapEntry(:key, :value) in targets.entries)
+                    if (!same(key)) key: value,
+                };
+                _countChanged();
+              })
             : null,
       );
       if (!narrow) {
@@ -1773,7 +2007,13 @@ class _PerAppRoutingEditorState extends State<PerAppRoutingEditor> {
                   ),
                 ],
                 onChanged: enabled
-                    ? (value) => setState(() => mode = value!)
+                    ? (value) => setState(() {
+                        mode = value!;
+                        // Off needs no app.
+                        if (mode == 'off' && notice == l10n.perAppNeedsOneApp) {
+                          notice = null;
+                        }
+                      })
                     : null,
               ),
             ),
@@ -1896,11 +2136,30 @@ class _PerAppRoutingEditorState extends State<PerAppRoutingEditor> {
         catalog[at] = app;
       }
     }
-    final visible = catalog
+    final matches = catalog
         .where(
           (app) => '${app.name} ${app.process}'.toLowerCase().contains(query),
         )
         .toList();
+    // A search looks in every group. When the chosen group has no match, the
+    // first one that has is shown.
+    final counts = {for (final group in _AppGroup.values) group: 0};
+    for (final app in matches) {
+      counts.update(_groupOf(app), (count) => count + 1);
+    }
+    final present = _AppGroup.values
+        .where((group) => catalog.any((app) => _groupOf(app) == group))
+        .toList();
+    final shown = counts[_group]! > 0
+        ? _group
+        : _AppGroup.values.firstWhere(
+            (group) => counts[group]! > 0,
+            orElse: () => _group,
+          );
+    final grouped = present.length > 1;
+    final visible = grouped
+        ? matches.where((app) => _groupOf(app) == shown).toList()
+        : matches;
     final selected = selections.map(row).toSet();
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
@@ -1929,10 +2188,43 @@ class _PerAppRoutingEditorState extends State<PerAppRoutingEditor> {
           ],
         ),
         const SizedBox(height: 16),
-        Text(
-          l10n.installedAndRunningApps,
-          style: Theme.of(context).textTheme.labelLarge,
-        ),
+        if (grouped)
+          Wrap(
+            spacing: 8,
+            runSpacing: 4,
+            children: [
+              for (final group in present)
+                ChoiceChip(
+                  key: Key('per-app-group:${group.name}'),
+                  selected: group == shown,
+                  label: Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Text(switch (group) {
+                        _AppGroup.apps => l10n.perAppGroupApps,
+                        _AppGroup.running => l10n.perAppGroupRunning,
+                        _AppGroup.services => l10n.perAppGroupServices,
+                      }),
+                      const SizedBox(width: 6),
+                      Text(
+                        '${counts[group]}',
+                        style: Theme.of(context).textTheme.labelSmall?.copyWith(
+                          color: Theme.of(context).colorScheme.onSurfaceVariant,
+                        ),
+                      ),
+                    ],
+                  ),
+                  onSelected: enabled && counts[group]! > 0
+                      ? (_) => setState(() => _group = group)
+                      : null,
+                ),
+            ],
+          )
+        else
+          Text(
+            l10n.installedAndRunningApps,
+            style: Theme.of(context).textTheme.labelLarge,
+          ),
         const SizedBox(height: 8),
         if (loading) const LinearProgressIndicator(),
         SizedBox(
@@ -1963,7 +2255,18 @@ class _PerAppRoutingEditorState extends State<PerAppRoutingEditor> {
                               selections.removeWhere(
                                 (p) => row(p) == row(app.process),
                               );
-                              if (checked == true) selections.add(app.process);
+                              if (checked == true) {
+                                selections.add(app.process);
+                              } else {
+                                // Ticked again, the app follows the mode.
+                                targets = {
+                                  for (final MapEntry(:key, :value)
+                                      in targets.entries)
+                                    if (row(key) != row(app.process))
+                                      key: value,
+                                };
+                              }
+                              _countChanged();
                             })
                           : null,
                     );
@@ -2133,6 +2436,7 @@ class _PerAppRoutingEditorState extends State<PerAppRoutingEditor> {
                       ];
                       _preset = null;
                       _presetChosen = null;
+                      _countChanged();
                     })
                   : null,
               child: Text(l10n.perAppAddPresetApps(chosen.length)),
@@ -2188,7 +2492,7 @@ class _PerAppRoutingEditorState extends State<PerAppRoutingEditor> {
             enabled: enabled,
             minLines: 5,
             maxLines: 10,
-            maxLength: rules ? 262400 : 524288,
+            maxLength: rules ? 262400 : PerAppProfile.maxBytes,
             decoration: InputDecoration(
               labelText: rules
                   ? l10n.executableNamesOrPaths
@@ -2218,12 +2522,20 @@ class _PerAppRoutingEditorState extends State<PerAppRoutingEditor> {
                               input.text,
                               platform: platform,
                             );
+                            // Read as data; these settings' ports count.
+                            final error = imported.validationErrorFor(
+                              draft.settings,
+                              name: _appName,
+                            );
+                            if (error != null) throw FormatException(error);
+                            final listed = _rules(
+                              imported.processes.join('\n'),
+                              imported.targets,
+                            );
                             setState(() {
                               mode = imported.mode;
-                              selections = _rules(
-                                imported.processes.join('\n'),
-                              );
-                              targets = Map.of(imported.targets);
+                              selections = listed.rules;
+                              targets = listed.targets;
                               view = _AppView.picker;
                               notice = l10n.perAppProfileLoaded(platformName);
                             });
@@ -2237,20 +2549,29 @@ class _PerAppRoutingEditorState extends State<PerAppRoutingEditor> {
   }
 
   @override
-  Widget build(BuildContext context) => FocusTraversalGroup(
-    child: Column(
-      crossAxisAlignment: CrossAxisAlignment.start,
-      children: [
-        switch (view) {
-          _AppView.selected => _selected(),
-          _AppView.picker => _picker(),
-          _AppView.connections => _connectionsView(),
-          _ => _tool(),
-        },
-        // The selected-apps view shows it next to Add apps.
-        if (view != _AppView.selected) _appListNotice(),
-        _notice(),
-      ],
-    ),
-  );
+  Widget build(BuildContext context) {
+    // An open Details dialog is rebuilt after this frame, not within it.
+    final shown = (enabled, checks);
+    if (shown != _detailsShown.value) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted) _detailsShown.value = (enabled, checks);
+      });
+    }
+    return FocusTraversalGroup(
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          switch (view) {
+            _AppView.selected => _selected(),
+            _AppView.picker => _picker(),
+            _AppView.connections => _connectionsView(),
+            _ => _tool(),
+          },
+          // The selected-apps view shows it next to Add apps.
+          if (view != _AppView.selected) _appListNotice(),
+          _notice(),
+        ],
+      ),
+    );
+  }
 }

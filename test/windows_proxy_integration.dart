@@ -3395,6 +3395,202 @@ rules:
     },
   );
 
+  // Holds [port] in another program until the returned function, or the
+  // test's end, releases it. Within this process the Dart VM refuses a second
+  // bind itself, without the OS error a user would get.
+  Future<Future<void> Function()> holdPort(int port) async {
+    final holder = await Process.start(python, [
+      '-c',
+      "import socket, sys; s = socket.socket(); s.bind(('127.0.0.1', $port)); "
+          "s.listen(); print('ready', flush=True); sys.stdin.read()",
+    ]);
+    unawaited(holder.stderr.drain<void>());
+    Future<void> release() async {
+      holder.kill();
+      await holder.exitCode;
+    }
+
+    addTearDown(release);
+    expect(
+      await holder.stdout
+          .transform(utf8.decoder)
+          .transform(const LineSplitter())
+          .first
+          .timeout(const Duration(seconds: 10)),
+      'ready',
+    );
+    return release;
+  }
+
+  // F-26: Windows had reserved the default ports for Hyper-V, WSL or Docker.
+  // Connect failed with a code alone and the log stayed empty.
+  for (final http in [false, true]) {
+    test(
+      'a ${http ? 'HTTP' : 'SOCKS'} port another program holds fails Connect naming it',
+      () async {
+        await prepare();
+        final settings = await backend.control.tunnelSettings();
+        expect(settings.httpInboundEnabled, isTrue);
+        final port = http ? settings.httpPort : settings.socksPort;
+        final release = await holdPort(port);
+        final before = launches;
+        await expectLater(
+          backend.control.connect(),
+          throwsA(
+            isA<PlatformException>()
+                .having((e) => e.code, 'code', 'listener_unavailable')
+                .having((e) => e.details, 'details', port)
+                .having((e) => e.message, 'message', 'taken'),
+          ),
+        );
+        expect(launches, before, reason: 'the port is checked before launch');
+        expect(await backend.control.state(), 'failed');
+        // One line per failed start, with the OS error.
+        final code = Platform.isWindows
+            ? 10048
+            : Platform.isLinux
+            ? 98
+            : 48;
+        expect(
+          [
+            for (final line
+                in (await backend.control.readLogs())['entries']! as List)
+              if ((catalogMap(line)['text']! as String).contains('$port'))
+                [catalogMap(line)['level'], catalogMap(line)['text']],
+          ],
+          [
+            [
+              'error',
+              'Local proxy port $port cannot be used: taken (OS error $code).',
+            ],
+          ],
+        );
+        await release();
+        expect(await backend.control.connect(), 'connected');
+        await checkSocks(settings.socksPort, target.port);
+      },
+    );
+  }
+
+  // F-26: recovery retried such a port every minute for hours (497 attempts)
+  // and ended "exhausted", which named neither the port nor why. The program
+  // holding it can exit at any time, so recovery keeps its schedule; its
+  // status names the port, and the log says why once.
+  test(
+    'recovery keeps retrying a held local port and connects once it is free',
+    () async {
+      await backend.dispose();
+      backend = createBackend(
+        automationProbeSeconds: 2,
+        automationRetrySeconds: 1,
+      );
+      // A backup, so a move to it would show. Nothing listens on port 1.
+      final backup = Uri.parse(
+        profile,
+      ).replace(port: 1, fragment: 'Backup').toString();
+      final imported = await backend.control.importClientProfiles(
+        content: '$profile\n$backup',
+      );
+      final group = imported.snapshot.subscriptions.single;
+      final primary = group.nodes.singleWhere((n) => n.name == 'Fixture').id;
+      final other = group.nodes.singleWhere((n) => n.name == 'Backup').id;
+      await backend.control.selectNode(primary);
+      await backend.control.configureAutomation(
+        AutomationConfiguration(
+          enabled: true,
+          policy: AutomationSelectionPolicy.orderedFallback,
+          subscriptionId: group.id,
+          nodeIds: [primary, other],
+          targets: [
+            AutomationTarget(
+              id: 'fixture',
+              url: 'http://127.0.0.1:${target.port}/fixture',
+              expectedStatus: 200,
+              expectedBody: body,
+            ),
+          ],
+        ),
+      );
+      final settings = await backend.control.tunnelSettings();
+      final release = await holdPort(settings.socksPort);
+      // The saved connection at the next start, as after a reboot: nobody
+      // presses Connect.
+      await backend.dispose();
+      storedCatalog!['committed'] = {
+        ...catalogMap(storedCatalog!['committed']),
+        'connectionIntent': true,
+      };
+      backend = createBackend(
+        automationProbeSeconds: 2,
+        automationRetrySeconds: 1,
+      );
+      Future<Map<String, Object?>> statusOnce(
+        bool Function(Map<String, Object?> status) reached,
+      ) async {
+        for (var i = 0; i < 150; i++) {
+          final status = await backend.control.automationStatus();
+          if (reached(status)) return status;
+          await Future<void>.delayed(const Duration(milliseconds: 100));
+        }
+        fail(
+          'recovery did not get there: '
+          '${await backend.control.automationStatus()}',
+        );
+      }
+
+      // Two attempts failed one second apart, and the next is due in four.
+      final status = await statusOnce(
+        (status) =>
+            (status['attempts']! as int) >= 2 && status['pendingRetry'] == true,
+      );
+      expect(status['attempts'], 2);
+      expect(status['status'], 'listener_unavailable');
+      expect(status['listener'], {
+        'port': settings.socksPort,
+        'reason': 'taken',
+      });
+      expect(await backend.control.state(), 'failed');
+      expect((await backend.control.subscriptions()).selectedNodeId, primary);
+      final code = Platform.isWindows
+          ? 10048
+          : Platform.isLinux
+          ? 98
+          : 48;
+      expect(
+        [
+          for (final line
+              in (await backend.control.readLogs())['entries']! as List)
+            if ((catalogMap(line)['text']! as String).contains(
+              '${settings.socksPort}',
+            ))
+              [catalogMap(line)['level'], catalogMap(line)['text']],
+        ],
+        [
+          [
+            'error',
+            'Local proxy port ${settings.socksPort} cannot be used: taken '
+                '(OS error $code).',
+          ],
+        ],
+        reason: 'one line for the streak, not one per attempt',
+      );
+
+      // The program holding it exits, and the next attempt connects.
+      await release();
+      await statusOnce((status) => !status.containsKey('listener'));
+      for (
+        var i = 0;
+        i < 150 && await backend.control.state() != 'connected';
+        i++
+      )
+        await Future<void>.delayed(const Duration(milliseconds: 100));
+      expect(await backend.control.state(), 'connected');
+      await checkSocks(settings.socksPort, target.port);
+      expect((await backend.control.subscriptions()).selectedNodeId, primary);
+    },
+    timeout: const Timeout(Duration(seconds: 120)),
+  );
+
   test(
     'unexpected helper death clears connected state and permits explicit retry',
     () async {

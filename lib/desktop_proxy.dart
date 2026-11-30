@@ -223,10 +223,10 @@ final class DesktopProxy {
   // The addresses each server name last resolved to, for starts under a kept
   // kill switch.
   final _hostAddresses = <String, List<InternetAddress>>{};
-  // Where the OS proxy was last sent, and whether the last start found a
-  // listener port taken by another program.
+  // Where the OS proxy was last sent, and the listener port the last start
+  // could not use, with why.
   int? _proxyPort;
-  var _listenerTaken = false;
+  ({int port, String reason})? _listenerFailure;
   Future<CatalogMap>? _disconnecting;
   Future<Process>? _process, _lease;
   StreamIterator<List<int>>? _leaseOutput;
@@ -933,7 +933,7 @@ final class DesktopProxy {
           'connecting' => _proxyPort != null,
           // Never a port another program holds: the setting would hand it
           // this user's traffic.
-          'failed' => settings.blockWithoutVPN && !_listenerTaken,
+          'failed' => settings.blockWithoutVPN && _listenerFailure == null,
           _ => false,
         };
     final code = await _systemProxy?.sync(

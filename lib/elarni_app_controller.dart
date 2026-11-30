@@ -21,7 +21,11 @@ extension _HomeController on _ElarniHomeState {
 
   void _recordIssue(ConnectionIssue issue) {
     _message = issue.description;
-    if (_recentIssues.isEmpty || _recentIssues.last.code != issue.code) {
+    // A repeated issue keeps one line, in its latest words: a local port
+    // failure names the port that fails now.
+    if (_recentIssues.lastOrNull?.code == issue.code) {
+      _recentIssues.last = issue;
+    } else {
       _recentIssues.add(issue);
       if (_recentIssues.length > 8) _recentIssues.removeAt(0);
     }
@@ -124,7 +128,8 @@ extension _HomeController on _ElarniHomeState {
     try {
       final value = await widget.tunnelControl.automationStatus();
       if (!mounted || revision != _stateRevision) return;
-      final changed = value['status'] != _automation['status'];
+      final previous = _automation;
+      final changed = value['status'] != previous['status'];
       // The age grows every poll; the page shows only whether it is under 90 s.
       Map<String, Object?> shown(Map<String, Object?> status) => {
         ...status,
@@ -135,6 +140,19 @@ extension _HomeController on _ElarniHomeState {
       };
       if (!_sameJson(shown(value), shown(_automation)))
         _set(() => _automation = value);
+      // A connect the window did not start (a saved connection, recovery)
+      // failed on a local port; only this status says which one and why.
+      // Recovery retries it, so the window says so when the port or why
+      // first shows, not at every retry.
+      if (value['listener'] case final Map listener
+          when previous['listener'] is! Map ||
+              (previous['listener']! as Map)['port'] != listener['port'] ||
+              (previous['listener']! as Map)['reason'] != listener['reason'])
+        _set(
+          () => _recordIssue(
+            ConnectionIssue.listenerPort(listener['port'], listener['reason']),
+          ),
+        );
       if (changed && value['status'] == 'selected')
         await _refreshSubscriptions();
     } on Object {
@@ -862,7 +880,13 @@ extension _HomeController on _ElarniHomeState {
     }
   }
 
-  Future<bool> _saveSettings(TunnelSettings value) async {
+  /// Saves [value] and tells whether it was saved. A refusal is said over the
+  /// page, or given to [refused] instead, whose caller says it where the
+  /// edit is.
+  Future<bool> _saveSettings(
+    TunnelSettings value, {
+    void Function(ConnectionIssue issue)? refused,
+  }) async {
     if (!_settingsLoaded) {
       // The change was made on defaults; show the stored settings instead.
       await _refreshSettings();
@@ -885,19 +909,21 @@ extension _HomeController on _ElarniHomeState {
     } on Object catch (error) {
       if (mounted) {
         final issue = ConnectionIssue.from(error);
-        _set(
-          // An occupied port says which setting to change on its own; it is
-          // named when the platform says which one (macOS).
-          () => _message =
-              error is PlatformException && error.code == 'listener_unavailable'
-              ? switch (error.details) {
-                  final int port => l10n.issueListenerPortUnavailable(port),
-                  _ => issue.description,
-                }
-              : issue.code == 'operation_failed'
-              ? l10n.settingNotAppliedCheck
-              : l10n.settingNotApplied(issue.description),
-        );
+        if (refused != null) {
+          refused(issue);
+        } else {
+          _set(
+            // An occupied port says which setting to change on its own; it is
+            // named when the platform says which one.
+            () => _message =
+                error is PlatformException &&
+                    error.code == 'listener_unavailable'
+                ? issue.description
+                : issue.code == 'operation_failed'
+                ? l10n.settingNotAppliedCheck
+                : l10n.settingNotApplied(issue.description),
+          );
+        }
       }
       await _refreshSettings();
       return false;
@@ -1001,8 +1027,8 @@ extension _HomeController on _ElarniHomeState {
   }
 
   /// Leaving the per-app page saves its unsaved edits first, as "Save changes"
-  /// does. Edits that cannot be saved keep the page open, where the editor
-  /// says why; Cancel drops them.
+  /// does; so do an import, which lands on Home, and a quit. Edits that cannot
+  /// be saved keep the page open, where the editor says why; Cancel drops them.
   Future<bool> _leavePerApp() async {
     final draft = _perAppDraft;
     if (_page != DesktopPage.routing || _routingTab != 1) return true;
@@ -1352,6 +1378,8 @@ extension _HomeController on _ElarniHomeState {
 
   Future<void> _importProfiles(String source) async {
     if (_busy) return;
+    // Before the clipboard is read or a file is asked for.
+    if (!await _leavePerApp() || !mounted || _busy) return;
     _set(() {
       _busy = _importing = true;
       _message = null;

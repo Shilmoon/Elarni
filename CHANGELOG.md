@@ -9,6 +9,11 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
 - Elarni has a website, <https://elarni.app>. The README links it, shows the desktop and Android
   apps in one screenshot, says in its first line what Elarni is, and names the platforms that have
   a published build.
+- The app list of desktop per-app routing shows one group at a time, with a tab and a count for
+  each: **Apps**, the installed apps, which it opens on; **Running**, programs that run but are not
+  installed apps; and on Windows **Services**. It used to mix them in one A to Z list, with every
+  running Windows service among the apps. A search looks in every group and shows the first one
+  with a match. On Windows an installed app that is running is listed under its Start menu name.
 - For contributors: the Supply chain checks run on a pull request only when it changes the locked
   dependencies, the Go version or the Gradle wrapper, and daily on `main` instead of weekly. A
   newly published advisory used to fail every open pull request, whatever it changed.
@@ -112,6 +117,40 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
   Every connection the proxy opened was sent back to it, about 700 a second, until something ran
   out. Its connections, and those of other copies of the same program, now follow the rule for
   apps that are not listed, and the log says so.
+- Windows and Linux name the local proxy port that cannot be used, and why: Windows refuses ports
+  in the ranges Hyper-V, WSL or Docker reserve, which can include the default ports, and ports
+  another program holds. Connect, saved connections that start with Elarni, Troubleshoot
+  connection and the log now say which port and where to change it, instead of only that a port
+  is unavailable.
+- Desktop per-app routing keeps an app's target when two spellings of its rule become one. On
+  Windows, where rules ignore letter case, a pasted routing profile that listed `Browser.exe` and
+  `browser.exe` kept the first and dropped a Block written for the second, so in "Bypass selected"
+  the app went direct; "Edit executable rules", "Choose app file" and a suggested rule dropped
+  such a target too. A copied routing profile also loads back now: up to 2 MB is read, where 256
+  long rules with their targets passed 512 KB and were refused.
+- **The desktop per-app editor says why it does not take a list, next to the list.** Save and a
+  pasted routing profile check a local proxy against the ports Elarni listens on and name the app
+  whose proxy is on one of them: with SOCKS moved to 1080, Save refused a proxy on 10890, while
+  one on the new port passed the editor and was refused afterwards. A 257th rule is said when it
+  is added and the rule checks shown stay, where they vanished without a word; a file choice the
+  system refused says which files can be added; and a save that was refused says why in the
+  editor, once, instead of "The operation failed. Try again" there and a second message over the
+  page. The proxy dialog says that an HTTP proxy carries no UDP, and on Windows and Linux Export
+  diagnostics keeps the codes of missing routing data and of a missing per-app server instead of
+  "operation failed".
+- Import, Quit and an update that restarts the app no longer lose unsaved per-app routing edits on
+  the desktop. They save the list first, as leaving the page does; a list that cannot be saved
+  stops them and keeps the page open with the reason, the window is shown when a Quit from the
+  tray or menu bar is stopped, and the update waits for Install or Restart. An import opened Home,
+  and a quit or an update ended the app, and the edits were gone without a word. On Linux, closing
+  the window after such a stopped Quit hides it to the tray again instead of quitting.
+- The desktop per-app editor keeps up while its lists change. It waits for an app list that
+  Windows is still reading instead of calling it unavailable, checks the rules again after a
+  check failed, keeps the names of apps added from a file or a connection when the app list
+  arrives, and an open Details shows a check that ends and holds its switches during a save. A
+  removed app no longer gets its old target back when it is added again, removing the last app
+  says at once that an active mode needs one, and Details of Unidentified traffic no longer shows
+  help meant for programs.
 - For contributors: the path-change burst tests of Hysteria, gRPC and TUIC
   (`TestBurstOfPathChangesRetiresOnceMore`) no longer fail on a runner whose timers run late.
   They sent ten signals over 90% of one check whatever the time taken, and a signal sent after

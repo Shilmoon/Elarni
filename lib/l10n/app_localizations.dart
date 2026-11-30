@@ -554,6 +554,12 @@ abstract class AppLocalizations {
   /// **'Port {port} is occupied or unavailable. Choose another listener port.'**
   String issueListenerPortUnavailable(int port);
 
+  /// No description provided for @issueListenerPortReserved.
+  ///
+  /// In en, this message translates to:
+  /// **'Windows refused local port {port}: it is in a reserved port range (Hyper-V, WSL and Docker reserve them) or another program holds it for itself. Choose another port in Settings › Connection, under Local proxy.'**
+  String issueListenerPortReserved(int port);
+
   /// No description provided for @issueListenerUnavailable.
   ///
   /// In en, this message translates to:
@@ -751,6 +757,12 @@ abstract class AppLocalizations {
   /// In en, this message translates to:
   /// **'That is Elarni\'s own proxy port. Use the other app\'s port.'**
   String get proxyIsOwnPort;
+
+  /// No description provided for @proxyHttpNoUdp.
+  ///
+  /// In en, this message translates to:
+  /// **'An HTTP proxy carries no UDP: this app\'s UDP traffic (calls, QUIC) is dropped.'**
+  String get proxyHttpNoUdp;
 
   /// No description provided for @routeEnforcementWithIncludeAll.
   ///
@@ -1334,6 +1346,24 @@ abstract class AppLocalizations {
   /// **'Installed and running apps'**
   String get installedAndRunningApps;
 
+  /// No description provided for @perAppGroupApps.
+  ///
+  /// In en, this message translates to:
+  /// **'Apps'**
+  String get perAppGroupApps;
+
+  /// No description provided for @perAppGroupRunning.
+  ///
+  /// In en, this message translates to:
+  /// **'Running'**
+  String get perAppGroupRunning;
+
+  /// No description provided for @perAppGroupServices.
+  ///
+  /// In en, this message translates to:
+  /// **'Services'**
+  String get perAppGroupServices;
+
   /// No description provided for @refreshAppList.
   ///
   /// In en, this message translates to:
@@ -1571,7 +1601,7 @@ abstract class AppLocalizations {
   /// No description provided for @perAppProfileTooLarge.
   ///
   /// In en, this message translates to:
-  /// **'The profile exceeds 512 KB.'**
+  /// **'The profile exceeds 2 MB.'**
   String get perAppProfileTooLarge;
 
   /// No description provided for @perAppUnixPathsOnWindows.
@@ -1711,6 +1741,36 @@ abstract class AppLocalizations {
   /// In en, this message translates to:
   /// **'Use a supported mode and up to 256 names or paths, each at most 1024 bytes without control characters, with targets only for listed apps. An active mode needs at least one app.'**
   String get perAppInvalidProfile;
+
+  /// No description provided for @perAppNeedsOneApp.
+  ///
+  /// In en, this message translates to:
+  /// **'Add at least one app, or set the mode to Off.'**
+  String get perAppNeedsOneApp;
+
+  /// No description provided for @perAppTooManyRules.
+  ///
+  /// In en, this message translates to:
+  /// **'This list has {count} names or paths; the limit is 256. Remove some to save.'**
+  String perAppTooManyRules(int count);
+
+  /// No description provided for @perAppTargetOwnPort.
+  ///
+  /// In en, this message translates to:
+  /// **'{app}: the proxy address is Elarni\'s own proxy port. Use the other app\'s port.'**
+  String perAppTargetOwnPort(String app);
+
+  /// No description provided for @perAppPickerRefused.
+  ///
+  /// In en, this message translates to:
+  /// **'Those files could not be added. Choose up to 256 program files at a time, each with a path of at most 1024 bytes.'**
+  String get perAppPickerRefused;
+
+  /// No description provided for @perAppNotSaved.
+  ///
+  /// In en, this message translates to:
+  /// **'Not saved. {reason} Your draft is kept.'**
+  String perAppNotSaved(String reason);
 
   /// No description provided for @perAppUnsupportedPlatform.
   ///

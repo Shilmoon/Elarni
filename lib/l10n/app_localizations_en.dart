@@ -290,6 +290,11 @@ class AppLocalizationsEn extends AppLocalizations {
   }
 
   @override
+  String issueListenerPortReserved(int port) {
+    return 'Windows refused local port $port: it is in a reserved port range (Hyper-V, WSL and Docker reserve them) or another program holds it for itself. Choose another port in Settings › Connection, under Local proxy.';
+  }
+
+  @override
   String get issueListenerUnavailable =>
       'A local proxy port is occupied or unavailable.';
 
@@ -405,6 +410,10 @@ class AppLocalizationsEn extends AppLocalizations {
   @override
   String get proxyIsOwnPort =>
       'That is Elarni\'s own proxy port. Use the other app\'s port.';
+
+  @override
+  String get proxyHttpNoUdp =>
+      'An HTTP proxy carries no UDP: this app\'s UDP traffic (calls, QUIC) is dropped.';
 
   @override
   String get routeEnforcementWithIncludeAll =>
@@ -749,6 +758,15 @@ class AppLocalizationsEn extends AppLocalizations {
   String get installedAndRunningApps => 'Installed and running apps';
 
   @override
+  String get perAppGroupApps => 'Apps';
+
+  @override
+  String get perAppGroupRunning => 'Running';
+
+  @override
+  String get perAppGroupServices => 'Services';
+
+  @override
   String get refreshAppList => 'Refresh app list';
 
   @override
@@ -888,7 +906,7 @@ class AppLocalizationsEn extends AppLocalizations {
   String get perAppUnsupportedProfile => 'Unsupported per-app routing profile.';
 
   @override
-  String get perAppProfileTooLarge => 'The profile exceeds 512 KB.';
+  String get perAppProfileTooLarge => 'The profile exceeds 2 MB.';
 
   @override
   String get perAppUnixPathsOnWindows =>
@@ -982,6 +1000,29 @@ class AppLocalizationsEn extends AppLocalizations {
   @override
   String get perAppInvalidProfile =>
       'Use a supported mode and up to 256 names or paths, each at most 1024 bytes without control characters, with targets only for listed apps. An active mode needs at least one app.';
+
+  @override
+  String get perAppNeedsOneApp =>
+      'Add at least one app, or set the mode to Off.';
+
+  @override
+  String perAppTooManyRules(int count) {
+    return 'This list has $count names or paths; the limit is 256. Remove some to save.';
+  }
+
+  @override
+  String perAppTargetOwnPort(String app) {
+    return '$app: the proxy address is Elarni\'s own proxy port. Use the other app\'s port.';
+  }
+
+  @override
+  String get perAppPickerRefused =>
+      'Those files could not be added. Choose up to 256 program files at a time, each with a path of at most 1024 bytes.';
+
+  @override
+  String perAppNotSaved(String reason) {
+    return 'Not saved. $reason Your draft is kept.';
+  }
 
   @override
   String get perAppUnsupportedPlatform => 'Unsupported profile platform.';

@@ -83,6 +83,14 @@
       }
     }
   },
+  "issueListenerPortReserved": "Windows refused local port {port}: it is in a reserved port range (Hyper-V, WSL and Docker reserve them) or another program holds it for itself. Choose another port in Settings › Connection, under Local proxy.",
+  "@issueListenerPortReserved": {
+    "placeholders": {
+      "port": {
+        "type": "int"
+      }
+    }
+  },
   "issueListenerUnavailable": "A local proxy port is occupied or unavailable.",
   "issueVpnConfigurationFailedRemedy": "Review VPN permissions in system settings, then retry.",
   "issueVpnConfigurationFailed": "The system could not prepare the VPN.",
@@ -130,6 +138,7 @@
   "proxyNeedsPort": "Add the proxy port, such as 127.0.0.1:1080.",
   "proxyAddressOnly": "Use only the address and port, without a login or path.",
   "proxyIsOwnPort": "That is Elarni's own proxy port. Use the other app's port.",
+  "proxyHttpNoUdp": "An HTTP proxy carries no UDP: this app's UDP traffic (calls, QUIC) is dropped.",
   "routeEnforcementWithIncludeAll": "Enforce tunnel routes cannot be combined with Include all networks. Turn one of them off.",
   "routeEnforcementWithBlock": "Enforce tunnel routes cannot be combined with the kill switch. Turn one of them off.",
   "routeEnforcementDefaultRoutes": "Enforce tunnel routes needs specific included routes. Replace 0.0.0.0/0 and ::/0 with specific routes, or turn enforcement off.",
@@ -321,6 +330,9 @@
   "noAppsFound": "No apps found. Choose an app file below.",
   "loadingApps": "Loading apps…",
   "installedAndRunningApps": "Installed and running apps",
+  "perAppGroupApps": "Apps",
+  "perAppGroupRunning": "Running",
+  "perAppGroupServices": "Services",
   "refreshAppList": "Refresh app list",
   "searchApps": "Search apps",
   "addApps": "Add apps",
@@ -391,7 +403,7 @@
     }
   },
   "perAppUnsupportedProfile": "Unsupported per-app routing profile.",
-  "perAppProfileTooLarge": "The profile exceeds 512 KB.",
+  "perAppProfileTooLarge": "The profile exceeds 2 MB.",
   "perAppUnixPathsOnWindows": "macOS or Unix executable paths cannot be used in a Windows profile. Select the apps on this PC.",
   "perAppMacBundlesOnLinux": "macOS app bundles cannot be used in a Linux profile. Select the Linux executables.",
   "perAppWindowsPathsElsewhere": "Windows executable paths cannot be used in a {platform} profile. Select the apps on this device.",
@@ -450,6 +462,32 @@
   },
   "perAppAndroidPackages": "Use Android package names such as com.example.app. Select the apps on this device.",
   "perAppInvalidProfile": "Use a supported mode and up to 256 names or paths, each at most 1024 bytes without control characters, with targets only for listed apps. An active mode needs at least one app.",
+  "perAppNeedsOneApp": "Add at least one app, or set the mode to Off.",
+  "perAppTooManyRules": "This list has {count} names or paths; the limit is 256. Remove some to save.",
+  "@perAppTooManyRules": {
+    "placeholders": {
+      "count": {
+        "type": "int"
+      }
+    }
+  },
+  "perAppTargetOwnPort": "{app}: the proxy address is Elarni's own proxy port. Use the other app's port.",
+  "@perAppTargetOwnPort": {
+    "placeholders": {
+      "app": {
+        "type": "String"
+      }
+    }
+  },
+  "perAppPickerRefused": "Those files could not be added. Choose up to 256 program files at a time, each with a path of at most 1024 bytes.",
+  "perAppNotSaved": "Not saved. {reason} Your draft is kept.",
+  "@perAppNotSaved": {
+    "placeholders": {
+      "reason": {
+        "type": "String"
+      }
+    }
+  },
   "perAppUnsupportedPlatform": "Unsupported profile platform.",
   "targetBlock": "Block",
   "validateAndSave": "Validate and save",

@@ -13,6 +13,11 @@ import 'package:elarni/strings.dart' show appLocale;
 import 'package:elarni/tunnel_channel.dart';
 import 'support/fake_tunnel_control.dart';
 
+const reservedPort10890 =
+    'Windows refused local port 10890: it is in a reserved port range '
+    '(Hyper-V, WSL and Docker reserve them) or another program holds it for '
+    'itself. Choose another port in Settings › Connection, under Local proxy.';
+
 Future<void> pumpApp(
   WidgetTester tester,
   FakeTunnelControl control, {
@@ -2676,6 +2681,237 @@ void main() {
     await tester.tap(find.text('Enable fragmentation'));
     await tester.pumpAndSettle();
     expect(find.text(named), findsOneWidget);
+    // Windows and Linux send the port and why it cannot be used.
+    control.onUpdate = (_) async => throw PlatformException(
+      code: 'listener_unavailable',
+      message: 'taken',
+      details: 10808,
+    );
+    await tester.tap(find.text('Enable fragmentation'));
+    await tester.pumpAndSettle();
+    expect(find.text(named), findsOneWidget);
+    control.onUpdate = (_) async => throw PlatformException(
+      code: 'listener_unavailable',
+      message: 'reserved',
+      details: 10890,
+    );
+    await tester.tap(find.text('Enable fragmentation'));
+    await tester.pumpAndSettle();
+    expect(find.text(reservedPort10890), findsOneWidget);
+  });
+
+  // A refused per-app save said "Setting could not be applied" over the page
+  // and "The operation failed. Try again" in the editor, although trying again
+  // could not help.
+  testWidgets('a refused per-app save says why in the editor alone', (
+    tester,
+  ) async {
+    const desktop = MethodChannel('com.elarni/desktop');
+    final messenger =
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+    messenger.setMockMethodCallHandler(
+      desktop,
+      (call) async => call.method == 'routingApplications' ? [] : null,
+    );
+    addTearDown(() => messenger.setMockMethodCallHandler(desktop, null));
+    final control = FakeTunnelControl()
+      ..settings = const TunnelSettings(
+        xrayTunEnabled: true,
+        perAppMode: 'bypass',
+        perAppProcesses: ['curl'],
+      );
+    await pumpApp(tester, control);
+    await openPerAppRouting(tester);
+    await tester.tap(find.byKey(const Key('per-app-routing-mode')));
+    await tester.pumpAndSettle();
+    await tester.tap(find.widgetWithText(MenuItemButton, 'Only selected'));
+    await tester.pumpAndSettle();
+    for (final (error, text) in [
+      (
+        PlatformException(code: 'invalid_settings', message: 'native text'),
+        'Not saved. The selected configuration cannot be used. Review its '
+            'settings or refresh the affected subscription. Your draft is kept.',
+      ),
+      // The port the platform names, as the app-wide text names it.
+      (
+        PlatformException(
+          code: 'listener_unavailable',
+          message: 'native text',
+          details: 10808,
+        ),
+        'Not saved. Port 10808 is occupied or unavailable. Choose another '
+            'listener port. Your draft is kept.',
+      ),
+      // Without a known cause, the editor's own text.
+      (
+        PlatformException(code: 'rejected', message: 'native text'),
+        'The operation failed. Try again; your draft is kept.',
+      ),
+    ]) {
+      control.onUpdate = (_) async => throw error;
+      await reveal(tester, find.text('Save changes'));
+      await tester.tap(find.text('Save changes'));
+      await tester.pumpAndSettle();
+      expect(find.text(text), findsOneWidget, reason: error.code);
+      expect(
+        find.textContaining('Setting could not be applied'),
+        findsNothing,
+        reason: error.code,
+      );
+      expect(find.byTooltip('Dismiss message'), findsNothing);
+      expect(find.textContaining('native text'), findsNothing);
+      expect(control.settings.perAppMode, 'bypass');
+    }
+    // Other settings still say it over the page.
+    control.onUpdate = (_) async =>
+        throw PlatformException(code: 'busy', message: 'native text');
+    await reveal(tester, find.widgetWithText(TextButton, 'Cancel'));
+    await tester.tap(find.widgetWithText(TextButton, 'Cancel'));
+    await tester.pumpAndSettle();
+    await openSettings(tester);
+    await selectCategory(tester, SettingsCategory.advanced);
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Enable fragmentation'));
+    await tester.pumpAndSettle();
+    expect(
+      find.text(
+        'Setting could not be applied. Another operation is in progress. Wait for it to finish, then retry.',
+      ),
+      findsOneWidget,
+    );
+  });
+
+  // F-26: Windows had reserved the default ports for Hyper-V, WSL or Docker;
+  // Connect failed with a text that named no port.
+  testWidgets('a failed Connect names the local port it could not use', (
+    tester,
+  ) async {
+    final control = FakeTunnelControl()
+      ..onConnect = () => Future.error(
+        PlatformException(
+          code: 'listener_unavailable',
+          message: 'reserved',
+          details: 10890,
+        ),
+      );
+    await pumpApp(tester, control);
+    await tester.tap(find.text('Connect'));
+    await tester.pumpAndSettle();
+    expect(control.connectCalls, 1);
+    expect(find.text(reservedPort10890), findsOneWidget);
+    await openTroubleshoot(tester);
+    expect(
+      find.descendant(
+        of: find.byType(AlertDialog),
+        matching: find.text(reservedPort10890),
+      ),
+      findsOneWidget,
+    );
+  });
+
+  // A saved connection that starts with the app fails the same way, and only
+  // recovery's status says which port. Recovery retries it, so the window
+  // says so once for each port and reason, not at every retry.
+  testWidgets('recovery names a local port it cannot use once per port', (
+    tester,
+  ) async {
+    final control = FakeTunnelControl()
+      ..phase = 'failed'
+      ..automation = {
+        'enabled': false,
+        'policySupported': true,
+        'status': 'listener_unavailable',
+        'attempts': 1,
+        'pendingRetry': true,
+        'listener': {'port': 10890, 'reason': 'reserved'},
+      };
+    Future<void> poll(Map<String, Object?> changes) async {
+      control.automation = {...control.automation, ...changes};
+      await tester.pump(const Duration(seconds: 5));
+      await tester.pumpAndSettle();
+    }
+
+    Finder inDialog(String text) => find.descendant(
+      of: find.byType(AlertDialog),
+      matching: find.text(text),
+    );
+    const port10891 =
+        'Port 10891 is occupied or unavailable. Choose another listener port.';
+    const port10892 =
+        'Port 10892 is occupied or unavailable. Choose another listener port.';
+    const connectionFailed =
+        'The selected server could not establish working access. Retry this '
+        'server and check its configuration or subscription.';
+    final dismiss = find.byTooltip('Dismiss message');
+
+    await pumpApp(tester, control);
+    expect(find.text(reservedPort10890), findsOneWidget);
+    await openTroubleshoot(tester);
+    expect(inDialog(reservedPort10890), findsOneWidget);
+    await tester.tap(find.text('Close'));
+    await tester.pumpAndSettle();
+    await closeSettings(tester);
+
+    // Dismissed, it stays away while retries fail on the same port, whatever
+    // recovery's status says.
+    await tester.tap(dismiss);
+    await tester.pumpAndSettle();
+    for (final (attempts, status) in [
+      (2, 'listener_unavailable'),
+      (7, 'exhausted'),
+      (8, 'exhausted'),
+    ]) {
+      await poll({'attempts': attempts, 'status': status});
+      expect(dismiss, findsNothing, reason: '$attempts');
+    }
+
+    // Replaced by another issue, it does not come back either.
+    control.onConnect = () =>
+        Future.error(PlatformException(code: 'connection_failed'));
+    await tester.tap(find.text('Connect'));
+    await tester.pumpAndSettle();
+    expect(control.connectCalls, 1);
+    expect(find.text(connectionFailed), findsOneWidget);
+    await poll({'attempts': 9});
+    expect(find.text(connectionFailed), findsOneWidget);
+    expect(find.text(reservedPort10890), findsNothing);
+
+    // Another port, or another reason, is said again; Troubleshoot
+    // connection names the port that fails now.
+    await poll({
+      'listener': {'port': 10891, 'reason': 'taken'},
+    });
+    expect(find.text(port10891), findsOneWidget);
+    await poll({
+      'listener': {'port': 10892, 'reason': 'taken'},
+    });
+    expect(find.text(port10892), findsOneWidget);
+    await openTroubleshoot(tester);
+    expect(inDialog(port10892), findsOneWidget);
+    expect(inDialog(port10891), findsNothing);
+    expect(inDialog(connectionFailed), findsOneWidget);
+    expect(inDialog(reservedPort10890), findsOneWidget);
+    await tester.tap(find.text('Close'));
+    await tester.pumpAndSettle();
+    await closeSettings(tester);
+
+    // A start that gets past the ports ends the streak without a word; the
+    // port failing again later is said again.
+    await tester.tap(dismiss);
+    await tester.pumpAndSettle();
+    control.automation = {
+      ...control.automation,
+      'status': 'connection_failed',
+      'attempts': 10,
+    }..remove('listener');
+    await poll({});
+    expect(dismiss, findsNothing);
+    await poll({
+      'status': 'listener_unavailable',
+      'attempts': 11,
+      'listener': {'port': 10892, 'reason': 'taken'},
+    });
+    expect(find.text(port10892), findsOneWidget);
   });
 
   testWidgets('Advanced settings choose the TLS fingerprint', (tester) async {

@@ -21,12 +21,19 @@ String desktopID() => List.generate(
   32,
   (_) => _secureRandom.nextInt(256),
 ).map((byte) => byte.toRadixString(16).padLeft(2, '0')).join();
+
+/// [listener]: the local proxy port that could not be bound, and why
+/// ('reserved', 'taken' or 'unavailable'). The window words it from the port
+/// in details and the reason in message.
 PlatformException desktopError(
   String code, {
   Object? missing,
+  ({int port, String reason})? listener,
 }) => PlatformException(
   code: code,
+  details: listener?.port,
   message: switch (code) {
+    _ when listener != null => listener.reason,
     'missing_geodata' =>
       'Proxy rules and servers need codes the geofiles lack: '
           '${(missing as List? ?? []).join(', ')}. '

@@ -15,6 +15,8 @@ final class ConnectionIssue {
 
   static ConnectionIssue from(Object error) {
     if (error is! PlatformException) return forCode('operation_failed');
+    if (error.code == 'listener_unavailable')
+      return listenerPort(error.details, error.message);
     if (error.details case final Map details) {
       final diagnostic = details['diagnostics'] is Map
           ? details['diagnostics'] as Map
@@ -151,7 +153,24 @@ final class ConnectionIssue {
     return ConnectionIssue(issue, message, remedy);
   }
 
-  String get description => '$message $remedy';
+  /// A local proxy port that could not be used: [port] when the platform
+  /// names it, and [reason] 'reserved' when Windows refused it as reserved or
+  /// held by another program for itself. Without a port (an older backend)
+  /// the text is the generic one.
+  static ConnectionIssue listenerPort(Object? port, Object? reason) =>
+      switch (port) {
+        final int port => ConnectionIssue(
+          'listener_unavailable',
+          reason == 'reserved'
+              ? l10n.issueListenerPortReserved(port)
+              : l10n.issueListenerPortUnavailable(port),
+          // Each text says what to do.
+          '',
+        ),
+        _ => forCode('listener_unavailable'),
+      };
+
+  String get description => remedy.isEmpty ? message : '$message $remedy';
 }
 
 /// The text for a failure [code], or null for a code without one of its own:
