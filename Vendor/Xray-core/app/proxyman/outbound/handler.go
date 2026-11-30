@@ -368,6 +368,16 @@ func (h *Handler) GetOutbound() proxy.Outbound {
 	return h.proxy
 }
 
+// NextInbound is the inbound whose routing takes this outbound's traffic next, when its proxy is
+// a loopback (Elarni: the dispatcher follows a route through it to the outbound it ends at).
+func (h *Handler) NextInbound() (string, bool) {
+	next, ok := h.proxy.(interface{ InboundTag() string })
+	if !ok {
+		return "", false
+	}
+	return next.InboundTag(), true
+}
+
 // LoopbackServer returns its proxy's server when the proxy is a SOCKS or HTTP client whose server
 // is on this device (Elarni): routing does not send the program that serves it there.
 func (h *Handler) LoopbackServer() (net.Destination, bool) {

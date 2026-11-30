@@ -58,6 +58,15 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
 
 ### Fixed
 
+- **A routing profile with FakeDNS: a peer-to-peer call or stream could not connect** (a TeamSpeak
+  screen stream, a WebRTC call, a game that finds its peers through STUN servers) on Android,
+  Windows and Linux since 0.6.4, also for an app routed outside the tunnel. An app that sent UDP
+  from one socket to several names got a flow for each name, and so an outbound socket and a
+  public port for each: every STUN server reported another port, and the app's peers were sent to
+  from yet another. The names that the rules send the same way share the socket's flow and its one
+  port again: the first is handled as before, each further one is looked up by the profile's DNS,
+  and its answers still reach the app from the address the app sent to. A name that the rules
+  block or send another way keeps a flow of its own, with its own route.
 - Windows, Linux: Elarni says when another VPN cannot work beside it. With the kill switch on,
   nothing gets through another VPN's adapter (Tailscale, WireGuard, OpenVPN, a company client),
   and beside a second VPN that also takes all traffic, sites or that VPN's network stop opening;

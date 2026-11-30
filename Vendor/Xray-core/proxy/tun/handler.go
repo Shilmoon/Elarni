@@ -20,6 +20,7 @@ import (
 	"github.com/xtls/xray-core/features/dns"
 	"github.com/xtls/xray-core/features/policy"
 	"github.com/xtls/xray-core/features/routing"
+	routing_session "github.com/xtls/xray-core/features/routing/session"
 	"github.com/xtls/xray-core/features/stats"
 	"github.com/xtls/xray-core/transport"
 	"github.com/xtls/xray-core/transport/internet"
@@ -55,6 +56,46 @@ type Handler struct {
 func (t *Handler) fakeAddress(address net.Address) bool {
 	engine := t.fakeDNS.Load()
 	return engine != nil && address.Family().IsIP() && (*engine).IsIPInIPPool(address)
+}
+
+// realAddress looks up the address of the name a FakeDNS address stands for, in that address's family, by
+// this core's DNS: the lookup the app would have made itself without FakeDNS.
+func (t *Handler) realAddress(fake net.Address) (net.Address, error) {
+	engine := t.fakeDNS.Load()
+	if engine == nil {
+		return nil, errors.New("no FakeDNS")
+	}
+	name := (*engine).GetDomainFromFakeDNS(fake)
+	if name == "" {
+		return nil, errors.New("FakeDNS has no name for ", fake)
+	}
+	strategy := internet.DomainStrategy_FORCE_IP4
+	if fake.Family().IsIPv6() {
+		strategy = internet.DomainStrategy_FORCE_IP6
+	}
+	ips, err := internet.LookupForIPContext(t.ctx, name, strategy, nil)
+	if err != nil {
+		return nil, errors.New("failed to look up ", name).Base(err)
+	}
+	return net.IPAddress(ips[0]), nil
+}
+
+// sharesRoute reports whether the rules send what a socket sends to the FakeDNS address fake to the outbound
+// that the socket's flow, whose route the dispatcher noted in flow, went to. It waits until that flow is
+// routed. A dispatcher that cannot tell leaves every name in the socket's flow.
+func (t *Handler) sharesRoute(flow *routing_session.FlowRoute, fake net.Destination) bool {
+	rules, ok := t.dispatcher.(interface {
+		SharesOutbound(flow *routing_session.FlowRoute, original, target net.Destination) bool
+	}) // app/dispatcher
+	engine := t.fakeDNS.Load()
+	if !ok || engine == nil {
+		return true
+	}
+	name := (*engine).GetDomainFromFakeDNS(fake.Address)
+	if name == "" {
+		return true // realAddress says so
+	}
+	return rules.SharesOutbound(flow, fake, net.UDPDestination(net.DomainAddress(name), fake.Port))
 }
 
 type tunUDPStatsWriter struct {
@@ -297,12 +338,20 @@ func (t *Handler) serve(conn net.Conn, destination net.Destination, admitted *ad
 	// when handling is done with any outcome, always signal back to the incoming connection
 	// to close, send completion packets back to the network, and cleanup
 	defer conn.Close()
+	flow, _ := conn.(*udpConn)
+	if flow != nil && flow.route != nil {
+		// Elarni: whoever waits for this flow's route learns that it is over.
+		defer flow.route.End()
+	}
 	if admitted == nil {
 		return
 	}
 	defer admitted.release()
 	ctx, cancel := context.WithCancel(t.ctx)
 	defer cancel()
+	if flow != nil && flow.route != nil {
+		ctx = routing_session.ContextWithFlowRoute(ctx, flow.route)
+	}
 	closeConn := conn.Close
 	if !admitted.attach(func() { cancel(); closeConn() }) {
 		return // a full table replaced it while its handshake ran

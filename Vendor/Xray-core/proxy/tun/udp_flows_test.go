@@ -5,6 +5,8 @@ import (
 	"context"
 	"errors"
 	"net/netip"
+	"slices"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -13,6 +15,7 @@ import (
 	"github.com/xtls/xray-core/common/buf"
 	"github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/features/routing"
+	routing_session "github.com/xtls/xray-core/features/routing/session"
 	"github.com/xtls/xray-core/transport"
 )
 
@@ -108,46 +111,297 @@ func testUDPStatsPreservePacketDestinations(t *testing.T, payload []byte) {
 	}
 }
 
-// One socket that talks to several FakeDNS addresses (a STUN check of a few servers, a game's
-// region probes): a flow keyed by the socket alone carried them all to the first name's
-// destination, where only the first address is turned back into its name.
-func TestUDPToEachFakeAddressIsItsOwnFlow(t *testing.T) {
-	started := make(chan net.Destination, 4)
-	handler := newUdpConnectionHandler(func(_ net.Conn, dst net.Destination) {
-		started <- dst
-	}, func([]byte, net.Destination, net.Destination) error { return nil })
-	pool := net.ParseAddress("198.18.0.0").IP()
+// fakeFlows is a flow table whose FakeDNS pool is 198.18.0.0/15 and whose names are looked up by real.
+func fakeFlows(t *testing.T, real func(net.Address) (net.Address, error), write func(data []byte, src, dst net.Destination)) (*udpConnectionHandler, chan *udpConn) {
+	started := make(chan *udpConn, 4)
+	handler := newUdpConnectionHandler(func(conn net.Conn, _ net.Destination) {
+		started <- conn.(*udpConn)
+	}, func(data []byte, src, dst net.Destination) error {
+		if write != nil {
+			write(data, src, dst)
+		}
+		return nil
+	})
 	handler.fake = func(address net.Address) bool {
 		ip := address.IP()
-		return len(ip) == 4 && ip[0] == pool[0] && ip[1]&0xfe == pool[1]
+		return len(ip) == 4 && ip[0] == 198 && ip[1]&0xfe == 18
 	}
-	defer handler.Close()
-	src := net.UDPDestination(net.LocalHostIP, 40000)
-	first := net.UDPDestination(net.ParseAddress("198.18.0.5"), 3478)
-	second := net.UDPDestination(net.ParseAddress("198.18.0.6"), 3478)
-	real := net.UDPDestination(net.ParseAddress("203.0.113.7"), 3478)
-	other := net.UDPDestination(net.ParseAddress("203.0.113.8"), 3478)
-	for _, dst := range []net.Destination{first, second, first, real, other} {
-		handler.HandlePacket(src, dst, buf.FromBytes([]byte("x")))
+	handler.real = real
+	t.Cleanup(handler.Close)
+	return handler, started
+}
+
+func startedFlow(t *testing.T, started chan *udpConn) *udpConn {
+	t.Helper()
+	select {
+	case conn := <-started:
+		return conn
+	case <-time.After(time.Second):
+		t.Fatal("no flow started")
+		return nil
 	}
-	// The two fake addresses and the first real one start a flow each, in any order; the second
-	// real address rides the socket's full-cone flow.
-	flows := map[net.Destination]int{}
-	for range 3 {
+}
+
+// sent reads n datagrams the flow hands its outbound, as "payload to destination".
+func sent(t *testing.T, conn *udpConn, n int) []string {
+	t.Helper()
+	var got []string
+	for len(got) < n {
+		read := make(chan buf.MultiBuffer, 1)
+		go func() {
+			mb, _ := conn.ReadMultiBuffer()
+			read <- mb
+		}()
 		select {
-		case dst := <-started:
-			flows[dst]++
+		case mb := <-read:
+			for _, b := range mb {
+				got = append(got, b.String()+" to "+b.UDP.NetAddr())
+				b.Release()
+			}
 		case <-time.After(time.Second):
-			t.Fatalf("flows %v, want one each for %v, %v and %v", flows, first, second, real)
+			t.Fatalf("the outbound got %q, want %d datagrams", got, n)
 		}
 	}
-	if flows[first] != 1 || flows[second] != 1 || flows[real] != 1 {
-		t.Fatalf("flows %v, want one each for %v, %v and %v", flows, first, second, real)
+	return got
+}
+
+// One socket that talks to several FakeDNS addresses and to peers (a STUN check of a few servers and then
+// the call itself, a game's region probes) is one flow: a flow per fake address left by an outbound socket
+// per name, so each STUN server reported another public port and the peer's packets to it were dropped.
+// Each name but the first is turned into its address here, and back on the way to the app.
+func TestUDPSocketKeepsOneFlowForSeveralFakeAddresses(t *testing.T) {
+	type reply struct {
+		payload string
+		from    net.Destination
+	}
+	replies := make(chan reply, 8)
+	var lookups atomic.Int32
+	handler, started := fakeFlows(t, func(fake net.Address) (net.Address, error) {
+		lookups.Add(1)
+		if fake.String() != "198.18.0.6" {
+			return nil, errors.New("no such name")
+		}
+		return net.ParseAddress("203.0.113.6"), nil
+	}, func(data []byte, src, _ net.Destination) {
+		replies <- reply{string(data), src}
+	})
+	udp := func(address string, port net.Port) net.Destination {
+		return net.UDPDestination(net.ParseAddress(address), port)
+	}
+	src := udp("10.0.0.2", 40000)
+	first, second, peer := udp("198.18.0.5", 3478), udp("198.18.0.6", 3478), udp("203.0.113.7", 50000)
+	handler.HandlePacket(src, first, buf.FromBytes([]byte("a")))
+	conn := startedFlow(t, started)
+	if got := sent(t, conn, 1); got[0] != "a to 198.18.0.5:3478" {
+		t.Fatalf("the first destination changed: %q", got)
+	}
+	// The name is looked up once; later datagrams to it, on any port, use the answer at once.
+	handler.HandlePacket(src, second, buf.FromBytes([]byte("b")))
+	if got := sent(t, conn, 1); got[0] != "b to 203.0.113.6:3478" {
+		t.Fatalf("the second name reached the outbound as %q", got)
+	}
+	for payload, dst := range map[string]net.Destination{"c": first, "d": peer, "e": second, "f": udp("198.18.0.6", 3479)} {
+		handler.HandlePacket(src, dst, buf.FromBytes([]byte(payload)))
+	}
+	got := sent(t, conn, 4)
+	slices.Sort(got)
+	if want := []string{"c to 198.18.0.5:3478", "d to 203.0.113.7:50000", "e to 203.0.113.6:3478", "f to 203.0.113.6:3479"}; !slices.Equal(got, want) {
+		t.Fatalf("the outbound got %q, want %q", got, want)
+	}
+	if n := lookups.Load(); n != 1 {
+		t.Fatalf("%d lookups, want 1", n)
 	}
 	select {
-	case dst := <-started:
-		t.Fatalf("an extra flow started for %v", dst)
+	case extra := <-started:
+		t.Fatalf("an extra flow started for %v", extra.dst)
 	case <-time.After(50 * time.Millisecond):
+	}
+
+	// An answer reaches the app from the address it sent to. A peer at another port of a name's address,
+	// which the app learned without the name, keeps its own.
+	for _, c := range []struct{ from, want net.Destination }{
+		{udp("203.0.113.6", 3478), second},
+		{udp("203.0.113.6", 3479), udp("198.18.0.6", 3479)},
+		{udp("203.0.113.6", 9), udp("203.0.113.6", 9)},
+		{peer, peer},
+		{first, first},
+	} {
+		b := buf.FromBytes([]byte("r"))
+		b.UDP = &c.from
+		if err := conn.WriteMultiBuffer(buf.MultiBuffer{b}); err != nil {
+			t.Fatal(err)
+		}
+		if r := <-replies; r.from != c.want {
+			t.Errorf("a reply from %v reached the app from %v, want %v", c.from, r.from, c.want)
+		}
+	}
+}
+
+// Datagrams sent while a name is looked up wait for the answer and keep their order; a name that is not
+// found drops them and is asked again by the next one.
+func TestUDPToFakeAddressWaitsForItsName(t *testing.T) {
+	answers := make(chan error)
+	var lookups atomic.Int32
+	handler, started := fakeFlows(t, func(net.Address) (net.Address, error) {
+		lookups.Add(1)
+		if err := <-answers; err != nil {
+			return nil, err
+		}
+		return net.ParseAddress("203.0.113.6"), nil
+	}, nil)
+	src := net.UDPDestination(net.ParseAddress("10.0.0.2"), 40000)
+	peer := net.UDPDestination(net.ParseAddress("203.0.113.7"), 50000)
+	named := net.UDPDestination(net.ParseAddress("198.18.0.6"), 3478)
+	handler.HandlePacket(src, peer, buf.FromBytes([]byte("p")))
+	conn := startedFlow(t, started)
+	sent(t, conn, 1)
+
+	handler.HandlePacket(src, named, buf.FromBytes([]byte("lost")))
+	answers <- errors.New("no such name")
+	for dropped := false; !dropped; time.Sleep(time.Millisecond) {
+		names := conn.names.Load()
+		names.Lock()
+		dropped = len(names.waiting) == 0
+		names.Unlock()
+	}
+	for i := range fakeNameBacklog + 3 {
+		handler.HandlePacket(src, named, buf.FromBytes([]byte{byte('A' + i)}))
+	}
+	// The flow's other traffic does not wait for the lookup.
+	handler.HandlePacket(src, peer, buf.FromBytes([]byte("q")))
+	if got := sent(t, conn, 1); got[0] != "q to 203.0.113.7:50000" {
+		t.Fatalf("the outbound got %q while the name was looked up", got)
+	}
+	answers <- nil
+	got := sent(t, conn, fakeNameBacklog)
+	for i, datagram := range got {
+		if want := string(rune('A'+i)) + " to 203.0.113.6:3478"; datagram != want {
+			t.Fatalf("datagram %d is %q, want %q", i, datagram, want)
+		}
+	}
+	if n := lookups.Load(); n != 2 {
+		t.Fatalf("%d lookups, want one for the lost datagram and one more", n)
+	}
+	handler.HandlePacket(src, named, buf.FromBytes([]byte("z")))
+	if got := sent(t, conn, 1); got[0] != "z to 203.0.113.6:3478" {
+		t.Fatalf("after the backlog the outbound got %q", got)
+	}
+}
+
+// A flow that ends while a name is looked up takes nothing more, and the socket's next datagram to that
+// fake address starts a flow of its own for it, as a first destination.
+func TestUDPFlowEndsWhileAFakeNameIsLookedUp(t *testing.T) {
+	answers := make(chan struct{})
+	handler, started := fakeFlows(t, func(net.Address) (net.Address, error) {
+		<-answers
+		return net.ParseAddress("203.0.113.6"), nil
+	}, nil)
+	src := net.UDPDestination(net.ParseAddress("10.0.0.2"), 40000)
+	named := net.UDPDestination(net.ParseAddress("198.18.0.6"), 3478)
+	handler.HandlePacket(src, net.UDPDestination(net.ParseAddress("203.0.113.7"), 50000), buf.FromBytes([]byte("p")))
+	conn := startedFlow(t, started)
+	handler.HandlePacket(src, named, buf.FromBytes([]byte("held")))
+	conn.Close()
+	close(answers)
+	handler.HandlePacket(src, named, buf.FromBytes([]byte("n")))
+	next := startedFlow(t, started)
+	if next == conn || next.dst != named {
+		t.Fatalf("the next flow is for %v", next.dst)
+	}
+	if got := sent(t, next, 1); got[0] != "n to 198.18.0.6:3478" {
+		t.Fatalf("the new flow's outbound got %q", got)
+	}
+}
+
+// A name the rules send another way than the socket's flow went gets a flow of its own: the datagrams that
+// waited for the answer start it, in order, and the later ones follow without another question, also
+// after that flow ended. A name the rules send the socket's way stays in the socket's flow. So does none
+// over the number of names a flow keeps: each of those gets a flow of its own instead of being dropped.
+func TestUDPToAFakeNameWithAnotherRouteStartsItsOwnFlow(t *testing.T) {
+	handler, started := fakeFlows(t, func(net.Address) (net.Address, error) {
+		return net.ParseAddress("203.0.113.6"), nil
+	}, nil)
+	asked := make(chan net.Destination, fakeNameLimit+4)
+	answers := make(chan bool)
+	handler.alike = func(_ *routing_session.FlowRoute, dst net.Destination) bool {
+		asked <- dst
+		return <-answers
+	}
+	src := net.UDPDestination(net.ParseAddress("10.0.0.2"), 40000)
+	peer := net.UDPDestination(net.ParseAddress("203.0.113.7"), 50000)
+	apart := net.UDPDestination(net.ParseAddress("198.18.0.6"), 3478)
+	shared := net.UDPDestination(net.ParseAddress("198.18.0.7"), 3478)
+	handler.HandlePacket(src, peer, buf.FromBytes([]byte("p")))
+	socket := startedFlow(t, started)
+	if socket.route == nil {
+		t.Fatal("the socket's flow has nowhere to note its route")
+	}
+	sent(t, socket, 1)
+
+	for _, payload := range []string{"1", "2", "3"} {
+		handler.HandlePacket(src, apart, buf.FromBytes([]byte(payload)))
+	}
+	answers <- false
+	own := startedFlow(t, started)
+	if own.dst != apart || own.route != nil {
+		t.Fatalf("the name's flow is for %v, route %v", own.dst, own.route)
+	}
+	if got := sent(t, own, 3); !slices.Equal(got, []string{"1 to 198.18.0.6:3478", "2 to 198.18.0.6:3478", "3 to 198.18.0.6:3478"}) {
+		t.Fatalf("the name's flow got %q", got)
+	}
+	handler.HandlePacket(src, apart, buf.FromBytes([]byte("4")))
+	if got := sent(t, own, 1); got[0] != "4 to 198.18.0.6:3478" {
+		t.Fatalf("the name's flow then got %q", got)
+	}
+	own.Close()
+	handler.HandlePacket(src, apart, buf.FromBytes([]byte("5")))
+	if again := startedFlow(t, started); again == own || again.dst != apart {
+		t.Fatalf("after its flow ended the name's datagram started a flow for %v", again.dst)
+	}
+
+	handler.HandlePacket(src, shared, buf.FromBytes([]byte("s")))
+	answers <- true
+	if got := sent(t, socket, 1); got[0] != "s to 203.0.113.6:3478" {
+		t.Fatalf("the socket's flow got %q for a name the rules send its way", got)
+	}
+	if got := []net.Destination{<-asked, <-asked}; len(asked) != 0 || got[0] != apart || got[1] != shared {
+		t.Fatalf("the rules were asked about %v and %d more", got, len(asked))
+	}
+
+	// The flow keeps fakeNameLimit names; two are kept already.
+	for i := range fakeNameLimit - 2 {
+		handler.HandlePacket(src, net.UDPDestination(net.IPAddress([]byte{198, 18, 1 + byte(i/250), byte(i % 250)}), 3478), buf.FromBytes([]byte("n")))
+		answers <- true
+	}
+	sent(t, socket, fakeNameLimit-2)
+	over := net.UDPDestination(net.ParseAddress("198.18.9.9"), 3478)
+	handler.HandlePacket(src, over, buf.FromBytes([]byte("o")))
+	extra := startedFlow(t, started)
+	if got := sent(t, extra, 1); extra.dst != over || got[0] != "o to 198.18.9.9:3478" {
+		t.Fatalf("the name over the limit started a flow for %v that got %q", extra.dst, got)
+	}
+}
+
+// A flow that ended before it was routed tells nothing about its names: the ones that waited start flows
+// of their own, which are routed by their own names.
+func TestUDPFakeNameOfAFlowThatWasNeverRoutedStartsItsOwnFlow(t *testing.T) {
+	handler, started := fakeFlows(t, func(net.Address) (net.Address, error) {
+		return net.ParseAddress("203.0.113.6"), nil
+	}, nil)
+	// As the dispatcher answers: once the flow is routed or over.
+	handler.alike = func(flow *routing_session.FlowRoute, _ net.Destination) bool {
+		_, _, routed := flow.Wait()
+		return routed
+	}
+	src := net.UDPDestination(net.ParseAddress("10.0.0.2"), 40000)
+	named := net.UDPDestination(net.ParseAddress("198.18.0.6"), 3478)
+	handler.HandlePacket(src, net.UDPDestination(net.ParseAddress("203.0.113.7"), 50000), buf.FromBytes([]byte("p")))
+	socket := startedFlow(t, started)
+	handler.HandlePacket(src, named, buf.FromBytes([]byte("held")))
+	socket.route.End()
+	own := startedFlow(t, started)
+	if got := sent(t, own, 1); own.dst != named || got[0] != "held to 198.18.0.6:3478" {
+		t.Fatalf("the flow for %v got %q", own.dst, got)
 	}
 }
 
