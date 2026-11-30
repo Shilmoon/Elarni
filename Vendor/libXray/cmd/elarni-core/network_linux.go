@@ -131,6 +131,31 @@ func reapLinuxNetworks(directory string, release func(linuxNetwork) error) {
 	}
 }
 
+// deadLinuxNetwork is the one network a dead supervisor left recorded: its kill switch, when its
+// app was killed or quit for an update. The next supervisor takes it over by carrying its mark,
+// and a socket has one mark: several leftovers (an earlier cleanup failed) are the reaper's.
+func deadLinuxNetwork(directory string) (linuxNetwork, bool) {
+	entries, err := os.ReadDir(directory)
+	if err != nil {
+		return linuxNetwork{}, false
+	}
+	var left []linuxNetwork
+	for _, entry := range entries {
+		var record linuxNetworkRecord
+		data, err := os.ReadFile(filepath.Join(directory, entry.Name()))
+		if err != nil || json.Unmarshal(data, &record) != nil || !record.valid() || entry.Name() != record.Name+".json" {
+			continue
+		}
+		if !linuxSupervisorAlive(record.PID) {
+			left = append(left, record.linuxNetwork)
+		}
+	}
+	if len(left) != 1 {
+		return linuxNetwork{}, false
+	}
+	return left[0], true
+}
+
 // linuxGuardLeft reports, without root, whether a tunnel's policy rule outlived
 // every supervisor. Its DNS redirect then sends all lookups to a dead listener,
 // route planning's included, until a helper reaps it.

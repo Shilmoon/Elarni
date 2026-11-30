@@ -2189,9 +2189,9 @@ for line in sys.stdin:
     },
   );
 
-  // A crashed Windows helper leaves its kill switch, which lets the next
-  // helper through: clearing it before the reconnect let traffic out until the
-  // new tunnel was up.
+  // A crashed helper leaves its kill switch, which lets the next helper
+  // through: clearing it before the reconnect let traffic out until the new
+  // tunnel was up.
   test(
     'a reconnect keeps a crashed helper\'s block until its tunnel is up',
     () async {
@@ -2265,7 +2265,7 @@ for line in sys.stdin:
         'stopVPN',
       ]);
     },
-    skip: !Platform.isWindows,
+    skip: !Platform.isWindows && !Platform.isLinux,
   );
 
   // Sleep cancels an ICMP probe's stop or restore without disconnecting; the
@@ -3713,6 +3713,59 @@ if tunnel: note('closed')
       backend = createBackend();
     }
   });
+
+  // Regression: every start cleared the block an earlier run had left, before
+  // the saved connection was back: after an update, or after the app was
+  // killed, traffic left outside for 0.75 to 3.6 s (measured on 0.6.5).
+  test(
+    'a start keeps the block an earlier run left until it is connected again',
+    () async {
+      final (:events, lose: _, decline: _, messages: _) =
+          await useBlockingHelper();
+      // Nothing resolves under the block, so a server by name is the harder
+      // case. The real core reads its link; the helper stub answers no import.
+      final helperStub = stub;
+      stub = null;
+      await backend.control.selectNode(
+        (await backend.control.importClientProfiles(
+              content: profile
+                  .replaceFirst('127.0.0.1', 'localhost')
+                  .replaceFirst('#Fixture', '#Named'),
+            )).snapshot.subscriptions
+            .expand((source) => source.nodes)
+            .singleWhere((node) => node.name == 'Named')
+            .id,
+      );
+      stub = helperStub;
+      Future<void> quit({required bool keepBlock}) async {
+        final helper = lastProcess!;
+        await backend.dispose(keepBlock: keepBlock);
+        await helper.exitCode.timeout(const Duration(seconds: 10));
+        await events.writeAsString('');
+        staleGuard = true;
+        backend = createBackend();
+      }
+
+      expect(await backend.control.connect(), 'connected');
+      await quit(keepBlock: true);
+      // The saved connection comes back by itself, under the block.
+      for (var i = 0; i < 500; i++) {
+        if (await backend.control.state() == 'connected') break;
+        await Future<void>.delayed(const Duration(milliseconds: 20));
+      }
+      expect(await backend.control.state(), 'connected');
+      expect(await events.readAsLines(), ['runVPN']);
+      // Its tunnel's own block replaced the one that was left.
+      staleGuard = false;
+      // After a Disconnect there is nothing to return to: what a start finds
+      // then is a crashed helper's, and goes.
+      expect(await backend.control.disconnect(), 'disconnected');
+      await quit(keepBlock: false);
+      expect(await backend.control.state(), 'prepared');
+      expect(await events.readAsLines(), ['clearVPNGuard']);
+    },
+    skip: !Platform.isWindows && !Platform.isLinux,
+  );
 
   test(
     'sleep during connect leaves a state that accepts a new connect',

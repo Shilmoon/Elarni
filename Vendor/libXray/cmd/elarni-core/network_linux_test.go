@@ -13,6 +13,7 @@ import (
 	"net/netip"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"reflect"
 	"runtime"
 	"slices"
@@ -1084,6 +1085,56 @@ func TestLinuxFramingRejectsUnknownTrailingAndOversizedInput(t *testing.T) {
 	}
 	if _, err := io.ReadAll(&buffer); err != nil {
 		t.Fatal(err)
+	}
+}
+
+// The next supervisor takes over a dead one's kill switch by carrying its mark, and a socket
+// has one mark: with two leftovers, or none, there is nothing to take over.
+func TestLinuxFindsTheOneNetworkADeadSupervisorLeft(t *testing.T) {
+	live := exec.Command("sh", "-c", "sleep 30; true", "--linux-supervisor")
+	if err := live.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { live.Process.Kill(); live.Wait() }()
+	dead := exec.Command("sh", "-c", "true", "--linux-supervisor")
+	if err := dead.Run(); err != nil {
+		t.Fatal(err)
+	}
+	network := func(name string) linuxNetwork {
+		return linuxNetwork{Name: name, Table: 12001, Priority: 12001, Mark: 0x52562ee1, DNSPort: 35123, NoIPv6: true}
+	}
+	for _, test := range []struct {
+		name    string
+		records map[string]int // record name to its supervisor
+		want    string
+	}{
+		{"none", map[string]int{}, ""},
+		{"a live supervisor's", map[string]int{"rv000000000001": live.Process.Pid}, ""},
+		{"a dead supervisor's", map[string]int{"rv000000000001": live.Process.Pid, "rv000000000002": dead.Process.Pid}, "rv000000000002"},
+		{"an invalid record beside it", map[string]int{"rv00000000000x": dead.Process.Pid, "rv000000000002": dead.Process.Pid}, "rv000000000002"},
+		{"two dead supervisors'", map[string]int{"rv000000000002": dead.Process.Pid, "rv000000000003": dead.Process.Pid}, ""},
+	} {
+		directory := t.TempDir()
+		for name, pid := range test.records {
+			data, err := json.Marshal(linuxNetworkRecord{network(name), pid})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(directory+"/"+name+".json", data, 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}
+		found, ok := deadLinuxNetwork(directory)
+		if want := test.want != ""; ok != want || found.Name != test.want || ok && found != network(test.want) {
+			t.Fatalf("%s: found %+v %v, want %q", test.name, found, ok, test.want)
+		}
+		// Finding it changes nothing: the reaper still removes what is not taken over.
+		if entries, err := os.ReadDir(directory); err != nil || len(entries) != len(test.records) {
+			t.Fatalf("%s: records left %v %v", test.name, entries, err)
+		}
+	}
+	if _, ok := deadLinuxNetwork(filepath.Join(t.TempDir(), "missing")); ok {
+		t.Fatal("a missing record folder named a network")
 	}
 }
 

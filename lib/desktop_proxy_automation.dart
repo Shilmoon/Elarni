@@ -260,6 +260,8 @@ extension _ProxyAutomation on DesktopProxy {
     try {
       if (writeEpisode) candidate.data['automationEpisode'] = episode;
       if (writeIntent) candidate.data['connectionIntent'] = _automation.intent;
+      // Only a connection to return to needs its servers' addresses.
+      if (!_automation.intent) candidate.data.remove('connectionAddresses');
       await _save({'version': 1, 'committed': candidate.data});
       // Mirror the saved intent even when a Stop cancelled this save, so the
       // Stop's own save sees the difference and overwrites it.

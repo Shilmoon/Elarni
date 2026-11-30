@@ -596,7 +596,10 @@ func pinnedLinuxExecutable() (*os.File, string, error) {
 
 // linuxTunnelHost is what the supervisor does to the machine; tests replace it.
 type linuxTunnelHost struct {
-	lock    func() (*os.File, error)
+	lock func() (*os.File, error)
+	// adopt makes a dead supervisor's kill switch this supervisor's, whose sockets then pass its
+	// guard; the zero network when there is none to take over. Tests may leave it out.
+	adopt   func() linuxNetwork
 	reserve func() (linuxNetwork, error) // reaps dead supervisors' networks and records the new one
 	cleanup func(linuxNetwork) error
 	forget  func(linuxNetwork)
@@ -632,6 +635,19 @@ func linuxSupervisor(ctx context.Context, input io.Reader, output io.Writer) int
 	defer probeServer()
 	return superviseLinuxTunnels(ctx, commands, closed, send, uid, linuxTunnelHost{
 		lock: func() (*os.File, error) { return acquireLinuxVPNLock(linuxVPNLock) },
+		adopt: func() linuxNetwork {
+			// Its guard lets one mark through. A supervisor that ran a tunnel has its own.
+			if stableMark.Load() != 0 {
+				return linuxNetwork{}
+			}
+			// Recorded as this supervisor's, or reserve reaps it.
+			left, found := deadLinuxNetwork(linuxNetworkRecords)
+			if !found || left.record(linuxNetworkRecords) != nil {
+				return linuxNetwork{}
+			}
+			stableMark.Store(left.Mark)
+			return left
+		},
 		reserve: func() (linuxNetwork, error) {
 			reapLinuxNetworks(linuxNetworkRecords, linuxNetwork.cleanup)
 			network, err := reserveLinuxNetwork()
@@ -803,6 +819,13 @@ func superviseLinuxTunnels(ctx context.Context, commands <-chan linuxCommand, cl
 			var err error
 			if active == nil {
 				active, err = host.lock()
+			}
+			if err == nil && previous.Name == "" && host.adopt != nil &&
+				command.Request.RoutePolicy != nil && command.Request.RoutePolicy.BlockWithoutVPN {
+				// A supervisor that died (its app was killed, or quit for an update) left its
+				// kill switch. Reaped before this tunnel started, traffic left outside for as
+				// long as the start took: it is kept like one of this supervisor's own.
+				previous = host.adopt()
 			}
 			if err != nil {
 				reply.Error = err.Error()
