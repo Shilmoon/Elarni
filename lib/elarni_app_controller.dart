@@ -850,6 +850,29 @@ extension _HomeController on _ElarniHomeState {
     }
   }
 
+  /// What the per-app editor edits. Outside VPN mode per-app routing is saved
+  /// off and the mode it resumes with is remembered, as [_saveVpnMode] does;
+  /// the editor shows that mode. One object per change of either, so the
+  /// editor's draft only rebases when something changed.
+  TunnelSettings get _perAppSettings {
+    final settings = _settings, paused = widget.desktop.pausedPerAppMode;
+    if (_perAppShown case (
+      final from,
+      final mode,
+      final shown,
+    ) when identical(from, settings) && mode == paused)
+      return shown;
+    final shown = settings.xrayTunEnabled
+        ? settings
+        : settings.copyWith(
+            perAppMode: paused.isNotEmpty && settings.perAppProcesses.isNotEmpty
+                ? paused
+                : 'off',
+          );
+    _perAppShown = (settings, paused, shown);
+    return shown;
+  }
+
   /// Saves a switch into or out of VPN mode. Per-app routing works only in VPN
   /// mode, so leaving it turns per-app routing off and remembers its mode, which
   /// the switch back turns on again if nothing set another meanwhile. The app
@@ -1488,8 +1511,10 @@ extension _HomeController on _ElarniHomeState {
 
   Future<bool> _saveSubscription(
     Future<SubscriptionSnapshot> Function() save,
-    String failure,
-  ) async {
+    String failure, {
+    // A refused delete or hide says why, when the backend names a known reason.
+    bool sayWhy = false,
+  }) async {
     _set(() {
       _busy = true;
       _message = null;
@@ -1498,12 +1523,21 @@ extension _HomeController on _ElarniHomeState {
       final value = await save();
       if (mounted) _set(() => _applySnapshot(value));
       return true;
-    } on Object {
-      if (mounted) _set(() => _message = failure);
+    } on Object catch (error) {
+      if (mounted)
+        _set(() => _message = sayWhy ? _failedWhy(error, failure) : failure);
       return false;
     } finally {
       if (mounted) _set(() => _busy = false);
     }
+  }
+
+  /// [failure], followed by what the error's code says, if it is a known one.
+  String _failedWhy(Object error, String failure) {
+    final issue = ConnectionIssue.from(error);
+    return issue.code == 'operation_failed'
+        ? failure
+        : '$failure ${issue.description}';
   }
 
   Future<void> _selectNode(String id) async {
@@ -1547,6 +1581,7 @@ extension _HomeController on _ElarniHomeState {
       _state = needsStop ? TunnelState.reconnecting : TunnelState.connecting;
       _busy = true;
       _message = null;
+      _connectNotice = null;
     });
     final revision = _stateRevision;
     try {
@@ -1568,7 +1603,8 @@ extension _HomeController on _ElarniHomeState {
           _state = _parseState(state);
           _stateAvailable = true;
           _lastKnownState = _state;
-          _message = null;
+          // A notice the backend sent while connecting stays.
+          _message = _connectNotice;
         });
         await _pollTransition(revision);
         if (mounted && revision == _stateRevision) {
@@ -1581,7 +1617,7 @@ extension _HomeController on _ElarniHomeState {
                   TunnelState.invalid,
                 }.contains(_state);
             _message = switch (_state) {
-              TunnelState.connected => null,
+              TunnelState.connected => _connectNotice,
               TunnelState.failed ||
               TunnelState.invalid ||
               TunnelState.disconnected => ConnectionIssue.forCode(

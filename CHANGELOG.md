@@ -151,6 +151,36 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
   removed app no longer gets its old target back when it is added again, removing the last app
   says at once that an active mode needs one, and Details of Unidentified traffic no longer shows
   help meant for programs.
+- On Windows, Linux and macOS, deleting or hiding a server that per-app routing sends an app
+  through, or deleting its subscription, no longer breaks Connect. Every later Connect failed
+  with "uses a server that no longer exists" and did not say which app; the confirmation now
+  names those apps, and they follow your routing rules from then on. A delete that is refused
+  says why, where it only said "Delete failed." or "Hide failed.".
+- On Windows and Linux, the message for a per-app server that no longer exists names the app,
+  and a subscription refresh that removes such a server says so also when you are not
+  connected. A per-app server whose address cannot be found when the tunnel starts is now
+  reported: the tunnel starts, but that app has no network.
+- A notice that arrives while connecting, such as one for a domain list that is not downloaded
+  yet, is no longer cleared when the connection is up.
+- On Windows, Linux and macOS, restoring a backup made on another device keeps an app's per-app
+  server target when the backup has the same server. The target kept this device's old server
+  ID, and every Connect failed with "uses a server that no longer exists". An app whose server the
+  backup does not have follows the routing rules, and the message after the restore names it.
+- On desktop, saving Per-app routing in System proxy or Local proxy only mode, or with Xray TUN
+  off on macOS, no longer switches the whole connection to System-wide VPN without a word. A
+  connected tunnel restarted as a VPN, which on Windows needs the elevated helper. The editor
+  now says that per-app routing works only in System-wide VPN mode (on macOS, with Xray TUN on);
+  what you save there starts to apply when you switch to it, as after leaving it. Recent
+  connections no longer ask to turn per-app routing on and save there, which would name no app.
+- On Windows, Recent connections in Per-app routing no longer offer "Add to list" for a shared
+  Windows service host (`svchost.exe`) whose service is not named. The rule it added was the
+  host's path, which took every Windows service; the row now says to add the service itself
+  from Add apps. A host named after its one service still adds that service.
+- Desktop per-app routing names the server or local proxy that an app's saved target sent a
+  connection through in Recent connections, where it said only "Through a server". Servers of
+  one name from different subscriptions show the subscription in the target menu, where they
+  were the same choice twice. The editor says when a narrowed Included routes list keeps Block
+  and server targets from applying to other destinations.
 - For contributors: the path-change burst tests of Hysteria, gRPC and TUIC
   (`TestBurstOfPathChangesRetiresOnceMore`) no longer fail on a runner whose timers run late.
   They sent ten signals over 90% of one check whatever the time taken, and a signal sent after

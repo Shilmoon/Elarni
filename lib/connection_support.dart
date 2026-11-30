@@ -1,4 +1,5 @@
 import 'connection_diagnostics.dart';
+import 'per_app_routing.dart' show perAppRuleName;
 import 'platform_services.dart';
 import 'strings.dart';
 
@@ -27,6 +28,18 @@ final class ConnectionIssue {
       if (diagnostic['httpStatus'] case final num status when status != 0)
         return forCode('invalidTarget');
     }
+    // Windows and Linux name the rules whose server is gone; macOS does not.
+    if (error.details case final List rules
+        when error.code == 'per_app_target_missing' &&
+            rules.isNotEmpty &&
+            rules.every((rule) => rule is String))
+      return ConnectionIssue(
+        'per_app_target_missing',
+        l10n.issuePerAppTargetMissingNamed(
+          rules.cast<String>().map(perAppRuleName).toSet().join(', '),
+        ),
+        l10n.issuePerAppTargetMissingRemedy,
+      );
     return forCode(error.code);
   }
 
@@ -199,6 +212,8 @@ String listenerNotice(String value) {
     'scheduled_refresh_failed' => l10n.scheduledRefreshFailed,
     'scheduled_refresh_needs_review' => l10n.scheduledRefreshNeedsReview,
     'per_app_target_missing' => l10n.perAppTargetGoneKept,
+    'per_app_target_gone' => l10n.perAppTargetGone,
+    'per_app_target_unresolved' => l10n.perAppTargetUnresolved,
     'selected_server_replaced' => l10n.selectedServerReplaced,
     'managed_list_missing' => l10n.managedListMissing,
     'connection_stopped' => l10n.connectionStoppedUnexpectedly,

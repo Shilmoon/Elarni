@@ -24,6 +24,37 @@ String rulePath(String rule) {
   return inner.startsWith('exact:') ? inner.substring(6) : inner;
 }
 
+/// The name Per-app routing shows for a rule that no app on this computer
+/// answers: its file or package without the path.
+String perAppRuleName(String process) {
+  if (process == unknownOwnerRule) return l10n.perAppUnknownOwner;
+  if (process != rulePath(process)) return perAppRuleName(rulePath(process));
+  for (final kind in ['flatpak:', 'service:']) {
+    if (process.startsWith(kind)) return process.substring(kind.length);
+  }
+  if (process.startsWith('appimage:')) {
+    // An image, or a folder of images, is named after its file.
+    final parts = process
+        .substring(9)
+        .split('/')
+        .where((part) => part.isNotEmpty)
+        .toList();
+    final file = parts.lastOrNull ?? process;
+    return file.toLowerCase().endsWith('.appimage') && file.length > 9
+        ? file.substring(0, file.length - 9)
+        : file;
+  }
+  final parts = process
+      .replaceAll('\\', '/')
+      .split('/')
+      .where((part) => part.isNotEmpty)
+      .toList();
+  // A folder of versions, such as Claude Code's .../claude/versions/, is named after its owner.
+  if (parts.length > 1 && parts.last == 'versions') parts.removeLast();
+  final name = parts.lastOrNull ?? process;
+  return name.endsWith('.app') ? name.substring(0, name.length - 4) : name;
+}
+
 /// A routing-only exchange format. Runtime settings and credentials never enter it.
 final class PerAppProfile {
   const PerAppProfile(
@@ -375,7 +406,8 @@ class PerAppRoutingDraft {
         for (final MapEntry(:key, :value) in targets.entries)
           if (processes.contains(key)) key: value,
       },
-      xrayTunEnabled: mode == 'off' ? saved.xrayTunEnabled : true,
+      // The connection mode stays: outside VPN mode the app saves per-app
+      // routing paused, as leaving VPN mode does.
       enforceRoutes: settings.enforceRoutes == _saved.enforceRoutes
           ? saved.enforceRoutes
           : settings.enforceRoutes,
@@ -417,8 +449,8 @@ class PerAppRoutingEditor extends StatefulWidget {
   final TunnelSettings settings;
   final bool windows, linux, enabled;
 
-  /// The servers an app can be sent through, as (ID, name).
-  final List<(String, String)> servers;
+  /// The servers an app can be sent through, as (ID, name, subscription name).
+  final List<(String, String, String)> servers;
   final Future<void> Function(TunnelSettings) onSave;
   final Widget? advancedRoutes;
   final PerAppRoutingDraft? draft;
@@ -627,7 +659,7 @@ class _PerAppRoutingEditorState extends State<PerAppRoutingEditor> {
         hosted = app;
       }
     }
-    if (hosted == null) return _RoutingApp(_name(process), process);
+    if (hosted == null) return _RoutingApp(perAppRuleName(process), process);
     if (hosted.process == process) return hosted;
     final suggested = _written(hosted.process) == _written(inner)
         ? hosted.suggested
@@ -638,35 +670,6 @@ class _PerAppRoutingEditorState extends State<PerAppRoutingEditor> {
       hosted.icon,
       suggested == null || inner == process ? suggested : 'children:$suggested',
     );
-  }
-
-  String _name(String process) {
-    if (process == unknownOwnerRule) return l10n.perAppUnknownOwner;
-    if (process != rulePath(process)) return _name(rulePath(process));
-    for (final kind in ['flatpak:', 'service:']) {
-      if (process.startsWith(kind)) return process.substring(kind.length);
-    }
-    if (process.startsWith('appimage:')) {
-      // An image, or a folder of images, is named after its file.
-      final parts = process
-          .substring(9)
-          .split('/')
-          .where((part) => part.isNotEmpty)
-          .toList();
-      final file = parts.lastOrNull ?? process;
-      return file.toLowerCase().endsWith('.appimage') && file.length > 9
-          ? file.substring(0, file.length - 9)
-          : file;
-    }
-    final parts = process
-        .replaceAll('\\', '/')
-        .split('/')
-        .where((part) => part.isNotEmpty)
-        .toList();
-    // A folder of versions, such as Claude Code's .../claude/versions/, is named after its owner.
-    if (parts.length > 1 && parts.last == 'versions') parts.removeLast();
-    final name = parts.lastOrNull ?? process;
-    return name.endsWith('.app') ? name.substring(0, name.length - 4) : name;
   }
 
   /// The app list's group of [app]. Unidentified traffic, a chosen file and a
@@ -728,7 +731,7 @@ class _PerAppRoutingEditorState extends State<PerAppRoutingEditor> {
         _RoutingApp(
           item['name'] is String && (item['name'] as String).isNotEmpty
               ? item['name'] as String
-              : _name(process),
+              : perAppRuleName(process),
           process,
           bytes is Uint8List && bytes.isNotEmpty && bytes.length <= 65536
               ? bytes
@@ -1206,7 +1209,7 @@ class _PerAppRoutingEditorState extends State<PerAppRoutingEditor> {
         'found' when connection.app.isNotEmpty => _app(connection.app).name,
         // A program in a folder of versions, such as Claude Code's
         // .../claude/versions/2.1.300, is named after the folder's owner.
-        'found' when connection.path.isNotEmpty => _name(
+        'found' when connection.path.isNotEmpty => perAppRuleName(
           RegExp(r'[\\/]versions[\\/][^\\/]+$').hasMatch(connection.path)
               ? connection.path.substring(
                   0,
@@ -1219,10 +1222,23 @@ class _PerAppRoutingEditorState extends State<PerAppRoutingEditor> {
         _ => l10n.perAppConnectionNoApp,
       };
 
+  // A shared Windows service host whose services the core did not name: the
+  // core names one only when the host runs just that one, and the host's
+  // program rule would take every Windows service.
+  bool _serviceHost(RecentConnection connection) {
+    if (!widget.windows || connection.app.isNotEmpty) return false;
+    final program = connection.path.isNotEmpty
+        ? connection.path
+        : connection.name;
+    final file = program.substring(program.lastIndexOf(RegExp(r'[\\/]')) + 1);
+    return file.toLowerCase() == 'svchost.exe';
+  }
+
   // The rule a connection's program gets: the app's rule when its path does
   // not name it, the host's update-proof rule, as for a picked app, else the
-  // program's bundle on macOS, else its path.
-  Future<String> _connectionRule(RecentConnection connection) async {
+  // program's bundle on macOS, else its path. A shared service host gets none.
+  Future<String?> _connectionRule(RecentConnection connection) async {
+    if (_serviceHost(connection)) return null;
     if (connection.app.isNotEmpty) return connection.app;
     final path = connection.path;
     final rule = widget.windows ? path.replaceAll('/', r'\') : path;
@@ -1249,19 +1265,20 @@ class _PerAppRoutingEditorState extends State<PerAppRoutingEditor> {
   Future<void> _addConnectionApp(RecentConnection connection) =>
       _operation(() async {
         final rule = await _connectionRule(connection);
-        if (!mounted) return;
+        if (rule == null || !mounted) return;
         setState(() {
           final listed = _rules([...selections, rule].join('\n'), targets);
           selections = listed.rules;
           targets = listed.targets;
           if (!apps.any((app) => identity(app.process) == identity(rule))) {
-            apps = [...apps, _RoutingApp(_name(rule), rule)]..sort(_byName);
-            _added.add(_RoutingApp(_name(rule), rule));
+            apps = [...apps, _RoutingApp(perAppRuleName(rule), rule)]
+              ..sort(_byName);
+            _added.add(_RoutingApp(perAppRuleName(rule), rule));
           }
         });
         if (mounted) {
           setState(() {
-            notice = l10n.perAppConnectionAdded(_name(rule));
+            notice = l10n.perAppConnectionAdded(perAppRuleName(rule));
             _countChanged();
           });
         }
@@ -1310,7 +1327,7 @@ class _PerAppRoutingEditorState extends State<PerAppRoutingEditor> {
           .where((app) => _coversPath(innerRule(app.process), via))
           .firstOrNull
           ?.name ??
-      _name(via);
+      perAppRuleName(via);
 
   String _connectionRoute(RecentConnection connection) =>
       switch (connection.kind) {
@@ -1318,8 +1335,33 @@ class _PerAppRoutingEditorState extends State<PerAppRoutingEditor> {
         'block' => l10n.perAppConnectionBlocked,
         'dns' => l10n.perAppConnectionDns,
         'routing' => l10n.perAppConnectionRouting,
+        'proxy' => _chosenThrough(connection) ?? l10n.perAppConnectionProxy,
         _ => l10n.perAppConnectionProxy,
       };
+
+  // The outbound of a per-app server or local proxy target: elarni-app-...,
+  // or elarni<N>-app-... beside a routing profile's own elarni- tags.
+  static final _perAppOutbound = RegExp(r'^elarni\d*-app-');
+
+  // What a per-app outbound took a connection through, as the saved rules
+  // covering its program chose; null unless they name one known server or a
+  // proxy. The main server's outbound says nothing of a target.
+  String? _chosenThrough(RecentConnection connection) {
+    if (!_perAppOutbound.hasMatch(connection.outbound)) return null;
+    final saved = widget.settings;
+    final chosen = {
+      for (final rule in saved.perAppProcesses)
+        if (_covers(rule, connection)) saved.perAppTargets[rule] ?? '',
+    };
+    if (chosen.length != 1) return null;
+    final target = chosen.single;
+    if (target.startsWith('proxy:')) {
+      return l10n.perAppConnectionLocalProxy(_proxyAddress(target));
+    }
+    if (!target.startsWith('node:')) return null;
+    final name = _serverName(target.substring(5));
+    return name == null ? null : l10n.perAppConnectionServer(name);
+  }
 
   Widget _connectionRow(RecentConnection connection) {
     final subtle = TextStyle(
@@ -1327,11 +1369,16 @@ class _PerAppRoutingEditorState extends State<PerAppRoutingEditor> {
     );
     final time = connection.time;
     String two(int value) => value.toString().padLeft(2, '0');
-    final canAdd =
+    final outsideList =
         connection.owner == 'found' &&
-        (connection.path.isNotEmpty || connection.app.isNotEmpty) &&
         !connection.listed &&
         !selections.any((rule) => _covers(rule, connection));
+    // It says why it has no Add button.
+    final serviceHost = outsideList && _serviceHost(connection);
+    final canAdd =
+        outsideList &&
+        !serviceHost &&
+        (connection.path.isNotEmpty || connection.app.isNotEmpty);
     final address = connection.host.contains(':')
         ? '[${connection.host}]:${connection.port}'
         : '${connection.host}:${connection.port}';
@@ -1362,6 +1409,8 @@ class _PerAppRoutingEditorState extends State<PerAppRoutingEditor> {
                   if (connection.unlisted) l10n.perAppConnectionNotListed,
                 ].join(' · '),
               }, style: subtle),
+              if (serviceHost)
+                Text(l10n.perAppConnectionServiceHost, style: subtle),
               if (connection.via.isNotEmpty)
                 Text(
                   l10n.perAppConnectionStartedBy(_startedBy(connection.via)),
@@ -1438,7 +1487,15 @@ class _PerAppRoutingEditorState extends State<PerAppRoutingEditor> {
             key: const Key('per-app-connections-restart'),
           ),
         ],
-        if (widget.settings.perAppMode == 'off') ...[
+        // Outside VPN mode turning per-app routing on and saving names no app.
+        if (!widget.settings.xrayTunEnabled) ...[
+          const SizedBox(height: 8),
+          Text(
+            l10n.perAppConnectionsNotApplied,
+            key: const Key('per-app-connections-not-applied'),
+            style: subtle,
+          ),
+        ] else if (widget.settings.perAppMode == 'off') ...[
           const SizedBox(height: 8),
           Text(
             l10n.perAppConnectionsOff,
@@ -1547,16 +1604,43 @@ class _PerAppRoutingEditorState extends State<PerAppRoutingEditor> {
     'routing' => l10n.targetFollowRouting,
     'block' => l10n.targetBlock,
     final value when value.startsWith('proxy:') => l10n.targetLocalProxy(
-      Uri.tryParse(value.substring(6))?.authority ?? value.substring(6),
+      _proxyAddress(value),
     ),
-    final value when value.startsWith('node:') =>
-      widget.servers
-              .where((server) => server.$1 == value.substring(5))
-              .map((server) => l10n.targetServer(server.$2))
-              .firstOrNull ??
-          l10n.targetMissingServer,
+    final value when value.startsWith('node:') => switch (_serverName(
+      value.substring(5),
+    )) {
+      final name? => l10n.targetServer(name),
+      null => l10n.targetMissingServer,
+    },
     _ => target,
   };
+
+  // A proxy target's host and port.
+  static String _proxyAddress(String target) =>
+      Uri.tryParse(target.substring(6))?.authority ?? target.substring(6);
+
+  // A server's name, with its subscription's when another server offered
+  // has the same name; null for a server not offered.
+  String? _serverName(String id) {
+    final server = widget.servers
+        .where((server) => server.$1 == id)
+        .firstOrNull;
+    if (server == null) return null;
+    final (_, name, subscription) = server;
+    return subscription.isNotEmpty &&
+            widget.servers.where((other) => other.$2 == name).length > 1
+        ? l10n.serverInSubscription(name, subscription)
+        : name;
+  }
+
+  // Whether the VPN takes only some destinations: Block and server targets
+  // act on no other.
+  bool get _routesNarrowed {
+    final routes = {
+      for (final route in draft.settings.includedRoutes) route.trim(),
+    };
+    return !routes.contains('0.0.0.0/0') || !routes.contains('::/0');
+  }
 
   Widget _targetSelect(String process, {double? width = 240}) {
     final current = targets[process] ?? _modeTarget;
@@ -2090,6 +2174,29 @@ class _PerAppRoutingEditorState extends State<PerAppRoutingEditor> {
                 ),
               ],
             ),
+            if (_routesNarrowed) ...[
+              const SizedBox(height: 8),
+              Row(
+                key: const Key('per-app-routes-narrowed'),
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Icon(
+                    CupertinoIcons.info,
+                    size: 16,
+                    color: Theme.of(context).colorScheme.onSurfaceVariant,
+                  ),
+                  const SizedBox(width: 8),
+                  Expanded(
+                    child: Text(
+                      l10n.perAppRoutesNarrowed,
+                      style: TextStyle(
+                        color: Theme.of(context).colorScheme.onSurfaceVariant,
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+            ],
             if (widget.advancedRoutes != null) ...[
               const SizedBox(height: 20),
               widget.advancedRoutes!,

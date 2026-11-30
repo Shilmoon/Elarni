@@ -133,6 +133,39 @@ Future<void> openPerAppRouting(WidgetTester tester) async {
   await tester.pumpAndSettle();
 }
 
+/// Answers the desktop host as the per-app editor and the preferences use it:
+/// no apps to list, and preferences kept in memory. Returns them as stored.
+Map<String, Object?> Function() desktopPreferences(
+  WidgetTester tester, [
+  String initial = '{}',
+]) {
+  var stored = initial;
+  final messenger = tester.binding.defaultBinaryMessenger;
+  messenger.setMockMethodCallHandler(DesktopIntegration.channel, (call) async {
+    switch (call.method) {
+      case 'routingApplications':
+        return [];
+      case 'getPreferences':
+        return stored;
+      case 'setPreferences':
+        stored = (call.arguments as Map)['json'] as String;
+    }
+    return null;
+  });
+  addTearDown(
+    () => messenger.setMockMethodCallHandler(DesktopIntegration.channel, null),
+  );
+  return () => jsonDecode(stored) as Map<String, Object?>;
+}
+
+const perAppNeedsVpnModeText =
+    'Per-app routing works only in the System-wide VPN connection mode. What '
+    'you set here is saved and starts to apply when you switch to it.';
+// macOS has no connection mode, only the Xray TUN switch.
+const perAppNeedsXrayTunText =
+    'Per-app routing works only with Xray TUN on. What you set here is saved '
+    'and starts to apply when you turn it on.';
+
 // Troubleshoot and recovery live in Settings, not on Home.
 Future<void> openTroubleshoot(WidgetTester tester) async {
   await openSettings(tester);
@@ -1961,6 +1994,119 @@ void main() {
     await tester.pumpWidget(const SizedBox());
   });
 
+  // A notice sent while Connect ran, such as a per-app server whose address
+  // was not found, was cleared as soon as the connection was up.
+  for (final (code, notice) in [
+    (
+      'per_app_target_unresolved',
+      'A server that an app is routed through could not be found by its '
+          'address. That app has no network until you reconnect or choose '
+          'another server for it in Per-app routing.',
+    ),
+    (
+      'managed_list_missing',
+      'A domain list of the routing profile is not downloaded yet, so its '
+          'rules do not apply. Elarni downloads it now that the connection '
+          'is up.',
+    ),
+  ]) {
+    testWidgets('a $code notice sent while connecting stays once connected', (
+      tester,
+    ) async {
+      final control = FakeTunnelControl();
+      control.onConnect = () async {
+        control.importListener?.call(code);
+        return control.phase = 'connected';
+      };
+      await pumpApp(tester, control, windows: true);
+      await tester.tap(find.text('Connect'));
+      await tester.pumpAndSettle();
+      expect(find.text('Disconnect'), findsWidgets);
+      expect(find.text(notice), findsOneWidget);
+      expect(tester.takeException(), isNull);
+      await tester.pumpWidget(const SizedBox());
+    });
+  }
+
+  testWidgets('a Connect without a notice ends with no message', (
+    tester,
+  ) async {
+    final control = FakeTunnelControl();
+    await pumpApp(tester, control, windows: true);
+    // A notice from before the Connect is not shown again after it.
+    control.importListener?.call('managed_list_missing');
+    await tester.pumpAndSettle();
+    expect(find.byTooltip('Dismiss message'), findsOneWidget);
+    await tester.tap(find.text('Connect'));
+    await tester.pumpAndSettle();
+    expect(find.text('Disconnect'), findsWidgets);
+    expect(find.byTooltip('Dismiss message'), findsNothing);
+    await tester.pumpWidget(const SizedBox());
+  });
+
+  testWidgets('a notice dismissed while connecting stays away', (tester) async {
+    final control = FakeTunnelControl();
+    final connected = Completer<void>();
+    control.onConnect = () async {
+      control.importListener?.call('managed_list_missing');
+      await connected.future;
+      return control.phase = 'connected';
+    };
+    await pumpApp(tester, control, windows: true);
+    await tester.tap(find.text('Connect'));
+    await tester.pump();
+    await tester.pump();
+    await tester.tap(find.byTooltip('Dismiss message'));
+    await tester.pump();
+    expect(find.byTooltip('Dismiss message'), findsNothing);
+    connected.complete();
+    await tester.pumpAndSettle();
+    expect(find.text('Disconnect'), findsWidgets);
+    expect(find.byTooltip('Dismiss message'), findsNothing);
+    expect(tester.takeException(), isNull);
+    await tester.pumpWidget(const SizedBox());
+  });
+
+  // A Connect that throws, and one that ends in the failed state.
+  for (final (name, fail) in [
+    (
+      'throws',
+      (FakeTunnelControl control) async =>
+          throw PlatformException(code: 'connection_failed'),
+    ),
+    (
+      'ends failed',
+      (FakeTunnelControl control) async => control.phase = 'failed',
+    ),
+  ]) {
+    testWidgets(
+      'a Connect that $name shows its failure, not a notice sent meanwhile',
+      (tester) async {
+        final control = FakeTunnelControl();
+        control.onConnect = () async {
+          control.importListener?.call('per_app_target_unresolved');
+          return fail(control);
+        };
+        await pumpApp(tester, control, windows: true);
+        await tester.tap(find.text('Connect'));
+        await tester.pumpAndSettle();
+        expect(
+          find.text(
+            'The selected server could not establish working access. '
+            'Retry this server and check its configuration or subscription.',
+          ),
+          findsOneWidget,
+        );
+        expect(
+          find.textContaining('could not be found by its address'),
+          findsNothing,
+        );
+        expect(tester.takeException(), isNull);
+        await tester.pumpWidget(const SizedBox());
+      },
+    );
+  }
+
   testWidgets(
     'profile group selector sends the node group and selected member',
     (tester) async {
@@ -2165,54 +2311,221 @@ void main() {
     );
   }
 
-  testWidgets('per-app editor saves selections and enables the TUN backend', (
+  // Per-app routing works only in VPN mode. Saving it in a proxy mode switched
+  // the whole connection to VPN mode without a word; there it is saved
+  // paused, as leaving VPN mode pauses it. On macOS the same goes for Xray
+  // TUN off.
+  for (final (mac, vpn) in [(false, false), (false, true), (true, false)])
+    testWidgets(
+      vpn
+          ? 'per-app editor saves selections in VPN mode'
+          : mac
+          ? 'per-app editor saves selections paused with Xray TUN off on macOS'
+          : 'per-app editor saves selections paused outside VPN mode',
+      (tester) async {
+        final preferences = desktopPreferences(tester);
+        final control = FakeTunnelControl()
+          ..settings = TunnelSettings(xrayTunEnabled: vpn);
+        await pumpApp(tester, control, windows: !mac);
+        await openPerAppRouting(tester);
+        final needsVpn = find.text(perAppNeedsVpnModeText);
+        final needsTun = find.text(perAppNeedsXrayTunText);
+        void expectLine() {
+          expect(needsVpn, !vpn && !mac ? findsOneWidget : findsNothing);
+          expect(needsTun, !vpn && mac ? findsOneWidget : findsNothing);
+        }
+
+        // Said before anything is saved.
+        expectLine();
+        expect(find.text('Routing mode'), findsNothing);
+        await tester.tap(find.byKey(const Key('per-app-routing-mode')));
+        await tester.pumpAndSettle();
+        await tester.tap(find.text('Bypass selected'));
+        await tester.pumpAndSettle();
+        await tester.sendKeyEvent(LogicalKeyboardKey.arrowDown);
+        await tester.pumpAndSettle();
+        expect(
+          find.widgetWithText(MenuItemButton, 'Bypass selected'),
+          findsOneWidget,
+        );
+        await tester.sendKeyEvent(LogicalKeyboardKey.escape);
+        await tester.pumpAndSettle();
+        await tester.tap(find.text('Add apps'));
+        await tester.pumpAndSettle();
+        await tester.tap(find.text('Profile & executable tools'));
+        await tester.pumpAndSettle();
+        // The line outside VPN mode moves it below the window.
+        await reveal(tester, find.text('Edit executable rules'));
+        await tester.tap(find.text('Edit executable rules'));
+        await tester.pumpAndSettle();
+        await tester.enterText(
+          find.widgetWithText(TextField, 'Executable names or full paths'),
+          'curl\nbrowser.exe',
+        );
+        await tester.tap(find.text('Update draft'));
+        await tester.pumpAndSettle();
+        await reveal(tester, find.text('Done'));
+        await tester.tap(find.text('Done'));
+        await tester.pumpAndSettle();
+        final target = find.byKey(const Key('per-app-target:curl'));
+        await reveal(tester, target);
+        await tester.tap(target);
+        await tester.pumpAndSettle();
+        await tester.tap(find.widgetWithText(MenuItemButton, 'Block').last);
+        await tester.pumpAndSettle();
+        await reveal(tester, find.text('Save changes'));
+        await tester.tap(find.text('Save changes'));
+        await tester.pumpAndSettle();
+        expect(control.settings.perAppProcesses, ['curl', 'browser.exe']);
+        expect(control.settings.perAppTargets, {'curl': 'block'});
+        expect(control.settings.xrayTunEnabled, vpn);
+        expect(control.settings.perAppMode, vpn ? 'bypass' : 'off');
+        expect(preferences()['pausedPerAppMode'] ?? '', vpn ? '' : 'bypass');
+        expectLine();
+        expect(tester.takeException(), isNull);
+      },
+    );
+
+  // Saved outside VPN mode, per-app routing waits for VPN mode as after
+  // leaving it: shown as saved, applied when VPN mode starts and paused again
+  // when it ends. A refused save keeps nothing.
+  testWidgets('per-app routing saved outside VPN mode starts with VPN mode', (
     tester,
   ) async {
-    const desktop = MethodChannel('com.elarni/desktop');
-    final messenger =
-        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
-    messenger.setMockMethodCallHandler(
-      desktop,
-      (call) async => call.method == 'routingApplications' ? [] : null,
-    );
-    addTearDown(() => messenger.setMockMethodCallHandler(desktop, null));
-    final control = FakeTunnelControl();
-    await pumpApp(tester, control);
+    final preferences = desktopPreferences(tester);
+    final updates = <TunnelSettings>[];
+    Object? refusal;
+    final control = FakeTunnelControl()
+      ..settings = const TunnelSettings(
+        perAppProcesses: ['fixture.exe'],
+        perAppTargets: {'fixture.exe': 'direct'},
+      );
+    control.onUpdate = (value) async {
+      updates.add(value);
+      if (refusal case final error?) {
+        refusal = null;
+        throw error;
+      }
+      return control.settings = value;
+    };
+    final modeSelect = find.byKey(const Key('per-app-routing-mode'));
+    String? shownMode() =>
+        tester.widget<ElarniSelect<String>>(modeSelect).value;
+    Future<void> pickMode(String label) async {
+      await tester.tap(modeSelect);
+      await tester.pumpAndSettle();
+      await tester.tap(find.widgetWithText(MenuItemButton, label).last);
+      await tester.pumpAndSettle();
+    }
+
+    Future<void> save() async {
+      await reveal(tester, find.text('Save changes'));
+      await tester.tap(find.text('Save changes'));
+      await tester.pumpAndSettle();
+    }
+
+    Future<void> choose(String current, String mode) async {
+      await openSettings(tester);
+      await selectCategory(tester, SettingsCategory.connection);
+      await tester.tap(find.text(current));
+      await tester.pumpAndSettle();
+      await tester.tap(find.widgetWithText(MenuItemButton, mode));
+      await tester.pumpAndSettle();
+    }
+
+    (bool, String) connection() =>
+        (control.settings.xrayTunEnabled, control.settings.perAppMode);
+
+    await pumpApp(tester, control, windows: true);
     await openPerAppRouting(tester);
-    expect(find.text('Routing mode'), findsNothing);
-    await tester.tap(find.byKey(const Key('per-app-routing-mode')));
+    expect(find.text(perAppNeedsVpnModeText), findsOneWidget);
+    expect(shownMode(), 'off');
+    await pickMode('Only selected');
+    refusal = PlatformException(code: 'invalid_settings');
+    await save();
+    expect(updates, hasLength(1));
+    expect(connection(), (false, 'off'));
+    expect(preferences()['pausedPerAppMode'] ?? '', '');
+    expect(find.textContaining('Setting could not be applied'), findsOneWidget);
+    // The refused edit is still there to save.
+    expect(shownMode(), 'proxyOnly');
+    // The notice covers Save changes until it is dismissed.
+    await tester.tap(find.byTooltip('Dismiss message'));
     await tester.pumpAndSettle();
-    await tester.tap(find.text('Bypass selected'));
-    await tester.pumpAndSettle();
-    await tester.sendKeyEvent(LogicalKeyboardKey.arrowDown);
-    await tester.pumpAndSettle();
-    expect(
-      find.widgetWithText(MenuItemButton, 'Bypass selected'),
-      findsOneWidget,
+    await save();
+    expect(updates, hasLength(2));
+    expect(connection(), (false, 'off'));
+    expect(control.settings.perAppProcesses, ['fixture.exe']);
+    expect(control.settings.perAppTargets, {'fixture.exe': 'direct'});
+    expect(preferences()['pausedPerAppMode'], 'proxyOnly');
+
+    // Shown as saved, with nothing left to save: leaving the page saves no
+    // edit, also after a restart.
+    await openSettings(tester);
+    await openPerAppRouting(tester);
+    expect(shownMode(), 'proxyOnly');
+    await tester.pumpWidget(const SizedBox());
+    await pumpApp(tester, control, windows: true);
+    await openPerAppRouting(tester);
+    expect(shownMode(), 'proxyOnly');
+    expect(find.text(perAppNeedsVpnModeText), findsOneWidget);
+    await openSettings(tester);
+    expect(updates, hasLength(2));
+
+    await choose('Local proxy only', 'System-wide VPN');
+    expect(connection(), (true, 'proxyOnly'));
+    expect(control.settings.perAppProcesses, ['fixture.exe']);
+    expect(control.settings.perAppTargets, {'fixture.exe': 'direct'});
+    expect(preferences()['pausedPerAppMode'], '');
+    await openPerAppRouting(tester);
+    expect(find.text(perAppNeedsVpnModeText), findsNothing);
+    expect(shownMode(), 'proxyOnly');
+    await choose('System-wide VPN', 'Local proxy only');
+    expect(connection(), (false, 'off'));
+    expect(preferences()['pausedPerAppMode'], 'proxyOnly');
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('per-app routing turned off outside VPN mode stays off', (
+    tester,
+  ) async {
+    final preferences = desktopPreferences(
+      tester,
+      jsonEncode({'pausedPerAppMode': 'bypass'}),
     );
-    await tester.sendKeyEvent(LogicalKeyboardKey.escape);
+    final control = FakeTunnelControl()
+      ..settings = const TunnelSettings(
+        systemProxyEnabled: true,
+        perAppProcesses: ['fixture.exe'],
+      );
+    final modeSelect = find.byKey(const Key('per-app-routing-mode'));
+    await pumpApp(tester, control, windows: true);
+    await openPerAppRouting(tester);
+    expect(tester.widget<ElarniSelect<String>>(modeSelect).value, 'bypass');
+    await tester.tap(modeSelect);
     await tester.pumpAndSettle();
-    await tester.tap(find.text('Add apps'));
-    await tester.pumpAndSettle();
-    await tester.tap(find.text('Profile & executable tools'));
-    await tester.pumpAndSettle();
-    await tester.tap(find.text('Edit executable rules'));
-    await tester.pumpAndSettle();
-    await tester.enterText(
-      find.widgetWithText(TextField, 'Executable names or full paths'),
-      'curl\nbrowser.exe',
-    );
-    await tester.tap(find.text('Update draft'));
-    await tester.pumpAndSettle();
-    await reveal(tester, find.text('Done'));
-    await tester.tap(find.text('Done'));
+    await tester.tap(find.widgetWithText(MenuItemButton, 'Off').last);
     await tester.pumpAndSettle();
     await reveal(tester, find.text('Save changes'));
     await tester.tap(find.text('Save changes'));
     await tester.pumpAndSettle();
-    expect(control.settings.perAppMode, 'bypass');
-    expect(control.settings.perAppProcesses, ['curl', 'browser.exe']);
-    expect(control.settings.xrayTunEnabled, isTrue);
+    expect(preferences()['pausedPerAppMode'], '');
+    expect(
+      (control.settings.xrayTunEnabled, control.settings.perAppMode),
+      (false, 'off'),
+    );
+    expect(control.settings.perAppProcesses, ['fixture.exe']);
+    await openSettings(tester);
+    await selectCategory(tester, SettingsCategory.connection);
+    await tester.tap(find.text('System proxy'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.widgetWithText(MenuItemButton, 'System-wide VPN'));
+    await tester.pumpAndSettle();
+    expect(
+      (control.settings.xrayTunEnabled, control.settings.perAppMode),
+      (true, 'off'),
+    );
+    expect(tester.takeException(), isNull);
   });
 
   testWidgets('route toggle keeps per-app edits made since the last rebuild', (
@@ -3133,6 +3446,73 @@ void main() {
     });
   });
 
+  // A restore gives the routing target to an app whose server the backup does
+  // not have; the message names it, so the user knows which rule changed.
+  testWidgets('a restore names the apps whose per-app server it did not bring '
+      'back', (tester) async {
+    const restored =
+        'Backup restored. Refresh subscription and routing data before '
+        'connecting.';
+    final control = _RestoringControl()
+      ..settings = const TunnelSettings(
+        xrayTunEnabled: true,
+        perAppMode: 'bypass',
+        perAppProcesses: [
+          'C:/Apps/Telegram/telegram.exe',
+          'children:game.exe',
+          'steam.exe',
+          'C:/Apps/Mail/mail.exe',
+        ],
+        perAppTargets: {
+          'C:/Apps/Telegram/telegram.exe': 'node:a',
+          'children:game.exe': 'node:b',
+          'steam.exe': 'node:c',
+          'C:/Apps/Mail/mail.exe': 'direct',
+        },
+      );
+    control.restored = control.settings.copyWith(
+      perAppTargets: {
+        'C:/Apps/Telegram/telegram.exe': 'node:restored-a',
+        'children:game.exe': 'routing',
+        'steam.exe': 'routing',
+        'C:/Apps/Mail/mail.exe': 'direct',
+      },
+    );
+    await pumpApp(tester, control, windows: true);
+    await openSettings(tester);
+    await selectCategory(tester, SettingsCategory.backup);
+    Future<void> restore() async {
+      final button = find.widgetWithText(OutlinedButton, 'Restore');
+      await tester.ensureVisible(button);
+      await tester.tap(button);
+      await tester.pumpAndSettle();
+      await tester.enterText(
+        find.descendant(
+          of: find.byType(AlertDialog),
+          matching: find.byType(TextField),
+        ),
+        'synthetic backup password',
+      );
+      await tester.tap(find.text('Choose backup and restore'));
+      await tester.pumpAndSettle();
+    }
+
+    await restore();
+    expect(
+      find.text(
+        '$restored These apps were routed through servers the backup does not '
+        'have: game.exe, steam.exe. They follow the routing rules now.',
+      ),
+      findsOneWidget,
+    );
+    // The window holds the restored targets: a restore that changes nothing
+    // names no app, where the targets from before the first one would.
+    await restore();
+    expect(control.restoredPasswords, hasLength(2));
+    expect(find.text(restored), findsOneWidget);
+    expect(tester.takeException(), isNull);
+  });
+
   testWidgets('the Import button says Importing only while importing', (
     tester,
   ) async {
@@ -3885,6 +4265,19 @@ final class _UnreadableStore extends FakeTunnelControl {
   Future<SubscriptionSnapshot> restoreCatalogBackup(String password) async {
     await super.restoreCatalogBackup(password);
     if (restoreError case final error?) throw error;
+    return snapshot;
+  }
+}
+
+/// A restore that renumbers servers as the platforms do: it leaves the
+/// settings [restored].
+final class _RestoringControl extends FakeTunnelControl {
+  TunnelSettings? restored;
+
+  @override
+  Future<SubscriptionSnapshot> restoreCatalogBackup(String password) async {
+    await super.restoreCatalogBackup(password);
+    if (restored case final value?) settings = value;
     return snapshot;
   }
 }

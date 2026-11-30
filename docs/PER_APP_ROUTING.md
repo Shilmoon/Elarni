@@ -3,7 +3,9 @@
 Desktop: Routing › Per-app routing. Android: Settings › Apps & routes. It needs
 system VPN mode. On desktop, leaving VPN mode (for System proxy or Local proxy only, or
 turning Xray TUN off on macOS) turns it off and keeps the app list and targets; returning to
-VPN mode turns it on again with the mode it had.
+VPN mode turns it on again with the mode it had. Outside VPN mode the editor still takes the
+list, the targets and the mode, and saves them the same way without changing the connection
+mode: they start to apply when you switch to VPN mode.
 
 - **Bypass:** listed apps connect directly; everything else uses normal routing.
 - **Only listed:** listed apps use normal routing; everything else connects directly.
@@ -23,6 +25,8 @@ that enters the VPN:
   IPv6 answers when its own target carries IPv6; queries the system resolver makes are
   judged by normal routing.
 - Apps that use Elarni's own SOCKS or HTTP listener follow normal routing.
+- With a narrowed **Included routes** list, only destinations inside it enter the VPN, so
+  Block and server targets apply only to those; the editor says so under the targets.
 
 Rules match the program's path or name, which any program can copy. In Bypass
 mode, list only apps you trust, by exact path in folders other users can't write.
@@ -206,9 +210,22 @@ DNS, listeners) restarts the tunnel.
 
 On Windows, Linux and Android, when a subscription refresh removes the server an app is
 routed through, the refresh still applies, and a running connection keeps its old settings
-until it ends; on Windows and Linux a notice says to choose another server for that app. A
-change that would restart the tunnel without that server fails before the connection stops,
-and so does the next Connect, which names the app's rule.
+until it ends; on Windows and Linux a notice says to choose another server for that app, also
+when you are not connected. A change that would restart the tunnel without that server fails
+before the connection stops, and so does the next Connect; on Windows and Linux its message
+names the app.
+
+On Windows, Linux and macOS, when you delete or hide a server an app is routed through, or
+delete its subscription, the confirmation names those apps, and they follow your routing rules
+from then on. On Windows and Linux, when the address of such a server cannot be found as the
+tunnel starts, the tunnel starts without it: that app has no network until you reconnect or
+choose another server, and a notice says so.
+
+Per-app settings are not part of a catalog backup; they stay on the device. On Windows, Linux
+and macOS, restoring a backup points an app's server target at the same server from the
+backup, the one with the same configuration, also when the backup was made on another device.
+When the backup does not have that server, the app follows your routing rules, and the message
+after the restore names it.
 
 ## Apps that were running before you connected
 

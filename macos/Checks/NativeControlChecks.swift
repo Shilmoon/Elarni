@@ -208,6 +208,8 @@ struct NativeControlChecks {
     await record { try await otherSubscriptionAssetsCheck(defaults: defaults) }
     await record { try await crossSubscriptionRecoveryCheck(defaults: defaults) }
     await record { try await perAppTargetCheck(defaults: defaults) }
+    await record { try await perAppTargetRestoreCheck(defaults: defaults) }
+    await record { try await perAppTargetRestoreFallbackCheck(defaults: defaults) }
     await record { try await perAppTargetRefreshCheck(defaults: defaults) }
     await record { try await failedDeletionCheck(defaults: defaults) }
     await record { try await coreLogCheck(defaults: defaults) }
@@ -232,7 +234,7 @@ struct NativeControlChecks {
     print("PASS production ICMP probe supports Automatic IPv4/IPv6, address fallback and explicit family")
     guard keychainCalls == 0 else { throw Failure(message: "fixture unexpectedly needed credentials") }
     guard selectionFailures.isEmpty else { throw Failure(message: selectionFailures.joined(separator: "; ")) }
-    print("25 native control checks passed; no VPN preferences or credentials used; ICMP uses loopback only")
+    print("27 native control checks passed; no VPN preferences or credentials used; ICMP uses loopback only")
   }
 
   // Claude Code as the Claude app installs it, claude-code/<version>/<build>/claude.app, gets a new
@@ -993,6 +995,126 @@ struct NativeControlChecks {
       throw Failure(message: "a restore did not follow the per-app target to its renumbered server")
     }
     print("PASS a catalog restore keeps per-app server targets on their renumbered servers")
+  }
+
+  // Per-app settings stay on the Mac, so a backup made on another catalog holds none of the IDs their
+  // server targets name. Such a target kept its old ID, and every Connect failed, although the same
+  // server came back from the backup.
+  static func perAppTargetRestoreCheck(defaults: UserDefaults) async throws {
+    let directory = FileManager.default.temporaryDirectory.appendingPathComponent("elarni-per-app-restore-\(UUID())")
+    defer { try? FileManager.default.removeItem(at: directory) }
+    let (store, selected, _) = try await twoSubscriptions(directory.appendingPathComponent("device"))
+    // Another catalog with the same server under another ID; its hidden import stays out of its backup.
+    let (elsewhere, copy, _) = try await twoSubscriptions(directory.appendingPathComponent("elsewhere"))
+    try TunnelCommandCoordinator(defaults: defaults).persist(.disconnected)
+    let manager = SwitchManager(plan: Data("{}".utf8))
+    manager.fixtureSession.fixtureStatus = .disconnected
+    let messenger = ControlMessenger()
+    let controller = TunnelMethodChannel(messenger: messenger, defaults: defaults, observesSystem: false,
+      makeSubscriptions: { store }, loadPreferences: { [manager] })
+    defer { withExtendedLifetime(controller) {} }
+    let savedSettings = defaults.data(forKey: "ElarniTunnelSettingsV1")
+    defer {
+      defaults.set(savedSettings, forKey: "ElarniTunnelSettingsV1")
+      defaults.removeObject(forKey: TunnelMethodChannel.automationKey)
+    }
+    let app = "/Applications/A.app/"
+    _ = try await messenger.call("updateTunnelSettings", arguments: ["xrayTunEnabled": true, "includeAllNetworks": false,
+      "perAppMode": "bypass", "perAppProcesses": [app], "perAppTargets": [app: "node:\(selected.node)"]])
+    let password = "per-app-restore-check"
+    let document = try elsewhere.backupCatalog().document
+    func sealed(_ document: [String: Any]) throws -> String {
+      try TunnelMethodChannel.invokeLibXray(method: "sealCatalogBackup", payload: ["catalog": document, "password": password])["text"] as! String
+    }
+
+    // A restore that fails leaves the settings as they were: here the Mac refuses a group choice the
+    // server does not offer.
+    var refused = document
+    var sources = refused["subscriptions"] as! [[String: Any]]
+    var nodes = sources[0]["nodes"] as! [[String: Any]]
+    nodes[0]["groupOverrides"] = ["Missing group": "none"]
+    sources[0]["nodes"] = nodes
+    refused["subscriptions"] = sources
+    let before = store.snapshot() as NSDictionary
+    do {
+      _ = try await messenger.call("restoreCatalogBackup", arguments: ["password": password, "headless": true,
+        "content": try sealed(refused)])
+      throw Failure(message: "the Mac restored a backup with a group choice its server does not offer")
+    } catch let failure as Failure where failure.message.hasPrefix("restoreCatalogBackup: ") {}
+    guard try await messenger.call("tunnelSettings")["perAppTargets"] as? [String: String] == [app: "node:\(selected.node)"],
+          (store.snapshot() as NSDictionary).isEqual(before) else {
+      throw Failure(message: "a failed restore changed the per-app targets or the catalog")
+    }
+
+    _ = try await messenger.call("restoreCatalogBackup", arguments: ["password": password, "headless": true,
+      "content": try sealed(document)])
+    let groups = store.snapshot()["subscriptions"] as! [[String: Any]]
+    let restoredNodes = groups.count == 1 ? groups[0]["nodes"] as? [[String: Any]] ?? [] : []
+    let restored = restoredNodes.count == 1 ? restoredNodes[0]["id"] as? String : nil
+    let targets = try await messenger.call("tunnelSettings")["perAppTargets"] as? [String: String]
+    guard let restored, restored != selected.node, restored != copy.node, targets == [app: "node:\(restored)"] else {
+      throw Failure(message: "a restore of another catalog's backup did not point the per-app target at the same server: " +
+        "\(String(describing: targets))")
+    }
+    print("PASS a restore points a per-app target at the same server from another catalog's backup; a failed one changes nothing")
+  }
+
+  // A per-app target whose server the backup does not have, or that named none even before the restore,
+  // follows the routing rules after it, as after a delete. It used to keep its ID, and every Connect
+  // failed; with no target at all, Bypass would send its app around the VPN.
+  static func perAppTargetRestoreFallbackCheck(defaults: UserDefaults) async throws {
+    let directory = FileManager.default.temporaryDirectory.appendingPathComponent("elarni-per-app-restore-fallback-\(UUID())")
+    defer { try? FileManager.default.removeItem(at: directory) }
+    let (store, selected, other) = try await twoSubscriptions(directory.appendingPathComponent("device"))
+    // The other catalog's hidden import stays out of its backup: the backup has only the shown server.
+    let (elsewhere, _, _) = try await twoSubscriptions(directory.appendingPathComponent("elsewhere"))
+    try TunnelCommandCoordinator(defaults: defaults).persist(.disconnected)
+    let manager = SwitchManager(plan: Data("{}".utf8))
+    manager.fixtureSession.fixtureStatus = .disconnected
+    let messenger = ControlMessenger()
+    let controller = TunnelMethodChannel(messenger: messenger, defaults: defaults, observesSystem: false,
+      makeSubscriptions: { store }, loadPreferences: { [manager] })
+    defer { withExtendedLifetime(controller) {} }
+    let savedSettings = defaults.data(forKey: "ElarniTunnelSettingsV1")
+    defer {
+      defaults.set(savedSettings, forKey: "ElarniTunnelSettingsV1")
+      defaults.removeObject(forKey: TunnelMethodChannel.automationKey)
+    }
+    let apps = ["/Applications/A.app/", "/Applications/B.app/", "/Applications/C.app/", "/Applications/D.app/"]
+    // A link import joins the shown server's group: a server of this Mac that the backup does not have.
+    let spareGroup = try store.registerProfiles("socks://127.0.0.1:1082#Spare")
+    _ = try await store.refresh(id: spareGroup)
+    let spareNodes = (store.snapshot()["subscriptions"] as! [[String: Any]])
+      .first { $0["id"] as? String == spareGroup }?["nodes"] as? [[String: Any]] ?? []
+    guard spareGroup == selected.subscription, spareNodes.count == 2,
+          let spare = spareNodes.compactMap({ $0["id"] as? String }).first(where: { $0 != selected.node }) else {
+      throw Failure(message: "the spare server did not join the shown server's group")
+    }
+    let targets = [apps[0]: "node:\(selected.node)", apps[1]: "node:\(spare)", apps[2]: "node:\(other.node)",
+      apps[3]: "direct"]
+    _ = try await messenger.call("updateTunnelSettings", arguments: ["xrayTunEnabled": true, "includeAllNetworks": false,
+      "perAppMode": "bypass", "perAppProcesses": apps, "perAppTargets": targets])
+    // Settings refuse a target on no server; one is left so when its subscription is deleted headless.
+    _ = try await messenger.call("deleteSubscription", arguments: ["id": other.subscription])
+    guard try await messenger.call("tunnelSettings")["perAppTargets"] as? [String: String] == targets else {
+      throw Failure(message: "a headless delete changed the per-app targets")
+    }
+    let password = "per-app-restore-fallback-check"
+    let sealed = try TunnelMethodChannel.invokeLibXray(method: "sealCatalogBackup",
+      payload: ["catalog": try elsewhere.backupCatalog().document, "password": password])["text"] as! String
+    _ = try await messenger.call("restoreCatalogBackup", arguments: ["password": password, "headless": true, "content": sealed])
+    let groups = store.snapshot()["subscriptions"] as! [[String: Any]]
+    let restoredNodes = groups.count == 1 ? groups[0]["nodes"] as? [[String: Any]] ?? [] : []
+    let restored = restoredNodes.count == 1 ? restoredNodes[0]["id"] as? String : nil
+    let settings = try await messenger.call("tunnelSettings")
+    guard let restored,
+          settings["perAppTargets"] as? [String: String] == [apps[0]: "node:\(restored)", apps[1]: "routing",
+            apps[2]: "routing", apps[3]: "direct"],
+          settings["perAppProcesses"] as? [String] == apps else {
+      throw Failure(message: "a restore left per-app targets on servers it did not bring back: " +
+        "\(String(describing: settings["perAppTargets"])), rules \(String(describing: settings["perAppProcesses"]))")
+    }
+    print("PASS a restore gives the routing target to apps whose server the backup lacks or that named none; their rules stay")
   }
 
   // While connected, an update that drops the server an app is routed through still publishes, as

@@ -84,6 +84,11 @@ class AppLocalizationsEn extends AppLocalizations {
       'An app in Per-app routing uses a server that no longer exists.';
 
   @override
+  String issuePerAppTargetMissingNamed(String apps) {
+    return '$apps in Per-app routing: the server no longer exists.';
+  }
+
+  @override
   String get issueAssetsMissingRemedy =>
       'Open Routing and use Refresh routing data, then connect again.';
 
@@ -783,6 +788,10 @@ class AppLocalizationsEn extends AppLocalizations {
       'Each app can connect directly, follow your routing rules, be blocked, use a server from any subscription, or use a local SOCKS5 or HTTP proxy such as ByeByeDPI. VPN traffic only; DNS and local proxy rules are unchanged.';
 
   @override
+  String get perAppRoutesNarrowed =>
+      'Included routes are narrowed: Block and server targets apply only to destinations inside that list.';
+
+  @override
   String get targetDirect => 'Direct';
 
   @override
@@ -830,6 +839,15 @@ class AppLocalizationsEn extends AppLocalizations {
       'All apps follow your routing rules. Your app selections are kept.';
 
   @override
+  String perAppNeedsVpnMode(String mode) {
+    return 'Per-app routing works only in the $mode connection mode. What you set here is saved and starts to apply when you switch to it.';
+  }
+
+  @override
+  String get perAppNeedsXrayTun =>
+      'Per-app routing works only with Xray TUN on. What you set here is saved and starts to apply when you turn it on.';
+
+  @override
   String get perAppOnlyHelp =>
       'Selected apps follow your routing rules unless you choose another target for them. All other apps connect directly.';
 
@@ -869,6 +887,11 @@ class AppLocalizationsEn extends AppLocalizations {
   @override
   String targetServer(Object name) {
     return 'Server · $name';
+  }
+
+  @override
+  String serverInSubscription(String name, String subscription) {
+    return '$name ($subscription)';
   }
 
   @override
@@ -1228,6 +1251,14 @@ class AppLocalizationsEn extends AppLocalizations {
   @override
   String get perAppTargetGoneKept =>
       'A server that an app is routed through is gone from its subscription. The connection keeps the old settings; choose another server for that app in Per-app routing.';
+
+  @override
+  String get perAppTargetGone =>
+      'A server that an app is routed through is gone from its subscription. Choose another server for that app in Per-app routing.';
+
+  @override
+  String get perAppTargetUnresolved =>
+      'A server that an app is routed through could not be found by its address. That app has no network until you reconnect or choose another server for it in Per-app routing.';
 
   @override
   String get selectedServerReplaced =>
@@ -2905,6 +2936,11 @@ class AppLocalizationsEn extends AppLocalizations {
   String get deleteServerQuestion => 'Delete server?';
 
   @override
+  String perAppTargetsFollowRouting(String apps) {
+    return 'Per-app routing sends these apps through it: $apps. They will follow the routing rules instead.';
+  }
+
+  @override
   String get hideServerQuestion => 'Hide server?';
 
   @override
@@ -3109,6 +3145,11 @@ class AppLocalizationsEn extends AppLocalizations {
   @override
   String get backupRestored =>
       'Backup restored. Refresh subscription and routing data before connecting.';
+
+  @override
+  String backupRestoredPerAppTargets(String apps) {
+    return 'These apps were routed through servers the backup does not have: $apps. They follow the routing rules now.';
+  }
 
   @override
   String get resetElarni => 'Reset Elarni';
@@ -3470,6 +3511,10 @@ class AppLocalizationsEn extends AppLocalizations {
       'Per-app routing is off, so apps are not named. Turn it on and save to see them.';
 
   @override
+  String get perAppConnectionsNotApplied =>
+      'Per-app routing does not apply now, so apps are not named.';
+
+  @override
   String get perAppConnectionsEmpty => 'No connections yet.';
 
   @override
@@ -3483,6 +3528,16 @@ class AppLocalizationsEn extends AppLocalizations {
 
   @override
   String get perAppConnectionProxy => 'Through a server';
+
+  @override
+  String perAppConnectionServer(String name) {
+    return 'Through $name';
+  }
+
+  @override
+  String perAppConnectionLocalProxy(String address) {
+    return 'Through the proxy $address';
+  }
 
   @override
   String get perAppConnectionBlocked => 'Blocked';
@@ -3501,6 +3556,10 @@ class AppLocalizationsEn extends AppLocalizations {
 
   @override
   String get perAppConnectionAdd => 'Add to list';
+
+  @override
+  String get perAppConnectionServiceHost =>
+      'A shared Windows service host. Add the service itself from Add apps.';
 
   @override
   String perAppConnectionAdded(String name) {

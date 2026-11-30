@@ -84,6 +84,11 @@ class AppLocalizationsRu extends AppLocalizations {
       'Приложение в «Маршрутизации приложений» использует сервер, которого больше нет.';
 
   @override
+  String issuePerAppTargetMissingNamed(String apps) {
+    return '$apps в «Маршрутизации приложений»: сервера больше нет.';
+  }
+
+  @override
   String get issueAssetsMissingRemedy =>
       'Откройте «Маршрутизацию», нажмите «Обновить данные маршрутизации» и подключитесь снова.';
 
@@ -789,6 +794,10 @@ class AppLocalizationsRu extends AppLocalizations {
       'Каждое приложение может подключаться напрямую, идти по вашим правилам маршрутизации, быть заблокированным, использовать сервер из любой подписки или локальный SOCKS5- или HTTP-прокси, например ByeByeDPI. Только трафик VPN; правила DNS и локального прокси не меняются.';
 
   @override
+  String get perAppRoutesNarrowed =>
+      'Список включённых маршрутов сужен: «Блокировать» и целевые серверы действуют только для адресов из этого списка.';
+
+  @override
   String get targetDirect => 'Напрямую';
 
   @override
@@ -837,6 +846,15 @@ class AppLocalizationsRu extends AppLocalizations {
       'Все приложения идут по вашим правилам маршрутизации. Выбор приложений сохранён.';
 
   @override
+  String perAppNeedsVpnMode(String mode) {
+    return 'Маршрутизация приложений работает только в режиме подключения «$mode». То, что вы зададите здесь, сохранится и начнёт действовать, когда вы переключитесь на этот режим.';
+  }
+
+  @override
+  String get perAppNeedsXrayTun =>
+      'Маршрутизация приложений работает только при включённом Xray TUN. То, что вы зададите здесь, сохранится и начнёт действовать, когда вы его включите.';
+
+  @override
   String get perAppOnlyHelp =>
       'Выбранные приложения идут по вашим правилам маршрутизации, если вы не выбрали для них другую цель. Все остальные приложения подключаются напрямую.';
 
@@ -876,6 +894,11 @@ class AppLocalizationsRu extends AppLocalizations {
   @override
   String targetServer(Object name) {
     return 'Сервер · $name';
+  }
+
+  @override
+  String serverInSubscription(String name, String subscription) {
+    return '$name ($subscription)';
   }
 
   @override
@@ -1239,6 +1262,14 @@ class AppLocalizationsRu extends AppLocalizations {
   @override
   String get perAppTargetGoneKept =>
       'Сервер, через который направлено приложение, пропал из подписки. Подключение работает с прежними настройками; выберите для этого приложения другой сервер в «Маршрутизации приложений».';
+
+  @override
+  String get perAppTargetGone =>
+      'Сервер, через который направлено приложение, пропал из подписки. Выберите для этого приложения другой сервер в «Маршрутизации приложений».';
+
+  @override
+  String get perAppTargetUnresolved =>
+      'Не удалось найти по адресу сервер, через который направлено приложение. У этого приложения нет сети, пока вы не переподключитесь или не выберете для него другой сервер в «Маршрутизации приложений».';
 
   @override
   String get selectedServerReplaced =>
@@ -2943,6 +2974,11 @@ class AppLocalizationsRu extends AppLocalizations {
   String get deleteServerQuestion => 'Удалить сервер?';
 
   @override
+  String perAppTargetsFollowRouting(String apps) {
+    return '«Маршрутизация приложений» направляет через него эти приложения: $apps. Вместо этого они пойдут по правилам маршрутизации.';
+  }
+
+  @override
   String get hideServerQuestion => 'Скрыть сервер?';
 
   @override
@@ -3165,6 +3201,11 @@ class AppLocalizationsRu extends AppLocalizations {
   @override
   String get backupRestored =>
       'Копия восстановлена. Перед подключением обновите подписки и данные маршрутизации.';
+
+  @override
+  String backupRestoredPerAppTargets(String apps) {
+    return 'Эти приложения шли через серверы, которых нет в копии: $apps. Теперь они следуют правилам маршрутизации.';
+  }
 
   @override
   String get resetElarni => 'Сбросить Elarni';
@@ -3532,6 +3573,10 @@ class AppLocalizationsRu extends AppLocalizations {
       'Маршрутизация по приложениям выключена, поэтому приложения не определяются. Включите её и сохраните.';
 
   @override
+  String get perAppConnectionsNotApplied =>
+      'Маршрутизация приложений сейчас не действует, поэтому приложения не названы.';
+
+  @override
   String get perAppConnectionsEmpty => 'Подключений пока нет.';
 
   @override
@@ -3545,6 +3590,16 @@ class AppLocalizationsRu extends AppLocalizations {
 
   @override
   String get perAppConnectionProxy => 'Через сервер';
+
+  @override
+  String perAppConnectionServer(String name) {
+    return 'Через $name';
+  }
+
+  @override
+  String perAppConnectionLocalProxy(String address) {
+    return 'Через прокси $address';
+  }
 
   @override
   String get perAppConnectionBlocked => 'Заблокировано';
@@ -3563,6 +3618,10 @@ class AppLocalizationsRu extends AppLocalizations {
 
   @override
   String get perAppConnectionAdd => 'Добавить в список';
+
+  @override
+  String get perAppConnectionServiceHost =>
+      'Общий хост служб Windows. Добавьте саму службу через «Добавить приложения».';
 
   @override
   String perAppConnectionAdded(String name) {

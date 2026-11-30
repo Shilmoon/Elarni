@@ -236,6 +236,12 @@ abstract class AppLocalizations {
   /// **'An app in Per-app routing uses a server that no longer exists.'**
   String get issuePerAppTargetMissing;
 
+  /// No description provided for @issuePerAppTargetMissingNamed.
+  ///
+  /// In en, this message translates to:
+  /// **'{apps} in Per-app routing: the server no longer exists.'**
+  String issuePerAppTargetMissingNamed(String apps);
+
   /// No description provided for @issueAssetsMissingRemedy.
   ///
   /// In en, this message translates to:
@@ -1394,6 +1400,12 @@ abstract class AppLocalizations {
   /// **'Each app can connect directly, follow your routing rules, be blocked, use a server from any subscription, or use a local SOCKS5 or HTTP proxy such as ByeByeDPI. VPN traffic only; DNS and local proxy rules are unchanged.'**
   String get perAppTargetsHelp;
 
+  /// No description provided for @perAppRoutesNarrowed.
+  ///
+  /// In en, this message translates to:
+  /// **'Included routes are narrowed: Block and server targets apply only to destinations inside that list.'**
+  String get perAppRoutesNarrowed;
+
   /// No description provided for @targetDirect.
   ///
   /// In en, this message translates to:
@@ -1478,6 +1490,18 @@ abstract class AppLocalizations {
   /// **'All apps follow your routing rules. Your app selections are kept.'**
   String get perAppOffHelp;
 
+  /// No description provided for @perAppNeedsVpnMode.
+  ///
+  /// In en, this message translates to:
+  /// **'Per-app routing works only in the {mode} connection mode. What you set here is saved and starts to apply when you switch to it.'**
+  String perAppNeedsVpnMode(String mode);
+
+  /// No description provided for @perAppNeedsXrayTun.
+  ///
+  /// In en, this message translates to:
+  /// **'Per-app routing works only with Xray TUN on. What you set here is saved and starts to apply when you turn it on.'**
+  String get perAppNeedsXrayTun;
+
   /// No description provided for @perAppOnlyHelp.
   ///
   /// In en, this message translates to:
@@ -1543,6 +1567,12 @@ abstract class AppLocalizations {
   /// In en, this message translates to:
   /// **'Server · {name}'**
   String targetServer(Object name);
+
+  /// No description provided for @serverInSubscription.
+  ///
+  /// In en, this message translates to:
+  /// **'{name} ({subscription})'**
+  String serverInSubscription(String name, String subscription);
 
   /// No description provided for @targetLocalProxy.
   ///
@@ -2125,6 +2155,18 @@ abstract class AppLocalizations {
   /// In en, this message translates to:
   /// **'A server that an app is routed through is gone from its subscription. The connection keeps the old settings; choose another server for that app in Per-app routing.'**
   String get perAppTargetGoneKept;
+
+  /// No description provided for @perAppTargetGone.
+  ///
+  /// In en, this message translates to:
+  /// **'A server that an app is routed through is gone from its subscription. Choose another server for that app in Per-app routing.'**
+  String get perAppTargetGone;
+
+  /// No description provided for @perAppTargetUnresolved.
+  ///
+  /// In en, this message translates to:
+  /// **'A server that an app is routed through could not be found by its address. That app has no network until you reconnect or choose another server for it in Per-app routing.'**
+  String get perAppTargetUnresolved;
 
   /// No description provided for @selectedServerReplaced.
   ///
@@ -4964,6 +5006,12 @@ abstract class AppLocalizations {
   /// **'Delete server?'**
   String get deleteServerQuestion;
 
+  /// No description provided for @perAppTargetsFollowRouting.
+  ///
+  /// In en, this message translates to:
+  /// **'Per-app routing sends these apps through it: {apps}. They will follow the routing rules instead.'**
+  String perAppTargetsFollowRouting(String apps);
+
   /// No description provided for @hideServerQuestion.
   ///
   /// In en, this message translates to:
@@ -5263,6 +5311,12 @@ abstract class AppLocalizations {
   /// In en, this message translates to:
   /// **'Backup restored. Refresh subscription and routing data before connecting.'**
   String get backupRestored;
+
+  /// No description provided for @backupRestoredPerAppTargets.
+  ///
+  /// In en, this message translates to:
+  /// **'These apps were routed through servers the backup does not have: {apps}. They follow the routing rules now.'**
+  String backupRestoredPerAppTargets(String apps);
 
   /// No description provided for @resetElarni.
   ///
@@ -5864,6 +5918,12 @@ abstract class AppLocalizations {
   /// **'Per-app routing is off, so apps are not named. Turn it on and save to see them.'**
   String get perAppConnectionsOff;
 
+  /// No description provided for @perAppConnectionsNotApplied.
+  ///
+  /// In en, this message translates to:
+  /// **'Per-app routing does not apply now, so apps are not named.'**
+  String get perAppConnectionsNotApplied;
+
   /// No description provided for @perAppConnectionsEmpty.
   ///
   /// In en, this message translates to:
@@ -5893,6 +5953,18 @@ abstract class AppLocalizations {
   /// In en, this message translates to:
   /// **'Through a server'**
   String get perAppConnectionProxy;
+
+  /// No description provided for @perAppConnectionServer.
+  ///
+  /// In en, this message translates to:
+  /// **'Through {name}'**
+  String perAppConnectionServer(String name);
+
+  /// No description provided for @perAppConnectionLocalProxy.
+  ///
+  /// In en, this message translates to:
+  /// **'Through the proxy {address}'**
+  String perAppConnectionLocalProxy(String address);
 
   /// No description provided for @perAppConnectionBlocked.
   ///
@@ -5929,6 +6001,12 @@ abstract class AppLocalizations {
   /// In en, this message translates to:
   /// **'Add to list'**
   String get perAppConnectionAdd;
+
+  /// No description provided for @perAppConnectionServiceHost.
+  ///
+  /// In en, this message translates to:
+  /// **'A shared Windows service host. Add the service itself from Add apps.'**
+  String get perAppConnectionServiceHost;
 
   /// No description provided for @perAppConnectionAdded.
   ///
