@@ -42,6 +42,14 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
 
 ### Fixed
 
+- **Android: Per-app routing opens when its list names an app twice.** A list that repeated an
+  app not installed on the phone, from "Load into draft" or an app listed twice and uninstalled
+  later, closed Elarni each time the editor opened. Each app is now listed once, a saved list
+  with repeats opens without them, and one tap unticks an app. "Use package list" keeps the apps
+  ticked since the editor opened. It refuses more than 256 apps, or a line that is not a package
+  name or names Elarni itself, and says which line, instead of taking a list that saving then
+  refused. Search ignores a trailing space, and when the installed apps cannot be read, the
+  listed ones are no longer called unavailable.
 - For contributors: the path-change burst tests of Hysteria, gRPC and TUIC
   (`TestBurstOfPathChangesRetiresOnceMore`) no longer fail on a runner whose timers run late.
   They sent ten signals over 90% of one check whatever the time taken, and a signal sent after

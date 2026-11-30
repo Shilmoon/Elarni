@@ -462,6 +462,10 @@
     <string name="android_packages_one_per_line">Пакеты Android · по одному на строку</string>
     <string name="package_profile_tools">Пакеты и профили</string>
     <string name="not_currently_visible_remove_unavailable_apps">Сейчас не видны: %1$s. Уберите недоступные приложения перед подключением.</string>
+    <string name="listed_apps">В списке: %1$s.</string>
+    <string name="not_an_android_package_name">Это не имя пакета Android: %1$s. Используйте имена вида com.example.app, по одному на строку.</string>
+    <string name="elarni_itself_cannot_be_listed">Сам Elarni нельзя добавить в список. Уберите %1$s.</string>
+    <string name="up_to_256_apps_can_be_listed">В списке может быть не больше 256 приложений. Уберите лишние и повторите.</string>
     <string name="no_other_installed_apps">Других установленных приложений нет.</string>
     <string name="the_system_on_this_phone_keeps">Система этого телефона не даёт Elarni прочитать установленные приложения. Разрешите это в настройках приложения Elarni и вернитесь сюда.</string>
     <string name="open_app_settings">Открыть настройки приложения</string>

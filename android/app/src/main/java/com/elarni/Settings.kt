@@ -35,6 +35,38 @@ object DnsChoice {
     }
 }
 
+/**
+ * The per-app package list's rule. [Settings.normalize] and the per-app editor's "Use package list" and "Load into draft"
+ * share it, so the editor never takes a list that saving or a load would refuse. Kept apart from [Settings], whose titles
+ * need the application, so unit tests can call it. [self] is this app's own package (the debug build's has a suffix).
+ */
+object PerAppList {
+    const val LIMIT = 256
+    private val packageName = Regex("^[A-Za-z][A-Za-z0-9_]*(\\.[A-Za-z0-9_]+)+$")
+    sealed interface Problem
+    data class NotAPackage(val entry: String) : Problem
+    /** Elarni routes none of its own traffic by app: the VPN always leaves it out. */
+    data object OwnApp : Problem
+    data object TooMany : Problem
+    /** Why [packages] cannot be the list: its first entry that is no package name or is [self], else more than [LIMIT] entries; null when it can. */
+    fun problem(packages: List<String>, self: String): Problem? {
+        packages.firstOrNull { it == self || it.toByteArray().size > 1024 || !packageName.matches(it) }?.let { return if (it == self) OwnApp else NotAPackage(it) }
+        return if (packages.size > LIMIT) TooMany else null
+    }
+    /**
+     * A stored list as normalization keeps it, before [problem] checks it: each package once, where it was first listed,
+     * and without [self], whose target goes with it. A package listed twice gave the editor two rows with one key.
+     */
+    fun clean(settings: JSONObject, self: String) {
+        settings.put("perAppProcesses", JSONArray(settings.strings("perAppProcesses").distinct().filter { it != self }))
+        (settings.opt("perAppTargets") as? JSONObject)?.let { targets ->
+            settings.put("perAppTargets", JSONObject().apply { targets.keys().forEach { if (it != self) put(it, targets.get(it)) } })
+        }
+    }
+    /** Whether the app's [name] or [packageName] holds the search [query]; spaces around it do not count. */
+    fun matches(name: String, packageName: String, query: String) = query.trim().let { name.contains(it, true) || packageName.contains(it, true) }
+}
+
 object Settings {
     val logLevels = listOf("none", "error", "warning", "info", "debug")
     /** A section's name in the interface language; [SettingField.section] stays the English key. */
@@ -171,9 +203,11 @@ object Settings {
         val mode = value.opt("perAppMode") as? String ?: throw AppFailure("invalid_per_app")
         val input = value.optJSONArray("perAppProcesses") ?: throw AppFailure("invalid_per_app")
         if ((0 until input.length()).any { input.get(it) !is String }) throw AppFailure("invalid_per_app")
+        // A stored list that repeats a package or names Elarni opens cleaned, and the next save stores it so.
+        val self = ElarniApplication.instance.packageName
+        PerAppList.clean(value, self)
         val apps = value.strings("perAppProcesses")
-        if (mode !in listOf("off", "bypass", "proxyOnly") || apps.size > 256 ||
-            apps.any { it.toByteArray().size > 1024 || !Regex("^[A-Za-z][A-Za-z0-9_]*(\\.[A-Za-z0-9_]+)+$").matches(it) } ||
+        if (mode !in listOf("off", "bypass", "proxyOnly") || PerAppList.problem(apps, self) != null ||
             mode != "off" && (!value.getBoolean("xrayTunEnabled") || apps.isEmpty())) throw AppFailure("invalid_per_app")
         // A listed app's own target: direct, routing, block, node:<server ID> or proxy:<URL>. Apps without one take the mode's.
         val targets = value.opt("perAppTargets") as? JSONObject ?: throw AppFailure("invalid_per_app")

@@ -468,7 +468,8 @@ private fun targetMap(value: JSONObject?) = value?.let { map -> map.keys().asSeq
 
 @Composable fun PerAppEditor(saved: JSONObject, servers: List<Pair<String, String>>, busy: Boolean, activity: MainActivity, done: () -> Unit) {
     var mode by rememberSaveable { mutableStateOf(saved.string("perAppMode")) }
-    var packages by rememberSaveable { mutableStateOf(saved.strings("perAppProcesses")) }
+    // Every way into the draft keeps each package once: a repeated one gave two rows one key, which crashes the list.
+    var packages by rememberSaveable { mutableStateOf(saved.strings("perAppProcesses").distinct()) }
     var targets by rememberSaveable { mutableStateOf(targetMap(saved.optJSONObject("perAppTargets"))) }
     var proxyFor by rememberSaveable { mutableStateOf<String?>(null) }
     var showConnections by rememberSaveable { mutableStateOf(false) }
@@ -476,9 +477,21 @@ private fun targetMap(value: JSONObject?) = value?.let { map -> map.keys().asSeq
     var visibleCount by rememberSaveable(query) { mutableIntStateOf(8) }
     var apps by remember { mutableStateOf<List<JSONObject>>(emptyList()) }
     var loading by remember { mutableStateOf(true) }
-    var manual by rememberDraft(activity, "per-app-manual") { packages.joinToString("\n") }
+    // Until it is edited, the package field shows the draft's list as it is now, so "Use package list" keeps an app ticked meanwhile.
+    var typed by rememberDraft(activity, "per-app-manual") { "" }
+    var typedEdited by rememberDraft(activity, "per-app-manual-edited") { "" }
+    val manual = if (typedEdited.isEmpty()) packages.joinToString("\n") else typed
     var profile by rememberDraft(activity, "per-app-profile") { "" }
+    // The installed apps' read and the package and profile tools fail apart: a tool's message never hides the list's.
+    var loadError by remember { mutableStateOf<String?>(null) }
     var error by remember { mutableStateOf<String?>(null) }
+    // What saving would refuse, said before the draft takes it.
+    fun listError(list: List<String>) = when (val problem = PerAppList.problem(list, activity.packageName)) {
+        null -> null
+        is PerAppList.NotAPackage -> tr(R.string.not_an_android_package_name, problem.entry.let { if (it.length > 80) it.take(80) + "…" else it })
+        PerAppList.OwnApp -> tr(R.string.elarni_itself_cannot_be_listed, activity.packageName)
+        PerAppList.TooMany -> tr(R.string.up_to_256_apps_can_be_listed)
+    }
     // A removed app takes its target with it.
     fun save(move: String? = null) = activity.saveReviewed("settings", obj("settings" to obj("perAppMode" to mode, "perAppProcesses" to JSONArray(packages),
         "perAppTargets" to JSONObject(targets.filterKeys { it in packages }), "xrayTunEnabled" to (mode != "off" || saved.optBoolean("xrayTunEnabled")))), move)
@@ -490,18 +503,19 @@ private fun targetMap(value: JSONObject?) = value?.let { map -> map.keys().asSeq
     var reads by remember { mutableIntStateOf(0) }
     LaunchedEffect(reads) {
         // A read that works after one that failed shows the apps, and the chosen ones that are not installed, again.
-        loading = true; error = null
-        try { apps = activity.repository.execute("apps").objects("apps") }
-        catch (_: Exception) { error = tr(R.string.couldn_t_load_installed_apps_reopen) }
+        loading = true; loadError = null
+        try { apps = activity.repository.execute("apps").objects("apps").distinctBy { it.string("package") } }
+        catch (_: Exception) { loadError = tr(R.string.couldn_t_load_installed_apps_reopen) }
         finally { loading = false }
     }
     // Allowed in the system's settings meanwhile: the list is read again.
     LifecycleResumeEffect(Unit) { val hidden = activity.installedAppsHidden(); if (appsHidden && !hidden) reads++; appsHidden = hidden; onPauseOrDispose {} }
     val selectedApps = apps.filter { it.string("package") in packages }
     // A listed package that is not installed matches nothing; it stays listed so it can be removed.
-    val missingApps = if (loading || error != null) emptyList() else packages.filter { name -> apps.none { it.string("package") == name } }
-    val available = apps.filter { it.string("package") !in packages && (it.string("name").contains(query, true) || it.string("package").contains(query, true)) }
-    fun select(name: String, selected: Boolean) { packages = if (selected) (packages + name).distinct() else packages - name }
+    // A set, so the rows' keys stay unique whatever the draft holds.
+    val missingApps: Set<String> = if (loading || loadError != null) emptySet() else packages.filterTo(LinkedHashSet()) { name -> apps.none { it.string("package") == name } }
+    val available = apps.filter { it.string("package") !in packages && PerAppList.matches(it.string("name"), it.string("package"), query) }
+    fun select(name: String, selected: Boolean) { packages = if (selected) (packages + name).distinct() else packages.filter { it != name } }
     // An app without a target of its own follows the mode.
     val modeTarget = if (mode == "bypass") "direct" else "routing"
     fun setTarget(app: String, target: String) { targets = targets - app + (if (target == modeTarget) emptyMap() else mapOf(app to target)) }
@@ -535,7 +549,7 @@ private fun targetMap(value: JSONObject?) = value?.let { map -> map.keys().asSeq
         if (loading) item { Text(tr(R.string.loading_app_list), style = MaterialTheme.typography.bodySmall) }
         val selectedSection: () -> Unit = {
             if (selectedApps.isNotEmpty() || missingApps.isNotEmpty()) item { Text(tr(R.string.selected_apps, selectedApps.size + missingApps.size), style = MaterialTheme.typography.titleMedium) }
-            items(missingApps, key = { "missing-$it" }) { name -> MissingAppRow(name, !busy) { select(name, false) } }
+            items(missingApps.toList(), key = { "missing-$it" }) { name -> MissingAppRow(name, !busy) { select(name, false) } }
             items(selectedApps, key = { it.string("package") }) { app ->
                 val name = app.string("package")
                 Column {
@@ -587,15 +601,28 @@ private fun targetMap(value: JSONObject?) = value?.let { map -> map.keys().asSeq
         item {
         Column(verticalArrangement = Arrangement.spacedBy(16.dp)) {
         val missing = packages.filter { name -> apps.none { it.string("package") == name } }
-        if (!loading && missing.isNotEmpty()) Text(tr(R.string.not_currently_visible_remove_unavailable_apps, missing.joinToString()), color = MaterialTheme.colorScheme.error)
+        // Without the installed apps nothing says which listed ones are missing: the list is only named.
+        loadError?.let { Text(it, color = MaterialTheme.colorScheme.error) }
+        if (!loading && missing.isNotEmpty()) {
+            if (loadError == null) Text(tr(R.string.not_currently_visible_remove_unavailable_apps, missing.joinToString()), color = MaterialTheme.colorScheme.error)
+            else Text(tr(R.string.listed_apps, missing.joinToString()), color = MaterialTheme.colorScheme.onSurfaceVariant)
+        }
         Section(tr(R.string.package_profile_tools)) {
-            TextField(tr(R.string.android_packages_one_per_line), manual, 4) { manual = it }
-            TextButton({ packages = lines(manual) }) { Text(tr(R.string.use_package_list)) }
+            TextField(tr(R.string.android_packages_one_per_line), manual, 4) { typed = it; typedEdited = "true" }
+            TextButton({
+                val list = lines(manual)
+                error = listError(list)
+                // Taken, the field follows the draft again.
+                if (error == null) { packages = list; typed = ""; typedEdited = "" }
+            }) { Text(tr(R.string.use_package_list)) }
             TextField(tr(R.string.android_per_app_profile_json), profile, 4) { profile = it }
             TextButton({
                 try {
                     val value = Settings.perAppProfile(profile)
-                    mode = value.getString("mode"); packages = value.strings("processes"); targets = targetMap(value.optJSONObject("targets")); error = null
+                    // The load's own check passes Elarni (settings drop it); the draft refuses it as the package list does.
+                    val listed = value.strings("processes").distinct()
+                    error = listError(listed)
+                    if (error == null) { mode = value.getString("mode"); packages = listed; targets = targetMap(value.optJSONObject("targets")) }
                 } catch (_: Exception) { error = tr(R.string.use_a_valid_android_per_app) }
             }) { Text(tr(R.string.load_into_draft)) }
             TextButton({ activity.save(Settings.perAppExport(mode, packages, JSONObject(targets.filterKeys { it in packages })), "elarni-android-apps.json") }) { Text(tr(R.string.export_draft_profile)) }

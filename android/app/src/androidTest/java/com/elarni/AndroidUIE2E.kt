@@ -940,6 +940,70 @@ class AndroidUIE2E {
         ui.waitUntil(10_000) { snapshot().settings.strings("perAppProcesses") == listOf(installed) }
     }
 
+    // A package listed twice gave two rows one key, and the editor crashed the app each time it opened.
+    @Test fun perAppListsARepeatedPackageOnceAndItsToolsKeepTheDraft() {
+        val installed = call("apps").objects("apps").first().string("package")
+        val gone = "com.example.elarni.gone"
+        call("settings", obj("settings" to obj("perAppMode" to "bypass", "perAppProcesses" to JSONArray(listOf(gone, gone)), "xrayTunEnabled" to true)))
+        ui.onNode(hasText("Settings") and hasClickAction()).performClick()
+        click("Apps & routes")
+        click("Per-app routing")
+        val list = ui.onNodeWithTag("per-app-list")
+        // Only a node not found is waited out: a crash of the list, as a repeated key gave, fails the test as itself.
+        fun found(check: () -> Unit) = try { check(); true } catch (_: AssertionError) { false }
+        fun selected(count: Int) = ui.waitUntil(10_000) { found { list.performScrollToNode(hasText("Selected apps · $count")) } }
+        fun tap(tag: String) { list.performScrollToNode(hasTestTag(tag)); ui.onNodeWithTag(tag).performClick() }
+        // The tools' row is the list's last, keyed by its place: when the rows above it change in number, it opens closed.
+        fun openTools() {
+            list.performScrollToNode(hasText("Package & profile tools", substring = true))
+            if (ui.onAllNodes(hasText("Package & profile tools") and hasClickAction()).fetchSemanticsNodes().isNotEmpty()) click("Package & profile tools")
+        }
+        selected(1)
+        list.performScrollToNode(hasTestTag("per-app-missing-$gone"))
+        ui.onAllNodesWithTag("per-app-missing-$gone").assertCountEquals(1)
+        // A search ending in a space finds the app.
+        list.performScrollToNode(hasText("Search installed apps"))
+        ui.onNodeWithText("Search installed apps").performTextReplacement("$installed ")
+        ui.waitUntil(5_000) { found { ui.onNodeWithTag("per-app-$installed").assertIsDisplayed() } }
+        dismissKeyboard()
+        tap("per-app-$installed")
+        selected(2)
+        list.performScrollToNode(hasText("Search installed apps"))
+        ui.onNodeWithText("Search installed apps").performTextClearance()
+        // The package field shows the app ticked since the editor opened, and its list keeps it.
+        openTools()
+        val packages = hasText("Android packages · one per line") and hasSetTextAction()
+        list.performScrollToNode(packages)
+        ui.onNode(packages).assert(hasText("$gone\n$installed"))
+        click("Use package list")
+        selected(2)
+        // A list the settings would refuse leaves the draft as it is.
+        list.performScrollToNode(packages)
+        ui.onNode(packages).performTextReplacement("$installed\nbad name")
+        click("Use package list")
+        ui.waitUntil(5_000) { found { list.performScrollToNode(hasText("Not an Android package name: bad name", substring = true)) } }
+        selected(2)
+        // A loaded profile that repeats packages lists each once, and one tap unticks either.
+        tap("per-app-$installed")
+        selected(1)
+        openTools()
+        val profile = hasText("Android per-app profile JSON") and hasSetTextAction()
+        list.performScrollToNode(profile)
+        ui.onNode(profile).performTextReplacement(obj("format" to "elarni-per-app", "version" to 1, "platform" to "android", "mode" to "bypass",
+            "processes" to JSONArray(listOf(gone, gone, installed, installed))).toString())
+        click("Load into draft")
+        selected(2)
+        list.performScrollToNode(hasTestTag("per-app-missing-$gone"))
+        ui.onAllNodesWithTag("per-app-missing-$gone").assertCountEquals(1)
+        tap("per-app-$installed")
+        selected(1)
+        tap("per-app-missing-$gone")
+        ui.waitUntil(5_000) { !found { list.performScrollToNode(hasText("Selected apps", substring = true)) } }
+        click("Cancel")
+        // The settings stored the list without its repeat.
+        assertEquals(listOf(gone), snapshot().settings.strings("perAppProcesses"))
+    }
+
     // The list reads this process's core; without the VPN its lookup names no owner ("-1").
     @Test fun perAppConnectionsListTheCoresRecentConnections() {
         call("settings", obj("settings" to obj("perAppMode" to "bypass", "perAppProcesses" to JSONArray(listOf(call("apps").objects("apps").first().string("package"))), "xrayTunEnabled" to true)))
