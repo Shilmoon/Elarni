@@ -78,6 +78,7 @@
         "Vendor/Xray-core/common/net/socket_owner.go",
         "Vendor/Xray-core/common/net/socket_owner_other.go",
         "Vendor/Xray-core/common/net/socket_owner_test.go",
+        "Vendor/Xray-core/common/net/tcp_connections_darwin.go",
         "Vendor/Xray-core/common/platform/filesystem/file.go",
         "Vendor/Xray-core/common/probe/diagnostics.go",
         "Vendor/Xray-core/common/protocol/bittorrent/bittorrent.go",
