@@ -215,6 +215,7 @@ struct NativeControlChecks {
     await record { try await settlingSettingsCheck(defaults: defaults) }
     await record { try await settlingOnDemandCheck(defaults: defaults) }
     await record { try await perAppTargetSelectionRefreshCheck(defaults: defaults) }
+    await record { try await perAppTargetRulesCheck(defaults: defaults) }
     await record { try await failedDeletionCheck(defaults: defaults) }
     await record { try await coreLogCheck(defaults: defaults) }
     await record { try await nodeConfigCheck(defaults: defaults) }
@@ -238,7 +239,7 @@ struct NativeControlChecks {
     print("PASS production ICMP probe supports Automatic IPv4/IPv6, address fallback and explicit family")
     guard keychainCalls == 0 else { throw Failure(message: "fixture unexpectedly needed credentials") }
     guard selectionFailures.isEmpty else { throw Failure(message: selectionFailures.joined(separator: "; ")) }
-    print("31 native control checks passed; no VPN preferences or credentials used; ICMP uses loopback only")
+    print("32 native control checks passed; no VPN preferences or credentials used; ICMP uses loopback only")
   }
 
   // Claude Code as the Claude app installs it, claude-code/<version>/<build>/claude.app, gets a new
@@ -1181,6 +1182,70 @@ struct NativeControlChecks {
     do { _ = try await messenger.call("connect"); throw Failure(message: "Connect accepted a per-app target a refresh dropped") }
     catch let failure as Failure where failure.message == "connect: per_app_target_missing" {}
     print("PASS a refresh that drops the selected and an app's server while connected selects the replacement, keeps the tunnel and says both")
+  }
+
+  // The error for a per-app server that no longer exists names every rule routed through one, in the order
+  // of the app list, for Connect and for a refused settings change. Rules on a server that still exists, on
+  // a proxy or direct are not among them.
+  static func perAppTargetRulesCheck(defaults: UserDefaults) async throws {
+    let directory = FileManager.default.temporaryDirectory.appendingPathComponent("elarni-per-app-target-rules-\(UUID())")
+    defer { try? FileManager.default.removeItem(at: directory) }
+    let kept = ["ElarniTunnelSettingsV1", "ElarniConnectionIntentV1", TunnelMethodChannel.automationKey]
+      .map { ($0, defaults.object(forKey: $0)) }
+    defer { for (key, value) in kept { defaults.set(value, forKey: key) } }
+    defaults.removeObject(forKey: TunnelMethodChannel.automationKey)
+    let (store, _, other) = try await twoSubscriptions(directory)
+    // Two more servers in a third subscription, deleted below.
+    let gone = try store.registerProfiles("#hide-url: yes\nsocks://127.0.0.1:1082#Gone A\nsocks://127.0.0.1:1083#Gone B")
+    _ = try await store.refresh(id: gone)
+    let goneNodes = ((store.snapshot()["subscriptions"] as? [[String: Any]] ?? [])
+      .first { $0["id"] as? String == gone }?["nodes"] as? [[String: Any]] ?? []).compactMap { $0["id"] as? String }
+    guard goneNodes.count == 2 else { throw Failure(message: "per-app target rules fixture import: \(goneNodes.count) servers") }
+    try TunnelCommandCoordinator(defaults: defaults).persist(.connected)
+    let manager = SwitchManager(plan: Data("{}".utf8))
+    let session = manager.fixtureSession
+    session.fixtureStatus = .disconnected
+    // A start would be a failure this check reports, not a crash of the fixture.
+    session.startable = true
+    let messenger = ControlMessenger()
+    let controller = TunnelMethodChannel(messenger: messenger, defaults: defaults, observesSystem: false,
+      makeSubscriptions: { store }, loadPreferences: { [manager] })
+    defer { withExtendedLifetime(controller) {} }
+    // Not in alphabetical order, and the two rules on deleted servers are not next to each other.
+    let apps = ["/Applications/Zed.app/", "/Applications/Proxy.app/", "/Applications/Kept.app/",
+                "/Applications/Alpha.app/", "/Applications/Direct.app/"]
+    let targets = [apps[0]: "node:\(goneNodes[1])", apps[1]: "proxy:socks5://127.0.0.1:1080",
+                   apps[2]: "node:\(other.node)", apps[3]: "node:\(goneNodes[0])", apps[4]: "direct"]
+    _ = try await messenger.call("updateTunnelSettings", arguments: ["xrayTunEnabled": true, "includeAllNetworks": false,
+      "perAppMode": "bypass", "perAppProcesses": apps, "perAppTargets": targets])
+    _ = try await messenger.call("deleteSubscription", arguments: ["id": gone])
+    guard goneNodes.allSatisfy({ (try? store.outboundRef(nodeID: $0)) == nil }),
+          (try? store.outboundRef(nodeID: other.node)) != nil else {
+      throw Failure(message: "the per-app target rules fixture did not delete exactly the two servers")
+    }
+    let missing = [apps[0], apps[3]]
+    // nil when [method] is refused with the missing rules as its details.
+    func refusal(_ method: String, _ arguments: [String: Any] = [:]) async -> String? {
+      do { _ = try await messenger.call(method, arguments: arguments) }
+      catch let failure as Failure where failure.message == "\(method): per_app_target_missing" {
+        let details = messenger.lastError?.details
+        return details as? [String] == missing ? nil : "\(method) named \(String(describing: details)), not \(missing)"
+      } catch { return "\(method) failed with \(error)" }
+      return "\(method) accepted per-app targets whose servers were deleted"
+    }
+    // The tunnel runs the plan saved before the deletion; a settings change restarts it, so it is refused.
+    session.fixtureStatus = .connected
+    let settingsRefusal = await refusal("updateTunnelSettings", ["muxEnabled": !controller.settingsStore.current.muxEnabled])
+    let stops = session.stops
+    _ = try await messenger.call("disconnect")
+    let connectRefusal = await refusal("connect")
+    let wrong = [settingsRefusal, connectRefusal].compactMap { $0 } +
+      (stops == 0 && session.starts == 0 ? [] : ["\(stops) stops before the Stop, \(session.starts) starts"])
+    guard wrong.isEmpty else {
+      throw Failure(message: "the error for deleted per-app servers did not name their rules in list order: " +
+        wrong.joined(separator: "; "))
+    }
+    print("PASS the error for deleted per-app servers names every rule routed through one, in list order, for Connect and a settings change")
   }
 
   // The provider's saved plan settings.

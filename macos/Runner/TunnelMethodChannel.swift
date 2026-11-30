@@ -675,8 +675,8 @@ final class TunnelMethodChannel {
           result(FlutterError(code: "unsupported_ping_method", message: "Direct TCP is not supported by this endpoint's transport. Use Proxy testing.", details: nil))
         } catch RunnerTunnelError.listenerUnavailable(let port) {
           result(FlutterError(code: "listener_unavailable", message: "Port \(port) is occupied or unavailable. Choose another listener port.", details: port))
-        } catch RunnerTunnelError.perAppTargetMissing {
-          result(FlutterError(code: "per_app_target_missing", message: "An app in Per-app routing uses a server that no longer exists. Choose another target for it in Per-app routing.", details: nil))
+        } catch RunnerTunnelError.perAppTargetMissing(let rules) {
+          result(FlutterError(code: "per_app_target_missing", message: "An app in Per-app routing uses a server that no longer exists. Choose another target for it in Per-app routing.", details: rules))
         } catch RunnerTunnelError.invalidRouteEnforcement {
           result(FlutterError(code: "invalid_route_enforcement", message: "Route enforcement requires specific included routes and Include all networks off. For a full tunnel, turn enforcement off and use Include all networks.", details: nil))
         } catch let failure as RunnerProbeFailure {
@@ -1610,7 +1610,8 @@ enum RunnerTunnelError: Error {
   case evidenceFailure
   case invalidEndpoint
   case invalidSettings
-  case perAppTargetMissing
+  /// The per-app rules whose server no longer exists, in the order of the app list.
+  case perAppTargetMissing([String])
   case invalidState
   case notPrepared
   case nodeSwitchFailedRestored

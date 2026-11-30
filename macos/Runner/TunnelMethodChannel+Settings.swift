@@ -77,18 +77,29 @@ extension TunnelMethodChannel {
     }
   }
 
-  /// The provider's settings: a per-app server target names its server's keychain entry.
+  /// The provider's settings: a per-app server target names its server's keychain entry. Without
+  /// one of those servers, the error names every rule routed through one that is gone.
   func connectionPlanSettings(_ settings: AppTunnelSettings,
                               store: @autoclosure () -> SubscriptionStore?) throws -> [String: Any] {
     var map = settings.connectionPlanMap
     guard (settings.perAppMode ?? "off") != "off", !settings.perAppTargets.isEmpty else { return map }
-    map["perAppTargets"] = try settings.perAppTargets.mapValues { (target: String) throws -> String in
-      guard target.hasPrefix("node:") else { return target }
-      guard let ref = try? store()?.outboundRef(nodeID: String(target.dropFirst(5))) else {
-        throw RunnerTunnelError.perAppTargetMissing
+    var targets: [String: String] = [:]
+    var missing: Set<String> = []
+    for (rule, target) in settings.perAppTargets {
+      guard target.hasPrefix("node:") else { targets[rule] = target; continue }
+      if let ref = try? store()?.outboundRef(nodeID: String(target.dropFirst(5))) {
+        targets[rule] = "server:" + ref
+      } else {
+        missing.insert(rule)
       }
-      return "server:" + ref
     }
+    guard missing.isEmpty else {
+      // In the order of the app list, each rule once.
+      var named: Set<String> = []
+      throw RunnerTunnelError.perAppTargetMissing(
+        (settings.perAppProcesses ?? []).filter { missing.contains($0) && named.insert($0).inserted })
+    }
+    map["perAppTargets"] = targets
     return map
   }
   @MainActor

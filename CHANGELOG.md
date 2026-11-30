@@ -51,6 +51,8 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
   Per-app routing is routed through no longer disconnects. The connection keeps its old
   settings, the replacement server is selected, and a notice says to choose another server for
   that app.
+- macOS: the message for an app in Per-app routing whose server no longer exists can name the
+  app: Connect and a refused settings change now report every such app's rule.
 - For contributors: the path-change burst tests of Hysteria, gRPC and TUIC
   (`TestBurstOfPathChangesRetiresOnceMore`) no longer fail on a runner whose timers run late.
   They sent ten signals over 90% of one check whatever the time taken, and a signal sent after
