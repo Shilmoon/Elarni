@@ -181,9 +181,12 @@ it takes shows **Started by** with the listed app in **Recent connections**.
 A program can match more than one listed rule, such as a program inside a listed folder. The
 more specific rule decides:
 
-- A named app (a service, a Flatpak, an AppImage) beats a program's path, a path beats a bare
-  name, and all of them beat a folder. In Bypass, with `C:\Games\` set to Block and
-  `C:\Games\Game\game.exe` listed as well, the game connects directly.
+- A named app (a service, a Flatpak, an AppImage, or on Windows a Microsoft Store app's package
+  folder) beats a program's path, a path beats a bare name, and all of them beat a folder. In
+  Bypass, with `C:\Games\` set to Block and `C:\Games\Game\game.exe` listed as well, the game
+  connects directly. A Store app's package folder set to Block also blocks the app where
+  Windows runs it in `WWAHost.exe` or `backgroundTaskHost.exe`, even when those are listed as
+  Direct.
 - A deeper folder beats the folder around it. Of two paths, or of two folders equally deep, the
   `exact:` one wins over the one that follows updates.
 - A rule that matches the program itself, even a folder, beats a `children:` rule, which
@@ -200,7 +203,9 @@ running tunnel, which is not restarted: other apps' connections are not cut. Tha
 giving an app another server or local proxy, taking an app's server away, switching **Include
 programs it starts**, and changing a local proxy's port: each server and local proxy the apps
 use is named after its settings, so the running tunnel adds the new ones and closes the ones
-no app uses any more, and the others stay as they are.
+no app uses any more, and the others stay as they are. The name leaves out passwords and keys,
+since logs and the connections data show it, so a server whose password alone changed
+restarts the tunnel.
 
 A connection that is already open is closed when the change gives its app another target: for
 example an app set to Block or moved from Direct to a server, or the apps that are not listed

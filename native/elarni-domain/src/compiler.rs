@@ -1243,11 +1243,85 @@ pub(crate) fn fnv1a_64(bytes: &[u8]) -> u64 {
     })
 }
 
+/// What stands for a secret in the settings a per-app target's outbound is named after.
+pub(crate) const PER_APP_NAME_PLACEHOLDER: &str = "elarni-secret";
+
+/// Keys whose values a per-app target's outbound is named without. Outbound tags show in core
+/// logs and in the connections data, and a hash over a password would let anyone who knows the
+/// rest of the outbound test guesses of it offline. Matched at any depth (`vnext`, `servers`,
+/// `users` and `peers` lists, stream settings) and in any case, as Xray reads keys:
+/// - VLESS and VMess `id`, VLESS `encryption` (its ML-KEM keys) and `seed`, mKCP `seed`;
+/// - Trojan, Shadowsocks, TUIC and ShadowQUIC `password`, TUIC `uuid`, ShadowQUIC `username`,
+///   SOCKS and HTTP `user` and `pass`, Hysteria `auth`, a finalmask's `password`;
+/// - WireGuard and AmneziaWG `secretKey`, a peer's `publicKey` and `preSharedKey`;
+/// - REALITY `password` (once `publicKey`), `shortId` and `mldsa65Verify`, a TLS client
+///   certificate's `key`;
+/// - a user's `email`, which names the account, and `privateKey`, `mldsa65Seed`, `psk`, `token`
+///   and `secrets` wherever an outbound carries them.
+const PER_APP_NAME_SECRETS: [&str; 21] = [
+    "auth",
+    "email",
+    "encryption",
+    "id",
+    "key",
+    "mldsa65seed",
+    "mldsa65verify",
+    "pass",
+    "password",
+    "presharedkey",
+    "privatekey",
+    "psk",
+    "publickey",
+    "secretkey",
+    "secrets",
+    "seed",
+    "shortid",
+    "token",
+    "user",
+    "username",
+    "uuid",
+];
+
+/// An outbound with the value of every key in PER_APP_NAME_SECRETS replaced by
+/// PER_APP_NAME_PLACEHOLDER: what its tag is a hash of.
+pub(crate) fn per_app_name_settings(outbound: &Value) -> Value {
+    match outbound {
+        Value::Object(object) => Value::Object(
+            object
+                .iter()
+                .map(|(key, value)| {
+                    let secret = PER_APP_NAME_SECRETS.contains(&key.to_ascii_lowercase().as_str());
+                    let value = if secret {
+                        json!(PER_APP_NAME_PLACEHOLDER)
+                    } else {
+                        per_app_name_settings(value)
+                    };
+                    (key.clone(), value)
+                })
+                .collect(),
+        ),
+        Value::Array(items) => Value::Array(items.iter().map(per_app_name_settings).collect()),
+        other => other.clone(),
+    }
+}
+
 /// `prefix` names this config's own direct and block outbounds.
 pub(crate) fn apply_per_app_routing(
     config: &mut Value,
     runtime: &RuntimeOptions,
     prefix: &str,
+) -> Result<(), CompileError> {
+    // The app compiles in its own process on the device that matches the rules (Dart FFI on the
+    // desktop, JNI on Android, Swift on the Mac and iPhone), so this build's system is theirs.
+    apply_per_app_routing_on(config, runtime, prefix, cfg!(windows))
+}
+
+/// apply_per_app_routing for rules that Windows matches (`windows`) or another system does.
+pub(crate) fn apply_per_app_routing_on(
+    config: &mut Value,
+    runtime: &RuntimeOptions,
+    prefix: &str,
+    windows: bool,
 ) -> Result<(), CompileError> {
     use crate::model::PerAppMode;
     if runtime.per_app_processes.len() > 256
@@ -1321,9 +1395,10 @@ pub(crate) fn apply_per_app_routing(
         PerAppMode::ProxyOnly => (reentry.as_str(), direct_tag.as_str()),
         PerAppMode::Off => unreachable!(),
     };
-    // Each target's outbound tag. A server or proxy is named after its settings, not its place in
-    // the targets: the running tunnel takes a per-app change without a restart only while every
-    // outbound it keeps has the tag and settings it had (libXray's reload.go routingDiff).
+    // Each target's outbound tag. A server or proxy is named after its settings without their
+    // secrets (per_app_name_settings), not its place in the targets: the running tunnel takes a
+    // per-app change without a restart only while every outbound it keeps has the tag and
+    // settings it had (libXray's reload.go routingDiff).
     let mut extra = Vec::new();
     let mut tags: BTreeMap<&str, String> = BTreeMap::new();
     for item in &runtime.per_app_targets {
@@ -1345,10 +1420,11 @@ pub(crate) fn apply_per_app_routing(
                         // The JSON text has its keys in order (serde_json without preserve_order).
                         let named = format!(
                             "{prefix}app-{:016x}",
-                            fnv1a_64(outbound.to_string().as_bytes())
+                            fnv1a_64(per_app_name_settings(&outbound).to_string().as_bytes())
                         );
-                        // A name the config holds, or a hash another target's settings share,
-                        // takes the first free suffix, so two outbounds never share a tag.
+                        // A name the config holds, or a hash another target's settings share
+                        // (two outbounds that differ only in their secrets), takes the first
+                        // free suffix in the targets' order, so two outbounds never share a tag.
                         let tag = std::iter::once(named.clone())
                             .chain((1..).map(|index| format!("{named}-{index}")))
                             .find(|tag| {
@@ -1378,21 +1454,22 @@ pub(crate) fn apply_per_app_routing(
             .cloned()
             .unwrap_or_else(|| selected.to_owned())
     };
+    let order = |rule: &str| per_app_rule_order(rule, windows);
     let mut entries: Vec<(&str, String, _)> = Vec::new();
     for (position, rule) in runtime.per_app_processes.iter().enumerate() {
         let tag = tag_of(rule);
         if let Some(program) = rule.strip_prefix("children:") {
-            // "children:X" also matches X itself, unless X is listed on its own.
-            if !runtime.per_app_processes.iter().any(|name| name == program) {
-                entries.push((
-                    program,
-                    tag.clone(),
-                    (false, per_app_rule_order(program), position),
-                ));
+            // "children:X" also matches X itself, unless X is listed on its own, in any spelling
+            // the matcher takes for X.
+            let own = per_app_rule_identity(program, windows);
+            if !runtime.per_app_processes.iter().any(|name| {
+                !name.starts_with("children:") && per_app_rule_identity(name, windows) == own
+            }) {
+                entries.push((program, tag.clone(), (false, order(program), position)));
             }
-            entries.push((rule, tag, (true, per_app_rule_order(rule), position)));
+            entries.push((rule, tag, (true, order(rule), position)));
         } else {
-            entries.push((rule, tag, (false, per_app_rule_order(rule), position)));
+            entries.push((rule, tag, (false, order(rule), position)));
         }
     }
     // "-1" names the owner of a flow the lookup could not find, on every platform; a listed
@@ -1401,11 +1478,7 @@ pub(crate) fn apply_per_app_routing(
         && !runtime.per_app_processes.iter().any(|name| name == "-1")
     {
         let position = runtime.per_app_processes.len();
-        entries.push((
-            "-1",
-            selected.to_owned(),
-            (false, per_app_rule_order("-1"), position),
-        ));
+        entries.push(("-1", selected.to_owned(), (false, order("-1"), position)));
     }
     entries.sort_by_key(|(_, _, order)| *order);
     // Neighbours with the same target share one rule.
@@ -1458,11 +1531,13 @@ pub(crate) fn apply_per_app_routing(
 }
 
 /// How specific a listed per-app rule is, the most specific first, judged without "children:":
-/// 0. a named app: `service:`, `flatpak:`, or an `appimage:` image;
+/// 0. a named app: `service:`, `flatpak:`, an `appimage:` image, or on Windows a Microsoft Store
+///    package's folder, which matches the package wherever its programs run (a hosted app runs
+///    System32's WWAHost.exe, a background task backgroundTaskHost.exe);
 /// 1. a program's path, an `exact:` one first;
 /// 2. a bare name, which matches in any folder (an Android package, "-1");
 /// 3. a folder, the deeper one first, then an `exact:` one.
-fn per_app_rule_order(rule: &str) -> (u8, Reverse<usize>, bool) {
+fn per_app_rule_order(rule: &str, windows: bool) -> (u8, Reverse<usize>, bool) {
     let inner = rule.strip_prefix("children:").unwrap_or(rule);
     let separator = |c: char| c == '/' || c == '\\';
     if inner.starts_with("service:")
@@ -1470,6 +1545,7 @@ fn per_app_rule_order(rule: &str) -> (u8, Reverse<usize>, bool) {
         || inner
             .strip_prefix("appimage:")
             .is_some_and(|image| !image.ends_with(separator))
+        || (windows && package_family_folder(inner))
     {
         return (0, Reverse(0), false);
     }
@@ -1488,6 +1564,71 @@ fn per_app_rule_order(rule: &str) -> (u8, Reverse<usize>, bool) {
         (1, Reverse(0), !exact)
     } else {
         (2, Reverse(0), false)
+    }
+}
+
+/// Whether a rule is a folder that the Windows matcher takes as a Microsoft Store package
+/// (Xray-core's process_follow.go packageFamilyFolder, condition.go `Packages`):
+/// `<volume>\WindowsApps\<name>_<publisher>\`, or one version's folder,
+/// `<name>_<version>_<arch>_<resource>_<publisher>\`. An `exact:` folder is only a folder.
+fn package_family_folder(rule: &str) -> bool {
+    const PARENT: &str = "/windowsapps/";
+    if rule.starts_with("exact:") || rule.starts_with("appimage:") {
+        return false;
+    }
+    let path = rule.to_lowercase().replace('\\', "/");
+    let Some(at) = path.find(PARENT) else {
+        return false;
+    };
+    let Some(folder) = path[at + PARENT.len()..]
+        .strip_suffix('/')
+        .filter(|folder| !folder.contains('/'))
+    else {
+        return false;
+    };
+    let name = |name: &str| {
+        !name.is_empty()
+            && name
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'.' || b == b'-')
+    };
+    let publisher = |id: &str| {
+        id.len() == 13
+            && id
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+    };
+    let version = |version: &str| {
+        version.split('.').count() == 4
+            && version
+                .split('.')
+                .all(|field| !field.is_empty() && field.bytes().all(|b| b.is_ascii_digit()))
+    };
+    match folder.split('_').collect::<Vec<_>>()[..] {
+        [family, id] => name(family) && publisher(id),
+        [family, number, arch, _, id] => {
+            name(family)
+                && version(number)
+                && ["x86", "x64", "arm", "arm64", "neutral", "x86a64"].contains(&arch)
+                && publisher(id)
+        }
+        _ => false,
+    }
+}
+
+/// A listed rule as the process matcher tells it from another (Xray-core's condition.go
+/// NewProcessNameMatcher), so one program listed in two spellings counts as one: without
+/// `exact:`, on Windows in lower case and with `/` for `\`, and a bare name without ".exe".
+fn per_app_rule_identity(rule: &str, windows: bool) -> String {
+    let rule = rule.strip_prefix("exact:").unwrap_or(rule);
+    let identity = if windows {
+        rule.to_lowercase().replace('\\', "/")
+    } else {
+        rule.to_owned()
+    };
+    match identity.strip_suffix(".exe") {
+        Some(name) if !identity.contains(['/', ':']) => name.to_owned(),
+        _ => identity,
     }
 }
 

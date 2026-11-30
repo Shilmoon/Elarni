@@ -729,7 +729,7 @@ private fun targetMap(value: JSONObject?) = value?.let { map -> map.keys().asSeq
                     else -> LazyColumn(Modifier.heightIn(max = 480.dp).testTag("per-app-connections-list")) {
                         items(entries.values.sortedByDescending { it.optLong("key") }.take(200), key = { it.optLong("key") }) { entry ->
                             val rules = entry.strings("rules")
-                            // Each per-app target's rule is numbered: elarni-per-app-listed-0, -1, ...
+                            // Each listed per-app rule is numbered, and one target can have several: elarni-per-app-listed-0, -1, ...
                             val listedRule = rules.any { it.startsWith("elarni-per-app-listed") }
                             val app = if (entry.string("owner") == "found") byUid[entry.string("name")]?.firstOrNull() else null
                             val title = when (entry.string("owner")) {
