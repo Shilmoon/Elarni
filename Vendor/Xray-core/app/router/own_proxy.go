@@ -4,6 +4,7 @@ import (
 	"context"
 	gonet "net"
 	"runtime"
+	"slices"
 	"sync"
 	"time"
 
@@ -22,8 +23,9 @@ import (
 // program that serves the rule's loopback proxy, so the rules after it route that connection.
 
 const (
-	// How long the program found serving a proxy's port is kept, and how long "nobody" is.
-	// The user is told once per proxyOwnerFresh per proxy.
+	// How long the program found serving a proxy's port stands, and how long "nobody" does; an
+	// older answer is still used while a new probe runs. The user is told once per
+	// proxyOwnerFresh per proxy.
 	proxyOwnerFresh   = 15 * time.Second
 	proxyNoOwnerFresh = time.Second
 	// The probe's connection to the proxy, and how long it asks who accepted that connection.
@@ -45,13 +47,23 @@ type proxyProgram struct {
 }
 
 // runs reports whether a connection's owner, as the process finder named it, is this program: the
-// same process, or the same executable in another (a proxy that forks workers). Android's finder
-// names apps by UID, without a path.
+// probed process itself, unless the owner's path, where both are known, says the PID now belongs
+// to another program; or a process it started that runs the same executable (a proxy that forks
+// workers). Another process of the same executable, such as another script of the interpreter the
+// proxy runs under, is not. Android's finder names apps by UID, without a path.
 func (p proxyProgram) runs(pid int, path string) bool {
-	if pid > 0 && pid == p.pid {
-		return true
+	if pid <= 0 {
+		return false
 	}
-	return path != "" && p.path != "" && normalPath(path, runtime.GOOS) == normalPath(p.path, runtime.GOOS)
+	samePath := path != "" && p.path != "" && normalPath(path, runtime.GOOS) == normalPath(p.path, runtime.GOOS)
+	if pid == p.pid {
+		return samePath || path == "" || p.path == ""
+	}
+	if !samePath {
+		return false
+	}
+	parent, ok := parentProcess(pid)
+	return ok && parent.PID == p.pid
 }
 
 // proxyGuard knows who serves the loopback proxies that process rules send programs to.
@@ -64,14 +76,20 @@ type proxyGuard struct {
 	mu      sync.Mutex
 	answers map[net.Destination]*proxyAnswer
 	told    map[net.Destination]time.Time
+	// refreshes counts the probes that run for a newer answer while decisions use the old one;
+	// tests wait for them
+	refreshes sync.WaitGroup
 }
 
-// proxyAnswer is one probe's answer; done closes once it is in.
+// proxyAnswer is who serves one proxy. ready closes once the first probe's answer is in; from then
+// on the fields are read and written under the guard's lock.
 type proxyAnswer struct {
-	done    chan struct{}
+	ready   chan struct{}
 	program proxyProgram
 	found   bool
 	at      time.Time
+	// refreshing tells that a probe for a newer answer runs
+	refreshing bool
 }
 
 func newProxyGuard(ohm outbound.Manager) *proxyGuard {
@@ -86,73 +104,124 @@ func newProxyGuard(ohm outbound.Manager) *proxyGuard {
 	}
 }
 
-// skipper is the skip function of a process rule to the outbound tag.
-func (g *proxyGuard) skipper(tag string) func(routing.Context) bool {
-	return func(ctx routing.Context) bool { return g.skips(tag, ctx) }
+// guard sets the skip function of a process rule, not yet in use, from the outbounds as they are
+// now: a rule whose target can lead only to loopback proxies is skipped for a connection of the
+// program that serves them, and any other rule is left without one, so its decisions cost what
+// they did. The router calls it when it loads rules and when it starts, after the core added its
+// outbounds; an outbound added or removed by other means takes effect at the next reload.
+func (g *proxyGuard) guard(rule *Rule) {
+	rule.skip = nil
+	if !rule.matchesProcess {
+		return
+	}
+	if servers := g.loopbackServers(rule); len(servers) != 0 {
+		rule.skip = func(ctx routing.Context) bool { return g.skips(servers, ctx) }
+	}
 }
 
-// skips reports whether a process rule to tag, which matched ctx, is skipped for it: its outbound is
-// a loopback proxy, and the program that serves that proxy owns the connection. It reads the owner
-// the rule's process condition looked up for this decision.
-func (g *proxyGuard) skips(tag string, ctx routing.Context) bool {
-	server, ok := g.loopbackProxy(tag)
-	if !ok {
-		return false
+// loopbackServers returns the servers of the loopback proxies that rule's target can lead to, or
+// nil when it can lead to an outbound that is none. A balancer can pick any outbound its selectors
+// select now, and its fallback; one that has neither leads to the core's first outbound.
+func (g *proxyGuard) loopbackServers(rule *Rule) []net.Destination {
+	var tags []string
+	if rule.Balancer != nil {
+		// a balancer that cannot select picks its fallback
+		if selected, err := rule.Balancer.SelectOutbounds(); err == nil {
+			tags = selected
+		}
+		if rule.Balancer.fallbackTag != "" {
+			tags = append(tags, rule.Balancer.fallbackTag)
+		}
+	} else if rule.Tag != "" {
+		tags = []string{rule.Tag}
 	}
+	var servers []net.Destination
+	for _, tag := range tags {
+		handler, ok := g.ohm.GetHandler(tag).(loopbackServer)
+		if !ok {
+			return nil
+		}
+		server, ok := handler.LoopbackServer()
+		if !ok {
+			return nil
+		}
+		if !slices.Contains(servers, server) {
+			servers = append(servers, server)
+		}
+	}
+	return servers
+}
+
+// skips reports whether a process rule to the loopback proxies at servers, which matched ctx, is
+// skipped for it: the program that serves every one of them owns the connection. It reads the
+// owner the rule's process condition looked up for this decision.
+func (g *proxyGuard) skips(servers []net.Destination, ctx routing.Context) bool {
 	decision := routingSession(ctx)
 	if decision == nil {
 		return false
 	}
 	pid, name, path, err, looked := decision.LookedUpProcess()
-	if !looked || err != nil || pid <= 0 && path == "" {
+	if !looked || err != nil || pid <= 0 {
 		return false
 	}
-	program, found := g.server(server)
-	if !found || !program.runs(pid, path) {
-		return false
+	for _, server := range servers {
+		program, found := g.server(server)
+		if !found || !program.runs(pid, path) {
+			return false
+		}
 	}
-	g.tell(server, pid, name, path, ctx.GetNetwork())
+	for _, server := range servers {
+		g.tell(server, pid, name, path, ctx.GetNetwork())
+	}
 	return true
 }
 
-// loopbackProxy returns the server of the outbound tag when it is a SOCKS or HTTP proxy on this
-// device. Outbounds come and go with a reload, so it is asked at each decision.
-func (g *proxyGuard) loopbackProxy(tag string) (net.Destination, bool) {
-	handler, ok := g.ohm.GetHandler(tag).(loopbackServer)
-	if !ok {
-		return net.Destination{}, false
-	}
-	return handler.LoopbackServer()
-}
-
-// server returns who serves server. Decisions that ask while a probe of it runs wait for that
-// probe; the lock is never held during one, so decisions for other proxies do not wait.
+// server returns who serves server. The first decision for a proxy probes it, and decisions that
+// ask meanwhile wait for that probe. An answer that has aged is still returned while one probe
+// runs in the background for a newer one. The lock is never held during a probe, so decisions for
+// other proxies do not wait.
 func (g *proxyGuard) server(server net.Destination) (proxyProgram, bool) {
 	g.mu.Lock()
-	if answer := g.answers[server]; answer != nil {
-		select {
-		case <-answer.done:
-			fresh := proxyNoOwnerFresh
-			if answer.found {
-				fresh = proxyOwnerFresh
-			}
-			if g.now().Sub(answer.at) < fresh {
-				g.mu.Unlock()
-				return answer.program, answer.found
-			}
-		default:
-			g.mu.Unlock()
-			<-answer.done
-			return answer.program, answer.found
-		}
+	answer := g.answers[server]
+	if answer == nil {
+		answer = &proxyAnswer{ready: make(chan struct{})}
+		g.answers[server] = answer
+		g.mu.Unlock()
+		program, found := g.serves(server)
+		g.mu.Lock()
+		answer.program, answer.found, answer.at = program, found, g.now()
+		g.mu.Unlock()
+		close(answer.ready)
+		return program, found
 	}
-	answer := &proxyAnswer{done: make(chan struct{})}
-	g.answers[server] = answer
+	select {
+	case <-answer.ready:
+	default:
+		g.mu.Unlock()
+		<-answer.ready
+		g.mu.Lock()
+	}
+	program, found := answer.program, answer.found
+	fresh := proxyNoOwnerFresh
+	if found {
+		fresh = proxyOwnerFresh
+	}
+	if !answer.refreshing && g.now().Sub(answer.at) >= fresh {
+		answer.refreshing = true
+		g.refreshes.Add(1)
+		go g.refresh(server, answer)
+	}
 	g.mu.Unlock()
-	defer close(answer.done)
-	answer.program, answer.found = g.serves(server)
-	answer.at = g.now()
-	return answer.program, answer.found
+	return program, found
+}
+
+// refresh probes server again for answer, which decisions use meanwhile.
+func (g *proxyGuard) refresh(server net.Destination, answer *proxyAnswer) {
+	defer g.refreshes.Done()
+	program, found := g.serves(server)
+	g.mu.Lock()
+	answer.program, answer.found, answer.at, answer.refreshing = program, found, g.now(), false
+	g.mu.Unlock()
 }
 
 // tell warns once per proxyOwnerFresh per proxy that its own connections skip the rule.

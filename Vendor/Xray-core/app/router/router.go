@@ -185,8 +185,8 @@ func (r *Router) ReloadRules(config *Config, shouldAppend bool) error {
 			rr.Balancer = brule
 		}
 		// Elarni: a proxy listed with its own port as its target is not sent back to itself.
-		if rr.matchesProcess && rr.Balancer == nil && rr.Tag != "" && r.ownProxies != nil {
-			rr.skip = r.ownProxies.skipper(rr.Tag)
+		if r.ownProxies != nil {
+			r.ownProxies.guard(rr)
 		}
 		newRules = append(newRules, rr)
 	}
@@ -331,8 +331,35 @@ func routedByNameFirst(ips []net.IP) bool {
 	return true
 }
 
+// guardOwnProxies settles the own-proxy guard of the process rules again. The rules in use are not
+// changed: copies of them replace them.
+func (r *Router) guardOwnProxies() {
+	if r.ownProxies == nil {
+		return
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	old := *r.rules.Load()
+	if !slices.ContainsFunc(old, func(rule *Rule) bool { return rule.matchesProcess }) {
+		return
+	}
+	rules := make([]*Rule, len(old))
+	for i, rule := range old {
+		if rule.matchesProcess {
+			guarded := *rule
+			r.ownProxies.guard(&guarded)
+			rule = &guarded
+		}
+		rules[i] = rule
+	}
+	r.rules.Store(&rules)
+}
+
 // Start implements common.Runnable.
 func (r *Router) Start() error {
+	// Elarni: the core adds its outbounds after the router loaded its rules, so which targets are
+	// loopback proxies is known only now.
+	r.guardOwnProxies()
 	if r.script != nil {
 		if err := r.script.start(r); err != nil {
 			return errors.New("failed to initialize routing script").Base(err)

@@ -17,6 +17,7 @@ import (
 	"github.com/xtls/xray-core/features/routing"
 	routing_session "github.com/xtls/xray-core/features/routing/session"
 	"github.com/xtls/xray-core/proxy"
+	"github.com/xtls/xray-core/proxy/freedom"
 	"github.com/xtls/xray-core/transport/internet"
 )
 
@@ -25,7 +26,8 @@ import (
 // no IPv4 fallback waits out its own timeout. With checkIPv6 the outbound finds out whether the
 // route of the inbound that asks reaches public IPv6, and while it does not, its AAAA answers
 // hold no public address that would leave by that route, so apps use the A answer. A program that
-// a per-app rule sends by a route of its own, and that asks itself, keeps what its route carries.
+// a per-app rule sends by a route of its own, and that asks itself, keeps them when that route is
+// known to carry IPv6: it connects directly, or it is one the check found reaching IPv6.
 
 type ipv6State int
 
@@ -63,10 +65,8 @@ type ipv6Check struct {
 	// the domain sniffed from it ("" for none), leaves by in the end; "" when routing drops it
 	route func(tag string, dest net.Destination, name string) string
 	// ownRoute is, for the asker of one query, what routing does with the asker's own traffic to
-	// dest, with name sniffed from it: the outbound it leaves by in the end ("" when routing drops
-	// it), and whether a rule that matches the program that owns the asker's socket took its
-	// first decision. nil when routing cannot tell one program from another.
-	ownRoute func(from dnsAsker) func(dest net.Destination, name string) (string, bool)
+	// dest, with name sniffed from it. nil when routing cannot tell one program from another.
+	ownRoute func(from dnsAsker) func(dest net.Destination, name string) askerRoute
 	// the services' addresses of each family, which are tried together
 	v6, v4 []net.Destination
 	// timeout is how long the services of one family have to answer
@@ -101,8 +101,9 @@ type ipv6Route struct {
 // that owns a connection's socket, so the asker's own traffic may leave by another route than
 // the ordinary one of the inbound the query came in by. The zero value is an asker not known.
 type dnsAsker struct {
-	// tag is the inbound the query first came in by, before a loopback outbound re-entered
-	// routing (session.Inbound.OriginTag); "" when none did
+	// tag is the inbound the query first came in by: the one before a loopback outbound re-entered
+	// routing (session.Inbound.OriginTag), or the query's own inbound when none did, as when
+	// Windows and Linux send the TUN's queries here by a rule of their own
 	tag string
 	// source is the address of the query's socket, network the query's network, and server the
 	// address the query was sent to: together they find the program that owns that socket
@@ -115,9 +116,21 @@ func (a dnsAsker) known() bool {
 	return a.tag != "" && a.source.IsValid() && a.source.Address.Family().IsIP()
 }
 
-func noOwnRoute(net.Destination, string) (string, bool) { return "", false }
+// askerRoute is what routing does with an asker's own traffic to one address
+type askerRoute struct {
+	// outbound is the one it leaves by in the end, "" when routing drops it
+	outbound string
+	// direct tells that outbound connects from this device itself (freedom), not through a server
+	// or a proxy
+	direct bool
+	// byProcess tells that a rule that matches the program that owns the asker's socket took the
+	// first decision
+	byProcess bool
+}
 
-func newIPv6Check(dial func(context.Context, string, net.Destination) (net.Conn, error), route func(string, net.Destination, string) string, ownRoute func(dnsAsker) func(net.Destination, string) (string, bool), services []ipv6Service) *ipv6Check {
+func noOwnRoute(net.Destination, string) askerRoute { return askerRoute{} }
+
+func newIPv6Check(dial func(context.Context, string, net.Destination) (net.Conn, error), route func(string, net.Destination, string) string, ownRoute func(dnsAsker) func(net.Destination, string) askerRoute, services []ipv6Service) *ipv6Check {
 	c := &ipv6Check{
 		dial:       dial,
 		route:      route,
@@ -150,16 +163,18 @@ func dialThrough(instance *core.Instance) func(context.Context, string, net.Dest
 // route that ends at a loopback outbound goes on with the routing of its inbound.
 func routeThrough(router routing.Router, handlers outbound.Manager) func(string, net.Destination, string) string {
 	return func(tag string, dest net.Destination, name string) string {
-		via, _ := followRoute(router, handlers, tag, net.Destination{}, nil, dest, name)
-		return via
+		if handler, _ := followRoute(router, handlers, tag, net.Destination{}, nil, dest, name); handler != nil {
+			return handler.Tag()
+		}
+		return ""
 	}
 }
 
 // followRoute is routeThrough's route from the inbound with tag, with source as the connection's
-// source. owner, when not nil, is the program that owns the connection's socket: the process
-// rules of every hop see it, and look up nothing. It also returns whether a rule with a process
-// condition took the first decision.
-func followRoute(router routing.Router, handlers outbound.Manager, tag string, source net.Destination, owner func() (int, string, string, error), dest net.Destination, name string) (string, bool) {
+// source: the outbound it ends at, nil when routing drops it. owner, when not nil, is the program
+// that owns the connection's socket: the process rules of every hop see it, and look up nothing.
+// It also returns whether a rule with a process condition took the first decision.
+func followRoute(router routing.Router, handlers outbound.Manager, tag string, source net.Destination, owner func() (int, string, string, error), dest net.Destination, name string) (outbound.Handler, bool) {
 	ob := &session.Outbound{Target: dest}
 	content := &session.Content{}
 	if name != "" {
@@ -181,22 +196,33 @@ func followRoute(router routing.Router, handlers outbound.Manager, tag string, s
 			}
 			// the dispatcher drops traffic to an outbound that does not exist
 			if handler = handlers.GetHandler(route.GetOutboundTag()); handler == nil {
-				return "", byProcess
+				return nil, byProcess
 			}
 		} else if handler = handlers.GetDefaultHandler(); handler == nil {
-			return "", byProcess
+			return nil, byProcess
 		}
 		holder, ok := handler.(interface{ GetOutbound() proxy.Outbound })
 		if !ok {
-			return handler.Tag(), byProcess
+			return handler, byProcess
 		}
 		next, ok := holder.GetOutbound().(interface{ InboundTag() string }) // proxy/loopback
 		if !ok {
-			return handler.Tag(), byProcess
+			return handler, byProcess
 		}
 		tag = next.InboundTag()
 	}
-	return "", byProcess
+	return nil, byProcess
+}
+
+// directOutbound reports whether handler connects from this device itself, as a freedom outbound
+// does, rather than through a server or a proxy
+func directOutbound(handler outbound.Handler) bool {
+	holder, ok := handler.(interface{ GetOutbound() proxy.Outbound })
+	if !ok {
+		return false
+	}
+	_, direct := holder.GetOutbound().(*freedom.Handler)
+	return direct
 }
 
 // ownRouteThrough asks router for the route of an asker's own traffic as the dispatcher routes
@@ -204,12 +230,12 @@ func followRoute(router routing.Router, handlers outbound.Manager, tag string, s
 // program that owns that socket for the process rules. find (net.FindProcess) looks the program
 // up by the query's own socket, once per answer, and only while router has process rules. nil
 // when router cannot tell whether it has them.
-func ownRouteThrough(router routing.Router, handlers outbound.Manager, find func(network, srcIP string, srcPort uint16, dstIP string, dstPort uint16) (int, string, string, error)) func(dnsAsker) func(net.Destination, string) (string, bool) {
+func ownRouteThrough(router routing.Router, handlers outbound.Manager, find func(network, srcIP string, srcPort uint16, dstIP string, dstPort uint16) (int, string, string, error)) func(dnsAsker) func(net.Destination, string) askerRoute {
 	rules, ok := router.(interface{ HasProcessRules() bool }) // app/router
 	if !ok {
 		return nil
 	}
-	return func(from dnsAsker) func(net.Destination, string) (string, bool) {
+	return func(from dnsAsker) func(net.Destination, string) askerRoute {
 		var network string
 		switch from.network {
 		case net.Network_TCP:
@@ -233,8 +259,12 @@ func ownRouteThrough(router routing.Router, handlers outbound.Manager, find func
 			return noOwnRoute
 		}
 		owner := func() (int, string, string, error) { return pid, name, path, nil }
-		return func(dest net.Destination, domain string) (string, bool) {
-			return followRoute(router, handlers, from.tag, from.source, owner, dest, domain)
+		return func(dest net.Destination, domain string) askerRoute {
+			handler, byProcess := followRoute(router, handlers, from.tag, from.source, owner, dest, domain)
+			if handler == nil {
+				return askerRoute{byProcess: byProcess}
+			}
+			return askerRoute{outbound: handler.Tag(), direct: directOutbound(handler), byProcess: byProcess}
 		}
 	}
 }
@@ -258,8 +288,7 @@ func (c *ipv6Check) forget() {
 // reachable is ips without the public IPv6 addresses that the traffic of the inbound with tag
 // would carry to the outbound the check found without public IPv6. An address that routing sends
 // elsewhere, by the name or by the address, stays, and so does one that from, the asker, reaches
-// by a route of its own: one that a rule with a process condition picked for the asker's program,
-// and that does not end at that outbound.
+// by a route of its own that carries IPv6 (see carries).
 func (c *ipv6Check) reachable(tag, domain string, ips []net.IP, from dnsAsker) []net.IP {
 	// a lookup with no public IPv6 in it, every one under an IPv4 preference, starts no check
 	if !slices.ContainsFunc(ips, publicIPv6) {
@@ -271,7 +300,7 @@ func (c *ipv6Check) reachable(tag, domain string, ips []net.IP, from dnsAsker) [
 	}
 	name := strings.ToLower(strings.TrimSuffix(domain, "."))
 	// the asker's own route, asked for when the first address is about to be dropped
-	var own func(net.Destination, string) (string, bool)
+	var own func(net.Destination, string) askerRoute
 	// a new slice: ips may belong to the resolver's cache
 	kept := make([]net.IP, 0, len(ips))
 	for _, ip := range ips {
@@ -281,7 +310,7 @@ func (c *ipv6Check) reachable(tag, domain string, ips []net.IP, from dnsAsker) [
 				if own == nil {
 					own = c.ownRouteOf(from)
 				}
-				if via, byProcess := own(dest, name); !byProcess || via == "" || via == dead {
+				if !c.carries(own(dest, name), dead) {
 					continue
 				}
 			}
@@ -291,8 +320,34 @@ func (c *ipv6Check) reachable(tag, domain string, ips []net.IP, from dnsAsker) [
 	return kept
 }
 
+// carries reports whether an asker's own route is known to carry public IPv6: a rule that matches
+// the asker's program picked it, and it ends at an outbound that connects directly or one the
+// check found reaching public IPv6, and not at one the check found without it (dead among them).
+// The check knows nothing of any other outbound, another server or a local proxy, so the asker is
+// answered as the route without IPv6 is.
+func (c *ipv6Check) carries(own askerRoute, dead string) bool {
+	if !own.byProcess || own.outbound == "" || own.outbound == dead {
+		return false
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	alive := false
+	for _, r := range c.routes {
+		if r.outbound != own.outbound {
+			continue
+		}
+		switch r.state {
+		case ipv6Dead:
+			return false
+		case ipv6Alive:
+			alive = true
+		}
+	}
+	return own.direct || alive
+}
+
 // ownRouteOf is the asker's own route, noOwnRoute when routing cannot be asked for it
-func (c *ipv6Check) ownRouteOf(from dnsAsker) func(net.Destination, string) (string, bool) {
+func (c *ipv6Check) ownRouteOf(from dnsAsker) func(net.Destination, string) askerRoute {
 	if c.ownRoute == nil || !from.known() {
 		return noOwnRoute
 	}

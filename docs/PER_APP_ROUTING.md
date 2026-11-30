@@ -18,8 +18,9 @@ Each listed app can also take a target of its own: Direct, Follow routing rules,
 a server from any subscription, or a local SOCKS5 or HTTP proxy without a login (for
 example ByeByeDPI). An HTTP proxy carries no UDP, so that app's UDP traffic (calls, QUIC)
 is dropped. A proxy program listed with its own port as its target is not sent
-back to itself: its connections, and those of other copies of the same program, follow the
-rule for apps that are not listed, and the log says so. On Android, a server whose name another
+back to itself: its connections, and those of the worker processes it starts from the same
+program, follow the rule for apps that are not listed, and the log says so. Other processes of
+the same program (another script of the same Python) keep the app's rule. On Android, a server whose name another
 subscription's server shares shows its subscription's name, and a proxy cannot use Elarni's own
 SOCKS or HTTP port: moving that port onto an app's proxy, or loading a profile whose proxy uses
 it, is refused and says so. A server that connects through another server (a chained profile)
@@ -28,9 +29,10 @@ that says so. Per-app routing covers only traffic that enters the VPN:
 
 - DNS queries are not per-app: every app's queries that enter the VPN go to the
   resolver your routing profile sets. On Android, apps kept out of the VPN use the
-  system resolver. With the IP type Automatic, a listed app that asks DNS itself keeps
-  IPv6 answers when its own target carries IPv6; queries the system resolver makes are
-  judged by normal routing.
+  system resolver. With the IP type Automatic, a listed app that connects directly (Bypass,
+  or the target Direct) and asks DNS itself keeps IPv6 answers. One listed with another
+  server or a local proxy gets them as normal routing does, unless Elarni found IPv6 working
+  through that target. Queries the system resolver makes are judged by normal routing.
 - Apps that use Elarni's own SOCKS or HTTP listener follow normal routing.
 - With a narrowed **Included routes** list, only destinations inside it enter the VPN, so
   Block and server targets apply only to those; the editor says so under the targets.
