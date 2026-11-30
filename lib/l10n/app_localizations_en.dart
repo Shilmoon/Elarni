@@ -797,7 +797,7 @@ class AppLocalizationsEn extends AppLocalizations {
 
   @override
   String get perAppRoutesNarrowed =>
-      'Included routes are narrowed: Block and server targets apply only to destinations inside that list.';
+      'Your included or excluded routes keep some addresses outside the VPN. Block, server and local proxy targets act only on traffic that goes through the VPN. When the routing profile uses Fake DNS, connections by name go through it too.';
 
   @override
   String get targetDirect => 'Direct';
@@ -900,6 +900,11 @@ class AppLocalizationsEn extends AppLocalizations {
   @override
   String serverInSubscription(String name, String subscription) {
     return '$name ($subscription)';
+  }
+
+  @override
+  String serverPlace(int place) {
+    return '#$place';
   }
 
   @override

@@ -348,7 +348,7 @@
   "addApps": "Add apps",
   "saveChanges": "Save changes",
   "perAppTargetsHelp": "Each app can connect directly, follow your routing rules, be blocked, use a server from any subscription, or use a local SOCKS5 or HTTP proxy such as ByeByeDPI. VPN traffic only; DNS and local proxy rules are unchanged.",
-  "perAppRoutesNarrowed": "Included routes are narrowed: Block and server targets apply only to destinations inside that list.",
+  "perAppRoutesNarrowed": "Your included or excluded routes keep some addresses outside the VPN. Block, server and local proxy targets act only on traffic that goes through the VPN. When the routing profile uses Fake DNS, connections by name go through it too.",
   "targetDirect": "Direct",
   "targetFollowRouting": "Follow routing rules",
   "otherApps": "Other apps",
@@ -405,6 +405,14 @@
       },
       "subscription": {
         "type": "String"
+      }
+    }
+  },
+  "serverPlace": "#{place}",
+  "@serverPlace": {
+    "placeholders": {
+      "place": {
+        "type": "int"
       }
     }
   },

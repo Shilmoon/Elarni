@@ -218,7 +218,7 @@ void main() {
                 perAppTargets: {'telegram.exe': 'block'},
               ),
               windows: true,
-              servers: const [('nl-4', 'NL-4', 'Daily')],
+              servers: const [('nl-4', 'NL-4', 'Daily', 'vless')],
               onSave: (_) async {},
             ),
           ),

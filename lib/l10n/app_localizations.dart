@@ -1415,7 +1415,7 @@ abstract class AppLocalizations {
   /// No description provided for @perAppRoutesNarrowed.
   ///
   /// In en, this message translates to:
-  /// **'Included routes are narrowed: Block and server targets apply only to destinations inside that list.'**
+  /// **'Your included or excluded routes keep some addresses outside the VPN. Block, server and local proxy targets act only on traffic that goes through the VPN. When the routing profile uses Fake DNS, connections by name go through it too.'**
   String get perAppRoutesNarrowed;
 
   /// No description provided for @targetDirect.
@@ -1585,6 +1585,12 @@ abstract class AppLocalizations {
   /// In en, this message translates to:
   /// **'{name} ({subscription})'**
   String serverInSubscription(String name, String subscription);
+
+  /// No description provided for @serverPlace.
+  ///
+  /// In en, this message translates to:
+  /// **'#{place}'**
+  String serverPlace(int place);
 
   /// No description provided for @targetLocalProxy.
   ///

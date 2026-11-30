@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:io' show InternetAddress, InternetAddressType, Platform;
 
 import 'package:flutter/cupertino.dart';
 import 'package:flutter/foundation.dart';
@@ -53,6 +54,40 @@ String perAppRuleName(String process) {
   if (parts.length > 1 && parts.last == 'versions') parts.removeLast();
   final name = parts.lastOrNull ?? process;
   return name.endsWith('.app') ? name.substring(0, name.length - 4) : name;
+}
+
+/// The labels that tell [servers], given as (ID, name, subscription name,
+/// protocol), apart, by ID: a server's name; with its subscription when
+/// another server has that name; with its protocol too when another of them
+/// is also in that subscription; and with its place among those when their
+/// protocol is the same as well.
+Map<String, String> serverLabels(
+  List<(String, String, String, String)> servers,
+) {
+  final names = <String, int>{};
+  final sources = <(String, String), int>{};
+  final protocols = <(String, String, String), int>{};
+  int add<K>(Map<K, int> counts, K key) =>
+      counts.update(key, (count) => count + 1, ifAbsent: () => 1);
+  for (final (_, name, subscription, protocol) in servers) {
+    add(names, name);
+    add(sources, (name, subscription));
+    add(protocols, (name, subscription, protocol));
+  }
+  final places = <(String, String, String), int>{};
+  final labels = <String, String>{};
+  for (final (id, name, subscription, protocol) in servers) {
+    final same = (name, subscription, protocol);
+    final details = [
+      if (names[name]! > 1 && subscription.isNotEmpty) subscription,
+      if (sources[(name, subscription)]! > 1 && protocol.isNotEmpty) protocol,
+      if (protocols[same]! > 1) l10n.serverPlace(add(places, same)),
+    ];
+    labels[id] = details.isEmpty
+        ? name
+        : l10n.serverInSubscription(name, details.join(', '));
+  }
+  return labels;
 }
 
 /// A routing-only exchange format. Runtime settings and credentials never enter it.
@@ -347,17 +382,38 @@ enum _AppGroup { apps, running, services }
 // Owned by the settings screen, so switching pages does not discard edits.
 // Only this form's fields are merged into the latest saved settings.
 class PerAppRoutingDraft {
-  PerAppRoutingDraft(TunnelSettings saved) {
+  PerAppRoutingDraft(TunnelSettings saved) : _saved = saved {
     reset(saved);
   }
 
   late TunnelSettings settings;
-  late TunnelSettings _saved;
+  TunnelSettings _saved;
   String search = '', input = '';
   _AppView view = _AppView.selected;
   bool toolsExpanded = false;
 
+  // When each rule's saved target last changed, by rule: another target, or
+  // the rule added to the list or taken off it. A save applies to the running
+  // tunnel at once, and Recent connections does not know where the rules
+  // saved before sent the connections they routed. Kept with the draft, which
+  // the page keeps while the app runs.
+  final _targetsChanged = <String, DateTime>{};
+
+  void _noteTargets(TunnelSettings before, TunnelSettings after) {
+    String? target(TunnelSettings settings, String rule) =>
+        settings.perAppProcesses.contains(rule)
+        ? settings.perAppTargets[rule] ?? ''
+        : null;
+    final now = DateTime.now();
+    for (final rule in {...before.perAppProcesses, ...after.perAppProcesses}) {
+      if (target(before, rule) != target(after, rule)) {
+        _targetsChanged[rule] = now;
+      }
+    }
+  }
+
   void reset(TunnelSettings saved) {
+    _noteTargets(_saved, saved);
     _saved = saved;
     settings = saved.copyWith(
       perAppProcesses: List.of(saved.perAppProcesses),
@@ -368,6 +424,7 @@ class PerAppRoutingDraft {
   void rebase(TunnelSettings saved) {
     if (identical(_saved, saved)) return;
     settings = applyTo(saved);
+    _noteTargets(_saved, saved);
     _saved = saved;
   }
 
@@ -449,8 +506,9 @@ class PerAppRoutingEditor extends StatefulWidget {
   final TunnelSettings settings;
   final bool windows, linux, enabled;
 
-  /// The servers an app can be sent through, as (ID, name, subscription name).
-  final List<(String, String, String)> servers;
+  /// The servers an app can be sent through, as (ID, name, subscription
+  /// name, protocol).
+  final List<(String, String, String, String)> servers;
   final Future<void> Function(TunnelSettings) onSave;
   final Widget? advancedRoutes;
   final PerAppRoutingDraft? draft;
@@ -568,6 +626,11 @@ class _PerAppRoutingEditorState extends State<PerAppRoutingEditor> {
   @override
   void didUpdateWidget(covariant PerAppRoutingEditor oldWidget) {
     super.didUpdateWidget(oldWidget);
+    // A page that owns the draft rebases it, which notes changed targets;
+    // the editor's own draft learns them here.
+    if (widget.draft == null) {
+      draft._noteTargets(oldWidget.settings, widget.settings);
+    }
     if (widget.draft == null &&
         (oldWidget.settings.perAppMode != widget.settings.perAppMode ||
             oldWidget.settings.perAppProcesses.join('\n') !=
@@ -1222,16 +1285,46 @@ class _PerAppRoutingEditorState extends State<PerAppRoutingEditor> {
         _ => l10n.perAppConnectionNoApp,
       };
 
+  // A Windows path as Windows compares it: either separator, any case.
+  static String _foldedPath(String path) =>
+      path.replaceAll(RegExp(r'[\\/]+'), r'\').toLowerCase();
+
+  // The folder Windows runs from, which holds its shared service host.
+  static final _systemRoot = _foldedPath(
+    Platform.environment['SystemRoot'] ??
+        Platform.environment['windir'] ??
+        r'C:\Windows',
+  ).replaceAll(RegExp(r'\\$'), '');
+
+  // Windows's shared service host: %SystemRoot%\System32\svchost.exe or its
+  // SysWOW64 copy. By name, with or without ".exe" as the core takes it,
+  // only when the core gave no path: an svchost.exe elsewhere is a program
+  // of its own.
+  static bool _systemServiceHost(String path, String name) {
+    if (path.isEmpty) {
+      final file = name.toLowerCase();
+      return file == 'svchost' || file == 'svchost.exe';
+    }
+    final folded = _foldedPath(path);
+    return folded == '$_systemRoot\\system32\\svchost.exe' ||
+        folded == '$_systemRoot\\syswow64\\svchost.exe';
+  }
+
   // A shared Windows service host whose services the core did not name: the
   // core names one only when the host runs just that one, and the host's
   // program rule would take every Windows service.
-  bool _serviceHost(RecentConnection connection) {
-    if (!widget.windows || connection.app.isNotEmpty) return false;
-    final program = connection.path.isNotEmpty
-        ? connection.path
-        : connection.name;
-    final file = program.substring(program.lastIndexOf(RegExp(r'[\\/]')) + 1);
-    return file.toLowerCase() == 'svchost.exe';
+  bool _serviceHost(RecentConnection connection) =>
+      widget.windows &&
+      connection.app.isEmpty &&
+      _systemServiceHost(connection.path, connection.name);
+
+  // A rule for that host's program, by its path or its name alone, which
+  // takes every Windows service it runs.
+  bool _serviceHostRule(String rule) {
+    final program = rulePath(rule);
+    return program.contains(RegExp(r'[\\/]'))
+        ? _systemServiceHost(program, '')
+        : _systemServiceHost('', program);
   }
 
   // The rule a connection's program gets: the app's rule when its path does
@@ -1285,10 +1378,12 @@ class _PerAppRoutingEditorState extends State<PerAppRoutingEditor> {
       });
 
   // Whether a listed rule already names the program: its app's rule, its
-  // path, a folder holding it, or its file name. The core's own matcher
-  // decides routing.
+  // path, a folder holding it, or its file name; a "children:" rule also the
+  // program that the one it names started. The core's own matcher decides
+  // routing.
   bool _covers(String listed, RecentConnection connection) {
     final rule = innerRule(listed);
+    if (rule != listed && _coversPath(rule, connection.via)) return true;
     final app = connection.app;
     if (app.isNotEmpty) {
       if (identity(rule) == identity(app)) return true;
@@ -1345,9 +1440,17 @@ class _PerAppRoutingEditorState extends State<PerAppRoutingEditor> {
 
   // What a per-app outbound took a connection through, as the saved rules
   // covering its program chose; null unless they name one known server or a
-  // proxy. The main server's outbound says nothing of a target.
+  // proxy. The main server's outbound says nothing of a target, and neither
+  // do the rules for a connection routed before a covering rule's target
+  // last changed: the rules saved then chose it.
   String? _chosenThrough(RecentConnection connection) {
     if (!_perAppOutbound.hasMatch(connection.outbound)) return null;
+    for (final MapEntry(key: rule, value: changed)
+        in draft._targetsChanged.entries) {
+      if (connection.time.isBefore(changed) && _covers(rule, connection)) {
+        return null;
+      }
+    }
     final saved = widget.settings;
     final chosen = {
       for (final rule in saved.perAppProcesses)
@@ -1373,8 +1476,15 @@ class _PerAppRoutingEditorState extends State<PerAppRoutingEditor> {
         connection.owner == 'found' &&
         !connection.listed &&
         !selections.any((rule) => _covers(rule, connection));
-    // It says why it has no Add button.
-    final serviceHost = outsideList && _serviceHost(connection);
+    // It says why it has no Add button, or why a listed rule for the host's
+    // program takes this connection: that rule takes every Windows service.
+    final serviceHost =
+        outsideList && _serviceHost(connection) ||
+        widget.windows &&
+            _systemServiceHost(connection.path, connection.name) &&
+            selections.any(
+              (rule) => _serviceHostRule(rule) && _covers(rule, connection),
+            );
     final canAdd =
         outsideList &&
         !serviceHost &&
@@ -1619,27 +1729,82 @@ class _PerAppRoutingEditorState extends State<PerAppRoutingEditor> {
   static String _proxyAddress(String target) =>
       Uri.tryParse(target.substring(6))?.authority ?? target.substring(6);
 
-  // A server's name, with its subscription's when another server offered
-  // has the same name; null for a server not offered.
-  String? _serverName(String id) {
-    final server = widget.servers
-        .where((server) => server.$1 == id)
-        .firstOrNull;
-    if (server == null) return null;
-    final (_, name, subscription) = server;
-    return subscription.isNotEmpty &&
-            widget.servers.where((other) => other.$2 == name).length > 1
-        ? l10n.serverInSubscription(name, subscription)
-        : name;
+  // A server's label; null for a server not offered.
+  String? _serverName(String id) => _serverLabels[id];
+
+  // The labels of the offered servers by ID, made once for each list of
+  // them: the target menus and the connections list ask on every build.
+  List<(String, String, String, String)>? _labelled;
+  Map<String, String> _labels = const {};
+  Map<String, String> get _serverLabels {
+    if (!identical(_labelled, widget.servers)) {
+      _labelled = widget.servers;
+      _labels = serverLabels(widget.servers);
+    }
+    return _labels;
   }
 
-  // Whether the VPN takes only some destinations: Block and server targets
-  // act on no other.
+  // Whether the VPN leaves some destinations out, as the route builder
+  // (Vendor/libXray/share/windows_routes.go) reads the settings: Block
+  // traffic without VPN and Include all networks add both default routes,
+  // and excluded routes come off whatever is included. Block, server and
+  // local proxy targets act on nothing else. Outside VPN mode the routes are
+  // not used.
   bool get _routesNarrowed {
-    final routes = {
-      for (final route in draft.settings.includedRoutes) route.trim(),
-    };
-    return !routes.contains('0.0.0.0/0') || !routes.contains('::/0');
+    final settings = draft.settings;
+    if (!settings.xrayTunEnabled) return false;
+    final all = settings.includeAllNetworks || settings.blockWithoutVPN;
+    for (final family in [InternetAddressType.IPv4, InternetAddressType.IPv6]) {
+      if (!all && !_coversFamily(settings.includedRoutes, family) ||
+          settings.excludedRoutes.any(
+            (route) => _prefix(route)?.$1.type == family,
+          )) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  // A route as (network, prefix length); null when it is none.
+  static (InternetAddress, int)? _prefix(String route) {
+    final parts = route.trim().split('/');
+    if (parts.length != 2) return null;
+    final address = InternetAddress.tryParse(parts[0]);
+    final bits = int.tryParse(parts[1]);
+    if (address == null ||
+        bits == null ||
+        bits < 0 ||
+        bits > address.rawAddress.length * 8) {
+      return null;
+    }
+    return (address, bits);
+  }
+
+  // Whether [routes] together hold every address of [family]: 0.0.0.0/1 and
+  // 128.0.0.0/1 do, as 0.0.0.0/0 does.
+  static bool _coversFamily(List<String> routes, InternetAddressType family) {
+    final size = family == InternetAddressType.IPv4 ? 32 : 128;
+    final ranges = <(BigInt, BigInt)>[];
+    for (final route in routes) {
+      final prefix = _prefix(route);
+      if (prefix == null || prefix.$1.type != family) continue;
+      final (address, bits) = prefix;
+      var start = BigInt.zero;
+      for (final byte in address.rawAddress) {
+        start = (start << 8) | BigInt.from(byte);
+      }
+      final span = BigInt.one << (size - bits);
+      // The network the route names, without any host bits written after it.
+      start -= start % span;
+      ranges.add((start, start + span));
+    }
+    ranges.sort((a, b) => a.$1.compareTo(b.$1));
+    var covered = BigInt.zero;
+    for (final (start, end) in ranges) {
+      if (start > covered) return false;
+      if (end > covered) covered = end;
+    }
+    return covered == BigInt.one << size;
   }
 
   Widget _targetSelect(String process, {double? width = 240}) {

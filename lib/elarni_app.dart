@@ -801,7 +801,7 @@ class _ElarniHomeState extends State<ElarniHome> {
       servers: [
         for (final group in _subscriptions.subscriptions)
           for (final node in group.nodes)
-            if (node.isVPN) (node.id, node.name, group.name),
+            if (node.isVPN) (node.id, node.name, group.name, node.protocol),
       ],
       enabled: !_busy,
       draft: _perAppDraft,

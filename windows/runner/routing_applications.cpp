@@ -265,7 +265,8 @@ flutter::EncodableList RunningApplications() {
   PROCESSENTRY32W entry{};
   entry.dwSize = sizeof(entry);
   if (Process32FirstW(snapshot, &entry)) do {
-    // A service host is listed by the services it runs, also when it cannot be opened.
+    // A service host is listed by the services it runs, also when it cannot be opened, and only by
+    // them: a rule for its program would take every service that any svchost process runs.
     const auto hosted = _wcsicmp(entry.szExeFile, L"svchost.exe") == 0 ? services.find(entry.th32ProcessID) : services.end();
     if (hosted != services.end()) {
       for (const auto& service : hosted->second) {
@@ -273,6 +274,7 @@ flutter::EncodableList RunningApplications() {
         CharLowerBuffW(key.data(), static_cast<DWORD>(key.size()));
         if (service.name.size() <= 256 && seen.insert(key).second) apps.emplace_back(ServiceApplication(service));
       }
+      continue;
     }
     const HANDLE process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, entry.th32ProcessID);
     if (!process) continue;
