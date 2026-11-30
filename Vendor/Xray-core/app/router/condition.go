@@ -303,8 +303,9 @@ type ProcessNameMatcher struct {
 	// app, so "Only listed" keeps it in the tunnel.
 	MatchUnknown bool
 	// Elarni: apps that a path does not name. "flatpak:<app id>" is a Flatpak sandbox,
-	// "appimage:<file>" an AppImage, or every AppImage in "appimage:<folder>/" (Linux), and
-	// "service:<name>" a Windows service by its name, the process that runs it.
+	// "appimage:<file>" an AppImage, also renamed by an update ("exact:appimage:<file>" only that
+	// file), or every AppImage in "appimage:<folder>/" (Linux), and "service:<name>" a Windows
+	// service by its name, the process that runs it.
 	FlatpakApps []string
 	AppImages   []string
 	Services    []string
@@ -370,6 +371,11 @@ func NewProcessNameMatcher(names []string) *ProcessNameMatcher {
 		}
 		if id, ok := strings.CutPrefix(name, "flatpak:"); ok {
 			flatpakApps = append(flatpakApps, id)
+			continue
+		}
+		// One image as it is written, not the one an update renamed it to.
+		if image, ok := strings.CutPrefix(name, "exact:appimage:"); ok {
+			appImages = append(appImages, image)
 			continue
 		}
 		if image, ok := strings.CutPrefix(name, "appimage:"); ok {
@@ -483,7 +489,9 @@ func NewProcessNameMatcher(names []string) *ProcessNameMatcher {
 // The other version sits beside the one the rule names, in the same folder. Windows also ignores
 // the letter case. Bare names are compared as they are. A number that is part of a name ("Anno
 // 1800", "Photoshop 2025", jdk-21, a user's or a process's number) stays: two such folders can be
-// two products. A rule follows such a folder only once its own is gone (process_follow.go).
+// two products. So does a user's home folder, whatever its digits: /home/<user>/,
+// /Users/<user>/ and <drive>:/Users/<user>/ (emp-1234 and emp-5678 are two users). A rule follows
+// such a folder only once its own is gone (process_follow.go).
 func ProcessPathKey(path string) string {
 	return pathKey(filepath.ToSlash(path), runtime.GOOS)
 }
@@ -557,7 +565,12 @@ func versionlessPath(path string) string {
 		key.WriteByte('*')
 		copied = end
 	}
+	home, homeEnd := homeFolder(path)
 	for i := 0; i < len(path); {
+		if i == home {
+			i = homeEnd // named after its user, never after a build
+			continue
+		}
 		if i == 0 || strings.IndexByte("/.-_", path[i-1]) >= 0 {
 			// A build's hash that ends a folder's name.
 			if end := i + buildHash(path[i:]); end > i && end < len(path) && path[end] == '/' {
@@ -601,6 +614,30 @@ func versionlessPath(path string) string {
 // year reports a number, digits only, of four digits from 1900 to 2099.
 func year(number string) bool {
 	return len(number) == 4 && (number[:2] == "19" || number[:2] == "20")
+}
+
+// homeFolder returns where the name of a user's home folder starts and ends in a path with
+// forward slashes: <user> in /home/<user>/, /Users/<user>/ or <drive>:/Users/<user>/, in any
+// letter case. -1 for a path without one.
+func homeFolder(path string) (start, end int) {
+	at := 0
+	if len(path) > 1 && path[1] == ':' {
+		at = 2
+	}
+	for _, parent := range []string{"/home/", "/users/"} {
+		if len(path) > at+len(parent) && strings.EqualFold(path[at:at+len(parent)], parent) {
+			start = at + len(parent)
+			end = strings.IndexByte(path[start:], '/')
+			if end < 0 {
+				return start, len(path)
+			}
+			if end == 0 {
+				return -1, -1
+			}
+			return start, start + end
+		}
+	}
+	return -1, -1
 }
 
 // Elarni: Microsoft Store (MSIX) apps run from <volume>\WindowsApps\<name>_<version>_<arch>_<resource>_<publisher>\,

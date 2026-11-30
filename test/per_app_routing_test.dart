@@ -428,6 +428,7 @@ void main() {
           r'\\server\Apps\Browser.exe',
           'flatpak:org.mozilla.firefox',
           'appimage:/Apps/Cursor.AppImage',
+          'exact:appimage:/Apps/Cursor-1.2.0.AppImage',
           'service:BITS',
         ],
       ),
@@ -438,6 +439,8 @@ void main() {
           '/usr/bin/curl',
           'flatpak:org.mozilla.firefox',
           'appimage:/Apps/Cursor.AppImage',
+          'exact:appimage:/Apps/Cursor-1.2.0.AppImage',
+          'children:exact:appimage:/Apps/Cursor-1.2.0.AppImage',
         ],
       ),
       (
@@ -534,6 +537,8 @@ void main() {
         'flatpak:org.mozilla.firefox',
         'appimage:/home/u/Applications/Cursor.AppImage',
         'appimage:/home/u/Applications/',
+        'exact:appimage:/home/u/Applications/Cursor-1.2.0.AppImage',
+        'children:exact:appimage:/home/u/Applications/Cursor-1.2.0.AppImage',
       ]).validationError,
       isNull,
     );

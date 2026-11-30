@@ -75,6 +75,16 @@ func TestPathsCompareWithoutVersionNumbers(t *testing.T) {
 		{"linux", "/opt/Example/app-123/example", "/opt/Example/app-*/example"},
 		{"linux", "/opt/Example/build-20240115/example", "/opt/Example/build-*/example"},
 		{"linux", "/opt/Example/Example.15173/example", "/opt/Example/Example.*/example"},
+		// A user's home folder is named after the user, whatever its digits: two users.
+		{"windows", `C:\Users\emp-1234\tools\app.exe`, "c:/users/emp-1234/tools/app.exe"},
+		{"windows", "d:/users/emp-5678/appdata/local/discord/app-1.0.9265/discord.exe", "d:/users/emp-5678/appdata/local/discord/app-*/discord.exe"},
+		{"linux", "/home/s-10234/bin/app", "/home/s-10234/bin/app"},
+		{"linux", "/home/s-10234", "/home/s-10234"},
+		{"linux", "/home/0a1b2c3d4e5f/bin/app", "/home/0a1b2c3d4e5f/bin/app"},
+		{"darwin", "/Users/dev.1.2/Apps/tool-4.5/tool", "/Users/dev.1.2/Apps/tool-*/tool"},
+		{"darwin", "/users/s-10234/app", "/users/s-10234/app"},
+		{"linux", "/opt/home/app-123/example", "/opt/home/app-*/example"},
+		{"linux", "/home//app-123/example", "/home//app-*/example"},
 		{"linux", "/snap/firefox/5187/usr/lib/firefox/firefox", "/snap/firefox/*/usr/lib/firefox/firefox"},
 		{"linux", "/snap/hello/42/bin/hello", "/snap/hello/*/bin/hello"},
 		{"linux", "/snap/hello/x1/bin/hello", "/snap/hello/*/bin/hello"},
@@ -224,6 +234,11 @@ func TestAYearThatEndsAFolderNameIsPartOfIt(t *testing.T) {
 		{"another user's, on Windows", "c:/users/student-2024/tools/app.exe", "c:/users/student-2025/tools/app.exe", false, false},
 		{"the folder that replaced its own", "/home/student-2024/tools/app", "/home/student-2025/tools/app", true, true},
 		{"the folder that replaced its own, on Windows", "c:/users/student-2024/tools/app.exe", "c:/users/student-2025/tools/app.exe", true, true},
+		// A user's home folder is no build, whatever its number: emp-1234 and emp-5678 are two users.
+		{"another user's number, on Windows", "c:/users/emp-1234/tools/app.exe", "c:/users/emp-5678/tools/app.exe", false, false},
+		{"another user's number", "/home/s-10234/tools/app", "/home/s-10235/tools/app", false, false},
+		{"another user's number, on macOS", "/Users/emp-1234/tools/app", "/Users/emp-5678/tools/app", false, false},
+		{"another user's number, the rule's gone", "/home/s-10234/tools/app", "/home/s-10235/tools/app", true, true},
 		{"the first year", "/opt/Example/app-1900/example", "/opt/Example/app-1901/example", false, false},
 		{"the last year", "/opt/Example/app-2099/example", "/opt/Example/app-2098/example", false, false},
 		{"before the first year", "/opt/Example/app-1899/example", "/opt/Example/app-1898/example", false, true},
@@ -273,6 +288,11 @@ func TestAppImageRulesFollowARenamedImage(t *testing.T) {
 		{"a folder, the rule's gone", "appimage:/home/u/Apps/", "/home/u/Apps-2/App-1.3.0.AppImage", true, false},
 		{"no image", "appimage:/home/u/Apps/App-1.2.0.AppImage", "", true, false},
 		{"no image, a folder", "appimage:/home/u/Apps/", "", true, false},
+		// "exact:" pins the one image.
+		{"exact, the same file", "exact:appimage:/home/u/Apps/App-1.2.0.AppImage", "/home/u/Apps/App-1.2.0.AppImage", false, true},
+		{"exact, the next version", "exact:appimage:/home/u/Apps/App-1.2.0.AppImage", "/home/u/Apps/App-1.3.0.AppImage", false, false},
+		{"exact, a renamed file, the rule's gone", "exact:appimage:/home/u/Apps/App-5.AppImage", "/home/u/Apps/App-6.AppImage", true, false},
+		{"exact, with the programs it starts", "children:exact:appimage:/home/u/Apps/App-1.2.0.AppImage", "/home/u/Apps/App-1.2.0.AppImage", false, true},
 	} {
 		image, gone, asked = tc.image, tc.gone, nil
 		if got := NewProcessNameMatcher([]string{tc.rule}).MatchesProcess(77, path.Base(mount), mount); got != tc.want {
@@ -428,6 +448,13 @@ func TestRulesThatNameABuild(t *testing.T) {
 		{"linux", "-1", false},
 		{"windows", `C:\Program Files\WindowsApps\OpenAI.ChatGPT_2p2nqsd0c76g0\`, false},
 		{"windows", `C:\Program Files\WindowsApps\OpenAI.ChatGPT_1.2025.1.0_x64__2p2nqsd0c76g0\ChatGPT.exe`, false},
+		// An AppImage's file is read as its path is: made exact, it pins that image.
+		{"linux", "appimage:/home/u/Apps/App-1.2.0.AppImage", true},
+		{"linux", "exact:appimage:/home/u/Apps/App-1.2.0.AppImage", true},
+		{"linux", "children:appimage:/home/u/Apps/App-1.2.0-x86_64.AppImage", true},
+		{"linux", "appimage:/home/u/Apps/Cursor.AppImage", false},
+		{"linux", "appimage:/home/u/Apps-1.2/", false},
+		{"linux", "appimage:App-1.2.0.AppImage", false},
 	} {
 		if got := ruleNamesBuild(tc.rule, tc.goos); got != tc.want {
 			t.Errorf("%s: rule %q names a build: %v, want %v", tc.goos, tc.rule, got, tc.want)
@@ -529,6 +556,18 @@ func TestSameProcessRule(t *testing.T) {
 		{"another Flatpak", "flatpak:org.example.App", "flatpak:org.example.Other", false, false},
 		{"a service, in any case", "service:DoSvc", "service:dosvc", false, true},
 		{"an AppImage and a path", "appimage:/opt/Example.AppImage", "/opt/Example.AppImage", false, false},
+		{"a path and an AppImage", "/opt/Example.AppImage", "appimage:/opt/Example.AppImage", false, false},
+		// An AppImage's image compares as routing follows it, as a path does.
+		{"an AppImage's next version", "appimage:/home/u/Apps/App-1.2.0.AppImage", "appimage:/home/u/Apps/App-1.3.0.AppImage", false, true},
+		{"an AppImage's next version, with the programs it starts", "children:appimage:/home/u/Apps/App-1.2.0.AppImage", "appimage:/home/u/Apps/App-1.3.0.AppImage", false, true},
+		{"a renamed AppImage, the rule's gone", "appimage:/home/u/Apps/App-5.AppImage", "appimage:/home/u/Apps/App-6.AppImage", true, true},
+		{"a renamed AppImage beside the rule's", "appimage:/home/u/Apps/App-5.AppImage", "appimage:/home/u/Apps/App-6.AppImage", false, false},
+		{"another app's AppImage", "appimage:/home/u/Apps/App-1.2.0.AppImage", "appimage:/home/u/Apps/Other-1.2.0.AppImage", false, false},
+		{"an exact AppImage and its image", "exact:appimage:/home/u/Apps/App-1.2.0.AppImage", "appimage:/home/u/Apps/App-1.2.0.AppImage", false, true},
+		{"an exact AppImage and the next", "exact:appimage:/home/u/Apps/App-1.2.0.AppImage", "appimage:/home/u/Apps/App-1.3.0.AppImage", false, false},
+		{"folders of AppImages compare as written", "appimage:/home/u/Apps-1.2/", "appimage:/home/u/Apps-1.3/", false, false},
+		{"an exact folder of AppImages", "exact:appimage:/home/u/Apps/", "appimage:/home/u/Apps/", false, true},
+		{"an AppImage and a Flatpak", "appimage:/opt/Example.AppImage", "flatpak:org.example.App", false, false},
 		{"unidentified traffic", "-1", "-1", false, true},
 	} {
 		gone = tc.gone

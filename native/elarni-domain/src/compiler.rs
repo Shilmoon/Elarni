@@ -1458,25 +1458,26 @@ pub(crate) fn apply_per_app_routing(
 }
 
 /// How specific a listed per-app rule is, the most specific first, judged without "children:":
-/// 0. a named app: `service:`, `flatpak:`, or an `appimage:` image;
+/// 0. a named app: `service:`, `flatpak:`, or an `appimage:` image, an `exact:` one first;
 /// 1. a program's path, an `exact:` one first;
 /// 2. a bare name, which matches in any folder (an Android package, "-1");
 /// 3. a folder, the deeper one first, then an `exact:` one.
 fn per_app_rule_order(rule: &str) -> (u8, Reverse<usize>, bool) {
     let inner = rule.strip_prefix("children:").unwrap_or(rule);
     let separator = |c: char| c == '/' || c == '\\';
-    if inner.starts_with("service:")
-        || inner.starts_with("flatpak:")
-        || inner
-            .strip_prefix("appimage:")
-            .is_some_and(|image| !image.ends_with(separator))
-    {
+    if inner.starts_with("service:") || inner.starts_with("flatpak:") {
         return (0, Reverse(0), false);
     }
     let (path, exact) = match inner.strip_prefix("exact:") {
         Some(path) => (path, true),
         None => (inner, false),
     };
+    if path
+        .strip_prefix("appimage:")
+        .is_some_and(|image| !image.ends_with(separator))
+    {
+        return (0, Reverse(0), !exact);
+    }
     if path.ends_with(separator) {
         let folder = path.strip_prefix("appimage:").unwrap_or(path);
         let depth = folder
