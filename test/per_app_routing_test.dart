@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 
 import 'package:flutter/material.dart';
@@ -2750,6 +2751,597 @@ void main() {
     ]);
     expect(saved!.perAppTargets, {'children:$python': 'block'});
   });
+
+  // Windows answers "busy" while another scan of its apps runs, such as the
+  // one of the page opened a moment ago: that list is still coming.
+  testWidgets(
+    'an app list the host is still scanning is asked for again, and is unavailable only after the last try',
+    (tester) async {
+      await tester.binding.setSurfaceSize(const Size(1000, 1400));
+      addTearDown(() => tester.binding.setSurfaceSize(null));
+      final messenger = tester.binding.defaultBinaryMessenger;
+      var busy = 3, asks = 0;
+      String? error;
+      messenger.setMockMethodCallHandler(DesktopIntegration.channel, (
+        call,
+      ) async {
+        if (call.method != 'routingApplications') return null;
+        asks++;
+        if (busy > 0) {
+          busy--;
+          throw PlatformException(code: 'busy');
+        }
+        if (error case final code?) throw PlatformException(code: code);
+        return [
+          {'name': 'Browser', 'process': '/usr/bin/browser'},
+        ];
+      });
+      addTearDown(
+        () => messenger.setMockMethodCallHandler(
+          DesktopIntegration.channel,
+          null,
+        ),
+      );
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: SingleChildScrollView(
+              child: PerAppRoutingEditor(
+                settings: const TunnelSettings(
+                  xrayTunEnabled: true,
+                  perAppMode: 'bypass',
+                  perAppProcesses: ['/usr/bin/curl'],
+                ),
+                windows: false,
+                linux: true,
+                appListRetryDelay: const Duration(milliseconds: 10),
+                onSave: (_) async {},
+              ),
+            ),
+          ),
+        ),
+      );
+      const unavailable =
+          'The app list is unavailable. Choose an app file or edit '
+          'executable rules.';
+      await tester.pump();
+      await tester.pump();
+      expect(asks, 1);
+      expect(find.text(unavailable), findsNothing);
+      await tester.pumpAndSettle();
+      expect(asks, 4);
+      expect(find.text(unavailable), findsNothing);
+      await tester.tap(find.text('Add apps'));
+      await tester.pumpAndSettle();
+      expect(find.text('Browser'), findsOneWidget);
+      // Still busy after the tenth try, the list is unavailable.
+      busy = 100;
+      await tester.tap(find.byTooltip('Refresh app list'));
+      await tester.pumpAndSettle();
+      expect(asks, 4 + 11);
+      expect(find.text(unavailable), findsOneWidget);
+      // Another error says so at once.
+      busy = 0;
+      error = 'applications_unavailable';
+      await tester.tap(find.byTooltip('Refresh app list'));
+      await tester.pumpAndSettle();
+      expect(asks, 16);
+      expect(find.text(unavailable), findsOneWidget);
+      // A page that goes stops asking.
+      error = null;
+      busy = 100;
+      await tester.tap(find.byTooltip('Refresh app list'));
+      await tester.pump();
+      expect(asks, 17);
+      await tester.pumpWidget(const SizedBox());
+      await tester.pump(const Duration(seconds: 1));
+      expect(asks, 17);
+    },
+  );
+
+  testWidgets(
+    'a rule check that failed is asked again after a while, once, and by Refresh',
+    (tester) async {
+      await tester.binding.setSurfaceSize(const Size(1000, 1400));
+      addTearDown(() => tester.binding.setSurfaceSize(null));
+      final messenger = tester.binding.defaultBinaryMessenger;
+      messenger.setMockMethodCallHandler(
+        DesktopIntegration.channel,
+        (call) async => call.method == 'routingApplications' ? [] : null,
+      );
+      addTearDown(
+        () => messenger.setMockMethodCallHandler(
+          DesktopIntegration.channel,
+          null,
+        ),
+      );
+      var fail = true;
+      final asked = <List<String>>[];
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: SingleChildScrollView(
+              child: PerAppRoutingEditor(
+                settings: const TunnelSettings(
+                  xrayTunEnabled: true,
+                  perAppMode: 'bypass',
+                  perAppProcesses: ['/usr/bin/curl', '/usr/bin/wget'],
+                ),
+                windows: false,
+                linux: true,
+                checkRetryDelay: const Duration(milliseconds: 50),
+                checkRules: (rules, {apps = const []}) async {
+                  asked.add(List.of(rules));
+                  // The core did not answer, as while it restarts.
+                  if (fail) throw PlatformException(code: 'core_unavailable');
+                  return ProcessRuleChecks({
+                    for (final rule in rules)
+                      rule: ProcessRuleCheck(rule, 2, []),
+                  });
+                },
+                onSave: (_) async {},
+              ),
+            ),
+          ),
+        ),
+      );
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 10));
+      final running = find.textContaining('2 programs running');
+      expect(asked, isNotEmpty);
+      expect(running, findsNothing);
+      // The core answers again before the retry.
+      fail = false;
+      await tester.pumpAndSettle();
+      expect(running, findsNWidgets(2));
+      // Failing again, a list is asked once more, then left to a refresh; a
+      // list changed meanwhile is checked at once, without the last one's
+      // retry.
+      fail = true;
+      await tester.tap(find.text('Add apps'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byTooltip('Refresh app list'));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 10));
+      final changed = asked.length;
+      expect(asked.last, ['/usr/bin/curl', '/usr/bin/wget']);
+      await tester.tap(find.text('wget'));
+      await tester.pumpAndSettle();
+      await tester.pump(const Duration(seconds: 5));
+      expect(asked.skip(changed), [
+        ['/usr/bin/curl'],
+        ['/usr/bin/curl'],
+      ]);
+      fail = false;
+      await tester.tap(find.byTooltip('Refresh app list'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Done'));
+      await tester.pumpAndSettle();
+      expect(running, findsOneWidget);
+    },
+  );
+
+  testWidgets(
+    'a removed app takes its target at once, so added again it follows the mode',
+    (tester) async {
+      await tester.binding.setSurfaceSize(const Size(1000, 1400));
+      addTearDown(() => tester.binding.setSurfaceSize(null));
+      final messenger = tester.binding.defaultBinaryMessenger;
+      messenger.setMockMethodCallHandler(
+        DesktopIntegration.channel,
+        (call) async => call.method == 'routingApplications'
+            ? [
+                {'name': 'Curl', 'process': '/usr/bin/curl'},
+                {'name': 'Wget', 'process': '/usr/bin/wget'},
+              ]
+            : null,
+      );
+      addTearDown(
+        () => messenger.setMockMethodCallHandler(
+          DesktopIntegration.channel,
+          null,
+        ),
+      );
+      TunnelSettings? saved;
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: SingleChildScrollView(
+              child: PerAppRoutingEditor(
+                settings: const TunnelSettings(
+                  xrayTunEnabled: true,
+                  perAppMode: 'bypass',
+                  perAppProcesses: ['/usr/bin/curl', '/usr/bin/wget'],
+                  perAppTargets: {
+                    '/usr/bin/curl': 'block',
+                    '/usr/bin/wget': 'block',
+                  },
+                ),
+                windows: false,
+                linux: true,
+                onSave: (value) async => saved = value,
+              ),
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      String? target(String process) => tester
+          .widget<ElarniSelect<String>>(
+            find.byKey(Key('per-app-target:$process')),
+          )
+          .value;
+      expect(target('/usr/bin/curl'), 'block');
+      // Removed with its X, then added again from the app list.
+      await tester.tap(find.byTooltip('Remove Curl'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Add apps'));
+      await tester.pumpAndSettle();
+      // Unticked in the app list and ticked again.
+      await tester.tap(find.text('Wget'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Wget'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Curl'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Done'));
+      await tester.pumpAndSettle();
+      expect(target('/usr/bin/curl'), 'direct');
+      expect(target('/usr/bin/wget'), 'direct');
+      await tester.tap(find.text('Save changes'));
+      await tester.pumpAndSettle();
+      expect(saved!.perAppProcesses, ['/usr/bin/wget', '/usr/bin/curl']);
+      expect(saved!.perAppTargets, isEmpty);
+    },
+  );
+
+  testWidgets(
+    'removing the last app says at once that an active mode needs one, as Save and Update draft do',
+    (tester) async {
+      await tester.binding.setSurfaceSize(const Size(1000, 1400));
+      addTearDown(() => tester.binding.setSurfaceSize(null));
+      final messenger = tester.binding.defaultBinaryMessenger;
+      messenger.setMockMethodCallHandler(
+        DesktopIntegration.channel,
+        (call) async => call.method == 'routingApplications'
+            ? [
+                {'name': 'Curl', 'process': '/usr/bin/curl'},
+              ]
+            : null,
+      );
+      addTearDown(
+        () => messenger.setMockMethodCallHandler(
+          DesktopIntegration.channel,
+          null,
+        ),
+      );
+      TunnelSettings? saved;
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: SingleChildScrollView(
+              child: PerAppRoutingEditor(
+                settings: const TunnelSettings(
+                  xrayTunEnabled: true,
+                  perAppMode: 'bypass',
+                  perAppProcesses: ['/usr/bin/curl'],
+                ),
+                windows: false,
+                linux: true,
+                onSave: (value) async => saved = value,
+              ),
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      const needed = 'Add at least one app, or set the mode to Off.';
+      await tester.tap(find.byTooltip('Remove Curl'));
+      await tester.pump();
+      expect(find.text(needed), findsOneWidget);
+      await tester.tap(find.text('Save changes'));
+      await tester.pumpAndSettle();
+      expect(find.text(needed), findsOneWidget);
+      expect(saved, isNull);
+      // Off needs no app, so the notice goes.
+      Future<void> chooseMode(String label) async {
+        await tester.tap(find.byKey(const Key('per-app-routing-mode')));
+        await tester.pumpAndSettle();
+        await tester.tap(find.text(label).last);
+        await tester.pumpAndSettle();
+      }
+
+      await chooseMode('Off');
+      expect(find.text(needed), findsNothing);
+      await chooseMode('Bypass selected');
+      // Unticked in the app list, and an empty list in the rules editor.
+      await tester.tap(find.text('Add apps'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Curl'));
+      await tester.pumpAndSettle();
+      expect(find.text(needed), findsNothing);
+      await tester.tap(find.text('Curl'));
+      await tester.pump();
+      expect(find.text(needed), findsOneWidget);
+      await _tapAll(tester, ['Edit executable rules', 'Update draft']);
+      expect(find.text(needed), findsOneWidget);
+      expect(saved, isNull);
+    },
+  );
+
+  testWidgets(
+    'Details of unidentified traffic says nothing of letter case or started programs',
+    (tester) async {
+      await tester.binding.setSurfaceSize(const Size(1000, 1400));
+      addTearDown(() => tester.binding.setSurfaceSize(null));
+      final messenger = tester.binding.defaultBinaryMessenger;
+      messenger.setMockMethodCallHandler(
+        DesktopIntegration.channel,
+        (call) async => call.method == 'routingApplications' ? [] : null,
+      );
+      addTearDown(
+        () => messenger.setMockMethodCallHandler(
+          DesktopIntegration.channel,
+          null,
+        ),
+      );
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: SingleChildScrollView(
+              child: PerAppRoutingEditor(
+                settings: const TunnelSettings(
+                  xrayTunEnabled: true,
+                  perAppMode: 'proxyOnly',
+                  perAppProcesses: ['-1', '/usr/bin/curl'],
+                ),
+                windows: false,
+                linux: true,
+                onSave: (_) async {},
+              ),
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      const caseText =
+          'Names and paths are case-sensitive. Select any helper executables '
+          'separately.';
+      const children = Key('per-app-include-children');
+      Future<void> details(String name) async {
+        await tester.tap(
+          find.descendant(
+            of: find.widgetWithText(ListTile, name),
+            matching: find.text('Details'),
+          ),
+        );
+        await tester.pumpAndSettle();
+      }
+
+      await details('Unidentified traffic');
+      expect(find.text(caseText), findsNothing);
+      expect(find.byKey(children), findsNothing);
+      await tester.tap(find.text('Done').last);
+      await tester.pumpAndSettle();
+      // A program's rule keeps both.
+      await details('curl');
+      expect(find.text(caseText), findsOneWidget);
+      expect(find.byKey(children), findsOneWidget);
+    },
+  );
+
+  testWidgets(
+    'Details follows the editor: a check that ends shows, and a save holds its switches',
+    (tester) async {
+      await tester.binding.setSurfaceSize(const Size(1000, 1400));
+      addTearDown(() => tester.binding.setSurfaceSize(null));
+      final messenger = tester.binding.defaultBinaryMessenger;
+      messenger.setMockMethodCallHandler(
+        DesktopIntegration.channel,
+        (call) async => call.method == 'routingApplications' ? [] : null,
+      );
+      addTearDown(
+        () => messenger.setMockMethodCallHandler(
+          DesktopIntegration.channel,
+          null,
+        ),
+      );
+      const python = '/opt/Python/3.12/bin/python';
+      const settings = TunnelSettings(
+        xrayTunEnabled: true,
+        perAppMode: 'bypass',
+        perAppProcesses: [python],
+      );
+      final checked = Completer<ProcessRuleChecks>();
+      final saving = Completer<void>();
+      final draft = PerAppRoutingDraft(settings);
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: SingleChildScrollView(
+              child: PerAppRoutingEditor(
+                settings: settings,
+                windows: false,
+                linux: true,
+                draft: draft,
+                checkRules: (rules, {apps = const []}) => checked.future,
+                onSave: (_) => saving.future,
+              ),
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Details'));
+      await tester.pumpAndSettle();
+      const follow = Key('per-app-follow-updates');
+      const children = Key('per-app-include-children');
+      expect(find.byKey(follow), findsNothing);
+      // The rule's check ends while Details is open.
+      checked.complete(
+        const ProcessRuleChecks({
+          python: ProcessRuleCheck(
+            python,
+            0,
+            [],
+            versions: [
+              ProcessRuleVersion(python, 0, own: true),
+              ProcessRuleVersion('/opt/Python/3.13/bin/python', 0),
+            ],
+            follows: true,
+          ),
+        }),
+      );
+      await tester.pumpAndSettle();
+      expect(find.byKey(follow), findsOneWidget);
+      // A save, such as the one a quit asks for, holds the switches until
+      // it ends.
+      final saved = draft.save!();
+      await tester.pump();
+      await tester.pump();
+      SwitchListTile tile(Key key) =>
+          tester.widget<SwitchListTile>(find.byKey(key));
+      TextButton done() =>
+          tester.widget<TextButton>(find.widgetWithText(TextButton, 'Done'));
+      expect(tile(children).onChanged, isNull);
+      expect(tile(follow).onChanged, isNull);
+      expect(done().onPressed, isNull);
+      saving.complete();
+      await tester.pumpAndSettle();
+      expect(await saved, isTrue);
+      expect(tile(children).onChanged, isNotNull);
+      expect(tile(follow).onChanged, isNotNull);
+      expect(done().onPressed, isNotNull);
+    },
+  );
+
+  testWidgets(
+    'apps added from a file or a connection while the list loads keep their names, once',
+    (tester) async {
+      await tester.binding.setSurfaceSize(const Size(1000, 1600));
+      addTearDown(() => tester.binding.setSurfaceSize(null));
+      final messenger = tester.binding.defaultBinaryMessenger;
+      final loading = Completer<List<Object?>>();
+      var hosted = <Object?>[
+        {'name': 'Browser', 'process': '/usr/bin/browser'},
+      ];
+      var loads = 0;
+      messenger.setMockMethodCallHandler(DesktopIntegration.channel, (
+        call,
+      ) async {
+        switch (call.method) {
+          // The page's first scan is slow; later ones, and the one a
+          // connection's program asks for, are not.
+          case 'routingApplications':
+            return loads++ == 0 ? loading.future : hosted;
+          case 'pickRoutingApplications':
+            return [
+              {'name': 'Example Editor', 'process': '/opt/editor/bin/editor'},
+            ];
+        }
+        return null;
+      });
+      addTearDown(
+        () => messenger.setMockMethodCallHandler(
+          DesktopIntegration.channel,
+          null,
+        ),
+      );
+      TunnelSettings? saved;
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: SingleChildScrollView(
+              child: PerAppRoutingEditor(
+                settings: const TunnelSettings(
+                  xrayTunEnabled: true,
+                  perAppMode: 'bypass',
+                  perAppProcesses: ['/usr/bin/curl'],
+                ),
+                windows: false,
+                linux: true,
+                readConnections: ({int epoch = 0, int after = 0}) async =>
+                    RecentConnections.fromMap({
+                      'epoch': 7,
+                      'seq': 1,
+                      'connections': [
+                        {
+                          'key': 1,
+                          'seq': 1,
+                          'time': DateTime(
+                            2026,
+                            11,
+                            30,
+                            12,
+                          ).millisecondsSinceEpoch,
+                          'network': 'tcp',
+                          'host': '192.0.2.10',
+                          'port': 443,
+                          'inbound': 'elarni-tun',
+                          'outbound': 'elarni-proxy',
+                          'kind': 'proxy',
+                          'rules': <String>[],
+                          'owner': 'found',
+                          'path': '/opt/tool/bin/tool',
+                        },
+                      ],
+                    }),
+                onSave: (value) async => saved = value,
+              ),
+            ),
+          ),
+        ),
+      );
+      await tester.pump();
+      // While the list loads: a file, then a connection's program.
+      await tester.tap(find.text('Add apps'));
+      await tester.pump();
+      await tester.tap(find.text('Choose app file'));
+      await tester.pump();
+      await tester.pump();
+      expect(find.text('Example Editor'), findsOneWidget);
+      await tester.tap(find.text('Done'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const Key('per-app-connections')));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const Key('per-app-add-connection-1')));
+      await tester.pumpAndSettle();
+      expect(find.text('tool added. Save changes to apply.'), findsOneWidget);
+      await tester.tap(find.text('Done'));
+      await tester.pumpAndSettle();
+      loading.complete(hosted);
+      await tester.pumpAndSettle();
+      expect(find.text('Example Editor'), findsOneWidget);
+      // Taken off the list, the connection's program stays in the app list.
+      await tester.tap(find.byTooltip('Remove tool'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Add apps'));
+      await tester.pumpAndSettle();
+      expect(find.text('Browser'), findsOneWidget);
+      expect(find.text('Example Editor'), findsOneWidget);
+      expect(find.text('tool'), findsOneWidget);
+      // The host lists both now: one row each, as the host names them.
+      hosted = [
+        {'name': 'Browser', 'process': '/usr/bin/browser'},
+        {'name': 'Editor', 'process': '/opt/editor/bin/editor'},
+        {'name': 'Tool', 'process': '/opt/tool/bin/tool'},
+      ];
+      await tester.tap(find.byTooltip('Refresh app list'));
+      await tester.pumpAndSettle();
+      expect(find.text('Editor'), findsOneWidget);
+      expect(find.text('Example Editor'), findsNothing);
+      expect(find.text('Tool'), findsOneWidget);
+      expect(find.text('tool'), findsNothing);
+      await tester.tap(find.text('Done'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Save changes'));
+      await tester.pumpAndSettle();
+      expect(saved!.perAppProcesses, [
+        '/usr/bin/curl',
+        '/opt/editor/bin/editor',
+      ]);
+    },
+  );
 
   test('a rule check carries the versions a rule takes', () {
     final checks = ProcessRuleChecks.fromMap({

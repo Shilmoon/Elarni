@@ -459,6 +459,7 @@
   },
   "perAppAndroidPackages": "Use Android package names such as com.example.app. Select the apps on this device.",
   "perAppInvalidProfile": "Use a supported mode and up to 256 names or paths, each at most 1024 bytes without control characters, with targets only for listed apps. An active mode needs at least one app.",
+  "perAppNeedsOneApp": "Add at least one app, or set the mode to Off.",
   "perAppTooManyRules": "This list has {count} names or paths; the limit is 256. Remove some to save.",
   "@perAppTooManyRules": {
     "placeholders": {

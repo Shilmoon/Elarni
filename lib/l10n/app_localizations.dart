@@ -1724,6 +1724,12 @@ abstract class AppLocalizations {
   /// **'Use a supported mode and up to 256 names or paths, each at most 1024 bytes without control characters, with targets only for listed apps. An active mode needs at least one app.'**
   String get perAppInvalidProfile;
 
+  /// No description provided for @perAppNeedsOneApp.
+  ///
+  /// In en, this message translates to:
+  /// **'Add at least one app, or set the mode to Off.'**
+  String get perAppNeedsOneApp;
+
   /// No description provided for @perAppTooManyRules.
   ///
   /// In en, this message translates to:

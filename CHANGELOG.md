@@ -69,6 +69,13 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
   tray or menu bar is stopped, and the update waits for Install or Restart. An import opened Home,
   and a quit or an update ended the app, and the edits were gone without a word. On Linux, closing
   the window after such a stopped Quit hides it to the tray again instead of quitting.
+- The desktop per-app editor keeps up while its lists change. It waits for an app list that
+  Windows is still reading instead of calling it unavailable, checks the rules again after a
+  check failed, keeps the names of apps added from a file or a connection when the app list
+  arrives, and an open Details shows a check that ends and holds its switches during a save. A
+  removed app no longer gets its old target back when it is added again, removing the last app
+  says at once that an active mode needs one, and Details of Unidentified traffic no longer shows
+  help meant for programs.
 - For contributors: the path-change burst tests of Hysteria, gRPC and TUIC
   (`TestBurstOfPathChangesRetiresOnceMore`) no longer fail on a runner whose timers run late.
   They sent ten signals over 90% of one check whatever the time taken, and a signal sent after

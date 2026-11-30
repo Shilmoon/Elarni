@@ -993,6 +993,10 @@ class AppLocalizationsEn extends AppLocalizations {
       'Use a supported mode and up to 256 names or paths, each at most 1024 bytes without control characters, with targets only for listed apps. An active mode needs at least one app.';
 
   @override
+  String get perAppNeedsOneApp =>
+      'Add at least one app, or set the mode to Off.';
+
+  @override
   String perAppTooManyRules(int count) {
     return 'This list has $count names or paths; the limit is 256. Remove some to save.';
   }
