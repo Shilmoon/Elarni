@@ -165,9 +165,9 @@ func checkProcessRules(rules []string) ProcessRuleCheckResponse {
 	return response
 }
 
-// localRule reports a rule's path that the check may look for on the disk (localRulePath). Tests
-// replace it.
-var localRule = localRulePath
+// localRule reports a rule's path that the check may look for on the disk, as routing does
+// (router.LocalRulePath). Tests replace it.
+var localRule = router.LocalRulePath
 
 // ruleVersions collects the paths a rule names on this computer, in the order they were found.
 type ruleVersions struct {
@@ -214,6 +214,12 @@ func (v *ruleVersions) told() []ProcessRuleVersion {
 }
 
 func processRuleWarnings(rule string) []ProcessRuleWarning {
+	return ruleWarnings(rule, true)
+}
+
+// ruleWarnings checks a rule; throughLinks tells a rule that routing also matches at the path its
+// links lead to, as it matches path rules (router.RuleLinkTarget).
+func ruleWarnings(rule string, throughLinks bool) []ProcessRuleWarning {
 	warn := func(code, suggestion string) []ProcessRuleWarning {
 		return []ProcessRuleWarning{{Code: code, Suggestion: suggestion}}
 	}
@@ -241,8 +247,9 @@ func processRuleWarnings(rule string) []ProcessRuleWarning {
 		if runtime.GOOS != "linux" || !strings.HasPrefix(image, "/") {
 			return nil
 		}
-		// The image is a file the app runs from; its suggestions stay AppImage rules.
-		warnings := processRuleWarnings(image)
+		// The image is a file the app runs from, which the process names by its own path, not
+		// through a link; its suggestions stay AppImage rules.
+		warnings := ruleWarnings(image, false)
 		for i := range warnings {
 			if warnings[i].Code == "script" {
 				return nil
@@ -315,12 +322,29 @@ func processRuleWarnings(rule string) []ProcessRuleWarning {
 		if real := realCase(path); real != "" && real != path {
 			return warn("case", real+suffix)
 		}
-		if info.Mode()&fs.ModeSymlink != 0 {
-			// The process is the link's target; macOS and Linux report that path.
-			if target, err := filepath.EvalSymlinks(path); err == nil {
-				return warn("symlink", target+suffix)
+	}
+	// A link, or on Windows a junction (Go reports it as irregular, as other reparse points that
+	// are no links). The system reports the process at the link's target.
+	if info.Mode()&(fs.ModeSymlink|fs.ModeIrregular) != 0 {
+		if _, err := os.Readlink(path); err == nil {
+			target, err := os.Stat(path)
+			switch {
+			case errors.Is(err, fs.ErrNotExist):
+				return warn("missing", "") // the link leads nowhere
+			case err != nil:
+				return nil // unreadable here
+			case throughLinks && router.RuleLinkTarget(path) != "":
+				// Routing matches the program there: the checks below are of what it leads to.
+				info = target
+			case windows:
+				// Routing does not follow it there: off this computer's local fixed drives.
+				return warn("symlink", "")
+			default:
+				if real, err := filepath.EvalSymlinks(path); err == nil {
+					return warn("symlink", real+suffix)
+				}
+				return nil
 			}
-			return nil
 		}
 	}
 	switch {
@@ -339,6 +363,8 @@ func processRuleWarnings(rule string) []ProcessRuleWarning {
 		}
 	case script(path):
 		return warn("script", "")
+	case commandShim(path):
+		return warn("launcher", "")
 	}
 	return nil
 }

@@ -42,6 +42,14 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
 
 ### Fixed
 
+- **Desktop: a per-app rule through a link matches the program.** Windows, macOS and Linux
+  report a program at the path its links lead to, so a rule through Scoop's `current` folder,
+  Homebrew's `/opt/homebrew/bin/node`, `/usr/bin/python3` on Linux or a Snap's `current`
+  matched nothing: in Bypass the app went through the VPN, in Only listed it went direct. Such a
+  rule now also matches where the link leads, and follows the link within 15 s when an update
+  points it elsewhere. The rule check counts those programs, says a link that leads nowhere is
+  not found, and marks a macOS command such as `/usr/bin/git`, which runs the tool inside Xcode,
+  as a launcher.
 - For contributors: the path-change burst tests of Hysteria, gRPC and TUIC
   (`TestBurstOfPathChangesRetiresOnceMore`) no longer fail on a runner whose timers run late.
   They sent ten signals over 90% of one check whatever the time taken, and a signal sent after

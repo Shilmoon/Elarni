@@ -322,6 +322,9 @@ type ProcessNameMatcher struct {
 	// (process_follow.go), and the app bundles they name, for an app macOS runs from elsewhere.
 	followers []*pathRule
 	bundles   []string
+	// Elarni: the path rules with the paths their links lead to, where the system reports the
+	// program (process_link.go).
+	links []*linkRule
 }
 
 // maxProcessAncestors bounds the walk from a program to the programs that started it.
@@ -342,6 +345,7 @@ func NewProcessNameMatcher(names []string) *ProcessNameMatcher {
 	absPaths := []string{}
 	var flatpakApps, appImages, services, ancestors, exactPaths, exactFolders, packages, bundles []string
 	var followers []*pathRule
+	var links []*linkRule
 	matchXraySelf := false
 	for _, name := range names {
 		if rule, ok := strings.CutPrefix(name, "children:"); ok {
@@ -380,7 +384,13 @@ func NewProcessNameMatcher(names []string) *ProcessNameMatcher {
 			}
 			name, exact = path, true
 		}
+		written := name
 		name := normalPath(name, runtime.GOOS)
+		if strings.Contains(name, "/") {
+			if link := newLinkRule(written, name, exact); link != nil {
+				links = append(links, link)
+			}
+		}
 		if exact && strings.Contains(name, "/") {
 			if strings.HasSuffix(name, "/") {
 				exactFolders = append(exactFolders, name)
@@ -435,6 +445,7 @@ func NewProcessNameMatcher(names []string) *ProcessNameMatcher {
 		Packages:      packages,
 		followers:     followers,
 		bundles:       bundles,
+		links:         links,
 	}
 }
 
@@ -763,6 +774,14 @@ func (m *ProcessNameMatcher) matchesSelf(pid int, name, absPath string) bool {
 				if run == bundle || strings.HasSuffix(bundle, "/") && strings.HasPrefix(run, bundle) {
 					return true
 				}
+			}
+		}
+	}
+	if len(m.links) > 0 && written != "" {
+		now := time.Now().UnixNano()
+		for _, rule := range m.links {
+			if rule.matches(absPath, written, now) {
+				return true
 			}
 		}
 	}

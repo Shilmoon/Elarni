@@ -30,7 +30,9 @@ This is routing, not a firewall or kill switch.
 | Android | package names; apps sharing a UID share a rule |
 
 A bare name matches in any folder, and a path ending in `/` matches everything
-below it.
+below it. A path through a link, such as Scoop's `current` folder or Homebrew's
+`/opt/homebrew/bin/node`, also matches the program the link leads to, and follows the link
+within 15 seconds when an update points it elsewhere.
 
 ## Rules and app updates
 
@@ -219,8 +221,12 @@ with the same matcher routing uses, and warns when it may match nothing:
   folders but one that routing does not follow by itself, such as a folder with another name:
   the rule is offered that path;
 - a folder rule lacks its trailing separator, or names a file;
-- the file is a script, a link or a launcher (`.lnk`, `.bat`, a Squirrel app's root
-  `.exe`), so another program makes the connections;
+- the file is a script or a launcher (`.lnk`, `.bat`, a Squirrel app's root `.exe`, or a macOS
+  command such as `/usr/bin/git`, which runs the tool of that name inside Xcode or the Command
+  Line Tools), so another program makes the connections. A rule through a link counts the
+  program the link leads to; a link that leads nowhere is not found, and one is reported where
+  routing does not follow it: an AppImage rule that names a link, or on Windows a link off the
+  local fixed drives;
 - the letter case differs from the disk (macOS and Linux compare it);
 - a bare `Example.app` on macOS, which names no program;
 - a Flatpak app or Windows service that is not installed, or an AppImage file that is gone.

@@ -4,20 +4,6 @@ package libXray
 
 import "golang.org/x/sys/windows"
 
-// localRulePath reports a path on a fixed drive. Others are not opened: a UNC path in an
-// imported profile would make Windows sign in to that server.
-func localRulePath(path string) bool {
-	if len(path) < 3 || path[1] != ':' || path[2] != '\\' && path[2] != '/' {
-		return false
-	}
-	letter := path[0] | 0x20
-	if letter < 'a' || letter > 'z' {
-		return false
-	}
-	root, err := windows.UTF16PtrFromString(path[:2] + `\`)
-	return err == nil && windows.GetDriveType(root) == windows.DRIVE_FIXED
-}
-
 // serviceInstalled reports a service by its name, or one this check may not look up.
 func serviceInstalled(name string) bool {
 	manager, err := windows.OpenSCManager(nil, nil, windows.SC_MANAGER_CONNECT)
@@ -36,3 +22,6 @@ func serviceInstalled(name string) bool {
 	windows.CloseServiceHandle(service)
 	return true
 }
+
+// Command shims are macOS's; Windows launchers are known by their names (windowsLauncher).
+func commandShim(string) bool { return false }
