@@ -6,6 +6,10 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
 
 ### Changed
 
+- A new page, [docs/OTHER_VPNS.md](docs/OTHER_VPNS.md), says what to expect when Elarni runs
+  beside Tailscale, WireGuard, OpenVPN or a company VPN on Windows and Linux: what works with a
+  split tunnel, the two cases that cannot work (the kill switch, two VPNs that take all traffic)
+  and the known delays.
 - Elarni has a website, <https://elarni.app>. The README links it, shows the desktop and Android
   apps in one screenshot, says in its first line what Elarni is, and names the platforms that have
   a published build.
