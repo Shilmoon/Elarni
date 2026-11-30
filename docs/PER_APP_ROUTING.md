@@ -206,6 +206,17 @@ builds the tunnel again a few seconds later, so the app takes its route at once.
 resets the tunnel's open connections, as reconnecting does. An app update keeps the
 app's user ID and changes nothing.
 
+## Second copies, shared user IDs and profiles on Android
+
+- A second copy of an app, made by the phone's app cloner (dual apps), and an app's SDK
+  sandbox follow the app's rule in every mode and target, and **Recent connections** names
+  them as the app.
+- Apps that share one user ID are one app to Android, so they share one rule: listing one
+  takes them all, and the target of the first one listed with a target of its own applies to
+  all of them. The row of such an app names the others.
+- Apps in a work profile or in Private Space are outside this VPN in every mode: Android gives
+  each profile its own VPN. Per-app routing cannot list or route them.
+
 ## Checking rules
 
 On desktop, each listed rule shows how many running programs it matches now, counted

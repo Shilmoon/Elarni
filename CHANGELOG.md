@@ -50,6 +50,13 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
   name or names Elarni itself, and says which line, instead of taking a list that saving then
   refused. Search ignores a trailing space, and when the installed apps cannot be read, the
   listed ones are no longer called unavailable.
+- **Android: A second copy of an app follows the app's per-app rule.** A copy made by the
+  phone's app cloner (dual apps) and an app's SDK sandbox entered the VPN with the app but
+  matched none of its rules: with the app blocked the copy was not, with the app on another
+  server the copy used the main one, and with Only listed apps it went direct. Recent
+  connections called it "UID 99910285". Both now take the app's rule and its name. A listed app
+  that shares its user ID, and so its rule, with other apps names them in its row, and the
+  editor says that apps in a work profile or Private Space are outside this VPN.
 - For contributors: the path-change burst tests of Hysteria, gRPC and TUIC
   (`TestBurstOfPathChangesRetiresOnceMore`) no longer fail on a runner whose timers run late.
   They sent ten signals over 90% of one check whatever the time taken, and a signal sent after

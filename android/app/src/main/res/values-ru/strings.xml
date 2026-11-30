@@ -472,12 +472,13 @@
     <string name="no_apps_match_your_search">Нет приложений по вашему запросу.</string>
     <string name="show_more">Показать ещё</string>
     <string name="installed_apps">Установленные приложения</string>
-    <string name="each_app_can_connect_directly_follow">Каждое приложение может подключаться напрямую, идти по вашим правилам маршрутизации, быть заблокированным, использовать сервер из любой подписки или локальный SOCKS5- или HTTP-прокси, например ByeByeDPI. Только трафик VPN; правила DNS и локального прокси не меняются.</string>
+    <string name="each_app_can_connect_directly_follow">Каждое приложение может подключаться напрямую, идти по вашим правилам маршрутизации, быть заблокированным, использовать сервер из любой подписки или локальный SOCKS5- или HTTP-прокси, например ByeByeDPI. Только трафик VPN; правила DNS и локального прокси не меняются. Приложения в рабочем профиле и личном пространстве не входят в этот VPN: Android даёт каждому профилю свой.</string>
     <string name="follow_routing_rules">По правилам маршрутизации</string>
     <string name="other_apps">Другие приложения</string>
     <string name="traffic">Трафик</string>
     <string name="local_proxy_2">Локальный прокси…</string>
     <string name="app_not_installed">Не установлено на этом устройстве, поэтому правило ни к чему не применяется.</string>
+    <string name="shares_one_rule_with">Общее правило с %1$s: Android запускает их как одно приложение.</string>
     <string name="selected_apps">Выбранные приложения · %1$s</string>
     <string name="loading_app_list">Загрузка списка приложений…</string>
     <string name="search_installed_apps">Поиск установленных приложений</string>
@@ -755,6 +756,12 @@
         <item quantity="few">Показано %1$d из %2$d приложений</item>
         <item quantity="many">Показано %1$d из %2$d приложений</item>
         <item quantity="other">Показано %1$d из %2$d приложений</item>
+    </plurals>
+    <plurals name="names_and_more">
+        <item quantity="one">%1$s и ещё %2$d</item>
+        <item quantity="few">%1$s и ещё %2$d</item>
+        <item quantity="many">%1$s и ещё %2$d</item>
+        <item quantity="other">%1$s и ещё %2$d</item>
     </plurals>
     <plurals name="expiring_subscriptions">
         <item quantity="one">%d подписка заканчивается в ближайшие три дня или уже закончилась.</item>

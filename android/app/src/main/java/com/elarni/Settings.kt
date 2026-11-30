@@ -65,6 +65,30 @@ object PerAppList {
     }
     /** Whether the app's [name] or [packageName] holds the search [query]; spaces around it do not count. */
     fun matches(name: String, packageName: String, query: String) = query.trim().let { name.contains(it, true) || packageName.contains(it, true) }
+    /**
+     * The UID the rules name for a connection's [owner], as the process finder gives it to the core. A rule holds the
+     * listed app's UID in Elarni's own user, the user of [self] (Process.myUid()): user × 100000 + app ID. A second copy
+     * of the app from an app cloner runs in another user (999) and the app's SDK sandbox as app ID + 10000 (20000-29999);
+     * both enter the tunnel with the app and take its UID, and so its rule and name. System app IDs (below 10000) keep
+     * their ID, and a negative owner, none found, stays as it is.
+     */
+    fun ruleUid(owner: Int, self: Int): Long {
+        if (owner < 0) return owner.toLong()
+        val appId = owner % 100_000
+        // Long: the last user's base plus an app ID would pass Int.MAX_VALUE.
+        return self.toLong() / 100_000 * 100_000 + (if (appId in 20_000..29_999) appId - 10_000 else appId)
+    }
+    /**
+     * For each of the installed [apps] ("package", "name" and "uid", as the editor reads them) whose UID other apps also
+     * have, those apps' names in the list's order, each name once. Android runs them as one app, so they share one rule.
+     */
+    fun sharingUid(apps: List<JSONObject>): Map<String, List<String>> {
+        val byUid = apps.groupBy { it.optInt("uid") }
+        return apps.mapNotNull { app ->
+            val others = byUid.getValue(app.optInt("uid")).filter { it.optString("package") != app.optString("package") }
+            if (others.isEmpty()) null else app.optString("package") to others.map { it.optString("name") }.distinct()
+        }.toMap()
+    }
 }
 
 object Settings {

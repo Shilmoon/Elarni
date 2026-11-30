@@ -940,6 +940,33 @@ class AndroidUIE2E {
         ui.waitUntil(10_000) { snapshot().settings.strings("perAppProcesses") == listOf(installed) }
     }
 
+    // Packages that share a UID share one rule, and the editor showed each as an app of its own.
+    @Test fun perAppNamesTheAppsThatShareAListedAppsRule() {
+        val apps = call("apps").objects("apps")
+        val self = ui.activity.packageName
+        fun listable(app: JSONObject) = PerAppList.problem(listOf(app.string("package")), self) == null
+        val byUid = apps.groupBy { it.getInt("uid") }
+        // The emulator's system apps share UIDs, such as the download and media providers.
+        val shared = apps.first { listable(it) && byUid.getValue(it.getInt("uid")).size > 1 }
+        val alone = apps.first { listable(it) && byUid.getValue(it.getInt("uid")).size == 1 }
+        val others = byUid.getValue(shared.getInt("uid")).filter { it.string("package") != shared.string("package") }.map { it.string("name") }.distinct()
+        val names = others.take(3).joinToString(", ").let { if (others.size > 3) "$it and ${others.size - 3} more" else it }
+        call("settings", obj("settings" to obj("perAppMode" to "bypass", "perAppProcesses" to JSONArray(listOf(shared.string("package"), alone.string("package"))), "xrayTunEnabled" to true)))
+        ui.onNode(hasText("Settings") and hasClickAction()).performClick()
+        click("Apps & routes")
+        click("Per-app routing")
+        val list = ui.onNodeWithTag("per-app-list")
+        ui.waitUntil(10_000) { ui.onAllNodesWithText("Selected apps · 2").fetchSemanticsNodes().isNotEmpty() }
+        val sharedRow = hasTestTag("per-app-${shared.string("package")}")
+        list.performScrollToNode(sharedRow)
+        ui.onNode(sharedRow and hasText("Shares one rule with $names: Android runs them as one app.")).assertIsDisplayed()
+        capture("per-app-shared-uid")
+        val aloneRow = hasTestTag("per-app-${alone.string("package")}")
+        list.performScrollToNode(aloneRow)
+        ui.onNode(aloneRow).assertIsDisplayed()
+        ui.onNode(aloneRow and hasText("Shares one rule with", substring = true)).assertDoesNotExist()
+    }
+
     // A package listed twice gave two rows one key, and the editor crashed the app each time it opened.
     @Test fun perAppListsARepeatedPackageOnceAndItsToolsKeepTheDraft() {
         val installed = call("apps").objects("apps").first().string("package")

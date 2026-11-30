@@ -511,6 +511,8 @@ private fun targetMap(value: JSONObject?) = value?.let { map -> map.keys().asSeq
     // Allowed in the system's settings meanwhile: the list is read again.
     LifecycleResumeEffect(Unit) { val hidden = activity.installedAppsHidden(); if (appsHidden && !hidden) reads++; appsHidden = hidden; onPauseOrDispose {} }
     val selectedApps = apps.filter { it.string("package") in packages }
+    // Rules name apps by UID: a listed app's row names the installed apps that take its rule with it.
+    val sharing = remember(apps) { PerAppList.sharingUid(apps) }
     // A listed package that is not installed matches nothing; it stays listed so it can be removed.
     // A set, so the rows' keys stay unique whatever the draft holds.
     val missingApps: Set<String> = if (loading || loadError != null) emptySet() else packages.filterTo(LinkedHashSet()) { name -> apps.none { it.string("package") == name } }
@@ -553,7 +555,7 @@ private fun targetMap(value: JSONObject?) = value?.let { map -> map.keys().asSeq
             items(selectedApps, key = { it.string("package") }) { app ->
                 val name = app.string("package")
                 Column {
-                    InstalledAppRow(app, true, !busy, activity) { select(name, it) }
+                    InstalledAppRow(app, true, !busy, activity, sharing[name].orEmpty()) { select(name, it) }
                     if (mode != "off") {
                         val current = targets[name] ?: modeTarget
                         // A deleted server stays shown until another target replaces it.
@@ -744,7 +746,8 @@ private fun targetMap(value: JSONObject?) = value?.let { map -> map.keys().asSeq
     }
 }
 
-@Composable private fun InstalledAppRow(app: JSONObject, selected: Boolean, enabled: Boolean, activity: MainActivity, change: (Boolean) -> Unit) {
+/** [shares] names the other installed apps with this app's UID, whose rule is this app's. */
+@Composable private fun InstalledAppRow(app: JSONObject, selected: Boolean, enabled: Boolean, activity: MainActivity, shares: List<String> = emptyList(), change: (Boolean) -> Unit) {
     val packageName = app.string("package")
     var icon by remember(packageName) { mutableStateOf<ImageBitmap?>(null) }
     LaunchedEffect(packageName) {
@@ -755,7 +758,14 @@ private fun targetMap(value: JSONObject?) = value?.let { map -> map.keys().asSeq
         val description = tr(R.string.app_icon, app.string("name"))
         if (icon != null) Image(icon!!, description, Modifier.size(40.dp))
         else Box(Modifier.size(40.dp).semantics { contentDescription = description }, contentAlignment = Alignment.Center) { RouteIcon("apps", color = MaterialTheme.colorScheme.onSurfaceVariant) }
-        Column(Modifier.weight(1f)) { Text(app.string("name"), style = MaterialTheme.typography.bodyLarge); Text(packageName, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant) }
+        Column(Modifier.weight(1f)) {
+            Text(app.string("name"), style = MaterialTheme.typography.bodyLarge)
+            Text(packageName, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            if (shares.isNotEmpty()) {
+                val names = shares.take(3).joinToString(", ").let { if (shares.size > 3) trPlural(R.plurals.names_and_more, shares.size - 3, it, shares.size - 3) else it }
+                Text(tr(R.string.shares_one_rule_with, names), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            }
+        }
         Checkbox(selected, null, enabled = enabled)
     }
 }

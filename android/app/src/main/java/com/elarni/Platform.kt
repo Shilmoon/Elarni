@@ -69,12 +69,14 @@ class ElarniApplication : Application() {
         notifications.createNotificationChannel(NotificationChannel(CONNECTION_CHANNEL, tr(R.string.vpn_connection), NotificationManager.IMPORTANCE_LOW))
         notifications.createNotificationChannel(NotificationChannel(REVIEW_CHANNEL, tr(R.string.subscription_updates), NotificationManager.IMPORTANCE_DEFAULT))
         NativeBindings.startCore { LibXray.setAndroidSocketController(socketController) }  // the first Go call
-        // A single callback delegates to the current owner. Shared-UID apps necessarily share a rule.
+        // A single callback delegates to the current owner. Shared-UID apps necessarily share a rule. The core gets the
+        // UID the rules name, so an app's second copy and its SDK sandbox follow the app's rule and carry its name.
         LibXray.registerProcessFinder(ProcessFinder { network, source, sourcePort, destination, destinationPort ->
             if (vpnOwner == null || sourcePort !in 1..65535 || destinationPort !in 1..65535) -1L else try {
                 val protocol = when (network) { "tcp" -> OsConstants.IPPROTO_TCP; "udp" -> OsConstants.IPPROTO_UDP; else -> -1 }
-                if (protocol == -1) -1L else getSystemService(ConnectivityManager::class.java).getConnectionOwnerUid(protocol,
-                    InetSocketAddress(Settings.numericAddress(source), sourcePort.toInt()), InetSocketAddress(Settings.numericAddress(destination), destinationPort.toInt())).toLong()
+                if (protocol == -1) -1L else PerAppList.ruleUid(getSystemService(ConnectivityManager::class.java).getConnectionOwnerUid(protocol,
+                    InetSocketAddress(Settings.numericAddress(source), sourcePort.toInt()), InetSocketAddress(Settings.numericAddress(destination), destinationPort.toInt())),
+                    android.os.Process.myUid())
             } catch (_: Exception) { -1L }
         }, Build.VERSION.SDK_INT.toLong())
         repository = Repository(this)

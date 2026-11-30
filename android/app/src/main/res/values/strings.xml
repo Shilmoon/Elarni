@@ -472,12 +472,13 @@
     <string name="no_apps_match_your_search">No apps match your search.</string>
     <string name="show_more">Show more</string>
     <string name="installed_apps">Installed apps</string>
-    <string name="each_app_can_connect_directly_follow">Each app can connect directly, follow your routing rules, be blocked, use a server from any subscription, or use a local SOCKS5 or HTTP proxy such as ByeByeDPI. VPN traffic only; DNS and local proxy rules are unchanged.</string>
+    <string name="each_app_can_connect_directly_follow">Each app can connect directly, follow your routing rules, be blocked, use a server from any subscription, or use a local SOCKS5 or HTTP proxy such as ByeByeDPI. VPN traffic only; DNS and local proxy rules are unchanged. Apps in a work profile or Private Space are outside this VPN: Android gives each profile its own.</string>
     <string name="follow_routing_rules">Follow routing rules</string>
     <string name="other_apps">Other apps</string>
     <string name="traffic">Traffic</string>
     <string name="local_proxy_2">Local proxy…</string>
     <string name="app_not_installed">Not installed on this device, so this rule matches nothing.</string>
+    <string name="shares_one_rule_with">Shares one rule with %1$s: Android runs them as one app.</string>
     <string name="selected_apps">Selected apps · %1$s</string>
     <string name="loading_app_list">Loading app list…</string>
     <string name="search_installed_apps">Search installed apps</string>
@@ -731,6 +732,10 @@
     <plurals name="showing_apps">
         <item quantity="one">Showing %1$d of %2$d apps</item>
         <item quantity="other">Showing %1$d of %2$d apps</item>
+    </plurals>
+    <plurals name="names_and_more">
+        <item quantity="one">%1$s and %2$d more</item>
+        <item quantity="other">%1$s and %2$d more</item>
     </plurals>
     <plurals name="expiring_subscriptions">
         <item quantity="one">%d subscription(s) expire within three days or have expired.</item>
