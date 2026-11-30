@@ -42,6 +42,11 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
 
 ### Fixed
 
+- Windows, Linux: Elarni says when another VPN cannot work beside it. With the kill switch on,
+  nothing gets through another VPN's adapter (Tailscale, WireGuard, OpenVPN, a company client),
+  and beside a second VPN that also takes all traffic, sites or that VPN's network stop opening;
+  both programs kept showing "connected". In VPN mode a notice now names the other VPN and what
+  to change, once while the cause lasts. A VPN that is started later is noticed within a minute.
 - Windows, Linux: in System proxy mode the names of another VPN's network open. Beside Tailscale
   or a company VPN, a name such as `git.corp.internal` got "503 Service Unavailable" in the
   browser: the request went to Elarni's server, which cannot look that name up. The names that

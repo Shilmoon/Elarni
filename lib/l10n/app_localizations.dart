@@ -2036,6 +2036,18 @@ abstract class AppLocalizations {
   /// **'The system proxy could not be set. Apps can still use the HTTP proxy at 127.0.0.1:{port}.'**
   String systemProxyNotSet(Object port);
 
+  /// No description provided for @otherVpnBlocked.
+  ///
+  /// In en, this message translates to:
+  /// **'The kill switch blocks {name}: nothing gets through it while Elarni is connected. To use both, turn the kill switch off.'**
+  String otherVpnBlocked(String name);
+
+  /// No description provided for @otherVpnFullTunnel.
+  ///
+  /// In en, this message translates to:
+  /// **'{name} takes all traffic, and so does Elarni. Two VPNs cannot both do that: sites or the network of {name} may stop opening. Set {name} to carry only its own network, or disconnect one of the two.'**
+  String otherVpnFullTunnel(String name);
+
   /// No description provided for @systemProxyChanged.
   ///
   /// In en, this message translates to:

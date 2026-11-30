@@ -40,6 +40,10 @@ void main() {
         'Another program changed the system proxy. Elarni set it again.',
     'system_proxy_taken':
         'Another program keeps changing the system proxy, so Elarni left it. Apps that follow the system proxy may not use the VPN. Use VPN mode, or stop the other program.',
+    'other_vpn_blocked:Tailscale':
+        'The kill switch blocks Tailscale: nothing gets through it while Elarni is connected. To use both, turn the kill switch off.',
+    'other_vpn_full_tunnel:office':
+        'office takes all traffic, and so does Elarni. Two VPNs cannot both do that: sites or the network of office may stop opening. Set office to carry only its own network, or disconnect one of the two.',
     'storage_unavailable':
         'Elarni could not read or save its data. Restart Elarni and check the free disk space.',
     'storage_busy':
@@ -71,6 +75,8 @@ void main() {
       'The VPN extension that is running (1.0) is not this app’s (1.1). Delete other copies of Elarni, then disconnect and connect again.',
       'system_proxy_not_set:',
       'system_proxy_not_set:port',
+      'other_vpn_blocked:',
+      'other_vpn_full_tunnel:',
       'login_registration_failed',
     ]) {
       appLocale = const Locale('ru');

@@ -173,6 +173,14 @@ String listenerNotice(String value) {
     final port = int.tryParse(value.substring(unsetProxy.length));
     return port == null ? value : l10n.systemProxyNotSet(port);
   }
+  // Another VPN on this machine, by the name the core read from the system.
+  for (final (prefix, text) in [
+    ('other_vpn_blocked:', l10n.otherVpnBlocked),
+    ('other_vpn_full_tunnel:', l10n.otherVpnFullTunnel),
+  ]) {
+    if (value.startsWith(prefix) && value.length > prefix.length)
+      return text(value.substring(prefix.length));
+  }
   return switch (value) {
     'links_failed' => l10n.clientLinksNotHandled,
     'link_failed' => l10n.clientLinkNotImported,

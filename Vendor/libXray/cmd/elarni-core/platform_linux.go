@@ -102,6 +102,8 @@ func platformRequest(method string, payload json.RawMessage) (any, error, bool) 
 		return data, err, true
 	case "otherVPNNames":
 		return map[string]any{"names": otherVPNNames()}, nil, true
+	case "otherVPNs":
+		return map[string]any{"vpns": otherVPNs()}, nil, true
 	case "staleVPNGuard":
 		return map[string]any{"stale": linuxGuardLeft()}, nil, true
 	case "clearVPNGuard":

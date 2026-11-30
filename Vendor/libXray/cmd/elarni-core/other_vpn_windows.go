@@ -3,6 +3,7 @@
 package main
 
 import (
+	"net/netip"
 	"time"
 
 	"github.com/xtls/xray-core/common/log"
@@ -25,9 +26,13 @@ func readNetworkAdapters() ([]networkAdapter, error) {
 		return nil, err
 	}
 	defaults, addressed := map[winipcfg.LUID]bool{}, map[winipcfg.LUID]bool{}
+	wide := map[winipcfg.LUID][]netip.Prefix{} // default routes and halves of one
 	for i := range routes {
 		if routes[i].DestinationPrefix.PrefixLength == 0 {
 			defaults[routes[i].InterfaceLUID] = true
+		}
+		if routes[i].DestinationPrefix.PrefixLength <= 1 {
+			wide[routes[i].InterfaceLUID] = append(wide[routes[i].InterfaceLUID], routes[i].DestinationPrefix.Prefix())
 		}
 	}
 	for i := range addresses {
@@ -41,6 +46,9 @@ func readNetworkAdapters() ([]networkAdapter, error) {
 		adapters = append(adapters, networkAdapter{
 			luid:         uint64(row.InterfaceLUID),
 			name:         row.Alias(),
+			description:  row.Description(),
+			kind:         uint32(row.Type),
+			full:         takesAllTraffic(wide[row.InterfaceLUID]),
 			up:           row.OperStatus == winipcfg.IfOperStatusUp,
 			loopback:     row.Type == winipcfg.IfTypeSoftwareLoopback,
 			hardware:     row.InterfaceAndOperStatusFlags&winipcfg.IAOSFHardwareInterface != 0,
@@ -69,4 +77,13 @@ func newOtherVPNWatch(tunnel uint64, apply func([]uint64) error) *otherVPNWatch 
 			log.Record(&log.GeneralMessage{Severity: severity, Content: line})
 		},
 	}
+}
+
+// otherVPNs are the other VPNs that are up on this PC.
+func otherVPNs() []otherVPN {
+	adapters, err := readNetworkAdapters()
+	if err != nil {
+		return []otherVPN{}
+	}
+	return vpnAdapters(adapters)
 }

@@ -12,6 +12,9 @@ import (
 type networkAdapter struct {
 	luid         uint64
 	name         string
+	description  string // of the device, as its driver names it
+	kind         uint32 // the interface type Windows gives it
+	full         bool   // its routes take all traffic: a default route or both halves of one
 	up           bool
 	loopback     bool
 	hardware     bool // a device on a bus: Ethernet, Wi-Fi, a modem, a virtual machine's network card

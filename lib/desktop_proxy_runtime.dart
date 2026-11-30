@@ -416,6 +416,7 @@ extension _ProxyRuntime on DesktopProxy {
           'setAsideCatalog',
           'staleVPNGuard',
           'otherVPNNames',
+          'otherVPNs',
         }.contains(method);
     final cancellable = !runtime && !session && !lease && !storage;
     // Each Windows core launch costs about 0.5 s, and a connect saves twice.

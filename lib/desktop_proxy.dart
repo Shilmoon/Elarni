@@ -16,6 +16,7 @@ import 'desktop_version.dart';
 import 'update_check.dart' show isHttpsURL;
 import 'connection_diagnostics.dart';
 import 'system_proxy.dart';
+import 'other_vpn.dart';
 import 'headless_transport.dart' show windowsPowerShell;
 
 part 'desktop_proxy_commands.dart';
@@ -391,6 +392,13 @@ final class DesktopProxy {
         .whereType<String>(),
   ];
 
+  // The core lists the other VPNs that are up; a launch of it a minute is
+  // little beside a connection, and a VPN started later is named within one.
+  late final _otherVPNs = OtherVPNWatch(
+    () async => otherVPNsFrom(await _storage('otherVPNs', {})),
+    every: 60,
+  );
+
   // On Windows the lease core answers storage requests, one at a time.
   Future<CatalogMap> _storage(String method, CatalogMap payload) {
     if (_catalogIO != null) return _catalogIO(method, payload);
@@ -516,6 +524,7 @@ final class DesktopProxy {
             unawaited(_livenessTick());
             unawaited(_transferTick());
             unawaited(_syncSystemProxy());
+            unawaited(_otherVPNTick());
           });
           _wifiTimer = Timer.periodic(
             _wifiInterval,
@@ -939,6 +948,32 @@ final class DesktopProxy {
       _proxyPort = wanted ? settings.httpPort : null,
     );
     if (code != null) _listener?.call(code);
+  }
+
+  // Another VPN that cannot work beside this connection is named to the user:
+  // any with the kill switch on, and one that also takes all traffic. Only
+  // VPN mode has an adapter and a block of its own to collide with.
+  Future<void> _otherVPNTick() async {
+    final settings = _catalog?.settings;
+    if (_disposed ||
+        settings == null ||
+        !(Platform.isWindows || Platform.isLinux))
+      return;
+    if (_state != 'connected' || !settings.xrayTunEnabled) {
+      // A connection that restarts by itself is still the same one to its
+      // user, so only one that ended is checked afresh.
+      if (_state == 'disconnected' ||
+          _state == 'prepared' ||
+          !settings.xrayTunEnabled)
+        _otherVPNs.rest();
+      return;
+    }
+    final code = await _otherVPNs.check(
+      _now,
+      killSwitch: settings.blockWithoutVPN,
+    );
+    if (code != null && !_disposed && _state == 'connected')
+      _listener?.call(code);
   }
 
   /// Ends the connection and the helpers. With the kill switch on, the
