@@ -5912,6 +5912,12 @@ abstract class AppLocalizations {
   /// **'Add to list'**
   String get perAppConnectionAdd;
 
+  /// No description provided for @perAppConnectionServiceHost.
+  ///
+  /// In en, this message translates to:
+  /// **'A shared Windows service host. Add the service itself from Add apps.'**
+  String get perAppConnectionServiceHost;
+
   /// No description provided for @perAppConnectionAdded.
   ///
   /// In en, this message translates to:

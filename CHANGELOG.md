@@ -69,6 +69,10 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
   now says that per-app routing works only in System-wide VPN mode (on macOS, with Xray TUN on);
   what you save there starts to apply when you switch to it, as after leaving it. Recent
   connections no longer ask to turn per-app routing on and save there, which would name no app.
+- On Windows, Recent connections in Per-app routing no longer offer "Add to list" for a shared
+  Windows service host (`svchost.exe`) whose service is not named. The rule it added was the
+  host's path, which took every Windows service; the row now says to add the service itself
+  from Add apps. A host named after its one service still adds that service.
 - For contributors: the path-change burst tests of Hysteria, gRPC and TUIC
   (`TestBurstOfPathChangesRetiresOnceMore`) no longer fail on a runner whose timers run late.
   They sent ten signals over 90% of one check whatever the time taken, and a signal sent after

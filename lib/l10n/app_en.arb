@@ -1905,6 +1905,7 @@
   "perAppConnectionListed": "Per-app rule",
   "perAppConnectionNotListed": "Not listed",
   "perAppConnectionAdd": "Add to list",
+  "perAppConnectionServiceHost": "A shared Windows service host. Add the service itself from Add apps.",
   "perAppConnectionAdded": "{name} added. Save changes to apply.",
   "@perAppConnectionAdded": {
     "placeholders": {

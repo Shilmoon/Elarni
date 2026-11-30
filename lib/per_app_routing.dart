@@ -1062,10 +1062,23 @@ class _PerAppRoutingEditorState extends State<PerAppRoutingEditor> {
         _ => l10n.perAppConnectionNoApp,
       };
 
+  // A shared Windows service host whose services the core did not name: the
+  // core names one only when the host runs just that one, and the host's
+  // program rule would take every Windows service.
+  bool _serviceHost(RecentConnection connection) {
+    if (!widget.windows || connection.app.isNotEmpty) return false;
+    final program = connection.path.isNotEmpty
+        ? connection.path
+        : connection.name;
+    final file = program.substring(program.lastIndexOf(RegExp(r'[\\/]')) + 1);
+    return file.toLowerCase() == 'svchost.exe';
+  }
+
   // The rule a connection's program gets: the app's rule when its path does
   // not name it, the host's update-proof rule, as for a picked app, else the
-  // program's bundle on macOS, else its path.
-  Future<String> _connectionRule(RecentConnection connection) async {
+  // program's bundle on macOS, else its path. A shared service host gets none.
+  Future<String?> _connectionRule(RecentConnection connection) async {
+    if (_serviceHost(connection)) return null;
     if (connection.app.isNotEmpty) return connection.app;
     final path = connection.path;
     final rule = widget.windows ? path.replaceAll('/', r'\') : path;
@@ -1092,7 +1105,7 @@ class _PerAppRoutingEditorState extends State<PerAppRoutingEditor> {
   Future<void> _addConnectionApp(RecentConnection connection) =>
       _operation(() async {
         final rule = await _connectionRule(connection);
-        if (!mounted) return;
+        if (rule == null || !mounted) return;
         setState(() {
           final listed = _rules([...selections, rule].join('\n'), targets);
           selections = listed.rules;
@@ -1169,11 +1182,16 @@ class _PerAppRoutingEditorState extends State<PerAppRoutingEditor> {
     );
     final time = connection.time;
     String two(int value) => value.toString().padLeft(2, '0');
-    final canAdd =
+    final outsideList =
         connection.owner == 'found' &&
-        (connection.path.isNotEmpty || connection.app.isNotEmpty) &&
         !connection.listed &&
         !selections.any((rule) => _covers(rule, connection));
+    // It says why it has no Add button.
+    final serviceHost = outsideList && _serviceHost(connection);
+    final canAdd =
+        outsideList &&
+        !serviceHost &&
+        (connection.path.isNotEmpty || connection.app.isNotEmpty);
     final address = connection.host.contains(':')
         ? '[${connection.host}]:${connection.port}'
         : '${connection.host}:${connection.port}';
@@ -1204,6 +1222,8 @@ class _PerAppRoutingEditorState extends State<PerAppRoutingEditor> {
                   if (connection.unlisted) l10n.perAppConnectionNotListed,
                 ].join(' · '),
               }, style: subtle),
+              if (serviceHost)
+                Text(l10n.perAppConnectionServiceHost, style: subtle),
               if (connection.via.isNotEmpty)
                 Text(
                   l10n.perAppConnectionStartedBy(_startedBy(connection.via)),

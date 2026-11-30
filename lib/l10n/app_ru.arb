@@ -969,6 +969,7 @@
   "perAppConnectionListed": "Правило приложения",
   "perAppConnectionNotListed": "Не в списке",
   "perAppConnectionAdd": "Добавить в список",
+  "perAppConnectionServiceHost": "Общий хост служб Windows. Добавьте саму службу через «Добавить приложения».",
   "perAppConnectionAdded": "{name} добавлено. Сохраните изменения, чтобы применить.",
   "perAppConnectionOpenedReset": "Открыто до подключения Elarni · Закрыто, приложение переподключится по правилам приложений",
   "perAppConnectionOpenedKept": "Открыто до подключения Elarni · Идёт мимо правил приложений, пока приложение не переподключится",

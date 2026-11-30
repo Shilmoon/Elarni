@@ -3494,6 +3494,10 @@ class AppLocalizationsEn extends AppLocalizations {
   String get perAppConnectionAdd => 'Add to list';
 
   @override
+  String get perAppConnectionServiceHost =>
+      'A shared Windows service host. Add the service itself from Add apps.';
+
+  @override
   String perAppConnectionAdded(String name) {
     return '$name added. Save changes to apply.';
   }

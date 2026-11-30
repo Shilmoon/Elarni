@@ -1630,6 +1630,145 @@ void main() {
     expect(find.text('Windows service'), findsNWidgets(2));
   });
 
+  // A shared service host runs many services and is named after one only when
+  // it runs just that one; its program's rule would take every service.
+  const serviceHostText =
+      'A shared Windows service host. Add the service itself from Add apps.';
+  Future<void> showConnections(
+    WidgetTester tester, {
+    required bool windows,
+    required List<String> listed,
+    required List<Map<String, Object?>> connections,
+    required void Function(TunnelSettings) onSave,
+  }) async {
+    await tester.binding.setSurfaceSize(const Size(1000, 1600));
+    addTearDown(() => tester.binding.setSurfaceSize(null));
+    final messenger = tester.binding.defaultBinaryMessenger;
+    messenger.setMockMethodCallHandler(
+      DesktopIntegration.channel,
+      (call) async => call.method == 'routingApplications' ? [] : null,
+    );
+    addTearDown(
+      () =>
+          messenger.setMockMethodCallHandler(DesktopIntegration.channel, null),
+    );
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(
+          body: SingleChildScrollView(
+            child: PerAppRoutingEditor(
+              settings: TunnelSettings(
+                xrayTunEnabled: true,
+                perAppMode: 'bypass',
+                perAppProcesses: listed,
+              ),
+              windows: windows,
+              linux: !windows,
+              readConnections: ({int epoch = 0, int after = 0}) async =>
+                  RecentConnections.fromMap({
+                    'epoch': 1,
+                    'seq': connections.length,
+                    'connections': connections,
+                  }),
+              onSave: (value) async => onSave(value),
+            ),
+          ),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const Key('per-app-connections')));
+    await tester.pumpAndSettle();
+  }
+
+  Map<String, Object?> hostEntry(
+    int key, {
+    String path = '',
+    String name = '',
+    String app = '',
+  }) => {
+    'key': key,
+    'seq': key,
+    'time': DateTime(2026, 11, 30, 12, 0, key).millisecondsSinceEpoch,
+    'network': 'tcp',
+    'host': '192.0.2.10',
+    'port': 443,
+    'inbound': 'elarni-tun',
+    'outbound': 'elarni-proxy',
+    'kind': 'proxy',
+    'rules': ['elarni-per-app-other'],
+    'owner': 'found',
+    'pid': 900 + key,
+    'name': name,
+    'path': path,
+    'app': app,
+  };
+
+  testWidgets('a shared Windows service host is never added by its path', (
+    tester,
+  ) async {
+    TunnelSettings? saved;
+    await showConnections(
+      tester,
+      windows: true,
+      listed: ['service:DoSvc'],
+      connections: [
+        hostEntry(1, path: r'C:/Windows/System32/svchost.exe'),
+        hostEntry(2, path: r'C:\WINDOWS\system32\SVCHOST.EXE'),
+        hostEntry(3, name: 'svchost.exe'),
+        hostEntry(
+          4,
+          path: r'C:/Windows/System32/svchost.exe',
+          name: 'svchost.exe',
+          app: 'service:Dnscache',
+        ),
+      ],
+      onSave: (value) => saved = value,
+    );
+    for (final key in [1, 2, 3]) {
+      expect(
+        find.byKey(Key('per-app-add-connection-$key')),
+        findsNothing,
+        reason: 'row $key',
+      );
+    }
+    expect(find.text(serviceHostText), findsNWidgets(3));
+    // A host that runs one service is named after it, and adds it.
+    await tester.tap(find.byKey(const Key('per-app-add-connection-4')));
+    await tester.pumpAndSettle();
+    expect(find.byKey(const Key('per-app-add-connection-4')), findsNothing);
+    expect(find.text(serviceHostText), findsNWidgets(3));
+    await tester.tap(find.text('Done'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Save changes'));
+    await tester.pumpAndSettle();
+    expect(saved!.perAppProcesses, ['service:DoSvc', 'service:Dnscache']);
+  });
+
+  testWidgets('a program named svchost.exe on Linux is added as any other', (
+    tester,
+  ) async {
+    TunnelSettings? saved;
+    await showConnections(
+      tester,
+      windows: false,
+      listed: ['/usr/bin/curl'],
+      connections: [hostEntry(1, path: '/home/u/bin/svchost.exe')],
+      onSave: (value) => saved = value,
+    );
+    expect(find.text(serviceHostText), findsNothing);
+    await tester.tap(find.byKey(const Key('per-app-add-connection-1')));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Done'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Save changes'));
+    await tester.pumpAndSettle();
+    expect(saved!.perAppProcesses, [
+      '/usr/bin/curl',
+      '/home/u/bin/svchost.exe',
+    ]);
+  });
+
   // A listed app that was running before the tunnel keeps connections that
   // skip per-app routing; the core closes them where the system lets it.
   testWidgets('connections opened before connecting ask for a restart', (

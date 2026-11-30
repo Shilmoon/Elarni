@@ -3556,6 +3556,10 @@ class AppLocalizationsRu extends AppLocalizations {
   String get perAppConnectionAdd => 'Добавить в список';
 
   @override
+  String get perAppConnectionServiceHost =>
+      'Общий хост служб Windows. Добавьте саму службу через «Добавить приложения».';
+
+  @override
   String perAppConnectionAdded(String name) {
     return '$name добавлено. Сохраните изменения, чтобы применить.';
   }
