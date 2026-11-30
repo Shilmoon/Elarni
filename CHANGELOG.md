@@ -67,6 +67,27 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
   proxy's port restarted the tunnel and cut every app's connections (9.7 s on Ubuntu), because
   the servers and proxies the apps use were numbered in the list's order. They are now named
   after their settings, so these changes go to the running tunnel like other per-app changes.
+- **Desktop: a per-app rule through a link matches the program.** Windows, macOS and Linux
+  report a program at the path its links lead to, so a rule through Scoop's `current` folder,
+  Homebrew's `/opt/homebrew/bin/node`, `/usr/bin/python3` on Linux or a Snap's `current`
+  matched nothing: in Bypass the app went through the VPN, in Only listed it went direct. Such a
+  rule now also matches where the link leads, and follows the link within 15 s when an update
+  points it elsewhere. The rule check counts those programs, says a link that leads nowhere is
+  not found, and marks a macOS command such as `/usr/bin/git`, which runs the tool inside Xcode,
+  as a launcher.
+- **Desktop: a per-app rule no longer takes another year's folder.** A year that ends a folder's
+  name was read as a build number, so a rule for `C:\Users\student-2024\tools\app.exe` also took
+  the same program of the user `student-2025`. A year from 1900 to 2099 is now part of the name:
+  the rule follows the next year's folder only once its own is gone.
+- **Linux: an AppImage rule keeps matching after the app updates itself.** An update renames the
+  image, `App-1.2.0.AppImage` to `App-1.3.0.AppImage`, and the rule the app list saved matched
+  nothing: in Bypass the app went through the VPN, in Only listed it went direct. The rule now
+  follows a new version number at once, and another renamed image (`App-5` to `App-6`) once its
+  own file is gone, as a path rule does.
+- **Windows: a per-app rule for WSL says that it catches none of WSL's traffic.** Linux programs
+  in WSL send their traffic as no Windows program, so a rule for `wsl.exe`, `wslhost.exe` or
+  `wslrelay.exe` matched nothing, without a word. The editor now says so on such a rule and points
+  to the Unidentified traffic row, which routes that traffic.
 - For contributors: the path-change burst tests of Hysteria, gRPC and TUIC
   (`TestBurstOfPathChangesRetiresOnceMore`) no longer fail on a runner whose timers run late.
   They sent ten signals over 90% of one check whatever the time taken, and a signal sent after

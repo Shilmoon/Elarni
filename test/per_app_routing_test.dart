@@ -1353,6 +1353,59 @@ void main() {
     expect(find.text('Windows service'), findsNWidgets(2));
   });
 
+  // Linux programs in WSL send their traffic as no Windows program: a rule for
+  // wsl.exe matched none of it, without a word.
+  testWidgets(
+    'a rule for a program that runs WSL leads to unidentified traffic',
+    (tester) async {
+      await tester.binding.setSurfaceSize(const Size(1000, 1400));
+      addTearDown(() => tester.binding.setSurfaceSize(null));
+      final messenger = tester.binding.defaultBinaryMessenger;
+      messenger.setMockMethodCallHandler(
+        DesktopIntegration.channel,
+        (call) async => call.method == 'routingApplications' ? [] : null,
+      );
+      addTearDown(
+        () => messenger.setMockMethodCallHandler(
+          DesktopIntegration.channel,
+          null,
+        ),
+      );
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: SingleChildScrollView(
+              child: PerAppRoutingEditor(
+                settings: const TunnelSettings(
+                  xrayTunEnabled: true,
+                  perAppMode: 'bypass',
+                  perAppProcesses: ['wsl.exe'],
+                ),
+                windows: true,
+                linux: false,
+                checkRules: (rules, {apps = const []}) async =>
+                    const ProcessRuleChecks({
+                      'wsl.exe': ProcessRuleCheck('wsl.exe', 1, [
+                        ('wsl', null),
+                      ]),
+                    }),
+                onSave: (_) async {},
+              ),
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(
+        tester
+            .widget<Text>(find.byKey(const Key('per-app-warning:wsl.exe:wsl')))
+            .data,
+        'Linux programs in WSL do not send their traffic as this program, so '
+        'this rule does not catch them. The Unidentified traffic row does.',
+      );
+    },
+  );
+
   // A listed app that was running before the tunnel keeps connections that
   // skip per-app routing; the core closes them where the system lets it.
   testWidgets('connections opened before connecting ask for a restart', (

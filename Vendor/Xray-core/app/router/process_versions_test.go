@@ -61,6 +61,20 @@ func TestPathsCompareWithoutVersionNumbers(t *testing.T) {
 		{"windows", "c:/tools/x264/x264.exe", "c:/tools/x264/x264.exe"},
 		{"windows", "c:/python312/python.exe", "c:/python312/python.exe"},
 		{"windows", "c:/users/user1990/app/app.exe", "c:/users/user1990/app/app.exe"},
+		// A year that ends a folder's name is part of it: two users, two products. Other numbers
+		// of three or more digits there still name a build.
+		{"windows", `C:\Users\student-2024\tools\app.exe`, "c:/users/student-2024/tools/app.exe"},
+		{"windows", "c:/tools/app_1900/app.exe", "c:/tools/app_1900/app.exe"},
+		{"windows", "c:/tools/app.2099/app.exe", "c:/tools/app.2099/app.exe"},
+		{"windows", "c:/tools/app-2100/app.exe", "c:/tools/app-*/app.exe"},
+		{"linux", "/home/student-2024/tools/app", "/home/student-2024/tools/app"},
+		{"linux", "/opt/Example/app-1900/example", "/opt/Example/app-1900/example"},
+		{"linux", "/opt/Example/app-2099/example", "/opt/Example/app-2099/example"},
+		{"linux", "/opt/Example/app-1899/example", "/opt/Example/app-*/example"},
+		{"linux", "/opt/Example/app-2100/example", "/opt/Example/app-*/example"},
+		{"linux", "/opt/Example/app-123/example", "/opt/Example/app-*/example"},
+		{"linux", "/opt/Example/build-20240115/example", "/opt/Example/build-*/example"},
+		{"linux", "/opt/Example/Example.15173/example", "/opt/Example/Example.*/example"},
 		{"linux", "/snap/firefox/5187/usr/lib/firefox/firefox", "/snap/firefox/*/usr/lib/firefox/firefox"},
 		{"linux", "/snap/hello/42/bin/hello", "/snap/hello/*/bin/hello"},
 		{"linux", "/snap/hello/x1/bin/hello", "/snap/hello/*/bin/hello"},
@@ -188,6 +202,88 @@ func TestRulesFollowAReplacedFolder(t *testing.T) {
 	}
 	if asked != 1 {
 		t.Fatalf("the disk was asked %d times for 100 lookups, want 1", asked)
+	}
+}
+
+// A year that ends a folder's name names no build: a rule for student-2024's program took
+// student-2025's, another user's. Such a folder is followed only once the rule's own is gone, as
+// "Photoshop 2025" is. Other numbers of three or more digits there still name a build.
+func TestAYearThatEndsAFolderNameIsPartOfIt(t *testing.T) {
+	gone := false
+	previousGone, previousReal := rulePathGone, ruleRealPath
+	rulePathGone = func(string, bool) bool { return gone }
+	// No link on the way: these paths are not on this computer.
+	ruleRealPath = func(string) (string, bool) { return "", false }
+	t.Cleanup(func() { rulePathGone, ruleRealPath = previousGone, previousReal })
+	for _, tc := range []struct {
+		name, rule, path string
+		gone, want       bool
+	}{
+		{"the rule's own path", "/home/student-2024/tools/app", "/home/student-2024/tools/app", false, true},
+		{"another user's", "/home/student-2024/tools/app", "/home/student-2025/tools/app", false, false},
+		{"another user's, on Windows", "c:/users/student-2024/tools/app.exe", "c:/users/student-2025/tools/app.exe", false, false},
+		{"the folder that replaced its own", "/home/student-2024/tools/app", "/home/student-2025/tools/app", true, true},
+		{"the folder that replaced its own, on Windows", "c:/users/student-2024/tools/app.exe", "c:/users/student-2025/tools/app.exe", true, true},
+		{"the first year", "/opt/Example/app-1900/example", "/opt/Example/app-1901/example", false, false},
+		{"the last year", "/opt/Example/app-2099/example", "/opt/Example/app-2098/example", false, false},
+		{"before the first year", "/opt/Example/app-1899/example", "/opt/Example/app-1898/example", false, true},
+		{"after the last year", "/opt/Example/app-2100/example", "/opt/Example/app-2101/example", false, true},
+		{"three digits", "/opt/Example/app-123/example", "/opt/Example/app-124/example", false, true},
+		{"a date", "/opt/Example/build-20240115/example", "/opt/Example/build-20240220/example", false, true},
+		{"a build number", "/opt/Example/Example.15173/example", "/opt/Example/Example.15200/example", false, true},
+	} {
+		gone = tc.gone
+		if got := NewProcessNameMatcher([]string{tc.rule}).MatchesProcess(77, path.Base(tc.path), tc.path); got != tc.want {
+			t.Errorf("%s: rule %q (own path gone: %v) matched %q: %v, want %v", tc.name, tc.rule, tc.gone, tc.path, got, tc.want)
+		}
+	}
+}
+
+// An AppImage's update renames its file: App-1.2.0.AppImage becomes App-1.3.0.AppImage, and the
+// rule the app list saved for the image matched nothing. An image rule follows an update as a
+// path rule does: by its key, and through a renamed file once its own is gone.
+func TestAppImageRulesFollowARenamedImage(t *testing.T) {
+	const mount = "/tmp/.mount_AppAb12/usr/bin/app"
+	image, gone := "", false
+	var asked []string
+	previousImage, previousGone := processAppImage, rulePathGone
+	processAppImage = func(int, string) string { return image }
+	rulePathGone = func(path string, folder bool) bool {
+		if folder {
+			path += "/"
+		}
+		asked = append(asked, path)
+		return gone
+	}
+	t.Cleanup(func() { processAppImage, rulePathGone = previousImage, previousGone })
+	for _, tc := range []struct {
+		name, rule, image string
+		gone, want        bool
+	}{
+		{"the same file", "appimage:/home/u/Apps/App-1.2.0.AppImage", "/home/u/Apps/App-1.2.0.AppImage", false, true},
+		{"the next version", "appimage:/home/u/Apps/App-1.2.0.AppImage", "/home/u/Apps/App-1.3.0.AppImage", false, true},
+		{"with its architecture", "appimage:/home/u/Apps/App-1.2.0-x86_64.AppImage", "/home/u/Apps/App-1.3.0-x86_64.AppImage", false, true},
+		{"another app's image", "appimage:/home/u/Apps/App-1.2.0.AppImage", "/home/u/Apps/Other-1.2.0.AppImage", false, false},
+		{"another app's image, the rule's gone", "appimage:/home/u/Apps/App-1.2.0.AppImage", "/home/u/Apps/Other-1.2.0.AppImage", true, false},
+		{"another folder, the rule's gone", "appimage:/home/u/Apps/App-1.2.0.AppImage", "/home/u/Downloads/App-1.3.0.AppImage", true, false},
+		{"a renamed file, the rule's gone", "appimage:/home/u/Apps/App-5.AppImage", "/home/u/Apps/App-6.AppImage", true, true},
+		{"a renamed file beside the rule's", "appimage:/home/u/Apps/App-5.AppImage", "/home/u/Apps/App-6.AppImage", false, false},
+		{"a folder, an image inside", "appimage:/home/u/Apps/", "/home/u/Apps/App-1.3.0.AppImage", false, true},
+		{"a folder, an image outside", "appimage:/home/u/Apps/", "/home/u/Downloads/App-1.3.0.AppImage", false, false},
+		{"a folder, the rule's gone", "appimage:/home/u/Apps/", "/home/u/Apps-2/App-1.3.0.AppImage", true, false},
+		{"no image", "appimage:/home/u/Apps/App-1.2.0.AppImage", "", true, false},
+		{"no image, a folder", "appimage:/home/u/Apps/", "", true, false},
+	} {
+		image, gone, asked = tc.image, tc.gone, nil
+		if got := NewProcessNameMatcher([]string{tc.rule}).MatchesProcess(77, path.Base(mount), mount); got != tc.want {
+			t.Errorf("%s: rule %q (own file gone: %v) matched the image %q: %v, want %v", tc.name, tc.rule, tc.gone, tc.image, got, tc.want)
+		}
+		// The disk is asked about the image the rule names, never about the rule's text.
+		for _, named := range asked {
+			if rule := normalPath(tc.rule[len("appimage:"):], runtime.GOOS); named != rule {
+				t.Errorf("%s: the disk was asked about %q, want %q", tc.name, named, rule)
+			}
+		}
 	}
 }
 

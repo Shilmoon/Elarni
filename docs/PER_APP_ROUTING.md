@@ -30,7 +30,9 @@ This is routing, not a firewall or kill switch.
 | Android | package names; apps sharing a UID share a rule |
 
 A bare name matches in any folder, and a path ending in `/` matches everything
-below it.
+below it. A path through a link, such as Scoop's `current` folder or Homebrew's
+`/opt/homebrew/bin/node`, also matches the program the link leads to, and follows the link
+within 15 seconds when an update points it elsewhere.
 
 ## Rules and app updates
 
@@ -41,7 +43,8 @@ build, in rules and in running programs alike:
 - numbers joined by dots, anywhere in the path: `app-1.0.9265` (Discord and other Squirrel
   apps), `Application\131.0.2903.86` (Edge WebView2), `jdk-21.0.2`, `rufus-4.6.exe`;
 - a number of three or more digits that ends a folder's name after a dot, dash or underscore:
-  `Battle.net.15173`;
+  `Battle.net.15173`, but not a year from 1900 to 2099, which is part of the name
+  (`student-2024`);
 - a build's hash that ends a folder's name or is the whole name, eight or more hexadecimal
   characters: Roblox's `version-<hash>`, Visual Studio Code's `<commit>` folder;
 - a Microsoft Store app's package folder, compared as its package family (Windows), a Snap's
@@ -125,8 +128,10 @@ and the app list gives them these rules:
   program in that app's sandbox, found as the desktop portal finds it.
 - `appimage:<file>` (Linux): an AppImage mounts itself at a new `/tmp/.mount_...` folder each
   time it starts. The rule names the image file and matches the programs in its mount,
-  not programs it starts from elsewhere, such as a browser it opens. `appimage:<folder>/`
-  matches every AppImage in that folder.
+  not programs it starts from elsewhere, such as a browser it opens. An update that renames
+  the image is followed as for a path rule: `App-1.2.0.AppImage` to `App-1.3.0.AppImage` at
+  once, `App-5.AppImage` to `App-6.AppImage` once the rule's own file is gone.
+  `appimage:<folder>/` matches every AppImage in that folder.
 - `service:<name>` (Windows), such as `service:DoSvc` for Delivery Optimization: svchost runs
   most Windows services, so a rule for `svchost.exe` would take all of them. The rule matches
   the process that runs the service. Most PCs run each service in its own process; where
@@ -237,8 +242,12 @@ with the same matcher routing uses, and warns when it may match nothing:
   folders but one that routing does not follow by itself, such as a folder with another name:
   the rule is offered that path;
 - a folder rule lacks its trailing separator, or names a file;
-- the file is a script, a link or a launcher (`.lnk`, `.bat`, a Squirrel app's root
-  `.exe`), so another program makes the connections;
+- the file is a script or a launcher (`.lnk`, `.bat`, a Squirrel app's root `.exe`, or a macOS
+  command such as `/usr/bin/git`, which runs the tool of that name inside Xcode or the Command
+  Line Tools), so another program makes the connections. A rule through a link counts the
+  program the link leads to; a link that leads nowhere is not found, and one is reported where
+  routing does not follow it: an AppImage rule that names a link, or on Windows a link off the
+  local fixed drives;
 - the letter case differs from the disk (macOS and Linux compare it);
 - a bare `Example.app` on macOS, which names no program;
 - a Flatpak app or Windows service that is not installed, or an AppImage file that is gone.
@@ -279,6 +288,9 @@ machines or containers under its own address. Such traffic may come from a liste
 routing; in **Bypass** it does too. To send it elsewhere, add **Unidentified traffic**
 from the app list (rule `-1`) and give it a target, such as Direct. Traffic from other
 devices on the network is not an app on this computer and is not affected.
+On Windows, traffic of Linux programs in WSL has no Windows program behind it (measured with WSL
+in NAT mode). Rules for `wsl.exe`, `wslhost.exe` or `wslrelay.exe` do not catch it, the editor
+says so on such a rule, and **Unidentified traffic** is the way to route it.
 On Android only listed apps enter the VPN in **Only listed**, so there is nothing to choose.
 
 ## Sharing

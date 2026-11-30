@@ -780,6 +780,7 @@ class _PerAppRoutingEditorState extends State<PerAppRoutingEditor> {
     'symlink' => l10n.perAppWarningSymlink,
     'case' => l10n.perAppWarningCase,
     'launcher' => l10n.perAppWarningLauncher,
+    'wsl' => l10n.perAppWarningWsl,
     'bundleName' => l10n.perAppWarningBundleName,
     'moved' => l10n.perAppWarningMoved,
     _ => l10n.perAppWarningUnknown,

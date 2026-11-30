@@ -1,10 +1,12 @@
 package libXray
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"maps"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"slices"
@@ -24,7 +26,7 @@ func warningCodes(check ProcessRuleCheck) []string {
 
 // A rule that names no program the core will see matches nothing, silently. The editor
 // shows why: the path is gone, names a folder without the trailing separator, a script
-// (the interpreter runs), a symlink (the target runs) or the wrong letter case.
+// (the interpreter runs) or the wrong letter case. A link names the program it leads to.
 func TestProcessRuleChecksExplainRulesThatMatchNothing(t *testing.T) {
 	root := t.TempDir()
 	if resolved, err := filepath.EvalSymlinks(root); err == nil {
@@ -62,7 +64,8 @@ func TestProcessRuleChecksExplainRulesThatMatchNothing(t *testing.T) {
 		if err := os.Symlink(program, link); err != nil {
 			t.Fatal(err)
 		}
-		want[link] = []string{"symlink=" + program}
+		// Routing matches the program the link leads to.
+		want[link] = nil
 		// Rules compare case-sensitively here, also on macOS's case-insensitive disks.
 		want[filepath.Join(root, "tools", "app")] = []string{"case=" + program}
 	}
@@ -649,6 +652,182 @@ func TestProcessRuleChecksGiveNoWarningForASearchThatDidNotFinish(t *testing.T) 
 	want := map[string][]string{
 		filepath.Join(root, "Few", "app-1.0.0", "bin", "tool"):  {"missing="},
 		filepath.Join(root, "Many", "app-1.0.0", "bin", "tool"): nil,
+	}
+	var rules []string
+	for rule := range want {
+		rules = append(rules, rule)
+	}
+	slices.Sort(rules)
+	for _, check := range checkProcessRules(rules).Rules {
+		if got := warningCodes(check); !slices.Equal(got, want[check.Rule]) {
+			t.Errorf("%q: warnings %v, want %v", check.Rule, got, want[check.Rule])
+		}
+	}
+}
+
+// linkFolder links a folder to another: with a junction on Windows, which needs no privilege.
+func linkFolder(t *testing.T, target, link string) {
+	t.Helper()
+	if runtime.GOOS == "windows" {
+		if out, err := exec.Command("cmd", "/c", "mklink", "/J", link, target).CombinedOutput(); err != nil {
+			t.Fatalf("mklink /J %s %s: %v %s", link, target, err, out)
+		}
+		return
+	}
+	if err := os.Symlink(target, link); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// A rule may name a program through a link: an app's current folder, Scoop's current junction,
+// Homebrew's bin/node. Routing matches the program the link leads to, so the check counts it
+// and warns of nothing; a link that leads nowhere is not found.
+func TestProcessRuleChecksOfRulesThroughALink(t *testing.T) {
+	root := t.TempDir()
+	if resolved, err := filepath.EvalSymlinks(root); err == nil {
+		root = resolved
+	}
+	at := func(parts ...string) string { return filepath.Join(append([]string{root}, parts...)...) }
+	name := "tool"
+	if runtime.GOOS == "windows" {
+		name += ".exe"
+	}
+	program := at("Cellar", "tool", "bin", name)
+	if err := os.MkdirAll(filepath.Dir(program), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(program, []byte("\x7fELF"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	linkFolder(t, at("Cellar", "tool"), at("current"))
+	gone := at("Gone")
+	if err := os.MkdirAll(gone, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	linkFolder(t, gone, at("dangling"))
+	if err := os.Remove(gone); err != nil {
+		t.Fatal(err)
+	}
+	previous := listProcesses
+	listProcesses = func() ([]xnet.Process, error) {
+		// The core reports the program at the path the link leads to, with forward slashes.
+		return []xnet.Process{{PID: 100, Name: name, Path: filepath.ToSlash(program)}}, nil
+	}
+	t.Cleanup(func() { listProcesses = previous })
+	sep := string(filepath.Separator)
+	cases := []struct {
+		rule     string
+		running  int
+		warnings []string
+	}{
+		{filepath.Join(at("current"), "bin", name), 1, nil},
+		{at("current") + sep, 1, nil},
+		{filepath.Join(at("current"), "bin") + sep, 1, nil},
+		{"children:" + filepath.Join(at("current"), "bin", name), 1, nil},
+		{"exact:" + filepath.Join(at("current"), "bin", name), 1, nil},
+		{"exact:" + at("current") + sep, 1, nil},
+		// Without the separator the rule names the link, a folder.
+		{at("current"), 0, []string{"folder=" + at("current") + sep}},
+		{filepath.Join(at("dangling"), "bin", name), 0, []string{"missing="}},
+		{at("dangling") + sep, 0, []string{"missing="}},
+		{at("dangling"), 0, []string{"missing="}},
+	}
+	if runtime.GOOS != "windows" {
+		// Links to files need a privilege on Windows.
+		for link, target := range map[string]string{at("tool-link"): program, at("broken"): at("nowhere")} {
+			if err := os.Symlink(target, link); err != nil {
+				t.Fatal(err)
+			}
+		}
+		cases = append(cases, []struct {
+			rule     string
+			running  int
+			warnings []string
+		}{
+			{at("tool-link"), 1, nil},
+			{"children:" + at("tool-link"), 1, nil},
+			{at("tool-link") + sep, 0, []string{"notFolder=" + at("tool-link")}},
+			{at("broken"), 0, []string{"missing="}},
+		}...)
+	}
+	for _, tc := range cases {
+		check := checkProcessRules([]string{tc.rule}).Rules[0]
+		if got := warningCodes(check); check.Running != tc.running || !slices.Equal(got, tc.warnings) {
+			t.Errorf("%q: %d running, warnings %v; want %d, %v", tc.rule, check.Running, got, tc.running, tc.warnings)
+		}
+	}
+}
+
+// macOS's /usr/bin/git, /usr/bin/python3 and the other Xcode commands are no links but stubs that
+// run the tool of that name inside Xcode or the Command Line Tools, which makes the connections.
+func TestProcessRuleChecksOfMacCommandShims(t *testing.T) {
+	if runtime.GOOS != "darwin" {
+		t.Skip("Xcode command shims are macOS's")
+	}
+	if data, err := os.ReadFile("/usr/bin/git"); err != nil || !bytes.Contains(data, []byte("__xcrun_shim")) {
+		t.Skip("/usr/bin/git is no Xcode command shim on this Mac")
+	}
+	want := map[string][]string{
+		"/usr/bin/git":           {"launcher="},
+		"children:/usr/bin/git":  {"launcher="},
+		"exact:/usr/bin/git":     {"launcher="},
+		"/usr/bin/curl":          nil, // a program of its own
+		"git":                    nil, // a bare name is not checked
+		"/usr/bin/":              nil,
+		"children:/usr/bin/curl": nil,
+	}
+	var rules []string
+	for rule := range want {
+		rules = append(rules, rule)
+	}
+	slices.Sort(rules)
+	for _, check := range checkProcessRules(rules).Rules {
+		if got := warningCodes(check); !slices.Equal(got, want[check.Rule]) {
+			t.Errorf("%q: warnings %v, want %v", check.Rule, got, want[check.Rule])
+		}
+	}
+}
+
+// The programs that run WSL on Windows are known by their file names, bare or at the end of a
+// path with either separator; a name that only contains one of them is another program.
+func TestWindowsSubsystemHost(t *testing.T) {
+	hosts := []string{"wsl.exe", "wslhost.exe", "wslrelay.exe", "vmmem", "vmmem.exe", "vmmemwsl", "vmmemwsl.exe"}
+	others := []string{"wslconfig.exe", "mywsl.exe", "wsl.exe.bak", "vmmemx", ""}
+	for _, folder := range []string{"", "c:/windows/system32/", `c:\windows\system32\`, `c:\program files/wsl\`} {
+		for _, name := range hosts {
+			if !windowsSubsystemHost(folder + name) {
+				t.Errorf("%q: not a WSL host, want one", folder+name)
+			}
+		}
+		for _, name := range others {
+			if windowsSubsystemHost(folder + name) {
+				t.Errorf("%q: a WSL host, want none", folder+name)
+			}
+		}
+	}
+	// A folder of that name holds other programs.
+	if windowsSubsystemHost(`c:\wsl.exe\app.exe`) {
+		t.Errorf(`c:\wsl.exe\app.exe: a WSL host, want none`)
+	}
+}
+
+// Linux programs in WSL send their traffic as no Windows program, so a rule for a program that
+// runs WSL matches none of it, whether its file is found or not. On other systems such a rule is
+// a name like any other.
+func TestProcessRuleChecksOfWindowsSubsystemHosts(t *testing.T) {
+	var wsl []string
+	if runtime.GOOS == "windows" {
+		wsl = []string{"wsl="}
+	}
+	want := map[string][]string{
+		"wsl.exe":                           wsl,
+		`C:\Windows\System32\wslhost.exe`:   wsl,
+		"children:wslrelay.exe":             wsl,
+		"vmmemWSL":                          wsl,
+		`exact:C:\Windows\System32\wsl.exe`: wsl,
+		`C:\Elarni\Gone\wsl.exe`:            wsl,
+		`C:\Windows\System32\`:              nil,
+		"notepad.exe":                       nil,
 	}
 	var rules []string
 	for rule := range want {

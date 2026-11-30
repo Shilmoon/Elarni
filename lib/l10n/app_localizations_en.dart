@@ -3366,6 +3366,10 @@ class AppLocalizationsEn extends AppLocalizations {
       'A launcher: it starts another program, which this rule does not match.';
 
   @override
+  String get perAppWarningWsl =>
+      'Linux programs in WSL do not send their traffic as this program, so this rule does not catch them. The Unidentified traffic row does.';
+
+  @override
   String get perAppWarningBundleName =>
       'A bare name matches a program file, not an app bundle. Pick the app from the list.';
 
