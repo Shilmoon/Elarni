@@ -27,8 +27,8 @@ CLIENT4, PEER4 = '10.212.77.1', '10.212.77.2'
 CLIENT6, PEER6 = 'fd42:726f:7574::1', 'fd42:726f:7574::2'
 TARGET4, TARGET6 = '198.18.77.2', '2001:db8:77::2'
 USER_ID = '00000000-0000-4000-8000-000000000001'
-# The systemd-resolved stub's address. The tunnel takes a lookup sent there, and leaves one to any
-# other loopback address to the resolver the user runs on it.
+# A systemd-resolved stub's address. The tunnel takes a lookup sent to either stub, 127.0.0.53 or
+# 127.0.0.54, and leaves one to any other loopback address to the resolver the user runs on it.
 STUB_DNS = '127.0.0.53'
 FIXTURE_FREEDOM = {'finalRules': [{'action':'allow','ip':[TARGET4+'/32',TARGET6+'/128',PEER4+'/32']}]}
 # The listed program of per-app-only-kept: a copy of this interpreter in the private /run, so the
@@ -484,7 +484,9 @@ def isolated_main(core, selected, protocol='vless'):
                 check_http(address,expected); check_udp(address,expected)
             if case not in ('exclusions',):
                 before = counts()
-                for address in (STUB_DNS,PEER4):
+                # The peer's port 53 answers only over IPv4: a lookup to PEER6 is answered only if
+                # the tunnel takes it (the IPv6 side of the DNS redirect).
+                for address in (STUB_DNS,PEER4,PEER6):
                     print(case+': testing DNS '+address,flush=True)
                     for kind in (1,28): check_dns(address,kind)
                 after = counts()

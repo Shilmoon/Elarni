@@ -143,38 +143,50 @@ class CheckChangedSelection(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertIn('FLAKY splithttp', result.stdout)
 
-    def order_of_the_flutter_tests_and_the_desktop_flow(self, cap):
-        # The stand-in Flutter tests wait a moment for the desktop flow to start beside them, then end.
+    # The checks --all runs here that the desktop flow does not fit beside under a memory cap.
+    HEAVY = {'flutter', 'rust'} | ({'race', 'lint'} if sys.platform.startswith('linux') else set())
+
+    def checks_ended_when_the_desktop_flow_started(self, cap, last=None):
+        """Runs --all with stand-in checks; returns the heavy checks that ran and those that had ended when the flow began."""
+        # Without `last` each heavy stand-in waits for the desktop flow to start beside it, however long that takes under
+        # load (the run's timeout bounds a flow that never starts). With it, the others end at once and `last` waits a
+        # moment for the flow, so that a flow started before `last` has ended is seen. The flow notes what had ended
+        # before it says it has started.
+        if last is None:
+            wait = 'while [ ! -e windows-started ] && [ -e heavy.start ]; do sleep 0.1; done'
+        else:
+            wait = f'[ "$1" != {last} ] || {{ n=0; while [ $n -lt 15 ] && [ ! -e windows-started ]; do n=$((n+1)); sleep 0.1; done; }}'
         (self.root / 'scripts/check-tests').write_text(
-            '#!/bin/sh\n[ "$1" = flutter ] || exit 0\necho "flutter start" >> order.log\n'
-            'n=0; while [ $n -lt 15 ] && [ ! -e windows-started ]; do n=$((n+1)); sleep 0.1; done\n'
-            'echo "flutter end" >> order.log\n')
+            '#!/bin/sh\ncase "$1" in flutter|race|rust|lint) ;; *) exit 0 ;; esac\n'
+            f'touch heavy.start "$1.start"\n{wait}\ntouch "$1.end"\n')
         (self.root / 'scripts/check-windows').write_text(
-            "from pathlib import Path\nPath('windows-started').touch()\n"
-            "with open('order.log', 'a') as log:\n    log.write('windows start\\n')\n")
+            "from pathlib import Path\n"
+            "Path('windows.saw').write_text(' '.join(sorted(path.stem for path in Path('.').glob('*.end'))))\n"
+            "Path('windows-started').touch()\n")
+        (self.root / 'scripts/check_report.py').write_text('raise SystemExit(0)\n')
+        for marker in [*self.root.glob('*.start'), *self.root.glob('*.end'), self.root / 'windows-started', self.root / 'windows.saw']:
+            marker.unlink(missing_ok=True)
         (self.root / 'memory.max').write_text(cap + '\n')
-        self.git('add', '-A')
-        self.git('commit', '-qm', 'fake checks')
-        self.write('lib/app.dart', f'changed under {cap}\n')
-        result = subprocess.run([sys.executable, str(self.root / 'scripts/check-changed')], cwd=self.root, capture_output=True,
-                                text=True, timeout=60, env=dict(os.environ, ELARNI_MEMORY_MAX_FILE=str(self.root / 'memory.max')))
+        result = subprocess.run([sys.executable, str(self.root / 'scripts/check-changed'), '--all'], cwd=self.root,
+                                capture_output=True, text=True, timeout=60,
+                                env=dict(os.environ, ELARNI_MEMORY_MAX_FILE=str(self.root / 'memory.max')))
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        return (self.root / 'order.log').read_text().split('\n')[:-1]
+        ran = {path.stem for path in self.root.glob('*.start')} - {'heavy'}
+        return ran, set((self.root / 'windows.saw').read_text().split())
 
     @unittest.skipUnless(DESKTOP, 'the desktop flow is not a check on macOS')
-    def test_under_a_memory_cap_the_desktop_flow_starts_after_the_flutter_tests(self):
-        # Together they filled the Linux container's 8 GB, and the kernel killed a Go race test beside them.
-        self.assertEqual(self.order_of_the_flutter_tests_and_the_desktop_flow(str(8 << 30)),
-                         ['flutter start', 'flutter end', 'windows start'])
+    def test_under_a_memory_cap_the_desktop_flow_starts_after_the_checks_it_does_not_fit_beside(self):
+        # With the Flutter tests and the Go race tests it filled the Linux container's 8 GB, and the kernel killed a race
+        # test; the Rust tests and clippy can outlast both.
+        for last in sorted(self.HEAVY):
+            with self.subTest(last=last):
+                self.assertEqual(self.checks_ended_when_the_desktop_flow_started(str(8 << 30), last), (self.HEAVY, self.HEAVY))
 
     @unittest.skipUnless(DESKTOP, 'the desktop flow is not a check on macOS')
-    def test_with_room_or_no_cap_the_desktop_flow_runs_beside_the_flutter_tests(self):
+    def test_with_room_or_no_cap_the_desktop_flow_runs_beside_the_other_checks(self):
         for cap in (str(17 << 30), 'max'):
             with self.subTest(cap=cap):
-                order = self.order_of_the_flutter_tests_and_the_desktop_flow(cap)
-                self.assertLess(order.index('windows start'), order.index('flutter end'), order)
-                (self.root / 'order.log').unlink()
-                (self.root / 'windows-started').unlink()
+                self.assertEqual(self.checks_ended_when_the_desktop_flow_started(cap), (self.HEAVY, set()))
 
 
 class CIJobSelection(unittest.TestCase):
