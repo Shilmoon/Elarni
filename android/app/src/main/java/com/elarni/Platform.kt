@@ -239,15 +239,21 @@ class ElarniVpnService : VpnService() {
         else startForeground(1, notification)
         foregroundStarted = true
     }
-    /** Whether the tunnel keeps per-app listed apps out (or lets only them in); lockdown turned on meanwhile blocks the
-     *  apps it leaves out until the tunnel is built again ([Repository.lockdownSwitch]). */
+    /** Whether the tunnel keeps an app out that per-app routing lists (or lets only the listed ones in); lockdown turned on
+     *  meanwhile blocks the apps it leaves out until the tunnel is built again ([Repository.lockdownSwitch]). A list that
+     *  keeps no app out builds the tunnel lockdown needs anyway ([Catalog.keepsAppsOut]). */
     var splitsApps = false
         private set
-    /** Whether the settings have app lists that this tunnel was built without, because lockdown was on. */
+    /** Whether the settings have app lists that keep an app out, which this tunnel was built without because lockdown was on. */
     var splitDropped = false
         private set
-    /** Android's Block connections without VPN, as the app lists read it. A test replaces the reading: it cannot switch the setting. */
-    var readLockdown: () -> Boolean = { isLockdownEnabled }
+    /** Whether this app alone enters the tunnel: Only listed apps with none of its apps installed. Its own traffic is then
+     *  inside its own VPN, so the tunnel is not kept without a core ([Engine.stop]) and ping does not measure it. */
+    @Volatile var selfOnly = false
+        private set
+    /** Android's Block connections without VPN, read wherever the app needs it. A test replaces the reading: it cannot
+     *  switch the setting. Written by the test's thread and read on the repository's. */
+    @Volatile var readLockdown: () -> Boolean = { isLockdownEnabled }
     fun establishTunnel(settings: JSONObject): Int {
         if (prepare(this) != null) throw AppFailure("vpn_consent_required")
         fun interfaceNames() = java.net.NetworkInterface.getNetworkInterfaces().asSequence().map { it.name }.toSet()
@@ -255,22 +261,25 @@ class ElarniVpnService : VpnService() {
         val lists = Catalog.tunnelApps(settings, packageName) { runCatching { packageManager.getApplicationInfo(it, 0).uid }.getOrNull() }
         var apps = lists.takeUnless { readLockdown() }
         var replacement = tunnel(settings, apps)
-        // Lockdown reads false until this app's VPN exists, and it blocks every app the lists leave out.
+        // Lockdown reads false until this app's VPN exists, and it blocks every app the lists leave out. Also built again for
+        // lists that leave none out: the tunnel lockdown takes keeps the local discovery route.
         if (apps != null && readLockdown()) {
             apps = null; interfaces = interfaceNames()
-            val split = replacement
+            val split = replacement.first
             replacement = try { tunnel(settings, null) } finally { runCatching { split.close() } }
         }
         // A failed start can keep its interface; only the newest predecessor is still needed.
         previousDescriptor?.let { runCatching { it.close() } }
         previousDescriptor = descriptor
-        descriptor = replacement; splitsApps = apps != null; splitDropped = lists != null && apps == null
+        descriptor = replacement.first; selfOnly = replacement.second
+        splitsApps = Catalog.keepsAppsOut(apps); splitDropped = Catalog.keepsAppsOut(lists) && apps == null
         tunnelInterface = java.net.NetworkInterface.getNetworkInterfaces().asSequence().firstOrNull {
             it.name !in interfaces && it.inetAddresses.asSequence().any { address -> address.hostAddress == "198.51.100.253" }
         }?.name ?: throw AppFailure("vpn_network_unavailable")
         return descriptor!!.fd
     }
-    private fun tunnel(settings: JSONObject, apps: Pair<Boolean, List<String>>?): ParcelFileDescriptor {
+    /** The tunnel for [apps] ([Catalog.tunnelApps]), and whether this app alone enters it ([selfOnly]). */
+    private fun tunnel(settings: JSONObject, apps: Pair<Boolean, List<String>>?): Pair<ParcelFileDescriptor, Boolean> {
         val builder = Builder().setSession("Elarni").setMtu(MTU).setMetered(false)
             .addAddress("198.51.100.253", 30).addAddress("fdfe:dcba:9876::1", 126)
             // Not a public resolver: automatic Private DNS would upgrade it to DNS-over-TLS, which skips the port-53 DNS route.
@@ -279,16 +288,18 @@ class ElarniVpnService : VpnService() {
         val (allowed, names) = apps ?: (false to emptyList<String>())
         // Android takes allowed or disallowed apps, never both, and skips an app removed meanwhile. A disallowed list leaves
         // this app out too. An allowed list needs one app to keep the others out: with none of its apps installed this app
-        // alone is allowed, as its own traffic stays safe inside its VPN (the core's sockets are protected, and its own
-        // lookups and connect checks are bound to the physical network).
+        // alone is allowed. Its own traffic stays safe inside its VPN while the core runs: the core's sockets are protected,
+        // its own lookups and connect checks are bound to the physical network, and ping, which neither can be, gives way to
+        // the TCP check. Without a core the tunnel is not kept.
+        var alone = false
         if (allowed) {
-            if (names.count { runCatching { builder.addAllowedApplication(it) }.isSuccess } == 0) builder.addAllowedApplication(packageName)
+            if (names.count { runCatching { builder.addAllowedApplication(it) }.isSuccess } == 0) { builder.addAllowedApplication(packageName); alone = true }
         } else {
             builder.addDisallowedApplication(packageName)
             names.forEach { runCatching { builder.addDisallowedApplication(it) } }
         }
-        Cidr.routes(settings, keepDiscovery = Build.VERSION.SDK_INT >= 29 && isLockdownEnabled).forEach { builder.addRoute(it.inet(), it.bits) }
-        return builder.establish() ?: throw AppFailure("vpn_consent_required")
+        Cidr.routes(settings, keepDiscovery = Build.VERSION.SDK_INT >= 29 && readLockdown()).forEach { builder.addRoute(it.inet(), it.bits) }
+        return (builder.establish() ?: throw AppFailure("vpn_consent_required")) to alone
     }
     fun awaitTunnelReady(valid: () -> Unit) {
         val deadline = android.os.SystemClock.elapsedRealtime() + 5000
@@ -307,7 +318,7 @@ class ElarniVpnService : VpnService() {
     fun closeTunnel() {
         val previousInterface = tunnelInterface
         runCatching { previousDescriptor?.close() }; previousDescriptor = null
-        runCatching { descriptor?.close() }; descriptor = null; tunnelInterface = null; splitsApps = false; splitDropped = false
+        runCatching { descriptor?.close() }; descriptor = null; tunnelInterface = null; splitsApps = false; splitDropped = false; selfOnly = false
         if (previousInterface != null) {
             // Do not publish disconnected while Android is still removing this
             // network's UID routes. A following Connect can otherwise race it.

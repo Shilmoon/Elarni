@@ -292,8 +292,11 @@ resets the tunnel's open connections, as reconnecting does. An app update keeps 
 app's user ID and changes nothing. When the last installed app of **Only listed** is
 removed while connected, the connection stays up and no other app enters the VPN; Home
 says that none of the chosen apps is installed, and the app takes its route as soon as
-it is installed again. With Android's **Block connections without VPN** on, every app
-enters the VPN as before, because Android blocks whatever a VPN leaves out (see below).
+it is installed again. Recovery and automatic server switching restart that connection as
+it is. Only Elarni is in that VPN then, so its own checks go around it: a Ping test set to
+ICMP uses the TCP check, and a restart that fails does not keep the VPN up without its core.
+With Android's **Block connections without VPN** on, every app enters the VPN as before,
+because Android blocks whatever a VPN leaves out (see below).
 
 ## Block connections without VPN on Android
 
@@ -303,18 +306,24 @@ per-app routing keeps out of the VPN (listed in **Bypass**, not listed in **Only
 passes through Elarni, which sends it directly. When the setting is turned on or off while
 connected, Elarni builds the tunnel again within a few seconds, which resets the tunnel's
 open connections, and says that the setting changed. Turned off, per-app routing keeps its
-apps out of the VPN again.
+apps out of the VPN again. A **Bypass** list whose apps all take the VPN keeps no app out, so
+the setting changes nothing for it. The message that the setting is on goes away on
+Disconnect, or once the tunnel keeps apps out again.
 
 ## Second copies, shared user IDs and profiles on Android
 
-- A second copy of an app, made by the phone's app cloner (dual apps), and an app's SDK
-  sandbox follow the app's rule in every mode and target, and **Recent connections** names
-  them as the app.
+- An app's SDK sandbox, and a second copy of an app made by the phone's app cloner (dual apps,
+  user 999) when it enters this VPN, follow the app's rule in every mode and target, and
+  **Recent connections** names them as the app. Whether such a copy enters the VPN depends on
+  the phone; this was not checked on a phone with dual apps.
 - Apps that share one user ID are one app to Android, so they share one rule: listing one
   takes them all, and the target of the first one listed with a target of its own applies to
-  all of them. The row of such an app names the others.
+  all of them. The row of such an app names the others, listed or not, and the row of a listed
+  one whose rule takes another listed app's target names that target and that app instead of
+  offering its own.
 - Apps in a work profile or in Private Space are outside this VPN in every mode: Android gives
-  each profile its own VPN. Per-app routing cannot list or route them.
+  each profile its own VPN. Per-app routing cannot list or route them, and the editor says so
+  under its app list.
 
 ## Checking rules
 
@@ -349,7 +358,8 @@ shown as such. With **Only listed** and none of the listed apps installed, Conne
 and says so: no app would enter the VPN. A settings change that would restart a running
 tunnel that way fails the same way, before the tunnel stops. A subscription refresh, and the
 rebuild when a listed app is removed while connected (see Apps installed while connected),
-start the tunnel as before.
+start the tunnel as before. Saved settings from an earlier version whose list held only
+Elarni itself open with per-app routing off, since Elarni is never listed.
 
 ## Recent connections
 

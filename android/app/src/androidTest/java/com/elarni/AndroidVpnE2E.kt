@@ -555,6 +555,10 @@ class AndroidVpnE2E {
                 connect()
                 assertTrue(traffic("a", "tcp", httpPort).contains("proxy:elarni-synthetic"))
                 assertTrue(inTunnel)
+                // Outside its own tunnel, this app's ping is ICMP; its result names the protocol it used, failed or not.
+                val node = snapshot().nodes.single().getString("id")
+                fun pinged() = call("ping", obj("id" to node, "protocol" to "icmp", "timeout" to 1)).objects("results").single().getString("protocol")
+                assertEquals("icmp", pinged())
                 // Started outside its own VPN, the core took the system's default physical network.
                 val path = repo.engine.network
                 assertNotNull("The core's network (${networks()})", path)
@@ -570,6 +574,29 @@ class AndroidVpnE2E {
                 // The error follows the rebuilt tunnel's Connected under the same lock.
                 runCatching { ui.waitUntil(5_000) { repo.state.value.error == "per_app_none_installed" } }
                 assertEquals("The state must say that none of the chosen apps is installed", "per_app_none_installed", repo.state.value.error)
+                assertTrue(repo.engine.service!!.selfOnly)
+                // Inside a tunnel this app alone enters, an ICMP echo would measure the tunnel: the TCP check stands in for it.
+                assertEquals("A ping inside this app's own tunnel is the TCP check", "tcp", pinged())
+                // A restart that fails keeps no tunnel this app alone enters: no other app's traffic is in it, and without a
+                // core this app's own refreshes and checks would go into it. Recovery then restarts the connection as it is,
+                // with no listed app, which a Connect refuses; it stopped at "none installed" each time.
+                call("settings", obj("settings" to obj("onDemandEnabled" to true)))
+                try {
+                    ServerSocket().use { blocker ->
+                        Native.call("stopXray")
+                        blocker.bind(InetSocketAddress("127.0.0.1", snapshot().settings.getInt("socksPort")))
+                        ui.waitUntil(15_000) { repo.state.value.connection == "failed" }
+                        // Each retry builds the tunnel for its start and drops it with the start; between them there is none.
+                        assertTrue("A failed restart kept this app's own tunnel", runCatching { ui.waitUntil(10_000) { tunnel() == null } }.isSuccess)
+                    }
+                    runCatching { ui.waitUntil(30_000) { repo.state.value.connection == "connected" && Native.call("getXrayState").optBoolean("running") } }
+                    assertEquals("Recovery must restart the connection without a listed app (error ${repo.state.value.error})", "connected", repo.state.value.connection)
+                    assertTrue(Native.call("getXrayState").getBoolean("running"))
+                    assertTrue("Another app still leaves direct", traffic("b", "tcp", httpPort).contains("direct:elarni-synthetic"))
+                    assertFalse("Recovery lets no other app into the tunnel", inTunnel)
+                } finally {
+                    call("settings", obj("settings" to obj("onDemandEnabled" to false)))
+                }
                 before = tunnel()
                 assertTrue(shell("pm install -r $copy").contains("Success"))
                 rebuilt(before)
@@ -624,6 +651,12 @@ class AndroidVpnE2E {
     // ways, and the app says so once. A test cannot switch the setting, so it replaces the service's reading of it.
     @Test fun lockdownSwitchedWhileConnectedIsFollowedBothWays() {
         fun tunnel() = NetworkInterface.getNetworkInterfaces().asSequence().firstOrNull { it.inetAddresses.asSequence().any { address -> address.hostAddress == "198.51.100.253" } }?.index
+        val connectivity = ui.activity.getSystemService(android.net.ConnectivityManager::class.java)
+        val mdns = java.net.InetAddress.getByName("224.0.0.251")
+        // Whether the VPN network on the tunnel's interface routes local discovery, which lockdown would otherwise block.
+        fun discoveryRouted() = connectivity.allNetworks.mapNotNull { connectivity.getLinkProperties(it) }
+            .filter { properties -> properties.interfaceName == tunnel()?.let { NetworkInterface.getByIndex(it)?.name } }
+            .any { properties -> properties.routes.any { it.destination.contains(mdns) } }
         SocksFixture().use { upstream ->
             call("import", obj("text" to "socks://127.0.0.1:${upstream.port}#Lockdown"))
             call("select", obj("id" to snapshot().nodes.single().getString("id")))
@@ -648,6 +681,9 @@ class AndroidVpnE2E {
                     assertTrue("The tunnel is built again", rebuilt != null && rebuilt != before)
                     assertEquals("The notice comes once", events + 1, repo.state.value.event)
                     assertEquals(if (lockdown) "With lockdown the tunnel has no app lists" else "Without lockdown the split comes back", !lockdown, service.splitsApps)
+                    // The routes read Android's own switch, not the reading the lists use: lockdown's tunnel lacked them.
+                    runCatching { ui.waitUntil(5_000) { discoveryRouted() == lockdown } }
+                    assertEquals(if (lockdown) "With lockdown the tunnel carries local discovery" else "Without lockdown local discovery stays outside", lockdown, discoveryRouted())
                     // Only the notice the app showed leaves the state's error.
                     if (!lockdown) { repo.clearError("per_app_lockdown_on"); assertEquals("Another code clears nothing", notice, repo.state.value.error) }
                     // Home shows the message once. Lockdown on is still true afterwards, so it stays the state's error; off says that
@@ -676,6 +712,12 @@ class AndroidVpnE2E {
                     assertTrue("Other apps keep the server", traffic("b", "tcp", httpPort).contains("proxy:elarni-synthetic"))
                     assertTrue(inTunnel)
                 }
+                // Lockdown's notice speaks of the tunnel, yet it stayed the state's error after Disconnect.
+                service.readLockdown = { true }
+                runCatching { ui.waitUntil(10_000) { repo.state.value.error == "per_app_lockdown_on" } }
+                assertEquals("per_app_lockdown_on", repo.state.value.error)
+                repo.requestStop(); ui.waitUntil(10_000) { repo.state.value.connection == "disconnected" }
+                assertNotEquals("Disconnect ends lockdown's notice", "per_app_lockdown_on", repo.state.value.error)
             } finally {
                 service.readLockdown = reading
             }

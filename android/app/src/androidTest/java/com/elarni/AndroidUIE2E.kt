@@ -967,25 +967,62 @@ class AndroidUIE2E {
         val self = ui.activity.packageName
         fun listable(app: JSONObject) = PerAppList.problem(listOf(app.string("package")), self) == null
         val byUid = apps.groupBy { it.getInt("uid") }
-        // The emulator's system apps share UIDs, such as the download and media providers.
-        val shared = apps.first { listable(it) && byUid.getValue(it.getInt("uid")).size > 1 }
+        // The emulator's system apps share UIDs, such as the download and media providers. Two of them can be listed.
+        val shared = apps.first { app -> listable(app) && byUid.getValue(app.getInt("uid")).count { listable(it) } > 1 }
+        val sibling = byUid.getValue(shared.getInt("uid")).first { listable(it) && it.string("package") != shared.string("package") }.string("package")
         val alone = apps.first { listable(it) && byUid.getValue(it.getInt("uid")).size == 1 }
-        val others = byUid.getValue(shared.getInt("uid")).filter { it.string("package") != shared.string("package") }.map { it.string("name") }.distinct()
-        val names = others.take(3).joinToString(", ").let { if (others.size > 3) "$it and ${others.size - 3} more" else it }
-        call("settings", obj("settings" to obj("perAppMode" to "bypass", "perAppProcesses" to JSONArray(listOf(shared.string("package"), alone.string("package"))), "xrayTunEnabled" to true)))
+        fun names(of: String) = PerAppList.fewNames(byUid.getValue(shared.getInt("uid")).filter { it.string("package") != of }.map { it.string("name") }) { shown, more -> "$shown and $more more" }
+        val list = ui.onNodeWithTag("per-app-list")
+        val search = hasText("Search installed apps") and hasSetTextAction()
         ui.onNode(hasText("Settings") and hasClickAction()).performClick()
         click("Apps & routes")
+        // The note on work profiles was shown only under listed apps with a mode on; with per-app routing off, nothing
+        // listed or a search that finds nothing, the user looking for such an app saw none.
         click("Per-app routing")
-        val list = ui.onNodeWithTag("per-app-list")
+        ui.waitUntil(10_000) { ui.onAllNodesWithText("Installed apps").fetchSemanticsNodes().isNotEmpty() }
+        val note = hasTestTag("per-app-profiles-note") and hasText("Apps in a work profile or Private Space are outside this VPN: Android gives each profile its own.")
+        list.performScrollToNode(note)
+        ui.onNode(note).assertIsDisplayed()
+        list.performScrollToNode(search)
+        ui.onNode(search).performTextReplacement("com.example.elarni.nothing.matches")
+        ui.waitUntil(5_000) { ui.onAllNodesWithText("No apps match your search.").fetchSemanticsNodes().isNotEmpty() }
+        list.performScrollToNode(note)
+        ui.onNode(note).assertIsDisplayed()
+        dismissKeyboard()
+        click("Cancel")
+        call("settings", obj("settings" to obj("perAppMode" to "bypass", "perAppProcesses" to JSONArray(listOf(shared.string("package"), alone.string("package"))), "xrayTunEnabled" to true)))
+        click("Per-app routing")
         ui.waitUntil(10_000) { ui.onAllNodesWithText("Selected apps · 2").fetchSemanticsNodes().isNotEmpty() }
         val sharedRow = hasTestTag("per-app-${shared.string("package")}")
         list.performScrollToNode(sharedRow)
-        ui.onNode(sharedRow and hasText("Shares one rule with $names: Android runs them as one app.")).assertIsDisplayed()
+        ui.onNode(sharedRow and hasText("Shares one rule with ${names(shared.string("package"))}: Android runs them as one app.")).assertIsDisplayed()
         capture("per-app-shared-uid")
         val aloneRow = hasTestTag("per-app-${alone.string("package")}")
         list.performScrollToNode(aloneRow)
         ui.onNode(aloneRow).assertIsDisplayed()
         ui.onNode(aloneRow and hasText("Shares one rule with", substring = true)).assertDoesNotExist()
+        // An app not listed yet says so too: the listed app of its UID takes it in already.
+        list.performScrollToNode(search)
+        ui.onNode(search).performTextReplacement(sibling)
+        val siblingRow = hasTestTag("per-app-$sibling")
+        ui.waitUntil(5_000) { ui.onAllNodes(siblingRow).fetchSemanticsNodes().isNotEmpty() }
+        list.performScrollToNode(siblingRow)
+        ui.onNode(siblingRow and hasText("Shares one rule with ${names(sibling)}: Android runs them as one app.")).assertIsDisplayed()
+        dismissKeyboard()
+        ui.onNode(siblingRow).performClick()
+        ui.waitUntil(10_000) { ui.onAllNodesWithText("Selected apps · 3").fetchSemanticsNodes().isNotEmpty() }
+        list.performScrollToNode(search)
+        ui.onNode(search).performTextClearance()
+        dismissKeyboard()
+        // Listed after it, the app takes the target of the first listed app of its UID that has one; its own picker did nothing.
+        val sharedTarget = "per-app-target-${shared.string("package")}"
+        list.performScrollToNode(hasTestTag(sharedTarget))
+        ui.onNode(hasClickAction() and hasAnyAncestor(hasTestTag(sharedTarget))).performClick()
+        click("Block")
+        list.performScrollToNode(hasTestTag("per-app-target-from-$sibling"))
+        ui.onNodeWithTag("per-app-target-from-$sibling").assertTextEquals("Traffic: Block, as set for ${shared.string("name")}.")
+        ui.onAllNodesWithTag("per-app-target-$sibling").assertCountEquals(0)
+        click("Cancel")
     }
 
     // A package listed twice gave two rows one key, and the editor crashed the app each time it opened.
@@ -1040,6 +1077,17 @@ class AndroidUIE2E {
         ui.onNode(profile).performTextReplacement(obj("format" to "elarni-per-app", "version" to 1, "platform" to "android", "mode" to "bypass",
             "processes" to JSONArray(listOf(gone, gone, installed, installed))).toString())
         click("Load into draft")
+        selected(2)
+        // Loaded, the package field shows the loaded list: the text typed before stayed, and "Use package list" would undo the load.
+        openTools()
+        list.performScrollToNode(packages)
+        ui.onNode(packages).assert(hasText("$gone\n$installed"))
+        // A profile of Elarni alone says why, as the package list does, not that the profile is invalid.
+        list.performScrollToNode(profile)
+        ui.onNode(profile).performTextReplacement(obj("format" to "elarni-per-app", "version" to 1, "platform" to "android", "mode" to "bypass",
+            "processes" to JSONArray(listOf(ui.activity.packageName))).toString())
+        click("Load into draft")
+        ui.waitUntil(5_000) { found { list.performScrollToNode(hasText("Elarni itself cannot be listed. Remove ${ui.activity.packageName}.")) } }
         selected(2)
         list.performScrollToNode(hasTestTag("per-app-missing-$gone"))
         ui.onAllNodesWithTag("per-app-missing-$gone").assertCountEquals(1)

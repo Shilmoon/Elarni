@@ -483,13 +483,15 @@
     <string name="no_apps_match_your_search">Нет приложений по вашему запросу.</string>
     <string name="show_more">Показать ещё</string>
     <string name="installed_apps">Установленные приложения</string>
-    <string name="each_app_can_connect_directly_follow">Каждое приложение может подключаться напрямую, идти по вашим правилам маршрутизации, быть заблокированным, использовать сервер из любой подписки или локальный SOCKS5- или HTTP-прокси, например ByeByeDPI. Только трафик VPN; правила DNS и локального прокси не меняются. Приложения в рабочем профиле и личном пространстве не входят в этот VPN: Android даёт каждому профилю свой.</string>
+    <string name="each_app_can_connect_directly_follow">Каждое приложение может подключаться напрямую, идти по вашим правилам маршрутизации, быть заблокированным, использовать сервер из любой подписки или локальный SOCKS5- или HTTP-прокси, например ByeByeDPI. Только трафик VPN; правила DNS и локального прокси не меняются.</string>
+    <string name="apps_in_a_work_profile_or_private_space">Приложения в рабочем профиле и личном пространстве не входят в этот VPN: Android даёт каждому профилю свой.</string>
     <string name="follow_routing_rules">По правилам маршрутизации</string>
     <string name="other_apps">Другие приложения</string>
     <string name="traffic">Трафик</string>
     <string name="local_proxy_2">Локальный прокси…</string>
     <string name="app_not_installed">Не установлено на этом устройстве, поэтому правило ни к чему не применяется.</string>
     <string name="shares_one_rule_with">Общее правило с %1$s: Android запускает их как одно приложение.</string>
+    <string name="traffic_as_set_for">Трафик: %1$s, как задано для %2$s.</string>
     <string name="selected_apps">Выбранные приложения · %1$s</string>
     <string name="loading_app_list">Загрузка списка приложений…</string>
     <string name="search_installed_apps">Поиск установленных приложений</string>

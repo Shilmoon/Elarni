@@ -37,12 +37,17 @@ object DnsChoice {
 
 /**
  * The per-app settings' rules: the package list, the apps' targets and what saving refuses. [Settings.normalize] and the
- * per-app editor's "Use package list" and "Load into draft" share them, so the editor never takes a list that saving or a
- * load would refuse. Kept apart from [Settings], whose titles need the application, so unit tests can call it. [self] is
- * this app's own package (the debug build's has a suffix); a `loopback` says whether a numeric host is this device.
+ * per-app editor's "Use package list" and "Load into draft" share the package names and the limit, so the editor never
+ * takes a list that saving would refuse for them. Elarni itself is where they differ: [refusal], which saving, an import
+ * and a profile's load go through, drops it without a word ([clean]), while the editor refuses a list that names it
+ * ([OwnApp]), so the user sees why. Kept apart from [Settings], whose titles need the application, so unit tests can call
+ * it. [self] is this app's own package (the debug build's has a suffix); a `loopback` says whether a numeric host is this device.
  */
 object PerAppList {
     const val LIMIT = 256
+    /** The longest profile [profile] reads, in UTF-8 bytes, as on desktop. An export of [LIMIT] apps of 1024 bytes, each
+     *  with a target, passes 512 KB. */
+    const val PROFILE_BYTES = 2 * 1024 * 1024
     private val packageName = Regex("^[A-Za-z][A-Za-z0-9_]*(\\.[A-Za-z0-9_]+)+$")
     sealed interface Problem
     data class NotAPackage(val entry: String) : Problem
@@ -56,10 +61,15 @@ object PerAppList {
     }
     /**
      * A stored list as normalization keeps it, before [problem] checks it: each package once, where it was first listed,
-     * and without [self], whose target goes with it. A package listed twice gave the editor two rows with one key.
+     * and without [self], whose target goes with it. A package listed twice gave the editor two rows with one key. A list
+     * of Elarni alone, which earlier versions stored, leaves an active mode with no app: per-app routing turns off rather
+     * than the settings, and with them every server, failing to load.
      */
     fun clean(settings: JSONObject, self: String) {
-        settings.put("perAppProcesses", JSONArray(settings.strings("perAppProcesses").distinct().filter { it != self }))
+        val listed = settings.strings("perAppProcesses")
+        val kept = listed.distinct().filter { it != self }
+        settings.put("perAppProcesses", JSONArray(kept))
+        if (kept.isEmpty() && listed.isNotEmpty() && settings.opt("perAppMode") in listOf("bypass", "proxyOnly")) settings.put("perAppMode", "off")
         (settings.opt("perAppTargets") as? JSONObject)?.let { targets ->
             settings.put("perAppTargets", JSONObject().apply { targets.keys().forEach { if (it != self) put(it, targets.get(it)) } })
         }
@@ -90,6 +100,25 @@ object PerAppList {
             if (others.isEmpty()) null else app.optString("package") to others.map { it.optString("name") }.distinct()
         }.toMap()
     }
+    /**
+     * For each of the [listed] apps whose rule takes another listed app's target, that app: apps that share a UID ([uid],
+     * null for one not installed) share one rule, whose target is that of the first of them listed with one in [targets],
+     * as compiling takes it. An app whose own target applies, or that no target of a listed app reaches, is not named.
+     */
+    fun targetFrom(listed: List<String>, targets: Set<String>, uid: (String) -> Int?): Map<String, String> {
+        val owners = mutableMapOf<Int, String>()
+        listed.forEach { name -> if (name in targets) uid(name)?.let { owners.putIfAbsent(it, name) } }
+        return listed.mapNotNull { name -> uid(name)?.let(owners::get)?.takeIf { it != name }?.let { name to it } }.toMap()
+    }
+    /**
+     * [items] for a line of text, each once and in order: the first three by [name], joined with commas, then [more] of
+     * those three and how many are left. [name] is asked for the three shown only, as an app's label is read from the system.
+     */
+    fun fewNames(items: List<String>, name: (String) -> String = { it }, more: (String, Int) -> String): String {
+        val each = items.distinct()
+        val shown = each.take(3).joinToString(", ", transform = name)
+        return if (each.size > 3) more(shown, each.size - 3) else shown
+    }
 
     /** Why a local proxy cannot be an app's target; [Settings.perAppProxyError] says each in words. */
     enum class ProxyProblem { Scheme, NotOnDevice, NoPort, NotOnlyAddress, OwnPort }
@@ -118,11 +147,13 @@ object PerAppList {
      * [LIMIT] apps, an active mode with System VPN off or with no app, an app's proxy on one of Elarni's own ports.
      */
     fun refusal(settings: JSONObject, self: String, loopback: (String) -> Boolean): String? {
-        val mode = settings.opt("perAppMode") as? String ?: return "invalid_per_app"
+        if (settings.opt("perAppMode") !is String) return "invalid_per_app"
         val input = settings.optJSONArray("perAppProcesses") ?: return "invalid_per_app"
         if ((0 until input.length()).any { input.get(it) !is String }) return "invalid_per_app"
         // A stored list that repeats a package or names Elarni opens cleaned, and the next save stores it so.
         clean(settings, self)
+        // Read after cleaning, which turns the mode off for a list of Elarni alone.
+        val mode = settings.getString("perAppMode")
         val apps = settings.strings("perAppProcesses")
         val problem = problem(apps, self)
         if (mode !in listOf("off", "bypass", "proxyOnly") || problem != null && problem != TooMany) return "invalid_per_app"
@@ -158,7 +189,7 @@ object PerAppList {
      * refusal. System VPN off refuses no load: the profile goes into the editor's draft, whose Save says so.
      */
     fun profile(text: String, settings: JSONObject, self: String, loopback: (String) -> Boolean): JSONObject {
-        if (text.toByteArray().size > 512 * 1024) throw AppFailure("input_too_large")
+        if (text.toByteArray().size > PROFILE_BYTES) throw AppFailure("input_too_large")
         val value = runCatching { JSONObject(text) }.getOrNull() ?: throw AppFailure("invalid_per_app")
         val version = value.opt("version"); val targets = value.opt("targets")
         if (value.length() != (if (version == 2) 6 else 5) || value.opt("format") != "elarni-per-app" || version !in listOf(1, 2) ||
