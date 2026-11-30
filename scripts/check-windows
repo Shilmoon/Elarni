@@ -46,6 +46,15 @@ environment = dict(os.environ, ELARNI_TEST_CORE=str(core), ELARNI_TEST_DOMAIN=st
 # Tests within one file run serially; shards in separate processes overlap the real-time waits.
 # More than one shard per two CPU threads starves the injected short timeouts.
 shards = max(4, min(8, (os.cpu_count() or 8) // 2))
+# Under a memory cap (the Linux container's 8 GB) a shard holds close to 1 GB: its compiler about 450 MB, its test
+# processes 350 MB, the Flutter tool 100 MB. Eight filled the cap beside the Go race tests that run at the same time,
+# and the kernel killed one of those ("signal: killed"). Two gigabytes stay for what runs beside the shards.
+try:
+    cap = Path('/sys/fs/cgroup/memory.max').read_text().strip()
+except OSError:
+    cap = ''
+if cap.isdigit():
+    shards = max(4, min(shards, (int(cap) - (2 << 30)) >> 30))
 # Flutter names build/test_cache after the dart-defines; shards sharing one file race to copy it.
 runs = []
 for index in range(shards):
