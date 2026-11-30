@@ -42,6 +42,12 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
 
 ### Fixed
 
+- Windows: the names of another VPN's network resolve while Elarni is connected. Beside
+  Tailscale, WireGuard or OpenVPN with a split tunnel, a company name such as
+  `git.corp.internal` failed after 12 seconds, because the DNS leak guard blocked port 53 on
+  every adapter but Elarni's. The guard now lets a lookup leave through another VPN's adapter:
+  one that is up, is not a network card, has an address and holds no default route. With
+  Block traffic without VPN nothing changes: there nothing leaves outside the tunnel.
 - For contributors: the path-change burst tests of Hysteria, gRPC and TUIC
   (`TestBurstOfPathChangesRetiresOnceMore`) no longer fail on a runner whose timers run late.
   They sent ten signals over 90% of one check whatever the time taken, and a signal sent after

@@ -347,8 +347,9 @@ func clearVPNGuard() (any, error) {
 // The caller holds claimGuard's owner handle for as long as the guard may exist, and has put
 // the fallback routes of Block traffic without VPN in place. named are the fallback routes the
 // marker names (placeFallbackRoutes): those, and without the kill switch an earlier tunnel's that
-// could not be removed.
-func protectDNS(luid uint64, protected, named []netip.Prefix) error {
+// could not be removed. others are the adapters of other VPNs (otherVPNAdapters). A later call
+// replaces the whole guard in one transaction, so port 53 is never open in between.
+func protectDNS(luid uint64, others []uint64, protected, named []netip.Prefix) error {
 	failed := errors.New("dns_guard_failed")
 	if unsafe.Sizeof(wfpFilter{}) != 200 || unsafe.Sizeof(wfpSession{}) != 72 || unsafe.Sizeof(wfpCondition{}) != 40 {
 		return failed
@@ -410,6 +411,9 @@ func protectDNS(luid uint64, protected, named []netip.Prefix) error {
 	layers := [2]windows.GUID{wfpGUID("c38d57d1-05a7-4c33-904f-7fbceee60e82"), wfpGUID("4a72393b-319f-44bc-84c3-ba54dcb3b6b4")}
 	var pinned runtime.Pinner
 	pinned.Pin(&luid)
+	if len(others) > 0 {
+		pinned.Pin(&others[0])
+	}
 	defer pinned.Unpin()
 	var next uint32
 	add := func(layer windows.GUID, conditions []wfpCondition, action uint32, weight uintptr) error {
@@ -423,7 +427,7 @@ func protectDNS(luid uint64, protected, named []netip.Prefix) error {
 		next++
 		return nil
 	}
-	for _, filter := range guardFilters(len(outside), protected) {
+	for _, filter := range guardFilters(len(outside), len(others), protected) {
 		layer := layers[0]
 		if filter.v6 {
 			layer = layers[1]
@@ -458,6 +462,9 @@ func protectDNS(luid uint64, protected, named []netip.Prefix) error {
 		}
 		if filter.offLink {
 			conditions = append(conditions, wfpCondition{Field: localInterface, Match: 10 /* FWP_MATCH_NOT_EQUAL */, Value: wfpValue{Type: 4, Value: uintptr(unsafe.Pointer(&luid))}})
+		}
+		if filter.adapter > 0 {
+			conditions = append(conditions, wfpCondition{Field: localInterface, Value: wfpValue{Type: 4, Value: uintptr(unsafe.Pointer(&others[filter.adapter-1]))}})
 		}
 		action := uint32(0x1001) // FWP_ACTION_BLOCK
 		if filter.permit {
