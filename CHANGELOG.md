@@ -59,6 +59,10 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
   nothing: in Bypass the app went through the VPN, in Only listed it went direct. The rule now
   follows a new version number at once, and another renamed image (`App-5` to `App-6`) once its
   own file is gone, as a path rule does.
+- **Windows: a per-app rule for WSL says that it catches none of WSL's traffic.** Linux programs
+  in WSL send their traffic as no Windows program, so a rule for `wsl.exe`, `wslhost.exe` or
+  `wslrelay.exe` matched nothing, without a word. The editor now says so on such a rule and points
+  to the Unidentified traffic row, which routes that traffic.
 - For contributors: the path-change burst tests of Hysteria, gRPC and TUIC
   (`TestBurstOfPathChangesRetiresOnceMore`) no longer fail on a runner whose timers run late.
   They sent ten signals over 90% of one check whatever the time taken, and a signal sent after

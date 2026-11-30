@@ -270,6 +270,9 @@ machines or containers under its own address. Such traffic may come from a liste
 routing; in **Bypass** it does too. To send it elsewhere, add **Unidentified traffic**
 from the app list (rule `-1`) and give it a target, such as Direct. Traffic from other
 devices on the network is not an app on this computer and is not affected.
+On Windows, traffic of Linux programs in WSL has no Windows program behind it (measured with WSL
+in NAT mode). Rules for `wsl.exe`, `wslhost.exe` or `wslrelay.exe` do not catch it, the editor
+says so on such a rule, and **Unidentified traffic** is the way to route it.
 On Android only listed apps enter the VPN in **Only listed**, so there is nothing to choose.
 
 ## Sharing

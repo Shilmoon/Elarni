@@ -788,6 +788,59 @@ func TestProcessRuleChecksOfMacCommandShims(t *testing.T) {
 	}
 }
 
+// The programs that run WSL on Windows are known by their file names, bare or at the end of a
+// path with either separator; a name that only contains one of them is another program.
+func TestWindowsSubsystemHost(t *testing.T) {
+	hosts := []string{"wsl.exe", "wslhost.exe", "wslrelay.exe", "vmmem", "vmmem.exe", "vmmemwsl", "vmmemwsl.exe"}
+	others := []string{"wslconfig.exe", "mywsl.exe", "wsl.exe.bak", "vmmemx", ""}
+	for _, folder := range []string{"", "c:/windows/system32/", `c:\windows\system32\`, `c:\program files/wsl\`} {
+		for _, name := range hosts {
+			if !windowsSubsystemHost(folder + name) {
+				t.Errorf("%q: not a WSL host, want one", folder+name)
+			}
+		}
+		for _, name := range others {
+			if windowsSubsystemHost(folder + name) {
+				t.Errorf("%q: a WSL host, want none", folder+name)
+			}
+		}
+	}
+	// A folder of that name holds other programs.
+	if windowsSubsystemHost(`c:\wsl.exe\app.exe`) {
+		t.Errorf(`c:\wsl.exe\app.exe: a WSL host, want none`)
+	}
+}
+
+// Linux programs in WSL send their traffic as no Windows program, so a rule for a program that
+// runs WSL matches none of it, whether its file is found or not. On other systems such a rule is
+// a name like any other.
+func TestProcessRuleChecksOfWindowsSubsystemHosts(t *testing.T) {
+	var wsl []string
+	if runtime.GOOS == "windows" {
+		wsl = []string{"wsl="}
+	}
+	want := map[string][]string{
+		"wsl.exe":                           wsl,
+		`C:\Windows\System32\wslhost.exe`:   wsl,
+		"children:wslrelay.exe":             wsl,
+		"vmmemWSL":                          wsl,
+		`exact:C:\Windows\System32\wsl.exe`: wsl,
+		`C:\Elarni\Gone\wsl.exe`:            wsl,
+		`C:\Windows\System32\`:              nil,
+		"notepad.exe":                       nil,
+	}
+	var rules []string
+	for rule := range want {
+		rules = append(rules, rule)
+	}
+	slices.Sort(rules)
+	for _, check := range checkProcessRules(rules).Rules {
+		if got := warningCodes(check); !slices.Equal(got, want[check.Rule]) {
+			t.Errorf("%q: warnings %v, want %v", check.Rule, got, want[check.Rule])
+		}
+	}
+}
+
 // A rule in a profile from elsewhere may name a path on a network drive. The check opens none,
 // for a rule's other builds either: it tells the ones that run.
 func TestProcessRuleChecksOpenNoPathOffThisComputer(t *testing.T) {

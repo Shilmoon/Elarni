@@ -27,7 +27,7 @@ type ProcessRuleCheckRequest struct {
 }
 
 type ProcessRuleWarning struct {
-	// missing, moved, folder, notFolder, script, symlink, case, launcher or bundleName. Flatpak,
+	// missing, moved, folder, notFolder, script, symlink, case, launcher, wsl or bundleName. Flatpak,
 	// AppImage and service rules can be missing; an AppImage or exact rule's path can also need
 	// a fix.
 	Code       string `json:"code"`
@@ -288,6 +288,8 @@ func ruleWarnings(rule string, throughLinks bool) []ProcessRuleWarning {
 			return warn("bundleName", existingDir(filepath.Join("/Applications", rule), "/"))
 		case windows && windowsLauncher(lower):
 			return warn("launcher", "")
+		case windows && windowsSubsystemHost(lower):
+			return warn("wsl", "")
 		}
 		return nil
 	}
@@ -296,6 +298,10 @@ func ruleWarnings(rule string, throughLinks bool) []ProcessRuleWarning {
 	}
 	sep := string(filepath.Separator)
 	folder := strings.HasSuffix(slashed, "/")
+	// Known by its name, wherever its file is.
+	if windows && !folder && windowsSubsystemHost(strings.ToLower(rule)) {
+		return warn("wsl", "")
+	}
 	suffix := "" // a suggestion for a folder rule stays a folder rule
 	if folder {
 		suffix = sep
@@ -559,6 +565,14 @@ func windowsLauncher(name string) bool {
 		}
 	}
 	return false
+}
+
+// windowsSubsystemHost reports a program that runs WSL, by the base name of a lower-case file name
+// or path. Linux programs in WSL send their traffic as no Windows program, so a rule for one of
+// these matches none of it: that traffic is unidentified (rule "-1").
+func windowsSubsystemHost(name string) bool {
+	name = name[strings.LastIndexAny(name, `/\`)+1:]
+	return slices.Contains([]string{"wsl.exe", "wslhost.exe", "wslrelay.exe", "vmmem", "vmmem.exe", "vmmemwsl", "vmmemwsl.exe"}, name)
 }
 
 // squirrelRoot returns the install folder when path is a Squirrel app's root stub (Discord,

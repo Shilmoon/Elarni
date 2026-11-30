@@ -1812,6 +1812,7 @@
   "perAppWarningSymlink": "A link: the program runs as the file it points to.",
   "perAppWarningCase": "The letter case differs from the file on disk, and rules compare it.",
   "perAppWarningLauncher": "A launcher: it starts another program, which this rule does not match.",
+  "perAppWarningWsl": "Linux programs in WSL do not send their traffic as this program, so this rule does not catch them. The Unidentified traffic row does.",
   "perAppWarningBundleName": "A bare name matches a program file, not an app bundle. Pick the app from the list.",
   "perAppWarningMoved": "Not found here. The same program now runs from another folder.",
   "perAppWarningUnknown": "This rule may not match any program.",

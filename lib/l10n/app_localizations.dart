@@ -5708,6 +5708,12 @@ abstract class AppLocalizations {
   /// **'A launcher: it starts another program, which this rule does not match.'**
   String get perAppWarningLauncher;
 
+  /// No description provided for @perAppWarningWsl.
+  ///
+  /// In en, this message translates to:
+  /// **'Linux programs in WSL do not send their traffic as this program, so this rule does not catch them. The Unidentified traffic row does.'**
+  String get perAppWarningWsl;
+
   /// No description provided for @perAppWarningBundleName.
   ///
   /// In en, this message translates to:
