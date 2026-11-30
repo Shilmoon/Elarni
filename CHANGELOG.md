@@ -19,10 +19,14 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
   newly published advisory used to fail every open pull request, whatever it changed.
 - For contributors: a CI job that finds the Linux container in use by a manual
   `scripts/check-linux-container` run waits for it to end, up to 45 minutes, instead of failing
-  within seconds. Such a failed job could only be rerun together with its whole workflow run.
-- For contributors: a CI job that waited for a manual `scripts/check-linux-container` run no longer
-  fails with "container name is already in use" when that run ends. It now also waits until Docker
-  has removed the ended container, which takes a moment after the exit.
+  within seconds. Such a failed job could only be rerun together with its whole workflow run. It
+  also waits the moment Docker takes to remove the ended container, and removes an ended one that
+  is still there after 5 seconds.
+- For contributors: under a memory cap below 12 GB, as in the Linux CI container (8 GB),
+  `scripts/check-changed` starts the desktop flow (`scripts/check-windows`) only once the Flutter,
+  Go race, Rust and lint checks have ended. Run beside them, its test shards filled the 8 GB and
+  the kernel killed a Go race test. Under a cap below 8 GB (`ELARNI_LINUX_MEMORY`) the flow also
+  runs fewer shards, one per GB above 2.
 - For contributors: an Android acceptance run (`scripts/check-android`) no longer fails for a
   test that failed in its suite and passed when rerun alone. The test is still reported as
   `FLAKY`, the CI run's summary names it, and `scripts/flaky-report` ranks it. A test that fails

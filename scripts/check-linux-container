@@ -5,7 +5,8 @@ The image keeps the apt packages, and named volumes keep the toolchains, the
 Go, Cargo and pub caches and an incremental copy of the working tree, so a
 run only rebuilds what changed. Uncommitted and untracked files are included.
 New check reports, and anything the command writes to /out, are copied to
-.build/check-results here. The container is capped at 8 GB of memory (ELARNI_LINUX_MEMORY overrides it). With
+.build/check-results here. The container is capped at 8 GB of memory (ELARNI_LINUX_MEMORY overrides it; under a
+smaller cap the desktop flow runs fewer test shards). With
 --host it runs on that SSH host's Docker instead. Without the docker group,
 Docker is reached through passwordless sudo, here or on the host. One run at a time uses a host's container: a
 second one is refused, except that a CI job waits up to 45 minutes (ELARNI_LINUX_WAIT_MINUTES) for a manual run.
@@ -15,6 +16,7 @@ import hashlib
 import io
 import os
 from pathlib import Path
+import re
 import shlex
 import subprocess
 import sys
@@ -77,6 +79,23 @@ find .build/check-results -mindepth 1 -maxdepth 1 -newer /tmp/started -exec cp -
 chown -R "$(stat -c %u:%g /out)" /out 2>/dev/null  # a remote host's user must be able to clear them
 exit $status
 """
+# Docker removes a --rm container a moment after it ends (40 ms on 2026-11-30). One under the name that has ended and is
+# still there after this many seconds never will be: its removal failed, it was started without --rm, or it is stuck in
+# Created.
+REMOVAL_GRACE = float(os.environ.get('ELARNI_LINUX_REMOVAL_GRACE_SECONDS', 5))
+
+
+def windows_shards(memory):
+    """The desktop flow's test shards (scripts/check-windows) for a Docker memory cap such as '4g'; None from 8 GiB.
+
+    At 8 GiB scripts/check-changed starts the flow after the checks it does not fit beside, and the flow's own count
+    fits. Below that the shards alone fill the cap (six take about 4.8 GB as they start): one per GiB above 2.
+    """
+    match = re.fullmatch(r'(\d+(?:\.\d+)?) ?([kmgtp]?)i?b?', memory.strip(), re.IGNORECASE)
+    if not match:
+        return None  # Docker refuses it, with its own message
+    size = float(match[1]) * 1024 ** ' kmgtp'.index(match[2].lower() or ' ')
+    return max(1, int(size / (1 << 30)) - 2) if size < 8 << 30 else None
 
 
 def main():
@@ -123,6 +142,8 @@ def main():
     # shortcut: 8 GB without swap by default, sized for a host with ~11 GB free; the Android emulators need more.
     memory = os.environ.get('ELARNI_LINUX_MEMORY', '8g')
     limits = [f'--memory={memory}', f'--memory-swap={memory}']
+    if (shards := windows_shards(memory)) is not None:
+        limits += ['--env', f'ELARNI_WINDOWS_SHARDS={shards}']
     # The Android emulators need KVM; a host without it still runs every other check.
     if subprocess.run(['ssh', host, 'test -c /dev/kvm'] if host else ['test', '-c', '/dev/kvm']).returncode == 0:
         limits.append('--device=/dev/kvm')
@@ -148,23 +169,34 @@ def main():
     # runner's host refused 20 of them in November 2026: the job waits for its turn instead.
     wait = 60 * float(os.environ.get('ELARNI_LINUX_WAIT_MINUTES', 45))
     deadline = time.monotonic() + wait
+    # The ended container seen with nothing running, and since when.
+    stuck, since = None, 0.0
     while True:
         # The name stays taken for a moment after a run ends, until Docker has removed its container (--rm): a job
         # that started in that moment was refused 3 times on 2026-11-30, 40 ms after the manual run it had waited for.
-        while ci and holder(ended=True):
+        while ci and (ended := holder(ended=True)):
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 print(f'Another run still holds the container {NAME} after {wait / 60:g} minutes (docker ps -a shows it); giving up',
                       flush=True)
                 return 125
             if held := holder():
+                stuck = None
                 print(f'Another run holds the container {NAME}; waiting up to {remaining / 60:.0f} more minutes for it to end', flush=True)
                 try:
                     docker('wait', *held, capture_output=True, timeout=remaining)
                 except subprocess.TimeoutExpired:
                     pass
-            else:
+                continue
+            if ended != stuck:
+                stuck, since = ended, time.monotonic()
+            if time.monotonic() - since < REMOVAL_GRACE:
                 time.sleep(min(0.2, remaining))
+                continue
+            # Labelled or not: nothing runs in it, and a run that is starting does not stay Created that long.
+            print(f'The ended container {NAME} was not removed in {REMOVAL_GRACE:g} s; removing it', flush=True)
+            docker('rm', '--force', *ended, capture_output=True)
+            stuck = None
         code = docker('run', '--rm', '--init', '--name', NAME, *mounts, *limits,
                       '--env', f'ELARNI_COMMIT={commit}', '--env', 'MISE_YES=1', '--env', 'GOFLAGS=-count=1', '--env', 'ANDROID_HOME=/opt/android-sdk',
                       image, 'bash', '-c', PREPARE, 'bash', *command).returncode
