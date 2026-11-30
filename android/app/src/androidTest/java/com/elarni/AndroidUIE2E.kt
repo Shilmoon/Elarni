@@ -994,10 +994,13 @@ class AndroidUIE2E {
         ui.onNode(note).assertIsDisplayed()
         list.performScrollToNode(search)
         ui.onNode(search).performTextReplacement("com.example.elarni.nothing.matches")
-        ui.waitUntil(5_000) { ui.onAllNodesWithText("No apps match your search.").fetchSemanticsNodes().isNotEmpty() }
+        // Under the keyboard of a small screen the line below the results is not composed until the list scrolls to it.
+        dismissKeyboard()
+        val noMatch = hasText("No apps match your search.")
+        ui.waitUntil(5_000) { runCatching { list.performScrollToNode(noMatch) }.isSuccess }
+        ui.onNode(noMatch).assertIsDisplayed()
         list.performScrollToNode(note)
         ui.onNode(note).assertIsDisplayed()
-        dismissKeyboard()
         click("Cancel")
         call("settings", obj("settings" to obj("perAppMode" to "bypass", "perAppProcesses" to JSONArray(listOf(shared.string("package"), alone.string("package"))), "xrayTunEnabled" to true)))
         click("Per-app routing")

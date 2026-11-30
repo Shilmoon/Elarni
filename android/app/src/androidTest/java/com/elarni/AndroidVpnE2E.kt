@@ -730,15 +730,19 @@ class AndroidVpnE2E {
                     call("approveSource", obj("token" to call("import", obj("text" to feed.url)).getJSONObject("warning").getString("token")))
                     val subscription = snapshot().sources.single { it.string("url") == feed.url }.getString("id")
                     val fed = snapshot().source(subscription).objects("nodes").single().getString("id")
-                    call("settings", obj("settings" to obj("perAppTargets" to obj("com.elarni.traffic.a" to "node:$fed"))))
+                    // App a through a server enters the tunnel; b, listed with no target, keeps it split for lockdown to break.
+                    call("settings", obj("settings" to obj("perAppProcesses" to JSONArray(listOf("com.elarni.traffic.a", "com.elarni.traffic.b")),
+                        "perAppTargets" to obj("com.elarni.traffic.a" to "node:$fed"))))
                     // Another address, so the refresh pairs no server with the app's: it takes it.
                     feed.body = "socks://127.0.0.1:${replacement.port}#Feed%20other%20server"
                     call("refresh", obj("id" to subscription))
                     assertTrue(snapshot().source(subscription).objects("nodes").none { it.string("id") == fed })
                     assertEquals("connected", repo.state.value.connection)
+                    assertTrue("The tunnel leaves b out", service.splitsApps)
                     val events = repo.state.value.event
                     service.readLockdown = { true }
-                    runCatching { ui.waitUntil(10_000) { repo.state.value.connection == "failed" } }
+                    // The state says Failed just before the failure is reported.
+                    runCatching { ui.waitUntil(10_000) { repo.state.value.connection == "failed" && repo.state.value.error != null } }
                     assertEquals("The old split does not fit lockdown", "failed", repo.state.value.connection)
                     assertEquals("per_app_target_missing", repo.state.value.error)
                     assertEquals("The failure names the app", listOf("com.elarni.traffic.a"), repo.state.value.eventApps)
@@ -746,7 +750,7 @@ class AndroidVpnE2E {
                     assertEquals("Reported once", events + 1, repo.state.value.event)
                     assertEquals("failed", repo.state.value.connection)
                     // A change that drops the target builds the tunnel for lockdown.
-                    call("settings", obj("settings" to obj("perAppTargets" to JSONObject())))
+                    call("settings", obj("settings" to obj("perAppProcesses" to JSONArray(listOf("com.elarni.traffic.a")), "perAppTargets" to JSONObject())))
                     ui.waitUntil(10_000) { repo.state.value.connection == "connected" && !service.splitsApps }
                     call("deleteSource", obj("id" to subscription))
                     service.readLockdown = { false }
