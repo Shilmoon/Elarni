@@ -50,6 +50,12 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
   folder, a deeper folder beats the folder around it, and the program itself beats the rule of
   what started it, whatever the order of the list and of setting targets. See "When two rules
   match one program" in `docs/PER_APP_ROUTING.md`.
+- **Per-app routing: more changes apply without a restart.** On Windows and Linux, giving an
+  app that had a server another one, taking an app's server away while a later app in the list
+  had one, switching **Include programs it starts** on an app with a server, or changing a local
+  proxy's port restarted the tunnel and cut every app's connections (9.7 s on Ubuntu), because
+  the servers and proxies the apps use were numbered in the list's order. They are now named
+  after their settings, so these changes go to the running tunnel like other per-app changes.
 - For contributors: the path-change burst tests of Hysteria, gRPC and TUIC
   (`TestBurstOfPathChangesRetiresOnceMore`) no longer fail on a runner whose timers run late.
   They sent ten signals over 90% of one check whatever the time taken, and a signal sent after

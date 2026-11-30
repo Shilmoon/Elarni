@@ -334,8 +334,17 @@ fn per_app_runtime(targets: Value) -> RuntimeOptions {
 }
 
 fn compile_per_app(runtime: &RuntimeOptions) -> Result<Value, crate::compiler::CompileError> {
-    let profile = json!({"outbounds":[node("proxy", "edge.example.com"),
-        {"tag":"direct", "protocol":"freedom", "settings":{}}]});
+    compile_per_app_profile(
+        json!({"outbounds":[node("proxy", "edge.example.com"),
+            {"tag":"direct", "protocol":"freedom", "settings":{}}]}),
+        runtime,
+    )
+}
+
+fn compile_per_app_profile(
+    profile: Value,
+    runtime: &RuntimeOptions,
+) -> Result<Value, crate::compiler::CompileError> {
     let result = compile_profile(
         profile,
         None,
@@ -379,17 +388,27 @@ fn per_app_targets_that_are_the_same_share_one_outbound() {
         })
         .map(|rule| (&rule["process"], rule["outboundTag"].as_str().unwrap()))
         .collect();
+    let processes: Vec<&Value> = listed.iter().map(|(processes, _)| *processes).collect();
     assert_eq!(
-        listed,
+        processes,
         [
-            (&json!(["curl"]), "elarni-app-0"),
-            // The same address over another protocol is another target.
-            (&json!(["game.exe"]), "elarni-app-2"),
-            (&json!(["telegram"]), "elarni-app-1"),
-            (&json!(["browser"]), "elarni-app-0"),
-            (&json!(["steam"]), "elarni-app-1"),
+            &json!(["curl"]),
+            &json!(["game.exe"]),
+            &json!(["telegram"]),
+            &json!(["browser"]),
+            &json!(["steam"]),
         ]
     );
+    let tag = |index: usize| listed[index].1;
+    // curl and browser use one local proxy, telegram and steam one server.
+    assert_eq!(tag(0), tag(3));
+    assert_eq!(tag(2), tag(4));
+    // The same address over another protocol is another target.
+    let mut distinct = vec![tag(0), tag(1), tag(2)];
+    distinct.sort_unstable();
+    distinct.dedup();
+    assert_eq!(distinct.len(), 3, "{listed:?}");
+    // One outbound each, in the order of their tags.
     let app_tags: Vec<&str> = config["outbounds"]
         .as_array()
         .unwrap()
@@ -397,7 +416,243 @@ fn per_app_targets_that_are_the_same_share_one_outbound() {
         .filter_map(|outbound| outbound["tag"].as_str())
         .filter(|tag| tag.starts_with("elarni-app-"))
         .collect();
-    assert_eq!(app_tags, ["elarni-app-0", "elarni-app-1", "elarni-app-2"]);
+    assert_eq!(app_tags, distinct);
+}
+
+/// The outbounds a per-app config adds for its server and local proxy targets, in its order.
+fn per_app_target_outbounds(config: &Value) -> Vec<&Value> {
+    config["outbounds"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|outbound| {
+            outbound["tag"]
+                .as_str()
+                .is_some_and(|tag| tag.starts_with("elarni-app-"))
+        })
+        .collect()
+}
+
+/// The listed per-app rules in the router's order: each rule's programs and its outbound's tag.
+fn per_app_rule_tags(config: &Value) -> Vec<(Value, String)> {
+    after_own_subnet_block(config)
+        .iter()
+        .filter(|rule| {
+            rule["ruleTag"]
+                .as_str()
+                .is_some_and(|tag| tag.starts_with("elarni-per-app-listed-"))
+        })
+        .map(|rule| {
+            (
+                rule["process"].clone(),
+                rule["outboundTag"].as_str().unwrap().to_owned(),
+            )
+        })
+        .collect()
+}
+
+/// The outbound of the listed rule that names `process`.
+fn per_app_outbound_of<'a>(config: &'a Value, process: &str) -> &'a Value {
+    let (_, tag) = per_app_rule_tags(config)
+        .into_iter()
+        .find(|(processes, _)| processes.as_array().unwrap().contains(&json!(process)))
+        .unwrap();
+    config["outbounds"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|outbound| outbound["tag"] == tag.as_str())
+        .unwrap()
+}
+
+fn server_target(process: &str, address: &str) -> Value {
+    json!({"process": process, "target": "server",
+        "server": {"outbounds": [node("proxy", address)]}})
+}
+
+// The running tunnel takes a per-app change without a restart only while every outbound it keeps
+// has the tag and the settings it had (libXray's reload.go). A target's outbound is therefore
+// named after its settings, not after its place in the targets list.
+#[test]
+fn per_app_target_outbounds_do_not_follow_the_targets_order() {
+    let nl = server_target("telegram", "nl.example.com");
+    let de = server_target("steam", "de.example.com");
+    let forward = compile_per_app(&per_app_runtime(json!([nl.clone(), de.clone()]))).unwrap();
+    let reversed = compile_per_app(&per_app_runtime(json!([de, nl]))).unwrap();
+    assert_eq!(per_app_target_outbounds(&forward).len(), 2);
+    assert_eq!(forward["outbounds"], reversed["outbounds"]);
+    assert_eq!(per_app_rule_tags(&forward), per_app_rule_tags(&reversed));
+    assert_eq!(forward, reversed);
+}
+
+// An app that loses its server target leaves the other apps' servers as they were.
+#[test]
+fn removing_a_per_app_target_keeps_the_other_targets_outbound() {
+    let nl = server_target("telegram", "nl.example.com");
+    let de = server_target("steam", "de.example.com");
+    let both = compile_per_app(&per_app_runtime(json!([nl, de.clone()]))).unwrap();
+    let second = compile_per_app(&per_app_runtime(json!([de]))).unwrap();
+    assert_eq!(
+        per_app_outbound_of(&both, "steam"),
+        per_app_outbound_of(&second, "steam")
+    );
+    let removed = &per_app_outbound_of(&both, "telegram")["tag"];
+    assert_eq!(per_app_target_outbounds(&second).len(), 1);
+    assert!(
+        second["outbounds"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|outbound| outbound["tag"] != *removed)
+    );
+}
+
+// A local proxy on another port is another outbound; the running tunnel adds it and closes the
+// old one, and the other targets keep theirs.
+#[test]
+fn a_per_app_proxy_on_another_port_gets_another_outbound() {
+    let proxy = |port: u16| json!({"process": "curl", "target": "proxy", "proxy": format!("socks://127.0.0.1:{port}")});
+    let nl = server_target("telegram", "nl.example.com");
+    let de = server_target("steam", "de.example.com");
+    let before = compile_per_app(&per_app_runtime(json!([
+        proxy(1088),
+        nl.clone(),
+        de.clone()
+    ])))
+    .unwrap();
+    let after = compile_per_app(&per_app_runtime(json!([proxy(1089), nl, de]))).unwrap();
+    let (old, new) = (
+        per_app_outbound_of(&before, "curl"),
+        per_app_outbound_of(&after, "curl"),
+    );
+    assert_eq!(new["settings"]["servers"][0]["port"], 1089);
+    assert_ne!(old["tag"], new["tag"]);
+    assert!(
+        after["outbounds"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|outbound| outbound["tag"] != old["tag"])
+    );
+    for process in ["telegram", "steam"] {
+        assert_eq!(
+            per_app_outbound_of(&before, process),
+            per_app_outbound_of(&after, process),
+            "{process}"
+        );
+    }
+}
+
+// "Include programs it starts" turns an app's rule X into "children:X", and the editor moves the
+// rule's target to the end of the targets (per_app_routing.dart _replaceRule), behind another
+// app's. The server keeps its outbound.
+#[test]
+fn including_the_programs_an_app_starts_keeps_its_servers_outbound() {
+    let nl = |app: &str| server_target(app, "nl.example.com");
+    let de = server_target("/usr/bin/app", "de.example.com");
+    let runtime = |processes: [&str; 2], targets: Value| -> RuntimeOptions {
+        serde_json::from_value(json!({"perAppMode": "bypass",
+            "perAppProcesses": processes, "perAppTargets": targets}))
+        .unwrap()
+    };
+    let own = compile_per_app(&runtime(
+        ["/opt/x", "/usr/bin/app"],
+        json!([nl("/opt/x"), de.clone()]),
+    ))
+    .unwrap();
+    let children = compile_per_app(&runtime(
+        ["children:/opt/x", "/usr/bin/app"],
+        json!([de, nl("children:/opt/x")]),
+    ))
+    .unwrap();
+    assert_eq!(
+        per_app_target_outbounds(&own),
+        per_app_target_outbounds(&children)
+    );
+    let tag_of = |config: &Value, process: &str| {
+        per_app_outbound_of(config, process)["tag"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    let server = tag_of(&own, "/opt/x");
+    assert_eq!(tag_of(&children, "/opt/x"), server);
+    assert_eq!(tag_of(&children, "children:/opt/x"), server);
+    assert_eq!(
+        tag_of(&children, "/usr/bin/app"),
+        tag_of(&own, "/usr/bin/app")
+    );
+    assert_ne!(tag_of(&own, "/usr/bin/app"), server);
+}
+
+// The tag is "elarni-app-" and 16 hex digits of the outbound's FNV-1a hash without its tag,
+// over its JSON with the keys in order; the outbounds follow in the order of their tags.
+#[test]
+fn per_app_target_outbounds_are_named_after_their_settings() {
+    use crate::compiler::fnv1a_64;
+    // The reference values of 64-bit FNV-1a.
+    assert_eq!(fnv1a_64(b""), 0xcbf2_9ce4_8422_2325);
+    assert_eq!(fnv1a_64(b"a"), 0xaf63_dc4c_8601_ec8c);
+    assert_eq!(fnv1a_64(b"foobar"), 0x8594_4171_f739_67e8);
+    let config = compile_per_app(&per_app_runtime(json!([
+        server_target("telegram", "nl.example.com"),
+        server_target("steam", "de.example.com"),
+        {"process": "curl", "target": "proxy", "proxy": "socks://127.0.0.1:1088"},
+    ])))
+    .unwrap();
+    let outbounds = per_app_target_outbounds(&config);
+    assert_eq!(outbounds.len(), 3);
+    let tags: Vec<&str> = outbounds
+        .iter()
+        .map(|outbound| outbound["tag"].as_str().unwrap())
+        .collect();
+    assert!(tags.is_sorted(), "{tags:?}");
+    for outbound in outbounds {
+        let tag = outbound["tag"].as_str().unwrap();
+        let id = tag.strip_prefix("elarni-app-").unwrap();
+        assert!(
+            id.len() == 16 && id.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')),
+            "{tag}"
+        );
+        let mut settings = outbound.clone();
+        settings.as_object_mut().unwrap().remove("tag");
+        assert_eq!(
+            id,
+            format!("{:016x}", fnv1a_64(settings.to_string().as_bytes()))
+        );
+    }
+    // Two servers are two names.
+    assert_ne!(
+        per_app_outbound_of(&config, "telegram")["tag"],
+        per_app_outbound_of(&config, "steam")["tag"]
+    );
+}
+
+// A name the config already holds is not taken: the outbound gets the first free "-1", "-2", ...
+#[test]
+fn a_per_app_target_name_the_config_holds_gets_a_suffix() {
+    let runtime = per_app_runtime(json!([server_target("telegram", "nl.example.com")]));
+    let profile = |names: &[String]| {
+        let hosts: serde_json::Map<String, Value> = names
+            .iter()
+            .map(|name| (name.clone(), json!("192.0.2.1")))
+            .collect();
+        json!({"outbounds": [node("proxy", "edge.example.com"),
+                {"tag": "direct", "protocol": "freedom", "settings": {}}],
+            "dns": {"servers": ["192.0.2.53"], "hosts": hosts}})
+    };
+    let plain = compile_per_app_profile(profile(&[]), &runtime).unwrap();
+    let outbound = per_app_outbound_of(&plain, "telegram");
+    let tag = outbound["tag"].as_str().unwrap().to_owned();
+    let taken = compile_per_app_profile(profile(std::slice::from_ref(&tag)), &runtime).unwrap();
+    let both =
+        compile_per_app_profile(profile(&[tag.clone(), format!("{tag}-1")]), &runtime).unwrap();
+    for (config, expected) in [(&taken, format!("{tag}-1")), (&both, format!("{tag}-2"))] {
+        let mut renamed = per_app_outbound_of(config, "telegram").clone();
+        assert_eq!(renamed["tag"], expected.as_str());
+        renamed["tag"] = json!(tag);
+        assert_eq!(&renamed, outbound);
+    }
 }
 
 // Xray refuses a config with two rules of one tag, and the connections view and the live rule

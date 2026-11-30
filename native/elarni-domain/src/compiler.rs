@@ -1233,6 +1233,13 @@ pub(crate) fn close_with_app(config: &mut Value) {
 /// rule reload (libXray's opened.go) tell a per-app decision by it.
 pub(crate) const PER_APP_RULE_PREFIX: &str = "elarni-per-app-";
 
+/// 64-bit FNV-1a, which names a per-app target's outbound after its settings.
+pub(crate) fn fnv1a_64(bytes: &[u8]) -> u64 {
+    bytes.iter().fold(0xcbf2_9ce4_8422_2325, |hash, byte| {
+        (hash ^ u64::from(*byte)).wrapping_mul(0x0100_0000_01b3)
+    })
+}
+
 /// `prefix` names this config's own direct and block outbounds.
 pub(crate) fn apply_per_app_routing(
     config: &mut Value,
@@ -1311,7 +1318,9 @@ pub(crate) fn apply_per_app_routing(
         PerAppMode::ProxyOnly => (reentry.as_str(), direct_tag.as_str()),
         PerAppMode::Off => unreachable!(),
     };
-    // Each target's outbound tag; the servers and proxies are numbered in the targets' order.
+    // Each target's outbound tag. A server or proxy is named after its settings, not its place in
+    // the targets: the running tunnel takes a per-app change without a restart only while every
+    // outbound it keeps has the tag and settings it had (libXray's reload.go routingDiff).
     let mut extra = Vec::new();
     let mut tags: BTreeMap<&str, String> = BTreeMap::new();
     for item in &runtime.per_app_targets {
@@ -1330,8 +1339,15 @@ pub(crate) fn apply_per_app_routing(
                 match found {
                     Some((tag, _)) => tag.clone(),
                     None => {
-                        let tag = (0..)
-                            .map(|index| format!("{prefix}app-{index}"))
+                        // The JSON text has its keys in order (serde_json without preserve_order).
+                        let named = format!(
+                            "{prefix}app-{:016x}",
+                            fnv1a_64(outbound.to_string().as_bytes())
+                        );
+                        // A name the config holds, or a hash another target's settings share,
+                        // takes the first free suffix, so two outbounds never share a tag.
+                        let tag = std::iter::once(named.clone())
+                            .chain((1..).map(|index| format!("{named}-{index}")))
                             .find(|tag| {
                                 !serialized.contains(&format!("\"{tag}\""))
                                     && extra.iter().all(|(used, _)| used != tag)
@@ -1346,6 +1362,8 @@ pub(crate) fn apply_per_app_routing(
         };
         tags.insert(&item.process, tag);
     }
+    // In the order of their tags, whatever the order of the targets.
+    extra.sort_by(|(left, _), (right, _)| left.cmp(right));
     // The router takes the first rule that matches, so the more specific rule comes first,
     // whatever the order of the list and of the targets. First the rules that match a program by
     // itself (its name, path or folder), then the "children:" rules, which match it through what

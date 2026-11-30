@@ -169,10 +169,11 @@ without a target of its own takes the mode's and still beats a broader rule with
 ## Changing the rules while connected
 
 On Windows and Linux a change of the mode, the app list or an app's target goes to the
-running tunnel, which is not restarted: other apps' connections are not cut. The tunnel does
-restart when the change gives another server to an app that already had one, or takes away a
-server that an earlier app in the list used: the servers the apps use are numbered in order,
-and the running tunnel cannot renumber them.
+running tunnel, which is not restarted: other apps' connections are not cut. That includes
+giving an app another server or local proxy, taking an app's server away, switching **Include
+programs it starts**, and changing a local proxy's port: each server and local proxy the apps
+use is named after its settings, so the running tunnel adds the new ones and closes the ones
+no app uses any more, and the others stay as they are.
 
 A connection that is already open keeps the route it was given; the app's next connection
 follows the new rules, so restart the app, or let it reconnect, to move what it has open. An

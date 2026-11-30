@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -172,5 +173,96 @@ func TestReloadRoutingReplacesRulesAndTheirOutbounds(t *testing.T) {
 	}
 	if err := ReloadRouting(config(port, direct, "")); err == nil {
 		t.Fatal("a stopped core took a reload")
+	}
+}
+
+// The compiler names a per-app target's outbound after its settings: "elarni-app-" and 16 hex
+// digits of their hash (compiler.rs apply_per_app_routing), in the order of the tags. An app that
+// loses its server, an app whose "Include programs it starts" is switched on, and a local proxy
+// on another port then only add and remove outbounds, which the running core takes. Numbered in
+// the targets' order, the same changes gave a kept tag other settings, which needs a restart.
+func TestReloadRoutingTakesPerAppTargetChanges(t *testing.T) {
+	port := freePort(t)
+	config := func(outbounds []string, rules ...string) string {
+		return fmt.Sprintf(`{"log":{"loglevel":"none"},
+			"inbounds":[{"tag":"in","listen":"127.0.0.1","port":%d,"protocol":"socks","settings":{"auth":"noauth"}}],
+			"outbounds":[%s],"routing":{"domainStrategy":"AsIs","rules":[%s]}}`,
+			port, strings.Join(append([]string{`{"tag":"elarni-direct","protocol":"freedom"}`}, outbounds...), ","),
+			strings.Join(rules, ","))
+	}
+	server := func(tag string, serverPort int) string {
+		return fmt.Sprintf(`{"tag":%q,"protocol":"vless","settings":{"address":"127.0.0.1","port":%d,`+
+			`"id":"00000000-0000-4000-8000-000000000001","encryption":"none"}}`, tag, serverPort)
+	}
+	proxy := func(tag string, proxyPort int) string {
+		return fmt.Sprintf(`{"tag":%q,"protocol":"socks","settings":{"servers":[{"address":"127.0.0.1","port":%d}]}}`, tag, proxyPort)
+	}
+	rule := func(index int, process, tag string) string {
+		return fmt.Sprintf(`{"ruleTag":"elarni-per-app-listed-%d","inboundTag":["in"],"process":[%q],"outboundTag":%q}`,
+			index, process, tag)
+	}
+	// Two servers and a local proxy on two ports, by their names.
+	const proxy1088, first, second, proxy1089 = "elarni-app-1b9c4e7a02d6f835", "elarni-app-3f6e0a2c9b7d1458",
+		"elarni-app-a4d21c8e5f093b76", "elarni-app-e07f5b3d8a1c6294"
+	tests := []struct {
+		name           string
+		before, after  string
+		added, removed []string
+		// The same change with the tags numbered in the targets' order.
+		numberedBefore, numberedAfter string
+	}{
+		{
+			name:    "an app loses its server",
+			before:  config([]string{server(first, 1), server(second, 2)}, rule(0, "telegram", first), rule(1, "steam", second)),
+			after:   config([]string{server(second, 2)}, rule(0, "steam", second)),
+			removed: []string{first},
+			numberedBefore: config([]string{server("elarni-app-0", 1), server("elarni-app-1", 2)},
+				rule(0, "telegram", "elarni-app-0"), rule(1, "steam", "elarni-app-1")),
+			numberedAfter: config([]string{server("elarni-app-0", 2)}, rule(0, "steam", "elarni-app-0")),
+		},
+		{
+			// The rule "/opt/x" becomes "children:/opt/x", and the editor moves its target to the
+			// end of the targets (per_app_routing.dart _replaceRule), after "/usr/bin/app"'s.
+			name:   "an app includes the programs it starts",
+			before: config([]string{server(first, 1), server(second, 2)}, rule(0, "/opt/x", first), rule(1, "/usr/bin/app", second)),
+			after: config([]string{server(first, 1), server(second, 2)},
+				rule(0, "/opt/x", first), rule(1, "/usr/bin/app", second), rule(2, "children:/opt/x", first)),
+			numberedBefore: config([]string{server("elarni-app-0", 1), server("elarni-app-1", 2)},
+				rule(0, "/opt/x", "elarni-app-0"), rule(1, "/usr/bin/app", "elarni-app-1")),
+			numberedAfter: config([]string{server("elarni-app-0", 2), server("elarni-app-1", 1)},
+				rule(0, "/opt/x", "elarni-app-1"), rule(1, "/usr/bin/app", "elarni-app-0"), rule(2, "children:/opt/x", "elarni-app-1")),
+		},
+		{
+			name:    "a local proxy on another port",
+			before:  config([]string{proxy(proxy1088, 1088), server(first, 1)}, rule(0, "curl", proxy1088), rule(1, "telegram", first)),
+			after:   config([]string{server(first, 1), proxy(proxy1089, 1089)}, rule(0, "curl", proxy1089), rule(1, "telegram", first)),
+			added:   []string{proxy1089},
+			removed: []string{proxy1088},
+			numberedBefore: config([]string{proxy("elarni-app-0", 1088), server("elarni-app-1", 1)},
+				rule(0, "curl", "elarni-app-0"), rule(1, "telegram", "elarni-app-1")),
+			numberedAfter: config([]string{proxy("elarni-app-0", 1089), server("elarni-app-1", 1)},
+				rule(0, "curl", "elarni-app-0"), rule(1, "telegram", "elarni-app-1")),
+		},
+	}
+	if err := RunXrayFromJSON(tests[0].before); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = StopXray() })
+	for _, test := range tests {
+		change, err := routingDiff(test.before, test.after)
+		if err != nil || !slices.Equal(change.added, test.added) || !slices.Equal(change.removed, test.removed) {
+			t.Errorf("%s: change %+v, %v; want added %v, removed %v", test.name, change, err, test.added, test.removed)
+		}
+		for _, next := range []string{test.before, test.after} {
+			if err := ReloadRouting(next); err != nil {
+				t.Fatalf("%s: %v", test.name, err)
+			}
+		}
+		if err := ReloadRouting(test.numberedBefore); err != nil {
+			t.Fatalf("%s, numbered: %v", test.name, err)
+		}
+		if err := ReloadRouting(test.numberedAfter); !errors.Is(err, ErrRestartNeeded) {
+			t.Errorf("%s, numbered: %v, want a restart", test.name, err)
+		}
 	}
 }
