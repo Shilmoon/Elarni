@@ -1370,6 +1370,12 @@ abstract class AppLocalizations {
   /// **'Each app can connect directly, follow your routing rules, be blocked, use a server from any subscription, or use a local SOCKS5 or HTTP proxy such as ByeByeDPI. VPN traffic only; DNS and local proxy rules are unchanged.'**
   String get perAppTargetsHelp;
 
+  /// No description provided for @perAppRoutesNarrowed.
+  ///
+  /// In en, this message translates to:
+  /// **'Included routes are narrowed: Block and server targets apply only to destinations inside that list.'**
+  String get perAppRoutesNarrowed;
+
   /// No description provided for @targetDirect.
   ///
   /// In en, this message translates to:
@@ -1531,6 +1537,12 @@ abstract class AppLocalizations {
   /// In en, this message translates to:
   /// **'Server · {name}'**
   String targetServer(Object name);
+
+  /// No description provided for @serverInSubscription.
+  ///
+  /// In en, this message translates to:
+  /// **'{name} ({subscription})'**
+  String serverInSubscription(String name, String subscription);
 
   /// No description provided for @targetLocalProxy.
   ///
@@ -5875,6 +5887,18 @@ abstract class AppLocalizations {
   /// In en, this message translates to:
   /// **'Through a server'**
   String get perAppConnectionProxy;
+
+  /// No description provided for @perAppConnectionServer.
+  ///
+  /// In en, this message translates to:
+  /// **'Through {name}'**
+  String perAppConnectionServer(String name);
+
+  /// No description provided for @perAppConnectionLocalProxy.
+  ///
+  /// In en, this message translates to:
+  /// **'Through the proxy {address}'**
+  String perAppConnectionLocalProxy(String address);
 
   /// No description provided for @perAppConnectionBlocked.
   ///

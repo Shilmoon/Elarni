@@ -334,6 +334,7 @@
   "addApps": "Add apps",
   "saveChanges": "Save changes",
   "perAppTargetsHelp": "Each app can connect directly, follow your routing rules, be blocked, use a server from any subscription, or use a local SOCKS5 or HTTP proxy such as ByeByeDPI. VPN traffic only; DNS and local proxy rules are unchanged.",
+  "perAppRoutesNarrowed": "Included routes are narrowed: Block and server targets apply only to destinations inside that list.",
   "targetDirect": "Direct",
   "targetFollowRouting": "Follow routing rules",
   "otherApps": "Other apps",
@@ -379,6 +380,17 @@
     "placeholders": {
       "name": {
         "type": "Object"
+      }
+    }
+  },
+  "serverInSubscription": "{name} ({subscription})",
+  "@serverInSubscription": {
+    "placeholders": {
+      "name": {
+        "type": "String"
+      },
+      "subscription": {
+        "type": "String"
       }
     }
   },
@@ -1899,6 +1911,22 @@
   "perAppConnectionNoApp": "App not looked up",
   "perAppConnectionDirect": "Direct",
   "perAppConnectionProxy": "Through a server",
+  "perAppConnectionServer": "Through {name}",
+  "@perAppConnectionServer": {
+    "placeholders": {
+      "name": {
+        "type": "String"
+      }
+    }
+  },
+  "perAppConnectionLocalProxy": "Through the proxy {address}",
+  "@perAppConnectionLocalProxy": {
+    "placeholders": {
+      "address": {
+        "type": "String"
+      }
+    }
+  },
   "perAppConnectionBlocked": "Blocked",
   "perAppConnectionDns": "DNS",
   "perAppConnectionRouting": "Routing",

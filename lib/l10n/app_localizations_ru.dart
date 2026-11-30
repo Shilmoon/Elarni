@@ -776,6 +776,10 @@ class AppLocalizationsRu extends AppLocalizations {
       'Каждое приложение может подключаться напрямую, идти по вашим правилам маршрутизации, быть заблокированным, использовать сервер из любой подписки или локальный SOCKS5- или HTTP-прокси, например ByeByeDPI. Только трафик VPN; правила DNS и локального прокси не меняются.';
 
   @override
+  String get perAppRoutesNarrowed =>
+      'Список включённых маршрутов сужен: «Блокировать» и целевые серверы действуют только для адресов из этого списка.';
+
+  @override
   String get targetDirect => 'Напрямую';
 
   @override
@@ -872,6 +876,11 @@ class AppLocalizationsRu extends AppLocalizations {
   @override
   String targetServer(Object name) {
     return 'Сервер · $name';
+  }
+
+  @override
+  String serverInSubscription(String name, String subscription) {
+    return '$name ($subscription)';
   }
 
   @override
@@ -3536,6 +3545,16 @@ class AppLocalizationsRu extends AppLocalizations {
 
   @override
   String get perAppConnectionProxy => 'Через сервер';
+
+  @override
+  String perAppConnectionServer(String name) {
+    return 'Через $name';
+  }
+
+  @override
+  String perAppConnectionLocalProxy(String address) {
+    return 'Через прокси $address';
+  }
 
   @override
   String get perAppConnectionBlocked => 'Заблокировано';

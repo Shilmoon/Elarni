@@ -73,6 +73,11 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
   Windows service host (`svchost.exe`) whose service is not named. The rule it added was the
   host's path, which took every Windows service; the row now says to add the service itself
   from Add apps. A host named after its one service still adds that service.
+- Desktop per-app routing names the server or local proxy that an app's saved target sent a
+  connection through in Recent connections, where it said only "Through a server". Servers of
+  one name from different subscriptions show the subscription in the target menu, where they
+  were the same choice twice. The editor says when a narrowed Included routes list keeps Block
+  and server targets from applying to other destinations.
 - For contributors: the path-change burst tests of Hysteria, gRPC and TUIC
   (`TestBurstOfPathChangesRetiresOnceMore`) no longer fail on a runner whose timers run late.
   They sent ten signals over 90% of one check whatever the time taken, and a signal sent after

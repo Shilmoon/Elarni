@@ -402,8 +402,8 @@ class PerAppRoutingEditor extends StatefulWidget {
   final TunnelSettings settings;
   final bool windows, linux, enabled;
 
-  /// The servers an app can be sent through, as (ID, name).
-  final List<(String, String)> servers;
+  /// The servers an app can be sent through, as (ID, name, subscription name).
+  final List<(String, String, String)> servers;
   final Future<void> Function(TunnelSettings) onSave;
   final Widget? advancedRoutes;
   final PerAppRoutingDraft? draft;
@@ -1173,8 +1173,33 @@ class _PerAppRoutingEditorState extends State<PerAppRoutingEditor> {
         'block' => l10n.perAppConnectionBlocked,
         'dns' => l10n.perAppConnectionDns,
         'routing' => l10n.perAppConnectionRouting,
+        'proxy' => _chosenThrough(connection) ?? l10n.perAppConnectionProxy,
         _ => l10n.perAppConnectionProxy,
       };
+
+  // The outbound of a per-app server or local proxy target: elarni-app-...,
+  // or elarni<N>-app-... beside a routing profile's own elarni- tags.
+  static final _perAppOutbound = RegExp(r'^elarni\d*-app-');
+
+  // What a per-app outbound took a connection through, as the saved rules
+  // covering its program chose; null unless they name one known server or a
+  // proxy. The main server's outbound says nothing of a target.
+  String? _chosenThrough(RecentConnection connection) {
+    if (!_perAppOutbound.hasMatch(connection.outbound)) return null;
+    final saved = widget.settings;
+    final chosen = {
+      for (final rule in saved.perAppProcesses)
+        if (_covers(rule, connection)) saved.perAppTargets[rule] ?? '',
+    };
+    if (chosen.length != 1) return null;
+    final target = chosen.single;
+    if (target.startsWith('proxy:')) {
+      return l10n.perAppConnectionLocalProxy(_proxyAddress(target));
+    }
+    if (!target.startsWith('node:')) return null;
+    final name = _serverName(target.substring(5));
+    return name == null ? null : l10n.perAppConnectionServer(name);
+  }
 
   Widget _connectionRow(RecentConnection connection) {
     final subtle = TextStyle(
@@ -1408,16 +1433,43 @@ class _PerAppRoutingEditorState extends State<PerAppRoutingEditor> {
     'routing' => l10n.targetFollowRouting,
     'block' => l10n.targetBlock,
     final value when value.startsWith('proxy:') => l10n.targetLocalProxy(
-      Uri.tryParse(value.substring(6))?.authority ?? value.substring(6),
+      _proxyAddress(value),
     ),
-    final value when value.startsWith('node:') =>
-      widget.servers
-              .where((server) => server.$1 == value.substring(5))
-              .map((server) => l10n.targetServer(server.$2))
-              .firstOrNull ??
-          l10n.targetMissingServer,
+    final value when value.startsWith('node:') => switch (_serverName(
+      value.substring(5),
+    )) {
+      final name? => l10n.targetServer(name),
+      null => l10n.targetMissingServer,
+    },
     _ => target,
   };
+
+  // A proxy target's host and port.
+  static String _proxyAddress(String target) =>
+      Uri.tryParse(target.substring(6))?.authority ?? target.substring(6);
+
+  // A server's name, with its subscription's when another server offered
+  // has the same name; null for a server not offered.
+  String? _serverName(String id) {
+    final server = widget.servers
+        .where((server) => server.$1 == id)
+        .firstOrNull;
+    if (server == null) return null;
+    final (_, name, subscription) = server;
+    return subscription.isNotEmpty &&
+            widget.servers.where((other) => other.$2 == name).length > 1
+        ? l10n.serverInSubscription(name, subscription)
+        : name;
+  }
+
+  // Whether the VPN takes only some destinations: Block and server targets
+  // act on no other.
+  bool get _routesNarrowed {
+    final routes = {
+      for (final route in draft.settings.includedRoutes) route.trim(),
+    };
+    return !routes.contains('0.0.0.0/0') || !routes.contains('::/0');
+  }
 
   Widget _targetSelect(String process, {double? width = 240}) {
     final current = targets[process] ?? _modeTarget;
@@ -1928,6 +1980,29 @@ class _PerAppRoutingEditorState extends State<PerAppRoutingEditor> {
                 ),
               ],
             ),
+            if (_routesNarrowed) ...[
+              const SizedBox(height: 8),
+              Row(
+                key: const Key('per-app-routes-narrowed'),
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Icon(
+                    CupertinoIcons.info,
+                    size: 16,
+                    color: Theme.of(context).colorScheme.onSurfaceVariant,
+                  ),
+                  const SizedBox(width: 8),
+                  Expanded(
+                    child: Text(
+                      l10n.perAppRoutesNarrowed,
+                      style: TextStyle(
+                        color: Theme.of(context).colorScheme.onSurfaceVariant,
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+            ],
             if (widget.advancedRoutes != null) ...[
               const SizedBox(height: 20),
               widget.advancedRoutes!,

@@ -19,6 +19,8 @@ example ByeByeDPI). Per-app routing covers only traffic that enters the VPN:
   resolver your routing profile sets. On Android, apps kept out of the VPN use the
   system resolver.
 - Apps that use Elarni's own SOCKS or HTTP listener follow normal routing.
+- With a narrowed **Included routes** list, only destinations inside it enter the VPN, so
+  Block and server targets apply only to those; the editor says so under the targets.
 
 Rules match the program's path or name, which any program can copy. In Bypass
 mode, list only apps you trust, by exact path in folders other users can't write.

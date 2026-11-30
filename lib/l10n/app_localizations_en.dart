@@ -770,6 +770,10 @@ class AppLocalizationsEn extends AppLocalizations {
       'Each app can connect directly, follow your routing rules, be blocked, use a server from any subscription, or use a local SOCKS5 or HTTP proxy such as ByeByeDPI. VPN traffic only; DNS and local proxy rules are unchanged.';
 
   @override
+  String get perAppRoutesNarrowed =>
+      'Included routes are narrowed: Block and server targets apply only to destinations inside that list.';
+
+  @override
   String get targetDirect => 'Direct';
 
   @override
@@ -865,6 +869,11 @@ class AppLocalizationsEn extends AppLocalizations {
   @override
   String targetServer(Object name) {
     return 'Server · $name';
+  }
+
+  @override
+  String serverInSubscription(String name, String subscription) {
+    return '$name ($subscription)';
   }
 
   @override
@@ -3474,6 +3483,16 @@ class AppLocalizationsEn extends AppLocalizations {
 
   @override
   String get perAppConnectionProxy => 'Through a server';
+
+  @override
+  String perAppConnectionServer(String name) {
+    return 'Through $name';
+  }
+
+  @override
+  String perAppConnectionLocalProxy(String address) {
+    return 'Through the proxy $address';
+  }
 
   @override
   String get perAppConnectionBlocked => 'Blocked';
