@@ -1,6 +1,7 @@
 package router
 
 import (
+	"io/fs"
 	"path/filepath"
 	"runtime"
 	"strings"
@@ -20,15 +21,15 @@ type linkRule struct {
 	path   string // as written, without a folder rule's last separator: what the disk is asked
 	clean  string // the same as normalPath spells it, cleaned: the rule's path without links
 	folder bool
-	exact  bool
+	// exact takes the path the links lead to as it is written: for an "exact:" rule, and for one
+	// whose path names no build, which the key of where it leads could make broader
+	// (/usr/bin/python3 leads to /usr/bin/python3.12, whose key also names python3.11).
+	exact bool
 
 	target atomic.Pointer[linkTarget] // nil while no link takes the rule elsewhere
 	asked  atomic.Int64               // when the disk was last asked, in Unix nanoseconds
-	// elsewhere is set once the links led off this computer's local disks, which are then not
-	// asked again.
-	elsewhere atomic.Bool
-	// asking is held by the one caller that asks the disk again; the others take the answer that
-	// stands.
+	// asking is held while the disk is asked again, in the background; routing meanwhile takes
+	// the answer that stands.
 	asking sync.Mutex
 }
 
@@ -46,8 +47,8 @@ var ruleLinksFresh = rulePathFresh
 var ruleRealPath = realRulePath
 
 // newLinkRule takes a path rule as written, after "exact:", and its path as normalPath spelled
-// it. The disk is asked at once. Nil for a path it is never asked about: one that is not
-// absolute, one on another computer (UNC) and a disk's root.
+// it. The disk is asked at once, and routing waits for that first answer. Nil for a path it is
+// never asked about: one that is not absolute, one on another computer (UNC) and a disk's root.
 func newLinkRule(rule, path string, exact bool) *linkRule {
 	if !diskRulePath(path) {
 		return nil
@@ -64,7 +65,7 @@ func newLinkRule(rule, path string, exact bool) *linkRule {
 		path:   rule,
 		clean:  normalPath(filepath.Clean(rule), runtime.GOOS),
 		folder: strings.HasSuffix(path, "/"),
-		exact:  exact,
+		exact:  exact || normalPathKey(path, runtime.GOOS) == path,
 	}
 	link.resolve()
 	return link
@@ -83,13 +84,12 @@ func diskRulePath(path string) bool {
 	return strings.HasPrefix(path, "/")
 }
 
-// resolve asks the disk where the rule's links lead.
+// resolve asks the disk where the rule's links lead. Links that led off this computer's local
+// disks are asked about again too, as the others: realRulePath opens nothing there, and an
+// update may point them back.
 func (r *linkRule) resolve() {
-	if !r.elsewhere.Load() {
-		real, elsewhere := ruleRealPath(r.path)
-		r.elsewhere.Store(elsewhere)
-		r.target.Store(r.targetOf(real))
-	}
+	real, _ := ruleRealPath(r.path)
+	r.target.Store(r.targetOf(real))
 	r.asked.Store(time.Now().UnixNano())
 }
 
@@ -114,13 +114,18 @@ func (r *linkRule) targetOf(real string) *linkTarget {
 
 // matches reports a program, by its key and its path as normalPath spelled them, at the path the
 // rule's links lead to. now is when the routing decision started, in Unix nanoseconds. A stale
-// answer is asked again by one caller, and the others take the answer that stands meanwhile.
+// answer is asked again in the background, once at a time, and routing takes the answer that
+// stands meanwhile: it never waits for the disk, which a hung network mount could block.
 func (r *linkRule) matches(key, path string, now int64) bool {
 	if asked := r.asked.Load(); now-asked > int64(ruleLinksFresh) && r.asking.TryLock() {
 		if r.asked.Load() == asked {
-			r.resolve()
+			go func() {
+				defer r.asking.Unlock()
+				r.resolve()
+			}()
+		} else {
+			r.asking.Unlock()
 		}
-		r.asking.Unlock()
 	}
 	target := r.target.Load()
 	switch {
@@ -146,4 +151,79 @@ func RuleLinkTarget(path string) string {
 	}
 	real, _ := ruleRealPath(path)
 	return real
+}
+
+// ruleLinkHops bounds the links followed for one rule's path: more than any install's layout
+// takes, and a loop of links ends there.
+const ruleLinkHops = 40
+
+// localRuleLinks walks a Windows path on a local fixed drive (local) from its drive's root, one
+// name at a time, and puts in place of each link on the way, a symbolic link or a junction, the
+// path it leads to, before anything opens the path: Windows follows the links of a path it opens,
+// and one that leads to a share makes it sign in to that server. lstat tells a name's mode
+// without following it, and readlink a link's target (os.Lstat and os.Readlink, which open the
+// link itself); a name before them is no link, or the link's target took its place, so neither
+// passes through a link. Returns the path without links, with backslashes; elsewhere when a link
+// leads off the local fixed drives, which is not walked further; and "" when a name on the way is
+// gone or cannot be read, or the links take more than ruleLinkHops. Windows' realRulePath walks
+// with it; it opens nothing itself, so tests run it anywhere.
+func localRuleLinks(path string, lstat func(string) (fs.FileMode, error), readlink func(string) (string, error),
+	local func(string) bool) (walked string, elsewhere bool) {
+	path = strings.ReplaceAll(path, "/", `\`)
+	if !local(path) {
+		return "", true
+	}
+	drive, names := path[:2], windowsPathNames(nil, path[3:])
+	joined := func(names []string) string { return drive + `\` + strings.Join(names, `\`) }
+	for i, hops := 0, 0; i < len(names); i++ {
+		at := joined(names[:i+1])
+		mode, err := lstat(at)
+		if err != nil {
+			return "", false
+		}
+		if mode&(fs.ModeSymlink|fs.ModeIrregular) == 0 {
+			continue
+		}
+		target, err := readlink(at)
+		if err != nil {
+			continue // a reparse point that is no link, such as a cloud file: opened where it is
+		}
+		if hops++; hops > ruleLinkHops {
+			return "", false
+		}
+		target = strings.ReplaceAll(target, "/", `\`)
+		switch {
+		case len(target) >= 2 && target[1] == ':', strings.HasPrefix(target, `\\`):
+			// A drive's path, or another computer's or a device's.
+		case strings.HasPrefix(target, `\`):
+			target = drive + target // on the link's own drive
+		default:
+			target = joined(names[:i]) + `\` + target // beside the link
+		}
+		if len(target) < 3 || target[2] != '\\' || !local(target) {
+			return "", true
+		}
+		// The target holds the names that follow the link, and may hold links of its own: walked
+		// again from its drive's root.
+		drive, names = target[:2], windowsPathNames(windowsPathNames(nil, target[3:]), strings.Join(names[i+1:], `\`))
+		i = -1
+	}
+	return joined(names), false
+}
+
+// windowsPathNames adds a path's names, separated by backslashes, to names, as Windows reads them:
+// without empty names and ".", and ".." takes the name before it away.
+func windowsPathNames(names []string, path string) []string {
+	for _, name := range strings.Split(path, `\`) {
+		switch name {
+		case "", ".":
+		case "..":
+			if len(names) > 0 {
+				names = names[:len(names)-1]
+			}
+		default:
+			names = append(names, name)
+		}
+	}
+	return names
 }

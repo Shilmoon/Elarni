@@ -3856,6 +3856,34 @@ fn per_app_named_app_then_path_then_bare_name() {
             (json!(["/opt/python/3.12/bin/python"]), "block"),
         ])
     );
+    // The 1.2.0 image's rule follows updates, so it also matches 2.0.0; the "exact:" rule names
+    // only 2.0.0.
+    for processes in [
+        [
+            "appimage:/opt/apps/App-1.2.0.AppImage",
+            "exact:appimage:/opt/apps/App-2.0.0.AppImage",
+        ],
+        [
+            "exact:appimage:/opt/apps/App-2.0.0.AppImage",
+            "appimage:/opt/apps/App-1.2.0.AppImage",
+        ],
+    ] {
+        assert_eq!(
+            listed_per_app_rules(
+                "bypass",
+                &processes,
+                json!([{"process": "exact:appimage:/opt/apps/App-2.0.0.AppImage", "target": "block"}])
+            ),
+            per_app_rules(&[
+                (
+                    json!(["exact:appimage:/opt/apps/App-2.0.0.AppImage"]),
+                    "block"
+                ),
+                (json!(["appimage:/opt/apps/App-1.2.0.AppImage"]), "direct"),
+            ]),
+            "{processes:?}"
+        );
+    }
 }
 
 // Neighbours with one target share a router rule; the same target after another one is a rule

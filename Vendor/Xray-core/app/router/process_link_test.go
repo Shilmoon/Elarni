@@ -5,6 +5,7 @@ package router
 import (
 	"os"
 	"path/filepath"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -58,6 +59,7 @@ func TestRulesThroughALinkMatchTheProgramItLeadsTo(t *testing.T) {
 	versions := at("Cellar", "app", "1.0.1", "bin", "app")
 	writeProgram(t, versions)
 	link(at("Cellar", "app", "1.0.1"), at("app-current"))
+	link(at("Cellar", "app", "1.0.1"), at("app-1.0")) // a link whose name names a build
 
 	for _, c := range []struct {
 		name string
@@ -81,10 +83,13 @@ func TestRulesThroughALinkMatchTheProgramItLeadsTo(t *testing.T) {
 		{"through a link to nothing", at("dangling", "tool"), program, false},
 		{"a folder linked to nothing", at("dangling") + "/", program, false},
 		{"a link to itself", at("dangling-loop"), program, false},
-		// The rule takes the path the link leads to as it takes its own: by its key, so another
-		// build matches; exact, so only that one.
-		{"another build, by its key", at("app-current", "bin", "app"), at("Cellar", "app", "1.0.2", "bin", "app"), true},
-		{"another build, exact", "exact:" + at("app-current", "bin", "app"), at("Cellar", "app", "1.0.2", "bin", "app"), false},
+		// The rule takes the path the link leads to as it takes its own: by its key when its path
+		// names a build, so another build matches; exact, or naming none, only that one.
+		{"another build, by its key", at("app-1.0", "bin", "app"), at("Cellar", "app", "1.0.2", "bin", "app"), true},
+		{"its build, by its key", at("app-1.0", "bin", "app"), versions, true},
+		{"another build, naming none", at("app-current", "bin", "app"), at("Cellar", "app", "1.0.2", "bin", "app"), false},
+		{"its build, naming none", at("app-current", "bin", "app"), versions, true},
+		{"another build, exact", "exact:" + at("app-1.0", "bin", "app"), at("Cellar", "app", "1.0.2", "bin", "app"), false},
 		{"its build, exact", "exact:" + at("app-current", "bin", "app"), versions, true},
 	} {
 		if got := NewProcessNameMatcher([]string{c.rule}).MatchesProcess(77, filepath.Base(c.path), c.path); got != c.want {
@@ -147,8 +152,7 @@ func TestARuleThroughALinkFollowsItWhenItIsRepointed(t *testing.T) {
 	if !matcher.MatchesProcess(77, "tool", v1) || matcher.MatchesProcess(77, "tool", v2) {
 		t.Fatal("the rule asked the disk again before its answer was stale")
 	}
-	ruleLinksFresh = time.Millisecond
-	time.Sleep(2 * time.Millisecond)
+	refreshLinks(matcher)
 	if matcher.MatchesProcess(77, "tool", v1) || !matcher.MatchesProcess(77, "tool", v2) {
 		t.Fatal("the rule did not follow the link that an update re-pointed")
 	}
@@ -156,7 +160,7 @@ func TestARuleThroughALinkFollowsItWhenItIsRepointed(t *testing.T) {
 	if err := os.Remove(current); err != nil {
 		t.Fatal(err)
 	}
-	time.Sleep(2 * time.Millisecond)
+	refreshLinks(matcher)
 	if matcher.MatchesProcess(77, "tool", v1) || matcher.MatchesProcess(77, "tool", v2) {
 		t.Fatal("the rule matched through a link that is gone")
 	}
@@ -190,7 +194,145 @@ func TestRulesAskTheDiskAboutLinksOnceInAWhile(t *testing.T) {
 	for range 100 {
 		matcher.MatchesProcess(77, "firefox", "/usr/lib/firefox/firefox")
 	}
+	waitForLinks(matcher)
 	if asked.Load() != 6 {
 		t.Fatalf("stale answers were asked again %d times, want once for each rule", asked.Load()-3)
+	}
+}
+
+// waitForLinks waits until the disk has answered every link of a matcher it is being asked about
+// again: whoever asks holds the rule's lock until the answer stands.
+func waitForLinks(m *ProcessNameMatcher) {
+	for ; m != nil; m = m.Ancestors {
+		for _, rule := range m.links {
+			rule.asking.Lock()
+			rule.asking.Unlock()
+		}
+	}
+}
+
+// refreshLinks makes every link answer of a matcher stale, lets a routing decision ask the disk
+// again, as it does in the background, and waits for the answers.
+func refreshLinks(m *ProcessNameMatcher) {
+	for matcher := m; matcher != nil; matcher = matcher.Ancestors {
+		for _, rule := range matcher.links {
+			rule.asked.Store(1)
+			rule.matches("", "", time.Now().UnixNano())
+		}
+	}
+	waitForLinks(m)
+}
+
+// A rule whose path names no build takes the path its link leads to as it is: /usr/bin/python3
+// leads to /usr/bin/python3.12, whose key also names python3.11 and python2.7, programs the rule
+// does not name. A rule whose path names a build takes where its link leads by its key, as it
+// takes its own path.
+func TestARuleThatNamesNoBuildTakesWhereItsLinkLeadsAsItIs(t *testing.T) {
+	links := map[string]string{
+		"/usr/bin/python3":         "/usr/bin/python3.12",
+		"/opt/tool":                "/opt/tool-2.1",
+		"/opt/jdk-21.0.2/bin/java": "/usr/lib/jvm/jdk-21.0.2/bin/java",
+	}
+	previousReal, previousGone := ruleRealPath, rulePathGone
+	ruleRealPath = func(path string) (string, bool) { return links[path], false }
+	// The rules' own paths are there, so no renamed folder is followed.
+	rulePathGone = func(string, bool) bool { return false }
+	t.Cleanup(func() { ruleRealPath, rulePathGone = previousReal, previousGone })
+	for _, c := range []struct {
+		rule, path string
+		want       bool
+	}{
+		{"/usr/bin/python3", "/usr/bin/python3.12", true},
+		{"/usr/bin/python3", "/usr/bin/python3.11", false},
+		{"/usr/bin/python3", "/usr/bin/python2.7", false},
+		{"/usr/bin/python3", "/usr/bin/python3", true},
+		{"/opt/tool/", "/opt/tool-2.1/bin/tool", true},
+		{"/opt/tool/", "/opt/tool-2.2/bin/tool", false},
+		{"/opt/jdk-21.0.2/bin/java", "/usr/lib/jvm/jdk-21.0.3/bin/java", true},
+		{"exact:/opt/jdk-21.0.2/bin/java", "/usr/lib/jvm/jdk-21.0.3/bin/java", false},
+		{"exact:/opt/jdk-21.0.2/bin/java", "/usr/lib/jvm/jdk-21.0.2/bin/java", true},
+	} {
+		if got := NewProcessNameMatcher([]string{c.rule}).MatchesProcess(77, filepath.Base(c.path), c.path); got != c.want {
+			t.Errorf("rule %q matched %q: %v, want %v", c.rule, c.path, got, c.want)
+		}
+	}
+}
+
+// A stale answer about a rule's links is asked again in the background: routing decisions take
+// the answer that stands meanwhile, however long the disk takes, and one asks at a time. Only
+// building the rule waits for the disk.
+func TestRulesAskAboutLinksAgainInTheBackground(t *testing.T) {
+	previousReal, previousFresh, previousGone := ruleRealPath, ruleLinksFresh, rulePathGone
+	t.Cleanup(func() { ruleRealPath, ruleLinksFresh, rulePathGone = previousReal, previousFresh, previousGone })
+	rulePathGone = func(string, bool) bool { return false }
+	const v1, v2 = "/opt/apps/v1/tool", "/opt/apps/v2/tool"
+	ruleRealPath = func(string) (string, bool) { return v1, false }
+	matcher := NewProcessNameMatcher([]string{"/opt/apps/current/tool"})
+	if !matcher.MatchesProcess(77, "tool", v1) {
+		t.Fatal("building the rule did not ask the disk")
+	}
+
+	var asked atomic.Int32
+	release := make(chan struct{})
+	ruleRealPath = func(string) (string, bool) { asked.Add(1); <-release; return v2, false }
+	ruleLinksFresh = 0 // every answer is stale
+	var wrong atomic.Int32
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		var group sync.WaitGroup
+		for range 8 {
+			group.Add(1)
+			go func() {
+				defer group.Done()
+				for range 100 {
+					if !matcher.MatchesProcess(77, "tool", v1) || matcher.MatchesProcess(77, "tool", v2) {
+						wrong.Add(1)
+					}
+				}
+			}()
+		}
+		group.Wait()
+	}()
+	select {
+	case <-done:
+	case <-time.After(10 * time.Second):
+		close(release)
+		t.Fatal("routing decisions waited for the disk")
+	}
+	if wrong.Load() != 0 || asked.Load() != 1 {
+		t.Fatalf("while the disk was asked: %d wrong answers of 800, asked %d times; want the answer that stands and one ask", wrong.Load(), asked.Load())
+	}
+	close(release)
+	waitForLinks(matcher)
+	if matcher.MatchesProcess(77, "tool", v1) || !matcher.MatchesProcess(77, "tool", v2) {
+		t.Error("the answer the disk gave in the background does not stand")
+	}
+	waitForLinks(matcher) // those decisions asked again too
+}
+
+// On Windows a link that leads off the local fixed drives is not opened. Its rule asks again
+// once the answer is stale, as any link's, so an update that points the link back to a local
+// drive is followed.
+func TestALinkThatLedOffTheLocalDrivesIsAskedAgain(t *testing.T) {
+	previousReal, previousFresh, previousGone := ruleRealPath, ruleLinksFresh, rulePathGone
+	t.Cleanup(func() { ruleRealPath, ruleLinksFresh, rulePathGone = previousReal, previousFresh, previousGone })
+	rulePathGone = func(string, bool) bool { return false }
+	ruleLinksFresh = time.Hour
+	var back atomic.Bool
+	ruleRealPath = func(string) (string, bool) {
+		if back.Load() {
+			return "/opt/apps/v2/tool", false
+		}
+		return "", true // off the local fixed drives
+	}
+	matcher := NewProcessNameMatcher([]string{"/opt/apps/current/tool", "children:/opt/apps/current/tool"})
+	if matcher.MatchesProcess(77, "tool", "/opt/apps/v2/tool") {
+		t.Fatal("the rule matched where no link led")
+	}
+	back.Store(true)
+	refreshLinks(matcher)
+	if !matcher.MatchesProcess(77, "tool", "/opt/apps/v2/tool") {
+		t.Fatal("the rule did not follow a link pointed back to a local drive")
 	}
 }

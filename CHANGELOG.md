@@ -83,22 +83,33 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
   Homebrew's `/opt/homebrew/bin/node`, `/usr/bin/python3` on Linux or a Snap's `current`
   matched nothing: in Bypass the app went through the VPN, in Only listed it went direct. Such a
   rule now also matches where the link leads, and follows the link within 15 s when an update
-  points it elsewhere. The rule check counts those programs, says a link that leads nowhere is
-  not found, and marks a macOS command such as `/usr/bin/git`, which runs the tool inside Xcode,
-  as a launcher.
-- **Desktop: a per-app rule no longer takes another year's folder.** A year that ends a folder's
-  name was read as a build number, so a rule for `C:\Users\student-2024\tools\app.exe` also took
-  the same program of the user `student-2025`. A year from 1900 to 2099 is now part of the name:
-  the rule follows the next year's folder only once its own is gone.
+  points it elsewhere; the link is asked about again in the background, so no connection waits
+  for the disk. A rule whose path names no build, such as `/usr/bin/python3`, matches only the
+  program its link leads to (`python3.12`), not `python3.11` beside it. On Windows a link on the
+  rule's path that leads off the local fixed drives is not opened. The rule check counts those
+  programs, says a link that leads nowhere is not found, and marks a macOS command such as
+  `/usr/bin/git`, which runs the tool inside Xcode, and a link to a launcher such as Snap's
+  `/snap/bin/firefox`, which leads to `snap`, as a launcher.
+- **Desktop: a per-app rule no longer takes another user's or another year's folder.** A number
+  that ends a folder's name was read as a build number, so a rule for
+  `C:\Users\student-2024\tools\app.exe` also took the same program of the user `student-2025`.
+  A user's home folder (`/home/<name>`, `/Users/<name>`, `C:\Users\<name>`) is now never read as
+  a build, whatever its digits, and elsewhere a year from 1900 to 2099 after `-`, `.` or `_` is
+  part of the name. The trade: a real build number in that range, such as `app-2024`, is read as
+  a year too, so the rule takes another such folder only once its own is gone, and then any
+  folder of the same shape, not only the next year's.
 - **Linux: an AppImage rule keeps matching after the app updates itself.** An update renames the
   image, `App-1.2.0.AppImage` to `App-1.3.0.AppImage`, and the rule the app list saved matched
   nothing: in Bypass the app went through the VPN, in Only listed it went direct. The rule now
   follows a new version number at once, and another renamed image (`App-5` to `App-6`) once its
-  own file is gone, as a path rule does.
+  own file is gone, as a path rule does; the app list shows the renamed image as the app already
+  listed. **Follow updates** shows on such a rule: switched off, it keeps to that one image.
 - **Windows: a per-app rule for WSL says that it catches none of WSL's traffic.** Linux programs
-  in WSL send their traffic as no Windows program, so a rule for `wsl.exe`, `wslhost.exe` or
-  `wslrelay.exe` matched nothing, without a word. The editor now says so on such a rule and points
-  to the Unidentified traffic row, which routes that traffic.
+  in WSL send their traffic as no Windows program, so a rule for `wsl.exe`, `wslhost.exe`,
+  `wslrelay.exe`, the `vmmem` and `vmmemWSL` processes, WSL's `bash.exe` or a distribution's
+  launcher (`ubuntu.exe`, `debian.exe` and the like) matched nothing, without a word. The editor
+  now says so on such a rule, after what it finds about the path (one that is gone is still not
+  found), and points to the Unidentified traffic row, which routes that traffic.
 - **Windows and Linux: a per-app change while connected also moves the connections already
   open.** An app set to Block, or moved from Direct to a server, kept what it had open on the
   old route until it was restarted. Its open connections are now closed and it reconnects by

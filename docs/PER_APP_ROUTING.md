@@ -49,7 +49,13 @@ This is routing, not a firewall or kill switch.
 A bare name matches in any folder, and a path ending in `/` matches everything
 below it. A path through a link, such as Scoop's `current` folder or Homebrew's
 `/opt/homebrew/bin/node`, also matches the program the link leads to, and follows the link
-within 15 seconds when an update points it elsewhere.
+within 15 seconds when an update points it elsewhere: the link is read again in the
+background, so no connection waits for the disk. Where the link leads is compared as the rule
+is (see below): by its build for a rule whose path names one, as written for an `exact:` rule
+and for one whose path names no build, so `/usr/bin/python3`, a link to `python3.12`, does not
+take `python3.11`. On Windows the links on a rule's path are read one at a time before it is
+opened, and one that leads off the local fixed drives, to a network share or a mapped drive,
+is not followed; the rule follows it again once the link is pointed back to a local drive.
 
 ## Rules and app updates
 
@@ -61,12 +67,16 @@ build, in rules and in running programs alike:
   apps), `Application\131.0.2903.86` (Edge WebView2), `jdk-21.0.2`, `rufus-4.6.exe`;
 - a number of three or more digits that ends a folder's name after a dot, dash or underscore:
   `Battle.net.15173`, but not a year from 1900 to 2099, which is part of the name
-  (`student-2024`);
+  (`Office-2024`). The trade: a real build number in that range is read as a year too, so a
+  rule takes another such folder only once its own is gone, as below;
 - a build's hash that ends a folder's name or is the whole name, eight or more hexadecimal
   characters: Roblox's `version-<hash>`, Visual Studio Code's `<commit>` folder;
 - a Microsoft Store app's package folder, compared as its package family (Windows), a Snap's
   revision (Linux), the hash that starts a Nix store path, and the folder macOS runs a
   quarantined app from (see below).
+
+A user's home folder, the name after `/home/`, `/Users/` or `C:\Users\` (any letter case), is
+never read as a build, whatever its digits: `emp-1234` and `emp-5678` are two users.
 
 So a rule saved for one version of an app matches every version, whichever way it was added:
 from the app list, a file, **Recent connections**, a preset or a pasted profile. A rule saved
@@ -89,8 +99,9 @@ that holds its versions. A rule for a program on a network share is not followed
 
 To name one path and nothing else, write `exact:` before it (**Add apps** › **Edit
 executable rules**):
-`exact:C:\Python\3.12\python.exe`, or `exact:C:\Python\3.12\` for a folder. Such a rule is
-compared as it is written (Windows still ignores the letter case) and follows no update.
+`exact:C:\Python\3.12\python.exe`, or `exact:C:\Python\3.12\` for a folder, and on Linux
+`exact:appimage:<file>` for one AppImage. Such a rule is compared as it is written (Windows
+still ignores the letter case) and follows no update.
 
 On desktop the list shows this choice. A rule's **Details** has **Follow updates** when the
 rule follows: its path names a build, or it took the folder that replaced its own. Turned
@@ -152,8 +163,10 @@ and the app list gives them these rules:
   time it starts. The rule names the image file and matches the programs in its mount,
   not programs it starts from elsewhere, such as a browser it opens. An update that renames
   the image is followed as for a path rule: `App-1.2.0.AppImage` to `App-1.3.0.AppImage` at
-  once, `App-5.AppImage` to `App-6.AppImage` once the rule's own file is gone.
-  `appimage:<folder>/` matches every AppImage in that folder.
+  once, `App-5.AppImage` to `App-6.AppImage` once the rule's own file is gone, and the app
+  list shows the renamed image as the app already listed. **Follow updates** shows on a rule
+  whose file name names a build; turned off, the rule becomes `exact:appimage:<file>`, that one
+  image. `appimage:<folder>/` matches every AppImage in that folder.
 - `service:<name>` (Windows), such as `service:DoSvc` for Delivery Optimization: svchost runs
   most Windows services, so a rule for `svchost.exe` would take all of them. The rule matches
   the process that runs the service. Most PCs run each service in its own process; where
@@ -343,9 +356,10 @@ with the same matcher routing uses, and warns when it may match nothing:
   folders but one that routing does not follow by itself, such as a folder with another name:
   the rule is offered that path;
 - a folder rule lacks its trailing separator, or names a file;
-- the file is a script or a launcher (`.lnk`, `.bat`, a Squirrel app's root `.exe`, or a macOS
+- the file is a script or a launcher (`.lnk`, `.bat`, a Squirrel app's root `.exe`, a macOS
   command such as `/usr/bin/git`, which runs the tool of that name inside Xcode or the Command
-  Line Tools), so another program makes the connections. A rule through a link counts the
+  Line Tools, or on macOS and Linux a link to `snap`, `flatpak` or `env`, such as Snap's
+  `/snap/bin/firefox`), so another program makes the connections. A rule through a link counts the
   program the link leads to; a link that leads nowhere is not found, and one is reported where
   routing does not follow it: an AppImage rule that names a link, or on Windows a link off the
   local fixed drives;
@@ -393,8 +407,11 @@ routing; in **Bypass** it does too. To send it elsewhere, add **Unidentified tra
 from the app list (rule `-1`) and give it a target, such as Direct. Traffic from other
 devices on the network is not an app on this computer and is not affected.
 On Windows, traffic of Linux programs in WSL has no Windows program behind it (measured with WSL
-in NAT mode). Rules for `wsl.exe`, `wslhost.exe` or `wslrelay.exe` do not catch it, the editor
-says so on such a rule, and **Unidentified traffic** is the way to route it.
+in NAT mode). Rules for `wsl.exe`, `wslhost.exe`, `wslrelay.exe`, the `vmmem` and `vmmemWSL`
+processes, WSL's `bash.exe` in Windows' system folder or a distribution's launcher (such as
+`ubuntu.exe` or `debian.exe`) do not catch it. The editor says so on such a rule, after what
+it finds about the rule's path (a path that is gone is still reported), and **Unidentified
+traffic** is the way to route it.
 On Android only listed apps enter the VPN in **Only listed**, so there is nothing to choose.
 
 ## Sharing

@@ -1,6 +1,8 @@
 package router
 
 import (
+	"io/fs"
+	"os"
 	"path/filepath"
 	"strings"
 
@@ -28,13 +30,18 @@ const volumeNameDOS = 0x0
 
 // realRulePath returns the path that a path on a local fixed drive leads to through its links:
 // symbolic links, and directory junctions such as Scoop's current, which filepath.EvalSymlinks
-// leaves as they are since Go 1.23 (a junction is a mount point). Windows follows both as it
-// opens the path and tells the final path of what it opened, in the disk's letter case and with
-// long names. Empty for a path that is gone or cannot be opened; elsewhere is true when the links
-// lead off the local fixed drives.
+// leaves as they are since Go 1.23 (a junction is a mount point). The links are read one by one
+// first (localRuleLinks), so a link that leads off the local fixed drives is not opened, nor what
+// follows it; the path they lead to is then opened, and Windows tells the final path of what it
+// opened, in the disk's letter case and with long names. Empty for a path that is gone or cannot
+// be opened; elsewhere is true when the links lead off the local fixed drives.
 func realRulePath(path string) (real string, elsewhere bool) {
 	if !LocalRulePath(path) {
 		return "", false
+	}
+	path, elsewhere = localRuleLinks(path, linkMode, os.Readlink, LocalRulePath)
+	if path == "" {
+		return "", elsewhere
 	}
 	if len(path) >= 248 { // too long for a folder's name without the prefix, as in Go's os
 		path = `\\?\` + filepath.Clean(path)
@@ -70,4 +77,13 @@ func realRulePath(path string) (real string, elsewhere bool) {
 		return "", true // \\?\UNC\<server>\<share>\..., or a drive that is not fixed
 	}
 	return final, false
+}
+
+// linkMode tells a name's mode without following it, for localRuleLinks.
+func linkMode(path string) (fs.FileMode, error) {
+	info, err := os.Lstat(path)
+	if err != nil {
+		return 0, err
+	}
+	return info.Mode(), nil
 }

@@ -121,8 +121,8 @@ final class PerAppProfile {
       default:
         return l10n.perAppInvalidProfile;
     }
-    // A "children:" rule is checked as the rule it wraps.
-    final rules = processes.map(innerRule).toList();
+    // A "children:" or "exact:" rule is checked as the rule it wraps.
+    final rules = processes.map(rulePath).toList();
     // Flatpak and AppImage rules name Linux apps, service rules Windows services.
     if (platform != 'linux' &&
         rules.any(
@@ -682,7 +682,7 @@ class _PerAppRoutingEditorState extends State<PerAppRoutingEditor> {
       : _AppGroup.apps;
 
   /// What kind of app a rule names, when its path does not.
-  String? _kind(String rule) => _innerKind(innerRule(rule));
+  String? _kind(String rule) => _innerKind(rulePath(rule));
 
   String? _innerKind(String process) => process.startsWith('flatpak:')
       ? 'Flatpak'
@@ -693,8 +693,8 @@ class _PerAppRoutingEditorState extends State<PerAppRoutingEditor> {
       : null;
 
   String _ruleKind(String rule) => rule == innerRule(rule)
-      ? _innerRuleKind(rule)
-      : '${_innerRuleKind(innerRule(rule))} · ${l10n.perAppWithChildren}';
+      ? _innerRuleKind(rulePath(rule))
+      : '${_innerRuleKind(rulePath(rule))} · ${l10n.perAppWithChildren}';
 
   String _innerRuleKind(String process) => process.startsWith('flatpak:')
       ? l10n.perAppFlatpakRule
