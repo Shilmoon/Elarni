@@ -216,6 +216,8 @@ struct NativeControlChecks {
     await record { try await settlingOnDemandCheck(defaults: defaults) }
     await record { try await perAppTargetSelectionRefreshCheck(defaults: defaults) }
     await record { try await perAppTargetRulesCheck(defaults: defaults) }
+    await record { try await perAppTargetChainedCheck(defaults: defaults) }
+    await record { try await perAppTargetChainedRefreshCheck(defaults: defaults) }
     await record { try await failedDeletionCheck(defaults: defaults) }
     await record { try await coreLogCheck(defaults: defaults) }
     await record { try await nodeConfigCheck(defaults: defaults) }
@@ -239,7 +241,7 @@ struct NativeControlChecks {
     print("PASS production ICMP probe supports Automatic IPv4/IPv6, address fallback and explicit family")
     guard keychainCalls == 0 else { throw Failure(message: "fixture unexpectedly needed credentials") }
     guard selectionFailures.isEmpty else { throw Failure(message: selectionFailures.joined(separator: "; ")) }
-    print("32 native control checks passed; no VPN preferences or credentials used; ICMP uses loopback only")
+    print("34 native control checks passed; no VPN preferences or credentials used; ICMP uses loopback only")
   }
 
   // Claude Code as the Claude app installs it, claude-code/<version>/<build>/claude.app, gets a new
@@ -1246,6 +1248,215 @@ struct NativeControlChecks {
         wrong.joined(separator: "; "))
     }
     print("PASS the error for deleted per-app servers names every rule routed through one, in list order, for Connect and a settings change")
+  }
+
+  final class FixtureKeychain {
+    var values: [String: Data] = [:]
+  }
+
+  // A store over an in-memory keychain whose entries the check reads and replaces.
+  static func keychainStore(_ directory: URL, group: String) throws -> (store: SubscriptionStore, keychain: FixtureKeychain) {
+    let keychain = FixtureKeychain()
+    func key(_ query: CFDictionary) -> String { (query as NSDictionary)[kSecAttrAccount] as! String }
+    let secrets = SubscriptionSecretAccess(add: { query, _ in
+      let account = key(query)
+      guard keychain.values[account] == nil else { return errSecDuplicateItem }
+      keychain.values[account] = (query as NSDictionary)[kSecValueData] as? Data
+      return errSecSuccess
+    }, copy: { query, output in
+      guard let data = keychain.values[key(query)] else { return errSecItemNotFound }
+      output?.pointee = data as CFData; return errSecSuccess
+    }, update: { query, attributes in
+      keychain.values[key(query)] = (attributes as NSDictionary)[kSecValueData] as? Data; return errSecSuccess
+    }, delete: { query in keychain.values.removeValue(forKey: key(query)); return errSecSuccess },
+      accessGroup: { group })
+    let store = try SubscriptionStore(directory: directory,
+      routing: RoutingStore(directory: directory.appendingPathComponent("routing")), secretAccess: secrets)
+    store.publishRefresh = { candidate in
+      _ = try store.beginPublication(candidate); try store.finishPublication(candidate)
+    }
+    return (store, keychain)
+  }
+
+  // A server's stored profile, its first outbound dialing through an added one tagged "hop", as a provider's
+  // chained server does.
+  static func chainedProfile(_ profile: [String: Any]) throws -> [String: Any] {
+    guard var outbounds = profile["outbounds"] as? [[String: Any]], var outbound = outbounds.first else {
+      throw Failure(message: "a stored server is not a profile")
+    }
+    var stream = outbound["streamSettings"] as? [String: Any] ?? [:]
+    var sockopt = stream["sockopt"] as? [String: Any] ?? [:]
+    sockopt["dialerProxy"] = "hop"
+    stream["sockopt"] = sockopt
+    outbound["streamSettings"] = stream
+    outbounds[0] = outbound
+    outbounds.append(["tag": "hop", "protocol": "freedom"])
+    var chained = profile
+    chained["outbounds"] = outbounds
+    return chained
+  }
+
+  // A per-app target's outbound is built alone, so a server that dials through another one cannot be a
+  // target. Connect and a settings change say so before the tunnel is touched; a deleted server among the
+  // targets is still the one named.
+  static func perAppTargetChainedCheck(defaults: UserDefaults) async throws {
+    let directory = FileManager.default.temporaryDirectory.appendingPathComponent("elarni-per-app-chained-\(UUID())")
+    defer { try? FileManager.default.removeItem(at: directory) }
+    let kept = ["ElarniTunnelSettingsV1", "ElarniConnectionIntentV1", TunnelMethodChannel.automationKey]
+      .map { ($0, defaults.object(forKey: $0)) }
+    defer { for (key, value) in kept { defaults.set(value, forKey: key) } }
+    defaults.removeObject(forKey: TunnelMethodChannel.automationKey)
+    let (store, keychain) = try keychainStore(directory, group: "TEST.com.elarni.per-app-chained-checks")
+    let local = try store.registerProfiles("socks://127.0.0.1:1080#Selected\nsocks://127.0.0.1:1081#Chained")
+    _ = try await store.refresh(id: local)
+    // A hidden import keeps a subscription of its own, deleted below.
+    let gone = try store.registerProfiles("#hide-url: yes\nsocks://127.0.0.1:1082#Gone")
+    _ = try await store.refresh(id: gone)
+    func nodes(_ id: String) -> [String] {
+      ((store.snapshot()["subscriptions"] as? [[String: Any]] ?? []).first { $0["id"] as? String == id }?["nodes"]
+        as? [[String: Any]] ?? []).compactMap { $0["id"] as? String }
+    }
+    let ids = nodes(local), goneIDs = nodes(gone)
+    guard ids.count == 2, goneIDs.count == 1 else {
+      throw Failure(message: "per-app chained fixture import: \(ids.count) and \(goneIDs.count) servers")
+    }
+    let (selected, chained) = (ids[0], ids[1])
+    try store.commitSelection(nodeID: selected)
+    try TunnelCommandCoordinator(defaults: defaults).persist(.connected)
+    let manager = SwitchManager(plan: Data("{}".utf8))
+    let session = manager.fixtureSession
+    session.fixtureStatus = .disconnected
+    // A start would be a failure this check reports, not a crash of the fixture.
+    session.startable = true
+    let messenger = ControlMessenger()
+    let controller = TunnelMethodChannel(messenger: messenger, defaults: defaults, observesSystem: false,
+      makeSubscriptions: { store }, loadPreferences: { [manager] })
+    defer { withExtendedLifetime(controller) {} }
+    let apps = ["/Applications/Chained.app/", "/Applications/Gone.app/"]
+    _ = try await messenger.call("updateTunnelSettings", arguments: ["xrayTunEnabled": true, "includeAllNetworks": false,
+      "perAppMode": "bypass", "perAppProcesses": apps,
+      "perAppTargets": [apps[0]: "node:\(chained)", apps[1]: "node:\(goneIDs[0])"]])
+    func savedPlan() -> Data? {
+      (manager.protocolConfiguration as? NETunnelProviderProtocol)?.providerConfiguration?["planPayload"] as? Data
+    }
+    // The tunnel runs the plan saved so far; the app's server now dials through another one.
+    let chainedRef = try store.outboundRef(nodeID: chained)
+    keychain.values[chainedRef] = try JSONSerialization.data(withJSONObject: chainedProfile(store.outbound(nodeID: chained)))
+    session.fixtureStatus = .connected
+    let running = savedPlan()
+    let current = controller.settingsStore.current
+    // nil when [method] is refused with [code].
+    func refusal(_ method: String, _ arguments: [String: Any] = [:], code: String) async -> String? {
+      do { _ = try await messenger.call(method, arguments: arguments) }
+      catch let failure as Failure where failure.message == "\(method): \(code)" { return nil }
+      catch { return "\(method) failed with \(error), not \(code)" }
+      return "\(method) accepted a chained per-app server"
+    }
+    // A settings change restarts the tunnel, so it is refused before the tunnel stops.
+    if let wrong = await refusal("updateTunnelSettings", ["muxEnabled": !current.muxEnabled], code: "per_app_target_chained") {
+      throw Failure(message: wrong)
+    }
+    guard session.stops == 0, session.starts == 0, session.fixtureStatus == .connected, savedPlan() == running,
+          controller.settingsStore.current == current, storedSettings(defaults) == current else {
+      throw Failure(message: "a settings change refused for a chained per-app server touched the tunnel or its settings: " +
+        "\(session.stops) stops, \(session.starts) starts, status \(session.fixtureStatus.rawValue)")
+    }
+    _ = try await messenger.call("disconnect")
+    if let wrong = await refusal("connect", code: "per_app_target_chained") { throw Failure(message: wrong) }
+    guard session.starts == 0 else { throw Failure(message: "a chained per-app server started the tunnel") }
+    // With a deleted server among the targets, that one is named.
+    _ = try await messenger.call("deleteSubscription", arguments: ["id": gone])
+    if let wrong = await refusal("connect", code: "per_app_target_missing") { throw Failure(message: wrong) }
+    guard messenger.lastError?.details as? [String] == [apps[1]], session.starts == 0 else {
+      throw Failure(message: "a deleted per-app server beside a chained one was not the one named: " +
+        "\(String(describing: messenger.lastError?.details)), \(session.starts) starts")
+    }
+    print("PASS a chained per-app server fails Connect and a settings change before the tunnel is touched; a deleted one is still named")
+  }
+
+  // While connected, an update that makes the server an app is routed through dial through another one
+  // publishes as when that server leaves: the tunnel keeps its plan and that server's old secret, the
+  // refresh says why, an edit that would reach the tunnel is refused, and the next Connect names the reason.
+  static func perAppTargetChainedRefreshCheck(defaults: UserDefaults) async throws {
+    let directory = FileManager.default.temporaryDirectory.appendingPathComponent("elarni-per-app-chained-refresh-\(UUID())")
+    defer { try? FileManager.default.removeItem(at: directory) }
+    let kept = ["ElarniTunnelSettingsV1", "ElarniConnectionIntentV1", TunnelMethodChannel.automationKey]
+      .map { ($0, defaults.object(forKey: $0)) }
+    defer { for (key, value) in kept { defaults.set(value, forKey: key) } }
+    defaults.removeObject(forKey: TunnelMethodChannel.automationKey)
+    let (store, keychain) = try keychainStore(directory, group: "TEST.com.elarni.per-app-chained-refresh-checks")
+    let id = try store.registerProfiles("socks://127.0.0.1:1080#Selected\nsocks://127.0.0.1:1081#Routed")
+    _ = try await store.refresh(id: id)
+    func nodes() -> [String] {
+      ((store.snapshot()["subscriptions"] as? [[String: Any]] ?? []).first { $0["id"] as? String == id }?["nodes"]
+        as? [[String: Any]] ?? []).compactMap { $0["id"] as? String }
+    }
+    guard nodes().count == 2 else { throw Failure(message: "per-app chained refresh fixture import") }
+    let selected = nodes()[0], routed = nodes()[1]
+    try store.commitSelection(nodeID: selected)
+    let routedRef = try store.outboundRef(nodeID: routed)
+    // The provider's next list: the same two servers as Xray JSON, the app's one chained through a second outbound.
+    var selectedProfile = try store.outbound(nodeID: selected), routedProfile = try chainedProfile(store.outbound(nodeID: routed))
+    selectedProfile["remarks"] = "Selected"
+    routedProfile["remarks"] = "Routed"
+    let feed = try JSONSerialization.data(withJSONObject: [selectedProfile, routedProfile])
+    try TunnelCommandCoordinator(defaults: defaults).persist(.connected)
+    let manager = SwitchManager(plan: Data("{}".utf8))
+    let session = manager.fixtureSession
+    session.fixtureStatus = .disconnected
+    // A start would be a failure this check reports, not a crash of the fixture.
+    session.startable = true
+    let messenger = ControlMessenger()
+    let controller = TunnelMethodChannel(messenger: messenger, defaults: defaults, observesSystem: false,
+      makeSubscriptions: { store }, loadPreferences: { [manager] })
+    defer { withExtendedLifetime(controller) {} }
+    let app = "/Applications/A.app/"
+    _ = try await messenger.call("updateTunnelSettings", arguments: ["xrayTunEnabled": true, "includeAllNetworks": false,
+      "perAppMode": "bypass", "perAppProcesses": [app], "perAppTargets": [app: "node:\(routed)"]])
+    func savedPlan() -> Data? {
+      (manager.protocolConfiguration as? NETunnelProviderProtocol)?.providerConfiguration?["planPayload"] as? Data
+    }
+    guard let running = savedPlan(), String(decoding: running, as: UTF8.self).contains("server:\(routedRef)") else {
+      throw Failure(message: "the per-app chained refresh fixture's plan does not route the app through its server")
+    }
+    // The tunnel now runs this plan, and the provider's next list chains the app's server.
+    session.fixtureStatus = .connected
+    keychain.values["subscription.\(id).source"] = feed
+    let reply: [String: Any]
+    do { reply = try await messenger.call("refreshSubscription", arguments: ["id": id]) }
+    catch let failure as Failure { throw Failure(message: "a refresh that chained a per-app target's server: \(failure.message)") }
+    let first = ((try? store.outbound(nodeID: routed))?["outbounds"] as? [[String: Any]])?.first
+    guard store.selectedNodeID() == selected, nodes() == [selected, routed],
+          ((first?["streamSettings"] as? [String: Any])?["sockopt"] as? [String: Any])?["dialerProxy"] as? String == "hop" else {
+      throw Failure(message: "the per-app chained refresh fixture did not keep the app's server, now chained, under its id")
+    }
+    let notice = "A server that an app is routed through now connects through another server, so it cannot be an app's target. " +
+      "The connection keeps the old settings; choose another server for that app in Per-app routing."
+    guard reply["notice"] as? String == notice, !store.publicationInProgress, !store.runtimeReconciliationRequired else {
+      throw Failure(message: "a refresh that chained a per-app target's server was not published with its notice: " +
+        "\(String(describing: reply["notice"]))")
+    }
+    guard session.stops == 0, session.starts == 0, session.switches == 0, session.fixtureStatus == .connected,
+          savedPlan() == running, TunnelCommandCoordinator(defaults: defaults).intent == .connected,
+          keychain.values[routedRef] != nil else {
+      throw Failure(message: "a refresh that chained a per-app target's server changed the running tunnel, its plan " +
+        "or intent, or took that server's old secret: \(session.stops) stops, \(session.switches) switches")
+    }
+    // An edit is not a provider's update: it still has to reach the running tunnel, so it is refused.
+    do {
+      _ = try await messenger.call("setNodeIPPreference", arguments: ["nodeId": selected, "preference": "ipv4"])
+      throw Failure(message: "a server edit was saved while a per-app target is chained and the tunnel runs")
+    } catch let failure as Failure where failure.message == "setNodeIPPreference: per_app_target_chained" {}
+    guard savedPlan() == running, session.switches == 0, !store.publicationInProgress else {
+      throw Failure(message: "a refused server edit changed the running tunnel or left a publication open")
+    }
+    _ = try await messenger.call("disconnect")
+    guard keychain.values[routedRef] == nil else {
+      throw Failure(message: "the chained per-app server's old secret outlived the tunnel")
+    }
+    do { _ = try await messenger.call("connect"); throw Failure(message: "Connect accepted a per-app target a refresh chained") }
+    catch let failure as Failure where failure.message == "connect: per_app_target_chained" {}
+    print("PASS a refresh that chains a per-app target's server publishes while connected, keeps the tunnel and says why")
   }
 
   // The provider's saved plan settings.

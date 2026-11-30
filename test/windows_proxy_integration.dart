@@ -2189,6 +2189,62 @@ for line in sys.stdin:
     },
   );
 
+  // A per-app target's outbound is built alone, so a server that dials
+  // through another one cannot be a target. The compiler's own status for it
+  // reaches the save, which called it an unusable profile before.
+  test('a chained per-app server is refused with its own code', () async {
+    await prepare();
+    final chained = jsonEncode([
+      {
+        'remarks': 'Chained',
+        'outbounds': [
+          {
+            'tag': 'proxy',
+            'protocol': 'vless',
+            'settings': {
+              'vnext': [
+                {
+                  'address': '127.0.0.1',
+                  'port': Uri.parse(profile).port,
+                  'users': [
+                    {'id': userID, 'encryption': 'none'},
+                  ],
+                },
+              ],
+            },
+            'streamSettings': {
+              'sockopt': {'dialerProxy': 'hop'},
+            },
+          },
+          {'tag': 'hop', 'protocol': 'freedom'},
+        ],
+      },
+    ]);
+    final nodes = (await backend.control.importClientProfiles(
+      content: chained,
+    )).snapshot.subscriptions.single.nodes;
+    expect(nodes.map((node) => node.name), ['Fixture', 'Chained']);
+    final before = await backend.control.tunnelSettings();
+    await expectLater(
+      backend.control.updateTunnelSettings(
+        before.copyWith(
+          xrayTunEnabled: true,
+          perAppMode: 'bypass',
+          perAppProcesses: ['fixture.exe'],
+          perAppTargets: {'fixture.exe': 'node:${nodes.last.id}'},
+        ),
+      ),
+      throwsA(
+        isA<PlatformException>().having(
+          (error) => error.code,
+          'code',
+          'per_app_target_chained',
+        ),
+      ),
+    );
+    expect((await backend.control.tunnelSettings()).toMap(), before.toMap());
+  });
+
   // A crashed Windows helper leaves its kill switch, which lets the next
   // helper through: clearing it before the reconnect let traffic out until the
   // new tunnel was up.

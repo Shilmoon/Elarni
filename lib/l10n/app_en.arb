@@ -23,6 +23,8 @@
   "issueCancelled": "The operation was cancelled.",
   "issuePerAppTargetMissingRemedy": "Choose another target for it in Per-app routing.",
   "issuePerAppTargetMissing": "An app in Per-app routing uses a server that no longer exists.",
+  "issuePerAppTargetChainedRemedy": "Choose another server for that app in Per-app routing.",
+  "issuePerAppTargetChained": "An app in Per-app routing is routed through a server that connects through another server. Such a server cannot be an app's target.",
   "issueAssetsMissingRemedy": "Open Routing and use Refresh routing data, then connect again.",
   "issueAssetsMissing": "The routing profile’s geofiles are missing.",
   "issueMissingGeodataRemedy": "Open Routing and use Refresh routing data, then connect again. If that does not help, fix the profile or its geofile links.",

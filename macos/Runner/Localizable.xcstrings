@@ -1,6 +1,16 @@
 {
   "sourceLanguage" : "en",
   "strings" : {
+    "%@ is gone from %@, and a server that an app is routed through now connects through another server, so it cannot be an app's target. The connection keeps the old settings; choose another server for that app in Per-app routing. %@ is selected now." : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%1$@ удалён из %2$@, а сервер, через который направлено приложение, теперь подключается через другой сервер и не может быть целью приложения. Подключение работает со старыми настройками; выберите для этого приложения другой сервер в разделе «Маршрутизация приложений». Теперь выбран %3$@."
+          }
+        }
+      }
+    },
     "%@ is gone from %@, and so is a server that an app is routed through. The connection keeps the old settings; choose another server for that app in Per-app routing. %@ is selected now." : {
       "localizations" : {
         "ru" : {
@@ -101,6 +111,16 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Сервер, через который направлено приложение, удалён из подписки. Подключение работает со старыми настройками; выберите для этого приложения другой сервер в разделе «Маршрутизация приложений»."
+          }
+        }
+      }
+    },
+    "A server that an app is routed through now connects through another server, so it cannot be an app's target. The connection keeps the old settings; choose another server for that app in Per-app routing." : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Сервер, через который направлено приложение, теперь подключается через другой сервер и не может быть целью приложения. Подключение работает со старыми настройками; выберите для этого приложения другой сервер в разделе «Маршрутизация приложений»."
           }
         }
       }

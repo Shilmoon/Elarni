@@ -33,6 +33,8 @@ pub enum CompileError {
     ObfuscationSecret,
     #[error("selected outbound is invalid")]
     InvalidOutbound,
+    #[error("a per-app target server is chained through another server")]
+    PerAppTargetChained,
     #[error("fragmentation is unsupported by the selected outbound")]
     UnsupportedFragmentation,
     #[error("fragmentation packet, length or interval bounds are invalid")]
@@ -1192,11 +1194,12 @@ fn per_app_server_outbound(
         .remove("tag");
     // shortcut: a chained server (dialerProxy) cannot be a per-app target, and the target
     // skips fragmentation and mux settings; copy its dependencies and runtime when users need them.
+    // The refusal has its own error, so the apps can say what to change.
     if !outbound
         .pointer("/streamSettings/sockopt/dialerProxy")
         .is_none_or(Value::is_null)
     {
-        return Err(CompileError::InvalidOutbound);
+        return Err(CompileError::PerAppTargetChained);
     }
     normalize_client_outbound(&mut outbound)?;
     apply_tls_fingerprint(&mut outbound, runtime);

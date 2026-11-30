@@ -5,6 +5,12 @@ import 'package:ffi/ffi.dart';
 
 import 'src/generated/elarni_ffi.g.dart';
 
+/// The compiler refused a per-app target server that dials through another
+/// server (ELARNI_STATUS_PER_APP_TARGET_CHAINED); the apps name what to change.
+final class PerAppTargetChained extends FormatException {
+  const PerAppTargetChained(super.message);
+}
+
 final class ElarniDomainFfi {
   ElarniDomainFfi._(this._bindings, this._handle);
 
@@ -58,9 +64,12 @@ final class ElarniDomainFfi {
                 )
                 as Map<String, Object?>;
       if (status != 0) {
-        throw FormatException(
-          response['error']?.toString() ?? 'Native request failed.',
-        );
+        final message =
+            response['error']?.toString() ?? 'Native request failed.';
+        if (status == ELARNI_STATUS_PER_APP_TARGET_CHAINED) {
+          throw PerAppTargetChained(message);
+        }
+        throw FormatException(message);
       }
       return response;
     } finally {

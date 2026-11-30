@@ -84,6 +84,14 @@ class AppLocalizationsRu extends AppLocalizations {
       'Приложение в «Маршрутизации приложений» использует сервер, которого больше нет.';
 
   @override
+  String get issuePerAppTargetChainedRemedy =>
+      'Выберите для этого приложения другой сервер в «Маршрутизации приложений».';
+
+  @override
+  String get issuePerAppTargetChained =>
+      'Приложение в «Маршрутизации приложений» направлено через сервер, который подключается через другой сервер. Такой сервер не может быть целью приложения.';
+
+  @override
   String get issueAssetsMissingRemedy =>
       'Откройте «Маршрутизацию», нажмите «Обновить данные маршрутизации» и подключитесь снова.';
 

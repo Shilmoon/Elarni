@@ -53,6 +53,10 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
   that app.
 - macOS: the message for an app in Per-app routing whose server no longer exists can name the
   app: Connect and a refused settings change now report every such app's rule.
+- A server that connects through another server, chosen as an app's target in Per-app routing,
+  is refused with a message that says so and to choose another server for that app, on every
+  platform, before the connection is touched. Windows, Linux and Android called it an unusable
+  profile, and on macOS the tunnel failed to start without saying why.
 - For contributors: the path-change burst tests of Hysteria, gRPC and TUIC
   (`TestBurstOfPathChangesRetiresOnceMore`) no longer fail on a runner whose timers run late.
   They sent ten signals over 90% of one check whatever the time taken, and a signal sent after

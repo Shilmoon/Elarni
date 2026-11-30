@@ -56,6 +56,8 @@ PlatformException desktopError(
     'invalid_settings' => 'The connection settings are invalid.',
     'per_app_target_missing' =>
       'An app in Per-app routing uses a server that no longer exists. Choose another target for it in Per-app routing.',
+    'per_app_target_chained' =>
+      "An app in Per-app routing is routed through a server that connects through another server. Such a server cannot be an app's target. Choose another server for that app in Per-app routing.",
     'invalid_configuration' => 'The connection configuration is invalid.',
     'approval_required' =>
       'This source needs approval before it can be contacted.',

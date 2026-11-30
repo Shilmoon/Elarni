@@ -125,6 +125,10 @@ final class ConnectionIssue {
         l10n.issuePerAppTargetMissing,
         l10n.issuePerAppTargetMissingRemedy,
       ),
+      'per_app_target_chained' => (
+        l10n.issuePerAppTargetChained,
+        l10n.issuePerAppTargetChainedRemedy,
+      ),
       'assets_missing' => (
         l10n.issueAssetsMissing,
         l10n.issueAssetsMissingRemedy,

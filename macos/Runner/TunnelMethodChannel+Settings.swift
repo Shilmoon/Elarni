@@ -78,17 +78,21 @@ extension TunnelMethodChannel {
   }
 
   /// The provider's settings: a per-app server target names its server's keychain entry. Without
-  /// one of those servers, the error names every rule routed through one that is gone.
+  /// one of those servers, the error names every rule routed through one that is gone. A server that
+  /// dials through another one cannot be a target, since the provider builds a target's outbound alone.
   func connectionPlanSettings(_ settings: AppTunnelSettings,
                               store: @autoclosure () -> SubscriptionStore?) throws -> [String: Any] {
     var map = settings.connectionPlanMap
     guard (settings.perAppMode ?? "off") != "off", !settings.perAppTargets.isEmpty else { return map }
     var targets: [String: String] = [:]
     var missing: Set<String> = []
+    var nodes: [String] = []
     for (rule, target) in settings.perAppTargets {
       guard target.hasPrefix("node:") else { targets[rule] = target; continue }
-      if let ref = try? store()?.outboundRef(nodeID: String(target.dropFirst(5))) {
+      let node = String(target.dropFirst(5))
+      if let ref = try? store()?.outboundRef(nodeID: node) {
         targets[rule] = "server:" + ref
+        nodes.append(node)
       } else {
         missing.insert(rule)
       }
@@ -98,6 +102,14 @@ extension TunnelMethodChannel {
       var named: Set<String> = []
       throw RunnerTunnelError.perAppTargetMissing(
         (settings.perAppProcesses ?? []).filter { missing.contains($0) && named.insert($0).inserted })
+    }
+    for node in nodes {
+      guard let config = try? store()?.outbound(nodeID: node) else { continue }
+      // A profile's first outbound is the server, as the compiler takes it.
+      let outbound = config["outbounds"] == nil ? config : (config["outbounds"] as? [Any])?.first as? [String: Any]
+      let sockopt = (outbound?["streamSettings"] as? [String: Any])?["sockopt"] as? [String: Any]
+      // Any value but null, as the compiler judges it.
+      if let dialer = sockopt?["dialerProxy"], !(dialer is NSNull) { throw RunnerTunnelError.perAppTargetChained }
     }
     map["perAppTargets"] = targets
     return map

@@ -1,6 +1,7 @@
 import 'package:elarni/connection_support.dart';
 import 'package:elarni/desktop_catalog.dart';
 import 'package:elarni/strings.dart' show appLocale;
+import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
 import 'package:flutter_test/flutter_test.dart';
 
@@ -105,5 +106,27 @@ void main() {
     appLocale = const Locale('ru');
     for (final MapEntry(:key, :value) in english.entries)
       expect(failureText(key), allOf(isNotNull, isNot(value)), reason: key);
+  });
+
+  // A chained server as an app's target was called an unusable profile, which
+  // sent the user to the server rather than to Per-app routing.
+  test('a chained per-app target says what to change', () {
+    const english =
+        'An app in Per-app routing is routed through a server that connects '
+        'through another server. Such a server cannot be an app\'s target. '
+        'Choose another server for that app in Per-app routing.';
+    const russian =
+        'Приложение в «Маршрутизации приложений» направлено через сервер, '
+        'который подключается через другой сервер. Такой сервер не может быть '
+        'целью приложения. Выберите для этого приложения другой сервер в '
+        '«Маршрутизации приложений».';
+    final issue = ConnectionIssue.from(
+      PlatformException(code: 'per_app_target_chained', message: 'native'),
+    );
+    expect(issue.code, 'per_app_target_chained');
+    expect(issue.description, english);
+    expect(failureText('per_app_target_chained'), english);
+    appLocale = const Locale('ru');
+    expect(failureText('per_app_target_chained'), russian);
   });
 }

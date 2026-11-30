@@ -1414,7 +1414,7 @@ private fun quota(metadata: JSONObject): Triple<String, String, Float?> {
 fun pingFresh(node: JSONObject, result: JSONObject, time: Double) = result.string("configurationRevision") == node.string("configurationRevision", node.string("id")) && time - result.optDouble("timestamp", 0.0) in 0.0..300.0
 // Failures of a test that did not run against the server: another test or no connection, a test method or profile
 // it does not support, a cancel, and settings, asset and storage checks.
-private val pingNotRun = setOf("not_connected", "unsupported_ping_method", "unsupported_profile", "per_app_target_missing", "assets_unavailable",
+private val pingNotRun = setOf("not_connected", "unsupported_ping_method", "unsupported_profile", "per_app_target_missing", "per_app_target_chained", "assets_unavailable",
     "probe_busy", "probe_cancelled", "cancelled", "not_found", "input_too_large")
 /** What Select unreachable ticks: a current test that failed to reach the server. */
 fun pingUnreachable(node: JSONObject, result: JSONObject, time: Double): Boolean {
@@ -1592,6 +1592,7 @@ fun errorMessage(code: String, unreadable: Boolean = false): String = when (code
     "invalid_update_feed" -> tr(R.string.use_an_https_address_for_the)
     "invalid_trusted_wifi" -> tr(R.string.use_up_to_64_wi_fi)
     "per_app_target_missing" -> tr(R.string.an_app_in_per_app_routing)
+    "per_app_target_chained" -> tr(R.string.an_app_in_per_app_routing_is)
     "per_app_none_installed" -> tr(R.string.none_of_the_apps_chosen_for_the_vpn)
     "invalid_per_app", "app_unavailable" -> tr(R.string.select_installed_android_apps_and_a)
     "invalid_automation" -> tr(R.string.check_the_automation_s_group_selected)

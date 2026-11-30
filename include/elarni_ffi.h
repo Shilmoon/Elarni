@@ -55,6 +55,8 @@ typedef uint32_t ElarniStatus;
 
 #define ELARNI_STATUS_COMPILE_ERROR 7
 
+#define ELARNI_STATUS_PER_APP_TARGET_CHAINED 8
+
 #define ELARNI_STATUS_PANIC 255
 
 uint32_t elarni_abi_version(void);

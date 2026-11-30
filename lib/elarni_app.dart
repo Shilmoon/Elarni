@@ -255,6 +255,7 @@ PingFailure? pingFailureFor(
                 'native_unavailable',
                 'listener_unavailable',
                 'per_app_target_missing',
+                'per_app_target_chained',
                 'missing_geodata',
                 'missing_credentials',
                 'unsupported_profile',

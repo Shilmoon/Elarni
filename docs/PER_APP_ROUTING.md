@@ -11,7 +11,9 @@ VPN mode turns it on again with the mode it had.
 
 Each listed app can also take a target of its own: Direct, Follow routing rules, Block,
 a server from any subscription, or a local SOCKS5 or HTTP proxy without a login (for
-example ByeByeDPI). Per-app routing covers only traffic that enters the VPN:
+example ByeByeDPI). A server that connects through another server (a chained profile) cannot
+be an app's target: Connect and the change that would use it are refused with a message that
+says so. Per-app routing covers only traffic that enters the VPN:
 
 - DNS queries are not per-app: every app's queries that enter the VPN go to the
   resolver your routing profile sets. On Android, apps kept out of the VPN use the
