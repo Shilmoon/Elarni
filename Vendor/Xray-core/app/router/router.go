@@ -32,6 +32,8 @@ type Router struct {
 	mu         sync.Mutex
 	// Elarni: whether this router holds the TUN's socket-owner prefetch (net.HoldSocketOwnerPrefetch).
 	ownerPrefetch bool
+	// Elarni: the programs that serve the loopback proxies process rules send programs to.
+	ownProxies *proxyGuard
 }
 
 // holdOwnerPrefetch keeps the socket-owner prefetch on while rules match processes. Holds r.mu.
@@ -62,6 +64,9 @@ func (r *Router) Init(ctx context.Context, config *Config, d dns.Client, ohm out
 	r.ctx = ctx
 	r.ohm = ohm
 	r.dispatcher = dispatcher
+	if ohm != nil {
+		r.ownProxies = newProxyGuard(ohm)
+	}
 
 	if config.Script != "" {
 		script, err := newScriptEngine(config.Script)
@@ -169,6 +174,10 @@ func (r *Router) ReloadRules(config *Config, shouldAppend bool) error {
 				return errors.New("balancer ", btag, " not found")
 			}
 			rr.Balancer = brule
+		}
+		// Elarni: a proxy listed with its own port as its target is not sent back to itself.
+		if rr.matchesProcess && rr.Balancer == nil && rr.Tag != "" && r.ownProxies != nil {
+			rr.skip = r.ownProxies.skipper(rr.Tag)
 		}
 		newRules = append(newRules, rr)
 	}

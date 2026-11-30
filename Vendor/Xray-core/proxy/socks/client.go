@@ -45,6 +45,13 @@ func NewClient(ctx context.Context, config *ClientConfig) (*Client, error) {
 	return c, nil
 }
 
+// LoopbackServer returns the server when it is a loopback address (Elarni): routing does not send
+// the program that serves it there.
+func (c *Client) LoopbackServer() (net.Destination, bool) {
+	server := c.server.Destination
+	return server, server.Address.Family().IsIP() && server.Address.IP().IsLoopback()
+}
+
 // Process implements proxy.Outbound.Process.
 // CarriesLargePackets implements proxy.LargePacketCarrier.
 func (c *Client) CarriesLargePackets() {}

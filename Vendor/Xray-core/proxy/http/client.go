@@ -66,6 +66,13 @@ func NewClient(ctx context.Context, config *ClientConfig) (*Client, error) {
 	}, nil
 }
 
+// LoopbackServer returns the server when it is a loopback address (Elarni): routing does not send
+// the program that serves it there.
+func (c *Client) LoopbackServer() (net.Destination, bool) {
+	server := c.server.Destination
+	return server, server.Address.Family().IsIP() && server.Address.IP().IsLoopback()
+}
+
 // Process implements proxy.Outbound.Process. We first create a socket tunnel via HTTP CONNECT method, then redirect all inbound traffic to that tunnel.
 func (c *Client) Process(ctx context.Context, link *transport.Link, dialer internet.Dialer) error {
 	outbounds := session.OutboundsFromContext(ctx)
