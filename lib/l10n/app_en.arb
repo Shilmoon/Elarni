@@ -138,6 +138,7 @@
   "proxyNeedsPort": "Add the proxy port, such as 127.0.0.1:1080.",
   "proxyAddressOnly": "Use only the address and port, without a login or path.",
   "proxyIsOwnPort": "That is Elarni's own proxy port. Use the other app's port.",
+  "proxyHttpNoUdp": "An HTTP proxy carries no UDP: this app's UDP traffic (calls, QUIC) is dropped.",
   "routeEnforcementWithIncludeAll": "Enforce tunnel routes cannot be combined with Include all networks. Turn one of them off.",
   "routeEnforcementWithBlock": "Enforce tunnel routes cannot be combined with the kill switch. Turn one of them off.",
   "routeEnforcementDefaultRoutes": "Enforce tunnel routes needs specific included routes. Replace 0.0.0.0/0 and ::/0 with specific routes, or turn enforcement off.",
@@ -458,6 +459,31 @@
   },
   "perAppAndroidPackages": "Use Android package names such as com.example.app. Select the apps on this device.",
   "perAppInvalidProfile": "Use a supported mode and up to 256 names or paths, each at most 1024 bytes without control characters, with targets only for listed apps. An active mode needs at least one app.",
+  "perAppTooManyRules": "This list has {count} names or paths; the limit is 256. Remove some to save.",
+  "@perAppTooManyRules": {
+    "placeholders": {
+      "count": {
+        "type": "int"
+      }
+    }
+  },
+  "perAppTargetOwnPort": "{app}: the proxy address is Elarni's own proxy port. Use the other app's port.",
+  "@perAppTargetOwnPort": {
+    "placeholders": {
+      "app": {
+        "type": "String"
+      }
+    }
+  },
+  "perAppPickerRefused": "Those files could not be added. Choose up to 256 program files at a time, each with a path of at most 1024 bytes.",
+  "perAppNotSaved": "Not saved. {reason} Your draft is kept.",
+  "@perAppNotSaved": {
+    "placeholders": {
+      "reason": {
+        "type": "String"
+      }
+    }
+  },
   "perAppUnsupportedPlatform": "Unsupported profile platform.",
   "targetBlock": "Block",
   "validateAndSave": "Validate and save",

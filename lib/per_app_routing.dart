@@ -53,17 +53,40 @@ final class PerAppProfile {
 
   String get platformName => platformLabel(platform);
 
-  String? get validationError {
+  /// Why the profile cannot be used as data, copied or read: no port is
+  /// Elarni's own until it is saved into settings.
+  String? get validationError => validationErrorFor(null);
+
+  /// Why the profile cannot be used, or null. With [settings], the settings
+  /// it is saved into, a local proxy on one of their own proxy ports is
+  /// refused, named by [name], else by its rule. Without them that check is
+  /// left to the settings it is saved into; every other check stays.
+  String? validationErrorFor(
+    TunnelSettings? settings, {
+    String Function(String rule)? name,
+  }) {
     if (!{'macos', 'windows', 'linux', 'android'}.contains(platform)) {
       return l10n.perAppUnsupportedPlatform;
     }
-    if (!TunnelSettings(
-      xrayTunEnabled: true,
-      perAppMode: mode,
-      perAppProcesses: processes,
-      perAppTargets: targets,
-    ).validPerApp) {
-      return l10n.perAppInvalidProfile;
+    final invalid = (settings ?? const TunnelSettings())
+        .copyWith(
+          xrayTunEnabled: true,
+          perAppMode: mode,
+          perAppProcesses: processes,
+          perAppTargets: targets,
+        )
+        .perAppError;
+    switch (invalid) {
+      case null:
+        break;
+      case (cause: 'count', rule: _):
+        return l10n.perAppTooManyRules(processes.length);
+      case (cause: 'ownPort', :final rule?):
+        if (settings != null) {
+          return l10n.perAppTargetOwnPort(name?.call(rule) ?? rule);
+        }
+      default:
+        return l10n.perAppInvalidProfile;
     }
     // A "children:" rule is checked as the rule it wraps.
     final rules = processes.map(innerRule).toList();
@@ -210,9 +233,15 @@ class _ProxyDialogState extends State<_ProxyDialog> {
           TextField(
             controller: address,
             autofocus: true,
+            // Xray's HTTP client takes no UDP.
+            onChanged: (_) => setState(() {}),
             decoration: InputDecoration(
               labelText: l10n.proxyAddress,
               errorText: error,
+              helperText: Uri.tryParse(address.text.trim())?.scheme == 'http'
+                  ? l10n.proxyHttpNoUdp
+                  : null,
+              helperMaxLines: 3,
             ),
           ),
         ],
@@ -708,8 +737,11 @@ class _PerAppRoutingEditorState extends State<PerAppRoutingEditor> {
     final rules = List.of(selections);
     if (check == null || _checking || !mounted) return;
     if (listEquals(rules, _checkedRules)) return;
-    _checking = true;
     _checkedRules = rules;
+    // The core checks no more rules than routing takes; the notice says why,
+    // and the last list's checks stay until the list is within the limit.
+    if (rules.length > 256) return;
+    _checking = true;
     try {
       final asked = rules.where((rule) => rule != unknownOwnerRule).toList();
       final listed = {
@@ -738,6 +770,19 @@ class _PerAppRoutingEditorState extends State<PerAppRoutingEditor> {
     } finally {
       _checking = false;
       if (mounted) _ensureChecks();
+    }
+  }
+
+  // The notice that the list is over the limit, while it is shown.
+  String? _overLimit;
+
+  /// Says as the list grows past 256 rules that Save will refuse it; back
+  /// within the limit, that notice goes. Call within setState.
+  void _countChanged() {
+    if (selections.length > 256) {
+      notice = _overLimit = l10n.perAppTooManyRules(selections.length);
+    } else if (notice != null && notice == _overLimit) {
+      notice = _overLimit = null;
     }
   }
 
@@ -968,9 +1013,14 @@ class _PerAppRoutingEditorState extends State<PerAppRoutingEditor> {
     } on PlatformException catch (error) {
       if (mounted)
         setState(
-          () => notice = error.code == 'launcher_application'
-              ? l10n.perAppLauncherRule
-              : l10n.perAppOperationFailed,
+          () => notice = switch (error.code) {
+            'launcher_application' => l10n.perAppLauncherRule,
+            // The file picker took none of the chosen files: too many, a
+            // path too long, or no program.
+            'invalid_applications' ||
+            'picker_failed' => l10n.perAppPickerRefused,
+            _ => l10n.perAppOperationFailed,
+          },
         );
     } on Object {
       if (mounted) setState(() => notice = l10n.perAppOperationFailed);
@@ -1099,7 +1149,10 @@ class _PerAppRoutingEditorState extends State<PerAppRoutingEditor> {
           }
         });
         if (mounted) {
-          setState(() => notice = l10n.perAppConnectionAdded(_name(rule)));
+          setState(() {
+            notice = l10n.perAppConnectionAdded(_name(rule));
+            _countChanged();
+          });
         }
       });
 
@@ -1338,6 +1391,7 @@ class _PerAppRoutingEditorState extends State<PerAppRoutingEditor> {
       final known = apps.map((app) => identity(app.process)).toSet();
       apps.addAll(values.where((app) => known.add(identity(app.process))));
       apps.sort(_byName);
+      _countChanged();
     });
   });
 
@@ -1352,7 +1406,11 @@ class _PerAppRoutingEditorState extends State<PerAppRoutingEditor> {
 
   void _updateRules() {
     final listed = _rules(input.text, targets);
-    final error = PerAppProfile(platform, mode, listed.rules).validationError;
+    final error = PerAppProfile(
+      platform,
+      mode,
+      listed.rules,
+    ).validationErrorFor(draft.settings);
     if (error != null) {
       setState(() => notice = error);
       return;
@@ -1441,8 +1499,11 @@ class _PerAppRoutingEditorState extends State<PerAppRoutingEditor> {
     ),
   );
 
+  /// The name this editor shows for [rule]'s app.
+  String _appName(String rule) => _app(rule).name;
+
   Future<bool> _save() => _operation(() async {
-    final error = profile.validationError;
+    final error = profile.validationErrorFor(draft.settings, name: _appName);
     if (error != null) throw FormatException(error);
     await widget.onSave(draft.applyTo(widget.settings));
   });
@@ -1711,11 +1772,12 @@ class _PerAppRoutingEditorState extends State<PerAppRoutingEditor> {
         tooltip: l10n.removeApp(app.name),
         icon: const Icon(CupertinoIcons.xmark, size: 16),
         onPressed: enabled
-            ? () => setState(
-                () => selections.removeWhere(
+            ? () => setState(() {
+                selections.removeWhere(
                   (value) => identity(value) == identity(app.process),
-                ),
-              )
+                );
+                _countChanged();
+              })
             : null,
       );
       if (!narrow) {
@@ -2008,6 +2070,7 @@ class _PerAppRoutingEditorState extends State<PerAppRoutingEditor> {
                                 (p) => row(p) == row(app.process),
                               );
                               if (checked == true) selections.add(app.process);
+                              _countChanged();
                             })
                           : null,
                     );
@@ -2177,6 +2240,7 @@ class _PerAppRoutingEditorState extends State<PerAppRoutingEditor> {
                       ];
                       _preset = null;
                       _presetChosen = null;
+                      _countChanged();
                     })
                   : null,
               child: Text(l10n.perAppAddPresetApps(chosen.length)),
@@ -2262,6 +2326,12 @@ class _PerAppRoutingEditorState extends State<PerAppRoutingEditor> {
                               input.text,
                               platform: platform,
                             );
+                            // Read as data; these settings' ports count.
+                            final error = imported.validationErrorFor(
+                              draft.settings,
+                              name: _appName,
+                            );
+                            if (error != null) throw FormatException(error);
                             final listed = _rules(
                               imported.processes.join('\n'),
                               imported.targets,

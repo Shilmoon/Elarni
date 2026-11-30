@@ -880,7 +880,13 @@ extension _HomeController on _ElarniHomeState {
     }
   }
 
-  Future<bool> _saveSettings(TunnelSettings value) async {
+  /// Saves [value] and tells whether it was saved. A refusal is said over the
+  /// page, or given to [refused] instead, whose caller says it where the
+  /// edit is.
+  Future<bool> _saveSettings(
+    TunnelSettings value, {
+    void Function(ConnectionIssue issue)? refused,
+  }) async {
     if (!_settingsLoaded) {
       // The change was made on defaults; show the stored settings instead.
       await _refreshSettings();
@@ -903,16 +909,21 @@ extension _HomeController on _ElarniHomeState {
     } on Object catch (error) {
       if (mounted) {
         final issue = ConnectionIssue.from(error);
-        _set(
-          // An occupied port says which setting to change on its own; it is
-          // named when the platform says which one.
-          () => _message =
-              error is PlatformException && error.code == 'listener_unavailable'
-              ? issue.description
-              : issue.code == 'operation_failed'
-              ? l10n.settingNotAppliedCheck
-              : l10n.settingNotApplied(issue.description),
-        );
+        if (refused != null) {
+          refused(issue);
+        } else {
+          _set(
+            // An occupied port says which setting to change on its own; it is
+            // named when the platform says which one.
+            () => _message =
+                error is PlatformException &&
+                    error.code == 'listener_unavailable'
+                ? issue.description
+                : issue.code == 'operation_failed'
+                ? l10n.settingNotAppliedCheck
+                : l10n.settingNotApplied(issue.description),
+          );
+        }
       }
       await _refreshSettings();
       return false;

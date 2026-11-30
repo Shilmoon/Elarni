@@ -116,15 +116,14 @@ void main() {
         expect(control.writes, 1);
         expect(find.textContaining('draft is kept'), findsOneWidget);
         expect(tester.widget<TextField>(rules).controller!.text, 'browser.exe');
-        // The app-wide message lies over the page's buttons until dismissed.
-        await tester.tap(find.byTooltip('Dismiss message'));
-        await tester.pumpAndSettle();
+        // The editor says it, once; nothing is said over the page.
+        expect(find.byTooltip('Dismiss message'), findsNothing);
         await tester.tap(find.widgetWithText(Tab, 'Routing profiles'));
         await tester.pumpAndSettle();
         expect(control.writes, 2);
         expect(tester.widget<TextField>(rules).controller!.text, 'browser.exe');
-        await tester.tap(find.byTooltip('Dismiss message'));
-        await tester.pumpAndSettle();
+        expect(find.textContaining('draft is kept'), findsOneWidget);
+        expect(find.byTooltip('Dismiss message'), findsNothing);
         await tester.tap(find.text('Update draft'));
         await tester.pumpAndSettle();
         await tester.tap(find.text('Done'));

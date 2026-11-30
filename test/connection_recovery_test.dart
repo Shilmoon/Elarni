@@ -113,6 +113,32 @@ void main() {
     expect(descriptions, hasLength(4));
   });
 
+  // The Windows and Linux evidence export used to name these "operation
+  // failed", while the window said what failed.
+  test('each worded issue keeps its code in the evidence export', () {
+    const worded = [
+      'per_app_target_missing',
+      'assets_missing',
+      'missing_geodata',
+    ];
+    for (final code in worded) {
+      expect(ConnectionIssue.forCode(code).code, code, reason: code);
+    }
+    for (final code in {...supportIssueCodes, ...worded}) {
+      expect(
+        connectionDiagnostics(
+          platform: 'windows',
+          state: 'disconnected',
+          provider: const {},
+          automation: const {},
+          issueCodes: [code],
+        )['recentIssues'],
+        [code],
+        reason: code,
+      );
+    }
+  });
+
   // N3-58: antivirus removed the helper's wintun.dll and the app blamed the server.
   // An adapter Wintun could not create (N6-03) sends the same code with its Windows
   // error, a 32-bit number of up to 10 digits.

@@ -2700,6 +2700,87 @@ void main() {
     expect(find.text(reservedPort10890), findsOneWidget);
   });
 
+  // A refused per-app save said "Setting could not be applied" over the page
+  // and "The operation failed. Try again" in the editor, although trying again
+  // could not help.
+  testWidgets('a refused per-app save says why in the editor alone', (
+    tester,
+  ) async {
+    const desktop = MethodChannel('com.elarni/desktop');
+    final messenger =
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+    messenger.setMockMethodCallHandler(
+      desktop,
+      (call) async => call.method == 'routingApplications' ? [] : null,
+    );
+    addTearDown(() => messenger.setMockMethodCallHandler(desktop, null));
+    final control = FakeTunnelControl()
+      ..settings = const TunnelSettings(
+        xrayTunEnabled: true,
+        perAppMode: 'bypass',
+        perAppProcesses: ['curl'],
+      );
+    await pumpApp(tester, control);
+    await openPerAppRouting(tester);
+    await tester.tap(find.byKey(const Key('per-app-routing-mode')));
+    await tester.pumpAndSettle();
+    await tester.tap(find.widgetWithText(MenuItemButton, 'Only selected'));
+    await tester.pumpAndSettle();
+    for (final (error, text) in [
+      (
+        PlatformException(code: 'invalid_settings', message: 'native text'),
+        'Not saved. The selected configuration cannot be used. Review its '
+            'settings or refresh the affected subscription. Your draft is kept.',
+      ),
+      // The port the platform names, as the app-wide text names it.
+      (
+        PlatformException(
+          code: 'listener_unavailable',
+          message: 'native text',
+          details: 10808,
+        ),
+        'Not saved. Port 10808 is occupied or unavailable. Choose another '
+            'listener port. Your draft is kept.',
+      ),
+      // Without a known cause, the editor's own text.
+      (
+        PlatformException(code: 'rejected', message: 'native text'),
+        'The operation failed. Try again; your draft is kept.',
+      ),
+    ]) {
+      control.onUpdate = (_) async => throw error;
+      await reveal(tester, find.text('Save changes'));
+      await tester.tap(find.text('Save changes'));
+      await tester.pumpAndSettle();
+      expect(find.text(text), findsOneWidget, reason: error.code);
+      expect(
+        find.textContaining('Setting could not be applied'),
+        findsNothing,
+        reason: error.code,
+      );
+      expect(find.byTooltip('Dismiss message'), findsNothing);
+      expect(find.textContaining('native text'), findsNothing);
+      expect(control.settings.perAppMode, 'bypass');
+    }
+    // Other settings still say it over the page.
+    control.onUpdate = (_) async =>
+        throw PlatformException(code: 'busy', message: 'native text');
+    await reveal(tester, find.widgetWithText(TextButton, 'Cancel'));
+    await tester.tap(find.widgetWithText(TextButton, 'Cancel'));
+    await tester.pumpAndSettle();
+    await openSettings(tester);
+    await selectCategory(tester, SettingsCategory.advanced);
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Enable fragmentation'));
+    await tester.pumpAndSettle();
+    expect(
+      find.text(
+        'Setting could not be applied. Another operation is in progress. Wait for it to finish, then retry.',
+      ),
+      findsOneWidget,
+    );
+  });
+
   // F-26: Windows had reserved the default ports for Hyper-V, WSL or Docker;
   // Connect failed with a text that named no port.
   testWidgets('a failed Connect names the local port it could not use', (

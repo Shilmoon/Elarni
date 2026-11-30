@@ -1796,6 +1796,265 @@ void main() {
     );
   });
 
+  // The hosts refuse more than 256 files at a time, a path over 1024 bytes
+  // and a file that is no program; trying the same files again cannot help.
+  for (final code in ['invalid_applications', 'picker_failed']) {
+    testWidgets('a refused file choice says which files can be added ($code)', (
+      tester,
+    ) async {
+      await _showEditor(
+        tester,
+        'linux',
+        const TunnelSettings(
+          xrayTunEnabled: true,
+          perAppMode: 'bypass',
+          perAppProcesses: ['/usr/bin/curl'],
+        ),
+        pickError: PlatformException(code: code),
+      );
+      await _tapAll(tester, ['Add apps', 'Choose app file']);
+      expect(
+        find.text(
+          'Those files could not be added. Choose up to 256 program files at '
+          'a time, each with a path of at most 1024 bytes.',
+        ),
+        findsOneWidget,
+      );
+      expect(find.textContaining('The operation failed'), findsNothing);
+    });
+  }
+
+  // Routing takes up to 256 rules, and so does the core's rule check: the
+  // 257th is said when it is added, and the last checks stay.
+  testWidgets('a rule over the limit is said at once and the checks stay', (
+    tester,
+  ) async {
+    final rules = [
+      for (var i = 0; i < 256; i++) '/opt/app${'$i'.padLeft(3, '0')}',
+    ];
+    final asked = <int>[];
+    final saved = await _showEditor(
+      tester,
+      'linux',
+      TunnelSettings(
+        xrayTunEnabled: true,
+        perAppMode: 'bypass',
+        perAppProcesses: rules,
+      ),
+      picked: ['/opt/extra'],
+      checkRules: (rules, {apps = const []}) async {
+        asked.add(rules.length);
+        // The core refuses more rules than routing takes.
+        if (rules.length > 256) {
+          throw PlatformException(code: 'invalid_request');
+        }
+        return const ProcessRuleChecks({
+          '/opt/app000': ProcessRuleCheck('/opt/app000', 0, [
+            ('missing', null),
+          ]),
+        });
+      },
+    );
+    const warning = Key('per-app-warning:/opt/app000:missing');
+    const over =
+        'This list has 257 names or paths; the limit is 256. Remove some to '
+        'save.';
+    expect(find.byKey(warning), findsOneWidget);
+    expect(asked, isNotEmpty);
+    await _tapAll(tester, ['Add apps', 'Choose app file']);
+    expect(find.text(over), findsOneWidget);
+    await _tapAll(tester, ['Done']);
+    expect(find.byKey(warning), findsOneWidget);
+    await _tapAll(tester, ['Save changes']);
+    expect(find.text(over), findsOneWidget);
+    expect(saved(), isNull);
+    expect(asked, everyElement(256));
+  });
+
+  // A profile is data: whether its proxy port is Elarni's own depends on the
+  // settings it is saved into, which the editor checks.
+  test(
+    'a profile with a target on the default proxy port copies and loads',
+    () {
+      const profile = PerAppProfile(
+        'windows',
+        'bypass',
+        ['game.exe'],
+        {'game.exe': 'proxy:socks5://127.0.0.1:10890'},
+      );
+      final loaded = PerAppProfile.decode(
+        profile.encode(),
+        platform: 'windows',
+      );
+      expect(loaded.targets, profile.targets);
+      // Every other check stays.
+      expect(
+        () => const PerAppProfile(
+          'windows',
+          'bypass',
+          ['game.exe'],
+          {'game.exe': 'proxy:socks5://192.0.2.1:1080'},
+        ).encode(),
+        throwsFormatException,
+      );
+    },
+  );
+
+  // With SOCKS on 1080, port 10890 is another app's; the proxy dialog takes
+  // it, and so must Save.
+  testWidgets('a proxy target is checked against the ports Elarni uses', (
+    tester,
+  ) async {
+    final saved = await _showEditor(
+      tester,
+      'windows',
+      const TunnelSettings(
+        xrayTunEnabled: true,
+        perAppMode: 'bypass',
+        socksPort: 1080,
+        perAppProcesses: ['game.exe'],
+      ),
+    );
+    await _chooseProxy(tester, 'game.exe', 'socks5://127.0.0.1:10890');
+    await _tapAll(tester, ['Save changes']);
+    expect(saved()?.perAppTargets, {
+      'game.exe': 'proxy:socks5://127.0.0.1:10890',
+    });
+  });
+
+  const ownPort =
+      "Game: the proxy address is Elarni's own proxy port. Use the other app's "
+      'port.';
+
+  // The target was another app's port until SOCKS moved to it in Settings;
+  // the app's draft takes the new port, and Save says why it refuses.
+  testWidgets('Save refuses a target on Elarni\'s own port and names the app', (
+    tester,
+  ) async {
+    await tester.binding.setSurfaceSize(const Size(1000, 1100));
+    addTearDown(() => tester.binding.setSurfaceSize(null));
+    final messenger = tester.binding.defaultBinaryMessenger;
+    messenger.setMockMethodCallHandler(
+      DesktopIntegration.channel,
+      (call) async => call.method == 'routingApplications'
+          ? [
+              {'name': 'Game', 'process': 'game.exe'},
+            ]
+          : null,
+    );
+    addTearDown(
+      () =>
+          messenger.setMockMethodCallHandler(DesktopIntegration.channel, null),
+    );
+    const before = TunnelSettings(
+      xrayTunEnabled: true,
+      perAppMode: 'bypass',
+      socksPort: 1080,
+      perAppProcesses: ['game.exe'],
+    );
+    final moved = before.copyWith(socksPort: 2080);
+    final draft = PerAppRoutingDraft(before);
+    var saves = 0;
+    Widget editor(TunnelSettings settings) => MaterialApp(
+      home: Scaffold(
+        body: SingleChildScrollView(
+          child: PerAppRoutingEditor(
+            settings: settings,
+            windows: true,
+            draft: draft,
+            onSave: (_) async => saves++,
+          ),
+        ),
+      ),
+    );
+    await tester.pumpWidget(editor(before));
+    await tester.pumpAndSettle();
+    await _chooseProxy(tester, 'game.exe', 'socks5://127.0.0.1:2080');
+    expect(draft.settings.perAppTargets, {
+      'game.exe': 'proxy:socks5://127.0.0.1:2080',
+    });
+    draft.rebase(moved);
+    await tester.pumpWidget(editor(moved));
+    await tester.pumpAndSettle();
+    await _tapAll(tester, ['Save changes']);
+    expect(find.text(ownPort), findsOneWidget);
+    expect(saves, 0);
+  });
+
+  testWidgets('a pasted target on Elarni\'s own port is refused by name', (
+    tester,
+  ) async {
+    final saved = await _showEditor(
+      tester,
+      'windows',
+      const TunnelSettings(
+        xrayTunEnabled: true,
+        perAppMode: 'bypass',
+        socksPort: 2080,
+        perAppProcesses: ['game.exe'],
+      ),
+      apps: [
+        {'name': 'Game', 'process': 'game.exe'},
+      ],
+      clipboard: const PerAppProfile(
+        'windows',
+        'proxyOnly',
+        ['game.exe'],
+        {'game.exe': 'proxy:socks5://127.0.0.1:2080'},
+      ).encode(),
+    );
+    await _tapAll(tester, [
+      'Add apps',
+      'Paste routing profile',
+      'Load profile',
+    ]);
+    expect(find.text(ownPort), findsOneWidget);
+    // The list was not replaced: what Save saves has no such target.
+    await _tapAll(tester, ['Back to apps', 'Done', 'Save changes']);
+    expect(saved()?.perAppMode, 'bypass');
+    expect(saved()?.perAppTargets, isEmpty);
+  });
+
+  // Xray's HTTP client refuses UDP, so calls and QUIC of that app are dropped.
+  testWidgets('the proxy dialog says an HTTP proxy carries no UDP', (
+    tester,
+  ) async {
+    await _showEditor(
+      tester,
+      'windows',
+      const TunnelSettings(
+        xrayTunEnabled: true,
+        perAppMode: 'bypass',
+        perAppProcesses: ['browser.exe'],
+      ),
+    );
+    await tester.tap(find.byKey(const Key('per-app-target:browser.exe')));
+    await tester.pumpAndSettle();
+    await tester.tap(find.widgetWithText(MenuItemButton, 'Local proxy…').last);
+    await tester.pumpAndSettle();
+    const hint =
+        "An HTTP proxy carries no UDP: this app's UDP traffic (calls, QUIC) is "
+        'dropped.';
+    final address = find.widgetWithText(TextField, 'Proxy address');
+    expect(
+      tester.widget<TextField>(address).controller!.text,
+      startsWith('socks5:'),
+    );
+    expect(find.text(hint), findsNothing);
+    await tester.enterText(address, 'http://127.0.0.1:8080');
+    await tester.pump();
+    expect(find.text(hint), findsOneWidget);
+    await tester.enterText(address, 'socks5://127.0.0.1:1080');
+    await tester.pump();
+    expect(find.text(hint), findsNothing);
+    // What to fix comes first.
+    await tester.enterText(address, 'http://192.0.2.1:8080');
+    await tester.tap(find.text('Use proxy'));
+    await tester.pumpAndSettle();
+    expect(find.textContaining('this device'), findsOneWidget);
+    expect(find.text(hint), findsNothing);
+  });
+
   test('presets find their apps by name or rule and take the host rules', () {
     AppPreset preset(String id) => appPresets.firstWhere((p) => p.id == id);
     Map<String, List<String>> found(
@@ -2522,14 +2781,17 @@ void main() {
   });
 }
 
-/// Shows the editor of [platform] over [settings], with [clipboard] to paste
-/// and [picked] for "Choose app file"; the result reads what Save saved.
+/// Shows the editor of [platform] over [settings], with [clipboard] to paste,
+/// [apps] in the app list, and [picked] for "Choose app file", or its
+/// [pickError]; the result reads what Save saved.
 Future<TunnelSettings? Function()> _showEditor(
   WidgetTester tester,
   String platform,
   TunnelSettings settings, {
   String? clipboard,
+  List<Map<String, Object?>> apps = const [],
   List<String> picked = const [],
+  PlatformException? pickError,
   Future<ProcessRuleChecks> Function(List<String> rules, {List<String> apps})?
   checkRules,
 }) async {
@@ -2539,10 +2801,13 @@ Future<TunnelSettings? Function()> _showEditor(
   messenger.setMockMethodCallHandler(
     DesktopIntegration.channel,
     (call) async => switch (call.method) {
-      'routingApplications' => [],
-      'pickRoutingApplications' => [
-        for (final process in picked) {'process': process},
-      ],
+      'routingApplications' => apps,
+      'pickRoutingApplications' => switch (pickError) {
+        final error? => throw error,
+        null => [
+          for (final process in picked) {'process': process},
+        ],
+      },
       _ => null,
     },
   );
@@ -2574,6 +2839,24 @@ Future<TunnelSettings? Function()> _showEditor(
   );
   await tester.pumpAndSettle();
   return () => saved;
+}
+
+/// Gives [process] the local proxy at [address] in the proxy dialog.
+Future<void> _chooseProxy(
+  WidgetTester tester,
+  String process,
+  String address,
+) async {
+  await tester.tap(find.byKey(Key('per-app-target:$process')));
+  await tester.pumpAndSettle();
+  await tester.tap(find.widgetWithText(MenuItemButton, 'Local proxy…').last);
+  await tester.pumpAndSettle();
+  await tester.enterText(
+    find.widgetWithText(TextField, 'Proxy address'),
+    address,
+  );
+  await tester.tap(find.text('Use proxy'));
+  await tester.pumpAndSettle();
 }
 
 /// Taps each button in turn; the tools open when one of theirs is next.

@@ -412,6 +412,10 @@ class AppLocalizationsEn extends AppLocalizations {
       'That is Elarni\'s own proxy port. Use the other app\'s port.';
 
   @override
+  String get proxyHttpNoUdp =>
+      'An HTTP proxy carries no UDP: this app\'s UDP traffic (calls, QUIC) is dropped.';
+
+  @override
   String get routeEnforcementWithIncludeAll =>
       'Enforce tunnel routes cannot be combined with Include all networks. Turn one of them off.';
 
@@ -987,6 +991,25 @@ class AppLocalizationsEn extends AppLocalizations {
   @override
   String get perAppInvalidProfile =>
       'Use a supported mode and up to 256 names or paths, each at most 1024 bytes without control characters, with targets only for listed apps. An active mode needs at least one app.';
+
+  @override
+  String perAppTooManyRules(int count) {
+    return 'This list has $count names or paths; the limit is 256. Remove some to save.';
+  }
+
+  @override
+  String perAppTargetOwnPort(String app) {
+    return '$app: the proxy address is Elarni\'s own proxy port. Use the other app\'s port.';
+  }
+
+  @override
+  String get perAppPickerRefused =>
+      'Those files could not be added. Choose up to 256 program files at a time, each with a path of at most 1024 bytes.';
+
+  @override
+  String perAppNotSaved(String reason) {
+    return 'Not saved. $reason Your draft is kept.';
+  }
 
   @override
   String get perAppUnsupportedPlatform => 'Unsupported profile platform.';

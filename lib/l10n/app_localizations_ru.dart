@@ -412,6 +412,10 @@ class AppLocalizationsRu extends AppLocalizations {
       'Это собственный порт прокси Elarni. Укажите порт другого приложения.';
 
   @override
+  String get proxyHttpNoUdp =>
+      'HTTP-прокси не передаёт UDP: UDP-трафик этого приложения (звонки, QUIC) отбрасывается.';
+
+  @override
   String get routeEnforcementWithIncludeAll =>
       '«Принудительные маршруты туннеля» нельзя совмещать с «Включать все сети». Выключите одно из них.';
 
@@ -997,6 +1001,25 @@ class AppLocalizationsRu extends AppLocalizations {
   @override
   String get perAppInvalidProfile =>
       'Укажите поддерживаемый режим и до 256 имён или путей, каждое не длиннее 1024 байт и без управляющих символов, с целями только для указанных приложений. Активному режиму нужно хотя бы одно приложение.';
+
+  @override
+  String perAppTooManyRules(int count) {
+    return 'В списке $count имён и путей, а предел — 256. Удалите часть, чтобы сохранить.';
+  }
+
+  @override
+  String perAppTargetOwnPort(String app) {
+    return '$app: адрес прокси — собственный порт Elarni. Укажите порт другого приложения.';
+  }
+
+  @override
+  String get perAppPickerRefused =>
+      'Эти файлы не удалось добавить. Выбирайте до 256 файлов программ за раз, путь каждого — не длиннее 1024 байт.';
+
+  @override
+  String perAppNotSaved(String reason) {
+    return 'Не сохранено. $reason Черновик остался.';
+  }
 
   @override
   String get perAppUnsupportedPlatform => 'Неподдерживаемая платформа профиля.';

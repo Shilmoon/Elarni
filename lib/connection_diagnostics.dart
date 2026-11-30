@@ -39,6 +39,9 @@ const supportIssueCodes = {
   'vpn_firewall_unavailable',
   'vpn_guard_busy',
   'vpn_guard_stale',
+  'per_app_target_missing',
+  'assets_missing',
+  'missing_geodata',
 };
 
 final _wintunFailure = RegExp(r'^vpn_wintun_failed(_\d{1,10})?$');

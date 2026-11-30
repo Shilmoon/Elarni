@@ -779,7 +779,13 @@ class _ElarniHomeState extends State<ElarniHome> {
         final routeError = settings.routeEnforcementError;
         if (routeError != null)
           throw FormatException(routeEnforcementText(routeError));
-        if (!await _saveSettings(settings)) {
+        // The editor, which keeps the draft, says why, and only it: a known
+        // cause as the window would word it, else that trying again may help.
+        ConnectionIssue? issue;
+        if (!await _saveSettings(settings, refused: (value) => issue = value)) {
+          if (issue case final known? when known.code != 'operation_failed') {
+            throw FormatException(l10n.perAppNotSaved(known.description));
+          }
           throw StateError('Settings were not saved');
         }
         if (mounted) setState(() => _perAppDraft!.reset(_settings));
