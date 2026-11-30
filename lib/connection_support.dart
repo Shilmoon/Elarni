@@ -1,4 +1,5 @@
 import 'connection_diagnostics.dart';
+import 'per_app_routing.dart' show perAppRuleName;
 import 'platform_services.dart';
 import 'strings.dart';
 
@@ -15,6 +16,8 @@ final class ConnectionIssue {
 
   static ConnectionIssue from(Object error) {
     if (error is! PlatformException) return forCode('operation_failed');
+    if (error.code == 'listener_unavailable')
+      return listenerPort(error.details, error.message);
     if (error.details case final Map details) {
       final diagnostic = details['diagnostics'] is Map
           ? details['diagnostics'] as Map
@@ -24,6 +27,26 @@ final class ConnectionIssue {
       if (diagnostic['code'] == 'timeout') return forCode('healthFailure');
       if (diagnostic['httpStatus'] case final num status when status != 0)
         return forCode('invalidTarget');
+    }
+    // The rules whose per-app server is gone, or connects through another
+    // server, when the backend names them.
+    if (error.details case final List rules
+        when rules.isNotEmpty && rules.every((rule) => rule is String)) {
+      final apps = rules.cast<String>().map(perAppRuleName).toSet().join(', ');
+      switch (error.code) {
+        case 'per_app_target_missing':
+          return ConnectionIssue(
+            error.code,
+            l10n.issuePerAppTargetMissingNamed(apps),
+            l10n.issuePerAppTargetMissingRemedy,
+          );
+        case 'per_app_target_chained':
+          return ConnectionIssue(
+            error.code,
+            l10n.issuePerAppTargetChainedNamed(apps),
+            l10n.issuePerAppTargetChainedRemedy,
+          );
+      }
     }
     return forCode(error.code);
   }
@@ -105,6 +128,11 @@ final class ConnectionIssue {
         l10n.issueVpnGuardStaleRemedy,
       ),
       'busy' => (l10n.issueBusy, l10n.issueBusyRemedy),
+      // A start can go on failing, so waiting may not be enough (macOS).
+      'settings_busy_connecting' => (
+        l10n.issueSettingsBusyConnecting,
+        l10n.issueSettingsBusyConnectingRemedy,
+      ),
       // One support code for diagnostics, but each failure needs its own
       // step: another copy holds the data, it cannot be read again (Reset),
       // or the disk or keyring failed.
@@ -124,6 +152,10 @@ final class ConnectionIssue {
       'per_app_target_missing' => (
         l10n.issuePerAppTargetMissing,
         l10n.issuePerAppTargetMissingRemedy,
+      ),
+      'per_app_target_chained' => (
+        l10n.issuePerAppTargetChained,
+        l10n.issuePerAppTargetChainedRemedy,
       ),
       'assets_missing' => (
         l10n.issueAssetsMissing,
@@ -151,7 +183,24 @@ final class ConnectionIssue {
     return ConnectionIssue(issue, message, remedy);
   }
 
-  String get description => '$message $remedy';
+  /// A local proxy port that could not be used: [port] when the platform
+  /// names it, and [reason] 'reserved' when Windows refused it as reserved or
+  /// held by another program for itself. Without a port (an older backend)
+  /// the text is the generic one.
+  static ConnectionIssue listenerPort(Object? port, Object? reason) =>
+      switch (port) {
+        final int port => ConnectionIssue(
+          'listener_unavailable',
+          reason == 'reserved'
+              ? l10n.issueListenerPortReserved(port)
+              : l10n.issueListenerPortUnavailable(port),
+          // Each text says what to do.
+          '',
+        ),
+        _ => forCode('listener_unavailable'),
+      };
+
+  String get description => remedy.isEmpty ? message : '$message $remedy';
 }
 
 /// The text for a failure [code], or null for a code without one of its own:
@@ -188,6 +237,8 @@ String listenerNotice(String value) {
     'scheduled_refresh_failed' => l10n.scheduledRefreshFailed,
     'scheduled_refresh_needs_review' => l10n.scheduledRefreshNeedsReview,
     'per_app_target_missing' => l10n.perAppTargetGoneKept,
+    'per_app_target_gone' => l10n.perAppTargetGone,
+    'per_app_target_unresolved' => l10n.perAppTargetUnresolved,
     'selected_server_replaced' => l10n.selectedServerReplaced,
     'managed_list_missing' => l10n.managedListMissing,
     'connection_stopped' => l10n.connectionStoppedUnexpectedly,

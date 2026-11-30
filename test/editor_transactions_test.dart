@@ -72,7 +72,11 @@ void main() {
     final routeToggle = windows
         ? 'Include all networks'
         : 'Enforce tunnel routes';
-    Future<void> mount(WidgetTester tester, FakeTunnelControl control) async {
+    Future<void> mount(
+      WidgetTester tester,
+      FakeTunnelControl control, {
+      QuitGate? quitGate,
+    }) async {
       await tester.binding.setSurfaceSize(const Size(1280, 1100));
       addTearDown(() => tester.binding.setSurfaceSize(null));
       const channel = MethodChannel('com.elarni/desktop');
@@ -87,7 +91,7 @@ void main() {
       });
       addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
       await tester.pumpWidget(
-        ElarniApp(tunnelControl: control, windows: windows),
+        ElarniApp(tunnelControl: control, windows: windows, quitGate: quitGate),
       );
       await tester.pumpAndSettle();
     }
@@ -116,15 +120,14 @@ void main() {
         expect(control.writes, 1);
         expect(find.textContaining('draft is kept'), findsOneWidget);
         expect(tester.widget<TextField>(rules).controller!.text, 'browser.exe');
-        // The app-wide message lies over the page's buttons until dismissed.
-        await tester.tap(find.byTooltip('Dismiss message'));
-        await tester.pumpAndSettle();
+        // The editor says it, once; nothing is said over the page.
+        expect(find.byTooltip('Dismiss message'), findsNothing);
         await tester.tap(find.widgetWithText(Tab, 'Routing profiles'));
         await tester.pumpAndSettle();
         expect(control.writes, 2);
         expect(tester.widget<TextField>(rules).controller!.text, 'browser.exe');
-        await tester.tap(find.byTooltip('Dismiss message'));
-        await tester.pumpAndSettle();
+        expect(find.textContaining('draft is kept'), findsOneWidget);
+        expect(find.byTooltip('Dismiss message'), findsNothing);
         await tester.tap(find.text('Update draft'));
         await tester.pumpAndSettle();
         await tester.tap(find.text('Done'));
@@ -205,6 +208,109 @@ void main() {
         expect(control.writes, windows ? 6 : 5);
         expect(checked(), isTrue);
         expect(control.connectCalls + control.disconnectCalls, 0);
+        await tester.pumpWidget(const SizedBox());
+      },
+    );
+
+    testWidgets(
+      'Import saves the per-app draft first, and a rejected draft keeps the page and imports nothing ($windows)',
+      (tester) async {
+        final control = RejectableEditors();
+        await mount(tester, control);
+        var clipboardReads = 0;
+        final messenger = tester.binding.defaultBinaryMessenger;
+        messenger.setMockMethodCallHandler(SystemChannels.platform, (
+          call,
+        ) async {
+          if (call.method != 'Clipboard.getData') return null;
+          clipboardReads++;
+          return {'text': 'synthetic profile'};
+        });
+        addTearDown(
+          () =>
+              messenger.setMockMethodCallHandler(SystemChannels.platform, null),
+        );
+        int? writesAtImport;
+        List<String>? savedAtImport;
+        control.onImport = (_, _) async {
+          writesAtImport = control.writes;
+          savedAtImport = control.settings.perAppProcesses;
+          return SubscriptionOperationResult(snapshot: control.snapshot);
+        };
+        Future<void> import(String source) async {
+          await tester.tap(find.byKey(const Key('import-toggle')));
+          await tester.pumpAndSettle();
+          await tester.tap(find.byKey(Key('import-$source')));
+          await tester.pumpAndSettle();
+        }
+
+        await openPerAppRouting(tester);
+        await tester.tap(find.text('Add apps'));
+        await tester.pumpAndSettle();
+        await tester.tap(find.text('Example Browser'));
+        await tester.pumpAndSettle();
+        // The rejected draft stops each import before the clipboard is read
+        // or a file is asked for; the page stays, with the reason, once.
+        await import('clipboard');
+        expect(control.writes, 1);
+        expect(clipboardReads, 0);
+        expect(control.importedSources, isEmpty);
+        await import('file');
+        expect(control.writes, 2);
+        expect(control.importedSources, isEmpty);
+        expect(find.textContaining('draft is kept'), findsOneWidget);
+        expect(find.byTooltip('Dismiss message'), findsNothing);
+        expect(find.widgetWithText(Tab, 'Per-app routing'), findsOneWidget);
+        expect(find.text('Example Browser'), findsOneWidget);
+        // A draft that saves is saved before the import, which lands on Home.
+        control.reject = false;
+        await import('clipboard');
+        expect(control.writes, 3);
+        expect(clipboardReads, 1);
+        expect(control.importedSources, ['text']);
+        expect(control.importedProfiles, ['synthetic profile']);
+        expect(writesAtImport, 3);
+        expect(savedAtImport, ['browser.exe']);
+        expect(find.widgetWithText(Tab, 'Per-app routing'), findsNothing);
+        await tester.pumpWidget(const SizedBox());
+      },
+    );
+
+    testWidgets(
+      'a quit saves the per-app draft first, and a rejected draft cancels it with the page kept ($windows)',
+      (tester) async {
+        final control = RejectableEditors();
+        final quitGate = QuitGate();
+        await mount(tester, control, quitGate: quitGate);
+        Future<bool> quit() async {
+          final allowed = quitGate.allows();
+          await tester.pumpAndSettle();
+          return allowed;
+        }
+
+        // Nothing to save: the quit goes on.
+        expect(await quit(), isTrue);
+        await openPerAppRouting(tester);
+        expect(await quit(), isTrue);
+        expect(control.writes, 0);
+        await tester.tap(find.text('Add apps'));
+        await tester.pumpAndSettle();
+        await tester.tap(find.text('Example Browser'));
+        await tester.pumpAndSettle();
+        // A rejected draft cancels the quit; the page stays with the reason.
+        expect(await quit(), isFalse);
+        expect(control.writes, 1);
+        expect(find.textContaining('draft is kept'), findsOneWidget);
+        expect(find.byTooltip('Dismiss message'), findsNothing);
+        expect(find.widgetWithText(Tab, 'Per-app routing'), findsOneWidget);
+        expect(find.text('Example Browser'), findsOneWidget);
+        control.reject = false;
+        expect(await quit(), isTrue);
+        expect(control.writes, 2);
+        expect(control.settings.perAppProcesses, ['browser.exe']);
+        // Saved: the next quit has nothing to save.
+        expect(await quit(), isTrue);
+        expect(control.writes, 2);
         await tester.pumpWidget(const SizedBox());
       },
     );

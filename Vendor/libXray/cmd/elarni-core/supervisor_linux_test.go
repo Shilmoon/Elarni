@@ -681,6 +681,117 @@ func TestLinuxSupervisorKeepsTheKillSwitchAcrossARestart(t *testing.T) {
 	}
 }
 
+// Regression: a supervisor that died with its kill switch in place (its app was killed, or quit
+// for an update) had it reaped by the next supervisor before that one's tunnel was up, and
+// traffic left outside for the seconds the start took.
+func TestLinuxSupervisorTakesOverADeadSupervisorsKillSwitch(t *testing.T) {
+	lock := filepath.Join(t.TempDir(), "vpn.lock")
+	var calls []string
+	var mu sync.Mutex
+	call := func(format string, values ...any) {
+		mu.Lock()
+		defer mu.Unlock()
+		calls = append(calls, fmt.Sprintf(format, values...))
+	}
+	leftover := linuxNetwork{Name: "rv00000000dead", Table: 12900, Priority: 12900, Mark: 0x52560000 | 12900, DNSPort: 5353}
+	left := []linuxNetwork{leftover, leftover}
+	modes := []string{"run", "run", "fail", "run"}
+	reserved := 0
+	host := linuxTunnelHost{
+		lock: func() (*os.File, error) { return acquireLinuxVPNLock(lock) },
+		adopt: func() linuxNetwork {
+			call("adopt")
+			if len(left) == 0 {
+				return linuxNetwork{}
+			}
+			network := left[0]
+			left = left[1:]
+			return network
+		},
+		reserve: func() (linuxNetwork, error) {
+			reserved++
+			network := linuxNetwork{Name: fmt.Sprintf("rv%012d", reserved), Table: 12000 + reserved, Priority: 12000 + reserved, Mark: leftover.Mark, DNSPort: 5353}
+			call("reserve %s", network.Name)
+			return network, nil
+		},
+		cleanup: func(network linuxNetwork) error { call("cleanup %s", network.Name); return nil },
+		forget:  func(network linuxNetwork) { call("forget %s", network.Name) },
+		worker: func(events func(linuxReply)) (*linuxChild, error) {
+			child, err := startLinuxChild(linuxWorkerFixture(modes[0]), events)
+			modes = modes[1:]
+			return child, err
+		},
+	}
+	commands, closed, replies := make(chan linuxCommand), make(chan struct{}), make(chan linuxReply, 4)
+	done := make(chan int, 1)
+	go func() {
+		done <- superviseLinuxTunnels(context.Background(), commands, closed, func(reply linuxReply) error { replies <- reply; return nil }, os.Getuid(), host)
+	}()
+	step := func(stage string, command linuxCommand, ready bool, expected ...string) {
+		t.Helper()
+		select {
+		case commands <- command:
+		case code := <-done:
+			t.Fatalf("%s: the supervisor exited with %d", stage, code)
+		}
+		select {
+		case reply := <-replies:
+			if reply.Ready != ready {
+				t.Fatalf("%s answered %+v", stage, reply)
+			}
+		case <-time.After(10 * time.Second):
+			t.Fatalf("%s: the supervisor did not answer", stage)
+		}
+		mu.Lock()
+		got := calls
+		calls = nil
+		mu.Unlock()
+		if fmt.Sprint(got) != fmt.Sprint(expected) {
+			t.Fatalf("%s: host calls %v, want %v", stage, got, expected)
+		}
+	}
+	locked := func() bool {
+		file, err := acquireLinuxVPNLock(lock)
+		if err == nil {
+			file.Close()
+		}
+		return err != nil
+	}
+	blocking := linuxCommand{Action: "start", Request: vpnRequest{Config: linuxConfigFixture,
+		RoutePolicy: &share.WindowsRoutePolicy{IncludedRoutes: []string{"0.0.0.0/0"}, BlockWithoutVPN: true}}}
+	open := linuxCommand{Action: "start", Request: vpnRequest{Config: linuxConfigFixture}}
+	stop, release := linuxCommand{Action: "stop"}, linuxCommand{Action: "stop", Release: true}
+
+	// A tunnel without the kill switch asks for none: reserve reaps what the dead supervisor left.
+	step("open start", open, true, "reserve rv000000000001")
+	step("open stop", stop, true, "cleanup rv000000000001", "cleanup rv000000000001", "forget rv000000000001")
+
+	// The leftover goes only once this tunnel has its own kill switch.
+	step("start", blocking, true, "adopt", "reserve rv000000000002", "cleanup rv00000000dead", "forget rv00000000dead")
+	step("disconnect", release, true, "cleanup rv000000000002", "cleanup rv000000000002", "forget rv000000000002")
+
+	// The tunnel fails to start: what it installed goes, the leftover stays as this supervisor's.
+	step("failed start", blocking, false, "adopt", "reserve rv000000000003", "cleanup rv000000000003", "cleanup rv000000000003", "forget rv000000000003")
+	if !locked() {
+		t.Fatal("a failed start gave up the tunnel lock under the kill switch it took over")
+	}
+	// It is kept like one of its own: the next tunnel replaces it without asking the host again.
+	step("retry", blocking, true, "reserve rv000000000004", "cleanup rv00000000dead", "forget rv00000000dead")
+	step("last disconnect", release, true, "cleanup rv000000000004", "cleanup rv000000000004", "forget rv000000000004")
+	if locked() {
+		t.Fatal("a disconnect kept the tunnel lock")
+	}
+	close(closed)
+	select {
+	case code := <-done:
+		if code != 0 {
+			t.Fatalf("exit %d", code)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("the supervisor outlived its owner")
+	}
+}
+
 // Regression: a frame with only log lines (metrics off) or a tunnel loss was taken
 // for the reply to the next command.
 func TestLinuxBrokerTellsEventsFromReplies(t *testing.T) {

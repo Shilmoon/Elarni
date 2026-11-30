@@ -22,6 +22,10 @@ type Rule struct {
 	matchesDomain bool
 	// Elarni: the rule stands for "no rule matched" (RoutingRule.fallback).
 	fallback bool
+	// Elarni: set on a process rule whose target leads only to loopback proxies; true skips the rule
+	// for a connection that matched it, in every pass: the connection's owner serves those proxies
+	// (own_proxy.go).
+	skip func(routing.Context) bool
 }
 
 func (r *Rule) GetTag() (string, error) {
@@ -33,7 +37,7 @@ func (r *Rule) GetTag() (string, error) {
 
 // Apply checks rule matching of current routing context.
 func (r *Rule) Apply(ctx routing.Context) bool {
-	return r.Condition.Apply(ctx)
+	return r.Condition.Apply(ctx) && (r.skip == nil || !r.skip(ctx))
 }
 
 func (rr *RoutingRule) BuildCondition() (Condition, error) {

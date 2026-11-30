@@ -27,3 +27,8 @@ func (w *Writer) Len() int32 {
 func (w *Writer) Interrupt() {
 	w.pipe.Interrupt()
 }
+
+// Done is closed once the pipe is closed or interrupted, from either end (Elarni: see Reader.Done).
+func (w *Writer) Done() <-chan struct{} {
+	return w.pipe.done.Wait()
+}

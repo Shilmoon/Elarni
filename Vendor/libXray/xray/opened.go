@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 
 	"github.com/xtls/xray-core/app/dispatcher"
@@ -17,9 +18,10 @@ import (
 // Elarni: a listed app that was running before the tunnel started may keep connections that
 // skip per-app routing: Windows keeps a connection on the network it opened it on. After the
 // tunnel is up, its owner asks the core to reset them, so the app reconnects through the tunnel,
-// and the connections view lists them, with those this system would not reset. On Windows the
-// same holds for every program: a connection opened before the tunnel, or between two tunnels,
-// runs outside it for as long as it lives, so the core resets those too.
+// and the connections view lists them, with those this system would not reset. On Windows, and
+// on Linux while a per-app gate is on, the same holds for every program: a connection opened
+// before the tunnel, or between two tunnels, runs outside it for as long as it lives, so the core
+// resets those too.
 
 // perAppRule is one listed rule of the per-app gate: the router tries them in order, own rules
 // before "children:" rules, and the first that matches a program decides where its traffic goes.
@@ -62,6 +64,13 @@ func perAppGate(configJSON string) (rules []perAppRule, rest bool) {
 	return rules, rest
 }
 
+// HasPerAppGate reports whether the configuration routes by program: its per-app gate lists one,
+// or sends the programs it does not list direct.
+func HasPerAppGate(configJSON string) bool {
+	rules, rest := perAppGate(configJSON)
+	return len(rules) > 0 || !rest
+}
+
 // perAppTunnel tells which programs the per-app gate sends into the tunnel.
 type perAppTunnel struct {
 	rules    []perAppRule
@@ -94,12 +103,16 @@ func (t *perAppTunnel) decides(process xnet.Process) (tunnel, listed bool) {
 }
 
 // tunnelRules and tunnelRest are the running core's perAppGate; keptOpened holds the
-// connections it listed as kept, which a later pass leaves out.
+// connections a pass could not reset, or kept as accepted here, which a later pass leaves out:
+// true for one the mover leaves outside the tunnel (see MoveOpenedConnectionsSince's outside).
 var (
 	tunnelRules []perAppRule
 	tunnelRest  bool
-	keptOpened  map[xnet.TCPConnection]struct{}
+	keptOpened  map[xnet.TCPConnection]bool
 )
+
+// listProcesses lists the running programs, which the mover ties connections to.
+var listProcesses = xnet.ListProcesses
 
 var sharedAddressSpace = netip.MustParsePrefix("100.64.0.0/10")
 
@@ -125,13 +138,16 @@ var outsideTunnel = func(connection xnet.TCPConnection, tunnel []netip.Prefix, r
 // started and run outside the tunnel, whose addresses tunnel holds, and lists them in the recent
 // connections: reset, or kept where this system does not let the core reset them.
 //
-// routed is for a system that keeps a connection on the network it was opened on (Windows): it
-// tells whether the system now routes an address into the tunnel. With it, the connections to
+// routed is for a system that keeps a connection on the network it was opened on (Windows, and
+// Linux while a per-app gate is on): it tells whether the system now routes an address into the
+// tunnel. With it, the connections to
 // those addresses are reset for every program the tunnel takes, listed or not, and only those:
 // one to an excluded route keeps its way. They are not listed unless a listed app owns them, and
-// this program's other processes keep theirs, which they bind to the physical network.
+// this program's other processes keep theirs, which they bind to the physical network. On Linux a
+// connection this host accepted is kept too, and listed as kept: see acceptedHere.
 func MoveOpenedConnections(tunnel []netip.Prefix, routed func(netip.Addr) bool) (reset, kept int) {
-	return MoveOpenedConnectionsSince(tunnel, routed, nil)
+	reset, kept, _ = MoveOpenedConnectionsSince(tunnel, routed, nil, nil)
+	return reset, kept
 }
 
 // PerAppGate is a core's per-app gate as it was at one moment.
@@ -155,22 +171,59 @@ func ReplacedPerAppGate() *PerAppGate {
 // the others have outside the tunnel was looked at when it started; a connection they have
 // there since, they opened that way on purpose (an excluded route, a socket bound to the
 // physical network), and a reload must not cut it. A nil since takes every program.
-func MoveOpenedConnectionsSince(tunnel []netip.Prefix, routed func(netip.Addr) bool, since *PerAppGate) (reset, kept int) {
+//
+// cut tells whether the system itself moves a connection to an address into the tunnel at its
+// next packet, which closes it (Linux, where the firewall keeps only what outside lists): one
+// the core could not reset there is counted and listed as reset, not as kept.
+//
+// outside lists the connections, open now, that the mover leaves outside the tunnel on purpose:
+// those of the programs the per-app gate sends direct, this program's other processes', and
+// those this host accepted. It leaves out a connection whose program it cannot find and one it
+// could not reset. With routed, Linux's firewall lets only these keep their network
+// (linuxNetwork.KeepOlder). It is nil when the pass could not tell: the connections or the
+// programs could not be listed, or no core runs.
+func MoveOpenedConnectionsSince(tunnel []netip.Prefix, routed, cut func(netip.Addr) bool, since *PerAppGate) (reset, kept int, outside []xnet.TCPConnection) {
+	return moveOpened(tunnel, routed, cut, since, true)
+}
+
+// OpenedOutside is the outside list of MoveOpenedConnectionsSince with routed set, without a
+// pass: it resets and lists nothing, and takes every destination as routed into the tunnel. The
+// Linux worker asks it before its firewall goes in, which then lets only these out.
+func OpenedOutside(tunnel []netip.Prefix) []xnet.TCPConnection {
+	_, _, outside := moveOpened(tunnel, func(netip.Addr) bool { return true }, nil, nil, false)
+	return outside
+}
+
+func moveOpened(tunnel []netip.Prefix, routed, cut func(netip.Addr) bool, since *PerAppGate, move bool) (reset, kept int, outside []xnet.TCPConnection) {
 	coreServerMu.Lock()
 	server, rules, rest := coreServer, tunnelRules, tunnelRest
 	coreServerMu.Unlock()
 	everyProgram := routed != nil && rest
-	if server == nil || !everyProgram && !slices.ContainsFunc(rules, func(rule perAppRule) bool { return rule.tunnel }) {
-		return 0, 0
+	// With routed, outside is wanted even when the tunnel takes no program that was running.
+	if server == nil || routed == nil && !slices.ContainsFunc(rules, func(rule perAppRule) bool { return rule.tunnel }) {
+		return 0, 0, nil
 	}
 	connections, err := xnet.EstablishedTCPConnections()
-	if err != nil || len(connections) == 0 {
-		return 0, 0
-	}
-	listed, err := xnet.ListProcesses()
 	if err != nil {
-		return 0, 0
+		return 0, 0, nil
+	} else if len(connections) == 0 {
+		return 0, 0, []xnet.TCPConnection{}
 	}
+	var listening map[netip.AddrPort]struct{}
+	var ephemeral [2]uint16
+	if routed != nil && listeningHere != nil {
+		if listening, err = listeningHere(); err != nil {
+			return 0, 0, nil
+		}
+		if ephemeralPorts != nil {
+			ephemeral, _ = ephemeralPorts()
+		}
+	}
+	listed, err := listProcesses()
+	if err != nil {
+		return 0, 0, nil
+	}
+	outside = []xnet.TCPConnection{}
 	processes := make(map[int]xnet.Process, len(listed))
 	for _, process := range listed {
 		processes[process.PID] = process
@@ -182,7 +235,8 @@ func MoveOpenedConnectionsSince(tunnel []netip.Prefix, routed func(netip.Addr) b
 		was = newPerAppTunnel(since.rules)
 		was.rest = routed != nil && since.rest
 	}
-	type decision struct{ tunnel, listed bool }
+	// tunnel: the gate sends the program into the tunnel; taken: the since gate did already.
+	type decision struct{ tunnel, listed, taken bool }
 	decisions := map[int]decision{}
 	self := os.Getpid()
 	own := ""
@@ -193,13 +247,16 @@ func MoveOpenedConnectionsSince(tunnel []netip.Prefix, routed func(netip.Addr) b
 	before := keptOpened
 	coreServerMu.Unlock()
 	var entries []dispatcher.RecentConnection
-	var keeps []xnet.TCPConnection
+	keeps := map[xnet.TCPConnection]bool{}
 	for _, connection := range connections {
 		process, ok := processes[connection.PID]
 		if !ok || connection.PID == self || !outsideTunnel(connection, tunnel, routed != nil) {
 			continue
 		}
-		if _, known := before[connection]; known {
+		if stays, known := before[connection]; known {
+			if stays {
+				outside = append(outside, connection)
+			}
 			continue
 		}
 		decided, seen := decisions[connection.PID]
@@ -209,40 +266,95 @@ func MoveOpenedConnectionsSince(tunnel []netip.Prefix, routed func(netip.Addr) b
 				decided.tunnel = false
 			}
 			if was != nil && decided.tunnel {
-				if taken, _ := was.decides(process); taken {
-					decided.tunnel = false
-				}
+				decided.taken, _ = was.decides(process)
 			}
 			decisions[connection.PID] = decided
 		}
-		if !decided.tunnel || routed != nil && !routed(connection.Remote.Addr().Unmap()) {
+		if !decided.tunnel {
+			outside = append(outside, connection)
+			continue
+		}
+		if decided.taken || routed != nil && !routed(connection.Remote.Addr().Unmap()) {
 			continue
 		}
 		before := "reset"
-		if xnet.ResetTCPConnection(connection) != nil {
+		switch {
+		case acceptedHere(connection, listening, ephemeral):
 			before = "kept"
-			keeps = append(keeps, connection)
+			outside = append(outside, connection)
+			keeps[connection] = true
 			kept++
-		} else {
+		case !move:
+			continue
+		case xnet.ResetTCPConnection(connection) == nil:
 			reset++
+		case cut != nil && cut(connection.Remote.Addr().Unmap()):
+			// The system moves it into the tunnel at its next packet, which closes it.
+			keeps[connection] = false
+			reset++
+		default:
+			before = "kept"
+			keeps[connection] = false
+			kept++
 		}
 		if decided.listed {
 			entries = append(entries, dispatcher.RecentConnection{Network: "tcp", Host: connection.Remote.Addr().Unmap().String(),
 				Port: connection.Remote.Port(), Owner: "found", PID: process.PID, Name: process.Name, Path: process.Path, Before: before})
 		}
 	}
+	if !move {
+		return 0, 0, outside
+	}
 	coreServerMu.Lock()
 	defer coreServerMu.Unlock()
 	if coreServer == server {
 		if keptOpened == nil {
-			keptOpened = map[xnet.TCPConnection]struct{}{}
+			keptOpened = map[xnet.TCPConnection]bool{}
 		}
-		for _, connection := range keeps {
-			keptOpened[connection] = struct{}{}
+		for connection, stays := range keeps {
+			keptOpened[connection] = stays
 		}
 		if recent, ok := server.GetFeature(routing.DispatcherType()).(*dispatcher.DefaultDispatcher); ok {
 			recent.NoteOpenedBefore(entries)
 		}
 	}
-	return reset, kept
+	return reset, kept, outside
+}
+
+// acceptedHere reports whether this host accepted connection: a socket in listening listens on its
+// local port, at its local address or at the wildcard address of either family, or its local port
+// lies outside ephemeral, the range the system picks a connection's own port from ({0, 0}: not
+// known), so a program asked for that port. Its peer reached a service here from outside, and the
+// firewall answers it there (answerInbound, KeepOlder on Linux), so a reset would only cut the
+// session: the peer would not reconnect through the tunnel.
+func acceptedHere(connection xnet.TCPConnection, listening map[netip.AddrPort]struct{}, ephemeral [2]uint16) bool {
+	port := connection.Local.Port()
+	if ephemeral[1] != 0 && (port < ephemeral[0] || port > ephemeral[1]) {
+		return true
+	}
+	for _, address := range []netip.Addr{connection.Local.Addr().Unmap(), netip.IPv4Unspecified(), netip.IPv6Unspecified()} {
+		if _, ok := listening[netip.AddrPortFrom(address, port)]; ok {
+			return true
+		}
+	}
+	return false
+}
+
+// portRange reads the range of ip_local_port_range, two numbers apart by white space.
+func portRange(text string) (ports [2]uint16, ok bool) {
+	fields := strings.Fields(text)
+	if len(fields) != 2 {
+		return ports, false
+	}
+	for i, field := range fields {
+		port, err := strconv.ParseUint(field, 10, 16)
+		if err != nil || port == 0 {
+			return [2]uint16{}, false
+		}
+		ports[i] = uint16(port)
+	}
+	if ports[0] > ports[1] {
+		return [2]uint16{}, false
+	}
+	return ports, true
 }

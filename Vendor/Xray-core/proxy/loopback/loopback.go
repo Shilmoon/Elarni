@@ -57,6 +57,10 @@ func (l *Loopback) Process(ctx context.Context, link *transport.Link, _ internet
 		// get a shallow copy to avoid modifying the inbound tag in upstream context
 		*inbound = *originInbound
 	}
+	// Elarni: the DNS outbound's IPv6 check routes an asker's own traffic from where it came in.
+	if inbound.OriginTag == "" {
+		inbound.OriginTag = inbound.Tag
+	}
 	inbound.Tag = l.inboundTag
 	ctx = session.ContextWithInbound(ctx, inbound)
 

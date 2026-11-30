@@ -350,9 +350,21 @@ func RuleNamesBuild(rule string) bool {
 }
 
 func ruleNamesBuild(rule, goos string) bool {
-	rule = strings.TrimPrefix(rule, "children:")
-	r := versionedRule(strings.TrimPrefix(rule, "exact:"), goos)
+	rule = strings.TrimPrefix(strings.TrimPrefix(rule, "children:"), "exact:")
+	// An AppImage's file, App-1.2.0.AppImage, is read as its path is.
+	if image, ok := appImageFile(rule); ok {
+		path := normalPath(image, goos)
+		return normalPathKey(path, goos) != path
+	}
+	r := versionedRule(rule, goos)
 	return r != nil && strings.Join(r.keys, "/") != strings.Join(r.parts, "/")
+}
+
+// appImageFile returns the image of an "appimage:" rule that names one image by its absolute
+// path, which routing follows as a path rule; not a folder of images.
+func appImageFile(rule string) (string, bool) {
+	image, ok := strings.CutPrefix(rule, "appimage:")
+	return image, ok && strings.HasPrefix(image, "/") && !strings.HasSuffix(image, "/")
 }
 
 // RuleVersion returns a program's version of a rule: what stands in its path where the rule's
@@ -435,17 +447,29 @@ func SameProcessRule(saved, app string) bool {
 	if saved == app {
 		return true
 	}
-	for _, kind := range []string{"flatpak:", "appimage:"} {
-		if strings.HasPrefix(saved, kind) || strings.HasPrefix(app, kind) {
+	savedPath, savedExact := strings.CutPrefix(saved, "exact:")
+	appPath, appExact := strings.CutPrefix(app, "exact:")
+	// Two AppImage files compare as two paths do, as routing follows them; a folder of images
+	// as it is written.
+	savedImage, savedIsImage := strings.CutPrefix(savedPath, "appimage:")
+	appImage, appIsImage := strings.CutPrefix(appPath, "appimage:")
+	if savedIsImage || appIsImage {
+		if !savedIsImage || !appIsImage {
 			return false
 		}
+		_, savedFile := appImageFile(savedPath)
+		_, appFile := appImageFile(appPath)
+		if !savedFile || !appFile {
+			return savedImage == appImage
+		}
+		savedPath, appPath = savedImage, appImage
+	} else if strings.HasPrefix(saved, "flatpak:") || strings.HasPrefix(app, "flatpak:") {
+		return false
 	}
 	savedService, isService := strings.CutPrefix(saved, "service:")
 	if appService, ok := strings.CutPrefix(app, "service:"); ok || isService {
 		return ok && isService && strings.EqualFold(savedService, appService)
 	}
-	savedPath, savedExact := strings.CutPrefix(saved, "exact:")
-	appPath, appExact := strings.CutPrefix(app, "exact:")
 	savedPath, appPath = normalPath(savedPath, runtime.GOOS), normalPath(appPath, runtime.GOOS)
 	named := strings.Contains(savedPath, "/")
 	switch {

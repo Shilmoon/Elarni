@@ -368,6 +368,17 @@ func (h *Handler) GetOutbound() proxy.Outbound {
 	return h.proxy
 }
 
+// LoopbackServer returns its proxy's server when the proxy is a SOCKS or HTTP client whose server
+// is on this device (Elarni): routing does not send the program that serves it there.
+func (h *Handler) LoopbackServer() (net.Destination, bool) {
+	if client, ok := h.proxy.(interface {
+		LoopbackServer() (net.Destination, bool)
+	}); ok {
+		return client.LoopbackServer()
+	}
+	return net.Destination{}, false
+}
+
 // Start implements common.Runnable.
 func (h *Handler) Start() error {
 	return nil

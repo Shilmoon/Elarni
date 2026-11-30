@@ -1,0 +1,824 @@
+package dispatcher
+
+import (
+	"context"
+	"net/http"
+	"net/http/httptest"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/xtls/xray-core/app/router"
+	"github.com/xtls/xray-core/common"
+	"github.com/xtls/xray-core/common/buf"
+	c "github.com/xtls/xray-core/common/ctx"
+	"github.com/xtls/xray-core/common/net"
+	"github.com/xtls/xray-core/common/serial"
+	"github.com/xtls/xray-core/common/session"
+	"github.com/xtls/xray-core/features/outbound"
+	"github.com/xtls/xray-core/features/routing"
+	routing_session "github.com/xtls/xray-core/features/routing/session"
+	"github.com/xtls/xray-core/transport"
+	"github.com/xtls/xray-core/transport/pipe"
+)
+
+// openedOutbound is what an outbound got of a connection: its context and its link.
+type openedOutbound struct {
+	ctx  context.Context
+	link *transport.Link
+}
+
+// openHandler is an outbound that holds each connection until it ends: until its context is
+// cancelled, as task.Run returns in a real outbound, or the app's side of the link stops. Like
+// the outbound handler of a server, it changes the session's target once it has the connection.
+type openHandler struct {
+	tag    string
+	opened chan<- openedOutbound // nil: nothing waits for it
+}
+
+func (h *openHandler) Start() error                         { return nil }
+func (h *openHandler) Close() error                         { return nil }
+func (h *openHandler) Tag() string                          { return h.tag }
+func (h *openHandler) SenderSettings() *serial.TypedMessage { return nil }
+func (h *openHandler) ProxySettings() *serial.TypedMessage  { return nil }
+func (h *openHandler) Dispatch(ctx context.Context, link *transport.Link) {
+	outbounds := session.OutboundsFromContext(ctx)
+	ob := outbounds[len(outbounds)-1]
+	ob.Target.Address = net.DomainAddress("server-side.test")
+	ob.RouteTarget = ob.Target
+	stopped := make(chan struct{})
+	go func() {
+		defer close(stopped)
+		for {
+			mb, err := link.Reader.ReadMultiBuffer()
+			buf.ReleaseMulti(mb)
+			if err != nil {
+				return
+			}
+		}
+	}()
+	if h.opened != nil {
+		h.opened <- openedOutbound{ctx, link}
+	}
+	select {
+	case <-ctx.Done():
+	case <-stopped:
+	}
+}
+
+// reentryHandler sends a connection through routing again under another inbound tag, as the
+// loopback outbound that a per-app rule following normal routing names does.
+type reentryHandler struct {
+	tag string
+	d   *DefaultDispatcher
+}
+
+func (h *reentryHandler) Start() error                         { return nil }
+func (h *reentryHandler) Close() error                         { return nil }
+func (h *reentryHandler) Tag() string                          { return h.tag }
+func (h *reentryHandler) SenderSettings() *serial.TypedMessage { return nil }
+func (h *reentryHandler) ProxySettings() *serial.TypedMessage {
+	return &serial.TypedMessage{Type: "xray.proxy.loopback.Config"}
+}
+func (h *reentryHandler) Dispatch(ctx context.Context, link *transport.Link) {
+	outbounds := session.OutboundsFromContext(ctx)
+	ob := outbounds[len(outbounds)-1]
+	inbound := *session.InboundFromContext(ctx)
+	inbound.Tag = h.tag
+	ctx = session.ContextWithInbound(ctx, &inbound)
+	ctx = session.ContextWithContent(ctx, new(session.Content))
+	_ = h.d.DispatchLink(ctx, ob.Target, link)
+}
+
+// earlyHandler hands each connection to a session of its own and returns at once when the link
+// is made of pipes, as Mux.Cool does. The session holds the connection until the link's reader
+// stops, whatever the context does, and then closes the link, as a mux session does when it ends.
+type earlyHandler struct {
+	tag    string
+	opened chan<- openedOutbound
+}
+
+func (h *earlyHandler) Start() error                         { return nil }
+func (h *earlyHandler) Close() error                         { return nil }
+func (h *earlyHandler) Tag() string                          { return h.tag }
+func (h *earlyHandler) SenderSettings() *serial.TypedMessage { return nil }
+func (h *earlyHandler) ProxySettings() *serial.TypedMessage  { return nil }
+func (h *earlyHandler) Dispatch(ctx context.Context, link *transport.Link) {
+	reader, writer := link.Reader, link.Writer
+	hold := func() {
+		for {
+			mb, err := reader.ReadMultiBuffer()
+			buf.ReleaseMulti(mb)
+			if err != nil {
+				break
+			}
+		}
+		common.Interrupt(reader)
+		common.Close(writer)
+	}
+	h.opened <- openedOutbound{ctx, link}
+	if _, ok := link.Reader.(*pipe.Reader); ok {
+		go hold()
+		return
+	}
+	hold()
+}
+
+// reloadingRouter is the fixture's router with a change of the rules that comes in right after its
+// next decision, before the dispatcher has the connection on its list.
+type reloadingRouter struct {
+	*router.Router
+	between func()
+}
+
+func (r *reloadingRouter) PickRoute(ctx routing.Context) (routing.Route, error) {
+	route, err := r.Router.PickRoute(ctx)
+	if between := r.between; between != nil {
+		r.between = nil
+		between()
+	}
+	return route, err
+}
+
+type openHandlers struct {
+	sync.Mutex
+	handlers map[string]outbound.Handler
+	fallback string // the tag of the default outbound, if any
+}
+
+func (*openHandlers) Type() interface{} { return outbound.ManagerType() }
+func (*openHandlers) Start() error      { return nil }
+func (*openHandlers) Close() error      { return nil }
+func (m *openHandlers) GetHandler(tag string) outbound.Handler {
+	m.Lock()
+	defer m.Unlock()
+	return m.handlers[tag]
+}
+func (m *openHandlers) GetDefaultHandler() outbound.Handler {
+	m.Lock()
+	defer m.Unlock()
+	return m.handlers[m.fallback]
+}
+func (*openHandlers) AddHandler(context.Context, outbound.Handler) error { return nil }
+func (*openHandlers) ListHandlers(context.Context) []outbound.Handler    { return nil }
+func (m *openHandlers) RemoveHandler(_ context.Context, tag string) error {
+	m.Lock()
+	defer m.Unlock()
+	delete(m.handlers, tag)
+	return nil
+}
+
+type openFixture struct {
+	d        *DefaultDispatcher
+	router   *router.Router
+	handlers *openHandlers
+	opened   chan openedOutbound
+}
+
+func newOpenFixture(t *testing.T, rules ...*router.RoutingRule) *openFixture {
+	t.Helper()
+	f := &openFixture{opened: make(chan openedOutbound, 16), handlers: &openHandlers{handlers: map[string]outbound.Handler{}}}
+	for _, tag := range []string{"elarni-direct", "elarni-app-0", "elarni-app-1", "elarni-block"} {
+		f.handlers.handlers[tag] = &openHandler{tag: tag, opened: f.opened}
+	}
+	f.router = new(router.Router)
+	common.Must(f.router.Init(context.Background(), &router.Config{Rule: rules}, &countingDNS{}, f.handlers, nil))
+	f.d = &DefaultDispatcher{ohm: f.handlers, router: f.router}
+	common.Must(f.d.Start())
+	t.Cleanup(func() { _ = f.d.Close() })
+	return f
+}
+
+func (f *openFixture) rules(t *testing.T, rules ...*router.RoutingRule) {
+	t.Helper()
+	if err := f.router.ReloadRules(&router.Config{Rule: rules}, false); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func (f *openFixture) tracked() int {
+	f.d.open.Lock()
+	defer f.d.open.Unlock()
+	return len(f.d.open.entries)
+}
+
+// trackedSoon waits until want connections are tracked: a connection that an outbound handed on
+// leaves the list once its link ends, which the dispatcher learns in a goroutine of its own.
+func (f *openFixture) trackedSoon(t *testing.T, want int) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for f.tracked() != want {
+		if time.Now().After(deadline) {
+			t.Fatalf("%d connections tracked, want %d", f.tracked(), want)
+		}
+		time.Sleep(time.Millisecond)
+	}
+}
+
+// fromPort is a per-app rule for the app whose connections come from port, as process rules
+// tell apps apart; a tag without the per-app prefix makes it a rule of normal routing.
+func fromPort(tag string, port uint32, outboundTag string) *router.RoutingRule {
+	return &router.RoutingRule{RuleTag: tag, TargetTag: &router.RoutingRule_Tag{Tag: outboundTag}, InboundTag: []string{"elarni-tun"},
+		SourcePortList: &net.PortList{Range: []*net.PortRange{{From: port, To: port}}}}
+}
+
+// fromInbound is a rule for every connection of an inbound.
+func fromInbound(tag, inbound, outboundTag string) *router.RoutingRule {
+	return &router.RoutingRule{RuleTag: tag, TargetTag: &router.RoutingRule_Tag{Tag: outboundTag}, InboundTag: []string{inbound}}
+}
+
+var openTarget = net.TCPDestination(net.ParseAddress("192.0.2.1"), 443)
+
+// heldOpen is a connection the TUN inbound dispatched, as it does: DispatchLink holds it until
+// the outbound returns.
+type heldOpen struct {
+	outbound openedOutbound
+	returned chan struct{}
+	app      *pipe.Writer // what the app sends
+	replies  *pipe.Reader // what the app receives
+}
+
+// dispatch opens a connection from the app at port, without waiting for its outbound.
+func (f *openFixture) dispatch(inbound string, port net.Port) *heldOpen {
+	ctx := c.ContextWithID(context.Background(), session.NewID())
+	ctx = session.ContextWithInbound(ctx, &session.Inbound{Tag: inbound, Source: net.TCPDestination(net.LocalHostIP, port)})
+	uplinkReader, uplinkWriter := pipe.New(pipe.WithoutSizeLimit())
+	downlinkReader, downlinkWriter := pipe.New(pipe.WithoutSizeLimit())
+	held := &heldOpen{returned: make(chan struct{}), app: uplinkWriter, replies: downlinkReader}
+	go func() {
+		defer close(held.returned)
+		_ = f.d.DispatchLink(ctx, openTarget, &transport.Link{Reader: uplinkReader, Writer: downlinkWriter})
+	}()
+	return held
+}
+
+// routeNow routes a connection from the app at port as Dispatch does, on a link of two pipes,
+// but in this goroutine: its dispatch has returned when routeNow does. It returns the app's side
+// and what the outbound got.
+func (f *openFixture) routeNow(t *testing.T, ctx context.Context, port net.Port) (*transport.Link, openedOutbound) {
+	t.Helper()
+	ctx = c.ContextWithID(ctx, session.NewID())
+	ctx = session.ContextWithInbound(ctx, &session.Inbound{Tag: "elarni-tun", Source: net.TCPDestination(net.LocalHostIP, port)})
+	ctx = session.ContextWithOutbounds(ctx, []*session.Outbound{{OriginalTarget: openTarget, Target: openTarget}})
+	ctx = session.ContextWithContent(ctx, new(session.Content))
+	app, outbound := f.d.getLink(ctx)
+	t.Cleanup(func() {
+		common.Interrupt(app.Writer)
+		common.Interrupt(app.Reader)
+	})
+	f.d.routedDispatch(ctx, outbound, openTarget)
+	select {
+	case opened := <-f.opened:
+		return app, opened
+	case <-time.After(5 * time.Second):
+		t.Fatalf("no outbound took the connection from port %d", port)
+		return nil, openedOutbound{}
+	}
+}
+
+// open opens a connection from the app at port and waits until its outbound holds it.
+func (f *openFixture) open(t *testing.T, inbound string, port net.Port) *heldOpen {
+	t.Helper()
+	held := f.dispatch(inbound, port)
+	select {
+	case held.outbound = <-f.opened:
+	case <-time.After(5 * time.Second):
+		t.Fatalf("no outbound took the connection from port %d", port)
+	}
+	t.Cleanup(func() {
+		common.Interrupt(held.app)
+		common.Interrupt(held.replies)
+		<-held.returned
+	})
+	return held
+}
+
+func (h *heldOpen) ended() bool { return h.outbound.ctx.Err() != nil }
+
+// endedAndGone checks that the connection was ended: its outbound stopped, its dispatch returned
+// and what the app receives was cut.
+func (h *heldOpen) endedAndGone(t *testing.T, name string) {
+	t.Helper()
+	if !h.ended() {
+		t.Fatalf("%s was not ended", name)
+	}
+	select {
+	case <-h.returned:
+	case <-time.After(5 * time.Second):
+		t.Fatalf("%s: the dispatch did not return", name)
+	}
+	if _, err := h.replies.ReadMultiBufferTimeout(5 * time.Second); err == nil || err == buf.ErrReadTimeout {
+		t.Fatalf("%s: the app's side was not cut: %v", name, err)
+	}
+}
+
+// A live per-app change ends the open connections of the apps whose target it changes, so they
+// reconnect by the new rule. The other apps' connections stay, and so do connections that no
+// per-app rule routes before or after the change, whatever it does to their route.
+func TestAPerAppChangeEndsTheConnectionsItMoves(t *testing.T) {
+	f := newOpenFixture(t,
+		fromPort("elarni-per-app-listed-0", 50001, "elarni-direct"),
+		fromPort("elarni-per-app-listed-1", 50002, "elarni-direct"),
+		fromInbound("elarni-per-app-other", "elarni-tun", "elarni-app-0"),
+		fromInbound("", "elarni-socks", "elarni-direct"),
+	)
+	moved := f.open(t, "elarni-tun", 50001)
+	blocked := f.open(t, "elarni-tun", 50002)
+	other := f.open(t, "elarni-tun", 50003)
+	unlisted := f.open(t, "elarni-socks", 50004)
+	if n := f.tracked(); n != 4 {
+		t.Fatalf("%d open connections tracked, want the 4 that the rules routed", n)
+	}
+	if n := f.d.CloseMovedPerAppConnections(); n != 0 {
+		t.Fatalf("unchanged rules ended %d connections", n)
+	}
+
+	// The first app goes from Direct to a server. Normal routing changes too, which per-app
+	// routing does not, and its connection stays.
+	f.rules(t,
+		fromPort("elarni-per-app-listed-0", 50001, "elarni-app-1"),
+		fromPort("elarni-per-app-listed-1", 50002, "elarni-direct"),
+		fromInbound("elarni-per-app-other", "elarni-tun", "elarni-app-0"),
+		fromInbound("", "elarni-socks", "elarni-block"),
+	)
+	if n := f.d.CloseMovedPerAppConnections(); n != 1 {
+		t.Fatalf("a change of one app's target ended %d connections", n)
+	}
+	moved.endedAndGone(t, "the moved app's connection")
+	if blocked.ended() || other.ended() || unlisted.ended() {
+		t.Fatalf("connections whose per-app decision is the same were ended: %v %v %v", blocked.ended(), other.ended(), unlisted.ended())
+	}
+
+	// The second app is blocked; the rules are numbered anew, which changes no decision.
+	f.rules(t,
+		fromPort("elarni-per-app-listed-0", 50002, "elarni-block"),
+		fromPort("elarni-per-app-listed-1", 50001, "elarni-app-1"),
+		fromInbound("elarni-per-app-other", "elarni-tun", "elarni-app-0"),
+		fromInbound("", "elarni-socks", "elarni-block"),
+	)
+	if n := f.d.CloseMovedPerAppConnections(); n != 1 {
+		t.Fatalf("blocking one app ended %d connections", n)
+	}
+	blocked.endedAndGone(t, "the blocked app's connection")
+	if other.ended() || unlisted.ended() {
+		t.Fatal("blocking one app ended another's connection")
+	}
+	if n := f.tracked(); n != 2 {
+		t.Fatalf("%d connections tracked after two ended, want 2", n)
+	}
+}
+
+// 178.1: every connection the router routes is tracked, not only those a per-app rule routed:
+// turning per-app routing on with an app set to Block ends what that app had open, which normal
+// routing, here its default outbound, sent to a server. The other apps' connections in the tunnel
+// are ended too, as their first route is now the per-app rule that sends them on to normal
+// routing; a connection of another inbound stays, as no per-app rule routes it.
+func TestTurningPerAppRoutingOnEndsWhatItMoves(t *testing.T) {
+	f := newOpenFixture(t, fromInbound("", "elarni-socks", "elarni-direct"))
+	f.handlers.fallback = "elarni-app-0"
+	f.handlers.handlers["elarni-apps-0"] = &reentryHandler{tag: "elarni-apps-0", d: f.d}
+	blocked := f.open(t, "elarni-tun", 50001)
+	other := f.open(t, "elarni-tun", 50002)
+	socks := f.open(t, "elarni-socks", 50003)
+	if n := f.tracked(); n != 3 {
+		t.Fatalf("%d open connections tracked, want all 3", n)
+	}
+	f.rules(t,
+		fromPort("elarni-per-app-listed-0", 50001, "elarni-block"),
+		fromInbound("elarni-per-app-other", "elarni-tun", "elarni-apps-0"),
+		fromInbound("", "elarni-socks", "elarni-direct"),
+	)
+	if n := f.d.CloseMovedPerAppConnections(); n != 2 {
+		t.Fatalf("turning per-app routing on ended %d connections, want the 2 in the tunnel", n)
+	}
+	blocked.endedAndGone(t, "the blocked app's connection")
+	other.endedAndGone(t, "the unlisted app's connection")
+	if socks.ended() {
+		t.Fatal("a connection that no per-app rule routes was ended")
+	}
+}
+
+// A connection whose per-app rule now names an outbound that is gone, or that no rule takes any
+// more, is ended too: the dispatcher would not send a new one where the old one goes.
+func TestAConnectionWithoutItsRouteOrOutboundIsEnded(t *testing.T) {
+	f := newOpenFixture(t,
+		fromPort("elarni-per-app-listed-0", 50001, "elarni-app-1"),
+		fromInbound("elarni-per-app-other", "elarni-tun", "elarni-app-0"),
+	)
+	server := f.open(t, "elarni-tun", 50001)
+	other := f.open(t, "elarni-tun", 50002)
+
+	common.Must(f.handlers.RemoveHandler(context.Background(), "elarni-app-1"))
+	if n := f.d.CloseMovedPerAppConnections(); n != 1 {
+		t.Fatalf("an outbound taken away ended %d connections", n)
+	}
+	server.endedAndGone(t, "the connection through the removed outbound")
+	if other.ended() {
+		t.Fatal("the other apps' connection was ended")
+	}
+
+	f.rules(t, fromPort("elarni-per-app-listed-0", 50001, "elarni-direct"))
+	if n := f.d.CloseMovedPerAppConnections(); n != 1 {
+		t.Fatalf("rules that take the connection no more ended %d connections", n)
+	}
+	other.endedAndGone(t, "the connection no rule takes")
+}
+
+// An inbound that hands the dispatcher no link of its own gets one made of two pipes; ending the
+// connection cuts both, so the inbound stops reading the app and stops waiting for a reply.
+func TestAnEndedConnectionIsCutBothWays(t *testing.T) {
+	f := newOpenFixture(t, fromInbound("elarni-per-app-other", "elarni-tun", "elarni-direct"))
+	ctx := c.ContextWithID(context.Background(), session.NewID())
+	ctx = session.ContextWithInbound(ctx, &session.Inbound{Tag: "elarni-tun", Source: net.TCPDestination(net.LocalHostIP, 50001)})
+	inbound, err := f.d.Dispatch(ctx, openTarget)
+	common.Must(err)
+	defer common.Interrupt(inbound.Writer)
+	var outbound openedOutbound
+	select {
+	case outbound = <-f.opened:
+	case <-time.After(5 * time.Second):
+		t.Fatal("no outbound took the connection")
+	}
+	f.rules(t, fromInbound("elarni-per-app-other", "elarni-tun", "elarni-block"))
+	if n := f.d.CloseMovedPerAppConnections(); n != 1 || outbound.ctx.Err() == nil {
+		t.Fatalf("the change ended %d connections", n)
+	}
+	if err := inbound.Writer.WriteMultiBuffer(buf.MergeBytes(nil, []byte("more"))); err == nil {
+		t.Fatal("the app can still send")
+	}
+	if _, err := inbound.Reader.(*pipe.Reader).ReadMultiBufferTimeout(5 * time.Second); err == nil || err == buf.ErrReadTimeout {
+		t.Fatalf("the app still waits for a reply: %v", err)
+	}
+}
+
+// A connection is tracked until its link ends: one that the app ends, or that a change ended,
+// leaves the list when its outbound returns, as DispatchLink's caller holds the link until then.
+func TestAnEndedConnectionLeavesTheList(t *testing.T) {
+	f := newOpenFixture(t, fromInbound("elarni-per-app-other", "elarni-tun", "elarni-direct"))
+	closedByApp := f.open(t, "elarni-tun", 50001)
+	endedByChange := f.open(t, "elarni-tun", 50002)
+	if n := f.tracked(); n != 2 {
+		t.Fatalf("%d connections tracked, want 2", n)
+	}
+	common.Must(closedByApp.app.Close())
+	select {
+	case <-closedByApp.returned:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the dispatch did not return when the app closed its connection")
+	}
+	if n := f.tracked(); n != 1 {
+		t.Fatalf("%d connections tracked after the app closed one, want 1", n)
+	}
+	f.rules(t, fromInbound("elarni-per-app-other", "elarni-tun", "elarni-block"))
+	if n := f.d.CloseMovedPerAppConnections(); n != 1 {
+		t.Fatalf("the change ended %d connections", n)
+	}
+	endedByChange.endedAndGone(t, "the connection the change moved")
+	if n := f.tracked(); n != 0 {
+		t.Fatalf("%d connections tracked after both ended", n)
+	}
+	if n := f.d.CloseMovedPerAppConnections(); n != 0 {
+		t.Fatalf("a connection that is gone was ended again: %d", n)
+	}
+}
+
+// A per-app rule that follows normal routing sends the connection through a loopback outbound
+// and routes it again. That is the same connection, tracked once by its first decision: what
+// normal routing does with it is not the per-app decision.
+func TestAReenteredConnectionIsTrackedByItsFirstDecision(t *testing.T) {
+	f := newOpenFixture(t)
+	f.handlers.handlers["elarni-apps-0"] = &reentryHandler{tag: "elarni-apps-0", d: f.d}
+	// The re-entered decision carries a per-app tag here, which compiled rules never give it, so
+	// that tracking it again would show.
+	f.rules(t,
+		fromPort("elarni-per-app-listed-0", 50001, "elarni-apps-0"),
+		fromInbound("elarni-per-app-again", "elarni-apps-0", "elarni-app-0"),
+	)
+	held := f.open(t, "elarni-tun", 50001)
+	if n := f.tracked(); n != 1 {
+		t.Fatalf("a re-entered connection is tracked %d times", n)
+	}
+	f.rules(t,
+		fromPort("elarni-per-app-listed-0", 50001, "elarni-apps-0"),
+		fromInbound("elarni-per-app-again", "elarni-apps-0", "elarni-app-1"),
+	)
+	if n := f.d.CloseMovedPerAppConnections(); n != 0 || held.ended() {
+		t.Fatalf("a change of normal routing ended %d connections", n)
+	}
+	f.rules(t,
+		fromPort("elarni-per-app-listed-0", 50001, "elarni-direct"),
+		fromInbound("elarni-per-app-again", "elarni-apps-0", "elarni-app-1"),
+	)
+	if n := f.d.CloseMovedPerAppConnections(); n != 1 {
+		t.Fatalf("a change of the per-app decision ended %d connections", n)
+	}
+	held.endedAndGone(t, "the re-entered connection")
+}
+
+// A connection is asked about again with what its first decision saw, and the process its rules
+// looked up then: a process lookup scans the system's sockets, and the outbounds change the
+// session's target as they go.
+func TestTheFirstDecisionIsKeptWithItsLookup(t *testing.T) {
+	link := &routing_session.Context{
+		Inbound: &session.Inbound{Tag: "elarni-tun", Source: net.TCPDestination(net.LocalHostIP, 50001)},
+		Outbound: &session.Outbound{OriginalTarget: openTarget, Target: openTarget,
+			RouteTarget: net.TCPDestination(net.DomainAddress("named.test"), 443)},
+		Content: &session.Content{Protocol: "tls", Attributes: map[string]string{":path": "/"}},
+	}
+	link.LookupProcess(func() (int, string, string, error) { return 42, "app", "/opt/app/app", nil })
+	kept := firstDecision(link)
+
+	link.Inbound.Tag = "elarni-apps-0"
+	link.Outbound.Target.Address = net.DomainAddress("server-side.test")
+	link.Outbound.RouteTarget = link.Outbound.Target
+	link.Content.Protocol = "quic"
+	link.Content.Attributes[":path"] = "/other"
+
+	if kept.GetInboundTag() != "elarni-tun" || kept.GetSourcePort() != 50001 || kept.GetTargetDomain() != "named.test" ||
+		len(kept.GetTargetIPs()) != 1 || kept.GetProtocol() != "tls" || kept.GetAttributes()[":path"] != "/" {
+		t.Fatalf("the kept decision changed with the session: %+v %+v %+v", kept.Inbound, kept.Outbound, kept.Content)
+	}
+	pid, name, path, err := kept.LookupProcess(func() (int, string, string, error) {
+		t.Error("the process was looked up again")
+		return 0, "", "", nil
+	})
+	if pid != 42 || name != "app" || path != "/opt/app/app" || err != nil {
+		t.Fatalf("kept lookup %d %q %q %v", pid, name, path, err)
+	}
+
+	// A decision that looked nothing up keeps nothing: a rule asked later looks it up then.
+	if _, _, _, _, looked := firstDecision(&routing_session.Context{Inbound: link.Inbound}).LookedUpProcess(); looked {
+		t.Fatal("a lookup that was never made was kept")
+	}
+}
+
+// 178.2: an outbound that hands the connection on returns before the connection ends, as Mux.Cool
+// does with a link of pipes. The connection stays on the list, so a change still ends it, and
+// leaves it when both ends of its link are closed or its inbound's context ends.
+func TestAConnectionAnOutboundHandedOnIsKeptUntilItsLinkEnds(t *testing.T) {
+	f := newOpenFixture(t, fromInbound("elarni-per-app-other", "elarni-tun", "elarni-mux"))
+	f.handlers.handlers["elarni-mux"] = &earlyHandler{tag: "elarni-mux", opened: f.opened}
+
+	moved, _ := f.routeNow(t, context.Background(), 50001)
+	if n := f.tracked(); n != 1 {
+		t.Fatalf("%d connections tracked after the outbound handed one on", n)
+	}
+	f.rules(t, fromInbound("elarni-per-app-other", "elarni-tun", "elarni-block"))
+	if n := f.d.CloseMovedPerAppConnections(); n != 1 {
+		t.Fatalf("the change ended %d connections that an outbound handed on", n)
+	}
+	if _, err := moved.Reader.(*pipe.Reader).ReadMultiBufferTimeout(5 * time.Second); err == nil || err == buf.ErrReadTimeout {
+		t.Fatalf("the app still waits for a reply: %v", err)
+	}
+	f.trackedSoon(t, 0)
+
+	// The app closes its side, and the session then closes the link.
+	f.rules(t, fromInbound("elarni-per-app-other", "elarni-tun", "elarni-mux"))
+	closedByApp, _ := f.routeNow(t, context.Background(), 50002)
+	if n := f.tracked(); n != 1 {
+		t.Fatalf("%d connections tracked after the outbound handed one on", n)
+	}
+	common.Must(common.Close(closedByApp.Writer))
+	f.trackedSoon(t, 0)
+
+	// The inbound's context ends while the link is still open.
+	ctx, cancel := context.WithCancel(context.Background())
+	f.routeNow(t, ctx, 50003)
+	if n := f.tracked(); n != 1 {
+		t.Fatalf("%d connections tracked after the outbound handed one on", n)
+	}
+	cancel()
+	f.trackedSoon(t, 0)
+}
+
+// The context a kept connection's outbound gets ends with the connection. The inbound's context
+// may outlive it by far, as the context of core.Dial's caller does, and a context made from it
+// that is never cancelled stays in it, and keeps its values, among them the core, until it ends.
+func TestAConnectionThatEndedLeavesNoContextInItsInbounds(t *testing.T) {
+	f := newOpenFixture(t, fromInbound("elarni-per-app-other", "elarni-tun", "elarni-mux"), fromInbound("", "elarni-socks", "elarni-direct"))
+	f.handlers.handlers["elarni-mux"] = &earlyHandler{tag: "elarni-mux", opened: f.opened}
+	inbound, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	endsSoon := func(name string, outbound openedOutbound) {
+		t.Helper()
+		select {
+		case <-outbound.ctx.Done():
+		case <-time.After(5 * time.Second):
+			t.Fatalf("%s ended, and its outbound's context did not", name)
+		}
+	}
+
+	// An outbound handed the connection on, and the link ends after the dispatch returned.
+	handedOn, outbound := f.routeNow(t, inbound, 50001)
+	common.Must(common.Close(handedOn.Writer))
+	f.trackedSoon(t, 0)
+	endsSoon("a connection an outbound handed on", outbound)
+
+	// The outbound held the connection until it ended, on a link that is not made of pipes: the
+	// inbound holds such a link until the dispatch returns.
+	ctx := c.ContextWithID(inbound, session.NewID())
+	ctx = session.ContextWithInbound(ctx, &session.Inbound{Tag: "elarni-socks", Source: net.TCPDestination(net.LocalHostIP, 50002)})
+	uplinkReader, uplinkWriter := pipe.New(pipe.WithoutSizeLimit())
+	downlinkReader, downlinkWriter := pipe.New(pipe.WithoutSizeLimit())
+	defer common.Interrupt(downlinkReader)
+	returned := make(chan struct{})
+	go func() {
+		defer close(returned)
+		_ = f.d.DispatchLink(ctx, openTarget, &transport.Link{Reader: struct{ *pipe.Reader }{uplinkReader}, Writer: downlinkWriter})
+	}()
+	select {
+	case outbound = <-f.opened:
+	case <-time.After(5 * time.Second):
+		t.Fatal("no outbound took the connection")
+	}
+	if n := f.tracked(); n != 1 {
+		t.Fatalf("%d connections tracked, want 1", n)
+	}
+	common.Must(uplinkWriter.Close())
+	select {
+	case <-returned:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the dispatch did not return when the app closed its connection")
+	}
+	if n := f.tracked(); n != 0 {
+		t.Fatalf("%d connections tracked after the only one ended", n)
+	}
+	endsSoon("a connection its outbound held", outbound)
+}
+
+// Stopping the core ends the connections it keeps, and they leave the list. Its outbounds stop
+// with it, but an inbound may hold its side of a link open after that, as core.Dial's caller
+// holds its connection, and an entry would keep the stopped core.
+func TestStoppingTheCoreEndsTheConnectionsItKeeps(t *testing.T) {
+	f := newOpenFixture(t, fromInbound("elarni-per-app-other", "elarni-tun", "elarni-mux"), fromInbound("", "elarni-socks", "elarni-direct"))
+	f.handlers.handlers["elarni-mux"] = &earlyHandler{tag: "elarni-mux", opened: f.opened}
+	handedOn, outbound := f.routeNow(t, context.Background(), 50001)
+	held := f.open(t, "elarni-socks", 50002)
+	if n := f.tracked(); n != 2 {
+		t.Fatalf("%d connections tracked, want 2", n)
+	}
+	common.Must(f.d.Close())
+	held.endedAndGone(t, "the connection its outbound held")
+	if outbound.ctx.Err() == nil {
+		t.Fatal("the connection an outbound handed on was not ended")
+	}
+	if _, err := handedOn.Reader.(*pipe.Reader).ReadMultiBufferTimeout(5 * time.Second); err == nil || err == buf.ErrReadTimeout {
+		t.Fatalf("the app still waits for a reply from a stopped core: %v", err)
+	}
+	f.trackedSoon(t, 0)
+}
+
+// 178.3: a change of the rules that comes in after a connection's decision, and reads the list
+// before the connection is on it, still ends it: the connection checks itself before its outbound
+// has it. A change that leaves its route as it is lets it through.
+func TestAChangeBeforeAConnectionIsListedStillEndsIt(t *testing.T) {
+	f := newOpenFixture(t,
+		fromPort("elarni-per-app-listed-0", 50001, "elarni-direct"),
+		fromInbound("elarni-per-app-other", "elarni-tun", "elarni-app-0"),
+	)
+	between := &reloadingRouter{Router: f.router}
+	f.d.router = between
+	change := func(rules ...*router.RoutingRule) func() {
+		return func() {
+			if err := f.router.ReloadRules(&router.Config{Rule: rules}, false); err != nil {
+				t.Error(err)
+			}
+			f.d.CloseMovedPerAppConnections()
+		}
+	}
+
+	between.between = change(
+		fromPort("elarni-per-app-listed-0", 50001, "elarni-block"),
+		fromInbound("elarni-per-app-other", "elarni-tun", "elarni-app-0"),
+	)
+	held := f.dispatch("elarni-tun", 50001)
+	select {
+	case <-f.opened:
+		t.Fatal("the connection that the change blocked reached the outbound of its old route")
+	case <-held.returned:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the dispatch did not return")
+	}
+	if _, err := held.replies.ReadMultiBufferTimeout(5 * time.Second); err == nil || err == buf.ErrReadTimeout {
+		t.Fatalf("the app's side was not cut: %v", err)
+	}
+	if n := f.tracked(); n != 0 {
+		t.Fatalf("%d connections tracked after the change ended the only one", n)
+	}
+
+	between.between = change(
+		fromPort("elarni-per-app-listed-0", 50001, "elarni-direct"),
+		fromInbound("elarni-per-app-other", "elarni-tun", "elarni-app-0"),
+	)
+	if kept := f.open(t, "elarni-tun", 50002); kept.ended() {
+		t.Fatal("a change that left the connection's route as it is ended it")
+	}
+	if n := f.tracked(); n != 1 {
+		t.Fatalf("%d connections tracked, want 1", n)
+	}
+}
+
+// 178.4: asking the rules again about an open connection routes no connection, so a rule's
+// webhook is told only of the connection's own routing, not of the checks after each change.
+func TestACheckAfterAChangeTellsNoWebhook(t *testing.T) {
+	var posts atomic.Int32
+	hook := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { posts.Add(1) }))
+	defer hook.Close()
+	hooked := func(outboundTag string) *router.RoutingRule {
+		rule := fromPort("elarni-per-app-listed-0", 50001, outboundTag)
+		rule.Webhook = &router.WebhookConfig{Url: hook.URL}
+		return rule
+	}
+	f := newOpenFixture(t, hooked("elarni-direct"))
+	held := f.open(t, "elarni-tun", 50001)
+	// Replacing the rules closes their webhooks, which waits for what they are still telling.
+	f.rules(t, hooked("elarni-direct"))
+	if n := posts.Load(); n != 1 {
+		t.Fatalf("routing the connection told the webhook %d times", n)
+	}
+	if n := f.d.CloseMovedPerAppConnections(); n != 0 {
+		t.Fatalf("unchanged rules ended %d connections", n)
+	}
+	f.rules(t, hooked("elarni-block"))
+	if n := f.d.CloseMovedPerAppConnections(); n != 1 {
+		t.Fatalf("blocking the app ended %d connections", n)
+	}
+	held.endedAndGone(t, "the blocked app's connection")
+	f.rules(t)
+	if n := posts.Load(); n != 1 {
+		t.Fatalf("the webhook was told %d times, want only the 1 of the connection's routing", n)
+	}
+}
+
+// Connections open and close while changes are checked against them, and their outbounds change
+// the session as they go; run with -race.
+func TestReroutingRacesNoDispatch(t *testing.T) {
+	f := newOpenFixture(t)
+	for tag, handler := range f.handlers.handlers {
+		f.handlers.handlers[tag] = &openHandler{tag: handler.Tag()}
+	}
+	f.handlers.handlers["elarni-apps-0"] = &reentryHandler{tag: "elarni-apps-0", d: f.d}
+	sets := [][]*router.RoutingRule{{
+		fromPort("elarni-per-app-listed-0", 40001, "elarni-direct"),
+		fromPort("elarni-per-app-listed-1", 40002, "elarni-apps-0"),
+		fromInbound("elarni-per-app-other", "elarni-tun", "elarni-app-0"),
+		fromInbound("", "elarni-apps-0", "elarni-app-1"),
+		fromInbound("", "elarni-socks", "elarni-direct"),
+	}, {
+		fromPort("elarni-per-app-listed-0", 40001, "elarni-app-1"),
+		fromPort("elarni-per-app-listed-1", 40002, "elarni-apps-0"),
+		fromInbound("elarni-per-app-other", "elarni-tun", "elarni-block"),
+		fromInbound("", "elarni-apps-0", "elarni-direct"),
+		fromInbound("", "elarni-socks", "elarni-block"),
+	}}
+	f.rules(t, sets[0]...)
+
+	stop := make(chan struct{})
+	rerouted := make(chan struct{})
+	go func() {
+		defer close(rerouted)
+		for i := 0; ; i++ {
+			select {
+			case <-stop:
+				return
+			default:
+			}
+			if err := f.router.ReloadRules(&router.Config{Rule: sets[i%2]}, false); err != nil {
+				t.Error(err)
+				return
+			}
+			f.d.CloseMovedPerAppConnections()
+		}
+	}()
+	var apps sync.WaitGroup
+	for app := 0; app < 8; app++ {
+		apps.Add(1)
+		go func() {
+			defer apps.Done()
+			for i := 0; i < 40; i++ {
+				inbound, port := "elarni-tun", net.Port(40001+(app+i)%3)
+				if i%4 == 3 {
+					inbound = "elarni-socks"
+				}
+				held := f.dispatch(inbound, port)
+				if i%2 == 0 {
+					_ = held.app.Close()
+				}
+				select {
+				case <-held.returned:
+				case <-time.After(10 * time.Millisecond):
+					_ = held.app.Close()
+					<-held.returned
+				}
+				common.Interrupt(held.replies)
+			}
+		}()
+	}
+	apps.Wait()
+	close(stop)
+	<-rerouted
+	if n := f.tracked(); n != 0 {
+		t.Fatalf("%d connections tracked after all ended", n)
+	}
+}

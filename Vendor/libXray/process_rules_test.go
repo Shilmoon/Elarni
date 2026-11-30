@@ -1,10 +1,12 @@
 package libXray
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"maps"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"slices"
@@ -24,7 +26,7 @@ func warningCodes(check ProcessRuleCheck) []string {
 
 // A rule that names no program the core will see matches nothing, silently. The editor
 // shows why: the path is gone, names a folder without the trailing separator, a script
-// (the interpreter runs), a symlink (the target runs) or the wrong letter case.
+// (the interpreter runs) or the wrong letter case. A link names the program it leads to.
 func TestProcessRuleChecksExplainRulesThatMatchNothing(t *testing.T) {
 	root := t.TempDir()
 	if resolved, err := filepath.EvalSymlinks(root); err == nil {
@@ -62,7 +64,8 @@ func TestProcessRuleChecksExplainRulesThatMatchNothing(t *testing.T) {
 		if err := os.Symlink(program, link); err != nil {
 			t.Fatal(err)
 		}
-		want[link] = []string{"symlink=" + program}
+		// Routing matches the program the link leads to.
+		want[link] = nil
 		// Rules compare case-sensitively here, also on macOS's case-insensitive disks.
 		want[filepath.Join(root, "tools", "app")] = []string{"case=" + program}
 	}
@@ -163,6 +166,12 @@ func TestProcessRuleChecksOfTypedRules(t *testing.T) {
 		want["appimage:"+filepath.Join(images, "Gone.AppImage")] = []string{"missing="}
 		want["appimage:"+link] = []string{"symlink=appimage:" + image}
 		want["appimage:"+filepath.Join(root, "applications", "Cursor.AppImage")] = []string{"case=appimage:" + image}
+		// An exact rule is checked as the one image it names; its suggestions stay exact.
+		want["exact:appimage:"+image] = nil
+		want["exact:appimage:"+filepath.Join(images, "Gone.AppImage")] = []string{"missing="}
+		want["exact:appimage:"+link] = []string{"symlink=exact:appimage:" + image}
+		want["exact:appimage:"+filepath.Join(root, "applications", "Cursor.AppImage")] = []string{"case=exact:appimage:" + image}
+		want["children:exact:appimage:"+filepath.Join(images, "Gone.AppImage")] = []string{"missing="}
 		want["flatpak:org.example.Installed"] = nil
 		want["flatpak:org.example.Gone"] = []string{"missing="}
 		want["flatpak:not an id"] = []string{"missing="}
@@ -174,16 +183,22 @@ func TestProcessRuleChecksOfTypedRules(t *testing.T) {
 		want["service:ElarniNoSuchService"] = []string{"missing="}
 		want["flatpak:org.example.Gone"] = nil
 		want[`appimage:C:\Gone.AppImage`] = nil
+		want[`exact:appimage:C:\Gone.AppImage`] = nil
 	default:
 		want["flatpak:org.example.Gone"] = nil
 		want["service:wuauserv"] = nil
+		want["exact:appimage:/opt/Gone.AppImage"] = nil
 	}
 	var rules []string
 	for rule := range want {
 		rules = append(rules, rule)
 	}
 	slices.Sort(rules)
-	for i, check := range checkProcessRules(rules).Rules {
+	checks := checkProcessRules(rules).Rules
+	if len(checks) != len(rules) {
+		t.Fatalf("%d results for %d rules", len(checks), len(rules))
+	}
+	for i, check := range checks {
 		if check.Rule != rules[i] {
 			t.Fatalf("result %d is for %q, want %q", i, check.Rule, rules[i])
 		}
@@ -656,6 +671,282 @@ func TestProcessRuleChecksGiveNoWarningForASearchThatDidNotFinish(t *testing.T) 
 	}
 	slices.Sort(rules)
 	for _, check := range checkProcessRules(rules).Rules {
+		if got := warningCodes(check); !slices.Equal(got, want[check.Rule]) {
+			t.Errorf("%q: warnings %v, want %v", check.Rule, got, want[check.Rule])
+		}
+	}
+}
+
+// linkFolder links a folder to another: with a junction on Windows, which needs no privilege.
+func linkFolder(t *testing.T, target, link string) {
+	t.Helper()
+	if runtime.GOOS == "windows" {
+		if out, err := exec.Command("cmd", "/c", "mklink", "/J", link, target).CombinedOutput(); err != nil {
+			t.Fatalf("mklink /J %s %s: %v %s", link, target, err, out)
+		}
+		return
+	}
+	if err := os.Symlink(target, link); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// A rule may name a program through a link: an app's current folder, Scoop's current junction,
+// Homebrew's bin/node. Routing matches the program the link leads to, so the check counts it
+// and warns of nothing; a link that leads nowhere is not found.
+func TestProcessRuleChecksOfRulesThroughALink(t *testing.T) {
+	root := t.TempDir()
+	if resolved, err := filepath.EvalSymlinks(root); err == nil {
+		root = resolved
+	}
+	at := func(parts ...string) string { return filepath.Join(append([]string{root}, parts...)...) }
+	name := "tool"
+	if runtime.GOOS == "windows" {
+		name += ".exe"
+	}
+	program := at("Cellar", "tool", "bin", name)
+	if err := os.MkdirAll(filepath.Dir(program), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(program, []byte("\x7fELF"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	linkFolder(t, at("Cellar", "tool"), at("current"))
+	gone := at("Gone")
+	if err := os.MkdirAll(gone, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	linkFolder(t, gone, at("dangling"))
+	if err := os.Remove(gone); err != nil {
+		t.Fatal(err)
+	}
+	previous := listProcesses
+	listProcesses = func() ([]xnet.Process, error) {
+		// The core reports the program at the path the link leads to, with forward slashes.
+		return []xnet.Process{{PID: 100, Name: name, Path: filepath.ToSlash(program)}}, nil
+	}
+	t.Cleanup(func() { listProcesses = previous })
+	sep := string(filepath.Separator)
+	cases := []struct {
+		rule     string
+		running  int
+		warnings []string
+	}{
+		{filepath.Join(at("current"), "bin", name), 1, nil},
+		{at("current") + sep, 1, nil},
+		{filepath.Join(at("current"), "bin") + sep, 1, nil},
+		{"children:" + filepath.Join(at("current"), "bin", name), 1, nil},
+		{"exact:" + filepath.Join(at("current"), "bin", name), 1, nil},
+		{"exact:" + at("current") + sep, 1, nil},
+		// Without the separator the rule names the link, a folder.
+		{at("current"), 0, []string{"folder=" + at("current") + sep}},
+		{filepath.Join(at("dangling"), "bin", name), 0, []string{"missing="}},
+		{at("dangling") + sep, 0, []string{"missing="}},
+		{at("dangling"), 0, []string{"missing="}},
+	}
+	if runtime.GOOS != "windows" {
+		// Links to files need a privilege on Windows.
+		for link, target := range map[string]string{at("tool-link"): program, at("broken"): at("nowhere")} {
+			if err := os.Symlink(target, link); err != nil {
+				t.Fatal(err)
+			}
+		}
+		// Snap's /snap/bin/<app> leads to snap, which starts the app as another program, as
+		// flatpak and env do: routing would match the launcher, not the app.
+		for _, launcher := range []string{"snap", "flatpak", "env"} {
+			if err := os.MkdirAll(at("bin"), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(at("bin", launcher), []byte("\x7fELF"), 0o755); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := os.MkdirAll(at("snap-bin"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		// The app list's other launcher, a script, is told as one through a link too.
+		if err := os.WriteFile(at("bin", "start-app"), []byte("#!/bin/sh\nexec app\n"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		for link, target := range map[string]string{
+			at("snap-bin", "firefox"): at("bin", "snap"),
+			at("flatpak-app"):         at("bin", "flatpak"),
+			at("env-link"):            at("bin", "env"),
+			at("chain-firefox"):       at("snap-bin", "firefox"),
+			at("script-link"):         at("bin", "start-app"),
+		} {
+			if err := os.Symlink(target, link); err != nil {
+				t.Fatal(err)
+			}
+		}
+		cases = append(cases, []struct {
+			rule     string
+			running  int
+			warnings []string
+		}{
+			{at("tool-link"), 1, nil},
+			{"children:" + at("tool-link"), 1, nil},
+			{at("tool-link") + sep, 0, []string{"notFolder=" + at("tool-link")}},
+			{at("broken"), 0, []string{"missing="}},
+			{at("snap-bin", "firefox"), 0, []string{"launcher="}},
+			{"children:" + at("snap-bin", "firefox"), 0, []string{"launcher="}},
+			{"exact:" + at("snap-bin", "firefox"), 0, []string{"launcher="}},
+			{at("chain-firefox"), 0, []string{"launcher="}},
+			{at("flatpak-app"), 0, []string{"launcher="}},
+			{at("env-link"), 0, []string{"launcher="}},
+			{at("script-link"), 0, []string{"script="}},
+			// Listed by its own path, a launcher is a program like any other.
+			{at("bin", "snap"), 0, nil},
+		}...)
+	}
+	for _, tc := range cases {
+		check := checkProcessRules([]string{tc.rule}).Rules[0]
+		if got := warningCodes(check); check.Running != tc.running || !slices.Equal(got, tc.warnings) {
+			t.Errorf("%q: %d running, warnings %v; want %d, %v", tc.rule, check.Running, got, tc.running, tc.warnings)
+		}
+	}
+}
+
+// macOS's /usr/bin/git, /usr/bin/python3 and the other Xcode commands are no links but stubs that
+// run the tool of that name inside Xcode or the Command Line Tools, which makes the connections.
+func TestProcessRuleChecksOfMacCommandShims(t *testing.T) {
+	if runtime.GOOS != "darwin" {
+		t.Skip("Xcode command shims are macOS's")
+	}
+	if data, err := os.ReadFile("/usr/bin/git"); err != nil || !bytes.Contains(data, []byte("__xcrun_shim")) {
+		t.Skip("/usr/bin/git is no Xcode command shim on this Mac")
+	}
+	want := map[string][]string{
+		"/usr/bin/git":           {"launcher="},
+		"children:/usr/bin/git":  {"launcher="},
+		"exact:/usr/bin/git":     {"launcher="},
+		"/usr/bin/curl":          nil, // a program of its own
+		"git":                    nil, // a bare name is not checked
+		"/usr/bin/":              nil,
+		"children:/usr/bin/curl": nil,
+	}
+	var rules []string
+	for rule := range want {
+		rules = append(rules, rule)
+	}
+	slices.Sort(rules)
+	for _, check := range checkProcessRules(rules).Rules {
+		if got := warningCodes(check); !slices.Equal(got, want[check.Rule]) {
+			t.Errorf("%q: warnings %v, want %v", check.Rule, got, want[check.Rule])
+		}
+	}
+}
+
+// The programs that run WSL on Windows are known by their file names, bare or at the end of a
+// path with either separator: WSL's own, its bash.exe in Windows' system folder and the
+// distributions' launchers. A name that only contains one of them is another program, and so is
+// another bash.exe, such as Git's.
+func TestWindowsSubsystemHost(t *testing.T) {
+	hosts := []string{"wsl.exe", "wslhost.exe", "wslrelay.exe", "vmmem", "vmmem.exe", "vmmemwsl", "vmmemwsl.exe",
+		"ubuntu.exe", "ubuntu2204.exe", "ubuntu1804.exe", "debian.exe", "kali.exe", "opensuse-leap-15.6.exe",
+		"opensuse-tumbleweed.exe", "sles-15.exe", "oraclelinux79.exe", "oraclelinux_9_1.exe", "almalinux9.exe",
+		"almalinux-8.exe", "fedoraremix.exe", "archlinux.exe", "alpine.exe"}
+	others := []string{"wslconfig.exe", "mywsl.exe", "wsl.exe.bak", "vmmemx", "", "ubuntu-tools.exe", "ubuntu",
+		"debianutils.exe", "opensuse-.exe", "sles-.exe", "mybash.exe", "bash.exe.bak", "alpine.exe.bak", ".exe"}
+	for _, folder := range []string{"", "c:/windows/system32/", `c:\windows\system32\`, `c:\program files/wsl\`} {
+		for _, name := range hosts {
+			if !windowsSubsystemHost(folder + name) {
+				t.Errorf("%q: not a WSL host, want one", folder+name)
+			}
+		}
+		for _, name := range others {
+			if windowsSubsystemHost(folder + name) {
+				t.Errorf("%q: a WSL host, want none", folder+name)
+			}
+		}
+	}
+	// A folder of that name holds other programs.
+	if windowsSubsystemHost(`c:\wsl.exe\app.exe`) {
+		t.Errorf(`c:\wsl.exe\app.exe: a WSL host, want none`)
+	}
+	// WSL's bash.exe is in Windows' system folder; Git, MSYS2 and Cygwin bring their own.
+	for path, want := range map[string]bool{
+		"bash.exe":                              true,
+		`c:\windows\system32\bash.exe`:          true,
+		"c:/windows/sysnative/bash.exe":         true,
+		`c:\windows\syswow64\bash.exe`:          true,
+		`c:\program files\git\bin\bash.exe`:     false,
+		`c:\program files\git\usr\bin\bash.exe`: false,
+		"c:/msys64/usr/bin/bash.exe":            false,
+		`c:\program files/wsl\bash.exe`:         false,
+	} {
+		if got := windowsSubsystemHost(path); got != want {
+			t.Errorf("%q: a WSL host %v, want %v", path, got, want)
+		}
+	}
+}
+
+// Linux programs in WSL send their traffic as no Windows program, so a rule for a program that
+// runs WSL matches none of it, whether its file is found or not. The file's own checks come
+// first: a path that is gone is still reported, with the program it seems to have become. On
+// other systems such a rule is a name like any other.
+func TestProcessRuleChecksOfWindowsSubsystemHosts(t *testing.T) {
+	root := t.TempDir()
+	if resolved, err := filepath.EvalSymlinks(root); err == nil {
+		root = resolved
+	}
+	at := func(parts ...string) string { return filepath.Join(append([]string{root}, parts...)...) }
+	for _, program := range [][]string{{"wslhost.exe"}, {"wsl.exe"}, {"Windows", "System32", "bash.exe"}, {"Git", "bin", "bash.exe"}} {
+		if err := os.MkdirAll(filepath.Dir(at(program...)), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(at(program...), []byte("MZ"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	previous := listProcesses
+	listProcesses = func() ([]xnet.Process, error) {
+		// The core reports paths with forward slashes.
+		return []xnet.Process{
+			{PID: 100, Name: "ubuntu.exe", Path: filepath.ToSlash(at("New", "ubuntu.exe"))},
+			{PID: 101, Name: "debian.exe", Path: filepath.ToSlash(at("Run", "debian.exe"))},
+		}, nil
+	}
+	t.Cleanup(func() { listProcesses = previous })
+	// What the file's checks find, here and on Windows, where a WSL host's rule also gets the notice.
+	want := map[string][]string{
+		"wsl.exe":                            nil,
+		at("wslhost.exe"):                    nil,
+		"children:wslrelay.exe":              nil,
+		"vmmemWSL":                           nil,
+		"exact:" + at("wsl.exe"):             nil,
+		at("Gone", "wsl.exe"):                {"missing="},
+		"children:" + at("Gone", "kali.exe"): {"missing="},
+		// Gone, and the only running program of its name runs from another folder in its place.
+		at("Old", "ubuntu.exe"): {"moved=" + at("New", "ubuntu.exe")},
+		// Running, so not gone, wherever the rule's file is.
+		at("Run", "debian.exe"):               nil,
+		"bash.exe":                            nil,
+		at("Windows", "System32", "bash.exe"): nil,
+		at("Git", "bin", "bash.exe"):          nil,
+		`C:\Windows\System32\`:                nil,
+		"notepad.exe":                         nil,
+	}
+	if runtime.GOOS == "windows" {
+		for _, rule := range []string{"wsl.exe", at("wslhost.exe"), "children:wslrelay.exe", "vmmemWSL",
+			"exact:" + at("wsl.exe"), at("Gone", "wsl.exe"), "children:" + at("Gone", "kali.exe"),
+			at("Old", "ubuntu.exe"), at("Run", "debian.exe"), "bash.exe", at("Windows", "System32", "bash.exe")} {
+			want[rule] = append(want[rule], "wsl=")
+		}
+	}
+	var rules []string
+	for rule := range want {
+		rules = append(rules, rule)
+	}
+	slices.Sort(rules)
+	checks := checkProcessRules(rules).Rules
+	if len(checks) != len(rules) {
+		t.Fatalf("%d results for %d rules", len(checks), len(rules))
+	}
+	for i, check := range checks {
+		if check.Rule != rules[i] {
+			t.Fatalf("result %d is for %q, want %q", i, check.Rule, rules[i])
+		}
 		if got := warningCodes(check); !slices.Equal(got, want[check.Rule]) {
 			t.Errorf("%q: warnings %v, want %v", check.Rule, got, want[check.Rule])
 		}

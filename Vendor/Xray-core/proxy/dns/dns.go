@@ -42,7 +42,7 @@ func init() {
 		}
 		if instance := core.FromContext(ctx); instance != nil && config.(*Config).CheckIpv6 {
 			if err := core.RequireFeatures(ctx, func(router routing.Router, handlers outbound.Manager) error {
-				h.ipv6 = newIPv6Check(dialThrough(instance), routeThrough(router, handlers), publicIPv6Services())
+				h.ipv6 = newIPv6Check(dialThrough(instance), routeThrough(router, handlers), ownRouteThrough(router, handlers, net.FindProcess), publicIPv6Services())
 				return nil
 			}); err != nil {
 				return nil, err
@@ -211,8 +211,21 @@ func (h *Handler) Process(ctx context.Context, link *transport.Link, d internet.
 
 	srcNetwork := ob.Target.Network
 	inboundTag := ""
+	// Elarni: who asks, for the IPv6 check. The query's socket sent it to the address the
+	// dispatcher was given, before any sniffing changed the target. A query that no loopback
+	// re-entered, as Windows and Linux send the TUN's here, came in by its own inbound.
+	var asker dnsAsker
 	if inbound := session.InboundFromContext(ctx); inbound != nil {
 		inboundTag = inbound.Tag
+		server := ob.Target
+		if ob.OriginalTarget.IsValid() {
+			server = ob.OriginalTarget
+		}
+		origin := inbound.OriginTag
+		if origin == "" {
+			origin = inbound.Tag
+		}
+		asker = dnsAsker{tag: origin, source: inbound.Source, network: srcNetwork, server: server}
 	}
 
 	dest := ob.Target
@@ -328,7 +341,7 @@ func (h *Handler) Process(ctx context.Context, link *transport.Link, d internet.
 					if srcNetwork != net.Network_TCP {
 						limit = udpAnswerLimit(ednsSize)
 					}
-					go h.handleIPQuery(id, qType, domain, inboundTag, writer, timer, limit)
+					go h.handleIPQuery(id, qType, domain, inboundTag, asker, writer, timer, limit)
 				}
 			case RuleAction_Direct:
 				if err := connWriter.WriteMessage(b); err != nil {
@@ -372,7 +385,8 @@ func (h *Handler) Process(ctx context.Context, link *transport.Link, d internet.
 }
 
 // handleIPQuery answers an A or AAAA query in at most limit bytes; 0 leaves the answer whole.
-func (h *Handler) handleIPQuery(id uint16, qType dnsmessage.Type, domain string, inboundTag string, writer dns_proto.MessageWriter, timer *signal.ActivityTimer, limit int) {
+// asker is who sent it, the zero value when that is not known.
+func (h *Handler) handleIPQuery(id uint16, qType dnsmessage.Type, domain string, inboundTag string, asker dnsAsker, writer dns_proto.MessageWriter, timer *signal.ActivityTimer, limit int) {
 	var ips []net.IP
 	var ttl uint32
 	var err error
@@ -392,7 +406,7 @@ func (h *Handler) handleIPQuery(id uint16, qType dnsmessage.Type, domain string,
 		})
 		// The static hosts are what the user or the provider set on purpose: they stay as written.
 		if h.ipv6 != nil && !h.fromHosts(domain) {
-			ips = h.ipv6.reachable(inboundTag, domain, ips)
+			ips = h.ipv6.reachable(inboundTag, domain, ips, asker)
 		}
 	}
 

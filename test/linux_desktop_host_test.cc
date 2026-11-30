@@ -282,14 +282,24 @@ int main(int argc, char** argv) {
     assert(running_appimage(pid.c_str(), program) == running_image);
     assert(running_appimage(pid.c_str(), "/usr/bin/fixture").empty());
     g_autoptr(FlValue) running_apps = app_values(applications({}));
-    bool running_listed = false;
+    // This test's own program runs, and no desktop entry names it: the app list shows it as
+    // running. An AppImage is an app of its own and has no mark.
+    std::string self_name;
+    const auto self_rule = application_rule(self, self_name);
+    bool running_listed = false, appimage_marked = false, self_marked = false;
     for (size_t index = 0; index < fl_value_get_length(running_apps); ++index) {
       auto* app = fl_value_get_list_value(running_apps, index);
       running_listed = running_listed ||
           (fl_value_get_string(fl_value_lookup_string(app, "process")) == "appimage:" + running_image &&
            strcmp(fl_value_get_string(fl_value_lookup_string(app, "name")), "Running-2.0") == 0);
+      const std::string process = fl_value_get_string(fl_value_lookup_string(app, "process"));
+      auto* mark = fl_value_lookup_string(app, "running");
+      appimage_marked = appimage_marked || (process == "appimage:" + running_image && mark);
+      self_marked = self_marked ||
+          (process == self_rule && mark && fl_value_get_type(mark) == FL_VALUE_TYPE_BOOL && fl_value_get_bool(mark));
     }
     assert(running_listed);
+    assert(!appimage_marked && self_marked);
     int ended = 0;
     assert(kill(running, SIGKILL) == 0 && waitpid(running, &ended, 0) == running);
     assert(g_unlink(program.c_str()) == 0);

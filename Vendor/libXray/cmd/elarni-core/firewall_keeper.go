@@ -25,9 +25,12 @@ const (
 // to a resolver outside the tunnel leaves unredirected and the guard stops nothing, while
 // the tunnel still shows connected. The Linux worker calls keep every second.
 type firewallKeeper struct {
-	check    func() firewallState
-	restore  func() error
-	restored time.Time
+	check   func() firewallState
+	restore func() error
+	// afterRestore, when set, runs after each restore that worked: the Linux worker starts a mover
+	// pass there, for the connections opened while the table was missing.
+	afterRestore func()
+	restored     time.Time
 	// paused is set when the supervisor is about to remove the firewall itself.
 	paused bool
 }
@@ -50,5 +53,8 @@ func (keeper *firewallKeeper) keep(now time.Time) error {
 	keeper.restored = now
 	log.Record(&log.GeneralMessage{Severity: log.Severity_Warning,
 		Content: "Another program removed the VPN firewall rules (DNS redirect and kill switch guard); they were put back"})
+	if keeper.afterRestore != nil {
+		keeper.afterRestore()
+	}
 	return nil
 }

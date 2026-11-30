@@ -26,6 +26,12 @@ func (r *Reader) Interrupt() {
 	r.pipe.Interrupt()
 }
 
+// Done is closed once the pipe is closed or interrupted, from either end (Elarni: the dispatcher
+// keeps a connection that an outbound handed on, as Mux.Cool does, until its link ends).
+func (r *Reader) Done() <-chan struct{} {
+	return r.pipe.done.Wait()
+}
+
 // ReturnAnError makes ReadMultiBuffer return an error, only once.
 func (r *Reader) ReturnAnError(err error) {
 	r.pipe.errChan <- err

@@ -46,6 +46,10 @@ environment = dict(os.environ, ELARNI_TEST_CORE=str(core), ELARNI_TEST_DOMAIN=st
 # Tests within one file run serially; shards in separate processes overlap the real-time waits.
 # More than one shard per two CPU threads starves the injected short timeouts.
 shards = max(4, min(8, (os.cpu_count() or 8) // 2))
+# Under a memory cap below 8 GiB the shards alone would fill it: scripts/check-linux-container gives a smaller count.
+if limit := os.environ.get('ELARNI_WINDOWS_SHARDS'):
+    shards = min(shards, max(1, int(limit)))
+print(f'--- test shards: {shards}', flush=True)
 # Flutter names build/test_cache after the dart-defines; shards sharing one file race to copy it.
 runs = []
 for index in range(shards):

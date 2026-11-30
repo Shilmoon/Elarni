@@ -165,13 +165,37 @@ func darwinSocketPID(table []byte, network string, src netip.Addr, srcPort uint1
 	return found, nil
 }
 
+// darwinAddrMatches compares a socket table address with addr (Elarni: scoped addresses). XNU
+// keeps the interface index of a scoped IPv6 address in its bytes 2-3: fe80::1 on lo0 is
+// fe80:1::1 in the table. Such an address matches addr without those bytes, on any interface:
+// routing asks with the address of a packet, which names no interface.
 func darwinAddrMatches(raw []byte, addr netip.Addr) bool {
 	if addr.Is4() {
 		ip := addr.As4()
 		return bytes.Equal(raw[12:16], ip[:])
 	}
 	ip := addr.As16()
-	return bytes.Equal(raw, ip[:])
+	if !darwinScopeEmbedded(raw) {
+		return bytes.Equal(raw, ip[:])
+	}
+	return bytes.Equal(raw[:2], ip[:2]) && ip[2] == 0 && ip[3] == 0 && bytes.Equal(raw[4:16], ip[4:])
+}
+
+// darwinScopeEmbedded reports whether XNU keeps the interface index in bytes 2-3 of this IPv6
+// address, as IN6_IS_SCOPE_EMBED in bsd/netinet6/in6.h tells: a link-local unicast address
+// (fe80::/10), an interface-local multicast group (ff01::/16, also with flags: ff11::/16 ...),
+// or a link-local group (ff02::/16, ff12::/16 ...) that is not unicast-prefix-based (ff32::/16).
+func darwinScopeEmbedded(raw []byte) bool {
+	switch {
+	case raw[0] == 0xfe:
+		return raw[1]&0xc0 == 0x80
+	case raw[0] != 0xff:
+		return false
+	case raw[1]&0x0f == 0x01:
+		return true
+	default:
+		return raw[1]&0x0f == 0x02 && raw[1]&0xf0 != 0x30
+	}
 }
 
 func darwinAddrMatchesOrUnspecified(raw []byte, addr netip.Addr) bool {

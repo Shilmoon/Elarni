@@ -13,6 +13,11 @@ import 'package:elarni/strings.dart' show appLocale;
 import 'package:elarni/tunnel_channel.dart';
 import 'support/fake_tunnel_control.dart';
 
+const reservedPort10890 =
+    'Windows refused local port 10890: it is in a reserved port range '
+    '(Hyper-V, WSL and Docker reserve them) or another program holds it for '
+    'itself. Choose another port in Settings › Connection, under Local proxy.';
+
 Future<void> pumpApp(
   WidgetTester tester,
   FakeTunnelControl control, {
@@ -127,6 +132,39 @@ Future<void> openPerAppRouting(WidgetTester tester) async {
   await tester.tap(find.widgetWithText(Tab, 'Per-app routing'));
   await tester.pumpAndSettle();
 }
+
+/// Answers the desktop host as the per-app editor and the preferences use it:
+/// no apps to list, and preferences kept in memory. Returns them as stored.
+Map<String, Object?> Function() desktopPreferences(
+  WidgetTester tester, [
+  String initial = '{}',
+]) {
+  var stored = initial;
+  final messenger = tester.binding.defaultBinaryMessenger;
+  messenger.setMockMethodCallHandler(DesktopIntegration.channel, (call) async {
+    switch (call.method) {
+      case 'routingApplications':
+        return [];
+      case 'getPreferences':
+        return stored;
+      case 'setPreferences':
+        stored = (call.arguments as Map)['json'] as String;
+    }
+    return null;
+  });
+  addTearDown(
+    () => messenger.setMockMethodCallHandler(DesktopIntegration.channel, null),
+  );
+  return () => jsonDecode(stored) as Map<String, Object?>;
+}
+
+const perAppNeedsVpnModeText =
+    'Per-app routing works only in the System-wide VPN connection mode. What '
+    'you set here is saved and starts to apply when you switch to it.';
+// macOS has no connection mode, only the Xray TUN switch.
+const perAppNeedsXrayTunText =
+    'Per-app routing works only with Xray TUN on. What you set here is saved '
+    'and starts to apply when you turn it on.';
 
 // Troubleshoot and recovery live in Settings, not on Home.
 Future<void> openTroubleshoot(WidgetTester tester) async {
@@ -1956,6 +1994,163 @@ void main() {
     await tester.pumpWidget(const SizedBox());
   });
 
+  // A notice sent while Connect ran, such as a per-app server whose address
+  // was not found, was cleared as soon as the connection was up.
+  for (final (code, notice) in [
+    (
+      'per_app_target_unresolved',
+      'A server that an app is routed through could not be found by its '
+          'address. That app has no network until you reconnect or choose '
+          'another server for it in Per-app routing.',
+    ),
+    (
+      'managed_list_missing',
+      'A domain list of the routing profile is not downloaded yet, so its '
+          'rules do not apply. Elarni downloads it now that the connection '
+          'is up.',
+    ),
+  ]) {
+    testWidgets('a $code notice sent while connecting stays once connected', (
+      tester,
+    ) async {
+      final control = FakeTunnelControl();
+      control.onConnect = () async {
+        control.importListener?.call(code);
+        return control.phase = 'connected';
+      };
+      await pumpApp(tester, control, windows: true);
+      await tester.tap(find.text('Connect'));
+      await tester.pumpAndSettle();
+      expect(find.text('Disconnect'), findsWidgets);
+      expect(find.text(notice), findsOneWidget);
+      expect(tester.takeException(), isNull);
+      await tester.pumpWidget(const SizedBox());
+    });
+  }
+
+  // A server switch restarts the tunnel, which sends the same notice; the
+  // switch cleared it as soon as it returned.
+  testWidgets('a per_app_target_unresolved notice sent while switching '
+      'servers stays', (tester) async {
+    final control = FakeTunnelControl()..phase = 'connected';
+    control.onSelect = () async {
+      control.importListener?.call('per_app_target_unresolved');
+      return NodeSelectionResult(
+        state: 'connected',
+        subscriptions: control.snapshot,
+      );
+    };
+    await pumpApp(tester, control, windows: true);
+    // A notice from before the switch is not shown again after it.
+    control.importListener?.call('managed_list_missing');
+    await tester.pumpAndSettle();
+    final node = find.descendant(
+      of: find.byKey(const ValueKey('node:b')),
+      matching: find.text('Node B'),
+    );
+    await reveal(tester, node);
+    await tester.tap(node);
+    await tester.pumpAndSettle();
+    expect(control.selectedIDs, ['b']);
+    expect(
+      find.text(
+        'A server that an app is routed through could not be found by its '
+        'address. That app has no network until you reconnect or choose '
+        'another server for it in Per-app routing.',
+      ),
+      findsOneWidget,
+    );
+    expect(find.textContaining('domain list'), findsNothing);
+    // A switch without a notice ends with no message.
+    control.onSelect = null;
+    await reveal(tester, node);
+    await tester.tap(node);
+    await tester.pumpAndSettle();
+    expect(control.selectedIDs, ['b', 'b']);
+    expect(find.byTooltip('Dismiss message'), findsNothing);
+    expect(tester.takeException(), isNull);
+    await tester.pumpWidget(const SizedBox());
+  });
+
+  testWidgets('a Connect without a notice ends with no message', (
+    tester,
+  ) async {
+    final control = FakeTunnelControl();
+    await pumpApp(tester, control, windows: true);
+    // A notice from before the Connect is not shown again after it.
+    control.importListener?.call('managed_list_missing');
+    await tester.pumpAndSettle();
+    expect(find.byTooltip('Dismiss message'), findsOneWidget);
+    await tester.tap(find.text('Connect'));
+    await tester.pumpAndSettle();
+    expect(find.text('Disconnect'), findsWidgets);
+    expect(find.byTooltip('Dismiss message'), findsNothing);
+    await tester.pumpWidget(const SizedBox());
+  });
+
+  testWidgets('a notice dismissed while connecting stays away', (tester) async {
+    final control = FakeTunnelControl();
+    final connected = Completer<void>();
+    control.onConnect = () async {
+      control.importListener?.call('managed_list_missing');
+      await connected.future;
+      return control.phase = 'connected';
+    };
+    await pumpApp(tester, control, windows: true);
+    await tester.tap(find.text('Connect'));
+    await tester.pump();
+    await tester.pump();
+    await tester.tap(find.byTooltip('Dismiss message'));
+    await tester.pump();
+    expect(find.byTooltip('Dismiss message'), findsNothing);
+    connected.complete();
+    await tester.pumpAndSettle();
+    expect(find.text('Disconnect'), findsWidgets);
+    expect(find.byTooltip('Dismiss message'), findsNothing);
+    expect(tester.takeException(), isNull);
+    await tester.pumpWidget(const SizedBox());
+  });
+
+  // A Connect that throws, and one that ends in the failed state.
+  for (final (name, fail) in [
+    (
+      'throws',
+      (FakeTunnelControl control) async =>
+          throw PlatformException(code: 'connection_failed'),
+    ),
+    (
+      'ends failed',
+      (FakeTunnelControl control) async => control.phase = 'failed',
+    ),
+  ]) {
+    testWidgets(
+      'a Connect that $name shows its failure, not a notice sent meanwhile',
+      (tester) async {
+        final control = FakeTunnelControl();
+        control.onConnect = () async {
+          control.importListener?.call('per_app_target_unresolved');
+          return fail(control);
+        };
+        await pumpApp(tester, control, windows: true);
+        await tester.tap(find.text('Connect'));
+        await tester.pumpAndSettle();
+        expect(
+          find.text(
+            'The selected server could not establish working access. '
+            'Retry this server and check its configuration or subscription.',
+          ),
+          findsOneWidget,
+        );
+        expect(
+          find.textContaining('could not be found by its address'),
+          findsNothing,
+        );
+        expect(tester.takeException(), isNull);
+        await tester.pumpWidget(const SizedBox());
+      },
+    );
+  }
+
   testWidgets(
     'profile group selector sends the node group and selected member',
     (tester) async {
@@ -2160,55 +2355,375 @@ void main() {
     );
   }
 
-  testWidgets('per-app editor saves selections and enables the TUN backend', (
+  // Per-app routing works only in VPN mode. Saving it in a proxy mode switched
+  // the whole connection to VPN mode without a word; there it is saved
+  // paused, as leaving VPN mode pauses it. On macOS the same goes for Xray
+  // TUN off.
+  for (final (mac, vpn) in [(false, false), (false, true), (true, false)])
+    testWidgets(
+      vpn
+          ? 'per-app editor saves selections in VPN mode'
+          : mac
+          ? 'per-app editor saves selections paused with Xray TUN off on macOS'
+          : 'per-app editor saves selections paused outside VPN mode',
+      (tester) async {
+        final preferences = desktopPreferences(tester);
+        final control = FakeTunnelControl()
+          ..settings = TunnelSettings(xrayTunEnabled: vpn);
+        await pumpApp(tester, control, windows: !mac);
+        await openPerAppRouting(tester);
+        final needsVpn = find.text(perAppNeedsVpnModeText);
+        final needsTun = find.text(perAppNeedsXrayTunText);
+        void expectLine() {
+          expect(needsVpn, !vpn && !mac ? findsOneWidget : findsNothing);
+          expect(needsTun, !vpn && mac ? findsOneWidget : findsNothing);
+        }
+
+        // Said before anything is saved.
+        expectLine();
+        expect(find.text('Routing mode'), findsNothing);
+        await tester.tap(find.byKey(const Key('per-app-routing-mode')));
+        await tester.pumpAndSettle();
+        await tester.tap(find.text('Bypass selected'));
+        await tester.pumpAndSettle();
+        await tester.sendKeyEvent(LogicalKeyboardKey.arrowDown);
+        await tester.pumpAndSettle();
+        expect(
+          find.widgetWithText(MenuItemButton, 'Bypass selected'),
+          findsOneWidget,
+        );
+        await tester.sendKeyEvent(LogicalKeyboardKey.escape);
+        await tester.pumpAndSettle();
+        await tester.tap(find.text('Add apps'));
+        await tester.pumpAndSettle();
+        await tester.tap(find.text('Profile & executable tools'));
+        await tester.pumpAndSettle();
+        // The line outside VPN mode moves it below the window.
+        await reveal(tester, find.text('Edit executable rules'));
+        await tester.tap(find.text('Edit executable rules'));
+        await tester.pumpAndSettle();
+        await tester.enterText(
+          find.widgetWithText(TextField, 'Executable names or full paths'),
+          'curl\nbrowser.exe',
+        );
+        await tester.tap(find.text('Update draft'));
+        await tester.pumpAndSettle();
+        await reveal(tester, find.text('Done'));
+        await tester.tap(find.text('Done'));
+        await tester.pumpAndSettle();
+        final target = find.byKey(const Key('per-app-target:curl'));
+        await reveal(tester, target);
+        await tester.tap(target);
+        await tester.pumpAndSettle();
+        await tester.tap(find.widgetWithText(MenuItemButton, 'Block').last);
+        await tester.pumpAndSettle();
+        await reveal(tester, find.text('Save changes'));
+        await tester.tap(find.text('Save changes'));
+        await tester.pumpAndSettle();
+        expect(control.settings.perAppProcesses, ['curl', 'browser.exe']);
+        expect(control.settings.perAppTargets, {'curl': 'block'});
+        expect(control.settings.xrayTunEnabled, vpn);
+        expect(control.settings.perAppMode, vpn ? 'bypass' : 'off');
+        expect(preferences()['pausedPerAppMode'] ?? '', vpn ? '' : 'bypass');
+        expectLine();
+        expect(tester.takeException(), isNull);
+      },
+    );
+
+  // Saved outside VPN mode, per-app routing waits for VPN mode as after
+  // leaving it: shown as saved, applied when VPN mode starts and paused again
+  // when it ends. A refused save keeps nothing.
+  testWidgets('per-app routing saved outside VPN mode starts with VPN mode', (
     tester,
   ) async {
-    const desktop = MethodChannel('com.elarni/desktop');
-    final messenger =
-        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
-    messenger.setMockMethodCallHandler(
-      desktop,
-      (call) async => call.method == 'routingApplications' ? [] : null,
-    );
-    addTearDown(() => messenger.setMockMethodCallHandler(desktop, null));
-    final control = FakeTunnelControl();
-    await pumpApp(tester, control);
+    final preferences = desktopPreferences(tester);
+    final updates = <TunnelSettings>[];
+    Object? refusal;
+    final control = FakeTunnelControl()
+      ..settings = const TunnelSettings(
+        perAppProcesses: ['fixture.exe'],
+        perAppTargets: {'fixture.exe': 'direct'},
+      );
+    control.onUpdate = (value) async {
+      updates.add(value);
+      if (refusal case final error?) {
+        refusal = null;
+        throw error;
+      }
+      return control.settings = value;
+    };
+    final modeSelect = find.byKey(const Key('per-app-routing-mode'));
+    String? shownMode() =>
+        tester.widget<ElarniSelect<String>>(modeSelect).value;
+    Future<void> pickMode(String label) async {
+      await tester.tap(modeSelect);
+      await tester.pumpAndSettle();
+      await tester.tap(find.widgetWithText(MenuItemButton, label).last);
+      await tester.pumpAndSettle();
+    }
+
+    Future<void> save() async {
+      await reveal(tester, find.text('Save changes'));
+      await tester.tap(find.text('Save changes'));
+      await tester.pumpAndSettle();
+    }
+
+    Future<void> choose(String current, String mode) async {
+      await openSettings(tester);
+      await selectCategory(tester, SettingsCategory.connection);
+      await tester.tap(find.text(current));
+      await tester.pumpAndSettle();
+      await tester.tap(find.widgetWithText(MenuItemButton, mode));
+      await tester.pumpAndSettle();
+    }
+
+    (bool, String) connection() =>
+        (control.settings.xrayTunEnabled, control.settings.perAppMode);
+
+    await pumpApp(tester, control, windows: true);
     await openPerAppRouting(tester);
-    expect(find.text('Routing mode'), findsNothing);
-    await tester.tap(find.byKey(const Key('per-app-routing-mode')));
-    await tester.pumpAndSettle();
-    await tester.tap(find.text('Bypass selected'));
-    await tester.pumpAndSettle();
-    await tester.sendKeyEvent(LogicalKeyboardKey.arrowDown);
-    await tester.pumpAndSettle();
+    expect(find.text(perAppNeedsVpnModeText), findsOneWidget);
+    expect(shownMode(), 'off');
+    await pickMode('Only selected');
+    refusal = PlatformException(code: 'invalid_settings');
+    await save();
+    expect(updates, hasLength(1));
+    expect(connection(), (false, 'off'));
+    expect(preferences()['pausedPerAppMode'] ?? '', '');
+    // The editor says why, once; nothing is said over the page.
     expect(
-      find.widgetWithText(MenuItemButton, 'Bypass selected'),
+      find.text(
+        'Not saved. The selected configuration cannot be used. Review its '
+        'settings or refresh the affected subscription. Your draft is kept.',
+      ),
       findsOneWidget,
     );
-    await tester.sendKeyEvent(LogicalKeyboardKey.escape);
-    await tester.pumpAndSettle();
-    await tester.tap(find.text('Add apps'));
-    await tester.pumpAndSettle();
-    await tester.tap(find.text('Profile & executable tools'));
-    await tester.pumpAndSettle();
-    await tester.tap(find.text('Edit executable rules'));
-    await tester.pumpAndSettle();
-    await tester.enterText(
-      find.widgetWithText(TextField, 'Executable names or full paths'),
-      'curl\nbrowser.exe',
+    expect(find.textContaining('Setting could not be applied'), findsNothing);
+    // The refused edit is still there to save.
+    expect(shownMode(), 'proxyOnly');
+    await save();
+    expect(updates, hasLength(2));
+    expect(connection(), (false, 'off'));
+    expect(control.settings.perAppProcesses, ['fixture.exe']);
+    expect(control.settings.perAppTargets, {'fixture.exe': 'direct'});
+    expect(preferences()['pausedPerAppMode'], 'proxyOnly');
+
+    // Shown as saved, with nothing left to save: leaving the page saves no
+    // edit, also after a restart.
+    await openSettings(tester);
+    await openPerAppRouting(tester);
+    expect(shownMode(), 'proxyOnly');
+    await tester.pumpWidget(const SizedBox());
+    await pumpApp(tester, control, windows: true);
+    await openPerAppRouting(tester);
+    expect(shownMode(), 'proxyOnly');
+    expect(find.text(perAppNeedsVpnModeText), findsOneWidget);
+    await openSettings(tester);
+    expect(updates, hasLength(2));
+
+    await choose('Local proxy only', 'System-wide VPN');
+    expect(connection(), (true, 'proxyOnly'));
+    expect(control.settings.perAppProcesses, ['fixture.exe']);
+    expect(control.settings.perAppTargets, {'fixture.exe': 'direct'});
+    expect(preferences()['pausedPerAppMode'], '');
+    await openPerAppRouting(tester);
+    expect(find.text(perAppNeedsVpnModeText), findsNothing);
+    expect(shownMode(), 'proxyOnly');
+    await choose('System-wide VPN', 'Local proxy only');
+    expect(connection(), (false, 'off'));
+    expect(preferences()['pausedPerAppMode'], 'proxyOnly');
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('per-app routing turned off outside VPN mode stays off', (
+    tester,
+  ) async {
+    final preferences = desktopPreferences(
+      tester,
+      jsonEncode({'pausedPerAppMode': 'bypass'}),
     );
-    await tester.tap(find.text('Update draft'));
+    final control = FakeTunnelControl()
+      ..settings = const TunnelSettings(
+        systemProxyEnabled: true,
+        perAppProcesses: ['fixture.exe'],
+      );
+    final modeSelect = find.byKey(const Key('per-app-routing-mode'));
+    await pumpApp(tester, control, windows: true);
+    await openPerAppRouting(tester);
+    expect(tester.widget<ElarniSelect<String>>(modeSelect).value, 'bypass');
+    await tester.tap(modeSelect);
     await tester.pumpAndSettle();
-    await reveal(tester, find.text('Done'));
-    await tester.tap(find.text('Done'));
+    await tester.tap(find.widgetWithText(MenuItemButton, 'Off').last);
     await tester.pumpAndSettle();
     await reveal(tester, find.text('Save changes'));
     await tester.tap(find.text('Save changes'));
     await tester.pumpAndSettle();
-    expect(control.settings.perAppMode, 'bypass');
-    expect(control.settings.perAppProcesses, ['curl', 'browser.exe']);
-    expect(control.settings.xrayTunEnabled, isTrue);
+    expect(preferences()['pausedPerAppMode'], '');
+    expect(
+      (control.settings.xrayTunEnabled, control.settings.perAppMode),
+      (false, 'off'),
+    );
+    expect(control.settings.perAppProcesses, ['fixture.exe']);
+    await openSettings(tester);
+    await selectCategory(tester, SettingsCategory.connection);
+    await tester.tap(find.text('System proxy'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.widgetWithText(MenuItemButton, 'System-wide VPN'));
+    await tester.pumpAndSettle();
+    expect(
+      (control.settings.xrayTunEnabled, control.settings.perAppMode),
+      (true, 'off'),
+    );
+    expect(tester.takeException(), isNull);
   });
+
+  // Unremembered, the mode chosen outside VPN mode would not start with it.
+  testWidgets(
+    'a per-app mode that could not be remembered outside VPN mode is a save that did not complete',
+    (tester) async {
+      var stored = '{}';
+      var failing = false;
+      final messenger = tester.binding.defaultBinaryMessenger;
+      messenger.setMockMethodCallHandler(DesktopIntegration.channel, (
+        call,
+      ) async {
+        switch (call.method) {
+          case 'routingApplications':
+            return [];
+          case 'getPreferences':
+            return stored;
+          case 'setPreferences':
+            if (failing) throw PlatformException(code: 'preferences_failed');
+            stored = (call.arguments as Map)['json'] as String;
+        }
+        return null;
+      });
+      addTearDown(
+        () => messenger.setMockMethodCallHandler(
+          DesktopIntegration.channel,
+          null,
+        ),
+      );
+      final control = FakeTunnelControl()
+        ..settings = const TunnelSettings(perAppProcesses: ['fixture.exe']);
+      final modeSelect = find.byKey(const Key('per-app-routing-mode'));
+      Future<void> save() async {
+        await reveal(tester, find.text('Save changes'));
+        await tester.tap(find.text('Save changes'));
+        await tester.pumpAndSettle();
+      }
+
+      await pumpApp(tester, control, windows: true);
+      await openPerAppRouting(tester);
+      await tester.tap(modeSelect);
+      await tester.pumpAndSettle();
+      await tester.tap(find.widgetWithText(MenuItemButton, 'Only selected').last);
+      await tester.pumpAndSettle();
+      failing = true;
+      await save();
+      const failed = 'The operation failed. Try again; your draft is kept.';
+      expect(find.text(failed), findsOneWidget);
+      expect(tester.widget<ElarniSelect<String>>(modeSelect).value, 'proxyOnly');
+      expect(jsonDecode(stored)['pausedPerAppMode'] ?? '', '');
+      // Saved again once the mode can be remembered.
+      failing = false;
+      await save();
+      expect(find.text(failed), findsNothing);
+      expect(jsonDecode(stored)['pausedPerAppMode'], 'proxyOnly');
+      expect(
+        (control.settings.xrayTunEnabled, control.settings.perAppMode),
+        (false, 'off'),
+      );
+      expect(tester.takeException(), isNull);
+    },
+  );
+
+  // Before the settings are read, an edit is on defaults: Save reads them
+  // first, and the editor alone says why nothing was saved.
+  for (final readable in [false, true])
+    testWidgets(
+      'a per-app save before the settings are read is refused in the editor, '
+      'settings readable then: $readable',
+      (tester) async {
+        desktopPreferences(tester);
+        const notLoaded = 'Tunnel settings could not be loaded.';
+        final updates = <TunnelSettings>[];
+        var reads = 0;
+        final control = FakeTunnelControl()
+          ..onUpdate = (value) async {
+            updates.add(value);
+            return value;
+          };
+        control.onSettings = () async {
+          reads++;
+          if (reads == 1 || !readable) {
+            throw PlatformException(code: 'core_unavailable');
+          }
+          return control.settings;
+        };
+        await pumpApp(tester, control, windows: true);
+        // The first read failed, and the page said so.
+        expect(find.text(notLoaded), findsOneWidget);
+        await tester.tap(find.byTooltip('Dismiss message'));
+        await tester.pumpAndSettle();
+        await openPerAppRouting(tester);
+        await tester.tap(find.text('Add apps'));
+        await tester.pumpAndSettle();
+        await tester.tap(find.text('Profile & executable tools'));
+        await tester.pumpAndSettle();
+        await reveal(tester, find.text('Edit executable rules'));
+        await tester.tap(find.text('Edit executable rules'));
+        await tester.pumpAndSettle();
+        await tester.enterText(
+          find.widgetWithText(TextField, 'Executable names or full paths'),
+          'curl',
+        );
+        await tester.tap(find.text('Update draft'));
+        await tester.pumpAndSettle();
+        await reveal(tester, find.text('Done'));
+        await tester.tap(find.text('Done'));
+        await tester.pumpAndSettle();
+        await reveal(tester, find.text('Save changes'));
+        final readsBefore = reads;
+        await tester.tap(find.text('Save changes'));
+        // Before the page's next poll of unread settings, which says so over
+        // the page by itself.
+        await tester.pump();
+        await tester.pump();
+        expect(reads, readsBefore + 1);
+        expect(updates, isEmpty);
+        final refusal = find.text(
+          readable
+              ? 'Not saved. Settings were reloaded. Save again. Your draft is '
+                    'kept.'
+              : 'Not saved. Tunnel settings could not be loaded. Your draft '
+                    'is kept.',
+        );
+        expect(refusal, findsOneWidget);
+        expect(
+          find.text('The operation failed. Try again; your draft is kept.'),
+          findsNothing,
+        );
+        // Nothing is said over the page.
+        expect(
+          find.text('Settings were reloaded. Make the change again.'),
+          findsNothing,
+        );
+        expect(find.text(notLoaded), findsNothing);
+        await tester.pumpAndSettle();
+        expect(refusal, findsOneWidget);
+        expect(updates, isEmpty);
+        expect(find.text('curl'), findsWidgets);
+        if (readable) {
+          // The draft is still there, and saves on the read settings.
+          await reveal(tester, find.text('Save changes'));
+          await tester.tap(find.text('Save changes'));
+          await tester.pumpAndSettle();
+          expect(updates.single.perAppProcesses, ['curl']);
+        }
+        expect(tester.takeException(), isNull);
+      },
+    );
 
   testWidgets('route toggle keeps per-app edits made since the last rebuild', (
     tester,
@@ -2481,7 +2996,8 @@ void main() {
       return null;
     });
     addTearDown(
-      () => messenger.setMockMethodCallHandler(DesktopIntegration.channel, null),
+      () =>
+          messenger.setMockMethodCallHandler(DesktopIntegration.channel, null),
     );
     final control = FakeTunnelControl();
     await pumpApp(tester, control, windows: true);
@@ -2646,6 +3162,34 @@ void main() {
     );
   });
 
+  // A chained server as an app's target: the refusal names Per-app routing,
+  // not the server's profile.
+  testWidgets('a save refused for a chained per-app server says so', (
+    tester,
+  ) async {
+    final control = FakeTunnelControl()
+      ..onUpdate = (_) async => throw PlatformException(
+        code: 'per_app_target_chained',
+        message: 'native text',
+      );
+    await pumpApp(tester, control);
+    await openSettings(tester);
+    await selectCategory(tester, SettingsCategory.advanced);
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Enable fragmentation'));
+    await tester.pumpAndSettle();
+    expect(
+      find.text(
+        'Setting could not be applied. An app in Per-app routing is routed '
+        'through a server that connects through another server. Such a '
+        'server cannot be an app\'s target. Choose another server for that '
+        'app in Per-app routing.',
+      ),
+      findsOneWidget,
+    );
+    expect(find.textContaining('native text'), findsNothing);
+  });
+
   testWidgets('an occupied port is worded by its code', (tester) async {
     final control = FakeTunnelControl()
       ..onUpdate = (_) async => throw PlatformException(
@@ -2667,7 +3211,9 @@ void main() {
     expect(find.textContaining('native text'), findsNothing);
     // The port the platform names is said in the interface's own words.
     const named =
-        'Port 10808 is occupied or unavailable. Choose another listener port.';
+        'Port 10808 is occupied or unavailable. Close the program that uses '
+        'it, or choose another port in Settings › Connection, under Local '
+        'proxy.';
     control.onUpdate = (_) async => throw PlatformException(
       code: 'listener_unavailable',
       message: 'native text',
@@ -2676,6 +3222,305 @@ void main() {
     await tester.tap(find.text('Enable fragmentation'));
     await tester.pumpAndSettle();
     expect(find.text(named), findsOneWidget);
+    // Windows and Linux send the port and why it cannot be used.
+    control.onUpdate = (_) async => throw PlatformException(
+      code: 'listener_unavailable',
+      message: 'taken',
+      details: 10808,
+    );
+    await tester.tap(find.text('Enable fragmentation'));
+    await tester.pumpAndSettle();
+    expect(find.text(named), findsOneWidget);
+    control.onUpdate = (_) async => throw PlatformException(
+      code: 'listener_unavailable',
+      message: 'reserved',
+      details: 10890,
+    );
+    await tester.tap(find.text('Enable fragmentation'));
+    await tester.pumpAndSettle();
+    expect(find.text(reservedPort10890), findsOneWidget);
+  });
+
+  // A refused per-app save said "Setting could not be applied" over the page
+  // and "The operation failed. Try again" in the editor, although trying again
+  // could not help.
+  testWidgets('a refused per-app save says why in the editor alone', (
+    tester,
+  ) async {
+    const desktop = MethodChannel('com.elarni/desktop');
+    final messenger =
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+    messenger.setMockMethodCallHandler(
+      desktop,
+      (call) async => call.method == 'routingApplications' ? [] : null,
+    );
+    addTearDown(() => messenger.setMockMethodCallHandler(desktop, null));
+    final control = FakeTunnelControl()
+      ..settings = const TunnelSettings(
+        xrayTunEnabled: true,
+        perAppMode: 'bypass',
+        perAppProcesses: ['curl'],
+      );
+    await pumpApp(tester, control);
+    await openPerAppRouting(tester);
+    await tester.tap(find.byKey(const Key('per-app-routing-mode')));
+    await tester.pumpAndSettle();
+    await tester.tap(find.widgetWithText(MenuItemButton, 'Only selected'));
+    await tester.pumpAndSettle();
+    for (final (error, text) in [
+      (
+        PlatformException(code: 'invalid_settings', message: 'native text'),
+        'Not saved. The selected configuration cannot be used. Review its '
+            'settings or refresh the affected subscription. Your draft is kept.',
+      ),
+      // The port the platform names, as the app-wide text names it.
+      (
+        PlatformException(
+          code: 'listener_unavailable',
+          message: 'native text',
+          details: 10808,
+        ),
+        'Not saved. Port 10808 is occupied or unavailable. Close the program '
+            'that uses it, or choose another port in Settings › Connection, '
+            'under Local proxy. Your draft is kept.',
+      ),
+      // Without a known cause, the editor's own text.
+      (
+        PlatformException(code: 'rejected', message: 'native text'),
+        'The operation failed. Try again; your draft is kept.',
+      ),
+    ]) {
+      control.onUpdate = (_) async => throw error;
+      await reveal(tester, find.text('Save changes'));
+      await tester.tap(find.text('Save changes'));
+      await tester.pumpAndSettle();
+      expect(find.text(text), findsOneWidget, reason: error.code);
+      expect(
+        find.textContaining('Setting could not be applied'),
+        findsNothing,
+        reason: error.code,
+      );
+      expect(find.byTooltip('Dismiss message'), findsNothing);
+      expect(find.textContaining('native text'), findsNothing);
+      expect(control.settings.perAppMode, 'bypass');
+    }
+    // Other settings still say it over the page.
+    control.onUpdate = (_) async =>
+        throw PlatformException(code: 'busy', message: 'native text');
+    await reveal(tester, find.widgetWithText(TextButton, 'Cancel'));
+    await tester.tap(find.widgetWithText(TextButton, 'Cancel'));
+    await tester.pumpAndSettle();
+    await openSettings(tester);
+    await selectCategory(tester, SettingsCategory.advanced);
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Enable fragmentation'));
+    await tester.pumpAndSettle();
+    expect(
+      find.text(
+        'Setting could not be applied. Another operation is in progress. Wait for it to finish, then retry.',
+      ),
+      findsOneWidget,
+    );
+  });
+
+  // F-26: Windows had reserved the default ports for Hyper-V, WSL or Docker;
+  // Connect failed with a text that named no port.
+  testWidgets('a failed Connect names the local port it could not use', (
+    tester,
+  ) async {
+    final control = FakeTunnelControl()
+      ..onConnect = () => Future.error(
+        PlatformException(
+          code: 'listener_unavailable',
+          message: 'reserved',
+          details: 10890,
+        ),
+      );
+    await pumpApp(tester, control);
+    await tester.tap(find.text('Connect'));
+    await tester.pumpAndSettle();
+    expect(control.connectCalls, 1);
+    expect(find.text(reservedPort10890), findsOneWidget);
+    await openTroubleshoot(tester);
+    expect(
+      find.descendant(
+        of: find.byType(AlertDialog),
+        matching: find.text(reservedPort10890),
+      ),
+      findsOneWidget,
+    );
+  });
+
+  // A saved connection that starts with the app fails the same way, and only
+  // recovery's status says which port. Recovery retries it, so the window
+  // says so once for each port and reason, not at every retry.
+  testWidgets('recovery names a local port it cannot use once per port', (
+    tester,
+  ) async {
+    // The window polls the connection state, as on a desktop whose host
+    // answers.
+    answerDesktopHost(tester);
+    final control = FakeTunnelControl()
+      ..phase = 'failed'
+      ..automation = {
+        'enabled': false,
+        'policySupported': true,
+        'status': 'listener_unavailable',
+        'attempts': 1,
+        'pendingRetry': true,
+        'listener': {'port': 10890, 'reason': 'reserved'},
+      };
+    Future<void> poll(Map<String, Object?> changes) async {
+      control.automation = {...control.automation, ...changes};
+      await tester.pump(const Duration(seconds: 5));
+      await tester.pumpAndSettle();
+    }
+
+    Finder inDialog(String text) => find.descendant(
+      of: find.byType(AlertDialog),
+      matching: find.text(text),
+    );
+    const port10891 =
+        'Port 10891 is occupied or unavailable. Close the program that uses '
+        'it, or choose another port in Settings › Connection, under Local '
+        'proxy.';
+    const port10892 =
+        'Port 10892 is occupied or unavailable. Close the program that uses '
+        'it, or choose another port in Settings › Connection, under Local '
+        'proxy.';
+    const connectionFailed =
+        'The selected server could not establish working access. Retry this '
+        'server and check its configuration or subscription.';
+    final dismiss = find.byTooltip('Dismiss message');
+
+    await pumpApp(tester, control);
+    expect(find.text(reservedPort10890), findsOneWidget);
+    await openTroubleshoot(tester);
+    expect(inDialog(reservedPort10890), findsOneWidget);
+    await tester.tap(find.text('Close'));
+    await tester.pumpAndSettle();
+    await closeSettings(tester);
+
+    // Dismissed, it stays away while retries fail on the same port, whatever
+    // recovery's status says.
+    await tester.tap(dismiss);
+    await tester.pumpAndSettle();
+    for (final (attempts, status) in [
+      (2, 'listener_unavailable'),
+      (7, 'exhausted'),
+      (8, 'exhausted'),
+    ]) {
+      await poll({'attempts': attempts, 'status': status});
+      expect(dismiss, findsNothing, reason: '$attempts');
+    }
+
+    // Replaced by another issue, it does not come back either.
+    control.onConnect = () =>
+        Future.error(PlatformException(code: 'connection_failed'));
+    await tester.tap(find.text('Connect'));
+    await tester.pumpAndSettle();
+    expect(control.connectCalls, 1);
+    expect(find.text(connectionFailed), findsOneWidget);
+    await poll({'attempts': 9});
+    expect(find.text(connectionFailed), findsOneWidget);
+    expect(find.text(reservedPort10890), findsNothing);
+
+    // Another port, or another reason, is said again; Troubleshoot
+    // connection names the port that fails now.
+    await poll({
+      'listener': {'port': 10891, 'reason': 'taken'},
+    });
+    expect(find.text(port10891), findsOneWidget);
+    await poll({
+      'listener': {'port': 10892, 'reason': 'taken'},
+    });
+    expect(find.text(port10892), findsOneWidget);
+    await openTroubleshoot(tester);
+    expect(inDialog(port10892), findsOneWidget);
+    expect(inDialog(port10891), findsNothing);
+    expect(inDialog(connectionFailed), findsOneWidget);
+    expect(inDialog(reservedPort10890), findsOneWidget);
+    await tester.tap(find.text('Close'));
+    await tester.pumpAndSettle();
+    await closeSettings(tester);
+
+    // Every start clears the port from the status until it fails on it
+    // again, so a status without it does not end the streak.
+    await tester.tap(dismiss);
+    await tester.pumpAndSettle();
+    control.automation = {
+      ...control.automation,
+      'status': 'connection_failed',
+      'attempts': 10,
+    }..remove('listener');
+    await poll({});
+    expect(dismiss, findsNothing);
+    await poll({
+      'status': 'listener_unavailable',
+      'attempts': 11,
+      'listener': {'port': 10892, 'reason': 'taken'},
+    });
+    expect(dismiss, findsNothing);
+
+    // A connection that comes up ends it without a word; the port failing
+    // again later is said again.
+    control.phase = 'connected';
+    control.automation = {
+      ...control.automation,
+      'status': 'selected',
+      'attempts': 0,
+    }..remove('listener');
+    await poll({});
+    expect(dismiss, findsNothing);
+    control.phase = 'failed';
+    await poll({
+      'status': 'listener_unavailable',
+      'attempts': 1,
+      'listener': {'port': 10892, 'reason': 'taken'},
+    });
+    expect(find.text(port10892), findsOneWidget);
+  });
+
+  // The window's own Connect said the port, and the next recovery poll said
+  // it again: a dismissed message came back, replacing any shown since.
+  testWidgets('a port the window\'s Connect named is not said again by '
+      'recovery', (tester) async {
+    final control = FakeTunnelControl()
+      ..phase = 'failed'
+      ..onConnect = () => Future.error(
+        PlatformException(
+          code: 'listener_unavailable',
+          message: 'reserved',
+          details: 10890,
+        ),
+      );
+    await pumpApp(tester, control);
+    await tester.tap(find.text('Connect'));
+    await tester.pumpAndSettle();
+    expect(find.text(reservedPort10890), findsOneWidget);
+    await tester.tap(find.byTooltip('Dismiss message'));
+    await tester.pumpAndSettle();
+    // Recovery's next attempt fails on the same port.
+    control.automation = {
+      ...control.automation,
+      'status': 'listener_unavailable',
+      'attempts': 1,
+      'listener': {'port': 10890, 'reason': 'reserved'},
+    };
+    for (var i = 0; i < 3; i++) {
+      await tester.pump(const Duration(seconds: 5));
+      await tester.pumpAndSettle();
+      expect(find.byTooltip('Dismiss message'), findsNothing, reason: '$i');
+    }
+    // Nor after a status without the port, as while the next start runs.
+    final status = control.automation;
+    control.automation = {};
+    await tester.pump(const Duration(seconds: 5));
+    await tester.pumpAndSettle();
+    control.automation = status;
+    await tester.pump(const Duration(seconds: 5));
+    await tester.pumpAndSettle();
+    expect(find.byTooltip('Dismiss message'), findsNothing);
   });
 
   testWidgets('Advanced settings choose the TLS fingerprint', (tester) async {
@@ -2895,6 +3740,116 @@ void main() {
         findsNothing,
       );
     });
+  });
+
+  // A restore gives the routing target to an app whose server the backup does
+  // not have; the message names it, so the user knows which rule changed.
+  testWidgets('a restore names the apps whose per-app server it did not bring '
+      'back', (tester) async {
+    const restored =
+        'Backup restored. Refresh subscription and routing data before '
+        'connecting.';
+    final control = _RestoringControl()
+      ..settings = const TunnelSettings(
+        xrayTunEnabled: true,
+        perAppMode: 'bypass',
+        perAppProcesses: [
+          'C:/Apps/Telegram/telegram.exe',
+          'children:game.exe',
+          'steam.exe',
+          'C:/Apps/Mail/mail.exe',
+        ],
+        perAppTargets: {
+          'C:/Apps/Telegram/telegram.exe': 'node:a',
+          'children:game.exe': 'node:b',
+          'steam.exe': 'node:c',
+          'C:/Apps/Mail/mail.exe': 'direct',
+        },
+      );
+    control.restored = control.settings.copyWith(
+      perAppTargets: {
+        'C:/Apps/Telegram/telegram.exe': 'node:restored-a',
+        'children:game.exe': 'routing',
+        'steam.exe': 'routing',
+        'C:/Apps/Mail/mail.exe': 'direct',
+      },
+    );
+    await pumpApp(tester, control, windows: true);
+    await openSettings(tester);
+    await selectCategory(tester, SettingsCategory.backup);
+    Future<void> restore() async {
+      final button = find.widgetWithText(OutlinedButton, 'Restore');
+      await tester.ensureVisible(button);
+      await tester.tap(button);
+      await tester.pumpAndSettle();
+      await tester.enterText(
+        find.descendant(
+          of: find.byType(AlertDialog),
+          matching: find.byType(TextField),
+        ),
+        'synthetic backup password',
+      );
+      await tester.tap(find.text('Choose backup and restore'));
+      await tester.pumpAndSettle();
+    }
+
+    await restore();
+    expect(
+      find.text(
+        '$restored These apps were routed through servers the backup does not '
+        'have: game.exe, steam.exe. They follow the routing rules now.',
+      ),
+      findsOneWidget,
+    );
+    // The window holds the restored targets: a restore that changes nothing
+    // names no app, where the targets from before the first one would.
+    await restore();
+    expect(control.restoredPasswords, hasLength(2));
+    expect(find.text(restored), findsOneWidget);
+    expect(tester.takeException(), isNull);
+  });
+
+  // With Per-app routing off, targets left from before routed no app through
+  // a server, but the message said they had been.
+  testWidgets('a restore names no app while Per-app routing is off', (
+    tester,
+  ) async {
+    final control = _RestoringControl()
+      ..settings = const TunnelSettings(
+        xrayTunEnabled: true,
+        perAppMode: 'off',
+        perAppProcesses: ['children:game.exe'],
+        perAppTargets: {'children:game.exe': 'node:b'},
+      );
+    control.restored = control.settings.copyWith(
+      perAppTargets: {'children:game.exe': 'routing'},
+    );
+    await pumpApp(tester, control, windows: true);
+    await openSettings(tester);
+    await selectCategory(tester, SettingsCategory.backup);
+    final button = find.widgetWithText(OutlinedButton, 'Restore');
+    await tester.ensureVisible(button);
+    await tester.tap(button);
+    await tester.pumpAndSettle();
+    await tester.enterText(
+      find.descendant(
+        of: find.byType(AlertDialog),
+        matching: find.byType(TextField),
+      ),
+      'synthetic backup password',
+    );
+    await tester.tap(find.text('Choose backup and restore'));
+    await tester.pumpAndSettle();
+    expect(control.restoredPasswords, hasLength(1));
+    expect(
+      find.text(
+        'Backup restored. Refresh subscription and routing data before '
+        'connecting.',
+      ),
+      findsOneWidget,
+    );
+    expect(find.textContaining('game.exe'), findsNothing);
+    expect(tester.takeException(), isNull);
   });
 
   testWidgets('the Import button says Importing only while importing', (
@@ -3649,6 +4604,19 @@ final class _UnreadableStore extends FakeTunnelControl {
   Future<SubscriptionSnapshot> restoreCatalogBackup(String password) async {
     await super.restoreCatalogBackup(password);
     if (restoreError case final error?) throw error;
+    return snapshot;
+  }
+}
+
+/// A restore that renumbers servers as the platforms do: it leaves the
+/// settings [restored].
+final class _RestoringControl extends FakeTunnelControl {
+  TunnelSettings? restored;
+
+  @override
+  Future<SubscriptionSnapshot> restoreCatalogBackup(String password) async {
+    await super.restoreCatalogBackup(password);
+    if (restored case final value?) settings = value;
     return snapshot;
   }
 }

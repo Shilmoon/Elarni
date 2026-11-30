@@ -13,12 +13,24 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
 - Elarni has a website, <https://elarni.app>. The README links it, shows the desktop and Android
   apps in one screenshot, says in its first line what Elarni is, and names the platforms that have
   a published build.
+- The app list of desktop per-app routing shows one group at a time, with a tab and a count for
+  each: **Apps**, the installed apps, which it opens on; **Running**, programs that run but are not
+  installed apps; and on Windows **Services**. It used to mix them in one A to Z list, with every
+  running Windows service among the apps. A search looks in every group and shows the first one
+  with a match. On Windows an installed app that is running is listed under its Start menu name.
 - For contributors: the Supply chain checks run on a pull request only when it changes the locked
   dependencies, the Go version or the Gradle wrapper, and daily on `main` instead of weekly. A
   newly published advisory used to fail every open pull request, whatever it changed.
 - For contributors: a CI job that finds the Linux container in use by a manual
   `scripts/check-linux-container` run waits for it to end, up to 45 minutes, instead of failing
-  within seconds. Such a failed job could only be rerun together with its whole workflow run.
+  within seconds. Such a failed job could only be rerun together with its whole workflow run. It
+  also waits the moment Docker takes to remove the ended container, and removes an ended one that
+  is still there after 5 seconds.
+- For contributors: under a memory cap below 12 GB, as in the Linux CI container (8 GB),
+  `scripts/check-changed` starts the desktop flow (`scripts/check-windows`) only once the Flutter,
+  Go race, Rust and lint checks have ended. Run beside them, its test shards filled the 8 GB and
+  the kernel killed a Go race test. Under a cap below 8 GB (`ELARNI_LINUX_MEMORY`) the flow also
+  runs fewer shards, one per GB above 2.
 - For contributors: an Android acceptance run (`scripts/check-android`) no longer fails for a
   test that failed in its suite and passed when rerun alone. The test is still reported as
   `FLAKY`, the CI run's summary names it, and `scripts/flaky-report` ranks it. A test that fails
@@ -72,6 +84,277 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
   every adapter but Elarni's. The guard now lets a lookup leave through another VPN's adapter:
   one that is up, is not a network card, has an address and holds no default route. With
   Block traffic without VPN nothing changes: there nothing leaves outside the tunnel.
+- Windows and Linux: with the Kill switch on, traffic no longer leaves outside the tunnel while
+  Elarni starts again after an update, after the app or the Linux service was killed, or after
+  the service was restarted. Every start cleared the block the earlier run had left before its
+  own tunnel was up: for 0.75 to 3.6 seconds apps reached the network directly. The block now
+  stays until the saved connection is back (the window shows "Traffic blocked until you
+  reconnect" meanwhile, with Reconnect and Lift block), and a server given by name connects under
+  it with the addresses its last connection used. A start with no connection to return to clears
+  a leftover block as before.
+- **Per-app routing: the more specific rule wins.** A program listed inside a listed folder
+  took the folder's target unless its own target had been set first, so in Bypass a program
+  listed inside a folder set to Block was blocked. A `children:` rule set to Block also blocked
+  its app when the app was listed on its own with Direct, and macOS, which takes the targets in
+  another order, could route one profile differently. Now a named app (on Windows also a
+  Microsoft Store app's package folder, which beats `WWAHost.exe`) or a program beats a
+  folder, a deeper folder beats the folder around it, and the program itself beats the rule of
+  what started it, however it is spelled, whatever the order of the list and of setting
+  targets. See "When two rules match one program" in `docs/PER_APP_ROUTING.md`.
+- **Per-app routing: more changes apply without a restart.** On Windows and Linux, giving an
+  app that had a server another one, taking an app's server away while a later app in the list
+  had one, switching **Include programs it starts** on an app with a server, or changing a local
+  proxy's port restarted the tunnel and cut every app's connections (9.7 s on Ubuntu), because
+  the servers and proxies the apps use were numbered in the list's order. They are now named
+  after their settings without their passwords and keys, so these changes go to the running
+  tunnel like other per-app changes.
+- **Desktop: a per-app rule through a link matches the program.** Windows, macOS and Linux
+  report a program at the path its links lead to, so a rule through Scoop's `current` folder,
+  Homebrew's `/opt/homebrew/bin/node`, `/usr/bin/python3` on Linux or a Snap's `current`
+  matched nothing: in Bypass the app went through the VPN, in Only listed it went direct. Such a
+  rule now also matches where the link leads, and follows the link within 15 s when an update
+  points it elsewhere; the link is asked about again in the background, so no connection waits
+  for the disk. A rule whose path names no build, such as `/usr/bin/python3`, matches only the
+  program its link leads to (`python3.12`), not `python3.11` beside it. On Windows a link on the
+  rule's path that leads off the local fixed drives is not opened. The rule check counts those
+  programs, says a link that leads nowhere is not found, and marks a macOS command such as
+  `/usr/bin/git`, which runs the tool inside Xcode, and a link to a launcher such as Snap's
+  `/snap/bin/firefox`, which leads to `snap`, as a launcher.
+- **Desktop: a per-app rule no longer takes another user's or another year's folder.** A number
+  that ends a folder's name was read as a build number, so a rule for
+  `C:\Users\student-2024\tools\app.exe` also took the same program of the user `student-2025`.
+  A user's home folder (`/home/<name>`, `/Users/<name>`, `C:\Users\<name>`) is now never read as
+  a build, whatever its digits, and elsewhere a year from 1900 to 2099 after `-`, `.` or `_` is
+  part of the name. The trade: a real build number in that range, such as `app-2024`, is read as
+  a year too, so the rule takes another such folder only once its own is gone, and then any
+  folder of the same shape, not only the next year's.
+- **Linux: an AppImage rule keeps matching after the app updates itself.** An update renames the
+  image, `App-1.2.0.AppImage` to `App-1.3.0.AppImage`, and the rule the app list saved matched
+  nothing: in Bypass the app went through the VPN, in Only listed it went direct. The rule now
+  follows a new version number at once, and another renamed image (`App-5` to `App-6`) once its
+  own file is gone, as a path rule does; the app list shows the renamed image as the app already
+  listed. **Follow updates** shows on such a rule: switched off, it keeps to that one image.
+- **Windows: a per-app rule for WSL says that it catches none of WSL's traffic.** Linux programs
+  in WSL send their traffic as no Windows program, so a rule for `wsl.exe`, `wslhost.exe`,
+  `wslrelay.exe`, the `vmmem` and `vmmemWSL` processes, WSL's `bash.exe` or a distribution's
+  launcher (`ubuntu.exe`, `debian.exe` and the like) matched nothing, without a word. The editor
+  now says so on such a rule, after what it finds about the path (one that is gone is still not
+  found), and points to the Unidentified traffic row, which routes that traffic.
+- **Windows and Linux: a per-app change while connected also moves the connections already
+  open.** An app set to Block, or moved from Direct to a server, kept what it had open on the
+  old route until it was restarted. Its open connections are now closed and it reconnects by
+  the new rule, also when the change turns per-app routing on (an app set to Block in the new
+  mode); the connections of apps whose target did not change stay open.
+- **Linux: Connect with per-app routing on no longer cuts other apps' open connections.** In
+  "Only selected apps" mode an app that is not listed, or one set to Direct, lost the TCP
+  connections it had open before Connect (a call, a download, an SSH session); Windows kept
+  them. Linux now keeps them on the network they were opened on, as Windows does, and closes only
+  those of the apps the tunnel takes, which reconnect through it; a session that came in to a
+  service on this computer stays open for those apps too. UDP flows still move into the
+  tunnel. On a kernel that does not let Elarni close another program's connection, Connect
+  closes them as before. A kept connection needs the reverse-path filter in loose mode or off
+  (`rp_filter` 2 or 0, the default on Debian, Ubuntu and Fedora); in strict mode it stops getting
+  answers.
+- **A listed app that connects directly keeps IPv6 in DNS answers.** With the IP type
+  service on this computer stays open for those apps too. A connection whose app Elarni cannot
+  find, or that it could not close, still moves into the tunnel, and so do UDP flows. On a
+  kernel that does not let Elarni close another program's connection, or with the reverse-path
+  filter in strict mode (`rp_filter` 1), where a kept connection would get no answers, Connect
+  closes them as before.
+- **A listed app on a target of its own keeps IPv6 in DNS answers.** With the IP type
+  "Automatic", Elarni's DNS leaves public IPv6 addresses out of its answers while the server
+  has no IPv6. It did so also for an app that per-app routing sends direct, so such an app lost
+  the IPv6 its own network could reach. An app that a per-app rule sends direct (Bypass, or the
+  target Direct) and that asks DNS itself now keeps those addresses. An app listed with another
+  server or a local proxy still gets answers without them, unless Elarni found IPv6 working
+  through that target: Elarni cannot tell whether it has IPv6. Queries the system resolver
+  makes for apps are judged by normal routing as before.
+- **Per-app routing: a local proxy listed with its own port as its target no longer loops.**
+  Every connection the proxy opened was sent back to it, about 700 a second, until something ran
+  out. Its connections, and those of the worker processes it starts from the same program, now
+  follow the rule for apps that are not listed, and the log says so. Other processes of the same
+  program, such as other scripts run by the same Python, keep the app's rule.
+- Windows and Linux name the local proxy port that cannot be used, and why: Windows refuses ports
+  in the ranges Hyper-V, WSL or Docker reserve, which can include the default ports, and ports
+  another program holds. Connect, saved connections that start with Elarni, Troubleshoot
+  connection and the log now say which port, that closing the program that uses it helps, and
+  where to change it, instead of only that a port is unavailable. Each port is said once while
+  recovery retries it, also after your own Connect said it. In System proxy mode with Block
+  without VPN, a Connect that fails for another reason after a port failure keeps the block: the
+  system proxy was given back and apps went direct.
+- Desktop per-app routing keeps an app's target when two spellings of its rule become one. On
+  Windows, where rules ignore letter case, a pasted routing profile that listed `Browser.exe` and
+  `browser.exe` kept the first and dropped a Block written for the second, so in "Bypass selected"
+  the app went direct; "Edit executable rules", "Choose app file" and a suggested rule dropped
+  such a target too. A copied routing profile also loads back now: up to 2 MB is read, where 256
+  long rules with their targets passed 512 KB and were refused. Android's "Load into draft" reads
+  per-app profiles of up to 2 MB too.
+- **The desktop per-app editor says why it does not take a list, next to the list.** Save and a
+  pasted routing profile check a local proxy against the ports Elarni listens on and name the app
+  whose proxy is on one of them: with SOCKS moved to 1080, Save refused a proxy on 10890, while
+  one on the new port passed the editor and was refused afterwards. A 257th rule is said when it
+  is added and the rule checks shown stay, where they vanished without a word; a file choice the
+  system refused says which files can be added; and a save that was refused says why in the
+  editor, once, instead of "The operation failed. Try again" there and a second message over the
+  page. The proxy dialog says that an HTTP proxy carries no UDP, and on Windows and Linux Export
+  diagnostics keeps the codes of missing routing data and of a missing per-app server instead of
+  "operation failed".
+  long rules with their targets passed 512 KB and were refused.
+- **The desktop per-app editor says why it does not take a list, next to the list.** Save, Update
+  draft and a pasted routing profile check a local proxy against the ports Elarni listens on and
+  name the app whose proxy is on one of them: with SOCKS moved to 1080, Save refused a proxy on
+  10890, while one on the new port passed the editor and was refused afterwards. A list over 256
+  rules is said when it grows past the limit and for as long as it stays there, and the rule
+  checks shown stay, where they vanished without a word; a file choice the system refused says
+  which files can be added; and a save that was refused, also one made before the settings were
+  read, says why in the editor, once, instead of "The operation failed. Try again" there and a
+  second message over the page. The proxy dialog says that an HTTP proxy carries no UDP, and on
+  Windows and Linux Export diagnostics keeps the codes of missing routing data and of a missing
+  per-app server instead of "operation failed".
+- Import, Quit and an update that restarts the app no longer lose unsaved per-app routing edits on
+  the desktop. They save the list first, as leaving the page does; a list that cannot be saved
+  stops them and keeps the page open with the reason, the window is shown when a Quit from the
+  tray or menu bar is stopped, and the update waits for Install or Restart. An import opened Home,
+  and a quit or an update ended the app, and the edits were gone without a word. On Linux, closing
+  the window after such a stopped Quit hides it to the tray again instead of quitting. A save that
+  does not finish, as with a core that does not answer, does not hold up a Quit on Windows and
+  Linux, and on macOS log out, restart and shut down quit without asking the page.
+- The desktop per-app editor keeps up while its lists change. It waits up to a minute for an app
+  list that Windows is still reading instead of calling it unavailable, checks the rules again
+  after a check failed, keeps the names of apps added from a file or a connection when the app
+  list arrives, and an open Details shows a check that ends and holds its switches during a save.
+  A removed app, also one taken off in Edit executable rules, no longer gets its old target back
+  when it is added again; an active mode without an app is said at once and for as long as it is
+  so; and Details of Unidentified traffic no longer shows help meant for programs.
+- On Windows, Linux and macOS, deleting or hiding a server that per-app routing sends an app
+  through, or deleting its subscription, no longer breaks Connect. Every later Connect failed
+  with "uses a server that no longer exists" and did not say which app; the confirmation now
+  names those apps, and they follow your routing rules from then on. A delete that is refused
+  says why in words about the delete (the selected server stays, another operation runs, or
+  another action stopped it), where it only said "Delete failed." or "Hide failed.". If the apps
+  cannot be given their server back after a failed delete, the message names them.
+- On Windows and Linux, the message for a per-app server that no longer exists names the app,
+  and a subscription refresh that removes such a server says so also when you are not
+  connected. A per-app server whose address cannot be found when the tunnel starts is now
+  reported: the tunnel starts, but that app has no network.
+- A notice that arrives while connecting or switching servers, such as one for a domain list
+  that is not downloaded yet, is no longer cleared when the connection is up.
+- On Windows, Linux and macOS, restoring a backup made on another device keeps an app's per-app
+  server target when the backup has the same server. The target kept this device's old server
+  ID, and every Connect failed with "uses a server that no longer exists". An app whose server the
+  backup does not have, or on macOS holds only hidden, follows the routing rules, and the message
+  after the restore names it.
+  backup does not have, or has only among hidden servers, follows the routing rules, and the
+  message after the restore names it, unless Per-app routing is off.
+- On desktop, saving Per-app routing in System proxy or Local proxy only mode, or with Xray TUN
+  off on macOS, no longer switches the whole connection to System-wide VPN without a word. A
+  connected tunnel restarted as a VPN, which on Windows needs the elevated helper. The editor
+  now says that per-app routing works only in System-wide VPN mode (on macOS, with Xray TUN on);
+  what you save there starts to apply when you switch to it, as after leaving it; a save whose
+  mode could not be kept for that says it did not complete. Recent connections no longer ask to
+  turn per-app routing on and save there, which would name no app.
+- On Windows, Recent connections in Per-app routing no longer offer "Add to list" for a shared
+  Windows service host (`svchost.exe`) whose service is not named. The rule it added was the
+  host's path, which took every Windows service; the row now says to add the service itself
+  from Add apps. A host named after its one service still adds that service. Add apps lists such
+  a host only by its services, and a row that a saved rule for the host's program takes says the
+  same. A program named `svchost.exe` outside the Windows folder is added like any other.
+- Desktop per-app routing names the server or local proxy that an app's saved target sent a
+  connection through in Recent connections, where it said only "Through a server", also for a
+  program that a listed app started under its "children:" rule. A connection routed before its
+  app's target last changed keeps the plain wording, as the list does not know where the earlier
+  target sent it. Servers of one name show their subscription in the target menu, then their
+  protocol and their place when those repeat too, where they were the same choice twice. The
+  editor says when Included or Excluded routes keep addresses outside the VPN, where Block,
+  server and local proxy targets do not act; with Block traffic without VPN or Include all
+  networks the VPN takes every address.
+- **Android: Per-app routing opens when its list names an app twice.** A list that repeated an
+  app not installed on the phone, from "Load into draft" or an app listed twice and uninstalled
+  later, closed Elarni each time the editor opened. Each app is now listed once, a saved list
+  with repeats opens without them, and one tap unticks an app. "Use package list" keeps the apps
+  ticked since the editor opened. It refuses more than 256 apps, or a line that is not a package
+  name or names Elarni itself, and says which line, instead of taking a list that saving then
+  refused; "Load into draft" says the same of a profile and replaces the text typed in the
+  package field. Saved settings whose list held only Elarni itself open with per-app routing off.
+  Search ignores a trailing space, and when the installed apps cannot be read, the listed ones
+  are no longer called unavailable.
+- **Android: An app's SDK sandbox and second copy follow the app's per-app rule.** An app's SDK
+  sandbox, and a copy made by the phone's app cloner (dual apps) when it enters the VPN with the
+  app, matched none of the app's rules: with the app blocked the copy was not, with the app on
+  another server the copy used the main one, and with Only listed apps it went direct. Recent
+  connections called it "UID 99910285". Both now take the app's rule and its name. Whether a
+  cloned copy enters the VPN depends on the phone; this was not checked on a phone with dual
+  apps. An app that shares its user ID, and so its rule, with other apps names them in its row,
+  listed or not, and a listed one whose rule takes another listed app's target names that
+  target instead of offering its own. The editor says, also with nothing listed, that apps in a
+  work profile or Private Space are outside this VPN.
+- **Android: Only listed apps keeps the other apps out when no listed app is installed.** After
+  the only listed app was uninstalled while connected, every app on the phone entered the VPN
+  and went direct through it, while Home said Connected. Now no other app enters, the connection
+  stays up, Home says that none of the chosen apps is installed, and the app takes its route as
+  soon as it is installed again. Recovery and automatic server switching restart that connection
+  instead of stopping at the message, a Ping test set to ICMP uses the TCP check while only
+  Elarni is in the VPN, and a restart that fails no longer keeps that VPN up without its core.
+- **Android: Per-app routing follows "Block connections without VPN" within seconds, both ways.**
+  Turned on while connected, the setting cut the apps per-app routing kept out of the VPN off the
+  network for up to 30 seconds; turned off, they stayed in the VPN until the next reconnect. Neither
+  was said. Elarni now builds the tunnel again within a few seconds of either switch and says what
+  changed: with the setting on, those apps pass through Elarni, which sends them directly. A
+  Bypass list that keeps no app out is left as it is, and the message that the setting is on goes
+  away on Disconnect.
+- **Android: An app routed through a server that is deleted, hidden or gone is named.** Deleting
+  or hiding a server that Per-app routing sent an app through, or deleting its subscription, left
+  the app's target pointing at nothing, and every Connect then failed with a message that named
+  no app. The confirmation now names those apps, and they follow the routing rules afterwards. A
+  refresh you start that takes such a server says so, Connect's message names the app, and an app
+  that is listed but not installed keeps its target picker. A target for a server that is gone
+  or hidden is refused when saved. Restoring a backup from another device keeps an app's target on
+  the same server; an app whose server the backup lacks or hides follows the routing rules, and the
+  message after the restore names it. Each such message counts the apps and names them as they
+  were then, and Troubleshooting's recent issues keep those names. A tunnel restart for another
+  network, an app installed or removed, or a server that stopped answering that fails this way
+  keeps the connection up, which Home showed as Failed. Following "Block connections without
+  VPN" when an app's server is gone says Failed once instead of trying again every 2 seconds, and
+  tries again after the next change. Deleting or hiding such a server restarts the tunnel only
+  when the tunnel used it.
+- **Android: Per-app routing says why it refuses a change, and no longer turns System VPN on.**
+  Turning System VPN off with per-app routing on, moving Elarni's SOCKS or HTTP port onto an
+  app's local proxy, or saving a mode without apps all said "Select installed Android apps and a
+  valid routing mode"; each now says what to change. Saving per-app routing while System VPN was
+  off turned it on without a word: the editor now says to turn it on in Settings › Connection
+  and saves only Off. Leaving the editor with such a change (Back, a tab or the back arrow) asks
+  whether to turn System VPN on and save, discard the change or keep editing. "Load into draft"
+  checks a proxy against your own ports, not the default ones. A refused change's message still
+  shows once, but no longer stays in Troubleshooting after the next action that works, while a
+  real failure stays there. Servers of one name show their subscription in the target menu, then
+  their protocol and address, then their place, and Recent connections names an app's own server
+  or local proxy the same way instead of "Through a server".
+- **Android: Per-app routing lists the installed apps during a subscription update.** Opened while
+  a subscription updated, it said "Loading app list…" until the update ended, and while it read
+  the apps, Connect and Stop waited for it. The list now loads at once, and Connect and Stop no
+  longer wait for it; Recent connections and the presets wait for the list.
+- macOS: a settings change no longer cuts the connection when an app in Per-app routing uses a
+  server that no longer exists; it is refused and the tunnel runs on. A change made while the
+  tunnel reconnects after a network change now restarts it on the new settings instead of being
+  left for the next Connect, and the old settings come back if it does not connect on them. A
+  change made while the tunnel connects is refused with a message to wait until it connects or
+  to disconnect first; one made while it disconnects is refused until it has stopped. A change of
+  On Demand or of Connect on untrusted Wi-Fi in either state is still saved, and no longer fails
+  on a port the tunnel holds.
+- macOS: a subscription refresh that removes both the selected server and a server an app in
+  Per-app routing is routed through no longer disconnects. The connection keeps its old
+  settings, the replacement server is selected, and a notice says to choose another server for
+  that app. Deleting the subscription of the server the connection still runs on then
+  disconnects first, as deleting the selected server's subscription does.
+- macOS: the message for an app in Per-app routing whose server no longer exists can name the
+  app: Connect and a refused settings change now report every such app's rule. A server that
+  still exists but cannot be an app's target, or a catalog that cannot be read, is no longer
+  reported as one that no longer exists.
+- A server that connects through another server, chosen as an app's target in Per-app routing,
+  is refused with a message that says so and to choose another server for that app, on every
+  platform, before the connection is touched. Windows, Linux and Android called it an unusable
+  profile, and on macOS the tunnel failed to start without saying why. On Windows, Linux and
+  macOS the message names those apps.
 - For contributors: the path-change burst tests of Hysteria, gRPC and TUIC
   (`TestBurstOfPathChangesRetiresOnceMore`) no longer fail on a runner whose timers run late.
   They sent ten signals over 90% of one check whatever the time taken, and a signal sent after
@@ -98,6 +381,11 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
   seconds for a megabyte; when the link was slow, the twelve were still filling and took most of it.
   The test now waits until the server has sent all the stalled downloads may hold, and stops when
   the server sends nothing for ten seconds.
+- macOS: per-app routing finds the app that owns a connection on a link-local IPv6 address
+  (`fe80::…%en0`, as devices on the local network use). It missed every such TCP connection and
+  every UDP socket bound to such an address, because macOS keeps the interface number inside the
+  address, and routed them as an unknown app. The core's list of open TCP connections also gave
+  such an address with that number in it (`fe80:1::1` for `fe80::1`).
 
 ## 0.6.5 - 2026-11-26
 

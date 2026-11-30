@@ -1,10 +1,12 @@
 //! Compiled configs that Vendor/libXray/share/compiled_routing_test.go loads into
 //! Xray's router, so routing changes here are checked against the real matcher.
+use std::collections::{BTreeMap, BTreeSet};
+
 use serde_json::{Value, json};
 
 use crate::compiler::compile_xray_outbound_config_with_options;
 use crate::model::{PacketBackend, PerAppMode, PreferredIp, RouteModel, RuntimeOptions};
-use crate::profile::compile_profile;
+use crate::profile::{compile_profile, prepare_config, profile_endpoints};
 
 const FIXTURE: &str = concat!(
     env!("CARGO_MANIFEST_DIR"),
@@ -110,8 +112,8 @@ fn compiled_fixtures() -> Value {
         None,
     )
     .unwrap();
-    // Per-app routing with several targets: each target's apps share a rule of their own, and
-    // a "children:" rule adds one more.
+    // Per-app routing with several targets: neighbouring rules share a router rule only when
+    // they have one target, and a "children:" rule adds one more after them.
     let per_app = compile_profile(
         // The provider's rule carries a name the per-app rules use.
         json!({"outbounds": [client("proxy"),
@@ -144,7 +146,86 @@ fn compiled_fixtures() -> Value {
         &RuntimeOptions::default(),
     )
     .unwrap();
-    json!({
+    // Per-app changes while the desktop TUN runs, one after another, each prepared as the app
+    // prepares a reload (desktop_proxy_catalog.dart _prepareConfig): every server name resolves to
+    // the loopback. libXray's xray/reload_test.go checks that the running core takes each change
+    // without a restart.
+    let server = |host: &str| {
+        json!({"outbounds": [{"tag": "proxy", "protocol": "vless", "settings": {"address": host,
+            "port": 443, "id": "00000000-0000-4000-8000-000000000002", "encryption": "none"},
+            "streamSettings": {"network": "raw", "security": "tls"}}]})
+    };
+    let per_app_change = |processes: &[&str], targets: Value| {
+        let runtime: RuntimeOptions = serde_json::from_value(json!({"perAppMode": "bypass",
+            "perAppProcesses": processes, "perAppTargets": targets}))
+        .unwrap();
+        let (config, _) = compile_xray_outbound_config_with_options(
+            client("node"),
+            &routes,
+            10890,
+            PacketBackend::XrayTun,
+            1500,
+            &runtime,
+        )
+        .unwrap();
+        let config: Value = serde_json::from_slice(&config).unwrap();
+        let resolved: BTreeMap<String, String> = profile_endpoints(&config)
+            .unwrap()
+            .into_iter()
+            .filter(|endpoint| endpoint.physical)
+            .map(|endpoint| (endpoint.address_path, "127.0.0.1".to_owned()))
+            .collect();
+        prepare_config(config, &resolved, &BTreeSet::new(), true, &BTreeSet::new()).unwrap()
+    };
+    let app = |process: &str, host: &str| json!({"process": process, "target": "server", "server": server(host)});
+    let proxy = |port: u16| json!({"process": "curl", "target": "proxy", "proxy": format!("socks://127.0.0.1:{port}")});
+    let listed = ["telegram", "steam", "/opt/x", "curl"];
+    let children = ["telegram", "steam", "children:/opt/x", "curl"];
+    let per_app_changes = [
+        per_app_change(
+            &listed,
+            json!([
+                app("telegram", "a.test"),
+                app("steam", "b.test"),
+                app("/opt/x", "c.test"),
+                proxy(1088)
+            ]),
+        ),
+        // An app loses its server.
+        per_app_change(
+            &listed,
+            json!([app("steam", "b.test"), app("/opt/x", "c.test"), proxy(1088)]),
+        ),
+        // "Include programs it starts": the editor moves the rule's target to the end.
+        per_app_change(
+            &children,
+            json!([
+                app("steam", "b.test"),
+                proxy(1088),
+                app("children:/opt/x", "c.test")
+            ]),
+        ),
+        // A local proxy on another port.
+        per_app_change(
+            &children,
+            json!([
+                app("steam", "b.test"),
+                proxy(1089),
+                app("children:/opt/x", "c.test")
+            ]),
+        ),
+        // An app gets its server back, at the head of the targets.
+        per_app_change(
+            &children,
+            json!([
+                app("telegram", "a.test"),
+                app("steam", "b.test"),
+                proxy(1089),
+                app("children:/opt/x", "c.test")
+            ]),
+        ),
+    ];
+    let mut fixtures = json!({
         "fake-dns": serde_json::from_slice::<Value>(&fake_dns).unwrap(),
         "tun": tun(&RuntimeOptions::default()),
         "tun-per-app": tun(&RuntimeOptions {
@@ -157,7 +238,11 @@ fn compiled_fixtures() -> Value {
         "profile": serde_json::from_slice::<Value>(&profile.config).unwrap(),
         "automatic-ip": serde_json::from_slice::<Value>(&automatic_ip).unwrap(),
         "per-app": serde_json::from_slice::<Value>(&per_app.config).unwrap(),
-    })
+    });
+    for (index, config) in per_app_changes.into_iter().enumerate() {
+        fixtures[format!("per-app-change-{index}")] = config;
+    }
+    fixtures
 }
 
 #[test]

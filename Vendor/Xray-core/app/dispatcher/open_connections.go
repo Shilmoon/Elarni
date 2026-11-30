@@ -1,0 +1,264 @@
+package dispatcher
+
+import (
+	"context"
+	"maps"
+	"strings"
+	"sync"
+
+	"github.com/xtls/xray-core/common"
+	"github.com/xtls/xray-core/common/errors"
+	"github.com/xtls/xray-core/common/session"
+	"github.com/xtls/xray-core/features/outbound"
+	"github.com/xtls/xray-core/features/routing"
+	routing_session "github.com/xtls/xray-core/features/routing/session"
+	"github.com/xtls/xray-core/transport"
+	"github.com/xtls/xray-core/transport/pipe"
+)
+
+// Elarni: a change of per-app routing while connected replaces the router's rules in the running
+// core (libXray's ReloadRouting). A connection is routed once, when it opens, so one already open
+// kept the route of the old rules: an app set to Block went on, and an app moved from Direct to a
+// server went on direct until it was restarted. The dispatcher keeps every open connection the
+// router routed, and after such a change ends those whose route it changes where a per-app rule
+// gave the old route or gives the new one; the app reconnects, and its new connection takes the
+// new rule. A connection whose route no per-app rule gives, before or after, is not touched.
+
+// perAppRulePrefix starts the tags of the per-app rules (PER_APP_RULE_PREFIX of the Rust compiler).
+const perAppRulePrefix = "elarni-per-app-"
+
+// openConnection is an open connection that the router routed.
+type openConnection struct {
+	// What its first decision saw, kept apart from the session, whose target the outbounds change.
+	link *routing_session.Context
+	// The outbound that the router gave it.
+	outbound string
+	// A per-app rule gave it that outbound.
+	perApp bool
+	end    func()
+	ended  bool // under DefaultDispatcher.rerouting
+}
+
+// openConnections holds the open connections that the router routed. Dispatch takes its lock for
+// an insert and a delete; nothing is called under it.
+type openConnections struct {
+	sync.Mutex
+	entries map[*openConnection]struct{}
+}
+
+// openKey marks the context of a connection that is kept: one that re-enters routing through a
+// loopback outbound is the same connection, kept by its first decision.
+type openKey struct{}
+
+// routeMatcher is a router that can give a route without the side effects of routing a new
+// connection (router.Router.MatchRoute: no rule's webhook is told).
+type routeMatcher interface {
+	MatchRoute(routing.Context) (routing.Route, error)
+}
+
+// dispatchTracked hands a connection that the router routed to its outbound, and keeps it until
+// its link ends. generation is d.generation as it was before the router was asked; perApp says a
+// per-app rule took the decision.
+func (d *DefaultDispatcher) dispatchTracked(ctx context.Context, decision *routing_session.Context, generation uint64, perApp bool, handler outbound.Handler, link *transport.Link) {
+	if ctx.Value(openKey{}) != nil {
+		handler.Dispatch(ctx, link)
+		return
+	}
+	// The outbound returns once its context ends (task.Run), and cutting the link stops the
+	// inbound's side of a pipe. The link's ends are taken now: the outbound wraps them as it goes.
+	// The context ends with the entry, when the link ends, not when the dispatch returns: an
+	// outbound may hand the connection on (Mux.Cool) and return at once. A context that is never
+	// cancelled stays in its parent, with its values, until the parent ends; core.Dial's caller
+	// may keep that parent far longer than the connection, and its values hold the core.
+	ctx, cancel := context.WithCancel(ctx)
+	ctx = context.WithValue(ctx, openKey{}, true)
+	reader, writer := link.Reader, link.Writer
+	open := &openConnection{link: firstDecision(decision), outbound: handler.Tag(), perApp: perApp, end: func() {
+		cancel()
+		common.Interrupt(reader)
+		common.Interrupt(writer)
+	}}
+	d.open.Lock()
+	if d.open.entries == nil {
+		d.open.entries = map[*openConnection]struct{}{}
+	}
+	d.open.entries[open] = struct{}{}
+	d.open.Unlock()
+	remove := func() {
+		cancel()
+		d.open.Lock()
+		delete(d.open.entries, open)
+		d.open.Unlock()
+	}
+	// A change of the rules that came in after the decision, and checked the list before this
+	// connection was in it, did not see it: it is checked here as that change would have.
+	if d.generation.Load() != generation && d.recheck(open) {
+		remove()
+		errors.LogInfo(ctx, "the routing change ended a connection that per-app rules now route elsewhere before it opened")
+		return
+	}
+	handler.Dispatch(ctx, link)
+	// An outbound that handed the connection on returned before its end: it is kept until both
+	// ends of its link are closed, or its inbound's context ends.
+	uplink, downlink := linkEnd(reader), linkEnd(writer)
+	if uplink == nil || downlink == nil || closed(uplink) && closed(downlink) {
+		remove()
+		return
+	}
+	go func() {
+		defer remove()
+		for _, end := range []<-chan struct{}{uplink, downlink} {
+			select {
+			case <-end:
+			case <-ctx.Done():
+				return
+			}
+		}
+	}()
+}
+
+// linkEnd is the channel that closes when one end of a link that Dispatch made of pipes is closed
+// or interrupted, or nil for an end that is not such a pipe: DispatchLink's caller holds its own
+// link until the dispatch returns.
+func linkEnd(end any) <-chan struct{} {
+	switch end := end.(type) {
+	case *pipe.Reader:
+		return end.Done()
+	case *pipe.Writer:
+		return end.Done()
+	case *cachedReader:
+		return linkEnd(end.reader)
+	case *SizeStatWriter:
+		return linkEnd(end.Writer)
+	}
+	return nil
+}
+
+func closed(end <-chan struct{}) bool {
+	select {
+	case <-end:
+		return true
+	default:
+		return false
+	}
+}
+
+// firstDecision copies what routing reads of a decision, with the process its rules looked up,
+// so that the router can be asked again without a lookup while the connection's outbounds
+// change the session. Call it from the goroutine that routed.
+func firstDecision(link *routing_session.Context) *routing_session.Context {
+	kept := &routing_session.Context{}
+	if inbound := link.Inbound; inbound != nil {
+		kept.Inbound = &session.Inbound{Source: inbound.Source, Local: inbound.Local, Gateway: inbound.Gateway,
+			Tag: inbound.Tag, Name: inbound.Name, User: inbound.User, VlessRoute: inbound.VlessRoute}
+	}
+	if ob := link.Outbound; ob != nil {
+		kept.Outbound = &session.Outbound{OriginalTarget: ob.OriginalTarget, Target: ob.Target, RouteTarget: ob.RouteTarget}
+	}
+	if content := link.Content; content != nil {
+		kept.Content = &session.Content{Protocol: content.Protocol, Attributes: maps.Clone(content.Attributes),
+			SkipDNSResolve: content.SkipDNSResolve}
+	}
+	if pid, name, path, err, ok := link.LookedUpProcess(); ok {
+		kept.LookupProcess(func() (int, string, string, error) { return pid, name, path, err })
+	}
+	return kept
+}
+
+// CloseMovedPerAppConnections ends each open connection that the router's rules now send to
+// another outbound, to an outbound that is gone, or nowhere, where a per-app rule gave it its
+// route or gives it the new one (Elarni: libXray calls it after a live change of the per-app
+// rules). The app reconnects, and its new connection takes the new rule. Connections whose
+// route is the same, and those that no per-app rule routes before or after, stay as they are.
+// It returns how many it ended.
+func (d *DefaultDispatcher) CloseMovedPerAppConnections() int {
+	d.rerouting.Lock()
+	defer d.rerouting.Unlock()
+	// Before the list is read: a connection routed by the old rules and put on the list after
+	// this read sees the change and checks itself (dispatchTracked).
+	d.generation.Add(1)
+	ended := 0
+	for _, connection := range d.open.list() {
+		if d.moved(connection) {
+			ended++
+		}
+	}
+	if ended > 0 {
+		errors.LogInfo(context.Background(), "the routing change ended ", ended, " open connections that per-app rules now route elsewhere")
+	}
+	return ended
+}
+
+// endOpenConnections ends every connection that is kept, when the core stops (Close). Its
+// outbounds stop with it, but an inbound may still hold its side of a link that an outbound
+// handed on, as core.Dial's caller holds its connection, and the entry, its goroutine and its
+// context would keep the stopped core until then.
+func (d *DefaultDispatcher) endOpenConnections() {
+	d.rerouting.Lock()
+	defer d.rerouting.Unlock()
+	for _, connection := range d.open.list() {
+		if !connection.ended {
+			connection.ended = true
+			connection.end()
+		}
+	}
+}
+
+// list copies the open connections, so that they are checked without the lock.
+func (o *openConnections) list() []*openConnection {
+	o.Lock()
+	defer o.Unlock()
+	open := make([]*openConnection, 0, len(o.entries))
+	for connection := range o.entries {
+		open = append(open, connection)
+	}
+	return open
+}
+
+// recheck is moved for a connection that a change may have missed, under the lock of a change,
+// and reports whether the connection is ended: the change may have seen it after all.
+func (d *DefaultDispatcher) recheck(connection *openConnection) bool {
+	d.rerouting.Lock()
+	defer d.rerouting.Unlock()
+	return d.moved(connection) || connection.ended
+}
+
+// moved ends the connection when the current rules move it, and reports whether they did. Hold
+// d.rerouting.
+func (d *DefaultDispatcher) moved(connection *openConnection) bool {
+	if connection.ended {
+		return false
+	}
+	tag, perApp, ok := d.routeOf(connection.link)
+	if !connection.perApp && !perApp || ok && tag == connection.outbound {
+		return false
+	}
+	connection.ended = true
+	connection.end()
+	return true
+}
+
+// routeOf is the outbound the router's rules give a decision, as routedDispatch takes it: the
+// default outbound when no rule takes it. perApp says a per-app rule took it; ok is false when
+// the outbound does not exist. It routes no connection: no rule's webhook is told.
+func (d *DefaultDispatcher) routeOf(link *routing_session.Context) (tag string, perApp, ok bool) {
+	if d.router == nil {
+		return "", false, false
+	}
+	var route routing.Route
+	var err error
+	if matcher, can := d.router.(routeMatcher); can {
+		route, err = matcher.MatchRoute(link)
+	} else {
+		route, err = d.router.PickRoute(link)
+	}
+	if err != nil {
+		if handler := d.ohm.GetDefaultHandler(); handler != nil {
+			return handler.Tag(), false, true
+		}
+		return "", false, false
+	}
+	tag = route.GetOutboundTag()
+	perApp = strings.HasPrefix(route.GetRuleTag(), perAppRulePrefix)
+	return tag, perApp, d.ohm.GetHandler(tag) != nil
+}

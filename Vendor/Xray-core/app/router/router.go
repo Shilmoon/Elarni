@@ -32,6 +32,8 @@ type Router struct {
 	mu         sync.Mutex
 	// Elarni: whether this router holds the TUN's socket-owner prefetch (net.HoldSocketOwnerPrefetch).
 	ownerPrefetch bool
+	// Elarni: the programs that serve the loopback proxies process rules send programs to.
+	ownProxies *proxyGuard
 }
 
 // holdOwnerPrefetch keeps the socket-owner prefetch on while rules match processes. Holds r.mu.
@@ -53,6 +55,15 @@ type Route struct {
 	outboundGroupTags []string
 	outboundTag       string
 	ruleTag           string
+	// Elarni: the rule that took this decision has a process condition.
+	matchedProcess bool
+}
+
+// HasProcessRules reports whether a rule matches the process that owns a connection's socket
+// (Elarni: the DNS outbound's IPv6 check looks up the owner of a query's socket only then).
+func (r *Router) HasProcessRules() bool {
+	rules := r.rules.Load()
+	return rules != nil && slices.ContainsFunc(*rules, func(rule *Rule) bool { return rule.matchesProcess })
 }
 
 // Init initializes the Router.
@@ -62,6 +73,9 @@ func (r *Router) Init(ctx context.Context, config *Config, d dns.Client, ohm out
 	r.ctx = ctx
 	r.ohm = ohm
 	r.dispatcher = dispatcher
+	if ohm != nil {
+		r.ownProxies = newProxyGuard(ohm)
+	}
 
 	if config.Script != "" {
 		script, err := newScriptEngine(config.Script)
@@ -78,23 +92,41 @@ func (r *Router) Init(ctx context.Context, config *Config, d dns.Client, ohm out
 
 // PickRoute implements routing.Router.
 func (r *Router) PickRoute(ctx routing.Context) (routing.Route, error) {
-	if r.script != nil {
-		return r.script.pickRoute(ctx)
-	}
-
-	originalCtx := ctx
-	rule, ctx, err := r.pickRouteInternal(ctx)
+	route, rule, err := r.matchRoute(ctx)
 	if err != nil {
 		return nil, err
+	}
+	if rule != nil && rule.Webhook != nil {
+		rule.Webhook.Fire(ctx, route.GetOutboundTag())
+	}
+	return route, nil
+}
+
+// MatchRoute is the route PickRoute gives ctx, without telling the rule's webhook (Elarni): the
+// dispatcher asks it again for a connection that is already open, after a change of the rules,
+// and that is no new connection.
+func (r *Router) MatchRoute(ctx routing.Context) (routing.Route, error) {
+	route, _, err := r.matchRoute(ctx)
+	return route, err
+}
+
+// matchRoute picks the rule and the outbound of ctx; the rule is nil for a routing script's
+// decision.
+func (r *Router) matchRoute(ctx routing.Context) (routing.Route, *Rule, error) {
+	if r.script != nil {
+		route, err := r.script.pickRoute(ctx)
+		return route, nil, err
+	}
+
+	rule, ctx, err := r.pickRouteInternal(ctx)
+	if err != nil {
+		return nil, nil, err
 	}
 	tag, err := rule.GetTag()
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	if rule.Webhook != nil {
-		rule.Webhook.Fire(originalCtx, tag)
-	}
-	return &Route{Context: ctx, outboundTag: tag, ruleTag: rule.RuleTag}, nil
+	return &Route{Context: ctx, outboundTag: tag, ruleTag: rule.RuleTag, matchedProcess: rule.matchesProcess}, rule, nil
 }
 
 // AddRule implements routing.Router.
@@ -169,6 +201,10 @@ func (r *Router) ReloadRules(config *Config, shouldAppend bool) error {
 				return errors.New("balancer ", btag, " not found")
 			}
 			rr.Balancer = brule
+		}
+		// Elarni: a proxy listed with its own port as its target is not sent back to itself.
+		if r.ownProxies != nil {
+			r.ownProxies.guard(rr)
 		}
 		newRules = append(newRules, rr)
 	}
@@ -313,8 +349,35 @@ func routedByNameFirst(ips []net.IP) bool {
 	return true
 }
 
+// guardOwnProxies settles the own-proxy guard of the process rules again. The rules in use are not
+// changed: copies of them replace them.
+func (r *Router) guardOwnProxies() {
+	if r.ownProxies == nil {
+		return
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	old := *r.rules.Load()
+	if !slices.ContainsFunc(old, func(rule *Rule) bool { return rule.matchesProcess }) {
+		return
+	}
+	rules := make([]*Rule, len(old))
+	for i, rule := range old {
+		if rule.matchesProcess {
+			guarded := *rule
+			r.ownProxies.guard(&guarded)
+			rule = &guarded
+		}
+		rules[i] = rule
+	}
+	r.rules.Store(&rules)
+}
+
 // Start implements common.Runnable.
 func (r *Router) Start() error {
+	// Elarni: the core adds its outbounds after the router loaded its rules, so which targets are
+	// loopback proxies is known only now.
+	r.guardOwnProxies()
 	if r.script != nil {
 		if err := r.script.start(r); err != nil {
 			return errors.New("failed to initialize routing script").Base(err)
@@ -361,6 +424,12 @@ func (r *Route) GetOutboundTag() string {
 
 func (r *Route) GetRuleTag() string {
 	return r.ruleTag
+}
+
+// MatchedProcess reports whether the rule that took this decision has a process condition
+// (Elarni): only such a rule tells the route of one program from that of every other.
+func (r *Route) MatchedProcess() bool {
+	return r.matchedProcess
 }
 
 func init() {

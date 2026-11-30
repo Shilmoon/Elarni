@@ -12,6 +12,7 @@ import (
 	"io"
 	"math"
 	"net"
+	"net/netip"
 	"os"
 	"os/exec"
 	"os/signal"
@@ -598,7 +599,10 @@ func pinnedLinuxExecutable() (*os.File, string, error) {
 
 // linuxTunnelHost is what the supervisor does to the machine; tests replace it.
 type linuxTunnelHost struct {
-	lock    func() (*os.File, error)
+	lock func() (*os.File, error)
+	// adopt makes a dead supervisor's kill switch this supervisor's, whose sockets then pass its
+	// guard; the zero network when there is none to take over. Tests may leave it out.
+	adopt   func() linuxNetwork
 	reserve func() (linuxNetwork, error) // reaps dead supervisors' networks and records the new one
 	cleanup func(linuxNetwork) error
 	forget  func(linuxNetwork)
@@ -634,6 +638,19 @@ func linuxSupervisor(ctx context.Context, input io.Reader, output io.Writer) int
 	defer probeServer()
 	return superviseLinuxTunnels(ctx, commands, closed, send, uid, linuxTunnelHost{
 		lock: func() (*os.File, error) { return acquireLinuxVPNLock(linuxVPNLock) },
+		adopt: func() linuxNetwork {
+			// Its guard lets one mark through. A supervisor that ran a tunnel has its own.
+			if stableMark.Load() != 0 {
+				return linuxNetwork{}
+			}
+			// Recorded as this supervisor's, or reserve reaps it.
+			left, found := deadLinuxNetwork(linuxNetworkRecords)
+			if !found || left.record(linuxNetworkRecords) != nil {
+				return linuxNetwork{}
+			}
+			stableMark.Store(left.Mark)
+			return left
+		},
 		reserve: func() (linuxNetwork, error) {
 			reapLinuxNetworks(linuxNetworkRecords, linuxNetwork.cleanup)
 			network, err := reserveLinuxNetwork()
@@ -806,6 +823,13 @@ func superviseLinuxTunnels(ctx context.Context, commands <-chan linuxCommand, cl
 			if active == nil {
 				active, err = host.lock()
 			}
+			if err == nil && previous.Name == "" && host.adopt != nil &&
+				command.Request.RoutePolicy != nil && command.Request.RoutePolicy.BlockWithoutVPN {
+				// A supervisor that died (its app was killed, or quit for an update) left its
+				// kill switch. Reaped before this tunnel started, traffic left outside for as
+				// long as the start took: it is kept like one of this supervisor's own.
+				previous = host.adopt()
+			}
 			if err != nil {
 				reply.Error = err.Error()
 			} else if network, err = host.reserve(); err != nil {
@@ -975,6 +999,18 @@ func linuxWorker(ctx context.Context, input io.Reader, output io.Writer) (code i
 	case <-time.After(30 * time.Second):
 		return 1
 	}
+	// With a per-app gate the connections opened before the tunnel that the mover leaves outside it
+	// keep their network, as on Windows, and the mover resets those of the programs the tunnel
+	// takes. Where it cannot reset them, a listed app's would go on outside the tunnel, so they all go
+	// into it, as without a gate; so they do where a strict reverse-path filter would drop the kept
+	// ones' replies. This holds for the whole tunnel: a reload keeps the firewall. command.Network
+	// stays as the supervisor sent it, which a reload's network is compared with.
+	network.KeepOlder = xray.HasPerAppGate(string(config)) && !linuxStrictReversePath(os.ReadFile, linuxPhysicalName(network.Mark)) &&
+		linuxResetsConnections()
+	if network.KeepOlder {
+		// Before the firewall goes in: those it keeps from the start.
+		network.older = &linuxOlder{connections: xray.OpenedOutside(tunnelPrefixes())}
+	}
 	if err := network.install(command.Request.RoutePolicy, dns); err != nil {
 		return 1
 	}
@@ -1015,8 +1051,25 @@ func linuxWorker(ctx context.Context, input io.Reader, output io.Writer) (code i
 	if linuxWriteFrame(output, linuxReply{Ready: true}) != nil {
 		return 1
 	}
-	// A listed app's connections opened before the tunnel are not routed per app.
-	go moveOpenedConnections(nil, nil)
+	// A listed app's connections opened before the tunnel are not routed per app. With KeepOlder
+	// the ones the mover leaves outside the tunnel stay there, so, as on Windows, those of each
+	// program the tunnel takes are reset where the system now routes their destination into it, and
+	// the firewall keeps what each pass leaves outside. Without it the firewall moves every one into
+	// the tunnel, which cuts those the core could not reset.
+	routed := linuxRoutedInto(network.Name)
+	cut := routed
+	var keep func([]xnet.TCPConnection)
+	if network.KeepOlder {
+		keep = func(outside []xnet.TCPConnection) {
+			if err := network.keepOlder(outside); err != nil {
+				log.Record(&log.GeneralMessage{Severity: log.Severity_Warning,
+					Content: "The connections open before the VPN that stay outside it could not be updated: " + err.Error()})
+			}
+		}
+	} else {
+		routed = nil
+	}
+	go moveOpenedConnections(routed, cut, keep, nil)
 	ticker := time.NewTicker(time.Second)
 	defer ticker.Stop()
 	var gate metricsGate
@@ -1024,6 +1077,12 @@ func linuxWorker(ctx context.Context, input io.Reader, output io.Writer) (code i
 	// A reload keeps the route policy (sameSession), so the firewall it put back is the same.
 	firewall := firewallKeeper{check: network.firewallCheck(command.Request.RoutePolicy),
 		restore: func() error { return network.restoreFirewall(command.Request.RoutePolicy, dns) }}
+	if network.KeepOlder {
+		// A connection opened while the table was missing got no tag, and looks older than the
+		// firewall once it is back: a mover pass runs, as at the start, and hands the firewall what
+		// it leaves outside the tunnel.
+		firewall.afterRestore = func() { go moveOpenedConnections(routed, cut, keep, nil) }
+	}
 	for {
 		select {
 		case <-ctx.Done():
@@ -1049,7 +1108,7 @@ func linuxWorker(ctx context.Context, input io.Reader, output io.Writer) (code i
 			} else {
 				// As at the start, for the apps the change put into the tunnel: they have
 				// connections outside it. The other apps' are left as they are.
-				go moveOpenedConnections(nil, xray.ReplacedPerAppGate())
+				go moveOpenedConnections(routed, cut, keep, xray.ReplacedPerAppGate())
 			}
 			if linuxWriteFrame(output, reply) != nil {
 				return 1
@@ -1117,6 +1176,78 @@ func linuxPhysicalPath(mark uint32) (path [2]linuxRoute) {
 		}
 	}
 	return path
+}
+
+// linuxStrictReversePath reports whether the IPv4 reverse-path filter is strict (1) on the physical
+// interface iface: the kernel takes the higher of the values for all interfaces and for iface. A
+// kept connection's replies then fail the check, whose route points into the tunnel, and are
+// dropped: the connection hangs instead of reconnecting. A value it cannot read, or no interface,
+// counts as strict. read is os.ReadFile, which a test replaces.
+func linuxStrictReversePath(read func(string) ([]byte, error), iface string) bool {
+	// No interface name is empty, "." or "..", or holds a slash; a VLAN's holds a dot.
+	if iface == "" || iface == "." || iface == ".." || strings.Contains(iface, "/") {
+		return true
+	}
+	mode := 0
+	for _, name := range []string{"all", iface} {
+		text, err := read("/proc/sys/net/ipv4/conf/" + name + "/rp_filter")
+		if err != nil {
+			return true
+		}
+		value, err := strconv.Atoi(strings.TrimSpace(string(text)))
+		if err != nil {
+			return true
+		}
+		mode = max(mode, value)
+	}
+	return mode == 1
+}
+
+// linuxPhysicalName is the name of the interface the kernel sends marked IPv4 sockets out of, or ""
+// when it has none.
+func linuxPhysicalName(mark uint32) string {
+	index := linuxPhysicalPath(mark)[0].link
+	if index == 0 {
+		return ""
+	}
+	link, err := netlink.LinkByIndex(index)
+	if err != nil {
+		return ""
+	}
+	return link.Attrs().Name
+}
+
+// linuxResetsConnections reports whether this kernel lets the core reset another program's TCP
+// connection (SOCK_DESTROY, which needs CAP_NET_ADMIN and CONFIG_INET_DIAG_DESTROY): it resets
+// one of its own on loopback.
+func linuxResetsConnections() bool {
+	listener, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		return false
+	}
+	defer listener.Close()
+	client, err := net.DialTimeout("tcp4", listener.Addr().String(), time.Second)
+	if err != nil {
+		return false
+	}
+	defer client.Close()
+	return xnet.ResetTCPConnection(xnet.TCPConnection{Local: client.LocalAddr().(*net.TCPAddr).AddrPort(),
+		Remote: client.RemoteAddr().(*net.TCPAddr).AddrPort()}) == nil
+}
+
+// linuxRoutedInto tells whether the kernel now sends a new connection to an address into the link:
+// the route of an unmarked socket, which leaves out an excluded route and a longer physical one (a
+// local network).
+func linuxRoutedInto(name string) func(netip.Addr) bool {
+	link, err := netlink.LinkByName(name)
+	if err != nil {
+		return func(netip.Addr) bool { return false }
+	}
+	index := link.Attrs().Index
+	return func(address netip.Addr) bool {
+		routes, err := netlink.RouteGet(net.IP(address.Unmap().AsSlice()))
+		return err == nil && len(routes) > 0 && routes[0].LinkIndex == index
+	}
 }
 
 // linuxSuspended is the time this boot spent suspended: CLOCK_MONOTONIC stops then,

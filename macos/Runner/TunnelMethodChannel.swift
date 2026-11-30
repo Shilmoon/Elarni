@@ -417,8 +417,11 @@ final class TunnelMethodChannel {
               let disabled = AutomationConfiguration()
               let disabledData = try JSONEncoder().encode(disabled)
               let store = try self.subscriptionStore()
+              let perAppServerIDs = Set(self.settingsStore.current.perAppTargets.values.compactMap {
+                $0.hasPrefix("node:") ? String($0.dropFirst(5)) : nil
+              })
               do {
-                _ = try store.beginBackupRestore(payload)
+                _ = try store.beginBackupRestore(payload, perAppServerIDs: perAppServerIDs)
                 try await self.removeSavedPlan()
                 try Task.checkCancellation()
                 try store.finishBackupRestore()
@@ -504,7 +507,18 @@ final class TunnelMethodChannel {
               let store = try self.subscriptionStore()
               let previousRouting = try store.routing.checkpoint()
               let previousRevision = try store.routing.runtimeRevision(subscriptionID: store.selectedSubscriptionID())
-              let removesSelection = store.removesSelection(subscriptionID: id)
+              // A refresh that dropped the selected server can leave the tunnel running on it, its secret
+              // retired in this subscription while another subscription's server is selected. The deletion
+              // takes that secret, so it stops the tunnel too, as when the selection is in it.
+              let runningSecret = (try? await self.loadManager()).flatMap { manager -> String? in
+                guard ![.disconnected, .invalid].contains(manager.connection.status),
+                      let payload = (manager.protocolConfiguration as? NETunnelProviderProtocol)?
+                        .providerConfiguration?["planPayload"] as? Data,
+                      let plan = try? JSONSerialization.jsonObject(with: payload) as? [String: Any] else { return nil }
+                return plan["secretRef"] as? String
+              }
+              let removesSelection = store.removesSelection(subscriptionID: id) ||
+                runningSecret.map { store.holdsSecret($0, subscriptionID: id) } == true
               let previousIntent = self.commands.intent
               var synchronized = false, stopped = false
               let deleted: (snapshot: [String: Any], removedSelection: Bool)
@@ -659,6 +673,10 @@ final class TunnelMethodChannel {
           result(Self.flutterError("disconnect_timed_out"))
         } catch RunnerTunnelError.connectionIntentRequired {
           result(Self.flutterError("connection_intent_required"))
+        } catch RunnerTunnelError.busy {
+          result(Self.flutterError("busy"))
+        } catch RunnerTunnelError.settingsBusyConnecting {
+          result(Self.flutterError("settings_busy_connecting"))
         } catch RunnerTunnelError.nodeSwitchFailedRestored {
           result(Self.flutterError("node_switch_failed_restored"))
         } catch RunnerTunnelError.nodeSwitchRestoreFailed {
@@ -673,8 +691,10 @@ final class TunnelMethodChannel {
           result(FlutterError(code: "unsupported_ping_method", message: "Direct TCP is not supported by this endpoint's transport. Use Proxy testing.", details: nil))
         } catch RunnerTunnelError.listenerUnavailable(let port) {
           result(FlutterError(code: "listener_unavailable", message: "Port \(port) is occupied or unavailable. Choose another listener port.", details: port))
-        } catch RunnerTunnelError.perAppTargetMissing {
-          result(FlutterError(code: "per_app_target_missing", message: "An app in Per-app routing uses a server that no longer exists. Choose another target for it in Per-app routing.", details: nil))
+        } catch RunnerTunnelError.perAppTargetMissing(let rules) {
+          result(FlutterError(code: "per_app_target_missing", message: "An app in Per-app routing uses a server that no longer exists. Choose another target for it in Per-app routing.", details: rules))
+        } catch RunnerTunnelError.perAppTargetChained(let rules) {
+          result(FlutterError(code: "per_app_target_chained", message: "An app in Per-app routing is routed through a server that connects through another server. Such a server cannot be an app's target. Choose another server for that app in Per-app routing.", details: rules))
         } catch RunnerTunnelError.invalidRouteEnforcement {
           result(FlutterError(code: "invalid_route_enforcement", message: "Route enforcement requires specific included routes and Include all networks off. For a full tunnel, turn enforcement off and use Include all networks.", details: nil))
         } catch let failure as RunnerProbeFailure {
@@ -1263,6 +1283,8 @@ final class TunnelMethodChannel {
     var stopped = false
     var stoppedIntent = false
     var perAppTargetGone = false
+    // Why the old plan was kept: an app's server now dials through another one rather than being gone.
+    var perAppTargetChained = false
     do {
       try await store.routing.prepareAssets(subscriptionID: store.selectedSubscriptionID())
       if removed {
@@ -1297,14 +1319,25 @@ final class TunnelMethodChannel {
             let subscriptionID = try store.subscriptionID(nodeID: node)
             try await store.routing.prepareAssets(subscriptionID: subscriptionID)
             let revision = try store.routing.runtimeRevision(subscriptionID: subscriptionID)
-            if let plan = try planUnlessTargetMissing(secretRef: store.outboundRef(nodeID: node),
-                                                      routingRevision: revision, active: active) {
-              try await applyRefreshPlan(plan, previous: previousPlan, selected: active ? selected : nil, health: nil)
+            // Only a provider's update removes a server: an edit keeps every server's ID.
+            let next = try refreshPlan(node: node, store: store, routingRevision: revision, active: active,
+                                       keepsRunning: active)
+            if case .plan(let plan) = next {
+              if let plan {
+                try await applyRefreshPlan(plan, previous: previousPlan, selected: active ? selected : nil, health: nil)
+              }
+              applied = true
             }
-            applied = true
+            // An app's server is gone or chained too. As when only that server changed, the replacement is
+            // selected but nothing reaches the provider.
             try store.commitSelection(nodeID: node)
             replaced = true
-            released = true
+            if case .kept(let chained) = next {
+              perAppTargetGone = true
+              perAppTargetChained = chained
+            } else {
+              released = true
+            }
           } catch is CancellationError { throw CancellationError() }
           catch RunnerTunnelError.nodeSwitchRestoreFailed { throw RunnerTunnelError.nodeSwitchRestoreFailed }
           catch {}
@@ -1317,23 +1350,18 @@ final class TunnelMethodChannel {
         }
       } else if let node = store.selectedNodeID() {
         let revision = try store.routing.runtimeRevision(subscriptionID: store.subscriptionID(nodeID: node))
-        let plan: Data?
-        do {
-          plan = try planUnlessTargetMissing(secretRef: store.outboundRef(nodeID: node),
-                                             routingRevision: revision, active: active)
-        } catch RunnerTunnelError.perAppTargetMissing where active && !Self.publishingEdit {
-          // An app's server is gone. As on Windows, Linux and Android the update stands and the tunnel
-          // runs on: nothing reaches the provider, and that server's secret and routing files stay for
-          // it until a Stop. The next Connect names the rule.
-          plan = nil
-          perAppTargetGone = true
-        }
-        if !perAppTargetGone {
+        // An edit is no provider's update: it still has to reach the running tunnel, so it is refused.
+        switch try refreshPlan(node: node, store: store, routingRevision: revision, active: active,
+                               keepsRunning: active && !Self.publishingEdit) {
+        case .plan(let plan):
           if let plan {
             try await applyRefreshPlan(plan, previous: previousPlan, selected: active ? selected : nil, health: nil)
           }
           applied = true
           released = true
+        case .kept(let chained):
+          perAppTargetGone = true
+          perAppTargetChained = chained
         }
       }
       try Task.checkCancellation()
@@ -1356,11 +1384,16 @@ final class TunnelMethodChannel {
     // The refresh result or the scheduled refresh's reload says which server took over.
     if removed, let previousNames, let node = store.selectedNodeID(), node != previousNode,
        let next = store.names(nodeID: node) {
-      refreshNotices[candidate.subscriptionID] = active
-        ? String(localized: "\(previousNames.server) is gone from \(previousNames.subscription). Connected to \(next.server).")
-        : String(localized: "\(previousNames.server) is gone from \(previousNames.subscription). \(next.server) is selected now.")
-    }
-    if perAppTargetGone {
+      refreshNotices[candidate.subscriptionID] = perAppTargetChained
+        ? String(localized: "\(previousNames.server) is gone from \(previousNames.subscription), and a server that an app is routed through now connects through another server, so it cannot be an app's target. The connection keeps the old settings; choose another server for that app in Per-app routing. \(next.server) is selected now.")
+        : perAppTargetGone
+          ? String(localized: "\(previousNames.server) is gone from \(previousNames.subscription), and so is a server that an app is routed through. The connection keeps the old settings; choose another server for that app in Per-app routing. \(next.server) is selected now.")
+          : active
+            ? String(localized: "\(previousNames.server) is gone from \(previousNames.subscription). Connected to \(next.server).")
+            : String(localized: "\(previousNames.server) is gone from \(previousNames.subscription). \(next.server) is selected now.")
+    } else if perAppTargetChained {
+      refreshNotices[candidate.subscriptionID] = String(localized: "A server that an app is routed through now connects through another server, so it cannot be an app's target. The connection keeps the old settings; choose another server for that app in Per-app routing.")
+    } else if perAppTargetGone {
       refreshNotices[candidate.subscriptionID] = String(localized: "A server that an app is routed through is gone from its subscription. The connection keeps the old settings; choose another server for that app in Per-app routing.")
     }
     if released {
@@ -1368,6 +1401,29 @@ final class TunnelMethodChannel {
       await reclaimRoutingFiles()
     }
     invalidateAutomation(configuration: true)
+  }
+
+  /// What a published refresh gives the provider for `node`: a plan, or none while nothing runs.
+  private enum RefreshPlan {
+    case plan(Data?)
+    /// An app's server is gone, or `chained` through another server, which a target cannot be. As on Windows,
+    /// Linux and Android the update stands and the tunnel runs on: nothing reaches the provider, and the old
+    /// plan's secrets and routing files stay for it until a Stop. The next Connect names the rule.
+    case kept(chained: Bool)
+  }
+
+  /// The plan for `node` after a refresh; `keepsRunning` lets a running tunnel keep its plan where an app's
+  /// server cannot be built.
+  private func refreshPlan(node: String, store: SubscriptionStore, routingRevision: RuntimeRoutingRevision?,
+                           active: Bool, keepsRunning: Bool) throws -> RefreshPlan {
+    do {
+      return .plan(try planUnlessTargetMissing(secretRef: store.outboundRef(nodeID: node),
+                                               routingRevision: routingRevision, active: active))
+    } catch RunnerTunnelError.perAppTargetMissing where keepsRunning {
+      return .kept(chained: false)
+    } catch RunnerTunnelError.perAppTargetChained where keepsRunning {
+      return .kept(chained: true)
+    }
   }
 
   @MainActor
@@ -1587,12 +1643,21 @@ enum RunnerTunnelError: Error {
   case onDemandSuspensionFailed
   case disconnectTimedOut
   case connectionIntentRequired
+  /// The tunnel is stopping; a change of its settings waits until it settles.
+  case busy
+  /// The tunnel is starting, which may never succeed; a change of its settings waits until it connects,
+  /// or is made after a disconnect.
+  case settingsBusyConnecting
   case listenerUnavailable(Int)
   case invalidRouteEnforcement
   case evidenceFailure
   case invalidEndpoint
   case invalidSettings
-  case perAppTargetMissing
+  /// The per-app rules whose server no longer exists, in the order of the app list.
+  case perAppTargetMissing([String])
+  /// The per-app rules whose server dials through another server, which a target's lone outbound cannot,
+  /// in the order of the app list.
+  case perAppTargetChained([String])
   case invalidState
   case notPrepared
   case nodeSwitchFailedRestored

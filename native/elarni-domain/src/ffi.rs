@@ -5,7 +5,9 @@ use std::slice;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use crate::compiler::{compile_xray_config, compile_xray_outbound_config_with_options};
+use crate::compiler::{
+    CompileError, compile_xray_config, compile_xray_outbound_config_with_options,
+};
 use crate::model::{
     CompileRequest, PacketBackend, RouteModel, RuntimeOptions, SecretMaterial, SecretRef,
 };
@@ -28,7 +30,18 @@ pub const ELARNI_STATUS_REQUEST_TOO_LARGE: ElarniStatus = 3;
 pub const ELARNI_STATUS_RESPONSE_TOO_LARGE: ElarniStatus = 4;
 pub const ELARNI_STATUS_PARSE_ERROR: ElarniStatus = 6;
 pub const ELARNI_STATUS_COMPILE_ERROR: ElarniStatus = 7;
+// A per-app target server dials through another server, which its lone outbound cannot.
+pub const ELARNI_STATUS_PER_APP_TARGET_CHAINED: ElarniStatus = 8;
 pub const ELARNI_STATUS_PANIC: ElarniStatus = 255;
+
+/// A compile failure's status: a chained per-app target has its own, so the apps can say what to change.
+fn compile_error_status(error: &CompileError) -> ElarniStatus {
+    if *error == CompileError::PerAppTargetChained {
+        ELARNI_STATUS_PER_APP_TARGET_CHAINED
+    } else {
+        ELARNI_STATUS_COMPILE_ERROR
+    }
+}
 
 #[repr(C)]
 pub struct ElarniBuffer {
@@ -279,7 +292,7 @@ fn execute(request: &[u8]) -> (ElarniStatus, Value) {
                         json!({"schemaVersion": 1, "endpoints": endpoints}),
                     ),
                     Err(error) => (
-                        ELARNI_STATUS_COMPILE_ERROR,
+                        compile_error_status(&error),
                         json!({"error": error.to_string()}),
                     ),
                 }
@@ -296,7 +309,7 @@ fn execute(request: &[u8]) -> (ElarniStatus, Value) {
                         json!({"schemaVersion": 1, "config": config}),
                     ),
                     Err(error) => (
-                        ELARNI_STATUS_COMPILE_ERROR,
+                        compile_error_status(&error),
                         json!({"error": error.to_string()}),
                     ),
                 }
@@ -446,7 +459,7 @@ fn execute(request: &[u8]) -> (ElarniStatus, Value) {
                     }),
                 ),
                 Err(error) => (
-                    ELARNI_STATUS_COMPILE_ERROR,
+                    compile_error_status(&error),
                     json!({"error": error.to_string()}),
                 ),
             }
@@ -476,7 +489,7 @@ fn execute(request: &[u8]) -> (ElarniStatus, Value) {
                     }),
                 ),
                 Err(error) => (
-                    ELARNI_STATUS_COMPILE_ERROR,
+                    compile_error_status(&error),
                     json!({"error": error.to_string()}),
                 ),
             }
@@ -508,7 +521,7 @@ fn execute(request: &[u8]) -> (ElarniStatus, Value) {
                     }),
                 ),
                 Err(error) => (
-                    ELARNI_STATUS_COMPILE_ERROR,
+                    compile_error_status(&error),
                     json!({"error": error.to_string()}),
                 ),
             }

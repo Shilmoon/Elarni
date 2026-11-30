@@ -234,6 +234,80 @@ void main() {
     }
   });
 
+  // The editor words the cause; the backend only asks whether the list is
+  // valid, so validPerApp answers as it did for every input.
+  test('a per-app list says why it is invalid, by its own ports', () {
+    const listed = TunnelSettings(
+      xrayTunEnabled: true,
+      perAppMode: 'bypass',
+      perAppProcesses: ['game.exe', 'browser.exe'],
+    );
+    final many = [for (var i = 0; i < 257; i++) 'app$i.exe'];
+    const own = 'proxy:socks5://127.0.0.1:10890';
+    for (final (settings, cause) in [
+      (listed, null),
+      (const TunnelSettings(), null),
+      (const TunnelSettings(perAppProcesses: ['curl']), null),
+      (listed.copyWith(perAppMode: 'all'), 'mode'),
+      (listed.copyWith(xrayTunEnabled: false), 'mode'),
+      (listed.copyWith(xrayTunEnabled: false, perAppProcesses: []), 'mode'),
+      (listed.copyWith(perAppProcesses: []), 'empty'),
+      (listed.copyWith(perAppProcesses: many.sublist(0, 256)), null),
+      (listed.copyWith(perAppProcesses: many), 'count'),
+      (listed.copyWith(perAppProcesses: ['game.exe', ' curl']), 'rule'),
+      (listed.copyWith(perAppProcesses: ['children:']), 'rule'),
+      (listed.copyWith(perAppMode: 'off', perAppProcesses: ['']), 'rule'),
+      (listed.copyWith(perAppTargets: {'unlisted.exe': 'block'}), 'target'),
+      (listed.copyWith(perAppTargets: {'game.exe': 'tor'}), 'target'),
+      (listed.copyWith(perAppTargets: {'game.exe': 'node:'}), 'target'),
+      (
+        listed.copyWith(
+          perAppTargets: {'game.exe': 'proxy:socks5://192.0.2.1:1080'},
+        ),
+        'target',
+      ),
+      (listed.copyWith(perAppTargets: {'game.exe': own}), 'ownPort'),
+      // Its own port is said only when nothing else is wrong.
+      (
+        listed.copyWith(perAppTargets: {'game.exe': own, 'browser.exe': 'tor'}),
+        'target',
+      ),
+      (
+        listed.copyWith(perAppProcesses: many, perAppTargets: {many[0]: own}),
+        'count',
+      ),
+    ]) {
+      final reason =
+          '${settings.perAppMode} ${settings.perAppProcesses.take(2)} '
+          '${settings.perAppProcesses.length} ${settings.perAppTargets}';
+      expect(settings.perAppError?.cause, cause, reason: reason);
+      expect(settings.validPerApp, cause == null, reason: reason);
+    }
+    // The ports are the settings' own, not the default ones.
+    final moved = listed.copyWith(
+      socksPort: 2080,
+      perAppTargets: {'game.exe': 'proxy:socks5://127.0.0.1:2080'},
+    );
+    expect(moved.perAppError, (cause: 'ownPort', rule: 'game.exe'));
+    expect(moved.validPerApp, isFalse);
+    final elsewhere = listed.copyWith(
+      socksPort: 1080,
+      perAppTargets: {'game.exe': own},
+    );
+    expect(elsewhere.perAppError, isNull);
+    expect(elsewhere.validPerApp, isTrue);
+    // The HTTP port is Elarni's own only while its HTTP listener is on.
+    final http = listed.copyWith(
+      httpPort: 3128,
+      perAppTargets: {'browser.exe': 'proxy:http://127.0.0.1:3128'},
+    );
+    expect(http.perAppError, isNull);
+    expect(http.validPerApp, isTrue);
+    final listening = http.copyWith(httpInboundEnabled: true);
+    expect(listening.perAppError, (cause: 'ownPort', rule: 'browser.exe'));
+    expect(listening.validPerApp, isFalse);
+  });
+
   test(
     'provider IP settings inherit by default and can return to inheritance',
     () {

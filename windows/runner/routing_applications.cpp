@@ -265,7 +265,8 @@ flutter::EncodableList RunningApplications() {
   PROCESSENTRY32W entry{};
   entry.dwSize = sizeof(entry);
   if (Process32FirstW(snapshot, &entry)) do {
-    // A service host is listed by the services it runs, also when it cannot be opened.
+    // A service host is listed by the services it runs, also when it cannot be opened, and only by
+    // them: a rule for its program would take every service that any svchost process runs.
     const auto hosted = _wcsicmp(entry.szExeFile, L"svchost.exe") == 0 ? services.find(entry.th32ProcessID) : services.end();
     if (hosted != services.end()) {
       for (const auto& service : hosted->second) {
@@ -273,6 +274,7 @@ flutter::EncodableList RunningApplications() {
         CharLowerBuffW(key.data(), static_cast<DWORD>(key.size()));
         if (service.name.size() <= 256 && seen.insert(key).second) apps.emplace_back(ServiceApplication(service));
       }
+      continue;
     }
     const HANDLE process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, entry.th32ProcessID);
     if (!process) continue;
@@ -445,21 +447,25 @@ winrt::fire_and_forget RoutingApplicationLookup::Load(flutter::EncodableList sel
   bool failed = false;
   try {
     co_await winrt::resume_background();
-    apps = RunningApplications();
     using flutter::EncodableValue;
     std::set<std::wstring> seen;
-    for (const auto& app : apps) {
-      const auto& map = std::get<flutter::EncodableMap>(app);
-      auto key = std::wstring(winrt::to_hstring(std::get<std::string>(map.at(EncodableValue("process")))));
-      CharLowerBuffW(key.data(), static_cast<DWORD>(key.size()));
-      seen.insert(key);
-    }
-    // Apps that are not running: the Start menu's, and Microsoft Store apps, which it lists
-    // without a shortcut file.
+    // Installed apps first: the Start menu's, and Microsoft Store apps, which it lists without a
+    // shortcut file. An installed app that runs keeps its Start menu name and has no "running" mark.
     auto shortcuts = StartMenuApplications(seen);
     auto packaged = PackagedApplications(seen);
     for (auto* installed : {&shortcuts, &packaged}) {
       for (auto& app : *installed) apps.emplace_back(std::move(app));
+    }
+    // Then the programs found only among the running ones, marked so the app list shows them
+    // apart; services have their own group there.
+    for (auto& app : RunningApplications()) {
+      auto& map = std::get<flutter::EncodableMap>(app);
+      const auto& process = std::get<std::string>(map.at(EncodableValue("process")));
+      auto key = std::wstring(winrt::to_hstring(process));
+      CharLowerBuffW(key.data(), static_cast<DWORD>(key.size()));
+      if (!seen.insert(key).second) continue;
+      if (process.rfind("service:", 0) != 0) map[EncodableValue("running")] = EncodableValue(true);
+      apps.emplace_back(std::move(app));
     }
     for (const auto& value : selected) {
       const auto* path = std::get_if<std::string>(&value);

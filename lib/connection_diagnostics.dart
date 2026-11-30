@@ -35,10 +35,15 @@ const supportIssueCodes = {
   'operation_failed',
   'export_failed',
   'busy',
+  'settings_busy_connecting',
   'storage_unavailable',
   'vpn_firewall_unavailable',
   'vpn_guard_busy',
   'vpn_guard_stale',
+  'per_app_target_missing',
+  'assets_missing',
+  'missing_geodata',
+  'per_app_target_chained',
 };
 
 final _wintunFailure = RegExp(r'^vpn_wintun_failed(_\d{1,10})?$');
@@ -170,11 +175,13 @@ String supportIssueCode(String code) => switch (code.replaceFirst(
   'vpn_guard_busy' => 'vpn_guard_busy',
   'vpn_guard_stale' => 'vpn_guard_stale',
   'busy' => 'busy',
+  'settings_busy_connecting' => 'settings_busy_connecting',
   'storage_busy' ||
   'storage_corrupt' ||
   'storage_conflict' ||
   'storage_unavailable' => 'storage_unavailable',
   'per_app_target_missing' => 'per_app_target_missing',
+  'per_app_target_chained' => 'per_app_target_chained',
   'assets_missing' => 'assets_missing',
   'missing_geodata' => 'missing_geodata',
   'invalid_route_enforcement' => 'invalid_route_enforcement',

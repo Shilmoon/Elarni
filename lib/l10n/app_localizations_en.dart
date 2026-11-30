@@ -84,6 +84,24 @@ class AppLocalizationsEn extends AppLocalizations {
       'An app in Per-app routing uses a server that no longer exists.';
 
   @override
+  String issuePerAppTargetMissingNamed(String apps) {
+    return '$apps in Per-app routing: the server no longer exists.';
+  }
+
+  @override
+  String get issuePerAppTargetChainedRemedy =>
+      'Choose another server for that app in Per-app routing.';
+
+  @override
+  String get issuePerAppTargetChained =>
+      'An app in Per-app routing is routed through a server that connects through another server. Such a server cannot be an app\'s target.';
+
+  @override
+  String issuePerAppTargetChainedNamed(String apps) {
+    return '$apps in Per-app routing: the server connects through another server, so it cannot be an app\'s target.';
+  }
+
+  @override
   String get issueAssetsMissingRemedy =>
       'Open Routing and use Refresh routing data, then connect again.';
 
@@ -148,6 +166,14 @@ class AppLocalizationsEn extends AppLocalizations {
 
   @override
   String get issueBusy => 'Another operation is in progress.';
+
+  @override
+  String get issueSettingsBusyConnectingRemedy =>
+      'Wait until it connects, or disconnect first, then change the setting.';
+
+  @override
+  String get issueSettingsBusyConnecting =>
+      'The connection is still starting, so its settings cannot change now.';
 
   @override
   String get issueVpnGuardStaleRemedy =>
@@ -286,7 +312,12 @@ class AppLocalizationsEn extends AppLocalizations {
 
   @override
   String issueListenerPortUnavailable(int port) {
-    return 'Port $port is occupied or unavailable. Choose another listener port.';
+    return 'Port $port is occupied or unavailable. Close the program that uses it, or choose another port in Settings › Connection, under Local proxy.';
+  }
+
+  @override
+  String issueListenerPortReserved(int port) {
+    return 'Windows refused local port $port: it is in a reserved port range (Hyper-V, WSL and Docker reserve them) or another program holds it for itself. Choose another port in Settings › Connection, under Local proxy.';
   }
 
   @override
@@ -405,6 +436,10 @@ class AppLocalizationsEn extends AppLocalizations {
   @override
   String get proxyIsOwnPort =>
       'That is Elarni\'s own proxy port. Use the other app\'s port.';
+
+  @override
+  String get proxyHttpNoUdp =>
+      'An HTTP proxy carries no UDP: this app\'s UDP traffic (calls, QUIC) is dropped.';
 
   @override
   String get routeEnforcementWithIncludeAll =>
@@ -749,6 +784,15 @@ class AppLocalizationsEn extends AppLocalizations {
   String get installedAndRunningApps => 'Installed and running apps';
 
   @override
+  String get perAppGroupApps => 'Apps';
+
+  @override
+  String get perAppGroupRunning => 'Running';
+
+  @override
+  String get perAppGroupServices => 'Services';
+
+  @override
   String get refreshAppList => 'Refresh app list';
 
   @override
@@ -763,6 +807,10 @@ class AppLocalizationsEn extends AppLocalizations {
   @override
   String get perAppTargetsHelp =>
       'Each app can connect directly, follow your routing rules, be blocked, use a server from any subscription, or use a local SOCKS5 or HTTP proxy such as ByeByeDPI. VPN traffic only; DNS and local proxy rules are unchanged.';
+
+  @override
+  String get perAppRoutesNarrowed =>
+      'Your included or excluded routes keep some addresses outside the VPN. Block, server and local proxy targets act only on traffic that goes through the VPN. When the routing profile uses Fake DNS, connections by name go through it too.';
 
   @override
   String get targetDirect => 'Direct';
@@ -812,6 +860,15 @@ class AppLocalizationsEn extends AppLocalizations {
       'All apps follow your routing rules. Your app selections are kept.';
 
   @override
+  String perAppNeedsVpnMode(String mode) {
+    return 'Per-app routing works only in the $mode connection mode. What you set here is saved and starts to apply when you switch to it.';
+  }
+
+  @override
+  String get perAppNeedsXrayTun =>
+      'Per-app routing works only with Xray TUN on. What you set here is saved and starts to apply when you turn it on.';
+
+  @override
   String get perAppOnlyHelp =>
       'Selected apps follow your routing rules unless you choose another target for them. All other apps connect directly.';
 
@@ -854,6 +911,16 @@ class AppLocalizationsEn extends AppLocalizations {
   }
 
   @override
+  String serverInSubscription(String name, String subscription) {
+    return '$name ($subscription)';
+  }
+
+  @override
+  String serverPlace(int place) {
+    return '#$place';
+  }
+
+  @override
   String targetLocalProxy(Object address) {
     return 'Local proxy · $address';
   }
@@ -888,7 +955,7 @@ class AppLocalizationsEn extends AppLocalizations {
   String get perAppUnsupportedProfile => 'Unsupported per-app routing profile.';
 
   @override
-  String get perAppProfileTooLarge => 'The profile exceeds 512 KB.';
+  String get perAppProfileTooLarge => 'The profile exceeds 2 MB.';
 
   @override
   String get perAppUnixPathsOnWindows =>
@@ -982,6 +1049,37 @@ class AppLocalizationsEn extends AppLocalizations {
   @override
   String get perAppInvalidProfile =>
       'Use a supported mode and up to 256 names or paths, each at most 1024 bytes without control characters, with targets only for listed apps. An active mode needs at least one app.';
+
+  @override
+  String get perAppNeedsOneApp =>
+      'Add at least one app, or set the mode to Off.';
+
+  @override
+  String perAppTooManyRules(int count) {
+    String _temp0 = intl.Intl.pluralLogic(
+      count,
+      locale: localeName,
+      other:
+          'This list has $count names or paths; the limit is 256. Remove some to save.',
+      one:
+          'This list has $count name or path; the limit is 256. Remove some to save.',
+    );
+    return '$_temp0';
+  }
+
+  @override
+  String perAppTargetOwnPort(String app) {
+    return '$app: the proxy address is Elarni\'s own proxy port. Use the other app\'s port.';
+  }
+
+  @override
+  String get perAppPickerRefused =>
+      'Those files could not be added. Choose up to 256 program files at a time, each with a path of at most 1024 bytes.';
+
+  @override
+  String perAppNotSaved(String reason) {
+    return 'Not saved. $reason Your draft is kept.';
+  }
 
   @override
   String get perAppUnsupportedPlatform => 'Unsupported profile platform.';
@@ -1199,6 +1297,14 @@ class AppLocalizationsEn extends AppLocalizations {
       'A server that an app is routed through is gone from its subscription. The connection keeps the old settings; choose another server for that app in Per-app routing.';
 
   @override
+  String get perAppTargetGone =>
+      'A server that an app is routed through is gone from its subscription. Choose another server for that app in Per-app routing.';
+
+  @override
+  String get perAppTargetUnresolved =>
+      'A server that an app is routed through could not be found by its address. That app has no network until you reconnect or choose another server for it in Per-app routing.';
+
+  @override
   String get selectedServerReplaced =>
       'The server you had selected is gone from its subscription. Elarni selected another server.';
 
@@ -1323,6 +1429,9 @@ class AppLocalizationsEn extends AppLocalizations {
   @override
   String get settingsReloaded =>
       'Settings were reloaded. Make the change again.';
+
+  @override
+  String get settingsReloadedSaveAgain => 'Settings were reloaded. Save again.';
 
   @override
   String get pingFailedForNode => 'Ping failed for this node.';
@@ -2874,6 +2983,48 @@ class AppLocalizationsEn extends AppLocalizations {
   String get deleteServerQuestion => 'Delete server?';
 
   @override
+  String perAppTargetsFollowRouting(String apps) {
+    return 'Per-app routing sends these apps through it: $apps. They will follow the routing rules instead.';
+  }
+
+  @override
+  String perAppTargetsNotRestored(String apps) {
+    return 'Per-app routing was not restored: $apps still follow the routing rules. Choose their server again in Per-app routing.';
+  }
+
+  @override
+  String get deleteSelectedRefused =>
+      'Delete failed. The selected server cannot be deleted: select another server first.';
+
+  @override
+  String get hideSelectedRefused =>
+      'Hide failed. The selected server cannot be hidden: select another server first.';
+
+  @override
+  String get deleteServersChanged =>
+      'Delete failed: the server list changed meanwhile. Check it, then delete again.';
+
+  @override
+  String get hideServersChanged =>
+      'Hide failed: the server list changed meanwhile. Check it, then hide again.';
+
+  @override
+  String get deleteBusy =>
+      'Delete failed. Another operation is in progress. Wait for it to finish, then delete again.';
+
+  @override
+  String get hideBusy =>
+      'Hide failed. Another operation is in progress. Wait for it to finish, then hide again.';
+
+  @override
+  String get deleteCancelled =>
+      'Delete was stopped by another action, and nothing was deleted. Delete again.';
+
+  @override
+  String get hideCancelled =>
+      'Hide was stopped by another action, and nothing was hidden. Hide again.';
+
+  @override
   String get hideServerQuestion => 'Hide server?';
 
   @override
@@ -3078,6 +3229,11 @@ class AppLocalizationsEn extends AppLocalizations {
   @override
   String get backupRestored =>
       'Backup restored. Refresh subscription and routing data before connecting.';
+
+  @override
+  String backupRestoredPerAppTargets(String apps) {
+    return 'These apps were routed through servers the backup does not have: $apps. They follow the routing rules now.';
+  }
 
   @override
   String get resetElarni => 'Reset Elarni';
@@ -3376,6 +3532,10 @@ class AppLocalizationsEn extends AppLocalizations {
       'A launcher: it starts another program, which this rule does not match.';
 
   @override
+  String get perAppWarningWsl =>
+      'Linux programs in WSL do not send their traffic as this program, so this rule does not catch them. The Unidentified traffic row does.';
+
+  @override
   String get perAppWarningBundleName =>
       'A bare name matches a program file, not an app bundle. Pick the app from the list.';
 
@@ -3435,6 +3595,10 @@ class AppLocalizationsEn extends AppLocalizations {
       'Per-app routing is off, so apps are not named. Turn it on and save to see them.';
 
   @override
+  String get perAppConnectionsNotApplied =>
+      'Per-app routing does not apply now, so apps are not named.';
+
+  @override
   String get perAppConnectionsEmpty => 'No connections yet.';
 
   @override
@@ -3448,6 +3612,16 @@ class AppLocalizationsEn extends AppLocalizations {
 
   @override
   String get perAppConnectionProxy => 'Through a server';
+
+  @override
+  String perAppConnectionServer(String name) {
+    return 'Through $name';
+  }
+
+  @override
+  String perAppConnectionLocalProxy(String address) {
+    return 'Through the proxy $address';
+  }
 
   @override
   String get perAppConnectionBlocked => 'Blocked';
@@ -3466,6 +3640,10 @@ class AppLocalizationsEn extends AppLocalizations {
 
   @override
   String get perAppConnectionAdd => 'Add to list';
+
+  @override
+  String get perAppConnectionServiceHost =>
+      'A shared Windows service host. Add the service itself from Add apps.';
 
   @override
   String perAppConnectionAdded(String name) {
