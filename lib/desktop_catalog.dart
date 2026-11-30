@@ -31,7 +31,10 @@ PlatformException desktopError(
   ({int port, String reason})? listener,
 }) => PlatformException(
   code: code,
-  details: listener?.port,
+  // The port a listener failure names, or the per-app rules whose server is
+  // gone, which the window names.
+  details:
+      listener?.port ?? (code == 'per_app_target_missing' ? missing : null),
   message: switch (code) {
     _ when listener != null => listener.reason,
     'missing_geodata' =>
@@ -103,8 +106,6 @@ PlatformException desktopError(
       'Select a server first. This routing link turns its profile on for the selected server’s subscription.',
     _ => 'The operation failed. Endpoint details were redacted.',
   },
-  // The per-app rules whose server is gone, which the window names.
-  details: code == 'per_app_target_missing' ? missing : null,
 );
 
 /// Whether one of the endpoints at [paths] ("/outbounds/<index>/...", as
@@ -224,7 +225,9 @@ final class DesktopCatalog {
       final metadata = catalogMap(source['metadata'] ?? {});
       final reason =
           metadata['hideURL'] == true ||
-              catalogList(source['nodes']).any((node) => node['hideURL'] == true)
+              catalogList(
+                source['nodes'],
+              ).any((node) => node['hideURL'] == true)
           ? 'sharing_disabled'
           : source['url'] != null && metadata['hideURL'] == null
           ? 'sharing_refresh_required'
@@ -246,9 +249,8 @@ final class DesktopCatalog {
     final document = {
       'version': 1,
       if (included.any(
-        (source) => catalogList(
-          source['nodes'],
-        ).any((node) => node['id'] == selected),
+        (source) =>
+            catalogList(source['nodes']).any((node) => node['id'] == selected),
       ))
         'selectedNodeId': selected,
       'subscriptions': [
