@@ -165,6 +165,10 @@ leaves without any rule: it is closed, and with it the connections that shared o
 it (WireGuard, TUIC, ShadowQUIC, XHTTP or a multiplexed transport). A change of anything
 else (the server, the routing profile, routes, DNS, listeners) restarts the tunnel.
 
+On macOS a change restarts the tunnel. While an app's server no longer exists, a change that
+keeps that server is refused and the connection is left as it is; a change made while the
+tunnel is reconnecting is applied by restarting it.
+
 ## A server that leaves its subscription
 
 On Windows, Linux and Android, when a subscription refresh removes the server an app is

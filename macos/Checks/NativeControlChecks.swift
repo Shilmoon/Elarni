@@ -209,6 +209,11 @@ struct NativeControlChecks {
     await record { try await crossSubscriptionRecoveryCheck(defaults: defaults) }
     await record { try await perAppTargetCheck(defaults: defaults) }
     await record { try await perAppTargetRefreshCheck(defaults: defaults) }
+    await record { try await missingTargetSettingsCheck(defaults: defaults) }
+    await record { try await replacedTargetSettingsCheck(defaults: defaults) }
+    await record { try await reassertingSettingsCheck(defaults: defaults) }
+    await record { try await settlingSettingsCheck(defaults: defaults) }
+    await record { try await settlingOnDemandCheck(defaults: defaults) }
     await record { try await failedDeletionCheck(defaults: defaults) }
     await record { try await coreLogCheck(defaults: defaults) }
     await record { try await nodeConfigCheck(defaults: defaults) }
@@ -232,7 +237,7 @@ struct NativeControlChecks {
     print("PASS production ICMP probe supports Automatic IPv4/IPv6, address fallback and explicit family")
     guard keychainCalls == 0 else { throw Failure(message: "fixture unexpectedly needed credentials") }
     guard selectionFailures.isEmpty else { throw Failure(message: selectionFailures.joined(separator: "; ")) }
-    print("25 native control checks passed; no VPN preferences or credentials used; ICMP uses loopback only")
+    print("30 native control checks passed; no VPN preferences or credentials used; ICMP uses loopback only")
   }
 
   // Claude Code as the Claude app installs it, claude-code/<version>/<build>/claude.app, gets a new
@@ -1082,6 +1087,202 @@ struct NativeControlChecks {
     print("PASS a refresh that drops a per-app target's server publishes while connected, keeps the tunnel and says why")
   }
 
+  // The provider's saved plan settings.
+  static func planSettings(_ manager: SwitchManager) -> [String: Any]? {
+    guard let payload = (manager.protocolConfiguration as? NETunnelProviderProtocol)?.providerConfiguration?["planPayload"] as? Data,
+          let plan = try? JSONSerialization.jsonObject(with: payload) as? [String: Any] else { return nil }
+    return plan["settings"] as? [String: Any]
+  }
+
+  // The settings saved in [defaults], as the next launch reads them.
+  static func storedSettings(_ defaults: UserDefaults) -> AppTunnelSettings {
+    TunnelSettingsStore(defaults: defaults).current
+  }
+
+  // Connected, while the server an app is routed through was deleted: the running plan still names it.
+  static func missingTargetFixture(defaults: UserDefaults, directory: URL) async throws
+    -> (store: SubscriptionStore, manager: SwitchManager, messenger: ControlMessenger, controller: TunnelMethodChannel,
+        app: String, selected: String) {
+    let (store, selected, other) = try await twoSubscriptions(directory)
+    try TunnelCommandCoordinator(defaults: defaults).persist(.connected)
+    let manager = SwitchManager(plan: Data("{}".utf8))
+    manager.fixtureSession.fixtureStatus = .disconnected
+    manager.fixtureSession.startable = true
+    let messenger = ControlMessenger()
+    let controller = TunnelMethodChannel(messenger: messenger, defaults: defaults, observesSystem: false,
+      makeSubscriptions: { store }, loadPreferences: { [manager] })
+    let app = "/Applications/A.app/"
+    _ = try await messenger.call("updateTunnelSettings", arguments: ["xrayTunEnabled": true, "includeAllNetworks": false,
+      "perAppMode": "bypass", "perAppProcesses": [app], "perAppTargets": [app: "node:\(other.node)"]])
+    let otherRef = try store.outboundRef(nodeID: other.node)
+    _ = try await messenger.call("deleteSubscription", arguments: ["id": other.subscription])
+    guard (planSettings(manager)?["perAppTargets"] as? [String: String]) == [app: "server:\(otherRef)"],
+          (try? store.outboundRef(nodeID: other.node)) == nil else {
+      throw Failure(message: "the missing per-app target fixture does not run a plan with the deleted server")
+    }
+    // The tunnel runs the plan saved before the deletion.
+    manager.fixtureSession.fixtureStatus = .connected
+    return (store, manager, messenger, controller, app, selected.node)
+  }
+
+  // A settings change restarts the tunnel on macOS. While an app's server is gone the new plan cannot be
+  // built, so the change is refused before the tunnel stops: the connection runs on with its old settings.
+  static func missingTargetSettingsCheck(defaults: UserDefaults) async throws {
+    let directory = FileManager.default.temporaryDirectory.appendingPathComponent("elarni-missing-target-settings-\(UUID())")
+    defer { try? FileManager.default.removeItem(at: directory) }
+    let kept = ["ElarniTunnelSettingsV1", "ElarniConnectionIntentV1"].map { ($0, defaults.object(forKey: $0)) }
+    defer { for (key, value) in kept { defaults.set(value, forKey: key) } }
+    let fixture = try await missingTargetFixture(defaults: defaults, directory: directory)
+    defer { withExtendedLifetime(fixture.controller) {} }
+    let session = fixture.manager.fixtureSession
+    let current = fixture.controller.settingsStore.current
+    let plan = (fixture.manager.protocolConfiguration as! NETunnelProviderProtocol).providerConfiguration!["planPayload"] as? Data
+    do {
+      _ = try await fixture.messenger.call("updateTunnelSettings", arguments: ["muxEnabled": !current.muxEnabled])
+      throw Failure(message: "a settings change was accepted while an app's server is gone")
+    } catch let failure as Failure where failure.message == "updateTunnelSettings: per_app_target_missing" {}
+    let after = (fixture.manager.protocolConfiguration as! NETunnelProviderProtocol).providerConfiguration!["planPayload"] as? Data
+    guard session.stops == 0, session.starts == 0, session.fixtureStatus == .connected,
+          fixture.controller.settingsStore.current == current, storedSettings(defaults) == current, after == plan else {
+      throw Failure(message: "a settings change refused for an app's deleted server cut the connection or changed its settings: " +
+        "\(session.stops) stops, \(session.starts) starts, status \(session.fixtureStatus.rawValue)")
+    }
+    print("PASS a settings change refused for an app's deleted server leaves the connection and its settings as they were")
+  }
+
+  // The way out of a missing per-app server: a change that gives the app another one restarts the tunnel once.
+  static func replacedTargetSettingsCheck(defaults: UserDefaults) async throws {
+    let directory = FileManager.default.temporaryDirectory.appendingPathComponent("elarni-replaced-target-settings-\(UUID())")
+    defer { try? FileManager.default.removeItem(at: directory) }
+    let kept = ["ElarniTunnelSettingsV1", "ElarniConnectionIntentV1"].map { ($0, defaults.object(forKey: $0)) }
+    defer { for (key, value) in kept { defaults.set(value, forKey: key) } }
+    let fixture = try await missingTargetFixture(defaults: defaults, directory: directory)
+    defer { withExtendedLifetime(fixture.controller) {} }
+    let session = fixture.manager.fixtureSession
+    let targets = [fixture.app: "node:\(fixture.selected)"]
+    let reply: [String: Any]
+    do { reply = try await fixture.messenger.call("updateTunnelSettings", arguments: ["perAppTargets": targets]) }
+    catch let failure as Failure { throw Failure(message: "a change that replaces an app's deleted server: \(failure.message)") }
+    let selectedRef = try fixture.store.outboundRef(nodeID: fixture.selected)
+    guard reply["perAppTargets"] as? [String: String] == targets, storedSettings(defaults).perAppTargets == targets,
+          (planSettings(fixture.manager)?["perAppTargets"] as? [String: String]) == [fixture.app: "server:\(selectedRef)"],
+          session.stops == 1, session.starts == 1, session.fixtureStatus == .connected else {
+      throw Failure(message: "a change that replaces an app's deleted server did not restart the tunnel once on it: " +
+        "\(session.stops) stops, \(session.starts) starts, status \(session.fixtureStatus.rawValue)")
+    }
+    print("PASS a change that replaces an app's deleted server restarts the tunnel once on the new plan")
+  }
+
+  // A tunnel that is reconnecting after a network change reads its plan only when it starts, so a settings
+  // change restarts it on the new plan, and the change does not wait for it to finish reconnecting.
+  static func reassertingSettingsCheck(defaults: UserDefaults) async throws {
+    let directory = FileManager.default.temporaryDirectory.appendingPathComponent("elarni-reasserting-settings-\(UUID())")
+    defer { try? FileManager.default.removeItem(at: directory) }
+    let kept = ["ElarniTunnelSettingsV1", "ElarniConnectionIntentV1"].map { ($0, defaults.object(forKey: $0)) }
+    defer { for (key, value) in kept { defaults.set(value, forKey: key) } }
+    let (store, _, _) = try await twoSubscriptions(directory)
+    try TunnelCommandCoordinator(defaults: defaults).persist(.connected)
+    let manager = SwitchManager(plan: Data("{}".utf8))
+    let session = manager.fixtureSession
+    session.fixtureStatus = .reasserting
+    session.startable = true
+    // The restarted tunnel is still connecting when the change returns.
+    session.startedStatus = .connecting
+    let messenger = ControlMessenger()
+    let controller = TunnelMethodChannel(messenger: messenger, defaults: defaults, observesSystem: false,
+      makeSubscriptions: { store }, loadPreferences: { [manager] })
+    defer { withExtendedLifetime(controller) {} }
+    var waits = 0
+    controller.automationSleep = { _ in waits += 1 }
+    let muxEnabled = !controller.settingsStore.current.muxEnabled
+    let reply: [String: Any]
+    do { reply = try await messenger.call("updateTunnelSettings", arguments: ["muxEnabled": muxEnabled]) }
+    catch let failure as Failure {
+      throw Failure(message: "a settings change while reconnecting: \(failure.message) after \(waits) waits")
+    }
+    guard reply["muxEnabled"] as? Bool == muxEnabled, storedSettings(defaults).muxEnabled == muxEnabled,
+          planSettings(manager)?["muxEnabled"] as? Bool == muxEnabled,
+          session.stops == 1, session.starts == 1, session.fixtureStatus == .connecting, waits == 0 else {
+      throw Failure(message: "a settings change while reconnecting did not restart the tunnel on it, or waited for it: " +
+        "\(session.stops) stops, \(session.starts) starts, \(waits) waits, status \(session.fixtureStatus.rawValue)")
+    }
+    print("PASS a settings change while reconnecting restarts the tunnel on the new plan without waiting for it")
+  }
+
+  // While the tunnel starts or stops, whether it reads a new plan depends on timing, so a change of its settings
+  // is refused as busy before anything is saved; the tunnel is left alone. The app wants to be connected: under
+  // a Stop, the app finishes stopping before it takes any change.
+  static func settlingSettingsCheck(defaults: UserDefaults) async throws {
+    let directory = FileManager.default.temporaryDirectory.appendingPathComponent("elarni-settling-settings-\(UUID())")
+    defer { try? FileManager.default.removeItem(at: directory) }
+    let kept = ["ElarniTunnelSettingsV1", "ElarniConnectionIntentV1"].map { ($0, defaults.object(forKey: $0)) }
+    defer { for (key, value) in kept { defaults.set(value, forKey: key) } }
+    let (store, _, _) = try await twoSubscriptions(directory)
+    try TunnelCommandCoordinator(defaults: defaults).persist(.connected)
+    // Each state reports on its own.
+    var failures: [String] = []
+    for status in [NEVPNStatus.connecting, .disconnecting] {
+      let name = status == .connecting ? "connecting" : "disconnecting"
+      let plan = Data("{}".utf8)
+      let manager = SwitchManager(plan: plan)
+      let session = manager.fixtureSession
+      session.fixtureStatus = status
+      session.startable = true
+      let messenger = ControlMessenger()
+      let controller = TunnelMethodChannel(messenger: messenger, defaults: defaults, observesSystem: false,
+        makeSubscriptions: { store }, loadPreferences: { [manager] })
+      defer { withExtendedLifetime(controller) {} }
+      let current = controller.settingsStore.current
+      do {
+        _ = try await messenger.call("updateTunnelSettings", arguments: ["muxEnabled": !current.muxEnabled])
+        failures.append("a settings change was accepted while the tunnel is \(name)")
+        continue
+      } catch let failure as Failure where failure.message == "updateTunnelSettings: busy" {
+      } catch let failure as Failure {
+        failures.append("a settings change while the tunnel is \(name): \(failure.message)")
+        continue
+      }
+      let after = (manager.protocolConfiguration as! NETunnelProviderProtocol).providerConfiguration!["planPayload"] as? Data
+      guard session.stops == 0, session.starts == 0, session.fixtureStatus == status,
+            controller.settingsStore.current == current, storedSettings(defaults) == current, after == plan else {
+        failures.append("a settings change refused as busy while \(name) touched the tunnel or saved: " +
+          "\(session.stops) stops, \(session.starts) starts, status \(session.fixtureStatus.rawValue)")
+        continue
+      }
+    }
+    guard failures.isEmpty else { throw Failure(message: failures.joined(separator: "; ")) }
+    print("PASS a settings change while the tunnel connects or disconnects is refused as busy and changes nothing")
+  }
+
+  // On Demand is no tunnel setting: turning it on while the tunnel connects is saved and installed as before.
+  static func settlingOnDemandCheck(defaults: UserDefaults) async throws {
+    let directory = FileManager.default.temporaryDirectory.appendingPathComponent("elarni-settling-on-demand-\(UUID())")
+    defer { try? FileManager.default.removeItem(at: directory) }
+    let kept = ["ElarniTunnelSettingsV1", "ElarniConnectionIntentV1"].map { ($0, defaults.object(forKey: $0)) }
+    defer { for (key, value) in kept { defaults.set(value, forKey: key) } }
+    let (store, _, _) = try await twoSubscriptions(directory)
+    try TunnelCommandCoordinator(defaults: defaults).persist(.connected)
+    let manager = SwitchManager(plan: Data("{}".utf8))
+    let session = manager.fixtureSession
+    session.fixtureStatus = .connecting
+    session.startable = true
+    let messenger = ControlMessenger()
+    let controller = TunnelMethodChannel(messenger: messenger, defaults: defaults, observesSystem: false,
+      makeSubscriptions: { store }, loadPreferences: { [manager] })
+    defer { withExtendedLifetime(controller) {} }
+    let reply: [String: Any]
+    do { reply = try await messenger.call("updateTunnelSettings", arguments: ["onDemandEnabled": true]) }
+    catch let failure as Failure { throw Failure(message: "On Demand turned on while connecting: \(failure.message)") }
+    guard reply["onDemandEnabled"] as? Bool == true, storedSettings(defaults).onDemandEnabled == true,
+          manager.isOnDemandEnabled, manager.onDemandRules?.map(\.action) == [.connect],
+          session.stops == 0, session.starts == 0, session.fixtureStatus == .connecting else {
+      throw Failure(message: "On Demand turned on while connecting was not saved and installed, or touched the tunnel: " +
+        "\(session.stops) stops, \(session.starts) starts, status \(session.fixtureStatus.rawValue), " +
+        "On Demand \(manager.isOnDemandEnabled)")
+    }
+    print("PASS On Demand turned on while the tunnel connects is saved and installed without touching the tunnel")
+  }
+
   // The log level reaches the extension through the shared container without a reconnect. A running
   // extension serves its lines; while it does not run, the app reads the lines it kept when it stopped.
   static func coreLogCheck(defaults: UserDefaults) async throws {
@@ -1378,6 +1579,9 @@ final class SwitchSession: NETunnelProviderSession {
   var stopCode = "stopped"
   var startable = false
   var starts = 0
+  var stops = 0
+  // The status a start leaves; .connecting models a tunnel still on its way up.
+  var startedStatus: NEVPNStatus = .connected
   var logReads: [Int] = []
   var instanceID = "fixture"
   // As NativeControlInfo.plist gives this check binary; nil models an extension from before the field.
@@ -1395,13 +1599,14 @@ final class SwitchSession: NETunnelProviderSession {
     return fixtureStatus
   }
   override func stopVPNTunnel() {
+    stops += 1
     fixtureStatus = .disconnected
     demandPending = owner?.isOnDemandEnabled == true && owner?.onDemandRules?.contains { $0.action == .connect } == true
   }
   override func startVPNTunnel() throws {
     guard startable else { fatalError("selection recovery must not start a VPN") }
     starts += 1
-    fixtureStatus = .connected
+    fixtureStatus = startedStatus
   }
   override func sendProviderMessage(_ messageData: Data, responseHandler: ((Data?) -> Void)? = nil) throws {
     let identity: [String: Any] = ["instanceID": instanceID, "generation": 1]

@@ -42,6 +42,11 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
 
 ### Fixed
 
+- macOS: a settings change no longer cuts the connection when an app in Per-app routing uses a
+  server that no longer exists; it is refused and the tunnel runs on. A change made while the
+  tunnel reconnects after a network change now restarts it on the new settings instead of being
+  left for the next Connect, and one made while it connects or disconnects is refused until it
+  is done.
 - For contributors: the path-change burst tests of Hysteria, gRPC and TUIC
   (`TestBurstOfPathChangesRetiresOnceMore`) no longer fail on a runner whose timers run late.
   They sent ten signals over 90% of one check whatever the time taken, and a signal sent after

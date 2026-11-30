@@ -25,7 +25,8 @@ extension TunnelMethodChannel {
     }
     let selected = try? await loadManager()
     try Task.checkCancellation()
-    let active = selected?.connection.status == .connected || selected?.connection.status == .reasserting
+    let status = selected?.connection.status
+    let active = status == .connected || status == .reasserting
     var connectionSettings = settings
     connectionSettings.onDemandEnabled = previous.onDemandEnabled
     connectionSettings.connectOnUntrustedWiFi = previous.connectOnUntrustedWiFi
@@ -33,8 +34,13 @@ extension TunnelMethodChannel {
     connectionSettings.subscriptionAutoUpdateHours = previous.subscriptionAutoUpdateHours
     connectionSettings.logLevel = previous.logLevel
     let policyOnly = active && connectionSettings == previous
-    let reconnect = selected?.connection.status == .connected && !policyOnly
+    // The provider reads its plan only when it starts, so a reconnecting tunnel restarts as a connected one does.
+    let reconnect = active && !policyOnly
     if active && commands.intent != .connected { throw RunnerTunnelError.connectionIntentRequired }
+    // Whether a tunnel that is starting or stopping reads the new plan depends on timing.
+    if status == .connecting || status == .disconnecting, connectionSettings != previous { throw RunnerTunnelError.busy }
+    // Settings the new plan cannot carry, such as an app's deleted server, fail before the tunnel stops.
+    if reconnect { _ = try connectionPlanSettings(settings, store: try? subscriptionStore()) }
     if reconnect, let selected { try await stopForRestart(selected) }
     if settings.connectOnUntrustedWiFi && !previous.connectOnUntrustedWiFi { commands.armUntrustedWiFi() }
     do {
@@ -50,7 +56,8 @@ extension TunnelMethodChannel {
       try await applyOnDemand(settings.onDemandEnabled, updatePlan: !policyOnly && !synchronized)
       if reconnect {
         try await connect()
-        try await waitForConnected()
+        // A tunnel that was reconnecting starts on the new plan and is not waited for.
+        if status == .connected { try await waitForConnected() }
       }
       return settings.channelMap
     } catch {
@@ -64,7 +71,7 @@ extension TunnelMethodChannel {
       try? await applyOnDemand(previous.onDemandEnabled, updatePlan: !policyOnly && !restored)
       if reconnect {
         try? await connect()
-        try? await waitForConnected()
+        if status == .connected { try? await waitForConnected() }
       }
       throw error
     }

@@ -659,6 +659,8 @@ final class TunnelMethodChannel {
           result(Self.flutterError("disconnect_timed_out"))
         } catch RunnerTunnelError.connectionIntentRequired {
           result(Self.flutterError("connection_intent_required"))
+        } catch RunnerTunnelError.busy {
+          result(Self.flutterError("busy"))
         } catch RunnerTunnelError.nodeSwitchFailedRestored {
           result(Self.flutterError("node_switch_failed_restored"))
         } catch RunnerTunnelError.nodeSwitchRestoreFailed {
@@ -1587,6 +1589,8 @@ enum RunnerTunnelError: Error {
   case onDemandSuspensionFailed
   case disconnectTimedOut
   case connectionIntentRequired
+  /// The tunnel is starting or stopping; a change of its settings waits until it settles.
+  case busy
   case listenerUnavailable(Int)
   case invalidRouteEnforcement
   case evidenceFailure
