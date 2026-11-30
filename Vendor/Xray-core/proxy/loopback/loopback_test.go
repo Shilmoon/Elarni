@@ -37,3 +37,41 @@ func TestSecondPassKeepsTheSilentClientMark(t *testing.T) {
 		}
 	}
 }
+
+type inboundDispatcher struct {
+	routing.Dispatcher
+	inbound *session.Inbound
+}
+
+func (d *inboundDispatcher) DispatchLink(ctx context.Context, _ net.Destination, _ *transport.Link) error {
+	d.inbound = session.InboundFromContext(ctx)
+	return nil
+}
+
+// Elarni: per-app routing re-enters the ordinary rules through a loopback, so the DNS outbound
+// saw the loopback's tag and could not route an asker's own traffic from the TUN, where per-app
+// rules match programs. The first loopback keeps the tag it replaces, a second one keeps that
+// first tag, and the connection's source stays as it was.
+func TestLoopbacksKeepTheTagTheConnectionFirstCameInBy(t *testing.T) {
+	source := net.UDPDestination(net.LocalHostIP, 50001)
+	origin := &session.Inbound{Tag: "tun", Source: source}
+	ctx := session.ContextWithOutbounds(context.Background(), []*session.Outbound{{Target: net.UDPDestination(net.ParseAddress("192.0.2.53"), 53)}})
+	ctx = session.ContextWithInbound(ctx, origin)
+	first := &inboundDispatcher{}
+	if err := (&Loopback{inboundTag: "apps", dispatcherInstance: first}).Process(ctx, &transport.Link{}, nil); err != nil {
+		t.Fatal(err)
+	}
+	if got := first.inbound; got == nil || got.Tag != "apps" || got.OriginTag != "tun" || got.Source != source {
+		t.Fatalf("after the first loopback the inbound is %+v, want tag apps, origin tun, source %v", got, source)
+	}
+	second := &inboundDispatcher{}
+	if err := (&Loopback{inboundTag: "provider", dispatcherInstance: second}).Process(session.ContextWithInbound(ctx, first.inbound), &transport.Link{}, nil); err != nil {
+		t.Fatal(err)
+	}
+	if got := second.inbound; got == nil || got.Tag != "provider" || got.OriginTag != "tun" || got.Source != source {
+		t.Fatalf("after the second loopback the inbound is %+v, want tag provider, origin tun, source %v", got, source)
+	}
+	if origin.Tag != "tun" || origin.OriginTag != "" || first.inbound.Tag != "apps" {
+		t.Fatalf("the loopbacks changed the inbounds they came from: %+v, %+v", origin, first.inbound)
+	}
+}

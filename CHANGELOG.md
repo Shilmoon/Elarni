@@ -42,6 +42,12 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
 
 ### Fixed
 
+- **A listed app on a target of its own keeps IPv6 in DNS answers.** With the IP type
+  "Automatic", Elarni's DNS leaves public IPv6 addresses out of its answers while the server
+  has no IPv6. It did so also for an app that per-app routing sends direct or to another server,
+  so such an app lost the IPv6 its own target could reach. An app that a per-app rule lists and
+  that asks DNS itself now keeps those addresses unless its own target is that server. Queries
+  the system resolver makes for apps are judged by normal routing as before.
 - For contributors: the path-change burst tests of Hysteria, gRPC and TUIC
   (`TestBurstOfPathChangesRetiresOnceMore`) no longer fail on a runner whose timers run late.
   They sent ten signals over 90% of one check whatever the time taken, and a signal sent after

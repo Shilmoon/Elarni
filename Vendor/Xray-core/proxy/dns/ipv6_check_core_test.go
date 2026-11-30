@@ -1,11 +1,16 @@
 package dns_test
 
 import (
+	"bufio"
 	"context"
 	"fmt"
+	"io"
 	gonet "net"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"os/exec"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -82,7 +87,14 @@ func freePort(t *testing.T) int {
 // lookup asks the core for the AAAA records of name as an app behind the inbound with this tag
 func lookup(t *testing.T, instance *core.Instance, tag, name string) int {
 	t.Helper()
-	ctx := session.ContextWithInbound(context.Background(), &session.Inbound{Tag: tag})
+	return lookupFrom(t, instance, &session.Inbound{Tag: tag}, name)
+}
+
+// lookupFrom asks the core for the AAAA records of name as the app behind inbound
+func lookupFrom(t *testing.T, instance *core.Instance, inbound *session.Inbound, name string) int {
+	t.Helper()
+	tag := inbound.Tag
+	ctx := session.ContextWithInbound(context.Background(), inbound)
 	conn, err := core.Dial(ctx, instance, net.UDPDestination(net.ParseAddress("192.0.2.53"), 53))
 	if err != nil {
 		t.Fatal(err)
@@ -211,5 +223,171 @@ func TestAAAAAnswersOfACoreFollowTheRouteOfEachName(t *testing.T) {
 	}
 	if !handler.IPv6CheckEnded() {
 		t.Error("the IPv6 check outlives its core")
+	}
+}
+
+const askerHelperEnv = "ELARNI_TEST_DNS_ASKER_HELPER"
+
+// TestUnlistedAskerHelper is the program that unlistedAsker starts; in a test run it does nothing.
+func TestUnlistedAskerHelper(t *testing.T) {
+	if os.Getenv(askerHelperEnv) != "1" {
+		return
+	}
+	conn, err := gonet.ListenPacket("udp", "127.0.0.1:0")
+	if err != nil {
+		fmt.Println("no socket:", err)
+		os.Exit(1)
+	}
+	fmt.Println(conn.LocalAddr())
+	io.Copy(io.Discard, os.Stdin) // until the test that started it closes stdin, or ends
+	os.Exit(0)
+}
+
+// unlistedAsker starts a copy of this test binary under another name, a program that no rule
+// lists, which holds a UDP socket on loopback until the test ends, and returns its address.
+func unlistedAsker(t *testing.T) net.Destination {
+	t.Helper()
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	program := filepath.Join(t.TempDir(), "unlisted-asker"+filepath.Ext(exe))
+	from, err := os.Open(exe)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer from.Close()
+	to, err := os.OpenFile(program, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o755)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := io.Copy(to, from); err != nil {
+		to.Close()
+		t.Fatal(err)
+	}
+	if err := to.Close(); err != nil {
+		t.Fatal(err)
+	}
+	cmd := exec.Command(program, "-test.run=^TestUnlistedAskerHelper$")
+	cmd.Env = append(os.Environ(), askerHelperEnv+"=1")
+	cmd.Stderr = os.Stderr
+	stdin, err := cmd.StdinPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		stdin.Close()
+		cmd.Wait()
+	})
+	line, err := bufio.NewReader(stdout).ReadString('\n')
+	if err != nil {
+		t.Fatal("the unlisted program did not start: ", err)
+	}
+	dest, err := net.ParseDestination("udp:" + strings.TrimSpace(line))
+	if err != nil {
+		t.Fatal("the unlisted program wrote ", line)
+	}
+	return dest
+}
+
+// Elarni: per-app routing sends a listed program by its own target and every other connection
+// by a catch-all, and re-enters every DNS query into the ordinary rules through a loopback, where
+// the DNS outbound checks the ordinary route. That route has no IPv6, so every AAAA answer lost its
+// public address, also for the listed program, whose own target (direct here) carries IPv6. The
+// listed program that asks from its own socket keeps the address; a program that is not listed,
+// asking from its own socket in another process, gets an empty answer although its catch-all
+// sends it direct too, as "Only listed" does with the system resolver; so does a query without
+// a source. The core here is built as the compiler builds a per-app config: the TUN's port-53
+// rule, the listed program's rule, the catch-all, and the loopback into the ordinary rules.
+func TestAListedProgramKeepsTheIPv6ThatItsOwnTargetCarries(t *testing.T) {
+	v6, v4 := tlsService(t), tlsService(t)
+	server := freePort(t)
+	resolver := aaaaResolver(t, map[string]string{"mixed.example.test.": "2a00:1450:4001::7"})
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	socket, err := gonet.ListenPacket("udp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { socket.Close() })
+	listed := net.DestinationFromAddr(socket.LocalAddr())
+	unlisted := unlistedAsker(t)
+	// the process rules see these programs behind the two sockets, as the query's lookup finds them
+	for source, want := range map[net.Destination]string{listed: filepath.Base(exe), unlisted: "unlisted-asker" + filepath.Ext(exe)} {
+		if _, name, _, err := net.FindProcess("udp", source.Address.String(), uint16(source.Port), "192.0.2.53", 53); err != nil || !strings.EqualFold(name, want) {
+			t.Fatalf("the socket %v belongs to %q (%v), want %q", source, name, err, want)
+		}
+	}
+
+	config, err := serial.DecodeJSONConfig(strings.NewReader(fmt.Sprintf(`{
+		"log": {"loglevel": "warning"},
+		"dns": {"servers": [{"address": "127.0.0.1", "port": %d}]},
+		"inbounds": [{"tag": "server-in", "listen": "127.0.0.1", "port": %d, "protocol": "socks", "settings": {"auth": "noauth"}}],
+		"routing": {"rules": [
+			{"type": "field", "inboundTag": ["tun"], "network": "tcp,udp", "port": 53, "outboundTag": "reentry"},
+			{"type": "field", "inboundTag": ["tun"], "network": "tcp,udp", "process": [%q], "outboundTag": "direct"},
+			{"type": "field", "inboundTag": ["tun"], "network": "tcp,udp", "outboundTag": "direct"},
+			{"type": "field", "inboundTag": ["ordinary"], "port": 53, "outboundTag": "dns-out"},
+			{"type": "field", "inboundTag": ["ordinary"], "outboundTag": "server"},
+			{"type": "field", "inboundTag": ["server-in"], "port": %d, "outboundTag": "block"},
+			{"type": "field", "inboundTag": ["server-in"], "outboundTag": "direct"}
+		]},
+		"outbounds": [
+			{"tag": "direct", "protocol": "freedom"},
+			{"tag": "block", "protocol": "blackhole"},
+			{"tag": "server", "protocol": "socks", "settings": {"servers": [{"address": "127.0.0.1", "port": %d}]}},
+			{"tag": "reentry", "protocol": "loopback", "settings": {"inboundTag": "ordinary"}},
+			{"tag": "dns-out", "protocol": "dns", "settings": {"checkIPv6": true}}
+		]
+	}`, resolver, server, filepath.Base(exe), v6.Port, server)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	built, err := config.Build()
+	if err != nil {
+		t.Fatal(err)
+	}
+	instance, err := core.New(built)
+	if err != nil {
+		t.Fatal(err)
+	}
+	handler := instance.GetFeature(outbound.ManagerType()).(outbound.Manager).GetHandler("dns-out").(*proxyman_outbound.Handler).GetOutbound().(*dns_proxy.Handler)
+	handler.SetIPv6Services(v6, v4, 2*time.Second)
+	if err := instance.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { instance.Close() })
+
+	tun := func(source net.Destination) *session.Inbound { return &session.Inbound{Tag: "tun", Source: source} }
+	if n := lookupFrom(t, instance, tun(listed), "mixed.example.test."); n != 1 {
+		t.Fatalf("the first answer, before the check ended, has %d records, want 1", n)
+	}
+	for deadline := time.Now().Add(20 * time.Second); handler.IPv6State("ordinary") != "not reachable"; time.Sleep(5 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatalf("public IPv6 for the ordinary route is %q, want %q", handler.IPv6State("ordinary"), "not reachable")
+		}
+	}
+	for _, c := range []struct {
+		asker   string
+		inbound *session.Inbound
+		records int
+	}{
+		{"the listed program", tun(listed), 1},
+		{"a program that is not listed", tun(unlisted), 0},
+		{"a query without a source", &session.Inbound{Tag: "tun"}, 0},
+		{"the listed program again", tun(listed), 1},
+	} {
+		if n := lookupFrom(t, instance, c.inbound, "mixed.example.test."); n != c.records {
+			t.Errorf("after the check, the answer to %s has %d records, want %d", c.asker, n, c.records)
+		}
 	}
 }

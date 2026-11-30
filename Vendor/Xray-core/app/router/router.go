@@ -53,6 +53,15 @@ type Route struct {
 	outboundGroupTags []string
 	outboundTag       string
 	ruleTag           string
+	// Elarni: the rule that took this decision has a process condition.
+	matchedProcess bool
+}
+
+// HasProcessRules reports whether a rule matches the process that owns a connection's socket
+// (Elarni: the DNS outbound's IPv6 check looks up the owner of a query's socket only then).
+func (r *Router) HasProcessRules() bool {
+	rules := r.rules.Load()
+	return rules != nil && slices.ContainsFunc(*rules, func(rule *Rule) bool { return rule.matchesProcess })
 }
 
 // Init initializes the Router.
@@ -94,7 +103,7 @@ func (r *Router) PickRoute(ctx routing.Context) (routing.Route, error) {
 	if rule.Webhook != nil {
 		rule.Webhook.Fire(originalCtx, tag)
 	}
-	return &Route{Context: ctx, outboundTag: tag, ruleTag: rule.RuleTag}, nil
+	return &Route{Context: ctx, outboundTag: tag, ruleTag: rule.RuleTag, matchedProcess: rule.matchesProcess}, nil
 }
 
 // AddRule implements routing.Router.
@@ -361,6 +370,12 @@ func (r *Route) GetOutboundTag() string {
 
 func (r *Route) GetRuleTag() string {
 	return r.ruleTag
+}
+
+// MatchedProcess reports whether the rule that took this decision has a process condition
+// (Elarni): only such a rule tells the route of one program from that of every other.
+func (r *Route) MatchedProcess() bool {
+	return r.matchedProcess
 }
 
 func init() {
