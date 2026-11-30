@@ -508,13 +508,20 @@ class AndroidVpnE2E {
         } }
     }
     // Android and the per-app rules take a listed app's UID when the tunnel starts; removing or installing it while
-    // connected builds the tunnel again, so the app installed meanwhile takes its route at once.
+    // connected builds the tunnel again, so the app installed meanwhile takes its route at once. With the only listed
+    // app removed, every app entered the tunnel and went direct through the core; now none enters, and the state says why.
     @Test fun listedAppRemovedAndInstalledWhileConnectedTakesItsRoute() {
         fun tunnel() = NetworkInterface.getNetworkInterfaces().asSequence().firstOrNull { it.inetAddresses.asSequence().any { address -> address.hostAddress == "198.51.100.253" } }?.index
         fun rebuilt(before: Int?) = ui.waitUntil(15_000) { repo.state.value.connection == "connected" && tunnel().let { it != null && it != before } }
         val listed = "com.elarni.traffic.a"
         val copy = "/data/local/tmp/elarni-listed-app.apk"
         fun installed() = shell("pm list packages $listed").lines().any { it.trim() == "package:$listed" }
+        val connectivity = ui.activity.getSystemService(android.net.ConnectivityManager::class.java)
+        // For the failure messages: each network's transports and whether it is validated.
+        fun networks() = connectivity.allNetworks.joinToString { network -> connectivity.getNetworkCapabilities(network).let { capabilities ->
+            "$network " + listOf(android.net.NetworkCapabilities.TRANSPORT_WIFI to "wifi", android.net.NetworkCapabilities.TRANSPORT_CELLULAR to "cellular",
+                android.net.NetworkCapabilities.TRANSPORT_VPN to "vpn").filter { capabilities?.hasTransport(it.first) == true }.joinToString("+") { it.second } +
+                if (capabilities?.hasCapability(android.net.NetworkCapabilities.NET_CAPABILITY_VALIDATED) == true) " validated" else "" } }
         assertTrue(shell("cp ${shell("pm path $listed").trim().removePrefix("package:")} $copy").isBlank())
         SocksFixture().use { upstream ->
             call("import", obj("text" to "socks://127.0.0.1:${upstream.port}#Listed%20app"))
@@ -524,12 +531,28 @@ class AndroidVpnE2E {
                 connect()
                 assertTrue(traffic("a", "tcp", httpPort).contains("proxy:elarni-synthetic"))
                 assertTrue(inTunnel)
+                // Started outside its own VPN, the core took the system's default physical network.
+                val path = repo.engine.network
+                assertNotNull("The core's network (${networks()})", path)
                 var before = tunnel()
                 assertTrue(shell("pm uninstall $listed").contains("Success"))
                 rebuilt(before)
+                assertEquals("The connection must stay up without a listed app", "connected", repo.state.value.connection)
+                // This app is now inside its own VPN, its default network; lookups and connect checks keep the system's default physical one.
+                assertEquals("The rebuilt tunnel's network (${networks()})", path, repo.engine.network)
+                assertEquals("The physical network picked inside this app's own VPN (${networks()})", path, repo.engine.physical())
+                assertTrue("Another app must leave direct", traffic("b", "tcp", httpPort).contains("direct:elarni-synthetic"))
+                assertFalse("With no listed app installed, no other app may enter the tunnel (error ${repo.state.value.error})", inTunnel)
+                // The error follows the rebuilt tunnel's Connected under the same lock.
+                runCatching { ui.waitUntil(5_000) { repo.state.value.error == "per_app_none_installed" } }
+                assertEquals("The state must say that none of the chosen apps is installed", "per_app_none_installed", repo.state.value.error)
                 before = tunnel()
                 assertTrue(shell("pm install -r $copy").contains("Success"))
                 rebuilt(before)
+                runCatching { ui.waitUntil(5_000) { repo.state.value.error != "per_app_none_installed" } }
+                assertNotEquals("The installed app clears the error", "per_app_none_installed", repo.state.value.error)
+                // This start picked its network from inside this app's own VPN.
+                assertEquals("The network of the tunnel built for the installed app (${networks()})", path, repo.engine.network)
                 assertTrue("The app installed while connected must take its route", traffic("a", "tcp", httpPort).contains("proxy:elarni-synthetic"))
                 assertTrue("Only-listed mode must take the installed app into the tunnel", inTunnel)
                 assertTrue("Other apps must stay out", traffic("b", "tcp", httpPort).contains("direct:elarni-synthetic"))

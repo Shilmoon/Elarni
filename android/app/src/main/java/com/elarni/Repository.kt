@@ -463,9 +463,9 @@ class Repository(private val app: ElarniApplication) {
             state("disconnected")
         }
     }
-    /** [requireListedApp] refuses a tunnel none of the listed apps can enter, which would take every app, each going
-     *  direct, and show Connected. Connect, its retry and a settings change ask for it; a refresh must not fail for a
-     *  per-app setting, and a running tunnel's own restart (a listed app removed, another network) starts as before.
+    /** [requireListedApp] refuses a tunnel none of the listed apps can enter, which no app would use. Connect, its retry
+     *  and a settings change ask for it; a refresh must not fail for a per-app setting, and a running tunnel's own restart
+     *  (a listed app removed, another network) starts as before; with no listed app left, no app enters it ([packagesChanged]).
      *  [answers]: the server's names, looked up before ([Engine.lookUp]). */
     private fun start(value: Catalog, generation: Long, keepTunnel: Boolean = wantsRecovery(), requireListedApp: Boolean = false,
         answers: Map<String, Result<List<java.net.InetAddress>>> = emptyMap()) {
@@ -927,9 +927,19 @@ class Repository(private val app: ElarniApplication) {
             restart(epoch.get())
         publish()
     }
-    /** A listed app installed, removed or reinstalled while connected takes its route once the tunnel is built again. */
+    /** A listed app installed, removed or reinstalled while connected takes its route once the tunnel is built again.
+     *  When Only listed apps has none of its apps left installed, the connection stays up with no other app in the tunnel,
+     *  and the state says why until one is installed again. Lockdown, which blocks the apps a VPN leaves out, takes every app. */
     suspend fun packagesChanged() {
-        ready.await(); mutex.withLock { if (!stopRequested.get() && engine.listedAppsChanged()) { restart(epoch.get()); publish() } }
+        ready.await(); mutex.withLock {
+            if (stopRequested.get() || !engine.listedAppsChanged()) return@withLock
+            restart(epoch.get())
+            if (mutable.value.connection == "connected") {
+                if (!engine.noListedAppInstalled(catalog.settings)) mutable.update { it.copy(error = it.error.takeUnless { error -> error == "per_app_none_installed" }) }
+                else if (engine.service?.isLockdownEnabled == false) report(AppFailure("per_app_none_installed"))
+            }
+            publish()
+        }
     }
     /** Restarts the core on the current network; a Disconnect or Cancel meanwhile is no failure. */
     private fun restart(generation: Long) {

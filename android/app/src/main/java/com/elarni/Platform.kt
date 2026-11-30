@@ -270,10 +270,15 @@ class ElarniVpnService : VpnService() {
             .addDnsServer("198.51.100.254").addDnsServer("fdfe:dcba:9876::2")
             .setConfigureIntent(app.openApp())
         val (allowed, names) = apps ?: (false to emptyList<String>())
-        // Android takes allowed or disallowed apps, never both; this app stays out either way, and an app removed meanwhile is skipped.
-        if (!allowed || names.count { runCatching { builder.addAllowedApplication(it) }.isSuccess } == 0) {
+        // Android takes allowed or disallowed apps, never both, and skips an app removed meanwhile. A disallowed list leaves
+        // this app out too. An allowed list needs one app to keep the others out: with none of its apps installed this app
+        // alone is allowed, as its own traffic stays safe inside its VPN (the core's sockets are protected, and its own
+        // lookups and connect checks are bound to the physical network).
+        if (allowed) {
+            if (names.count { runCatching { builder.addAllowedApplication(it) }.isSuccess } == 0) builder.addAllowedApplication(packageName)
+        } else {
             builder.addDisallowedApplication(packageName)
-            if (!allowed) names.forEach { runCatching { builder.addDisallowedApplication(it) } }
+            names.forEach { runCatching { builder.addDisallowedApplication(it) } }
         }
         Cidr.routes(settings, keepDiscovery = Build.VERSION.SDK_INT >= 29 && isLockdownEnabled).forEach { builder.addRoute(it.inet(), it.bits) }
         return builder.establish() ?: throw AppFailure("vpn_consent_required")

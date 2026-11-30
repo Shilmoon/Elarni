@@ -22,7 +22,7 @@ import java.io.File
 /** Called only by the repository actor. Native asset readers and the core share one owner. */
 class Engine(private val app: ElarniApplication, private val assets: RoutingAssets) {
     companion object {
-        // Android excludes this app from its own VPN; while the core runs, the app's
+        // Android excludes this app from its own VPN (unless Only listed apps has none installed); while the core runs, the app's
         // subscription and resource fetches use its SOCKS inbound to stay in the tunnel.
         @Volatile var fetchProxy: String? = null
             private set
@@ -46,6 +46,10 @@ class Engine(private val app: ElarniApplication, private val assets: RoutingAsse
         /** Whether looking a server's name up failed with [error]: no answer in 5 s, or none at all, as before the network is up. */
         fun lookupFailed(error: Exception) = error is java.util.concurrent.TimeoutException ||
             error is java.util.concurrent.ExecutionException && error.cause is java.net.UnknownHostException
+        /** Of [networks] in list order, the one the system would make the default: validated before not validated, then
+         *  not cellular before cellular; equal ones keep their order. Null for none. */
+        fun <T> preferredPhysical(networks: List<T>, validated: (T) -> Boolean, cellular: (T) -> Boolean): T? =
+            networks.minWithOrNull(compareBy<T>({ !validated(it) }, { cellular(it) }))
         private fun sessionCredentials(): JSONObject {
             val random = java.security.SecureRandom()
             fun token() = ByteArray(16).also(random::nextBytes).joinToString("") { "%02x".format(it) }
@@ -68,9 +72,18 @@ class Engine(private val app: ElarniApplication, private val assets: RoutingAsse
     fun listedAppsChanged() = running && listedUids?.let { it != it.keys.associateWith(::uid) } == true
     private val dns = Executors.newFixedThreadPool(32)
     private val connectivity get() = app.getSystemService(ConnectivityManager::class.java)
-    private fun isPhysical(network: Network): Boolean =
-        connectivity.getNetworkCapabilities(network)?.let { it.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) && it.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN) } == true
-    fun physical(): Network? = connectivity.activeNetwork?.takeIf(::isPhysical) ?: connectivity.allNetworks.firstOrNull(::isPhysical)
+    private fun isPhysical(capabilities: NetworkCapabilities?) =
+        capabilities?.let { it.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) && it.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN) } == true
+    /** The default network when it is physical. Inside this app's own VPN (Only listed apps with none of its apps installed)
+     *  the default is the VPN, and the physical networks come in no defined order: the one the system would choose is taken,
+     *  as the core's protected sockets use it. */
+    fun physical(): Network? {
+        val connectivity = connectivity
+        connectivity.activeNetwork?.takeIf { isPhysical(connectivity.getNetworkCapabilities(it)) }?.let { return it }
+        val networks = connectivity.allNetworks.mapNotNull { network -> connectivity.getNetworkCapabilities(network)?.takeIf(::isPhysical)?.let { network to it } }
+        return preferredPhysical(networks, { it.second.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED) },
+            { it.second.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) })?.first
+    }
     fun attach(owner: ElarniVpnService) { service = owner }
     fun detach(owner: ElarniVpnService) { if (service === owner) service = null }
     /** [answers]: names looked up before, by [lookUp]; another name is looked up now. */

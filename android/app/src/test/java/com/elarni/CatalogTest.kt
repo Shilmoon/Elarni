@@ -149,7 +149,12 @@ class CatalogTest {
         assertNull("Off: every app enters", apps("off", listOf("com.a")))
         assertEquals("Only listed: just the listed apps enter, whatever their target", true to listOf("com.a", "com.b"),
             apps("proxyOnly", listOf("com.a", "com.gone", "com.b", "com.elarni"), obj("com.b" to "direct")))
-        assertNull("With no listed app installed, an allowed list would match no app", apps("proxyOnly", listOf("com.gone", "com.elarni")))
+        // Every app entered and went direct through the core after the only listed app was uninstalled while connected.
+        assertEquals("With no listed app installed, an allowed list with none keeps every app out", true to emptyList<String>(),
+            apps("proxyOnly", listOf("com.gone", "com.elarni")))
+        assertEquals("Only listed whose one app is not installed", true to emptyList<String>(), apps("proxyOnly", listOf("com.gone")))
+        assertEquals("Only listed with one listed app installed takes just that app", true to listOf("com.a"), apps("proxyOnly", listOf("com.gone", "com.a")))
+        assertEquals("Bypass with no listed app installed leaves no app out", false to emptyList<String>(), apps("bypass", listOf("com.gone", "com.elarni")))
         assertEquals("Bypass: only apps going direct stay out", false to listOf("com.a", "com.b"),
             apps("bypass", listOf("com.a", "com.b", "com.c", "com.gone", "com.elarni"), obj("com.b" to "direct", "com.c" to "routing")))
         for (target in listOf("routing", "block", "node:server", "proxy:socks5://127.0.0.1:1080"))

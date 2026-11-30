@@ -723,14 +723,15 @@ class Catalog(val data: JSONObject, private val snapshot: Boolean = false) {
                 ?.let { metadata.put("updateIntervalHours", it.coerceAtMost(168)) }
         }
         /** Without lockdown, which blocks the apps a VPN leaves out, apps that need no tunnel stay out of the userspace stack:
-         *  the VPN Builder's allowed (true) or disallowed (false) apps besides [self], or null when every app enters. */
+         *  the VPN Builder's allowed (true) or disallowed (false) apps besides [self], or null when every app enters. Only
+         *  listed apps with none of its apps installed allows none: no app enters, rather than every one going direct. */
         fun tunnelApps(settings: JSONObject, self: String, uid: (String) -> Int?): Pair<Boolean, List<String>>? {
             // An uninstalled app has no UID; Android would keep its name in a list and match no app.
             val installed = settings.strings("perAppProcesses").filter { it != self }.mapNotNull { name -> uid(name)?.let { name to it } }
             val targets = settings.mapObject("perAppTargets")
             return when (settings.string("perAppMode")) {
                 // The core still routes each listed app, whatever its target.
-                "proxyOnly" -> if (installed.isEmpty()) null else true to installed.map { it.first }
+                "proxyOnly" -> true to installed.map { it.first }
                 "bypass" -> {
                     // Apps sharing a UID share one rule, set by the first listed app with a target, as in perAppTargets.
                     val shared = mutableMapOf<Int, String>()
@@ -740,8 +741,8 @@ class Catalog(val data: JSONObject, private val snapshot: Boolean = false) {
                 else -> null
             }
         }
-        /** Whether Only listed apps names apps of which none is installed besides [self]: [tunnelApps] would then take every
-         *  app into the tunnel, and every one would go direct. An empty list is not refused. */
+        /** Whether Only listed apps names apps of which none is installed besides [self]: no app would then enter the
+         *  tunnel ([tunnelApps]). An empty list is not refused. */
         fun noListedAppInstalled(settings: JSONObject, self: String, uid: (String) -> Int?) =
             settings.string("perAppMode") == "proxyOnly" &&
                 settings.strings("perAppProcesses").let { listed -> listed.isNotEmpty() && listed.none { it != self && uid(it) != null } }

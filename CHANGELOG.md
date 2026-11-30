@@ -57,6 +57,11 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
   connections called it "UID 99910285". Both now take the app's rule and its name. A listed app
   that shares its user ID, and so its rule, with other apps names them in its row, and the
   editor says that apps in a work profile or Private Space are outside this VPN.
+- **Android: Only listed apps keeps the other apps out when no listed app is installed.** After
+  the only listed app was uninstalled while connected, every app on the phone entered the VPN
+  and went direct through it, while Home said Connected. Now no other app enters, the connection
+  stays up, Home says that none of the chosen apps is installed, and the app takes its route as
+  soon as it is installed again.
 - For contributors: the path-change burst tests of Hysteria, gRPC and TUIC
   (`TestBurstOfPathChangesRetiresOnceMore`) no longer fail on a runner whose timers run late.
   They sent ten signals over 90% of one check whatever the time taken, and a signal sent after

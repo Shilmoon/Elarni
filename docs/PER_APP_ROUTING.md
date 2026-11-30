@@ -204,7 +204,11 @@ Android takes the VPN's apps by user ID when the tunnel starts, and so do the pe
 rules. When a listed app is installed, removed or reinstalled while connected, Elarni
 builds the tunnel again a few seconds later, so the app takes its route at once. This
 resets the tunnel's open connections, as reconnecting does. An app update keeps the
-app's user ID and changes nothing.
+app's user ID and changes nothing. When the last installed app of **Only listed** is
+removed while connected, the connection stays up and no other app enters the VPN; Home
+says that none of the chosen apps is installed, and the app takes its route as soon as
+it is installed again. With Android's **Block connections without VPN** on, every app
+enters the VPN as before, because Android blocks whatever a VPN leaves out.
 
 ## Second copies, shared user IDs and profiles on Android
 
@@ -243,10 +247,10 @@ running from it, and whether its path names a build: the row's "Also matches" li
 On Windows only rules on local fixed drives are checked, so a network path in an
 imported profile is never opened. On Android, a listed app that is not installed is
 shown as such. With **Only listed** and none of the listed apps installed, Connect fails
-and says so: the VPN would otherwise take every app and send each one direct. A settings
-change that would restart a running tunnel that way fails the same way, before the tunnel
-stops. A subscription refresh, and the rebuild when a listed app is removed while connected
-(see Apps installed while connected), start the tunnel as before.
+and says so: no app would enter the VPN. A settings change that would restart a running
+tunnel that way fails the same way, before the tunnel stops. A subscription refresh, and the
+rebuild when a listed app is removed while connected (see Apps installed while connected),
+start the tunnel as before.
 
 ## Recent connections
 
