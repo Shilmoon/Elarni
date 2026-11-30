@@ -4,6 +4,8 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
 
 ## Unreleased
 
+## 0.6.6 - 2026-11-30
+
 ### Changed
 
 - A new page, [docs/OTHER_VPNS.md](docs/OTHER_VPNS.md), says what to expect when Elarni runs
@@ -159,18 +161,12 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
   connections it had open before Connect (a call, a download, an SSH session); Windows kept
   them. Linux now keeps them on the network they were opened on, as Windows does, and closes only
   those of the apps the tunnel takes, which reconnect through it; a session that came in to a
-  service on this computer stays open for those apps too. UDP flows still move into the
-  tunnel. On a kernel that does not let Elarni close another program's connection, Connect
-  closes them as before. A kept connection needs the reverse-path filter in loose mode or off
-  (`rp_filter` 2 or 0, the default on Debian, Ubuntu and Fedora); in strict mode it stops getting
-  answers.
-- **A listed app that connects directly keeps IPv6 in DNS answers.** With the IP type
   service on this computer stays open for those apps too. A connection whose app Elarni cannot
   find, or that it could not close, still moves into the tunnel, and so do UDP flows. On a
   kernel that does not let Elarni close another program's connection, or with the reverse-path
   filter in strict mode (`rp_filter` 1), where a kept connection would get no answers, Connect
   closes them as before.
-- **A listed app on a target of its own keeps IPv6 in DNS answers.** With the IP type
+- **A listed app that connects directly keeps IPv6 in DNS answers.** With the IP type
   "Automatic", Elarni's DNS leaves public IPv6 addresses out of its answers while the server
   has no IPv6. It did so also for an app that per-app routing sends direct, so such an app lost
   the IPv6 its own network could reach. An app that a per-app rule sends direct (Bypass, or the
@@ -198,17 +194,6 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
   such a target too. A copied routing profile also loads back now: up to 2 MB is read, where 256
   long rules with their targets passed 512 KB and were refused. Android's "Load into draft" reads
   per-app profiles of up to 2 MB too.
-- **The desktop per-app editor says why it does not take a list, next to the list.** Save and a
-  pasted routing profile check a local proxy against the ports Elarni listens on and name the app
-  whose proxy is on one of them: with SOCKS moved to 1080, Save refused a proxy on 10890, while
-  one on the new port passed the editor and was refused afterwards. A 257th rule is said when it
-  is added and the rule checks shown stay, where they vanished without a word; a file choice the
-  system refused says which files can be added; and a save that was refused says why in the
-  editor, once, instead of "The operation failed. Try again" there and a second message over the
-  page. The proxy dialog says that an HTTP proxy carries no UDP, and on Windows and Linux Export
-  diagnostics keeps the codes of missing routing data and of a missing per-app server instead of
-  "operation failed".
-  long rules with their targets passed 512 KB and were refused.
 - **The desktop per-app editor says why it does not take a list, next to the list.** Save, Update
   draft and a pasted routing profile check a local proxy against the ports Elarni listens on and
   name the app whose proxy is on one of them: with SOCKS moved to 1080, Save refused a proxy on
@@ -251,10 +236,8 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
 - On Windows, Linux and macOS, restoring a backup made on another device keeps an app's per-app
   server target when the backup has the same server. The target kept this device's old server
   ID, and every Connect failed with "uses a server that no longer exists". An app whose server the
-  backup does not have, or on macOS holds only hidden, follows the routing rules, and the message
-  after the restore names it.
   backup does not have, or has only among hidden servers, follows the routing rules, and the
-  message after the restore names it, unless Per-app routing is off.
+  message after the restore names it; on Windows and Linux, only while Per-app routing is on.
 - On desktop, saving Per-app routing in System proxy or Local proxy only mode, or with Xray TUN
   off on macOS, no longer switches the whole connection to System-wide VPN without a word. A
   connected tunnel restarted as a VPN, which on Windows needs the elevated helper. The editor
@@ -395,6 +378,9 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
   every UDP socket bound to such an address, because macOS keeps the interface number inside the
   address, and routed them as an unknown app. The core's list of open TCP connections also gave
   such an address with that number in it (`fe80:1::1` for `fe80::1`).
+- The DTLS library that the core's STUN code brings along is updated to pion/dtls 3.1.13
+  (GHSA-7c2r-jhm9-43vf, a DTLS peer could pass for another). Elarni does not use it for DTLS:
+  the core only reads and writes STUN messages, so no connection was exposed. All platforms.
 
 ## 0.6.5 - 2026-11-26
 
