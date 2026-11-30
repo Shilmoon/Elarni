@@ -176,7 +176,7 @@ void main() {
                 perAppTargets: {'telegram.exe': 'node:gone'},
               ),
               windows: true,
-              servers: const [('nl-4', 'NL-4', 'Daily')],
+              servers: const [('nl-4', 'NL-4', 'Daily', 'vless')],
               onSave: (value) async => saved = value,
             ),
           ),
@@ -255,7 +255,7 @@ void main() {
   Future<void> pumpTargets(
     WidgetTester tester, {
     required TunnelSettings settings,
-    required List<(String, String, String)> servers,
+    required List<(String, String, String, String)> servers,
     List<Map<String, Object?>> connections = const [],
     PerAppRoutingDraft? draft,
   }) async {
@@ -311,7 +311,7 @@ void main() {
   };
 
   // The list shows a few rows at a time, newest first; check them downwards.
-  Future<void> expectRoute(WidgetTester tester, int key, String text) async {
+  Future<Finder> shownRow(WidgetTester tester, Object? key) async {
     final row = find.byKey(Key('per-app-connection-$key'));
     await tester.scrollUntilVisible(
       row,
@@ -323,6 +323,11 @@ void main() {
           )
           .first,
     );
+    return row;
+  }
+
+  Future<void> expectRoute(WidgetTester tester, int key, String text) async {
+    final row = await shownRow(tester, key);
     expect(
       find.descendant(of: row, matching: find.text(text)),
       findsOneWidget,
@@ -362,9 +367,11 @@ void main() {
         perAppTargets: {'/usr/bin/curl': 'node:nl-b'},
       ),
       servers: const [
-        ('nl-a', 'NL-1', 'Daily'),
-        ('nl-b', 'NL-1', 'Backup'),
-        ('de-1', 'DE-Vision', 'Daily'),
+        ('nl-a', 'NL-1', 'Daily', 'vless'),
+        ('nl-b', 'NL-1', 'Backup', 'vless'),
+        ('de-1', 'DE-Vision', 'Daily', 'vless'),
+        ('nl-c', 'NL-1', 'Daily', 'trojan'),
+        ('nl-d', 'NL-1', 'Daily', 'trojan'),
       ],
       connections: [sentThrough(1, '/usr/bin/curl', 'elarni-app-0')],
     );
@@ -373,7 +380,13 @@ void main() {
         tester,
         '/usr/bin/curl',
       ).where((label) => label.startsWith('Server · ')),
-      ['Server · NL-1 (Daily)', 'Server · NL-1 (Backup)', 'Server · DE-Vision'],
+      [
+        'Server · NL-1 (Daily, vless)',
+        'Server · NL-1 (Backup)',
+        'Server · DE-Vision',
+        'Server · NL-1 (Daily, trojan, #1)',
+        'Server · NL-1 (Daily, trojan, #2)',
+      ],
     );
     expect(chosenLabel(tester, '/usr/bin/curl'), 'Server · NL-1 (Backup)');
     await tester.tap(find.byKey(const Key('per-app-connections')));
@@ -383,40 +396,212 @@ void main() {
     await tester.pumpAndSettle();
   });
 
-  // Block and server targets act only on what enters the VPN; the editor
-  // reads the route list it edits.
-  for (final (routes, vpn, narrowed) in [
-    (const ['0.0.0.0/0', '::/0'], true, false),
-    (const ['::/0', '0.0.0.0/0'], true, false),
-    (const ['10.0.0.0/8'], true, true),
-    (const ['0.0.0.0/0'], true, true),
-    (const ['10.0.0.0/8'], false, true),
-  ])
-    testWidgets(
-      'a narrowed route list is said by the targets, routes: $routes, '
-      'VPN mode: $vpn',
-      (tester) async {
-        final saved = TunnelSettings(
-          xrayTunEnabled: vpn,
-          perAppMode: 'bypass',
-          perAppProcesses: const ['/usr/bin/curl'],
-        );
-        await pumpTargets(
-          tester,
-          settings: saved,
-          servers: const [],
-          draft: PerAppRoutingDraft(saved)
-            ..settings = saved.copyWith(includedRoutes: routes),
-        );
-        expect(
-          find.text(
-            'Included routes are narrowed: Block and server targets apply '
-            'only to destinations inside that list.',
-          ),
-          narrowed ? findsOneWidget : findsNothing,
-        );
+  // A provider that repeats a name per protocol, or two subscriptions of one
+  // name, still gave two identical choices.
+  test('server labels add the protocol, then the place, while they repeat', () {
+    expect(
+      serverLabels(const [
+        ('a', 'NL-1', 'Daily', 'vless'),
+        ('b', 'NL-1', 'Daily', 'hysteria2'),
+        ('c', 'NL-1', 'Daily', 'vless'),
+        ('d', 'NL-1', 'Backup', 'vless'),
+        ('e', 'DE-1', '', 'vless'),
+        ('f', 'SE-1', '', 'vless'),
+        ('g', 'SE-1', '', 'vless'),
+        ('h', 'SE-1', 'Daily', 'vless'),
+      ]),
+      {
+        'a': 'NL-1 (Daily, vless, #1)',
+        'b': 'NL-1 (Daily, hysteria2)',
+        'c': 'NL-1 (Daily, vless, #2)',
+        'd': 'NL-1 (Backup)',
+        'e': 'DE-1',
+        'f': 'SE-1 (vless, #1)',
+        'g': 'SE-1 (vless, #2)',
+        'h': 'SE-1 (Daily)',
       },
     );
+  });
+
+  // The labels are made once for each list of servers; a new list, as a
+  // rename or a refresh gives, names them anew.
+  testWidgets('a renamed server is named anew in the target menu', (
+    tester,
+  ) async {
+    const settings = TunnelSettings(
+      xrayTunEnabled: true,
+      perAppMode: 'bypass',
+      perAppProcesses: ['/usr/bin/curl'],
+      perAppTargets: {'/usr/bin/curl': 'node:nl-a'},
+    );
+    await pumpTargets(
+      tester,
+      settings: settings,
+      servers: const [('nl-a', 'NL-1', 'Daily', 'vless')],
+    );
+    expect(chosenLabel(tester, '/usr/bin/curl'), 'Server · NL-1');
+    await pumpTargets(
+      tester,
+      settings: settings,
+      servers: const [
+        ('nl-a', 'NL-1', 'Daily', 'vless'),
+        ('nl-b', 'NL-1', 'Backup', 'vless'),
+      ],
+    );
+    expect(chosenLabel(tester, '/usr/bin/curl'), 'Server · NL-1 (Daily)');
+    await pumpTargets(
+      tester,
+      settings: settings,
+      servers: const [('nl-a', 'Amsterdam', 'Daily', 'vless')],
+    );
+    expect(chosenLabel(tester, '/usr/bin/curl'), 'Server · Amsterdam');
+  });
+
+  // Block, server and local proxy targets act only on what enters the VPN.
+  // The editor reads the routes it edits as the route builder
+  // (Vendor/libXray/share/windows_routes.go) does.
+  const narrowedText =
+      'Your included or excluded routes keep some addresses outside the VPN. '
+      'Block, server and local proxy targets act only on traffic that goes '
+      'through the VPN. When the routing profile uses Fake DNS, connections '
+      'by name go through it too.';
+  const both = ['0.0.0.0/0', '::/0'], none = <String>[];
+  for (final (name, included, excluded, killSwitch, allNetworks, vpn, said) in [
+    ('the default routes', both, none, false, false, true, false),
+    (
+      'the default routes in another order',
+      const ['::/0', '0.0.0.0/0'],
+      none,
+      false,
+      false,
+      true,
+      false,
+    ),
+    ('one network', const ['10.0.0.0/8'], none, false, false, true, true),
+    ('IPv4 alone', const ['0.0.0.0/0'], none, false, false, true, true),
+    ('IPv6 alone', const ['::/0'], none, false, false, true, true),
+    (
+      'halves of both families',
+      const ['0.0.0.0/1', '128.0.0.0/1', '::/1', '8000::/1'],
+      none,
+      false,
+      false,
+      true,
+      false,
+    ),
+    (
+      'halves of IPv4 and the IPv6 default',
+      const ['128.0.0.0/1', '0.0.0.0/1', '::/0'],
+      none,
+      false,
+      false,
+      true,
+      false,
+    ),
+    (
+      'one half of IPv4',
+      const ['0.0.0.0/1', '::/0'],
+      none,
+      false,
+      false,
+      true,
+      true,
+    ),
+    (
+      'a gap between IPv4 networks',
+      const ['0.0.0.0/2', '128.0.0.0/1', '::/0'],
+      none,
+      false,
+      false,
+      true,
+      true,
+    ),
+    (
+      'one network with the kill switch',
+      const ['10.0.0.0/8'],
+      none,
+      true,
+      false,
+      true,
+      false,
+    ),
+    (
+      'one network with Include all networks',
+      const ['10.0.0.0/8'],
+      none,
+      false,
+      true,
+      true,
+      false,
+    ),
+    (
+      'an excluded network',
+      both,
+      const ['192.0.2.0/24'],
+      false,
+      false,
+      true,
+      true,
+    ),
+    (
+      'an excluded IPv6 network',
+      both,
+      const ['2001:db8::/32'],
+      false,
+      false,
+      true,
+      true,
+    ),
+    (
+      'an excluded network with the kill switch',
+      both,
+      const ['192.0.2.0/24'],
+      true,
+      false,
+      true,
+      true,
+    ),
+    (
+      'one network outside VPN mode',
+      const ['10.0.0.0/8'],
+      none,
+      false,
+      false,
+      false,
+      false,
+    ),
+    (
+      'an excluded network outside VPN mode',
+      both,
+      const ['192.0.2.0/24'],
+      false,
+      false,
+      false,
+      false,
+    ),
+  ])
+    testWidgets('the targets say whether the VPN leaves addresses out: $name', (
+      tester,
+    ) async {
+      final saved = TunnelSettings(
+        xrayTunEnabled: vpn,
+        blockWithoutVPN: killSwitch,
+        perAppMode: 'bypass',
+        perAppProcesses: const ['/usr/bin/curl'],
+      );
+      await pumpTargets(
+        tester,
+        settings: saved,
+        servers: const [],
+        draft: PerAppRoutingDraft(saved)
+          ..settings = saved.copyWith(
+            includedRoutes: included,
+            excludedRoutes: excluded,
+            includeAllNetworks: allNetworks,
+          ),
+      );
+      expect(find.text(narrowedText), said ? findsOneWidget : findsNothing);
+    });
 
   test('profile OS validation rejects foreign paths even with a local tag', () {
     for (final (platform, paths) in [
@@ -2172,7 +2357,7 @@ void main() {
           ssh: 'node:gone',
         },
       ),
-      servers: const [('de-1', 'DE-Vision', 'Daily')],
+      servers: const [('de-1', 'DE-Vision', 'Daily', 'vless')],
       connections: [
         sentThrough(1, curl, 'elarni-app-0'),
         sentThrough(2, curl, 'elarni-app-9f86d081884c7d65'),
@@ -2212,6 +2397,126 @@ void main() {
     await tester.pumpAndSettle();
   });
 
+  // A save applies to the running tunnel at once; a connection it routed
+  // before went where the rules saved then sent it, which the list does not
+  // know. The page keeps that while the editor is closed and opened again.
+  testWidgets('a connection from before its target changed names no server', (
+    tester,
+  ) async {
+    await tester.binding.setSurfaceSize(const Size(1000, 1800));
+    addTearDown(() => tester.binding.setSurfaceSize(null));
+    final messenger = tester.binding.defaultBinaryMessenger;
+    messenger.setMockMethodCallHandler(
+      DesktopIntegration.channel,
+      (call) async => call.method == 'routingApplications' ? [] : null,
+    );
+    addTearDown(
+      () =>
+          messenger.setMockMethodCallHandler(DesktopIntegration.channel, null),
+    );
+    const curl = '/usr/bin/curl';
+    var settings = const TunnelSettings(
+      xrayTunEnabled: true,
+      perAppMode: 'bypass',
+      perAppProcesses: [curl],
+      perAppTargets: {curl: 'node:de-1'},
+    );
+    // The page's draft, as the settings screen keeps it.
+    final draft = PerAppRoutingDraft(settings);
+    Map<String, Object?> routed(int key, DateTime time, String outbound) => {
+      ...sentThrough(key, curl, outbound),
+      'time': time.millisecondsSinceEpoch,
+    };
+    final connections = [
+      routed(
+        1,
+        DateTime.now().subtract(const Duration(minutes: 5)),
+        'elarni-app-1111111111111111',
+      ),
+    ];
+    var open = true;
+    late StateSetter page;
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(
+          body: StatefulBuilder(
+            builder: (context, setState) {
+              page = setState;
+              return SingleChildScrollView(
+                child: open
+                    ? PerAppRoutingEditor(
+                        settings: settings,
+                        draft: draft,
+                        windows: false,
+                        linux: true,
+                        servers: const [
+                          ('de-1', 'DE-Vision', 'Daily', 'vless'),
+                          ('nl-1', 'NL-1', 'Daily', 'vless'),
+                        ],
+                        readConnections:
+                            ({int epoch = 0, int after = 0}) async =>
+                                RecentConnections.fromMap({
+                                  'epoch': 1,
+                                  'seq': connections.length,
+                                  'connections': connections,
+                                }),
+                        // As the settings screen saves: the draft follows.
+                        onSave: (value) async => page(() {
+                          settings = value;
+                          draft.reset(value);
+                        }),
+                      )
+                    : const SizedBox(),
+              );
+            },
+          ),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    Future<void> openConnections() async {
+      await tester.tap(find.byKey(const Key('per-app-connections')));
+      await tester.pumpAndSettle();
+    }
+
+    await openConnections();
+    await expectRoute(tester, 1, 'Through DE-Vision · Per-app rule');
+    await tester.tap(find.text('Done'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const Key('per-app-target:$curl')));
+    await tester.pumpAndSettle();
+    await tester.tap(find.widgetWithText(MenuItemButton, 'Server · NL-1').last);
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Save changes'));
+    await tester.pumpAndSettle();
+    expect(settings.perAppTargets, {curl: 'node:nl-1'});
+    page(() => open = false);
+    await tester.pumpAndSettle();
+    page(() => open = true);
+    await tester.pumpAndSettle();
+    connections.add(
+      routed(
+        2,
+        DateTime.now().add(const Duration(minutes: 5)),
+        'elarni-app-2222222222222222',
+      ),
+    );
+    await openConnections();
+    await expectRoute(tester, 2, 'Through NL-1 · Per-app rule');
+    await expectRoute(tester, 1, 'Through a server · Per-app rule');
+    for (final name in ['DE-Vision', 'NL-1']) {
+      expect(
+        find.descendant(
+          of: find.byKey(const Key('per-app-connection-1')),
+          matching: find.textContaining(name),
+        ),
+        findsNothing,
+      );
+    }
+    await tester.tap(find.text('Done'));
+    await tester.pumpAndSettle();
+  });
+
   testWidgets('a program named svchost.exe on Linux is added as any other', (
     tester,
   ) async {
@@ -2234,6 +2539,136 @@ void main() {
       '/usr/bin/curl',
       '/home/u/bin/svchost.exe',
     ]);
+  });
+
+  // Only Windows's own host runs its services: a program called svchost.exe
+  // in another folder, such as a disguised one to block, is added by its
+  // path. The core may name the host without ".exe".
+  testWidgets('only the svchost.exe in Windows\'s folder is the service host', (
+    tester,
+  ) async {
+    const elsewhere = r'C:\Users\u\AppData\Local\svchost.exe';
+    TunnelSettings? saved;
+    await showConnections(
+      tester,
+      windows: true,
+      listed: ['service:DoSvc'],
+      connections: [
+        hostEntry(1, path: elsewhere, name: 'svchost.exe'),
+        hostEntry(2, path: r'D:\Windows\System32\svchost.exe'),
+        hostEntry(3, name: 'svchost'),
+        hostEntry(4, name: 'SVCHOST.EXE'),
+        hostEntry(5, path: r'C:/windows/SysWOW64/svchost.exe'),
+      ],
+      onSave: (value) => saved = value,
+    );
+    // The newest row leads the list.
+    for (final (key, host) in [
+      (5, true),
+      (4, true),
+      (3, true),
+      (2, false),
+      (1, false),
+    ]) {
+      final row = await shownRow(tester, key);
+      expect(
+        find.descendant(of: row, matching: find.text(serviceHostText)),
+        host ? findsOneWidget : findsNothing,
+        reason: 'row $key',
+      );
+      expect(
+        find.byKey(Key('per-app-add-connection-$key')),
+        host ? findsNothing : findsOneWidget,
+        reason: 'row $key',
+      );
+    }
+    await tester.tap(find.byKey(const Key('per-app-add-connection-1')));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Done'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Save changes'));
+    await tester.pumpAndSettle();
+    expect(saved!.perAppProcesses, ['service:DoSvc', elsewhere]);
+  });
+
+  // A rule for the host's program, saved before Recent connections stopped
+  // adding it or written by hand, takes every Windows service: the rows it
+  // takes say so.
+  for (final (rule, rows) in [
+    (
+      r'C:\Windows\System32\svchost.exe',
+      [
+        (hostEntry(1, path: r'C:\Windows\System32\svchost.exe'), true),
+        (
+          hostEntry(
+            2,
+            path: r'C:\Windows\System32\svchost.exe',
+            name: 'svchost.exe',
+            app: 'service:Dnscache',
+          ),
+          true,
+        ),
+        (hostEntry(3, path: r'C:\Users\u\svchost.exe'), false),
+      ],
+    ),
+    (
+      'svchost',
+      [
+        (hostEntry(1, path: r'c:\windows\system32\svchost.exe'), true),
+        (hostEntry(2, path: r'C:\Users\u\svchost.exe'), false),
+      ],
+    ),
+    (
+      'children:svchost.exe',
+      [(hostEntry(1, path: r'C:\Windows\SysWOW64\svchost.exe'), true)],
+    ),
+  ])
+    testWidgets('a listed service host rule is said to take every service, '
+        'rule: $rule', (tester) async {
+      await showConnections(
+        tester,
+        windows: true,
+        listed: [rule],
+        connections: [for (final (row, _) in rows) row],
+        onSave: (_) {},
+      );
+      // The newest row leads the list.
+      for (final (row, host) in rows.reversed) {
+        final key = row['key'];
+        expect(
+          find.descendant(
+            of: await shownRow(tester, key),
+            matching: find.text(serviceHostText),
+          ),
+          host ? findsOneWidget : findsNothing,
+          reason: 'row $key',
+        );
+      }
+    });
+
+  // A program that a listed app started is named after that app's server,
+  // as its "children:" rule chose.
+  testWidgets('recent connections name the server of the app that started '
+      'a program', (tester) async {
+    const claude = '/usr/bin/claude', node = '/usr/bin/node';
+    await pumpTargets(
+      tester,
+      settings: const TunnelSettings(
+        xrayTunEnabled: true,
+        perAppMode: 'bypass',
+        perAppProcesses: ['children:$claude'],
+        perAppTargets: {'children:$claude': 'node:de-1'},
+      ),
+      servers: const [('de-1', 'DE-Vision', 'Daily', 'vless')],
+      connections: [
+        {...sentThrough(1, node, 'elarni-app-0'), 'via': claude},
+      ],
+    );
+    await tester.tap(find.byKey(const Key('per-app-connections')));
+    await tester.pumpAndSettle();
+    await expectRoute(tester, 1, 'Through DE-Vision · Per-app rule');
+    await tester.tap(find.text('Done'));
+    await tester.pumpAndSettle();
   });
 
   // A listed app that was running before the tunnel keeps connections that
@@ -2920,7 +3355,7 @@ void main() {
                   perAppProcesses: ['RiotClientServices.exe'],
                 ),
                 windows: true,
-                servers: const [('de-1', 'DE-Vision', 'Daily')],
+                servers: const [('de-1', 'DE-Vision', 'Daily', 'vless')],
                 onSave: (_) async {},
                 readConnections: ({int epoch = 0, int after = 0}) async =>
                     throw StateError('not opened'),

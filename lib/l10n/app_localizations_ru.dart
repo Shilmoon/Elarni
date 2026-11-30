@@ -816,7 +816,7 @@ class AppLocalizationsRu extends AppLocalizations {
 
   @override
   String get perAppRoutesNarrowed =>
-      'Список включённых маршрутов сужен: «Блокировать» и целевые серверы действуют только для адресов из этого списка.';
+      'Включённые или исключённые маршруты оставляют часть адресов вне VPN. «Блокировать», сервер и локальный прокси действуют только на трафик, который идёт через VPN. Если профиль маршрутизации использует Fake DNS, соединения по имени тоже идут через VPN.';
 
   @override
   String get targetDirect => 'Напрямую';
@@ -920,6 +920,11 @@ class AppLocalizationsRu extends AppLocalizations {
   @override
   String serverInSubscription(String name, String subscription) {
     return '$name ($subscription)';
+  }
+
+  @override
+  String serverPlace(int place) {
+    return '№ $place';
   }
 
   @override

@@ -204,12 +204,18 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
 - On Windows, Recent connections in Per-app routing no longer offer "Add to list" for a shared
   Windows service host (`svchost.exe`) whose service is not named. The rule it added was the
   host's path, which took every Windows service; the row now says to add the service itself
-  from Add apps. A host named after its one service still adds that service.
+  from Add apps. A host named after its one service still adds that service. Add apps lists such
+  a host only by its services, and a row that a saved rule for the host's program takes says the
+  same. A program named `svchost.exe` outside the Windows folder is added like any other.
 - Desktop per-app routing names the server or local proxy that an app's saved target sent a
-  connection through in Recent connections, where it said only "Through a server". Servers of
-  one name from different subscriptions show the subscription in the target menu, where they
-  were the same choice twice. The editor says when a narrowed Included routes list keeps Block
-  and server targets from applying to other destinations.
+  connection through in Recent connections, where it said only "Through a server", also for a
+  program that a listed app started under its "children:" rule. A connection routed before its
+  app's target last changed keeps the plain wording, as the list does not know where the earlier
+  target sent it. Servers of one name show their subscription in the target menu, then their
+  protocol and their place when those repeat too, where they were the same choice twice. The
+  editor says when Included or Excluded routes keep addresses outside the VPN, where Block,
+  server and local proxy targets do not act; with Block traffic without VPN or Include all
+  networks the VPN takes every address.
 - **Android: Per-app routing opens when its list names an app twice.** A list that repeated an
   app not installed on the phone, from "Load into draft" or an app listed twice and uninstalled
   later, closed Elarni each time the editor opened. Each app is now listed once, a saved list
