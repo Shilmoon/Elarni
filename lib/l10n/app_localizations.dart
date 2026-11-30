@@ -1346,6 +1346,24 @@ abstract class AppLocalizations {
   /// **'Installed and running apps'**
   String get installedAndRunningApps;
 
+  /// No description provided for @perAppGroupApps.
+  ///
+  /// In en, this message translates to:
+  /// **'Apps'**
+  String get perAppGroupApps;
+
+  /// No description provided for @perAppGroupRunning.
+  ///
+  /// In en, this message translates to:
+  /// **'Running'**
+  String get perAppGroupRunning;
+
+  /// No description provided for @perAppGroupServices.
+  ///
+  /// In en, this message translates to:
+  /// **'Services'**
+  String get perAppGroupServices;
+
   /// No description provided for @refreshAppList.
   ///
   /// In en, this message translates to:

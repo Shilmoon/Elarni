@@ -233,13 +233,26 @@ int main() {
     std::printf("PASS installed Microsoft Store apps are listed by package family (%zu here)\n", packaged);
 
     auto lookup = std::make_shared<RoutingApplicationLookup>();
-    bool complete = false, failed = false;
+    bool complete = false, failed = false, running_marked = false, service_marked = false;
     DWORD reply_thread = 0;
     std::string reply_error;
     auto reply = std::make_unique<flutter::MethodResultFunctions<EncodableValue>>(
       [&](const EncodableValue* value) {
         reply_thread = GetCurrentThreadId();
         failed = reply_thread != foreground || value == nullptr;
+        // A program found only running is marked, as this check's own program is; a service never is.
+        const auto* list = value ? std::get_if<flutter::EncodableList>(value) : nullptr;
+        if (list) for (const auto& app : *list) {
+          const auto* map = std::get_if<flutter::EncodableMap>(&app);
+          if (!map) continue;
+          const auto process = map->find(EncodableValue("process"));
+          const auto running = map->find(EncodableValue("running"));
+          const auto* name = process == map->end() ? nullptr : std::get_if<std::string>(&process->second);
+          const auto* flag = running == map->end() ? nullptr : std::get_if<bool>(&running->second);
+          if (!flag || !*flag) continue;
+          running_marked = true;
+          service_marked = service_marked || (name && name->rfind("service:", 0) == 0);
+        }
         complete = true;
       }, [&](const std::string& code, const std::string&, const EncodableValue*) {
         reply_thread = GetCurrentThreadId(); reply_error = code; failed = complete = true;
@@ -262,6 +275,9 @@ int main() {
     Require(icon_calls > 0 && icon_thread != foreground, "running icons were not checked on a worker");
     lookup->Stop();
     std::puts("PASS metadata work is asynchronous and completion returns to the window thread");
+    Require(running_marked, "no program found only running was marked as running");
+    Require(!service_marked, "a service was marked as running");
+    std::puts("PASS programs found only running are marked, services are not");
 
     icon_entered = CreateEventW(nullptr, TRUE, FALSE, nullptr);
     icon_release = CreateEventW(nullptr, TRUE, FALSE, nullptr);
@@ -348,7 +364,7 @@ int main() {
         !IsHiddenStart({"--minimized"}),
         "a start other than the login entry's hides the window");
     std::puts("PASS launch at login starts hidden in the tray only from its own Run value");
-    std::puts("15 native routing metadata checks passed");
+    std::puts("16 native routing metadata checks passed");
   } catch (const std::exception& error) {
     std::fprintf(stderr, "FAIL %s\n", error.what()); return 1;
   } catch (...) { std::fputs("FAIL native routing metadata check\n", stderr); return 1; }

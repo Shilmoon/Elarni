@@ -758,6 +758,15 @@ class AppLocalizationsEn extends AppLocalizations {
   String get installedAndRunningApps => 'Installed and running apps';
 
   @override
+  String get perAppGroupApps => 'Apps';
+
+  @override
+  String get perAppGroupRunning => 'Running';
+
+  @override
+  String get perAppGroupServices => 'Services';
+
+  @override
   String get refreshAppList => 'Refresh app list';
 
   @override

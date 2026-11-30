@@ -9,6 +9,11 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
 - Elarni has a website, <https://elarni.app>. The README links it, shows the desktop and Android
   apps in one screenshot, says in its first line what Elarni is, and names the platforms that have
   a published build.
+- The app list of desktop per-app routing shows one group at a time, with a tab and a count for
+  each: **Apps**, the installed apps, which it opens on; **Running**, programs that run but are not
+  installed apps; and on Windows **Services**. It used to mix them in one A to Z list, with every
+  running Windows service among the apps. A search looks in every group and shows the first one
+  with a match. On Windows an installed app that is running is listed under its Start menu name.
 - For contributors: the Supply chain checks run on a pull request only when it changes the locked
   dependencies, the Go version or the Gradle wrapper, and daily on `main` instead of weekly. A
   newly published advisory used to fail every open pull request, whatever it changed.

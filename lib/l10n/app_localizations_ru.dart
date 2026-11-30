@@ -764,6 +764,15 @@ class AppLocalizationsRu extends AppLocalizations {
   String get installedAndRunningApps => 'Установленные и запущенные приложения';
 
   @override
+  String get perAppGroupApps => 'Приложения';
+
+  @override
+  String get perAppGroupRunning => 'Запущенные';
+
+  @override
+  String get perAppGroupServices => 'Службы';
+
+  @override
   String get refreshAppList => 'Обновить список приложений';
 
   @override

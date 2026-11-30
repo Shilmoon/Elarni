@@ -91,6 +91,11 @@ name, and a rule saved from the copy's path matches its next start.
 The app list shows running programs and installed apps: on Windows the Start menu's
 programs and installed Microsoft Store apps, such as Claude, on macOS the Applications
 folders, and on Linux the apps with a desktop entry. **Choose app file** adds any other program.
+The list shows one group at a time and opens on **Apps**, the installed apps; **Running** holds
+the programs that run but are not installed apps, and on Windows **Services** holds the services.
+Each tab shows how many apps it has. A search looks in every group: when the chosen tab has no
+match, the list shows the first tab that has one, and it is back on the chosen tab once that
+matches again or the search is cleared.
 
 **Presets** under the app list add a group of apps at once: Discord, Telegram, Claude
 (the app with the programs it starts, and Claude Code), Steam with the games it starts,

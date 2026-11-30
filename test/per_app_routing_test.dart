@@ -1611,7 +1611,187 @@ void main() {
     );
     await tester.tap(find.text('Add apps'));
     await tester.pumpAndSettle();
+    // Services have a group of their own in the app list.
+    await tester.tap(find.byKey(const Key('per-app-group:services')));
+    await tester.pumpAndSettle();
     expect(find.text('Windows service'), findsNWidgets(2));
+  });
+
+  // The app list put installed apps, programs that only run and every Windows
+  // service into one list from A to Z. It shows one group at a time, and a
+  // search looks in every group.
+  group('the app list shows one group at a time', () {
+    const notes = r'C:\Apps\Notes.exe', helper = r'C:\Tools\helper.exe';
+    const hosted = <Map<String, Object?>>[
+      {'name': 'Notes', 'process': notes},
+      {'name': 'helper.exe', 'process': helper, 'running': true},
+      {'name': 'Delivery Optimization', 'process': 'service:DoSvc'},
+    ];
+    const settings = TunnelSettings(xrayTunEnabled: true, perAppMode: 'bypass');
+    const names = {
+      'apps': 'Apps',
+      'running': 'Running',
+      'services': 'Services',
+    };
+    Finder chip(String group) => find.byKey(Key('per-app-group:$group'));
+    final search = find.widgetWithText(TextField, 'Search apps');
+    // The names of the rows the list shows, in order.
+    List<String> rows(WidgetTester tester) => [
+      for (final tile in tester.widgetList<CheckboxListTile>(
+        find.byType(CheckboxListTile),
+      ))
+        (tile.title! as Text).data!,
+    ];
+    void expectChip(
+      WidgetTester tester,
+      String group,
+      int count, {
+      required bool selected,
+      bool enabled = true,
+    }) {
+      expect(
+        find.descendant(of: chip(group), matching: find.text(names[group]!)),
+        findsOneWidget,
+        reason: group,
+      );
+      expect(
+        find.descendant(of: chip(group), matching: find.text('$count')),
+        findsOneWidget,
+        reason: group,
+      );
+      final widget = tester.widget<ChoiceChip>(chip(group));
+      expect(widget.selected, selected, reason: group);
+      expect(widget.onSelected != null, enabled, reason: group);
+    }
+
+    Future<void> tap(WidgetTester tester, Finder target) async {
+      await tester.tap(target);
+      await tester.pumpAndSettle();
+    }
+
+    Future<void> enter(WidgetTester tester, String query) async {
+      await tester.enterText(search, query);
+      await tester.pumpAndSettle();
+    }
+
+    testWidgets('it opens on installed apps and counts each group', (
+      tester,
+    ) async {
+      await _showEditor(tester, 'windows', settings, apps: hosted);
+      await _tapAll(tester, ['Add apps']);
+      // Unidentified traffic is no program that runs: it is with the apps.
+      expect(rows(tester), ['Unidentified traffic', 'Notes']);
+      expectChip(tester, 'apps', 2, selected: true);
+      expectChip(tester, 'running', 1, selected: false);
+      expectChip(tester, 'services', 1, selected: false);
+      // The chips name what the list holds.
+      expect(find.text('Installed and running apps'), findsNothing);
+    });
+
+    testWidgets('a chip lists its group only', (tester) async {
+      await _showEditor(tester, 'windows', settings, apps: hosted);
+      await _tapAll(tester, ['Add apps']);
+      await tap(tester, chip('running'));
+      expect(rows(tester), ['helper.exe']);
+      expectChip(tester, 'running', 1, selected: true);
+      expectChip(tester, 'apps', 2, selected: false);
+      await tap(tester, chip('services'));
+      expect(rows(tester), ['Delivery Optimization']);
+      expect(find.text('Windows service'), findsOneWidget);
+      expectChip(tester, 'services', 1, selected: true);
+      expectChip(tester, 'running', 1, selected: false);
+    });
+
+    testWidgets('a search that only another group matches shows that group', (
+      tester,
+    ) async {
+      await _showEditor(tester, 'windows', settings, apps: hosted);
+      await _tapAll(tester, ['Add apps']);
+      await enter(tester, 'delivery');
+      expect(rows(tester), ['Delivery Optimization']);
+      expectChip(tester, 'services', 1, selected: true);
+      expectChip(tester, 'apps', 0, selected: false, enabled: false);
+      expectChip(tester, 'running', 0, selected: false, enabled: false);
+      // The chosen group is back once the search is cleared.
+      await enter(tester, '');
+      expect(rows(tester), ['Unidentified traffic', 'Notes']);
+      expectChip(tester, 'apps', 2, selected: true);
+      expectChip(tester, 'services', 1, selected: false);
+    });
+
+    testWidgets('a search that the chosen group matches stays on it', (
+      tester,
+    ) async {
+      await _showEditor(tester, 'windows', settings, apps: hosted);
+      await _tapAll(tester, ['Add apps']);
+      await tap(tester, chip('running'));
+      // Notes and the helper are both .exe files.
+      await enter(tester, '.exe');
+      expect(rows(tester), ['helper.exe']);
+      expectChip(tester, 'running', 1, selected: true);
+      expectChip(tester, 'apps', 1, selected: false);
+      expectChip(tester, 'services', 0, selected: false, enabled: false);
+    });
+
+    testWidgets('a list of one group has no chips', (tester) async {
+      await _showEditor(
+        tester,
+        'windows',
+        settings,
+        apps: [
+          hosted.first,
+          {'name': 'Mail', 'process': r'C:\Apps\Mail.exe'},
+        ],
+      );
+      await _tapAll(tester, ['Add apps']);
+      expect(find.byType(ChoiceChip), findsNothing);
+      for (final group in names.keys) {
+        expect(chip(group), findsNothing);
+      }
+      expect(find.text('Installed and running apps'), findsOneWidget);
+      expect(rows(tester), ['Unidentified traffic', 'Mail', 'Notes']);
+    });
+
+    testWidgets('Add apps opens on installed apps again', (tester) async {
+      await _showEditor(tester, 'windows', settings, apps: hosted);
+      await _tapAll(tester, ['Add apps']);
+      await tap(tester, chip('services'));
+      expect(rows(tester), ['Delivery Optimization']);
+      await _tapAll(tester, ['Done', 'Add apps']);
+      expect(rows(tester), ['Unidentified traffic', 'Notes']);
+      expectChip(tester, 'apps', 2, selected: true);
+    });
+
+    testWidgets('a row ticked on one chip stays ticked and is saved', (
+      tester,
+    ) async {
+      final saved = await _showEditor(
+        tester,
+        'windows',
+        settings,
+        apps: hosted,
+      );
+      await _tapAll(tester, ['Add apps']);
+      bool? ticked(String name) => tester
+          .widget<CheckboxListTile>(find.widgetWithText(CheckboxListTile, name))
+          .value;
+      await tap(tester, chip('running'));
+      await tap(tester, find.widgetWithText(CheckboxListTile, 'helper.exe'));
+      await tap(tester, chip('services'));
+      expect(ticked('Delivery Optimization'), isFalse);
+      await tap(
+        tester,
+        find.widgetWithText(CheckboxListTile, 'Delivery Optimization'),
+      );
+      await tap(tester, chip('apps'));
+      expect(ticked('Notes'), isFalse);
+      await tap(tester, chip('running'));
+      expect(ticked('helper.exe'), isTrue);
+      await tap(tester, chip('services'));
+      expect(ticked('Delivery Optimization'), isTrue);
+      await _tapAll(tester, ['Done', 'Save changes']);
+      expect(saved()!.perAppProcesses, [helper, 'service:DoSvc']);
+    });
   });
 
   // A listed app that was running before the tunnel keeps connections that

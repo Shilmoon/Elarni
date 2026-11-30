@@ -222,11 +222,15 @@ class MainFlutterWindow: NSWindow, UNUserNotificationCenterDelegate {
 
 /// The apps a per-app rule can name. Not bound to the main thread: the list is made on a background queue.
 private enum RoutingApplications {
-  /// Running apps, the apps of the application directories and the saved rules, by rule.
+  /// Running apps, the apps of the application directories and the saved rules, by rule. A running app
+  /// is marked "running" until an application directory lists it as installed.
   static func list(running: [(url: URL, name: String?)], selected: [String]) -> [[String: Any]] {
     var applications: [String: [String: Any]] = [:]
     for app in running {
-      if let entry = entry(app.url, name: app.name) { applications[entry["process"] as! String] = entry }
+      if var entry = entry(app.url, name: app.name) {
+        entry["running"] = true
+        applications[entry["process"] as! String] = entry
+      }
     }
     // Application directories only; do not walk user documents or app contents.
     for directory in FileManager.default.urls(for: .applicationDirectory, in: .allDomainsMask) {

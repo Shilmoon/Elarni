@@ -284,13 +284,23 @@ class _ProxyDialogState extends State<_ProxyDialog> {
 /// Native metadata is optional. Rules remain usable when an app is not running
 /// or its icon cannot be read, and metadata never enters a routing profile.
 final class _RoutingApp {
-  const _RoutingApp(this.name, this.process, [this.icon, this.suggested]);
+  const _RoutingApp(
+    this.name,
+    this.process, [
+    this.icon,
+    this.suggested,
+    this.running = false,
+  ]);
   final String name, process;
   final Uint8List? icon;
 
   /// The rule the host's app list gives this saved rule's program, when it is
   /// another one, such as the app's folder: "Add to list" saves it.
   final String? suggested;
+
+  /// Whether the host found this program only among the running ones, not
+  /// among the installed apps.
+  final bool running;
 }
 
 /// The rule for traffic whose app the lookup could not find: WSL, virtual
@@ -298,6 +308,10 @@ final class _RoutingApp {
 const unknownOwnerRule = '-1';
 
 enum _AppView { selected, picker, rules, paste, help, connections }
+
+/// The groups of the app list, one shown at a time: installed apps, programs
+/// that are only running, and Windows services.
+enum _AppGroup { apps, running, services }
 
 // Owned by the settings screen, so switching pages does not discard edits.
 // Only this form's fields are merged into the latest saved settings.
@@ -478,6 +492,8 @@ class _PerAppRoutingEditorState extends State<PerAppRoutingEditor> {
   // The open preset and the rules chosen from it.
   String? _preset;
   Set<String>? _presetChosen;
+  // The app list's chosen group; a search can show another one.
+  _AppGroup _group = _AppGroup.apps;
   bool get toolsExpanded => draft.toolsExpanded;
   set toolsExpanded(bool value) => draft.toolsExpanded = value;
 
@@ -653,6 +669,15 @@ class _PerAppRoutingEditorState extends State<PerAppRoutingEditor> {
     return name.endsWith('.app') ? name.substring(0, name.length - 4) : name;
   }
 
+  /// The app list's group of [app]. Unidentified traffic, a chosen file and a
+  /// saved rule that the host did not mark as running are apps.
+  _AppGroup _groupOf(_RoutingApp app) =>
+      innerRule(app.process).startsWith('service:')
+      ? _AppGroup.services
+      : app.running
+      ? _AppGroup.running
+      : _AppGroup.apps;
+
   /// What kind of app a rule names, when its path does not.
   String? _kind(String rule) => _innerKind(innerRule(rule));
 
@@ -711,6 +736,7 @@ class _PerAppRoutingEditorState extends State<PerAppRoutingEditor> {
           suggested is String && suggested.isNotEmpty && suggested != process
               ? suggested
               : null,
+          item['running'] == true,
         ),
       );
     }
@@ -1853,6 +1879,7 @@ class _PerAppRoutingEditorState extends State<PerAppRoutingEditor> {
       onPressed: enabled
           ? () {
               search.clear();
+              _group = _AppGroup.apps; // the list opens on the installed apps
               _show(_AppView.picker);
             }
           : null,
@@ -2108,11 +2135,30 @@ class _PerAppRoutingEditorState extends State<PerAppRoutingEditor> {
         catalog[at] = app;
       }
     }
-    final visible = catalog
+    final matches = catalog
         .where(
           (app) => '${app.name} ${app.process}'.toLowerCase().contains(query),
         )
         .toList();
+    // A search looks in every group. When the chosen group has no match, the
+    // first one that has is shown.
+    final counts = {for (final group in _AppGroup.values) group: 0};
+    for (final app in matches) {
+      counts.update(_groupOf(app), (count) => count + 1);
+    }
+    final present = _AppGroup.values
+        .where((group) => catalog.any((app) => _groupOf(app) == group))
+        .toList();
+    final shown = counts[_group]! > 0
+        ? _group
+        : _AppGroup.values.firstWhere(
+            (group) => counts[group]! > 0,
+            orElse: () => _group,
+          );
+    final grouped = present.length > 1;
+    final visible = grouped
+        ? matches.where((app) => _groupOf(app) == shown).toList()
+        : matches;
     final selected = selections.map(row).toSet();
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
@@ -2141,10 +2187,43 @@ class _PerAppRoutingEditorState extends State<PerAppRoutingEditor> {
           ],
         ),
         const SizedBox(height: 16),
-        Text(
-          l10n.installedAndRunningApps,
-          style: Theme.of(context).textTheme.labelLarge,
-        ),
+        if (grouped)
+          Wrap(
+            spacing: 8,
+            runSpacing: 4,
+            children: [
+              for (final group in present)
+                ChoiceChip(
+                  key: Key('per-app-group:${group.name}'),
+                  selected: group == shown,
+                  label: Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Text(switch (group) {
+                        _AppGroup.apps => l10n.perAppGroupApps,
+                        _AppGroup.running => l10n.perAppGroupRunning,
+                        _AppGroup.services => l10n.perAppGroupServices,
+                      }),
+                      const SizedBox(width: 6),
+                      Text(
+                        '${counts[group]}',
+                        style: Theme.of(context).textTheme.labelSmall?.copyWith(
+                          color: Theme.of(context).colorScheme.onSurfaceVariant,
+                        ),
+                      ),
+                    ],
+                  ),
+                  onSelected: enabled && counts[group]! > 0
+                      ? (_) => setState(() => _group = group)
+                      : null,
+                ),
+            ],
+          )
+        else
+          Text(
+            l10n.installedAndRunningApps,
+            style: Theme.of(context).textTheme.labelLarge,
+          ),
         const SizedBox(height: 8),
         if (loading) const LinearProgressIndicator(),
         SizedBox(
