@@ -3088,6 +3088,11 @@ class AppLocalizationsEn extends AppLocalizations {
       'Backup restored. Refresh subscription and routing data before connecting.';
 
   @override
+  String backupRestoredPerAppTargets(String apps) {
+    return 'These apps were routed through servers the backup does not have: $apps. They follow the routing rules now.';
+  }
+
+  @override
   String get resetElarni => 'Reset Elarni';
 
   @override

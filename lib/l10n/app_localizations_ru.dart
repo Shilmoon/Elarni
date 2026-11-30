@@ -3144,6 +3144,11 @@ class AppLocalizationsRu extends AppLocalizations {
       'Копия восстановлена. Перед подключением обновите подписки и данные маршрутизации.';
 
   @override
+  String backupRestoredPerAppTargets(String apps) {
+    return 'Эти приложения шли через серверы, которых нет в копии: $apps. Теперь они следуют правилам маршрутизации.';
+  }
+
+  @override
   String get resetElarni => 'Сбросить Elarni';
 
   @override

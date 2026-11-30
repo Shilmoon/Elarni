@@ -417,8 +417,11 @@ final class TunnelMethodChannel {
               let disabled = AutomationConfiguration()
               let disabledData = try JSONEncoder().encode(disabled)
               let store = try self.subscriptionStore()
+              let perAppServerIDs = Set(self.settingsStore.current.perAppTargets.values.compactMap {
+                $0.hasPrefix("node:") ? String($0.dropFirst(5)) : nil
+              })
               do {
-                _ = try store.beginBackupRestore(payload)
+                _ = try store.beginBackupRestore(payload, perAppServerIDs: perAppServerIDs)
                 try await self.removeSavedPlan()
                 try Task.checkCancellation()
                 try store.finishBackupRestore()

@@ -271,12 +271,14 @@ struct AppTunnelSettings: Codable, Equatable {
     return true
   }
 
-  /// These settings after a restore renumbered servers; a target the backup lacks stays missing.
+  /// These settings after a restore renumbered servers ([nodeIDs] from the old IDs to the new ones). A
+  /// server target that did not come back follows the routing rules, as after a delete: with no target,
+  /// Bypass would send its app around the VPN.
   func remappingPerAppServers(_ nodeIDs: [String: String]) -> AppTunnelSettings {
     var result = self
     result.perAppTargets = perAppTargets.mapValues { target in
-      guard target.hasPrefix("node:"), let id = nodeIDs[String(target.dropFirst(5))] else { return target }
-      return "node:" + id
+      guard target.hasPrefix("node:") else { return target }
+      return nodeIDs[String(target.dropFirst(5))].map { "node:" + $0 } ?? "routing"
     }
     return result
   }

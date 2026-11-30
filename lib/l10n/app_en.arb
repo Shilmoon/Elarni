@@ -1695,6 +1695,14 @@
     }
   },
   "backupRestored": "Backup restored. Refresh subscription and routing data before connecting.",
+  "backupRestoredPerAppTargets": "These apps were routed through servers the backup does not have: {apps}. They follow the routing rules now.",
+  "@backupRestoredPerAppTargets": {
+    "placeholders": {
+      "apps": {
+        "type": "String"
+      }
+    }
+  },
   "resetElarni": "Reset Elarni",
   "resetElarniHelp": "Saved data cannot be read. Reset sets it aside and starts empty.",
   "resetElarniQuestion": "Reset Elarni?",

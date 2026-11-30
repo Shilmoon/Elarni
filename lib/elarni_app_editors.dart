@@ -719,16 +719,32 @@ extension _HomeEditors on _ElarniHomeState {
     _set(() => _busy = true);
     try {
       var excluded = const <BackupExclusion>[];
+      var moved = const <String>[];
       if (restore) {
+        final before = _settings.perAppTargets;
         await widget.tunnelControl.restoreCatalogBackup(secret);
         await _load();
+        // The rules whose server the backup did not have: the restore gave
+        // them the routing target.
+        moved = [
+          for (final MapEntry(:key, :value) in before.entries)
+            if (value.startsWith('node:') &&
+                _settings.perAppTargets[key] == 'routing')
+              key,
+        ];
       } else {
         excluded = await widget.tunnelControl.exportCatalogBackup(secret);
       }
       if (mounted)
         _set(
           () => _message = restore
-              ? l10n.backupRestored
+              ? [
+                  l10n.backupRestored,
+                  if (moved.isNotEmpty)
+                    l10n.backupRestoredPerAppTargets(
+                      moved.map(perAppRuleName).toSet().join(', '),
+                    ),
+                ].join(' ')
               : _backupLeftOut(excluded) ?? l10n.encryptedBackupSaved,
         );
     } on PlatformException catch (error) {

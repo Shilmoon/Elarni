@@ -59,6 +59,10 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
   reported: the tunnel starts, but that app has no network.
 - A notice that arrives while connecting, such as one for a domain list that is not downloaded
   yet, is no longer cleared when the connection is up.
+- On Windows, Linux and macOS, restoring a backup made on another device keeps an app's per-app
+  server target when the backup has the same server. The target kept this device's old server
+  ID, and every Connect failed with "uses a server that no longer exists". An app whose server the
+  backup does not have follows the routing rules, and the message after the restore names it.
 - For contributors: the path-change burst tests of Hysteria, gRPC and TUIC
   (`TestBurstOfPathChangesRetiresOnceMore`) no longer fail on a runner whose timers run late.
   They sent ten signals over 90% of one check whatever the time taken, and a signal sent after

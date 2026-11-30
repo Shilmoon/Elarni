@@ -180,6 +180,12 @@ from then on. On Windows and Linux, when the address of such a server cannot be 
 tunnel starts, the tunnel starts without it: that app has no network until you reconnect or
 choose another server, and a notice says so.
 
+Per-app settings are not part of a catalog backup; they stay on the device. On Windows, Linux
+and macOS, restoring a backup points an app's server target at the same server from the
+backup, the one with the same configuration, also when the backup was made on another device.
+When the backup does not have that server, the app follows your routing rules, and the message
+after the restore names it.
+
 ## Apps that were running before you connected
 
 A connection an app opened before Elarni connected can keep its old route: Windows keeps

@@ -116,7 +116,8 @@ final class SubscriptionStore {
   private var refreshGenerations: [String: UUID] = [:]
   private let transactionURL: URL
   private var transaction: RefreshTransaction?
-  /// The last restore's server IDs, from the backup's to the new ones.
+  /// The last restore's server IDs, from the backup's to the new ones, and from each server of the
+  /// catalog before it that a per-app target named and the backup brought back under another ID.
   private(set) var restoredNodeIDs: [String: String] = [:]
   var publicationInProgress: Bool { transaction != nil }
   private(set) var publicationRecoveryRequired = false
@@ -1224,7 +1225,9 @@ final class SubscriptionStore {
 
   // The existing durable journal covers both catalog files. All restored IDs
   // and secret references are fresh, so trust decisions cannot carry across.
-  func beginBackupRestore(_ payload: [String: Any]) throws -> [String: Any] {
+  /// [perAppServerIDs] are the servers per-app targets name; one the backup holds under another ID is
+  /// found again by its configuration.
+  func beginBackupRestore(_ payload: [String: Any], perAppServerIDs: Set<String> = []) throws -> [String: Any] {
     guard transaction == nil, !publicationRecoveryRequired, !runtimeReconciliationRequired else { throw SubscriptionError.invalidState }
     let validated = try SubscriptionFeedFetcher.invoke("validateCatalogBackup", ["catalog": payload])
     guard let backup = validated["catalog"] as? [String: Any],
@@ -1235,12 +1238,14 @@ final class SubscriptionStore {
     let previous = catalog
     var sourceIDs: [String: String] = [:], nodeIDs: [String: String] = [:]
     var records: [SubscriptionRecord] = [], refs: [String] = []
+    var outbounds: [String: Data] = [:]
     func restoreNodes(_ rawNodes: [[String: Any]], subscriptionID id: String) throws -> [SubscriptionNode] {
       try rawNodes.map { raw in
         guard let oldNodeID = raw["id"] as? String else { throw SubscriptionError.invalidFeed }
         let node = try parseBackupNode(raw)
         let nodeID = UUID().uuidString.lowercased()
         nodeIDs[oldNodeID] = nodeID
+        outbounds[nodeID] = node.outbound
         let ref = "subscription.\(id).node.\(UUID().uuidString.lowercased())"
         try storeSecret(node.outbound, ref: ref); refs.append(ref)
         let provider = try (raw["providerName"] as? String).map(displayText)
@@ -1283,13 +1288,34 @@ final class SubscriptionStore {
       catalog = SubscriptionCatalog(schemaVersion: 1, subscriptions: records,
         selectedNodeID: (backup["selectedNodeId"] as? String).flatMap { nodeIDs[$0] }, installationID: previous.installationID)
       try saveCatalog()
-      restoredNodeIDs = nodeIDs
+      restoredNodeIDs = nodeIDs.merging(sameServers(perAppServerIDs.subtracting(nodeIDs.keys), previous: previous,
+        outbounds: outbounds)) { backup, _ in backup }
       return snapshot()
     } catch {
       if transaction != nil { try rollbackPublication() }
       else { refs.forEach(deleteSecret) }
       throw error
     }
+  }
+
+  /// For each of [ids] that names a server of [previous], the restored server with its configuration (the
+  /// identity a refresh matches by): the first shown one, else the first hidden one. A server whose
+  /// configuration cannot be read has none.
+  private func sameServers(_ ids: Set<String>, previous: SubscriptionCatalog, outbounds: [String: Data]) -> [String: String] {
+    let old = previous.subscriptions.flatMap(\.allNodes).filter { ids.contains($0.id) }
+    guard !old.isEmpty else { return [:] }
+    var restored: [String: String] = [:]
+    for node in catalog.subscriptions.flatMap(\.nodes) + catalog.subscriptions.flatMap({ $0.hiddenNodes ?? [] }) {
+      guard let data = outbounds[node.id], let identity = try? outboundIdentity(data), restored[identity] == nil else { continue }
+      restored[identity] = node.id
+    }
+    var result: [String: String] = [:]
+    for node in old {
+      guard let data = try? readSecret(ref: node.outboundRef), let identity = try? outboundIdentity(data),
+            let id = restored[identity] else { continue }
+      result[node.id] = id
+    }
+    return result
   }
 
   func finishBackupRestore() throws {

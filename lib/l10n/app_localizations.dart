@@ -5228,6 +5228,12 @@ abstract class AppLocalizations {
   /// **'Backup restored. Refresh subscription and routing data before connecting.'**
   String get backupRestored;
 
+  /// No description provided for @backupRestoredPerAppTargets.
+  ///
+  /// In en, this message translates to:
+  /// **'These apps were routed through servers the backup does not have: {apps}. They follow the routing rules now.'**
+  String backupRestoredPerAppTargets(String apps);
+
   /// No description provided for @resetElarni.
   ///
   /// In en, this message translates to:

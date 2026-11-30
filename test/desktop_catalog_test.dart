@@ -414,6 +414,205 @@ void main() {
     },
   );
 
+  // Per-app settings stay on the device, so a backup made on another catalog
+  // holds none of the IDs their server targets name. Such a target kept its
+  // old ID, and every Connect failed, although the same server came back.
+  group('a restore of a backup made elsewhere', () {
+    CatalogMap node(String id, String host) => {
+      'id': id,
+      'name': id,
+      'format': 'xrayProfile',
+      'config': {
+        'outbounds': [
+          {
+            'protocol': 'vless',
+            'settings': {'address': host, 'port': 443},
+          },
+        ],
+      },
+    };
+    CatalogMap source(
+      String id,
+      List<CatalogMap> nodes, [
+      List<CatalogMap> hidden = const [],
+    ]) => {
+      'id': id,
+      'name': id,
+      'status': 'ready',
+      'metadata': {'hideURL': false},
+      'nodes': nodes,
+      'hiddenNodes': hidden,
+    };
+    var identities = 0;
+    DesktopCatalog catalogOf(
+      List<CatalogMap> sources, [
+      Map<String, String> targets = const {},
+    ]) => DesktopCatalog(
+      {
+        ...DesktopCatalog.empty(),
+        'subscriptions': sources,
+        'settings': TunnelSettings(
+          xrayTunEnabled: true,
+          perAppMode: 'bypass',
+          perAppProcesses: targets.keys.toList(),
+          perAppTargets: targets,
+        ).toMap(),
+      },
+      (method, payload) async => throw StateError(method),
+      (operation, payload) => switch (operation) {
+        'catalogIdentity' => () {
+          identities++;
+          // As the core refuses a configuration it cannot read.
+          if (jsonEncode(payload).contains('broken.example'))
+            throw desktopError('invalid_routing');
+          return {'identity': jsonEncode(payload)};
+        }(),
+        _ => throw StateError(operation),
+      },
+    );
+    String restoredID(DesktopCatalog catalog, String name) =>
+        [
+              for (final source in catalog.sources) ...[
+                ...catalogList(source['nodes']),
+                ...catalogList(source['hiddenNodes'] ?? []),
+              ],
+            ].singleWhere((node) => node['name'] == name)['id']!
+            as String;
+
+    test('points a per-app target at the same server from the backup', () {
+      final device = catalogOf(
+        [
+          source('mine', [
+            node('device-a', 'a.example'),
+            node('device-h', 'h.example'),
+          ]),
+        ],
+        {
+          'telegram.exe': 'node:device-a',
+          'game.exe': 'node:device-h',
+          'mail.exe': 'direct',
+        },
+      );
+      // The same servers under other IDs: a.example hidden in the first
+      // subscription and shown twice in the second, h.example only hidden.
+      final backup = catalogOf([
+        source(
+          'first',
+          [node('other-c', 'c.example')],
+          [node('other-a-hidden', 'a.example'), node('other-h', 'h.example')],
+        ),
+        source('second', [
+          node('other-a', 'a.example'),
+          node('other-a-copy', 'a.example'),
+        ]),
+      ]).backup().document;
+      device.restoreBackup(backup);
+      final targets = device.settings.perAppTargets;
+      // The first shown server with that configuration, before hidden ones.
+      expect(targets['telegram.exe'], 'node:${restoredID(device, 'other-a')}');
+      // A server only hidden in the backup is taken when no shown one has it.
+      expect(targets['game.exe'], 'node:${restoredID(device, 'other-h')}');
+      expect(targets['mail.exe'], 'direct');
+      expect(device.settings.perAppProcesses, [
+        'telegram.exe',
+        'game.exe',
+        'mail.exe',
+      ]);
+    });
+
+    test('of the device itself follows the backup\'s IDs as before, '
+        'comparing no configurations', () {
+      final catalog = catalogOf(
+        [
+          source(
+            'mine',
+            [node('device-a', 'a.example')],
+            [node('device-h', 'h.example')],
+          ),
+        ],
+        {
+          'telegram.exe': 'node:device-a',
+          'game.exe': 'node:device-h',
+          'mail.exe': 'direct',
+        },
+      );
+      final backup = catalog.backup().document;
+      identities = 0;
+      catalog.restoreBackup(backup);
+      expect(catalog.settings.perAppTargets, {
+        'telegram.exe': 'node:${restoredID(catalog, 'device-a')}',
+        'game.exe': 'node:${restoredID(catalog, 'device-h')}',
+        'mail.exe': 'direct',
+      });
+      expect(identities, 0);
+    });
+
+    // A rule left on a server that is not there failed every Connect; with no
+    // target at all, Bypass would send its app around the VPN.
+    test('gives the routing target to an app whose server the backup does '
+        'not have, or that named none', () {
+      final device = catalogOf(
+        [
+          source('mine', [
+            node('device-a', 'a.example'),
+            node('device-b', 'b.example'),
+          ]),
+        ],
+        {
+          'telegram.exe': 'node:device-a',
+          'browser.exe': 'node:device-b',
+          'steam.exe': 'node:missing-before',
+          'mail.exe': 'direct',
+        },
+      );
+      final backup = catalogOf([
+        source('other', [node('other-a', 'a.example')]),
+      ]).backup().document;
+      device.restoreBackup(backup);
+      expect(device.settings.perAppTargets, {
+        'telegram.exe': 'node:${restoredID(device, 'other-a')}',
+        // The backup has no b.example.
+        'browser.exe': 'routing',
+        // This server was gone before the restore.
+        'steam.exe': 'routing',
+        'mail.exe': 'direct',
+      });
+      expect(device.settings.perAppProcesses, [
+        'telegram.exe',
+        'browser.exe',
+        'steam.exe',
+        'mail.exe',
+      ]);
+    });
+
+    test('a configuration the core cannot read matches no server, and the '
+        'restore goes on', () {
+      final device = catalogOf(
+        [
+          source('mine', [
+            node('device-a', 'a.example'),
+            node('device-x', 'broken.example'),
+          ]),
+        ],
+        {'telegram.exe': 'node:device-a', 'game.exe': 'node:device-x'},
+      );
+      // It stands first, so a failure on it would also hide the server after
+      // it.
+      final backup = catalogOf([
+        source('other', [
+          node('other-x', 'broken.example'),
+          node('other-a', 'a.example'),
+        ]),
+      ]).backup().document;
+      device.restoreBackup(backup);
+      expect(device.settings.perAppTargets, {
+        'telegram.exe': 'node:${restoredID(device, 'other-a')}',
+        'game.exe': 'routing',
+      });
+      expect(device.settings.perAppProcesses, ['telegram.exe', 'game.exe']);
+    });
+  });
+
   // Connect names the apps whose server is gone, so the user knows which rule
   // to fix; the rules travel in the error's details, the text stays English.
   test('a per-app server that is gone names its rules in the error', () {

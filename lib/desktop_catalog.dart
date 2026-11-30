@@ -306,6 +306,14 @@ final class DesktopCatalog {
     final sourceIDs = <String, String>{},
         nodeIDs = <String, String>{},
         routeIDs = <String, String>{};
+    // A per-app target can name a server of this catalog that the backup
+    // holds under another ID; its configuration finds it again below.
+    final previous = [
+      for (final source in sources) ...[
+        ...catalogList(source['nodes']),
+        ...catalogList(source['hiddenNodes'] ?? []),
+      ],
+    ];
     data['subscriptions'] = <Object?>[];
     data['profiles'] = <Object?>[];
     data['assignments'] = <String, Object?>{};
@@ -437,10 +445,48 @@ final class DesktopCatalog {
     // Per-app server targets name servers by ID, which the restore renumbered.
     final settings = catalogMap(data['settings'] ?? {});
     if (settings['perAppTargets'] case final Map targets) {
+      // A server's configuration, or null where the core cannot read it:
+      // such a server matches none, and the restore goes on.
+      String? identity(CatalogMap node) {
+        try {
+          final value = domain(
+            'catalogIdentity',
+            catalogMap(node['config']),
+          )['identity'];
+          return value is String ? '${node['format']}\n$value' : null;
+        } on Object {
+          return null;
+        }
+      }
+
+      // Each restored configuration's server: the first shown one, else the
+      // first hidden one. Built only when a target needs it.
+      Map<String, String>? restored;
+      String? sameServer(String id) {
+        final old = previous.where((node) => node['id'] == id).firstOrNull;
+        final key = old == null ? null : identity(old);
+        if (key == null) return null;
+        if (restored == null) {
+          final found = restored = <String, String>{};
+          for (final list in ['nodes', 'hiddenNodes'])
+            for (final source in sources)
+              for (final node in catalogList(source[list] ?? []))
+                if (identity(node) case final same?)
+                  found.putIfAbsent(same, () => node['id']! as String);
+        }
+        return restored![key];
+      }
+
+      // A target that names no restored server follows the routing rules, as
+      // after a delete: with none, Bypass would send its app around the VPN.
+      String placed(String id) => switch (nodeIDs[id] ?? sameServer(id)) {
+        final String found => 'node:$found',
+        null => 'routing',
+      };
       settings['perAppTargets'] = {
         for (final MapEntry(:key, :value) in targets.entries)
           key: value is String && value.startsWith('node:')
-              ? 'node:${nodeIDs[value.substring(5)] ?? value.substring(5)}'
+              ? placed(value.substring(5))
               : value,
       };
       data['settings'] = settings;

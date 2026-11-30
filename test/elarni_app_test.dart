@@ -3010,6 +3010,73 @@ void main() {
     });
   });
 
+  // A restore gives the routing target to an app whose server the backup does
+  // not have; the message names it, so the user knows which rule changed.
+  testWidgets('a restore names the apps whose per-app server it did not bring '
+      'back', (tester) async {
+    const restored =
+        'Backup restored. Refresh subscription and routing data before '
+        'connecting.';
+    final control = _RestoringControl()
+      ..settings = const TunnelSettings(
+        xrayTunEnabled: true,
+        perAppMode: 'bypass',
+        perAppProcesses: [
+          'C:/Apps/Telegram/telegram.exe',
+          'children:game.exe',
+          'steam.exe',
+          'C:/Apps/Mail/mail.exe',
+        ],
+        perAppTargets: {
+          'C:/Apps/Telegram/telegram.exe': 'node:a',
+          'children:game.exe': 'node:b',
+          'steam.exe': 'node:c',
+          'C:/Apps/Mail/mail.exe': 'direct',
+        },
+      );
+    control.restored = control.settings.copyWith(
+      perAppTargets: {
+        'C:/Apps/Telegram/telegram.exe': 'node:restored-a',
+        'children:game.exe': 'routing',
+        'steam.exe': 'routing',
+        'C:/Apps/Mail/mail.exe': 'direct',
+      },
+    );
+    await pumpApp(tester, control, windows: true);
+    await openSettings(tester);
+    await selectCategory(tester, SettingsCategory.backup);
+    Future<void> restore() async {
+      final button = find.widgetWithText(OutlinedButton, 'Restore');
+      await tester.ensureVisible(button);
+      await tester.tap(button);
+      await tester.pumpAndSettle();
+      await tester.enterText(
+        find.descendant(
+          of: find.byType(AlertDialog),
+          matching: find.byType(TextField),
+        ),
+        'synthetic backup password',
+      );
+      await tester.tap(find.text('Choose backup and restore'));
+      await tester.pumpAndSettle();
+    }
+
+    await restore();
+    expect(
+      find.text(
+        '$restored These apps were routed through servers the backup does not '
+        'have: game.exe, steam.exe. They follow the routing rules now.',
+      ),
+      findsOneWidget,
+    );
+    // The window holds the restored targets: a restore that changes nothing
+    // names no app, where the targets from before the first one would.
+    await restore();
+    expect(control.restoredPasswords, hasLength(2));
+    expect(find.text(restored), findsOneWidget);
+    expect(tester.takeException(), isNull);
+  });
+
   testWidgets('the Import button says Importing only while importing', (
     tester,
   ) async {
@@ -3762,6 +3829,19 @@ final class _UnreadableStore extends FakeTunnelControl {
   Future<SubscriptionSnapshot> restoreCatalogBackup(String password) async {
     await super.restoreCatalogBackup(password);
     if (restoreError case final error?) throw error;
+    return snapshot;
+  }
+}
+
+/// A restore that renumbers servers as the platforms do: it leaves the
+/// settings [restored].
+final class _RestoringControl extends FakeTunnelControl {
+  TunnelSettings? restored;
+
+  @override
+  Future<SubscriptionSnapshot> restoreCatalogBackup(String password) async {
+    await super.restoreCatalogBackup(password);
+    if (restored case final value?) settings = value;
     return snapshot;
   }
 }
