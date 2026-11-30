@@ -5,6 +5,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/xtls/xray-core/common"
@@ -102,10 +103,12 @@ type DefaultDispatcher struct {
 	fdns   dns.FakeDNSEngine
 	recent recentConnections
 	quic   quicNames
-	// Elarni: the open connections that per-app rules routed, and the lock that one check of them
-	// against changed rules holds; dispatch does not take it (open_connections.go).
-	open      openConnections
-	rerouting sync.Mutex
+	// Elarni: the open connections that the router routed, the lock that one check of them
+	// against changed rules holds, and the number of such checks begun; dispatch takes the lock
+	// only for a connection that a check may have missed (open_connections.go).
+	open       openConnections
+	rerouting  sync.Mutex
+	generation atomic.Uint64
 }
 
 func init() {
@@ -498,6 +501,8 @@ func (d *DefaultDispatcher) routedDispatch(ctx context.Context, link *transport.
 	inTag := routingLink.GetInboundTag()
 	isPickRoute := 0
 	ruleTag := ""
+	// Elarni: read before the rules are, so that a change of them that comes in between is seen.
+	generation := d.generation.Load()
 	if forcedOutboundTag := session.GetForcedOutboundTagFromContext(ctx); forcedOutboundTag != "" {
 		ctx = session.SetForcedOutboundTagToContext(ctx, "")
 		if h := d.ohm.GetHandler(forcedOutboundTag); h != nil {
@@ -565,9 +570,10 @@ func (d *DefaultDispatcher) routedDispatch(ctx context.Context, link *transport.
 
 	if decision, ok := routingLink.(*routing_session.Context); ok {
 		d.recent.record(uint32(c.IDFromContext(ctx)), decision, destination, handler, ruleTag)
-		// Elarni: a live per-app change ends the open connections whose per-app decision it changes.
-		if strings.HasPrefix(ruleTag, perAppRulePrefix) {
-			d.dispatchPerApp(ctx, decision, handler, link)
+		// Elarni: a live per-app change ends the open connections whose route it moves. Only the
+		// router's decisions are kept: a platform's detour does not follow the rules.
+		if d.router != nil && isPickRoute != 1 {
+			d.dispatchTracked(ctx, decision, generation, strings.HasPrefix(ruleTag, perAppRulePrefix), handler, link)
 			return
 		}
 	}

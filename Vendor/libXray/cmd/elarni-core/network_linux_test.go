@@ -226,8 +226,11 @@ func TestLinuxFirewallKeepsOlderConnectionsOnlyWithAPerAppGate(t *testing.T) {
 		"add chain inet rv0123456789ab older { type route hook output priority mangle - 1; policy accept; }",
 		`add rule inet rv0123456789ab older meta l4proto tcp ct mark 0 tcp flags & (syn | ack) == syn ct mark set 1381367810 comment "elarni older"`,
 		"add rule inet rv0123456789ab older meta l4proto tcp ct mark 0 ct mark set 1381367811",
-		`add rule inet rv0123456789ab older ct mark 1381367811 meta mark 0 oifname "rv0123456789ab" ip saddr != 198.51.100.252/30 meta mark set 1381379809`,
-		`add rule inet rv0123456789ab older ct mark 1381367811 meta mark 0 oifname "rv0123456789ab" ip6 saddr != fd76:6f75:7465::/126 meta mark set 1381379809`,
+		// 200.1: only a connection the mover left outside the tunnel takes the core's mark.
+		"add set inet rv0123456789ab older4 { type ipv4_addr . inet_service . ipv4_addr . inet_service; }",
+		`add rule inet rv0123456789ab older ct mark 1381367811 meta mark 0 oifname "rv0123456789ab" ip saddr != 198.51.100.252/30 ip saddr . tcp sport . ip daddr . tcp dport @older4 meta mark set 1381379809`,
+		"add set inet rv0123456789ab older6 { type ipv6_addr . inet_service . ipv6_addr . inet_service; }",
+		`add rule inet rv0123456789ab older ct mark 1381367811 meta mark 0 oifname "rv0123456789ab" ip6 saddr != fd76:6f75:7465::/126 ip6 saddr . tcp sport . ip6 daddr . tcp dport @older6 meta mark set 1381379809`,
 	}, "\n") + "\n"
 	for _, protected := range [][]netip.Prefix{nil, {netip.MustParsePrefix("0.0.0.0/0")}} {
 		for _, answerInbound := range []bool{false, true} {
@@ -251,6 +254,80 @@ func TestLinuxFirewallKeepsOlderConnectionsOnlyWithAPerAppGate(t *testing.T) {
 	for _, gateway := range []string{share.TunGateway4, share.TunGateway6} {
 		if prefix := netip.MustParsePrefix(gateway).Masked().String(); !strings.Contains(want, " saddr != "+prefix+" ") {
 			t.Errorf("the tunnel's addresses %s are not left out", prefix)
+		}
+	}
+}
+
+// 200.1: the older sets hold what the mover left outside the tunnel, as the packets this host sends
+// on it carry them: its own address and port, then its peer's. A dual-stack socket's IPv4
+// connection is an IPv4 one; a zone, a repeat and a family mix are left out. Install and a restore
+// write them with the firewall, a pass replaces them in one transaction.
+func TestLinuxOlderSetsHoldTheConnectionsTheMoverLeftOutside(t *testing.T) {
+	network := linuxNetwork{Name: "rv0123456789ab", Mark: 0x52562ee1, DNSPort: 35123, KeepOlder: true}
+	connection := func(local, remote string) xnet.TCPConnection {
+		return xnet.TCPConnection{Local: netip.MustParseAddrPort(local), Remote: netip.MustParseAddrPort(remote)}
+	}
+	got := network.olderElements([]xnet.TCPConnection{
+		connection("192.0.2.2:50000", "203.0.113.9:443"),
+		connection("[::ffff:192.0.2.2]:22", "[::ffff:198.51.100.7]:61000"),
+		connection("[2001:db8::2]:50001", "[2001:db8:5::1]:443"),
+		connection("[fe80::1%eth0]:50002", "[fe80::2%eth0]:22"),
+		connection("192.0.2.2:50000", "203.0.113.9:443"),
+		connection("[::ffff:192.0.2.2]:50003", "[2001:db8:5::1]:443"),
+	})
+	want := "add element inet rv0123456789ab older4 { 192.0.2.2 . 50000 . 203.0.113.9 . 443, 192.0.2.2 . 22 . 198.51.100.7 . 61000 }\n" +
+		"add element inet rv0123456789ab older6 { 2001:db8::2 . 50001 . 2001:db8:5::1 . 443, fe80::1 . 50002 . fe80::2 . 22 }\n"
+	if got != want {
+		t.Fatalf("elements:\n%s\nwant:\n%s", got, want)
+	}
+	if got := network.olderElements(nil); got != "" {
+		t.Fatalf("no connections gave %q", got)
+	}
+	// Without KeepOlder there are no sets to write.
+	if err := (linuxNetwork{Name: network.Name}).keepOlder([]xnet.TCPConnection{connection("192.0.2.2:50000", "203.0.113.9:443")}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// 200.3: with a strict IPv4 reverse-path filter a kept connection's replies are dropped, as their
+// route points into the tunnel, so KeepOlder stays off. The kernel takes the higher of all's and the
+// interface's value: 2 (loose) on either side is not strict, 1 is unless the other side is 2.
+func TestLinuxStrictReversePathTakesTheHigherValue(t *testing.T) {
+	for _, test := range []struct {
+		all, iface string
+		want       bool
+	}{
+		{"0\n", "0\n", false},
+		{"1\n", "0\n", true},
+		{"0\n", "1\n", true},
+		{"1\n", "1\n", true},
+		{"2\n", "1\n", false},
+		{"1\n", "2\n", false},
+		{"0\n", "2\n", false},
+		{"", "0\n", true},
+		{"0\n", "unreadable", true},
+	} {
+		read := func(path string) ([]byte, error) {
+			value := map[string]string{"/proc/sys/net/ipv4/conf/all/rp_filter": test.all, "/proc/sys/net/ipv4/conf/eth0/rp_filter": test.iface}[path]
+			if value == "unreadable" {
+				return nil, os.ErrPermission
+			}
+			return []byte(value), nil
+		}
+		if got := linuxStrictReversePath(read, "eth0"); got != test.want {
+			t.Errorf("all %q, eth0 %q: strict %t, want %t", test.all, test.iface, got, test.want)
+		}
+	}
+	// No interface, or a name that is none, counts as strict; a VLAN's name, with a dot, is read.
+	read := func(path string) ([]byte, error) {
+		if path == "/proc/sys/net/ipv4/conf/eth0.5/rp_filter" {
+			return []byte("1\n"), nil
+		}
+		return []byte("0\n"), nil
+	}
+	for iface, want := range map[string]bool{"": true, "..": true, "../all": true, "eth0.5": true, "eth0.6": false} {
+		if got := linuxStrictReversePath(read, iface); got != want {
+			t.Errorf("interface %q: strict %t, want %t", iface, got, want)
 		}
 	}
 }
@@ -625,7 +702,9 @@ type linuxPaths struct {
 	answers  func(connection net.Conn) error
 	answered func(network, target string) error
 	// tunnel puts in a network whose tunnel leads to the namespace beyond it, as tun0 there.
-	tunnel func(policy *share.WindowsRoutePolicy, keepOlder bool) (linuxNetwork, int)
+	// older, with keepOlder, are the connections the firewall keeps outside the tunnel from the
+	// start, as the worker's xray.OpenedOutside.
+	tunnel func(policy *share.WindowsRoutePolicy, keepOlder bool, older ...xnet.TCPConnection) (linuxNetwork, int)
 	remove func(network linuxNetwork, index int)
 }
 
@@ -798,12 +877,15 @@ func newLinuxPaths(t *testing.T) linuxPaths {
 	}
 	// The tunnel leads to the namespace beyond it; from there the way back to the host's tunnel
 	// address and to the container is through the tunnel.
-	tunnel := func(policy *share.WindowsRoutePolicy, keepOlder bool) (linuxNetwork, int) {
+	tunnel := func(policy *share.WindowsRoutePolicy, keepOlder bool, older ...xnet.TCPConnection) (linuxNetwork, int) {
 		network, err := reserveLinuxNetwork()
 		if err != nil {
 			t.Fatal(err)
 		}
 		network.KeepOlder = keepOlder
+		if keepOlder {
+			network.older = &linuxOlder{connections: older}
+		}
 		attrs := netlink.NewLinkAttrs()
 		attrs.Name = network.Name
 		if err := netlink.LinkAdd(&netlink.Veth{LinkAttrs: attrs, PeerName: "tun0", PeerNamespace: netlink.NsFd(beyond)}); err != nil {
@@ -1037,8 +1119,8 @@ func TestLinuxKeepsConnectionsOpenedBeforeAPerAppTunnel(t *testing.T) {
 		return connection
 	}
 	// What beyond the tunnel answers the host's physical address goes back through the tunnel.
-	tunnel := func(keepOlder bool) (linuxNetwork, int) {
-		network, index := paths.tunnel(&share.WindowsRoutePolicy{IncludedRoutes: []string{"0.0.0.0/0", "::/0"}}, keepOlder)
+	tunnel := func(keepOlder bool, older ...xnet.TCPConnection) (linuxNetwork, int) {
+		network, index := paths.tunnel(&share.WindowsRoutePolicy{IncludedRoutes: []string{"0.0.0.0/0", "::/0"}}, keepOlder, older...)
 		enter(paths.beyond)
 		route(address("tun0"), "203.0.113.0/24", paths.tunAddress.String())
 		enter(paths.host)
@@ -1081,11 +1163,22 @@ func TestLinuxKeepsConnectionsOpenedBeforeAPerAppTunnel(t *testing.T) {
 		t.Fatal("the client's session before the tunnel:", err)
 	}
 	defer session.Close()
-	network, index = tunnel(true)
+	// 200.1: these three are the ones the mover left outside the tunnel. A fourth it did not (its
+	// program unknown, as an NFS mount's, or not reset) goes into the tunnel as without a gate.
+	unowned := open(far + ":2227")
+	host := func(connection net.Conn) xnet.TCPConnection {
+		return xnet.TCPConnection{Local: connection.LocalAddr().(*net.TCPAddr).AddrPort(), Remote: connection.RemoteAddr().(*net.TCPAddr).AddrPort()}
+	}
+	// The host's end of the client's session.
+	accepted := xnet.TCPConnection{Local: session.RemoteAddr().(*net.TCPAddr).AddrPort(), Remote: session.LocalAddr().(*net.TCPAddr).AddrPort()}
+	network, index = tunnel(true, host(tracked), host(untracked), accepted)
 	for name, connection := range map[string]net.Conn{"tracked": tracked, "picked up mid-stream": untracked, "opened by the client": session} {
 		if err := answers(connection); err != nil {
 			t.Errorf("a connection opened before the tunnel (%s) stopped: %v", name, err)
 		}
+	}
+	if err := answers(unowned); !errors.Is(err, unix.ECONNRESET) {
+		t.Errorf("a connection opened before the tunnel that the mover did not leave outside it: %v, want it reset beyond the tunnel", err)
 	}
 	if listing, err := exec.Command(linuxTool("nft"), "list", "table", "inet", "pickup").Output(); err != nil || !strings.Contains(string(listing), "counter packets ") || strings.Contains(string(listing), "counter packets 0 ") {
 		t.Errorf("conntrack did not pick the untracked connection up mid-stream under the tunnel's firewall: %v\n%s", err, listing)
@@ -1119,8 +1212,9 @@ func TestLinuxKeepsConnectionsOpenedBeforeAPerAppTunnel(t *testing.T) {
 }
 
 // F-09: a session this host accepted before a per-app tunnel stays outside it under the firewall
-// (KeepOlder), and the core's mover keeps it too, also for a program the tunnel takes: its peer
-// reached a service here and would not reconnect through the tunnel. What that program opened
+// (KeepOlder): the core's mover keeps it, also for a program the tunnel takes, and lists it as one
+// the firewall keeps outside the tunnel (200.1). Its peer reached a service here and would not
+// reconnect through the tunnel. What that program opened
 // itself to an address the tunnel now routes is still reset. With answerInbound on and off, and a
 // listener on every address of both families, then on the host's own address.
 func TestLinuxMoverKeepsTheSessionsThisHostAccepted(t *testing.T) {
@@ -1280,8 +1374,9 @@ func TestLinuxListeningAppFixture(t *testing.T) {
 // TestLinuxMoverFixture runs the core's mover in a process of its own, which a test starts in the
 // namespace whose connections it moves: /proc/net shows a process's first thread's. A core whose
 // per-app gate sends every program but a listed one into the tunnel, then one pass of
-// xray.MoveOpenedConnections with the routes into the link ELARNI_LINUX_MOVER names, as the worker
-// runs it; it prints "moved <reset> <kept>".
+// xray.MoveOpenedConnectionsSince with the routes into the link ELARNI_LINUX_MOVER names, whose
+// firewall then keeps what the pass left outside the tunnel, as the worker runs it with KeepOlder;
+// it prints "moved <reset> <kept>".
 func TestLinuxMoverFixture(t *testing.T) {
 	name := os.Getenv("ELARNI_LINUX_MOVER")
 	if name == "" {
@@ -1299,12 +1394,17 @@ func TestLinuxMoverFixture(t *testing.T) {
 		fmt.Println("core", err)
 		os.Exit(3)
 	}
-	var tunnel []netip.Prefix
-	for _, gateway := range []string{share.TunGateway4, share.TunGateway6} {
-		tunnel = append(tunnel, netip.MustParsePrefix(gateway).Masked())
-	}
-	reset, kept := xray.MoveOpenedConnections(tunnel, linuxRoutedInto(name))
+	routed := linuxRoutedInto(name)
+	reset, kept, outside := xray.MoveOpenedConnectionsSince(tunnelPrefixes(), routed, routed, nil)
 	xray.StopXray()
+	if outside == nil {
+		fmt.Println("the pass could not list the connections")
+		os.Exit(4)
+	}
+	if err := (linuxNetwork{Name: name, KeepOlder: true, older: &linuxOlder{}}).keepOlder(outside); err != nil {
+		fmt.Println("keep", err)
+		os.Exit(5)
+	}
 	fmt.Println("moved", reset, kept)
 	os.Exit(0)
 }

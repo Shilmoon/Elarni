@@ -224,8 +224,9 @@ restarts the tunnel.
 
 A connection that is already open is closed when the change gives its app another target: for
 example an app set to Block or moved from Direct to a server, or the apps that are not listed
-when the mode changes. Turning per-app routing off closes most connections open in the tunnel.
-The app reconnects, and its new connection follows the new rules. The connections of apps
+when the mode changes. Turning per-app routing on closes the connections of the apps it gives
+another target, such as an app set to Block; turning it off closes most connections open in the
+tunnel. The app reconnects, and its new connection follows the new rules. The connections of apps
 whose target the change leaves as it is stay open. An app the change puts into the tunnel also
 has the connections it opened outside the tunnel closed, as when the tunnel starts (see
 below). A server that the change leaves without any rule is closed, and with it the
@@ -276,6 +277,9 @@ When the tunnel starts, Elarni looks for them:
   whose target is Direct.
 - Windows cannot close IPv6 connections, and macOS lets no program close another's. Those
   stay open, and **Recent connections** asks you to restart those apps.
+- Some Linux kernels are built without a way to close another program's connection. There the
+  connection moves into the tunnel at its next packet, which closes it, and **Recent
+  connections** lists it as closed: the app reconnects through per-app routing.
 
 **Recent connections** lists each such connection as open before Elarni connected, and
 whether it was closed. Android needs nothing: it closes the apps' connections itself when
@@ -292,16 +296,23 @@ of apps that skip the tunnel (target Direct, or unlisted while only listed apps 
 Linux does the same for TCP while per-app routing is on: a TCP connection opened before Elarni
 connected, by an app that skips the tunnel, keeps working, so a call, a download or an SSH
 session does not drop, and Elarni closes those of the apps the tunnel takes whose destination
-Linux now sends into it. A session that came in to a service on this computer, on a port an app
-listens on, stays open even when the tunnel takes that app: its peer could not reconnect through
-the tunnel. With the kill switch on, a connection that an app the tunnel takes had open before
-Connect is closed right after the tunnel starts, not before, so for that moment it can still carry
-data on its old path. A UDP flow moves into the tunnel at its next packet. Without per-app
-routing, or on a kernel that does not let Elarni close another program's connection, every
-connection opened before Elarni connected moves into the tunnel at its next packet, which
-closes a TCP one, and the app reconnects through the tunnel. Keeping a connection needs the
-kernel's reverse-path filter in loose mode or off (`rp_filter` 2 or 0, the default on Debian,
-Ubuntu and Fedora): in strict mode the connection stops getting answers instead.
+Linux now sends into it. A session that came in to a service on this computer stays open even
+when the tunnel takes that app: one on a port an app listens on, or on a port outside the range
+Linux picks a connection's own port from (`ip_local_port_range`). Its peer could not reconnect
+through the tunnel. Only the connections Elarni chose to leave outside the tunnel stay there:
+one whose app it cannot find (such as a network drive's, which the kernel itself holds) or that
+it could not close moves into the tunnel at its next packet, which closes it. With the kill
+switch on, a connection that an app the tunnel takes had open before Connect is closed right
+after the tunnel starts, not before, so for that moment it can still carry data on its old path.
+When another program removes Elarni's firewall rules and Elarni puts them back, it looks at the
+open connections again, as when the tunnel starts. A UDP flow moves into the tunnel at its next
+packet. Without per-app routing, on a kernel that does not let Elarni close another program's
+connection, or with the kernel's reverse-path filter in strict mode (`rp_filter` 1), where a
+kept connection would stop getting answers, every connection opened before Elarni connected
+moves into the tunnel at its next packet, which closes a TCP one, and the app reconnects through
+the tunnel. Keeping a connection needs the reverse-path filter in loose mode or off (`rp_filter`
+2 or 0, the default on Debian, Ubuntu and Fedora), for all interfaces and for the one the
+computer reaches the internet through.
 
 ## Apps installed while connected
 

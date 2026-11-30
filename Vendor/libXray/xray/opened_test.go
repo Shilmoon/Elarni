@@ -12,6 +12,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -272,7 +273,7 @@ func TestAReloadMovesOnlyTheConnectionsOfTheAppsItPutIntoTheTunnel(t *testing.T)
 		t.Fatal(err)
 	}
 
-	reset, kept := MoveOpenedConnectionsSince(nil, nil, ReplacedPerAppGate())
+	reset, kept, _ := MoveOpenedConnectionsSince(nil, nil, nil, ReplacedPerAppGate())
 	result, err := ReadConnections(0, 0)
 	if err != nil {
 		t.Fatal(err)
@@ -284,6 +285,146 @@ func TestAReloadMovesOnlyTheConnectionsOfTheAppsItPutIntoTheTunnel(t *testing.T)
 	// The same pass without the replaced gate takes the other app's connection: it was there to take.
 	if reset, kept := MoveOpenedConnections(nil, nil); reset+kept != 1 {
 		t.Fatalf("the listed app's connection: reset %d, kept %d", reset, kept)
+	}
+}
+
+// 200.1 and 200.5: on Linux the firewall keeps outside the tunnel only the older connections the
+// mover lists as outside: those of a program the per-app gate sends direct, this program's other
+// processes', and the sessions this host accepted. One whose program it cannot find, or that it
+// could not reset, is not listed: the firewall moves it into the tunnel, which cuts it, so the
+// pass counts and lists it as reset (cut), never as kept. Before the firewall goes in,
+// OpenedOutside gives the same list and touches nothing. A later pass lists again what it kept.
+func TestTheMoverListsOutsideOnlyWhatItLeavesThere(t *testing.T) {
+	self, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	binary, err := os.ReadFile(self)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := resolvedTempDir(t)
+	if err := os.Mkdir(filepath.Join(dir, "own"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	suffix := ""
+	if runtime.GOOS == "windows" {
+		suffix = ".exe"
+	}
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+	accepted := make(chan net.Conn)
+	go func() {
+		for {
+			connection, err := listener.Accept()
+			if err != nil {
+				return
+			}
+			accepted <- connection
+		}
+	}()
+	listed := holdConnection(t, binary, filepath.Join(dir, "listed"+suffix), listener, accepted)
+	direct := holdConnection(t, binary, filepath.Join(dir, "direct"+suffix), listener, accepted)
+	lost := holdConnection(t, binary, filepath.Join(dir, "lost"+suffix), listener, accepted)
+	server := holdConnection(t, binary, filepath.Join(dir, "server"+suffix), listener, accepted)
+	own := holdConnection(t, binary, filepath.Join(dir, "own", filepath.Base(self)), listener, accepted)
+	// The program's end of each held connection.
+	end := func(held *heldConnection) xnet.TCPConnection {
+		return xnet.TCPConnection{Local: held.server.RemoteAddr().(*net.TCPAddr).AddrPort(), Remote: held.server.LocalAddr().(*net.TCPAddr).AddrPort()}
+	}
+
+	target := netip.MustParseAddrPort(listener.Addr().String())
+	previousOutside, previousListening, previousEphemeral, previousProcesses := outsideTunnel, listeningHere, ephemeralPorts, listProcesses
+	t.Cleanup(func() {
+		outsideTunnel, listeningHere, ephemeralPorts, listProcesses = previousOutside, previousListening, previousEphemeral, previousProcesses
+	})
+	outsideTunnel = func(connection xnet.TCPConnection, _ []netip.Prefix, _ bool) bool { return connection.Remote == target }
+	// server's connection is on a port a socket of this host listens on, as one it accepted.
+	listeningHere = func() (map[netip.AddrPort]struct{}, error) {
+		return map[netip.AddrPort]struct{}{netip.AddrPortFrom(netip.IPv4Unspecified(), end(server).Local.Port()): {}}, nil
+	}
+	ephemeralPorts = nil
+	// lost's program is not found, as an in-kernel socket's (an NFS mount's) has none.
+	listProcesses = func() ([]xnet.Process, error) {
+		processes, err := xnet.ListProcesses()
+		return slices.DeleteFunc(processes, func(process xnet.Process) bool { return process.PID == lost.command.Process.Pid }), err
+	}
+
+	// Listed apps skip the tunnel: direct goes direct, listed and the others into the tunnel.
+	config := map[string]any{
+		"inbounds": []any{map[string]any{"tag": "elarni-tun", "listen": "127.0.0.1", "port": 0, "protocol": "dokodemo-door",
+			"settings": map[string]any{"network": "tcp", "address": "127.0.0.1", "port": 9}}},
+		"outbounds": []any{
+			map[string]any{"tag": "elarni-direct", "protocol": "freedom"},
+			map[string]any{"tag": "elarni-apps-0", "protocol": "loopback", "settings": map[string]any{"inboundTag": "elarni-apps-0"}},
+		},
+		"routing": map[string]any{"rules": []any{
+			map[string]any{"type": "field", "inboundTag": []string{"elarni-tun"}, "process": []string{listed.path},
+				"outboundTag": "elarni-apps-0", "ruleTag": "elarni-per-app-listed-0"},
+			map[string]any{"type": "field", "inboundTag": []string{"elarni-tun"}, "process": []string{direct.path, lost.path},
+				"outboundTag": "elarni-direct", "ruleTag": "elarni-per-app-listed-1"},
+			map[string]any{"type": "field", "inboundTag": []string{"elarni-tun"}, "outboundTag": "elarni-apps-0", "ruleTag": "elarni-per-app-other"},
+		}},
+	}
+	raw, _ := json.Marshal(config)
+	if err := RunXrayFromJSON(string(raw)); err != nil {
+		t.Fatal(err)
+	}
+	defer StopXray()
+	sameSet := func(got []xnet.TCPConnection, want ...xnet.TCPConnection) bool {
+		key := func(connection xnet.TCPConnection) string {
+			return netip.AddrPortFrom(connection.Local.Addr().Unmap(), connection.Local.Port()).String() + " " +
+				netip.AddrPortFrom(connection.Remote.Addr().Unmap(), connection.Remote.Port()).String()
+		}
+		var a, b []string
+		for _, connection := range got {
+			a = append(a, key(connection))
+		}
+		for _, connection := range want {
+			b = append(b, key(connection))
+		}
+		slices.Sort(a)
+		slices.Sort(b)
+		return slices.Equal(a, b)
+	}
+	routed := func(address netip.Addr) bool { return address == target.Addr() }
+	cut := routed
+
+	if got := OpenedOutside(nil); !sameSet(got, end(direct), end(server), end(own)) {
+		t.Fatalf("before the firewall: outside %v, want direct's, server's and own's: %v %v %v", got, end(direct), end(server), end(own))
+	}
+	if result, err := ReadConnections(0, 0); err != nil || len(result.Connections) != 0 {
+		t.Fatalf("OpenedOutside listed %+v %v, want nothing", result, err)
+	}
+	listed.alive(t)
+
+	reset, kept, outside := MoveOpenedConnectionsSince(nil, routed, cut, nil)
+	// listed's connection is reset, or cut by the firewall where the core cannot reset it; server's
+	// is kept.
+	if reset != 1 || kept != 1 || !sameSet(outside, end(direct), end(server), end(own)) {
+		t.Fatalf("reset %d, kept %d, outside %v; want 1, 1 and direct's, server's and own's", reset, kept, outside)
+	}
+	result, err := ReadConnections(0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	before := map[int]string{}
+	for _, entry := range result.Connections {
+		before[entry.PID] = entry.Before
+	}
+	if len(before) != 1 || before[listed.command.Process.Pid] != "reset" {
+		t.Fatalf("entries %+v, want listed's alone, as reset", result.Connections)
+	}
+	direct.alive(t)
+	own.alive(t)
+	server.alive(t)
+	lost.alive(t)
+	// A later pass resets and keeps nothing more, and lists again what the first kept.
+	if reset, kept, outside := MoveOpenedConnectionsSince(nil, routed, cut, nil); reset != 0 || kept != 0 || !sameSet(outside, end(direct), end(server), end(own)) {
+		t.Fatalf("a second pass: reset %d, kept %d, outside %v", reset, kept, outside)
 	}
 }
 
@@ -522,8 +663,47 @@ func TestAcceptedHereFindsTheConnectionsOfAListeningPort(t *testing.T) {
 		{"[2001:db8::2]:22", listening("[2001:db8::3]:22", "203.0.113.2:22"), false},
 		{"203.0.113.2:22", nil, false},
 	} {
-		if got := acceptedHere(connection(test.local), test.listening); got != test.want {
+		if got := acceptedHere(connection(test.local), test.listening, [2]uint16{}); got != test.want {
 			t.Errorf("%s with listeners %v: accepted %t, want %t", test.local, test.listening, got, test.want)
+		}
+	}
+	// 200.4: a local port outside the range the system picks a connection's own port from was asked
+	// for, as a listener's is: a session accepted on a socket that has stopped listening since, or
+	// on a port the listing missed, counts too. Within the range only a listener tells.
+	ephemeral := [2]uint16{32768, 60999}
+	for _, test := range []struct {
+		local     string
+		listening map[netip.AddrPort]struct{}
+		want      bool
+	}{
+		{"203.0.113.2:22", nil, true},
+		{"[2001:db8::2]:8443", nil, true},
+		{"203.0.113.2:61000", nil, true},
+		{"203.0.113.2:32768", nil, false},
+		{"203.0.113.2:60999", nil, false},
+		{"[::ffff:203.0.113.2]:41000", nil, false},
+		{"203.0.113.2:41000", listening("0.0.0.0:41000"), true},
+	} {
+		if got := acceptedHere(connection(test.local), test.listening, ephemeral); got != test.want {
+			t.Errorf("%s with listeners %v and ports %v: accepted %t, want %t", test.local, test.listening, ephemeral, got, test.want)
+		}
+	}
+}
+
+// 200.4: the range is read as the kernel writes it; anything else leaves it unknown.
+func TestPortRangeReadsIpLocalPortRange(t *testing.T) {
+	for text, want := range map[string][2]uint16{
+		"32768\t60999\n": {32768, 60999},
+		"1024 65535":     {1024, 65535},
+		"60999 32768":    {},
+		"32768":          {},
+		"0 60999":        {},
+		"32768 70000":    {},
+		"":               {},
+	} {
+		got, ok := portRange(text)
+		if got != want || ok != (want != [2]uint16{}) {
+			t.Errorf("%q: %v %t, want %v", text, got, ok, want)
 		}
 	}
 }
