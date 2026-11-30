@@ -539,11 +539,17 @@ fun serverNames(servers: List<PerAppList.TargetServer>) =
     // A listed package that is not installed matches nothing; it stays listed so it can be removed.
     // A set, so the rows' keys stay unique whatever the draft holds.
     val missingApps: Set<String> = if (loading || loadError != null) emptySet() else packages.filterTo(LinkedHashSet()) { it !in installedNames }
+    // A not-installed app whose row showed a picker keeps it, also once the mode's own target is picked (which takes the
+    // app out of targets): the app cannot be ticked again, so the picker could not come back.
+    var missingPickers by rememberSaveable { mutableStateOf(targets.keys.toList()) }
     val available = apps.filter { it.string("package") !in packages && PerAppList.matches(it.string("name"), it.string("package"), query) }
     fun select(name: String, selected: Boolean) { packages = if (selected) (packages + name).distinct() else packages.filter { it != name } }
     // An app without a target of its own follows the mode.
     val modeTarget = if (mode == "bypass") "direct" else "routing"
-    fun setTarget(app: String, target: String) { targets = targets - app + (if (target == modeTarget) emptyMap() else mapOf(app to target)) }
+    fun setTarget(app: String, target: String) {
+        if (app in targets && app !in missingPickers) missingPickers = missingPickers + app
+        targets = targets - app + (if (target == modeTarget) emptyMap() else mapOf(app to target))
+    }
     // Listed apps that share a UID take the target of the first of them listed with one; the others' rows say so.
     val targetFrom = PerAppList.targetFrom(packages, targets.keys, uids::get)
     // Two servers of one name each name what tells them apart; the target menu and Recent connections name them alike.
@@ -595,7 +601,7 @@ fun serverNames(servers: List<PerAppList.TargetServer>) =
                 Column {
                     MissingAppRow(name, !busy) { select(name, false) }
                     // Its target, perhaps a server that is gone, is changed or cleared here; unticking it was the only way.
-                    if (mode != "off" && name in targets) targetControl(name)
+                    if (mode != "off" && (name in targets || name in missingPickers)) targetControl(name)
                 }
             }
             items(selectedApps, key = { it.string("package") }) { app ->
