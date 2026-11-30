@@ -521,6 +521,8 @@ func TestCatalogLeaseServesStorageUntilOwnerEOF(t *testing.T) {
 		"setAsideCatalog": {`{"success":true,"data":{"setAside":true,"name":"catalog.unreadable-20261121T000000Z.dpapi"}}`},
 		// The system proxy asks for the names of other VPNs' networks at its start and each check.
 		"otherVPNNames": {`{"success":true,"data":{"names":["corp.internal"]}}`},
+		// A connection in VPN mode asks for the other VPNs that are up, at its start and each minute.
+		"otherVPNs": {`{"success":true,"data":{"vpns":[{"name":"Tailscale","full":false}]}}`},
 	}
 	var invoked []string
 	done := make(chan int, 1)
@@ -539,7 +541,7 @@ func TestCatalogLeaseServesStorageUntilOwnerEOF(t *testing.T) {
 		done <- code
 	}()
 	reader := bufio.NewReader(output)
-	for _, method := range []string{"acquireCatalog", "loadCatalog", "saveCatalog", "staleVPNGuard", "otherVPNNames", "setAsideCatalog", "saveCatalog"} {
+	for _, method := range []string{"acquireCatalog", "loadCatalog", "saveCatalog", "staleVPNGuard", "otherVPNNames", "otherVPNs", "setAsideCatalog", "saveCatalog"} {
 		_, _ = io.WriteString(parent, `{"apiVersion":1,"method":"`+method+`","payload":{}}`+"\n")
 		line, err := reader.ReadString('\n')
 		if err != nil || !strings.HasPrefix(line, `{"success":`) {
@@ -555,7 +557,7 @@ func TestCatalogLeaseServesStorageUntilOwnerEOF(t *testing.T) {
 	case <-time.After(3 * time.Second):
 		t.Fatal("lease survived owner EOF")
 	}
-	if strings.Join(invoked, ",") != "acquireCatalog,loadCatalog,saveCatalog,staleVPNGuard,otherVPNNames,setAsideCatalog,saveCatalog" {
+	if strings.Join(invoked, ",") != "acquireCatalog,loadCatalog,saveCatalog,staleVPNGuard,otherVPNNames,otherVPNs,setAsideCatalog,saveCatalog" {
 		t.Fatal("unexpected lease commands", invoked)
 	}
 }
