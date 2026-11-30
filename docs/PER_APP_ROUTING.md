@@ -3,9 +3,12 @@
 Desktop: Routing › Per-app routing. Android: Settings › Apps & routes. It needs
 system VPN mode. On desktop, leaving VPN mode (for System proxy or Local proxy only, or
 turning Xray TUN off on macOS) turns it off and keeps the app list and targets; returning to
-VPN mode turns it on again with the mode it had. Outside VPN mode the editor still takes the
-list, the targets and the mode, and saves them the same way without changing the connection
-mode: they start to apply when you switch to VPN mode.
+VPN mode turns it on again with the mode it had. On Windows, Linux and macOS, outside VPN mode
+the editor still takes the list, the targets and the mode, and saves them the same way without
+changing the connection mode: they start to apply when you switch to VPN mode. On Android,
+System VPN cannot be turned off while per-app routing is on, and the message says to set
+Per-app routing to Off first. The editor never turns System VPN on: while it is off, the editor
+says to turn it on in Settings › Connection and saves only Off.
 
 - **Bypass:** listed apps connect directly; everything else uses normal routing.
 - **Only listed:** listed apps use normal routing; everything else connects directly.
@@ -16,8 +19,10 @@ a server from any subscription, or a local SOCKS5 or HTTP proxy without a login 
 example ByeByeDPI). An HTTP proxy carries no UDP, so that app's UDP traffic (calls, QUIC)
 is dropped. A proxy program listed with its own port as its target is not sent
 back to itself: its connections, and those of other copies of the same program, follow the
-rule for apps that are not listed, and the log says so. Per-app routing covers only traffic
-that enters the VPN:
+rule for apps that are not listed, and the log says so. On Android, a server whose name another
+subscription's server shares shows its subscription's name, and a proxy cannot use Elarni's own
+SOCKS or HTTP port: moving that port onto an app's proxy, or loading a profile whose proxy uses
+it, is refused and says so. Per-app routing covers only traffic that enters the VPN:
 
 - DNS queries are not per-app: every app's queries that enter the VPN go to the
   resolver your routing profile sets. On Android, apps kept out of the VPN use the
@@ -210,22 +215,26 @@ DNS, listeners) restarts the tunnel.
 
 On Windows, Linux and Android, when a subscription refresh removes the server an app is
 routed through, the refresh still applies, and a running connection keeps its old settings
-until it ends; on Windows and Linux a notice says to choose another server for that app, also
-when you are not connected. A change that would restart the tunnel without that server fails
-before the connection stops, and so does the next Connect; on Windows and Linux its message
-names the app.
+until it ends; a notice says to choose another server for that app (on Windows and Linux also
+when you are not connected; on Android after a refresh you started, and it names the app). A
+change that would restart the tunnel without that server fails before the connection stops, and
+so does the next Connect, whose message names the app. On Android, a restart of the tunnel for
+another network or for a listed app installed or removed fails the same way: the running
+connection stays, and Home says why.
 
-On Windows, Linux and macOS, when you delete or hide a server an app is routed through, or
-delete its subscription, the confirmation names those apps, and they follow your routing rules
-from then on. On Windows and Linux, when the address of such a server cannot be found as the
-tunnel starts, the tunnel starts without it: that app has no network until you reconnect or
-choose another server, and a notice says so.
+When you delete or hide a server an app is routed through, or delete its subscription, the
+confirmation names those apps, and they follow your routing rules from then on. On Android,
+showing the server again does not route them through it again, a server target is saved only for
+a server that is shown, and an app that is listed but not installed keeps its target picker, so
+its target can be changed without unticking it. On Windows and Linux, when the address of such a
+server cannot be found as the tunnel starts, the tunnel starts without it: that app has no
+network until you reconnect or choose another server, and a notice says so.
 
-Per-app settings are not part of a catalog backup; they stay on the device. On Windows, Linux
-and macOS, restoring a backup points an app's server target at the same server from the
-backup, the one with the same configuration, also when the backup was made on another device.
-When the backup does not have that server, the app follows your routing rules, and the message
-after the restore names it.
+Per-app settings are not part of a catalog backup; they stay on the device. Restoring a backup
+keeps an app's server target on its server: the backup's copy of it, or else the backup's server
+with the same configuration, which also finds it in a backup made on another device. Only a
+server the backup shows counts: when the backup has no such server, or only hides it, the app
+follows your routing rules, and the message after the restore names it.
 
 ## Apps that were running before you connected
 
@@ -272,7 +281,32 @@ Android takes the VPN's apps by user ID when the tunnel starts, and so do the pe
 rules. When a listed app is installed, removed or reinstalled while connected, Elarni
 builds the tunnel again a few seconds later, so the app takes its route at once. This
 resets the tunnel's open connections, as reconnecting does. An app update keeps the
-app's user ID and changes nothing.
+app's user ID and changes nothing. When the last installed app of **Only listed** is
+removed while connected, the connection stays up and no other app enters the VPN; Home
+says that none of the chosen apps is installed, and the app takes its route as soon as
+it is installed again. With Android's **Block connections without VPN** on, every app
+enters the VPN as before, because Android blocks whatever a VPN leaves out (see below).
+
+## Block connections without VPN on Android
+
+Android's **Block connections without VPN** blocks every app a VPN leaves out. While it is
+on, Elarni builds the VPN with every app in it and routes each app by its rule: an app that
+per-app routing keeps out of the VPN (listed in **Bypass**, not listed in **Only listed**)
+passes through Elarni, which sends it directly. When the setting is turned on or off while
+connected, Elarni builds the tunnel again within a few seconds, which resets the tunnel's
+open connections, and says that the setting changed. Turned off, per-app routing keeps its
+apps out of the VPN again.
+
+## Second copies, shared user IDs and profiles on Android
+
+- A second copy of an app, made by the phone's app cloner (dual apps), and an app's SDK
+  sandbox follow the app's rule in every mode and target, and **Recent connections** names
+  them as the app.
+- Apps that share one user ID are one app to Android, so they share one rule: listing one
+  takes them all, and the target of the first one listed with a target of its own applies to
+  all of them. The row of such an app names the others.
+- Apps in a work profile or in Private Space are outside this VPN in every mode: Android gives
+  each profile its own VPN. Per-app routing cannot list or route them.
 
 ## Checking rules
 
@@ -304,17 +338,19 @@ running from it, and whether its path names a build: the row's "Also matches" li
 On Windows only rules on local fixed drives are checked, so a network path in an
 imported profile is never opened. On Android, a listed app that is not installed is
 shown as such. With **Only listed** and none of the listed apps installed, Connect fails
-and says so: the VPN would otherwise take every app and send each one direct. A settings
-change that would restart a running tunnel that way fails the same way, before the tunnel
-stops. A subscription refresh, and the rebuild when a listed app is removed while connected
-(see Apps installed while connected), start the tunnel as before.
+and says so: no app would enter the VPN. A settings change that would restart a running
+tunnel that way fails the same way, before the tunnel stops. A subscription refresh, and the
+rebuild when a listed app is removed while connected (see Apps installed while connected),
+start the tunnel as before.
 
 ## Recent connections
 
 **Recent connections** in the per-app editor lists the connections apps opened while
 Elarni is connected, newest first: the app per-app routing found for each, its address,
 and where it went (direct, through a server, blocked or DNS), with **Per-app rule** when a
-listed app's rule took it and **Not listed** when it was passed on. It shows which program
+listed app's rule took it and **Not listed** when it was passed on. On Android, a connection
+through a listed app's own server or local proxy names it ("Through the proxy 127.0.0.1:1080")
+by the saved targets. It shows which program
 makes an app's connections, such as a helper, updater or a new version's folder, and
 **Add to list** adds that program with the same update-proof rule as the app list gives it,
 including a Flatpak, AppImage or service rule. A svchost process that runs several services

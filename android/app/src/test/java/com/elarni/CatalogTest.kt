@@ -149,7 +149,12 @@ class CatalogTest {
         assertNull("Off: every app enters", apps("off", listOf("com.a")))
         assertEquals("Only listed: just the listed apps enter, whatever their target", true to listOf("com.a", "com.b"),
             apps("proxyOnly", listOf("com.a", "com.gone", "com.b", "com.elarni"), obj("com.b" to "direct")))
-        assertNull("With no listed app installed, an allowed list would match no app", apps("proxyOnly", listOf("com.gone", "com.elarni")))
+        // Every app entered and went direct through the core after the only listed app was uninstalled while connected.
+        assertEquals("With no listed app installed, an allowed list with none keeps every app out", true to emptyList<String>(),
+            apps("proxyOnly", listOf("com.gone", "com.elarni")))
+        assertEquals("Only listed whose one app is not installed", true to emptyList<String>(), apps("proxyOnly", listOf("com.gone")))
+        assertEquals("Only listed with one listed app installed takes just that app", true to listOf("com.a"), apps("proxyOnly", listOf("com.gone", "com.a")))
+        assertEquals("Bypass with no listed app installed leaves no app out", false to emptyList<String>(), apps("bypass", listOf("com.gone", "com.elarni")))
         assertEquals("Bypass: only apps going direct stay out", false to listOf("com.a", "com.b"),
             apps("bypass", listOf("com.a", "com.b", "com.c", "com.gone", "com.elarni"), obj("com.b" to "direct", "com.c" to "routing")))
         for (target in listOf("routing", "block", "node:server", "proxy:socks5://127.0.0.1:1080"))
@@ -186,6 +191,117 @@ class CatalogTest {
         assertNotEquals("A listed app reinstalled with another UID", taken, now("com.a" to 10005))
         started.remove("com.a")
         assertNotEquals("A listed app removed, whose UID another app may get", taken, Catalog.listedUids(settings) { started[it] })
+    }
+
+    private fun targets(settings: JSONObject) = settings.getJSONObject("perAppTargets").let { map -> map.keys().asSequence().associateWith(map::getString) }
+
+    // Deleting or hiding a server that an app was routed through, or deleting its subscription, left the app's target
+    // naming nothing, and every later Connect failed with a message that named no app.
+    @Test fun appsRoutedThroughServersThatGoFollowTheRoutingRules() {
+        val settings = obj("perAppMode" to "bypass", "perAppProcesses" to JSONArray(listOf("com.c", "com.a", "com.b", "com.d", "com.e", "com.c")),
+            "perAppTargets" to obj("com.a" to "node:s1", "com.b" to "node:s2", "com.c" to "node:s1", "com.d" to "direct", "com.e" to "proxy:socks5://127.0.0.1:1080"))
+        assertEquals("The listed apps through the server, in list order and once", listOf("com.c", "com.a"), Catalog.appsRoutedThrough(settings, listOf("s1")))
+        assertEquals(listOf("com.c", "com.a", "com.b"), Catalog.appsRoutedThrough(settings, setOf("s2", "s1")))
+        assertEquals("A server no app is routed through", emptyList<String>(), Catalog.appsRoutedThrough(settings, listOf("s3")))
+        assertEquals("Off keeps the targets, which a later mode uses", listOf("com.c", "com.a"),
+            Catalog.appsRoutedThrough(JSONObject(settings.toString()).put("perAppMode", "off"), listOf("s1")))
+        val saved = settings.toString()
+        val moved = Catalog.routeInstead(settings, listOf("s1"))
+        // In Bypass an app without an entry would leave the VPN, so the entry stays and follows the routing rules.
+        assertEquals(mapOf("com.a" to "routing", "com.b" to "node:s2", "com.c" to "routing", "com.d" to "direct", "com.e" to "proxy:socks5://127.0.0.1:1080"), targets(moved))
+        assertEquals("The settings it was given stay as they were", saved, settings.toString())
+        assertEquals("The rest of the settings stay", settings.getJSONArray("perAppProcesses").toString(), moved.getJSONArray("perAppProcesses").toString())
+        assertSame("Nothing to move leaves the settings themselves", settings, Catalog.routeInstead(settings, listOf("s3")))
+        val bare = obj("perAppMode" to "off")
+        assertSame("Settings without targets", bare, Catalog.routeInstead(bare, listOf("s1")))
+    }
+
+    // A target whose server is not among the shown servers fails the tunnel's compile (per_app_target_missing).
+    @Test fun aTargetDanglesWhenItsServerIsNotAShownServerThatCanCarryIt() {
+        val catalog = Catalog(obj("subscriptions" to JSONArray(listOf(
+            obj("id" to "local", "nodes" to JSONArray(listOf(obj("id" to "shown", "format" to "xrayProfile"), obj("id" to "telegram", "format" to "telegram")))),
+            obj("id" to "feed", "url" to "https://feed.example/", "nodes" to JSONArray(listOf(obj("id" to "fed", "format" to "xrayProfile"))),
+                "hiddenNodes" to JSONArray(listOf(obj("id" to "hidden", "format" to "xrayProfile"))))))))
+        assertEquals("A hidden server and one of another kind carry no app", setOf("shown", "fed"), catalog.targetServers)
+        val settings = obj("perAppMode" to "bypass", "perAppProcesses" to JSONArray(listOf("com.hidden", "com.gone", "com.shown", "com.fed", "com.telegram", "com.direct", "com.proxy")),
+            "perAppTargets" to obj("com.gone" to "node:gone", "com.hidden" to "node:hidden", "com.shown" to "node:shown", "com.fed" to "node:fed", "com.telegram" to "node:telegram",
+                "com.direct" to "direct", "com.proxy" to "proxy:socks5://127.0.0.1:1080"))
+        assertEquals("In list order", listOf("com.hidden", "com.gone", "com.telegram"), Catalog.danglingTargets(settings, catalog.targetServers))
+        assertEquals(listOf("com.hidden", "com.gone", "com.telegram"), Catalog.danglingTargets(JSONObject(settings.toString()).put("perAppMode", "proxyOnly"), catalog.targetServers))
+        assertEquals("Off sends no target, so none dangles", emptyList<String>(), Catalog.danglingTargets(JSONObject(settings.toString()).put("perAppMode", "off"), catalog.targetServers))
+        assertEquals(emptyList<String>(), Catalog.danglingTargets(settings, setOf("gone", "hidden", "shown", "fed", "telegram")))
+    }
+
+    // A save took a server target that named no server, and only the next Connect failed (V7).
+    @Test fun aSaveRefusesANewOrChangedServerTargetWithoutItsServerOnly() {
+        val saved = obj("perAppTargets" to obj("com.a" to "node:gone", "com.b" to "node:s1", "com.c" to "block"))
+        fun refused(targets: JSONObject) = Catalog.newDanglingTargets(saved, obj("perAppTargets" to targets), setOf("s1", "s2"))
+        assertEquals("A target a refresh took meanwhile blocks a save of anything else", emptyList<String>(),
+            refused(obj("com.a" to "node:gone", "com.b" to "node:s1", "com.c" to "direct")))
+        assertEquals("A new one", listOf("com.d"), refused(obj("com.a" to "node:gone", "com.d" to "node:nothing")))
+        assertEquals("A changed one", listOf("com.b"), refused(obj("com.a" to "node:gone", "com.b" to "node:also-gone")))
+        assertEquals("One that moved from a gone server to another gone one", listOf("com.a"), refused(obj("com.a" to "node:other")))
+        assertEquals("A shown server", emptyList<String>(), refused(obj("com.a" to "node:s2", "com.c" to "node:s1")))
+        assertEquals("Removed or replaced by another kind", emptyList<String>(), refused(obj("com.b" to "routing")))
+        assertEquals("Settings saved before targets existed", listOf("com.a"), Catalog.newDanglingTargets(JSONObject(), obj("perAppTargets" to obj("com.a" to "node:gone")), setOf("s1")))
+    }
+
+    // A restore gives every server a new ID. A target followed only the backup's own IDs, so with a backup made on
+    // another device every Connect failed; a server the backup lacks left the target naming nothing.
+    @Test fun aRestoredTargetFollowsTheBackupsIdThenTheSameConfigurationElseTheRoutingRules() {
+        fun node(id: String, config: String) = obj("id" to id, "format" to "xrayProfile", "config" to obj("c" to config))
+        val previous = listOf(node("old-a", "A"), node("old-b", "B"), node("old-h", "H"), node("old-x", "X"), node("old-bad", "unreadable"))
+        val shown = listOf(node("new-a", "A"), node("new-b", "B"), node("new-bad", "unreadable"))
+        val read = mutableListOf<String>()
+        fun identity(node: JSONObject): String? { read += node.getString("id"); return node.mapObject("config").string("c").takeIf { it != "unreadable" } }
+        val targets = obj("com.id" to "node:backup-a", "com.both" to "node:old-a", "com.same" to "node:old-b", "com.hidden" to "node:old-h", "com.gone" to "node:old-x",
+            "com.bad" to "node:old-bad", "com.unknown" to "node:nowhere", "com.direct" to "direct")
+        val moved = Catalog.restoreTargets(targets, mapOf("backup-a" to "new-a", "old-a" to "new-b"), previous, shown, ::identity)
+        assertEquals("The backup's own ID first", "node:new-a", targets.getString("com.id"))
+        assertEquals("The backup's own ID before the same configuration", "node:new-b", targets.getString("com.both"))
+        assertEquals("Else the shown server with the same configuration", "node:new-b", targets.getString("com.same"))
+        assertEquals("A server the backup hides carries no app", "routing", targets.getString("com.hidden"))
+        assertEquals("A configuration the backup lacks", "routing", targets.getString("com.gone"))
+        assertEquals("A configuration that cannot be read matches none", "routing", targets.getString("com.bad"))
+        assertEquals("A server this device did not have either", "routing", targets.getString("com.unknown"))
+        assertEquals("direct", targets.getString("com.direct"))
+        assertEquals(setOf("com.hidden", "com.gone", "com.bad", "com.unknown"), moved.toSet())
+        read.clear()
+        val byID = obj("com.id" to "node:backup-a", "com.direct" to "direct")
+        assertEquals(emptyList<String>(), Catalog.restoreTargets(byID, mapOf("backup-a" to "new-a"), previous, shown, ::identity))
+        assertEquals("node:new-a", byID.getString("com.id"))
+        assertEquals("Targets the backup's IDs place read no configuration", emptyList<String>(), read)
+    }
+
+    // A restored target could name a server the backup holds as hidden, which carries no app: the app's Connect failed
+    // after the restore, and the restore's message did not name it.
+    private fun restoredServer(id: String, config: String) = obj("id" to id, "format" to "xrayProfile", "config" to obj("c" to config))
+    private fun restoredConfiguration(node: JSONObject): String? = node.mapObject("config").string("c")
+
+    @Test fun aRestoredTargetWhoseIdNamesAServerTheBackupHidesFollowsTheRoutingRules() {
+        val targets = obj("com.hidden" to "node:dev-h", "com.shown" to "node:dev-s")
+        val moved = Catalog.restoreTargets(targets, mapOf("dev-h" to "hidden-h", "dev-s" to "new-s"),
+            listOf(restoredServer("dev-h", "H"), restoredServer("dev-s", "S")), listOf(restoredServer("new-s", "S")), ::restoredConfiguration)
+        assertEquals("routing", targets.getString("com.hidden"))
+        assertEquals("node:new-s", targets.getString("com.shown"))
+        assertEquals("The restore's message names it", listOf("com.hidden"), moved)
+    }
+
+    @Test fun aRestoredTargetWhoseOnlyServerOfTheSameConfigurationIsHiddenFollowsTheRoutingRules() {
+        val targets = obj("com.app" to "node:dev-h")
+        val moved = Catalog.restoreTargets(targets, mapOf("backup-h" to "hidden-h"), listOf(restoredServer("dev-h", "H")),
+            listOf(restoredServer("new-s", "S")), ::restoredConfiguration)
+        assertEquals("routing", targets.getString("com.app"))
+        assertEquals(listOf("com.app"), moved)
+    }
+
+    @Test fun aRestoredTargetTakesTheShownServerOfTheSameConfigurationOverAHiddenOne() {
+        val targets = obj("com.config" to "node:dev-b", "com.id" to "node:dev-h")
+        val moved = Catalog.restoreTargets(targets, mapOf("dev-h" to "hidden-h"), listOf(restoredServer("dev-b", "B"), restoredServer("dev-h", "H")),
+            listOf(restoredServer("new-b", "B"), restoredServer("new-h", "H")), ::restoredConfiguration)
+        assertEquals("The same configuration, shown and hidden", "node:new-b", targets.getString("com.config"))
+        assertEquals("An ID that names a hidden server, then the shown server of its configuration", "node:new-h", targets.getString("com.id"))
+        assertEquals(emptyList<String>(), moved)
     }
 
     @Test fun refreshWrittenUnderAClockThatWasAheadIsDue() {

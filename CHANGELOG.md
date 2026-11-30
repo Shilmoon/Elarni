@@ -181,6 +181,55 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
   one name from different subscriptions show the subscription in the target menu, where they
   were the same choice twice. The editor says when a narrowed Included routes list keeps Block
   and server targets from applying to other destinations.
+- **Android: Per-app routing opens when its list names an app twice.** A list that repeated an
+  app not installed on the phone, from "Load into draft" or an app listed twice and uninstalled
+  later, closed Elarni each time the editor opened. Each app is now listed once, a saved list
+  with repeats opens without them, and one tap unticks an app. "Use package list" keeps the apps
+  ticked since the editor opened. It refuses more than 256 apps, or a line that is not a package
+  name or names Elarni itself, and says which line, instead of taking a list that saving then
+  refused. Search ignores a trailing space, and when the installed apps cannot be read, the
+  listed ones are no longer called unavailable.
+- **Android: A second copy of an app follows the app's per-app rule.** A copy made by the
+  phone's app cloner (dual apps) and an app's SDK sandbox entered the VPN with the app but
+  matched none of its rules: with the app blocked the copy was not, with the app on another
+  server the copy used the main one, and with Only listed apps it went direct. Recent
+  connections called it "UID 99910285". Both now take the app's rule and its name. A listed app
+  that shares its user ID, and so its rule, with other apps names them in its row, and the
+  editor says that apps in a work profile or Private Space are outside this VPN.
+- **Android: Only listed apps keeps the other apps out when no listed app is installed.** After
+  the only listed app was uninstalled while connected, every app on the phone entered the VPN
+  and went direct through it, while Home said Connected. Now no other app enters, the connection
+  stays up, Home says that none of the chosen apps is installed, and the app takes its route as
+  soon as it is installed again.
+- **Android: Per-app routing follows "Block connections without VPN" within seconds, both ways.**
+  Turned on while connected, the setting cut the apps per-app routing kept out of the VPN off the
+  network for up to 30 seconds; turned off, they stayed in the VPN until the next reconnect. Neither
+  was said. Elarni now builds the tunnel again within a few seconds of either switch and says what
+  changed: with the setting on, those apps pass through Elarni, which sends them directly.
+- **Android: An app routed through a server that is deleted, hidden or gone is named.** Deleting
+  or hiding a server that Per-app routing sent an app through, or deleting its subscription, left
+  the app's target pointing at nothing, and every Connect then failed with a message that named
+  no app. The confirmation now names those apps, and they follow the routing rules afterwards. A
+  refresh you start that takes such a server says so, Connect's message names the app, and an app
+  that is listed but not installed keeps its target picker. A target for a server that is gone
+  or hidden is refused when saved. Restoring a backup from another device keeps an app's target on
+  the same server; an app whose server the backup lacks or hides follows the routing rules, and the
+  message after the restore names it. A tunnel restart for another network or an app installed
+  or removed that fails this way keeps the connection up, which Home showed as Failed.
+- **Android: Per-app routing says why it refuses a change, and no longer turns System VPN on.**
+  Turning System VPN off with per-app routing on, moving Elarni's SOCKS or HTTP port onto an
+  app's local proxy, or saving a mode without apps all said "Select installed Android apps and a
+  valid routing mode"; each now says what to change. Saving per-app routing while System VPN was
+  off turned it on without a word: the editor now says to turn it on in Settings › Connection
+  and saves only Off. "Load into draft" checks a proxy against your own ports, not the default
+  ones. A refused change's message still shows once, but no longer stays in Troubleshooting after
+  the next action that works. Two subscriptions' servers of one name show their subscription in the
+  target menu, and Recent connections names an app's own server or local proxy instead of "Through
+  a server".
+- **Android: Per-app routing lists the installed apps during a subscription update.** Opened while
+  a subscription updated, it said "Loading app list…" until the update ended, and while it read
+  the apps, Connect and Stop waited for it. The list now loads at once, and Connect and Stop no
+  longer wait for it.
 - For contributors: the path-change burst tests of Hysteria, gRPC and TUIC
   (`TestBurstOfPathChangesRetiresOnceMore`) no longer fail on a runner whose timers run late.
   They sent ten signals over 90% of one check whatever the time taken, and a signal sent after

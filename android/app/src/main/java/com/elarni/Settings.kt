@@ -35,6 +35,179 @@ object DnsChoice {
     }
 }
 
+/**
+ * The per-app settings' rules: the package list, the apps' targets and what saving refuses. [Settings.normalize] and the
+ * per-app editor's "Use package list" and "Load into draft" share them, so the editor never takes a list that saving or a
+ * load would refuse. Kept apart from [Settings], whose titles need the application, so unit tests can call it. [self] is
+ * this app's own package (the debug build's has a suffix); a `loopback` says whether a numeric host is this device.
+ */
+object PerAppList {
+    const val LIMIT = 256
+    private val packageName = Regex("^[A-Za-z][A-Za-z0-9_]*(\\.[A-Za-z0-9_]+)+$")
+    sealed interface Problem
+    data class NotAPackage(val entry: String) : Problem
+    /** Elarni routes none of its own traffic by app: the VPN always leaves it out. */
+    data object OwnApp : Problem
+    data object TooMany : Problem
+    /** Why [packages] cannot be the list: its first entry that is no package name or is [self], else more than [LIMIT] entries; null when it can. */
+    fun problem(packages: List<String>, self: String): Problem? {
+        packages.firstOrNull { it == self || it.toByteArray().size > 1024 || !packageName.matches(it) }?.let { return if (it == self) OwnApp else NotAPackage(it) }
+        return if (packages.size > LIMIT) TooMany else null
+    }
+    /**
+     * A stored list as normalization keeps it, before [problem] checks it: each package once, where it was first listed,
+     * and without [self], whose target goes with it. A package listed twice gave the editor two rows with one key.
+     */
+    fun clean(settings: JSONObject, self: String) {
+        settings.put("perAppProcesses", JSONArray(settings.strings("perAppProcesses").distinct().filter { it != self }))
+        (settings.opt("perAppTargets") as? JSONObject)?.let { targets ->
+            settings.put("perAppTargets", JSONObject().apply { targets.keys().forEach { if (it != self) put(it, targets.get(it)) } })
+        }
+    }
+    /** Whether the app's [name] or [packageName] holds the search [query]; spaces around it do not count. */
+    fun matches(name: String, packageName: String, query: String) = query.trim().let { name.contains(it, true) || packageName.contains(it, true) }
+    /**
+     * The UID the rules name for a connection's [owner], as the process finder gives it to the core. A rule holds the
+     * listed app's UID in Elarni's own user, the user of [self] (Process.myUid()): user × 100000 + app ID. A second copy
+     * of the app from an app cloner runs in another user (999) and the app's SDK sandbox as app ID + 10000 (20000-29999);
+     * both enter the tunnel with the app and take its UID, and so its rule and name. System app IDs (below 10000) keep
+     * their ID, and a negative owner, none found, stays as it is.
+     */
+    fun ruleUid(owner: Int, self: Int): Long {
+        if (owner < 0) return owner.toLong()
+        val appId = owner % 100_000
+        // Long: the last user's base plus an app ID would pass Int.MAX_VALUE.
+        return self.toLong() / 100_000 * 100_000 + (if (appId in 20_000..29_999) appId - 10_000 else appId)
+    }
+    /**
+     * For each of the installed [apps] ("package", "name" and "uid", as the editor reads them) whose UID other apps also
+     * have, those apps' names in the list's order, each name once. Android runs them as one app, so they share one rule.
+     */
+    fun sharingUid(apps: List<JSONObject>): Map<String, List<String>> {
+        val byUid = apps.groupBy { it.optInt("uid") }
+        return apps.mapNotNull { app ->
+            val others = byUid.getValue(app.optInt("uid")).filter { it.optString("package") != app.optString("package") }
+            if (others.isEmpty()) null else app.optString("package") to others.map { it.optString("name") }.distinct()
+        }.toMap()
+    }
+
+    /** Why a local proxy cannot be an app's target; [Settings.perAppProxyError] says each in words. */
+    enum class ProxyProblem { Scheme, NotOnDevice, NoPort, NotOnlyAddress, OwnPort }
+    /** Why [text] cannot be an app's proxy target beside [settings]' listeners, or null. The core takes SOCKS5 or HTTP on this
+     *  device without a login, on a port that is not Elarni's own SOCKS or HTTP listener's. */
+    fun proxyProblem(text: String, settings: JSONObject, loopback: (String) -> Boolean): ProxyProblem? {
+        val uri = runCatching { java.net.URI(text.trim()) }.getOrNull()
+        val scheme = uri?.scheme?.lowercase()
+        if (uri == null || scheme !in setOf("socks", "socks5", "http")) return ProxyProblem.Scheme
+        val host = uri.host?.lowercase()?.removeSurrounding("[", "]")
+        if (host != "localhost" && !(host != null && loopback(host))) return ProxyProblem.NotOnDevice
+        // HTTP defaults to port 80; SOCKS has no default.
+        val port = if (uri.port == -1 && scheme == "http") 80 else uri.port
+        if (port !in 1..65535) return ProxyProblem.NoPort
+        if (uri.rawUserInfo != null || uri.rawPath !in setOf("", "/") || uri.rawQuery != null || uri.rawFragment != null) return ProxyProblem.NotOnlyAddress
+        if (port == settings.getInt("socksPort") || settings.getBoolean("httpInboundEnabled") && port == settings.getInt("httpPort")) return ProxyProblem.OwnPort
+        return null
+    }
+    /** A proxy target's host and port, as the editor and Recent connections show it. */
+    fun proxyAddress(text: String) = runCatching { java.net.URI(text).rawAuthority }.getOrNull() ?: text
+
+    /**
+     * The code saving refuses [settings]' per-app part with, once [clean] has dropped repeats and [self]; null when it is valid.
+     * Input the app never sends is invalid_per_app: a wrong type, an unknown mode, a bad package name, a target for an app that
+     * is not listed or of a bad form. A state the user reaches from the app says what it is, after any of those: more than
+     * [LIMIT] apps, an active mode with System VPN off or with no app, an app's proxy on one of Elarni's own ports.
+     */
+    fun refusal(settings: JSONObject, self: String, loopback: (String) -> Boolean): String? {
+        val mode = settings.opt("perAppMode") as? String ?: return "invalid_per_app"
+        val input = settings.optJSONArray("perAppProcesses") ?: return "invalid_per_app"
+        if ((0 until input.length()).any { input.get(it) !is String }) return "invalid_per_app"
+        // A stored list that repeats a package or names Elarni opens cleaned, and the next save stores it so.
+        clean(settings, self)
+        val apps = settings.strings("perAppProcesses")
+        val problem = problem(apps, self)
+        if (mode !in listOf("off", "bypass", "proxyOnly") || problem != null && problem != TooMany) return "invalid_per_app"
+        // A listed app's own target: direct, routing, block, node:<server ID> or proxy:<URL>. Apps without one take the mode's.
+        val targets = settings.opt("perAppTargets") as? JSONObject ?: return "invalid_per_app"
+        var ownPort = false
+        for (app in targets.keys()) {
+            val target = targets.get(app)
+            val valid = app in apps && when {
+                target == "direct" || target == "routing" || target == "block" -> true
+                target !is String -> false
+                target.startsWith("node:") -> target.length in 6..133
+                target.startsWith("proxy:") -> when (proxyProblem(target.substring(6), settings, loopback)) {
+                    null -> true
+                    ProxyProblem.OwnPort -> { ownPort = true; true }
+                    else -> false
+                }
+                else -> false
+            }
+            if (!valid) return "invalid_per_app"
+        }
+        return when {
+            problem == TooMany -> "per_app_too_many"
+            mode != "off" && !settings.getBoolean("xrayTunEnabled") -> "per_app_needs_vpn"
+            mode != "off" && apps.isEmpty() -> "per_app_needs_app"
+            ownPort -> "per_app_proxy_own_port"
+            else -> null
+        }
+    }
+    /**
+     * A per-app profile's [text], checked as loaded into [settings]: its proxy targets beside their listeners' ports, as saving
+     * will check them. Throws per_app_proxy_own_port when a target uses one of those ports and invalid_per_app for any other
+     * refusal. System VPN off refuses no load: the profile goes into the editor's draft, whose Save says so.
+     */
+    fun profile(text: String, settings: JSONObject, self: String, loopback: (String) -> Boolean): JSONObject {
+        if (text.toByteArray().size > 512 * 1024) throw AppFailure("input_too_large")
+        val value = runCatching { JSONObject(text) }.getOrNull() ?: throw AppFailure("invalid_per_app")
+        val version = value.opt("version"); val targets = value.opt("targets")
+        if (value.length() != (if (version == 2) 6 else 5) || value.opt("format") != "elarni-per-app" || version !in listOf(1, 2) ||
+            value.opt("platform") != "android" || value.opt("mode") !is String || value.opt("processes") !is JSONArray ||
+            version == 2 && (targets !is JSONObject || targets.keys().asSequence().any { targets.opt(it).let { target -> target !is String || target.startsWith("node:") } })) throw AppFailure("invalid_per_app")
+        val loaded = JSONObject().put("perAppMode", value.get("mode")).put("perAppProcesses", value.get("processes")).put("perAppTargets", targets ?: JSONObject())
+            .put("xrayTunEnabled", true).put("socksPort", settings.getInt("socksPort")).put("httpPort", settings.getInt("httpPort"))
+            .put("httpInboundEnabled", settings.getBoolean("httpInboundEnabled"))
+        when (val code = refusal(loaded, self, loopback)) {
+            null -> return value
+            "per_app_proxy_own_port" -> throw AppFailure(code)
+            else -> throw AppFailure("invalid_per_app")
+        }
+    }
+
+    /** A server an app's target can name, with its subscription's name. */
+    data class TargetServer(val id: String, val name: String, val subscription: String)
+    /** Each server's label by its ID: [single] of its name, or, when two or more of [servers] share that name, [repeated] of
+     *  its name and its subscription's, so the target menu tells them apart. */
+    fun serverLabels(servers: List<TargetServer>, single: (String) -> String, repeated: (String, String) -> String): Map<String, String> {
+        val counts = servers.groupingBy { it.name }.eachCount()
+        return servers.associate { it.id to if (counts.getValue(it.name) > 1) repeated(it.name, it.subscription) else single(it.name) }
+    }
+
+    /** What a Recent connections entry went through when a listed app's own target took it. */
+    sealed interface Through {
+        data class Server(val id: String) : Through
+        data class Proxy(val address: String) : Through
+    }
+    // elarni-app-0, ...; another instance's prefix carries a number. The selected server's outbound and the routing re-entry
+    // (elarni-apps-0) are not an app's.
+    private val appOutbound = Regex("^elarni\\d*-app-")
+    /**
+     * The app's own target that took a connection through [outbound], or null when the entry can say no more than "through a
+     * server": the selected server's outbound, no app found, or an app's server that is not shown. As compiling does, the
+     * first of the UID's [packages] in the saved list's order ([listed]) that has a saved target ([targets]) gives it; a
+     * server target counts while it is one of the shown [servers].
+     */
+    fun connectionTarget(outbound: String, packages: Collection<String>, listed: List<String>, targets: Map<String, String>, servers: Set<String>): Through? {
+        if (!appOutbound.containsMatchIn(outbound)) return null
+        val target = listed.firstOrNull { it in packages && it in targets }?.let(targets::getValue) ?: return null
+        return when {
+            target.startsWith("node:") -> target.substring(5).takeIf { it in servers }?.let { Through.Server(it) }
+            target.startsWith("proxy:") -> Through.Proxy(proxyAddress(target.substring(6)))
+            else -> null
+        }
+    }
+}
+
 object Settings {
     val logLevels = listOf("none", "error", "warning", "info", "debug")
     /** A section's name in the interface language; [SettingField.section] stays the English key. */
@@ -168,48 +341,23 @@ object Settings {
             if (routes.size > 64 || key == "includedRoutes" && routes.isEmpty()) throw AppFailure("invalid_settings")
             value.put(key, JSONArray(routes.map { Cidr.parse(it).toString() }.distinct()))
         }
-        val mode = value.opt("perAppMode") as? String ?: throw AppFailure("invalid_per_app")
-        val input = value.optJSONArray("perAppProcesses") ?: throw AppFailure("invalid_per_app")
-        if ((0 until input.length()).any { input.get(it) !is String }) throw AppFailure("invalid_per_app")
-        val apps = value.strings("perAppProcesses")
-        if (mode !in listOf("off", "bypass", "proxyOnly") || apps.size > 256 ||
-            apps.any { it.toByteArray().size > 1024 || !Regex("^[A-Za-z][A-Za-z0-9_]*(\\.[A-Za-z0-9_]+)+$").matches(it) } ||
-            mode != "off" && (!value.getBoolean("xrayTunEnabled") || apps.isEmpty())) throw AppFailure("invalid_per_app")
-        // A listed app's own target: direct, routing, block, node:<server ID> or proxy:<URL>. Apps without one take the mode's.
-        val targets = value.opt("perAppTargets") as? JSONObject ?: throw AppFailure("invalid_per_app")
-        if (targets.keys().asSequence().any { app -> app !in apps || when (val target = targets.get(app)) {
-                "direct", "routing", "block" -> false
-                is String -> !(target.startsWith("node:") && target.length in 6..133 || target.startsWith("proxy:") && perAppProxyError(target.substring(6), value) == null)
-                else -> true
-            } }) throw AppFailure("invalid_per_app")
+        // The per-app part, with the code that says what is wrong with it.
+        PerAppList.refusal(value, ElarniApplication.instance.packageName, ::loopback)?.let { throw AppFailure(it) }
         return value
     }
-    /** Why a per-app proxy target is refused, or null. The core takes SOCKS5 or HTTP on this device without a login. */
-    fun perAppProxyError(text: String, settings: JSONObject): String? {
-        val uri = runCatching { java.net.URI(text.trim()) }.getOrNull()
-        val scheme = uri?.scheme?.lowercase()
-        if (uri == null || scheme !in setOf("socks", "socks5", "http")) return tr(R.string.use_a_socks5_or_http_address)
-        val host = uri.host?.lowercase()?.removeSurrounding("[", "]")
-        if (host != "localhost" && !(host != null && runCatching { InetAddresses.parseNumericAddress(host).isLoopbackAddress }.getOrDefault(false))) return tr(R.string.use_a_proxy_on_this_device)
-        // HTTP defaults to port 80; SOCKS has no default.
-        val port = if (uri.port == -1 && scheme == "http") 80 else uri.port
-        if (port !in 1..65535) return tr(R.string.add_the_proxy_port_such_as)
-        if (uri.rawUserInfo != null || uri.rawPath !in setOf("", "/") || uri.rawQuery != null || uri.rawFragment != null) return tr(R.string.use_only_the_address_and_port)
-        if (port == settings.getInt("socksPort") || settings.getBoolean("httpInboundEnabled") && port == settings.getInt("httpPort")) return tr(R.string.that_is_elarni_s_own_proxy)
-        return null
+    /** Whether a numeric [host] is this device; a name is not looked up. */
+    private fun loopback(host: String) = runCatching { InetAddresses.parseNumericAddress(host).isLoopbackAddress }.getOrDefault(false)
+    /** Why a per-app proxy target is refused, in words, or null ([PerAppList.proxyProblem]). */
+    fun perAppProxyError(text: String, settings: JSONObject): String? = when (PerAppList.proxyProblem(text, settings, ::loopback)) {
+        null -> null
+        PerAppList.ProxyProblem.Scheme -> tr(R.string.use_a_socks5_or_http_address)
+        PerAppList.ProxyProblem.NotOnDevice -> tr(R.string.use_a_proxy_on_this_device)
+        PerAppList.ProxyProblem.NoPort -> tr(R.string.add_the_proxy_port_such_as)
+        PerAppList.ProxyProblem.NotOnlyAddress -> tr(R.string.use_only_the_address_and_port)
+        PerAppList.ProxyProblem.OwnPort -> tr(R.string.that_is_elarni_s_own_proxy)
     }
-    fun perAppProfile(text: String): JSONObject {
-        if (text.toByteArray().size > 512 * 1024) throw AppFailure("input_too_large")
-        return try {
-            val value = JSONObject(text)
-            val targets = value.opt("targets")
-            if (value.length() != (if (value.opt("version") == 2) 6 else 5) || value.opt("format") != "elarni-per-app" || value.opt("version") !in listOf(1, 2) ||
-                value.opt("platform") != "android" || value.opt("mode") !is String || value.opt("processes") !is JSONArray ||
-                value.opt("version") == 2 && (targets !is JSONObject || targets.keys().asSequence().any { targets.opt(it).let { target -> target !is String || target.startsWith("node:") } })) throw AppFailure("invalid_per_app")
-            normalize(defaults().put("perAppMode", value.get("mode")).put("perAppProcesses", value.get("processes")).put("perAppTargets", targets ?: JSONObject()), null)
-            value
-        } catch (_: Exception) { throw AppFailure("invalid_per_app") }
-    }
+    /** A per-app profile, checked as loaded into [settings] ([PerAppList.profile]). */
+    fun perAppProfile(text: String, settings: JSONObject): JSONObject = PerAppList.profile(text, settings, ElarniApplication.instance.packageName, ::loopback)
     /** A per-app profile. Server targets name servers of this device's catalog, so they stay out. */
     fun perAppExport(mode: String, processes: List<String>, targets: JSONObject): String {
         val shared = JSONObject().apply { targets.keys().forEach { if (!targets.getString(it).startsWith("node:")) put(it, targets.getString(it)) } }

@@ -333,17 +333,41 @@ class AndroidVpnE2E {
                 call("import", obj("text" to obj("remarks" to "Second SOCKS upstream", "outbounds" to JSONArray(listOf(obj("protocol" to "socks", "settings" to obj("servers" to servers))))).toString()))
                 val secondID = snapshot().nodes.single { it.getString("id") != id }.getString("id")
                 fun target(value: String) = call("settings", obj("settings" to obj("perAppTargets" to obj("com.elarni.traffic.a" to value))))
+                // The core's recent connection of the app carries its own outbound's tag, by which Recent connections names the
+                // saved target as the editor's dialog does: the server's name or the proxy's address.
+                val appUid = ui.activity.packageManager.getApplicationInfo("com.elarni.traffic.a", 0).uid.toString()
+                fun named(): String? {
+                    val row = Native.call("readConnections", obj("epoch" to 0, "after" to 0)).objects("connections")
+                        .lastOrNull { it.string("name") == appUid && it.optInt("port") == httpPort }
+                    assertNotNull("The core must list the app's connection", row)
+                    assertEquals("found", row!!.string("owner"))
+                    assertEquals("proxy", row.string("kind"))
+                    val outbound = row.string("outbound")
+                    assertTrue("An app's own target has its own outbound, not $outbound", Regex("^elarni\\d*-app-").containsMatchIn(outbound))
+                    val saved = snapshot()
+                    val packages = call("apps").objects("apps").filter { it.optInt("uid").toString() == appUid }.map { it.string("package") }
+                    val targets = saved.settings.getJSONObject("perAppTargets").let { map -> map.keys().asSequence().associateWith(map::getString) }
+                    val servers = saved.sources.flatMap { source -> source.objects("nodes").filter { it.string("format") == "xrayProfile" }
+                        .map { PerAppList.TargetServer(it.string("id"), it.string("name"), source.string("name")) } }
+                    return when (val through = PerAppList.connectionTarget(outbound, packages, saved.settings.strings("perAppProcesses"), targets, servers.mapTo(HashSet()) { it.id })) {
+                        is PerAppList.Through.Server -> PerAppList.serverLabels(servers, { it }) { name, subscription -> "$name ($subscription)" }.getValue(through.id)
+                        is PerAppList.Through.Proxy -> through.address
+                        null -> null
+                    }
+                }
                 target("node:$secondID")
                 val selectedRequests = upstream.requests
                 assertTrue(traffic("a", "tcp", httpPort).contains("proxy:elarni-synthetic"))
                 assertTrue("An app with its own target must enter the tunnel", inTunnel)
                 assertTrue("The app's own server must carry its traffic", other.requests > 0)
+                assertEquals("Recent connections names the app's server", "Second SOCKS upstream", named())
                 assertEquals("The app's traffic must skip the selected server", selectedRequests, upstream.requests)
                 assertTrue(traffic("b", "tcp", httpPort).contains("proxy:elarni-synthetic"))
                 assertTrue("Unlisted apps keep the selected server", upstream.requests > selectedRequests)
                 target("proxy:socks5://127.0.0.1:${local.port}")
                 assertTrue(traffic("a", "tcp", httpPort).contains("proxy:elarni-synthetic"))
                 assertTrue("The app's local proxy must carry its traffic", local.requests > 0)
+                assertEquals("Recent connections names the app's local proxy", "127.0.0.1:${local.port}", named())
                 target("block")
                 assertFalse("A blocked app must not reach the network", traffic("a", "tcp", httpPort, expectReply = false).contains("elarni-synthetic"))
                 call("settings", obj("settings" to obj("perAppTargets" to JSONObject())))
@@ -508,13 +532,20 @@ class AndroidVpnE2E {
         } }
     }
     // Android and the per-app rules take a listed app's UID when the tunnel starts; removing or installing it while
-    // connected builds the tunnel again, so the app installed meanwhile takes its route at once.
+    // connected builds the tunnel again, so the app installed meanwhile takes its route at once. With the only listed
+    // app removed, every app entered the tunnel and went direct through the core; now none enters, and the state says why.
     @Test fun listedAppRemovedAndInstalledWhileConnectedTakesItsRoute() {
         fun tunnel() = NetworkInterface.getNetworkInterfaces().asSequence().firstOrNull { it.inetAddresses.asSequence().any { address -> address.hostAddress == "198.51.100.253" } }?.index
         fun rebuilt(before: Int?) = ui.waitUntil(15_000) { repo.state.value.connection == "connected" && tunnel().let { it != null && it != before } }
         val listed = "com.elarni.traffic.a"
         val copy = "/data/local/tmp/elarni-listed-app.apk"
         fun installed() = shell("pm list packages $listed").lines().any { it.trim() == "package:$listed" }
+        val connectivity = ui.activity.getSystemService(android.net.ConnectivityManager::class.java)
+        // For the failure messages: each network's transports and whether it is validated.
+        fun networks() = connectivity.allNetworks.joinToString { network -> connectivity.getNetworkCapabilities(network).let { capabilities ->
+            "$network " + listOf(android.net.NetworkCapabilities.TRANSPORT_WIFI to "wifi", android.net.NetworkCapabilities.TRANSPORT_CELLULAR to "cellular",
+                android.net.NetworkCapabilities.TRANSPORT_VPN to "vpn").filter { capabilities?.hasTransport(it.first) == true }.joinToString("+") { it.second } +
+                if (capabilities?.hasCapability(android.net.NetworkCapabilities.NET_CAPABILITY_VALIDATED) == true) " validated" else "" } }
         assertTrue(shell("cp ${shell("pm path $listed").trim().removePrefix("package:")} $copy").isBlank())
         SocksFixture().use { upstream ->
             call("import", obj("text" to "socks://127.0.0.1:${upstream.port}#Listed%20app"))
@@ -524,19 +555,129 @@ class AndroidVpnE2E {
                 connect()
                 assertTrue(traffic("a", "tcp", httpPort).contains("proxy:elarni-synthetic"))
                 assertTrue(inTunnel)
+                // Started outside its own VPN, the core took the system's default physical network.
+                val path = repo.engine.network
+                assertNotNull("The core's network (${networks()})", path)
                 var before = tunnel()
                 assertTrue(shell("pm uninstall $listed").contains("Success"))
                 rebuilt(before)
+                assertEquals("The connection must stay up without a listed app", "connected", repo.state.value.connection)
+                // This app is now inside its own VPN, its default network; lookups and connect checks keep the system's default physical one.
+                assertEquals("The rebuilt tunnel's network (${networks()})", path, repo.engine.network)
+                assertEquals("The physical network picked inside this app's own VPN (${networks()})", path, repo.engine.physical())
+                assertTrue("Another app must leave direct", traffic("b", "tcp", httpPort).contains("direct:elarni-synthetic"))
+                assertFalse("With no listed app installed, no other app may enter the tunnel (error ${repo.state.value.error})", inTunnel)
+                // The error follows the rebuilt tunnel's Connected under the same lock.
+                runCatching { ui.waitUntil(5_000) { repo.state.value.error == "per_app_none_installed" } }
+                assertEquals("The state must say that none of the chosen apps is installed", "per_app_none_installed", repo.state.value.error)
                 before = tunnel()
                 assertTrue(shell("pm install -r $copy").contains("Success"))
                 rebuilt(before)
+                runCatching { ui.waitUntil(5_000) { repo.state.value.error != "per_app_none_installed" } }
+                assertNotEquals("The installed app clears the error", "per_app_none_installed", repo.state.value.error)
+                // This start picked its network from inside this app's own VPN.
+                assertEquals("The network of the tunnel built for the installed app (${networks()})", path, repo.engine.network)
                 assertTrue("The app installed while connected must take its route", traffic("a", "tcp", httpPort).contains("proxy:elarni-synthetic"))
                 assertTrue("Only-listed mode must take the installed app into the tunnel", inTunnel)
                 assertTrue("Other apps must stay out", traffic("b", "tcp", httpPort).contains("direct:elarni-synthetic"))
                 assertFalse(inTunnel)
+                // A refresh that takes a listed app's server keeps the running tunnel. A restart for a listed app removed then
+                // cannot build the tunnel, which fails before the old one stops: the old one still carries traffic, and the
+                // state said Failed.
+                SocksFixture().use { appServer -> HTTPFixture().use { feed ->
+                    feed.body = "socks://127.0.0.1:${upstream.port}#Feed%20kept\nsocks://127.0.0.1:${appServer.port}#Feed%20app%20server"
+                    call("approveSource", obj("token" to call("import", obj("text" to feed.url)).getJSONObject("warning").getString("token")))
+                    val subscription = snapshot().sources.single { it.string("url") == feed.url }.getString("id")
+                    val appNode = snapshot().source(subscription).objects("nodes").single { it.string("name") == "Feed app server" }.getString("id")
+                    call("settings", obj("settings" to obj("perAppMode" to "bypass", "perAppTargets" to obj(listed to "node:$appNode"))))
+                    assertTrue(traffic("a", "tcp", httpPort).contains("proxy:elarni-synthetic"))
+                    assertTrue("The app's own server must carry its traffic", inTunnel && appServer.requests > 0)
+                    feed.body = "socks://127.0.0.1:${upstream.port}#Feed%20kept"
+                    val left = call("refresh", obj("id" to subscription)).strings("perAppTargetsLeft")
+                    assertEquals("connected", repo.state.value.connection)
+                    val kept = tunnel()
+                    val reports = repo.state.value.event
+                    assertTrue(shell("pm uninstall $listed").contains("Success"))
+                    ui.waitUntil(15_000) { repo.state.value.event > reports && repo.state.value.error == "per_app_target_missing" && repo.state.value.connection != "connecting" }
+                    val shown = repo.state.value.connection
+                    assertEquals("The old tunnel stays", kept, tunnel())
+                    assertTrue(Native.call("getXrayState").getBoolean("running"))
+                    assertTrue("The old tunnel still carries traffic (state $shown)", traffic("b", "tcp", httpPort).contains("proxy:elarni-synthetic") && inTunnel)
+                    assertEquals("The state must say what the tunnel does", "connected", shown)
+                    assertEquals("connected", repo.state.value.connection)
+                    assertEquals("The refresh names the app it left without its server", listOf(listed), left)
+                    assertTrue(shell("pm install -r $copy").contains("Success"))
+                    call("settings", obj("settings" to obj("perAppTargets" to JSONObject())))
+                    ui.waitUntil(15_000) { repo.state.value.connection == "connected" && !repo.engine.listedAppsChanged() }
+                    assertTrue("Without its own target the app bypasses the tunnel", traffic("a", "tcp", httpPort).contains("direct:elarni-synthetic"))
+                    assertTrue(traffic("b", "tcp", httpPort).contains("proxy:elarni-synthetic"))
+                    call("deleteSource", obj("id" to subscription))
+                } }
             } finally {
                 if (!installed()) shell("pm install -r $copy")
                 shell("rm $copy")
+            }
+        }
+    }
+    // Android's Block connections without VPN blocks every app a split tunnel leaves out, so with it on the tunnel takes
+    // every app and the core routes each one by its rule. Switched while connected, it is followed within seconds, both
+    // ways, and the app says so once. A test cannot switch the setting, so it replaces the service's reading of it.
+    @Test fun lockdownSwitchedWhileConnectedIsFollowedBothWays() {
+        fun tunnel() = NetworkInterface.getNetworkInterfaces().asSequence().firstOrNull { it.inetAddresses.asSequence().any { address -> address.hostAddress == "198.51.100.253" } }?.index
+        SocksFixture().use { upstream ->
+            call("import", obj("text" to "socks://127.0.0.1:${upstream.port}#Lockdown"))
+            call("select", obj("id" to snapshot().nodes.single().getString("id")))
+            call("settings", obj("settings" to obj("perAppMode" to "bypass", "perAppProcesses" to JSONArray(listOf("com.elarni.traffic.a")))))
+            connect()
+            val service = repo.engine.service!!
+            val reading = service.readLockdown
+            try {
+                assertTrue(traffic("a", "tcp", httpPort).contains("direct:elarni-synthetic"))
+                assertFalse("A bypassed app stays out of the split tunnel", inTunnel)
+                for ((lockdown, notice) in listOf(true to "per_app_lockdown_on", false to "per_app_lockdown_off")) {
+                    val before = tunnel(); val events = repo.state.value.event
+                    val switched = android.os.SystemClock.elapsedRealtime()
+                    service.readLockdown = { lockdown }
+                    // Two 2 s ticks and a rebuild; the 30 s maintenance pass would miss it.
+                    runCatching { ui.waitUntil(10_000) { repo.state.value.error == notice } }
+                    val seconds = (android.os.SystemClock.elapsedRealtime() - switched) / 1000.0
+                    measured("lockdown ${if (lockdown) "on" else "off"} followed in $seconds s")
+                    assertEquals("The app says that lockdown is ${if (lockdown) "on" else "off"} (after $seconds s)", notice, repo.state.value.error)
+                    assertEquals("The connection stays up", "connected", repo.state.value.connection)
+                    val rebuilt = tunnel()
+                    assertTrue("The tunnel is built again", rebuilt != null && rebuilt != before)
+                    assertEquals("The notice comes once", events + 1, repo.state.value.event)
+                    assertEquals(if (lockdown) "With lockdown the tunnel has no app lists" else "Without lockdown the split comes back", !lockdown, service.splitsApps)
+                    // Only the notice the app showed leaves the state's error.
+                    if (!lockdown) { repo.clearError("per_app_lockdown_on"); assertEquals("Another code clears nothing", notice, repo.state.value.error) }
+                    // Home shows the message once. Lockdown on is still true afterwards, so it stays the state's error; off says that
+                    // things are back to normal, so once shown it leaves Troubleshooting's error line and the export's error.
+                    val text = errorMessage(notice)
+                    runCatching { ui.waitUntil(10_000) { ui.onAllNodesWithText(text).fetchSemanticsNodes().isNotEmpty() } }
+                    assertTrue("Home shows the message", ui.onAllNodesWithText(text).fetchSemanticsNodes().isNotEmpty())
+                    runCatching { ui.waitUntil(20_000) { ui.onAllNodesWithText(text).fetchSemanticsNodes().isEmpty() } }
+                    assertTrue("The message goes away by itself", ui.onAllNodesWithText(text).fetchSemanticsNodes().isEmpty())
+                    if (lockdown) assertEquals("The on message stays the state's error", notice, repo.state.value.error)
+                    else {
+                        runCatching { ui.waitUntil(5_000) { repo.state.value.error == null } }
+                        assertNull("Once shown, the off message is no longer the state's error", repo.state.value.error)
+                        val export = JSONObject(call("diagnostics").getString("text"))
+                        assertTrue("The export has no error: $export", export.isNull("error"))
+                        assertEquals("Recent issues keep the message", notice, export.getJSONArray("recentIssues").getJSONObject(0).getString("code"))
+                        assertEquals(notice, repo.state.value.issues.first().getString("code"))
+                    }
+                    // The monitor's 2 s tick decides again on the same reading: no second rebuild and no second notice.
+                    assertNull("The rebuilt tunnel fits the reading", Repository.lockdownSwitch(repo.engine.running, service.splitsApps, service.splitDropped, service.readLockdown()))
+                    repeat(3) { runBlocking { repo.tick() } }
+                    assertEquals("The tunnel is not built again for the same reading", rebuilt, tunnel())
+                    assertEquals("No second notice for the same switch", events + 1, repo.state.value.event)
+                    assertTrue("The bypassed app still goes direct", traffic("a", "tcp", httpPort).contains("direct:elarni-synthetic"))
+                    assertEquals(if (lockdown) "With lockdown the bypassed app passes through Elarni" else "Without lockdown the bypassed app leaves the tunnel", lockdown, inTunnel)
+                    assertTrue("Other apps keep the server", traffic("b", "tcp", httpPort).contains("proxy:elarni-synthetic"))
+                    assertTrue(inTunnel)
+                }
+            } finally {
+                service.readLockdown = reading
             }
         }
     }
