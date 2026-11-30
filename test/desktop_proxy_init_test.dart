@@ -17,7 +17,8 @@ final class _FakeOS implements SystemProxy {
   Future<ProxySettings> read() async => {...current};
 
   @override
-  Future<void> point(int port) async => current = {'port': port};
+  Future<void> point(int port, List<String> direct) async =>
+      current = {'port': port};
 
   final restored = Completer<void>();
 
@@ -31,7 +32,7 @@ final class _FakeOS implements SystemProxy {
   bool pointsAt(ProxySettings settings, int port) => settings['port'] == port;
 
   @override
-  bool matchesPoint(ProxySettings settings, int port) =>
+  bool matchesPoint(ProxySettings settings, int port, List<String> direct) =>
       settings['port'] == port;
 }
 
@@ -87,6 +88,23 @@ final class _Requests implements IOSink {
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
+
+  // The system proxy's list of what stays direct is text; a reply of another
+  // shape names no network.
+  test('the names of other VPNs\' networks are read from the core', () async {
+    Object? names = ['corp.internal', 7, 'cxtail.example'];
+    final proxy = DesktopProxy(
+      corePath: 'unused-core',
+      domainPath: 'unused-domain',
+      catalogIO: (method, _) async =>
+          method == 'otherVPNNames' ? {'names': names} : {},
+      platformIO: (_, _) async => {},
+    );
+    addTearDown(proxy.dispose);
+    expect(await proxy.otherVPNNames(), ['corp.internal', 'cxtail.example']);
+    names = null;
+    expect(await proxy.otherVPNNames(), isEmpty);
+  });
 
   // The UI polls state every second; a locked keyring or a second instance must
   // not respawn the core or re-prompt for the keyring on every poll.

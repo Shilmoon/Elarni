@@ -44,6 +44,7 @@ type physicalNetworkCache struct {
 	dirty      atomic.Bool
 	refreshing atomic.Bool
 	resumed    atomic.Bool
+	changes    atomic.Uint64 // route and adapter notifications so far
 	load       func() (*physicalNetworkSnapshot, error)
 	wake       chan struct{}
 }
@@ -146,6 +147,7 @@ func bindPhysicalRoutes() error {
 }
 
 func (c *physicalNetworkCache) invalidate() {
+	c.changes.Add(1)
 	c.dirty.Store(true)
 	select {
 	case c.wake <- struct{}{}:

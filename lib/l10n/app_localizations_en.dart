@@ -1267,6 +1267,16 @@ class AppLocalizationsEn extends AppLocalizations {
   }
 
   @override
+  String otherVpnBlocked(String name) {
+    return 'The kill switch blocks $name: nothing gets through it while Elarni is connected. To use both, turn the kill switch off.';
+  }
+
+  @override
+  String otherVpnFullTunnel(String name) {
+    return '$name takes all traffic, and so does Elarni. Two VPNs cannot both do that: sites or the network of $name may stop opening. Set $name to carry only its own network, or disconnect one of the two.';
+  }
+
+  @override
   String get systemProxyChanged =>
       'Another program changed the system proxy. Elarni set it again.';
 

@@ -619,6 +619,22 @@
       }
     }
   },
+  "otherVpnBlocked": "The kill switch blocks {name}: nothing gets through it while Elarni is connected. To use both, turn the kill switch off.",
+  "@otherVpnBlocked": {
+    "placeholders": {
+      "name": {
+        "type": "String"
+      }
+    }
+  },
+  "otherVpnFullTunnel": "{name} takes all traffic, and so does Elarni. Two VPNs cannot both do that: sites or the network of {name} may stop opening. Set {name} to carry only its own network, or disconnect one of the two.",
+  "@otherVpnFullTunnel": {
+    "placeholders": {
+      "name": {
+        "type": "String"
+      }
+    }
+  },
   "systemProxyChanged": "Another program changed the system proxy. Elarni set it again.",
   "systemProxyTaken": "Another program keeps changing the system proxy, so Elarni left it. Apps that follow the system proxy may not use the VPN. Use VPN mode, or stop the other program.",
   "scheduledRefreshFailed": "A scheduled subscription or routing refresh failed.",

@@ -445,9 +445,10 @@ func linuxProbeChild(ctx context.Context, input io.Reader, output io.Writer) int
 		}
 		filesystem.NewFileReader = func(string) (io.ReadCloser, error) { return nil, errors.New("file_access_denied") }
 		internet.RequiredSocketController = linuxMarkControl(request.Mark)
-		net.DefaultResolver = &net.Resolver{PreferGo: true, Dial: func(ctx context.Context, network, address string) (net.Conn, error) {
-			return (&net.Dialer{Control: linuxMarkControl(request.Mark)}).DialContext(ctx, network, address)
-		}}
+		// Asked only when a server has a name and the resolver is systemd-resolved's stub. The
+		// tunnel's worker decided the same at its start; if the two differ, the lookup passes
+		// through the tunnel, which works while the tunnel does.
+		net.DefaultResolver = &net.Resolver{PreferGo: true, Dial: linuxResolverDial(request.Mark, sync.OnceValue(linuxResolvedPlain))}
 		xnet.DefaultResolver = net.DefaultResolver
 		encoded, _ := json.Marshal(map[string]any{"apiVersion": 1, "method": "ping", "payload": payload.PingRequest})
 		var response struct {

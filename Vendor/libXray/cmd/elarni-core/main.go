@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"slices"
 	"time"
 
 	libxray "github.com/xtls/libxray"
@@ -403,11 +404,16 @@ func logEvent(cursor *int64) any {
 	return map[string]any{"event": "logs", "data": logs}
 }
 
+// What a held lease serves. On Windows the app sends each storage method of
+// lib/desktop_proxy_runtime.dart to its lease, so every one of them is here.
+var catalogLeaseMethods = []string{"loadCatalog", "saveCatalog", "setAsideCatalog", "staleVPNGuard", "otherVPNNames", "otherVPNs"}
+
 // The storage lease also serves its owner's catalog reads and writes, one at a
 // time, so they need no core launch each. They keep the same lock, revision
 // check and atomic replacement; a reset sets an unreadable catalog aside the
 // same way. It also answers the unelevated DNS guard check before each Windows
-// connect. Any other command ends the lease.
+// connect, the system proxy's question for the names of other VPNs' networks and
+// a connection's question for the other VPNs that are up. Any other command ends the lease.
 func serveCatalogLease(requests <-chan string, closed <-chan struct{}, output io.Writer, invoke func(string) response) int {
 	for {
 		select {
@@ -418,9 +424,7 @@ func serveCatalogLease(requests <-chan string, closed <-chan struct{}, output io
 				APIVersion int    `json:"apiVersion"`
 				Method     string `json:"method"`
 			}
-			if json.Unmarshal([]byte(raw), &request) != nil || request.APIVersion != 1 ||
-				request.Method != "loadCatalog" && request.Method != "saveCatalog" && request.Method != "setAsideCatalog" &&
-					request.Method != "staleVPNGuard" {
+			if json.Unmarshal([]byte(raw), &request) != nil || request.APIVersion != 1 || !slices.Contains(catalogLeaseMethods, request.Method) {
 				return 1
 			}
 			done := make(chan response, 1)

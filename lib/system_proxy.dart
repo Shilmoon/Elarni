@@ -10,7 +10,10 @@ typedef ProxySettings = Map<String, Object?>;
 /// core's loopback HTTP listener.
 abstract interface class SystemProxy {
   Future<ProxySettings> read();
-  Future<void> point(int port);
+
+  /// Sends traffic to the listener on [port]. [direct] are the names of
+  /// other VPNs' networks, which stay direct with all that is under them.
+  Future<void> point(int port, List<String> direct);
   Future<void> write(ProxySettings settings);
 
   /// Whether [settings] still send traffic to [port], so that a restore gives
@@ -20,28 +23,52 @@ abstract interface class SystemProxy {
   /// Whether [settings] are what [point] made them on every field it sets.
   /// One that differs was changed by another program; a field [point] leaves
   /// alone is not compared.
-  bool matchesPoint(ProxySettings settings, int port);
+  bool matchesPoint(ProxySettings settings, int port, List<String> direct);
 }
 
 // Local names and private ranges stay direct, as they would without a proxy.
+// 100.64.0.0/10 is where a provider's own gateway and the machines of a VPN
+// such as Tailscale are; no server reaches either for the user.
 const _bypass = [
   'localhost',
   '127.0.0.0/8',
   '::1',
   '10.0.0.0/8',
+  '100.64.0.0/10',
   '172.16.0.0/12',
   '192.168.0.0/16',
 ];
+
+// What a name of another VPN's network may look like. The names go into the
+// OS setting between quotes and separators, so nothing else is taken.
+final _hostName = RegExp(
+  r'^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)*$',
+);
+// A machine has one or two such networks; the Windows list has a length limit.
+const _directNames = 16;
 
 /// Points the OS proxy at the listener while Elarni is connected and puts the
 /// user's own setting back afterwards, also after a crash: the setting it
 /// replaced is saved before it is changed.
 final class SystemProxySession {
-  SystemProxySession(this._os, this._backup, {Duration Function()? clock})
-    : _clock = clock ?? _monotonic();
+  SystemProxySession(
+    this._os,
+    this._backup, {
+    Duration Function()? clock,
+    this.direct,
+  }) : _clock = clock ?? _monotonic();
   final SystemProxy _os;
   final File _backup;
   final Duration Function() _clock;
+  /// Reads the names of other VPNs' networks: a company name asked through
+  /// the proxy would be looked up by Elarni's server, which does not know it.
+  /// The core reads them, and the core's owner is made after this session.
+  Future<List<String>> Function()? direct;
+  // The names the setting was last pointed with.
+  var _direct = const <String>[];
+  // An update of the names failed part way: what is read back differs, and
+  // not by another program's doing.
+  var _halfSet = false;
   // No port is negative, and null is a target too: the user's own setting.
   static const _none = -1;
   // How long a failed target waits, and how often a set one is read back.
@@ -79,6 +106,21 @@ final class SystemProxySession {
 
   static const _restoreFailed = 'system_proxy_restore_failed';
 
+  // Null when they cannot be read: the setting then keeps the names it has.
+  Future<List<String>?> _readDirect() async {
+    final source = direct;
+    if (source == null) return const [];
+    try {
+      final names = {
+        for (final name in await source())
+          name.toLowerCase().replaceAll(RegExp(r'^\.+|\.+$'), ''),
+      }.where(_hostName.hasMatch).toList()..sort();
+      return names.take(_directNames).toList();
+    } on Object {
+      return null;
+    }
+  }
+
   Future<String?> _sync(int? port) async {
     final now = _clock();
     // Only the session that failed waits, and only for a while; the next one
@@ -107,7 +149,9 @@ final class SystemProxySession {
         flush: true,
       );
       await pending.rename(_backup.path);
-      await _os.point(port);
+      _direct = await _readDirect() ?? const [];
+      _halfSet = false;
+      await _os.point(port, _direct);
       _port = port;
       _checkedAt = now;
       _changes = 0;
@@ -136,24 +180,38 @@ final class SystemProxySession {
   // keeps the user's setting from before the session, which a disconnect
   // gives back. A third change leaves the setting to the other program until
   // the next session: two programs that each set it back would flip it forever.
+  //
+  // Another VPN that comes or goes changes the names that stay direct. The
+  // setting follows them at the same check, any number of times and without a
+  // word: that change is Elarni's own.
   Future<String?> _check(int port, Duration now) async {
     if (_yielded || now - _checkedAt < _recheck) return null;
     _checkedAt = now;
+    final direct = await _readDirect() ?? _direct;
+    final bool matches;
     try {
-      if (_os.matchesPoint(await _os.read(), port)) return null;
+      matches = _os.matchesPoint(await _os.read(), port, _direct);
     } on Object {
       return null; // Read again at the next check.
     }
-    if (++_changes > _changesSetBack) {
+    // Both are sorted and hold host names only, so the joined text compares them.
+    if (matches && direct.join(' ') == _direct.join(' ')) return null;
+    final own = matches || _halfSet;
+    if (!own && ++_changes > _changesSetBack) {
       _yielded = true;
       return 'system_proxy_taken';
     }
     try {
-      await _os.point(port);
+      await _os.point(port, direct);
     } on Object {
-      return 'system_proxy_not_set:$port';
+      // Reported once; the next checks try again.
+      final reported = _halfSet;
+      _halfSet = own;
+      return reported && own ? null : 'system_proxy_not_set:$port';
     }
-    return 'system_proxy_changed';
+    _direct = direct;
+    _halfSet = false;
+    return own ? null : 'system_proxy_changed';
   }
 
   Future<void> _restore({bool dropUnreadable = false}) async {
@@ -339,14 +397,25 @@ final class WindowsSystemProxy implements SystemProxy {
     _set(nullptr, _refresh, nullptr, 0);
   }
 
-  static final _bypassText =
-      'localhost;127.*;10.*;${[for (var i = 16; i < 32; i++) '172.$i.*'].join(';')};192.168.*;<local>';
+  // WinINet matches text, not address ranges: one entry for each second
+  // number of a range. A name stands for itself; the star takes what is
+  // under it.
+  static String _bypassText(List<String> direct) => [
+    'localhost',
+    '127.*',
+    '10.*',
+    for (var i = 64; i < 128; i++) '100.$i.*',
+    for (var i = 16; i < 32; i++) '172.$i.*',
+    '192.168.*',
+    for (final name in direct) ...[name, '*.$name'],
+    '<local>',
+  ].join(';');
 
   @override
-  Future<void> point(int port) async => _apply([
+  Future<void> point(int port, List<String> direct) async => _apply([
     (_flags, _direct | _proxy),
     (_server, '127.0.0.1:$port'),
-    (_bypassList, _bypassText),
+    (_bypassList, _bypassText(direct)),
   ]);
 
   // Windows restores the connection type through FLAGS, whichever flag read it.
@@ -366,11 +435,11 @@ final class WindowsSystemProxy implements SystemProxy {
   // A setup script or automatic detection comes before the server, so their
   // flags count; the script address that point leaves alone does not.
   @override
-  bool matchesPoint(ProxySettings settings, int port) =>
+  bool matchesPoint(ProxySettings settings, int port, List<String> direct) =>
       (settings['flags'] as int) & (_proxy | _autoProxyURL | _autoDetect) ==
           _proxy &&
       settings['server'] == '127.0.0.1:$port' &&
-      settings['bypass'] == _bypassText;
+      settings['bypass'] == _bypassText(direct);
 }
 
 /// GNOME's setting (also read by GTK apps, Chromium and Firefox elsewhere), and
@@ -460,7 +529,10 @@ final class LinuxSystemProxy implements SystemProxy {
 
   // Written in this order, and printed back by gsettings and kreadconfig as
   // they are written.
-  static Map<String, String> _gnomePoint(int port) => {
+  //
+  // GNOME's own resolver, Chromium and Firefox take a name for itself and, with
+  // the star, what is under it. KIO takes whatever ends with an entry.
+  static Map<String, String> _gnomePoint(int port, List<String> direct) => {
     'org.gnome.system.proxy.http host': "'127.0.0.1'",
     'org.gnome.system.proxy.http port': '$port',
     'org.gnome.system.proxy.https host': "'127.0.0.1'",
@@ -469,22 +541,28 @@ final class LinuxSystemProxy implements SystemProxy {
     'org.gnome.system.proxy.socks host': "''",
     'org.gnome.system.proxy.socks port': '0',
     'org.gnome.system.proxy ignore-hosts':
-        '[${_bypass.map((host) => "'$host'").join(', ')}]',
+        '[${[
+          ..._bypass,
+          for (final name in direct) ...[name, '*.$name'],
+        ].map((host) => "'$host'").join(', ')}]',
     'org.gnome.system.proxy mode': "'manual'",
   };
 
-  static Map<String, String> _kdePoint(int port) => {
+  static Map<String, String> _kdePoint(int port, List<String> direct) => {
     'httpProxy': 'http://127.0.0.1:$port',
     'httpsProxy': 'http://127.0.0.1:$port',
     'socksProxy': '',
-    'NoProxyFor': _bypass.join(','),
+    'NoProxyFor': [
+      ..._bypass,
+      for (final name in direct) ...[name, '.$name'],
+    ].join(','),
     'ProxyType': '1',
   };
 
   @override
-  Future<void> point(int port) async {
-    await _gnomeWrite(_gnomePoint(port));
-    if (_plasma) await _kdeWrite(_kdePoint(port));
+  Future<void> point(int port, List<String> direct) async {
+    await _gnomeWrite(_gnomePoint(port, direct));
+    if (_plasma) await _kdeWrite(_kdePoint(port, direct));
   }
 
   @override
@@ -504,11 +582,11 @@ final class LinuxSystemProxy implements SystemProxy {
 
   // read takes only the keys that point writes, so each of them counts.
   @override
-  bool matchesPoint(ProxySettings settings, int port) {
+  bool matchesPoint(ProxySettings settings, int port, List<String> direct) {
     bool same(Object? values, Map<String, String> pointed) =>
         values is Map &&
         pointed.entries.every((entry) => values[entry.key] == entry.value);
-    return same(settings['gnome'], _gnomePoint(port)) &&
-        (!_plasma || same(settings['kde'], _kdePoint(port)));
+    return same(settings['gnome'], _gnomePoint(port, direct)) &&
+        (!_plasma || same(settings['kde'], _kdePoint(port, direct)));
   }
 }

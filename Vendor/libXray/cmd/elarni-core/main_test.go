@@ -9,6 +9,9 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"os"
+	"path/filepath"
+	"regexp"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -516,6 +519,10 @@ func TestCatalogLeaseServesStorageUntilOwnerEOF(t *testing.T) {
 		"staleVPNGuard": {`{"success":true,"data":{"stale":false}}`},
 		// Reset sets an unreadable catalog aside under the same lease.
 		"setAsideCatalog": {`{"success":true,"data":{"setAside":true,"name":"catalog.unreadable-20261121T000000Z.dpapi"}}`},
+		// The system proxy asks for the names of other VPNs' networks at its start and each check.
+		"otherVPNNames": {`{"success":true,"data":{"names":["corp.internal"]}}`},
+		// A connection in VPN mode asks for the other VPNs that are up, at its start and each minute.
+		"otherVPNs": {`{"success":true,"data":{"vpns":[{"name":"Tailscale","full":false}]}}`},
 	}
 	var invoked []string
 	done := make(chan int, 1)
@@ -534,7 +541,7 @@ func TestCatalogLeaseServesStorageUntilOwnerEOF(t *testing.T) {
 		done <- code
 	}()
 	reader := bufio.NewReader(output)
-	for _, method := range []string{"acquireCatalog", "loadCatalog", "saveCatalog", "staleVPNGuard", "setAsideCatalog", "saveCatalog"} {
+	for _, method := range []string{"acquireCatalog", "loadCatalog", "saveCatalog", "staleVPNGuard", "otherVPNNames", "otherVPNs", "setAsideCatalog", "saveCatalog"} {
 		_, _ = io.WriteString(parent, `{"apiVersion":1,"method":"`+method+`","payload":{}}`+"\n")
 		line, err := reader.ReadString('\n')
 		if err != nil || !strings.HasPrefix(line, `{"success":`) {
@@ -550,8 +557,45 @@ func TestCatalogLeaseServesStorageUntilOwnerEOF(t *testing.T) {
 	case <-time.After(3 * time.Second):
 		t.Fatal("lease survived owner EOF")
 	}
-	if strings.Join(invoked, ",") != "acquireCatalog,loadCatalog,saveCatalog,staleVPNGuard,setAsideCatalog,saveCatalog" {
+	if strings.Join(invoked, ",") != "acquireCatalog,loadCatalog,saveCatalog,staleVPNGuard,otherVPNNames,otherVPNs,setAsideCatalog,saveCatalog" {
 		t.Fatal("unexpected lease commands", invoked)
+	}
+}
+
+// On Windows the app sends its storage methods to the lease it holds, and a lease ends on a
+// method it does not serve: the app then has no answer and no lease.
+func TestCatalogLeaseServesEveryStorageMethodOfTheApp(t *testing.T) {
+	source, err := os.ReadFile(filepath.Join("..", "..", "..", "..", "lib", "desktop_proxy_runtime.dart"))
+	if err != nil {
+		t.Skip("the app's source is not beside this module:", err)
+	}
+	set := regexp.MustCompile(`(?s)storage = \{(.*?)\}\.contains\(method\)`).FindSubmatch(source)
+	if set == nil {
+		t.Fatal("the app's storage methods were not found in desktop_proxy_runtime.dart")
+	}
+	methods := regexp.MustCompile(`'([A-Za-z]+)'`).FindAllSubmatch(set[1], -1)
+	if len(methods) < 4 {
+		t.Fatalf("%d storage methods read from the app's source", len(methods))
+	}
+	for _, method := range methods {
+		requests := make(chan string, 1)
+		requests <- `{"apiVersion":1,"method":"` + string(method[1]) + `","payload":{}}`
+		closed := make(chan struct{})
+		served := make(chan struct{})
+		done := make(chan int, 1)
+		go func() {
+			done <- serveCatalogLease(requests, closed, io.Discard, func(string) response { close(served); return response{text: `{"success":true}`} })
+		}()
+		select {
+		case <-served:
+		case code := <-done:
+			t.Errorf("the lease ended with %d on the app's storage method %s", code, method[1])
+			continue
+		case <-time.After(3 * time.Second):
+			t.Errorf("the lease did not serve %s", method[1])
+		}
+		close(closed)
+		<-done
 	}
 }
 
