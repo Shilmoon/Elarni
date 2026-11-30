@@ -325,6 +325,17 @@ type ProcessNameMatcher struct {
 	// Elarni: the path rules with the paths their links lead to, where the system reports the
 	// program (process_link.go).
 	links []*linkRule
+	// Elarni: the "appimage:<file>" rules with an absolute path, which follow an update that
+	// renamed the image as path rules follow theirs.
+	images []imageRule
+}
+
+// imageRule is an "appimage:<file>" rule as rules compare paths.
+type imageRule struct {
+	key string
+	// follow takes a file of the same shape once the rule's own is gone (process_follow.go); nil
+	// for a path the disk is not asked about.
+	follow *pathRule
 }
 
 // maxProcessAncestors bounds the walk from a program to the programs that started it.
@@ -346,6 +357,7 @@ func NewProcessNameMatcher(names []string) *ProcessNameMatcher {
 	var flatpakApps, appImages, services, ancestors, exactPaths, exactFolders, packages, bundles []string
 	var followers []*pathRule
 	var links []*linkRule
+	var images []imageRule
 	matchXraySelf := false
 	for _, name := range names {
 		if rule, ok := strings.CutPrefix(name, "children:"); ok {
@@ -362,6 +374,11 @@ func NewProcessNameMatcher(names []string) *ProcessNameMatcher {
 		}
 		if image, ok := strings.CutPrefix(name, "appimage:"); ok {
 			appImages = append(appImages, image)
+			if strings.HasPrefix(image, "/") && !strings.HasSuffix(image, "/") {
+				path := normalPath(image, runtime.GOOS)
+				key := normalPathKey(path, runtime.GOOS)
+				images = append(images, imageRule{key: key, follow: newPathRule(path, key)})
+			}
 			continue
 		}
 		if service, ok := strings.CutPrefix(name, "service:"); ok {
@@ -446,6 +463,7 @@ func NewProcessNameMatcher(names []string) *ProcessNameMatcher {
 		followers:     followers,
 		bundles:       bundles,
 		links:         links,
+		images:        images,
 	}
 }
 
@@ -455,7 +473,8 @@ func NewProcessNameMatcher(names []string) *ProcessNameMatcher {
 //   - numbers joined by dots, anywhere: app-1.0.9265 (Squirrel), Application\131.0.2903.86
 //     (Edge WebView2), jdk-21.0.2, rufus-4.6.exe;
 //   - a number of three or more digits that ends a folder's name after a dot, dash or underscore:
-//     Battle.net.15173;
+//     Battle.net.15173, but not a year from 1900 to 2099, which is part of the name
+//     (student-2024);
 //   - a build's hash that ends a folder's name or is that name: Roblox's version-<hash>, Visual
 //     Studio Code's <commit>;
 //   - a Microsoft Store package's folder, compared as its family (Windows), a Snap's revision
@@ -563,9 +582,10 @@ func versionlessPath(path string) string {
 		}
 		if !version {
 			// A build number that ends a folder's name. After a space, or as the whole name, a
-			// number is part of the name.
+			// number is part of the name, and so is a year: student-2024 and student-2025 are
+			// two users.
 			version = i-start >= 3 && i < len(path) && path[i] == '/' &&
-				start > 0 && strings.IndexByte(".-_", path[start-1]) >= 0
+				start > 0 && strings.IndexByte(".-_", path[start-1]) >= 0 && !year(path[start:i])
 		}
 		if version {
 			replace(start, i)
@@ -576,6 +596,11 @@ func versionlessPath(path string) string {
 	}
 	key.WriteString(path[copied:])
 	return key.String()
+}
+
+// year reports a number, digits only, of four digits from 1900 to 2099.
+func year(number string) bool {
+	return len(number) == 4 && (number[:2] == "19" || number[:2] == "20")
 }
 
 // Elarni: Microsoft Store (MSIX) apps run from <volume>\WindowsApps\<name>_<version>_<arch>_<resource>_<publisher>\,
@@ -811,6 +836,23 @@ func (m *ProcessNameMatcher) matchesSelf(pid int, name, absPath string) bool {
 			for _, rule := range m.AppImages {
 				if image == rule || strings.HasSuffix(rule, "/") && strings.HasPrefix(image, rule) {
 					return true
+				}
+			}
+			// An update renames the image: App-1.2.0.AppImage to App-1.3.0.AppImage, which the
+			// key follows, or App-5.AppImage to App-6.AppImage once the rule's own file is gone.
+			if len(m.images) > 0 {
+				written := normalPath(image, runtime.GOOS)
+				key := normalPathKey(written, runtime.GOOS)
+				for _, rule := range m.images {
+					if key == rule.key {
+						return true
+					}
+				}
+				keys, parts := strings.Split(key, "/"), strings.Split(written, "/")
+				for _, rule := range m.images {
+					if rule.follow != nil && rule.follow.follows(keys, parts, true) {
+						return true
+					}
 				}
 			}
 		}

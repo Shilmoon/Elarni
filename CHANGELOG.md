@@ -50,6 +50,15 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
   points it elsewhere. The rule check counts those programs, says a link that leads nowhere is
   not found, and marks a macOS command such as `/usr/bin/git`, which runs the tool inside Xcode,
   as a launcher.
+- **Desktop: a per-app rule no longer takes another year's folder.** A year that ends a folder's
+  name was read as a build number, so a rule for `C:\Users\student-2024\tools\app.exe` also took
+  the same program of the user `student-2025`. A year from 1900 to 2099 is now part of the name:
+  the rule follows the next year's folder only once its own is gone.
+- **Linux: an AppImage rule keeps matching after the app updates itself.** An update renames the
+  image, `App-1.2.0.AppImage` to `App-1.3.0.AppImage`, and the rule the app list saved matched
+  nothing: in Bypass the app went through the VPN, in Only listed it went direct. The rule now
+  follows a new version number at once, and another renamed image (`App-5` to `App-6`) once its
+  own file is gone, as a path rule does.
 - For contributors: the path-change burst tests of Hysteria, gRPC and TUIC
   (`TestBurstOfPathChangesRetiresOnceMore`) no longer fail on a runner whose timers run late.
   They sent ten signals over 90% of one check whatever the time taken, and a signal sent after

@@ -43,7 +43,8 @@ build, in rules and in running programs alike:
 - numbers joined by dots, anywhere in the path: `app-1.0.9265` (Discord and other Squirrel
   apps), `Application\131.0.2903.86` (Edge WebView2), `jdk-21.0.2`, `rufus-4.6.exe`;
 - a number of three or more digits that ends a folder's name after a dot, dash or underscore:
-  `Battle.net.15173`;
+  `Battle.net.15173`, but not a year from 1900 to 2099, which is part of the name
+  (`student-2024`);
 - a build's hash that ends a folder's name or is the whole name, eight or more hexadecimal
   characters: Roblox's `version-<hash>`, Visual Studio Code's `<commit>` folder;
 - a Microsoft Store app's package folder, compared as its package family (Windows), a Snap's
@@ -127,8 +128,10 @@ and the app list gives them these rules:
   program in that app's sandbox, found as the desktop portal finds it.
 - `appimage:<file>` (Linux): an AppImage mounts itself at a new `/tmp/.mount_...` folder each
   time it starts. The rule names the image file and matches the programs in its mount,
-  not programs it starts from elsewhere, such as a browser it opens. `appimage:<folder>/`
-  matches every AppImage in that folder.
+  not programs it starts from elsewhere, such as a browser it opens. An update that renames
+  the image is followed as for a path rule: `App-1.2.0.AppImage` to `App-1.3.0.AppImage` at
+  once, `App-5.AppImage` to `App-6.AppImage` once the rule's own file is gone.
+  `appimage:<folder>/` matches every AppImage in that folder.
 - `service:<name>` (Windows), such as `service:DoSvc` for Delivery Optimization: svchost runs
   most Windows services, so a rule for `svchost.exe` would take all of them. The rule matches
   the process that runs the service. Most PCs run each service in its own process; where
