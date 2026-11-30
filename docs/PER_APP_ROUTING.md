@@ -157,13 +157,16 @@ restart when the change gives another server to an app that already had one, or 
 server that an earlier app in the list used: the servers the apps use are numbered in order,
 and the running tunnel cannot renumber them.
 
-A connection that is already open keeps the route it was given; the app's next connection
-follows the new rules, so restart the app, or let it reconnect, to move what it has open. An
-app the change puts into the tunnel has the connections it opened outside the tunnel closed,
-as when the tunnel starts (see below). The other exception is a server that the change
-leaves without any rule: it is closed, and with it the connections that shared one session to
-it (WireGuard, TUIC, ShadowQUIC, XHTTP or a multiplexed transport). A change of anything
-else (the server, the routing profile, routes, DNS, listeners) restarts the tunnel.
+A connection that is already open is closed when the change gives its app another target: for
+example an app set to Block or moved from Direct to a server, or the apps that are not listed
+when the mode changes. Turning per-app routing off closes most connections open in the tunnel.
+The app reconnects, and its new connection follows the new rules. The connections of apps
+whose target the change leaves as it is stay open. An app the change puts into the tunnel also
+has the connections it opened outside the tunnel closed, as when the tunnel starts (see
+below). A server that the change leaves without any rule is closed, and with it the
+connections that shared one session to it (WireGuard, TUIC, ShadowQUIC, XHTTP or a
+multiplexed transport). A change of anything else (the server, the routing profile, routes,
+DNS, listeners) restarts the tunnel.
 
 ## A server that leaves its subscription
 

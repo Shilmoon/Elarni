@@ -55,8 +55,16 @@ func holdConnection(t *testing.T, binary []byte, path string, listener net.Liste
 	if err := os.WriteFile(path, binary, 0o700); err != nil {
 		t.Fatal(err)
 	}
+	return holdThrough(t, path, listener.Addr().String(), accepted)
+}
+
+// holdThrough starts the program at path, which holds a connection to address, and waits for
+// the connection to arrive at the listener behind accepted: address is that listener, or an
+// inbound of a core that routes to it.
+func holdThrough(t *testing.T, path, address string, accepted <-chan net.Conn) *heldConnection {
+	t.Helper()
 	command := exec.Command(path, "-test.run=^TestHelperHoldsAConnection$")
-	command.Env = append(os.Environ(), "ELARNI_HOLD_CONNECTION="+listener.Addr().String())
+	command.Env = append(os.Environ(), "ELARNI_HOLD_CONNECTION="+address)
 	output, err := command.StdoutPipe()
 	if err != nil {
 		t.Fatal(err)

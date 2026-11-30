@@ -42,6 +42,10 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
 
 ### Fixed
 
+- **Windows and Linux: a per-app change while connected also moves the connections already
+  open.** An app set to Block, or moved from Direct to a server, kept what it had open on the
+  old route until it was restarted. Its open connections are now closed and it reconnects by
+  the new rule; the connections of apps whose target did not change stay open.
 - For contributors: the path-change burst tests of Hysteria, gRPC and TUIC
   (`TestBurstOfPathChangesRetiresOnceMore`) no longer fail on a runner whose timers run late.
   They sent ten signals over 90% of one check whatever the time taken, and a signal sent after
