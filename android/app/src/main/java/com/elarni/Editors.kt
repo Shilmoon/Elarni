@@ -466,6 +466,10 @@ val APP_PRESETS = listOf("discord" to listOf("com.discord" to "Discord"),
 }
 
 private fun targetMap(value: JSONObject?) = value?.let { map -> map.keys().asSequence().associateWith(map::getString) } ?: emptyMap()
+/** Each server's name by its ID, once per server list: with another of its name, with what tells them apart
+ *  ([PerAppList.serverLabels], [R.string.server_in_subscription]). The target menu and Recent connections name servers so. */
+fun serverNames(servers: List<PerAppList.TargetServer>) =
+    PerAppList.serverLabels(servers, { it }) { name, detail -> tr(R.string.server_in_subscription, name, detail) }
 
 @Composable fun PerAppEditor(saved: JSONObject, servers: List<PerAppList.TargetServer>, busy: Boolean, activity: MainActivity, done: () -> Unit) {
     var mode by rememberSaveable { mutableStateOf(saved.string("perAppMode")) }
@@ -495,14 +499,20 @@ private fun targetMap(value: JSONObject?) = value?.let { map -> map.keys().asSeq
     }
     val list = androidx.compose.foundation.lazy.rememberLazyListState()
     val scope = rememberCoroutineScope()
-    // The editor never turns System VPN on: with it off, an active mode is refused here, and the line above the controls says why.
+    // Save changes never turns System VPN on: with it off, an active mode is refused here, and the line above the controls says why.
     val needsVpn = mode != "off" && !saved.optBoolean("xrayTunEnabled")
+    // A move away from such a draft (Back, a tab, the top bar's back) asks whether to turn System VPN on and save, or to
+    // discard the draft: a move that did nothing kept the user in the editor whose line sent them to Settings.
+    var leaving by rememberSaveable { mutableStateOf<String?>(null) }
     // A removed app takes its target with it.
-    fun save(move: String? = null) {
-        // Nothing is sent; saved from further down, the line comes into view.
-        if (needsVpn) { scope.launch { list.animateScrollToItem(0) }; return }
+    fun save(move: String? = null, turnOnVpn: Boolean = false) {
+        if (needsVpn && !turnOnVpn) {
+            // Nothing is sent; saved from further down, the line comes into view.
+            if (move == null) scope.launch { list.animateScrollToItem(0) } else leaving = move
+            return
+        }
         activity.saveReviewed("settings", obj("settings" to obj("perAppMode" to mode, "perAppProcesses" to JSONArray(packages),
-            "perAppTargets" to JSONObject(targets.filterKeys { it in packages }))), move)
+            "perAppTargets" to JSONObject(targets.filterKeys { it in packages })).apply { if (turnOnVpn) put("xrayTunEnabled", true) }), move)
     }
     fun edits() = listOf(mode, packages, targets.filterKeys { it in packages }.toSortedMap()).toString()
     val opened = rememberSaveable { edits() }
@@ -536,14 +546,14 @@ private fun targetMap(value: JSONObject?) = value?.let { map -> map.keys().asSeq
     fun setTarget(app: String, target: String) { targets = targets - app + (if (target == modeTarget) emptyMap() else mapOf(app to target)) }
     // Listed apps that share a UID take the target of the first of them listed with one; the others' rows say so.
     val targetFrom = PerAppList.targetFrom(packages, targets.keys, uids::get)
-    // Two subscriptions' servers of one name each name their subscription.
-    val serverLabels = PerAppList.serverLabels(servers, { tr(R.string.server, it) }) { name, subscription -> tr(R.string.server_in_subscription, name, subscription) }
+    // Two servers of one name each name what tells them apart; the target menu and Recent connections name them alike.
+    val serverNames = remember(servers) { serverNames(servers) }
     fun label(target: String) = when {
         target == "direct" -> tr(R.string.direct)
         target == "routing" -> tr(R.string.follow_routing_rules)
         target == "block" -> tr(R.string.block)
         target.startsWith("proxy:") -> tr(R.string.local_proxy, PerAppList.proxyAddress(target.substring(6)))
-        target.startsWith("node:") -> serverLabels[target.substring(5)] ?: tr(R.string.missing_server)
+        target.startsWith("node:") -> serverNames[target.substring(5)]?.let { tr(R.string.server, it) } ?: tr(R.string.missing_server)
         else -> target
     }
     // The target picker of a listed app's row.
@@ -566,7 +576,8 @@ private fun targetMap(value: JSONObject?) = value?.let { map -> map.keys().asSeq
         Column(verticalArrangement = Arrangement.spacedBy(16.dp)) {
         if (needsVpn) Text(tr(R.string.per_app_turn_on_system_vpn_first), Modifier.testTag("per-app-needs-vpn"), color = MaterialTheme.colorScheme.error)
         ChoiceField(tr(R.string.mode), mode, listOf("off", "bypass", "proxyOnly"), listOf(tr(R.string.off), tr(R.string.bypass_listed_apps), tr(R.string.only_listed_apps)), enabled = !busy) { mode = it }
-        OutlinedButton({ showConnections = true }, enabled = !busy, modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp).testTag("per-app-connections")) {
+        // It names a connection's app from the installed apps, which are still loading.
+        OutlinedButton({ showConnections = true }, enabled = !busy && !loading, modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp).testTag("per-app-connections")) {
             Text(tr(R.string.recent_connections))
         }
         // Only listed apps already sends the others directly, so it offers no Russian apps; they turn bypassing on.
@@ -680,7 +691,18 @@ private fun targetMap(value: JSONObject?) = value?.let { map -> map.keys().asSeq
             }
         }
     }
-    if (showConnections) ConnectionsDialog(apps, packages, saved, servers, { select(it, true) }) { showConnections = false }
+    if (showConnections) ConnectionsDialog(apps, packages, saved, servers, serverNames, { select(it, true) }) { showConnections = false }
+    leaving?.let { move ->
+        AlertDialog(onDismissRequest = { leaving = null }, title = { Text(tr(R.string.per_app_leave_needs_vpn_title)) },
+            text = { Text(tr(R.string.per_app_leave_needs_vpn)) },
+            // Three choices, each on its own line.
+            confirmButton = { Column(horizontalAlignment = Alignment.End) {
+                TextButton({ leaving = null; save(move, turnOnVpn = true) }, enabled = !busy, modifier = Modifier.testTag("per-app-leave-turn-on")) { Text(tr(R.string.turn_system_vpn_on_and_save)) }
+                // AppUI makes the move as after a save: the editor closes and its draft goes.
+                TextButton({ leaving = null; activity.interaction.leave = move }, modifier = Modifier.testTag("per-app-leave-discard")) { Text(tr(R.string.discard_changes)) }
+                TextButton({ leaving = null }, modifier = Modifier.testTag("per-app-leave-keep")) { Text(tr(R.string.keep_editing)) }
+            } })
+    }
     proxyFor?.let { app ->
         ProxyDialog(targets[app]?.takeIf { it.startsWith("proxy:") }?.substring(6) ?: "socks5://127.0.0.1:1080", saved, { proxyFor = null }) { setTarget(app, "proxy:$it"); proxyFor = null }
     }
@@ -703,12 +725,12 @@ private fun targetMap(value: JSONObject?) = value?.let { map -> map.keys().asSeq
 // names its app by UID: the lookup per-app routing already made for it. A listed app's own server or proxy is named by
 // the [saved] settings, which the running core was built from, not by the draft.
 @Composable private fun ConnectionsDialog(apps: List<JSONObject>, packages: List<String>, saved: JSONObject, servers: List<PerAppList.TargetServer>,
-    add: (String) -> Unit, dismiss: () -> Unit) {
+    serverNames: Map<String, String>, add: (String) -> Unit, dismiss: () -> Unit) {
     val perAppOff = saved.string("perAppMode") == "off"
-    val listed = saved.strings("perAppProcesses")
-    val savedTargets = targetMap(saved.optJSONObject("perAppTargets"))
-    val shown = servers.mapTo(HashSet()) { it.id }
-    val serverNames = PerAppList.serverLabels(servers, { it }) { name, subscription -> "$name ($subscription)" }
+    // Read once per list, not at each poll of the connections.
+    val listed = remember(saved) { saved.strings("perAppProcesses") }
+    val savedTargets = remember(saved) { targetMap(saved.optJSONObject("perAppTargets")) }
+    val shown = remember(servers) { servers.mapTo(HashSet()) { it.id } }
     var epoch by remember { mutableLongStateOf(0L) }
     var seq by remember { mutableLongStateOf(0L) }
     var read by remember { mutableStateOf(false) }
@@ -1153,9 +1175,11 @@ fun backupLeftOut(excluded: List<JSONObject>): String? {
                 "method" to method, "mode" to mode, "expectedStatus" to (expected.toIntOrNull() ?: 0), "expectedBody" to body))
         }, enabled = !state.busy) { Text(tr(R.string.run_test)) }
         val scopedIds = remember(catalog, sourceId) { catalog.sources.firstOrNull { it.string("id") == sourceId }?.objects("nodes")?.map { it.string("id") }?.toSet() ?: emptySet() }
-        state.pings.filterKeys { (id.isEmpty() || it == id) && (sourceId.isEmpty() || it in scopedIds) }.forEach { (key, result) ->
-            val node = catalog.nodeOrNull(key)
-            Text("${node?.string("name") ?: tr(R.string.server_word)}: ${if (result.string("status") == "success") tr(R.string.ms_value, result.optLong("latencyMs")) else errorMessage(result.string("error"), catalog = catalog)}")
+        state.pings.filterKeys { (id.isEmpty() || it == id) && (sourceId.isEmpty() || it in scopedIds) }.forEach { (nodeID, result) ->
+            val node = catalog.nodeOrNull(nodeID)
+            // A failure names the apps it named; their labels are read once per result, not at each tick of the clock.
+            val outcome = key(nodeID) { remember(result) { if (result.string("status") == "success") tr(R.string.ms_value, result.optLong("latencyMs")) else errorMessage(result.string("error"), apps = result.strings("apps")) } }
+            Text("${node?.string("name") ?: tr(R.string.server_word)}: $outcome")
             Text("${pingScope(result)} · ${date(result.optDouble("timestamp"))}${if (node == null || !pingFresh(node, result, clock)) " · " + tr(R.string.outdated) else ""}", style = MaterialTheme.typography.bodySmall)
         }
     }

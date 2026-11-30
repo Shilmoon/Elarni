@@ -273,22 +273,29 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
   that is listed but not installed keeps its target picker. A target for a server that is gone
   or hidden is refused when saved. Restoring a backup from another device keeps an app's target on
   the same server; an app whose server the backup lacks or hides follows the routing rules, and the
-  message after the restore names it. A tunnel restart for another network or an app installed
-  or removed that fails this way keeps the connection up, which Home showed as Failed.
+  message after the restore names it. Each such message counts the apps and names them as they
+  were then, and Troubleshooting's recent issues keep those names. A tunnel restart for another
+  network, an app installed or removed, or a server that stopped answering that fails this way
+  keeps the connection up, which Home showed as Failed. Following "Block connections without
+  VPN" when an app's server is gone says Failed once instead of trying again every 2 seconds, and
+  tries again after the next change. Deleting or hiding such a server restarts the tunnel only
+  when the tunnel used it.
 - **Android: Per-app routing says why it refuses a change, and no longer turns System VPN on.**
   Turning System VPN off with per-app routing on, moving Elarni's SOCKS or HTTP port onto an
   app's local proxy, or saving a mode without apps all said "Select installed Android apps and a
   valid routing mode"; each now says what to change. Saving per-app routing while System VPN was
   off turned it on without a word: the editor now says to turn it on in Settings › Connection
-  and saves only Off. "Load into draft" checks a proxy against your own ports, not the default
-  ones. A refused change's message still shows once, but no longer stays in Troubleshooting after
-  the next action that works. Two subscriptions' servers of one name show their subscription in the
-  target menu, and Recent connections names an app's own server or local proxy instead of "Through
-  a server".
+  and saves only Off. Leaving the editor with such a change (Back, a tab or the back arrow) asks
+  whether to turn System VPN on and save, discard the change or keep editing. "Load into draft"
+  checks a proxy against your own ports, not the default ones. A refused change's message still
+  shows once, but no longer stays in Troubleshooting after the next action that works, while a
+  real failure stays there. Servers of one name show their subscription in the target menu, then
+  their protocol and address, then their place, and Recent connections names an app's own server
+  or local proxy the same way instead of "Through a server".
 - **Android: Per-app routing lists the installed apps during a subscription update.** Opened while
   a subscription updated, it said "Loading app list…" until the update ended, and while it read
   the apps, Connect and Stop waited for it. The list now loads at once, and Connect and Stop no
-  longer wait for it.
+  longer wait for it; Recent connections and the presets wait for the list.
 - macOS: a settings change no longer cuts the connection when an app in Per-app routing uses a
   server that no longer exists; it is refused and the tunnel runs on. A change made while the
   tunnel reconnects after a network change now restarts it on the new settings instead of being

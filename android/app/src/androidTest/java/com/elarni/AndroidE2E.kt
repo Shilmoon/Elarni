@@ -324,6 +324,12 @@ class AndroidE2E {
         export.put("platform", "windows")
         assertEquals("invalid_per_app", expectFailure { call("importPerApp", obj("text" to export.toString())) })
         assertEquals("bypass", snapshot().settings.getString("perAppMode"))
+        // A profile turned System VPN on without a word; with it off, an active mode is refused, as the editor's save is.
+        call("settings", obj("settings" to obj("perAppMode" to "off", "xrayTunEnabled" to false)))
+        assertEquals("per_app_needs_vpn", expectFailure { call("importPerApp", obj("text" to export.put("platform", "android").toString())) })
+        assertEquals("off", snapshot().settings.getString("perAppMode"))
+        assertFalse(snapshot().settings.getBoolean("xrayTunEnabled"))
+        call("settings", obj("settings" to obj("perAppMode" to "bypass", "xrayTunEnabled" to true)))
         val routes = snapshot().settings.put("includedRoutes", JSONArray(listOf("0.0.0.0/0", "::/0"))).put("excludedRoutes", JSONArray(listOf("10.0.0.0/8", "fc00::/7")))
         call("settings", obj("settings" to routes))
         assertFalse(Cidr.routes(snapshot().settings).any { it.toString() == "0.0.0.0/0" })
@@ -1187,7 +1193,7 @@ class AndroidE2E {
         assertEquals("Second Android server", snapshot().node(found).getString("name"))
         assertTrue(outbound(snapshot(), apps[1]).toString().contains("18081"))
         assertEquals("routing", targets.getString(proxied))
-        val message = "These apps were routed through servers that are missing or hidden in the backup: ${apps[2].getString("name")}. They follow the routing rules now."
+        val message = "1 app (${apps[2].getString("name")}) was routed through a server that is missing or hidden in the backup. It follows the routing rules now."
         runCatching { ui.waitUntil(10_000) { ui.onAllNodesWithText(message).fetchSemanticsNodes().isNotEmpty() } }
         assertTrue("The message after the restore names the app", ui.onAllNodesWithText(message).fetchSemanticsNodes().isNotEmpty())
         // Without its server the app follows the routing rules from the same change on, so Connect still works; the entry

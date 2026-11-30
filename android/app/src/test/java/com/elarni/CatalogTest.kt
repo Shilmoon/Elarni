@@ -245,6 +245,18 @@ class CatalogTest {
         assertEquals("Off sends no target, so none dangles", emptyList<String>(), Catalog.danglingTargets(JSONObject(settings.toString()).put("perAppMode", "off"), catalog.targetServers))
         assertEquals(emptyList<String>(), Catalog.danglingTargets(settings, setOf("gone", "hidden", "shown", "fed", "telegram")))
     }
+    // Apps that share a UID share one rule, the first of them listed with a target gives it, and compiling sends no other's
+    // target. A later one's gone server failed nothing, yet the message and the hint named it.
+    @Test fun aTargetASharedUidLeavesUnsentDanglesNot() {
+        val settings = obj("perAppMode" to "bypass", "perAppProcesses" to JSONArray(listOf("com.plain", "com.first", "com.second", "com.third", "com.alone", "com.first")),
+            "perAppTargets" to obj("com.first" to "direct", "com.second" to "node:gone", "com.third" to "node:gone", "com.alone" to "node:gone"))
+        val uids = mapOf("com.plain" to 10100, "com.first" to 10200, "com.second" to 10200, "com.third" to 10300)
+        assertEquals("com.second takes com.first's rule; com.alone is not installed", listOf("com.third", "com.alone"),
+            Catalog.danglingTargets(settings, setOf("shown"), uids::get))
+        assertEquals("The first with a target gives the rule, a gone one too", listOf("com.second", "com.third", "com.alone"),
+            Catalog.danglingTargets(JSONObject(settings.toString()).put("perAppTargets", obj("com.second" to "node:gone", "com.third" to "node:gone", "com.alone" to "node:gone")), setOf("shown"), uids::get))
+        assertEquals("Without UIDs each app is its own", listOf("com.second", "com.third", "com.alone"), Catalog.danglingTargets(settings, setOf("shown")))
+    }
 
     // A save took a server target that named no server, and only the next Connect failed (V7).
     @Test fun aSaveRefusesANewOrChangedServerTargetWithoutItsServerOnly() {

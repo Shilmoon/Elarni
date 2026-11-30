@@ -32,14 +32,14 @@ class RepositoryTest {
         assertEquals("Off with none of the listed apps installed", "per_app_none_installed", Repository.lockdownNotice(on = false, noListedAppInstalled = true))
     }
     // A refused command left its code as the state's error after later commands worked, and Troubleshooting showed it beside
-    // Connected. A command's failure marks its code when the connection is as it was; a later command that works clears it.
+    // Connected. A command's failure marks its code when it failed before it saved anything; a later command that works clears it.
     @Test fun anErrorARefusedCommandLeftGoesWithTheNextCommandThatWorks() {
-        assertEquals("per_app_needs_vpn", Repository.refusedMark("per_app_needs_vpn", before = "connected", after = "connected"))
-        assertEquals("A new target that names no shown server", "per_app_target_missing", Repository.refusedMark("per_app_target_missing", "connected", "connected"))
-        assertEquals("invalid_settings", Repository.refusedMark("invalid_settings", "disconnected", "disconnected"))
-        assertNull("A command that moved the connection did more than refuse", Repository.refusedMark("connection_failed", "connected", "failed"))
-        assertNull(Repository.refusedMark("per_app_none_installed", "connecting", "failed"))
-        assertNull("A failed refresh's reconnect", Repository.refusedMark("fetch_failed", "connected", "connecting"))
+        assertEquals("per_app_needs_vpn", Repository.refusedMark("per_app_needs_vpn", committed = false))
+        assertEquals("A new target that names no shown server", "per_app_target_missing", Repository.refusedMark("per_app_target_missing", committed = false))
+        assertEquals("invalid_settings", Repository.refusedMark("invalid_settings", committed = false))
+        assertNull("A command that saved first did more than refuse", Repository.refusedMark("connection_failed", committed = true))
+        assertNull("A restart that found no listed app", Repository.refusedMark("per_app_none_installed", committed = true))
+        assertNull("A failed refresh records its failure", Repository.refusedMark("fetch_failed", committed = true))
         // The next command that works.
         assertNull(Repository.errorAfterSuccess("per_app_needs_vpn", refused = "per_app_needs_vpn"))
         assertNull(Repository.errorAfterSuccess("per_app_target_missing", refused = "per_app_target_missing"))
@@ -52,11 +52,30 @@ class RepositoryTest {
         assertNull("Already cleared", Repository.errorAfterSuccess(null, refused = "invalid_settings"))
         assertNull(Repository.errorAfterSuccess(null, refused = null))
     }
+    // "Refused" followed the connection state, so two real failures counted as refusals and the next command that worked
+    // cleared them. 1: while the connection was Failed, a settings save whose restart failed again left it Failed; the
+    // editor's next read of the installed apps cleared the error, and Home and Troubleshooting showed Failed with no reason.
+    // 2: during Update all while connected, A's refresh failed and B's worked, and A's error went. Both commands had saved
+    // first (the change's journal, the failed refresh's record), so neither was a refusal.
+    @Test fun aRealFailureStaysTheErrorAfterTheNextCommandWorks() {
+        val failed = AppState(catalog = JSONObject(), connection = "failed")
+        val restart = Repository.reported(failed, "connection_failed", null, Repository.refusedMark("connection_failed", committed = true))
+        val appsRead = Repository.succeeded(restart)
+        assertEquals("The restart's failure stays", "connection_failed", appsRead.error)
+        assertEquals("connection_failed", Repository.eventMessage(appsRead, opened = appsRead.event))
+        val connected = AppState(catalog = JSONObject(), connection = "connected")
+        val refreshA = Repository.reported(connected, "fetch_failed", "subscription-a", Repository.refusedMark("fetch_failed", committed = true))
+        val refreshB = Repository.succeeded(refreshA)
+        assertEquals("A's failure stays after B's refresh", "fetch_failed", refreshB.error)
+        assertEquals("subscription-a", refreshB.eventSource)
+        // A refusal in the same places still goes.
+        assertNull(Repository.succeeded(Repository.reported(failed, "per_app_needs_vpn", null, Repository.refusedMark("per_app_needs_vpn", committed = false))).error)
+    }
     // The snackbar read the state's error when it came to show it, so a command that worked right after a refusal cleared that
     // error first and the refusal's message never showed. Each event keeps the code and source it was reported with.
     @Test fun anEventKeepsItsMessageWhenALaterCommandClearsTheError() {
         val start = AppState(catalog = JSONObject())
-        val refused = Repository.reported(start, "per_app_needs_vpn", source = null, refused = Repository.refusedMark("per_app_needs_vpn", "connected", "connected"))
+        val refused = Repository.reported(start, "per_app_needs_vpn", source = null, refused = Repository.refusedMark("per_app_needs_vpn", committed = false))
         assertEquals(start.event + 1, refused.event)
         assertEquals("per_app_needs_vpn", refused.error)
         assertEquals("per_app_needs_vpn", refused.eventError)
@@ -73,7 +92,10 @@ class RepositoryTest {
         val next = Repository.reported(fetched, "invalid_settings", source = null, refused = null)
         assertEquals("invalid_settings", next.eventError)
         assertNull("An event without a source carries none", next.eventSource)
-        assertNull(next.errorSource)
+        // The apps a failure names go with its event and its issue, as they were when it failed; the next event names its own.
+        val named = Repository.reported(start, "per_app_target_missing", null, null, JSONObject().put("code", "per_app_target_missing"), apps = listOf("com.a", "com.b"))
+        assertEquals(listOf("com.a", "com.b"), named.eventApps)
+        assertEquals(emptyList<String>(), Repository.reported(named, "invalid_settings", null, null).eventApps)
         // An error that was no refusal stays, as does its event's code.
         val connect = Repository.succeeded(Repository.reported(start, "connection_failed", source = null, refused = null))
         assertEquals("connection_failed", connect.error)
@@ -100,5 +122,10 @@ class RepositoryTest {
         val connect = Repository.reported(start, "connection_failed", null, null)
         assertEquals("A standing error shows on a screen opened later, as before", "connection_failed", Repository.eventMessage(connect, opened = connect.event))
         assertNull("A newer error replaced it", Repository.eventMessage(connect.copy(error = "invalid_settings"), opened = connect.event))
+        // The package watcher reported that no chosen app is installed while Elarni was in the background, then cleared it when
+        // one was installed. Back on the screen, which opened before the event, the snackbar said none is installed.
+        val watcher = Repository.reported(start, "per_app_none_installed", null, null)
+        assertEquals("per_app_none_installed", Repository.eventMessage(watcher, opened = start.event))
+        assertNull("Cleared, an event that was no refusal does not show", Repository.eventMessage(watcher.copy(error = null), opened = start.event))
     }
 }
