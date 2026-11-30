@@ -153,6 +153,7 @@ class CatalogTest {
         assertEquals("With no listed app installed, an allowed list with none keeps every app out", true to emptyList<String>(),
             apps("proxyOnly", listOf("com.gone", "com.elarni")))
         assertEquals("Only listed whose one app is not installed", true to emptyList<String>(), apps("proxyOnly", listOf("com.gone")))
+        assertEquals("Only listed with no app listed lets none in, as with none installed", true to emptyList<String>(), apps("proxyOnly", emptyList()))
         assertEquals("Only listed with one listed app installed takes just that app", true to listOf("com.a"), apps("proxyOnly", listOf("com.gone", "com.a")))
         assertEquals("Bypass with no listed app installed leaves no app out", false to emptyList<String>(), apps("bypass", listOf("com.gone", "com.elarni")))
         assertEquals("Bypass: only apps going direct stay out", false to listOf("com.a", "com.b"),
@@ -165,6 +166,16 @@ class CatalogTest {
             apps("bypass", listOf("com.shared.one", "com.shared.two"), obj("com.shared.one" to "direct", "com.shared.two" to "routing")))
     }
 
+    // Bypass whose apps all take the tunnel builds the tunnel lockdown needs, yet it counted as a split: lockdown's notice
+    // stayed up and the tunnel was built again for nothing.
+    @Test fun onlyAListThatKeepsAnAppOutSplitsTheTunnel() {
+        assertFalse("Every app enters", Catalog.keepsAppsOut(null))
+        assertFalse("Bypass that leaves no app out", Catalog.keepsAppsOut(false to emptyList()))
+        assertTrue("Bypass that leaves an app out", Catalog.keepsAppsOut(false to listOf("com.a")))
+        assertTrue("Only listed apps", Catalog.keepsAppsOut(true to listOf("com.a")))
+        assertTrue("Only listed apps with none installed: this app alone enters", Catalog.keepsAppsOut(true to emptyList()))
+    }
+
     // Only listed apps with none of them installed took every app into the tunnel, all going direct, and showed Connected.
     @Test fun onlyListedAppsWithNoneInstalledIsRefused() {
         val uids = mapOf("com.a" to 10001, "com.elarni" to 10000)
@@ -173,7 +184,10 @@ class CatalogTest {
         assertTrue("No listed app installed", refused("proxyOnly", listOf("com.gone", "com.also.gone")))
         assertTrue("This app never enters its own tunnel", refused("proxyOnly", listOf("com.gone", "com.elarni")))
         assertFalse("One listed app installed", refused("proxyOnly", listOf("com.gone", "com.a")))
-        assertFalse("An empty list keeps every app in the tunnel", refused("proxyOnly", emptyList()))
+        // Its tunnel lets no app in either, and the connection said nothing of it.
+        assertTrue("An empty list has no app to let in", refused("proxyOnly", emptyList()))
+        assertTrue("A list of this app alone", refused("proxyOnly", listOf("com.elarni")))
+        assertFalse("Bypass with an empty list keeps every app in the tunnel", refused("bypass", emptyList()))
         assertFalse("Bypass with no listed app installed keeps every app in the tunnel", refused("bypass", listOf("com.gone")))
         assertFalse("Off", refused("off", listOf("com.gone")))
     }

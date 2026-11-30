@@ -340,7 +340,7 @@ private fun canonical(json: String) = JSONObject(json).let { value -> value.keys
                         TextButton({ activity.copy(it.string("password"), sensitive = true) }) { Text(tr(R.string.copy)) }
                     } } }) { navigate("credentials", "") }
                 // Android owns the block; only a running VPN can read whether it is on.
-                val lockdown = activity.repository.engine.service?.isLockdownEnabled
+                val lockdown = activity.repository.engine.service?.readLockdown?.invoke()
                 SettingsTile(tr(R.string.kill_switch), listOfNotNull(lockdown?.let { if (it) tr(R.string.on) else tr(R.string.off) },
                     tr(R.string.android_manages_this_turn_on_always)).joinToString(" · "),
                     trailing = { TextButton({ activity.vpnSettings() }) { Text(tr(R.string.open)) } })
@@ -514,23 +514,28 @@ private fun targetMap(value: JSONObject?) = value?.let { map -> map.keys().asSeq
         // A read that works after one that failed shows the apps, and the chosen ones that are not installed, again.
         loading = true; loadError = null
         // Without the repository's lock, so a refresh that holds it does not keep the list waiting.
-        try { apps = activity.repository.installedApps(saved.strings("perAppProcesses")).objects("apps").distinctBy { it.string("package") } }
+        try { apps = activity.repository.installedApps(saved.strings("perAppProcesses")).objects("apps") }
         catch (_: Exception) { loadError = tr(R.string.couldn_t_load_installed_apps_reopen) }
         finally { loading = false }
     }
     // Allowed in the system's settings meanwhile: the list is read again.
     LifecycleResumeEffect(Unit) { val hidden = activity.installedAppsHidden(); if (appsHidden && !hidden) reads++; appsHidden = hidden; onPauseOrDispose {} }
     val selectedApps = apps.filter { it.string("package") in packages }
-    // Rules name apps by UID: a listed app's row names the installed apps that take its rule with it.
+    // Rules name apps by UID: an app's row names the installed apps that take its rule with it.
     val sharing = remember(apps) { PerAppList.sharingUid(apps) }
+    // Read once per list, not per listed app on every search keystroke.
+    val installedNames = remember(apps) { apps.mapTo(HashSet()) { it.string("package") } }
+    val uids = remember(apps) { apps.associate { it.string("package") to it.optInt("uid") } }
     // A listed package that is not installed matches nothing; it stays listed so it can be removed.
     // A set, so the rows' keys stay unique whatever the draft holds.
-    val missingApps: Set<String> = if (loading || loadError != null) emptySet() else packages.filterTo(LinkedHashSet()) { name -> apps.none { it.string("package") == name } }
+    val missingApps: Set<String> = if (loading || loadError != null) emptySet() else packages.filterTo(LinkedHashSet()) { it !in installedNames }
     val available = apps.filter { it.string("package") !in packages && PerAppList.matches(it.string("name"), it.string("package"), query) }
     fun select(name: String, selected: Boolean) { packages = if (selected) (packages + name).distinct() else packages.filter { it != name } }
     // An app without a target of its own follows the mode.
     val modeTarget = if (mode == "bypass") "direct" else "routing"
     fun setTarget(app: String, target: String) { targets = targets - app + (if (target == modeTarget) emptyMap() else mapOf(app to target)) }
+    // Listed apps that share a UID take the target of the first of them listed with one; the others' rows say so.
+    val targetFrom = PerAppList.targetFrom(packages, targets.keys, uids::get)
     // Two subscriptions' servers of one name each name their subscription.
     val serverLabels = PerAppList.serverLabels(servers, { tr(R.string.server, it) }) { name, subscription -> tr(R.string.server_in_subscription, name, subscription) }
     fun label(target: String) = when {
@@ -586,7 +591,11 @@ private fun targetMap(value: JSONObject?) = value?.let { map -> map.keys().asSeq
                 val name = app.string("package")
                 Column {
                     InstalledAppRow(app, true, !busy, activity, sharing[name].orEmpty()) { select(name, it) }
-                    if (mode != "off") targetControl(name)
+                    // The target that applies is the shared rule's: this row's own picker would name one that does not.
+                    val from = targetFrom[name]
+                    if (mode != "off" && from != null) Text(tr(R.string.traffic_as_set_for, label(targets.getValue(from)), apps.firstOrNull { it.string("package") == from }?.string("name") ?: from),
+                        Modifier.testTag("per-app-target-from-$name"), style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    else if (mode != "off") targetControl(name)
                 }
             }
             if (selectedApps.isNotEmpty() && mode != "off") item {
@@ -609,7 +618,10 @@ private fun targetMap(value: JSONObject?) = value?.let { map -> map.keys().asSeq
                     OutlinedButton({ activity.appSettings() }, modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp).testTag("per-app-allow-list")) { Text(tr(R.string.open_app_settings)) }
                 }
             }
-            items(available.take(visibleCount), key = { it.string("package") }) { app -> InstalledAppRow(app, false, !busy, activity) { select(app.string("package"), it) } }
+            // An app not listed yet names the apps it shares a rule with too: a listed one among them takes it in already.
+            items(available.take(visibleCount), key = { it.string("package") }) { app ->
+                InstalledAppRow(app, false, !busy, activity, sharing[app.string("package")].orEmpty()) { select(app.string("package"), it) }
+            }
             // With none to show while the permission is denied, the hint above says why instead.
             if (available.isNotEmpty()) item {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -617,12 +629,17 @@ private fun targetMap(value: JSONObject?) = value?.let { map -> map.keys().asSeq
                     if (visibleCount < available.size) OutlinedButton({ visibleCount += 8 }, modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp)) { Text(tr(R.string.show_more)) }
                 }
             } else if (!loading && !(query.isBlank() && appsHidden)) item { Text(if (query.isBlank()) tr(R.string.no_other_installed_apps) else tr(R.string.no_apps_match_your_search), color = MaterialTheme.colorScheme.onSurfaceVariant) }
+            // Where a user looks for an app the list lacks, whatever the mode and the list hold.
+            if (!loading) item {
+                Text(tr(R.string.apps_in_a_work_profile_or_private_space), Modifier.testTag("per-app-profiles-note"),
+                    style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            }
         }
         // What a search finds comes right under its field; the selection follows it.
         if (query.isBlank()) { selectedSection(); foundSection() } else { foundSection(); selectedSection() }
         item {
         Column(verticalArrangement = Arrangement.spacedBy(16.dp)) {
-        val missing = packages.filter { name -> apps.none { it.string("package") == name } }
+        val missing = packages.filter { it !in installedNames }
         // Without the installed apps nothing says which listed ones are missing: the list is only named.
         loadError?.let { Text(it, color = MaterialTheme.colorScheme.error) }
         if (!loading && missing.isNotEmpty()) {
@@ -642,10 +659,11 @@ private fun targetMap(value: JSONObject?) = value?.let { map -> map.keys().asSeq
                 try {
                     // Checked against these settings' ports, as Save will check it.
                     val value = Settings.perAppProfile(profile, saved)
-                    // The load's own check passes Elarni (settings drop it); the draft refuses it as the package list does.
+                    // The load's own check passes Elarni, listed alone too (settings drop it); the draft refuses it as the package list does.
                     val listed = value.strings("processes").distinct()
                     error = listError(listed)
-                    if (error == null) { mode = value.getString("mode"); packages = listed; targets = targetMap(value.optJSONObject("targets")) }
+                    // Loaded, the package field follows the draft again: text typed before would replace the loaded list.
+                    if (error == null) { mode = value.getString("mode"); packages = listed; targets = targetMap(value.optJSONObject("targets")); typed = ""; typedEdited = "" }
                 } catch (failure: Exception) {
                     error = tr(if ((failure as? AppFailure)?.code == "per_app_proxy_own_port") R.string.that_is_elarni_s_own_proxy else R.string.use_a_valid_android_per_app)
                 }
@@ -782,7 +800,7 @@ private fun targetMap(value: JSONObject?) = value?.let { map -> map.keys().asSeq
     }
 }
 
-/** [shares] names the other installed apps with this app's UID, whose rule is this app's. */
+/** [shares] names the other installed apps with this app's UID, which share one rule with it. */
 @Composable private fun InstalledAppRow(app: JSONObject, selected: Boolean, enabled: Boolean, activity: MainActivity, shares: List<String> = emptyList(), change: (Boolean) -> Unit) {
     val packageName = app.string("package")
     var icon by remember(packageName) { mutableStateOf<ImageBitmap?>(null) }
@@ -798,7 +816,7 @@ private fun targetMap(value: JSONObject?) = value?.let { map -> map.keys().asSeq
             Text(app.string("name"), style = MaterialTheme.typography.bodyLarge)
             Text(packageName, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
             if (shares.isNotEmpty()) {
-                val names = shares.take(3).joinToString(", ").let { if (shares.size > 3) trPlural(R.plurals.names_and_more, shares.size - 3, it, shares.size - 3) else it }
+                val names = PerAppList.fewNames(shares) { shown, more -> trPlural(R.plurals.names_and_more, more, shown, more) }
                 Text(tr(R.string.shares_one_rule_with, names), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
             }
         }

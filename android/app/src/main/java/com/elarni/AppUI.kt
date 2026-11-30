@@ -1588,12 +1588,10 @@ private fun refreshFailure(code: String, provider: String) = when (code) {
 
 /** Apps by their label, or by package name when not installed, in [packages]' order: three, then how many more. */
 fun appNames(packages: List<String>): String {
-    val apps = packages.distinct()
     val manager = ElarniApplication.instance.packageManager
-    val names = apps.take(3).joinToString(", ") { name ->
+    return PerAppList.fewNames(packages, { name ->
         runCatching { manager.getApplicationLabel(manager.getApplicationInfo(name, 0)).toString() }.getOrNull()?.takeIf(String::isNotBlank) ?: name
-    }
-    return if (apps.size > 3) trPlural(R.plurals.names_and_more, apps.size - 3, names, apps.size - 3) else names
+    }) { shown, more -> trPlural(R.plurals.names_and_more, more, shown, more) }
 }
 /** A delete's or hide's question [text], and the apps routed through the servers [ids] that then follow the routing rules. */
 private fun routedApps(text: String, catalog: Catalog, ids: Collection<String>) =

@@ -31,6 +31,26 @@ class PerAppListTest {
         assertEquals("The release build is another app to the debug build", listOf("com.elarni"), release.strings("perAppProcesses"))
     }
 
+    // Earlier versions stored a list of Elarni alone. Dropping it left an active mode with no app, which normalization
+    // refused, so the settings, and with them every server, failed to load after an update.
+    @Test fun aStoredListOfElarniAloneTurnsPerAppRoutingOff() {
+        for (mode in listOf("bypass", "proxyOnly")) {
+            val value = settings("perAppMode" to mode, "perAppProcesses" to JSONArray(listOf(self, self)), "perAppTargets" to JSONObject().put(self, "block"))
+            assertNull(mode, PerAppList.refusal(value, self, loopback))
+            assertEquals(mode, "off", value.getString("perAppMode"))
+            assertEquals(mode, emptyList<String>(), value.strings("perAppProcesses"))
+            assertEquals(mode, emptyMap<String, String>(), targets(value))
+        }
+        val off = stored(listOf(self), emptyMap()).put("perAppMode", "off")
+        PerAppList.clean(off, self)
+        assertEquals("off", off.getString("perAppMode"))
+        val repeated = stored(listOf("org.b.app", "org.b.app"), emptyMap())
+        PerAppList.clean(repeated, self)
+        assertEquals("Another app keeps the mode", "bypass", repeated.getString("perAppMode"))
+        // A list that was empty before cleaning is still refused: the user turned a mode on with no app.
+        assertEquals("per_app_needs_app", PerAppList.refusal(settings("perAppProcesses" to JSONArray()), self, loopback))
+    }
+
     // "Use package list" took any text, which export then wrote and load refused.
     @Test fun aTypedListIsRefusedAtItsFirstEntryThatIsNoPackageName() {
         assertNull(PerAppList.problem(listOf("com.a.app", "org.b_c.d1", "com.elarni"), self))
@@ -133,6 +153,36 @@ class PerAppListTest {
         assertEquals(emptyMap<String, List<String>>(), PerAppList.sharingUid(emptyList()))
     }
 
+    // A listed app's row offered a target picker whose choice did nothing while an app of its UID listed before it had a
+    // target: compiling takes that one for both.
+    @Test fun aListedAppNamesTheAppWhoseTargetItsSharedRuleTakes() {
+        val uids = mapOf("com.a.files" to 10100, "com.d.photos" to 10100, "com.f.settings" to 10100, "com.b.maps" to 10200, "com.c.phone" to 1001, "com.e.sms" to 1001)
+        fun from(listed: List<String>, targets: Set<String>) = PerAppList.targetFrom(listed, targets, uids::get)
+        val listed = listOf("com.a.files", "com.d.photos", "com.b.maps", "com.f.settings")
+        assertEquals("The first of the UID with a target, in the list's order", mapOf("com.a.files" to "com.d.photos", "com.f.settings" to "com.d.photos"),
+            from(listed, setOf("com.d.photos", "com.f.settings")))
+        assertEquals(mapOf("com.d.photos" to "com.a.files", "com.f.settings" to "com.a.files"), from(listed, setOf("com.a.files", "com.d.photos")))
+        assertEquals("No target of the UID: each follows the mode", emptyMap<String, String>(), from(listed, setOf("com.b.maps")))
+        assertEquals("An app with a UID of its own", emptyMap<String, String>(), from(listOf("com.b.maps"), setOf("com.b.maps")))
+        assertEquals("A system UID", mapOf("com.c.phone" to "com.e.sms"), from(listOf("com.c.phone", "com.e.sms"), setOf("com.e.sms")))
+        assertEquals("An app that is not installed matches nothing", emptyMap<String, String>(), from(listOf("com.x.gone", "com.a.files"), setOf("com.x.gone")))
+        assertEquals("A target of an app that is not listed", emptyMap<String, String>(), from(listOf("com.a.files", "com.d.photos"), setOf("com.f.settings")))
+    }
+
+    // The editor's rows and the delete question built "first three, then how many more" each its own way.
+    @Test fun aFewNamesShowTheFirstThreeThenHowManyMore() {
+        val more: (String, Int) -> String = { shown, count -> "$shown and $count more" }
+        assertEquals("", PerAppList.fewNames(emptyList(), more = more))
+        assertEquals("Files", PerAppList.fewNames(listOf("Files"), more = more))
+        assertEquals("Files, Photos, Maps", PerAppList.fewNames(listOf("Files", "Photos", "Maps"), more = more))
+        assertEquals("Files, Photos, Maps and 1 more", PerAppList.fewNames(listOf("Files", "Photos", "Maps", "Phone"), more = more))
+        assertEquals("Each once, where first named", "Files, Photos, Maps", PerAppList.fewNames(listOf("Files", "Photos", "Files", "Maps", "Photos"), more = more))
+        assertEquals("Files, Photos, Maps and 2 more", PerAppList.fewNames(listOf("Files", "Photos", "Maps", "Files", "Phone", "Notes"), more = more))
+        val asked = mutableListOf<String>()
+        assertEquals("Label a, Label b, Label c and 2 more", PerAppList.fewNames(listOf("a", "b", "c", "d", "e"), { asked += it; "Label $it" }, more))
+        assertEquals("Only the names shown are looked up", listOf("a", "b", "c"), asked)
+    }
+
     // Numeric hosts only, as the app's own check takes them; no name is looked up.
     private val loopback: (String) -> Boolean = { it == "127.0.0.1" || it == "127.8.9.10" || it == "::1" }
     private fun settings(vararg changes: Pair<String, Any>) = JSONObject().put("perAppMode", "bypass").put("perAppProcesses", JSONArray(listOf("com.a.app", "org.b.app")))
@@ -151,8 +201,8 @@ class PerAppListTest {
             settings("perAppMode" to "proxyOnly", "xrayTunEnabled" to false) to "per_app_needs_vpn",
             settings("perAppProcesses" to JSONArray()) to "per_app_needs_app",
             settings("perAppMode" to "proxyOnly", "perAppProcesses" to JSONArray()) to "per_app_needs_app",
-            // Elarni itself is dropped, not refused: a list of only Elarni is empty.
-            settings("perAppProcesses" to JSONArray(listOf(self))) to "per_app_needs_app",
+            // Elarni itself is dropped, not refused: a list of only Elarni turns the mode off.
+            settings("perAppProcesses" to JSONArray(listOf(self))) to null,
             settings(proxied("proxy:socks5://127.0.0.1:10890")) to "per_app_proxy_own_port",
             // Elarni's SOCKS port moved onto the app's proxy.
             settings(proxied("proxy:socks5://127.0.0.1:1080"), "socksPort" to 1080) to "per_app_proxy_own_port",
@@ -242,7 +292,27 @@ class PerAppListTest {
             profile(listOf("com.a.app"), mapOf("com.a.app" to "node:server-1")), profile(listOf("com.a.app"), mapOf("com.a.app" to "proxy:socks5://10.0.2.2:1080")),
             JSONObject(profile(listOf("com.a.app"))).put("platform", "windows").toString(), JSONObject(profile(listOf("com.a.app"))).put("extra", true).toString()))
             assertEquals(text, "invalid_per_app", loadFailure(text, settings()))
-        assertEquals("input_too_large", loadFailure(" ".repeat(512 * 1024 + 1), settings()))
+        assertEquals("input_too_large", loadFailure(" ".repeat(2 * 1024 * 1024 + 1), settings()))
+        assertEquals("Counted in UTF-8 bytes", "input_too_large", loadFailure("{\"a\": \"" + "é".repeat(1024 * 1024) + "\"}", settings()))
+    }
+
+    // The editor's export of 256 long package names, each with a target, passed 512 KB, the most Android read, while
+    // desktop reads 2 MB: a full list exported here could not be loaded again.
+    @Test fun aFullProfileOfLongPackageNamesLoads() {
+        val names = (0 until 256).map { "a%03d.".format(it) + "b".repeat(1019) }
+        val text = JSONObject().put("format", "elarni-per-app").put("version", 2).put("platform", "android").put("mode", "bypass")
+            .put("processes", JSONArray(names)).put("targets", JSONObject(names.associateWith { "proxy:socks5://127.0.0.1:1080" })).toString(2)
+        assertTrue("Past the old 512 KB", text.toByteArray().size > 512 * 1024)
+        assertEquals(names, PerAppList.profile(text, settings(), self, loopback).strings("processes"))
+        assertNull("Up to 2 MB", loadFailure(text + " ".repeat(2 * 1024 * 1024 - text.toByteArray().size), settings()))
+    }
+
+    // A profile of Elarni alone failed its load with the generic message; the draft says Elarni cannot be listed.
+    @Test fun aProfileOfElarniAloneLoadsForTheEditorToRefuse() {
+        val loaded = PerAppList.profile(profile(listOf(self), mapOf(self to "block")), settings(), self, loopback)
+        assertEquals(listOf(self), loaded.strings("processes"))
+        assertEquals(PerAppList.OwnApp, PerAppList.problem(loaded.strings("processes").distinct(), self))
+        assertEquals("invalid_per_app", loadFailure(profile(emptyList()), settings()))
     }
 
     // Two subscriptions' "Germany 1" read the same in the target menu.

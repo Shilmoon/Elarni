@@ -133,7 +133,8 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
   `browser.exe` kept the first and dropped a Block written for the second, so in "Bypass selected"
   the app went direct; "Edit executable rules", "Choose app file" and a suggested rule dropped
   such a target too. A copied routing profile also loads back now: up to 2 MB is read, where 256
-  long rules with their targets passed 512 KB and were refused.
+  long rules with their targets passed 512 KB and were refused. Android's "Load into draft" reads
+  per-app profiles of up to 2 MB too.
 - **The desktop per-app editor says why it does not take a list, next to the list.** Save and a
   pasted routing profile check a local proxy against the ports Elarni listens on and name the app
   whose proxy is on one of them: with SOCKS moved to 1080, Save refused a proxy on 10890, while
@@ -193,25 +194,34 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
   with repeats opens without them, and one tap unticks an app. "Use package list" keeps the apps
   ticked since the editor opened. It refuses more than 256 apps, or a line that is not a package
   name or names Elarni itself, and says which line, instead of taking a list that saving then
-  refused. Search ignores a trailing space, and when the installed apps cannot be read, the
-  listed ones are no longer called unavailable.
-- **Android: A second copy of an app follows the app's per-app rule.** A copy made by the
-  phone's app cloner (dual apps) and an app's SDK sandbox entered the VPN with the app but
-  matched none of its rules: with the app blocked the copy was not, with the app on another
-  server the copy used the main one, and with Only listed apps it went direct. Recent
-  connections called it "UID 99910285". Both now take the app's rule and its name. A listed app
-  that shares its user ID, and so its rule, with other apps names them in its row, and the
-  editor says that apps in a work profile or Private Space are outside this VPN.
+  refused; "Load into draft" says the same of a profile and replaces the text typed in the
+  package field. Saved settings whose list held only Elarni itself open with per-app routing off.
+  Search ignores a trailing space, and when the installed apps cannot be read, the listed ones
+  are no longer called unavailable.
+- **Android: An app's SDK sandbox and second copy follow the app's per-app rule.** An app's SDK
+  sandbox, and a copy made by the phone's app cloner (dual apps) when it enters the VPN with the
+  app, matched none of the app's rules: with the app blocked the copy was not, with the app on
+  another server the copy used the main one, and with Only listed apps it went direct. Recent
+  connections called it "UID 99910285". Both now take the app's rule and its name. Whether a
+  cloned copy enters the VPN depends on the phone; this was not checked on a phone with dual
+  apps. An app that shares its user ID, and so its rule, with other apps names them in its row,
+  listed or not, and a listed one whose rule takes another listed app's target names that
+  target instead of offering its own. The editor says, also with nothing listed, that apps in a
+  work profile or Private Space are outside this VPN.
 - **Android: Only listed apps keeps the other apps out when no listed app is installed.** After
   the only listed app was uninstalled while connected, every app on the phone entered the VPN
   and went direct through it, while Home said Connected. Now no other app enters, the connection
   stays up, Home says that none of the chosen apps is installed, and the app takes its route as
-  soon as it is installed again.
+  soon as it is installed again. Recovery and automatic server switching restart that connection
+  instead of stopping at the message, a Ping test set to ICMP uses the TCP check while only
+  Elarni is in the VPN, and a restart that fails no longer keeps that VPN up without its core.
 - **Android: Per-app routing follows "Block connections without VPN" within seconds, both ways.**
   Turned on while connected, the setting cut the apps per-app routing kept out of the VPN off the
   network for up to 30 seconds; turned off, they stayed in the VPN until the next reconnect. Neither
   was said. Elarni now builds the tunnel again within a few seconds of either switch and says what
-  changed: with the setting on, those apps pass through Elarni, which sends them directly.
+  changed: with the setting on, those apps pass through Elarni, which sends them directly. A
+  Bypass list that keeps no app out is left as it is, and the message that the setting is on goes
+  away on Disconnect.
 - **Android: An app routed through a server that is deleted, hidden or gone is named.** Deleting
   or hiding a server that Per-app routing sent an app through, or deleting its subscription, left
   the app's target pointing at nothing, and every Connect then failed with a message that named

@@ -136,6 +136,10 @@ class Repository(private val app: ElarniApplication) {
         fun eventMessage(state: AppState, opened: Long): String? = state.eventError?.takeIf { state.event != opened || it == state.error }
     }
     private var automation = Automation(JSONObject())
+    /** Only listed apps lost its last installed app while connected, and the connection the user has stays up with no app in
+     *  it ([packagesChanged]). Recovery and failover restart that connection as it is, where a Connect refuses it; a Connect,
+     *  a Disconnect, the VPN's end or a listed app installed again ends it. */
+    private var withoutListedApp = false
     private var approval: Approval? = null
     /** Routes whose background refresh raised an approval, until when the other routes go first. */
     private val approvalBackoff = mutableMapOf<String, Double>()
@@ -384,9 +388,13 @@ class Repository(private val app: ElarniApplication) {
                 if (!stopRequested.get()) return@withLock
                 try {
                     automation.stop(); catalog.data.put("connectionIntent", false).put("automationEpisode", automation.episode())
+                    withoutListedApp = false
                     // Stop remains effective even when persistence becomes unavailable.
                     runCatching { persist(catalog) }.onFailure { if (it is Exception) report(it) }
-                    state("disconnecting"); engine.stop(); approval = null; state("disconnected")
+                    state("disconnecting"); engine.stop(); approval = null
+                    // Lockdown's notice speaks of the tunnel, which is gone; cleared before Disconnected is shown.
+                    clearError("per_app_lockdown_on")
+                    state("disconnected")
                     engine.service?.finish()
                 } catch (error: Exception) { state("failed"); report(error) }
             }
@@ -402,6 +410,7 @@ class Repository(private val app: ElarniApplication) {
             if (manual) automation.rearm(Automation.clock())
             stopRequested.set(false)
             automation.intent = true
+            withoutListedApp = false
             catalog.data.put("connectionIntent", true).put("automationEpisode", automation.episode())
             // An approval built before Connect would undo it. Connect works without the save, as Stop does.
             runCatching { persist(catalog) }.onFailure { if (it is Exception) report(it) }; revision++; state("connecting")
@@ -508,7 +517,7 @@ class Repository(private val app: ElarniApplication) {
             if (engine.service !== owner) { owner.closeTunnel(); return }
             runCatching { engine.stop() }
             if (BuildConfig.ELARNI_RECORDING) runCatching { engine.record(false) }
-            engine.detach(owner); waiting = null; startRetry.reset()
+            engine.detach(owner); waiting = null; startRetry.reset(); withoutListedApp = false
             if (revoked) {
                 automation.stop(); catalog.data.put("connectionIntent", false)
                 runCatching { persist(catalog) }; revision++; report(AppFailure("vpn_revoked"))
@@ -517,9 +526,11 @@ class Repository(private val app: ElarniApplication) {
         }
     }
     /** [requireListedApp] refuses a tunnel none of the listed apps can enter, which no app would use. Connect, its retry
-     *  and a settings change ask for it; a refresh must not fail for a per-app setting, and a running tunnel's own restart
-     *  (a listed app removed, another network) starts as before; with no listed app left, no app enters it ([packagesChanged]).
-     *  [answers]: the server's names, looked up before ([Engine.lookUp]). */
+     *  and a settings change ask for it, as do recovery and failover unless the connection runs without a listed app
+     *  ([withoutListedApp]); a refresh must not fail for a per-app setting, and a running tunnel's own restart (a listed app
+     *  removed, another network) starts as before; with no listed app left, no app enters it ([packagesChanged]).
+     *  [answers]: the server's names, looked up before ([Engine.lookUp]). A tunnel built with its app lists ends lockdown's
+     *  notice, which no longer holds. */
     private fun start(value: Catalog, generation: Long, keepTunnel: Boolean = wantsRecovery(), requireListedApp: Boolean = false,
         answers: Map<String, Result<List<java.net.InetAddress>>> = emptyMap()) {
         check(generation)
@@ -532,8 +543,10 @@ class Repository(private val app: ElarniApplication) {
         }
         check(generation)
         engine.start(value, keepTunnel, answers) { check(generation) }
+        if (engine.service?.splitsApps == true) clearError("per_app_lockdown_on")
     }
-    private fun apply(candidate: Catalog, generation: Long, refresh: Boolean = false): JSONObject {
+    /** [requireListedApp]: as for [start], which a change that restarts the tunnel asks for; a refresh does not. */
+    private fun apply(candidate: Catalog, generation: Long, refresh: Boolean = false, requireListedApp: Boolean = !refresh): JSONObject {
         check(generation); candidate.reconcileSelection(); candidate.validate()
         if (candidate.data.mapObject("automation").optBoolean("enabled")) {
             runCatching { Automation.validate(candidate.data.getJSONObject("automation"), candidate) }.onFailure { candidate.data.getJSONObject("automation").put("enabled", false) }
@@ -564,7 +577,7 @@ class Repository(private val app: ElarniApplication) {
                 persist(before, candidate); journal = true
                 state("connecting")
                 if (candidate.selected.isEmpty()) { engine.stop(); candidate.data.put("connectionIntent", false); automation.stop() }
-                else { start(candidate, generation, requireListedApp = !refresh); started = true }
+                else { start(candidate, generation, requireListedApp = requireListedApp); started = true }
             }
             check(generation)
             persist(candidate)
@@ -722,6 +735,9 @@ class Repository(private val app: ElarniApplication) {
                 val results = mutableListOf<JSONObject>()
                 if (ids.isEmpty()) return obj("results" to JSONArray())
                 val trace = args.optBoolean("trace")
+                // Ping runs as this app, so inside a tunnel this app alone enters its echo would measure the tunnel; the TCP
+                // check, bound to the physical network, stands in for it and the result says so.
+                val probing = if (args.string("protocol") == "icmp" && engine.service?.selfOnly == true) args.copy().put("protocol", "tcp") else args
                 if (trace) mutable.update { it.copy(exits = it.exits + ids.associateWith { nodeID -> obj("nodeId" to nodeID, "status" to "pending") }) }
                 val workers = Executors.newFixedThreadPool(minOf(32, ids.size))
                 val completed = ExecutorCompletionService<JSONObject>(workers)
@@ -738,7 +754,7 @@ class Repository(private val app: ElarniApplication) {
                 try {
                     fun submitNext(): Boolean {
                         val key = queues.keys.firstOrNull { (busy[it] ?: 0) < 2 } ?: return false
-                        val waiting = queues.getValue(key); val nodeID = waiting.removeFirst(); val options = args.copy()
+                        val waiting = queues.getValue(key); val nodeID = waiting.removeFirst(); val options = probing.copy()
                         if (waiting.isEmpty()) queues.remove(key)
                         busy[key] = (busy[key] ?: 0) + 1; keys[nodeID] = key; running++
                         completed.submit(java.util.concurrent.Callable {
@@ -972,7 +988,7 @@ class Repository(private val app: ElarniApplication) {
     private fun systemInfo() = obj("platform" to "Android ${Build.VERSION.RELEASE}", "sdk" to Build.VERSION.SDK_INT, "device" to "${Build.MANUFACTURER} ${Build.MODEL}",
         "abis" to JSONArray(Build.SUPPORTED_ABIS.toList()), "cores" to Runtime.getRuntime().availableProcessors(), "app" to BuildConfig.VERSION_NAME,
         "core" to Native.call("xrayVersion").string("version"), "vpnConsent" to vpnConsented(app),
-        "alwaysOn" to (engine.service?.isAlwaysOn == true), "lockdown" to (engine.service?.isLockdownEnabled == true), "networkAvailable" to (engine.physical() != null),
+        "alwaysOn" to (engine.service?.isAlwaysOn == true), "lockdown" to (engine.service?.readLockdown?.invoke() == true), "networkAvailable" to (engine.physical() != null),
         "batteryExempt" to app.getSystemService(android.os.PowerManager::class.java).isIgnoringBatteryOptimizations(app.packageName))
     private fun routeTable(): JSONObject {
         val connectivity = app.getSystemService(android.net.ConnectivityManager::class.java)
@@ -1016,14 +1032,17 @@ class Repository(private val app: ElarniApplication) {
     }
     /** A listed app installed, removed or reinstalled while connected takes its route once the tunnel is built again.
      *  When Only listed apps has none of its apps left installed, the connection stays up with no other app in the tunnel,
-     *  and the state says why until one is installed again. Lockdown, which blocks the apps a VPN leaves out, takes every app. */
+     *  also through recovery and failover ([withoutListedApp]), and the state says why until one is installed again.
+     *  Lockdown, which blocks the apps a VPN leaves out, takes every app. */
     suspend fun packagesChanged() {
         ready.await(); mutex.withLock {
             if (stopRequested.get() || !engine.listedAppsChanged()) return@withLock
             restart(epoch.get())
+            // Also when this restart failed: recovery retries the connection as it now is.
+            withoutListedApp = engine.noListedAppInstalled(catalog.settings)
             if (mutable.value.connection == "connected") {
                 if (!engine.noListedAppInstalled(catalog.settings)) mutable.update { it.copy(error = it.error.takeUnless { error -> error == "per_app_none_installed" }) }
-                else if (engine.service?.isLockdownEnabled == false) report(AppFailure("per_app_none_installed"))
+                else if (engine.service?.readLockdown?.invoke() == false) report(AppFailure("per_app_none_installed"))
             }
             publish()
         }
@@ -1184,7 +1203,7 @@ class Repository(private val app: ElarniApplication) {
                         }
                         if (chosen != null && chosen != catalog.selected) {
                             val candidate = catalog.copy(); candidate.data.put("selectedNodeId", chosen)
-                            apply(candidate, generation); automation.lastSwitch = time; automation.healthy(time); healthy = true
+                            apply(candidate, generation, requireListedApp = !withoutListedApp); automation.lastSwitch = time; automation.healthy(time); healthy = true
                         }
                         automation.lastOptimization = time
                     }
@@ -1199,7 +1218,7 @@ class Repository(private val app: ElarniApplication) {
                     val stall = engine.running && transfer.confirmed
                     if (!stall || transfer.mayRestart(runningServer())) {
                         if (stall) transfer.restarting(runningServer())
-                        try { state("connecting"); start(catalog, generation, requireListedApp = true); automation.healthy(Automation.clock()); state("connected") }
+                        try { state("connecting"); start(catalog, generation, requireListedApp = !withoutListedApp); automation.healthy(Automation.clock()); state("connected") }
                         catch (error: Exception) { check(generation); state("failed"); automation.schedule(Automation.clock()) }
                     }
                 }
