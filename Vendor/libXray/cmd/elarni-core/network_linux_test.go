@@ -1371,6 +1371,15 @@ func TestLinuxGuardOfAKilledTunnelIsReportedAndCleared(t *testing.T) {
 	if err := live.Start(); err != nil {
 		t.Fatal(err)
 	}
+	// Start can return before the new program's arguments are in place: its cmdline reads empty
+	// for a moment, and it is no supervisor yet.
+	for deadline := time.Now().Add(2 * time.Second); !linuxSupervisorAlive(live.Process.Pid); time.Sleep(time.Millisecond) {
+		if time.Now().After(deadline) {
+			live.Process.Kill()
+			live.Wait()
+			t.Fatal("the stand-in supervisor did not start")
+		}
+	}
 	reported := linuxGuardLeft()
 	live.Process.Kill()
 	live.Wait()
