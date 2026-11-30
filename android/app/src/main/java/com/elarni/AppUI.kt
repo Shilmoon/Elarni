@@ -1426,7 +1426,7 @@ private fun quota(metadata: JSONObject): Triple<String, String, Float?> {
 fun pingFresh(node: JSONObject, result: JSONObject, time: Double) = result.string("configurationRevision") == node.string("configurationRevision", node.string("id")) && time - result.optDouble("timestamp", 0.0) in 0.0..300.0
 // Failures of a test that did not run against the server: another test or no connection, a test method or profile
 // it does not support, a cancel, and settings, asset and storage checks.
-private val pingNotRun = setOf("not_connected", "unsupported_ping_method", "unsupported_profile", "per_app_target_missing", "assets_unavailable",
+private val pingNotRun = setOf("not_connected", "unsupported_ping_method", "unsupported_profile", "per_app_target_missing", "per_app_target_chained", "assets_unavailable",
     "probe_busy", "probe_cancelled", "cancelled", "not_found", "input_too_large")
 /** What Select unreachable ticks: a current test that failed to reach the server. */
 fun pingUnreachable(node: JSONObject, result: JSONObject, time: Double): Boolean {
@@ -1622,6 +1622,7 @@ fun errorMessage(code: String, unreadable: Boolean = false, catalog: Catalog? = 
     // The code itself names no app: it goes into the issue list and the diagnostics export.
     "per_app_target_missing" -> catalog?.danglingTargets()?.takeIf { it.isNotEmpty() }?.let { tr(R.string.per_app_target_missing_named, appNames(it)) }
         ?: tr(R.string.an_app_in_per_app_routing)
+    "per_app_target_chained" -> tr(R.string.an_app_in_per_app_routing_is)
     "per_app_none_installed" -> tr(R.string.none_of_the_apps_chosen_for_the_vpn)
     "per_app_lockdown_on" -> tr(R.string.android_s_block_connections_without_vpn)
     "per_app_lockdown_off" -> tr(R.string.block_connections_without_vpn_is_off)

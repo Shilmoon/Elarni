@@ -44,6 +44,7 @@
     <string name="per_app_proxy_own_port">An app in Per-app routing uses a local proxy on that port. Choose another port, or change that app\'s target first.</string>
     <string name="per_app_turn_on_system_vpn_first">Per-app routing works only with System VPN on. Turn it on in Settings &gt; Connection first.</string>
     <string name="backup_restored_per_app_targets">These apps were routed through servers that are missing or hidden in the backup: %1$s. They follow the routing rules now.</string>
+    <string name="an_app_in_per_app_routing_is">An app in Per-app routing is routed through a server that connects through another server. Such a server cannot be an app\'s target. Choose another server for that app in Per-app routing.</string>
     <string name="none_of_the_apps_chosen_for_the_vpn">None of the apps chosen for the VPN is installed. Choose apps in Per-app routing or turn it off.</string>
     <string name="android_s_block_connections_without_vpn">Android\'s \"Block connections without VPN\" is on. Apps that per-app routing keeps out of the VPN now pass through Elarni, which sends them directly.</string>
     <string name="block_connections_without_vpn_is_off">\"Block connections without VPN\" is off. Per-app routing keeps its apps out of the VPN again.</string>

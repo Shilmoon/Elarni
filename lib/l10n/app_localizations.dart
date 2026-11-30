@@ -242,6 +242,18 @@ abstract class AppLocalizations {
   /// **'{apps} in Per-app routing: the server no longer exists.'**
   String issuePerAppTargetMissingNamed(String apps);
 
+  /// No description provided for @issuePerAppTargetChainedRemedy.
+  ///
+  /// In en, this message translates to:
+  /// **'Choose another server for that app in Per-app routing.'**
+  String get issuePerAppTargetChainedRemedy;
+
+  /// No description provided for @issuePerAppTargetChained.
+  ///
+  /// In en, this message translates to:
+  /// **'An app in Per-app routing is routed through a server that connects through another server. Such a server cannot be an app\'s target.'**
+  String get issuePerAppTargetChained;
+
   /// No description provided for @issueAssetsMissingRemedy.
   ///
   /// In en, this message translates to:

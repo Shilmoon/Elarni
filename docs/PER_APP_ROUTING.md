@@ -22,7 +22,9 @@ back to itself: its connections, and those of other copies of the same program, 
 rule for apps that are not listed, and the log says so. On Android, a server whose name another
 subscription's server shares shows its subscription's name, and a proxy cannot use Elarni's own
 SOCKS or HTTP port: moving that port onto an app's proxy, or loading a profile whose proxy uses
-it, is refused and says so. Per-app routing covers only traffic that enters the VPN:
+it, is refused and says so. A server that connects through another server (a chained profile)
+cannot be an app's target: Connect and the change that would use it are refused with a message
+that says so. Per-app routing covers only traffic that enters the VPN:
 
 - DNS queries are not per-app: every app's queries that enter the VPN go to the
   resolver your routing profile sets. On Android, apps kept out of the VPN use the
@@ -211,16 +213,22 @@ connections that shared one session to it (WireGuard, TUIC, ShadowQUIC, XHTTP or
 multiplexed transport). A change of anything else (the server, the routing profile, routes,
 DNS, listeners) restarts the tunnel.
 
+On macOS a change restarts the tunnel. While an app's server no longer exists, a change that
+keeps that server is refused and the connection is left as it is; a change made while the
+tunnel is reconnecting is applied by restarting it.
+
 ## A server that leaves its subscription
 
-On Windows, Linux and Android, when a subscription refresh removes the server an app is
-routed through, the refresh still applies, and a running connection keeps its old settings
+On Windows, macOS, Linux and Android, when a subscription refresh removes the server an app
+is routed through, the refresh still applies, and a running connection keeps its old settings
 until it ends; a notice says to choose another server for that app (on Windows and Linux also
-when you are not connected; on Android after a refresh you started, and it names the app). A
-change that would restart the tunnel without that server fails before the connection stops, and
-so does the next Connect, whose message names the app. On Android, a restart of the tunnel for
-another network or for a listed app installed or removed fails the same way: the running
-connection stays, and Home says why.
+when you are not connected; on Android after a refresh you started, and it names the app). On
+macOS, when the same refresh also removes the selected server, the server that replaces it is
+selected without touching the connection, and the notice says both. A change that would restart
+the tunnel without that server fails before the connection stops, and so does the next Connect,
+whose message names the app. On Android, a restart of the tunnel for another network or for a
+listed app installed or removed fails the same way: the running connection stays, and Home says
+why.
 
 When you delete or hide a server an app is routed through, or delete its subscription, the
 confirmation names those apps, and they follow your routing rules from then on. On Android,

@@ -2964,6 +2964,34 @@ void main() {
     );
   });
 
+  // A chained server as an app's target: the refusal names Per-app routing,
+  // not the server's profile.
+  testWidgets('a save refused for a chained per-app server says so', (
+    tester,
+  ) async {
+    final control = FakeTunnelControl()
+      ..onUpdate = (_) async => throw PlatformException(
+        code: 'per_app_target_chained',
+        message: 'native text',
+      );
+    await pumpApp(tester, control);
+    await openSettings(tester);
+    await selectCategory(tester, SettingsCategory.advanced);
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Enable fragmentation'));
+    await tester.pumpAndSettle();
+    expect(
+      find.text(
+        'Setting could not be applied. An app in Per-app routing is routed '
+        'through a server that connects through another server. Such a '
+        'server cannot be an app\'s target. Choose another server for that '
+        'app in Per-app routing.',
+      ),
+      findsOneWidget,
+    );
+    expect(find.textContaining('native text'), findsNothing);
+  });
+
   testWidgets('an occupied port is worded by its code', (tester) async {
     final control = FakeTunnelControl()
       ..onUpdate = (_) async => throw PlatformException(

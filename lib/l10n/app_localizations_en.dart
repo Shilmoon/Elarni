@@ -89,6 +89,14 @@ class AppLocalizationsEn extends AppLocalizations {
   }
 
   @override
+  String get issuePerAppTargetChainedRemedy =>
+      'Choose another server for that app in Per-app routing.';
+
+  @override
+  String get issuePerAppTargetChained =>
+      'An app in Per-app routing is routed through a server that connects through another server. Such a server cannot be an app\'s target.';
+
+  @override
   String get issueAssetsMissingRemedy =>
       'Open Routing and use Refresh routing data, then connect again.';
 

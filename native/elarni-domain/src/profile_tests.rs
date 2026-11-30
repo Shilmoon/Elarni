@@ -923,6 +923,39 @@ fn per_app_targets_refuse_what_they_cannot_honour() {
     );
 }
 
+// The apps name a chained server as the reason, so the user knows which target to change;
+// any other server a target cannot use stays an invalid outbound.
+#[test]
+fn a_chained_per_app_server_is_refused_as_chained() {
+    use crate::compiler::CompileError;
+    let settings = node("x", "nl.example.com")["settings"].clone();
+    let profile = json!({"outbounds":[{"tag":"hop", "protocol":"vless", "settings": settings,
+        "streamSettings":{"sockopt":{"dialerProxy":"direct"}}}, {"tag":"direct", "protocol":"freedom", "settings":{}}]});
+    let bare = json!({"protocol":"vless", "settings": settings, "streamSettings":{"sockopt":{"dialerProxy":"hop"}}});
+    let compile = |server: Value| {
+        compile_per_app(&per_app_runtime(
+            json!([{"process":"curl", "target":"server", "server": server}]),
+        ))
+    };
+    for server in [profile, bare] {
+        let result = compile(server.clone());
+        assert!(
+            matches!(result, Err(CompileError::PerAppTargetChained)),
+            "{server}: {result:?}"
+        );
+    }
+    for server in [
+        json!({"outbounds":[]}),
+        json!({"outbounds":[{"tag":"direct", "protocol":"freedom", "settings":{}}]}),
+    ] {
+        let result = compile(server.clone());
+        assert!(
+            matches!(result, Err(CompileError::InvalidOutbound)),
+            "{server}: {result:?}"
+        );
+    }
+}
+
 #[test]
 fn tcp_probe_eligibility_uses_the_endpoint_transport() {
     for (protocol, stream, supported) in [

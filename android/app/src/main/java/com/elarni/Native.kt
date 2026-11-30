@@ -60,7 +60,11 @@ object Native {
     /** [request] is the whole encoded envelope. */
     fun domain(operation: String, request: ByteArray): JSONObject = try {
         JSONObject(String(NativeBindings.domain(request), Charsets.UTF_8))
-    } catch (_: Exception) { throw AppFailure(if (operation == "compileProfile") "unsupported_profile" else "invalid_input") }
+    } catch (error: Exception) {
+        // A chained per-app target keeps its own code, which names what to change.
+        throw AppFailure(if (error is IllegalArgumentException && error.message == "per_app_target_chained") "per_app_target_chained"
+            else if (operation == "compileProfile") "unsupported_profile" else "invalid_input")
+    }
 
     // A download failure keeps its class, so the app can say whose fault it is.
     private val passedThrough = setOf("hwid_required", "hwid_limit", "invalid_target", "fetch_cancelled", "invalid_backup", "invalid_backup_password", "probe_cancelled", "probe_busy",

@@ -774,6 +774,8 @@ final class DesktopProxy {
         'operation': operation,
         'payload': payload,
       });
+    } on PerAppTargetChained {
+      throw desktopError('per_app_target_chained');
     } on Object {
       throw desktopError(
         operation == 'compileProfile'

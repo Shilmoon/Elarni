@@ -120,7 +120,8 @@ enum ConnectionSupportSnapshot {
     let issueAllowlist: Set<String> = ["permission_denied", "vpn_configuration_failed", "listener_unavailable", "check_target_failed",
       "connection_failed", "unsupported_policy", "recovery_exhausted", "missing_credentials", "invalid_recovery",
       "invalid_configuration", "recovery_required", "previous_restored", "status_unavailable", "check_failed",
-      "provider_unavailable", "disconnect_unconfirmed", "cancelled", "operation_failed", "export_failed"]
+      "provider_unavailable", "disconnect_unconfirmed", "cancelled", "operation_failed", "export_failed",
+      "per_app_target_missing", "per_app_target_chained"]
     return ["schemaVersion": 2, "platform": "macos", "state": states.contains(state) ? state : "unavailable",
       "recentIssues": issueCodes.prefix(8).map { issueAllowlist.contains($0) ? $0 : "operation_failed" },
       "endpoint": "[REDACTED]", "provider": counters,

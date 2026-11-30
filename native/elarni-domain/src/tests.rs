@@ -1548,6 +1548,41 @@ fn ffi_compile_hy2_reports_parse_and_compile_errors_and_owned_config() {
     assert!(!response.unwrap().to_string().contains("fixture-auth"));
 }
 
+// A chained per-app server has a status of its own, which the apps word; every other compile
+// error keeps the compile error status.
+#[test]
+fn ffi_compile_profile_reports_a_chained_per_app_server_by_its_own_status() {
+    let handle = FfiHandle::new();
+    let node = crate::profile_tests::node;
+    let request = |server: Value| {
+        json!({"schemaVersion": 1, "operation": "compileProfile", "payload": {
+            "profile": {"outbounds": [node("proxy", "edge.example.com")]},
+            "socksPort": 10890, "packetBackend": "xrayTun",
+            "runtime": {"perAppMode": "bypass", "perAppProcesses": ["curl"],
+                "perAppTargets": [{"process": "curl", "target": "server", "server": server}]}}})
+    };
+    let compile = |server: Value| handle.request(&serde_json::to_vec(&request(server)).unwrap());
+    let chained = json!({"outbounds": [{"tag": "hop", "protocol": "vless",
+        "settings": node("x", "nl.example.com")["settings"],
+        "streamSettings": {"sockopt": {"dialerProxy": "direct"}}},
+        {"tag": "direct", "protocol": "freedom", "settings": {}}]});
+    let (status, response) = compile(chained);
+    assert_eq!(status, ELARNI_STATUS_PER_APP_TARGET_CHAINED, "{response:?}");
+    assert_eq!(ELARNI_STATUS_PER_APP_TARGET_CHAINED, 8);
+    assert_eq!(
+        response.unwrap()["error"],
+        CompileError::PerAppTargetChained.to_string()
+    );
+    let (status, response) = compile(json!({"outbounds": []}));
+    assert_eq!(status, ELARNI_STATUS_COMPILE_ERROR, "{response:?}");
+    assert_eq!(
+        response.unwrap()["error"],
+        CompileError::InvalidOutbound.to_string()
+    );
+    let (status, response) = compile(node("x", "nl.example.com"));
+    assert_eq!(status, ELARNI_STATUS_OK, "{response:?}");
+}
+
 // Fragmentation is best effort for a single server too (the Apple apps compile bare outbounds
 // and Hysteria2 links one by one): one that cannot carry fragments connects without them.
 #[test]

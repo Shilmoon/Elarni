@@ -230,6 +230,21 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
   a subscription updated, it said "Loading app list…" until the update ended, and while it read
   the apps, Connect and Stop waited for it. The list now loads at once, and Connect and Stop no
   longer wait for it.
+- macOS: a settings change no longer cuts the connection when an app in Per-app routing uses a
+  server that no longer exists; it is refused and the tunnel runs on. A change made while the
+  tunnel reconnects after a network change now restarts it on the new settings instead of being
+  left for the next Connect, and one made while it connects or disconnects is refused until it
+  is done.
+- macOS: a subscription refresh that removes both the selected server and a server an app in
+  Per-app routing is routed through no longer disconnects. The connection keeps its old
+  settings, the replacement server is selected, and a notice says to choose another server for
+  that app.
+- macOS: the message for an app in Per-app routing whose server no longer exists can name the
+  app: Connect and a refused settings change now report every such app's rule.
+- A server that connects through another server, chosen as an app's target in Per-app routing,
+  is refused with a message that says so and to choose another server for that app, on every
+  platform, before the connection is touched. Windows, Linux and Android called it an unusable
+  profile, and on macOS the tunnel failed to start without saying why.
 - For contributors: the path-change burst tests of Hysteria, gRPC and TUIC
   (`TestBurstOfPathChangesRetiresOnceMore`) no longer fail on a runner whose timers run late.
   They sent ten signals over 90% of one check whatever the time taken, and a signal sent after
