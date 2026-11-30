@@ -1039,7 +1039,8 @@ final class RecentConnection {
   final String owner;
 
   /// A per-app rule for a listed app (or unidentified traffic) took it; each
-  /// target's rule is numbered: elarni-per-app-listed-0, -1, ...
+  /// listed rule is numbered, and one target can have several:
+  /// elarni-per-app-listed-0, -1, ...
   bool get listed =>
       rules.any((rule) => rule.startsWith('elarni-per-app-listed'));
 

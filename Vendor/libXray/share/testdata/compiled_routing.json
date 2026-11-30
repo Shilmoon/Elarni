@@ -854,6 +854,1816 @@
     },
     "stats": {}
   },
+  "per-app-change-0": {
+    "dns": {
+      "disableFallbackIfMatch": false,
+      "hosts": {
+        "direct-range.test": [
+          "198.51.100.7"
+        ],
+        "named-in-range.test": [
+          "198.51.100.8"
+        ],
+        "outside.test": [
+          "203.0.113.9"
+        ]
+      },
+      "queryStrategy": "UseIPv4",
+      "serveExpiredTTL": 3600,
+      "serveStale": true,
+      "servers": [
+        {
+          "address": "192.0.2.53",
+          "timeoutMs": 2000
+        },
+        {
+          "address": "192.0.2.54"
+        }
+      ],
+      "tag": "elarni-dns-client",
+      "useSystemHosts": false
+    },
+    "inbounds": [
+      {
+        "port": 0,
+        "protocol": "tun",
+        "settings": {
+          "mtu": 1500,
+          "name": "elarni-tun"
+        },
+        "sniffing": {
+          "destOverride": [
+            "http",
+            "tls",
+            "quic"
+          ],
+          "enabled": true,
+          "routeOnly": true
+        },
+        "tag": "elarni-tun"
+      },
+      {
+        "listen": "127.0.0.1",
+        "port": 10890,
+        "protocol": "socks",
+        "settings": {
+          "auth": "noauth",
+          "udp": true
+        },
+        "sniffing": {
+          "destOverride": [
+            "http",
+            "tls",
+            "quic"
+          ],
+          "enabled": true,
+          "routeOnly": true
+        },
+        "tag": "elarni-socks"
+      }
+    ],
+    "log": {
+      "access": "none",
+      "error": "none",
+      "loglevel": "none"
+    },
+    "outbounds": [
+      {
+        "mux": {
+          "enabled": false
+        },
+        "protocol": "vless",
+        "settings": {
+          "address": "127.0.0.1",
+          "encryption": "none",
+          "id": "00000000-0000-4000-8000-000000000001",
+          "port": 1
+        },
+        "tag": "elarni-proxy"
+      },
+      {
+        "protocol": "freedom",
+        "settings": {
+          "domainStrategy": "ForceIPv4"
+        },
+        "tag": "elarni-direct",
+        "targetStrategy": "ForceIPv4"
+      },
+      {
+        "protocol": "blackhole",
+        "settings": {
+          "response": {
+            "type": "none"
+          }
+        },
+        "tag": "elarni-block"
+      },
+      {
+        "protocol": "loopback",
+        "settings": {
+          "inboundTag": "elarni-dns-client"
+        },
+        "tag": "elarni-dns-forward"
+      },
+      {
+        "protocol": "dns",
+        "settings": {
+          "address": "192.0.2.53",
+          "network": "",
+          "port": 53,
+          "rules": [
+            {
+              "action": "hijack",
+              "qType": "1,28"
+            },
+            {
+              "action": "return",
+              "qType": "64,65"
+            },
+            {
+              "action": "direct"
+            }
+          ]
+        },
+        "streamSettings": {
+          "sockopt": {
+            "dialerProxy": "elarni-dns-forward"
+          }
+        },
+        "tag": "elarni-dns"
+      },
+      {
+        "protocol": "vless",
+        "settings": {
+          "address": "127.0.0.1",
+          "encryption": "none",
+          "id": "00000000-0000-4000-8000-000000000002",
+          "port": 443
+        },
+        "streamSettings": {
+          "network": "raw",
+          "security": "tls",
+          "tlsSettings": {
+            "serverName": "b.test"
+          }
+        },
+        "tag": "elarni-app-1cf34d62dcc355b5"
+      },
+      {
+        "protocol": "vless",
+        "settings": {
+          "address": "127.0.0.1",
+          "encryption": "none",
+          "id": "00000000-0000-4000-8000-000000000002",
+          "port": 443
+        },
+        "streamSettings": {
+          "network": "raw",
+          "security": "tls",
+          "tlsSettings": {
+            "serverName": "a.test"
+          }
+        },
+        "tag": "elarni-app-60c49fe7ab97683e"
+      },
+      {
+        "protocol": "socks",
+        "settings": {
+          "servers": [
+            {
+              "address": "127.0.0.1",
+              "port": 1088
+            }
+          ]
+        },
+        "tag": "elarni-app-8e5615ea546caf26"
+      },
+      {
+        "protocol": "vless",
+        "settings": {
+          "address": "127.0.0.1",
+          "encryption": "none",
+          "id": "00000000-0000-4000-8000-000000000002",
+          "port": 443
+        },
+        "streamSettings": {
+          "network": "raw",
+          "security": "tls",
+          "tlsSettings": {
+            "serverName": "c.test"
+          }
+        },
+        "tag": "elarni-app-b9e65dd7217e956c"
+      },
+      {
+        "protocol": "loopback",
+        "settings": {
+          "inboundTag": "elarni-apps-0"
+        },
+        "tag": "elarni-apps-0"
+      }
+    ],
+    "policy": {
+      "levels": {
+        "0": {
+          "connIdle": 1800,
+          "downlinkOnly": 0
+        }
+      },
+      "system": {
+        "statsInboundDownlink": true,
+        "statsInboundUplink": true
+      }
+    },
+    "routing": {
+      "domainStrategy": "IPIfNonMatch",
+      "rules": [
+        {
+          "inboundTag": [
+            "elarni-tun"
+          ],
+          "ip": [
+            "198.51.100.252/30",
+            "fdfe:dcba:9876::/126",
+            "fd76:6f75:7465::/126",
+            "192.0.2.0/30",
+            "2001:db8::/126"
+          ],
+          "network": "tcp,udp",
+          "outboundTag": "elarni-block",
+          "port": "1-52,54-65535",
+          "type": "field"
+        },
+        {
+          "inboundTag": [
+            "elarni-tun"
+          ],
+          "network": "tcp,udp",
+          "outboundTag": "elarni-apps-0",
+          "port": 53,
+          "ruleTag": "elarni-per-app-dns",
+          "type": "field"
+        },
+        {
+          "inboundTag": [
+            "elarni-tun"
+          ],
+          "network": "tcp,udp",
+          "outboundTag": "elarni-app-b9e65dd7217e956c",
+          "process": [
+            "/opt/x"
+          ],
+          "ruleTag": "elarni-per-app-listed-0",
+          "type": "field"
+        },
+        {
+          "inboundTag": [
+            "elarni-tun"
+          ],
+          "network": "tcp,udp",
+          "outboundTag": "elarni-app-60c49fe7ab97683e",
+          "process": [
+            "telegram"
+          ],
+          "ruleTag": "elarni-per-app-listed-1",
+          "type": "field"
+        },
+        {
+          "inboundTag": [
+            "elarni-tun"
+          ],
+          "network": "tcp,udp",
+          "outboundTag": "elarni-app-1cf34d62dcc355b5",
+          "process": [
+            "steam"
+          ],
+          "ruleTag": "elarni-per-app-listed-2",
+          "type": "field"
+        },
+        {
+          "inboundTag": [
+            "elarni-tun"
+          ],
+          "network": "tcp,udp",
+          "outboundTag": "elarni-app-8e5615ea546caf26",
+          "process": [
+            "curl"
+          ],
+          "ruleTag": "elarni-per-app-listed-3",
+          "type": "field"
+        },
+        {
+          "inboundTag": [
+            "elarni-tun"
+          ],
+          "network": "tcp,udp",
+          "outboundTag": "elarni-apps-0",
+          "ruleTag": "elarni-per-app-other",
+          "type": "field"
+        },
+        {
+          "inboundTag": [
+            "elarni-socks",
+            "elarni-http",
+            "elarni-apps-0"
+          ],
+          "network": "tcp,udp",
+          "outboundTag": "elarni-dns",
+          "port": 53,
+          "type": "field"
+        },
+        {
+          "inboundTag": [
+            "elarni-dns-client"
+          ],
+          "ip": [
+            "192.0.2.53"
+          ],
+          "network": "tcp,udp",
+          "outboundTag": "elarni-proxy",
+          "port": 53,
+          "type": "field"
+        },
+        {
+          "domain": [
+            "full:blocked.test"
+          ],
+          "inboundTag": null,
+          "outboundTag": "elarni-block",
+          "type": "field"
+        },
+        {
+          "inboundTag": null,
+          "ip": [
+            "198.51.100.0/24"
+          ],
+          "outboundTag": "elarni-direct",
+          "type": "field"
+        },
+        {
+          "domain": [
+            "full:named-in-range.test"
+          ],
+          "inboundTag": null,
+          "outboundTag": "elarni-proxy",
+          "type": "field"
+        },
+        {
+          "fallback": true,
+          "inboundTag": null,
+          "network": "tcp,udp",
+          "outboundTag": "elarni-proxy",
+          "type": "field"
+        }
+      ]
+    },
+    "stats": {}
+  },
+  "per-app-change-1": {
+    "dns": {
+      "disableFallbackIfMatch": false,
+      "hosts": {
+        "direct-range.test": [
+          "198.51.100.7"
+        ],
+        "named-in-range.test": [
+          "198.51.100.8"
+        ],
+        "outside.test": [
+          "203.0.113.9"
+        ]
+      },
+      "queryStrategy": "UseIPv4",
+      "serveExpiredTTL": 3600,
+      "serveStale": true,
+      "servers": [
+        {
+          "address": "192.0.2.53",
+          "timeoutMs": 2000
+        },
+        {
+          "address": "192.0.2.54"
+        }
+      ],
+      "tag": "elarni-dns-client",
+      "useSystemHosts": false
+    },
+    "inbounds": [
+      {
+        "port": 0,
+        "protocol": "tun",
+        "settings": {
+          "mtu": 1500,
+          "name": "elarni-tun"
+        },
+        "sniffing": {
+          "destOverride": [
+            "http",
+            "tls",
+            "quic"
+          ],
+          "enabled": true,
+          "routeOnly": true
+        },
+        "tag": "elarni-tun"
+      },
+      {
+        "listen": "127.0.0.1",
+        "port": 10890,
+        "protocol": "socks",
+        "settings": {
+          "auth": "noauth",
+          "udp": true
+        },
+        "sniffing": {
+          "destOverride": [
+            "http",
+            "tls",
+            "quic"
+          ],
+          "enabled": true,
+          "routeOnly": true
+        },
+        "tag": "elarni-socks"
+      }
+    ],
+    "log": {
+      "access": "none",
+      "error": "none",
+      "loglevel": "none"
+    },
+    "outbounds": [
+      {
+        "mux": {
+          "enabled": false
+        },
+        "protocol": "vless",
+        "settings": {
+          "address": "127.0.0.1",
+          "encryption": "none",
+          "id": "00000000-0000-4000-8000-000000000001",
+          "port": 1
+        },
+        "tag": "elarni-proxy"
+      },
+      {
+        "protocol": "freedom",
+        "settings": {
+          "domainStrategy": "ForceIPv4"
+        },
+        "tag": "elarni-direct",
+        "targetStrategy": "ForceIPv4"
+      },
+      {
+        "protocol": "blackhole",
+        "settings": {
+          "response": {
+            "type": "none"
+          }
+        },
+        "tag": "elarni-block"
+      },
+      {
+        "protocol": "loopback",
+        "settings": {
+          "inboundTag": "elarni-dns-client"
+        },
+        "tag": "elarni-dns-forward"
+      },
+      {
+        "protocol": "dns",
+        "settings": {
+          "address": "192.0.2.53",
+          "network": "",
+          "port": 53,
+          "rules": [
+            {
+              "action": "hijack",
+              "qType": "1,28"
+            },
+            {
+              "action": "return",
+              "qType": "64,65"
+            },
+            {
+              "action": "direct"
+            }
+          ]
+        },
+        "streamSettings": {
+          "sockopt": {
+            "dialerProxy": "elarni-dns-forward"
+          }
+        },
+        "tag": "elarni-dns"
+      },
+      {
+        "protocol": "vless",
+        "settings": {
+          "address": "127.0.0.1",
+          "encryption": "none",
+          "id": "00000000-0000-4000-8000-000000000002",
+          "port": 443
+        },
+        "streamSettings": {
+          "network": "raw",
+          "security": "tls",
+          "tlsSettings": {
+            "serverName": "b.test"
+          }
+        },
+        "tag": "elarni-app-1cf34d62dcc355b5"
+      },
+      {
+        "protocol": "socks",
+        "settings": {
+          "servers": [
+            {
+              "address": "127.0.0.1",
+              "port": 1088
+            }
+          ]
+        },
+        "tag": "elarni-app-8e5615ea546caf26"
+      },
+      {
+        "protocol": "vless",
+        "settings": {
+          "address": "127.0.0.1",
+          "encryption": "none",
+          "id": "00000000-0000-4000-8000-000000000002",
+          "port": 443
+        },
+        "streamSettings": {
+          "network": "raw",
+          "security": "tls",
+          "tlsSettings": {
+            "serverName": "c.test"
+          }
+        },
+        "tag": "elarni-app-b9e65dd7217e956c"
+      },
+      {
+        "protocol": "loopback",
+        "settings": {
+          "inboundTag": "elarni-apps-0"
+        },
+        "tag": "elarni-apps-0"
+      }
+    ],
+    "policy": {
+      "levels": {
+        "0": {
+          "connIdle": 1800,
+          "downlinkOnly": 0
+        }
+      },
+      "system": {
+        "statsInboundDownlink": true,
+        "statsInboundUplink": true
+      }
+    },
+    "routing": {
+      "domainStrategy": "IPIfNonMatch",
+      "rules": [
+        {
+          "inboundTag": [
+            "elarni-tun"
+          ],
+          "ip": [
+            "198.51.100.252/30",
+            "fdfe:dcba:9876::/126",
+            "fd76:6f75:7465::/126",
+            "192.0.2.0/30",
+            "2001:db8::/126"
+          ],
+          "network": "tcp,udp",
+          "outboundTag": "elarni-block",
+          "port": "1-52,54-65535",
+          "type": "field"
+        },
+        {
+          "inboundTag": [
+            "elarni-tun"
+          ],
+          "network": "tcp,udp",
+          "outboundTag": "elarni-apps-0",
+          "port": 53,
+          "ruleTag": "elarni-per-app-dns",
+          "type": "field"
+        },
+        {
+          "inboundTag": [
+            "elarni-tun"
+          ],
+          "network": "tcp,udp",
+          "outboundTag": "elarni-app-b9e65dd7217e956c",
+          "process": [
+            "/opt/x"
+          ],
+          "ruleTag": "elarni-per-app-listed-0",
+          "type": "field"
+        },
+        {
+          "inboundTag": [
+            "elarni-tun"
+          ],
+          "network": "tcp,udp",
+          "outboundTag": "elarni-direct",
+          "process": [
+            "telegram"
+          ],
+          "ruleTag": "elarni-per-app-listed-1",
+          "type": "field"
+        },
+        {
+          "inboundTag": [
+            "elarni-tun"
+          ],
+          "network": "tcp,udp",
+          "outboundTag": "elarni-app-1cf34d62dcc355b5",
+          "process": [
+            "steam"
+          ],
+          "ruleTag": "elarni-per-app-listed-2",
+          "type": "field"
+        },
+        {
+          "inboundTag": [
+            "elarni-tun"
+          ],
+          "network": "tcp,udp",
+          "outboundTag": "elarni-app-8e5615ea546caf26",
+          "process": [
+            "curl"
+          ],
+          "ruleTag": "elarni-per-app-listed-3",
+          "type": "field"
+        },
+        {
+          "inboundTag": [
+            "elarni-tun"
+          ],
+          "network": "tcp,udp",
+          "outboundTag": "elarni-apps-0",
+          "ruleTag": "elarni-per-app-other",
+          "type": "field"
+        },
+        {
+          "inboundTag": [
+            "elarni-socks",
+            "elarni-http",
+            "elarni-apps-0"
+          ],
+          "network": "tcp,udp",
+          "outboundTag": "elarni-dns",
+          "port": 53,
+          "type": "field"
+        },
+        {
+          "inboundTag": [
+            "elarni-dns-client"
+          ],
+          "ip": [
+            "192.0.2.53"
+          ],
+          "network": "tcp,udp",
+          "outboundTag": "elarni-proxy",
+          "port": 53,
+          "type": "field"
+        },
+        {
+          "domain": [
+            "full:blocked.test"
+          ],
+          "inboundTag": null,
+          "outboundTag": "elarni-block",
+          "type": "field"
+        },
+        {
+          "inboundTag": null,
+          "ip": [
+            "198.51.100.0/24"
+          ],
+          "outboundTag": "elarni-direct",
+          "type": "field"
+        },
+        {
+          "domain": [
+            "full:named-in-range.test"
+          ],
+          "inboundTag": null,
+          "outboundTag": "elarni-proxy",
+          "type": "field"
+        },
+        {
+          "fallback": true,
+          "inboundTag": null,
+          "network": "tcp,udp",
+          "outboundTag": "elarni-proxy",
+          "type": "field"
+        }
+      ]
+    },
+    "stats": {}
+  },
+  "per-app-change-2": {
+    "dns": {
+      "disableFallbackIfMatch": false,
+      "hosts": {
+        "direct-range.test": [
+          "198.51.100.7"
+        ],
+        "named-in-range.test": [
+          "198.51.100.8"
+        ],
+        "outside.test": [
+          "203.0.113.9"
+        ]
+      },
+      "queryStrategy": "UseIPv4",
+      "serveExpiredTTL": 3600,
+      "serveStale": true,
+      "servers": [
+        {
+          "address": "192.0.2.53",
+          "timeoutMs": 2000
+        },
+        {
+          "address": "192.0.2.54"
+        }
+      ],
+      "tag": "elarni-dns-client",
+      "useSystemHosts": false
+    },
+    "inbounds": [
+      {
+        "port": 0,
+        "protocol": "tun",
+        "settings": {
+          "mtu": 1500,
+          "name": "elarni-tun"
+        },
+        "sniffing": {
+          "destOverride": [
+            "http",
+            "tls",
+            "quic"
+          ],
+          "enabled": true,
+          "routeOnly": true
+        },
+        "tag": "elarni-tun"
+      },
+      {
+        "listen": "127.0.0.1",
+        "port": 10890,
+        "protocol": "socks",
+        "settings": {
+          "auth": "noauth",
+          "udp": true
+        },
+        "sniffing": {
+          "destOverride": [
+            "http",
+            "tls",
+            "quic"
+          ],
+          "enabled": true,
+          "routeOnly": true
+        },
+        "tag": "elarni-socks"
+      }
+    ],
+    "log": {
+      "access": "none",
+      "error": "none",
+      "loglevel": "none"
+    },
+    "outbounds": [
+      {
+        "mux": {
+          "enabled": false
+        },
+        "protocol": "vless",
+        "settings": {
+          "address": "127.0.0.1",
+          "encryption": "none",
+          "id": "00000000-0000-4000-8000-000000000001",
+          "port": 1
+        },
+        "tag": "elarni-proxy"
+      },
+      {
+        "protocol": "freedom",
+        "settings": {
+          "domainStrategy": "ForceIPv4"
+        },
+        "tag": "elarni-direct",
+        "targetStrategy": "ForceIPv4"
+      },
+      {
+        "protocol": "blackhole",
+        "settings": {
+          "response": {
+            "type": "none"
+          }
+        },
+        "tag": "elarni-block"
+      },
+      {
+        "protocol": "loopback",
+        "settings": {
+          "inboundTag": "elarni-dns-client"
+        },
+        "tag": "elarni-dns-forward"
+      },
+      {
+        "protocol": "dns",
+        "settings": {
+          "address": "192.0.2.53",
+          "network": "",
+          "port": 53,
+          "rules": [
+            {
+              "action": "hijack",
+              "qType": "1,28"
+            },
+            {
+              "action": "return",
+              "qType": "64,65"
+            },
+            {
+              "action": "direct"
+            }
+          ]
+        },
+        "streamSettings": {
+          "sockopt": {
+            "dialerProxy": "elarni-dns-forward"
+          }
+        },
+        "tag": "elarni-dns"
+      },
+      {
+        "protocol": "vless",
+        "settings": {
+          "address": "127.0.0.1",
+          "encryption": "none",
+          "id": "00000000-0000-4000-8000-000000000002",
+          "port": 443
+        },
+        "streamSettings": {
+          "network": "raw",
+          "security": "tls",
+          "tlsSettings": {
+            "serverName": "b.test"
+          }
+        },
+        "tag": "elarni-app-1cf34d62dcc355b5"
+      },
+      {
+        "protocol": "socks",
+        "settings": {
+          "servers": [
+            {
+              "address": "127.0.0.1",
+              "port": 1088
+            }
+          ]
+        },
+        "tag": "elarni-app-8e5615ea546caf26"
+      },
+      {
+        "protocol": "vless",
+        "settings": {
+          "address": "127.0.0.1",
+          "encryption": "none",
+          "id": "00000000-0000-4000-8000-000000000002",
+          "port": 443
+        },
+        "streamSettings": {
+          "network": "raw",
+          "security": "tls",
+          "tlsSettings": {
+            "serverName": "c.test"
+          }
+        },
+        "tag": "elarni-app-b9e65dd7217e956c"
+      },
+      {
+        "protocol": "loopback",
+        "settings": {
+          "inboundTag": "elarni-apps-0"
+        },
+        "tag": "elarni-apps-0"
+      }
+    ],
+    "policy": {
+      "levels": {
+        "0": {
+          "connIdle": 1800,
+          "downlinkOnly": 0
+        }
+      },
+      "system": {
+        "statsInboundDownlink": true,
+        "statsInboundUplink": true
+      }
+    },
+    "routing": {
+      "domainStrategy": "IPIfNonMatch",
+      "rules": [
+        {
+          "inboundTag": [
+            "elarni-tun"
+          ],
+          "ip": [
+            "198.51.100.252/30",
+            "fdfe:dcba:9876::/126",
+            "fd76:6f75:7465::/126",
+            "192.0.2.0/30",
+            "2001:db8::/126"
+          ],
+          "network": "tcp,udp",
+          "outboundTag": "elarni-block",
+          "port": "1-52,54-65535",
+          "type": "field"
+        },
+        {
+          "inboundTag": [
+            "elarni-tun"
+          ],
+          "network": "tcp,udp",
+          "outboundTag": "elarni-apps-0",
+          "port": 53,
+          "ruleTag": "elarni-per-app-dns",
+          "type": "field"
+        },
+        {
+          "inboundTag": [
+            "elarni-tun"
+          ],
+          "network": "tcp,udp",
+          "outboundTag": "elarni-app-b9e65dd7217e956c",
+          "process": [
+            "/opt/x"
+          ],
+          "ruleTag": "elarni-per-app-listed-0",
+          "type": "field"
+        },
+        {
+          "inboundTag": [
+            "elarni-tun"
+          ],
+          "network": "tcp,udp",
+          "outboundTag": "elarni-direct",
+          "process": [
+            "telegram"
+          ],
+          "ruleTag": "elarni-per-app-listed-1",
+          "type": "field"
+        },
+        {
+          "inboundTag": [
+            "elarni-tun"
+          ],
+          "network": "tcp,udp",
+          "outboundTag": "elarni-app-1cf34d62dcc355b5",
+          "process": [
+            "steam"
+          ],
+          "ruleTag": "elarni-per-app-listed-2",
+          "type": "field"
+        },
+        {
+          "inboundTag": [
+            "elarni-tun"
+          ],
+          "network": "tcp,udp",
+          "outboundTag": "elarni-app-8e5615ea546caf26",
+          "process": [
+            "curl"
+          ],
+          "ruleTag": "elarni-per-app-listed-3",
+          "type": "field"
+        },
+        {
+          "inboundTag": [
+            "elarni-tun"
+          ],
+          "network": "tcp,udp",
+          "outboundTag": "elarni-app-b9e65dd7217e956c",
+          "process": [
+            "children:/opt/x"
+          ],
+          "ruleTag": "elarni-per-app-listed-4",
+          "type": "field"
+        },
+        {
+          "inboundTag": [
+            "elarni-tun"
+          ],
+          "network": "tcp,udp",
+          "outboundTag": "elarni-apps-0",
+          "ruleTag": "elarni-per-app-other",
+          "type": "field"
+        },
+        {
+          "inboundTag": [
+            "elarni-socks",
+            "elarni-http",
+            "elarni-apps-0"
+          ],
+          "network": "tcp,udp",
+          "outboundTag": "elarni-dns",
+          "port": 53,
+          "type": "field"
+        },
+        {
+          "inboundTag": [
+            "elarni-dns-client"
+          ],
+          "ip": [
+            "192.0.2.53"
+          ],
+          "network": "tcp,udp",
+          "outboundTag": "elarni-proxy",
+          "port": 53,
+          "type": "field"
+        },
+        {
+          "domain": [
+            "full:blocked.test"
+          ],
+          "inboundTag": null,
+          "outboundTag": "elarni-block",
+          "type": "field"
+        },
+        {
+          "inboundTag": null,
+          "ip": [
+            "198.51.100.0/24"
+          ],
+          "outboundTag": "elarni-direct",
+          "type": "field"
+        },
+        {
+          "domain": [
+            "full:named-in-range.test"
+          ],
+          "inboundTag": null,
+          "outboundTag": "elarni-proxy",
+          "type": "field"
+        },
+        {
+          "fallback": true,
+          "inboundTag": null,
+          "network": "tcp,udp",
+          "outboundTag": "elarni-proxy",
+          "type": "field"
+        }
+      ]
+    },
+    "stats": {}
+  },
+  "per-app-change-3": {
+    "dns": {
+      "disableFallbackIfMatch": false,
+      "hosts": {
+        "direct-range.test": [
+          "198.51.100.7"
+        ],
+        "named-in-range.test": [
+          "198.51.100.8"
+        ],
+        "outside.test": [
+          "203.0.113.9"
+        ]
+      },
+      "queryStrategy": "UseIPv4",
+      "serveExpiredTTL": 3600,
+      "serveStale": true,
+      "servers": [
+        {
+          "address": "192.0.2.53",
+          "timeoutMs": 2000
+        },
+        {
+          "address": "192.0.2.54"
+        }
+      ],
+      "tag": "elarni-dns-client",
+      "useSystemHosts": false
+    },
+    "inbounds": [
+      {
+        "port": 0,
+        "protocol": "tun",
+        "settings": {
+          "mtu": 1500,
+          "name": "elarni-tun"
+        },
+        "sniffing": {
+          "destOverride": [
+            "http",
+            "tls",
+            "quic"
+          ],
+          "enabled": true,
+          "routeOnly": true
+        },
+        "tag": "elarni-tun"
+      },
+      {
+        "listen": "127.0.0.1",
+        "port": 10890,
+        "protocol": "socks",
+        "settings": {
+          "auth": "noauth",
+          "udp": true
+        },
+        "sniffing": {
+          "destOverride": [
+            "http",
+            "tls",
+            "quic"
+          ],
+          "enabled": true,
+          "routeOnly": true
+        },
+        "tag": "elarni-socks"
+      }
+    ],
+    "log": {
+      "access": "none",
+      "error": "none",
+      "loglevel": "none"
+    },
+    "outbounds": [
+      {
+        "mux": {
+          "enabled": false
+        },
+        "protocol": "vless",
+        "settings": {
+          "address": "127.0.0.1",
+          "encryption": "none",
+          "id": "00000000-0000-4000-8000-000000000001",
+          "port": 1
+        },
+        "tag": "elarni-proxy"
+      },
+      {
+        "protocol": "freedom",
+        "settings": {
+          "domainStrategy": "ForceIPv4"
+        },
+        "tag": "elarni-direct",
+        "targetStrategy": "ForceIPv4"
+      },
+      {
+        "protocol": "blackhole",
+        "settings": {
+          "response": {
+            "type": "none"
+          }
+        },
+        "tag": "elarni-block"
+      },
+      {
+        "protocol": "loopback",
+        "settings": {
+          "inboundTag": "elarni-dns-client"
+        },
+        "tag": "elarni-dns-forward"
+      },
+      {
+        "protocol": "dns",
+        "settings": {
+          "address": "192.0.2.53",
+          "network": "",
+          "port": 53,
+          "rules": [
+            {
+              "action": "hijack",
+              "qType": "1,28"
+            },
+            {
+              "action": "return",
+              "qType": "64,65"
+            },
+            {
+              "action": "direct"
+            }
+          ]
+        },
+        "streamSettings": {
+          "sockopt": {
+            "dialerProxy": "elarni-dns-forward"
+          }
+        },
+        "tag": "elarni-dns"
+      },
+      {
+        "protocol": "vless",
+        "settings": {
+          "address": "127.0.0.1",
+          "encryption": "none",
+          "id": "00000000-0000-4000-8000-000000000002",
+          "port": 443
+        },
+        "streamSettings": {
+          "network": "raw",
+          "security": "tls",
+          "tlsSettings": {
+            "serverName": "b.test"
+          }
+        },
+        "tag": "elarni-app-1cf34d62dcc355b5"
+      },
+      {
+        "protocol": "socks",
+        "settings": {
+          "servers": [
+            {
+              "address": "127.0.0.1",
+              "port": 1089
+            }
+          ]
+        },
+        "tag": "elarni-app-73f2719f79420c69"
+      },
+      {
+        "protocol": "vless",
+        "settings": {
+          "address": "127.0.0.1",
+          "encryption": "none",
+          "id": "00000000-0000-4000-8000-000000000002",
+          "port": 443
+        },
+        "streamSettings": {
+          "network": "raw",
+          "security": "tls",
+          "tlsSettings": {
+            "serverName": "c.test"
+          }
+        },
+        "tag": "elarni-app-b9e65dd7217e956c"
+      },
+      {
+        "protocol": "loopback",
+        "settings": {
+          "inboundTag": "elarni-apps-0"
+        },
+        "tag": "elarni-apps-0"
+      }
+    ],
+    "policy": {
+      "levels": {
+        "0": {
+          "connIdle": 1800,
+          "downlinkOnly": 0
+        }
+      },
+      "system": {
+        "statsInboundDownlink": true,
+        "statsInboundUplink": true
+      }
+    },
+    "routing": {
+      "domainStrategy": "IPIfNonMatch",
+      "rules": [
+        {
+          "inboundTag": [
+            "elarni-tun"
+          ],
+          "ip": [
+            "198.51.100.252/30",
+            "fdfe:dcba:9876::/126",
+            "fd76:6f75:7465::/126",
+            "192.0.2.0/30",
+            "2001:db8::/126"
+          ],
+          "network": "tcp,udp",
+          "outboundTag": "elarni-block",
+          "port": "1-52,54-65535",
+          "type": "field"
+        },
+        {
+          "inboundTag": [
+            "elarni-tun"
+          ],
+          "network": "tcp,udp",
+          "outboundTag": "elarni-apps-0",
+          "port": 53,
+          "ruleTag": "elarni-per-app-dns",
+          "type": "field"
+        },
+        {
+          "inboundTag": [
+            "elarni-tun"
+          ],
+          "network": "tcp,udp",
+          "outboundTag": "elarni-app-b9e65dd7217e956c",
+          "process": [
+            "/opt/x"
+          ],
+          "ruleTag": "elarni-per-app-listed-0",
+          "type": "field"
+        },
+        {
+          "inboundTag": [
+            "elarni-tun"
+          ],
+          "network": "tcp,udp",
+          "outboundTag": "elarni-direct",
+          "process": [
+            "telegram"
+          ],
+          "ruleTag": "elarni-per-app-listed-1",
+          "type": "field"
+        },
+        {
+          "inboundTag": [
+            "elarni-tun"
+          ],
+          "network": "tcp,udp",
+          "outboundTag": "elarni-app-1cf34d62dcc355b5",
+          "process": [
+            "steam"
+          ],
+          "ruleTag": "elarni-per-app-listed-2",
+          "type": "field"
+        },
+        {
+          "inboundTag": [
+            "elarni-tun"
+          ],
+          "network": "tcp,udp",
+          "outboundTag": "elarni-app-73f2719f79420c69",
+          "process": [
+            "curl"
+          ],
+          "ruleTag": "elarni-per-app-listed-3",
+          "type": "field"
+        },
+        {
+          "inboundTag": [
+            "elarni-tun"
+          ],
+          "network": "tcp,udp",
+          "outboundTag": "elarni-app-b9e65dd7217e956c",
+          "process": [
+            "children:/opt/x"
+          ],
+          "ruleTag": "elarni-per-app-listed-4",
+          "type": "field"
+        },
+        {
+          "inboundTag": [
+            "elarni-tun"
+          ],
+          "network": "tcp,udp",
+          "outboundTag": "elarni-apps-0",
+          "ruleTag": "elarni-per-app-other",
+          "type": "field"
+        },
+        {
+          "inboundTag": [
+            "elarni-socks",
+            "elarni-http",
+            "elarni-apps-0"
+          ],
+          "network": "tcp,udp",
+          "outboundTag": "elarni-dns",
+          "port": 53,
+          "type": "field"
+        },
+        {
+          "inboundTag": [
+            "elarni-dns-client"
+          ],
+          "ip": [
+            "192.0.2.53"
+          ],
+          "network": "tcp,udp",
+          "outboundTag": "elarni-proxy",
+          "port": 53,
+          "type": "field"
+        },
+        {
+          "domain": [
+            "full:blocked.test"
+          ],
+          "inboundTag": null,
+          "outboundTag": "elarni-block",
+          "type": "field"
+        },
+        {
+          "inboundTag": null,
+          "ip": [
+            "198.51.100.0/24"
+          ],
+          "outboundTag": "elarni-direct",
+          "type": "field"
+        },
+        {
+          "domain": [
+            "full:named-in-range.test"
+          ],
+          "inboundTag": null,
+          "outboundTag": "elarni-proxy",
+          "type": "field"
+        },
+        {
+          "fallback": true,
+          "inboundTag": null,
+          "network": "tcp,udp",
+          "outboundTag": "elarni-proxy",
+          "type": "field"
+        }
+      ]
+    },
+    "stats": {}
+  },
+  "per-app-change-4": {
+    "dns": {
+      "disableFallbackIfMatch": false,
+      "hosts": {
+        "direct-range.test": [
+          "198.51.100.7"
+        ],
+        "named-in-range.test": [
+          "198.51.100.8"
+        ],
+        "outside.test": [
+          "203.0.113.9"
+        ]
+      },
+      "queryStrategy": "UseIPv4",
+      "serveExpiredTTL": 3600,
+      "serveStale": true,
+      "servers": [
+        {
+          "address": "192.0.2.53",
+          "timeoutMs": 2000
+        },
+        {
+          "address": "192.0.2.54"
+        }
+      ],
+      "tag": "elarni-dns-client",
+      "useSystemHosts": false
+    },
+    "inbounds": [
+      {
+        "port": 0,
+        "protocol": "tun",
+        "settings": {
+          "mtu": 1500,
+          "name": "elarni-tun"
+        },
+        "sniffing": {
+          "destOverride": [
+            "http",
+            "tls",
+            "quic"
+          ],
+          "enabled": true,
+          "routeOnly": true
+        },
+        "tag": "elarni-tun"
+      },
+      {
+        "listen": "127.0.0.1",
+        "port": 10890,
+        "protocol": "socks",
+        "settings": {
+          "auth": "noauth",
+          "udp": true
+        },
+        "sniffing": {
+          "destOverride": [
+            "http",
+            "tls",
+            "quic"
+          ],
+          "enabled": true,
+          "routeOnly": true
+        },
+        "tag": "elarni-socks"
+      }
+    ],
+    "log": {
+      "access": "none",
+      "error": "none",
+      "loglevel": "none"
+    },
+    "outbounds": [
+      {
+        "mux": {
+          "enabled": false
+        },
+        "protocol": "vless",
+        "settings": {
+          "address": "127.0.0.1",
+          "encryption": "none",
+          "id": "00000000-0000-4000-8000-000000000001",
+          "port": 1
+        },
+        "tag": "elarni-proxy"
+      },
+      {
+        "protocol": "freedom",
+        "settings": {
+          "domainStrategy": "ForceIPv4"
+        },
+        "tag": "elarni-direct",
+        "targetStrategy": "ForceIPv4"
+      },
+      {
+        "protocol": "blackhole",
+        "settings": {
+          "response": {
+            "type": "none"
+          }
+        },
+        "tag": "elarni-block"
+      },
+      {
+        "protocol": "loopback",
+        "settings": {
+          "inboundTag": "elarni-dns-client"
+        },
+        "tag": "elarni-dns-forward"
+      },
+      {
+        "protocol": "dns",
+        "settings": {
+          "address": "192.0.2.53",
+          "network": "",
+          "port": 53,
+          "rules": [
+            {
+              "action": "hijack",
+              "qType": "1,28"
+            },
+            {
+              "action": "return",
+              "qType": "64,65"
+            },
+            {
+              "action": "direct"
+            }
+          ]
+        },
+        "streamSettings": {
+          "sockopt": {
+            "dialerProxy": "elarni-dns-forward"
+          }
+        },
+        "tag": "elarni-dns"
+      },
+      {
+        "protocol": "vless",
+        "settings": {
+          "address": "127.0.0.1",
+          "encryption": "none",
+          "id": "00000000-0000-4000-8000-000000000002",
+          "port": 443
+        },
+        "streamSettings": {
+          "network": "raw",
+          "security": "tls",
+          "tlsSettings": {
+            "serverName": "b.test"
+          }
+        },
+        "tag": "elarni-app-1cf34d62dcc355b5"
+      },
+      {
+        "protocol": "vless",
+        "settings": {
+          "address": "127.0.0.1",
+          "encryption": "none",
+          "id": "00000000-0000-4000-8000-000000000002",
+          "port": 443
+        },
+        "streamSettings": {
+          "network": "raw",
+          "security": "tls",
+          "tlsSettings": {
+            "serverName": "a.test"
+          }
+        },
+        "tag": "elarni-app-60c49fe7ab97683e"
+      },
+      {
+        "protocol": "socks",
+        "settings": {
+          "servers": [
+            {
+              "address": "127.0.0.1",
+              "port": 1089
+            }
+          ]
+        },
+        "tag": "elarni-app-73f2719f79420c69"
+      },
+      {
+        "protocol": "vless",
+        "settings": {
+          "address": "127.0.0.1",
+          "encryption": "none",
+          "id": "00000000-0000-4000-8000-000000000002",
+          "port": 443
+        },
+        "streamSettings": {
+          "network": "raw",
+          "security": "tls",
+          "tlsSettings": {
+            "serverName": "c.test"
+          }
+        },
+        "tag": "elarni-app-b9e65dd7217e956c"
+      },
+      {
+        "protocol": "loopback",
+        "settings": {
+          "inboundTag": "elarni-apps-0"
+        },
+        "tag": "elarni-apps-0"
+      }
+    ],
+    "policy": {
+      "levels": {
+        "0": {
+          "connIdle": 1800,
+          "downlinkOnly": 0
+        }
+      },
+      "system": {
+        "statsInboundDownlink": true,
+        "statsInboundUplink": true
+      }
+    },
+    "routing": {
+      "domainStrategy": "IPIfNonMatch",
+      "rules": [
+        {
+          "inboundTag": [
+            "elarni-tun"
+          ],
+          "ip": [
+            "198.51.100.252/30",
+            "fdfe:dcba:9876::/126",
+            "fd76:6f75:7465::/126",
+            "192.0.2.0/30",
+            "2001:db8::/126"
+          ],
+          "network": "tcp,udp",
+          "outboundTag": "elarni-block",
+          "port": "1-52,54-65535",
+          "type": "field"
+        },
+        {
+          "inboundTag": [
+            "elarni-tun"
+          ],
+          "network": "tcp,udp",
+          "outboundTag": "elarni-apps-0",
+          "port": 53,
+          "ruleTag": "elarni-per-app-dns",
+          "type": "field"
+        },
+        {
+          "inboundTag": [
+            "elarni-tun"
+          ],
+          "network": "tcp,udp",
+          "outboundTag": "elarni-app-b9e65dd7217e956c",
+          "process": [
+            "/opt/x"
+          ],
+          "ruleTag": "elarni-per-app-listed-0",
+          "type": "field"
+        },
+        {
+          "inboundTag": [
+            "elarni-tun"
+          ],
+          "network": "tcp,udp",
+          "outboundTag": "elarni-app-60c49fe7ab97683e",
+          "process": [
+            "telegram"
+          ],
+          "ruleTag": "elarni-per-app-listed-1",
+          "type": "field"
+        },
+        {
+          "inboundTag": [
+            "elarni-tun"
+          ],
+          "network": "tcp,udp",
+          "outboundTag": "elarni-app-1cf34d62dcc355b5",
+          "process": [
+            "steam"
+          ],
+          "ruleTag": "elarni-per-app-listed-2",
+          "type": "field"
+        },
+        {
+          "inboundTag": [
+            "elarni-tun"
+          ],
+          "network": "tcp,udp",
+          "outboundTag": "elarni-app-73f2719f79420c69",
+          "process": [
+            "curl"
+          ],
+          "ruleTag": "elarni-per-app-listed-3",
+          "type": "field"
+        },
+        {
+          "inboundTag": [
+            "elarni-tun"
+          ],
+          "network": "tcp,udp",
+          "outboundTag": "elarni-app-b9e65dd7217e956c",
+          "process": [
+            "children:/opt/x"
+          ],
+          "ruleTag": "elarni-per-app-listed-4",
+          "type": "field"
+        },
+        {
+          "inboundTag": [
+            "elarni-tun"
+          ],
+          "network": "tcp,udp",
+          "outboundTag": "elarni-apps-0",
+          "ruleTag": "elarni-per-app-other",
+          "type": "field"
+        },
+        {
+          "inboundTag": [
+            "elarni-socks",
+            "elarni-http",
+            "elarni-apps-0"
+          ],
+          "network": "tcp,udp",
+          "outboundTag": "elarni-dns",
+          "port": 53,
+          "type": "field"
+        },
+        {
+          "inboundTag": [
+            "elarni-dns-client"
+          ],
+          "ip": [
+            "192.0.2.53"
+          ],
+          "network": "tcp,udp",
+          "outboundTag": "elarni-proxy",
+          "port": 53,
+          "type": "field"
+        },
+        {
+          "domain": [
+            "full:blocked.test"
+          ],
+          "inboundTag": null,
+          "outboundTag": "elarni-block",
+          "type": "field"
+        },
+        {
+          "inboundTag": null,
+          "ip": [
+            "198.51.100.0/24"
+          ],
+          "outboundTag": "elarni-direct",
+          "type": "field"
+        },
+        {
+          "domain": [
+            "full:named-in-range.test"
+          ],
+          "inboundTag": null,
+          "outboundTag": "elarni-proxy",
+          "type": "field"
+        },
+        {
+          "fallback": true,
+          "inboundTag": null,
+          "network": "tcp,udp",
+          "outboundTag": "elarni-proxy",
+          "type": "field"
+        }
+      ]
+    },
+    "stats": {}
+  },
   "profile": {
     "dns": {
       "hosts": {

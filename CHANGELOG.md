@@ -62,16 +62,18 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
   took the folder's target unless its own target had been set first, so in Bypass a program
   listed inside a folder set to Block was blocked. A `children:` rule set to Block also blocked
   its app when the app was listed on its own with Direct, and macOS, which takes the targets in
-  another order, could route one profile differently. Now a named app or a program beats a
+  another order, could route one profile differently. Now a named app (on Windows also a
+  Microsoft Store app's package folder, which beats `WWAHost.exe`) or a program beats a
   folder, a deeper folder beats the folder around it, and the program itself beats the rule of
-  what started it, whatever the order of the list and of setting targets. See "When two rules
-  match one program" in `docs/PER_APP_ROUTING.md`.
+  what started it, however it is spelled, whatever the order of the list and of setting
+  targets. See "When two rules match one program" in `docs/PER_APP_ROUTING.md`.
 - **Per-app routing: more changes apply without a restart.** On Windows and Linux, giving an
   app that had a server another one, taking an app's server away while a later app in the list
   had one, switching **Include programs it starts** on an app with a server, or changing a local
   proxy's port restarted the tunnel and cut every app's connections (9.7 s on Ubuntu), because
   the servers and proxies the apps use were numbered in the list's order. They are now named
-  after their settings, so these changes go to the running tunnel like other per-app changes.
+  after their settings without their passwords and keys, so these changes go to the running
+  tunnel like other per-app changes.
 - **Desktop: a per-app rule through a link matches the program.** Windows, macOS and Linux
   report a program at the path its links lead to, so a rule through Scoop's `current` folder,
   Homebrew's `/opt/homebrew/bin/node`, `/usr/bin/python3` on Linux or a Snap's `current`

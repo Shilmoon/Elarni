@@ -403,6 +403,28 @@ fn per_app_targets_that_are_the_same_share_one_outbound() {
     // curl and browser use one local proxy, telegram and steam one server.
     assert_eq!(tag(0), tag(3));
     assert_eq!(tag(2), tag(4));
+    // Each of them the right one: the local proxy over SOCKS or HTTP, the server's own outbound.
+    for (process, protocol) in [
+        ("curl", "socks"),
+        ("browser", "socks"),
+        ("game.exe", "http"),
+    ] {
+        let outbound = per_app_outbound_of(&config, process);
+        assert_eq!(outbound["protocol"], protocol, "{process}");
+        assert_eq!(
+            outbound["settings"]["servers"],
+            json!([{"address": "127.0.0.1", "port": 1088}]),
+            "{process}"
+        );
+    }
+    for process in ["telegram", "steam"] {
+        let outbound = per_app_outbound_of(&config, process);
+        assert_eq!(outbound["protocol"], "vless", "{process}");
+        assert_eq!(
+            outbound["settings"]["address"], "nl.example.com",
+            "{process}"
+        );
+    }
     // The same address over another protocol is another target.
     let mut distinct = vec![tag(0), tag(1), tag(2)];
     distinct.sort_unstable();
@@ -585,11 +607,12 @@ fn including_the_programs_an_app_starts_keeps_its_servers_outbound() {
     assert_ne!(tag_of(&own, "/usr/bin/app"), server);
 }
 
-// The tag is "elarni-app-" and 16 hex digits of the outbound's FNV-1a hash without its tag,
-// over its JSON with the keys in order; the outbounds follow in the order of their tags.
+// The tag is "elarni-app-" and 16 hex digits of the outbound's FNV-1a hash without its tag and
+// with its secrets replaced, over its JSON with the keys in order; the outbounds follow in the
+// order of their tags.
 #[test]
 fn per_app_target_outbounds_are_named_after_their_settings() {
-    use crate::compiler::fnv1a_64;
+    use crate::compiler::{PER_APP_NAME_PLACEHOLDER, fnv1a_64};
     // The reference values of 64-bit FNV-1a.
     assert_eq!(fnv1a_64(b""), 0xcbf2_9ce4_8422_2325);
     assert_eq!(fnv1a_64(b"a"), 0xaf63_dc4c_8601_ec8c);
@@ -616,6 +639,12 @@ fn per_app_target_outbounds_are_named_after_their_settings() {
         );
         let mut settings = outbound.clone();
         settings.as_object_mut().unwrap().remove("tag");
+        // The servers' VLESS id and encryption; the local proxy has no secret.
+        for pointer in ["/settings/id", "/settings/encryption"] {
+            if let Some(secret) = settings.pointer_mut(pointer) {
+                *secret = json!(PER_APP_NAME_PLACEHOLDER);
+            }
+        }
         assert_eq!(
             id,
             format!("{:016x}", fnv1a_64(settings.to_string().as_bytes()))
@@ -652,6 +681,150 @@ fn a_per_app_target_name_the_config_holds_gets_a_suffix() {
         assert_eq!(renamed["tag"], expected.as_str());
         renamed["tag"] = json!(tag);
         assert_eq!(&renamed, outbound);
+    }
+}
+
+// Outbound tags show in core logs and in the connections data, so a target's tag is no hash over
+// its secrets, which would let a reader test guesses of a password: a change of a secret alone
+// keeps the tag, while the outbound keeps the secret it is given.
+#[test]
+fn a_per_app_targets_name_leaves_out_its_secrets() {
+    let tls = json!({"network": "raw", "security": "tls",
+        "tlsSettings": {"serverName": "peer.example.com"}});
+    let shapes = [
+        (
+            json!({"protocol": "vless", "settings": {"address": "edge.example.com", "port": 443,
+                "id": "00000000-0000-4000-8000-000000000001", "encryption": "none",
+                "flow": "xtls-rprx-vision"},
+                "streamSettings": {"network": "raw", "security": "reality", "realitySettings": {
+                    "serverName": "peer.example.com", "fingerprint": "chrome",
+                    "password": "reality-key", "shortId": "0123abcd",
+                    "mldsa65Verify": "verify-key"}}}),
+            vec![
+                "/settings/id",
+                "/streamSettings/realitySettings/password",
+                "/streamSettings/realitySettings/shortId",
+                "/streamSettings/realitySettings/mldsa65Verify",
+            ],
+        ),
+        (
+            json!({"protocol": "vmess", "settings": {"vnext": [{"address": "edge.example.com",
+                "port": 443, "users": [{"id": "00000000-0000-4000-8000-000000000002",
+                "security": "auto", "email": "user@example.com"}]}]}, "streamSettings": tls}),
+            vec![
+                "/settings/vnext/0/users/0/id",
+                "/settings/vnext/0/users/0/email",
+            ],
+        ),
+        (
+            json!({"protocol": "trojan", "settings": {"servers": [{"address": "edge.example.com",
+                "port": 443, "password": "trojan-password"}]}, "streamSettings": tls}),
+            vec!["/settings/servers/0/password"],
+        ),
+        (
+            json!({"protocol": "shadowsocks", "settings": {"address": "edge.example.com",
+                "port": 8388, "method": "aes-256-gcm", "password": "ss-password"}}),
+            vec!["/settings/password"],
+        ),
+        (
+            json!({"protocol": "socks", "settings": {"servers": [{"address": "edge.example.com",
+                "port": 1080, "users": [{"user": "socks-user", "pass": "socks-password"}]}]}}),
+            vec![
+                "/settings/servers/0/users/0/user",
+                "/settings/servers/0/users/0/pass",
+            ],
+        ),
+        (
+            json!({"protocol": "tuic", "settings": {"address": "edge.example.com", "port": 443,
+                "uuid": "00000000-0000-4000-8000-000000000003", "password": "tuic-password"},
+                "streamSettings": tls}),
+            vec!["/settings/uuid", "/settings/password"],
+        ),
+        (
+            json!({"protocol": "wireguard", "settings": {"secretKey": "wireguard-secret",
+                "address": ["10.0.0.2/32"], "peers": [{"endpoint": "edge.example.com:51820",
+                "publicKey": "wireguard-peer", "preSharedKey": "wireguard-psk"}]}}),
+            vec![
+                "/settings/secretKey",
+                "/settings/peers/0/publicKey",
+                "/settings/peers/0/preSharedKey",
+            ],
+        ),
+    ];
+    let compiled = |server: &Value| {
+        let config = compile_per_app(&per_app_runtime(json!([{"process": "telegram",
+            "target": "server", "server": server}])))
+        .unwrap_or_else(|error| panic!("{server}: {error}"));
+        per_app_outbound_of(&config, "telegram").clone()
+    };
+    for (server, secrets) in shapes {
+        let first = compiled(&server);
+        for pointer in secrets {
+            let mut changed = server.clone();
+            *changed.pointer_mut(pointer).unwrap() = json!("another-secret");
+            let outbound = compiled(&changed);
+            assert_eq!(outbound["tag"], first["tag"], "{pointer} of {server}");
+            assert_eq!(
+                outbound.pointer(pointer),
+                Some(&json!("another-secret")),
+                "{pointer}"
+            );
+        }
+        // The rest of the settings still names it: another port is another name.
+        let port = [
+            "/settings/port",
+            "/settings/servers/0/port",
+            "/settings/vnext/0/port",
+            "/settings/peers/0/endpoint",
+        ]
+        .into_iter()
+        .find(|pointer| server.pointer(pointer).is_some())
+        .unwrap();
+        let mut elsewhere = server.clone();
+        *elsewhere.pointer_mut(port).unwrap() = if port.ends_with("endpoint") {
+            json!("edge.example.com:51821")
+        } else {
+            json!(4443)
+        };
+        assert_ne!(compiled(&elsewhere)["tag"], first["tag"], "{server}");
+    }
+}
+
+// Two servers that differ only in a secret (two accounts on one server) hash alike: the later
+// target in the targets' order takes the first free suffix, and each app keeps its account.
+#[test]
+fn per_app_servers_that_differ_only_in_a_secret_get_two_names() {
+    let account = |process: &str, password: &str| {
+        json!({"process": process, "target": "server", "server": {"outbounds": [{"tag": "proxy",
+            "protocol": "trojan", "settings": {"address": "edge.example.com", "port": 443,
+            "password": password}, "streamSettings": {"security": "tls"}}]}})
+    };
+    let alone = compile_per_app(&per_app_runtime(json!([account("telegram", "first")]))).unwrap();
+    let name = per_app_outbound_of(&alone, "telegram")["tag"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    // Alone, either account has that name: a new password keeps it.
+    let other = compile_per_app(&per_app_runtime(json!([account("telegram", "second")]))).unwrap();
+    assert_eq!(
+        per_app_outbound_of(&other, "telegram")["tag"],
+        name.as_str()
+    );
+    for (first, second) in [("telegram", "steam"), ("steam", "telegram")] {
+        let both = compile_per_app(&per_app_runtime(json!([
+            account(first, "first"),
+            account(second, "second")
+        ])))
+        .unwrap();
+        let (earlier, later) = (
+            per_app_outbound_of(&both, first),
+            per_app_outbound_of(&both, second),
+        );
+        assert_eq!(earlier["tag"], name.as_str(), "{first} first");
+        assert_eq!(later["tag"], format!("{name}-1"), "{first} first");
+        assert_eq!(earlier["settings"]["password"], "first");
+        assert_eq!(later["settings"]["password"], "second");
+        assert_eq!(per_app_target_outbounds(&both).len(), 2);
     }
 }
 
@@ -3309,7 +3482,31 @@ fn listed_per_app_rules(mode: &str, processes: &[&str], targets: Value) -> Vec<(
         "perAppMode": mode, "perAppProcesses": processes, "perAppTargets": targets}))
     .unwrap();
     let config = compile_per_app(&runtime).unwrap();
-    let rules = after_own_subnet_block(&config);
+    listed_rules(after_own_subnet_block(&config))
+}
+
+/// listed_per_app_rules as Windows (`windows`) or another system orders them, whichever system
+/// the tests run on.
+fn listed_per_app_rules_on(
+    windows: bool,
+    mode: &str,
+    processes: &[&str],
+    targets: Value,
+) -> Vec<(Value, String)> {
+    let runtime: RuntimeOptions = serde_json::from_value(json!({
+        "perAppMode": mode, "perAppProcesses": processes, "perAppTargets": targets}))
+    .unwrap();
+    let mut config = json!({"inbounds": [{"tag": "elarni-tun", "protocol": "tun"}],
+        "outbounds": [{"tag": "elarni-proxy", "protocol": "freedom"},
+            {"tag": "elarni-direct", "protocol": "freedom"},
+            {"tag": "elarni-block", "protocol": "blackhole"}],
+        "routing": {"rules": []}});
+    crate::compiler::apply_per_app_routing_on(&mut config, &runtime, "elarni-", windows).unwrap();
+    listed_rules(config["routing"]["rules"].as_array().unwrap())
+}
+
+/// The listed rules of per-app rules that start with the DNS rule.
+fn listed_rules(rules: &[Value]) -> Vec<(Value, String)> {
     assert_eq!(rules[0]["ruleTag"], "elarni-per-app-dns");
     let reentry = rules[0]["outboundTag"].as_str().unwrap();
     let count = rules
@@ -3418,6 +3615,128 @@ fn per_app_program_listed_beside_its_children_rule_keeps_its_own_target() {
             (json!(["children:/opt/a"]), "block"),
         ])
     );
+}
+
+// X listed on its own in another spelling of the same rule is still listed on its own, so its
+// "children:" rule adds no rule for X that could come first: "exact:" names the same program (the
+// editor writes "children:exact:X" when "exact" is switched on for a "children:" rule), a bare
+// name matches with or without ".exe", and Windows ignores case and reads "\" as "/".
+#[test]
+fn per_app_program_listed_in_another_spelling_beside_its_children_rule_keeps_its_own_target() {
+    for (program, children) in [
+        ("/opt/a", "children:exact:/opt/a"),
+        ("exact:/opt/a", "children:/opt/a"),
+        ("curl", "children:curl.exe"),
+    ] {
+        for processes in [[program, children], [children, program]] {
+            for mode in ["bypass", "proxyOnly"] {
+                let rules = listed_per_app_rules(
+                    mode,
+                    &processes,
+                    json!([{"process": program, "target": "direct"},
+                        {"process": children, "target": "block"}]),
+                );
+                assert_eq!(
+                    rules[0],
+                    (json!([program]), "direct".to_owned()),
+                    "{mode} {processes:?}"
+                );
+                assert_eq!(
+                    rules.last().unwrap(),
+                    &(json!([children]), "block".to_owned()),
+                    "{mode} {processes:?}"
+                );
+                // No rule of its own for the program inside "children:".
+                let inner = children.strip_prefix("children:").unwrap();
+                assert!(
+                    rules
+                        .iter()
+                        .all(|(names, _)| !names.as_array().unwrap().contains(&json!(inner))),
+                    "{mode} {processes:?} {rules:?}"
+                );
+            }
+        }
+    }
+    let windows_case = [r"children:C:\A\a.exe", r"c:\a\a.exe"];
+    let blocked = json!([{"process": r"children:C:\A\a.exe", "target": "block"}]);
+    assert_eq!(
+        listed_per_app_rules_on(true, "bypass", &windows_case, blocked.clone()),
+        per_app_rules(&[
+            (json!([r"c:\a\a.exe"]), "direct"),
+            (json!([r"children:C:\A\a.exe"]), "block"),
+        ])
+    );
+    // Elsewhere a name in another case is another program, which its "children:" rule takes too.
+    assert_eq!(
+        listed_per_app_rules_on(
+            false,
+            "bypass",
+            &["children:/opt/A", "/opt/a"],
+            json!([{"process": "children:/opt/A", "target": "block"}])
+        ),
+        per_app_rules(&[
+            (json!(["/opt/A"]), "block"),
+            (json!(["/opt/a"]), "direct"),
+            (json!(["children:/opt/A"]), "block"),
+        ])
+    );
+}
+
+// On Windows a Microsoft Store package's folder matches the package wherever its programs run: a
+// hosted app runs System32's WWAHost.exe, a background task backgroundTaskHost.exe. The host
+// rule takes every hosted app, so the package's is the more specific one, as "service:" is
+// beside svchost.exe, and it decides whichever is listed first or has a target.
+#[test]
+fn per_app_store_package_folder_beats_the_program_that_hosts_it() {
+    let family = r"C:\Program Files\WindowsApps\Microsoft.ZuneMusic_8wekyb3d8bbwe\";
+    let one_version =
+        r"C:\Program Files\WindowsApps\Microsoft.ZuneMusic_11.2408.12.0_x64__8wekyb3d8bbwe\";
+    let host = r"C:\Windows\System32\WWAHost.exe";
+    for package in [family, one_version] {
+        for hosting in [
+            host,
+            "WWAHost",
+            r"C:\Windows\System32\backgroundTaskHost.exe",
+        ] {
+            // In Bypass the editor saves no target for Direct.
+            for targets in [
+                json!([{"process": package, "target": "block"}]),
+                json!([{"process": hosting, "target": "direct"},
+                    {"process": package, "target": "block"}]),
+            ] {
+                for processes in [[hosting, package], [package, hosting]] {
+                    assert_eq!(
+                        listed_per_app_rules_on(true, "bypass", &processes, targets.clone()),
+                        per_app_rules(&[(json!([package]), "block"), (json!([hosting]), "direct")]),
+                        "{processes:?} {targets}"
+                    );
+                }
+            }
+        }
+    }
+    // Elsewhere it is a folder like any other, and so is an "exact:" folder, a folder inside a
+    // package and one without the publisher.
+    let exact = format!("exact:{family}");
+    for (windows, folder) in [
+        (false, family),
+        (true, exact.as_str()),
+        (
+            true,
+            r"C:\Program Files\WindowsApps\Microsoft.ZuneMusic_8wekyb3d8bbwe\app\",
+        ),
+        (true, r"C:\Program Files\WindowsApps\Microsoft.ZuneMusic\"),
+    ] {
+        assert_eq!(
+            listed_per_app_rules_on(
+                windows,
+                "bypass",
+                &[folder, host],
+                json!([{"process": folder, "target": "block"}])
+            ),
+            per_app_rules(&[(json!([host]), "direct"), (json!([folder]), "block")]),
+            "{windows} {folder}"
+        );
+    }
 }
 
 // A deeper folder wins over the folder around it; an "exact:" folder over the same folder
