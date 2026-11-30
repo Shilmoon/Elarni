@@ -13,11 +13,10 @@ extension _ProxyRuntime on DesktopProxy {
       _checkGeneration(generation);
       if (Platform.isWindows || Platform.isLinux) {
         final settings = _catalog!.settings;
-        // A crashed Windows helper's kill switch lets the next helper through,
-        // so with the Kill switch setting it stays until the new tunnel
-        // replaces it. A dead Linux supervisor's rejects the next one's traffic.
-        if (Platform.isWindows &&
-            settings.xrayTunEnabled &&
+        // A crashed helper's kill switch lets the next helper through (on
+        // Linux the next supervisor takes it over), so with the Kill switch
+        // setting it stays until the new tunnel replaces it.
+        if (settings.xrayTunEnabled &&
             settings.blockWithoutVPN &&
             await _staleGuard()) {
           _guardKept = _guardStale = true;
@@ -28,7 +27,7 @@ extension _ProxyRuntime on DesktopProxy {
       }
       final candidate = _catalog!.copy();
       await _start(candidate, generation);
-      candidate.recordSuccess(candidate.selected!);
+      _recordConnection(candidate);
       // Only bookkeeping: a storage hiccup must not stop a working connection.
       String? unsaved;
       try {
@@ -196,6 +195,55 @@ extension _ProxyRuntime on DesktopProxy {
   // planning's included, until a helper removes it.
   Future<bool> _staleGuard() async =>
       (await _storage('staleVPNGuard', {}))['stale'] == true;
+
+  // At start a guard is one an earlier run left: a crashed helper's, or the
+  // kill switch of an app that was killed or quit for an update. With the
+  // Kill switch setting and a connection to return to it stays, as after a
+  // lost tunnel, until the reconnect's tunnel replaces it: cleared here, it
+  // let traffic out until that tunnel was up. Disconnect and Repair VPN setup
+  // lift it. Any other is cleared; a declined repair is asked again, and
+  // reported, by the next Connect.
+  Future<void> _settleLeftGuard() async {
+    try {
+      final catalog = _catalog!, settings = catalog.settings;
+      if (!_automation.intent ||
+          catalog.selected == null ||
+          !settings.xrayTunEnabled ||
+          !settings.blockWithoutVPN) {
+        await _clearStaleGuard();
+      } else if (await _staleGuard()) {
+        _guardKept = true;
+        // The names the lost connection's servers resolved to.
+        if (catalog.data['connectionAddresses'] case final Map saved)
+          for (final MapEntry(:key, :value) in saved.entries) {
+            final addresses = [
+              if (value is List)
+                for (final address in value)
+                  if (InternetAddress.tryParse('$address') case final parsed?)
+                    parsed,
+            ];
+            if (key is String && addresses.isNotEmpty)
+              _hostAddresses[key] = addresses;
+          }
+      }
+    } on Object {
+      // The app opens either way.
+    }
+  }
+
+  // A connection that is up: the server's success, and under the Kill switch
+  // setting what [_settleLeftGuard] needs to return to it.
+  void _recordConnection(DesktopCatalog candidate) {
+    candidate.recordSuccess(candidate.selected!);
+    final settings = candidate.settings;
+    if (settings.xrayTunEnabled &&
+        settings.blockWithoutVPN &&
+        _tunnelNames.isNotEmpty) {
+      candidate.data['connectionAddresses'] = _tunnelNames;
+    } else {
+      candidate.data.remove('connectionAddresses');
+    }
+  }
 
   Future<void> _clearStaleGuard() async {
     if (!await _staleGuard()) return;

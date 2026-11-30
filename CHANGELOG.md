@@ -42,6 +42,14 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
 
 ### Fixed
 
+- Windows and Linux: with the Kill switch on, traffic no longer leaves outside the tunnel while
+  Elarni starts again after an update, after the app or the Linux service was killed, or after
+  the service was restarted. Every start cleared the block the earlier run had left before its
+  own tunnel was up: for 0.75 to 3.6 seconds apps reached the network directly. The block now
+  stays until the saved connection is back (the window shows "Traffic blocked until you
+  reconnect" meanwhile, with Reconnect and Lift block), and a server given by name connects under
+  it with the addresses its last connection used. A start with no connection to return to clears
+  a leftover block as before.
 - For contributors: the path-change burst tests of Hysteria, gRPC and TUIC
   (`TestBurstOfPathChangesRetiresOnceMore`) no longer fail on a runner whose timers run late.
   They sent ten signals over 90% of one check whatever the time taken, and a signal sent after

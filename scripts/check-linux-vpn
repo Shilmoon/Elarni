@@ -219,6 +219,26 @@ def check_http(address, expected='proxy', interface=None, allowed=True):
         connection.close()
 
 
+def watch_paths(address):
+    """Requests the target until the returned function is called, which returns the path of each answer."""
+    paths, done = [], threading.Event()
+    def watch():
+        while not done.is_set():
+            connection = http.client.HTTPConnection(address, 18081, timeout=1)
+            try:
+                connection.request('GET', '/fixture')
+                paths.append(connection.getresponse().getheader('X-Elarni-Path'))
+            except (OSError, http.client.HTTPException): pass
+            finally: connection.close()
+            time.sleep(.01)
+    thread = threading.Thread(target=watch, daemon=True)
+    thread.start()
+    def stop():
+        done.set(); thread.join(timeout=5)
+        return paths
+    return stop
+
+
 def check_udp(address, expected='proxy'):
     family = socket.AF_INET if ':' not in address else socket.AF_INET6
     with socket.socket(family, socket.SOCK_DGRAM) as client:
@@ -410,7 +430,9 @@ def isolated_main(core, selected, protocol='vless'):
                 check_http(address,expected); check_udp(address,expected)
             if case not in ('exclusions',):
                 before = counts()
-                for address in ('127.0.0.1','::1',PEER4):
+                # Since 0.6.5 a lookup to loopback reaches the resolver the user runs there; only the
+                # systemd-resolved stub's address is still answered by the tunnel's DNS.
+                for address in ('127.0.0.53',PEER4):
                     print(case+': testing DNS '+address,flush=True)
                     for kind in (1,28): check_dns(address,kind)
                 after = counts()
@@ -464,7 +486,7 @@ def isolated_main(core, selected, protocol='vless'):
                     ready=restarted
                     check_http(TARGET4); check_http(TARGET6)
                     check_udp(TARGET4); check_udp(TARGET6)
-                    for kind in (1,28):check_dns('127.0.0.1',kind)
+                    for kind in (1,28):check_dns('127.0.0.53',kind)
                 if protocol == 'vless':
                     probe=Core(core);owners.append(probe)
                     result=probe.request('pingEndpoint',{'address':PEER4,'port':18080,'timeout':2})
@@ -525,13 +547,20 @@ def isolated_main(core, selected, protocol='vless'):
                 # The kill switch fails closed: nothing leaves outside the dead tunnel...
                 check_http(TARGET4, allowed=False); check_http(TARGET6, allowed=False)
                 assert resource_state()['tables'], 'The block was removed with the tunnel'
-                # ...until the next connect reaps it, and a requested stop lifts it.
+                # ...until the next tunnel replaces it, and a requested stop lifts it.
                 if not worker_death: owner = Core(core); owners.append(owner)
             if case.startswith('block-') or worker_death:
+                # Regression: the next supervisor reaped a dead one's kill switch before its own
+                # tunnel was up, and the target answered outside for as long as the start took.
+                paths = watch_paths(TARGET4) if case.startswith('block-') else None
                 restarted = owner.request('runVPN', options)
                 if worker_death:
                     assert restarted['helperPid'] == ready['helperPid'], 'Reconnect after a worker death replaced the elevated supervisor'
                 check_http(TARGET4); check_http(TARGET6)
+                if paths:
+                    seen = paths()
+                    assert 'direct' not in seen, f'{seen.count("direct")} of {len(seen)} requests left outside while the next tunnel started'
+                    assert 'proxy' in seen, 'No request was watched through the next tunnel'
                 owner.request('stopVPN', {}); owner.close()
             wait_clean()
             check_http(TARGET4,'direct');check_http(TARGET6,'direct')

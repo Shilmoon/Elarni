@@ -283,6 +283,10 @@ final class DesktopProxy {
   CatalogMap? _vpnLogin;
   // The address each server endpoint of the last prepared tunnel resolved to.
   Map<String, String> _tunnelAddresses = {};
+  // The names that tunnel's servers were looked up by, with their addresses.
+  // Saved with a connection under the Kill switch setting: the start after
+  // this app is killed, or quits for an update, can look nothing up.
+  Map<String, List<String>> _tunnelNames = {};
   final Map<
     String,
     ({String id, String format, List<String> chain, DateTime expires})
@@ -470,10 +474,6 @@ final class DesktopProxy {
           await _save({'version': 1, 'committed': _catalog!.data});
         }
         await _retireAssets();
-        // Before links, refreshes or recovery resolve names. A declined repair
-        // here is asked again, and reported, by the next Connect.
-        if (Platform.isWindows || Platform.isLinux)
-          await _clearStaleGuard().catchError((Object _) {});
         _automation = DesktopAutomation(
           switch (_catalog!.data['automationEpisode']) {
             final Map episode => catalogMap(episode),
@@ -488,6 +488,8 @@ final class DesktopProxy {
           _automation.intent = false;
           _automation.status = 'unreadableConfiguration';
         }
+        // Before links, refreshes or recovery resolve names.
+        if (Platform.isWindows || Platform.isLinux) await _settleLeftGuard();
         _initFailure = null;
         _rejectedRevision = '';
         if (!_disposed) {
@@ -499,7 +501,13 @@ final class DesktopProxy {
             });
             scheduleMicrotask(() => unawaited(_takeLinks()));
           }
-          _state = _catalog!.selected == null ? 'disconnected' : 'prepared';
+          // A block kept from an earlier run is reported as one a lost tunnel
+          // left, with its Reconnect and Lift block, until the reconnect.
+          _state = _guardKept
+              ? 'failed'
+              : _catalog!.selected == null
+              ? 'disconnected'
+              : 'prepared';
           _timer = Timer.periodic(
             _refreshInterval,
             (_) => unawaited(_refreshDue()),

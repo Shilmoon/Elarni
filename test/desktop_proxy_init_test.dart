@@ -285,6 +285,91 @@ void main() {
     }
   });
 
+  // Regression: a start cleared the kill switch an earlier run had left (the
+  // app was killed, or quit for an update) before its tunnel was back, so
+  // traffic left outside in between. It stays while the catalog holds a
+  // connection to return to under the Kill switch setting, and only then.
+  test(
+    'a start keeps a left kill switch only for a saved connection under it',
+    () async {
+      for (final (intent, block, tunnel, kept) in [
+        (true, true, true, true),
+        (false, true, true, false),
+        (true, false, true, false),
+        (true, true, false, false),
+      ]) {
+        final catalog = DesktopCatalog(
+          DesktopCatalog.empty(),
+          (_, _) async => {},
+          (_, _) => {},
+        );
+        catalog.putSource({
+          'id': 'source',
+          'name': 'source',
+          'format': 'source',
+          'status': 'ready',
+          'nodes': [
+            {
+              'id': 'node',
+              'name': 'node',
+              'format': 'xrayProfile',
+              'config': {},
+            },
+          ],
+        });
+        catalog.data['selectedNodeId'] = 'node';
+        catalog.data['connectionIntent'] = intent;
+        catalog.data['settings'] = catalog.settings
+            .copyWith(xrayTunEnabled: tunnel, blockWithoutVPN: block)
+            .toMap();
+        final requests = <String>[];
+        final proxy = DesktopProxy(
+          corePath: 'unused-core',
+          domainPath: 'unused-domain',
+          startProcess: (_) async => _FakeCore((request) {
+            requests.add(request['method'] as String);
+            return jsonEncode({'success': true, 'data': {}});
+          }, oneShot: true),
+          catalogIO: (method, _) async {
+            if (method == 'staleVPNGuard') return {'stale': true};
+            if (method == 'loadCatalog')
+              return {
+                'revision': '1',
+                'catalog': {
+                  'version': 1,
+                  'committed': copyCatalog(catalog.data),
+                },
+              };
+            return {'revision': '2'};
+          },
+          platformIO: (_, _) async => {},
+        );
+        // Kept, it is reported as the block a lost tunnel leaves: the window
+        // then offers Reconnect and Lift block.
+        expect(
+          await proxy.request('state'),
+          {'state': kept ? 'failed' : 'prepared'},
+          reason: 'intent $intent, block $block, tunnel $tunnel',
+        );
+        expect(
+          requests.where((method) => method == 'clearVPNGuard'),
+          kept ? isEmpty : hasLength(1),
+          reason: 'intent $intent, block $block, tunnel $tunnel',
+        );
+        if (kept) {
+          // Disconnect lifts it: a start never leaves the block out of reach.
+          expect(await proxy.request('disconnect'), {'state': 'disconnected'});
+          expect(
+            requests.where((method) => method == 'clearVPNGuard'),
+            hasLength(1),
+          );
+        }
+        await proxy.dispose();
+      }
+    },
+    skip: !Platform.isWindows && !Platform.isLinux,
+  );
+
   // A catalog nothing can read again (a damaged file, a profile whose keys
   // changed, a reset keyring) blocks every command. Reset sets it aside
   // through the store and loads again, so the app starts empty.

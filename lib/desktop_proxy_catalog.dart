@@ -82,7 +82,17 @@ extension _ProxyCatalog on DesktopProxy {
       if (unavailable.isEmpty || error.code != 'invalid_routing') rethrow;
       throw desktopError('connection_failed');
     }
-    if (catalog.settings.xrayTunEnabled) _tunnelAddresses = addresses;
+    if (catalog.settings.xrayTunEnabled) {
+      _tunnelAddresses = addresses;
+      _tunnelNames = {
+        for (final endpoint in endpoints.where((e) => e['physical'] == true))
+          if ((mappings[endpoint['host']] as Map?)?['alias'] as String? ??
+                  endpoint['host']! as String
+              case final name)
+            if (_hostAddresses[name] case final found?)
+              name: [for (final address in found) address.address],
+      };
+    }
     return jsonEncode(prepared['config']);
   }
 
@@ -452,7 +462,7 @@ extension _ProxyCatalog on DesktopProxy {
           runtimeChanged &&
           candidate.selected != null &&
           _state == 'connected')
-        candidate.recordSuccess(candidate.selected!);
+        _recordConnection(candidate);
       await _save({'version': 1, 'committed': candidate.data});
       _checkGeneration(generation);
       _catalog = candidate;
