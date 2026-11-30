@@ -414,6 +414,62 @@ void main() {
     },
   );
 
+  // The compiler refuses a chained per-app server without saying for which
+  // rule, so the window said "an app" whichever of several it was.
+  test('the per-app targets on a chained server are named in order', () {
+    CatalogMap server(Object? sockopt, {bool wrapped = true}) {
+      final outbound = {
+        'protocol': 'vless',
+        'streamSettings': {'sockopt': sockopt},
+      };
+      return wrapped
+          ? {
+              'outbounds': [
+                outbound,
+                {'tag': 'hop', 'protocol': 'freedom'},
+              ],
+            }
+          : outbound;
+    }
+
+    expect(
+      DesktopCatalog.chainedPerAppTargets([
+        {'process': 'plain.exe', 'target': 'server', 'server': server({})},
+        {
+          'process': 'telegram.exe',
+          'target': 'server',
+          'server': server({'dialerProxy': 'hop'}),
+        },
+        {'process': 'game.exe', 'target': 'block'},
+        {
+          'process': 'null.exe',
+          'target': 'server',
+          'server': server({'dialerProxy': null}),
+        },
+        // A bare outbound, as the compiler also takes it.
+        {
+          'process': 'steam.exe',
+          'target': 'server',
+          'server': server({'dialerProxy': 'hop'}, wrapped: false),
+        },
+        {
+          'process': 'empty.exe',
+          'target': 'server',
+          'server': {'outbounds': []},
+        },
+      ]),
+      ['telegram.exe', 'steam.exe'],
+    );
+    expect(DesktopCatalog.chainedPerAppTargets([]), isEmpty);
+    final error = desktopError(
+      'per_app_target_chained',
+      missing: ['telegram.exe'],
+    );
+    expect(error.details, ['telegram.exe']);
+    // Other codes keep their details as before.
+    expect(desktopError('busy', missing: ['telegram.exe']).details, isNull);
+  });
+
   // Per-app settings stay on the device, so a backup made on another catalog
   // holds none of the IDs their server targets name. Such a target kept its
   // old ID, and every Connect failed, although the same server came back.

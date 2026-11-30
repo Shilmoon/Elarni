@@ -33,6 +33,14 @@
   },
   "issuePerAppTargetChainedRemedy": "Choose another server for that app in Per-app routing.",
   "issuePerAppTargetChained": "An app in Per-app routing is routed through a server that connects through another server. Such a server cannot be an app's target.",
+  "issuePerAppTargetChainedNamed": "{apps} in Per-app routing: the server connects through another server, so it cannot be an app's target.",
+  "@issuePerAppTargetChainedNamed": {
+    "placeholders": {
+      "apps": {
+        "type": "String"
+      }
+    }
+  },
   "issueAssetsMissingRemedy": "Open Routing and use Refresh routing data, then connect again.",
   "issueAssetsMissing": "The routing profile’s geofiles are missing.",
   "issueMissingGeodataRemedy": "Open Routing and use Refresh routing data, then connect again. If that does not help, fix the profile or its geofile links.",
@@ -50,6 +58,8 @@
   "issueStorageCorrupt": "Elarni cannot read its saved data on this computer.",
   "issueBusyRemedy": "Wait for it to finish, then retry.",
   "issueBusy": "Another operation is in progress.",
+  "issueSettingsBusyConnectingRemedy": "Wait until it connects, or disconnect first, then change the setting.",
+  "issueSettingsBusyConnecting": "The connection is still starting, so its settings cannot change now.",
   "issueVpnGuardStaleRemedy": "Use Repair VPN setup and allow the administrator permission request.",
   "issueVpnGuardStale": "DNS is blocked by a crashed tunnel.",
   "issueVpnGuardBusyRemedy": "Disconnect the other user or the system service, then retry.",

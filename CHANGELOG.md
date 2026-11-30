@@ -193,7 +193,8 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
 - On Windows, Linux and macOS, restoring a backup made on another device keeps an app's per-app
   server target when the backup has the same server. The target kept this device's old server
   ID, and every Connect failed with "uses a server that no longer exists". An app whose server the
-  backup does not have follows the routing rules, and the message after the restore names it.
+  backup does not have, or on macOS holds only hidden, follows the routing rules, and the message
+  after the restore names it.
 - On desktop, saving Per-app routing in System proxy or Local proxy only mode, or with Xray TUN
   off on macOS, no longer switches the whole connection to System-wide VPN without a word. A
   connected tunnel restarted as a VPN, which on Windows needs the elevated helper. The editor
@@ -270,18 +271,25 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
 - macOS: a settings change no longer cuts the connection when an app in Per-app routing uses a
   server that no longer exists; it is refused and the tunnel runs on. A change made while the
   tunnel reconnects after a network change now restarts it on the new settings instead of being
-  left for the next Connect, and one made while it connects or disconnects is refused until it
-  is done.
+  left for the next Connect, and the old settings come back if it does not connect on them. A
+  change made while the tunnel connects is refused with a message to wait until it connects or
+  to disconnect first; one made while it disconnects is refused until it has stopped. A change of
+  On Demand or of Connect on untrusted Wi-Fi in either state is still saved, and no longer fails
+  on a port the tunnel holds.
 - macOS: a subscription refresh that removes both the selected server and a server an app in
   Per-app routing is routed through no longer disconnects. The connection keeps its old
   settings, the replacement server is selected, and a notice says to choose another server for
-  that app.
+  that app. Deleting the subscription of the server the connection still runs on then
+  disconnects first, as deleting the selected server's subscription does.
 - macOS: the message for an app in Per-app routing whose server no longer exists can name the
-  app: Connect and a refused settings change now report every such app's rule.
+  app: Connect and a refused settings change now report every such app's rule. A server that
+  still exists but cannot be an app's target, or a catalog that cannot be read, is no longer
+  reported as one that no longer exists.
 - A server that connects through another server, chosen as an app's target in Per-app routing,
   is refused with a message that says so and to choose another server for that app, on every
   platform, before the connection is touched. Windows, Linux and Android called it an unusable
-  profile, and on macOS the tunnel failed to start without saying why.
+  profile, and on macOS the tunnel failed to start without saying why. On Windows, Linux and
+  macOS the message names those apps.
 - For contributors: the path-change burst tests of Hysteria, gRPC and TUIC
   (`TestBurstOfPathChangesRetiresOnceMore`) no longer fail on a runner whose timers run late.
   They sent ten signals over 90% of one check whatever the time taken, and a signal sent after

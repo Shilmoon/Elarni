@@ -85,7 +85,7 @@ void main() {
     }
   });
 
-  // Windows and Linux name the rules whose server is gone; macOS names none.
+  // The backends name the rules whose server is gone; an older one names none.
   test('a per-app server that is gone names its apps when the rules are known', () {
     const remedy = 'Choose another target for it in Per-app routing.';
     final named = ConnectionIssue.from(
@@ -233,5 +233,72 @@ void main() {
     expect(failureText('per_app_target_chained'), english);
     appLocale = const Locale('ru');
     expect(failureText('per_app_target_chained'), russian);
+  });
+
+  // With several apps on different servers, "an app" left the user to open
+  // every target to find the chained one.
+  test('a chained per-app target names its apps when the rules are known', () {
+    const remedy = 'Choose another server for that app in Per-app routing.';
+    final named = ConnectionIssue.from(
+      desktopError(
+        'per_app_target_chained',
+        missing: ['C:/Apps/Telegram/telegram.exe', 'children:steam.exe'],
+      ),
+    );
+    expect(named.code, 'per_app_target_chained');
+    expect(
+      named.description,
+      'telegram.exe, steam.exe in Per-app routing: the server connects '
+      'through another server, so it cannot be an app\'s target. $remedy',
+    );
+    // macOS sends its rules the same way.
+    expect(
+      ConnectionIssue.from(
+        PlatformException(
+          code: 'per_app_target_chained',
+          message: 'native',
+          details: ['/Applications/Telegram.app/'],
+        ),
+      ).description,
+      startsWith('Telegram in Per-app routing: '),
+    );
+    for (final details in [null, <String>[], 'telegram.exe']) {
+      expect(
+        ConnectionIssue.from(
+          PlatformException(code: 'per_app_target_chained', details: details),
+        ).description,
+        startsWith('An app in Per-app routing is routed through a server'),
+        reason: '$details',
+      );
+    }
+    appLocale = const Locale('ru');
+    final russian = ConnectionIssue.from(
+      desktopError(
+        'per_app_target_chained',
+        missing: ['C:/Apps/Telegram/telegram.exe'],
+      ),
+    ).description;
+    expect(russian, startsWith('telegram.exe '));
+    expect(russian, isNot(contains('Per-app routing')));
+  });
+
+  // macOS refused a settings change while the tunnel starts as busy, whose
+  // text says to wait: a start that keeps failing never ends.
+  test('a settings change refused while connecting says how to make it', () {
+    final issue = ConnectionIssue.from(
+      PlatformException(code: 'settings_busy_connecting', message: 'native'),
+    );
+    expect(issue.code, 'settings_busy_connecting');
+    expect(
+      issue.description,
+      'The connection is still starting, so its settings cannot change now. '
+      'Wait until it connects, or disconnect first, then change the setting.',
+    );
+    expect(supportIssueCode('settings_busy_connecting'), issue.code);
+    expect(supportIssueCodes, contains(issue.code));
+    appLocale = const Locale('ru');
+    final russian = ConnectionIssue.forCode('settings_busy_connecting');
+    expect(russian.description, isNot(issue.description));
+    expect(russian.remedy, contains('отключитесь'));
   });
 }

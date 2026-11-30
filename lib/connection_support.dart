@@ -28,18 +28,26 @@ final class ConnectionIssue {
       if (diagnostic['httpStatus'] case final num status when status != 0)
         return forCode('invalidTarget');
     }
-    // Windows and Linux name the rules whose server is gone; macOS does not.
+    // The rules whose per-app server is gone, or connects through another
+    // server, when the backend names them.
     if (error.details case final List rules
-        when error.code == 'per_app_target_missing' &&
-            rules.isNotEmpty &&
-            rules.every((rule) => rule is String))
-      return ConnectionIssue(
-        'per_app_target_missing',
-        l10n.issuePerAppTargetMissingNamed(
-          rules.cast<String>().map(perAppRuleName).toSet().join(', '),
-        ),
-        l10n.issuePerAppTargetMissingRemedy,
-      );
+        when rules.isNotEmpty && rules.every((rule) => rule is String)) {
+      final apps = rules.cast<String>().map(perAppRuleName).toSet().join(', ');
+      switch (error.code) {
+        case 'per_app_target_missing':
+          return ConnectionIssue(
+            error.code,
+            l10n.issuePerAppTargetMissingNamed(apps),
+            l10n.issuePerAppTargetMissingRemedy,
+          );
+        case 'per_app_target_chained':
+          return ConnectionIssue(
+            error.code,
+            l10n.issuePerAppTargetChainedNamed(apps),
+            l10n.issuePerAppTargetChainedRemedy,
+          );
+      }
+    }
     return forCode(error.code);
   }
 
@@ -120,6 +128,11 @@ final class ConnectionIssue {
         l10n.issueVpnGuardStaleRemedy,
       ),
       'busy' => (l10n.issueBusy, l10n.issueBusyRemedy),
+      // A start can go on failing, so waiting may not be enough (macOS).
+      'settings_busy_connecting' => (
+        l10n.issueSettingsBusyConnecting,
+        l10n.issueSettingsBusyConnectingRemedy,
+      ),
       // One support code for diagnostics, but each failure needs its own
       // step: another copy holds the data, it cannot be read again (Reset),
       // or the disk or keyring failed.

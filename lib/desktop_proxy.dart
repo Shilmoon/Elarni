@@ -821,17 +821,29 @@ final class DesktopProxy {
     );
   }
 
-  // The compiler turns on the counters the tunnel reads.
+  // The compiler turns on the counters the tunnel reads. It refuses a chained
+  // per-app server without naming its rules, so they are named here.
   static String _compileIn(
     DomainRequest request,
     CatalogMap context,
     CatalogMap node,
-  ) =>
-      request('compileProfile', {
+  ) {
+    try {
+      return request('compileProfile', {
             ...context,
             'profile': node['config'],
           })['configUtf8']!
           as String;
+    } on PlatformException catch (error) {
+      if (error.code != 'per_app_target_chained') rethrow;
+      throw desktopError(
+        'per_app_target_chained',
+        missing: DesktopCatalog.chainedPerAppTargets(
+          catalogList(catalogMap(context['runtime'])['perAppTargets']),
+        ),
+      );
+    }
+  }
 
   // Everything a compile takes besides the server's own config.
   static CatalogMap _compileContext(

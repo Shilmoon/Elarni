@@ -254,6 +254,12 @@ abstract class AppLocalizations {
   /// **'An app in Per-app routing is routed through a server that connects through another server. Such a server cannot be an app\'s target.'**
   String get issuePerAppTargetChained;
 
+  /// No description provided for @issuePerAppTargetChainedNamed.
+  ///
+  /// In en, this message translates to:
+  /// **'{apps} in Per-app routing: the server connects through another server, so it cannot be an app\'s target.'**
+  String issuePerAppTargetChainedNamed(String apps);
+
   /// No description provided for @issueAssetsMissingRemedy.
   ///
   /// In en, this message translates to:
@@ -355,6 +361,18 @@ abstract class AppLocalizations {
   /// In en, this message translates to:
   /// **'Another operation is in progress.'**
   String get issueBusy;
+
+  /// No description provided for @issueSettingsBusyConnectingRemedy.
+  ///
+  /// In en, this message translates to:
+  /// **'Wait until it connects, or disconnect first, then change the setting.'**
+  String get issueSettingsBusyConnectingRemedy;
+
+  /// No description provided for @issueSettingsBusyConnecting.
+  ///
+  /// In en, this message translates to:
+  /// **'The connection is still starting, so its settings cannot change now.'**
+  String get issueSettingsBusyConnecting;
 
   /// No description provided for @issueVpnGuardStaleRemedy.
   ///
