@@ -321,9 +321,11 @@ func TestAListedProgramKeepsTheIPv6ThatItsOwnTargetCarries(t *testing.T) {
 	t.Cleanup(func() { socket.Close() })
 	listed := net.DestinationFromAddr(socket.LocalAddr())
 	unlisted := unlistedAsker(t)
-	// the process rules see these programs behind the two sockets, as the query's lookup finds them
+	// the process rules see these programs behind the two sockets, as the query's lookup finds them;
+	// Windows reports a name without ".exe", and a rule's name is compared without it too
 	for source, want := range map[net.Destination]string{listed: filepath.Base(exe), unlisted: "unlisted-asker" + filepath.Ext(exe)} {
-		if _, name, _, err := net.FindProcess("udp", source.Address.String(), uint16(source.Port), "192.0.2.53", 53); err != nil || !strings.EqualFold(name, want) {
+		want = strings.TrimSuffix(want, ".exe")
+		if _, name, _, err := net.FindProcess("udp", source.Address.String(), uint16(source.Port), "192.0.2.53", 53); err != nil || !strings.EqualFold(strings.TrimSuffix(name, ".exe"), want) {
 			t.Fatalf("the socket %v belongs to %q (%v), want %q", source, name, err, want)
 		}
 	}
