@@ -2344,12 +2344,12 @@ for line in sys.stdin:
         final outbounds = (jsonDecode(await started.readAsString()) as List)
             .cast<List>();
         expect(outbounds.first.last, isNot('blackhole'));
-        expect(
-          outbounds.where((outbound) => outbound.first == 'elarni-app-0'),
-          [
-            ['elarni-app-0', 'blackhole'],
-          ],
+        // The app's outbound is named after its settings: elarni-app-<hash>.
+        final apps = outbounds.where(
+          (outbound) => '${outbound.first}'.startsWith('elarni-app-'),
         );
+        expect(apps, hasLength(1));
+        expect(apps.single.last, 'blackhole');
         await backend.control.disconnect();
       } finally {
         backend.control.setImportListener(null);
@@ -4070,10 +4070,7 @@ if tunnel: note('closed')
     // The user's stop of a running tunnel says so too.
     expect(await backend.control.connect(), 'connected');
     expect(await backend.control.disconnect(), 'disconnected');
-    expect((await events.readAsLines()).skip(2), [
-      'runVPN',
-      'stopVPN release',
-    ]);
+    expect((await events.readAsLines()).skip(2), ['runVPN', 'stopVPN release']);
     expect(messages, ['connection_stopped_blocked']);
   });
 
@@ -4099,10 +4096,7 @@ if tunnel: note('closed')
     expect(await backend.control.disconnect(), 'disconnected');
     expect(await backend.control.state(), 'disconnected');
     expect((await events.readAsLines()).skip(2), ['runVPN', 'clearVPNGuard']);
-    expect(messages.skip(1), [
-      'connection_stopped_blocked',
-      'vpn_guard_stale',
-    ]);
+    expect(messages.skip(1), ['connection_stopped_blocked', 'vpn_guard_stale']);
   });
 
   // The helper takes a closed input for a lost tunnel and keeps its block, so
@@ -8006,13 +8000,16 @@ if tunnel: note('closed')
     test('of a feed from this device are servers', () async {
       final catalog = await refreshed('http://127.0.0.1:2096/feed', mixed);
       final group = shown(catalog);
-      expect([for (final node in group.nodes) node.name], [
-        '📊 10GB left',
-        'DE-1',
-        'Device limit reached',
-        'NL-1',
-        '✖ Package Ended',
-      ]);
+      expect(
+        [for (final node in group.nodes) node.name],
+        [
+          '📊 10GB left',
+          'DE-1',
+          'Device limit reached',
+          'NL-1',
+          '✖ Package Ended',
+        ],
+      );
       expect(group.notices, isEmpty);
     });
 

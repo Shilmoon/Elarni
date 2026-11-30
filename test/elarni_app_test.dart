@@ -2446,12 +2446,17 @@ void main() {
     expect(updates, hasLength(1));
     expect(connection(), (false, 'off'));
     expect(preferences()['pausedPerAppMode'] ?? '', '');
-    expect(find.textContaining('Setting could not be applied'), findsOneWidget);
+    // The editor says why, once; nothing is said over the page.
+    expect(
+      find.text(
+        'Not saved. The selected configuration cannot be used. Review its '
+        'settings or refresh the affected subscription. Your draft is kept.',
+      ),
+      findsOneWidget,
+    );
+    expect(find.textContaining('Setting could not be applied'), findsNothing);
     // The refused edit is still there to save.
     expect(shownMode(), 'proxyOnly');
-    // The notice covers Save changes until it is dismissed.
-    await tester.tap(find.byTooltip('Dismiss message'));
-    await tester.pumpAndSettle();
     await save();
     expect(updates, hasLength(2));
     expect(connection(), (false, 'off'));
@@ -2799,7 +2804,8 @@ void main() {
       return null;
     });
     addTearDown(
-      () => messenger.setMockMethodCallHandler(DesktopIntegration.channel, null),
+      () =>
+          messenger.setMockMethodCallHandler(DesktopIntegration.channel, null),
     );
     final control = FakeTunnelControl();
     await pumpApp(tester, control, windows: true);
