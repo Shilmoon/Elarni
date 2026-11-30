@@ -35,9 +35,9 @@ data class AppState(
     /** Subscription updates the user started that have not ended; one runs a command for each subscription. */
     val updates: Int = 0,
     val connection: String = "disconnected",
+    /** Only [Repository.reported] sets it, to [eventError]; everything else only clears it. So while it is set it is the
+     *  latest event's code, and [eventApps] are its apps. */
     val error: String? = null,
-    /** The subscription whose refresh failed with this error, if one did. */
-    val errorSource: String? = null,
     /** The [error] a refused command reported ([Repository.refusedMark]), which the next command that works clears. */
     val refused: String? = null,
     val event: Long = 0,
@@ -45,6 +45,10 @@ data class AppState(
      *  since may have cleared [error], and the clears of [error] leave these. Only [Repository.reported] sets them. */
     val eventError: String? = null,
     val eventSource: String? = null,
+    /** The apps the event's failure named when it failed ([AppFailure.apps]), such as those whose server is gone. */
+    val eventApps: List<String> = emptyList(),
+    /** The event was a refused command's ([Repository.refusedMark]): its snackbar shows although a command cleared it since. */
+    val eventRefused: Boolean = false,
     val issues: List<JSONObject> = emptyList(),
     val approval: JSONObject? = null,
     val metrics: JSONObject = JSONObject(),
@@ -88,7 +92,8 @@ class Repository(private val app: ElarniApplication) {
     val engine = Engine(app, assets)
     private var catalog = Catalog.empty()
     private var revision = 0L
-    private var storageFailure: String? = null
+    /** Read outside the lock too ([installedApps]). */
+    @Volatile private var storageFailure: String? = null
     /** The stored data failed to load, so the catalog in memory is a placeholder that must never replace it. */
     private var loadFailed = false
     /** The saved catalog cannot be read, which only a reset gets past: it is damaged, or its key is gone for good.
@@ -116,24 +121,28 @@ class Repository(private val app: ElarniApplication) {
         /** The codes [report] passes on that say something is back to normal: once the app has shown one, it is no longer the
          *  state's error ([clearError]); its recent issue stays. */
         val notices = setOf("per_app_lockdown_off")
-        /** The mark a command's failure leaves with the [code] it reports: the code when the connection state is the same
-         *  [before] and [after] the command, so refusing was all it did; null when the command moved the connection, as a
-         *  failed Connect does. Every other report leaves no mark. */
-        fun refusedMark(code: String, before: String, after: String): String? = code.takeIf { before == after }
+        /** The mark a command's failure leaves with the [code] it reports: the code when the command failed before it
+         *  [committed] anything, so refusing was all it did. A command that saved the catalog, its journal or a failure record
+         *  first, as a restart that fails, a failed refresh or a Connect does, failed for real: its error stays the state's.
+         *  Every other report leaves no mark. */
+        fun refusedMark(code: String, committed: Boolean): String? = code.takeUnless { committed }
         /** The state's error once a command worked: the one a refused command left ([refused], its mark) goes; any other stays,
          *  such as a failed Connect's, the package watcher's or a notice the app has not shown yet. */
         fun errorAfterSuccess(error: String?, refused: String?): String? = error.takeUnless { refused != null && it == refused }
-        /** The state once [code] is reported: the state's error, and a new event that carries the code and its [source]. [refused]
-         *  is the code's mark ([refusedMark]), null for any other report; an [issue] goes first in the recent issues. */
-        fun reported(state: AppState, code: String, source: String?, refused: String?, issue: JSONObject? = null) = state.copy(
-            error = code, errorSource = source, refused = refused, event = state.event + 1, eventError = code, eventSource = source,
+        /** The state once [code] is reported: the state's error, and a new event that carries the code, its [source] and the
+         *  [apps] it names. [refused] is the code's mark ([refusedMark]), null for any other report; an [issue] goes first in
+         *  the recent issues. */
+        fun reported(state: AppState, code: String, source: String?, refused: String?, issue: JSONObject? = null, apps: List<String> = emptyList()) = state.copy(
+            error = code, refused = refused, event = state.event + 1, eventError = code, eventSource = source, eventApps = apps, eventRefused = refused != null,
             issues = if (issue == null) state.issues else (listOf(issue) + state.issues).take(40))
         /** The state once a command worked: the error a refused command left goes ([errorAfterSuccess]); its event keeps its code. */
         fun succeeded(state: AppState) = state.copy(error = errorAfterSuccess(state.error, state.refused), refused = null)
-        /** The code the snackbar shows for the state's event: the event's own. An event from before the screen [opened] shows only
-         *  while it is still the state's error, so a notice shown on an earlier screen, or a refusal cleared since, does not
-         *  come back when Elarni is opened again. */
-        fun eventMessage(state: AppState, opened: Long): String? = state.eventError?.takeIf { state.event != opened || it == state.error }
+        /** The code the snackbar shows for the state's event: the event's code while it is still the state's error. A refusal's
+         *  shows after a command cleared it too, unless the screen [opened] after it, so a refusal cleared since does not come
+         *  back when Elarni is opened again. Any other event, cleared, does not show: a notice shown already, or a condition
+         *  that ended, such as the package watcher's once a listed app is installed. */
+        fun eventMessage(state: AppState, opened: Long): String? =
+            state.eventError?.takeIf { it == state.error || state.eventRefused && state.event != opened }
     }
     private var automation = Automation(JSONObject())
     /** Only listed apps lost its last installed app while connected, and the connection the user has stays up with no app in
@@ -263,8 +272,10 @@ class Repository(private val app: ElarniApplication) {
     /** Makes [error] the state's error; [refused] marks it as a refused command's ([execute]), and any other report clears the mark. */
     fun report(error: Exception, source: String? = null, refused: String? = null) {
         val code = code(error)
-        val issue = obj("code" to code, "timestamp" to now())
-        mutable.update { reported(it, code, source, refused, issue) }
+        // The apps it names stay with it: a recent issue names those it named when it failed, not those of the catalog now.
+        val apps = (error as? AppFailure)?.apps.orEmpty()
+        val issue = obj("code" to code, "timestamp" to now()).apply { if (apps.isNotEmpty()) put("apps", JSONArray(apps)) }
+        mutable.update { reported(it, code, source, refused, issue, apps) }
     }
     /** The state's error is no longer [code], if it still is: the app showed that notice ([notices]). A newer error stays. */
     fun clearError(code: String) = mutable.update { it.copy(error = it.error.takeUnless { error -> error == code }) }
@@ -545,8 +556,11 @@ class Repository(private val app: ElarniApplication) {
         engine.start(value, keepTunnel, answers) { check(generation) }
         if (engine.service?.splitsApps == true) clearError("per_app_lockdown_on")
     }
-    /** [requireListedApp]: as for [start], which a change that restarts the tunnel asks for; a refresh does not. */
-    private fun apply(candidate: Catalog, generation: Long, refresh: Boolean = false, requireListedApp: Boolean = !refresh): JSONObject {
+    /** [requireListedApp]: as for [start], which a change that restarts the tunnel asks for; a refresh does not, nor a delete
+     *  or hide that only gave the apps routed through its servers the routing rules ([targetsMoved]). Such a change restarts
+     *  the tunnel only when the compiled tunnel changes: not for a target of an app not listed, or with Per-app routing off. */
+    private fun apply(candidate: Catalog, generation: Long, refresh: Boolean = false, targetsMoved: Boolean = false,
+        requireListedApp: Boolean = !refresh && !targetsMoved): JSONObject {
         check(generation); candidate.reconcileSelection(); candidate.validate()
         if (candidate.data.mapObject("automation").optBoolean("enabled")) {
             runCatching { Automation.validate(candidate.data.getJSONObject("automation"), candidate) }.onFailure { candidate.data.getJSONObject("automation").put("enabled", false) }
@@ -564,9 +578,11 @@ class Repository(private val app: ElarniApplication) {
         fun runtime(catalog: Catalog) = try { Catalog.canonical(catalog.compile(catalog.selected, app)) }
             catch (error: AppFailure) { if (error.code != "per_app_target_missing") throw error; null }
         val next by lazy { runtime(candidate) }
+        // The targets a delete or hide moved count only as the compiled tunnel above holds them.
+        fun runtimeSettings(catalog: Catalog) = Catalog.canonical(Settings.runtime(catalog.settings).apply { if (targetsMoved) remove("perAppTargets") })
         val runtimeChanged = wasRunning && !(refresh && candidate.selected.isNotEmpty() && next == null) &&
             (before.selected != candidate.selected || candidate.selected.isEmpty() || next.let { it != null && runtime(before) != it } ||
-            Catalog.canonical(Settings.runtime(before.settings)) != Catalog.canonical(Settings.runtime(candidate.settings)) ||
+            runtimeSettings(before) != runtimeSettings(candidate) ||
             before.routeFor(before.selected)?.string("assetRevision") != candidate.routeFor(candidate.selected)?.string("assetRevision"))
         // A failed start keeps its interface only for recovery to retry; without a server or recovery it just drops traffic.
         val release = !wasRunning && engine.service?.holdsTunnel == true && (candidate.selected.isEmpty() || !wantsRecovery(candidate))
@@ -624,26 +640,30 @@ class Repository(private val app: ElarniApplication) {
     /** The result of a refresh that applied, which says when it replaced the selected server [before], one now gone, and
      *  names the apps whose server it took ("perAppTargetsLeft"); one whose server was gone before is not named again. */
     private fun replacing(before: String, refresh: () -> JSONObject): JSONObject {
-        val dangling = catalog.danglingTargets()
+        // By UID, as the tunnel compiles them: an app whose shared rule another app gives is not named.
+        val dangling = catalog.danglingTargets(app)
         return refresh().also { result ->
             if (catalog.replacedSelection(before)) result.put("selectedServerReplaced", true)
-            catalog.danglingTargets().filter { it !in dangling }.takeIf { it.isNotEmpty() }?.let { result.put("perAppTargetsLeft", JSONArray(it)) }
+            catalog.danglingTargets(app).filter { it !in dangling }.takeIf { it.isNotEmpty() }?.let { result.put("perAppTargetsLeft", JSONArray(it)) }
         }
     }
     private fun canonicalRouting(value: Catalog) = Catalog.canonical(obj("settings" to Settings.runtime(value.settings), "routes" to JSONArray(value.routes.map { obj("id" to it.string("id"), "enabled" to it.optBoolean("enabled", true), "model" to it.mapObject("routeModel"), "assets" to it.string("assetRevision")) }), "assignments" to value.assignments))
     /** [unless] is asked once the command has the lock: a command that waited for it does not start after its Cancel.
      *  A refused command's error stays the state's until a later command works ([refusedMark], [errorAfterSuccess]). */
     suspend fun execute(command: String, args: JSONObject = JSONObject(), unless: () -> Boolean = { false }): JSONObject = withContext(Dispatchers.IO) {
+        // The installed apps are read as the editor reads them ([installedApps]), so a test of this command tests its path.
+        if (command == "apps") { ready.await(); return@withContext installedApps(mutable.value.catalog.mapObject("settings").strings("perAppProcesses")) }
         ready.await(); mutex.withLock {
             storageFailure?.let { throw AppFailure(it) }
             if (unless()) throw AppFailure("cancelled")
             val generation = epoch.get()
             mutable.update { it.copy(working = true) }
-            val before = mutable.value.connection
+            // Every save counts here, a failed one too: a command that failed with it unchanged committed nothing.
+            val saves = edits
             try { dispatch(command, args, generation).also { mutable.update { succeeded(it) } } }
             catch (error: Exception) {
                 val code = code(error)
-                report(error, args.string("id").takeIf { command == "refresh" && it.isNotEmpty() }, refusedMark(code, before, mutable.value.connection))
+                report(error, args.string("id").takeIf { command == "refresh" && it.isNotEmpty() }, refusedMark(code, committed = edits != saves))
                 throw AppFailure(code)
             }
             finally { mutable.update { it.copy(working = false) }; publish() }
@@ -719,7 +739,6 @@ class Repository(private val app: ElarniApplication) {
                 engine.stop(); engine.service?.finish(); approval = null; state("disconnected"); persist(catalog)
                 return obj("repaired" to true)
             }
-            "apps" -> return appList(catalog.settings.strings("perAppProcesses"))
             "ping" -> {
                 val sourceId = args.string("sourceId")
                 val scope = if (sourceId.isEmpty()) catalog.nodes else catalog.source(sourceId).objects("nodes")
@@ -760,7 +779,8 @@ class Repository(private val app: ElarniApplication) {
                         completed.submit(java.util.concurrent.Callable {
                             check(generation)
                             val result = try { engine.probe(catalog, nodeID, options, epoch) }
-                                catch (error: Exception) { obj("nodeId" to nodeID, "status" to "failed", "error" to code(error), "timestamp" to now()) }
+                                catch (error: Exception) { obj("nodeId" to nodeID, "status" to "failed", "error" to code(error), "timestamp" to now())
+                                    .apply { (error as? AppFailure)?.apps?.takeIf { it.isNotEmpty() }?.let { put("apps", JSONArray(it)) } } }
                             result.put("protocol", options.string("protocol", "proxy")).put("configurationRevision", catalog.node(nodeID).string("configurationRevision", nodeID))
                         })
                         return true
@@ -792,6 +812,8 @@ class Repository(private val app: ElarniApplication) {
         }
         val candidate = catalog.copy()
         var warning: JSONObject? = null
+        // A delete or hide gave the apps routed through its servers the routing rules ([apply]).
+        var targetsMoved = false
         when (command) {
             "import" -> warning = candidate.importText(args.getString("text"))
             "refresh" -> {
@@ -856,7 +878,7 @@ class Repository(private val app: ElarniApplication) {
                     source.put("nodes", JSONArray(source.objects("nodes").filter { it.string("id") != nodeID }))
                 }
                 // Hidden or deleted, the server carries no app: an app routed through it follows the routing rules, in this same change.
-                candidate.routeInstead(ids)
+                candidate.routeInstead(ids); targetsMoved = true
             }
             "showNode" -> {
                 val source = candidate.sources.firstOrNull { it.objects("hiddenNodes").any { node -> node.string("id") == id } } ?: throw AppFailure("not_found")
@@ -864,7 +886,7 @@ class Repository(private val app: ElarniApplication) {
                 source.put("hiddenNodes", JSONArray(hidden)).put("nodes", JSONArray(source.objects("nodes") + shown))
             }
             "deleteSource" -> {
-                candidate.routeInstead(candidate.source(id).objects("nodes").map { it.string("id") })
+                candidate.routeInstead(candidate.source(id).objects("nodes").map { it.string("id") }); targetsMoved = true
                 candidate.data.put("subscriptions", JSONArray(candidate.sources.filter { it.string("id") != id }))
                 candidate.assignments.remove(id)
                 val removed = candidate.routes.filter { it.string("providerSubscriptionId") == id }.map { it.string("id") }.toSet()
@@ -894,7 +916,7 @@ class Repository(private val app: ElarniApplication) {
                 val saved = candidate.settings
                 candidate.data.put("settings", Settings.normalize(saved.copy().merge(args.getJSONObject("settings")), candidate.data.optJSONObject("inboundCredentials")))
                 // A server target chosen now names a shown server. One a refresh took meanwhile blocks no other save.
-                if (Catalog.newDanglingTargets(saved, candidate.settings, candidate.targetServers).isNotEmpty()) throw AppFailure("per_app_target_missing")
+                Catalog.newDanglingTargets(saved, candidate.settings, candidate.targetServers).takeIf { it.isNotEmpty() }?.let { throw AppFailure("per_app_target_missing", apps = it) }
                 candidate.ensureControlKey()
             }
             // Apps that hold the old key stop working until they get this one.
@@ -910,7 +932,8 @@ class Repository(private val app: ElarniApplication) {
             }
             "importPerApp" -> {
                 val value = Settings.perAppProfile(args.getString("text"), candidate.settings)
-                candidate.data.put("settings", Settings.normalize(candidate.settings.put("perAppMode", value.getString("mode")).put("perAppProcesses", value.getJSONArray("processes")).put("perAppTargets", value.optJSONObject("targets") ?: JSONObject()).put("xrayTunEnabled", true), candidate.data.optJSONObject("inboundCredentials")))
+                // As the editor's save: an active mode with System VPN off is refused (per_app_needs_vpn), not turned on.
+                candidate.data.put("settings", Settings.normalize(candidate.settings.put("perAppMode", value.getString("mode")).put("perAppProcesses", value.getJSONArray("processes")).put("perAppTargets", value.optJSONObject("targets") ?: JSONObject()), candidate.data.optJSONObject("inboundCredentials")))
             }
             // The editor's "New profile" starts every draft under one name, so a new profile never replaces another.
             "saveRouting" -> { candidate.importRouting(args.getString("text"), update = id.takeIf(String::isNotEmpty), forceNew = id.isEmpty()) }
@@ -945,7 +968,7 @@ class Repository(private val app: ElarniApplication) {
         }
         check(generation)
         if (warning != null) return challenge(candidate, warning)
-        return apply(candidate, generation)
+        return apply(candidate, generation, targetsMoved = targetsMoved)
     }
     private fun challenge(candidate: Catalog, warning: JSONObject): JSONObject {
         val token = newId(); warning.put("token", token)
@@ -961,14 +984,14 @@ class Repository(private val app: ElarniApplication) {
     private fun name(text: String) = text.trim().takeIf { it.isNotEmpty() && it.length <= 1024 && it.none(Char::isISOControl) } ?: throw AppFailure("invalid_input")
     /** The installed apps the per-app editor lists, read without the lock: a refresh or a Connect that holds it kept the
      *  editor on "Loading app list…", and a Connect or Stop waited behind this scan of every app's label. [listed] are the
-     *  packages of the catalog the editor shows, as nothing of [catalog] is read outside the lock. The state takes the read
-     *  as it takes the "apps" command, except that the repository is not busy meanwhile. */
+     *  packages of the catalog the editor shows, as nothing of [catalog] is read outside the lock. The "apps" command reads
+     *  them here too ([execute]); the repository is not busy meanwhile. */
     suspend fun installedApps(listed: List<String>): JSONObject = withContext(Dispatchers.IO) {
         ready.await()
         storageFailure?.let { throw AppFailure(it) }
-        // A read moves no connection, so its failure is marked as refused ([refusedMark]), as the command's is.
+        // A read saves nothing, so its failure is marked as refused ([refusedMark]).
         try { appList(listed).also { mutable.update { succeeded(it) } } }
-        catch (error: Exception) { val code = code(error); report(error, null, code); throw AppFailure(code) }
+        catch (error: Exception) { val code = code(error); report(error, null, refusedMark(code, committed = false)); throw AppFailure(code) }
     }
     /** The apps allowed the network, and those of [listed] that are not, without Elarni; reads only the package manager. */
     private fun appList(listed: List<String>): JSONObject {
@@ -980,11 +1003,12 @@ class Repository(private val app: ElarniApplication) {
             obj("package" to it.packageName, "name" to app.packageManager.getApplicationLabel(it).toString(), "uid" to it.uid)
         }.sortedBy { it.string("name").lowercase() }))
     }
+    // The export names no app, as before recent issues kept the apps they name.
     private fun diagnostics() = obj("version" to 1, "appVersion" to BuildConfig.VERSION_NAME, "platform" to "android", "sdk" to Build.VERSION.SDK_INT,
         "core" to Native.call("xrayVersion").string("version"), "connection" to mutable.value.connection, "error" to mutable.value.error,
         "sourceCount" to catalog.sources.size, "nodeCount" to catalog.nodes.size, "routingCount" to catalog.routes.size,
         "systemVPN" to catalog.settings.optBoolean("xrayTunEnabled"), "perAppMode" to catalog.settings.string("perAppMode"),
-        "metrics" to mutable.value.metrics, "automation" to automation.status, "recentIssues" to JSONArray(mutable.value.issues))
+        "metrics" to mutable.value.metrics, "automation" to automation.status, "recentIssues" to JSONArray(mutable.value.issues.map { it.copy().apply { remove("apps") } }))
     private fun systemInfo() = obj("platform" to "Android ${Build.VERSION.RELEASE}", "sdk" to Build.VERSION.SDK_INT, "device" to "${Build.MANUFACTURER} ${Build.MODEL}",
         "abis" to JSONArray(Build.SUPPORTED_ABIS.toList()), "cores" to Runtime.getRuntime().availableProcessors(), "app" to BuildConfig.VERSION_NAME,
         "core" to Native.call("xrayVersion").string("version"), "vpnConsent" to vpnConsented(app),
@@ -1047,38 +1071,53 @@ class Repository(private val app: ElarniApplication) {
             publish()
         }
     }
-    /** Restarts the core on the current network; a Disconnect or Cancel meanwhile is no failure. A per-app server target
-     *  that a refresh took fails the start before it stops the old core, which then carries traffic as before: the state
-     *  stays Connected and says why, as after a change that fails so ([apply]), and no retry can succeed until the target changes. */
-    private fun restart(generation: Long) {
-        try { state("connecting"); start(catalog, generation); automation.healthy(Automation.clock()); state("connected") }
+    /** Restarts the core on the current network; a Disconnect or Cancel meanwhile is no failure. Returns whether the restart
+     *  failed, which it reports. A per-app server target that a refresh took fails the start before it stops the old core,
+     *  which then carries traffic as before: the state stays Connected and says why, as after a change that fails so
+     *  ([apply]), and no retry can succeed until the target changes ([keptAfter]). */
+    private fun restart(generation: Long): Boolean {
+        try { state("connecting"); start(catalog, generation); automation.healthy(Automation.clock()); state("connected"); return false }
         catch (error: Exception) {
-            if (code(error) == "cancelled") return
-            if (code(error) == "per_app_target_missing" && engine.running) state("connected")
+            if (code(error) == "cancelled") return false
+            if (keptAfter(error)) state("connected")
             else { state("failed"); automation.schedule(Automation.clock()) }
             report(error)
+            return true
         }
     }
+    /** Whether the old core still carries traffic as before after a restart failed with [error]: a per-app target's server
+     *  gone fails the start before the old core stops. A tunnel that no longer fits Block connections without VPN
+     *  ([lockdownSwitch]) does not: lockdown blocks the apps it leaves out. */
+    private fun keptAfter(error: Exception) = code(error) == "per_app_target_missing" && engine.running &&
+        engine.service?.let { lockdownSwitch(engine.running, it.splitsApps, it.splitDropped, it.readLockdown()) } == null
+    /** The lockdown reading and the catalog [revision] a tunnel rebuild for lockdown failed with ([lockdownSwitched]). */
+    private var lockdownFailure: String? = null
     /** Follows Android's Block connections without VPN switched while connected, at the 2 s tick: on, it blocks every app the
      *  split tunnel leaves out, so the tunnel is built again with every app in it and the core routes each one by its rule;
-     *  off, the split comes back. The rebuilt tunnel, which read the switch again, says once what changed ([lockdownNotice]);
-     *  a restart that fails is reported as [restart] reports it. */
+     *  off, the split comes back. The rebuilt tunnel, which read the switch again, says once what changed ([lockdownNotice]).
+     *  A rebuild that fails leaves the state Failed, as the old tunnel no longer fits ([keptAfter]), and is reported once:
+     *  it is tried again only after the catalog changes or lockdown reads otherwise, not at every tick. */
     private fun lockdownSwitched(generation: Long) {
         val service = engine.service ?: return
-        val on = lockdownSwitch(engine.running, service.splitsApps, service.splitDropped, service.readLockdown()) ?: return
-        restart(generation)
-        if (engine.running && mutable.value.connection == "connected" && engine.service?.let { if (on) it.splitDropped else it.splitsApps } == true)
+        val lockdown = service.readLockdown()
+        val on = lockdownSwitch(engine.running, service.splitsApps, service.splitDropped, lockdown) ?: run { lockdownFailure = null; return }
+        val attempt = "$lockdown:$revision"
+        if (lockdownFailure == attempt) return
+        lockdownFailure = attempt.takeIf { restart(generation) }
+        if (lockdownFailure == null && engine.running && mutable.value.connection == "connected" && engine.service?.let { if (on) it.splitDropped else it.splitsApps } == true)
             report(AppFailure(lockdownNotice(on, engine.noListedAppInstalled(catalog.settings))))
     }
     /** The user still wants the connection, and neither the screen pause nor a Disconnect holds it. */
     private fun connectionWanted() = automation.intent && !automation.sleeping && !stopRequested.get()
     /** Restarts the core inside the interface it has, so nothing leaves outside the VPN meanwhile. Without recovery to
      *  retry it, a start that fails releases the interface: Android has no kill switch of the app's own to keep it for.
-     *  A Disconnect or Cancel meanwhile is no failure, as for [restart]. */
+     *  A Disconnect or Cancel meanwhile is no failure, and the old core that still runs after a per-app target's server
+     *  went stays Connected, as for [restart]. */
     private fun restartInTunnel(generation: Long) {
         try { state("connecting"); start(catalog, generation, keepTunnel = true); automation.healthy(Automation.clock()); state("connected") }
         catch (error: Exception) {
             if (code(error) == "cancelled") return
+            if (keptAfter(error)) { state("connected"); report(error); return }
             val recovery = wantsRecovery()
             if (!recovery) runCatching { engine.stop() }
             state("failed")

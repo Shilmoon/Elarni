@@ -327,7 +327,7 @@ private val LocalReselect = compositionLocalOf { 0 }
                     val unreadable = error in Repository.unreadable && activity.repository.catalogUnreadable
                     val retry = !unreadable && error == "storage_unavailable" && activity.repository.catalogUnavailable
                     val action = if (unreadable) tr(R.string.reset_elarni) else if (retry) tr(R.string.retry) else null
-                    if (snackbar.showSnackbar(errorMessage(error, unreadable, catalog), action, withDismissAction = true) == SnackbarResult.ActionPerformed) {
+                    if (snackbar.showSnackbar(errorMessage(error, unreadable, state.eventApps), action, withDismissAction = true) == SnackbarResult.ActionPerformed) {
                         if (unreadable) confirmReset() else activity.repository.scope.launch { activity.repository.retryOpen() }
                     }
                     // A notice says that something is back to normal: once shown, it is no longer the state's error.
@@ -388,9 +388,8 @@ private val LocalReselect = compositionLocalOf { 0 }
                                 "routeDNS" -> RoutingEditor(catalog.routes.firstOrNull { it.string("id") == id }, state.busy, activity, initialSection = "dns") { back() }
                                 "routeJSON" -> RoutingEditor(catalog.routes.firstOrNull { it.string("id") == id }, state.busy, activity, initialSection = "json") { back() }
                                 "routeDetail" -> RoutingDetailScreen(catalog, id, state.busy, activity, ::navigate) { titleText, text, action -> confirmation = Confirmation(titleText, text, action) }
-                                // Each server with its subscription's name (Catalog.sourceFor, in one pass).
-                                "perApp" -> PerAppEditor(catalog.settings, catalog.sources.flatMap { source -> source.objects("nodes").filter { it.string("format") == "xrayProfile" }
-                                    .map { PerAppList.TargetServer(it.string("id"), it.string("name"), source.string("name")) } }, state.busy, activity) { back() }
+                                // Each server with its subscription's name, read once per catalog (Catalog.targetServerList).
+                                "perApp" -> PerAppEditor(catalog.settings, catalog.targetServerList, state.busy, activity) { back() }
                                 "automation" -> AutomationEditor(catalog, state.busy, activity) { back() }
                                 "trustedWiFi" -> TrustedWiFiEditor(catalog, state.busy, activity)
                                 "settingsEditor" -> SettingsEditor(catalog, id, state.busy, activity, { destination, target -> leave("open $destination $target") }, { leave("tab home") }) { back() }
@@ -1188,7 +1187,7 @@ private fun quota(metadata: JSONObject): Triple<String, String, Float?> {
     if (renaming) RenameSourceDialog(source, activity, busy) { renaming = false }
     if (sharing) ShareServersSheet(catalog, source, activity, busy) { sharing = false }
     if (deleting) AlertDialog(onDismissRequest = { deleting = false }, title = { Text(tr(R.string.delete_this_subscription_and_its_servers)) },
-        text = { Text(routedApps(tr(R.string.if_it_contains_the_selected_server), catalog, source.objects("nodes").map { it.string("id") })) },
+        text = { Text(remember(catalog, source) { routedApps(tr(R.string.if_it_contains_the_selected_server), catalog, source.objects("nodes").map { it.string("id") }) }) },
         confirmButton = { TextButton({ deleting = false; activity.run("deleteSource", obj("id" to id)) }) { Text(tr(R.string.delete)) } }, dismissButton = { TextButton({ deleting = false }) { Text(tr(R.string.cancel)) } })
 }
 
@@ -1438,8 +1437,6 @@ fun pingScope(result: JSONObject) = when (result.string("protocol")) { "tcp" -> 
 
 @Composable private fun DiagnosticsScreen(page: String, state: AppState, activity: MainActivity, navigate: (String, String) -> Unit, reset: () -> Unit) {
     var info by remember(page) { mutableStateOf<JSONObject?>(null) }
-    // Names the apps a per-app server target leaves without a server.
-    val catalog = remember(state.catalog) { Catalog(state.catalog, snapshot = true) }
     fun refresh() { activity.run(if (page == "diagnostics") "read" else page) { info = it } }
     LaunchedEffect(page) { refresh() }
     SettingsColumn {
@@ -1450,7 +1447,10 @@ fun pingScope(result: JSONObject) = when (result.string("protocol")) { "tcp" -> 
                 if (state.whitelistMode) SettingsTile(tr(R.string.whitelist_mode_russian_entry_servers_first))
                 // As on the error's snackbar: only an unreadable catalog needs it.
                 val unreadable = state.error in Repository.unreadable && activity.repository.catalogUnreadable
-                state.error?.let { SettingsTile(errorMessage(it, unreadable, catalog), titleColor = MaterialTheme.colorScheme.error) }
+                // While it stands the error is the latest event's, so the apps it names are the event's; a message names
+                // apps by their labels, read once per error rather than at each recomposition.
+                val error = remember(state.error, unreadable, state.eventApps) { state.error?.let { errorMessage(it, unreadable, state.eventApps) } }
+                error?.let { SettingsTile(it, titleColor = MaterialTheme.colorScheme.error) }
                 // The reset stays while the catalog cannot be read, whatever error came since.
                 if (activity.repository.catalogUnreadable) SettingsTile(tr(R.string.reset_elarni), enabled = !state.busy, titleColor = MaterialTheme.colorScheme.error, onClick = reset)
                 // Storage that was unavailable may open now, whatever error came since; a reset would delete what it holds,
@@ -1468,7 +1468,9 @@ fun pingScope(result: JSONObject) = when (result.string("protocol")) { "tcp" -> 
             }
             SettingsGroup(tr(R.string.recent_issues)) {
                 if (state.issues.isEmpty()) SettingsTile(tr(R.string.no_issues_recorded_in_this_app))
-                state.issues.forEach { SettingsTile(errorMessage(it.string("code"), catalog = catalog), date(it.optDouble("timestamp"))) }
+                // Each names the apps it named when it was reported.
+                val issues = remember(state.issues) { state.issues.map { errorMessage(it.string("code"), apps = it.strings("apps")) to it.optDouble("timestamp") } }
+                issues.forEach { (message, time) -> SettingsTile(message, date(time)) }
             }
             SettingsGroup {
                 SettingsTile(tr(R.string.export_diagnostics)) { activity.run("diagnostics") { activity.save(it.getString("text"), "elarni-diagnostics.json") } }
@@ -1593,13 +1595,18 @@ fun appNames(packages: List<String>): String {
         runCatching { manager.getApplicationLabel(manager.getApplicationInfo(name, 0)).toString() }.getOrNull()?.takeIf(String::isNotBlank) ?: name
     }) { shown, more -> trPlural(R.plurals.names_and_more, more, shown, more) }
 }
-/** A delete's or hide's question [text], and the apps routed through the servers [ids] that then follow the routing rules. */
+/** The plural text [id] about [packages]: their count, then their names ([appNames]). */
+fun appsText(id: Int, packages: List<String>) = trPlural(id, packages.size, packages.size, appNames(packages))
+/** A delete's or hide's question [text], and the apps routed through the servers [ids] that then follow the routing rules.
+ *  It reads the package manager: compute it once per catalog, not at each recomposition. */
 private fun routedApps(text: String, catalog: Catalog, ids: Collection<String>) =
-    Catalog.appsRoutedThrough(catalog.settings, ids).takeIf { it.isNotEmpty() }?.let { "$text ${tr(R.string.per_app_apps_follow_routing, appNames(it))}" } ?: text
+    Catalog.appsRoutedThrough(catalog.settings, ids).takeIf { it.isNotEmpty() }
+        ?.let { "$text ${appsText(if (ids.size > 1) R.plurals.per_app_apps_follow_routing_servers else R.plurals.per_app_apps_follow_routing, it)}" } ?: text
 
-/** [unreadable]: the code is the saved catalog's own, which cannot be read, rather than a refused change's. [catalog]: the
- *  screen's snapshot, which names the apps whose server target has no server now; without it, or without such an app, the text names none. */
-fun errorMessage(code: String, unreadable: Boolean = false, catalog: Catalog? = null): String = when (code) {
+/** [unreadable]: the code is the saved catalog's own, which cannot be read, rather than a refused change's. [apps]: the
+ *  apps the failure named when it was reported ([AppFailure.apps]), such as those whose server target has no server;
+ *  without them the text names none. It reads the package manager for their names: compute it once per code and apps. */
+fun errorMessage(code: String, unreadable: Boolean = false, apps: List<String> = emptyList()): String = when (code) {
     "cancelled", "fetch_cancelled", "probe_cancelled" -> tr(R.string.operation_cancelled_your_saved_configuration_is)
     "no_selection" -> tr(R.string.select_a_server_before_connecting)
     "vpn_consent_required" -> tr(R.string.allow_elarni_to_create_a_vpn)
@@ -1618,8 +1625,7 @@ fun errorMessage(code: String, unreadable: Boolean = false, catalog: Catalog? = 
     "invalid_update_feed" -> tr(R.string.use_an_https_address_for_the)
     "invalid_trusted_wifi" -> tr(R.string.use_up_to_64_wi_fi)
     // The code itself names no app: it goes into the issue list and the diagnostics export.
-    "per_app_target_missing" -> catalog?.danglingTargets()?.takeIf { it.isNotEmpty() }?.let { tr(R.string.per_app_target_missing_named, appNames(it)) }
-        ?: tr(R.string.an_app_in_per_app_routing)
+    "per_app_target_missing" -> apps.takeIf { it.isNotEmpty() }?.let { appsText(R.plurals.per_app_target_missing_named, it) } ?: tr(R.string.an_app_in_per_app_routing)
     "per_app_target_chained" -> tr(R.string.an_app_in_per_app_routing_is)
     "per_app_none_installed" -> tr(R.string.none_of_the_apps_chosen_for_the_vpn)
     "per_app_lockdown_on" -> tr(R.string.android_s_block_connections_without_vpn)

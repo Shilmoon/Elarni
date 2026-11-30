@@ -36,14 +36,15 @@
     <string name="check_the_automation_s_group_selected">Check the automation\'s group, selected servers, and distinct HTTP health targets.</string>
     <string name="select_installed_android_apps_and_a">Select installed Android apps and a valid routing mode. Profiles from other operating systems cannot be used here.</string>
     <string name="an_app_in_per_app_routing">An app in Per-app routing uses a server that no longer exists. Choose another target for it in Per-app routing.</string>
-    <string name="per_app_target_missing_named">%1$s uses a server in Per-app routing that no longer exists. Choose another target for it in Per-app routing.</string>
-    <string name="per_app_apps_follow_routing">Per-app routing sends these apps through it: %1$s. They will follow the routing rules.</string>
-    <string name="per_app_target_server_left">%1$s: its server left the subscription. Choose another target for it in Per-app routing.</string>
     <string name="per_app_needs_vpn">Per-app routing works only with System VPN on. Set Per-app routing to Off before you turn System VPN off.</string>
     <string name="per_app_needs_app">Add at least one app, or set Per-app routing to Off.</string>
     <string name="per_app_proxy_own_port">An app in Per-app routing uses a local proxy on that port. Choose another port, or change that app\'s target first.</string>
     <string name="per_app_turn_on_system_vpn_first">Per-app routing works only with System VPN on. Turn it on in Settings &gt; Connection first.</string>
-    <string name="backup_restored_per_app_targets">These apps were routed through servers that are missing or hidden in the backup: %1$s. They follow the routing rules now.</string>
+    <string name="per_app_leave_needs_vpn_title">Turn on System VPN?</string>
+    <string name="per_app_leave_needs_vpn">This mode of Per-app routing works only with System VPN on, and it is off. Turn it on and save your changes, or discard them.</string>
+    <string name="turn_system_vpn_on_and_save">Turn System VPN on and save</string>
+    <string name="discard_changes">Discard changes</string>
+    <string name="keep_editing">Keep editing</string>
     <string name="an_app_in_per_app_routing_is">An app in Per-app routing is routed through a server that connects through another server. Such a server cannot be an app\'s target. Choose another server for that app in Per-app routing.</string>
     <string name="none_of_the_apps_chosen_for_the_vpn">None of the apps chosen for the VPN is installed. Choose apps in Per-app routing or turn it off.</string>
     <string name="android_s_block_connections_without_vpn">Android\'s \"Block connections without VPN\" is on. Apps that per-app routing keeps out of the VPN now pass through Elarni, which sends them directly.</string>
@@ -499,7 +500,7 @@
     <string name="bypass_listed_apps">Bypass listed apps</string>
     <string name="only_listed_apps">Only listed apps</string>
     <string name="server">Server · %1$s</string>
-    <string name="server_in_subscription">Server · %1$s (%2$s)</string>
+    <string name="server_in_subscription">%1$s (%2$s)</string>
     <string name="missing_server">Missing server</string>
     <string name="local_proxy">Local proxy · %1$s</string>
     <string name="couldn_t_load_installed_apps_reopen">Couldn’t load installed apps. Reopen this screen to try again.</string>
@@ -746,6 +747,26 @@
     <plurals name="showing_apps">
         <item quantity="one">Showing %1$d of %2$d apps</item>
         <item quantity="other">Showing %1$d of %2$d apps</item>
+    </plurals>
+    <plurals name="per_app_target_missing_named">
+        <item quantity="one">%1$d app in Per-app routing (%2$s) uses a server that no longer exists. Choose another target for it in Per-app routing.</item>
+        <item quantity="other">%1$d apps in Per-app routing (%2$s) use servers that no longer exist. Choose another target for each of them in Per-app routing.</item>
+    </plurals>
+    <plurals name="per_app_target_server_left">
+        <item quantity="one">%1$d app in Per-app routing (%2$s) lost its server, which left the subscription. Choose another target for it in Per-app routing.</item>
+        <item quantity="other">%1$d apps in Per-app routing (%2$s) lost their servers, which left the subscription. Choose another target for each of them in Per-app routing.</item>
+    </plurals>
+    <plurals name="backup_restored_per_app_targets">
+        <item quantity="one">%1$d app (%2$s) was routed through a server that is missing or hidden in the backup. It follows the routing rules now.</item>
+        <item quantity="other">%1$d apps (%2$s) were routed through servers that are missing or hidden in the backup. They follow the routing rules now.</item>
+    </plurals>
+    <plurals name="per_app_apps_follow_routing">
+        <item quantity="one">Per-app routing sends %1$d app through it (%2$s). That app will follow the routing rules.</item>
+        <item quantity="other">Per-app routing sends %1$d apps through it (%2$s). Those apps will follow the routing rules.</item>
+    </plurals>
+    <plurals name="per_app_apps_follow_routing_servers">
+        <item quantity="one">Per-app routing sends %1$d app through them (%2$s). That app will follow the routing rules.</item>
+        <item quantity="other">Per-app routing sends %1$d apps through them (%2$s). Those apps will follow the routing rules.</item>
     </plurals>
     <plurals name="names_and_more">
         <item quantity="one">%1$s and %2$d more</item>

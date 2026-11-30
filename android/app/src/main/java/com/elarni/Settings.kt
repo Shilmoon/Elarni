@@ -205,13 +205,22 @@ object PerAppList {
         }
     }
 
-    /** A server an app's target can name, with its subscription's name. */
-    data class TargetServer(val id: String, val name: String, val subscription: String)
+    /** A server an app's target can name, with its subscription's name and its protocol and address ([Catalog.endpoint]). */
+    data class TargetServer(val id: String, val name: String, val subscription: String, val endpoint: String = "")
     /** Each server's label by its ID: [single] of its name, or, when two or more of [servers] share that name, [repeated] of
-     *  its name and its subscription's, so the target menu tells them apart. */
+     *  its name and what tells it apart, so the target menu tells them apart: its subscription's name; with that the same too,
+     *  its protocol and address; with those the same too, its place among them (#1, #2, ...), as the desktop editor does. */
     fun serverLabels(servers: List<TargetServer>, single: (String) -> String, repeated: (String, String) -> String): Map<String, String> {
-        val counts = servers.groupingBy { it.name }.eachCount()
-        return servers.associate { it.id to if (counts.getValue(it.name) > 1) repeated(it.name, it.subscription) else single(it.name) }
+        val byName = servers.groupBy { it.name }
+        return servers.associate { server ->
+            val named = byName.getValue(server.name)
+            if (named.size == 1) return@associate server.id to single(server.name)
+            val inSubscription = named.filter { it.subscription == server.subscription }
+            val sameEndpoint = inSubscription.filter { it.endpoint == server.endpoint }
+            val detail = listOfNotNull(server.subscription, server.endpoint.takeIf { inSubscription.size > 1 },
+                "#${sameEndpoint.indexOfFirst { it.id == server.id } + 1}".takeIf { sameEndpoint.size > 1 })
+            server.id to repeated(server.name, detail.filter(String::isNotEmpty).joinToString(", "))
+        }
     }
 
     /** What a Recent connections entry went through when a listed app's own target took it. */

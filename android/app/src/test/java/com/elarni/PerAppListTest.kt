@@ -324,6 +324,34 @@ class PerAppListTest {
         assertEquals(mapOf("a" to "Germany 1"), PerAppList.serverLabels(servers.take(1), { it }) { name, subscription -> "$name ($subscription)" })
         assertEquals(emptyMap<String, String>(), PerAppList.serverLabels(emptyList(), { it }) { name, _ -> name })
     }
+    // A feed that lists "Germany 1" twice, or two subscriptions of one name, still gave two same labels: the server's protocol
+    // and address tell them apart, and its place among them when those are the same too.
+    @Test fun aServerWhoseNameAndSubscriptionRepeatNamesItsAddressThenItsPlace() {
+        val servers = listOf(PerAppList.TargetServer("a", "Germany 1", "Northwind", "VLESS 127.0.0.1:443"),
+            PerAppList.TargetServer("b", "Germany 1", "Northwind", "TROJAN 127.0.0.1:8443"),
+            PerAppList.TargetServer("c", "Germany 1", "Northwind", "VLESS 127.0.0.1:443"),
+            PerAppList.TargetServer("d", "Germany 1", "Southwind", "VLESS 127.0.0.1:443"),
+            PerAppList.TargetServer("e", "Paris", "Northwind", "VLESS 127.0.0.1:443"),
+            PerAppList.TargetServer("f", "Lisbon", "Westwind"), PerAppList.TargetServer("g", "Lisbon", "Westwind"))
+        val labels = PerAppList.serverLabels(servers, { it }) { name, detail -> "$name ($detail)" }
+        assertEquals(mapOf("a" to "Germany 1 (Northwind, VLESS 127.0.0.1:443, #1)", "b" to "Germany 1 (Northwind, TROJAN 127.0.0.1:8443)",
+            "c" to "Germany 1 (Northwind, VLESS 127.0.0.1:443, #2)", "d" to "Germany 1 (Southwind)", "e" to "Paris",
+            "f" to "Lisbon (Westwind, #1)", "g" to "Lisbon (Westwind, #2)"), labels)
+        assertEquals("Every label is its own", labels.size, labels.values.toSet().size)
+    }
+    // A server's protocol and address, from the outbound shapes the catalog holds.
+    @Test fun aServersEndpointIsItsProtocolAndAddress() {
+        fun node(outbound: JSONObject) = JSONObject().put("config", JSONObject().put("outbounds", JSONArray(listOf(outbound, JSONObject().put("protocol", "freedom")))))
+        fun outbound(protocol: String, settings: JSONObject) = JSONObject().put("protocol", protocol).put("settings", settings)
+        val vnext = JSONObject().put("vnext", JSONArray(listOf(JSONObject().put("address", "127.0.0.1").put("port", 443))))
+        assertEquals("VLESS 127.0.0.1:443", Catalog.endpoint(node(outbound("vless", vnext))))
+        val servers = JSONObject().put("servers", JSONArray(listOf(JSONObject().put("address", "::1").put("port", 1080))))
+        assertEquals("SOCKS [::1]:1080", Catalog.endpoint(node(outbound("socks", servers))))
+        assertEquals("HYSTERIA 127.0.0.1:8443", Catalog.endpoint(node(outbound("hysteria", JSONObject().put("address", "127.0.0.1").put("port", 8443)))))
+        val peers = JSONObject().put("peers", JSONArray(listOf(JSONObject().put("endpoint", "127.0.0.1:51820"))))
+        assertEquals("WIREGUARD 127.0.0.1:51820", Catalog.endpoint(node(outbound("wireguard", peers))))
+        assertEquals("", Catalog.endpoint(JSONObject()))
+    }
 
     // Recent connections said "Through a server" for the selected server, an app's own server and an app's local proxy alike.
     @Test fun aConnectionThroughAnAppsOwnTargetNamesIt() {

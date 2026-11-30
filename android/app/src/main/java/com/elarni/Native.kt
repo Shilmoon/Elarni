@@ -32,8 +32,10 @@ internal fun java.io.InputStream.readBounded(limit: Int): ByteArray {
     return output.toByteArray()
 }
 
-/** [cause] says more than [code] for the app itself, such as a server name without an answer; the UI shows only [code]. */
-class AppFailure(val code: String, cause: Throwable? = null) : Exception(code, cause)
+/** [cause] says more than [code] for the app itself, such as a server name without an answer; the UI shows only [code].
+ *  [apps] are the packages the failure is about, such as those per_app_target_missing names: its report keeps them, so its
+ *  message names them as they were when it failed. */
+class AppFailure(val code: String, cause: Throwable? = null, val apps: List<String> = emptyList()) : Exception(code, cause)
 
 object NativeBindings {
     init { System.loadLibrary("elarni_jni") }

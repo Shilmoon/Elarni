@@ -269,8 +269,8 @@ class MainActivity : ComponentActivity() {
      *  it shows. A refresh replaced the selected server, or took an app's server; a restore found no server for an app. */
     private fun resultNotice(result: JSONObject): String? = listOfNotNull(
         tr(R.string.selected_server_replaced).takeIf { result.optBoolean("selectedServerReplaced") },
-        result.strings("perAppTargetsLeft").takeIf { it.isNotEmpty() }?.let { tr(R.string.per_app_target_server_left, appNames(it)) },
-        result.strings("perAppTargetsRouted").takeIf { it.isNotEmpty() }?.let { tr(R.string.backup_restored_per_app_targets, appNames(it)) },
+        result.strings("perAppTargetsLeft").takeIf { it.isNotEmpty() }?.let { appsText(R.plurals.per_app_target_server_left, it) },
+        result.strings("perAppTargetsRouted").takeIf { it.isNotEmpty() }?.let { appsText(R.plurals.backup_restored_per_app_targets, it) },
     ).joinToString(" ").ifEmpty { null }
     /** Saves an editor's draft and closes the editor, or with [move] makes that move, once the draft is stored. */
     fun saveReviewed(command: String, args: JSONObject, move: String? = null) {

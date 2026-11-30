@@ -28,8 +28,17 @@ class Catalog(val data: JSONObject, private val snapshot: Boolean = false) {
     val selectedName get() = nodes.firstOrNull { it.string("id") == selected }?.string("name")
     /** The servers a per-app target can name: the shown ones that a tunnel compiles. */
     val targetServers get() = once("targetServers") { nodes.filter { it.string("format") == "xrayProfile" }.map { it.string("id") }.toSet() }
-    /** The listed apps whose server target is none of [targetServers]: compiling the tunnel fails for them. */
-    fun danglingTargets() = Catalog.danglingTargets(settings, targetServers)
+    /** [targetServers] in catalog order, each with its name, its subscription's name and its [endpoint]: the per-app editor's
+     *  target menu and its Recent connections name them so ([PerAppList.serverLabels]). */
+    val targetServerList get() = once("targetServerList") {
+        sources.flatMap { source -> source.objects("nodes").filter { it.string("format") == "xrayProfile" }
+            .map { PerAppList.TargetServer(it.string("id"), it.string("name"), source.string("name"), endpoint(it)) } }
+    }
+    /** The listed apps whose server target is none of [targetServers]: compiling the tunnel fails for them. With [context],
+     *  apps that share a UID take one rule, as compiling does ([Catalog.danglingTargets]). */
+    fun danglingTargets(context: Context? = null) = Catalog.danglingTargets(settings, targetServers) { name ->
+        context?.let { runCatching { it.packageManager.getApplicationInfo(name, 0).uid }.getOrNull() }
+    }
     /** Gives the apps routed through [ids], servers that leave the shown ones, the routing rules instead ([Catalog.routeInstead]). */
     fun routeInstead(ids: Collection<String>) {
         val value = data.mapObject("settings")
@@ -491,19 +500,23 @@ class Catalog(val data: JSONObject, private val snapshot: Boolean = false) {
         }
         return config
     }
-    // Apps sharing a UID share one rule, so the first listed app's target wins.
+    // Apps sharing a UID share one rule, so the first listed app's target wins. The failure names every app whose server is
+    // gone, as [danglingTargets] finds them.
     private fun perAppTargets(setting: JSONObject, process: (String) -> String): JSONArray {
         val targets = setting.mapObject("perAppTargets"); val seen = mutableSetOf<String>()
-        return JSONArray(setting.strings("perAppProcesses").filter(targets::has).mapNotNull { name ->
+        val missing = mutableListOf<String>()
+        val rules = JSONArray(setting.strings("perAppProcesses").filter(targets::has).mapNotNull { name ->
             val id = process(name).takeIf(seen::add) ?: return@mapNotNull null
             val target = targets.getString(name)
             when {
-                target.startsWith("node:") -> obj("process" to id, "target" to "server", "server" to (nodes.firstOrNull { it.string("id") == target.substring(5) && it.string("format") == "xrayProfile" }
-                    ?: throw AppFailure("per_app_target_missing")).getJSONObject("config"))
+                target.startsWith("node:") -> nodes.firstOrNull { it.string("id") == target.substring(5) && it.string("format") == "xrayProfile" }
+                    ?.let { obj("process" to id, "target" to "server", "server" to it.getJSONObject("config")) } ?: null.also { missing += name }
                 target.startsWith("proxy:") -> obj("process" to id, "target" to "proxy", "proxy" to target.substring(6))
                 else -> obj("process" to id, "target" to target)
             }
         })
+        if (missing.isNotEmpty()) throw AppFailure("per_app_target_missing", apps = missing)
+        return rules
     }
     /** Compiles each server in turn, which validates it: 4,096 compiled trees at once outgrew the API 30 heap.
      *  A request that compiled before is not compiled again, so an edit costs the servers it changes.
@@ -789,11 +802,30 @@ class Catalog(val data: JSONObject, private val snapshot: Boolean = false) {
             return value
         }
         /** The listed apps, in list order, whose server target is none of [servers]: compiling the tunnel fails for them.
-         *  Per-app routing off sends no target. */
-        fun danglingTargets(settings: JSONObject, servers: Set<String>): List<String> {
+         *  Per-app routing off sends no target. Apps that share a UID ([uid], null for one not installed) share one rule, the
+         *  first of them listed with a target gives it, as compiling does: a later one's target is not sent and fails nothing. */
+        fun danglingTargets(settings: JSONObject, servers: Set<String>, uid: (String) -> Int? = { null }): List<String> {
             if (settings.string("perAppMode", "off") == "off") return emptyList()
             val targets = settings.optJSONObject("perAppTargets") ?: return emptyList()
-            return settings.strings("perAppProcesses").distinct().filter { app -> targets.string(app).let { it.startsWith("node:") && it.substring(5) !in servers } }
+            val seen = HashSet<String>()
+            return settings.strings("perAppProcesses").filter { targets.has(it) && seen.add(uid(it)?.toString() ?: it) }
+                .filter { app -> targets.string(app).let { it.startsWith("node:") && it.substring(5) !in servers } }
+        }
+        /** A server's protocol and address, such as "VLESS 203.0.113.1:443", from its first proxy outbound; "" without either.
+         *  It tells apart servers whose names and subscriptions are the same ([PerAppList.serverLabels]). */
+        fun endpoint(node: JSONObject): String {
+            val outbound = node.mapObject("config").objects("outbounds").firstOrNull { it.string("protocol") !in listOf("freedom", "blackhole", "dns") } ?: return ""
+            val settings = outbound.mapObject("settings")
+            val server = (settings.optJSONArray("vnext") ?: settings.optJSONArray("servers"))?.optJSONObject(0)
+            val host = settings.string("address").ifEmpty { server?.string("address").orEmpty() }
+            val port = settings.optInt("port").takeIf { it > 0 } ?: server?.optInt("port")?.takeIf { it > 0 }
+            val address = when {
+                host.isEmpty() -> settings.optJSONArray("peers")?.optJSONObject(0)?.string("endpoint").orEmpty()
+                port == null -> host
+                ':' in host -> "[$host]:$port"
+                else -> "$host:$port"
+            }
+            return listOf(outbound.string("protocol").uppercase(), address).filter(String::isNotEmpty).joinToString(" ")
         }
         /** The apps whose server target in [next] is new or changed from [saved] and is none of [servers]. One already saved
          *  stays: a refresh can take its server, which must not block a save of anything else. */

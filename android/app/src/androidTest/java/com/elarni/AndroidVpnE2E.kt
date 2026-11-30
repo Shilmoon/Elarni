@@ -347,10 +347,10 @@ class AndroidVpnE2E {
                     val saved = snapshot()
                     val packages = call("apps").objects("apps").filter { it.optInt("uid").toString() == appUid }.map { it.string("package") }
                     val targets = saved.settings.getJSONObject("perAppTargets").let { map -> map.keys().asSequence().associateWith(map::getString) }
-                    val servers = saved.sources.flatMap { source -> source.objects("nodes").filter { it.string("format") == "xrayProfile" }
-                        .map { PerAppList.TargetServer(it.string("id"), it.string("name"), source.string("name")) } }
+                    // The servers and their names as the editor and its dialog take them.
+                    val servers = saved.targetServerList
                     return when (val through = PerAppList.connectionTarget(outbound, packages, saved.settings.strings("perAppProcesses"), targets, servers.mapTo(HashSet()) { it.id })) {
-                        is PerAppList.Through.Server -> PerAppList.serverLabels(servers, { it }) { name, subscription -> "$name ($subscription)" }.getValue(through.id)
+                        is PerAppList.Through.Server -> serverNames(servers).getValue(through.id)
                         is PerAppList.Through.Proxy -> through.address
                         null -> null
                     }
@@ -387,7 +387,9 @@ class AndroidVpnE2E {
                     val refreshed = snapshot()
                     assertEquals("Feed replacement", refreshed.node(refreshed.selected).getString("name"))
                     assertEquals("ready", refreshed.source(subscription.getString("id")).string("status"))
-                    assertEquals("per_app_target_missing", (runCatching { refreshed.compile(refreshed.selected, ui.activity) }.exceptionOrNull() as? AppFailure)?.code)
+                    val missing = runCatching { refreshed.compile(refreshed.selected, ui.activity) }.exceptionOrNull() as? AppFailure
+                    assertEquals("per_app_target_missing", missing?.code)
+                    assertEquals("The failure names the app, which its message keeps", listOf("com.elarni.traffic.a"), missing?.apps)
                     call("settings", obj("settings" to obj("perAppTargets" to JSONObject())))
                     call("select", obj("id" to id))
                     call("deleteSource", obj("id" to subscription.getString("id")))
@@ -401,7 +403,15 @@ class AndroidVpnE2E {
                 assertTrue("The test must reach the other server", other.requests > tested)
                 assertEquals(id, snapshot().selected)
                 assertEquals("connected", repo.state.value.connection)
+                // With Per-app routing off the tunnel uses no target, so a delete that moves one to the routing rules keeps it
+                // as it is; the delete restarted it.
+                call("settings", obj("settings" to obj("perAppMode" to "off", "perAppTargets" to obj("com.elarni.traffic.a" to "node:$secondID"))))
+                val session = Engine.fetchProxy
                 call("deleteNode", obj("id" to secondID))
+                assertEquals("routing", snapshot().settings.getJSONObject("perAppTargets").getString("com.elarni.traffic.a"))
+                assertEquals("The delete restarted the tunnel", session, Engine.fetchProxy)
+                assertEquals("connected", repo.state.value.connection)
+                call("settings", obj("settings" to obj("perAppMode" to "bypass", "perAppTargets" to JSONObject())))
             } }
             call("settings", obj("settings" to obj("perAppMode" to "proxyOnly")))
             assertTrue(traffic("a", "tcp", httpPort).contains("proxy:elarni-synthetic"))
@@ -712,6 +722,36 @@ class AndroidVpnE2E {
                     assertTrue("Other apps keep the server", traffic("b", "tcp", httpPort).contains("proxy:elarni-synthetic"))
                     assertTrue(inTunnel)
                 }
+                // With an app's server gone after a refresh, the rebuild for lockdown cannot compile. It said Connected while
+                // lockdown blocked the apps the old split left out, and it was tried and reported again at every tick. It
+                // says Failed, once, and is tried again after a change.
+                HTTPFixture().use { feed -> SocksFixture().use { replacement ->
+                    feed.body = "socks://127.0.0.1:${upstream.port}#Feed%20app%20server"
+                    call("approveSource", obj("token" to call("import", obj("text" to feed.url)).getJSONObject("warning").getString("token")))
+                    val subscription = snapshot().sources.single { it.string("url") == feed.url }.getString("id")
+                    val fed = snapshot().source(subscription).objects("nodes").single().getString("id")
+                    call("settings", obj("settings" to obj("perAppTargets" to obj("com.elarni.traffic.a" to "node:$fed"))))
+                    // Another address, so the refresh pairs no server with the app's: it takes it.
+                    feed.body = "socks://127.0.0.1:${replacement.port}#Feed%20other%20server"
+                    call("refresh", obj("id" to subscription))
+                    assertTrue(snapshot().source(subscription).objects("nodes").none { it.string("id") == fed })
+                    assertEquals("connected", repo.state.value.connection)
+                    val events = repo.state.value.event
+                    service.readLockdown = { true }
+                    runCatching { ui.waitUntil(10_000) { repo.state.value.connection == "failed" } }
+                    assertEquals("The old split does not fit lockdown", "failed", repo.state.value.connection)
+                    assertEquals("per_app_target_missing", repo.state.value.error)
+                    assertEquals("The failure names the app", listOf("com.elarni.traffic.a"), repo.state.value.eventApps)
+                    repeat(3) { runBlocking { repo.tick() } }
+                    assertEquals("Reported once", events + 1, repo.state.value.event)
+                    assertEquals("failed", repo.state.value.connection)
+                    // A change that drops the target builds the tunnel for lockdown.
+                    call("settings", obj("settings" to obj("perAppTargets" to JSONObject())))
+                    ui.waitUntil(10_000) { repo.state.value.connection == "connected" && !service.splitsApps }
+                    call("deleteSource", obj("id" to subscription))
+                    service.readLockdown = { false }
+                    ui.waitUntil(10_000) { repo.state.value.connection == "connected" && service.splitsApps }
+                } }
                 // Lockdown's notice speaks of the tunnel, yet it stayed the state's error after Disconnect.
                 service.readLockdown = { true }
                 runCatching { ui.waitUntil(10_000) { repo.state.value.error == "per_app_lockdown_on" } }
