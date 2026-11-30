@@ -13,11 +13,12 @@ import (
 	"github.com/xtls/xray-core/common/net"
 )
 
-// udpFlowKey binds a flow to its app socket, so replies from any peer reach the app (full cone). A DNS
-// datagram's flow also keys on its server (Elarni): routing hijacks port 53 to the DNS outbound, which drops
-// anything else, so one socket's DNS and other traffic must not follow whichever came first. So does a
-// datagram to a FakeDNS address: the flow is routed by that address's name and only that address is turned
-// back into the name, so a second fake address on the same flow would reach the server as 198.18.x.x.
+// udpFlowKey binds a flow to its app socket, so replies from any peer reach the app (full cone) and the
+// socket leaves by one outbound socket, with one public port for every peer: an app that asks STUN servers
+// for its address and then talks to a peer from the same socket (WebRTC, a game) needs them all to see that
+// one port. A DNS datagram's flow also keys on its server (Elarni): routing hijacks port 53 to the DNS
+// outbound, which drops anything else, so one socket's DNS and other traffic must not follow whichever
+// came first.
 type udpFlowKey struct{ src, dst net.Destination }
 
 func flowKey(src, dst net.Destination) udpFlowKey {
@@ -36,8 +37,9 @@ type udpConnectionHandler struct {
 
 	handleConnection func(conn net.Conn, dest net.Destination)
 	writePacket      func(data []byte, src net.Destination, dst net.Destination) error
-	// fake reports a FakeDNS address; nil without FakeDNS.
+	// fake reports a FakeDNS address and real looks up the address of its name; both nil without FakeDNS.
 	fake func(net.Address) bool
+	real func(net.Address) (net.Address, error)
 }
 
 func newUdpConnectionHandler(handleConnection func(conn net.Conn, dest net.Destination), writePacket func(data []byte, src net.Destination, dst net.Destination) error) *udpConnectionHandler {
@@ -55,9 +57,6 @@ func newUdpConnectionHandler(handleConnection func(conn net.Conn, dest net.Desti
 func (u *udpConnectionHandler) HandlePacket(src net.Destination, dst net.Destination, data *buf.Buffer) {
 	data.UDP = &dst
 	key := flowKey(src, dst)
-	if u.fake != nil && u.fake(dst.Address) {
-		key.dst = dst
-	}
 	u.RLock()
 	if u.closed {
 		u.RUnlock()
@@ -66,7 +65,7 @@ func (u *udpConnectionHandler) HandlePacket(src net.Destination, dst net.Destina
 	}
 	conn, found := u.udpConns[key]
 	if found {
-		queued, retired := conn.enqueue(data)
+		queued, retired := conn.take(dst, data)
 		if !retired {
 			if !queued {
 				errors.LogDebug(context.Background(), "drop udp with size ", data.Len(), " to ", dst.NetAddr(), " original ", conn.dst.NetAddr(), " > queue full")
@@ -94,7 +93,7 @@ func (u *udpConnectionHandler) HandlePacket(src net.Destination, dst net.Destina
 			u.udpConns[key] = conn
 		}
 		// queue the packet for the reader of the connection, or discard it
-		queued, retired := conn.enqueue(data)
+		queued, retired := conn.take(dst, data)
 		if retired {
 			// Admission replaced this flow and its session is ending: the datagram starts a new one (Elarni).
 			delete(u.udpConns, key)
@@ -145,6 +144,108 @@ type udpConn struct {
 	dst   net.Destination
 	// datagrams from the app minus datagrams back to it; a DNS flow at zero has every query answered (Elarni)
 	unanswered atomic.Int64
+	// the FakeDNS addresses the app talks to besides dst; nil until it sends to one (Elarni)
+	names atomic.Pointer[fakeNames]
+}
+
+// fakeNames turns the FakeDNS addresses one flow talks to, other than its first destination, into the
+// addresses of their names and back (Elarni). The flow is routed and opened for its first destination,
+// whose name the dispatcher and the outbound restore; any other fake address would reach the outbound as
+// 198.18.x.x. A flow of its own for each of them sent every name from another outbound socket, so the
+// app's one socket had a public port per name and one more for its peers, and nobody could reach it at the
+// port a STUN server reported. Here they stay in the socket's flow and are looked up by this core's DNS,
+// as the app's own lookup would be without FakeDNS.
+type fakeNames struct {
+	sync.Mutex
+	real    map[net.Address]net.Address   // fake address -> the address of its name
+	fake    map[udpPeer]net.Address       // that address and the port the app sent to -> the fake address
+	waiting map[net.Address][]*buf.Buffer // datagrams held while a name is looked up
+}
+
+type udpPeer struct {
+	address net.Address
+	port    net.Port
+}
+
+const (
+	// fakeNameBacklog bounds the datagrams held for one name while it is looked up; more are dropped.
+	fakeNameBacklog = 32
+	// fakeNameLimit bounds the names one flow looks up; datagrams to more are dropped.
+	fakeNameLimit = 256
+)
+
+// take hands the flow a datagram the app sent to dst.
+func (c *udpConn) take(dst net.Destination, b *buf.Buffer) (queued, retired bool) {
+	if c.handler.real == nil || dst.Address == c.dst.Address || !c.handler.fake(dst.Address) {
+		return c.enqueue(b)
+	}
+	names := c.names.Load()
+	if names == nil {
+		c.names.CompareAndSwap(nil, &fakeNames{
+			real:    make(map[net.Address]net.Address),
+			fake:    make(map[udpPeer]net.Address),
+			waiting: make(map[net.Address][]*buf.Buffer),
+		})
+		names = c.names.Load()
+	}
+	names.Lock()
+	defer names.Unlock()
+	if real, known := names.real[dst.Address]; known {
+		return c.enqueueFor(names, dst.Address, real, b)
+	}
+	held, looking := names.waiting[dst.Address]
+	if len(held) >= fakeNameBacklog || (!looking && len(names.real)+len(names.waiting) >= fakeNameLimit) {
+		return false, false
+	}
+	names.waiting[dst.Address] = append(held, b)
+	if !looking {
+		go c.lookUp(names, dst.Address)
+	}
+	return true, false
+}
+
+// lookUp finds the address of fake's name and sends the datagrams that waited for it, in order.
+func (c *udpConn) lookUp(names *fakeNames, fake net.Address) {
+	real, err := c.handler.real(fake)
+	names.Lock()
+	defer names.Unlock()
+	held := names.waiting[fake]
+	delete(names.waiting, fake)
+	if err != nil {
+		// Not remembered: the next datagram asks again.
+		errors.LogInfoInner(context.Background(), err, "drop ", len(held), " udp to ", fake, " from ", c.src.NetAddr())
+		buf.ReleaseMulti(held)
+		return
+	}
+	names.real[fake] = real
+	for _, b := range held {
+		if queued, _ := c.enqueueFor(names, fake, real, b); !queued {
+			b.Release()
+		}
+	}
+}
+
+// enqueueFor queues a datagram the app sent to fake for the address of its name; names is locked.
+func (c *udpConn) enqueueFor(names *fakeNames, fake, real net.Address, b *buf.Buffer) (queued, retired bool) {
+	sent := b.UDP
+	names.fake[udpPeer{real, sent.Port}] = fake
+	b.UDP = &net.Destination{Network: net.Network_UDP, Address: real, Port: sent.Port}
+	if queued, retired = c.enqueue(b); retired {
+		b.UDP = sent // the datagram starts a new flow
+	}
+	return queued, retired
+}
+
+// appPeer returns the address the app knows a peer by: the fake address it sent to for a name.
+func (c *udpConn) appPeer(peer net.Destination) net.Destination {
+	if names := c.names.Load(); names != nil {
+		names.Lock()
+		if fake, ok := names.fake[udpPeer{peer.Address, peer.Port}]; ok {
+			peer.Address = fake
+		}
+		names.Unlock()
+	}
+	return peer
 }
 
 // retiredFlow in unanswered marks a flow admission replaced; it takes no more datagrams.
@@ -221,7 +322,7 @@ func (c *udpConn) WriteMultiBuffer(mb buf.MultiBuffer) error {
 			if b.UDP.Address.Family().IsDomain() {
 				errors.LogError(context.Background(), "impossible domain packet ", b.UDP, " reply via original target ", dst)
 			} else {
-				dst = *b.UDP
+				dst = c.appPeer(*b.UDP)
 			}
 		}
 		err := c.handler.writePacket(b.Bytes(), dst, c.src)

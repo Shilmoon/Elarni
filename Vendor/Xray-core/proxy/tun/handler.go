@@ -57,6 +57,28 @@ func (t *Handler) fakeAddress(address net.Address) bool {
 	return engine != nil && address.Family().IsIP() && (*engine).IsIPInIPPool(address)
 }
 
+// realAddress looks up the address of the name a FakeDNS address stands for, in that address's family, by
+// this core's DNS: the lookup the app would have made itself without FakeDNS.
+func (t *Handler) realAddress(fake net.Address) (net.Address, error) {
+	engine := t.fakeDNS.Load()
+	if engine == nil {
+		return nil, errors.New("no FakeDNS")
+	}
+	name := (*engine).GetDomainFromFakeDNS(fake)
+	if name == "" {
+		return nil, errors.New("FakeDNS has no name for ", fake)
+	}
+	strategy := internet.DomainStrategy_FORCE_IP4
+	if fake.Family().IsIPv6() {
+		strategy = internet.DomainStrategy_FORCE_IP6
+	}
+	ips, err := internet.LookupForIPContext(t.ctx, name, strategy, nil)
+	if err != nil {
+		return nil, errors.New("failed to look up ", name).Base(err)
+	}
+	return net.IPAddress(ips[0]), nil
+}
+
 type tunUDPStatsWriter struct {
 	writer  buf.Writer
 	counter stats.Counter
