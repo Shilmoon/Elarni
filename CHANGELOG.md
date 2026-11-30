@@ -59,10 +59,10 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
   Windows and Linux since 0.6.4, also for an app routed outside the tunnel. An app that sent UDP
   from one socket to several names got a flow for each name, and so an outbound socket and a
   public port for each: every STUN server reported another port, and the app's peers were sent to
-  from yet another. The socket is one flow with one port again. Its first name is handled as
-  before; each further name is looked up by the profile's DNS, and its answers still reach the app
-  from the address the app sent to. Those names take the route of the socket's first packet, as
-  several addresses of one socket do without FakeDNS.
+  from yet another. The names that the rules send the same way share the socket's flow and its one
+  port again: the first is handled as before, each further one is looked up by the profile's DNS,
+  and its answers still reach the app from the address the app sent to. A name that the rules
+  block or send another way keeps a flow of its own, with its own route.
 - Windows and Linux: with the Kill switch on, traffic no longer leaves outside the tunnel while
   Elarni starts again after an update, after the app or the Linux service was killed, or after
   the service was restarted. Every start cleared the block the earlier run had left before its

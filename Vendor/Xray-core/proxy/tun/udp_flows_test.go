@@ -15,6 +15,7 @@ import (
 	"github.com/xtls/xray-core/common/buf"
 	"github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/features/routing"
+	routing_session "github.com/xtls/xray-core/features/routing/session"
 	"github.com/xtls/xray-core/transport"
 )
 
@@ -309,6 +310,98 @@ func TestUDPFlowEndsWhileAFakeNameIsLookedUp(t *testing.T) {
 	}
 	if got := sent(t, next, 1); got[0] != "n to 198.18.0.6:3478" {
 		t.Fatalf("the new flow's outbound got %q", got)
+	}
+}
+
+// A name the rules send another way than the socket's flow went gets a flow of its own: the datagrams that
+// waited for the answer start it, in order, and the later ones follow without another question, also
+// after that flow ended. A name the rules send the socket's way stays in the socket's flow. So does none
+// over the number of names a flow keeps: each of those gets a flow of its own instead of being dropped.
+func TestUDPToAFakeNameWithAnotherRouteStartsItsOwnFlow(t *testing.T) {
+	handler, started := fakeFlows(t, func(net.Address) (net.Address, error) {
+		return net.ParseAddress("203.0.113.6"), nil
+	}, nil)
+	asked := make(chan net.Destination, fakeNameLimit+4)
+	answers := make(chan bool)
+	handler.alike = func(_ *routing_session.FlowRoute, dst net.Destination) bool {
+		asked <- dst
+		return <-answers
+	}
+	src := net.UDPDestination(net.ParseAddress("10.0.0.2"), 40000)
+	peer := net.UDPDestination(net.ParseAddress("203.0.113.7"), 50000)
+	apart := net.UDPDestination(net.ParseAddress("198.18.0.6"), 3478)
+	shared := net.UDPDestination(net.ParseAddress("198.18.0.7"), 3478)
+	handler.HandlePacket(src, peer, buf.FromBytes([]byte("p")))
+	socket := startedFlow(t, started)
+	if socket.route == nil {
+		t.Fatal("the socket's flow has nowhere to note its route")
+	}
+	sent(t, socket, 1)
+
+	for _, payload := range []string{"1", "2", "3"} {
+		handler.HandlePacket(src, apart, buf.FromBytes([]byte(payload)))
+	}
+	answers <- false
+	own := startedFlow(t, started)
+	if own.dst != apart || own.route != nil {
+		t.Fatalf("the name's flow is for %v, route %v", own.dst, own.route)
+	}
+	if got := sent(t, own, 3); !slices.Equal(got, []string{"1 to 198.18.0.6:3478", "2 to 198.18.0.6:3478", "3 to 198.18.0.6:3478"}) {
+		t.Fatalf("the name's flow got %q", got)
+	}
+	handler.HandlePacket(src, apart, buf.FromBytes([]byte("4")))
+	if got := sent(t, own, 1); got[0] != "4 to 198.18.0.6:3478" {
+		t.Fatalf("the name's flow then got %q", got)
+	}
+	own.Close()
+	handler.HandlePacket(src, apart, buf.FromBytes([]byte("5")))
+	if again := startedFlow(t, started); again == own || again.dst != apart {
+		t.Fatalf("after its flow ended the name's datagram started a flow for %v", again.dst)
+	}
+
+	handler.HandlePacket(src, shared, buf.FromBytes([]byte("s")))
+	answers <- true
+	if got := sent(t, socket, 1); got[0] != "s to 203.0.113.6:3478" {
+		t.Fatalf("the socket's flow got %q for a name the rules send its way", got)
+	}
+	if got := []net.Destination{<-asked, <-asked}; len(asked) != 0 || got[0] != apart || got[1] != shared {
+		t.Fatalf("the rules were asked about %v and %d more", got, len(asked))
+	}
+
+	// The flow keeps fakeNameLimit names; two are kept already.
+	for i := range fakeNameLimit - 2 {
+		handler.HandlePacket(src, net.UDPDestination(net.IPAddress([]byte{198, 18, 1 + byte(i/250), byte(i % 250)}), 3478), buf.FromBytes([]byte("n")))
+		answers <- true
+	}
+	sent(t, socket, fakeNameLimit-2)
+	over := net.UDPDestination(net.ParseAddress("198.18.9.9"), 3478)
+	handler.HandlePacket(src, over, buf.FromBytes([]byte("o")))
+	extra := startedFlow(t, started)
+	if got := sent(t, extra, 1); extra.dst != over || got[0] != "o to 198.18.9.9:3478" {
+		t.Fatalf("the name over the limit started a flow for %v that got %q", extra.dst, got)
+	}
+}
+
+// A flow that ended before it was routed tells nothing about its names: the ones that waited start flows
+// of their own, which are routed by their own names.
+func TestUDPFakeNameOfAFlowThatWasNeverRoutedStartsItsOwnFlow(t *testing.T) {
+	handler, started := fakeFlows(t, func(net.Address) (net.Address, error) {
+		return net.ParseAddress("203.0.113.6"), nil
+	}, nil)
+	// As the dispatcher answers: once the flow is routed or over.
+	handler.alike = func(flow *routing_session.FlowRoute, _ net.Destination) bool {
+		_, _, routed := flow.Wait()
+		return routed
+	}
+	src := net.UDPDestination(net.ParseAddress("10.0.0.2"), 40000)
+	named := net.UDPDestination(net.ParseAddress("198.18.0.6"), 3478)
+	handler.HandlePacket(src, net.UDPDestination(net.ParseAddress("203.0.113.7"), 50000), buf.FromBytes([]byte("p")))
+	socket := startedFlow(t, started)
+	handler.HandlePacket(src, named, buf.FromBytes([]byte("held")))
+	socket.route.End()
+	own := startedFlow(t, started)
+	if got := sent(t, own, 1); own.dst != named || got[0] != "held to 198.18.0.6:3478" {
+		t.Fatalf("the flow for %v got %q", own.dst, got)
 	}
 }
 

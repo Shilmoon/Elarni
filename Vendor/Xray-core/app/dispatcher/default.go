@@ -555,6 +555,9 @@ func (d *DefaultDispatcher) routedDispatch(ctx context.Context, link *transport.
 	}
 
 	ob.Tag = handler.Tag()
+	if flow := routing_session.FlowRouteFromContext(ctx); flow != nil {
+		noteFlowRoute(flow, routingLink, handler)
+	}
 	if accessMessage := log.AccessMessageFromContext(ctx); accessMessage != nil {
 		if tag := handler.Tag(); tag != "" {
 			if inTag == "" {
