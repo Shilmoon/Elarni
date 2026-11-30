@@ -143,6 +143,39 @@ class CheckChangedSelection(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertIn('FLAKY splithttp', result.stdout)
 
+    def order_of_the_flutter_tests_and_the_desktop_flow(self, cap):
+        # The stand-in Flutter tests wait a moment for the desktop flow to start beside them, then end.
+        (self.root / 'scripts/check-tests').write_text(
+            '#!/bin/sh\n[ "$1" = flutter ] || exit 0\necho "flutter start" >> order.log\n'
+            'n=0; while [ $n -lt 15 ] && [ ! -e windows-started ]; do n=$((n+1)); sleep 0.1; done\n'
+            'echo "flutter end" >> order.log\n')
+        (self.root / 'scripts/check-windows').write_text(
+            "from pathlib import Path\nPath('windows-started').touch()\n"
+            "with open('order.log', 'a') as log:\n    log.write('windows start\\n')\n")
+        (self.root / 'memory.max').write_text(cap + '\n')
+        self.git('add', '-A')
+        self.git('commit', '-qm', 'fake checks')
+        self.write('lib/app.dart', f'changed under {cap}\n')
+        result = subprocess.run([sys.executable, str(self.root / 'scripts/check-changed')], cwd=self.root, capture_output=True,
+                                text=True, timeout=60, env=dict(os.environ, ELARNI_MEMORY_MAX_FILE=str(self.root / 'memory.max')))
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        return (self.root / 'order.log').read_text().split('\n')[:-1]
+
+    @unittest.skipUnless(DESKTOP, 'the desktop flow is not a check on macOS')
+    def test_under_a_memory_cap_the_desktop_flow_starts_after_the_flutter_tests(self):
+        # Together they filled the Linux container's 8 GB, and the kernel killed a Go race test beside them.
+        self.assertEqual(self.order_of_the_flutter_tests_and_the_desktop_flow(str(8 << 30)),
+                         ['flutter start', 'flutter end', 'windows start'])
+
+    @unittest.skipUnless(DESKTOP, 'the desktop flow is not a check on macOS')
+    def test_with_room_or_no_cap_the_desktop_flow_runs_beside_the_flutter_tests(self):
+        for cap in (str(17 << 30), 'max'):
+            with self.subTest(cap=cap):
+                order = self.order_of_the_flutter_tests_and_the_desktop_flow(cap)
+                self.assertLess(order.index('windows start'), order.index('flutter end'), order)
+                (self.root / 'order.log').unlink()
+                (self.root / 'windows-started').unlink()
+
 
 class CIJobSelection(unittest.TestCase):
     """--ci-jobs: the jobs of the checks workflow that a pull request's changed paths need."""
