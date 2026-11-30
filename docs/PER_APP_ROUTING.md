@@ -15,7 +15,9 @@ example ByeByeDPI). Per-app routing covers only traffic that enters the VPN:
 
 - DNS queries are not per-app: every app's queries that enter the VPN go to the
   resolver your routing profile sets. On Android, apps kept out of the VPN use the
-  system resolver.
+  system resolver. With the IP type Automatic, a listed app that asks DNS itself keeps
+  IPv6 answers when its own target carries IPv6; queries the system resolver makes are
+  judged by normal routing.
 - Apps that use Elarni's own SOCKS or HTTP listener follow normal routing.
 
 Rules match the program's path or name, which any program can copy. In Bypass

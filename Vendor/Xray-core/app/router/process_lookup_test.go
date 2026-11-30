@@ -147,3 +147,72 @@ func TestRouterHoldsTheSocketOwnerPrefetchWhileItHasProcessRules(t *testing.T) {
 		t.Fatal("prefetch still on after the router closed")
 	}
 }
+
+// Elarni: the DNS outbound's IPv6 check keeps an address for an asker only when a rule that
+// matches its program routed it. A catch-all routes every program alike, the system resolver too,
+// and does not tell the route of one program.
+func TestARouteTellsWhetherARuleWithAProcessConditionTookIt(t *testing.T) {
+	owner := "listed"
+	previous := lookupProcess
+	lookupProcess = func(string, string, uint16, string, uint16) (int, string, string, error) {
+		return 4242, owner, "/apps/" + owner, nil
+	}
+	t.Cleanup(func() { lookupProcess = previous })
+	r := new(Router)
+	if err := r.Init(context.Background(), &Config{Rule: []*RoutingRule{
+		{InboundTag: []string{"tun"}, Process: []string{"listed"}, TargetTag: &RoutingRule_Tag{Tag: "direct"}, RuleTag: "listed"},
+		{InboundTag: []string{"tun"}, TargetTag: &RoutingRule_Tag{Tag: "direct"}, RuleTag: "other"},
+	}}, nil, nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { r.Close() })
+	for _, c := range []struct {
+		owner string
+		want  bool
+	}{{"listed", true}, {"resolver", false}} {
+		owner = c.owner
+		route, err := r.PickRoute(&routingsession.Context{
+			Inbound:  &session.Inbound{Tag: "tun", Source: net.UDPDestination(net.LocalHostIP, 50000)},
+			Outbound: &session.Outbound{Target: net.TCPDestination(net.ParseAddress("2a00:1450:4001::7"), 443)},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		matched, ok := route.(interface{ MatchedProcess() bool })
+		if !ok || matched.MatchedProcess() != c.want || route.GetOutboundTag() != "direct" {
+			t.Errorf("%s: the route to %s was taken by a process rule: %t, want %t", c.owner, route.GetOutboundTag(), ok && matched.MatchedProcess(), c.want)
+		}
+	}
+}
+
+// Elarni: the DNS outbound's IPv6 check looks up the owner of a query's socket only while routing
+// has rules that match programs, and per-app rules come and go with reloads.
+func TestTheRouterTellsWhetherItHasProcessRules(t *testing.T) {
+	perApp := &Config{Rule: []*RoutingRule{
+		{Process: []string{"listed"}, TargetTag: &RoutingRule_Tag{Tag: "direct"}, RuleTag: "app"},
+		{PortList: &net.PortList{Range: []*net.PortRange{{From: 53, To: 53}}}, TargetTag: &RoutingRule_Tag{Tag: "dns"}, RuleTag: "dns"},
+	}}
+	plain := &Config{Rule: []*RoutingRule{
+		{PortList: &net.PortList{Range: []*net.PortRange{{From: 53, To: 53}}}, TargetTag: &RoutingRule_Tag{Tag: "dns"}, RuleTag: "dns"},
+	}}
+	r := new(Router)
+	if r.HasProcessRules() {
+		t.Fatal("a router without rules has process rules")
+	}
+	if err := r.Init(context.Background(), plain, nil, nil, nil); err != nil || r.HasProcessRules() {
+		t.Fatalf("without per-app rules: process rules %t, %v", r.HasProcessRules(), err)
+	}
+	t.Cleanup(func() { r.Close() })
+	if err := r.ReloadRules(perApp, false); err != nil || !r.HasProcessRules() {
+		t.Fatalf("after reloading per-app rules: process rules %t, %v", r.HasProcessRules(), err)
+	}
+	if err := r.RemoveRule("app"); err != nil || r.HasProcessRules() {
+		t.Fatalf("after removing the per-app rule: process rules %t, %v", r.HasProcessRules(), err)
+	}
+	if err := r.ReloadRules(perApp, false); err != nil || !r.HasProcessRules() {
+		t.Fatalf("after reloading per-app rules again: process rules %t, %v", r.HasProcessRules(), err)
+	}
+	if err := r.ReloadRules(plain, false); err != nil || r.HasProcessRules() {
+		t.Fatalf("after reloading without per-app rules: process rules %t, %v", r.HasProcessRules(), err)
+	}
+}
