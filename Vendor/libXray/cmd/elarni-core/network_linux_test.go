@@ -104,7 +104,7 @@ func TestLinuxWithoutIPv6RejectsTunnelledIPv6InsteadOfLeaking(t *testing.T) {
 // their traffic leave on the physical link when the tunnel route is missing.
 func TestLinuxGuardCoversForwardedTraffic(t *testing.T) {
 	network := linuxNetwork{Name: "rv0123456789ab", Mark: 0x52562ee1, DNSPort: 35123}
-	script := network.firewall([]netip.Prefix{netip.MustParsePrefix("0.0.0.0/1"), netip.MustParsePrefix("2001:db8::/32")}, false)
+	script := network.firewall([]netip.Prefix{netip.MustParsePrefix("0.0.0.0/1"), netip.MustParsePrefix("2001:db8::/32")}, false, linuxDNS{})
 	for _, want := range []string{
 		"add chain inet rv0123456789ab forward_guard { type filter hook forward priority 0; policy accept; }",
 		`add rule inet rv0123456789ab forward_guard oifname "rv0123456789ab" return comment "elarni forward_guard"`,
@@ -115,7 +115,7 @@ func TestLinuxGuardCoversForwardedTraffic(t *testing.T) {
 			t.Fatalf("missing %q in:\n%s", want, script)
 		}
 	}
-	if unguarded := network.firewall(nil, false); bytes.Contains([]byte(unguarded), []byte("forward_guard")) {
+	if unguarded := network.firewall(nil, false, linuxDNS{}); bytes.Contains([]byte(unguarded), []byte("forward_guard")) {
 		t.Fatal("forward guard installed without enforced routes")
 	}
 }
@@ -147,7 +147,7 @@ func TestLinuxInboundRepliesFollowWhereTheConnectionBegan(t *testing.T) {
 		"add rule inet rv0123456789ab inbound_reply ct mark 0 ct direction reply meta mark 0 meta mark set 1381379809",
 	}
 	for _, protected := range [][]netip.Prefix{nil, {netip.MustParsePrefix("0.0.0.0/0")}} {
-		script := network.firewall(protected, true)
+		script := network.firewall(protected, true, linuxDNS{})
 		if got := chains(script); !reflect.DeepEqual(got, want) {
 			t.Fatalf("inbound rules:\n%s\nwant:\n%s", strings.Join(got, "\n"), strings.Join(want, "\n"))
 		}
@@ -156,7 +156,7 @@ func TestLinuxInboundRepliesFollowWhereTheConnectionBegan(t *testing.T) {
 			t.Fatalf("a reply-direction rule is not limited to older connections:\n%s", script)
 		}
 		// Replies are marked only where the setting asks for it.
-		if without := network.firewall(protected, false); strings.Contains(without, "inbound") || strings.Contains(without, " ct ") {
+		if without := network.firewall(protected, false, linuxDNS{}); strings.Contains(without, "inbound") || strings.Contains(without, " ct ") {
 			t.Fatalf("inbound replies are marked without the setting:\n%s", without)
 		}
 	}
@@ -181,7 +181,7 @@ func TestLinuxFirewallMarksEachChain(t *testing.T) {
 		{[]netip.Prefix{netip.MustParsePrefix("0.0.0.0/0")}, false, []string{"elarni dns", "elarni guard", "elarni forward_guard"}},
 		{[]netip.Prefix{netip.MustParsePrefix("0.0.0.0/0")}, true, []string{"elarni inbound", "elarni inbound_reply", "elarni dns", "elarni guard", "elarni forward_guard"}},
 	} {
-		script := network.firewall(test.protected, test.inbound)
+		script := network.firewall(test.protected, test.inbound, linuxDNS{})
 		if got := firewallMarkers(script); !reflect.DeepEqual(got, test.want) {
 			t.Errorf("markers of %v %v: %q, want %q", test.protected, test.inbound, got, test.want)
 		}
@@ -238,7 +238,7 @@ func TestLinuxFirewallListingCountsOnlyWhatItSays(t *testing.T) {
 // lookups upstream are exempt from the redirect and would leave outside the tunnel.
 func TestLinuxLoopbackResolversAreNotRedirected(t *testing.T) {
 	network := linuxNetwork{Name: "rv0123456789ab", Mark: 0x52562ee1, DNSPort: 35123}
-	script := network.firewall(nil, false)
+	script := network.firewall(nil, false, linuxDNS{})
 	redirect := strings.Index(script, "add rule inet rv0123456789ab dns meta l4proto { tcp, udp } th dport 53 redirect to :35123\n")
 	for _, want := range []string{
 		"add rule inet rv0123456789ab dns ip daddr 127.0.0.0/8 ip daddr != { 127.0.0.53, 127.0.0.54 } return\n",
@@ -247,6 +247,188 @@ func TestLinuxLoopbackResolversAreNotRedirected(t *testing.T) {
 		if at := strings.Index(script, want); at < 0 || redirect < 0 || at > redirect {
 			t.Fatalf("%q is not before the DNS redirect in:\n%s", want, script)
 		}
+	}
+}
+
+// X-07: beside a systemd-resolved that asks plainly, a lookup reaches its stub and its own
+// lookups upstream are redirected, so no name leaves outside the tunnel through it.
+func TestLinuxResolvedAnswersAndAsksThroughTheTunnel(t *testing.T) {
+	network := linuxNetwork{Name: "rv0123456789ab", Mark: 0x52562ee1, DNSPort: 35123}
+	script := network.firewall(nil, false, linuxDNS{throughResolved: true})
+	redirect := strings.Index(script, "add rule inet rv0123456789ab dns meta l4proto { tcp, udp } th dport 53 redirect to :35123\n")
+	for _, want := range []string{
+		fmt.Sprintf("add rule inet rv0123456789ab dns meta mark %d return", network.Mark),
+		"add rule inet rv0123456789ab dns ip daddr 127.0.0.0/8 return\n",
+		"add rule inet rv0123456789ab dns ip6 daddr ::1 return\n",
+	} {
+		if at := strings.Index(script, want); at < 0 || redirect < 0 || at > redirect {
+			t.Fatalf("%q is not before the DNS redirect in:\n%s", want, script)
+		}
+	}
+	for _, unwanted := range []string{"skuid", "127.0.0.53"} {
+		if strings.Contains(script, unwanted) {
+			t.Fatalf("%q exempts systemd-resolved's own lookups or redirects its stub in:\n%s", unwanted, script)
+		}
+	}
+}
+
+// X-06: a lookup that leaves through another VPN's device is that VPN's.
+func TestLinuxLookupsThroughAnotherVPNAreNotRedirected(t *testing.T) {
+	network := linuxNetwork{Name: "rv0123456789ab", Mark: 0x52562ee1, DNSPort: 35123}
+	redirect := "add rule inet rv0123456789ab dns meta l4proto { tcp, udp } th dport 53 redirect to :35123\n"
+	rule := "add rule inet rv0123456789ab dns oifname @other_vpn return\n"
+	for _, resolved := range []bool{false, true} {
+		script := network.firewall(nil, false, linuxDNS{throughResolved: resolved, others: []string{"tailscale0", "wg0"}})
+		set := strings.Index(script, "add set inet rv0123456789ab other_vpn { type ifname; }\n")
+		elements := strings.Index(script, "add element inet rv0123456789ab other_vpn { \"tailscale0\", \"wg0\" }\n")
+		at := strings.Index(script, rule)
+		if set < 0 || elements < set || at < elements || at > strings.Index(script, redirect) {
+			t.Fatalf("the other VPNs' devices are not exempt before the redirect in:\n%s", script)
+		}
+		// The set is there without a device too: the worker fills it when one appears.
+		script = network.firewall(nil, false, linuxDNS{throughResolved: resolved})
+		if !strings.Contains(script, "add set inet rv0123456789ab other_vpn { type ifname; }\n") || !strings.Contains(script, rule) || strings.Contains(script, "add element inet rv0123456789ab other_vpn") {
+			t.Fatalf("without another VPN the set is empty and in use:\n%s", script)
+		}
+		// With protected routes nothing leaves outside the tunnel, a lookup included.
+		script = network.firewall([]netip.Prefix{netip.MustParsePrefix("0.0.0.0/1")}, false, linuxDNS{throughResolved: resolved, others: []string{"wg0"}})
+		if strings.Contains(script, "other_vpn") || !strings.Contains(script, redirect) {
+			t.Fatalf("a guarded tunnel exempts another VPN's device:\n%s", script)
+		}
+	}
+	if got, want := network.otherVPNUpdate([]string{"tun0"}), "flush set inet rv0123456789ab other_vpn\nadd element inet rv0123456789ab other_vpn { \"tun0\" }\n"; got != want {
+		t.Fatalf("got %q, want %q", got, want)
+	}
+	if got, want := network.otherVPNUpdate(nil), "flush set inet rv0123456789ab other_vpn\n"; got != want {
+		t.Fatalf("got %q, want %q", got, want)
+	}
+	// A restore carries the devices the worker knows.
+	if restored := network.restoredFirewall(nil, false, linuxDNS{others: []string{"wg0"}}); !strings.Contains(restored, `other_vpn { "wg0" }`) {
+		t.Fatalf("a restored firewall lost the other VPN's device:\n%s", restored)
+	}
+}
+
+func TestLinuxLookupsThroughAnotherVPNInANamespace(t *testing.T) {
+	runtime.LockOSThread()
+	if err := unix.Unshare(unix.CLONE_NEWNET); err != nil {
+		t.Skip("a private network namespace needs root:", err)
+	}
+	if lo, err := netlink.LinkByName("lo"); err != nil || netlink.LinkSetUp(lo) != nil {
+		t.Fatal("loopback:", err)
+	}
+	network, err := reserveLinuxNetwork()
+	if errors.Is(err, errLinuxFirewallUnavailable) {
+		t.Skip("nftables is not installed")
+	} else if err != nil {
+		t.Fatal(err)
+	}
+	defer network.cleanup()
+	// Two links that carry nothing: the redirect decides before a packet is sent.
+	for name, address := range map[string]string{"wg9": "10.99.0.1/24", "eth9": "10.98.0.1/24"} {
+		attrs := netlink.NewLinkAttrs()
+		attrs.Name = name
+		if err := netlink.LinkAdd(&netlink.Dummy{LinkAttrs: attrs}); err != nil {
+			t.Fatal(err)
+		}
+		link, err := netlink.LinkByName(name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		parsed, _ := netlink.ParseAddr(address)
+		if err := netlink.AddrAdd(link, parsed); err != nil || netlink.LinkSetUp(link) != nil {
+			t.Fatal(name, err)
+		}
+	}
+	for _, resolved := range []bool{false, true} {
+		if err := nft(network.restoredFirewall(nil, false, linuxDNS{throughResolved: resolved, others: []string{"wg9"}})); err != nil {
+			t.Fatal(err)
+		}
+		elarni, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: network.DNSPort})
+		if err != nil {
+			t.Fatal(err)
+		}
+		// redirected says whether a lookup to a resolver behind a link reached the tunnel's DNS.
+		sent := 0
+		redirected := func(resolver string, wait time.Duration) bool {
+			t.Helper()
+			sent++
+			query := fmt.Sprintf("%s %d", resolver, sent)
+			sender, err := net.Dial("udp4", resolver)
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, err = sender.Write([]byte(query))
+			sender.Close()
+			if err != nil {
+				t.Fatal(resolver, err)
+			}
+			received := make([]byte, 64)
+			elarni.SetReadDeadline(time.Now().Add(wait))
+			n, _, err := elarni.ReadFromUDP(received)
+			if err == nil && string(received[:n]) != query {
+				t.Fatalf("the tunnel's DNS got %q, want %q", received[:n], query)
+			}
+			return err == nil
+		}
+		if !redirected("10.98.0.53:53", 2*time.Second) {
+			t.Fatalf("resolved=%v: a lookup through the network's own link was not redirected", resolved)
+		}
+		if redirected("10.99.0.53:53", 300*time.Millisecond) {
+			t.Fatalf("resolved=%v: a lookup through the other VPN's device was redirected", resolved)
+		}
+		// The device is gone from the set: its lookups are the tunnel's again, and back.
+		if err := nft(network.otherVPNUpdate(nil)); err != nil {
+			t.Fatal(err)
+		}
+		if !redirected("10.99.0.53:53", 2*time.Second) {
+			t.Fatalf("resolved=%v: a lookup through a device that is no VPN's any more was not redirected", resolved)
+		}
+		if err := nft(network.otherVPNUpdate([]string{"eth9", "wg9"})); err != nil {
+			t.Fatal(err)
+		}
+		if redirected("10.99.0.53:53", 300*time.Millisecond) || redirected("10.98.0.53:53", 300*time.Millisecond) {
+			t.Fatalf("resolved=%v: a lookup through a device put into the set was redirected", resolved)
+		}
+		elarni.Close()
+	}
+}
+
+// Beside a systemd-resolved that asks plainly its stub answers itself, like any loopback resolver.
+func TestLinuxResolvedStubAnswersItselfInANamespace(t *testing.T) {
+	runtime.LockOSThread()
+	if err := unix.Unshare(unix.CLONE_NEWNET); err != nil {
+		t.Skip("a private network namespace needs root:", err)
+	}
+	if lo, err := netlink.LinkByName("lo"); err != nil || netlink.LinkSetUp(lo) != nil {
+		t.Fatal("loopback:", err)
+	}
+	network, err := reserveLinuxNetwork()
+	if errors.Is(err, errLinuxFirewallUnavailable) {
+		t.Skip("nftables is not installed")
+	} else if err != nil {
+		t.Fatal(err)
+	}
+	defer network.cleanup()
+	if err := nft(network.firewall(nil, false, linuxDNS{throughResolved: true})); err != nil {
+		t.Fatal(err)
+	}
+	stub, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 53), Port: 53})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stub.Close()
+	sender, err := net.Dial("udp4", "127.0.0.53:53")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sender.Close()
+	if _, err := sender.Write([]byte("stub")); err != nil {
+		t.Fatal(err)
+	}
+	received := make([]byte, 16)
+	stub.SetReadDeadline(time.Now().Add(2 * time.Second))
+	if n, _, err := stub.ReadFromUDP(received); err != nil || string(received[:n]) != "stub" {
+		t.Fatalf("a lookup to the stub did not reach it: %v %q", err, received[:n])
 	}
 }
 
@@ -266,7 +448,7 @@ func TestLinuxLoopbackResolverAnswersItselfInANamespace(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer network.cleanup()
-	if err := nft(network.firewall(nil, false)); err != nil {
+	if err := nft(network.firewall(nil, false, linuxDNS{})); err != nil {
 		t.Fatal(err)
 	}
 	listen := func(port int) *net.UDPConn {
@@ -327,7 +509,7 @@ func TestLinuxFirewallIsPutBackAfterAFlush(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := nft(network.firewall(protected, true)); err != nil {
+	if err := nft(network.firewall(protected, true, linuxDNS{})); err != nil {
 		t.Fatal(err)
 	}
 	listing := func() string {
@@ -336,14 +518,14 @@ func TestLinuxFirewallIsPutBackAfterAFlush(t *testing.T) {
 	}
 	redirect := fmt.Sprintf("redirect to :%d", network.DNSPort)
 	// A restore over a table that is there replaces it instead of adding its rules twice.
-	if err := network.restoreFirewall(policy); err != nil || strings.Count(listing(), redirect) != 1 {
+	if err := network.restoreFirewall(policy, linuxDNS{}); err != nil || strings.Count(listing(), redirect) != 1 {
 		t.Fatalf("restore over a present table: %v\n%s", err, listing())
 	}
 	check := network.firewallCheck(policy)
 	if state := check(); state != firewallWhole {
 		t.Fatalf("the installed table was reported %d\n%s", state, listing())
 	}
-	keeper := firewallKeeper{check: check, restore: func() error { return network.restoreFirewall(policy) }}
+	keeper := firewallKeeper{check: check, restore: func() error { return network.restoreFirewall(policy, linuxDNS{}) }}
 	now := time.Now()
 	for _, removal := range []struct {
 		script string
@@ -514,7 +696,7 @@ func TestLinuxLongerPhysicalRoutesOutrankTheTunnel(t *testing.T) {
 			t.Fatal(err)
 		}
 		index := link(network.Name, share.TunGateway4)
-		if err := network.install(test.policy); err != nil {
+		if err := network.install(test.policy, linuxDNS{}); err != nil {
 			t.Fatal(test.name, err)
 		}
 		for destination, want := range test.via {
@@ -738,7 +920,7 @@ func TestLinuxAnswersInboundConnectionsOutsideTheTunnel(t *testing.T) {
 		enter(host)
 		index := address(network.Name, share.TunGateway4)
 		rpFilterOff(network.Name)
-		if err := network.install(policy); err != nil {
+		if err := network.install(policy, linuxDNS{}); err != nil {
 			t.Fatal(err)
 		}
 		return network, index
@@ -929,7 +1111,7 @@ func TestLinuxGuardOfAKilledTunnelIsReportedAndCleared(t *testing.T) {
 	if err := netlink.AddrAdd(tunnel, address); err != nil || netlink.LinkSetUp(tunnel) != nil {
 		t.Fatal(err)
 	}
-	if err := network.install(nil); err != nil {
+	if err := network.install(nil, linuxDNS{}); err != nil {
 		t.Fatal(err)
 	}
 	// The killed worker's device goes with it; the rule, table and record stay.

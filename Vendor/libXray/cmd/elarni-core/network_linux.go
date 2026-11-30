@@ -379,7 +379,88 @@ func addRule(rule *netlink.Rule) error {
 	return err
 }
 
-func (network linuxNetwork) install(policy *share.WindowsRoutePolicy) error {
+func resolvectl(timeout time.Duration, arguments ...string) (string, error) {
+	tool := linuxTool("resolvectl")
+	if tool == "" {
+		return "", errors.New("resolvectl is not installed")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+	command := exec.CommandContext(ctx, tool, arguments...)
+	command.Env = []string{"LC_ALL=C", "SYSTEMD_COLORS=0", "SYSTEMD_PAGER="}
+	output, err := command.Output()
+	return string(output), err
+}
+
+// linuxResolvedPlain says whether systemd-resolved runs here and asks its resolvers plainly, so
+// the tunnel's DNS can answer in their place (resolvedIsPlain). Anything else, a resolvectl that
+// is missing or does not answer included, leaves the redirect as it was before.
+func linuxResolvedPlain() bool {
+	validation, err := resolvectl(3*time.Second, "dnssec")
+	if err != nil {
+		return false
+	}
+	encryption, err := resolvectl(3*time.Second, "dnsovertls")
+	if err != nil || !resolvedIsPlain(validation, encryption) {
+		return false
+	}
+	// The tunnel's own lookups go past it, to the resolvers it names for them.
+	_, known := linuxResolvedScopes()
+	return known
+}
+
+// linuxResolvedScopes asks systemd-resolved where it sends which lookup.
+func linuxResolvedScopes() ([]resolvedScope, bool) {
+	var answers [3]string
+	for i, question := range []string{"dns", "domain", "default-route"} {
+		answer, err := resolvectl(2*time.Second, question)
+		if err != nil {
+			return nil, false
+		}
+		answers[i] = answer
+	}
+	return resolvedScopes(answers[0], answers[1], answers[2])
+}
+
+// linuxResolverDial is the dial of this process's own resolver: the tunnel's worker, which looks
+// up the server it connects to, and a probe, which looks up the server it measures. Every lookup
+// carries the tunnel's mark, which the redirect lets through. Beside a systemd-resolved that asks
+// through the tunnel (plain), a lookup to its stub goes to the resolvers it names for that lookup
+// instead (uplinkLookups): through the stub, the tunnel's server would be asked for in the tunnel.
+func linuxResolverDial(mark uint32, plain func() bool) func(ctx context.Context, network, address string) (net.Conn, error) {
+	marked := func(ctx context.Context, network, address string) (net.Conn, error) {
+		return (&net.Dialer{Control: linuxMarkControl(mark)}).DialContext(ctx, network, address)
+	}
+	uplinks := (&uplinkLookups{routes: resolvedRoutes{read: linuxResolvedScopes}, dial: marked, now: time.Now}).dialer()
+	return func(ctx context.Context, network, address string) (net.Conn, error) {
+		if resolvedStub(address) && plain() {
+			return uplinks(ctx, network, address)
+		}
+		return marked(ctx, network, address)
+	}
+}
+
+// linuxFlushResolved drops the answers systemd-resolved keeps: the ones from before the tunnel
+// came from the network's resolver, and the ones from the tunnel can be FakeDNS addresses that
+// mean nothing once it is gone. Without systemd-resolved there is nothing to drop.
+func linuxFlushResolved() {
+	_, _ = resolvectl(2*time.Second, "flush-caches")
+}
+
+// readLinuxLinks reads the links for linuxOtherVPNLinks; false when the kernel's answer is not whole.
+func readLinuxLinks() ([]linuxLink, bool) {
+	links, err := netlink.LinkList()
+	if err != nil {
+		return nil, false
+	}
+	read := make([]linuxLink, 0, len(links))
+	for _, link := range links {
+		read = append(read, linuxLink{name: link.Attrs().Name, kind: link.Type(), up: link.Attrs().Flags&net.FlagUp != 0})
+	}
+	return read, true
+}
+
+func (network linuxNetwork) install(policy *share.WindowsRoutePolicy, dns linuxDNS) error {
 	routes, err := share.WindowsRoutes(linuxPolicy(policy))
 	if err != nil {
 		return err
@@ -414,7 +495,7 @@ func (network linuxNetwork) install(policy *share.WindowsRoutePolicy) error {
 			return errors.New("vpn_routes_failed")
 		}
 	}
-	if err := nft(network.firewall(protected, policy != nil && policy.AnswerInbound)); err != nil {
+	if err := nft(network.firewall(protected, policy != nil && policy.AnswerInbound, dns)); err != nil {
 		return err
 	}
 	for _, family := range network.families() {
@@ -473,7 +554,28 @@ const (
 	linuxSeenFlow = 0x52560002
 )
 
-func (network linuxNetwork) firewall(protected []netip.Prefix, answerInbound bool) string {
+// otherVPNSet is the nftables set of the other VPNs' devices. It exists only without protected
+// routes: with them nothing may leave outside the tunnel, a lookup included.
+const otherVPNSet = "other_vpn"
+
+func otherVPNElements(others []string) string {
+	quoted := make([]string, len(others))
+	for i, name := range others {
+		quoted[i] = strconv.Quote(name) // linuxOtherVPNLinks leaves no name that needs an escape
+	}
+	return strings.Join(quoted, ", ")
+}
+
+// otherVPNUpdate replaces the devices in the set of a firewall that is in place.
+func (network linuxNetwork) otherVPNUpdate(others []string) string {
+	script := fmt.Sprintf("flush set inet %s %s\n", network.Name, otherVPNSet)
+	if len(others) > 0 {
+		script += fmt.Sprintf("add element inet %s %s { %s }\n", network.Name, otherVPNSet, otherVPNElements(others))
+	}
+	return script
+}
+
+func (network linuxNetwork) firewall(protected []netip.Prefix, answerInbound bool, dns linuxDNS) string {
 	name := network.Name
 	var script strings.Builder
 	if answerInbound {
@@ -507,17 +609,36 @@ func (network linuxNetwork) firewall(protected []netip.Prefix, answerInbound boo
 	}
 	fmt.Fprintf(&script, "add chain inet %s dns { type nat hook output priority -100; policy accept; }\n", name)
 	fmt.Fprintf(&script, "add rule inet %s dns meta mark %d return comment \"elarni dns\"\n", name, network.Mark)
-	// Marked bootstrap lookups can use the OS stub. Its upstream requests must
-	// remain physical; ordinary applications are intercepted before reaching it.
-	if account, err := user.Lookup("systemd-resolve"); err == nil {
-		if uid, err := strconv.ParseUint(account.Uid, 10, 32); err == nil {
-			fmt.Fprintf(&script, "add rule inet %s dns meta skuid %d return\n", name, uid)
+	if len(protected) == 0 {
+		// A lookup that leaves through another VPN's device goes to that VPN's own resolver, which
+		// knows the names of its network: systemd-resolved's lookup of such a name, that VPN's own
+		// forwarding, a program that asks its resolver directly. The policy rules send only
+		// the addresses that VPN routes through its device.
+		fmt.Fprintf(&script, "add set inet %s %s { type ifname; }\n", name, otherVPNSet)
+		if len(dns.others) > 0 {
+			fmt.Fprintf(&script, "add element inet %s %s { %s }\n", name, otherVPNSet, otherVPNElements(dns.others))
 		}
+		fmt.Fprintf(&script, "add rule inet %s dns oifname @%s return\n", name, otherVPNSet)
 	}
-	// A resolver the user runs on loopback (dnsmasq, dnscrypt-proxy, unbound) answers itself;
-	// its own plain lookups upstream are not exempt, so the rule below takes them. Lookups to
-	// the systemd-resolved stub stay redirected: its upstream lookups are exempt above.
-	fmt.Fprintf(&script, "add rule inet %s dns ip daddr 127.0.0.0/8 ip daddr != { 127.0.0.53, 127.0.0.54 } return\n", name)
+	if dns.throughResolved {
+		// A resolver on loopback answers itself: one the user runs (dnsmasq, dnscrypt-proxy,
+		// unbound) and systemd-resolved's stub. Its own plain lookups upstream are not exempt, so
+		// the rule below takes them. systemd-resolved sends them through the physical link itself,
+		// past the tunnel's routes; the redirect is what keeps them inside. The tunnel's own
+		// lookups do not pass through the stub any more (the worker's resolver).
+		fmt.Fprintf(&script, "add rule inet %s dns ip daddr 127.0.0.0/8 return\n", name)
+	} else {
+		// A systemd-resolved that validates strictly or encrypts cannot take the tunnel's DNS in
+		// place of its resolvers, or its state is not known. Marked bootstrap lookups use its
+		// stub, so its upstream requests stay physical, and ordinary applications are intercepted
+		// before reaching it.
+		if account, err := user.Lookup("systemd-resolve"); err == nil {
+			if uid, err := strconv.ParseUint(account.Uid, 10, 32); err == nil {
+				fmt.Fprintf(&script, "add rule inet %s dns meta skuid %d return\n", name, uid)
+			}
+		}
+		fmt.Fprintf(&script, "add rule inet %s dns ip daddr 127.0.0.0/8 ip daddr != { 127.0.0.53, 127.0.0.54 } return\n", name)
+	}
 	fmt.Fprintf(&script, "add rule inet %s dns ip6 daddr ::1 return\n", name)
 	fmt.Fprintf(&script, "add rule inet %s dns meta l4proto { tcp, udp } th dport 53 redirect to :%d\n", name, network.DNSPort)
 	if len(protected) != 0 {
@@ -611,24 +732,24 @@ func (network linuxNetwork) firewallCheck(policy *share.WindowsRoutePolicy) func
 	// install built the same firewall, so the guarded routes do not fail here; if they did, the
 	// table alone is checked.
 	if protected, err := linuxGuardedRoutes(network, policy); err == nil {
-		markers = firewallMarkers(network.firewall(protected, policy != nil && policy.AnswerInbound))
+		markers = firewallMarkers(network.firewall(protected, policy != nil && policy.AnswerInbound, linuxDNS{}))
 	}
 	return func() firewallState { return network.firewallState(markers) }
 }
 
 // restoredFirewall is the firewall that install put in, as one transaction that replaces
 // whatever is left of the table, so a table that was there after all is not doubled.
-func (network linuxNetwork) restoredFirewall(protected []netip.Prefix, answerInbound bool) string {
+func (network linuxNetwork) restoredFirewall(protected []netip.Prefix, answerInbound bool, dns linuxDNS) string {
 	name := network.Name
-	return "add table inet " + name + "\ndelete table inet " + name + "\nadd table inet " + name + "\n" + network.firewall(protected, answerInbound)
+	return "add table inet " + name + "\ndelete table inet " + name + "\nadd table inet " + name + "\n" + network.firewall(protected, answerInbound, dns)
 }
 
-func (network linuxNetwork) restoreFirewall(policy *share.WindowsRoutePolicy) error {
+func (network linuxNetwork) restoreFirewall(policy *share.WindowsRoutePolicy, dns linuxDNS) error {
 	protected, err := linuxGuardedRoutes(network, policy)
 	if err != nil {
 		return err
 	}
-	detail, err := nftWithOutput(network.restoredFirewall(protected, policy != nil && policy.AnswerInbound))
+	detail, err := nftWithOutput(network.restoredFirewall(protected, policy != nil && policy.AnswerInbound, dns))
 	if err != nil && detail != "" {
 		// nft repeats the rule it rejected, which can hold every guarded route.
 		if len(detail) > 512 {
@@ -649,6 +770,9 @@ func (network linuxNetwork) cleanup() error {
 		if detail, err := nftWithOutput("delete table inet " + network.Name + "\n"); err != nil && !errors.Is(err, errLinuxFirewallUnavailable) && !nftTableMissing(detail) {
 			failures = append(failures, err)
 			redirect = true
+		} else if err == nil {
+			// Once per tunnel: the next cleanup of this network finds no table.
+			linuxFlushResolved()
 		}
 	}
 

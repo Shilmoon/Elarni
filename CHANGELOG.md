@@ -42,6 +42,15 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
 
 ### Fixed
 
+- Linux: the names of another VPN's network resolve while Elarni is connected. Beside Tailscale,
+  WireGuard or OpenVPN with a split tunnel, a company name such as `git.corp.internal` failed,
+  because every lookup on port 53 was redirected into Elarni's tunnel. A lookup that leaves
+  through another VPN's device (WireGuard, TUN or TAP, IPsec) is now left to that VPN. With
+  Block traffic without VPN nothing changes: there nothing leaves outside the tunnel.
+- Linux: lookups through systemd-resolved, which most desktop programs use, go through the
+  tunnel. Its own questions to the network's DNS server were let past the tunnel, so the
+  provider saw every name. This holds while systemd-resolved uses neither DNS over TLS nor
+  strict DNSSEC validation; with either, its lookups leave directly as before.
 - Windows: the names of another VPN's network resolve while Elarni is connected. Beside
   Tailscale, WireGuard or OpenVPN with a split tunnel, a company name such as
   `git.corp.internal` failed after 12 seconds, because the DNS leak guard blocked port 53 on

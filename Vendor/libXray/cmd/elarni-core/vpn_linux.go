@@ -17,6 +17,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"runtime/debug"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -28,6 +29,7 @@ import (
 	"github.com/xtls/libxray/geo"
 	"github.com/xtls/libxray/share"
 	"github.com/xtls/libxray/xray"
+	"github.com/xtls/xray-core/common/log"
 	xnet "github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/platform/filesystem"
 	"github.com/xtls/xray-core/proxy/tun"
@@ -934,10 +936,20 @@ func linuxWorker(ctx context.Context, input io.Reader, output io.Writer) (code i
 	}
 	filesystem.NewFileReader = func(string) (io.ReadCloser, error) { return nil, errors.New("file_access_denied") }
 	internet.RequiredSocketController = linuxMarkControl(network.Mark)
-	net.DefaultResolver = &net.Resolver{PreferGo: true, Dial: func(ctx context.Context, networkName, address string) (net.Conn, error) {
-		return (&net.Dialer{Control: linuxMarkControl(network.Mark)}).DialContext(ctx, networkName, address)
-	}}
+	dns := linuxDNS{throughResolved: linuxResolvedPlain()}
+	plain := dns.throughResolved
+	net.DefaultResolver = &net.Resolver{PreferGo: true, Dial: linuxResolverDial(network.Mark, func() bool { return plain })}
 	xnet.DefaultResolver = net.DefaultResolver
+	// Without protected routes the lookups that leave through another VPN's device are left to
+	// that VPN; the loop below follows those devices.
+	protected, err := linuxGuardedRoutes(network, command.Request.RoutePolicy)
+	if err != nil {
+		return 1
+	}
+	followOthers := len(protected) == 0
+	if links, read := readLinuxLinks(); followOthers && read {
+		dns.others = linuxOtherVPNLinks(links, network.Name)
+	}
 	config, err := linuxTunnelConfig([]byte(command.Request.Config), network, command.Request.RoutePolicy)
 	if err != nil {
 		return 1
@@ -963,9 +975,14 @@ func linuxWorker(ctx context.Context, input io.Reader, output io.Writer) (code i
 	case <-time.After(30 * time.Second):
 		return 1
 	}
-	if err := network.install(command.Request.RoutePolicy); err != nil {
+	if err := network.install(command.Request.RoutePolicy, dns); err != nil {
 		return 1
 	}
+	if dns.throughResolved {
+		// What it kept came from the network's resolver; from here on it asks the tunnel's.
+		linuxFlushResolved()
+	}
+	log.Record(&log.GeneralMessage{Severity: log.Severity_Info, Content: linuxDNSLine(dns)})
 	// Marked sockets follow the kernel's physical route without re-binding, but pooled
 	// connections must learn that it moved, or that the system slept, and verify themselves.
 	wake := make(chan struct{}, 1)
@@ -978,13 +995,20 @@ func linuxWorker(ctx context.Context, input io.Reader, output io.Writer) (code i
 	}
 	routes, unsubscribe := make(chan netlink.RouteUpdate, 16), make(chan struct{})
 	defer close(unsubscribe)
-	if netlink.RouteSubscribe(routes, unsubscribe) == nil {
+	// A link that comes or goes changes routes; without the subscription the links are read every second.
+	var routeChanges atomic.Uint64
+	subscribed := netlink.RouteSubscribe(routes, unsubscribe) == nil
+	if subscribed {
 		go func() {
 			for range routes {
+				routeChanges.Add(1)
 				notify()
 			}
 		}()
 	}
+	var linksSeen uint64
+	var linksRead time.Time
+	var linksUnread bool
 	physical := func() [2]linuxRoute { return linuxPhysicalPath(network.Mark) }
 	go watchSocketPath(wake, &resumed, physical(), time.Second, physical, internet.SocketPathChanged)
 	sleep := newResumeClock(linuxSuspended)
@@ -999,7 +1023,7 @@ func linuxWorker(ctx context.Context, input io.Reader, output io.Writer) (code i
 	var connections connectionsCursor
 	// A reload keeps the route policy (sameSession), so the firewall it put back is the same.
 	firewall := firewallKeeper{check: network.firewallCheck(command.Request.RoutePolicy),
-		restore: func() error { return network.restoreFirewall(command.Request.RoutePolicy) }}
+		restore: func() error { return network.restoreFirewall(command.Request.RoutePolicy, dns) }}
 	for {
 		select {
 		case <-ctx.Done():
@@ -1041,6 +1065,21 @@ func linuxWorker(ctx context.Context, input io.Reader, output io.Writer) (code i
 					_ = linuxWriteFrame(output, linuxReply{Logs: logs})
 				}
 				return 1
+			}
+			if changes := routeChanges.Load(); followOthers && (!subscribed || linksUnread || changes != linksSeen || now.Sub(linksRead) >= 10*time.Second) {
+				linksSeen, linksRead = changes, now
+				// Links that cannot be read leave no device exempt, and are read again with the next tick.
+				var others []string
+				links, read := readLinuxLinks()
+				if linksUnread = !read; read {
+					others = linuxOtherVPNLinks(links, network.Name)
+				}
+				// A set that is not there fails this; the keeper puts the firewall back with the
+				// devices known so far, and the next tick tries again.
+				if !slices.Equal(others, dns.others) && nft(network.otherVPNUpdate(others)) == nil {
+					dns.others = others
+					log.Record(&log.GeneralMessage{Severity: log.Severity_Info, Content: linuxDNSLine(dns)})
+				}
 			}
 			if sleep.resumed() {
 				resumed.Store(true)
