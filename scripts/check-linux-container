@@ -140,30 +140,36 @@ def main():
             docker('rm', '--force', *leftover, capture_output=True)
     limits += ['--label', 'elarni.ci'] if ci else []
 
-    def holder():
-        return docker('ps', '-q', '--filter', f'name=^{NAME}$', capture_output=True, text=True).stdout.split()
+    def holder(ended=False):
+        """The running container under the name; with `ended`, also one that has ended and is not removed yet."""
+        return docker('ps', '-aq' if ended else '-q', '--filter', f'name=^{NAME}$', capture_output=True, text=True).stdout.split()
 
     # A CI job refused for the name cannot be rerun before its whole workflow run ends, and a manual run on the
     # runner's host refused 20 of them in November 2026: the job waits for its turn instead.
     wait = 60 * float(os.environ.get('ELARNI_LINUX_WAIT_MINUTES', 45))
     deadline = time.monotonic() + wait
     while True:
-        while ci and (held := holder()):
+        # The name stays taken for a moment after a run ends, until Docker has removed its container (--rm): a job
+        # that started in that moment was refused 3 times on 2026-11-30, 40 ms after the manual run it had waited for.
+        while ci and holder(ended=True):
             remaining = deadline - time.monotonic()
             if remaining <= 0:
-                print(f'Another run still holds the container {NAME} after {wait / 60:g} minutes (docker ps shows it); giving up',
+                print(f'Another run still holds the container {NAME} after {wait / 60:g} minutes (docker ps -a shows it); giving up',
                       flush=True)
                 return 125
-            print(f'Another run holds the container {NAME}; waiting up to {remaining / 60:.0f} more minutes for it to end', flush=True)
-            try:
-                docker('wait', *held, capture_output=True, timeout=remaining)
-            except subprocess.TimeoutExpired:
-                pass
+            if held := holder():
+                print(f'Another run holds the container {NAME}; waiting up to {remaining / 60:.0f} more minutes for it to end', flush=True)
+                try:
+                    docker('wait', *held, capture_output=True, timeout=remaining)
+                except subprocess.TimeoutExpired:
+                    pass
+            else:
+                time.sleep(min(0.2, remaining))
         code = docker('run', '--rm', '--init', '--name', NAME, *mounts, *limits,
                       '--env', f'ELARNI_COMMIT={commit}', '--env', 'MISE_YES=1', '--env', 'GOFLAGS=-count=1', '--env', 'ANDROID_HOME=/opt/android-sdk',
                       image, 'bash', '-c', PREPARE, 'bash', *command).returncode
         # 125 is Docker's own refusal: another run took the name between the look and the start.
-        if not (ci and code == 125 and holder()):
+        if not (ci and code == 125 and holder(ended=True)):
             break
     if host:
         archive = subprocess.run(['ssh', host, f'tar -C {run} -cf - . && rm -rf {run}'], check=True, capture_output=True).stdout

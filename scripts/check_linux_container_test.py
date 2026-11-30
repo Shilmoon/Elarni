@@ -9,23 +9,33 @@ import unittest
 
 SCRIPTS = Path(__file__).resolve().parent
 # Stands in for docker: records each call, and a file named "held" in its state folder is a container that holds the name.
+# A file named "ended" is a container that has ended and is not removed yet: it keeps the name, and only "ps -a" shows it.
 FAKE_DOCKER = r'''#!/usr/bin/env python3
 import os, sys, time
 from pathlib import Path
 state, args = Path(os.environ['FAKE_DOCKER_STATE']), sys.argv[1:]
 with (state / 'calls').open('a') as calls:
     calls.write(args[0] + '\n')
-held = state / 'held'
+held, ended = state / 'held', state / 'ended'
 if args[0] == 'ps':
     # The leftover query asks for CI-labelled containers; the holder here is a manual run, which has no label.
-    if 'label=elarni.ci' not in args and held.exists():
+    if 'label=elarni.ci' in args:
+        pass
+    elif held.exists():
         print('0123456789ab')
+    elif '-aq' in args and ended.exists():
+        print('0123456789ab')
+        # Docker removes it a moment after it ends: it is gone at the next look, unless it is stuck.
+        if not (state / 'never-removed').exists():
+            ended.unlink()
 elif args[0] == 'wait':
     if (state / 'never-ends').exists():
         time.sleep(30)
+    if held.exists() and (state / 'removed-later').exists():
+        ended.touch()
     held.unlink(missing_ok=True)
 elif args[0] == 'run':
-    if held.exists():
+    if held.exists() or ended.exists():
         sys.exit(125)
     if (state / 'taken-once').exists():
         (state / 'taken-once').unlink()
@@ -85,6 +95,19 @@ class ContainerTurns(unittest.TestCase):
         (self.state / 'never-ends').touch()
         result, calls = self.check(wait_minutes=0.02)
         self.assertEqual((result.returncode, calls), (125, ['wait']), result.stdout + result.stderr)
+        self.assertIn('still holds', result.stdout)
+
+    def test_a_ci_run_waits_until_an_ended_container_is_removed(self):
+        (self.state / 'held').touch()
+        (self.state / 'removed-later').touch()
+        result, calls = self.check()
+        self.assertEqual((result.returncode, calls), (0, ['wait', 'run']), result.stdout + result.stderr)
+
+    def test_a_ci_run_gives_up_when_an_ended_container_is_never_removed(self):
+        (self.state / 'ended').touch()
+        (self.state / 'never-removed').touch()
+        result, calls = self.check(wait_minutes=0.02)
+        self.assertEqual((result.returncode, calls), (125, []), result.stdout + result.stderr)
         self.assertIn('still holds', result.stdout)
 
     def test_a_manual_run_is_refused_without_waiting(self):
