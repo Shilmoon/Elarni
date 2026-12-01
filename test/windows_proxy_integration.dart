@@ -2,6 +2,7 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:math';
 
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -17,11 +18,27 @@ import 'package:elarni/wifi_network.dart';
 const userID = '00000000-0000-4000-8000-000000000001';
 const body = 'elarni-windows-loopback-fixture';
 
+final _random = Random();
+final _handedOut = <int>{};
+
+/// A loopback port, free for TCP and UDP, that no test of this run was given. It is not one the
+/// system hands out by itself (Linux from 32768, macOS and Windows from 49152): such a port, freed
+/// here, could go to another suite's outgoing connection before the core binds it, which then
+/// fails with listener_unavailable "taken" (seen under load, 6 of 119 runs).
 Future<int> freePort() async {
-  final socket = await ServerSocket.bind(InternetAddress.loopbackIPv4, 0);
-  final port = socket.port;
-  await socket.close();
-  return port;
+  while (true) {
+    final port = 20000 + _random.nextInt(12000);
+    if (!_handedOut.add(port)) continue;
+    try {
+      final tcp = await ServerSocket.bind(InternetAddress.loopbackIPv4, port);
+      await tcp.close();
+      final udp = await RawDatagramSocket.bind(InternetAddress.loopbackIPv4, port);
+      udp.close();
+      return port;
+    } on SocketException {
+      // Taken, or reserved (Windows excludes port ranges for Hyper-V): try another.
+    }
+  }
 }
 
 // The core retires every asset revision its catalog does not name, so a test

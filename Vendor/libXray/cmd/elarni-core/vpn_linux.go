@@ -1005,7 +1005,7 @@ func linuxWorker(ctx context.Context, input io.Reader, output io.Writer) (code i
 	// into it, as without a gate; so they do where a strict reverse-path filter would drop the kept
 	// ones' replies. This holds for the whole tunnel: a reload keeps the firewall. command.Network
 	// stays as the supervisor sent it, which a reload's network is compared with.
-	network.KeepOlder = xray.HasPerAppGate(string(config)) && !linuxStrictReversePath(os.ReadFile, linuxPhysicalName(network.Mark)) &&
+	network.KeepOlder = xray.HasPerAppGate(string(config)) && !linuxStrictReversePath(os.ReadFile, linuxKeptInterfaces(network.Mark, network.Name)) &&
 		linuxResetsConnections()
 	if network.KeepOlder {
 		// Before the firewall goes in: those it keeps from the start.
@@ -1178,29 +1178,62 @@ func linuxPhysicalPath(mark uint32) (path [2]linuxRoute) {
 	return path
 }
 
-// linuxStrictReversePath reports whether the IPv4 reverse-path filter is strict (1) on the physical
-// interface iface: the kernel takes the higher of the values for all interfaces and for iface. A
-// kept connection's replies then fail the check, whose route points into the tunnel, and are
-// dropped: the connection hangs instead of reconnecting. A value it cannot read, or no interface,
-// counts as strict. read is os.ReadFile, which a test replaces.
-func linuxStrictReversePath(read func(string) ([]byte, error), iface string) bool {
-	// No interface name is empty, "." or "..", or holds a slash; a VLAN's holds a dot.
-	if iface == "" || iface == "." || iface == ".." || strings.Contains(iface, "/") {
-		return true
-	}
-	mode := 0
-	for _, name := range []string{"all", iface} {
+// linuxStrictReversePath reports whether the IPv4 reverse-path filter is strict (1) on any of the
+// interfaces kept connections use: the kernel takes the higher of the values for all interfaces and
+// for the one a packet arrives on. A kept connection's replies then fail the check, whose route
+// points into the tunnel, and are dropped: the connection hangs instead of reconnecting. A value it
+// cannot read, or a name that is no interface's, counts as strict; with no interface only all's
+// value counts. read is os.ReadFile, which a test replaces.
+func linuxStrictReversePath(read func(string) ([]byte, error), ifaces []string) bool {
+	value := func(name string) (int, bool) {
 		text, err := read("/proc/sys/net/ipv4/conf/" + name + "/rp_filter")
 		if err != nil {
-			return true
+			return 0, false
 		}
-		value, err := strconv.Atoi(strings.TrimSpace(string(text)))
-		if err != nil {
-			return true
-		}
-		mode = max(mode, value)
+		mode, err := strconv.Atoi(strings.TrimSpace(string(text)))
+		return mode, err == nil
 	}
-	return mode == 1
+	all, ok := value("all")
+	if !ok {
+		return true
+	}
+	if len(ifaces) == 0 {
+		return all == 1
+	}
+	for _, iface := range ifaces {
+		// No interface name is empty, "." or "..", or holds a slash; a VLAN's holds a dot.
+		if iface == "" || iface == "." || iface == ".." || strings.Contains(iface, "/") {
+			return true
+		}
+		mode, ok := value(iface)
+		if !ok || max(all, mode) == 1 {
+			return true
+		}
+	}
+	return false
+}
+
+// linuxKeptInterfaces names the interfaces connections kept outside the tunnel can use: the one
+// marked IPv4 sockets leave by. Without an IPv4 default path (an IPv6-only host, or one with only
+// specific routes) kept IPv4 connections can use any interface a route names, so every one that is
+// up counts but loopback and the tunnel's own; counting the physical one as strict turned keeping
+// off for nothing.
+func linuxKeptInterfaces(mark uint32, tunnel string) []string {
+	if name := linuxPhysicalName(mark); name != "" {
+		return []string{name}
+	}
+	links, err := netlink.LinkList()
+	if err != nil {
+		return []string{""}
+	}
+	names := []string{}
+	for _, link := range links {
+		attributes := link.Attrs()
+		if attributes.Flags&net.FlagUp != 0 && attributes.Flags&net.FlagLoopback == 0 && attributes.Name != tunnel {
+			names = append(names, attributes.Name)
+		}
+	}
+	return names
 }
 
 // linuxPhysicalName is the name of the interface the kernel sends marked IPv4 sockets out of, or ""

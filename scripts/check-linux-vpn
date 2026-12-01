@@ -255,7 +255,12 @@ def watch_paths(address):
             time.sleep(.01)
     thread = threading.Thread(target=watch, daemon=True)
     thread.start()
-    def stop():
+    def stop(until=None, timeout=5):
+        # A request sent while the block held waits out its 1 s timeout: give the watcher time to
+        # see one answer through the new path before it stops.
+        deadline = time.monotonic() + timeout
+        while until and until not in paths and time.monotonic() < deadline:
+            time.sleep(.05)
         done.set(); thread.join(timeout=5)
         return paths
     return stop
@@ -617,6 +622,13 @@ def isolated_main(core, selected, protocol='vless'):
                 assert owner.process.poll() is None, 'The owner exited with its worker'
                 if not case.startswith('block-'): wait_clean()
             elif case.endswith('-death'): owner.process.wait(timeout=15)
+            if case == 'block-launcher-death':
+                # The supervisor tears the tunnel down once it sees its launcher gone. Until then the
+                # tunnel still carries requests, through the proxy, which is not what this checks.
+                deadline = time.monotonic() + 15
+                while ready['adapter'] in resource_state()['links']:
+                    assert time.monotonic() < deadline, 'The dead tunnel was not torn down'
+                    time.sleep(.05)
             if case.startswith('block-'):
                 # The kill switch fails closed: nothing leaves outside the dead tunnel...
                 check_http(TARGET4, allowed=False); check_http(TARGET6, allowed=False)
@@ -632,7 +644,7 @@ def isolated_main(core, selected, protocol='vless'):
                     assert restarted['helperPid'] == ready['helperPid'], 'Reconnect after a worker death replaced the elevated supervisor'
                 check_http(TARGET4); check_http(TARGET6)
                 if paths:
-                    seen = paths()
+                    seen = paths('proxy')
                     assert 'direct' not in seen, f'{seen.count("direct")} of {len(seen)} requests left outside while the next tunnel started'
                     assert 'proxy' in seen, 'No request was watched through the next tunnel'
                 owner.request('stopVPN', {}); owner.close()

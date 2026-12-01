@@ -314,11 +314,11 @@ func TestLinuxStrictReversePathTakesTheHigherValue(t *testing.T) {
 			}
 			return []byte(value), nil
 		}
-		if got := linuxStrictReversePath(read, "eth0"); got != test.want {
+		if got := linuxStrictReversePath(read, []string{"eth0"}); got != test.want {
 			t.Errorf("all %q, eth0 %q: strict %t, want %t", test.all, test.iface, got, test.want)
 		}
 	}
-	// No interface, or a name that is none, counts as strict; a VLAN's name, with a dot, is read.
+	// A name that is no interface's counts as strict; a VLAN's name, with a dot, is read.
 	read := func(path string) ([]byte, error) {
 		if path == "/proc/sys/net/ipv4/conf/eth0.5/rp_filter" {
 			return []byte("1\n"), nil
@@ -326,8 +326,42 @@ func TestLinuxStrictReversePathTakesTheHigherValue(t *testing.T) {
 		return []byte("0\n"), nil
 	}
 	for iface, want := range map[string]bool{"": true, "..": true, "../all": true, "eth0.5": true, "eth0.6": false} {
-		if got := linuxStrictReversePath(read, iface); got != want {
+		if got := linuxStrictReversePath(read, []string{iface}); got != want {
 			t.Errorf("interface %q: strict %t, want %t", iface, got, want)
+		}
+	}
+	// Regression (stress run 2026-12-01): with no IPv4 default path the physical name was empty and
+	// counted as strict, so a host without one (IPv6-only, or only specific routes) lost keeping.
+	// Every interface counts there: strict only when one of them is, and with none only all's value.
+	for _, test := range []struct {
+		all    string
+		ifaces map[string]string
+		want   bool
+	}{
+		{"0\n", map[string]string{"eth0": "2\n", "wlan0": "0\n"}, false},
+		{"2\n", map[string]string{"eth0": "1\n", "wlan0": "1\n"}, false},
+		{"0\n", map[string]string{"eth0": "2\n", "wlan0": "1\n"}, true},
+		{"1\n", map[string]string{"eth0": "0\n", "wlan0": "2\n"}, true},
+		{"0\n", map[string]string{}, false},
+		{"1\n", map[string]string{}, true},
+	} {
+		read := func(path string) ([]byte, error) {
+			if path == "/proc/sys/net/ipv4/conf/all/rp_filter" {
+				return []byte(test.all), nil
+			}
+			for name, value := range test.ifaces {
+				if path == "/proc/sys/net/ipv4/conf/"+name+"/rp_filter" {
+					return []byte(value), nil
+				}
+			}
+			return nil, os.ErrNotExist
+		}
+		names := []string{}
+		for name := range test.ifaces {
+			names = append(names, name)
+		}
+		if got := linuxStrictReversePath(read, names); got != test.want {
+			t.Errorf("all %q, interfaces %v: strict %t, want %t", test.all, test.ifaces, got, test.want)
 		}
 	}
 }
@@ -1649,19 +1683,7 @@ func TestLinuxGuardOfAKilledTunnelIsReportedAndCleared(t *testing.T) {
 	if !linuxGuardLeft() {
 		t.Fatal("the killed tunnel's guard was not reported")
 	}
-	live := exec.Command("sh", "-c", "sleep 30; true", "--linux-supervisor")
-	if err := live.Start(); err != nil {
-		t.Fatal(err)
-	}
-	// Start can return before the new program's arguments are in place: its cmdline reads empty
-	// for a moment, and it is no supervisor yet.
-	for deadline := time.Now().Add(2 * time.Second); !linuxSupervisorAlive(live.Process.Pid); time.Sleep(time.Millisecond) {
-		if time.Now().After(deadline) {
-			live.Process.Kill()
-			live.Wait()
-			t.Fatal("the stand-in supervisor did not start")
-		}
-	}
+	live := startStandInSupervisor(t)
 	reported := linuxGuardLeft()
 	live.Process.Kill()
 	live.Wait()
@@ -1677,14 +1699,28 @@ func TestLinuxGuardOfAKilledTunnelIsReportedAndCleared(t *testing.T) {
 	}
 }
 
-func TestLinuxReapsOnlyNetworksOfDeadSupervisors(t *testing.T) {
-	directory := t.TempDir()
-	// The trailing argument becomes $0, giving the shell a supervisor command line.
+// startStandInSupervisor starts a process with a supervisor's command line (the trailing argument
+// becomes the shell's $0) and waits until /proc shows it: Start can return before the new program's
+// arguments are in place, when its cmdline reads empty or still the test binary's, and it is no
+// supervisor yet (LNX-1: a "live" one was taken for dead under load). The cleanup kills it.
+func startStandInSupervisor(t *testing.T) *exec.Cmd {
+	t.Helper()
 	live := exec.Command("sh", "-c", "sleep 30; true", "--linux-supervisor")
 	if err := live.Start(); err != nil {
 		t.Fatal(err)
 	}
-	defer func() { live.Process.Kill(); live.Wait() }()
+	t.Cleanup(func() { live.Process.Kill(); live.Wait() })
+	for deadline := time.Now().Add(5 * time.Second); !linuxSupervisorAlive(live.Process.Pid); time.Sleep(time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatal("the stand-in supervisor did not start")
+		}
+	}
+	return live
+}
+
+func TestLinuxReapsOnlyNetworksOfDeadSupervisors(t *testing.T) {
+	directory := t.TempDir()
+	live := startStandInSupervisor(t)
 	dead := exec.Command("sh", "-c", "true", "--linux-supervisor")
 	if err := dead.Run(); err != nil {
 		t.Fatal(err)
@@ -1805,11 +1841,7 @@ func TestLinuxFramingRejectsUnknownTrailingAndOversizedInput(t *testing.T) {
 // The next supervisor takes over a dead one's kill switch by carrying its mark, and a socket
 // has one mark: with two leftovers, or none, there is nothing to take over.
 func TestLinuxFindsTheOneNetworkADeadSupervisorLeft(t *testing.T) {
-	live := exec.Command("sh", "-c", "sleep 30; true", "--linux-supervisor")
-	if err := live.Start(); err != nil {
-		t.Fatal(err)
-	}
-	defer func() { live.Process.Kill(); live.Wait() }()
+	live := startStandInSupervisor(t)
 	dead := exec.Command("sh", "-c", "true", "--linux-supervisor")
 	if err := dead.Run(); err != nil {
 		t.Fatal(err)

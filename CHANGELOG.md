@@ -4,6 +4,16 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
 
 ## Unreleased
 
+### Fixed
+
+- Linux, per-app routing: on a computer with no IPv4 default route (IPv6 only, or only routes to
+  some networks) the connections opened before Elarni started were moved into the tunnel too,
+  instead of keeping their network as everywhere else. Elarni took the missing route for a strict
+  reverse-path filter; it now reads the filter of every network interface there.
+- For contributors: tests that picked a free port and opened it later, the Linux supervisor tests,
+  two timing races in `scripts/check-linux-vpn`, and the stale path-loss step and busy-probe race
+  in `scripts/check-headless` no longer fail under load (found in a stress run of the suites).
+
 ## 0.6.6 - 2026-11-30
 
 ### Changed
