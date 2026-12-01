@@ -12,8 +12,6 @@ import sys
 import tempfile
 import time
 
-import check_slots
-
 root = Path(__file__).resolve().parent.parent
 python = sys.executable
 COMMANDS = {
@@ -156,7 +154,9 @@ def main():
     if not selected:
         print('UNCHECKED: only CI covers these changes' if unmapped else 'Nothing to check.')
         return 1 if unmapped else 0
-    # One slot for the whole run: the checks below run side by side inside it.
+    # One slot for the whole run: the checks below run side by side inside it. Imported here: CI picks its jobs
+    # with --ci-jobs from a checkout that holds only this file.
+    import check_slots
     with check_slots.held('check-changed ' + ' '.join(selected)):
         return run(selected, unmapped)
 

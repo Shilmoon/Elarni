@@ -253,6 +253,16 @@ class CIJobSelection(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         return result.stdout.strip()
 
+    def test_it_runs_from_a_checkout_of_this_file_alone(self):
+        # The workflow's first job checks out only scripts/check-changed to pick the others.
+        with tempfile.TemporaryDirectory(prefix='elarni-sparse-') as directory:
+            alone = Path(directory) / 'scripts/check-changed'
+            alone.parent.mkdir()
+            shutil.copy(SCRIPT, alone)
+            result = subprocess.run([sys.executable, str(alone), '--ci-jobs'], input='lib/app.dart\n',
+                                    capture_output=True, text=True, timeout=30)
+        self.assertEqual((result.returncode, result.stdout.strip()), (0, self.ALL), result.stderr)
+
     def test_code_shared_by_the_platforms_runs_every_job(self):
         for path in ('lib/app.dart', 'test/app_test.dart', 'Vendor/Xray-core/proxy/tuic/client.go', 'native/elarni-domain/src/lib.rs',
                      'scripts/check-tests', '.github/workflows/checks.yml', 'pubspec.lock', 'include/elarni_ffi.h', 'mise.toml'):
