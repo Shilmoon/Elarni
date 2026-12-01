@@ -5,7 +5,14 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
+from unittest import mock
+
+try:
+    import fcntl
+except ImportError:  # Windows
+    fcntl = None
 
 SCRIPT = Path(__file__).with_name('check-changed').resolve()
 DESKTOP = sys.platform != 'darwin'
@@ -21,6 +28,17 @@ class CheckChangedSelection(unittest.TestCase):
         self.root = Path(temporary.name).resolve()
         (self.root / 'scripts').mkdir()
         shutil.copy(SCRIPT, self.root / 'scripts/check-changed')
+        shutil.copy(SCRIPT.with_name('check_slots.py'), self.root / 'scripts/check_slots.py')
+        # The machine's real check slots stay out of the tests.
+        slots = tempfile.TemporaryDirectory(prefix='elarni-slots-')
+        self.addCleanup(slots.cleanup)
+        self.slots = Path(slots.name)
+        environment = {name: value for name, value in os.environ.items() if name not in ('ELARNI_CHECK_SLOT', 'ELARNI_CHECK_REPORT')}
+        patcher = mock.patch.dict(os.environ, dict(environment, ELARNI_CHECK_SLOT_DIR=str(self.slots), ELARNI_CHECK_SLOTS='1',
+                                                       # check-changed imports check_slots; its bytecode is no change.
+                                                       PYTHONDONTWRITEBYTECODE='1'), clear=True)
+        patcher.start()
+        self.addCleanup(patcher.stop)
         for path in ('lib/app.dart', 'native/elarni-domain/src/lib.rs', 'README.md'):
             self.write(path)
         self.git('init', '-q')
@@ -187,6 +205,42 @@ class CheckChangedSelection(unittest.TestCase):
         for cap in (str(17 << 30), 'max'):
             with self.subTest(cap=cap):
                 self.assertEqual(self.checks_ended_when_the_desktop_flow_started(cap), (self.HEAVY, set()))
+
+    @unittest.skipIf(fcntl is None, 'Windows has no check slots')
+    def test_one_slot_covers_every_check_of_a_run_and_a_held_slot_makes_it_wait(self):
+        # With one slot the checks of one run still run side by side: they use the run's slot.
+        (self.root / 'scripts/check-tests').write_text(
+            '#!/bin/sh\necho "$ELARNI_CHECK_SLOT" > "$1.slot"\nn=0\n'
+            'while [ $n -lt 50 ] && [ $(ls *.slot | wc -l) -lt 2 ]; do n=$((n+1)); sleep 0.1; done\n'
+            '[ $(ls *.slot | wc -l) -ge 2 ]\n')
+        (self.root / 'scripts/check-windows').write_text('raise SystemExit(0)\n')
+        self.git('add', '-A')
+        self.git('commit', '-qm', 'fake checks')
+        self.write('lib/app.dart', 'changed\n')
+        self.write('native/elarni-domain/src/lib.rs', 'changed\n')
+        holder = open(self.slots / 'slot-0', 'a+')
+        self.addCleanup(holder.close)
+        fcntl.flock(holder, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        holder.write('pid 1 in /elsewhere: check-changed\n')
+        holder.flush()
+        process = subprocess.Popen([sys.executable, str(self.root / 'scripts/check-changed')], cwd=self.root,
+                                   stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        try:
+            deadline = time.monotonic() + 3
+            while process.poll() is None and time.monotonic() < deadline:
+                time.sleep(.05)
+            self.assertIsNone(process.poll(), 'check-changed did not wait for the held slot')
+            self.assertEqual(list(self.root.glob('*.slot')), [])
+            holder.close()
+            stdout, stderr = process.communicate(timeout=60)
+            self.assertEqual(process.returncode, 0, stdout + stderr)
+            self.assertIn('Waiting for a check slot', stderr)
+            self.assertEqual({path.read_text().strip() for path in self.root.glob('*.slot')}, {'0'})
+            self.assertGreaterEqual(len(list(self.root.glob('*.slot'))), 2)
+        finally:
+            if process.poll() is None:
+                process.kill()
+                process.communicate()
 
 
 class CIJobSelection(unittest.TestCase):

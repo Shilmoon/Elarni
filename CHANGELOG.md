@@ -4,6 +4,13 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
 
 ## Unreleased
 
+### Changed
+
+- For contributors: local check runs wait for a free machine-wide slot, one per 16 GB of memory
+  (`ELARNI_CHECK_SLOTS` changes it), so checks started from several git worktrees at once no
+  longer build and test side by side until the machine runs out of memory. A waiting run says
+  which runs hold the slots; the checks of one `check-changed` run still run together.
+
 ## 0.6.6 - 2026-11-30
 
 ### Changed
