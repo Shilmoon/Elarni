@@ -15,6 +15,7 @@
         "Vendor/Xray-core/app/dns/answers_test.go",
         "Vendor/Xray-core/app/dns/cache_controller.go",
         "Vendor/Xray-core/app/dns/dns.go",
+        "Vendor/Xray-core/app/dns/dns_test.go",
         "Vendor/Xray-core/app/dns/dnscommon.go",
         "Vendor/Xray-core/app/dns/empty_answer_test.go",
         "Vendor/Xray-core/app/dns/nameserver.go",

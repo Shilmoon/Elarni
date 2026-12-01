@@ -39,6 +39,14 @@ type AnswerLookup interface {
 	PinsHost(domain string) bool
 }
 
+// ServerLookup is implemented by a Client whose domain rules name servers for some domains (Elarni).
+type ServerLookup interface {
+	// ServerFor returns the plain DNS endpoint (an IP address and a port) of the first server that the
+	// client's domain rules name for domain and that has one. ok is false when no rule names such a
+	// server. A Network of net.Network_Unknown means the query's own.
+	ServerFor(domain string) (server net.Destination, ok bool)
+}
+
 // ClientType returns the type of Client interface. Can be used for implementing common.HasType.
 //
 // xray:api:beta

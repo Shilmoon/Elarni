@@ -4,6 +4,16 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
 
 ## Unreleased
 
+### Fixed
+
+- DNS, all platforms: a lookup that is not for an address (SRV, TXT, MX and others) went to the
+  default resolver also for a name that the DNS settings give a resolver of its own (the resolver
+  for domestic domains, or a server with `domains` in the profile's own DNS section). Where only
+  that resolver knows the name, the lookup failed while the address lookups worked: a TeamSpeak
+  server joined by a name whose `_ts3._udp` record its own resolver holds was not found. Such a
+  lookup now goes to the name's resolver, like the address lookups; every other name keeps the
+  default resolver.
+
 ## 0.6.6 - 2026-11-30
 
 ### Changed

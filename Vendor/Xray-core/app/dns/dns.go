@@ -5,6 +5,7 @@ import (
 	"context"
 	go_errors "errors"
 	"fmt"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -364,6 +365,23 @@ func (s *DNS) Answered(domain string, ip net.IP) bool {
 func (s *DNS) PinsHost(domain string) bool {
 	addrs, err := s.hosts.Lookup(strings.TrimSuffix(domain, "."), dns.IPOption{IPv4Enable: true, IPv6Enable: true})
 	return err != nil || addrs != nil
+}
+
+// ServerFor implements dns.ServerLookup: among the servers that the domain rules name for domain,
+// in the order sortClients asks them, the first with a plain DNS endpoint. The servers asked as a
+// fallback are not considered.
+func (s *DNS) ServerFor(domain string) (net.Destination, bool) {
+	if s.domainMatcher == nil {
+		return net.Destination{}, false
+	}
+	matches := s.domainMatcher.Match(strings.TrimSuffix(strings.ToLower(domain), "."))
+	slices.Sort(matches)
+	for _, match := range matches {
+		if endpoint := s.clients[s.matcherInfos[match].clientIdx].endpoint; endpoint.Address != nil {
+			return endpoint, true
+		}
+	}
+	return net.Destination{}, false
 }
 
 func (s *DNS) allowedFamilies(option dns.IPOption) dns.IPOption {

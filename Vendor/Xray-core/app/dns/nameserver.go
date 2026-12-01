@@ -4,6 +4,7 @@ import (
 	"context"
 	go_errors "errors"
 	"net/url"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -82,6 +83,8 @@ type Client struct {
 	ipOption      *dns.IPOption
 	checkSystem   bool
 	policyID      uint32
+	// Elarni: where the server answers plain DNS, the zero Destination when it does not; see plainEndpoint.
+	endpoint net.Destination
 }
 
 // NewServer creates a name server object according to the network destination url.
@@ -126,6 +129,45 @@ func NewServer(ctx context.Context, dest net.Destination, dispatcher routing.Dis
 		return NewClassicNameServer(dest, dispatcher, disableCache, serveStale, serveExpiredTTL, clientIP), nil
 	}
 	return nil, errors.New("No available name server could be created from ", dest)
+}
+
+// plainEndpoint is where the name server at dest answers plain DNS, picked by the rule Elarni's
+// config generators use for the DNS outbound's forward target (dnsForwardTarget in
+// libXray/share/windows_tun_config.go): an IP address on its port (53 when it has none); the IP
+// host of a tcp URL on the URL's port (53 when it has none) over TCP; and the IP host of any other
+// URL (DoH, DoQ) on port 53, where the public resolvers that serve those by IP also answer. It is
+// the zero Destination for every other server: localhost, FakeDNS, a URL with a host name. A
+// Network of Network_Unknown keeps each query's own.
+func plainEndpoint(dest net.Destination) net.Destination {
+	if dest.Address == nil {
+		return net.Destination{}
+	}
+	if dest.Address.Family().IsIP() {
+		port := dest.Port
+		if port == 0 {
+			port = 53
+		}
+		return net.Destination{Address: dest.Address, Port: port}
+	}
+	if !strings.Contains(dest.Address.Domain(), "://") {
+		return net.Destination{}
+	}
+	u, err := url.Parse(dest.Address.Domain())
+	if err != nil {
+		return net.Destination{}
+	}
+	ip := net.ParseIP(u.Hostname())
+	if ip == nil {
+		return net.Destination{}
+	}
+	endpoint := net.Destination{Address: net.IPAddress(ip), Port: 53}
+	if strings.HasPrefix(strings.ToLower(u.Scheme), "tcp") {
+		endpoint.Network = net.Network_TCP
+		if port, err := strconv.Atoi(u.Port()); err == nil && port >= 1 && port <= 65535 {
+			endpoint.Port = net.Port(port)
+		}
+	}
+	return endpoint
 }
 
 // NewClient creates a DNS client managing a name server with client IP, domain rules and expected IPs.
@@ -195,6 +237,7 @@ func NewClient(
 		client.ipOption = &ipOption
 		client.checkSystem = checkSystem
 		client.policyID = ns.PolicyID
+		client.endpoint = plainEndpoint(ns.Address.AsDestination())
 		return nil
 	})
 	return client, err

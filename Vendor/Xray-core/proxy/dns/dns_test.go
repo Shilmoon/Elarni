@@ -125,12 +125,103 @@ func TestQueriesSentUpstreamGetTheUpstreamReply(t *testing.T) {
 }
 
 func testQuery() []byte {
-	builder := dnsmessage.NewBuilder(nil, dnsmessage.Header{ID: 1, RecursionDesired: true})
+	return namedQuery(1, "example.test.", dnsmessage.TypeA)
+}
+
+func namedQuery(id uint16, name string, qType dnsmessage.Type) []byte {
+	builder := dnsmessage.NewBuilder(nil, dnsmessage.Header{ID: id, RecursionDesired: true})
 	common.Must(builder.StartQuestions())
-	common.Must(builder.Question(dnsmessage.Question{Name: dnsmessage.MustNewName("example.test."), Type: dnsmessage.TypeA, Class: dnsmessage.ClassINET}))
+	common.Must(builder.Question(dnsmessage.Question{Name: dnsmessage.MustNewName(name), Type: qType, Class: dnsmessage.ClassINET}))
 	query, err := builder.Finish()
 	common.Must(err)
 	return query
+}
+
+// scopedClient is a DNS client whose domain rules give voice.test the server scoped.
+type scopedClient struct {
+	staticClient
+	scoped net.Destination
+}
+
+func (c scopedClient) ServerFor(domain string) (net.Destination, bool) {
+	return c.scoped, domain == "voice.test."
+}
+
+// failingDialer fails every dial to unreachable, and reports it, and dials the others as udpDialer.
+type failingDialer struct {
+	udpDialer
+	unreachable net.Destination
+	failed      chan net.Destination
+}
+
+func (d failingDialer) Dial(ctx context.Context, dest net.Destination) (stat.Connection, error) {
+	if dest == d.unreachable {
+		d.failed <- dest
+		return nil, errors.New("unreachable")
+	}
+	return d.udpDialer.Dial(ctx, dest)
+}
+
+// Elarni: a query for a name that the domain rules give a server of its own goes to that server; when
+// it cannot be reached the query is lost, as it would be on the way there, but the asker's other
+// queries on the same flow still get their answers, and the next one for that server tries again.
+func TestAScopedServerThatCannotBeDialedLeavesTheFlowOpen(t *testing.T) {
+	upstream, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.ParseIP("127.0.0.1")})
+	common.Must(err)
+	defer upstream.Close()
+	go func() {
+		packet := make([]byte, 512)
+		for {
+			n, from, err := upstream.ReadFromUDP(packet)
+			if err != nil {
+				return
+			}
+			upstream.WriteToUDP(append([]byte("reply:"), packet[:n]...), from)
+		}
+	}()
+	scoped := net.UDPDestination(net.ParseAddress("192.0.2.70"), 53)
+	h := &Handler{client: scopedClient{scoped: scoped}, timeout: time.Minute, rules: []*DNSRule{{action: RuleAction_Direct}}}
+	reader, writer := pipe.New(pipe.WithoutSizeLimit())
+	replies := make(capturedWrites, 4)
+	dialer := failingDialer{udpDialer{upstream.LocalAddr().(*net.UDPAddr)}, scoped, make(chan net.Destination, 4)}
+	ctx := session.ContextWithOutbounds(context.Background(), []*session.Outbound{{Target: net.UDPDestination(net.ParseAddress("192.0.2.53"), 53)}})
+	done := make(chan error, 1)
+	go func() { done <- h.Process(ctx, &transport.Link{Reader: reader, Writer: replies}, dialer) }()
+	dialFails := func(what string) {
+		t.Helper()
+		select {
+		case <-dialer.failed:
+		case err := <-done:
+			t.Fatalf("%s: the flow ended: %v", what, err)
+		case <-time.After(5 * time.Second):
+			t.Fatalf("%s: the scoped server was never dialed", what)
+		}
+	}
+
+	common.Must(writer.WriteMultiBuffer(buf.MergeBytes(nil, namedQuery(1, "voice.test.", dnsmessage.TypeSRV))))
+	dialFails("first query for the scoped server")
+	query := namedQuery(2, "example.test.", dnsmessage.TypeSRV)
+	common.Must(writer.WriteMultiBuffer(buf.MergeBytes(nil, query)))
+	select {
+	case mb := <-replies:
+		if got := mb.String(); got != "reply:"+string(query) {
+			t.Fatalf("reply %q, want the default upstream's", got)
+		}
+		buf.ReleaseMulti(mb)
+	case err := <-done:
+		t.Fatalf("the flow ended: %v", err)
+	case <-time.After(5 * time.Second):
+		t.Fatal("no reply from the default upstream")
+	}
+	common.Must(writer.WriteMultiBuffer(buf.MergeBytes(nil, namedQuery(3, "voice.test.", dnsmessage.TypeSRV))))
+	dialFails("next query for the scoped server")
+
+	writer.Close()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the flow did not end with its asker")
+	}
 }
 
 type oneQueryReader struct{ query []byte }

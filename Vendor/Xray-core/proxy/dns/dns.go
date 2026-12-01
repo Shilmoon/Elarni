@@ -5,6 +5,7 @@ import (
 	go_errors "errors"
 	"io"
 	"math"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -13,6 +14,7 @@ import (
 	"github.com/xtls/xray-core/common/buf"
 	"github.com/xtls/xray-core/common/errors"
 	"github.com/xtls/xray-core/common/geodata"
+	"github.com/xtls/xray-core/common/log"
 	"github.com/xtls/xray-core/common/net"
 	dns_proto "github.com/xtls/xray-core/common/protocol/dns"
 	"github.com/xtls/xray-core/common/session"
@@ -264,21 +266,7 @@ func (h *Handler) Process(ctx context.Context, link *transport.Link, d internet.
 		}
 	}
 
-	var connReader dns_proto.MessageReader
-	var connWriter dns_proto.MessageWriter
-	if dest.Network == net.Network_TCP {
-		connReader = dns_proto.NewTCPReader(buf.NewReader(conn))
-		connWriter = &dns_proto.TCPWriter{
-			Writer: buf.NewWriter(conn),
-		}
-	} else {
-		connReader = &dns_proto.UDPReader{
-			Reader: buf.NewPacketReader(conn),
-		}
-		connWriter = &dns_proto.UDPWriter{
-			Writer: buf.NewWriter(conn),
-		}
-	}
+	connReader, connWriter := upstreamMessages(conn, dest.Network)
 
 	if session.TimeoutOnlyFromContext(ctx) {
 		ctx = context.Background()
@@ -291,6 +279,81 @@ func (h *Handler) Process(ctx context.Context, link *transport.Link, d internet.
 	}
 	timer := signal.CancelAfterInactivity(ctx, terminate, h.timeout)
 	defer timer.SetTimeout(0)
+
+	// Elarni: a query for a name that the DNS client's domain rules give a server other than dest
+	// goes to that server, over an upstream of its own that the link makes on first use.
+	scoped := &scopedUpstreams{}
+	defer scoped.closeAll()
+	// A dial through a dialer proxy is dispatched on a goroutine of its own, which writes its detour
+	// into the context's access message and appends to the context's outbounds. A scoped dial may run
+	// beside the default upstream's, so it gets its own copy of the message as it is here, before any
+	// dial, and outbounds that an append copies.
+	var accessMessage *log.AccessMessage
+	if message := log.AccessMessageFromContext(ctx); message != nil {
+		snapshot := *message
+		accessMessage = &snapshot
+	}
+	scopedDialContext := func() context.Context {
+		dialCtx := ctx
+		if accessMessage != nil {
+			own := *accessMessage
+			dialCtx = log.ContextWithAccessMessage(dialCtx, &own)
+		}
+		if outbounds := session.OutboundsFromContext(dialCtx); len(outbounds) > 0 {
+			dialCtx = session.ContextWithOutbounds(dialCtx, slices.Clip(outbounds))
+		}
+		return dialCtx
+	}
+	// pump hands the answers of u, the upstream for server, to the asker until u ends, and then drops
+	// it, so that the next query for server dials again.
+	pump := func(server net.Destination, u *scopedUpstream) {
+		defer scoped.drop(server, u)
+		if _, open := <-u.conn.connReady; !open {
+			return
+		}
+		for {
+			b, err := u.reader.ReadMessage()
+			if err != nil {
+				return
+			}
+			timer.Update()
+			if err := writer.WriteMessage(b); err != nil {
+				return
+			}
+		}
+	}
+	// scopedFor returns the upstream for a query for domain, and its server, or nil for dest's.
+	scopedFor := func(domain string) (net.Destination, *scopedUpstream) {
+		lookup, ok := h.client.(dns.ServerLookup)
+		if !ok {
+			return net.Destination{}, nil
+		}
+		server, ok := lookup.ServerFor(domain)
+		if !ok {
+			return net.Destination{}, nil
+		}
+		if server.Network == net.Network_Unknown {
+			server.Network = srcNetwork
+		}
+		if server == dest {
+			return net.Destination{}, nil
+		}
+		u, made := scoped.get(server, func() *scopedUpstream {
+			upstream := &scopedUpstream{conn: &outboundConn{
+				dialer: func() (stat.Connection, error) {
+					return d.Dial(scopedDialContext(), server)
+				},
+				connReady: make(chan struct{}, 1),
+			}}
+			upstream.reader, upstream.writer = upstreamMessages(upstream.conn, server.Network)
+			return upstream
+		})
+		if made {
+			errors.LogInfo(ctx, "handling DNS traffic for ", domain, " to ", server)
+			go pump(server, u)
+		}
+		return server, u
+	}
 
 	request := func() error {
 		defer timer.SetTimeout(0)
@@ -344,7 +407,13 @@ func (h *Handler) Process(ctx context.Context, link *transport.Link, d internet.
 					go h.handleIPQuery(id, qType, domain, inboundTag, asker, writer, timer, limit)
 				}
 			case RuleAction_Direct:
-				if err := connWriter.WriteMessage(b); err != nil {
+				if server, upstream := scopedFor(domain); upstream != nil {
+					if err := upstream.writer.WriteMessage(b); err != nil {
+						// The writer released b. The link goes on, and the next query for server dials again.
+						errors.LogInfoInner(ctx, err, "failed to forward a DNS query for ", domain, " to ", server)
+						scoped.drop(server, upstream)
+					}
+				} else if err := connWriter.WriteMessage(b); err != nil {
 					return err
 				}
 			default:
@@ -551,6 +620,83 @@ func (h *Handler) rejectNonIPQuery(id uint16, qType dnsmessage.Type, domain stri
 		return err
 	}
 	return nil
+}
+
+// upstreamMessages returns the reader and the writer of DNS messages over conn, to an upstream
+// reached over network.
+func upstreamMessages(conn *outboundConn, network net.Network) (dns_proto.MessageReader, dns_proto.MessageWriter) {
+	if network == net.Network_TCP {
+		return dns_proto.NewTCPReader(buf.NewReader(conn)), &dns_proto.TCPWriter{Writer: buf.NewWriter(conn)}
+	}
+	return &dns_proto.UDPReader{Reader: buf.NewPacketReader(conn)}, &dns_proto.UDPWriter{Writer: buf.NewWriter(conn)}
+}
+
+// maxScopedUpstreams is how many upstreams a link opens besides its default one (Elarni); a query
+// for a server beyond them takes the default upstream.
+const maxScopedUpstreams = 4
+
+// scopedUpstream carries a link's queries for the names that the DNS client's domain rules give a
+// server other than the default upstream's (Elarni).
+type scopedUpstream struct {
+	conn      *outboundConn
+	reader    dns_proto.MessageReader
+	writer    dns_proto.MessageWriter
+	closeOnce sync.Once
+}
+
+func (u *scopedUpstream) close() {
+	u.closeOnce.Do(func() { u.conn.Close() })
+}
+
+// scopedUpstreams are the scoped upstreams of a link by server: its request loop adds them, and
+// the answer pump of each drops it when it ends.
+type scopedUpstreams struct {
+	access   sync.Mutex
+	byServer map[net.Destination]*scopedUpstream
+	closed   bool
+}
+
+// get returns the upstream for server, made with create when there is none yet and the link has
+// fewer than maxScopedUpstreams; nil when it has as many or has ended.
+func (s *scopedUpstreams) get(server net.Destination, create func() *scopedUpstream) (u *scopedUpstream, made bool) {
+	s.access.Lock()
+	defer s.access.Unlock()
+	if s.closed {
+		return nil, false
+	}
+	if existing := s.byServer[server]; existing != nil {
+		return existing, false
+	}
+	if len(s.byServer) >= maxScopedUpstreams {
+		return nil, false
+	}
+	if s.byServer == nil {
+		s.byServer = map[net.Destination]*scopedUpstream{}
+	}
+	u = create()
+	s.byServer[server] = u
+	return u, true
+}
+
+// drop removes u, the upstream for server, unless another has taken its place, and closes it.
+func (s *scopedUpstreams) drop(server net.Destination, u *scopedUpstream) {
+	s.access.Lock()
+	if s.byServer[server] == u {
+		delete(s.byServer, server)
+	}
+	s.access.Unlock()
+	u.close()
+}
+
+// closeAll closes every upstream, and get makes no more.
+func (s *scopedUpstreams) closeAll() {
+	s.access.Lock()
+	all := s.byServer
+	s.byServer, s.closed = nil, true
+	s.access.Unlock()
+	for _, u := range all {
+		u.close()
+	}
 }
 
 type outboundConn struct {
