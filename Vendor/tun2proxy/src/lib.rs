@@ -37,6 +37,7 @@ mod proxy_handler;
 mod session_info;
 mod socks;
 mod traffic_status;
+mod udp_socket;
 
 const DNS_PORT: u16 = 53;
 /// Elarni: a DNS session still waiting for an answer ends after this long without traffic, as before the UDP timeout rose.
@@ -147,6 +148,8 @@ where
 
     let session_metrics = args.session_metrics.clone().unwrap_or_default();
     let mut session_tasks = JoinSet::new();
+    let udp_sockets = udp_socket::UdpSockets::default();
+    let udp_timeout = std::time::Duration::from_secs(args.udp_timeout);
     use std::sync::atomic::Ordering::Relaxed;
 
     loop {
@@ -225,6 +228,16 @@ where
                         continue;
                     }
                     assert_eq!(args.dns, ArgDns::Direct);
+                } else {
+                    // Elarni: every other destination of the app socket shares its association.
+                    let association = udp_sockets.association(&udp, &mgr, udp_timeout, &mut session_tasks);
+                    session_tasks.spawn(async move {
+                        let _session = guard;
+                        if let Err(err) = udp_socket::relay_stream(udp, association, info).await {
+                            log::info!("Ending {info} with \"{err}\"");
+                        }
+                    });
+                    continue;
                 }
                 match mgr.new_proxy_handler(info, true).await {
                     Ok(proxy_handler) => {

@@ -44,16 +44,27 @@ use tokio::{
 /// ```
 #[derive(Debug)]
 pub struct IpStackUdpStream {
-    src_addr: SocketAddr,
     dst_addr: SocketAddr,
     stream_sender: PacketSender,
     stream_receiver: PacketReceiver,
-    up_pkt_sender: PacketSender,
+    // Elarni: builds and sends what goes to the local socket, as `replier` hands it out.
+    replier: IpStackUdpReplier,
     first_payload: Option<Vec<u8>>,
     timeout: Pin<Box<Sleep>>,
     timeout_interval: Duration,
-    mtu: u16,
     destroy_messenger: Option<::tokio::sync::oneshot::Sender<()>>,
+}
+
+/// Sends datagrams to the local socket of a UDP stream from any sender (Elarni).
+///
+/// tun2proxy relays every destination of an app socket over one SOCKS5 association, and what comes
+/// back may come from any host. A replier keeps working after its stream is dropped: the stream of
+/// the socket's first destination may end while replies still arrive.
+#[derive(Clone, Debug)]
+pub struct IpStackUdpReplier {
+    src_addr: SocketAddr,
+    up_pkt_sender: PacketSender,
+    mtu: u16,
 }
 
 impl IpStackUdpStream {
@@ -69,15 +80,17 @@ impl IpStackUdpStream {
         let (stream_sender, stream_receiver) = mpsc::unbounded_channel::<NetworkPacket>();
         let deadline = tokio::time::Instant::now() + timeout_interval;
         IpStackUdpStream {
-            src_addr,
             dst_addr,
             stream_sender,
             stream_receiver,
-            up_pkt_sender,
+            replier: IpStackUdpReplier {
+                src_addr,
+                up_pkt_sender,
+                mtu,
+            },
             first_payload: Some(payload),
             timeout: Box::pin(tokio::time::sleep_until(deadline)),
             timeout_interval,
-            mtu,
             destroy_messenger,
         }
     }
@@ -86,41 +99,96 @@ impl IpStackUdpStream {
         self.stream_sender.clone()
     }
 
-    fn create_rev_packet(&self, ttl: u8, payload: Vec<u8>) -> std::io::Result<NetworkPacket> {
+    /// Returns the local socket address of the UDP stream.
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// # use ipstack::IpStackUdpStream;
+    /// # fn example(udp_stream: &IpStackUdpStream) {
+    /// let local_addr = udp_stream.local_addr();
+    /// println!("Local address: {}", local_addr);
+    /// # }
+    /// ```
+    pub fn local_addr(&self) -> SocketAddr {
+        self.replier.src_addr
+    }
+
+    /// Returns the remote socket address of the UDP stream.
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// # use ipstack::IpStackUdpStream;
+    /// # fn example(udp_stream: &IpStackUdpStream) {
+    /// let peer_addr = udp_stream.peer_addr();
+    /// println!("Peer address: {}", peer_addr);
+    /// # }
+    /// ```
+    pub fn peer_addr(&self) -> SocketAddr {
+        self.dst_addr
+    }
+
+    /// A replier for the stream's local socket, which keeps working after the stream is dropped (Elarni).
+    pub fn replier(&self) -> IpStackUdpReplier {
+        self.replier.clone()
+    }
+
+    fn reset_timeout(&mut self) {
+        let deadline = tokio::time::Instant::now() + self.timeout_interval;
+        self.timeout.as_mut().reset(deadline);
+    }
+}
+
+impl IpStackUdpReplier {
+    /// Returns the local socket address the replier sends to.
+    pub fn local_addr(&self) -> SocketAddr {
+        self.src_addr
+    }
+
+    /// Sends a datagram to the local socket as coming from `from`, in fragments past the MTU. A sender
+    /// of the other address family than the local socket's is an `InvalidInput` error.
+    pub fn send_from(&self, from: SocketAddr, payload: &[u8]) -> std::io::Result<()> {
+        self.send_datagram(from, payload)
+    }
+
+    fn create_rev_packet(&self, from: SocketAddr, ttl: u8, payload: Vec<u8>) -> std::io::Result<NetworkPacket> {
         const UHS: usize = 8; // udp header size is 8
-        match (self.dst_addr.ip(), self.src_addr.ip()) {
-            (std::net::IpAddr::V4(dst), std::net::IpAddr::V4(src)) => {
-                let mut ip_h = Ipv4Header::new(0, ttl, IpNumber::UDP, dst.octets(), src.octets()).map_err(IpStackError::from)?;
+        match (from.ip(), self.src_addr.ip()) {
+            (std::net::IpAddr::V4(from_ip), std::net::IpAddr::V4(src)) => {
+                let mut ip_h = Ipv4Header::new(0, ttl, IpNumber::UDP, from_ip.octets(), src.octets()).map_err(IpStackError::from)?;
                 ip_h.set_payload_len(payload.len() + UHS).map_err(IpStackError::from)?;
-                let udp_header = UdpHeader::with_ipv4_checksum(self.dst_addr.port(), self.src_addr.port(), &ip_h, &payload)
-                    .map_err(IpStackError::from)?;
+                let udp_header =
+                    UdpHeader::with_ipv4_checksum(from.port(), self.src_addr.port(), &ip_h, &payload).map_err(IpStackError::from)?;
                 Ok(NetworkPacket {
                     ip: IpHeader::Ipv4(ip_h),
                     transport: TransportHeader::Udp(udp_header),
                     payload: Some(payload),
                 })
             }
-            (std::net::IpAddr::V6(dst), std::net::IpAddr::V6(src)) => {
+            (std::net::IpAddr::V6(from_ip), std::net::IpAddr::V6(src)) => {
                 let mut ip_h = Ipv6Header {
                     traffic_class: 0,
                     flow_label: Ipv6FlowLabel::ZERO,
                     payload_length: 0,
                     next_header: IpNumber::UDP,
                     hop_limit: ttl,
-                    source: dst.octets(),
+                    source: from_ip.octets(),
                     destination: src.octets(),
                 };
                 ip_h.payload_length =
                     u16::try_from(payload.len() + UHS).map_err(|_| std::io::Error::from(std::io::ErrorKind::InvalidInput))?;
-                let udp_header = UdpHeader::with_ipv6_checksum(self.dst_addr.port(), self.src_addr.port(), &ip_h, &payload)
-                    .map_err(IpStackError::from)?;
+                let udp_header =
+                    UdpHeader::with_ipv6_checksum(from.port(), self.src_addr.port(), &ip_h, &payload).map_err(IpStackError::from)?;
                 Ok(NetworkPacket {
                     ip: IpHeader::Ipv6(ip_h),
                     transport: TransportHeader::Udp(udp_header),
                     payload: Some(payload),
                 })
             }
-            _ => unreachable!(),
+            // Elarni: `from` may come from the network (a relay's reply), so another address family
+            // than the local socket's is an error instead of a panic.
+            _ => Err(std::io::ErrorKind::InvalidInput.into()),
         }
     }
 
@@ -130,8 +198,8 @@ impl IpStackUdpStream {
             .map_err(|_| std::io::ErrorKind::UnexpectedEof.into())
     }
 
-    fn send_datagram(&self, payload: &[u8]) -> std::io::Result<()> {
-        let packet = self.create_rev_packet(TTL, payload.to_vec())?;
+    fn send_datagram(&self, from: SocketAddr, payload: &[u8]) -> std::io::Result<()> {
+        let packet = self.create_rev_packet(from, TTL, payload.to_vec())?;
         let (header_len, fragment_header_len) = match &packet.ip {
             IpHeader::Ipv4(ip) => (ip.header_len(), 0),
             IpHeader::Ipv6(ip) => (ip.header_len(), Ipv6FragmentHeader::LEN),
@@ -187,41 +255,6 @@ impl IpStackUdpStream {
         }
         Ok(())
     }
-
-    /// Returns the local socket address of the UDP stream.
-    ///
-    /// # Examples
-    ///
-    /// ```no_run
-    /// # use ipstack::IpStackUdpStream;
-    /// # fn example(udp_stream: &IpStackUdpStream) {
-    /// let local_addr = udp_stream.local_addr();
-    /// println!("Local address: {}", local_addr);
-    /// # }
-    /// ```
-    pub fn local_addr(&self) -> SocketAddr {
-        self.src_addr
-    }
-
-    /// Returns the remote socket address of the UDP stream.
-    ///
-    /// # Examples
-    ///
-    /// ```no_run
-    /// # use ipstack::IpStackUdpStream;
-    /// # fn example(udp_stream: &IpStackUdpStream) {
-    /// let peer_addr = udp_stream.peer_addr();
-    /// println!("Peer address: {}", peer_addr);
-    /// # }
-    /// ```
-    pub fn peer_addr(&self) -> SocketAddr {
-        self.dst_addr
-    }
-
-    fn reset_timeout(&mut self) {
-        let deadline = tokio::time::Instant::now() + self.timeout_interval;
-        self.timeout.as_mut().reset(deadline);
-    }
 }
 
 impl AsyncRead for IpStackUdpStream {
@@ -262,7 +295,7 @@ impl AsyncRead for IpStackUdpStream {
 impl AsyncWrite for IpStackUdpStream {
     fn poll_write(mut self: Pin<&mut Self>, _cx: &mut std::task::Context<'_>, buf: &[u8]) -> std::task::Poll<std::io::Result<usize>> {
         self.reset_timeout();
-        self.send_datagram(buf)?;
+        self.replier.send_from(self.dst_addr, buf)?;
         std::task::Poll::Ready(Ok(buf.len()))
     }
 
@@ -315,7 +348,10 @@ mod tests {
                 let (up_tx, mut up_rx) = mpsc::unbounded_channel();
                 let (client, server) = (client.parse().unwrap(), server.parse().unwrap());
                 let stream = IpStackUdpStream::new(client, server, Vec::new(), up_tx, 1500, Duration::from_secs(30), None);
-                stream.send_datagram(&vec![1u8; 1500 - header - UdpHeader::LEN + extra]).unwrap();
+                stream
+                    .replier
+                    .send_datagram(server, &vec![1u8; 1500 - header - UdpHeader::LEN + extra])
+                    .unwrap();
                 let mut sizes = Vec::new();
                 while let Ok(packet) = up_rx.try_recv() {
                     sizes.push(packet.to_bytes().unwrap().len());
@@ -338,9 +374,94 @@ mod tests {
     async fn poll_read_truncates_oversized_relayed_datagram() {
         let mut s = stream(Vec::new());
         s.first_payload = None; // skip to the stream_receiver branch
-        let pkt = s.create_rev_packet(64, vec![9u8; 1250]).unwrap();
+        let pkt = s.replier.create_rev_packet(s.peer_addr(), 64, vec![9u8; 1250]).unwrap();
         s.stream_sender().send(pkt).unwrap();
         let mut small = [0u8; 502];
         assert_eq!(s.read(&mut small).await.unwrap(), 502);
+    }
+
+    // The local socket, the peer it sent to, another sender, the IP header size, and the fragment
+    // header that comes before the UDP header in a first IPv6 fragment.
+    const OTHER_SENDERS: [(&str, &str, &str, usize, usize); 2] = [
+        ("10.0.0.2:40000", "192.0.2.10:39001", "192.0.2.77:5000", 20, 0),
+        (
+            "[fd00::2]:40000",
+            "[2001:db8::1]:39001",
+            "[2001:db8::77]:5000",
+            40,
+            Ipv6FragmentHeader::LEN,
+        ),
+    ];
+
+    // The local socket, its peer, and a sender of the other address family.
+    const OTHER_FAMILIES: [(&str, &str, &str); 2] = [
+        ("10.0.0.2:40000", "192.0.2.10:39001", "[2001:db8::77]:5000"),
+        ("[fd00::2]:40000", "[2001:db8::1]:39001", "192.0.2.77:5000"),
+    ];
+
+    fn addresses(texts: (&str, &str, &str)) -> (SocketAddr, SocketAddr, SocketAddr) {
+        (texts.0.parse().unwrap(), texts.1.parse().unwrap(), texts.2.parse().unwrap())
+    }
+
+    // Sends a short and a fragmented datagram through `send`; both must reach `client` from `from`.
+    fn assert_sent_from(
+        mut send: impl FnMut(&[u8]) -> std::io::Result<()>,
+        up_rx: &mut PacketReceiver,
+        (client, from, header, fragment_header): (SocketAddr, SocketAddr, usize, usize),
+    ) {
+        send(b"reply").unwrap();
+        let packet = up_rx.try_recv().unwrap();
+        assert_eq!((packet.src_addr(), packet.dst_addr()), (from, client));
+        assert_eq!(packet.payload.as_deref(), Some(&b"reply"[..]));
+
+        send(&vec![1u8; 1500 - header - UdpHeader::LEN + 1]).unwrap();
+        let mut fragments = Vec::new();
+        while let Ok(packet) = up_rx.try_recv() {
+            fragments.push(packet);
+        }
+        let addresses: Vec<_> = fragments
+            .iter()
+            .map(|packet| (packet.src_addr().ip(), packet.dst_addr().ip()))
+            .collect();
+        assert_eq!(addresses, [(from.ip(), client.ip()); 2], "{client}");
+        let udp = &fragments[0].payload.as_deref().unwrap()[fragment_header..];
+        assert_eq!(u16::from_be_bytes([udp[0], udp[1]]), from.port(), "{client}");
+    }
+
+    // Elarni: tun2proxy relays every destination of an app socket over one association and hands what
+    // comes back to the socket through a replier: a datagram reaches the local socket from its own
+    // sender, also when it goes out in fragments. The replier outlives its stream: the stream of the
+    // socket's first destination may time out while replies from any host still arrive.
+    #[tokio::test]
+    async fn a_replier_sends_from_the_given_sender_while_and_after_its_stream_lives() {
+        // The association task holds the replier and clones it.
+        fn shared<T: Clone + std::fmt::Debug + Send + Sync + 'static>(value: &T) -> T {
+            value.clone()
+        }
+        for (client, server, from, header, fragment_header) in OTHER_SENDERS {
+            let (client, server, from) = addresses((client, server, from));
+            let (up_tx, mut up_rx) = mpsc::unbounded_channel();
+            let stream = IpStackUdpStream::new(client, server, Vec::new(), up_tx, 1500, Duration::from_secs(30), None);
+            let replier = shared(&stream.replier());
+            assert_eq!(replier.local_addr(), client);
+            let send = |payload: &[u8]| replier.send_from(from, payload);
+            assert_sent_from(send, &mut up_rx, (client, from, header, fragment_header));
+            drop(stream);
+            let send = |payload: &[u8]| replier.send_from(from, payload);
+            assert_sent_from(send, &mut up_rx, (client, from, header, fragment_header));
+        }
+    }
+
+    // The sender comes from the network now: one of the other address family is refused, not a panic.
+    #[tokio::test]
+    async fn a_replier_refuses_a_sender_of_the_other_address_family() {
+        for case in OTHER_FAMILIES {
+            let (client, server, from) = addresses(case);
+            let (up_tx, mut up_rx) = mpsc::unbounded_channel();
+            let replier = IpStackUdpStream::new(client, server, Vec::new(), up_tx, 1500, Duration::from_secs(30), None).replier();
+            let error = replier.send_from(from, b"reply").unwrap_err();
+            assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput, "{client}");
+            assert!(up_rx.try_recv().is_err(), "{client}: a packet went out");
+        }
     }
 }

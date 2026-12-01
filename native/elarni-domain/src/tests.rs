@@ -1343,6 +1343,34 @@ fn every_packet_backend_counts_inbound_traffic() {
     }
 }
 
+// The Apple packet bridge relays each app socket's UDP over one SOCKS association: the core gives
+// that association one outbound socket for every destination and names each reply's sender as the
+// app knows it. Only the bridge's own compile asks for this: the native backend also means
+// proxy-only mode on Android and desktop, whose SOCKS clients keep the stock UDP handling.
+#[test]
+fn only_the_packet_bridge_asks_for_udp_flows_per_app_socket() {
+    let bridge: RuntimeOptions = serde_json::from_value(json!({"udpSocketFlows": true})).unwrap();
+    let mut request = compile_request();
+    for backend in [PacketBackend::NativeTun2Proxy, PacketBackend::XrayTun] {
+        for (runtime, expected) in [
+            (RuntimeOptions::default(), None),
+            (bridge.clone(), Some(json!(true))),
+        ] {
+            let asked = runtime.udp_socket_flows;
+            request.packet_backend = backend;
+            request.runtime = runtime;
+            let config = compiled(&request);
+            let settings = &tagged(&config, "inbounds", "elarni-socks")["settings"];
+            assert_eq!(
+                settings.get("udpSocketFlows"),
+                expected.as_ref(),
+                "{backend:?}, asked: {asked}"
+            );
+            assert_eq!(settings["udp"], true, "{backend:?}, asked: {asked}");
+        }
+    }
+}
+
 #[test]
 fn runtime_listener_authentication_and_idle_limits_are_enforced() {
     let mut request = compile_request();

@@ -964,6 +964,12 @@ pub(crate) fn compile_owned_config(
         socks_settings["accounts"] = accounts.clone();
         http_settings["accounts"] = accounts;
     }
+    // Only the Apple packet bridge asks for this: it sends every destination of an app socket through
+    // one UDP association, and the core keeps such an association as one socket with one public port,
+    // as its TUN does. Other SOCKS clients (proxy-only mode) keep the stock UDP handling.
+    if runtime.udp_socket_flows {
+        socks_settings["udpSocketFlows"] = json!(true);
+    }
     let socks_inbound = json!({
             "tag": "elarni-socks",
             "listen": listen,

@@ -90,6 +90,9 @@ private enum ElarniDomainCompiler {
     if let inboundCredentials { runtime["inboundAuth"] = inboundCredentials.compilerMap }
     let perAppTargets = try plan.runtimeSettings.compilerPerAppTargets(servers: servers)
     if !perAppTargets.isEmpty { runtime["perAppTargets"] = perAppTargets }
+    // The packet bridge relays each app socket's UDP over one association; the core then keeps that
+    // socket's destinations on one public port (STUN, WebRTC).
+    if plan.effectiveBackend == .nativeTun2Proxy { runtime["udpSocketFlows"] = true }
     guard plan.runtimeSettings.inboundAuthEnabled != true || inboundCredentials != nil else {
       throw NativeAdapterError.invalidResponse
     }
