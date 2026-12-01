@@ -4,6 +4,15 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
 
 ## Unreleased
 
+### Fixed
+
+- A routing profile with FakeDNS, Android, Windows and Linux, traffic that leaves outside the
+  tunnel: when an app sent UDP from one socket to a name and to another port of the same host, by
+  a second name or by the host's address, the answer from that port reached the app as coming
+  from the first name's address, which the app had not sent to there, so it dropped the answer (a
+  STUN or media server that serves several names on one address). Each answer now comes from the
+  address the app sent to at that port.
+
 ## 0.6.6 - 2026-11-30
 
 ### Changed

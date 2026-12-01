@@ -28,8 +28,8 @@ import (
 	"github.com/xtls/xray-core/transport/internet"
 )
 
-// otherLocalAddress returns a second IPv4 address of this host: the outbound restores a flow's first name
-// for every datagram from that name's address, so the other servers of the test need another address.
+// otherLocalAddress returns a second IPv4 address of this host, so that the tests that take it keep covering
+// servers on another address than the flow's first name.
 func otherLocalAddress(t *testing.T) string {
 	if conn, err := stdnet.ListenPacket("udp4", "127.0.0.2:0"); err == nil {
 		conn.Close()
@@ -85,6 +85,12 @@ type fakeNameCore struct {
 
 // newFakeNameCore starts one; hosts are the names its DNS knows, rules the routing rules.
 func newFakeNameCore(t *testing.T, hosts map[string]string, rules ...*router.RoutingRule) *fakeNameCore {
+	return newFakeNameCoreWith(t, internet.DomainStrategy_FORCE_IP4, hosts, rules...)
+}
+
+// newFakeNameCoreWith starts one whose direct outbounds take strategy, as the app's Preferred IP sets it:
+// ForceIPv4 or ForceIPv6 resolves names in the outbound handler, AsIs leaves them to freedom.
+func newFakeNameCoreWith(t *testing.T, strategy internet.DomainStrategy, hosts map[string]string, rules ...*router.RoutingRule) *fakeNameCore {
 	var records []*dnsapp.Config_HostMapping
 	for name, address := range hosts {
 		rule, err := geodata.ParseDomainRule(name, geodata.Domain_Full)
@@ -96,8 +102,8 @@ func newFakeNameCore(t *testing.T, hosts map[string]string, rules ...*router.Rou
 	direct := func(tag string) *core.OutboundHandlerConfig {
 		return &core.OutboundHandlerConfig{
 			Tag:            tag,
-			SenderSettings: serial.ToTypedMessage(&proxyman.SenderConfig{TargetStrategy: internet.DomainStrategy_FORCE_IP4}),
-			ProxySettings:  serial.ToTypedMessage(&freedom.Config{DomainStrategy: internet.DomainStrategy_FORCE_IP4}),
+			SenderSettings: serial.ToTypedMessage(&proxyman.SenderConfig{TargetStrategy: strategy}),
+			ProxySettings:  serial.ToTypedMessage(&freedom.Config{DomainStrategy: strategy}),
 		}
 	}
 	instance, err := core.New(&core.Config{
@@ -298,5 +304,61 @@ func TestUDPFakeNamesOfASocketThatIsRoutedTwice(t *testing.T) {
 	}
 	if started := f.flowsStarted(); started[f.fake("first.test", first.Port)] != 1 || started[f.fake("blocked.test", blocked.Port)] != 1 || len(started) != 2 {
 		t.Errorf("flows started for %v", started)
+	}
+}
+
+// A call's servers often share one host: a STUN server and a relay at their own ports of one address, under
+// two names, and a peer the app knows by that address. One socket talks to all of them, whichever comes
+// first and also when the socket is routed twice, with names resolved by the outbound handler (ForceIPv4)
+// or by freedom (AsIs). Each answer must come from the address and port the app sent to, though the host's
+// address is the one the socket's first name stands for.
+func TestUDPAnswersKeepTheAddressTheAppSentToOnOneHost(t *testing.T) {
+	routedTwice := []*router.RoutingRule{
+		{TargetTag: &router.RoutingRule_Tag{Tag: "direct"}, InboundTag: []string{"again"}},
+		{TargetTag: &router.RoutingRule_Tag{Tag: "again"}, SourcePortList: &net.PortList{Range: []*net.PortRange{{From: 40001, To: 40001}}}},
+	}
+	for _, strategy := range []struct {
+		name     string
+		strategy internet.DomainStrategy
+	}{
+		{"ForceIPv4", internet.DomainStrategy_FORCE_IP4},
+		{"AsIs", internet.DomainStrategy_AS_IS},
+	} {
+		t.Run(strategy.name, func(t *testing.T) {
+			for _, test := range []struct {
+				name         string
+				port         net.Port // of the app's socket
+				literalFirst bool
+				rules        []*router.RoutingRule
+			}{
+				{name: "name first", port: 40000},
+				{name: "literal first", port: 40000, literalFirst: true},
+				{name: "routed twice", port: 40001, rules: routedTwice},
+			} {
+				t.Run(test.name, func(t *testing.T) {
+					a, _ := reflector(t, "127.0.0.1")
+					a2, _ := reflector(t, "127.0.0.1")
+					b, _ := reflector(t, "127.0.0.1")
+					peer, _ := reflector(t, "127.0.0.1")
+					f := newFakeNameCoreWith(t, strategy.strategy, map[string]string{"first.test": "127.0.0.1", "second.test": "127.0.0.1"}, test.rules...)
+					src := net.UDPDestination(net.ParseAddress("198.51.100.254"), test.port)
+					first, firstAgain, second := f.fake("first.test", a.Port), f.fake("first.test", a2.Port), f.fake("second.test", b.Port)
+					order := []net.Destination{first, firstAgain, second, peer, first, second, peer, firstAgain}
+					if test.literalFirst {
+						order = []net.Destination{peer, first, firstAgain, second, peer, first, second}
+					}
+					ports := map[string]bool{}
+					for _, dst := range order {
+						ports[f.ask(t, src, dst)] = true
+					}
+					if len(ports) != 1 {
+						t.Errorf("the servers and the peer saw the socket at ports %v, want one port", ports)
+					}
+					if n := len(f.started); n != 1 {
+						t.Errorf("%d flows for one socket, want 1", n)
+					}
+				})
+			}
+		})
 	}
 }

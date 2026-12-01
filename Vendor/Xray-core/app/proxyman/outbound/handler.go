@@ -22,6 +22,7 @@ import (
 	"github.com/xtls/xray-core/core"
 	"github.com/xtls/xray-core/features/outbound"
 	"github.com/xtls/xray-core/features/policy"
+	routing_session "github.com/xtls/xray-core/features/routing/session"
 	"github.com/xtls/xray-core/features/stats"
 	"github.com/xtls/xray-core/proxy"
 	"github.com/xtls/xray-core/transport"
@@ -237,7 +238,12 @@ func (h *Handler) Dispatch(ctx context.Context, link *transport.Link) {
 	}
 	if ob.Target.Network == net.Network_UDP && ob.OriginalTarget.Address != nil && ob.OriginalTarget.Address != ob.Target.Address {
 		link.Reader = &buf.EndpointOverrideReader{Reader: link.Reader, Dest: ob.Target.Address, OriginalDest: ob.OriginalTarget.Address}
-		link.Writer = &buf.EndpointOverrideWriter{Writer: link.Writer, Dest: ob.Target.Address, OriginalDest: ob.OriginalTarget.Address}
+		// Elarni: an inbound that notes its flow's route also maps replies back itself. Replies keep
+		// their real address so that it can give each one the address the app sent to at its port: a
+		// relabel by address alone would hide which port's service on that host answered.
+		if flow := routing_session.FlowRouteFromContext(ctx); flow == nil || !ob.Target.Address.Family().IsIP() || !flow.Resolve(ob.Target.Address) {
+			link.Writer = &buf.EndpointOverrideWriter{Writer: link.Writer, Dest: ob.Target.Address, OriginalDest: ob.OriginalTarget.Address}
+		}
 	}
 	if _, large := h.proxy.(proxy.LargePacketCarrier); ob.Target.Network == net.Network_UDP && (!large || h.mux != nil) {
 		// Standard peers accept datagrams up to buf.Size; larger ones would be

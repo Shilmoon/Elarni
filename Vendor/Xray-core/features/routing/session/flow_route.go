@@ -3,18 +3,25 @@ package session
 import (
 	"context"
 	"sync"
+	"sync/atomic"
+
+	"github.com/xtls/xray-core/common/net"
 )
 
 // FlowRoute is where the dispatcher notes the routing of a connection whose inbound asked for it
 // (Elarni): what the first decision read and the outbound the connection ended at. The TUN asks for
 // it per UDP flow: an app socket that sends to several FakeDNS names keeps one flow, and so one
 // public port, for the names the rules send the same way, and the dispatcher tells which those are.
+// Whichever resolves the flow's first destination, the outbound handler or the outbound itself,
+// notes its address here too: the TUN then gives each reply from that address the address the app
+// sent to, by port, and the outbound leaves replies as they are.
 type FlowRoute struct {
 	mu       sync.Mutex
 	settled  chan struct{}
 	done     bool
 	link     *Context
 	outbound string
+	resolved atomic.Pointer[net.Address]
 }
 
 func NewFlowRoute() *FlowRoute {
@@ -59,6 +66,23 @@ func (f *FlowRoute) Wait() (link *Context, outbound string, ok bool) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	return f.link, f.outbound, f.link != nil
+}
+
+// Resolve notes the IP address an outbound resolved the connection's first destination to. The
+// first call keeps its address; it reports whether address is the one kept.
+func (f *FlowRoute) Resolve(address net.Address) bool {
+	if f.resolved.CompareAndSwap(nil, &address) {
+		return true
+	}
+	return *f.resolved.Load() == address
+}
+
+// Resolved returns the address Resolve kept, nil when none.
+func (f *FlowRoute) Resolved() net.Address {
+	if address := f.resolved.Load(); address != nil {
+		return *address
+	}
+	return nil
 }
 
 type flowRouteKey struct{}
