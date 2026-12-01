@@ -4,6 +4,12 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
 
 ## Unreleased
 
+### Changed
+
+- For contributors: the Go checks (`scripts/check-tests go` and `race`) build with `-trimpath`, so
+  a new git worktree reuses the Go packages another worktree compiled instead of compiling all of
+  `Vendor/` again. Go's build cache keyed each package on its directory before.
+
 ## 0.6.6 - 2026-11-30
 
 ### Changed
