@@ -69,6 +69,9 @@ class ElarniApplication : Application() {
         notifications.createNotificationChannel(NotificationChannel(CONNECTION_CHANNEL, tr(R.string.vpn_connection), NotificationManager.IMPORTANCE_LOW))
         notifications.createNotificationChannel(NotificationChannel(REVIEW_CHANNEL, tr(R.string.subscription_updates), NotificationManager.IMPORTANCE_DEFAULT))
         NativeBindings.startCore { LibXray.setAndroidSocketController(socketController) }  // the first Go call
+        // The ShadowQUIC client's own socket to its server is protected through a socket of the core here: with
+        // the app itself in the VPN (an allowed-apps list none of whose apps is installed) it would loop otherwise.
+        LibXray.setAndroidProtectDirectory(java.io.File(noBackupFilesDir, "shadowquic").path)
         // A single callback delegates to the current owner. Shared-UID apps necessarily share a rule. The core gets the
         // UID the rules name, so an app's second copy and its SDK sandbox follow the app's rule and carry its name.
         LibXray.registerProcessFinder(ProcessFinder { network, source, sourcePort, destination, destinationPort ->

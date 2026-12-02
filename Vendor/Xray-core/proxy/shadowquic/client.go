@@ -114,6 +114,7 @@ type settings struct {
 	MinMTU             uint32   `json:"minMtu,omitempty"`
 	FwMark             uint32   `json:"fwMark,omitempty"`
 	BindInterfaceIndex uint32   `json:"bindInterfaceIndex,omitempty"`
+	ProtectPath        string   `json:"protectPath,omitempty"`
 	SocksUsername      string   `json:"socksUsername"`
 	SocksPassword      string   `json:"socksPassword"`
 }
@@ -426,11 +427,15 @@ func (c *Client) start(server netip.AddrPort, binding binding) (*upstream, error
 	var secret [32]byte
 	common.Must2(rand.Read(secret[:]))
 	username, password := hex.EncodeToString(secret[:16]), hex.EncodeToString(secret[16:])
+	protect, err := protectSocketPath()
+	if err != nil {
+		return nil, errors.New("cannot protect the sockets of the ShadowQUIC client").Base(err)
+	}
 	description, err := json.Marshal(settings{Server: server.String(), ServerName: c.config.ServerName,
 		Username: c.config.Username, Password: c.config.Password, ALPN: c.config.Alpn,
 		CongestionControl: c.config.CongestionControl, ZeroRTT: c.config.ZeroRtt, UDPOverStream: c.config.UdpOverStream,
 		InitialMTU: c.config.InitialMtu, MinMTU: c.config.MinMtu, FwMark: binding.mark, BindInterfaceIndex: binding.index,
-		SocksUsername: username, SocksPassword: password})
+		ProtectPath: protect, SocksUsername: username, SocksPassword: password})
 	if err != nil {
 		return nil, err
 	}
@@ -517,6 +522,10 @@ var startClient = startNative
 
 // locateServer reads the path to the server; tests stand in for a network change.
 var locateServer = (*Client).locate
+
+// protectSocketPath names the protect server the client asks to protect its sockets (protect.go), or ""
+// where its sockets need no protection (Elarni). Every client gets it, also one that replaces another.
+var protectSocketPath = func() (string, error) { return "", nil }
 
 // bindingLost tells whether a client's interface no longer reaches its server (Elarni); tests stand in
 // for the platform's rule.

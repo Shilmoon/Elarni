@@ -8,6 +8,7 @@ mod ffi;
 mod log;
 
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -56,6 +57,10 @@ pub struct ClientConfig {
     /// Linux and Android: routing mark of the socket to the server.
     #[serde(default)]
     pub fw_mark: Option<u32>,
+    /// Android: Unix socket of the core that protects a socket from the VPN, which takes one
+    /// byte with the socket's descriptor and answers 0 when it is protected.
+    #[serde(default)]
+    pub protect_path: Option<String>,
     /// Windows: index of the interface the socket to the server leaves through.
     #[serde(default)]
     pub bind_interface_index: Option<u32>,
@@ -229,6 +234,17 @@ fn build(config: ClientConfig) -> Result<(ShadowQuicClientCfg, SocksServerCfg), 
     // else was talking. A ping under that limit, and under a NAT's UDP timeout, keeps them.
     client.keep_alive_interval = KEEP_ALIVE_MS;
     apply_socket_binding(&mut client, config.fw_mark, config.bind_interface_index)?;
+    if let Some(path) = config.protect_path {
+        // The client protects its sockets only where VpnService (Android) can; elsewhere the
+        // setting would be dropped without a word.
+        if !cfg!(any(target_os = "linux", target_os = "android")) {
+            return Err("protectPath is not supported on this system".to_owned());
+        }
+        if path.is_empty() {
+            return Err("protectPath must not be empty".to_owned());
+        }
+        client.protect_path = Some(PathBuf::from(path));
+    }
     limit_for_platform(&mut client);
     let socks = SocksServerCfg {
         tag: "inbound".to_owned(),
@@ -429,6 +445,21 @@ mod tests {
         }
         #[cfg(not(windows))]
         assert!(built(|value| value["bindInterfaceIndex"] = 1.into()).is_err());
+    }
+
+    #[test]
+    fn the_protect_path_reaches_the_client_where_it_can_be_applied() {
+        assert_eq!(built(|_| {}).unwrap().protect_path, None);
+        let protect = built(|value| value["protectPath"] = "/data/protect".into());
+        if cfg!(any(target_os = "linux", target_os = "android")) {
+            assert_eq!(
+                protect.unwrap().protect_path,
+                Some(PathBuf::from("/data/protect"))
+            );
+        } else {
+            assert!(protect.is_err());
+        }
+        assert!(built(|value| value["protectPath"] = "".into()).is_err());
     }
 
     /// Index 1 is the loopback interface on every Windows version.

@@ -125,7 +125,8 @@ impl UdpSocketFactory {
             }
         }
 
-        #[cfg(target_os = "android")]
+        // Elarni: also Linux, so that its tests reach it; only Android asks for protection.
+        #[cfg(any(target_os = "android", target_os = "linux"))]
         if let Some(path) = &self.protect_path {
             use crate::utils::protect_socket::protect_socket_with_retry;
             use std::os::fd::AsRawFd;
@@ -268,7 +269,8 @@ impl SocketFactory for TcpSocketFactory {
             }
         }
 
-        #[cfg(target_os = "android")]
+        // Elarni: also Linux, so that its tests reach it; only Android asks for protection.
+        #[cfg(any(target_os = "android", target_os = "linux"))]
         if let Some(path) = &self.protect_path {
             use crate::utils::protect_socket::protect_socket_with_retry;
             use std::os::fd::AsRawFd;

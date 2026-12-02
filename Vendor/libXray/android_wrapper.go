@@ -9,6 +9,7 @@ import (
 
 	c "github.com/xtls/libxray/controller"
 	"github.com/xtls/libxray/dns"
+	"github.com/xtls/xray-core/proxy/shadowquic"
 	"github.com/xtls/xray-core/proxy/tun"
 	xinternet "github.com/xtls/xray-core/transport/internet"
 )
@@ -60,6 +61,13 @@ func SetAndroidSocketController(controller DialerController) {
 			return nil
 		}
 	})
+}
+
+// SetAndroidProtectDirectory names a directory private to the app where the ShadowQUIC client asks the
+// core to protect its own sockets, as SetAndroidSocketController does for the core's (Elarni). Call it
+// before the core starts.
+func SetAndroidProtectDirectory(directory string) {
+	shadowquic.SetProtectDirectory(directory)
 }
 
 // SetDNS installs an Android VPN-aware process resolver. server must be an IP

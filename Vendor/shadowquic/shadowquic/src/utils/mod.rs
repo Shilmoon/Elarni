@@ -14,7 +14,8 @@ pub(crate) mod proxy;
 #[cfg(any(feature = "router-db", feature = "dns-server", feature = "restful-api"))]
 pub(crate) mod tls;
 
-#[cfg(target_os = "android")]
+// Elarni: also Linux, so that its tests reach it; only Android asks for protection.
+#[cfg(any(target_os = "android", target_os = "linux"))]
 pub mod protect_socket;
 
 pub mod replay_stream;
