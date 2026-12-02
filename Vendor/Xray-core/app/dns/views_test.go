@@ -253,3 +253,45 @@ func TestADNSToldOfAnotherServerRetiresItsNameServerConnections(t *testing.T) {
 		t.Fatalf("the tunnel's own DNS retired %d times, the other rule set's %d times", len(own.retired), len(other.retired))
 	}
 }
+
+// A rule set that could not be installed leaves no DNS behind: its name servers' connections end,
+// what comes back in by its tag is no query of the core's own, and its name is free.
+func TestTheDNSOfARuleSetThatWasNotInstalledIsDropped(t *testing.T) {
+	views := newTwoViews(t)
+	lookup(t, views.other, "site.test")
+	if !views.own.IsOwnLink(session.ContextWithInbound(context.Background(), &session.Inbound{Tag: "dns-other"})) {
+		t.Fatal("a query by the tag of the DNS of a rule set is not the core's own")
+	}
+	views.own.DropView("other")
+	select {
+	case set := <-views.flows.ended:
+		if set != "other" {
+			t.Fatalf("the flow of the rule set %q ended, the one open was of \"other\"", set)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("the name server flow of the dropped DNS stayed open")
+	}
+	if views.own.IsOwnLink(session.ContextWithInbound(context.Background(), &session.Inbound{Tag: "dns-other"})) {
+		t.Error("a query by the tag of the dropped DNS was taken for the core's own")
+	}
+	if _, err := views.own.NewView("other", viewConfig("dns-other", "other-server.test", "203.0.113.2")); err != nil {
+		t.Errorf("the name of the dropped DNS is not free: %v", err)
+	}
+	views.own.DropView("missing")
+}
+
+// A DNS that gives fake addresses takes them from the tunnel's FakeDNS. A tunnel that has none
+// cannot hold a rule set with such a DNS: it would have nothing to answer with.
+func TestARuleSetWhoseDNSGivesFakeAddressesNeedsTheFakeDNSOfTheTunnel(t *testing.T) {
+	views := newTwoViews(t)
+	config := viewConfig("dns-fake", "fake-server.test", "203.0.113.3")
+	config.NameServer = append(config.NameServer, &NameServer{Address: &net.Endpoint{
+		Network: net.Network_UDP, Address: net.NewIPOrDomain(net.DomainAddress("fakedns")), Port: 53,
+	}})
+	if _, err := views.own.NewView("fake", config); err == nil {
+		t.Fatal("a tunnel without FakeDNS took a rule set whose DNS gives fake addresses")
+	}
+	if views.own.IsOwnLink(session.ContextWithInbound(context.Background(), &session.Inbound{Tag: "dns-fake"})) {
+		t.Error("the DNS that was refused is still the core's")
+	}
+}

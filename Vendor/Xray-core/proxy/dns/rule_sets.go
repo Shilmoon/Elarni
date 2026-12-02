@@ -263,3 +263,20 @@ func (u *upstreams) close() {
 		up.conn.Close()
 	}
 }
+
+// RemoveRuleSet takes back the settings of the rule set named name: of one that could not be
+// installed, and routes nothing.
+func (h *Handler) RemoveRuleSet(name string) {
+	h.setsMu.Lock()
+	defer h.setsMu.Unlock()
+	if h.sets[name] == nil {
+		return
+	}
+	sets := make(map[string]*settings, len(h.sets))
+	for other, its := range h.sets {
+		if other != name {
+			sets[other] = its
+		}
+	}
+	h.sets = sets
+}

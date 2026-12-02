@@ -45,6 +45,14 @@ func (s *DNS) NewView(name string, config *Config) (*DNS, error) {
 		return nil, err
 	}
 	view.parent = s
+	for _, client := range view.clients {
+		// The fake addresses are the tunnel's (one pool for all its rule sets): a tunnel without
+		// them has left such a name server with nothing to answer with.
+		if fake, ok := client.server.(*FakeDNSServer); ok && fake.fakeDNSEngine == nil {
+			view.Close()
+			return nil, errors.New("the DNS of the rule set ", name, " gives fake addresses, and the tunnel has no FakeDNS")
+		}
+	}
 	if s.started {
 		if err := view.Start(); err != nil {
 			view.Close()
@@ -98,5 +106,17 @@ func (s *DNS) PathMoved() {
 		if server, ok := client.server.(interface{ retire(time.Duration) }); ok {
 			server.retire(pathChangeGrace)
 		}
+	}
+}
+
+// DropView closes and forgets the DNS of the rule set named name: of one that could not be
+// installed, and routes nothing.
+func (s *DNS) DropView(name string) {
+	s.Lock()
+	view := s.views[name]
+	delete(s.views, name)
+	s.Unlock()
+	if view != nil {
+		view.Close()
 	}
 }

@@ -352,3 +352,23 @@ func TestAMoveHasTheNewServerCheckedForIPv6(t *testing.T) {
 		t.Fatalf("a query under the same server started a check: %d dials, were %d", again, dials)
 	}
 }
+
+// The settings of a rule set that could not be installed are taken back: the tunnel's own decide
+// for it, and its name is free.
+func TestTheSettingsOfARuleSetThatWasNotInstalledAreTakenBack(t *testing.T) {
+	h := &Handler{rewriteServer: net.UDPDestination(net.LocalHostIP, 53)}
+	other := &Config{RewriteServer: &net.Endpoint{Network: net.Network_UDP, Address: net.NewIPOrDomain(net.LocalHostIP), Port: 5353}}
+	common.Must(h.AddRuleSet("other", other))
+	under := routing.ContextWithPinned(context.Background(), &moved{set: "other", move: 2})
+	if got := h.settingsOf(under).rewriteServer.Port; got != 5353 {
+		t.Fatalf("under the rule set its settings send the queries on to the port %d", got)
+	}
+	h.RemoveRuleSet("other")
+	if got := h.settingsOf(under).rewriteServer.Port; got != 53 {
+		t.Fatalf("with its settings taken back the queries are sent on to the port %d, want the tunnel's own", got)
+	}
+	if err := h.AddRuleSet("other", other); err != nil {
+		t.Fatalf("the name of the rule set is not free: %v", err)
+	}
+	h.RemoveRuleSet("missing")
+}
