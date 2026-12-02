@@ -253,7 +253,7 @@ func pathDNS(tag string, names *pathNames) map[string]any {
 }
 
 func (c *pathCore) otherSet() map[string]any {
-	return map[string]any{"name": "other", "routing": pathRouting("dns-other", "moved.test", "b"), "dns": pathDNS("dns-other", c.other),
+	return map[string]any{"name": "other", "members": []string{"b"}, "routing": pathRouting("dns-other", "moved.test", "b"), "dns": pathDNS("dns-other", c.other),
 		"dnsOutbounds": map[string]any{"dns-out": forward(c.other)}}
 }
 
@@ -544,7 +544,7 @@ func TestAMoveLeavesThePeersOfAnOpenSocketOnTheirServer(t *testing.T) {
 func TestFailoverChecksAndTakesARealBackupByItsOwnNameServer(t *testing.T) {
 	c := newPathCore(t)
 	c.run(c.otherSet())
-	if err := c.running().startSelector([]string{"a", "b"}, map[string]string{"b": "other"}); err != nil {
+	if err := c.running().startSelector("a", "b"); err != nil {
 		t.Fatal(err)
 	}
 	if direct, moved := c.get("direct.test"), c.get("moved.test"); direct != "side" || moved != "a" {

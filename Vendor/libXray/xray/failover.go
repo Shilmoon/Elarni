@@ -51,9 +51,6 @@ type FailoverSpec struct {
 	Targets []FailoverTarget `json:"targets"`
 	// Transfers are downloads of 96 KB or more for the transfer checks; without any there are none.
 	Transfers []FailoverTarget `json:"transfers,omitempty"`
-	// Sets names the rule set of each server whose tunnel runs under other rules than the
-	// tunnel's own (rule_sets.go): the core holds it, and a move to the server is one to it.
-	Sets map[string]string `json:"sets,omitempty"`
 }
 
 // FailoverMember is one server as the selector sees it.
@@ -276,10 +273,16 @@ func startFailover(spec FailoverSpec, timings failoverTimings) error {
 			return errors.New("failover_invalid")
 		}
 		seen[tag] = true
-		// A server whose rule set the core does not hold (it was left out at the start), or whose
-		// rule set does not lead to the balancer, is none the tunnel can move to. The first one is
-		// where the selector begins.
-		if _, err := routes.PinTo(context.Background(), spec.Balancer, tag, spec.Sets[tag]); err != nil {
+		// A server runs under its own rule set, which the core's configuration names (rule_sets.go).
+		// One whose rule set the core does not hold (it was left out at the start), or whose rule
+		// set does not lead to the balancer, is none the tunnel can move to. The first one is where
+		// the selector begins.
+		set, held := coreRuleSets.setOf(tag)
+		err := errors.New("the core left its rule set out")
+		if held {
+			_, err = routes.PinTo(context.Background(), spec.Balancer, tag, set)
+		}
+		if err != nil {
 			if i == 0 {
 				return errors.New("failover_invalid")
 			}
@@ -287,12 +290,7 @@ func startFailover(spec FailoverSpec, timings failoverTimings) error {
 				"Failover: server [%s] is left out: %v", tag, err)})
 			continue
 		}
-		f.members = append(f.members, &failoverMember{tag: tag, set: spec.Sets[tag], health: handler.Health()})
-	}
-	for tag := range spec.Sets {
-		if !seen[tag] {
-			return errors.New("failover_invalid")
-		}
+		f.members = append(f.members, &failoverMember{tag: tag, set: set, health: handler.Health()})
 	}
 	if len(f.members) < 2 {
 		return errors.New("failover_invalid")

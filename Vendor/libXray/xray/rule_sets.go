@@ -30,6 +30,10 @@ import (
 // rule sets, a DNS for each, each DNS outbound's settings), and a move to the backup names its
 // rule set: the server, the rules and the DNS change in one step (router.Select).
 //
+// A rule set names the servers it is the rule set of. Only the configuration says which rule set
+// a server's is: the selector is given the servers, and one that was handed a server without its
+// rule set would run it under the tunnel's own rules.
+//
 // A backup is optional: a rule set that cannot be installed is left out, with what was made for
 // it taken back, and the tunnel starts without it.
 
@@ -54,7 +58,9 @@ type ruleSetStart struct {
 // ruleSetConfig is one rule set: the sections of the configuration its tunnel would have started
 // with that differ from the tunnel's own.
 type ruleSetConfig struct {
-	Name    string             `json:"name"`
+	Name string `json:"name"`
+	// Members are the outbounds of the servers whose rule set this is.
+	Members []string           `json:"members"`
 	Routing *conf.RouterConfig `json:"routing"`
 	DNS     *conf.DNSConfig    `json:"dns"`
 	// The settings of the DNS outbounds, by their tags; one that is not named keeps the tunnel's own.
@@ -88,9 +94,12 @@ type RuleSetsStatus struct {
 type ruleSets struct {
 	core string
 	// The rule sets the core holds, and the place of each among those it was given.
-	installed    []string
-	places       []int
-	omitted      []RuleSetOmitted
+	installed []string
+	places    []int
+	omitted   []RuleSetOmitted
+	// The rule set of each server that has one, and the servers of the rule sets left out.
+	members      map[string]string
+	unheld       map[string]bool
 	startRefused string
 	// The number of the move that put the tunnel on the server it started on, 0 without one.
 	startSeq uint64
@@ -116,7 +125,7 @@ func readRuleSets(configJSON string) (*ruleSetsSection, error) {
 func installRuleSets(server *core.Instance, configJSON string, section *ruleSetsSection) *ruleSets {
 	identity := make([]byte, 8)
 	_, _ = rand.Read(identity)
-	sets := &ruleSets{core: hex.EncodeToString(identity), installed: []string{}}
+	sets := &ruleSets{core: hex.EncodeToString(identity), installed: []string{}, members: map[string]string{}, unheld: map[string]bool{}}
 	if section == nil {
 		return sets
 	}
@@ -125,7 +134,8 @@ func installRuleSets(server *core.Instance, configJSON string, section *ruleSets
 	manager, _ := server.GetFeature(outbound.ManagerType()).(outbound.Manager)
 	for place, raw := range section.Sets {
 		var named struct {
-			Name string `json:"name"`
+			Name    string   `json:"name"`
+			Members []string `json:"members"`
 		}
 		_ = json.Unmarshal(raw, &named)
 		err := errors.New("this core holds no rule sets: it has no routing rules, DNS or outbounds of its own")
@@ -136,9 +146,15 @@ func installRuleSets(server *core.Instance, configJSON string, section *ruleSets
 			sets.omitted = append(sets.omitted, RuleSetOmitted{Name: named.Name, Reason: err.Error()})
 			log.Record(&log.GeneralMessage{Severity: log.Severity_Warning, Content: fmt.Sprintf(
 				"Rule set [%s] is left out: %v", named.Name, err)})
+			for _, member := range named.Members {
+				sets.unheld[member] = true
+			}
 			continue
 		}
 		sets.installed, sets.places = append(sets.installed, named.Name), append(sets.places, place)
+		for _, member := range named.Members {
+			sets.members[member] = named.Name
+		}
 	}
 	if start := section.Start; start != nil {
 		err := errors.New("this core has no routing rules or outbounds of its own")
@@ -167,6 +183,14 @@ func (s *ruleSets) install(routes *router.Router, names *appdns.DNS, manager out
 		return errors.New("a rule set has routing rules")
 	case !keepsPerAppGate(configJSON, raw):
 		return errors.New("its per-app rules take other programs into the tunnel than the tunnel's own")
+	}
+	for _, member := range set.Members {
+		if manager.GetHandler(member) == nil {
+			return fmt.Errorf("it is the rule set of the server [%s], and there is no such outbound", member)
+		}
+		if other, taken := s.members[member]; taken {
+			return fmt.Errorf("it is the rule set of the server [%s], which has the rule set [%s]", member, other)
+		}
 	}
 	rules, err := set.Routing.Build()
 	if err != nil {
@@ -219,6 +243,18 @@ func (s *ruleSets) install(routes *router.Router, names *appdns.DNS, manager out
 	}
 	names.DropView(set.Name)
 	return err
+}
+
+// setOf is the rule set of a server, "" for the tunnel's own rules; held is false for a server
+// whose rule set the core left out: under the tunnel's own rules it is not the server its tunnel is.
+func (s *ruleSets) setOf(member string) (set string, held bool) {
+	if s == nil {
+		return "", true
+	}
+	if set, has := s.members[member]; has {
+		return set, true
+	}
+	return "", !s.unheld[member]
 }
 
 // start puts the tunnel on the server its configuration names and returns the number of that move.

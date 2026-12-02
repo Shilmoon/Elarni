@@ -50,7 +50,8 @@ func (c *setsCore) setDNS(tag, serverAt string) map[string]any {
 }
 
 func (c *setsCore) otherSet(more ...any) map[string]any {
-	return map[string]any{"name": "other", "routing": setRouting("moved.test", "b", more...), "dns": c.setDNS("dns-other", "127.0.0.1")}
+	return map[string]any{"name": "other", "members": []string{"b"}, "routing": setRouting("moved.test", "b", more...),
+		"dns": c.setDNS("dns-other", "127.0.0.1")}
 }
 
 // config is the core's configuration with the rule sets and the start it names, when it does.
@@ -183,8 +184,13 @@ func TestARuleSetThatCannotBeInstalledIsLeftOut(t *testing.T) {
 		"dnsOutbounds": map[string]any{"direct": map[string]any{}}}
 	late := map[string]any{"name": "late", "dns": c.setDNS("dns-late", "127.0.0.1"), "dnsOutbounds": forwarded,
 		"routing": setRouting("moved.test", "b")}
+	// A server has one rule set, and a rule set only servers the core has.
+	taken := map[string]any{"name": "taken", "members": []string{"direct", "b"}, "dns": c.setDNS("dns-taken", "127.0.0.1"),
+		"routing": setRouting("moved.test", "b")}
+	unmanned := map[string]any{"name": "unmanned", "members": []string{"gone"}, "dns": c.setDNS("dns-unmanned", "127.0.0.1"),
+		"routing": setRouting("moved.test", "b")}
 	c.run(nil, unbuilt, c.otherSet(), unrouted, c.otherSet(), map[string]any{"name": "", "routing": setRouting("moved.test", "b")},
-		misnamed, late, map[string]any{"name": "unruled", "dns": c.setDNS("dns-unruled", "127.0.0.1")}, "not a rule set")
+		misnamed, late, taken, unmanned, map[string]any{"name": "unruled", "dns": c.setDNS("dns-unruled", "127.0.0.1")}, "not a rule set")
 	status := c.status()
 	if !slices.Equal(status.Installed, []string{"other", "late"}) {
 		t.Fatalf("the core installed %v, want \"other\" and the second \"late\"", status.Installed)
@@ -196,10 +202,10 @@ func TestARuleSetThatCannotBeInstalledIsLeftOut(t *testing.T) {
 		}
 		omitted = append(omitted, left.Name)
 	}
-	if !slices.Equal(omitted, []string{"unbuilt", "late", "other", "", "misnamed", "unruled", ""}) {
+	if !slices.Equal(omitted, []string{"unbuilt", "late", "other", "", "misnamed", "taken", "unmanned", "unruled", ""}) {
 		t.Fatalf("the core left out %q", omitted)
 	}
-	for _, tag := range []string{"dns-unbuilt", "dns-unrouted", "dns-misnamed", "dns-unruled"} {
+	for _, tag := range []string{"dns-unbuilt", "dns-unrouted", "dns-misnamed", "dns-taken", "dns-unmanned", "dns-unruled"} {
 		if c.dns().IsOwnLink(session.ContextWithInbound(context.Background(), &session.Inbound{Tag: tag})) {
 			t.Errorf("the DNS %q of a rule set that was left out is still the core's", tag)
 		}
@@ -260,8 +266,10 @@ func TestACoreStartsOnTheServerItsConfigurationNames(t *testing.T) {
 	}
 }
 
-func (c *setsCore) startSelector(members []string, sets map[string]string) error {
-	return startFailover(FailoverSpec{Balancer: "elarni-failover", Members: members, Sets: sets,
+// startSelector starts the selector with the servers. Which rule set each one's is, the core
+// knows from its configuration.
+func (c *setsCore) startSelector(members ...string) error {
+	return startFailover(FailoverSpec{Balancer: "elarni-failover", Members: members,
 		Targets: []FailoverTarget{{URL: "http://probe.test/"}}}, testFailoverTimings())
 }
 
@@ -271,7 +279,7 @@ func (c *setsCore) startSelector(members []string, sets map[string]string) error
 func TestFailoverMovesToABackupUnderItsOwnRulesAndDNS(t *testing.T) {
 	c := newSetsCore(t)
 	c.run(nil, c.otherSet())
-	if err := c.startSelector([]string{"a", "b"}, map[string]string{"b": "other"}); err != nil {
+	if err := c.startSelector("a", "b"); err != nil {
 		t.Fatal(err)
 	}
 	if direct, moved := c.get("direct.test"), c.get("moved.test"); direct != "side" || moved != "a" {
@@ -313,7 +321,7 @@ func TestFailoverTakesUpTheServerTheCoreStartedOn(t *testing.T) {
 	c := newSetsCore(t)
 	c.run(map[string]any{"balancer": "elarni-failover", "member": "b", "set": "other"}, c.otherSet())
 	before := c.status().Seq
-	if err := c.startSelector([]string{"a", "b"}, map[string]string{"b": "other"}); err != nil {
+	if err := c.startSelector("a", "b"); err != nil {
 		t.Fatal(err)
 	}
 	status, _ := ReadFailover()
@@ -332,7 +340,7 @@ func TestFailoverTakesUpTheServerTheCoreStartedOn(t *testing.T) {
 	if _, err := c.router().Select("elarni-failover", "b", "other"); err != nil {
 		t.Fatal(err)
 	}
-	if err := c.startSelector([]string{"a", "b"}, map[string]string{"b": "other"}); err != nil {
+	if err := c.startSelector("a", "b"); err != nil {
 		t.Fatal(err)
 	}
 	if status, _ := ReadFailover(); status.Active != "a" {
@@ -347,8 +355,11 @@ func TestFailoverTakesUpTheServerTheCoreStartedOn(t *testing.T) {
 // other rules than the core runs it by is not the server in use.
 func TestFailoverDoesNotTakeUpAServerUnderOtherRulesThanItsOwn(t *testing.T) {
 	c := newSetsCore(t)
-	c.run(map[string]any{"balancer": "elarni-failover", "member": "b", "set": "other"}, c.otherSet())
-	if err := c.startSelector([]string{"a", "direct", "b"}, nil); err != nil {
+	c.run(map[string]any{"balancer": "elarni-failover", "member": "b", "set": ""}, c.otherSet())
+	if direct := c.get("direct.test"); direct != "side" {
+		t.Fatalf("the core started on \"b\" under the tunnel's own rules, and direct.test went to %q", direct)
+	}
+	if err := c.startSelector("a", "direct", "b"); err != nil {
 		t.Fatal(err)
 	}
 	if status, _ := ReadFailover(); status.Active != "a" {
@@ -359,15 +370,20 @@ func TestFailoverDoesNotTakeUpAServerUnderOtherRulesThanItsOwn(t *testing.T) {
 	}
 }
 
-// A server whose rule set the core lacks is none the selector can move to: it is left out, and
-// a selector with no server to move to is refused.
-func TestFailoverLeavesOutAServerWhoseRuleSetTheCoreLacks(t *testing.T) {
+// A server whose rule set the core left out is none the selector can move to: under the tunnel's
+// own rules it would not be the server its tunnel is. It is left out, and a selector with no
+// server to move to is refused.
+func TestFailoverLeavesOutAServerWhoseRuleSetTheCoreLeftOut(t *testing.T) {
 	c := newSetsCore(t)
-	c.run(nil, c.otherSet())
-	if err := c.startSelector([]string{"a", "b"}, map[string]string{"b": "missing"}); err == nil || err.Error() != "failover_invalid" {
+	unbuilt := map[string]any{"type": "field", "ip": []string{"not an address"}, "outboundTag": "direct"}
+	c.run(nil, c.otherSet(unbuilt))
+	if status := c.status(); len(status.Installed) != 0 || len(status.Omitted) != 1 {
+		t.Fatalf("the core reports %+v, want the rule set left out", status)
+	}
+	if err := c.startSelector("a", "b"); err == nil || err.Error() != "failover_invalid" {
 		t.Fatalf("a selector whose only backup has no rule set here: %v", err)
 	}
-	if err := c.startSelector([]string{"a", "b", "direct"}, map[string]string{"b": "missing"}); err != nil {
+	if err := c.startSelector("a", "b", "direct"); err != nil {
 		t.Fatal(err)
 	}
 	status, _ := ReadFailover()
@@ -379,13 +395,18 @@ func TestFailoverLeavesOutAServerWhoseRuleSetTheCoreLacks(t *testing.T) {
 		t.Fatalf("the selector works with %v, want the servers whose rule sets the core holds", tags)
 	}
 	StopFailover()
-	// A rule set for a server the selector does not have is a mistake of whoever wrote it.
-	if err := c.startSelector([]string{"a", "b"}, map[string]string{"b": "other", "c": "other"}); err == nil || err.Error() != "failover_invalid" {
-		t.Fatalf("a selector with a rule set for a server it does not have: %v", err)
+	if _, err := c.router().Select("elarni-failover", "b", ""); err != nil {
+		t.Fatal(err)
 	}
 	// The first server is the one in use: without its rule set there is nothing to start from.
-	if err := c.startSelector([]string{"a", "b"}, map[string]string{"a": "missing", "b": "other"}); err == nil {
-		t.Fatal("a selector started on a server whose rule set the core lacks")
+	if err := StopXray(); err != nil {
+		t.Fatal(err)
+	}
+	first := c.otherSet(unbuilt)
+	first["members"] = []string{"a"}
+	c.run(nil, first)
+	if err := c.startSelector("a", "direct"); err == nil || err.Error() != "failover_invalid" {
+		t.Fatalf("a selector started on a server whose rule set the core left out: %v", err)
 	}
 }
 
