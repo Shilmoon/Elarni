@@ -284,3 +284,65 @@ func TestTheSettingsOfTheRuleSetInUseDecideWhatIsSentOn(t *testing.T) {
 	link.ask(dnsmessage.TypeTXT)
 	own.query(t)
 }
+
+func (l *resolverLink) addresses() int {
+	l.t.Helper()
+	var msg dnsmessage.Message
+	common.Must(msg.Unpack(l.reply()))
+	return len(msg.Answers)
+}
+
+// What the IPv6 check found speaks for the server that was in use (ipv6_check.go). After a move
+// it said nothing of the new one for as long as the old result stood, 10 minutes for a server
+// without IPv6: the apps were handed addresses the new server could only drop. A move has the
+// new server checked at the first AAAA answer.
+func TestAMoveHasTheNewServerCheckedForIPv6(t *testing.T) {
+	var mu sync.Mutex
+	server := "a"
+	route := &fakeRoute{meets: withoutIPv6, via: func(string, net.Destination, string) string {
+		mu.Lock()
+		defer mu.Unlock()
+		return server
+	}}
+	check := testIPv6Check(t, route)
+	public := staticClient{ips: []net.IP{net.ParseIP("2a00:1450:4001::7")}}
+	tunnel := newTunnel(public, public)
+	h := &Handler{client: staticClient{}, timeout: time.Minute, pinner: tunnel, ipv6: check}
+	common.Must(h.AddRuleSet("other", &Config{CheckIpv6: true}))
+	link := open(t, h, tunnel, nil)
+
+	link.ask(dnsmessage.TypeAAAA)
+	if got := link.addresses(); got != 1 {
+		t.Fatalf("the first answer, before the check ended, has %d addresses", got)
+	}
+	if state := settled(t, check, "tun"); state != ipv6Dead {
+		t.Fatalf("IPv6 of the first server is %v, want %v", state, ipv6Dead)
+	}
+	link.ask(dnsmessage.TypeAAAA)
+	if got := link.addresses(); got != 0 {
+		t.Fatalf("with a server without IPv6 the answer has %d public addresses", got)
+	}
+
+	mu.Lock()
+	server = "b"
+	mu.Unlock()
+	tunnel.moveTo("other")
+	link.ask(dnsmessage.TypeAAAA)
+	if got := link.addresses(); got != 1 {
+		t.Fatalf("the first answer after the move, with nothing known of the new server, has %d addresses", got)
+	}
+	if state := settled(t, check, "tun"); state != ipv6Dead {
+		t.Fatalf("IPv6 of the server moved to is %v, want %v", state, ipv6Dead)
+	}
+	link.ask(dnsmessage.TypeAAAA)
+	if got := link.addresses(); got != 0 {
+		t.Fatalf("the server moved to has no IPv6, and the answer has %d public addresses", got)
+	}
+	// Queries that came before the move and are answered late do not have it checked again.
+	dials := route.dialed(testV6a)
+	link.ask(dnsmessage.TypeAAAA)
+	link.addresses()
+	if again := route.dialed(testV6a); again != dials {
+		t.Fatalf("a query under the same server started a check: %d dials, were %d", again, dials)
+	}
+}

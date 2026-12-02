@@ -115,6 +115,27 @@ func (h *Handler) settingsOf(ctx context.Context) *settings {
 	return &settings{rewriteServer: h.rewriteServer, rules: h.rules, checkIPv6: h.ipv6 != nil && !h.ownSkipsIPv6}
 }
 
+// checkedUnder tells the IPv6 check which state of the tunnel the answer it is about to be asked
+// of came under. What it found speaks for the server that was in use then: a move forgets it, as
+// a new network does, and the answer starts the check of the server moved to.
+func (h *Handler) checkedUnder(ctx context.Context) {
+	state, ok := routing.PinnedFromContext(ctx).(routing.Pinned)
+	if !ok || state == nil {
+		return
+	}
+	// A query that came before the move and is answered after it forgets nothing.
+	for move := state.Move(); ; {
+		seen := h.checkedMove.Load()
+		if move <= seen {
+			return
+		}
+		if h.checkedMove.CompareAndSwap(seen, move) {
+			h.ipv6.forget()
+			return
+		}
+	}
+}
+
 func (s *settings) apply(qType dnsmessage.Type, domain string) (RuleAction, dnsmessage.RCode) {
 	qCode := uint16(qType)
 	for _, r := range s.rules {

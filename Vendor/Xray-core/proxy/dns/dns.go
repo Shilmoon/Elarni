@@ -109,6 +109,8 @@ type Handler struct {
 	sets         map[string]*settings
 	newIPv6      func() *ipv6Check
 	ownSkipsIPv6 bool
+	// the last move a query's AAAA answer was checked under
+	checkedMove atomic.Uint64
 }
 
 func (h *Handler) Init(config *Config, dnsClient dns.Client, policyManager policy.Manager) error {
@@ -408,6 +410,7 @@ func (h *Handler) answerIPQuery(flow, now context.Context, id uint16, qType dnsm
 			})
 			// The static hosts are what the user or the provider set on purpose: they stay as written.
 			if set.checkIPv6 && !fromHosts(client, domain) {
+				h.checkedUnder(now)
 				ips = h.ipv6.reachable(inboundTag, domain, ips, asker)
 			}
 		}
