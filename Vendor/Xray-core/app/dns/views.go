@@ -2,6 +2,7 @@ package dns
 
 import (
 	"context"
+	"time"
 
 	"github.com/xtls/xray-core/common/errors"
 	"github.com/xtls/xray-core/common/net"
@@ -86,4 +87,16 @@ func (s *DNS) Standby() dns.Client { return standby{s} }
 func unbound(ctx context.Context) bool {
 	_, bound := routing.RuleSetFromContext(ctx)
 	return !bound
+}
+
+// PathMoved implements dns.PathMover: the queries of this DNS, the tunnel's own or one rule set's, go by
+// another server from now. Its connections to its name servers were made through the server before:
+// they are retired as after a change of the network (nameserver.go), so new queries go by the server
+// the traffic goes by, and the queries on their way are still answered.
+func (s *DNS) PathMoved() {
+	for _, client := range s.clients {
+		if server, ok := client.server.(interface{ retire(time.Duration) }); ok {
+			server.retire(pathChangeGrace)
+		}
+	}
 }

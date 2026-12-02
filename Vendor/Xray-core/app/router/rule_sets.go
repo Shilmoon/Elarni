@@ -83,12 +83,21 @@ func (r *Router) publish(set *ruleSet, balancer, member string) uint64 {
 		seq = chosen.seq + 1
 	}
 	chosen := &selection{seq: seq, set: set, balancer: balancer, member: member}
+	var before *selection
+	client := r.dns
 	if set == nil {
-		r.ownLatest.Store(chosen)
+		before = r.ownLatest.Swap(chosen)
 	} else {
-		set.latest.Store(chosen)
+		before, client = set.latest.Swap(chosen), set.dns
 	}
 	r.current.Store(chosen)
+	// What that set's DNS sends its name servers goes by this server from now: its connections to
+	// them made through the server before take no new query.
+	if before == nil || before.balancer != balancer || before.member != member {
+		if told, ok := client.(dns.PathMover); ok {
+			told.PathMoved()
+		}
+	}
 	return seq
 }
 

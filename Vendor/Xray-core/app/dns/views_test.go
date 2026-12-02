@@ -230,3 +230,26 @@ func TestALookupForAServerThatStandsByIsNoAnswerToAnApp(t *testing.T) {
 		t.Fatal("an answer to an app was not recorded")
 	}
 }
+
+// The core tells a rule set's DNS when the server its queries go by changes (dns.PathMover): the
+// connections to its name servers made through the server before take no new query, as after a
+// change of the network. The DNS of another rule set keeps its own.
+func TestADNSToldOfAnotherServerRetiresItsNameServerConnections(t *testing.T) {
+	shortPathChangeTimers(t, time.Hour, 20*time.Millisecond)
+	own, other := countingRetirer{retired: make(chan time.Duration, 4)}, countingRetirer{retired: make(chan time.Duration, 4)}
+	parent := &DNS{clients: []*Client{{server: own}}}
+	view := &DNS{clients: []*Client{{server: other}}, parent: parent}
+	parent.views = map[string]*DNS{"other": view}
+	var told dns.PathMover = view
+	told.PathMoved()
+	if len(other.retired) != 1 || len(own.retired) != 0 {
+		t.Fatalf("the DNS told of another server retired %d times, the tunnel's own %d times", len(other.retired), len(own.retired))
+	}
+	if grace := <-other.retired; grace != 20*time.Millisecond {
+		t.Fatalf("the queries on their way have %v to be answered, as after a change of the network", grace)
+	}
+	dns.PathMover(parent).PathMoved()
+	if len(own.retired) != 1 || len(other.retired) != 0 {
+		t.Fatalf("the tunnel's own DNS retired %d times, the other rule set's %d times", len(own.retired), len(other.retired))
+	}
+}

@@ -26,6 +26,20 @@ type setDNS struct {
 	answer string
 	mu     sync.Mutex
 	asked  int
+	moved  int
+}
+
+// PathMoved implements dns.PathMover.
+func (d *setDNS) PathMoved() {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.moved++
+}
+
+func (d *setDNS) moves() int {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.moved
 }
 
 func (*setDNS) Type() interface{} { return dns.ClientType() }
@@ -320,5 +334,43 @@ func TestAPinnedFlowKeepsItsStateAndANewPieceOfWorkTakesTheOneInUse(t *testing.T
 	own := sets.router.Repin(routing.ContextWithRuleSet(flow, ""))
 	if set, move, client := state(own); set != "" || move != began || client != dns.Client(sets.own) {
 		t.Fatalf("what the tunnel's own rules send is under %q of move %d with the DNS %p", set, move, client)
+	}
+}
+
+// The queries a rule set's DNS sends its name servers go by the server that set was last used
+// with. Its connections to them, made through the server before, carried the new queries for as
+// long as they lived: after a move back from a backup the names were still asked through the
+// backup. The DNS is told when that server changes, and only then.
+func TestTheDNSOfARuleSetIsToldWhenItsServerChanges(t *testing.T) {
+	sets := newTwoSets(t)
+	if sets.own.moves() != 1 || sets.other.moves() != 0 {
+		t.Fatalf("after the start on \"a1\" the DNS of the tunnel's own rules was told %d times, the other %d times", sets.own.moves(), sets.other.moves())
+	}
+	move := func(member, set string) {
+		t.Helper()
+		if _, err := sets.router.Select("servers", member, set); err != nil {
+			t.Fatal(err)
+		}
+	}
+	move("a1", "") // the server it has
+	if sets.own.moves() != 1 {
+		t.Fatal("a move to the server in use was told as a change of server")
+	}
+	move("a2", "")
+	if sets.own.moves() != 2 || sets.other.moves() != 0 {
+		t.Fatalf("after a move inside the tunnel's own rules their DNS was told %d times, the other %d times", sets.own.moves(), sets.other.moves())
+	}
+	move("b1", "other")
+	if sets.own.moves() != 2 || sets.other.moves() != 1 {
+		t.Fatalf("after the move to the other rule set its DNS was told %d times, the one left %d times", sets.other.moves(), sets.own.moves())
+	}
+	// Back under the rules left, to the server they were left with: their queries go as they went.
+	move("a2", "")
+	if sets.own.moves() != 2 || sets.other.moves() != 1 {
+		t.Fatalf("a move back to the server a rule set was left with told its DNS (%d) or the other (%d)", sets.own.moves(), sets.other.moves())
+	}
+	common.Must(sets.router.SetOverrideTarget("servers", "a1"))
+	if sets.own.moves() != 3 {
+		t.Fatalf("a move by the balancer's override told the DNS %d times in all, want 3", sets.own.moves())
 	}
 }

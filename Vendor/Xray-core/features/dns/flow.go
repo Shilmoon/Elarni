@@ -23,3 +23,10 @@ func FlowClient(ctx context.Context, fallback Client) Client {
 	}
 	return fallback
 }
+
+// PathMover is a DNS that is told when the server its own queries go by changes: the router
+// tells the DNS of a rule set when a move gives that set another server (Elarni). Connections to
+// name servers that were made through the server before then take no new query.
+type PathMover interface {
+	PathMoved()
+}
