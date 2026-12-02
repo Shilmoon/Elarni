@@ -24,3 +24,5 @@ type peerWatch struct{}
 func newPeerWatch(uintptr, checkKind) peerWatch { return peerWatch{} }
 
 func (*peerWatch) silent(uintptr, time.Duration, time.Time) bool { return false }
+
+func (*peerWatch) lossContinues() bool { return false }

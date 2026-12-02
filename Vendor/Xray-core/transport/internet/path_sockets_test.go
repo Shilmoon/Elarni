@@ -19,14 +19,30 @@ import (
 type pathFixture struct {
 	listener stdnet.Listener
 	accepted chan stdnet.Conn
+	onHost   bool // the server counts as this host's own address, as it is; else it stands in for a remote one
 }
 
 func newPathFixture(t *testing.T) *pathFixture {
-	listener, err := stdnet.Listen("tcp4", "127.0.0.1:0")
+	return newPathFixtureOn(t, "127.0.0.1:0")
+}
+
+// newPathFixtureOn listens on address. Its server stands in for a remote one: the check takes the sockets
+// to it for sockets to another host, not for the ones to this host's own address it leaves alone.
+func newPathFixtureOn(t *testing.T, address string) *pathFixture {
+	listener, err := stdnet.Listen("tcp4", address)
 	if err != nil {
 		t.Fatal(err)
 	}
 	f := &pathFixture{listener: listener, accepted: make(chan stdnet.Conn, 16)}
+	served := listener.Addr().(*stdnet.TCPAddr)
+	onHost := peerOnThisHost
+	t.Cleanup(func() { peerOnThisHost = onHost })
+	peerOnThisHost = func(addresses localAddresses, remote *stdnet.TCPAddr) bool {
+		if remote.Port == served.Port && remote.IP.Equal(served.IP) && !f.onHost {
+			return false
+		}
+		return onHost(addresses, remote)
+	}
 	go func() {
 		for {
 			conn, err := listener.Accept()
@@ -406,6 +422,76 @@ func TestPathChangeDisarmsTheCheckWhenTheRouteGoes(t *testing.T) {
 	}
 }
 
+// Wi-Fi to mobile data and back within one check's window: the socket is on its own source again, its
+// original path most likely back. The short check of a socket left on another network (Windows: TCP_MAXRT
+// of 6 s) would end it while a retransmission waits for that path's recovery: the socket's own settings come
+// back and the check of the same source starts (Apple systems: the socket's own settings only).
+func TestPathChangeBackToTheOriginalSource(t *testing.T) {
+	window := deadPeerWindow
+	deadPeerWindow = 500 * time.Millisecond
+	t.Cleanup(func() { deadPeerWindow = window })
+	f := newPathFixture(t)
+	conn, server := f.dial(t, context.Background())
+	own := ownSettings(t, conn)
+	network(t, localAddresses{listed: true, up: map[string]bool{"127.0.0.1": true}}, false, stdnet.IPv4(192, 0, 2, 7))
+	pathChanged() // A -> B: another source
+	armedLimit := deadPeerLimit()
+	if deadPeerMonitored {
+		armedLimit = own.limit
+	}
+	if got, want := ownSettings(t, conn), (socketSettings{int(deadPeerIdle.Seconds()), int(deadPeerIdle.Seconds()), deadPeerCount, armedLimit}); got != want {
+		t.Fatalf("settings %+v after the move, want the dead-peer check's %+v", got, want)
+	}
+	network(t, localAddresses{listed: true, up: map[string]bool{"127.0.0.1": true}}, false, stdnet.IPv4(127, 0, 0, 1))
+	pathChanged() // B -> A: the socket's own source again, inside the window
+	if got := retransmitLimit(t, conn); got != own.limit {
+		t.Fatalf("retransmission limit %d right after the return, want the socket's own %d", got, own.limit)
+	}
+	expectSameSourceCheck(t, conn, server, own)
+}
+
+// A direct connection to this host's own address (a local service by its Wi-Fi address) is delivered inside
+// the host: its interface going down, or another network taking the default route, does not touch it. It is
+// neither cut nor checked. A socket to another host whose source is on that interface still ends.
+func TestPathChangeLeavesASocketToThisHost(t *testing.T) {
+	local := newPathFixture(t)
+	local.onHost = true
+	conn, server := local.dial(t, context.Background())
+	other, otherServer := local.dial(t, context.Background())
+	own := ownSettings(t, conn)
+	remote := newPathFixture(t)
+	_, remoteServer := remote.dial(t, context.Background())
+	network(t, localAddresses{listed: true, up: map[string]bool{"127.0.0.1": false}}, false, stdnet.IPv4(192, 0, 2, 7))
+	pathChanged()
+	for _, c := range []struct {
+		conn   net.Conn
+		server stdnet.Conn
+	}{{conn, server}, {other, otherServer}} {
+		if !alive(t, c.conn, c.server) {
+			t.Fatal("a network change ended a connection to this host's own address")
+		}
+		if _, err := c.server.Write([]byte("y")); err != nil {
+			t.Fatal(err)
+		}
+		c.conn.SetReadDeadline(time.Now().Add(time.Second))
+		if _, err := io.ReadFull(c.conn, make([]byte, 1)); err != nil {
+			t.Fatalf("a connection to this host's own address stopped receiving: %v", err)
+		}
+	}
+	if got := ownSettings(t, conn); got != own {
+		t.Fatalf("settings %+v on a connection to this host's own address, want its own %+v", got, own)
+	}
+	endedSoon(t, remoteServer)
+	// An address of an interface that is down is still this host's.
+	if !peerOnThisHost(localAddresses{listed: true, up: map[string]bool{"192.0.2.9": false}}, &stdnet.TCPAddr{IP: stdnet.IPv4(192, 0, 2, 9)}) {
+		t.Fatal("an address of a down interface not taken for this host's own")
+	}
+	// Without a listing (Android) nothing tells this host's addresses: the socket is judged as before.
+	if peerOnThisHost(localAddresses{}, &stdnet.TCPAddr{IP: stdnet.IPv4(192, 0, 2, 9)}) {
+		t.Fatal("an address taken for this host's own without a listing")
+	}
+}
+
 type osSyscallError struct{ err error }
 
 func (e *osSyscallError) Error() string { return "connect: " + e.err.Error() }
@@ -624,10 +710,50 @@ func TestFreshEvidence(t *testing.T) {
 		{"an ACK since, then retransmissions", [2]uint8{5, 0}, 3, 0, 7 * time.Second, 8 * time.Second, true},
 		{"an ACK just now", [2]uint8{0, 0}, 3, 0, time.Second, 8 * time.Second, false},
 		{"a live peer with its window shut", [2]uint8{0, 0}, 0, 1, 25 * time.Second, 25 * time.Second, false},
+		// A sender already in backoff when the check began gets few retransmissions in it: two fresh ones
+		// with no ACK suffice then.
+		{"backed off: two fresh retransmissions unanswered", [2]uint8{5, 0}, 7, 0, 30 * time.Second, 7 * time.Second, true},
+		{"backed off: two fresh, but an ACK just now", [2]uint8{5, 0}, 7, 0, time.Second, 7 * time.Second, false},
+		{"not backed off: two fresh retransmissions", [2]uint8{2, 0}, 4, 0, 30 * time.Second, 7 * time.Second, false},
 	} {
-		e := freshEvidence{since: start, retransmits: c.base[0], probes: c.base[1]}
+		e := newFreshEvidence(c.base[0], c.base[1], start)
 		if got := e.silent(c.retransmits, c.probes, c.sinceAck, 6*time.Second, start.Add(c.after)); got != c.dead {
 			t.Errorf("%s: dead %v, want %v", c.name, got, c.dead)
+		}
+	}
+}
+
+// The loss episode a check began in (or the first one in it) keeps the check going past its window until
+// the evidence is conclusive or an ACK ends the episode: a sender in backoff retransmits too rarely for the
+// window. Linux tells an ACK by its retransmission count falling.
+func TestFreshEvidenceLossEpisode(t *testing.T) {
+	start := time.Unix(1000, 0)
+	type reading struct {
+		retransmits uint8
+		continues   bool
+		dead        bool
+	}
+	for _, c := range []struct {
+		name     string
+		base     uint8
+		readings []reading
+	}{
+		{"backed off and blackholed", 5, []reading{{5, true, false}, {6, true, false}, {7, true, true}}},
+		{"backed off, then the path recovers", 5, []reading{{6, true, false}, {0, false, false}, {2, false, false}}},
+		{"no episode", 0, []reading{{0, false, false}, {0, false, false}}},
+		{"an episode that began in the check", 0, []reading{{1, true, false}, {2, true, false}, {0, false, false}, {1, false, false}}},
+	} {
+		e := newFreshEvidence(c.base, 0, start)
+		if got, want := e.lossContinues(), c.base > 0; got != want {
+			t.Errorf("%s: episode continues %v at the start, want %v", c.name, got, want)
+		}
+		for i, r := range c.readings {
+			if got := e.silent(r.retransmits, 0, time.Minute, 6*time.Second, start.Add(time.Duration(7+i)*time.Second)); got != r.dead {
+				t.Errorf("%s, reading %d: dead %v, want %v", c.name, i, got, r.dead)
+			}
+			if got := e.lossContinues(); got != r.continues {
+				t.Errorf("%s, reading %d: episode continues %v, want %v", c.name, i, got, r.continues)
+			}
 		}
 	}
 }
@@ -663,6 +789,58 @@ func TestSenderEvidence(t *testing.T) {
 		e := senderEvidence{last: last, timeouts: base.timeouts, heard: start}
 		if got := e.stalled(now, 6*time.Second, start.Add(c.after)); got != c.dead {
 			t.Errorf("%s: dead %v, want %v", c.name, got, c.dead)
+		}
+	}
+}
+
+// The sender's evidence over time: only retransmissions of data that stayed outstanding, with no sign of the
+// peer since they began, count. A timeout the peer recovered from is not evidence against data sent later,
+// and a check that began inside a timeout episode counts the retransmissions that go on in it.
+func TestSenderEvidenceSequences(t *testing.T) {
+	start := time.Unix(1000, 0)
+	type step struct {
+		after time.Duration
+		then  func(s *senderSample)
+		dead  bool
+	}
+	for _, c := range []struct {
+		name  string
+		first senderSample
+		steps []step
+	}{
+		{"a timeout, all acknowledged, idle, then one new byte", senderSample{acked: 5000, inFlight: 1000, window: 65535, timeouts: 0, retrans: 0}, []step{
+			{time.Second, func(s *senderSample) { s.timeouts, s.retrans = 1, 1000 }, false},
+			{2 * time.Second, func(s *senderSample) { s.acked, s.inFlight = 6000, 0 }, false},
+			{20 * time.Second, func(s *senderSample) {}, false},
+			{21 * time.Second, func(s *senderSample) { s.inFlight = 1 }, false},
+			{22 * time.Second, func(s *senderSample) {}, false},
+		}},
+		{"a timeout, an ACK, then the rest of the episode", senderSample{acked: 5000, inFlight: 1000, window: 65535}, []step{
+			{time.Second, func(s *senderSample) { s.timeouts, s.retrans = 1, 500 }, false},
+			{2 * time.Second, func(s *senderSample) { s.acked, s.inFlight = 5500, 500 }, false},
+			{7 * time.Second, func(s *senderSample) {}, false},
+		}},
+		{"inside a timeout episode: its retransmissions go on, nothing heard", senderSample{acked: 5000, inFlight: 1000, window: 65535, timeouts: 1, retrans: 3000}, []step{
+			{3 * time.Second, func(s *senderSample) { s.retrans = 4000 }, false},
+			{7 * time.Second, func(s *senderSample) {}, true},
+		}},
+		{"inside a timeout episode, nothing retransmitted since", senderSample{acked: 5000, inFlight: 1000, window: 65535, timeouts: 1, retrans: 3000}, []step{
+			{7 * time.Second, func(s *senderSample) {}, false},
+			{30 * time.Second, func(s *senderSample) {}, false},
+		}},
+		{"a live peer with its window shut", senderSample{acked: 5000, inFlight: 1000, window: 0, timeouts: 1, retrans: 3000}, []step{
+			{3 * time.Second, func(s *senderSample) { s.timeouts, s.retrans = 2, 4000 }, false},
+			{7 * time.Second, func(s *senderSample) { s.retrans = 5000 }, false},
+			{30 * time.Second, func(s *senderSample) { s.timeouts = 3 }, false},
+		}},
+	} {
+		e := newSenderEvidence(c.first, start)
+		now := c.first
+		for i, s := range c.steps {
+			s.then(&now)
+			if got := e.stalled(now, 6*time.Second, start.Add(s.after)); got != s.dead {
+				t.Errorf("%s, step %d: dead %v, want %v", c.name, i, got, s.dead)
+			}
 		}
 	}
 }

@@ -327,11 +327,12 @@ func runPathChecks() {
 	}
 }
 
-// checkPathSockets runs after a network change: a socket whose source address is gone ends at once, one
-// whose server a new socket would now reach from another address gets a dead-peer check, one whose server no
-// route reaches now is held with its own settings until a change with a route judges it (Elarni), and one
-// whose source a new socket would get too gets the check that cannot end a live peer where the system tells
-// enough (sameSourceChecked), else it stays as it is.
+// checkPathSockets runs after a network change: a socket to this host's own address is left alone
+// (Elarni), one whose source address is gone ends at once, one whose server a new socket would now reach
+// from another address gets a dead-peer check, one whose server no route reaches now is held with its own
+// settings until a change with a route judges it (Elarni), and one whose source a new socket would get too
+// gets the check that cannot end a live peer where the system tells enough (sameSourceChecked), else its
+// own settings.
 func checkPathSockets(sockets []*pathSocket) {
 	if len(sockets) == 0 {
 		return
@@ -352,6 +353,11 @@ func checkPathSockets(sockets []*pathSocket) {
 		conn := s.open()
 		if conn == nil {
 			s.forget()
+			continue
+		}
+		// Elarni: a socket to this host's own address never leaves the host: neither its interface going down
+		// nor another network taking the route ends or checks it.
+		if peerOnThisHost(addresses, s.remote) {
 			continue
 		}
 		if addresses.gone(s.local) {
@@ -384,6 +390,9 @@ func checkPathSockets(sockets []*pathSocket) {
 		kind := checkMoved
 		if sameSource(result.source, s.local) {
 			if !sameSourceChecked {
+				// Elarni: back on its own source, a socket left on another network at an earlier change gets
+				// its own settings back.
+				s.disarm(conn)
 				continue
 			}
 			kind = checkSameSource
@@ -414,15 +423,13 @@ func (s *pathSocket) checkDeadPeer(conn *stdnet.TCPConn, kind checkKind) bool {
 	defer pathSockets.Unlock()
 	until := time.Now().Add(deadPeerWindow)
 	if check := s.check; check != nil {
-		switch {
-		case check.kind == kind:
+		if check.kind == kind {
 			check.until = until // the path may have died only now; the saved settings stay the socket's own
 			return true
-		case kind == checkSameSource:
-			return false // a check of a socket left on another network runs out as it did
 		}
-		// The socket's source was a new socket's at an earlier change; now it is not: its own settings
-		// back, then the check of a socket left on another network.
+		// The socket's source was a new socket's at an earlier change and now it is not, or (Elarni) the
+		// socket is back on its own source, its original path most likely back too: its own settings back,
+		// then the check the change calls for.
 		s.disarmLocked(conn)
 	}
 	raw, err := conn.SyscallConn()
@@ -462,9 +469,9 @@ func (s *pathSocket) disarmLocked(conn *stdnet.TCPConn) {
 	}
 }
 
-// watchDeadPeer ends the check when its window ends or the socket closes, and, where the check reads the TCP
-// state, ends the socket whose peer went silent. It stops when the check was disarmed or replaced, which put
-// the settings back.
+// watchDeadPeer ends the check when its window ends (not while a loss episode the check reads goes on) or
+// the socket closes, and, where the check reads the TCP state, ends the socket whose peer went silent. It
+// stops when the check was disarmed or replaced, which put the settings back.
 func (s *pathSocket) watchDeadPeer(check *deadPeerCheck) {
 	for {
 		pathSockets.Lock()
@@ -473,6 +480,12 @@ func (s *pathSocket) watchDeadPeer(check *deadPeerCheck) {
 			return
 		}
 		wait := time.Until(check.until)
+		if wait <= 0 && check.watch.lossContinues() {
+			// Elarni: a sender whose loss episode goes on with no ACK, the evidence not yet conclusive: the
+			// check goes on until it is, an ACK ends the episode or the socket closes.
+			check.until = time.Now().Add(deadPeerPoll)
+			wait = deadPeerPoll
+		}
 		if wait <= 0 {
 			s.check = nil
 			if conn := s.open(); conn != nil {
@@ -534,16 +547,38 @@ func silentPeer(retransmits, probes uint8, sinceAck, timeout time.Duration) bool
 // evidence against the peer, nor is the time since its last ACK before the check.
 type freshEvidence struct {
 	since               time.Time
-	retransmits, probes uint8 // the system's counts when the check began
+	retransmits, probes uint8 // the system's counts when the check began, 0 once an ACK cleared them
+	last                uint8 // the retransmission count at the last reading
+	// Elarni: a sender already in backoff when the check began retransmits too rarely to give three fresh
+	// retransmissions in the check's window. While that loss episode goes on, two suffice, and the episode
+	// keeps the check going past its window (lossContinues).
+	backedOff bool // the episode the check began in had three retransmissions (tcp_retries1) or more
+	acked     bool // the retransmission count fell since the check began: an ACK ended the loss episode
 }
 
+func newFreshEvidence(retransmits, probes uint8, since time.Time) freshEvidence {
+	return freshEvidence{since: since, retransmits: retransmits, probes: probes, last: retransmits, backedOff: retransmits >= 3}
+}
+
+// lossContinues reports a loss episode with no ACK since the check began: the one the check began in, or
+// the first one in it. The check goes on until the evidence is conclusive or an ACK ends the episode.
+func (e *freshEvidence) lossContinues() bool { return !e.acked && e.last > 0 }
+
 func (e *freshEvidence) silent(retransmits, probes uint8, sinceAck, timeout time.Duration, now time.Time) bool {
+	// Only an ACK lowers the system's count.
+	if retransmits < e.last {
+		e.acked = true
+	}
+	e.last = retransmits
 	// An ACK clears the system's counts: all that follows is fresh.
 	if retransmits < e.retransmits {
 		e.retransmits = 0
 	}
 	if probes < e.probes {
 		e.probes = 0
+	}
+	if e.backedOff && !e.acked && retransmits-e.retransmits >= 2 {
+		return min(sinceAck, now.Sub(e.since)) >= timeout
 	}
 	return silentPeer(retransmits-e.retransmits, probes-e.probes, min(sinceAck, now.Sub(e.since)), timeout)
 }
@@ -556,26 +591,50 @@ type senderSample struct {
 	window   uint32 // the peer's receive window
 	dupAcks  uint32 // duplicate ACKs received
 	timeouts uint32 // retransmission timeout episodes
+	retrans  uint32 // bytes retransmitted
 }
 
 // senderEvidence decides for checkSameSource on Windows that a sender's peer is gone: data in flight, a
-// retransmission timeout episode since the check began, and no sign of the peer (an ACK that acknowledges
-// data, a duplicate ACK, data received) for the check's timeout. A peer that keeps its window shut (a
-// window of 0) is never judged: the system's window probes keep it. An idle receiver has nothing in
-// flight: its keepalives decide. Where none of this can be read, a sender waits for the system's own
-// retransmission limit.
+// retransmission (a new timeout episode, or more bytes retransmitted) since the peer was last heard or
+// nothing was in flight, and no sign of the peer (an ACK that acknowledges data, a duplicate ACK, data
+// received) for the check's timeout. Elarni: a timeout the peer recovered from is no evidence against data
+// sent later, and a check that began inside a timeout episode counts the retransmissions that go on in it.
+// A peer that keeps its window shut (a window of 0) is never judged: the system's window probes keep it.
+// An idle receiver has nothing in flight: its keepalives decide. Where none of this can be read, a sender
+// waits for the system's own retransmission limit.
 type senderEvidence struct {
 	last     senderSample
-	timeouts uint32    // when the check began
-	heard    time.Time // the check's start, then the last sample that showed the peer
+	timeouts uint32    // the timeout episodes when the peer was last heard or nothing was in flight
+	retrans  uint32    // the bytes retransmitted then
+	heard    time.Time // then: the check's start, the last sample that showed the peer or had nothing in flight
+}
+
+func newSenderEvidence(sample senderSample, at time.Time) senderEvidence {
+	return senderEvidence{last: sample, timeouts: sample.timeouts, retrans: sample.retrans, heard: at}
 }
 
 func (e *senderEvidence) stalled(now senderSample, timeout time.Duration, at time.Time) bool {
-	if now.bytesIn != e.last.bytesIn || now.acked > e.last.acked || now.dupAcks != e.last.dupAcks {
-		e.heard = at
-	}
+	heard := now.bytesIn != e.last.bytesIn || now.acked > e.last.acked || now.dupAcks != e.last.dupAcks
 	e.last = now
-	return now.inFlight > 0 && now.window > 0 && now.timeouts != e.timeouts && at.Sub(e.heard) >= timeout
+	// The peer answered, or nothing waits for it: the next transmission starts the clock afresh.
+	if heard || now.inFlight == 0 {
+		e.timeouts, e.retrans, e.heard = now.timeouts, now.retrans, at
+		return false
+	}
+	return now.window > 0 && (now.timeouts != e.timeouts || now.retrans != e.retrans) && at.Sub(e.heard) >= timeout
+}
+
+// peerOnThisHost reports a peer whose address is this host's own, on any interface, up or down: the
+// system delivers the packets inside the host. Without a listing (Android) it cannot tell.
+var peerOnThisHost = func(addresses localAddresses, remote *stdnet.TCPAddr) bool {
+	if remote.IP.IsLoopback() {
+		return true
+	}
+	if !addresses.listed {
+		return false
+	}
+	_, ok := addresses.up[addressKey(remote.IP, remote.Zone)]
+	return ok
 }
 
 // StreamRouteState returns how to read the route state of conn's TCP socket, one the system dialer opened

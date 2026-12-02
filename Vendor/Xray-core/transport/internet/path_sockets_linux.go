@@ -35,12 +35,12 @@ type peerWatch struct {
 }
 
 func newPeerWatch(fd uintptr, kind checkKind) peerWatch {
-	w := peerWatch{kind: kind, fresh: freshEvidence{since: time.Now()}}
-	if retransmits, probes, _, ok := peerState(fd); ok {
-		w.fresh.retransmits, w.fresh.probes = retransmits, probes
-	}
-	return w
+	retransmits, probes, _, _ := peerState(fd)
+	return peerWatch{kind: kind, fresh: newFreshEvidence(retransmits, probes, time.Now())}
 }
+
+// lossContinues reports a sender's loss episode under checkSameSource that the check must see to its end.
+func (w *peerWatch) lossContinues() bool { return w.kind == checkSameSource && w.fresh.lossContinues() }
 
 func (w *peerWatch) silent(fd uintptr, timeout time.Duration, now time.Time) bool {
 	retransmits, probes, sinceAck, ok := peerState(fd)

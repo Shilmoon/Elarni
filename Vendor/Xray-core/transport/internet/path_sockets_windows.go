@@ -166,6 +166,7 @@ func senderState(fd uintptr) (senderSample, bool) {
 		window:   info.SndWnd,
 		dupAcks:  info.DupAcksIn,
 		timeouts: info.TimeoutEpisodes,
+		retrans:  info.BytesRetrans,
 	}, true
 }
 
@@ -180,8 +181,12 @@ func newPeerWatch(fd uintptr, kind checkKind) peerWatch {
 		return peerWatch{}
 	}
 	sample, ok := senderState(fd)
-	return peerWatch{read: ok, sender: senderEvidence{last: sample, timeouts: sample.timeouts, heard: time.Now()}}
+	return peerWatch{read: ok, sender: newSenderEvidence(sample, time.Now())}
 }
+
+// lossContinues: the check ends with its window; the system's own retransmission limit ends a sender the
+// check missed.
+func (*peerWatch) lossContinues() bool { return false }
 
 func (w *peerWatch) silent(fd uintptr, timeout time.Duration, now time.Time) bool {
 	if !w.read {

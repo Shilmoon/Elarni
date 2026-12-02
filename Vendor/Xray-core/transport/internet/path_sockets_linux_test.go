@@ -8,6 +8,9 @@ import (
 	stdnet "net"
 	"os"
 	"os/exec"
+	"regexp"
+	"strings"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -51,46 +54,19 @@ func TestDeadPeerCheckKeepsLivePeerThatStopsReading(t *testing.T) {
 	conn.Close()
 }
 
-// blackhole drops every packet of conn's tuple, both ways, inside this network namespace (the Linux
-// container runs these tests as root in one), as a path that died beyond the first hop does: the socket
-// keeps its route and source. lift lets the packets through again; the test's end does too.
+// blackhole drops every packet of conn's tuple, both ways, as a path that died beyond the first hop does:
+// the socket keeps its route and source. The rules match only loopback and the exact tuple, in a table (nft)
+// or chain (iptables) of a name no other test or caller uses, which the fixture creates and which is all it
+// deletes. lift lets the packets through again; the test's end does too.
 func blackhole(t *testing.T, conn net.Conn) (lift func()) {
 	t.Helper()
-	local, remote := conn.LocalAddr().(*stdnet.TCPAddr), conn.RemoteAddr().(*stdnet.TCPAddr)
-	run := func(name string, args ...string) error {
-		if out, err := exec.Command(name, args...).CombinedOutput(); err != nil {
-			return fmt.Errorf("%s %v: %v: %s", name, args, err, out)
-		}
-		return nil
-	}
-	var undo []func() error
-	if _, err := exec.LookPath("nft"); err == nil {
-		table := fmt.Sprintf("elarni_test_%d_%d", local.Port, remote.Port)
-		for _, args := range [][]string{
-			{"add", "table", "inet", table},
-			{"add", "chain", "inet", table, "input", "{", "type", "filter", "hook", "input", "priority", "0", ";", "}"},
-			{"add", "rule", "inet", table, "input", "tcp", "sport", fmt.Sprint(local.Port), "tcp", "dport", fmt.Sprint(remote.Port), "drop"},
-			{"add", "rule", "inet", table, "input", "tcp", "sport", fmt.Sprint(remote.Port), "tcp", "dport", fmt.Sprint(local.Port), "drop"},
-		} {
-			if err := run("nft", args...); err != nil {
-				run("nft", "delete", "table", "inet", table)
-				t.Fatal(err)
-			}
-		}
-		undo = append(undo, func() error { return run("nft", "delete", "table", "inet", table) })
-	} else if _, err := exec.LookPath("iptables"); err == nil {
-		for _, ports := range [][2]int{{local.Port, remote.Port}, {remote.Port, local.Port}} {
-			rule := []string{"INPUT", "-p", "tcp", "--sport", fmt.Sprint(ports[0]), "--dport", fmt.Sprint(ports[1]), "-j", "DROP"}
-			if err := run("iptables", append([]string{"-I"}, rule...)...); err != nil {
-				for _, u := range undo {
-					u()
-				}
-				t.Fatal(err)
-			}
-			undo = append(undo, func() error { return run("iptables", append([]string{"-D"}, rule...)...) })
-		}
-	} else {
+	tool := firewallTool()
+	if tool == "" {
 		t.Skip("dropping one connection's packets needs nft or iptables")
+	}
+	undo, err := dropTuple(tool, blackholeName(), conn.LocalAddr().(*stdnet.TCPAddr), conn.RemoteAddr().(*stdnet.TCPAddr))
+	if err != nil {
+		t.Fatal(err)
 	}
 	lifted := false
 	lift = func() {
@@ -98,20 +74,231 @@ func blackhole(t *testing.T, conn net.Conn) (lift func()) {
 			return
 		}
 		lifted = true
-		for _, u := range undo {
-			if err := u(); err != nil {
-				t.Error(err)
-			}
+		if err := undo(); err != nil {
+			t.Error(err)
 		}
 	}
 	t.Cleanup(lift)
 	return lift
 }
 
+// firewallTool returns the tool the blackhole uses, or "".
+func firewallTool() string {
+	for _, tool := range []string{"nft", "iptables"} {
+		if _, err := exec.LookPath(tool); err == nil {
+			return tool
+		}
+	}
+	return ""
+}
+
+var blackholes atomic.Uint32
+
+// blackholeName is a table or chain name of this test process alone (iptables allows 28 characters).
+func blackholeName() string {
+	return fmt.Sprintf("elarni_t%d_%d", os.Getpid(), blackholes.Add(1))
+}
+
+func runTool(name string, args ...string) (string, error) {
+	out, err := exec.Command(name, args...).CombinedOutput()
+	if err != nil {
+		return string(out), fmt.Errorf("%s %v: %v: %s", name, args, err, out)
+	}
+	return string(out), nil
+}
+
+// dropTuple drops the packets between local and remote that arrive on loopback, in the table or chain name,
+// which it creates: one that exists already fails it, and is left alone. undo deletes what it created.
+func dropTuple(tool, name string, local, remote *stdnet.TCPAddr) (undo func() error, err error) {
+	var steps []func() error // what undoes each step that succeeded, in order
+	undo = func() error {
+		var first error
+		for i := len(steps) - 1; i >= 0; i-- {
+			if err := steps[i](); err != nil && first == nil {
+				first = err
+			}
+		}
+		steps = nil
+		return first
+	}
+	fail := func(err error) (func() error, error) {
+		undo()
+		return nil, err
+	}
+	ways := [][2]*stdnet.TCPAddr{{local, remote}, {remote, local}}
+	if tool == "nft" {
+		family := "ip"
+		if local.IP.To4() == nil {
+			family = "ip6"
+		}
+		// create, not add: add succeeds on a table that exists, which would then be deleted as the fixture's.
+		if _, err := runTool("nft", "create", "table", "inet", name); err != nil {
+			return fail(err)
+		}
+		steps = append(steps, func() error { _, err := runTool("nft", "delete", "table", "inet", name); return err })
+		if _, err := runTool("nft", "add", "chain", "inet", name, "input", "{", "type", "filter", "hook", "input", "priority", "0", ";", "}"); err != nil {
+			return fail(err)
+		}
+		for _, way := range ways {
+			if _, err := runTool("nft", "add", "rule", "inet", name, "input", "iifname", "lo",
+				family, "saddr", way[0].IP.String(), family, "daddr", way[1].IP.String(),
+				"tcp", "sport", fmt.Sprint(way[0].Port), "tcp", "dport", fmt.Sprint(way[1].Port), "drop"); err != nil {
+				return fail(err)
+			}
+		}
+		return undo, nil
+	}
+	if local.IP.To4() == nil {
+		tool = "ip6tables"
+	}
+	// -N fails on a chain that exists.
+	if _, err := runTool(tool, "-N", name); err != nil {
+		return fail(err)
+	}
+	steps = append(steps, func() error { _, err := runTool(tool, "-X", name); return err })
+	if _, err := runTool(tool, "-A", name, "-j", "DROP"); err != nil {
+		return fail(err)
+	}
+	steps = append(steps, func() error { _, err := runTool(tool, "-F", name); return err })
+	for _, way := range ways {
+		jump := []string{"INPUT", "-i", "lo", "-p", "tcp", "-s", way[0].IP.String(), "-d", way[1].IP.String(),
+			"--sport", fmt.Sprint(way[0].Port), "--dport", fmt.Sprint(way[1].Port), "-j", name}
+		if _, err := runTool(tool, append([]string{"-I"}, jump...)...); err != nil {
+			return fail(err)
+		}
+		steps = append(steps, func() error { _, err := runTool(tool, append([]string{"-D"}, jump...)...); return err })
+	}
+	return undo, nil
+}
+
+// ruleset is the firewall's rules except those of the table or chain skip, without counters.
+func ruleset(t *testing.T, tool, skip string) string {
+	t.Helper()
+	if tool == "nft" {
+		tables, err := runTool("nft", "list", "tables")
+		if err != nil {
+			t.Fatal(err)
+		}
+		var all strings.Builder
+		for _, line := range strings.Split(strings.TrimSpace(tables), "\n") {
+			fields := strings.Fields(line) // table <family> <name>
+			if len(fields) != 3 || fields[2] == skip {
+				continue
+			}
+			out, err := runTool("nft", "-s", "list", "table", fields[1], fields[2])
+			if err != nil {
+				t.Fatal(err)
+			}
+			all.WriteString(out)
+		}
+		return all.String()
+	}
+	var all strings.Builder
+	for _, save := range []string{"iptables-save", "ip6tables-save"} {
+		if _, err := exec.LookPath(save); err != nil {
+			continue
+		}
+		out, err := runTool(save)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, line := range strings.Split(out, "\n") {
+			if strings.HasPrefix(line, "#") || (skip != "" && strings.Contains(line, skip)) {
+				continue
+			}
+			all.WriteString(counters.ReplaceAllString(line, "") + "\n")
+		}
+	}
+	return all.String()
+}
+
+var counters = regexp.MustCompile(`\[\d+:\d+\]`)
+
+// The blackhole changes nothing of the firewall but its own table or chain: one of the same name that exists
+// (the caller's) fails it and is left as it was, its rules drop only the one tuple, and lifting it leaves the
+// ruleset as it found it.
+func TestBlackholeChangesOnlyItsOwnRules(t *testing.T) {
+	needRoot(t)
+	tool := firewallTool()
+	if tool == "" {
+		t.Skip("dropping one connection's packets needs nft or iptables")
+	}
+	f := newPathFixture(t)
+	conn, server := f.dial(t, context.Background())
+	other, otherServer := f.dial(t, context.Background())
+	local, remote := conn.LocalAddr().(*stdnet.TCPAddr), conn.RemoteAddr().(*stdnet.TCPAddr)
+	initial := ruleset(t, tool, "")
+	// The caller's own table or chain, of the name the fixture would take.
+	theirs := blackholeName()
+	var create, remove [][]string
+	if tool == "nft" {
+		create = [][]string{{"add", "table", "inet", theirs}, {"add", "chain", "inet", theirs, "own"}, {"add", "rule", "inet", theirs, "own", "tcp", "dport", "9", "drop"}}
+		remove = [][]string{{"delete", "table", "inet", theirs}}
+	} else {
+		create = [][]string{{"-N", theirs}, {"-A", theirs, "-p", "tcp", "--dport", "9", "-j", "DROP"}}
+		remove = [][]string{{"-F", theirs}, {"-X", theirs}}
+	}
+	t.Cleanup(func() {
+		for _, args := range remove {
+			runTool(tool, args...)
+		}
+	})
+	for _, args := range create {
+		if _, err := runTool(tool, args...); err != nil {
+			t.Fatal(err)
+		}
+	}
+	before := ruleset(t, tool, "")
+	if undo, err := dropTuple(tool, theirs, local, remote); err == nil {
+		undo()
+		t.Fatal("the blackhole took a table or chain that existed already for its own")
+	}
+	if got := ruleset(t, tool, ""); got != before {
+		t.Fatalf("a blackhole that failed changed the ruleset:\n%s\nwant:\n%s", got, before)
+	}
+	name := blackholeName()
+	undo, err := dropTuple(tool, name, local, remote)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := ruleset(t, tool, name); got != before {
+		undo()
+		t.Fatalf("the blackhole changed rules outside its own:\n%s\nwant:\n%s", got, before)
+	}
+	if _, err := conn.Write([]byte("x")); err != nil {
+		t.Fatal(err)
+	}
+	server.SetReadDeadline(time.Now().Add(500 * time.Millisecond))
+	if _, err := server.Read(make([]byte, 1)); err == nil {
+		t.Error("the blackholed tuple still delivers")
+	}
+	if !alive(t, other, otherServer) {
+		t.Error("the blackhole dropped another connection to the same server")
+	}
+	if err := undo(); err != nil {
+		t.Fatal(err)
+	}
+	if got := ruleset(t, tool, ""); got != before {
+		t.Fatalf("the ruleset after the blackhole was lifted:\n%s\nwant:\n%s", got, before)
+	}
+	server.SetReadDeadline(time.Now().Add(5 * time.Second))
+	if _, err := server.Read(make([]byte, 1)); err != nil {
+		t.Fatalf("the tuple does not deliver after the blackhole was lifted: %v", err)
+	}
+	for _, args := range remove {
+		if _, err := runTool(tool, args...); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if got := ruleset(t, tool, ""); got != initial {
+		t.Fatalf("the ruleset at the end:\n%s\nwant:\n%s", got, initial)
+	}
+}
+
 // needRoot skips a test that drops packets in its network namespace.
 func needRoot(t *testing.T) {
 	if os.Geteuid() != 0 {
-		t.Skip("dropping one connection's packets needs root: the Linux container runs this as root in its own network namespace")
+		t.Skip("dropping one connection's packets needs root: the Linux container runs this as root")
 	}
 }
 
@@ -247,5 +434,138 @@ func TestSameSourceCheckKeepsAConnectionThatWasOfflineAndCameBack(t *testing.T) 
 	}
 	if !alive(t, conn, server) {
 		t.Fatal("the check ended a connection that came back from a gap")
+	}
+}
+
+// retransmissions reads the socket's retransmission count (TCP_INFO).
+func retransmissions(t *testing.T, conn net.Conn) uint8 {
+	t.Helper()
+	raw, err := conn.(*net.TCPConn).SyscallConn()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var count uint8
+	raw.Control(func(fd uintptr) { count, _, _, _ = peerState(fd) })
+	return count
+}
+
+// A sender whose path died behind the same source some time before the change is already in backoff: its
+// retransmissions come seconds apart, too few for three fresh ones in the check's window. The loss episode
+// keeps the check going and two fresh retransmissions with no ACK end it. A sender in the same backoff whose
+// path comes back right after the change gets its ACK, is kept, and transfers.
+func TestSameSourceCheckEndsABackedOffSenderAndKeepsOneThatRecovers(t *testing.T) {
+	needRoot(t)
+	timeout, window := deadPeerTimeout, deadPeerWindow
+	deadPeerTimeout, deadPeerWindow = 500*time.Millisecond, 2*time.Second
+	t.Cleanup(func() { deadPeerTimeout, deadPeerWindow = timeout, window })
+	f := newPathFixture(t)
+	dead, _ := f.dial(t, context.Background())
+	recovering, server := f.dial(t, context.Background())
+	own := ownSettings(t, recovering)
+	blackhole(t, dead)
+	lift := blackhole(t, recovering)
+	for _, conn := range []net.Conn{dead, recovering} {
+		if _, err := conn.Write([]byte("x")); err != nil { // outstanding, not acknowledged until the path is back
+			t.Fatal(err)
+		}
+	}
+	// Backoff: three retransmissions (loopback's 200 ms timeout: after about 1.4 s), the next ones seconds apart.
+	for deadline := time.Now().Add(10 * time.Second); retransmissions(t, dead) < 3 || retransmissions(t, recovering) < 3; time.Sleep(50 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatalf("retransmissions %d and %d, want 3 each", retransmissions(t, dead), retransmissions(t, recovering))
+		}
+	}
+	pathChanged() // the real routes: loopback, the source the connections have
+	lift()
+	result := make(chan error, 1)
+	go func() { result <- ended(dead, 15*time.Second) }()
+	server.SetReadDeadline(time.Now().Add(8 * time.Second))
+	if _, err := io.ReadFull(server, make([]byte, 1)); err != nil {
+		t.Fatalf("the data of the sender whose path came back did not arrive: %v", err)
+	}
+	if err := <-result; err != nil {
+		t.Errorf("the backed-off sender on a dead path: %v", err)
+	}
+	if !alive(t, recovering, server) {
+		t.Fatal("the check ended a sender whose path came back")
+	}
+	for deadline := time.Now().Add(deadPeerWindow + 2*time.Second); ownSettings(t, recovering) != own; time.Sleep(100 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatalf("settings %+v after the episode ended, want the socket's own %+v", ownSettings(t, recovering), own)
+		}
+	}
+	if !alive(t, recovering, server) {
+		t.Fatal("the check ended a sender whose path came back")
+	}
+}
+
+// hostInterface adds an interface of this test alone (dummy, else veth) with an address of the benchmarking
+// range (198.18.0.0/15) and returns its name and address; the test's end deletes it.
+func hostInterface(t *testing.T) (name string, address stdnet.IP) {
+	t.Helper()
+	if _, err := exec.LookPath("ip"); err != nil {
+		t.Skip("an interface of the test's own needs ip")
+	}
+	pid := os.Getpid()
+	name = fmt.Sprintf("elt%d", pid%1000000)
+	address = stdnet.IPv4(198, 18, byte(pid>>8), byte(pid%250+1))
+	if _, err := runTool("ip", "link", "add", name, "type", "dummy"); err != nil {
+		if _, err := runTool("ip", "link", "add", name, "type", "veth", "peer", "name", name+"p"); err != nil {
+			t.Skip("neither a dummy nor a veth interface: ", err)
+		}
+	}
+	t.Cleanup(func() { runTool("ip", "link", "del", name) })
+	for _, args := range [][]string{{"addr", "add", address.String() + "/32", "dev", name}, {"link", "set", name, "up"}} {
+		if _, err := runTool("ip", args...); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return name, address
+}
+
+// A direct connection to this host's own address on an interface that goes down is still delivered inside
+// the host (the local route stays): the change neither cuts nor checks it. A socket to another host whose
+// source is that address still ends: its packets would leave by another interface with a source nobody
+// answers there.
+func TestPathChangeLeavesSocketsToThisHostOnADownInterface(t *testing.T) {
+	needRoot(t)
+	name, address := hostInterface(t)
+	local := newPathFixtureOn(t, stdnet.JoinHostPort(address.String(), "0"))
+	local.onHost = true
+	conn, server := local.dial(t, context.Background())
+	other, otherServer := local.dial(t, context.Background())
+	remote := newPathFixtureOn(t, stdnet.JoinHostPort(address.String(), "0")) // stands in for another host
+	far, farServer := remote.dial(t, context.Background())
+	for _, c := range []net.Conn{conn, other, far} {
+		if !c.LocalAddr().(*stdnet.TCPAddr).IP.Equal(address) {
+			t.Fatalf("source %v, want the interface's %v", c.LocalAddr(), address)
+		}
+	}
+	own := ownSettings(t, conn)
+	if _, err := runTool("ip", "link", "set", name, "down"); err != nil {
+		t.Fatal(err)
+	}
+	pathChanged() // the real interfaces: the address is on an interface that is down
+	for _, c := range []struct {
+		conn   net.Conn
+		server stdnet.Conn
+	}{{conn, server}, {other, otherServer}} {
+		if !alive(t, c.conn, c.server) {
+			t.Fatal("a network change ended a connection to this host's own address")
+		}
+		if _, err := c.server.Write([]byte("y")); err != nil {
+			t.Fatal(err)
+		}
+		c.conn.SetReadDeadline(time.Now().Add(time.Second))
+		if _, err := io.ReadFull(c.conn, make([]byte, 1)); err != nil {
+			t.Fatalf("a connection to this host's own address stopped receiving: %v", err)
+		}
+	}
+	if got := ownSettings(t, conn); got != own {
+		t.Fatalf("settings %+v on a connection to this host's own address, want its own %+v", got, own)
+	}
+	endedSoon(t, farServer)
+	if err := ended(far, time.Second); err != nil {
+		t.Fatalf("the socket to another host whose source went down: %v", err)
 	}
 }
