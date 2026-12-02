@@ -13,6 +13,8 @@ const (
 	tcpKeepIdle        = unix.TCP_KEEPIDLE
 	tcpRetransmitLimit = unix.TCP_USER_TIMEOUT
 	deadPeerMonitored  = true
+	// Elarni: a socket on the same source gets checkSameSource, which TCP_INFO and keepalives decide.
+	sameSourceChecked = true
 )
 
 // peerState reads the socket's TCP state for silentPeer.
@@ -25,3 +27,28 @@ func peerState(fd uintptr) (retransmits, probes uint8, sinceAck time.Duration, o
 }
 
 func retransmitLimitValue() int { return 0 } // not set, see deadPeerMonitored
+
+// peerWatch reads the TCP state for a check: silentPeer for checkMoved, freshEvidence for checkSameSource.
+type peerWatch struct {
+	kind  checkKind
+	fresh freshEvidence
+}
+
+func newPeerWatch(fd uintptr, kind checkKind) peerWatch {
+	w := peerWatch{kind: kind, fresh: freshEvidence{since: time.Now()}}
+	if retransmits, probes, _, ok := peerState(fd); ok {
+		w.fresh.retransmits, w.fresh.probes = retransmits, probes
+	}
+	return w
+}
+
+func (w *peerWatch) silent(fd uintptr, timeout time.Duration, now time.Time) bool {
+	retransmits, probes, sinceAck, ok := peerState(fd)
+	if !ok {
+		return false
+	}
+	if w.kind == checkMoved {
+		return silentPeer(retransmits, probes, sinceAck, timeout)
+	}
+	return w.fresh.silent(retransmits, probes, sinceAck, timeout, now)
+}

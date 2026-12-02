@@ -10,6 +10,7 @@ import (
 	"weak"
 
 	"github.com/xtls/xray-core/common/errors"
+	"github.com/xtls/xray-core/common/net"
 )
 
 // Elarni: the TCP sockets the system dialer opened, so that a network change ends the ones it left
@@ -33,10 +34,29 @@ type pathSocket struct {
 
 // deadPeerCheck is the dead-peer check of one socket: the socket's own settings, and when they come back.
 type deadPeerCheck struct {
+	kind    checkKind
 	saved   deadPeerSettings
 	until   time.Time
 	timeout time.Duration
+	watch   peerWatch // what the check reads of the socket's TCP state; only its watcher uses it
 }
+
+// checkKind tells the two dead-peer checks apart.
+type checkKind int
+
+const (
+	// checkMoved: a new socket of the same dial would leave from another source, so the socket was left on
+	// another network, which may be dead: the short settings, a bounded retransmission where the system
+	// can bound it without ending a live peer.
+	checkMoved checkKind = iota
+	// checkSameSource (Elarni): a new socket would leave from the socket's own source, so its path is most
+	// likely the one that worked, but it may have died behind that source (a NAT that dropped the mapping, a
+	// gateway that failed over): a check that cannot end a live peer, judged only by what the socket's TCP
+	// state shows after it began. Keepalives find an idle receiver's dead peer; a sender's is found where the
+	// system tells its retransmissions (Linux, Android, Windows: sameSourceChecked), else by the system's own
+	// retransmission limit.
+	checkSameSource
+)
 
 var pathSockets struct {
 	sync.Mutex
@@ -57,6 +77,8 @@ const (
 	deadPeerIdle  = 2 * time.Second
 	deadPeerCount = 3
 	deadPeerPoll  = time.Second
+	// The keepalive interval of checkSameSource: an idle receiver's dead peer ends after 2 + 3 x 1 s.
+	deadPeerSameSourceInterval = time.Second
 )
 
 var (
@@ -306,8 +328,10 @@ func runPathChecks() {
 }
 
 // checkPathSockets runs after a network change: a socket whose source address is gone ends at once, one
-// whose server a new socket would now reach from another address, or not at all, gets a dead-peer check, the
-// others stay.
+// whose server a new socket would now reach from another address gets a dead-peer check, one whose server no
+// route reaches now is held with its own settings until a change with a route judges it (Elarni), and one
+// whose source a new socket would get too gets the check that cannot end a live peer where the system tells
+// enough (sameSourceChecked), else it stays as it is.
 func checkPathSockets(sockets []*pathSocket) {
 	if len(sockets) == 0 {
 		return
@@ -323,7 +347,7 @@ func checkPathSockets(sockets []*pathSocket) {
 		err    error
 	}
 	probes := map[probeKey]probed{}
-	var cut, checked int
+	var cut, checked, offline int
 	for _, s := range sockets {
 		conn := s.open()
 		if conn == nil {
@@ -344,20 +368,32 @@ func checkPathSockets(sockets []*pathSocket) {
 			result.source, result.err = probeSource(s)
 			probes[key] = result
 		}
-		if result.err == nil && sameSource(result.source, s.local) {
+		if result.err != nil {
+			// A probe that failed for another reason than a missing route (no descriptor left, a controller
+			// refusing) tells nothing of the path.
+			if !noRoute(result.err) {
+				continue
+			}
+			// Elarni: no route at all, the seconds without any network. Nothing can answer a check now, and
+			// the socket may carry on with its tuple once a network is back: it is held as offline with its
+			// own settings (a check that runs ends), and the next change with a route judges it afresh.
+			s.disarm(conn)
+			offline++
 			continue
 		}
-		// A probe that failed for another reason than a missing route (no descriptor left, a controller
-		// refusing) tells nothing of the path.
-		if result.err != nil && !noRoute(result.err) {
-			continue
+		kind := checkMoved
+		if sameSource(result.source, s.local) {
+			if !sameSourceChecked {
+				continue
+			}
+			kind = checkSameSource
 		}
-		if s.checkDeadPeer(conn) {
+		if s.checkDeadPeer(conn, kind) {
 			checked++
 		}
 	}
-	if cut != 0 || checked != 0 {
-		errors.LogInfo(context.Background(), "network change: ended ", cut, " connections whose address is gone, checking ", checked, " left on another network")
+	if cut != 0 || checked != 0 || offline != 0 {
+		errors.LogInfo(context.Background(), "network change: ended ", cut, " connections whose address is gone, checking ", checked, ", holding ", offline, " without a route")
 	}
 }
 
@@ -372,34 +408,70 @@ func (s *pathSocket) cut(conn *stdnet.TCPConn) {
 	conn.Close()
 }
 
-// checkDeadPeer arms the dead-peer check, or renews the one that runs, and reports whether it did.
-func (s *pathSocket) checkDeadPeer(conn *stdnet.TCPConn) bool {
+// checkDeadPeer arms the dead-peer check of kind, or renews the one that runs, and reports whether it did.
+func (s *pathSocket) checkDeadPeer(conn *stdnet.TCPConn, kind checkKind) bool {
 	pathSockets.Lock()
 	defer pathSockets.Unlock()
 	until := time.Now().Add(deadPeerWindow)
-	if s.check != nil {
-		s.check.until = until // the path may have died only now; the saved settings stay the socket's own
-		return true
+	if check := s.check; check != nil {
+		switch {
+		case check.kind == kind:
+			check.until = until // the path may have died only now; the saved settings stay the socket's own
+			return true
+		case kind == checkSameSource:
+			return false // a check of a socket left on another network runs out as it did
+		}
+		// The socket's source was a new socket's at an earlier change; now it is not: its own settings
+		// back, then the check of a socket left on another network.
+		s.disarmLocked(conn)
 	}
 	raw, err := conn.SyscallConn()
 	if err != nil {
 		return false
 	}
-	var saved deadPeerSettings
-	armErr := raw.Control(func(fd uintptr) { saved, err = armDeadPeer(fd) })
+	check := &deadPeerCheck{kind: kind, until: until, timeout: deadPeerTimeout}
+	armErr := raw.Control(func(fd uintptr) {
+		if check.saved, err = armDeadPeer(fd, kind); err == nil {
+			check.watch = newPeerWatch(fd, kind)
+		}
+	})
 	if armErr != nil || err != nil {
 		return false
 	}
-	s.check = &deadPeerCheck{saved: saved, until: until, timeout: deadPeerTimeout}
-	go s.watchDeadPeer(s.check)
+	s.check = check
+	go s.watchDeadPeer(check)
 	return true
 }
 
+// disarm ends the check that runs, if one does, and puts the socket's own settings back.
+func (s *pathSocket) disarm(conn *stdnet.TCPConn) {
+	pathSockets.Lock()
+	defer pathSockets.Unlock()
+	s.disarmLocked(conn)
+}
+
+// disarmLocked is disarm under pathSockets. The check's watcher sees that it no longer runs and stops.
+func (s *pathSocket) disarmLocked(conn *stdnet.TCPConn) {
+	check := s.check
+	if check == nil {
+		return
+	}
+	s.check = nil
+	if raw, err := conn.SyscallConn(); err == nil {
+		raw.Control(func(fd uintptr) { check.saved.restore(fd) })
+	}
+}
+
 // watchDeadPeer ends the check when its window ends or the socket closes, and, where the check reads the TCP
-// state, ends the socket whose peer went silent.
+// state, ends the socket whose peer went silent. It stops when the check was disarmed or replaced, which put
+// the settings back.
 func (s *pathSocket) watchDeadPeer(check *deadPeerCheck) {
 	for {
 		pathSockets.Lock()
+		if s.check != check {
+			pathSockets.Unlock()
+			return
+		}
 		wait := time.Until(check.until)
 		if wait <= 0 {
 			s.check = nil
@@ -416,14 +488,22 @@ func (s *pathSocket) watchDeadPeer(check *deadPeerCheck) {
 		conn := s.open()
 		if conn == nil {
 			pathSockets.Lock()
-			s.check = nil
+			if s.check == check {
+				s.check = nil
+			}
 			pathSockets.Unlock()
 			return
 		}
-		if deadPeerMonitored && s.silent(conn, check.timeout) {
+		if s.silent(conn, check) {
 			pathSockets.Lock()
-			s.check = nil
+			current := s.check == check
+			if current {
+				s.check = nil
+			}
 			pathSockets.Unlock()
+			if !current {
+				return // disarmed while the state was read: the route went, the socket waits for it
+			}
 			errors.LogInfo(context.Background(), "network change: ended a connection whose server stopped answering")
 			s.cut(conn)
 			return
@@ -431,17 +511,14 @@ func (s *pathSocket) watchDeadPeer(check *deadPeerCheck) {
 	}
 }
 
-func (s *pathSocket) silent(conn *stdnet.TCPConn, timeout time.Duration) bool {
+// silent reads the socket's TCP state for its check.
+func (s *pathSocket) silent(conn *stdnet.TCPConn, check *deadPeerCheck) bool {
 	raw, err := conn.SyscallConn()
 	if err != nil {
 		return false
 	}
 	silent := false
-	raw.Control(func(fd uintptr) {
-		if retransmits, probes, sinceAck, ok := peerState(fd); ok {
-			silent = silentPeer(retransmits, probes, sinceAck, timeout)
-		}
-	})
+	raw.Control(func(fd uintptr) { silent = check.watch.silent(fd, check.timeout, time.Now()) })
 	return silent
 }
 
@@ -450,4 +527,86 @@ func (s *pathSocket) silent(conn *stdnet.TCPConn, timeout time.Duration) bool {
 // check's timeout. A live peer that keeps its window shut answers each window probe, which clears the count.
 func silentPeer(retransmits, probes uint8, sinceAck, timeout time.Duration) bool {
 	return sinceAck >= timeout && (retransmits >= 3 || probes >= 2)
+}
+
+// freshEvidence is silentPeer for checkSameSource (Linux, Android), from what happened after the check
+// began: the retransmissions a gap without any route left unanswered, before the route came back, are not
+// evidence against the peer, nor is the time since its last ACK before the check.
+type freshEvidence struct {
+	since               time.Time
+	retransmits, probes uint8 // the system's counts when the check began
+}
+
+func (e *freshEvidence) silent(retransmits, probes uint8, sinceAck, timeout time.Duration, now time.Time) bool {
+	// An ACK clears the system's counts: all that follows is fresh.
+	if retransmits < e.retransmits {
+		e.retransmits = 0
+	}
+	if probes < e.probes {
+		e.probes = 0
+	}
+	return silentPeer(retransmits-e.retransmits, probes-e.probes, min(sinceAck, now.Sub(e.since)), timeout)
+}
+
+// senderSample is what Windows tells of a socket's sending (SIO_TCP_INFO).
+type senderSample struct {
+	bytesIn  uint64 // received from the peer
+	acked    int64  // sent and acknowledged: bytes out, less those retransmitted and those in flight
+	inFlight uint32 // sent and not acknowledged
+	window   uint32 // the peer's receive window
+	dupAcks  uint32 // duplicate ACKs received
+	timeouts uint32 // retransmission timeout episodes
+}
+
+// senderEvidence decides for checkSameSource on Windows that a sender's peer is gone: data in flight, a
+// retransmission timeout episode since the check began, and no sign of the peer (an ACK that acknowledges
+// data, a duplicate ACK, data received) for the check's timeout. A peer that keeps its window shut (a
+// window of 0) is never judged: the system's window probes keep it. An idle receiver has nothing in
+// flight: its keepalives decide. Where none of this can be read, a sender waits for the system's own
+// retransmission limit.
+type senderEvidence struct {
+	last     senderSample
+	timeouts uint32    // when the check began
+	heard    time.Time // the check's start, then the last sample that showed the peer
+}
+
+func (e *senderEvidence) stalled(now senderSample, timeout time.Duration, at time.Time) bool {
+	if now.bytesIn != e.last.bytesIn || now.acked > e.last.acked || now.dupAcks != e.last.dupAcks {
+		e.heard = at
+	}
+	e.last = now
+	return now.inFlight > 0 && now.window > 0 && now.timeouts != e.timeouts && at.Sub(e.heard) >= timeout
+}
+
+// StreamRouteState returns how to read the route state of conn's TCP socket, one the system dialer opened
+// (through wrappers that report its addresses, such as TLS): a socket of the same dial, to the same server
+// from the same source with the same options, the probe the socket's own check after a change takes.
+// Unknown for a connection the system dialer did not open (a dialer proxy). Elarni: XHTTP/2's connection
+// check waits through a gap without any network, as its TCP socket does.
+func StreamRouteState(conn stdnet.Conn) func() RouteState {
+	unknown := func() RouteState { return RouteUnknown }
+	local, _ := conn.LocalAddr().(*stdnet.TCPAddr)
+	remote, _ := conn.RemoteAddr().(*stdnet.TCPAddr)
+	if local == nil || remote == nil {
+		return unknown
+	}
+	var found *pathSocket
+	pathSockets.Lock()
+	for s := range pathSockets.all {
+		if s.local.Port == local.Port && s.remote.Port == remote.Port && s.local.IP.Equal(local.IP) && s.remote.IP.Equal(remote.IP) && s.open() != nil {
+			found = s
+			break
+		}
+	}
+	pathSockets.Unlock()
+	if found == nil {
+		return unknown
+	}
+	server := &stdnet.UDPAddr{IP: found.remote.IP, Port: found.remote.Port, Zone: found.remote.Zone}
+	var src net.Address
+	if found.bound != nil {
+		src = net.IPAddress(found.bound.IP)
+	}
+	sockopt := found.sockopt
+	return func() RouteState { return RouteStateOf(server, src, sockopt) }
 }

@@ -7,6 +7,7 @@ import (
 	goerrors "errors"
 	"io"
 	stdnet "net"
+	"runtime"
 	"syscall"
 	"testing"
 	"time"
@@ -185,42 +186,89 @@ func TestPathChangeEndsSocketWhoseAddressIsGone(t *testing.T) {
 }
 
 // Android reports a change at every tunnel start, Linux and Windows at each resume: a socket on the
-// path a new one would take is left alone, with its own settings.
+// path a new one would take is not cut. Its path may still have died behind the same source (a NAT that
+// dropped the mapping, a gateway that failed over), so on Linux, Android and Windows it gets the check
+// that cannot cut a live peer for the window, and its own settings back after it; Apple systems leave it
+// alone.
 func TestPathChangeKeepsSocketOnTheSamePath(t *testing.T) {
+	window := deadPeerWindow
+	deadPeerWindow = 500 * time.Millisecond
+	t.Cleanup(func() { deadPeerWindow = window })
 	f := newPathFixture(t)
 	conn, server := f.dial(t, context.Background())
-	before := retransmitLimit(t, conn)
+	own := ownSettings(t, conn)
 	pathChanged() // the real system: loopback is up and stays the path to the server
-	if !alive(t, conn, server) {
-		t.Fatal("a network change ended a socket on the same path")
-	}
-	if after := retransmitLimit(t, conn); after != before {
-		t.Fatalf("retransmission limit %d -> %d on a socket whose path did not change", before, after)
-	}
-	if got := keepAliveIdle(t, conn); got != 45 {
-		t.Fatalf("keepalive idle %d s on a socket whose path did not change, want the dialer's 45", got)
-	}
+	expectSameSourceCheck(t, conn, server, own)
 	if !tracked(conn) {
 		t.Fatal("a live socket left the set")
 	}
 }
 
 // A socket bound to its source (sendThrough) keeps that source whatever the routes say: a new socket of
-// the same dial gets it too, so the socket stays on the path of a new one.
+// the same dial gets it too, so the socket stays on the path of a new one, with the same check.
 func TestPathChangeKeepsSocketBoundToItsSource(t *testing.T) {
 	if probe, err := stdnet.ListenPacket("udp4", "127.0.0.2:0"); err != nil {
 		t.Skip("this system has no 127.0.0.2: ", err)
 	} else {
 		probe.Close()
 	}
+	window := deadPeerWindow
+	deadPeerWindow = 500 * time.Millisecond
+	t.Cleanup(func() { deadPeerWindow = window })
 	f := newPathFixture(t)
 	conn, server := f.dialFrom(t, context.Background(), net.ParseAddress("127.0.0.2"))
+	own := ownSettings(t, conn)
 	pathChanged() // the real system: a socket to 127.0.0.1 not bound to its source gets 127.0.0.1
-	if got := keepAliveIdle(t, conn); got != 45 {
-		t.Fatalf("keepalive idle %d s on a socket bound to its source, want the dialer's 45", got)
+	expectSameSourceCheck(t, conn, server, own)
+}
+
+// socketSettings are what the dead-peer checks change on a socket.
+type socketSettings struct{ idle, interval, count, limit int }
+
+func ownSettings(t *testing.T, conn net.Conn) socketSettings {
+	t.Helper()
+	return socketSettings{keepAliveIdle(t, conn), keepAliveInterval(t, conn), keepAliveCount(t, conn), retransmitLimit(t, conn)}
+}
+
+// sameSourceCheckArmed tells whether this system gives a socket left on the same source the check that
+// cannot cut a live peer: Linux, Android and Windows do; Apple systems leave it alone.
+var sameSourceCheckArmed = runtime.GOOS != "darwin" && runtime.GOOS != "ios"
+
+// expectSameSourceCheck asserts the check of a socket whose source a new socket would get too, right after
+// the change: keepalive 2 s, then every 1 s, 3 times, the retransmission limit the socket's own; the live
+// peer is not cut through the window, and the socket's own settings are back after it. Apple systems
+// change nothing.
+func expectSameSourceCheck(t *testing.T, conn net.Conn, server stdnet.Conn, own socketSettings) {
+	t.Helper()
+	if got := ownSettings(t, conn); !sameSourceCheckArmed {
+		if got.idle != 45 {
+			t.Fatalf("keepalive idle %d s on a socket whose path did not change, want the dialer's 45", got.idle)
+		}
+		if got != own {
+			t.Fatalf("settings %+v on a socket whose path did not change, want its own %+v", got, own)
+		}
+	} else if want := (socketSettings{int(deadPeerIdle.Seconds()), 1, deadPeerCount, own.limit}); got != want {
+		t.Fatalf("settings %+v during the check of a socket on the same source, want %+v (its own %+v)", got, want, own)
 	}
 	if !alive(t, conn, server) {
-		t.Fatal("a network change ended a socket bound to its source")
+		t.Fatal("a network change ended a socket on the same path")
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		if !alive(t, conn, server) {
+			t.Fatal("the check ended a live socket on the same path")
+		}
+		got := ownSettings(t, conn)
+		if got == own {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("settings %+v after the check's window, want the socket's own %+v", got, own)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if own.idle != 45 {
+		t.Fatalf("keepalive idle %d s after the check, want the dialer's 45", own.idle)
 	}
 }
 
@@ -286,25 +334,75 @@ func TestPathChangeChecksSocketLeftOnAnotherNetwork(t *testing.T) {
 	}
 }
 
-// A probe that fails for want of a route says the path is gone; one that fails for another reason (no
+// A probe that finds no route at all says the network is gone for now (Wi-Fi off, mobile data not up
+// yet): the socket is held with its own settings, since it may carry on with the same tuple once a
+// network is back, and no check runs while nothing can answer it. The next change with a route judges it:
+// from another source it gets the dead-peer check of a socket left on another network, from the same one
+// the check that cannot cut a live peer (not on Apple systems). A probe that fails for another reason (no
 // descriptor left, a controller refusing) says nothing, and a live socket keeps its settings.
-func TestPathChangeChecksSocketOnlyWhenTheProbeFindsNoRoute(t *testing.T) {
+func TestPathChangeHoldsASocketWithoutARoute(t *testing.T) {
+	window := deadPeerWindow
+	deadPeerWindow = 500 * time.Millisecond
+	t.Cleanup(func() { deadPeerWindow = window })
 	for _, c := range []struct {
-		name    string
-		err     error
-		checked bool
+		name string
+		err  error
+		then stdnet.IP // the source a new socket gets at the next change, or nil
 	}{
-		{"no route", noRouteError, true},
-		{"no descriptor", syscall.EMFILE, false},
+		{"no route, then another source", noRouteError, stdnet.IPv4(192, 0, 2, 7)},
+		{"no route, then the same source", noRouteError, stdnet.IPv4(127, 0, 0, 1)},
+		{"no descriptor", syscall.EMFILE, nil},
 	} {
 		f := newPathFixture(t)
-		conn, _ := f.dial(t, context.Background())
+		conn, server := f.dial(t, context.Background())
+		own := ownSettings(t, conn)
 		network(t, localAddresses{listed: true, up: map[string]bool{"127.0.0.1": true}}, false, nil)
 		probeFails(&stdnet.OpError{Op: "dial", Net: "udp", Err: &osSyscallError{c.err}})
 		pathChanged()
-		if checked := keepAliveIdle(t, conn) == int(deadPeerIdle.Seconds()); checked != c.checked {
-			t.Errorf("%s: dead-peer check %v, want %v", c.name, checked, c.checked)
+		if got := ownSettings(t, conn); got != own || got.idle != 45 {
+			t.Fatalf("%s: settings %+v after the change, want the socket's own %+v with the dialer's 45 s keepalive", c.name, got, own)
 		}
+		if !alive(t, conn, server) {
+			t.Fatalf("%s: a socket without a route was ended", c.name)
+		}
+		if c.then == nil {
+			continue
+		}
+		network(t, localAddresses{listed: true, up: map[string]bool{"127.0.0.1": true}}, false, c.then)
+		pathChanged() // the route is back
+		if !c.then.Equal(stdnet.IPv4(127, 0, 0, 1)) {
+			armedLimit := deadPeerLimit()
+			if deadPeerMonitored {
+				armedLimit = own.limit // the system's limit would also end a live peer that keeps its window shut
+			}
+			if got, want := ownSettings(t, conn), (socketSettings{int(deadPeerIdle.Seconds()), int(deadPeerIdle.Seconds()), deadPeerCount, armedLimit}); got != want {
+				t.Fatalf("%s: settings %+v once the route is back, want the dead-peer check's %+v", c.name, got, want)
+			}
+			continue
+		}
+		expectSameSourceCheck(t, conn, server, own)
+	}
+}
+
+// A check that runs when the route goes too (the network that answered the change left as well) would end
+// the socket by its short keepalive in the gap, where nothing can answer: the socket's own settings come
+// back at once, and the next change with a route starts a check afresh.
+func TestPathChangeDisarmsTheCheckWhenTheRouteGoes(t *testing.T) {
+	f := newPathFixture(t)
+	conn, server := f.dial(t, context.Background())
+	own := ownSettings(t, conn)
+	network(t, localAddresses{listed: true, up: map[string]bool{"127.0.0.1": true}}, false, stdnet.IPv4(192, 0, 2, 7))
+	pathChanged()
+	if got := keepAliveIdle(t, conn); got != int(deadPeerIdle.Seconds()) {
+		t.Fatalf("keepalive idle %d s: the check did not start", got)
+	}
+	probeFails(&stdnet.OpError{Op: "dial", Net: "udp", Err: &osSyscallError{noRouteError}})
+	pathChanged()
+	if got := ownSettings(t, conn); got != own {
+		t.Fatalf("settings %+v once the route went, want the socket's own %+v", got, own)
+	}
+	if !alive(t, conn, server) {
+		t.Fatal("a socket without a route was ended")
 	}
 }
 
@@ -502,6 +600,68 @@ func TestSilentPeer(t *testing.T) {
 		{"one lost segment", 1, 0, 7 * time.Second, false},
 	} {
 		if got := silentPeer(c.retransmits, c.probes, c.sinceAck, 6*time.Second); got != c.dead {
+			t.Errorf("%s: dead %v, want %v", c.name, got, c.dead)
+		}
+	}
+}
+
+// The same source's check on Linux and Android judges a peer by what happened after the check began: a gap
+// without any route left retransmissions nothing could answer, and the last ACK long ago.
+func TestFreshEvidence(t *testing.T) {
+	start := time.Unix(1000, 0)
+	for _, c := range []struct {
+		name                string
+		base                [2]uint8 // retransmits, probes when the check began
+		retransmits, probes uint8
+		sinceAck, after     time.Duration
+		dead                bool
+	}{
+		{"retransmissions of the gap only", [2]uint8{5, 0}, 5, 0, 20 * time.Second, 7 * time.Second, false},
+		{"one fresh retransmission after the gap", [2]uint8{5, 0}, 6, 0, 20 * time.Second, 7 * time.Second, false},
+		{"three fresh retransmissions unanswered", [2]uint8{5, 0}, 8, 0, 20 * time.Second, 7 * time.Second, true},
+		{"three fresh, but too soon after the check began", [2]uint8{0, 0}, 3, 0, 20 * time.Second, 3 * time.Second, false},
+		{"keepalives unanswered", [2]uint8{0, 0}, 0, 2, 40 * time.Second, 7 * time.Second, true},
+		{"an ACK since, then retransmissions", [2]uint8{5, 0}, 3, 0, 7 * time.Second, 8 * time.Second, true},
+		{"an ACK just now", [2]uint8{0, 0}, 3, 0, time.Second, 8 * time.Second, false},
+		{"a live peer with its window shut", [2]uint8{0, 0}, 0, 1, 25 * time.Second, 25 * time.Second, false},
+	} {
+		e := freshEvidence{since: start, retransmits: c.base[0], probes: c.base[1]}
+		if got := e.silent(c.retransmits, c.probes, c.sinceAck, 6*time.Second, start.Add(c.after)); got != c.dead {
+			t.Errorf("%s: dead %v, want %v", c.name, got, c.dead)
+		}
+	}
+}
+
+// The same source's check of a sender on Windows: data in flight, a retransmission timeout since the check
+// began, and no sign of the peer for the check's timeout.
+func TestSenderEvidence(t *testing.T) {
+	start := time.Unix(1000, 0)
+	base := senderSample{bytesIn: 100, acked: 5000, inFlight: 1000, window: 65535, timeouts: 2}
+	for _, c := range []struct {
+		name  string
+		then  func(s *senderSample)
+		after time.Duration
+		dead  bool
+	}{
+		{"a timeout, nothing heard", func(s *senderSample) { s.timeouts++ }, 7 * time.Second, true},
+		{"nothing heard, no timeout since the check began", func(s *senderSample) {}, 7 * time.Second, false},
+		{"a timeout, too soon", func(s *senderSample) { s.timeouts++ }, 3 * time.Second, false},
+		{"a timeout, then an ACK", func(s *senderSample) { s.timeouts++; s.acked += 500; s.inFlight -= 500 }, 7 * time.Second, false},
+		{"a timeout, then a duplicate ACK", func(s *senderSample) { s.timeouts++; s.dupAcks++ }, 7 * time.Second, false},
+		{"a timeout, then data from the peer", func(s *senderSample) { s.timeouts++; s.bytesIn++ }, 7 * time.Second, false},
+		{"a retransmission is not a sign of the peer", func(s *senderSample) { s.timeouts++; s.acked -= 1000 }, 7 * time.Second, true},
+		{"nothing in flight: keepalives decide", func(s *senderSample) { s.timeouts++; s.inFlight = 0 }, 7 * time.Second, false},
+		{"a live peer with its window shut", func(s *senderSample) { s.timeouts++; s.window = 0 }, 7 * time.Second, false},
+	} {
+		now := base
+		c.then(&now)
+		last := base
+		if now.inFlight == 0 {
+			last.inFlight, last.acked = 0, base.acked+int64(base.inFlight) // acknowledged before the check began
+			now.acked = last.acked
+		}
+		e := senderEvidence{last: last, timeouts: base.timeouts, heard: start}
+		if got := e.stalled(now, 6*time.Second, start.Add(c.after)); got != c.dead {
 			t.Errorf("%s: dead %v, want %v", c.name, got, c.dead)
 		}
 	}

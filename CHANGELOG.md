@@ -25,6 +25,11 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
   network instead of sending into the lost one until they time out, and a direct UDP flow (a call,
   a game) starts again on the new adapter with its next packet. A connection on an adapter that
   still works stays where it is.
+- VLESS, Trojan and other TCP connections, and XHTTP over HTTP/2, now wait through the seconds
+  without any network and go on when the same network comes back, instead of being ended in the
+  gap. On Windows, Linux and Android, a connection that a network change left dead behind the same
+  address (a router that restarted, a provider that switched its public address) ends within
+  seconds instead of minutes; a working one is never cut, even when its server is slow to read.
 
 ## 0.6.6 - 2026-11-30
 

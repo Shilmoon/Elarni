@@ -17,12 +17,19 @@ func isNoRoute(err error) bool {
 	return goerrors.Is(err, syscall.ENETUNREACH) || goerrors.Is(err, syscall.EHOSTUNREACH) || goerrors.Is(err, syscall.EADDRNOTAVAIL)
 }
 
-const deadPeerMonitored = false
+const (
+	deadPeerMonitored = false
+	sameSourceChecked = false
+)
 
-func peerState(uintptr) (retransmits, probes uint8, sinceAck time.Duration, ok bool) { return }
-
-func armDeadPeer(uintptr) (deadPeerSettings, error) {
+func armDeadPeer(uintptr, checkKind) (deadPeerSettings, error) {
 	return deadPeerSettings{}, goerrors.ErrUnsupported
 }
 
 func (deadPeerSettings) restore(uintptr) {}
+
+type peerWatch struct{}
+
+func newPeerWatch(uintptr, checkKind) peerWatch { return peerWatch{} }
+
+func (*peerWatch) silent(uintptr, time.Duration, time.Time) bool { return false }
