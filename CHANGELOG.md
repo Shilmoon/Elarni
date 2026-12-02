@@ -13,7 +13,8 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
   6 seconds. On macOS and the iPhone this starts after the 6 seconds the app lets a new network
   settle.
 - Apps that use the system proxy now see a connection that a network change cut as dropped, not as
-  finished, so a cut download ends with an error instead of looking complete.
+  finished, so a cut download ends with an error instead of looking complete. With multiplexing on,
+  a reply the server reports as failed also ends with an error.
 
 ## 0.6.6 - 2026-11-30
 

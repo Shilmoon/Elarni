@@ -206,9 +206,6 @@ func (s *Session) end(locked, interrupted bool) error {
 		return nil
 	}
 	s.closed = true
-	if s.done != nil {
-		s.done.Close()
-	}
 	if s.XUDP == nil {
 		common.Interrupt(s.input)
 		if interrupted {
@@ -216,7 +213,15 @@ func (s *Session) end(locked, interrupted bool) error {
 		} else {
 			common.Close(s.output)
 		}
+		// Elarni: the output ends before the dispatch waiter wakes; woken first, the inbound would close the
+		// app's socket with a FIN before an interrupted output could reset it.
+		if s.done != nil {
+			s.done.Close()
+		}
 	} else {
+		if s.done != nil {
+			s.done.Close()
+		}
 		// Stop existing handle(), then trigger writer.Close().
 		// Note that s.output may be dispatcher.SizeStatWriter.
 		s.input.(*pipe.Reader).ReturnAnError(io.EOF)
