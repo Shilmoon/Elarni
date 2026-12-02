@@ -474,15 +474,17 @@ func createHTTPClient(releaseCtx context.Context, dest net.Destination, streamSe
 			var pktConn net.PacketConn
 			var udpAddr net.Addr
 			route := func() internet.RouteState { return internet.RouteUnknown } // a final mask may go elsewhere
+			// Elarni: QUIC carries on from another interface: after a network change the socket may move there.
+			socketCtx := internet.ContextWithMovableSocket(ctx)
 			if streamSettings.FinalMask != nil {
-				conn, err := streamSettings.FinalMask.DialUDP(ctx, dest)
+				conn, err := streamSettings.FinalMask.DialUDP(socketCtx, dest)
 				if err != nil {
 					return nil, errors.New("failed to dial to dest").Base(err)
 				}
 				pktConn = conn.(*net.PacketConnWrapper).PacketConn
 				udpAddr = conn.RemoteAddr()
 			} else {
-				conn, err := internet.DialSystem(ctx, dest, streamSettings.SocketSettings)
+				conn, err := internet.DialSystem(socketCtx, dest, streamSettings.SocketSettings)
 				if err != nil {
 					return nil, errors.New("failed to dial to dest").Base(err)
 				}

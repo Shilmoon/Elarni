@@ -54,12 +54,14 @@ func OnSocketPathChange(f func()) (remove func()) {
 }
 
 // SocketPathChanged runs the functions registered with OnSocketPathChange, after forgetting
-// which address of each UDP server name answered last and asking for the check that ends the TCP
-// sockets left on a gone path (Elarni), which runs on its own.
+// which address of each UDP server name answered last, asking for the check that ends the TCP
+// sockets left on a gone path, which runs on its own, and moving the UDP sockets whose interface
+// no longer reaches their server where an embedder moves them (Elarni).
 func SocketPathChanged() {
 	pathGeneration.Add(1)
 	forgetUDPWorking()
 	requestPathCheck(nil)
+	movePacketSockets()
 	socketPathListeners.Lock()
 	listeners := make([]func(), 0, len(socketPathListeners.all))
 	for _, f := range socketPathListeners.all {
@@ -166,6 +168,7 @@ func (d *DefaultSystemDialer) Dial(ctx context.Context, src net.Address, dest ne
 		}
 		var lc net.ListenConfig
 		lc.Control = udpControl(ctx, destAddr, sockopt)
+		generation := pathGeneration.Load()
 		packetConn, err := lc.ListenPacket(ctx, srcAddr.Network(), srcAddr.String())
 		var bindErr *BindError
 		if err != nil && runtime.GOOS == "windows" && goerrors.As(err, &bindErr) {
@@ -179,6 +182,10 @@ func (d *DefaultSystemDialer) Dial(ctx context.Context, src net.Address, dest ne
 		}
 		packetConn, err = ensureUDPSendCapacity(packetConn, err)
 		if err != nil {
+			return nil, err
+		}
+		// Elarni: an embedder that binds sockets to an interface moves them after a network change.
+		if err := trackPacketSocket(ctx, packetConn, destAddr, src, sockopt, generation); err != nil {
 			return nil, err
 		}
 		return &net.PacketConnWrapper{
