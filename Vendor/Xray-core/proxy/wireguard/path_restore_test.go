@@ -252,6 +252,100 @@ func TestWireGuardRebindKeepsAHeldFlow(t *testing.T) {
 	})
 }
 
+// withPacketMover installs a stub internet.MovePacketSocket, as the Windows core installs its own beside
+// RequiredSocketController, for the rest of the test. The stub keeps every socket where it is, as the
+// mover keeps one whose adapter still routes its server, also when another adapter is preferred now. It
+// counts the movable sockets to endpoint it was handed. Call it before the scene, so that the handler
+// closes before the hook is restored.
+func withPacketMover(t *testing.T, endpoint func() string) *atomic.Int32 {
+	t.Helper()
+	var handed atomic.Int32
+	previous := internet.MovePacketSocket
+	internet.MovePacketSocket = func(dest *net.UDPAddr, _ syscall.RawConn, movable bool) (moved, lost bool) {
+		if movable && dest.String() == endpoint() {
+			handed.Add(1)
+		}
+		return false, false
+	}
+	t.Cleanup(func() { internet.MovePacketSocket = previous })
+	return &handed
+}
+
+// socket returns the bind's open socket and the generation Open gave it.
+func (s *restoreScene) socket() (net.PacketConn, uint64) {
+	b := s.handler.bind
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.PacketConn, b.generation
+}
+
+// Regression (review-2 finding 9): where the platform moves UDP sockets itself (Windows), each change
+// still rebound an up device, closing its socket on adapter A, which the platform kept because A still
+// routes the peer, and opening one on the now-preferred adapter B. When B has a default route but drops
+// the peer's UDP, the tunnel died, and the new socket opened, so no failed-rebind recovery ran. The held
+// flow must go on over the same socket, which the platform moves only when A loses its route.
+func TestWireGuardKeepsItsSocketWhereThePlatformMovesSockets(t *testing.T) {
+	forBothEngines(t, func(t *testing.T, amnezia bool) {
+		var endpoint atomic.Value
+		endpoint.Store("")
+		handed := withPacketMover(t, func() string { return endpoint.Load().(string) })
+		s := newRestoreScene(t, amnezia)
+		endpoint.Store(s.handler.conf.Peers[0].Endpoint)
+		socket, generation := s.socket()
+		// The platform's step of a change: the bind's socket is one it may move.
+		internet.SocketPathChanged()
+		if handed.Load() == 0 {
+			t.Error("the platform was not handed the bind's socket as a movable one")
+		}
+		if n := s.move(false); n != 0 {
+			t.Errorf("the change opened %d sockets, want 0", n)
+		}
+		if now, nowGeneration := s.socket(); now != socket || nowGeneration != generation {
+			t.Errorf("the change replaced the bind's socket (generation %d, was %d)", nowGeneration, generation)
+		}
+		if !s.flow.echoes(firstHandshake) {
+			t.Error("the held flow stopped after the change")
+		}
+	})
+}
+
+// Where the platform moves sockets, a device a closed socket took down (the platform closes one it cannot
+// move) still comes back up on the next change that opens a socket, and tries again on each one after a
+// change whose socket failed to open.
+func TestWireGuardComesBackUpWhereThePlatformMovesSockets(t *testing.T) {
+	forBothEngines(t, func(t *testing.T, amnezia bool) {
+		for _, failedFirst := range []bool{false, true} {
+			t.Run(fmt.Sprintf("failedFirst=%t", failedFirst), func(t *testing.T) {
+				withPacketMover(t, func() string { return "" })
+				s := newRestoreScene(t, amnezia)
+				socket, _ := s.socket()
+				socket.Close() // as the platform does with a socket that cannot move
+				for deadline := time.Now().Add(10 * time.Second); ; {
+					if now, _ := s.socket(); now == nil {
+						break
+					}
+					if time.Now().After(deadline) {
+						t.Fatal("the device stayed up on a closed socket")
+					}
+					time.Sleep(time.Millisecond)
+				}
+				if failedFirst {
+					if n := s.move(true); n != 1 {
+						t.Errorf("the failing change tried %d sockets, want 1", n)
+					}
+				}
+				n := s.move(false)
+				if !s.flow.echoes(firstHandshake) {
+					t.Error("the held flow stayed dead after the change")
+				}
+				if n != 1 {
+					t.Errorf("the change opened %d sockets, want 1", n)
+				}
+			})
+		}
+	})
+}
+
 // A change reported while the handler closes, after a failing one took the device down, neither
 // panics nor brings the closed device up.
 func TestWireGuardChangeAfterCloseDoesNothing(t *testing.T) {

@@ -408,7 +408,8 @@ func (h *Handler) newDevice(ctx context.Context) tunnelDevice {
 // socket closing under the bind took down comes back up here, not only at the next dial, so that flows
 // held through the tunnel recover without a new one. Up opens the socket itself; a rebind right after
 // it would close the socket the first handshake initiation left from. A rebind that fails takes the
-// device down until the next change or dial.
+// device down until the next change or dial. Where the platform moves UDP sockets itself
+// (internet.MovePacketSocket, Windows), an up device keeps its socket: see below.
 func (h *Handler) pathChanged() {
 	h.mu.Lock()
 	defer h.mu.Unlock()
@@ -419,6 +420,13 @@ func (h *Handler) pathChanged() {
 		if h.dev.Up() == nil {
 			h.pathDown = false
 		}
+		return
+	}
+	// Elarni: the platform keeps the socket on its adapter while that adapter still routes the peer, and
+	// moves it to the adapter that does once it no longer does; a socket that closes under the bind takes
+	// the device down for the branch above. A rebind would close a socket that still works and open one on
+	// the adapter preferred now, which may drop the peer's UDP while the old one carries it.
+	if internet.MovePacketSocket != nil {
 		return
 	}
 	if h.dev.BindUpdate() != nil {
