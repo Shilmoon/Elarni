@@ -411,70 +411,8 @@ void main() {
         await request.response.close();
       });
       addTearDown(() => target.close(force: true));
-      // A server on this machine that hands each connection to the target.
-      Future<({Process process, int port})> server() async {
-        final port = await fixture.freePort();
-        final process = await Process.start(core, [], environment: environment);
-        unawaited(process.stderr.drain<void>());
-        addTearDown(() async {
-          await process.stdin.close();
-          await process.exitCode.timeout(const Duration(seconds: 10));
-        });
-        // A broadcast copy keeps reading, as for the first test's server.
-        final ready = process.stdout
-            .transform(utf8.decoder)
-            .transform(const LineSplitter())
-            .asBroadcastStream()
-            .first;
-        process.stdin.writeln(
-          jsonEncode({
-            'apiVersion': 1,
-            'method': 'runXrayFromJson',
-            'payload': {
-              'configJSON': jsonEncode({
-                'log': {'loglevel': 'none'},
-                'inbounds': [
-                  {
-                    'listen': '127.0.0.1',
-                    'port': port,
-                    'protocol': 'vless',
-                    'settings': {
-                      'clients': [
-                        {'id': fixture.userID},
-                      ],
-                      'decryption': 'none',
-                    },
-                  },
-                ],
-                'outbounds': [
-                  {
-                    'protocol': 'freedom',
-                    'settings': {
-                      'redirect': '127.0.0.1:${target.port}',
-                      'finalRules': [
-                        {
-                          'action': 'allow',
-                          'ip': ['127.0.0.1/32'],
-                        },
-                      ],
-                    },
-                  },
-                ],
-              }),
-            },
-          }),
-        );
-        await process.stdin.flush();
-        expect(
-          jsonDecode(
-            await ready.timeout(const Duration(seconds: 10)),
-          )['success'],
-          isTrue,
-        );
-        return (process: process, port: port);
-      }
-
-      final first = await server(), second = await server();
+      final first = await _fixtureServer(core, environment, target.port),
+          second = await _fixtureServer(core, environment, target.port);
       final page = 'http://198.18.77.2:${target.port}/fixture';
       CatalogMap? document;
       var revision = 0;
@@ -546,34 +484,6 @@ void main() {
           ],
         ),
       );
-      // Whether a new connection of an app reaches the target through the
-      // tunnel now.
-      Future<bool> reaches() async {
-        final client = HttpClient()
-          ..connectionTimeout = const Duration(seconds: 2)
-          ..findProxy = (_) => 'DIRECT';
-        try {
-          final request = await client.getUrl(Uri.parse(page));
-          final response = await request.close().timeout(
-            const Duration(seconds: 2),
-          );
-          return response.statusCode == 200 &&
-              await response.transform(utf8.decoder).join() == fixture.body;
-        } on SocketException {
-          return false;
-        } on HttpException {
-          return false;
-        } on TimeoutException {
-          return false;
-        } finally {
-          client.close(force: true);
-        }
-      }
-
-      // The elevated processes that run a tunnel's core, by their IDs.
-      Future<String> owners() async =>
-          '${(await Process.run('powershell', ['-NoProfile', '-NonInteractive', '-Command', r"@(Get-CimInstance Win32_Process | Where-Object { $_.Name -eq 'elarni-core.exe' -and $_.CommandLine -like '*--vpn-child*' } | ForEach-Object ProcessId) -join ','"])).stdout}'
-              .trim();
       Future<CatalogMap?> coreStatus() async {
         final status = (await backend.control.automationStatus())['core'];
         return status == null ? null : catalogMap(status);
@@ -583,7 +493,7 @@ void main() {
       final helper = children.last;
       var helperExited = false;
       unawaited(helper.exitCode.then((_) => helperExited = true));
-      expect(await reaches(), isTrue);
+      expect(await _reaches(page), isTrue);
       final since = (await backend.control.runtimeMetrics())['connectedSince'];
       expect(since, isNotNull);
       // The owner reports the server its core uses a moment after the start.
@@ -599,7 +509,7 @@ void main() {
           {'nodeID': id('Backup'), 'state': 'standby'},
         ],
       });
-      final owner = await owners();
+      final owner = await _tunnelOwners();
       expect(int.tryParse(owner), isNotNull, reason: 'tunnel owners: $owner');
       printOnFailure('Reached: the server in use ends');
       await first.process.stdin.close();
@@ -607,7 +517,7 @@ void main() {
       // The connections that cannot open are what tells the core.
       var moved = false;
       for (var i = 0; i < 120 && !moved; i++) {
-        moved = await reaches();
+        moved = await _reaches(page);
         if (!moved)
           await Future<void>.delayed(const Duration(milliseconds: 250));
       }
@@ -629,7 +539,11 @@ void main() {
       expect(metrics['state'], 'connected');
       expect(metrics['connectedSince'], since);
       expect(helperExited, isFalse);
-      expect(await owners(), owner, reason: 'the tunnel was started again');
+      expect(
+        await _tunnelOwners(),
+        owner,
+        reason: 'the tunnel was started again',
+      );
       final status = (await coreStatus())!;
       expect(status['activeNodeID'], id('Backup'));
       expect(status['switches'], 1);
@@ -641,10 +555,343 @@ void main() {
         ],
         ['failed', 'active'],
       );
-      expect(await reaches(), isTrue);
+      expect(await _reaches(page), isTrue);
+      await backend.dispose();
+      expect(await helper.exitCode.timeout(const Duration(seconds: 10)), 0);
+    },
+    timeout: const Timeout(Duration(seconds: 180)),
+  );
+
+  // The same, to a backup under another routing profile: the core holds it
+  // with the rules its own tunnel would have and changes them with the server.
+  // Each profile blocks the address the other one sends through its server,
+  // and the two servers have one name, which each one's own DNS section pins
+  // to its own address.
+  test(
+    'the tunnel moves to a backup under another routing profile, with its rules',
+    () async {
+      expect(Platform.isWindows, isTrue);
+      final bundle =
+          '${Directory.current.path}/build/windows/x64/runner/Release';
+      final core = '$bundle/elarni-core.exe';
+      await fixture.guardUserAssets();
+      final cache = await Directory.systemTemp.createTemp('elarni-vpn-cache-');
+      addTearDown(() => cache.delete(recursive: true));
+      final environment = {'LOCALAPPDATA': cache.path};
+      final target = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+      target.listen((request) async {
+        request.response.write(fixture.body);
+        await request.response.close();
+      });
+      addTearDown(() => target.close(force: true));
+      // The backup answers at its own address only: under the first server's
+      // pin nothing would answer for it.
+      final first = await _fixtureServer(core, environment, target.port),
+          second = await _fixtureServer(
+            core,
+            environment,
+            target.port,
+            listen: '127.0.0.2',
+          );
+      // Both profiles send the first page through their server, which is the
+      // one the checks ask; each blocks one of the other two.
+      String page(int host) => 'http://198.18.77.$host:${target.port}/fixture';
+      final check = {
+        'id': 'fixture',
+        'url': page(2),
+        'expectedStatus': 200,
+        'expectedBody': fixture.body,
+      };
+      CatalogMap? document;
+      var revision = 0;
+      final children = <Process>[];
+      final backend = DesktopProxy(
+        corePath: core,
+        domainPath: '$bundle/elarni_domain.dll',
+        platformIO: (_, _) async => {},
+        catalogIO: (method, args) async {
+          if (method == 'staleVPNGuard') return {'stale': false};
+          if (method == 'loadCatalog')
+            return {'revision': '$revision', 'catalog': document};
+          expect(args['revision'], '$revision');
+          document = copyCatalog(catalogMap(args['catalog']));
+          return {'revision': '${++revision}'};
+        },
+        startProcess: (path) async {
+          final process = await Process.start(
+            path,
+            [],
+            environment: environment,
+          );
+          children.add(process);
+          return process;
+        },
+        livenessTargets: [check],
+      );
+      addTearDown(backend.dispose);
+      await backend.control.updateTunnelSettings(
+        (await backend.control.tunnelSettings()).copyWith(
+          socksPort: await fixture.freePort(),
+          includedRoutes: [
+            for (final host in [2, 3, 4]) '198.18.77.$host/32',
+          ],
+        ),
+      );
+      String server(String name, int port, String address) => jsonEncode({
+        'remarks': name,
+        'dns': {
+          'hosts': {'node.backup.test': address},
+        },
+        'outbounds': [
+          {
+            'tag': 'proxy',
+            'protocol': 'vless',
+            'settings': {
+              'vnext': [
+                {
+                  'address': 'node.backup.test',
+                  'port': port,
+                  'users': [
+                    {'id': fixture.userID, 'encryption': 'none'},
+                  ],
+                },
+              ],
+            },
+          },
+        ],
+      });
+      final feed = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+      addTearDown(() => feed.close(force: true));
+      feed.listen((request) async {
+        request.response.write(server('Backup', second.port, '127.0.0.2'));
+        await request.response.close();
+      });
+      final local = (await backend.control.importClientProfiles(
+        content: server('Primary', first.port, '127.0.0.1'),
+      )).snapshot.subscriptions.single;
+      final added = await backend.control.addSubscription(
+        'http://127.0.0.1:${feed.port}/feed',
+      );
+      final provider = added.snapshot.subscriptions
+          .singleWhere((source) => source.id != local.id)
+          .id;
+      final primary = local.nodes.single.id;
+      final backup =
+          (await backend.control.refreshSubscription(
+                provider,
+                challenge: added.warning!.challenge,
+              )).snapshot.subscriptions
+              .singleWhere((source) => source.id == provider)
+              .nodes
+              .single
+              .id;
+      Future<String> route(String name, int blocked) async =>
+          (await backend.control.importRouting(
+            jsonEncode({
+              'Name': name,
+              'RemoteDNSType': 'DoU',
+              'RemoteDNSIP': '1.1.1.1',
+              'DomesticDNSType': 'DoU',
+              'DomesticDNSIP': '8.8.8.8',
+              'BlockIp': ['198.18.77.$blocked/32'],
+            }),
+          )).profiles.singleWhere((profile) => profile.name == name).id;
+      await backend.control.assignRoutingProfile(
+        local.id,
+        await route('Primary route', 4),
+      );
+      await backend.control.assignRoutingProfile(
+        provider,
+        await route('Backup route', 3),
+      );
+      await backend.control.selectNode(primary);
+      await backend.control.configureAutomation(
+        AutomationConfiguration(
+          enabled: true,
+          policy: AutomationSelectionPolicy.orderedFallback,
+          subscriptionId: local.id,
+          nodeIds: [primary, backup],
+          targets: [
+            AutomationTarget(
+              id: 'fixture',
+              url: page(2),
+              expectedStatus: 200,
+              expectedBody: fixture.body,
+            ),
+          ],
+        ),
+      );
+      Future<CatalogMap?> coreStatus() async {
+        final status = (await backend.control.automationStatus())['core'];
+        return status == null ? null : catalogMap(status);
+      }
+
+      expect(await backend.control.connect(), 'connected');
+      final helper = children.last;
+      var helperExited = false;
+      unawaited(helper.exitCode.then((_) => helperExited = true));
+      expect(await _reaches(page(2)), isTrue);
+      final since = (await backend.control.runtimeMetrics())['connectedSince'];
+      expect(since, isNotNull);
+      for (var i = 0; i < 100 && await coreStatus() == null; i++) {
+        await Future<void>.delayed(const Duration(milliseconds: 100));
+      }
+      expect(await coreStatus(), {
+        'activeNodeID': primary,
+        'switches': 0,
+        'exhausted': false,
+        'members': [
+          {'nodeID': primary, 'state': 'active'},
+          {'nodeID': backup, 'state': 'standby'},
+        ],
+      }, reason: 'the core holds no backup under other rules');
+      // The tunnel runs under the first server's profile.
+      expect(await _reaches(page(3)), isTrue);
+      expect(await _reaches(page(4)), isFalse);
+      final owner = await _tunnelOwners();
+      expect(int.tryParse(owner), isNotNull, reason: 'tunnel owners: $owner');
+      printOnFailure('Reached: the server in use ends');
+      await first.process.stdin.close();
+      await first.process.exitCode.timeout(const Duration(seconds: 10));
+      // A connection the first profile sends through its server tells the
+      // core; the page that profile blocks answers once the backup's is the
+      // one in use.
+      var moved = false;
+      for (var i = 0; i < 120 && !moved; i++) {
+        await _reaches(page(3));
+        moved = await _reaches(page(4));
+        if (!moved)
+          await Future<void>.delayed(const Duration(milliseconds: 250));
+      }
+      expect(moved, isTrue, reason: 'status ${await coreStatus()}');
+      for (
+        var i = 0;
+        i < 300 &&
+            (await backend.control.subscriptions()).selectedNodeId != backup;
+        i++
+      ) {
+        await Future<void>.delayed(const Duration(milliseconds: 100));
+      }
+      expect((await backend.control.subscriptions()).selectedNodeId, backup);
+      final metrics = await backend.control.runtimeMetrics();
+      expect(metrics['state'], 'connected');
+      expect(metrics['connectedSince'], since);
+      expect(helperExited, isFalse);
+      expect(
+        await _tunnelOwners(),
+        owner,
+        reason: 'the tunnel was started again',
+      );
+      final status = (await coreStatus())!;
+      expect(status['activeNodeID'], backup);
+      expect(status['switches'], 1);
+      expect(status['exhausted'], false);
+      expect(
+        [
+          for (final member in catalogList(status['members']))
+            catalogMap(member)['state'],
+        ],
+        ['failed', 'active'],
+      );
+      // And blocks what the profile of the server it left sent through.
+      expect(await _reaches(page(3)), isFalse);
+      expect(await _reaches(page(2)), isTrue);
       await backend.dispose();
       expect(await helper.exitCode.timeout(const Duration(seconds: 10)), 0);
     },
     timeout: const Timeout(Duration(seconds: 180)),
   );
 }
+
+// A VLESS server on this machine that hands each connection to the page at
+// [target]; it ends with the test.
+Future<({Process process, int port})> _fixtureServer(
+  String core,
+  Map<String, String> environment,
+  int target, {
+  String listen = '127.0.0.1',
+}) async {
+  final port = await fixture.freePort();
+  final process = await Process.start(core, [], environment: environment);
+  unawaited(process.stderr.drain<void>());
+  addTearDown(() async {
+    await process.stdin.close();
+    await process.exitCode.timeout(const Duration(seconds: 10));
+  });
+  // A broadcast copy keeps reading, as for the first test's server.
+  final ready = process.stdout
+      .transform(utf8.decoder)
+      .transform(const LineSplitter())
+      .asBroadcastStream()
+      .first;
+  process.stdin.writeln(
+    jsonEncode({
+      'apiVersion': 1,
+      'method': 'runXrayFromJson',
+      'payload': {
+        'configJSON': jsonEncode({
+          'log': {'loglevel': 'none'},
+          'inbounds': [
+            {
+              'listen': listen,
+              'port': port,
+              'protocol': 'vless',
+              'settings': {
+                'clients': [
+                  {'id': fixture.userID},
+                ],
+                'decryption': 'none',
+              },
+            },
+          ],
+          'outbounds': [
+            {
+              'protocol': 'freedom',
+              'settings': {
+                'redirect': '127.0.0.1:$target',
+                'finalRules': [
+                  {
+                    'action': 'allow',
+                    'ip': ['127.0.0.1/32'],
+                  },
+                ],
+              },
+            },
+          ],
+        }),
+      },
+    }),
+  );
+  await process.stdin.flush();
+  expect(
+    jsonDecode(await ready.timeout(const Duration(seconds: 10)))['success'],
+    isTrue,
+  );
+  return (process: process, port: port);
+}
+
+// Whether a new connection of an app reaches [page] through the tunnel now.
+Future<bool> _reaches(String page) async {
+  final client = HttpClient()
+    ..connectionTimeout = const Duration(seconds: 2)
+    ..findProxy = (_) => 'DIRECT';
+  try {
+    final request = await client.getUrl(Uri.parse(page));
+    final response = await request.close().timeout(const Duration(seconds: 2));
+    return response.statusCode == 200 &&
+        await response.transform(utf8.decoder).join() == fixture.body;
+  } on SocketException {
+    return false;
+  } on HttpException {
+    return false;
+  } on TimeoutException {
+    return false;
+  } finally {
+    client.close(force: true);
+  }
+}
+
+// The elevated processes that run a tunnel's core, by their IDs.
+Future<String> _tunnelOwners() async =>
+    '${(await Process.run('powershell', ['-NoProfile', '-NonInteractive', '-Command', r"@(Get-CimInstance Win32_Process | Where-Object { $_.Name -eq 'elarni-core.exe' -and $_.CommandLine -like '*--vpn-child*' } | ForEach-Object ProcessId) -join ','"])).stdout}'
+        .trim();
