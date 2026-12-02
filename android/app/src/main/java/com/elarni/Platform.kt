@@ -85,34 +85,37 @@ class ElarniApplication : Application() {
         // The callbacks' state without its repeats; they come on one thread, and the passes they start read it on others.
         val watch = repository.watch
         /** A physical network came, went or changed ([left] the one that went, [link] the one whose addresses or routes
-         *  changed). The core is told, outside the repository's lock, when its sockets' path changed ([NetworkWatch.changed]),
-         *  and the path generation advances first, before the repository's lock is waited for: a check the repository runs
-         *  meanwhile then knows its result came from the old path. Then the repository reads the path. */
+         *  changed). Whether the core's sockets' path changed ([NetworkWatch.changed]) is decided here, as the callback accepts
+         *  the change, which advances the path generation before anything waits: a check or a restart the repository runs
+         *  meanwhile then knows it was measured or decided on the old path. The core is told, outside the repository's lock,
+         *  and then the repository reads the path. */
         fun changed(left: Network? = null, link: Network? = null) {
+            val engine = repository.engine
+            val physical = engine.physical()
+            val moved = synchronized(watch) { watch.changed(left?.networkHandle, link?.networkHandle, engine.network?.networkHandle, physical?.networkHandle, engine.service?.selfOnly == true) }
             repository.scope.launch {
-                val engine = repository.engine
-                val physical = engine.physical()
-                if (synchronized(watch) { watch.changed(left?.networkHandle, link?.networkHandle, engine.network?.networkHandle, physical?.networkHandle, engine.service?.selfOnly == true) })
-                    LibXray.socketPathChanged()
+                if (moved) LibXray.socketPathChanged()
                 repository.networkChanged()
             }
         }
-        // The default network moved or went: new sockets already leave through the new one. The core's pooled
-        // connections move as well, and downloads still on the old path stop, rather than hold the repository
-        // lock until they time out; server checks keep running, as a cancelled one would count as a failure.
+        // The default network moved or went, which its callback published already ([NetworkWatch.defaultAvailable]): new
+        // sockets already leave through the new one. The core's pooled connections move as well, and downloads still on the
+        // old path stop, rather than hold the repository lock until they time out; server checks keep running, as a
+        // cancelled one would count as a failure.
         fun moved() {
-            repository.scope.launch {
-                synchronized(watch) { watch.defaultMoved() }
-                Native.cancelOperations("Fetch"); LibXray.socketPathChanged(); repository.networkChanged()
-            }
+            repository.scope.launch { Native.cancelOperations("Fetch"); LibXray.socketPathChanged(); repository.networkChanged() }
         }
         // Registering replays each network's state, and capability updates such as signal strength change nothing read here:
         // the watch passes on only what changed. The physical network the app would choose ranks networks by validation and
         // transport ([Engine.physical]); the core's sockets follow the default network's addresses and routes.
         fun capabilitySignature(capabilities: NetworkCapabilities) = listOf(NetworkCapabilities.TRANSPORT_ETHERNET, NetworkCapabilities.TRANSPORT_WIFI, NetworkCapabilities.TRANSPORT_CELLULAR)
             .filter(capabilities::hasTransport).joinToString(",") + ":" + capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
-        // The interface, and addresses without their flags and lifetimes, which each router advertisement renews.
-        fun linkSignature(properties: LinkProperties) = (listOf("${properties.interfaceName}") + properties.linkAddresses.map { "${it.address.hostAddress}/${it.prefixLength}" }.sorted() +
+        // The interface, and addresses without their flags and lifetimes, which each router advertisement renews. Whether
+        // 464XLAT carries IPv4 too: its CLAT link, stacked on this one, is not in the lists an app can read, and its coming up
+        // is a change of the path (IPv4 gets a route).
+        fun linkSignature(properties: LinkProperties) = (listOf("${properties.interfaceName}",
+            "464xlat:" + NetworkMove.translates(properties.nat64Prefix != null, NetworkMove.clat(properties.interfaceName))) +
+            properties.linkAddresses.map { "${it.address.hostAddress}/${it.prefixLength}" }.sorted() +
             properties.routes.map { "${it.destination}>${it.gateway?.hostAddress}@${it.`interface`}:${it.type}" }.sorted()).joinToString(" ")
         connectivity.registerNetworkCallback(NetworkRequest.Builder().addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET).addCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN).build(), object : ConnectivityManager.NetworkCallback() {
             override fun onAvailable(network: Network) { if (synchronized(watch) { watch.available(network.networkHandle) }) changed() }

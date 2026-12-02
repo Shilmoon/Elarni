@@ -15,8 +15,11 @@ class EndpointTable(val entries: List<Entry>) {
      *  whether the config the core runs holds [selected] instead of the name, which the core otherwise looks up itself. */
     data class Entry(val path: String, val host: String, val selected: InetAddress?, val preference: String, val strategy: String,
         val pinned: Boolean, val fixed: Boolean, val written: Boolean, val closed: String?)
+    /** Whether the answer for [entry]'s name can change the decision: it is not fixed, and the start closed its outbound or
+     *  wrote its address into the config without a pin. */
+    fun open(entry: Entry) = !entry.fixed && (entry.selected == null || entry.written && !entry.pinned)
     /** The names to look up on the next network: those whose answer can change the decision. */
-    fun names() = entries.filter { !it.fixed && (it.selected == null || it.written && !it.pinned) }.map { it.host }.distinct()
+    fun names() = entries.filter(::open).map { it.host }.distinct()
 }
 
 /** Whether the core restarts after the network it started on left. A restart resets every connection the core carries, so
@@ -25,7 +28,7 @@ object NetworkMove {
     /** A route of the new network to [prefix]/[bits]. */
     data class Route(val prefix: InetAddress, val bits: Int)
     /** What the new network's link offers: its [addresses], unicast [routes], and whether [nat64] (464XLAT) carries IPv4
-     *  over an IPv6-only link, whose IPv4 route is on a link Android does not list. */
+     *  over an IPv6-only link ([translates]), whose IPv4 route is on a link Android does not list. */
     class Link(val addresses: List<InetAddress>, val routes: List<Route>, val nat64: Boolean) {
         fun routes(address: InetAddress): Boolean {
             val routed = routes.any { it.prefix.javaClass == address.javaClass && contains(it, address) }
@@ -68,6 +71,17 @@ object NetworkMove {
         return null
     }
 
+    /** The interface 464XLAT's CLAT stacks on the link interface [base]: "v4-" and its name, as AOSP's Nat464Xlat names it. */
+    fun clatInterface(base: String) = "v4-$base"
+    /** Whether 464XLAT carries IPv4 over a link: it has a NAT64 [prefix], and its CLAT interface is up with an IPv4 address
+     *  ([clat], that interface's addresses, null without it). Android publishes the prefix before CLAT runs and keeps it when
+     *  CLAT failed: the prefix alone would let an IPv4 endpoint restart every working IPv6 flow and still not work. */
+    fun translates(prefix: Boolean, clat: List<InetAddress>?) = prefix && clat.orEmpty().any { it is Inet4Address }
+    /** The addresses of the CLAT interface on the link interface [base], read now; null when it does not exist or is down. */
+    fun clat(base: String?): List<InetAddress>? = base?.let { name ->
+        runCatching { java.net.NetworkInterface.getByName(clatInterface(name))?.takeIf { it.isUp }?.inetAddresses?.toList() }.getOrNull()
+    }
+
     /** Private (RFC 1918), link-local, shared (RFC 6598, CGNAT) or unique local (ULA): reachable only inside some networks. */
     fun local(address: InetAddress): Boolean {
         val bytes = address.address
@@ -79,26 +93,85 @@ object NetworkMove {
     }
 }
 
-/** The lookups of a move check ([Repository.checkMove]) of [table]'s endpoints on the network the core moved to. A name whose
- *  lookup failed there, as one often does while mobile data comes up, stays [pending] and is looked up again, 1 s after that
- *  round and then doubling to 30 s ([delay]); the move is [complete] only once every name answered. Without that, the core
- *  would go on over the new network and an obsolete endpoint would stay until the network left again. Not thread-safe. */
+/** The lookups of a move check ([MoveCheck]) of [table]'s endpoints on the network the core moved to. A name whose lookup
+ *  failed there, as one often does while mobile data comes up, stays [pending] and is looked up again, 1 s after that round
+ *  and then doubling to 30 s ([delay]). A name that answered with an address a start would take that has no route on that
+ *  network's link yet (DNS can answer before the route is installed or 464XLAT runs) waits for its route ([routePending])
+ *  without another lookup: the answers are judged again on each change of the link ([relinked]). The move is [complete] only
+ *  once nothing is pending or waits. Without that, the core would go on over the new network and an obsolete endpoint would
+ *  stay until the network left again. Not thread-safe. */
 class MoveLookups(val table: EndpointTable) {
     /** The names still to look up on the new network: at first those whose answer can change the decision. */
     var pending: List<String> = table.names()
         private set
+    /** The names whose answer has no route on the link yet. */
+    var routePending: List<String> = emptyList()
+        private set
+    /** Each name's answer, which a change of the link judges again. */
+    private val answers = LinkedHashMap<String, Result<List<InetAddress>>>()
     private var retries = 0
-    val complete get() = pending.isEmpty()
+    val complete get() = pending.isEmpty() && routePending.isEmpty()
     /** Takes the [answers] a round of lookups of [pending] gave on the network [link] describes: the reason to restart the
-     *  core ([NetworkMove.restartReason]), or null. Names without an answer stay pending. Without the link, which the
-     *  network leaving takes, nothing is decided and every name stays pending. */
+     *  core ([NetworkMove.restartReason]) for these and the earlier answers, or null. Names without an answer stay pending.
+     *  Without the link, which the network leaving takes, nothing is decided and every name stays pending. */
     fun answered(answers: Map<String, Result<List<InetAddress>>>, link: NetworkMove.Link?): String? {
         link ?: return null
+        for (name in pending) answers[name]?.takeIf { it.isSuccess }?.let { this.answers[name] = it }
         pending = pending.filter { answers[it]?.isSuccess != true }
+        return judge(link)
+    }
+    /** The link of the network changed to [link]: the answers are judged again on it, and those whose route came no longer
+     *  wait. Null without the link, which changes nothing. */
+    fun relinked(link: NetworkMove.Link?): String? = link?.let(::judge)
+    private fun judge(link: NetworkMove.Link): String? {
+        routePending = answers.keys.filter { name ->
+            val answer = answers.getValue(name).getOrThrow()
+            // The address a start would take, unless it is the one the start took, which a restart would not change.
+            table.entries.any { entry -> entry.host == name && table.open(entry) &&
+                Engine.select(answer, entry.preference, entry.strategy).firstOrNull().let { next -> next != null && next != entry.selected && !link.routes(next) } }
+        }
         return NetworkMove.restartReason(table, answers, link)
     }
     /** Seconds until the next round of the pending names: 1, 2, 4, 8, 16, then 30. */
     fun delay(): Double = minOf(30.0, (1 shl minOf(retries++, 5)).toDouble())
+}
+
+/** A move check ([Repository.checkMove]): the network the running core used left, and [table]'s endpoints are looked up
+ *  ([lookups]) on [network], the physical network then, at the automation's path [path]. It holds for one path generation
+ *  ([NetworkWatch.generation]), at first the one it began under: a round of lookups acts only while the path is still at the
+ *  generation the round began under ([holds]), and a newer one counts only once the repository saw [network] still selected
+ *  ([moved]), when its link may have changed. Generic over the network, so that tests need no Android. Not thread-safe: the
+ *  repository's lock serializes, and [generation] is read outside it as a round begins. */
+class MoveCheck<N>(val network: N, val path: Long, val table: EndpointTable, generation: Long) {
+    val lookups = MoveLookups(table)
+    /** The path generation the check holds for. */
+    @Volatile var generation = generation
+        private set
+    /** The core went on over [network] ([Engine.follow]) after the first round that acted. */
+    var followed = false
+    /** Whether a round of lookups begun at generation [begun] acts now, with the path at [now]: only at the generation the
+     *  check holds for, unchanged since the round began. Otherwise its answers are dropped and its names stay pending: the
+     *  repository's pass for the newer generation ends the check or carries it on ([moved]). */
+    fun holds(begun: Long, now: Long) = begun == generation && now == generation
+    /** The repository processed path generation [now], with [selected] the physical network: false when that is another
+     *  network or none, whose own check takes the names; true when [network] still is, and the check holds for [now]. */
+    fun moved(selected: N?, now: Long): Boolean {
+        if (selected != network) return false
+        generation = now
+        return true
+    }
+}
+
+/** A restart or a switch of server decided on the network path at [generation] ([NetworkWatch.generation]) of [watch]. It
+ *  goes with the start through its preparation (lookups, downloads) and failover's candidate round to the start's first
+ *  change of the runtime, the stop of the running core ([Engine.start]). Once the path moved it says nothing about that core,
+ *  which may work on the new path, and is dropped there ([check]) before anything stops. */
+class PathDecision(private val watch: NetworkWatch, val generation: Long) {
+    /** Whether the path is still the one the decision was made on. */
+    val current get() = watch.generation == generation
+    /** Throws [AppFailure] [MOVED] once the path moved. */
+    fun check() { if (!current) throw AppFailure(MOVED) }
+    companion object { const val MOVED = "path_moved" }
 }
 
 /** What the network callbacks report, without their repeats: registering replays each network's state, and Android sends
@@ -122,10 +195,11 @@ class NetworkWatch {
     } == true
     /** The network left; true when it was there. */
     fun lost(network: Long) = networks.remove(network) != null
-    /** The default network is [network]; true when it moved. */
-    fun defaultAvailable(network: Long) = (default != network).also { default = network }
-    /** The default network [network] went; true when it was the default. */
-    fun defaultLost(network: Long) = (default == network).also { if (it) default = null }
+    /** The default network is [network]; true when it moved, which is a change of the path: new sockets leave through the
+     *  new one, and the caller tells the core. */
+    fun defaultAvailable(network: Long) = (default != network).also { if (it) { default = network; count.incrementAndGet() } }
+    /** The default network [network] went; true when it was the default, which is a change of the path as well. */
+    fun defaultLost(network: Long) = (default == network).also { if (it) { default = null; count.incrementAndGet() } }
     /** The physical network the core would use is [network], null offline; true when another one was before. */
     fun selected(network: Long?): Boolean {
         val moved = selectedKnown && selected != network
@@ -133,9 +207,10 @@ class NetworkWatch {
         return moved
     }
     private val count = java.util.concurrent.atomic.AtomicLong()
-    /** Counts the changes of the path the core's sockets take, each of which the core is told of ([changed], [defaultMoved]).
-     *  It advances before the repository's lock is waited for, so a check the repository ran meanwhile can tell that its
-     *  result was measured on an older path. Read from any thread. */
+    /** Counts the changes of the path the core's sockets take, each of which the core is told of ([changed],
+     *  [defaultAvailable], [defaultLost]). It advances as the network callback accepts the change, before the callback hands
+     *  anything on, so a check or a restart the repository runs meanwhile can tell that it was measured or decided on an
+     *  older path. Read from any thread. */
     val generation get() = count.get()
     /** A physical network came, went or changed: [left] the one that went, [link] the one whose addresses or routes changed;
      *  [used] is the network the running core uses ([Engine.network]), [selected] the physical one its sockets take now
@@ -149,6 +224,4 @@ class NetworkWatch {
         if (moved) count.incrementAndGet()
         return moved
     }
-    /** The default network moved or went: new sockets leave through the next one, and the caller tells the core. */
-    fun defaultMoved() { count.incrementAndGet() }
 }

@@ -157,6 +157,91 @@ class NetworkMoveTest {
         assertTrue("Every name answered: the move is complete", answered.complete)
     }
 
+    // Review-3 finding 38: A left and the core followed B, where the optional endpoint's lookup timed out. C then becomes the
+    // default while B stays. B's retry answers with an address that works on B: acting on it would restart the core's
+    // sessions, which already use C. The answer is dropped, and the names stay for the check of the network that follows.
+    @Test fun aRetryOnTheNetworkTheCoreFollowedDoesNotActOnceAnotherOneIsSelected() {
+        val main = entry("203.0.113.7", host = "main.example")
+        val optional = entry(null, host = "optional.example", closed = "lookup", path = "/outbounds/1/settings/address")
+        val watch = NetworkWatch()
+        for (network in 1L..3L) { watch.available(network); watch.link(network, "if$network") }
+        assertFalse(watch.changed(used = 1, selected = 1))
+        assertTrue(watch.defaultAvailable(2))
+        assertTrue("A leaves", watch.changed(left = 1, used = 1, selected = 2))
+        val check = MoveCheck(2L, path = 1, table = EndpointTable(listOf(main, optional)), generation = watch.generation)
+        val first = check.generation
+        assertTrue(check.holds(first, watch.generation))
+        assertNull(check.lookups.answered(answer("203.0.113.7", host = "main.example") + failed("optional.example"), dualStack))
+        check.followed = true
+        assertEquals(listOf("optional.example"), check.lookups.pending)
+        // B's retry is under way; C becomes the default while B stays.
+        val retry = check.generation
+        assertTrue(watch.defaultAvailable(3))
+        assertFalse("B's retry answers on a newer path: dropped", check.holds(retry, watch.generation))
+        assertFalse("The repository's pass for C ends the check", check.moved(3L, watch.generation))
+        assertEquals("The names stay pending for the next network's check", listOf("optional.example"), check.lookups.pending)
+        // B's own link changing keeps the check, which holds for that newer generation; a round begun before does not act.
+        val kept = MoveCheck(2L, path = 1, table = EndpointTable(listOf(optional)), generation = watch.generation)
+        val begun = kept.generation
+        assertTrue(watch.link(2, "rmnet0 100.64.0.9/30"))
+        assertTrue(watch.changed(link = 2, used = 2, selected = 2))
+        assertTrue(kept.moved(2L, watch.generation))
+        assertFalse(kept.holds(begun, watch.generation))
+        assertTrue(kept.holds(kept.generation, watch.generation))
+    }
+
+    // Review-3 finding 39: Android publishes a NAT64 prefix before 464XLAT runs, and keeps it when CLAT failed. IPv4 counts as
+    // routed on an IPv6-only link only once CLAT's interface ("v4-" and the link's own, as AOSP's Nat464Xlat names it) is
+    // up with an IPv4 address.
+    @Test fun aNat64PrefixCountsOnlyOnceTheClatInterfaceCarriesIPv4() {
+        assertEquals("v4-rmnet0", NetworkMove.clatInterface("rmnet0"))
+        val optional = entry(null, host = "optional.example", closed = "lookup")
+        val answers = answer("198.51.100.9", host = "optional.example")
+        fun restarts(translates: Boolean) = reason(optional, answers, ipv6Only(translates))
+        assertNull("Prefix, CLAT absent: no restart for an IPv4-only endpoint", restarts(NetworkMove.translates(prefix = true, clat = null)))
+        assertNull("CLAT up without its IPv4 address yet", restarts(NetworkMove.translates(prefix = true, clat = listOf(ip("fe80::4")))))
+        assertNotNull("CLAT up: the restart takes the IPv4 address", restarts(NetworkMove.translates(prefix = true, clat = listOf(ip("192.0.0.4")))))
+        assertNull("No prefix: no 464XLAT", restarts(NetworkMove.translates(prefix = false, clat = listOf(ip("192.0.0.4")))))
+        assertNull("An interface this host does not have", NetworkMove.clat("elarni-test-absent0"))
+        assertNull(NetworkMove.clat(null))
+    }
+
+    // Review-3 finding 40: B's DNS answers before B has a route to the address. The answer stays, waiting for the route, and
+    // is judged again on each change of B's link; the move is complete only once nothing waits. The route then arriving on the
+    // same network restarts the core for the closed outbound without B leaving first.
+    @Test fun anAnswerBeforeItsRouteIsJudgedAgainWhenTheRouteArrives() {
+        val main = entry("2001:db8:2::7", host = "main.example")
+        val optional = entry(null, host = "optional.example", closed = "lookup", path = "/outbounds/1/settings/address")
+        val answers = answer("2001:db8:2::7", host = "main.example") + answer("198.51.100.9", host = "optional.example")
+        val move = MoveLookups(EndpointTable(listOf(main, optional)))
+        assertNull("No IPv4 route on B yet", move.answered(answers, ipv6Only(nat64 = false)))
+        assertFalse("The answer waits for its route", move.complete)
+        assertEquals("No new lookups for it", emptyList<String>(), move.pending)
+        assertEquals(listOf("optional.example"), move.routePending)
+        assertNull("Another change of B's link without the route", move.relinked(ipv6Only(nat64 = false)))
+        assertFalse(move.complete)
+        assertNotNull("The route arrives on the same network: the core restarts", move.relinked(dualStack))
+        assertTrue(move.complete)
+
+        // CLAT coming up on B, a change of its link too.
+        val clat = MoveLookups(EndpointTable(listOf(main, optional)))
+        assertNull(clat.answered(answers, ipv6Only(NetworkMove.translates(prefix = true, clat = null))))
+        assertFalse(clat.complete)
+        assertNotNull(clat.relinked(ipv6Only(NetworkMove.translates(prefix = true, clat = listOf(ip("192.0.0.4"))))))
+
+        // A failed lookup keeps its timed retries beside an answer that waits for its route.
+        val other = entry(null, host = "other.example", closed = "lookup", path = "/outbounds/2/settings/address")
+        val both = MoveLookups(EndpointTable(listOf(main, optional, other)))
+        assertNull(both.answered(answers + failed("other.example"), ipv6Only(nat64 = false)))
+        assertEquals(listOf("other.example"), both.pending)
+        assertEquals(listOf("optional.example"), both.routePending)
+        assertEquals(1.0, both.delay(), 0.0)
+        // An answer whose address routes, and needs no restart, waits for nothing.
+        val done = MoveLookups(EndpointTable(listOf(main)))
+        assertNull(done.answered(answer("2001:db8:2::7", host = "main.example"), ipv6Only(nat64 = false)))
+        assertTrue(done.complete)
+    }
+
     @Test fun theFamilyPreferenceAndStrategySelectAsTheStartDid() {
         val both = listOf(ip("2001:db8:2::7"), ip("203.0.113.7"))
         assertEquals(listOf(ip("203.0.113.7")), Engine.select(both, "ipv4", "UseIPv6"))

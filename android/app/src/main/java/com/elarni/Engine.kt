@@ -93,12 +93,13 @@ class Engine(private val app: ElarniApplication, private val assets: RoutingAsse
         private set
     /** The network the core started on left, and the running core goes on over [next] without a restart. */
     fun follow(next: Network) { if (running) network = next }
-    /** What [network]'s link offers for [NetworkMove]: its addresses and unicast routes, read now; null once it is gone. */
+    /** What [network]'s link offers for [NetworkMove]: its addresses and unicast routes, and whether 464XLAT carries IPv4 over
+     *  it ([NetworkMove.translates]), read now; null once it is gone. */
     fun link(network: Network): NetworkMove.Link? {
         val properties = connectivity.getLinkProperties(network) ?: return null
         return NetworkMove.Link(properties.linkAddresses.map { it.address },
             properties.routes.filter { it.type == android.net.RouteInfo.RTN_UNICAST }.map { NetworkMove.Route(it.destination.address, it.destination.prefixLength) },
-            properties.nat64Prefix != null)
+            NetworkMove.translates(properties.nat64Prefix != null, NetworkMove.clat(properties.interfaceName)))
     }
     private var activeAssets = ""
     /** The listed apps' UIDs the running tunnel and per-app rules took, or null when per-app routing does not apply. */
@@ -203,7 +204,10 @@ class Engine(private val app: ElarniApplication, private val assets: RoutingAsse
     }
     // keepTunnel leaves a failed start's interface up, so traffic is dropped
     // instead of leaving the device while automatic recovery retries; not one this app alone enters ([stop]). answers: as for addresses().
-    fun start(catalog: Catalog, keepTunnel: Boolean = false, answers: Map<String, Result<List<InetAddress>>> = emptyMap(), valid: () -> Unit) = synchronized(Native.runtimeLock) {
+    // decided: called after the preparation, right before the running core stops, the start's first change of the runtime; it
+    // throws to drop a restart or switch decided on a network path that moved meanwhile ([PathDecision]), and the core runs on.
+    fun start(catalog: Catalog, keepTunnel: Boolean = false, answers: Map<String, Result<List<InetAddress>>> = emptyMap(), decided: () -> Unit = {},
+        valid: () -> Unit) = synchronized(Native.runtimeLock) {
         val owner = service ?: throw AppFailure("service_unavailable")
         // Read before the tunnel and rules resolve them, so an install meanwhile shows up as a change.
         val uids = if (catalog.settings.getBoolean("xrayTunEnabled")) Catalog.listedUids(catalog.settings, ::uid) else null
@@ -214,6 +218,7 @@ class Engine(private val app: ElarniApplication, private val assets: RoutingAsse
         val (config, endpoints) = prepared(catalog, catalog.selected, auth, answers)
         val directory = assets.directory(catalog.routeFor(catalog.selected)?.string("assetRevision") ?: "")
         valid()
+        decided()
         val setting = catalog.settings
         val vpn = setting.getBoolean("xrayTunEnabled")
         // Keep the service's old descriptor until Android hands over to the new
