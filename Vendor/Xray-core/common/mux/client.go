@@ -16,6 +16,8 @@ import (
 	"github.com/xtls/xray-core/common/signal/done"
 	"github.com/xtls/xray-core/common/task"
 	"github.com/xtls/xray-core/common/xudp"
+	"github.com/xtls/xray-core/features/dns"
+	"github.com/xtls/xray-core/features/routing"
 	"github.com/xtls/xray-core/proxy"
 	"github.com/xtls/xray-core/transport"
 	"github.com/xtls/xray-core/transport/internet"
@@ -29,7 +31,7 @@ type ClientManager struct {
 
 func (m *ClientManager) Dispatch(ctx context.Context, link *transport.Link) error {
 	for i := 0; i < 16; i++ {
-		worker, err := m.Picker.PickAvailable()
+		worker, err := m.pick(ctx)
 		if err != nil {
 			return err
 		}
@@ -43,6 +45,15 @@ func (m *ClientManager) Dispatch(ctx context.Context, link *transport.Link) erro
 
 type WorkerPicker interface {
 	PickAvailable() (*ClientWorker, error)
+}
+
+// pick is a worker for the flow of ctx. Elarni: a worker made for it connects by what that flow
+// is pinned to (CreateFor).
+func (m *ClientManager) pick(ctx context.Context) (*ClientWorker, error) {
+	if picker, ok := m.Picker.(*IncrementalWorkerPicker); ok {
+		return picker.pickFor(ctx)
+	}
+	return m.Picker.PickAvailable()
 }
 
 type IncrementalWorkerPicker struct {
@@ -85,7 +96,7 @@ func (p *IncrementalWorkerPicker) findAvailable() int {
 	return -1
 }
 
-func (p *IncrementalWorkerPicker) pickInternal() (*ClientWorker, bool, error) {
+func (p *IncrementalWorkerPicker) pickInternal(flow context.Context) (*ClientWorker, bool, error) {
 	p.access.Lock()
 	defer p.access.Unlock()
 
@@ -100,7 +111,13 @@ func (p *IncrementalWorkerPicker) pickInternal() (*ClientWorker, bool, error) {
 
 	p.cleanup()
 
-	worker, err := p.Factory.Create()
+	var worker *ClientWorker
+	var err error
+	if factory, ok := p.Factory.(*DialingWorkerFactory); ok {
+		worker, err = factory.CreateFor(flow)
+	} else {
+		worker, err = p.Factory.Create()
+	}
 	if err != nil {
 		return nil, false, err
 	}
@@ -117,7 +134,11 @@ func (p *IncrementalWorkerPicker) pickInternal() (*ClientWorker, bool, error) {
 }
 
 func (p *IncrementalWorkerPicker) PickAvailable() (*ClientWorker, error) {
-	worker, start, err := p.pickInternal()
+	return p.pickFor(context.Background())
+}
+
+func (p *IncrementalWorkerPicker) pickFor(flow context.Context) (*ClientWorker, error) {
+	worker, start, err := p.pickInternal(flow)
 	if start {
 		common.Must(p.cleanupTask.Start())
 	}
@@ -136,6 +157,16 @@ type DialingWorkerFactory struct {
 }
 
 func (f *DialingWorkerFactory) Create() (*ClientWorker, error) {
+	return f.CreateFor(context.Background())
+}
+
+// CreateFor makes a worker for the flow of ctx (Elarni). The worker connects to its server
+// outside any flow, and in a core that holds the rules of several tunnels the name of a server
+// is resolved by the DNS of its tunnel (app/router/rule_sets.go): the worker's own context named
+// none, so the name of a backup server was asked of the DNS of the tunnel's own rules. Its
+// connection is pinned as the flow it is made for, to the server that flow goes by, and takes
+// nothing else of the flow: it carries the later flows to that server as well.
+func (f *DialingWorkerFactory) CreateFor(flow context.Context) (*ClientWorker, error) {
 	opts := []pipe.Option{pipe.WithSizeLimit(64 * 1024)}
 	uplinkReader, upLinkWriter := pipe.New(opts...)
 	downlinkReader, downlinkWriter := pipe.New(opts...)
@@ -153,6 +184,12 @@ func (f *DialingWorkerFactory) Create() (*ClientWorker, error) {
 			Target: net.TCPDestination(muxCoolAddress, muxCoolPort),
 		}}
 		ctx := session.ContextWithOutbounds(context.Background(), outbounds)
+		if pinned := routing.PinnedFromContext(flow); pinned != nil {
+			ctx = routing.ContextWithPinned(ctx, pinned)
+		}
+		if client := dns.FlowClient(flow, nil); client != nil {
+			ctx = dns.ContextWithFlowClient(ctx, client)
+		}
 		ctx, cancel := context.WithCancel(ctx)
 
 		if errP := p.Process(ctx, &transport.Link{Reader: uplinkReader, Writer: downlinkWriter}, d); errP != nil {
