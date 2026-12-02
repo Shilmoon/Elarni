@@ -12,6 +12,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
@@ -306,7 +307,7 @@ class Repository(private val app: ElarniApplication) {
     }
     private fun state(value: String) {
         if (value != mutable.value.connection) {
-            livenessAt = null; deadCore.reset()
+            livenessCheck.reset()
             if (value == "connected") transfer.started(Automation.clock(), runningServer()) else transfer.stopped()
         }
         // A new start counts from zero again.
@@ -319,10 +320,25 @@ class Repository(private val app: ElarniApplication) {
     /** Whether the app's screen is in front (MainActivity sets it), where Home shows the speed. */
     @Volatile var inFront = false
     private var trafficSample: LongArray? = null
-    private var livenessAt: Double? = null
     private var livenessUplink = 0L
-    /** The liveness checks of the running core that restart it. */
-    private val deadCore = DeadCore()
+    /** The liveness checks of the running core that restart it, against the network path they ran on. */
+    private val livenessCheck = LivenessCheck()
+    /** The network callbacks' state ([ElarniApplication]); its path generation advances, outside this lock, each time the
+     *  core is told that its sockets' path changed. */
+    val watch = NetworkWatch()
+    /** The path generation this repository last processed ([followPath]). */
+    private var seenPath = 0L
+    /** Processes a change of the path the core's sockets take that the network callback reported ([NetworkWatch.generation]):
+     *  liveness failures, stalls and a transfer check still running on the old path say nothing about the new one, which is
+     *  checked afresh. Under the lock, at each tick, network pass and check result, as the callback does not wait for it. */
+    private fun followPath() {
+        val now = watch.generation
+        if (now == seenPath) return
+        seenPath = now
+        livenessCheck.path(now)
+        transfer.path(now)
+        if (mutable.value.stalled != transfer.confirmed) { mutable.update { it.copy(stalled = transfer.confirmed) }; publish() }
+    }
     /** The running core's transfer checks; two stalls in a row show and fail its health check. */
     private val transfer = TransferCheck()
     private val crashRestarts = CrashRestarts()
@@ -333,24 +349,28 @@ class Repository(private val app: ElarniApplication) {
     // "connected" means only that the core runs. Checks the server once after Connect, then each
     // interval while traffic leaves or the last check failed, and says whether it probed. A server that
     // passed traffic and then failed two checks in a row gets a new core, as on desktop; failover has its own path.
+    // A check that ended after the core's sockets moved to another path is dropped, and the next tick checks that path.
     private fun liveness(catalog: Catalog, generation: Long): Boolean {
-        val last = livenessAt
+        val last = livenessCheck.at
         if (last != null) {
             if (Automation.clock() - last < Automation.livenessInterval) return false
-            if (mutable.value.liveness == "ok" && !uplinkGrew()) { livenessAt = Automation.clock(); return false }
+            if (mutable.value.liveness == "ok" && !uplinkGrew()) { livenessCheck.at = Automation.clock(); return false }
         }
         val configured = catalog.data.optJSONObject("automation")?.objects("targets").orEmpty()
         val targets = configured.ifEmpty { Automation.livenessTargets.let { all -> (0 until all.length()).map(all::getJSONObject) } }
+        val begun = watch.generation
         val ok = targets.any { target -> runCatching { engine.probe(catalog, catalog.selected, target.copy().put("protocol", "activeProxy").put("method", "GET").put("timeout", 5)) }.isSuccess }
         check(generation)
+        followPath()
+        if (!livenessCheck.counts(begun)) return true
         if (checked(ok) && automation.online && connectionWanted() && !catalog.data.mapObject("automation").optBoolean("enabled")) restartInTunnel(generation)
         return true
     }
     /** Shows a check of the connected server and says whether its core should restart; the traffic baseline starts after the check's own requests. */
     private fun checked(ok: Boolean): Boolean {
         if (!engine.running || mutable.value.connection != "connected") return false
-        livenessAt = Automation.clock(); livenessUplink = uplink()
-        val dead = deadCore.checked(catalog.selected + ":" + catalog.nodeOrNull(catalog.selected)?.string("configurationRevision", catalog.selected), ok)
+        livenessUplink = uplink()
+        val dead = livenessCheck.checked(catalog.selected + ":" + catalog.nodeOrNull(catalog.selected)?.string("configurationRevision", catalog.selected), ok, Automation.clock())
         mutable.update { it.copy(liveness = if (ok) "ok" else "noTraffic", noTrafficSince = if (ok) null else it.noTrafficSince ?: System.currentTimeMillis()) }
         if (!ok) transfer.noTraffic()
         publish()
@@ -1042,12 +1062,10 @@ class Repository(private val app: ElarniApplication) {
         val available = networks.isNotEmpty()
         val path = automation.path
         automation.path(signature, available, Automation.clock())
-        if (automation.path != path) {
-            pathGeneration++
-            // Stalls and a check still running on the old path say nothing about this one.
-            transfer.pathChanged()
-            if (mutable.value.stalled != transfer.confirmed) mutable.update { it.copy(stalled = transfer.confirmed) }
-        }
+        if (automation.path != path) pathGeneration++
+        // Stalls, liveness failures and checks still running on the old path of the core's sockets say nothing about this
+        // one; a standby network that came or went leaves them.
+        followPath()
         // A start waiting for the network tries now rather than after its delay.
         if (waiting != null && available) startRetry.networkAvailable(Automation.clock())
         // The VPN's underlying network is the default one, which Android tracks itself: the core binds no socket.
@@ -1069,22 +1087,33 @@ class Repository(private val app: ElarniApplication) {
      *  network callback (ElarniApplication), and runs on: its connections go on over [next] where their transport can. Its
      *  endpoints' names are looked up again on [next] and its link read, outside this lock; then the core goes on over [next]
      *  ([Engine.follow]), and restarts only when that showed an endpoint that cannot work there ([NetworkMove.restartReason]).
-     *  A newer path or another core meanwhile drops the result: the pass that saw it decides for itself. */
+     *  A newer path or another core meanwhile drops the first round's result: the pass that saw it decides for itself. Names
+     *  whose lookup failed on [next] are looked up again, outside this lock, with a growing delay ([MoveLookups]) while the
+     *  connection is wanted, the same core runs and [next] is still the network it uses; the check ends, and the move is
+     *  complete, only once every name answered. */
     private fun checkMove(next: android.net.Network) {
         val table = engine.endpoints ?: return
         if (moveCheck?.let { it.network == next && it.path == pathGeneration && it.table === table } == true) return
         val check = MoveCheck(next, pathGeneration, table).also { moveCheck = it }
         scope.launch {
-            val answers = engine.lookUp(table.names(), next).await()
-            val link = runCatching { engine.link(next) }.getOrNull()
-            mutex.withLock {
-                if (moveCheck !== check) return@withLock
-                moveCheck = null
-                if (check.path != pathGeneration || engine.endpoints !== table || !engine.running || !connectionWanted()) return@withLock
-                val reason = link?.let { NetworkMove.restartReason(table, answers, it) }
-                engine.follow(next)
-                if (reason != null) restart(epoch.get())
-                publish()
+            val lookups = MoveLookups(table)
+            var followed = false
+            while (true) {
+                if (followed) delay((lookups.delay() * 1000).toLong())
+                val answers = engine.lookUp(lookups.pending, next).await()
+                val link = runCatching { engine.link(next) }.getOrNull()
+                val again = mutex.withLock {
+                    if (moveCheck !== check) return@withLock false
+                    val current = if (followed) engine.network == next else check.path == pathGeneration
+                    if (!current || engine.endpoints !== table || !engine.running || !connectionWanted()) { moveCheck = null; return@withLock false }
+                    val reason = lookups.answered(answers, link)
+                    if (!followed) { engine.follow(next); followed = true }
+                    if (reason != null || lookups.complete) moveCheck = null
+                    if (reason != null) restart(epoch.get())
+                    publish()
+                    moveCheck === check
+                }
+                if (!again) return@launch
             }
         }
     }
@@ -1182,6 +1211,8 @@ class Repository(private val app: ElarniApplication) {
             // An approval gates only applying its candidate; recovery keeps running on the applied catalog.
             if (storageFailure != null || stopRequested.get()) return
             val time = Automation.clock(); val generation = epoch.get()
+            // A move the callback reported while a command held the lock: before any check reads or records a result.
+            followPath()
             lockdownSwitched(generation)
             // A start that waits for the network tries again when it is due. Recovery, once turned on, retries instead.
             waiting?.let { pending ->
@@ -1217,7 +1248,7 @@ class Repository(private val app: ElarniApplication) {
                     }
                 }
                 // With failover on, its health check stands in for liveness after the first check: one probe a tick, none offline.
-                if (engine.running && mutable.value.connection == "connected" && automation.online && (livenessAt == null || !config.optBoolean("enabled")))
+                if (engine.running && mutable.value.connection == "connected" && automation.online && (livenessCheck.at == null || !config.optBoolean("enabled")))
                     probed = liveness(catalog, generation)
                 // About 100 KB, so none starts in a tick that probed.
                 if (engine.running && mutable.value.connection == "connected" && TransferCheck.targets.length() > 0)
@@ -1228,12 +1259,17 @@ class Repository(private val app: ElarniApplication) {
                 val targets = config.objects("targets")
                 var healthy = engine.running
                 if (config.optBoolean("enabled") && engine.running && automation.online && !probed &&
-                    automation.healthDue(time, mutable.value.liveness == "ok") { uplinkGrew() }) {
+                    automation.healthDue(time, mutable.value.liveness == "ok") { uplinkGrew() }) run health@{
                     // A server whose transfers stalled twice in a row fails the check whatever its small probes do.
                     val stalled = transfer.confirmed
+                    val begun = watch.generation
                     // As on desktop and macOS, one passing target keeps the server.
                     healthy = !stalled && targets.any { target -> runCatching { engine.probe(catalog, catalog.selected, target.copy().put("protocol", "activeProxy").put("method", "GET").put("timeout", 5)) }.isSuccess }
                     check(generation)
+                    // The core's sockets moved to another path meanwhile: this check of the old one counts for nothing, and the
+                    // next tick checks the new one.
+                    followPath()
+                    if (!livenessCheck.counts(begun)) { healthy = engine.running; automation.healthAt = time; return@health }
                     if (!stalled) checked(healthy)
                     val russian = config.strings("russianEntryNodeIDs").toSet()
                     automation.observe(catalog.selected, healthy, catalog.selected in russian)

@@ -316,6 +316,38 @@ class AutomationTest {
         assertEquals(TransferCheck.OK, check.takeVerdict())
     }
 
+    // Review-2 finding 14: the transfer check's path is the one the network callback tells the core about, the selected
+    // network and its link. A gateway that changed on it is a new route, where a stall seen before counts for nothing; a
+    // standby network that came changes nothing the core's sockets take, and the stall evidence stays.
+    @Test fun theTransferCheckFollowsTheSelectedPathTheCoreIsToldAbout() = shortTransferTimings {
+        fun stallPending(): Triple<NetworkWatch, TransferCheck, TransferCheck.Pending> {
+            val watch = NetworkWatch()
+            watch.available(1); watch.capabilities(1, "wifi:true"); watch.link(1, "wlan0 10.0.0.5/24 0.0.0.0/0>10.0.0.1@wlan0:1")
+            assertFalse("The first reading tells the core nothing", watch.changed(used = 1, selected = 1))
+            val check = TransferCheck(); check.path(watch.generation)
+            check.started(0.0, "a:1"); check.record(TransferCheck.STALLED, 1.0, 0L)
+            assertTrue(check.due(3.0) { 0L })
+            return Triple(watch, check, check.begin())
+        }
+        val (watch, check, pending) = stallPending()
+        assertTrue(watch.link(1, "wlan0 10.0.0.5/24 0.0.0.0/0>10.0.0.254@wlan0:1"))
+        assertTrue("A gateway-only change on the selected network tells the core", watch.changed(link = 1, used = 1, selected = 1))
+        check.path(watch.generation)
+        pending.finish(TransferCheck.STALLED)
+        assertNull("The stall measured on the old route is dropped", check.takeVerdict())
+        assertFalse(check.confirmed)
+        assertEquals("The old route's stall counts for nothing on the new one", 0, check.stalls)
+
+        val (standby, kept, running) = stallPending()
+        assertTrue(standby.available(2)); standby.capabilities(2, "cellular:true"); standby.link(2, "rmnet0 100.64.0.9/30 0.0.0.0/0>100.64.0.10@rmnet0:1")
+        assertFalse("A standby network tells the core nothing", standby.changed(used = 1, selected = 1))
+        kept.path(standby.generation)
+        running.finish(TransferCheck.STALLED)
+        assertEquals("The stall on the unchanged path counts", TransferCheck.STALLED, kept.takeVerdict())
+        assertTrue("The second stall in a row confirms", kept.record(TransferCheck.STALLED, 5.0, 0L))
+        assertTrue(kept.confirmed)
+    }
+
     @Test fun oneTargetThatPassesWinsAndOnlyAnsweringTargetsCount() {
         val ok = TransferCheck.OK; val stalled = TransferCheck.STALLED; val inconclusive = TransferCheck.INCONCLUSIVE
         assertEquals(ok, TransferCheck.combine(listOf(stalled, ok)))
@@ -431,6 +463,38 @@ class AutomationTest {
         assertTrue("No answer at all", Engine.lookupFailed(java.util.concurrent.ExecutionException(java.net.UnknownHostException("server.example"))))
         assertFalse(Engine.lookupFailed(java.util.concurrent.ExecutionException(SecurityException("no INTERNET"))))
         assertFalse("A blocked host mapping", Engine.lookupFailed(AppFailure("connection_failed")))
+    }
+
+    // Review-2 finding 11: the tick holds the repository's lock while it probes. A move to working network B reaches the core
+    // at once, as the callback advances the path generation before it waits for that lock, but reaches the repository only
+    // after the probe. The probe's failure, measured on A, must not be the second one in a row that restarts the core.
+    @Test fun aLivenessFailureMeasuredOnTheOldNetworkDoesNotRestartTheCore() {
+        val server = "a:1"
+        var path = 0L
+        val check = LivenessCheck()
+        check.path(path)
+        assertFalse(check.checked(server, true, 0.0))
+        assertFalse("One failure on A", check.checked(server, false, 60.0))
+        assertEquals(60.0, check.at)
+        val begun = path
+        path++
+        check.path(path)
+        assertFalse("The second failure, measured on A while the core moved to B, is dropped", check.counts(begun))
+        assertNull("B is checked afresh at the next tick", check.at)
+        assertTrue(check.counts(path))
+        assertFalse("B works: no restart", check.checked(server, true, 62.0))
+
+        // A move the repository processed drops the old path's failures: one on A and one on B are no run of two.
+        val moved = LivenessCheck()
+        moved.path(0)
+        moved.checked(server, true, 0.0)
+        assertFalse(moved.checked(server, false, 60.0))
+        moved.path(1)
+        assertFalse("One failure on B after one on A", moved.checked(server, false, 62.0))
+        assertTrue("A second on B restarts", moved.checked(server, false, 122.0))
+        moved.path(1)
+        moved.reset()
+        assertNull("A new core is checked at once", moved.at)
     }
 
     @Test fun aServerThatPassedTrafficRestartsItsCoreAfterTwoFailedChecksInARow() {

@@ -276,6 +276,11 @@ class TransferCheck {
         if (dueAt != null && (stalls > 0 || inFlight != null)) now = true
         restarted = null; stalls = 0; path++
     }
+    /** The path generation the network callback told the core of ([NetworkWatch.generation]) that this check last saw. */
+    private var generation = 0L
+    /** The path the core's sockets take is at [generation]: a newer one is a [pathChanged]. Only the selected network and its
+     *  link count (a gateway change too), as the core is told of them; a standby network that came leaves the evidence. */
+    fun path(generation: Long) { if (generation != this.generation) { this.generation = generation; pathChanged() } }
     /** A check in flight, begun on network [path] generation; the thread that runs it calls [finish] once. */
     class Pending(val path: Long = 0) {
         private val verdict = java.util.concurrent.atomic.AtomicReference<String?>()
@@ -318,6 +323,30 @@ class TransferCheck {
     }
 }
 
+/** The running core's liveness checks against the network path they ran on. The network callback advances the path
+ *  generation ([NetworkWatch.generation]) as it tells the core, before it waits for the repository's lock; a check the tick
+ *  holds that lock for can end after the core's sockets moved, and its result, measured on the old path, says nothing about
+ *  the new one. It is dropped ([counts]), and the new path is checked at the next tick. A move the repository processed
+ *  ([path]) drops the failures seen on the old path too, so one there and one on the new path are no run of two. Times are
+ *  [Automation.clock] seconds. Not thread-safe: the repository's lock serializes. */
+class LivenessCheck {
+    /** When the last check that counted ended; null before the first of this core or of this path, which runs at once. */
+    var at: Double? = null
+    private val core = DeadCore()
+    private var path = 0L
+    /** The path generation is [generation] now; a newer one drops the old path's failures, and its first check is due. */
+    fun path(generation: Long) {
+        if (generation == path) return
+        path = generation; at = null; core.moved()
+    }
+    /** Whether a check that began on path generation [begun] counts, the repository having processed the path since ([path]). */
+    fun counts(begun: Long) = begun == path
+    /** Records a check of [server] that counts, ended at [time]; true when its core should restart now ([DeadCore.checked]). */
+    fun checked(server: String, ok: Boolean, time: Double): Boolean { at = time; return core.checked(server, ok) }
+    /** A start, a stop or a change of state: the next core is checked at once. */
+    fun reset() { at = null; core.reset() }
+}
+
 /** As on desktop, a server that passed a liveness check since its core started and then failed two in a row gets a new
  *  core. One that never passed (its exit may refuse the check targets) is only reported, so it cannot restart forever;
  *  the restart [reset]s the pass, so only a new one allows the next. */
@@ -326,6 +355,9 @@ class DeadCore {
     private var passed: String? = null
     /** A start, a stop or a change of state. */
     fun reset() { failures = 0; passed = null }
+    /** The network path moved: failures seen on the old one say nothing about the new one. The pass stays: it showed that
+     *  the server's exit answers the checks. */
+    fun moved() { failures = 0 }
     /** Records a check of [server], its id and configuration revision; true when its core should restart now. */
     fun checked(server: String, ok: Boolean): Boolean {
         if (ok) { failures = 0; passed = server; return false }

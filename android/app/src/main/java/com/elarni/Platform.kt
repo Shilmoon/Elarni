@@ -83,17 +83,16 @@ class ElarniApplication : Application() {
         publishShortcuts()
         val connectivity = getSystemService(ConnectivityManager::class.java)
         // The callbacks' state without its repeats; they come on one thread, and the passes they start read it on others.
-        val watch = NetworkWatch()
+        val watch = repository.watch
         /** A physical network came, went or changed ([left] the one that went, [link] the one whose addresses or routes
-         *  changed). The core is told, outside the repository's lock, when its sockets' path changed: the network it uses
-         *  left, the default physical network's addresses or routes changed, or, inside this app's own VPN, where the default
-         *  network is the VPN, another physical network is the one its sockets take. Then the repository reads the path. */
+         *  changed). The core is told, outside the repository's lock, when its sockets' path changed ([NetworkWatch.changed]),
+         *  and the path generation advances first, before the repository's lock is waited for: a check the repository runs
+         *  meanwhile then knows its result came from the old path. Then the repository reads the path. */
         fun changed(left: Network? = null, link: Network? = null) {
             repository.scope.launch {
                 val engine = repository.engine
                 val physical = engine.physical()
-                val selectedMoved = synchronized(watch) { watch.selected(physical?.networkHandle) }
-                if (left != null && left == engine.network || link != null && link == physical || selectedMoved && engine.service?.selfOnly == true)
+                if (synchronized(watch) { watch.changed(left?.networkHandle, link?.networkHandle, engine.network?.networkHandle, physical?.networkHandle, engine.service?.selfOnly == true) })
                     LibXray.socketPathChanged()
                 repository.networkChanged()
             }
@@ -102,15 +101,18 @@ class ElarniApplication : Application() {
         // connections move as well, and downloads still on the old path stop, rather than hold the repository
         // lock until they time out; server checks keep running, as a cancelled one would count as a failure.
         fun moved() {
-            repository.scope.launch { Native.cancelOperations("Fetch"); LibXray.socketPathChanged(); repository.networkChanged() }
+            repository.scope.launch {
+                synchronized(watch) { watch.defaultMoved() }
+                Native.cancelOperations("Fetch"); LibXray.socketPathChanged(); repository.networkChanged()
+            }
         }
         // Registering replays each network's state, and capability updates such as signal strength change nothing read here:
         // the watch passes on only what changed. The physical network the app would choose ranks networks by validation and
         // transport ([Engine.physical]); the core's sockets follow the default network's addresses and routes.
         fun capabilitySignature(capabilities: NetworkCapabilities) = listOf(NetworkCapabilities.TRANSPORT_ETHERNET, NetworkCapabilities.TRANSPORT_WIFI, NetworkCapabilities.TRANSPORT_CELLULAR)
             .filter(capabilities::hasTransport).joinToString(",") + ":" + capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
-        // Addresses without their flags and lifetimes, which each router advertisement renews.
-        fun linkSignature(properties: LinkProperties) = (properties.linkAddresses.map { "${it.address.hostAddress}/${it.prefixLength}" }.sorted() +
+        // The interface, and addresses without their flags and lifetimes, which each router advertisement renews.
+        fun linkSignature(properties: LinkProperties) = (listOf("${properties.interfaceName}") + properties.linkAddresses.map { "${it.address.hostAddress}/${it.prefixLength}" }.sorted() +
             properties.routes.map { "${it.destination}>${it.gateway?.hostAddress}@${it.`interface`}:${it.type}" }.sorted()).joinToString(" ")
         connectivity.registerNetworkCallback(NetworkRequest.Builder().addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET).addCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN).build(), object : ConnectivityManager.NetworkCallback() {
             override fun onAvailable(network: Network) { if (synchronized(watch) { watch.available(network.networkHandle) }) changed() }

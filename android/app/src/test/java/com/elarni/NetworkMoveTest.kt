@@ -110,6 +110,53 @@ class NetworkMoveTest {
         assertNull(NetworkMove.restartReason(EndpointTable(listOf(main)), answers, dualStack))
     }
 
+    // Review-2 finding 15: on IPv6-only mobile data without 464XLAT, an optional outbound closed at start whose name now
+    // answers with IPv4 only still cannot work; a restart for it would cut the main server's IPv6 flows for nothing.
+    @Test fun anAnswerCountsOnlyWhenTheAddressAStartWouldTakeRoutesOnTheNewNetwork() {
+        val main = entry("2001:db8:2::7", host = "main.example")
+        val optional = entry(null, host = "optional.example", closed = "lookup", path = "/outbounds/1/settings/address")
+        val answers = answer("2001:db8:2::7", host = "main.example") + answer("198.51.100.9", host = "optional.example")
+        assertNull("A held IPv6 main flow stays; the IPv4-only optional endpoint cannot route",
+            NetworkMove.restartReason(EndpointTable(listOf(main, optional)), answers, ipv6Only(nat64 = false)))
+        assertNotNull("With 464XLAT it can", NetworkMove.restartReason(EndpointTable(listOf(main, optional)), answers, ipv6Only(nat64 = true)))
+        assertNotNull("Dual stack too", NetworkMove.restartReason(EndpointTable(listOf(main, optional)), answers, dualStack))
+        assertNotNull("The first address a start takes routes", reason(entry(null, closed = "noAddress"), answer("2001:db8:2::9", "198.51.100.9"), ipv6Only(nat64 = false)))
+        // Wi-Fi's split DNS gave a private address; the new network's answer is one it cannot route either.
+        assertNull("A private address whose replacement cannot route either", reason(entry("192.168.1.10"), answer("198.51.100.9"), ipv6Only(nat64 = false)))
+        assertNotNull(reason(entry("192.168.1.10"), answer("198.51.100.9"), ipv4Only))
+    }
+
+    // Review-2 finding 16: a lookup on the new network that fails once (a timeout as mobile data comes up) is tried again,
+    // 1 s later and then doubling to 30 s, and the move is complete only once every name answered.
+    @Test fun aLookupThatFailedOnTheNewNetworkIsTriedAgainUntilItAnswers() {
+        val main = entry("203.0.113.7", host = "main.example")
+        val target = entry(null, host = "target.example", closed = "lookup", path = "/outbounds/1/settings/address")
+        val move = MoveLookups(EndpointTable(listOf(main, target)))
+        assertEquals(listOf("main.example", "target.example"), move.pending)
+        assertNull(move.answered(answer("203.0.113.7", host = "main.example") + failed("target.example"), dualStack))
+        assertFalse("A name without an answer keeps the move open", move.complete)
+        assertEquals("Only it is looked up again", listOf("target.example"), move.pending)
+        assertEquals(1.0, move.delay(), 0.0)
+        assertNotNull("The retry on the same network answers with a routable address: the core restarts",
+            move.answered(answer("198.51.100.9", host = "target.example"), dualStack))
+        assertTrue(move.complete)
+
+        val local = MoveLookups(EndpointTable(listOf(entry("192.168.1.10"))))
+        assertNull(local.answered(failed(), dualStack))
+        assertNull("Still no answer", local.answered(emptyMap(), dualStack))
+        assertFalse(local.complete)
+        assertNotNull("Wi-Fi's private address is replaced once the new network answers", local.answered(answer("203.0.113.7"), dualStack))
+
+        val backoff = MoveLookups(EndpointTable(listOf(target)))
+        assertEquals(listOf(1.0, 2.0, 4.0, 8.0, 16.0, 30.0, 30.0), List(7) { backoff.delay() })
+        val gone = MoveLookups(EndpointTable(listOf(target)))
+        assertNull("Without the new network's link nothing is decided", gone.answered(answer("198.51.100.9", host = "target.example"), null))
+        assertEquals(listOf("target.example"), gone.pending)
+        val answered = MoveLookups(EndpointTable(listOf(main)))
+        assertNull(answered.answered(answer("203.0.113.7", host = "main.example"), dualStack))
+        assertTrue("Every name answered: the move is complete", answered.complete)
+    }
+
     @Test fun theFamilyPreferenceAndStrategySelectAsTheStartDid() {
         val both = listOf(ip("2001:db8:2::7"), ip("203.0.113.7"))
         assertEquals(listOf(ip("203.0.113.7")), Engine.select(both, "ipv4", "UseIPv6"))

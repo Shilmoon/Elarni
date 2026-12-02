@@ -47,21 +47,22 @@ object NetworkMove {
     /** Why the core restarts on the network [link] describes, given the [answers] its resolver gave for [EndpointTable.names],
      *  or null to keep it running. It restarts when (i) an address the config holds cannot work there: its family has no route
      *  there, or it is private, link-local, ULA or shared (CGNAT) and the new network answers otherwise; or (ii) an outbound the
-     *  start closed now resolves. An unchanged address, an answer that still holds it, a public address that changed (geo
-     *  DNS), "Resolve server until reconnect" and static mappings keep it, as does a failed lookup. Recovery settings play no
-     *  part. */
+     *  start closed now resolves. Either only when the address a start would take, the first the policy allows, routes on the
+     *  new link: an IPv4-only answer on IPv6-only mobile data without 464XLAT would restart every flow for an endpoint that
+     *  still cannot work. An unchanged address, an answer that still holds it, a public address that changed (geo DNS),
+     *  "Resolve server until reconnect" and static mappings keep it, as does a failed lookup. Recovery settings play no part. */
     fun restartReason(table: EndpointTable, answers: Map<String, Result<List<InetAddress>>>, link: Link): String? {
         for (entry in table.entries) {
             if (entry.fixed) continue
             val answer = answers[entry.host]?.getOrNull() ?: continue
             val usable = Engine.select(answer, entry.preference, entry.strategy)
-            val selected = entry.selected
-            if (selected == null) { if (usable.isNotEmpty()) return "closed outbound ${entry.path} resolves"; continue }
+            // A restart takes the first address, as the start did.
+            val next = usable.firstOrNull()?.takeIf(link::routes) ?: continue
+            val selected = entry.selected ?: return "closed outbound ${entry.path} resolves"
             if (entry.pinned || !entry.written) continue
-            // A restart takes the first address, as the start did; the same one again would change nothing.
-            val next = usable.firstOrNull() ?: continue
+            // The same address again would change nothing.
             if (next == selected) continue
-            if (!link.routes(selected) && link.routes(next)) return "no route for ${entry.path}"
+            if (!link.routes(selected)) return "no route for ${entry.path}"
             if (local(selected) && selected !in usable) return "local address of ${entry.path} not on this network"
         }
         return null
@@ -76,6 +77,28 @@ object NetworkMove {
             else -> address.isLinkLocalAddress || (bytes[0].toInt() and 0xfe) == 0xfc
         }
     }
+}
+
+/** The lookups of a move check ([Repository.checkMove]) of [table]'s endpoints on the network the core moved to. A name whose
+ *  lookup failed there, as one often does while mobile data comes up, stays [pending] and is looked up again, 1 s after that
+ *  round and then doubling to 30 s ([delay]); the move is [complete] only once every name answered. Without that, the core
+ *  would go on over the new network and an obsolete endpoint would stay until the network left again. Not thread-safe. */
+class MoveLookups(val table: EndpointTable) {
+    /** The names still to look up on the new network: at first those whose answer can change the decision. */
+    var pending: List<String> = table.names()
+        private set
+    private var retries = 0
+    val complete get() = pending.isEmpty()
+    /** Takes the [answers] a round of lookups of [pending] gave on the network [link] describes: the reason to restart the
+     *  core ([NetworkMove.restartReason]), or null. Names without an answer stay pending. Without the link, which the
+     *  network leaving takes, nothing is decided and every name stays pending. */
+    fun answered(answers: Map<String, Result<List<InetAddress>>>, link: NetworkMove.Link?): String? {
+        link ?: return null
+        pending = pending.filter { answers[it]?.isSuccess != true }
+        return NetworkMove.restartReason(table, answers, link)
+    }
+    /** Seconds until the next round of the pending names: 1, 2, 4, 8, 16, then 30. */
+    fun delay(): Double = minOf(30.0, (1 shl minOf(retries++, 5)).toDouble())
 }
 
 /** What the network callbacks report, without their repeats: registering replays each network's state, and Android sends
@@ -109,4 +132,23 @@ class NetworkWatch {
         selectedKnown = true; selected = network
         return moved
     }
+    private val count = java.util.concurrent.atomic.AtomicLong()
+    /** Counts the changes of the path the core's sockets take, each of which the core is told of ([changed], [defaultMoved]).
+     *  It advances before the repository's lock is waited for, so a check the repository ran meanwhile can tell that its
+     *  result was measured on an older path. Read from any thread. */
+    val generation get() = count.get()
+    /** A physical network came, went or changed: [left] the one that went, [link] the one whose addresses or routes changed;
+     *  [used] is the network the running core uses ([Engine.network]), [selected] the physical one its sockets take now
+     *  ([Engine.physical]), [selfOnly] inside this app's own VPN, where the default network is the VPN. True when the core's
+     *  sockets' path changed, which the caller tells the core: the network it uses left, the selected network's addresses or
+     *  routes changed (a gateway too), or inside its own VPN another network is selected. A standby network that came or
+     *  changed is no change of the path. */
+    fun changed(left: Long? = null, link: Long? = null, used: Long?, selected: Long?, selfOnly: Boolean = false): Boolean {
+        val selectedMoved = selected(selected)
+        val moved = left != null && left == used || link != null && link == selected || selectedMoved && selfOnly
+        if (moved) count.incrementAndGet()
+        return moved
+    }
+    /** The default network moved or went: new sockets leave through the next one, and the caller tells the core. */
+    fun defaultMoved() { count.incrementAndGet() }
 }
