@@ -129,53 +129,180 @@ class Automation(saved: JSONObject) {
         // The core changes servers by itself, without a restart, among the servers it was started with
         // (Vendor/libXray/xray/failover.go). These say which ones, what it is told about them, and what its state tells the app.
 
-        /** The most servers a core is given besides the selected one; the compiler keeps the first eight that can stand in. */
+        /** The most servers a core is given besides the selected one; the compiler keeps the first eight whose tunnel can share a
+         *  core with the selected server's. */
         const val CORE_SERVERS = 16
-        /** Which servers compile under what the [selected] one does: a core's other servers are compiled into the selected
-         *  server's tunnel, so only one whose own tunnel would run under the same rules stands in for it. What the rules say
-         *  decides, not which routing profile gives them: the same route model over geofiles from the same links, or no
-         *  profile that is on for either, and the same IP preference, a server's own or the one the settings give it.
-         *  Null without a selected server a core runs. */
-        fun standsIn(sources: List<JSONObject>, routes: List<JSONObject>, assignments: JSONObject, settings: JSONObject, selected: String): ((String) -> Boolean)? {
-            // What the settings give a server without a preference of its own: one value only where both of them say it
-            // ([Catalog] compiles under "profilePreferredIP" and looks addresses up under "preferredIP").
-            val inherited = settings.string("profilePreferredIP").takeIf { it.isNotEmpty() && it == settings.string("preferredIP") }
+        /** The servers a core runs, each with the routing profile that is on for it; null for a server without one. */
+        fun coreRunnable(sources: List<JSONObject>, routes: List<JSONObject>, assignments: JSONObject): Map<String, Pair<JSONObject, JSONObject?>> {
             val enabled = routes.filter { it.optBoolean("enabled", true) }.associateBy { it.string("id") }
             // Read in one pass: recovery's list may name every server.
-            val servers = HashMap<String, Pair<JSONObject?, String?>>()
+            val servers = HashMap<String, Pair<JSONObject, JSONObject?>>()
             sources.forEach { source ->
                 val route = enabled[assignments.string(source.string("id"))]
-                source.objects("nodes").forEach { if (it.string("format") == "xrayProfile") servers[it.string("id")] = route to (it.string("ipPreference").ifEmpty { null } ?: inherited) }
+                source.objects("nodes").forEach { if (it.string("format") == "xrayProfile") servers[it.string("id")] = it to route }
             }
-            val (mine, preference) = servers[selected] ?: return null
-            fun links(route: JSONObject) = listOf("Geoipurl", "Geositeurl").map { route.mapObject("profile").string(it) }
-            // A route model may be megabytes: one is read only against another profile's, and once.
-            val rules by lazy { Catalog.canonical(mine?.opt("routeModel")) }
-            val same = HashMap<String, Boolean>()
-            fun sameRules(route: JSONObject?): Boolean {
-                if (route == null || mine == null) return route == null && mine == null
-                val id = route.string("id")
-                return id == mine.string("id") || same.getOrPut(id) { links(route) == links(mine) && Catalog.canonical(route.opt("routeModel")) == rules }
-            }
-            return { id -> servers[id]?.let { (route, own) -> own == preference && sameRules(route) } == true }
+            return servers
         }
+        /** The links a routing profile takes its geofiles from; a server without a profile that is on has none. */
+        fun geofileLinks(route: JSONObject?) = listOf("Geoipurl", "Geositeurl").map { route?.mapObject("profile")?.string(it).orEmpty() }
+        /** The lists of the geofiles that a routing profile ([route]) and the [servers] under it name, as their rules write
+         *  them: first the ones its Proxy rules and its servers need, then the ones Direct and Block rules and domestic DNS
+         *  domains name, which the files may lack and the core then reads as empty ones. */
+        fun geodataNames(route: JSONObject, servers: List<JSONObject>): Pair<Set<String>, Set<String>> {
+            val needed = mutableSetOf<String>(); val skipped = mutableSetOf<String>()
+            fun collect(value: Any?, into: MutableSet<String> = needed) {
+                when (value) {
+                    // Xray reads a leading ! on an IP rule like one before the code.
+                    is String -> if (listOf("geoip:", "geosite:", "ext:", "ext-ip:", "ext-site:", "ext-domain:").any { value.trimStart('!').startsWith(it) }) into.add(value)
+                    is JSONObject -> value.keys().forEach { collect(value.get(it), into) }
+                    is JSONArray -> (0 until value.length()).forEach { collect(value.get(it), into) }
+                }
+            }
+            // Read where it is: a route model may be megabytes.
+            val model = route.mapObject("routeModel")
+            model.keys().forEach { key ->
+                when (key) {
+                    "rules" -> model.objects(key).forEach { collect(it, if (it.string("action") in setOf("direct", "block")) skipped else needed) }
+                    "dnsPolicy" -> model.optJSONObject(key)?.let { policy -> policy.keys().forEach { collect(policy.get(it), if (it == "domesticDomains") skipped else needed) } } ?: collect(model.get(key))
+                    else -> collect(model.get(key))
+                }
+            }
+            // The servers' own configurations; compiling them would also add this route's rules, Direct and Block ones included.
+            servers.forEach { collect(it.opt("config")) }
+            return needed to skipped
+        }
+        /** The list of a geofile that a rule's [selector] names, as the files' preparation reports one it left empty
+         *  ("geoip:ru" in a profile's "skippedGeodata"); null for a selector that names a file whole. */
+        fun geodataList(selector: String): String? {
+            val bare = selector.lowercase().trimStart('!')
+            for (file in listOf("geoip:", "geosite:")) {
+                if (!bare.startsWith(file)) continue
+                val code = bare.removePrefix(file).trimStart('!').substringBefore('@')
+                return if (code.isEmpty()) null else file + code
+            }
+            return null
+        }
+        private fun serversUnder(sources: List<JSONObject>, assignments: JSONObject, route: String) =
+            sources.filter { assignments.string(it.string("id")) == route }.flatMap { it.objects("nodes") }.filter { it.string("format") == "xrayProfile" }
+        /** What the geofiles of routing profile [id] are reduced to: the lists that must be in them, then the ones they may
+         *  lack. The core of a server under this profile may hold servers of other profiles behind it, each with its own rules
+         *  ([coreCandidates]), and reads this profile's files for them when theirs come from the same links. Their lists stay
+         *  in the files. None of them is needed here, and each is asked for by its name alone: the preparation refuses files
+         *  that lack a list a rule negates, and this profile's must not fail for another's rule. The profile whose rule it is
+         *  fails its own, and its servers then do not stand in. */
+        fun assetSelectors(sources: List<JSONObject>, routes: List<JSONObject>, assignments: JSONObject, id: String): Pair<Set<String>, Set<String>> {
+            val route = routes.first { it.string("id") == id }
+            val enabled = route.optBoolean("enabled", true)
+            // A profile that is off is nobody's: its servers run without it.
+            val (needed, skipped) = geodataNames(route, if (enabled) serversUnder(sources, assignments, id) else emptyList())
+            val optional = skipped.toMutableSet()
+            if (enabled) routes.forEach { other ->
+                if (!other.optBoolean("enabled", true) || other.string("id") == id || geofileLinks(other) != geofileLinks(route)) return@forEach
+                val (theirs, missing) = geodataNames(other, serversUnder(sources, assignments, other.string("id")))
+                (theirs + missing).forEach { optional.add(geodataList(it) ?: it) }
+            }
+            return needed to optional
+        }
+        /** Names the lists files were reduced to ([assetSelectors]), which a routing profile keeps with them ("assetLists"). */
+        fun assetLists(lists: Pair<Set<String>, Set<String>>): String =
+            java.security.MessageDigest.getInstance("SHA-256").digest(Catalog.canonical(obj("needed" to JSONArray(lists.first.sorted()), "optional" to JSONArray(lists.second.sorted()))).toByteArray())
+                .joinToString("") { "%02x".format(it) }
+        /** Whether the reduced files routing profile [id] has were made for other lists than it is reduced to now
+         *  ([assetSelectors]): another profile over the same links came, went or names other lists. A start reduces them
+         *  again, from the download it has. Files from before the lists were kept with them were made for the profile's own. */
+        fun assetsStale(sources: List<JSONObject>, routes: List<JSONObject>, assignments: JSONObject, id: String): Boolean {
+            val route = routes.first { it.string("id") == id }
+            if (geofileLinks(route).all(String::isEmpty)) return false
+            val made = route.string("assetLists").ifEmpty { assetLists(geodataNames(route, if (route.optBoolean("enabled", true)) serversUnder(sources, assignments, id) else emptyList())) }
+            return made != assetLists(assetSelectors(sources, routes, assignments, id))
+        }
+        /** The most those servers may weigh together, as the compiler's request writes them ([coreCandidates]). A routing
+         *  profile with managed lists is megabytes, and the request writes it again for each server under it; the compiler
+         *  reads 64 MiB at most, and the app's heap holds the request several times over. */
+        const val CORE_SERVERS_BYTES = 8L * 1024 * 1024
         /** The servers the tunnel's core may move to when the [selected] one stops answering: the ones recovery may use, in the
-         *  user's order, that [stands] in for it. None while recovery is off, keeps one server or does not cover the selected. */
-        fun coreBackups(config: JSONObject, selected: String, stands: (String) -> Boolean): List<String> {
+         *  user's order, that a core [runs]. Each is compiled as its own tunnel ([coreCandidates]). One whose config and routing
+         *  profile ([weight]) do not fit [budget] beside the ones before it is passed over: recovery reaches it by a restart.
+         *  None while recovery is off, keeps one server or does not cover the selected. */
+        fun coreBackups(config: JSONObject, selected: String, runs: (String) -> Boolean, weight: (String) -> Long = { 0 }, budget: Long = CORE_SERVERS_BYTES): List<String> {
             val ids = config.strings("nodeIDs")
             if (!config.optBoolean("enabled") || config.string("policy") == "fixed" || selected !in ids) return emptyList()
-            return ids.asSequence().filter { it != selected && stands(it) }.take(CORE_SERVERS).toList()
+            val backups = mutableListOf<String>(); var left = budget
+            for (id in ids) {
+                if (id == selected || !runs(id)) continue
+                val its = weight(id)
+                if (its > left) continue
+                left -= its; backups.add(id)
+                if (backups.size == CORE_SERVERS) break
+            }
+            return backups
+        }
+        /** What the compiler is given of each of [backups], its request's "failoverCandidates": the server, and what its own
+         *  start would compile it under, the routing profile that is on for it and its IP preference. A backup whose tunnel has
+         *  other rules or another DNS than the [selected] server's brings them as a rule set, which the core changes to with
+         *  the server (native/elarni-domain/src/rule_sets.rs). The core holds the geofiles of the selected server's profile:
+         *  "sameGeofiles" says that the backup's own tunnel reads the same lists there. Those are the lists of its own profile
+         *  when both take them from the same links, its own preparation found the ones it needs, and each list its rules name
+         *  is in both profiles' files or in neither: the held files keep its lists ([assetSelectors]), with an empty one for a
+         *  list the link's file lacked, where a rule matches nothing and a negated one everything. */
+        fun coreCandidates(sources: List<JSONObject>, routes: List<JSONObject>, assignments: JSONObject, settings: JSONObject, selected: String, backups: List<String>): List<JSONObject> =
+            coreMembers(sources, routes, assignments, settings, selected, backups).map { (node, route, preference, same) ->
+                obj("server" to node.opt("config"), "sameGeofiles" to same).apply {
+                    route?.let { put("routes", it.opt("routeModel")) }
+                    preference?.let { put("preferredIp", it) }
+                }
+            }
+        private data class CoreMember(val node: JSONObject, val route: JSONObject?, val preference: String?, val sameGeofiles: Boolean)
+        /** Each of [ids] as its own start compiles it, and whether its rules read the lists of the files of the tunnel that the
+         *  server [started] starts ([coreCandidates]). */
+        private fun coreMembers(sources: List<JSONObject>, routes: List<JSONObject>, assignments: JSONObject, settings: JSONObject, started: String, ids: Collection<String>): List<CoreMember> {
+            val runs = coreRunnable(sources, routes, assignments)
+            val own = runs[started]?.second
+            val inherited = settings.string("profilePreferredIP", "inherit")
+            fun empty(route: JSONObject?) = route?.strings("skippedGeodata").orEmpty().toSet()
+            val same = HashMap<String, Boolean>()
+            fun sameLists(route: JSONObject?): Boolean {
+                if (route?.string("id") == own?.string("id")) return true
+                if (geofileLinks(route) != geofileLinks(own)) return false
+                if (route == null) return true
+                return same.getOrPut(route.string("id")) {
+                    if (route.string("geofileStatus") != "ready") return@getOrPut false
+                    // The lists only one of the two profiles' files have; without any, its rules are not read, which a
+                    // profile may have megabytes of.
+                    val apart = (empty(own) - empty(route)) + (empty(route) - empty(own))
+                    if (apart.isEmpty()) return@getOrPut true
+                    val (needed, skipped) = geodataNames(route, serversUnder(sources, assignments, route.string("id")))
+                    (needed + skipped).none { geodataList(it) in apart }
+                }
+            }
+            return ids.map { id ->
+                val (node, route) = runs[id] ?: throw AppFailure("invalid_automation")
+                CoreMember(node, route, node.string("ipPreference").ifEmpty { inherited }.takeIf { it != "inherit" }, sameLists(route))
+            }
+        }
+        /** What the core of a tunnel that the server [started] started holds of each of its servers ([running], [CorePlan.nodes])
+         *  besides the server's config: the routing profile and the IP preference its tunnel was compiled under, and whether
+         *  its rules read the lists of the files the core holds. A tunnel whose catalog gives another value starts again. A
+         *  config a refresh brought does not change it ([coreServersChanged] says when one does); empty for a server that is
+         *  gone, which that also says. */
+        fun coreRules(sources: List<JSONObject>, routes: List<JSONObject>, assignments: JSONObject, settings: JSONObject, started: String, running: Collection<String>): String {
+            val members = try { coreMembers(sources, routes, assignments, settings, started, running) } catch (_: AppFailure) { return "" }
+            // A route model may be megabytes: each is written once, whichever of the servers run under it.
+            val models = JSONObject()
+            members.forEach { member -> member.route?.let { models.put(it.string("id"), it.opt("routeModel")) } }
+            return Catalog.canonical(obj("routes" to models, "servers" to JSONArray(running.zip(members).map { (id, member) ->
+                obj("id" to id, "route" to member.route?.string("id").orEmpty(), "preferredIp" to member.preference.orEmpty(), "sameGeofiles" to member.sameGeofiles) })))
         }
         /** Whether a tunnel whose core changes between the servers [running] ([CorePlan.nodes]) starts again under [config]
-         *  with [selected] in use: the core keeps the servers it was started with, so one that recovery may no longer use
-         *  from the selected one, or that was [revised] since, stays its server as it was until a new start. [selected] is
+         *  with [selected] in use: the core keeps the servers it was started with, so one that recovery may no longer use, that
+         *  no core [runs] any more, or that was [revised] since, stays its server as it was until a new start. [selected] is
          *  one of them once the selection followed the core, and what a new start would take need not name them all. */
-        fun coreServersChanged(running: Collection<String>, config: JSONObject, selected: String, stands: (String) -> Boolean, revised: (String) -> Boolean): Boolean {
+        fun coreServersChanged(running: Collection<String>, config: JSONObject, selected: String, runs: (String) -> Boolean, revised: (String) -> Boolean): Boolean {
             val others = running.filter { it != selected }
             if (others.isEmpty()) return false
             val ids = config.strings("nodeIDs").toSet()
             if (!config.optBoolean("enabled") || config.string("policy") == "fixed" || selected !in ids) return true
-            return others.any { it !in ids || !stands(it) || revised(it) }
+            return others.any { it !in ids || !runs(it) || revised(it) }
         }
         /** What a tunnel's core is started with besides the selected server: its [backups] and the pages it tells a server that
          *  answers by. A tunnel whose catalog gives another value starts again. */
@@ -183,6 +310,28 @@ class Automation(saved: JSONObject) {
             if (backups.isEmpty()) "" else Catalog.canonical(obj("servers" to JSONArray(backups), "targets" to JSONArray(config.objects("targets").map { it.string("url") })))
         /** The outbounds of the servers that stand behind the selected one, of compileProfile's "failover" ([compiled]). */
         fun standInTags(compiled: JSONObject?): Set<String> = compiled?.objects("members").orEmpty().drop(1).map { it.string("tag") }.toSet()
+        /** The backup each of those outbounds is of, for the [backups] the compiler was given as candidates. */
+        fun coreServers(compiled: JSONObject?, backups: List<String>): Map<String, String> = compiled?.objects("members").orEmpty().drop(1).mapNotNull { member ->
+            (member.opt("candidate") as? Int)?.takeIf { it in backups.indices && member.string("tag").isNotEmpty() }?.let { member.string("tag") to backups[it] } }.toMap()
+        /** The tag of the outbound an [endpoint] of [config] is of ("addressPath": "/outbounds/<index>/…"); null for another's. */
+        fun endpointOutbound(config: JSONObject, endpoint: JSONObject): String? {
+            val parts = endpoint.string("addressPath").split('/')
+            if (parts.getOrNull(1) != "outbounds") return null
+            return parts.getOrNull(2)?.toIntOrNull()?.let { config.optJSONArray("outbounds")?.optJSONObject(it) }?.string("tag")?.takeIf(String::isNotEmpty)
+        }
+        /** A tunnel's [endpoints] under the DNS each is found by, as the config a host mapping is asked of ({"dns": …}). A
+         *  server that stands in under a rule set (the "elarniRuleSets" of [config]) is found as its own tunnel finds it: by
+         *  that rule set's DNS, whose hosts may give its name another address than the tunnel's own give the same name. */
+        fun endpointSections(config: JSONObject, endpoints: List<JSONObject>): Map<String, List<JSONObject>> {
+            val sets = config.mapObject("elarniRuleSets").objects("sets")
+            val sections = LinkedHashMap<String, MutableList<JSONObject>>()
+            endpoints.forEach { endpoint ->
+                val tag = endpointOutbound(config, endpoint)
+                val dns = sets.lastOrNull { tag != null && tag in it.strings("members") }?.opt("dns") ?: config.opt("dns")
+                sections.getOrPut(JSONObject().put("dns", dns ?: JSONObject.NULL).toString()) { mutableListOf() }.add(endpoint)
+            }
+            return sections
+        }
         /** [compiled] is compileProfile's "failover" for the [backups] it was given, and [prepared] that config once its addresses
          *  are resolved, where a server that has none is a closed outbound. Null when there is nothing to move to, or no page
          *  to tell a server that answers by. */
@@ -196,7 +345,7 @@ class Automation(saved: JSONObject) {
                 val tag = member.string("tag").ifEmpty { return null }
                 // The first is the selected server's own outbound; the tunnel does not start without it.
                 if (index == 0) { if (tag !in open) return null; nodes[tag] = selected }
-                else if (member.opt("server") is Int && member.getInt("server") in backups.indices && tag in open) nodes[tag] = backups[member.getInt("server")]
+                else if (member.opt("candidate") is Int && member.getInt("candidate") in backups.indices && tag in open) nodes[tag] = backups[member.getInt("candidate")]
             }
             fun pages(from: List<JSONObject>) = JSONArray(from.take(8).mapNotNull { page -> page.string("url").takeIf(String::isNotEmpty)?.let { obj("url" to it) } })
             val asked = pages(targets); val fetched = pages(transfers)

@@ -935,6 +935,73 @@ class AndroidVpnE2E {
         } }
     }
 
+    // The core has the servers under other routing profiles too, each as the tunnel its own start would compile: its rules, its
+    // DNS and its lists of the geofiles come into use with it, and no tunnel starts for the move.
+    @Test fun coreMovesToAServerUnderAnotherRoutingProfileWithItsRules() {
+        // The backup answers at its own address only: under the first server's pin of the name they share, nothing would.
+        SocksFixture().use { first -> SocksFixture(address = "127.0.0.2").use { second -> HTTPFixture().use { feed -> HTTPFixture().use { lists ->
+            // The two addresses the traffic fixture sends to, a list each.
+            lists.binary = ip("AA", 10, 0, 2) + ip("BB", 198, 18, 0)
+            // Each profile blocks a list the other carries, both from one link. The first one's files are reduced before the
+            // second profile is there. A rule reads the address a connection goes to, not one its name would be looked up as.
+            fun profile(name: String, vararg blocked: String) = obj("Name" to name, "DomainStrategy" to "AsIs", "RemoteDNSType" to "DoU", "RemoteDNSIP" to "1.1.1.1",
+                "DomesticDNSType" to "DoU", "DomesticDNSIP" to "8.8.8.8", "Geoipurl" to lists.url, "UseChunkFiles" to "true", "BlockIp" to JSONArray(blocked.toList())).toString()
+            fun route(name: String, blocked: String): String {
+                call("saveRouting", obj("text" to profile(name, blocked)))
+                val id = snapshot().routes.single { it.string("name") == name }.getString("id")
+                var result = call("refreshGeofiles", obj("id" to id))
+                while (result.has("warning")) result = call("approveResource", obj("token" to result.getJSONObject("warning").getString("token")))
+                assertEquals("ready", snapshot().route(id).getString("geofileStatus"))
+                return id
+            }
+            val own = route("Primary route", "geoip:bb")
+            val reduced = snapshot().route(own).getString("assetRevision")
+            val other = route("Backup route", "geoip:aa")
+            fun server(name: String, port: Int, address: String) = obj("remarks" to name, "dns" to obj("hosts" to obj("node.backup.test" to address)),
+                "outbounds" to JSONArray(listOf(obj("tag" to "proxy", "protocol" to "socks", "settings" to obj("servers" to JSONArray(listOf(obj("address" to "node.backup.test", "port" to port))))))))
+            call("import", obj("text" to server("Primary", first.port, "127.0.0.1").toString()))
+            feed.body = JSONArray(listOf(server("Backup", second.port, "127.0.0.2"))).toString()
+            call("approveSource", obj("token" to call("import", obj("text" to feed.url)).getJSONObject("warning").getString("token")))
+            val catalog = snapshot()
+            val local = catalog.sources.single { it.string("url") != feed.url }; val provider = catalog.sources.single { it.string("url") == feed.url }
+            val primary = local.objects("nodes").single().getString("id"); val backup = provider.objects("nodes").single().getString("id")
+            call("assignRouting", obj("id" to local.getString("id"), "routeId" to own))
+            call("assignRouting", obj("id" to provider.getString("id"), "routeId" to other))
+            call("select", obj("id" to primary))
+            // The page a server is checked by is in neither list: each profile sends it through its server.
+            call("automation", obj("configuration" to obj("schemaVersion" to 1, "enabled" to true, "policy" to "orderedFallback",
+                "subscriptionID" to local.getString("id"), "nodeIDs" to JSONArray(listOf(primary, backup)),
+                "targets" to JSONArray(listOf(obj("id" to "fixture", "url" to "http://198.18.77.2:$httpPort/health", "expectedStatus" to 200, "expectedBody" to "proxy:elarni-synthetic"))))))
+            connect()
+            assertEquals("The core holds no server under other rules", listOf(primary, backup), repo.engine.coreNodes?.values?.toList())
+            assertNotEquals("The files still lack the other profile's list", reduced, snapshot().route(own).getString("assetRevision"))
+            assertTrue(traffic("a", "tcp", httpPort).contains("proxy:elarni-synthetic"))
+            assertEquals("The server in use carries the traffic", 0, second.requests)
+            // The first server's rules: the list the second blocks passes, its own is blocked.
+            assertEquals("proxy:elarni-udp-fixture", traffic("b", "udp", udpPort))
+            assertEquals("", traffic("b", "udp", udpPort, "198.18.0.81", expectReply = false))
+            assertEquals(0, Native.call("readFailover").getJSONObject("status").getInt("switches"))
+            first.close()
+            traffic("a", "tcp", httpPort, expectReply = false)
+            ui.waitUntil(20_000) { repo.state.value.catalog.string("selectedNodeId") == backup }
+            assertEquals("connected", repo.state.value.connection)
+            val moved = Native.call("readFailover")
+            assertTrue("The tunnel started again: $moved", moved.optBoolean("running") && moved.getJSONObject("status").getInt("switches") == 1)
+            // Its rules came with it.
+            assertTrue(traffic("a", "tcp", httpPort, "198.18.0.81").contains("proxy:elarni-synthetic"))
+            assertTrue(second.requests > 0)
+            assertEquals("proxy:elarni-udp-fixture", traffic("b", "udp", udpPort, "198.18.0.81"))
+            assertEquals("", traffic("b", "udp", udpPort, expectReply = false))
+            // The core still holds the first server as its own tunnel, and reads that one's geofiles: an edit of its rules is
+            // one of the tunnel, wherever the selection is. Its files wait for a start under it, so it stands behind nobody.
+            call("saveRouting", obj("id" to own, "text" to profile("Primary route", "geoip:bb", "198.18.99.0/24")))
+            assertEquals("connected", repo.state.value.connection)
+            assertEquals(backup, snapshot().selected)
+            assertFalse("The tunnel kept rules its first server no longer has", Native.call("readFailover").optBoolean("running"))
+            assertEquals("", traffic("b", "udp", udpPort, expectReply = false))
+        } } } }
+    }
+
     @Test fun healthNeedsOnlyOnePassingTarget() {
         Automation.healthInterval = 1.0
         try { SocksFixture().use { first -> SocksFixture().use { second ->
@@ -1653,8 +1720,8 @@ private fun testDestination(target: ByteArray): Boolean {
 }
 
 /** Synthetic SOCKS peer never opens an outbound connection; it answers only local test payloads. */
-private class SocksFixture(private val status: Int = 200, port: Int = 0) : AutoCloseable {
-    private val listener = ServerSocket(port, 32, InetAddress.getByName("127.0.0.1"))
+private class SocksFixture(private val status: Int = 200, port: Int = 0, address: String = "127.0.0.1") : AutoCloseable {
+    private val listener = ServerSocket(port, 32, InetAddress.getByName(address))
     private val executor = Executors.newCachedThreadPool()
     private val sockets = java.util.concurrent.ConcurrentLinkedQueue<AutoCloseable>()
     @Volatile var requests = 0

@@ -486,25 +486,36 @@ class Catalog(val data: JSONObject, private val snapshot: Boolean = false) {
         if (preference != "inherit") request.put("preferredIp", preference)
         return request
     }
-    /** Which servers stand in for the selected one in its core ([Automation.standsIn]); null without a selected server a core runs. */
-    private fun standsIn(): ((String) -> Boolean)? = Automation.standsIn(sources, routes, assignments, settings, selected)
+    /** The servers a core runs, each with the routing profile that is on for it ([Automation.coreRunnable]). */
+    private fun coreRunnable() = once("coreRunnable") { Automation.coreRunnable(sources, routes, assignments) }
     /** The servers the tunnel's core may move to by itself when the selected one stops answering ([Automation.coreBackups]). */
     fun coreBackups(): List<String> {
         val config = data.optJSONObject("automation") ?: return emptyList()
-        if (!config.optBoolean("enabled") || selected.isEmpty()) return emptyList()
-        return Automation.coreBackups(config, selected, standsIn() ?: return emptyList())
+        val runs = coreRunnable()
+        if (!config.optBoolean("enabled") || selected !in runs) return emptyList()
+        // A profile is written out once, whichever of the servers run under it.
+        val sizes = java.util.IdentityHashMap<Any, Long>()
+        fun size(value: Any?) = if (value == null) 0L else sizes.getOrPut(value) { value.toString().length.toLong() }
+        return Automation.coreBackups(config, selected, runs::containsKey, { id -> runs.getValue(id).let { (node, route) -> size(node.opt("config")) + size(route?.opt("routeModel")) } })
     }
     /** Whether a tunnel whose core changes between the servers [running] starts again under this catalog
      *  ([Automation.coreServersChanged]); [revised] says which of them the change gave another config. */
     fun coreServersChanged(running: Collection<String>, revised: (String) -> Boolean): Boolean =
-        Automation.coreServersChanged(running, data.optJSONObject("automation") ?: Automation.defaults(), selected, standsIn() ?: { false }, revised)
-    /** [compile] for the tunnel of server [id] whose core may move to [backups]: its config, and the compiler's "failover",
-     *  which names the outbounds of the ones it kept ([Automation.corePlan]); null without any. */
+        Automation.coreServersChanged(running, data.optJSONObject("automation") ?: Automation.defaults(), selected, coreRunnable()::containsKey, revised)
+    /** What a core that the server [started] started holds of its servers [running] besides their configs ([Automation.coreRules]). */
+    fun coreRules(started: String, running: Collection<String>) = Automation.coreRules(sources, routes, assignments, settings, started, running)
+    /** What the geofiles of routing profile [id] are reduced to ([Automation.assetSelectors]). */
+    fun assetSelectors(id: String) = Automation.assetSelectors(sources, routes, assignments, id)
+    /** Whether the reduced files of routing profile [id] were made for other lists ([Automation.assetsStale]). */
+    fun assetsStale(id: String) = Automation.assetsStale(sources, routes, assignments, id)
+    /** [compile] for the tunnel of server [id] whose core may move to [backups], each given as the tunnel its own start would
+     *  compile ([Automation.coreCandidates]): its config, and the compiler's "failover", which names the outbounds of the
+     *  ones it kept ([Automation.corePlan]); null without any. */
     fun compileTunnel(id: String, backups: List<String>, context: Context?, inboundAuth: JSONObject? = null): Pair<JSONObject, JSONObject?> {
         val node = node(id)
         if (node.string("format") != "xrayProfile") throw AppFailure("unsupported_profile")
         val request = compileRequest(node, routeFor(id), settings, context, settings.getBoolean("xrayTunEnabled"), inboundAuth).put("profile", node.getJSONObject("config"))
-        if (backups.isNotEmpty()) request.getJSONObject("runtime").put("failoverServers", JSONArray(backups.map { node(it).getJSONObject("config") }))
+        if (backups.isNotEmpty()) request.getJSONObject("runtime").put("failoverCandidates", JSONArray(Automation.coreCandidates(sources, routes, assignments, settings, id, backups)))
         val reply = Native.domain("compileProfile", request)
         return tunnelConfig(reply) to reply.optJSONObject("failover")
     }

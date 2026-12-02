@@ -1766,8 +1766,8 @@ internal fun largeSite(code: String, domain: String, filler: Int): ByteArray {
     val prefix = site(code, domain) + byteArrayOf(10) + varint(head.size + filler) + head
     return prefix.copyOf(prefix.size + filler)
 }
-internal fun ip(code: String, first: Int) =
-    field(10, field(10, code.toByteArray()) + field(18, field(10, byteArrayOf(first.toByte(), 0, 2, 0)) + byteArrayOf(0x10, 24)))
+internal fun ip(code: String, first: Int, second: Int = 0, third: Int = 2) =
+    field(10, field(10, code.toByteArray()) + field(18, field(10, byteArrayOf(first.toByte(), second.toByte(), third.toByte(), 0)) + byteArrayOf(0x10, 24)))
 
 /** Stands in for another app's Parcelable class; the share test renames it inside the parcel. */
 private class ForeignParcelable : android.os.Parcelable {

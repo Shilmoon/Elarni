@@ -34,7 +34,7 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
   profile has rules, which was refused before ("Automatic checks unavailable for this routing
   setup"): the app still checks no server and moves to none by itself under such rules, and the
   core moves between the servers that share them.
-- On Windows and Linux, the headless daemon included, a backup under other rules stands in
+- On Windows, Linux and Android, the headless daemon included, a backup under other rules stands in
   without a restart too: a server under another routing profile, of another subscription, or
   with another IP preference. The core is started with the routing rules and the DNS each such
   server's own tunnel would have, and changes them together with the server. Connections open at
@@ -47,7 +47,10 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
   that only one of the two profiles' files have. A change of a backup's routing profile starts
   a running tunnel that holds that backup again. The backups are given to the core together
   with their routing profiles, 8 MiB at most: one whose profile no longer fits beside the ones
-  before it is reached by a restart.
+  before it is reached by a restart. Android reduces a profile's geofiles when a
+  tunnel under it starts: files made for other lists are reduced again then, from the download
+  they came with, and a backup whose own profile has no geofiles yet (no tunnel was started
+  under it, and they were not refreshed) is reached by a restart when its rules read them.
 
 ## 0.6.6 - 2026-11-30
 

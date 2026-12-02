@@ -566,7 +566,9 @@ class Repository(private val app: ElarniApplication) {
         val route = value.routeFor(value.selected)
         if (route != null) {
             if (route.mapObject("profile").objects("ManagedSources").any { !route.mapObject("lists").has(it.string("id")) }) { value.refreshManaged(route.getString("id")); edits++ }
-            if (route.string("assetRevision").isEmpty()) { assets.prepare(value, route.getString("id")); edits++ }
+            // The files also keep the lists of the other profiles over the same links, whose servers the core may move to with
+            // their own rules; files made for other lists are reduced again, from the download they came with.
+            if (route.string("assetRevision").isEmpty() || value.assetsStale(route.getString("id"))) { assets.prepare(value, route.getString("id")); edits++ }
         }
         check(generation)
         engine.start(value, keepTunnel, answers) { check(generation) }
@@ -605,10 +607,15 @@ class Repository(private val app: ElarniApplication) {
         fun revision(catalog: Catalog, id: String) = catalog.nodeOrNull(id)?.string("configurationRevision", id)
         fun coreLeft() = engine.coreNodes?.values?.let { running ->
             candidate.coreServersChanged(running) { !refresh && revision(before, it) != revision(candidate, it) } } == true
+        // The core holds each of its servers as the tunnel its own start compiled: its routing profile and IP preference too.
+        fun coreRules(catalog: Catalog) = engine.coreNodes?.values?.let { catalog.coreRules(it.first(), it) }
+        // And reads the geofiles of the server it was started with, wherever the selection has followed it since.
+        fun heldAssets(catalog: Catalog) = (engine.coreNodes?.values?.firstOrNull()?.takeIf { catalog.nodeOrNull(it) != null } ?: catalog.selected)
+            .takeIf(String::isNotEmpty)?.let { catalog.routeFor(it)?.string("assetRevision") }
         val runtimeChanged = wasRunning && !(refresh && candidate.selected.isNotEmpty() && next == null) &&
             (before.selected != candidate.selected || candidate.selected.isEmpty() || next.let { it != null && runtime(before) != it } ||
             runtimeSettings(before) != runtimeSettings(candidate) || coreInputs(before) != coreInputs(candidate) || coreLeft() ||
-            before.routeFor(before.selected)?.string("assetRevision") != candidate.routeFor(candidate.selected)?.string("assetRevision"))
+            coreRules(before) != coreRules(candidate) || heldAssets(before) != heldAssets(candidate))
         // A failed start keeps its interface only for recovery to retry; without a server or recovery it just drops traffic.
         val release = !wasRunning && engine.service?.holdsTunnel == true && (candidate.selected.isEmpty() || !wantsRecovery(candidate))
         if (release && candidate.selected.isEmpty()) candidate.data.put("connectionIntent", false)
