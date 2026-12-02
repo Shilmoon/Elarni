@@ -764,8 +764,17 @@ final class ElarniTests: XCTestCase {
       return (processFootprint(), live, peak, sys)
     }
     func megabytes(_ bytes: Int) -> String { String(format: "%.1f", Double(bytes) / 1_048_576) }
-    _ = try NativeAPI.invoke("setMemoryLimit", ["bytes": TunnelRuntimeSettings.defaults.memoryLimitBytes])
+    // ELARNI_RULE_SETS_LIMIT_MB measures under another limit of the core's memory than the extension's, as the
+    // other platforms' cores run: 0 is none.
+    let megabyteLimit = ProcessInfo.processInfo.environment["ELARNI_RULE_SETS_LIMIT_MB"].flatMap(Int.init)
+    let coreLimit = megabyteLimit.map { $0 == 0 ? Int(Int64.max) : $0 * 1_048_576 } ?? TunnelRuntimeSettings.defaults.memoryLimitBytes
+    _ = try NativeAPI.invoke("setMemoryLimit", ["bytes": coreLimit])
     defer { _ = try? NativeAPI.invoke("stopXray") }
+    let clock = ContinuousClock()
+    func milliseconds(_ since: ContinuousClock.Instant) -> String {
+      let elapsed = clock.now - since
+      return "\(elapsed.components.seconds * 1000 + elapsed.components.attoseconds / 1_000_000_000_000_000)"
+    }
     // A case is "backups,KiB of each server's route model,whether the rules read the geofile's list instead". Each
     // is measured in a process of its own (ELARNI_RULE_SETS_CASES names it): what one leaves mapped the next would
     // count as its own.
@@ -784,12 +793,16 @@ final class ElarniTests: XCTestCase {
       let bytes = kilobytes * 1024
       for index in 0...backups where bytes > 0 || geofile { _ = try model(index, bytes: bytes, geofile: geofile) }
       var sampler = FootprintPeak()
+      var began = clock.now
       let prepared = try autoreleasepool { try prepare(backups: backups, bytes: bytes, geofile: geofile) }
+      let prepareTime = milliseconds(began)
       let preparePeak = sampler.stop() - base
       sampler = FootprintPeak()
       var request: [String: Any] = ["configJSON": prepared.config]
       if let failover = prepared.failover { request["failover"] = failover }
+      began = clock.now
       try coreCall("runXrayFromJson", request)
+      let startTime = milliseconds(began)
       let startPeak = sampler.stop() - base
       let settled = try await settle()
       // A live switch prepares the next configuration while this core still runs, then starts it in its place.
@@ -797,10 +810,12 @@ final class ElarniTests: XCTestCase {
       let next = try autoreleasepool { try prepare(backups: backups, bytes: bytes, geofile: geofile) }
       let againPeak = sampler.stop() - base
       sampler = FootprintPeak()
+      began = clock.now
       try coreCall("stopXray", [:])
       var again: [String: Any] = ["configJSON": next.config]
       if let failover = next.failover { again["failover"] = failover }
       try coreCall("runXrayFromJson", again)
+      let switchTime = milliseconds(began)
       let switchPeak = sampler.stop() - base
       let switched = try await settle()
       try coreCall("stopXray", [:])
@@ -819,10 +834,11 @@ final class ElarniTests: XCTestCase {
       let costs: [String] = [megabytes(preparePeak), megabytes(startPeak), megabytes(settled.footprint - base), megabytes(againPeak),
         megabytes(switchPeak), megabytes(switched.footprint - base), megabytes(settled.live), megabytes(settled.heap),
         megabytes(settled.sys), megabytes(switched.live), megabytes(switched.sys)]
-      lines.append(inputs.joined(separator: " ") + " | " + costs.joined(separator: " "))
+      lines.append(inputs.joined(separator: " ") + " | " + costs.joined(separator: " ") + " | " + [prepareTime, startTime, switchTime].joined(separator: " "))
     }
     // backups modelKiB geofile requestMiB configMiB sets leftOut | footprint peaks over the one before any core, MiB:
-    // prepare start settled prepareAgain switch switched | Go heap, MiB: live peak sys, after the switch live sys
+    // prepare start settled prepareAgain switch switched | Go heap, MiB: live peak sys, after the switch live sys |
+    // milliseconds: prepare (compile and the core's check), the core's start, stop and start
     let text = lines.map { $0 + "\n" }.joined()
     if let file = try? FileHandle(forWritingTo: report) {
       defer { try? file.close() }
