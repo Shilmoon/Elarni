@@ -2,7 +2,6 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
-import 'dart:math';
 
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -18,27 +17,38 @@ import 'package:elarni/wifi_network.dart';
 const userID = '00000000-0000-4000-8000-000000000001';
 const body = 'elarni-windows-loopback-fixture';
 
-final _random = Random();
-final _handedOut = <int>{};
+// scripts/check-windows runs at most 8 shards, each a process of its own.
+const _shard = int.fromEnvironment('ELARNI_TEST_SHARD') % 8;
+final _ports = [for (var i = 0; i < 1000; i++) 12000 + _shard * 1000 + i]
+  ..shuffle();
 
 /// A loopback port, free for TCP and UDP, that no test of this run was given. It is not one the
 /// system hands out by itself (Linux from 32768, macOS and Windows from 49152): such a port, freed
 /// here, could go to another suite's outgoing connection before the core binds it, which then
-/// fails with listener_unavailable "taken" (seen under load, 6 of 119 runs).
+/// fails with listener_unavailable "taken" (seen under load, 6 of 119 runs). Nor is it one another
+/// process of the run picks: the Go traffic tests beside this suite take 20000-31999, and each
+/// shard has its own thousand of 12000-19999 (one shared range still failed 1 of 102 runs).
 Future<int> freePort() async {
-  while (true) {
-    final port = 20000 + _random.nextInt(12000);
-    if (!_handedOut.add(port)) continue;
+  while (_ports.isNotEmpty) {
+    final port = _ports.removeLast();
     try {
       final tcp = await ServerSocket.bind(InternetAddress.loopbackIPv4, port);
       await tcp.close();
-      final udp = await RawDatagramSocket.bind(InternetAddress.loopbackIPv4, port);
+      final udp = await RawDatagramSocket.bind(
+        InternetAddress.loopbackIPv4,
+        port,
+      );
       udp.close();
       return port;
     } on SocketException {
       // Taken, or reserved (Windows excludes port ranges for Hyper-V): try another.
     }
   }
+  // All of them taken or reserved: one the system picks.
+  final socket = await ServerSocket.bind(InternetAddress.loopbackIPv4, 0);
+  final port = socket.port;
+  await socket.close();
+  return port;
 }
 
 // The core retires every asset revision its catalog does not name, so a test
