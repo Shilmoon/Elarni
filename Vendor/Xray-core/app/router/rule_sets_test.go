@@ -36,6 +36,12 @@ func (d *setDNS) PathMoved() {
 	d.moved++
 }
 
+// standbyDNS is what setDNS hands out for the checks of a server that stands by.
+type standbyDNS struct{ *setDNS }
+
+// Standby implements dns.StandbyClient.
+func (d *setDNS) Standby() dns.Client { return standbyDNS{d} }
+
 func (d *setDNS) moves() int {
 	d.mu.Lock()
 	defer d.mu.Unlock()
@@ -372,5 +378,65 @@ func TestTheDNSOfARuleSetIsToldWhenItsServerChanges(t *testing.T) {
 	common.Must(sets.router.SetOverrideTarget("servers", "a1"))
 	if sets.own.moves() != 3 {
 		t.Fatalf("a move by the balancer's override told the DNS %d times in all, want 3", sets.own.moves())
+	}
+}
+
+// A server that stands by is checked while another is in use: by a connection that goes to it
+// under its own rules and resolves by its own DNS, as its traffic will after a move. The check
+// moves nothing: the tunnel's flows, and what the rule set of that server sends itself, go as
+// they went, and its DNS is told of no change of server.
+func TestACheckOfAServerThatStandsByMovesNothing(t *testing.T) {
+	sets := newTwoSets(t)
+	before, _, _, _ := sets.router.Selected()
+	check, err := sets.router.PinTo(context.Background(), "servers", "b1", "other")
+	if err != nil {
+		t.Fatal(err)
+	}
+	state, pinned := routing.PinnedFromContext(check).(routing.Pinned)
+	if !pinned || state.RuleSet() != "other" {
+		t.Fatalf("the check is pinned to %v, want the rule set of the server it checks", routing.PinnedFromContext(check))
+	}
+	if got := dns.FlowClient(check, nil); got != dns.Client(standbyDNS{sets.other}) {
+		t.Fatalf("the check resolves by %v, want the DNS of its server's rule set as it answers for a server that stands by", got)
+	}
+	// It is routed by the rules of its server, to that server.
+	link := siteTest()
+	link.Pinned = routing.PinnedFromContext(check)
+	route, err := sets.router.PickRoute(link)
+	if err != nil || route.GetOutboundTag() != "b1" {
+		t.Fatalf("a connection of the check went to %v (%v), its server is \"b1\"", route, err)
+	}
+	// The dispatcher pins a flow where it enters: the check keeps its own.
+	if sets.router.Pin(check) != check {
+		t.Fatal("a check that entered the dispatcher was pinned anew, to the server in use")
+	}
+	if seq, set, _, member := sets.router.Selected(); seq != before || set != "" || member != "a1" {
+		t.Fatalf("after the check the router reports the move %d to %q under %q, it was %d to \"a1\"", seq, member, set, before)
+	}
+	if got := sets.route(t); got != "a1" {
+		t.Fatalf("after the check the tunnel's flows went to %q", got)
+	}
+	if sets.router.Moves() != before || sets.other.moves() != 0 || sets.own.moves() != 1 {
+		t.Fatal("a check counted as a move, or the DNS of a rule set was told of a change of server")
+	}
+	// What the rule set "other" sends itself is not routed to the server a check named.
+	itself := sets.router.Repin(routing.ContextWithRuleSet(context.Background(), "other"))
+	link = siteTest()
+	link.Pinned = routing.PinnedFromContext(itself)
+	if route, err := sets.router.PickRoute(link); err == nil && route.GetOutboundTag() == "b1" {
+		t.Fatal("what a rule set sends itself went to the server a check named")
+	}
+	// The server in use is checked the same way, under the tunnel's own rules.
+	check, err = sets.router.PinTo(context.Background(), "servers", "a1", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := dns.FlowClient(check, nil); got != dns.Client(standbyDNS{sets.own}) {
+		t.Fatalf("the check of the server in use resolves by %v", got)
+	}
+	for _, wrong := range [][3]string{{"servers", "b1", "missing"}, {"missing", "b1", "other"}, {"servers", "", "other"}} {
+		if _, err := sets.router.PinTo(context.Background(), wrong[0], wrong[1], wrong[2]); err == nil {
+			t.Errorf("a check was pinned to the balancer %q, the server %q and the rule set %q", wrong[0], wrong[1], wrong[2])
+		}
 	}
 }

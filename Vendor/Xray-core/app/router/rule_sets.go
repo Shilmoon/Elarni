@@ -37,6 +37,8 @@ type selection struct {
 	set      *ruleSet
 	balancer string
 	member   string
+	// Of a check alone (PinTo): the DNS of its rule set as it answers for a server that stands by.
+	standby dns.Client
 }
 
 // A test waits here, in a decision that has read the server in use and nothing else yet
@@ -46,7 +48,13 @@ var decisionPinned func()
 // content is what a decision that began under chosen routes by.
 func (r *Router) content(chosen *selection) ([]*Rule, Config_DomainStrategy, dns.Client) {
 	if chosen == nil || chosen.set == nil {
+		if chosen != nil && chosen.standby != nil {
+			return *r.rules.Load(), r.domainStrategy, chosen.standby
+		}
 		return *r.rules.Load(), r.domainStrategy, r.dns
+	}
+	if chosen.standby != nil {
+		return *chosen.set.rules.Load(), chosen.set.strategy, chosen.standby
 	}
 	return *chosen.set.rules.Load(), chosen.set.strategy, chosen.set.dns
 }
@@ -327,4 +335,35 @@ func (r *Router) ReloadRuleSets(base *Config, sets map[string]*Config) error {
 		closeWebhooks(built.old)
 	}
 	return nil
+}
+
+// PinTo returns ctx for a check of member, a server reached by balancer under the rule set named
+// set ("" for the router's own), made while that server or another is in use. What enters with it
+// is routed by that server's rules, to that server, and resolves by that rule set's DNS as it
+// answers for a server that stands by (dns.StandbyClient): as the server's traffic will after a
+// move to it. It is no move, and nothing else is routed by it.
+func (r *Router) PinTo(ctx context.Context, balancer, member, set string) (context.Context, error) {
+	if member == "" {
+		return ctx, errors.New("a check names a server")
+	}
+	r.mu.Lock()
+	var target *ruleSet
+	if set != "" {
+		if target = r.sets[set]; target == nil {
+			r.mu.Unlock()
+			return ctx, errors.New("cannot find the rule set ", set)
+		}
+	}
+	_, found := r.balancersOf(target)[balancer]
+	r.mu.Unlock()
+	if !found {
+		return ctx, errors.New("cannot find tag")
+	}
+	chosen := &selection{set: target, balancer: balancer, member: member}
+	_, _, client := r.content(chosen)
+	if standby, ok := client.(dns.StandbyClient); ok {
+		client = standby.Standby()
+		chosen.standby = client
+	}
+	return dns.ContextWithFlowClient(routing.ContextWithPinned(ctx, chosen), client), nil
 }

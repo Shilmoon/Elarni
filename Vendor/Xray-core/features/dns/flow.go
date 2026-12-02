@@ -30,3 +30,9 @@ func FlowClient(ctx context.Context, fallback Client) Client {
 type PathMover interface {
 	PathMoved()
 }
+
+// StandbyClient is a DNS that answers for the checks of a server that stands by while another is
+// in use (Elarni): Standby asks what the DNS asks, and its answers count as given to no app.
+type StandbyClient interface {
+	Standby() Client
+}
