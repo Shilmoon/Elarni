@@ -1616,6 +1616,43 @@ fn ffi_compile_profile_reports_the_failover_it_compiled() {
             .get("failover")
             .is_none()
     );
+    assert!(response.get("failoverLeftOut").is_none());
+    // Servers under rules of their own: each member says where it was in the candidates and the
+    // rule set it runs under, and each candidate that does not stand in says why.
+    let response = compile(
+        json!({"failoverBudget": {"configBytes": 1 << 20, "outbounds": 64},
+        "failoverCandidates": [
+            {"server": node("same", "edge.example.com")},
+            {"server": node("backup", "nl.example.com"), "preferredIp": "ipv4", "sameGeofiles": true,
+                "routes": {"rules": [], "dnsServers": ["192.0.2.53"], "fallbackAction": "proxy"}}]}),
+    );
+    let members = response["failover"]["members"].as_array().unwrap();
+    assert_eq!(members.len(), 2);
+    assert_eq!(members[1]["candidate"], 1);
+    assert_eq!(members[1]["set"], "elarni-rules-1");
+    assert_eq!(
+        response["failoverLeftOut"],
+        json!([{"candidate": 0, "reason": "sameServer"}])
+    );
+    let config: Value = serde_json::from_str(response["configUtf8"].as_str().unwrap()).unwrap();
+    assert_eq!(
+        config["elarniRuleSets"]["sets"][0]["members"],
+        json!([members[1]["tag"]])
+    );
+    assert!(
+        response["endpoints"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|endpoint| endpoint["host"] == "nl.example.com")
+    );
+    let all =
+        compile(json!({"failoverCandidates": [{"server": node("backup", "nl.example.com")}]}));
+    assert_eq!(all["failoverLeftOut"], json!([]));
+    assert_eq!(
+        all["failover"]["members"][1],
+        json!({"tag": all["failover"]["members"][1]["tag"], "candidate": 0})
+    );
 }
 
 // Fragmentation is best effort for a single server too (the Apple apps compile bare outbounds

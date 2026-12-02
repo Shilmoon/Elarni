@@ -489,6 +489,11 @@ fn execute(request: &[u8]) -> (ElarniStatus, Value) {
                     if let Some(failover) = result.failover {
                         response["failover"] = json!(failover);
                     }
+                    // Present whenever candidates were given, so the apps tell "all stand in"
+                    // from a compile that does not read candidates.
+                    if !payload.runtime.failover_candidates.is_empty() {
+                        response["failoverLeftOut"] = json!(result.left_out);
+                    }
                     (ELARNI_STATUS_OK, response)
                 }
                 Err(error) => (

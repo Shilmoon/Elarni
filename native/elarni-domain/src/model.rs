@@ -197,6 +197,15 @@ pub struct RuntimeOptions {
     /// are tried (profile.rs compiles them; libXray's failover.go moves the traffic).
     #[serde(default)]
     pub failover_servers: Vec<FailoverServer>,
+    /// The servers that stand in for it though their own tunnels run under other rules, in the
+    /// order they are tried, after `failover_servers` (rule_sets.rs compiles them; the core
+    /// changes the rules with the server, libXray's rule_sets.go).
+    #[serde(default)]
+    pub failover_candidates: Vec<FailoverCandidate>,
+    /// How large the tunnel may grow by `failover_candidates`; none for the limits of the
+    /// boundary every platform hands a config over (8 MiB, 1024 outbounds).
+    #[serde(default)]
+    pub failover_budget: Option<FailoverBudget>,
 }
 
 impl Default for RuntimeOptions {
@@ -221,6 +230,8 @@ impl Default for RuntimeOptions {
             use_dns_from_json: true,
             profile_dns_mode: ProfileDnsMode::Inherit,
             failover_servers: Vec::new(),
+            failover_candidates: Vec::new(),
+            failover_budget: None,
         }
     }
 }
@@ -236,6 +247,39 @@ impl std::fmt::Debug for FailoverServer {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter.write_str("FailoverServer([REDACTED])")
     }
+}
+
+/// A server that could stand in for the selected one, as the request its own tunnel would be
+/// compiled from: the server (a node's outbound, or a profile whose first outbound carries it),
+/// the routing profile it runs under and its IP preference. The rest of the request is the
+/// tunnel's.
+#[derive(Clone, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct FailoverCandidate {
+    pub server: serde_json::Value,
+    #[serde(default)]
+    pub routes: Option<RouteModel>,
+    #[serde(default)]
+    pub preferred_ip: Option<PreferredIp>,
+    /// Whether the geodata files its rules read are the files the tunnel runs with. A rule
+    /// names a file's entry, not its content: without this its rules do not join the tunnel.
+    #[serde(default)]
+    pub same_geofiles: bool,
+}
+
+// It carries its credentials, and its routing profile the names the user routes.
+impl std::fmt::Debug for FailoverCandidate {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("FailoverCandidate([REDACTED])")
+    }
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct FailoverBudget {
+    /// The compiled config's size in bytes.
+    pub config_bytes: usize,
+    pub outbounds: usize,
 }
 
 /// `target` is direct, routing, block, server (with `server`: a node's outbound, or a

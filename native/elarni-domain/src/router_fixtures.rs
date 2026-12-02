@@ -226,6 +226,7 @@ fn compiled_fixtures() -> Value {
         ),
     ];
     let mut fixtures = json!({
+        "rule-sets": rule_sets_fixture(),
         "fake-dns": serde_json::from_slice::<Value>(&fake_dns).unwrap(),
         "tun": tun(&RuntimeOptions::default()),
         "tun-per-app": tun(&RuntimeOptions {
@@ -243,6 +244,140 @@ fn compiled_fixtures() -> Value {
         fixtures[format!("per-app-change-{index}")] = config;
     }
     fixtures
+}
+
+/// Servers that stand behind the selected one under rules of their own: the tunnel with its
+/// rule sets, and the tunnel each server's own start compiles, every config prepared as the app
+/// prepares a start. libXray's xray/rule_sets_compiled_test.go starts the tunnel in the real
+/// core and asks it, on each server, what it asks that server's own tunnel.
+fn rule_sets_fixture() -> Value {
+    let server = |host: &str| {
+        json!({"tag": "proxy", "protocol": "vless", "settings": {"address": host, "port": 443,
+            "id": "00000000-0000-4000-8000-000000000003", "encryption": "none"},
+            "streamSettings": {"network": "raw", "security": "tls"}})
+    };
+    // Every name the router is asked about is in the hosts of every DNS here, so no question
+    // leaves the host; what the hosts say of a name differs from one DNS to another.
+    let names = [
+        "blocked.test",
+        "other-blocked.test",
+        "direct-range.test",
+        "outside.test",
+        "named-in-range.test",
+        "moves.test",
+    ];
+    let hosts = |moves: &str| {
+        json!({"blocked.test": ["192.0.2.1"], "other-blocked.test": ["192.0.2.2"],
+            "direct-range.test": ["198.51.100.7"], "outside.test": ["203.0.113.9"],
+            "named-in-range.test": ["198.51.100.8"], "moves.test": [moves]})
+    };
+    // The selected server's routing profile, and another one: other rules, other resolvers,
+    // and another address for a name.
+    let own = json!({
+        "rules": [
+            {"action": "block", "domains": ["full:blocked.test"], "ips": []},
+            {"action": "direct", "domains": [], "ips": ["198.51.100.0/24"]},
+            {"action": "proxy", "domains": ["full:named-in-range.test"], "ips": []}],
+        "dnsServers": ["192.0.2.53"],
+        "dnsPolicy": {"remote": {"address": "192.0.2.53"}, "domestic": {"address": "192.0.2.54"}},
+        "staticHosts": hosts("198.51.100.50"),
+        "fallbackAction": "proxy", "domainStrategy": "IPIfNonMatch"});
+    let other = json!({
+        "rules": [
+            {"action": "block", "domains": ["full:other-blocked.test"], "ips": []},
+            {"action": "direct", "domains": [], "ips": ["203.0.113.0/24"]}],
+        "dnsServers": ["192.0.2.63"],
+        "dnsPolicy": {"remote": {"address": "192.0.2.63"}, "domestic": {"address": "192.0.2.64"}},
+        "staticHosts": hosts("192.0.2.50"),
+        "fallbackAction": "proxy", "domainStrategy": "IPIfNonMatch"});
+    // A provider's profile with rules and an outbound of its own, under a third routing
+    // profile: what that one sends to the server re-enters the provider's rules.
+    let provider = json!({
+        "outbounds": [server("provider.rules.test"),
+            {"tag": "direct", "protocol": "freedom", "settings": {"domainStrategy": "UseIPv4"}}],
+        "routing": {"domainStrategy": "IPIfNonMatch", "rules": [
+            {"type": "field", "domain": ["full:outside.test"], "outboundTag": "direct"},
+            {"type": "field", "ip": ["192.0.2.0/24"], "outboundTag": "direct"}]}});
+    let third = json!({
+        "rules": [{"action": "block", "domains": ["full:blocked.test"], "ips": []}],
+        "dnsServers": ["192.0.2.73"],
+        "dnsPolicy": {"remote": {"address": "192.0.2.73"}, "domestic": {"address": "192.0.2.74"}},
+        "staticHosts": hosts("198.51.100.50"),
+        "fallbackAction": "proxy", "domainStrategy": "IPIfNonMatch"});
+    let profile = |host: &str| json!({"outbounds": [server(host)]});
+    // The selected server first; each with the routing profile its own start is under.
+    let members = [
+        (profile("selected.rules.test"), Some(&own)),
+        (profile("same.rules.test"), Some(&own)),
+        (profile("other.rules.test"), Some(&other)),
+        (profile("other-too.rules.test"), Some(&other)),
+        (provider, Some(&third)),
+    ];
+    let compile = |profile: &Value, routes: Option<&Value>, runtime: Value| {
+        let routes: Option<RouteModel> =
+            routes.map(|routes| serde_json::from_value(routes.clone()).unwrap());
+        let compiled = compile_profile(
+            profile.clone(),
+            routes.as_ref(),
+            10890,
+            PacketBackend::XrayTun,
+            1500,
+            &serde_json::from_value::<RuntimeOptions>(runtime).unwrap(),
+            None,
+        )
+        .unwrap();
+        // As the app prepares a start: every server name resolves to the loopback.
+        let config: Value = serde_json::from_slice(&compiled.config).unwrap();
+        let resolved: BTreeMap<String, String> = compiled
+            .endpoints
+            .iter()
+            .filter(|endpoint| endpoint.physical)
+            .map(|endpoint| (endpoint.address_path.clone(), "127.0.0.1".to_owned()))
+            .collect();
+        let prepared =
+            prepare_config(config, &resolved, &BTreeSet::new(), true, &BTreeSet::new()).unwrap();
+        (prepared, compiled.failover, compiled.left_out)
+    };
+    let candidates: Vec<Value> = members[1..]
+        .iter()
+        .map(|(profile, routes)| json!({"server": profile, "routes": routes}))
+        .collect();
+    let (combined, failover, left_out) = compile(
+        &members[0].0,
+        members[0].1,
+        json!({"failoverCandidates": candidates}),
+    );
+    assert!(left_out.is_empty(), "{left_out:?}");
+    let failover = serde_json::to_value(failover.unwrap()).unwrap();
+    // A server under the tunnel's own rules, two that share a rule set, one with its own.
+    let sets: Vec<&Value> = failover["members"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|member| &member["set"])
+        .collect();
+    assert_eq!(
+        sets,
+        [
+            &Value::Null,
+            &Value::Null,
+            &json!("elarni-rules-1"),
+            &json!("elarni-rules-1"),
+            &json!("elarni-rules-2")
+        ]
+    );
+    let alone: Vec<Value> = members
+        .iter()
+        .map(|(profile, routes)| compile(profile, *routes, json!({})).0)
+        .collect();
+    json!({
+        "combined": combined,
+        "failover": failover,
+        "alone": alone,
+        "names": names,
+        "addresses": ["198.51.100.20", "203.0.113.10", "192.0.2.99", "192.0.2.53", "192.0.2.63",
+            "10.0.0.5", "127.0.0.1"],
+    })
 }
 
 #[test]
