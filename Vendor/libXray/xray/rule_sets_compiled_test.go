@@ -8,6 +8,7 @@ import (
 	"slices"
 	"testing"
 
+	"github.com/xtls/libxray/share"
 	"github.com/xtls/xray-core/app/router"
 	xnet "github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/session"
@@ -175,6 +176,15 @@ func TestCompiledRuleSetsRouteAsEachServersOwnTunnel(t *testing.T) {
 		prepare func([]byte) []byte
 	}{
 		{"compiled", func(config []byte) []byte { return config }},
+		// As the Windows and Linux helpers start it: past the elevation boundary, which answers
+		// the TUN's DNS with an outbound of its own.
+		{"windows", func(config []byte) []byte {
+			converted, err := share.WindowsTunnelConfig(config, "Elarni")
+			if err != nil {
+				t.Fatal(err)
+			}
+			return converted
+		}},
 	} {
 		t.Run(prepared.name, func(t *testing.T) {
 			combined := readCompiledConfig(t, prepared.prepare(fixture.Combined))

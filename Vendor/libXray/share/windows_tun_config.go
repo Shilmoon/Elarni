@@ -71,7 +71,10 @@ func WindowsTunnelConfig(raw []byte, adapter string, policies ...*WindowsRoutePo
 		return nil, invalid
 	}
 	allowed := map[string]bool{"log": true, "inbounds": true, "outbounds": true, "dns": true, "routing": true,
-		"policy": true, "stats": true, "observatory": true, "burstObservatory": true, "reverse": true, "fakeDns": true, "fakedns": true}
+		"policy": true, "stats": true, "observatory": true, "burstObservatory": true, "reverse": true, "fakeDns": true, "fakedns": true,
+		// The rule sets of the backup servers (xray/rule_sets.go): checked with the rest below,
+		// and given what the tunnel's own sections are given.
+		"elarniRuleSets": true}
 	for key := range config {
 		if !allowed[key] {
 			return nil, invalid
@@ -171,6 +174,8 @@ func WindowsTunnelConfig(raw []byte, adapter string, policies ...*WindowsRoutePo
 	// The compiler asks its DNS outbound to check IPv6 for the IP type Automatic. The TUN's DNS
 	// is answered by the outbound below instead, which asks the same.
 	checkIPv6 := false
+	// The settings of the DNS outbounds, by their tags: a rule set may give them others.
+	dnsOutbounds := map[string]any{}
 	for _, item := range outbounds {
 		outbound, ok := item.(map[string]any)
 		if !ok {
@@ -180,8 +185,14 @@ func WindowsTunnelConfig(raw []byte, adapter string, policies ...*WindowsRoutePo
 		if !protocols[protocol] || outbound["tag"] == "elarni-windows-dns" || outbound["tag"] == "elarni-windows-dns-forward" {
 			return nil, invalid
 		}
-		if settings, _ := outbound["settings"].(map[string]any); protocol == "dns" && settings["checkIPv6"] == true {
-			checkIPv6 = true
+		if protocol == "dns" {
+			settings, _ := outbound["settings"].(map[string]any)
+			if tag, _ := outbound["tag"].(string); tag != "" {
+				dnsOutbounds[tag] = settings
+			}
+			if settings["checkIPv6"] == true {
+				checkIPv6 = true
+			}
 		}
 		if protocol == "wireguard" || protocol == "amneziawg" {
 			settings, ok := outbound["settings"].(map[string]any)
@@ -283,27 +294,83 @@ func WindowsTunnelConfig(raw []byte, adapter string, policies ...*WindowsRoutePo
 	// route its own queries take. HTTPS records stay empty: their address hints bypass FakeDNS.
 	dns, _ := config["dns"].(map[string]any)
 	dnsTag, _ := dns["tag"].(string)
-	address, port, network := dnsForwardTarget(dns["servers"])
-	dnsSettings := map[string]any{"address": address, "port": port, "network": network, "rules": []any{
-		map[string]any{"action": "hijack", "qType": "1,28"},
-		map[string]any{"action": "return", "qType": "64,65"},
-		map[string]any{"action": "direct"}}}
-	if checkIPv6 {
-		dnsSettings["checkIPv6"] = true
+	tunDNS := func(servers any, checkIPv6 bool) map[string]any {
+		address, port, network := dnsForwardTarget(servers)
+		settings := map[string]any{"address": address, "port": port, "network": network, "rules": []any{
+			map[string]any{"action": "hijack", "qType": "1,28"},
+			map[string]any{"action": "return", "qType": "64,65"},
+			map[string]any{"action": "direct"}}}
+		if checkIPv6 {
+			settings["checkIPv6"] = true
+		}
+		return settings
 	}
 	config["outbounds"] = append(outbounds,
 		map[string]any{"tag": "elarni-windows-dns-forward", "protocol": "loopback", "settings": map[string]any{"inboundTag": dnsTag}},
 		// Linux renames the last outbound, so the DNS outbound stays last.
 		map[string]any{"tag": "elarni-windows-dns", "protocol": "dns",
 			"streamSettings": map[string]any{"sockopt": map[string]any{"dialerProxy": "elarni-windows-dns-forward"}},
-			"settings":       dnsSettings})
+			"settings":       tunDNS(dns["servers"], checkIPv6)})
 	routing, ok := config["routing"].(map[string]any)
 	if !ok {
 		routing = map[string]any{}
 		config["routing"] = routing
 	}
+	tunDNSRule := func() map[string]any {
+		return map[string]any{"type": "field", "inboundTag": []string{"elarni-tun"}, "port": "53", "network": "tcp,udp", "outboundTag": "elarni-windows-dns"}
+	}
 	rules, _ := routing["rules"].([]any)
-	routing["rules"] = append([]any{map[string]any{"type": "field", "inboundTag": []string{"elarni-tun"}, "port": "53", "network": "tcp,udp", "outboundTag": "elarni-windows-dns"}}, rules...)
+	routing["rules"] = append([]any{tunDNSRule()}, rules...)
+	// Under a backup's rule set the TUN's DNS is answered the same way, by that rule set's DNS:
+	// its rules get the rule above, and the outbound the settings it has in that server's own tunnel.
+	if section, present := config["elarniRuleSets"]; present {
+		object, _ := section.(map[string]any)
+		sets, ok := object["sets"].([]any)
+		if !ok {
+			return nil, invalid
+		}
+		for _, item := range sets {
+			set, _ := item.(map[string]any)
+			setRouting, ok := set["routing"].(map[string]any)
+			if !ok {
+				return nil, invalid
+			}
+			setRules, ok := setRouting["rules"].([]any)
+			if !ok && setRouting["rules"] != nil {
+				return nil, invalid
+			}
+			setDNS, ok := set["dns"].(map[string]any)
+			if !ok && set["dns"] != nil {
+				return nil, invalid
+			}
+			// What the outbound sends on re-enters the rules with the tunnel's DNS tag.
+			if tag, _ := setDNS["tag"].(string); tag != dnsTag {
+				return nil, invalid
+			}
+			its, ok := set["dnsOutbounds"].(map[string]any)
+			if !ok {
+				if set["dnsOutbounds"] != nil {
+					return nil, invalid
+				}
+				its = map[string]any{}
+				set["dnsOutbounds"] = its
+			}
+			if its["elarni-windows-dns"] != nil || its["elarni-windows-dns-forward"] != nil {
+				return nil, invalid
+			}
+			setCheckIPv6 := false
+			for tag, settings := range dnsOutbounds {
+				if given, has := its[tag]; has {
+					settings = given
+				}
+				if settings, _ := settings.(map[string]any); settings["checkIPv6"] == true {
+					setCheckIPv6 = true
+				}
+			}
+			its["elarni-windows-dns"] = tunDNS(setDNS["servers"], setCheckIPv6)
+			setRouting["rules"] = append([]any{tunDNSRule()}, setRules...)
+		}
+	}
 	return json.Marshal(config)
 }
 

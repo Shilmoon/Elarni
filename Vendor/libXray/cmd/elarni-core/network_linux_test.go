@@ -75,6 +75,65 @@ func TestLinuxTunnelOwnsCaptureAndKeepsProfileDNS(t *testing.T) {
 	}
 }
 
+// A tunnel with rule sets for its backup servers (xray/rule_sets.go) captures the system's DNS
+// under each of them as under its own rules: the first rule of every rule set takes the
+// listeners added here to the outbound renamed here, and that outbound's settings in a rule
+// set follow its name.
+func TestLinuxTunnelCapturesDNSUnderEveryRuleSet(t *testing.T) {
+	fixture := func(dnsOutbounds map[string]any) []byte {
+		var config map[string]any
+		if err := json.Unmarshal([]byte(linuxConfigFixture), &config); err != nil {
+			t.Fatal(err)
+		}
+		set := map[string]any{"name": "other", "members": []any{"direct"},
+			"routing": map[string]any{"rules": []any{map[string]any{"type": "field", "network": "tcp,udp", "outboundTag": "direct"}}},
+			"dns":     map[string]any{"servers": []any{"192.0.2.63"}}}
+		if dnsOutbounds != nil {
+			set["dnsOutbounds"] = dnsOutbounds
+		}
+		config["elarniRuleSets"] = map[string]any{"sets": []any{set}}
+		raw, err := json.Marshal(config)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return raw
+	}
+	for _, noIPv6 := range []bool{false, true} {
+		network := linuxNetwork{Name: "rv0123456789ab", DNSPort: 35123, NoIPv6: noIPv6}
+		encoded, err := linuxTunnelConfig(fixture(nil), network, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var config struct {
+			Routing struct{ Rules []map[string]any }
+			Sets    struct {
+				Sets []struct {
+					Routing      struct{ Rules []map[string]any }
+					DNSOutbounds map[string]map[string]any `json:"dnsOutbounds"`
+				}
+			} `json:"elarniRuleSets"`
+		}
+		if err := json.Unmarshal(encoded, &config); err != nil {
+			t.Fatal(err)
+		}
+		own, set := config.Routing.Rules[0], config.Sets.Sets[0]
+		if own["outboundTag"] != "elarni-linux-dns" || len(own["inboundTag"].([]any)) < 2 {
+			t.Fatalf("IPv6 off %t: the tunnel's own DNS rule %v", noIPv6, own)
+		}
+		if len(set.Routing.Rules) != 2 || !reflect.DeepEqual(set.Routing.Rules[0], own) || set.Routing.Rules[1]["outboundTag"] != "direct" {
+			t.Errorf("IPv6 off %t: the rule set's rules %v, the tunnel's DNS rule %v", noIPv6, set.Routing.Rules, own)
+		}
+		if settings := set.DNSOutbounds["elarni-linux-dns"]; len(set.DNSOutbounds) != 1 || settings["address"] != "192.0.2.63" {
+			t.Errorf("IPv6 off %t: the rule set's DNS outbounds %v", noIPv6, set.DNSOutbounds)
+		}
+	}
+	// The outbound named here takes no settings from the caller.
+	network := linuxNetwork{Name: "rv0123456789ab", DNSPort: 35123}
+	if _, err := linuxTunnelConfig(fixture(map[string]any{"elarni-linux-dns": map[string]any{"address": "192.0.2.9"}}), network, nil); err == nil || err.Error() != "invalid_vpn_config" {
+		t.Errorf("settings for elarni-linux-dns: %v, want invalid_vpn_config", err)
+	}
+}
+
 func TestLinuxWithoutIPv6RejectsTunnelledIPv6InsteadOfLeaking(t *testing.T) {
 	guarded := func(noIPv6 bool, policy *share.WindowsRoutePolicy) []netip.Prefix {
 		prefixes, err := linuxGuardedRoutes(linuxNetwork{NoIPv6: noIPv6}, policy)
