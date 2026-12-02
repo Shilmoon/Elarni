@@ -49,8 +49,6 @@ pub(crate) struct Tunnel {
     /// Its servers as their profiles give them, without their tags: the first outbound's and
     /// those of `failover`.
     pub(crate) servers: Vec<Value>,
-    /// Its DNS before the hosts of the servers that stand in joined it.
-    pub(crate) own_dns: Value,
 }
 
 /// What the core's failover (libXray's failover.go) is started with: the balancer that holds the
@@ -1004,7 +1002,6 @@ pub(crate) fn compile_tunnel(
             }
         }
     }
-    let own_dns = owned["dns"].clone();
     join_hosts(&mut owned["dns"], failover_hosts);
     for section in [
         "observatory",
@@ -1088,7 +1085,6 @@ pub(crate) fn compile_tunnel(
         prefix,
         led,
         servers: known,
-        own_dns,
     })
 }
 

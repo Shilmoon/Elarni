@@ -243,7 +243,13 @@ fn a_candidate_under_the_tunnels_own_rules_stands_in_without_a_rule_set() {
         json!({"remote": {"address": "198.51.100.53"}, "domestic": {"address": "203.0.113.53"}});
     let profile = |host: &str| {
         json!({"outbounds": [node("proxy", host)], "dns": {"servers": ["9.9.9.9"],
-            "hosts": {format!("full:{host}"): "127.0.0.9", "kept.test": "10.0.0.1"}}})
+            "hosts": {"kept.test": "10.0.0.1"}}})
+    };
+    // A profile whose hosts say where its own server is.
+    let pinned = |host: &str| {
+        let mut pinned = profile(host);
+        pinned["dns"]["hosts"][format!("full:{host}")] = json!("127.0.0.9");
+        pinned
     };
     for routing in [None, Some(&rules)] {
         let candidates = json!([
@@ -277,8 +283,8 @@ fn a_candidate_under_the_tunnels_own_rules_stands_in_without_a_rule_set() {
         );
         assert_eq!(taken.left_out, json!([]));
         assert_eq!(
-            taken.config["dns"]["hosts"]["b.example.com"],
-            json!(["127.0.0.9"])
+            taken.config["dns"],
+            alone(profile("a.example.com"), routing, None)["dns"]
         );
         // A server whose profile says something else of another name runs under its own hosts.
         let mut other = profile("d.example.com");
@@ -292,22 +298,42 @@ fn a_candidate_under_the_tunnels_own_rules_stands_in_without_a_rule_set() {
         assert_eq!(taken.sets().len(), 1, "{:?}", taken.left_out);
         assert_eq!(taken.sets()[0]["dns"]["hosts"]["kept.test"], "10.0.0.2");
         assert_eq!(taken.config["dns"]["hosts"]["kept.test"], "10.0.0.1");
-        // Behind a backup of the old kind, whose own name the tunnel's hosts took in: the DNS
-        // is still the selected server's.
-        let both = compile_with(
-            profile("a.example.com"),
-            routing,
-            json!({"failoverServers": [profile("b.example.com")],
-                "failoverCandidates": [{"server": profile("c.example.com"), "routes": routing}]}),
-            None,
-        );
-        assert!(both.sets().is_empty(), "{:?}", both.left_out);
+        // Behind a backup of the old kind.
+        let both = |backup: Value| {
+            compile_with(
+                profile("a.example.com"),
+                routing,
+                json!({"failoverServers": [backup],
+                    "failoverCandidates": [{"server": profile("c.example.com"), "routes": routing}]}),
+                None,
+            )
+        };
+        let plain = both(profile("b.example.com"));
+        assert!(plain.sets().is_empty(), "{:?}", plain.left_out);
         assert_eq!(
-            both.members(),
+            plain.members(),
             [
-                json!({"tag": both.tags()[0], "server": 0}),
-                json!({"tag": both.tags()[1], "candidate": 0}),
+                json!({"tag": plain.tags()[0], "server": 0}),
+                json!({"tag": plain.tags()[1], "candidate": 0}),
             ]
+        );
+        // One whose own name the tunnel's hosts took in: the candidate's tunnel does not answer
+        // that name from a profile's hosts, so it does not run under the DNS that does.
+        let joined = both(pinned("b.example.com"));
+        assert_eq!(
+            joined.config["dns"]["hosts"]["b.example.com"],
+            json!(["127.0.0.9"])
+        );
+        assert_eq!(
+            joined.members(),
+            [
+                json!({"tag": joined.tags()[0], "server": 0}),
+                json!({"tag": joined.tags()[1], "candidate": 0, "set": "elarni-rules-1"}),
+            ]
+        );
+        assert_eq!(
+            joined.sets()[0]["dns"],
+            alone(profile("c.example.com"), routing, None)["dns"]
         );
     }
 }
@@ -405,7 +431,8 @@ fn a_candidate_under_other_rules_brings_its_rule_set() {
 }
 
 // Servers whose tunnels are the same share one rule set; the order the app gave stays the
-// order they are tried in, whatever rules each runs under. Each set's hosts know its servers.
+// order they are tried in, whatever rules each runs under. A server whose profile says where it
+// is has that said under rules of its own only.
 #[test]
 fn candidates_under_the_same_other_rules_share_a_rule_set() {
     let (own, other, third) = (
@@ -418,14 +445,15 @@ fn candidates_under_the_same_other_rules_share_a_rule_set() {
         selected(),
         Some(&own),
         json!({"failoverCandidates": [
-            {"server": pinned("b.example.com", "127.0.0.2"), "routes": other},
+            {"server": node("b", "b.example.com"), "routes": other},
             {"server": node("c", "c.example.com"), "routes": own},
-            {"server": pinned("d.example.com", "127.0.0.4"), "routes": other},
-            {"server": node("e", "e.example.com"), "routes": third}]}),
+            {"server": node("d", "d.example.com"), "routes": other},
+            {"server": node("e", "e.example.com"), "routes": third},
+            {"server": pinned("f.example.com", "127.0.0.6"), "routes": other}]}),
         None,
     );
     let members = compiled.tags();
-    assert_eq!(members.len(), 4);
+    assert_eq!(members.len(), 5);
     assert_eq!(
         compiled.members(),
         [
@@ -433,25 +461,28 @@ fn candidates_under_the_same_other_rules_share_a_rule_set() {
             json!({"tag": members[1], "candidate": 1}),
             json!({"tag": members[2], "candidate": 2, "set": "elarni-rules-1"}),
             json!({"tag": members[3], "candidate": 3, "set": "elarni-rules-2"}),
+            json!({"tag": members[4], "candidate": 4, "set": "elarni-rules-3"}),
         ]
     );
     let sets = compiled.sets();
-    assert_eq!(sets.len(), 2);
+    assert_eq!(sets.len(), 3);
     assert_eq!(sets[0]["members"], json!([members[0], members[2]]));
     assert_eq!(sets[1]["members"], json!([members[3]]));
+    assert_eq!(sets[2]["members"], json!([members[4]]));
+    assert_eq!(sets[0]["routing"]["rules"], sets[2]["routing"]["rules"]);
     // The first server of a set is the one its balancer holds.
     assert_eq!(
         sets[0]["routing"]["balancers"][0]["selector"],
         json!([format!("elarni-exact:{}", members[0])])
     );
-    assert_eq!(sets[0]["dns"]["hosts"]["b.example.com"], "127.0.0.2");
-    assert_eq!(
-        sets[0]["dns"]["hosts"]["d.example.com"],
-        json!(["127.0.0.4"])
-    );
-    // And no other rules know them.
-    for hosts in [&compiled.config["dns"]["hosts"], &sets[1]["dns"]["hosts"]] {
-        assert!(hosts.get("b.example.com").is_none() && hosts.get("d.example.com").is_none());
+    assert_eq!(sets[2]["dns"]["hosts"]["f.example.com"], "127.0.0.6");
+    // And no other rules know it.
+    for hosts in [
+        &compiled.config["dns"]["hosts"],
+        &sets[0]["dns"]["hosts"],
+        &sets[1]["dns"]["hosts"],
+    ] {
+        assert!(hosts.get("f.example.com").is_none());
     }
     let addresses = |host: &str| {
         compiled
@@ -462,8 +493,8 @@ fn candidates_under_the_same_other_rules_share_a_rule_set() {
             .addresses
             .clone()
     };
-    assert_eq!(addresses("b.example.com"), ["127.0.0.2"]);
-    assert_eq!(addresses("d.example.com"), ["127.0.0.4"]);
+    assert_eq!(addresses("f.example.com"), ["127.0.0.6"]);
+    assert!(addresses("b.example.com").is_empty());
     assert!(addresses("e.example.com").is_empty());
 }
 
@@ -875,6 +906,60 @@ fn a_candidate_that_cannot_stand_in_is_left_out_with_a_reason() {
     );
 }
 
+// The settings of the DNS outbound are part of what a server runs under: a server whose tunnel
+// differs from another's in them alone does not share its rules.
+#[test]
+fn servers_that_differ_in_the_dns_outbound_alone_do_not_share_rules() {
+    let profile = |host: &str, resolver: &str| json!({"outbounds": [node("proxy", host)], "dns": {"tag": "first", "servers": [resolver]}});
+    let compiled = compile_with(
+        profile("a.example.com", "9.9.9.9"),
+        None,
+        json!({"failoverCandidates": [
+            // The selected server's tunnel, but its DNS outbound checks IPv6.
+            {"server": profile("b.example.com", "9.9.9.9"), "preferredIp": "automatic"},
+            {"server": profile("c.example.com", "8.8.4.4"), "preferredIp": "ipv4"},
+            {"server": profile("d.example.com", "8.8.4.4"), "preferredIp": "automatic"},
+            {"server": profile("e.example.com", "8.8.4.4"), "preferredIp": "ipv4"}]}),
+        Some("ipv4"),
+    );
+    assert_eq!(compiled.left_out, json!([]));
+    let members = compiled.members();
+    let of: Vec<&str> = members
+        .iter()
+        .map(|member| member["set"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        of,
+        [
+            "elarni-rules-1",
+            "elarni-rules-2",
+            "elarni-rules-3",
+            "elarni-rules-2"
+        ]
+    );
+    let sets = compiled.sets();
+    // Nothing else tells the first from the tunnel's own rules, or the third from the second.
+    let rules = |routing: &Value| {
+        let mut routing = routing.clone();
+        routing.as_object_mut().unwrap().remove("balancers");
+        routing
+    };
+    assert_eq!(sets[0]["dns"], compiled.config["dns"]);
+    assert_eq!(
+        rules(&sets[0]["routing"]),
+        rules(&compiled.config["routing"])
+    );
+    assert_eq!(sets[1]["dns"], sets[2]["dns"]);
+    assert_eq!(rules(&sets[1]["routing"]), rules(&sets[2]["routing"]));
+    let settings = |set: usize| &sets[set]["dnsOutbounds"]["elarni-dns"];
+    assert_eq!(settings(0)["address"], "9.9.9.9");
+    assert_eq!(settings(0)["checkIPv6"], true);
+    assert_eq!(settings(1)["address"], "8.8.4.4");
+    assert!(settings(1).get("checkIPv6").is_none());
+    assert_eq!(settings(2)["address"], "8.8.4.4");
+    assert_eq!(settings(2)["checkIPv6"], true);
+}
+
 // A profile that inherits a provider's DNS under another tag forwards its DNS outbound's
 // queries by a loopback of that tag. The tunnel has one DNS outbound and one loopback behind
 // it: such a candidate is left out. So is one whose FakeDNS pool follows another IP family.
@@ -1091,6 +1176,78 @@ fn a_member_is_resolved_by_the_hosts_of_its_own_rule_set() {
         compiled.config["elarniRuleSets"]
     );
     assert_eq!(prepared["routing"], compiled.config["routing"]);
+}
+
+// What a server's own hosts say of its name answers every program's question for that name, so
+// it is said only while the tunnel is on that server: a server runs under the DNS of its own
+// tunnel, whole, and its hosts join no DNS another server runs under. A profile of another
+// subscription cannot answer a name for the selected server's tunnel.
+#[test]
+fn a_servers_own_hosts_answer_only_under_its_own_rules() {
+    let server = |host: &str, port: u16, address: Option<&str>| {
+        let mut outbound = node("proxy", host);
+        outbound["settings"]["port"] = json!(port);
+        let mut dns = json!({"servers": ["9.9.9.9"]});
+        if let Some(address) = address {
+            dns["hosts"] = json!({host: address});
+        }
+        json!({"outbounds": [outbound], "dns": dns})
+    };
+    let check = |selected: Value, candidates: Vec<Value>, want: &[Option<&str>]| {
+        let listed: Vec<Value> = candidates
+            .iter()
+            .map(|candidate| json!({"server": candidate}))
+            .collect();
+        let compiled = compile_with(
+            selected.clone(),
+            None,
+            json!({"failoverCandidates": listed}),
+            None,
+        );
+        assert_eq!(compiled.left_out, json!([]));
+        let members = compiled.members();
+        let sets: Vec<Option<&str>> = members
+            .iter()
+            .map(|member| member["set"].as_str())
+            .collect();
+        assert_eq!(sets, want);
+        assert_eq!(compiled.config["dns"], alone(selected, None, None)["dns"]);
+        let rule_sets = compiled.sets();
+        for (member, candidate) in members.iter().zip(candidates) {
+            let under = match member["set"].as_str() {
+                None => &compiled.config["dns"],
+                Some(name) => &rule_sets.iter().find(|set| set["name"] == name).unwrap()["dns"],
+            };
+            assert_eq!(under, &alone(candidate, None, None)["dns"], "{member}");
+        }
+        compiled
+    };
+    check(
+        server("a.example.com", 443, None),
+        vec![
+            server("b.example.com", 443, Some("10.0.0.2")),
+            // Nothing of its DNS differs: the tunnel's own rules.
+            server("c.example.com", 443, None),
+            server("d.example.com", 443, Some("10.0.0.4")),
+            // Another server of the first candidate's name, at the same address.
+            server("b.example.com", 8443, Some("10.0.0.2")),
+        ],
+        &[
+            Some("elarni-rules-1"),
+            None,
+            Some("elarni-rules-2"),
+            Some("elarni-rules-1"),
+        ],
+    );
+    // The selected server's hosts answer under its own rules only, too.
+    check(
+        server("a.example.com", 443, Some("10.0.0.1")),
+        vec![
+            server("c.example.com", 443, None),
+            server("a.example.com", 8443, Some("10.0.0.1")),
+        ],
+        &[Some("elarni-rules-1"), None],
+    );
 }
 
 // A change of the per-app rules changes the rules of every set and nothing else: the names of
