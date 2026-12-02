@@ -10,6 +10,10 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
   some networks) the connections opened before Elarni started were moved into the tunnel too,
   instead of keeping their network as everywhere else. Elarni took the missing route for a strict
   reverse-path filter; it now reads the filter of every network interface there.
+- Linux: a program that sends its DNS lookups from one socket kept asking the network's resolver
+  after Connect, past the tunnel, and after a reconnect or Disconnect it got no answers until it
+  stopped asking for 30 seconds. Elarni now clears the system's record of these lookups when it
+  starts and stops redirecting DNS.
 - For contributors: tests that picked a free port and opened it later, the Linux supervisor tests,
   two timing races in `scripts/check-linux-vpn`, and the stale path-loss step and busy-probe race
   in `scripts/check-headless` no longer fail under load (found in a stress run of the suites).

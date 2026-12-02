@@ -487,6 +487,34 @@ func linuxFlushResolved() {
 	_, _ = resolvectl(2*time.Second, "flush-caches")
 }
 
+// linuxForgetDNSFlows deletes the conntrack entries of this computer's UDP lookups to port 53.
+// The DNS redirect is a NAT rule, and NAT is decided at a flow's first packet: a lookup from a
+// socket that asked before, within the UDP timeout, kept its old path. After a start it went
+// past the redirect to the network's resolver; after a stop or restart, to the DNS port of a
+// tunnel that is gone, with no answer. A socket that keeps asking keeps the entry alive. Without
+// conntrack there is nothing to delete.
+func linuxForgetDNSFlows() {
+	local := map[string]bool{}
+	if addresses, err := netlink.AddrList(nil, netlink.FAMILY_ALL); err == nil {
+		for _, address := range addresses {
+			local[string(address.IP.To16())] = true
+		}
+	}
+	for _, family := range []netlink.InetFamily{unix.AF_INET, unix.AF_INET6} {
+		_, _ = netlink.ConntrackDeleteFilters(netlink.ConntrackTable, family, linuxDNSFlows{local: local})
+	}
+}
+
+// linuxDNSFlows matches the flows the DNS redirect sees: the redirect hooks output, so only
+// lookups this computer sends, from one of its own addresses.
+type linuxDNSFlows struct{ local map[string]bool }
+
+func (flows linuxDNSFlows) MatchConntrackFlow(flow *netlink.ConntrackFlow) bool {
+	source := flow.Forward.SrcIP
+	return flow.Forward.Protocol == unix.IPPROTO_UDP && flow.Forward.DstPort == 53 &&
+		(source.IsLoopback() || flows.local[string(source.To16())])
+}
+
 // readLinuxLinks reads the links for linuxOtherVPNLinks; false when the kernel's answer is not whole.
 func readLinuxLinks() ([]linuxLink, bool) {
 	links, err := netlink.LinkList()
@@ -544,6 +572,7 @@ func (network linuxNetwork) install(policy *share.WindowsRoutePolicy, dns linuxD
 	if err := nft(script); err != nil {
 		return err
 	}
+	linuxForgetDNSFlows()
 	for _, family := range network.families() {
 		for _, rule := range network.policyRules(family, routes, policy) {
 			if addRule(rule) != nil {
@@ -887,6 +916,10 @@ func (network linuxNetwork) restoreFirewall(policy *share.WindowsRoutePolicy, dn
 		script += network.olderElements(older.connections)
 	}
 	detail, err := nftWithOutput(script)
+	if err == nil {
+		// Lookups sent while the table was missing went to the network's resolver.
+		linuxForgetDNSFlows()
+	}
 	if err != nil && detail != "" {
 		// nft repeats the rule it rejected, which can hold every guarded route.
 		if len(detail) > 512 {
@@ -910,6 +943,7 @@ func (network linuxNetwork) cleanup() error {
 		} else if err == nil {
 			// Once per tunnel: the next cleanup of this network finds no table.
 			linuxFlushResolved()
+			linuxForgetDNSFlows()
 		}
 	}
 

@@ -288,13 +288,15 @@ def check_udp(address, expected='proxy'):
         assert client.recv(65536) == expected.encode()+b':elarni-udp-fixture', 'UDP used the wrong path'
 
 
-def check_dns(address, kind):
+def check_dns(address, kind, client=None):
     family = socket.AF_INET if ':' not in address else socket.AF_INET6
+    if client is None:
+        with socket.socket(family, socket.SOCK_DGRAM) as client:
+            return check_dns(address, kind, client)
     packet = dns_packet(kind)
-    with socket.socket(family, socket.SOCK_DGRAM) as client:
-        client.settimeout(3)
-        client.sendto(packet, (address, 53))
-        answer = client.recv(65536)
+    client.settimeout(3)
+    client.sendto(packet, (address, 53))
+    answer = client.recv(65536)
     expected = ipaddress.ip_address(TARGET4 if kind == 1 else TARGET6).packed
     assert answer[:2] == packet[:2] and answer.endswith(expected), 'Wrong DNS response/family'
 
@@ -466,6 +468,33 @@ def isolated_main(core, selected, protocol='vless'):
             if case=='session-limits': options.update(tcpMaxConnections=1,udpMaxConnections=1)
             if case == 'startup-cancel':
                 owner.send('runVPN', options); owner.close(); wait_clean()
+                passed.append(case); print(case+': passed',flush=True); continue
+            if case == 'dns-kept-socket':
+                # A program that sends every lookup from one socket, beside a firewall that keeps
+                # conntrack on before Connect (ufw, firewalld, Docker). The DNS redirect is NAT, decided
+                # at a flow's first packet: the lookups kept the network's resolver after Connect, and
+                # the DNS port of a tunnel that was gone after a stop or reconnect.
+                subprocess.run(['nft','-f','-'],input='add table inet elarnifixturect\n'
+                               'add chain inet elarnifixturect out { type filter hook output priority 0; policy accept; }\n'
+                               'add rule inet elarnifixturect out ct state new accept\n',text=True,check=True)
+                try:
+                    with socket.socket(socket.AF_INET,socket.SOCK_DGRAM) as kept:
+                        kept.bind(('0.0.0.0',0))
+                        def lookup(path):
+                            before=counts()
+                            try: check_dns(PEER4,1,kept)
+                            except TimeoutError: raise AssertionError('A lookup from a kept socket got no answer '+path) from None
+                            after=counts()
+                            used,unused=('profileDNS','physicalDNS') if path=='in the tunnel' else ('physicalDNS','profileDNS')
+                            assert after[used]==before[used]+1 and after[unused]==before[unused], \
+                                'A lookup from a kept socket '+path+' used the wrong resolver: '+json.dumps(after)
+                        lookup('before Connect')
+                        for _ in range(2):
+                            owner.request('runVPN',options); lookup('in the tunnel')
+                            owner.request('stopVPN',{}); wait_clean(); lookup('after a stop')
+                finally:
+                    subprocess.run(['nft','delete','table','inet','elarnifixturect'],capture_output=True)
+                owner.close()
                 passed.append(case); print(case+': passed',flush=True); continue
             if case == 'per-app-only-kept':
                 # Connections opened before Connect: the listed program's, and this unlisted one's.
@@ -680,7 +709,7 @@ def isolated_main(core, selected, protocol='vless'):
 if __name__ == '__main__':
     from check_report import record_check
     record_check(ROOT)
-    cases=['graceful','reconnect','startup-cancel','include-all','enforcement','exclusions','per-app-path','per-app-name','per-app-folder','per-app-case','per-app-only-selected','per-app-only-other','per-app-only-kept','per-app-reload','session-limits','physical-probes','worker-death','supervisor-death','launcher-death','block-worker-death','block-launcher-death']
+    cases=['graceful','reconnect','dns-kept-socket','startup-cancel','include-all','enforcement','exclusions','per-app-path','per-app-name','per-app-folder','per-app-case','per-app-only-selected','per-app-only-other','per-app-only-kept','per-app-reload','session-limits','physical-probes','worker-death','supervisor-death','launcher-death','block-worker-death','block-launcher-death']
     parser=argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--core',type=Path,default=ROOT/'build/linux/x64/release/bundle/elarni-core')
     parser.add_argument('--case',choices=cases,action='append')
