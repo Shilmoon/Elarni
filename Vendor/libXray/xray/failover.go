@@ -7,6 +7,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -50,11 +51,16 @@ type FailoverSpec struct {
 	Targets []FailoverTarget `json:"targets"`
 	// Transfers are downloads of 96 KB or more for the transfer checks; without any there are none.
 	Transfers []FailoverTarget `json:"transfers,omitempty"`
+	// Sets names the rule set of each server whose tunnel runs under other rules than the
+	// tunnel's own (rule_sets.go): the core holds it, and a move to the server is one to it.
+	Sets map[string]string `json:"sets,omitempty"`
 }
 
 // FailoverMember is one server as the selector sees it.
 type FailoverMember struct {
 	Tag string `json:"tag"`
+	// Its rule set, "" for the tunnel's own rules.
+	Set string `json:"set,omitempty"`
 	// active, standby, or failed while a failure keeps it from being tried.
 	State string `json:"state"`
 	// Why it failed last: silent (it owed an answer too long), dial (it took no connection), probe
@@ -152,7 +158,9 @@ var defaultFailoverTimings = failoverTimings{
 }
 
 type failoverMember struct {
-	tag    string
+	tag string
+	// Its rule set, "" for the tunnel's own rules.
+	set    string
 	health *proxyman.Health
 	// The start of its last probe that passed: evidence from before it is stale.
 	cleared time.Time
@@ -261,18 +269,49 @@ func startFailover(spec FailoverSpec, timings failoverTimings) error {
 	f := &failover{spec: spec, timings: timings, server: coreServer, routes: routes, open: open, done: make(chan struct{}),
 		turn: make(chan struct{})}
 	seen := map[string]bool{}
-	for _, tag := range spec.Members {
+	for i, tag := range spec.Members {
 		// Only the core's own handlers keep an account of their server.
 		handler, watched := manager.GetHandler(tag).(*proxyman.Handler)
 		if !watched || seen[tag] {
 			return errors.New("failover_invalid")
 		}
 		seen[tag] = true
-		f.members = append(f.members, &failoverMember{tag: tag, health: handler.Health()})
+		// A server whose rule set the core does not hold (it was left out at the start), or whose
+		// rule set does not lead to the balancer, is none the tunnel can move to. The first one is
+		// where the selector begins.
+		if _, err := routes.PinTo(context.Background(), spec.Balancer, tag, spec.Sets[tag]); err != nil {
+			if i == 0 {
+				return errors.New("failover_invalid")
+			}
+			log.Record(&log.GeneralMessage{Severity: log.Severity_Warning, Content: fmt.Sprintf(
+				"Failover: server [%s] is left out: %v", tag, err)})
+			continue
+		}
+		f.members = append(f.members, &failoverMember{tag: tag, set: spec.Sets[tag], health: handler.Health()})
 	}
-	// The balancer may hold what an earlier selector of this core left.
-	if err := routes.SetOverrideTarget(spec.Balancer, spec.Members[0]); err != nil {
+	for tag := range spec.Sets {
+		if !seen[tag] {
+			return errors.New("failover_invalid")
+		}
+	}
+	if len(f.members) < 2 {
 		return errors.New("failover_invalid")
+	}
+	// A core that started on another server than the first (rule_sets.go) is taken as it is, while
+	// nothing has moved it since: the tunnel is on that server, and the first one is where a core
+	// before this one left it. Anything else the balancer holds is what an earlier selector of
+	// this core left, and the selector begins with the first server.
+	if seq, set, balancer, member := routes.Selected(); coreRuleSets != nil && seq != 0 && seq == coreRuleSets.startSeq &&
+		balancer == spec.Balancer {
+		f.active = slices.IndexFunc(f.members, func(known *failoverMember) bool { return known.tag == member && known.set == set })
+	} else {
+		f.active = -1
+	}
+	if f.active < 0 {
+		f.active = 0
+		if _, err := routes.Select(spec.Balancer, f.members[0].tag, f.members[0].set); err != nil {
+			return errors.New("failover_invalid")
+		}
 	}
 	// The app checked the server it connects with: no probe at the start.
 	f.since = time.Now()
@@ -340,7 +379,7 @@ func FailoverNetworkChanged() {
 func (f *failover) publish() {
 	members := make([]FailoverMember, len(f.members))
 	for i, member := range f.members {
-		members[i] = FailoverMember{Tag: member.tag, State: "standby", Reason: member.reason}
+		members[i] = FailoverMember{Tag: member.tag, Set: member.set, State: "standby", Reason: member.reason}
 		if !member.failedAt.IsZero() {
 			members[i].State, members[i].FailedAt = "failed", member.failedAt.UnixMilli()
 		}
@@ -415,6 +454,12 @@ func (f *failover) client(check context.Context, member *failoverMember, heard *
 			// server's account takes it for what it is.
 			ctx = session.ContextWithContent(ctx, &session.Content{SkipDNSResolve: true})
 			ctx = session.SetForcedOutboundTagToContext(ctx, member.tag)
+			// It goes as the server's traffic would, by that server's rules and DNS, whichever
+			// server is in use: the DNS in use may not know where a backup's server is.
+			ctx, err = f.routes.PinTo(ctx, f.spec.Balancer, member.tag, member.set)
+			if err != nil {
+				return nil, err
+			}
 			connection, err := core.Dial(proxyman.ContextWithProbe(ctx), f.server, destination)
 			if err != nil {
 				return nil, err
@@ -676,7 +721,13 @@ func (f *failover) round(ctx context.Context, reason string, doubted time.Time) 
 			member.fail("stalled", time.Time{})
 			continue
 		}
-		if ctx.Err() != nil || f.changed.Load() || f.routes.SetOverrideTarget(f.spec.Balancer, member.tag) != nil {
+		// The move is the server, its rules and its DNS in one step, made when the checks that
+		// allowed it still speak for the network the device is on; one that cannot be made
+		// changes nothing.
+		if ctx.Err() != nil || f.changed.Load() {
+			return
+		}
+		if _, err := f.routes.Select(f.spec.Balancer, member.tag, member.set); err != nil {
 			return
 		}
 		log.Record(&log.GeneralMessage{Severity: log.Severity_Warning, Content: fmt.Sprintf(
