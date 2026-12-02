@@ -620,7 +620,8 @@ func (c *ownedSocket) SetQUICConn(conn *quicgo.Conn) {
 }
 
 // carrier is what the connection's check after a network change needs: a PING draws an
-// acknowledgement (no datagram queue to wait in), and packets received count as answers.
+// acknowledgement (no datagram queue to wait in), and packets received count as answers. The probe
+// went out once the packet with the PING was written, not when it was queued.
 func (c *ownedSocket) carrier() internet.CarrierProbe {
 	route := c.route
 	if route == nil {
@@ -632,8 +633,12 @@ func (c *ownedSocket) carrier() internet.CarrierProbe {
 			if conn == nil {
 				return false // still dialing: its handshake has a bound of its own
 			}
-			conn.Ping()
-			return true
+			select {
+			case <-conn.PingSent():
+				return conn.Context().Err() == nil
+			case <-conn.Context().Done():
+				return false
+			}
 		},
 		Received: func() uint64 {
 			if conn := c.quic.Load(); conn != nil {

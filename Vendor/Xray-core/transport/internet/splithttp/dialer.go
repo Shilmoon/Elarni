@@ -184,13 +184,23 @@ type pathConn struct {
 	watch internet.CarrierWatch
 }
 
-func (p *pathConns) add(conn any, probe internet.CarrierProbe) {
+// register adds conn, whose socket was dialed at path generation generation (internet.PathGeneration
+// before the dial). Elarni: a change since came while it was set up, and that change's pass over the
+// connections missed it, so its check runs now, as the socket registry does for TCP sockets.
+func (p *pathConns) register(conn any, probe internet.CarrierProbe, generation uint64) {
+	path := &pathConn{probe: probe}
 	p.mu.Lock()
-	defer p.mu.Unlock()
 	if p.all == nil {
 		p.all = map[any]*pathConn{}
 	}
-	p.all[conn] = &pathConn{probe: probe}
+	p.all[conn] = path
+	p.mu.Unlock()
+	if internet.PathGeneration() != generation {
+		pathChange.Lock()
+		bound := pathCheckBound
+		pathChange.Unlock()
+		path.watch.Check(probe, bound)
+	}
 }
 
 func (p *pathConns) remove(conn any) {
@@ -430,6 +440,7 @@ func createHTTPClient(releaseCtx context.Context, dest net.Destination, streamSe
 
 		// dialAddress opens the QUIC connection to one address of the server.
 		dialAddress := func(ctx context.Context, dest net.Destination, tlsCfg *gotls.Config, cfg *quic.Config) (*quic.Conn, error) {
+			generation := internet.PathGeneration()
 			var pktConn net.PacketConn
 			var udpAddr net.Addr
 			route := func() internet.RouteState { return internet.RouteUnknown } // a final mask may go elsewhere
@@ -476,13 +487,13 @@ func createHTTPClient(releaseCtx context.Context, dest net.Destination, streamSe
 			// Elarni: in a gap without any network, sends that fail past quic-go's grace no longer
 			// close the connection; its idle timeout still does if no network comes.
 			conn.SetNetworkGapHold(func() bool { return route() == internet.RouteMissing })
-			livePaths.add(conn, internet.CarrierProbe{
-				Probe:    func() bool { conn.Ping(); return true },
+			livePaths.register(conn, internet.CarrierProbe{
+				Probe:    func() bool { return pingSent(conn) },
 				Received: func() uint64 { return conn.ConnectionStats().PacketsReceived },
 				Route:    route,
 				Done:     conn.Context().Done(),
 				Fail:     func() { conn.CloseWithError(0, "") },
-			})
+			}, generation)
 			context.AfterFunc(conn.Context(), func() { open.Add(-1); livePaths.remove(conn); pktConn.Close(); tr.Close() })
 
 			switch quicParams.Congestion {
@@ -567,6 +578,17 @@ func createHTTPClient(releaseCtx context.Context, dest net.Destination, streamSe
 	return client
 }
 
+// pingSent sends a PING on conn and reports whether it went out. Elarni: the check's answer window starts
+// then, not when the PING was queued, behind sends that may not drain for a while.
+func pingSent(conn *quic.Conn) bool {
+	select {
+	case <-conn.PingSent():
+		return conn.Context().Err() == nil
+	case <-conn.Context().Done():
+		return false
+	}
+}
+
 // Packet-up keeps posting on a connection past its XMUX request limit while the
 // next one does its handshake, by at most this many requests across sessions.
 // The default limit ends at 900, so this stays under nginx's keepalive_requests of 1000.
@@ -585,26 +607,19 @@ func h2Transport(dial func(context.Context) (net.Conn, error), keepAlivePeriod t
 	transport, err := http2.ConfigureTransports(&http.Transport{HTTP2: &http.HTTP2Config{MaxReceiveBufferPerStream: h2StreamWindow(runtime.GOOS)}})
 	common.Must(err)
 	transport.DialTLSContext = func(ctxInner context.Context, network string, addr string, cfg *gotls.Config) (net.Conn, error) {
+		generation := internet.PathGeneration()
 		conn, err := dial(ctxInner)
 		if err != nil {
 			return nil, err
+		}
+		if early, ok := conn.(*earlyConn); ok {
+			conn, generation = early.Conn, early.generation
 		}
 		clamped := &maxFrameClamp{Conn: conn, open: open, gone: make(chan struct{})}
 		if open != nil {
 			open.Add(1)
 		}
-		// The PING draws an answer from an idle connection; on a slow busy link the answer
-		// queues behind data, which arriving shows the path works as well. The window starts
-		// once the PING is written; a write that stays blocked for the whole window (the
-		// socket's buffer full on a dead path) fails the check.
-		livePaths.add(clamped, internet.CarrierProbe{
-			Probe:      clamped.ping,
-			Received:   func() uint64 { return uint64(clamped.received.Load()) },
-			Route:      func() internet.RouteState { return internet.RouteUnknown },
-			Done:       clamped.gone,
-			Fail:       func() { clamped.Close() },
-			StallFails: true,
-		})
+		livePaths.register(clamped, clamped.carrier(), generation)
 		return clamped, nil
 	}
 	transport.IdleConnTimeout = net.ConnIdleTimeout
@@ -663,6 +678,21 @@ func (c *maxFrameClamp) Close() error {
 		}
 	}
 	return c.Conn.Close()
+}
+
+// carrier is what the connection's check after a network change needs. The PING draws an answer
+// from an idle connection; on a slow busy link the answer queues behind data, which arriving shows
+// the path works as well. The window starts once the PING is written; a write that stays blocked
+// for the whole window (the socket's buffer full on a dead path) fails the check.
+func (c *maxFrameClamp) carrier() internet.CarrierProbe {
+	return internet.CarrierProbe{
+		Probe:      c.ping,
+		Received:   func() uint64 { return uint64(c.received.Load()) },
+		Route:      func() internet.RouteState { return internet.RouteUnknown },
+		Done:       c.gone,
+		Fail:       func() { c.Close() },
+		StallFails: true,
+	}
 }
 
 // requestPing writes the PING now if the client is between frames, or else marks it due after
@@ -792,6 +822,12 @@ func (c *maxFrameClamp) Read(p []byte) (int, error) {
 	return n, err
 }
 
+// earlyConn is a connection preconnect dialed ahead, with the path generation from before its dial.
+type earlyConn struct {
+	net.Conn
+	generation uint64
+}
+
 type preconnect struct {
 	dial func(context.Context) (net.Conn, error)
 	mu   sync.Mutex
@@ -807,9 +843,10 @@ func (p *preconnect) start(ctx context.Context) *done.Instance {
 		ready := done.New()
 		p.done = ready
 		go func() {
+			generation := internet.PathGeneration()
 			if conn, err := p.dial(ctx); err == nil {
 				p.mu.Lock()
-				p.conn = conn
+				p.conn = &earlyConn{Conn: conn, generation: generation}
 				p.mu.Unlock()
 				time.AfterFunc(preconnectTTL, func() {
 					if conn := p.take(); conn != nil {

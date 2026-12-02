@@ -23,6 +23,7 @@ type queueEntry struct {
 	buf     *packetBuffer
 	gsoSize uint16
 	ecn     protocol.ECN
+	written []chan struct{} // Elarni: closed once buf was written (see packed)
 }
 
 type sendQueue struct {
@@ -33,6 +34,9 @@ type sendQueue struct {
 	conn        sendConn
 	// Elarni: the connection's, which its direct writes during the handshake share.
 	sendErrors *sendErrors
+	// Elarni: packed are closed once what was packed since the last Send was written: the next Send's entry
+	// carries them. Only the connection's run loop, which packs and sends, uses them.
+	packed []chan struct{}
 }
 
 var _ sender = &sendQueue{}
@@ -126,8 +130,10 @@ func (s *sendErrors) sent() {
 // Callers need to make sure that there's actually space in the send queue by calling WouldBlock.
 // Otherwise Send will panic.
 func (h *sendQueue) Send(p *packetBuffer, gsoSize uint16, ecn protocol.ECN) {
+	written := h.packed
+	h.packed = nil
 	select {
-	case h.queue <- queueEntry{buf: p, gsoSize: gsoSize, ecn: ecn}:
+	case h.queue <- queueEntry{buf: p, gsoSize: gsoSize, ecn: ecn, written: written}:
 		// clear available channel if we've reached capacity
 		if len(h.queue) == sendQueueCapacity {
 			select {
@@ -136,8 +142,21 @@ func (h *sendQueue) Send(p *packetBuffer, gsoSize uint16, ecn protocol.ECN) {
 			}
 		}
 	case <-h.runStopped:
+		closeAll(written)
 	default:
 		panic("sendQueue.Send would have blocked")
+	}
+}
+
+// wrote (Elarni) reports that what was packed so far was written directly, past the queue.
+func (h *sendQueue) wrote() {
+	closeAll(h.packed)
+	h.packed = nil
+}
+
+func closeAll(chans []chan struct{}) {
+	for _, ch := range chans {
+		close(ch)
 	}
 }
 
@@ -181,6 +200,7 @@ func (h *sendQueue) Run() error {
 			} else {
 				h.sendErrors.sent()
 			}
+			closeAll(e.written)
 			e.buf.Release()
 			select {
 			case h.available <- struct{}{}:

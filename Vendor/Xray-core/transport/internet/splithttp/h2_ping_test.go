@@ -2,9 +2,14 @@ package splithttp
 
 import (
 	"bytes"
+	"io"
+	gonet "net"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/xtls/xray-core/transport/internet"
 	"golang.org/x/net/http2"
 )
 
@@ -57,5 +62,98 @@ func TestMaxFrameClampPingEndsWithTheConnection(t *testing.T) {
 		}
 	case <-time.After(time.Second):
 		t.Fatal("a PING waited past the close of its connection")
+	}
+}
+
+// stalledConn takes writes until stall is set and then blocks them until it closes, as a socket whose
+// peer stops reading does while it still sends; what feed carries arrives to its reads.
+type stalledConn struct {
+	gonet.Conn
+	stall   atomic.Bool
+	feed    chan []byte
+	pending []byte
+	closed  chan struct{}
+	once    sync.Once
+}
+
+func newStalledConn() *stalledConn {
+	return &stalledConn{feed: make(chan []byte), closed: make(chan struct{})}
+}
+
+func (c *stalledConn) Write(p []byte) (int, error) {
+	if !c.stall.Load() {
+		return len(p), nil
+	}
+	<-c.closed
+	return 0, gonet.ErrClosed
+}
+
+func (c *stalledConn) Read(p []byte) (int, error) {
+	if len(c.pending) == 0 {
+		select {
+		case c.pending = <-c.feed:
+		case <-c.closed:
+			return 0, io.EOF
+		}
+	}
+	n := copy(p, c.pending)
+	c.pending = c.pending[n:]
+	return n, nil
+}
+
+func (c *stalledConn) Close() error {
+	c.once.Do(func() { close(c.closed) })
+	return nil
+}
+
+// The server sends a download while it reads nothing more of the client's: the check's PING stays
+// stuck in the socket's buffer. The DATA that keeps arriving shows the path works, and a check that
+// counted only what came after its PING went out closed the connection and the download on it. Silence
+// with the PING stuck still ends the connection within the window.
+func TestPathCheckCountsWhatArrivesWhileThePingIsStuck(t *testing.T) {
+	const bound = 300 * time.Millisecond
+	for _, delivers := range []bool{true, false} {
+		conn := newStalledConn()
+		clamp := &maxFrameClamp{Conn: conn, gone: make(chan struct{})}
+		var frames bytes.Buffer
+		http2.NewFramer(&frames, nil).WriteSettings()
+		if _, err := clamp.Write(append([]byte(http2.ClientPreface), frames.Bytes()...)); err != nil {
+			t.Fatal(err)
+		}
+		conn.stall.Store(true)
+		go func() {
+			for b := make([]byte, 1<<10); ; {
+				if _, err := clamp.Read(b); err != nil {
+					return
+				}
+			}
+		}()
+		if delivers {
+			var data bytes.Buffer
+			http2.NewFramer(&data, nil).WriteData(1, false, make([]byte, 100))
+			go func() {
+				for {
+					select {
+					case conn.feed <- data.Bytes():
+					case <-conn.closed:
+						return
+					}
+					time.Sleep(5 * time.Millisecond)
+				}
+			}()
+		}
+		var w internet.CarrierWatch
+		w.Check(clamp.carrier(), bound)
+		select {
+		case <-clamp.gone:
+			if delivers {
+				t.Fatal("a connection that kept delivering a download was closed while its PING was stuck")
+			}
+		case <-time.After(3 * bound):
+			if !delivers {
+				t.Fatal("a silent connection with its PING stuck stayed open past the window")
+			}
+		}
+		clamp.Close()
 	}
 }

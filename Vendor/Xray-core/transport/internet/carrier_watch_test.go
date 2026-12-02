@@ -145,6 +145,47 @@ func TestOfflineCarrierWaitsAndGetsAFreshWindow(t *testing.T) {
 	}
 }
 
+// The route comes back with the next network, whose change moves the generation on: the wait for a network
+// was a verdict about the gap, not about the restored route. Taken as one, it handed new flows to a carrier
+// that had not answered there; only an answer on the restored route makes it usable.
+func TestAnOfflineVerdictDoesNotOutliveItsGeneration(t *testing.T) {
+	for _, answers := range []bool{false, true} {
+		var w CarrierWatch
+		s := newStubCarrier()
+		s.missing.Store(true)
+		w.Check(s.probes(false), testBound)
+		waitState(t, &w, CarrierOffline, testBound)
+		s.missing.Store(false)
+		pathGeneration.Add(1)
+		w.Check(s.probes(false), testBound)
+		if w.Offline() {
+			t.Fatalf("answers %v: the offline verdict of the gap counted after the next change", answers)
+		}
+		stop := make(chan struct{})
+		if answers {
+			s.answering(stop)
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 3*testBound)
+		usable := w.Usable(ctx)
+		cancel()
+		close(stop)
+		if usable != answers {
+			t.Fatalf("answers %v: usable %v", answers, usable)
+		}
+		if answers {
+			if s.failed.Load() {
+				t.Fatal("a carrier that answered on the restored route failed")
+			}
+			continue
+		}
+		for deadline := time.Now().Add(testBound); !s.failed.Load(); time.Sleep(5 * time.Millisecond) {
+			if time.Now().After(deadline) {
+				t.Fatal("a carrier silent on the restored route was not failed")
+			}
+		}
+	}
+}
+
 // A carrier that closes ends its check without a Fail of its own.
 func TestClosedCarrierEndsItsCheck(t *testing.T) {
 	var w CarrierWatch

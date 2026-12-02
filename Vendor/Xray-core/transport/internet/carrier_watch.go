@@ -74,6 +74,10 @@ func (w *CarrierWatch) Check(p CarrierProbe, bound time.Duration) {
 		w.done = p.Done
 	}
 	if w.running {
+		// Elarni: what it found so far is about an earlier change; until it measured this one, it has no verdict.
+		if w.gen < w.want {
+			w.setLocked(CarrierChecking, w.want)
+		}
 		return
 	}
 	if w.state == CarrierFailed {
@@ -97,15 +101,16 @@ func (w *CarrierWatch) Proven() bool {
 	return state == CarrierAnswered && gen == PathGeneration()
 }
 
-// Offline reports a carrier waiting for a network.
+// Offline reports a carrier waiting for a network since the latest change. One that waited before it no
+// longer does: the next network's change came with a route, on which it has not answered yet.
 func (w *CarrierWatch) Offline() bool {
-	state, _ := w.State()
-	return state == CarrierOffline
+	state, gen := w.State()
+	return state == CarrierOffline && gen == PathGeneration()
 }
 
 // Usable reports whether new flows may go to the carrier while a fresh one cannot be had: it answered after
-// the latest change, or it waits for a network as a fresh one would. While its check runs with a route, it
-// waits for the verdict, until ctx ends.
+// the latest change, or it waits for a network as a fresh one would, both measured after that change. While
+// its check runs without such a verdict, it waits for one, until ctx ends.
 func (w *CarrierWatch) Usable(ctx context.Context) bool {
 	for {
 		w.mu.Lock()
@@ -116,9 +121,7 @@ func (w *CarrierWatch) Usable(ctx context.Context) bool {
 		}
 		w.mu.Unlock()
 		switch {
-		case state == CarrierAnswered && gen == PathGeneration():
-			return true
-		case state == CarrierOffline:
+		case gen == PathGeneration() && (state == CarrierAnswered || state == CarrierOffline):
 			return true
 		case state == CarrierUnprobed, state == CarrierFailed, !running:
 			// no verdict is coming: not checked since an earlier change (it carried nothing then)
@@ -165,8 +168,14 @@ func (w *CarrierWatch) newer(gen uint64) uint64 {
 	return 0
 }
 
+// set records what the run measured about gen. A newer change makes it no verdict: the run takes that change
+// over at its next step.
 func (w *CarrierWatch) set(state CarrierState, gen uint64) {
 	w.mu.Lock()
+	w.latestLocked()
+	if w.want > gen {
+		state, gen = CarrierChecking, w.want
+	}
 	w.setLocked(state, gen)
 	w.mu.Unlock()
 }
@@ -207,17 +216,21 @@ func (w *CarrierWatch) run(p CarrierProbe, bound time.Duration) {
 	tick := carrierTick(bound)
 	_, gen := w.State()
 	for {
-		// No route: wait for one, re-reading it each tick; a newer change only moves the generation.
-		for p.Route() == RouteMissing {
+		// No route: wait for one, re-reading it each tick; a newer change only moves the generation. The
+		// generation is taken before the route is read, so that a wait is about the change it was read after.
+		for {
+			if newer := w.newer(gen); newer != 0 {
+				gen = newer
+			}
+			if p.Route() != RouteMissing {
+				break
+			}
 			w.set(CarrierOffline, gen)
 			select {
 			case <-p.Done:
 				w.end(CarrierFailed, gen)
 				return
 			case <-time.After(tick):
-			}
-			if newer := w.newer(gen); newer != 0 {
-				gen = newer
 			}
 		}
 		w.set(CarrierChecking, gen)
@@ -246,28 +259,22 @@ const (
 	windowClosed              // the carrier closed
 )
 
-// window runs one answer window, which starts at the first probe that goes out: the carrier answered if
-// what it received grew after the window's first tick (what arrived in that tick may still come from the
-// old path).
+// window runs one answer window: the carrier answered if what it received grew after the window's first
+// tick (what arrived in that tick may still come from the old path). Elarni: what arrives counts whether
+// or not the probe went out yet, as a download that keeps arriving while the probe's write waits behind a
+// busy link shows the path works. Without an answer, the window ends bound after the first probe went out;
+// a probe that cannot go out within bound fails the carrier only when StallFails.
 func (w *CarrierWatch) window(p CarrierProbe, bound, tick time.Duration) int {
 	start := time.Now()
 	var opened time.Time // when the first probe went out
-	var received uint64
-	ticks := 0
-	for {
+	received := p.Received()
+	for ticks := 1; ; ticks++ {
 		sent := w.probe(p, tick)
 		if closed(p.Done) {
 			return windowClosed
 		}
-		if opened.IsZero() {
-			if sent {
-				opened, received, ticks = time.Now(), p.Received(), 0
-			} else if time.Since(start) >= bound {
-				if p.StallFails {
-					return int(CarrierFailed)
-				}
-				return int(CarrierUnprobed)
-			}
+		if opened.IsZero() && sent {
+			opened = time.Now()
 		}
 		select {
 		case <-p.Done:
@@ -277,17 +284,21 @@ func (w *CarrierWatch) window(p CarrierProbe, bound, tick time.Duration) int {
 		if p.Route() == RouteMissing {
 			return windowOffline
 		}
-		if opened.IsZero() {
-			continue
-		}
-		ticks++
 		count := p.Received()
 		if ticks > 1 && count != received {
 			return int(CarrierAnswered)
 		}
 		received = count
-		if time.Since(opened) >= bound {
-			return int(CarrierFailed)
+		switch {
+		case !opened.IsZero():
+			if time.Since(opened) >= bound {
+				return int(CarrierFailed)
+			}
+		case time.Since(start) >= bound:
+			if p.StallFails {
+				return int(CarrierFailed)
+			}
+			return int(CarrierUnprobed)
 		}
 	}
 }

@@ -2917,6 +2917,9 @@ func (c *Conn) writeUntilInitialPacketSizeTried(buf *packetBuffer, ecn protocol.
 	size := buf.Len()
 	err := c.conn.Write(buf.Data, 0, ecn)
 	buf.Release()
+	if queue, ok := c.sendQueue.(*sendQueue); ok {
+		queue.wrote() // Elarni: see PingSent
+	}
 	initialPacketSize := c.initialPacketSize()
 	if size >= initialPacketSize {
 		c.initialPacketSizeTried = true
@@ -3114,6 +3117,23 @@ func (c *Conn) SetNetworkGapHold(hold func() bool) { c.sendErrors.hold.Store(&ho
 // needs no stream credit and never blocks.
 func (c *Conn) Ping() {
 	c.queueControlFrame(&wire.PingFrame{})
+}
+
+// PingSent (Elarni) queues a PING frame, like Ping, and returns a channel closed once the packet carrying
+// it was written to the socket: a check of the path times the answer from then, not from a PING that
+// waits behind sends that do not drain. A connection that ends first may leave it open.
+func (c *Conn) PingSent() <-chan struct{} {
+	sent := make(chan struct{})
+	c.framer.QueueTrackedPing(&wire.PingFrame{}, func() {
+		// packing runs on the run loop, which owns the send queue
+		if queue, ok := c.sendQueue.(*sendQueue); ok {
+			queue.packed = append(queue.packed, sent)
+		} else {
+			close(sent)
+		}
+	})
+	c.scheduleSending()
+	return sent
 }
 
 func (c *Conn) queueControlFrame(f wire.Frame) {

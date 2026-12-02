@@ -90,14 +90,22 @@ func (c *connection) close() {
 
 // carrier is what the connection's check after a network change needs: a PING draws an acknowledgement
 // (it needs no stream credit, and HTTP/3 servers answer it like any packet), packets received count as
-// answers, and with no route to the server the connection waits for a network instead.
+// answers, and with no route to the server the connection waits for a network instead. The probe went
+// out once the packet with the PING was written, not when it was queued behind sends that do not drain.
 func (c *connection) carrier() internet.CarrierProbe {
 	route := c.route
 	if route == nil {
 		route = func() internet.RouteState { return internet.RouteUnknown }
 	}
 	return internet.CarrierProbe{
-		Probe:    func() bool { c.Ping(); return true },
+		Probe: func() bool {
+			select {
+			case <-c.PingSent():
+				return c.active()
+			case <-c.Context().Done():
+				return false
+			}
+		},
 		Received: func() uint64 { return c.ConnectionStats().PacketsReceived },
 		Route:    route,
 		Done:     c.Context().Done(),

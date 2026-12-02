@@ -54,3 +54,17 @@ func XmuxConnClosed(dest net.Destination, settings *internet.MemoryStreamConfig)
 	}
 	return false
 }
+
+// PathCheckState returns the state of the check of the open XHTTP/2 or XHTTP/3 connection to remote, and
+// whether one is open.
+func PathCheckState(remote string) (internet.CarrierState, bool) {
+	livePaths.mu.Lock()
+	defer livePaths.mu.Unlock()
+	for conn, path := range livePaths.all {
+		if c, ok := conn.(interface{ RemoteAddr() net.Addr }); ok && c.RemoteAddr().String() == remote {
+			state, _ := path.watch.State()
+			return state, true
+		}
+	}
+	return internet.CarrierUnchecked, false
+}

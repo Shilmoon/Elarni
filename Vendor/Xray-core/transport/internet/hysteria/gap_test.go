@@ -184,3 +184,23 @@ func TestChangeStormDoesNotKeepADeadCarrierPastItsIdleTimeout(t *testing.T) {
 		}
 	}
 }
+
+// The check's PING can wait to go out, behind sends that do not drain for a while. Timed from when it was
+// queued, the window ran out before the server could answer, and a connection whose path works was closed
+// with its streams.
+func TestAnUnsentPingIsNoUnansweredOne(t *testing.T) {
+	r := newRelay(t, echoServer(t).Addr())
+	c := pooledClient(t, r)
+	stream := openEchoing(t, c)
+	release := r.holdSends(t)
+	old := retired(t, c)
+	time.Sleep(probeBound * 3 / 2) // past the window
+	release()
+	time.Sleep(probeBound)
+	if !old.active() {
+		t.Fatal("a connection whose PING had not gone out was closed")
+	}
+	if err := echoesAgain(stream, 5*time.Second); err != nil {
+		t.Fatalf("a stream did not go on: %v", err)
+	}
+}

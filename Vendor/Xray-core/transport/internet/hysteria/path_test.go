@@ -6,6 +6,7 @@ import (
 	"io"
 	"net"
 	"os"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -30,6 +31,16 @@ type relay struct {
 	net.PacketConn
 	cut     atomic.Bool
 	offline atomic.Bool
+	held    atomic.Pointer[chan struct{}] // closed when the client's held sends may go
+}
+
+// holdSends makes the client's sends wait, as behind a send queue that does not drain, until release.
+func (r *relay) holdSends(t *testing.T) (release func()) {
+	gate := make(chan struct{})
+	r.held.Store(&gate)
+	release = sync.OnceFunc(func() { r.held.Store(nil); close(gate) })
+	t.Cleanup(release)
+	return release
 }
 
 // gap starts or ends a time without any network.
@@ -52,6 +63,9 @@ type gapSocket struct {
 }
 
 func (s *gapSocket) WriteTo(p []byte, addr net.Addr) (int, error) {
+	if gate := s.r.held.Load(); gate != nil {
+		<-*gate
+	}
 	if s.r.offline.Load() {
 		return 0, &net.OpError{Op: "write", Net: "udp", Err: os.NewSyscallError("sendto", errNetworkUnreachable)}
 	}
