@@ -43,13 +43,14 @@ func echoThrough(t testing.TB, c *Client, echo uint16, message string) {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
-	conn, login, err := c.connect(ctx)
+	conn, up, err := c.connect(ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
+	defer c.release(up)
 	defer conn.Close()
 	conn.SetDeadline(time.Now().Add(20 * time.Second))
-	request := &protocol.RequestHeader{Version: 5, Command: protocol.RequestCommandTCP, Address: xnet.LocalHostIP, Port: xnet.Port(echo), User: login}
+	request := &protocol.RequestHeader{Version: 5, Command: protocol.RequestCommandTCP, Address: xnet.LocalHostIP, Port: xnet.Port(echo), User: up.login}
 	if _, err := socks.ClientHandshake(request, conn, conn); err != nil {
 		t.Fatal(err)
 	}

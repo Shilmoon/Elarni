@@ -30,3 +30,12 @@ func TestLinkedClientCarriesTraffic(t *testing.T) {
 		t.Fatalf("a refused description: %v", err)
 	}
 }
+
+// The client in this process keeps its held flows across a change of the path, like the program
+// (TestHeldFlowsKeepTheirClientAcrossABindingChange).
+func TestLinkedClientKeepsHeldFlowsAcrossABindingChange(t *testing.T) {
+	if !LoadLibrary(Artifact(t, "libelarni_shadowquic.dylib")) {
+		t.Fatal("the client library did not load")
+	}
+	checkHeldFlowsAcrossABindingChange(t, startLinked)
+}

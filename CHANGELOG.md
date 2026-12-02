@@ -25,6 +25,10 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
   network instead of sending into the lost one until they time out, and a direct UDP flow (a call,
   a game) starts again on the new adapter with its next packet. A connection on an adapter that
   still works stays where it is.
+- ShadowQUIC: a network change that moved the way to the server (another adapter, a new server
+  address, IPv4 to IPv6) restarted the client and cut every download and call on it. Connections
+  that still work now go on until they end, while new ones go through a client on the new path;
+  only connections whose adapter no longer reaches the server end at once.
 
 ## 0.6.6 - 2026-11-30
 
