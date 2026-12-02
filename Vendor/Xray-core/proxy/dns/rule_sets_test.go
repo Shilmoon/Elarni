@@ -1,0 +1,286 @@
+package dns
+
+import (
+	"context"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/xtls/xray-core/common"
+	"github.com/xtls/xray-core/common/buf"
+	"github.com/xtls/xray-core/common/errors"
+	"github.com/xtls/xray-core/common/net"
+	"github.com/xtls/xray-core/common/session"
+	"github.com/xtls/xray-core/features/dns"
+	"github.com/xtls/xray-core/features/routing"
+	"github.com/xtls/xray-core/transport"
+	"github.com/xtls/xray-core/transport/internet/stat"
+	"github.com/xtls/xray-core/transport/pipe"
+	"golang.org/x/net/dns/dnsmessage"
+)
+
+// Elarni: an app's resolver keeps one connection to its DNS server for many queries, over minutes,
+// and the tunnel may move to a server with other rules and another DNS in between (app/router/
+// rule_sets.go). Each query is then answered as one sent on a new connection would be: by the
+// DNS in use when it comes, by that rule set's settings of this outbound, and, when it is sent
+// on to a resolver, by that rule set's way there.
+
+// moved is the state a test's tunnel is in.
+type moved struct {
+	set  string
+	move uint64
+}
+
+func (m *moved) RuleSet() string { return m.set }
+func (m *moved) Move() uint64    { return m.move }
+
+// tunnel is a router that holds two rule sets, each with its DNS.
+type tunnel struct {
+	mu      sync.Mutex
+	inUse   *moved
+	clients map[string]dns.Client
+}
+
+func newTunnel(own, other dns.Client) *tunnel {
+	return &tunnel{inUse: &moved{move: 1}, clients: map[string]dns.Client{"": own, "other": other}}
+}
+
+func (t *tunnel) moveTo(set string) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.inUse = &moved{set: set, move: t.inUse.move + 1}
+}
+
+func (t *tunnel) Pin(ctx context.Context) context.Context {
+	if routing.PinnedFromContext(ctx) != nil {
+		return ctx
+	}
+	return t.Repin(ctx)
+}
+
+func (t *tunnel) Repin(ctx context.Context) context.Context {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return dns.ContextWithFlowClient(routing.ContextWithPinned(ctx, t.inUse), t.clients[t.inUse.set])
+}
+
+func address(ip string) staticClient { return staticClient{ips: []net.IP{net.ParseIP(ip)}} }
+
+// resolverLink is the connection of an app's resolver to its DNS server, in the handler.
+type resolverLink struct {
+	t       *testing.T
+	queries *pipe.Writer
+	replies capturedWrites
+}
+
+// open starts a connection that entered while the tunnel was as it is now.
+func open(t *testing.T, h *Handler, tunnel *tunnel, dialer *setDialer) *resolverLink {
+	t.Helper()
+	reader, writer := pipe.New(pipe.WithoutSizeLimit())
+	link := &resolverLink{t: t, queries: writer, replies: make(capturedWrites, 4)}
+	ctx := session.ContextWithOutbounds(context.Background(), []*session.Outbound{{Target: net.UDPDestination(net.ParseAddress("192.0.2.53"), 53)}})
+	ctx = session.ContextWithInbound(ctx, &session.Inbound{Tag: "tun"})
+	go h.Process(tunnel.Pin(ctx), &transport.Link{Reader: reader, Writer: link.replies}, dialer)
+	t.Cleanup(func() { writer.Close() })
+	return link
+}
+
+func (l *resolverLink) ask(qType dnsmessage.Type) {
+	common.Must(l.queries.WriteMultiBuffer(buf.MergeBytes(nil, queryFor(qType, 0))))
+}
+
+func (l *resolverLink) reply() []byte {
+	l.t.Helper()
+	select {
+	case mb := <-l.replies:
+		defer buf.ReleaseMulti(mb)
+		return []byte(mb.String())
+	case <-time.After(5 * time.Second):
+		l.t.Fatal("no reply")
+		return nil
+	}
+}
+
+func (l *resolverLink) answer() string {
+	l.t.Helper()
+	var msg dnsmessage.Message
+	common.Must(msg.Unpack(l.reply()))
+	if len(msg.Answers) != 1 {
+		l.t.Fatalf("the answer has rcode %v and %d records", msg.RCode, len(msg.Answers))
+	}
+	a := msg.Answers[0].Body.(*dnsmessage.AResource).A
+	return net.IP(a[:]).String()
+}
+
+func TestEachQueryOnOneConnectionAsksTheDNSInUseWhenItComes(t *testing.T) {
+	tunnel := newTunnel(address("10.0.0.1"), address("192.0.2.1"))
+	h := &Handler{client: staticClient{}, timeout: time.Minute, pinner: tunnel}
+	link := open(t, h, tunnel, nil)
+	link.ask(dnsmessage.TypeA)
+	if got := link.answer(); got != "10.0.0.1" {
+		t.Fatalf("under the tunnel's own rules the name was answered %s, their DNS gives 10.0.0.1", got)
+	}
+	tunnel.moveTo("other")
+	link.ask(dnsmessage.TypeA)
+	if got := link.answer(); got != "192.0.2.1" {
+		t.Fatalf("after the move the same connection was answered %s, the DNS in use gives 192.0.2.1", got)
+	}
+}
+
+// A lookup that failed while the server in use was failing is made once more after the traffic
+// moved (RetryFailedLookup). The move may be to a server with another DNS: that one is asked.
+func TestALookupMadeAgainAfterAMoveAsksTheDNSMovedTo(t *testing.T) {
+	failing := staticClient{err: errors.New("returning nil for domain example.test").Base(errors.New("record not found"))}
+	tunnel := newTunnel(failing, address("192.0.2.1"))
+	defer OnFailedLookup(func(time.Time) bool {
+		tunnel.moveTo("other")
+		return true
+	})()
+	h := &Handler{client: staticClient{}, timeout: time.Minute, pinner: tunnel}
+	link := open(t, h, tunnel, nil)
+	link.ask(dnsmessage.TypeA)
+	if got := link.answer(); got != "192.0.2.1" {
+		t.Fatalf("the lookup made again was answered %s, the DNS moved to gives 192.0.2.1", got)
+	}
+}
+
+// resolver is a name server on loopback that tells what it was sent and replies when told to.
+type resolver struct {
+	conn     *net.UDPConn
+	received chan *net.UDPAddr
+}
+
+func newResolver(t *testing.T) *resolver {
+	conn, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.ParseIP("127.0.0.1")})
+	common.Must(err)
+	t.Cleanup(func() { conn.Close() })
+	r := &resolver{conn: conn, received: make(chan *net.UDPAddr, 4)}
+	go func() {
+		packet := make([]byte, 512)
+		for {
+			_, from, err := conn.ReadFromUDP(packet)
+			if err != nil {
+				return
+			}
+			r.received <- from
+		}
+	}()
+	return r
+}
+
+func (r *resolver) destination() net.Destination {
+	return net.DestinationFromAddr(r.conn.LocalAddr())
+}
+
+func endpoint(dest net.Destination) *net.Endpoint {
+	return &net.Endpoint{Network: dest.Network, Address: net.NewIPOrDomain(dest.Address), Port: uint32(dest.Port)}
+}
+
+func (r *resolver) query(t *testing.T) *net.UDPAddr {
+	t.Helper()
+	select {
+	case from := <-r.received:
+		return from
+	case <-time.After(5 * time.Second):
+		t.Fatal("the resolver was sent no query")
+		return nil
+	}
+}
+
+func (r *resolver) silent(t *testing.T) {
+	t.Helper()
+	select {
+	case <-r.received:
+		t.Fatal("a resolver of the rule set that is not in use was sent a query")
+	case <-time.After(100 * time.Millisecond):
+	}
+}
+
+// setDialer dials what the handler asks for, and notes under which rule set each dial was made.
+type setDialer struct {
+	mu    sync.Mutex
+	dials []string
+}
+
+func (d *setDialer) Dial(ctx context.Context, dest net.Destination) (stat.Connection, error) {
+	state, _ := routing.PinnedFromContext(ctx).(routing.Pinned)
+	d.mu.Lock()
+	if state == nil {
+		d.dials = append(d.dials, "not pinned")
+	} else {
+		d.dials = append(d.dials, state.RuleSet())
+	}
+	d.mu.Unlock()
+	return net.DialUDP("udp", nil, &net.UDPAddr{IP: dest.Address.IP(), Port: int(dest.Port)})
+}
+func (*setDialer) DestIpAddress() net.IP                                 { return nil }
+func (*setDialer) SetOutboundGateway(context.Context, *session.Outbound) {}
+
+func (d *setDialer) made() []string {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return append([]string(nil), d.dials...)
+}
+
+// A query that is sent on, one of a type this outbound does not answer itself, goes to the
+// resolver of the rule set in use when it comes, by that set's rules. The reply to one sent
+// before the move still reaches the app.
+func TestQueriesSentOnAfterAMoveGoToTheResolverOfTheRuleSetInUse(t *testing.T) {
+	own, other := newResolver(t), newResolver(t)
+	tunnel := newTunnel(staticClient{}, staticClient{})
+	h := &Handler{
+		client: staticClient{}, timeout: time.Minute, pinner: tunnel,
+		rewriteServer: own.destination(), rules: []*DNSRule{{action: RuleAction_Direct}},
+	}
+	h.AddRuleSet("other", &Config{
+		RewriteServer: endpoint(other.destination()), Rule: []*DNSRuleConfig{{Action: RuleAction_Direct}},
+	})
+	dialer := new(setDialer)
+	link := open(t, h, tunnel, dialer)
+	link.ask(dnsmessage.TypeTXT)
+	before := own.query(t)
+	tunnel.moveTo("other")
+	link.ask(dnsmessage.TypeTXT)
+	after := other.query(t)
+	own.silent(t)
+	if dials := dialer.made(); len(dials) != 2 || dials[0] != "" || dials[1] != "other" {
+		t.Fatalf("the dials were made under %q, one under the tunnel's own rules and one under \"other\"", dials)
+	}
+	other.conn.WriteToUDP([]byte("from the resolver in use"), after)
+	if got := string(link.reply()); got != "from the resolver in use" {
+		t.Fatalf("the app got %q", got)
+	}
+	// The resolver asked before the move answers late.
+	own.conn.WriteToUDP([]byte("from the resolver asked before"), before)
+	if got := string(link.reply()); got != "from the resolver asked before" {
+		t.Fatalf("the app got %q for the query it sent before the move", got)
+	}
+}
+
+// What this outbound does with a query is the setting of the rule set in use: one tunnel sends
+// the other types on, the other refuses them.
+func TestTheSettingsOfTheRuleSetInUseDecideWhatIsSentOn(t *testing.T) {
+	own, other := newResolver(t), newResolver(t)
+	tunnel := newTunnel(staticClient{}, staticClient{})
+	h := &Handler{
+		client: staticClient{}, timeout: time.Minute, pinner: tunnel,
+		rewriteServer: own.destination(), rules: []*DNSRule{{action: RuleAction_Direct}},
+	}
+	h.AddRuleSet("other", &Config{
+		RewriteServer: endpoint(other.destination()),
+		Rule:          []*DNSRuleConfig{{Action: RuleAction_Return, RCode: uint32(dnsmessage.RCodeRefused)}},
+	})
+	link := open(t, h, tunnel, new(setDialer))
+	tunnel.moveTo("other")
+	link.ask(dnsmessage.TypeTXT)
+	var msg dnsmessage.Message
+	common.Must(msg.Unpack(link.reply()))
+	if msg.RCode != dnsmessage.RCodeRefused {
+		t.Fatalf("under the rule set that refuses other types the query got rcode %v", msg.RCode)
+	}
+	own.silent(t)
+	other.silent(t)
+	tunnel.moveTo("")
+	link.ask(dnsmessage.TypeTXT)
+	own.query(t)
+}

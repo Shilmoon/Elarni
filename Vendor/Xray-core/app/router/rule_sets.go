@@ -103,6 +103,17 @@ func (r *Router) pinnedOf(ctx routing.Context) *selection {
 	return r.current.Load()
 }
 
+// RuleSet implements routing.Pinned.
+func (s *selection) RuleSet() string {
+	if s.set == nil {
+		return ""
+	}
+	return s.set.name
+}
+
+// Move implements routing.Pinned.
+func (s *selection) Move() uint64 { return s.seq }
+
 // Pin implements routing.Pinner: the flow of ctx is routed by the server in use, its rules and
 // its DNS as they are now, whatever the tunnel moves to before the flow is routed or while it
 // runs. What a rule set sends itself (routing.ContextWithRuleSet) is pinned to that set and the
@@ -111,6 +122,11 @@ func (r *Router) Pin(ctx context.Context) context.Context {
 	if chosen, ok := routing.PinnedFromContext(ctx).(*selection); ok && chosen != nil {
 		return ctx
 	}
+	return r.Repin(ctx)
+}
+
+// Repin implements routing.Pinner.
+func (r *Router) Repin(ctx context.Context) context.Context {
 	chosen := r.current.Load()
 	if name, bound := routing.RuleSetFromContext(ctx); bound {
 		chosen = r.latestOf(name, chosen)

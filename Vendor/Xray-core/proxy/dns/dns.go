@@ -41,9 +41,18 @@ func init() {
 		}); err != nil {
 			return nil, err
 		}
-		if instance := core.FromContext(ctx); instance != nil && config.(*Config).CheckIpv6 {
+		if instance := core.FromContext(ctx); instance != nil {
 			if err := core.RequireFeatures(ctx, func(router routing.Router, handlers outbound.Manager) error {
-				h.ipv6 = newIPv6Check(dialThrough(instance), routeThrough(router, handlers), ownRouteThrough(router, handlers, net.FindProcess), publicIPv6Services())
+				// Elarni: a router that holds the rules of several tunnels tells which is in use
+				// for each query, and the tunnel of any of them may ask for the IPv6 check
+				// (rule_sets.go).
+				h.pinner, _ = router.(routing.Pinner)
+				h.newIPv6 = func() *ipv6Check {
+					return newIPv6Check(dialThrough(instance), routeThrough(router, handlers), ownRouteThrough(router, handlers, net.FindProcess), publicIPv6Services())
+				}
+				if config.(*Config).CheckIpv6 {
+					h.ipv6 = h.newIPv6()
+				}
 				return nil
 			}); err != nil {
 				return nil, err
@@ -92,6 +101,14 @@ type Handler struct {
 	rules           []*DNSRule
 	// Elarni: set with checkIPv6, see ipv6_check.go
 	ipv6 *ipv6Check
+	// Elarni: the router, where it holds the rules of several tunnels, and what the tunnels of
+	// the other rule sets set for this outbound, by the set's name (rule_sets.go). The IPv6 check
+	// is made for a set that asks for it also when the tunnel's own settings do not.
+	pinner       routing.Pinner
+	setsMu       sync.Mutex
+	sets         map[string]*settings
+	newIPv6      func() *ipv6Check
+	ownSkipsIPv6 bool
 }
 
 func (h *Handler) Init(config *Config, dnsClient dns.Client, policyManager policy.Manager) error {
@@ -106,26 +123,11 @@ func (h *Handler) Init(config *Config, dnsClient dns.Client, policyManager polic
 		h.rewriteServer = config.RewriteServer.AsDestination()
 	}
 
-	h.rules = make([]*DNSRule, 0, len(config.Rule))
-	for _, r := range config.Rule {
-		rule := &DNSRule{
-			action: r.Action,
-			qTypes: make([]uint16, 0, len(r.QType)),
-			rCode:  dnsmessage.RCode(r.RCode),
-		}
-		for _, t := range r.QType {
-			rule.qTypes = append(rule.qTypes, uint16(t))
-		}
-		if len(r.Domain) > 0 {
-			m, err := geodata.DomainReg.BuildDomainMatcher(r.Domain)
-			if err != nil {
-				return err
-			}
-			rule.domains = m
-		}
-		h.rules = append(h.rules, rule)
+	rules, err := buildRules(config)
+	if err != nil {
+		return err
 	}
-
+	h.rules = rules
 	return nil
 }
 
@@ -141,9 +143,9 @@ func (h *Handler) isOwnLink(ctx context.Context) bool {
 	return h.ownLinkVerifier != nil && h.ownLinkVerifier.IsOwnLink(ctx)
 }
 
-// fromHosts reports whether the client answers domain from its static hosts.
-func (h *Handler) fromHosts(domain string) bool {
-	hosts, ok := h.client.(dns.HostsLookup)
+// fromHosts reports whether client answers domain from its static hosts.
+func fromHosts(client dns.Client, domain string) bool {
+	hosts, ok := client.(dns.HostsLookup)
 	return ok && len(hosts.LookupHosts(domain)) != 0
 }
 
@@ -188,19 +190,6 @@ func udpAnswerLimit(ednsSize uint16) int {
 	return min(max(int(ednsSize), 512), 1232)
 }
 
-func (h *Handler) applyRules(qType dnsmessage.Type, domain string) (RuleAction, dnsmessage.RCode) {
-	qCode := uint16(qType)
-	for _, r := range h.rules {
-		if r.Apply(qCode, domain) {
-			return r.action, r.rCode
-		}
-	}
-	if qType == dnsmessage.TypeA || qType == dnsmessage.TypeAAAA {
-		return RuleAction_Hijack, dnsmessage.RCodeSuccess
-	}
-	return RuleAction_Return, dnsmessage.RCodeSuccess
-}
-
 // Process implements proxy.Outbound.
 func (h *Handler) Process(ctx context.Context, link *transport.Link, d internet.Dialer) error {
 	outbounds := session.OutboundsFromContext(ctx)
@@ -229,25 +218,9 @@ func (h *Handler) Process(ctx context.Context, link *transport.Link, d internet.
 		asker = dnsAsker{tag: origin, source: inbound.Source, network: srcNetwork, server: server}
 	}
 
-	dest := ob.Target
-	if h.rewriteServer.Network != net.Network_Unknown {
-		dest.Network = h.rewriteServer.Network
-	}
-	if h.rewriteServer.Address != nil {
-		dest.Address = h.rewriteServer.Address
-	}
-	if h.rewriteServer.Port != 0 {
-		dest.Port = h.rewriteServer.Port
-	}
-
-	errors.LogInfo(ctx, "handling DNS traffic to ", dest)
-
-	conn := &outboundConn{
-		dialer: func() (stat.Connection, error) {
-			return d.Dial(ctx, dest)
-		},
-		connReady: make(chan struct{}, 1),
-	}
+	// Elarni: the flow as it came, for what each query is handled by (rule_sets.go); ctx may
+	// become one that only times out.
+	flow := ctx
 
 	var reader dns_proto.MessageReader
 	var writer dns_proto.MessageWriter
@@ -265,33 +238,30 @@ func (h *Handler) Process(ctx context.Context, link *transport.Link, d internet.
 		}
 	}
 
-	var connReader dns_proto.MessageReader
-	var connWriter dns_proto.MessageWriter
-	if dest.Network == net.Network_TCP {
-		connReader = dns_proto.NewTCPReader(buf.NewReader(conn))
-		connWriter = &dns_proto.TCPWriter{
-			Writer: buf.NewWriter(conn),
-		}
-	} else {
-		connReader = &dns_proto.UDPReader{
-			Reader: buf.NewPacketReader(conn),
-		}
-		connWriter = &dns_proto.UDPWriter{
-			Writer: buf.NewWriter(conn),
-		}
-	}
-
 	if session.TimeoutOnlyFromContext(ctx) {
 		ctx = context.Background()
 	}
 
 	ctx, cancel := context.WithCancel(ctx)
+	// Elarni: the connections to the resolvers queries are sent on to, one for each state of the
+	// tunnel such a query came under (rule_sets.go).
+	ended := make(chan error, 1)
+	sent := &upstreams{target: ob.Target, dialer: d, ended: func(err error) {
+		select {
+		case ended <- err:
+		default:
+		}
+	}}
 	terminate := func() {
 		cancel()
-		conn.Close()
+		sent.close()
 	}
 	timer := signal.CancelAfterInactivity(ctx, terminate, h.timeout)
 	defer timer.SetTimeout(0)
+	sent.replies = func(b *buf.Buffer) error {
+		timer.Update()
+		return writer.WriteMessage(b)
+	}
 
 	request := func() error {
 		defer timer.SetTimeout(0)
@@ -307,11 +277,19 @@ func (h *Handler) Process(ctx context.Context, link *transport.Link, d internet.
 			timer.Update()
 
 			if h.isOwnLink(ctx) {
-				if err := connWriter.WriteMessage(b); err != nil {
+				// A query of the core's own DNS that the rules sent here: on, by its own rule set.
+				up, err := sent.of(flow, h.settingsOf(flow))
+				if err == nil {
+					err = up.writer.WriteMessage(b)
+				}
+				if err != nil {
 					return err
 				}
 				continue
 			}
+			// Elarni: by what is in use now, not by what was when the connection was opened.
+			now := h.fresh(flow)
+			set := h.settingsOf(now)
 
 			id, qType, domain, ednsSize, ok := parseQuery(b.Bytes())
 			if !ok {
@@ -319,7 +297,7 @@ func (h *Handler) Process(ctx context.Context, link *transport.Link, d internet.
 				continue
 			}
 
-			action, rCode := h.applyRules(qType, domain)
+			action, rCode := set.apply(qType, domain)
 			switch action {
 			case RuleAction_Drop:
 				b.Release()
@@ -342,10 +320,14 @@ func (h *Handler) Process(ctx context.Context, link *transport.Link, d internet.
 					if srcNetwork != net.Network_TCP {
 						limit = udpAnswerLimit(ednsSize)
 					}
-					go h.handleIPQuery(id, qType, domain, inboundTag, asker, writer, timer, limit)
+					go h.answerIPQuery(flow, now, id, qType, domain, inboundTag, asker, writer, timer, limit)
 				}
 			case RuleAction_Direct:
-				if err := connWriter.WriteMessage(b); err != nil {
+				up, err := sent.of(now, set)
+				if err == nil {
+					err = up.writer.WriteMessage(b)
+				}
+				if err != nil {
 					return err
 				}
 			default:
@@ -354,27 +336,18 @@ func (h *Handler) Process(ctx context.Context, link *transport.Link, d internet.
 		}
 	}
 
+	// Elarni: the replies are read for each connection to a resolver apart (upstreams.read); the
+	// newest one ends this one with it.
 	response := func() error {
 		defer timer.SetTimeout(0)
-		// Elarni: the reader takes its 64 KiB scratch on the first read, and most flows are answered here and never dial.
-		if _, open := <-conn.connReady; !open {
-			return nil
-		}
-		for {
-			b, err := connReader.ReadMessage()
+		select {
+		case err := <-ended:
 			if err == io.EOF {
 				return nil
 			}
-
-			if err != nil {
-				return err
-			}
-
-			timer.Update()
-
-			if err := writer.WriteMessage(b); err != nil {
-				return err
-			}
+			return err
+		case <-ctx.Done():
+			return nil
 		}
 	}
 
@@ -407,26 +380,34 @@ func RetryFailedLookup(asked time.Time) bool {
 // handleIPQuery answers an A or AAAA query in at most limit bytes; 0 leaves the answer whole.
 // asker is who sent it, the zero value when that is not known.
 func (h *Handler) handleIPQuery(id uint16, qType dnsmessage.Type, domain string, inboundTag string, asker dnsAsker, writer dns_proto.MessageWriter, timer *signal.ActivityTimer, limit int) {
+	ctx := context.Background()
+	h.answerIPQuery(ctx, ctx, id, qType, domain, inboundTag, asker, writer, timer, limit)
+}
+
+// answerIPQuery is handleIPQuery for a query on the connection of flow that came under now
+// (Elarni: rule_sets.go). The whole lookup is made by the DNS and the settings of now.
+func (h *Handler) answerIPQuery(flow, now context.Context, id uint16, qType dnsmessage.Type, domain string, inboundTag string, asker dnsAsker, writer dns_proto.MessageWriter, timer *signal.ActivityTimer, limit int) {
 	var ips []net.IP
 	var ttl uint32
 	var err error
 
 	lookup := func() {
+		client, set := h.resolver(now), h.settingsOf(now)
 		switch qType {
 		case dnsmessage.TypeA:
-			ips, ttl, err = h.client.LookupIP(domain, dns.IPOption{
+			ips, ttl, err = client.LookupIP(domain, dns.IPOption{
 				IPv4Enable: true,
 				IPv6Enable: false,
 				FakeEnable: true,
 			})
 		case dnsmessage.TypeAAAA:
-			ips, ttl, err = h.client.LookupIP(domain, dns.IPOption{
+			ips, ttl, err = client.LookupIP(domain, dns.IPOption{
 				IPv4Enable: false,
 				IPv6Enable: true,
 				FakeEnable: true,
 			})
 			// The static hosts are what the user or the provider set on purpose: they stay as written.
-			if h.ipv6 != nil && !h.fromHosts(domain) {
+			if set.checkIPv6 && !fromHosts(client, domain) {
 				ips = h.ipv6.reachable(inboundTag, domain, ips, asker)
 			}
 		}
@@ -442,6 +423,9 @@ func (h *Handler) handleIPQuery(id uint16, qType dnsmessage.Type, domain string,
 	// answer, about a minute on macOS, after everything else works again: once the traffic moved, the
 	// lookup is made once more, through the server that works.
 	if failed() && RetryFailedLookup(asked) {
+		// The move may have been to a server with another DNS: the lookup made again is a new one,
+		// by what is in use now.
+		now = h.fresh(flow)
 		lookup()
 	}
 
@@ -648,6 +632,11 @@ func (c *outboundConn) Read(b []byte) (int, error) {
 
 func (c *outboundConn) Close() error {
 	c.access.Lock()
+	// Elarni: closed once by its reader and once more with the app's connection.
+	if c.closed {
+		c.access.Unlock()
+		return nil
+	}
 	c.closed = true
 	close(c.connReady)
 	if c.conn != nil {

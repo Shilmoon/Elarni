@@ -11,6 +11,7 @@ import (
 	"github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/session"
 	"github.com/xtls/xray-core/features/dns"
+	"github.com/xtls/xray-core/features/routing"
 	routingsession "github.com/xtls/xray-core/features/routing/session"
 )
 
@@ -289,5 +290,35 @@ func TestRulesAreNotChangedOneByOneWithSeveralRuleSets(t *testing.T) {
 	}
 	if got := sets.route(t); got != "a1" {
 		t.Fatalf("after the refused changes the name went to %q", got)
+	}
+}
+
+// A flow is pinned once (Pin). A new piece of work on a flow that outlives moves, as each query
+// on a DNS connection kept open is, takes what is in use when it comes (Repin).
+func TestAPinnedFlowKeepsItsStateAndANewPieceOfWorkTakesTheOneInUse(t *testing.T) {
+	sets := newTwoSets(t)
+	state := func(ctx context.Context) (string, uint64, dns.Client) {
+		pinned, ok := routing.PinnedFromContext(ctx).(routing.Pinned)
+		if !ok {
+			t.Fatal("the flow was not pinned")
+		}
+		return pinned.RuleSet(), pinned.Move(), dns.FlowClient(ctx, nil)
+	}
+	flow := sets.router.Pin(context.Background())
+	began, _, _, _ := sets.router.Selected()
+	moved, err := sets.router.Select("servers", "b1", "other")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if set, move, client := state(sets.router.Pin(flow)); set != "" || move != began || client != dns.Client(sets.own) {
+		t.Fatalf("a pinned flow is under %q of move %d with the DNS %p after a move, it began under the tunnel's own rules of move %d", set, move, client, began)
+	}
+	if set, move, client := state(sets.router.Repin(flow)); set != "other" || move != moved || client != dns.Client(sets.other) {
+		t.Fatalf("a new piece of work is under %q of move %d with the DNS %p, in use is \"other\" of move %d", set, move, client, moved)
+	}
+	// What a rule set sends itself stays with that set.
+	own := sets.router.Repin(routing.ContextWithRuleSet(flow, ""))
+	if set, move, client := state(own); set != "" || move != began || client != dns.Client(sets.own) {
+		t.Fatalf("what the tunnel's own rules send is under %q of move %d with the DNS %p", set, move, client)
 	}
 }

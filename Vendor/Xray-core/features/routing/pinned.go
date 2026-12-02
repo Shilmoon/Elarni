@@ -12,6 +12,18 @@ import "context"
 type Pinner interface {
 	// Pin returns ctx with what flows are routed by now, or ctx as it is when it has that already.
 	Pin(ctx context.Context) context.Context
+	// Repin returns ctx with what flows are routed by now, whatever it had: for a new piece of
+	// work on a flow that outlives moves, as each query on a DNS connection kept open is. What a
+	// rule set sends itself stays with that set.
+	Repin(ctx context.Context) context.Context
+}
+
+// Pinned is what a flow is routed by, as PinnedFromContext returns it from a Pinner's context.
+type Pinned interface {
+	// RuleSet is the name of the rule set, "" for the router's own.
+	RuleSet() string
+	// Move is the number of the move that made it the one in use; it grows with each move.
+	Move() uint64
 }
 
 type (
