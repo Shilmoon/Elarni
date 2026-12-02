@@ -155,6 +155,25 @@ func (m *SessionManager) Close() error {
 	return nil
 }
 
+// Interrupt ends the sessions of a carrier that ended under them (Elarni): their replies were cut, so
+// their outputs are interrupted rather than closed as replies that ended.
+func (m *SessionManager) Interrupt() {
+	m.Lock()
+	defer m.Unlock()
+
+	if m.closed {
+		return
+	}
+
+	m.closed = true
+
+	for _, s := range m.sessions {
+		s.end(true, true)
+	}
+
+	m.sessions = nil
+}
+
 // Session represents a client connection in a Mux connection.
 type Session struct {
 	input        buf.Reader
@@ -169,6 +188,15 @@ type Session struct {
 
 // Close closes all resources associated with this session.
 func (s *Session) Close(locked bool) error {
+	return s.end(locked, false)
+}
+
+// Interrupt ends a session whose carrier failed (Elarni): its output is interrupted, not closed.
+func (s *Session) Interrupt(locked bool) {
+	s.end(locked, true)
+}
+
+func (s *Session) end(locked, interrupted bool) error {
 	if !locked {
 		s.parent.Lock()
 		defer s.parent.Unlock()
@@ -183,7 +211,11 @@ func (s *Session) Close(locked bool) error {
 	}
 	if s.XUDP == nil {
 		common.Interrupt(s.input)
-		common.Close(s.output)
+		if interrupted {
+			common.Interrupt(s.output)
+		} else {
+			common.Close(s.output)
+		}
 	} else {
 		// Stop existing handle(), then trigger writer.Close().
 		// Note that s.output may be dispatcher.SizeStatWriter.

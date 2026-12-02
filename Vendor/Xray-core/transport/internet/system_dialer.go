@@ -54,9 +54,12 @@ func OnSocketPathChange(f func()) (remove func()) {
 }
 
 // SocketPathChanged runs the functions registered with OnSocketPathChange, after forgetting
-// which address of each UDP server name answered last.
+// which address of each UDP server name answered last and asking for the check that ends the TCP
+// sockets left on a gone path (Elarni), which runs on its own.
 func SocketPathChanged() {
+	pathGeneration.Add(1)
 	forgetUDPWorking()
+	requestPathCheck(nil)
 	socketPathListeners.Lock()
 	listeners := make([]func(), 0, len(socketPathListeners.all))
 	for _, f := range socketPathListeners.all {
@@ -235,7 +238,12 @@ func (d *DefaultSystemDialer) Dial(ctx context.Context, src net.Address, dest ne
 		}
 	}
 
-	return dialer.DialContext(ctx, dest.Network.SystemString(), dest.NetAddr())
+	generation := pathGeneration.Load()
+	conn, err := dialer.DialContext(ctx, dest.Network.SystemString(), dest.NetAddr())
+	if err == nil {
+		trackPathSocket(ctx, conn, dialer, sockopt, generation)
+	}
+	return conn, err
 }
 
 func (d *DefaultSystemDialer) DestIpAddress() net.IP {
