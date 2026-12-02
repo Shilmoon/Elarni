@@ -11,6 +11,7 @@ import pwd
 import runpy
 import signal
 import socket
+import struct
 import subprocess
 import sys
 import tempfile
@@ -31,7 +32,7 @@ def port():
 def check(bundle):
     passed = []
     children = []
-    subscription = {'body': b'', 'requests': 0}
+    subscription = {'body': b'', 'requests': 0, 'rules': b''}
     class Handler(http.server.BaseHTTPRequestHandler):
         def do_GET(self):
             if self.path == '/subscription':
@@ -39,6 +40,11 @@ def check(bundle):
                 self.send_response(200)
                 self.end_headers()
                 self.wfile.write(subscription['body'])
+                return
+            if self.path == '/rules':
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(subscription['rules'])
                 return
             self.send_response(204)
             self.end_headers()
@@ -423,6 +429,169 @@ def check(bundle):
             os.kill(worker, signal.SIGKILL)
             wait_connected(worker); vpn_traffic()
             passed.append('worker-death-recovers-through-headless-controller')
+            # A backup under another routing profile stands behind the selected server too: the core
+            # holds it with the rules and the DNS its own tunnel would have, and changes them with the
+            # server. The two profiles here say the opposite about every address, and the three
+            # servers share one name, which each one's own DNS section pins to its own address.
+            command('disconnect'); vpn['wait_clean']()
+            third, fourth = '198.18.77.3', '198.18.77.4'
+            second_client, second_peer = '10.212.78.1', '10.212.78.2'
+            vpn['run']('ip', 'addr', 'add', second_client + '/30', 'dev', 'rvclient')
+            vpn['run'](*beside, 'ip', 'addr', 'add', second_peer + '/30', 'dev', 'rvserver')
+            for address in (third, fourth):
+                vpn['run'](*beside, 'ip', 'addr', 'add', address + '/32', 'dev', 'lo')
+            # The backup's server answers only at the second address, and what it sends on over IPv4
+            # leaves from there: the fixture tells its requests from the first server's by that. A
+            # datagram's answer comes back from the address it left from, which is this machine's too.
+            ruled_core = Core(bundle / 'elarni-core', prefix=beside)
+            upstreams.append((18078, ruled_core))
+            ruled_core.request('runXrayFromJson', {'configJSON': json.dumps({
+                'log': {'loglevel': 'none'},
+                'inbounds': [{'listen': second_peer, 'port': 18078, 'protocol': 'vless',
+                              'settings': {'decryption': 'none', 'clients': [{'id': vpn['USER_ID']}]}}],
+                'outbounds': [
+                    {'protocol': 'freedom', 'sendThrough': second_peer, 'settings': {'finalRules': [
+                        {'action': 'allow', 'ip': [vpn['TARGET4'] + '/32', vpn['PEER4'] + '/32', second_peer + '/32']}]}},
+                    {'tag': 'six', 'protocol': 'freedom', 'settings': vpn['FIXTURE_FREEDOM']}],
+                'routing': {'rules': [{'type': 'field', 'ip': ['::/0'], 'outboundTag': 'six'}]}})})
+            def named(name, port, address):
+                return {'remarks': name, 'dns': {'hosts': {'node.elarni.test': address}},
+                        'outbounds': [{'protocol': 'vless', 'settings': {'vnext': [
+                            {'address': 'node.elarni.test', 'port': port,
+                             'users': [{'id': vpn['USER_ID'], 'encryption': 'none'}]}]}}]}
+            def sources():
+                return {n['id']: s['id'] for s in command('profiles')['subscriptions'] for n in s['nodes']}
+            known = sources()
+            # The first server is the fixture's own, at the first address.
+            command('import', '-', data=json.dumps(named('Rules primary', 18080, vpn['PEER4'])))
+            ruling, = set(sources()) - set(known)
+            local = sources()[ruling]
+            # Nothing listens for the second server: the core has to pass it by.
+            subscription['rules'] = json.dumps([named('Rules dead', 18077, second_peer),
+                                                named('Rules backup', 18078, second_peer)]).encode()
+            warning = command('import', '-', data=f'http://127.0.0.1:{target.server_port}/rules')
+            command('refresh', warning['subscriptionId'], warning['challenge'])
+            provided = {n['name']: n['id'] for s in command('profiles')['subscriptions']
+                        if s['id'] == warning['subscriptionId'] for n in s['nodes']}
+            dead, ruled = provided['Rules dead'], provided['Rules backup']
+            def profile(name, pinned, direct, blocked):
+                command('call', 'importRouting', '-', data=json.dumps({'content': json.dumps({
+                    'Name': name, 'RemoteDNSType': 'DoU', 'RemoteDNSIP': vpn['TARGET4'],
+                    'DomesticDNSType': 'DoU', 'DomesticDNSIP': vpn['TARGET4'],
+                    'DnsHosts': {'rules.elarni.test': pinned}, 'DirectIp': direct, 'BlockIp': blocked})}))
+                return next(p['id'] for p in command('call', 'routingProfiles')['profiles'] if p['name'] == name)
+            def assign(source, route):
+                command('call', 'assignRoutingProfile', '-', data=json.dumps({'subscriptionId': source, 'profileId': route}))
+            # Under the first profile the IPv4 target goes through the server; under the second the
+            # IPv6 one does, and each sends direct or blocks what the other blocks or sends direct.
+            assign(local, profile('Rules first', '198.18.77.10',
+                                  [vpn['TARGET6'] + '/128', fourth + '/32'], [third + '/32']))
+            assign(warning['subscriptionId'], profile('Rules second', '198.18.77.11',
+                                                      [vpn['TARGET4'] + '/32', third + '/32'], [fourth + '/32']))
+            routes = [vpn['TARGET4'] + '/32', vpn['TARGET6'] + '/128']
+            command('settings', '-', data=json.dumps({'includedRoutes': [*routes, third + '/32', fourth + '/32']}))
+            # The second profile sends the page of the check direct, where it answers whatever its
+            # server does: the core asks it through the server it checks all the same.
+            command('call', 'configureAutomation', '-', data=json.dumps({
+                'selectedNodeId': ruling, 'schemaVersion': 1, 'enabled': True, 'policy': 'orderedFallback',
+                'subscriptionID': local, 'nodeIDs': [ruling, dead, ruled],
+                'targets': [{'id': 'fixture', 'url': f"http://{vpn['TARGET4']}:18081/seen/check",
+                             'expectedStatus': 200, 'expectedBody': vpn['BODY'].decode()}]}))
+            command('connect')
+            deadline = time.monotonic() + 30
+            while time.monotonic() < deadline:
+                running = command('status')
+                if running['state'] == 'connected' and running['automation'].get('core'): break
+                time.sleep(.2)
+            else:
+                raise AssertionError('the core holds no backup under other rules: ' + json.dumps(running))
+            assert running['selectedNodeId'] == ruling and running['automation']['core'] == {
+                'activeNodeID': ruling, 'switches': 0, 'exhausted': False,
+                'members': [{'nodeID': ruling, 'state': 'active'}, {'nodeID': dead, 'state': 'standby'},
+                            {'nodeID': ruled, 'state': 'standby'}]}, running
+            def ask(address, mark):
+                connection = http.client.HTTPConnection(address, 18081, timeout=3)
+                try:
+                    connection.request('GET', '/seen/' + mark)
+                    response = connection.getresponse()
+                    assert response.status == 200 and response.read() == vpn['BODY'], 'Incorrect controlled response'
+                    return response.getheader('X-Elarni-Path')
+                except (OSError, http.client.HTTPException):
+                    return None
+                finally:
+                    connection.close()
+            def resolve(name):
+                labels = b''.join(bytes([len(label)]) + label.encode() for label in name.split('.')) + b'\0'
+                packet = struct.pack('!HHHHHH', 4124, 0x100, 1, 0, 0, 0) + labels + struct.pack('!HH', 1, 1)
+                with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as client:
+                    client.settimeout(5)
+                    client.sendto(packet, (vpn['STUB_DNS'], 53))
+                    answer = client.recv(65536)
+                assert answer[:2] == packet[:2] and answer[3] & 15 == 0 and answer[6:8] != b'\0\0', (name, answer)
+                return socket.inet_ntoa(answer[-4:])
+            def seen():
+                peer.stdin.write('seen\n'); peer.stdin.flush()
+                asked = json.loads(peer.stdout.readline())
+                def path(address):
+                    if address in (vpn['CLIENT4'], vpn['CLIENT6']): return 'direct'
+                    return 'backup' if address == second_peer else 'proxy'
+                return {mark: {path(address) for address in addresses} for mark, addresses in asked.items()}
+            assert [ask(vpn['TARGET4'], 'first-4'), ask(vpn['TARGET6'], 'first-6'), ask(third, 'first-third'),
+                    ask(fourth, 'first-fourth')] == ['proxy', 'direct', None, 'direct'], command('status')
+            vpn['check_udp'](vpn['TARGET4'], 'proxy'); vpn['check_udp'](vpn['TARGET6'], 'direct')
+            assert resolve('rules.elarni.test') == '198.18.77.10'
+            assert resolve('seen-first.example.com') == vpn['TARGET4']
+            started, worker = running['runtime']['connectedSince'], worker_pid()
+            assert started and worker is not None
+            # The first server goes silent. A request that its profile sends through it tells the
+            # core, and passes once the second profile, which sends it direct, is the one in use.
+            vpn['run'](*beside, 'nft', 'add', 'table', 'inet', 'elarni-silent')
+            vpn['run'](*beside, 'nft', 'add', 'chain', 'inet', 'elarni-silent', 'input',
+                       '{ type filter hook input priority 0 ; }')
+            vpn['run'](*beside, 'nft', 'add', 'rule', 'inet', 'elarni-silent', 'input', 'tcp', 'dport', '18080', 'drop')
+            silenced = time.monotonic()
+            while ask(vpn['TARGET4'], 'moving') != 'direct':
+                assert time.monotonic() < silenced + 60, \
+                    'the rules did not change after the first server went silent: ' + json.dumps(command('status'))
+                time.sleep(.5)
+            deadline = time.monotonic() + 20
+            while time.monotonic() < deadline:
+                latest = command('status')
+                if latest['selectedNodeId'] == ruled and latest['automation']['status'] in ('healthy', 'selected'):
+                    break
+                time.sleep(.5)
+            else:
+                raise AssertionError('the backup under other rules was not selected: ' + json.dumps(latest))
+            moved = latest['automation']['core']
+            assert moved['activeNodeID'] == ruled and moved['switches'] == 1 and not moved['exhausted'], latest
+            # The dead server's own rules send the page of the check direct, and the core left it.
+            assert [(member['nodeID'], member['state']) for member in moved['members']] == [
+                (ruling, 'failed'), (dead, 'failed'), (ruled, 'active')], latest
+            assert latest['state'] == 'connected' and latest['runtime']['connectedSince'] == started \
+                and worker_pid() == worker, ('the tunnel was started again for the backup', started, worker, latest)
+            assert [ask(vpn['TARGET4'], 'second-4'), ask(vpn['TARGET6'], 'second-6'), ask(third, 'second-third'),
+                    ask(fourth, 'second-fourth')] == ['direct', 'proxy', 'direct', None], latest
+            vpn['check_udp'](vpn['TARGET4'], 'direct'); vpn['check_udp'](vpn['TARGET6'], 'proxy')
+            assert resolve('rules.elarni.test') == '198.18.77.11'
+            assert resolve('seen-second.example.com') == vpn['TARGET4']
+            # What each profile blocks reached nobody, and the resolver both profiles name was asked
+            # through the server in use: the first one's, then the backup's.
+            asked = seen()
+            for mark, paths in {'first-4': {'proxy'}, 'first-6': {'direct'}, 'first-third': None, 'first-fourth': {'direct'},
+                                'second-4': {'direct'}, 'second-6': {'proxy'}, 'second-third': {'direct'},
+                                'second-fourth': None, 'first': {'proxy'}, 'second': {'backup'}}.items():
+                assert asked.get(mark) == paths, (mark, asked)
+            passed.append('tunnel-moves-to-a-backup-under-other-rules')
+            vpn['run'](*beside, 'nft', 'delete', 'table', 'inet', 'elarni-silent')
+            # The steps below run the tunnel as the ones above left it.
+            command('disconnect'); vpn['wait_clean']()
+            command('call', 'configureAutomation', '-', data=json.dumps({
+                'schemaVersion': 1, 'enabled': False, 'policy': 'fixed',
+                'subscriptionID': '', 'nodeIDs': [], 'targets': []}))
+            for source in (local, warning['subscriptionId']): assign(source, None)
+            command('settings', '-', data=json.dumps({'includedRoutes': routes}))
+            command('select', selected)
+            command('connect'); vpn_traffic()
             vpn['run']('ip', 'link', 'set', 'rvclient', 'down')
             deadline = time.monotonic() + 10
             while time.monotonic() < deadline:
