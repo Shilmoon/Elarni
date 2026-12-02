@@ -312,6 +312,117 @@ func TestCloseStopsAClientWhoseStartWasUnderWay(t *testing.T) {
 	}
 }
 
+// A loss that a check saw before a later change brought the interface back does not stop the client: the
+// later change decides, and the client's flows go on.
+func TestALossALaterChangeUndidKeepsTheClient(t *testing.T) {
+	UseClientProgram(t)
+	server := StartTestServer(t)
+	address := netip.AddrPortFrom(netip.MustParseAddr("127.0.0.1"), server)
+	usePath(t, address, binding{index: 1})
+	starts := recordStarts(t, startProgram)
+
+	var lost atomic.Bool
+	var checks atomic.Int32
+	var gate sync.Once
+	observed, release := make(chan struct{}), make(chan struct{})
+	saved := bindingLost
+	bindingLost = func(binding, netip.AddrPort) bool {
+		gone := lost.Load()
+		if gone {
+			// The first check that sees the loss waits until the interface is back.
+			gate.Do(func() {
+				close(observed)
+				<-release
+			})
+		}
+		checks.Add(1)
+		return gone
+	}
+	t.Cleanup(func() { bindingLost = saved })
+	c := lifecycleClient(t, server)
+	var released sync.Once
+	letGo := func() { released.Do(func() { close(release) }) }
+	t.Cleanup(letGo) // before Close, which waits for the check
+	tcp := tcpEcho(t)
+
+	held := openFlow(t, c, xnet.Network_TCP, tcp)
+	mustEcho(t, held, "held 1")
+	lost.Store(true)
+	internet.SocketPathChanged()
+	select {
+	case <-observed:
+	case <-time.After(10 * time.Second):
+		t.Fatal("no check after the change")
+	}
+	lost.Store(false)
+	internet.SocketPathChanged()
+	mustEcho(t, held, "held 2")
+
+	letGo()
+	// The check of the later change runs after the earlier one is done; a client the earlier one stopped is
+	// not checked again.
+	all := starts.list()
+	if len(all) != 1 {
+		t.Fatalf("clients started: %+v", all)
+	}
+	for deadline := time.Now().Add(10 * time.Second); checks.Load() < 2 && all[0].native.Running(); time.Sleep(10 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatal("the later change was not checked")
+		}
+	}
+	if !all[0].native.Running() {
+		t.Fatal("a loss seen before the interface came back stopped the client")
+	}
+	mustEcho(t, held, "held 3")
+	if n := len(starts.list()); n != 1 {
+		t.Fatalf("%d clients started for a path that came back", n)
+	}
+}
+
+// A UDP flow ends with its client: when the client was stopped for a lost interface, the flow's association
+// ends at once, also when no datagram passes. A client a change only replaced keeps its idle UDP flows.
+func TestAnIdleUDPFlowEndsWithItsLostClient(t *testing.T) {
+	UseClientProgram(t)
+	server := StartTestServer(t)
+	address := netip.AddrPortFrom(netip.MustParseAddr("127.0.0.1"), server)
+	path := usePath(t, address, binding{index: 1})
+	lost := useLostBindings(t)
+	starts := recordStarts(t, startProgram)
+	c := lifecycleClient(t, server)
+	tcp, udp := tcpEcho(t), udpEchoServer(t)
+
+	idle := openFlow(t, c, xnet.Network_UDP, udp)
+	mustEcho(t, idle, "datagram 1")
+
+	// Replaced, the old client drains: its idle UDP flow goes on.
+	path.set(address, binding{index: 2}, nil)
+	internet.SocketPathChanged()
+	fresh := openFlow(t, c, xnet.Network_TCP, tcp)
+	mustEcho(t, fresh, "fresh 1")
+	all := starts.list()
+	if len(all) != 2 {
+		t.Fatalf("clients started: %+v", all)
+	}
+	if idle.ended(500 * time.Millisecond) {
+		t.Fatal("the idle UDP flow of a replaced client ended")
+	}
+	mustEcho(t, idle, "datagram 2")
+	if !all[0].native.Running() {
+		t.Fatal("the replaced client stopped while a UDP flow used it")
+	}
+
+	// Its interface is lost: the client stops, and the idle flow ends without another datagram.
+	lost.lose(binding{index: 1})
+	internet.SocketPathChanged()
+	if !stops(all[0].native, 5*time.Second) {
+		t.Fatal("a client whose interface was lost still runs")
+	}
+	if !idle.ended(5 * time.Second) {
+		t.Fatal("an idle UDP flow outlived its stopped client")
+	}
+	mustEcho(t, fresh, "fresh 2")
+}
+
 // path is what locateServer reports in these tests: the server's address and the binding a socket of the
 // core would get, as a network change leaves them.
 type path struct {

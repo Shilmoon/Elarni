@@ -174,12 +174,13 @@ func (c *Client) Process(ctx context.Context, link *transport.Link, _ internet.D
 		detached, detach = context.WithCancel(context.Background())
 	}
 	ctx, cancel := context.WithCancel(ctx)
-	timer := signal.CancelAfterInactivity(ctx, func() {
+	end := func() {
 		cancel()
 		if detach != nil {
 			detach()
 		}
-	}, p.Timeouts.ConnectionIdle)
+	}
+	timer := signal.CancelAfterInactivity(ctx, end, p.Timeouts.ConnectionIdle)
 
 	var reader buf.Reader
 	var writer buf.Writer
@@ -192,6 +193,19 @@ func (c *Client) Process(ctx context.Context, link *transport.Link, _ internet.D
 			return errors.New("failed to reach the ShadowQUIC client").Base(err)
 		}
 		defer datagrams.Close()
+		// Elarni: the association lives as long as its control connection (SOCKS5), which the client closes
+		// when it ends: stopped for a lost interface, by Close or after its listener failed, or crashed. Its
+		// datagram socket is not told, so an idle flow would wait for its timeout. A client a change only
+		// replaced keeps the connection open, and its flows go on.
+		go func() {
+			var control [1]byte
+			for {
+				if _, err := conn.Read(control[:]); err != nil {
+					end()
+					return
+				}
+			}
+		}()
 		counted := c.count(datagrams)
 		reader, writer = &socks.UDPReader{Reader: counted}, &socks.UDPWriter{Writer: counted, Request: request}
 	}
@@ -377,6 +391,9 @@ func (c *Client) watch() {
 // (Elarni): its flows cannot go on, so they end at once instead of when they time out, and a new flow gets
 // a client where the server is reached. A client that reaches it keeps its flows.
 func (c *Client) stopLost() {
+	// The checks run outside the lock; a change during them may have brought an interface back, and its own
+	// stopLost, which follows this one, decides instead.
+	generation := internet.PathGeneration()
 	c.mu.Lock()
 	running := slices.Clone(c.draining)
 	if c.current != nil {
@@ -393,6 +410,10 @@ func (c *Client) stopLost() {
 		return
 	}
 	c.mu.Lock()
+	if internet.PathGeneration() != generation {
+		c.mu.Unlock()
+		return
+	}
 	lost = slices.DeleteFunc(lost, func(up *upstream) bool { return !c.forget(up) })
 	c.mu.Unlock()
 	for _, up := range lost {
