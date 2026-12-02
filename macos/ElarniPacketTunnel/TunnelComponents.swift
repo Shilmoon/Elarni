@@ -51,7 +51,8 @@ struct PreparedFailover: Sendable, Equatable {
   let transfers: [String]
   let servers: [String: String]
 
-  /// `compiled` is compileProfile's "failover" for the `backups` it was given, and `config` that
+  /// `compiled` is compileProfile's "failover" for the `backups` it was given (as candidates, each under its own
+  /// rules, or as servers under the tunnel's own: a member names its place among them either way), and `config` that
   /// configuration once its addresses are resolved, where a server that has none is a closed
   /// outbound. Nil when there is nothing to move to, or no page to tell a server that answers by.
   init?(compiled: Any?, config: [String: Any], selected: String, backups: [String], targets: [String], transfers: [String]) {
@@ -68,7 +69,7 @@ struct PreparedFailover: Sendable, Equatable {
         // The plan's own server; the tunnel does not start without it.
         guard open.contains(tag) else { return nil }
         servers[tag] = selected
-      } else if let server = member["server"] as? Int, backups.indices.contains(server), open.contains(tag), servers[tag] == nil {
+      } else if let server = (member["candidate"] ?? member["server"]) as? Int, backups.indices.contains(server), open.contains(tag), servers[tag] == nil {
         servers[tag] = backups[server]
       } else { continue }
       members.append(tag)

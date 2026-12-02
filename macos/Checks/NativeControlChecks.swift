@@ -1098,19 +1098,21 @@ struct NativeControlChecks {
 
   // A routing profile with rules keeps the app from checking a server: its check would follow the rules. The
   // core's own probes go through the server they check, so recovery is accepted under such a profile and the
-  // core moves between the servers that share it. The app itself still checks and moves nothing there.
+  // core moves between the servers, each under its own profile's rules, which the plan names. The app itself
+  // still checks and moves nothing there.
   static func coreFailoverUnderRulesCheck(defaults: UserDefaults) async throws {
     let directory = FileManager.default.temporaryDirectory.appendingPathComponent("elarni-core-rules-\(UUID())")
     defer { try? FileManager.default.removeItem(at: directory) }
     let (store, selected, other) = try await twoSubscriptions(directory)
-    func rules(_ name: String) -> String {
-      #"{"Name":"\#(name)","RemoteDNSType":"DoU","RemoteDNSIP":"1.1.1.1","DomesticDNSType":"DoU","DomesticDNSIP":"8.8.8.8","DirectSites":["full:example.com"]}"#
+    func rules(_ name: String, site: String = "full:example.com") -> String {
+      #"{"Name":"\#(name)","RemoteDNSType":"DoU","RemoteDNSIP":"1.1.1.1","DomesticDNSType":"DoU","DomesticDNSIP":"8.8.8.8","DirectSites":["\#(site)"]}"#
     }
     try store.routing.importProvider(rules("Core rules"), subscriptionID: selected.subscription)
-    // The other subscription has a routing profile of its own that says the same, and its server an IP preference of
-    // its own, the one the settings give the selected server: the same tunnel, which the core may move between.
-    try store.routing.importProvider(rules("Core rules, again"), subscriptionID: other.subscription)
-    _ = try await store.setNodeIPPreference(nodeID: other.node, preference: "ipv4")
+    // The other subscription has a routing profile of its own that says something else, and its server another IP
+    // preference than the settings give the selected one: a tunnel of its own, which the core holds behind the
+    // selected server's and moves to with its rules.
+    try store.routing.importProvider(rules("Other rules", site: "full:example.org"), subscriptionID: other.subscription)
+    _ = try await store.setNodeIPPreference(nodeID: other.node, preference: "ipv6")
     guard Set((store.routing.snapshot()["assignments"] as! [String: String]).values).count == 2 else {
       throw Failure(message: "rules fixture: the two subscriptions share one routing profile")
     }
@@ -1154,6 +1156,27 @@ struct NativeControlChecks {
       throw Failure(message: "under routing rules the plan does not name the server the core moves to: " +
         "\(String(describing: try failover(running))), \(session.switches) switches")
     }
+    // Each backup with the rules it runs under: its own profile's route model and its own IP preference. The plan of
+    // the backup names the selected server the same way.
+    let theirs = try store.routing.runtimeRevision(subscriptionID: other.subscription), mine = try store.routing.runtimeRevision(subscriptionID: selected.subscription)
+    let members = try failover(running)?["members"] as? [[String: Any]]
+    let back = try failover(try controller.automationContext(nodeID: other.node).plan)?["members"] as? [[String: Any]]
+    guard let theirs, let mine, theirs.digest != mine.digest, members?.count == 1,
+          members?[0]["routingRevision"] as? String == theirs.name, members?[0]["routingDigest"] as? String == theirs.digest,
+          members?[0]["preferredIP"] as? String == "ipv6", members?[0]["sameGeofiles"] is Bool,
+          back?.count == 1, back?[0]["routingDigest"] as? String == mine.digest, back?[0]["preferredIP"] as? String == "ipv4" else {
+      throw Failure(message: "the plan does not name the rules its backup runs under: \(String(describing: members)), " +
+        "and the backup's: \(String(describing: back))")
+    }
+    // The backup's rules change: the running tunnel takes the plan that names them, by a live switch.
+    try store.routing.importProvider(rules("Other rules", site: "full:example.net"), subscriptionID: other.subscription)
+    do { try await controller.reconcileCorePlan() }
+    catch { throw Failure(message: "a change of the backup's rules did not reach the tunnel: \(error)") }
+    let renewed = try store.routing.runtimeRevision(subscriptionID: other.subscription)
+    guard let renewed, renewed.digest != theirs.digest, session.switches == 2,
+          (try failover(savedPlan())?["members"] as? [[String: Any]])?.first?["routingDigest"] as? String == renewed.digest else {
+      throw Failure(message: "a change of the backup's rules left the running tunnel its former plan: \(session.switches) switches")
+    }
     // Recovery may be set up; the app's own traffic checks stay off, and the status says so.
     let status = try await messenger.call("automationStatus")
     guard status["policySupported"] as? Bool == true, status["checksSupported"] as? Bool == false else {
@@ -1168,7 +1191,7 @@ struct NativeControlChecks {
     let moved = try controller.automationContext(nodeID: other.node).plan
     do { try await controller.runAutomationCycle() }
     catch { throw Failure(message: "a recovery round under routing rules failed: \(error)") }
-    guard session.adopts == 1, store.selectedNodeID() == other.node, savedPlan() == moved, session.switches == 1,
+    guard session.adopts == 1, store.selectedNodeID() == other.node, savedPlan() == moved, session.switches == 2,
           try await messenger.call("automationStatus")["status"] as? String == "connectedUnchecked" else {
       throw Failure(message: "under routing rules the selection did not follow the core, or the round restarted the tunnel: " +
         "\(session.adopts) adoptions, \(session.switches) switches, selected \(store.selectedNodeID() ?? "-")")
@@ -1178,14 +1201,18 @@ struct NativeControlChecks {
       try await controller.replaceAutomatically(try controller.automationContext(nodeID: selected.node))
       throw Failure(message: "the app moved to another server by itself under routing rules")
     } catch AutomationFailure.unsupportedPolicy {}
-    guard session.switches == 1, store.selectedNodeID() == other.node else {
+    guard session.switches == 2, store.selectedNodeID() == other.node else {
       throw Failure(message: "a refused move of the app's own switched the tunnel")
     }
-    // The user's own choice of an allowed server is a plain switch there, with no check to refuse it.
+    // The user's own choice of an allowed server has no check to refuse it there. These two differ in their IP
+    // preference, so the choice restarts the provider, as any such choice does: only the core's own move changes
+    // rules and preference without a restart.
     session.failover = nil
+    session.startable = true
     let chosen = try await messenger.call("selectNode", arguments: ["id": selected.node])
-    guard chosen["state"] as? String == "connected", session.switches == 2, store.selectedNodeID() == selected.node else {
-      throw Failure(message: "a manual choice under routing rules did not switch the tunnel: \(chosen["state"] ?? "-")")
+    guard chosen["state"] as? String == "connected", session.switches == 2, session.starts == 1, store.selectedNodeID() == selected.node else {
+      throw Failure(message: "a manual choice under routing rules did not change the tunnel's server: \(chosen["state"] ?? "-"), " +
+        "\(session.switches) switches, \(session.starts) starts")
     }
     print("PASS under a routing profile with rules recovery is accepted and the core moves between its servers; the app checks and moves nothing itself")
   }

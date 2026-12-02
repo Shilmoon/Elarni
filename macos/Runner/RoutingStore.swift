@@ -514,6 +514,84 @@ final class RoutingStore {
       links(subscriptionID) == links(own)
   }
 
+  /// The profile that is on for a subscription's servers.
+  private func enabledProfile(_ subscriptionID: String) -> RoutingRecord? {
+    guard let id = catalog.assignments[subscriptionID], let profile = catalog.profiles.first(where: { $0.id == id }),
+          profile.enabled else { return nil }
+    return profile
+  }
+
+  /// The lists of the geofiles a profile's rules and its servers' own name, as its files' preparation reports one it
+  /// left empty ("geosite:cn" in `skippedGeodata`). The servers' are the ones the last preparation read.
+  private nonisolated static func geodataLists(routeModel: Data, servers: [String]) -> Set<String> {
+    var lists: Set<String> = []
+    func collect(_ value: Any) {
+      if let values = value as? [String: Any] { values.values.forEach(collect) }
+      else if let values = value as? [Any] { values.forEach(collect) }
+      else if let value = value as? String {
+        let bare = value.lowercased().drop(while: { $0 == "!" })
+        for file in ["geoip:", "geosite:"] where bare.hasPrefix(file) {
+          let code = bare.dropFirst(file.count).drop(while: { $0 == "!" }).split(separator: "@", maxSplits: 1, omittingEmptySubsequences: false).first ?? ""
+          if !code.isEmpty { lists.insert(file + code) }
+        }
+      }
+    }
+    if let model = try? JSONSerialization.jsonObject(with: routeModel) { collect(model) }
+    collect(servers)
+    return lists
+  }
+
+  /// Whether the rules of a server of `subscriptionID` find in the geofiles of `own`'s tunnel what they find in their
+  /// own profile's: the core of that tunnel holds the server as a tunnel of its own, under its own rules, and reads
+  /// one copy of the geofiles for all it holds. They do when both profiles take the files from the same links, the
+  /// server's own were prepared for the lists its rules name now, `own`'s reduced files were made with those lists,
+  /// and each of them is in both profiles' files or in neither: a profile's files keep the lists of the others over
+  /// the same links (`otherSelectors`), with an empty one for a list the link's file lacks, where a rule matches
+  /// nothing and a negated one everything.
+  func sameLists(subscriptionID: String, as own: String) -> Bool {
+    let held = enabledProfile(own), its = enabledProfile(subscriptionID)
+    if held?.id == its?.id { return true }
+    func links(_ profile: RoutingRecord?) -> [String] { [profile?.geoipURL ?? "", profile?.geositeURL ?? ""] }
+    guard links(held) == links(its) else { return false }
+    guard let its else { return true }
+    guard its.geofileStatus == "ready" else { return false }
+    // Its servers' own rules, as its files' preparation read them: of the servers it has now. Their configs are read
+    // only after one changed, as a preparation reads them (prepareAssets).
+    guard serverRefs(assignedSubscriptions(its.id)) == (its.serverGeodataRefs ?? []) ||
+          (try? serverSelectors(its.id)) == (its.serverGeodata ?? []) else { return false }
+    let named = Self.geodataLists(routeModel: its.routeModel, servers: its.serverGeodata ?? [])
+    // Without lists to read its rules find the same in any files, and in none.
+    if named.isEmpty { return true }
+    // The files `own`'s tunnel has: made for the rules it has now, and when reduced, holding the lists they were made
+    // for and no other, which are the profile's own and the other profiles' of that time.
+    guard let held, held.geofileStatus == "ready" else { return false }
+    if held.reductionStatus == "reduced",
+       !named.isSubset(of: Self.geodataLists(routeModel: held.routeModel, servers: (held.serverGeodata ?? []) + (held.otherGeodata ?? []))) {
+      return false
+    }
+    // The lists only one of the two profiles' files have.
+    return named.isDisjoint(with: Set(held.skippedGeodata ?? []).symmetricDifference(its.skippedGeodata ?? []))
+  }
+
+  /// The lists the other profiles that are on name over the geofile links of profile `id`: its files keep them, for
+  /// the servers of those profiles that a core under this one holds behind its own (`sameLists`). None of them is
+  /// needed here, and each is asked for by its name alone: a preparation refuses files that lack a list a rule
+  /// negates, and this profile's must not fail for another's rule.
+  private func otherSelectors(_ id: String) -> [String] {
+#if os(macOS)
+    guard let record = catalog.profiles.first(where: { $0.id == id }), record.enabled else { return [] }
+    var lists: Set<String> = []
+    for other in catalog.profiles where other.enabled && other.id != id &&
+      [other.geoipURL ?? "", other.geositeURL ?? ""] == [record.geoipURL ?? "", record.geositeURL ?? ""] {
+      lists.formUnion(Self.geodataLists(routeModel: other.routeModel, servers: other.serverGeodata ?? []))
+    }
+    return lists.sorted()
+#else
+    // The iPhone's extension holds no server under other rules yet.
+    return []
+#endif
+  }
+
   // The caller must first stop the provider and retain its persisted plan.
   func reclaimUnusedFiles(routeNames: Set<String>, assetRevisions: Set<String>) throws {
     let keptRoutes = routeNames.union(catalog.profiles.map {
@@ -606,6 +684,9 @@ final class RoutingStore {
         try save()
       }
     }
+    // The other profiles over the same links name other lists than the files were made for.
+    if record.geofileStatus == "ready", record.originalAssetRevision != nil, !refreshingGeofiles.contains(id),
+       otherSelectors(id) != (record.otherGeodata ?? []) { reapply = true }
     guard record.geofileStatus == "pending" || reapply else { return }
     guard !refreshingGeofiles.contains(id) else { throw RoutingStoreError.invalidImport }
     _ = try await refreshGeofiles(id: id, force: false, file: nil, reapply: reapply) { candidate in
@@ -739,6 +820,8 @@ final class RoutingStore {
       updated.serverGeodataRefs = serverRefs(assignedSubscriptions(id))
       let servers = try serverSelectors(id)
       updated.serverGeodata = servers
+      let others = otherSelectors(id)
+      updated.otherGeodata = others
       do {
         // Complete files need a derived revision only to hold empty records for skipped codes.
         // Named before its files exist, so that reclaimUnusedFiles leaves them while they are written off the main actor.
@@ -747,7 +830,7 @@ final class RoutingStore {
         let routeModel = previous.routeModel, retainedDerived = previous.assetRevision
         let derived = try await Self.offMain { () -> (skipped: [String], kept: Bool)? in
           guard let skipped = try Self.reduceGeofiles(assets: assets, revision: derivedRevision, original: destination,
-            routes: routeModel, servers: servers, reduce: chunked) else { return nil }
+            routes: routeModel, servers: servers, others: others, reduce: chunked) else { return nil }
           let kept = retainedDerived.map {
             Self.sameGeofiles(assets.appendingPathComponent(derivedRevision), assets.appendingPathComponent($0))
           } ?? false
@@ -1012,8 +1095,9 @@ final class RoutingStore {
   // domains may name codes the geofiles lack: those get empty records, which Xray loads as
   // matching nothing. Every other reference needs its record.
   // The reduced files go to the directory [revision] of [assets]; the result names the skipped codes.
+  /// `others`: lists kept when the files have them, and left empty when not ("geosite:cn", `otherSelectors`).
   private nonisolated static func reduceGeofiles(assets: URL, revision: String, original: URL, routes: Data, servers: [String],
-    reduce: Bool) throws -> [String]? {
+    others: [String] = [], reduce: Bool) throws -> [String]? {
     var references: [String: Set<String>] = ["geoip": [], "geosite": []]
     var optional: [String: Set<String>] = ["geoip": [], "geosite": []]
     func collect(_ value: Any, skippable: Bool = false) throws {
@@ -1047,6 +1131,11 @@ final class RoutingStore {
     }
     try collect(model)
     try collect(servers)
+    for list in others {
+      for kind in ["geoip", "geosite"] where list.hasPrefix(kind + ":") {
+        optional[kind, default: []].insert(list.dropFirst(kind.count + 1).uppercased())
+      }
+    }
     var outputs: [(name: String, kind: String, data: Data)] = []
     var skipped: [String] = []
     for (name, kind) in [("geoip", "ip"), ("geosite", "domain")] {
@@ -1310,6 +1399,8 @@ private struct RoutingRecord: Codable {
   var reductionStatus: String?
   // Codes the geofiles lack, which Direct, Block and domestic DNS rules skip.
   var skippedGeodata: [String]?
+  // The lists the other profiles over the same links named when the files were made, which they keep.
+  var otherGeodata: [String]?
   // Selectors the assigned servers' own configs name; the reduced files keep them.
   var serverGeodata: [String]?
   var serverGeodataRefs: [String]?

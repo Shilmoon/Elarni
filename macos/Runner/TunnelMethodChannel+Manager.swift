@@ -673,26 +673,40 @@ extension TunnelMethodChannel {
   }
   /// The servers the tunnel's core moves to by itself when `nodeID`'s fails, without the restart a
   /// change of server is otherwise (the plan's "failover"): the other servers recovery may use, in the
-  /// user's order, whose tunnel is the same but for the server, and the pages recovery checks by. None
-  /// for a pinned server, and none where the tunnel's settings admit no recovery (recoverySettingsHold).
-  /// Routing rules do not matter here as they do to the app's own checks: the core's probes go through
-  /// the server they check.
+  /// user's order, each with the rules it runs under ("members": its subscription's routing profile and
+  /// its IP preference), and the pages recovery checks by. The core holds a server under other rules as a
+  /// tunnel of its own and changes rules with the server; which of them it can hold the compiler says
+  /// (native/elarni-domain/src/rule_sets.rs), and one it leaves out is not moved to. None for a pinned
+  /// server, and none where the tunnel's settings admit no recovery (recoverySettingsHold). Routing rules
+  /// do not matter here as they do to the app's own checks: the core's probes go through the server they
+  /// check.
   /// `edited`: for recovery as the user is changing it, whose order is taken as given.
   func coreFailover(nodeID: String, routingRevision: RuntimeRoutingRevision?, store: SubscriptionStore,
                     automation: AutomationConfiguration, edited: Bool) -> [String: Any]? {
     guard automation.enabled, automation.policy != .fixed, automation.nodeIDs.contains(nodeID), !automation.targets.isEmpty,
           let subscription = try? store.subscriptionID(nodeID: nodeID), recoverySettingsHold else { return nil }
-    // A server of another subscription stands in only under the same rules, whichever routing profile gives them.
-    var sameRouting = [subscription: true]
-    let settings = settingsStore.current
-    let inherited = settings.profilePreferredIP == settings.preferredIP ? settings.preferredIP : nil
-    let eligible = store.standIns(for: nodeID, among: automation.nodeIDs, inherited: inherited).filter { server in
-      if let known = sameRouting[server.subscriptionID] { return known }
-      // No routing profile is the same as none, and not the same as one that cannot be read.
-      var same = false
-      do { same = try store.routing.sameRules(subscriptionID: server.subscriptionID, as: routingRevision, of: subscription) } catch {}
-      sameRouting[server.subscriptionID] = same
-      return same
+    // A subscription's servers share its rules; a profile that cannot be read gives its servers no tunnel.
+    var rules: [String: [String: Any]?] = [:]
+    func ruled(_ source: String) -> [String: Any]? {
+      if let known = rules[source] { return known }
+      var member: [String: Any]? = ["sameGeofiles": store.routing.sameLists(subscriptionID: source, as: subscription)]
+      do {
+        if let revision = try store.routing.runtimeRevision(subscriptionID: source) {
+          member?["routingRevision"] = revision.name
+          member?["routingDigest"] = revision.digest
+          member?["assetRevision"] = revision.assetRevision
+        }
+      } catch { member = nil }
+      rules[source] = member
+      return member
+    }
+    let inherited = settingsStore.current.profilePreferredIP
+    var members: [String: [String: Any]] = [:]
+    let eligible = store.backups(for: nodeID, among: automation.nodeIDs).filter { server in
+      guard var member = ruled(server.subscriptionID) else { return false }
+      member["preferredIP"] = server.ipPreference ?? inherited
+      members[server.ref] = member
+      return true
     }.map(\.ref)
     // With more than a core takes, the servers of the saved plan stay when it is this tunnel's
     // (AutomationPolicy.standIns); the plan is read once the VPN profile was. Not for the user's own
@@ -706,7 +720,7 @@ extension TunnelMethodChannel {
     }
     let servers = AutomationPolicy.standIns(eligible, kept: kept, limit: AutomationPolicy.coreServerLimit)
     guard !servers.isEmpty else { return nil }
-    return ["servers": servers, "targets": automation.targets.map(\.url)]
+    return ["servers": servers, "targets": automation.targets.map(\.url), "members": servers.map { members[$0] ?? [:] }]
   }
 
   /// Recovery's configuration once the user picked `node` by hand: it becomes the primary, and the

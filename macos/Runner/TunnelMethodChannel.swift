@@ -1130,6 +1130,10 @@ final class TunnelMethodChannel {
               plan["assetRevision"] == nil || plan["assetRevision"] is String else { return }
         if let name = plan["routingRevision"] as? String { routes.insert(name) }
         if let revision = plan["assetRevision"] as? String { assets.insert(revision) }
+        // The plan's backups under rules of their own are compiled from their route models at each start.
+        for member in (plan["failover"] as? [String: Any])?["members"] as? [[String: Any]] ?? [] {
+          if let name = member["routingRevision"] as? String { routes.insert(name) }
+        }
       }
       try store.routing.reclaimUnusedFiles(routeNames: routes, assetRevisions: assets)
     } catch { /* Retain files when the live/durable references cannot be established. */ }

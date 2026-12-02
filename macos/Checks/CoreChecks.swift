@@ -396,6 +396,65 @@ struct CoreChecks {
         "a plan without the geofiles its rules read was adopted")
     }
 
+    try check("a plan names the rules each backup runs under, and adopts a running one whose servers run under the same") {
+      func digest(_ rules: Character) -> String { String(repeating: rules, count: 64) }
+      /// A server's rules as a plan names them: its routing profile's model and copy of the geofiles, and its IP preference.
+      func rules(_ model: Character?, assets: String? = nil, ip: String? = nil, same: Bool = true) -> [String: Any] {
+        var member: [String: Any] = ["sameGeofiles": same]
+        if let model { member["routingRevision"] = "route-model-\(digest(model)).json"; member["routingDigest"] = digest(model) }
+        member["assetRevision"] = assets
+        member["preferredIP"] = ip
+        return member
+      }
+      func tunnel(_ own: String, _ its: [String: Any], _ backups: [(String, [String: Any])], _ changes: [String: Any] = [:]) throws -> TunnelPlan {
+        var base: [String: Any] = ["outboundFormat": "xrayProfile", "secretRef": own,
+          "failover": ["servers": backups.map(\.0), "targets": ["https://probe.invalid/"], "members": backups.map(\.1)]]
+        for key in ["routingRevision", "routingDigest", "assetRevision"] { base[key] = its[key] }
+        return try plan(base.merging(changes) { $1 }, settings: (its["preferredIP"] as? String).map { ["profilePreferredIP": $0, "preferredIP": $0] } ?? [:])
+      }
+      let a = rules("a", assets: "one"), b = rules("b", assets: "two", ip: "ipv6"), c = rules(nil)
+      let running = try tunnel("a", a, [("b", b), ("c", c)])
+      try running.validate()
+      // Read as the plan is written, so that this check also runs against a plan that does not know the rules.
+      func written(_ plan: TunnelPlan) throws -> [[String: Any]]? {
+        ((try JSONSerialization.jsonObject(with: JSONEncoder().encode(plan)) as? [String: Any])?["failover"] as? [String: Any])?["members"] as? [[String: Any]]
+      }
+      try expect(try written(running) as NSArray? == [b, c] as NSArray, "the backups' rules decoded: \(String(describing: running.failover))")
+      // A plan of an app that names no rules is one whose backups run under the plan's own.
+      try expect(try written(plan(["outboundFormat": "xrayProfile", "failover": ["servers": ["b"], "targets": ["https://probe.invalid/"]]])) == nil,
+        "a plan without the backups' rules")
+      for bad: [[String: Any]] in [[b], [b, c, c], [b, ["sameGeofiles": true, "routingRevision": "route-model-\(digest("b")).json"]],
+        [b, ["sameGeofiles": true, "routingRevision": "../x", "routingDigest": digest("b")]], [b, rules("b", assets: "../x")], [b, rules("b", ip: "fastest")]] {
+        try rejects { try tunnel("a", a, [("b", bad[0])], ["failover": ["servers": ["b", "c"], "targets": ["https://probe.invalid/"], "members": bad]]).validate() }
+      }
+      // The plan of the backup the core moved to: every server under the rules it had, the roles changed. Whether a
+      // backup reads the same lists is told relative to the plan's own server, and follows from the rules named.
+      try expect(try tunnel("b", b, [("a", rules("a", assets: "one", same: false)), ("c", c)]).adopts(running), "the plan of the backup the core moved to")
+      try expect(try tunnel("c", c, [("b", b), ("a", a)]).adopts(running), "the backups in another order")
+      try expect(!(try tunnel("b", b, [("a", rules("c", assets: "one")), ("c", c)]).adopts(running)), "a server under other rules was adopted")
+      try expect(!(try tunnel("b", rules("b", assets: "two"), [("a", a), ("c", c)]).adopts(running)), "a server under another IP preference was adopted")
+      try expect(!(try tunnel("b", rules("b", assets: "three", ip: "ipv6"), [("a", a), ("c", c)]).adopts(running)),
+        "a server whose geofiles were made again was adopted")
+      try expect(!(try tunnel("b", b, [("a", a), ("c", rules("a", assets: "one"))]).adopts(running)), "a backup given rules was adopted")
+      try expect(!(try tunnel("b", b, [("a", a)]).adopts(running)), "a plan with fewer servers was adopted")
+      try expect(!(try tunnel("b", b, [("a", a), ("c", c)], ["mtu": 1400]).adopts(running)), "another tunnel was adopted")
+      // A plan that names no rules and one that does are two tunnels: the first one's backups share its rules.
+      let plain = try plan(["outboundFormat": "xrayProfile", "secretRef": "b", "failover": ["servers": ["a", "c"], "targets": ["https://probe.invalid/"]]])
+      try expect(!plain.adopts(running) && !(try tunnel("a", c, [("b", c), ("c", c)]).adopts(try plan(["outboundFormat": "xrayProfile",
+        "secretRef": "b", "failover": ["servers": ["a", "c"], "targets": ["https://probe.invalid/"]]]))), "a plan of the other kind was adopted")
+    }
+
+    try check("the core's failover request reads the servers a compile kept of the candidates it was given") {
+      let compiled: [String: Any] = ["balancer": "elarni-failover", "members": [
+        ["tag": "proxy"], ["tag": "elarni-failover-1", "candidate": 1, "set": "elarni-rules-1"], ["tag": "elarni-failover-2", "candidate": 2]]]
+      let config: [String: Any] = ["routing": ["balancers": [["tag": "elarni-failover"]]],
+        "outbounds": ["proxy", "elarni-failover-1", "elarni-failover-2"].map { ["tag": $0, "protocol": "vless"] }]
+      let request = PreparedFailover(compiled: compiled, config: config, selected: "ref.a", backups: ["ref.left", "ref.b", "ref.c"],
+        targets: ["https://probe.invalid/"], transfers: [])
+      try expect(request?.servers == ["proxy": "ref.a", "elarni-failover-1": "ref.b", "elarni-failover-2": "ref.c"],
+        "the servers of a compile with candidates: \(String(describing: request))")
+    }
+
     try check("the core's failover request names the servers that have an address, and its status reads by server") {
       let compiled: [String: Any] = ["balancer": "elarni-failover", "members": [
         ["tag": "proxy"], ["tag": "elarni-failover-1", "server": 0], ["tag": "elarni-failover-2", "server": 2]]]

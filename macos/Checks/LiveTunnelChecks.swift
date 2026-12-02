@@ -1,3 +1,4 @@
+import CryptoKit
 import Darwin
 import Foundation
 
@@ -21,6 +22,7 @@ struct LiveTunnelChecks {
     try await resolverCancellation()
     try await preparedReuse()
     try await coreFailover()
+    try await coreFailoverUnderOwnRules()
     try require(elarni_packet_abi_version() == ELARNI_PACKET_ABI_VERSION, "packet bridge ABI")
     let hosts = try invoke("profileHostMappings", ["configJSON": "{\"dns\":{\"hosts\":{\"domain:provider.test\":\"192.0.2.8\"}}}", "hosts": ["edge.provider.test"]]) as! [String: Any]
     let host = hosts["edge.provider.test"] as? [String: Any]
@@ -591,6 +593,103 @@ struct LiveTunnelChecks {
     print("PASS the core moves to the plan's backup server when its own dies, without starting again")
   }
 
+  // A backup under another routing profile is held as its own tunnel: when the core moves to it, the rules change
+  // with the server, and nothing starts again.
+  static func coreFailoverUnderOwnRules() async throws {
+    let attempt = ProviderBoundaryEvidence.reset()
+    defer { ProviderBoundaryEvidence.finish(attempt) }
+    let target = try boundSocket(SOCK_STREAM)
+    defer { Darwin.close(target.fd) }
+    try require(listen(target.fd, 16) == 0, "HTTP target listen")
+    Thread.detachNewThread {
+      let reply = Array("HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".utf8)
+      while true {
+        let peer = accept(target.fd, nil, nil)
+        guard peer >= 0 else { return }
+        var request = [UInt8](repeating: 0, count: 4096)
+        _ = read(peer, &request, request.count)
+        _ = reply.withUnsafeBytes { write(peer, $0.baseAddress, $0.count) }
+        Darwin.close(peer)
+      }
+    }
+    let first = try serverProcess(target: target.port)
+    defer { if first.process.isRunning { first.process.terminate() } }
+    let second = try serverProcess(target: target.port)
+    defer { if second.process.isRunning { second.process.terminate() } }
+    func profile(_ port: UInt16) throws -> SecretValue {
+      let outbound: [String: Any] = ["protocol": "vless", "streamSettings": ["network": "tcp", "security": "none"],
+        "settings": ["vnext": [["address": "127.0.0.1", "port": Int(port),
+                                "users": [["id": "00000000-0000-4000-8000-000000000001", "encryption": "none"]]]]]]
+      return SecretValue(bytes: try JSONSerialization.data(withJSONObject: ["outbounds": [outbound]], options: [.sortedKeys]))
+    }
+    // Each server's profile blocks an address the other's sends to its server; the fixture servers hand every
+    // connection to the page, whatever address it was for.
+    let container = FileManager.default.temporaryDirectory.appendingPathComponent("elarni-core-rules-\(UUID())")
+    defer { try? FileManager.default.removeItem(at: container) }
+    let revisions = container.appendingPathComponent("Routing/Revisions")
+    try FileManager.default.createDirectory(at: revisions, withIntermediateDirectories: true)
+    func model(blocking address: String) throws -> (name: String, digest: String) {
+      let data = try JSONSerialization.data(withJSONObject: ["rules": [["action": "block", "domains": [], "ips": [address + "/32"]]],
+        "dnsServers": ["1.1.1.1"], "staticHosts": [:], "fallbackAction": "proxy"], options: [.sortedKeys])
+      let digest = SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+      try data.write(to: revisions.appendingPathComponent("route-model-\(digest).json"))
+      return ("route-model-\(digest).json", digest)
+    }
+    let own = try model(blocking: "198.51.100.8"), other = try model(blocking: "198.51.100.7")
+    let socks = try boundSocket(SOCK_STREAM)
+    Darwin.close(socks.fd)
+    let page = "http://127.0.0.1:\(target.port)/"
+    // An app's connection to the address, through the core's inbound and so by the rules in use; the core's own
+    // probes (passesTraffic) go through the server they check, past the rules.
+    func reached(_ address: String) -> Bool { fetched(socksPort: socks.port, address: address, port: target.port) }
+    // Written as the app writes it, so that this check also runs against an extension that does not know the rules.
+    let plan = try JSONDecoder().decode(TunnelPlan.self, from: JSONSerialization.data(withJSONObject: [
+      "schemaVersion": 1, "secretRef": "rules-a", "socksPort": Int(socks.port), "mtu": 1500, "dnsServers": ["192.0.2.53"],
+      "controlledRoutes": [], "staticHosts": [:], "outboundFormat": "xrayProfile", "backend": "nativeTun2Proxy",
+      "routingRevision": own.name, "routingDigest": own.digest,
+      "failover": ["servers": ["rules-b"], "targets": [page],
+                   "members": [["routingRevision": other.name, "routingDigest": other.digest, "sameGeofiles": true]]]]))
+    try plan.validate()
+    let transfers = ProviderTransferCheck.targets
+    ProviderTransferCheck.targets = []
+    defer { ProviderTransferCheck.targets = transfers }
+    let core = NativeXrayCore()
+    core.routingContainer = { container }
+    var endpoint = try profile(first.port)
+    defer { endpoint.clear() }
+    let prepared = try await core.prepare(plan: plan, endpoint: &endpoint, servers: ["rules-b": try profile(second.port)],
+      inboundCredentials: nil, attempt: attempt)
+    guard let failover = prepared.failover else { throw Failure(message: "a backup under other rules was left out of the core") }
+    try require(failover.members.count == 2 && failover.servers[failover.members[1]] == "rules-b", "the core's failover request: \(failover)")
+    try await core.start(prepared, attempt: attempt)
+    do {
+      var status = await core.failover()
+      try require(status?.active == "rules-a" && status?.switches == 0, "the selector at the start: \(String(describing: status))")
+      var passes = reached("198.51.100.7"), blocked = reached("198.51.100.8")
+      try require(passes && !blocked, "the plan's own rules: the address the backup blocks \(passes), its own blocked one \(blocked)")
+      first.process.terminate()
+      first.process.waitUntilExit()
+      let deadline = Date().addingTimeInterval(30)
+      var moved = false
+      while !moved, Date() < deadline {
+        moved = await core.passesTraffic(url: page, timeout: 3)
+        if !moved { try await Task.sleep(for: .milliseconds(200)) }
+      }
+      try require(moved, "no traffic passed after the first server died")
+      status = await core.failover()
+      let running = await core.isRunning()
+      try require(running && status?.active == "rules-b" && status?.switches == 1, "the selector after the server died: \(String(describing: status))")
+      passes = reached("198.51.100.8")
+      blocked = reached("198.51.100.7")
+      try require(passes && !blocked, "the backup's rules: the address the first server blocks \(passes), its own blocked one \(blocked)")
+      try await core.stop()
+    } catch {
+      try? await core.stop()
+      throw error
+    }
+    print("PASS the core moves to a backup under another routing profile with that profile's rules")
+  }
+
   // Packet-flow readers must accept complete offloaded packets and IP fragments.
   // Deliver fragments backwards so a first-fragment-only parser cannot pass.
   // VLESS sends UDP as XUDP frames that standard servers cap at 8 KiB, so a
@@ -862,6 +961,37 @@ struct LiveTunnelChecks {
     var stoppedCounters = ElarniPacketCounters()
     try require(elarni_packet_bridge_counters(bridge, &stoppedCounters) == ELARNI_PACKET_STATUS_OK, "stopped counters")
     try require(stoppedCounters.active_tcp_sessions == 0 && stoppedCounters.active_udp_sessions == 0, "sessions survived stop")
+  }
+
+  /// One GET of an address's page through the SOCKS inbound, as an app's connection goes: whether the page answered.
+  static func fetched(socksPort: UInt16, address: String, port: UInt16) -> Bool {
+    guard let client = try? boundSocket(SOCK_STREAM) else { return false }
+    defer { Darwin.close(client.fd) }
+    // A refused connection is closed under the request: an answer here, not a signal.
+    var on: Int32 = 1
+    setsockopt(client.fd, SOL_SOCKET, SO_NOSIGPIPE, &on, socklen_t(MemoryLayout<Int32>.size))
+    var inbound = sockaddr_in()
+    inbound.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+    inbound.sin_family = sa_family_t(AF_INET)
+    inbound.sin_port = socksPort.bigEndian
+    inbound.sin_addr.s_addr = inet_addr("127.0.0.1")
+    let connected = withUnsafePointer(to: &inbound) {
+      $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+        Darwin.connect(client.fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+      }
+    }
+    let octets = address.split(separator: ".").compactMap { UInt8($0) }
+    guard connected == 0, octets.count == 4 else { return false }
+    do {
+      try writeAll(client.fd, [5, 1, 0])
+      guard try readExactly(client.fd, 2) == [5, 0] else { return false }
+      var request: [UInt8] = [5, 1, 0, 1] + octets
+      appendWord(port, to: &request)
+      try writeAll(client.fd, request)
+      guard try readExactly(client.fd, 10)[1] == 0 else { return false }
+      try writeAll(client.fd, Array("GET / HTTP/1.1\r\nHost: \(address)\r\nConnection: close\r\n\r\n".utf8))
+      return try readExactly(client.fd, 12) == Array("HTTP/1.1 204".utf8)
+    } catch { return false }
   }
 
   static func tcpRoundTrip(socksPort: UInt16) throws {
