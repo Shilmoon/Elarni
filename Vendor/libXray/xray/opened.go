@@ -30,31 +30,31 @@ type perAppRule struct {
 	tunnel    bool // its target is not a direct (freedom) outbound, so the tunnel takes the traffic
 }
 
-// perAppGate returns the listed rules of the per-app gate in the router's order, and whether the
-// tunnel takes a program none of them matches: it does unless the gate sends the other programs
-// direct.
-func perAppGate(configJSON string) (rules []perAppRule, rest bool) {
-	var config struct {
-		Outbounds []struct{ Tag, Protocol string } `json:"outbounds"`
-		Routing   struct {
-			Rules []struct {
-				RuleTag     string   `json:"ruleTag"`
-				OutboundTag string   `json:"outboundTag"`
-				Process     []string `json:"process"`
-			} `json:"rules"`
-		} `json:"routing"`
-	}
-	if json.Unmarshal([]byte(configJSON), &config) != nil {
-		return nil, true
-	}
+// gateRouting is what the per-app gate reads of routing rules.
+type gateRouting struct {
+	Rules []struct {
+		RuleTag     string   `json:"ruleTag"`
+		OutboundTag string   `json:"outboundTag"`
+		Process     []string `json:"process"`
+	} `json:"rules"`
+}
+
+// gateConfig is what the per-app gate reads of a configuration.
+type gateConfig struct {
+	Outbounds []struct{ Tag, Protocol string } `json:"outbounds"`
+	Routing   gateRouting                      `json:"routing"`
+}
+
+// gate is the per-app gate of the rules r in a configuration with the outbounds of c.
+func (c *gateConfig) gate(r gateRouting) (rules []perAppRule, rest bool) {
 	direct := map[string]bool{}
-	for _, outbound := range config.Outbounds {
+	for _, outbound := range c.Outbounds {
 		if outbound.Protocol == "freedom" {
 			direct[outbound.Tag] = true
 		}
 	}
 	rest = true
-	for _, rule := range config.Routing.Rules {
+	for _, rule := range r.Rules {
 		if strings.HasPrefix(rule.RuleTag, "elarni-per-app-listed-") && len(rule.Process) > 0 {
 			rules = append(rules, perAppRule{processes: rule.Process, tunnel: !direct[rule.OutboundTag]})
 		} else if rule.RuleTag == "elarni-per-app-other" {
@@ -62,6 +62,42 @@ func perAppGate(configJSON string) (rules []perAppRule, rest bool) {
 		}
 	}
 	return rules, rest
+}
+
+// perAppGate returns the listed rules of the per-app gate in the router's order, and whether the
+// tunnel takes a program none of them matches: it does unless the gate sends the other programs
+// direct.
+func perAppGate(configJSON string) (rules []perAppRule, rest bool) {
+	var config gateConfig
+	if json.Unmarshal([]byte(configJSON), &config) != nil {
+		return nil, true
+	}
+	return config.gate(config.Routing)
+}
+
+// keepsPerAppGate reports whether a rule set of the configuration (rule_sets.go) has the per-app
+// gate of the tunnel's own rules. A core has one gate: what a program had open before the tunnel
+// is reset or left by it when the tunnel starts and when the gate changes, not when the tunnel
+// moves to a server with other rules. The gate is the user's per-app setting, which the rules of
+// every server begin with, so it is one for all of them; a rule set that has another is not what
+// this core can move to.
+func keepsPerAppGate(configJSON string, ruleSet json.RawMessage) bool {
+	var config gateConfig
+	var set struct {
+		Routing gateRouting `json:"routing"`
+	}
+	if json.Unmarshal(ruleSet, &set) != nil {
+		return false
+	}
+	// A configuration that cannot be read has no gate (perAppGate).
+	if json.Unmarshal([]byte(configJSON), &config) != nil {
+		config = gateConfig{}
+	}
+	own, ownRest := config.gate(config.Routing)
+	its, itsRest := config.gate(set.Routing)
+	return ownRest == itsRest && slices.EqualFunc(own, its, func(one, other perAppRule) bool {
+		return one.tunnel == other.tunnel && slices.Equal(one.processes, other.processes)
+	})
 }
 
 // HasPerAppGate reports whether the configuration routes by program: its per-app gate lists one,

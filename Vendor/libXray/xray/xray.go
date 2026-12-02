@@ -115,7 +115,7 @@ func startCore(configJSON string) (_ *core.Instance, _ *ruleSets, startErr error
 		return nil, nil, fmt.Errorf("xray_initialization_failed: %w", err)
 	}
 	// Before the listeners serve: the first connection is routed by the server the core starts on.
-	sets := installRuleSets(server, section)
+	sets := installRuleSets(server, configJSON, section)
 	if err := server.Start(); err != nil {
 		_ = server.Close()
 		return nil, nil, fmt.Errorf("xray_start_failed: %w", err)

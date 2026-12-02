@@ -310,3 +310,77 @@ func TestAQuestionAboutAPeerIsAnsweredByWhatItsContextIsPinnedTo(t *testing.T) {
 		t.Fatal("a flow that went to the server left shares its outbound with a name the rules in use send to another")
 	}
 }
+
+// A change of the per-app rules asks each open connection where its rules send it now, and ends
+// the one they send elsewhere (open_connections.go). Its rules are the ones it was routed by: a
+// connection that stayed on the server before a move, or under the rule set before it, is not
+// ended for what the server and the rules in use would do with it, and is ended when its own
+// rule set gets another rule for it.
+func TestAPerAppChangeAsksAnOpenConnectionByTheRulesItWasRoutedBy(t *testing.T) {
+	rules := func(perApp string) *router.Config {
+		rule := &router.RoutingRule{RuleTag: perAppRulePrefix + "1", InboundTag: []string{"app"},
+			TargetTag: &router.RoutingRule_BalancingTag{BalancingTag: "servers"}}
+		if perApp != "" {
+			rule.TargetTag = &router.RoutingRule_Tag{Tag: perApp}
+		}
+		return &router.Config{
+			BalancingRule: []*router.BalancingRule{{Tag: "servers", OutboundSelector: []string{"none"}}},
+			Rule: []*router.RoutingRule{rule, {RuleTag: "rest", Networks: []net.Network{net.Network_TCP},
+				TargetTag: &router.RoutingRule_BalancingTag{BalancingTag: "servers"}}},
+		}
+	}
+	instance, err := core.New(&core.Config{})
+	common.Must(err)
+	sets := &flowSets{
+		router:   new(router.Router),
+		handlers: &flowHandlers{arrived: make(chan arrival, 4), again: map[string]func(context.Context, *transport.Link){}},
+		ctx:      context.WithValue(context.Background(), core.XrayKey(1), instance),
+	}
+	common.Must(sets.router.Init(context.Background(), rules(""), &viewDNS{answer: "10.0.0.1"}, sets.handlers, nil))
+	common.Must(sets.router.InstallRuleSet("other", rules("other-direct"), &viewDNS{answer: "192.0.2.1"}))
+	t.Cleanup(func() { sets.router.Close() })
+	if _, err := sets.router.Select("servers", "a1", ""); err != nil {
+		t.Fatal(err)
+	}
+	sets.dispatcher = &DefaultDispatcher{ohm: sets.handlers, router: sets.router, fdns: fakePool{}}
+	held, ended := make(chan struct{}, 1), make(chan struct{}, 1)
+	sets.handlers.again["a1"] = func(ctx context.Context, _ *transport.Link) {
+		held <- struct{}{}
+		<-ctx.Done()
+		ended <- struct{}{}
+	}
+	go sets.enter(sets.ctx, "app")
+	select {
+	case <-held:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the app's connection did not reach the server in use")
+	}
+	asked := func(what string, want int) {
+		t.Helper()
+		if n := sets.dispatcher.CloseMovedPerAppConnections(); n != want {
+			t.Fatalf("%s: the change ended %d connections, want %d", what, n, want)
+		}
+	}
+	if _, err := sets.router.Select("servers", "a2", ""); err != nil {
+		t.Fatal(err)
+	}
+	asked("after a move to another server", 0)
+	if _, err := sets.router.Select("servers", "b1", "other"); err != nil {
+		t.Fatal(err)
+	}
+	asked("after a move to a server with other rules", 0)
+	common.Must(sets.router.ReloadRuleSets(rules(""), map[string]*router.Config{"other": rules("other-block")}))
+	asked("after a change of the rules of another rule set", 0)
+	select {
+	case <-ended:
+		t.Fatal("the connection was ended")
+	default:
+	}
+	common.Must(sets.router.ReloadRuleSets(rules("own-direct"), map[string]*router.Config{"other": rules("other-block")}))
+	asked("after a change of the rule it was routed by", 1)
+	select {
+	case <-ended:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the connection its rules now send elsewhere stayed open")
+	}
+}

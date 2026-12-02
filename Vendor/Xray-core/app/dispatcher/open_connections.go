@@ -151,8 +151,14 @@ func closed(end <-chan struct{}) bool {
 // firstDecision copies what routing reads of a decision, with the process its rules looked up,
 // so that the router can be asked again without a lookup while the connection's outbounds
 // change the session. Call it from the goroutine that routed.
+//
+// What the connection was routed by, its rule set and the server in use then
+// (app/router/rule_sets.go), is kept with it: a connection stays as it was routed when the tunnel
+// moves, so the router is asked again what that rule set does with it on that server, by the
+// rules the set has now. Asked by the server and the rules in use, a connection that stayed
+// through a move would be ended by the next per-app change, whatever it changed.
 func firstDecision(link *routing_session.Context) *routing_session.Context {
-	kept := &routing_session.Context{}
+	kept := &routing_session.Context{Pinned: link.Pinned}
 	if inbound := link.Inbound; inbound != nil {
 		kept.Inbound = &session.Inbound{Source: inbound.Source, Local: inbound.Local, Gateway: inbound.Gateway,
 			Tag: inbound.Tag, Name: inbound.Name, User: inbound.User, VlessRoute: inbound.VlessRoute}
@@ -175,7 +181,8 @@ func firstDecision(link *routing_session.Context) *routing_session.Context {
 // route or gives it the new one (Elarni: libXray calls it after a live change of the per-app
 // rules). The app reconnects, and its new connection takes the new rule. Connections whose
 // route is the same, and those that no per-app rule routes before or after, stay as they are.
-// It returns how many it ended.
+// Each is asked by the rules its own rule set has now, on the server it was routed to
+// (firstDecision). It returns how many it ended.
 func (d *DefaultDispatcher) CloseMovedPerAppConnections() int {
 	d.rerouting.Lock()
 	defer d.rerouting.Unlock()

@@ -3,6 +3,7 @@ package xray
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"slices"
 	"strings"
@@ -31,6 +32,8 @@ import (
 type setsCore struct {
 	failoverCore
 	server string
+	// More rules of the tunnel's own, as a change of the per-app rules adds them.
+	more []any
 }
 
 func setRouting(direct, member string, more ...any) map[string]any {
@@ -46,8 +49,8 @@ func (c *setsCore) setDNS(tag, serverAt string) map[string]any {
 	return map[string]any{"tag": tag, "servers": []string{"192.0.2.53"}, "hosts": map[string]any{c.server: serverAt}}
 }
 
-func (c *setsCore) otherSet() map[string]any {
-	return map[string]any{"name": "other", "routing": setRouting("moved.test", "b"), "dns": c.setDNS("dns-other", "127.0.0.1")}
+func (c *setsCore) otherSet(more ...any) map[string]any {
+	return map[string]any{"name": "other", "routing": setRouting("moved.test", "b", more...), "dns": c.setDNS("dns-other", "127.0.0.1")}
 }
 
 // config is the core's configuration with the rule sets and the start it names, when it does.
@@ -66,8 +69,9 @@ func (c *setsCore) config(start map[string]any, sets ...any) string {
 			map[string]any{"tag": "b", "protocol": "freedom", "settings": map[string]any{"redirect": c.server + ":" + port, "domainStrategy": "UseIP"}},
 			map[string]any{"tag": "direct", "protocol": "freedom", "settings": map[string]any{"redirect": c.side.address}},
 			map[string]any{"tag": "dns-out", "protocol": "dns"},
+			map[string]any{"tag": "block", "protocol": "blackhole"},
 		},
-		"routing": setRouting("direct.test", "a"),
+		"routing": setRouting("direct.test", "a", c.more...),
 		"dns":     c.setDNS("dns-own", "127.0.0.9"),
 	}
 	if len(sets) != 0 || start != nil {
@@ -382,5 +386,195 @@ func TestFailoverLeavesOutAServerWhoseRuleSetTheCoreLacks(t *testing.T) {
 	// The first server is the one in use: without its rule set there is nothing to start from.
 	if err := c.startSelector([]string{"a", "b"}, map[string]string{"a": "missing", "b": "other"}); err == nil {
 		t.Fatal("a selector started on a server whose rule set the core lacks")
+	}
+}
+
+// to is a rule that sends a name to an outbound, as a per-app rule sends an app.
+func to(name, outbound string) map[string]any {
+	return map[string]any{"type": "field", "inboundTag": []string{"in"}, "domain": []string{"full:" + name}, "outboundTag": outbound}
+}
+
+// A change of the per-app rules changes the rules of every rule set, and the running core takes
+// them all in one step, without a restart, on the server it is on: the rule set in use routes by
+// its new rules at once, and the others when the tunnel moves to them.
+func TestAReloadReplacesTheRulesOfEveryRuleSet(t *testing.T) {
+	c := newSetsCore(t)
+	start := map[string]any{"balancer": "elarni-failover", "member": "b", "set": "other"}
+	// A rule set that was left out stays left out, and its rules change with the others. It has the
+	// name of the one the core holds, and comes before it.
+	unrouted := func(more ...any) map[string]any {
+		return map[string]any{"name": "other", "dns": c.setDNS("dns-unrouted", "127.0.0.1"), "routing": setRouting("moved.test", "b",
+			append([]any{map[string]any{"type": "field", "domain": []string{"full:lost.test"}, "balancerTag": "missing"}}, more...)...)}
+	}
+	c.run(start, unrouted(), c.otherSet())
+	before := c.status()
+	if added, moved := c.get("added.test"), c.get("direct.test"); added != "b" || moved != "b" {
+		t.Fatalf("on the backup added.test went to %q and direct.test to %q", added, moved)
+	}
+	c.more = []any{to("added.test", "direct")}
+	// The server a core would start on is no part of a change: this one runs.
+	if err := ReloadRouting(c.config(nil, unrouted(to("added.test", "direct")), c.otherSet(to("added.test", "direct")))); err != nil {
+		t.Fatalf("a change of the rules of every rule set: %v", err)
+	}
+	if added, moved := c.get("added.test"), c.get("direct.test"); added != "side" || moved != "b" {
+		t.Fatalf("after the change added.test went to %q and direct.test to %q on the backup", added, moved)
+	}
+	after := c.status()
+	if after.Seq != before.Seq || after.Member != "b" || after.Set != "other" || after.Core != before.Core ||
+		!slices.Equal(after.Installed, []string{"other"}) || len(after.Omitted) != 1 {
+		t.Fatalf("the change left the core at %+v, it was at %+v", after, before)
+	}
+	if _, err := c.router().Select("elarni-failover", "a", ""); err != nil {
+		t.Fatal(err)
+	}
+	if added, direct, moved := c.get("added.test"), c.get("direct.test"), c.get("moved.test"); added != "side" || direct != "side" || moved != "a" {
+		t.Fatalf("under the tunnel's own new rules added.test went to %q, direct.test to %q and moved.test to %q", added, direct, moved)
+	}
+	// A change of the tunnel's own rules alone is taken too: the rule sets keep theirs.
+	c.more = nil
+	if err := ReloadRouting(c.config(nil, unrouted(to("added.test", "direct")), c.otherSet(to("added.test", "direct")))); err != nil {
+		t.Fatalf("a change of the tunnel's own rules: %v", err)
+	}
+	if added := c.get("added.test"); added != "a" {
+		t.Fatalf("with the rule taken away added.test went to %q", added)
+	}
+	if _, err := c.router().Select("elarni-failover", "b", "other"); err != nil {
+		t.Fatal(err)
+	}
+	if added := c.get("added.test"); added != "side" {
+		t.Fatalf("under the rule set, which kept its rule, added.test went to %q", added)
+	}
+}
+
+// What a rule set is beside its rules is fixed when the core starts: its DNS, its settings of the
+// DNS outbounds, and which rule sets there are. A change of those needs a restart, and one whose
+// rules cannot be built is refused; either way nothing is changed, the tunnel's own rules neither.
+func TestAReloadThatChangesMoreThanTheRulesOfARuleSetChangesNothing(t *testing.T) {
+	c := newSetsCore(t)
+	c.run(nil, c.otherSet())
+	c.more = []any{to("added.test", "direct")}
+	renamed := c.otherSet(to("added.test", "direct"))
+	renamed["name"] = "another"
+	resolved := c.otherSet(to("added.test", "direct"))
+	resolved["dns"] = c.setDNS("dns-other", "127.0.0.2")
+	forwarded := c.otherSet(to("added.test", "direct"))
+	forwarded["dnsOutbounds"] = map[string]any{"dns-out": map[string]any{"address": "127.0.0.1", "port": 5353}}
+	strategy := c.otherSet(to("added.test", "direct"))
+	strategy["routing"].(map[string]any)["domainStrategy"] = "IPIfNonMatch"
+	for name, sets := range map[string][]any{
+		"another name":                         {renamed},
+		"another DNS":                          {resolved},
+		"other settings of a DNS outbound":     {forwarded},
+		"another way to resolve names":         {strategy},
+		"no rule set":                          {},
+		"one more rule set":                    {c.otherSet(to("added.test", "direct")), renamed},
+		"something that is not a rule set too": {c.otherSet(to("added.test", "direct")), "not a rule set"},
+	} {
+		if err := ReloadRouting(c.config(nil, sets...)); !errors.Is(err, ErrRestartNeeded) {
+			t.Errorf("a change to %s: %v, want a restart asked for", name, err)
+		}
+	}
+	unbuilt := c.otherSet(map[string]any{"type": "field", "domain": []string{"full:lost.test"}, "balancerTag": "missing"})
+	if err := ReloadRouting(c.config(nil, unbuilt)); err == nil || errors.Is(err, ErrRestartNeeded) {
+		t.Errorf("a change to rules that cannot be built: %v", err)
+	}
+	if added := c.get("added.test"); added != "a" {
+		t.Fatalf("a change that was not taken changed the tunnel's own rules: added.test went to %q", added)
+	}
+	if status := c.status(); !slices.Equal(status.Installed, []string{"other"}) || status.Seq != 0 {
+		t.Fatalf("a change that was not taken left the core at %+v", status)
+	}
+	// And the change the core can take is still taken after them.
+	if err := ReloadRouting(c.config(nil, c.otherSet(to("added.test", "direct")))); err != nil {
+		t.Fatal(err)
+	}
+	if added := c.get("added.test"); added != "side" {
+		t.Fatalf("after the change added.test went to %q", added)
+	}
+}
+
+// A reload asks the open connections where they go now when it changes the per-app rules
+// (reload_test.go), and those of a rule set are per-app rules: the connections that began under
+// it are asked by them.
+func TestAChangeOfThePerAppRulesOfARuleSetReroutes(t *testing.T) {
+	const (
+		listed = `{"ruleTag":"elarni-per-app-listed-0","inboundTag":["elarni-tun"],"process":["/opt/app"],"outboundTag":"elarni-direct"}`
+		normal = `{"inboundTag":["elarni-apps-0"],"outboundTag":"elarni-direct"}`
+	)
+	blocked := strings.Replace(listed, `"elarni-direct"`, `"elarni-block"`, 1)
+	set := func(name string, rules ...string) string {
+		return `{"name":"` + name + `","routing":{"rules":[` + strings.Join(rules, ",") + `]}}`
+	}
+	config := func(sets ...string) string {
+		return `{"routing":{"rules":[` + listed + `]},"elarniRuleSets":{"sets":[` + strings.Join(sets, ",") + `]}}`
+	}
+	for _, test := range []struct {
+		name          string
+		before, after string
+		changed       bool
+	}{
+		{"the same rule sets", config(set("one", listed, normal), set("two", blocked)), config(set("one", listed, normal), set("two", blocked)), false},
+		{"a rule of normal routing in a rule set", config(set("one", listed, normal)), config(set("one", listed)), false},
+		{"an app's target in a rule set", config(set("one", listed), set("two", listed)), config(set("one", listed), set("two", blocked)), true},
+		{"the rule sets' rules the other way round", config(set("one", listed), set("two", blocked)), config(set("one", blocked), set("two", listed)), true},
+		{"a rule that went from one rule set to the next", config(set("one", listed, blocked), set("two")), config(set("one", listed), set("two", blocked)), true},
+		{"something that is no rule set beside them", config(set("one", listed), `"none"`), config(set("one", listed), `"none"`), false},
+		{"rules of a rule set that cannot be read", config(set("one", listed)), config(set("one", "1")), true},
+	} {
+		if got := perAppRulesChanged(test.before, test.after); got != test.changed {
+			t.Errorf("%s: changed %t, want %t", test.name, got, test.changed)
+		}
+	}
+}
+
+// listed is a listed rule of the per-app gate (opened.go), which says what programs the tunnel
+// takes. No connection of these tests comes in by its inbound.
+func listed(program, outbound string) map[string]any {
+	return map[string]any{"type": "field", "ruleTag": "elarni-per-app-listed-0", "inboundTag": []string{"elarni-tun"},
+		"process": []string{program}, "outboundTag": outbound}
+}
+
+// What programs the tunnel takes is one answer for a core: the connections a program had before
+// the tunnel are reset or left by it when the tunnel starts and when the answer changes
+// (opened.go), not at a move. A rule set whose per-app rules give another answer than the
+// tunnel's own is left out, and a change that gives another answer to one the core holds needs a
+// restart.
+func TestARuleSetTakesTheProgramsTheTunnelTakes(t *testing.T) {
+	c := newSetsCore(t)
+	c.more = []any{listed("/opt/app", "direct")}
+	named := func(name string, more ...any) map[string]any {
+		set := c.otherSet(more...)
+		set["name"], set["dns"] = name, c.setDNS("dns-"+name, "127.0.0.1")
+		return set
+	}
+	rest := map[string]any{"type": "field", "ruleTag": "elarni-per-app-other", "inboundTag": []string{"elarni-tun"}, "outboundTag": "direct"}
+	sets := func(same map[string]any) []any {
+		return []any{named("taken", listed("/opt/app", "block")), same, named("another", listed("/opt/other", "direct")), named("none"),
+			named("rest", listed("/opt/app", "direct"), rest)}
+	}
+	c.run(nil, sets(named("same", listed("/opt/app", "direct"), to("added.test", "direct")))...)
+	status := c.status()
+	if !slices.Equal(status.Installed, []string{"same"}) || len(status.Omitted) != 4 {
+		t.Fatalf("the core reports %+v, want only the rule set that takes what the tunnel takes", status)
+	}
+	for _, left := range status.Omitted {
+		if !strings.Contains(left.Reason, "programs") {
+			t.Errorf("the rule set %q was left out for %q", left.Name, left.Reason)
+		}
+	}
+	// A change of what the tunnel takes that the rule set does not make with it.
+	c.more = []any{listed("/opt/app", "block")}
+	if err := ReloadRouting(c.config(nil, sets(named("same", listed("/opt/app", "direct")))...)); !errors.Is(err, ErrRestartNeeded) {
+		t.Fatalf("a change that leaves a rule set with other programs than the tunnel's: %v, want a restart asked for", err)
+	}
+	if len(tunnelRules) != 1 || tunnelRules[0].tunnel {
+		t.Fatalf("a change that was not taken changed what the tunnel takes: %+v", tunnelRules)
+	}
+	// And one that all of them make.
+	if err := ReloadRouting(c.config(nil, sets(named("same", listed("/opt/app", "block")))...)); err != nil {
+		t.Fatalf("a change of what the tunnel and its rule set take: %v", err)
+	}
+	if len(tunnelRules) != 1 || !tunnelRules[0].tunnel {
+		t.Fatalf("after the change the tunnel takes %+v", tunnelRules)
 	}
 }

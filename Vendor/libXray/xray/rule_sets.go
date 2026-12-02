@@ -33,7 +33,10 @@ import (
 // A backup is optional: a rule set that cannot be installed is left out, with what was made for
 // it taken back, and the tunnel starts without it.
 
-// ruleSetsSection is the "elarniRuleSets" key of a configuration.
+// ruleSetsKey is the key of the rule sets in a configuration.
+const ruleSetsKey = "elarniRuleSets"
+
+// ruleSetsSection is what a configuration holds under ruleSetsKey.
 type ruleSetsSection struct {
 	Sets []json.RawMessage `json:"sets"`
 	// Start is the server the tunnel starts on, when it is not the one the tunnel's own rules
@@ -83,8 +86,10 @@ type RuleSetsStatus struct {
 
 // ruleSets is what a core was started with.
 type ruleSets struct {
-	core         string
+	core string
+	// The rule sets the core holds, and the place of each among those it was given.
 	installed    []string
+	places       []int
 	omitted      []RuleSetOmitted
 	startRefused string
 	// The number of the move that put the tunnel on the server it started on, 0 without one.
@@ -106,8 +111,9 @@ func readRuleSets(configJSON string) (*ruleSetsSection, error) {
 	return config.Section, nil
 }
 
-// installRuleSets gives a core that has not started yet its rule sets and the server it starts on.
-func installRuleSets(server *core.Instance, section *ruleSetsSection) *ruleSets {
+// installRuleSets gives a core that has not started yet the rule sets of its configuration and
+// the server it starts on.
+func installRuleSets(server *core.Instance, configJSON string, section *ruleSetsSection) *ruleSets {
 	identity := make([]byte, 8)
 	_, _ = rand.Read(identity)
 	sets := &ruleSets{core: hex.EncodeToString(identity), installed: []string{}}
@@ -117,14 +123,14 @@ func installRuleSets(server *core.Instance, section *ruleSetsSection) *ruleSets 
 	routes, _ := server.GetFeature(routing.RouterType()).(*router.Router)
 	names, _ := server.GetFeature(featuredns.ClientType()).(*appdns.DNS)
 	manager, _ := server.GetFeature(outbound.ManagerType()).(outbound.Manager)
-	for _, raw := range section.Sets {
+	for place, raw := range section.Sets {
 		var named struct {
 			Name string `json:"name"`
 		}
 		_ = json.Unmarshal(raw, &named)
 		err := errors.New("this core holds no rule sets: it has no routing rules, DNS or outbounds of its own")
 		if routes != nil && names != nil && manager != nil {
-			err = sets.install(routes, names, manager, raw)
+			err = sets.install(routes, names, manager, configJSON, raw)
 		}
 		if err != nil {
 			sets.omitted = append(sets.omitted, RuleSetOmitted{Name: named.Name, Reason: err.Error()})
@@ -132,7 +138,7 @@ func installRuleSets(server *core.Instance, section *ruleSetsSection) *ruleSets 
 				"Rule set [%s] is left out: %v", named.Name, err)})
 			continue
 		}
-		sets.installed = append(sets.installed, named.Name)
+		sets.installed, sets.places = append(sets.installed, named.Name), append(sets.places, place)
 	}
 	if start := section.Start; start != nil {
 		err := errors.New("this core has no routing rules or outbounds of its own")
@@ -148,8 +154,8 @@ func installRuleSets(server *core.Instance, section *ruleSetsSection) *ruleSets 
 	return sets
 }
 
-// install installs one rule set; when it cannot, nothing of it is left.
-func (s *ruleSets) install(routes *router.Router, names *appdns.DNS, manager outbound.Manager, raw json.RawMessage) error {
+// install installs one rule set of the configuration; when it cannot, nothing of it is left.
+func (s *ruleSets) install(routes *router.Router, names *appdns.DNS, manager outbound.Manager, configJSON string, raw json.RawMessage) error {
 	var set ruleSetConfig
 	if err := json.Unmarshal(raw, &set); err != nil {
 		return err
@@ -159,6 +165,8 @@ func (s *ruleSets) install(routes *router.Router, names *appdns.DNS, manager out
 		return errors.New("a rule set has a name")
 	case set.Routing == nil:
 		return errors.New("a rule set has routing rules")
+	case !keepsPerAppGate(configJSON, raw):
+		return errors.New("its per-app rules take other programs into the tunnel than the tunnel's own")
 	}
 	rules, err := set.Routing.Build()
 	if err != nil {
