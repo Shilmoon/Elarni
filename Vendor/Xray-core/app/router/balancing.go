@@ -83,6 +83,8 @@ func (s *RoundRobinStrategy) PickOutbound(tags []string) string {
 }
 
 type Balancer struct {
+	// Elarni: its name in the rules, for the server a decision was pinned to (rule_sets.go).
+	tag         string
 	selectors   []string
 	strategy    BalancingStrategy
 	ohm         outbound.Manager
@@ -155,8 +157,14 @@ func (r *Router) SetOverrideTarget(tag, target string) error {
 	// its place. A change made meanwhile would go to the one on its way out, and be lost.
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if b, ok := (*r.balancers.Load())[tag]; ok {
+	// Elarni: of the rule set in use, and the decisions that begin from now read the target with
+	// their rules and their DNS, in one step (rule_sets.go).
+	chosen := r.current.Load()
+	if b, ok := r.balancersOf(r.inUse())[tag]; ok {
 		b.override.Put(target)
+		if chosen == nil || chosen.balancer == tag {
+			r.publish(r.inUse(), tag, target)
+		}
 		return nil
 	}
 	return errors.New("cannot find tag")
@@ -164,7 +172,7 @@ func (r *Router) SetOverrideTarget(tag, target string) error {
 
 // GetOverrideTarget implements routing.BalancerOverrider
 func (r *Router) GetOverrideTarget(tag string) (string, error) {
-	if b, ok := (*r.balancers.Load())[tag]; ok {
+	if b, ok := r.balancersOf(r.inUse())[tag]; ok {
 		return b.override.Get(), nil
 	}
 	return "", errors.New("cannot find tag")

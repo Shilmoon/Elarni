@@ -1,0 +1,293 @@
+package router
+
+import (
+	"context"
+	"sync"
+	"testing"
+
+	"github.com/xtls/xray-core/app/proxyman/outbound"
+	"github.com/xtls/xray-core/common"
+	"github.com/xtls/xray-core/common/geodata"
+	"github.com/xtls/xray-core/common/net"
+	"github.com/xtls/xray-core/common/session"
+	"github.com/xtls/xray-core/features/dns"
+	routingsession "github.com/xtls/xray-core/features/routing/session"
+)
+
+// Elarni: a core that holds servers with other rules keeps a rule set, with its own DNS, for each
+// of them, and moves to a server by one step that names the server, its rules and its DNS
+// together (rule_sets.go). These tests hold two sets: the tunnel's own, whose rules send the
+// addresses its DNS gives "site.test" to the servers, and "other", whose DNS gives the name
+// another address and whose rules send that one to the servers and the first one direct.
+
+// setDNS answers every name with one address and counts what it was asked.
+type setDNS struct {
+	answer string
+	mu     sync.Mutex
+	asked  int
+}
+
+func (*setDNS) Type() interface{} { return dns.ClientType() }
+func (*setDNS) Start() error      { return nil }
+func (*setDNS) Close() error      { return nil }
+func (d *setDNS) LookupIP(string, dns.IPOption) ([]net.IP, uint32, error) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.asked++
+	return []net.IP{net.ParseIP(d.answer)}, 60, nil
+}
+
+func (d *setDNS) lookups() int {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.asked
+}
+
+// setRules sends proxied to the balancer "servers" and all else to direct.
+func setRules(t *testing.T, proxied, direct string) *Config {
+	t.Helper()
+	servers, err := geodata.ParseIPRules([]string{proxied})
+	common.Must(err)
+	return &Config{
+		DomainStrategy: Config_IpOnDemand,
+		BalancingRule:  []*BalancingRule{{Tag: "servers", OutboundSelector: []string{"none"}}},
+		Rule: []*RoutingRule{
+			{RuleTag: "servers", Ip: servers, TargetTag: &RoutingRule_BalancingTag{BalancingTag: "servers"}},
+			{RuleTag: "rest", Networks: []net.Network{net.Network_TCP}, TargetTag: &RoutingRule_Tag{Tag: direct}},
+		},
+	}
+}
+
+type twoSets struct {
+	router     *Router
+	own, other *setDNS
+}
+
+// newTwoSets starts on the server "a1" under the tunnel's own rules.
+func newTwoSets(t *testing.T) *twoSets {
+	t.Helper()
+	created, err := outbound.New(context.Background(), nil)
+	common.Must(err)
+	sets := &twoSets{router: new(Router), own: &setDNS{answer: "10.0.0.1"}, other: &setDNS{answer: "192.0.2.1"}}
+	common.Must(sets.router.Init(context.Background(), setRules(t, "10.0.0.0/8", "own-direct"), sets.own, created, nil))
+	common.Must(sets.router.InstallRuleSet("other", setRules(t, "192.0.2.0/24", "other-direct"), sets.other))
+	if _, err := sets.router.Select("servers", "a1", ""); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { sets.router.Close() })
+	return sets
+}
+
+func siteTest() *routingsession.Context {
+	return &routingsession.Context{Outbound: &session.Outbound{Target: net.TCPDestination(net.DomainAddress("site.test"), 443)}}
+}
+
+func (s *twoSets) route(t *testing.T) string {
+	t.Helper()
+	route, err := s.router.PickRoute(siteTest())
+	if err != nil {
+		t.Fatal(err)
+	}
+	return route.GetOutboundTag()
+}
+
+func TestAMoveToAServerWithOtherRulesRoutesByItsRulesAndItsDNS(t *testing.T) {
+	sets := newTwoSets(t)
+	if got := sets.route(t); got != "a1" {
+		t.Fatalf("under the tunnel's own rules the name went to %q, its server is \"a1\"", got)
+	}
+	if sets.other.lookups() != 0 {
+		t.Fatalf("the DNS of a rule set that is not in use was asked %d times", sets.other.lookups())
+	}
+	before, _, _, _ := sets.router.Selected()
+	seq, err := sets.router.Select("servers", "b1", "other")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if seq <= before {
+		t.Fatalf("the move has the number %d after %d: each move has a later one", seq, before)
+	}
+	asked := sets.own.lookups()
+	// Its own DNS gives the name the address its own rules send to the servers.
+	if got := sets.route(t); got != "b1" {
+		t.Fatalf("after the move the name went to %q, the server in use is \"b1\"", got)
+	}
+	if sets.own.lookups() != asked {
+		t.Fatal("after the move the DNS of the rule set that was left was asked")
+	}
+	if _, set, balancer, member := sets.router.Selected(); set != "other" || balancer != "servers" || member != "b1" {
+		t.Fatalf("the router reports %q %q %q, the move was to \"b1\" under \"other\"", set, balancer, member)
+	}
+	// And back: a way back to a server restores its rules.
+	if _, err := sets.router.Select("servers", "a2", ""); err != nil {
+		t.Fatal(err)
+	}
+	if got := sets.route(t); got != "a2" {
+		t.Fatalf("back under the tunnel's own rules the name went to %q, the server in use is \"a2\"", got)
+	}
+}
+
+// A decision that began before a move ends as it began: with the rules, the DNS and the server of
+// that moment. One that took the rules of one server and the DNS or the outbound of another would
+// send a connection where neither server's rules send it.
+func TestADecisionKeepsTheServerRulesAndDNSItBeganWith(t *testing.T) {
+	sets := newTwoSets(t)
+	began, resume := make(chan struct{}), make(chan struct{})
+	var once sync.Once
+	decisionPinned = func() {
+		once.Do(func() {
+			close(began)
+			<-resume
+		})
+	}
+	defer func() { decisionPinned = nil }()
+	decided := make(chan string, 1)
+	go func() {
+		route, err := sets.router.PickRoute(siteTest())
+		if err != nil {
+			decided <- err.Error()
+			return
+		}
+		decided <- route.GetOutboundTag()
+	}()
+	<-began
+	// To a server with other rules, and on to another server of the first rules.
+	if _, err := sets.router.Select("servers", "b1", "other"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := sets.router.Select("servers", "a2", ""); err != nil {
+		t.Fatal(err)
+	}
+	close(resume)
+	if got := <-decided; got != "a1" {
+		t.Fatalf("a decision that began on \"a1\" ended on %q", got)
+	}
+	if sets.other.lookups() != 0 {
+		t.Fatal("a decision that began under the tunnel's own rules asked the other rule set's DNS")
+	}
+	if got := sets.route(t); got != "a2" {
+		t.Fatalf("a decision after the moves went to %q, the server in use is \"a2\"", got)
+	}
+}
+
+// The same inside one rule set: the server is read where the decision begins, not from the
+// balancer after the rules matched.
+func TestADecisionKeepsItsServerThroughAMoveInsideOneRuleSet(t *testing.T) {
+	sets := newTwoSets(t)
+	began, resume := make(chan struct{}), make(chan struct{})
+	var once sync.Once
+	decisionPinned = func() {
+		once.Do(func() {
+			close(began)
+			<-resume
+		})
+	}
+	defer func() { decisionPinned = nil }()
+	decided := make(chan string, 1)
+	go func() {
+		route, err := sets.router.PickRoute(siteTest())
+		if err != nil {
+			decided <- err.Error()
+			return
+		}
+		decided <- route.GetOutboundTag()
+	}()
+	<-began
+	// As failover in the core moves today.
+	common.Must(sets.router.SetOverrideTarget("servers", "a2"))
+	close(resume)
+	if got := <-decided; got != "a1" {
+		t.Fatalf("a decision that began on \"a1\" ended on %q", got)
+	}
+	if got := sets.route(t); got != "a2" {
+		t.Fatalf("a decision after the move went to %q, the server in use is \"a2\"", got)
+	}
+	if _, set, _, member := sets.router.Selected(); set != "" || member != "a2" {
+		t.Fatalf("the router reports %q under %q, the move was to \"a2\" under the tunnel's own rules", member, set)
+	}
+}
+
+func TestAMoveThatCannotBeMadeChangesNothing(t *testing.T) {
+	sets := newTwoSets(t)
+	before, _, _, _ := sets.router.Selected()
+	if _, err := sets.router.Select("servers", "b1", "missing"); err == nil {
+		t.Fatal("a move to a rule set the router does not hold was made")
+	}
+	if _, err := sets.router.Select("missing", "b1", "other"); err == nil {
+		t.Fatal("a move by a balancer the rule set does not have was made")
+	}
+	if seq, set, _, member := sets.router.Selected(); seq != before || set != "" || member != "a1" {
+		t.Fatalf("after two moves that failed the router reports move %d to %q under %q, it was move %d to \"a1\"", seq, member, set, before)
+	}
+	if got := sets.route(t); got != "a1" {
+		t.Fatalf("after two moves that failed the name went to %q", got)
+	}
+	if _, err := sets.router.Select("servers", "", "other"); err == nil {
+		t.Fatal("a move that names no server was made")
+	}
+}
+
+// A change of the per-app rules gives every rule set its new rules in one step, and the server in
+// use stays in use. A set that cannot be built leaves all of them as they were.
+func TestAReloadOfEveryRuleSetKeepsTheServerInUse(t *testing.T) {
+	sets := newTwoSets(t)
+	if _, err := sets.router.Select("servers", "b1", "other"); err != nil {
+		t.Fatal(err)
+	}
+	moved, _, _, _ := sets.router.Selected()
+	// The other set's servers are now reached by the first one's address too.
+	wider := setRules(t, "192.0.2.0/24", "other-direct-2")
+	everything, err := geodata.ParseIPRules([]string{"10.0.0.0/8"})
+	common.Must(err)
+	wider.Rule = append([]*RoutingRule{{RuleTag: "added", Ip: everything, TargetTag: &RoutingRule_Tag{Tag: "added"}}}, wider.Rule...)
+	broken := setRules(t, "10.0.0.0/8", "own-direct-2")
+	broken.Rule[0].TargetTag = &RoutingRule_BalancingTag{BalancingTag: "no-such-balancer"}
+	if err := sets.router.ReloadRuleSets(broken, map[string]*Config{"other": wider}); err == nil {
+		t.Fatal("a reload with a rule set that cannot be built was made")
+	}
+	if got := sets.route(t); got != "b1" {
+		t.Fatalf("after a reload that failed the name went to %q, the server in use is \"b1\"", got)
+	}
+	if err := sets.router.ReloadRuleSets(setRules(t, "10.0.0.0/8", "own-direct-2"), map[string]*Config{"other": wider}); err != nil {
+		t.Fatal(err)
+	}
+	if seq, set, _, member := sets.router.Selected(); set != "other" || member != "b1" || seq != moved {
+		t.Fatalf("after the reload the router reports move %d to %q under %q, it was move %d to \"b1\" under \"other\"", seq, member, set, moved)
+	}
+	if got := sets.route(t); got != "b1" {
+		t.Fatalf("after the reload the name went to %q, the server in use is \"b1\"", got)
+	}
+	// The set that was not in use has its new rules when it is next used.
+	if _, err := sets.router.Select("servers", "a1", ""); err != nil {
+		t.Fatal(err)
+	}
+	sets.own.mu.Lock()
+	sets.own.answer = "198.51.100.1"
+	sets.own.mu.Unlock()
+	if got := sets.route(t); got != "own-direct-2" {
+		t.Fatalf("under the reloaded own rules an address outside the servers' went to %q", got)
+	}
+	// A reload names every set the router holds, and no other.
+	if err := sets.router.ReloadRuleSets(setRules(t, "10.0.0.0/8", "own-direct-3"), nil); err == nil {
+		t.Fatal("a reload that left a rule set out was made")
+	}
+	if err := sets.router.ReloadRuleSets(setRules(t, "10.0.0.0/8", "own-direct-3"),
+		map[string]*Config{"other": wider, "third": wider}); err == nil {
+		t.Fatal("a reload with a rule set the router does not hold was made")
+	}
+}
+
+// One rule cannot be added to or taken from a router that holds several sets: it would change
+// one of them and leave the others without it.
+func TestRulesAreNotChangedOneByOneWithSeveralRuleSets(t *testing.T) {
+	sets := newTwoSets(t)
+	if err := sets.router.RemoveRule("rest"); err == nil {
+		t.Fatal("a rule was taken from one of two rule sets")
+	}
+	if err := sets.router.ReloadRules(setRules(t, "10.0.0.0/8", "own-direct"), true); err == nil {
+		t.Fatal("rules were added to one of two rule sets")
+	}
+	if got := sets.route(t); got != "a1" {
+		t.Fatalf("after the refused changes the name went to %q", got)
+	}
+}

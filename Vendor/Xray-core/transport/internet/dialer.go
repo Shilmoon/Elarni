@@ -129,12 +129,15 @@ func SystemDialerFeatures(ctx context.Context) func() (dns.Client, outbound.Mana
 func systemDialerFeatures(ctx context.Context) (dns.Client, outbound.Manager) {
 	if ctx != nil {
 		if features, ok := ctx.Value(systemFeaturesKey{}).(func() (dns.Client, outbound.Manager)); ok {
-			return features()
+			client, manager := features()
+			// Elarni: a flow asks the DNS it began with, also when its outbound dials after the
+			// tunnel has moved to a server with another (features/dns/flow.go).
+			return dns.FlowClient(ctx, client), manager
 		}
 	}
 	systemFeaturesMu.RLock()
 	defer systemFeaturesMu.RUnlock()
-	return dnsClient, obm
+	return dns.FlowClient(ctx, dnsClient), obm
 }
 
 func LookupForIPContext(ctx context.Context, domain string, strategy DomainStrategy, localAddr net.Address) ([]net.IP, error) {
