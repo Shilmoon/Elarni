@@ -13,6 +13,7 @@ import (
 
 	libxray "github.com/xtls/libxray"
 	"github.com/xtls/libxray/xray"
+	"github.com/xtls/xray-core/transport/internet"
 )
 
 const maxMessage = 16 * 1024 * 1024
@@ -222,6 +223,21 @@ func serve(input io.Reader, output io.Writer, invoke func(string) response, stop
 	if !result.run {
 		return 0
 	}
+	// Elarni: the live proxy core hears network changes itself, until it stops (with the VPN, its
+	// helper does). The app hears each path generation, first the one it starts on, so a check
+	// measured on an older path counts for nothing.
+	var pathChanged chan struct{}
+	if proxyPathWatch != nil {
+		pathChanged = make(chan struct{}, 1)
+		pathChanged <- struct{}{}
+		defer internet.OnSocketPathChange(func() {
+			select {
+			case pathChanged <- struct{}{}:
+			default:
+			}
+		})()
+		defer proxyPathWatch(internet.SocketPathChanged)()
+	}
 	ticker := time.NewTicker(time.Second)
 	defer ticker.Stop()
 	var gate metricsGate
@@ -230,6 +246,20 @@ func serve(input io.Reader, output io.Writer, invoke func(string) response, stop
 		select {
 		case <-closed:
 			return 0
+		case <-pathChanged:
+			if !request.Payload.StreamMetrics {
+				continue
+			}
+			event := pathEvent(internet.PathGeneration())
+			go func() { written <- json.NewEncoder(output).Encode(event) }()
+			select {
+			case err := <-written:
+				if err != nil {
+					return 1
+				}
+			case <-closed:
+				return 0
+			}
 		case now := <-ticker.C:
 			if result.run && !running() {
 				return 1
@@ -277,6 +307,9 @@ func serveVPNSession(requests <-chan string, closed <-chan struct{}, output io.W
 	defer ticker.Stop()
 	var gate metricsGate
 	var connections connectionsCursor
+	// The path generation of the running tunnel last reported to the app.
+	var pathReported bool
+	var pathLast uint64
 	write := func(value any) bool {
 		done := make(chan error, 1)
 		go func() { done <- json.NewEncoder(output).Encode(value) }()
@@ -335,6 +368,7 @@ func serveVPNSession(requests <-chan string, closed <-chan struct{}, output io.W
 				active = result.run
 				streamMetrics = request.Payload.StreamMetrics
 				gate = metricsGate{} // a new tunnel reports at once
+				pathReported = false
 			case <-closed:
 				return 0
 			}
@@ -355,6 +389,12 @@ func serveVPNSession(requests <-chan string, closed <-chan struct{}, output io.W
 			if active && streamMetrics {
 				if event := connectionsEvent(&connections); event != nil && !write(event) {
 					return 1
+				}
+				if generation, known := platformPath(); known && (!pathReported || generation != pathLast) {
+					if !write(pathEvent(generation)) {
+						return 1
+					}
+					pathReported, pathLast = true, generation
 				}
 			}
 			if active && !up() {
@@ -392,6 +432,14 @@ func (gate *metricsGate) due(metrics xray.RuntimeMetrics, logs bool, now time.Ti
 	}
 	gate.last, gate.at, gate.sent = metrics, now, true
 	return true
+}
+
+// platformPath is the path generation of the running tunnel's helper, which watches the network.
+var platformPath = platformPathGeneration
+
+// pathEvent reports the core's path generation: SocketPathChanged calls so far.
+func pathEvent(generation uint64) any {
+	return map[string]any{"event": "path", "data": map[string]any{"generation": generation}}
 }
 
 // logEvent carries the lines recorded after the cursor and moves it past them.

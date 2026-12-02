@@ -103,6 +103,8 @@ type linuxReply struct {
 	// The connections view's entries that changed since the last frame.
 	Connections *xray.ConnectionsResult `json:"connections,omitempty"`
 	Lost        bool                    `json:"lost,omitempty"` // the tunnel ended without a stop; its supervisor waits
+	// The worker's path generation (SocketPathChanged calls), sent when it changed and first by each tunnel.
+	PathGeneration *uint64 `json:"pathGeneration,omitempty"`
 }
 type linuxChild struct {
 	command *exec.Cmd
@@ -118,6 +120,7 @@ var linuxBroker struct {
 	child   *linuxChild
 	closed  bool
 	metrics *xray.RuntimeMetrics
+	path    *uint64 // the worker's path generation, once its running tunnel reported it
 }
 
 func linuxReadFrame(reader io.Reader, target any) error {
@@ -238,8 +241,8 @@ func startLinuxChild(command *exec.Cmd, events func(linuxReply)) (*linuxChild, e
 			if linuxReadFrame(output, &reply) != nil {
 				break
 			}
-			// Metrics, log lines, connections and a tunnel loss are events, not replies.
-			if reply.Metrics != nil || len(reply.Logs) > 0 || reply.Connections != nil || reply.Lost {
+			// Metrics, log lines, connections, the path generation and a tunnel loss are events, not replies.
+			if reply.Metrics != nil || len(reply.Logs) > 0 || reply.Connections != nil || reply.Lost || reply.PathGeneration != nil {
 				if reply.Lost {
 					child.up.Store(false)
 				}
@@ -378,6 +381,11 @@ func startVPN(payload json.RawMessage) (any, error) {
 				if reply.Metrics != nil || reply.Lost {
 					linuxBroker.metrics = reply.Metrics
 				}
+				if reply.PathGeneration != nil {
+					linuxBroker.path = reply.PathGeneration
+				} else if reply.Lost {
+					linuxBroker.path = nil
+				}
 				xray.AppendLogs(reply.Logs)
 				relayedConnections.add(reply.Connections)
 			}
@@ -389,6 +397,7 @@ func startVPN(payload json.RawMessage) (any, error) {
 		linuxBroker.child = child
 	}
 	linuxBroker.metrics = nil
+	linuxBroker.path = nil
 	linuxBroker.Unlock()
 	reply, err := child.request(linuxCommand{Action: "start", Request: request, assets: assets}, 110*time.Second)
 	if err != nil {
@@ -447,6 +456,7 @@ func stopVPN(payload json.RawMessage) (any, error) {
 	linuxBroker.Lock()
 	child := linuxBroker.child
 	linuxBroker.metrics = nil
+	linuxBroker.path = nil
 	linuxBroker.Unlock()
 	if child == nil {
 		return map[string]any{}, nil
@@ -510,12 +520,22 @@ func platformStop() error {
 	linuxBroker.child = nil
 	linuxBroker.closed = true
 	linuxBroker.metrics = nil
+	linuxBroker.path = nil
 	linuxBroker.Unlock()
 	if child != nil {
 		return child.stop()
 	}
 	return nil
 }
+func platformPathGeneration() (uint64, bool) {
+	linuxBroker.Lock()
+	defer linuxBroker.Unlock()
+	if linuxBroker.closed || linuxBroker.path == nil {
+		return 0, false
+	}
+	return *linuxBroker.path, true
+}
+
 func platformMetrics() (xray.RuntimeMetrics, error) {
 	linuxBroker.Lock()
 	defer linuxBroker.Unlock()
@@ -1020,34 +1040,20 @@ func linuxWorker(ctx context.Context, input io.Reader, output io.Writer) (code i
 	}
 	log.Record(&log.GeneralMessage{Severity: log.Severity_Info, Content: linuxDNSLine(dns)})
 	// Marked sockets follow the kernel's physical route without re-binding, but pooled
-	// connections must learn that it moved, or that the system slept, and verify themselves.
-	wake := make(chan struct{}, 1)
-	var resumed atomic.Bool
-	notify := func() {
-		select {
-		case wake <- struct{}{}:
-		default:
-		}
-	}
-	routes, unsubscribe := make(chan netlink.RouteUpdate, 16), make(chan struct{})
-	defer close(unsubscribe)
-	// A link that comes or goes changes routes; without the subscription the links are read every second.
+	// connections must learn that it moved, was lost meanwhile, or that the system slept, and
+	// verify themselves.
+	// A link that comes or goes changes routes; while a subscription is down the links are read every second.
 	var routeChanges atomic.Uint64
-	subscribed := netlink.RouteSubscribe(routes, unsubscribe) == nil
-	if subscribed {
-		go func() {
-			for range routes {
-				routeChanges.Add(1)
-				notify()
-			}
-		}()
-	}
+	physical := func() [2]linuxRoute { return linuxPhysicalPath(network.Mark) }
+	path, stopPath := startPathObserver(pathSource[[2]linuxRoute]{read: physical,
+		subscriptions: linuxPathSubscriptions(func() { routeChanges.Add(1) }), suspended: linuxSuspended}, defaultPathTiming, internet.SocketPathChanged)
+	defer stopPath()
 	var linksSeen uint64
 	var linksRead time.Time
 	var linksUnread bool
-	physical := func() [2]linuxRoute { return linuxPhysicalPath(network.Mark) }
-	go watchSocketPath(wake, &resumed, physical(), time.Second, physical, internet.SocketPathChanged)
-	sleep := newResumeClock(linuxSuspended)
+	// The path generation last sent to the supervisor, which passes it on to the app.
+	var pathSent bool
+	var pathLast uint64
 	if linuxWriteFrame(output, linuxReply{Ready: true}) != nil {
 		return 1
 	}
@@ -1125,7 +1131,7 @@ func linuxWorker(ctx context.Context, input io.Reader, output io.Writer) (code i
 				}
 				return 1
 			}
-			if changes := routeChanges.Load(); followOthers && (!subscribed || linksUnread || changes != linksSeen || now.Sub(linksRead) >= 10*time.Second) {
+			if changes := routeChanges.Load(); followOthers && (path.down.Load() > 0 || linksUnread || changes != linksSeen || now.Sub(linksRead) >= 10*time.Second) {
 				linksSeen, linksRead = changes, now
 				// Links that cannot be read leave no device exempt, and are read again with the next tick.
 				var others []string
@@ -1140,10 +1146,6 @@ func linuxWorker(ctx context.Context, input io.Reader, output io.Writer) (code i
 					log.Record(&log.GeneralMessage{Severity: log.Severity_Info, Content: linuxDNSLine(dns)})
 				}
 			}
-			if sleep.resumed() {
-				resumed.Store(true)
-				notify()
-			}
 			var reply linuxReply
 			if logs := xray.ReadLogs(logCursor).Entries; len(logs) > 0 {
 				logCursor = logs[len(logs)-1].Seq
@@ -1155,7 +1157,10 @@ func linuxWorker(ctx context.Context, input io.Reader, output io.Writer) (code i
 				}
 				reply.Connections = connections.read()
 			}
-			if (reply.Metrics != nil || reply.Logs != nil || reply.Connections != nil) && linuxWriteFrame(output, reply) != nil {
+			if generation := internet.PathGeneration(); !pathSent || generation != pathLast {
+				reply.PathGeneration, pathSent, pathLast = &generation, true, generation
+			}
+			if (reply.Metrics != nil || reply.Logs != nil || reply.Connections != nil || reply.PathGeneration != nil) && linuxWriteFrame(output, reply) != nil {
 				return 1
 			}
 		}

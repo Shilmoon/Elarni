@@ -43,10 +43,9 @@ type physicalNetworkCache struct {
 	snapshot   atomic.Pointer[physicalNetworkSnapshot]
 	dirty      atomic.Bool
 	refreshing atomic.Bool
-	resumed    atomic.Bool
-	changes    atomic.Uint64 // route and adapter notifications so far
+	pathEvents // route, adapter and address notifications
 	load       func() (*physicalNetworkSnapshot, error)
-	wake       chan struct{}
+	readPath   func(indexes *[2]uint32) windowsPath // readWindowsPath unless a test reads its own
 }
 
 var physicalNetwork physicalNetworkCache
@@ -134,32 +133,37 @@ func bindPhysicalRoutes() error {
 		}}
 		xnet.DefaultResolver = net.DefaultResolver
 		physicalNetwork.wake = make(chan struct{}, 1)
-		go physicalNetwork.watchDefaults(physicalNetwork.defaults(), time.Second, internet.SocketPathChanged)
-		// Notifications only invalidate; no enumeration, socket work or unregister
-		// inside callbacks. Both registrations belong to this helper process.
-		_, routeErr := winipcfg.RegisterRouteChangeCallback(func(winipcfg.MibNotificationType, *winipcfg.MibIPforwardRow2) { physicalNetwork.invalidate() })
-		_, ifaceErr := winipcfg.RegisterInterfaceChangeCallback(func(winipcfg.MibNotificationType, *winipcfg.MibIPInterfaceRow) { physicalNetwork.invalidate() })
-		physicalNetwork.dirty.Store(true)
-		if flightrecorder.Enabled() {
-			flightrecorder.Record(flightrecorder.Event{Name: "windows_network_watch", Code: probe.Code(errors.Join(routeErr, ifaceErr))})
+		// The first sample is taken before subscribing; each registration reconciles it once it is up.
+		go physicalNetwork.watchDefaults(physicalNetwork.defaultPath(), time.Second, internet.SocketPathChanged)
+		// Notifications only invalidate and record; no enumeration, socket work or unregister
+		// inside callbacks. The registrations belong to this helper process, and each one that
+		// fails is retried on its own while the watcher polls.
+		subscriptions := windowsPathSubscriptions()
+		physicalNetwork.down.Add(int32(len(subscriptions)))
+		for _, subscribe := range subscriptions {
+			go keepSubscribed(&physicalNetwork.pathEvents, nil, subscribe, physicalNetwork.changed, subscriptionBackoff, func(err error) {
+				if flightrecorder.Enabled() {
+					flightrecorder.Record(flightrecorder.Event{Name: "windows_network_watch", Code: probe.Code(err)})
+				}
+			})
 		}
+		physicalNetwork.dirty.Store(true)
 	})
 	return nil
 }
 
-func (c *physicalNetworkCache) invalidate() {
-	c.changes.Add(1)
+// changed records a notification: loss when it took away a default route or an address.
+func (c *physicalNetworkCache) changed(loss bool) {
 	c.dirty.Store(true)
-	select {
-	case c.wake <- struct{}{}:
-	default:
-	}
+	c.record(loss)
 }
+
+func (c *physicalNetworkCache) invalidate() { c.changed(false) }
 
 // resume reopens long-lived sockets after a sleep even when the routes look the same.
 func (c *physicalNetworkCache) resume() {
-	c.resumed.Store(true)
-	c.invalidate()
+	c.dirty.Store(true)
+	c.pathEvents.resume()
 }
 
 // The interfaces of the IPv4 and IPv6 default routes, read now.
@@ -173,10 +177,21 @@ func (c *physicalNetworkCache) defaults() (indexes [2]uint32) {
 	return indexes
 }
 
+// The IPv4 and IPv6 default paths, read now: each one's physical interface, next hop and that
+// interface's addresses. The snapshot is refreshed on the way.
+func (c *physicalNetworkCache) defaultPath() windowsPath {
+	indexes := c.defaults()
+	read := c.readPath
+	if read == nil {
+		read = readWindowsPath
+	}
+	return read(&indexes)
+}
+
 // Sockets keep the interface they were bound to, so long-lived ones reopen or
-// verify themselves through moved when a default route changes interface.
-func (c *physicalNetworkCache) watchDefaults(last [2]uint32, settle time.Duration, moved func()) {
-	watchSocketPath(c.wake, &c.resumed, last, settle, c.defaults, moved)
+// verify themselves through moved when a default path changes or was lost meanwhile.
+func (c *physicalNetworkCache) watchDefaults(last windowsPath, settle time.Duration, moved func()) {
+	watchPath(&c.pathEvents, nil, last, settle, defaultPathTiming.poll, c.defaultPath, moved)
 }
 
 var queryUnbiasedInterruptTime = windows.NewLazySystemDLL("kernel32.dll").NewProc("QueryUnbiasedInterruptTime")

@@ -21,6 +21,11 @@ func platformMetrics() (xray.RuntimeMetrics, error) {
 	return xray.RuntimeMetrics{}, errors.New("not_running")
 }
 
+// No tunnel helper here reports a path, and the proxy core watches none: macOS keeps its own.
+func platformPathGeneration() (uint64, bool) { return 0, false }
+
+var proxyPathWatch func(moved func()) (stop func())
+
 func platformRequest(method string, payload json.RawMessage) (any, error, bool) {
 	return nil, nil, false
 }

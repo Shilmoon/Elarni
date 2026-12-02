@@ -242,6 +242,55 @@ final class _RecordedSink implements IOSink {
   void writeCharCode(int charCode) => _sink.writeCharCode(charCode);
 }
 
+// A core whose network path the test moves: its output carries the core's
+// own lines and, between them, the path reports the test adds, as the core's
+// path watcher sends them. started hears the method each launch runs.
+final class PathProcess implements Process {
+  PathProcess(this._process, this._started) {
+    _process.stdout
+        .transform(utf8.decoder)
+        .transform(const LineSplitter())
+        .listen(
+          (line) => _output.add(utf8.encode('$line\n')),
+          onError: _output.addError,
+          onDone: _output.close,
+        );
+  }
+  final Process _process;
+  final void Function(PathProcess, String) _started;
+  final _output = StreamController<List<int>>();
+  String? method;
+
+  void reportPath(int generation) {
+    if (_output.isClosed) return;
+    _output.add(
+      utf8.encode(
+        '${jsonEncode({
+          'event': 'path',
+          'data': {'generation': generation},
+        })}\n',
+      ),
+    );
+  }
+
+  @override
+  late final IOSink stdin = _RecordedSink(_process.stdin, (line) {
+    if (method != null) return;
+    _started(this, method = (jsonDecode(line) as Map)['method'] as String);
+  });
+  @override
+  int get pid => _process.pid;
+  @override
+  Future<int> get exitCode => _process.exitCode;
+  @override
+  Stream<List<int>> get stdout => _output.stream;
+  @override
+  Stream<List<int>> get stderr => _process.stderr;
+  @override
+  bool kill([ProcessSignal signal = ProcessSignal.sigterm]) =>
+      _process.kill(signal);
+}
+
 void main() {
   final corePath = Platform.environment['ELARNI_TEST_CORE']!;
   final domainPath = Platform.environment['ELARNI_TEST_DOMAIN']!;
@@ -261,6 +310,9 @@ void main() {
   var launches = 0;
   // The methods cores were asked to run, while a test sets this.
   List<String>? coreMethods;
+  // Hears each core launch and the method it runs, while a test sets this;
+  // the test can then report path changes for it.
+  void Function(PathProcess, String)? pathCores;
   // Each saved catalog document, while a test sets this.
   List<CatalogMap>? savedDocuments;
   CatalogMap? storedCatalog;
@@ -483,7 +535,8 @@ void main() {
         final process = await (stub == null
             ? startCore(path)
             : Process.start(python, [stub!], environment: coreEnvironment));
-        final methods = coreMethods;
+        final methods = coreMethods, paths = pathCores;
+        if (paths != null) return lastProcess = PathProcess(process, paths);
         return lastProcess = methods == null
             ? process
             : RecordedProcess(
@@ -511,6 +564,7 @@ void main() {
     storedCatalog = null;
     savedDocuments = null;
     coreMethods = null;
+    pathCores = null;
     storageRevision = 0;
     rejectNextCommit = false;
     commitGate = null;
@@ -5897,6 +5951,194 @@ if tunnel: note('closed')
       for (final peer in peers) peer.destroy();
       await relay.close();
     }
+  });
+
+  // Decision D1 across network changes (R10): the core reports its path
+  // generation, and only liveness failures measured on the path it runs on
+  // now count toward the restart. A dead server still restarts the tunnel.
+  group('a server that stopped while the core path changes', () {
+    late ServerSocket relay;
+    final peers = <Socket>{};
+    var reachable = false;
+    PathProcess? core;
+    var cores = 0, generation = 1000;
+    // Liveness probes started since the server stopped, and how many had
+    // started when the tunnel was started again.
+    var probes = 0;
+    int? probesBeforeRestart;
+    void Function(PathProcess)? probeStarted;
+    late CatalogMap first;
+
+    Future<CatalogMap> metrics(bool Function(CatalogMap) done) async {
+      for (var i = 0; i < 240; i++) {
+        final value = await backend.control.runtimeMetrics();
+        if (done(value)) return value;
+        await Future<void>.delayed(const Duration(milliseconds: 250));
+      }
+      return backend.control.runtimeMetrics();
+    }
+
+    setUp(() async {
+      reachable = false;
+      peers.clear();
+      core = null;
+      cores = probes = 0;
+      generation = 1000;
+      probesBeforeRestart = null;
+      probeStarted = null;
+      pathCores = (process, method) {
+        if (method == 'runXrayFromJson') {
+          if (cores++ > 0) probesBeforeRestart ??= probes;
+          core = process;
+        } else if (method == 'ping') {
+          probes++;
+          probeStarted?.call(process);
+        }
+      };
+      await backend.dispose();
+      backend = createBackend(
+        automationProbeSeconds: 2,
+        // Longer than the restart takes after the second failure, so no
+        // probe of the dead tunnel starts meanwhile and the counts are exact.
+        livenessInterval: const Duration(seconds: 5),
+        livenessTargets: [
+          {
+            'id': 'fixture',
+            'url': 'http://127.0.0.1:${target.port}/fixture',
+            'expectedStatus': 200,
+            'expectedBody': body,
+          },
+        ],
+      );
+      relay = await ServerSocket.bind(InternetAddress.loopbackIPv4, 0);
+      relay.listen((client) async {
+        peers.add(client);
+        if (!reachable) return;
+        final server = await Socket.connect(
+          '127.0.0.1',
+          Uri.parse(profile).port,
+        );
+        peers.add(server);
+        unawaited(
+          client
+              .cast<List<int>>()
+              .pipe(server)
+              .catchError((Object _) => server),
+        );
+        unawaited(
+          server
+              .cast<List<int>>()
+              .pipe(client)
+              .catchError((Object _) => client),
+        );
+      });
+      final imported = await backend.control.importClientProfiles(
+        content: Uri.parse(profile).replace(port: relay.port).toString(),
+      );
+      await backend.control.selectNode(
+        imported.snapshot.subscriptions.single.nodes.single.id,
+      );
+      reachable = true;
+      expect(await backend.control.connect(), 'connected');
+      // The path the core starts on.
+      core!.reportPath(generation);
+      first = await metrics((m) => m['liveness'] == 'ok');
+      expect(first['liveness'], 'ok');
+      // The server stops while traffic still leaves, so liveness checks again.
+      reachable = false;
+      for (final peer in peers) peer.destroy();
+      probes = 0;
+      final client = await Socket.connect(
+        InternetAddress.loopbackIPv4,
+        (await backend.control.tunnelSettings()).socksPort,
+      );
+      peers.add(client);
+      // The restart resets it: its session ends before a reply.
+      unawaited(client.done.catchError((Object _) => client));
+      client.add([
+        5,
+        1,
+        0,
+        5,
+        1,
+        0,
+        1,
+        127,
+        0,
+        0,
+        1,
+        target.port >> 8,
+        target.port & 255,
+        ...List.filled(4096, 0x16),
+      ]);
+    });
+
+    tearDown(() async {
+      pathCores = null;
+      for (final peer in peers) peer.destroy();
+      await relay.close();
+    });
+
+    Future<void> expectRestart() async {
+      final restarted = await metrics(
+        (m) =>
+            m['connectedSince'] != null &&
+            m['connectedSince'] != first['connectedSince'],
+      );
+      expect(restarted['connectedSince'], isNot(first['connectedSince']));
+      expect(restarted['state'], 'connected');
+    }
+
+    test(
+      'a failure measured before the path changed does not count',
+      () async {
+        // The second check starts on the old path and ends after the core
+        // reported a new one: its failure says nothing about the new path.
+        probeStarted = (_) {
+          if (probes != 2) return;
+          Future<void>.delayed(
+            const Duration(milliseconds: 300),
+            () => core!.reportPath(++generation),
+          );
+        };
+        await expectRestart();
+        // The first failure was cleared by the change, the second dropped:
+        // two more on the new path restart the dead server's tunnel.
+        expect(probesBeforeRestart, 4);
+      },
+      timeout: const Timeout(Duration(seconds: 120)),
+    );
+
+    test(
+      'a path change while a failure waits for its confirmation clears it',
+      () async {
+        // The first failure counts; the path changes before the next check.
+        probeStarted = (probe) {
+          if (probes != 1) return;
+          unawaited(
+            probe.exitCode.then(
+              (_) => Future<void>.delayed(
+                const Duration(milliseconds: 500),
+                () => core!.reportPath(++generation),
+              ),
+            ),
+          );
+        };
+        await expectRestart();
+        // Two failures on the new path, not one on each side of the change.
+        expect(probesBeforeRestart, 3);
+      },
+      timeout: const Timeout(Duration(seconds: 120)),
+    );
+
+    test(
+      'a path that holds still restarts a dead server after two failures',
+      () async {
+        await expectRestart();
+        expect(probesBeforeRestart, 2);
+      },
+      timeout: const Timeout(Duration(seconds: 120)),
+    );
   });
 
   // TSPU freezes an SNI after more than 3 near-simultaneous handshakes; count

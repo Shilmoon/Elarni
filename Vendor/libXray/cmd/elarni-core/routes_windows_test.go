@@ -139,12 +139,13 @@ func TestPhysicalNetworkDialsDoNotWaitForARefresh(t *testing.T) {
 
 // After a sleep, sockets on the same interface may be dead too.
 func TestResumeReopensSocketsOnUnchangedRoutes(t *testing.T) {
-	cache := &physicalNetworkCache{wake: make(chan struct{}, 1), load: func() (*physicalNetworkSnapshot, error) {
+	cache := &physicalNetworkCache{load: func() (*physicalNetworkSnapshot, error) {
 		return &physicalNetworkSnapshot{routes: []physicalRoute{{prefix: netip.MustParsePrefix("0.0.0.0/0"), index: 7}}}, nil
 	}}
+	cache.wake = make(chan struct{}, 1)
 	defer close(cache.wake)
 	moved := make(chan struct{}, 4)
-	go cache.watchDefaults(cache.defaults(), 0, func() { moved <- struct{}{} })
+	go cache.watchDefaults(cache.defaultPath(), 0, func() { moved <- struct{}{} })
 	cache.resume()
 	select {
 	case <-moved:
@@ -238,11 +239,12 @@ func TestPhysicalNetworkLeavesOutTheLoopbackInterface(t *testing.T) {
 func TestPhysicalDefaultRouteMoveReopensSockets(t *testing.T) {
 	var mu sync.Mutex
 	routes := []physicalRoute{{prefix: netip.MustParsePrefix("0.0.0.0/0"), index: 7}}
-	cache := &physicalNetworkCache{wake: make(chan struct{}, 1), load: func() (*physicalNetworkSnapshot, error) {
+	cache := &physicalNetworkCache{load: func() (*physicalNetworkSnapshot, error) {
 		mu.Lock()
 		defer mu.Unlock()
 		return &physicalNetworkSnapshot{routes: routes}, nil
 	}}
+	cache.wake = make(chan struct{}, 1)
 	defer close(cache.wake)
 	set := func(next ...physicalRoute) {
 		mu.Lock()
@@ -256,7 +258,7 @@ func TestPhysicalDefaultRouteMoveReopensSockets(t *testing.T) {
 		t.Fatal("a LAN route moved the default route")
 	}
 	moved := make(chan struct{}, 4)
-	go cache.watchDefaults(start, 0, func() { moved <- struct{}{} })
+	go cache.watchDefaults(cache.defaultPath(), 0, func() { moved <- struct{}{} })
 	set(physicalRoute{prefix: netip.MustParsePrefix("0.0.0.0/0"), index: 9})
 	select {
 	case <-moved:
@@ -299,5 +301,144 @@ func TestRoutedIntoFollowsTheSystemsBestRoute(t *testing.T) {
 	}
 	if routedInto(loopback + 1)(netip.MustParseAddr("127.0.0.1")) {
 		t.Error("127.0.0.1 is routed into another interface")
+	}
+}
+
+// windowsPathFixture is a physical network whose default route stays on interface 7 while the test moves
+// its next hop and addresses, which the snapshot's routes do not show.
+type windowsPathFixture struct {
+	mu   sync.Mutex
+	path windowsDefaultPath
+}
+
+func (f *windowsPathFixture) cache() *physicalNetworkCache {
+	cache := &physicalNetworkCache{load: func() (*physicalNetworkSnapshot, error) {
+		return &physicalNetworkSnapshot{routes: []physicalRoute{{prefix: netip.MustParsePrefix("0.0.0.0/0"), index: 7}}}, nil
+	}}
+	cache.wake = make(chan struct{}, 1)
+	cache.readPath = func(indexes *[2]uint32) (path windowsPath) {
+		f.mu.Lock()
+		defer f.mu.Unlock()
+		if indexes == nil || indexes[0] != 7 {
+			panic("the helper's path was not read on its physical interface")
+		}
+		path[0] = f.path
+		path[0].index = indexes[0]
+		return path
+	}
+	return cache
+}
+
+func (f *windowsPathFixture) set(path windowsDefaultPath) {
+	f.mu.Lock()
+	f.path = path
+	f.mu.Unlock()
+}
+
+func watchFixture(t *testing.T, cache *physicalNetworkCache) chan struct{} {
+	t.Helper()
+	moved := make(chan struct{}, 4)
+	go cache.watchDefaults(cache.defaultPath(), 0, func() { moved <- struct{}{} })
+	t.Cleanup(func() { close(cache.wake) })
+	return moved
+}
+
+// R11: a new gateway on the same adapter, or a new address of it, moves the path the
+// default route's interface alone did not.
+func TestPhysicalDefaultGatewayOrAddressChangeReopensSockets(t *testing.T) {
+	for name, next := range map[string]windowsDefaultPath{
+		"gateway": {nextHop: netip.MustParseAddr("192.0.2.254"), addresses: "192.0.2.10"},
+		"address": {nextHop: netip.MustParseAddr("192.0.2.1"), addresses: "192.0.2.11"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			fixture := &windowsPathFixture{path: windowsDefaultPath{nextHop: netip.MustParseAddr("192.0.2.1"), addresses: "192.0.2.10"}}
+			cache := fixture.cache()
+			moved := watchFixture(t, cache)
+			fixture.set(next)
+			cache.invalidate()
+			select {
+			case <-moved:
+			case <-time.After(5 * time.Second):
+				t.Fatalf("a %s change did not reopen sockets", name)
+			}
+		})
+	}
+}
+
+// R11: a default route deleted and added back before the watcher reads leaves the path it started with.
+func TestPhysicalDefaultRouteLossInsideTheSettleReopensSockets(t *testing.T) {
+	fixture := &windowsPathFixture{path: windowsDefaultPath{nextHop: netip.MustParseAddr("192.0.2.1"), addresses: "192.0.2.10"}}
+	cache := fixture.cache()
+	moved := watchFixture(t, cache)
+	cache.changed(true)
+	cache.changed(false)
+	select {
+	case <-moved:
+	case <-time.After(5 * time.Second):
+		t.Fatal("a lost and restored default route did not reopen sockets")
+	}
+	// Changes elsewhere, with no loss, leave sockets alone.
+	cache.invalidate()
+	select {
+	case <-moved:
+		t.Fatal("an unchanged path without a loss reopened sockets")
+	case <-time.After(100 * time.Millisecond):
+	}
+}
+
+// Each callback only records what its row says: a default route or an address that went away is a loss.
+func TestWindowsNotificationsRecordLosses(t *testing.T) {
+	route := func(prefix string) *winipcfg.MibIPforwardRow2 {
+		var row winipcfg.MibIPforwardRow2
+		if err := row.DestinationPrefix.SetPrefix(netip.MustParsePrefix(prefix)); err != nil {
+			t.Fatal(err)
+		}
+		return &row
+	}
+	for _, test := range []struct {
+		kind winipcfg.MibNotificationType
+		row  *winipcfg.MibIPforwardRow2
+		loss bool
+	}{
+		{winipcfg.MibDeleteInstance, route("0.0.0.0/0"), true},
+		{winipcfg.MibDeleteInstance, route("::/0"), true},
+		{winipcfg.MibDeleteInstance, route("192.168.1.0/24"), false},
+		{winipcfg.MibDeleteInstance, route("203.0.113.7/32"), false}, // a route to one server is not watched
+		{winipcfg.MibAddInstance, route("0.0.0.0/0"), false},
+		{winipcfg.MibParameterNotification, route("0.0.0.0/0"), false},
+		{winipcfg.MibDeleteInstance, nil, false},
+	} {
+		if got := windowsRouteLoss(test.kind, test.row); got != test.loss {
+			t.Errorf("route %v %v: loss %t, want %t", test.kind, test.row, got, test.loss)
+		}
+	}
+	for kind, loss := range map[winipcfg.MibNotificationType]bool{
+		winipcfg.MibDeleteInstance: true, winipcfg.MibAddInstance: false, winipcfg.MibParameterNotification: false,
+	} {
+		if got := windowsAddressLoss(kind, &winipcfg.MibUnicastIPAddressRow{}); got != loss {
+			t.Errorf("address %v: loss %t, want %t", kind, got, loss)
+		}
+	}
+}
+
+// The proxy core reads Windows' own best default route: on a machine with a network it names an
+// interface with an address.
+func TestWindowsSystemPathNamesTheDefaultRoute(t *testing.T) {
+	path := readWindowsPath(nil)
+	if path[0].index == 0 && path[1].index == 0 {
+		t.Skip("this machine has no default route")
+	}
+	for family, half := range path {
+		if half.index != 0 && (half.addresses == "" || !half.nextHop.IsValid()) {
+			t.Errorf("family %d: default path %+v lacks its next hop or addresses", family, half)
+		}
+	}
+	// The registrations a proxy core keeps all succeed without elevation.
+	for i, subscribe := range windowsPathSubscriptions() {
+		_, cancel, err := subscribe(func(bool) {})
+		if err != nil {
+			t.Fatalf("registration %d: %v", i, err)
+		}
+		cancel()
 	}
 }

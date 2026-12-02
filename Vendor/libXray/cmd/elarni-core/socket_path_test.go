@@ -1,6 +1,8 @@
 package main
 
 import (
+	"errors"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -36,11 +38,11 @@ func TestSocketPathSignalsOncePerMoveOrResume(t *testing.T) {
 				t.Fatal("the fixture queued the wrong number of wakes")
 			}
 			close(wake)
-			var resumed atomic.Bool
+			events := &pathEvents{wake: wake}
 			reads, moves := 0, 0
-			watchSocketPath(wake, &resumed, 0, time.Millisecond, func() int {
+			watchPath(events, nil, 0, time.Millisecond, time.Hour, func() int {
 				if reads == test.resumeOnRead {
-					resumed.Store(true)
+					events.resumed.Store(true)
 				}
 				reads++
 				return test.paths[reads-1]
@@ -48,7 +50,7 @@ func TestSocketPathSignalsOncePerMoveOrResume(t *testing.T) {
 			if reads != len(test.paths) || moves != test.moves {
 				t.Fatalf("%d reads and %d moves, want %d and %d", reads, moves, len(test.paths), test.moves)
 			}
-			if resumed.Load() {
+			if events.resumed.Load() {
 				t.Fatal("a reported resume stayed pending")
 			}
 		})
@@ -73,5 +75,256 @@ func TestResumeClockCountsOnlyTimeSpentSuspended(t *testing.T) {
 		if clock.resumed() != step.resumed {
 			t.Fatalf("after %v more suspended time, resumed is not %v", step.grew, step.resumed)
 		}
+	}
+}
+
+// testRoute is a signature with the parts a Linux path has: the link, the gateway and the source.
+type testRoute struct {
+	link            int
+	gateway, source string
+}
+
+// fakePath is a path an observer reads and a notification source it subscribes to, both driven by a test.
+type fakePath struct {
+	mu        sync.Mutex
+	current   testRoute
+	reads     int
+	notify    func(loss bool)
+	ended     chan struct{}
+	subscribe func() error // nil: subscribing works
+	cancels   atomic.Int32
+}
+
+func (p *fakePath) read() testRoute {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.reads++
+	return p.current
+}
+
+func (p *fakePath) set(route testRoute) {
+	p.mu.Lock()
+	p.current = route
+	p.mu.Unlock()
+}
+
+// event sends one notification, as a route or address callback does.
+func (p *fakePath) event(loss bool) {
+	p.mu.Lock()
+	notify := p.notify
+	p.mu.Unlock()
+	notify(loss)
+}
+
+func (p *fakePath) subscription(notify func(loss bool)) (<-chan struct{}, func(), error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.subscribe != nil {
+		if err := p.subscribe(); err != nil {
+			return nil, nil, err
+		}
+	}
+	p.notify = notify
+	p.ended = make(chan struct{})
+	return p.ended, func() { p.cancels.Add(1) }, nil
+}
+
+// end closes the subscription, as a netlink socket that overflowed or failed does.
+func (p *fakePath) end() {
+	p.mu.Lock()
+	close(p.ended)
+	p.mu.Unlock()
+}
+
+func (p *fakePath) subscribed() bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.notify != nil
+}
+
+// Short waits: the tests read the settled path within milliseconds, never a production second.
+var testPathTiming = pathTiming{settle: 5 * time.Millisecond, poll: 20 * time.Millisecond, resumeCheck: 5 * time.Millisecond,
+	backoff: func(int) time.Duration { return 5 * time.Millisecond }}
+
+func observeFake(t *testing.T, path *fakePath, suspended func() time.Duration) (moves chan struct{}, stop func()) {
+	t.Helper()
+	moves = make(chan struct{}, 16)
+	stop = observePath(pathSource[testRoute]{read: path.read, subscriptions: []pathSubscribe{path.subscription}, suspended: suspended},
+		testPathTiming, func() { moves <- struct{}{} })
+	t.Cleanup(stop)
+	return moves, stop
+}
+
+func waitSubscribed(t *testing.T, path *fakePath) {
+	t.Helper()
+	for deadline := time.Now().Add(5 * time.Second); !path.subscribed(); time.Sleep(time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatal("the observer never subscribed")
+		}
+	}
+}
+
+func expectMove(t *testing.T, moves chan struct{}, why string) {
+	t.Helper()
+	select {
+	case <-moves:
+	case <-time.After(5 * time.Second):
+		t.Fatal("no path change was reported: " + why)
+	}
+}
+
+func expectNoMove(t *testing.T, moves chan struct{}, why string) {
+	t.Helper()
+	select {
+	case <-moves:
+		t.Fatal("a path change was reported: " + why)
+	case <-time.After(100 * time.Millisecond):
+	}
+}
+
+// settled waits until the observer has read the path since the subscription reconciled its first sample.
+func settled(t *testing.T, path *fakePath, moves chan struct{}) {
+	t.Helper()
+	waitSubscribed(t, path)
+	expectNoMove(t, moves, "nothing changed since the first sample")
+}
+
+// R11: the default route's next hop moved, on the same link with the same source address.
+func TestPathWatchSeesAGatewayOnlyChange(t *testing.T) {
+	path := &fakePath{current: testRoute{2, "192.0.2.1", "192.0.2.10"}}
+	moves, _ := observeFake(t, path, nil)
+	settled(t, path, moves)
+	path.set(testRoute{2, "192.0.2.254", "192.0.2.10"})
+	path.event(false)
+	expectMove(t, moves, "the gateway changed")
+}
+
+func TestPathWatchSeesAnAddressChange(t *testing.T) {
+	path := &fakePath{current: testRoute{2, "192.0.2.1", "192.0.2.10"}}
+	moves, _ := observeFake(t, path, nil)
+	settled(t, path, moves)
+	path.set(testRoute{2, "192.0.2.1", "192.0.2.11"})
+	path.event(false)
+	expectMove(t, moves, "the source address changed")
+}
+
+// R11: a loss and its return before the watcher reads leave the signature it started with;
+// the connections opened on the lost route may be dead all the same.
+func TestPathWatchSeesALossThatReturnsInsideTheSettle(t *testing.T) {
+	start := testRoute{2, "192.0.2.1", "192.0.2.10"}
+	path := &fakePath{current: start}
+	moves, _ := observeFake(t, path, nil)
+	settled(t, path, moves)
+	path.set(testRoute{})
+	path.event(true) // the default route was deleted
+	path.set(start)
+	path.event(false) // and added back, before the settle ended
+	expectMove(t, moves, "a default route was lost inside the settle")
+	expectNoMove(t, moves, "one loss is reported once")
+}
+
+func TestPathWatchBurstEndingAtTheStartSignature(t *testing.T) {
+	start := testRoute{2, "192.0.2.1", "192.0.2.10"}
+	t.Run("with a loss", func(t *testing.T) {
+		path := &fakePath{current: start}
+		moves, _ := observeFake(t, path, nil)
+		settled(t, path, moves)
+		for i := range 20 {
+			path.event(i == 7) // one row of the burst deleted an address
+		}
+		expectMove(t, moves, "the burst lost an address")
+		expectNoMove(t, moves, "one burst is reported once")
+	})
+	t.Run("without a loss", func(t *testing.T) {
+		path := &fakePath{current: start}
+		moves, _ := observeFake(t, path, nil)
+		settled(t, path, moves)
+		for range 20 {
+			path.event(false) // routes added and changed elsewhere
+		}
+		expectNoMove(t, moves, "nothing was lost and the path is the same")
+	})
+}
+
+// A subscription that cannot be made, or that ends, leaves the watcher polling until it is back.
+func TestPathWatchPollsWhileASubscriptionIsDown(t *testing.T) {
+	start := testRoute{2, "192.0.2.1", "192.0.2.10"}
+	t.Run("never subscribed", func(t *testing.T) {
+		path := &fakePath{current: start, subscribe: func() error { return errors.New("refused") }}
+		moves, _ := observeFake(t, path, nil)
+		expectNoMove(t, moves, "polls of an unchanged path")
+		path.set(testRoute{3, "198.51.100.1", "198.51.100.10"})
+		expectMove(t, moves, "a poll read the change no notification announced")
+	})
+	t.Run("ended", func(t *testing.T) {
+		path := &fakePath{current: start}
+		var refuse atomic.Bool
+		path.subscribe = func() error {
+			if refuse.Load() {
+				return errors.New("refused")
+			}
+			return nil
+		}
+		moves, _ := observeFake(t, path, nil)
+		settled(t, path, moves)
+		refuse.Store(true)
+		path.end()
+		// It may have dropped a loss: the end itself is reported.
+		expectMove(t, moves, "a subscription that ended may have missed a loss")
+		expectNoMove(t, moves, "polls of an unchanged path")
+		path.set(testRoute{3, "198.51.100.1", "198.51.100.10"})
+		expectMove(t, moves, "a poll read the change no notification announced")
+		if path.cancels.Load() != 1 {
+			t.Fatalf("the ended subscription was cancelled %d times, want once", path.cancels.Load())
+		}
+	})
+}
+
+// The first sample is taken before subscribing: a change in between is read once the subscription is up.
+func TestPathWatchReconcilesTheFirstSample(t *testing.T) {
+	path := &fakePath{current: testRoute{2, "192.0.2.1", "192.0.2.10"}}
+	path.subscribe = func() error {
+		path.current = testRoute{3, "198.51.100.1", "198.51.100.10"} // under path.mu
+		return nil
+	}
+	moves, _ := observeFake(t, path, nil)
+	expectMove(t, moves, "the path changed while subscribing")
+}
+
+// The proxy core has no tunnel loop to tell it about a sleep: the observer notices one itself.
+func TestPathWatchSeesAResume(t *testing.T) {
+	var suspended atomic.Int64
+	path := &fakePath{current: testRoute{2, "192.0.2.1", "192.0.2.10"}}
+	moves, _ := observeFake(t, path, func() time.Duration { return time.Duration(suspended.Load()) })
+	settled(t, path, moves)
+	suspended.Add(int64(30 * time.Second))
+	expectMove(t, moves, "the system resumed on an unchanged path")
+	expectNoMove(t, moves, "one resume is reported once")
+}
+
+func TestPathObserverStopsWithItsOwner(t *testing.T) {
+	path := &fakePath{current: testRoute{2, "192.0.2.1", "192.0.2.10"}}
+	moves, stop := observeFake(t, path, nil)
+	settled(t, path, moves)
+	stopped := make(chan struct{})
+	go func() { stop(); close(stopped) }()
+	select {
+	case <-stopped:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the observer did not stop")
+	}
+	if path.cancels.Load() != 1 {
+		t.Fatalf("the subscription was cancelled %d times, want once", path.cancels.Load())
+	}
+	path.mu.Lock()
+	reads := path.reads
+	path.mu.Unlock()
+	path.set(testRoute{3, "198.51.100.1", "198.51.100.10"})
+	path.event(true)
+	expectNoMove(t, moves, "the observer stopped")
+	path.mu.Lock()
+	defer path.mu.Unlock()
+	if path.reads != reads {
+		t.Fatal("the stopped observer read the path")
 	}
 }
