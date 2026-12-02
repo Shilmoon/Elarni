@@ -1,10 +1,13 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io' show InternetAddress, InternetAddressType, Platform;
+import 'dart:math' as math;
 
 import 'package:flutter/cupertino.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/rendering.dart' show RenderAbstractViewport;
+import 'package:flutter/scheduler.dart';
 import 'package:flutter/services.dart';
 
 import 'desktop_integration.dart';
@@ -361,9 +364,20 @@ final class _RoutingApp {
     this.icon,
     this.suggested,
     this.running = false,
+    this.iconId,
   ]);
   final String name, process;
   final Uint8List? icon;
+
+  /// The id of the icon the host sends after its list, for a host that does
+  /// not put the icons in the list (Windows).
+  final int? iconId;
+
+  /// Whether the host has artwork for this app, sent or still to come. The app
+  /// a host found has it; a saved rule the host lists by its file's name has
+  /// none. Decided by the list, so a row stays the same app while its icon
+  /// loads, and when it never comes.
+  bool get hasArtwork => icon != null || iconId != null;
 
   /// The rule the host's app list gives this saved rule's program, when it is
   /// another one, such as the app's folder: "Add to list" saves it.
@@ -372,6 +386,231 @@ final class _RoutingApp {
   /// Whether the host found this program only among the running ones, not
   /// among the installed apps.
   final bool running;
+}
+
+/// Icons a host sends after its app list, by the id the list gave each app.
+/// The rows that show a deferred icon ask for it while they are on the page;
+/// the rows in view go first, top to bottom, then the ones nearest to it, so
+/// the rows on screen get their icons before the rows scrolled past or built
+/// below. One request is out at a time, so a slow icon holds back at most its
+/// own batch, and a row that left the page is no longer asked for. Only the ids
+/// of the list in use are asked for: rows still showing the list before it
+/// wait until they are built again.
+final class _HostIcons extends ChangeNotifier {
+  _HostIcons(this._read);
+
+  final Future<Map<Object?, Object?>?> Function(List<int> ids) _read;
+  static const _batch = 24;
+  final _bytes = <int, Uint8List>{};
+  final _rows = <_HostIconState>{};
+  final _sent = <int>{};
+  var _ids = const <int>{};
+  // Left out of a reply once: the host may read them the next time. An id it
+  // did not begin in time ("unread") is asked for again without counting.
+  final _missed = <int>{};
+  var _list = 0;
+  var _reading = false, _scheduled = false, _closed = false;
+
+  Uint8List? operator [](int id) => _bytes[id];
+
+  void _attach(_HostIconState row) {
+    _rows.add(row);
+    _schedule();
+  }
+
+  void _detach(_HostIconState row) => _rows.remove(row);
+
+  void _schedule() {
+    if (_scheduled || _closed) return;
+    _scheduled = true;
+    // Rows are attached while they are built: the frame lays them out, so
+    // their places are known after it.
+    SchedulerBinding.instance.addPostFrameCallback((_) {
+      _scheduled = false;
+      unawaited(_next());
+    });
+  }
+
+  /// Forgets the icons of the previous list: the new list has [ids].
+  void reset(Set<int> ids) {
+    _list++;
+    _ids = ids;
+    _bytes.clear();
+    _sent.clear();
+    _missed.clear();
+    _schedule();
+  }
+
+  Future<void> _next() async {
+    if (_reading || _closed) return;
+    final places = <int, (double, double)>{};
+    final views = <RenderObject, (double, double)?>{};
+    for (final row in _rows) {
+      final id = row.widget.id;
+      if (!_ids.contains(id) || _bytes.containsKey(id) || _sent.contains(id)) {
+        continue;
+      }
+      final place = row._place(views);
+      final known = places[id];
+      if (known == null || _before(place, known)) places[id] = place;
+    }
+    if (places.isEmpty) return;
+    final ids =
+        (places.keys.toList()..sort(
+              (a, b) => _before(places[a]!, places[b]!)
+                  ? -1
+                  : _before(places[b]!, places[a]!)
+                  ? 1
+                  : 0,
+            ))
+            .take(_batch)
+            .toList();
+    _sent.addAll(ids);
+    final list = _list;
+    _reading = true;
+    Map<Object?, Object?>? reply;
+    var unsupported = false;
+    try {
+      reply = await _read(ids);
+    } on MissingPluginException {
+      unsupported = true;
+    } on Object {
+      // These rows keep their placeholder.
+    }
+    _reading = false;
+    if (_closed) return;
+    if (unsupported) {
+      _closed = true;
+      return;
+    }
+    var added = false;
+    if (list == _list) {
+      final unread = <int>{};
+      for (final MapEntry(:key, :value) in (reply ?? const {}).entries) {
+        if (key is int &&
+            ids.contains(key) &&
+            value is Uint8List &&
+            value.isNotEmpty &&
+            value.length <= 65536) {
+          _bytes[key] = value;
+          added = true;
+        } else if (key == 'unread' && value is List) {
+          unread.addAll(value.whereType<int>().where(ids.contains));
+        }
+      }
+      for (final id in ids) {
+        if (_bytes.containsKey(id)) continue;
+        // The host answers "unread" only after waiting its full time, so these
+        // asks come no faster than that.
+        if (unread.contains(id) || _missed.add(id)) _sent.remove(id);
+      }
+    }
+    if (added) notifyListeners();
+    unawaited(_next());
+  }
+
+  // Nearer to the view first, then higher on the page.
+  static bool _before((double, double) a, (double, double) b) =>
+      a.$1 < b.$1 || (a.$1 == b.$1 && a.$2 < b.$2);
+
+  @override
+  void dispose() {
+    _closed = true;
+    _rows.clear();
+    super.dispose();
+  }
+}
+
+/// A row's icon that its host sends after the list, by [id]; [fallback] until
+/// it comes, or when it does not.
+final class _HostIcon extends StatefulWidget {
+  const _HostIcon(this.icons, this.id, this.image, this.fallback);
+
+  final _HostIcons icons;
+  final int id;
+  final Widget Function(Uint8List bytes) image;
+  final Widget Function() fallback;
+
+  @override
+  State<_HostIcon> createState() => _HostIconState();
+}
+
+final class _HostIconState extends State<_HostIcon> {
+  var _screen = double.infinity;
+
+  @override
+  void initState() {
+    super.initState();
+    widget.icons._attach(this);
+  }
+
+  @override
+  void didUpdateWidget(_HostIcon old) {
+    super.didUpdateWidget(old);
+    if (old.icons != widget.icons) {
+      old.icons._detach(this);
+      widget.icons._attach(this);
+    } else if (old.id != widget.id) {
+      widget.icons._schedule();
+    }
+  }
+
+  @override
+  void dispose() {
+    widget.icons._detach(this);
+    super.dispose();
+  }
+
+  /// How far the icon is from the part of the page in view, 0 when in it, and
+  /// its top on the screen. [views] keeps the spans of the views measured for
+  /// the batch.
+  (double, double) _place(Map<RenderObject, (double, double)?> views) {
+    const unknown = (double.infinity, double.infinity);
+    final box = context.findRenderObject();
+    if (box is! RenderBox || !box.attached || !box.hasSize) return unknown;
+    final top = box.localToGlobal(Offset.zero).dy;
+    if (!top.isFinite) return unknown;
+    final bottom = top + box.size.height;
+    var start = 0.0, end = _screen;
+    // Each view the row scrolls in clips it: a list inside a scrolling page is
+    // seen only where both are.
+    for (
+      var view = RenderAbstractViewport.maybeOf(box.parent);
+      view != null;
+      view = RenderAbstractViewport.maybeOf(view.parent)
+    ) {
+      final span = views.putIfAbsent(view, () => _span(view!));
+      if (span == null) continue;
+      start = math.max(start, span.$1);
+      end = math.min(end, span.$2);
+    }
+    final distance = bottom < start
+        ? start - bottom
+        : top > end
+        ? top - end
+        : 0.0;
+    return (distance, top);
+  }
+
+  static (double, double)? _span(RenderObject view) {
+    if (view is! RenderBox || !view.attached || !view.hasSize) return null;
+    final top = view.localToGlobal(Offset.zero).dy;
+    return top.isFinite ? (top, top + view.size.height) : null;
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    _screen = MediaQuery.maybeSizeOf(context)?.height ?? double.infinity;
+    // Only the icons repaint when theirs come: the list is not built or
+    // checked again.
+    return ListenableBuilder(
+      listenable: widget.icons,
+      builder: (context, _) {
+        final bytes = widget.icons[widget.id];
+        return bytes != null ? widget.image(bytes) : widget.fallback();
+      },
+    );
+  }
 }
 
 /// The rule for traffic whose app the lookup could not find: WSL, virtual
@@ -589,6 +828,13 @@ class _PerAppRoutingEditorState extends State<PerAppRoutingEditor> {
   // Apps added from a file or a connection; a reload keeps those the host
   // does not list.
   final _added = <_RoutingApp>[];
+  // The icons a host sends after its list, for the rows that are built.
+  late final _icons = _HostIcons(
+    (ids) => DesktopIntegration.channel.invokeMapMethod<Object?, Object?>(
+      'routingApplicationIcons',
+      {'ids': ids},
+    ),
+  );
   // The editor's state an open Details dialog follows, set where it changes.
   final _detailsShown = ValueNotifier<(bool, ProcessRuleChecks?)>((true, null));
   // The connections view's list by key, in the order of their last change.
@@ -676,6 +922,7 @@ class _PerAppRoutingEditorState extends State<PerAppRoutingEditor> {
     _appsRetry?.cancel();
     _appsWait?.cancel();
     _detailsShown.dispose();
+    _icons.dispose();
     search.dispose();
     input.dispose();
     connectionSearch.dispose();
@@ -742,7 +989,7 @@ class _PerAppRoutingEditorState extends State<PerAppRoutingEditor> {
         continue;
       }
       // Hosts list a saved rule by its file's name; the app has the icon.
-      if (hosted == null || hosted.icon == null && app.icon != null) {
+      if (hosted == null || !hosted.hasArtwork && app.hasArtwork) {
         hosted = app;
       }
     }
@@ -756,6 +1003,8 @@ class _PerAppRoutingEditorState extends State<PerAppRoutingEditor> {
       process,
       hosted.icon,
       suggested == null || inner == process ? suggested : 'children:$suggested',
+      false,
+      hosted.iconId,
     );
   }
 
@@ -793,18 +1042,12 @@ class _PerAppRoutingEditorState extends State<PerAppRoutingEditor> {
       ? l10n.appBundleIncludesHelpers
       : l10n.executableRule;
 
-  Future<List<_RoutingApp>> _nativeApps(
-    String method, {
-    List<String>? processes,
-  }) async {
+  Future<List<_RoutingApp>> _nativeApps(String method) async {
     final raw = await DesktopIntegration.channel.invokeListMethod<Object?>(
       method,
       method == 'routingApplications'
           // Hosts know programs: a "children:" rule is asked as its program's.
-          ? {
-              'processes':
-                  processes ?? selections.map(rulePath).toSet().toList(),
-            }
+          ? {'processes': selections.map(rulePath).toSet().toList()}
           : null,
     );
     final result = <_RoutingApp>[];
@@ -814,19 +1057,23 @@ class _PerAppRoutingEditorState extends State<PerAppRoutingEditor> {
       if (process.isEmpty) continue;
       final bytes = item['iconPng'];
       final suggested = item['suggested'];
+      final iconId = item['iconId'];
+      final icon =
+          bytes is Uint8List && bytes.isNotEmpty && bytes.length <= 65536
+          ? bytes
+          : null;
       result.add(
         _RoutingApp(
           item['name'] is String && (item['name'] as String).isNotEmpty
               ? item['name'] as String
               : perAppRuleName(process),
           process,
-          bytes is Uint8List && bytes.isNotEmpty && bytes.length <= 65536
-              ? bytes
-              : null,
+          icon,
           suggested is String && suggested.isNotEmpty && suggested != process
               ? suggested
               : null,
           item['running'] == true,
+          icon == null && iconId is int ? iconId : null,
         ),
       );
     }
@@ -858,6 +1105,11 @@ class _PerAppRoutingEditorState extends State<PerAppRoutingEditor> {
       )).where((app) => app.process != unknownOwnerRule).toList();
       if (mounted) {
         setState(() {
+          // The new list's icons have new ids.
+          _icons.reset({
+            for (final app in values)
+              if (app.iconId case final id?) id,
+          });
           final hosted = {for (final app in values) identity(app.process)};
           apps = [
             unknown,
@@ -879,6 +1131,7 @@ class _PerAppRoutingEditorState extends State<PerAppRoutingEditor> {
         );
       } else if (mounted) {
         setState(() {
+          _icons.reset(const {});
           apps = [unknown, ..._added]..sort(_byName);
           appListFailed = true;
         });
@@ -1374,15 +1627,14 @@ class _PerAppRoutingEditorState extends State<PerAppRoutingEditor> {
     final path = connection.path;
     final rule = widget.windows ? path.replaceAll('/', r'\') : path;
     try {
-      final hosted = await _nativeApps(
-        'routingApplications',
-        processes: [...selections, rule],
+      // The host reads this one path, not the whole app list.
+      final suggested = await DesktopIntegration.channel.invokeMethod<Object?>(
+        'routingApplicationRule',
+        {'path': rule},
       );
-      final suggested = hosted
-          .where((app) => identity(app.process) == identity(rule))
-          .firstOrNull
-          ?.suggested;
-      if (suggested != null) return suggested;
+      if (suggested is String && suggested.isNotEmpty && suggested != rule) {
+        return suggested;
+      }
     } on Object {
       // The path still names the program.
     }
@@ -1928,20 +2180,24 @@ class _PerAppRoutingEditorState extends State<PerAppRoutingEditor> {
       size: 28,
       color: Theme.of(context).colorScheme.onSurfaceVariant,
     );
+    Widget image(Uint8List bytes) => Image.memory(
+      bytes,
+      width: 36,
+      height: 36,
+      cacheWidth: 72,
+      cacheHeight: 72,
+      errorBuilder: (_, _, _) => fallback(),
+    );
+    final id = app.iconId;
     return ExcludeSemantics(
       child: SizedBox(
         width: 36,
         height: 36,
-        child: app.icon == null
+        child: app.icon != null
+            ? image(app.icon!)
+            : id == null
             ? fallback()
-            : Image.memory(
-                app.icon!,
-                width: 36,
-                height: 36,
-                cacheWidth: 72,
-                cacheHeight: 72,
-                errorBuilder: (_, _, _) => fallback(),
-              ),
+            : _HostIcon(_icons, id, image, fallback),
       ),
     );
   }
@@ -2012,10 +2268,7 @@ class _PerAppRoutingEditorState extends State<PerAppRoutingEditor> {
     final problem = _listProblem;
     Widget line(String text, Key key) => Padding(
       padding: const EdgeInsets.only(top: 12),
-      child: Semantics(
-        liveRegion: true,
-        child: Text(text, key: key),
-      ),
+      child: Semantics(liveRegion: true, child: Text(text, key: key)),
     );
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
@@ -2453,8 +2706,8 @@ class _PerAppRoutingEditorState extends State<PerAppRoutingEditor> {
       if (at == null) {
         rows[row(app.process)] = catalog.length;
         catalog.add(app);
-      } else if (catalog[at].icon == null &&
-          app.icon != null &&
+      } else if (!catalog[at].hasArtwork &&
+          app.hasArtwork &&
           apps.contains(app)) {
         // Hosts list a saved rule by its file's name; the app has the icon.
         catalog[at] = app;

@@ -147,6 +147,14 @@ class MainFlutterWindow: NSWindow, UNUserNotificationCenterDelegate {
           let applications = RoutingApplications.list(running: running, selected: selected)
           DispatchQueue.main.async { result(applications) }
         }
+      case "routingApplicationRule":
+        // The rule the app list gives one program's path when it is another, such as its folder of
+        // versions: "Add to list" saves it. It may list a folder, so it is read off the main thread.
+        guard let path = arguments["path"] as? String, path.hasPrefix("/"), path.utf8.count <= 1024 else { return result(nil) }
+        DispatchQueue.global(qos: .userInitiated).async {
+          let suggested = RoutingApplicationRule.suggestion(forSaved: path)
+          DispatchQueue.main.async { result(suggested) }
+        }
       case "pickRoutingApplications":
         let panel = NSOpenPanel()
         panel.title = String(localized: "Choose applications or executables")

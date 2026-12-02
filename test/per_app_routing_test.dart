@@ -1586,9 +1586,15 @@ void main() {
     const versions = '/home/u/.local/share/claude/versions/';
     final messenger = tester.binding.defaultBinaryMessenger;
     final hosted = <Object?>[];
+    final ruleAsks = <Object?>[];
     messenger.setMockMethodCallHandler(DesktopIntegration.channel, (
       call,
     ) async {
+      if (call.method == 'routingApplicationRule') {
+        final path = (call.arguments as Map)['path'];
+        ruleAsks.add(path);
+        return path == '${versions}2.1.300' ? versions : null;
+      }
       if (call.method != 'routingApplications') return null;
       hosted.add((call.arguments as Map)['processes']);
       return [
@@ -1714,8 +1720,10 @@ void main() {
     expect(find.byKey(const Key('per-app-connection-2')), findsNothing);
     await tester.tap(find.byKey(const Key('per-app-add-connection-1')));
     await tester.pumpAndSettle();
-    // The host gives a version's program the folder of versions.
-    expect(hosted.last, ['/usr/bin/curl', '${versions}2.1.300']);
+    // The host gives a version's program the folder of versions, asked for
+    // that one program: the app list is not read again.
+    expect(ruleAsks, ['${versions}2.1.300']);
+    expect(hosted, hasLength(1));
     expect(find.text('claude added. Save changes to apply.'), findsOneWidget);
     expect(find.byKey(const Key('per-app-add-connection-1')), findsNothing);
     await tester.tap(find.text('Done'));
@@ -3559,6 +3567,590 @@ void main() {
     expect(result!.perAppProcesses, [current]);
   });
 
+  // Windows read every app's icon before it sent the app list: on a PC with
+  // 184 programs the list waited about 2.8 s for its icons. The list now comes
+  // without them, and each row's icon follows by the id the list gave it, the
+  // rows on screen first.
+  testWidgets('Windows icons follow the list, rows on screen first', (
+    tester,
+  ) async {
+    await tester.binding.setSurfaceSize(const Size(1000, 1800));
+    addTearDown(() => tester.binding.setSurfaceSize(null));
+    final icon = base64Decode(
+      'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==',
+    );
+    String name(int index) => 'App ${index.toString().padLeft(3, '0')}';
+    final calls = <String>[];
+    final asked = <List<int>>[];
+    final messenger = tester.binding.defaultBinaryMessenger;
+    messenger.setMockMethodCallHandler(DesktopIntegration.channel, (
+      call,
+    ) async {
+      calls.add(call.method);
+      if (call.method == 'routingApplications') {
+        return [
+          for (var index = 0; index < 200; index++)
+            {
+              'name': name(index),
+              'process': 'C:\\Apps\\app$index.exe',
+              'iconId': 1000 + index,
+            },
+        ];
+      }
+      if (call.method == 'routingApplicationIcons') {
+        final ids = [...((call.arguments as Map)['ids'] as List).cast<int>()];
+        asked.add(ids);
+        return {for (final id in ids) id: icon};
+      }
+      return null;
+    });
+    addTearDown(
+      () =>
+          messenger.setMockMethodCallHandler(DesktopIntegration.channel, null),
+    );
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(
+          body: SingleChildScrollView(
+            child: PerAppRoutingEditor(
+              settings: const TunnelSettings(
+                xrayTunEnabled: true,
+                perAppMode: 'bypass',
+              ),
+              windows: true,
+              onSave: (_) async {},
+            ),
+          ),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    expect(calls, ['routingApplications']);
+    await tester.tap(find.text('Add apps'));
+    await tester.pumpAndSettle();
+    // The list was read once; icons were asked for the built rows only, in
+    // small batches.
+    expect(calls.where((call) => call == 'routingApplications'), hasLength(1));
+    expect(asked, isNotEmpty);
+    final first = asked.expand((ids) => ids).toSet();
+    expect(asked.every((ids) => ids.length <= 24), isTrue);
+    expect(first.every((id) => id < 1000 + 30), isTrue);
+    expect(first, contains(1000));
+    expect(first, isNot(contains(1199)));
+    Finder rowIcon(String app) => find.descendant(
+      of: find.widgetWithText(CheckboxListTile, app),
+      matching: find.byType(Image),
+    );
+    expect(rowIcon(name(0)), findsOneWidget);
+    // A row scrolled to gets its icon then.
+    await tester.scrollUntilVisible(
+      find.text(name(199)),
+      400,
+      scrollable: find.byType(Scrollable).last,
+    );
+    await tester.pumpAndSettle();
+    expect(asked.expand((ids) => ids), contains(1199));
+    expect(rowIcon(name(199)), findsOneWidget);
+    // Each icon was asked for once.
+    final all = asked.expand((ids) => ids).toList();
+    expect(all.toSet(), hasLength(all.length));
+  });
+
+  // The editor took the row with icon bytes as the app a saved rule names.
+  // With icons coming later, a saved rule the host lists by its file's name,
+  // sorted first, became the row: it showed "Code.exe" and saved the old rule.
+  testWidgets('a row stays its app while its icon loads, and without it', (
+    tester,
+  ) async {
+    await tester.binding.setSurfaceSize(const Size(1000, 1800));
+    addTearDown(() => tester.binding.setSurfaceSize(null));
+    // Two versions of one program, which the core matches to one rule.
+    const saved = r'C:\Users\me\AppData\Local\Code\app-1.95.0\Code.exe';
+    const current = r'C:\Users\me\AppData\Local\Code\app-1.96.0\Code.exe';
+    final reply = Completer<Object?>();
+    var iconAsks = 0;
+    final messenger = tester.binding.defaultBinaryMessenger;
+    messenger.setMockMethodCallHandler(DesktopIntegration.channel, (
+      call,
+    ) async {
+      if (call.method == 'routingApplications') {
+        return [
+          // Hosts list a saved rule too, by its file's name.
+          {'name': 'Code.exe', 'process': saved},
+          {'name': 'Visual Studio Code', 'process': current, 'iconId': 7},
+        ];
+      }
+      if (call.method == 'routingApplicationIcons') {
+        iconAsks++;
+        return reply.future;
+      }
+      return null;
+    });
+    addTearDown(
+      () =>
+          messenger.setMockMethodCallHandler(DesktopIntegration.channel, null),
+    );
+    TunnelSettings? result;
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(
+          body: SingleChildScrollView(
+            child: PerAppRoutingEditor(
+              settings: const TunnelSettings(
+                xrayTunEnabled: true,
+                perAppMode: 'bypass',
+                perAppProcesses: [saved],
+              ),
+              windows: true,
+              checkRules: (rules, {apps = const []}) async => ProcessRuleChecks(
+                {for (final rule in rules) rule: ProcessRuleCheck(rule, 1, [])},
+                same: {
+                  for (final app in [saved, current])
+                    if (rules.contains(saved)) app: saved,
+                },
+              ),
+              onSave: (value) async => result = value,
+            ),
+          ),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    // The icon is still on its way: the saved rule's row is the app.
+    expect(iconAsks, 1);
+    expect(find.text('Visual Studio Code'), findsOneWidget);
+    expect(find.text('Code.exe'), findsNothing);
+    await tester.tap(find.text('Add apps'));
+    await tester.pumpAndSettle();
+    Finder row() => find.widgetWithText(CheckboxListTile, 'Visual Studio Code');
+    expect(row(), findsOneWidget);
+    expect(find.widgetWithText(CheckboxListTile, 'Code.exe'), findsNothing);
+    expect(tester.widget<CheckboxListTile>(row()).value, isTrue);
+    expect(
+      find.descendant(of: row(), matching: find.byType(Image)),
+      findsNothing,
+    );
+    // The host has no icon for it: the same row, without one. It is asked for
+    // once more, in case the host ran out of time for it, and not again.
+    reply.complete(<Object?, Object?>{});
+    await tester.pumpAndSettle();
+    expect(iconAsks, 2);
+    expect(row(), findsOneWidget);
+    expect(find.widgetWithText(CheckboxListTile, 'Code.exe'), findsNothing);
+    expect(
+      find.descendant(of: row(), matching: find.byType(Image)),
+      findsNothing,
+    );
+    // Unticking removes the saved rule; ticking adds the app's rule of today.
+    await tester.tap(row());
+    await tester.pumpAndSettle();
+    expect(tester.widget<CheckboxListTile>(row()).value, isFalse);
+    await tester.tap(row());
+    await tester.pumpAndSettle();
+    expect(tester.widget<CheckboxListTile>(row()).value, isTrue);
+    await tester.tap(find.text('Done'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Save changes'));
+    await tester.pumpAndSettle();
+    expect(result!.perAppProcesses, [current]);
+    expect(iconAsks, 2);
+  });
+
+  // Rows asked for their icons as they were built and the newest asks went
+  // first: the Selected list builds every row at once, so the rows at its
+  // bottom, off screen, got their icons before the rows at its top.
+  testWidgets('selected apps get their icons from the top of the screen', (
+    tester,
+  ) async {
+    await tester.binding.setSurfaceSize(const Size(1000, 1800));
+    addTearDown(() => tester.binding.setSurfaceSize(null));
+    final icon = base64Decode(
+      'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==',
+    );
+    String process(int index) => 'C:\\Apps\\app$index.exe';
+    final asked = <List<int>>[];
+    final messenger = tester.binding.defaultBinaryMessenger;
+    messenger.setMockMethodCallHandler(DesktopIntegration.channel, (
+      call,
+    ) async {
+      if (call.method == 'routingApplications') {
+        return [
+          for (var index = 0; index < 100; index++)
+            {
+              'name': 'App ${index.toString().padLeft(3, '0')}',
+              'process': process(index),
+              'iconId': 1000 + index,
+            },
+        ];
+      }
+      if (call.method == 'routingApplicationIcons') {
+        final ids = [...((call.arguments as Map)['ids'] as List).cast<int>()];
+        asked.add(ids);
+        return {for (final id in ids) id: icon};
+      }
+      return null;
+    });
+    addTearDown(
+      () =>
+          messenger.setMockMethodCallHandler(DesktopIntegration.channel, null),
+    );
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(
+          body: SingleChildScrollView(
+            child: PerAppRoutingEditor(
+              settings: TunnelSettings(
+                xrayTunEnabled: true,
+                perAppMode: 'bypass',
+                perAppProcesses: [
+                  for (var index = 99; index >= 0; index--) process(index),
+                ],
+              ),
+              windows: true,
+              onSave: (_) async {},
+            ),
+          ),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    expect(find.text('App 000'), findsOneWidget);
+    expect(find.text('App 099'), findsOneWidget);
+    // Every row is built; the first batch is the rows at the top, in order.
+    expect(asked.first, [for (var id = 1000; id < 1024; id++) id]);
+    expect(asked.every((ids) => ids.length <= 24), isTrue);
+    final all = asked.expand((ids) => ids).toList();
+    expect(all.toSet(), {for (var id = 1000; id < 1100; id++) id});
+    expect(all, hasLength(100));
+  });
+
+  // A refresh gives the apps new icon ids; an answer for the list before it
+  // must not paint the new rows.
+  testWidgets('icons asked for before a refresh do not reach the new list', (
+    tester,
+  ) async {
+    await tester.binding.setSurfaceSize(const Size(1000, 1800));
+    addTearDown(() => tester.binding.setSurfaceSize(null));
+    final old = base64Decode(
+      'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==',
+    );
+    final fresh = base64Decode(
+      'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8DwHwAFBQIAX8jx0gAAAABJRU5ErkJggg==',
+    );
+    var lists = 0;
+    final held = Completer<Object?>();
+    final asked = <List<int>>[];
+    final messenger = tester.binding.defaultBinaryMessenger;
+    messenger.setMockMethodCallHandler(DesktopIntegration.channel, (
+      call,
+    ) async {
+      if (call.method == 'routingApplications') {
+        lists++;
+        return [
+          {
+            'name': 'Browser',
+            'process': r'C:\Apps\browser.exe',
+            'iconId': lists * 100 + 1,
+          },
+        ];
+      }
+      if (call.method == 'routingApplicationIcons') {
+        final ids = [...((call.arguments as Map)['ids'] as List).cast<int>()];
+        asked.add(ids);
+        // The first list's answer is held until after the refresh.
+        if (asked.length == 1) return held.future;
+        return {for (final id in ids) id: fresh};
+      }
+      return null;
+    });
+    addTearDown(
+      () =>
+          messenger.setMockMethodCallHandler(DesktopIntegration.channel, null),
+    );
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(
+          body: SingleChildScrollView(
+            child: PerAppRoutingEditor(
+              settings: const TunnelSettings(
+                xrayTunEnabled: true,
+                perAppMode: 'bypass',
+              ),
+              windows: true,
+              onSave: (_) async {},
+            ),
+          ),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Add apps'));
+    await tester.pumpAndSettle();
+    expect(asked, [
+      [101],
+    ]);
+    await tester.tap(find.byTooltip('Refresh app list'));
+    await tester.pumpAndSettle();
+    expect(lists, 2);
+    // The old answer, with the new id in it too, comes after the refresh.
+    held.complete({101: old, 201: old});
+    await tester.pumpAndSettle();
+    expect(asked, [
+      [101],
+      [201],
+    ]);
+    final image = tester.widget<Image>(
+      find.descendant(
+        of: find.widgetWithText(CheckboxListTile, 'Browser'),
+        matching: find.byType(Image),
+      ),
+    );
+    // Image.memory with a cache size wraps its bytes in a ResizeImage.
+    final provider = (image.image as ResizeImage).imageProvider as MemoryImage;
+    expect(provider.bytes, fresh);
+  });
+
+  // The old list's answer could come after the new list but before its rows
+  // were built again: the rows still had the old ids, and the next request
+  // asked for those, holding back the new rows' icons.
+  testWidgets('an old answer before the new rows are built asks no old ids', (
+    tester,
+  ) async {
+    await tester.binding.setSurfaceSize(const Size(1000, 1800));
+    addTearDown(() => tester.binding.setSurfaceSize(null));
+    final icon = base64Decode(
+      'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==',
+    );
+    var lists = 0;
+    final held = Completer<Object?>();
+    final asked = <List<int>>[];
+    final messenger = tester.binding.defaultBinaryMessenger;
+    messenger.setMockMethodCallHandler(DesktopIntegration.channel, (
+      call,
+    ) async {
+      if (call.method == 'routingApplications') {
+        lists++;
+        // The old answer comes right after the new list, before a frame.
+        if (lists == 2) Timer.run(() => held.complete(<Object?, Object?>{}));
+        return [
+          {
+            'name': 'Browser',
+            'process': r'C:\Apps\browser.exe',
+            'iconId': lists * 100 + 1,
+          },
+        ];
+      }
+      if (call.method == 'routingApplicationIcons') {
+        final ids = [...((call.arguments as Map)['ids'] as List).cast<int>()];
+        asked.add(ids);
+        if (asked.length == 1) return held.future;
+        return {for (final id in ids) id: icon};
+      }
+      return null;
+    });
+    addTearDown(
+      () =>
+          messenger.setMockMethodCallHandler(DesktopIntegration.channel, null),
+    );
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(
+          body: SingleChildScrollView(
+            child: PerAppRoutingEditor(
+              settings: const TunnelSettings(
+                xrayTunEnabled: true,
+                perAppMode: 'bypass',
+              ),
+              windows: true,
+              onSave: (_) async {},
+            ),
+          ),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Add apps'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byTooltip('Refresh app list'));
+    await tester.pumpAndSettle();
+    expect(lists, 2);
+    expect(asked, [
+      [101],
+      [201],
+    ]);
+    expect(
+      find.descendant(
+        of: find.widgetWithText(CheckboxListTile, 'Browser'),
+        matching: find.byType(Image),
+      ),
+      findsOneWidget,
+    );
+  });
+
+  // A request that ran out of time behind a stalled icon came back without
+  // the icons the host had not begun, and a second such answer left them
+  // without icons for good.
+  testWidgets('icons the host did not reach in time are asked for again', (
+    tester,
+  ) async {
+    await tester.binding.setSurfaceSize(const Size(1000, 1800));
+    addTearDown(() => tester.binding.setSurfaceSize(null));
+    final icon = base64Decode(
+      'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==',
+    );
+    final asked = <List<int>>[];
+    final messenger = tester.binding.defaultBinaryMessenger;
+    messenger.setMockMethodCallHandler(DesktopIntegration.channel, (
+      call,
+    ) async {
+      if (call.method == 'routingApplications') {
+        return [
+          {'name': 'Browser', 'process': r'C:\Apps\browser.exe', 'iconId': 7},
+          {'name': 'Mail', 'process': r'C:\Apps\mail.exe', 'iconId': 8},
+        ];
+      }
+      if (call.method == 'routingApplicationIcons') {
+        final ids = [...((call.arguments as Map)['ids'] as List).cast<int>()];
+        asked.add(ids);
+        // Twice the host runs out of time: Browser's file was begun, Mail's
+        // was not. Then both come.
+        if (asked.length <= 2) {
+          return {
+            'unread': [8],
+          };
+        }
+        return {for (final id in ids) id: icon};
+      }
+      return null;
+    });
+    addTearDown(
+      () =>
+          messenger.setMockMethodCallHandler(DesktopIntegration.channel, null),
+    );
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(
+          body: SingleChildScrollView(
+            child: PerAppRoutingEditor(
+              settings: const TunnelSettings(
+                xrayTunEnabled: true,
+                perAppMode: 'bypass',
+              ),
+              windows: true,
+              onSave: (_) async {},
+            ),
+          ),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Add apps'));
+    await tester.pumpAndSettle();
+    // Browser, begun and not finished, is asked for once more; Mail, never
+    // begun, until it comes.
+    expect(asked, [
+      [7, 8],
+      [7, 8],
+      [8],
+    ]);
+    Finder rowIcon(String app) => find.descendant(
+      of: find.widgetWithText(CheckboxListTile, app),
+      matching: find.byType(Image),
+    );
+    expect(rowIcon('Mail'), findsOneWidget);
+    expect(rowIcon('Browser'), findsNothing);
+  });
+
+  // The app list scrolls inside the routing page, which scrolls below a bar.
+  // A row was measured against its own list only: a row hidden under the bar
+  // still counted as in view and came before the rows that were.
+  testWidgets('icons go to the rows in view when the page scrolls the list', (
+    tester,
+  ) async {
+    await tester.binding.setSurfaceSize(const Size(1000, 900));
+    addTearDown(() => tester.binding.setSurfaceSize(null));
+    final icon = base64Decode(
+      'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==',
+    );
+    String name(int index) => 'App ${index.toString().padLeft(3, '0')}';
+    final held = Completer<Object?>();
+    final asked = <List<int>>[];
+    final messenger = tester.binding.defaultBinaryMessenger;
+    messenger.setMockMethodCallHandler(DesktopIntegration.channel, (
+      call,
+    ) async {
+      if (call.method == 'routingApplications') {
+        return [
+          for (var index = 0; index < 40; index++)
+            {
+              'name': name(index),
+              'process': 'C:\\Apps\\app$index.exe',
+              'iconId': 1000 + index,
+            },
+        ];
+      }
+      if (call.method == 'routingApplicationIcons') {
+        final ids = [...((call.arguments as Map)['ids'] as List).cast<int>()];
+        asked.add(ids);
+        if (asked.length == 1) return held.future;
+        return {for (final id in ids) id: icon};
+      }
+      return null;
+    });
+    addTearDown(
+      () =>
+          messenger.setMockMethodCallHandler(DesktopIntegration.channel, null),
+    );
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(
+          appBar: AppBar(title: const Text('Routing')),
+          body: SingleChildScrollView(
+            child: Column(
+              children: [
+                PerAppRoutingEditor(
+                  settings: const TunnelSettings(
+                    xrayTunEnabled: true,
+                    perAppMode: 'bypass',
+                  ),
+                  windows: true,
+                  onSave: (_) async {},
+                ),
+                const SizedBox(height: 1200),
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Add apps'));
+    await tester.pumpAndSettle();
+    expect(asked, hasLength(1));
+    Rect row(int id) =>
+        tester.getRect(find.widgetWithText(CheckboxListTile, name(id - 1000)));
+    final viewTop = tester
+        .getRect(find.byType(SingleChildScrollView).first)
+        .top;
+    // The page scrolls until the list's first row is just under the bar, on
+    // the screen but out of view.
+    final page = tester.state<ScrollableState>(find.byType(Scrollable).first);
+    final first = row(1000);
+    page.position.jumpTo(
+      page.position.pixels + first.top - (viewTop - first.height - 4),
+    );
+    await tester.pump();
+    expect(row(1000).bottom, lessThan(viewTop));
+    expect(row(1000).bottom, greaterThan(0));
+    // The host did not reach any of them in time: they are asked for again,
+    // the rows in view first.
+    held.complete({'unread': asked.first});
+    await tester.pumpAndSettle();
+    expect(asked, hasLength(2));
+    expect(row(asked[1].first).bottom, greaterThan(viewTop));
+    expect(asked[1].indexOf(1000), greaterThan(asked[1].indexOf(1001)));
+  });
+
   // A rule with the programs its app starts is that app's rule too: the app
   // list showed the app as not listed beside it.
   testWidgets('an app listed with the programs it starts shows as listed', (
@@ -4327,28 +4919,31 @@ void main() {
 
   // Only the editor's own draft has a mode the editor set; a profile that
   // brings an active mode without an app is not one to load.
-  test('only the editor draft is asked for an app; an empty profile is invalid', () {
-    const empty = PerAppProfile('linux', 'bypass', []);
-    expect(
-      empty.validationErrorFor(const TunnelSettings(), edited: true),
-      'Add at least one app, or set the mode to Off.',
-    );
-    final invalid = lookupAppLocalizations(
-      const Locale('en'),
-    ).perAppInvalidProfile;
-    expect(empty.validationErrorFor(const TunnelSettings()), invalid);
-    expect(empty.validationError, invalid);
-    expect(
-      () => PerAppProfile.decode(
-        '{"format":"elarni-per-app","version":1,"platform":"linux",'
-        '"mode":"bypass","processes":[]}',
-        platform: 'linux',
-      ),
-      throwsA(
-        isA<FormatException>().having((e) => e.message, 'message', invalid),
-      ),
-    );
-  });
+  test(
+    'only the editor draft is asked for an app; an empty profile is invalid',
+    () {
+      const empty = PerAppProfile('linux', 'bypass', []);
+      expect(
+        empty.validationErrorFor(const TunnelSettings(), edited: true),
+        'Add at least one app, or set the mode to Off.',
+      );
+      final invalid = lookupAppLocalizations(
+        const Locale('en'),
+      ).perAppInvalidProfile;
+      expect(empty.validationErrorFor(const TunnelSettings()), invalid);
+      expect(empty.validationError, invalid);
+      expect(
+        () => PerAppProfile.decode(
+          '{"format":"elarni-per-app","version":1,"platform":"linux",'
+          '"mode":"bypass","processes":[]}',
+          platform: 'linux',
+        ),
+        throwsA(
+          isA<FormatException>().having((e) => e.message, 'message', invalid),
+        ),
+      );
+    },
+  );
 
   testWidgets(
     'Details of unidentified traffic says nothing of letter case or started programs',

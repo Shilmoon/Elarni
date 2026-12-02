@@ -4,6 +4,16 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
 
 ## Unreleased
 
+### Fixed
+
+- On Windows the app list of Per-app routing comes without waiting for the apps' icons, which
+  follow it, the rows on screen first. On a PC with about 180 programs, Windows took 1.6 s to send
+  the list and now takes about 0.6 s; in the same test the first nine rows' icons took 0.05-0.1 s
+  more. Elarni keeps up to 8 MB of the icons it has read until it quits.
+- "Add to list" in Recent connections asks for the one program's rule instead of reading the
+  whole app list again. On Windows, while the list was still loading, it saved the program's
+  path of that one version, which an update replaces.
+
 ## 0.6.6 - 2026-11-30
 
 ### Changed
