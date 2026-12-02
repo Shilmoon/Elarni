@@ -34,9 +34,11 @@ Future<int> freePort() async {
     try {
       final tcp = await ServerSocket.bind(InternetAddress.loopbackIPv4, port);
       await tcp.close();
+      // Without address reuse: a socket that shares the port would bind beside its holder.
       final udp = await RawDatagramSocket.bind(
         InternetAddress.loopbackIPv4,
         port,
+        reuseAddress: false,
       );
       udp.close();
       return port;

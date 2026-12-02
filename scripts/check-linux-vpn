@@ -119,8 +119,8 @@ class Core:
             raise AssertionError('Core survived its owner pipe closing')
 
 
-def dns_packet(kind):
-    labels = b''.join(bytes([len(label)]) + label.encode() for label in 'fixture.elarni.test'.split('.')) + b'\0'
+def dns_packet(kind, name='fixture.elarni.test'):
+    labels = b''.join(bytes([len(label)]) + label.encode() for label in name.split('.')) + b'\0'
     return struct.pack('!HHHHHH', 4123, 0x100, 1, 0, 0, 0) + labels + struct.pack('!HH', kind, 1)
 
 
@@ -184,9 +184,11 @@ def peer_main(core, protocol='vless'):
         if family == socket.AF_INET6: server.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 1)
         server.bind((address, 18082))
         threading.Thread(target=udp, args=(server,), daemon=True).start()
-    for port, profile in ((53, False), (15353, True)):
-        server = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        server.bind(('0.0.0.0', port))
+    for family, address, port, profile in ((socket.AF_INET, '0.0.0.0', 53, False), (socket.AF_INET6, '::', 53, False),
+                                           (socket.AF_INET, '0.0.0.0', 15353, True)):
+        server = socket.socket(family, socket.SOCK_DGRAM)
+        if family == socket.AF_INET6: server.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 1)
+        server.bind((address, port))
         threading.Thread(target=dns, args=(server, profile), daemon=True).start()
     upstream = Core(core)
     upstream.request('runXrayFromJson', {'configJSON': json.dumps({
@@ -288,12 +290,12 @@ def check_udp(address, expected='proxy'):
         assert client.recv(65536) == expected.encode()+b':elarni-udp-fixture', 'UDP used the wrong path'
 
 
-def check_dns(address, kind, client=None):
+def check_dns(address, kind, client=None, name='fixture.elarni.test'):
     family = socket.AF_INET if ':' not in address else socket.AF_INET6
     if client is None:
         with socket.socket(family, socket.SOCK_DGRAM) as client:
-            return check_dns(address, kind, client)
-    packet = dns_packet(kind)
+            return check_dns(address, kind, client, name)
+    packet = dns_packet(kind, name)
     client.settimeout(3)
     client.sendto(packet, (address, 53))
     answer = client.recv(65536)
@@ -478,20 +480,50 @@ def isolated_main(core, selected, protocol='vless'):
                                'add chain inet elarnifixturect out { type filter hook output priority 0; policy accept; }\n'
                                'add rule inet elarnifixturect out ct state new accept\n',text=True,check=True)
                 try:
-                    with socket.socket(socket.AF_INET,socket.SOCK_DGRAM) as kept:
-                        kept.bind(('0.0.0.0',0))
-                        def lookup(path):
-                            before=counts()
-                            try: check_dns(PEER4,1,kept)
-                            except TimeoutError: raise AssertionError('A lookup from a kept socket got no answer '+path) from None
-                            after=counts()
-                            used,unused=('profileDNS','physicalDNS') if path=='in the tunnel' else ('physicalDNS','profileDNS')
-                            assert after[used]==before[used]+1 and after[unused]==before[unused], \
-                                'A lookup from a kept socket '+path+' used the wrong resolver: '+json.dumps(after)
-                        lookup('before Connect')
+                    with ExitStack() as sockets:
+                        def kept_sockets():
+                            pair = []
+                            for family, address in ((socket.AF_INET, '0.0.0.0'), (socket.AF_INET6, '::')):
+                                kept = sockets.enter_context(socket.socket(family, socket.SOCK_DGRAM))
+                                kept.bind((address, 0)); pair.append(kept)
+                            return pair
+                        asked = iter(range(1000))
+                        def lookup(path, pair, retry=0):
+                            for kept, address, kind in zip(pair, (PEER4, PEER6), (1, 28)):
+                                # A name of its own: the tunnel's DNS answers one it was asked before
+                                # from its cache, without the profile resolver.
+                                name = 'kept%d.elarni.test' % next(asked)
+                                before=counts()
+                                deadline=time.monotonic()+retry
+                                while True:
+                                    # The guard drops a lookup the redirect has not taken yet (EPERM):
+                                    # in the moment between a restored table and the reset after it.
+                                    try: check_dns(address,kind,kept,name); break
+                                    except PermissionError:
+                                        if time.monotonic()>deadline: raise AssertionError('A lookup from a kept socket was dropped '+(path or 'while the table was missing')) from None
+                                        time.sleep(.05)
+                                    except TimeoutError: raise AssertionError('A lookup from a kept socket got no answer '+(path or 'while the table was missing')) from None
+                                after=counts()
+                                if path is None: continue
+                                used,unused=('profileDNS','physicalDNS') if path=='in the tunnel' else ('physicalDNS','profileDNS')
+                                assert after[used]==before[used]+1 and after[unused]==before[unused], \
+                                    'A lookup to '+address+' from a kept socket '+path+' used the wrong resolver: '+json.dumps(before)+' -> '+json.dumps(after)
+                        kept=kept_sockets()
+                        lookup('before Connect',kept)
                         for _ in range(2):
-                            owner.request('runVPN',options); lookup('in the tunnel')
-                            owner.request('stopVPN',{}); wait_clean(); lookup('after a stop')
+                            ready=owner.request('runVPN',options); lookup('in the tunnel',kept)
+                            # A firewall service deletes the table: sockets that first ask now go out
+                            # until the keeper puts it back, and the restore resets them. (A kept
+                            # socket's redirected entry is left alone: without a NAT chain the kernel
+                            # does not translate it, and the answer to the untranslated lookup is lost.)
+                            run('nft','delete','table','inet',ready['adapter'])
+                            late=kept_sockets(); lookup(None,late,retry=2)
+                            deadline=time.monotonic()+5
+                            while subprocess.run(['nft','list','table','inet',ready['adapter']],capture_output=True).returncode:
+                                assert time.monotonic()<deadline, 'The firewall was not put back'
+                                time.sleep(.05)
+                            lookup('in the tunnel',kept,retry=2); lookup('in the tunnel',late,retry=2)
+                            owner.request('stopVPN',{}); wait_clean(); lookup('after a stop',kept); lookup('after a stop',late)
                 finally:
                     subprocess.run(['nft','delete','table','inet','elarnifixturect'],capture_output=True)
                 owner.close()
@@ -518,8 +550,8 @@ def isolated_main(core, selected, protocol='vless'):
                 check_http(address,expected); check_udp(address,expected)
             if case not in ('exclusions',):
                 before = counts()
-                # The peer's port 53 answers only over IPv4: a lookup to PEER6 is answered only if
-                # the tunnel takes it (the IPv6 side of the DNS redirect).
+                # A lookup to PEER6 that passed the tunnel by reaches the peer's port 53 and counts as
+                # physical (the IPv6 side of the DNS redirect).
                 for address in (STUB_DNS,PEER4,PEER6):
                     print(case+': testing DNS '+address,flush=True)
                     for kind in (1,28): check_dns(address,kind)

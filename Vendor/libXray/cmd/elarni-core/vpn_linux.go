@@ -1005,7 +1005,7 @@ func linuxWorker(ctx context.Context, input io.Reader, output io.Writer) (code i
 	// into it, as without a gate; so they do where a strict reverse-path filter would drop the kept
 	// ones' replies. This holds for the whole tunnel: a reload keeps the firewall. command.Network
 	// stays as the supervisor sent it, which a reload's network is compared with.
-	network.KeepOlder = xray.HasPerAppGate(string(config)) && !linuxStrictReversePath(os.ReadFile, linuxKeptInterfaces(network.Mark, network.Name)) &&
+	network.KeepOlder = xray.HasPerAppGate(string(config)) && !linuxStrictReversePath(os.ReadFile, linuxKeptInterfaces(network.Mark, network.Name, network.Table)) &&
 		linuxResetsConnections()
 	if network.KeepOlder {
 		// Before the firewall goes in: those it keeps from the start.
@@ -1138,6 +1138,8 @@ func linuxWorker(ctx context.Context, input io.Reader, output io.Writer) (code i
 				if !slices.Equal(others, dns.others) && nft(network.otherVPNUpdate(others)) == nil {
 					dns.others = others
 					log.Record(&log.GeneralMessage{Severity: log.Severity_Info, Content: linuxDNSLine(dns)})
+					// A lookup that left through a device no VPN's any more kept that path.
+					network.forgetDNSFlowsOrWarn(true, dns)
 				}
 			}
 			if sleep.resumed() {
@@ -1215,22 +1217,38 @@ func linuxStrictReversePath(read func(string) ([]byte, error), ifaces []string) 
 
 // linuxKeptInterfaces names the interfaces connections kept outside the tunnel can use: the one
 // marked IPv4 sockets leave by. Without an IPv4 default path (an IPv6-only host, or one with only
-// specific routes) kept IPv4 connections can use any interface a route names, so every one that is
-// up counts but loopback and the tunnel's own; counting the physical one as strict turned keeping
-// off for nothing.
-func linuxKeptInterfaces(mark uint32, tunnel string) []string {
+// specific routes) a kept IPv4 connection takes the route to its address, so the interfaces of the
+// IPv4 routes count, of any table but the local one and the tunnel's (table), and but loopback and
+// the tunnel. One with no IPv4 route carries no kept IPv4 connection. Counting the physical one as
+// strict turned keeping off for nothing; so did a strict interface with only IPv6.
+func linuxKeptInterfaces(mark uint32, tunnel string, table int) []string {
 	if name := linuxPhysicalName(mark); name != "" {
 		return []string{name}
 	}
-	links, err := netlink.LinkList()
+	routes, err := netlink.RouteListFiltered(netlink.FAMILY_V4, &netlink.Route{Table: unix.RT_TABLE_UNSPEC}, netlink.RT_FILTER_TABLE)
 	if err != nil {
 		return []string{""}
 	}
 	names := []string{}
-	for _, link := range links {
+	add := func(index int) {
+		link, err := netlink.LinkByIndex(index)
+		if err != nil {
+			return
+		}
 		attributes := link.Attrs()
-		if attributes.Flags&net.FlagUp != 0 && attributes.Flags&net.FlagLoopback == 0 && attributes.Name != tunnel {
+		if attributes.Flags&net.FlagUp != 0 && attributes.Flags&net.FlagLoopback == 0 && attributes.Name != tunnel && !slices.Contains(names, attributes.Name) {
 			names = append(names, attributes.Name)
+		}
+	}
+	for _, route := range routes {
+		if route.Table == unix.RT_TABLE_LOCAL || route.Table == table {
+			continue
+		}
+		if route.LinkIndex > 0 {
+			add(route.LinkIndex)
+		}
+		for _, hop := range route.MultiPath {
+			add(hop.LinkIndex)
 		}
 	}
 	return names

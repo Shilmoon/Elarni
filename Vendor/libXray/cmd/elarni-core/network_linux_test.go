@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net"
 	"net/netip"
 	"os"
@@ -161,8 +162,8 @@ func TestLinuxInboundRepliesFollowWhereTheConnectionBegan(t *testing.T) {
 		if strings.Count(script, "ct direction reply") != 2 || strings.Count(script, fmt.Sprintf("ct mark { 0, %d } ct direction reply", linuxOlderFlow)) != 2 {
 			t.Fatalf("a reply-direction rule is not limited to older connections:\n%s", script)
 		}
-		// Replies are marked only where the setting asks for it.
-		if without := network.firewall(protected, false, linuxDNS{}); strings.Contains(without, "inbound") || strings.Contains(without, " ct ") {
+		// Replies are marked only where the setting asks for it. (dns_guard reads ct status, no mark.)
+		if without := network.firewall(protected, false, linuxDNS{}); strings.Contains(without, "inbound") || strings.Contains(without, " ct mark ") {
 			t.Fatalf("inbound replies are marked without the setting:\n%s", without)
 		}
 	}
@@ -183,11 +184,11 @@ func TestLinuxFirewallMarksEachChain(t *testing.T) {
 		keepOlder bool
 		want      []string
 	}{
-		{nil, false, false, []string{"elarni dns"}},
-		{[]netip.Prefix{netip.MustParsePrefix("0.0.0.0/0")}, false, false, []string{"elarni dns", "elarni guard", "elarni forward_guard"}},
-		{[]netip.Prefix{netip.MustParsePrefix("0.0.0.0/0")}, true, false, []string{"elarni inbound", "elarni inbound_reply", "elarni dns", "elarni guard", "elarni forward_guard"}},
-		{nil, false, true, []string{"elarni older_in", "elarni older", "elarni dns"}},
-		{[]netip.Prefix{netip.MustParsePrefix("0.0.0.0/0")}, true, true, []string{"elarni inbound", "elarni inbound_reply", "elarni older_in", "elarni older", "elarni dns", "elarni guard", "elarni forward_guard"}},
+		{nil, false, false, []string{"elarni dns", "elarni dns_guard"}},
+		{[]netip.Prefix{netip.MustParsePrefix("0.0.0.0/0")}, false, false, []string{"elarni dns", "elarni dns_guard", "elarni guard", "elarni forward_guard"}},
+		{[]netip.Prefix{netip.MustParsePrefix("0.0.0.0/0")}, true, false, []string{"elarni inbound", "elarni inbound_reply", "elarni dns", "elarni dns_guard", "elarni guard", "elarni forward_guard"}},
+		{nil, false, true, []string{"elarni older_in", "elarni older", "elarni dns", "elarni dns_guard"}},
+		{[]netip.Prefix{netip.MustParsePrefix("0.0.0.0/0")}, true, true, []string{"elarni inbound", "elarni inbound_reply", "elarni older_in", "elarni older", "elarni dns", "elarni dns_guard", "elarni guard", "elarni forward_guard"}},
 	} {
 		network := linuxNetwork{Name: "rv0123456789ab", Mark: 0x52562ee1, DNSPort: 35123, KeepOlder: test.keepOlder}
 		script := network.firewall(test.protected, test.inbound, linuxDNS{})
@@ -363,6 +364,63 @@ func TestLinuxStrictReversePathTakesTheHigherValue(t *testing.T) {
 		if got := linuxStrictReversePath(read, names); got != test.want {
 			t.Errorf("all %q, interfaces %v: strict %t, want %t", test.all, test.ifaces, got, test.want)
 		}
+	}
+}
+
+// Review of the stress-run fix: without an IPv4 default path every interface that was up counted,
+// so a strict one with only IPv6 turned keeping off for a loose IPv4 uplink. Only the interfaces
+// of IPv4 routes count, of any table but the local one and the tunnel's.
+func TestLinuxKeptInterfacesAreThoseOfIPv4RoutesInANamespace(t *testing.T) {
+	runtime.LockOSThread()
+	if err := unix.Unshare(unix.CLONE_NEWNET); err != nil {
+		t.Skip("a private network namespace needs root:", err)
+	}
+	if lo, err := netlink.LinkByName("lo"); err != nil || netlink.LinkSetUp(lo) != nil {
+		t.Fatal("loopback:", err)
+	}
+	const tunnel, table = "rvtunnel", 12345
+	for _, link := range []struct {
+		name, address string
+		up            bool
+		table         int
+	}{
+		{"uplink", "10.98.0.1/24", true, 0}, // only a specific route, no default
+		{"v6only", "fd11::1/128", true, 0},
+		{"down9", "10.97.0.1/24", false, 0},
+		{"other", "10.96.0.1/32", true, 200}, // another VPN's table
+		{tunnel, "10.95.0.1/24", true, 0},
+		{"intable", "10.94.0.1/32", true, table},
+	} {
+		attrs := netlink.NewLinkAttrs()
+		attrs.Name = link.name
+		if err := netlink.LinkAdd(&netlink.Dummy{LinkAttrs: attrs}); err != nil {
+			t.Fatal(err)
+		}
+		created, err := netlink.LinkByName(link.name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		address, _ := netlink.ParseAddr(link.address)
+		address.Flags = unix.IFA_F_NODAD
+		if err := netlink.AddrAdd(created, address); err != nil {
+			t.Fatal(link.name, err)
+		}
+		if link.up {
+			if err := netlink.LinkSetUp(created); err != nil {
+				t.Fatal(link.name, err)
+			}
+		}
+		if link.table != 0 {
+			_, destination, _ := net.ParseCIDR("0.0.0.0/0")
+			if err := netlink.RouteAdd(&netlink.Route{Dst: destination, LinkIndex: created.Attrs().Index, Table: link.table, Scope: netlink.SCOPE_LINK}); err != nil {
+				t.Fatal(link.name, err)
+			}
+		}
+	}
+	got := linuxKeptInterfaces(0x52560000|table, tunnel, table)
+	slices.Sort(got)
+	if want := []string{"other", "uplink"}; !slices.Equal(got, want) {
+		t.Fatalf("kept interfaces %v, want %v", got, want)
 	}
 }
 
@@ -558,6 +616,217 @@ func TestLinuxLookupsThroughAnotherVPNInANamespace(t *testing.T) {
 	}
 }
 
+// D1 of the stress run 2026-12-01 and its review: the DNS redirect is NAT, decided at a flow's first
+// packet, so a socket that keeps asking keeps the path of its first lookup. Each kept socket here
+// asked before the firewall, beside a firewall that has conntrack on: until its entry is gone the
+// guard drops its lookups instead of letting them out (also while the table was missing, or
+// through a device that is no other VPN's any more); then they reach the tunnel, IPv6 and a
+// source the computer owns by a local route too. A loopback resolver's own translation survives,
+// and after a stop, also of a table someone else deleted, the lookups go out again.
+func TestLinuxKeptDNSSocketsFollowTheRedirectInANamespace(t *testing.T) {
+	runtime.LockOSThread()
+	if err := unix.Unshare(unix.CLONE_NEWNET); err != nil {
+		t.Skip("a private network namespace needs root:", err)
+	}
+	lo, err := netlink.LinkByName("lo")
+	if err != nil || netlink.LinkSetUp(lo) != nil {
+		t.Fatal("loopback:", err)
+	}
+	network, err := reserveLinuxNetwork()
+	if errors.Is(err, errLinuxFirewallUnavailable) {
+		t.Skip("nftables is not installed")
+	} else if err != nil {
+		t.Fatal(err)
+	}
+	if network.NoIPv6 {
+		t.Skip("IPv6 is off")
+	}
+	defer network.cleanup()
+	// Links that carry nothing; a counter sees what leaves through them.
+	for name, addresses := range map[string][]string{"eth9": {"10.98.0.1/24", "fd98::1/64"}, "wg9": {"10.99.0.1/24"}} {
+		attrs := netlink.NewLinkAttrs()
+		attrs.Name = name
+		if err := netlink.LinkAdd(&netlink.Dummy{LinkAttrs: attrs}); err != nil {
+			t.Fatal(err)
+		}
+		link, err := netlink.LinkByName(name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, address := range addresses {
+			parsed, _ := netlink.ParseAddr(address)
+			parsed.Flags = unix.IFA_F_NODAD
+			if err := netlink.AddrAdd(link, parsed); err != nil {
+				t.Fatal(name, address, err)
+			}
+		}
+		if err := netlink.LinkSetUp(link); err != nil {
+			t.Fatal(name, err)
+		}
+	}
+	// AnyIP: the computer owns 10.214.0.0/24 by a local route, without an address on a link.
+	_, anyIP, _ := net.ParseCIDR("10.214.0.0/24")
+	if err := netlink.RouteAdd(&netlink.Route{Dst: anyIP, LinkIndex: lo.Attrs().Index, Table: unix.RT_TABLE_LOCAL, Type: unix.RTN_LOCAL, Scope: netlink.SCOPE_HOST}); err != nil {
+		t.Fatal(err)
+	}
+	// Conntrack on before Connect, as with ufw, firewalld or Docker; and a loopback resolver with a
+	// translation of its own, which the redirect leaves alone.
+	if err := nft("add table inet fixture\n" +
+		"add counter inet fixture eth9\nadd counter inet fixture wg9\n" +
+		"add chain inet fixture out { type filter hook output priority 0; policy accept; }\n" +
+		"add rule inet fixture out ct state new accept\n" +
+		"add chain inet fixture post { type filter hook postrouting priority 100; policy accept; }\n" +
+		"add rule inet fixture post oifname \"eth9\" udp dport 53 counter name \"eth9\"\n" +
+		"add rule inet fixture post oifname \"wg9\" udp dport 53 counter name \"wg9\"\n" +
+		"add table ip fixturenat\n" +
+		"add chain ip fixturenat out { type nat hook output priority -110; policy accept; }\n" +
+		"add rule ip fixturenat out ip daddr 127.0.0.2 udp dport 53 dnat to 127.0.0.2:14553\n"); err != nil {
+		t.Fatal(err)
+	}
+	defer nft("delete table inet fixture\ndelete table ip fixturenat\n")
+	left := func(link string) int {
+		t.Helper()
+		output, err := exec.Command(linuxTool("nft"), "list", "counter", "inet", "fixture", link).Output()
+		if err != nil {
+			t.Fatal(err)
+		}
+		fields := strings.Fields(string(output[strings.Index(string(output), "packets"):]))
+		count, err := strconv.Atoi(fields[1])
+		if err != nil {
+			t.Fatal(string(output))
+		}
+		return count
+	}
+	listen := func(network, address string) *net.UDPConn {
+		t.Helper()
+		conn, err := net.ListenUDP(network, net.UDPAddrFromAddrPort(netip.MustParseAddrPort(address)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { conn.Close() })
+		return conn
+	}
+	elarni4 := listen("udp4", fmt.Sprintf("127.0.0.1:%d", network.DNSPort))
+	elarni6 := listen("udp6", fmt.Sprintf("[::1]:%d", network.DNSPort))
+	type kept struct {
+		conn     *net.UDPConn
+		resolver string
+	}
+	sockets := map[string]kept{
+		"ipv4":  {listen("udp4", "0.0.0.0:0"), "10.98.0.53:53"},
+		"ipv6":  {listen("udp6", "[::]:0"), "[fd98::53]:53"},
+		"anyip": {listen("udp4", "10.214.0.10:0"), "10.98.0.53:53"},
+		"vpn":   {listen("udp4", "0.0.0.0:0"), "10.99.0.53:53"},
+		"late4": {listen("udp4", "0.0.0.0:0"), "10.98.0.53:53"},
+		"late6": {listen("udp6", "[::]:0"), "[fd98::53]:53"},
+	}
+	sent := 0
+	// path sends one lookup from the kept socket and says where it went: "tunnel", a link, or
+	// "dropped" (the guard's drop fails the send with EPERM).
+	path := func(name string) string {
+		t.Helper()
+		socket := sockets[name]
+		sent++
+		query := fmt.Sprintf("%s %d", name, sent)
+		eth9, wg9 := left("eth9"), left("wg9")
+		if _, err := socket.conn.WriteToUDPAddrPort([]byte(query), netip.MustParseAddrPort(socket.resolver)); errors.Is(err, unix.EPERM) {
+			return "dropped"
+		} else if err != nil {
+			t.Fatal(name, err)
+		}
+		elarni := elarni4
+		if strings.HasPrefix(socket.resolver, "[") {
+			elarni = elarni6
+		}
+		received := make([]byte, 64)
+		elarni.SetReadDeadline(time.Now().Add(300 * time.Millisecond))
+		if n, _, err := elarni.ReadFromUDP(received); err == nil {
+			if string(received[:n]) != query {
+				t.Fatalf("the tunnel's DNS got %q, want %q", received[:n], query)
+			}
+			return "tunnel"
+		}
+		switch {
+		case left("eth9") > eth9:
+			return "eth9"
+		case left("wg9") > wg9:
+			return "wg9"
+		}
+		return "dropped"
+	}
+	expect := func(when string, want map[string]string) {
+		t.Helper()
+		for _, name := range slices.Sorted(maps.Keys(want)) {
+			if got := path(name); got != want[name] {
+				t.Errorf("%s: the %s socket's lookup went to %s, want %s", when, name, got, want[name])
+			}
+		}
+	}
+	expect("before the firewall", map[string]string{"ipv4": "eth9", "ipv6": "eth9", "anyip": "eth9", "vpn": "wg9"})
+	dns := linuxDNS{others: []string{"wg9"}}
+	if err := nft(network.firewall(nil, false, dns)); err != nil {
+		t.Fatal(err)
+	}
+	expect("with the firewall, before the reset", map[string]string{"ipv4": "dropped", "ipv6": "dropped", "anyip": "dropped", "vpn": "wg9"})
+	// The loopback resolver's lookup is in flight while the flows are reset: its answer arrives.
+	resolver := listen("udp4", "127.0.0.2:14553")
+	client, err := net.DialUDP("udp4", nil, net.UDPAddrFromAddrPort(netip.MustParseAddrPort("127.0.0.2:53")))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+	if _, err := client.Write([]byte("loopback")); err != nil {
+		t.Fatal(err)
+	}
+	question := make([]byte, 64)
+	resolver.SetReadDeadline(time.Now().Add(2 * time.Second))
+	n, asker, err := resolver.ReadFromUDPAddrPort(question)
+	if err != nil {
+		t.Fatal("the loopback resolver got no lookup:", err)
+	}
+	if err := network.forgetDNSFlows(true, dns); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := resolver.WriteToUDPAddrPort(question[:n], asker); err != nil {
+		t.Fatal(err)
+	}
+	client.SetReadDeadline(time.Now().Add(2 * time.Second))
+	if _, err := client.Read(question); err != nil {
+		t.Error("the loopback resolver's answer was lost to the reset:", err)
+	}
+	expect("after the reset", map[string]string{"ipv4": "tunnel", "ipv6": "tunnel", "anyip": "tunnel", "vpn": "wg9"})
+	// wg9 is no VPN's device any more: its kept lookup is the tunnel's once its flow is reset.
+	if err := nft(network.otherVPNUpdate(nil)); err != nil {
+		t.Fatal(err)
+	}
+	dns.others = nil
+	expect("after the other VPN left, before the reset", map[string]string{"vpn": "dropped"})
+	if err := network.forgetDNSFlows(true, dns); err != nil {
+		t.Fatal(err)
+	}
+	expect("after the other VPN left", map[string]string{"vpn": "tunnel"})
+	// A firewall service deleted the table: new lookups go out until the keeper puts it back, and
+	// the restore resets them. (A redirected socket's entry keeps its translation, which the kernel
+	// applies again once a NAT chain is back.)
+	if err := nft("delete table inet " + network.Name + "\n"); err != nil {
+		t.Fatal(err)
+	}
+	expect("while the table is missing", map[string]string{"late4": "eth9", "late6": "eth9"})
+	if err := network.restoreFirewall(nil, dns); err != nil {
+		t.Fatal(err)
+	}
+	expect("after the restore", map[string]string{"ipv4": "tunnel", "ipv6": "tunnel", "late4": "tunnel", "late6": "tunnel"})
+	// A stop after someone else deleted the table: the redirected lookups go out, not to a
+	// listener that is gone.
+	if err := nft("delete table inet " + network.Name + "\n"); err != nil {
+		t.Fatal(err)
+	}
+	if err := network.cleanup(); err != nil {
+		t.Fatal(err)
+	}
+	expect("after the stop", map[string]string{"ipv4": "eth9", "ipv6": "eth9", "anyip": "eth9"})
+}
+
 // Beside a systemd-resolved that asks plainly its stub answers itself, like any loopback resolver.
 func TestLinuxResolvedStubAnswersItselfInANamespace(t *testing.T) {
 	runtime.LockOSThread()
@@ -702,6 +971,7 @@ func TestLinuxFirewallIsPutBackAfterAFlush(t *testing.T) {
 		{"delete chain inet " + network.Name + " inbound_reply\n", firewallIncomplete},
 		{"delete chain inet " + network.Name + " older\n", firewallIncomplete},
 		{"flush chain inet " + network.Name + " forward_guard\n", firewallIncomplete},
+		{"delete chain inet " + network.Name + " dns_guard\n", firewallIncomplete},
 		{"flush ruleset\n", firewallMissing},
 	} {
 		if err := nft(removal.script); err != nil {
