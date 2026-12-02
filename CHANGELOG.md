@@ -12,6 +12,9 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
   a network that stays up are kept; those on a network that stopped answering end within about
   6 seconds. On macOS and the iPhone this starts after the 6 seconds the app lets a new network
   settle.
+- With mux turned on for a server, new connections after a network change open a new server
+  connection instead of waiting on the old one, which the change may have left dead; connections
+  already open stay on the old one until they end.
 
 ## 0.6.6 - 2026-11-30
 
