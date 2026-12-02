@@ -69,11 +69,36 @@ type sendErrors struct {
 	networkChangeSince atomic.Int64
 	// grace is networkChangeGrace when the connection was set up.
 	grace time.Duration
+	// hold, when set (SetNetworkGapHold), reports a known gap without any network: past grace, such a
+	// failure stays transient while it lasts, and the idle timeout ends a connection whose gap does not end.
+	hold atomic.Pointer[func() bool]
+	// holdChecked is the monotonic time hold last ran, holdAnswer what it said; it runs at most once per
+	// holdRecheck, from the send path.
+	holdChecked atomic.Int64
+	holdAnswer  atomic.Bool
+}
+
+// holdRecheck is how long an answer of a network gap hold stands.
+const holdRecheck = time.Second
+
+// held reports whether the hold, if any, says the network is gone for now.
+func (s *sendErrors) held(now int64) bool {
+	hold := s.hold.Load()
+	if hold == nil {
+		return false
+	}
+	if checked := s.holdChecked.Load(); checked != 0 && now-checked < int64(holdRecheck) {
+		return s.holdAnswer.Load()
+	}
+	answer := (*hold)()
+	s.holdAnswer.Store(answer)
+	s.holdChecked.Store(now)
+	return answer
 }
 
 // transient reports whether a send that failed with err loses only its packet: a full socket or
 // interface queue (ENOBUFS), or a lost interface, route or local address once the handshake is
-// complete, until the streak of such failures is grace old.
+// complete, until the streak of such failures is grace old or, past it, while a hold reports a gap.
 func (s *sendErrors) transient(err error) bool {
 	if isNoBufferSpaceErr(err) {
 		return true
@@ -87,7 +112,7 @@ func (s *sendErrors) transient(err error) bool {
 		s.networkChangeSince.Store(now)
 		return true
 	}
-	return time.Duration(now-since) < s.grace
+	return time.Duration(now-since) < s.grace || s.held(now)
 }
 
 // sent ends a streak of failed sends.

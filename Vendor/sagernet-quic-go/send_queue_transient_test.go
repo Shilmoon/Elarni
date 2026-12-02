@@ -307,3 +307,67 @@ func TestDirectWritesEndAfterTheFirstPacketOfTheInitialSize(t *testing.T) {
 		})
 	}
 }
+
+// Elarni: a gap without any network (Wi-Fi gone, mobile data not up yet) outlasted the grace, and the next
+// failed send closed a connection that the next network would have carried on. While the connection's hold
+// reports the gap, failures past the grace stay transient; the hold runs at most once a second.
+func TestSendErrorsHoldKeepsAKnownGapTransientPastTheGrace(t *testing.T) {
+	err := sendErr(networkChangeErrnos[0])
+	errs := &sendErrors{} // no grace
+	errs.handshakeComplete.Store(true)
+	var gap atomic.Bool
+	gap.Store(true)
+	var calls atomic.Int32
+	hold := func() bool { calls.Add(1); return gap.Load() }
+	errs.hold.Store(&hold)
+	for range 10 {
+		if !errs.transient(err) {
+			t.Fatal("failure during a known gap not dropped")
+		}
+	}
+	if n := calls.Load(); n != 1 {
+		t.Fatalf("hold ran %d times within a second, want 1", n)
+	}
+	gap.Store(false)
+	errs.holdChecked.Store(0) // as if its answer had expired
+	if errs.transient(err) {
+		t.Fatal("failure past the grace dropped once the gap ended")
+	}
+}
+
+// Control: a hold does not keep a dial whose handshake cannot be sent.
+func TestSendErrorsHoldLeavesHandshakeFailuresFatal(t *testing.T) {
+	errs := &sendErrors{grace: time.Hour}
+	hold := func() bool { return true }
+	errs.hold.Store(&hold)
+	if errs.transient(sendErr(networkChangeErrnos[0])) {
+		t.Fatal("failure before the handshake dropped")
+	}
+}
+
+// Through a send queue: a held gap keeps the queue running past a zero grace; a queue without a hold stops
+// (TestSendQueueStopsWhenNetworkChangeErrorsOutlastTheGrace).
+func TestSendQueueKeepsRunningThroughAHeldGap(t *testing.T) {
+	c := &failingSendConn{err: sendErr(networkChangeErrnos[0]), writes: make(chan struct{}, 3)}
+	errs := &sendErrors{}
+	errs.handshakeComplete.Store(true)
+	hold := func() bool { return true }
+	errs.hold.Store(&hold)
+	q := newSendQueue(c, errs)
+	done := make(chan error, 1)
+	go func() { done <- q.Run() }()
+	for range 3 {
+		q.Send(getPacketBuffer(), 0, protocol.ECNNon)
+		select {
+		case <-c.writes:
+		case err := <-done:
+			t.Fatalf("send queue stopped: %v", err)
+		case <-time.After(5 * time.Second):
+			t.Fatal("packet not written")
+		}
+	}
+	q.Close()
+	if err := <-done; err != nil {
+		t.Fatalf("send queue stopped: %v", err)
+	}
+}

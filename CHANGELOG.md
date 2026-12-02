@@ -15,6 +15,11 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
 - Hysteria2 and TUIC: connections opened in the seconds between losing one network and getting the
   next (Wi-Fi to mobile data) failed at once; they now wait and go through once the new network is
   up, as ShadowQUIC's did. Connections that were open already moved to the new network before.
+- Hysteria2, TUIC and XHTTP over HTTP/3: a connection now lives through the seconds without any
+  network (Wi-Fi gone, mobile data not up yet) and goes on with the next network, instead of being
+  closed with every download and call on it. One whose network is up but no longer reaches the
+  server still ends within about 5 seconds, also after a later network change, and new connections
+  no longer wait on it.
 
 ## 0.6.6 - 2026-11-30
 

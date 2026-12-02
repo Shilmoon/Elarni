@@ -134,8 +134,10 @@ func (c *Client) initialize(ctx context.Context, dialer internet.Dialer) (*quic.
 	return client, nil
 }
 
-// moved hands new flows to a new connection and closes the old one if it stopped answering;
-// one that answers keeps its flows and closes after the last.
+// moved hands new flows to a new connection and checks the old ones that still carry flows: one
+// whose path is there and dead is closed, one that answers keeps its flows and closes after the
+// last, and one without any route waits for a network (see internet.CarrierWatch). A connection
+// that answered after one change is checked again after the next.
 func (c *Client) moved() {
 	c.mu.Lock()
 	var drained []*upstream
@@ -149,24 +151,40 @@ func (c *Client) moved() {
 	old := c.current
 	if old != nil {
 		c.current = nil
+		// Elarni: its client must not dial the server again: no check would watch that connection.
+		old.sockets.retire()
 		c.retired = append(c.retired, old)
 	}
+	live := slices.Clone(c.retired)
 	c.mu.Unlock()
 	for _, u := range drained {
 		u.close()
 	}
-	if old == nil {
-		return
+	for _, u := range live {
+		u.check()
 	}
-	old.SetKeepIdleConnections(false)
-	for _, socket := range old.sockets.open() {
-		go func() {
-			if !socket.answers(probeBound) {
-				socket.Close()
-			}
-			old.CloseIdleConnections() // a dial finished during the check with no flow left
-		}()
+	if old != nil {
+		old.SetKeepIdleConnections(false)
+		// a dial that finished meanwhile has no flow left
+		time.AfterFunc(probeBound, old.CloseIdleConnections)
 	}
+}
+
+// check checks the upstream's connections after the latest network change.
+func (u *upstream) check() {
+	for _, socket := range u.sockets.open() {
+		socket.watch.Check(socket.carrier(), probeBound)
+	}
+}
+
+// any reports whether one of the upstream's connections meets ok.
+func (u *upstream) any(ok func(*internet.CarrierWatch) bool) bool {
+	for _, socket := range u.sockets.open() {
+		if ok(&socket.watch) {
+			return true
+		}
+	}
+	return false
 }
 
 // dialTCP opens a TCP flow on the connection new flows take (see open).
@@ -187,10 +205,8 @@ func (c *Client) listenUDP(ctx context.Context, dialer internet.Dialer) (conn ne
 	return conn, err
 }
 
-// open runs flow on the connection new flows take. While that one cannot dial, it runs it on the
-// last retired connection still open: in a handoff's gap no dial gets through, and a retired
-// socket follows the route to the new network once it is up. One that stops answering is closed
-// by its check.
+// open runs flow on the connection new flows take. While that one cannot dial, it runs it on a
+// retired connection (see fallback).
 func (c *Client) open(ctx context.Context, dialer internet.Dialer, flow func(*quic.Client) error) error {
 	client, err := c.initialize(ctx, dialer)
 	if err != nil {
@@ -199,17 +215,43 @@ func (c *Client) open(ctx context.Context, dialer internet.Dialer, flow func(*qu
 	if err = flow(client); err == nil {
 		return nil
 	}
+	if retired := c.fallback(ctx); retired == nil || flow(retired.Client) != nil {
+		return err
+	}
+	return nil
+}
+
+// fallback is a retired connection for new flows while a new one cannot be had: one that answered
+// after the latest network change, else one waiting for a network (in a handoff's gap no dial
+// gets through, and a retired socket follows the route to the new network once it is up), else
+// one whose check still runs, once it answered. Never one whose path is there and dead.
+func (c *Client) fallback(ctx context.Context) *upstream {
 	c.mu.Lock()
-	var retired *quic.Client
-	for _, u := range slices.Backward(c.retired) {
-		if !c.closed && len(u.sockets.open()) > 0 {
-			retired = u.Client
-			break
+	var candidates []*upstream
+	if !c.closed {
+		for _, u := range slices.Backward(c.retired) {
+			if len(u.sockets.open()) > 0 {
+				candidates = append(candidates, u)
+			}
 		}
 	}
 	c.mu.Unlock()
-	if retired == nil || flow(retired) != nil {
-		return err
+	for _, u := range candidates {
+		if u.any((*internet.CarrierWatch).Proven) {
+			return u
+		}
+	}
+	for _, u := range candidates {
+		if u.any((*internet.CarrierWatch).Offline) {
+			return u
+		}
+	}
+	ctx, cancel := context.WithTimeout(ctx, probeBound+time.Second)
+	defer cancel()
+	for _, u := range candidates {
+		if u.any(func(w *internet.CarrierWatch) bool { return w.Usable(ctx) }) {
+			return u
+		}
 	}
 	return nil
 }
@@ -339,7 +381,29 @@ type socketDialer struct {
 	sockopt *internet.SocketConfig
 	mu      sync.Mutex
 	closed  bool
+	retired bool // its upstream takes no new flows: it opens no socket
 	sockets map[*ownedSocket]struct{}
+}
+
+var errRetired = errors.New("TUIC connection retired after a network change")
+
+// retire makes the dialer refuse new sockets.
+func (d *socketDialer) retire() {
+	d.mu.Lock()
+	d.retired = true
+	d.mu.Unlock()
+}
+
+func (d *socketDialer) refuses() error {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.closed {
+		return os.ErrClosed
+	}
+	if d.retired {
+		return errRetired
+	}
+	return nil
 }
 
 // DialContext opens the socket to the server. For a server name with several addresses it
@@ -348,6 +412,9 @@ type socketDialer struct {
 func (d *socketDialer) DialContext(ctx context.Context, network string, destination M.Socksaddr) (net.Conn, error) {
 	if network != "udp" {
 		return nil, errors.New("TUIC upstream requires UDP")
+	}
+	if err := d.refuses(); err != nil {
+		return nil, err
 	}
 	server := xnet.UDPDestination(xnet.ParseAddress(destination.AddrString()), xnet.Port(destination.Port))
 	done, admitted := probe.Begin(ctx)
@@ -388,12 +455,16 @@ func (d *socketDialer) dial(ctx context.Context, destination xnet.Destination) (
 			_ = udp.SetWriteBuffer(quicSocketBuffer)
 		}
 	}
-	owned := &ownedSocket{Conn: conn}
+	owned := &ownedSocket{Conn: conn, closed: make(chan struct{}), route: internet.PacketRouteState(ctx, destination, d.sockopt, conn.RemoteAddr())}
 	owned.done = func() { done(); d.mu.Lock(); delete(d.sockets, owned); d.mu.Unlock() }
 	d.mu.Lock()
-	if d.closed {
+	if d.closed || d.retired {
+		retired := d.retired && !d.closed
 		d.mu.Unlock()
 		owned.Close()
+		if retired {
+			return nil, errRetired
+		}
 		return nil, os.ErrClosed
 	}
 	d.sockets[owned] = struct{}{}
@@ -522,9 +593,12 @@ func (d *socketDialer) open() []*ownedSocket {
 
 type ownedSocket struct {
 	net.Conn
-	once sync.Once
-	done func()
-	quic atomic.Pointer[quicgo.Conn]
+	once   sync.Once
+	done   func()
+	closed chan struct{}
+	quic   atomic.Pointer[quicgo.Conn]
+	route  func() internet.RouteState // whether the server can be reached now
+	watch  internet.CarrierWatch      // the check of the connection over it after network changes
 }
 
 // PacketConn hands quic-go the unconnected socket behind Xray's wrapper, with its batched
@@ -537,39 +611,56 @@ func (c *ownedSocket) PacketConn() net.PacketConn {
 }
 
 // SetQUICConn is how quic-go reports the connection it dialed over this socket.
-func (c *ownedSocket) SetQUICConn(conn *quicgo.Conn) { c.quic.Store(conn) }
+func (c *ownedSocket) SetQUICConn(conn *quicgo.Conn) {
+	c.quic.Store(conn)
+	// Elarni: in a gap without any network, sends that fail past quic-go's grace no longer close
+	// the connection; its idle timeout still does if no network comes.
+	conn.SetNetworkGapHold(func() bool { return c.route != nil && c.route() == internet.RouteMissing })
+	context.AfterFunc(conn.Context(), func() { c.Close() }) // a socket outlives no connection
+}
 
-// answers reports whether the connection over this socket received anything within bound,
-// while it sends heartbeats, which the server acknowledges. Packets counted in the first
-// fifth may predate the path change: the old path's last deliveries are still being read.
-func (c *ownedSocket) answers(bound time.Duration) bool {
-	var conn *quicgo.Conn
-	var before uint64
-	for tick := range 5 {
-		if conn == nil {
-			if conn = c.quic.Load(); conn != nil {
-				before = conn.ConnectionStats().PacketsReceived
-			}
-		}
-		if conn != nil && conn.SendDatagram([]byte{quic.Version, quic.CommandHeartbeat}) != nil {
-			return false
-		}
-		time.Sleep(bound / 5)
-		if conn == nil {
-			continue
-		}
-		now := conn.ConnectionStats().PacketsReceived
-		if tick > 0 && now > before {
-			return true
-		}
-		before = now
+// carrier is what the connection's check after a network change needs: a PING draws an
+// acknowledgement (no datagram queue to wait in), and packets received count as answers.
+func (c *ownedSocket) carrier() internet.CarrierProbe {
+	route := c.route
+	if route == nil {
+		route = func() internet.RouteState { return internet.RouteUnknown }
 	}
-	return false
+	return internet.CarrierProbe{
+		Probe: func() bool {
+			conn := c.quic.Load()
+			if conn == nil {
+				return false // still dialing: its handshake has a bound of its own
+			}
+			conn.Ping()
+			return true
+		},
+		Received: func() uint64 {
+			if conn := c.quic.Load(); conn != nil {
+				return conn.ConnectionStats().PacketsReceived
+			}
+			return 0
+		},
+		Route: route,
+		Done:  c.closed,
+		Fail: func() {
+			if conn := c.quic.Load(); conn != nil {
+				conn.CloseWithError(0, "")
+			}
+			c.Close()
+		},
+	}
 }
 
 func (c *ownedSocket) Close() error {
 	var err error
-	c.once.Do(func() { err = c.Conn.Close(); c.done() })
+	c.once.Do(func() {
+		err = c.Conn.Close()
+		if c.closed != nil {
+			close(c.closed)
+		}
+		c.done()
+	})
 	return err
 }
 

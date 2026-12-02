@@ -3104,6 +3104,18 @@ func (c *Conn) tryQueueingUndecryptablePacket(p receivedPacket, pt qlog.PacketTy
 	c.undecryptablePackets = append(c.undecryptablePackets, receivedPacketWithChecksum{receivedPacket: p, checksum: datagramPayloadChecksum})
 }
 
+// SetNetworkGapHold (Elarni) tells the connection how to learn of a known gap without any network: past
+// the network-change grace, a send that fails with a lost interface, route or local address loses only its
+// packet while hold reports true, instead of closing the connection; the idle timeout still ends it. hold
+// runs on the send path, at most once a second.
+func (c *Conn) SetNetworkGapHold(hold func() bool) { c.sendErrors.hold.Store(&hold) }
+
+// Ping (Elarni) queues a PING frame, which the peer acknowledges: a check that the path answers, which
+// needs no stream credit and never blocks.
+func (c *Conn) Ping() {
+	c.queueControlFrame(&wire.PingFrame{})
+}
+
 func (c *Conn) queueControlFrame(f wire.Frame) {
 	c.framer.QueueControlFrame(f)
 	c.scheduleSending()
