@@ -238,6 +238,62 @@ func TestPathChangeClosesAConnectionThatStoppedAnswering(t *testing.T) {
 	}
 }
 
+// A path change hands new flows to a new connection. In a handoff's gap, before the new network is
+// up, its dial fails at once, and every new flow failed for those seconds, although the old
+// connection, whose socket follows the route, went on once the network was back.
+func TestNewFlowsUseTheRetiredConnectionWhileANewOneCannotDial(t *testing.T) {
+	defer func(d time.Duration) { handshakeTimeout = d }(handshakeTimeout)
+	handshakeTimeout = 300 * time.Millisecond
+	silent, err := net.ListenPacket("udp", "127.0.0.1:0") // where a new connection goes and gets no answer
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer silent.Close()
+	away := func(c *Client) {
+		at := silent.LocalAddr().(*net.UDPAddr)
+		c.config.Address, c.config.Port = xnet.NewIPOrDomain(xnet.IPAddress(at.IP)), uint32(at.Port)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	r := newRelay(t, startService(t, echo{}))
+	c := tuicClient(t, r)
+	flow, old := dialFlow(t, c)
+	if err := echoes(flow); err != nil {
+		t.Fatal(err)
+	}
+	away(c)
+	signalMove(t, c)
+	fresh, err := c.dialTCP(ctx, noGateway{}, xnet.TCPDestination(xnet.LocalHostIP, 80))
+	if err != nil {
+		t.Fatalf("a new flow failed while the old connection still answered: %v", err)
+	}
+	defer fresh.Close()
+	if err := echoes(fresh); err != nil {
+		t.Fatalf("a new flow on the old connection broke: %v", err)
+	}
+	// A connection that stopped answering is closed, and new flows do not wait on it.
+	r = newRelay(t, startService(t, echo{}))
+	c = tuicClient(t, r)
+	flow, old = dialFlow(t, c)
+	if err := echoes(flow); err != nil {
+		t.Fatal(err)
+	}
+	away(c)
+	r.cut.Store(true)
+	signalMove(t, c)
+	if !closesWithin(old, probeBound+time.Second) {
+		t.Fatal("a connection on a dead path stayed open")
+	}
+	started := time.Now()
+	if late, err := c.dialTCP(ctx, noGateway{}, xnet.TCPDestination(xnet.LocalHostIP, 80)); err == nil {
+		late.Close()
+		t.Fatal("a new flow opened on a closed connection")
+	}
+	if elapsed := time.Since(started); elapsed > handshakeTimeout+time.Second {
+		t.Errorf("a new flow took %v to fail, handshake bound %v", elapsed, handshakeTimeout)
+	}
+}
+
 // The change is often reported while the old path still delivers what was in flight, or a
 // moment before it dies. What arrives then is no answer: counted as one, it kept the dead
 // connection and its flows until the idle timeout.

@@ -7,6 +7,7 @@ import (
 	"net/url"
 	"reflect"
 	"runtime"
+	"slices"
 	"strconv"
 	"sync"
 	"sync/atomic"
@@ -322,10 +323,32 @@ func (c *client) connection(ctx context.Context) (*connection, error) {
 	c.unlock()
 	select {
 	case <-d.done:
+		if d.err != nil {
+			if conn := c.fallback(); conn != nil {
+				return conn, nil
+			}
+		}
 		return d.conn, d.err
 	case <-ctx.Done():
 		return nil, ctx.Err()
 	}
+}
+
+// fallback is the last retired connection still open, for new streams while a fresh dial fails:
+// in a handoff's gap no dial gets through, and a retired connection's socket follows the route to
+// the new network once it is up. One that stops answering is closed by its check.
+func (c *client) fallback() *connection {
+	c.lock <- struct{}{}
+	defer c.unlock()
+	if c.forced {
+		return nil
+	}
+	for _, conn := range slices.Backward(c.retired) {
+		if conn.active() {
+			return conn
+		}
+	}
+	return nil
 }
 
 func (c *client) complete(ctx context.Context, d *dialing, budget time.Duration) {
