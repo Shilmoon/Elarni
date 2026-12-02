@@ -10,8 +10,10 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
   back in about a second instead of two minutes, and a download that the change cut ends with an
   error at once instead of hanging for minutes or looking finished. Connections that still work on
   a network that stays up are kept; those on a network that stopped answering end within about
-  6 seconds. On macOS and the iPhone this starts after the 6 seconds the app lets a new network
-  settle.
+  6 seconds.
+- The iPhone no longer restarts the connection when it moves between Wi-Fi and mobile data, which
+  cut every open connection: those that can go on over the new network are kept. On macOS and the
+  iPhone the app now reacts to a new network after 1 second instead of 6.
 
 ## 0.6.6 - 2026-11-30
 

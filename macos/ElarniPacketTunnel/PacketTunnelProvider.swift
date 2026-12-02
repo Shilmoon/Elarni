@@ -28,8 +28,8 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
 #if os(iOS)
   private var alertArmedAt = -Double.infinity
 #endif
-  // Pooled outbound connections stay on a path that is gone after a handoff, and the app
-  // may not be running to notice; the extension tells the core or restarts it itself.
+  // Outbound connections stay on a path that is gone after a handoff, and the app may not be
+  // running to notice; the extension tells the core (see ProviderPathCheck).
   private let pathMonitor = NWPathMonitor()
   private var pathMonitorStarted = false
   private var latestPath: (signature: String, satisfied: Bool)?
@@ -41,8 +41,6 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
   // Stall restarts since a check last passed; each one doubles the failed checks the next needs.
   private var stallRestarts = 0
   private var pathSettle: Task<Void, Never>?
-  // A handoff often flaps for a few seconds; restart once it has held.
-  private static let pathSettleTime = Duration.seconds(6)
   // Checks after a restart that could not run or failed before the core stopped; reset when the core moves.
   private var pathRetries = 0
   // The path restart in flight, and the one a user switch made give way.
@@ -417,7 +415,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
   }
 
   /// Call with backendLock held.
-  private func schedulePathCheck(after delay: Duration = pathSettleTime) {
+  private func schedulePathCheck(after delay: Duration = ProviderPathCheck.settle) {
     pathSettle?.cancel()
     pathSettle = Task { [weak self] in
       do { try await Task.sleep(for: delay) } catch { return }
@@ -433,18 +431,11 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
 
   private func restartIfPathMoved() {
     let work: (plan: TunnelPlan, refreshOnly: Bool)? = backendLock.withLock {
-      guard !sleeping, pathMoved || coreStalled, latestPath?.satisfied == true,
-            let plan = activeConfiguration?.0 else { return nil }
-#if os(iOS)
-      // Connections on a primary path that is gone die with it, and a restart closes them at once.
-      // Back on the core's own path, telling the core keeps the ones that still work.
-      let restart = coreStalled || latestPath?.signature != corePath
-#else
-      // A Mac keeps the connections on its other interfaces: tell the core, unless its server
-      // addresses or DNS moved, which the refresh restarts it for.
-      let restart = coreStalled
-#endif
-      return (plan, !restart)
+      let plan = activeConfiguration?.0
+      let check = ProviderPathCheck(sleeping: sleeping, moved: pathMoved, stalled: coreStalled,
+                                    satisfied: latestPath?.satisfied == true, running: plan != nil)
+      guard let plan, check.action != .none else { return nil }
+      return (plan, check.action == .tell)
     }
     guard let work else { return }
     // runSwitch restarts only the native tun2proxy backend in place; Xray's own TUN can only be told.
@@ -744,6 +735,9 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
       lifecycle.finishSwitch(generation, restored: true)
       return "rejected"
     }
+    // The core resets the connections a network change left on a dead path and keeps the rest at once;
+    // the lookups below can take a while on a network that just came up, or fail on it.
+    let told = refreshOnly ? await xray.socketPathChanged() : false
     var coreStopped = false
     var settingsAttempted = false
     do {
@@ -777,8 +771,8 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
       try requireActive(generation)
       let settingsChanged = plan.dnsServers != oldPlan.dnsServers ||
         candidate.addresses.sorted() != oldCore.addresses.sorted()
-      // The core keeps its connections and checks its pooled ones; one that cannot be told restarts.
-      if refreshOnly, plan.secretRef == oldPlan.secretRef, !settingsChanged, await xray.socketPathChanged() {
+      // The core keeps its connections; one that cannot be told restarts.
+      if refreshOnly, told, plan.secretRef == oldPlan.secretRef, !settingsChanged {
         guard lifecycle.finishSwitch(generation, restored: true) else { return "cancelled" }
         noteCorePath()
         return "unchanged"

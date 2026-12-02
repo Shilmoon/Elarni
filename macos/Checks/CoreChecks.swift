@@ -658,6 +658,24 @@ struct CoreChecks {
       try expect(tracker.state == "ok" && tracker.failures == 0, "a passing check did not end the failures")
       try expect(!tracker.needsProbe(uplink: 1, at: 4) && tracker.needsProbe(uplink: 2, at: 5), "idle and busy intervals after a pass")
     }
+    try check("a network change tells the core within about a second; only a stalled core restarts") {
+      func action(sleeping: Bool = false, moved: Bool = true, stalled: Bool = false, satisfied: Bool = true,
+                  running: Bool = true) -> ProviderPathAction {
+        ProviderPathCheck(sleeping: sleeping, moved: moved, stalled: stalled, satisfied: satisfied, running: running).action
+      }
+      // The iPhone restarted the core when its primary path moved, which cut every connection, also the QUIC
+      // ones that follow the new path; the core now resets only those the change left on a dead path.
+      try expect(action() == .tell, "a moved path restarted the core")
+      try expect(action(stalled: true) == .restart && action(moved: false, stalled: true) == .restart,
+                 "a stalled core was not restarted")
+      try expect(action(moved: false) == .none, "the core was told without a change")
+      try expect(action(satisfied: false) == .none && action(stalled: true, satisfied: false) == .none,
+                 "the core was told or restarted without a network")
+      try expect(action(sleeping: true) == .none && action(running: false) == .none,
+                 "the core was told while asleep or stopped")
+      // UDP calls carried inside a connection on the old path came back only once the core heard of the change.
+      try expect(ProviderPathCheck.settle <= .seconds(1), "a new network waits \(ProviderPathCheck.settle) for the core")
+    }
     try check("transfer checks run after connect, again soon after a first stall, and confirm two stalls in a row") {
       var transfer = ProviderTransferCheck(delay: 1, recheck: 2, interval: 30)
       try expect(!transfer.due(at: 100), "a check ran before any core started")

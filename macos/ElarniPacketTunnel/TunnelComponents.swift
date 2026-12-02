@@ -161,6 +161,33 @@ final class PacketFlowPump: @unchecked Sendable {
 
 enum PacketFlowError: Error { case writeRejected }
 
+enum ProviderPathAction: Equatable {
+  case none
+  /// The core resets the connections the change left on a dead path and keeps those that still work (a QUIC
+  /// connection follows the new path); the refresh after it restarts the core only when its server addresses
+  /// or DNS moved.
+  case tell
+  /// The core failed its liveness checks: start it again on the same path.
+  case restart
+}
+
+/// What the extension does with its core once the network held after a change, or once the core stalled.
+struct ProviderPathCheck {
+  /// A handoff flaps for a moment; telling the core is cheap, so it hears of a change that held this long,
+  /// as on Linux and Windows.
+  static let settle = Duration.seconds(1)
+  var sleeping = false
+  /// The path left the one the core last opened its connections on, or a Mac woke from sleep.
+  var moved = false
+  var stalled = false
+  var satisfied = false
+  var running = false
+  var action: ProviderPathAction {
+    guard !sleeping, moved || stalled, satisfied, running else { return .none }
+    return stalled ? .restart : .tell
+  }
+}
+
 // Whether the connected server passes traffic: checked once after Connect, then
 // each interval while traffic leaves. An idle tunnel is not checked, even after a
 // failed check: nothing needs the server, and each check keeps the radio awake.
