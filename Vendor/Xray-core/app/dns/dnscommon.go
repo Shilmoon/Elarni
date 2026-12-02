@@ -15,6 +15,7 @@ import (
 	"github.com/xtls/xray-core/common/session"
 	"github.com/xtls/xray-core/core"
 	dns_feature "github.com/xtls/xray-core/features/dns"
+	"github.com/xtls/xray-core/features/routing"
 
 	"golang.org/x/net/dns/dnsmessage"
 )
@@ -272,6 +273,10 @@ L:
 // toDnsContext create a new background context with parent inbound, session and dns log
 func toDnsContext(ctx context.Context, addr string) context.Context {
 	dnsCtx := probe.DNSContext(core.ToBackgroundDetachedContext(ctx), ctx)
+	// Elarni: the query is routed by the rule set of the DNS that sends it (views.go).
+	if set, bound := routing.RuleSetFromContext(ctx); bound {
+		dnsCtx = routing.ContextWithRuleSet(dnsCtx, set)
+	}
 	if inbound := session.InboundFromContext(ctx); inbound != nil {
 		dnsCtx = session.ContextWithInbound(dnsCtx, inbound)
 	}
