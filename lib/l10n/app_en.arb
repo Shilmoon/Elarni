@@ -1337,6 +1337,7 @@
   "automaticCheckFailed": "Automatic connection check failed",
   "latestAutomaticCheckPassed": "Latest automatic check passed",
   "automaticTrafficChecksUnavailable": "Automatic traffic checks unavailable for this routing setup",
+  "recoveryBackupsWithoutChecks": "With routing rules the app does not check traffic itself. The tunnel still moves to a backup server that has the same rules.",
   "serverPassedNoTraffic": "The server passed no traffic at {time}. Checking again each minute.",
   "@serverPassedNoTraffic": {
     "placeholders": {

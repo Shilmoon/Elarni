@@ -4568,6 +4568,12 @@ abstract class AppLocalizations {
   /// **'Automatic traffic checks unavailable for this routing setup'**
   String get automaticTrafficChecksUnavailable;
 
+  /// No description provided for @recoveryBackupsWithoutChecks.
+  ///
+  /// In en, this message translates to:
+  /// **'With routing rules the app does not check traffic itself. The tunnel still moves to a backup server that has the same rules.'**
+  String get recoveryBackupsWithoutChecks;
+
   /// No description provided for @serverPassedNoTraffic.
   ///
   /// In en, this message translates to:

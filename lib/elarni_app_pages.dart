@@ -109,7 +109,10 @@ extension _HomePages on _ElarniHomeState {
     if (_stalled) return l10n.serverCutsTransfersOff;
     if (_automation['enabled'] == true) {
       final status = _automation['status'];
-      if (_automation['policySupported'] == false)
+      // macOS: `checksSupported` is false where the app checks no server itself
+      // (routing rules), though recovery may be set up (`policySupported`).
+      if (_automation['policySupported'] == false ||
+          _automation['checksSupported'] == false)
         return l10n.automaticTrafficChecksUnavailable;
       if (const {'healthy', 'recovered', 'selected'}.contains(status) &&
           _automation['healthNodeID'] == _selectedNode?.id &&

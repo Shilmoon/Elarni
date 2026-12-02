@@ -26,8 +26,11 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
   routing and inbounds are the same; others are reached by a restart. So is a profile whose own
   rules choose among its servers, by a balancer or a rule to another of them. A change of the
   allowed servers, or a deleted one, reaches a running tunnel at once: by a live switch on macOS
-  and iOS, by a new start elsewhere. On macOS and iOS this holds where recovery checks servers
-  at all: the default tunnel with Include all networks on.
+  and iOS, by a new start elsewhere. On macOS and iOS this needs the default tunnel with Include
+  all networks on. Recovery with backups can be turned on there for a server whose routing
+  profile has rules, which was refused before ("Automatic checks unavailable for this routing
+  setup"): the app still checks no server and moves to none by itself under such rules, and the
+  core moves between the servers that share them.
 
 ## 0.6.6 - 2026-11-30
 

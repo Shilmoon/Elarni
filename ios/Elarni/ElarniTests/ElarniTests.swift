@@ -1065,6 +1065,58 @@ final class ElarniTests: XCTestCase {
     try await model.delete(group)
   }
 
+  // Under a routing profile with rules the app cannot check a server itself: its check would follow the rules.
+  // The extension's core can, since its probes go through the server they check. So the plan still names the
+  // backups and the selection follows the core, while a round of recovery keeps the connection unchecked
+  // instead of refusing to work.
+  func testUnderRoutingRulesTheCoreStillMovesToItsBackups() async throws {
+    let model = IOSAppModel()
+    await model.start()
+    restoreSavedState(of: model)
+    let group = try await importLocal(model, "socks://127.0.0.1:1080#Rules%20First\nsocks://127.0.0.1:1081#Rules%20Second")
+    let first = try XCTUnwrap(group.nodes.first), second = try XCTUnwrap(group.nodes.last)
+    try await model.select(first)
+    let profile = try JSONSerialization.data(withJSONObject: ["Name": "Core rules", "RemoteDNSType": "DoU",
+      "RemoteDNSIP": "1.1.1.1", "DomesticDNSType": "DoU", "DomesticDNSIP": "8.8.8.8", "DirectSites": ["full:direct.example"]])
+    try await model.importInput("happ://routing/onadd/" + profile.base64EncodedString())
+    addTeardownBlock { @MainActor in
+      await model.disconnect()
+      model.vpn.manager = nil
+      model.reload()
+      for routing in model.routingProfiles where routing.name == "Core rules" {
+        try await model.editRouting { _ = try $0.delete(id: routing.id) }
+      }
+      for source in model.subscriptions where source.id == group.id { try await model.delete(source) }
+    }
+    let tunnel = try await fixtureTunnel(model, on: first)
+    var next = model.preferences
+    next.automation = recoveryOver([first, second])
+    try model.savePreferences(next)
+    func plan(_ node: ServerNode) async throws -> TunnelPlan {
+      try JSONDecoder().decode(TunnelPlan.self, from: try await model.makePlan(nodeID: node.id))
+    }
+    let own = try await plan(first), other = try await plan(second)
+    XCTAssertNotNil(own.routingRevision, "the fixture's routing rules are not in the plan")
+    XCTAssertEqual(own.failover?.servers, [other.secretRef], "under routing rules the plan names no server for the core to move to")
+    await model.applyRecoveryPlan()
+    let switches = tunnel.session.switches
+    // The core moved to the backup: the selection follows, and nothing restarts.
+    tunnel.session.failover = ["active": other.secretRef, "switches": 1, "exhausted": false]
+    try await model.vpn.refreshProvider()
+    await model.followCore()
+    XCTAssertEqual(tunnel.session.adopts, 1)
+    XCTAssertEqual(model.selectedID, second.id, "under routing rules the selection did not follow the core")
+    XCTAssertEqual(tunnel.session.switches, switches, "following the core restarted it")
+    // A round of recovery: the app checks nothing there, and says so instead of refusing.
+    model.foreground = true
+    _ = model.recovery.pathChanged("fixture", available: true, now: ProcessInfo.processInfo.systemUptime)
+    await model.recoverIfNeeded()
+    XCTAssertEqual(model.recoveryStatus, String(localized: "Connected; traffic check unavailable with these routes"))
+    XCTAssertEqual(tunnel.session.switches, switches, "a round under routing rules restarted the tunnel")
+    XCTAssertEqual(model.selectedID, second.id)
+    model.foreground = false
+  }
+
   /// Puts back the settings and recovery a test changes, also when it stops at a failure: the simulator keeps
   /// the app's files from one test, and one run, to the next, and other tests start from them.
   private func restoreSavedState(of model: IOSAppModel) {

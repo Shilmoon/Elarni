@@ -53,8 +53,8 @@ final class IOSAppModel {
   @ObservationIgnored private var maintenance: Task<Void, Never>?
   @ObservationIgnored private var trafficTask: Task<Void, Never>?
   @ObservationIgnored private var probeTask: Task<Void, Never>?
-  @ObservationIgnored private var foreground = false
-  @ObservationIgnored private var recovery = AutomationPolicy()
+  @ObservationIgnored var foreground = false
+  @ObservationIgnored var recovery = AutomationPolicy()
   /// Recovery's servers or targets changed since the tunnel's plan was built (see `applyRecoveryPlan`).
   /// The tunnel's plan may name other servers for its core to move to than recovery allows now: looked at
   /// by the next tick, and at the first one, since a tunnel may have kept an older plan (applyRecoveryPlan).
@@ -821,12 +821,13 @@ final class IOSAppModel {
   /// The servers the extension's core moves to by itself when `nodeID`'s fails, without the restart a change of
   /// server is otherwise (the plan's `failover`): the other servers recovery may use, in the user's order, whose
   /// tunnel is the same but for the server, and the pages recovery checks by. None for a pinned server, and none
-  /// where recovery itself checks no server (`requireRecoveryPolicy`). The extension works while the app is closed,
-  /// which recovery does not.
+  /// where the tunnel's settings admit no recovery (`recoverySettingsHold`). Routing rules do not matter here as
+  /// they do to the app's own checks (`requireRecoveryPolicy`): the core's probes go through the server they check.
+  /// The extension works while the app is closed, which recovery does not.
   private func coreFailover(nodeID: String, subscriptionID: String, routes: RuntimeRoutingRevision?,
                             automation: AutomationConfiguration, store: SubscriptionStore, edited: Bool) -> TunnelFailover? {
     guard automation.enabled, automation.policy != .fixed, automation.nodeIDs.contains(nodeID), !automation.targets.isEmpty,
-          (try? requireRecoveryPolicy(nodeID: nodeID, subscriptionID: subscriptionID)) != nil else { return nil }
+          recoverySettingsHold else { return nil }
     // A server of another subscription stands in only under the same routes.
     var sameRouting = [subscriptionID: true]
     let eligible = store.standIns(for: nodeID, among: automation.nodeIDs).filter { server in
@@ -1387,9 +1388,16 @@ final class IOSAppModel {
     try requireRecoveryPolicy(nodeID: node.id, subscriptionID: node.subscriptionID)
   }
 
+  /// The tunnel's own part of the recovery policy: it carries all traffic. Recovery other than a pinned server
+  /// needs it.
+  private var recoverySettingsHold: Bool {
+    settings.includeAllNetworks && settings.excludedRoutes.isEmpty && Set(settings.includedRoutes) == Set(["0.0.0.0/0", "::/0"])
+  }
+
+  /// Whether the app itself may check `nodeID`, and so move to it: routing rules, a profile's or the server's own,
+  /// would take its check elsewhere. The extension's core needs only `recoverySettingsHold` for its moves.
   private func requireRecoveryPolicy(nodeID: String, subscriptionID: String) throws {
-    guard settings.includeAllNetworks, settings.excludedRoutes.isEmpty,
-          Set(settings.includedRoutes) == Set(["0.0.0.0/0", "::/0"]) else { throw AutomationFailure.unsupportedPolicy }
+    guard recoverySettingsHold else { throw AutomationFailure.unsupportedPolicy }
     let store = try catalog()
     if let route = try store.routing.runtimeProbeConfiguration(subscriptionID: subscriptionID).routes {
       guard route["fallbackAction"] as? String == "proxy", (route["rules"] as? [[String: Any]] ?? []).isEmpty else { throw AutomationFailure.unsupportedPolicy }
@@ -1634,7 +1642,7 @@ final class IOSAppModel {
                               now: ProcessInfo.processInfo.systemUptime)
   }
 
-  private func recoverIfNeeded() async {
+  func recoverIfNeeded() async {
     let config = preferences.automation
     guard config.enabled, foreground, commands.intent == .connected, !busy, !probeQuarantined,
           let node = selected, config.nodeIDs.contains(node.id) else { return }
@@ -1666,7 +1674,8 @@ final class IOSAppModel {
       do {
         var canVerifyTraffic = true
         do { try self.requireRecoveryPolicy(node) }
-        catch AutomationFailure.unsupportedPolicy where config.policy == .fixed { canVerifyTraffic = false }
+        // Under routing rules the app checks nothing and moves to no server; the extension's core does both.
+        catch AutomationFailure.unsupportedPolicy where config.policy == .fixed || self.recoverySettingsHold { canVerifyTraffic = false }
         // Reconnecting a running server that never passed its check changes nothing; the retry checks it again.
         // One reconnect per stall episode (AutomationPolicy.restartForStall): after it the server keeps
         // running, still stalled, while the retries go on.
@@ -1696,7 +1705,7 @@ final class IOSAppModel {
       catch {
         let failure = error as? AutomationFailure ?? .indeterminate
         if failure == .unsupportedPolicy {
-          self.recoveryStatus = String(localized: "Recovery requires the kill switch and no bypass or provider routing rules.")
+          self.recoveryStatus = String(localized: "Recovery requires the kill switch and no bypass routes.")
           self.recovery.scheduleHealth(now: now, jitter: 0); return
         }
         let confirmedFailure = self.recovery.failedHealth(failure)

@@ -4610,22 +4610,22 @@
         }
       }
     },
-    "Recovery requires the kill switch and no bypass or provider routing rules." : {
+    "Recovery requires the kill switch and no bypass routes." : {
       "localizations" : {
         "ru" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Для восстановления нужны «Kill switch» и отсутствие правил обхода и маршрутизации провайдера."
+            "value" : "Для восстановления нужны «Kill switch» и отсутствие правил обхода."
           }
         }
       }
     },
-    "Recovery runs while the app is open, with at most 6 attempts over 2 minutes. Verified traffic checks and fallback require Include all networks, both default routes, and no bypass or provider routing rules. Keep selected server can reconnect with custom routes without claiming verified traffic. On Demand in General settings controls iOS background reconnects." : {
+    "Recovery runs while the app is open, with at most 6 attempts over 2 minutes. Backups require Include all networks and both default routes with no bypass. With routing rules the app does not check traffic itself; the tunnel still moves to a backup server that has the same rules. Keep selected server can reconnect with custom routes without claiming verified traffic. On Demand in General settings controls iOS background reconnects." : {
       "localizations" : {
         "ru" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Восстановление работает, пока приложение открыто: не более 6 попыток за 2 минуты. Проверке трафика и переходу на резервные серверы нужны «Включать все сети», оба маршрута по умолчанию и отсутствие правил обхода и маршрутизации провайдера. «Оставлять выбранный сервер» может переподключаться с пользовательскими маршрутами, не подтверждая трафик. Фоновым переподключением iOS управляет «По требованию» в общих настройках."
+            "value" : "Восстановление работает, пока приложение открыто: не более 6 попыток за 2 минуты. Резервным серверам нужны «Включать все сети» и оба маршрута по умолчанию без правил обхода. С правилами маршрутизации приложение само не проверяет трафик; туннель всё равно переходит на резервный сервер с теми же правилами. «Оставлять выбранный сервер» может переподключаться с пользовательскими маршрутами, не подтверждая трафик. Фоновым переподключением iOS управляет «По требованию» в общих настройках."
           }
         }
       }

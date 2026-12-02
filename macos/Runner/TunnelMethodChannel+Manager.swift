@@ -282,9 +282,11 @@ extension TunnelMethodChannel {
       return ["state": "prepared", "subscriptions": store.snapshot()]
     case .connected, .reasserting:
       guard commands.intent == .connected else { throw RunnerTunnelError.connectionIntentRequired }
-      // Any other manual choice switches directly; the caller then makes it the primary.
+      // Any other manual choice switches directly; the caller then makes it the primary. So does one
+      // of a server the app cannot check (routing rules): the checked switch would refuse the user.
       if automationConfiguration.enabled, automationConfiguration.policy != .fixed,
-         automationConfiguration.nodeIDs.contains(id) {
+         automationConfiguration.nodeIDs.contains(id),
+         (try? probePolicyHolds(subscriptionID: requestedSubscriptionID)) == true {
         try await replaceAutomatically(automationContext(nodeID: id))
         automation.switched(now: automationNow())
         automation.healthy(now: automationNow(), jitter: automationJitter())
@@ -672,13 +674,14 @@ extension TunnelMethodChannel {
   /// The servers the tunnel's core moves to by itself when `nodeID`'s fails, without the restart a
   /// change of server is otherwise (the plan's "failover"): the other servers recovery may use, in the
   /// user's order, whose tunnel is the same but for the server, and the pages recovery checks by. None
-  /// for a pinned server, and none where recovery itself checks no server (requireProbePolicy).
+  /// for a pinned server, and none where the tunnel's settings admit no recovery (recoverySettingsHold).
+  /// Routing rules do not matter here as they do to the app's own checks: the core's probes go through
+  /// the server they check.
   /// `edited`: for recovery as the user is changing it, whose order is taken as given.
   func coreFailover(nodeID: String, routingRevision: RuntimeRoutingRevision?, store: SubscriptionStore,
                     automation: AutomationConfiguration, edited: Bool) -> [String: Any]? {
     guard automation.enabled, automation.policy != .fixed, automation.nodeIDs.contains(nodeID), !automation.targets.isEmpty,
-          let subscription = try? store.subscriptionID(nodeID: nodeID),
-          (try? probePolicyHolds(subscriptionID: subscription)) == true else { return nil }
+          let subscription = try? store.subscriptionID(nodeID: nodeID), recoverySettingsHold else { return nil }
     // A server of another subscription stands in only under the same routes.
     var sameRouting = [subscription: true]
     let eligible = store.standIns(for: nodeID, among: automation.nodeIDs).filter { server in

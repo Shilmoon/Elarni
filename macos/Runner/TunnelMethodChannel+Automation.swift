@@ -20,12 +20,15 @@ extension TunnelMethodChannel {
 
   @MainActor
   func automationSnapshot() -> [String: Any] {
-    var policySupported = true
+    // Recovery may be set up where the tunnel's settings admit it (`policySupported`). The app's own
+    // traffic checks need more: no routing rules to take them elsewhere (`checksSupported`).
+    var checksSupported = true
     if let id = try? subscriptionStore().selectedNodeID(),
        let subscriptionID = try? subscriptionStore().subscriptionID(nodeID: id) {
-      policySupported = (try? requireProbePolicy(subscriptionID: subscriptionID)) != nil
+      checksSupported = (try? requireProbePolicy(subscriptionID: subscriptionID)) != nil
     }
-    var snapshot = automationSnapshotBase(policySupported: policySupported)
+    var snapshot = automationSnapshotBase(policySupported: checksSupported || recoverySettingsHold)
+    snapshot["checksSupported"] = checksSupported
     if let core = coreSnapshot() { snapshot["core"] = core }
     return snapshot
   }
@@ -86,16 +89,14 @@ extension TunnelMethodChannel {
     try configuration.validate()
     if configuration.enabled {
       let store = try subscriptionStore()
-      // Allowed servers may come from any subscription; each one's routing must permit checks.
-      // shortcut: an automatic switch does not prepare a backup's routing geofiles; the probe
-      // policy admits no routing rules, which are what need them.
-      let subscriptions = Set(try configuration.nodeIDs.map(store.subscriptionID(nodeID:)))
+      // Allowed servers may come from any subscription. Under routing rules the app checks and moves to
+      // none of them (requireProbePolicy, where it would); the tunnel's core still moves between those
+      // that share the rules (coreFailover), so only the tunnel's own settings decide here.
+      _ = try configuration.nodeIDs.map(store.subscriptionID(nodeID:))
       guard let current = store.selectedNodeID(), configuration.nodeIDs.contains(current) else {
         throw AutomationFailure.invalidConfiguration
       }
-      if configuration.policy != .fixed {
-        for subscription in subscriptions { try requireProbePolicy(subscriptionID: subscription) }
-      }
+      if configuration.policy != .fixed, !recoverySettingsHold { throw AutomationFailure.unsupportedPolicy }
     }
     // The tunnel's plan first: recovery that is off, or that may use other servers, must not leave the core
     // the ones it had. A tunnel that does not take the plan keeps recovery as it was.
@@ -599,13 +600,21 @@ extension TunnelMethodChannel {
     guard try probePolicyHolds(subscriptionID: subscriptionID) else { throw AutomationFailure.unsupportedPolicy }
   }
 
+  /// The tunnel's own part of the probe policy: it carries all traffic over the backend whose core
+  /// holds the servers to move to. Recovery other than a pinned server needs it.
+  var recoverySettingsHold: Bool {
+    let settings = settingsStore.current
+    return settings.includeAllNetworks && !settings.xrayTunEnabled && settings.excludedRoutes.isEmpty &&
+      Set(settings.includedRoutes) == Set(["0.0.0.0/0", "::/0"])
+  }
+
+  /// Whether the app itself may check a server of `subscriptionID`, and so move to one. Routing rules
+  /// would take its check elsewhere; the core's own probes go through the server they check, which is
+  /// why its moves need only `recoverySettingsHold`.
   func probePolicyHolds(subscriptionID: String) throws -> Bool {
     // D06: nested probes use covered app traffic. No endpoint exclusions or
     // route overrides are added to make a candidate reachable.
-    let settings = settingsStore.current
-    guard settings.includeAllNetworks, !settings.xrayTunEnabled,
-          settings.excludedRoutes.isEmpty,
-          Set(settings.includedRoutes) == Set(["0.0.0.0/0", "::/0"]) else { return false }
+    guard recoverySettingsHold else { return false }
     return try subscriptionStore().routing.runtimeProbeProxiesAll(subscriptionID: subscriptionID) != false
   }
 
@@ -814,7 +823,7 @@ extension TunnelMethodChannel {
   }
 
   @MainActor
-  private func runAutomationCycle() async throws {
+  func runAutomationCycle() async throws {
     // A plan the tunnel did not take when the servers changed is offered again first.
     if corePlanStale {
       do { try await reconcileCorePlan() }
@@ -828,7 +837,10 @@ extension TunnelMethodChannel {
     let store = try subscriptionStore()
     guard let current = store.selectedNodeID() else { throw AutomationFailure.exhaustedCandidates }
     let probeSupported = (try? requireProbePolicy(subscriptionID: store.subscriptionID(nodeID: current))) != nil
-    if !probeSupported && automationConfiguration.policy != .fixed { throw AutomationFailure.unsupportedPolicy }
+    // Under routing rules the round checks nothing (below); the core selects among the plan's servers.
+    if !probeSupported && automationConfiguration.policy != .fixed && !recoverySettingsHold {
+      throw AutomationFailure.unsupportedPolicy
+    }
     let context = try automationContext(nodeID: current)
     let selected = try await loadManager()
     let restartingOffline = !automation.online && canRestartProviderWithoutPath()
