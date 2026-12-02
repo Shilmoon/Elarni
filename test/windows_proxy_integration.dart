@@ -258,6 +258,8 @@ void main() {
   Completer<void>? launchGate;
   Completer<void>? launchEntered;
   var targetRequests = 0;
+  // By the Host each one named.
+  final targetHosts = <String, int>{};
   var launches = 0;
   // The methods cores were asked to run, while a test sets this.
   List<String>? coreMethods;
@@ -321,6 +323,8 @@ void main() {
     target = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
     target.listen((request) async {
       targetRequests++;
+      final named = request.headers.host ?? '';
+      targetHosts[named] = (targetHosts[named] ?? 0) + 1;
       request.response.persistentConnection = false;
       // As Cloudflare's trace, which Check exit reads.
       request.response.write(
@@ -6569,9 +6573,9 @@ if tunnel: note('closed')
         for (var number = 1; number <= 10; number++) id('S$number'),
       ];
       await backend.control.selectNode(id('Fixture'));
-      // The selected server uses IPv4, as the settings say. A tunnel is
-      // compiled under its server's IP preference, so a server with another
-      // one does not stand behind it, though recovery has it first.
+      // The selected server uses IPv4, as the settings say. A server with
+      // another IP preference stands behind it as the tunnel its own start
+      // compiles: under a rule set of its own.
       final other = id('S11');
       await backend.control.setNodeIPPreference(other, 'ipv6');
       final settings = (await backend.control.tunnelSettings()).copyWith(
@@ -6611,10 +6615,12 @@ def say(value):
 def note(entry):
     with open(${jsonEncode(events.path)}, 'a') as events: print(entry, file=events)
 # What a reload may not change: the request but its configuration, and the
-# configuration but its routing rules and its outbounds after the first.
+# configuration but its routing rules, those of its rule sets, and its
+# outbounds after the first.
 def frame(payload):
     config = json.loads(payload['configJSON'])
     rules = config.get('routing', {}).pop('rules', [])
+    for item in config.get('elarniRuleSets', {}).get('sets', []): item['routing'].pop('rules')
     outbounds = config.pop('outbounds')
     rest = {key: value for key, value in payload.items() if key not in ('configJSON', 'reuseSession')}
     return json.dumps([rest, config, outbounds[0]], sort_keys=True), len(rules), len(outbounds)
@@ -6638,7 +6644,8 @@ for line in sys.stdin:
     method = request['method']
     if method == 'runVPN':
         members = request['payload'].get('failover', {}).get('members', [])
-        note('runVPN with %d servers' % len(members))
+        sets = json.loads(request['payload']['configJSON']).get('elarniRuleSets', {}).get('sets', [])
+        note('runVPN with %d servers, %d of them under rules of their own' % (len(members), sum(len(item['members']) for item in sets)))
         running = frame(request['payload'])
         config = json.loads(request['payload']['configJSON'])
         for inbound in config['inbounds']:
@@ -6688,23 +6695,28 @@ for line in sys.stdin:
               .lastSuccessCurrent;
       try {
         expect(await backend.control.connect(), 'connected');
-        // The server and the first eight of the backups that stand in for it:
-        // the one under another IP preference is not among them.
-        expect(await events.readAsLines(), ['runVPN with 9 servers']);
+        // The server and the first eight of its backups: the one under
+        // another IP preference among them, where the user has it.
+        expect(await events.readAsLines(), [
+          'runVPN with 9 servers, 1 of them under rules of their own',
+        ]);
         await moved(0, 'Fixture');
-        expect([
-          for (final member in catalogList(
-            catalogMap(
-              (await backend.control.automationStatus())['core'],
-            )['members'],
-          ))
-            member['nodeID'],
-        ], order.take(9));
+        expect(
+          [
+            for (final member in catalogList(
+              catalogMap(
+                (await backend.control.automationStatus())['core'],
+              )['members'],
+            ))
+              member['nodeID'],
+          ],
+          [order[0], other, ...order.skip(1).take(7)],
+        );
 
         // The core moves to a backup, and the selection follows it. A change
         // of per-app routing then still reaches the tunnel as it runs: it is
         // the tunnel of the server it started with, and is asked as that one.
-        await moved(1, 'S1');
+        await moved(2, 'S1');
         expect(await verified('S1'), true);
         await backend.control.updateTunnelSettings(
           settings.copyWith(
@@ -6713,8 +6725,11 @@ for line in sys.stdin:
           ),
         );
         expect(await backend.control.state(), 'connected');
+        // The rules send the program direct: beside the outbound that carries
+        // the other programs' traffic, the direct one of the server under
+        // another IP preference, which its rule set names.
         expect((await events.readAsLines()).skip(1), [
-          'reloadVPN same rules +3 outbounds +1',
+          'reloadVPN same rules +3 outbounds +2',
         ]);
 
         // A refresh changes a backup. The tunnel keeps the one it has, and a
@@ -6722,7 +6737,7 @@ for line in sys.stdin:
         changed = 1;
         await backend.control.refreshSubscription(group);
         expect((await events.readAsLines()).length, 2);
-        await moved(3, 'S3');
+        await moved(4, 'S3');
         expect(await verified('S3'), false);
 
         // The core has the first eight backups; the order of the others is
@@ -6756,6 +6771,545 @@ for line in sys.stdin:
     },
     timeout: const Timeout(Duration(seconds: 120)),
   );
+
+  // A backup under another routing profile stands behind the server as the
+  // tunnel its own start would be: the core changes the rules and the DNS with
+  // the server (the config's "elarniRuleSets"), and each server is found by
+  // the hosts of its own tunnel.
+  test('failover in the core moves to a backup under another routing profile, '
+      'with its rules', () async {
+    await backend.dispose();
+    final check = {
+      'id': 'fixture',
+      'url': 'http://127.0.0.1:${target.port}/fixture',
+      'expectedStatus': 200,
+      'expectedBody': body,
+    };
+    backend = createBackend(
+      coreFailover: true,
+      automationProbeSeconds: 2,
+      automationRetrySeconds: 1,
+      livenessInterval: const Duration(minutes: 5),
+      livenessTargets: [check],
+    );
+    // The direct outbound then asks the tunnel's DNS, whose hosts name the
+    // sites of this test.
+    await backend.control.updateTunnelSettings(
+      (await backend.control.tunnelSettings()).copyWith(
+        profilePreferredIP: 'ipv4',
+      ),
+    );
+    // The two servers have one name, and each one's own profile says where
+    // it is: nothing answers at the first address, the fixture at the second.
+    String server(String name, int port, String address) => jsonEncode({
+      'remarks': name,
+      'dns': {
+        'hosts': {'domain:backup.test': address},
+      },
+      'outbounds': [
+        {
+          'tag': 'proxy',
+          'protocol': 'vless',
+          'settings': {
+            'vnext': [
+              {
+                'address': 'node.backup.test',
+                'port': port,
+                'users': [
+                  {'id': userID, 'encryption': 'none'},
+                ],
+              },
+            ],
+          },
+        },
+      ],
+    });
+    final feed = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+    addTearDown(() => feed.close(force: true));
+    feed.listen((request) async {
+      request.response.write(
+        server('Fixture', Uri.parse(profile).port, '127.0.0.1'),
+      );
+      await request.response.close();
+    });
+    final local = (await backend.control.importClientProfiles(
+      content: server('Primary', await freePort(), '127.0.0.2'),
+    )).snapshot.subscriptions.single;
+    final added = await backend.control.addSubscription(
+      'http://127.0.0.1:${feed.port}/feed',
+    );
+    final provider = added.snapshot.subscriptions
+        .singleWhere((source) => source.id != local.id)
+        .id;
+    final primary = local.nodes.single.id;
+    final fixture =
+        (await backend.control.refreshSubscription(
+              provider,
+              challenge: added.warning!.challenge,
+            )).snapshot.subscriptions
+            .singleWhere((source) => source.id == provider)
+            .nodes
+            .single
+            .id;
+    // Each profile sends one site direct, to the address its own hosts give
+    // it, and blocks the other profile's.
+    Future<String> route(
+      String name, {
+      required String direct,
+      required String blocked,
+    }) async => (await backend.control.importRouting(
+      jsonEncode({
+        'Name': name,
+        'RemoteDNSType': 'DoU',
+        'RemoteDNSIP': '1.1.1.1',
+        'DomesticDNSType': 'DoU',
+        'DomesticDNSIP': '8.8.8.8',
+        'DnsHosts': {direct: '127.0.0.1'},
+        'DirectSites': ['full:$direct'],
+        'BlockSites': ['full:$blocked'],
+      }),
+    )).profiles.singleWhere((profile) => profile.name == name).id;
+    await backend.control.assignRoutingProfile(
+      local.id,
+      await route('Primary route', direct: 'stays.test', blocked: 'moves.test'),
+    );
+    await backend.control.assignRoutingProfile(
+      provider,
+      await route('Backup route', direct: 'moves.test', blocked: 'stays.test'),
+    );
+    await backend.control.selectNode(primary);
+    await backend.control.configureAutomation(
+      AutomationConfiguration(
+        enabled: true,
+        policy: AutomationSelectionPolicy.orderedFallback,
+        subscriptionId: local.id,
+        nodeIds: [primary, fixture],
+        targets: [
+          AutomationTarget(
+            id: 'fixture',
+            url: check['url']! as String,
+            expectedStatus: 200,
+            expectedBody: body,
+          ),
+        ],
+      ),
+    );
+    try {
+      targetHosts.clear();
+      expect(await backend.control.connect(), 'connected');
+      final ports = await backend.control.tunnelSettings();
+      final since = (await backend.control.runtimeMetrics())['connectedSince'];
+      // On the server it started with, the tunnel runs under that server's
+      // profile.
+      await checkSocks(
+        ports.socksPort,
+        target.port,
+        host: 'stays.test',
+        targetDomain: 'stays.test',
+      );
+      for (var i = 0; i < 100; i++) {
+        if ((await backend.control.automationStatus())['core'] != null) break;
+        await Future<void>.delayed(const Duration(milliseconds: 100));
+      }
+      final held = (await backend.control.automationStatus())['core'];
+      expect(held, isNotNull, reason: 'the core holds no backup');
+      expect(
+        [
+          for (final member in catalogList(catalogMap(held)['members']))
+            member['nodeID'],
+        ],
+        [primary, fixture],
+      );
+      coreMethods = [];
+      for (var i = 0; i < 600; i++) {
+        if ((await backend.control.subscriptions()).selectedNodeId == fixture)
+          break;
+        await Future<void>.delayed(const Duration(milliseconds: 100));
+      }
+      expect((await backend.control.subscriptions()).selectedNodeId, fixture);
+      final metrics = await backend.control.runtimeMetrics();
+      expect(metrics['state'], 'connected');
+      expect(metrics['connectedSince'], since);
+      expect(
+        coreMethods!.where((method) => method == 'runXrayFromJson'),
+        isEmpty,
+        reason: 'the core that runs moved to the backup',
+      );
+      // The tunnel is under the backup's profile now: its rules send the
+      // site direct, and its hosts say where the site is.
+      await checkSocks(
+        ports.socksPort,
+        target.port,
+        host: 'moves.test',
+        targetDomain: 'moves.test',
+      );
+      // And blocks what the profile of the server it left sent direct.
+      await expectLater(
+        checkSocks(
+          ports.socksPort,
+          target.port,
+          host: 'stays.test',
+          targetDomain: 'stays.test',
+        ),
+        throwsA(anything),
+      );
+      expect(targetHosts['moves.test'], 1);
+      expect(
+        targetHosts['stays.test'],
+        1,
+        reason: 'only the request made before the move reached the site',
+      );
+    } finally {
+      await backend.control.disconnect();
+    }
+  }, timeout: const Timeout(Duration(seconds: 90)));
+
+  // The stand-in helper again: what the app asks of a tunnel whose core holds
+  // backups under another routing profile.
+  test(
+    'a tunnel holds the backups under another routing profile with their rule '
+    'set',
+    () async {
+      await backend.dispose();
+      backend = createBackend(
+        coreFailover: true,
+        // The stand-in's listeners pass no traffic, and it never exits.
+        livenessTargets: const [],
+        helperExitGrace: const Duration(milliseconds: 500),
+      );
+      final assets = '${coreEnvironment['LOCALAPPDATA']}/Elarni/assets';
+      final events = File.fromUri(temporary.uri.resolve('rule-set-events'));
+      final move = File.fromUri(temporary.uri.resolve('rule-set-move'));
+      await useStub('''
+import json, os, socket, subprocess, sys, threading, time, uuid
+listeners = []
+running = None
+members = []
+output = threading.Lock()
+def say(value):
+    with output: print(json.dumps(value), flush=True)
+def note(entry):
+    with open(${jsonEncode(events.path)}, 'a') as events: print(json.dumps(entry), file=events)
+# What a reload may not change: the request but its configuration, and the
+# configuration but its routing rules, those of its rule sets, and its
+# outbounds after the first.
+def frame(payload):
+    config = json.loads(payload['configJSON'])
+    config.get('routing', {}).pop('rules', None)
+    sets = config.get('elarniRuleSets', {}).get('sets', [])
+    told = [[len(item['members']), len(item['routing'].pop('rules'))] for item in sets]
+    outbounds = config.pop('outbounds')
+    rest = {key: value for key, value in payload.items() if key not in ('configJSON', 'reuseSession')}
+    return json.dumps([rest, config, outbounds[0]], sort_keys=True), told
+# The "core" moves to the member the test names, and says so.
+def watch():
+    seq = 0
+    while True:
+        time.sleep(0.02)
+        try:
+            with open(${jsonEncode(move.path)}) as file: active = int(file.read())
+            os.remove(${jsonEncode(move.path)})
+        except (OSError, ValueError):
+            continue
+        seq += 1
+        say({'event': 'failover', 'data': {'seq': seq, 'active': members[active], 'since': 1000 + seq,
+            'switches': seq - 1, 'checks': 0, 'transfers': 0, 'exhausted': False,
+            'members': [{'tag': tag, 'state': 'active' if index == active else 'standby'} for index, tag in enumerate(members)]}})
+threading.Thread(target=watch, daemon=True).start()
+for line in sys.stdin:
+    request = json.loads(line)
+    method = request['method']
+    if method == 'runVPN':
+        members = request['payload'].get('failover', {}).get('members', [])
+        running = frame(request['payload'])
+        note({'method': method, 'servers': len(members), 'sets': running[1], 'assets': request['payload'].get('assetRevision')})
+        config = json.loads(request['payload']['configJSON'])
+        for inbound in config['inbounds']:
+            if inbound['protocol'] in ('socks', 'http'):
+                listener = socket.socket()
+                listener.bind(('127.0.0.1', inbound['port']))
+                listener.listen(32)
+                listeners.append(listener)
+        say({'success': True, 'data': {}})
+    elif method == 'reloadVPN':
+        asked = frame(request['payload'])
+        note({'method': method, 'same': asked[0] == running[0], 'sets': asked[1], 'assets': request['payload'].get('assetRevision')})
+        running = asked
+        say({'success': True, 'data': {}})
+    elif method == 'stopVPN':
+        for listener in listeners: listener.close()
+        listeners.clear()
+        say({'success': True, 'data': {}})
+    elif method == 'prepareRoutingAssets':
+        # Each profile gets files of its own; the core runs only a profile whose directory exists.
+        revision = uuid.uuid4().hex + uuid.uuid4().hex
+        os.makedirs(os.path.join(${jsonEncode(assets)}, revision))
+        say({'success': True, 'data': {'assetRevision': revision, 'geofileStatus': 'ready', 'reductionStatus': 'ready', 'geofiles': []}})
+        break
+    else:
+        child = subprocess.Popen([${jsonEncode(corePath)}], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+        child.stdin.write(line)
+        child.stdin.flush()
+        with output: print(child.stdout.readline(), end='', flush=True)
+        child.stdin.close()
+        child.wait(timeout=10)
+        break
+''');
+      String server(int number) => Uri.parse(
+        profile.replaceFirst(
+          userID,
+          '00000000-0000-4000-8000-0000000001'
+          '${number.toRadixString(16).padLeft(2, '0')}',
+        ),
+      ).replace(fragment: 'S$number').toString();
+      final feed = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+      addTearDown(() => feed.close(force: true));
+      feed.listen((request) async {
+        request.response.write([server(1), server(2)].join('\n'));
+        await request.response.close();
+      });
+      await prepare();
+      final local =
+          (await backend.control.subscriptions()).subscriptions.single;
+      final added = await backend.control.addSubscription(
+        'http://127.0.0.1:${feed.port}/feed',
+      );
+      final provider = added.snapshot.subscriptions
+          .singleWhere((source) => source.id != local.id)
+          .id;
+      final nodes = [
+        ...local.nodes,
+        ...(await backend.control.refreshSubscription(
+              provider,
+              challenge: added.warning!.challenge,
+            )).snapshot.subscriptions
+            .singleWhere((source) => source.id == provider)
+            .nodes,
+      ];
+      String id(String name) =>
+          nodes.singleWhere((node) => node.name == name).id;
+      // Two profiles with other rules, each over geofiles of its own links.
+      CatalogMap profileOf(String name, String site) => {
+        'Name': name,
+        'RemoteDNSType': 'DoU',
+        'RemoteDNSIP': '1.1.1.1',
+        'DomesticDNSType': 'DoU',
+        'DomesticDNSIP': '8.8.8.8',
+        'DirectSites': ['full:$site'],
+        'Geositeurl': 'https://fixture.invalid/$name/geosite.dat',
+        'UseChunkFiles': 'true',
+      };
+      Future<String> route(String name, String site) async =>
+          (await backend.control.importRouting(
+            jsonEncode(profileOf(name, site)),
+          )).profiles.singleWhere((profile) => profile.name == name).id;
+      final first = await route('first', 'one.example');
+      final second = await route('second', 'two.example');
+      await backend.control.assignRoutingProfile(local.id, first);
+      await backend.control.assignRoutingProfile(provider, second);
+      Object? files(String route) => catalogList(
+        catalogMap(storedCatalog!['committed'])['profiles'],
+      ).singleWhere((profile) => profile['id'] == route)['assetRevision'];
+      expect(files(first), isNotNull);
+      expect(files(second), isNot(files(first)));
+      final settings = (await backend.control.tunnelSettings()).copyWith(
+        xrayTunEnabled: true,
+        blockWithoutVPN: true,
+        enforceRoutes: false,
+      );
+      await backend.control.updateTunnelSettings(settings);
+      await backend.control.configureAutomation(
+        AutomationConfiguration(
+          enabled: true,
+          policy: AutomationSelectionPolicy.orderedFallback,
+          subscriptionId: local.id,
+          nodeIds: [id('Fixture'), id('S1'), id('S2')],
+          targets: [
+            AutomationTarget(
+              id: 'fixture',
+              url: 'http://127.0.0.1:${target.port}/fixture',
+              expectedStatus: 200,
+              expectedBody: body,
+            ),
+          ],
+        ),
+      );
+      Future<List<CatalogMap>> told() async => [
+        for (final line in await events.readAsLines())
+          catalogMap(jsonDecode(line)),
+      ];
+      // The rule sets a request had: the servers and the rules of each.
+      List<Object?> sets(CatalogMap entry) => entry['sets']! as List;
+      // The stand-in's core moves to its member [index]; the app follows.
+      Future<void> moved(int index, String name) async {
+        await move.writeAsString('$index');
+        for (var i = 0; i < 200; i++) {
+          final core = (await backend.control.automationStatus())['core'];
+          if (catalogMap(core ?? const {})['activeNodeID'] == id(name) &&
+              (await backend.control.subscriptions()).selectedNodeId ==
+                  id(name))
+            return;
+          await Future<void>.delayed(const Duration(milliseconds: 50));
+        }
+        fail('the app did not follow the core to $name');
+      }
+
+      try {
+        expect(await backend.control.connect(), 'connected');
+        // The server, and both backups behind it under one rule set: the
+        // rules of their own profile. The core has the first profile's files.
+        var asked = await told();
+        expect(asked, hasLength(1));
+        expect(asked.single['method'], 'runVPN');
+        expect(asked.single['servers'], 3);
+        expect(asked.single['assets'], files(first));
+        final rules = (sets(asked.single).single! as List)[1] as int;
+        expect(sets(asked.single), [
+          [2, rules],
+        ]);
+        await moved(0, 'Fixture');
+
+        // A change of per-app routing reaches the tunnel as it runs, in the
+        // rules of its rule set too.
+        await backend.control.updateTunnelSettings(
+          settings.copyWith(
+            perAppMode: 'bypass',
+            perAppProcesses: ['fixture.exe'],
+          ),
+        );
+        expect(await backend.control.state(), 'connected');
+        asked = await told();
+        expect(asked, hasLength(2));
+        expect(asked.last['method'], 'reloadVPN');
+        expect(asked.last['same'], true);
+        final grown = (sets(asked.last).single! as List)[1] as int;
+        expect(grown, greaterThan(rules));
+        expect(sets(asked.last), [
+          [2, grown],
+        ]);
+
+        // The core moves to a backup, and the selection follows it to a
+        // server under the other profile. The tunnel is still the one that
+        // was started, with the files it holds: a change of per-app routing
+        // is asked of it as that tunnel.
+        await moved(1, 'S1');
+        await backend.control.updateTunnelSettings(
+          settings.copyWith(
+            perAppMode: 'bypass',
+            perAppProcesses: ['fixture.exe', 'other.exe'],
+          ),
+        );
+        expect(await backend.control.state(), 'connected');
+        asked = await told();
+        expect(asked, hasLength(3));
+        expect(asked.last['method'], 'reloadVPN');
+        expect(asked.last['same'], true);
+        expect(asked.last['assets'], files(first));
+
+        // The user gives the first profile other rules. The selected server
+        // is not under it, but the core holds one that is, with the rules as
+        // they were: the tunnel starts again, from the selected server, with
+        // the first one behind it under a rule set.
+        await backend.control.updateRoutingProfile(
+          first,
+          jsonEncode(profileOf('first', 'changed.example')),
+        );
+        expect(await backend.control.state(), 'connected');
+        asked = await told();
+        expect(asked.length, greaterThan(3));
+        expect(asked.skip(3).map((entry) => entry['method']), ['runVPN']);
+        expect(asked.last['servers'], 3);
+        expect(asked.last['assets'], files(second));
+        expect((sets(asked.last).single! as List)[0], 1);
+      } finally {
+        await backend.control.disconnect();
+      }
+    },
+    timeout: const Timeout(Duration(seconds: 120)),
+  );
+
+  // The core of a server reads the geofiles of that server's profile for the
+  // rules of the backups it holds too, so a profile's files keep the codes of
+  // the other profiles over the same links.
+  test('a profile\'s geofiles keep the codes of the other profiles over the '
+      'same links', () async {
+    final requests = File.fromUri(temporary.uri.resolve('shared-codes'));
+    await useStub('''
+import json, sys, uuid
+request = json.loads(sys.stdin.readline())
+if request['method'] == 'prepareRoutingAssets':
+    with open(${jsonEncode(requests.path)}, 'a') as log: print(json.dumps(request['payload']), file=log)
+    print(json.dumps({'success': True, 'data': {'assetRevision': uuid.uuid4().hex + uuid.uuid4().hex, 'geofileStatus': 'ready', 'reductionStatus': 'ready', 'geofiles': []}}), flush=True)
+else:
+    print(json.dumps({'success': False, 'error': 'unexpected'}), flush=True)
+''');
+    Future<String> route(
+      String name,
+      String link, {
+      List<String> proxy = const [],
+      List<String> direct = const [],
+      List<String> block = const [],
+      List<String> directIPs = const [],
+    }) async => (await backend.control.importRouting(
+      jsonEncode({
+        'Name': name,
+        'RemoteDNSType': 'DoU',
+        'RemoteDNSIP': '1.1.1.1',
+        'DomesticDNSType': 'DoU',
+        'DomesticDNSIP': '8.8.8.8',
+        'ProxySites': proxy,
+        'DirectSites': direct,
+        'BlockSites': block,
+        'DirectIp': directIPs,
+        'Geoipurl': 'https://fixture.invalid/$link/geoip.dat',
+        'Geositeurl': 'https://fixture.invalid/$link/geosite.dat',
+        'UseChunkFiles': 'true',
+      }),
+    )).profiles.singleWhere((profile) => profile.name == name).id;
+    // What the last preparation of the profile that needs [code] asked for.
+    void asked(String code, List<String> needed, List<String> skipped) {
+      final request = [
+        for (final line in requests.readAsLinesSync())
+          catalogMap(jsonDecode(line)),
+      ].lastWhere((request) => (request['selectors']! as List).contains(code));
+      expect(request['selectors'], needed, reason: 'needed with $code');
+      expect(request['optional'], skipped, reason: 'kept with $code');
+    }
+
+    await route(
+      'one',
+      'shared',
+      proxy: ['geosite:one'],
+      direct: ['geosite:mine'],
+    );
+    asked('geosite:one', ['geosite:one'], ['geosite:mine']);
+    final second = await route(
+      'two',
+      'shared',
+      proxy: ['geosite:two'],
+      block: ['geosite:theirs'],
+      directIPs: ['!geoip:ru'],
+    );
+    await route('three', 'other', proxy: ['geosite:three']);
+    // The codes of the other profile over the same links stay in the files.
+    // None of them is needed here, not the one the other profile's rule
+    // negates either, which that profile's own files may not lack: the
+    // profile that needs a code the files lack says so at its own preparation.
+    asked(
+      'geosite:one',
+      ['geosite:one'],
+      ['geoip:ru', 'geosite:mine', 'geosite:theirs', 'geosite:two'],
+    );
+    asked(
+      'geosite:two',
+      ['geosite:two'],
+      ['geoip:!ru', 'geosite:mine', 'geosite:one', 'geosite:theirs'],
+    );
+    asked('geosite:three', ['geosite:three'], []);
+    // A profile that is off runs no server.
+    await backend.control.setRoutingProfileEnabled(second, false);
+    asked('geosite:one', ['geosite:one'], ['geosite:mine']);
+  });
 
   // When every backup fails, the round ends where it began: the primary is
   // selected, saved and running again, started once rather than per backup.

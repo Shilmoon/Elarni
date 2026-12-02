@@ -422,11 +422,13 @@ extension _ProxyRuntime on DesktopProxy {
   );
 
   // What a core is started with. [failover] names the servers it changes
-  // between by itself; a tunnel takes a reload only with the one it has.
+  // between by itself; a tunnel takes a reload only with the one it has, and
+  // with the geofiles it holds ([running]).
   CatalogMap _corePayload(
     DesktopCatalog catalog,
     String config, {
     CatalogMap? failover,
+    bool running = false,
   }) => {
     'configJSON': config,
     'failover': ?failover,
@@ -447,7 +449,7 @@ extension _ProxyRuntime on DesktopProxy {
         'answerInbound': catalog.settings.answerInbound,
       },
     },
-    ...DesktopProxy._runtimeAssets(catalog),
+    ...running ? _heldAssets(catalog) : DesktopProxy._runtimeAssets(catalog),
   };
 
   // Whether the running tunnel took the candidate's configuration as it is.
@@ -473,8 +475,8 @@ extension _ProxyRuntime on DesktopProxy {
         !candidate.settings.xrayTunEnabled ||
         candidate.selected == null ||
         candidate.selected != before.selected ||
-        jsonEncode(_corePayload(candidate, '')) !=
-            jsonEncode(_corePayload(before, '')) ||
+        jsonEncode(_corePayload(candidate, '', running: true)) !=
+            jsonEncode(_corePayload(before, '', running: true)) ||
         // Of the settings only per-app routing compiles to rules alone; any
         // other would be prepared here and then again for its restart.
         jsonEncode(perAppLess(candidate.settings)) !=
@@ -490,7 +492,12 @@ extension _ProxyRuntime on DesktopProxy {
       if (_process != launch || _state != 'connected') return false;
       await _native(
         'reloadVPN',
-        _corePayload(candidate, ready.config, failover: ready.failover?.spec),
+        _corePayload(
+          candidate,
+          ready.config,
+          failover: ready.failover?.spec,
+          running: true,
+        ),
       );
       // The same outbounds, which the candidate may know by other servers
       // and revisions.

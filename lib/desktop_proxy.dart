@@ -860,8 +860,9 @@ final class DesktopProxy {
           profilePreferredIP: preference,
         );
 
-  // The compiler's whole reply. [backups] stand behind the server under its
-  // own routing and settings; only a tunnel's config has them.
+  // The compiler's whole reply. [backups] stand behind the server, each as
+  // the tunnel its own start would compile (DesktopAutomation.coreCandidates);
+  // only a tunnel's config has them.
   static CatalogMap _compileWith(
     DomainRequest request,
     DesktopCatalog catalog,
@@ -879,7 +880,7 @@ final class DesktopProxy {
         catalog,
         routeID == null ? null : catalog.route(routeID as String),
         _nodeSettings(catalog, node),
-        failoverServers: [for (final id in backups) catalog.node(id)['config']],
+        failoverCandidates: DesktopAutomation.coreCandidates(catalog, backups),
       ),
       node,
     );
@@ -916,7 +917,7 @@ final class DesktopProxy {
     DesktopCatalog catalog,
     CatalogMap? routing,
     TunnelSettings nodeSettings, {
-    List<Object?> failoverServers = const [],
+    List<CatalogMap> failoverCandidates = const [],
   }) {
     final settings = nodeSettings.listeners;
     return {
@@ -946,7 +947,8 @@ final class DesktopProxy {
         'perAppMode': settings.perAppMode,
         'perAppProcesses': settings.perAppProcesses,
         'perAppTargets': catalog.perAppTargets(settings),
-        if (failoverServers.isNotEmpty) 'failoverServers': failoverServers,
+        if (failoverCandidates.isNotEmpty)
+          'failoverCandidates': failoverCandidates,
       },
     };
   }

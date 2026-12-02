@@ -34,6 +34,18 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
   profile has rules, which was refused before ("Automatic checks unavailable for this routing
   setup"): the app still checks no server and moves to none by itself under such rules, and the
   core moves between the servers that share them.
+- On Windows and Linux, the headless daemon included, a backup under other rules stands in
+  without a restart too: a server under another routing profile, of another subscription, or
+  with another IP preference. The core is started with the routing rules and the DNS each such
+  server's own tunnel would have, and changes them together with the server. Connections open at
+  the move keep the route they were given. A backup is still reached by a restart when its
+  tunnel differs in what a running core has one of: fake DNS on or off or its address pool,
+  geofiles from other links, an observatory or a routing script, the listeners. A routing
+  profile's reduced geofiles now keep the lists of the other enabled profiles over the same
+  links; files made before this version get them at their next weekly refresh, and until then a
+  backup whose rules read those lists is reached by a restart. So is one whose rules name a list
+  that only one of the two profiles' files have. A change of a backup's routing profile starts
+  a running tunnel that holds that backup again.
 
 ## 0.6.6 - 2026-11-30
 

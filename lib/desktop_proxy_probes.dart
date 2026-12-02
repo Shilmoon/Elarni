@@ -429,29 +429,82 @@ extension _ProxyProbes on DesktopProxy {
     try {
       final node = catalog.node(catalog.selected!);
       // With the backups the next tunnel's core may move to.
-      final raw = (await _compileTunnel(
-        catalog,
-        node,
-        _coreBackups(catalog),
-      )).raw;
+      final config = catalogMap(
+        jsonDecode(
+          (await _compileTunnel(catalog, node, _coreBackups(catalog))).raw,
+        ),
+      );
       final endpoints = catalogList(
         (await DesktopProxy._domainOff(domainPath, 'profileEndpoints', {
-          'config': jsonDecode(raw),
+          'config': config,
         }))['endpoints'],
       ).where((e) => e['physical'] == true).toList();
-      final mappings = await _hostMappings(raw, endpoints);
+      final mappings = await _endpointMappings(config, endpoints);
       await Future.wait([
         for (final endpoint in endpoints)
           _endpointAddresses(
             endpoint,
             DesktopProxy._nodeSettings(catalog, node),
-            mapping: mappings[endpoint['host']] as Map?,
+            mapping: mappings[endpoint['addressPath']],
           ).then<void>((_) {}, onError: (Object _) {}),
         // A dead tunnel answers nothing; the restart must not wait for it.
       ]).timeout(const Duration(seconds: 3));
     } on Object {
       // Left to the restart's own preparation.
     }
+  }
+
+  // The tag of the outbound an endpoint of a config with [outbounds] is of.
+  static Object? _endpointOutbound(List outbounds, CatalogMap endpoint) {
+    final index = int.tryParse(
+      (endpoint['addressPath']! as String).split('/').elementAtOrNull(2) ?? '',
+    );
+    return index != null &&
+            index >= 0 &&
+            index < outbounds.length &&
+            outbounds[index] is Map
+        ? (outbounds[index] as Map)['tag']
+        : null;
+  }
+
+  // What the hosts of the DNS each of a tunnel's [endpoints] is found under
+  // say of its name, by the endpoint's address path. A server that stands in
+  // under a rule set (the "elarniRuleSets" of [config]) is found as its own
+  // tunnel finds it: by that rule set's DNS, whose hosts may give its name
+  // another address than the tunnel's own give the same name.
+  Future<Map<String, Map>> _endpointMappings(
+    CatalogMap config,
+    List<CatalogMap> endpoints,
+  ) async {
+    final outbounds = config['outbounds'] as List? ?? const [];
+    final sets = switch (config['elarniRuleSets']) {
+      {'sets': final List sets} => sets,
+      _ => const [],
+    };
+    // The endpoints under each DNS section.
+    final sections = <String, List<CatalogMap>>{};
+    for (final endpoint in endpoints) {
+      final tag = _endpointOutbound(outbounds, endpoint);
+      var dns = config['dns'];
+      for (final set in sets) {
+        if (set case {
+          'members': final List members,
+        } when tag != null && members.contains(tag))
+          dns = set['dns'];
+      }
+      (sections[jsonEncode({'dns': dns})] ??= []).add(endpoint);
+    }
+    final found = <String, Map>{};
+    await Future.wait([
+      for (final MapEntry(key: section, value: its) in sections.entries)
+        _hostMappings(section, its).then((mappings) {
+          for (final endpoint in its) {
+            if (mappings[endpoint['host']] case final Map mapping)
+              found[endpoint['addressPath']! as String] = mapping;
+          }
+        }),
+    ]);
+    return found;
   }
 
   Future<CatalogMap> _hostMappings(String config, List<CatalogMap> endpoints) {

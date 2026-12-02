@@ -35,8 +35,9 @@ extension _ProxyCatalog on DesktopProxy {
     ];
     if (jsonEncode(pages(before)) != jsonEncode(pages(candidate))) return true;
     if (jsonEncode(was) == jsonEncode(now)) return false;
-    // The compiler takes the first eight of the backups that can stand in:
-    // the others, and their order, are not the core's.
+    // The compiler takes the first eight of the backups whose tunnel can
+    // share a core with the server's: the others, and their order, are not
+    // the core's.
     try {
       return jsonEncode(await _coreServers(before, was)) !=
           jsonEncode(await _coreServers(candidate, now));
@@ -70,6 +71,20 @@ extension _ProxyCatalog on DesktopProxy {
       candidate,
       revised: (id) => edited && was[id] != now[id],
     );
+  }
+
+  // The geofiles of the running tunnel as [catalog] names them. Its core
+  // holds those of the server it was started with, which the selection has
+  // left once the core moved to a backup under another routing profile.
+  CatalogMap _heldAssets(DesktopCatalog catalog) {
+    final server = _coreLayout?.server;
+    final known =
+        server != null &&
+        catalog.sources.any(
+          (source) =>
+              catalogList(source['nodes']).any((node) => node['id'] == server),
+        );
+    return DesktopProxy._runtimeAssets(catalog, nodeId: known ? server : null);
   }
 
   // The backups a tunnel started from [catalog] would give its core, in its
@@ -147,39 +162,28 @@ extension _ProxyCatalog on DesktopProxy {
     final standby = DesktopAutomation.coreServers(compiled.failover, backups);
     final outbounds = config['outbounds'] as List? ?? const [];
     // The backup an endpoint is of; null for the server's own.
-    String? backup(CatalogMap endpoint) {
-      final index = int.tryParse(
-        (endpoint['addressPath']! as String).split('/').elementAtOrNull(2) ??
-            '',
-      );
-      return index != null &&
-              index >= 0 &&
-              index < outbounds.length &&
-              outbounds[index] is Map
-          ? standby[(outbounds[index] as Map)['tag']]
-          : null;
-    }
+    String? backup(CatalogMap endpoint) =>
+        standby[_ProxyProbes._endpointOutbound(outbounds, endpoint)];
 
     final resolved = <String, Object?>{}, unavailable = <String>[];
     // A start begins anew: only what this tunnel resolved may be given to its
     // reloads, never an address an earlier tunnel had for the host.
     final addresses = <String, String>{if (reload) ..._tunnelAddresses};
-    final mappings = await _hostMappings(
-      raw,
-      endpoints.where((e) => e['physical'] == true).toList(),
-    );
+    final physical = endpoints.where((e) => e['physical'] == true).toList();
+    // Each endpoint's name as the hosts of the DNS it is found under give it:
+    // a backup under a rule set has that rule set's.
+    final mappings = await _endpointMappings(config, physical);
     // A backup's endpoint is optional, and reached as that server's own
     // settings say: the address family the user chose for the server in
     // front of it says nothing of this one.
     Future<void> resolve(CatalogMap endpoint) async {
       final owner = backup(endpoint), optional = owner != null;
       final path = endpoint['addressPath']! as String;
-      final host = endpoint['host']! as String;
       // The endpoint as a whole, not only its host: its own address hints
       // and mapping choose among the host's addresses.
       final key = jsonEncode([
         {...endpoint}..remove('addressPath'),
-        mappings[host],
+        mappings[path],
       ]);
       try {
         addresses[key] = resolved[path] =
@@ -190,7 +194,7 @@ extension _ProxyCatalog on DesktopProxy {
                 catalog,
                 optional ? catalog.node(owner) : node,
               ),
-              mapping: mappings[host] as Map?,
+              mapping: mappings[path],
               optional: optional,
             )).first.address;
       } on Object catch (error) {
@@ -206,7 +210,6 @@ extension _ProxyCatalog on DesktopProxy {
     // The backups' names are looked up together, beside the server's own: a
     // resolver that answers none of them delays the start by one wait, not by
     // one for each.
-    final physical = endpoints.where((e) => e['physical'] == true).toList();
     final beside = Future.wait([
       for (final endpoint in physical)
         if (backup(endpoint) != null) resolve(endpoint),
@@ -225,7 +228,10 @@ extension _ProxyCatalog on DesktopProxy {
         'resolved': resolved,
         'unavailable': unavailable,
         'pin': catalog.settings.resolveServer,
-        'pinHosts': mappings.keys.toList(),
+        'pinHosts': {
+          for (final endpoint in physical)
+            if (mappings.containsKey(endpoint['addressPath'])) endpoint['host'],
+        }.toList(),
       });
     } on PlatformException catch (error) {
       // Without the servers that did not resolve, nothing is left to connect
@@ -240,8 +246,8 @@ extension _ProxyCatalog on DesktopProxy {
     if (catalog.settings.xrayTunEnabled) {
       _tunnelAddresses = addresses;
       _tunnelNames = {
-        for (final endpoint in endpoints.where((e) => e['physical'] == true))
-          if ((mappings[endpoint['host']] as Map?)?['alias'] as String? ??
+        for (final endpoint in physical)
+          if (mappings[endpoint['addressPath']]?['alias'] as String? ??
                   endpoint['host']! as String
               case final name)
             if (_hostAddresses[name] case final found?)
@@ -387,48 +393,33 @@ extension _ProxyCatalog on DesktopProxy {
     });
   }
 
-  // Xray reads a leading ! on an IP rule like one before the code.
-  static final _geodataSelector = RegExp(
-    r'^!*(geoip:|geosite:|ext:|ext-ip:|ext-site:|ext-domain:)',
-  );
-
   // Direct and Block rules and domestic DNS domains may name codes the geofiles
   // lack, which the core then skips; Proxy rules and servers need their codes.
   CatalogMap _assetSelectors(DesktopCatalog catalog, CatalogMap route) {
-    final selectors = <String>{}, optional = <String>{};
-    void collect(Object? value, Set<String> into) {
-      if (value is Map) {
-        for (final item in value.values) collect(item, into);
-      }
-      if (value is List) {
-        for (final item in value) collect(item, into);
-      }
-      if (value is String && _geodataSelector.hasMatch(value)) into.add(value);
-    }
-
-    final model = catalogMap(route['routeModel'] ?? <String, Object?>{});
-    final dns = catalogMap(model['dnsPolicy'] ?? <String, Object?>{});
-    for (final rule in catalogList(model['rules'])) {
-      collect(
-        rule,
-        {'direct', 'block'}.contains(rule['action']) ? optional : selectors,
-      );
-    }
-    collect(dns['domesticDomains'], optional);
-    collect({
-      ...model,
-      'rules': null,
-      'dnsPolicy': {...dns, 'domesticDomains': null},
-    }, selectors);
-    for (final source in catalog.sources) {
-      if (catalog.assignments[source['id']] == route['id']) {
-        for (final node in catalogList(source['nodes'])) {
-          collect(node['config'], selectors);
-        }
+    final (:needed, :skipped) = DesktopAutomation.geodataNames(catalog, route);
+    final optional = {...skipped};
+    // The core of a server under this profile may hold servers of other
+    // profiles behind it, each with its own rules
+    // (DesktopAutomation.coreCandidates), and reads this profile's files for
+    // them when theirs come from the same links. Their codes stay in the
+    // files. None of them is needed here, and each is asked for by its name
+    // alone: the preparation refuses files that lack a code a rule negates,
+    // and this profile's must not fail for another's rule. The profile whose
+    // rule it is fails its own, and its servers then do not stand in.
+    final links = jsonEncode(DesktopAutomation.geofileLinks(route));
+    for (final other in catalog.routes) {
+      if (route['enabled'] != true ||
+          other['enabled'] != true ||
+          other['id'] == route['id'] ||
+          jsonEncode(DesktopAutomation.geofileLinks(other)) != links)
+        continue;
+      final theirs = DesktopAutomation.geodataNames(catalog, other);
+      for (final name in [...theirs.needed, ...theirs.skipped]) {
+        optional.add(DesktopAutomation.geodataList(name) ?? name);
       }
     }
     return {
-      'selectors': selectors.toList()..sort(),
+      'selectors': needed.toList()..sort(),
       'optional': optional.toList()..sort(),
     };
   }
@@ -514,13 +505,23 @@ extension _ProxyCatalog on DesktopProxy {
       checkpoint = true;
       _checkGeneration(generation);
       final sameAssets =
-          jsonEncode(DesktopProxy._runtimeAssets(candidate)) ==
-          jsonEncode(DesktopProxy._runtimeAssets(before));
+          jsonEncode(_heldAssets(candidate)) == jsonEncode(_heldAssets(before));
       final coreLeft = _coreServersChanged(
         before,
         candidate,
         edited: !subscriptionRefresh,
       );
+      // A server the core holds beside the selected one whose own tunnel the
+      // user gave other rules or another DNS: the core has them as they were,
+      // in its rule set, and would run the server under them.
+      final heldChanged =
+          !subscriptionRefresh &&
+          _coreNodes.values.any(
+            (id) =>
+                id != candidate.selected &&
+                beforeSemantics[id]?.compiled !=
+                    candidateSemantics[id]?.compiled,
+          );
       var restart =
           (wasConnected || forceRestart) &&
           (forceRestart ||
@@ -535,7 +536,8 @@ extension _ProxyCatalog on DesktopProxy {
                 candidateSemantics[candidate.selected!]!,
               ) ||
               await _coreInputsChanged(before, candidate) ||
-              coreLeft);
+              coreLeft ||
+              heldChanged);
       // A server an app is routed through can leave with a refresh. That fails
       // the next Connect, which names the app's rule; it must not fail the
       // refresh, so the running tunnel then stays as it is, as on Android.

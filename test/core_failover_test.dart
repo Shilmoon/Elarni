@@ -86,21 +86,24 @@ void main() {
     );
   });
 
-  // A backup is compiled into the selected server's tunnel, and the selection
-  // follows the core to it: one whose own tunnel would run under other rules
-  // is reached by a restart. What the rules say decides, not which routing
-  // profile gives them.
-  test('a server under the same rules stands behind the selected one, '
-      'whichever routing profile gives them', () {
+  // A backup is compiled as its own tunnel, and joins the selected server's
+  // with what its tunnel has otherwise: other rules and another DNS come as a
+  // rule set the core changes to with the server
+  // (native/elarni-domain/src/rule_sets.rs). So every allowed server is a
+  // backup, and the compiler is given what its own start would compile from.
+  test('a server under other rules stands behind the selected one as the '
+      'tunnel its own start would compile', () {
     CatalogMap route(
       String id,
       String site, {
       String geosite = '',
       bool enabled = true,
+      String status = 'ready',
     }) => {
       'id': id,
       'enabled': enabled,
       'profile': {'Geositeurl': geosite},
+      'geofileStatus': status,
       'routeModel': {
         'rules': [
           {
@@ -116,120 +119,275 @@ void main() {
       'id': id,
       'format': 'xrayProfile',
       'ipPreference': ?preference,
+      'config': {
+        'outbounds': [
+          {'tag': id},
+        ],
+      },
     };
-    DesktopCatalog made(String selected, {CatalogMap? settings}) =>
-        DesktopCatalog(
+    const lists = 'https://fixture.invalid/geosite.dat';
+    // [unready] are the profiles whose geofiles are not there, each with the
+    // status it has.
+    DesktopCatalog made(
+      String selected, {
+      CatalogMap? settings,
+      Map<String, String> unready = const {},
+    }) => DesktopCatalog(
+      {
+        'selectedNodeId': selected,
+        'settings': ?settings,
+        'profiles': [
+          for (final profile in [
+            route('r1', 'full:example.com'),
+            route('r3', 'full:example.org'),
+            route('r4', 'full:example.com', geosite: lists),
+            route('r5', 'full:example.net', geosite: lists),
+            route('off', 'full:example.com', enabled: false),
+          ])
+            {...profile, 'geofileStatus': unready[profile['id']] ?? 'ready'},
+        ],
+        'assignments': {
+          'one': 'r1',
+          'three': 'r3',
+          'four': 'r4',
+          'five': 'r5',
+          'six': 'off',
+        },
+        'subscriptions': [
           {
-            'selectedNodeId': selected,
-            'settings': ?settings,
-            'profiles': [
-              route('r1', 'full:example.com'),
-              // What r1 says, with its keys in another order.
-              {
-                'profile': {'Geositeurl': '', 'Name': 'Second'},
-                'routeModel': {
-                  'dnsServers': ['1.1.1.1'],
-                  'rules': [
-                    {
-                      'ips': <String>[],
-                      'domains': ['full:example.com'],
-                      'action': 'direct',
-                    },
-                  ],
+            'id': 'one',
+            'nodes': [server('a'), server('v4', 'ipv4')],
+          },
+          {
+            'id': 'three',
+            'nodes': [server('c')],
+          },
+          {
+            'id': 'four',
+            'nodes': [server('d')],
+          },
+          {
+            'id': 'five',
+            'nodes': [server('e')],
+          },
+          {
+            'id': 'six',
+            'nodes': [server('f')],
+          },
+          {
+            'id': 'none',
+            'nodes': [server('g')],
+          },
+        ],
+      },
+      (_, _) async => {},
+      (_, _) => {},
+    );
+    final ids = ['a', 'v4', 'c', 'd', 'e', 'f', 'g'];
+    Map<String, CatalogMap> candidates(
+      String selected, {
+      CatalogMap? settings,
+      Map<String, String> unready = const {},
+    }) {
+      final catalog = made(selected, settings: settings, unready: unready);
+      final backups = DesktopAutomation.coreBackups(automation(ids), catalog);
+      // Every allowed server but the selected one, in the user's order.
+      expect(backups, [...ids]..remove(selected));
+      final given = DesktopAutomation.coreCandidates(catalog, backups);
+      expect(given, hasLength(backups.length));
+      return {
+        for (final (index, id) in backups.indexed) id: catalogMap(given[index]),
+      };
+    }
+
+    Object? model(String id) => route(id, switch (id) {
+      'r3' => 'full:example.org',
+      'r5' => 'full:example.net',
+      _ => 'full:example.com',
+    })['routeModel'];
+    final behind = candidates('a');
+    // Its own server, the routing profile that is on for it, the IP
+    // preference it has by itself.
+    expect(behind['v4'], {
+      'server': server('v4')['config'],
+      'routes': model('r1'),
+      'preferredIp': 'ipv4',
+      'sameGeofiles': true,
+    });
+    expect(behind['c'], {
+      'server': server('c')['config'],
+      'routes': model('r3'),
+      'sameGeofiles': true,
+    });
+    // A routing profile that is off is none, as for a subscription without one.
+    for (final id in ['f', 'g'])
+      expect(behind[id], {
+        'server': server(id)['config'],
+        'routes': null,
+        'sameGeofiles': true,
+      });
+    // The core reads the geofiles of the selected server's profile. Rules that
+    // name lists of other links would read other lists there.
+    expect(behind['d']!['routes'], model('r4'));
+    expect(behind['d']!['sameGeofiles'], false);
+    expect(candidates('d')['a']!['sameGeofiles'], false);
+    expect(candidates('d')['g']!['sameGeofiles'], false);
+    // Another profile over the same links reads the same lists.
+    expect(candidates('d')['e'], {
+      'server': server('e')['config'],
+      'routes': model('r5'),
+      'sameGeofiles': true,
+    });
+    // The files the core holds keep that profile's lists once its own
+    // preparation found them all (DesktopProxy._assetSelectors). Until then
+    // its rules would read lists that may be empty there.
+    for (final status in ['failed', 'pending'])
+      expect(
+        candidates('d', unready: {'r5': status})['e']!['sameGeofiles'],
+        false,
+        reason: status,
+      );
+    // The selected server's own profile is the one whose files the core has,
+    // as they are: for the servers under it, and for another whose own
+    // preparation was complete.
+    expect(
+      candidates('a', unready: {'r1': 'failed'})['v4']!['sameGeofiles'],
+      true,
+    );
+    expect(
+      candidates('d', unready: {'r4': 'failed'})['e']!['sameGeofiles'],
+      true,
+    );
+    // The preference the settings give the servers that have none of their own.
+    final settled = candidates(
+      'a',
+      settings: {'profilePreferredIP': 'ipv6', 'preferredIP': 'ipv4'},
+    );
+    expect(settled['c']!['preferredIp'], 'ipv6');
+    expect(settled['v4']!['preferredIp'], 'ipv4');
+    // A core that runs servers of two profiles keeps them when their rules
+    // change: that is a change of a tunnel's config (DesktopProxy), not of
+    // the servers recovery may use.
+    expect(
+      DesktopAutomation.coreServersChanged(
+        ['a', 'c'],
+        automation(ids),
+        made('c'),
+        revised: (_) => false,
+      ),
+      isFalse,
+    );
+  });
+
+  // The core reads the selected server's files for a backup's rules too. A list
+  // those files lack is an empty one in them, where a rule matches nothing and
+  // a negated one everything; the preparation of each profile's files says
+  // which ("skippedGeodata").
+  test('a backup whose rules name a list that only one of the two profiles\' '
+      'files have does not read the same lists', () {
+    const links = {'Geoipurl': 'https://fixture.invalid/geoip.dat'};
+    bool same({
+      List<String> held = const [],
+      List<String> own = const [],
+      List<String> ips = const [],
+      List<String> domains = const [],
+      Object? config,
+    }) {
+      CatalogMap route(String id, CatalogMap rule, List<String> empty) => {
+        'id': id,
+        'enabled': true,
+        'profile': links,
+        'geofileStatus': 'ready',
+        'skippedGeodata': empty,
+        'routeModel': {
+          'rules': [rule],
+        },
+      };
+      final catalog = DesktopCatalog(
+        {
+          'selectedNodeId': 'a',
+          'profiles': [
+            route('r1', {
+              'action': 'direct',
+              'domains': <String>[],
+              'ips': ['geoip:us'],
+            }, held),
+            route('r2', {
+              'action': 'direct',
+              'domains': domains,
+              'ips': ips,
+            }, own),
+          ],
+          'assignments': {'one': 'r1', 'two': 'r2'},
+          'subscriptions': [
+            {
+              'id': 'one',
+              'nodes': [
+                {
+                  'id': 'a',
+                  'format': 'xrayProfile',
+                  'config': <String, Object?>{},
                 },
-                'enabled': true,
-                'id': 'r2',
-              },
-              route('r3', 'full:example.org'),
-              route(
-                'r4',
-                'full:example.com',
-                geosite: 'https://fixture.invalid/geosite.dat',
-              ),
-              route('off', 'full:example.com', enabled: false),
-            ],
-            'assignments': {
-              'one': 'r1',
-              'two': 'r2',
-              'three': 'r3',
-              'four': 'r4',
-              'five': 'off',
+              ],
             },
-            'subscriptions': [
+            {
+              'id': 'two',
+              'nodes': [
+                {
+                  'id': 'b',
+                  'format': 'xrayProfile',
+                  'config': config ?? <String, Object?>{},
+                },
+              ],
+            },
+          ],
+        },
+        (_, _) async => {},
+        (_, _) => {},
+      );
+      return DesktopAutomation.coreCandidates(catalog, [
+            'b',
+          ]).single['sameGeofiles']!
+          as bool;
+    }
+
+    expect(same(ips: ['geoip:ru']), true);
+    // Empty in the files the core holds, the list itself in its own: however
+    // its rule writes the name.
+    for (final name in ['geoip:ru', '!geoip:RU', 'geoip:!ru'])
+      expect(
+        same(held: ['geoip:ru'], ips: [name]),
+        false,
+        reason: name,
+      );
+    expect(same(held: ['geosite:test'], domains: ['geosite:TEST@ads']), false);
+    // And a list its own server's profile names.
+    expect(
+      same(
+        held: ['geoip:ru'],
+        config: {
+          'routing': {
+            'rules': [
               {
-                'id': 'one',
-                'nodes': [server('a'), server('v4', 'ipv4')],
-              },
-              {
-                'id': 'two',
-                'nodes': [server('b')],
-              },
-              {
-                'id': 'three',
-                'nodes': [server('c')],
-              },
-              {
-                'id': 'four',
-                'nodes': [server('d')],
-              },
-              {
-                'id': 'five',
-                'nodes': [server('e')],
-              },
-              {
-                'id': 'none',
-                'nodes': [server('f')],
+                'ip': ['geoip:ru'],
+                'outboundTag': 'proxy',
               },
             ],
           },
-          (_, _) async => {},
-          (_, _) => {},
-        );
-    final ids = ['a', 'v4', 'b', 'c', 'd', 'e', 'f'];
-    List<String> backups(String selected, {CatalogMap? settings}) =>
-        DesktopAutomation.coreBackups(
-          automation(ids),
-          made(selected, settings: settings),
-        );
-    // A server under another profile with the same rules stands in.
-    expect(backups('a'), ['b']);
-    expect(backups('b'), ['a']);
-    // Other rules, or the same rules over other geofiles, are another tunnel.
-    expect(backups('c'), isEmpty);
-    expect(backups('d'), isEmpty);
-    // A routing profile that is off is none, as for a subscription without one.
-    expect(backups('e'), ['f']);
-    expect(backups('f'), ['e']);
-    // A server's own IP preference is the one the settings give the others.
-    const both = {'profilePreferredIP': 'ipv4', 'preferredIP': 'ipv4'};
-    expect(backups('a', settings: both), ['v4', 'b']);
-    expect(backups('v4', settings: both), ['a', 'b']);
-    // Not while the settings leave it to each profile, nor with another.
-    expect(backups('v4'), isEmpty);
-    expect(
-      backups(
-        'v4',
-        settings: {'profilePreferredIP': 'ipv6', 'preferredIP': 'ipv6'},
+        },
       ),
-      isEmpty,
+      false,
     );
-    // A core that runs servers of two profiles starts again once their rules
-    // part: the one it started on no longer stands in for the selected one.
-    bool changed(DesktopCatalog catalog) =>
-        DesktopAutomation.coreServersChanged(
-          ['a', 'b'],
-          automation(ids),
-          catalog,
-          revised: (_) => false,
-        );
-    expect(changed(made('b')), isFalse);
-    final parted = made('b');
-    final second = parted.routes.firstWhere((route) => route['id'] == 'r2');
-    (second['routeModel']! as Map)['dnsServers'] = ['9.9.9.9'];
-    parted.data['profiles'] = [
-      for (final route in parted.routes) route['id'] == 'r2' ? second : route,
-    ];
-    expect(changed(parted), isTrue);
+    // The list itself in the files the core holds, empty in its own.
+    expect(same(own: ['geoip:ru'], ips: ['geoip:ru']), false);
+    // Empty in both, as its own tunnel reads it.
+    expect(
+      same(held: ['geoip:ru'], own: ['geoip:ru'], ips: ['geoip:ru']),
+      true,
+    );
+    // A list its rules do not name, and a file they name whole.
+    expect(same(held: ['geoip:ru'], ips: ['geoip:us']), true);
+    expect(same(held: ['geoip:ru'], ips: ['ext:geoip.dat:ru']), true);
   });
 
   // The core keeps the servers it was started with, whatever the selection has
@@ -268,9 +426,10 @@ void main() {
     expect(changed(ids, enabled: false), true);
     expect(changed(ids, policy: 'fixed'), true);
     expect(changed([...ids]..remove('local-0')), true);
-    // Nor does one that got another routing profile than the selected server's.
+    // One that got another routing profile than the selected server's is
+    // still a server recovery may use.
     expect(changed(['a', ...ids], selected: 'a'), false);
-    expect(changed(['a', ...ids], selected: 'a', localRoute: 'r'), true);
+    expect(changed(['a', ...ids], selected: 'a', localRoute: 'r'), false);
     // A core with its own server alone has none to leave.
     expect(
       DesktopAutomation.coreServersChanged(
@@ -318,15 +477,20 @@ void main() {
     },
   );
 
-  // What compileProfile reports beside a config with failover servers, and
+  // What compileProfile reports beside a config with failover candidates, and
   // that config after prepareConfig.
   const compiled = {
     'balancer': 'elarni-failover',
     'members': [
       {'tag': 'proxy'},
-      {'tag': 'elarni-failover-00000000000000b1', 'server': 0},
-      // The compiler left the second server out: a copy of the first.
-      {'tag': 'elarni-failover-00000000000000d3', 'server': 2},
+      {'tag': 'elarni-failover-00000000000000b1', 'candidate': 0},
+      // The compiler left the second server out: a copy of the first. The
+      // third runs under rules of its own.
+      {
+        'tag': 'elarni-failover-00000000000000d3',
+        'candidate': 2,
+        'set': 'elarni-rules-1',
+      },
     ],
   };
   CatalogMap prepared({Set<String> closed = const {}, bool balancer = true}) =>
@@ -412,6 +576,11 @@ void main() {
       'elarni-failover-00000000000000b1': 'b',
       'elarni-failover-00000000000000d3': 'd',
     });
+    // The backups by their outbounds, before any address is resolved.
+    expect(DesktopAutomation.coreServers(compiled, const ['b', 'c', 'd']), {
+      'elarni-failover-00000000000000b1': 'b',
+      'elarni-failover-00000000000000d3': 'd',
+    });
     // A proxy built without transfer targets checks no transfers.
     expect(plan(transfers: const [])!.spec.containsKey('transfers'), false);
   });
@@ -463,8 +632,8 @@ void main() {
           'balancer': 'elarni-failover',
           'members': [
             {'tag': 'proxy'},
-            {'tag': 'elarni-failover-00000000000000b1', 'server': 7},
-            {'tag': 'missing', 'server': 1},
+            {'tag': 'elarni-failover-00000000000000b1', 'candidate': 7},
+            {'tag': 'missing', 'candidate': 1},
           ],
         },
       ),
