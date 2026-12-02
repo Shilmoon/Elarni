@@ -58,6 +58,12 @@ func (t *tunnel) Pin(ctx context.Context) context.Context {
 	return t.Repin(ctx)
 }
 
+func (t *tunnel) Moves() uint64 {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.inUse.move
+}
+
 func (t *tunnel) Repin(ctx context.Context) context.Context {
 	t.mu.Lock()
 	defer t.mu.Unlock()

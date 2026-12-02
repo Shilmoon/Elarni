@@ -139,6 +139,14 @@ func (r *Router) Repin(ctx context.Context) context.Context {
 	return dns.ContextWithFlowClient(routing.ContextWithPinned(ctx, chosen), client)
 }
 
+// Moves implements routing.Pinner.
+func (r *Router) Moves() uint64 {
+	if chosen := r.current.Load(); chosen != nil {
+		return chosen.seq
+	}
+	return 0
+}
+
 // latestOf is what the rule set named name sends itself by; inUse where the router does not
 // hold that set.
 func (r *Router) latestOf(name string, inUse *selection) *selection {

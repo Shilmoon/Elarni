@@ -41,10 +41,16 @@ type udpConnectionHandler struct {
 	writePacket      func(data []byte, src net.Destination, dst net.Destination) error
 	// fake reports a FakeDNS address and real looks up the address of its name; both nil without FakeDNS.
 	fake func(net.Address) bool
-	real func(net.Address) (net.Address, error)
-	// alike reports whether the rules send what a socket sends to a FakeDNS address to the outbound its
-	// flow went to; nil when nothing can tell, and every name then stays in the socket's flow.
-	alike func(*routing_session.FlowRoute, net.Destination) bool
+	real func(context.Context, net.Address) (net.Address, error)
+	// alike reports whether the rules send what a socket sends to a peer, by its name when it is a FakeDNS
+	// address, to the outbound its flow went to; nil when nothing can tell, and every peer then stays in
+	// the socket's flow.
+	alike func(context.Context, *routing_session.FlowRoute, net.Destination) bool
+	// moves is the number of the tunnel's last move, and inUse a context for one decision by what is in
+	// use now, the server, its rules and its DNS, with that number (udp_moves.go); nil when the tunnel
+	// never moves.
+	moves func() uint64
+	inUse func() (context.Context, uint64)
 }
 
 func newUdpConnectionHandler(handleConnection func(conn net.Conn, dest net.Destination), writePacket func(data []byte, src net.Destination, dst net.Destination) error) *udpConnectionHandler {
@@ -95,6 +101,11 @@ func (u *udpConnectionHandler) HandlePacket(src net.Destination, dst net.Destina
 
 // place hands a datagram to the flow with key, which it starts when there is none; u is locked.
 func (u *udpConnectionHandler) place(key udpFlowKey, src, dst net.Destination, data *buf.Buffer) {
+	u.placeAfter(key, src, dst, data, nil)
+}
+
+// placeAfter is place for a datagram that may start the socket's flow after former (udp_moves.go).
+func (u *udpConnectionHandler) placeAfter(key udpFlowKey, src, dst net.Destination, data *buf.Buffer, former *udpConn) {
 	if u.closed {
 		data.Release()
 		return
@@ -108,6 +119,12 @@ func (u *udpConnectionHandler) place(key udpFlowKey, src, dst net.Destination, d
 			}
 			if u.alike != nil && !key.dst.IsValid() {
 				conn.route = routing_session.NewFlowRoute()
+			}
+			if u.moves != nil {
+				conn.confirmed.Store(u.moves())
+			}
+			if former != nil && former.key == key {
+				conn.follow(former)
 			}
 			u.udpConns[key] = conn
 		}
@@ -143,17 +160,26 @@ func (u *udpConnectionHandler) Close() {
 	u.closed = true
 	for key, conn := range u.udpConns {
 		delete(u.udpConns, key)
-		conn.queue.close()
+		// with the socket's former flows, which still have their peers (udp_moves.go)
+		for ; conn != nil; conn = conn.former.Load() {
+			conn.queue.close()
+		}
 	}
 }
 
 func (u *udpConnectionHandler) connectionFinished(conn *udpConn) {
 	u.Lock()
+	conn.over.Store(true)
 	// Close runs twice per flow; a newer conn may already own this key.
 	if u.udpConns[conn.key] == conn {
 		delete(u.udpConns, conn.key)
-		conn.queue.close()
+		// The socket's flow before this one, when it is still open, is the socket's again (udp_moves.go).
+		if former := conn.openFormer(); former != nil && !u.closed {
+			u.udpConns[conn.key] = former
+		}
 	}
+	// Also of a former flow, which no table entry ends: its reader waits on the queue.
+	conn.queue.close()
 	u.Unlock()
 }
 
@@ -172,6 +198,12 @@ type udpConn struct {
 	names atomic.Pointer[fakeNames]
 	// where the dispatcher notes this flow's route, for a socket's flow whose names are checked against it
 	route *routing_session.FlowRoute
+	// The move of the tunnel the flow was routed under, or since found to go the way the rules in use
+	// send it; the socket's flow before this one, which keeps its peers; and whether this one has ended
+	// (Elarni: udp_moves.go).
+	confirmed atomic.Uint64
+	former    atomic.Pointer[udpConn]
+	over      atomic.Bool
 }
 
 // fakeNames turns the FakeDNS addresses one flow talks to, other than its first destination, into the
@@ -189,6 +221,9 @@ type fakeNames struct {
 	fake    map[udpPeer]net.Address     // that address and the port the app sent to -> the fake address
 	alike   map[udpPeer]bool            // fake address and port -> the rules send it this flow's way
 	waiting map[udpPeer][]*buf.Buffer   // datagrams held while that is found out and the name looked up
+	// the other peers the flow talks to, and so keeps over a move of the tunnel (udp_moves.go); a new one
+	// after a move waits in waiting as a name does
+	peers map[udpPeer]struct{}
 }
 
 type udpPeer struct {
@@ -205,9 +240,17 @@ const (
 
 // take hands the flow a datagram the app sent to dst. apart says it belongs in a flow of dst's own.
 func (c *udpConn) take(dst net.Destination, b *buf.Buffer) (queued, retired, apart bool) {
-	if c.handler.real == nil || dst == c.dst || !c.handler.fake(dst.Address) {
+	fake := dst != c.dst && c.handler.real != nil && c.handler.fake(dst.Address)
+	// The flow's first peer, and every one where neither FakeDNS nor a move of the tunnel can part them.
+	if dst == c.dst || !fake && (c.route == nil || c.handler.moves == nil) {
 		queued, retired = c.enqueue(b)
 		return queued, retired, false
+	}
+	// A peer of the socket's flow before this one stays with it (udp_moves.go).
+	if c.former.Load() != nil {
+		if kept, queued := c.formerKeeps(dst, b); kept {
+			return queued, false, false
+		}
 	}
 	names := c.names.Load()
 	if names == nil {
@@ -216,6 +259,7 @@ func (c *udpConn) take(dst net.Destination, b *buf.Buffer) (queued, retired, apa
 			fake:    make(map[udpPeer]net.Address),
 			alike:   make(map[udpPeer]bool),
 			waiting: make(map[udpPeer][]*buf.Buffer),
+			peers:   make(map[udpPeer]struct{}),
 		})
 		names = c.names.Load()
 	}
@@ -229,9 +273,26 @@ func (c *udpConn) take(dst net.Destination, b *buf.Buffer) (queued, retired, apa
 		queued, retired = c.enqueueFor(names, dst.Address, b)
 		return queued, retired, false
 	}
+	if _, known := names.peers[peer]; known {
+		queued, retired = c.enqueue(b)
+		return queued, retired, false
+	}
 	held, settling := names.waiting[peer]
-	if !settling && len(names.alike)+len(names.waiting) >= fakeNameLimit {
-		return false, false, true
+	if !settling {
+		if !fake && !c.stale() {
+			// A new peer of a flow that goes the way of what is in use: the flow's, as its first one is.
+			if len(names.peers) < peerLimit {
+				names.peers[peer] = struct{}{}
+			}
+			queued, retired = c.enqueue(b)
+			return queued, retired, false
+		}
+		if fake && len(names.alike)+len(names.waiting) >= fakeNameLimit {
+			return false, false, true
+		}
+		if !fake && len(names.waiting) >= fakeNameLimit {
+			return false, false, false
+		}
 	}
 	if len(held) >= fakeNameBacklog {
 		return false, false, false
@@ -247,29 +308,52 @@ func (c *udpConn) take(dst net.Destination, b *buf.Buffer) (queued, retired, apa
 // goes from it, then passes on the datagrams that waited, in order.
 func (c *udpConn) settle(names *fakeNames, dst net.Destination) {
 	peer := udpPeer{dst.Address, dst.Port}
-	if c.route != nil && !c.handler.alike(c.route, dst) {
+	// What is in use is read once: the peer is routed, and its name looked up, by one server's rules and
+	// DNS, whatever the tunnel moves to meanwhile (udp_moves.go).
+	ctx, move := context.Background(), uint64(0)
+	if c.handler.inUse != nil {
+		ctx, move = c.handler.inUse()
+	}
+	fake := c.handler.real != nil && c.handler.fake(dst.Address)
+	stale := c.route != nil && c.handler.inUse != nil && move != c.confirmed.Load()
+	if c.route != nil && (fake || stale) && !c.handler.alike(ctx, c.route, dst) {
 		// Under the table's lock no datagram to dst passes the ones that waited on its way to their flow.
 		c.handler.Lock()
 		defer c.handler.Unlock()
 		names.Lock()
 		held := names.waiting[peer]
 		delete(names.waiting, peer)
-		names.alike[peer] = false
+		if !stale {
+			names.alike[peer] = false
+		}
 		names.Unlock()
+		key, former := udpFlowKey{c.src, dst}, (*udpConn)(nil)
+		if stale {
+			// The flow was routed by other rules than are in use, which send this peer another way: it
+			// starts the socket's new flow, or joins the one another peer has started.
+			key = c.key
+			if c.handler.udpConns[key] == c && len(held) != 0 {
+				delete(c.handler.udpConns, key)
+				former = c
+			}
+		}
 		for _, b := range held {
-			c.handler.place(udpFlowKey{c.src, dst}, c.src, dst, b)
+			c.handler.placeAfter(key, c.src, dst, b, former)
 		}
 		return
+	}
+	if stale {
+		c.confirm(move)
 	}
 	var real net.Address
 	var err error
 	// The flow's first address at another port needs no lookup: the outbound restores its name.
-	if dst.Address != c.dst.Address {
+	if fake && dst.Address != c.dst.Address {
 		names.Lock()
 		real = names.real[dst.Address]
 		names.Unlock()
 		if real == nil {
-			real, err = c.handler.real(dst.Address)
+			real, err = c.handler.real(ctx, dst.Address)
 		}
 	}
 	names.Lock()
@@ -282,9 +366,13 @@ func (c *udpConn) settle(names *fakeNames, dst net.Destination) {
 		buf.ReleaseMulti(held)
 		return
 	}
-	names.alike[peer] = true
-	if real != nil {
-		names.real[dst.Address] = real
+	if fake {
+		names.alike[peer] = true
+		if real != nil {
+			names.real[dst.Address] = real
+		}
+	} else if len(names.peers) < peerLimit {
+		names.peers[peer] = struct{}{}
 	}
 	for _, b := range held {
 		if queued, _ := c.enqueueFor(names, dst.Address, b); !queued {

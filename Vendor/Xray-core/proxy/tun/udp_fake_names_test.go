@@ -81,10 +81,16 @@ type fakeNameCore struct {
 	dispatcher *dispatcher.DefaultDispatcher
 	replies    chan fakeNameReply
 	started    chan net.Destination // the first destination of each flow that started
+	instance   *core.Instance
+	move       func() // to the server of the second rule set, where the core has one (udp_moves_test.go)
 }
 
 // newFakeNameCore starts one; hosts are the names its DNS knows, rules the routing rules.
 func newFakeNameCore(t *testing.T, hosts map[string]string, rules ...*router.RoutingRule) *fakeNameCore {
+	return newFakeNameCoreWith(t, hosts, &router.Config{Rule: rules})
+}
+
+func newFakeNameCoreWith(t *testing.T, hosts map[string]string, rules *router.Config) *fakeNameCore {
 	var records []*dnsapp.Config_HostMapping
 	for name, address := range hosts {
 		rule, err := geodata.ParseDomainRule(name, geodata.Domain_Full)
@@ -108,7 +114,7 @@ func newFakeNameCore(t *testing.T, hosts map[string]string, rules ...*router.Rou
 			serial.ToTypedMessage(&proxyman.OutboundConfig{}),
 			serial.ToTypedMessage(&dnsapp.Config{StaticHosts: records}),
 			serial.ToTypedMessage(&fakedns.FakeDnsPoolMulti{Pools: []*fakedns.FakeDnsPool{{IpPool: "198.18.0.0/15", LruSize: 65535}}}),
-			serial.ToTypedMessage(&router.Config{Rule: rules}),
+			serial.ToTypedMessage(rules),
 		},
 		Outbound: []*core.OutboundHandlerConfig{direct("direct"), direct("other"),
 			{Tag: "block", ProxySettings: serial.ToTypedMessage(&blackhole.Config{})},
@@ -129,7 +135,7 @@ func newFakeNameCore(t *testing.T, hosts map[string]string, rules ...*router.Rou
 	t.Cleanup(func() { handler.cancel() })
 	handler.sniffingRequest = session.SniffingRequest{Enabled: true, RouteOnly: true, OverrideDestinationForProtocol: []string{"fakedns", "http", "tls", "quic"}}
 
-	f := &fakeNameCore{replies: make(chan fakeNameReply, 8), started: make(chan net.Destination, 8)}
+	f := &fakeNameCore{replies: make(chan fakeNameReply, 8), started: make(chan net.Destination, 8), instance: instance}
 	f.dispatcher = instance.GetFeature(routing.DispatcherType()).(*dispatcher.DefaultDispatcher)
 	f.udp = newUdpConnectionHandler(func(conn net.Conn, dst net.Destination) {
 		f.started <- dst
@@ -138,7 +144,7 @@ func newFakeNameCore(t *testing.T, hosts map[string]string, rules ...*router.Rou
 		f.replies <- fakeNameReply{src, string(data)}
 		return nil
 	})
-	f.udp.fake, f.udp.real, f.udp.alike = handler.fakeAddress, handler.realAddress, handler.sharesRoute
+	handler.attach(f.udp)
 	t.Cleanup(f.udp.Close)
 	f.engine = instance.GetFeature((*featuredns.FakeDNSEngine)(nil)).(featuredns.FakeDNSEngine)
 	return f

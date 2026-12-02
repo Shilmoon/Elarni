@@ -1,6 +1,8 @@
 package dispatcher
 
 import (
+	"context"
+
 	"github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/session"
 	"github.com/xtls/xray-core/features/outbound"
@@ -34,12 +36,36 @@ func noteFlowRoute(flow *routing_session.FlowRoute, decision routing.Context, ha
 	flow.Settle(handler.Tag())
 }
 
+// Moves is the number of the tunnel's last move (routing.Pinner), 0 with a router that makes none.
+func (d *DefaultDispatcher) Moves() uint64 {
+	if pinner, ok := d.router.(routing.Pinner); ok {
+		return pinner.Moves()
+	}
+	return 0
+}
+
+// InUse returns ctx with what a flow that entered now would be routed by, the server in use, its
+// rules and its DNS, and the number of the move that made them so: for one decision about a flow
+// that began before, as the one about a new peer of a UDP socket is.
+func (d *DefaultDispatcher) InUse(ctx context.Context) (context.Context, uint64) {
+	pinner, ok := d.router.(routing.Pinner)
+	if !ok {
+		return ctx, 0
+	}
+	ctx = pinner.Repin(ctx)
+	if state, ok := routing.PinnedFromContext(ctx).(routing.Pinned); ok && state != nil {
+		return ctx, state.Move()
+	}
+	return ctx, 0
+}
+
 // SharesOutbound reports whether the rules send target, the name of the address original that
-// the socket of the connection kept in flow also sends to, to the outbound that connection ended
-// at. It waits until that connection is routed, and is false when it ended before. Like a check
-// after a change of the rules it routes nothing: no rule's webhook is told, and the process rules
-// see the program the first decision looked up.
-func (d *DefaultDispatcher) SharesOutbound(flow *routing_session.FlowRoute, original, target net.Destination) bool {
+// the socket of the connection kept in flow also sends to (or that address itself), to the
+// outbound that connection ended at. The rules are those ctx is pinned to (InUse), which need not
+// be the ones the connection was routed by. It waits until that connection is routed, and is
+// false when it ended before. Like a check after a change of the rules it routes nothing: no
+// rule's webhook is told, and the process rules see the program the first decision looked up.
+func (d *DefaultDispatcher) SharesOutbound(ctx context.Context, flow *routing_session.FlowRoute, original, target net.Destination) bool {
 	link, ended, ok := flow.Wait()
 	if !ok {
 		return false
@@ -52,7 +78,7 @@ func (d *DefaultDispatcher) SharesOutbound(flow *routing_session.FlowRoute, orig
 	// a loopback that leads back to itself is dropped by no rule, so the hops are counted
 	for range 8 {
 		from := inbound
-		hop := &routing_session.Context{Inbound: &from, Outbound: ob, Content: link.Content}
+		hop := &routing_session.Context{Inbound: &from, Outbound: ob, Content: link.Content, Pinned: routing.PinnedFromContext(ctx)}
 		if pid, name, path, err, looked := link.LookedUpProcess(); looked {
 			hop.LookupProcess(func() (int, string, string, error) { return pid, name, path, err })
 		}

@@ -16,6 +16,9 @@ type Pinner interface {
 	// work on a flow that outlives moves, as each query on a DNS connection kept open is. What a
 	// rule set sends itself stays with that set.
 	Repin(ctx context.Context) context.Context
+	// Moves is the number of the last move, 0 before the first: what Pinned.Move of a context
+	// pinned now would be.
+	Moves() uint64
 }
 
 // Pinned is what a flow is routed by, as PinnedFromContext returns it from a Pinner's context.

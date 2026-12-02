@@ -18,6 +18,7 @@ import (
 	"github.com/xtls/xray-core/features/dns"
 	"github.com/xtls/xray-core/features/outbound"
 	"github.com/xtls/xray-core/features/routing"
+	routing_session "github.com/xtls/xray-core/features/routing/session"
 	"github.com/xtls/xray-core/transport"
 	"github.com/xtls/xray-core/transport/pipe"
 )
@@ -268,5 +269,44 @@ func TestWhatARuleSetSendsItselfIsRoutedByThatRuleSet(t *testing.T) {
 	}
 	if sets.other.asked.Load() != asked {
 		t.Fatal("what the tunnel's own rules sent asked the DNS of the rule set in use")
+	}
+}
+
+// A UDP socket that was open over a move asks, for the first peer it sends to after it, whether
+// the rules send that peer the way its flow went (flow_route.go). The question is one decision
+// by what was in use when it was put: those rules, that server and that DNS, also when the
+// tunnel moves again before it is answered.
+func TestAQuestionAboutAPeerIsAnsweredByWhatItsContextIsPinnedTo(t *testing.T) {
+	sets := newFlowSets(t)
+	flow := routing_session.NewFlowRoute()
+	flow.Read(func() *routing_session.Context {
+		return &routing_session.Context{Inbound: &session.Inbound{Tag: "again"}}
+	})
+	flow.Settle("a1")
+	site := siteDestination()
+	before, began := sets.dispatcher.InUse(sets.ctx)
+	if began == 0 || began != sets.dispatcher.Moves() {
+		t.Fatalf("what is in use is of the move %d, the last one is %d", began, sets.dispatcher.Moves())
+	}
+	if !sets.dispatcher.SharesOutbound(before, flow, site, site) {
+		t.Fatal("under the rules the flow was routed by, the name does not go its way")
+	}
+	moved, err := sets.router.Select("servers", "b1", "other")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !sets.dispatcher.SharesOutbound(before, flow, site, site) {
+		t.Fatal("a question put before the move was answered by the rules moved to")
+	}
+	now, at := sets.dispatcher.InUse(sets.ctx)
+	if at != moved || sets.dispatcher.Moves() != moved {
+		t.Fatalf("what is in use is of the move %d, the last one is %d", at, moved)
+	}
+	if dns.FlowClient(now, nil) != dns.Client(sets.other) || dns.FlowClient(before, nil) != dns.Client(sets.own) {
+		t.Fatal("a decision's context does not carry the DNS of the rules it is made by")
+	}
+	// The rules in use send the name to the server in use, not to the one the flow went to.
+	if sets.dispatcher.SharesOutbound(now, flow, site, site) {
+		t.Fatal("a flow that went to the server left shares its outbound with a name the rules in use send to another")
 	}
 }

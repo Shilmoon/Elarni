@@ -58,9 +58,28 @@ func (t *Handler) fakeAddress(address net.Address) bool {
 	return engine != nil && address.Family().IsIP() && (*engine).IsIPInIPPool(address)
 }
 
+// flowRules is what the dispatcher (app/dispatcher) tells of a UDP socket's flow and of the tunnel's moves.
+type flowRules interface {
+	SharesOutbound(ctx context.Context, flow *routing_session.FlowRoute, original, target net.Destination) bool
+	Moves() uint64
+	InUse(ctx context.Context) (context.Context, uint64)
+}
+
+// attach gives the UDP flows of a stack what this handler knows of FakeDNS, the rules and the tunnel's moves.
+func (t *Handler) attach(u *udpConnectionHandler) {
+	u.fake, u.real, u.alike = t.fakeAddress, t.realAddress, t.sharesRoute
+	// Without a dispatcher that tells of moves the names are looked up by this core's DNS, as they were.
+	u.inUse = func() (context.Context, uint64) { return t.ctx, 0 }
+	if rules, ok := t.dispatcher.(flowRules); ok {
+		u.moves = rules.Moves
+		u.inUse = func() (context.Context, uint64) { return rules.InUse(t.ctx) }
+	}
+}
+
 // realAddress looks up the address of the name a FakeDNS address stands for, in that address's family, by
-// this core's DNS: the lookup the app would have made itself without FakeDNS.
-func (t *Handler) realAddress(fake net.Address) (net.Address, error) {
+// this core's DNS: the lookup the app would have made itself without FakeDNS. The DNS is the one ctx is
+// pinned to (Elarni: the one in use when the app first sent to the name, udp_fullcone.go).
+func (t *Handler) realAddress(ctx context.Context, fake net.Address) (net.Address, error) {
 	engine := t.fakeDNS.Load()
 	if engine == nil {
 		return nil, errors.New("no FakeDNS")
@@ -73,29 +92,31 @@ func (t *Handler) realAddress(fake net.Address) (net.Address, error) {
 	if fake.Family().IsIPv6() {
 		strategy = internet.DomainStrategy_FORCE_IP6
 	}
-	ips, err := internet.LookupForIPContext(t.ctx, name, strategy, nil)
+	ips, err := internet.LookupForIPContext(ctx, name, strategy, nil)
 	if err != nil {
 		return nil, errors.New("failed to look up ", name).Base(err)
 	}
 	return net.IPAddress(ips[0]), nil
 }
 
-// sharesRoute reports whether the rules send what a socket sends to the FakeDNS address fake to the outbound
-// that the socket's flow, whose route the dispatcher noted in flow, went to. It waits until that flow is
-// routed. A dispatcher that cannot tell leaves every name in the socket's flow.
-func (t *Handler) sharesRoute(flow *routing_session.FlowRoute, fake net.Destination) bool {
-	rules, ok := t.dispatcher.(interface {
-		SharesOutbound(flow *routing_session.FlowRoute, original, target net.Destination) bool
-	}) // app/dispatcher
-	engine := t.fakeDNS.Load()
-	if !ok || engine == nil {
+// sharesRoute reports whether the rules ctx is pinned to send what a socket sends to dst, by its name when
+// dst is a FakeDNS address, to the outbound that the socket's flow, whose route the dispatcher noted in
+// flow, went to. It waits until that flow is routed. A dispatcher that cannot tell leaves every peer in the
+// socket's flow.
+func (t *Handler) sharesRoute(ctx context.Context, flow *routing_session.FlowRoute, dst net.Destination) bool {
+	rules, ok := t.dispatcher.(flowRules)
+	if !ok {
 		return true
 	}
-	name := (*engine).GetDomainFromFakeDNS(fake.Address)
-	if name == "" {
-		return true // realAddress says so
+	target := dst
+	if t.fakeAddress(dst.Address) {
+		name := (*t.fakeDNS.Load()).GetDomainFromFakeDNS(dst.Address)
+		if name == "" {
+			return true // realAddress says so
+		}
+		target = net.UDPDestination(net.DomainAddress(name), dst.Port)
 	}
-	return rules.SharesOutbound(flow, fake, net.UDPDestination(net.DomainAddress(name), fake.Port))
+	return rules.SharesOutbound(ctx, flow, dst, target)
 }
 
 type tunUDPStatsWriter struct {
