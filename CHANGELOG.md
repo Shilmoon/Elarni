@@ -25,6 +25,9 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
   network instead of sending into the lost one until they time out, and a direct UDP flow (a call,
   a game) starts again on the new adapter with its next packet. A connection on an adapter that
   still works stays where it is.
+- A WireGuard or AmneziaWG server whose connection could not move to a new network at once comes
+  back with the next network change, and calls, games and downloads already going through it
+  continue. Before, they stayed dead until an app opened a new connection.
 
 ## 0.6.6 - 2026-11-30
 

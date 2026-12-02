@@ -84,9 +84,12 @@ func perPacketError(err error) bool {
 }
 
 type bind struct {
-	resolveFunc    func(host string) (net.IP, error)
-	listenFunc     func() (net.PacketConn, error)
-	downFunc       func() error
+	resolveFunc func(host string) (net.IP, error)
+	listenFunc  func() (net.PacketConn, error)
+	// downFunc takes the device down after its socket closed under it. Elarni: it gets the
+	// generation of that socket, so that the late close of a socket a rebind has since replaced
+	// cannot take down the device the rebind brought back.
+	downFunc       func(generation uint64) error
 	reserved       []byte
 	preserveHeader bool
 	// receiveRetry bounds the waits between reads of a socket that keeps failing, receiveRetryMin
@@ -96,10 +99,18 @@ type bind struct {
 	sleep *sleepWatch
 
 	net.PacketConn
-	batch   *ipv4.PacketConn
-	counter *PacketCounterConnection
-	closeCh chan struct{}
-	mu      sync.Mutex
+	batch      *ipv4.PacketConn
+	counter    *PacketCounterConnection
+	closeCh    chan struct{}
+	generation uint64 // counts the sockets Open opened (Elarni)
+	mu         sync.Mutex
+}
+
+// openedGeneration returns the generation of the socket Open opened last.
+func (b *bind) openedGeneration() uint64 {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.generation
 }
 
 func (b *bind) Open(port uint16) (fns []conn.ReceiveFunc, actualPort uint16, err error) {
@@ -118,6 +129,8 @@ func (b *bind) Open(port uint16) (fns []conn.ReceiveFunc, actualPort uint16, err
 	b.PacketConn = c
 	ch := make(chan struct{})
 	b.closeCh = ch
+	b.generation++
+	generation := b.generation
 	batch, counter := batchConn(c)
 	var messages []ipv4.Message
 	if batch != nil {
@@ -156,7 +169,7 @@ func (b *bind) Open(port uint16) (fns []conn.ReceiveFunc, actualPort uint16, err
 							errors.LogErrorInner(context.Background(), err, "unexpected closed")
 							if b.downFunc != nil {
 								go func() {
-									common.Must(b.downFunc())
+									common.Must(b.downFunc(generation))
 								}()
 							}
 						}
