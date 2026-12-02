@@ -6,7 +6,6 @@ import (
 	"context"
 	"encoding/binary"
 	"errors"
-	"math/bits"
 	"net"
 	"net/netip"
 	"strconv"
@@ -311,14 +310,9 @@ func boundInterface(conn syscall.RawConn, ipv6 bool) (index uint32, ok bool) {
 	}); err != nil || readErr != nil {
 		return 0, false
 	}
-	if ipv6 {
-		return uint32(value), true
-	}
 	// Windows takes the IPv4 index in network byte order, as bind sets it, but returns it in host byte order
-	// (Server 2022, build 20348). Interface indices stay far below 2^16, so the smaller of the two byte
-	// orders is the index whichever order this system returns.
-	index = uint32(value)
-	return min(index, bits.ReverseBytes32(index)), true
+	// (the IPPROTO_IP option documentation; build 20348 does so).
+	return uint32(value), true
 }
 
 // routesOn tells whether some route of the interface contains the address (the same zone rule as

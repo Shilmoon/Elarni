@@ -4,6 +4,7 @@ package main
 
 import (
 	"context"
+	"encoding/binary"
 	"net"
 	"net/netip"
 	"sync"
@@ -14,6 +15,7 @@ import (
 
 	xnet "github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/transport/internet"
+	"golang.org/x/sys/windows"
 	"golang.zx2c4.com/wireguard/windows/tunnel/winipcfg"
 )
 
@@ -334,5 +336,43 @@ func TestAdapterMovesDuringABurstOfChanges(t *testing.T) {
 	}
 	if movable == 0 {
 		t.Fatal("no movable socket was kept: the test shows nothing")
+	}
+}
+
+// Regression: the IPv4 interface was read in the byte order bind sets it in, which turned index 4 into
+// 67108864, so the mover judged a socket by an adapter it was not on. Windows takes the index in network
+// byte order and returns it in host byte order. It accepts only the index of an interface that exists.
+func TestBoundInterfaceReadsTheIndexBindSet(t *testing.T) {
+	interfaces, err := net.Interfaces()
+	if err != nil {
+		t.Fatal(err)
+	}
+	set := 0
+	for _, iface := range interfaces {
+		conn, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4zero})
+		if err != nil {
+			t.Fatal(err)
+		}
+		raw, err := conn.SyscallConn()
+		if err != nil {
+			t.Fatal(err)
+		}
+		want := uint32(iface.Index)
+		var setErr error
+		raw.Control(func(fd uintptr) {
+			var index [4]byte
+			binary.BigEndian.PutUint32(index[:], want)
+			setErr = windows.SetsockoptInt(windows.Handle(fd), windows.IPPROTO_IP, 31, int(binary.NativeEndian.Uint32(index[:])))
+		})
+		if setErr == nil {
+			set++
+			if got, ok := boundInterface(raw, false); !ok || got != want {
+				t.Errorf("interface %d (%s) read back as %d (ok %v)", want, iface.Name, got, ok)
+			}
+		}
+		conn.Close()
+	}
+	if set == 0 {
+		t.Fatal("no interface index could be set: the test shows nothing")
 	}
 }
