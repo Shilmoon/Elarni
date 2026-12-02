@@ -376,3 +376,46 @@ func TestBoundInterfaceReadsTheIndexBindSet(t *testing.T) {
 		t.Fatal("no interface index could be set: the test shows nothing")
 	}
 }
+
+// Regression: the IPv4 interface was read as the smaller of its two byte orders (and before that in network
+// byte order), which is right for every index a test machine has but turns interface 65536 into 256. The
+// mover then found no route on 256 and closed or rebound a socket whose adapter still routed its server.
+// Windows cannot bind a socket to an interface that does not exist, so the option read returns 65536 here.
+func TestMoverReadsAHighInterfaceIndexInHostOrder(t *testing.T) {
+	const high = 65536 // 256 in the other byte order
+	read := getsockoptInt
+	t.Cleanup(func() { getsockoptInt = read })
+	getsockoptInt = func(fd windows.Handle, level, option int) (int, error) {
+		if level == windows.IPPROTO_IP && option == 31 {
+			return high, nil // host byte order, as Windows returns IP_UNICAST_IF
+		}
+		return read(fd, level, option)
+	}
+	for _, movable := range []bool{false, true} {
+		cache := &physicalNetworkCache{}
+		routes := []physicalRoute{{prefix: netip.MustParsePrefix("0.0.0.0/0"), index: high, metric: 10}}
+		var loads atomic.Int32
+		cache.load = func() (*physicalNetworkSnapshot, error) {
+			loads.Add(1) // only bind reads the routes again: the mover rebinds
+			return &physicalNetworkSnapshot{routes: routes}, nil
+		}
+		cache.snapshot.Store(&physicalNetworkSnapshot{routes: routes, captured: time.Now()})
+		conn, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4zero})
+		if err != nil {
+			t.Fatal(err)
+		}
+		raw, err := conn.SyscallConn()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got, ok := boundInterface(raw, false); !ok || got != high {
+			t.Errorf("movable %v: the socket read as on interface %d (ok %v), want %d", movable, got, ok, high)
+		}
+		moved, lost := cache.move(&net.UDPAddr{IP: net.ParseIP("192.0.2.1"), Port: 443}, raw, movable)
+		if moved || lost || loads.Load() != 0 {
+			t.Errorf("movable %v: the mover judged the socket by interface 256 (moved %v, lost %v, rebinds %d), want it left on %d",
+				movable, moved, lost, loads.Load(), high)
+		}
+		conn.Close()
+	}
+}

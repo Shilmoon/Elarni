@@ -297,15 +297,18 @@ func (c *physicalNetworkCache) move(dest *net.UDPAddr, conn syscall.RawConn, mov
 	return c.bind("udp", dest.String(), conn) == nil, false
 }
 
+// getsockoptInt reads a socket option; a test replaces it to return an interface index its machine does not have.
+var getsockoptInt = windows.GetsockoptInt
+
 // boundInterface reads the interface bind set on a socket for a destination of the family; 0: none.
 func boundInterface(conn syscall.RawConn, ipv6 bool) (index uint32, ok bool) {
 	var value int
 	var readErr error
 	if err := conn.Control(func(fd uintptr) {
 		if ipv6 {
-			value, readErr = windows.GetsockoptInt(windows.Handle(fd), windows.IPPROTO_IPV6, 31)
+			value, readErr = getsockoptInt(windows.Handle(fd), windows.IPPROTO_IPV6, 31)
 		} else {
-			value, readErr = windows.GetsockoptInt(windows.Handle(fd), windows.IPPROTO_IP, 31)
+			value, readErr = getsockoptInt(windows.Handle(fd), windows.IPPROTO_IP, 31)
 		}
 	}); err != nil || readErr != nil {
 		return 0, false
