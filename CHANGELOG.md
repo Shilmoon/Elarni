@@ -53,6 +53,10 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
   under it, and they were not refreshed) is reached by a restart when its rules read them.
   macOS does both the same way, at Connect and at a change of a routing profile. On iOS a backup
   still stands in only under the selected server's rules.
+- A core that stopped is released at once. The process kept it until the next core had started,
+  and for ten seconds after a failover move: a change of server that restarts the core held both
+  while the new one was built. On iOS that was the peak of the extension's memory, now about a
+  quarter lower (simulator).
 
 ## 0.6.6 - 2026-11-30
 

@@ -163,7 +163,12 @@ func StopXray() error {
 		coreFailover = nil
 		selector.stop()
 		err := coreServer.Close()
+		// What the core held is given back now: a change of server that is a restart builds the next
+		// core in this process, and on the iPhone the two together were the peak of the change. The
+		// system dialer held the core until the next one started.
+		coreServer.ForgetSystemDialer()
 		coreServer, coreRuleSets, tunnelRules, keptOpened, runningConfig, replacedGate = nil, nil, nil, nil, "", nil
+		debug.FreeOSMemory()
 		if err != nil {
 			return err
 		}

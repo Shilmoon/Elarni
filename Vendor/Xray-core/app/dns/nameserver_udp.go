@@ -26,6 +26,7 @@ type ClassicNameServer struct {
 	address         *net.Destination
 	requests        map[uint16]*udpDnsRequest
 	udpServer       atomic.Pointer[udp.Dispatcher]
+	retired         retired
 	requestsCleanup *task.Periodic
 	reqID           uint32
 	clientIP        net.IP
@@ -77,11 +78,12 @@ func (s *ClassicNameServer) Name() string {
 // still delivers the answers to the queries it carries until it closes.
 func (s *ClassicNameServer) retire(grace time.Duration) {
 	old := s.udpServer.Swap(udp.NewDispatcher(s.dispatcher, s.HandleResponse).KeptByReplies())
-	time.AfterFunc(grace, old.RemoveRay)
+	s.retired.after(grace, old.RemoveRay)
 }
 
 // Close implements common.Closable.
 func (s *ClassicNameServer) Close() error {
+	s.retired.closeNow()
 	s.udpServer.Load().RemoveRay()
 	return nil
 }
