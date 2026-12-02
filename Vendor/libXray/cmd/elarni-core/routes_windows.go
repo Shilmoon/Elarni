@@ -133,32 +133,36 @@ func bindPhysicalRoutes() error {
 		}}
 		xnet.DefaultResolver = net.DefaultResolver
 		physicalNetwork.wake = make(chan struct{}, 1)
-		// The first sample is taken before subscribing; each registration reconciles it once it is up.
-		go physicalNetwork.watchDefaults(physicalNetwork.defaultPath(), time.Second, internet.SocketPathChanged)
-		// Notifications only invalidate and record; no enumeration, socket work or unregister
-		// inside callbacks. The registrations belong to this helper process, and each one that
-		// fails is retried on its own while the watcher polls.
-		subscriptions := windowsPathSubscriptions()
-		physicalNetwork.down.Add(int32(len(subscriptions)))
-		for _, subscribe := range subscriptions {
-			go keepSubscribed(&physicalNetwork.pathEvents, nil, subscribe, physicalNetwork.changed, subscriptionBackoff, func(err error) {
-				if flightrecorder.Enabled() {
-					flightrecorder.Record(flightrecorder.Event{Name: "windows_network_watch", Code: probe.Code(err)})
-				}
-			})
-		}
+		physicalNetwork.watch(windowsPathSubscriptions(), defaultPathTiming, internet.SocketPathChanged, func(err error) {
+			if flightrecorder.Enabled() {
+				flightrecorder.Record(flightrecorder.Event{Name: "windows_network_watch", Code: probe.Code(err)})
+			}
+		})
 		physicalNetwork.dirty.Store(true)
 	})
 	return nil
 }
 
-// changed records a notification: loss when it took away a default route or an address.
-func (c *physicalNetworkCache) changed(loss bool) {
-	c.dirty.Store(true)
-	c.record(loss)
+// watch starts the watcher of the helper's default paths and keeps its registrations up, for the
+// life of the process. Notifications only invalidate and record; no enumeration, socket work or
+// unregister inside callbacks. Each registration that fails is retried on its own while the
+// watcher polls: they count as down before the watcher starts, so it polls from its first wait.
+// The first sample is taken before subscribing; each registration reconciles it once it is up.
+func (c *physicalNetworkCache) watch(subscriptions []pathSubscribe, timing pathTiming, moved func(), failed func(error)) {
+	c.down.Add(int32(len(subscriptions)))
+	go watchPath(&c.pathEvents, nil, c.defaultPath(), timing.settle, timing.poll, c.defaultPath, moved)
+	for _, subscribe := range subscriptions {
+		go keepSubscribed(&c.pathEvents, nil, subscribe, c.changed, timing.backoff, failed)
+	}
 }
 
-func (c *physicalNetworkCache) invalidate() { c.changed(false) }
+// changed records a notification: a loss when it took away a default route or an address.
+func (c *physicalNetworkCache) changed(change pathChange) {
+	c.dirty.Store(true)
+	c.record(change)
+}
+
+func (c *physicalNetworkCache) invalidate() { c.changed(pathChange{}) }
 
 // resume reopens long-lived sockets after a sleep even when the routes look the same.
 func (c *physicalNetworkCache) resume() {
@@ -178,14 +182,17 @@ func (c *physicalNetworkCache) defaults() (indexes [2]uint32) {
 }
 
 // The IPv4 and IPv6 default paths, read now: each one's physical interface, next hop and that
-// interface's addresses. The snapshot is refreshed on the way.
+// interface's addresses. The snapshot is refreshed on the way, and the interfaces published for the
+// notifications that follow.
 func (c *physicalNetworkCache) defaultPath() windowsPath {
 	indexes := c.defaults()
 	read := c.readPath
 	if read == nil {
 		read = readWindowsPath
 	}
-	return read(&indexes)
+	path := read(&indexes)
+	c.publish(windowsPathScope(path))
+	return path
 }
 
 // Sockets keep the interface they were bound to, so long-lived ones reopen or

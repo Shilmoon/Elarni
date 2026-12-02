@@ -68,6 +68,16 @@ func readWindowsPath(indexes *[2]uint32) (path windowsPath) {
 	return path
 }
 
+// windowsPathScope is where a default path lies: the interfaces of its two families.
+func windowsPathScope(path windowsPath) (scope pathScope) {
+	for _, half := range path {
+		if half.index != 0 {
+			scope.interfaces = append(scope.interfaces, half.index)
+		}
+	}
+	return scope
+}
+
 // windowsBestRoute is the route Windows picks now for a new connection to the destination.
 func windowsBestRoute(destination netip.Addr) (route winipcfg.MibIPforwardRow2, ok bool) {
 	var target, source winipcfg.RawSockaddrInet
@@ -84,34 +94,42 @@ func windowsRouteLoss(kind winipcfg.MibNotificationType, row *winipcfg.MibIPforw
 	return kind == winipcfg.MibDeleteInstance && row != nil && row.DestinationPrefix.PrefixLength == 0
 }
 
-// windowsAddressLoss tells a notification that took away an address.
-func windowsAddressLoss(kind winipcfg.MibNotificationType, _ *winipcfg.MibUnicastIPAddressRow) bool {
-	return kind == winipcfg.MibDeleteInstance
+// windowsAddressLoss tells a notification that took away an address, and its interface: a path
+// on another interface lost nothing.
+func windowsAddressLoss(kind winipcfg.MibNotificationType, row *winipcfg.MibUnicastIPAddressRow) pathChange {
+	if kind != winipcfg.MibDeleteInstance {
+		return pathChange{}
+	}
+	change := pathChange{loss: true}
+	if row != nil {
+		change.iface = row.InterfaceIndex
+	}
+	return change
 }
 
 // windowsPathSubscriptions are the route, interface and unicast address registrations a path watcher
 // keeps; none needs elevation. Each callback only records what its row says.
 func windowsPathSubscriptions() []pathSubscribe {
 	return []pathSubscribe{
-		func(notify func(bool)) (<-chan struct{}, func(), error) {
+		func(notify func(pathChange)) (<-chan struct{}, func(), error) {
 			callback, err := winipcfg.RegisterRouteChangeCallback(func(kind winipcfg.MibNotificationType, row *winipcfg.MibIPforwardRow2) {
-				notify(windowsRouteLoss(kind, row))
+				notify(pathChange{loss: windowsRouteLoss(kind, row)})
 			})
 			if err != nil {
 				return nil, nil, err
 			}
 			return nil, func() { _ = callback.Unregister() }, nil
 		},
-		func(notify func(bool)) (<-chan struct{}, func(), error) {
+		func(notify func(pathChange)) (<-chan struct{}, func(), error) {
 			callback, err := winipcfg.RegisterInterfaceChangeCallback(func(winipcfg.MibNotificationType, *winipcfg.MibIPInterfaceRow) {
-				notify(false)
+				notify(pathChange{})
 			})
 			if err != nil {
 				return nil, nil, err
 			}
 			return nil, func() { _ = callback.Unregister() }, nil
 		},
-		func(notify func(bool)) (<-chan struct{}, func(), error) {
+		func(notify func(pathChange)) (<-chan struct{}, func(), error) {
 			callback, err := winipcfg.RegisterUnicastAddressChangeCallback(func(kind winipcfg.MibNotificationType, row *winipcfg.MibUnicastIPAddressRow) {
 				notify(windowsAddressLoss(kind, row))
 			})
@@ -126,6 +144,6 @@ func windowsPathSubscriptions() []pathSubscribe {
 // proxyPathWatch watches the default paths for the live proxy core, which binds its sockets to no
 // adapter: they follow Windows' best route.
 var proxyPathWatch = func(moved func()) (stop func()) {
-	return observePath(pathSource[windowsPath]{read: func() windowsPath { return readWindowsPath(nil) },
+	return observePath(pathSource[windowsPath]{read: func() windowsPath { return readWindowsPath(nil) }, scope: windowsPathScope,
 		subscriptions: windowsPathSubscriptions(), suspended: windowsSuspended}, defaultPathTiming, moved)
 }

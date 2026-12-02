@@ -355,6 +355,9 @@ extension _ProxyAutomation on DesktopProxy {
           usingCatalog: catalog,
           automatic: true,
         );
+        // A pass measured on a path the core has since left says nothing
+        // about the new one, which the path change asked to check at once.
+        _checkPath(path);
         _automation.observe(
           catalog.selected!,
           true,
@@ -366,9 +369,7 @@ extension _ProxyAutomation on DesktopProxy {
           epoch: _automation.epoch,
         );
         // Traffic passed, so liveness need not launch its own probe core.
-        if (_connectedAt == runtime &&
-            path == _pathEpoch &&
-            _state == 'connected') {
+        if (_connectedAt == runtime && _state == 'connected') {
           _liveness = 'ok';
           _livenessFailures = 0;
           _trafficServer = _serverRevision(catalog);
@@ -398,6 +399,8 @@ extension _ProxyAutomation on DesktopProxy {
         if (error.code == 'cancelled') rethrow;
       }
     }
+    // Nor does a failure, which would count or postpone that check.
+    _checkPath(path);
     final code = invalidTarget
         ? 'invalidTarget'
         // Switching servers needs both targets to fail, when there are two.
@@ -414,6 +417,12 @@ extension _ProxyAutomation on DesktopProxy {
         _russianEntry(catalog.selected!),
       );
     throw desktopError(code);
+  }
+
+  // A check begun on an earlier path ends as cancelled: it publishes no
+  // result and changes no schedule.
+  void _checkPath(int path) {
+    if (path != _pathEpoch) throw desktopError('cancelled');
   }
 
   Future<void> _recoverAllowed(int epoch) async {
@@ -447,6 +456,7 @@ extension _ProxyAutomation on DesktopProxy {
       },
       forceRestart: true,
       refreshAssets: false,
+      automationEpoch: epoch,
       verifyRuntime: (candidate) async {
         await _automaticHealth(candidate);
         _checkAutomation(epoch);
@@ -932,6 +942,7 @@ extension _ProxyAutomation on DesktopProxy {
             return {};
           },
           forceRestart: !healthy,
+          automationEpoch: epoch,
           verifyRuntime: (candidate) async {
             await _automaticHealth(candidate);
             _checkAutomation(epoch, failover: switching);

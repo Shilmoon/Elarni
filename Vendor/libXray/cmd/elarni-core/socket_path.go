@@ -1,10 +1,42 @@
 package main
 
 import (
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
 )
+
+// pathChange is what one notification said: whether it took a default route or an address away,
+// and where: the lost address's interface, the lost route's routing table (0: not told, which
+// counts on any path).
+type pathChange struct {
+	loss  bool
+	iface uint32
+	table int
+}
+
+// pathScope is where the last path read lies: its interfaces, and the routing tables its read
+// consulted (nil: tables are not told apart). A loss elsewhere leaves that path as it was.
+type pathScope struct {
+	interfaces []uint32
+	tables     []int
+}
+
+// lost tells whether a change took away part of the path in scope; before any read, every loss does.
+func (s *pathScope) lost(change pathChange) bool {
+	switch {
+	case !change.loss:
+		return false
+	case s == nil:
+		return true
+	case change.iface != 0 && !slices.Contains(s.interfaces, change.iface):
+		return false
+	case change.table != 0 && s.tables != nil && !slices.Contains(s.tables, change.table):
+		return false
+	}
+	return true
+}
 
 // pathEvents is what route and address notifications said since the watcher last read the path.
 // Notifications only record here: a burst costs one read, after the network settles, and an edge
@@ -12,16 +44,19 @@ import (
 type pathEvents struct {
 	wake    chan struct{}
 	changes atomic.Uint64 // notifications so far
-	lost    atomic.Bool   // a default route or an address went away
+	lost    atomic.Bool   // a default route or an address of the path went away
 	resumed atomic.Bool   // the system resumed from sleep
 	down    atomic.Int32  // subscriptions not running: the watcher polls meanwhile
+	// Elarni: where the last path read lies, published by each read, so a callback tells a loss
+	// of that path from one on an interface or in a table it does not use.
+	scope atomic.Pointer[pathScope]
 }
 
 func newPathEvents() *pathEvents { return &pathEvents{wake: make(chan struct{}, 1)} }
 
-func (e *pathEvents) record(loss bool) {
+func (e *pathEvents) record(change pathChange) {
 	e.changes.Add(1)
-	if loss {
+	if e.scope.Load().lost(change) {
 		e.lost.Store(true)
 	}
 	select {
@@ -30,10 +65,13 @@ func (e *pathEvents) record(loss bool) {
 	}
 }
 
+// publish keeps where the path just read lies, for the notifications that follow.
+func (e *pathEvents) publish(scope pathScope) { e.scope.Store(&scope) }
+
 // resume reopens long-lived sockets after a sleep even when the routes look the same.
 func (e *pathEvents) resume() {
 	e.resumed.Store(true)
-	e.record(false)
+	e.record(pathChange{})
 }
 
 // watchPath turns notifications and resumes from sleep into one moved call per burst, after the
@@ -78,13 +116,13 @@ func watchPath[T comparable](events *pathEvents, done <-chan struct{}, last T, s
 }
 
 // pathSubscribe registers one notification source: notify is called for each notification, with
-// whether it lost a default route or an address. ended closes when the subscription stopped by itself
-// (nil: it cannot); cancel removes it.
-type pathSubscribe func(notify func(loss bool)) (ended <-chan struct{}, cancel func(), err error)
+// what it took away and where. ended closes when the subscription stopped by itself (nil: it
+// cannot); cancel removes it.
+type pathSubscribe func(notify func(pathChange)) (ended <-chan struct{}, cancel func(), err error)
 
 // keepSubscribed keeps one subscription up until done: one that fails or ends is retried after
 // backoff, and counts as down meanwhile. The caller counted it down before the first try.
-func keepSubscribed(events *pathEvents, done <-chan struct{}, subscribe pathSubscribe, notify func(loss bool), backoff func(failures int) time.Duration, failed func(error)) {
+func keepSubscribed(events *pathEvents, done <-chan struct{}, subscribe pathSubscribe, notify func(pathChange), backoff func(failures int) time.Duration, failed func(error)) {
 	failures := 0
 	for {
 		ended, cancel, err := subscribe(notify)
@@ -92,7 +130,7 @@ func keepSubscribed(events *pathEvents, done <-chan struct{}, subscribe pathSubs
 			failures = 0
 			events.down.Add(-1)
 			// Reconciles the path sampled before this subscription with the one after it.
-			notify(false)
+			notify(pathChange{})
 			select {
 			case <-done:
 				cancel()
@@ -101,8 +139,9 @@ func keepSubscribed(events *pathEvents, done <-chan struct{}, subscribe pathSubs
 			}
 			cancel()
 			events.down.Add(1)
-			// It may have dropped notifications (a netlink socket that overflowed), a loss among them.
-			notify(true)
+			// It may have dropped notifications (a netlink socket that overflowed), a loss among them,
+			// whose place is not known.
+			notify(pathChange{loss: true})
 		} else {
 			failures++
 			if failed != nil {
@@ -125,6 +164,7 @@ func subscriptionBackoff(failures int) time.Duration {
 // pathSource is how one platform reads its path signature and hears it change.
 type pathSource[T comparable] struct {
 	read          func() T
+	scope         func(T) pathScope // where a path read lies; nil: a loss anywhere counts
 	subscriptions []pathSubscribe
 	suspended     func() time.Duration // the time spent suspended so far; nil: resumes are not watched
 }
@@ -149,12 +189,21 @@ func startPathObserver[T comparable](source pathSource[T], timing pathTiming, mo
 	events := newPathEvents()
 	done := make(chan struct{})
 	var group sync.WaitGroup
-	start := source.read()
+	read := source.read
+	if source.scope != nil {
+		// Each read publishes where its path lies before the watcher compares it.
+		read = func() T {
+			path := source.read()
+			events.publish(source.scope(path))
+			return path
+		}
+	}
+	start := read()
 	events.down.Add(int32(len(source.subscriptions)))
 	for _, subscribe := range source.subscriptions {
 		group.Go(func() { keepSubscribed(events, done, subscribe, events.record, timing.backoff, nil) })
 	}
-	group.Go(func() { watchPath(events, done, start, timing.settle, timing.poll, source.read, moved) })
+	group.Go(func() { watchPath(events, done, start, timing.settle, timing.poll, read, moved) })
 	if source.suspended != nil {
 		group.Go(func() {
 			sleep := newResumeClock(source.suspended)

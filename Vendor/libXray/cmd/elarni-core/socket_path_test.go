@@ -2,6 +2,7 @@ package main
 
 import (
 	"errors"
+	"fmt"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -89,7 +90,7 @@ type fakePath struct {
 	mu        sync.Mutex
 	current   testRoute
 	reads     int
-	notify    func(loss bool)
+	notify    func(pathChange)
 	ended     chan struct{}
 	subscribe func() error // nil: subscribing works
 	cancels   atomic.Int32
@@ -108,15 +109,18 @@ func (p *fakePath) set(route testRoute) {
 	p.mu.Unlock()
 }
 
-// event sends one notification, as a route or address callback does.
-func (p *fakePath) event(loss bool) {
+// event sends one notification, as a route or address callback does, of a loss whose place it does not tell.
+func (p *fakePath) event(loss bool) { p.change(pathChange{loss: loss}) }
+
+// change sends one notification that says what went away where.
+func (p *fakePath) change(change pathChange) {
 	p.mu.Lock()
 	notify := p.notify
 	p.mu.Unlock()
-	notify(loss)
+	notify(change)
 }
 
-func (p *fakePath) subscription(notify func(loss bool)) (<-chan struct{}, func(), error) {
+func (p *fakePath) subscription(notify func(pathChange)) (<-chan struct{}, func(), error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if p.subscribe != nil {
@@ -142,6 +146,12 @@ func (p *fakePath) subscribed() bool {
 	return p.notify != nil
 }
 
+// testRouteScope is where a test path lies: its link, and the main table (254) with the one its
+// lookup answered from (100 here).
+func testRouteScope(route testRoute) pathScope {
+	return pathScope{interfaces: []uint32{uint32(route.link)}, tables: []int{254, 100}}
+}
+
 // Short waits: the tests read the settled path within milliseconds, never a production second.
 var testPathTiming = pathTiming{settle: 5 * time.Millisecond, poll: 20 * time.Millisecond, resumeCheck: 5 * time.Millisecond,
 	backoff: func(int) time.Duration { return 5 * time.Millisecond }}
@@ -149,7 +159,7 @@ var testPathTiming = pathTiming{settle: 5 * time.Millisecond, poll: 20 * time.Mi
 func observeFake(t *testing.T, path *fakePath, suspended func() time.Duration) (moves chan struct{}, stop func()) {
 	t.Helper()
 	moves = make(chan struct{}, 16)
-	stop = observePath(pathSource[testRoute]{read: path.read, subscriptions: []pathSubscribe{path.subscription}, suspended: suspended},
+	stop = observePath(pathSource[testRoute]{read: path.read, scope: testRouteScope, subscriptions: []pathSubscribe{path.subscription}, suspended: suspended},
 		testPathTiming, func() { moves <- struct{}{} })
 	t.Cleanup(stop)
 	return moves, stop
@@ -327,4 +337,38 @@ func TestPathObserverStopsWithItsOwner(t *testing.T) {
 	if path.reads != reads {
 		t.Fatal("the stopped observer read the path")
 	}
+}
+
+// Review 2, finding 18: an address deleted on interface B, or a default route deleted in a table the
+// path's lookup does not consult, leaves the path on A as it was; an address of A that goes and
+// comes back before the watcher reads still moves it.
+func TestPathWatchCountsOnlyLossesOfThePathRead(t *testing.T) {
+	start := testRoute{2, "192.0.2.1", "192.0.2.10"}
+	path := &fakePath{current: start}
+	moves, _ := observeFake(t, path, nil)
+	settled(t, path, moves)
+	path.change(pathChange{loss: true, iface: 3})   // an address of B
+	path.change(pathChange{loss: true, table: 200}) // a default route of another table
+	path.change(pathChange{iface: 2})               // an address of A that was added
+	expectNoMove(t, moves, "nothing of the path on A went away")
+	for _, lost := range []pathChange{
+		{loss: true, iface: 2},   // an address of A
+		{loss: true, table: 254}, // the main table's default route
+		{loss: true, table: 100}, // the default route of the table the lookup answered from
+		{loss: true},             // a loss whose place is not known
+	} {
+		path.set(testRoute{})
+		path.change(lost)
+		path.set(start)
+		path.change(pathChange{}) // and back, before the settle ended
+		expectMove(t, moves, fmt.Sprintf("%+v went away and came back inside the settle", lost))
+		expectNoMove(t, moves, "one loss is reported once")
+	}
+	// A loss that also moves the path is read through its signature, wherever it was.
+	path.set(testRoute{3, "198.51.100.1", "198.51.100.10"})
+	path.change(pathChange{loss: true, iface: 9})
+	expectMove(t, moves, "the path moved to B")
+	// The read published B's link: an address of A is now another interface's.
+	path.change(pathChange{loss: true, iface: 2})
+	expectNoMove(t, moves, "an address of A, which the path left")
 }

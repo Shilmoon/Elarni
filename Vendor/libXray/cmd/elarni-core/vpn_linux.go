@@ -1045,7 +1045,7 @@ func linuxWorker(ctx context.Context, input io.Reader, output io.Writer) (code i
 	// A link that comes or goes changes routes; while a subscription is down the links are read every second.
 	var routeChanges atomic.Uint64
 	physical := func() [2]linuxRoute { return linuxPhysicalPath(network.Mark) }
-	path, stopPath := startPathObserver(pathSource[[2]linuxRoute]{read: physical,
+	path, stopPath := startPathObserver(pathSource[[2]linuxRoute]{read: physical, scope: linuxPathScope,
 		subscriptions: linuxPathSubscriptions(func() { routeChanges.Add(1) }), suspended: linuxSuspended}, defaultPathTiming, internet.SocketPathChanged)
 	defer stopPath()
 	var linksSeen uint64
@@ -1170,6 +1170,7 @@ func linuxWorker(ctx context.Context, input io.Reader, output io.Writer) (code i
 type linuxRoute struct {
 	link            int
 	gateway, source string
+	table           int // the routing table the lookup answered from
 }
 
 // linuxPhysicalPath is the route the kernel picks for marked sockets, per family. The
@@ -1177,7 +1178,7 @@ type linuxRoute struct {
 func linuxPhysicalPath(mark uint32) (path [2]linuxRoute) {
 	for i, destination := range []string{"192.0.2.1", "2001:db8::1"} {
 		if routes, err := netlink.RouteGetWithOptions(net.ParseIP(destination), &netlink.RouteGetOptions{Mark: mark}); err == nil && len(routes) > 0 {
-			path[i] = linuxRoute{routes[0].LinkIndex, routes[0].Gw.String(), routes[0].Src.String()}
+			path[i] = linuxRoute{routes[0].LinkIndex, routes[0].Gw.String(), routes[0].Src.String(), routes[0].Table}
 		}
 	}
 	return path

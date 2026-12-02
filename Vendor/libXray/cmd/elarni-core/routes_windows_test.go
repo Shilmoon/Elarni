@@ -370,8 +370,8 @@ func TestPhysicalDefaultRouteLossInsideTheSettleReopensSockets(t *testing.T) {
 	fixture := &windowsPathFixture{path: windowsDefaultPath{nextHop: netip.MustParseAddr("192.0.2.1"), addresses: "192.0.2.10"}}
 	cache := fixture.cache()
 	moved := watchFixture(t, cache)
-	cache.changed(true)
-	cache.changed(false)
+	cache.changed(pathChange{loss: true})
+	cache.changed(pathChange{})
 	select {
 	case <-moved:
 	case <-time.After(5 * time.Second):
@@ -415,9 +415,70 @@ func TestWindowsNotificationsRecordLosses(t *testing.T) {
 	for kind, loss := range map[winipcfg.MibNotificationType]bool{
 		winipcfg.MibDeleteInstance: true, winipcfg.MibAddInstance: false, winipcfg.MibParameterNotification: false,
 	} {
-		if got := windowsAddressLoss(kind, &winipcfg.MibUnicastIPAddressRow{}); got != loss {
-			t.Errorf("address %v: loss %t, want %t", kind, got, loss)
+		want := pathChange{loss: loss}
+		if loss {
+			want.iface = 7
 		}
+		if got := windowsAddressLoss(kind, &winipcfg.MibUnicastIPAddressRow{InterfaceIndex: 7}); got != want {
+			t.Errorf("address %v: %+v, want %+v", kind, got, want)
+		}
+	}
+	if got := windowsAddressLoss(winipcfg.MibDeleteInstance, nil); got != (pathChange{loss: true}) {
+		t.Errorf("a deletion without its row: %+v, want a loss anywhere", got)
+	}
+}
+
+// Review 2, finding 18: an address that goes away on an interface the helper's path does not use
+// moves nothing; one of the path's interface does, even when it is back before the watcher reads.
+func TestPhysicalAddressLossCountsOnThePathsInterfaceOnly(t *testing.T) {
+	fixture := &windowsPathFixture{path: windowsDefaultPath{nextHop: netip.MustParseAddr("192.0.2.1"), addresses: "192.0.2.10"}}
+	cache := fixture.cache()
+	moved := watchFixture(t, cache)
+	address := func(kind winipcfg.MibNotificationType, index uint32) pathChange {
+		return windowsAddressLoss(kind, &winipcfg.MibUnicastIPAddressRow{InterfaceIndex: index})
+	}
+	cache.changed(address(winipcfg.MibDeleteInstance, 9))
+	select {
+	case <-moved:
+		t.Fatal("an address deleted on interface 9, which the path does not use, reopened sockets")
+	case <-time.After(100 * time.Millisecond):
+	}
+	cache.changed(address(winipcfg.MibDeleteInstance, 7))
+	cache.changed(address(winipcfg.MibAddInstance, 7))
+	select {
+	case <-moved:
+	case <-time.After(5 * time.Second):
+		t.Fatal("an address of the path's interface lost and restored did not reopen sockets")
+	}
+}
+
+// Review 2, finding 22: the helper's registrations count as down before its watcher starts, so
+// with every one failing the watcher polls and reads a move no notification announced.
+func TestPhysicalNetworkWatchPollsWhileEveryRegistrationFails(t *testing.T) {
+	fixture := &windowsPathFixture{path: windowsDefaultPath{nextHop: netip.MustParseAddr("192.0.2.1"), addresses: "192.0.2.10"}}
+	cache := fixture.cache()
+	t.Cleanup(func() { close(cache.wake) })
+	refused := func(func(pathChange)) (<-chan struct{}, func(), error) { return nil, nil, errors.New("refused") }
+	var failures atomic.Int32
+	moved := make(chan struct{}, 4)
+	// Retried an hour later: the test reads only the polls in between.
+	timing := pathTiming{settle: time.Millisecond, poll: 20 * time.Millisecond, backoff: func(int) time.Duration { return time.Hour }}
+	cache.watch([]pathSubscribe{refused, refused, refused}, timing, func() { moved <- struct{}{} }, func(error) { failures.Add(1) })
+	for deadline := time.Now().Add(5 * time.Second); failures.Load() < 3; time.Sleep(time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatal("the registrations were not tried")
+		}
+	}
+	select {
+	case <-moved:
+		t.Fatal("polls of an unchanged path reopened sockets")
+	case <-time.After(100 * time.Millisecond):
+	}
+	fixture.set(windowsDefaultPath{nextHop: netip.MustParseAddr("192.0.2.254"), addresses: "192.0.2.10"})
+	select {
+	case <-moved:
+	case <-time.After(5 * time.Second):
+		t.Fatal("a poll did not read the new gateway while every registration failed")
 	}
 }
 
@@ -435,7 +496,7 @@ func TestWindowsSystemPathNamesTheDefaultRoute(t *testing.T) {
 	}
 	// The registrations a proxy core keeps all succeed without elevation.
 	for i, subscribe := range windowsPathSubscriptions() {
-		_, cancel, err := subscribe(func(bool) {})
+		_, cancel, err := subscribe(func(pathChange) {})
 		if err != nil {
 			t.Fatalf("registration %d: %v", i, err)
 		}

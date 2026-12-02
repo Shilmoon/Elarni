@@ -320,6 +320,9 @@ void main() {
   var rejectNextCommit = false;
   Completer<void>? commitGate;
   Completer<void>? commitEntered;
+  // Holds the next journal marker (a pending save) once it is stored.
+  Completer<void>? journalGate;
+  Completer<void>? journalEntered;
   String? pickedPath;
   // The Wi-Fi network the backend reads; the real one is left alone.
   WiFiReading wifi = (name: null, denied: false);
@@ -356,6 +359,12 @@ void main() {
       commitEntered!.complete();
       final gate = commitGate!;
       commitGate = null;
+      await gate.future;
+    }
+    if (document['pending'] == true && journalGate != null) {
+      journalEntered!.complete();
+      final gate = journalGate!;
+      journalGate = null;
       await gate.future;
     }
     return {'revision': '$storageRevision'};
@@ -569,6 +578,8 @@ void main() {
     rejectNextCommit = false;
     commitGate = null;
     commitEntered = null;
+    journalGate = null;
+    journalEntered = null;
     stub = null;
     launchGate = null;
     launchEntered = null;
@@ -6140,6 +6151,219 @@ if tunnel: note('closed')
       timeout: const Timeout(Duration(seconds: 120)),
     );
   });
+
+  // A health check begun on one path that ends after the core reported
+  // another says nothing about the new one: a pass is not the new path's
+  // verified result, and neither it nor a failure postpones the check the
+  // path change asked for at once.
+  for (final passes in [true, false])
+    test(
+      'a health check that ends on a newer path publishes nothing '
+      '(${passes ? 'pass' : 'invalid target'})',
+      () async {
+        await backend.dispose();
+        backend = createBackend(
+          automationProbeSeconds: 5,
+          livenessInterval: const Duration(minutes: 5),
+          livenessTargets: [
+            {
+              'id': 'fixture',
+              'url': 'http://127.0.0.1:${target.port}/fixture',
+              'expectedStatus': 200,
+              'expectedBody': body,
+            },
+          ],
+        );
+        PathProcess? core;
+        pathCores = (process, method) {
+          if (method == 'runXrayFromJson') core = process;
+        };
+        // The health target: each request waits for the test's answer, a
+        // pass or a status the check does not expect.
+        final health = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+        final answers = <Completer<bool>>[];
+        final requests = StreamController<Completer<bool>>();
+        final arrivals = StreamIterator(requests.stream);
+        health.listen((request) async {
+          final answer = Completer<bool>();
+          answers.add(answer);
+          requests.add(answer);
+          final ok = await answer.future;
+          request.response.persistentConnection = false;
+          request.response.statusCode = ok ? 200 : 404;
+          request.response.write(body);
+          await request.response.close();
+        });
+        try {
+          final imported = await backend.control.importClientProfiles(
+            content: profile,
+          );
+          final group = imported.snapshot.subscriptions.single;
+          final node = group.nodes.single.id;
+          await backend.control.selectNode(node);
+          await backend.control.configureAutomation(
+            AutomationConfiguration(
+              enabled: true,
+              policy: AutomationSelectionPolicy.fixed,
+              subscriptionId: group.id,
+              nodeIds: [node],
+              targets: [
+                AutomationTarget(
+                  id: 'health',
+                  url: 'http://127.0.0.1:${health.port}/health',
+                  expectedStatus: 200,
+                  expectedBody: body,
+                ),
+              ],
+            ),
+          );
+          expect(await backend.control.connect(), 'connected');
+          // The path the core starts on (A).
+          core!.reportPath(1000);
+          // The first check runs on A and waits for its answer.
+          expect(
+            await arrivals.moveNext().timeout(const Duration(seconds: 20)),
+            isTrue,
+          );
+          final first = arrivals.current;
+          // The core moves to B while that check runs; then it ends.
+          core!.reportPath(1001);
+          await Future<void>.delayed(const Duration(milliseconds: 300));
+          first.complete(passes);
+          // B is checked at once, not 30 s later.
+          final checked = await arrivals.moveNext().timeout(
+            const Duration(seconds: 8),
+            onTimeout: () => false,
+          );
+          // While B's check runs, nothing has verified B.
+          final status = await backend.control.automationStatus();
+          expect(
+            status['healthNodeID'],
+            isNull,
+            reason: 'a pass measured on A was published for B',
+          );
+          expect(
+            checked,
+            isTrue,
+            reason: 'the check B asked for at once was postponed',
+          );
+        } finally {
+          for (final answer in answers) {
+            if (!answer.isCompleted) answer.complete(true);
+          }
+          await backend.control.disconnect();
+          await health.close(force: true);
+          // A held value pauses the iterator; closing would wait for it.
+          await arrivals.cancel();
+          await requests.close();
+        }
+      },
+      timeout: const Timeout(Duration(seconds: 90)),
+    );
+
+  // A failover whose failed check ran before a path change must not stop the
+  // core: the journal save yields before the restart, and the core may work
+  // on the new path.
+  test(
+    'failover that a path change overtook leaves the core running',
+    () async {
+      await backend.dispose();
+      final check = {
+        'id': 'fixture',
+        'url': 'http://127.0.0.1:${target.port}/fixture',
+        'expectedStatus': 200,
+        'expectedBody': body,
+      };
+      backend = createBackend(
+        automationProbeSeconds: 2,
+        automationRetrySeconds: 1,
+        livenessInterval: const Duration(minutes: 5),
+        livenessTargets: [check],
+      );
+      PathProcess? core;
+      var starts = 0;
+      pathCores = (process, method) {
+        if (method != 'runXrayFromJson') return;
+        core = process;
+        starts++;
+      };
+      // The primary accepts connections and passes nothing.
+      final relay = await ServerSocket.bind(InternetAddress.loopbackIPv4, 0);
+      final peers = <Socket>{};
+      relay.listen(peers.add);
+      // The journal gate this test holds, released on the way out at the latest.
+      Completer<void>? held;
+      try {
+        String server(int port, String name) =>
+            Uri.parse(profile).replace(port: port, fragment: name).toString();
+        final imported = await backend.control.importClientProfiles(
+          content: [server(relay.port, 'Primary'), profile].join('\n'),
+        );
+        final group = imported.snapshot.subscriptions.single;
+        String id(String name) =>
+            group.nodes.singleWhere((node) => node.name == name).id;
+        await backend.control.selectNode(id('Primary'));
+        await backend.control.configureAutomation(
+          AutomationConfiguration(
+            enabled: true,
+            policy: AutomationSelectionPolicy.orderedFallback,
+            subscriptionId: group.id,
+            nodeIds: [id('Primary'), id('Fixture')],
+            targets: [
+              AutomationTarget(
+                id: 'fixture',
+                url: check['url']! as String,
+                expectedStatus: 200,
+                expectedBody: body,
+              ),
+            ],
+          ),
+        );
+        expect(await backend.control.connect(), 'connected');
+        final primary = core!;
+        primary.reportPath(1000);
+        var exited = false;
+        unawaited(primary.exitCode.then((_) => exited = true));
+        // The failed checks start failover, whose journal marker waits.
+        savedDocuments = [];
+        final entered = journalEntered = Completer<void>();
+        final gate = held = journalGate = Completer<void>();
+        await entered.future.timeout(const Duration(seconds: 60));
+        final startsBefore = starts;
+        // Saved before it: the failed checks' episode.
+        final marker = savedDocuments!.length;
+        expect(savedDocuments!.last['pending'], isTrue);
+        // The core moves to a new path meanwhile; then the save completes.
+        primary.reportPath(1001);
+        await Future<void>.delayed(const Duration(milliseconds: 300));
+        gate.complete();
+        // The round ends with its next save: the rollback of the marker, or
+        // the commit of a switch.
+        bool ended() =>
+            savedDocuments!.skip(marker).any((saved) => saved['pending'] == null);
+        for (var i = 0; i < 300 && !ended(); i++) {
+          await Future<void>.delayed(const Duration(milliseconds: 100));
+        }
+        expect(ended(), isTrue, reason: 'the failover round did not end');
+        expect(starts - startsBefore, 0, reason: 'a core was started');
+        expect(exited, isFalse, reason: 'the running core was stopped');
+        expect(await backend.control.state(), 'connected');
+        expect(
+          catalogMap(storedCatalog!['committed'])['selectedNodeId'],
+          id('Primary'),
+        );
+      } finally {
+        journalGate = null;
+        if (held?.isCompleted == false) held!.complete();
+        await backend.control.disconnect();
+        await relay.close();
+        for (final peer in peers) {
+          peer.destroy();
+        }
+      }
+    },
+    timeout: const Timeout(Duration(seconds: 120)),
+  );
 
   // TSPU freezes an SNI after more than 3 near-simultaneous handshakes; count
   // what one Connect opens to its server (all candidates share one here).
