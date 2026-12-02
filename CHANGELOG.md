@@ -20,6 +20,11 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
   closed with every download and call on it. One whose network is up but no longer reaches the
   server still ends within about 5 seconds, also after a later network change, and new connections
   no longer wait on it.
+- Android: going from Wi-Fi to mobile data no longer restarts the connection with "Reconnect
+  automatically" on, which cut every call, download and game in progress; they now go on over
+  mobile data. It restarts only when a server address cannot work on the new network, such as one
+  your Wi-Fi's own DNS gave, or when a server that could not be found at connect now can, also with
+  that setting off. A transfer stall seen on Wi-Fi no longer counts against the server on mobile data.
 
 ## 0.6.6 - 2026-11-30
 

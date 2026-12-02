@@ -275,6 +275,47 @@ class AutomationTest {
         assertTrue("The network path changed", check.mayRestart("a:1"))
     }
 
+    // A stall seen on the old network path says nothing about the new one: Wi-Fi to mobile data must not leave a server
+    // marked as stalled, or failing its health check, for what Wi-Fi did.
+    @Test fun aNetworkPathChangeClearsTheStallsSeenOnTheOldPath() = shortTransferTimings {
+        val check = TransferCheck()
+        check.started(0.0, "a:1")
+        check.record(TransferCheck.STALLED, 1.0, 0L); check.record(TransferCheck.STALLED, 3.0, 0L)
+        assertTrue(check.confirmed)
+        check.pathChanged()
+        assertFalse("A stall confirmed on the old path is none on the new one", check.confirmed)
+        assertEquals(0, check.stalls)
+        check.record(TransferCheck.STALLED, 40.0, 0L)
+        check.pathChanged()
+        check.record(TransferCheck.STALLED, 50.0, 0L)
+        assertFalse("One stall on each path is no run of two", check.confirmed)
+        assertEquals(1, check.stalls)
+    }
+
+    // A check that began on the old path ends after the change: its verdict belongs to that path's generation and is dropped,
+    // so it neither confirms a stall on the new path nor stands in for a check of it.
+    @Test fun aCheckThatBeganBeforeAPathChangeIsDropped() = shortTransferTimings {
+        val check = TransferCheck()
+        check.started(0.0, "a:1")
+        check.record(TransferCheck.STALLED, 1.0, 0L)
+        assertTrue(check.due(3.0) { 0L })
+        val old = check.begin()
+        check.pathChanged()
+        old.finish(TransferCheck.STALLED)
+        assertNull("The old path's verdict is dropped", check.takeVerdict())
+        assertEquals(0, check.stalls)
+        assertTrue("A check of the new path starts", check.due(4.0) { 0L })
+        val fresh = check.begin()
+        fresh.finish(TransferCheck.STALLED)
+        assertEquals("The new path's verdict counts", TransferCheck.STALLED, check.takeVerdict())
+        assertFalse(check.record(TransferCheck.STALLED, 5.0, 0L))
+        // A change while no check runs drops nothing the next check says.
+        check.pathChanged()
+        assertTrue(check.due(6.0) { 0L })
+        check.begin().finish(TransferCheck.OK)
+        assertEquals(TransferCheck.OK, check.takeVerdict())
+    }
+
     @Test fun oneTargetThatPassesWinsAndOnlyAnsweringTargetsCount() {
         val ok = TransferCheck.OK; val stalled = TransferCheck.STALLED; val inconclusive = TransferCheck.INCONCLUSIVE
         assertEquals(ok, TransferCheck.combine(listOf(stalled, ok)))

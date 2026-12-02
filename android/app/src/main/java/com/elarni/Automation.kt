@@ -221,6 +221,8 @@ class TransferCheck {
     /** The server recovery restarted for a confirmed stall; null once a check passes, another server runs or the network
      *  path changes. */
     private var restarted: String? = null
+    /** Counts the network path's changes ([pathChanged]); a check carries the one it began on. */
+    private var path = 0L
     /** A core of [server] (its id and revision) came up at [time]. */
     fun started(time: Double, server: String) {
         dueAt = time + delay; uplink = null; stalls = 0; now = false; stale = inFlight != null
@@ -254,23 +256,28 @@ class TransferCheck {
         return verdict == STALLED && stalls == 2
     }
     /** Starts a check: whatever runs it hands its verdict over through the returned [Pending]. */
-    fun begin(): Pending = Pending().also { inFlight = it; stale = false }
+    fun begin(): Pending = Pending(path).also { inFlight = it; stale = false }
     /** The verdict of the check in flight once it ended, for [record]: null while it runs, with none, or when the core it
-     *  checked has stopped since. Taking it ends the check. */
+     *  checked has stopped or the network path changed since. Taking it ends the check. */
     fun takeVerdict(): String? {
-        val verdict = inFlight?.take() ?: return null
+        val pending = inFlight ?: return null
+        val verdict = pending.take() ?: return null
         inFlight = null
-        return verdict.takeUnless { stale }
+        return verdict.takeUnless { stale || pending.path != path }
     }
     /** Whether recovery may restart [server] for its confirmed stall: once per episode. A frozen network still carries small
      *  exchanges, and a restart in a loop would cut those too; moving to another server is not held back. */
     fun mayRestart(server: String) = server != restarted
     /** Recovery restarts [server] for its confirmed stall. */
     fun restarting(server: String) { restarted = server }
-    /** The network path changed: a stall seen on the last one says nothing about it. */
-    fun pathChanged() { restarted = null }
-    /** A check in flight; the thread that runs it calls [finish] once. */
-    class Pending {
+    /** The network path changed: a stall seen on the last one says nothing about it, nor does a check still running on it.
+     *  When either was there, the new path is checked at the next tick. */
+    fun pathChanged() {
+        if (dueAt != null && (stalls > 0 || inFlight != null)) now = true
+        restarted = null; stalls = 0; path++
+    }
+    /** A check in flight, begun on network [path] generation; the thread that runs it calls [finish] once. */
+    class Pending(val path: Long = 0) {
         private val verdict = java.util.concurrent.atomic.AtomicReference<String?>()
         fun finish(value: String) = verdict.set(value)
         internal fun take(): String? = verdict.getAndSet(null)

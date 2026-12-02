@@ -1042,17 +1042,51 @@ class Repository(private val app: ElarniApplication) {
         val available = networks.isNotEmpty()
         val path = automation.path
         automation.path(signature, available, Automation.clock())
-        if (automation.path != path) transfer.pathChanged()
+        if (automation.path != path) {
+            pathGeneration++
+            // Stalls and a check still running on the old path say nothing about this one.
+            transfer.pathChanged()
+            if (mutable.value.stalled != transfer.confirmed) mutable.update { it.copy(stalled = transfer.confirmed) }
+        }
         // A start waiting for the network tries now rather than after its delay.
         if (waiting != null && available) startRetry.networkAvailable(Automation.clock())
         // The VPN's underlying network is the default one, which Android tracks itself: the core binds no socket.
-        // New sockets follow the default network, and the default-network callback tells the core's pooled ones
-        // to move. A restart resets every tunneled connection, so only a network that is gone takes one. The new
-        // default often comes before the old network leaves the list; that later loss calls here again.
-        // An open approval does not hold recovery back; it gates only its own candidate.
-        if (engine.running && physical != engine.network && engine.network !in networks && available && wantsRecovery() && !automation.sleeping)
-            restart(epoch.get())
+        // New sockets follow the default network, and the network callbacks tell the core when its sockets' path changed.
+        // A restart resets every tunneled connection, so the network the core uses leaving restarts it only when one of its
+        // endpoints cannot work on the next one ([checkMove]), whether recovery is on or not. The new default often comes
+        // before the old network leaves the list; that later loss calls here again.
+        // An open approval does not hold this back; it gates only its own candidate.
+        val used = engine.network
+        if (engine.running && used != null && used !in networks && physical != null && connectionWanted()) checkMove(physical)
         publish()
+    }
+    /** Counts the network path's changes ([observeNetwork]); a move check carries the one it began on. */
+    private var pathGeneration = 0L
+    /** The move check in flight ([checkMove]), until it decides or a newer one replaces it. */
+    private var moveCheck: MoveCheck? = null
+    private class MoveCheck(val network: android.net.Network, val path: Long, val table: EndpointTable)
+    /** The network the running core uses left, and [next] is the physical network now. The core was told at once, by the
+     *  network callback (ElarniApplication), and runs on: its connections go on over [next] where their transport can. Its
+     *  endpoints' names are looked up again on [next] and its link read, outside this lock; then the core goes on over [next]
+     *  ([Engine.follow]), and restarts only when that showed an endpoint that cannot work there ([NetworkMove.restartReason]).
+     *  A newer path or another core meanwhile drops the result: the pass that saw it decides for itself. */
+    private fun checkMove(next: android.net.Network) {
+        val table = engine.endpoints ?: return
+        if (moveCheck?.let { it.network == next && it.path == pathGeneration && it.table === table } == true) return
+        val check = MoveCheck(next, pathGeneration, table).also { moveCheck = it }
+        scope.launch {
+            val answers = engine.lookUp(table.names(), next).await()
+            val link = runCatching { engine.link(next) }.getOrNull()
+            mutex.withLock {
+                if (moveCheck !== check) return@withLock
+                moveCheck = null
+                if (check.path != pathGeneration || engine.endpoints !== table || !engine.running || !connectionWanted()) return@withLock
+                val reason = link?.let { NetworkMove.restartReason(table, answers, it) }
+                engine.follow(next)
+                if (reason != null) restart(epoch.get())
+                publish()
+            }
+        }
     }
     /** A listed app installed, removed or reinstalled while connected takes its route once the tunnel is built again.
      *  When Only listed apps has none of its apps left installed, the connection stays up with no other app in the tunnel,

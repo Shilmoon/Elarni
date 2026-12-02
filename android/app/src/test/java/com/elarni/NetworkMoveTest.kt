@@ -1,0 +1,181 @@
+package com.elarni
+
+import com.elarni.NetworkMove.Link
+import com.elarni.NetworkMove.Route
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import java.net.InetAddress
+
+/** When the network the core started on leaves (Wi-Fi to mobile data), the core keeps running and its connections with it.
+ *  It restarts only when an address the start wrote into its config cannot work on the new network, or an outbound the
+ *  start closed now resolves: each row of the decision table. */
+class NetworkMoveTest {
+    private fun ip(text: String): InetAddress = InetAddress.getByName(text)
+    /** Mobile data with IPv4 only. */
+    private val ipv4Only = Link(listOf(ip("10.20.30.40")), listOf(Route(ip("0.0.0.0"), 0), Route(ip("10.20.30.0"), 24)), nat64 = false)
+    /** Mobile data with IPv4 and IPv6. */
+    private val dualStack = Link(listOf(ip("10.20.30.40"), ip("2001:db8:1::40"), ip("fe80::40")),
+        listOf(Route(ip("0.0.0.0"), 0), Route(ip("::"), 0), Route(ip("fe80::"), 64)), nat64 = false)
+    /** Mobile data with IPv6 only; with [nat64], 464XLAT carries IPv4 over it. */
+    private fun ipv6Only(nat64: Boolean) = Link(listOf(ip("2001:db8:1::40"), ip("fe80::40")), listOf(Route(ip("::"), 0), Route(ip("fe80::"), 64)), nat64)
+    private fun entry(selected: String?, host: String = "server.example", preference: String = "automatic", strategy: String = "UseIP",
+        pinned: Boolean = false, fixed: Boolean = false, written: Boolean = true, closed: String? = null, path: String = "/outbounds/0/settings/address") =
+        EndpointTable.Entry(path, host, selected?.let(::ip), preference, strategy, pinned, fixed, written, closed)
+    private fun answer(vararg addresses: String, host: String = "server.example") = mapOf(host to Result.success(addresses.map(::ip)))
+    private fun failed(host: String = "server.example") = mapOf(host to Result.failure<List<InetAddress>>(java.net.UnknownHostException(host)))
+    private fun reason(entry: EndpointTable.Entry, answers: Map<String, Result<List<InetAddress>>>, link: Link = dualStack) =
+        NetworkMove.restartReason(EndpointTable(listOf(entry)), answers, link)
+
+    @Test fun theSameAddressNeedsNoRestart() {
+        assertNull(reason(entry("203.0.113.7"), answer("203.0.113.7")))
+        assertNull("A private address the new network gives as well", reason(entry("192.168.1.10"), answer("192.168.1.10")))
+    }
+
+    @Test fun anAnswerThatStillHoldsTheAddressNeedsNoRestart() {
+        assertNull(reason(entry("192.168.1.10"), answer("192.168.1.11", "192.168.1.10")))
+        assertNull(reason(entry("203.0.113.7"), answer("203.0.113.8", "203.0.113.7")))
+    }
+
+    // Geo DNS gives each network its nearest address; the old one still reaches the same server from anywhere.
+    @Test fun aPublicAddressThatChangedNeedsNoRestart() {
+        assertNull(reason(entry("203.0.113.7"), answer("198.51.100.9")))
+        assertNull(reason(entry("2001:db8:2::7"), answer("2001:db8:3::9")))
+        assertNull("Not private: 172.32/12 lies past 172.16/12", reason(entry("172.32.0.1"), answer("198.51.100.9")))
+        assertNull("Not shared address space: 100.128/10 lies past 100.64/10", reason(entry("100.128.0.1"), answer("198.51.100.9")))
+    }
+
+    // Wi-Fi's own DNS gave the server's address inside that network; mobile data cannot reach it.
+    @Test fun splitDnsAddressThatTheNewNetworkAnswersOtherwiseRestarts() {
+        for (local in listOf("192.168.1.10", "10.1.2.3", "172.16.5.5", "169.254.1.1", "100.64.0.1", "100.127.255.254", "fd00::10", "fe80::10")) {
+            assertNotNull("$local is reachable only inside the network that gave it", reason(entry(local), answer("203.0.113.7", "2001:db8:2::7")))
+        }
+    }
+
+    // The new network's resolver sorts the family it can route first, and a restart takes the first address.
+    @Test fun anAddressWhoseFamilyTheNewNetworkCannotRouteRestarts() {
+        assertNotNull("IPv6 address on IPv4-only mobile data", reason(entry("2001:db8:2::7"), answer("203.0.113.7", "2001:db8:2::7"), ipv4Only))
+        assertNotNull("IPv4 address on IPv6-only mobile data", reason(entry("203.0.113.7"), answer("2001:db8:2::7", "203.0.113.7"), ipv6Only(nat64 = false)))
+        assertNull("464XLAT carries IPv4 over IPv6-only mobile data", reason(entry("203.0.113.7"), answer("2001:db8:2::7", "203.0.113.7"), ipv6Only(nat64 = true)))
+        assertNull("Both families route on a dual-stack network", reason(entry("2001:db8:2::7"), answer("203.0.113.7", "2001:db8:2::7")))
+        assertNull("A restart would choose the same address again", reason(entry("2001:db8:2::7"), answer("2001:db8:2::7"), ipv4Only))
+        assertNull("The family the preference allows cannot route either", reason(entry("2001:db8:2::7", preference = "ipv6"), answer("2001:db8:2::8", "203.0.113.7"), ipv4Only))
+    }
+
+    // "Resolve server until reconnect" keeps the address until the user reconnects.
+    @Test fun anExplicitPinNeverRestarts() {
+        assertNull(reason(entry("192.168.1.10", pinned = true), answer("203.0.113.7")))
+        assertNull(reason(entry("2001:db8:2::7", pinned = true), answer("203.0.113.7"), ipv4Only))
+    }
+
+    // A host mapping's or the profile's own addresses, or a numeric server address, are the same on every network.
+    @Test fun aStaticMappingNeverRestarts() {
+        assertNull(reason(entry("192.168.1.10", fixed = true), answer("203.0.113.7")))
+        assertNull(reason(entry("2001:db8:2::7", fixed = true), emptyMap(), ipv4Only))
+        assertNull("Blocked by a host mapping", reason(entry(null, fixed = true, closed = "blocked"), answer("203.0.113.7")))
+    }
+
+    @Test fun aFailedLookupNeverRestarts() {
+        assertNull(reason(entry("192.168.1.10"), failed()))
+        assertNull(reason(entry("2001:db8:2::7"), failed(), ipv4Only))
+        assertNull("No answer at all", reason(entry("192.168.1.10"), emptyMap()))
+        assertNull("An answer without an address the preference allows", reason(entry("192.168.1.10", preference = "ipv4"), answer("2001:db8:2::7")))
+    }
+
+    // Without a pin the config holds the server's name, which the core looks up itself for each connection.
+    @Test fun anAddressTheConfigDoesNotHoldNeverRestarts() {
+        assertNull(reason(entry("192.168.1.10", written = false), answer("203.0.113.7")))
+        assertNull(reason(entry("2001:db8:2::7", written = false), answer("203.0.113.7"), ipv4Only))
+    }
+
+    @Test fun anOutboundClosedAtStartThatNowResolvesRestarts() {
+        assertNotNull(reason(entry(null, closed = "lookup"), answer("203.0.113.7")))
+        assertNotNull("Explicit pins do not hold a closed outbound back: it has no address", reason(entry(null, pinned = true, closed = "lookup"), answer("203.0.113.7")))
+        assertNotNull("Not written: the start closed it all the same", reason(entry(null, written = false, closed = "lookup"), answer("203.0.113.7")))
+        assertNull("Still no answer", reason(entry(null, closed = "lookup"), failed()))
+        assertNull("Still no address of the preferred family", reason(entry(null, preference = "ipv6", closed = "noAddress"), answer("203.0.113.7")))
+        assertNotNull("Now an address of the preferred family", reason(entry(null, preference = "ipv6", closed = "noAddress"), answer("203.0.113.7", "2001:db8:2::7")))
+    }
+
+    // A per-app target closed at start comes back beside the main server, which keeps its address.
+    @Test fun oneEndpointDecidesForTheTableAndAHealthyOneHoldsNothingBack() {
+        val main = entry("203.0.113.7", host = "main.example")
+        val target = entry(null, host = "target.example", closed = "lookup", path = "/outbounds/1/settings/address")
+        val answers = answer("203.0.113.7", host = "main.example") + answer("198.51.100.9", host = "target.example")
+        assertNotNull(NetworkMove.restartReason(EndpointTable(listOf(main, target)), answers, dualStack))
+        assertNull(NetworkMove.restartReason(EndpointTable(listOf(main, target)), answers + failed("target.example"), dualStack))
+        assertNull(NetworkMove.restartReason(EndpointTable(listOf(main)), answers, dualStack))
+    }
+
+    @Test fun theFamilyPreferenceAndStrategySelectAsTheStartDid() {
+        val both = listOf(ip("2001:db8:2::7"), ip("203.0.113.7"))
+        assertEquals(listOf(ip("203.0.113.7")), Engine.select(both, "ipv4", "UseIPv6"))
+        assertEquals(listOf(ip("2001:db8:2::7")), Engine.select(both, "ipv6", "UseIPv4"))
+        assertEquals(listOf(ip("203.0.113.7"), ip("2001:db8:2::7")), Engine.select(both, "automatic", "UseIPv4v6"))
+        assertEquals(listOf(ip("2001:db8:2::7")), Engine.select(both, "automatic", "ForceIPv6"))
+        assertEquals(both, Engine.select(both, "automatic", "AsIs"))
+        assertEquals(listOf(ip("2001:db8:2::7")), Engine.select(listOf(ip("2001:db8:2::7")), "automatic", "UseIPv4"))
+        assertEquals(emptyList<InetAddress>(), Engine.select(listOf(ip("2001:db8:2::7")), "automatic", "ForceIPv4"))
+    }
+
+    @Test fun onlyNamesThatCanChangeTheDecisionAreLookedUpAgain() {
+        val table = EndpointTable(listOf(
+            entry("203.0.113.7", host = "written.example"),
+            entry("203.0.113.8", host = "pinned.example", pinned = true),
+            entry("203.0.113.9", host = "unwritten.example", written = false),
+            entry("203.0.113.10", host = "static.example", fixed = true),
+            entry(null, host = "closed.example", closed = "lookup"),
+            entry(null, host = "blocked.example", fixed = true, closed = "blocked"),
+            entry("203.0.113.7", host = "written.example", path = "/outbounds/2/settings/address")))
+        assertEquals(listOf("written.example", "closed.example"), table.names())
+    }
+
+    @Test fun localAddresses() {
+        for (address in listOf("10.0.0.1", "172.16.0.1", "172.31.255.255", "192.168.0.1", "169.254.0.1", "100.64.0.1", "fc00::1", "fdff::1", "fe80::1", "febf::1"))
+            assertTrue(address, NetworkMove.local(ip(address)))
+        for (address in listOf("9.255.255.255", "172.15.0.1", "172.32.0.1", "100.63.255.255", "100.128.0.1", "203.0.113.7", "2001:db8::1", "fec0::1", "fbff::1"))
+            assertFalse(address, NetworkMove.local(ip(address)))
+    }
+
+    // Registering a callback replays each network's state; Android also repeats capability updates such as signal strength.
+    @Test fun networkCallbacksCountOnlyWhatChanged() {
+        val watch = NetworkWatch()
+        assertTrue("A new network", watch.available(1))
+        assertFalse("Its first capabilities are part of its arrival", watch.capabilities(1, "validated wifi"))
+        assertFalse("Its first link properties too", watch.link(1, "10.0.0.5/24 default"))
+        assertFalse("The same network again", watch.available(1))
+        assertFalse("A signal strength update", watch.capabilities(1, "validated wifi"))
+        assertTrue("Validation lost", watch.capabilities(1, "wifi"))
+        assertFalse(watch.link(1, "10.0.0.5/24 default"))
+        assertTrue("Another address", watch.link(1, "10.0.0.6/24 default"))
+        assertTrue(watch.lost(1))
+        assertFalse("Lost once", watch.lost(1))
+        assertFalse("A late update of a lost network", watch.link(1, "10.0.0.7/24 default"))
+        assertTrue("Back again", watch.available(1))
+        assertFalse(watch.capabilities(1, "wifi"))
+    }
+
+    @Test fun theDefaultNetworkMovesOnlyToAnotherOne() {
+        val watch = NetworkWatch()
+        assertTrue(watch.defaultAvailable(1))
+        assertFalse("The same default again", watch.defaultAvailable(1))
+        assertTrue(watch.defaultAvailable(2))
+        assertFalse("The old default's loss after the move", watch.defaultLost(1))
+        assertTrue(watch.defaultLost(2))
+        assertTrue(watch.defaultAvailable(2))
+    }
+
+    // Inside its own VPN the app's default network is the VPN, so the physical network the core uses changes without it.
+    @Test fun theSelectedPhysicalNetworkChangesOnlyWhenAnotherIsSelected() {
+        val watch = NetworkWatch()
+        assertFalse("The first reading is no change", watch.selected(1))
+        assertFalse(watch.selected(1))
+        assertTrue(watch.selected(2))
+        assertTrue("Offline", watch.selected(null))
+        assertFalse(watch.selected(null))
+        assertTrue(watch.selected(2))
+    }
+}
