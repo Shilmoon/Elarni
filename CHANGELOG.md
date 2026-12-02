@@ -45,7 +45,9 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
   links; files made before this version get them at their next weekly refresh, and until then a
   backup whose rules read those lists is reached by a restart. So is one whose rules name a list
   that only one of the two profiles' files have. A change of a backup's routing profile starts
-  a running tunnel that holds that backup again.
+  a running tunnel that holds that backup again. The backups are given to the core together
+  with their routing profiles, 8 MiB at most: one whose profile no longer fits beside the ones
+  before it is reached by a restart.
 
 ## 0.6.6 - 2026-11-30
 

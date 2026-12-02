@@ -206,11 +206,23 @@ final class DesktopAutomation {
     return null;
   }
 
+  /// The most the servers a core is given besides the selected one may weigh
+  /// together, as the compiler's request writes them ([coreCandidates]). A
+  /// routing profile with managed lists is megabytes, and the request writes
+  /// it again for each server under it; the compiler reads 64 MiB at most.
+  static const coreServersBytes = 8 * 1024 * 1024;
+
   /// The servers the core may move to when the selected one fails: the
   /// allowed ones, in the user's order. Each is compiled as its own tunnel
   /// ([coreCandidates]), and the compiler takes the first eight whose tunnel
-  /// can share a core with the selected server's.
-  static List<String> coreBackups(CatalogMap config, DesktopCatalog catalog) {
+  /// can share a core with the selected server's. One whose config and
+  /// routing profile do not fit [budget] beside the ones before it is passed
+  /// over: recovery reaches it by a restart.
+  static List<String> coreBackups(
+    CatalogMap config,
+    DesktopCatalog catalog, {
+    int budget = coreServersBytes,
+  }) {
     final selected = catalog.selected, ids = config['nodeIDs'];
     if (config['enabled'] != true ||
         config['policy'] == 'fixed' ||
@@ -220,10 +232,23 @@ final class DesktopAutomation {
       return const [];
     final runnable = _coreRunnable(catalog);
     if (!runnable.containsKey(selected)) return const [];
-    return [
-      for (final id in ids.whereType<String>())
-        if (id != selected && runnable.containsKey(id)) id,
-    ].take(16).toList();
+    // A profile is encoded once, whichever of the servers run under it.
+    final sizes = Map<Object, int>.identity();
+    int size(Object? value) =>
+        value == null ? 0 : sizes[value] ??= jsonEncode(value).length;
+    final backups = <String>[];
+    var left = budget;
+    for (final id in ids.whereType<String>()) {
+      final server = runnable[id];
+      if (id == selected || server == null) continue;
+      final weight =
+          size(server.node['config']) + size(server.route?['routeModel']);
+      if (weight > left) continue;
+      left -= weight;
+      backups.add(id);
+      if (backups.length == 16) break;
+    }
+    return backups;
   }
 
   /// What the compiler is given of each of [backups], its request's

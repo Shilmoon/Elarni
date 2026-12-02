@@ -442,6 +442,66 @@ void main() {
     );
   });
 
+  // Each backup is written into the compiler's request with its config and
+  // its routing profile, which managed lists make megabytes.
+  test('the core is given the servers that fit its request together', () {
+    final heavy = DesktopCatalog(
+      {
+        'selectedNodeId': 's',
+        'profiles': [
+          {
+            'id': 'big',
+            'enabled': true,
+            'routeModel': {
+              'rules': [
+                {
+                  'action': 'direct',
+                  'domains': ['x' * 1000],
+                },
+              ],
+            },
+          },
+        ],
+        'assignments': {'heavy': 'big'},
+        'subscriptions': [
+          {
+            'id': 'light',
+            'nodes': [
+              for (final id in ['s', 'a', 'c'])
+                {
+                  'id': id,
+                  'format': 'xrayProfile',
+                  'config': {'outbounds': []},
+                },
+            ],
+          },
+          {
+            'id': 'heavy',
+            'nodes': [
+              {
+                'id': 'b',
+                'format': 'xrayProfile',
+                'config': {'outbounds': []},
+              },
+            ],
+          },
+        ],
+      },
+      (_, _) async => {},
+      (_, _) => {},
+    );
+    final ids = ['s', 'a', 'b', 'c'];
+    List<String> backups([int? budget]) => budget == null
+        ? DesktopAutomation.coreBackups(automation(ids), heavy)
+        : DesktopAutomation.coreBackups(automation(ids), heavy, budget: budget);
+    expect(backups(), ['a', 'b', 'c']);
+    // One that does not fit is passed over, not the ones after it.
+    expect(backups(500), ['a', 'c']);
+    expect(backups(20), ['a']);
+    expect(backups(10), isEmpty);
+    expect(DesktopAutomation.coreServersBytes, 8 * 1024 * 1024);
+  });
+
   test(
     'the core moves nowhere by itself without failover the user allowed',
     () {
