@@ -104,6 +104,183 @@ final class DesktopAutomation {
     }
   }
 
+  // The core changes servers by itself, without a restart, among the servers
+  // it was started with (Vendor/libXray/xray/failover.go). These say which
+  // ones, what it is told about them, and what its status tells the app.
+
+  /// What each server a core runs compiles under: its routing profile, where
+  /// one is assigned and on, and its IP preference. A backup is compiled into
+  /// the selected server's tunnel, so only one with the same stands in for it.
+  static Map<String, String> _coreRules(DesktopCatalog catalog) {
+    final on = {
+      for (final route in catalog.routes)
+        if (route['enabled'] == true) route['id'],
+    };
+    final assignments = catalog.data['assignments'];
+    Object? route(Object? source) {
+      final id = assignments is Map ? assignments[source] : null;
+      return on.contains(id) ? id : null;
+    }
+
+    return {
+      for (final source in catalog.sources)
+        for (final node in catalogList(source['nodes']))
+          if (node case {'format': 'xrayProfile', 'id': final String id})
+            id: '${route(source['id']) ?? ''}\n${node['ipPreference'] ?? ''}',
+    };
+  }
+
+  /// The servers the core may move to when the selected one fails: the
+  /// allowed ones that stand in for it ([_coreRules]), in the user's order.
+  /// The compiler takes the first eight that can stand in.
+  static List<String> coreBackups(CatalogMap config, DesktopCatalog catalog) {
+    final selected = catalog.selected, ids = config['nodeIDs'];
+    if (config['enabled'] != true ||
+        config['policy'] == 'fixed' ||
+        selected == null ||
+        ids is! List ||
+        !ids.contains(selected))
+      return const [];
+    final rules = _coreRules(catalog), own = rules[selected];
+    if (own == null) return const [];
+    return [
+      for (final id in ids.whereType<String>())
+        if (id != selected && rules[id] == own) id,
+    ].take(16).toList();
+  }
+
+  /// Whether a tunnel whose core changes between the servers [running] starts
+  /// again under [config] and [catalog]: the core keeps the servers it was
+  /// started with, so one that recovery may no longer use from the selected
+  /// one, or that was [revised] since, stays its server as it was until a new
+  /// start. The selected one is among them once the selection followed the
+  /// core, and what a new start would take need not name them all.
+  static bool coreServersChanged(
+    Iterable<String> running,
+    CatalogMap config,
+    DesktopCatalog catalog, {
+    required bool Function(String id) revised,
+  }) {
+    final selected = catalog.selected, ids = config['nodeIDs'];
+    final others = [
+      for (final id in running)
+        if (id != selected) id,
+    ];
+    if (others.isEmpty) return false;
+    if (config['enabled'] != true ||
+        config['policy'] == 'fixed' ||
+        selected == null ||
+        ids is! List ||
+        !ids.contains(selected))
+      return true;
+    final rules = _coreRules(catalog), own = rules[selected];
+    return own == null ||
+        others.any(
+          (id) => !ids.contains(id) || rules[id] != own || revised(id),
+        );
+  }
+
+  /// The backup each outbound of compileProfile's "failover" ([compiled],
+  /// for the [backups] it was given) is of, in the core's order.
+  static Map<String, String> coreServers(
+    Object? compiled,
+    List<String> backups,
+  ) => {
+    if (compiled case {'members': final List members})
+      for (final member in members.skip(1))
+        if (member case {
+          'tag': final String tag,
+          'server': final int server,
+        } when server >= 0 && server < backups.length)
+          tag: backups[server],
+  };
+
+  /// What the core is asked to change servers by: [spec], its request's
+  /// "failover", and the server each of the outbounds it names is. [compiled]
+  /// is compileProfile's "failover" for the [backups] it was given, and
+  /// [prepared] that config once its addresses are resolved, where a server
+  /// that has none is a closed outbound. Null when there is nothing to move
+  /// to, or nothing to tell a server that answers by.
+  static ({CatalogMap spec, Map<String, String> nodes})? corePlan({
+    required CatalogMap prepared,
+    required Object? compiled,
+    required String selected,
+    required List<String> backups,
+    required List<CatalogMap> targets,
+    required List<CatalogMap> transfers,
+  }) {
+    if (compiled is! Map) return null;
+    final balancer = compiled['balancer'], members = compiled['members'];
+    final routing = prepared['routing'], outbounds = prepared['outbounds'];
+    final balancers = routing is Map ? routing['balancers'] : null;
+    if (balancer is! String ||
+        members is! List ||
+        outbounds is! List ||
+        balancers is! List ||
+        !balancers.any((item) => item is Map && item['tag'] == balancer))
+      return null;
+    final open = {
+      for (final outbound in outbounds)
+        if (outbound is Map && outbound['protocol'] != 'blackhole')
+          outbound['tag'],
+    };
+    final nodes = <String, String>{};
+    for (final (index, member) in members.indexed) {
+      if (member is! Map) return null;
+      final tag = member['tag'], server = member['server'];
+      if (tag is! String) return null;
+      // The first is the selected server's own outbound; the tunnel does not
+      // start without it.
+      if (index == 0) {
+        if (!open.contains(tag)) return null;
+        nodes[tag] = selected;
+      } else if (server is int &&
+          server >= 0 &&
+          server < backups.length &&
+          open.contains(tag)) {
+        nodes[tag] = backups[server];
+      }
+    }
+    List<CatalogMap> pages(List<CatalogMap> from) => [
+      for (final page in from.take(8))
+        if (page['url'] case final String url) {'url': url},
+    ];
+    final asked = pages(targets), fetched = pages(transfers);
+    if (nodes.length < 2 || asked.isEmpty) return null;
+    return (
+      spec: {
+        'balancer': balancer,
+        'members': nodes.keys.toList(),
+        'targets': asked,
+        if (fetched.isNotEmpty) 'transfers': fetched,
+      },
+      nodes: nodes,
+    );
+  }
+
+  /// The core's failover status as the app reports it: by server, since an
+  /// outbound's name is the tunnel's own. Null for a status that names none
+  /// of [nodes], the servers of the running tunnel.
+  static CatalogMap? coreStatus(CatalogMap status, Map<String, String> nodes) {
+    final active = nodes[status['active']];
+    if (active == null) return null;
+    return {
+      'activeNodeID': active,
+      'switches': status['switches'] is int ? status['switches'] : 0,
+      'exhausted': status['exhausted'] == true,
+      'members': [
+        for (final member in status['members'] as List? ?? const [])
+          if (member is Map)
+            if (nodes[member['tag']] case final node?)
+              {
+                'nodeID': node,
+                'state': member['state'],
+                if (member['reason'] is String) 'reason': member['reason'],
+              },
+      ],
+    };
+  }
+
   CatalogMap get episode => {
     'attempts': attempts,
     'exhausted': exhausted,
@@ -118,6 +295,7 @@ final class DesktopAutomation {
     lastOptimization = null;
     healthAt = null;
     failures = 0;
+    _coreWaitFrom = null;
   }
 
   void rearm(double now) {
@@ -189,11 +367,32 @@ final class DesktopAutomation {
     attempts = failures = exhaustions = 0;
     exhausted = false;
     episodeStarted = retryAt = null;
+    _coreWaitFrom = null;
     healthAt = now + 30;
     status = 'healthy';
   }
 
   static const recheckSeconds = 10;
+
+  // How long failed checks are left to a core that changes servers by
+  // itself, from the first one in a row.
+  static const coreWaitSeconds = 60;
+  double? _coreWaitFrom;
+
+  // Whether this failed check is left to the core that changes servers by
+  // itself, and only reports: the core has seen the same traffic fail and is
+  // moving, or found the server alive by its own probe. That probe goes out
+  // through the server, while this check comes in through the tunnel, so a
+  // minute of failed checks with the core where it was (a pass, or a move the
+  // selection followed, starts the wait over) is this controller's to repair.
+  bool leftToCore(double now, {int? recheck}) {
+    _coreWaitFrom ??= now;
+    if (now - _coreWaitFrom! >= coreWaitSeconds) return false;
+    failures = 0;
+    healthAt = now + (recheck ?? recheckSeconds);
+    status = 'healthFailure';
+    return true;
+  }
 
   // True when this failed check fails over: the third in a row, or a retry's.
   // The next check comes sooner than after a pass, so a dead server is left

@@ -156,7 +156,7 @@ type PerAppGate struct {
 	rest  bool
 }
 
-// replacedGate is the gate the last ReloadRouting replaced.
+// replacedGate is the gate the running core's last ReloadRouting replaced.
 var replacedGate *PerAppGate
 
 // ReplacedPerAppGate returns the gate the last ReloadRouting replaced, nil before any.

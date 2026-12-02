@@ -213,11 +213,109 @@ extension _ProxyAutomation on DesktopProxy {
     'candidateFailures': Map<String, Object?>.from(_candidateFailures),
     'diagnostics': [],
     'whitelistMode': _automation.whitelist,
+    // The core's own failover, while it runs: the server it sends new
+    // connections to and what it found of the others.
+    if (_state == 'connected')
+      if (_coreStatus case final status?)
+        'core': ?DesktopAutomation.coreStatus(status, _coreNodes),
     // The local port the last start could not use and why, which the window
     // names; gone while the next start runs, and after Disconnect.
     if (_listenerFailure case final failure?)
       'listener': {'port': failure.port, 'reason': failure.reason},
   };
+
+  // Whether the running core changes servers by itself and still has one to
+  // try. Then it is the one that leaves a failed server, at once and without
+  // a restart, and the checks here only report. Once every server it has
+  // failed, recovery is this controller's again: a restart looks the servers'
+  // names up anew and reaches the servers the core was not given.
+  bool get _coreSelecting =>
+      _state == 'connected' &&
+      _coreStatus != null &&
+      _coreStatus!['exhausted'] != true;
+
+  // The core's failover status, each time it changes.
+  void _coreChanged(CatalogMap status) {
+    if (DesktopAutomation.coreStatus(status, _coreNodes) == null) return;
+    _coreStatus = status;
+    for (final member in status['members'] as List? ?? const []) {
+      if (member is! Map) continue;
+      final node = _coreNodes[member['tag']];
+      if (node == null) continue;
+      if (member['state'] == 'failed') {
+        _candidateFailures[node] = member['reason'] == 'stalled'
+            ? 'stalled'
+            : 'endpointFailure';
+      } else {
+        _candidateFailures.remove(node);
+      }
+    }
+    unawaited(_followCore());
+  }
+
+  // The selection follows the core: the server it moved new connections to
+  // becomes the selected one, as after a failover by restart, so the next
+  // start begins from a server that works. Nothing restarts: the core runs
+  // the tunnel it was started with. A busy controller is followed up by the
+  // next tick.
+  Future<void> _followCore() async {
+    final node = _coreNodes[_coreStatus?['active']];
+    final catalog = _catalog;
+    if (node == null ||
+        catalog == null ||
+        _followingCore ||
+        _disposed ||
+        _storageLost ||
+        _state != 'connected' ||
+        _operation != null ||
+        _disconnecting != null ||
+        node == catalog.selected)
+      return;
+    _followingCore = true;
+    final done = _operation = Completer<void>();
+    final generation = _generation, runtime = _connectedAt;
+    try {
+      final previous = catalog.selected, candidate = catalog.copy();
+      candidate.data['selectedNodeId'] = node;
+      candidate.validate();
+      // The core proved the config it has, which a refresh may have replaced
+      // in the catalog since.
+      _recordConnection(
+        candidate,
+        proven:
+            _coreRevisions[node] ==
+            (candidate.node(node)['configurationRevision'] ?? node),
+      );
+      await _save({'version': 1, 'committed': candidate.data});
+      // What was saved is the catalog, also when a Stop arrived meanwhile: it
+      // waits for this save, and its own then starts from the same catalog.
+      _catalog = candidate;
+      if (_disposed || generation != _generation || _connectedAt != runtime)
+        return;
+      if (previous != null) {
+        _automation.observe(previous, false, _russianEntry(previous));
+        _automation.cooldown[previous] = _now + 60;
+      }
+      _automation.observe(node, true, _russianEntry(node));
+      _automation.lastSwitch = _now;
+      _automation.invalidate();
+      _automation.healthy(_now);
+      _verifiedHealth = (node: node, at: _now, epoch: _automation.epoch);
+      _automation.status = 'selected';
+      // The checks of the server that was left say nothing of this one.
+      _liveness = _livenessAt = null;
+      _livenessFailures = 0;
+      _transferStalls = 0;
+      _stallRestart = null;
+      _listener?.call(null);
+    } on Object {
+      // The next status, or the next tick, tries again.
+    } finally {
+      _operation = null;
+      done.complete();
+      _followingCore = false;
+    }
+  }
 
   static String _serverRevision(DesktopCatalog catalog) {
     final node = catalog.node(catalog.selected!);
@@ -597,6 +695,8 @@ extension _ProxyAutomation on DesktopProxy {
   // a row make the connection 'stalled', which the health check counts as a
   // failure.
   Future<void> _transferTick() async {
+    // A core that changes servers by itself checks their transfers itself.
+    if (_coreSelecting) return;
     if (_transferBusy ||
         _disposed ||
         _state != 'connected' ||
@@ -665,6 +765,8 @@ extension _ProxyAutomation on DesktopProxy {
   }
 
   Future<void> _automationTick() async {
+    // A change of server the core made while the controller was busy.
+    await _followCore();
     if (_disposed ||
         _disconnecting != null ||
         _automationBusy ||
@@ -687,8 +789,10 @@ extension _ProxyAutomation on DesktopProxy {
     // The core runs, but a server that passed traffic failed two liveness
     // checks in a row. One that never passed (its exit may refuse the check
     // targets) is only reported, so it cannot restart forever.
+    // A core that changes servers by itself leaves this one without it.
     final dead =
         _state == 'connected' &&
+        !_coreSelecting &&
         _livenessFailures >= 2 &&
         _trafficServer == _serverRevision(_catalog!);
     // A plain session that is up needs no path reads or saves; one that
@@ -769,9 +873,17 @@ extension _ProxyAutomation on DesktopProxy {
         _automation.healthy(_now);
       } on PlatformException catch (error) {
         if (error.code != 'endpointFailure') rethrow;
+        // The core has seen the same traffic fail and is moving, or has found
+        // the server alive by its own probe: this check only reports, for as
+        // long as DesktopAutomation.leftToCore says. After that it fails over
+        // as a retry's does.
+        final selecting = _coreSelecting;
+        if (selecting &&
+            _automation.leftToCore(_now, recheck: _automationRetrySeconds))
+          return;
         if (!_automation.checkFailed(
           _now,
-          retrying: retry,
+          retrying: retry || selecting,
           recheck: _automationRetrySeconds,
         ))
           return;

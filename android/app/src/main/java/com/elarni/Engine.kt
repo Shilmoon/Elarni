@@ -65,6 +65,10 @@ class Engine(private val app: ElarniApplication, private val assets: RoutingAsse
     /** The physical network the running core was started on. */
     var network: Network? = null
         private set
+    /** The servers the running core moves between by itself, by outbound in its order ([CorePlan.nodes]); null
+     *  for a core that has only its own. */
+    var coreNodes: Map<String, String>? = null
+        private set
     private var activeAssets = ""
     /** The listed apps' UIDs the running tunnel and per-app rules took, or null when per-app routing does not apply. */
     private var listedUids: Map<String, Int?>? = null
@@ -127,8 +131,12 @@ class Engine(private val app: ElarniApplication, private val assets: RoutingAsse
     }
     /** The names a start of server [id] looks up in DNS: not one its host mapping blocks or gives addresses, nor an address. */
     fun names(catalog: Catalog, id: String): List<String> {
-        val config = catalog.compile(id, app)
-        val endpoints = physicalEndpoints(config); val mappings = mappings(config, endpoints)
+        // A start of the selected server takes the servers its core may move to as well.
+        val config = catalog.compileTunnel(id, if (id == catalog.selected) catalog.coreBackups() else emptyList(), app).first
+        val endpoints = physicalEndpoints(config)
+        return lookupNames(endpoints, mappings(config, endpoints))
+    }
+    private fun lookupNames(endpoints: List<JSONObject>, mappings: JSONObject): List<String> {
         return endpoints.mapNotNull { endpoint ->
             val mapping = mappings.mapObject(endpoint.getString("host"))
             val host = mapping.string("alias", endpoint.getString("host"))
@@ -139,21 +147,34 @@ class Engine(private val app: ElarniApplication, private val assets: RoutingAsse
     private fun physicalEndpoints(config: JSONObject) = Native.domain("profileEndpoints", obj("config" to config)).objects("endpoints").filter { it.optBoolean("physical") }
     private fun mappings(config: JSONObject, endpoints: List<JSONObject>) = Native.call("profileHostMappings", obj("configJSON" to config.toString(), "hosts" to JSONArray(endpoints.map { it.getString("host") }.distinct())))
     /** [answers]: as for [addresses]. */
-    fun prepare(catalog: Catalog, id: String, inboundAuth: JSONObject? = null, answers: Map<String, Result<List<InetAddress>>> = emptyMap()): JSONObject {
-        val config = catalog.compile(id, app, inboundAuth = inboundAuth)
+    fun prepare(catalog: Catalog, id: String, inboundAuth: JSONObject? = null, answers: Map<String, Result<List<InetAddress>>> = emptyMap()): JSONObject =
+        prepareTunnel(catalog, id, inboundAuth, answers, emptyList()).config
+    /** A config with its addresses, and what its core is asked to change servers by; null with no server to move to. */
+    private class Prepared(val config: JSONObject, val core: CorePlan?)
+    /** [backups]: the servers the core may move to by itself ([Catalog.coreBackups]). The tunnel starts without one whose
+     *  name has no address, as a closed outbound, and not without its own server. */
+    private fun prepareTunnel(catalog: Catalog, id: String, inboundAuth: JSONObject?, answers: Map<String, Result<List<InetAddress>>>, backups: List<String>): Prepared {
+        val (config, failover) = catalog.compileTunnel(id, backups, app, inboundAuth)
         val endpoints = physicalEndpoints(config)
         val resolved = JSONObject(); val unavailable = JSONArray(); val mappings = mappings(config, endpoints)
         val settings = catalog.settings
         catalog.node(id).string("ipPreference").takeIf { it.isNotEmpty() }?.let { settings.put("profilePreferredIP", it) }
+        // The names nobody looked up are asked together: one after another, each would wait 5 s for a DNS that does not answer.
+        val known = lookupNames(endpoints, mappings).filter { it !in answers }.let { if (it.isEmpty()) answers else answers + lookUp(it).await() }
+        // Where the backups' outbounds are in the config ("/outbounds/<index>/…"): a name of theirs without an answer does not
+        // make a failed start one the network coming up may mend.
+        val standIns = Automation.standInTags(failover).let { tags ->
+            if (tags.isEmpty()) emptyList() else config.objects("outbounds").withIndex().filter { it.value.string("tag") in tags }.map { "/outbounds/${it.index}/" } }
         var unanswered: java.net.UnknownHostException? = null
         endpoints.forEach { endpoint ->
-            try { resolved.put(endpoint.getString("addressPath"), addresses(endpoint, settings, mappings.mapObject(endpoint.getString("host")), answers).first().hostAddress) }
+            val path = endpoint.getString("addressPath")
+            try { resolved.put(path, addresses(endpoint, settings, mappings.mapObject(endpoint.getString("host")), known).first().hostAddress) }
             catch (error: Exception) {
-                unavailable.put(endpoint.getString("addressPath"))
-                if (unanswered == null && lookupFailed(error)) unanswered = java.net.UnknownHostException(endpoint.getString("host"))
+                unavailable.put(path)
+                if (unanswered == null && lookupFailed(error) && standIns.none(path::startsWith)) unanswered = java.net.UnknownHostException(endpoint.getString("host"))
             }
         }
-        return try {
+        val prepared = try {
             Native.domain("prepareConfig", obj("config" to config, "resolved" to resolved, "unavailable" to unavailable,
                 "pin" to settings.getBoolean("resolveServer"), "pinHosts" to JSONArray(mappings.keys().asSequence().toList()))).getJSONObject("config")
         } catch (error: AppFailure) {
@@ -161,6 +182,7 @@ class Engine(private val app: ElarniApplication, private val assets: RoutingAsse
             // start at boot that a name had no answer, which the network coming up may give.
             throw if (unavailable.length() > 0) AppFailure("connection_failed", unanswered) else error
         }
+        return Prepared(prepared, Automation.corePlan(prepared, failover, id, backups, catalog.data.optJSONObject("automation")?.objects("targets").orEmpty(), transferTargets()))
     }
     // keepTunnel leaves a failed start's interface up, so traffic is dropped
     // instead of leaving the device while automatic recovery retries; not one this app alone enters ([stop]). answers: as for addresses().
@@ -172,7 +194,8 @@ class Engine(private val app: ElarniApplication, private val assets: RoutingAsse
         if (BuildConfig.ELARNI_RECORDING) runCatching { record(catalog.settings.optBoolean("recordDiagnostics")) }
         val network = physical()
         val auth = catalog.settings.takeIf { it.getBoolean("xrayTunEnabled") && !it.optBoolean("inboundAuthEnabled") }?.let { sessionCredentials() }
-        val config = prepare(catalog, catalog.selected, auth, answers)
+        val prepared = prepareTunnel(catalog, catalog.selected, auth, answers, catalog.coreBackups())
+        val config = prepared.config
         val directory = assets.directory(catalog.routeFor(catalog.selected)?.string("assetRevision") ?: "")
         valid()
         val setting = catalog.settings
@@ -192,7 +215,8 @@ class Engine(private val app: ElarniApplication, private val assets: RoutingAsse
             Native.call("setMemoryLimit", obj("bytes" to limit.toLong() * 1024 * 1024))
             if (vpn) LibXray.setTunFD(owner.establishTunnel(setting).toLong())
             valid()
-            Native.call("runXrayFromJson", obj("configJSON" to config.toString()))
+            // A selector the core refuses costs the tunnel only its failover: readFailover then reports none.
+            Native.call("runXrayFromJson", obj("configJSON" to config.toString()).apply { prepared.core?.let { put("failover", it.spec) } })
             LibXray.setTunFD(-1)
             valid()
             if (!Native.call("getXrayState").optBoolean("running")) throw AppFailure("connection_failed")
@@ -202,6 +226,7 @@ class Engine(private val app: ElarniApplication, private val assets: RoutingAsse
             if (vpn) owner.awaitTunnelReady(valid)
             valid()
             activeAssets = directory; running = true; sessionAuth = auth; fetchProxy = socksProxy(catalog); this.network = network; listedUids = uids
+            coreNodes = prepared.core?.nodes
         } catch (error: Exception) { stop(releaseTunnel = !keepTunnel); throw error }
     }
     /** Stops the core; [releaseTunnel] false keeps its interface for recovery to retry in, so the apps in it are not sent
@@ -211,7 +236,7 @@ class Engine(private val app: ElarniApplication, private val assets: RoutingAsse
     private fun halt(releaseTunnel: Boolean) = synchronized(Native.runtimeLock) {
         try { Native.call("stopXray") }
         finally {
-            running = false; activeAssets = ""; fetchProxy = null; sessionAuth = null; listedUids = null
+            running = false; activeAssets = ""; fetchProxy = null; sessionAuth = null; listedUids = null; coreNodes = null
             runCatching { LibXray.setTunFD(-1) }
             if (releaseTunnel) service?.closeTunnel()
             LibXray.resetDNS()

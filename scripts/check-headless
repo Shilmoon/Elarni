@@ -2,6 +2,7 @@
 """Linux headless acceptance: private keyring/catalog and isolated synthetic peers."""
 import argparse
 import concurrent.futures
+import http.client
 import http.server
 import json
 import os
@@ -190,6 +191,19 @@ def check(bundle):
             refused = curl('')
             assert refused.returncode == 97, (refused.returncode, refused.stderr)
             traffic(); passed.append('local-proxy-login-and-traffic')
+            # The core was given the backup and reports the server it sends new connections to.
+            deadline = time.monotonic() + 10
+            while time.monotonic() < deadline:
+                running = command('status')
+                if running['automation'].get('core'): break
+                time.sleep(.2)
+            else:
+                raise AssertionError('the core reported no failover: ' + json.dumps(running))
+            assert running['automation']['core'] == {'activeNodeID': primary, 'switches': 0, 'exhausted': False,
+                'members': [{'nodeID': primary, 'state': 'active'}, {'nodeID': backup, 'state': 'standby'}]}, running
+            assert 'elarni-failover' not in json.dumps(running['automation'])
+            started = running['runtime']['connectedSince']
+            assert started
             # Only the disposable upstream dies. Neither host routing nor the
             # user's VPN is changed by this test.
             upstreams[0][1].close()
@@ -198,16 +212,34 @@ def check(bundle):
             assert failure['diagnostics']['stage'] == 'target_request', failure
             assert set(failure['diagnostics']) <= {'stage', 'code', 'httpStatus', 'cleanupState'}
             passed.append('failed-probe-has-safe-diagnostics')
-            deadline = time.monotonic() + 150
+            # Requests that fail are what tells the core: it probes the server they failed on and
+            # moves new connections to the backup, in the tunnel that runs.
+            killed = time.monotonic()
+            while curl('headless:synthetic-proxy-password@').returncode != 0:
+                # The backup's transfer check cannot reach its public pages from here; it ends in 8 s.
+                assert time.monotonic() < killed + 45, 'no request passed after the primary died: ' + json.dumps(command('status'))
+                time.sleep(.5)
+            deadline = time.monotonic() + 20
             latest = None
             while time.monotonic() < deadline:
                 latest = command('status')
                 if latest['selectedNodeId'] == backup and latest['automation']['status'] in ('healthy', 'selected'):
                     break
-                time.sleep(1)
+                time.sleep(.5)
             else:
                 raise AssertionError('backup was not selected: ' + json.dumps(latest))
+            moved = latest['automation']['core']
+            assert moved['activeNodeID'] == backup and moved['switches'] == 1 and not moved['exhausted'], latest
+            assert moved['members'][0]['nodeID'] == primary and moved['members'][0]['state'] == 'failed', latest
+            assert latest['state'] == 'connected' and latest['runtime']['connectedSince'] == started, \
+                ('the tunnel was started again for the backup', started, latest)
             traffic(); passed.append('failed-primary-switches-to-verified-backup')
+            passed.append('core-moves-to-the-backup-without-a-restart')
+            # The server that failed stays left while the checks go on.
+            time.sleep(5)
+            latest = command('status')
+            assert latest['selectedNodeId'] == backup and latest['runtime']['connectedSince'] == started, latest
+            traffic()
             stop(daemon)
             daemon = start()
             deadline = time.monotonic() + 20
@@ -316,6 +348,76 @@ def check(bundle):
             vpn['wait_clean']()
             command('connect'); vpn_traffic()
             passed.append('concurrent-stop-and-vpn-reconnect')
+            # The tunnel changes servers the same way. Its core runs in the supervisor's worker, which
+            # reports the server in use through the supervisor. Here the first server goes silent, as
+            # one behind a filter does: its packets are dropped, nothing is refused.
+            beside = ('ip', 'netns', 'exec', 'elarni-peer')
+            first_core = Core(bundle / 'elarni-core', prefix=beside)
+            upstreams.append((18079, first_core))
+            first_core.request('runXrayFromJson', {'configJSON': json.dumps({
+                'log': {'loglevel': 'none'},
+                'inbounds': [{'listen': vpn['PEER4'], 'port': 18079, 'protocol': 'vless',
+                              'settings': {'decryption': 'none', 'clients': [{'id': vpn['USER_ID']}]}}],
+                'outbounds': [{'protocol': 'freedom', 'settings': vpn['FIXTURE_FREEDOM']}]})})
+            known = {n['id'] for s in command('profiles')['subscriptions'] for n in s['nodes']}
+            command('import', '-', data=json.dumps({
+                'outbounds': [{'protocol': 'vless', 'settings': {'vnext': [
+                    {'address': vpn['PEER4'], 'port': 18079,
+                     'users': [{'id': vpn['USER_ID'], 'encryption': 'none'}]}]}}],
+                'dns': {'servers': [{'address': vpn['PEER4'], 'port': 15353}]}}))
+            first, = {n['id'] for s in command('profiles')['subscriptions'] for n in s['nodes']} - known
+            fixture = root / 'tunnel-checks.json'
+            fixture.write_text(json.dumps([{'id': 'fixture', 'url': f"http://{vpn['TARGET4']}:18081/fixture",
+                                            'expectedStatus': 200, 'expectedBody': vpn['BODY'].decode()}]))
+            command('failover', first, selected, str(fixture))
+            deadline = time.monotonic() + 30
+            while time.monotonic() < deadline:
+                running = command('status')
+                if running['state'] == 'connected' and running['selectedNodeId'] == first and running['automation'].get('core'):
+                    break
+                time.sleep(.2)
+            else:
+                raise AssertionError('the tunnel reported no failover: ' + json.dumps(running))
+            assert running['automation']['core'] == {'activeNodeID': first, 'switches': 0, 'exhausted': False,
+                'members': [{'nodeID': first, 'state': 'active'}, {'nodeID': selected, 'state': 'standby'}]}, running
+            vpn_traffic()
+            started, worker = running['runtime']['connectedSince'], worker_pid()
+            assert started and worker is not None
+            vpn['run'](*beside, 'nft', 'add', 'table', 'inet', 'elarni-silent')
+            vpn['run'](*beside, 'nft', 'add', 'chain', 'inet', 'elarni-silent', 'input',
+                       '{ type filter hook input priority 0 ; }')
+            vpn['run'](*beside, 'nft', 'add', 'rule', 'inet', 'elarni-silent', 'input', 'tcp', 'dport', '18079', 'drop')
+            silenced = time.monotonic()
+            while True:
+                try:
+                    vpn['check_http'](vpn['TARGET4'])
+                    break
+                except (OSError, http.client.HTTPException) as error:
+                    assert time.monotonic() < silenced + 45, \
+                        f'no request passed after the first server went silent ({error!r}): ' + json.dumps(command('status'))
+                    time.sleep(.5)
+            deadline = time.monotonic() + 20
+            while time.monotonic() < deadline:
+                latest = command('status')
+                if latest['selectedNodeId'] == selected and latest['automation']['status'] in ('healthy', 'selected'):
+                    break
+                time.sleep(.5)
+            else:
+                raise AssertionError('the backup was not selected in the tunnel: ' + json.dumps(latest))
+            moved = latest['automation']['core']
+            assert moved['activeNodeID'] == selected and moved['switches'] == 1 and not moved['exhausted'], latest
+            assert moved['members'][0]['nodeID'] == first and moved['members'][0]['state'] == 'failed', latest
+            assert latest['state'] == 'connected' and latest['runtime']['connectedSince'] == started \
+                and worker_pid() == worker, ('the tunnel was started again for the backup', started, worker, latest)
+            vpn_traffic()
+            passed.append('tunnel-moves-to-the-backup-without-a-restart')
+            vpn['run'](*beside, 'nft', 'delete', 'table', 'inet', 'elarni-silent')
+            # Without failover the core gets no backup: the tunnel starts again with the one server.
+            command('call', 'configureAutomation', '-', data=json.dumps({
+                'schemaVersion': 1, 'enabled': False, 'policy': 'fixed',
+                'subscriptionID': '', 'nodeIDs': [], 'targets': []}))
+            wait_connected(worker); vpn_traffic()
+            assert 'core' not in command('status')['automation']
             worker = worker_pid()
             assert worker is not None
             os.kill(worker, signal.SIGKILL)

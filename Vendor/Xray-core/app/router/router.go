@@ -141,6 +141,10 @@ func (r *Router) AddRule(config *serial.TypedMessage, shouldAppend bool) error {
 	return errors.New("AddRule: config type error")
 }
 
+// Elarni: a test waits here, inside a reload that has copied the overrides and not yet put the
+// new balancers in place (override_reload_test.go). Nil outside that test.
+var reloadRulesCopied func()
+
 func (r *Router) ReloadRules(config *Config, shouldAppend bool) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -168,7 +172,15 @@ func (r *Router) ReloadRules(config *Config, shouldAppend bool) error {
 			return err
 		}
 		balancer.InjectContext(r.ctx)
+		// Elarni: a balancer that stays keeps the outbound it was told to use. Failover in the core
+		// selects its server that way, and a change of the per-app rules replaces every balancer.
+		if old, kept := oldBalancers[rule.Tag]; kept {
+			balancer.override.Put(old.override.Get())
+		}
 		newBalancers[rule.Tag] = balancer
+	}
+	if reloadRulesCopied != nil {
+		reloadRulesCopied()
 	}
 
 	for _, rule := range config.Rule {

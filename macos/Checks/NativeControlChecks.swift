@@ -1,3 +1,4 @@
+import CryptoKit
 import FlutterMacOS
 import Foundation
 import NetworkExtension
@@ -207,6 +208,8 @@ struct NativeControlChecks {
     try await freshInstallLoginChecks()
     await record { try await otherSubscriptionAssetsCheck(defaults: defaults) }
     await record { try await crossSubscriptionRecoveryCheck(defaults: defaults) }
+    await record { try await coreFailoverCheck(defaults: defaults) }
+    await record { try await coreFailoverOrderCheck(defaults: defaults) }
     await record { try await perAppTargetCheck(defaults: defaults) }
     await record { try await perAppTargetRestoreCheck(defaults: defaults) }
     await record { try await perAppTargetRestoreFallbackCheck(defaults: defaults) }
@@ -881,6 +884,277 @@ struct NativeControlChecks {
       throw Failure(message: "a manual choice did not keep the backups of another subscription: \(String(describing: configuration))")
     }
     print("PASS recovery lists servers of any subscription, and a manual choice keeps them as backups")
+  }
+
+  // A tunnel that recovery may move names the other allowed servers in its plan, for its core to move to by
+  // itself (TunnelPlan.failover). When the core has moved, the selection follows it with nothing restarted;
+  // a provider that refuses leaves the selection and the plan as they were.
+  static func coreFailoverCheck(defaults: UserDefaults) async throws {
+    let directory = FileManager.default.temporaryDirectory.appendingPathComponent("elarni-core-failover-\(UUID())")
+    defer { try? FileManager.default.removeItem(at: directory) }
+    let (store, selected, other) = try await twoSubscriptions(directory)
+    let savedSettings = defaults.data(forKey: "ElarniTunnelSettingsV1")
+    defer {
+      defaults.set(savedSettings, forKey: "ElarniTunnelSettingsV1")
+      defaults.removeObject(forKey: TunnelMethodChannel.automationKey)
+    }
+    // Backups are checked only through a tunnel that carries all traffic.
+    defaults.set(try JSONSerialization.data(withJSONObject: ["xrayTunEnabled": false, "includeAllNetworks": true]),
+      forKey: "ElarniTunnelSettingsV1")
+    try TunnelCommandCoordinator(defaults: defaults).persist(.connected)
+    let manager = SwitchManager(plan: Data("{}".utf8))
+    let session = manager.fixtureSession
+    let messenger = ControlMessenger()
+    let controller = TunnelMethodChannel(messenger: messenger, defaults: defaults, observesSystem: false,
+      makeSubscriptions: { store }, loadPreferences: { manager.system() })
+    defer { withExtendedLifetime(controller) {} }
+    func configure(_ policy: String, _ nodes: [String]) async throws {
+      _ = try await messenger.call("configureAutomation", arguments: ["schemaVersion": 1, "enabled": true,
+        "policy": policy, "subscriptionID": selected.subscription, "nodeIDs": nodes,
+        "targets": [["id": "one", "url": "https://one.invalid/", "expectedStatus": 204, "expectedBody": ""]]])
+    }
+    func failover(_ plan: Data?) throws -> [String: Any]? {
+      try plan.flatMap { try JSONSerialization.jsonObject(with: $0) as? [String: Any] }?["failover"] as? [String: Any]
+    }
+    func savedPlan() -> Data? {
+      (manager.protocolConfiguration as! NETunnelProviderProtocol).providerConfiguration?["planPayload"] as? Data
+    }
+    let own = try store.outboundRef(nodeID: selected.node), backup = try store.outboundRef(nodeID: other.node)
+    // A pinned server has none to move to. The provider runs the plan this controller builds for it.
+    try await configure("fixed", [selected.node])
+    let pinned = try controller.automationContext(nodeID: selected.node).plan
+    guard try failover(pinned) == nil, session.switches == 0 else {
+      throw Failure(message: "a pinned server's plan names servers to move to, or pinning it restarted the core")
+    }
+    (manager.protocolConfiguration as! NETunnelProviderProtocol).providerConfiguration = ["planPayload": pinned]
+    // Allowing another server gives the running tunnel its new plan: a live switch, as a change of server is.
+    try await configure("orderedFallback", [selected.node, other.node])
+    let running = try controller.automationContext(nodeID: selected.node).plan
+    guard let named = try failover(running), named["servers"] as? [String] == [backup],
+          named["targets"] as? [String] == ["https://one.invalid/"],
+          try failover(try controller.automationContext(nodeID: other.node).plan)?["servers"] as? [String] == [own],
+          session.switches == 1, savedPlan() == running else {
+      throw Failure(message: "the plan does not name the other allowed server, or the connected tunnel did not take it")
+    }
+    // The same servers again change nothing.
+    try await configure("orderedFallback", [selected.node, other.node])
+    guard session.switches == 1 else { throw Failure(message: "an unchanged recovery list restarted the core") }
+
+    // The core moved to the backup. A provider that refuses the backup's plan keeps everything as it was.
+    session.providerState = "connected"
+    session.failover = ["active": backup, "switches": 1, "exhausted": false, "members": [
+      ["server": own, "state": "failed", "reason": "silent"], ["server": backup, "state": "active"]]]
+    // The app reads the move with the provider's state. The round that follows the core is due at once, and
+    // stays due whatever asks for the next round after that read, as each channel call does at its end: on a
+    // Mac the selection followed only at the next health check, up to half a minute later.
+    let clock = controller.automationNow
+    controller.automationNow = { 100 }
+    _ = controller.automation.pathChanged("path", available: true, now: 100)
+    controller.automation.healthy(now: 100, jitter: 0)
+    // A round that runs may have begun before the move, and sets the next one's time as it ends: the
+    // first read after it asks.
+    controller.automationWork = Task {}
+    _ = try await messenger.call("runtimeMetrics")
+    guard controller.automation.healthAt == 130 else {
+      throw Failure(message: "a core's move read during a round was counted as asked for")
+    }
+    controller.automationWork = nil
+    _ = try await messenger.call("runtimeMetrics")
+    guard controller.automation.healthAt == 100 else {
+      throw Failure(message: "a core that moved by itself is followed only at the next health check: " +
+        "due at \(String(describing: controller.automation.healthAt)), read at 100")
+    }
+    controller.automationNow = clock
+    session.adoptCode = "rejected"
+    guard try await controller.followCore() == false, session.adopts == 1, store.selectedNodeID() == selected.node,
+          !store.runtimeReconciliationRequired, savedPlan() == running else {
+      throw Failure(message: "a refused adoption changed the selection or the saved plan")
+    }
+    session.adoptCode = "adopted"
+    let moved = try controller.automationContext(nodeID: other.node).plan
+    guard try await controller.followCore(), session.adopts == 2, session.adopted == moved,
+          store.selectedNodeID() == other.node, savedPlan() == moved, session.switches == 1,
+          !store.runtimeReconciliationRequired else {
+      throw Failure(message: "the selection did not follow the core to its backup without a restart")
+    }
+    let status = try await messenger.call("automationStatus")["core"] as? [String: Any]
+    guard status?["activeNodeID"] as? String == other.node, status?["switches"] as? Int == 1,
+          status?["exhausted"] as? Bool == false,
+          (status?["members"] as? [[String: Any]])?.first?["nodeID"] as? String == selected.node,
+          (status?["members"] as? [[String: Any]])?.first?["reason"] as? String == "silent" else {
+      throw Failure(message: "the recovery status does not show the core's servers: \(String(describing: status))")
+    }
+    // On the server the selection names there is nothing to follow.
+    guard try await controller.followCore() == false, session.adopts == 2 else {
+      throw Failure(message: "a core on the selected server was adopted again")
+    }
+    // The core moved back, and the answer to the adoption is lost. What the provider runs decides: its
+    // plan is the old one (nothing was taken, the selection stays, and nothing is left to reconcile) ...
+    session.failover = ["active": own, "switches": 2, "exhausted": false, "members": [
+      ["server": backup, "state": "failed", "reason": "silent"], ["server": own, "state": "active"]]]
+    session.runningPlan = moved
+    session.adoptCode = "dropped"
+    guard try await controller.followCore() == false, session.adopts == 3, store.selectedNodeID() == other.node,
+          savedPlan() == moved, !store.runtimeReconciliationRequired else {
+      throw Failure(message: "an adoption that was not taken and not answered changed the selection, or left a reconciliation: " +
+        "selected \(store.selectedNodeID() ?? "-"), reconciliation \(store.runtimeReconciliationRequired)")
+    }
+    // ... or the new one: the selection follows, as when the answer came.
+    session.adoptCode = "lost"
+    guard try await controller.followCore(), session.adopts == 4, store.selectedNodeID() == selected.node,
+          savedPlan() == running, !store.runtimeReconciliationRequired, session.switches == 1 else {
+      throw Failure(message: "an adoption that was taken and not answered did not move the selection: " +
+        "selected \(store.selectedNodeID() ?? "-"), reconciliation \(store.runtimeReconciliationRequired)")
+    }
+    session.adoptCode = "adopted"
+    session.failover = nil
+
+    // With recovery off the core must not move by itself: the tunnel takes a plan without servers to move
+    // to. A tunnel that refuses it keeps recovery as it was, with its servers: the call fails.
+    func recovery(_ enabled: Bool) async throws -> [String: Any] {
+      if enabled {
+        return try await messenger.call("configureAutomation", arguments: ["schemaVersion": 1, "enabled": true,
+          "policy": "orderedFallback", "subscriptionID": selected.subscription, "nodeIDs": [selected.node, other.node],
+          "targets": [["id": "one", "url": "https://one.invalid/", "expectedStatus": 204, "expectedBody": ""]]])
+      }
+      return try await messenger.call("configureAutomation", arguments: ["schemaVersion": 1, "enabled": false,
+        "policy": "fixed", "subscriptionID": "", "nodeIDs": [String](), "targets": [[String: Any]]()])
+    }
+    session.switchCode = "rejected"
+    do {
+      _ = try await recovery(false)
+      throw Failure(message: "recovery was turned off though the tunnel kept the servers its core moves to")
+    } catch let failure as Failure where failure.message.hasPrefix("configureAutomation: ") {}
+    guard try await messenger.call("automationStatus")["enabled"] as? Bool == true, session.switches == 2,
+          try failover(savedPlan())?["servers"] as? [String] == [backup] else {
+      throw Failure(message: "a refused plan left recovery off, or the saved plan without the servers the core has")
+    }
+    session.switchCode = "switched"
+    guard try await recovery(false)["enabled"] as? Bool == false, session.switches == 3, try failover(savedPlan()) == nil else {
+      throw Failure(message: "turning recovery off left the core its servers to move to")
+    }
+    guard try await recovery(true)["enabled"] as? Bool == true, session.switches == 4,
+          try failover(savedPlan())?["servers"] as? [String] == [backup] else {
+      throw Failure(message: "turning recovery on again did not give the tunnel its servers")
+    }
+    // A tunnel that does not run is started by the system from its saved plan: that plan changes too.
+    session.fixtureStatus = .disconnected
+    guard try await recovery(false)["enabled"] as? Bool == false, session.switches == 4, try failover(savedPlan()) == nil else {
+      throw Failure(message: "turning recovery off while the tunnel was down left its saved plan the servers to move to")
+    }
+    guard try await recovery(true)["enabled"] as? Bool == true, session.switches == 4,
+          try failover(savedPlan())?["servers"] as? [String] == [backup] else {
+      throw Failure(message: "turning recovery on while the tunnel was down did not reach its saved plan")
+    }
+    session.fixtureStatus = .connected
+    // The provider takes a plan and the system refuses to save it: the provider goes back to the saved
+    // plan, and recovery stays as it was, as after a refusal. Neither is left with what the other has not.
+    let kept = savedPlan()
+    manager.saveError = NSError(domain: NEVPNErrorDomain, code: 5)
+    do {
+      _ = try await recovery(false)
+      throw Failure(message: "recovery was turned off though the system did not save the tunnel's plan")
+    } catch let failure as Failure where failure.message.hasPrefix("configureAutomation: ") {}
+    manager.saveError = nil
+    _ = try await controller.loadManager()
+    guard try await messenger.call("automationStatus")["enabled"] as? Bool == true, session.switches == 6,
+          session.switched == kept, savedPlan() == kept, controller.corePlanUnsaved == nil else {
+      throw Failure(message: "a plan the system did not save was left with the provider: \(session.switches) switches, " +
+        "failover \(String(describing: try failover(savedPlan())))")
+    }
+    // A third allowed server. A tunnel that refuses its plan when that server is deleted does not undo the
+    // deletion, which is saved by then: the call succeeds, and the plan is offered again (a recovery
+    // round does that) until the tunnel has it.
+    let group = try store.registerProfiles("socks://127.0.0.1:1082#Extra")
+    _ = try await store.refresh(id: group)
+    let listed = (store.snapshot()["subscriptions"] as! [[String: Any]]).first { $0["id"] as? String == group }!["nodes"] as! [[String: Any]]
+    let extra = listed.compactMap { $0["id"] as? String }.first { $0 != selected.node }!
+    let third = try store.outboundRef(nodeID: extra)
+    try await configure("orderedFallback", [selected.node, other.node, extra])
+    guard session.switches == 7, try failover(savedPlan())?["servers"] as? [String] == [backup, third] else {
+      throw Failure(message: "a third allowed server did not reach the tunnel's plan")
+    }
+    session.switchCode = "rejected"
+    _ = try await messenger.call("deleteNode", arguments: ["nodeId": extra])
+    guard controller.corePlanStale, session.switches == 8, (try? store.outboundRef(nodeID: extra)) == nil,
+          try failover(savedPlan())?["servers"] as? [String] == [backup, third] else {
+      throw Failure(message: "a tunnel that refused its plan undid a server's deletion, or the plan is not offered again")
+    }
+    session.switchCode = "switched"
+    try await controller.reconcileCorePlan()
+    guard !controller.corePlanStale, session.switches == 9, try failover(savedPlan())?["servers"] as? [String] == [backup] else {
+      throw Failure(message: "a deleted server stayed in the tunnel's plan after it was offered again")
+    }
+    // A deleted backup leaves the running core at once: deleting its keychain entry does not take the
+    // server from a core that already has it.
+    _ = try await messenger.call("deleteSubscription", arguments: ["id": other.subscription])
+    guard session.switches == 10, try failover(savedPlan()) == nil, store.selectedNodeID() == selected.node else {
+      throw Failure(message: "deleting a backup's subscription left the server in the tunnel's plan: " +
+        "\(session.switches) switches, failover \(String(describing: try failover(savedPlan())))")
+    }
+    print("PASS a recovery tunnel's plan names its backups, the selection follows the core to one without a restart, and a change of them reaches the tunnel")
+  }
+
+  // With more servers than a core takes the saved plan's servers stay, so that a follow restarts nothing. An
+  // order the user changed is taken as given: the server put first is one the core moves to.
+  static func coreFailoverOrderCheck(defaults: UserDefaults) async throws {
+    let directory = FileManager.default.temporaryDirectory.appendingPathComponent("elarni-core-order-\(UUID())")
+    defer { try? FileManager.default.removeItem(at: directory) }
+    let (store, selected, _) = try await twoSubscriptions(directory)
+    let savedSettings = defaults.data(forKey: "ElarniTunnelSettingsV1")
+    defer {
+      defaults.set(savedSettings, forKey: "ElarniTunnelSettingsV1")
+      defaults.removeObject(forKey: TunnelMethodChannel.automationKey)
+    }
+    defaults.set(try JSONSerialization.data(withJSONObject: ["xrayTunEnabled": false, "includeAllNetworks": true]),
+      forKey: "ElarniTunnelSettingsV1")
+    try TunnelCommandCoordinator(defaults: defaults).persist(.connected)
+    let group = try store.registerProfiles((0..<17).map { "socks://127.0.0.1:\(1100 + $0)#More\($0)" }.joined(separator: "\n"))
+    _ = try await store.refresh(id: group)
+    let listed = (store.snapshot()["subscriptions"] as! [[String: Any]]).first { $0["id"] as? String == group }!["nodes"] as! [[String: Any]]
+    let others = listed.compactMap { $0["id"] as? String }.filter { $0 != selected.node }
+    guard others.count == 17 else { throw Failure(message: "the fixture has \(others.count) other servers") }
+    let manager = SwitchManager(plan: Data("{}".utf8))
+    let session = manager.fixtureSession
+    let messenger = ControlMessenger()
+    let controller = TunnelMethodChannel(messenger: messenger, defaults: defaults, observesSystem: false,
+      makeSubscriptions: { store }, loadPreferences: { manager.system() })
+    defer { withExtendedLifetime(controller) {} }
+    func configure(_ policy: String, _ nodes: [String]) async throws {
+      _ = try await messenger.call("configureAutomation", arguments: ["schemaVersion": 1, "enabled": true,
+        "policy": policy, "subscriptionID": selected.subscription, "nodeIDs": nodes,
+        "targets": [["id": "one", "url": "https://one.invalid/", "expectedStatus": 204, "expectedBody": ""]]])
+    }
+    func servers(_ plan: Data?) throws -> [String] {
+      let object = try plan.flatMap { try JSONSerialization.jsonObject(with: $0) as? [String: Any] }
+      return (object?["failover"] as? [String: Any])?["servers"] as? [String] ?? []
+    }
+    func savedPlan() -> Data? {
+      (manager.protocolConfiguration as! NETunnelProviderProtocol).providerConfiguration?["planPayload"] as? Data
+    }
+    try await configure("fixed", [selected.node])
+    (manager.protocolConfiguration as! NETunnelProviderProtocol).providerConfiguration =
+      ["planPayload": try controller.automationContext(nodeID: selected.node).plan]
+    let references = try others.map(store.outboundRef(nodeID:))
+    try await configure("orderedFallback", [selected.node] + others)
+    guard try servers(savedPlan()) == Array(references.prefix(16)), session.switches == 1 else {
+      throw Failure(message: "the plan does not name the first servers a core takes: \(try servers(savedPlan()))")
+    }
+    // The last server is put right behind the selected one.
+    try await configure("orderedFallback", [selected.node, others[16]] + others.prefix(16))
+    let reordered = try servers(savedPlan())
+    guard reordered == [references[16]] + references.prefix(15), session.switches == 2 else {
+      throw Failure(message: "the server the user put first is not in the plan: \(reordered)")
+    }
+    // The plan of a server the core moves to names the servers of the plan that runs, and the same
+    // order asked for again changes nothing.
+    let moved = try servers(try controller.automationContext(nodeID: others[0]).plan)
+    guard Set(moved + [references[0]]) == Set(reordered + [try store.outboundRef(nodeID: selected.node)]) else {
+      throw Failure(message: "the plan of the server a core moves to does not name the running plan's servers")
+    }
+    try await configure("orderedFallback", [selected.node, others[16]] + others.prefix(16))
+    guard session.switches == 2 else { throw Failure(message: "an unchanged order restarted the core") }
+    print("PASS an order the user changed decides the servers of a plan that cannot name them all")
   }
 
   // Deleting the selected server's subscription stops the tunnel, but only once the deletion is written:
@@ -2419,7 +2693,17 @@ final class SwitchManager: NETunnelProviderManager {
   }
   required init?(coder: NSCoder) { fatalError("unused fixture initializer") }
   override var connection: NEVPNConnection { fixtureSession }
+  // What the system answers a save with. A refused one keeps the configuration it had, which reading the
+  // preferences again shows (`system`).
+  var saveError: Error?
+  private var stored: NEVPNProtocol?
+  func system() -> [NETunnelProviderManager] {
+    if let stored { protocolConfiguration = stored }
+    return [self]
+  }
   override func saveToPreferences(completionHandler: ((Error?) -> Void)? = nil) {
+    if let saveError { completionHandler?(saveError); return }
+    stored = protocolConfiguration
     if pauseSave { pendingSave = completionHandler; pauseSave = false }
     else { completionHandler?(nil) }
   }
@@ -2449,6 +2733,17 @@ final class SwitchSession: NETunnelProviderSession {
   var extensionVersion: String? = "1.2.3+45"
   // The provider's lifecycle in its state answer (ProviderLifecycleState.label); nil leaves it out.
   var providerState: String?
+  // Where the core's own selector stands, in the state answer (ProviderFailoverStatus.map); nil for a core without one.
+  var failover: [String: Any]?
+  // "lost": the adoption is taken and not answered; "dropped": neither.
+  var adoptCode = "adopted"
+  var adopts = 0
+  // The plan the provider says it runs (its digest in the state answer), when a check sets or changes it.
+  var runningPlan: Data?
+  // The plan of the last adoption asked for.
+  var adopted: Data?
+  // The plan of the last switch asked for.
+  var switched: Data?
   weak var owner: NEVPNManager?
   // As the system does, a stop under a Connect rule shows disconnected once, then the tunnel is back.
   var onDemandRestarts = 0
@@ -2475,6 +2770,8 @@ final class SwitchSession: NETunnelProviderSession {
       var state = identity
       state["extensionVersion"] = extensionVersion
       state["state"] = providerState
+      state["failover"] = failover
+      if let runningPlan { state["configurationDigest"] = Data(SHA256.hash(data: runningPlan)).base64EncodedString() }
       responseHandler?(try JSONSerialization.data(withJSONObject: state)); return
     }
     let request = try JSONSerialization.jsonObject(with: messageData) as! [String: Any]
@@ -2482,12 +2779,20 @@ final class SwitchSession: NETunnelProviderSession {
     switch request["operation"] as? String {
     case "switch":
       switches += 1
+      switched = Data(base64Encoded: (request["envelope"] as! [String: Any])["payload"] as! String)
       response = ["code": switchCode, "digest": (request["envelope"] as! [String: Any])["digest"]!]
       // A switch out of a protected failure starts a new core behind the routes the provider kept.
       if providerState == "protectedFailure", ["switched", "restored"].contains(switchCode) {
         providerState = "connected"
         fixtureStatus = .connected
       }
+    case "adopt":
+      adopts += 1
+      let envelope = request["envelope"] as! [String: Any]
+      adopted = Data(base64Encoded: envelope["payload"] as! String)
+      if ["adopted", "lost"].contains(adoptCode), runningPlan != nil { runningPlan = adopted }
+      if ["lost", "dropped"].contains(adoptCode) { responseHandler?(nil); return }
+      response = ["code": adoptCode, "digest": envelope["digest"]!]
     case "prepareStop": response["code"] = stopCode
     case "cancelSwitch": response = [:]
     case "logs":

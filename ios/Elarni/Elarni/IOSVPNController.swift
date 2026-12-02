@@ -83,6 +83,8 @@ final class IOSVPNController {
   func persist(_ data: Data, settings: IOSTunnelSettings, allowOnDemand: Bool) async throws {
     try Task.checkCancellation()
     let selected = manager ?? NETunnelProviderManager()
+    let previous = (configuration: selected.protocolConfiguration, rules: selected.onDemandRules,
+                    onDemand: selected.isOnDemandEnabled, enabled: selected.isEnabled)
     let tunnel = NETunnelProviderProtocol()
     tunnel.providerBundleIdentifier = extensionID
     tunnel.serverAddress = "Elarni"
@@ -101,7 +103,15 @@ final class IOSVPNController {
       selected.onDemandRules = TunnelCommandCoordinator.untrustedWiFiRules(trusted: settings.trustedWiFiNetworks ?? [])
       selected.isOnDemandEnabled = true
     } else { selected.onDemandRules = nil; selected.isOnDemandEnabled = false }
-    try await selected.saveToPreferences()
+    do { try await selected.saveToPreferences() }
+    catch {
+      // The system kept what it had, and so does this copy of it: `savedPlan` is what a start by the system
+      // reads, and a plan held for saved here would not be saved again.
+      selected.protocolConfiguration = previous.configuration
+      selected.onDemandRules = previous.rules; selected.isOnDemandEnabled = previous.onDemand
+      selected.isEnabled = previous.enabled
+      throw error
+    }
     IOSOnDemandRestart.setArmed(selected.isOnDemandEnabled)
     manager = selected
     try await selected.loadFromPreferences()
@@ -258,6 +268,26 @@ final class IOSVPNController {
     }
     try Task.checkCancellation()
     try await refreshProvider()
+  }
+
+  /// Asks the running extension to take `data` for its plan without starting its core again: the plan of the server
+  /// its core already moved to (the provider's "adopt"). False when it refuses, which changes nothing. With no
+  /// answer, the plan the extension says it runs decides; one that cannot say leaves the error.
+  func adoptPlan(_ data: Data) async throws -> Bool {
+    let digest = Data(SHA256.hash(data: data)).base64EncodedString()
+    let request = try JSONSerialization.data(withJSONObject: ["schemaVersion": 1, "operation": "adopt",
+      "envelope": ["payload": data.base64EncodedString(), "digest": digest]])
+    do {
+      let response = try await message(request, timeout: 10)
+      return response["code"] as? String == "adopted" && response["digest"] as? String == digest
+    } catch {
+      let saved = savedPlan.map { Data(SHA256.hash(data: $0)).base64EncodedString() }
+      provider = try await message(Data("state".utf8), timeout: 5)
+      let running = provider["configurationDigest"] as? String
+      if running == digest { return true }
+      if let running, running == saved { return false }
+      throw error
+    }
   }
 
   /// The provider refused the candidate in these switch failures and still runs the previous plan.

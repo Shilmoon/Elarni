@@ -470,6 +470,44 @@ struct AutomationPolicy {
     return best
   }
 
+  /// Whether the running core changes servers by itself and has one left to try, by the provider's
+  /// "failover" (nil for a core that has one server). It then leaves a failed server at once and without
+  /// a restart, and a failed health check only reports. Once every server it has failed, recovery is the
+  /// controller's again: a restart looks the servers' names up anew and reaches the servers the core was
+  /// not given.
+  static func coreSelects(_ failover: [String: Any]?) -> Bool {
+    failover != nil && failover?["exhausted"] as? Bool != true
+  }
+
+  /// Whether a failed check is left to a core that changes servers by itself (`failover`: the provider's
+  /// read of it), and only reports. `confirmed`: what `failedHealth` said of this failure, the third in a
+  /// row with no move of the core between (a move the selection follows starts the count over). That one
+  /// is recovery's: its check goes through the packet path, the core's own through each server, so
+  /// packets that do not reach a core whose servers all answer would otherwise never be repaired.
+  static func leftToCore(_ failure: AutomationFailure, confirmed: Bool, failover: [String: Any]?) -> Bool {
+    failure == .endpointFailure && !confirmed && coreSelects(failover)
+  }
+
+  /// Whether what goes through the tunnel now goes through `server`: a core that moved to another one by
+  /// itself (`failover`, its selector's state) carries a check through that one, whatever the selection is.
+  static func coreOn(_ failover: [String: Any]?, server: String) -> Bool {
+    (failover?["active"] as? String).map { $0 == server } ?? true
+  }
+
+  /// How many servers a plan may name for its core to move to (TunnelFailover.maxServers in the extension).
+  static let coreServerLimit = 16
+
+  /// The servers a core takes to move to, of `eligible` in the user's order: all of them, or with more
+  /// than `limit` the ones the saved plan of this tunnel names (`kept`) before the others. The plan of the
+  /// server the core moved to then names the servers of the plan that runs, which is what lets the
+  /// provider take it without a restart (TunnelPlan.adopts).
+  static func standIns(_ eligible: [String], kept: Set<String>, limit: Int) -> [String] {
+    guard eligible.count > limit else { return eligible }
+    var chosen = Set(eligible.filter(kept.contains).prefix(limit))
+    for server in eligible where chosen.count < limit { chosen.insert(server) }
+    return eligible.filter(chosen.contains)
+  }
+
   /// What the provider says of the running server's transfer checks, at each read of it: true when it newly
   /// confirmed a stall, which makes the health check due now, as desktop and Android do. A passing check,
   /// or another server running, ends the hold of `restartForStall`.
@@ -483,6 +521,13 @@ struct AutomationPolicy {
     stallSession = session
     if let healthAt, healthAt > now { self.healthAt = now }
     return true
+  }
+
+  /// The core moved its traffic to another server by itself: the round that follows it there is due now.
+  /// The time is kept here, as a newly confirmed stall's is, so that whatever asks for the next round after
+  /// this read finds the same one. A retry that waits keeps its own time.
+  mutating func coreMoved(now: Double) {
+    if let healthAt, healthAt > now { self.healthAt = now }
   }
 
   /// Whether recovery may restart `server` for its confirmed stall: once per stall episode.
@@ -504,6 +549,14 @@ struct AutomationPolicy {
     stallRestart = nil
     // Nested candidate measurements depend on the active node too.
     invalidate()
+  }
+
+  /// The core moved to another server by itself and the selection followed it. The retries that waited were
+  /// the server's it left: none of them reconnects the one it runs on now, which is checked as a new
+  /// connection is.
+  mutating func followed(now: Double) {
+    switched(now: now)
+    rearm(now: now)
   }
 }
 

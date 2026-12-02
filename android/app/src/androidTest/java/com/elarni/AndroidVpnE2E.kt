@@ -901,6 +901,40 @@ class AndroidVpnE2E {
         } } } finally { Automation.healthInterval = 30.0 }
     }
 
+    // The tunnel's core has recovery's other servers and leaves a dead one by itself: no new start, and the selection follows.
+    @Test fun coreLeavesADeadServerWithoutANewStart() {
+        SocksFixture().use { first -> SocksFixture().use { second ->
+            call("import", obj("text" to "socks://127.0.0.1:${first.port}#Primary\nsocks://127.0.0.1:${second.port}#Fallback"))
+            val catalog = snapshot()
+            val primary = catalog.nodes.first { it.string("name") == "Primary" }.getString("id")
+            val fallback = catalog.nodes.first { it.string("name") == "Fallback" }.getString("id")
+            call("select", obj("id" to primary))
+            call("automation", obj("configuration" to obj("schemaVersion" to 1, "enabled" to true, "policy" to "orderedFallback",
+                "subscriptionID" to catalog.sources.single().getString("id"), "nodeIDs" to JSONArray(listOf(primary, fallback)),
+                "targets" to JSONArray(listOf(obj("id" to "fixture", "url" to "http://10.0.2.2:$httpPort/health", "expectedStatus" to 200, "expectedBody" to "proxy:elarni-synthetic"))))))
+            connect()
+            repeat(8) { assertTrue(traffic("a", "tcp", httpPort).contains("proxy:elarni-synthetic")) }
+            assertEquals("The server in use carries the traffic", 0, second.requests)
+            assertEquals(0, Native.call("readFailover").getJSONObject("status").getInt("switches"))
+            first.close()
+            // An app's connection that finds the server gone is what the core goes by. This app's own checks are 30 s apart
+            // and take three to move, so within the wait only the core can.
+            traffic("a", "tcp", httpPort, expectReply = false)
+            ui.waitUntil(20_000) { repo.state.value.catalog.string("selectedNodeId") == fallback }
+            assertEquals("connected", repo.state.value.connection)
+            // A core that starts has moved nowhere yet: the one that ran is the one that moved.
+            val moved = Native.call("readFailover")
+            assertTrue("The tunnel started again: $moved", moved.optBoolean("running") && moved.getJSONObject("status").getInt("switches") == 1)
+            assertTrue(traffic("a", "tcp", httpPort).contains("proxy:elarni-synthetic"))
+            assertTrue(second.requests > 0)
+            // Recovery turned off takes the other server out of the tunnel, which starts again for it.
+            call("automation", obj("configuration" to Automation.defaults()))
+            assertEquals("connected", repo.state.value.connection)
+            assertEquals(fallback, snapshot().selected)
+            assertFalse("The tunnel kept a server recovery may not use", Native.call("readFailover").optBoolean("running"))
+        } }
+    }
+
     @Test fun healthNeedsOnlyOnePassingTarget() {
         Automation.healthInterval = 1.0
         try { SocksFixture().use { first -> SocksFixture().use { second ->

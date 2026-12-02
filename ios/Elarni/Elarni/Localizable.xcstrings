@@ -5400,6 +5400,16 @@
         }
       }
     },
+    "Server not answering; moving to a backup" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Сервер не отвечает; переход на запасной"
+          }
+        }
+      }
+    },
     "Server order" : {
       "localizations" : {
         "ru" : {

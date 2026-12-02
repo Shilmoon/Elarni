@@ -146,8 +146,12 @@ func StopXray() error {
 	coreServerMu.Lock()
 	defer coreServerMu.Unlock()
 	if coreServer != nil {
+		// The selector's loop takes no lock of this file, so it is waited for here.
+		selector := coreFailover
+		coreFailover = nil
+		selector.stop()
 		err := coreServer.Close()
-		coreServer, tunnelRules, keptOpened, runningConfig = nil, nil, nil, ""
+		coreServer, tunnelRules, keptOpened, runningConfig, replacedGate = nil, nil, nil, "", nil
 		if err != nil {
 			return err
 		}

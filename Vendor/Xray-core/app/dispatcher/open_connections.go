@@ -5,6 +5,7 @@ import (
 	"maps"
 	"strings"
 	"sync"
+	"sync/atomic"
 
 	"github.com/xtls/xray-core/common"
 	"github.com/xtls/xray-core/common/errors"
@@ -33,6 +34,8 @@ type openConnection struct {
 	link *routing_session.Context
 	// The outbound that the router gave it.
 	outbound string
+	// The outbound it went on to after it re-entered routing through a loopback outbound, or nil.
+	final atomic.Pointer[string]
 	// A per-app rule gave it that outbound.
 	perApp bool
 	end    func()
@@ -60,7 +63,9 @@ type routeMatcher interface {
 // its link ends. generation is d.generation as it was before the router was asked; perApp says a
 // per-app rule took the decision.
 func (d *DefaultDispatcher) dispatchTracked(ctx context.Context, decision *routing_session.Context, generation uint64, perApp bool, handler outbound.Handler, link *transport.Link) {
-	if ctx.Value(openKey{}) != nil {
+	if kept, _ := ctx.Value(openKey{}).(*openConnection); kept != nil {
+		tag := handler.Tag()
+		kept.final.Store(&tag)
 		handler.Dispatch(ctx, link)
 		return
 	}
@@ -71,13 +76,13 @@ func (d *DefaultDispatcher) dispatchTracked(ctx context.Context, decision *routi
 	// cancelled stays in its parent, with its values, until the parent ends; core.Dial's caller
 	// may keep that parent far longer than the connection, and its values hold the core.
 	ctx, cancel := context.WithCancel(ctx)
-	ctx = context.WithValue(ctx, openKey{}, true)
 	reader, writer := link.Reader, link.Writer
 	open := &openConnection{link: firstDecision(decision), outbound: handler.Tag(), perApp: perApp, end: func() {
 		cancel()
 		common.Interrupt(reader)
 		common.Interrupt(writer)
 	}}
+	ctx = context.WithValue(ctx, openKey{}, open)
 	d.open.Lock()
 	if d.open.entries == nil {
 		d.open.entries = map[*openConnection]struct{}{}
@@ -185,6 +190,29 @@ func (d *DefaultDispatcher) CloseMovedPerAppConnections() int {
 	}
 	if ended > 0 {
 		errors.LogInfo(context.Background(), "the routing change ended ", ended, " open connections that per-app rules now route elsewhere")
+	}
+	return ended
+}
+
+// CloseConnectionsThrough ends each open connection that goes through the outbound, also when it
+// reached it through a loopback outbound, and returns how many it ended (Elarni: failover in the
+// core calls it for a server that went silent, so the apps that wait for it connect again, through
+// the server that took its place).
+func (d *DefaultDispatcher) CloseConnectionsThrough(tag string) int {
+	d.rerouting.Lock()
+	defer d.rerouting.Unlock()
+	ended := 0
+	for _, connection := range d.open.list() {
+		through := connection.outbound
+		if final := connection.final.Load(); final != nil {
+			through = *final
+		}
+		if connection.ended || through != tag {
+			continue
+		}
+		connection.ended = true
+		connection.end()
+		ended++
 	}
 	return ended
 }

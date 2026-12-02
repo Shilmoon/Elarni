@@ -18,6 +18,8 @@ struct TunnelPlan: Codable, Sendable {
   let assetRevision: String?
   let backend: TunnelBackend?
   let settings: TunnelRuntimeSettings?
+  /// The servers the core changes to by itself when this plan's own fails; none without it.
+  var failover: TunnelFailover? = nil
 
   var effectiveBackend: TunnelBackend { backend ?? .nativeTun2Proxy }
   var runtimeSettings: TunnelRuntimeSettings { settings ?? .defaults }
@@ -30,9 +32,7 @@ struct TunnelPlan: Codable, Sendable {
     guard effectiveBackend == .nativeTun2Proxy else { throw TunnelPlanError.invalidBounds }
 #endif
     guard schemaVersion == Self.schemaVersion else { throw TunnelPlanError.unsupportedSchema }
-    guard (1...128).contains(secretRef.count), secretRef.allSatisfy({
-      $0.isASCII && ($0.isLetter || $0.isNumber || ".-_".contains($0))
-    }) else { throw TunnelPlanError.invalidSecretRef }
+    guard Self.validRef(secretRef) else { throw TunnelPlanError.invalidSecretRef }
     guard socksPort != 0, (1280...9000).contains(mtu) else { throw TunnelPlanError.invalidBounds }
     guard (1...4).contains(dnsServers.count), controlledRoutes.count <= 128,
           staticHosts.count <= 32 else {
@@ -60,6 +60,34 @@ struct TunnelPlan: Codable, Sendable {
       }
     }
     try runtimeSettings.validate()
+    if let failover {
+      // Only a profile compiles with servers behind its first one, and only the tun2proxy tunnel
+      // is checked through (TunnelMethodChannel.requireProbePolicy, IOSAppModel.requireRecoveryPolicy).
+      guard effectiveBackend == .nativeTun2Proxy, outboundFormat == .xrayProfile else { throw TunnelPlanError.invalidBounds }
+      try failover.validate(own: secretRef)
+    }
+  }
+
+  /// A keychain entry's name.
+  static func validRef(_ ref: String) -> Bool {
+    (1...128).contains(ref.count) && ref.allSatisfy { $0.isASCII && ($0.isLetter || $0.isNumber || ".-_".contains($0)) }
+  }
+
+  /// Whether this plan is `running`'s tunnel with its servers in other roles: the core that runs
+  /// `running` has this plan's server as an outbound, and all else is equal, so that core is this
+  /// plan's too once it has moved to this plan's server.
+  func adopts(_ running: TunnelPlan) -> Bool {
+    guard let failover, let was = running.failover, failover.targets == was.targets,
+          Set(failover.servers + [secretRef]) == Set(was.servers + [running.secretRef]) else { return false }
+    func rest(_ plan: TunnelPlan) -> Data? {
+      guard let data = try? JSONEncoder().encode(plan),
+            var object = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return nil }
+      object["secretRef"] = nil
+      object["failover"] = nil
+      return try? JSONSerialization.data(withJSONObject: object, options: [.sortedKeys])
+    }
+    guard let mine = rest(self), let its = rest(running) else { return false }
+    return mine == its
   }
 
   func runtimeRouteModel(containerURL: () -> URL? = {
@@ -101,6 +129,28 @@ struct TunnelPlan: Codable, Sendable {
     guard FileManager.default.fileExists(atPath: url.path, isDirectory: &isDirectory),
           isDirectory.boolValue else { throw TunnelPlanError.invalidRoutingRevision }
     return url.path
+  }
+}
+
+/// The servers the running core moves new connections to by itself (libXray's xray/failover.go),
+/// without the restart a change of server is otherwise: keychain entries in the order they are
+/// tried, and the pages a server must fetch to count as working.
+struct TunnelFailover: Codable, Sendable, Equatable {
+  /// As many as the desktop apps send: the compiler takes the first 8 servers that can stand in
+  /// for the plan's own, and the core 8 pages.
+  static let maxServers = 16, maxTargets = 8
+  let servers: [String]
+  let targets: [String]
+
+  func validate(own: String) throws {
+    guard (1...Self.maxServers).contains(servers.count), Set(servers).count == servers.count, !servers.contains(own),
+          servers.allSatisfy(TunnelPlan.validRef),
+          (1...Self.maxTargets).contains(targets.count),
+          // No narrower than a recovery target (AutomationConfiguration.Target), which these are.
+          targets.allSatisfy({ target in
+            guard target.utf8.count <= 4096, let url = URL(string: target) else { return false }
+            return ["http", "https"].contains(url.scheme ?? "") && !(url.host ?? "").isEmpty
+          }) else { throw TunnelPlanError.invalidBounds }
   }
 }
 

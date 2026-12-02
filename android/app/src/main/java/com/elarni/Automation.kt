@@ -125,6 +125,64 @@ class Automation(saved: JSONObject) {
                 stream.mapObject("tlsSettings").strings("alpn") != listOf("h3") && (server ?: settings).opt("port")?.toString() == "443"
         }.getOrDefault(false)
         fun defaults() = obj("schemaVersion" to 1, "enabled" to false, "policy" to "fixed", "subscriptionID" to "", "nodeIDs" to JSONArray(), "targets" to JSONArray())
+
+        // The core changes servers by itself, without a restart, among the servers it was started with
+        // (Vendor/libXray/xray/failover.go). These say which ones, what it is told about them, and what its state tells the app.
+
+        /** The most servers a core is given besides the selected one; the compiler keeps the first eight that can stand in. */
+        const val CORE_SERVERS = 16
+        /** The servers the tunnel's core may move to when the [selected] one stops answering: the ones recovery may use, in the
+         *  user's order, that [stands] in for it. None while recovery is off, keeps one server or does not cover the selected. */
+        fun coreBackups(config: JSONObject, selected: String, stands: (String) -> Boolean): List<String> {
+            val ids = config.strings("nodeIDs")
+            if (!config.optBoolean("enabled") || config.string("policy") == "fixed" || selected !in ids) return emptyList()
+            return ids.asSequence().filter { it != selected && stands(it) }.take(CORE_SERVERS).toList()
+        }
+        /** Whether a tunnel whose core changes between the servers [running] ([CorePlan.nodes]) starts again under [config]
+         *  with [selected] in use: the core keeps the servers it was started with, so one that recovery may no longer use
+         *  from the selected one, or that was [revised] since, stays its server as it was until a new start. [selected] is
+         *  one of them once the selection followed the core, and what a new start would take need not name them all. */
+        fun coreServersChanged(running: Collection<String>, config: JSONObject, selected: String, stands: (String) -> Boolean, revised: (String) -> Boolean): Boolean {
+            val others = running.filter { it != selected }
+            if (others.isEmpty()) return false
+            val ids = config.strings("nodeIDs").toSet()
+            if (!config.optBoolean("enabled") || config.string("policy") == "fixed" || selected !in ids) return true
+            return others.any { it !in ids || !stands(it) || revised(it) }
+        }
+        /** What a tunnel's core is started with besides the selected server: its [backups] and the pages it tells a server that
+         *  answers by. A tunnel whose catalog gives another value starts again. */
+        fun coreInputs(config: JSONObject, backups: List<String>): String =
+            if (backups.isEmpty()) "" else Catalog.canonical(obj("servers" to JSONArray(backups), "targets" to JSONArray(config.objects("targets").map { it.string("url") })))
+        /** The outbounds of the servers that stand behind the selected one, of compileProfile's "failover" ([compiled]). */
+        fun standInTags(compiled: JSONObject?): Set<String> = compiled?.objects("members").orEmpty().drop(1).map { it.string("tag") }.toSet()
+        /** [compiled] is compileProfile's "failover" for the [backups] it was given, and [prepared] that config once its addresses
+         *  are resolved, where a server that has none is a closed outbound. Null when there is nothing to move to, or no page
+         *  to tell a server that answers by. */
+        fun corePlan(prepared: JSONObject, compiled: JSONObject?, selected: String, backups: List<String>, targets: List<JSONObject>, transfers: List<JSONObject>): CorePlan? {
+            val balancer = compiled?.string("balancer").orEmpty(); val members = compiled?.optJSONArray("members") ?: return null
+            if (balancer.isEmpty() || prepared.mapObject("routing").objects("balancers").none { it.string("tag") == balancer }) return null
+            val open = prepared.objects("outbounds").filter { it.string("protocol") != "blackhole" }.map { it.string("tag") }.toSet()
+            val nodes = LinkedHashMap<String, String>()
+            for (index in 0 until members.length()) {
+                val member = members.optJSONObject(index) ?: return null
+                val tag = member.string("tag").ifEmpty { return null }
+                // The first is the selected server's own outbound; the tunnel does not start without it.
+                if (index == 0) { if (tag !in open) return null; nodes[tag] = selected }
+                else if (member.opt("server") is Int && member.getInt("server") in backups.indices && tag in open) nodes[tag] = backups[member.getInt("server")]
+            }
+            fun pages(from: List<JSONObject>) = JSONArray(from.take(8).mapNotNull { page -> page.string("url").takeIf(String::isNotEmpty)?.let { obj("url" to it) } })
+            val asked = pages(targets); val fetched = pages(transfers)
+            if (nodes.size < 2 || asked.length() == 0) return null
+            val spec = obj("balancer" to balancer, "members" to JSONArray(nodes.keys.toList()), "targets" to asked)
+            if (fetched.length() > 0) spec.put("transfers", fetched)
+            return CorePlan(spec, nodes)
+        }
+        /** [reply] is the core's readFailover; null without a selector, or for one that names none of [nodes], the servers of
+         *  the running tunnel ([CorePlan.nodes]). */
+        fun coreState(reply: JSONObject, nodes: Map<String, String>): CoreState? {
+            val status = reply.optJSONObject("status")?.takeIf { reply.optBoolean("running") } ?: return null
+            return nodes[status.string("active")]?.let { CoreState(it, selects = !status.optBoolean("exhausted")) }
+        }
         fun validate(value: JSONObject, catalog: Catalog) {
             try {
                 val ids = value.strings("nodeIDs"); val targets = value.objects("targets"); val enabled = value.getBoolean("enabled")
@@ -151,6 +209,14 @@ class Automation(saved: JSONObject) {
         }
     }
 }
+
+/** What a core is asked to change servers by ([Automation.corePlan]): [spec], its request's "failover", and the server each
+ *  outbound it names is, in its order. */
+class CorePlan(val spec: JSONObject, val nodes: Map<String, String>)
+
+/** The server a core that changes servers by itself uses ([Automation.coreState]), and whether it [selects]: with no server
+ *  left that answers it stays where it is, and recovery is this app's again. */
+data class CoreState(val active: String, val selects: Boolean)
 
 /** Restarts of a core that stopped by itself while recovery is off: two in ten minutes at most, so one that keeps
  *  stopping cannot loop. Times are [Automation.clock] seconds. */

@@ -328,10 +328,12 @@ extension _ProxyProbes on DesktopProxy {
     return target;
   }
 
+  // An [optional] endpoint is a backup's: the tunnel starts without it.
   Future<List<InternetAddress>> _endpointAddresses(
     CatalogMap endpoint,
     TunnelSettings settings, {
     Map? mapping,
+    bool optional = false,
   }) async {
     if (mapping?['blocked'] == true) throw desktopError('connection_failed');
     final host = mapping?['alias'] as String? ?? endpoint['host']! as String;
@@ -343,7 +345,7 @@ extension _ProxyProbes on DesktopProxy {
         ? hints.map(InternetAddress.new).toList()
         : literal != null
         ? [literal]
-        : await _hostLookup(host);
+        : await _hostLookup(host, optional: optional);
     final preferred = settings.profilePreferredIP == 'inherit'
         ? settings.preferredIP
         : settings.profilePreferredIP;
@@ -379,12 +381,17 @@ extension _ProxyProbes on DesktopProxy {
     return addresses;
   }
 
-  Future<List<InternetAddress>> _hostLookup(String host) async {
+  Future<List<InternetAddress>> _hostLookup(
+    String host, {
+    bool optional = false,
+  }) async {
     if (_guardKept) {
       // A kept kill switch answers no lookup. A restart looked the name up
       // through its old tunnel first (_rememberAddresses).
       final known = _hostAddresses[host];
       if (known != null) return known;
+      // The kill switch is not lifted for a backup's name.
+      if (optional) throw desktopError('connection_failed');
       // A name that never resolved, behind a dead tunnel: this start goes
       // without the kill switch, as every restart did, or the user could not
       // switch away from a dead server.
@@ -421,7 +428,12 @@ extension _ProxyProbes on DesktopProxy {
   Future<void> _rememberAddresses(DesktopCatalog catalog) async {
     try {
       final node = catalog.node(catalog.selected!);
-      final raw = await _compile(catalog, node);
+      // With the backups the next tunnel's core may move to.
+      final raw = (await _compileTunnel(
+        catalog,
+        node,
+        _coreBackups(catalog),
+      )).raw;
       final endpoints = catalogList(
         (await DesktopProxy._domainOff(domainPath, 'profileEndpoints', {
           'config': jsonDecode(raw),

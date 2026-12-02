@@ -40,6 +40,7 @@ const (
 	LibXrayMethodReadConnections             LibXrayMethod = "readConnections"
 	LibXrayMethodMoveOpenedConnections       LibXrayMethod = "moveOpenedConnections"
 	LibXrayMethodSocketPathChanged           LibXrayMethod = "socketPathChanged"
+	LibXrayMethodReadFailover                LibXrayMethod = "readFailover"
 )
 
 type LibXrayInvokeRequest struct {
@@ -146,6 +147,14 @@ type PingResponse struct {
 
 type RunXrayFromJSONRequest struct {
 	ConfigJSON string `json:"configJSON,omitempty"`
+	// The servers the core changes between by itself (xray/failover.go); none without it.
+	Failover *xray.FailoverSpec `json:"failover,omitempty"`
+}
+
+// ReadFailoverResponse is the selector of the running core; Running is false without one.
+type ReadFailoverResponse struct {
+	Running bool                 `json:"running"`
+	Status  *xray.FailoverStatus `json:"status,omitempty"`
 }
 
 type XrayVersionResponse struct {

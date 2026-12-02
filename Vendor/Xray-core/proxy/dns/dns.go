@@ -7,6 +7,7 @@ import (
 	"math"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/xtls/xray-core/common"
@@ -384,6 +385,25 @@ func (h *Handler) Process(ctx context.Context, link *transport.Link, d internet.
 	return nil
 }
 
+// Elarni: what is asked about a lookup that failed, see OnFailedLookup.
+var failedLookup atomic.Pointer[func(asked time.Time) bool]
+
+// OnFailedLookup sets what a lookup that failed is put to before its answer: whether the traffic
+// moved to another server since the lookup was asked, which makes it worth one more try. It may
+// wait for that. The core's failover sets it while it runs; the returned function takes it off
+// again, unless another one took its place.
+func OnFailedLookup(moved func(asked time.Time) bool) (forget func()) {
+	entry := &moved
+	failedLookup.Store(entry)
+	return func() { failedLookup.CompareAndSwap(entry, nil) }
+}
+
+// RetryFailedLookup is what OnFailedLookup set, asked; false with nothing set.
+func RetryFailedLookup(asked time.Time) bool {
+	moved := failedLookup.Load()
+	return moved != nil && (*moved)(asked)
+}
+
 // handleIPQuery answers an A or AAAA query in at most limit bytes; 0 leaves the answer whole.
 // asker is who sent it, the zero value when that is not known.
 func (h *Handler) handleIPQuery(id uint16, qType dnsmessage.Type, domain string, inboundTag string, asker dnsAsker, writer dns_proto.MessageWriter, timer *signal.ActivityTimer, limit int) {
@@ -391,27 +411,42 @@ func (h *Handler) handleIPQuery(id uint16, qType dnsmessage.Type, domain string,
 	var ttl uint32
 	var err error
 
-	switch qType {
-	case dnsmessage.TypeA:
-		ips, ttl, err = h.client.LookupIP(domain, dns.IPOption{
-			IPv4Enable: true,
-			IPv6Enable: false,
-			FakeEnable: true,
-		})
-	case dnsmessage.TypeAAAA:
-		ips, ttl, err = h.client.LookupIP(domain, dns.IPOption{
-			IPv4Enable: false,
-			IPv6Enable: true,
-			FakeEnable: true,
-		})
-		// The static hosts are what the user or the provider set on purpose: they stay as written.
-		if h.ipv6 != nil && !h.fromHosts(domain) {
-			ips = h.ipv6.reachable(inboundTag, domain, ips, asker)
+	lookup := func() {
+		switch qType {
+		case dnsmessage.TypeA:
+			ips, ttl, err = h.client.LookupIP(domain, dns.IPOption{
+				IPv4Enable: true,
+				IPv6Enable: false,
+				FakeEnable: true,
+			})
+		case dnsmessage.TypeAAAA:
+			ips, ttl, err = h.client.LookupIP(domain, dns.IPOption{
+				IPv4Enable: false,
+				IPv6Enable: true,
+				FakeEnable: true,
+			})
+			// The static hosts are what the user or the provider set on purpose: they stay as written.
+			if h.ipv6 != nil && !h.fromHosts(domain) {
+				ips = h.ipv6.reachable(inboundTag, domain, ips, asker)
+			}
 		}
+	}
+	// A lookup that failed, not one that was answered with an rcode or with nothing.
+	failed := func() bool {
+		return dns.RCodeFromError(err) == 0 && len(ips) == 0 && err != nil && !go_errors.Is(err, dns.ErrEmptyResponse)
+	}
+	asked := time.Now()
+	lookup()
+	// Elarni: a lookup fails while the server in use is failing, seconds before the failover moves the
+	// traffic. Its SERVFAIL would be the last word on the name for as long as the asker keeps a failed
+	// answer, about a minute on macOS, after everything else works again: once the traffic moved, the
+	// lookup is made once more, through the server that works.
+	if failed() && RetryFailedLookup(asked) {
+		lookup()
 	}
 
 	rCode := dns.RCodeFromError(err)
-	if rCode == 0 && len(ips) == 0 && err != nil && !go_errors.Is(err, dns.ErrEmptyResponse) {
+	if failed() {
 		// Elarni: answer a failed lookup (timeout, no server) so the app's stub fails over now instead of waiting out its own timeout.
 		errors.LogInfoInner(context.Background(), err, "ip query")
 		rCode = uint16(dnsmessage.RCodeServerFailure)

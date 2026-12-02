@@ -313,6 +313,34 @@ void main() {
     },
   );
 
+  // The core's own check of a server goes out through that server; the app's
+  // comes in through the tunnel. Checks that keep failing while the core finds
+  // its servers alive would otherwise never be repaired.
+  test('a failed check is left to a core that changes servers for a minute', () {
+    final policy = DesktopAutomation({})..intent = true;
+    policy.pathChanged('ethernet', true, 0);
+    policy.healthy(0);
+    var now = 100.0, left = 0;
+    while (policy.leftToCore(now)) {
+      expect(policy.status, 'healthFailure');
+      expect(policy.healthAt, now + DesktopAutomation.recheckSeconds);
+      left++;
+      now = policy.healthAt! + 5;
+    }
+    expect(now - 100, inInclusiveRange(60, 75));
+    expect(left, 4);
+    // The check that is this controller's again fails over at once.
+    expect(policy.checkFailed(now, retrying: true), true);
+    // A pass, and a move of the core the selection followed, start the wait over.
+    policy.healthy(now);
+    expect(policy.leftToCore(now + 30), true);
+    expect(policy.leftToCore(now + 80), true);
+    policy.invalidate();
+    expect(policy.leftToCore(now + 95), true);
+    expect(policy.leftToCore(now + 150), true);
+    expect(policy.leftToCore(now + 155), false);
+  });
+
   // Three failed checks in a row fail over. They were 30 s apart, so failover
   // began up to 120 s after the server died.
   test(

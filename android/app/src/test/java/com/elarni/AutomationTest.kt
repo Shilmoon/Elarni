@@ -475,4 +475,92 @@ class AutomationTest {
             assertEquals(reason, "invalid_automation", (error as? AppFailure)?.code)
         }
     }
+
+    // The core changes servers by itself among the ones it was started with (Vendor/libXray/xray/failover.go).
+
+    @Test fun theCoreMayMoveToTheAllowedServersInTheUsersOrder() {
+        fun config(vararg pairs: Pair<String, Any?>) = obj("enabled" to true, "policy" to "orderedFallback", "nodeIDs" to JSONArray(listOf("a", "b", "c", "d")),
+            "targets" to JSONArray(listOf(obj("id" to "one", "url" to "https://one.example/")))).apply { pairs.forEach { (key, value) -> put(key, value) } }
+        val stands = setOf("a", "b", "d")
+        assertEquals("Not the selected one, nor one that cannot stand in for it", listOf("a", "d"), Automation.coreBackups(config(), "b", stands::contains))
+        assertEquals(listOf("a", "d"), Automation.coreBackups(config("policy" to "lowestLatency"), "b", stands::contains))
+        assertEquals("A fixed server is not left", emptyList<String>(), Automation.coreBackups(config("policy" to "fixed"), "b", stands::contains))
+        assertEquals(emptyList<String>(), Automation.coreBackups(config("enabled" to false), "b", stands::contains))
+        assertEquals("Recovery does not cover the selected server", emptyList<String>(), Automation.coreBackups(config(), "z", stands::contains))
+        val many = (1..40).map { "n$it" }
+        var asked = 0
+        val taken = Automation.coreBackups(config("nodeIDs" to JSONArray(listOf("b") + many)), "b") { asked++; true }
+        assertEquals(many.take(Automation.CORE_SERVERS), taken)
+        assertEquals("The servers past the ones a core takes are not looked at", Automation.CORE_SERVERS, asked)
+
+        // A tunnel starts again for another set of them, another order, or other pages to tell a server that answers by.
+        fun inputs(value: JSONObject, selected: String = "b") = Automation.coreInputs(value, Automation.coreBackups(value, selected, stands::contains))
+        assertEquals(inputs(config()), inputs(config("nodeIDs" to JSONArray(listOf("a", "c", "b", "d")), "policy" to "lowestLatency", "russianEntryNodeIDs" to JSONArray(listOf("a")))))
+        assertNotEquals(inputs(config()), inputs(config("nodeIDs" to JSONArray(listOf("d", "b", "a")))))
+        assertNotEquals(inputs(config()), inputs(config("nodeIDs" to JSONArray(listOf("b", "a")))))
+        assertNotEquals(inputs(config()), inputs(config("targets" to JSONArray(listOf(obj("id" to "one", "url" to "https://two.example/"))))))
+        assertNotEquals(inputs(config()), inputs(config("enabled" to false)))
+        assertEquals("Without a server to move to, the pages are nobody's", inputs(config("enabled" to false)), inputs(config("policy" to "fixed", "targets" to JSONArray())))
+    }
+
+    // The core keeps the servers it was started with, whatever the selection has followed it to since. A tunnel starts again
+    // for one of them that recovery may no longer use, or that the user changed: the core would still move to it as it was.
+    @Test fun aRunningCoreStartsAgainForAServerItMayNoLongerMoveTo() {
+        val ids = (1..18).map { "s$it" }
+        fun config(vararg pairs: Pair<String, Any?>) = obj("enabled" to true, "policy" to "orderedFallback", "nodeIDs" to JSONArray(ids)).apply { pairs.forEach { (key, value) -> put(key, value) } }
+        // Started on the last of eighteen with the first sixteen behind it; the core moved to the first, and the selection followed.
+        val running = listOf("s18") + ids.take(Automation.CORE_SERVERS)
+        fun changed(value: JSONObject, selected: String = "s1", stands: (String) -> Boolean = { true }, revised: (String) -> Boolean = { false }) =
+            Automation.coreServersChanged(running, value, selected, stands, revised)
+        assertFalse("The selection that followed the core is no change", changed(config()))
+        assertEquals("The servers a new start would take leave out the one this core started on", ids.drop(1).take(Automation.CORE_SERVERS), Automation.coreBackups(config(), "s1") { true })
+        assertTrue("The server the core started on is no longer allowed", changed(config("nodeIDs" to JSONArray(ids - "s18"))))
+        assertTrue(changed(config("nodeIDs" to JSONArray(ids - "s7"))))
+        assertTrue("It no longer runs under the selected server's rules", changed(config(), stands = { it != "s18" }))
+        assertTrue("The user changed it", changed(config(), revised = { it == "s5" }))
+        assertFalse("The selected server's own change is the tunnel's, compared as such", changed(config(), revised = { it == "s1" }))
+        assertTrue(changed(config("enabled" to false)))
+        assertTrue(changed(config("policy" to "fixed")))
+        assertTrue("Recovery no longer covers the selected server", changed(config("nodeIDs" to JSONArray(ids - "s1"))))
+        assertFalse("A core with its own server alone has none to leave", Automation.coreServersChanged(listOf("s1"), config("enabled" to false), "s1", { true }, { false }))
+    }
+
+    @Test fun theCoreIsToldTheServersTheCompilerKeptAndThatHaveAnAddress() {
+        val compiled = obj("balancer" to "elarni-failover", "members" to JSONArray(listOf(obj("tag" to "proxy"),
+            obj("tag" to "f-1", "server" to 0), obj("tag" to "f-2", "server" to 2), obj("tag" to "f-3", "server" to 9))))
+        fun prepared(vararg closed: String, balancer: String = "elarni-failover") = obj(
+            "routing" to obj("balancers" to JSONArray(listOf(obj("tag" to balancer)))),
+            "outbounds" to JSONArray(listOf("proxy", "f-1", "f-2", "f-3", "direct").map { obj("tag" to it, "protocol" to if (it in closed) "blackhole" else "vless") }))
+        val targets = listOf(obj("id" to "one", "url" to "https://one.example/", "expectedStatus" to 204))
+        val transfers = listOf(obj("id" to "big", "url" to "https://big.example/file"))
+        fun plan(config: JSONObject, reply: JSONObject? = compiled, pages: List<JSONObject> = targets) =
+            Automation.corePlan(config, reply, "own", listOf("x", "y", "z"), pages, transfers)
+        val plan = plan(prepared("f-1"))!!
+        // The third backup is the second the compiler kept; the first has no address, and nothing is the tenth.
+        assertEquals(mapOf("proxy" to "own", "f-2" to "z"), plan.nodes)
+        assertEquals(listOf("proxy", "f-2"), plan.nodes.keys.toList())
+        assertEquals("""{"balancer":"elarni-failover","members":["proxy","f-2"],"targets":[{"url":"https://one.example/"}],"transfers":[{"url":"https://big.example/file"}]}""",
+            Catalog.canonical(plan.spec))
+        assertEquals(setOf("f-1", "f-2", "f-3"), Automation.standInTags(compiled))
+        assertEquals(emptySet<String>(), Automation.standInTags(null))
+        assertNull("The tunnel does not start without its own server", plan(prepared("proxy")))
+        assertNull("Nothing to move to", plan(prepared("f-1", "f-2")))
+        assertNull("Nothing to tell a server that answers by", plan(prepared(), pages = emptyList()))
+        assertNull(plan(prepared(), reply = null))
+        assertNull("The rules do not go through the balancer", plan(prepared(balancer = "other")))
+        assertFalse(Automation.corePlan(prepared(), compiled, "own", listOf("x", "y", "z"), targets, emptyList())!!.spec.has("transfers"))
+    }
+
+    @Test fun theSelectionFollowsTheServerTheCoreUses() {
+        val nodes = mapOf("proxy" to "own", "f-2" to "z")
+        fun reply(active: String, exhausted: Boolean = false, running: Boolean = true) =
+            obj("running" to running, "status" to obj("seq" to 4, "active" to active, "switches" to 1, "exhausted" to exhausted))
+        assertEquals(CoreState("z", selects = true), Automation.coreState(reply("f-2"), nodes))
+        assertEquals(CoreState("own", selects = true), Automation.coreState(reply("proxy"), nodes))
+        // With no server left that answers the core stays where it is, and recovery is this app's again.
+        assertEquals(CoreState("z", selects = false), Automation.coreState(reply("f-2", exhausted = true), nodes))
+        assertNull("Another tunnel's outbound", Automation.coreState(reply("f-9"), nodes))
+        assertNull(Automation.coreState(reply("f-2", running = false), nodes))
+        assertNull(Automation.coreState(obj("running" to true), nodes))
+    }
 }

@@ -1,0 +1,330 @@
+package outbound
+
+import (
+	"context"
+	"errors"
+	"net"
+	"os"
+	"testing"
+	"time"
+
+	"github.com/xtls/xray-core/common/buf"
+	xnet "github.com/xtls/xray-core/common/net"
+	"github.com/xtls/xray-core/common/session"
+	"github.com/xtls/xray-core/transport"
+	"github.com/xtls/xray-core/transport/internet"
+	"github.com/xtls/xray-core/transport/internet/stat"
+)
+
+// watchedPipe is a connection the account watches, and the server's end of it.
+func watchedPipe(t *testing.T, health *Health) (*stat.CounterConnection, net.Conn) {
+	t.Helper()
+	near, far := net.Pipe()
+	t.Cleanup(func() {
+		_ = near.Close()
+		_ = far.Close()
+	})
+	return health.watch(near, nil, nil, false).(*stat.CounterConnection), far
+}
+
+// ended reports whether the other end of a pipe was closed.
+func ended(far net.Conn) bool {
+	_ = far.SetReadDeadline(time.Now().Add(50 * time.Millisecond))
+	_, err := far.Read(make([]byte, 1))
+	return err != nil && !errors.Is(err, os.ErrDeadlineExceeded)
+}
+
+// A proxy writes its header and the first of an app's bytes through a buffered writer, whose
+// flush goes past the connection's traffic count. A request that fits that flush whole, as a TLS
+// hello and most HTTP requests do, is a question to the server all the same.
+func TestHealthCountsARequestSentThroughABufferedWriter(t *testing.T) {
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+	near, err := net.Dial("tcp", listener.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer near.Close()
+	far, err := listener.Accept()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer far.Close()
+	health := &Health{}
+	connection := health.watch(near, nil, nil, false)
+	writer := buf.NewBufferedWriter(buf.NewWriter(connection))
+	if _, err := writer.Write([]byte("header and request")); err != nil {
+		t.Fatal(err)
+	}
+	if view := health.View(time.Time{}); !view.Asked.IsZero() {
+		t.Fatalf("bytes that were not sent yet are a wait: %+v", view)
+	}
+	if err := writer.SetBuffered(false); err != nil {
+		t.Fatal(err)
+	}
+	if view := health.View(time.Time{}); view.Asked.IsZero() {
+		t.Fatalf("the request that was flushed is no wait: %+v", view)
+	}
+	if _, err := far.Write([]byte("answer")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := connection.Read(make([]byte, 16)); err != nil {
+		t.Fatal(err)
+	}
+	if view := health.View(time.Time{}); !view.Asked.IsZero() {
+		t.Fatalf("an answered connection still waits: %+v", view)
+	}
+	// Once it buffers no more, the writer passes plain writes on the same way.
+	if _, err := writer.Write([]byte("next request")); err != nil {
+		t.Fatal(err)
+	}
+	if view := health.View(time.Time{}); view.Asked.IsZero() {
+		t.Fatalf("the next request is no wait: %+v", view)
+	}
+}
+
+// ownCarrier is a proxy that opens its own connections to its server, as TUIC, WireGuard and
+// ShadowQUIC do: the account sees none of its bytes.
+type ownCarrier struct{}
+
+func (ownCarrier) Process(context.Context, *transport.Link, internet.Dialer) error { return nil }
+
+// A connection given to the server is use of the server, whatever its proxy dials with; a probe's
+// is not.
+func TestHealthCountsAConnectionGivenToTheServerAsUse(t *testing.T) {
+	handler := &Handler{proxy: ownCarrier{}}
+	health := handler.Health()
+	ctx := session.ContextWithOutbounds(context.Background(), []*session.Outbound{{Target: xnet.TCPDestination(xnet.DomainAddress("site.test"), 80)}})
+	handler.Dispatch(ContextWithProbe(ctx), &transport.Link{})
+	if view := health.View(time.Time{}); !view.Used.IsZero() {
+		t.Fatalf("a probe counts as use: %+v", view)
+	}
+	handler.Dispatch(ctx, &transport.Link{})
+	if view := health.View(time.Time{}); view.Used.IsZero() {
+		t.Fatalf("a connection given to the server is no use of it: %+v", view)
+	}
+}
+
+// A wait that was given up is read with how long it lasted, whatever the server's bytes on other
+// connections clear meanwhile: a wait with no length would count for nothing.
+func TestHealthReadsAGivenUpWaitWithItsLength(t *testing.T) {
+	health := &Health{}
+	answered, _ := watchedPipe(t, health)
+	stop := make(chan struct{})
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for {
+			select {
+			case <-stop:
+				return
+			default:
+				answered.ReadCounter.Add(1)
+			}
+		}
+	}()
+	for range 20000 {
+		health.mu.Lock()
+		health.left(time.Now().Add(-time.Second).UnixNano())
+		health.mu.Unlock()
+		if view := health.View(time.Time{}); !view.Left.IsZero() && view.LeftFor < time.Second {
+			close(stop)
+			<-done
+			t.Fatalf("a wait that was given up after a second is read as %v long", view.LeftFor)
+		}
+	}
+	close(stop)
+	<-done
+}
+
+// A dial in flight is a question the server owes an answer to; one that ended is not, and a dial
+// its own connection gave up says nothing about the server but how long it was waited for.
+func TestHealthCountsDialsThatSayWhatTheServerDid(t *testing.T) {
+	health := &Health{}
+	hanging := health.dialBegan(false)
+	if view := health.View(time.Time{}); view.Asked.IsZero() || view.DialFailures != 0 {
+		t.Fatalf("with a dial in flight: %+v", view)
+	}
+	// The caller saw the server answer after that dial began: it is no evidence any more.
+	if view := health.View(time.Now()); !view.Asked.IsZero() {
+		t.Fatalf("a dial from before the cutoff still counts: %+v", view)
+	}
+	time.Sleep(20 * time.Millisecond)
+	health.dialEnded(hanging, false, false)
+	view := health.View(time.Time{})
+	if !view.Asked.IsZero() || view.DialFailures != 0 {
+		t.Fatalf("after its connection gave the dial up: %+v", view)
+	}
+	if view.Left.IsZero() || view.LeftFor < 20*time.Millisecond || view.LeftFor > 10*time.Second {
+		t.Fatalf("the wait that was given up: %+v", view)
+	}
+	health.dialEnded(health.dialBegan(false), true, false)
+	health.dialEnded(health.dialBegan(false), true, false)
+	view = health.View(time.Time{})
+	if view.DialFailures != 2 || view.FailedAt.IsZero() || !view.Asked.IsZero() {
+		t.Fatalf("after two failed dials: %+v", view)
+	}
+	health.dialEnded(health.dialBegan(false), true, true)
+	if view := health.View(time.Time{}); view.DialFailures != 0 || !view.FailedAt.IsZero() {
+		t.Fatalf("after a dial that connected: %+v", view)
+	}
+}
+
+// Bytes sent start a connection's wait at the first of them; bytes received end it. Counts of
+// zero, which a read that failed reports, change nothing.
+func TestHealthWaitsFromTheFirstBytesSentToTheNextReceived(t *testing.T) {
+	health := &Health{}
+	connection, _ := watchedPipe(t, health)
+	sent, received := connection.WriteCounter, connection.ReadCounter
+	sent.Add(0)
+	if view := health.View(time.Time{}); !view.Asked.IsZero() {
+		t.Fatalf("nothing was sent: %+v", view)
+	}
+	sent.Add(10)
+	first := health.View(time.Time{}).Asked
+	if first.IsZero() {
+		t.Fatal("bytes were sent and the server owes nothing")
+	}
+	time.Sleep(2 * time.Millisecond)
+	sent.Add(10)
+	if again := health.View(time.Time{}).Asked; !again.Equal(first) {
+		t.Fatalf("the wait began at %v, then at %v", first, again)
+	}
+	received.Add(0)
+	if view := health.View(time.Time{}); view.Asked.IsZero() || !view.Heard.IsZero() {
+		t.Fatalf("nothing was received: %+v", view)
+	}
+	received.Add(1)
+	if view := health.View(time.Time{}); !view.Asked.IsZero() || view.Heard.IsZero() || view.Used.IsZero() {
+		t.Fatalf("after bytes were received: %+v", view)
+	}
+}
+
+// The selector's own probes prove the server alive, and that is all they say: a probe that hangs
+// or is given up is the selector's to judge, not evidence from an app, and its bytes are no use
+// of the server.
+func TestHealthLeavesProbesOutOfTheEvidence(t *testing.T) {
+	health := &Health{}
+	dial := health.dialBegan(true)
+	if view := health.View(time.Time{}); !view.Asked.IsZero() {
+		t.Fatalf("with a probe's dial in flight: %+v", view)
+	}
+	time.Sleep(5 * time.Millisecond)
+	health.dialEnded(dial, false, false)
+	if view := health.View(time.Time{}); !view.Left.IsZero() {
+		t.Fatalf("after a probe's dial was given up: %+v", view)
+	}
+	near, far := net.Pipe()
+	defer far.Close()
+	probe := health.watch(near, nil, nil, true).(*stat.CounterConnection)
+	probe.WriteCounter.Add(10)
+	if view := health.View(time.Time{}); !view.Asked.IsZero() {
+		t.Fatalf("with a probe that waits: %+v", view)
+	}
+	_ = probe.Close()
+	if view := health.View(time.Time{}); !view.Left.IsZero() {
+		t.Fatalf("after a probe that waited was closed: %+v", view)
+	}
+	probe.ReadCounter.Add(10)
+	if view := health.View(time.Time{}); view.Heard.IsZero() || !view.Used.IsZero() {
+		t.Fatalf("after a probe was answered: %+v", view)
+	}
+	// A dial of a probe that fails or connects says what the server did, like any other.
+	health.dialEnded(health.dialBegan(true), true, false)
+	if view := health.View(time.Time{}); view.DialFailures != 1 {
+		t.Fatalf("after a probe's dial failed: %+v", view)
+	}
+}
+
+// Each connection waits on its own: what the server sends on one says nothing about a request
+// another still waits for, as when a path lets a connection's first packets through and then
+// drops the rest.
+func TestHealthKeepsAConnectionsWaitWhileAnotherIsAnswered(t *testing.T) {
+	health := &Health{}
+	frozen, _ := watchedPipe(t, health)
+	other, _ := watchedPipe(t, health)
+	frozen.WriteCounter.Add(10)
+	asked := health.View(time.Time{}).Asked
+	time.Sleep(2 * time.Millisecond)
+	other.WriteCounter.Add(10)
+	other.ReadCounter.Add(10)
+	view := health.View(time.Time{})
+	if !view.Asked.Equal(asked) || view.Heard.IsZero() {
+		t.Fatalf("after another connection was answered: %+v, asked at %v", view, asked)
+	}
+	// What the caller has seen the server answer since is left out, here too.
+	if view := health.View(time.Now()); !view.Asked.IsZero() {
+		t.Fatalf("a wait from before the cutoff still counts: %+v", view)
+	}
+	frozen.ReadCounter.Add(1)
+	if view := health.View(time.Time{}); !view.Asked.IsZero() {
+		t.Fatalf("after the waiting connection was answered: %+v", view)
+	}
+}
+
+// A connection closed while it waited leaves its wait behind, until the server is heard again:
+// an app that gave up on a request is the only trace a short-lived connection leaves.
+func TestHealthRemembersAWaitThatWasGivenUp(t *testing.T) {
+	health := &Health{}
+	connection, _ := watchedPipe(t, health)
+	connection.WriteCounter.Add(10)
+	asked := health.View(time.Time{}).Asked
+	time.Sleep(20 * time.Millisecond)
+	_ = connection.Close()
+	_ = connection.Close()
+	view := health.View(time.Time{})
+	if !view.Asked.IsZero() || !view.Left.Equal(asked) || view.LeftFor < 20*time.Millisecond {
+		t.Fatalf("after the waiting connection was closed: %+v, asked at %v", view, asked)
+	}
+	if view := health.View(time.Now()); !view.Left.IsZero() {
+		t.Fatalf("a wait given up before the cutoff still counts: %+v", view)
+	}
+	// A connection that owed nothing when it closed leaves nothing.
+	quiet, _ := watchedPipe(t, health)
+	quiet.WriteCounter.Add(10)
+	quiet.ReadCounter.Add(10)
+	if view := health.View(time.Time{}); !view.Left.IsZero() {
+		t.Fatalf("after the server was heard: %+v", view)
+	}
+	_ = quiet.Close()
+	if view := health.View(time.Time{}); !view.Left.IsZero() || !view.Asked.IsZero() {
+		t.Fatalf("after a connection that owed nothing was closed: %+v", view)
+	}
+}
+
+// The connections that wait since before a moment can be closed, and with them, when asked, the
+// ones the server sent nothing on since; a connection that still gets bytes stays.
+func TestHealthClosesTheConnectionsThatStalled(t *testing.T) {
+	health := &Health{}
+	waiting, waitingFar := watchedPipe(t, health)
+	idle, idleFar := watchedPipe(t, health)
+	live, liveFar := watchedPipe(t, health)
+	waiting.WriteCounter.Add(10)
+	time.Sleep(5 * time.Millisecond)
+	since := time.Now()
+	time.Sleep(5 * time.Millisecond)
+	live.WriteCounter.Add(10)
+	live.ReadCounter.Add(10)
+	if closed := health.CloseStalled(since, false); closed != 1 {
+		t.Fatalf("closed %d connections that waited", closed)
+	}
+	if !ended(waitingFar) || ended(idleFar) || ended(liveFar) {
+		t.Fatal("not only the waiting connection was closed")
+	}
+	if view := health.View(time.Time{}); !view.Asked.IsZero() {
+		t.Fatalf("after the waiting connection was closed: %+v", view)
+	}
+	if closed := health.CloseStalled(since, false); closed != 0 {
+		t.Fatalf("closed %d connections again", closed)
+	}
+	if closed := health.CloseStalled(since, true); closed != 1 {
+		t.Fatalf("closed %d connections the server sent nothing on", closed)
+	}
+	if !ended(idleFar) || ended(liveFar) {
+		t.Fatal("not only the silent connection was closed")
+	}
+	_ = idle
+}

@@ -4,6 +4,31 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
 
 ## Unreleased
 
+### Changed
+
+- Failover to an allowed backup server no longer starts the tunnel again, on every platform and
+  in the Linux headless daemon. The core is started with up to 8 of the allowed backups beside the
+  selected server and moves new connections to the next one that answers. It learns of a failed
+  server from the traffic: a connection that cannot open, or that gets no answer for 3 seconds, is
+  checked by one request through that server, and a server that fails it is left. A server that
+  answers small requests while downloads hang is found by the transfer check, which the core now
+  makes itself. Connections that hang on the server that was left are closed, so apps open them
+  again through the new one; direct connections, DNS, the kill switch and the local listeners
+  stay as they are. A name that was asked while the server was failing is looked up again
+  through the new one instead of being answered as failed, an answer that macOS keeps for about
+  a minute. When the server the traffic moved to fails and no other answers, the core goes back
+  to one it left earlier, 10 seconds after that one's failure at the soonest. The selected
+  server follows the core, and `elarni-cli status` shows the
+  core's view under `automation.core`. Once every server the core has fails, or the app's own
+  check of the connection keeps failing while the core finds its server alive, recovery is the
+  app's again, by a restart as before. A backup stands in only when it runs under the selected
+  server's rules: the same routing profile and IP preference, and a profile whose own DNS,
+  routing and inbounds are the same; others are reached by a restart. So is a profile whose own
+  rules choose among its servers, by a balancer or a rule to another of them. A change of the
+  allowed servers, or a deleted one, reaches a running tunnel at once: by a live switch on macOS
+  and iOS, by a new start elsewhere. On macOS and iOS this holds where recovery checks servers
+  at all: the default tunnel with Include all networks on.
+
 ## 0.6.6 - 2026-11-30
 
 ### Changed

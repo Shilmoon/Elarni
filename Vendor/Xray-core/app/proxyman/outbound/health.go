@@ -1,0 +1,305 @@
+package outbound
+
+import (
+	"context"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/xtls/xray-core/features/stats"
+	"github.com/xtls/xray-core/transport/internet/stat"
+)
+
+// Elarni: failover inside the core (libXray's failover.go) judges a server by the connections its
+// outbound opens to it, so a server that died is noticed by the traffic that waits for it, not by
+// the next scheduled probe. A handler keeps this account from the first call of Health on; one
+// nobody asked keeps none.
+//
+// Each connection waits on its own. A path that lets the first packets of every connection
+// through and drops the rest answers new connections while the older ones hang, so bytes on one
+// connection say nothing about the request another still waits for.
+
+type probeKey struct{}
+
+// ContextWithProbe marks what is dialed with ctx as a probe of the server, by whoever reads the
+// account: its bytes prove the server alive, and are neither an app's use of the server nor, when
+// it hangs or is given up, an app's evidence against it.
+func ContextWithProbe(ctx context.Context) context.Context {
+	return context.WithValue(ctx, probeKey{}, true)
+}
+
+// Health is what an outbound's connections to its server say about the server.
+type Health struct {
+	// When the server last sent bytes, on any connection, in Unix nanoseconds; 0 before the first.
+	heard atomic.Int64
+	// When the server was last used: a connection that is no probe was given to it (Dispatch), or
+	// received bytes.
+	used atomic.Int64
+	// The longest wait that was given up since the server was last heard: a dial its connection
+	// abandoned, or a connection closed while it waited; nil without one. Written under mu and
+	// cleared without it, so it is one value: its two parts are never read apart.
+	gaveUp atomic.Pointer[givenUp]
+
+	mu sync.Mutex
+	// The dials in flight, by the time each began, and the open connections; none of a probe.
+	dialing map[uint64]int64
+	next    uint64
+	open    map[*watched]struct{}
+	// The dials that failed in a row, and when the first of them failed.
+	failures int
+	failedAt int64
+}
+
+// givenUp is a wait that was given up: when it began and how long it lasted, in nanoseconds.
+type givenUp struct{ asked, waited int64 }
+
+// watched is one open connection to the server.
+type watched struct {
+	health     *Health
+	connection stat.Connection
+	probe      bool
+	// When the first bytes since it last received any were sent; 0 while it waits for nothing.
+	waiting atomic.Int64
+	// When it last received bytes, or was opened.
+	heard atomic.Int64
+}
+
+// HealthView is a server's account at one moment.
+type HealthView struct {
+	// Asked is when the server began to owe an answer it still owes: when the oldest dial in
+	// flight began, or when an open connection sent the first bytes since it last received any.
+	// Zero while it owes none.
+	Asked time.Time
+	// Left is when the longest wait that was given up began, and LeftFor how long it lasted: a
+	// dial its connection abandoned, or a connection closed while it waited. Zero once the server
+	// was heard again.
+	Left    time.Time
+	LeftFor time.Duration
+	// DialFailures is how many dials failed in a row, FailedAt when the first of them did.
+	DialFailures int
+	FailedAt     time.Time
+	// Heard is when the server last sent bytes, on any connection, and Used when a connection
+	// that is no probe was last given to it or received bytes; zero before the first.
+	Heard time.Time
+	Used  time.Time
+}
+
+func moment(nanoseconds int64) time.Time {
+	if nanoseconds == 0 {
+		return time.Time{}
+	}
+	return time.Unix(0, nanoseconds)
+}
+
+// View reads the account. A wait that began at or before after is left out: the caller has seen
+// the server answer since, and what still hangs from before says nothing new.
+func (h *Health) View(after time.Time) HealthView {
+	var seen, asked int64
+	if !after.IsZero() {
+		seen = after.UnixNano()
+	}
+	oldest := func(began int64) {
+		if began > seen && (asked == 0 || began < asked) {
+			asked = began
+		}
+	}
+	h.mu.Lock()
+	for _, began := range h.dialing {
+		oldest(began)
+	}
+	for connection := range h.open {
+		if waiting := connection.waiting.Load(); waiting != 0 {
+			oldest(waiting)
+		}
+	}
+	view := HealthView{DialFailures: h.failures, FailedAt: moment(h.failedAt)}
+	if left := h.gaveUp.Load(); left != nil && left.asked > seen {
+		view.Left, view.LeftFor = moment(left.asked), time.Duration(left.waited)
+	}
+	h.mu.Unlock()
+	view.Asked, view.Heard, view.Used = moment(asked), moment(h.heard.Load()), moment(h.used.Load())
+	return view
+}
+
+// CloseStalled closes the open connections that wait for an answer since before since and, with
+// idle set, those that received nothing since. It returns how many.
+func (h *Health) CloseStalled(since time.Time, idle bool) int {
+	cutoff := since.UnixNano()
+	var stalled []*watched
+	h.mu.Lock()
+	for connection := range h.open {
+		waiting := connection.waiting.Load()
+		if waiting != 0 && waiting < cutoff || idle && connection.heard.Load() < cutoff {
+			stalled = append(stalled, connection)
+		}
+	}
+	h.mu.Unlock()
+	for _, connection := range stalled {
+		// Out of the account now: its owner closes it only when it sees the error.
+		connection.closed()
+		_ = connection.connection.Close()
+	}
+	return len(stalled)
+}
+
+// left notes a wait that was given up, under mu.
+func (h *Health) left(began int64) {
+	if waited, longest := time.Now().UnixNano()-began, h.gaveUp.Load(); longest == nil || waited > longest.waited {
+		h.gaveUp.Store(&givenUp{asked: began, waited: waited})
+	}
+}
+
+// dialBegan puts a dial among the ones in flight and returns its name there; 0 for a probe's,
+// which is not put there.
+func (h *Health) dialBegan(probe bool) uint64 {
+	if probe {
+		return 0
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.dialing == nil {
+		h.dialing = map[uint64]int64{}
+	}
+	h.next++
+	h.dialing[h.next] = time.Now().UnixNano()
+	return h.next
+}
+
+// dialEnded takes a dial out of the ones in flight. said is false for a dial its own connection
+// gave up, which says nothing about the server but how long it was waited for.
+func (h *Health) dialEnded(dial uint64, said, connected bool) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	began := h.dialing[dial] // 0 for a probe's
+	delete(h.dialing, dial)
+	switch {
+	case !said:
+		if began != 0 {
+			h.left(began)
+		}
+	case connected:
+		h.failures, h.failedAt = 0, 0
+	default:
+		if h.failures == 0 {
+			h.failedAt = time.Now().UnixNano()
+		}
+		h.failures++
+	}
+}
+
+// watch counts a connection's bytes into the account, and into the handler's own counters after
+// it. The result is the type the raw copy of proxy.CopyRawConnIfExist looks through, with its
+// counters.
+func (h *Health) watch(connection stat.Connection, downlink, uplink stats.Counter, probe bool) stat.Connection {
+	state := &watched{health: h, connection: connection, probe: probe}
+	state.heard.Store(time.Now().UnixNano())
+	if !probe {
+		h.mu.Lock()
+		if h.open == nil {
+			h.open = map[*watched]struct{}{}
+		}
+		h.open[state] = struct{}{}
+		h.mu.Unlock()
+	}
+	return &stat.CounterConnection{
+		Connection:   connection,
+		ReadCounter:  heardCounter{connection: state, next: downlink},
+		WriteCounter: askedCounter{connection: state, next: uplink},
+		Closed:       state.closed,
+	}
+}
+
+// closed takes the connection out of the account; a wait it still had was given up.
+func (w *watched) closed() {
+	h := w.health
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if _, open := h.open[w]; !open {
+		return
+	}
+	delete(h.open, w)
+	if waiting := w.waiting.Load(); waiting != 0 {
+		h.left(waiting)
+	}
+}
+
+// heardCounter notes that the server sent bytes on a connection: it owes this one nothing more.
+type heardCounter struct {
+	connection *watched
+	next       stats.Counter
+}
+
+// EachRead keeps the raw copy (proxy.CopyRawConnIfExist) from splicing the connection: the kernel
+// would then move the server's bytes unseen, they would be counted when the connection ends, and
+// a server that sends for an hour would have been silent for that hour.
+func (heardCounter) EachRead() {}
+
+func (c heardCounter) Value() int64 {
+	if c.next == nil {
+		return 0
+	}
+	return c.next.Value()
+}
+
+func (c heardCounter) Set(value int64) int64 {
+	if c.next == nil {
+		return 0
+	}
+	return c.next.Set(value)
+}
+
+func (c heardCounter) Add(bytes int64) int64 {
+	if bytes > 0 {
+		now, health := time.Now().UnixNano(), c.connection.health
+		c.connection.heard.Store(now)
+		c.connection.waiting.Store(0)
+		health.heard.Store(now)
+		if !c.connection.probe {
+			health.used.Store(now)
+		}
+		if health.gaveUp.Load() != nil {
+			health.gaveUp.Store(nil)
+		}
+	}
+	if c.next == nil {
+		return 0
+	}
+	return c.next.Add(bytes)
+}
+
+// askedCounter notes the first bytes a connection sent since it last received any.
+type askedCounter struct {
+	connection *watched
+	next       stats.Counter
+}
+
+func (c askedCounter) Value() int64 {
+	if c.next == nil {
+		return 0
+	}
+	return c.next.Value()
+}
+
+func (c askedCounter) Set(value int64) int64 {
+	if c.next == nil {
+		return 0
+	}
+	return c.next.Set(value)
+}
+
+func (c askedCounter) Add(bytes int64) int64 {
+	c.Uncounted(bytes)
+	if c.next == nil {
+		return 0
+	}
+	return c.next.Add(bytes)
+}
+
+// Uncounted notes bytes that were sent past the traffic count: a proxy's header and the first of
+// an app's bytes, which buf.BufferedWriter flushes that way. A TLS hello or a small request is
+// sent whole in them, and the server owes an answer to it as to any other.
+func (c askedCounter) Uncounted(bytes int64) {
+	if bytes > 0 && c.connection.waiting.Load() == 0 {
+		c.connection.waiting.CompareAndSwap(0, time.Now().UnixNano())
+	}
+}

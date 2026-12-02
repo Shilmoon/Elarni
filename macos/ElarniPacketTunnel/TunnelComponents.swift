@@ -17,6 +17,9 @@ protocol XrayCore: AnyObject, Sendable {
   func passesTraffic(url: String, timeout: Int) async -> Bool
   /// A transfer check through the running core: "ok", "stalled" or "inconclusive" (see `ProviderTransferCheck`).
   func transfer(url: String, timeout: Int, idleMs: Int?) async -> String
+  /// Where the running core's selector stands, by server; nil for a core that has one server or
+  /// could not take the others.
+  func failover() async -> ProviderFailoverStatus?
   /// Tells the running core its network moved, so it checks pooled connections and dials new ones on the
   /// current path. False when the core cannot take the signal.
   func socketPathChanged() async -> Bool
@@ -34,6 +37,105 @@ struct PreparedXray: Sendable {
   let memoryLimitBytes: Int
   /// Digest of everything that produced `config`; equal digests mean an equal configuration.
   var source: Data? = nil
+  /// What the core that runs `config` changes servers by; nil when it has one server.
+  var failover: PreparedFailover? = nil
+}
+
+/// What a core is asked to change servers by itself with (libXray's FailoverSpec), and the server
+/// each outbound it names is: an outbound's name is the tunnel's own, a server is a keychain entry.
+struct PreparedFailover: Sendable, Equatable {
+  let balancer: String
+  /// The servers' outbounds in the order they are tried; the first is the plan's own.
+  private(set) var members: [String]
+  let targets: [String]
+  let transfers: [String]
+  let servers: [String: String]
+
+  /// `compiled` is compileProfile's "failover" for the `backups` it was given, and `config` that
+  /// configuration once its addresses are resolved, where a server that has none is a closed
+  /// outbound. Nil when there is nothing to move to, or no page to tell a server that answers by.
+  init?(compiled: Any?, config: [String: Any], selected: String, backups: [String], targets: [String], transfers: [String]) {
+    guard let compiled = compiled as? [String: Any], let balancer = compiled["balancer"] as? String,
+          let named = compiled["members"] as? [[String: Any]],
+          let outbounds = config["outbounds"] as? [[String: Any]],
+          let balancers = (config["routing"] as? [String: Any])?["balancers"] as? [[String: Any]],
+          balancers.contains(where: { $0["tag"] as? String == balancer }) else { return nil }
+    let open = Set(outbounds.filter { $0["protocol"] as? String != "blackhole" }.compactMap { $0["tag"] as? String })
+    var members: [String] = [], servers: [String: String] = [:]
+    for (index, member) in named.enumerated() {
+      guard let tag = member["tag"] as? String else { return nil }
+      if index == 0 {
+        // The plan's own server; the tunnel does not start without it.
+        guard open.contains(tag) else { return nil }
+        servers[tag] = selected
+      } else if let server = member["server"] as? Int, backups.indices.contains(server), open.contains(tag), servers[tag] == nil {
+        servers[tag] = backups[server]
+      } else { continue }
+      members.append(tag)
+    }
+    guard members.count >= 2, !targets.isEmpty else { return nil }
+    self.balancer = balancer
+    self.members = members
+    self.targets = Array(targets.prefix(8))
+    self.transfers = Array(transfers.prefix(8))
+    self.servers = servers
+  }
+
+  /// This request for a core that `server` has become the plan's own of, by an adoption: it starts on
+  /// that server, and tries the others in the order they had.
+  func starting(on server: String) -> PreparedFailover {
+    guard let first = members.first(where: { servers[$0] == server }), first != members[0] else { return self }
+    var next = self
+    next.members = [first] + members.filter { $0 != first }
+    return next
+  }
+
+  /// The "failover" of the core's start request.
+  var spec: [String: Any] {
+    var spec: [String: Any] = ["balancer": balancer, "members": members, "targets": targets.map { ["url": $0] }]
+    if !transfers.isEmpty { spec["transfers"] = transfers.map { ["url": $0] } }
+    return spec
+  }
+
+  /// The selector's status (libXray's FailoverStatus) by server; nil for one that names none of
+  /// this tunnel's servers as the one in use.
+  func status(_ core: [String: Any]) -> ProviderFailoverStatus? {
+    guard let active = (core["active"] as? String).flatMap({ servers[$0] }) else { return nil }
+    let members = (core["members"] as? [[String: Any]] ?? []).compactMap { member -> ProviderFailoverStatus.Member? in
+      guard let server = (member["tag"] as? String).flatMap({ servers[$0] }) else { return nil }
+      return .init(server: server, state: member["state"] as? String ?? "", reason: member["reason"] as? String)
+    }
+    return ProviderFailoverStatus(active: active, switches: (core["switches"] as? NSNumber)?.intValue ?? 0,
+      exhausted: core["exhausted"] as? Bool == true, members: members)
+  }
+}
+
+/// Where the core's selector stands, as the provider tells the app.
+struct ProviderFailoverStatus: Sendable, Equatable {
+  struct Member: Sendable, Equatable {
+    let server: String
+    /// active, standby or failed, and why it failed last (silent, dial, probe, stalled).
+    let state: String
+    let reason: String?
+  }
+  /// The keychain entry of the server in use.
+  let active: String
+  let switches: Int
+  /// No server answers: the traffic stays where it is, and the app's own recovery takes over.
+  let exhausted: Bool
+  let members: [Member]
+
+  /// No server answers and the one in use hangs its transfers: what the provider's own transfer
+  /// check, which does not run beside the selector's, reports as a confirmed stall.
+  var stalled: Bool { exhausted && members.contains { $0.server == active && $0.reason == "stalled" } }
+
+  var map: [String: Any] {
+    ["active": active, "switches": switches, "exhausted": exhausted, "members": members.map { member -> [String: Any] in
+      var map = ["server": member.server, "state": member.state]
+      if let reason = member.reason { map["reason"] = reason }
+      return map
+    }]
+  }
 }
 
 protocol PacketBridge: AnyObject, Sendable {

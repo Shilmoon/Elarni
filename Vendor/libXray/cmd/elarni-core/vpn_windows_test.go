@@ -14,8 +14,10 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"testing"
+	"time"
 
 	"github.com/xtls/libxray/xray"
 	xerrors "github.com/xtls/xray-core/common/errors"
@@ -166,6 +168,7 @@ type vpnTestChild struct {
 	release  chan struct{} // the hold expired
 	fail     chan struct{} // the next start fails after its files arrived
 	received chan int
+	last     atomic.Pointer[vpnHandshake] // what the last command told the child
 }
 
 func startVPNTestChild(t testing.TB) *vpnTestChild {
@@ -204,6 +207,7 @@ func startVPNTestChild(t testing.TB) *vpnTestChild {
 				child.held = heldAssets{}
 			default:
 			}
+			child.last.Store(&command.vpnHandshake)
 			sent := 0
 			for _, data := range command.assets {
 				sent += len(data)
@@ -248,8 +252,10 @@ func writeTestRevision(t testing.TB, root, revision string, geoip []byte) {
 	}
 }
 
+const testVPNConfig = `{"inbounds":[{"protocol":"tun","settings":{}},{"protocol":"socks","listen":"127.0.0.1","port":10890}],"outbounds":[{"protocol":"freedom","tag":"direct"}]}`
+
 func testVPNStart(revision string) error {
-	payload, _ := json.Marshal(map[string]any{"assetRevision": revision, "configJSON": `{"inbounds":[{"protocol":"tun","settings":{}},{"protocol":"socks","listen":"127.0.0.1","port":10890}],"outbounds":[{"protocol":"freedom","tag":"direct"}]}`})
+	payload, _ := json.Marshal(map[string]any{"assetRevision": revision, "configJSON": testVPNConfig})
 	_, err := startVPN(payload)
 	return err
 }
@@ -443,5 +449,146 @@ func TestChildGuardStaysForARestart(t *testing.T) {
 	guard.ended(1, false)
 	if guard.keep {
 		t.Fatal("a failed start without the block setting kept traffic blocked")
+	}
+}
+
+func testFailoverSpec(members ...string) *xray.FailoverSpec {
+	return &xray.FailoverSpec{Balancer: "elarni-failover", Members: members, Targets: []xray.FailoverTarget{{URL: "http://probe.test/"}}}
+}
+
+// The servers the core changes between by itself cross the strict pipe to the elevated child,
+// which runs the core: a start that lost them ran a tunnel that never changes servers.
+func TestVPNStartCarriesTheFailoverServersToTheChild(t *testing.T) {
+	cache := t.TempDir()
+	t.Setenv("LocalAppData", cache)
+	revision := strings.Repeat("d", 64)
+	geoip, _ := proto.Marshal(&geodata.GeoIPList{Entry: []*geodata.GeoIP{{Code: "TEST", Cidr: []*geodata.CIDR{{Ip: []byte{192, 0, 2, 0}, Prefix: 24}}}}})
+	writeTestRevision(t, filepath.Join(cache, "Elarni", "assets"), revision, geoip)
+	child := startVPNTestChild(t)
+	payload, _ := json.Marshal(map[string]any{"assetRevision": revision, "configJSON": testVPNConfig, "failover": testFailoverSpec("a", "b")})
+	if _, err := startVPN(payload); err != nil {
+		t.Fatalf("a start that names failover servers: %v", err)
+	}
+	told := child.last.Load()
+	if told == nil || told.Failover == nil || told.Failover.Balancer != "elarni-failover" || !slices.Equal(told.Failover.Members, []string{"a", "b"}) ||
+		len(told.Failover.Targets) != 1 || told.Failover.Targets[0].URL != "http://probe.test/" {
+		t.Fatalf("the child was told %+v", told)
+	}
+	// One that names none tells the child of none.
+	if err := testVPNStart(revision); err != nil {
+		t.Fatal(err)
+	}
+	if told := child.last.Load(); told == nil || told.Failover != nil {
+		t.Fatalf("a start without failover servers told the child %+v", told)
+	}
+}
+
+// The child's selector reports through the pipe; the broker hands its status to the app's session
+// as an event, not as the answer to a command, and forgets it with the tunnel.
+func TestVPNBrokerRelaysTheChildsFailoverStatus(t *testing.T) {
+	relayFailover(nil)
+	read, write, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	replies := make(chan vpnReply, 1)
+	vpnBroker.Lock()
+	vpnBroker.pipe, vpnBroker.replies, vpnBroker.closed = read, replies, false
+	vpnBroker.Unlock()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		readVPNReplies(read, replies)
+	}()
+	t.Cleanup(func() {
+		write.Close()
+		<-done
+		read.Close()
+		vpnBroker.Lock()
+		vpnBroker.pipe, vpnBroker.replies, vpnBroker.closed, vpnBroker.up = nil, nil, false, false
+		vpnBroker.Unlock()
+		relayFailover(nil)
+	})
+	relayed := func() *xray.FailoverStatus {
+		relayedFailover.Lock()
+		defer relayedFailover.Unlock()
+		return relayedFailover.status
+	}
+	wait := func(what string, reached func() bool) {
+		t.Helper()
+		for limit := time.Now().Add(5 * time.Second); !reached(); time.Sleep(time.Millisecond) {
+			if time.Now().After(limit) {
+				t.Fatalf("the broker never %s", what)
+			}
+		}
+	}
+	status := xray.FailoverStatus{Seq: 2, Active: "b", Since: 2000, Switches: 1,
+		Members: []xray.FailoverMember{{Tag: "a", State: "failed", Reason: "silent", FailedAt: 1900}, {Tag: "b", State: "active"}}}
+	if err := writeFrame(write, vpnReply{Failover: &status}); err != nil {
+		t.Fatal(err)
+	}
+	wait("kept the child's status", func() bool { return relayed() != nil })
+	var cursor failoverCursor
+	event, _ := json.Marshal(failoverEvent(&cursor))
+	if !strings.Contains(string(event), `"event":"failover"`) || !strings.Contains(string(event), `"active":"b"`) || !strings.Contains(string(event), `"reason":"silent"`) {
+		t.Fatalf("the app's session would be sent %s", event)
+	}
+	select {
+	case reply := <-replies:
+		t.Fatalf("a status was taken for a command's answer: %+v", reply)
+	default:
+	}
+	// A reply still is one, and says the tunnel is up.
+	if err := writeFrame(write, vpnReply{Ready: true, Adapter: "elarni-test"}); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case reply := <-replies:
+		if !reply.Ready || reply.Adapter != "elarni-test" {
+			t.Fatalf("the reply came as %+v", reply)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("a reply after a status was not delivered")
+	}
+	if relayed() == nil {
+		t.Fatal("a reply forgot the status")
+	}
+	// A tunnel that ended by itself took its selector with it.
+	if err := writeFrame(write, vpnReply{Lost: true}); err != nil {
+		t.Fatal(err)
+	}
+	wait("forgot the status of a lost tunnel", func() bool { return relayed() == nil })
+}
+
+// The next start runs another selector: the last one's status is not this tunnel's.
+func TestVPNStartForgetsTheLastTunnelsFailoverStatus(t *testing.T) {
+	cache := t.TempDir()
+	t.Setenv("LocalAppData", cache)
+	revision := strings.Repeat("e", 64)
+	geoip, _ := proto.Marshal(&geodata.GeoIPList{Entry: []*geodata.GeoIP{{Code: "TEST", Cidr: []*geodata.CIDR{{Ip: []byte{192, 0, 2, 0}, Prefix: 24}}}}})
+	writeTestRevision(t, filepath.Join(cache, "Elarni", "assets"), revision, geoip)
+	startVPNTestChild(t)
+	relayFailover(&xray.FailoverStatus{Seq: 3, Active: "b"})
+	t.Cleanup(func() { relayFailover(nil) })
+	if err := testVPNStart(revision); err != nil {
+		t.Fatal(err)
+	}
+	relayedFailover.Lock()
+	left := relayedFailover.status
+	relayedFailover.Unlock()
+	if left != nil {
+		t.Fatalf("the new tunnel's session would report the last one's servers: %+v", left)
+	}
+}
+
+// A running tunnel keeps the servers it was started with: another list of them needs a start,
+// which the app is told by the code it restarts on.
+func TestReloadWithOtherFailoverServersNeedsARestart(t *testing.T) {
+	for name, next := range map[string]*xray.FailoverSpec{"another list": testFailoverSpec("a", "c"), "none": nil} {
+		running := vpnCommand{vpnHandshake: vpnHandshake{Version: 1, Config: testVPNConfig, Failover: testFailoverSpec("a", "b")}}
+		err := reloadVPNTunnel(&running, vpnCommand{vpnHandshake: vpnHandshake{Version: 1, Action: "reload", Config: testVPNConfig, Failover: next}}, "elarni-test")
+		if !errors.Is(err, xray.ErrRestartNeeded) || reloadCode(err) != "vpn_reload_restart" {
+			t.Errorf("a reload with %s: %v", name, err)
+		}
 	}
 }

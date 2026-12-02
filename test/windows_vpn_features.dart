@@ -5,6 +5,7 @@ import 'dart:io';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:elarni/desktop_proxy.dart';
 import 'package:elarni/desktop_catalog.dart';
+import 'package:elarni/tunnel_channel.dart';
 import 'windows_proxy_integration.dart' as fixture;
 
 void main() {
@@ -388,5 +389,262 @@ void main() {
       );
     },
     timeout: const Timeout(Duration(seconds: 300)),
+  );
+
+  // The core of the tunnel's elevated owner changes servers by itself: the
+  // tunnel, its adapter and the process that owns them stay through the death
+  // of the server in use, and the selection follows the core.
+  test(
+    'the tunnel moves to the backup server without starting again',
+    () async {
+      expect(Platform.isWindows, isTrue);
+      final bundle =
+          '${Directory.current.path}/build/windows/x64/runner/Release';
+      final core = '$bundle/elarni-core.exe';
+      await fixture.guardUserAssets();
+      final cache = await Directory.systemTemp.createTemp('elarni-vpn-cache-');
+      addTearDown(() => cache.delete(recursive: true));
+      final environment = {'LOCALAPPDATA': cache.path};
+      final target = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+      target.listen((request) async {
+        request.response.write(fixture.body);
+        await request.response.close();
+      });
+      addTearDown(() => target.close(force: true));
+      // A server on this machine that hands each connection to the target.
+      Future<({Process process, int port})> server() async {
+        final port = await fixture.freePort();
+        final process = await Process.start(core, [], environment: environment);
+        unawaited(process.stderr.drain<void>());
+        addTearDown(() async {
+          await process.stdin.close();
+          await process.exitCode.timeout(const Duration(seconds: 10));
+        });
+        // A broadcast copy keeps reading, as for the first test's server.
+        final ready = process.stdout
+            .transform(utf8.decoder)
+            .transform(const LineSplitter())
+            .asBroadcastStream()
+            .first;
+        process.stdin.writeln(
+          jsonEncode({
+            'apiVersion': 1,
+            'method': 'runXrayFromJson',
+            'payload': {
+              'configJSON': jsonEncode({
+                'log': {'loglevel': 'none'},
+                'inbounds': [
+                  {
+                    'listen': '127.0.0.1',
+                    'port': port,
+                    'protocol': 'vless',
+                    'settings': {
+                      'clients': [
+                        {'id': fixture.userID},
+                      ],
+                      'decryption': 'none',
+                    },
+                  },
+                ],
+                'outbounds': [
+                  {
+                    'protocol': 'freedom',
+                    'settings': {
+                      'redirect': '127.0.0.1:${target.port}',
+                      'finalRules': [
+                        {
+                          'action': 'allow',
+                          'ip': ['127.0.0.1/32'],
+                        },
+                      ],
+                    },
+                  },
+                ],
+              }),
+            },
+          }),
+        );
+        await process.stdin.flush();
+        expect(
+          jsonDecode(
+            await ready.timeout(const Duration(seconds: 10)),
+          )['success'],
+          isTrue,
+        );
+        return (process: process, port: port);
+      }
+
+      final first = await server(), second = await server();
+      final page = 'http://198.18.77.2:${target.port}/fixture';
+      CatalogMap? document;
+      var revision = 0;
+      final children = <Process>[];
+      final backend = DesktopProxy(
+        corePath: core,
+        domainPath: '$bundle/elarni_domain.dll',
+        platformIO: (_, _) async => {},
+        catalogIO: (method, args) async {
+          if (method == 'staleVPNGuard') return {'stale': false};
+          if (method == 'loadCatalog')
+            return {'revision': '$revision', 'catalog': document};
+          expect(args['revision'], '$revision');
+          document = copyCatalog(catalogMap(args['catalog']));
+          return {'revision': '${++revision}'};
+        },
+        startProcess: (path) async {
+          final process = await Process.start(
+            path,
+            [],
+            environment: environment,
+          );
+          children.add(process);
+          return process;
+        },
+        // The app's own check of the running server asks the fixture too: no
+        // public page answers through these servers.
+        livenessTargets: [
+          {
+            'id': 'fixture',
+            'url': page,
+            'expectedStatus': 200,
+            'expectedBody': fixture.body,
+          },
+        ],
+      );
+      addTearDown(backend.dispose);
+      await backend.control.updateTunnelSettings(
+        (await backend.control.tunnelSettings()).copyWith(
+          socksPort: await fixture.freePort(),
+          includedRoutes: ['198.18.77.2/32'],
+        ),
+      );
+      String link(int port, String name) =>
+          'vless://${fixture.userID}@127.0.0.1:$port?encryption=none&security=none&type=tcp#$name';
+      final imported = await backend.control.importClientProfiles(
+        content: [
+          link(first.port, 'Primary'),
+          link(second.port, 'Backup'),
+        ].join('\n'),
+      );
+      final group = imported.snapshot.subscriptions.single;
+      String id(String name) =>
+          group.nodes.singleWhere((node) => node.name == name).id;
+      await backend.control.selectNode(id('Primary'));
+      await backend.control.configureAutomation(
+        AutomationConfiguration(
+          enabled: true,
+          policy: AutomationSelectionPolicy.orderedFallback,
+          subscriptionId: group.id,
+          nodeIds: [id('Primary'), id('Backup')],
+          targets: [
+            AutomationTarget(
+              id: 'fixture',
+              url: page,
+              expectedStatus: 200,
+              expectedBody: fixture.body,
+            ),
+          ],
+        ),
+      );
+      // Whether a new connection of an app reaches the target through the
+      // tunnel now.
+      Future<bool> reaches() async {
+        final client = HttpClient()
+          ..connectionTimeout = const Duration(seconds: 2)
+          ..findProxy = (_) => 'DIRECT';
+        try {
+          final request = await client.getUrl(Uri.parse(page));
+          final response = await request.close().timeout(
+            const Duration(seconds: 2),
+          );
+          return response.statusCode == 200 &&
+              await response.transform(utf8.decoder).join() == fixture.body;
+        } on SocketException {
+          return false;
+        } on HttpException {
+          return false;
+        } on TimeoutException {
+          return false;
+        } finally {
+          client.close(force: true);
+        }
+      }
+
+      // The elevated processes that run a tunnel's core, by their IDs.
+      Future<String> owners() async =>
+          '${(await Process.run('powershell', ['-NoProfile', '-NonInteractive', '-Command', r"@(Get-CimInstance Win32_Process | Where-Object { $_.Name -eq 'elarni-core.exe' -and $_.CommandLine -like '*--vpn-child*' } | ForEach-Object ProcessId) -join ','"])).stdout}'
+              .trim();
+      Future<CatalogMap?> coreStatus() async {
+        final status = (await backend.control.automationStatus())['core'];
+        return status == null ? null : catalogMap(status);
+      }
+
+      expect(await backend.control.connect(), 'connected');
+      final helper = children.last;
+      var helperExited = false;
+      unawaited(helper.exitCode.then((_) => helperExited = true));
+      expect(await reaches(), isTrue);
+      final since = (await backend.control.runtimeMetrics())['connectedSince'];
+      expect(since, isNotNull);
+      // The owner reports the server its core uses a moment after the start.
+      for (var i = 0; i < 100 && await coreStatus() == null; i++) {
+        await Future<void>.delayed(const Duration(milliseconds: 100));
+      }
+      expect(await coreStatus(), {
+        'activeNodeID': id('Primary'),
+        'switches': 0,
+        'exhausted': false,
+        'members': [
+          {'nodeID': id('Primary'), 'state': 'active'},
+          {'nodeID': id('Backup'), 'state': 'standby'},
+        ],
+      });
+      final owner = await owners();
+      expect(int.tryParse(owner), isNotNull, reason: 'tunnel owners: $owner');
+      printOnFailure('Reached: the server in use ends');
+      await first.process.stdin.close();
+      await first.process.exitCode.timeout(const Duration(seconds: 10));
+      // The connections that cannot open are what tells the core.
+      var moved = false;
+      for (var i = 0; i < 120 && !moved; i++) {
+        moved = await reaches();
+        if (!moved)
+          await Future<void>.delayed(const Duration(milliseconds: 250));
+      }
+      expect(moved, isTrue, reason: 'status ${await coreStatus()}');
+      for (
+        var i = 0;
+        i < 300 &&
+            (await backend.control.subscriptions()).selectedNodeId !=
+                id('Backup');
+        i++
+      ) {
+        await Future<void>.delayed(const Duration(milliseconds: 100));
+      }
+      expect(
+        (await backend.control.subscriptions()).selectedNodeId,
+        id('Backup'),
+      );
+      final metrics = await backend.control.runtimeMetrics();
+      expect(metrics['state'], 'connected');
+      expect(metrics['connectedSince'], since);
+      expect(helperExited, isFalse);
+      expect(await owners(), owner, reason: 'the tunnel was started again');
+      final status = (await coreStatus())!;
+      expect(status['activeNodeID'], id('Backup'));
+      expect(status['switches'], 1);
+      expect(status['exhausted'], false);
+      expect(
+        [
+          for (final member in catalogList(status['members']))
+            catalogMap(member)['state'],
+        ],
+        ['failed', 'active'],
+      );
+      expect(await reaches(), isTrue);
+      await backend.dispose();
+      expect(await helper.exitCode.timeout(const Duration(seconds: 10)), 0);
+    },
+    timeout: const Timeout(Duration(seconds: 180)),
   );
 }

@@ -408,3 +408,60 @@ func TestSocketPathChangedThroughInvoke(t *testing.T) {
 		t.Fatalf("reply %s, %d signals", reply, signals)
 	}
 }
+
+// The Apple tunnels give the core the servers it changes between together with its configuration,
+// and read what the selector did, through Invoke (xray/failover.go).
+func TestFailoverThroughInvoke(t *testing.T) {
+	call := func(method string, payload any) (bool, map[string]any) {
+		body, _ := json.Marshal(map[string]any{"apiVersion": 1, "method": method, "payload": payload})
+		var response struct {
+			Success bool           `json:"success"`
+			Data    map[string]any `json:"data"`
+		}
+		if err := json.Unmarshal([]byte(Invoke(string(body))), &response); err != nil {
+			t.Fatal(err)
+		}
+		return response.Success, response.Data
+	}
+	const config = `{"outbounds":[{"tag":"a","protocol":"freedom"},{"tag":"b","protocol":"freedom"}],` +
+		`"routing":{"balancers":[{"tag":"elarni-failover","selector":["elarni-exact:a"]}],` +
+		`"rules":[{"type":"field","network":"tcp,udp","balancerTag":"elarni-failover"}]}}`
+	spec := func(members ...string) map[string]any {
+		return map[string]any{"balancer": "elarni-failover", "members": members,
+			"targets": []map[string]string{{"url": "http://probe.test/"}}}
+	}
+	t.Cleanup(func() { _ = xray.StopXray() })
+	if ok, data := call("readFailover", nil); !ok || data["running"] != false || data["status"] != nil {
+		t.Fatalf("without a core: %v %v", ok, data)
+	}
+	if ok, _ := call("runXrayFromJson", map[string]any{"configJSON": config, "failover": spec("a", "b")}); !ok {
+		t.Fatal("the core did not start with its failover servers")
+	}
+	ok, data := call("readFailover", nil)
+	status, _ := data["status"].(map[string]any)
+	members, _ := status["members"].([]any)
+	if !ok || data["running"] != true || status["active"] != "a" || len(members) != 2 ||
+		members[1].(map[string]any)["tag"] != "b" || members[1].(map[string]any)["state"] != "standby" {
+		t.Fatalf("the selector's status: %v %v", ok, data)
+	}
+	if err := xray.StopXray(); err != nil {
+		t.Fatal(err)
+	}
+	// Servers the core cannot change between cost the failover, not the tunnel.
+	if ok, _ := call("runXrayFromJson", map[string]any{"configJSON": config, "failover": spec("a", "gone")}); !ok || !xray.GetXrayState() {
+		t.Fatal("a failover the core cannot take stopped the tunnel")
+	}
+	if ok, data := call("readFailover", nil); !ok || data["running"] != false {
+		t.Fatalf("a refused failover runs: %v %v", ok, data)
+	}
+	if err := xray.StopXray(); err != nil {
+		t.Fatal(err)
+	}
+	// A core started without servers to change between has no selector.
+	if ok, _ := call("runXrayFromJson", map[string]any{"configJSON": config}); !ok {
+		t.Fatal("the core did not start")
+	}
+	if ok, data := call("readFailover", nil); !ok || data["running"] != false {
+		t.Fatalf("a selector nobody asked for: %v %v", ok, data)
+	}
+}

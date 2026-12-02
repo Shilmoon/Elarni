@@ -947,6 +947,307 @@ final class ElarniTests: XCTestCase {
     try await model.delete(first)
   }
 
+  // A recovery tunnel names the other allowed servers in its plan, for the extension's core to move to by itself
+  // (TunnelPlan.failover). The selection then follows the core with nothing restarted; a refusal changes nothing.
+  func testRecoveryPlanNamesItsBackupsAndTheSelectionFollowsTheCore() async throws {
+    let model = IOSAppModel()
+    await model.start()
+    restoreSavedState(of: model)
+    let preferences = model.preferences, settings = model.settings
+    let group = try await importLocal(model, "socks://127.0.0.1:1080#Core%20First\nsocks://127.0.0.1:1081#Core%20Second")
+    let first = try XCTUnwrap(group.nodes.first), second = try XCTUnwrap(group.nodes.last)
+    try await model.select(first)
+    // Recovery checks servers only through a tunnel that carries all traffic.
+    var all = settings; all.includeAllNetworks = true
+    try await model.saveSettings(all)
+    func plan(_ node: ServerNode) async throws -> TunnelPlan {
+      try JSONDecoder().decode(TunnelPlan.self, from: try await model.makePlan(nodeID: node.id))
+    }
+    func digest(_ plan: Data) -> String { Data(SHA256.hash(data: plan)).base64EncodedString() }
+    let alone = try await model.makePlan(nodeID: first.id)
+    let pinned = try await plan(first)
+    XCTAssertNil(pinned.failover, "a tunnel without recovery names servers to move to")
+    let tunnel = FixtureTunnel(plan: alone)
+    tunnel.session.running = digest(alone)
+    tunnel.session.fixtureStatus = .disconnected
+    model.vpn.manager = tunnel
+    // The simulator cannot start a tunnel, but Connect still records the intent.
+    await model.connect()
+    tunnel.session.fixtureStatus = .connected
+    try await model.vpn.refreshProvider()
+    var next = model.preferences
+    next.automation = AutomationConfiguration(enabled: true, policy: .orderedFallback, subscriptionID: group.id, nodeIDs: [first.id, second.id],
+      targets: [.init(id: "a", url: "https://check-a.example/204", expectedStatus: 204, expectedBody: ""),
+                .init(id: "b", url: "https://check-b.example/204", expectedStatus: 204, expectedBody: "")])
+    try model.savePreferences(next)
+    let own = try await plan(first), other = try await plan(second)
+    XCTAssertEqual(own.failover, TunnelFailover(servers: [other.secretRef], targets: ["https://check-a.example/204", "https://check-b.example/204"]))
+    XCTAssertEqual(other.failover?.servers, [own.secretRef])
+    // The connected tunnel takes its new plan once, by a live switch.
+    await model.applyRecoveryPlan()
+    XCTAssertEqual(tunnel.session.switches, 1)
+    let running = try await model.makePlan(nodeID: first.id)
+    XCTAssertEqual(model.vpn.savedPlan, running)
+    await model.applyRecoveryPlan()
+    XCTAssertEqual(tunnel.session.switches, 1, "an unchanged recovery list switched the tunnel again")
+
+    // The core moved to the backup. An extension that refuses the backup's plan keeps everything as it was.
+    tunnel.session.failover = ["active": other.secretRef, "switches": 1, "exhausted": false]
+    tunnel.session.adoptReply = "rejected"
+    try await model.vpn.refreshProvider()
+    await model.followCore()
+    XCTAssertEqual(tunnel.session.adopts, 1)
+    XCTAssertEqual(model.selectedID, first.id)
+    XCTAssertEqual(model.vpn.savedPlan, running)
+    // The same move is not asked for again at once.
+    await model.followCore()
+    XCTAssertEqual(tunnel.session.adopts, 1)
+    // No answer from an extension that took nothing is a refusal too: it says which plan it runs.
+    tunnel.session.generation = 2
+    tunnel.session.adoptReply = "dropped"
+    try await model.vpn.refreshProvider()
+    await model.followCore()
+    XCTAssertEqual(tunnel.session.adopts, 2)
+    XCTAssertEqual(model.selectedID, first.id)
+    XCTAssertEqual(model.vpn.savedPlan, running)
+    // And no answer from one that took the plan is the move.
+    let moved = try await model.makePlan(nodeID: second.id)
+    tunnel.session.generation = 3
+    tunnel.session.adoptReply = "lost"
+    try await model.vpn.refreshProvider()
+    await model.followCore()
+    XCTAssertEqual(tunnel.session.adopts, 3)
+    XCTAssertEqual(model.selectedID, second.id, "the selection did not follow the core to its backup")
+    XCTAssertEqual(model.vpn.savedPlan, moved)
+    XCTAssertEqual(tunnel.session.adopted, moved)
+    XCTAssertEqual(tunnel.session.switches, 1, "following the core restarted it")
+    // On the server the selection names there is nothing to follow.
+    await model.followCore()
+    XCTAssertEqual(tunnel.session.adopts, 3)
+    tunnel.session.failover = nil
+    try await model.vpn.refreshProvider()
+
+    // With recovery off the core must not move by itself. An extension that refuses the plan without servers
+    // keeps the ones it had, and is asked again later instead of being left with them.
+    func savedFailover() throws -> TunnelFailover? {
+      try JSONDecoder().decode(TunnelPlan.self, from: try XCTUnwrap(model.vpn.savedPlan)).failover
+    }
+    var off = model.preferences
+    off.automation.enabled = false
+    tunnel.session.reply = "rejected"
+    try model.savePreferences(off)
+    await model.applyRecoveryPlan()
+    XCTAssertEqual(tunnel.session.switches, 2)
+    XCTAssertEqual(try savedFailover()?.servers, [own.secretRef])
+    await model.applyRecoveryPlan()
+    XCTAssertEqual(tunnel.session.switches, 2, "a refused plan was offered again at once")
+    tunnel.session.reply = "switched"
+    model.recoveryPlanRetryAt = 0
+    await model.applyRecoveryPlan()
+    XCTAssertEqual(tunnel.session.switches, 3, "a refused plan was not offered again")
+    XCTAssertNil(try savedFailover(), "turning recovery off left the core its servers to move to")
+    // A deleted backup leaves the running core: its keychain entry going does not take the server from it.
+    var on = model.preferences
+    on.automation = AutomationConfiguration(enabled: true, policy: .orderedFallback, subscriptionID: group.id, nodeIDs: [second.id, first.id],
+                                            targets: next.automation.targets)
+    try model.savePreferences(on)
+    await model.applyRecoveryPlan()
+    XCTAssertEqual(tunnel.session.switches, 4)
+    XCTAssertEqual(try savedFailover()?.servers, [own.secretRef])
+    try model.deleteNode(first)
+    await model.applyRecoveryPlan()
+    XCTAssertEqual(tunnel.session.switches, 5)
+    XCTAssertNil(try savedFailover(), "a deleted backup stayed in the tunnel's plan")
+    await model.disconnect()
+    model.vpn.manager = nil
+    try model.savePreferences(preferences)
+    try await model.saveSettings(settings)
+    try await model.delete(group)
+  }
+
+  /// Puts back the settings and recovery a test changes, also when it stops at a failure: the simulator keeps
+  /// the app's files from one test, and one run, to the next, and other tests start from them.
+  private func restoreSavedState(of model: IOSAppModel) {
+    let preferences = model.preferences, settings = model.settings
+    addTeardownBlock { @MainActor in
+      await model.disconnect()
+      model.vpn.manager = nil
+      try model.savePreferences(preferences)
+      try await model.saveSettings(settings)
+    }
+  }
+
+  /// A connected fixture tunnel on `node`'s plan that carries all traffic, which recovery's checks need.
+  private func fixtureTunnel(_ model: IOSAppModel, on node: ServerNode) async throws -> FixtureTunnel {
+    var all = model.settings; all.includeAllNetworks = true
+    try await model.saveSettings(all)
+    let plan = try await model.makePlan(nodeID: node.id)
+    let tunnel = FixtureTunnel(plan: plan)
+    tunnel.session.running = Data(SHA256.hash(data: plan)).base64EncodedString()
+    tunnel.session.fixtureStatus = .disconnected
+    model.vpn.manager = tunnel
+    // The simulator cannot start a tunnel, but Connect still records the intent.
+    await model.connect()
+    tunnel.session.fixtureStatus = .connected
+    try await model.vpn.refreshProvider()
+    return tunnel
+  }
+
+  private func recoveryOver(_ nodes: [ServerNode]) -> AutomationConfiguration {
+    AutomationConfiguration(enabled: true, policy: .orderedFallback, subscriptionID: nodes[0].subscriptionID, nodeIDs: nodes.map(\.id),
+      targets: [.init(id: "a", url: "https://check-a.example/204", expectedStatus: 204, expectedBody: ""),
+                .init(id: "b", url: "https://check-b.example/204", expectedStatus: 204, expectedBody: "")])
+  }
+
+  /// A command as the pages run it, which must not be refused.
+  private func command(_ model: IOSAppModel, _ action: @escaping @MainActor () async throws -> Void) async {
+    let done = await model.perform(action)
+    XCTAssertTrue(done, model.errorMessage ?? "the command was refused")
+  }
+
+  private func savedServers(_ model: IOSAppModel) throws -> [String]? {
+    try JSONDecoder().decode(TunnelPlan.self, from: try XCTUnwrap(model.vpn.savedPlan)).failover?.servers
+  }
+
+  // A change of what recovery may use reaches the tunnel with the command that made it. The app has no later
+  // tick to do it in once it left the screen, and the extension would go on moving to servers it may not use.
+  func testARecoveryChangeReachesTheTunnelWithItsCommand() async throws {
+    let model = IOSAppModel()
+    await model.start()
+    restoreSavedState(of: model)
+    let preferences = model.preferences, settings = model.settings
+    let group = try await importLocal(model, "socks://127.0.0.1:1080#Plan%20First\nsocks://127.0.0.1:1081#Plan%20Second")
+    let known = Set(model.subscriptions.map(\.id))
+    // A group of its own, which a plain local import does not get.
+    try await model.importInput("#hide-url: yes\nsocks://127.0.0.1:1082#Plan%20Third")
+    let apart = try XCTUnwrap(model.subscriptions.first { !known.contains($0.id) })
+    let first = try XCTUnwrap(group.nodes.first), second = try XCTUnwrap(group.nodes.last), third = try XCTUnwrap(apart.nodes.first)
+    try await model.select(first)
+    let tunnel = try await fixtureTunnel(model, on: first)
+    func ref(_ node: ServerNode) async throws -> String {
+      try JSONDecoder().decode(TunnelPlan.self, from: try await model.makePlan(nodeID: node.id)).secretRef
+    }
+    let backups = [try await ref(second), try await ref(third)]
+    var on = model.preferences
+    on.automation = recoveryOver([first, second, third])
+    await command(model) { try model.savePreferences(on) }
+    XCTAssertEqual(tunnel.session.switches, 1, "the tunnel did not take the allowed servers with the save")
+    XCTAssertEqual(try savedServers(model), backups)
+    // A deleted subscription takes an allowed server with it, which turns recovery off: the tunnel keeps
+    // none of the servers its core moved to.
+    await command(model) { try await model.delete(apart) }
+    XCTAssertFalse(model.preferences.automation.enabled)
+    XCTAssertNil(try savedServers(model), "recovery that a deleted server turned off left the tunnel its servers")
+    await model.disconnect()
+    model.vpn.manager = nil
+    try model.savePreferences(preferences)
+    try await model.saveSettings(settings)
+    try await model.delete(group)
+  }
+
+  // A plan the extension took and the system did not save is not read as the saved one, and a follow the
+  // extension took and the app could not finish is taken up again: neither is left half done.
+  func testAPlanOrAFollowThatWasNotSavedIsTakenUpAgain() async throws {
+    let model = IOSAppModel()
+    await model.start()
+    restoreSavedState(of: model)
+    let preferences = model.preferences, settings = model.settings
+    let group = try await importLocal(model, "socks://127.0.0.1:1080#Half%20First\nsocks://127.0.0.1:1081#Half%20Second")
+    let first = try XCTUnwrap(group.nodes.first), second = try XCTUnwrap(group.nodes.last)
+    try await model.select(first)
+    let tunnel = try await fixtureTunnel(model, on: first)
+    var on = model.preferences
+    on.automation = recoveryOver([first, second])
+    await command(model) { try model.savePreferences(on) }
+    XCTAssertEqual(tunnel.session.switches, 1)
+    let running = try XCTUnwrap(model.vpn.savedPlan)
+    XCTAssertEqual(try savedServers(model)?.count, 1)
+
+    // Recovery is turned off; the extension takes the plan without servers, the system refuses to save it.
+    var off = model.preferences
+    off.automation.enabled = false
+    tunnel.saveError = IOSAppError.providerUnavailable
+    await command(model) { try model.savePreferences(off) }
+    XCTAssertEqual(tunnel.session.switches, 2)
+    XCTAssertEqual(model.vpn.savedPlan, running, "a plan the system did not save is read as the saved one")
+    tunnel.saveError = nil
+    model.recoveryPlanRetryAt = 0
+    await model.applyRecoveryPlan()
+    XCTAssertNil(try savedServers(model), "a plan the system did not save was not saved again")
+
+    // The core moved to the backup. The extension takes the backup's plan; the system refuses to save it.
+    await command(model) { try model.savePreferences(on) }
+    let own = try XCTUnwrap(model.vpn.savedPlan)
+    let moved = try await model.makePlan(nodeID: second.id)
+    tunnel.session.failover = ["active": try JSONDecoder().decode(TunnelPlan.self, from: moved).secretRef, "switches": 1, "exhausted": false]
+    try await model.vpn.refreshProvider()
+    let switches = tunnel.session.switches
+    tunnel.saveError = IOSAppError.providerUnavailable
+    await model.followCore()
+    XCTAssertEqual(tunnel.session.adopts, 1)
+    XCTAssertEqual(tunnel.session.adopted, moved)
+    XCTAssertEqual(model.selectedID, first.id)
+    XCTAssertEqual(model.vpn.savedPlan, own)
+    // It was no refusal, and is not waited out as one: the next try finds the plan taken and finishes.
+    let refusalWait = ProcessInfo.processInfo.systemUptime + 30
+    XCTAssertLessThan(try XCTUnwrap(model.coreHold).until, refusalWait, "a follow that failed after the extension took it waits as a refusal does")
+    tunnel.saveError = nil
+    model.coreHold = nil
+    await model.followCore()
+    XCTAssertEqual(tunnel.session.adopts, 2)
+    XCTAssertEqual(model.selectedID, second.id, "a follow the extension took was not finished")
+    XCTAssertEqual(model.vpn.savedPlan, moved)
+    XCTAssertEqual(tunnel.session.switches, switches, "finishing a follow restarted the core")
+    await model.disconnect()
+    model.vpn.manager = nil
+    try model.savePreferences(preferences)
+    try await model.saveSettings(settings)
+    try await model.delete(group)
+  }
+
+  // With more servers than a core takes the saved plan's servers stay, so that a follow restarts nothing. An
+  // order the user changed is taken as given: the server put first is one the core moves to.
+  func testAChangedOrderDecidesTheServersOfAFullPlan() async throws {
+    let model = IOSAppModel()
+    await model.start()
+    restoreSavedState(of: model)
+    let preferences = model.preferences, settings = model.settings
+    let group = try await importLocal(model, (0..<18).map { "socks://127.0.0.1:\(1080 + $0)#Full%20\($0)" }.joined(separator: "\n"))
+    let nodes = group.nodes
+    XCTAssertEqual(nodes.count, 18)
+    try await model.select(nodes[0])
+    let tunnel = try await fixtureTunnel(model, on: nodes[0])
+    var on = model.preferences
+    on.automation = recoveryOver(nodes)
+    await command(model) { try model.savePreferences(on) }
+    let last = try JSONDecoder().decode(TunnelPlan.self, from: try await model.makePlan(nodeID: nodes[17].id)).secretRef
+    let before = try XCTUnwrap(try savedServers(model))
+    XCTAssertEqual(before.count, TunnelFailover.maxServers)
+    XCTAssertFalse(before.contains(last))
+    // Nothing changed: the same plan again, and nothing for the tunnel to take.
+    let switches = tunnel.session.switches
+    model.recoveryPlanRetryAt = 0
+    await model.applyRecoveryPlan()
+    XCTAssertEqual(tunnel.session.switches, switches)
+    // The last server is put right behind the selected one.
+    var reordered = model.preferences
+    reordered.automation = recoveryOver([nodes[0], nodes[17]] + nodes[1..<17])
+    await command(model) { try model.savePreferences(reordered) }
+    let after = try XCTUnwrap(try savedServers(model))
+    XCTAssertEqual(after.first, last, "the server the user put first is not in the plan")
+    XCTAssertEqual(after.count, TunnelFailover.maxServers)
+    XCTAssertEqual(Array(after.dropFirst()), Array(before.prefix(15)))
+    // The plan of a server the core moves to names the servers of the plan that runs.
+    let own = try JSONDecoder().decode(TunnelPlan.self, from: try XCTUnwrap(model.vpn.savedPlan))
+    let next = try JSONDecoder().decode(TunnelPlan.self, from: try await model.makePlan(nodeID: nodes[1].id))
+    XCTAssertEqual(Set((next.failover?.servers ?? []) + [next.secretRef]), Set(after + [own.secretRef]))
+    await model.disconnect()
+    model.vpn.manager = nil
+    try model.savePreferences(preferences)
+    try await model.saveSettings(settings)
+    try await model.delete(group)
+  }
+
   // The old 256 TCP / 128 UDP limits dropped DNS queries under load. They are raised
   // once on upgrade; limits picked afterwards stay.
   func testOldSessionLimitsAreRaisedOnce() async throws {
@@ -2064,7 +2365,9 @@ private final class FixtureTunnel: NETunnelProviderManager {
     protocolConfiguration = tunnel
   }
   override var connection: NEVPNConnection { session }
-  override func saveToPreferences(completionHandler: ((Error?) -> Void)? = nil) { completionHandler?(nil) }
+  // What the system answers a save with; a refused one keeps what it had.
+  var saveError: Error?
+  override func saveToPreferences(completionHandler: ((Error?) -> Void)? = nil) { completionHandler?(saveError) }
   override func loadFromPreferences(completionHandler: @escaping (Error?) -> Void) { completionHandler(nil) }
 }
 
@@ -2074,13 +2377,34 @@ private final class FixtureSession: NETunnelProviderSession {
   var liveness: String?
   var switches = 0
   var logReads: [Int] = []
+  // Where the core's own selector stands, in the state answer; nil for a core with one server.
+  var failover: [String: Any]?
+  var generation = 1
+  // "adopted", a refusal's code, "lost" (takes the plan, then no answer) or "dropped" (no answer, nothing taken).
+  var adoptReply = "adopted"
+  var adopts = 0
+  var adopted: Data?
+  // The digest of the plan the fixture runs, as the extension reports it; empty leaves it out.
+  var running = ""
   override var status: NEVPNStatus { fixtureStatus }
   override var connectedDate: Date? { nil }
   override func stopVPNTunnel() { fixtureStatus = .disconnected }
   override func sendProviderMessage(_ messageData: Data, responseHandler: ((Data?) -> Void)? = nil) throws {
     var response: [String: Any] = ["state": "connected", "liveness": liveness.map { $0 as Any } ?? NSNull()]
-    if let request = try? JSONSerialization.jsonObject(with: messageData) as? [String: Any], request["operation"] as? String == "switch" {
+    if !running.isEmpty { response["configurationDigest"] = running }
+    if let failover { response["failover"] = failover; response["instanceID"] = "fixture"; response["generation"] = generation }
+    if let request = try? JSONSerialization.jsonObject(with: messageData) as? [String: Any], request["operation"] as? String == "adopt" {
+      let envelope = request["envelope"] as? [String: Any]
+      adopts += 1
+      if ["adopted", "lost"].contains(adoptReply) {
+        adopted = (envelope?["payload"] as? String).flatMap { Data(base64Encoded: $0) }
+        running = envelope?["digest"] as? String ?? ""
+      }
+      if ["lost", "dropped"].contains(adoptReply) { throw IOSAppError.providerUnavailable }
+      response = ["code": adoptReply, "digest": envelope?["digest"] ?? ""]
+    } else if let request = try? JSONSerialization.jsonObject(with: messageData) as? [String: Any], request["operation"] as? String == "switch" {
       switches += 1
+      if reply == "switched", !running.isEmpty { running = (request["envelope"] as? [String: Any])?["digest"] as? String ?? "" }
       response = ["code": reply, "digest": (request["envelope"] as? [String: Any])?["digest"] ?? ""]
     } else if let request = try? JSONSerialization.jsonObject(with: messageData) as? [String: Any], request["operation"] as? String == "logs" {
       let after = request["after"] as? Int ?? 0

@@ -781,6 +781,23 @@ final class SubscriptionStore {
     return node.ipPreference
   }
 
+  /// The servers of `allowed`, in that order, whose tunnel is `nodeID`'s but for the server: the same
+  /// kind of configuration and the same IP preference, so that the core of `nodeID`'s tunnel can hold
+  /// them as servers to move to. Each with its subscription, whose routing the caller compares.
+  func standIns(for nodeID: String, among allowed: [String]) -> [(ref: String, subscriptionID: String)] {
+    var nodes: [String: (node: SubscriptionNode, subscription: String)] = [:]
+    for record in catalog.subscriptions {
+      for node in record.nodes { nodes[node.id] = (node, record.id) }
+    }
+    guard let own = nodes[nodeID]?.node, own.format == "xrayProfile" else { return [] }
+    var seen: Set<String> = [own.outboundRef]
+    return allowed.compactMap { id in
+      guard let entry = nodes[id], entry.node.format == "xrayProfile", entry.node.ipPreference == own.ipPreference,
+            seen.insert(entry.node.outboundRef).inserted else { return nil }
+      return (entry.node.outboundRef, entry.subscription)
+    }
+  }
+
   func beginSelectionPublication() throws {
     guard transaction == nil, !publicationRecoveryRequired, !runtimeReconciliationRequired else {
       throw SubscriptionError.invalidState

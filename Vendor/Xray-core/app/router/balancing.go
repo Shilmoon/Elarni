@@ -151,6 +151,10 @@ func (r *Router) GetPrincipleTarget(tag string) ([]string, error) {
 
 // SetOverrideTarget implements routing.BalancerOverrider
 func (r *Router) SetOverrideTarget(tag, target string) error {
+	// Elarni: a reload of the rules copies each balancer's override into the balancer that takes
+	// its place. A change made meanwhile would go to the one on its way out, and be lost.
+	r.mu.Lock()
+	defer r.mu.Unlock()
 	if b, ok := (*r.balancers.Load())[tag]; ok {
 		b.override.Put(target)
 		return nil

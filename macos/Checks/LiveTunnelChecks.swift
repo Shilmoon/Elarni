@@ -20,6 +20,7 @@ struct LiveTunnelChecks {
   static func run() async throws {
     try await resolverCancellation()
     try await preparedReuse()
+    try await coreFailover()
     try require(elarni_packet_abi_version() == ELARNI_PACKET_ABI_VERSION, "packet bridge ABI")
     let hosts = try invoke("profileHostMappings", ["configJSON": "{\"dns\":{\"hosts\":{\"domain:provider.test\":\"192.0.2.8\"}}}", "hosts": ["edge.provider.test"]]) as! [String: Any]
     let host = hosts["edge.provider.test"] as? [String: Any]
@@ -320,7 +321,7 @@ struct LiveTunnelChecks {
     let host = "elarni-check-\(UUID().uuidString.lowercased()).local"
     let pending = Task.detached { () -> Result<[String], Error> in
       let result: Result<[String], Error>
-      do { result = .success(try await SystemEndpointResolver.resolve(host, preferredIP: "auto", attempt: attempt)) }
+      do { result = .success(try await SystemEndpointResolver.resolve(host, preferredIP: "auto")) }
       catch { result = .failure(error) }
       await completion.finish()
       return result
@@ -335,14 +336,14 @@ struct LiveTunnelChecks {
     guard case .failure(let error) = result, error is CancellationError else {
       throw Failure(message: "cancelled endpoint DNS did not report cancellation")
     }
-    let addresses = try await SystemEndpointResolver.resolve("localhost", preferredIP: "ipv4", attempt: attempt)
+    let addresses = try await SystemEndpointResolver.resolve("localhost", preferredIP: "ipv4")
     try require(addresses.contains("127.0.0.1") && addresses.allSatisfy { !$0.contains(":") },
       "resolver failed after cancellation or ignored IPv4 preference")
-    let ipv6 = try await SystemEndpointResolver.resolve("::1", preferredIP: "ipv6", attempt: attempt)
+    let ipv6 = try await SystemEndpointResolver.resolve("::1", preferredIP: "ipv6")
     try require(ipv6 == ["::1"], "resolver lost literal IPv6 or its family preference")
     let preCancelled = Task {
       withUnsafeCurrentTask { $0?.cancel() }
-      return try await SystemEndpointResolver.resolve("localhost", preferredIP: "ipv4", attempt: attempt)
+      return try await SystemEndpointResolver.resolve("localhost", preferredIP: "ipv4")
     }
     do { _ = try await preCancelled.value; throw Failure(message: "pre-cancelled DNS started work") }
     catch is CancellationError {}
@@ -429,6 +430,165 @@ struct LiveTunnelChecks {
     try require(stopped.config == first.config && storage(stopped.config) != storage(first.config),
       "a stopped core's configuration was kept, or a compile after Stop differed from the first")
     print("PASS a restart with unchanged inputs reuses the running configuration and other inputs compile")
+  }
+
+  /// A VLESS server on this machine that hands every connection to `target`: a process of its own, so
+  /// that it can die under a running core.
+  static func serverProcess(target: UInt16) throws -> (process: Process, port: UInt16) {
+    guard CommandLine.arguments.count > 1 else { throw Failure(message: "the path of elarni-core is the first argument") }
+    let listener = try boundSocket(SOCK_STREAM)
+    Darwin.close(listener.fd)
+    let process = Process()
+    let input = Pipe(), output = Pipe()
+    process.executableURL = URL(fileURLWithPath: CommandLine.arguments[1])
+    process.standardInput = input
+    process.standardOutput = output
+    process.standardError = FileHandle.nullDevice
+    try process.run()
+    let config: [String: Any] = [
+      "log": ["loglevel": "none"],
+      "inbounds": [["listen": "127.0.0.1", "port": Int(listener.port), "protocol": "vless",
+                    "settings": ["clients": [["id": "00000000-0000-4000-8000-000000000001"]], "decryption": "none"]]],
+      "outbounds": [["protocol": "freedom", "settings": ["redirect": "127.0.0.1:\(target)",
+                     "finalRules": [["action": "allow", "ip": ["127.0.0.1/32"]]]]]],
+    ]
+    let request = try JSONSerialization.data(withJSONObject: ["apiVersion": 1, "method": "runXrayFromJson",
+      "payload": ["configJSON": String(decoding: try JSONSerialization.data(withJSONObject: config), as: UTF8.self)]])
+    input.fileHandleForWriting.write(request + Data([10]))
+    var line = Data()
+    while !line.contains(10) {
+      let chunk = output.fileHandleForReading.availableData
+      if chunk.isEmpty { break }
+      line.append(chunk)
+    }
+    guard (try? JSONSerialization.jsonObject(with: line) as? [String: Any])?["success"] as? Bool == true else {
+      process.terminate()
+      throw Failure(message: "a fixture server did not start")
+    }
+    return (process, listener.port)
+  }
+
+  // The core keeps the plan's backup servers as outbounds and moves to one by itself when the plan's own
+  // dies: the same core runs on, and its status names each server by its keychain entry.
+  static func coreFailover() async throws {
+    let attempt = ProviderBoundaryEvidence.reset()
+    defer { ProviderBoundaryEvidence.finish(attempt) }
+    let target = try boundSocket(SOCK_STREAM)
+    defer { Darwin.close(target.fd) }
+    try require(listen(target.fd, 16) == 0, "HTTP target listen")
+    Thread.detachNewThread {
+      let reply = Array("HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".utf8)
+      while true {
+        let peer = accept(target.fd, nil, nil)
+        guard peer >= 0 else { return }
+        var request = [UInt8](repeating: 0, count: 4096)
+        _ = read(peer, &request, request.count)
+        _ = reply.withUnsafeBytes { write(peer, $0.baseAddress, $0.count) }
+        Darwin.close(peer)
+      }
+    }
+    let first = try serverProcess(target: target.port)
+    defer { if first.process.isRunning { first.process.terminate() } }
+    let second = try serverProcess(target: target.port)
+    defer { if second.process.isRunning { second.process.terminate() } }
+    func profile(_ port: UInt16, host: String = "127.0.0.1") throws -> SecretValue {
+      let outbound: [String: Any] = ["protocol": "vless", "streamSettings": ["network": "tcp", "security": "none"],
+        "settings": ["vnext": [["address": host, "port": Int(port),
+                                "users": [["id": "00000000-0000-4000-8000-000000000001", "encryption": "none"]]]]]]
+      return SecretValue(bytes: try JSONSerialization.data(withJSONObject: ["outbounds": [outbound]], options: [.sortedKeys]))
+    }
+    let socks = try boundSocket(SOCK_STREAM)
+    Darwin.close(socks.fd)
+    let page = "http://127.0.0.1:\(target.port)/"
+    // The entry of a backup that is gone from the keychain is passed over, and so is a backup whose name
+    // has no address.
+    let plan = TunnelPlan(schemaVersion: 1, secretRef: "failover-a", socksPort: socks.port, mtu: 1500,
+      dnsServers: ["192.0.2.53"], controlledRoutes: [], staticHosts: [:], outboundFormat: .xrayProfile,
+      fallbackAction: nil, routingRevision: nil, routingDigest: nil, assetRevision: nil,
+      backend: .nativeTun2Proxy, settings: nil,
+      failover: TunnelFailover(servers: ["failover-gone", "failover-nameless", "failover-b"], targets: [page]))
+    try plan.validate()
+    // The selector's transfer checks fetch public pages.
+    let transfers = ProviderTransferCheck.targets
+    ProviderTransferCheck.targets = []
+    defer { ProviderTransferCheck.targets = transfers }
+    // The two names without an address get that answer here, and not from the Mac's resolver, which may
+    // make one up or take its whole limit to say so.
+    let nameless: @Sendable (String, String) async throws -> [String] = { name, preferredIP in
+      if name.hasSuffix(".invalid") { throw NativeAdapterError.resolutionFailed }
+      return try await SystemEndpointResolver.resolve(name, preferredIP: preferredIP)
+    }
+    let core = NativeXrayCore()
+    core.lookup = nameless
+    func prepare() async throws -> PreparedXray {
+      var endpoint = try profile(first.port)
+      defer { endpoint.clear() }
+      return try await core.prepare(plan: plan, endpoint: &endpoint,
+        servers: ["failover-b": try profile(second.port), "failover-nameless": try profile(second.port, host: "backup.invalid")],
+        inboundCredentials: nil, attempt: attempt)
+    }
+    let prepared = try await prepare()
+    // The tunnel starts without that backup: its lookup is no failure of the start, whose first failure
+    // is the one reported.
+    try require(!ProviderBoundaryEvidence.failed(attempt), "a backup without an address left a failure in the start's evidence")
+    do {
+      // The name of the plan's own server without an address is that failure, as it was: no tunnel
+      // starts on a backup alone.
+      let own = ProviderBoundaryEvidence.reset()
+      defer { ProviderBoundaryEvidence.finish(own) }
+      var unnamed = try profile(first.port, host: "own.invalid")
+      defer { unnamed.clear() }
+      let other = NativeXrayCore()
+      other.lookup = nameless
+      let started = try? await other.prepare(plan: plan, endpoint: &unnamed,
+        servers: ["failover-b": try profile(second.port)], inboundCredentials: nil, attempt: own)
+      try require(started == nil && ProviderBoundaryEvidence.failed(own),
+        "the own server's name without an address: prepared \(started != nil), failure \(ProviderBoundaryEvidence.failed(own))")
+    }
+    guard let failover = prepared.failover else { throw Failure(message: "a plan with a backup server compiled without one") }
+    try require(failover.members.count == 2 && failover.servers[failover.members[0]] == "failover-a" &&
+      failover.servers[failover.members[1]] == "failover-b" && failover.targets == [page] && failover.transfers.isEmpty,
+      "the core's failover request: \(failover)")
+    let single = TunnelPlan(schemaVersion: 1, secretRef: "failover-a", socksPort: socks.port, mtu: 1500,
+      dnsServers: ["192.0.2.53"], controlledRoutes: [], staticHosts: [:], outboundFormat: .xrayProfile,
+      fallbackAction: nil, routingRevision: nil, routingDigest: nil, assetRevision: nil, backend: .nativeTun2Proxy, settings: nil)
+    var alone = try profile(first.port)
+    defer { alone.clear() }
+    let lone = try await core.prepare(plan: single, endpoint: &alone, servers: [:], inboundCredentials: nil, attempt: attempt)
+    try require(lone.failover == nil, "a plan without backup servers got a failover request")
+    let idle = await core.failover()
+    try require(idle == nil, "a core that does not run has a selector")
+    try await core.start(prepared, attempt: attempt)
+    do {
+      var status = await core.failover()
+      try require(status?.active == "failover-a" && status?.switches == 0 && status?.exhausted == false &&
+        status?.members.map(\.server) == ["failover-a", "failover-b"], "the selector at the start: \(String(describing: status))")
+      let carries = await core.passesTraffic(url: page, timeout: 3)
+      try require(carries, "the plan's own server passes no traffic")
+      let again = try await prepare()
+      try require(again.source == prepared.source && again.failover == prepared.failover,
+        "the running configuration handed back lost its failover request")
+      first.process.terminate()
+      first.process.waitUntilExit()
+      let deadline = Date().addingTimeInterval(30)
+      var passed = false
+      while !passed, Date() < deadline {
+        passed = await core.passesTraffic(url: page, timeout: 3)
+        if !passed { try await Task.sleep(for: .milliseconds(200)) }
+      }
+      try require(passed, "no traffic passed after the plan's own server died")
+      status = await core.failover()
+      let running = await core.isRunning()
+      try require(running && status?.active == "failover-b" && status?.switches == 1 && status?.exhausted == false &&
+        status?.members.first?.state == "failed", "the selector after the server died: \(String(describing: status))")
+      try await core.stop()
+      status = await core.failover()
+      try require(status == nil, "a stopped core kept its selector")
+    } catch {
+      try? await core.stop()
+      throw error
+    }
+    print("PASS the core moves to the plan's backup server when its own dies, without starting again")
   }
 
   // Packet-flow readers must accept complete offloaded packets and IP fragments.

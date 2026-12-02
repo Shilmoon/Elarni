@@ -64,8 +64,8 @@ def run(*args):
 
 
 class Core:
-    def __init__(self, core, user=None, group=None, env=None):
-        arguments = [str(core)]
+    def __init__(self, core, user=None, group=None, env=None, prefix=()):
+        arguments = [*prefix, str(core)]
         if os.environ.get('ELARNI_TRACE') == '1':
             fd, trace = tempfile.mkstemp(prefix='elarni-sockets-', dir='/run')
             os.close(fd)

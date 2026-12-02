@@ -193,6 +193,10 @@ pub struct RuntimeOptions {
     pub use_dns_from_json: bool,
     #[serde(default)]
     pub profile_dns_mode: ProfileDnsMode,
+    /// The servers that stand in for a profile's first outbound when it fails, in the order they
+    /// are tried (profile.rs compiles them; libXray's failover.go moves the traffic).
+    #[serde(default)]
+    pub failover_servers: Vec<FailoverServer>,
 }
 
 impl Default for RuntimeOptions {
@@ -216,7 +220,21 @@ impl Default for RuntimeOptions {
             inbound_auth: None,
             use_dns_from_json: true,
             profile_dns_mode: ProfileDnsMode::Inherit,
+            failover_servers: Vec::new(),
         }
+    }
+}
+
+/// A server that stands in for a profile's first outbound: a node's outbound, or a profile whose
+/// first outbound carries it.
+#[derive(Clone, Deserialize)]
+#[serde(transparent)]
+pub struct FailoverServer(pub serde_json::Value);
+
+// It carries its credentials.
+impl std::fmt::Debug for FailoverServer {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("FailoverServer([REDACTED])")
     }
 }
 

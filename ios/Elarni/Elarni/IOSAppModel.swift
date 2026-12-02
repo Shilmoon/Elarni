@@ -55,6 +55,20 @@ final class IOSAppModel {
   @ObservationIgnored private var probeTask: Task<Void, Never>?
   @ObservationIgnored private var foreground = false
   @ObservationIgnored private var recovery = AutomationPolicy()
+  /// Recovery's servers or targets changed since the tunnel's plan was built (see `applyRecoveryPlan`).
+  /// The tunnel's plan may name other servers for its core to move to than recovery allows now: looked at
+  /// by the next tick, and at the first one, since a tunnel may have kept an older plan (applyRecoveryPlan).
+  @ObservationIgnored private var recoveryPlanStale = true
+  /// When a tunnel that did not take its new plan is offered it again.
+  @ObservationIgnored var recoveryPlanRetryAt = 0.0
+  /// Counts the changes `recoveryPlanStale` stands for: one made while the tunnel takes a plan leaves it stale.
+  @ObservationIgnored private var recoveryPlanChange = 0
+  /// The user changed recovery since the tunnel's plan was built: the next plan takes the servers in the order
+  /// given, and does not keep the saved plan's (see `coreFailover`).
+  @ObservationIgnored private var recoveryEdited = false
+  @ObservationIgnored private var applyingRecoveryPlan = false
+  /// A move of the extension's core that was not followed, and until when it is not tried again (see `followCore`).
+  @ObservationIgnored var coreHold: (move: String, until: Double)?
   @ObservationIgnored private let pathMonitor = NWPathMonitor()
   @ObservationIgnored private var reminderSnapshot: String?
   @ObservationIgnored private var isolation: String?
@@ -236,6 +250,8 @@ final class IOSAppModel {
     adoptUntrustedWiFiConnection()
     noteUnexpectedDisconnect()
     guard !busy, let store else { return }
+    await applyRecoveryPlan()
+    await followCore()
     for id in store.dueSubscriptions() {
       guard foreground, !Task.isCancelled else { return }
       _ = await perform(automatic: true, reportError: false) {
@@ -258,15 +274,31 @@ final class IOSAppModel {
   func perform(intent: TunnelCommandCoordinator.Intent? = nil, automatic: Bool = false,
                reportError: Bool = true, _ action: @escaping @MainActor () async throws -> Void) async -> Bool {
     busyCount += 1
-    defer { busyCount -= 1; reload(); reconcileRecovery() }
+    var done = false
+    let change = recoveryPlanChange
     do {
       try await commands.perform(intent: intent, automatic: automatic) {
         try await action()
         self.reclaimRoutingFiles()
       }
-      return true
-    } catch is CancellationError { return false }
-    catch { if reportError { show(error) }; return false }
+      done = true
+    } catch is CancellationError {}
+    catch { if reportError { show(error) } }
+    busyCount -= 1; reload(); reconcileRecovery()
+    // What the command changed of recovery's servers reaches the tunnel before the command is reported done:
+    // an app that then leaves the screen has no tick to do it in, and the extension works on without it.
+    // A plan that was stale before the command is the tick's, as its retries are.
+    if recoveryPlanChange != change, !applyingRecoveryPlan, !Task.isCancelled { await applyRecoveryPlan(automatic: automatic) }
+    return done
+  }
+
+  /// Recovery's servers or targets changed, or the servers themselves: the tunnel's plan is built again
+  /// (`applyRecoveryPlan`). `edited`: by the user's own change of recovery.
+  private func recoveryPlanChanged(edited: Bool = false) {
+    recoveryPlanStale = true
+    recoveryPlanRetryAt = 0
+    recoveryPlanChange &+= 1
+    if edited { recoveryEdited = true }
   }
 
   /// Deletes route models and asset revisions that neither the catalog nor the saved plan names.
@@ -384,6 +416,8 @@ final class IOSAppModel {
   private func reconcileRecovery() {
     guard preferences.automation.enabled, !recoverySelectionExists(preferences.automation) else { return }
     preferences.automation.enabled = false
+    // The tunnel's plan was built while recovery was on, and names servers for its core to move to.
+    recoveryPlanChanged()
     recovery.stop()
     commands.invalidateAutomatic()
     recoveryStatus = String(localized: "Off — allowed servers changed")
@@ -466,8 +500,12 @@ final class IOSAppModel {
             try self.commands.persist(.disconnected); self.recovery.stop(); try self.saveEpisode()
             return
           }
+          // Its servers leave a tunnel whose core may move to them too: deleting a keychain entry does not
+          // take a server from a core that already has it.
+          let named = (self.vpn.connected || self.onDemandWaiting) && self.vpn.savedPlan.flatMap {
+            try? JSONDecoder().decode(TunnelPlan.self, from: $0) }?.failover != nil
           guard store.selectedNodeID() != nil,
-                try store.routing.runtimeRevision(subscriptionID: store.selectedSubscriptionID()) != revision else { return }
+                try store.routing.runtimeRevision(subscriptionID: store.selectedSubscriptionID()) != revision || named else { return }
           synchronized = true
           try await self.synchronize()
         }
@@ -498,7 +536,10 @@ final class IOSAppModel {
   }
   func setFavorite(_ node: ServerNode) throws { _ = try catalog().setFavorite(nodeID: node.id, favorite: !node.favorite) }
   func renameNode(_ node: ServerNode, name: String) throws { _ = try catalog().renameNode(id: node.id, name: name) }
-  func showNode(id: String) throws { _ = try catalog().showNode(id: id) }
+  func showNode(id: String) throws {
+    _ = try catalog().showNode(id: id)
+    recoveryPlanChanged()
+  }
   func deviceID(subscriptionID: String) throws -> String { try catalog().deviceID(subscriptionID: subscriptionID) }
   func resetDeviceID(subscriptionID: String) throws { _ = try catalog().resetDeviceID(subscriptionID: subscriptionID) }
   func deleteNode(_ node: ServerNode) throws { try deleteNodes([node]) }
@@ -506,6 +547,8 @@ final class IOSAppModel {
   func deleteNodes(_ values: [ServerNode]) throws {
     let ids = values.map(\.id)
     _ = try catalog().deleteNodes(ids: ids)
+    // One of them may be a server the tunnel's core moves to by itself (applyRecoveryPlan).
+    recoveryPlanChanged()
     // Recovery requires every listed server, so it keeps the rest; one left is fixed recovery.
     guard preferences.automation.nodeIDs.contains(where: ids.contains) else { return }
     var next = preferences
@@ -545,7 +588,9 @@ final class IOSAppModel {
     let waiting = onDemandWaiting
     if vpn.connected || waiting {
       try await changingTunnel { [self] in
-        let plan = try await makePlan(nodeID: node.id)
+        // For recovery as this choice leaves it, so that the tunnel is not switched a second time for it.
+        let plan = try await makePlan(nodeID: node.id, automation: manual ? Self.afterManualChoice(preferences.automation, node: node) : nil,
+                                      edited: manual)
         let previous = vpn.savedPlan
         try store.beginSelectionPublication()
         do {
@@ -574,15 +619,22 @@ final class IOSAppModel {
     reload()
     if manual {
       recovery.invalidate(configuration: true)
-      // The picked server becomes the primary; the allowed backups stay.
       if preferences.automation.enabled {
         var next = preferences
-        let backups = next.automation.policy == .fixed ? [] : next.automation.nodeIDs.filter { $0 != node.id }.prefix(999)
-        next.automation.subscriptionID = node.subscriptionID; next.automation.nodeIDs = [node.id] + backups
-        next.automation.russianEntryNodeIDs = next.automation.russianEntryNodeIDs?.filter(next.automation.nodeIDs.contains)
+        next.automation = Self.afterManualChoice(preferences.automation, node: node)
         try savePreferences(next)
       }
     }
+  }
+
+  /// Recovery's configuration once the user picked `node` by hand: it becomes the primary, and the allowed backups stay.
+  static func afterManualChoice(_ configuration: AutomationConfiguration, node: ServerNode) -> AutomationConfiguration {
+    guard configuration.enabled else { return configuration }
+    var next = configuration
+    let backups = next.policy == .fixed ? [] : next.nodeIDs.filter { $0 != node.id }.prefix(999)
+    next.subscriptionID = node.subscriptionID; next.nodeIDs = [node.id] + backups
+    next.russianEntryNodeIDs = next.russianEntryNodeIDs?.filter(next.nodeIDs.contains)
+    return next
   }
 
   func connect() async {
@@ -766,7 +818,39 @@ final class IOSAppModel {
     try await catalog().routing.refreshManaged(id: profileID, sourceID: sourceID)
   }
 
-  func makePlan(nodeID: String) async throws -> Data {
+  /// The servers the extension's core moves to by itself when `nodeID`'s fails, without the restart a change of
+  /// server is otherwise (the plan's `failover`): the other servers recovery may use, in the user's order, whose
+  /// tunnel is the same but for the server, and the pages recovery checks by. None for a pinned server, and none
+  /// where recovery itself checks no server (`requireRecoveryPolicy`). The extension works while the app is closed,
+  /// which recovery does not.
+  private func coreFailover(nodeID: String, subscriptionID: String, routes: RuntimeRoutingRevision?,
+                            automation: AutomationConfiguration, store: SubscriptionStore, edited: Bool) -> TunnelFailover? {
+    guard automation.enabled, automation.policy != .fixed, automation.nodeIDs.contains(nodeID), !automation.targets.isEmpty,
+          (try? requireRecoveryPolicy(nodeID: nodeID, subscriptionID: subscriptionID)) != nil else { return nil }
+    // A server of another subscription stands in only under the same routes.
+    var sameRouting = [subscriptionID: true]
+    let eligible = store.standIns(for: nodeID, among: automation.nodeIDs).filter { server in
+      if let known = sameRouting[server.subscriptionID] { return known }
+      // No routing profile is a revision too (nil), and not the same as one that cannot be read.
+      var same = false
+      do { same = try store.routing.runtimeRevision(subscriptionID: server.subscriptionID) == routes } catch {}
+      sameRouting[server.subscriptionID] = same
+      return same
+    }.map(\.ref)
+    // With more than a core takes, the servers of the saved plan stay when it is this tunnel's (AutomationPolicy.standIns).
+    // Not after the user's own change of recovery, whose order is taken as given.
+    var kept: Set<String> = []
+    if !edited, eligible.count > TunnelFailover.maxServers, let saved = vpn.savedPlan.flatMap({ try? JSONDecoder().decode(TunnelPlan.self, from: $0) }) {
+      let named = Set((saved.failover?.servers ?? []) + [saved.secretRef])
+      if let reference = try? store.outboundRef(nodeID: nodeID), named.contains(reference) { kept = named }
+    }
+    let servers = AutomationPolicy.standIns(eligible, kept: kept, limit: TunnelFailover.maxServers)
+    return servers.isEmpty ? nil : TunnelFailover(servers: servers, targets: automation.targets.map(\.url))
+  }
+
+  /// `automation`: recovery's configuration the plan is for, when it is not the saved one yet. `edited`: the plan
+  /// follows the user's own change of recovery or of the server.
+  func makePlan(nodeID: String, automation: AutomationConfiguration? = nil, edited: Bool = false) async throws -> Data {
     let store = try catalog()
     try settings.validate()
     let source = try store.subscriptionID(nodeID: nodeID)
@@ -776,11 +860,15 @@ final class IOSAppModel {
     let ref = try store.outboundRef(nodeID: nodeID)
     // Compile before asking iOS to start the provider, including unsupported-rule checks.
     _ = try compile(try store.outbound(nodeID: nodeID), routes: try store.routing.previewRoutes(subscriptionID: source), preference: preference, port: settings.socksPort)
+    let format = OutboundFormat(rawValue: try store.outboundFormat(secretRef: ref))
     let plan = TunnelPlan(schemaVersion: 1, secretRef: ref, socksPort: UInt16(settings.socksPort), mtu: 1500,
       dnsServers: ["198.18.0.1", "2001:2::1"], controlledRoutes: [], staticHosts: [:],
-      outboundFormat: OutboundFormat(rawValue: try store.outboundFormat(secretRef: ref)), fallbackAction: .proxy,
+      outboundFormat: format, fallbackAction: .proxy,
       routingRevision: routes?.name, routingDigest: routes?.digest, assetRevision: routes?.assetRevision,
-      backend: .nativeTun2Proxy, settings: try settings.runtime(nodePreference: preference))
+      backend: .nativeTun2Proxy, settings: try settings.runtime(nodePreference: preference),
+      failover: format == .xrayProfile ? coreFailover(nodeID: nodeID, subscriptionID: source, routes: routes,
+                                                      automation: automation ?? preferences.automation, store: store,
+                                                      edited: edited || recoveryEdited) : nil)
     try plan.validate()
     let encoder = JSONEncoder(); encoder.outputFormatting = [.sortedKeys]
     return try encoder.encode(plan)
@@ -869,6 +957,7 @@ final class IOSAppModel {
     try validatePreferences(next)
     try write(next, name: "ios-preferences.json")
     if preferences.automation != next.automation {
+      recoveryPlanChanged(edited: true)
       recovery.invalidate(configuration: true)
       if !next.automation.enabled { recovery.stop() }
       recoveryStatus = next.automation.enabled ? String(localized: "Ready while app is open") : String(localized: "Off")
@@ -1245,6 +1334,10 @@ final class IOSAppModel {
       guard before["state"] as? String == "connected", before["configurationDigest"] as? String == digest,
             let instance = before["instanceID"] as? String, let generation = before["generation"] as? UInt64,
             before["resourceRecoveryRequired"] as? Bool != true else { throw AutomationFailure.providerFailure }
+      // A core that moved to another server, which was not followed (yet), carries the probe through that one:
+      // its answer says nothing of `node`.
+      let reference = try store.outboundRef(nodeID: node.id)
+      guard AutomationPolicy.coreOn(before["failover"] as? [String: Any], server: reference) else { throw AutomationFailure.staleContext }
       payload["packetPath"] = true
       let outcome: Result<[String: Any], Error>
       do { outcome = .success(try await nativeProbeReply(payload)) } catch { outcome = .failure(error) }
@@ -1252,7 +1345,8 @@ final class IOSAppModel {
       try await vpn.refreshProvider()
       guard vpn.connected, vpn.provider["state"] as? String == "connected", vpn.provider["instanceID"] as? String == instance,
             vpn.provider["generation"] as? UInt64 == generation, vpn.provider["configurationDigest"] as? String == digest,
-            vpn.provider["resourceRecoveryRequired"] as? Bool != true, vpn.savedPlan == savedPlan else { throw AutomationFailure.staleContext }
+            vpn.provider["resourceRecoveryRequired"] as? Bool != true, vpn.savedPlan == savedPlan,
+            AutomationPolicy.coreOn(vpn.provider["failover"] as? [String: Any], server: reference) else { throw AutomationFailure.staleContext }
       return try outcome.get()
     } else {
       guard !vpn.active else { throw IOSAppError.busy }
@@ -1290,13 +1384,17 @@ final class IOSAppModel {
   private func saveEpisode() throws { try write(recovery.episode, name: "ios-recovery.json") }
 
   private func requireRecoveryPolicy(_ node: ServerNode) throws {
+    try requireRecoveryPolicy(nodeID: node.id, subscriptionID: node.subscriptionID)
+  }
+
+  private func requireRecoveryPolicy(nodeID: String, subscriptionID: String) throws {
     guard settings.includeAllNetworks, settings.excludedRoutes.isEmpty,
           Set(settings.includedRoutes) == Set(["0.0.0.0/0", "::/0"]) else { throw AutomationFailure.unsupportedPolicy }
     let store = try catalog()
-    if let route = try store.routing.runtimeProbeConfiguration(subscriptionID: node.subscriptionID).routes {
+    if let route = try store.routing.runtimeProbeConfiguration(subscriptionID: subscriptionID).routes {
       guard route["fallbackAction"] as? String == "proxy", (route["rules"] as? [[String: Any]] ?? []).isEmpty else { throw AutomationFailure.unsupportedPolicy }
     }
-    let config = try store.outbound(nodeID: node.id)
+    let config = try store.outbound(nodeID: nodeID)
     if let rules = (config["routing"] as? [String: Any])?["rules"] as? [Any], !rules.isEmpty { throw AutomationFailure.unsupportedPolicy }
   }
 
@@ -1457,6 +1555,72 @@ final class IOSAppModel {
     }
   }
 
+  /// What recovery may use decides the servers the extension's core moves between by itself (the plan's `failover`):
+  /// after a change of it, or of the servers themselves, a connected tunnel takes its new plan by a live switch, as a
+  /// change of server is, and a plan On Demand waits with is saved again. A tunnel that does not take the plan keeps
+  /// the servers its core had, so it is offered the plan again, a minute apart, until it has it. `automatic`: as
+  /// the command the change came with, since leaving the screen ends only the app's own work.
+  func applyRecoveryPlan(automatic: Bool = true) async {
+    let now = ProcessInfo.processInfo.systemUptime
+    guard recoveryPlanStale, !applyingRecoveryPlan, loaded, !busy, vpn.connected || !vpn.active, now >= recoveryPlanRetryAt else { return }
+    // A tunnel that is down and not waiting is started with a plan made then.
+    guard vpn.connected || onDemandWaiting else { recoveryPlanStale = false; recoveryEdited = false; return }
+    applyingRecoveryPlan = true
+    defer { applyingRecoveryPlan = false }
+    let change = recoveryPlanChange
+    if await perform(automatic: automatic, reportError: false, { try await self.changingTunnel { [self] in try await synchronize() } }) {
+      if recoveryPlanChange == change { recoveryPlanStale = false; recoveryEdited = false }
+    } else {
+      recoveryPlanRetryAt = now + 60
+    }
+  }
+
+  /// The selection follows the extension's core: the server it moved new connections to becomes the selected one,
+  /// as after a failover by restart, so that the next start begins from a server that works. Nothing restarts: the
+  /// extension takes that server's plan for the core it runs. One that refuses keeps the selection and the plan,
+  /// and is asked again after a minute or once its core moved again. A follow that failed otherwise (no answer
+  /// that tells, or the plan or the selection not saved) is tried again shortly: the extension may run that
+  /// server's plan by then, which the next try finds taken and finishes.
+  func followCore() async {
+    let config = preferences.automation
+    guard loaded, config.enabled, config.policy != .fixed, commands.intent == .connected, !busy, vpn.providerReady,
+          let store, let current = selectedID,
+          let active = (vpn.provider["failover"] as? [String: Any])?["active"] as? String,
+          let own = try? store.outboundRef(nodeID: current), active != own,
+          let id = try? store.nodeID(secretRef: active), config.nodeIDs.contains(id) else { return }
+    let move = "\(vpn.provider["instanceID"] as? String ?? ""):\(vpn.provider["generation"] as? UInt64 ?? 0) \(active)"
+    let now = ProcessInfo.processInfo.systemUptime
+    if let held = coreHold, held.move == move, now < held.until { return }
+    await perform(automatic: true, reportError: false) {
+      try await self.changingTunnel { [self] in
+        let plan = try await makePlan(nodeID: id)
+        try store.beginSelectionPublication()
+        // Whether the extension runs this plan (true) or the one it had (false); nil while it did not say.
+        var adopted: Bool?
+        do {
+          adopted = try await vpn.adoptPlan(plan)
+          guard adopted == true else { throw IOSAppError.switchFailed }
+          try await vpn.persist(plan, settings: settings, allowOnDemand: commands.intent == .connected)
+          try store.finishSelectionPublication(nodeID: id)
+        } catch {
+          // The catalog did not change, so this only closes the journal: the selection stays, and so does the
+          // core, which runs on. After a refusal it runs the saved plan, and nothing is left to settle. After
+          // any other failure it may run this plan while the selection, or the saved plan, is the old one: no
+          // check counts for the selected server meanwhile (coreReply), and the move is followed again.
+          try store.rollbackPublication()
+          coreHold = (move, now + (adopted == false ? 60 : 10))
+          throw error
+        }
+        coreHold = nil
+        reload()
+        // The retries that waited were the old server's (AutomationPolicy.followed).
+        recovery.followed(now: ProcessInfo.processInfo.systemUptime)
+        try? saveEpisode()
+        recoveryStatus = String(localized: "Recovered")
+      }
+    }
+  }
+
   /// The server a restart for a stall counts for: the node and its configuration revision.
   private func stallServer(_ node: ServerNode) -> String { "\(node.id):\(node.revision)" }
 
@@ -1536,6 +1700,13 @@ final class IOSAppModel {
           self.recovery.scheduleHealth(now: now, jitter: 0); return
         }
         let confirmedFailure = self.recovery.failedHealth(failure)
+        // The extension's core leaves a failed server by itself while it has one to move to (the check read
+        // its state just now): this check only reports, and restarts nothing. Not a third in a row
+        // (AutomationPolicy.leftToCore), which is recovery's as without such a core.
+        if AutomationPolicy.leftToCore(failure, confirmed: confirmedFailure, failover: self.vpn.provider["failover"] as? [String: Any]) {
+          self.recoveryStatus = String(localized: "Server not answering; moving to a backup")
+          self.recovery.scheduleHealth(now: now, jitter: 0); return
+        }
         if retry || confirmedFailure || failure == .providerFailure {
           if config.policy != .fixed && confirmedFailure {
             for id in self.recovery.recoveryCandidates(policy: config.policy, order: self.recoveryOrder(current: node.id), current: node.id, now: now) {

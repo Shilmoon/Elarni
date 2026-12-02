@@ -15,6 +15,7 @@ import (
 	"github.com/xtls/libxray/share"
 	"github.com/xtls/libxray/xray"
 	"github.com/xtls/xray-core/common/flightrecorder"
+	"github.com/xtls/xray-core/common/log"
 	"github.com/xtls/xray-core/common/probe"
 	"github.com/xtls/xray-core/transport/internet"
 )
@@ -200,6 +201,12 @@ func InvokeRequest(request LibXrayInvokeRequest) string {
 		// The Apple path monitor: sockets would now leave through another interface.
 		internet.SocketPathChanged()
 		return encodeInvokeNoDataResponse(nil)
+	case LibXrayMethodReadFailover:
+		response := &ReadFailoverResponse{}
+		if status, running := xray.ReadFailover(); running {
+			response.Running, response.Status = true, &status
+		}
+		return encodeInvokeResponse(response, nil)
 	default:
 		return encodeInvokeResponse(nil, errors.New("unknown method"))
 	}
@@ -520,5 +527,13 @@ func invokeRunXrayFromJSON(payload json.RawMessage) string {
 		return encodeInvokeNoDataResponse(err)
 	}
 	err = xray.RunXrayFromJSON(request.ConfigJSON)
+	if err == nil && request.Failover != nil {
+		// A selector the core cannot take costs the tunnel nothing but the failover: a line says
+		// why, and the app, which then reads no status, changes servers as it did before.
+		if refused := xray.StartFailover(*request.Failover); refused != nil {
+			log.Record(&log.GeneralMessage{Severity: log.Severity_Warning,
+				Content: "The core does not change servers by itself: " + refused.Error()})
+		}
+	}
 	return encodeInvokeNoDataResponse(err)
 }

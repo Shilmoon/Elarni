@@ -4212,3 +4212,619 @@ fn tls_fingerprint_override_covers_profile_backups_and_per_app_servers() {
         ["app.example.com", "backup.example.com", "edge.example.com"]
     );
 }
+
+fn failover_runtime(servers: Value) -> RuntimeOptions {
+    serde_json::from_value(json!({"failoverServers": servers})).unwrap()
+}
+
+/// The compiled config and what the compile says of its failover, with the hosts it must reach.
+fn compile_failover(
+    profile: Value,
+    runtime: &RuntimeOptions,
+) -> (Value, Option<Value>, Vec<String>) {
+    let compiled = compile_profile(
+        profile,
+        None,
+        1080,
+        PacketBackend::NativeTun2Proxy,
+        1500,
+        runtime,
+        None,
+    )
+    .unwrap();
+    (
+        serde_json::from_slice(&compiled.config).unwrap(),
+        compiled
+            .failover
+            .map(|failover| serde_json::to_value(failover).unwrap()),
+        compiled
+            .endpoints
+            .iter()
+            .filter(|endpoint| endpoint.physical)
+            .map(|endpoint| endpoint.host.clone())
+            .collect(),
+    )
+}
+
+fn fallback_rules(config: &Value) -> Vec<&Value> {
+    config["routing"]["rules"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|rule| rule.get("fallback").is_some())
+        .collect()
+}
+
+fn failover_tags(failover: &Option<Value>) -> Vec<String> {
+    failover.as_ref().unwrap()["members"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .skip(1)
+        .map(|member| member["tag"].as_str().unwrap().to_owned())
+        .collect()
+}
+
+// The servers that stand in for the first outbound are outbounds of their own, and a balancer
+// that holds only the first outbound takes what went to it: the core moves that balancer to a
+// backup when the server fails (libXray's failover.go), with no restart.
+#[test]
+fn failover_servers_stand_behind_a_balancer_that_holds_the_first_outbound() {
+    let runtime = failover_runtime(json!([
+        {"outbounds": [node("b", "b.example.com"), {"tag": "direct", "protocol": "freedom", "settings": {}}]},
+        node("c", "c.example.com"),
+    ]));
+    let (config, failover, hosts) = compile_failover(
+        json!({"outbounds": [node("proxy", "a.example.com")]}),
+        &runtime,
+    );
+    let tags = failover_tags(&failover);
+    let failover = failover.unwrap();
+    assert_eq!(failover["balancer"], "elarni-failover");
+    assert_eq!(
+        failover["members"],
+        json!([{"tag": "proxy"}, {"tag": tags[0], "server": 0}, {"tag": tags[1], "server": 1}])
+    );
+    let outbounds = config["outbounds"].as_array().unwrap();
+    assert_eq!(outbounds[0]["tag"], "proxy");
+    for (tag, address) in tags.iter().zip(["b.example.com", "c.example.com"]) {
+        let name = tag.strip_prefix("elarni-failover-").unwrap();
+        assert!(
+            name.len() == 16 && name.chars().all(|digit| digit.is_ascii_hexdigit()),
+            "{tag}"
+        );
+        let outbound: Vec<&Value> = outbounds
+            .iter()
+            .filter(|outbound| outbound["tag"] == tag.as_str())
+            .collect();
+        assert_eq!(outbound.len(), 1, "{tag}");
+        assert_eq!(outbound[0]["settings"]["address"], address);
+        assert_eq!(outbound[0]["protocol"], "vless");
+    }
+    // The backup's profile gave its first outbound only.
+    assert!(outbounds.iter().all(|outbound| outbound["tag"] != "direct"));
+    assert_eq!(
+        config["routing"]["balancers"],
+        json!([{"tag": "elarni-failover", "selector": ["elarni-exact:proxy"]}])
+    );
+    assert_eq!(
+        fallback_rules(&config),
+        [
+            &json!({"type": "field", "network": "tcp,udp", "balancerTag": "elarni-failover", "fallback": true})
+        ]
+    );
+    // Every server's address is resolved before the start, the backups' too.
+    for host in ["a.example.com", "b.example.com", "c.example.com"] {
+        assert!(hosts.iter().any(|known| known == host), "{host}: {hosts:?}");
+    }
+}
+
+#[test]
+fn a_profile_without_failover_servers_compiles_as_it_did() {
+    let (config, failover, _) = compile_failover(
+        json!({"outbounds": [node("proxy", "a.example.com")]}),
+        &RuntimeOptions::default(),
+    );
+    assert!(failover.is_none());
+    assert!(config["routing"].get("balancers").is_none());
+    assert_eq!(
+        fallback_rules(&config),
+        [&json!({"type": "field", "network": "tcp,udp", "outboundTag": "proxy", "fallback": true})]
+    );
+}
+
+// A server that cannot stand in is left out, and the others keep their place in the list the
+// apps gave: the first outbound itself, a server listed twice, one that dials through another
+// outbound, and what is no client at all. A broken backup never keeps the server from starting.
+#[test]
+fn failover_leaves_out_the_servers_that_cannot_stand_in() {
+    let profile = json!({"outbounds": [node("proxy", "a.example.com")]});
+    let mut chained = node("hop", "hop.example.com");
+    chained["streamSettings"]["sockopt"] = json!({"dialerProxy": "direct"});
+    let mut legacy_chain = node("legacy", "legacy.example.com");
+    legacy_chain["proxySettings"] = json!({"tag": "direct"});
+    let direct = json!({"tag": "direct", "protocol": "freedom", "settings": {}});
+    let unusable = json!([
+        node("same", "a.example.com"),
+        {"outbounds": [chained, direct]},
+        {"outbounds": [legacy_chain, direct]},
+        {"outbounds": []},
+        "text",
+        direct,
+        {"outbounds": [node("x", "x.example.com"), node("x", "y.example.com")],
+            "elarniGroups": [{"name": "missing", "type": "select", "options": ["x"], "selected": "x"}]},
+    ]);
+    let mut servers = unusable.as_array().unwrap().clone();
+    servers.push(node("b", "b.example.com"));
+    servers.push(node("again", "b.example.com"));
+    let (config, failover, _) =
+        compile_failover(profile.clone(), &failover_runtime(json!(servers)));
+    let tags = failover_tags(&failover);
+    assert_eq!(
+        failover.unwrap()["members"],
+        json!([{"tag": "proxy"}, {"tag": tags[0], "server": 7}])
+    );
+    let addresses: Vec<&str> = config["outbounds"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|outbound| outbound["protocol"] == "vless")
+        .map(|outbound| outbound["settings"]["address"].as_str().unwrap())
+        .collect();
+    assert_eq!(addresses, ["a.example.com", "b.example.com"]);
+    // With no server that can stand in there is no failover, and the config is the one without.
+    let (alone, failover, _) = compile_failover(profile.clone(), &failover_runtime(unusable));
+    assert!(failover.is_none());
+    assert_eq!(
+        alone,
+        compile_failover(profile, &RuntimeOptions::default()).0
+    );
+    // Nothing stands in for a first outbound that is no server.
+    let (_, failover, _) = compile_failover(
+        json!({"outbounds": [{"tag": "direct", "protocol": "freedom", "settings": {}}, node("proxy", "a.example.com")]}),
+        &failover_runtime(json!([node("b", "b.example.com")])),
+    );
+    assert!(failover.is_none());
+}
+
+// The tunnel that runs is the first outbound's: its DNS, its rules. A server whose own profile
+// says otherwise of these does not stand in: behind this tunnel it would run under rules that
+// are not its own, and the app's selection, once it follows the core there, would name a tunnel
+// that a restart changes. The app changes to such a server by a restart, as it did. Names and
+// the addresses of hosts may differ: a profile's servers are not its rules.
+#[test]
+fn a_backup_whose_profile_has_other_rules_is_left_out() {
+    let rules = json!({"domainStrategy": "IPIfNonMatch", "rules": [
+        {"type": "field", "domain": ["domain:example.org"], "outboundTag": "direct"}]});
+    let profile = |name: &str, host: &str, dns: &str, rules: &Value| {
+        json!({"remarks": name,
+            "outbounds": [node("proxy", host), {"tag": "direct", "protocol": "freedom", "settings": {}}],
+            "dns": {"servers": [dns], "hosts": {format!("full:{host}"): "127.0.0.9"}},
+            "routing": rules})
+    };
+    let servers = json!([
+        profile("other dns", "c.example.com", "8.8.8.8", &rules),
+        profile(
+            "other rules",
+            "d.example.com",
+            "1.1.1.1",
+            &json!({"rules": []})
+        ),
+        node("bare", "e.example.com"),
+        profile("same", "b.example.com", "1.1.1.1", &rules),
+    ]);
+    let (config, failover, _) = compile_failover(
+        profile("first", "a.example.com", "1.1.1.1", &rules),
+        &failover_runtime(servers.clone()),
+    );
+    let tags = failover_tags(&failover);
+    assert_eq!(
+        failover.unwrap()["members"],
+        json!([{"tag": "proxy"}, {"tag": tags[0], "server": 3}])
+    );
+    let addresses: Vec<&str> = config["outbounds"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|outbound| outbound["protocol"] == "vless")
+        .map(|outbound| outbound["settings"]["address"].as_str().unwrap())
+        .collect();
+    assert_eq!(addresses, ["a.example.com", "b.example.com"]);
+    // Behind a server whose profile says nothing of them, only servers that say nothing.
+    let (_, failover, _) = compile_failover(
+        json!({"outbounds": [node("proxy", "a.example.com")]}),
+        &failover_runtime(servers),
+    );
+    let tags = failover_tags(&failover);
+    assert_eq!(
+        failover.unwrap()["members"],
+        json!([{"tag": "proxy"}, {"tag": tags[0], "server": 2}])
+    );
+}
+
+// A profile's rules name its other outbounds, and what stands behind a name is part of the rule:
+// the same rule to "special" sends a connection out directly in one profile and drops it in
+// another. A backup stands in only when those outbounds are the first outbound's profile's too,
+// and when its own server has the tag the rules name.
+#[test]
+fn a_backup_whose_rules_lead_to_other_outbounds_is_left_out() {
+    let profile = |first: &str, host: &str, special: &str| {
+        json!({"outbounds": [node(first, host), {"tag": "special", "protocol": special, "settings": {}}],
+            "routing": {"rules": [
+                {"type": "field", "domain": ["full:localhost"], "outboundTag": "special"},
+                {"type": "field", "domain": ["domain:example.org"], "outboundTag": "proxy"}]}})
+    };
+    let (_, failover, _) = compile_failover(
+        profile("proxy", "a.example.com", "freedom"),
+        &failover_runtime(json!([
+            profile("proxy", "b.example.com", "blackhole"),
+            profile("main", "c.example.com", "freedom"),
+            profile("proxy", "d.example.com", "freedom"),
+        ])),
+    );
+    let tags = failover_tags(&failover);
+    assert_eq!(
+        failover.unwrap()["members"],
+        json!([{"tag": "proxy"}, {"tag": tags[0], "server": 2}])
+    );
+    // Nothing names the first outbound in a profile that has no rules: its tag is only a name.
+    // Nor its other outbounds: everything leaves by the first one.
+    let plain = |first: &str, host: &str, other: &str| {
+        json!({"outbounds": [node(first, host), {"tag": "special", "protocol": other, "settings": {}}],
+            "dns": {"servers": ["1.1.1.1"]}})
+    };
+    let (_, failover, _) = compile_failover(
+        plain("proxy", "a.example.com", "freedom"),
+        &failover_runtime(json!([plain("main", "b.example.com", "blackhole")])),
+    );
+    assert_eq!(failover_tags(&failover).len(), 1);
+}
+
+// A profile's hosts answer the apps too: a name it blocks or sends elsewhere is its DNS, as its
+// servers are. Only what the hosts say of the two servers' own names may differ, with the names
+// those lead through: that is each server's address, kept for it.
+#[test]
+fn a_backup_whose_hosts_answer_the_apps_differently_is_left_out() {
+    let profile = |host: &str, hosts: Value| json!({"outbounds": [node("proxy", host)], "dns": {"hosts": hosts}});
+    let (config, failover, _) = compile_failover(
+        profile(
+            "a.example.com",
+            json!({"full:service.test": "127.0.0.1", "a.example.com": "127.0.0.5"}),
+        ),
+        &failover_runtime(json!([
+            profile(
+                "b.example.com",
+                json!({"full:service.test": "127.0.0.2", "b.example.com": "127.0.0.6"})
+            ),
+            profile("c.example.com", json!({"c.example.com": "127.0.0.7"})),
+            profile(
+                "d.example.com",
+                json!({"full:service.test": "127.0.0.1", "ads.example.com": "127.0.0.1"})
+            ),
+            // A list of both servers' addresses.
+            profile(
+                "e.example.com",
+                json!({"full:service.test": "127.0.0.1", "a.example.com": "127.0.0.5", "e.example.com": "127.0.0.9"}),
+            ),
+            profile(
+                "f.example.com",
+                json!({"full:service.test": "127.0.0.1", "F.example.com": "alias.test", "full:alias.test": ["127.0.0.8"]}),
+            ),
+        ])),
+    );
+    let tags = failover_tags(&failover);
+    assert_eq!(
+        failover.unwrap()["members"],
+        json!([{"tag": "proxy"}, {"tag": tags[0], "server": 3}, {"tag": tags[1], "server": 4}])
+    );
+    assert_eq!(config["dns"]["hosts"]["full:service.test"], "127.0.0.1");
+    assert_eq!(
+        config["dns"]["hosts"]["f.example.com"],
+        json!(["127.0.0.8"])
+    );
+}
+
+// A backup's outbound is named after its settings without their secrets, as a per-app server's
+// is: the running tunnel takes a routing change without a restart only while every outbound it
+// keeps has the tag and settings it had, whatever the order of the backups.
+#[test]
+fn failover_outbounds_are_named_after_their_settings() {
+    let profile = json!({"outbounds": [node("proxy", "a.example.com")]});
+    let tags = |servers: Value| {
+        failover_tags(&compile_failover(profile.clone(), &failover_runtime(servers)).1)
+    };
+    let (b, c) = (node("b", "b.example.com"), node("c", "c.example.com"));
+    let ordered = tags(json!([b, c]));
+    assert_ne!(ordered[0], ordered[1]);
+    assert_eq!(
+        tags(json!([c, b])),
+        [ordered[1].clone(), ordered[0].clone()]
+    );
+    // The node's own tag is not part of the name.
+    assert_eq!(
+        tags(json!([node("renamed", "b.example.com")])),
+        ordered[..1]
+    );
+    // Two servers that differ only in a secret are two servers, and no name tells the secret.
+    let mut other = b.clone();
+    other["settings"]["id"] = json!("00000000-0000-4000-8000-000000000002");
+    assert_eq!(
+        tags(json!([b, other])),
+        [ordered[0].clone(), format!("{}-1", ordered[0])]
+    );
+    // Only so many stand in; the apps read which from the members.
+    let many: Vec<Value> = (0..12)
+        .map(|index| node("n", &format!("n{index}.example.com")))
+        .collect();
+    assert_eq!(tags(json!(many)).len(), 8);
+}
+
+// A provider's own rules that name the first outbound follow the failover too, and its balancers
+// and observatory see none of the backups. A provider balancer may have the name Elarni would use.
+#[test]
+fn provider_rules_to_the_first_outbound_follow_the_failover() {
+    let profile = json!({"outbounds": [node("proxy", "a.example.com"), node("other", "o.example.com"),
+            {"tag": "direct", "protocol": "freedom", "settings": {}}],
+        "routing": {"rules": [
+            {"type": "field", "domain": ["full:one.example.com"], "outboundTag": "proxy"},
+            {"type": "field", "domain": ["full:two.example.com"], "outboundTag": "direct"}],
+            "balancers": [{"tag": "elarni-failover", "selector": [""]}]},
+        "observatory": {"subjectSelector": [""], "probeURL": "https://probe.example.com"}});
+    // The provider's other server, under the same rules and the outbounds they name: only such a
+    // one stands in.
+    let mut backup = profile.clone();
+    backup["outbounds"][0] = node("proxy", "b.example.com");
+    let (config, failover, _) = compile_failover(profile, &failover_runtime(json!([backup])));
+    let failover = failover.unwrap();
+    let balancer = failover["balancer"].as_str().unwrap();
+    assert_ne!(balancer, "elarni-failover");
+    assert_eq!(failover["members"][0], json!({"tag": "proxy"}));
+    let provider = json!([
+        "elarni-exact:direct",
+        "elarni-exact:other",
+        "elarni-exact:proxy"
+    ]);
+    assert_eq!(
+        config["routing"]["balancers"],
+        json!([{"tag": "elarni-failover", "selector": provider},
+            {"tag": balancer, "selector": ["elarni-exact:proxy"]}])
+    );
+    assert_eq!(config["observatory"]["subjectSelector"], provider);
+    let rule = |domain: &str| {
+        config["routing"]["rules"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|rule| rule["domain"] == json!([domain]))
+            .unwrap()
+            .clone()
+    };
+    assert_eq!(
+        rule("full:one.example.com"),
+        json!({"type": "field", "domain": ["full:one.example.com"], "balancerTag": balancer})
+    );
+    assert_eq!(rule("full:two.example.com")["outboundTag"], "direct");
+    assert_eq!(fallback_rules(&config)[0]["balancerTag"], balancer);
+}
+
+// A profile whose own rules choose among its servers gets no failover from the core: a rule to a
+// balancer, or to a server that is not the first outbound. The core moves only what goes to the
+// first outbound, so it would report a backup the traffic of such a rule never reaches, and the
+// app, which leaves a failed server to a core that selects, would stay on it.
+#[test]
+fn a_profile_that_chooses_among_its_servers_gets_no_failover() {
+    let outbounds = json!([node("proxy", "a.example.com"), node("other", "o.example.com"),
+        {"tag": "direct", "protocol": "freedom", "settings": {}}]);
+    let runtime = failover_runtime(json!([node("b", "b.example.com")]));
+    for rule in [
+        json!({"type": "field", "network": "tcp,udp", "balancerTag": "servers"}),
+        json!({"type": "field", "domain": ["full:two.example.com"], "outboundTag": "other"}),
+    ] {
+        let profile = json!({"outbounds": outbounds, "routing": {"rules": [rule],
+            "balancers": [{"tag": "servers", "selector": ["proxy"]}]}});
+        let (config, failover, hosts) = compile_failover(profile.clone(), &runtime);
+        assert!(failover.is_none(), "{rule}");
+        assert!(!hosts.contains(&"b.example.com".to_owned()), "{rule}");
+        assert_eq!(
+            config,
+            compile_failover(profile, &RuntimeOptions::default()).0,
+            "{rule}"
+        );
+    }
+}
+
+// A backup that names no server is left out as the others that cannot stand in are: the profile
+// of the first outbound compiles, and the backups after it keep their place.
+#[test]
+fn a_backup_that_names_no_server_is_left_out() {
+    let mut nested = node("d", "d.example.com");
+    nested["streamSettings"] = json!({"network": "xhttp", "xhttpSettings": {"extra": {
+        "downloadSettings": {"address": "x.example.com", "port": 443, "network": "xhttp",
+            "xhttpSettings": {"extra": {"downloadSettings": {"address": "y.example.com", "port": 443}}}}}}});
+    let (config, failover, hosts) = compile_failover(
+        json!({"outbounds": [{"tag": "proxy", "protocol": "socks", "settings": {"address": "a.example.com", "port": 1080}}]}),
+        &failover_runtime(json!([
+            {"tag": "s", "protocol": "socks", "settings": {}},
+            {"tag": "v", "protocol": "vless", "settings": {"vnext": []}},
+            {"tag": "w", "protocol": "wireguard", "settings": {"peers": [{"endpoint": "w.example.com"}]}},
+            nested,
+            node("b", "b.example.com"),
+        ])),
+    );
+    let tags = failover_tags(&failover);
+    assert_eq!(
+        failover.unwrap()["members"],
+        json!([{"tag": "proxy"}, {"tag": tags[0], "server": 4}])
+    );
+    assert_eq!(hosts, ["a.example.com", "b.example.com"]);
+    assert_eq!(
+        config["outbounds"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|outbound| matches!(
+                outbound["protocol"].as_str(),
+                Some("socks" | "vless" | "wireguard")
+            ))
+            .count(),
+        2
+    );
+}
+
+// A backup that is a profile keeps the address its own hosts give its server, which may have no
+// other: the name is looked up there as when that profile runs alone. The names that lead there
+// stay out of the tunnel's hosts, and what the first outbound's profile says of the name stands.
+#[test]
+fn a_backup_keeps_the_address_its_own_hosts_give_its_server() {
+    let backup = json!({"outbounds": [node("b", "Backup.Invalid")],
+        "dns": {"hosts": {"full:backup.invalid": "alias.invalid", "alias.invalid": ["127.0.0.2"]}}});
+    let addresses = |profile: Value| {
+        let compiled = compile_profile(
+            profile,
+            None,
+            1080,
+            PacketBackend::NativeTun2Proxy,
+            1500,
+            &failover_runtime(json!([backup])),
+            None,
+        )
+        .unwrap();
+        let config: Value = serde_json::from_slice(&compiled.config).unwrap();
+        let of = |endpoints: &[crate::profile::ProfileEndpoint]| {
+            endpoints
+                .iter()
+                .find(|endpoint| endpoint.host == "Backup.Invalid")
+                .unwrap()
+                .addresses
+                .clone()
+        };
+        let found = of(&compiled.endpoints);
+        // What the apps read from the config says the same.
+        assert_eq!(
+            of(&crate::profile::profile_endpoints(&config).unwrap()),
+            found
+        );
+        (found, config["dns"]["hosts"].clone())
+    };
+    let (found, hosts) = addresses(json!({"outbounds": [node("proxy", "a.example.com")]}));
+    assert_eq!(found, ["127.0.0.2"]);
+    assert_eq!(hosts["backup.invalid"], json!(["127.0.0.2"]));
+    assert!(hosts.get("alias.invalid").is_none(), "{hosts}");
+    let (found, hosts) = addresses(json!({"outbounds": [node("proxy", "a.example.com")],
+        "dns": {"hosts": {"full:backup.invalid": "127.0.0.9"}}}));
+    assert_eq!(found, ["127.0.0.9"]);
+    assert!(hosts.get("backup.invalid").is_none(), "{hosts}");
+}
+
+// A backup connects as the first outbound does: the same hello, fragments and mux.
+#[test]
+fn failover_servers_take_the_runtime_settings_of_the_first_outbound() {
+    let mut runtime = failover_runtime(json!([node("b", "b.example.com")]));
+    runtime.fragmentation_enabled = true;
+    runtime.mux_enabled = true;
+    runtime.tls_fingerprint = crate::model::TlsFingerprint::Firefox;
+    let (config, failover, _) = compile_failover(
+        json!({"outbounds": [node("proxy", "a.example.com")]}),
+        &runtime,
+    );
+    let tags = failover_tags(&failover);
+    let outbounds = config["outbounds"].as_array().unwrap();
+    let tagged = |tag: &str| {
+        outbounds
+            .iter()
+            .find(|outbound| outbound["tag"] == tag)
+            .unwrap()
+    };
+    let (first, backup) = (tagged("proxy"), tagged(&tags[0]));
+    for outbound in [first, backup] {
+        assert_eq!(
+            outbound["streamSettings"]["tlsSettings"]["fingerprint"], "firefox",
+            "{}",
+            outbound["tag"]
+        );
+        let fragment = outbound["streamSettings"]["sockopt"]["dialerProxy"]
+            .as_str()
+            .unwrap();
+        assert!(fragment.starts_with("elarni-fragment-"), "{fragment}");
+        assert_eq!(tagged(fragment)["protocol"], "freedom");
+    }
+    assert_eq!(backup["mux"], first["mux"]);
+    assert!(first["mux"]["enabled"] == true, "{}", first["mux"]);
+    assert_ne!(
+        first["streamSettings"]["sockopt"]["dialerProxy"],
+        backup["streamSettings"]["sockopt"]["dialerProxy"]
+    );
+}
+
+// A backup whose address does not resolve is closed and the others stand; without the first
+// outbound's address there is no start, as without failover.
+#[test]
+fn a_backup_without_an_address_is_closed_and_the_failover_stands() {
+    let (config, failover, _) = compile_failover(
+        json!({"outbounds": [node("proxy", "a.example.com")]}),
+        &failover_runtime(json!([
+            node("b", "b.example.com"),
+            node("c", "c.example.com")
+        ])),
+    );
+    let tags = failover_tags(&failover);
+    let prepare = |resolved: &[(&str, &str)], unavailable: &str| {
+        crate::profile::prepare_config(
+            config.clone(),
+            &resolved
+                .iter()
+                .map(|(host, address)| ((*host).to_owned(), (*address).to_owned()))
+                .collect(),
+            &[unavailable.to_owned()].into(),
+            true,
+            &Default::default(),
+        )
+    };
+    let prepared = prepare(
+        &[
+            ("a.example.com", "192.0.2.1"),
+            ("c.example.com", "192.0.2.3"),
+        ],
+        "b.example.com",
+    )
+    .unwrap();
+    let tagged = |tag: &str| {
+        prepared["outbounds"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|outbound| outbound["tag"] == tag)
+            .unwrap()
+    };
+    assert_eq!(tagged("proxy")["settings"]["address"], "192.0.2.1");
+    assert_eq!(tagged(&tags[0])["protocol"], "blackhole");
+    assert_eq!(tagged(&tags[1])["settings"]["address"], "192.0.2.3");
+    assert_eq!(
+        prepared["routing"]["balancers"],
+        config["routing"]["balancers"]
+    );
+    assert_eq!(fallback_rules(&prepared), fallback_rules(&config));
+    assert!(
+        prepare(
+            &[
+                ("b.example.com", "192.0.2.2"),
+                ("c.example.com", "192.0.2.3")
+            ],
+            "a.example.com"
+        )
+        .is_err()
+    );
+}
+
+// A backup carries its credentials; the options' debug text shows none of them.
+#[test]
+fn failover_servers_stay_out_of_the_debug_text() {
+    let runtime = failover_runtime(json!([node("b", "b.example.com")]));
+    let text = format!("{runtime:?}");
+    assert!(text.contains("failover_servers"), "{text}");
+    assert!(
+        !text.contains("00000000-0000-4000-8000-000000000001"),
+        "{text}"
+    );
+    assert!(!text.contains("b.example.com"), "{text}");
+}

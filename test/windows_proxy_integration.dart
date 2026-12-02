@@ -423,9 +423,13 @@ void main() {
     DateTime Function()? clock,
     Duration? refreshInterval,
     SystemProxySession? systemProxy,
+    // Most of these tests describe a change of servers by a restart; a test of
+    // the core's own failover asks for it.
+    bool coreFailover = false,
   }) {
     final created = DesktopProxy(
       corePath: corePath,
+      coreFailover: coreFailover,
       domainPath: domainPath,
       catalogIO: storage,
       replyTimeout: replyTimeout,
@@ -5896,103 +5900,112 @@ if tunnel: note('closed')
 
   // TSPU freezes an SNI after more than 3 near-simultaneous handshakes; count
   // what one Connect opens to its server (all candidates share one here).
-  for (final lowestLatency in [false, true])
-    test('a connect handshakes with its server a bounded number of times '
-        '(lowest latency: $lowestLatency)', () async {
-      await backend.dispose();
-      backend = createBackend(
-        automationProbeSeconds: 2,
-        livenessInterval: const Duration(minutes: 5),
-        livenessTargets: [
-          {
-            'id': 'fixture',
-            'url': 'http://127.0.0.1:${target.port}/fixture',
-            'expectedStatus': 200,
-            'expectedBody': body,
-          },
-        ],
-      );
-      final clock = Stopwatch()..start();
-      final handshakes = <int>[];
-      final peers = <Socket>{};
-      final relays = [
-        for (var i = 0; i < 3; i++)
-          await ServerSocket.bind(InternetAddress.loopbackIPv4, 0),
-      ];
-      for (final relay in relays) {
-        relay.listen((client) async {
-          handshakes.add(clock.elapsedMilliseconds);
-          peers.add(client);
-          final server = await Socket.connect(
-            '127.0.0.1',
-            Uri.parse(profile).port,
-          );
-          peers.add(server);
-          unawaited(
-            client
-                .cast<List<int>>()
-                .pipe(server)
-                .catchError((Object _) => server),
-          );
-          unawaited(
-            server
-                .cast<List<int>>()
-                .pipe(client)
-                .catchError((Object _) => client),
-          );
-        });
-      }
-      try {
-        final imported = await backend.control.importClientProfiles(
-          content: [
-            for (final (i, relay) in relays.indexed)
-              Uri.parse(
-                profile,
-              ).replace(port: relay.port, fragment: 'Server $i').toString(),
-          ].join('\n'),
+  for (final (lowestLatency, coreFailover) in [
+    (false, false),
+    (true, false),
+    // The core, given the backups, opens no connection of its own at a start.
+    (true, true),
+  ])
+    test(
+      'a connect handshakes with its server a bounded number of times '
+      '(lowest latency: $lowestLatency${coreFailover ? ', failover in the core' : ''})',
+      () async {
+        await backend.dispose();
+        backend = createBackend(
+          coreFailover: coreFailover,
+          automationProbeSeconds: 2,
+          livenessInterval: const Duration(minutes: 5),
+          livenessTargets: [
+            {
+              'id': 'fixture',
+              'url': 'http://127.0.0.1:${target.port}/fixture',
+              'expectedStatus': 200,
+              'expectedBody': body,
+            },
+          ],
         );
-        final group = imported.snapshot.subscriptions.single;
-        await backend.control.selectNode(group.nodes.first.id);
-        if (lowestLatency)
-          await backend.control.configureAutomation(
-            AutomationConfiguration(
-              enabled: true,
-              policy: AutomationSelectionPolicy.lowestLatency,
-              subscriptionId: group.id,
-              nodeIds: [for (final node in group.nodes) node.id],
-              targets: [
-                AutomationTarget(
-                  id: 'fixture',
-                  url: 'http://127.0.0.1:${target.port}/fixture',
-                  expectedStatus: 200,
-                  expectedBody: body,
-                ),
-              ],
-            ),
-          );
-        expect(await backend.control.connect(), 'connected');
-        for (var i = 0; i < 60; i++) {
-          if ((await backend.control.runtimeMetrics())['liveness'] != null)
-            break;
-          await Future<void>.delayed(const Duration(milliseconds: 250));
+        final clock = Stopwatch()..start();
+        final handshakes = <int>[];
+        final peers = <Socket>{};
+        final relays = [
+          for (var i = 0; i < 3; i++)
+            await ServerSocket.bind(InternetAddress.loopbackIPv4, 0),
+        ];
+        for (final relay in relays) {
+          relay.listen((client) async {
+            handshakes.add(clock.elapsedMilliseconds);
+            peers.add(client);
+            final server = await Socket.connect(
+              '127.0.0.1',
+              Uri.parse(profile).port,
+            );
+            peers.add(server);
+            unawaited(
+              client
+                  .cast<List<int>>()
+                  .pipe(server)
+                  .catchError((Object _) => server),
+            );
+            unawaited(
+              server
+                  .cast<List<int>>()
+                  .pipe(client)
+                  .catchError((Object _) => client),
+            );
+          });
         }
-        expect((await backend.control.runtimeMetrics())['liveness'], 'ok');
-        await Future<void>.delayed(const Duration(seconds: 1));
-        // The connection itself opens only when traffic passes; automation adds a
-        // health check and three sequential samples per candidate.
-        expect(
-          handshakes,
-          hasLength(lessThanOrEqualTo(lowestLatency ? 2 + 3 * 3 : 1)),
-        );
-        // TSPU counts handshakes under ~50 ms apart; never three in one window.
-        for (var i = 2; i < handshakes.length; i++)
-          expect(handshakes[i] - handshakes[i - 2], greaterThanOrEqualTo(50));
-        await backend.control.disconnect();
-      } finally {
-        for (final peer in peers) peer.destroy();
-        for (final relay in relays) await relay.close();
-      }
-    });
+        try {
+          final imported = await backend.control.importClientProfiles(
+            content: [
+              for (final (i, relay) in relays.indexed)
+                Uri.parse(
+                  profile,
+                ).replace(port: relay.port, fragment: 'Server $i').toString(),
+            ].join('\n'),
+          );
+          final group = imported.snapshot.subscriptions.single;
+          await backend.control.selectNode(group.nodes.first.id);
+          if (lowestLatency)
+            await backend.control.configureAutomation(
+              AutomationConfiguration(
+                enabled: true,
+                policy: AutomationSelectionPolicy.lowestLatency,
+                subscriptionId: group.id,
+                nodeIds: [for (final node in group.nodes) node.id],
+                targets: [
+                  AutomationTarget(
+                    id: 'fixture',
+                    url: 'http://127.0.0.1:${target.port}/fixture',
+                    expectedStatus: 200,
+                    expectedBody: body,
+                  ),
+                ],
+              ),
+            );
+          expect(await backend.control.connect(), 'connected');
+          for (var i = 0; i < 60; i++) {
+            if ((await backend.control.runtimeMetrics())['liveness'] != null)
+              break;
+            await Future<void>.delayed(const Duration(milliseconds: 250));
+          }
+          expect((await backend.control.runtimeMetrics())['liveness'], 'ok');
+          await Future<void>.delayed(const Duration(seconds: 1));
+          // The connection itself opens only when traffic passes; automation adds a
+          // health check and three sequential samples per candidate.
+          expect(
+            handshakes,
+            hasLength(lessThanOrEqualTo(lowestLatency ? 2 + 3 * 3 : 1)),
+          );
+          // TSPU counts handshakes under ~50 ms apart; never three in one window.
+          for (var i = 2; i < handshakes.length; i++)
+            expect(handshakes[i] - handshakes[i - 2], greaterThanOrEqualTo(50));
+          await backend.control.disconnect();
+        } finally {
+          for (final peer in peers) peer.destroy();
+          for (final relay in relays) await relay.close();
+        }
+      },
+    );
 
   for (final (warmCache, across) in [
     (true, false),
@@ -6358,6 +6371,390 @@ if tunnel: note('closed')
       }
     },
     timeout: const Timeout(Duration(seconds: 90)),
+  );
+
+  // Where the core holds the backups and moves by itself, the same round
+  // costs no start of a core, and the selection follows the core.
+  test(
+    'failover in the core passes the dead backups without starting again',
+    () async {
+      await backend.dispose();
+      final check = {
+        'id': 'fixture',
+        'url': 'http://127.0.0.1:${target.port}/fixture',
+        'expectedStatus': 200,
+        'expectedBody': body,
+      };
+      backend = createBackend(
+        coreFailover: true,
+        automationProbeSeconds: 2,
+        automationRetrySeconds: 1,
+        livenessInterval: const Duration(minutes: 5),
+        livenessTargets: [check],
+      );
+      // The primary accepts connections and passes nothing.
+      final relay = await ServerSocket.bind(InternetAddress.loopbackIPv4, 0);
+      final peers = <Socket>{};
+      relay.listen(peers.add);
+      try {
+        String server(int port, String name) =>
+            Uri.parse(profile).replace(port: port, fragment: name).toString();
+        // Nothing listens on ports 1 and 2.
+        final imported = await backend.control.importClientProfiles(
+          content: [
+            server(relay.port, 'Primary'),
+            server(1, 'Dead 1'),
+            server(2, 'Dead 2'),
+            profile,
+          ].join('\n'),
+        );
+        final group = imported.snapshot.subscriptions.single;
+        String id(String name) =>
+            group.nodes.singleWhere((node) => node.name == name).id;
+        const names = ['Primary', 'Dead 1', 'Dead 2', 'Fixture'];
+        await backend.control.selectNode(id('Primary'));
+        await backend.control.configureAutomation(
+          AutomationConfiguration(
+            enabled: true,
+            policy: AutomationSelectionPolicy.orderedFallback,
+            subscriptionId: group.id,
+            nodeIds: [for (final name in names) id(name)],
+            targets: [
+              AutomationTarget(
+                id: 'fixture',
+                url: check['url']! as String,
+                expectedStatus: 200,
+                expectedBody: body,
+              ),
+            ],
+          ),
+        );
+        expect(await backend.control.connect(), 'connected');
+        final since = (await backend.control
+            .runtimeMetrics())['connectedSince'];
+        expect(since, isNotNull);
+        // The core reports the server it uses a moment after its start.
+        for (var i = 0; i < 100; i++) {
+          if ((await backend.control.automationStatus())['core'] != null) break;
+          await Future<void>.delayed(const Duration(milliseconds: 100));
+        }
+        expect(catalogMap((await backend.control.automationStatus())['core']), {
+          'activeNodeID': id('Primary'),
+          'switches': 0,
+          'exhausted': false,
+          'members': [
+            {'nodeID': id('Primary'), 'state': 'active'},
+            for (final name in names.skip(1))
+              {'nodeID': id(name), 'state': 'standby'},
+          ],
+        });
+        coreMethods = [];
+        savedDocuments = [];
+        // The app's own check of the server is the traffic that waits for it.
+        for (var i = 0; i < 600; i++) {
+          if ((await backend.control.subscriptions()).selectedNodeId ==
+              id('Fixture'))
+            break;
+          await Future<void>.delayed(const Duration(milliseconds: 100));
+        }
+        expect(
+          (await backend.control.subscriptions()).selectedNodeId,
+          id('Fixture'),
+        );
+        final metrics = await backend.control.runtimeMetrics();
+        expect(metrics['state'], 'connected');
+        expect(metrics['connectedSince'], since);
+        // Each check of the app runs a core of its own; none starts a tunnel.
+        expect(
+          coreMethods!.where((method) => method == 'runXrayFromJson'),
+          isEmpty,
+          reason: 'the core that runs moved to the backup',
+        );
+        expect(
+          [for (final saved in savedDocuments!) saved['pending'] == true],
+          everyElement(isFalse),
+          reason: 'nothing starts, so no start is marked as under way',
+        );
+        expect(
+          catalogMap(storedCatalog!['committed'])['selectedNodeId'],
+          id('Fixture'),
+        );
+        final core = catalogMap(
+          (await backend.control.automationStatus())['core'],
+        );
+        expect(core['activeNodeID'], id('Fixture'));
+        expect(core['switches'], 1);
+        expect(core['exhausted'], false);
+        final members = [
+          for (final member in catalogList(core['members'])) catalogMap(member),
+        ];
+        expect(
+          [for (final member in members) member['state']],
+          ['failed', 'failed', 'failed', 'active'],
+        );
+        // The check the app gave up was the evidence. Without it the core
+        // would learn of the server half a minute later, from its own probe
+        // of a server nothing was heard from.
+        expect(members.first['reason'], 'silent');
+        await checkSocks(
+          (await backend.control.tunnelSettings()).socksPort,
+          target.port,
+        );
+      } finally {
+        await backend.control.disconnect();
+        await relay.close();
+        for (final peer in peers) {
+          peer.destroy();
+        }
+      }
+    },
+    timeout: const Timeout(Duration(seconds: 90)),
+  );
+
+  // The tunnel a core changes servers in runs on through what changes none of
+  // its servers. The helper here is a stand-in that says what it was asked and
+  // reports the server its "core" uses, as the test tells it to.
+  test(
+    'a tunnel whose core changes servers restarts only for another set of them',
+    () async {
+      await backend.dispose();
+      backend = createBackend(
+        coreFailover: true,
+        // The stand-in's listeners pass no traffic, and it never exits.
+        livenessTargets: const [],
+        helperExitGrace: const Duration(milliseconds: 500),
+      );
+      String server(int number, {String? host, int user = 0}) {
+        final link = Uri.parse(
+          profile.replaceFirst(
+            userID,
+            '00000000-0000-4000-8000-0000000001'
+            '${(user * 16 + number).toRadixString(16).padLeft(2, '0')}',
+          ),
+        );
+        return (host == null ? link : link.replace(host: host))
+            .replace(fragment: 'S$number')
+            .toString();
+      }
+
+      // The last server has an IPv6 address only, and is set to use it.
+      var changed = 0;
+      final feed = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+      addTearDown(() => feed.close(force: true));
+      feed.listen((request) async {
+        request.response.write(
+          [
+            profile,
+            server(1),
+            server(2),
+            server(3, user: changed),
+            for (var number = 4; number <= 10; number++) server(number),
+            server(11, host: '::1'),
+          ].join('\n'),
+        );
+        await request.response.close();
+      });
+      final added = await backend.control.addSubscription(
+        'http://127.0.0.1:${feed.port}/feed',
+      );
+      final group = added.snapshot.subscriptions.single.id;
+      final nodes = (await backend.control.refreshSubscription(
+        group,
+        challenge: added.warning!.challenge,
+      )).snapshot.subscriptions.single.nodes;
+      String id(String name) =>
+          nodes.singleWhere((node) => node.name == name).id;
+      final order = [
+        id('Fixture'),
+        for (var number = 1; number <= 10; number++) id('S$number'),
+      ];
+      await backend.control.selectNode(id('Fixture'));
+      // The selected server uses IPv4, as the settings say. A tunnel is
+      // compiled under its server's IP preference, so a server with another
+      // one does not stand behind it, though recovery has it first.
+      final other = id('S11');
+      await backend.control.setNodeIPPreference(other, 'ipv6');
+      final settings = (await backend.control.tunnelSettings()).copyWith(
+        xrayTunEnabled: true,
+        blockWithoutVPN: true,
+        enforceRoutes: false,
+      );
+      await backend.control.updateTunnelSettings(settings);
+      Future<void> automate(List<String> ids) =>
+          backend.control.configureAutomation(
+            AutomationConfiguration(
+              enabled: true,
+              policy: AutomationSelectionPolicy.orderedFallback,
+              subscriptionId: group,
+              nodeIds: ids,
+              targets: [
+                AutomationTarget(
+                  id: 'fixture',
+                  url: 'http://127.0.0.1:${target.port}/fixture',
+                  expectedStatus: 200,
+                  expectedBody: body,
+                ),
+              ],
+            ),
+          );
+      await automate([order[0], other, ...order.skip(1)]);
+      final events = File.fromUri(temporary.uri.resolve('vpn-core-events'));
+      final move = File.fromUri(temporary.uri.resolve('vpn-core-move'));
+      await useStub('''
+import json, os, socket, subprocess, sys, threading, time
+listeners = []
+running = None
+members = []
+output = threading.Lock()
+def say(value):
+    with output: print(json.dumps(value), flush=True)
+def note(entry):
+    with open(${jsonEncode(events.path)}, 'a') as events: print(entry, file=events)
+# What a reload may not change: the request but its configuration, and the
+# configuration but its routing rules and its outbounds after the first.
+def frame(payload):
+    config = json.loads(payload['configJSON'])
+    rules = config.get('routing', {}).pop('rules', [])
+    outbounds = config.pop('outbounds')
+    rest = {key: value for key, value in payload.items() if key not in ('configJSON', 'reuseSession')}
+    return json.dumps([rest, config, outbounds[0]], sort_keys=True), len(rules), len(outbounds)
+# The "core" moves to the member the test names, and says so.
+def watch():
+    seq = 0
+    while True:
+        time.sleep(0.02)
+        try:
+            with open(${jsonEncode(move.path)}) as file: active = int(file.read())
+            os.remove(${jsonEncode(move.path)})
+        except (OSError, ValueError):
+            continue
+        seq += 1
+        say({'event': 'failover', 'data': {'seq': seq, 'active': members[active], 'since': 1000 + seq,
+            'switches': seq - 1, 'checks': 0, 'transfers': 0, 'exhausted': False,
+            'members': [{'tag': tag, 'state': 'active' if index == active else 'standby'} for index, tag in enumerate(members)]}})
+threading.Thread(target=watch, daemon=True).start()
+for line in sys.stdin:
+    request = json.loads(line)
+    method = request['method']
+    if method == 'runVPN':
+        members = request['payload'].get('failover', {}).get('members', [])
+        note('runVPN with %d servers' % len(members))
+        running = frame(request['payload'])
+        config = json.loads(request['payload']['configJSON'])
+        for inbound in config['inbounds']:
+            if inbound['protocol'] in ('socks', 'http'):
+                listener = socket.socket()
+                listener.bind(('127.0.0.1', inbound['port']))
+                listener.listen(32)
+                listeners.append(listener)
+        say({'success': True, 'data': {}})
+    elif method == 'reloadVPN':
+        asked = frame(request['payload'])
+        note('reloadVPN ' + ('same' if asked[0] == running[0] else 'other') + ' rules %+d outbounds %+d' % (asked[1] - running[1], asked[2] - running[2]))
+        running = asked
+        say({'success': True, 'data': {}})
+    elif method == 'stopVPN':
+        note('stopVPN hold' if request['payload'].get('hold') else method)
+        for listener in listeners: listener.close()
+        listeners.clear()
+        say({'success': True, 'data': {}})
+    else:
+        child = subprocess.Popen([${jsonEncode(corePath)}], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+        child.stdin.write(line)
+        child.stdin.flush()
+        with output: print(child.stdout.readline(), end='', flush=True)
+        child.stdin.close()
+        child.wait(timeout=10)
+        break
+''');
+      // The stand-in's core moves to its member [index]; the app follows.
+      Future<void> moved(int index, String name) async {
+        await move.writeAsString('$index');
+        for (var i = 0; i < 200; i++) {
+          final core = (await backend.control.automationStatus())['core'];
+          if (catalogMap(core ?? const {})['activeNodeID'] == id(name) &&
+              (await backend.control.subscriptions()).selectedNodeId ==
+                  id(name))
+            return;
+          await Future<void>.delayed(const Duration(milliseconds: 50));
+        }
+        fail('the app did not follow the core to $name');
+      }
+
+      Future<bool> verified(String name) async =>
+          (await backend.control.subscriptions()).subscriptions
+              .expand((source) => source.nodes)
+              .singleWhere((node) => node.id == id(name))
+              .lastSuccessCurrent;
+      try {
+        expect(await backend.control.connect(), 'connected');
+        // The server and the first eight of the backups that stand in for it:
+        // the one under another IP preference is not among them.
+        expect(await events.readAsLines(), ['runVPN with 9 servers']);
+        await moved(0, 'Fixture');
+        expect([
+          for (final member in catalogList(
+            catalogMap(
+              (await backend.control.automationStatus())['core'],
+            )['members'],
+          ))
+            member['nodeID'],
+        ], order.take(9));
+
+        // The core moves to a backup, and the selection follows it. A change
+        // of per-app routing then still reaches the tunnel as it runs: it is
+        // the tunnel of the server it started with, and is asked as that one.
+        await moved(1, 'S1');
+        expect(await verified('S1'), true);
+        await backend.control.updateTunnelSettings(
+          settings.copyWith(
+            perAppMode: 'bypass',
+            perAppProcesses: ['fixture.exe'],
+          ),
+        );
+        expect(await backend.control.state(), 'connected');
+        expect((await events.readAsLines()).skip(1), [
+          'reloadVPN same rules +3 outbounds +1',
+        ]);
+
+        // A refresh changes a backup. The tunnel keeps the one it has, and a
+        // move to it proves nothing of the new one.
+        changed = 1;
+        await backend.control.refreshSubscription(group);
+        expect((await events.readAsLines()).length, 2);
+        await moved(3, 'S3');
+        expect(await verified('S3'), false);
+
+        // The core has the first eight backups; the order of the others is
+        // not its business, and no reason to start again.
+        await automate([
+          order[0],
+          other,
+          ...order.skip(1).take(8),
+          order[10],
+          order[9],
+        ]);
+        expect(await backend.control.state(), 'connected');
+        expect((await events.readAsLines()).length, 2);
+        // Another order of the ones it has is.
+        await automate([
+          order[0],
+          other,
+          order[2],
+          order[1],
+          ...order.skip(3).take(6),
+          order[10],
+          order[9],
+        ]);
+        expect(await backend.control.state(), 'connected');
+        final restarted = (await events.readAsLines()).skip(2).toList();
+        expect(restarted, isNot(contains(startsWith('reloadVPN'))));
+        expect(restarted.last, startsWith('runVPN with '));
+      } finally {
+        await backend.control.disconnect();
+      }
+    },
+    timeout: const Timeout(Duration(seconds: 120)),
   );
 
   // When every backup fails, the round ends where it began: the primary is
