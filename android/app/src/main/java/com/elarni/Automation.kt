@@ -131,6 +131,34 @@ class Automation(saved: JSONObject) {
 
         /** The most servers a core is given besides the selected one; the compiler keeps the first eight that can stand in. */
         const val CORE_SERVERS = 16
+        /** Which servers compile under what the [selected] one does: a core's other servers are compiled into the selected
+         *  server's tunnel, so only one whose own tunnel would run under the same rules stands in for it. What the rules say
+         *  decides, not which routing profile gives them: the same route model over geofiles from the same links, or no
+         *  profile that is on for either, and the same IP preference, a server's own or the one the settings give it.
+         *  Null without a selected server a core runs. */
+        fun standsIn(sources: List<JSONObject>, routes: List<JSONObject>, assignments: JSONObject, settings: JSONObject, selected: String): ((String) -> Boolean)? {
+            // What the settings give a server without a preference of its own: one value only where both of them say it
+            // ([Catalog] compiles under "profilePreferredIP" and looks addresses up under "preferredIP").
+            val inherited = settings.string("profilePreferredIP").takeIf { it.isNotEmpty() && it == settings.string("preferredIP") }
+            val enabled = routes.filter { it.optBoolean("enabled", true) }.associateBy { it.string("id") }
+            // Read in one pass: recovery's list may name every server.
+            val servers = HashMap<String, Pair<JSONObject?, String?>>()
+            sources.forEach { source ->
+                val route = enabled[assignments.string(source.string("id"))]
+                source.objects("nodes").forEach { if (it.string("format") == "xrayProfile") servers[it.string("id")] = route to (it.string("ipPreference").ifEmpty { null } ?: inherited) }
+            }
+            val (mine, preference) = servers[selected] ?: return null
+            fun links(route: JSONObject) = listOf("Geoipurl", "Geositeurl").map { route.mapObject("profile").string(it) }
+            // A route model may be megabytes: one is read only against another profile's, and once.
+            val rules by lazy { Catalog.canonical(mine?.opt("routeModel")) }
+            val same = HashMap<String, Boolean>()
+            fun sameRules(route: JSONObject?): Boolean {
+                if (route == null || mine == null) return route == null && mine == null
+                val id = route.string("id")
+                return id == mine.string("id") || same.getOrPut(id) { links(route) == links(mine) && Catalog.canonical(route.opt("routeModel")) == rules }
+            }
+            return { id -> servers[id]?.let { (route, own) -> own == preference && sameRules(route) } == true }
+        }
         /** The servers the tunnel's core may move to when the [selected] one stops answering: the ones recovery may use, in the
          *  user's order, that [stands] in for it. None while recovery is off, keeps one server or does not cover the selected. */
         fun coreBackups(config: JSONObject, selected: String, stands: (String) -> Boolean): List<String> {

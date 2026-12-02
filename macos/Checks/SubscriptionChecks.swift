@@ -35,6 +35,7 @@ struct SubscriptionChecks {
     let feed = "# provider comment\n\(vless)\nincy://settings/ignored-provider-metadata\n\(hy2)\n"
     var passed = 0
     passed += try routingRefreshChecks(directory: directory.appendingPathComponent("routing-refresh"))
+    passed += try await sameRulesChecks(directory: directory.appendingPathComponent("routing-same-rules"))
     passed += try await routingAssetChecks(directory: directory.appendingPathComponent("routing-assets"))
     passed += try await missingGeodataChecks(directory: directory.appendingPathComponent("routing-missing-geodata"))
     passed += try await externalGeodataChecks(directory: directory.appendingPathComponent("routing-external-geodata"))
@@ -918,6 +919,67 @@ struct SubscriptionChecks {
       "provider refresh invalidated user-edited routing")
     print("PASS provider refresh preserves user-edited routing assets")
     return 3
+  }
+
+  // A core's backup is compiled into the selected server's tunnel, so one stands in only when its own tunnel would run
+  // under the same rules. What the rules say decides, not which routing profile gives them.
+  static func sameRulesChecks(directory: URL) async throws -> Int {
+    let routes = try RoutingStore(directory: directory.appendingPathComponent("routing"))
+    func content(_ name: String, site: String = "full:example.com", geosite: String = "https://fixture.invalid/geosite.dat") -> String {
+      #"{"Name":"\#(name)","RemoteDNSType":"DoU","RemoteDNSIP":"1.1.1.1","DomesticDNSType":"DoU","DomesticDNSIP":"8.8.8.8","DirectSites":["\#(site)"],"Geositeurl":"\#(geosite)"}"#
+    }
+    try routes.importProvider(content("First"), subscriptionID: "one")
+    try routes.importProvider(content("Second"), subscriptionID: "two")
+    try routes.importProvider(content("Other rules", site: "full:example.org"), subscriptionID: "three")
+    try routes.importProvider(content("Other files", geosite: "https://fixture.invalid/other.dat"), subscriptionID: "four")
+    try routes.importProvider(content("Not downloaded"), subscriptionID: "five")
+    // Each profile's geofiles are its own download.
+    var checkpoint = try JSONSerialization.jsonObject(with: routes.checkpoint()) as! [String: Any]
+    var profiles = checkpoint["profiles"] as! [[String: Any]]
+    for index in profiles.indices where profiles[index]["providerSubscriptionID"] as? String != "five" {
+      profiles[index]["assetRevision"] = "assets-\(index)"
+      profiles[index]["geofileStatus"] = "ready"
+      profiles[index]["lastGeoRefresh"] = Date().timeIntervalSinceReferenceDate
+    }
+    checkpoint["profiles"] = profiles
+    try routes.restore(JSONSerialization.data(withJSONObject: checkpoint))
+    let own = try routes.runtimeRevision(subscriptionID: "one")
+    func stands(_ subscription: String) throws -> Bool { try routes.sameRules(subscriptionID: subscription, as: own, of: "one") }
+    try expect(own?.assetRevision != nil && routes.runtimeRevision(subscriptionID: "two")?.assetRevision != own?.assetRevision,
+      "the fixture's profiles share a copy of the geofiles")
+    try expect(try stands("two"), "another profile with the same rules and geofile links does not stand in")
+    try expect(try !stands("three"), "a profile with other rules stands in")
+    try expect(try !stands("four"), "the same rules over other geofiles stand in")
+    try expect(try !stands("five"), "a profile whose geofiles are not there yet stands in")
+    try expect(try !stands("none") && routes.sameRules(subscriptionID: "none", as: nil, of: "nothing"),
+      "no routing profile is the same as one, or not the same as none")
+    let second = (routes.snapshot()["assignments"] as! [String: String])["two"]!
+    _ = try routes.setEnabled(id: second, enabled: false)
+    try expect(try !stands("two") && routes.sameRules(subscriptionID: "two", as: nil, of: "none"),
+      "a profile that is off still gives its rules")
+    print("PASS a server under another routing profile stands in when the profiles say the same")
+
+    // A server's own IP preference is the one the settings give the servers that have none.
+    let secrets = MemorySecrets()
+    let store = try SubscriptionStore(directory: directory, routing: routes, secretAccess: secrets.access())
+    store.publishRefresh = { [weak store] candidate in
+      guard let store else { throw SubscriptionError.invalidState }
+      _ = try store.beginPublication(candidate)
+      try store.finishPublication(candidate)
+    }
+    let id = try store.registerProfiles("socks://127.0.0.1:1080#First\nsocks://127.0.0.1:1081#Second")
+    _ = try await store.refresh(id: id)
+    let nodes = ((store.snapshot()["subscriptions"] as! [[String: Any]])[0]["nodes"] as! [[String: Any]]).map { $0["id"] as! String }
+    _ = try await store.setNodeIPPreference(nodeID: nodes[1], preference: "ipv4")
+    func stand(_ selected: Int, inherited: String?) -> Int { store.standIns(for: nodes[selected], among: nodes, inherited: inherited).count }
+    try expect(stand(0, inherited: "ipv4") == 1 && stand(1, inherited: "ipv4") == 1,
+      "a server whose own IP preference is the settings' does not stand in for one without")
+    try expect(stand(0, inherited: nil) == 0 && stand(1, inherited: nil) == 0 && stand(0, inherited: "ipv6") == 0,
+      "a server under another IP preference stands in")
+    _ = try await store.setNodeIPPreference(nodeID: nodes[0], preference: "ipv4")
+    try expect(stand(0, inherited: nil) == 1, "two servers with the same IP preference of their own do not stand in")
+    print("PASS a server's own IP preference is the one the settings give the others")
+    return 2
   }
 
   static func missingGeodataChecks(directory: URL) async throws -> Int {

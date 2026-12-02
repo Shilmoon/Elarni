@@ -1,6 +1,7 @@
 import 'dart:convert';
 import 'dart:math';
 import 'desktop_catalog.dart';
+import 'tunnel_channel.dart';
 
 // Monotonic policy state; the owning backend serializes I/O and persists episodes.
 final class DesktopAutomation {
@@ -108,30 +109,67 @@ final class DesktopAutomation {
   // it was started with (Vendor/libXray/xray/failover.go). These say which
   // ones, what it is told about them, and what its status tells the app.
 
-  /// What each server a core runs compiles under: its routing profile, where
-  /// one is assigned and on, and its IP preference. A backup is compiled into
-  /// the selected server's tunnel, so only one with the same stands in for it.
-  static Map<String, String> _coreRules(DesktopCatalog catalog) {
+  /// Which servers compile under what the selected one does: a backup is
+  /// compiled into the selected server's tunnel, so only one whose own tunnel
+  /// would run under the same rules stands in for it. What the rules say
+  /// decides, not which routing profile gives them: the same route model over
+  /// geofiles from the same links, or no profile that is on for either, and
+  /// the same IP preference, a server's own or the one the settings give it.
+  /// Null without a selected server a core runs.
+  static bool Function(String id)? _standsIn(DesktopCatalog catalog) {
     final on = {
       for (final route in catalog.routes)
-        if (route['enabled'] == true) route['id'],
+        if (route['enabled'] == true) route['id']: route,
     };
     final assignments = catalog.data['assignments'];
-    Object? route(Object? source) {
-      final id = assignments is Map ? assignments[source] : null;
-      return on.contains(id) ? id : null;
-    }
-
-    return {
+    // What the settings give a server without a preference of its own: one
+    // value only where both of them say it (a compile runs under
+    // "profilePreferredIP", addresses are looked up under "preferredIP").
+    final settings = TunnelSettings.fromMap(
+      catalogMap(catalog.data['settings'] ?? const <String, Object?>{}),
+    );
+    final inherited = settings.profilePreferredIP == settings.preferredIP
+        ? settings.preferredIP
+        : null;
+    final servers = <String, ({CatalogMap? route, Object? preference})>{
       for (final source in catalog.sources)
         for (final node in catalogList(source['nodes']))
           if (node case {'format': 'xrayProfile', 'id': final String id})
-            id: '${route(source['id']) ?? ''}\n${node['ipPreference'] ?? ''}',
+            id: (
+              route: assignments is Map ? on[assignments[source['id']]] : null,
+              preference: node['ipPreference'] ?? inherited,
+            ),
+    };
+    final own = servers[catalog.selected];
+    if (own == null) return null;
+    List<Object?> links(CatalogMap route) => [
+      for (final key in ['Geoipurl', 'Geositeurl'])
+        (route['profile'] is Map ? (route['profile']! as Map)[key] : null) ??
+            '',
+    ];
+    // A route model may be megabytes: one is read only against another
+    // profile's, and once.
+    late final rules = DesktopCatalog.identity(own.route?['routeModel']);
+    final same = <Object?, bool>{};
+    bool sameRules(CatalogMap? route) {
+      final mine = own.route;
+      if (route == null || mine == null) return route == null && mine == null;
+      return route['id'] == mine['id'] ||
+          (same[route['id']] ??=
+              jsonEncode(links(route)) == jsonEncode(links(mine)) &&
+              DesktopCatalog.identity(route['routeModel']) == rules);
+    }
+
+    return (id) {
+      final server = servers[id];
+      return server != null &&
+          server.preference == own.preference &&
+          sameRules(server.route);
     };
   }
 
   /// The servers the core may move to when the selected one fails: the
-  /// allowed ones that stand in for it ([_coreRules]), in the user's order.
+  /// allowed ones that stand in for it ([_standsIn]), in the user's order.
   /// The compiler takes the first eight that can stand in.
   static List<String> coreBackups(CatalogMap config, DesktopCatalog catalog) {
     final selected = catalog.selected, ids = config['nodeIDs'];
@@ -141,11 +179,11 @@ final class DesktopAutomation {
         ids is! List ||
         !ids.contains(selected))
       return const [];
-    final rules = _coreRules(catalog), own = rules[selected];
-    if (own == null) return const [];
+    final stands = _standsIn(catalog);
+    if (stands == null) return const [];
     return [
       for (final id in ids.whereType<String>())
-        if (id != selected && rules[id] == own) id,
+        if (id != selected && stands(id)) id,
     ].take(16).toList();
   }
 
@@ -173,11 +211,9 @@ final class DesktopAutomation {
         ids is! List ||
         !ids.contains(selected))
       return true;
-    final rules = _coreRules(catalog), own = rules[selected];
-    return own == null ||
-        others.any(
-          (id) => !ids.contains(id) || rules[id] != own || revised(id),
-        );
+    final stands = _standsIn(catalog);
+    return stands == null ||
+        others.any((id) => !ids.contains(id) || !stands(id) || revised(id));
   }
 
   /// The backup each outbound of compileProfile's "failover" ([compiled],

@@ -75,15 +75,19 @@ struct TunnelPlan: Codable, Sendable {
 
   /// Whether this plan is `running`'s tunnel with its servers in other roles: the core that runs
   /// `running` has this plan's server as an outbound, and all else is equal, so that core is this
-  /// plan's too once it has moved to this plan's server.
+  /// plan's too once it has moved to this plan's server. Which copy of the geofiles the rules read
+  /// is not the tunnel: each routing profile downloads its own, and two profiles that say the same
+  /// (the same route model, which the app offers only over the same links) differ in it alone.
   func adopts(_ running: TunnelPlan) -> Bool {
     guard let failover, let was = running.failover, failover.targets == was.targets,
-          Set(failover.servers + [secretRef]) == Set(was.servers + [running.secretRef]) else { return false }
+          Set(failover.servers + [secretRef]) == Set(was.servers + [running.secretRef]),
+          (assetRevision == nil) == (running.assetRevision == nil) else { return false }
     func rest(_ plan: TunnelPlan) -> Data? {
       guard let data = try? JSONEncoder().encode(plan),
             var object = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return nil }
       object["secretRef"] = nil
       object["failover"] = nil
+      object["assetRevision"] = nil
       return try? JSONSerialization.data(withJSONObject: object, options: [.sortedKeys])
     }
     guard let mine = rest(self), let its = rest(running) else { return false }

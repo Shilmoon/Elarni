@@ -87,9 +87,13 @@ fn chooses_among_servers(profile: &Value, outbounds: &[Value]) -> bool {
 /// outbound's, so a server stands in for it only when its own profile says the same of these
 /// (`same`): behind that tunnel it would otherwise run under rules that are not its own, and the
 /// app, whose selection follows the core to it, would name a tunnel that the next start changes.
+/// What it says counts as far as the tunnel reads it: two profiles that differ in what the
+/// compile drops are the same tunnel.
 struct OwnRules {
-    /// The sections, without the hosts of its DNS.
+    /// The sections as the tunnel reads them, without the hosts of its DNS.
     rules: Value,
+    /// Whether the tunnel takes a profile's own DNS (`reads_profile_dns`).
+    reads_dns: bool,
     /// The hosts of its DNS: they answer the apps, and they hold its server's address.
     hosts: serde_json::Map<String, Value>,
     /// The names its first outbound connects to and the names its hosts lead those through.
@@ -121,7 +125,16 @@ fn host_key(key: &str) -> String {
         .to_ascii_lowercase()
 }
 
-fn own_rules(profile: &Value) -> OwnRules {
+/// Whether the tunnel takes a profile's own DNS, its resolvers and its fake DNS pool: not with
+/// the app's resolvers in force, and not under a routing profile's own DNS, which outranks the
+/// provider's, as in Happ.
+fn reads_profile_dns(runtime: &RuntimeOptions, routes: Option<&RouteModel>) -> bool {
+    runtime.profile_dns_mode == ProfileDnsMode::Inherit
+        && runtime.use_dns_from_json
+        && routes.is_none_or(|routes| routes.dns_policy.is_none())
+}
+
+fn own_rules(profile: &Value, reads_dns: bool) -> OwnRules {
     let mut rules = serde_json::Map::new();
     let mut hosts = serde_json::Map::new();
     for key in [
@@ -143,6 +156,39 @@ fn own_rules(profile: &Value) -> OwnRules {
         {
             hosts = own;
             value.as_object_mut().unwrap().remove("hosts");
+        }
+        // The rest of its DNS is the tunnel's only where the compile takes it: with resolvers
+        // of its own left, and not under the app's or a routing profile's.
+        if key == "dns" && value.is_object() {
+            value = without_system_resolver(&value);
+            if !reads_dns
+                || value["servers"]
+                    .as_array()
+                    .is_none_or(|servers| servers.is_empty())
+            {
+                continue;
+            }
+        }
+        if matches!(key, "fakeDns" | "fakedns") && !reads_dns {
+            continue;
+        }
+        // Elarni's listeners replace a profile's own: of those the compile reads the tags, and
+        // only for rules that name a listener.
+        if key == "inbounds" {
+            let named = profile
+                .pointer("/routing/rules")
+                .and_then(Value::as_array)
+                .is_some_and(|rules| rules.iter().any(|rule| rule.get("inboundTag").is_some()));
+            if !named {
+                continue;
+            }
+            let tags: BTreeSet<&str> = value
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|item| item["tag"].as_str())
+                .collect();
+            value = json!(tags);
         }
         if value.as_object().is_some_and(serde_json::Map::is_empty)
             || value.as_array().is_some_and(Vec::is_empty)
@@ -210,6 +256,7 @@ fn own_rules(profile: &Value) -> OwnRules {
     }
     OwnRules {
         rules: Value::Object(rules),
+        reads_dns,
         hosts,
         names,
     }
@@ -231,7 +278,7 @@ fn failover_outbound(server: &Value, rules: &OwnRules) -> Option<(Value, Vec<Fai
     };
     crate::compiler::reject_ambiguous_keys(&profile).ok()?;
     apply_group_selections(&mut profile).ok()?;
-    if !own_rules(&profile).same(rules) {
+    if !own_rules(&profile, rules.reads_dns).same(rules) {
         return None;
     }
     let first = profile["outbounds"].get_mut(0)?.take();
@@ -329,7 +376,8 @@ pub fn compile_profile(
 ) -> Result<CompiledProfile, CompileError> {
     crate::compiler::reject_ambiguous_keys(&profile)?;
     apply_group_selections(&mut profile)?;
-    let rules = own_rules(&profile);
+    let inherit_dns_settings = reads_profile_dns(runtime, routes);
+    let rules = own_rules(&profile, inherit_dns_settings);
     let root = profile
         .as_object_mut()
         .ok_or(CompileError::InvalidOutbound)?;
@@ -506,11 +554,6 @@ pub fn compile_profile(
         .filter(|value| !value.is_null())
         .map(without_system_resolver);
     let provider_dns = provider_dns.as_ref();
-    let inherit_mode =
-        runtime.profile_dns_mode == ProfileDnsMode::Inherit && runtime.use_dns_from_json;
-    // An enabled routing profile's DNS outranks the provider's, as in Happ.
-    let routing_dns = inherit_mode && routes.is_some_and(|routes| routes.dns_policy.is_some());
-    let inherit_dns_settings = inherit_mode && !routing_dns;
     // With no server left, Xray falls back to the system resolver too.
     let inherit_dns = inherit_dns_settings
         && provider_dns.is_some_and(|dns| {

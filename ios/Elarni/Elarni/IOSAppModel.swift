@@ -828,13 +828,14 @@ final class IOSAppModel {
                             automation: AutomationConfiguration, store: SubscriptionStore, edited: Bool) -> TunnelFailover? {
     guard automation.enabled, automation.policy != .fixed, automation.nodeIDs.contains(nodeID), !automation.targets.isEmpty,
           recoverySettingsHold else { return nil }
-    // A server of another subscription stands in only under the same routes.
+    // A server of another subscription stands in only under the same rules, whichever routing profile gives them.
     var sameRouting = [subscriptionID: true]
-    let eligible = store.standIns(for: nodeID, among: automation.nodeIDs).filter { server in
+    let inherited = settings.profilePreferredIP == settings.preferredIP ? settings.preferredIP : nil
+    let eligible = store.standIns(for: nodeID, among: automation.nodeIDs, inherited: inherited).filter { server in
       if let known = sameRouting[server.subscriptionID] { return known }
-      // No routing profile is a revision too (nil), and not the same as one that cannot be read.
+      // No routing profile is the same as none, and not the same as one that cannot be read.
       var same = false
-      do { same = try store.routing.runtimeRevision(subscriptionID: server.subscriptionID) == routes } catch {}
+      do { same = try store.routing.sameRules(subscriptionID: server.subscriptionID, as: routes, of: subscriptionID) } catch {}
       sameRouting[server.subscriptionID] = same
       return same
     }.map(\.ref)

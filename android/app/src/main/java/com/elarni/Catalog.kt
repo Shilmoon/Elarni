@@ -486,21 +486,8 @@ class Catalog(val data: JSONObject, private val snapshot: Boolean = false) {
         if (preference != "inherit") request.put("preferredIp", preference)
         return request
     }
-    /** Which servers compile under what the selected one does, its routing profile and IP preference: a core's other
-     *  servers are compiled into the selected server's tunnel, so only such a one stands in for it. Null without a
-     *  selected server a core runs. */
-    private fun standsIn(): ((String) -> Boolean)? {
-        val assigned = assignments
-        val enabled = routes.filter { it.optBoolean("enabled", true) }.map { it.string("id") }.toSet()
-        // Read in one pass: recovery's list may name every server.
-        val rules = HashMap<String, String>()
-        sources.forEach { source ->
-            val route = assigned.string(source.string("id")).takeIf { it in enabled }.orEmpty()
-            source.objects("nodes").forEach { if (it.string("format") == "xrayProfile") rules[it.string("id")] = route + "\n" + it.string("ipPreference") }
-        }
-        val own = rules[selected] ?: return null
-        return { rules[it] == own }
-    }
+    /** Which servers stand in for the selected one in its core ([Automation.standsIn]); null without a selected server a core runs. */
+    private fun standsIn(): ((String) -> Boolean)? = Automation.standsIn(sources, routes, assignments, settings, selected)
     /** The servers the tunnel's core may move to by itself when the selected one stops answering ([Automation.coreBackups]). */
     fun coreBackups(): List<String> {
         val config = data.optJSONObject("automation") ?: return emptyList()

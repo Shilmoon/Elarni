@@ -1076,6 +1076,10 @@ final class ElarniTests: XCTestCase {
     let group = try await importLocal(model, "socks://127.0.0.1:1080#Rules%20First\nsocks://127.0.0.1:1081#Rules%20Second")
     let first = try XCTUnwrap(group.nodes.first), second = try XCTUnwrap(group.nodes.last)
     try await model.select(first)
+    // The second server has an IP preference of its own, the one the settings give the first: the same tunnel.
+    try await model.setIP(second, value: "ipv4")
+    var same = model.settings; same.profilePreferredIP = "ipv4"; same.preferredIP = "ipv4"
+    try await model.saveSettings(same)
     let profile = try JSONSerialization.data(withJSONObject: ["Name": "Core rules", "RemoteDNSType": "DoU",
       "RemoteDNSIP": "1.1.1.1", "DomesticDNSType": "DoU", "DomesticDNSIP": "8.8.8.8", "DirectSites": ["full:direct.example"]])
     try await model.importInput("happ://routing/onadd/" + profile.base64EncodedString())

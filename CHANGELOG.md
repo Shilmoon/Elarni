@@ -22,9 +22,12 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
   core's view under `automation.core`. Once every server the core has fails, or the app's own
   check of the connection keeps failing while the core finds its server alive, recovery is the
   app's again, by a restart as before. A backup stands in only when it runs under the selected
-  server's rules: the same routing profile and IP preference, and a profile whose own DNS,
-  routing and inbounds are the same; others are reached by a restart. So is a profile whose own
-  rules choose among its servers, by a balancer or a rule to another of them. A change of the
+  server's rules, and what the rules say decides, not which routing profile gives them: two
+  routing profiles with the same rules, DNS and geofile links are the same rules, a server's own
+  IP preference is the same as the one the settings give the others, and of a server's own Xray
+  profile only what the tunnel reads counts (its routing, the DNS and fake DNS pool when the
+  profile's DNS is in use, the tags its rules name). Others are reached by a restart. So is a
+  profile whose own rules choose among its servers, by a balancer or a rule to another of them. A change of the
   allowed servers, or a deleted one, reaches a running tunnel at once: by a live switch on macOS
   and iOS, by a new start elsewhere. On macOS and iOS this needs the default tunnel with Include
   all networks on. Recovery with backups can be turned on there for a server whose routing

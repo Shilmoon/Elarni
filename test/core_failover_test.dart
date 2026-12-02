@@ -86,57 +86,150 @@ void main() {
     );
   });
 
-  // A backup is compiled into the selected server's tunnel, under its routing
-  // profile and IP preference, and the selection follows the core to it: one
-  // whose own tunnel would run under another is reached by a restart.
-  test('a server under another routing profile or IP preference does not '
-      'stand behind the selected one', () {
-    DesktopCatalog made({String? assigned = 'r1', bool enabled = true}) =>
+  // A backup is compiled into the selected server's tunnel, and the selection
+  // follows the core to it: one whose own tunnel would run under other rules
+  // is reached by a restart. What the rules say decides, not which routing
+  // profile gives them.
+  test('a server under the same rules stands behind the selected one, '
+      'whichever routing profile gives them', () {
+    CatalogMap route(
+      String id,
+      String site, {
+      String geosite = '',
+      bool enabled = true,
+    }) => {
+      'id': id,
+      'enabled': enabled,
+      'profile': {'Geositeurl': geosite},
+      'routeModel': {
+        'rules': [
+          {
+            'action': 'direct',
+            'domains': [site],
+            'ips': <String>[],
+          },
+        ],
+        'dnsServers': ['1.1.1.1'],
+      },
+    };
+    CatalogMap server(String id, [String? preference]) => {
+      'id': id,
+      'format': 'xrayProfile',
+      'ipPreference': ?preference,
+    };
+    DesktopCatalog made(String selected, {CatalogMap? settings}) =>
         DesktopCatalog(
           {
-            'selectedNodeId': 'a',
+            'selectedNodeId': selected,
+            'settings': ?settings,
             'profiles': [
-              {'id': 'r1', 'enabled': enabled},
-              {'id': 'r2', 'enabled': true},
+              route('r1', 'full:example.com'),
+              // What r1 says, with its keys in another order.
+              {
+                'profile': {'Geositeurl': '', 'Name': 'Second'},
+                'routeModel': {
+                  'dnsServers': ['1.1.1.1'],
+                  'rules': [
+                    {
+                      'ips': <String>[],
+                      'domains': ['full:example.com'],
+                      'action': 'direct',
+                    },
+                  ],
+                },
+                'enabled': true,
+                'id': 'r2',
+              },
+              route('r3', 'full:example.org'),
+              route(
+                'r4',
+                'full:example.com',
+                geosite: 'https://fixture.invalid/geosite.dat',
+              ),
+              route('off', 'full:example.com', enabled: false),
             ],
-            'assignments': {'one': ?assigned, 'two': 'r2'},
+            'assignments': {
+              'one': 'r1',
+              'two': 'r2',
+              'three': 'r3',
+              'four': 'r4',
+              'five': 'off',
+            },
             'subscriptions': [
               {
                 'id': 'one',
-                'nodes': [
-                  {'id': 'a', 'format': 'xrayProfile'},
-                  {'id': 'b', 'format': 'xrayProfile'},
-                  {'id': 'v4', 'format': 'xrayProfile', 'ipPreference': 'ipv4'},
-                ],
+                'nodes': [server('a'), server('v4', 'ipv4')],
               },
               {
                 'id': 'two',
-                'nodes': [
-                  {'id': 'c', 'format': 'xrayProfile'},
-                ],
+                'nodes': [server('b')],
               },
               {
                 'id': 'three',
-                'nodes': [
-                  {'id': 'd', 'format': 'xrayProfile'},
-                ],
+                'nodes': [server('c')],
+              },
+              {
+                'id': 'four',
+                'nodes': [server('d')],
+              },
+              {
+                'id': 'five',
+                'nodes': [server('e')],
+              },
+              {
+                'id': 'none',
+                'nodes': [server('f')],
               },
             ],
           },
           (_, _) async => {},
           (_, _) => {},
         );
-    final ids = ['a', 'v4', 'c', 'd', 'b'];
-    expect(DesktopAutomation.coreBackups(automation(ids), made()), ['b']);
+    final ids = ['a', 'v4', 'b', 'c', 'd', 'e', 'f'];
+    List<String> backups(String selected, {CatalogMap? settings}) =>
+        DesktopAutomation.coreBackups(
+          automation(ids),
+          made(selected, settings: settings),
+        );
+    // A server under another profile with the same rules stands in.
+    expect(backups('a'), ['b']);
+    expect(backups('b'), ['a']);
+    // Other rules, or the same rules over other geofiles, are another tunnel.
+    expect(backups('c'), isEmpty);
+    expect(backups('d'), isEmpty);
     // A routing profile that is off is none, as for a subscription without one.
+    expect(backups('e'), ['f']);
+    expect(backups('f'), ['e']);
+    // A server's own IP preference is the one the settings give the others.
+    const both = {'profilePreferredIP': 'ipv4', 'preferredIP': 'ipv4'};
+    expect(backups('a', settings: both), ['v4', 'b']);
+    expect(backups('v4', settings: both), ['a', 'b']);
+    // Not while the settings leave it to each profile, nor with another.
+    expect(backups('v4'), isEmpty);
     expect(
-      DesktopAutomation.coreBackups(automation(ids), made(enabled: false)),
-      ['d', 'b'],
+      backups(
+        'v4',
+        settings: {'profilePreferredIP': 'ipv6', 'preferredIP': 'ipv6'},
+      ),
+      isEmpty,
     );
-    expect(
-      DesktopAutomation.coreBackups(automation(ids), made(assigned: null)),
-      ['d', 'b'],
-    );
+    // A core that runs servers of two profiles starts again once their rules
+    // part: the one it started on no longer stands in for the selected one.
+    bool changed(DesktopCatalog catalog) =>
+        DesktopAutomation.coreServersChanged(
+          ['a', 'b'],
+          automation(ids),
+          catalog,
+          revised: (_) => false,
+        );
+    expect(changed(made('b')), isFalse);
+    final parted = made('b');
+    final second = parted.routes.firstWhere((route) => route['id'] == 'r2');
+    (second['routeModel']! as Map)['dnsServers'] = ['9.9.9.9'];
+    parted.data['profiles'] = [
+      for (final route in parted.routes) route['id'] == 'r2' ? second : route,
+    ];
+    expect(changed(parted), isTrue);
   });
 
   // The core keeps the servers it was started with, whatever the selection has

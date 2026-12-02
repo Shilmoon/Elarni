@@ -497,6 +497,23 @@ final class RoutingStore {
     )
   }
 
+  /// Whether a server of `subscriptionID` runs under the rules `revision` names, those of `own`'s tunnel, so that it
+  /// stands in for a server of `own` in its core. What the rules say decides, not which routing profile gives them: no
+  /// profile that is on for either, or the same route model over geofiles from the same links. Each profile downloads
+  /// its own copy of those, so the revisions of two that say the same differ in it; a profile whose copy is not there
+  /// yet has no tunnel to give.
+  func sameRules(subscriptionID: String, as revision: RuntimeRoutingRevision?, of own: String) throws -> Bool {
+    let other = try runtimeRevision(subscriptionID: subscriptionID)
+    guard let revision, let other else { return revision == nil && other == nil }
+    func links(_ subscription: String) -> [String] {
+      guard let id = catalog.assignments[subscription], let profile = catalog.profiles.first(where: { $0.id == id }),
+            profile.enabled else { return [] }
+      return [profile.geoipURL ?? "", profile.geositeURL ?? ""]
+    }
+    return other.digest == revision.digest && (other.assetRevision == nil) == (revision.assetRevision == nil) &&
+      links(subscriptionID) == links(own)
+  }
+
   // The caller must first stop the provider and retain its persisted plan.
   func reclaimUnusedFiles(routeNames: Set<String>, assetRevisions: Set<String>) throws {
     let keptRoutes = routeNames.union(catalog.profiles.map {

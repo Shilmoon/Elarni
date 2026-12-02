@@ -525,6 +525,35 @@ class AutomationTest {
         assertFalse("A core with its own server alone has none to leave", Automation.coreServersChanged(listOf("s1"), config("enabled" to false), "s1", { true }, { false }))
     }
 
+    // A backup is compiled into the selected server's tunnel, so it stands in only when its own tunnel would run under the
+    // same rules. What the rules say decides, not which routing profile gives them.
+    @Test fun aServerUnderTheSameRulesStandsInWhicheverProfileGivesThem() {
+        fun route(id: String, site: String, geosite: String = "", enabled: Boolean = true) = obj("id" to id, "enabled" to enabled, "profile" to obj("Geositeurl" to geosite),
+            "routeModel" to obj("rules" to JSONArray(listOf(obj("action" to "direct", "domains" to JSONArray(listOf(site))))), "dnsServers" to JSONArray(listOf("1.1.1.1"))))
+        fun node(id: String, preference: String? = null, format: String = "xrayProfile") = obj("id" to id, "format" to format).apply { preference?.let { put("ipPreference", it) } }
+        fun source(id: String, vararg nodes: JSONObject) = obj("id" to id, "nodes" to JSONArray(nodes.toList()))
+        val sources = listOf(source("one", node("a"), node("v4", "ipv4"), node("link", format = "telegram")), source("two", node("b")), source("three", node("c")),
+            source("four", node("d")), source("five", node("e")), source("none", node("f")))
+        // r2 says what r1 does, with its keys in another order; r3 has another rule, r4 reads its lists from other geofiles.
+        val reordered = obj("id" to "r2", "enabled" to true, "profile" to obj("Geositeurl" to ""),
+            "routeModel" to obj("dnsServers" to JSONArray(listOf("1.1.1.1")), "rules" to JSONArray(listOf(obj("domains" to JSONArray(listOf("full:example.com")), "action" to "direct")))))
+        val routes = listOf(route("r1", "full:example.com"), reordered, route("r3", "full:example.org"),
+            route("r4", "full:example.com", geosite = "https://fixture.invalid/geosite.dat"), route("off", "full:example.com", enabled = false))
+        val assignments = obj("one" to "r1", "two" to "r2", "three" to "r3", "four" to "r4", "five" to "off")
+        val ids = listOf("a", "v4", "link", "b", "c", "d", "e", "f")
+        fun stands(selected: String, profile: String = "inherit", preferred: String = "ipv4") =
+            Automation.standsIn(sources, routes, assignments, obj("profilePreferredIP" to profile, "preferredIP" to preferred), selected)?.let { stands -> ids.filter(stands) }
+        assertEquals("A server under another profile with the same rules stands in", listOf("a", "b"), stands("a"))
+        assertEquals(listOf("a", "b"), stands("b"))
+        assertEquals("Other rules, or the same rules over other geofiles, are another tunnel", listOf("c"), stands("c"))
+        assertEquals(listOf("d"), stands("d"))
+        assertEquals("A profile that is off is none, as for a subscription without one", listOf("e", "f"), stands("e"))
+        assertEquals("A server's own IP preference is the one the settings give the others", listOf("a", "v4", "b"), stands("a", profile = "ipv4"))
+        assertEquals("Not while the settings leave it to each profile", listOf("v4"), stands("v4"))
+        assertEquals("Nor while they give another", listOf("v4"), stands("v4", profile = "ipv6", preferred = "ipv6"))
+        assertNull("A server no core runs has none to stand in for it", stands("link"))
+    }
+
     @Test fun theCoreIsToldTheServersTheCompilerKeptAndThatHaveAnAddress() {
         val compiled = obj("balancer" to "elarni-failover", "members" to JSONArray(listOf(obj("tag" to "proxy"),
             obj("tag" to "f-1", "server" to 0), obj("tag" to "f-2", "server" to 2), obj("tag" to "f-3", "server" to 9))))

@@ -381,6 +381,19 @@ struct CoreChecks {
         .adopts(running)), "other probe pages were adopted")
       try expect(!(try plan(["secretRef": "b"]).adopts(running)), "a plan without failover servers was adopted")
       try expect(!(try tunnel("b", ["a", "c"]).adopts(try plan(["secretRef": "a"]))), "a tunnel without failover servers gave its core away")
+      // Each routing profile downloads its own copy of the geofiles: two profiles that say the same differ in it alone.
+      func ruled(_ own: String, _ backups: [String], assets: String?, rules: Character = "a") throws -> TunnelPlan {
+        let digest = String(repeating: rules, count: 64)
+        var routing: [String: Any] = ["routingRevision": "route-model-\(digest).json", "routingDigest": digest]
+        routing["assetRevision"] = assets
+        return try tunnel(own, backups, routing)
+      }
+      try expect(try ruled("b", ["a", "c"], assets: "two").adopts(try ruled("a", ["b", "c"], assets: "one")),
+        "the same rules over another profile's copy of the geofiles")
+      try expect(!(try ruled("b", ["a", "c"], assets: "one", rules: "b").adopts(try ruled("a", ["b", "c"], assets: "one"))),
+        "other rules were adopted")
+      try expect(!(try ruled("b", ["a", "c"], assets: nil).adopts(try ruled("a", ["b", "c"], assets: "one"))),
+        "a plan without the geofiles its rules read was adopted")
     }
 
     try check("the core's failover request names the servers that have an address, and its status reads by server") {

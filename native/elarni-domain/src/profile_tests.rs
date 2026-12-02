@@ -4222,9 +4222,18 @@ fn compile_failover(
     profile: Value,
     runtime: &RuntimeOptions,
 ) -> (Value, Option<Value>, Vec<String>) {
+    compile_failover_under(profile, None, runtime)
+}
+
+/// The same under a routing profile's rules.
+fn compile_failover_under(
+    profile: Value,
+    routes: Option<&RouteModel>,
+    runtime: &RuntimeOptions,
+) -> (Value, Option<Value>, Vec<String>) {
     let compiled = compile_profile(
         profile,
-        None,
+        routes,
         1080,
         PacketBackend::NativeTun2Proxy,
         1500,
@@ -4439,6 +4448,159 @@ fn a_backup_whose_profile_has_other_rules_is_left_out() {
     assert_eq!(
         failover.unwrap()["members"],
         json!([{"tag": "proxy"}, {"tag": tags[0], "server": 2}])
+    );
+}
+
+/// Which of the servers the compile kept behind the profile, by their place in the list.
+fn failover_kept(
+    profile: Value,
+    routes: Option<&RouteModel>,
+    runtime: Value,
+    servers: &Value,
+) -> Vec<u64> {
+    let mut runtime = runtime;
+    runtime["failoverServers"] = servers.clone();
+    let (_, failover, _) =
+        compile_failover_under(profile, routes, &serde_json::from_value(runtime).unwrap());
+    failover.map_or(Vec::new(), |failover| {
+        failover["members"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|member| member["server"].as_u64())
+            .collect()
+    })
+}
+
+// What a profile says counts as far as the tunnel reads it. With the app's resolvers or a routing
+// profile's in force, the provider's resolvers and its fake DNS pool are not the tunnel's: servers
+// that differ only there run the same tunnel, and one stands in for the other.
+#[test]
+fn a_backup_whose_dns_the_tunnel_does_not_read_stands_in() {
+    let profile = |host: &str, dns: Value, pool: &str| {
+        json!({"outbounds": [node("proxy", host)], "dns": dns,
+            "fakeDns": [{"ipPool": pool, "poolSize": 65535}]})
+    };
+    let first = || {
+        profile(
+            "a.example.com",
+            json!({"servers": ["1.1.1.1"]}),
+            "198.18.0.0/15",
+        )
+    };
+    let servers = json!([
+        profile(
+            "b.example.com",
+            json!({"servers": ["8.8.8.8"], "queryStrategy": "UseIPv4"}),
+            "198.18.0.0/15"
+        ),
+        profile(
+            "c.example.com",
+            json!({"servers": ["1.1.1.1"]}),
+            "100.64.0.0/10"
+        ),
+        profile(
+            "d.example.com",
+            json!({"servers": ["1.1.1.1"]}),
+            "198.18.0.0/15"
+        ),
+    ]);
+    // The tunnel takes the profile's own DNS: only the server that says the same of it.
+    assert_eq!(failover_kept(first(), None, json!({}), &servers), [2]);
+    for runtime in [
+        json!({"profileDnsMode": "default"}),
+        json!({"profileDnsMode": "routing"}),
+        json!({"useDnsFromJson": false}),
+    ] {
+        assert_eq!(
+            failover_kept(first(), None, runtime.clone(), &servers),
+            [0, 1, 2],
+            "{runtime}"
+        );
+    }
+    // A routing profile's own DNS outranks the provider's.
+    let routes: RouteModel = serde_json::from_value(json!({"rules": [], "dnsServers": ["1.1.1.1"],
+        "dnsPolicy": {"remote": {"address": "198.51.100.53"}, "domestic": {"address": "203.0.113.53"}}})).unwrap();
+    assert_eq!(
+        failover_kept(first(), Some(&routes), json!({}), &servers),
+        [0, 1, 2]
+    );
+    // A profile without resolvers leaves the tunnel the app's; its pool is still read.
+    let bare = |host: &str, strategy: &str, pool: &str| {
+        profile(
+            host,
+            json!({"servers": ["localhost"], "queryStrategy": strategy}),
+            pool,
+        )
+    };
+    assert_eq!(
+        failover_kept(
+            bare("a.example.com", "UseIP", "198.18.0.0/15"),
+            None,
+            json!({}),
+            &json!([
+                bare("b.example.com", "UseIPv4", "198.18.0.0/15"),
+                bare("c.example.com", "UseIP", "100.64.0.0/10"),
+                profile(
+                    "d.example.com",
+                    json!({"servers": ["1.1.1.1"]}),
+                    "198.18.0.0/15"
+                ),
+            ])
+        ),
+        [0]
+    );
+}
+
+// Elarni's listeners replace a profile's own. Of those the tunnel reads the tags alone, and only
+// for rules that name a listener: other ports and protocols are the same tunnel.
+#[test]
+fn a_backup_whose_listeners_differ_in_what_the_tunnel_drops_stands_in() {
+    let profile = |host: &str, inbounds: Value, rule: &Value| {
+        json!({"outbounds": [node("proxy", host), {"tag": "direct", "protocol": "freedom", "settings": {}}],
+            "inbounds": inbounds, "routing": {"rules": [rule]}})
+    };
+    let listener = |tag: &str, port: u16, protocol: &str| json!({"tag": tag, "port": port, "listen": "127.0.0.1", "protocol": protocol, "settings": {}});
+    let servers = |rule: &Value| {
+        json!([
+            profile(
+                "b.example.com",
+                json!([listener("socks", 2080, "http")]),
+                rule
+            ),
+            profile(
+                "c.example.com",
+                json!([listener("in", 10808, "socks")]),
+                rule
+            ),
+            profile(
+                "d.example.com",
+                json!([
+                    listener("socks", 10808, "socks"),
+                    listener("http", 10809, "http")
+                ]),
+                rule
+            ),
+        ])
+    };
+    let first = |rule: &Value| {
+        profile(
+            "a.example.com",
+            json!([listener("socks", 10808, "socks")]),
+            rule,
+        )
+    };
+    let plain = json!({"type": "field", "domain": ["domain:example.org"], "outboundTag": "direct"});
+    assert_eq!(
+        failover_kept(first(&plain), None, json!({}), &servers(&plain)),
+        [0, 1, 2]
+    );
+    // A rule for a listener holds for all of Elarni's traffic only when it names every listener
+    // of its profile: other tags, or one more, make it another rule.
+    let named = json!({"type": "field", "inboundTag": ["socks"], "outboundTag": "direct"});
+    assert_eq!(
+        failover_kept(first(&named), None, json!({}), &servers(&named)),
+        [0]
     );
 }
 

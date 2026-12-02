@@ -1103,17 +1103,24 @@ struct NativeControlChecks {
     let directory = FileManager.default.temporaryDirectory.appendingPathComponent("elarni-core-rules-\(UUID())")
     defer { try? FileManager.default.removeItem(at: directory) }
     let (store, selected, other) = try await twoSubscriptions(directory)
-    try store.routing.importProvider(#"{"Name":"Core rules","RemoteDNSType":"DoU","RemoteDNSIP":"1.1.1.1","DomesticDNSType":"DoU","DomesticDNSIP":"8.8.8.8","DirectSites":["full:example.com"]}"#,
-      subscriptionID: selected.subscription)
-    let route = (store.routing.snapshot()["assignments"] as! [String: String])[selected.subscription]!
-    _ = try store.routing.assign(subscriptionID: other.subscription, profileID: route)
+    func rules(_ name: String) -> String {
+      #"{"Name":"\#(name)","RemoteDNSType":"DoU","RemoteDNSIP":"1.1.1.1","DomesticDNSType":"DoU","DomesticDNSIP":"8.8.8.8","DirectSites":["full:example.com"]}"#
+    }
+    try store.routing.importProvider(rules("Core rules"), subscriptionID: selected.subscription)
+    // The other subscription has a routing profile of its own that says the same, and its server an IP preference of
+    // its own, the one the settings give the selected server: the same tunnel, which the core may move between.
+    try store.routing.importProvider(rules("Core rules, again"), subscriptionID: other.subscription)
+    _ = try await store.setNodeIPPreference(nodeID: other.node, preference: "ipv4")
+    guard Set((store.routing.snapshot()["assignments"] as! [String: String]).values).count == 2 else {
+      throw Failure(message: "rules fixture: the two subscriptions share one routing profile")
+    }
     let savedSettings = defaults.data(forKey: "ElarniTunnelSettingsV1")
     defer {
       defaults.set(savedSettings, forKey: "ElarniTunnelSettingsV1")
       defaults.removeObject(forKey: TunnelMethodChannel.automationKey)
     }
-    defaults.set(try JSONSerialization.data(withJSONObject: ["xrayTunEnabled": false, "includeAllNetworks": true]),
-      forKey: "ElarniTunnelSettingsV1")
+    defaults.set(try JSONSerialization.data(withJSONObject: ["xrayTunEnabled": false, "includeAllNetworks": true,
+      "preferredIP": "ipv4", "profilePreferredIP": "ipv4"]), forKey: "ElarniTunnelSettingsV1")
     try TunnelCommandCoordinator(defaults: defaults).persist(.connected)
     let manager = SwitchManager(plan: Data("{}".utf8))
     let session = manager.fixtureSession
