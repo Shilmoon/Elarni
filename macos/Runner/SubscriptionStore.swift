@@ -781,27 +781,6 @@ final class SubscriptionStore {
     return node.ipPreference
   }
 
-  /// The servers of `allowed`, in that order, whose tunnel is `nodeID`'s but for the server: the same
-  /// kind of configuration and the same IP preference, so that the core of `nodeID`'s tunnel can hold
-  /// them as servers to move to. Each with its subscription, whose routing the caller compares.
-  /// `inherited`: the IP preference the settings give a server that has none of its own, where they
-  /// give one (the same for a profile and for an address lookup); a server's own that says the same
-  /// is the same tunnel.
-  func standIns(for nodeID: String, among allowed: [String], inherited: String?) -> [(ref: String, subscriptionID: String)] {
-    var nodes: [String: (node: SubscriptionNode, subscription: String)] = [:]
-    for record in catalog.subscriptions {
-      for node in record.nodes { nodes[node.id] = (node, record.id) }
-    }
-    guard let own = nodes[nodeID]?.node, own.format == "xrayProfile" else { return [] }
-    var seen: Set<String> = [own.outboundRef]
-    return allowed.compactMap { id in
-      guard let entry = nodes[id], entry.node.format == "xrayProfile",
-            (entry.node.ipPreference ?? inherited) == (own.ipPreference ?? inherited),
-            seen.insert(entry.node.outboundRef).inserted else { return nil }
-      return (entry.node.outboundRef, entry.subscription)
-    }
-  }
-
   /// The servers of `allowed`, in that order, that the core of `nodeID`'s tunnel can hold behind it, each as its own
   /// tunnel: the others of the same kind of configuration, with their subscription, whose routing profile gives a
   /// server its rules, and the IP preference of their own.

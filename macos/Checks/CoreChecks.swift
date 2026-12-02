@@ -449,10 +449,77 @@ struct CoreChecks {
         ["tag": "proxy"], ["tag": "elarni-failover-1", "candidate": 1, "set": "elarni-rules-1"], ["tag": "elarni-failover-2", "candidate": 2]]]
       let config: [String: Any] = ["routing": ["balancers": [["tag": "elarni-failover"]]],
         "outbounds": ["proxy", "elarni-failover-1", "elarni-failover-2"].map { ["tag": $0, "protocol": "vless"] }]
-      let request = PreparedFailover(compiled: compiled, config: config, selected: "ref.a", backups: ["ref.left", "ref.b", "ref.c"],
+      let request = PreparedFailover(compiled: compiled, config: config, selected: "ref.a", backups: [], candidates: ["ref.left", "ref.b", "ref.c"],
         targets: ["https://probe.invalid/"], transfers: [])
       try expect(request?.servers == ["proxy": "ref.a", "elarni-failover-1": "ref.b", "elarni-failover-2": "ref.c"],
         "the servers of a compile with candidates: \(String(describing: request))")
+      // A compile given both kinds of backup names each by its place in its own list, the ones under the tunnel's
+      // rules first; the core tries them in the plan's order.
+      let both: [String: Any] = ["balancer": "elarni-failover", "members": [["tag": "proxy"],
+        ["tag": "elarni-failover-1", "server": 0], ["tag": "elarni-failover-2", "server": 1],
+        ["tag": "elarni-failover-3", "candidate": 0, "set": "elarni-rules-1"], ["tag": "elarni-failover-4", "candidate": 1]]]
+      let outbounds: [String: Any] = ["routing": ["balancers": [["tag": "elarni-failover"]]],
+        "outbounds": ["proxy", "elarni-failover-1", "elarni-failover-2", "elarni-failover-3", "elarni-failover-4"].map { ["tag": $0, "protocol": "vless"] }]
+      let mixed = PreparedFailover(compiled: both, config: outbounds, selected: "ref.a", backups: ["ref.c", "ref.e"],
+        candidates: ["ref.b", "ref.d"], order: ["ref.b", "ref.c", "ref.d", "ref.e"], targets: ["https://probe.invalid/"], transfers: [])
+      try expect(mixed?.servers == ["proxy": "ref.a", "elarni-failover-1": "ref.c", "elarni-failover-2": "ref.e",
+        "elarni-failover-3": "ref.b", "elarni-failover-4": "ref.d"], "the servers of a compile with both kinds: \(String(describing: mixed?.servers))")
+      try expect(mixed?.members == ["proxy", "elarni-failover-3", "elarni-failover-1", "elarni-failover-4", "elarni-failover-2"],
+        "the order the core tries them in: \(String(describing: mixed?.members))")
+    }
+
+    try check("a backup under the plan's own rules costs the compiler no copy of them, and the others fit a budget with the plan's own") {
+      func digest(_ rules: Character) -> String { String(repeating: rules, count: 64) }
+      func name(_ rules: Character) -> String { "route-model-\(digest(rules)).json" }
+      func rules(_ model: Character?, assets: String? = nil, ip: String? = nil) -> [String: Any] {
+        var member: [String: Any] = ["sameGeofiles": true]
+        if let model { member["routingRevision"] = name(model); member["routingDigest"] = digest(model) }
+        member["assetRevision"] = assets
+        member["preferredIP"] = ip
+        return member
+      }
+      let own = rules("a", assets: "one", ip: "ipv4")
+      let backups: [(String, [String: Any])] = [("same", own), ("b", rules("b", assets: "two")), ("big", rules("c")), ("plain", rules(nil)),
+        ("gone", own), ("d", rules("d")), ("other-ip", rules("a", assets: "one", ip: "ipv6")), ("other-files", rules("a", assets: "two", ip: "ipv4"))]
+      var base: [String: Any] = ["outboundFormat": "xrayProfile", "secretRef": "a",
+        "failover": ["servers": backups.map(\.0), "targets": ["https://probe.invalid/"], "members": backups.map(\.1)]]
+      for key in ["routingRevision", "routingDigest", "assetRevision"] { base[key] = own[key] }
+      let tunnel = try plan(base, settings: ["profilePreferredIP": "ipv4", "preferredIP": "ipv4"])
+      try tunnel.validate()
+      // Every configuration is 100 bytes; the one of "gone" cannot be read.
+      let servers = Dictionary(uniqueKeysWithValues: backups.map(\.0).filter { $0 != "gone" }.map { ($0, 100) })
+      let models = [name("a"): 600, name("b"): 200, name("c"): 500, name("d"): 100]
+      func asked(_ budget: Int, models: [String: Int] = models) -> String {
+        let requests = tunnel.backupRequests(own: 100, servers: servers, model: { models[$0] }, budget: budget)
+        return requests.shared.joined(separator: ",") + " | " + requests.ruled.map(\.ref).joined(separator: ",")
+      }
+      // The plan's own server and model take 700 of 1200. Then "b" is 300, "big" 600, "plain" 100, "d" 200, and the
+      // two that share the model but not its tunnel 700 each.
+      try expect(asked(1200) == "same | b,plain", "what fits beside the plan's own: \(asked(1200))")
+      try expect(asked(1 << 20) == "same | b,big,plain,d,other-ip,other-files", "with room for all: \(asked(1 << 20))")
+      // The plan's own model alone is past the budget: the backups under it are held as they ever were.
+      try expect(asked(500) == "same | ", "an own model past the budget: \(asked(500))")
+      try expect(asked(1 << 20, models: models.filter { $0.key != name("b") }) == "same | big,plain,d,other-ip,other-files",
+        "a backup whose model is gone: \(asked(1 << 20, models: models.filter { $0.key != name("b") }))")
+      let member = tunnel.backupRequests(own: 100, servers: servers, model: { models[$0] }, budget: 1200).ruled.first?.member
+      try expect(member?.routingDigest == digest("b") && member?.assetRevision == "two", "the rules of a backup under its own")
+      // A plan that names no rules of its backups: all under its own, whatever their number.
+      let plain = try plan(["outboundFormat": "xrayProfile", "secretRef": "a",
+        "failover": ["servers": ["same", "gone", "b"], "targets": ["https://probe.invalid/"]]])
+      let layer = plain.backupRequests(own: 100, servers: servers, model: { _ in nil }, budget: 0)
+      try expect(layer.shared == ["same", "b"] && layer.ruled.isEmpty, "a plan without the backups' rules: \(layer)")
+      // A profile compiled without an IP preference is compiled as "automatic": the same tunnel either way.
+      var free = base
+      free["failover"] = ["servers": ["unset", "automatic", "ipv4"], "targets": ["https://probe.invalid/"],
+        "members": [rules("a", assets: "one"), rules("a", assets: "one", ip: "automatic"), own]]
+      let either = try plan(free).backupRequests(own: 100, servers: ["unset": 100, "automatic": 100, "ipv4": 100], model: { models[$0] }, budget: 1 << 20)
+      try expect(either.shared == ["unset", "automatic"] && either.ruled.map(\.ref) == ["ipv4"],
+        "a plan without an IP preference: \(either.shared) | \(either.ruled.map(\.ref))")
+#if os(iOS)
+      try expect(TunnelFailover.maxBytes == 768 * 1024, "the iPhone's budget")
+#else
+      try expect(TunnelFailover.maxBytes == 8 * 1024 * 1024, "the Mac's budget")
+#endif
     }
 
     try check("the core's failover request names the servers that have an address, and its status reads by server") {

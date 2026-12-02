@@ -616,6 +616,8 @@ struct LiveTunnelChecks {
     defer { if first.process.isRunning { first.process.terminate() } }
     let second = try serverProcess(target: target.port)
     defer { if second.process.isRunning { second.process.terminate() } }
+    let third = try serverProcess(target: target.port)
+    defer { if third.process.isRunning { third.process.terminate() } }
     func profile(_ port: UInt16) throws -> SecretValue {
       let outbound: [String: Any] = ["protocol": "vless", "streamSettings": ["network": "tcp", "security": "none"],
         "settings": ["vnext": [["address": "127.0.0.1", "port": Int(port),
@@ -647,8 +649,11 @@ struct LiveTunnelChecks {
       "schemaVersion": 1, "secretRef": "rules-a", "socksPort": Int(socks.port), "mtu": 1500, "dnsServers": ["192.0.2.53"],
       "controlledRoutes": [], "staticHosts": [:], "outboundFormat": "xrayProfile", "backend": "nativeTun2Proxy",
       "routingRevision": own.name, "routingDigest": own.digest,
-      "failover": ["servers": ["rules-b"], "targets": [page],
-                   "members": [["routingRevision": other.name, "routingDigest": other.digest, "sameGeofiles": true]]]]))
+      // The last backup runs under the plan's own rules: the compiler is given it without a copy of them, and names
+      // it before the one that has its own. The core still tries them in the plan's order.
+      "failover": ["servers": ["rules-b", "rules-c"], "targets": [page],
+                   "members": [["routingRevision": other.name, "routingDigest": other.digest, "sameGeofiles": true],
+                               ["routingRevision": own.name, "routingDigest": own.digest, "sameGeofiles": true]]]]))
     try plan.validate()
     let transfers = ProviderTransferCheck.targets
     ProviderTransferCheck.targets = []
@@ -657,10 +662,14 @@ struct LiveTunnelChecks {
     core.routingContainer = { container }
     var endpoint = try profile(first.port)
     defer { endpoint.clear() }
-    let prepared = try await core.prepare(plan: plan, endpoint: &endpoint, servers: ["rules-b": try profile(second.port)],
-      inboundCredentials: nil, attempt: attempt)
+    let prepared = try await core.prepare(plan: plan, endpoint: &endpoint,
+      servers: ["rules-b": try profile(second.port), "rules-c": try profile(third.port)], inboundCredentials: nil, attempt: attempt)
     guard let failover = prepared.failover else { throw Failure(message: "a backup under other rules was left out of the core") }
-    try require(failover.members.count == 2 && failover.servers[failover.members[1]] == "rules-b", "the core's failover request: \(failover)")
+    try require(failover.members.count == 3 && failover.servers[failover.members[1]] == "rules-b" &&
+      failover.servers[failover.members[2]] == "rules-c", "the core's failover request: \(failover)")
+    // Only the backup under other rules is a rule set of its own in the core.
+    let sets = ((try JSONSerialization.jsonObject(with: Data(prepared.config.utf8)) as? [String: Any])?["elarniRuleSets"] as? [String: Any])?["sets"] as? [[String: Any]]
+    try require(sets?.count == 1 && (sets?[0]["members"] as? [String]) == [failover.members[1]], "the rule sets of the core: \(String(describing: sets?.map { $0["members"] ?? "" }))")
     try await core.start(prepared, attempt: attempt)
     do {
       var status = await core.failover()
@@ -682,12 +691,27 @@ struct LiveTunnelChecks {
       passes = reached("198.51.100.8")
       blocked = reached("198.51.100.7")
       try require(passes && !blocked, "the backup's rules: the address the first server blocks \(passes), its own blocked one \(blocked)")
+      // The next server runs under the plan's own rules again.
+      second.process.terminate()
+      second.process.waitUntilExit()
+      let later = Date().addingTimeInterval(30)
+      moved = false
+      while !moved, Date() < later {
+        moved = await core.passesTraffic(url: page, timeout: 3)
+        if !moved { try await Task.sleep(for: .milliseconds(200)) }
+      }
+      try require(moved, "no traffic passed after the second server died")
+      status = await core.failover()
+      try require(status?.active == "rules-c" && status?.switches == 2, "the selector after the second server died: \(String(describing: status))")
+      passes = reached("198.51.100.7")
+      blocked = reached("198.51.100.8")
+      try require(passes && !blocked, "the plan's own rules on its last server: the address the backup blocks \(passes), its own blocked one \(blocked)")
       try await core.stop()
     } catch {
       try? await core.stop()
       throw error
     }
-    print("PASS the core moves to a backup under another routing profile with that profile's rules")
+    print("PASS the core moves to a backup under another routing profile with that profile's rules, and on to one under the plan's own")
   }
 
   // Packet-flow readers must accept complete offloaded packets and IP fragments.

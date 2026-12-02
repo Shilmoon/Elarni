@@ -123,6 +123,38 @@ struct TunnelPlan: Codable, Sendable {
     return rules
   }
 
+  /// How the compiler is given the plan's backups, each list in the plan's order. `shared` run under the plan's own
+  /// rules (the same route model, copy of the geofiles and IP preference): the compiler holds them behind the plan's
+  /// server with nothing of their own but the server, as it does every backup of a plan that names no rules. `ruled`
+  /// are each the request its own tunnel would be compiled by, with a copy of its route model: they are counted by
+  /// their bytes into what the plan's own server and model (`own`, and its model's) leave of `budget`, and one that
+  /// does not fit beside the ones before it is passed over, as one that cannot be read is. `servers`: the bytes of a
+  /// configuration, by keychain entry, of those that can be read; `model`: those of a route model, by its revision.
+  func backupRequests(own: Int, servers: [String: Int], model: (String) -> Int?, budget: Int = TunnelFailover.maxBytes)
+    -> (shared: [String], ruled: [(ref: String, member: TunnelFailover.Member)]) {
+    guard let failover else { return ([], []) }
+    guard let members = failover.members else { return (failover.servers.filter { servers[$0] != nil }, []) }
+    // A profile compiled without an IP preference is compiled as "automatic".
+    let mine = [routingDigest, assetRevision, runtimeSettings.profilePreferredIP ?? "automatic"]
+    var left = budget - own - (routingRevision.flatMap(model) ?? 0)
+    var shared: [String] = [], ruled: [(ref: String, member: TunnelFailover.Member)] = []
+    for (ref, member) in zip(failover.servers, members) {
+      guard var size = servers[ref] else { continue }
+      if [member.routingDigest, member.assetRevision, member.preferredIP ?? "automatic"] == mine {
+        shared.append(ref)
+        continue
+      }
+      if let revision = member.routingRevision {
+        guard let bytes = model(revision) else { continue }
+        size += bytes
+      }
+      guard size <= left else { continue }
+      left -= size
+      ruled.append((ref, member))
+    }
+    return (shared, ruled)
+  }
+
   func runtimeRouteModel(containerURL: () -> URL? = {
 #if os(iOS)
     IOSPlatform.containerURL
@@ -188,9 +220,20 @@ struct TunnelFailover: Codable, Sendable, Equatable {
   /// As many as the desktop apps send: the compiler takes the first 8 servers that can stand in
   /// for the plan's own, and the core 8 pages.
   static let maxServers = 16, maxTargets = 8
-  /// What the compiler is given of the backups together, their configurations and route models: its request
-  /// repeats a model for each server under it, and it reads 64 MiB. The desktop apps' `coreServersBytes`.
+  /// What the compiler is given of the plan's own server and route model and of the backups under other rules
+  /// together, their configurations and route models (`TunnelPlan.backupRequests`): its request repeats a model for
+  /// each server under it.
+#if os(iOS)
+  // The extension lives within 50 MB, and what it holds follows the bytes of route models in the request, however
+  // they are split among servers (ElarniTests.testCoreRuleSetsMemoryMeasurement, simulator): the core's heap is
+  // about 2.4 MiB + 13 times them, a start peaks at 1.5 MiB + 19 times, and a live switch, which prepares and
+  // starts the next core in the place of the one that ran, at 2.5 MiB + 22 times. 768 KiB keeps that worst moment
+  // under half the limit, and the core's heap under half of what Go is given.
+  static let maxBytes = 768 * 1024
+#else
+  // The compiler reads 64 MiB. The desktop apps' `coreServersBytes`.
   static let maxBytes = 8 * 1024 * 1024
+#endif
   let servers: [String]
   let targets: [String]
   /// The rules each of `servers` runs under, in their order: a backup is then held as its own tunnel, under its own

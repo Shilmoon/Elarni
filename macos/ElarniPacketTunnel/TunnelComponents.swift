@@ -51,11 +51,13 @@ struct PreparedFailover: Sendable, Equatable {
   let transfers: [String]
   let servers: [String: String]
 
-  /// `compiled` is compileProfile's "failover" for the `backups` it was given (as candidates, each under its own
-  /// rules, or as servers under the tunnel's own: a member names its place among them either way), and `config` that
+  /// `compiled` is compileProfile's "failover" for the servers it was given (`candidates`, each under its own rules,
+  /// and `backups` under the tunnel's own: a member names its place in its list), `order` the order the plan tries
+  /// them in, and `config` that
   /// configuration once its addresses are resolved, where a server that has none is a closed
   /// outbound. Nil when there is nothing to move to, or no page to tell a server that answers by.
-  init?(compiled: Any?, config: [String: Any], selected: String, backups: [String], targets: [String], transfers: [String]) {
+  init?(compiled: Any?, config: [String: Any], selected: String, backups: [String], candidates: [String] = [], order: [String] = [],
+        targets: [String], transfers: [String]) {
     guard let compiled = compiled as? [String: Any], let balancer = compiled["balancer"] as? String,
           let named = compiled["members"] as? [[String: Any]],
           let outbounds = config["outbounds"] as? [[String: Any]],
@@ -69,10 +71,19 @@ struct PreparedFailover: Sendable, Equatable {
         // The plan's own server; the tunnel does not start without it.
         guard open.contains(tag) else { return nil }
         servers[tag] = selected
-      } else if let server = (member["candidate"] ?? member["server"]) as? Int, backups.indices.contains(server), open.contains(tag), servers[tag] == nil {
-        servers[tag] = backups[server]
+      } else if let server = Self.server(member, backups: backups, candidates: candidates), open.contains(tag), servers[tag] == nil {
+        servers[tag] = server
       } else { continue }
       members.append(tag)
+    }
+    // The compiler names the backups under the tunnel's rules before the others; the core tries them in the plan's order.
+    if !order.isEmpty {
+      let place = Dictionary(order.enumerated().map { ($1, $0) }, uniquingKeysWith: { first, _ in first })
+      let rest = members.dropFirst().enumerated().sorted { one, other in
+        let a = servers[one.element].flatMap { place[$0] } ?? Int.max, b = servers[other.element].flatMap { place[$0] } ?? Int.max
+        return a == b ? one.offset < other.offset : a < b
+      }
+      members = Array(members.prefix(1)) + rest.map(\.element)
     }
     guard members.count >= 2, !targets.isEmpty else { return nil }
     self.balancer = balancer
@@ -80,6 +91,14 @@ struct PreparedFailover: Sendable, Equatable {
     self.targets = Array(targets.prefix(8))
     self.transfers = Array(transfers.prefix(8))
     self.servers = servers
+  }
+
+  /// The server a member of the compile's "failover" is: its place among the `candidates` (tunnels of their own), or
+  /// among the `backups` under the tunnel's own rules.
+  private static func server(_ member: [String: Any], backups: [String], candidates: [String]) -> String? {
+    if let place = member["candidate"] as? Int { return candidates.indices.contains(place) ? candidates[place] : nil }
+    if let place = member["server"] as? Int { return backups.indices.contains(place) ? backups[place] : nil }
+    return nil
   }
 
   /// This request for a core that `server` has become the plan's own of, by an adoption: it starts on

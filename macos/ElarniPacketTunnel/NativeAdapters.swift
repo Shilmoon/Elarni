@@ -20,6 +20,8 @@ private struct CompiledEndpoint: Sendable {
   /// plan's own) as JSON, and the keychain entries of the servers it was given, in their order.
   var failover: Data? = nil
   var backups: [String] = []
+  /// The keychain entries of the servers it was given as tunnels of their own (the compile's "candidate"), in their order.
+  var candidates: [String] = []
 
   /// The names only servers that stand in for the plan's own are reached by: the tunnel starts without
   /// one of them, as a closed outbound.
@@ -83,8 +85,8 @@ private struct CompiledEndpoint: Sendable {
        let named = (try? JSONSerialization.jsonObject(with: failover) as? [String: Any])?["members"] as? [[String: Any]] {
       var byTag: [String: String] = [:]
       for member in named.dropFirst() {
-        guard let tag = member["tag"] as? String, let candidate = member["candidate"] as? Int, backups.indices.contains(candidate),
-              let place = servers.firstIndex(of: backups[candidate]), members.indices.contains(place) else { continue }
+        guard let tag = member["tag"] as? String, let candidate = member["candidate"] as? Int, candidates.indices.contains(candidate),
+              let place = servers.firstIndex(of: candidates[candidate]), members.indices.contains(place) else { continue }
         byTag[tag] = members[place].preferredIP ?? "automatic"
       }
       for (path, tag) in tags { if let preference = byTag[tag] { preferences[path] = preference } }
@@ -105,7 +107,8 @@ private struct CompiledEndpoint: Sendable {
     let rewritten = try JSONSerialization.data(withJSONObject: config, options: [.sortedKeys])
     let selector = plan.failover.flatMap { asked in
       PreparedFailover(compiled: failover.flatMap { try? JSONSerialization.jsonObject(with: $0) }, config: config,
-        selected: plan.secretRef, backups: backups, targets: asked.targets, transfers: ProviderTransferCheck.targets)
+        selected: plan.secretRef, backups: backups, candidates: candidates, order: asked.servers, targets: asked.targets,
+        transfers: ProviderTransferCheck.targets)
     }
     return (String(decoding: rewritten, as: UTF8.self), selector)
   }
@@ -192,42 +195,29 @@ private enum ElarniDomainCompiler {
     let plainRoutes = !plan.controlledRoutes.isEmpty || plan.fallbackAction != nil
     let routes = try plan.runtimeRouteModel(containerURL: { routing }) ?? plain
     // The servers the core may move to; one whose keychain entry is gone or unreadable is passed over.
-    var backups: [String] = [], failoverServers: [[String: Any]] = [], candidates: [[String: Any]] = []
-    if plan.outboundFormat == .xrayProfile, let failover = plan.failover {
-      var left = TunnelFailover.maxBytes
-      for (place, ref) in failover.servers.enumerated() {
-        guard let secret = servers[ref] else { continue }
-        guard let members = failover.members else {
-          // Backups under the plan's own rules, as an app that names no rules of theirs asks for them.
-          guard let server = try? JSONSerialization.jsonObject(with: secret.bytes) as? [String: Any] else { continue }
-          backups.append(ref)
-          failoverServers.append(server)
-          continue
-        }
-        // A backup under its own rules is the request its own tunnel would be compiled by. Its size is counted
-        // before anything of it is read: the request repeats a route model for each server under it, and one that
-        // does not fit beside the ones before it is passed over, as one that cannot be read is.
-        let member = members[place]
-        var size = secret.bytes.count
-        var model: URL?
-        if let revision = member.routingRevision {
-          guard let routing else { continue }
-          let url = TunnelPlan.routeModelURL(revision: revision, container: routing)
-          guard let bytes = (try? url.resourceValues(forKeys: [.fileSizeKey]))?.fileSize else { continue }
-          size += bytes
-          model = url
-        }
-        guard size <= left, let server = try? JSONSerialization.jsonObject(with: secret.bytes) as? [String: Any] else { continue }
+    var backups: [String] = [], ruled: [String] = [], failoverServers: [[String: Any]] = [], candidates: [[String: Any]] = []
+    if plan.outboundFormat == .xrayProfile, plan.failover != nil {
+      // Sizes are read before anything of a backup is: the request repeats a route model for each server under it.
+      let asked = plan.backupRequests(own: endpoint.bytes.count, servers: servers.mapValues(\.bytes.count), model: { revision in
+        routing.flatMap { (try? TunnelPlan.routeModelURL(revision: revision, container: $0).resourceValues(forKeys: [.fileSizeKey]))?.fileSize }
+      })
+      for ref in asked.shared {
+        guard let secret = servers[ref], let server = try? JSONSerialization.jsonObject(with: secret.bytes) as? [String: Any] else { continue }
+        backups.append(ref)
+        failoverServers.append(server)
+      }
+      // A backup under its own rules is the request its own tunnel would be compiled by.
+      for (ref, member) in asked.ruled {
+        guard let secret = servers[ref], let server = try? JSONSerialization.jsonObject(with: secret.bytes) as? [String: Any] else { continue }
         var candidate: [String: Any] = ["server": server, "sameGeofiles": member.sameGeofiles]
-        if model != nil, let routing, let revision = member.routingRevision, let digest = member.routingDigest {
-          guard let its = try? TunnelPlan.routeModel(revision: revision, digest: digest, container: routing) else { continue }
+        if let revision = member.routingRevision, let digest = member.routingDigest {
+          guard let routing, let its = try? TunnelPlan.routeModel(revision: revision, digest: digest, container: routing) else { continue }
           candidate["routes"] = its
         } else if plainRoutes {
           candidate["routes"] = plain
         }
         if let preference = member.preferredIP { candidate["preferredIp"] = preference }
-        left -= size
-        backups.append(ref)
+        ruled.append(ref)
         candidates.append(candidate)
       }
     }
@@ -298,7 +288,7 @@ private enum ElarniDomainCompiler {
       config = rewritten
     }
     let failover = try response["failover"].map { try JSONSerialization.data(withJSONObject: $0) }
-    return CompiledEndpoint(config: config, endpoints: endpoints, failover: failover, backups: backups)
+    return CompiledEndpoint(config: config, endpoints: endpoints, failover: failover, backups: backups, candidates: ruled)
   }
 
   static func request(_ operation: String, payload: [String: Any]) throws -> [String: Any] {

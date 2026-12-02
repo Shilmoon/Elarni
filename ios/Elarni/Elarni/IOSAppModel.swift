@@ -312,6 +312,10 @@ final class IOSAppModel {
       guard let plan = try? JSONDecoder().decode(TunnelPlan.self, from: saved) else { return }
       if let name = plan.routingRevision { routes.insert(name) }
       if let revision = plan.assetRevision { assets.insert(revision) }
+      // The plan's backups under rules of their own are compiled from their route models at each start.
+      for member in plan.failover?.members ?? [] {
+        if let name = member.routingRevision { routes.insert(name) }
+      }
     }
     // A failed reclaim keeps the remaining files; the next command retries.
     try? store.routing.reclaimUnusedFiles(routeNames: routes, assetRevisions: assets)
@@ -819,25 +823,41 @@ final class IOSAppModel {
   }
 
   /// The servers the extension's core moves to by itself when `nodeID`'s fails, without the restart a change of
-  /// server is otherwise (the plan's `failover`): the other servers recovery may use, in the user's order, whose
-  /// tunnel is the same but for the server, and the pages recovery checks by. None for a pinned server, and none
-  /// where the tunnel's settings admit no recovery (`recoverySettingsHold`). Routing rules do not matter here as
-  /// they do to the app's own checks (`requireRecoveryPolicy`): the core's probes go through the server they check.
-  /// The extension works while the app is closed, which recovery does not.
-  private func coreFailover(nodeID: String, subscriptionID: String, routes: RuntimeRoutingRevision?,
-                            automation: AutomationConfiguration, store: SubscriptionStore, edited: Bool) -> TunnelFailover? {
+  /// server is otherwise (the plan's `failover`): the other servers recovery may use, in the user's order, each with
+  /// the rules it runs under (`members`: its subscription's routing profile and its IP preference), and the pages
+  /// recovery checks by. The core holds a server under other rules as a tunnel of its own and changes rules with the
+  /// server; which of them fit the extension's memory the provider says (`TunnelPlan.backupRequests`), and which the
+  /// core can hold, the compiler: one left out is not moved to. None for a pinned server, and none where the tunnel's
+  /// settings admit no recovery (`recoverySettingsHold`). Routing rules do not matter here as they do to the app's own
+  /// checks (`requireRecoveryPolicy`): the core's probes go through the server they check. The extension works while
+  /// the app is closed, which recovery does not.
+  private func coreFailover(nodeID: String, subscriptionID: String, automation: AutomationConfiguration,
+                            store: SubscriptionStore, edited: Bool) -> TunnelFailover? {
     guard automation.enabled, automation.policy != .fixed, automation.nodeIDs.contains(nodeID), !automation.targets.isEmpty,
           recoverySettingsHold else { return nil }
-    // A server of another subscription stands in only under the same rules, whichever routing profile gives them.
-    var sameRouting = [subscriptionID: true]
-    let inherited = settings.profilePreferredIP == settings.preferredIP ? settings.preferredIP : nil
-    let eligible = store.standIns(for: nodeID, among: automation.nodeIDs, inherited: inherited).filter { server in
-      if let known = sameRouting[server.subscriptionID] { return known }
-      // No routing profile is the same as none, and not the same as one that cannot be read.
-      var same = false
-      do { same = try store.routing.sameRules(subscriptionID: server.subscriptionID, as: routes, of: subscriptionID) } catch {}
-      sameRouting[server.subscriptionID] = same
-      return same
+    // A subscription's servers share its rules; a profile that cannot be read gives its servers no tunnel.
+    var rules: [String: TunnelFailover.Member?] = [:]
+    func ruled(_ source: String) -> TunnelFailover.Member? {
+      if let known = rules[source] { return known }
+      var member: TunnelFailover.Member? = .init(sameGeofiles: store.routing.sameLists(subscriptionID: source, as: subscriptionID))
+      do {
+        if let revision = try store.routing.runtimeRevision(subscriptionID: source) {
+          member?.routingRevision = revision.name
+          member?.routingDigest = revision.digest
+          member?.assetRevision = revision.assetRevision
+        }
+      } catch { member = nil }
+      rules[source] = member
+      return member
+    }
+    // What the settings give a server without an IP preference of its own, as its own plan has it (`runtime`).
+    let inherited = settings.profilePreferredIP == "inherit" ? nil : settings.profilePreferredIP
+    var members: [String: TunnelFailover.Member] = [:]
+    let eligible = store.backups(for: nodeID, among: automation.nodeIDs).filter { server in
+      guard var member = ruled(server.subscriptionID) else { return false }
+      member.preferredIP = server.ipPreference ?? inherited
+      members[server.ref] = member
+      return true
     }.map(\.ref)
     // With more than a core takes, the servers of the saved plan stay when it is this tunnel's (AutomationPolicy.standIns).
     // Not after the user's own change of recovery, whose order is taken as given.
@@ -847,7 +867,8 @@ final class IOSAppModel {
       if let reference = try? store.outboundRef(nodeID: nodeID), named.contains(reference) { kept = named }
     }
     let servers = AutomationPolicy.standIns(eligible, kept: kept, limit: TunnelFailover.maxServers)
-    return servers.isEmpty ? nil : TunnelFailover(servers: servers, targets: automation.targets.map(\.url))
+    return servers.isEmpty ? nil : TunnelFailover(servers: servers, targets: automation.targets.map(\.url),
+                                                  members: servers.map { members[$0] ?? .init(sameGeofiles: false) })
   }
 
   /// `automation`: recovery's configuration the plan is for, when it is not the saved one yet. `edited`: the plan
@@ -868,7 +889,7 @@ final class IOSAppModel {
       outboundFormat: format, fallbackAction: .proxy,
       routingRevision: routes?.name, routingDigest: routes?.digest, assetRevision: routes?.assetRevision,
       backend: .nativeTun2Proxy, settings: try settings.runtime(nodePreference: preference),
-      failover: format == .xrayProfile ? coreFailover(nodeID: nodeID, subscriptionID: source, routes: routes,
+      failover: format == .xrayProfile ? coreFailover(nodeID: nodeID, subscriptionID: source,
                                                       automation: automation ?? preferences.automation, store: store,
                                                       edited: edited || recoveryEdited) : nil)
     try plan.validate()

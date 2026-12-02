@@ -34,7 +34,7 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
   profile has rules, which was refused before ("Automatic checks unavailable for this routing
   setup"): the app still checks no server and moves to none by itself under such rules, and the
   core moves between the servers that share them.
-- On Windows, Linux, Android and macOS, the headless daemon included, a backup under other rules
+- On every platform, the headless daemon included, a backup under other rules
   stands in without a restart too: a server under another routing profile, of another subscription, or
   with another IP preference. The core is started with the routing rules and the DNS each such
   server's own tunnel would have, and changes them together with the server. Connections open at
@@ -51,8 +51,11 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
   tunnel under it starts: files made for other lists are reduced again then, from the download
   they came with, and a backup whose own profile has no geofiles yet (no tunnel was started
   under it, and they were not refreshed) is reached by a restart when its rules read them.
-  macOS does both the same way, at Connect and at a change of a routing profile. On iOS a backup
-  still stands in only under the selected server's rules.
+  macOS does both the same way, at Connect and at a change of a routing profile. On iOS the
+  extension's memory sets the bound: the selected server's routing profile and those of the
+  backups under other rules take 768 KiB together at most, and a backup past that is reached by
+  a restart, as is one whose rules read a geofile list the selected server's files lack. Backups
+  under the selected server's own rules do not count toward it.
 - A core that stopped is released at once. The process kept it until the next core had started,
   and for ten seconds after a failover move: a change of server that restarts the core held both
   while the new one was built. On iOS that was the peak of the extension's memory, now about a
