@@ -11,6 +11,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"golang.zx2c4.com/wireguard/tun"
@@ -49,11 +50,13 @@ type Handler struct {
 	tun          tun.Device
 	tnet         *Net
 	dev          tunnelDevice
-	bind         *bind       // dev's
-	configured   bool        // dev accepted the config; until then each dial retries IpcSet
-	pathDown     bool        // Elarni: a network change or a socket closing under the bind took dev down
-	sleep        *sleepWatch // expires dev's keys after a sleep (sleep.go)
-	stopWatchers func()      // ends the rebind and sleep watchers of dev
+	bind         *bind         // dev's
+	configured   bool          // dev accepted the config; until then each dial retries IpcSet
+	pathDown     bool          // Elarni: a network change or a socket closing under the bind took dev down
+	pathChanges  atomic.Uint64 // Elarni: the network changes pathChanged took, counted under mu
+	restored     uint64        // Elarni: the closed socket generation after which socketClosed last tried to bring dev up
+	sleep        *sleepWatch   // expires dev's keys after a sleep (sleep.go)
+	stopWatchers func()        // ends the rebind and sleep watchers of dev
 	mu           sync.Mutex
 	diagnosticID uint64
 }
@@ -311,7 +314,7 @@ func (h *Handler) Close() (err error) {
 // failed start leaves it for the next dial to retry.
 func (h *Handler) newDevice(ctx context.Context) tunnelDevice {
 	resolveFunc := h.resolveLocal
-	listenFunc := func() (_ net.PacketConn, listenErr error) {
+	listenFunc := func() (_ net.PacketConn, tracked bool, listenErr error) {
 		if flightrecorder.Enabled() {
 			started := time.Now()
 			h.diagnosticEvent(context.Background(), "wg_bind_start", nil, nil)
@@ -321,27 +324,32 @@ func (h *Handler) newDevice(ctx context.Context) tunnelDevice {
 		}
 		dest, err := net.ParseDestination("udp:" + h.conf.Peers[0].Endpoint)
 		if err != nil {
-			return nil, err
+			return nil, false, err
 		}
 		var pktConn net.PacketConn
 		// Elarni: WireGuard carries on from another interface: after a network change the socket may move there.
 		socketCtx := internet.ContextWithMovableSocket(ctx)
+		// Elarni: also through a mask, the socket under it is the one the platform moves.
+		var moves atomic.Bool
+		socketCtx = internet.ContextWithTrackedSocket(socketCtx, func() { moves.Store(true) })
 		if h.streamSettings.FinalMask != nil {
 			conn, err := h.streamSettings.FinalMask.DialUDP(socketCtx, dest)
 			if err != nil {
-				return nil, err
+				return nil, false, err
 			}
 			pktConn = conn.(*net.PacketConnWrapper).PacketConn
+			tracked = moves.Load()
 		} else {
 			conn, err := internet.DialSystem(socketCtx, dest, h.streamSettings.SocketSettings)
 			if err != nil {
-				return nil, err
+				return nil, false, err
 			}
 			switch c := conn.(type) {
 			case *net.PacketConnWrapper:
 				pktConn = c.PacketConn
+				tracked = moves.Load()
 			case *cnc.Connection:
-				pktConn = &internet.FakePacketConn{Conn: c}
+				pktConn = &internet.FakePacketConn{Conn: c} // through another outbound: not a socket of the bind's own
 			default:
 				panic(reflect.TypeOf(c))
 			}
@@ -356,9 +364,9 @@ func (h *Handler) newDevice(ctx context.Context) tunnelDevice {
 		if flightrecorder.Enabled() {
 			pktConn = flightrecorder.TrackPacketConn(pktConn, h.diagnosticID, 0, "wg_transport")
 		}
-		return pktConn, nil
+		return pktConn, tracked, nil
 	}
-	bind := &bind{resolveFunc: resolveFunc, listenFunc: listenFunc, reserved: h.conf.Reserved, preserveHeader: h.conf.Amnezia}
+	bind := &bind{resolveFunc: resolveFunc, listenFunc: listenFunc, reserved: h.conf.Reserved, preserveHeader: h.conf.Amnezia, pathChanges: &h.pathChanges}
 	logger := &device.Logger{
 		Verbosef: func(format string, args ...any) {
 			log.Record(&log.GeneralMessage{
@@ -409,10 +417,14 @@ func (h *Handler) newDevice(ctx context.Context) tunnelDevice {
 // held through the tunnel recover without a new one. Up opens the socket itself; a rebind right after
 // it would close the socket the first handshake initiation left from. A rebind that fails takes the
 // device down until the next change or dial. Where the platform moves UDP sockets itself
-// (internet.MovePacketSocket, Windows), an up device keeps its socket: see below.
+// (internet.MovePacketSocket, Windows), an up device keeps a socket the platform moves: see below.
 func (h *Handler) pathChanged() {
 	h.mu.Lock()
 	defer h.mu.Unlock()
+	// Elarni: counted before any return, so that a socket closing under the bind, whose report may come
+	// after this change, finds that the change came: see socketClosed. Under mu: a change still waiting
+	// for it brings the device up itself, and a report that counted it would bring it up twice.
+	h.pathChanges.Add(1)
 	if h.dev == nil {
 		return // closed
 	}
@@ -425,8 +437,10 @@ func (h *Handler) pathChanged() {
 	// Elarni: the platform keeps the socket on its adapter while that adapter still routes the peer, and
 	// moves it to the adapter that does once it no longer does; a socket that closes under the bind takes
 	// the device down for the branch above. A rebind would close a socket that still works and open one on
-	// the adapter preferred now, which may drop the peer's UDP while the old one carries it.
-	if internet.MovePacketSocket != nil {
+	// the adapter preferred now, which may drop the peer's UDP while the old one carries it. A socket the
+	// platform does not move (pinned to an interface or a source, through another outbound) is reopened
+	// as everywhere else: an interface that came back under its name may have a new index.
+	if h.bind.socketMoves() {
 		return
 	}
 	if h.dev.BindUpdate() != nil {
@@ -437,15 +451,28 @@ func (h *Handler) pathChanged() {
 
 // socketClosed takes dev down after the bind's socket of this generation closed under it. Elarni: the
 // bind reports from a goroutine of its own, so the report can come after a change replaced that socket
-// and brought the device back; it then does nothing.
+// and brought the device back; it then does nothing. It can also come after the only change that would
+// bring the device back, which found it up on a socket the platform moves and left it: when a change came
+// after the socket opened, the device comes back up here at once, as that change would have brought it,
+// once per closed socket. An Up that fails leaves the device down for the next change.
 func (h *Handler) socketClosed(generation uint64) error {
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	if h.dev == nil || h.bind.openedGeneration() != generation {
+	opened, changes := h.bind.opened()
+	if h.dev == nil || opened != generation {
 		return nil
 	}
 	h.pathDown = true
-	return h.dev.Down()
+	if err := h.dev.Down(); err != nil {
+		return err
+	}
+	if h.pathChanges.Load() != changes && h.restored != generation {
+		h.restored = generation
+		if h.dev.Up() == nil {
+			h.pathDown = false
+		}
+	}
+	return nil
 }
 
 // rebindGap is the shortest time between two rebinds; each loses the datagrams in flight.

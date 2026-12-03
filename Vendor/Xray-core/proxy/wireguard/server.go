@@ -257,7 +257,7 @@ func (s *Server) Start() error {
 	if s.src.Address.Family().IsDomain() {
 		return errors.New("address is domain")
 	}
-	listenFunc := func() (net.PacketConn, error) {
+	listenFunc := func() (net.PacketConn, bool, error) {
 		var pktConn net.PacketConn
 		var err error
 		if s.streamSettings.FinalMask != nil {
@@ -266,7 +266,7 @@ func (s *Server) Start() error {
 			pktConn, err = internet.ListenSystemPacket(context.Background(), &net.UDPAddr{IP: s.src.Address.IP(), Port: int(s.src.Port)}, s.streamSettings.SocketSettings)
 		}
 		if err != nil {
-			return nil, err
+			return nil, false, err
 		}
 		if s.uplinkCounter != nil || s.downlinkCounter != nil {
 			pktConn = &PacketCounterConnection{
@@ -275,7 +275,7 @@ func (s *Server) Start() error {
 				WriteCounter: s.downlinkCounter,
 			}
 		}
-		return pktConn, nil
+		return pktConn, false, nil // a listening socket: the platform does not move it
 	}
 	bind := &bind{
 		listenFunc: listenFunc,

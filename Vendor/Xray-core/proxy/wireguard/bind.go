@@ -9,6 +9,7 @@ import (
 	"runtime"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -85,7 +86,9 @@ func perPacketError(err error) bool {
 
 type bind struct {
 	resolveFunc func(host string) (net.IP, error)
-	listenFunc  func() (net.PacketConn, error)
+	// listenFunc opens the bind's socket. Elarni: tracked reports that the platform moves the socket after a
+	// network change (internet.ContextWithTrackedSocket), so that a change need not reopen it.
+	listenFunc func() (c net.PacketConn, tracked bool, err error)
 	// downFunc takes the device down after its socket closed under it. Elarni: it gets the
 	// generation of that socket, so that the late close of a socket a rebind has since replaced
 	// cannot take down the device the rebind brought back.
@@ -97,20 +100,35 @@ type bind struct {
 	receiveRetry retry.Backoff
 	// sleep, set before the device starts, checks for sleep as a client's bind sends (sleep.go).
 	sleep *sleepWatch
+	// pathChanges, set before the device starts, counts the network changes a client's handler took
+	// (Elarni); nil for a server's bind.
+	pathChanges *atomic.Uint64
 
 	net.PacketConn
 	batch      *ipv4.PacketConn
 	counter    *PacketCounterConnection
 	closeCh    chan struct{}
 	generation uint64 // counts the sockets Open opened (Elarni)
-	mu         sync.Mutex
+	// Elarni: of the socket Open opened last, the count of pathChanges before it opened, and whether the
+	// platform moves it.
+	openedChanges uint64
+	tracked       bool
+	mu            sync.Mutex
 }
 
-// openedGeneration returns the generation of the socket Open opened last.
-func (b *bind) openedGeneration() uint64 {
+// opened returns the generation of the socket Open opened last and the count of network changes before
+// it opened.
+func (b *bind) opened() (generation, changes uint64) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	return b.generation
+	return b.generation, b.openedChanges
+}
+
+// socketMoves reports whether the bind has a socket open that the platform moves after a network change.
+func (b *bind) socketMoves() bool {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.PacketConn != nil && b.tracked
 }
 
 func (b *bind) Open(port uint16) (fns []conn.ReceiveFunc, actualPort uint16, err error) {
@@ -121,7 +139,12 @@ func (b *bind) Open(port uint16) (fns []conn.ReceiveFunc, actualPort uint16, err
 		return nil, 0, conn.ErrBindAlreadyOpen
 	}
 
-	c, err := b.listenFunc()
+	// Elarni: counted before the socket opens, so that a change while it opens counts as one after it.
+	var changes uint64
+	if b.pathChanges != nil {
+		changes = b.pathChanges.Load()
+	}
+	c, tracked, err := b.listenFunc()
 	if err != nil {
 		return nil, 0, err
 	}
@@ -131,6 +154,7 @@ func (b *bind) Open(port uint16) (fns []conn.ReceiveFunc, actualPort uint16, err
 	b.closeCh = ch
 	b.generation++
 	generation := b.generation
+	b.openedChanges, b.tracked = changes, tracked
 	batch, counter := batchConn(c)
 	var messages []ipv4.Message
 	if batch != nil {

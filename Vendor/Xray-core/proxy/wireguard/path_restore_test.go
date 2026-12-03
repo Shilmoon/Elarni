@@ -6,11 +6,14 @@ import (
 	"fmt"
 	"net"
 	"net/netip"
+	"sync"
 	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
 
+	xnet "github.com/xtls/xray-core/common/net"
+	"github.com/xtls/xray-core/common/session"
 	"github.com/xtls/xray-core/transport/internet"
 	"gvisor.dev/gvisor/pkg/tcpip/adapters/gonet"
 )
@@ -84,16 +87,72 @@ type restoreScene struct {
 	flow    *heldFlow
 	offline atomic.Bool
 	opens   atomic.Int32 // the client sockets the bind tried to open
+	// With sceneOptions.holdLoss: the bind's report of a socket that closed under it waits in its
+	// goroutine; lossHeld receives when it does, releaseLoss lets it on, and lossCommitted receives
+	// once the handler has taken it.
+	lossHeld, lossCommitted chan struct{}
+	releaseLoss             func()
+	// dropFrom is the client port whose datagrams the server neither reads nor answers, 0 for none.
+	dropFrom atomic.Int32
+}
+
+type sceneOptions struct {
+	amnezia  bool
+	ctx      context.Context        // the first dial's, which the bind dials its sockets with; Background when nil
+	sockopt  *internet.SocketConfig // the outbound's socket settings
+	holdLoss bool
 }
 
 func newRestoreScene(t *testing.T, amnezia bool) *restoreScene {
 	t.Helper()
+	return newRestoreSceneWith(t, sceneOptions{amnezia: amnezia})
+}
+
+// droppingSocket is the server's socket, which ignores the datagrams of one client port both ways, as a
+// path that went away does for the socket still on it.
+type droppingSocket struct {
+	net.PacketConn
+	from *atomic.Int32
+}
+
+func (d droppingSocket) dropped(addr net.Addr) bool {
+	udp, ok := addr.(*net.UDPAddr)
+	return ok && d.from.Load() != 0 && udp.Port == int(d.from.Load())
+}
+
+func (d droppingSocket) ReadFrom(p []byte) (int, net.Addr, error) {
+	for {
+		n, addr, err := d.PacketConn.ReadFrom(p)
+		if err != nil || !d.dropped(addr) {
+			return n, addr, err
+		}
+	}
+}
+
+func (d droppingSocket) WriteTo(p []byte, addr net.Addr) (int, error) {
+	if d.dropped(addr) {
+		return len(p), nil
+	}
+	return d.PacketConn.WriteTo(p, addr)
+}
+
+func newRestoreSceneWith(t *testing.T, o sceneOptions) *restoreScene {
+	t.Helper()
 	settings := map[string]string{}
-	if amnezia {
+	if o.amnezia {
 		settings = map[string]string{"jc": "2", "jmin": "10", "jmax": "20", "h1": "100000-100100", "h2": "200000-200100", "h3": "300000-300100", "h4": "400000-400100"}
 	}
-	f := newTunnelFixture(t, fixtureOptions{amnezia: amnezia, settings: settings, dns: offlineDNS{&atomic.Bool{}}})
-	s := &restoreScene{handler: f.handler}
+	s := &restoreScene{}
+	f := newTunnelFixture(t, fixtureOptions{amnezia: o.amnezia, settings: settings, dns: offlineDNS{&atomic.Bool{}},
+		wrapServer: func(c net.PacketConn) net.PacketConn { return droppingSocket{c, &s.dropFrom} }})
+	s.handler = f.handler
+	if o.sockopt != nil {
+		f.handler.streamSettings = &internet.MemoryStreamConfig{SocketSettings: o.sockopt}
+	}
+	ctx := o.ctx
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	endpoint := f.handler.conf.Peers[0].Endpoint
 	previous := internet.RequiredSocketController
 	internet.RequiredSocketController = func(_, address string, _ syscall.RawConn) error {
@@ -107,8 +166,11 @@ func newRestoreScene(t *testing.T, amnezia bool) *restoreScene {
 		return nil
 	}
 	t.Cleanup(func() { internet.RequiredSocketController = previous })
-	if err := f.handler.init(context.Background()); err != nil {
+	if err := f.handler.init(ctx); err != nil {
 		t.Fatal(err)
+	}
+	if o.holdLoss {
+		s.holdLoss(t)
 	}
 	s.flow = holdFlow(t, f, 5310)
 	if !s.flow.echoes(10 * time.Second) {
@@ -119,6 +181,35 @@ func newRestoreScene(t *testing.T, amnezia bool) *restoreScene {
 	// change does not come that close after a handshake; a test that changes at once would wait 5 s.
 	time.Sleep(50 * time.Millisecond)
 	return s
+}
+
+// holdLoss puts the gate of sceneOptions.holdLoss before the handler's take of a lost socket. The bind's
+// read loop reads downFunc when its socket closes, so the bind opens a socket again after the gate is in:
+// the loop of that socket reports through it.
+func (s *restoreScene) holdLoss(t *testing.T) {
+	t.Helper()
+	s.lossHeld, s.lossCommitted = make(chan struct{}, 1), make(chan struct{}, 1)
+	release := make(chan struct{})
+	var once sync.Once
+	s.releaseLoss = func() { once.Do(func() { close(release) }) }
+	t.Cleanup(s.releaseLoss)
+	h := s.handler
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	b := h.bind
+	b.mu.Lock()
+	taken := b.downFunc
+	b.downFunc = func(generation uint64) error {
+		s.lossHeld <- struct{}{}
+		<-release
+		err := taken(generation)
+		s.lossCommitted <- struct{}{}
+		return err
+	}
+	b.mu.Unlock()
+	if err := h.dev.BindUpdate(); err != nil {
+		t.Fatal(err)
+	}
 }
 
 // move runs the step a network change runs, with the new path failing or working, and returns how many
@@ -185,7 +276,7 @@ func TestWireGuardIgnoresTheCloseOfAReplacedSocket(t *testing.T) {
 		for _, failedFirst := range []bool{false, true} {
 			t.Run(fmt.Sprintf("failedFirst=%t", failedFirst), func(t *testing.T) {
 				s := newRestoreScene(t, amnezia)
-				replaced := s.handler.bind.openedGeneration()
+				replaced, _ := s.handler.bind.opened()
 				if failedFirst {
 					s.move(true)
 				}
@@ -340,6 +431,108 @@ func TestWireGuardComesBackUpWhereThePlatformMovesSockets(t *testing.T) {
 				}
 				if n != 1 {
 					t.Errorf("the change opened %d sockets, want 1", n)
+				}
+			})
+		}
+	})
+}
+
+// Regression (review-3 finding 33): the bind reports a socket that closed under it from a goroutine of its
+// own. Where the platform moves sockets, the only change that would restore the tunnel could come before
+// that report: it saw an up device that keeps its socket and did nothing, and the report then took the
+// device down until a change that might never come. The report brings the device back at once when a
+// change came after its socket opened.
+func TestWireGuardComesBackWhenItsSocketLossIsReportedAfterTheChange(t *testing.T) {
+	forBothEngines(t, func(t *testing.T, amnezia bool) {
+		withPacketMover(t, func() string { return "" })
+		s := newRestoreSceneWith(t, sceneOptions{amnezia: amnezia, holdLoss: true})
+		socket, _ := s.socket()
+		socket.Close() // as the platform does with a socket that cannot move
+		select {
+		case <-s.lossHeld:
+		case <-time.After(10 * time.Second):
+			t.Fatal("the bind did not report its closed socket")
+		}
+		if n := s.move(false); n != 0 {
+			t.Errorf("the change opened %d sockets before the loss was reported, want 0", n)
+		}
+		s.releaseLoss()
+		select {
+		case <-s.lossCommitted:
+		case <-time.After(10 * time.Second):
+			t.Fatal("the handler did not take the loss")
+		}
+		if n := s.opens.Load(); n != 1 {
+			t.Errorf("the tunnel opened %d sockets after the loss, want 1", n)
+		}
+		if !s.flow.echoes(firstHandshake) {
+			t.Error("the held flow stayed dead after the loss came after the change")
+		}
+	})
+}
+
+// loopbackInterface returns the name of the system's loopback interface.
+func loopbackInterface(t *testing.T) string {
+	t.Helper()
+	interfaces, err := net.Interfaces()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, i := range interfaces {
+		if i.Flags&net.FlagLoopback != 0 && i.Flags&net.FlagUp != 0 {
+			return i.Name
+		}
+	}
+	t.Fatal("no loopback interface")
+	return ""
+}
+
+// Regression (review-3 finding 34): where the platform moves sockets, a change rebound no bind at all, also
+// one whose socket the platform does not track: one pinned to an interface (which may come back under the
+// same name with a new index, the old socket left on the old one) or to a source address. Such a bind must
+// rebind on a change as before; the server ignoring its old socket stands for the path that left it.
+func TestWireGuardRebindsAnUntrackedSocketWhereThePlatformMovesSockets(t *testing.T) {
+	forBothEngines(t, func(t *testing.T, amnezia bool) {
+		pinned := map[string]func(t *testing.T) sceneOptions{
+			"interface": func(t *testing.T) sceneOptions {
+				return sceneOptions{sockopt: &internet.SocketConfig{Interface: loopbackInterface(t)}}
+			},
+			"source": func(*testing.T) sceneOptions {
+				ctx := session.ContextWithOutbounds(context.Background(), []*session.Outbound{{Gateway: xnet.ParseAddress("127.0.0.1")}})
+				return sceneOptions{ctx: ctx}
+			},
+		}
+		for _, name := range []string{"interface", "source"} {
+			t.Run(name, func(t *testing.T) {
+				var endpoint atomic.Value
+				endpoint.Store("")
+				handed := withPacketMover(t, func() string { return endpoint.Load().(string) })
+				o := pinned[name](t)
+				o.amnezia = amnezia
+				s := newRestoreSceneWith(t, o)
+				endpoint.Store(s.handler.conf.Peers[0].Endpoint)
+				socket, generation := s.socket()
+				s.dropFrom.Store(int32(socket.LocalAddr().(*net.UDPAddr).Port))
+				s.opens.Store(0)
+				// The whole step of a change: the platform's, then the handler's.
+				internet.SocketPathChanged()
+				for deadline := time.Now().Add(5 * time.Second); ; {
+					if _, now := s.socket(); now != generation {
+						break
+					}
+					if time.Now().After(deadline) {
+						t.Fatal("the change kept the pinned socket")
+					}
+					time.Sleep(time.Millisecond)
+				}
+				if n := handed.Load(); n != 0 {
+					t.Errorf("the platform was handed the pinned socket %d times, want 0", n)
+				}
+				if n := s.opens.Load(); n != 1 {
+					t.Errorf("the change opened %d sockets, want 1", n)
+				}
+				if !s.flow.echoes(firstHandshake) {
+					t.Error("the held flow stayed dead after the change")
 				}
 			})
 		}

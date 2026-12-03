@@ -37,8 +37,8 @@ func TestBindMovesDatagramBatchesWithReservedBytesAndCounters(t *testing.T) {
 	}
 	defer peer.Close()
 	read, written := &testCounter{}, &testCounter{}
-	b := &bind{reserved: []byte{7, 8, 9}, listenFunc: func() (net.PacketConn, error) {
-		return &PacketCounterConnection{PacketConn: socket, ReadCounter: read, WriteCounter: written}, nil
+	b := &bind{reserved: []byte{7, 8, 9}, listenFunc: func() (net.PacketConn, bool, error) {
+		return &PacketCounterConnection{PacketConn: socket, ReadCounter: read, WriteCounter: written}, false, nil
 	}}
 	fns, _, err := b.Open(0)
 	if err != nil {
@@ -137,7 +137,7 @@ func TestBindEnlargesTheSocketBuffers(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	b := &bind{listenFunc: func() (net.PacketConn, error) { return &PacketCounterConnection{PacketConn: socket}, nil }}
+	b := &bind{listenFunc: func() (net.PacketConn, bool, error) { return &PacketCounterConnection{PacketConn: socket}, false, nil }}
 	if _, _, err := b.Open(0); err != nil {
 		t.Fatal(err)
 	}
@@ -172,7 +172,7 @@ func TestBindReusesTheEndpointOfAnUnchangedPeer(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			b := &bind{listenFunc: func() (net.PacketConn, error) { return wrap(socket), nil }}
+			b := &bind{listenFunc: func() (net.PacketConn, bool, error) { return wrap(socket), false, nil }}
 			fns, _, err := b.Open(0)
 			if err != nil {
 				t.Fatal(err)
@@ -226,7 +226,7 @@ func benchmarkBindReceive(b *testing.B, wrap func(net.PacketConn) net.PacketConn
 		b.Fatal(err)
 	}
 	defer peer.Close()
-	bd := &bind{listenFunc: func() (net.PacketConn, error) { return wrap(socket), nil }}
+	bd := &bind{listenFunc: func() (net.PacketConn, bool, error) { return wrap(socket), false, nil }}
 	fns, _, err := bd.Open(0)
 	if err != nil {
 		b.Fatal(err)
@@ -310,7 +310,7 @@ type received struct {
 // outlasts: only Close ends one. It starts one call of the receive function.
 func openScripted(t *testing.T, socket *scriptedSocket) (*bind, [][]byte, []int, <-chan received) {
 	t.Helper()
-	b := &bind{listenFunc: func() (net.PacketConn, error) { return socket, nil }, receiveRetry: retry.Backoff{Min: time.Hour, Max: time.Hour}}
+	b := &bind{listenFunc: func() (net.PacketConn, bool, error) { return socket, false, nil }, receiveRetry: retry.Backoff{Min: time.Hour, Max: time.Hour}}
 	fns, _, err := b.Open(0)
 	if err != nil {
 		t.Fatal(err)
