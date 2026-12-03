@@ -41,6 +41,8 @@ final class SubscriptionApprovalChallengeVault {
   private struct Entry {
     let subscriptionID: String
     let candidateChain: [String]
+    /// Whether the user's import asked for the fetch this challenge interrupted (D-6).
+    let explicitImport: Bool
     let expiry: Date
   }
 
@@ -61,7 +63,8 @@ final class SubscriptionApprovalChallengeVault {
 
   func issue(
     subscriptionID: String,
-    requirement: SubscriptionApprovalRequirement
+    requirement: SubscriptionApprovalRequirement,
+    explicitImport: Bool = false
   ) throws -> SubscriptionSafetyWarning {
     entries = entries.filter { $0.value.subscriptionID != subscriptionID && $0.value.expiry > now() }
     let token = try randomBytes(32)
@@ -72,6 +75,7 @@ final class SubscriptionApprovalChallengeVault {
     entries[token] = Entry(
       subscriptionID: subscriptionID,
       candidateChain: requirement.candidateChain,
+      explicitImport: explicitImport,
       expiry: now().addingTimeInterval(lifetime)
     )
     return SubscriptionSafetyWarning(
@@ -90,7 +94,8 @@ final class SubscriptionApprovalChallengeVault {
     )
   }
 
-  func consume(_ token: String, subscriptionID: String) throws -> [String] {
+  /// The approved chain and whether the interrupted fetch was the user's import, which its approval carries on.
+  func consume(_ token: String, subscriptionID: String) throws -> (chain: [String], explicitImport: Bool) {
     guard let entry = entries[token] else { throw SubscriptionSafetyError.invalidChallenge }
     guard entry.subscriptionID == subscriptionID else {
       throw SubscriptionSafetyError.invalidChallenge
@@ -100,7 +105,7 @@ final class SubscriptionApprovalChallengeVault {
       throw SubscriptionSafetyError.invalidChallenge
     }
     entries.removeValue(forKey: token)
-    return entry.candidateChain
+    return (entry.candidateChain, entry.explicitImport)
   }
 
   func revoke(_ token: String) {

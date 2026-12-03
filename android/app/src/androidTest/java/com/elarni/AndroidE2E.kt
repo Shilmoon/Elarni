@@ -104,6 +104,7 @@ class AndroidE2E {
             assertEquals(0, snapshot().sources.size)
             call("approveSource", obj("token" to warning.getString("token")))
             val original = snapshot(); val source = original.sources.single(); val id = source.getString("id")
+            assertEquals("The user's import selects its first server (D-6)", original.nodes.single().getString("id"), original.selected)
             assertEquals("Synthetic provider", source.getString("name"))
             assertEquals(20, source.getJSONObject("metadata").getInt("download"))
             call("select", obj("id" to original.nodes.single().getString("id")))
@@ -186,6 +187,18 @@ class AndroidE2E {
             feed.body = link("Provider one", 18081); feed.headers = mapOf("hide-url" to "true")
             call("refresh", obj("id" to id))
             assertEquals("sharing_disabled", expectFailure { call("share", obj("id" to id, "subscription" to true)) })
+            // D-9b: a known restriction stays when a later answer leaves it out.
+            feed.headers = emptyMap()
+            call("refresh", obj("id" to id))
+            assertEquals("sharing_disabled", expectFailure { call("share", obj("id" to id, "subscription" to true)) })
+            // D-6: a refresh leaves an empty selection empty; only the user's import selects a server.
+            call("import", obj("text" to link("Local", 18090)))
+            val alone = snapshot().sources.single { !it.has("url") }
+            call("select", obj("id" to alone.objects("nodes").single().getString("id")))
+            call("deleteSource", obj("id" to alone.getString("id")))
+            assertTrue(snapshot().selected.isEmpty())
+            call("refresh", obj("id" to id))
+            assertTrue("A refresh selected a server", snapshot().selected.isEmpty())
         }
     }
 
@@ -549,6 +562,13 @@ class AndroidE2E {
             call("refresh", obj("id" to id))
             assertEquals("Bare", snapshot().routes.single().string("name"))
             assertTrue(snapshot().source(id).mapObject("metadata").string("directiveNotice").isEmpty())
+            // N-4: every directive is decoded, so a refused one before the last, which applies, is noted too.
+            feed.headers = mapOf("routing" to "happ://routing/add/not-a-routing-profile")
+            feed.body = link("Provider one", 18081) + "\nhapp://routing/onadd/" + Base64.encodeToString(obj("Name" to "Last", "RemoteDNSType" to "DoU",
+                "RemoteDNSIP" to "1.1.1.1", "DomesticDNSType" to "DoU", "DomesticDNSIP" to "8.8.8.8").toString().toByteArray(), Base64.NO_WRAP)
+            call("refresh", obj("id" to id))
+            assertEquals("Last", snapshot().routes.single().string("name"))
+            assertTrue(snapshot().source(id).mapObject("metadata").string("directiveNotice").isNotEmpty())
         }
     }
     @Test fun e_providerRoutingKeepsTheUsersAssignment() {
@@ -956,6 +976,18 @@ class AndroidE2E {
             // A provider's server the user removed stays out; a refresh must not add it back.
             assertEquals(listOf("First", "Mine"), snapshot().nodes.map { it.string("name") })
             assertEquals(listOf(third to "Third"), snapshot().sources.single().objects("hiddenNodes").map { it.string("id") to it.string("name") })
+            // N-7: a server the compiler refuses (two outbounds under one tag) takes no hidden server's place either. Named as the
+            // hidden one, it is the feed's only server, so the refresh fails and the last published feed stays.
+            val served = feed.body
+            feed.body = JSONArray(listOf(obj("remarks" to "Third", "outbounds" to JSONArray(listOf(
+                obj("tag" to "proxy", "protocol" to "vless", "settings" to obj("vnext" to JSONArray(listOf(obj("address" to "127.0.0.1", "port" to 18083,
+                    "users" to JSONArray(listOf(obj("id" to "00000000-0000-4000-8000-000000000001", "encryption" to "none")))))))),
+                obj("tag" to "proxy", "protocol" to "freedom")))))).toString()
+            assertEquals("unsupported_profile", expectFailure { call("refresh", obj("id" to id)) })
+            assertEquals(listOf("First", "Mine"), snapshot().nodes.map { it.string("name") })
+            assertEquals(listOf(third to "Third"), snapshot().sources.single().objects("hiddenNodes").map { it.string("id") to it.string("name") })
+            feed.body = served
+            call("refresh", obj("id" to id))
             val password = "synthetic password only"
             call("restore", obj("text" to call("backup", obj("password" to password)).getString("text"), "password" to password))
             val restored = snapshot()
@@ -1024,11 +1056,13 @@ class AndroidE2E {
             assertNotEquals(shown(first), shown(second))
             HTTPFixture().use { raw ->
                 // In another format a refresh fetches that format's link, here on another host; the ID shown follows it.
+                // D-4: a 3x-ui account page names the formats, not a body's info member; the core follows the page to the feed it
+                // names, on that other host, which takes its own review.
                 raw.body = link("Raw server")
-                feed.body = obj("info" to obj("subUrl" to raw.url), "tag" to "proxy", "protocol" to "vless", "settings" to obj("vnext" to JSONArray(listOf(obj("address" to "127.0.0.1", "port" to 18080,
-                    "users" to JSONArray(listOf(obj("id" to "00000000-0000-4000-8000-000000000001", "encryption" to "none")))))))).toString()
-                call("refresh", obj("id" to second))
-                call("refresh", obj("id" to second, "format" to "raw")).optJSONObject("warning")?.let { call("approveSource", obj("token" to it.getString("token"))) }
+                feed.body = accountPage(raw.url)
+                approvingAll(call("refresh", obj("id" to second)))
+                assertEquals(raw.url, snapshot().source(second).mapObject("links").string("raw"))
+                approvingAll(call("refresh", obj("id" to second, "format" to "raw")))
                 assertEquals("raw", snapshot().source(second).string("format"))
                 assertEquals(raw.hwids.getValue("/feed"), shown(second))
             }
@@ -1514,8 +1548,13 @@ class AndroidE2E {
         assertEquals(first.objects("nodes").single().getString("id"), joined.objects("nodes").first().getString("id"))
     }
     @Test fun e_overlongNameSaysWhichLimit() {
-        assertEquals("catalog_limit", expectFailure { call("import", obj("text" to link("x".repeat(1025)))) })
-        call("import", obj("text" to link("x".repeat(1024))))
+        // N-5: the core cleans every imported server's name once; one over 256 code points takes the generated
+        // "protocol · transport · security" label, so an import no longer reaches the catalog's 1,024-character limit.
+        call("import", obj("text" to link("x".repeat(1025))))
+        val name = snapshot().nodes.single().string("name")
+        assertTrue(name, name.startsWith("VLESS") && name.codePointCount(0, name.length) <= 256)
+        // A rename still says which limit it breaks.
+        assertEquals("invalid_input", expectFailure { call("renameNode", obj("id" to snapshot().nodes.single().getString("id"), "name" to "x".repeat(1025))) })
     }
     @Test fun e_shareWithoutAFileIsIgnored() {
         val launchIntent = Intent(ui.activity.intent)
@@ -1572,19 +1611,27 @@ class AndroidE2E {
         }
     }
     @Test fun e_formatRefreshKeepsTheOtherFormats() {
-        HTTPFixture().use { feed ->
-            // Only the default format's response names the provider's other formats.
-            feed.body = obj("info" to obj("subUrl" to "${feed.url}/raw"), "tag" to "proxy", "protocol" to "vless", "settings" to obj("vnext" to JSONArray(listOf(obj("address" to "127.0.0.1", "port" to 18080,
-                "users" to JSONArray(listOf(obj("id" to "00000000-0000-4000-8000-000000000001", "encryption" to "none")))))))).toString()
+        HTTPFixture().use { feed -> HTTPFixture().use { raw ->
+            // Only a 3x-ui account page names the provider's other formats (D-4: a body's info member is no longer read); the
+            // core follows it to the feed it names, here on another host.
+            raw.body = link("Raw server")
+            feed.body = accountPage(raw.url)
             val id = subscribe(feed)
-            assertEquals("${feed.url}/raw", snapshot().source(id).mapObject("links").string("raw"))
-            fun refresh(format: String = "") = call("refresh", obj("id" to id, "format" to format)).optJSONObject("warning")?.let { call("approveSource", obj("token" to it.getString("token"))) }
-            feed.body = link("Raw server")
+            assertEquals(raw.url, snapshot().source(id).mapObject("links").string("raw"))
+            // D-4: no refresh stores whether the account is enabled or online; the details ask the page live. The feed's approval
+            // does not cover the page's own link (?format=info) on this loopback server, so the ask meets a review, which shows
+            // nothing and reaches no server (the parsed answer is the core's test, TestSubscriptionAccountInfoAsksTheInfoFormat).
+            assertFalse(snapshot().source(id).mapObject("metadata").let { it.has("enabled") || it.has("online") })
+            val asked = feed.requests.get()
+            assertNull(runBlocking { repo.accountInfo(id) })
+            assertEquals(asked, feed.requests.get())
+            assertNull(repo.state.value.approval)
+            fun refresh(format: String = "") = approvingAll(call("refresh", obj("id" to id, "format" to format)))
             refresh("raw")
             refresh()
             assertEquals("raw", snapshot().source(id).string("format"))
-            assertEquals("${feed.url}/raw", snapshot().source(id).mapObject("links").string("raw"))
-        }
+            assertEquals(raw.url, snapshot().source(id).mapObject("links").string("raw"))
+        } }
     }
     @Test fun e_sourceReviewLetsTheOthersRefresh() {
         HTTPFixture().use { one -> HTTPFixture().use { two -> HTTPFixture().use { moved ->
@@ -1597,9 +1644,29 @@ class AndroidE2E {
             val requests = two.requests.get()
             runBlocking { repo.maintenance(time) }
             assertNotNull(repo.state.value.approval)
-            call("reject")
-            runBlocking { repo.maintenance(time) }
+            // D-2: the review is stored with its own subscription and holds back no other, in the same pass.
             assertTrue("the second provider never refreshed", two.requests.get() > requests)
+            val waiting = snapshot().source(first)
+            assertEquals("needsApproval", waiting.string("status"))
+            assertEquals(now() + minOf(7200, snapshot().settings.getInt("subscriptionAutoUpdateHours") * 3600), waiting.getDouble("nextRefreshAt"), 60.0)
+            // Rejected, it waits out that time, a restart included, instead of asking again at the next pass.
+            call("reject")
+            val asked = one.requests.get()
+            runBlocking { repo.maintenance(now(), wait = true) }
+            assertEquals(asked, one.requests.get())
+            // D-3: an approved answer that then fails is the refresh's own failure, a manual one, which retries soon instead of
+            // waiting out the review's time.
+            moved.status = 503
+            assertEquals("provider_error", expectFailure { approvingAll(call("refresh", obj("id" to first))) })
+            val failed = snapshot().source(first)
+            assertEquals(listOf("failed", "provider_error"), listOf(failed.string("status"), failed.string("refreshError")))
+            assertEquals(now() + 60, failed.getDouble("nextRefreshAt"), 30.0)
+            // The review of a stored subscription that is gone since, deleted here, does not bring it back.
+            moved.status = 200
+            val token = call("refresh", obj("id" to first)).getJSONObject("warning").getString("token")
+            call("deleteSource", obj("id" to first))
+            assertEquals("approval_expired", expectFailure { call("approveSource", obj("token" to token)) })
+            assertEquals(listOf(second), snapshot().sources.map { it.getString("id") })
         } } }
     }
     @Test fun e_cancelEndsTheBackgroundPass() {
@@ -1689,9 +1756,18 @@ class AndroidE2E {
         while (result.has("warning")) result = call("approveResource", obj("token" to result.getJSONObject("warning").getString("token")))
     }
     private fun subscribe(feed: HTTPFixture): String {
-        call("approveSource", obj("token" to call("import", obj("text" to feed.url)).getJSONObject("warning").getString("token")))
+        // A feed an account page names on another host takes a review of its own (D-4).
+        approvingAll(call("approveSource", obj("token" to call("import", obj("text" to feed.url)).getJSONObject("warning").getString("token"))))
         return snapshot().sources.single { it.string("url") == feed.url }.getString("id")
     }
+    /** Approves each review a subscription's refresh raises in turn, as the user would. */
+    private fun approvingAll(result: JSONObject): JSONObject {
+        var value = result
+        while (value.has("warning")) value = call("approveSource", obj("token" to value.getJSONObject("warning").getString("token")))
+        return value
+    }
+    /** 3x-ui's account page, which names the subscription's feed in raw format (D-4). */
+    private fun accountPage(raw: String) = obj("sId" to "synthetic-account", "enabled" to true, "subUrl" to raw).toString()
     private fun allowNotifications(): android.app.NotificationManager {
         if (android.os.Build.VERSION.SDK_INT >= 33) InstrumentationRegistry.getInstrumentation().uiAutomation.grantRuntimePermission(ui.activity.packageName, android.Manifest.permission.POST_NOTIFICATIONS)
         return ui.activity.getSystemService(android.app.NotificationManager::class.java)

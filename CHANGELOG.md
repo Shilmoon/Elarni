@@ -4,6 +4,51 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
 
 ## Unreleased
 
+### Fixed
+
+- Server names from a provider lose control characters and text-direction overrides, and line
+  breaks and tabs in them become spaces. A server without a name, or with one over 256 characters, is named
+  after its protocol, transport and security ("VLESS · tcp · reality") on every platform, instead
+  of "Profile 1", its bare protocol or the overlong name; such a name no longer changes when the
+  provider reorders its list. macOS and iOS no longer replace a name that contains other invisible
+  formatting characters, such as those inside some emoji.
+- macOS and iOS: a server whose saved settings went missing from the Keychain no longer stops its
+  subscription from refreshing; the refresh keeps the server and saves its settings again.
+
+### Changed
+
+- For contributors: the core reads what a subscription's provider says beside its servers
+  (traffic, expiry, title, refresh hours, announcements, links, routing) when the app passes the
+  feed's headers to `importClientProfiles`; `fetchSubscription` with `followAccountPage` loads the
+  feed a 3x-ui account page names (JSON, then the plain list, then Clash) through the same safety
+  approvals; `subscriptionAccountInfo` asks a 3x-ui subscription's account page live.
+  `elarni-domain` gains `subscriptionSchedule` (when to refresh next) and `subscriptionMerge`
+  (which stored server each fetched one continues). Windows, Linux, Android, macOS and iOS use
+  them instead of their own copies, so a subscription behaves the same on every platform:
+- A refresh that removes the selected server picks the next one in one order everywhere: with
+  connection recovery on, its list first, then the subscription's own servers in feed order; with
+  none left, the selection is cleared and Elarni stops trying to connect. A refresh no longer
+  selects a server when none was selected; adding a subscription or importing a server does.
+- A refresh that fails for a passing reason (network, timeout, provider error) is retried after
+  1 and 5 minutes, then every 30 minutes until it succeeds. A subscription that is gone, denied,
+  encrypted or unreadable, and a device-limit answer, wait the regular interval. Updating it by
+  hand starts over.
+- A subscription whose answer waits for approval is asked again after two hours (or its refresh
+  interval, when shorter), also after a restart. On Android it no longer holds back the other
+  subscriptions' refreshes, and a subscription restored from a backup refreshes on its own instead
+  of waiting for a manual update.
+- Servers this app cannot use are left out before the refresh matches the rest, so they never
+  take over a stored server's place, health or favorite. A server whose provider only rewrites its
+  name or one of its REALITY values keeps its last successful check (Android).
+- Only the last provider routing Elarni can read applies; the subscription says when one was
+  refused. Links to a subscription's other formats stay until its provider names others.
+- A 3x-ui account page served as the subscription leads to its feed. macOS and iOS no longer ask
+  each provider a second time (`?format=info`) on every refresh; instead the subscription's
+  details ask the account page whether the account is on and online when they open, on every
+  platform. Only the links to other formats it names on the subscription's own address, and a
+  request to hide the subscription's URL, are kept: a 3x-ui behind a reverse proxy names its
+  internal port. A provider's request to hide the URL is never lifted by a later answer.
+
 ## 0.6.6 - 2026-11-30
 
 ### Changed

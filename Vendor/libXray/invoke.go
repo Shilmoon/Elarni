@@ -66,6 +66,17 @@ func InvokeRequest(request LibXrayInvokeRequest) string {
 			return encodeInvokeResponse(nil, errors.New("invalid client import payload"))
 		}
 		result, err := share.ImportFeedProfiles(payload.Text, payload.SourceURL)
+		if payload.MigrationHeaders == nil && payload.Headers != nil {
+			payload.MigrationHeaders = map[string]string{}
+			for _, key := range []string{"new-url", "new-domain", "fallback-url"} {
+				if value, ok := payload.Headers[key]; ok {
+					payload.MigrationHeaders[key] = value
+				}
+			}
+		}
+		if err == nil && payload.Headers != nil {
+			result.Provider = share.ReadProviderReply(payload.Headers, result)
+		}
 		if err == nil && payload.SourceURL != "" {
 			// An invalid move hint is ignored so the parsed servers still apply.
 			if newURL, hintErr := share.SubscriptionMigrationURL(payload.SourceURL, result.Migration, payload.MigrationHeaders); hintErr == nil {
@@ -106,7 +117,7 @@ func InvokeRequest(request LibXrayInvokeRequest) string {
 		return invokePing(request.Payload)
 	case LibXrayMethodPrepareProbe, LibXrayMethodCancelProbe, LibXrayMethodReleaseProbe:
 		return invokeProbeOperation(request.Method, request.Payload)
-	case LibXrayMethodFetchSubscription, LibXrayMethodFetchResource, LibXrayMethodDownloadUpdate, LibXrayMethodPrepareFetch, LibXrayMethodCancelFetch, LibXrayMethodReleaseFetch:
+	case LibXrayMethodFetchSubscription, LibXrayMethodSubscriptionAccountInfo, LibXrayMethodFetchResource, LibXrayMethodDownloadUpdate, LibXrayMethodPrepareFetch, LibXrayMethodCancelFetch, LibXrayMethodReleaseFetch:
 		return invokeFetch(request.Method, request.Payload)
 	case "validateSubscriptionFetchOptions":
 		payload, err := decodePayload[share.SubscriptionFetchRequest](request.Payload)

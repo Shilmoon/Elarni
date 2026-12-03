@@ -1204,6 +1204,13 @@ enum RoutingDomainDecoder {
   }
 
   static func request(_ operation: String, payload: [String: Any]) throws -> [String: Any] {
+    let reply = try requestStatus(operation, payload: payload)
+    guard reply.status == ELARNI_STATUS_OK, let response = reply.response else { throw RoutingStoreError.invalidImport }
+    return response
+  }
+
+  /// One request's status with its reply, for a caller that tells its failures apart.
+  static func requestStatus(_ operation: String, payload: [String: Any]) throws -> (status: ElarniStatus, response: [String: Any]?) {
     guard elarni_abi_version() == ELARNI_ABI_VERSION else {
       throw RoutingStoreError.invalidImport
     }
@@ -1224,14 +1231,9 @@ enum RoutingDomainDecoder {
       )
     }
     defer { elarni_buffer_free(output) }
-    guard status == ELARNI_STATUS_OK, let bytes = output.data else {
-      throw RoutingStoreError.invalidImport
-    }
+    guard let bytes = output.data else { return (status, nil) }
     let data = Data(bytes: bytes, count: output.len)
-    guard let response = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
-      throw RoutingStoreError.invalidImport
-    }
-    return response
+    return (status, try? JSONSerialization.jsonObject(with: data) as? [String: Any])
   }
 
   static func canonicalImport(_ content: String) -> Data? {

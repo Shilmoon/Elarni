@@ -26,12 +26,12 @@ func TestSubscriptionFetchIdentifiesHostPlatform(t *testing.T) {
 	}))
 	defer server.Close()
 	request := fetchRequest{URL: server.URL, InstallationID: "fixture-installation"}
-	warning, err := fetchFeed(request)
+	warning, err := fetchFeed(request, false)
 	if err != nil {
 		t.Fatal(err)
 	}
 	request.ApprovedChain = warning.(map[string]any)["warning"].(map[string]any)["chain"].([]string)
-	if _, err := fetchFeed(request); err != nil {
+	if _, err := fetchFeed(request, false); err != nil {
 		t.Fatal(err)
 	}
 	got := <-headers

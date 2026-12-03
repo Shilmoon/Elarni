@@ -77,10 +77,21 @@ extension _ProxyAutomation on DesktopProxy {
       if (error is PlatformException &&
           {'busy', 'cancelled'}.contains(error.code))
         return;
-      // Failures after the fetch (validation, compiling, saving) discard the
-      // candidate and its backoff; without one this item would starve the rest.
-      // It follows the catalog's retry schedule, so it never delays a retry
-      // that the catalog recorded.
+      // A subscription's failure is recorded on it, also one whose
+      // publication rolled back, and follows its schedule (D-9f). Only one
+      // whose record could not be saved waits here, on the same retry steps;
+      // without that this item would starve the rest.
+      final kept = _catalog;
+      final source = kept?.sources
+          .where((source) => source['id'] == due?['id'])
+          .firstOrNull;
+      if (due != null &&
+          source != null &&
+          !kept!.subscriptionRefreshDue(source)) {
+        _refreshBackoff.remove(key);
+        _listener?.call('scheduled_refresh_failed');
+        return;
+      }
       final failures = (_refreshBackoff[key]?.failures ?? 0) + 1;
       _refreshBackoff[key] = (
         until: now.add(Duration(seconds: DesktopCatalog.retryDelay(failures))),

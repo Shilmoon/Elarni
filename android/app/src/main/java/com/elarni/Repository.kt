@@ -150,13 +150,16 @@ class Repository(private val app: ElarniApplication) {
      *  a Disconnect, the VPN's end or a listed app installed again ends it. */
     private var withoutListedApp = false
     private var approval: Approval? = null
-    /** Routes whose background refresh raised an approval, until when the other routes go first. */
+    /** Routes whose background refresh raised an approval, until when the other routes go first. A subscription's wait is stored
+     *  with it ([Catalog.awaitApproval]). */
     private val approvalBackoff = mutableMapOf<String, Double>()
     /** Counts changes to [catalog], so that publishing copies it only when it changed. */
     private var edits = 0L
     private var copied = -1L
+    /** A subscription's review ([command] empty) records whether its subscription was being [added], absent from the applied
+     *  catalog when it was asked, and whether the user's import asked it ([explicitImport], D-6). */
     private data class Approval(val token: String, val base: Long, val expires: Double, val candidate: Catalog, val warning: JSONObject,
-        val command: String = "", val args: JSONObject = JSONObject())
+        val command: String = "", val args: JSONObject = JSONObject(), val added: Boolean = false, val explicitImport: Boolean = false)
     private val mutable = MutableStateFlow(AppState())
     val state = mutable.asStateFlow()
     private val ready = CompletableDeferred<Unit>()
@@ -261,7 +264,7 @@ class Repository(private val app: ElarniApplication) {
         return restores.edit().putLong("crashRestoredAt", time).commit()
     }
     /** Whether the background job has anything to do: a subscription or route list to refresh, or an expiry to remind of. */
-    private fun backgroundWork() = catalog.sources.any { catalog.nextRefresh(it) != null || catalog.settings.optBoolean("expiryReminders") && it.mapObject("metadata").has("expire") } ||
+    private fun backgroundWork() = catalog.sources.any { it.has("url") || catalog.settings.optBoolean("expiryReminders") && it.mapObject("metadata").has("expire") } ||
         catalog.routes.any { !it.isNull("nextManagedRefreshAt") || !it.isNull("nextGeoRefreshAt") } ||
         // The job also looks for a release to install by itself.
         !BuildConfig.ELARNI_RECORDING && catalog.settings.optBoolean("autoUpdate") && catalog.settings.string("updateFeedURL").isNotEmpty()
@@ -587,6 +590,10 @@ class Repository(private val app: ElarniApplication) {
         // A failed start keeps its interface only for recovery to retry; without a server or recovery it just drops traffic.
         val release = !wasRunning && engine.service?.holdsTunnel == true && (candidate.selected.isEmpty() || !wantsRecovery(candidate))
         if (release && candidate.selected.isEmpty()) candidate.data.put("connectionIntent", false)
+        // A refresh that took the selected server and left none to follow it (D-5) ends the connection the user wanted, also
+        // with the core already down: paused for sleep, or failed and waiting for recovery. A later selection connects nothing.
+        val intentEnds = refresh && before.selected.isNotEmpty() && candidate.selected.isEmpty()
+        if (intentEnds) candidate.data.put("connectionIntent", false)
         var journal = false; var started = false
         try {
             if (runtimeChanged) {
@@ -597,7 +604,8 @@ class Repository(private val app: ElarniApplication) {
             }
             check(generation)
             persist(candidate)
-            catalog = candidate; revision++; approval = null
+            // A subscription's review refreshes the catalog as it is when approved, so a change does not expire it (D-2).
+            catalog = candidate; revision++; if (approval?.command?.isEmpty() != true) approval = null
             val routingChanged = canonicalRouting(before) != canonicalRouting(candidate)
             val oldNodes = before.nodes.associateBy { it.string("id") }
             val newNodes = candidate.nodes.associateBy { it.string("id") }
@@ -614,6 +622,10 @@ class Repository(private val app: ElarniApplication) {
                 engine.stop()
                 if (candidate.selected.isEmpty()) { automation.stop(); state("disconnected") }
                 engine.service?.finish()
+            }
+            if (intentEnds && automation.intent) {
+                automation.stop(); catalog.data.put("automationEpisode", automation.episode())
+                if (!engine.running) { state("disconnected"); engine.service?.finish() }
             }
             publish()
             retireAssets()
@@ -682,12 +694,13 @@ class Repository(private val app: ElarniApplication) {
         }
         return obj("results" to results)
     }
-    private fun dispatch(command: String, args: JSONObject, generation: Long): JSONObject = try {
-        dispatchUnchecked(command, args, generation)
+    /** [manual]: the user started [command], not the background pass; a manual refresh that fails starts the short retries again. */
+    private fun dispatch(command: String, args: JSONObject, generation: Long, manual: Boolean = true): JSONObject = try {
+        dispatchUnchecked(command, args, generation, manual)
     } catch (review: ResourceReview) {
         check(generation); challengeResource(review, command, args)
     }
-    private fun dispatchUnchecked(command: String, args: JSONObject, generation: Long): JSONObject {
+    private fun dispatchUnchecked(command: String, args: JSONObject, generation: Long, manual: Boolean): JSONObject {
         val id = args.string("id")
         when (command) {
             "read" -> return catalog.data.copy()
@@ -815,28 +828,32 @@ class Repository(private val app: ElarniApplication) {
         // A delete or hide gave the apps routed through its servers the routing rules ([apply]).
         var targetsMoved = false
         when (command) {
-            "import" -> warning = candidate.importText(args.getString("text"))
-            "refresh" -> {
-                try {
-                    warning = candidate.refresh(id, format = args.string("format").takeIf(String::isNotEmpty))
-                    // A failure to apply counts as a failed refresh too, so the retry delays apply.
-                    if (warning == null) { check(generation); return replacing(catalog.selected) { apply(candidate, generation, refresh = true) } }
-                } catch (error: Exception) {
-                    if (error is ResourceReview) throw error
-                    // The candidate may hold half the update; record the failure on the applied catalog.
-                    // A download that a network change cancelled did not fail; the next pass retries it.
-                    check(generation); if (code(error) == "fetch_cancelled") throw error
-                    val failed = catalog.copy(); failed.refreshFailed(id, code(error)); apply(failed, generation); throw error
-                }
+            "import" -> {
+                warning = candidate.importText(args.getString("text"))
+                // The import of a stored subscription that needs a review waits for it as its refresh would (D-2); approving it
+                // finishes the user's import (D-6).
+                if (warning != null) { awaitApproval(warning.getString("subscriptionId"), warning, generation); check(generation); return challenge(candidate, warning, explicitImport = true) }
             }
+            "refresh" -> return publishRefresh(id, candidate, generation, manual) { candidate.refresh(id, format = args.string("format").takeIf(String::isNotEmpty)) }
             "approveSource" -> {
                 val value = approval ?: throw AppFailure("approval_expired")
-                if (value.token != args.string("token") || value.base != revision || value.expires < now()) throw AppFailure("approval_expired")
+                // A subscription's review runs its refresh again on the catalog as it is now, so the refreshes of other
+                // subscriptions meanwhile do not expire it (D-2).
+                if (value.command.isNotEmpty() || value.token != args.string("token") || value.expires < now()) throw AppFailure("approval_expired")
                 approval = null
-                val approved = value.candidate.copy()
-                val next = approved.refresh(value.warning.getString("subscriptionId"), value.warning.getJSONArray("chain"), value.warning.string("format"))
-                if (next != null) return challenge(approved, next)
-                return replacing(catalog.selected) { apply(approved, generation) }
+                val sourceId = value.warning.getString("subscriptionId")
+                val approved = catalog.copy()
+                // A subscription an import is adding is in the review's candidate only. One that was stored when the review was
+                // asked and is gone since, deleted or replaced by a restore, stays gone.
+                if (approved.sources.none { it.string("id") == sourceId }) {
+                    if (!value.added) throw AppFailure("approval_expired")
+                    approved.putSource(value.candidate.source(sourceId).copy())
+                }
+                // The approved answer continues what asked for it: the user's import selects a server when none is (D-6); a
+                // failure is recorded as the refresh's own, a manual one.
+                return publishRefresh(sourceId, approved, generation, manual = true, explicitImport = value.explicitImport) {
+                    approved.refresh(sourceId, value.warning.getJSONArray("chain"), value.warning.string("format"), explicitImport = value.explicitImport)
+                }
             }
             "select" -> {
                 if (candidate.node(id).string("format") != "xrayProfile") throw AppFailure("unsupported_profile")
@@ -970,9 +987,38 @@ class Repository(private val app: ElarniApplication) {
         if (warning != null) return challenge(candidate, warning)
         return apply(candidate, generation, targetsMoved = targetsMoved)
     }
-    private fun challenge(candidate: Catalog, warning: JSONObject): JSONObject {
+    /** Publishes the refresh of [id] that [refresh] makes in [candidate]: it applies, or the warning it returns waits for the
+     *  user's approval ([awaitApproval], [challenge]); [explicitImport] goes with that review. A failure, applying included,
+     *  is recorded on the applied catalog, so the retry delays apply (D-3); [manual] starts the short retries again. */
+    private fun publishRefresh(id: String, candidate: Catalog, generation: Long, manual: Boolean, explicitImport: Boolean = false, refresh: () -> JSONObject?): JSONObject {
+        val warning = try {
+            refresh() ?: run { check(generation); return replacing(catalog.selected) { apply(candidate, generation, refresh = true) } }
+        } catch (error: Exception) {
+            if (error is ResourceReview) throw error
+            // The candidate may hold half the update; record the failure on the applied catalog.
+            // A download that a network change cancelled did not fail; the next pass retries it.
+            check(generation); if (code(error) == "fetch_cancelled") throw error
+            // A subscription an import is adding has no stored state to record it in.
+            if (catalog.sources.any { it.string("id") == id }) { val failed = catalog.copy(); failed.refreshFailed(id, code(error), manual); apply(failed, generation) }
+            throw error
+        }
+        awaitApproval(id, warning, generation)
+        check(generation)
+        return challenge(candidate, warning, explicitImport)
+    }
+    /** A subscription whose refresh needs the user's approval waits for it in the applied catalog too, a restart included: its
+     *  next attempt is at most two hours ahead, and it holds back no other subscription (D-2). One an import is adding is not
+     *  stored yet. */
+    private fun awaitApproval(id: String, warning: JSONObject?, generation: Long) {
+        if (warning == null || catalog.sources.none { it.string("id") == id }) return
+        check(generation)
+        val waiting = catalog.copy(); waiting.awaitApproval(id, warning.optJSONArray("riskCodes"))
+        apply(waiting, generation, refresh = true)
+    }
+    private fun challenge(candidate: Catalog, warning: JSONObject, explicitImport: Boolean = false): JSONObject {
         val token = newId(); warning.put("token", token)
-        approval = Approval(token, revision, now() + 300, candidate, warning)
+        val added = catalog.sources.none { it.string("id") == warning.string("subscriptionId") }
+        approval = Approval(token, revision, now() + 300, candidate, warning, added = added, explicitImport = explicitImport)
         publish(); return obj("warning" to warning)
     }
     private fun challengeResource(review: ResourceReview, command: String, args: JSONObject): JSONObject {
@@ -1271,6 +1317,28 @@ class Repository(private val app: ElarniApplication) {
         } catch (error: Exception) { if (code(error) != "cancelled") report(error) }
         finally { mutex.unlock() }
     }
+    /** [id]'s 3x-ui account page (whether the account is enabled and online), asked live (D-4). Null when the provider has none
+     *  (invalid_feed), the answer needs a review, which the next refresh asks for, or the ask fails: the details then show
+     *  nothing. The ask reads the published catalog, without the lock; the format links and the sharing restriction the page
+     *  names are then stored in a short locked update ([Catalog.learnAccount]), the account's state never. */
+    suspend fun accountInfo(id: String): JSONObject? = withContext(Dispatchers.IO) {
+        ready.await()
+        val request = runCatching { Catalog(mutable.value.catalog).accountInfoRequest(id) }.getOrNull() ?: return@withContext null
+        val answer = runCatching { Native.cancellable("subscriptionAccountInfo", request) }.getOrNull()?.takeIf { !it.has("warning") }
+            ?: return@withContext null
+        mutex.withLock {
+            if (storageFailure != null) return@withLock
+            val learned = catalog.copy()
+            if (!learned.learnAccount(id, request.getString("url"), answer)) return@withLock
+            try {
+                persist(learned)
+                // As [apply] does: a route's review built on the catalog before would undo this.
+                catalog = learned; revision++; if (approval?.command?.isEmpty() != true) approval = null
+                publish()
+            } catch (error: Exception) { report(error) }
+        }
+        answer
+    }
     /** The refresh job [wait]s for the lock; a pass the 2 s tick or an action holds back would be its only run. */
     suspend fun maintenance(time: Double = now(), wait: Boolean = false) {
         ready.await()
@@ -1279,18 +1347,16 @@ class Repository(private val app: ElarniApplication) {
         try {
             // An unanswered approval lapses like a rejection, so background refresh resumes.
             if (approval?.let { it.expires < time } == true) approval = null
-            if (storageFailure != null || approval != null) return
-            for (source in catalog.sources) {
+            if (storageFailure != null) return
+            // A subscription's review holds back only its own subscription, which waits for it on the shared schedule (D-2);
+            // a route's review holds back the pass, as it did.
+            if (approval?.command.isNullOrEmpty()) for (source in catalog.sources) {
                 check(generation)
-                val at = catalog.nextRefresh(source) ?: continue
-                val id = source.getString("id")
-                // A subscription is scheduled its interval ahead, give or take a tenth.
-                if (!Catalog.refreshDue(at, time, catalog.refreshHours(source).coerceIn(1, 168) * 3600 * 1.1) || (approvalBackoff["refresh $id"] ?: 0.0) > time) continue
-                // A failed refresh, applying it included, records its own retry delay.
-                try { dispatch("refresh", obj("id" to id), generation) }
+                // The shared schedule: a subscription without a link has none.
+                if (!catalog.refreshDue(source, time)) continue
+                // A failed refresh, applying it included, records its own retry delay; one that meets a review records its wait.
+                try { dispatch("refresh", obj("id" to source.getString("id")), generation, manual = false) }
                 catch (_: Exception) { check(generation) }
-                // As for routes: the review stays only on its candidate, so the applied source is still due.
-                if (approval != null) { approvalBackoff["refresh $id"] = time + 7200; break }
             }
             if (approval == null) for (id in catalog.routes.map { it.getString("id") }) {
                 check(generation)

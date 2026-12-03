@@ -45,6 +45,8 @@ struct SubscriptionDetailView: View {
   @State private var search = ""
   @State private var showingHidden = false
   @State private var deviceID: String?
+  /// The provider's account page, asked when the details open and after each refresh, never stored (D-4).
+  @State private var accountInfo: [String: Any]?
   @State private var resettingDevice = false
   @State private var selecting = false
   @State private var chosen = Set<String>()
@@ -91,7 +93,7 @@ struct SubscriptionDetailView: View {
             VStack(alignment: .leading, spacing: 4) { Text(String(localized: "Servers not added")).font(.caption).foregroundStyle(AppPalette.secondary); Text(String(localized: "\(skipped) (\(kinds)). Elarni does not support these servers; the rest were added.")) }
           }
           ForEach([("enabled", String(localized: "Account enabled")), ("online", String(localized: "Online"))], id: \.0) { key, title in
-            if let value = source.metadata[key] as? Bool { LabeledContent(title, value: value ? String(localized: "Yes") : String(localized: "No")) }
+            if let value = accountInfo?[key] as? Bool { LabeledContent(title, value: value ? String(localized: "Yes") : String(localized: "No")) }
           }
           if !source.local {
             LabeledContent("Device ID") {
@@ -190,6 +192,11 @@ struct SubscriptionDetailView: View {
     // The HTTP host override is part of the ID.
     .task(id: (source?.raw["fetchOptions"] as? [String: String])?["httpHost"] ?? "") {
       if source?.local == false { deviceID = try? model.deviceID(subscriptionID: sourceID) }
+    }
+    // Nothing shows while it loads or when the provider has no account page.
+    .task(id: "\(sourceID)|\(source?.lastRefresh?.timeIntervalSince1970 ?? 0)") {
+      accountInfo = nil
+      if source?.local == false { accountInfo = await model.accountInfo(subscriptionID: sourceID) }
     }
     .alert("Reset device ID for \(source?.name ?? "this subscription")?", isPresented: $resettingDevice) {
       Button("Reset", role: .destructive) {

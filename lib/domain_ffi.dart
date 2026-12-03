@@ -11,6 +11,18 @@ final class PerAppTargetChained extends FormatException {
   const PerAppTargetChained(super.message);
 }
 
+/// A native request that failed with [status] (an ELARNI_STATUS_* value): an
+/// invalid request this app built (ELARNI_STATUS_INVALID_ARGUMENT) reads
+/// apart from input the native code refused (ELARNI_STATUS_COMPILE_ERROR).
+final class ElarniDomainFailure extends FormatException {
+  const ElarniDomainFailure(this.status, super.message);
+  final int status;
+
+  /// The native code refused the input itself, such as a feed whose every
+  /// server the compiler refuses.
+  bool get refusedInput => status == ELARNI_STATUS_COMPILE_ERROR;
+}
+
 final class ElarniDomainFfi {
   ElarniDomainFfi._(this._bindings, this._handle);
 
@@ -69,7 +81,7 @@ final class ElarniDomainFfi {
         if (status == ELARNI_STATUS_PER_APP_TARGET_CHAINED) {
           throw PerAppTargetChained(message);
         }
-        throw FormatException(message);
+        throw ElarniDomainFailure(status, message);
       }
       return response;
     } finally {

@@ -1607,14 +1607,10 @@ class SubscriptionUsageIndicators extends StatelessWidget {
             warning: usage.exhausted,
             unlimited: usage.unlimitedData,
           ),
-          if (refreshFailed ||
-              group.status != 'ready' ||
-              group.metadata['enabled'] == false) ...[
+          if (refreshFailed || group.status != 'ready') ...[
             const SizedBox(height: 14),
             Text(
-              group.metadata['enabled'] == false
-                  ? l10n.accountDisabledByProvider
-                  : refreshFailed || group.status == 'refresh_failed'
+              refreshFailed || group.status == 'refresh_failed'
                   ? l10n.refreshFailedLastReported
                   : group.status == 'refreshing'
                   ? l10n.refreshingLastReported

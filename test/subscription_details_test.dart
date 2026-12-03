@@ -1,7 +1,11 @@
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:elarni/desktop_proxy.dart'
+    show desktopFailureCode, domainFailureCode;
+import 'package:elarni/domain_ffi.dart';
 import 'package:elarni/elarni_app.dart';
+import 'package:elarni/l10n/app_localizations.dart';
 import 'package:elarni/tunnel_channel.dart';
 import 'support/fake_tunnel_control.dart';
 
@@ -341,4 +345,170 @@ void main() {
       expect(copied, [moved, other]);
     },
   );
+
+  // Whether the account is on or online changes by the minute: the details
+  // ask the account page each time they open, and a refresh stores neither.
+  testWidgets('the account status is asked live when the details open (D-4)', (
+    tester,
+  ) async {
+    await tester.binding.setSurfaceSize(const Size(900, 1400));
+    addTearDown(() => tester.binding.setSurfaceSize(null));
+    final control = FakeTunnelControl()
+      ..snapshot = SubscriptionSnapshot(
+        selectedNodeId: 'a',
+        subscriptions: [
+          SubscriptionGroup(
+            id: 'acme',
+            name: 'Acme VPN',
+            status: 'ready',
+            nodes: const [_node],
+            lastSuccessfulFetch: 1000,
+            // What an older version stored at refresh time is not shown.
+            metadata: const {
+              'enabled': false,
+              'online': true,
+              'updateIntervalHours': 12,
+            },
+          ),
+        ],
+      );
+    await _openSubscription(tester, control);
+    final tile = find.byKey(const PageStorageKey('subscription-details:acme'));
+    Future<void> toggle() async {
+      // The header: an open tile's middle is its rows.
+      await tester.tap(
+        find.descendant(of: tile, matching: find.text('Details')).first,
+      );
+      await tester.pumpAndSettle();
+    }
+
+    await toggle();
+    expect(control.accountInfoLookups, ['acme']);
+    expect(find.text('Provider status'), findsNothing);
+    expect(find.text('Disabled'), findsNothing);
+    // A page drawn again asks nothing.
+    await tester.tap(find.byKey(const ValueKey('refresh-subscription:acme')));
+    await tester.pumpAndSettle();
+    expect(control.accountInfoLookups, hasLength(1));
+
+    await toggle();
+    control.accountInfo = {'enabled': false, 'online': false};
+    await toggle();
+    expect(control.accountInfoLookups, hasLength(2));
+    expect(find.text('Disabled'), findsOneWidget);
+    expect(find.text('Offline'), findsOneWidget);
+
+    await toggle();
+    control.accountInfoFails = true;
+    await toggle();
+    expect(control.accountInfoLookups, hasLength(3));
+    expect(find.text('Provider status'), findsNothing);
+    expect(tester.takeException(), isNull);
+  });
+
+  // A provider without a 3x-ui account page answers `?format=info` with its
+  // feed: the core says invalid_feed, which the details read as "no account
+  // status" (review #17). Other operations still read it as a failure.
+  test('an answer that is no account page reaches the details', () {
+    expect(
+      desktopFailureCode(
+        'invalid_feed',
+        runtime: false,
+        method: 'subscriptionAccountInfo',
+      ),
+      'invalid_feed',
+    );
+    for (final method in [null, 'fetchSubscription']) {
+      expect(
+        desktopFailureCode('invalid_feed', runtime: false, method: method),
+        'operation_failed',
+        reason: method,
+      );
+    }
+    expect(
+      desktopFailureCode(
+        'fetch_failed',
+        runtime: false,
+        method: 'subscriptionAccountInfo',
+      ),
+      'fetch_failed',
+    );
+  });
+
+  // Review #18: a merge the shared code refuses as invalid (status 1) is a
+  // request this app built wrong; only every server refused (status 7) is the
+  // provider's answer, which waits the regular interval (D-3).
+  test('a merge request the shared code refuses is not the provider\'s', () {
+    expect(
+      domainFailureCode(
+        'subscriptionMerge',
+        const ElarniDomainFailure(7, 'every server refused'),
+      ),
+      'unsupported_profile',
+    );
+    for (final error in [
+      const ElarniDomainFailure(1, 'duplicate previous id'),
+      const ElarniDomainFailure(255, 'panic'),
+      const FormatException('Native request exceeds 64 MiB.'),
+    ]) {
+      expect(
+        domainFailureCode('subscriptionMerge', error),
+        'invalid_profile',
+        reason: '$error',
+      );
+    }
+    expect(
+      domainFailureCode('compileProfile', const ElarniDomainFailure(7, '')),
+      'unsupported_profile',
+    );
+    expect(
+      domainFailureCode(
+        'subscriptionSchedule',
+        const ElarniDomainFailure(1, ''),
+      ),
+      'invalid_profile',
+    );
+  });
+
+  // Review #23 (H-10): a stored notice says which notice it is; the details
+  // word it in the app's language, whatever text an older version stored.
+  testWidgets('provider notices are worded in the app\'s language', (
+    tester,
+  ) async {
+    await tester.binding.setSurfaceSize(const Size(900, 1400));
+    addTearDown(() => tester.binding.setSurfaceSize(null));
+    final control = FakeTunnelControl()
+      ..snapshot = _group(
+        metadata: {
+          'directiveNotice': 'unsupported_directives',
+          'dnsNotice': 'system_resolver_dns',
+        },
+      );
+    await _openSubscription(tester, control);
+    await tester.tap(
+      find.byKey(const PageStorageKey('subscription-details:acme')),
+    );
+    await tester.pumpAndSettle();
+    expect(find.text('Unsupported provider directives'), findsOneWidget);
+    expect(
+      find.text(
+        "The provider's DNS asks this device's resolver, outside the tunnel. "
+        'Elarni uses its own DNS for these servers.',
+      ),
+      findsOneWidget,
+    );
+    expect(find.text('unsupported_directives'), findsNothing);
+    expect(find.text('system_resolver_dns'), findsNothing);
+    // Android's Russian wording.
+    final russian = lookupAppLocalizations(const Locale('ru'));
+    expect(
+      russian.unsupportedProviderDirectives,
+      'Неподдерживаемые директивы провайдера',
+    );
+    expect(
+      russian.providerDnsNotice,
+      'DNS провайдера обращается к резолверу этого устройства вне туннеля. '
+      'Для этих серверов Elarni использует собственный DNS.',
+    );
+  });
 }

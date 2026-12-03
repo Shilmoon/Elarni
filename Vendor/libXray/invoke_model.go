@@ -25,6 +25,7 @@ const (
 	LibXrayMethodReleaseProbe                LibXrayMethod = "releaseProbe"
 	LibXrayMethodFetchSubscription           LibXrayMethod = "fetchSubscription"
 	LibXrayMethodFetchResource               LibXrayMethod = "fetchResource"
+	LibXrayMethodSubscriptionAccountInfo     LibXrayMethod = "subscriptionAccountInfo"
 	LibXrayMethodDownloadUpdate              LibXrayMethod = "downloadUpdate"
 	LibXrayMethodPrepareFetch                LibXrayMethod = "prepareFetch"
 	LibXrayMethodCancelFetch                 LibXrayMethod = "cancelFetch"
@@ -96,6 +97,9 @@ type ClientImportRequest struct {
 	Text             string            `json:"text"`
 	SourceURL        string            `json:"sourceURL,omitempty"`
 	MigrationHeaders map[string]string `json:"migrationHeaders,omitempty"`
+	// Headers are the feed's headers as fetchSubscription returned them; the reply then reads what
+	// the provider said (provider) and takes the move hints from them when migrationHeaders is absent.
+	Headers map[string]string `json:"headers,omitempty"`
 }
 
 type ConvertXrayJsonToShareLinksRequest struct {

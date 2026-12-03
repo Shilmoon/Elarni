@@ -100,7 +100,8 @@ func SubscriptionFallbackURL(source string, body, headers map[string]string) str
 	if !present || fallback == "" {
 		fallback = body["fallback-url"]
 	}
-	if fallback == "" {
+	// A feed link as the provider wrote it (D-9c): no raw space, fragment or bad escape to repair.
+	if _, ok := ProviderURL(fallback, true); !ok {
 		return ""
 	}
 	target, err := SubscriptionMigrationURL(source, nil, map[string]string{"new-url": fallback})

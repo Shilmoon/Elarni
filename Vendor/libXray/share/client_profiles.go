@@ -46,6 +46,8 @@ type ClientImport struct {
 	// Notices are a public feed's message lines ("📊 10GB left", "Device limit reached"), taken out of
 	// Profiles: the first maxNotices usable texts, each once, in feed order.
 	Notices []string `json:"notices,omitempty"`
+	// Provider is what the provider said beside its servers, when the caller passed the feed's headers (Elarni).
+	Provider *ProviderReply `json:"provider,omitempty"`
 }
 
 // SkippedProfile names a feed member that was not imported: its display name when it has a safe one,
@@ -299,8 +301,13 @@ func ImportClientProfiles(text string) (*ClientImport, error) {
 	if err == nil {
 		for index, profile := range result.Profiles {
 			result.SystemResolverDNS = result.SystemResolverDNS || systemResolverDNS(profile.Config)
-			// The naming step of every format.
-			result.Profiles[index].Name = withoutServerDescription(profile.Name)
+			// The naming step of every format. A provider's message keeps its text until
+			// ImportFeedProfiles knows whether it is one.
+			profile.Name = withoutServerDescription(profile.Name)
+			if !profile.notice {
+				profile.Name = cleanServerName(profile)
+			}
+			result.Profiles[index].Name = profile.Name
 		}
 		result.Migration = make(map[string]string)
 		for _, line := range strings.Split(text, "\n") {
@@ -331,8 +338,16 @@ const maxNotices = 5
 // device or a documentation address (a test or lab feed) lists real servers there.
 func ImportFeedProfiles(text, sourceURL string) (*ClientImport, error) {
 	result, err := ImportClientProfiles(text)
-	if err != nil || !noticesApply(sourceURL) {
+	if err != nil {
 		return result, err
+	}
+	if !noticesApply(sourceURL) {
+		for index, profile := range result.Profiles {
+			if profile.notice {
+				result.Profiles[index].Name = cleanServerName(profile)
+			}
+		}
+		return result, nil
 	}
 	servers := make([]ClientProfile, 0, len(result.Profiles))
 	for _, profile := range result.Profiles {
@@ -447,9 +462,8 @@ func importClientProfiles(text string) (*ClientImport, error) {
 				skipped.add(name, "xray", "xray", err)
 				continue
 			}
-			if name == "" {
-				name = fmt.Sprintf("Profile %d", index+1)
-			}
+			// An unnamed profile is named by its protocol, transport and security (cleanServerName),
+			// not its place in the feed, which a provider may change.
 			result.Profiles = append(result.Profiles, ClientProfile{Format: "xrayProfile", Name: name, Config: raw, notice: notice})
 		}
 	} else if hasTopLevelClashProxiesKey(text) {
@@ -487,7 +501,12 @@ func importClientProfiles(text string) (*ClientImport, error) {
 				skipped.addLink(line, fmt.Errorf("invalid or unsupported client link on line %d", index+1))
 				continue
 			}
-			name := getOutboundName(*outbound)
+			// The link's own name (TUIC and ShadowQUIC keep it in the tag); an unnamed link is
+			// named in the shared naming step, not after its protocol alone.
+			name := outbound.Tag
+			if outbound.SendThrough != nil && *outbound.SendThrough != "" {
+				name = *outbound.SendThrough
+			}
 			outbound.SendThrough = nil // URI remarks are metadata, never a bind address.
 			outbound.Tag = "proxy"
 			raw, err := json.Marshal(map[string]any{"outbounds": []conf.OutboundDetourConfig{*outbound}})

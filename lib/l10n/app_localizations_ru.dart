@@ -469,9 +469,6 @@ class AppLocalizationsRu extends AppLocalizations {
       'Обновление не удалось · Последние полученные данные';
 
   @override
-  String get accountDisabledByProvider => 'Аккаунт отключён провайдером';
-
-  @override
   String remainingSemantics(Object label, Object value) {
     return '$label, осталось: $value';
   }
@@ -2573,6 +2570,14 @@ class AppLocalizationsRu extends AppLocalizations {
 
   @override
   String get providerNotice => 'Сообщение провайдера';
+
+  @override
+  String get unsupportedProviderDirectives =>
+      'Неподдерживаемые директивы провайдера';
+
+  @override
+  String get providerDnsNotice =>
+      'DNS провайдера обращается к резолверу этого устройства вне туннеля. Для этих серверов Elarni использует собственный DNS.';
 
   @override
   String get serversNotAdded => 'Серверы не добавлены';

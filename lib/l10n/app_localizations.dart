@@ -842,12 +842,6 @@ abstract class AppLocalizations {
   /// **'Refresh failed · Last reported information'**
   String get refreshFailedLastReported;
 
-  /// No description provided for @accountDisabledByProvider.
-  ///
-  /// In en, this message translates to:
-  /// **'Account disabled by provider'**
-  String get accountDisabledByProvider;
-
   /// No description provided for @remainingSemantics.
   ///
   /// In en, this message translates to:
@@ -4375,6 +4369,18 @@ abstract class AppLocalizations {
   /// In en, this message translates to:
   /// **'Provider notice'**
   String get providerNotice;
+
+  /// No description provided for @unsupportedProviderDirectives.
+  ///
+  /// In en, this message translates to:
+  /// **'Unsupported provider directives'**
+  String get unsupportedProviderDirectives;
+
+  /// No description provided for @providerDnsNotice.
+  ///
+  /// In en, this message translates to:
+  /// **'The provider\'s DNS asks this device\'s resolver, outside the tunnel. Elarni uses its own DNS for these servers.'**
+  String get providerDnsNotice;
 
   /// No description provided for @serversNotAdded.
   ///

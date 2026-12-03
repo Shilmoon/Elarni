@@ -431,7 +431,15 @@ void main() {
         expect(find.text('Expires'), findsOneWidget);
         expect(find.text('No expiry'), findsOneWidget);
         expect(find.text('DNS'), findsOneWidget);
-        expect(find.text('Provider DNS fixture notice'), findsOneWidget);
+        // The stored notice is worded in the app's language (H-10).
+        expect(find.text('Provider DNS fixture notice'), findsNothing);
+        expect(
+          find.text(
+            "The provider's DNS asks this device's resolver, outside the "
+            'tunnel. Elarni uses its own DNS for these servers.',
+          ),
+          findsOneWidget,
+        );
         expect(find.text('Refreshes'), findsOneWidget);
         expect(find.text('Every 6 h'), findsOneWidget);
         expect(find.text('Set by your provider'), findsOneWidget);

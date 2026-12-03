@@ -5,6 +5,7 @@ pub mod model;
 pub mod parser;
 pub mod profile;
 pub mod routing;
+pub mod subscription;
 
 #[cfg(test)]
 mod tests;
@@ -20,3 +21,6 @@ mod router_fixtures;
 
 #[cfg(test)]
 mod fuzz_tests;
+
+#[cfg(test)]
+mod subscription_tests;

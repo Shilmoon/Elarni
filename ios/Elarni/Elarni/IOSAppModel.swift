@@ -148,6 +148,9 @@ final class IOSAppModel {
         }
       }
       catalog.autoUpdateInterval = { [weak self] in Double(self?.preferences.autoUpdateHours ?? 4) * 3600 }
+      catalog.recovery = { [weak self] in
+        (self?.preferences.automation.enabled ?? false, self?.preferences.automation.nodeIDs ?? [])
+      }
       catalog.previewContext = { [weak self] in
         guard let self else { return "" }
         let encoder = JSONEncoder(); encoder.outputFormatting = [.sortedKeys]
@@ -400,7 +403,8 @@ final class IOSAppModel {
       selectedTab = 3
     } else {
       let id = try store.registerProfiles(content)
-      try await refresh(id)
+      // The user's import selects its first tunnel server when none is selected (D-6).
+      try await refresh(id, explicitImport: true)
       if store.selectedNodeID() == nil,
          let source = (store.snapshot()["subscriptions"] as? [[String: Any]])?.first(where: { $0["id"] as? String == id }),
          let first = (source["nodes"] as? [[String: Any]])?.first(where: { $0["format"] as? String != "telegram" }),
@@ -410,12 +414,12 @@ final class IOSAppModel {
     reload()
   }
 
-  func refresh(_ id: String, challenge: String? = nil, format: String? = nil) async throws {
+  func refresh(_ id: String, challenge: String? = nil, format: String? = nil, explicitImport: Bool = false) async throws {
     let store = try catalog()
     // The approval prompt answers with the challenge alone; keep the format that asked for it.
     let format = format ?? (challenge == nil ? nil : approvalFormats[id])
     let result: SubscriptionOperationResult
-    do { result = try await store.refresh(id: id, challenge: challenge, format: format) }
+    do { result = try await store.refresh(id: id, challenge: challenge, format: format, explicitImport: explicitImport) }
     catch let error as SubscriptionError {
       // A failed download names its provider, so the provider's outages are not reported as app bugs.
       guard case .fetchClass(let code) = error, let name = subscriptions.first(where: { $0.id == id })?.name else { throw error }
@@ -500,6 +504,13 @@ final class IOSAppModel {
   func renameNode(_ node: ServerNode, name: String) throws { _ = try catalog().renameNode(id: node.id, name: name) }
   func showNode(id: String) throws { _ = try catalog().showNode(id: id) }
   func deviceID(subscriptionID: String) throws -> String { try catalog().deviceID(subscriptionID: subscriptionID) }
+  /// The provider's account page, asked live (D-4); nil when there is none or it cannot be read now. The format links
+  /// it names and a URL it hides are kept.
+  func accountInfo(subscriptionID: String) async -> [String: Any]? {
+    guard let store = try? catalog(), let page = (try? await store.accountPage(subscriptionID: subscriptionID)) ?? nil else { return nil }
+    if (try? store.learn(from: page)) == true { reload() }
+    return page.info
+  }
   func resetDeviceID(subscriptionID: String) throws { _ = try catalog().resetDeviceID(subscriptionID: subscriptionID) }
   func deleteNode(_ node: ServerNode) throws { try deleteNodes([node]) }
   /// Hides provider servers and deletes local ones, all or none.
@@ -653,10 +664,17 @@ final class IOSAppModel {
       let waiting = onDemandWaiting
       let selected = store.selectedNodeID().flatMap { id in nodes.first { $0.id == id } }
       let removed = try store.beginPublication(candidate)
+      var endedIntent = false
       do {
         // A server the provider dropped hands over to the next one instead of disconnecting.
-        let next = removed ? fallback(after: selected, in: store) : nil
+        let next = removed ? fallback(for: candidate, in: store) : nil
         if let next { try store.commitSelection(nodeID: next.id) }
+        // Nothing took over (D-5): the connection intent ends, also while On Demand waits to reconnect, so that no
+        // later selection connects by itself. A running tunnel stops in synchronize().
+        if removed, next == nil, !vpn.connected, commands.intent == .connected {
+          try commands.persist(.disconnected); endedIntent = true
+          recovery.stop(); try saveEpisode()
+        }
         try await synchronize()
         try store.finishPublication(candidate)
         if let selected, let next, wasConnected {
@@ -665,6 +683,8 @@ final class IOSAppModel {
         if !vpn.active { try store.reclaimRetiredSecrets() }
       } catch {
         try store.rollbackPublication(recoveringAfterInterruption: true)
+        // The rolled-back catalog has the server again, and the intent comes back with it.
+        if endedIntent { try? commands.persist(.connected) }
         try Task.checkCancellation()
         if wasConnected, let previous {
           if !IOSVPNController.keptPreviousPlan(error) {
@@ -679,13 +699,12 @@ final class IOSAppModel {
     }
   }
 
-  // Recovery's allowed servers come first, then the subscription's own servers in the provider's order.
-  private func fallback(after removed: ServerNode?, in store: SubscriptionStore) -> ServerNode? {
-    guard let removed else { return nil }
+  // The shared merge's order (D-5): recovery's allowed servers first when it is on, then the subscription's own
+  // servers in the provider's order.
+  private func fallback(for candidate: RefreshCandidate, in store: SubscriptionStore) -> ServerNode? {
+    guard let id = store.refreshCandidates(candidate).first else { return nil }
     let fresh = (store.snapshot()["subscriptions"] as? [[String: Any]] ?? []).map(ServerSubscription.init(raw:))
-    let usable = fresh.flatMap(\.nodes).filter { $0.format != "telegram" }
-    let allowed = preferences.automation.enabled ? preferences.automation.nodeIDs.compactMap { id in usable.first { $0.id == id } } : []
-    return allowed.first ?? usable.first { $0.subscriptionID == removed.subscriptionID }
+    return fresh.flatMap(\.nodes).first { $0.id == id }
   }
 
   /// On Demand reads as disconnected while it waits to reconnect, yet it still owns the saved plan.

@@ -175,18 +175,31 @@ final class TunnelMethodChannel {
             }
             var id = ""
             try await self.commands.perform { id = try store.registerProfiles(content) }
-            result(self.refreshMap(try await store.refresh(id: id), id: id))
+            // What the user imports, a subscription or a local server, selects its first server when none is selected (D-6).
+            result(self.refreshMap(try await store.refresh(id: id, explicitImport: true), id: id))
             return
           }
           // Downloads must not occupy the connection command owner.
-          if ["refreshSubscription", "addSubscription", "refreshRoutingGeofiles", "refreshManagedLists"].contains(call.method) {
+          if ["refreshSubscription", "addSubscription", "refreshRoutingGeofiles", "refreshManagedLists",
+              "subscriptionAccountInfo"].contains(call.method) {
             let arguments = try Self.arguments(call)
             let store = try self.subscriptionStore()
-            if call.method == "addSubscription" {
+            if call.method == "subscriptionAccountInfo" {
+              // Asked when the subscription's details open (D-4). Only keeping what it taught (its format links, a
+              // hidden URL) waits for the command owner, and only when there is something to keep.
+              guard let id = arguments["id"] as? String else { throw SubscriptionError.invalidState }
+              let page = try await store.accountPage(subscriptionID: id)
+              if let page, store.learns(from: page) {
+                var learned = false
+                try await self.commands.perform { learned = try store.learn(from: page) }
+                if learned { self.channel.invokeMethod("subscriptionsChanged", arguments: nil) }
+              }
+              result(["info": page.map { $0.info as Any } ?? NSNull()])
+            } else if call.method == "addSubscription" {
               guard let url = arguments["url"] as? String else { throw SubscriptionError.invalidURL }
               var id = ""
               try await self.commands.perform { id = try store.register(urlText: url) }
-              result(self.refreshMap(try await store.refresh(id: id), id: id))
+              result(self.refreshMap(try await store.refresh(id: id, explicitImport: true), id: id))
             } else {
               guard let id = arguments["id"] as? String else { throw SubscriptionError.notFound }
               if call.method == "refreshSubscription" {
@@ -804,7 +817,7 @@ final class TunnelMethodChannel {
         } else {
           var id = ""
           try await commands.perform { id = try store.registerProfiles(value) }
-          _ = try await store.refresh(id: id)
+          _ = try await store.refresh(id: id, explicitImport: true)
           notice = refreshNotices.removeValue(forKey: id) ?? notice
         }
       } catch RoutingStoreError.noSelectedSubscription { failure = failure ?? Self.noSelectionMessage }
@@ -1160,6 +1173,10 @@ final class TunnelMethodChannel {
       return subscriptions
     }
     let store = try makeSubscriptions()
+    store.recovery = { [weak self] in
+      guard let self else { return (false, []) }
+      return (self.automationConfiguration.enabled, self.automationConfiguration.nodeIDs)
+    }
     store.autoUpdateInterval = { [weak self] in
       Double(self?.settingsStore.current.subscriptionAutoUpdateHours ?? 4) * 3600
     }
@@ -1276,7 +1293,6 @@ final class TunnelMethodChannel {
     // What the window called the selected server, which this publication may remove.
     let previousNode = store.selectedNodeID()
     let previousNames = previousNode.flatMap { store.names(nodeID: $0) }
-    let previousSubscription = previousNode.flatMap { try? store.subscriptionID(nodeID: $0) }
     let removed = try store.beginPublication(candidate)
     var released = selected == nil || selected?.connection.status == .disconnected || selected?.connection.status == .invalid
     var applied = false
@@ -1289,13 +1305,16 @@ final class TunnelMethodChannel {
       try await store.routing.prepareAssets(subscriptionID: store.selectedSubscriptionID())
       if removed {
         var replaced = false
-        if active, automationConfiguration.enabled, automationConfiguration.policy != .fixed {
-          let deadline = automationNow() + 60
-          let nodes = automation.round(nodes: automationConfiguration.nodeIDs, current: nil, now: automationNow())
-          for node in nodes {
-            try Task.checkCancellation()
-            guard automationNow() < deadline else { break }
-            guard let context = try? automationContext(nodeID: node) else { continue }
+        // As on the iPhone, another server takes over instead of a disconnect, in the shared merge's order (D-5):
+        // recovery's list first when it is on, then this subscription's servers. One bounded round tries them and
+        // keeps the first that works, which keeps the connection and its intent; a server of recovery's list is
+        // health-checked first when recovery may probe.
+        let probes = active && automationConfiguration.enabled && automationConfiguration.policy != .fixed
+        let deadline = automationNow() + 60
+        for node in store.refreshCandidates(candidate).prefix(10) {
+          try Task.checkCancellation()
+          guard automationNow() < deadline else { break }
+          if probes, let context = try? automationContext(nodeID: node) {
             do {
               try requireProbePolicy(subscriptionID: store.subscriptionID(nodeID: node))
               try await applyRefreshPlan(context.plan, previous: previousPlan, selected: selected, health: context)
@@ -1306,15 +1325,8 @@ final class TunnelMethodChannel {
               break
             } catch is CancellationError { throw CancellationError() }
             catch RunnerTunnelError.nodeSwitchRestoreFailed { throw RunnerTunnelError.nodeSwitchRestoreFailed }
-            catch { automationCandidateFailures[node] = "refreshReplacementFailed" }
+            catch { automationCandidateFailures[node] = "refreshReplacementFailed"; continue }
           }
-        }
-        // As on the iPhone, another server takes over instead of a disconnect: recovery's first
-        // allowed server, else the removed one's subscription's first. It keeps the connection and its intent.
-        if !replaced, let previousSubscription,
-           let node = store.refreshFallback(allowed: automationConfiguration.nodeIDs,
-                                            automationEnabled: automationConfiguration.enabled,
-                                            removedFrom: previousSubscription) {
           do {
             let subscriptionID = try store.subscriptionID(nodeID: node)
             try await store.routing.prepareAssets(subscriptionID: subscriptionID)
@@ -1338,6 +1350,7 @@ final class TunnelMethodChannel {
             } else {
               released = true
             }
+            break
           } catch is CancellationError { throw CancellationError() }
           catch RunnerTunnelError.nodeSwitchRestoreFailed { throw RunnerTunnelError.nodeSwitchRestoreFailed }
           catch {}
@@ -1401,6 +1414,12 @@ final class TunnelMethodChannel {
       await reclaimRoutingFiles()
     }
     invalidateAutomation(configuration: true)
+    // Nothing took over the removed server, so the connection intent ended (D-5): so does recovery's episode,
+    // also when no tunnel ran.
+    if stopped {
+      automation.stop()
+      saveEpisode()
+    }
   }
 
   /// What a published refresh gives the provider for `node`: a plan, or none while nothing runs.

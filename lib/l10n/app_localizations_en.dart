@@ -468,9 +468,6 @@ class AppLocalizationsEn extends AppLocalizations {
       'Refresh failed · Last reported information';
 
   @override
-  String get accountDisabledByProvider => 'Account disabled by provider';
-
-  @override
   String remainingSemantics(Object label, Object value) {
     return '$label remaining: $value';
   }
@@ -2539,6 +2536,13 @@ class AppLocalizationsEn extends AppLocalizations {
 
   @override
   String get providerNotice => 'Provider notice';
+
+  @override
+  String get unsupportedProviderDirectives => 'Unsupported provider directives';
+
+  @override
+  String get providerDnsNotice =>
+      'The provider\'s DNS asks this device\'s resolver, outside the tunnel. Elarni uses its own DNS for these servers.';
 
   @override
   String get serversNotAdded => 'Servers not added';

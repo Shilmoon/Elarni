@@ -294,13 +294,6 @@ extension _HomePages on _ElarniHomeState {
     if (info.isNotEmpty &&
         (group.status != 'ready' || _failedRefreshes.containsKey(group.id)))
       details.add((l10n.detailInformation, l10n.lastReportedProviderInfo));
-    if (info['enabled'] == false)
-      details.add((l10n.detailAccount, l10n.accountDisabledValue));
-    if (info['online'] is bool)
-      details.add((
-        l10n.providerStatus,
-        info['online'] == true ? l10n.online : l10n.offline,
-      ));
     String bytes(num count) {
       if (count >= 1073741824)
         return '${(count / 1073741824).toStringAsFixed(2)} ${l10n.gibibytes}';
@@ -336,8 +329,9 @@ extension _HomePages on _ElarniHomeState {
       details.add((l10n.providerRouting, l10n.providerRoutingDisabled));
     if (info['hideSettings'] == true)
       details.add((l10n.settings, l10n.providerAsksKeepSettings));
-    if (info['directiveNotice'] case final String notice)
-      details.add((l10n.providerNotice, notice));
+    // The stored text is English; its presence says which notice (H-10).
+    if (info['directiveNotice'] is String)
+      details.add((l10n.providerNotice, l10n.unsupportedProviderDirectives));
     // Android stores the count as text.
     final skipped = switch (info['skippedServers']) {
       final num count => count.toInt(),
@@ -352,8 +346,8 @@ extension _HomePages on _ElarniHomeState {
           _ => '',
         }),
       ));
-    if (info['dnsNotice'] case final String notice)
-      details.add(('DNS', notice));
+    if (info['dnsNotice'] is String)
+      details.add(('DNS', l10n.providerDnsNotice));
     final fetched = group.lastSuccessfulFetch;
     if (fetched != null &&
         fetched.isFinite &&
@@ -450,6 +444,12 @@ extension _HomePages on _ElarniHomeState {
             },
           );
     return [
+      // Asked each time the details open and after each refresh (D-4).
+      _LiveAccountRows(
+        key: ValueKey('account-info:${group.id}|${group.lastSuccessfulFetch}'),
+        load: () => widget.tunnelControl.subscriptionAccountInfo(group.id),
+        row: (label, value) => _detailRow(label, value),
+      ),
       _detailRow(
         l10n.refreshes,
         l10n.everyHours(hours),
@@ -3045,4 +3045,43 @@ extension _HomePages on _ElarniHomeState {
       },
     );
   }
+}
+
+/// Whether a 3x-ui subscription's account is on and online, as its account
+/// page says when the details open: asked live and never stored, since both
+/// change by the minute (D-4). Nothing for a provider without such a page or
+/// when the question fails.
+class _LiveAccountRows extends StatefulWidget {
+  const _LiveAccountRows({super.key, required this.load, required this.row});
+
+  final Future<Map<String, Object?>?> Function() load;
+  final Widget Function(String label, String value) row;
+
+  @override
+  State<_LiveAccountRows> createState() => _LiveAccountRowsState();
+}
+
+class _LiveAccountRowsState extends State<_LiveAccountRows> {
+  late final Future<Map<String, Object?>?> _info = widget.load().catchError(
+    (Object _) => null,
+  );
+
+  @override
+  Widget build(BuildContext context) => FutureBuilder<Map<String, Object?>?>(
+    future: _info,
+    builder: (context, snapshot) {
+      final info = snapshot.data ?? const <String, Object?>{};
+      return Column(
+        children: [
+          if (info['enabled'] == false)
+            widget.row(l10n.detailAccount, l10n.accountDisabledValue),
+          if (info['online'] case final bool online)
+            widget.row(
+              l10n.providerStatus,
+              online ? l10n.online : l10n.offline,
+            ),
+        ],
+      );
+    },
+  );
 }

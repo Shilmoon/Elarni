@@ -6,6 +6,8 @@ import 'package:elarni/desktop_automation.dart';
 import 'package:elarni/desktop_catalog.dart';
 import 'package:elarni/tunnel_channel.dart';
 
+import 'support/subscription_domain.dart';
+
 void main() {
   test('a new catalog requires a generated login for its local listeners', () {
     final first = DesktopCatalog.empty(), second = DesktopCatalog.empty();
@@ -255,8 +257,9 @@ void main() {
       expect(restored.routes.length, 2);
       final provider = restored.sources.last['id'];
       expect(
-        restored.routes
-            .singleWhere((route) => route['name'] == 'route-provider')['id'],
+        restored.routes.singleWhere(
+          (route) => route['name'] == 'route-provider',
+        )['id'],
         restored.assignments[provider],
       );
       expect(restored.assignments.length, 1);
@@ -1059,421 +1062,6 @@ void main() {
     ]);
   });
 
-  test('a provider rotating 1,024 server keys keeps their IDs quickly', () {
-    final catalog = DesktopCatalog(
-      DesktopCatalog.empty(),
-      (method, payload) async => throw StateError(method),
-      (operation, payload) => switch (operation) {
-        'catalogIdentity' => {'identity': jsonEncode(payload)},
-        'catalogStableIdentity' => {'identity': jsonEncode(payload)},
-        'keepShortIds' => {'config': payload['config']},
-        _ => throw StateError(operation),
-      },
-    );
-    CatalogMap server(int i, String key) => {
-      'format': 'xrayProfile',
-      'name': 'Server $i',
-      'config': {
-        'outbounds': [
-          {
-            'protocol': 'vless',
-            'settings': {'id': key},
-            'streamSettings': {'network': 'tcp', 'security': 'reality'},
-          },
-        ],
-      },
-    };
-    final previous = catalog.parseNodes({
-      'profiles': [for (var i = 0; i < 1024; i++) server(i, 'old-$i')],
-    }, []);
-    final watch = Stopwatch()..start();
-    final rotated = catalog.parseNodes({
-      'profiles': [for (var i = 0; i < 1024; i++) server(i, 'new-$i')],
-    }, previous);
-    // Matching rebuilt every server's display key per server: seconds.
-    expect(watch.elapsed, lessThan(const Duration(seconds: 1)));
-    expect(
-      rotated.map((node) => node['id']),
-      previous.map((node) => node['id']),
-    );
-  });
-
-  // 3x-ui picks a REALITY server's sid and sni per fetch and writes the
-  // traffic left into the remark, so neither the exact identity nor the name
-  // finds the server again (N10-06).
-  group('a refresh matched by the stable identity', () {
-    // As the domain library: the identity without the rotated REALITY values.
-    Object? withoutRotated(Object? value) => switch (value) {
-      final Map map => {
-        for (final MapEntry(:key, value: item) in map.entries)
-          key: withoutRotated(
-            key == 'realitySettings' && item is Map
-                ? ({...item}..removeWhere(
-                    (field, _) =>
-                        {'shortId', 'serverName', 'spiderX'}.contains(field),
-                  ))
-                : item,
-          ),
-      },
-      final List list => [for (final item in list) withoutRotated(item)],
-      _ => value,
-    };
-    late List<CatalogMap> keptShortIds;
-    DesktopCatalog catalog() {
-      keptShortIds = [];
-      return DesktopCatalog(
-        DesktopCatalog.empty(),
-        (method, payload) async => throw StateError(method),
-        (operation, payload) => switch (operation) {
-          'catalogIdentity' => {'identity': jsonEncode(payload)},
-          'catalogStableIdentity' => {
-            'identity': jsonEncode(withoutRotated(payload)),
-          },
-          // The stored values stay, as for a server that connected lately.
-          'keepShortIds' => {
-            'config': (keptShortIds..add(payload)).last['previous'],
-          },
-          _ => throw StateError(operation),
-        },
-      );
-    }
-
-    CatalogMap server(
-      String name, {
-      String host = '192.0.2.11',
-      String sid = 'a1b2',
-      String sni = 'www.example.com',
-      String format = 'xrayProfile',
-    }) => {
-      'format': format,
-      'name': name,
-      'config': {
-        'outbounds': [
-          {
-            'protocol': 'vless',
-            'settings': {'address': host, 'port': 443, 'id': 'user'},
-            'streamSettings': {
-              'network': 'tcp',
-              'security': 'reality',
-              'realitySettings': {
-                'publicKey': 'key',
-                'shortId': sid,
-                'serverName': sni,
-              },
-            },
-          },
-        ],
-      },
-    };
-    List<Object?> ids(List<CatalogMap> nodes) => [
-      for (final node in nodes) node['id'],
-    ];
-
-    test('keeps each server with its user state when the remark changed with '
-        'the sid, the sni or both', () {
-      for (final (sid, sni) in [
-        ('e5f6', 'www.example.com'),
-        ('a1b2', 'cdn.example.org'),
-        ('e5f6', 'cdn.example.org'),
-      ]) {
-        final subject = catalog();
-        final before = subject.parseNodes({
-          'profiles': [
-            server('DE-1-9.52GB', host: '192.0.2.11'),
-            server('DE-2-9.52GB', host: '192.0.2.12'),
-            server('NL-1-9.52GB', host: '192.0.2.13'),
-          ],
-        }, []);
-        before[0]
-          ..['favorite'] = true
-          ..['manualName'] = 'My Frankfurt'
-          ..['ipPreference'] = 'ipv4';
-        before[2]
-          ..['lastSuccessAt'] = subject.now - 60
-          ..['lastSuccessRevision'] = before[2]['configurationRevision'];
-        final after = subject.parseNodes({
-          'profiles': [
-            server('DE-1-9.47GB', host: '192.0.2.11', sid: sid, sni: sni),
-            server('DE-2-9.47GB', host: '192.0.2.12', sid: sid, sni: sni),
-            server('NL-1-9.47GB', host: '192.0.2.13', sid: sid, sni: sni),
-          ],
-        }, before);
-        expect(ids(after), ids(before), reason: '$sid $sni');
-        expect(after[0]['favorite'], isTrue);
-        expect(after[0]['manualName'], 'My Frankfurt');
-        expect(after[0]['ipPreference'], 'ipv4');
-        expect(after[0]['name'], 'DE-1-9.47GB');
-        // The one that connected lately went through keepShortIds and keeps
-        // its stored values and revision, so the running core stays.
-        expect(keptShortIds, hasLength(1));
-        expect(after[2]['config'], before[2]['config']);
-        expect(
-          after[2]['configurationRevision'],
-          before[2]['configurationRevision'],
-        );
-        expect(after[2]['lastSuccessAt'], before[2]['lastSuccessAt']);
-        // The others take the fetched values as a new revision.
-        expect(
-          after[1]['configurationRevision'],
-          isNot(before[1]['configurationRevision']),
-        );
-      }
-    });
-
-    test('pairs one host listed N times in feed order', () {
-      final subject = catalog();
-      final before = subject.parseNodes({
-        'profiles': [
-          server('Host 1 · 9.52GB', sid: '01'),
-          server('Host 2 · 9.52GB', sid: '02'),
-          server('Host 3 · 9.52GB', sid: '03'),
-        ],
-      }, []);
-      // The selected one is matched first by the exact identity, not here.
-      subject.data['selectedNodeId'] = before[2]['id'];
-      final after = subject.parseNodes({
-        'profiles': [
-          server('Host 1 · 9.47GB', sid: '11'),
-          server('Host 2 · 9.47GB', sid: '12'),
-          server('Host 3 · 9.47GB', sid: '13'),
-        ],
-      }, before);
-      expect(ids(after), ids(before));
-      // An exact match still comes first: the entry that now has the second
-      // server's sid is the second server, and the rest pair in order.
-      final exact = subject.parseNodes({
-        'profiles': [
-          server('Host 1 · 9.40GB', sid: '22'),
-          server('Host 2 · 9.40GB', sid: '12'),
-          server('Host 3 · 9.40GB', sid: '23'),
-        ],
-      }, after);
-      expect(ids(exact), ids(before));
-      final swapped = subject.parseNodes({
-        'profiles': [
-          server('Host 1 · 9.30GB', sid: '12'),
-          server('Host 2 · 9.30GB', sid: '31'),
-          server('Host 3 · 9.30GB', sid: '32'),
-        ],
-      }, exact);
-      expect(ids(swapped), [before[1]['id'], before[0]['id'], before[2]['id']]);
-    });
-
-    test('leaves unequal counts and other formats to the name stages', () {
-      final subject = catalog();
-      final before = subject.parseNodes({
-        'profiles': [
-          server('Host 1 · 9.52GB', sid: '01'),
-          server('Host 2 · 9.52GB', sid: '02'),
-        ],
-      }, []);
-      // Two listed, one fetched: the one fetched is not guessed.
-      final fewer = subject.parseNodes({
-        'profiles': [server('Host 1 · 9.47GB', sid: '11')],
-      }, before);
-      expect(ids(fewer).single, isNot(anyOf(ids(before))));
-      // A name the stages after this one know still decides.
-      final named = subject.parseNodes({
-        'profiles': [server('Host 2 · 9.52GB', sid: '11')],
-      }, before);
-      expect(ids(named), [before[1]['id']]);
-      final more = subject.parseNodes({
-        'profiles': [
-          server('Host 1 · 9.47GB', sid: '11'),
-          server('Host 2 · 9.47GB', sid: '12'),
-          server('Host 3 · 9.47GB', sid: '13'),
-        ],
-      }, before);
-      expect(ids(more).where(ids(before).contains), isEmpty);
-      // The same server under another format is another server.
-      final telegram = subject.parseNodes({
-        'profiles': [
-          {...server('Proxy · 9.52GB'), 'format': 'telegram'},
-        ],
-      }, []);
-      final profile = subject.parseNodes({
-        'profiles': [server('Proxy · 9.47GB', sid: '11')],
-      }, telegram);
-      expect(ids(profile).single, isNot(ids(telegram).single));
-    });
-
-    // A provider lists one inbound twice with two SNIs, names the copies
-    // apart and swaps them while it rotates the sid (156.2): each keeps its
-    // user state by name, not by position.
-    test('pairs a name once on each side before position', () {
-      final subject = catalog();
-      final before = subject.parseNodes({
-        'profiles': [
-          server('DE-1 YouTube', sid: '01', sni: 'a.example'),
-          server('DE-1 WhatsApp', sid: '02', sni: 'b.example'),
-        ],
-      }, []);
-      before[0]['favorite'] = true;
-      final after = subject.parseNodes({
-        'profiles': [
-          server('DE-1 WhatsApp', sid: '12', sni: 'b.example'),
-          server('DE-1 YouTube', sid: '11', sni: 'a.example'),
-        ],
-      }, before);
-      expect(ids(after), [before[1]['id'], before[0]['id']]);
-      expect(after[1]['favorite'], isTrue);
-    });
-
-    // The user hid the first DE-1 (its SNI is blocked) and favorited the
-    // second; stored, they are [id1, NL, id0]. A refresh that rotates the sid
-    // pairs them in the feed's order, not the stored lists' (156.1).
-    test('pairs stored servers in the order of their feed', () {
-      final subject = catalog();
-      final before = subject.parseNodes({
-        'profiles': [
-          server('DE-1', sid: '01', sni: 'blocked.example'),
-          server('DE-1', sid: '01', sni: 'open.example'),
-          server('NL-1', host: '192.0.2.13'),
-        ],
-      }, []);
-      expect([for (final node in before) node['feedIndex']], [0, 1, 2]);
-      final stored = [before[1], before[2], before[0]];
-      final after = subject.parseNodes({
-        'profiles': [
-          server('DE-1', sid: '11', sni: 'blocked.example'),
-          server('DE-1', sid: '11', sni: 'open.example'),
-          server('NL-1', host: '192.0.2.13'),
-        ],
-      }, stored);
-      expect(ids(after), ids(before));
-      // A server stored before feedIndex keeps its place in the list.
-      final legacy = [
-        for (final node in stored)
-          {
-            for (final MapEntry(:key, :value) in node.entries)
-              if (key != 'feedIndex') key: value,
-          },
-      ];
-      final unordered = subject.parseNodes({
-        'profiles': [
-          server('DE-1', sid: '21', sni: 'blocked.example'),
-          server('DE-1', sid: '21', sni: 'open.example'),
-          server('NL-1', host: '192.0.2.13'),
-        ],
-      }, legacy);
-      expect(ids(unordered), [
-        before[1]['id'],
-        before[0]['id'],
-        before[2]['id'],
-      ]);
-    });
-  });
-
-  // The equal-count pairing of the stable identity stage (156.9), as
-  // Catalog.pairByStableIdentity on Android and pairedByStableIdentity on
-  // Apple platforms.
-  group('pairByStableIdentity', () {
-    Map<int, String> pair(
-      List<(int, String, String)> fresh,
-      List<(String, String, String, int)> stale,
-    ) => DesktopCatalog.pairByStableIdentity(
-      [
-        for (final (position, key, name) in fresh)
-          (position: position, key: key, name: name),
-      ],
-      [
-        for (final (value, key, name, order) in stale)
-          (value: value, key: key, name: name, order: order),
-      ],
-    );
-
-    test('pairs a key that occurs as often on both sides', () {
-      expect(
-        pair(
-          [(0, 'A', 'a'), (2, 'C', 'c')],
-          [('a', 'A', 'a', 0), ('c', 'C', 'c', 1)],
-        ),
-        {0: 'a', 2: 'c'},
-      );
-      expect(
-        pair(
-          [(1, 'X', 'X 9GB'), (3, 'X', 'X 9GB'), (4, 'X', 'X 9GB')],
-          [
-            ('x1', 'X', 'X 8GB', 0),
-            ('x2', 'X', 'X 8GB', 1),
-            ('x3', 'X', 'X 8GB', 2),
-          ],
-        ),
-        {1: 'x1', 3: 'x2', 4: 'x3'},
-        reason: 'one host listed three times pairs in order',
-      );
-      expect(
-        pair([(0, 'X', 'X')], [('x1', 'X', 'X', 0), ('x2', 'X', 'X', 1)]),
-        isEmpty,
-        reason: 'fewer in the refresh is left to the name stages',
-      );
-      expect(
-        pair(
-          [(0, 'X', 'X'), (1, 'X', 'X'), (2, 'X', 'X'), (3, 'B', 'B')],
-          [('x1', 'X', 'X', 0), ('x2', 'X', 'X', 1), ('b', 'B', 'B', 2)],
-        ),
-        {3: 'b'},
-        reason: 'more in the refresh too; other identities still pair',
-      );
-      expect(
-        pair([(0, 'xrayProfile\nX', 'X')], [('t', 'telegram\nX', 'X', 0)]),
-        isEmpty,
-        reason: 'a key on one side only',
-      );
-      expect(pair([], [('a', 'A', 'A', 0)]), isEmpty);
-    });
-
-    test('pairs a name once on each side first, the rest in feed order', () {
-      expect(
-        pair(
-          [(0, 'X', 'WhatsApp'), (1, 'X', 'YouTube')],
-          [('yt', 'X', 'YouTube', 0), ('wa', 'X', 'WhatsApp', 1)],
-        ),
-        {0: 'wa', 1: 'yt'},
-      );
-      // A repeated name is no name to pair by; the rest keep their order.
-      expect(
-        pair(
-          [(0, 'X', 'DE'), (1, 'X', 'DE'), (2, 'X', 'Solo')],
-          [
-            ('solo', 'X', 'Solo', 0),
-            ('d1', 'X', 'DE', 1),
-            ('d2', 'X', 'DE', 2),
-          ],
-        ),
-        {0: 'd1', 1: 'd2', 2: 'solo'},
-      );
-    });
-
-    test('takes the stored servers in their feed order', () {
-      expect(
-        pair(
-          [(0, 'X', 'DE-1'), (1, 'X', 'DE-1'), (2, 'N', 'NL-1')],
-          [
-            ('id1', 'X', 'DE-1', 1),
-            ('nl', 'N', 'NL-1', 2),
-            ('id0', 'X', 'DE-1', 0),
-          ],
-        ),
-        {0: 'id0', 1: 'id1', 2: 'nl'},
-      );
-      expect(
-        pair(
-          [(0, 'X', 'A'), (1, 'X', 'A')],
-          [('second', 'X', 'A', 5), ('first', 'X', 'A', 5)],
-        ),
-        {0: 'second', 1: 'first'},
-        reason: 'the same place keeps the list order',
-      );
-    });
-  });
-
-  // As on Android, a running tunnel moves to the provider's next server
-  // instead of stopping silently when a refresh drops the selected one.
-  // Providers write "📊 10GB left" or "Device limit reached" into the remark of
-  // a line no server answers (N10-07); the importer marks such lines.
-  // The core decides which lines are messages and returns them as notices
-  // (Go's TestFeedNotices*); desktop shows what it returns.
   group('provider message lines', () {
     CatalogMap line(String name) => {
       'format': 'xrayProfile',
@@ -1510,11 +1098,13 @@ void main() {
               _ => throw StateError(method),
             };
           },
-          (operation, payload) => switch (operation) {
-            'catalogIdentity' ||
-            'catalogStableIdentity' => {'identity': jsonEncode(payload)},
-            _ => throw StateError(operation),
-          },
+          (operation, payload) =>
+              subscriptionDomain(operation, payload) ??
+              switch (operation) {
+                'catalogIdentity' ||
+                'catalogStableIdentity' => {'identity': jsonEncode(payload)},
+                _ => throw StateError(operation),
+              },
         )..putSource({
           'id': 'feed',
           'name': 'Feed',
@@ -1540,7 +1130,8 @@ void main() {
       expect(group.notices, ['📊 10GB left', 'Device limit reached']);
       expect(subscriptions.source('feed')['notices'], hasLength(2));
       expect([for (final node in group.nodes) node.name], ['DE-1', 'NL-1']);
-      expect(subscriptions.selected, group.nodes.first.id);
+      // A refresh the user did not start as an import selects nothing (D-6).
+      expect(subscriptions.selected, isNull);
     });
 
     test('alone refresh a subscription to no server, and the next refresh '
@@ -1560,7 +1151,7 @@ void main() {
       notices = ['📊 9GB left'];
       await subscriptions.refresh('feed');
       expect(shown(subscriptions).notices, ['📊 9GB left']);
-      expect(subscriptions.selected, shown(subscriptions).nodes.single.id);
+      expect(shown(subscriptions).nodes, hasLength(1));
       notices = [];
       await subscriptions.refresh('feed');
       expect(subscriptions.source('feed').containsKey('notices'), isFalse);
@@ -1607,11 +1198,13 @@ void main() {
         'importClientProfiles' => {'profiles': feed},
         _ => throw StateError(method),
       },
-      (operation, payload) => switch (operation) {
-        'catalogIdentity' => {'identity': jsonEncode(payload)},
-        'catalogStableIdentity' => {'identity': jsonEncode(payload)},
-        _ => throw StateError(operation),
-      },
+      (operation, payload) =>
+          subscriptionDomain(operation, payload) ??
+          switch (operation) {
+            'catalogIdentity' => {'identity': jsonEncode(payload)},
+            'catalogStableIdentity' => {'identity': jsonEncode(payload)},
+            _ => throw StateError(operation),
+          },
     );
     catalog.putSource({
       'id': 'feed',
@@ -1638,84 +1231,92 @@ void main() {
     expect(catalog.replacedSelection(removed), isFalse);
   });
 
-  // 3x-ui sends its Happ routing header to every client (3x-ui #5999).
-  test(
-    'routing addressed to Elarni wins over other clients\' routing',
-    () async {
-      var headers = <String, Object?>{};
-      var directives = <String>[];
-      final catalog = DesktopCatalog(
-        DesktopCatalog.empty(),
-        (method, payload) async => switch (method) {
-          'fetchSubscription' => {
-            'body': 'feed',
-            'headers': headers,
-            'url': payload['url'],
-          },
-          'importClientProfiles' => {
-            'profiles': [
-              {
-                'format': 'xrayProfile',
-                'name': 'a',
-                'config': {
-                  'outbounds': [
-                    {
-                      'protocol': 'vless',
-                      'settings': {'address': 'a.example', 'port': 443},
-                    },
-                  ],
-                },
-              },
-            ],
-            'directives': directives,
-          },
-          _ => throw StateError(method),
+  // The core lists the provider's routing links, the header's first and links
+  // addressed to Elarni over other clients' (3x-ui #5999). As on every
+  // platform, only the last one Elarni accepts applies (N-4).
+  test('the last provider routing link Elarni accepts applies', () async {
+    var routing = <String>[];
+    final catalog = DesktopCatalog(
+      DesktopCatalog.empty(),
+      (method, payload) async => switch (method) {
+        'fetchSubscription' => {
+          'body': 'feed',
+          'headers': {},
+          'url': payload['url'],
         },
-        (operation, payload) => switch (operation) {
-          'catalogIdentity' => {'identity': jsonEncode(payload)},
-          'decodeRouting' => {
-            'import': {
-              'action': 'add',
-              'profile': {
-                'Name': (payload['content']! as String).split('/').last,
+        'importClientProfiles' => {
+          'profiles': [
+            {
+              'format': 'xrayProfile',
+              'name': 'a',
+              'config': {
+                'outbounds': [
+                  {
+                    'protocol': 'vless',
+                    'settings': {'address': 'a.example', 'port': 443},
+                  },
+                ],
               },
             },
-          },
-          'mergeManagedRouting' => {'routeModel': {}},
-          _ => throw StateError(operation),
+          ],
+          'provider': {'routing': routing},
         },
-      );
-      catalog.putSource({
-        'id': 'feed',
-        'name': 'Feed',
-        'url': 'https://feed.example/sub',
-        'format': 'source',
-        'status': 'ready',
-        'nodes': <CatalogMap>[],
-      });
-      String? provided() =>
-          catalog.routes
-                  .where((route) => route['providerSubscriptionId'] == 'feed')
-                  .singleOrNull?['name']
-              as String?;
-      headers = {'routing': 'elarni://routing/onadd/Elarni'};
-      directives = ['happ://routing/onadd/Happ'];
-      await catalog.refresh('feed');
-      expect(provided(), 'Elarni');
-      headers = {'routing': 'happ://routing/onadd/Happ'};
-      directives = ['elarni://routing/onadd/Body'];
-      await catalog.refresh('feed');
-      expect(provided(), 'Body');
-      // With nothing addressed to Elarni, Happ's routing still applies.
-      directives = [];
-      await catalog.refresh('feed');
-      expect(provided(), 'Happ');
-    },
-  );
+        _ => throw StateError(method),
+      },
+      (operation, payload) =>
+          subscriptionDomain(operation, payload) ??
+          switch (operation) {
+            'decodeRouting'
+                when !(payload['content']! as String).endsWith('/Unreadable') =>
+              {
+                'import': {
+                  'action': 'add',
+                  'profile': {
+                    'Name': (payload['content']! as String).split('/').last,
+                  },
+                },
+              },
+            'decodeRouting' => throw desktopError('invalid_routing'),
+            'mergeManagedRouting' => {'routeModel': {}},
+            _ => throw StateError(operation),
+          },
+    );
+    catalog.putSource({
+      'id': 'feed',
+      'name': 'Feed',
+      'url': 'https://feed.example/sub',
+      'format': 'source',
+      'status': 'ready',
+      'nodes': <CatalogMap>[],
+    });
+    String? provided() =>
+        catalog.routes
+                .where((route) => route['providerSubscriptionId'] == 'feed')
+                .singleOrNull?['name']
+            as String?;
+    CatalogMap metadata() => catalogMap(catalog.source('feed')['metadata']);
+    routing = ['elarni://routing/onadd/First', 'elarni://routing/onadd/Last'];
+    await catalog.refresh('feed');
+    expect(provided(), 'Last');
+    expect(metadata()['directiveNotice'], isNull);
+    // A last link Elarni refuses leaves the one before it, and says so.
+    routing = ['elarni://routing/onadd/Kept', 'elarni://routing/Unreadable'];
+    await catalog.refresh('feed');
+    expect(provided(), 'Kept');
+    expect(metadata()['directiveNotice'], 'Unsupported provider directives');
+    // Every link is decoded: a refused one before the applied one is noted
+    // too (N-4).
+    routing = ['elarni://routing/Unreadable', 'elarni://routing/onadd/Again'];
+    await catalog.refresh('feed');
+    expect(provided(), 'Again');
+    expect(metadata()['directiveNotice'], 'Unsupported provider directives');
+  });
 
   // A provider's routing that Elarni refuses costs only that routing: the
   // servers still update, the subscription says so, and nothing of the
-  // refused profile (such as an assignment to it) is left behind.
+  // refused profile (such as an assignment to it) is left behind. Routing
+  // that decodes but cannot be applied is not a refused directive (N-4): it
+  // fails the refresh, which the backend then rolls back.
   test('a refused provider routing directive keeps the refresh', () async {
     var routing = '';
     var name = 'a';
@@ -1725,7 +1326,7 @@ void main() {
       (method, payload) async => switch (method) {
         'fetchSubscription' => {
           'body': 'feed',
-          'headers': {'routing': routing},
+          'headers': {},
           'url': payload['url'],
         },
         'importClientProfiles' => {
@@ -1744,32 +1345,37 @@ void main() {
             },
           ],
           'directives': directives,
+          'provider': {
+            'routing': [if (routing.isNotEmpty) routing],
+          },
         },
         _ => throw StateError(method),
       },
-      (operation, payload) => switch (operation) {
-        'catalogIdentity' => {'identity': jsonEncode(payload)},
-        'catalogStableIdentity' => {'identity': jsonEncode(payload)},
-        // "Unreadable" does not decode; "Large" decodes but does not merge,
-        // as a profile over the routing limits.
-        'decodeRouting'
-            when !(payload['content']! as String).endsWith('/Unreadable') =>
-          {
-            'import': {
-              'action': 'add',
-              'activate': true,
-              'profile': {
-                'Name': (payload['content']! as String).split('/').last,
+      (operation, payload) =>
+          subscriptionDomain(operation, payload) ??
+          switch (operation) {
+            'catalogIdentity' => {'identity': jsonEncode(payload)},
+            'catalogStableIdentity' => {'identity': jsonEncode(payload)},
+            // "Unreadable" does not decode; "Large" decodes but does not merge,
+            // as a profile over the routing limits.
+            'decodeRouting'
+                when !(payload['content']! as String).endsWith('/Unreadable') =>
+              {
+                'import': {
+                  'action': 'add',
+                  'activate': true,
+                  'profile': {
+                    'Name': (payload['content']! as String).split('/').last,
+                  },
+                },
               },
-            },
+            'mergeManagedRouting'
+                when catalogMap(payload['profile'])['Name'] != 'Large' =>
+              {'routeModel': <String, Object?>{}},
+            'decodeRouting' ||
+            'mergeManagedRouting' => throw desktopError('invalid_routing'),
+            _ => throw StateError(operation),
           },
-        'mergeManagedRouting'
-            when catalogMap(payload['profile'])['Name'] != 'Large' =>
-          {'routeModel': <String, Object?>{}},
-        'decodeRouting' ||
-        'mergeManagedRouting' => throw desktopError('invalid_routing'),
-        _ => throw StateError(operation),
-      },
     );
     catalog.putSource({
       'id': 'feed',
@@ -1785,8 +1391,29 @@ void main() {
         node['name'],
     ];
 
-    // A first download whose routing does not merge.
+    Matcher failsToApply() => throwsA(
+      isA<PlatformException>().having(
+        (error) => error.code,
+        'code',
+        'invalid_routing',
+      ),
+    );
+    // As the backend does with a failed refresh, the catalog goes back.
+    Future<void> expectFailure() async {
+      final before = copyCatalog(catalog.data);
+      await expectLater(catalog.refresh('feed'), failsToApply());
+      catalog.data
+        ..clear()
+        ..addAll(before);
+    }
+
+    // A first download whose routing does not merge fails (N-4).
     routing = 'happ://routing/onadd/Large';
+    await expectFailure();
+    expect(catalog.routes, isEmpty);
+    expect(catalog.assignments, isEmpty);
+    // A refused directive keeps the refresh and says so.
+    routing = 'happ://routing/Unreadable';
     await catalog.refresh('feed');
     expect(names(), ['a']);
     expect(metadata()['directiveNotice'], 'Unsupported provider directives');
@@ -1800,25 +1427,23 @@ void main() {
     expect(catalog.assignments, {'feed': good});
     expect(metadata()['directiveNotice'], isNull);
 
-    // Refused later, the profile the provider sent before stays as it was.
-    for (final (refused, server) in [
-      ('happ://routing/onadd/Large', 'b'),
-      ('happ://routing/Unreadable', 'c'),
-    ]) {
-      routing = refused;
-      name = server;
-      await catalog.refresh('feed');
-      expect(names(), [server], reason: refused);
-      expect(catalog.source('feed')['status'], 'ready');
-      expect(
-        metadata()['directiveNotice'],
-        'Unsupported provider directives',
-        reason: refused,
-      );
-      expect(catalog.routes.single['name'], 'Good');
-      expect(catalog.assignments, {'feed': good});
-      catalog.validate();
-    }
+    // Refused later, the profile the provider sent before stays as it was;
+    // one that fails to apply fails the refresh, which changes nothing (N-4).
+    routing = 'happ://routing/onadd/Large';
+    name = 'b';
+    await expectFailure();
+    expect(names(), ['a']);
+    expect(catalog.routes.single['name'], 'Good');
+    expect(catalog.assignments, {'feed': good});
+    routing = 'happ://routing/Unreadable';
+    name = 'c';
+    await catalog.refresh('feed');
+    expect(names(), ['c']);
+    expect(catalog.source('feed')['status'], 'ready');
+    expect(metadata()['directiveNotice'], 'Unsupported provider directives');
+    expect(catalog.routes.single['name'], 'Good');
+    expect(catalog.assignments, {'feed': good});
+    catalog.validate();
 
     // A local import has no notice to show; its servers are added.
     directives = ['happ://routing/onadd/Large'];
@@ -1855,11 +1480,13 @@ void main() {
         'importClientProfiles' => {'profiles': feed},
         _ => throw StateError(method),
       },
-      (operation, payload) => switch (operation) {
-        'catalogIdentity' => {'identity': jsonEncode(payload)},
-        'catalogStableIdentity' => {'identity': jsonEncode(payload)},
-        _ => throw StateError(operation),
-      },
+      (operation, payload) =>
+          subscriptionDomain(operation, payload) ??
+          switch (operation) {
+            'catalogIdentity' => {'identity': jsonEncode(payload)},
+            'catalogStableIdentity' => {'identity': jsonEncode(payload)},
+            _ => throw StateError(operation),
+          },
     );
     catalog.putSource({
       'id': 'feed',
@@ -1961,17 +1588,20 @@ void main() {
   test('a refresh in another format keeps the format links', () async {
     const source = 'https://feed.example/sub';
     const raw = 'https://feed.example/raw';
+    var fetches = 0;
     final catalog = DesktopCatalog(
       DesktopCatalog.empty(),
       (method, payload) async => switch (method) {
         'fetchSubscription' => {
-          'body': payload['url'] == source
-              ? jsonEncode({
-                  'info': {'subUrl': raw},
-                })
-              : 'share links',
+          'body': 'share links',
           'headers': {},
           'url': payload['url'],
+          // The core followed the provider's account page, which named the
+          // raw format; later answers name none.
+          if (payload['url'] == source &&
+              payload['followAccountPage'] == true &&
+              fetches++ == 0)
+            'formatLinks': {'raw': raw},
         },
         'importClientProfiles' => {
           'profiles': [
@@ -1991,10 +1621,12 @@ void main() {
         },
         _ => throw StateError(method),
       },
-      (operation, payload) => switch (operation) {
-        'catalogIdentity' => {'identity': jsonEncode(payload)},
-        _ => throw StateError(operation),
-      },
+      (operation, payload) =>
+          subscriptionDomain(operation, payload) ??
+          switch (operation) {
+            'catalogIdentity' => {'identity': jsonEncode(payload)},
+            _ => throw StateError(operation),
+          },
     );
     catalog.putSource({
       'id': 'feed',
@@ -2008,6 +1640,7 @@ void main() {
     expect(catalog.deviceIdentity('feed')['url'], source);
     await catalog.refresh('feed', format: 'raw');
     await catalog.refresh('feed');
+    expect(fetches, 1);
     expect(catalog.source('feed')['format'], 'raw');
     expect(catalogMap(catalog.source('feed')['links'])['raw'], raw);
     // The device ID shown is named from the URL the chosen format fetches.
@@ -2041,14 +1674,18 @@ void main() {
               },
             },
           ],
-          'systemResolverDNS': true,
+          'provider': {
+            'notices': ['system_resolver_dns'],
+          },
         },
         _ => throw StateError(method),
       },
-      (operation, payload) => switch (operation) {
-        'catalogIdentity' => {'identity': jsonEncode(payload)},
-        _ => throw StateError(operation),
-      },
+      (operation, payload) =>
+          subscriptionDomain(operation, payload) ??
+          switch (operation) {
+            'catalogIdentity' => {'identity': jsonEncode(payload)},
+            _ => throw StateError(operation),
+          },
     );
     catalog.putSource({
       'id': 'feed',
@@ -2094,10 +1731,12 @@ void main() {
         },
         _ => throw StateError(method),
       },
-      (operation, payload) => switch (operation) {
-        'catalogIdentity' => {'identity': jsonEncode(payload)},
-        _ => throw StateError(operation),
-      },
+      (operation, payload) =>
+          subscriptionDomain(operation, payload) ??
+          switch (operation) {
+            'catalogIdentity' => {'identity': jsonEncode(payload)},
+            _ => throw StateError(operation),
+          },
     );
     catalog.putSource({
       'id': 'feed',
@@ -2128,11 +1767,40 @@ void main() {
     expect(metadata().containsKey('skippedKinds'), isFalse);
   });
 
-  test('a refresh leaves out any server the compiler refuses but the last', () {
+  // A refused server takes no stored server's place (N-7): the feed is
+  // applied again with it left out before pairing.
+  test('a refresh leaves out the servers the compiler refuses', () async {
+    CatalogMap server(String name, String protocol) => {
+      'format': 'xrayProfile',
+      'name': name,
+      'config': {
+        'outbounds': [
+          {
+            'protocol': protocol,
+            'settings': {'address': '$name.example', 'port': 443},
+          },
+        ],
+      },
+    };
+    final merges = <CatalogMap>[];
     final catalog = DesktopCatalog(
       DesktopCatalog.empty(),
-      (method, payload) async => throw StateError(method),
-      (operation, payload) => throw StateError(operation),
+      (method, payload) async => switch (method) {
+        'fetchSubscription' => {
+          'body': 'feed',
+          'headers': {},
+          'url': payload['url'],
+        },
+        'importClientProfiles' => {
+          'profiles': [server('a', 'vless'), server('b', 'trojan')],
+        },
+        _ => throw StateError(method),
+      },
+      (operation, payload) {
+        if (operation == 'subscriptionMerge') merges.add(payload);
+        return subscriptionDomain(operation, payload) ??
+            (throw StateError(operation));
+      },
     );
     catalog.putSource({
       'id': 'feed',
@@ -2141,28 +1809,36 @@ void main() {
       'format': 'source',
       'status': 'ready',
       'nodes': [
-        for (final (id, protocol) in [('a', 'vless'), ('b', 'trojan')])
-          {
-            'id': id,
-            'name': id,
-            'format': 'xrayProfile',
-            'config': {
-              'outbounds': [
-                {'protocol': protocol},
-              ],
-            },
-          },
+        {...server('a', 'vless'), 'id': 'old'},
       ],
     });
-    expect(catalog.dropRefused('feed', {'other'}), isFalse);
-    expect(catalog.dropRefused('feed', {'a', 'b'}), isFalse);
-    expect(catalog.dropRefused('feed', {'a'}), isTrue);
-    expect(catalogList(catalog.source('feed')['nodes']).single['id'], 'b');
+    final fetched = await catalog.fetchFeed('feed');
+    catalog.applyFeed('feed', fetched, refused: {0});
+    expect(
+      [
+        for (final node in catalogList(merges.last['imported']))
+          node['refused'],
+      ],
+      [true, false],
+    );
+    final nodes = catalogList(catalog.source('feed')['nodes']);
+    expect(nodes.single['name'], 'b');
+    expect(nodes.single['id'], isNot('old'));
+    expect(nodes.single['feedIndex'], 0);
     final metadata = catalogMap(catalog.source('feed')['metadata']);
     expect(metadata['skippedServers'], 1);
     expect(metadata['skippedKinds'], 'vless');
-    // A refresh moves to the provider's first server left.
-    expect(catalog.selected, 'b');
+    // With every server refused the refresh fails as one refused server does.
+    expect(
+      () => catalog.applyFeed('feed', fetched, refused: {0, 1}),
+      throwsA(
+        isA<PlatformException>().having(
+          (error) => error.code,
+          'code',
+          'unsupported_profile',
+        ),
+      ),
+    );
   });
 
   test(
@@ -2187,10 +1863,12 @@ void main() {
           'importClientProfiles' => imported,
           _ => throw StateError(method),
         },
-        (operation, payload) => switch (operation) {
-          'catalogIdentity' => {'identity': jsonEncode(payload)},
-          _ => throw StateError(operation),
-        },
+        (operation, payload) =>
+            subscriptionDomain(operation, payload) ??
+            switch (operation) {
+              'catalogIdentity' => {'identity': jsonEncode(payload)},
+              _ => throw StateError(operation),
+            },
       );
       imported = {
         'profiles': [server('old')],
@@ -2231,8 +1909,15 @@ void main() {
       expect(names(), ['old', 'good']);
       expect(metadata()['skippedServers'], 2);
       expect(metadata()['skippedKinds'], 'ssh, hysteria');
-      // Unlike a refresh, an import selects nothing.
+      // The import alone selects nothing; after its refused servers left,
+      // the backend selects the first one it added that is still there, as
+      // for any explicit import into an empty selection (D-6).
       expect(catalog.selected, isNull);
+      catalog.selectImported([added['bad']!, added['good']!]);
+      expect(catalog.selected, added['good']);
+      // A selection stays.
+      catalog.selectImported([old]);
+      expect(catalog.selected, added['good']);
 
       // Nothing new would be left: nothing is dropped, and the import fails.
       imported = {
@@ -2247,6 +1932,247 @@ void main() {
       expect(catalog.dropRefused(third.id, worse, added: worse), isFalse);
       expect(names(), ['old', 'good', 'worse']);
       expect(metadata().containsKey('skippedServers'), isFalse);
+    },
+  );
+
+  // A catalog whose feed and provider answer each test sets.
+  ({DesktopCatalog catalog, void Function(List<CatalogMap>, CatalogMap) serve})
+  providerCatalog() {
+    var feed = <CatalogMap>[];
+    var provider = <String, Object?>{};
+    final catalog = DesktopCatalog(
+      DesktopCatalog.empty(),
+      (method, payload) async => switch (method) {
+        'fetchSubscription' => {
+          'body': 'feed',
+          'headers': {},
+          'url': payload['url'],
+        },
+        'importClientProfiles' => {'profiles': feed, 'provider': provider},
+        _ => throw StateError(method),
+      },
+      (operation, payload) =>
+          subscriptionDomain(operation, payload) ??
+          (throw StateError(operation)),
+    );
+    catalog.putSource({
+      'id': 'feed',
+      'name': 'Feed',
+      'url': 'https://feed.example/sub',
+      'format': 'source',
+      'status': 'ready',
+      'nodes': <CatalogMap>[],
+    });
+    return (
+      catalog: catalog,
+      serve: (servers, answer) {
+        feed = servers;
+        provider = answer;
+      },
+    );
+  }
+
+  CatalogMap vless(String name) => {
+    'format': 'xrayProfile',
+    'name': name,
+    'config': {
+      'outbounds': [
+        {
+          'protocol': 'vless',
+          'settings': {'address': '$name.example', 'port': 443, 'id': name},
+        },
+      ],
+    },
+  };
+
+  // Hide-url is the provider's privacy request: once known, a later answer
+  // that omits it (another format, a header the panel left out) keeps it
+  // (D-9b).
+  test('a known hide-url restriction stays', () async {
+    final (:catalog, :serve) = providerCatalog();
+    Object? hidden() =>
+        catalogMap(catalog.source('feed')['metadata'])['hideURL'];
+    serve([vless('a')], {'hideURL': false});
+    await catalog.refresh('feed');
+    expect(hidden(), false);
+    serve([vless('a')], {'hideURL': true});
+    await catalog.refresh('feed');
+    expect(hidden(), true);
+    serve([vless('a')], {'hideURL': false});
+    await catalog.refresh('feed');
+    expect(hidden(), true);
+    // A backup holds nothing of it, so nothing is left to save.
+    expect(
+      catalog.backup,
+      throwsA(
+        isA<PlatformException>().having(
+          (error) => error.code,
+          'code',
+          'sharing_disabled',
+        ),
+      ),
+    );
+  });
+
+  // D-4: the account page opened in the details names the formats a refresh
+  // may use and may ask to hide the URL; those last. Whether the account is
+  // on or online, and its usage, change by the minute and are not stored.
+  test('what a live account page says that lasts is kept', () async {
+    final (:catalog, :serve) = providerCatalog();
+    serve([vless('a')], {});
+    await catalog.refresh('feed');
+    CatalogMap links() => catalogMap(catalog.source('feed')['links']);
+    CatalogMap metadata() => catalogMap(catalog.source('feed')['metadata']);
+    final info = <String, Object?>{
+      'enabled': false,
+      'online': true,
+      'lastOnline': 1767225600,
+      'usage': {'upload': 1, 'download': 2, 'total': 3, 'expire': 4},
+      'formatLinks': {
+        'json': 'https://feed.example/json',
+        'clash': 'https://feed.example/clash',
+      },
+    };
+    // Another subscription's address, or one this one no longer fetches.
+    expect(
+      catalog.learnAccountInfo('feed', 'https://other.example/sub', info),
+      isFalse,
+    );
+    expect(
+      catalog.learnAccountInfo('gone', 'https://feed.example/sub', info),
+      isFalse,
+    );
+    expect(links().containsKey('json'), isFalse);
+    final before = metadata();
+    expect(
+      catalog.learnAccountInfo('feed', 'https://feed.example/sub', info),
+      isTrue,
+    );
+    expect(links(), {
+      'source': 'https://feed.example/sub',
+      'json': 'https://feed.example/json',
+      'clash': 'https://feed.example/clash',
+    });
+    expect(metadata(), before);
+    final stored = jsonEncode(catalog.source('feed'));
+    for (final key in ['enabled', 'online', 'lastOnline', 'usage']) {
+      expect(stored, isNot(contains('"$key"')), reason: key);
+    }
+    // The same answer again changes nothing.
+    expect(
+      catalog.learnAccountInfo('feed', 'https://feed.example/sub', info),
+      isFalse,
+    );
+    // A newer list replaces the one before (N-1); none keeps it.
+    expect(
+      catalog.learnAccountInfo('feed', 'https://feed.example/sub', {
+        'formatLinks': {'raw': 'https://feed.example/raw'},
+      }),
+      isTrue,
+    );
+    expect(links(), {
+      'source': 'https://feed.example/sub',
+      'raw': 'https://feed.example/raw',
+    });
+    expect(
+      catalog.learnAccountInfo('feed', 'https://feed.example/sub', {
+        'formatLinks': <String, Object?>{},
+        'hideURL': true,
+      }),
+      isTrue,
+    );
+    expect(links()['raw'], 'https://feed.example/raw');
+    expect(metadata()['hideURL'], true);
+    // The next refresh keeps the restriction the page asked for (D-9b) and
+    // the format links (N-1).
+    serve([vless('a')], {'hideURL': false});
+    await catalog.refresh('feed');
+    expect(metadata()['hideURL'], true);
+    expect(links()['raw'], 'https://feed.example/raw');
+  });
+
+  // D-5: when a refresh removes the selected server and leaves none to take
+  // its place, the selection is cleared and the backend ends the connection
+  // intent.
+  test(
+    'a refresh that leaves no server to select ends the selection',
+    () async {
+      final (:catalog, :serve) = providerCatalog();
+      serve([vless('a'), vless('b')], {});
+      expect(
+        catalog.applyFeed('feed', await catalog.fetchFeed('feed')),
+        isFalse,
+      );
+      final nodes = catalogList(catalog.source('feed')['nodes']);
+      catalog.data['selectedNodeId'] = nodes.last['id'];
+      // The selected server goes; another takes its place.
+      serve([vless('a')], {});
+      expect(
+        catalog.applyFeed('feed', await catalog.fetchFeed('feed')),
+        isFalse,
+      );
+      expect(catalog.selected, nodes.first['id']);
+      // The selected server goes and the only one the feed still lists is
+      // one the user hid.
+      catalog.data['selectedNodeId'] = null;
+      serve([vless('a'), vless('c')], {});
+      await catalog.refresh('feed');
+      final c = catalogList(
+        catalog.source('feed')['nodes'],
+      ).singleWhere((node) => node['name'] == 'c')['id'];
+      catalog.data['selectedNodeId'] = c;
+      catalog.deleteNode(nodes.first['id']! as String);
+      serve([vless('a')], {});
+      expect(
+        catalog.applyFeed('feed', await catalog.fetchFeed('feed')),
+        isTrue,
+      );
+      expect(catalog.selected, isNull);
+    },
+  );
+
+  // D-9c: a provider's support, account or banner page may route by
+  // fragment; a feed link may not.
+  test('display links may have a fragment, feed links may not', () {
+    const page = 'https://provider.example/#/support';
+    expect(DesktopCatalog.safeURL(page), isNull);
+    expect(DesktopCatalog.safeURL(page, display: true), page);
+    for (final bad in [
+      'ftp://provider.example/',
+      'https://user@provider.example/',
+      'https://provider.example/a b',
+    ]) {
+      expect(DesktopCatalog.safeURL(bad, display: true), isNull, reason: bad);
+    }
+  });
+
+  // Review #18: repeated previous IDs are this app's error, never a refusal
+  // of the provider's servers; a hidden server repeating a shown one's ID
+  // included.
+  test(
+    'a merge request with a repeated ID fails as the app\'s error',
+    () async {
+      final (:catalog, :serve) = providerCatalog();
+      serve([vless('a'), vless('b')], {});
+      await catalog.refresh('feed');
+      final source = catalog.source('feed');
+      final nodes = catalogList(source['nodes']);
+      catalog.putSource({
+        ...source,
+        'hiddenNodes': [
+          {...vless('c'), 'id': nodes.first['id']},
+        ],
+      });
+      await expectLater(
+        catalog.refresh('feed'),
+        throwsA(
+          isA<PlatformException>().having(
+            (error) => error.code,
+            'code',
+            'invalid_profile',
+          ),
+        ),
+      );
     },
   );
 

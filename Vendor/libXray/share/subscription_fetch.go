@@ -51,6 +51,16 @@ type SubscriptionFetchRequest struct {
 	// Proxy is the running core's loopback SOCKS inbound. Android excludes the
 	// app's own sockets from its VPN, so fetches use it to stay in the tunnel.
 	Proxy string `json:"proxy,omitempty"`
+	// FollowAccountPage takes a 3x-ui account page to the feed it names (followAccountPage). An app
+	// that reads the page itself (Apple until it moves onto the shared code) leaves it unset.
+	FollowAccountPage bool `json:"followAccountPage,omitempty"`
+	// Set by followAccountPage for the feed a page names: the URL whose device ID and connect
+	// overrides the subscription's own origins keep (the subscription's URL), and the destinations
+	// the page's approvals named, so that a warning names every hop of its chain.
+	identity     string
+	destinations []string
+	// reportDestinations returns the approved hops' destinations with a successful fetch.
+	reportDestinations bool
 }
 
 var privateNetworks = func() []netip.Prefix {
@@ -197,8 +207,18 @@ func SubscriptionDeviceID(request SubscriptionFetchRequest) (string, error) {
 // appVersion mirrors pubspec.yaml; cmd/elarni-core's fetch test fails when they differ.
 const appVersion = "0.6.6"
 
+// FetchSubscription fetches a subscription's feed, and when asked the feed a 3x-ui account page
+// names in its place (followAccountPage), within one 30-second limit.
 func FetchSubscription(ctx context.Context, request SubscriptionFetchRequest) (any, error) {
-	return FetchResource(ctx, request, 4*1024*1024, 30*time.Second, false)
+	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	fetch := func(request SubscriptionFetchRequest) (any, error) {
+		return FetchResource(ctx, request, 4*1024*1024, 30*time.Second, false)
+	}
+	if !request.FollowAccountPage {
+		return fetch(request)
+	}
+	return followAccountPage(request, fetch)
 }
 
 func FetchResource(ctx context.Context, request SubscriptionFetchRequest, limit int64, timeout time.Duration, binaryBody bool) (any, error) {
@@ -497,7 +517,11 @@ func fetchResourceUsing(parent context.Context, request SubscriptionFetchRequest
 	}
 	chain := append([]string{}, request.EncounteredChain...)
 	// What a review shows for the fingerprints this fetch added to the chain.
-	destinations := []string{}
+	destinations := append([]string{}, request.destinations...)
+	identity := targets[0]
+	if request.identity != "" {
+		identity = request.identity
+	}
 	local := &localDials{}
 	var result any
 	var err error
@@ -509,7 +533,7 @@ func fetchResourceUsing(parent context.Context, request SubscriptionFetchRequest
 			deadline, _ := ctx.Deadline()
 			attempt, stop = context.WithTimeout(ctx, min(fallbackAttemptLimit, time.Until(deadline)/time.Duration(len(targets)-index)))
 		}
-		result, err = fetchResourceAttempt(attempt, request, targets[0], resolve, newTransport, limit, binaryBody, destination, &chain, &destinations, local)
+		result, err = fetchResourceAttempt(attempt, request, identity, resolve, newTransport, limit, binaryBody, destination, &chain, &destinations, local)
 		if stop != nil {
 			stop()
 		}
@@ -770,10 +794,25 @@ func fetchResourceAttempt(ctx context.Context, request SubscriptionFetchRequest,
 			return nil, errors.New("invalid_feed")
 		}
 		headers := map[string]string{}
-		if _, present := response.Header["Hide-Url"]; present {
-			headers["hide-url"] = response.Header.Get("Hide-Url")
+		if values, present := response.Header["Hide-Url"]; present {
+			// A repeated field asks to hide the URL when any of its values does.
+			headers["hide-url"] = values[0]
+			for _, value := range values {
+				switch strings.ToLower(strings.TrimSpace(value)) {
+				case "1", "true", "yes":
+					headers["hide-url"] = value
+				}
+			}
+		}
+		// Repeated fields of the counters are one list, so a key given in two of them stays unknown.
+		userinfo := response.Header.Values("Subscription-Userinfo")
+		if joined := strings.Join(userinfo, ";"); len(userinfo) > 1 && len(joined) <= 16*1024 {
+			headers["subscription-userinfo"] = joined
 		}
 		for _, key := range []string{"Subscription-Userinfo", "Profile-Title", "Profile-Update-Interval", "Announce", "Routing", "Routing-Enable", "Hide-Settings", "X-Hwid-Active", "Support-Url", "Profile-Web-Page-Url", "Banner-Text", "Banner-Button-Text", "Banner-Button-Url", "Premium-Url", "New-Url", "New-Domain", "Fallback-Url"} {
+			if key == "Subscription-Userinfo" && len(userinfo) > 1 {
+				continue
+			}
 			if value := response.Header.Get(key); len(value) > 0 && len(value) <= 16*1024 {
 				headers[strings.ToLower(key)] = value
 			}
@@ -783,6 +822,9 @@ func fetchResourceAttempt(ctx context.Context, request SubscriptionFetchRequest,
 			content = body
 		}
 		result := map[string]any{"body": content, "url": u.String(), "headers": headers, "approvedChain": chain, "usedOverrides": custom}
+		if request.reportDestinations {
+			result["destinations"] = append([]string{}, *destinations...)
+		}
 		if destination != "" {
 			delete(result, "body")
 			result["bytes"] = size

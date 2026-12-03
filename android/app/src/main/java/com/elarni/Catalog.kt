@@ -105,87 +105,77 @@ class Catalog(val data: JSONObject, private val snapshot: Boolean = false) {
         data.put("externalControlKey", RemoteControl.newKey())
         return true
     }
-    fun parseNodes(imported: JSONObject, previous: List<JSONObject>): List<JSONObject> {
+    /** [imported]'s servers as new ones, in its order: a local import or a restore pairs nothing with stored servers. */
+    fun freshNodes(imported: JSONObject): List<JSONObject> {
+        val nodes = imported.objects("profiles").mapIndexed { index, item -> item.copy().apply {
+            if (string("format") == "telegram" && has("url")) put("config", obj("url" to get("url")))
+            put("id", newId()).put("feedIndex", index).put("favorite", false).put("configurationRevision", newId())
+        } }
+        if (nodes.isEmpty() || nodes.size > 4096 || nodes.any(::unusableFormat)) throw AppFailure("unsupported_profile")
+        return nodes
+    }
+    private fun unusableFormat(node: JSONObject) = node.string("format") !in listOf("xrayProfile", "telegram") || node.optJSONObject("config") == null
+    /** A refresh's servers as [mergeNodes] continues the stored ones: the shown and the [hidden] ones, the selection to apply
+     *  ([action] keep leaves it; replace or select takes [selected], or none), and what the refresh left out ([skipped]). */
+    class Merged(val nodes: List<JSONObject>, val hidden: List<JSONObject>, val action: String, val selected: String?, val skipped: JSONObject)
+    /** The servers of [imported] as the stored [previous] ones continue them. The shared domain code pairs them and picks the
+     *  selection (subscriptionMerge), as on every platform; this keeps each pair's user state. [refused] are the positions of
+     *  imported servers the compiler refuses: they take no ID and count as skipped. Fails with unsupported_profile when every
+     *  server was refused. [explicitImport] is the user's import, which selects a server when none is selected (D-6). */
+    fun mergeNodes(imported: JSONObject, previous: List<JSONObject>, hidden: Set<String>, refused: Set<Int>, explicitImport: Boolean): Merged {
         val parsed = imported.objects("profiles").map { it.copy().apply {
             if (string("format") == "telegram" && has("url")) put("config", obj("url" to get("url")))
         } }
-        if (parsed.isEmpty() || parsed.size > 4096) throw AppFailure("unsupported_profile")
-        fun identity(node: JSONObject) = Native.domain("catalogIdentity", node.getJSONObject("config")).getString("identity")
-        val available = previous.sortedBy { if (it.string("id") == selected) 0 else 1 }
-        // Index each node's identity once; pairwise matching made O(n*m) native calls
-        // and held the repository lock (and Disconnect) for large subscriptions.
-        val formats = parsed.map { it.string("format") }.toSet()
-        val byIdentity = HashMap<String, ArrayDeque<JSONObject>>()
-        available.filter { it.string("format") in formats }.forEach {
-            byIdentity.getOrPut(it.string("format") + "\n" + identity(it)) { ArrayDeque() }.add(it)
-        }
-        val claimed = java.util.Collections.newSetFromMap(java.util.IdentityHashMap<JSONObject, Boolean>())
-        val matches = mutableMapOf<Int, JSONObject>()
-        parsed.forEachIndexed { i, node ->
-            val old = byIdentity[node.string("format") + "\n" + identity(node)]?.removeFirstOrNull()
-            if (old != null) { matches[i] = old; claimed.add(old) }
-        }
-        // A server the user renamed keeps the provider's name for matching.
-        fun providerName(node: JSONObject) = node.string("providerName", node.string("name"))
-        // 3x-ui picks a REALITY server's shortId and serverName per fetch and writes the traffic left into the
-        // remark, which defeats the stage before and the ones after this one. Without those values a still
-        // unmatched identity that occurs as often on both sides pairs (see [pairByStableIdentity]).
-        val unmatched = parsed.indices.filter { it !in matches }
-        val unclaimed = previous.withIndex().filter { it.value !in claimed }
-        if (unmatched.isNotEmpty() && unclaimed.isNotEmpty()) {
-            fun stableKey(node: JSONObject) = node.string("format") + "\n" +
-                Native.domain("catalogStableIdentity", node.getJSONObject("config")).getString("identity")
-            pairByStableIdentity(unmatched.map { Pairing(it, stableKey(parsed[it]), parsed[it].string("name")) },
-                // A server stored before feedIndex keeps its place in the list.
-                unclaimed.map { (index, old) -> Pairing(old, stableKey(old), providerName(old), old.optInt("feedIndex", index)) })
-                .forEach { (i, old) -> matches[i] = old; claimed.add(old) }
-        }
-        // Name, protocol, transport and security tell same-named servers apart when a provider rotates their keys.
-        fun logicalKey(node: JSONObject): String {
-            val outbounds = node.mapObject("config").objects("outbounds")
-            val stream = outbounds.firstOrNull()?.mapObject("streamSettings")
-            return listOf(node.string("format"), providerName(node), if (outbounds.size > 1) "profile" else outbounds.firstOrNull()?.string("protocol").orEmpty(),
-                stream?.string("network").orEmpty(), stream?.string("security").orEmpty()).joinToString("\n")
-        }
-        val keys = parsed.map(::logicalKey)
-        val parsedKeys = keys.groupingBy { it }.eachCount()
-        val byKey = available.filter { it !in claimed }.groupBy(::logicalKey)
-        val parsedNames = parsed.groupingBy { it.string("name") }.eachCount()
-        val previousNames = previous.groupingBy(::providerName).eachCount()
-        val byName = available.groupBy(::providerName)
-        return parsed.mapIndexed { i, value ->
-            if (value.string("format") !in listOf("xrayProfile", "telegram") || value.optJSONObject("config") == null) throw AppFailure("unsupported_profile")
-            var old = matches[i]
-            if (old == null && parsedKeys[keys[i]] == 1) {
-                old = byKey[keys[i]]?.filter { it !in claimed }?.singleOrNull()
-                if (old != null) claimed.add(old)
-            }
-            if (old == null && parsedNames[value.string("name")] == 1 && previousNames[value.string("name")] == 1) {
-                old = byName[value.string("name")]?.firstOrNull { it !in claimed && it.string("format") == value.string("format") }
-                if (old != null) claimed.add(old)
-            }
-            var config = value.getJSONObject("config")
-            config.objects("elarniGroups").forEach { group ->
-                val choice = old?.mapObject("groupOverrides")?.string(group.string("name"))
-                if (choice in group.strings("options")) group.put("selected", choice)
-            }
-            val oldIdentity = old?.let { canonical(it.getJSONObject("config")) }
-            var unchanged = oldIdentity == canonical(config)
-            // 3x-ui sends one of a server's REALITY shortIds and serverNames at random per fetch; that alone must not restart the tunnel.
-            if (old != null && !unchanged && old.has("lastSuccessAt")) {
-                config = Native.domain("keepShortIds", obj("previous" to old.getJSONObject("config"), "config" to config, "lastSuccessAt" to old.getDouble("lastSuccessAt"), "now" to now())).getJSONObject("config")
-                value.put("config", config)
-                unchanged = oldIdentity == canonical(config)
-            }
-            value.put("id", old?.string("id") ?: newId())
+        if (parsed.size > 4096 || parsed.any(::unusableFormat)) throw AppFailure("unsupported_profile")
+        val automation = data.mapObject("automation")
+        val listed = automation.optJSONArray("nodeIDs")?.let { ids -> (0 until ids.length()).mapNotNull { ids.opt(it) as? String } }.orEmpty()
+        val own = previous.mapTo(HashSet()) { it.string("id") }
+        val elsewhere = nodes.filter { it.string("format") == "xrayProfile" && it.string("id") !in own }.mapTo(HashSet()) { it.string("id") }
+        val reply = Native.domain("subscriptionMerge", obj(
+            "previous" to JSONArray(previous.map { node -> obj("id" to node.string("id"), "format" to node.string("format"), "config" to node.getJSONObject("config"),
+                // Android keeps a user's rename in name and the provider's in providerName; pairing goes by the provider's.
+                "name" to node.string("providerName", node.string("name")), "hidden" to (node.string("id") in hidden)).apply {
+                    (node.opt("feedIndex") as? Number)?.takeIf { it is Int || it is Long }?.let { put("feedIndex", it.toLong()) }
+                    (node.opt("lastSuccessAt") as? Number)?.toDouble()?.takeIf { it.isFinite() }?.let { put("lastSuccessAt", it) }
+                    put("groupOverrides", JSONObject().also { overrides -> node.mapObject("groupOverrides").let { saved ->
+                        saved.keys().forEach { key -> (saved.opt(key) as? String)?.let { overrides.put(key, it) } } } })
+                } }),
+            "imported" to JSONArray(parsed.mapIndexed { index, item -> obj("format" to item.string("format"), "config" to item.getJSONObject("config"),
+                "name" to item.string("name"), "refused" to (index in refused)) }),
+            "importSkipped" to obj("count" to imported.optInt("skippedCount").coerceAtLeast(0),
+                "kinds" to JSONArray(imported.objects("skipped").map { it.string("kind") }.filter(String::isNotEmpty))),
+            "selected" to selected.ifEmpty { null },
+            "automation" to obj("enabled" to automation.optBoolean("enabled"), "nodeIDs" to JSONArray(listed), "eligibleElsewhere" to JSONArray(listed.filter(elsewhere::contains))),
+            "explicitImport" to explicitImport, "now" to now()))
+        // A position indexes the servers not refused, in feed order.
+        val accepted = parsed.filterIndexed { index, _ -> index !in refused }
+        val byID = previous.associateBy { it.string("id") }
+        val shown = mutableListOf<JSONObject>(); val kept = mutableListOf<JSONObject>()
+        val positions = HashMap<Int, String>()
+        reply.objects("nodes").forEach { merged ->
+            val position = merged.getInt("position")
+            val value = accepted[position]
+            val old = if (merged.isNull("previousId")) null else byID[merged.getString("previousId")]
+            // The config differs from the imported one when a group choice or the REALITY values the server last worked with apply.
+            value.put("config", merged.optJSONObject("config") ?: value.getJSONObject("config"))
+                .put("id", old?.string("id") ?: newId())
                 // Its place in this feed, the order the next refresh pairs in.
-                .put("feedIndex", i)
+                .put("feedIndex", position)
                 .put("favorite", old?.optBoolean("favorite") ?: false)
-                .put("configurationRevision", if (old != null && unchanged) old.string("configurationRevision", old.string("id")) else newId())
+                .put("configurationRevision", if (old != null && merged.optBoolean("unchanged")) old.string("configurationRevision", old.string("id")) else newId())
             listOf("lastSuccessAt", "lastSuccessRevision", "groupOverrides", "ipPreference").forEach { key -> if (old?.has(key) == true) value.put(key, old.get(key)) }
             if (old?.has("providerName") == true) value.put("providerName", value.string("name")).put("name", old.string("name"))
-            value
+            positions[position] = value.getString("id")
+            (if (merged.optBoolean("hidden")) kept else shown).add(value)
         }
+        val selection = reply.mapObject("selection")
+        val first = selection.optJSONArray("candidates")?.optJSONObject(0)
+        val choice = when {
+            first == null -> null
+            first.has("id") -> first.getString("id")
+            else -> positions[first.optInt("position", -1)]
+        }
+        return Merged(shown, kept, selection.string("action", "keep"), choice, reply.mapObject("skipped"))
     }
     fun importText(text: String): JSONObject? {
         if (text.toByteArray().size !in 1..4*1024*1024) throw AppFailure("input_too_large")
@@ -195,7 +185,8 @@ class Catalog(val data: JSONObject, private val snapshot: Boolean = false) {
         if (decoded != null) { importRouting(content); return null }
         // The core tells a subscription from a proxy link, as on every platform: an http(s) URL is an HTTP proxy at
         // a root path unless it is a panel's https://host/#Name.
-        if (input.string("kind") == "subscription") return refresh(addSource(content.trim(), input))
+        // The user's import selects a server when none is selected (D-6).
+        if (input.string("kind") == "subscription") return refresh(addSource(content.trim(), input), explicitImport = true)
         val imported = Native.call("importClientProfiles", obj("text" to content))
         // Local imports join one group and skip servers it already has. Hidden
         // imports keep their own group so their sharing limit doesn't spread.
@@ -205,7 +196,7 @@ class Catalog(val data: JSONObject, private val snapshot: Boolean = false) {
         val kept = group?.objects("nodes").orEmpty()
         fun key(node: JSONObject) = node.string("format") + "\n" + Native.domain("catalogIdentity", node.getJSONObject("config")).getString("identity")
         val known = kept.associateByTo(mutableMapOf(), ::key)
-        val nodes = parseNodes(imported, emptyList()).filter { known.putIfAbsent(key(it), it) == null }.onEach { it.put("hideURL", hidden) }
+        val nodes = freshNodes(imported).filter { known.putIfAbsent(key(it), it) == null }.onEach { it.put("hideURL", hidden) }
         val source = (group ?: obj("id" to id, "name" to input.string("name", "Local profiles"), "format" to "source", "status" to "ready"))
             .put("nodes", JSONArray(kept + nodes))
         putSource(source)
@@ -217,8 +208,9 @@ class Catalog(val data: JSONObject, private val snapshot: Boolean = false) {
         if (selected.isEmpty()) added.firstOrNull { it.string("format") == "xrayProfile" }?.let { data.put("selectedNodeId", it.string("id")) }
         return null
     }
-    /** Counts in [metadata] the lines [imported] could not read, then leaves out of [source] the servers of [added], the ones a refresh or
-     *  an import brings, that the compiler refuses, and counts them too. With none of [added] left the change fails; returns the rest. */
+    /** Counts in [metadata] the lines [imported] could not read, then leaves out of local group [source] the servers of [added], the ones
+     *  an import brings, that the compiler refuses, and counts them too. With none of [added] left the import fails; returns the rest.
+     *  A refresh leaves refused servers out before it pairs ([refresh]). */
     private fun leaveOutUnusable(source: JSONObject, added: List<JSONObject>, imported: JSONObject, metadata: JSONObject): List<JSONObject> {
         // Lines the importer cannot read are left out; the subscription page says how many and of which kind.
         if (imported.optInt("skippedCount") > 0) metadata.put("skippedServers", imported.optInt("skippedCount").toString())
@@ -260,98 +252,173 @@ class Catalog(val data: JSONObject, private val snapshot: Boolean = false) {
         return Native.call("subscriptionDeviceID", obj("url" to feedURL(source, source.string("format", "source")), "installationId" to data.getString("installationID"),
             "httpHost" to source.mapObject("fetchOptions").string("httpHost"), "deviceSalt" to source.string("deviceSalt"))).getString("deviceId")
     }
-    fun refresh(id: String, approval: JSONArray? = null, format: String? = null): JSONObject? {
+    /** Fetches [id]'s feed in [format] (its current one by default) and applies it. Returns the approval warning when the answer
+     *  needs the user's approval; the source then waits for it ([awaitApproval]). [explicitImport]: the user's import, which
+     *  selects a server when none is selected (D-6). */
+    fun refresh(id: String, approval: JSONArray? = null, format: String? = null, explicitImport: Boolean = false): JSONObject? {
         val source = source(id)
         val targetFormat = format ?: source.string("format", "source")
         if (targetFormat !in listOf("source", "raw", "json", "clash")) throw AppFailure("invalid_input")
         val url = feedURL(source, targetFormat)
-        val feed = Native.cancellable("fetchSubscription", obj("url" to url, "installationId" to data.getString("installationID"),
-            "approvedChain" to (approval ?: if (targetFormat == source.string("format")) source.optJSONArray("approvedChain") ?: JSONArray() else JSONArray()),
-            "fallbackHosts" to (source.optJSONArray("fallbackHosts") ?: JSONArray()), "deviceOS" to "Android", "deviceVersion" to Build.VERSION.RELEASE, "deviceModel" to Build.MODEL).merge(source.mapObject("fetchOptions").copy().apply { remove("refreshHours") })
-            .put("proxy", Engine.fetchProxy ?: JSONObject.NULL)
+        val feed = Native.cancellable("fetchSubscription", fetchRequest(source, url,
+            approval ?: if (targetFormat == source.string("format")) source.optJSONArray("approvedChain") ?: JSONArray() else JSONArray())
+            .put("fallbackHosts", source.optJSONArray("fallbackHosts") ?: JSONArray())
+            // A 3x-ui account page leads the core to the feed it names (D-4).
+            .put("followAccountPage", true)
             // The provider's backup URL stands in for its main URL, not for other formats.
-            .apply { if (targetFormat == "source" && source.has("fallbackURL")) put("fallbackURL", source.getString("fallbackURL")) }
-            .apply { if (source.has("deviceSalt")) put("deviceSalt", source.getString("deviceSalt")) })
+            .apply { if (targetFormat == "source" && source.has("fallbackURL")) put("fallbackURL", source.getString("fallbackURL")) })
         feed.optJSONObject("warning")?.let {
-            source.put("status", "needsApproval").put("riskCodes", it.optJSONArray("riskCodes"))
+            awaitApproval(id, it.optJSONArray("riskCodes"))
             return it.copy().put("subscriptionId", id).put("format", targetFormat)
         }
-        val body = feed.getString("body")
-        val headers = feed.mapObject("headers")
-        val migration = JSONObject().apply { listOf("new-url", "new-domain", "fallback-url").forEach { if (headers.has(it)) put(it, headers.get(it)) } }
-        val imported = Native.call("importClientProfiles", obj("text" to body, "sourceURL" to url, "migrationHeaders" to migration))
+        // The core reads what the provider said: its headers and the body's directives.
+        val imported = Native.call("importClientProfiles", obj("text" to feed.getString("body"), "sourceURL" to url, "headers" to feed.mapObject("headers")))
+        val provider = imported.mapObject("provider")
         // The core takes a public feed's message lines ("📊 10GB left", "Device limit reached") out of its servers
-        // and returns the ones to show.
-        val profiles = imported.objects("profiles")
+        // and returns the ones to show. A feed of messages alone leaves the subscription without servers.
         val notices = imported.strings("notices")
+        if (imported.objects("profiles").isEmpty() && notices.isEmpty()) throw AppFailure("unsupported_profile")
         // Hidden servers are matched too, so that a refresh keeps them out.
-        val hiddenIDs = source.objects("hiddenNodes").map { it.string("id") }.toSet()
-        // A feed of messages alone leaves the subscription without servers.
-        val (hidden, nodes) = (if (profiles.isEmpty() && notices.isNotEmpty()) emptyList()
-            else parseNodes(imported, source.objects("nodes") + source.objects("hiddenNodes"))).partition { it.string("id") in hiddenIDs }
-        val metadata = obj("hideURL" to (headers.string("hide-url").lowercase() in listOf("1", "true", "yes") || imported.optBoolean("hideURL")))
+        val previous = source.objects("nodes") + source.objects("hiddenNodes")
+        val hiddenIDs = source.objects("hiddenNodes").mapTo(HashSet()) { it.string("id") }
+        var merged = mergeNodes(imported, previous, hiddenIDs, emptySet(), explicitImport)
+        val usage = provider.mapObject("usage")
+        // A known sharing restriction stays (D-9b): an answer without one, in another format say, does not lift it.
+        val metadata = obj("hideURL" to (provider.optBoolean("hideURL") || source.mapObject("metadata").optBoolean("hideURL")))
+        listOf("upload", "download", "total", "expire").forEach { key -> (usage.opt(key) as? Number)?.takeIf { it is Int || it is Long }?.let { metadata.put(key, it.toLong()) } }
+        (provider.opt("updateIntervalHours") as? Int)?.takeIf { it > 0 }?.let { metadata.put("updateIntervalHours", it) }
+        listOf("announcement", "bannerText", "bannerButtonText").forEach { key -> provider.string(key).takeIf(String::isNotEmpty)?.let { metadata.put(key, it) } }
+        listOf("routingEnabled", "hideSettings", "deviceRegistered").forEach { key -> (provider.opt(key) as? Boolean)?.let { metadata.put(key, it) } }
+        val providerNotices = provider.strings("notices")
+        if ("unsupported_directives" in providerNotices) metadata.put("directiveNotice", DIRECTIVE_NOTICE)
+        if ("system_resolver_dns" in providerNotices) metadata.put("dnsNotice", "The provider's DNS asks this device's resolver, outside the tunnel. Elarni uses its own DNS for these servers.")
+        putSkipped(metadata, merged.skipped)
         val links = obj("source" to feed.getString("url"))
-        readHeaders(headers, metadata, links)
-        val info = runCatching { JSONObject(body).mapObject("info") }.getOrDefault(JSONObject())
-        mapOf("enabled" to "enabled", "online" to "isOnline").forEach { (key, field) -> if (info.opt(field) is Boolean) metadata.put(key, info.get(field)) }
-        if (!metadata.has("announcement")) display(info.string("announce"))?.let { metadata.put("announcement", it) }
-        if (info.optBoolean("hide_url")) metadata.put("hideURL", true)
-        listOf("upload", "download", "total").forEach { if (!metadata.has(it) && info.opt("${it}Byte") is Number && info.optLong("${it}Byte") >= 0) metadata.put(it, info.get("${it}Byte")) }
-        mapOf("raw" to "subUrl", "json" to "subJsonUrl", "clash" to "subClashUrl", "support" to "subSupportUrl").forEach { (key, field) -> safeURL(info.string(field))?.let { links.put(key, it) } }
-        // Only the default format's response names the other formats; a refresh in one of them keeps the names it has.
-        if (targetFormat != "source") listOf("raw", "json", "clash").forEach { if (!links.has(it) && source.mapObject("links").has(it)) links.put(it, source.mapObject("links").getString(it)) }
+        val providerLinks = provider.mapObject("links")
+        listOf("support", "account", "banner").forEach { key -> providerLinks.string(key).takeIf(String::isNotEmpty)?.let { links.put(key, it) } }
         val migrated = imported.string("newSourceURL")
-        if (migrated.isNotEmpty()) { source.put("url", migrated).put("shareLink", migrated); listOf("raw", "json", "clash").forEach(links::remove) }
+        // The formats an account page named stay until one names others (N-1); a moved subscription names its own again.
+        val formatLinks = feed.mapObject("formatLinks").takeIf { it.length() > 0 } ?: source.mapObject("links")
+        if (migrated.isEmpty()) listOf("raw", "json", "clash").forEach { key -> formatLinks.string(key).takeIf(String::isNotEmpty)?.let { links.put(key, it) } }
+        else source.put("url", migrated).put("shareLink", migrated)
         if (targetFormat == "source" && imported.string("fallbackURL").isNotEmpty()) source.put("fallbackURL", imported.getString("fallbackURL"))
-        if (imported.strings("directives").any { !isRoutingLink(it) }) metadata.put("directiveNotice", "Unsupported provider directives")
-        if (imported.optBoolean("systemResolverDNS")) metadata.put("dnsNotice", "The provider's DNS asks this device's resolver, outside the tunnel. Elarni uses its own DNS for these servers.")
-        val title = display(headers.string("profile-title")) ?: source.string("importedName", source.string("providerName", URI(url).host))
-        val hours = refreshHours(source, metadata)
+        val title = provider.string("title").ifEmpty { null } ?: source.string("importedName", source.string("providerName", URI(feed.getString("url")).host))
         source.put("providerName", title).put("name", source.string("manualName", title))
-            .put("nodes", JSONArray(nodes)).put("hiddenNodes", JSONArray(hidden)).put("metadata", metadata).put("links", links).put("status", "ready")
-            .put("riskCodes", JSONArray()).put("refreshError", JSONObject.NULL).put("failures", 0)
+            .put("nodes", JSONArray(merged.nodes)).put("hiddenNodes", JSONArray(merged.hidden)).put("metadata", metadata).put("links", links)
+            .put("riskCodes", JSONArray())
             .put("format", if (migrated.isEmpty()) targetFormat else "source")
             .put("approvedChain", if (migrated.isEmpty()) feed.optJSONArray("approvedChain") ?: JSONArray() else JSONArray())
-            .put("lastSuccessfulFetch", now()).put("refreshInterval", hours * 3600)
-            .put("nextRefreshAt", now() + hours * 3600 * (0.9 + java.security.SecureRandom().nextDouble() * 0.2))
+        // The schedule counts this refresh's interval: the provider's, unless the user set one.
+        putState(source, schedule("success", source, now(), obj("jitter" to java.security.SecureRandom().nextDouble())))
         // Each refresh replaces the messages; a feed without any leaves none.
         if (notices.isEmpty()) source.remove("notices") else source.put("notices", JSONArray(notices))
         if (metadata.opt("routingEnabled") != false) {
-            // The header is the provider's routing in any form the decoder reads (a link, bare base64 or JSON, "off").
-            addressedRouting(listOf(headers.string("routing")).filter(String::isNotEmpty) + imported.strings("directives").filter(::isRoutingLink))
-                .forEach { if (!importsRouting(it, id)) metadata.put("directiveNotice", "Unsupported provider directives") }
+            // The core orders the provider's routing (header first, links addressed to Elarni win). Each one is decoded; one the
+            // decoder refuses is left out and noted, and costs none of the servers. The last one decoded applies, once, as on
+            // every platform (N-4); a failure to apply it fails the refresh.
+            val routing = provider.strings("routing")
+            val decoded = routing.filter { link -> runCatching { Native.domain("decodeRouting", obj("content" to link)) }.isSuccess }
+            if (decoded.size < routing.size) metadata.put("directiveNotice", DIRECTIVE_NOTICE)
+            decoded.lastOrNull()?.let { importRouting(it, provider = id) }
         }
-        // Lines and servers this app cannot use are left out; with no server left the refresh fails.
-        val usable = leaveOutUnusable(source, nodes, imported, metadata)
+        // A server the compiler refuses is left out before pairing, like a line the importer cannot read (N-7): it takes no
+        // stored server's place. With the provider's routing in place, as the servers will run; with no server left the refresh fails.
+        // The servers that stay hidden are validated too: one refused there must not take a hidden server's place either.
+        val refused = mutableListOf<JSONObject>()
+        try { validateNodes(only = id, ids = (merged.nodes + merged.hidden).mapTo(HashSet()) { it.string("id") }, refused = refused, hidden = true) }
+        catch (_: OutOfMemoryError) { throw AppFailure("input_too_large") }
+        if (refused.isNotEmpty()) {
+            merged = mergeNodes(imported, previous, hiddenIDs, refused.mapTo(HashSet()) { it.getInt("feedIndex") }, explicitImport)
+            source.put("nodes", JSONArray(merged.nodes)).put("hiddenNodes", JSONArray(merged.hidden))
+            putSkipped(metadata, merged.skipped)
+        }
+        // The shared rule picks the server that follows a removed selection (D-5) or the first one of an import (D-6).
+        if (merged.action != "keep") data.put("selectedNodeId", merged.selected ?: JSONObject.NULL)
         reconcileSelection()
-        if (selected.isEmpty()) usable.firstOrNull { it.string("format") == "xrayProfile" }?.let { data.put("selectedNodeId", it.string("id")) }
         return null
     }
-    fun refreshFailed(id: String, code: String) {
-        val item = source(id)
-        val failures = item.optInt("failures") + 1
-        // A provider that wants this device registered, or has too many, is asked again at the regular interval:
-        // the user may free a slot on its site or reset the device ID meanwhile.
-        item.put("status", "failed").put("refreshError", code).put("failures", failures)
-            .put("nextRefreshAt", if (code in deviceReplies) now() + refreshHours(item).coerceIn(1, 168) * 3600 else now() + retryDelay(failures))
+    /** What a fetch of [source]'s [url] sends: this device, the subscription's own options and device ID salt, and the chain the
+     *  user approved. */
+    private fun fetchRequest(source: JSONObject, url: String, approvedChain: JSONArray) = obj("url" to url, "installationId" to data.getString("installationID"),
+        "approvedChain" to approvedChain, "deviceOS" to "Android", "deviceVersion" to Build.VERSION.RELEASE, "deviceModel" to Build.MODEL)
+        .merge(source.mapObject("fetchOptions").copy().apply { remove("refreshHours") })
+        .put("proxy", Engine.fetchProxy ?: JSONObject.NULL)
+        .apply { if (source.has("deviceSalt")) put("deviceSalt", source.getString("deviceSalt")) }
+    /** The request for [id]'s 3x-ui account page (subscriptionAccountInfo), asked at the subscription's own link: the core
+     *  replaces its format with the page's (D-4). The approved chain is the link's only while the subscription uses it. */
+    fun accountInfoRequest(id: String): JSONObject {
+        val source = source(id)
+        if (!source.has("url")) throw AppFailure("invalid_input")
+        return fetchRequest(source, source.getString("url"),
+            if (source.string("format", "source") == "source") source.optJSONArray("approvedChain") ?: JSONArray() else JSONArray())
     }
-    fun nextRefresh(item: JSONObject): Double? {
-        if (!item.has("url") || item.string("status") == "needsApproval") return null
-        if (item.optInt("failures") > 0) return when {
-            !item.isNull("nextRefreshAt") -> item.optDouble("nextRefreshAt")
-            // Older versions saved no time after a device reply and never asked again.
-            item.string("refreshError") in deviceReplies ->
-                if (item.has("lastSuccessfulFetch")) item.getDouble("lastSuccessfulFetch") + refreshHours(item).coerceIn(1, 168) * 3600 else now()
-            else -> null
+    /** Stores what [id]'s account page [answer] (subscriptionAccountInfo) says of the subscription, while it still has the [url]
+     *  the page was asked at (D-4): the formats the page names replace the stored ones (N-1), and a sharing restriction stays
+     *  (D-9b). The link of the format in use stays until a refresh in another one. Whether the account is enabled or online, its
+     *  last time online and its usage are not stored. Returns whether the subscription changed. */
+    fun learnAccount(id: String, url: String, answer: JSONObject): Boolean {
+        val source = sources.firstOrNull { it.string("id") == id && it.string("url") == url } ?: return false
+        val before = canonical(source)
+        val named = answer.mapObject("formatLinks")
+        if (named.length() > 0) {
+            val links = source.mapObject("links")
+            listOf("raw", "json", "clash").forEach { key ->
+                val link = named.string(key)
+                if (link.isNotEmpty()) links.put(key, link) else if (key != source.string("format")) links.remove(key)
+            }
+            source.put("links", links)
         }
-        val hours = refreshHours(item)
-        if (item.has("lastSuccessfulFetch") && item.optInt("refreshInterval") != hours * 3600) return item.getDouble("lastSuccessfulFetch") + hours * 3600
-        return if (item.isNull("nextRefreshAt")) null else item.optDouble("nextRefreshAt")
+        if (answer.optBoolean("hideURL")) source.put("metadata", source.mapObject("metadata").put("hideURL", true))
+        return canonical(source) != before
     }
-    // The user's override, else the provider's Profile-Update-Interval, else the app setting.
-    fun refreshHours(item: JSONObject, metadata: JSONObject = item.mapObject("metadata")) =
-        item.mapObject("fetchOptions").string("refreshHours").toIntOrNull()
-            ?: metadata.optInt("updateIntervalHours").takeIf { it > 0 } ?: settings.getInt("subscriptionAutoUpdateHours")
+    /** The lines and servers a refresh left out, which the subscription page counts; none leaves no count. */
+    private fun putSkipped(metadata: JSONObject, skipped: JSONObject) {
+        metadata.remove("skippedServers"); metadata.remove("skippedKinds")
+        val count = skipped.optLong("count")
+        if (count > 0) metadata.put("skippedServers", count.toString()).put("skippedKinds", skipped.strings("kinds").joinToString(", "))
+    }
+    /** Records a failed refresh of [id]: a short retry for a network error, the regular interval for an answer that needs the
+     *  user or the provider (D-3). A [manual] attempt starts the short retries again. */
+    fun refreshFailed(id: String, code: String, manual: Boolean = false) {
+        val item = source(id)
+        putState(item, schedule("failure", item, now(), obj("code" to code, "manual" to manual)))
+    }
+    /** [id] waits for the user's approval of its answer: until a retry two hours ahead at most, which survives restarts and holds
+     *  back no other subscription (D-2). */
+    fun awaitApproval(id: String, riskCodes: JSONArray?) {
+        val item = source(id)
+        putState(item, schedule("approval", item, now()))
+        item.put("riskCodes", riskCodes)
+    }
+    /** When [item] may refresh next, or null for a subscription without a link, which has no schedule. */
+    fun nextRefresh(item: JSONObject, time: Double = now()): Double? =
+        if (!item.has("url")) null else schedule("next", item, time).getDouble("at")
+    /** Whether [item] is due at [time]: its time has come, or is further ahead than any schedule writes (a clock set back since). */
+    fun refreshDue(item: JSONObject, time: Double = now()): Boolean {
+        val at = nextRefresh(item, time) ?: return false
+        return schedule("due", item, time, obj("at" to at)).getBoolean("due")
+    }
+    /** One step of the shared refresh schedule (subscriptionSchedule) for the stored source [item]. */
+    private fun schedule(op: String, item: JSONObject, time: Double, extra: JSONObject = JSONObject()): JSONObject {
+        val state = JSONObject()
+        // A status an older version or a backup wrote that the schedule does not know counts as none.
+        item.string("status").takeIf { it in listOf("pending", "ready", "failed", "needsApproval") }?.let { state.put("status", it) }
+        (item.opt("failures") as? Int)?.takeIf { it >= 0 }?.let { state.put("failures", it) }
+        (item.opt("refreshError") as? String)?.let { state.put("refreshError", it) }
+        listOf("nextRefreshAt", "lastSuccessfulFetch", "refreshInterval").forEach { key ->
+            (item.opt(key) as? Number)?.toDouble()?.takeIf { it.isFinite() }?.let { state.put(key, it) }
+        }
+        // The user's override, else the provider's Profile-Update-Interval, else the app setting.
+        val hours = obj("setting" to settings.getInt("subscriptionAutoUpdateHours"))
+        item.mapObject("fetchOptions").opt("refreshHours")?.takeIf { it is String || it is Number }?.let { hours.put("override", it) }
+        (item.mapObject("metadata").opt("updateIntervalHours") as? Int)?.takeIf { it > 0 }?.let { hours.put("provider", it) }
+        return Native.domain("subscriptionSchedule", obj("op" to op, "state" to state, "hours" to hours, "now" to time).merge(extra))
+    }
+    /** Writes a schedule reply's state into [item]; a time the state lacks is left out, as before it was known. */
+    private fun putState(item: JSONObject, reply: JSONObject) {
+        val state = reply.getJSONObject("state")
+        state.keys().forEach { key -> if (state.isNull(key)) item.remove(key) else item.put(key, state.get(key)) }
+    }
     fun reconcileSelection() {
         if (selected.isNotEmpty() && nodes.none { it.string("id") == selected }) data.put("selectedNodeId", JSONObject.NULL)
     }
@@ -520,8 +587,9 @@ class Catalog(val data: JSONObject, private val snapshot: Boolean = false) {
     }
     /** Compiles each server in turn, which validates it: 4,096 compiled trees at once outgrew the API 30 heap.
      *  A request that compiled before is not compiled again, so an edit costs the servers it changes.
-     *  With [refused], only the subscription [only] is compiled, or of it only the servers [ids], and a server the compiler refuses is collected, not thrown. */
-    fun validateNodes(only: String? = null, ids: Set<String>? = null, refused: MutableList<JSONObject>? = null, valid: () -> Unit = {}) {
+     *  With [refused], only the subscription [only] is compiled, or of it only the servers [ids], and a server the compiler refuses is collected, not thrown.
+     *  [hidden]: its hidden servers too, as a refresh pairs them. */
+    fun validateNodes(only: String? = null, ids: Set<String>? = null, refused: MutableList<JSONObject>? = null, hidden: Boolean = false, valid: () -> Unit = {}) {
         // Resolve settings and each source's route once; per-node lookups were quadratic.
         val setting = settings
         val vpn = setting.getBoolean("xrayTunEnabled")
@@ -534,7 +602,7 @@ class Catalog(val data: JSONObject, private val snapshot: Boolean = false) {
             valid()
             val routeId = assigned.string(source.string("id"))
             val route = allRoutes.firstOrNull { it.string("id") == routeId && it.optBoolean("enabled", true) }
-            source.objects("nodes").forEach { node ->
+            (source.objects("nodes") + if (hidden) source.objects("hiddenNodes") else emptyList()).forEach { node ->
                 if (node.getString("format") != "xrayProfile" || ids != null && node.string("id") !in ids) return@forEach
                 val (request, context) = shared.getOrPut(route?.string("id").orEmpty() + "\n" + node.string("ipPreference")) {
                     compileRequest(node, route, setting, null, vpn, null).let { it to sha256(it.toString()) }
@@ -644,7 +712,7 @@ class Catalog(val data: JSONObject, private val snapshot: Boolean = false) {
             val id = newId(); sourceIDs[raw.getString("id")] = id
             // Hidden servers are restored with the others, so that their overrides apply, and set aside after.
             val rawNodes = raw.objects("nodes") + raw.objects("hiddenNodes")
-            val values = if (rawNodes.isEmpty()) emptyList() else parseNodes(obj("profiles" to JSONArray(rawNodes)), emptyList())
+            val values = if (rawNodes.isEmpty()) emptyList() else freshNodes(obj("profiles" to JSONArray(rawNodes)))
             values.forEachIndexed { index, node -> nodeIDs[rawNodes[index].getString("id")] = node.getString("id"); node.put("favorite", rawNodes[index].optBoolean("favorite")) }
             val value = raw.copy().put("id", id).put("nodes", JSONArray(values)).put("hiddenNodes", JSONArray()).put("manualName", raw.getString("name"))
                 .put("format", "source").put("status", if (raw.string("url").isEmpty()) "ready" else "needsApproval")
@@ -679,8 +747,6 @@ class Catalog(val data: JSONObject, private val snapshot: Boolean = false) {
         val listed = data.mapObject("settings").strings("perAppProcesses")
         return moved.sortedBy { app -> listed.indexOf(app).let { if (it < 0) Int.MAX_VALUE else it } }
     }
-    /** One side of [pairByStableIdentity]: a refresh's position or a stored node, its key, its provider name and its place in the feed. */
-    data class Pairing<T>(val value: T, val key: String, val name: String, val order: Int = 0)
     companion object {
         private val installationPattern = Regex("^[a-f0-9]{64}$")
         private val idPattern = Regex("^[A-Za-z0-9-]{1,128}$")
@@ -690,32 +756,6 @@ class Catalog(val data: JSONObject, private val snapshot: Boolean = false) {
         }
         private fun sha256(text: String) = java.security.MessageDigest.getInstance("SHA-256").digest(text.toByteArray())
             .joinToString("") { "%02x".format(it.toInt() and 255) }
-        /**
-         * Pairs a refresh's unmatched positions with stored nodes by a key: a key that occurs as often on both sides
-         * pairs, any other count is left to the later stages. Within a key, a name that occurs once on each side pairs
-         * first: a provider that lists one server twice, with two SNIs, names the copies apart and may swap them. The
-         * rest pair in feed order, the stored nodes in the order of the feed they came from ([Pairing.order]), not the
-         * order of the visible and hidden lists.
-         */
-        fun <T> pairByStableIdentity(fresh: List<Pairing<Int>>, stale: List<Pairing<T>>): Map<Int, T> {
-            // sortedBy is stable: the same place keeps the list order.
-            val olds = stale.sortedBy { it.order }.groupBy { it.key }
-            val matches = mutableMapOf<Int, T>()
-            fresh.groupBy { it.key }.forEach { (key, items) ->
-                val same = olds[key]?.takeIf { it.size == items.size } ?: return@forEach
-                val newNames = items.groupingBy { it.name }.eachCount()
-                val oldNames = same.groupingBy { it.name }.eachCount()
-                val byName = same.indices.filter { oldNames[same[it].name] == 1 }.associateBy { same[it].name }
-                val taken = BooleanArray(same.size)
-                val rest = items.filter { item ->
-                    val index = byName[item.name]?.takeIf { newNames[item.name] == 1 }
-                    if (index != null) { matches[item.value] = same[index].value; taken[index] = true }
-                    index == null
-                }
-                rest.zip(same.indices.filter { !taken[it] }).forEach { (item, index) -> matches[item.value] = same[index].value }
-            }
-            return matches
-        }
         // The SNI a probe's handshake sends: bulk tests run at most two probes per SNI,
         // as TSPU counts handshakes per SNI. TLS without a name sends the address;
         // ShadowQUIC keeps its name in its own settings.
@@ -730,25 +770,6 @@ class Catalog(val data: JSONObject, private val snapshot: Boolean = false) {
                 if (key != null) return key.lowercase()
             }
             return null
-        }
-        /** A subscription response's provider headers, added to [metadata] and [links]. */
-        fun readHeaders(headers: JSONObject, metadata: JSONObject, links: JSONObject) {
-            val seen = mutableSetOf<String>()
-            headers.string("subscription-userinfo").split(';').forEach {
-                val parts = it.split('=').map(String::trim)
-                if (parts.size == 2 && parts[0] in listOf("upload", "download", "total", "expire")) {
-                    if (!seen.add(parts[0])) metadata.remove(parts[0])
-                    else parts[1].toLongOrNull()?.takeIf { it >= 0 }?.let { number -> metadata.put(parts[0], number) }
-                }
-            }
-            mapOf("announcement" to "announce", "bannerText" to "banner-text", "bannerButtonText" to "banner-button-text").forEach { (key, header) -> display(headers.string(header))?.let { metadata.put(key, it) } }
-            mapOf("routingEnabled" to "routing-enable", "hideSettings" to "hide-settings", "deviceRegistered" to "x-hwid-active").forEach { (key, header) ->
-                when (headers.string(header).lowercase()) { "1", "true" -> metadata.put(key, true); "0", "false" -> metadata.put(key, false) }
-            }
-            mapOf("support" to "support-url", "account" to "profile-web-page-url", "banner" to "banner-button-url").forEach { (key, header) -> safeURL(headers.string(header))?.let { links.put(key, it) } }
-            safeURL(headers.string("premium-url"))?.let { links.put("banner", it) }
-            Regex("\\d{1,6}").matchEntire(headers.string("profile-update-interval").trim())?.value?.toInt()?.takeIf { it > 0 }
-                ?.let { metadata.put("updateIntervalHours", it.coerceAtMost(168)) }
         }
         /** Without lockdown, which blocks the apps a VPN leaves out, apps that need no tunnel stay out of the userspace stack:
          *  the VPN Builder's allowed (true) or disallowed (false) apps besides [self], or null when every app enters. Only
@@ -859,9 +880,8 @@ class Catalog(val data: JSONObject, private val snapshot: Boolean = false) {
             }
             return moved
         }
-        // Subscriptions, managed lists and geodata retry a failed refresh after 60, 300, then 1800 s.
+        // Managed lists and geodata retry a failed refresh after 60, 300, then 1800 s; subscriptions follow the shared schedule.
         fun retryDelay(failures: Int) = listOf(60, 300, 1800)[(failures - 1).coerceIn(0, 2)]
-        private val deviceReplies = setOf("hwid_required", "hwid_limit")
         /** Whether a refresh stored for [at] is due at [time]. [longest] is the furthest ahead its schedule writes a time; one further
          *  away than that, and an hour for a clock corrected by minutes, was written under a clock since set back and would take years. */
         fun refreshDue(at: Double, time: Double, longest: Double) = at <= time || at > time + longest + 3600
@@ -872,9 +892,11 @@ class Catalog(val data: JSONObject, private val snapshot: Boolean = false) {
         fun empty() = Catalog(obj("version" to 1, "installationID" to newId(), "settings" to Settings.defaults().put("inboundAuthEnabled", true),
             "inboundCredentials" to generatedLogin(),
             "sessionLimitsMigrated" to true, "subscriptions" to JSONArray(), "profiles" to JSONArray(), "assignments" to JSONObject()))
-        fun safeURL(text: String): String? = try {
+        /** [text] when it is a link Elarni may fetch or open, else null. A feed's link has no fragment; a provider's support,
+         *  account or banner link, which only opens, may have one ([fragment]), as the core's display links may (D-9c). */
+        fun safeURL(text: String, fragment: Boolean = false): String? = try {
             val value = URI(text)
-            if (text.isEmpty() || text.length > 16384 || text.any { it.code < 32 } || value.scheme?.lowercase() !in listOf("http", "https") || value.host.isNullOrEmpty() || value.userInfo != null || value.fragment != null) null else text
+            if (text.isEmpty() || text.length > 16384 || text.any { it.code < 32 } || value.scheme?.lowercase() !in listOf("http", "https") || value.host.isNullOrEmpty() || value.userInfo != null || value.fragment != null && !fragment) null else text
         } catch (_: Exception) { null }
         /** Whether [node]'s last success was with its current configuration, as desktop and iPhone tell. */
         fun successCurrent(node: JSONObject) = !node.isNull("lastSuccessAt") && node.string("lastSuccessRevision").isNotEmpty() &&
@@ -895,6 +917,7 @@ class Catalog(val data: JSONObject, private val snapshot: Boolean = false) {
             val kept = closed.filter { it.startsWith(":") || it.substringBefore(":") in sources }.toSet()
             return (if (group in kept) kept - group else kept + group).sorted().take(256).toSet()
         }
+        private const val DIRECTIVE_NOTICE = "Unsupported provider directives"
         fun isRoutingLink(text: String) = listOf("happ://routing/", "elarni://routing/", "incy://routing/").any { text.startsWith(it) }
         // Panels such as 3x-ui send their Happ routing to every client (3x-ui #5999), so links addressed to Elarni win when a feed has any.
         fun addressedRouting(links: List<String>) = links.filter { it.startsWith("elarni://routing/") }.ifEmpty { links }

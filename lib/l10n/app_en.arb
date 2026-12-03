@@ -166,7 +166,6 @@
   "notDownloadedYet": "Not downloaded yet",
   "refreshingLastReported": "Refreshing · Last reported information",
   "refreshFailedLastReported": "Refresh failed · Last reported information",
-  "accountDisabledByProvider": "Account disabled by provider",
   "remainingSemantics": "{label} remaining: {value}",
   "@remainingSemantics": {
     "placeholders": {
@@ -1287,6 +1286,8 @@
   "yourOverride": "Your override",
   "updated": "Updated",
   "providerNotice": "Provider notice",
+  "unsupportedProviderDirectives": "Unsupported provider directives",
+  "providerDnsNotice": "The provider's DNS asks this device's resolver, outside the tunnel. Elarni uses its own DNS for these servers.",
   "serversNotAdded": "Servers not added",
   "serversNotAddedText": "{count} ({kinds}). Elarni does not support these servers; the rest were added.",
   "@serversNotAddedText": {
