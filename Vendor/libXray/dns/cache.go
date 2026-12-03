@@ -2,7 +2,6 @@ package dns
 
 import (
 	"context"
-	"encoding/binary"
 	"errors"
 	"math"
 	"net"
@@ -165,17 +164,15 @@ func replyTTL(q question, id uint16, reply []byte) (time.Duration, bool) {
 	}
 }
 
-// cachedConn carries one UDP exchange of Go's resolver: one query, then its reply. The cache
-// answers when it can; otherwise the first read asks the servers ([resolverConfig.exchange]).
+// cachedConn carries one UDP exchange of Go's resolver: one query, then its reply, which the
+// first read asks of the list current then ([resolverConfig.exchange]), its cache first.
 type cachedConn struct {
-	cache    *answerCache
+	config   *resolverConfig
 	ctx      context.Context
 	address  string
-	exchange func(context.Context, []byte, question, uint16) ([]byte, *answerCache, error)
 	deadline time.Time
 	asked    question
 	id       uint16
-	reply    []byte
 	query    []byte
 }
 
@@ -194,27 +191,11 @@ func (c *cachedConn) Write(b []byte) (int, error) {
 	if !known {
 		return 0, errUnparsedQuery
 	}
-	c.asked, c.id = asked, id
-	reply, repeat := c.cache.lookup(c.asked, c.address)
-	if reply != nil {
-		binary.BigEndian.PutUint16(reply, c.id)
-		c.reply = reply
-		return len(b), nil
-	}
-	if repeat {
-		// Reported like the timeout it repeats.
-		return 0, &net.OpError{Op: "write", Net: "udp", Err: os.ErrDeadlineExceeded}
-	}
-	c.query = slices.Clone(b)
+	c.asked, c.id, c.query = asked, id, slices.Clone(b)
 	return len(b), nil
 }
 
 func (c *cachedConn) Read(b []byte) (int, error) {
-	if c.reply != nil {
-		n := copy(b, c.reply)
-		c.reply = nil
-		return n, nil
-	}
 	if c.query == nil {
 		return 0, net.ErrClosed
 	}
@@ -226,13 +207,11 @@ func (c *cachedConn) Read(b []byte) (int, error) {
 		ctx, cancel = context.WithDeadline(ctx, c.deadline)
 		defer cancel()
 	}
-	reply, cache, err := c.exchange(ctx, query, c.asked, c.id)
+	reply, err := c.config.exchange(ctx, false, c.address, query, c.asked, c.id)
 	if err == nil {
-		cache.store(c.asked, c.id, reply)
 		return copy(b, reply), nil
 	}
 	if errors.Is(err, context.DeadlineExceeded) {
-		c.cache.timedOut(c.asked, c.address)
 		return 0, &net.OpError{Op: "read", Net: "udp", Err: os.ErrDeadlineExceeded}
 	}
 	return 0, err

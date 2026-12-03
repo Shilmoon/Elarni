@@ -89,30 +89,33 @@ func newConfigurableResolver(addresses string, protect protectSocket, stagger ti
 		}
 	}
 
+	return config.newResolver(), config, nil
+}
+
+// newResolver gives a resolver that asks this configuration's current list. Go coalesces
+// lookups of one name per net.Resolver, so each list installed gets its own ([setDNS]).
+func (c *resolverConfig) newResolver() *net.Resolver {
 	return &net.Resolver{
 		PreferGo: true,
 		Dial: func(ctx context.Context, network, address string) (net.Conn, error) {
 			// Android may report a loopback resolver to Go. Always use the DNS
 			// endpoints selected by the VPN configuration instead.
 			if network == "udp" {
-				return &cachedConn{cache: config.current.Load().cache, ctx: ctx, address: address,
-					exchange: func(ctx context.Context, query []byte, key question, id uint16) ([]byte, *answerCache, error) {
-						return config.exchange(ctx, false, query, key, id)
-					}}, nil
+				return &cachedConn{config: c, ctx: ctx, address: address}, nil
 			}
 			return &streamConn{ctx: ctx, exchange: func(ctx context.Context, query []byte, key question, id uint16) ([]byte, error) {
-				reply, _, err := config.exchange(ctx, true, query, key, id)
-				return reply, err
+				return c.exchange(ctx, true, "", query, key, id)
 			}}, nil
 		},
-	}, config, nil
+	}
 }
 
 // exchange asks the current list for the reply to query, over TCP for a stream. A list that a
 // newer one replaced meanwhile stops, and the query goes to the newer one: no answer from the
-// network that was left is returned once the swap happened. It also returns the cache of the
-// list that answered.
-func (c *resolverConfig) exchange(ctx context.Context, stream bool, query []byte, key question, id uint16) ([]byte, *answerCache, error) {
+// network that was left is returned once the swap happened. Over UDP the current list's cache
+// answers first, and a query that Go's other nameserver ([cachedConn.address]) just left
+// unanswered fails at once with context.DeadlineExceeded, as the timeout it repeats.
+func (c *resolverConfig) exchange(ctx context.Context, stream bool, address string, query []byte, key question, id uint16) ([]byte, error) {
 	if _, ok := ctx.Deadline(); !ok {
 		var cancel context.CancelFunc
 		ctx, cancel = context.WithTimeout(ctx, resolverTimeout)
@@ -120,6 +123,16 @@ func (c *resolverConfig) exchange(ctx context.Context, stream bool, query []byte
 	}
 	for {
 		upstreams := c.current.Load()
+		if !stream {
+			reply, repeat := upstreams.cache.lookup(key, address)
+			if reply != nil {
+				binary.BigEndian.PutUint16(reply, id)
+				return reply, nil
+			}
+			if repeat {
+				return nil, context.DeadlineExceeded
+			}
+		}
 		attempt, cancel := context.WithCancel(ctx)
 		stop := context.AfterFunc(upstreams.retired, cancel)
 		var reply []byte
@@ -131,18 +144,32 @@ func (c *resolverConfig) exchange(ctx context.Context, stream bool, query []byte
 		}
 		stop()
 		cancel()
-		if upstreams.retired.Err() == nil {
-			return reply, upstreams.cache, err
+		if upstreams.retired.Err() != nil {
+			if ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
+			continue
 		}
-		if ctx.Err() != nil {
-			return nil, nil, ctx.Err()
+		if !stream && errors.Is(err, context.DeadlineExceeded) {
+			// Also when a server's failure is returned after the whole budget: Go's next
+			// nameserver would only repeat it.
+			upstreams.cache.timedOut(key, address)
+		} else if !stream && reply != nil && !retryableAnswer(reply) {
+			upstreams.cache.store(key, id, reply)
 		}
+		if reply != nil {
+			return reply, nil
+		}
+		return nil, err
 	}
 }
 
 // staggerDelay is how long the server just asked may take before the next one is asked too:
 // stagger, but no more than an equal share of what is left of the deadline among the servers
 // not yet asked and this one, so the last one, often the bootstrap server, still gets its share.
+// The deadline is Go's per-attempt one (5 s by default): Go runs a lookup without its caller's
+// deadline, so a caller that gives up sooner may do so before the last server was asked. A known
+// limit, not passed through.
 func staggerDelay(stagger, remaining time.Duration, untried int) time.Duration {
 	share := remaining / time.Duration(max(untried, 1))
 	return max(min(stagger, share), 0)
@@ -153,35 +180,48 @@ func remaining(ctx context.Context) time.Duration {
 	return time.Until(deadline)
 }
 
-// retryableAnswer says whether a reply only reports that its server could not answer
-// (SERVFAIL, REFUSED, NOTIMP), so that another server may. Other answers, a missing name or
-// an empty one too, are answers.
+// retryableAnswer says whether a reply reports an error, so that another server may answer: any
+// rcode, an EDNS extended one too, but NOERROR (also without records) and NXDOMAIN, which are
+// answers.
 func retryableAnswer(reply []byte) bool {
 	var parser dnsmessage.Parser
 	header, err := parser.Start(reply)
 	if err != nil {
 		return false
 	}
-	switch header.RCode {
-	case dnsmessage.RCodeServerFailure, dnsmessage.RCodeRefused, dnsmessage.RCodeNotImplemented:
-		return true
+	rcode := header.RCode
+	if parser.SkipAllQuestions() == nil && parser.SkipAllAnswers() == nil && parser.SkipAllAuthorities() == nil {
+		for {
+			additional, err := parser.AdditionalHeader()
+			if err != nil {
+				break
+			}
+			if additional.Type == dnsmessage.TypeOPT {
+				rcode = additional.ExtendedRCode(rcode)
+				break
+			}
+			if parser.SkipAdditional() != nil {
+				break
+			}
+		}
 	}
-	return false
+	return rcode != dnsmessage.RCodeSuccess && rcode != dnsmessage.RCodeNameError
 }
 
-// exchangeUDP asks the preferred server, then each next one when the one before failed or took
-// its stagger, and returns the first answer, whose server is preferred from then on. A server
-// that could not answer is a failed attempt; its reply is returned only when no server answers.
-// It returns once every query it started has ended.
+// exchangeUDP asks the preferred server, then each next one when the one asked last failed or
+// took its stagger, and returns the first answer, whose server is preferred from then on. A
+// server that could not answer is a failed attempt; its reply is returned only when no server
+// answers, with context.DeadlineExceeded when the budget ran out meanwhile. It returns once
+// every query it started has ended.
 func (u *resolverUpstreams) exchangeUDP(ctx context.Context, dialer *net.Dialer, stagger time.Duration, query []byte, key question, id uint16) ([]byte, error) {
 	ctx, cancel := context.WithCancel(ctx)
 	var queries sync.WaitGroup
 	defer queries.Wait()
 	defer cancel()
 	type result struct {
-		index int
-		reply []byte
-		err   error
+		index, offset int
+		reply         []byte
+		err           error
 	}
 	results := make(chan result, len(u.servers))
 	first := int(u.preferred.Load())
@@ -189,7 +229,7 @@ func (u *resolverUpstreams) exchangeUDP(ctx context.Context, dialer *net.Dialer,
 		index := (first + offset) % len(u.servers)
 		queries.Go(func() {
 			reply, err := queryUDP(ctx, dialer, u.servers[index], query, key, id)
-			results <- result{index, reply, err}
+			results <- result{index, offset, reply, err}
 		})
 	}
 	launch(0)
@@ -199,12 +239,10 @@ func (u *resolverUpstreams) exchangeUDP(ctx context.Context, dialer *net.Dialer,
 	var failed []byte
 	var lastErr error
 	for pending > 0 || started < len(u.servers) {
+		var next bool
 		select {
 		case <-ctx.Done():
-			if failed != nil {
-				return failed, nil
-			}
-			return nil, ctx.Err()
+			return failed, ctx.Err()
 		case result := <-results:
 			pending--
 			switch {
@@ -216,13 +254,14 @@ func (u *resolverUpstreams) exchangeUDP(ctx context.Context, dialer *net.Dialer,
 				u.preferred.Store(int32(result.index))
 				return result.reply, nil
 			}
-			if pending > 0 || started == len(u.servers) {
-				continue
-			}
+			// The attempt started last failed: the next server is asked now, not after an older
+			// one that has not answered yet.
+			next = pending == 0 || result.offset == started-1
 		case <-timer.C:
-			if started == len(u.servers) {
-				continue
-			}
+			next = true
+		}
+		if !next || started == len(u.servers) {
+			continue
 		}
 		launch(started)
 		started++

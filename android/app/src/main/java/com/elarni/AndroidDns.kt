@@ -32,6 +32,10 @@ private fun numericHost(address: InetAddress): String? =
 internal fun dnsSignature(servers: List<InetAddress>, privateDnsActive: Boolean, privateDnsServer: String?) =
     servers.joinToString(",") { it.hostAddress.orEmpty() } + " private:$privateDnsActive:${privateDnsServer.orEmpty()}"
 
+/** Whether a change of the DNS servers or Private DNS of network [changed] re-applies the running core's resolver at once
+ *  ([Engine.resolverLinkChanged]): a core runs ([running]) and its resolver follows that network ([followed]). */
+internal fun resolverFollows(running: Boolean, followed: Long?, changed: Long) = running && followed == changed
+
 /** The strict Private DNS provider Home names, which apps ask instead of the tunnel's DNS: only while connected in VPN mode,
  *  and not once the user hid the notice for that provider ([hidden]). */
 internal fun privateDnsNotice(connection: String, vpn: Boolean, host: String?, hidden: Set<String>): String? =

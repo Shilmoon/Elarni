@@ -28,9 +28,9 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
 - Android: the core's own DNS lookups, such as a server's name, now also ask your network's DNS
   servers, in plain text outside the tunnel, and then 1.1.1.1, so a network that blocks 1.1.1.1 no
   longer makes them fail. While Android's Private DNS is on they ask only the bootstrap server, as
-  before. A bootstrap server you set yourself is asked first until another server answers faster;
-  from then on the server that answered is asked first. Home also tells you when Private DNS is on,
-  which sends apps' lookups past Elarni's DNS settings and rules.
+  before. At first a bootstrap server you set yourself is asked before the network's servers and
+  the default one after them; from then on the server that answered last is asked first. Home also
+  tells you when Private DNS is on, which sends apps' lookups past Elarni's DNS settings and rules.
 
 ## 0.6.6 - 2026-11-30
 

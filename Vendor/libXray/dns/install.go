@@ -22,7 +22,17 @@ func setDNS(server string, protect protectSocket, stagger time.Duration) error {
 	resolverMu.Lock()
 	defer resolverMu.Unlock()
 	if activeConfig != nil {
-		return activeConfig.update(server)
+		if err := activeConfig.update(server); err != nil {
+			return err
+		}
+		// Go coalesces lookups of one name per net.Resolver: one started now must not join one
+		// started on the old list, whose A answer may have come from the old network. The core
+		// runs meanwhile and reads these globals without a lock; they are single pointers, so a
+		// lookup takes the old resolver, which asks the new list too, or the new one. A lookup
+		// begun before may still combine both networks' answers.
+		resolver := activeConfig.newResolver()
+		net.DefaultResolver, xnet.DefaultResolver = resolver, resolver
+		return nil
 	}
 	resolver, config, err := newConfigurableResolver(server, protect, stagger)
 	if err != nil {

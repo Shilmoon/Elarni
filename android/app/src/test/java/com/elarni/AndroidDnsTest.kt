@@ -61,6 +61,15 @@ class AndroidDnsTest {
         assertNull(privateDnsNotice("connected", true, null, emptySet()))
     }
 
+    // A DNS change (servers, Private DNS) of the network the running core's resolver follows re-applies the resolver at once,
+    // without the repository's lock: the core must not keep sending plain-text lookups to the old servers meanwhile.
+    @Test fun aDnsChangeReappliesTheResolverOnlyForTheNetworkItFollows() {
+        assertTrue(resolverFollows(running = true, followed = 7, changed = 7))
+        assertFalse("Another network", resolverFollows(running = true, followed = 7, changed = 8))
+        assertFalse("No core runs", resolverFollows(running = false, followed = 7, changed = 7))
+        assertFalse("The resolver follows no network", resolverFollows(running = true, followed = null, changed = 7))
+    }
+
     // A link change that touches only its DNS servers or its Private DNS provider is no change of the core's sockets' path, but
     // reaches the app: the core's resolver takes the new servers, and Home shows or drops the Private DNS notice.
     @Test fun aDnsOnlyLinkChangeIsReportedWithoutChangingThePath() {

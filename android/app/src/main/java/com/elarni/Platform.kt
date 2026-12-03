@@ -125,8 +125,10 @@ class ElarniApplication : Application() {
             override fun onLinkPropertiesChanged(network: Network, properties: LinkProperties) {
                 val dns = dnsSignature(properties.dnsServers, properties.isPrivateDnsActive, properties.privateDnsServerName)
                 val (path, resolver) = synchronized(watch) { watch.link(network.networkHandle, linkSignature(properties)) to watch.dns(network.networkHandle, dns) }
-                // Only DNS changed: the path stays, and the repository's pass gives the core's resolver the network's new
-                // servers and Home the Private DNS notice ([Engine.updateResolver]).
+                // DNS changed: the core's resolver takes the network's new servers, or the bootstrap server alone once Private
+                // DNS is on, right away, without the repository's lock ([Engine.resolverLinkChanged]). Only DNS changed: the
+                // path stays, and the repository's pass updates Home's Private DNS notice.
+                if (resolver) repository.scope.launch { repository.engine.resolverLinkChanged(network) }
                 if (path) changed(link = network) else if (resolver) repository.scope.launch { repository.networkChanged() }
             }
             override fun onLost(network: Network) { if (synchronized(watch) { watch.lost(network.networkHandle) }) changed(left = network) }

@@ -133,6 +133,8 @@ class Engine(private val app: ElarniApplication, private val assets: RoutingAsse
     /** The network and servers the running core's resolver took ([applyResolver]). */
     private var resolverNetwork: Network? = null
     private var resolverServers: String? = null
+    /** The settings the resolver was last applied with, which [resolverLinkChanged] applies again. */
+    private var resolverSettings: JSONObject? = null
     /** The strict Private DNS provider of the physical network the running core's resolver follows, which apps ask instead
      *  of the tunnel's DNS; null otherwise. Read by the repository's publish. */
     @Volatile var privateDnsHost: String? = null
@@ -141,6 +143,7 @@ class Engine(private val app: ElarniApplication, private val assets: RoutingAsse
      *  bootstrap server alone while its Private DNS is on, and reads its strict Private DNS provider. The caller holds
      *  [Native.runtimeLock]. */
     private fun applyResolver(network: Network?, settings: JSONObject) {
+        resolverSettings = settings
         val links = network?.let(connectivity::getLinkProperties)
         privateDnsHost = links?.takeIf { it.isPrivateDnsActive }?.privateDnsServerName
         val configured = settings.getString("bootstrapDNS")
@@ -155,6 +158,15 @@ class Engine(private val app: ElarniApplication, private val assets: RoutingAsse
      *  core that does not run takes the network as it starts. A list the core refuses keeps the one it has. */
     fun updateResolver(network: Network?, settings: JSONObject) = synchronized(Native.runtimeLock) {
         if (running) runCatching { applyResolver(network, settings) }
+    }
+    /** [network]'s DNS servers or Private DNS changed. When the running core's resolver follows it, it is re-applied now,
+     *  with the settings it was applied with: the repository's pass ([updateResolver]) waits for its lock, which a refresh
+     *  or a batch of checks may hold, while the core would go on sending plain-text lookups to the old servers, also after
+     *  Private DNS came on. Not on the network callback's thread: the runtime lock can be held for a start. */
+    fun resolverLinkChanged(network: Network) = synchronized(Native.runtimeLock) {
+        val settings = resolverSettings
+        if (settings != null && resolverFollows(running, resolverNetwork?.networkHandle, network.networkHandle))
+            runCatching { applyResolver(network, settings) }
     }
     fun attach(owner: ElarniVpnService) { service = owner }
     fun detach(owner: ElarniVpnService) { if (service === owner) service = null }
@@ -284,7 +296,7 @@ class Engine(private val app: ElarniApplication, private val assets: RoutingAsse
             runCatching { LibXray.setTunFD(-1) }
             if (releaseTunnel) service?.closeTunnel()
             LibXray.resetDNS()
-            resolverNetwork = null; resolverServers = null; privateDnsHost = null
+            resolverNetwork = null; resolverServers = null; resolverSettings = null; privateDnsHost = null
             app.requiresProtection = false; app.vpnOwner = null
             runCatching { LibXray.useAndroidAssets("") }
         }

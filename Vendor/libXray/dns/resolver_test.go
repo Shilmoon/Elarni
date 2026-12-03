@@ -19,9 +19,11 @@ import (
 // fakeDNS answers on loopback by name: *.ok.test has an A record (TTL 60) and no AAAA (SOA
 // minimum 30), missing.test does not exist (SOA minimum 20), nosoa.test does not exist and
 // names no SOA, zero.test has TTL 0, fail.test fails and silent.test never answers. Its
-// options: silent never answers over UDP, failure answers every name with that rcode, a is the
-// A record of *.ok.test, release holds every UDP reply until it closes; listenTCP serves the
-// same answers over TCP on the same port, or none (mute).
+// options: silent never answers over UDP, failure answers every name with that rcode (above 15
+// as an EDNS extended rcode), a and aaaa are the records of *.ok.test (no AAAA when zero),
+// release holds the UDP replies to queries of type held (any type when zero) until it closes;
+// listenTCP serves the same answers over TCP on the same port, or none (mute). firstAt is when
+// each "name type" was first asked.
 type fakeDNS struct {
 	conn    net.PacketConn
 	mu      sync.Mutex
@@ -29,7 +31,10 @@ type fakeDNS struct {
 	silent  bool
 	failure dnsmessage.RCode
 	a       [4]byte
+	aaaa    [16]byte
 	release chan struct{}
+	held    dnsmessage.Type
+	firstAt map[string]time.Time
 }
 
 func startFakeDNS(t testing.TB, silent ...bool) *fakeDNS {
@@ -41,7 +46,7 @@ func startFakeDNSWith(t testing.TB, configure func(*fakeDNS)) *fakeDNS {
 	if err != nil {
 		t.Fatal(err)
 	}
-	server := &fakeDNS{conn: conn, queries: map[string]int{}, a: [4]byte{192, 0, 2, 1}}
+	server := &fakeDNS{conn: conn, queries: map[string]int{}, a: [4]byte{192, 0, 2, 1}, firstAt: map[string]time.Time{}}
 	configure(server)
 	t.Cleanup(func() { _ = conn.Close() })
 	go server.serve()
@@ -50,16 +55,26 @@ func startFakeDNSWith(t testing.TB, configure func(*fakeDNS)) *fakeDNS {
 
 func (s *fakeDNS) address() string { return s.conn.LocalAddr().String() }
 
+func (s *fakeDNS) asked(name string, qtype dnsmessage.Type) time.Time {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.firstAt[name+" "+qtype.String()]
+}
+
 func (s *fakeDNS) count(name string, qtype dnsmessage.Type) int {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.queries[name+" "+qtype.String()]
 }
 
-// waitFor returns once the server was asked for name (an A query), failing after a second.
-func (s *fakeDNS) waitFor(t *testing.T, name string) {
+// waitFor returns once the server was asked for name (an A query, or qtype), failing after a second.
+func (s *fakeDNS) waitFor(t *testing.T, name string, qtype ...dnsmessage.Type) {
 	t.Helper()
-	for start := time.Now(); s.count(name, dnsmessage.TypeA) == 0; time.Sleep(time.Millisecond) {
+	asked := dnsmessage.TypeA
+	if len(qtype) > 0 {
+		asked = qtype[0]
+	}
+	for start := time.Now(); s.count(name, asked) == 0; time.Sleep(time.Millisecond) {
 		if time.Since(start) > time.Second {
 			t.Fatalf("%s was never asked for %s", s.address(), name)
 		}
@@ -79,16 +94,26 @@ func (s *fakeDNS) reply(query []byte, prefix string) []byte {
 	}
 	name := strings.ToLower(question.Name.String())
 	s.mu.Lock()
-	s.queries[prefix+name+" "+question.Type.String()]++
+	key := prefix + name + " " + question.Type.String()
+	s.queries[key]++
+	if _, ok := s.firstAt[key]; !ok {
+		s.firstAt[key] = time.Now()
+	}
 	s.mu.Unlock()
 	if s.failure != 0 {
-		builder := dnsmessage.NewBuilder(nil, dnsmessage.Header{ID: header.ID, Response: true, RCode: s.failure})
+		builder := dnsmessage.NewBuilder(nil, dnsmessage.Header{ID: header.ID, Response: true, RCode: s.failure & 0x0f})
 		_ = builder.StartQuestions()
 		_ = builder.Question(question)
+		if s.failure > 0x0f {
+			_ = builder.StartAdditionals()
+			var opt dnsmessage.ResourceHeader
+			_ = opt.SetEDNS0(1232, s.failure, false)
+			_ = builder.OPTResource(opt, dnsmessage.OPTResource{})
+		}
 		reply, _ := builder.Finish()
 		return reply
 	}
-	return answerWith(header.ID, question, name, s.a)
+	return answerWith(header.ID, question, name, s.a, s.aaaa)
 }
 
 func (s *fakeDNS) serve() {
@@ -102,12 +127,21 @@ func (s *fakeDNS) serve() {
 		if s.silent || reply == nil {
 			continue
 		}
-		if s.release != nil {
+		if s.release != nil && (s.held == 0 || s.held == questionType(buffer[:n])) {
 			go func() { <-s.release; _, _ = s.conn.WriteTo(reply, from) }()
 			continue
 		}
 		_, _ = s.conn.WriteTo(reply, from)
 	}
+}
+
+func questionType(query []byte) dnsmessage.Type {
+	var parser dnsmessage.Parser
+	if _, err := parser.Start(query); err != nil {
+		return 0
+	}
+	question, _ := parser.Question()
+	return question.Type
 }
 
 // listenTCP serves the same port over TCP; a mute server accepts and reads, and never answers.
@@ -245,10 +279,12 @@ func TestResolverFallbackAndNetworkReset(t *testing.T) {
 	}
 }
 
-// A server that fails a query (SERVFAIL, REFUSED, NOTIMP) did not answer it: the next server is
+// A server that fails a query (any error rcode but NXDOMAIN) did not answer it: the next server is
 // asked at once and answers, and the failing one is not preferred.
 func TestResolverRetryableAnswerAsksTheNextServer(t *testing.T) {
-	for _, rcode := range []dnsmessage.RCode{dnsmessage.RCodeServerFailure, dnsmessage.RCodeRefused, dnsmessage.RCodeNotImplemented} {
+	// Every error but a missing name: also FORMERR, and BADVERS (16), an EDNS extended rcode.
+	for _, rcode := range []dnsmessage.RCode{dnsmessage.RCodeServerFailure, dnsmessage.RCodeRefused, dnsmessage.RCodeNotImplemented,
+		dnsmessage.RCodeFormatError, dnsmessage.RCode(16)} {
 		failing := startFakeDNSWith(t, func(s *fakeDNS) { s.failure = rcode })
 		healthy := startFakeDNSWith(t, func(s *fakeDNS) { s.a = [4]byte{198, 51, 100, 2} })
 		// The stagger alone would not reach the second server within the lookup.
@@ -273,7 +309,7 @@ func TestResolverRetryableAnswerAsksTheNextServer(t *testing.T) {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
-	reply, _, err := config.exchange(ctx, false, aQuery("y.ok.test.", 3), question{"y.ok.test.", dnsmessage.TypeA, dnsmessage.ClassINET}, 3)
+	reply, err := config.exchange(ctx, false, "", aQuery("y.ok.test.", 3), question{"y.ok.test.", dnsmessage.TypeA, dnsmessage.ClassINET}, 3)
 	if err != nil || len(reply) < 4 || dnsmessage.RCode(reply[3]&0x0f) == dnsmessage.RCodeSuccess {
 		t.Fatalf("all servers failing gave %v, %x", err, reply)
 	}
@@ -349,6 +385,140 @@ func TestResolverSwapDropsTheOldNetworksAnswers(t *testing.T) {
 	}
 }
 
+// Go coalesces lookups of one name per net.Resolver and combines the separate A and AAAA
+// exchanges. A lookup started after a swap must not join one started before it, whose A answer
+// came from the old network: it gets only the new network's A and AAAA. (The lookup started
+// before the swap may combine both networks' answers; that is accepted.)
+func TestResolverLookupAfterTheSwapGetsOnlyTheNewNetwork(t *testing.T) {
+	release := make(chan struct{})
+	old := startFakeDNSWith(t, func(s *fakeDNS) {
+		s.aaaa = [16]byte{0x20, 0x01, 0x0d, 0xb8, 15: 1}
+		s.release, s.held = release, dnsmessage.TypeAAAA
+	})
+	next := startFakeDNSWith(t, func(s *fakeDNS) {
+		s.a, s.aaaa = [4]byte{198, 51, 100, 6}, [16]byte{0x20, 0x01, 0x0d, 0xb8, 15: 6}
+	})
+	t.Cleanup(resetDNS)
+	if err := setDNS(old.address(), nil, time.Hour); err != nil {
+		t.Fatal(err)
+	}
+	before := net.DefaultResolver
+	first := make(chan error, 1)
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		_, err := before.LookupIPAddr(ctx, "mixed.ok.test.")
+		first <- err
+	}()
+	old.waitFor(t, "mixed.ok.test.", dnsmessage.TypeAAAA)
+	old.waitFor(t, "mixed.ok.test.")
+	if err := setDNS(next.address(), nil, time.Hour); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	addresses, err := net.DefaultResolver.LookupIPAddr(ctx, "mixed.ok.test.")
+	close(release)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := map[string]bool{net.IP(next.a[:]).String(): true, net.IP(next.aaaa[:]).String(): true}
+	if len(addresses) != 2 || !want[addresses[0].IP.String()] || !want[addresses[1].IP.String()] {
+		t.Fatalf("the lookup after the swap got %v, want only the new network's %v", addresses, want)
+	}
+	<-first
+}
+
+// A cached answer comes from the list current when the query is read, not the one current
+// when Go dialed: after a swap the old network's cache answers nothing.
+func TestResolverCacheOfTheOldNetworkIsNotUsedAfterTheSwap(t *testing.T) {
+	old := startFakeDNS(t)
+	next := startFakeDNSWith(t, func(s *fakeDNS) { s.a = [4]byte{198, 51, 100, 7} })
+	resolver, config, err := newConfigurableResolver(old.address(), nil, time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lookupA(t, resolver, time.Second, "cached.ok.test.") // cached in the old list
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	conn, err := resolver.Dial(ctx, "udp", "127.0.0.1:53")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	if err := config.update(next.address()); err != nil {
+		t.Fatal(err)
+	}
+	_ = conn.SetDeadline(time.Now().Add(time.Second))
+	if _, err := conn.Write(aQuery("cached.ok.test.", 11)); err != nil {
+		t.Fatal(err)
+	}
+	reply := make([]byte, 1232)
+	n, err := conn.Read(reply)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, a := replyA(reply[:n]); a != next.a || next.count("cached.ok.test.", dnsmessage.TypeA) != 1 {
+		t.Fatalf("after the swap the query got %v and the new network was asked %d times", a, next.count("cached.ok.test.", dnsmessage.TypeA))
+	}
+}
+
+// An exchange that used its whole budget and returns a server's failure also counts as timed
+// out: Go's duplicate attempt for its second nameserver fails at once instead of asking again.
+func TestResolverFailureAfterTheWholeBudgetCountsAsATimeout(t *testing.T) {
+	failing := startFakeDNSWith(t, func(s *fakeDNS) { s.failure = dnsmessage.RCodeServerFailure })
+	silent := startFakeDNS(t, true)
+	resolver, _, err := newConfigurableResolver(failing.address()+","+silent.address(), nil, time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	exchange := func(address string) ([]byte, error) {
+		conn, err := resolver.Dial(context.Background(), "udp", address)
+		if err != nil {
+			return nil, err
+		}
+		defer conn.Close()
+		_ = conn.SetDeadline(time.Now().Add(150 * time.Millisecond))
+		if _, err := conn.Write(aQuery("budget.ok.test.", 12)); err != nil {
+			return nil, err
+		}
+		reply := make([]byte, 1232)
+		n, err := conn.Read(reply)
+		return reply[:n], err
+	}
+	if reply, err := exchange("127.0.0.1:53"); err != nil || len(reply) < 4 || dnsmessage.RCode(reply[3]&0x0f) != dnsmessage.RCodeServerFailure {
+		t.Fatalf("the first attempt gave %v %x, want the SERVFAIL", err, reply)
+	}
+	_, err = exchange("[::1]:53")
+	var netErr net.Error
+	if !errors.As(err, &netErr) || !netErr.Timeout() || silent.count("budget.ok.test.", dnsmessage.TypeA) != 1 {
+		t.Fatalf("the duplicate attempt gave %v and the silent server was asked %d times, want a timeout and 1",
+			err, silent.count("budget.ok.test.", dnsmessage.TypeA))
+	}
+}
+
+// When the attempt started last fails, the next server is asked at once, without waiting for
+// an older one that has not answered.
+func TestResolverNextServerFollowsTheLatestFailureAtOnce(t *testing.T) {
+	silent := startFakeDNS(t, true)
+	refusing := startFakeDNSWith(t, func(s *fakeDNS) { s.failure = dnsmessage.RCodeRefused })
+	healthy := startFakeDNSWith(t, func(s *fakeDNS) { s.a = [4]byte{198, 51, 100, 8} })
+	const stagger = 400 * time.Millisecond
+	_, config, err := newConfigurableResolver(silent.address()+","+refusing.address()+","+healthy.address(), nil, stagger)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	reply, err := config.exchange(ctx, false, "", aQuery("next.ok.test.", 13), question{"next.ok.test.", dnsmessage.TypeA, dnsmessage.ClassINET}, 13)
+	if _, a := replyA(reply); err != nil || a != healthy.a {
+		t.Fatalf("answered %v (%v), want the healthy server's %v", a, err, healthy.a)
+	}
+	if gap := healthy.asked("next.ok.test.", dnsmessage.TypeA).Sub(refusing.asked("next.ok.test.", dnsmessage.TypeA)); gap > stagger/2 {
+		t.Fatalf("the healthy server was asked %v after the refusal, want at once", gap)
+	}
+}
+
 // The stagger is capped so that each server still to be tried gets its share of what is left
 // of the deadline: the last one, often the bootstrap server, is asked in time.
 func TestResolverStaggerLeavesTheLastServerItsShare(t *testing.T) {
@@ -376,7 +546,7 @@ func TestResolverStaggerLeavesTheLastServerItsShare(t *testing.T) {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 900*time.Millisecond)
 	defer cancel()
-	reply, _, err := config.exchange(ctx, false, aQuery("late.ok.test.", 4), question{"late.ok.test.", dnsmessage.TypeA, dnsmessage.ClassINET}, 4)
+	reply, err := config.exchange(ctx, false, "", aQuery("late.ok.test.", 4), question{"late.ok.test.", dnsmessage.TypeA, dnsmessage.ClassINET}, 4)
 	if _, a := replyA(reply); err != nil || a != last.a {
 		t.Fatalf("answered %v (%v), want the last server's %v", a, err, last.a)
 	}
@@ -391,7 +561,7 @@ func TestResolverExchangeJoinsItsQueries(t *testing.T) {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
-	if _, _, err := config.exchange(ctx, false, aQuery("j.ok.test.", 5), question{"j.ok.test.", dnsmessage.TypeA, dnsmessage.ClassINET}, 5); err != nil {
+	if _, err := config.exchange(ctx, false, "", aQuery("j.ok.test.", 5), question{"j.ok.test.", dnsmessage.TypeA, dnsmessage.ClassINET}, 5); err != nil {
 		t.Fatal(err)
 	}
 	stacks := make([]byte, 1<<20)
@@ -433,10 +603,10 @@ func TestResolverDialsWhileTheGlobalResolverIsSwapped(t *testing.T) {
 }
 
 func answer(id uint16, question dnsmessage.Question, name string) []byte {
-	return answerWith(id, question, name, [4]byte{192, 0, 2, 1})
+	return answerWith(id, question, name, [4]byte{192, 0, 2, 1}, [16]byte{})
 }
 
-func answerWith(id uint16, question dnsmessage.Question, name string, a [4]byte) []byte {
+func answerWith(id uint16, question dnsmessage.Question, name string, a [4]byte, aaaa [16]byte) []byte {
 	rcode, ttl, soa := dnsmessage.RCodeSuccess, uint32(60), uint32(0)
 	switch {
 	case name == "silent.test.":
@@ -450,7 +620,7 @@ func answerWith(id uint16, question dnsmessage.Question, name string, a [4]byte)
 	case name == "zero.test.":
 		ttl = 0
 	case strings.HasSuffix(name, ".ok.test."):
-		if question.Type == dnsmessage.TypeAAAA {
+		if question.Type == dnsmessage.TypeAAAA && aaaa == [16]byte{} {
 			soa = 30
 		}
 	default:
@@ -462,6 +632,9 @@ func answerWith(id uint16, question dnsmessage.Question, name string, a [4]byte)
 	_ = builder.StartAnswers()
 	if rcode == dnsmessage.RCodeSuccess && question.Type == dnsmessage.TypeA {
 		_ = builder.AResource(dnsmessage.ResourceHeader{Name: question.Name, Type: dnsmessage.TypeA, Class: dnsmessage.ClassINET, TTL: ttl}, dnsmessage.AResource{A: a})
+	}
+	if rcode == dnsmessage.RCodeSuccess && question.Type == dnsmessage.TypeAAAA && aaaa != [16]byte{} {
+		_ = builder.AAAAResource(dnsmessage.ResourceHeader{Name: question.Name, Type: dnsmessage.TypeAAAA, Class: dnsmessage.ClassINET, TTL: ttl}, dnsmessage.AAAAResource{AAAA: aaaa})
 	}
 	_ = builder.StartAuthorities()
 	if soa > 0 {
