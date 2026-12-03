@@ -19,6 +19,8 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
   private var activePlanDigest: Data?
   private let instanceID = UUID().uuidString
   private var sleeping = false
+  /// When the first sleep since the last wake began.
+  private var sleepStarted: ContinuousClock.Instant?
   private var bridgeFailure: ProviderLifecycleGeneration?
   // The monitor's latest verdict, for the generation it watched.
   private var liveness: (generation: UInt64, state: String?)?
@@ -343,6 +345,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
     DiagnosticLog.record("sleep")
     backendLock.withLock {
       sleeping = true
+      sleepStarted = sleepStarted ?? .now
 #if os(iOS)
       // A sleeping extension cannot push the pending alert back; the monitor re-arms after wake.
       IOSConnectionAlerts.disarm()
@@ -352,13 +355,20 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
     completionHandler()
   }
   override func wake() {
-    backendLock.withLock { sleeping = false }
-    DiagnosticLog.record("wake")
-    backendLock.withLock {
+    let asleep: Duration? = backendLock.withLock {
+      sleeping = false
+      defer { sleepStarted = nil }
+      return sleepStarted.map { $0.duration(to: .now) }
+    }
+    DiagnosticLog.record("wake", ["asleep_s": asleep.map { $0.components.seconds } ?? -1])
 #if os(macOS)
-      // A Mac's network sleeps with it: its pooled connections may be gone on the same path.
-      pathMoved = true
+    let mac = true
+#else
+    let mac = false
 #endif
+    backendLock.withLock {
+      // Pooled connections may be gone on the same path (ProviderPathCheck.movedOnWake).
+      if ProviderPathCheck.movedOnWake(mac: mac, asleep: asleep) { pathMoved = true }
       // A handoff during sleep is acted on now.
       schedulePathCheck()
     }

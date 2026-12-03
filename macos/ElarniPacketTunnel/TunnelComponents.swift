@@ -186,6 +186,15 @@ struct ProviderPathCheck {
     guard !sleeping, moved || stalled, satisfied, running else { return .none }
     return stalled ? .restart : .tell
   }
+
+  /// Pooled connections may be dead after a sleep on an unchanged path: a Mac's network sleeps with it, and an
+  /// iPhone locked this long on the same Wi-Fi kept dead ones until two liveness checks failed.
+  static let longSleep = Duration.seconds(600)
+
+  /// Whether a wake counts as a moved path, so the core checks its connections.
+  static func movedOnWake(mac: Bool, asleep: Duration?) -> Bool {
+    mac || asleep.map { $0 >= longSleep } == true
+  }
 }
 
 // Whether the connected server passes traffic: checked once after Connect, then

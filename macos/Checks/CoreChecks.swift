@@ -676,6 +676,18 @@ struct CoreChecks {
       // UDP calls carried inside a connection on the old path came back only once the core heard of the change.
       try expect(ProviderPathCheck.settle <= .seconds(1), "a new network waits \(ProviderPathCheck.settle) for the core")
     }
+    try check("a wake tells the core on a Mac, and on an iPhone after a long lock") {
+      // An iPhone locked half an hour on the same Wi-Fi kept its dead pooled connections until two liveness
+      // checks failed, up to about 2 minutes with traffic; a Mac is told at every wake.
+      try expect(ProviderPathCheck.movedOnWake(mac: true, asleep: nil)
+                   && ProviderPathCheck.movedOnWake(mac: true, asleep: .seconds(1)), "a Mac wake was not told")
+      try expect(ProviderPathCheck.movedOnWake(mac: false, asleep: .seconds(30 * 60)), "a long iPhone lock was not told")
+      try expect(ProviderPathCheck.movedOnWake(mac: false, asleep: ProviderPathCheck.longSleep),
+                 "an iPhone lock of exactly the long-sleep time was not told")
+      try expect(!ProviderPathCheck.movedOnWake(mac: false, asleep: ProviderPathCheck.longSleep - .seconds(1)),
+                 "a short iPhone lock was told")
+      try expect(!ProviderPathCheck.movedOnWake(mac: false, asleep: nil), "an iPhone wake without a sleep was told")
+    }
     try check("transfer checks run after connect, again soon after a first stall, and confirm two stalls in a row") {
       var transfer = ProviderTransferCheck(delay: 1, recheck: 2, interval: 30)
       try expect(!transfer.due(at: 100), "a check ran before any core started")

@@ -6,6 +6,8 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
 
 ### Fixed
 
+- iPhone: after a lock of 10 minutes or more on the same Wi-Fi, connections that died during the
+  lock end at unlock instead of after up to two minutes of failed checks, as on a Mac after sleep.
 - After a network change (Wi-Fi to mobile data, a cable unplugged) a call or game over UDP comes
   back in about a second instead of two minutes, and a download that the change cut ends with an
   error at once instead of hanging for minutes or looking finished. Connections that still work on
