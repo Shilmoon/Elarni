@@ -682,11 +682,19 @@ struct CoreChecks {
       try expect(ProviderPathCheck.movedOnWake(mac: true, asleep: nil)
                    && ProviderPathCheck.movedOnWake(mac: true, asleep: .seconds(1)), "a Mac wake was not told")
       try expect(ProviderPathCheck.movedOnWake(mac: false, asleep: .seconds(30 * 60)), "a long iPhone lock was not told")
-      try expect(ProviderPathCheck.movedOnWake(mac: false, asleep: ProviderPathCheck.longSleep),
-                 "an iPhone lock of exactly the long-sleep time was not told")
-      try expect(!ProviderPathCheck.movedOnWake(mac: false, asleep: ProviderPathCheck.longSleep - .seconds(1)),
-                 "a short iPhone lock was told")
+      try expect(ProviderPathCheck.movedOnWake(mac: false, asleep: .seconds(600)),
+                 "an iPhone sleep of ten minutes was not told")
+      try expect(!ProviderPathCheck.movedOnWake(mac: false, asleep: .seconds(599)), "a short iPhone sleep was told")
       try expect(!ProviderPathCheck.movedOnWake(mac: false, asleep: nil), "an iPhone wake without a sleep was told")
+      // The sleep is timed from the first sleep() since the last wake(); a second wake has no sleep.
+      let start = ContinuousClock.now
+      var clock = ProviderSleepClock()
+      clock.sleep(at: start)
+      clock.sleep(at: start + .seconds(590))
+      try expect(clock.wake(at: start + .seconds(600)) == .seconds(600), "a repeated sleep restarted the sleep time")
+      try expect(clock.wake(at: start + .seconds(700)) == nil, "a second wake counted the earlier sleep again")
+      clock.sleep(at: start + .seconds(800))
+      try expect(clock.wake(at: start + .seconds(830)) == .seconds(30), "a later sleep was not timed on its own")
     }
     try check("transfer checks run after connect, again soon after a first stall, and confirm two stalls in a row") {
       var transfer = ProviderTransferCheck(delay: 1, recheck: 2, interval: 30)

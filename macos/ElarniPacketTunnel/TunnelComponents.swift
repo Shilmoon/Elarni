@@ -197,6 +197,22 @@ struct ProviderPathCheck {
   }
 }
 
+/// How long the provider slept: from the first sleep() since the last wake() to the wake. ContinuousClock keeps
+/// counting while the device sleeps.
+struct ProviderSleepClock {
+  private var started: ContinuousClock.Instant?
+
+  mutating func sleep(at now: ContinuousClock.Instant) {
+    started = started ?? now
+  }
+
+  /// nil for a wake without a sleep before it.
+  mutating func wake(at now: ContinuousClock.Instant) -> Duration? {
+    defer { started = nil }
+    return started.map { $0.duration(to: now) }
+  }
+}
+
 // Whether the connected server passes traffic: checked once after Connect, then
 // each interval while traffic leaves. An idle tunnel is not checked, even after a
 // failed check: nothing needs the server, and each check keeps the radio awake.

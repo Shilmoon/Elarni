@@ -19,8 +19,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
   private var activePlanDigest: Data?
   private let instanceID = UUID().uuidString
   private var sleeping = false
-  /// When the first sleep since the last wake began.
-  private var sleepStarted: ContinuousClock.Instant?
+  private var sleepClock = ProviderSleepClock()
   private var bridgeFailure: ProviderLifecycleGeneration?
   // The monitor's latest verdict, for the generation it watched.
   private var liveness: (generation: UInt64, state: String?)?
@@ -345,7 +344,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
     DiagnosticLog.record("sleep")
     backendLock.withLock {
       sleeping = true
-      sleepStarted = sleepStarted ?? .now
+      sleepClock.sleep(at: .now)
 #if os(iOS)
       // A sleeping extension cannot push the pending alert back; the monitor re-arms after wake.
       IOSConnectionAlerts.disarm()
@@ -357,8 +356,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
   override func wake() {
     let asleep: Duration? = backendLock.withLock {
       sleeping = false
-      defer { sleepStarted = nil }
-      return sleepStarted.map { $0.duration(to: .now) }
+      return sleepClock.wake(at: .now)
     }
     DiagnosticLog.record("wake", ["asleep_s": asleep.map { $0.components.seconds } ?? -1])
 #if os(macOS)
