@@ -13,6 +13,11 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
   (`ELARNI_CHECK_SLOTS` changes it), so checks started from several git worktrees at once no
   longer build and test side by side until the machine runs out of memory. A waiting run says
   which runs hold the slots; the checks of one `check-changed` run still run together.
+- For contributors: `scripts/native-build` reuses the Mac's last Rust and Go libraries again in a
+  shell that has `GOROOT` and `GOBIN` (mise sets them) or `CARGO_TERM_QUIET` (`check-changed` sets
+  it). It took any `GO*`, `CARGO_*` or `RUST*` variable for a compiler override and rebuilt every
+  time; `GOROOT` now counts by value, and variables that only move caches or quiet output are
+  ignored.
 
 ## 0.6.6 - 2026-11-30
 

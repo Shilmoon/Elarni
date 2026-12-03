@@ -96,6 +96,27 @@ def guarded_build(root, kind, identity, outputs, command, *, reusable=True):
     return hit
 
 
+# Compiler settings that count by value.
+FLAGS = {'CC', 'CXX', 'CFLAGS', 'CXXFLAGS', 'LDFLAGS', 'RUSTFLAGS', 'CARGO_INCREMENTAL',
+         'CGO_CFLAGS', 'CGO_CXXFLAGS', 'CGO_LDFLAGS', 'GOFLAGS', 'GOROOT'}
+# Settings that change where tools and caches live or what they print, not what they build. An agent's shell has
+# GOROOT and GOBIN from mise and check-changed sets CARGO_TERM_QUIET, so treating these as overrides rebuilt every time.
+# GOTOOLCHAIN is set below for each Go command.
+NEUTRAL = {'GOBIN', 'GOCACHE', 'GOMODCACHE', 'GOPATH', 'GOTELEMETRY', 'GOTOOLCHAIN', 'CARGO_BUILD_JOBS',
+           'RUST_BACKTRACE', 'RUST_LOG'}
+
+
+def environment_identity(environ):
+    """The environment's part of the build identity, and whether it allows reusing the last outputs."""
+    identity = {name: environ[name] for name in sorted(FLAGS) if name in environ}
+    identity['recording'] = environ.get('ELARNI_RECORDING') == '1'
+    # Unknown compiler overrides invalidate reuse without reading or retaining their values.
+    overrides = any(name.startswith(('CARGO_', 'RUST', 'CGO_', 'GO', 'CC_', 'CXX_'))
+                    for name in environ
+                    if name not in FLAGS and name not in NEUTRAL and not name.startswith('CARGO_TERM_'))
+    return identity, not overrides
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('kind', choices=TREES)
@@ -130,15 +151,10 @@ def main():
         outputs = [root / output_dir / name for name in ('libXray.a', 'libXray.h', 'elarni-core')]
         goenv = query([go, 'env', 'GOENV'], env=go_env)
         external_config = goenv != 'off' and Path(goenv).is_file()
-    flags = {'CC', 'CXX', 'CFLAGS', 'CXXFLAGS', 'LDFLAGS', 'RUSTFLAGS', 'CARGO_INCREMENTAL',
-             'CGO_CFLAGS', 'CGO_CXXFLAGS', 'CGO_LDFLAGS', 'GOFLAGS'}
-    identity.append({name: os.environ[name] for name in sorted(flags) if name in os.environ})
-    identity.append(os.environ.get('ELARNI_RECORDING') == '1')
-    # Unknown compiler overrides invalidate reuse without reading or retaining their values.
-    overrides = any(name.startswith(('CARGO_', 'RUST', 'CGO_', 'GO', 'CC_', 'CXX_'))
-                    for name in os.environ if name not in flags)
+    environment, reusable = environment_identity(os.environ)
+    identity.append(environment)
     guarded_build(root, args.kind, json.dumps(identity), outputs, command,
-                  reusable=not external_config and not overrides)
+                  reusable=not external_config and reusable)
 
 
 if __name__ == '__main__':
