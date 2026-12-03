@@ -5,6 +5,7 @@ import (
 	goerrors "errors"
 	"io"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/xtls/xray-core/common"
@@ -157,7 +158,7 @@ func (s *Server) processTCP(ctx context.Context, conn stat.Connection, dispatche
 		if err := dispatcher.DispatchLink(
 			ctx, dest, &transport.Link{
 				Reader: reader,
-				Writer: buf.NewWriter(conn),
+				Writer: &connWriter{Writer: buf.NewWriter(conn), conn: conn},
 			},
 		); err != nil {
 			return errors.New("failed to dispatch request").Base(err)
@@ -190,6 +191,31 @@ func (s *Server) processTCP(ctx context.Context, conn stat.Connection, dispatche
 		return <-errCh
 	}
 	return nil
+}
+
+// connWriter writes the reply to a SOCKS client (Elarni). An outbound that fails in the middle of it (its
+// socket left on a gone network, its mux carrier ended) interrupts it, and the client gets a RST: the
+// packet bridge of macOS and the iPhone passes it on to the app, where a FIN would pass the cut for the end
+// of a reply without a length. A reply that ended keeps its FIN.
+type connWriter struct {
+	buf.Writer
+	conn  net.Conn
+	ended atomic.Bool
+}
+
+func (w *connWriter) Close() error {
+	w.ended.Store(true)
+	return common.Close(w.Writer)
+}
+
+func (w *connWriter) Interrupt() {
+	if w.ended.Load() {
+		return
+	}
+	if tcp, ok := stat.TryUnwrapStatsConn(w.conn).(interface{ SetLinger(int) error }); ok {
+		tcp.SetLinger(0)
+	}
+	w.conn.Close()
 }
 
 func (s *Server) handleUDPPayload(ctx context.Context, conn stat.Connection, dispatcher routing.Dispatcher) error {

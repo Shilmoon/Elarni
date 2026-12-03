@@ -5770,6 +5770,9 @@ if tunnel: note('closed')
         (await backend.control.tunnelSettings()).socksPort,
       );
       peers.add(client);
+      // The core resets it when the session ends before a reply (the
+      // restart, the disconnect): no test failure.
+      unawaited(client.done.catchError((Object _) => client));
       client.add([
         5,
         1,
@@ -5859,6 +5862,8 @@ if tunnel: note('closed')
         (await backend.control.tunnelSettings()).socksPort,
       );
       peers.add(client);
+      // The restart resets it: its session ends before a reply.
+      unawaited(client.done.catchError((Object _) => client));
       client.add([
         5,
         1,

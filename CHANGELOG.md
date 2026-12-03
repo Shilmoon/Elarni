@@ -21,6 +21,14 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
 - For contributors: Rust tests and other development builds keep only line tables for debugging
   (`debug = "line-tables-only"`), so backtraces still give file and line. On the Mac a clean build
   of the test targets took 25 s instead of 32 s and `target/debug` was 1.8 GB instead of 2.4 GB.
+### Fixed
+
+- After a network change (Wi-Fi to mobile data, a cable unplugged) a call or game over UDP comes
+  back in about a second instead of two minutes, and a download that the change cut ends with an
+  error at once instead of hanging for minutes or looking finished. Connections that still work on
+  a network that stays up are kept; those on a network that stopped answering end within about
+  6 seconds. On macOS and the iPhone this starts after the 6 seconds the app lets a new network
+  settle.
 
 ## 0.6.6 - 2026-11-30
 

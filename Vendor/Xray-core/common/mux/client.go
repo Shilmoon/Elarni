@@ -232,7 +232,8 @@ func (m *ClientWorker) monitor() {
 		checkCount := m.sessionManager.Count()
 		select {
 		case <-m.done.Wait():
-			m.sessionManager.Close()
+			// Elarni: the sessions still open lost their carrier
+			m.sessionManager.Interrupt()
 			common.Interrupt(m.link.Writer)
 			common.Interrupt(m.link.Reader)
 			return
@@ -272,9 +273,17 @@ func fetchInput(ctx context.Context, s *Session, output buf.Writer) {
 	if session.IsReverseMuxFromContext(ctx) {
 		inbound = session.InboundFromContext(ctx)
 	}
-	writer := NewWriter(s.ID, ob.Target, output, transferType, xudp.GetGlobalID(ctx), inbound)
-	defer s.Close(false)
-	defer writer.Close()
+	carrier := &carrierWriter{Writer: output}
+	writer := NewWriter(s.ID, ob.Target, carrier, transferType, xudp.GetGlobalID(ctx), inbound)
+	defer func() {
+		writer.Close()
+		// Elarni: a carrier that failed under the session cut its reply as well
+		if carrier.failed {
+			s.Interrupt(false)
+		} else {
+			s.Close(false)
+		}
+	}()
 
 	errors.LogInfo(ctx, "dispatching request to ", ob.Target)
 	if err := writeFirstPayload(ctx, s.input, writer, ob.Target); err != nil {
@@ -288,6 +297,20 @@ func fetchInput(ctx context.Context, s *Session, output buf.Writer) {
 		writer.hasError = true
 		return
 	}
+}
+
+// carrierWriter notes that the carrier refused a session's frame (Elarni).
+type carrierWriter struct {
+	buf.Writer
+	failed bool
+}
+
+func (w *carrierWriter) WriteMultiBuffer(mb buf.MultiBuffer) error {
+	err := w.Writer.WriteMultiBuffer(mb)
+	if err != nil {
+		w.failed = true
+	}
+	return err
 }
 
 func (m *ClientWorker) IsClosing() bool {

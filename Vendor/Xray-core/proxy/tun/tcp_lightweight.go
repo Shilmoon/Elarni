@@ -1271,6 +1271,19 @@ func (c *tcpConn) CloseWrite() error {
 	return nil
 }
 
+// Reset ends the connection with a RST (Elarni): its outbound was cut in the middle, which a FIN would pass
+// off as the end of the reply. After the FIN it does nothing: the reply is whole, and a RST could make the
+// app's system drop the part not read yet; Close still resets a connection whose upload it did not take.
+func (c *tcpConn) Reset() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.err != nil || c.closed || c.sndFin {
+		return
+	}
+	c.rcvQueue, c.rcvLen = buf.ReleaseMulti(c.rcvQueue), 0
+	c.reset()
+}
+
 // whenReset calls f when the system resets the connection, at once if it already has (Elarni). f runs with
 // c.mu held
 func (c *tcpConn) whenReset(f func()) {
