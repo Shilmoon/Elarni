@@ -27,6 +27,12 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
   (`debug = "line-tables-only"`), so backtraces still give file and line. On the Mac a clean build
   of the test targets took 25 s instead of 32 s and `target/debug` was 1.8 GB instead of 2.4 GB.
 
+### Fixed
+
+- A subscription served as a plain file (GitHub, a CDN) can set its title, update interval,
+  traffic and expiry, support link and announcement with `#profile-title:`-style lines in the feed
+  itself; a header of the same name still wins.
+
 ## 0.6.6 - 2026-11-30
 
 ### Changed

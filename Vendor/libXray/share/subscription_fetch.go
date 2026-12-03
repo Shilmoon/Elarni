@@ -22,6 +22,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode"
 	"unicode/utf8"
 
 	"golang.org/x/net/dns/dnsmessage"
@@ -781,6 +782,8 @@ func fetchResourceAttempt(ctx context.Context, request SubscriptionFetchRequest,
 		var content any = string(body)
 		if binaryBody {
 			content = body
+		} else {
+			applySubscriptionBodyMetadata(headers, response.Header, string(body))
 		}
 		result := map[string]any{"body": content, "url": u.String(), "headers": headers, "approvedChain": chain, "usedOverrides": custom}
 		if destination != "" {
@@ -795,6 +798,41 @@ func fetchResourceAttempt(ctx context.Context, request SubscriptionFetchRequest,
 		return result, nil
 	}
 	return nil, errors.New("fetch_failed")
+}
+
+// All subscription clients consume this same response. Fill absent metadata
+// headers from the feed; display text and links still go through the clients'
+// normal decoding and validation. Routing and migration hints have their own rules.
+func applySubscriptionBodyMetadata(headers map[string]string, response http.Header, body string) {
+	input, err := NormalizeClientInput(body)
+	if err != nil {
+		return
+	}
+	for line := range strings.SplitSeq(input.Text, "\n") {
+		comment, ok := strings.CutPrefix(strings.TrimSpace(line), "#")
+		if !ok {
+			continue
+		}
+		split := strings.IndexAny(comment, ": \t")
+		if split < 0 {
+			continue
+		}
+		key := strings.ToLower(comment[:split])
+		switch key {
+		case "profile-title", "profile-update-interval", "subscription-userinfo", "support-url", "announce":
+		default:
+			continue
+		}
+		if _, supplied := response[http.CanonicalHeaderKey(key)]; supplied {
+			continue
+		}
+		value := strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(comment[split:]), ":"))
+		if len(value) > 0 && len(value) <= 16*1024 && strings.IndexFunc(value, unicode.IsControl) == -1 {
+			if _, present := headers[key]; !present {
+				headers[key] = value
+			}
+		}
+	}
 }
 
 // happEncrypted reports a feed that Happ decrypts: an Encrypt-Tag header and a key parameter in

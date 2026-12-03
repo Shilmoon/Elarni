@@ -692,6 +692,46 @@ func TestSubscriptionFallbackKeepsTokenAndRequiresOrderedApproval(t *testing.T) 
 	}
 }
 
+func TestSubscriptionMetadataFallsBackToBodyComments(t *testing.T) {
+	for _, encoded := range []bool{false, true} {
+		t.Run(strconv.FormatBool(encoded), func(t *testing.T) {
+			body := "\ufeff#profile-title: base64:VGl0bGU=\r\n" +
+				"#profile-update-interval 12\r\n#subscription-userinfo: upload=1; total=3\r\n" +
+				"#support-url: https://support.example.test/\r\n#announce: Body announcement\r\n" +
+				"#routing: extra\r\n#new-url: https://other.example.test/\r\n"
+			if encoded {
+				body = base64.StdEncoding.EncodeToString([]byte(body))
+			}
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.Header().Set("Announce", "Header announcement")
+				w.Header().Set("Support-Url", "")
+				_, _ = io.WriteString(w, body)
+			}))
+			defer server.Close()
+			value, err := FetchSubscription(context.Background(), SubscriptionFetchRequest{
+				URL: server.URL, ApprovedChain: []string{approvalFingerprint(server.URL, []string{"cleartext_http", "loopback_target"})},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			response := value.(map[string]any)
+			headers, ok := response["headers"].(map[string]string)
+			if !ok || response["body"] != body {
+				t.Fatalf("unexpected response: %v", response)
+			}
+			for key, want := range map[string]string{
+				"announce": "Header announcement", "profile-title": "base64:VGl0bGU=",
+				"profile-update-interval": "12", "subscription-userinfo": "upload=1; total=3",
+				"support-url": "", "routing": "", "new-url": "",
+			} {
+				if got := headers[key]; got != want {
+					t.Errorf("%s = %q, want %q", key, got, want)
+				}
+			}
+		})
+	}
+}
+
 func TestSubscriptionFallbackStopsForRemovedSubscriptions(t *testing.T) {
 	for _, status := range []int{404, 410} {
 		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(status) }))
