@@ -53,10 +53,14 @@ type upstream struct {
 	*quic.Client
 	sockets *socketDialer
 	cancel  context.CancelFunc
+	// backoff spaces the client's handshakes after failed ones (see open). Each upstream has its
+	// own: the first handshake after a socket path change starts at once.
+	backoff *internet.RedialBackoff
 }
 
 func (u *upstream) close() {
 	u.cancel()
+	u.backoff.Reset() // the flows waiting to dial learn at once that it is closed
 	u.CloseWithError(os.ErrClosed)
 	u.sockets.Close()
 }
@@ -86,14 +90,14 @@ func NewClient(ctx context.Context, config *ClientConfig) (*Client, error) {
 }
 
 // initialize keeps shared offers owned by this outbound, never by one stream.
-func (c *Client) initialize(ctx context.Context, dialer internet.Dialer) (*quic.Client, error) {
+func (c *Client) initialize(ctx context.Context, dialer internet.Dialer) (*upstream, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.closed {
 		return nil, os.ErrClosed
 	}
 	if c.current != nil {
-		return c.current.Client, nil
+		return c.current, nil
 	}
 	if c.unwatch == nil {
 		moves, done := make(chan struct{}, 1), make(chan struct{})
@@ -121,8 +125,9 @@ func (c *Client) initialize(ctx context.Context, dialer internet.Dialer) (*quic.
 	var id [16]byte
 	copy(id[:], c.config.Uuid)
 	sockets := &socketDialer{sockopt: c.stream.SocketSettings, sockets: make(map[*ownedSocket]struct{})}
+	backoff := &internet.RedialBackoff{}
 	client, err := quic.NewClient(quic.ClientOptions{Context: ownerCtx, Dialer: sockets,
-		ServerAddress: M.ParseSocksaddr(destination.NetAddr()), TLSConfig: &tlsAdapter{config: tlsConfig, timeout: handshakeTimeout},
+		ServerAddress: M.ParseSocksaddr(destination.NetAddr()), TLSConfig: &tlsAdapter{config: tlsConfig, timeout: handshakeTimeout, backoff: backoff},
 		UUID: id, Password: c.config.Password, CongestionControl: c.config.CongestionControl,
 		UDPStream: c.config.UdpStream, Heartbeat: time.Duration(c.config.Heartbeat), ZeroRTTHandshake: c.config.ZeroRttHandshake,
 		QUICOptions: clientQUICOptions})
@@ -130,8 +135,8 @@ func (c *Client) initialize(ctx context.Context, dialer internet.Dialer) (*quic.
 		cancel()
 		return nil, errors.New("invalid TUIC options")
 	}
-	c.current = &upstream{Client: client, sockets: sockets, cancel: cancel}
-	return client, nil
+	c.current = &upstream{Client: client, sockets: sockets, cancel: cancel, backoff: backoff}
+	return c.current, nil
 }
 
 // moved hands new flows to a new connection and checks the old ones that still carry flows: one
@@ -164,6 +169,8 @@ func (c *Client) moved() {
 		u.check()
 	}
 	if old != nil {
+		// the flows waiting for its next handshake take the new upstream's, which starts at once
+		old.backoff.Reset()
 		old.SetKeepIdleConnections(false)
 		// a dial that finished meanwhile has no flow left
 		time.AfterFunc(probeBound, old.CloseIdleConnections)
@@ -206,13 +213,29 @@ func (c *Client) listenUDP(ctx context.Context, dialer internet.Dialer) (conn ne
 }
 
 // open runs flow on the connection new flows take. While that one cannot dial, it runs it on a
-// retired connection (see fallback).
+// retired connection (see fallback). After a failed handshake the next one waits for its step
+// (internet.RedialBackoff): meanwhile a flow takes a retired connection at once if one is usable,
+// else waits within its own deadline. The flows still waiting when the step ends share
+// sing-quic's one dial, whose handshake gets its whole timeout from then; a wait whose flows all
+// gave up dials nothing.
 func (c *Client) open(ctx context.Context, dialer internet.Dialer, flow func(*quic.Client) error) error {
-	client, err := c.initialize(ctx, dialer)
+	u, err := c.initialize(ctx, dialer)
 	if err != nil {
 		return err
 	}
-	if err = flow(client); err == nil {
+	for u.backoff.Waiting() {
+		if retired := c.fallback(ctx); retired != nil && flow(retired.Client) == nil {
+			return nil
+		}
+		if err := u.backoff.Wait(ctx); err != nil {
+			return err
+		}
+		// a socket path change ends the wait: the handshake goes on the new path
+		if u, err = c.initialize(ctx, dialer); err != nil {
+			return err
+		}
+	}
+	if err = flow(u.Client); err == nil {
 		return nil
 	}
 	if retired := c.fallback(ctx); retired == nil || flow(retired.Client) != nil {
@@ -676,6 +699,9 @@ var clientQUICOptions = qtls.QUICOptions{ConnectionReceiveWindow: 16 << 20}
 type tlsAdapter struct {
 	config  *tls.Config
 	timeout time.Duration
+	// backoff, when set, learns how each handshake ended (see open). sing-quic dials every
+	// connection of its client through Dial, one at a time.
+	backoff *internet.RedialBackoff
 }
 
 func (c *tlsAdapter) ServerName() string                    { return c.config.ServerName }
@@ -687,13 +713,14 @@ func (c *tlsAdapter) SetHandshakeTimeout(t time.Duration)   { c.timeout = t }
 func (c *tlsAdapter) STDConfig() (*tls.Config, error)       { return c.config, nil }
 func (c *tlsAdapter) Client(conn net.Conn) (ST.Conn, error) { return tls.Client(conn, c.config), nil }
 func (c *tlsAdapter) Clone() ST.Config {
-	return &tlsAdapter{config: c.config.Clone(), timeout: c.timeout}
+	return &tlsAdapter{config: c.config.Clone(), timeout: c.timeout, backoff: c.backoff}
 }
 
 var _ qtls.Config = (*tlsAdapter)(nil)
 
 // Dial runs the QUIC handshake over conn as sing-quic does for any other TLS config; over a
-// candidateSocket it races the addresses of the server name within the handshake timeout.
+// candidateSocket it races the addresses of the server name within the handshake timeout. The
+// whole attempt, every address of the race, is one handshake for the back-off.
 func (c *tlsAdapter) Dial(ctx context.Context, conn net.Conn, config *quicgo.Config) (*quicgo.Conn, error) {
 	return c.dial(ctx, conn, config, quicgo.DialConn)
 }
@@ -704,6 +731,42 @@ func (c *tlsAdapter) DialEarly(ctx context.Context, conn net.Conn, config *quicg
 }
 
 func (c *tlsAdapter) dial(ctx context.Context, conn net.Conn, config *quicgo.Config, dial func(context.Context, net.Conn, *tls.Config, *quicgo.Config) (*quicgo.Conn, error)) (*quicgo.Conn, error) {
+	quicConn, err := c.handshake(ctx, conn, config, dial)
+	if c.backoff != nil {
+		c.settle(quicConn, err)
+	}
+	return quicConn, err
+}
+
+// settle tells the back-off how a handshake ended. A 0-RTT dial returns before the server
+// answered: it is a working one only once the server did.
+func (c *tlsAdapter) settle(conn *quicgo.Conn, err error) {
+	if err != nil {
+		c.backoff.Failed()
+		return
+	}
+	select {
+	case <-conn.HandshakeComplete():
+		c.backoff.Reset()
+		return
+	default:
+	}
+	go func() {
+		select {
+		case <-conn.HandshakeComplete():
+			c.backoff.Reset()
+		case <-conn.Context().Done():
+			select {
+			case <-conn.HandshakeComplete():
+				c.backoff.Reset()
+			default:
+				c.backoff.Failed()
+			}
+		}
+	}()
+}
+
+func (c *tlsAdapter) handshake(ctx context.Context, conn net.Conn, config *quicgo.Config, dial func(context.Context, net.Conn, *tls.Config, *quicgo.Config) (*quicgo.Conn, error)) (*quicgo.Conn, error) {
 	socket, ok := conn.(*candidateSocket)
 	if !ok {
 		return dial(ctx, conn, c.config, config)

@@ -43,6 +43,7 @@ type client struct {
 	dialing *dialing      // the dial that callers without a connection share
 	retired []*connection // from before a socket path change, kept for their streams
 	moves   int           // socket path changes so far
+	backoff internet.RedialBackoff
 }
 
 // connection is one QUIC connection of a client.
@@ -306,44 +307,60 @@ func (c *client) unlock() {
 }
 
 // connection returns the connection new streams open on. Concurrent callers share one dial,
-// which neither caller's cancellation ends.
+// which neither caller's cancellation ends. After a failed dial the next one waits for its step
+// (internet.RedialBackoff): meanwhile a caller takes a retired connection at once if one is
+// usable (see fallback), else waits within its own deadline, and the callers still waiting when
+// the step ends share the next dial, which gets its whole budget from then. A wait whose callers
+// all gave up dials nothing.
 func (c *client) connection(ctx context.Context) (*connection, error) {
-	select {
-	case <-ctx.Done():
-		return nil, ctx.Err()
-	case c.lock <- struct{}{}:
-	}
-	if c.forced {
-		c.unlock()
-		return nil, errors.New("client is closed")
-	}
-	if c.current != nil && !c.current.active() {
-		c.current.close()
-		c.current = nil
-	}
-	if conn := c.current; conn != nil {
-		c.unlock()
-		return conn, nil
-	}
-	d := c.dialing
-	if d == nil || d.moves != c.moves { // one from before a path change keeps only its callers
-		budget := dialTimeout
-		dialCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), budget)
-		d = &dialing{done: make(chan struct{}), cancel: cancel, moves: c.moves}
-		c.dialing = d
-		go c.complete(dialCtx, d, budget)
-	}
-	c.unlock()
-	select {
-	case <-d.done:
-		if d.err != nil {
-			if conn := c.fallback(ctx); conn != nil {
-				return conn, nil
-			}
+	for {
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case c.lock <- struct{}{}:
 		}
-		return d.conn, d.err
-	case <-ctx.Done():
-		return nil, ctx.Err()
+		if c.forced {
+			c.unlock()
+			return nil, errors.New("client is closed")
+		}
+		if c.current != nil && !c.current.active() {
+			c.current.close()
+			c.current = nil
+		}
+		if conn := c.current; conn != nil {
+			c.unlock()
+			return conn, nil
+		}
+		d := c.dialing
+		if d == nil || d.moves != c.moves { // one from before a path change keeps only its callers
+			if c.backoff.Waiting() {
+				c.unlock()
+				if conn := c.fallback(ctx); conn != nil {
+					return conn, nil
+				}
+				if err := c.backoff.Wait(ctx); err != nil {
+					return nil, err
+				}
+				continue
+			}
+			budget := dialTimeout
+			dialCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), budget)
+			d = &dialing{done: make(chan struct{}), cancel: cancel, moves: c.moves}
+			c.dialing = d
+			go c.complete(dialCtx, d, budget)
+		}
+		c.unlock()
+		select {
+		case <-d.done:
+			if d.err != nil {
+				if conn := c.fallback(ctx); conn != nil {
+					return conn, nil
+				}
+			}
+			return d.conn, d.err
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
 	}
 }
 
@@ -384,10 +401,19 @@ func (c *client) fallback(ctx context.Context) *connection {
 	return nil
 }
 
+// complete dials for d. A failed dial, a refused password too (the next dial would be refused as
+// well), holds the next one back by its step; one that succeeded ends the steps.
 func (c *client) complete(ctx context.Context, d *dialing, budget time.Duration) {
 	conn, err := c.dial(ctx, budget)
 	d.cancel()
 	c.lock <- struct{}{}
+	if d.moves == c.moves && !c.forced { // a dial from before a path change tells nothing of the new path
+		if err != nil {
+			c.backoff.Failed()
+		} else {
+			c.backoff.Reset()
+		}
+	}
 	switch {
 	case err != nil:
 	case c.forced:
@@ -442,9 +468,12 @@ func (c *client) udp(ctx context.Context) (stat.Connection, error) {
 
 // moved retires the connection new streams open on, after the socket path changed, and checks again
 // the retired ones that still carry flows: a path that answered after one change may be dead after the next.
+// The wait after failed dials ends: the server may answer on the new path, and the callers waiting
+// share a dial there with those after the change.
 func (c *client) moved() {
 	c.lock <- struct{}{}
 	c.moves++
+	c.backoff.Reset()
 	for _, conn := range c.retired {
 		if conn.active() && !conn.idle() {
 			conn.check()
@@ -473,6 +502,7 @@ func (c *client) clean(force bool) {
 		if c.dialing != nil {
 			c.dialing.cancel()
 		}
+		c.backoff.Reset() // the callers waiting to dial learn at once that the client is closed
 	}
 	if c.current != nil && (force || !c.current.active()) {
 		c.current.close()
