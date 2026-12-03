@@ -58,12 +58,17 @@ type connection struct {
 	watch     internet.CarrierWatch      // its check after network changes
 }
 
+// dialing is the dial that callers without a connection share. After a failed dial the next one
+// waits for the step (internet.RedialBackoff): its callers wait with it, the first of them still
+// waiting when the step ends starts it, and every one gets its result.
 type dialing struct {
-	done   chan struct{}
-	cancel context.CancelFunc
-	moves  int
-	conn   *connection
-	err    error
+	done    chan struct{}
+	cancel  context.CancelFunc // set once it started
+	moves   int
+	started bool
+	waiters int // callers waiting for the step to end
+	conn    *connection
+	err     error
 }
 
 // dialTimeout bounds a dial with its auth request; the server's reply may never come.
@@ -308,59 +313,106 @@ func (c *client) unlock() {
 
 // connection returns the connection new streams open on. Concurrent callers share one dial,
 // which neither caller's cancellation ends. After a failed dial the next one waits for its step
-// (internet.RedialBackoff): meanwhile a caller takes a retired connection at once if one is
-// usable (see fallback), else waits within its own deadline, and the callers still waiting when
-// the step ends share the next dial, which gets its whole budget from then. A wait whose callers
-// all gave up dials nothing.
+// (see waitForStep); a caller that gave up starts no dial.
 func (c *client) connection(ctx context.Context) (*connection, error) {
-	for {
-		select {
-		case <-ctx.Done():
-			return nil, ctx.Err()
-		case c.lock <- struct{}{}:
-		}
-		if c.forced {
-			c.unlock()
-			return nil, errors.New("client is closed")
-		}
-		if c.current != nil && !c.current.active() {
-			c.current.close()
-			c.current = nil
-		}
-		if conn := c.current; conn != nil {
-			c.unlock()
-			return conn, nil
-		}
-		d := c.dialing
-		if d == nil || d.moves != c.moves { // one from before a path change keeps only its callers
-			if c.backoff.Waiting() {
-				c.unlock()
-				if conn := c.fallback(ctx); conn != nil {
-					return conn, nil
-				}
-				if err := c.backoff.Wait(ctx); err != nil {
-					return nil, err
-				}
-				continue
-			}
-			budget := dialTimeout
-			dialCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), budget)
-			d = &dialing{done: make(chan struct{}), cancel: cancel, moves: c.moves}
-			c.dialing = d
-			go c.complete(dialCtx, d, budget)
-		}
+	select {
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	case c.lock <- struct{}{}:
+	}
+	if err := ctx.Err(); err != nil { // the lock can be had after the caller gave up
 		c.unlock()
-		select {
-		case <-d.done:
-			if d.err != nil {
-				if conn := c.fallback(ctx); conn != nil {
-					return conn, nil
-				}
-			}
-			return d.conn, d.err
-		case <-ctx.Done():
-			return nil, ctx.Err()
+		return nil, err
+	}
+	if c.forced {
+		c.unlock()
+		return nil, errors.New("client is closed")
+	}
+	if c.current != nil && !c.current.active() {
+		c.current.close()
+		c.current = nil
+	}
+	if conn := c.current; conn != nil {
+		c.unlock()
+		return conn, nil
+	}
+	d := c.dialing
+	if d == nil || d.moves != c.moves { // one from before a path change keeps only its callers
+		d = &dialing{done: make(chan struct{}), moves: c.moves}
+		c.dialing = d
+	}
+	if !d.started {
+		if over, running := c.backoff.Step(); running {
+			return c.waitForStep(ctx, d, over)
 		}
+		c.start(ctx, d)
+	}
+	c.unlock()
+	return c.await(ctx, d)
+}
+
+// waitForStep waits, with c locked, for d, the dial after the step that runs. Meanwhile the
+// caller takes a retired connection at once if one is usable (see fallback), but no longer than
+// the step: then it joins the dial. The first caller still waiting when the step ends starts d,
+// which gets its whole budget from then, and every caller of d gets d's result, also one that
+// came back from asking a retired connection after d had failed. A step whose callers all gave
+// up ends without a dial.
+func (c *client) waitForStep(ctx context.Context, d *dialing, over <-chan struct{}) (*connection, error) {
+	d.waiters++
+	c.unlock()
+	asking, stop := internet.ContextUntil(ctx, over)
+	conn := c.fallback(asking)
+	stop()
+	if conn == nil {
+		select {
+		case <-over:
+		case <-d.done:
+		case <-ctx.Done():
+		}
+	}
+	c.lock <- struct{}{}
+	d.waiters--
+	leaving := conn != nil || ctx.Err() != nil || c.forced
+	if leaving && !d.started && d.waiters == 0 && c.dialing == d {
+		c.dialing = nil
+	}
+	switch {
+	case conn != nil:
+		c.unlock()
+		return conn, nil
+	case ctx.Err() != nil:
+		c.unlock()
+		return nil, ctx.Err()
+	case c.forced:
+		c.unlock()
+		return nil, errors.New("client is closed")
+	case !d.started: // the step ended, or a path change ended it and d dials on the new path
+		c.start(ctx, d)
+	}
+	c.unlock()
+	return c.await(ctx, d)
+}
+
+// start starts d, with c locked.
+func (c *client) start(ctx context.Context, d *dialing) {
+	budget := dialTimeout
+	dialCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), budget)
+	d.started, d.cancel = true, cancel
+	go c.complete(dialCtx, d, budget)
+}
+
+// await returns the result of d, or a retired connection if d failed (see fallback).
+func (c *client) await(ctx context.Context, d *dialing) (*connection, error) {
+	select {
+	case <-d.done:
+		if d.err != nil {
+			if conn := c.fallback(ctx); conn != nil {
+				return conn, nil
+			}
+		}
+		return d.conn, d.err
+	case <-ctx.Done():
+		return nil, ctx.Err()
 	}
 }
 
@@ -473,6 +525,9 @@ func (c *client) udp(ctx context.Context) (stat.Connection, error) {
 func (c *client) moved() {
 	c.lock <- struct{}{}
 	c.moves++
+	if d := c.dialing; d != nil && !d.started { // it has sent nothing yet: it dials on the new path
+		d.moves = c.moves
+	}
 	c.backoff.Reset()
 	for _, conn := range c.retired {
 		if conn.active() && !conn.idle() {
@@ -499,7 +554,7 @@ func (c *client) clean(force bool) {
 	defer c.unlock()
 	if force {
 		c.forced = true
-		if c.dialing != nil {
+		if c.dialing != nil && c.dialing.started {
 			c.dialing.cancel()
 		}
 		c.backoff.Reset() // the callers waiting to dial learn at once that the client is closed

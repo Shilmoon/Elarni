@@ -2,6 +2,7 @@ package hysteria
 
 import (
 	"context"
+	"encoding/binary"
 	"errors"
 	"net"
 	"slices"
@@ -12,6 +13,8 @@ import (
 	"time"
 
 	xnet "github.com/xtls/xray-core/common/net"
+	"github.com/xtls/xray-core/features/dns"
+	"github.com/xtls/xray-core/features/outbound"
 	"github.com/xtls/xray-core/transport/internet"
 	"github.com/xtls/xray-core/transport/internet/stat"
 	"github.com/xtls/xray-core/transport/internet/tls"
@@ -24,13 +27,30 @@ import (
 // slack is how much later than its step a dial may start on a loaded machine.
 const slack = 150 * time.Millisecond
 
-// dialLog stands between a client and a server, records when each dial's first datagram
-// arrives (each dial opens a socket of its own), and drops every datagram while cut.
+// dialLog stands between a client and a server, records when each dial's first Initial packet
+// arrives, and drops every datagram while cut. A dial is told by the connection ID its first
+// Initial packet is sent to, which a client picks anew for each connection (a source port can
+// come back); the ID the server gives the client later is not a new dial.
 type dialLog struct {
 	net.PacketConn
 	cut    atomic.Bool
 	mu     sync.Mutex
 	starts []time.Time
+}
+
+// quicIDs returns the destination and source connection IDs of a QUIC long-header packet, and
+// whether it is an Initial one.
+func quicIDs(p []byte) (dcid, scid string, initial, ok bool) {
+	if len(p) < 7 || p[0]&0x80 == 0 {
+		return "", "", false, false
+	}
+	version := binary.BigEndian.Uint32(p[1:5])
+	kind := p[0] & 0x30 >> 4
+	n := int(p[5])
+	if len(p) < 7+n || len(p) < 7+n+int(p[6+n]) {
+		return "", "", false, false
+	}
+	return string(p[6 : 6+n]), string(p[7+n : 7+n+int(p[6+n])]), version == 1 && kind == 0 || version == 0x6b3343cf && kind == 1, true
 }
 
 func newDialLog(t *testing.T, server net.Addr) *dialLog {
@@ -41,7 +61,7 @@ func newDialLog(t *testing.T, server net.Addr) *dialLog {
 	t.Cleanup(func() { socket.Close() })
 	l := &dialLog{PacketConn: socket}
 	go func() {
-		seen := map[string]bool{}
+		seen := map[string]bool{} // connection IDs of dials and those the server gave
 		var client net.Addr
 		packet := make([]byte, 65535)
 		for {
@@ -52,9 +72,13 @@ func newDialLog(t *testing.T, server net.Addr) *dialLog {
 			to := server
 			if from.String() == server.String() {
 				to = client
+				if _, scid, _, ok := quicIDs(packet[:n]); ok {
+					seen[scid] = true
+				}
 			} else {
-				if !seen[from.String()] {
-					seen[from.String()] = true
+				// a client's first Initial goes to an ID of its own choice, at least 8 bytes long
+				if dcid, _, initial, ok := quicIDs(packet[:n]); ok && initial && len(dcid) >= 8 && !seen[dcid] {
+					seen[dcid] = true
 					l.mu.Lock()
 					l.starts = append(l.starts, time.Now())
 					l.mu.Unlock()
@@ -135,7 +159,7 @@ func TestRedialsAfterFailedDialsWaitLongerEachTime(t *testing.T) {
 		if err := flow(log.dest(), settings, 3*time.Second); err == nil || !strings.Contains(err.Error(), "auth failed") {
 			t.Fatalf("a dial with a wrong password gave %v", err)
 		}
-		failed = append(failed, time.Now())
+		failed = append(failed, pooled(t, log.dest(), settings).backoff.LastFailure())
 	}
 	starts := log.dials()
 	if len(starts) != 5 {
@@ -146,7 +170,7 @@ func TestRedialsAfterFailedDialsWaitLongerEachTime(t *testing.T) {
 	}
 	for i := 1; i < len(starts); i++ {
 		step := steps[min(i-1, len(steps)-1)]
-		if gap := starts[i].Sub(failed[i-1]); gap < step-10*time.Millisecond || gap > step+slack {
+		if gap := starts[i].Sub(failed[i-1]); gap < step || gap > step+slack {
 			t.Errorf("dial %d started %v after the failure before it, step %v", i+1, gap, step)
 		}
 	}
@@ -165,7 +189,7 @@ func TestFlowsDuringTheRedialWaitShareOneDial(t *testing.T) {
 	if err := flow(log.dest(), settings, 3*time.Second); err == nil {
 		t.Fatal("dialed a server that never answers")
 	}
-	failed := time.Now()
+	failed := pooled(t, log.dest(), settings).backoff.LastFailure()
 	log.cut.Store(false) // the server is back
 	results := make(chan error, 3)
 	for range 3 {
@@ -180,7 +204,7 @@ func TestFlowsDuringTheRedialWaitShareOneDial(t *testing.T) {
 	if len(starts) != 2 {
 		t.Fatalf("3 flows during the wait made %d dials, want 1", len(starts)-1)
 	}
-	if gap := starts[1].Sub(failed); gap < step-10*time.Millisecond || gap > step+slack {
+	if gap := starts[1].Sub(failed); gap < step || gap > step+slack {
 		t.Errorf("the dial started %v after the failure, step %v", gap, step)
 	}
 }
@@ -341,7 +365,7 @@ func TestSuccessfulDialEndsTheRedialSteps(t *testing.T) {
 	if err := flow(log.dest(), settings, 3*time.Second); err == nil {
 		t.Fatal("dialed a server that never answers")
 	}
-	failed := time.Now()
+	failed := pooled(t, log.dest(), settings).backoff.LastFailure()
 	if err := flow(log.dest(), settings, 3*time.Second); err == nil {
 		t.Fatal("dialed a server that never answers")
 	}
@@ -352,7 +376,126 @@ func TestSuccessfulDialEndsTheRedialSteps(t *testing.T) {
 	if late := starts[2].Sub(issued); late > slack {
 		t.Errorf("the dial after a lost connection started %v after its flow", late)
 	}
-	if gap := starts[3].Sub(failed); gap < steps[0]-10*time.Millisecond || gap > steps[0]+slack {
+	if gap := starts[3].Sub(failed); gap < steps[0] || gap > steps[0]+slack {
 		t.Errorf("the dial after the next failure started %v after it, want the first step %v", gap, steps[0])
+	}
+}
+
+// failingNames is the core's DNS when every lookup fails at once; it counts them.
+type failingNames struct{ asked atomic.Int32 }
+
+func (*failingNames) Type() interface{} { return dns.ClientType() }
+func (*failingNames) Start() error      { return nil }
+func (*failingNames) Close() error      { return nil }
+func (n *failingNames) LookupIP(string, dns.IPOption) ([]net.IP, uint32, error) {
+	n.asked.Add(1)
+	return nil, 0, errors.New("no such name")
+}
+
+// redirect points the fresh dials of c, a pooled client, at dest with the password "p".
+func redirect(c *client, dest xnet.Destination, sockopt *internet.SocketConfig) {
+	c.dest, c.config, c.socketConfig = dest, &Config{Auth: "p"}, sockopt
+	c.tlsConfig = (&tls.Config{ServerName: "localhost", AllowInsecure: true}).GetTLSConfig(tls.WithDestination(dest))
+}
+
+// A flow during the wait after a failed dial first asks the connection from before a path
+// change, whose check may wait for its verdict much longer than the step (here its PING cannot
+// go out, and the check gives up after probeBound). It waited for that verdict past its
+// deadline, while the step had ended and the server was back; it now joins the fresh dial when
+// the step ends.
+func TestStepEndInterruptsTheFallbackWait(t *testing.T) {
+	defer func(d time.Duration) { dialTimeout = d }(dialTimeout)
+	dialTimeout = 100 * time.Millisecond
+	t.Cleanup(internet.SetRedialSteps(100 * time.Millisecond))
+	log := newDialLog(t, redialServer(t))
+	r := newRelay(t, echoServer(t).Addr())
+	c := pooledClient(t, r)
+	redirect(c, log.dest(), nil)
+	r.holdSends(t)    // its check's PING cannot go out
+	r.cut.Store(true) // and nothing comes back that could count as an answer
+	old := retired(t, c)
+	log.cut.Store(true)
+	first, cancel := context.WithTimeout(context.Background(), 150*time.Millisecond)
+	defer cancel()
+	if stream, err := c.tcp(first); err == nil { // its dial fails and starts the step
+		stream.Close()
+		t.Fatal("dialed a server that never answers")
+	}
+	log.cut.Store(false)
+	// the step ends about 50 ms from now, the check's verdict about 450 ms from now
+	ctx, cancel := context.WithTimeout(context.Background(), 250*time.Millisecond)
+	defer cancel()
+	stream, err := c.tcp(ctx)
+	if err != nil {
+		t.Fatalf("a flow during the wait did not take the fresh dial after the step: %v", err)
+	}
+	defer stream.Close()
+	if n := old.streams.Load(); n != 0 {
+		t.Fatalf("the flow went to the old connection (%d streams there)", n)
+	}
+	if n := len(log.dials()); n != 2 {
+		t.Errorf("%d dials, want the failed one and the one after the step", n)
+	}
+}
+
+// The flows that wait for one step share the dial after it, also when that dial fails at once (a
+// lookup that fails): each woke and looked again, and one that came after the dial had failed
+// found the next step and waited through it until its deadline instead of getting the error.
+func TestFlowsOfOneStepShareARetryThatFailsAtOnce(t *testing.T) {
+	t.Cleanup(internet.SetRedialSteps(300*time.Millisecond, 5*time.Second))
+	names := &failingNames{}
+	base := internet.ContextWithSystemDialerFeatures(context.Background(), func() (dns.Client, outbound.Manager) { return names, nil })
+	c := pooledClient(t, newRelay(t, echoServer(t).Addr()))
+	c.lock <- struct{}{}
+	c.current.close() // a client without a connection, whose dials go to a name with no address
+	c.current = nil
+	c.unlock()
+	redirect(c, xnet.UDPDestination(xnet.DomainAddress("redial-fail.test"), 443), &internet.SocketConfig{DomainStrategy: internet.DomainStrategy_FORCE_IP})
+	first, cancel := context.WithTimeout(base, time.Second)
+	defer cancel()
+	if stream, err := c.tcp(first); err == nil { // its lookup fails and starts the step
+		stream.Close()
+		t.Fatal("dialed a name that has no address")
+	}
+	results := make(chan error, 20)
+	for range 20 {
+		go func() {
+			ctx, cancel := context.WithTimeout(base, 2*time.Second)
+			defer cancel()
+			stream, err := c.tcp(ctx)
+			if err == nil {
+				stream.Close()
+			}
+			results <- err
+		}()
+	}
+	for range 20 {
+		if err := <-results; err == nil || !strings.Contains(err.Error(), "no such name") {
+			t.Errorf("a flow of the step gave %v, want the failed lookup", err)
+		}
+	}
+	if n := names.asked.Load(); n != 2 {
+		t.Errorf("%d lookups, want the first and the one after the step", n)
+	}
+}
+
+// A flow that gave up starts no dial: the client's lock could be taken although the flow's
+// context had ended, and the dial went out with nobody to take it.
+func TestAFlowThatGaveUpStartsNoDial(t *testing.T) {
+	log := newDialLog(t, redialServer(t))
+	settings := redialClient(t, "p")
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	for range 50 {
+		if _, err := Dial(ctx, log.dest(), settings); !errors.Is(err, context.Canceled) {
+			t.Fatalf("a flow that gave up got %v", err)
+		}
+	}
+	c := pooled(t, log.dest(), settings)
+	c.lock <- struct{}{}
+	d := c.dialing
+	c.unlock()
+	if d != nil {
+		t.Fatal("a flow that gave up started a dial")
 	}
 }

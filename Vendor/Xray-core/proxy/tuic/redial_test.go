@@ -2,15 +2,20 @@ package tuic
 
 import (
 	"context"
+	"encoding/binary"
 	"errors"
 	"net"
 	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	quic "github.com/sagernet/sing-quic/tuic"
 	xnet "github.com/xtls/xray-core/common/net"
+	"github.com/xtls/xray-core/features/dns"
+	"github.com/xtls/xray-core/features/outbound"
 	"github.com/xtls/xray-core/transport/internet"
 	xTLS "github.com/xtls/xray-core/transport/internet/tls"
 )
@@ -23,12 +28,30 @@ import (
 const slack = 150 * time.Millisecond
 
 // handshakeLog stands between a client and a server, records when each handshake's first
-// datagram arrives (each opens a socket of its own), and drops every datagram while cut.
+// Initial packet arrives, and drops every datagram while cut. A handshake is told by the
+// connection ID its first Initial packet is sent to, which a client picks anew for each
+// connection (a source port can come back); the ID the server gives the client later is not a
+// new handshake.
 type handshakeLog struct {
 	net.PacketConn
 	cut    atomic.Bool
 	mu     sync.Mutex
 	starts []time.Time
+}
+
+// quicIDs returns the destination and source connection IDs of a QUIC long-header packet, and
+// whether it is an Initial one.
+func quicIDs(p []byte) (dcid, scid string, initial, ok bool) {
+	if len(p) < 7 || p[0]&0x80 == 0 {
+		return "", "", false, false
+	}
+	version := binary.BigEndian.Uint32(p[1:5])
+	kind := p[0] & 0x30 >> 4
+	n := int(p[5])
+	if len(p) < 7+n || len(p) < 7+n+int(p[6+n]) {
+		return "", "", false, false
+	}
+	return string(p[6 : 6+n]), string(p[7+n : 7+n+int(p[6+n])]), version == 1 && kind == 0 || version == 0x6b3343cf && kind == 1, true
 }
 
 func newHandshakeLog(t *testing.T, server net.Addr) *handshakeLog {
@@ -39,7 +62,7 @@ func newHandshakeLog(t *testing.T, server net.Addr) *handshakeLog {
 	t.Cleanup(func() { socket.Close() })
 	l := &handshakeLog{PacketConn: socket}
 	go func() {
-		seen := map[string]bool{}
+		seen := map[string]bool{} // connection IDs of handshakes and those the server gave
 		var client net.Addr
 		packet := make([]byte, 65535)
 		for {
@@ -50,9 +73,13 @@ func newHandshakeLog(t *testing.T, server net.Addr) *handshakeLog {
 			to := server
 			if from.String() == server.String() {
 				to = client
+				if _, scid, _, ok := quicIDs(packet[:n]); ok {
+					seen[scid] = true
+				}
 			} else {
-				if !seen[from.String()] {
-					seen[from.String()] = true
+				// a client's first Initial goes to an ID of its own choice, at least 8 bytes long
+				if dcid, _, initial, ok := quicIDs(packet[:n]); ok && initial && len(dcid) >= 8 && !seen[dcid] {
+					seen[dcid] = true
 					l.mu.Lock()
 					l.starts = append(l.starts, time.Now())
 					l.mu.Unlock()
@@ -107,6 +134,11 @@ func movedOff(t *testing.T, c *Client) {
 	}
 }
 
+// lastFailure is when the failed handshake the next one waits after was recorded.
+func (u *upstream) lastFailure() time.Time {
+	return u.handshakes.LastFailure()
+}
+
 func (c *Client) currentUpstream() *upstream {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -129,7 +161,7 @@ func TestHandshakesAfterFailuresWaitLongerEachTime(t *testing.T) {
 		if err := redialFlow(c, 3*time.Second); err == nil {
 			t.Fatal("connected to a server that never answers")
 		}
-		failed = append(failed, time.Now())
+		failed = append(failed, c.currentUpstream().lastFailure())
 	}
 	starts := log.handshakes()
 	if len(starts) != 5 {
@@ -140,7 +172,7 @@ func TestHandshakesAfterFailuresWaitLongerEachTime(t *testing.T) {
 	}
 	for i := 1; i < len(starts); i++ {
 		step := steps[min(i-1, len(steps)-1)]
-		if gap := starts[i].Sub(failed[i-1]); gap < step-10*time.Millisecond || gap > step+slack {
+		if gap := starts[i].Sub(failed[i-1]); gap < step || gap > step+slack {
 			t.Errorf("handshake %d started %v after the failure before it, step %v", i+1, gap, step)
 		}
 	}
@@ -159,7 +191,7 @@ func TestFlowsDuringTheHandshakeWaitShareOneHandshake(t *testing.T) {
 	if err := redialFlow(c, 3*time.Second); err == nil {
 		t.Fatal("connected to a server that never answers")
 	}
-	failed := time.Now()
+	failed := c.currentUpstream().lastFailure()
 	log.cut.Store(false) // the server is back
 	results := make(chan error, 3)
 	for range 3 {
@@ -174,7 +206,7 @@ func TestFlowsDuringTheHandshakeWaitShareOneHandshake(t *testing.T) {
 	if len(starts) != 2 {
 		t.Fatalf("3 flows during the wait made %d handshakes, want 1", len(starts)-1)
 	}
-	if gap := starts[1].Sub(failed); gap < step-10*time.Millisecond || gap > step+slack {
+	if gap := starts[1].Sub(failed); gap < step || gap > step+slack {
 		t.Errorf("the handshake started %v after the failure, step %v", gap, step)
 	}
 }
@@ -335,7 +367,7 @@ func TestSuccessfulHandshakeEndsTheSteps(t *testing.T) {
 	if err := redialFlow(c, 3*time.Second); err == nil {
 		t.Fatal("connected to a server that never answers")
 	}
-	failed := time.Now()
+	failed := c.currentUpstream().lastFailure()
 	if err := redialFlow(c, 3*time.Second); err == nil {
 		t.Fatal("connected to a server that never answers")
 	}
@@ -346,7 +378,194 @@ func TestSuccessfulHandshakeEndsTheSteps(t *testing.T) {
 	if late := starts[2].Sub(issued); late > slack {
 		t.Errorf("the handshake after a lost connection started %v after its flow", late)
 	}
-	if gap := starts[3].Sub(failed); gap < steps[0]-10*time.Millisecond || gap > steps[0]+slack {
+	if gap := starts[3].Sub(failed); gap < steps[0] || gap > steps[0]+slack {
 		t.Errorf("the handshake after the next failure started %v after it, want the first step %v", gap, steps[0])
 	}
+}
+
+// failingNames is the core's DNS when every lookup fails at once; it counts them.
+type failingNames struct{ asked atomic.Int32 }
+
+func (*failingNames) Type() interface{} { return dns.ClientType() }
+func (*failingNames) Start() error      { return nil }
+func (*failingNames) Close() error      { return nil }
+func (n *failingNames) LookupIP(string, dns.IPOption) ([]net.IP, uint32, error) {
+	n.asked.Add(1)
+	return nil, 0, errors.New("no such name")
+}
+
+// unresolvable is an outbound whose server name has no address, and the context its flows run
+// in, whose core DNS counts the lookups.
+func unresolvable(t *testing.T) (*Client, *failingNames, context.Context) {
+	names := &failingNames{}
+	c := &Client{config: &ClientConfig{Address: xnet.NewIPOrDomain(xnet.DomainAddress("redial-fail.test")), Port: 443, Uuid: userID[:], Password: "p", Heartbeat: int64(10 * time.Second)},
+		stream: &internet.MemoryStreamConfig{SecuritySettings: &xTLS.Config{ServerName: "localhost", AllowInsecure: true},
+			SocketSettings: &internet.SocketConfig{DomainStrategy: internet.DomainStrategy_FORCE_IP}}}
+	t.Cleanup(func() { c.Close() })
+	return c, names, internet.ContextWithSystemDialerFeatures(context.Background(), func() (dns.Client, outbound.Manager) { return names, nil })
+}
+
+// nameFlowWithin opens a TCP flow over c within within, in base.
+func nameFlowWithin(c *Client, base context.Context, within time.Duration) error {
+	ctx, cancel := context.WithTimeout(base, within)
+	defer cancel()
+	conn, err := c.dialTCP(ctx, noGateway{}, xnet.TCPDestination(xnet.LocalHostIP, 80))
+	if err == nil {
+		conn.Close()
+	}
+	return err
+}
+
+// A flow during the wait after a failed handshake first asks the connection from before a path
+// change, whose check may wait for its verdict longer than the step (here until the old path
+// is found dead). It waited for that verdict past its deadline, while the step had ended and the
+// server was back; it now takes the fresh handshake when the step ends.
+func TestStepEndInterruptsTheFallbackWait(t *testing.T) {
+	defer func(d time.Duration) { handshakeTimeout = d }(handshakeTimeout)
+	handshakeTimeout = 100 * time.Millisecond
+	t.Cleanup(internet.SetRedialSteps(150 * time.Millisecond))
+	r := newRelay(t, startService(t, echo{}))
+	c := tuicClient(t, r)
+	flow, _ := dialFlow(t, c)
+	if err := echoes(flow); err != nil {
+		t.Fatal(err)
+	}
+	log := newHandshakeLog(t, startService(t, echo{}))
+	at := log.LocalAddr().(*net.UDPAddr)
+	c.config.Address, c.config.Port = xnet.NewIPOrDomain(xnet.IPAddress(at.IP)), uint32(at.Port)
+	log.cut.Store(true)
+	r.cut.Store(true) // the old path is dead: its verdict comes after probeBound
+	signalMove(t, c)
+	if err := redialFlow(c, 150*time.Millisecond); err == nil { // its handshake fails and starts the step
+		t.Fatal("connected to a server that never answers")
+	}
+	log.cut.Store(false)
+	if err := redialFlow(c, 200*time.Millisecond); err != nil {
+		t.Fatalf("a flow during the wait did not take the fresh handshake after the step: %v", err)
+	}
+	if n := len(log.handshakes()); n != 2 {
+		t.Errorf("%d handshakes, want the failed one and the one after the step", n)
+	}
+}
+
+// The flows that wait for one step share the handshake after it, also when it fails at once (a
+// lookup that fails): each got that error, not a wait through the next steps.
+func TestFlowsOfOneStepShareARetryThatFailsAtOnce(t *testing.T) {
+	t.Cleanup(internet.SetRedialSteps(300*time.Millisecond, 5*time.Second))
+	c, names, base := unresolvable(t)
+	if err := nameFlowWithin(c, base, 3*time.Second); err == nil {
+		t.Fatal("connected to a name that has no address")
+	}
+	results := make(chan error, 3)
+	for i := range 3 {
+		go func() { results <- nameFlowWithin(c, base, 2500*time.Millisecond) }()
+		if i < 2 {
+			time.Sleep(50 * time.Millisecond) // they come at different times within the step
+		}
+	}
+	for range 3 {
+		if err := <-results; err == nil || !strings.Contains(err.Error(), "no such name") {
+			t.Errorf("a flow of the step gave %v, want the failed lookup", err)
+		}
+	}
+	if n := names.asked.Load(); n != 2 {
+		t.Errorf("%d lookups, want the first and the one after the step", n)
+	}
+}
+
+// Flows that come together start one handshake. When it fails at once, one that had found no
+// wait running and came to sing-quic after the failure started another inside the next step.
+func TestConcurrentFlowsMakeOneAttemptThatFailsAtOnce(t *testing.T) {
+	t.Cleanup(internet.SetRedialSteps(5 * time.Second))
+	c, names, base := unresolvable(t)
+	var flows sync.WaitGroup
+	for range 20 {
+		flows.Go(func() {
+			if err := nameFlowWithin(c, base, 300*time.Millisecond); err == nil {
+				t.Error("connected to a name that has no address")
+			}
+		})
+	}
+	flows.Wait()
+	if n := names.asked.Load(); n != 1 {
+		t.Errorf("20 flows together made %d attempts, want 1", n)
+	}
+}
+
+// A flow that gave up starts no handshake: sing-quic starts one for the upstream, which outlives
+// the flow, whatever the flow's context.
+func TestAFlowThatGaveUpStartsNoHandshake(t *testing.T) {
+	c := tuicClient(t, newRelay(t, startService(t, echo{})))
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	started := false
+	err := c.open(ctx, noGateway{}, func(*quic.Client) error { started = true; return nil })
+	if !errors.Is(err, context.Canceled) || started {
+		t.Fatalf("a flow that gave up gave %v and started a handshake: %v", err, started)
+	}
+}
+
+// A 0-RTT dial returns before its server answered, and its result came later from a goroutine.
+// When the connection ended first, sing-quic replaced it before that goroutine ran: the
+// replacement skipped the step, and when it worked the old connection's failure then held new
+// flows back behind a working connection.
+func TestAnEarlyConnectionSettlesBeforeItsReplacement(t *testing.T) {
+	t.Cleanup(internet.SetRedialSteps(5 * time.Second))
+	var h handshakes
+	if err := h.admit(); err != nil {
+		t.Fatal(err)
+	}
+	answered, ended := make(chan struct{}), make(chan struct{})
+	h.settle(nil, answered, ended) // a 0-RTT connection, the server has not answered yet
+	if _, running := h.Step(); running {
+		t.Fatal("a 0-RTT connection still in its handshake started a step")
+	}
+	close(ended) // it ends unanswered; its replacement comes before the goroutine runs
+	if err := h.admit(); !errors.Is(err, errRedialWait) {
+		t.Fatalf("the replacement of a connection that ended unanswered was admitted: %v", err)
+	}
+	if !errors.Is(h.latest(), errEarlyEnded) {
+		t.Fatalf("the flows refused meanwhile got %v", h.latest())
+	}
+
+	// The replaced connection's own result, when its goroutine gets to it, changes nothing.
+	var g handshakes
+	if err := g.admit(); err != nil {
+		t.Fatal(err)
+	}
+	replaced := g.open
+	g.settle(nil, make(chan struct{}), make(chan struct{}))
+	if err := g.admit(); !errors.Is(err, errRedialWait) { // sing-quic gave it up unanswered
+		t.Fatalf("the replacement of an unanswered connection was admitted: %v", err)
+	}
+	g.lateResult(replaced, nil) // it answered after all
+	if _, running := g.Step(); !running {
+		t.Fatal("the late answer of a replaced connection ended the step its failure started")
+	}
+
+	// An older connection's end does not override the result of the newer one.
+	var k handshakes
+	if err := k.admit(); err != nil {
+		t.Fatal(err)
+	}
+	older := k.open
+	answered = make(chan struct{})
+	k.settle(nil, answered, make(chan struct{}))
+	close(answered) // it answered: its replacement may come once it ends
+	if err := k.admit(); err != nil {
+		t.Fatalf("the replacement of a connection that answered was refused: %v", err)
+	}
+	k.settle(errors.New("refused"), nil, nil)
+	k.lateResult(older, errEarlyEnded)
+	k.lateResult(older, nil)
+	if _, running := k.Step(); !running || !strings.Contains(k.latest().Error(), "refused") {
+		t.Fatal("an older connection's result overrode the newer one's")
+	}
+}
+
+// lateResult settles p as its goroutine does.
+func (h *handshakes) lateResult(p *handshake, err error) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.settleLocked(p, err)
 }

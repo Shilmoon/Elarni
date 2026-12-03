@@ -26,51 +26,54 @@ func SetRedialSteps(steps ...time.Duration) (restore func()) {
 	return func() { redialSteps.Store(previous) }
 }
 
-// RedialBackoff spaces the dials of one client to its server after failed ones. The zero value
-// lets a dial start at once. The callers wait (Wait) and start the dial themselves: a dial whose
-// callers all gave up during the wait is never started.
+// RedialBackoff spaces the dials of one client to its server after failed ones: after a failure
+// a step runs, and no dial starts before it ends. The zero value runs no step. The client's
+// callers wait for the step's end (Step) and then share the one dial after it; a step whose
+// callers all gave up ends without a dial.
 type RedialBackoff struct {
 	mu       sync.Mutex
-	failures int           // failed dials in a row
-	next     time.Time     // when the next dial may start
-	reset    chan struct{} // closed by Reset, which ends every wait
+	failures int         // failed dials in a row
+	failedAt time.Time   // when the failure the step runs after was recorded
+	step     *redialStep // the latest step; it may have ended
 }
 
-// Waiting reports whether a dial started now would come before the step after the last failure.
-func (b *RedialBackoff) Waiting() bool {
+type redialStep struct {
+	over  chan struct{} // closed when the step ends
+	once  sync.Once
+	timer *time.Timer
+}
+
+func (s *redialStep) end() { s.once.Do(func() { close(s.over) }) }
+
+// Step returns the step that runs now, as the channel closed when it ends (at its time, or
+// earlier at a Reset); running is false when none runs.
+func (b *RedialBackoff) Step() (over <-chan struct{}, running bool) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	return time.Now().Before(b.next)
-}
-
-// Wait returns when a dial may start: at once unless the last dial failed, else at the step
-// after that failure, or earlier at a Reset. It returns ctx.Err() if ctx ends first.
-func (b *RedialBackoff) Wait(ctx context.Context) error {
-	for {
-		b.mu.Lock()
-		wait := time.Until(b.next)
-		if wait <= 0 {
-			b.mu.Unlock()
-			return nil
-		}
-		if b.reset == nil {
-			b.reset = make(chan struct{})
-		}
-		reset := b.reset
-		b.mu.Unlock()
-		timer := time.NewTimer(wait)
-		select {
-		case <-timer.C:
-		case <-reset:
-		case <-ctx.Done():
-			timer.Stop()
-			return ctx.Err()
-		}
-		timer.Stop()
+	if b.step == nil {
+		return nil, false
+	}
+	select {
+	case <-b.step.over:
+		return nil, false
+	default:
+		return b.step.over, true
 	}
 }
 
-// Failed holds the next dial back by the step for the failures so far in a row, counted from now.
+// Wait returns once no step runs, or at ctx's end. It returns ctx.Err() whenever ctx has ended,
+// so a caller that gave up never takes the end of a step as leave to dial.
+func (b *RedialBackoff) Wait(ctx context.Context) error {
+	if over, running := b.Step(); running {
+		select {
+		case <-over:
+		case <-ctx.Done():
+		}
+	}
+	return ctx.Err()
+}
+
+// Failed starts the step for the failures so far in a row, counted from now.
 func (b *RedialBackoff) Failed() {
 	steps := *redialSteps.Load()
 	if len(steps) == 0 {
@@ -78,18 +81,47 @@ func (b *RedialBackoff) Failed() {
 	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	b.next = time.Now().Add(steps[min(b.failures, len(steps)-1)])
+	b.endLocked()
+	s := &redialStep{over: make(chan struct{})}
+	b.failedAt = time.Now()
+	s.timer = time.AfterFunc(steps[min(b.failures, len(steps)-1)], s.end)
+	b.step = s
 	b.failures = min(b.failures+1, len(steps))
 }
 
-// Reset lets the next dial, and every one waiting, start at once: after a dial that succeeded,
-// or when the socket path changed and the server may answer on the new one.
+// Reset ends the step that runs, if any, and the failures in a row: after a dial that
+// succeeded, or when the socket path changed and the server may answer on the new one.
 func (b *RedialBackoff) Reset() {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	b.failures, b.next = 0, time.Time{}
-	if b.reset != nil {
-		close(b.reset)
-		b.reset = nil
+	b.endLocked()
+	b.failures, b.failedAt = 0, time.Time{}
+}
+
+func (b *RedialBackoff) endLocked() {
+	if b.step != nil {
+		b.step.timer.Stop()
+		b.step.end()
 	}
+}
+
+// LastFailure is when the failure the latest step ran after was recorded; zero after a Reset.
+func (b *RedialBackoff) LastFailure() time.Time {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.failedAt
+}
+
+// ContextUntil is ctx, cancelled also once done closes: a caller's wait for something else (an
+// old connection's verdict) that must not outlast the step.
+func ContextUntil(ctx context.Context, done <-chan struct{}) (context.Context, context.CancelFunc) {
+	ctx, cancel := context.WithCancel(ctx)
+	go func() {
+		select {
+		case <-done:
+			cancel()
+		case <-ctx.Done():
+		}
+	}()
+	return ctx, cancel
 }
