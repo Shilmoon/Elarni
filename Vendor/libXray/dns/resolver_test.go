@@ -23,18 +23,22 @@ import (
 // as an EDNS extended rcode), a and aaaa are the records of *.ok.test (no AAAA when zero),
 // release holds the UDP replies to queries of type held (any type when zero) until it closes;
 // listenTCP serves the same answers over TCP on the same port, or none (mute). firstAt is when
-// each "name type" was first asked.
+// each "name type" was first asked. lame answers NOERROR without records, authority or recursion
+// (a lame referral); truncate answers NOERROR with TC set and no records.
 type fakeDNS struct {
-	conn    net.PacketConn
-	mu      sync.Mutex
-	queries map[string]int // "name type", over TCP "tcp name type"
-	silent  bool
-	failure dnsmessage.RCode
-	a       [4]byte
-	aaaa    [16]byte
-	release chan struct{}
-	held    dnsmessage.Type
-	firstAt map[string]time.Time
+	conn     net.PacketConn
+	mu       sync.Mutex
+	queries  map[string]int // "name type", over TCP "tcp name type"
+	silent   bool
+	failure  dnsmessage.RCode
+	a        [4]byte
+	aaaa     [16]byte
+	release  chan struct{}
+	held     dnsmessage.Type
+	firstAt  map[string]time.Time
+	lame     bool
+	truncate bool
+	largeTCP bool
 }
 
 func startFakeDNS(t testing.TB, silent ...bool) *fakeDNS {
@@ -109,6 +113,26 @@ func (s *fakeDNS) reply(query []byte, prefix string) []byte {
 			var opt dnsmessage.ResourceHeader
 			_ = opt.SetEDNS0(1232, s.failure, false)
 			_ = builder.OPTResource(opt, dnsmessage.OPTResource{})
+		}
+		reply, _ := builder.Finish()
+		return reply
+	}
+	if s.lame || (s.truncate && prefix == "") {
+		builder := dnsmessage.NewBuilder(nil, dnsmessage.Header{ID: header.ID, Response: true, Truncated: s.truncate, RecursionAvailable: s.truncate})
+		_ = builder.StartQuestions()
+		_ = builder.Question(question)
+		reply, _ := builder.Finish()
+		return reply
+	}
+	if s.largeTCP && prefix == "tcp " && question.Type == dnsmessage.TypeA {
+		builder := dnsmessage.NewBuilder(nil, dnsmessage.Header{ID: header.ID, Response: true, RecursionAvailable: true})
+		_ = builder.StartQuestions()
+		_ = builder.Question(question)
+		_ = builder.StartAnswers()
+		for i := range 90 {
+			a := s.a
+			a[3] = byte(i + 1)
+			_ = builder.AResource(dnsmessage.ResourceHeader{Name: question.Name, Type: dnsmessage.TypeA, Class: dnsmessage.ClassINET, TTL: 60}, dnsmessage.AResource{A: a})
 		}
 		reply, _ := builder.Finish()
 		return reply
@@ -516,6 +540,160 @@ func TestResolverNextServerFollowsTheLatestFailureAtOnce(t *testing.T) {
 	}
 	if gap := healthy.asked("next.ok.test.", dnsmessage.TypeA).Sub(refusing.asked("next.ok.test.", dnsmessage.TypeA)); gap > stagger/2 {
 		t.Fatalf("the healthy server was asked %v after the refusal, want at once", gap)
+	}
+}
+
+// A lame referral (NOERROR, not authoritative, no recursion, no records at all), which Go's
+// resolver itself rejects, is a failed attempt; a genuine empty answer (NODATA) is an answer.
+func TestResolverLameReferralAsksTheNextServer(t *testing.T) {
+	lame := startFakeDNSWith(t, func(s *fakeDNS) { s.lame = true })
+	healthy := startFakeDNSWith(t, func(s *fakeDNS) { s.a = [4]byte{198, 51, 100, 9} })
+	resolver, _, err := newConfigurableResolver(lame.address()+","+healthy.address(), nil, time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := lookupA(t, resolver, 2*time.Second, "lame.ok.test."); got != healthy.a {
+		t.Fatalf("answered %v, want the healthy server's %v", got, healthy.a)
+	}
+	// NODATA: *.ok.test has no AAAA, answered with recursion available and an SOA.
+	nodata := startFakeDNS(t)
+	other := startFakeDNS(t)
+	_, config, err := newConfigurableResolver(nodata.address()+","+other.address(), nil, time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	builder := dnsmessage.NewBuilder(nil, dnsmessage.Header{ID: 14, RecursionDesired: true})
+	_ = builder.StartQuestions()
+	_ = builder.Question(dnsmessage.Question{Name: dnsmessage.MustNewName("empty.ok.test."), Type: dnsmessage.TypeAAAA, Class: dnsmessage.ClassINET})
+	query, _ := builder.Finish()
+	if _, err := config.exchange(ctx, false, "", query, question{"empty.ok.test.", dnsmessage.TypeAAAA, dnsmessage.ClassINET}, 14); err != nil ||
+		other.count("empty.ok.test.", dnsmessage.TypeAAAA) != 0 {
+		t.Fatalf("an empty answer was not taken: %v, the other server asked %d times", err, other.count("empty.ok.test.", dnsmessage.TypeAAAA))
+	}
+	// NXDOMAIN without AA/RA/records is still a genuine NXDOMAIN, never retried.
+	nxdomain := startFakeDNSWith(t, func(s *fakeDNS) { s.failure = dnsmessage.RCodeNameError })
+	second := startFakeDNS(t)
+	_, config, err = newConfigurableResolver(nxdomain.address()+","+second.address(), nil, time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reply, err := config.exchange(ctx, false, "", aQuery("missing.test.", 16), question{"missing.test.", dnsmessage.TypeA, dnsmessage.ClassINET}, 16)
+	if rcode, _ := replyA(reply); err != nil || rcode != dnsmessage.RCodeNameError || second.count("missing.test.", dnsmessage.TypeA) != 0 {
+		t.Fatalf("NXDOMAIN gave %v %v and asked the other server %d times", rcode, err, second.count("missing.test.", dnsmessage.TypeA))
+	}
+}
+
+// A truncated UDP reply does not promote its server or cancel remaining UDP attempts: when
+// TCP/53 is refused or blackholed, another server's full UDP answer still wins; when TCP/53
+// works on the truncating server (both <=1232 and >1232 bytes), its TCP retry completes fast
+// without waiting for a silent fallback.
+func TestResolverTruncatedReplyLetsAnotherServerAnswerOverUDP(t *testing.T) {
+	// TCP refused: healthy UDP server wins and becomes preferred.
+	truncating := startFakeDNSWith(t, func(s *fakeDNS) { s.truncate = true })
+	healthy := startFakeDNSWith(t, func(s *fakeDNS) { s.a = [4]byte{198, 51, 100, 10} })
+	resolver, config, err := newConfigurableResolver(truncating.address()+","+healthy.address(), nil, time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := lookupA(t, resolver, 2*time.Second, "big.ok.test."); got != healthy.a {
+		t.Fatalf("answered %v, want the healthy server's full answer %v", got, healthy.a)
+	}
+	if config.current.Load().preferred.Load() != 1 {
+		t.Fatal("the truncating server is preferred")
+	}
+	// TCP blackholed (accepts, never replies): healthy UDP server still wins promptly.
+	blackholed := startFakeDNSWith(t, func(s *fakeDNS) { s.truncate = true })
+	blackholed.listenTCP(t, true)
+	healthy2 := startFakeDNSWith(t, func(s *fakeDNS) { s.a = [4]byte{198, 51, 100, 11} })
+	resolver, config, err = newConfigurableResolver(blackholed.address()+","+healthy2.address(), nil, time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := lookupA(t, resolver, time.Second, "blackhole.ok.test."); got != healthy2.a {
+		t.Fatalf("TCP blackholed answered %v, want %v", got, healthy2.a)
+	}
+	if config.current.Load().preferred.Load() != 1 {
+		t.Fatal("the TCP-blackholed truncating server is preferred")
+	}
+	// TCP working (<=1232 bytes) with silent fallback: TCP retry wins without waiting for the silent server.
+	tcpOK := startFakeDNSWith(t, func(s *fakeDNS) { s.truncate = true; s.a = [4]byte{198, 51, 100, 12} })
+	tcpOK.listenTCP(t, false)
+	silent := startFakeDNS(t, true)
+	resolver, config, err = newConfigurableResolver(tcpOK.address()+","+silent.address(), nil, time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := lookupA(t, resolver, time.Second, "tcpok.ok.test."); got != tcpOK.a {
+		t.Fatalf("TCP retry answered %v, want %v", got, tcpOK.a)
+	}
+	if config.current.Load().preferred.Load() != 0 {
+		t.Fatal("the TCP-answering server was not preferred")
+	}
+	// TCP working (>1232 bytes) with silent fallback: completes cleanly over TCP without waiting for silent server.
+	large := startFakeDNSWith(t, func(s *fakeDNS) { s.truncate = true; s.largeTCP = true; s.a = [4]byte{198, 51, 100, 0} })
+	large.listenTCP(t, false)
+	silent2 := startFakeDNS(t, true)
+	resolver, config, err = newConfigurableResolver(large.address()+","+silent2.address(), nil, time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	addrs, err := resolver.LookupNetIP(ctx, "ip4", "huge.ok.test.")
+	if err != nil || len(addrs) != 90 {
+		t.Fatalf("large TCP lookup gave %d addrs (%v), want 90", len(addrs), err)
+	}
+	if config.current.Load().preferred.Load() != 0 {
+		t.Fatal("the large-TCP server was not preferred")
+	}
+	// Truncated everywhere: the truncated reply, so that Go asks again over TCP.
+	only := startFakeDNSWith(t, func(s *fakeDNS) { s.truncate = true })
+	_, config, err = newConfigurableResolver(only.address(), nil, time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel = context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	reply, err := config.exchange(ctx, false, "", aQuery("big.ok.test.", 15), question{"big.ok.test.", dnsmessage.TypeA, dnsmessage.ClassINET}, 15)
+	if err != nil || len(reply) < 3 || reply[2]&0x02 == 0 {
+		t.Fatalf("got %v %x, want the truncated reply", err, reply)
+	}
+}
+
+// Removing the resolver (the core stopped) ends the exchanges it has running, and a lookup
+// through it that comes later fails at once without asking a server.
+func TestResolverResetEndsItsExchangesAndLaterLookups(t *testing.T) {
+	silent := startFakeDNS(t, true)
+	t.Cleanup(resetDNS)
+	if err := setDNS(silent.address(), nil, time.Hour); err != nil {
+		t.Fatal(err)
+	}
+	resolver := net.DefaultResolver
+	running := make(chan error, 1)
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_, err := resolver.LookupIPAddr(ctx, "pending.ok.test.")
+		running <- err
+	}()
+	silent.waitFor(t, "pending.ok.test.")
+	resetDNS()
+	select {
+	case err := <-running:
+		if err == nil {
+			t.Fatal("the running lookup answered after the reset")
+		}
+	case <-time.After(time.Second):
+		t.Fatal("the running lookup went on after the reset")
+	}
+	start := time.Now()
+	if _, _, err := resolver.LookupSRV(context.Background(), "", "", "srv.ok.test."); err == nil || time.Since(start) > time.Second {
+		t.Fatalf("a later lookup gave %v after %v, want an error at once", err, time.Since(start))
+	}
+	if silent.count("srv.ok.test.", dnsmessage.TypeSRV) != 0 {
+		t.Fatal("a later lookup asked the server")
 	}
 }
 

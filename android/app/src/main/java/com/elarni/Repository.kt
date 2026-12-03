@@ -1064,8 +1064,8 @@ class Repository(private val app: ElarniApplication) {
             } == true
         }
         val physical = engine.physical()
-        // The core's own lookups ask the network its sockets take now, whose DNS servers may have changed alone.
-        engine.updateResolver(physical, catalog.settings)
+        // The core's own lookups follow the identified default physical network (bootstrap alone inside a self-only VPN).
+        engine.updateResolver(catalog.settings)
         val signature = "${physical?.networkHandle ?: 0}:" + networks.map { it.networkHandle }.sorted().joinToString(",")
         val available = networks.isNotEmpty()
         val path = automation.path

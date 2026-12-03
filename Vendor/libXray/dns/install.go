@@ -15,9 +15,9 @@ var (
 	activeConfig     *resolverConfig
 )
 
-// setDNS installs the resolver for server, or gives the installed one that list. Updating the
-// list swaps its configuration without replacing the global pointers. The first installation
-// and the reset must be serialized with the Xray lifecycle.
+// setDNS installs the resolver for server, or gives the installed one that list (with a fresh
+// net.Resolver so new lookups do not coalesce into ones started before the swap). The first
+// installation and the reset must be serialized with the Xray lifecycle.
 func setDNS(server string, protect protectSocket, stagger time.Duration) error {
 	resolverMu.Lock()
 	defer resolverMu.Unlock()
@@ -55,5 +55,7 @@ func resetDNS() {
 	}
 	net.DefaultResolver, xnet.DefaultResolver = previousResolver, previousXray
 	previousResolver, previousXray = nil, nil
+	// A lookup still holding the removed resolver (the core stopped) must not go on asking.
+	activeConfig.close()
 	activeConfig = nil
 }

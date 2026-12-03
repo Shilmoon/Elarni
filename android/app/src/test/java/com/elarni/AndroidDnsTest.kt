@@ -33,6 +33,15 @@ class AndroidDnsTest {
         assertEquals("192.0.2.9:53,192.0.2.1:53", androidResolverServers(bootstrap, false, listOf(address(1)), privateDns = false))
     }
 
+    // Inside the app's own VPN the physical network is a guess, and the protected sockets may leave over another one (whose
+    // Private DNS may be on): the network's servers are used only when the app's default network is the one read.
+    @Test fun anUnidentifiedNetworkLeavesTheBootstrapServerAlone() {
+        val bootstrap = address(9)
+        assertEquals("192.0.2.9:53", androidResolverServers(bootstrap, true, listOf(address(1)), identified = false))
+        assertEquals("192.0.2.9:53", androidResolverServers(bootstrap, false, listOf(address(1)), identified = false))
+        assertEquals("192.0.2.1:53,192.0.2.9:53", androidResolverServers(bootstrap, true, listOf(address(1)), identified = true))
+    }
+
     // Go names a link-local server's interface by its number: the name Android writes may not resolve in the core.
     @Test fun aLinkLocalServerKeepsItsScopeAsANumber() {
         val bytes = InetAddress.getByName("fe80::1").address
@@ -64,10 +73,10 @@ class AndroidDnsTest {
     // A DNS change (servers, Private DNS) of the network the running core's resolver follows re-applies the resolver at once,
     // without the repository's lock: the core must not keep sending plain-text lookups to the old servers meanwhile.
     @Test fun aDnsChangeReappliesTheResolverOnlyForTheNetworkItFollows() {
-        assertTrue(resolverFollows(running = true, followed = 7, changed = 7))
-        assertFalse("Another network", resolverFollows(running = true, followed = 7, changed = 8))
-        assertFalse("No core runs", resolverFollows(running = false, followed = 7, changed = 7))
-        assertFalse("The resolver follows no network", resolverFollows(running = true, followed = null, changed = 7))
+        assertTrue(resolverFollows(installed = true, followed = 7, changed = 7))
+        assertFalse("Another network", resolverFollows(installed = true, followed = 7, changed = 8))
+        assertFalse("Removed with the core (halt), or not installed yet", resolverFollows(installed = false, followed = 7, changed = 7))
+        assertFalse("The resolver follows no network", resolverFollows(installed = true, followed = null, changed = 7))
     }
 
     // A link change that touches only its DNS servers or its Private DNS provider is no change of the core's sockets' path, but
@@ -97,5 +106,145 @@ class AndroidDnsTest {
         assertFalse("A late update of a lost network", watch.dns(1, signature))
         assertTrue(watch.available(1))
         assertFalse("Back again: its first reading", watch.dns(1, dnsSignature(listOf(address(3)), true, "resolver.test")))
+    }
+
+    // A default-network move switches the resolver immediately (outside the repository and runtime locks): Wi-Fi's plain
+    // servers and cache are retired when moving to cellular with Private DNS, even when both networks end up on bootstrap.
+    @Test fun defaultNetworkMoveSwitchesResolverAndRetiresPreviousNetwork() {
+        val bootstrap = address(9)
+        var active: Long? = 1L
+        val links = mutableMapOf(
+            1L to ResolverLink(listOf(address(1)), privateDnsActive = false, privateDnsServer = null),
+            2L to ResolverLink(listOf(address(2)), privateDnsActive = true, privateDnsServer = "dot.test"),
+            3L to ResolverLink(listOf(address(3)), privateDnsActive = true, privateDnsServer = null),
+        )
+        val applied = mutableListOf<String>()
+        var resets = 0
+        val state = ResolverState(currentNetwork = { active }, readLink = { links[it] }, apply = applied::add, clear = { resets++ })
+
+        state.install(bootstrap, useDefault = true)
+        assertEquals(listOf("192.0.2.1:53,192.0.2.9:53"), applied)
+        assertNull(state.privateDnsHost)
+        assertTrue(state.follows(1L))
+        assertFalse(state.follows(2L))
+
+        // Move from Wi-Fi (plaintext) to cellular (strict Private DNS): bootstrap alone, follows cellular.
+        active = 2L
+        state.networkChanged()
+        assertEquals(listOf("192.0.2.1:53,192.0.2.9:53", "192.0.2.9:53"), applied)
+        assertEquals("dot.test", state.privateDnsHost)
+        assertFalse(state.follows(1L))
+        assertTrue(state.follows(2L))
+
+        // Move to another network that also uses bootstrap alone: still calls apply so Go retires the old network's cache.
+        active = 3L
+        state.networkChanged()
+        assertEquals(3, applied.size)
+        assertEquals("192.0.2.9:53", applied.last())
+        assertNull(state.privateDnsHost)
+        assertTrue(state.follows(3L))
+
+        // Offline: bootstrap alone, follows nothing.
+        active = null
+        state.networkChanged()
+        assertEquals(4, applied.size)
+        assertEquals("192.0.2.9:53", applied.last())
+        assertFalse(state.follows(3L))
+        assertEquals(0, resets)
+    }
+
+    // Callbacks before install() or after reset() (halt) do nothing: a late DNS or network callback never re-installs the
+    // resolver after the core stops.
+    @Test fun resetPreventsLaterCallbacksFromReapplyingResolver() {
+        val bootstrap = address(9)
+        var active: Long? = 7L
+        val links = mutableMapOf(
+            7L to ResolverLink(listOf(address(1)), privateDnsActive = false, privateDnsServer = null),
+            8L to ResolverLink(listOf(address(2)), privateDnsActive = false, privateDnsServer = null),
+        )
+        val applied = mutableListOf<String>()
+        var resets = 0
+        val state = ResolverState(currentNetwork = { active }, readLink = { links[it] }, apply = applied::add, clear = { resets++ })
+
+        // Before install: all callbacks are no-ops.
+        state.networkChanged()
+        assertFalse(state.linkChanged(7L))
+        state.update(bootstrap, useDefault = true)
+        assertTrue(applied.isEmpty())
+
+        state.install(bootstrap, useDefault = true)
+        assertEquals(listOf("192.0.2.1:53,192.0.2.9:53"), applied)
+
+        // Private DNS turns on for another network: ignored.
+        links[8L] = ResolverLink(listOf(address(2)), privateDnsActive = true, privateDnsServer = "other.test")
+        assertFalse(state.linkChanged(8L))
+        assertEquals(1, applied.size)
+
+        // Private DNS turns on for the followed network: re-applied immediately.
+        links[7L] = ResolverLink(listOf(address(1)), privateDnsActive = true, privateDnsServer = "strict.test")
+        assertTrue(state.linkChanged(7L))
+        assertEquals(listOf("192.0.2.1:53,192.0.2.9:53", "192.0.2.9:53"), applied)
+        assertEquals("strict.test", state.privateDnsHost)
+
+        // Reset (halt): clears state and blocks every later callback.
+        state.reset()
+        assertEquals(1, resets)
+        assertNull(state.privateDnsHost)
+        assertFalse(state.follows(7L))
+        links[7L] = ResolverLink(listOf(address(3)), privateDnsActive = false, privateDnsServer = null)
+        assertFalse(state.linkChanged(7L))
+        active = 8L
+        state.networkChanged()
+        state.update(bootstrap, useDefault = true)
+        assertEquals(2, applied.size)
+    }
+
+    // Inside the app's own VPN (self-only), no physical network is reliably identified (currentNetwork returns null):
+    // bootstrap alone is installed, no network is followed, and link callbacks do not apply a guessed network's servers.
+    @Test fun unidentifiedNetworkAtInstallUsesBootstrapAloneAndFollowsNothing() {
+        val bootstrap = address(9)
+        val applied = mutableListOf<String>()
+        val state = ResolverState<Long>(
+            currentNetwork = { null },
+            readLink = { ResolverLink(listOf(address(1)), privateDnsActive = false, privateDnsServer = null) },
+            apply = applied::add,
+            clear = {},
+        )
+        state.install(bootstrap, useDefault = true)
+        assertEquals(listOf("192.0.2.9:53"), applied)
+        assertNull(state.privateDnsHost)
+        assertFalse(state.follows(1L))
+        assertFalse(state.linkChanged(1L))
+        assertEquals(1, applied.size)
+    }
+
+    // A rejected apply during install leaves the resolver uninstalled; one during a link change keeps the previous state.
+    @Test fun rejectedApplyLeavesStateConsistent() {
+        val bootstrap = address(9)
+        var fail = true
+        val applied = mutableListOf<String>()
+        val links = mutableMapOf(1L to ResolverLink(listOf(address(1)), privateDnsActive = false, privateDnsServer = null))
+        val state = ResolverState(
+            currentNetwork = { 1L },
+            readLink = { links[it] },
+            apply = { if (fail) throw IllegalStateException("rejected"); applied.add(it) },
+            clear = {},
+        )
+        assertTrue(runCatching { state.install(bootstrap, useDefault = true) }.isFailure)
+        assertFalse(state.follows(1L))
+        fail = false
+        state.networkChanged()
+        assertTrue("Still not installed after failed install", applied.isEmpty())
+
+        state.install(bootstrap, useDefault = true)
+        assertEquals(listOf("192.0.2.1:53,192.0.2.9:53"), applied)
+        fail = true
+        links[1L] = ResolverLink(listOf(address(2)), privateDnsActive = true, privateDnsServer = "dot.test")
+        assertFalse(state.linkChanged(1L))
+        assertNull("Previous host kept when apply fails", state.privateDnsHost)
+        fail = false
+        assertTrue(state.linkChanged(1L))
+        assertEquals("dot.test", state.privateDnsHost)
+        assertEquals("192.0.2.9:53", applied.last())
     }
 }
