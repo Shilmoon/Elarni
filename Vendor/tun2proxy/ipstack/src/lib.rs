@@ -355,8 +355,12 @@ fn run<Device: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
                 // Elarni: EOF or a read error is the end of the device and ends the stack, so accept
                 // reports it. `Ok(n)` as the pattern fed EOF to the parser as an empty packet, again
                 // and again, and a read error only skipped reads until another branch woke the loop.
+                // An interrupted read (EINTR) is retried, as for any system call.
                 read = reader.read(&mut buffer) => {
-                    let n = read?;
+                    let n = match read {
+                        Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+                        read => read?,
+                    };
                     if n == 0 {
                         return Err(std::io::Error::from(std::io::ErrorKind::UnexpectedEof).into());
                     }

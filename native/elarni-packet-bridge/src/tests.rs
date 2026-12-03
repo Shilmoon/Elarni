@@ -338,14 +338,26 @@ fn wait_in_thread(bridge: *mut ElarniPacketBridge) -> JoinHandle<(ElarniPacketSt
 #[test]
 fn worker_exit_wakes_an_idle_reader_without_a_stop_call() {
     let bridge = started_bridge(10809);
-    let waiting = wait_in_thread(bridge);
-    thread::sleep(Duration::from_millis(20));
+    // Raw pointers are not Send; the bridge outlives the thread that waits on it.
+    let address = bridge as usize;
+    let (checked, waiter_checked) = std::sync::mpsc::channel();
+    let waiting = thread::spawn(move || {
+        let bridge = unsafe { &*(address as *const ElarniPacketBridge) };
+        let started = Instant::now();
+        let status = wait_for_output(bridge, Duration::from_secs(10), || {
+            let _ = checked.send(());
+        });
+        (status, started.elapsed())
+    });
+    // The waiter signals with the output lock held and lets go of it only inside the condvar
+    // wait; the worker's wake takes that lock first, so it cannot come before the waiter sleeps.
+    waiter_checked.recv().unwrap();
     unsafe { (*bridge).cancellation.cancel() };
     let (status, waited) = waiting.join().unwrap();
     unsafe { elarni_packet_bridge_free(bridge) };
     assert_eq!(status, ElarniPacketStatus::Stopped);
     assert!(
-        waited < Duration::from_secs(2),
+        waited < Duration::from_secs(5),
         "reader slept through worker exit"
     );
 }

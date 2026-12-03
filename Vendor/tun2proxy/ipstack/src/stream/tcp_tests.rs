@@ -751,6 +751,73 @@ async fn a_device_at_eof_or_failing_ends_the_stack() {
     }
 }
 
+/// A device whose first read is interrupted; later reads take packets from `input`.
+struct InterruptedDevice {
+    interrupted: bool,
+    input: UnboundedReceiver<Vec<u8>>,
+}
+
+impl AsyncRead for InterruptedDevice {
+    fn poll_read(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &mut ReadBuf<'_>) -> Poll<std::io::Result<()>> {
+        if !self.interrupted {
+            self.interrupted = true;
+            return Poll::Ready(Err(std::io::ErrorKind::Interrupted.into()));
+        }
+        match self.input.poll_recv(cx) {
+            Poll::Ready(Some(packet)) => {
+                buf.put_slice(&packet);
+                Poll::Ready(Ok(()))
+            }
+            Poll::Ready(None) => Poll::Ready(Ok(())),
+            Poll::Pending => Poll::Pending,
+        }
+    }
+}
+
+impl AsyncWrite for InterruptedDevice {
+    fn poll_write(self: Pin<&mut Self>, _: &mut Context<'_>, buf: &[u8]) -> Poll<std::io::Result<usize>> {
+        Poll::Ready(Ok(buf.len()))
+    }
+    fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Poll::Ready(Ok(()))
+    }
+    fn poll_shutdown(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Poll::Ready(Ok(()))
+    }
+}
+
+// An interrupted read (EINTR) is retried like any interrupted system call; it is not the end of
+// the device, and the packet read next is processed.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_interrupted_device_read_is_retried() {
+    let (input, device_input) = unbounded_channel();
+    let mut stack = IpStack::new(
+        IpStackConfig::default(),
+        InterruptedDevice {
+            interrupted: false,
+            input: device_input,
+        },
+    );
+    let mut syn = Vec::new();
+    PacketBuilder::ipv4(CLIENT, SERVER, 64)
+        .tcp(41000, 443, ISN, 65535)
+        .syn()
+        .write(&mut syn, &[])
+        .unwrap();
+    input.send(syn).unwrap();
+    match tokio::time::timeout(Duration::from_secs(2), stack.accept()).await {
+        Ok(Ok(IpStackStream::Tcp(stream))) => {
+            assert_eq!(
+                (stream.local_addr(), stream.peer_addr()),
+                ((CLIENT, 41000).into(), (SERVER, 443).into())
+            );
+        }
+        Ok(Ok(_)) => panic!("the SYN after an interrupted read was not a TCP stream"),
+        Ok(Err(error)) => panic!("an interrupted read ended the stack: {error}"),
+        Err(_) => panic!("the SYN after an interrupted read was not read"),
+    }
+}
+
 // With the device waiting, datagrams queued without bound while a tunnel stopped reading.
 #[test]
 fn a_waiting_device_queue_drops_datagrams_past_its_bound_but_keeps_tcp() {

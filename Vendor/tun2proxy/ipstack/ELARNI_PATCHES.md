@@ -86,8 +86,9 @@ without bound; TCP packets stay queued, bounded by each connection's window.
 A device read that reaches EOF or fails ends the stack, so `accept` returns
 `AcceptError` and its user learns the device is gone; EOF used to be parsed as an
 empty packet on every turn of the loop, and a read error only skipped reads until
-another event woke it. A read shorter than the packet-information prefix is
-skipped instead of slicing past its end.
+another event woke it. An interrupted read (`ErrorKind::Interrupted`) is retried.
+A read shorter than the packet-information prefix is skipped instead of slicing
+past its end.
 
 `TcpConfig.close_wait_timeout` is removed: nothing read it.
 

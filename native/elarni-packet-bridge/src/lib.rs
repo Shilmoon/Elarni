@@ -449,15 +449,27 @@ pub unsafe extern "C" fn elarni_packet_bridge_wait(
     let Some(bridge) = (unsafe { bridge.as_ref() }) else {
         return ElarniPacketStatus::InvalidArgument;
     };
+    wait_for_output(bridge, Duration::from_millis(timeout_ms.into()), || {})
+}
+
+/// The wait behind `elarni_packet_bridge_wait`. `checked` runs each time the waiter looks at the
+/// queue and the state, with the output lock held: until the waiter sleeps, no wake can come.
+fn wait_for_output(
+    bridge: &ElarniPacketBridge,
+    timeout: Duration,
+    mut checked: impl FnMut(),
+) -> ElarniPacketStatus {
     let running = || bridge.state.load(Ordering::Acquire) == ElarniPacketState::Running as u8;
     let Ok(queue) = bridge.output.lock() else {
         return ElarniPacketStatus::InternalError;
     };
-    let Ok((queue, _)) = bridge.output_ready.wait_timeout_while(
-        queue,
-        Duration::from_millis(timeout_ms.into()),
-        |queue| queue.front().is_none() && running(),
-    ) else {
+    let Ok((queue, _)) = bridge
+        .output_ready
+        .wait_timeout_while(queue, timeout, |queue| {
+            checked();
+            queue.front().is_none() && running()
+        })
+    else {
         return ElarniPacketStatus::InternalError;
     };
     if queue.front().is_some() {
