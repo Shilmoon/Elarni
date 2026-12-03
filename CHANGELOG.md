@@ -72,6 +72,9 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
 - The iPhone no longer restarts the connection when it moves between Wi-Fi and mobile data, which
   cut every open connection: those that can go on over the new network are kept. On macOS and the
   iPhone the app now reacts to a new network after 1 second instead of 6.
+- Apps that use the system proxy now see a connection that a network change cut as dropped, not as
+  finished, so a cut download ends with an error instead of looking complete. With multiplexing on,
+  a reply the server reports as failed also ends with an error.
 
 ## 0.6.6 - 2026-11-30
 

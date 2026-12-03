@@ -191,7 +191,9 @@ func (s *Server) handleConnect(ctx context.Context, _ *http.Request, buffer *buf
 	if err := dispatcher.DispatchLink(
 		ctx, dest, &transport.Link{
 			Reader: reader,
-			Writer: buf.NewWriter(conn),
+			// Elarni: an outbound that fails mid-reply (a network change cut it) resets the tunnel; a FIN
+			// would let the app behind the system proxy take the cut reply for a finished one.
+			Writer: proxy.NewReplyWriter(conn),
 		},
 	); err != nil {
 		return errors.New("failed to dispatch request").Base(err)
