@@ -13,6 +13,11 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
   (`ELARNI_CHECK_SLOTS` changes it), so checks started from several git worktrees at once no
   longer build and test side by side until the machine runs out of memory. A waiting run says
   which runs hold the slots; the checks of one `check-changed` run still run together.
+- For contributors: `scripts/check-android --avd ...` started on the Mac while every check slot is
+  taken runs on the Linux server (`ELARNI_LINUX_HOST`) in its container instead of waiting, when
+  CI does not work on that server: its self-hosted runners are idle and no job waits for them
+  (jobs on GitHub's hosted runners do not count). A self-hosted CI job that starts meanwhile stops
+  it, and it waits for a Mac slot as before; `ELARNI_ANDROID_OFFLOAD=0` turns this off.
 - For contributors: `scripts/native-build` reuses the Mac's last Rust and Go libraries again in a
   shell that has `GOROOT` and `GOBIN` (mise sets them) or `CARGO_TERM_QUIET` (`check-changed` sets
   it). It took any `GO*`, `CARGO_*` or `RUST*` variable for a compiler override and rebuilt every
