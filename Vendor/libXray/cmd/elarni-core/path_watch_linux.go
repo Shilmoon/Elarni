@@ -9,8 +9,9 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-// linuxRouteLoss tells a notification that took away a default route, and its routing table: a
-// path read from other tables lost nothing. Only the default routes are watched: a route to one
+// linuxRouteLoss tells a notification that took away a default route, its routing table and the
+// links of its next hops: a path read from other tables, or on other links (a standby default
+// beside the active one), lost nothing. Only the default routes are watched: a route to one
 // server (/32, /128) that comes or goes moves nothing here.
 func linuxRouteLoss(update netlink.RouteUpdate) pathChange {
 	if update.Type != unix.RTM_DELROUTE {
@@ -21,7 +22,16 @@ func linuxRouteLoss(update netlink.RouteUpdate) pathChange {
 			return pathChange{}
 		}
 	}
-	return pathChange{loss: true, table: update.Table}
+	change := pathChange{loss: true, table: update.Table}
+	if update.LinkIndex > 0 {
+		change.interfaces = append(change.interfaces, uint32(update.LinkIndex))
+	}
+	for _, hop := range update.MultiPath {
+		if hop != nil && hop.LinkIndex > 0 {
+			change.interfaces = append(change.interfaces, uint32(hop.LinkIndex))
+		}
+	}
+	return change
 }
 
 // linuxAddressLoss tells a notification that took away an address, and its link: a path on
@@ -30,7 +40,11 @@ func linuxAddressLoss(update netlink.AddrUpdate) pathChange {
 	if update.NewAddr {
 		return pathChange{}
 	}
-	return pathChange{loss: true, iface: uint32(max(update.LinkIndex, 0))}
+	change := pathChange{loss: true}
+	if update.LinkIndex > 0 {
+		change.interfaces = []uint32{uint32(update.LinkIndex)}
+	}
+	return change
 }
 
 // linuxPathScope is where a path lies: the links of its two families, and the tables its lookup

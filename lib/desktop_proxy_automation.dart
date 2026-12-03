@@ -341,6 +341,9 @@ extension _ProxyAutomation on DesktopProxy {
             )
             .isNotEmpty;
     for (final target in targets) {
+      // A check the core's path left ends at once, cancelled: its next target
+      // would hold the checker the new path's check waits for.
+      _checkPath(path);
       try {
         await _ping(
           {
@@ -378,6 +381,8 @@ extension _ProxyAutomation on DesktopProxy {
         }
         return;
       } on PlatformException catch (error) {
+        // Nor does its failure count on the new path.
+        _checkPath(path);
         final details = error.details is Map
             ? catalogMap(error.details)
             : <String, Object?>{};

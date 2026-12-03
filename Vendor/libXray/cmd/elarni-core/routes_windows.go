@@ -133,7 +133,7 @@ func bindPhysicalRoutes() error {
 		}}
 		xnet.DefaultResolver = net.DefaultResolver
 		physicalNetwork.wake = make(chan struct{}, 1)
-		physicalNetwork.watch(windowsPathSubscriptions(), defaultPathTiming, internet.SocketPathChanged, func(err error) {
+		physicalNetwork.watch(nil, windowsPathSubscriptions(), defaultPathTiming, internet.SocketPathChanged, func(err error) {
 			if flightrecorder.Enabled() {
 				flightrecorder.Record(flightrecorder.Event{Name: "windows_network_watch", Code: probe.Code(err)})
 			}
@@ -143,17 +143,21 @@ func bindPhysicalRoutes() error {
 	return nil
 }
 
-// watch starts the watcher of the helper's default paths and keeps its registrations up, for the
-// life of the process. Notifications only invalidate and record; no enumeration, socket work or
-// unregister inside callbacks. Each registration that fails is retried on its own while the
-// watcher polls: they count as down before the watcher starts, so it polls from its first wait.
-// The first sample is taken before subscribing; each registration reconciles it once it is up.
-func (c *physicalNetworkCache) watch(subscriptions []pathSubscribe, timing pathTiming, moved func(), failed func(error)) {
+// watch starts the watcher of the helper's default paths and keeps its registrations up until stop
+// closes (nil: for the life of the process); wait returns once each loop it started has ended.
+// Notifications only invalidate and record; no enumeration, socket work or unregister inside
+// callbacks. Each registration that fails is retried on its own while the watcher polls: they
+// count as down before the watcher starts, so it polls from its first wait. The first sample is
+// taken before subscribing; each registration reconciles it once it is up.
+func (c *physicalNetworkCache) watch(stop <-chan struct{}, subscriptions []pathSubscribe, timing pathTiming, moved func(), failed func(error)) (wait func()) {
 	c.down.Add(int32(len(subscriptions)))
-	go watchPath(&c.pathEvents, nil, c.defaultPath(), timing.settle, timing.poll, c.defaultPath, moved)
+	var loops sync.WaitGroup
+	start := c.defaultPath()
+	loops.Go(func() { watchPath(&c.pathEvents, stop, start, timing.settle, timing.poll, c.defaultPath, moved) })
 	for _, subscribe := range subscriptions {
-		go keepSubscribed(&c.pathEvents, nil, subscribe, c.changed, timing.backoff, failed)
+		loops.Go(func() { keepSubscribed(&c.pathEvents, stop, subscribe, c.changed, timing.backoff, failed) })
 	}
+	return loops.Wait
 }
 
 // changed records a notification: a loss when it took away a default route or an address.

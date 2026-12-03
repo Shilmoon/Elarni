@@ -340,22 +340,27 @@ func TestPathObserverStopsWithItsOwner(t *testing.T) {
 }
 
 // Review 2, finding 18: an address deleted on interface B, or a default route deleted in a table the
-// path's lookup does not consult, leaves the path on A as it was; an address of A that goes and
+// path's lookup does not consult or on interfaces it does not use, leaves the path on A as it was; an address of A that goes and
 // comes back before the watcher reads still moves it.
 func TestPathWatchCountsOnlyLossesOfThePathRead(t *testing.T) {
 	start := testRoute{2, "192.0.2.1", "192.0.2.10"}
 	path := &fakePath{current: start}
 	moves, _ := observeFake(t, path, nil)
 	settled(t, path, moves)
-	path.change(pathChange{loss: true, iface: 3})   // an address of B
-	path.change(pathChange{loss: true, table: 200}) // a default route of another table
-	path.change(pathChange{iface: 2})               // an address of A that was added
+	on := func(links ...uint32) []uint32 { return links }
+	path.change(pathChange{loss: true, interfaces: on(3)})                // an address of B
+	path.change(pathChange{loss: true, table: 200})                       // a default route of another table
+	path.change(pathChange{interfaces: on(2)})                            // an address of A that was added
+	path.change(pathChange{loss: true, table: 254, interfaces: on(3)})    // review 3, finding 41: B's standby default
+	path.change(pathChange{loss: true, table: 254, interfaces: on(3, 4)}) // a multipath default on B and C
 	expectNoMove(t, moves, "nothing of the path on A went away")
 	for _, lost := range []pathChange{
-		{loss: true, iface: 2},   // an address of A
-		{loss: true, table: 254}, // the main table's default route
-		{loss: true, table: 100}, // the default route of the table the lookup answered from
-		{loss: true},             // a loss whose place is not known
+		{loss: true, interfaces: on(2)},                // an address of A
+		{loss: true, table: 254},                       // the main table's default route
+		{loss: true, table: 100},                       // the default route of the table the lookup answered from
+		{loss: true, table: 254, interfaces: on(2)},    // the main table's default on A
+		{loss: true, table: 254, interfaces: on(3, 2)}, // a multipath default with a next hop on A
+		{loss: true}, // a loss whose place is not known
 	} {
 		path.set(testRoute{})
 		path.change(lost)
@@ -366,9 +371,9 @@ func TestPathWatchCountsOnlyLossesOfThePathRead(t *testing.T) {
 	}
 	// A loss that also moves the path is read through its signature, wherever it was.
 	path.set(testRoute{3, "198.51.100.1", "198.51.100.10"})
-	path.change(pathChange{loss: true, iface: 9})
+	path.change(pathChange{loss: true, interfaces: on(9)})
 	expectMove(t, moves, "the path moved to B")
 	// The read published B's link: an address of A is now another interface's.
-	path.change(pathChange{loss: true, iface: 2})
+	path.change(pathChange{loss: true, interfaces: on(2)})
 	expectNoMove(t, moves, "an address of A, which the path left")
 }

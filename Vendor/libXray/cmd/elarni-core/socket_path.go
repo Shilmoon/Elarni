@@ -8,12 +8,12 @@ import (
 )
 
 // pathChange is what one notification said: whether it took a default route or an address away,
-// and where: the lost address's interface, the lost route's routing table (0: not told, which
-// counts on any path).
+// and where: the lost address's interface or the interfaces of the lost route's next hops (none:
+// not told), and the lost route's routing table (0: not told). What is not told counts on any path.
 type pathChange struct {
-	loss  bool
-	iface uint32
-	table int
+	loss       bool
+	interfaces []uint32
+	table      int
 }
 
 // pathScope is where the last path read lies: its interfaces, and the routing tables its read
@@ -30,7 +30,8 @@ func (s *pathScope) lost(change pathChange) bool {
 		return false
 	case s == nil:
 		return true
-	case change.iface != 0 && !slices.Contains(s.interfaces, change.iface):
+	case len(change.interfaces) > 0 && !slices.ContainsFunc(change.interfaces, func(index uint32) bool { return slices.Contains(s.interfaces, index) }):
+		// Elarni: a default route on interfaces the path does not use (a standby default) is no loss of it.
 		return false
 	case change.table != 0 && s.tables != nil && !slices.Contains(s.tables, change.table):
 		return false

@@ -7,6 +7,7 @@ import (
 	"errors"
 	"net"
 	"net/netip"
+	"reflect"
 	"sync"
 	"sync/atomic"
 	"syscall"
@@ -389,27 +390,29 @@ func TestPhysicalDefaultRouteLossInsideTheSettleReopensSockets(t *testing.T) {
 // Each callback only records what its row says: a default route or an address that went away is a loss.
 func TestWindowsNotificationsRecordLosses(t *testing.T) {
 	route := func(prefix string) *winipcfg.MibIPforwardRow2 {
-		var row winipcfg.MibIPforwardRow2
+		row := winipcfg.MibIPforwardRow2{InterfaceIndex: 7}
 		if err := row.DestinationPrefix.SetPrefix(netip.MustParsePrefix(prefix)); err != nil {
 			t.Fatal(err)
 		}
 		return &row
 	}
+	onSeven := pathChange{loss: true, interfaces: []uint32{7}}
 	for _, test := range []struct {
 		kind winipcfg.MibNotificationType
 		row  *winipcfg.MibIPforwardRow2
-		loss bool
+		want pathChange
 	}{
-		{winipcfg.MibDeleteInstance, route("0.0.0.0/0"), true},
-		{winipcfg.MibDeleteInstance, route("::/0"), true},
-		{winipcfg.MibDeleteInstance, route("192.168.1.0/24"), false},
-		{winipcfg.MibDeleteInstance, route("203.0.113.7/32"), false}, // a route to one server is not watched
-		{winipcfg.MibAddInstance, route("0.0.0.0/0"), false},
-		{winipcfg.MibParameterNotification, route("0.0.0.0/0"), false},
-		{winipcfg.MibDeleteInstance, nil, false},
+		{winipcfg.MibDeleteInstance, route("0.0.0.0/0"), onSeven},
+		{winipcfg.MibDeleteInstance, route("::/0"), onSeven},
+		{winipcfg.MibDeleteInstance, route("192.168.1.0/24"), pathChange{}},
+		{winipcfg.MibDeleteInstance, route("203.0.113.7/32"), pathChange{}}, // a route to one server is not watched
+		{winipcfg.MibAddInstance, route("0.0.0.0/0"), pathChange{}},
+		{winipcfg.MibParameterNotification, route("0.0.0.0/0"), pathChange{}},
+		// Review 3, finding 41: a deletion without its row is a loss whose place is not known.
+		{winipcfg.MibDeleteInstance, nil, pathChange{loss: true}},
 	} {
-		if got := windowsRouteLoss(test.kind, test.row); got != test.loss {
-			t.Errorf("route %v %v: loss %t, want %t", test.kind, test.row, got, test.loss)
+		if got := windowsRouteLoss(test.kind, test.row); !reflect.DeepEqual(got, test.want) {
+			t.Errorf("route %v %v: %+v, want %+v", test.kind, test.row, got, test.want)
 		}
 	}
 	for kind, loss := range map[winipcfg.MibNotificationType]bool{
@@ -417,13 +420,13 @@ func TestWindowsNotificationsRecordLosses(t *testing.T) {
 	} {
 		want := pathChange{loss: loss}
 		if loss {
-			want.iface = 7
+			want.interfaces = []uint32{7}
 		}
-		if got := windowsAddressLoss(kind, &winipcfg.MibUnicastIPAddressRow{InterfaceIndex: 7}); got != want {
+		if got := windowsAddressLoss(kind, &winipcfg.MibUnicastIPAddressRow{InterfaceIndex: 7}); !reflect.DeepEqual(got, want) {
 			t.Errorf("address %v: %+v, want %+v", kind, got, want)
 		}
 	}
-	if got := windowsAddressLoss(winipcfg.MibDeleteInstance, nil); got != (pathChange{loss: true}) {
+	if got := windowsAddressLoss(winipcfg.MibDeleteInstance, nil); !reflect.DeepEqual(got, pathChange{loss: true}) {
 		t.Errorf("a deletion without its row: %+v, want a loss anywhere", got)
 	}
 }
@@ -452,18 +455,59 @@ func TestPhysicalAddressLossCountsOnThePathsInterfaceOnly(t *testing.T) {
 	}
 }
 
+// Review 3, finding 41: withdrawing the standby default on interface 9 and its address moves
+// nothing; the active default on the path's interface 7 withdrawn and restored before the watcher
+// reads moves it.
+func TestPhysicalStandbyDefaultWithdrawalMovesNothing(t *testing.T) {
+	fixture := &windowsPathFixture{path: windowsDefaultPath{nextHop: netip.MustParseAddr("192.0.2.1"), addresses: "192.0.2.10"}}
+	cache := fixture.cache()
+	moved := watchFixture(t, cache)
+	route := func(kind winipcfg.MibNotificationType, index uint32) pathChange {
+		row := winipcfg.MibIPforwardRow2{InterfaceIndex: index}
+		if err := row.DestinationPrefix.SetPrefix(netip.MustParsePrefix("0.0.0.0/0")); err != nil {
+			t.Fatal(err)
+		}
+		return windowsRouteLoss(kind, &row)
+	}
+	cache.changed(route(winipcfg.MibDeleteInstance, 9))
+	cache.changed(windowsAddressLoss(winipcfg.MibDeleteInstance, &winipcfg.MibUnicastIPAddressRow{InterfaceIndex: 9}))
+	select {
+	case <-moved:
+		t.Fatal("the standby default withdrawn on interface 9 with its address reopened sockets")
+	case <-time.After(100 * time.Millisecond):
+	}
+	cache.changed(route(winipcfg.MibDeleteInstance, 7))
+	cache.changed(route(winipcfg.MibAddInstance, 7))
+	select {
+	case <-moved:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the active default withdrawn and restored did not reopen sockets")
+	}
+}
+
 // Review 2, finding 22: the helper's registrations count as down before its watcher starts, so
 // with every one failing the watcher polls and reads a move no notification announced.
 func TestPhysicalNetworkWatchPollsWhileEveryRegistrationFails(t *testing.T) {
 	fixture := &windowsPathFixture{path: windowsDefaultPath{nextHop: netip.MustParseAddr("192.0.2.1"), addresses: "192.0.2.10"}}
 	cache := fixture.cache()
-	t.Cleanup(func() { close(cache.wake) })
 	refused := func(func(pathChange)) (<-chan struct{}, func(), error) { return nil, nil, errors.New("refused") }
 	var failures atomic.Int32
 	moved := make(chan struct{}, 4)
 	// Retried an hour later: the test reads only the polls in between.
 	timing := pathTiming{settle: time.Millisecond, poll: 20 * time.Millisecond, backoff: func(int) time.Duration { return time.Hour }}
-	cache.watch([]pathSubscribe{refused, refused, refused}, timing, func() { moved <- struct{}{} }, func(error) { failures.Add(1) })
+	stop := make(chan struct{})
+	wait := cache.watch(stop, []pathSubscribe{refused, refused, refused}, timing, func() { moved <- struct{}{} }, func(error) { failures.Add(1) })
+	// Review 3, finding 45: the watcher and each registration loop, waiting out its backoff, end with the test.
+	t.Cleanup(func() {
+		close(stop)
+		ended := make(chan struct{})
+		go func() { wait(); close(ended) }()
+		select {
+		case <-ended:
+		case <-time.After(5 * time.Second):
+			t.Error("the watch's loops still run after it stopped")
+		}
+	})
 	for deadline := time.Now().Add(5 * time.Second); failures.Load() < 3; time.Sleep(time.Millisecond) {
 		if time.Now().After(deadline) {
 			t.Fatal("the registrations were not tried")
@@ -479,6 +523,39 @@ func TestPhysicalNetworkWatchPollsWhileEveryRegistrationFails(t *testing.T) {
 	case <-moved:
 	case <-time.After(5 * time.Second):
 		t.Fatal("a poll did not read the new gateway while every registration failed")
+	}
+}
+
+// Review 3, finding 42: when the best-route lookup fails, the proxy core's path is the family's
+// default route with the lowest metric, the route's plus its interface's.
+func TestWindowsProxyPathFallsBackToTheLowestMetricDefault(t *testing.T) {
+	row := func(prefix, nextHop string, index, metric uint32) winipcfg.MibIPforwardRow2 {
+		row := winipcfg.MibIPforwardRow2{InterfaceIndex: index, Metric: metric}
+		if row.DestinationPrefix.SetPrefix(netip.MustParsePrefix(prefix)) != nil || row.NextHop.SetAddr(netip.MustParseAddr(nextHop)) != nil {
+			t.Fatal(prefix, nextHop)
+		}
+		return row
+	}
+	routes := []winipcfg.MibIPforwardRow2{
+		row("0.0.0.0/0", "192.0.2.1", 7, 25),   // 25 + 10
+		row("0.0.0.0/0", "198.51.100.1", 9, 5), // 5 + 50: the route's own metric alone is lower
+		row("0.0.0.0/0", "203.0.113.1", 4, 0),  // its interface's metric cannot be read
+		row("192.168.0.0/16", "0.0.0.0", 3, 0), // not a default
+		row("::/0", "fe80::1", 11, 1),          // the other family
+	}
+	interfaces := map[uint32]uint32{7: 10, 9: 50, 3: 0, 11: 0}
+	metric := func(row *winipcfg.MibIPforwardRow2) (uint32, bool) {
+		value, found := interfaces[row.InterfaceIndex]
+		return value, found
+	}
+	if index, nextHop, ok := windowsLowestDefault(routes, true, metric); !ok || index != 7 || nextHop != netip.MustParseAddr("192.0.2.1") {
+		t.Errorf("IPv4: interface %d via %v (%t), want 7 via 192.0.2.1", index, nextHop, ok)
+	}
+	if index, nextHop, ok := windowsLowestDefault(routes, false, metric); !ok || index != 11 || nextHop != netip.MustParseAddr("fe80::1") {
+		t.Errorf("IPv6: interface %d via %v (%t), want 11 via fe80::1", index, nextHop, ok)
+	}
+	if index, _, ok := windowsLowestDefault(routes[3:4], true, metric); ok {
+		t.Errorf("without a default: interface %d", index)
 	}
 }
 

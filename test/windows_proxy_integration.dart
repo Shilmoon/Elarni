@@ -6261,6 +6261,127 @@ if tunnel: note('closed')
       timeout: const Timeout(Duration(seconds: 90)),
     );
 
+  // Review 3, finding 43: a check begun on one path whose first target fails
+  // after the core reported another ends there, cancelled: it does not hold
+  // the checker for another target's timeout before the new path's check.
+  test(
+    'a health check whose target fails on a newer path tries no further target',
+    () async {
+      await backend.dispose();
+      backend = createBackend(
+        automationProbeSeconds: 5,
+        livenessInterval: const Duration(minutes: 5),
+        livenessTargets: [
+          {
+            'id': 'fixture',
+            'url': 'http://127.0.0.1:${target.port}/fixture',
+            'expectedStatus': 200,
+            'expectedBody': body,
+          },
+        ],
+      );
+      PathProcess? core;
+      pathCores = (process, method) {
+        if (method == 'runXrayFromJson') core = process;
+      };
+      // The two health targets: each request waits for the test's answer, a
+      // pass or a status the check does not expect.
+      final health = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+      final answers = <Completer<bool>>[];
+      final requests =
+          StreamController<({String path, Completer<bool> answer})>();
+      final arrivals = StreamIterator(requests.stream);
+      health.listen((request) async {
+        final answer = Completer<bool>();
+        answers.add(answer);
+        requests.add((path: request.uri.path, answer: answer));
+        final ok = await answer.future;
+        request.response.persistentConnection = false;
+        request.response.statusCode = ok ? 200 : 404;
+        request.response.write(body);
+        await request.response.close();
+      });
+      // Two targets need two host names; an IPv4-mapped literal reaches the
+      // same IPv4 listener without a lookup.
+      AutomationTarget healthTarget(String name, String host) =>
+          AutomationTarget(
+            id: name,
+            url: 'http://$host:${health.port}/$name',
+            expectedStatus: 200,
+            expectedBody: body,
+          );
+      try {
+        final imported = await backend.control.importClientProfiles(
+          content: profile,
+        );
+        final group = imported.snapshot.subscriptions.single;
+        final node = group.nodes.single.id;
+        await backend.control.selectNode(node);
+        await backend.control.configureAutomation(
+          AutomationConfiguration(
+            enabled: true,
+            policy: AutomationSelectionPolicy.fixed,
+            subscriptionId: group.id,
+            nodeIds: [node],
+            targets: [
+              healthTarget('first', '127.0.0.1'),
+              healthTarget('second', '[::ffff:127.0.0.1]'),
+            ],
+          ),
+        );
+        expect(await backend.control.connect(), 'connected');
+        // The path the core starts on (A).
+        core!.reportPath(1000);
+        // A's check asks its first target and waits for the answer.
+        expect(
+          await arrivals.moveNext().timeout(const Duration(seconds: 20)),
+          isTrue,
+        );
+        expect(arrivals.current.path, '/first');
+        final first = arrivals.current.answer;
+        // The core moves to B while that request runs; then it fails.
+        core!.reportPath(1001);
+        await Future<void>.delayed(const Duration(milliseconds: 300));
+        first.complete(false);
+        // The next request is B's check, at its first target.
+        expect(
+          await arrivals.moveNext().timeout(
+            const Duration(seconds: 8),
+            onTimeout: () => false,
+          ),
+          isTrue,
+          reason: 'no request followed the failed one',
+        );
+        expect(
+          arrivals.current.path,
+          '/first',
+          reason: "A's stale check went on to its second target",
+        );
+        // B's first request stays unanswered, so B asks nothing more: any
+        // request now would be A's second target.
+        expect(
+          await arrivals.moveNext().timeout(
+            const Duration(seconds: 1),
+            onTimeout: () => false,
+          ),
+          isFalse,
+          reason: "A's stale check asked its second target",
+        );
+      } finally {
+        for (final answer in answers) {
+          if (!answer.isCompleted) answer.complete(true);
+        }
+        await backend.control.disconnect();
+        await health.close(force: true);
+        // A held value pauses the iterator; closing would wait for it. Not
+        // awaited: an iterator that never listened leaves it pending.
+        await arrivals.cancel();
+        unawaited(requests.close());
+      }
+    },
+    timeout: const Timeout(Duration(seconds: 90)),
+  );
+
   // A failover whose failed check ran before a path change must not stop the
   // core: the journal save yields before the restart, and the core may work
   // on the new path.

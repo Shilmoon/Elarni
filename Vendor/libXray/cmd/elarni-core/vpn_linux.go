@@ -1177,11 +1177,47 @@ type linuxRoute struct {
 // lookup (ip route get ... mark) sends nothing; documentation addresses follow the default.
 func linuxPhysicalPath(mark uint32) (path [2]linuxRoute) {
 	for i, destination := range []string{"192.0.2.1", "2001:db8::1"} {
-		if routes, err := netlink.RouteGetWithOptions(net.ParseIP(destination), &netlink.RouteGetOptions{Mark: mark}); err == nil && len(routes) > 0 {
+		routes, err := netlink.RouteGetWithOptions(net.ParseIP(destination), &netlink.RouteGetOptions{Mark: mark})
+		if err == nil && len(routes) > 0 && routes[0].Type == unix.RTN_UNICAST {
 			path[i] = linuxRoute{routes[0].LinkIndex, routes[0].Gw.String(), routes[0].Src.String(), routes[0].Table}
+			continue
 		}
+		// Elarni: a route that filters the documentation prefix (unreachable, prohibit, blackhole or
+		// throw 192.0.2.0/24) answers every lookup alike, which would hide a change of the default
+		// route: read that route itself.
+		path[i] = linuxMainDefault([2]int{netlink.FAMILY_V4, netlink.FAMILY_V6}[i])
 	}
 	return path
+}
+
+// linuxMainDefault is the family's default route in the main table that the kernel ranks first
+// (the lowest priority), as a path sample; none gives the empty one.
+func linuxMainDefault(family int) linuxRoute {
+	routes, err := netlink.RouteListFiltered(family, &netlink.Route{Table: unix.RT_TABLE_MAIN, Type: unix.RTN_UNICAST},
+		netlink.RT_FILTER_TABLE|netlink.RT_FILTER_TYPE)
+	if err != nil {
+		return linuxRoute{}
+	}
+	var first *netlink.Route
+	for i := range routes {
+		route := &routes[i]
+		if route.Dst != nil {
+			if ones, _ := route.Dst.Mask.Size(); ones != 0 {
+				continue
+			}
+		}
+		if first == nil || route.Priority < first.Priority {
+			first = route
+		}
+	}
+	if first == nil {
+		return linuxRoute{}
+	}
+	link, gateway := first.LinkIndex, first.Gw
+	if link == 0 && len(first.MultiPath) > 0 && first.MultiPath[0] != nil {
+		link, gateway = first.MultiPath[0].LinkIndex, first.MultiPath[0].Gw
+	}
+	return linuxRoute{link, gateway.String(), first.Src.String(), first.Table}
 }
 
 // linuxStrictReversePath reports whether the IPv4 reverse-path filter is strict (1) on the physical

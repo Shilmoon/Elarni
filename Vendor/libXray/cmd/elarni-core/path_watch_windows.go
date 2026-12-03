@@ -39,11 +39,18 @@ func readWindowsPath(indexes *[2]uint32) (path windowsPath) {
 	for i, destination := range windowsPathDestinations {
 		half := &path[i]
 		if indexes == nil {
-			route, ok := windowsBestRoute(destination)
-			if !ok {
-				continue
+			if route, ok := windowsBestRoute(destination); ok {
+				half.index, half.nextHop = route.InterfaceIndex, route.NextHop.Addr()
+			} else {
+				// Elarni: a route that filters the documentation prefix fails every lookup alike,
+				// which would hide a change of the default route: read that route itself.
+				if routes == nil {
+					routes, _ = winipcfg.GetIPForwardTable2(windows.AF_UNSPEC)
+				}
+				if half.index, half.nextHop, ok = windowsLowestDefault(routes, i == 0, windowsInterfaceMetric); !ok {
+					continue
+				}
 			}
-			half.index, half.nextHop = route.InterfaceIndex, route.NextHop.Addr()
 		} else {
 			if half.index = indexes[i]; half.index == 0 {
 				continue
@@ -78,6 +85,37 @@ func windowsPathScope(path windowsPath) (scope pathScope) {
 	return scope
 }
 
+// windowsLowestDefault is the family's default route Windows ranks first: the lowest metric, the
+// route's plus its interface's (interfaceMetric; a route whose interface it cannot read is left out).
+func windowsLowestDefault(routes []winipcfg.MibIPforwardRow2, ipv4 bool, interfaceMetric func(*winipcfg.MibIPforwardRow2) (uint32, bool)) (index uint32, nextHop netip.Addr, ok bool) {
+	lowest := uint64(math.MaxUint64)
+	for i := range routes {
+		row := &routes[i]
+		prefix := row.DestinationPrefix.Prefix()
+		if !prefix.IsValid() || prefix.Bits() != 0 || prefix.Addr().Is4() != ipv4 {
+			continue
+		}
+		own, found := interfaceMetric(row)
+		if metric := uint64(row.Metric) + uint64(own); found && metric < lowest {
+			lowest, index, nextHop, ok = metric, row.InterfaceIndex, row.NextHop.Addr(), true
+		}
+	}
+	return index, nextHop, ok
+}
+
+// windowsInterfaceMetric is the metric of a route's interface in the route's family.
+func windowsInterfaceMetric(row *winipcfg.MibIPforwardRow2) (uint32, bool) {
+	family := winipcfg.AddressFamily(windows.AF_INET6)
+	if row.DestinationPrefix.Prefix().Addr().Is4() {
+		family = windows.AF_INET
+	}
+	ipif, err := row.InterfaceLUID.IPInterface(family)
+	if err != nil {
+		return 0, false
+	}
+	return ipif.Metric, true
+}
+
 // windowsBestRoute is the route Windows picks now for a new connection to the destination.
 func windowsBestRoute(destination netip.Addr) (route winipcfg.MibIPforwardRow2, ok bool) {
 	var target, source winipcfg.RawSockaddrInet
@@ -89,9 +127,21 @@ func windowsBestRoute(destination netip.Addr) (route winipcfg.MibIPforwardRow2, 
 	return route, failed == 0
 }
 
-// windowsRouteLoss tells a notification that took away a default route.
-func windowsRouteLoss(kind winipcfg.MibNotificationType, row *winipcfg.MibIPforwardRow2) bool {
-	return kind == winipcfg.MibDeleteInstance && row != nil && row.DestinationPrefix.PrefixLength == 0
+// windowsRouteLoss tells a notification that took away a default route, and its interface: a path
+// on another interface (a standby default beside the active one) lost nothing. A deletion without
+// its row counts on any path.
+func windowsRouteLoss(kind winipcfg.MibNotificationType, row *winipcfg.MibIPforwardRow2) pathChange {
+	switch {
+	case kind != winipcfg.MibDeleteInstance:
+		return pathChange{}
+	case row == nil:
+		return pathChange{loss: true}
+	case row.DestinationPrefix.PrefixLength != 0:
+		return pathChange{}
+	case row.InterfaceIndex == 0:
+		return pathChange{loss: true}
+	}
+	return pathChange{loss: true, interfaces: []uint32{row.InterfaceIndex}}
 }
 
 // windowsAddressLoss tells a notification that took away an address, and its interface: a path
@@ -101,8 +151,8 @@ func windowsAddressLoss(kind winipcfg.MibNotificationType, row *winipcfg.MibUnic
 		return pathChange{}
 	}
 	change := pathChange{loss: true}
-	if row != nil {
-		change.iface = row.InterfaceIndex
+	if row != nil && row.InterfaceIndex != 0 {
+		change.interfaces = []uint32{row.InterfaceIndex}
 	}
 	return change
 }
@@ -113,7 +163,7 @@ func windowsPathSubscriptions() []pathSubscribe {
 	return []pathSubscribe{
 		func(notify func(pathChange)) (<-chan struct{}, func(), error) {
 			callback, err := winipcfg.RegisterRouteChangeCallback(func(kind winipcfg.MibNotificationType, row *winipcfg.MibIPforwardRow2) {
-				notify(pathChange{loss: windowsRouteLoss(kind, row)})
+				notify(windowsRouteLoss(kind, row))
 			})
 			if err != nil {
 				return nil, nil, err
