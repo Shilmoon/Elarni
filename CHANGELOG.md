@@ -33,7 +33,9 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
   through it, on Android, Windows, Linux and with the Xray TUN backend on macOS and iOS: when the
   system deleted or revoked the interface, or Windows' Wintun ring broke, the core stopped reading
   it but still reported itself running. It now reports itself stopped, so the app restarts or ends
-  the tunnel as for a core that stopped.
+  the tunnel as for a core that stopped, and shows the log line that says why; on macOS and iOS
+  the core is also stopped then, so its local proxies no longer answer while the app shows the
+  failure.
 
 ## 0.6.6 - 2026-11-30
 

@@ -86,6 +86,36 @@ private final class PumpBridge: PacketBridge, @unchecked Sendable {
   var counters: [String: UInt64] { [:] }
 }
 
+/// A core that reports itself stopped and notes the lifecycle state each stop() saw.
+private final class LostCore: XrayCore, @unchecked Sendable {
+  let lifecycle: ProviderLifecycleCoordinator
+  let stops = Locked<[ProviderLifecycleState]>([])
+  let failsToStop: Bool
+  init(_ lifecycle: ProviderLifecycleCoordinator, failsToStop: Bool = false) {
+    self.lifecycle = lifecycle
+    self.failsToStop = failsToStop
+  }
+  struct StopFailed: Error {}
+  func prepare(plan: TunnelPlan, endpoint: inout SecretValue, servers: [String: SecretValue],
+               inboundCredentials: InboundCredentials?, attempt: ProviderBoundaryAttempt) async throws -> PreparedXray {
+    PreparedXray(config: "", addresses: [], memoryLimitBytes: 0)
+  }
+  func start(_ prepared: PreparedXray, attempt: ProviderBoundaryAttempt) async throws {}
+  func stop() async throws {
+    stops.withValue { $0.append(lifecycle.state) }
+    if failsToStop { throw StopFailed() }
+  }
+  func isRunning() async -> Bool { false }
+  func metrics() async -> [String: UInt64] { [:] }
+  func passesTraffic(url: String, timeout: Int) async -> Bool { false }
+  func transfer(url: String, timeout: Int, idleMs: Int?) async -> String { "inconclusive" }
+  func socketPathChanged() async -> Bool { false }
+  func moveOpenedConnections() async {}
+  #if DEBUG
+  func injectExit() {}
+  #endif
+}
+
 @main
 struct CoreChecks {
   struct Failure: Error { let message: String }
@@ -216,6 +246,31 @@ struct CoreChecks {
         try expect(lifecycle.beginStart() == nil && lifecycle.beginSwitch() == nil, "quarantine admitted new work")
       }
     }
+
+    // A core whose TUN stopped reading reports itself stopped while it still serves its proxy listeners and
+    // connections: the monitor stops it before the provider shows the failure, which keeps the routes. It leaves
+    // a core alone that a switch or Stop owns by then.
+    for failsToStop in [false, true] {
+      let lifecycle = ProviderLifecycleCoordinator()
+      let generation = lifecycle.beginStart()!
+      try expect(lifecycle.markRunning(generation), "startup transition")
+      let core = LostCore(lifecycle, failsToStop: failsToStop)
+      let protected = await ProviderCoreLoss.protect(core: core, lifecycle: lifecycle, generation: generation)
+      try expect(protected, "lost core did not enter the failure state")
+      try expect(core.stops.snapshot == [.running(generation)], "lost core not stopped before the failure state")
+      try expect(lifecycle.state == .protectedFailure(generation), "lost core left \(lifecycle.state.label)")
+      let again = await ProviderCoreLoss.protect(core: core, lifecycle: lifecycle, generation: generation)
+      try expect(!again && core.stops.snapshot.count == 1, "a failed generation was stopped again")
+      let switching = ProviderLifecycleCoordinator()
+      let other = switching.beginStart()!
+      try expect(switching.markRunning(other) && switching.beginSwitch() == other, "switch admission")
+      let owned = LostCore(switching, failsToStop: failsToStop)
+      let taken = await ProviderCoreLoss.protect(core: owned, lifecycle: switching, generation: other)
+      try expect(!taken && owned.stops.snapshot.isEmpty && switching.state == .switching(other),
+                 "monitor stopped a switching core")
+    }
+    passed += 1
+    print("PASS a lost core is stopped before the provider shows the failure")
 
     try check("cancelled switch identities reject late messages and saturation") {
       let cancellations = ProviderSwitchCancellation()

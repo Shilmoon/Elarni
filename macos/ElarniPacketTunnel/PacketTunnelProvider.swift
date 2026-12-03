@@ -957,8 +957,9 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
           attempt: attempt
         )
         ProviderBoundaryEvidence.finalFailure(attempt: attempt)
-        // Retain routes and packet ownership until recovery or explicit stop.
-        if lifecycle.protectFailure(generation) {
+        // The core is stopped, as one whose TUN failed still serves its proxies; routes and packet ownership
+        // are retained until recovery or explicit stop.
+        if await ProviderCoreLoss.protect(core: xray, lifecycle: lifecycle, generation: generation) {
           reasserting = true
 #if os(iOS)
           IOSConnectionAlerts.failed()
