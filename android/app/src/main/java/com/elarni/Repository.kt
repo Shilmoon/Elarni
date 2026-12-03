@@ -310,7 +310,7 @@ class Repository(private val app: ElarniApplication) {
             if (value == "connected") transfer.started(Automation.clock(), runningServer()) else transfer.stopped()
         }
         // A new start counts from zero again.
-        if (value != "connected" || mutable.value.connection != "connected") trafficSample = null
+        if (value != "connected" || mutable.value.connection != "connected") synchronized(sampling) { trafficSample = null }
         mutable.update { val kept = value == "connected" && it.connection == "connected"
             it.copy(connection = value, liveness = it.liveness.takeIf { kept }, noTrafficSince = it.noTrafficSince.takeIf { kept }, rate = it.rate.takeIf { kept },
                 stalled = it.stalled && kept) }
@@ -318,6 +318,8 @@ class Repository(private val app: ElarniApplication) {
     }
     /** Whether the app's screen is in front (MainActivity sets it), where Home shows the speed. */
     @Volatile var inFront = false
+    /** Guards [trafficSample]: the tick reads the counters without the lock too ([sampleTraffic]). */
+    private val sampling = Any()
     private var trafficSample: LongArray? = null
     private var livenessAt: Double? = null
     private var livenessUplink = 0L
@@ -1150,8 +1152,39 @@ class Repository(private val app: ElarniApplication) {
             try { requestConnect(false, boot = true) } catch (error: Exception) { report(error) }
         }
     }
+    /** Reads the running core's counters into the speed, and into the other counters with [monitoring] on. [unlocked]: the
+     *  tick found the lock taken, so a speed for a connection that ended meanwhile is dropped. */
+    private fun sampleTraffic(monitoring: Boolean, unlocked: Boolean = false) {
+        // A widget alone reads the counters for its speed line; the app reads them only on screen: for Home's speed
+        // while it is in front, and for the other counters with monitoring on.
+        if ((monitoring || inFront) && app.getSystemService(android.os.PowerManager::class.java).isInteractive || Widgets.shown(app)) {
+            val metrics = synchronized(sampling) {
+                val metrics = Native.call("getRuntimeMetrics")
+                val sample = TrafficRate.sample(metrics)
+                val rate = trafficSample?.let { TrafficRate.between(it, sample) }
+                trafficSample = sample
+                mutable.update { if (unlocked && it.connection != "connected") it else it.copy(metrics = if (monitoring) metrics else it.metrics, rate = rate ?: it.rate) }
+                metrics
+            }
+            Widgets.traffic(app, metrics, mutable.value)
+        } else {
+            // Back in front, a speed from before would be stale, and the first reading would average the time away.
+            synchronized(sampling) { trafficSample = null }
+            if (mutable.value.rate != null) mutable.update { it.copy(rate = null) }
+        }
+    }
     suspend fun tick() {
-        ready.await(); if (!mutex.tryLock()) return
+        ready.await()
+        if (!mutex.tryLock()) {
+            // A recovery round holds the lock for up to a minute, and a command for as long as it runs; the speed line
+            // would stand still meanwhile, while the user watches it. Only the counters are read: the published state
+            // says whether the tunnel is up and how monitoring is set ([catalog] is the lock's).
+            val state = mutable.value
+            if (state.connection == "connected" && storageFailure == null && !stopRequested.get())
+                // The core may be stopping under the lock; a failed reading is no failure of anything the user did.
+                try { sampleTraffic(state.catalog.mapObject("settings").optBoolean("monitoringEnabled"), unlocked = true) } catch (_: Exception) { }
+            return
+        }
         try {
             // An approval gates only applying its candidate; recovery keeps running on the applied catalog.
             if (storageFailure != null || stopRequested.get()) return
@@ -1173,23 +1206,7 @@ class Repository(private val app: ElarniApplication) {
                         restartInTunnel(generation)
                     } else try { engine.stop(releaseTunnel = !wantsRecovery()) } finally { state("failed") }
                 }
-                else {
-                    val monitoring = catalog.settings.optBoolean("monitoringEnabled")
-                    // A widget alone reads the counters for its speed line; the app reads them only on screen: for Home's speed
-                    // while it is in front, and for the other counters with monitoring on.
-                    if ((monitoring || inFront) && app.getSystemService(android.os.PowerManager::class.java).isInteractive || Widgets.shown(app)) {
-                        val metrics = Native.call("getRuntimeMetrics")
-                        val sample = TrafficRate.sample(metrics)
-                        val rate = trafficSample?.let { TrafficRate.between(it, sample) }
-                        trafficSample = sample
-                        mutable.update { it.copy(metrics = if (monitoring) metrics else it.metrics, rate = rate ?: it.rate) }
-                        Widgets.traffic(app, metrics, mutable.value)
-                    } else {
-                        // Back in front, a speed from before would be stale, and the first reading would average the time away.
-                        trafficSample = null
-                        if (mutable.value.rate != null) mutable.update { it.copy(rate = null) }
-                    }
-                }
+                else sampleTraffic(catalog.settings.optBoolean("monitoringEnabled"))
                 // With failover on, its health check stands in for liveness after the first check: one probe a tick, none offline.
                 if (engine.running && mutable.value.connection == "connected" && automation.online && (livenessAt == null || !config.optBoolean("enabled")))
                     probed = liveness(catalog, generation)

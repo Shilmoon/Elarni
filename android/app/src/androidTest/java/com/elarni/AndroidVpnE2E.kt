@@ -1036,6 +1036,54 @@ class AndroidVpnE2E {
         }
     }
 
+    /** Sends [size] bytes up through the running core's SOCKS listener to the server, as an app's upload does. */
+    private fun upload(size: Int) {
+        val proxy = URI(Engine.fetchProxy!!)
+        val (user, password) = proxy.userInfo.split(":").map { it.toByteArray() }
+        Socket(proxy.host, proxy.port).use { socket ->
+            socket.soTimeout = 5000
+            val input = DataInputStream(socket.getInputStream()); val output = socket.getOutputStream()
+            fun read(count: Int) = ByteArray(count).also(input::readFully)
+            output.write(byteArrayOf(5, 1, 2)); assertEquals("SOCKS method", 2, read(2)[1].toInt())
+            output.write(byteArrayOf(1, user.size.toByte()) + user + byteArrayOf(password.size.toByte()) + password)
+            assertEquals("SOCKS login", 0, read(2)[1].toInt())
+            output.write(byteArrayOf(5, 1, 0, 1, 10, 0, 2, 2, (httpPort ushr 8).toByte(), httpPort.toByte()))
+            val reply = read(4); assertEquals("SOCKS connect", 0, reply[1].toInt())
+            read(when (reply[3].toInt()) { 1 -> 4; 4 -> 16; else -> input.readUnsignedByte() } + 2)
+            // SocksFixture reads the request's lines before it answers and closes.
+            output.write("GET / HTTP/1.1\r\nX-Fill: ${"x".repeat(size)}\r\n\r\n".toByteArray())
+            while (input.read() != -1) { }
+        }
+    }
+
+    // A recovery round holds the repository lock for up to a minute, and a server test for its timeout. The 2 s tick that
+    // found the lock taken skipped its traffic reading too, so Home's and the widget's speed stood still meanwhile.
+    @Test fun speedKeepsUpdatingWhileACommandHoldsTheLock() {
+        SocksFixture().use { upstream -> ServerSocket(0, 4, InetAddress.getByName("127.0.0.1")).use { silent ->
+            call("import", obj("text" to "socks://127.0.0.1:${upstream.port}#Primary\nsocks://127.0.0.1:${silent.localPort}#Silent"))
+            val nodes = snapshot().nodes
+            call("select", obj("id" to nodes.first { it.string("name") == "Primary" }.getString("id")))
+            connect()
+            // Monitoring stays off: Home in front is reason enough to read the counters.
+            assertFalse(snapshot().settings.optBoolean("monitoringEnabled"))
+            val fast = 100_000L
+            ui.waitUntil(10_000) { repo.state.value.rate.let { it != null && it.up < fast } }
+            // A test of a server that never answers holds the lock for its whole timeout.
+            val slow = nodes.first { it.string("name") == "Silent" }.getString("id")
+            val probe = Executors.newSingleThreadExecutor().submit {
+                runCatching { call("ping", obj("id" to slow, "protocol" to "proxy", "url" to "http://10.0.2.2:$httpPort/", "timeout" to 15, "expectedStatus" to 200, "expectedBody" to "")) }
+            }
+            try {
+                ui.waitUntil(5_000) { repo.state.value.working }
+                try { ui.waitUntil(10_000) { upload(256 * 1024); repo.state.value.rate.let { it != null && it.up >= fast } } }
+                catch (_: androidx.compose.ui.test.ComposeTimeoutException) { }
+                val rate = repo.state.value.rate
+                assertTrue("The speed stood still while the test held the lock: $rate", rate != null && rate.up >= fast)
+                assertTrue("The speed moved only once the test ended", repo.state.value.working)
+            } finally { probe.get(30, java.util.concurrent.TimeUnit.SECONDS) }
+        } }
+    }
+
     @Test fun untrustedWiFiConnectsOncePerJoin() {
         SocksFixture().use { upstream ->
             call("import", obj("text" to "socks://127.0.0.1:${upstream.port}#Wi-Fi%20fixture"))

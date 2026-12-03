@@ -18,6 +18,9 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
   the tunnel and remembered a Disconnect. Such a request now waits until the previous server is back.
 - Android: **System info** and **Route table** open at once while a refresh, a Connect or a
   recovery check is running. They used to show "Loading…" until it ended, up to a minute.
+- **Android: the speed on Home and on the widget stood still while Elarni checked servers**,
+  switched to another one after a failure or ran a server test, for up to a minute. It now keeps
+  updating every 2 seconds meanwhile.
 
 ## 0.6.6 - 2026-11-30
 
