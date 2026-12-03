@@ -11,6 +11,7 @@ import (
 
 // deadPeerSettings are a socket's own keepalive and retransmission limit, put back after the check.
 type deadPeerSettings struct {
+	kind                                    checkKind // the check that changed them
 	keepAlive, idle, interval, count, limit int
 }
 
@@ -26,9 +27,9 @@ func isNoRoute(err error) bool {
 	return false
 }
 
-// armDeadPeer saves the socket's settings and sets those of the check.
-func armDeadPeer(fd uintptr) (deadPeerSettings, error) {
-	var saved deadPeerSettings
+// armDeadPeer saves the socket's settings and sets those of the check of kind.
+func armDeadPeer(fd uintptr, kind checkKind) (deadPeerSettings, error) {
+	saved := deadPeerSettings{kind: kind}
 	for _, option := range deadPeerOptions(&saved) {
 		value, err := unix.GetsockoptInt(int(fd), option.level, option.name)
 		if err != nil {
@@ -57,13 +58,18 @@ type deadPeerOption struct {
 }
 
 func deadPeerOptions(saved *deadPeerSettings) []deadPeerOption {
+	interval := deadPeerIdle
+	if saved.kind == checkSameSource {
+		interval = deadPeerSameSourceInterval
+	}
 	options := []deadPeerOption{
 		{unix.SOL_SOCKET, unix.SO_KEEPALIVE, 1, &saved.keepAlive},
 		{unix.IPPROTO_TCP, tcpKeepIdle, int(deadPeerIdle.Seconds()), &saved.idle},
-		{unix.IPPROTO_TCP, unix.TCP_KEEPINTVL, int(deadPeerIdle.Seconds()), &saved.interval},
+		{unix.IPPROTO_TCP, unix.TCP_KEEPINTVL, int(interval.Seconds()), &saved.interval},
 		{unix.IPPROTO_TCP, unix.TCP_KEEPCNT, deadPeerCount, &saved.count},
 	}
-	if !deadPeerMonitored {
+	// The same source's check never bounds retransmission: that would also end a live peer on a slow path.
+	if !deadPeerMonitored && saved.kind == checkMoved {
 		options = append(options, deadPeerOption{unix.IPPROTO_TCP, tcpRetransmitLimit, retransmitLimitValue(), &saved.limit})
 	}
 	return options

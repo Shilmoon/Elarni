@@ -38,3 +38,11 @@ func retransmitLimit(t *testing.T, conn net.Conn) int {
 func keepAliveIdle(t *testing.T, conn net.Conn) int {
 	return socketOption(t, conn, unix.IPPROTO_TCP, tcpKeepIdle)
 }
+
+func keepAliveInterval(t *testing.T, conn net.Conn) int {
+	return socketOption(t, conn, unix.IPPROTO_TCP, unix.TCP_KEEPINTVL)
+}
+
+func keepAliveCount(t *testing.T, conn net.Conn) int {
+	return socketOption(t, conn, unix.IPPROTO_TCP, unix.TCP_KEEPCNT)
+}

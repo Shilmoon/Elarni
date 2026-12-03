@@ -650,7 +650,7 @@ func h2Transport(dial func(context.Context) (net.Conn, error), keepAlivePeriod t
 		if early, ok := conn.(*earlyConn); ok {
 			conn, generation = early.Conn, early.generation
 		}
-		clamped := &maxFrameClamp{Conn: conn, open: open, gone: make(chan struct{})}
+		clamped := &maxFrameClamp{Conn: conn, open: open, gone: make(chan struct{}), route: internet.StreamRouteState(conn)}
 		if open != nil {
 			open.Add(1)
 		}
@@ -700,6 +700,16 @@ type maxFrameClamp struct {
 	pingDue bool
 	pinged  chan struct{} // closed when the due PING is written
 	gone    chan struct{} // closed with the connection
+	// route reads the route state of the TCP socket under the connection (Elarni): in a gap without any
+	// route to the server the check waits, as the socket does, and judges it once one is back. Nil: unknown.
+	route func() internet.RouteState
+}
+
+func (c *maxFrameClamp) routeState() internet.RouteState {
+	if c.route == nil {
+		return internet.RouteUnknown
+	}
+	return c.route()
 }
 
 func (c *maxFrameClamp) Close() error {
@@ -723,7 +733,7 @@ func (c *maxFrameClamp) carrier() internet.CarrierProbe {
 	return internet.CarrierProbe{
 		Probe:      c.ping,
 		Received:   func() uint64 { return uint64(c.received.Load()) },
-		Route:      func() internet.RouteState { return internet.RouteUnknown },
+		Route:      c.routeState,
 		Done:       c.gone,
 		Fail:       func() { c.Close() },
 		StallFails: true,
