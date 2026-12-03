@@ -4,8 +4,11 @@ import (
 	"encoding/binary"
 	"math/bits"
 	"net"
+	"net/netip"
+	"syscall"
 	"testing"
 
+	"github.com/xtls/xray-core/transport/internet"
 	"golang.org/x/sys/windows"
 )
 
@@ -69,5 +72,53 @@ func TestInterfaceIndexAcceptsEitherByteOrder(t *testing.T) {
 	// An index no interface has is passed on as reported, so the client names it in its error.
 	if got := interfaceIndex(9, only(3)); got != 9 {
 		t.Fatalf("unknown index 9 read as %d", got)
+	}
+}
+
+// Whether a client's interface is lost is the embedder's rule for the core's own sockets, asked with a
+// socket bound to that interface for the client's server, which the rule never moves.
+func TestInterfaceLostAsksTheEmbeddersRule(t *testing.T) {
+	interfaces, err := net.Interfaces()
+	if err != nil || len(interfaces) == 0 {
+		t.Fatalf("no interfaces: %v", err)
+	}
+	index := uint32(interfaces[0].Index)
+	saved := internet.MovePacketSocket
+	t.Cleanup(func() { internet.MovePacketSocket = saved })
+	internet.MovePacketSocket = nil
+	if interfaceLost(binding{index: index}, netip.MustParseAddrPort("192.0.2.1:443")) {
+		t.Fatal("an interface is lost where the embedder moves no sockets")
+	}
+	for _, family := range []struct {
+		server netip.AddrPort
+		ipv6   bool
+	}{{netip.MustParseAddrPort("192.0.2.1:443"), false}, {netip.MustParseAddrPort("[2001:db8::1]:443"), true}} {
+		for _, routed := range []bool{true, false} {
+			asked := 0
+			internet.MovePacketSocket = func(dest *net.UDPAddr, conn syscall.RawConn, movable bool) (bool, bool) {
+				asked++
+				if movable {
+					t.Errorf("%v: the probe may be moved", family.server)
+				}
+				if dest.AddrPort() != family.server {
+					t.Errorf("asked for %v, not %v", dest, family.server)
+				}
+				if bound := readBinding(conn, family.ipv6); bound.index != index {
+					t.Errorf("%v: the rule saw interface %d, not %d", family.server, bound.index, index)
+				}
+				return false, !routed
+			}
+			if lost := interfaceLost(binding{index: index}, family.server); lost == routed || asked != 1 {
+				t.Fatalf("%v: lost %v with a route %v, asked %d times", family.server, lost, routed, asked)
+			}
+		}
+		// A client bound to no interface follows the routes.
+		internet.MovePacketSocket = func(*net.UDPAddr, syscall.RawConn, bool) (bool, bool) {
+			t.Errorf("%v: asked for a client bound to no interface", family.server)
+			return false, true
+		}
+		if interfaceLost(binding{}, family.server) {
+			t.Fatalf("%v: a client bound to no interface is lost", family.server)
+		}
 	}
 }

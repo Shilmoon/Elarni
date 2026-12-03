@@ -53,7 +53,13 @@ func onlyProgram(t testing.TB) {
 // server name "localhost") until the test ends and returns its port.
 func StartTestServer(t testing.TB) uint16 {
 	t.Helper()
-	command := exec.Command(Artifact(t, "examples/"+executable("shadowquic-test-server")))
+	return startTestServerOn(t, "127.0.0.1:0")
+}
+
+// startTestServerOn runs the test server on the address listen ("[::1]:0": IPv6).
+func startTestServerOn(t testing.TB, listen string) uint16 {
+	t.Helper()
+	command := exec.Command(Artifact(t, "examples/"+executable("shadowquic-test-server")), listen)
 	input, err := command.StdinPipe()
 	if err != nil {
 		t.Fatal(err)

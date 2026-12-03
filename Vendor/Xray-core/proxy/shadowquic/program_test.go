@@ -43,13 +43,14 @@ func echoThrough(t testing.TB, c *Client, echo uint16, message string) {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
-	conn, login, err := c.connect(ctx)
+	conn, up, err := c.connect(ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
+	defer c.release(up)
 	defer conn.Close()
 	conn.SetDeadline(time.Now().Add(20 * time.Second))
-	request := &protocol.RequestHeader{Version: 5, Command: protocol.RequestCommandTCP, Address: xnet.LocalHostIP, Port: xnet.Port(echo), User: login}
+	request := &protocol.RequestHeader{Version: 5, Command: protocol.RequestCommandTCP, Address: xnet.LocalHostIP, Port: xnet.Port(echo), User: up.login}
 	if _, err := socks.ClientHandshake(request, conn, conn); err != nil {
 		t.Fatal(err)
 	}
@@ -137,11 +138,11 @@ func TestProgramReportsARefusedDescription(t *testing.T) {
 func TestDescriptionCarriesEverySetting(t *testing.T) {
 	description, err := json.Marshal(settings{Server: "192.0.2.1:443", ServerName: "example.com", Username: "u", Password: "p",
 		ALPN: []string{"h3"}, CongestionControl: "cubic", ZeroRTT: true, UDPOverStream: true, InitialMTU: 1400, MinMTU: 1280,
-		FwMark: 7, BindInterfaceIndex: 9, SocksUsername: "a", SocksPassword: "b"})
+		FwMark: 7, BindInterfaceIndex: 9, ProtectPath: "/data/protect", SocksUsername: "a", SocksPassword: "b"})
 	if err != nil {
 		t.Fatal(err)
 	}
-	want := `{"server":"192.0.2.1:443","serverName":"example.com","username":"u","password":"p","alpn":["h3"],"congestionControl":"cubic","zeroRtt":true,"udpOverStream":true,"initialMtu":1400,"minMtu":1280,"fwMark":7,"bindInterfaceIndex":9,"socksUsername":"a","socksPassword":"b"}`
+	want := `{"server":"192.0.2.1:443","serverName":"example.com","username":"u","password":"p","alpn":["h3"],"congestionControl":"cubic","zeroRtt":true,"udpOverStream":true,"initialMtu":1400,"minMtu":1280,"fwMark":7,"bindInterfaceIndex":9,"protectPath":"/data/protect","socksUsername":"a","socksPassword":"b"}`
 	if string(description) != want {
 		t.Fatalf("description:\n%s\nwant:\n%s", description, want)
 	}
