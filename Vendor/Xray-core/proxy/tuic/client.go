@@ -169,6 +169,51 @@ func (c *Client) moved() {
 	}
 }
 
+// dialTCP opens a TCP flow on the connection new flows take (see open).
+func (c *Client) dialTCP(ctx context.Context, dialer internet.Dialer, target xnet.Destination) (conn net.Conn, err error) {
+	err = c.open(ctx, dialer, func(client *quic.Client) (err error) {
+		conn, err = client.DialConn(ctx, M.ParseSocksaddr(target.NetAddr()))
+		return err
+	})
+	return conn, err
+}
+
+// listenUDP opens a UDP flow on the connection new flows take (see open).
+func (c *Client) listenUDP(ctx context.Context, dialer internet.Dialer) (conn net.PacketConn, err error) {
+	err = c.open(ctx, dialer, func(client *quic.Client) (err error) {
+		conn, err = client.ListenPacket(ctx)
+		return err
+	})
+	return conn, err
+}
+
+// open runs flow on the connection new flows take. While that one cannot dial, it runs it on the
+// last retired connection still open: in a handoff's gap no dial gets through, and a retired
+// socket follows the route to the new network once it is up. One that stops answering is closed
+// by its check.
+func (c *Client) open(ctx context.Context, dialer internet.Dialer, flow func(*quic.Client) error) error {
+	client, err := c.initialize(ctx, dialer)
+	if err != nil {
+		return err
+	}
+	if err = flow(client); err == nil {
+		return nil
+	}
+	c.mu.Lock()
+	var retired *quic.Client
+	for _, u := range slices.Backward(c.retired) {
+		if !c.closed && len(u.sockets.open()) > 0 {
+			retired = u.Client
+			break
+		}
+	}
+	c.mu.Unlock()
+	if retired == nil || flow(retired) != nil {
+		return err
+	}
+	return nil
+}
+
 // coalesce runs pass once for a burst of signals on moves, at most once per probeBound.
 func coalesce(moves, done <-chan struct{}, pass func()) {
 	for {
@@ -221,10 +266,6 @@ func (c *Client) Process(ctx context.Context, link *transport.Link, dialer inter
 	}
 	ob := outbounds[len(outbounds)-1]
 	ob.Name, ob.CanSpliceCopy = "tuic", 3
-	client, err := c.initialize(ctx, dialer)
-	if err != nil {
-		return err
-	}
 	target := ob.Target
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
@@ -236,7 +277,7 @@ func (c *Client) Process(ctx context.Context, link *transport.Link, dialer inter
 	var closer io.Closer
 	var handshake func() error
 	if target.Network == xnet.Network_TCP {
-		conn, err := client.DialConn(ctx, M.ParseSocksaddr(target.NetAddr()))
+		conn, err := c.dialTCP(ctx, dialer, target)
 		if err != nil {
 			return err
 		}
@@ -254,7 +295,7 @@ func (c *Client) Process(ctx context.Context, link *transport.Link, dialer inter
 		conn = &stat.CounterConnection{Connection: conn, ReadCounter: c.down, WriteCounter: c.up}
 		closer, reader, writer = conn, buf.NewReader(conn), buf.NewWriter(conn)
 	} else if target.Network == xnet.Network_UDP {
-		conn, err := client.ListenPacket(ctx)
+		conn, err := c.listenUDP(ctx, dialer)
 		if err != nil {
 			return err
 		}

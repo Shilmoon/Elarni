@@ -29,6 +29,9 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
   a network that stays up are kept; those on a network that stopped answering end within about
   6 seconds. On macOS and the iPhone this starts after the 6 seconds the app lets a new network
   settle.
+- Hysteria2 and TUIC: connections opened in the seconds between losing one network and getting the
+  next (Wi-Fi to mobile data) failed at once; they now wait and go through once the new network is
+  up, as ShadowQUIC's did. Connections that were open already moved to the new network before.
 
 ## 0.6.6 - 2026-11-30
 

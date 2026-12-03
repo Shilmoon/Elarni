@@ -205,6 +205,55 @@ func TestPathChangeClosesAConnectionThatStoppedAnswering(t *testing.T) {
 	}
 }
 
+// A path change hands new streams to a fresh dial. In a handoff's gap, before the new network is
+// up, that dial fails at once, and every new flow failed for those seconds, although the old
+// connection, whose socket follows the route, went on once the network was back.
+func TestNewStreamsUseTheRetiredConnectionWhileAFreshDialFails(t *testing.T) {
+	defer func(d time.Duration) { dialTimeout = d }(dialTimeout)
+	dialTimeout = 300 * time.Millisecond
+	silent, err := net.ListenPacket("udp", "127.0.0.1:0") // where a fresh dial goes and gets no answer
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer silent.Close()
+	failingDials := func(r *relay) *client {
+		c := pooledClient(t, r)
+		c.dest, c.config, c.tlsConfig = xnet.DestinationFromAddr(silent.LocalAddr()), &Config{}, &gotls.Config{InsecureSkipVerify: true}
+		return c
+	}
+	c := failingDials(newRelay(t, echoServer(t).Addr()))
+	old := retired(t, c)
+	stream, err := c.tcp(context.Background())
+	if err != nil {
+		t.Fatalf("a new stream failed while the old connection still answered: %v", err)
+	}
+	defer stream.Close()
+	if err := echoes(stream); err != nil {
+		t.Fatalf("a new stream on the old connection broke: %v", err)
+	}
+	if old.streams.Load() != 1 {
+		t.Fatalf("the new stream is not on the old connection (%d streams there)", old.streams.Load())
+	}
+	// A connection that stopped answering is closed, and new streams do not wait on it.
+	r := newRelay(t, echoServer(t).Addr())
+	c = failingDials(r)
+	r.cut.Store(true)
+	old = retired(t, c)
+	select {
+	case <-old.Context().Done():
+	case <-time.After(probeBound + time.Second):
+		t.Fatal("a connection on a dead path stayed open")
+	}
+	started := time.Now()
+	if late, err := c.tcp(context.Background()); err == nil {
+		late.Close()
+		t.Fatal("a new stream opened on a closed connection")
+	}
+	if elapsed := time.Since(started); elapsed > dialTimeout+time.Second {
+		t.Errorf("a new stream took %v to fail, dial bound %v", elapsed, dialTimeout)
+	}
+}
+
 // Platforms report a network change as a burst of signals; each must not cost another dial.
 func TestBurstOfPathChangesRetiresOnceMore(t *testing.T) {
 	c := pooledClient(t, newRelay(t, echoServer(t).Addr()))
