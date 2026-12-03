@@ -124,6 +124,7 @@ func bindPhysicalRoutes() error {
 	}
 	physicalBindingsOnce.Do(func() {
 		internet.RequiredSocketController = physicalNetwork.bind
+		internet.MovePacketSocket = physicalNetwork.move
 		net.DefaultResolver = &net.Resolver{PreferGo: true, Dial: func(ctx context.Context, network, address string) (net.Conn, error) {
 			s, err := physicalNetwork.get(false)
 			if err != nil {
@@ -218,7 +219,7 @@ func (c *physicalNetworkCache) bind(network, address string, conn syscall.RawCon
 	}
 	target, err := netip.ParseAddrPort(address)
 	if err != nil {
-		return errors.New("route_unavailable")
+		return &net.AddrError{Err: err.Error(), Addr: address} // not a missing route
 	}
 	ip := target.Addr().Unmap()
 	family = 4
@@ -235,7 +236,7 @@ func (c *physicalNetworkCache) bind(network, address string, conn syscall.RawCon
 		}
 		route := selectPhysicalRoute(s.routes, ip)
 		if route == nil {
-			return errors.New("route_unavailable")
+			return internet.ErrRouteUnavailable
 		}
 		selected = route.index
 		// Interface indices can be reused after another VPN removes its adapter.
@@ -245,7 +246,7 @@ func (c *physicalNetworkCache) bind(network, address string, conn syscall.RawCon
 			if attempt == 0 {
 				continue
 			}
-			return errors.New("route_unavailable")
+			return internet.ErrRouteUnavailable
 		}
 		var socketError error
 		err = conn.Control(func(fd uintptr) {
@@ -265,7 +266,71 @@ func (c *physicalNetworkCache) bind(network, address string, conn syscall.RawCon
 		}
 		return socketError
 	}
-	return errors.New("route_unavailable")
+	return internet.ErrRouteUnavailable
+}
+
+// move is internet.MovePacketSocket (Elarni): after a network change, a UDP socket bind put on an adapter
+// that no longer has any route to dest is bound anew where the snapshot the watcher just read sends dest,
+// when movable, and reported lost when not. A socket whose adapter still has a route to dest stays, also
+// when another adapter is preferred now: a move never abandons a path that may still work (the QUIC
+// connection's own check tells). One bind left unbound (loopback) stays too. No enumeration runs here.
+func (c *physicalNetworkCache) move(dest *net.UDPAddr, conn syscall.RawConn, movable bool) (moved, lost bool) {
+	ip := dest.AddrPort().Addr()
+	if !ip.IsValid() || ip.Unmap().IsLoopback() {
+		return false, false
+	}
+	s := c.snapshot.Load()
+	if s == nil || s.err != nil {
+		return false, false // the routes are unknown: nothing tells the adapter is lost
+	}
+	bound, ok := boundInterface(conn, ip.Unmap().Is6())
+	if !ok || bound == 0 {
+		return false, false
+	}
+	if routesOn(s.routes, bound, ip) {
+		return false, false
+	}
+	if !movable {
+		return false, true
+	}
+	// Without a route anywhere the socket stays where it is: a QUIC connection waits out the gap.
+	return c.bind("udp", dest.String(), conn) == nil, false
+}
+
+// getsockoptInt reads a socket option; a test replaces it to return an interface index its machine does not have.
+var getsockoptInt = windows.GetsockoptInt
+
+// boundInterface reads the interface bind set on a socket for a destination of the family; 0: none.
+func boundInterface(conn syscall.RawConn, ipv6 bool) (index uint32, ok bool) {
+	var value int
+	var readErr error
+	if err := conn.Control(func(fd uintptr) {
+		if ipv6 {
+			value, readErr = getsockoptInt(windows.Handle(fd), windows.IPPROTO_IPV6, 31)
+		} else {
+			value, readErr = getsockoptInt(windows.Handle(fd), windows.IPPROTO_IP, 31)
+		}
+	}); err != nil || readErr != nil {
+		return 0, false
+	}
+	// Windows takes the IPv4 index in network byte order, as bind sets it, but returns it in host byte order
+	// (the IPPROTO_IP option documentation; build 20348 does so).
+	return uint32(value), true
+}
+
+// routesOn tells whether some route of the interface contains the address (the same zone rule as
+// selectPhysicalRoute).
+func routesOn(routes []physicalRoute, index uint32, address netip.Addr) bool {
+	if zone := address.Zone(); zone != "" && zone != strconv.Itoa(int(index)) {
+		return false
+	}
+	ip := address.Unmap().WithZone("")
+	for _, r := range routes {
+		if r.index == index && r.prefix.Contains(ip) {
+			return true
+		}
+	}
+	return false
 }
 
 // Exclude our capture adapters on every refresh, including after TUN startup.

@@ -37,6 +37,11 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
   closed with every download and call on it. One whose network is up but no longer reaches the
   server still ends within about 5 seconds, also after a later network change, and new connections
   no longer wait on it.
+- Windows (VPN mode): when the network adapter in use goes away (Wi-Fi off, cable unplugged),
+  Hysteria2, TUIC, XHTTP over HTTP/3 and WireGuard connections move to the adapter that now has the
+  network instead of sending into the lost one until they time out, and a direct UDP flow (a call,
+  a game) starts again on the new adapter with its next packet. A connection on an adapter that
+  still works stays where it is.
 
 ## 0.6.6 - 2026-11-30
 

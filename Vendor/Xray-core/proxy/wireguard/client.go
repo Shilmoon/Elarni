@@ -322,14 +322,16 @@ func (h *Handler) newDevice(ctx context.Context) tunnelDevice {
 			return nil, err
 		}
 		var pktConn net.PacketConn
+		// Elarni: WireGuard carries on from another interface: after a network change the socket may move there.
+		socketCtx := internet.ContextWithMovableSocket(ctx)
 		if h.streamSettings.FinalMask != nil {
-			conn, err := h.streamSettings.FinalMask.DialUDP(ctx, dest)
+			conn, err := h.streamSettings.FinalMask.DialUDP(socketCtx, dest)
 			if err != nil {
 				return nil, err
 			}
 			pktConn = conn.(*net.PacketConnWrapper).PacketConn
 		} else {
-			conn, err := internet.DialSystem(ctx, dest, h.streamSettings.SocketSettings)
+			conn, err := internet.DialSystem(socketCtx, dest, h.streamSettings.SocketSettings)
 			if err != nil {
 				return nil, err
 			}

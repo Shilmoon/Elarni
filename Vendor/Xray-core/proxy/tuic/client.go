@@ -442,7 +442,8 @@ func (d *socketDialer) dial(ctx context.Context, destination xnet.Destination) (
 	if !admitted {
 		return nil, os.ErrClosed
 	}
-	conn, err := internet.DialSystem(ctx, destination, d.sockopt)
+	// Elarni: QUIC carries on from another interface: after a network change the socket may move there.
+	conn, err := internet.DialSystem(internet.ContextWithMovableSocket(ctx), destination, d.sockopt)
 	if err != nil {
 		done()
 		return nil, err

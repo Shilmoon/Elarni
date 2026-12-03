@@ -182,8 +182,10 @@ func (c *client) dialAddress(ctx context.Context, dest net.Destination) (*connec
 	var pktConn net.PacketConn
 	var udpAddr net.Addr
 	route := func() internet.RouteState { return internet.RouteUnknown } // a final mask may go elsewhere
+	// Elarni: QUIC carries on from another interface: after a network change the socket may move there.
+	socketCtx := internet.ContextWithMovableSocket(ctx)
 	if c.finalMask != nil {
-		conn, err := c.finalMask.DialUDP(ctx, dest)
+		conn, err := c.finalMask.DialUDP(socketCtx, dest)
 		if err != nil {
 			return nil, errors.New("failed to dial to dest").Base(err)
 		}
@@ -191,7 +193,7 @@ func (c *client) dialAddress(ctx context.Context, dest net.Destination) (*connec
 		udpAddr = conn.RemoteAddr()
 	} else {
 		sockopt := c.socketConfig
-		conn, err := internet.DialSystem(ctx, dest, sockopt)
+		conn, err := internet.DialSystem(socketCtx, dest, sockopt)
 		if err != nil {
 			return nil, errors.New("failed to dial to dest").Base(err)
 		}
