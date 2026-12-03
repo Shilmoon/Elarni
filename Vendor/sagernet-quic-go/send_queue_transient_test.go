@@ -41,7 +41,7 @@ func runSendQueue(t *testing.T, errno error, handshakeComplete bool, grace time.
 	c := &failingSendConn{err: sendErr(errno), writes: make(chan struct{}, 2)}
 	errs := &sendErrors{grace: grace}
 	errs.handshakeComplete.Store(handshakeComplete)
-	q := newSendQueue(c, errs)
+	q := newSendQueue(c, errs, nil)
 	done := make(chan error, 1)
 	go func() { done <- q.Run() }()
 	// The second write happens only once the first error was dropped.
@@ -353,7 +353,7 @@ func TestSendQueueKeepsRunningThroughAHeldGap(t *testing.T) {
 	errs.handshakeComplete.Store(true)
 	hold := func() bool { return true }
 	errs.hold.Store(&hold)
-	q := newSendQueue(c, errs)
+	q := newSendQueue(c, errs, nil)
 	done := make(chan error, 1)
 	go func() { done <- q.Run() }()
 	for range 3 {

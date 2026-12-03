@@ -56,7 +56,13 @@ type CarrierWatch struct {
 	done    <-chan struct{}
 	changed chan struct{} // closed and replaced at each change of state
 
-	probing chan bool // the result of the probe in flight, or nil
+	probing chan probeResult // the result of the probe in flight, or nil
+}
+
+// probeResult is what a probe ended with, and when.
+type probeResult struct {
+	sent bool
+	at   time.Time
 }
 
 // carrierTick is how often a check reads the route and probes; a fifth of the answer window, as before.
@@ -195,20 +201,32 @@ func (w *CarrierWatch) finish(state CarrierState, gen uint64) (again uint64) {
 }
 
 // probe starts p.Probe unless one is in flight and reports whether a probe went out by the end of tick.
-func (w *CarrierWatch) probe(p CarrierProbe, tick time.Duration) bool {
-	if w.probing == nil {
-		result := make(chan bool, 1)
-		w.probing = result
-		go func() { result <- p.Probe() }()
-	}
-	select {
-	case sent := <-w.probing:
-		w.probing = nil
-		return sent
-	case <-time.After(tick):
-		return false
-	case <-p.Done:
-		return false
+// Elarni: a probe that went out before since, the start of the current window, is about an earlier check
+// (its write was held past that check's window): it is discarded and a fresh probe starts at once, so that
+// the window's answer timer starts only with a probe sent on its own path.
+func (w *CarrierWatch) probe(p CarrierProbe, since time.Time, tick time.Duration) bool {
+	timeout := time.After(tick)
+	for {
+		if w.probing == nil {
+			result := make(chan probeResult, 1)
+			w.probing = result
+			go func() {
+				sent := p.Probe()
+				result <- probeResult{sent, time.Now()}
+			}()
+		}
+		select {
+		case r := <-w.probing:
+			w.probing = nil
+			if r.at.Before(since) {
+				continue
+			}
+			return r.sent
+		case <-timeout:
+			return false
+		case <-p.Done:
+			return false
+		}
 	}
 }
 
@@ -269,7 +287,7 @@ func (w *CarrierWatch) window(p CarrierProbe, bound, tick time.Duration) int {
 	var opened time.Time // when the first probe went out
 	received := p.Received()
 	for ticks := 1; ; ticks++ {
-		sent := w.probe(p, tick)
+		sent := w.probe(p, start, tick)
 		if closed(p.Done) {
 			return windowClosed
 		}

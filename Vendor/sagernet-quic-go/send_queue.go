@@ -37,14 +37,18 @@ type sendQueue struct {
 	// Elarni: packed are closed once what was packed since the last Send was written: the next Send's entry
 	// carries them. Only the connection's run loop, which packs and sends, uses them.
 	packed []chan struct{}
+	// Elarni: unsent takes the waiters of a packet whose write failed and was dropped (sendErrors.transient):
+	// they wait for a later packet to carry their PING. Without it they stay open.
+	unsent func([]chan struct{})
 }
 
 var _ sender = &sendQueue{}
 
 const sendQueueCapacity = 8
 
-func newSendQueue(conn sendConn, errs *sendErrors) sender {
+func newSendQueue(conn sendConn, errs *sendErrors, unsent func([]chan struct{})) sender {
 	return &sendQueue{
+		unsent:      unsent,
 		conn:        conn,
 		runStopped:  make(chan struct{}),
 		closeCalled: make(chan struct{}),
@@ -154,6 +158,13 @@ func (h *sendQueue) wrote() {
 	h.packed = nil
 }
 
+// unwritten (Elarni) takes the waiters of what was packed so far, whose direct write failed.
+func (h *sendQueue) unwritten() []chan struct{} {
+	waiters := h.packed
+	h.packed = nil
+	return waiters
+}
+
 func closeAll(chans []chan struct{}) {
 	for _, ch := range chans {
 		close(ch)
@@ -197,10 +208,14 @@ func (h *sendQueue) Run() error {
 				if !isSendMsgSizeErr(err) && !h.sendErrors.transient(err) && !errors.As(err, &tooLarge) {
 					return err
 				}
+				// Elarni: the packet did not leave; a later one carries the PING its waiters wait for.
+				if len(e.written) > 0 && h.unsent != nil {
+					h.unsent(e.written)
+				}
 			} else {
 				h.sendErrors.sent()
+				closeAll(e.written)
 			}
-			closeAll(e.written)
 			e.buf.Release()
 			select {
 			case h.available <- struct{}{}:

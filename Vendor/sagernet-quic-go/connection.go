@@ -547,7 +547,7 @@ func (c *Conn) preSetup() {
 	c.initialStream = newInitialCryptoStream(c.perspective == protocol.PerspectiveClient, c.config.ChromeParrot)
 	c.handshakeStream = newCryptoStream()
 	c.sendErrors.grace = networkChangeGrace
-	c.sendQueue = newSendQueue(c.conn, &c.sendErrors)
+	c.sendQueue = newSendQueue(c.conn, &c.sendErrors, c.retryPings)
 	c.retransmissionQueue = newRetransmissionQueue()
 	c.frameParser = *wire.NewFrameParser(
 		c.config.EnableDatagrams,
@@ -962,7 +962,7 @@ func (c *Conn) switchToNewPath(tr *Transport, now monotime.Time) {
 	c.mtuDiscoverer.Reset(now, initialPacketSize, c.maxMTU())
 	c.conn = newSendConn(tr.conn, c.conn.RemoteAddr(), packetInfo{}, utils.DefaultLogger) // TODO: find a better way
 	c.sendQueue.Close()
-	c.sendQueue = newSendQueue(c.conn, &c.sendErrors)
+	c.sendQueue = newSendQueue(c.conn, &c.sendErrors, c.retryPings)
 	go func() {
 		if err := c.sendQueue.Run(); err != nil {
 			c.destroyImpl(err)
@@ -2918,7 +2918,12 @@ func (c *Conn) writeUntilInitialPacketSizeTried(buf *packetBuffer, ecn protocol.
 	err := c.conn.Write(buf.Data, 0, ecn)
 	buf.Release()
 	if queue, ok := c.sendQueue.(*sendQueue); ok {
-		queue.wrote() // Elarni: see PingSent
+		// Elarni: see PingSent; a PING whose packet did not leave goes with a later one.
+		if err == nil {
+			queue.wrote()
+		} else if waiters := queue.unwritten(); len(waiters) > 0 {
+			c.retryPings(waiters)
+		}
 	}
 	initialPacketSize := c.initialPacketSize()
 	if size >= initialPacketSize {
@@ -3124,7 +3129,14 @@ func (c *Conn) Ping() {
 // waits behind sends that do not drain. A connection that ends first may leave it open.
 func (c *Conn) PingSent() <-chan struct{} {
 	sent := make(chan struct{})
-	c.framer.QueueTrackedPing(&wire.PingFrame{}, func() {
+	c.trackPing(sent)
+	c.scheduleSending()
+	return sent
+}
+
+// trackPing (Elarni) asks for a PING whose packet closes sent once a write of it went through.
+func (c *Conn) trackPing(sent chan struct{}) {
+	c.framer.QueueTrackedPing(func() {
 		// packing runs on the run loop, which owns the send queue
 		if queue, ok := c.sendQueue.(*sendQueue); ok {
 			queue.packed = append(queue.packed, sent)
@@ -3132,8 +3144,15 @@ func (c *Conn) PingSent() <-chan struct{} {
 			close(sent)
 		}
 	})
+}
+
+// retryPings (Elarni) takes the waiters of a packet the socket refused (a dropped transient failure): a
+// later packet carries a PING for them, and they close once that one was written.
+func (c *Conn) retryPings(waiters []chan struct{}) {
+	for _, sent := range waiters {
+		c.trackPing(sent)
+	}
 	c.scheduleSending()
-	return sent
 }
 
 func (c *Conn) queueControlFrame(f wire.Frame) {

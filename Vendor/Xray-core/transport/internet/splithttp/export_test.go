@@ -18,15 +18,17 @@ func SetSetupTimeout(d time.Duration) (restore func()) {
 
 // SetPathChangeTiming shortens how long a connection may stay silent after a network change, and how long changes coalesce.
 func SetPathChangeTiming(bound, window time.Duration) (restore func()) {
-	pathChange.Lock()
-	defer pathChange.Unlock()
-	previousBound, previousWindow := pathCheckBound, pathChangeWindow
-	pathCheckBound, pathChangeWindow = bound, window
+	previousBound, previousWindow := pathCheckBound.Swap(int64(bound)), pathChangeWindow.Swap(int64(window))
 	return func() {
-		pathChange.Lock()
-		defer pathChange.Unlock()
-		pathCheckBound, pathChangeWindow = previousBound, previousWindow
+		pathCheckBound.Store(previousBound)
+		pathChangeWindow.Store(previousWindow)
 	}
+}
+
+// SetBeforePathRegister makes every HTTP/3 dial run hook just before its connection registers for checks.
+func SetBeforePathRegister(hook func()) (restore func()) {
+	beforePathRegister.Store(&hook)
+	return func() { beforePathRegister.Store(nil) }
 }
 
 // DialQUIC runs the HTTP/3 dial of a new XHTTP client for dest and settings, as its first request

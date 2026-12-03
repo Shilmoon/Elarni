@@ -64,7 +64,6 @@ func getHTTPClient(ctx context.Context, dest net.Destination, streamSettings *in
 	}
 
 	globalDialerAccess.Lock()
-	defer globalDialerAccess.Unlock()
 
 	if globalDialerMap == nil {
 		globalDialerMap = make(map[dialerConf]xmuxDialer)
@@ -93,8 +92,19 @@ func getHTTPClient(ctx context.Context, dest net.Destination, streamSettings *in
 		globalDialerMap[key] = dialer
 	}
 
-	xmuxClient := dialer.holdXmuxClient(ctx)
+	xmuxClient, removed := dialer.holdXmuxClient(ctx)
+	globalDialerAccess.Unlock()
+	closeUnused(removed)
 	return xmuxClient.XmuxConn.(DialerClient), xmuxClient
+}
+
+// closeUnused closes the connections of clients XMUX took out of use that carry nothing. Elarni: never
+// with globalDialerAccess held: closing an HTTP/3 transport waits for its dial in flight, which must not
+// be held up by anything that waits for globalDialerAccess (a path change's pass over the dialers).
+func closeUnused(clients []*XmuxClient) {
+	for _, xmuxClient := range clients {
+		xmuxClient.maybeClose()
+	}
 }
 
 // releaseDialers closes every connection dialed for streamSettings, including
@@ -103,15 +113,25 @@ func getHTTPClient(ctx context.Context, dest net.Destination, streamSettings *in
 // lives until the idle timeout as before; remember released configs if that
 // shows up on devices.
 func releaseDialers(streamSettings *internet.MemoryStreamConfig) {
+	type released struct {
+		release context.CancelFunc
+		clients []*XmuxClient
+	}
+	var all []released
 	globalDialerAccess.Lock()
-	defer globalDialerAccess.Unlock()
 	for key, dialer := range globalDialerMap {
 		if key.MemoryStreamConfig != streamSettings && key.MemoryStreamConfig != streamSettings.DownloadSettings {
 			continue
 		}
 		delete(globalDialerMap, key)
+		all = append(all, released{dialer.release, dialer.xmuxClients})
+		dialer.xmuxClients = nil
+	}
+	globalDialerAccess.Unlock()
+	// Elarni: closed once out of the map, without globalDialerAccess (see closeUnused).
+	for _, dialer := range all {
 		dialer.release()
-		for _, xmuxClient := range dialer.xmuxClients {
+		for _, xmuxClient := range dialer.clients {
 			common.Close(xmuxClient.XmuxConn) // HTTP/3 transports
 		}
 	}
@@ -124,11 +144,19 @@ const h3SessionLimit = 50
 
 // After the device's network changes, a connection that does not answer within
 // pathCheckBound is closed; changes within pathChangeWindow of a handled one are handled
-// once at its end, so a burst of them does not redial every time.
+// once at its end, so a burst of them does not redial every time. Elarni: atomics, which a
+// registering connection reads without pathChange: a path change holds that while it waits
+// for globalDialerAccess, which a teardown holds while it waits for the registering dial.
 var (
-	pathCheckBound   = 5 * time.Second
-	pathChangeWindow = 2 * time.Second
+	pathCheckBound   = durationOf(5 * time.Second)
+	pathChangeWindow = durationOf(2 * time.Second)
 )
+
+func durationOf(d time.Duration) *atomic.Int64 {
+	v := new(atomic.Int64)
+	v.Store(int64(d))
+	return v
+}
 
 var pathChange struct {
 	sync.Mutex
@@ -146,7 +174,7 @@ func socketPathChanged() {
 		return
 	}
 	retireForNewPath()
-	pathChange.timer = time.AfterFunc(pathChangeWindow, func() {
+	pathChange.timer = time.AfterFunc(time.Duration(pathChangeWindow.Load()), func() {
 		pathChange.Lock()
 		defer pathChange.Unlock()
 		if !pathChange.again {
@@ -155,22 +183,27 @@ func socketPathChanged() {
 		}
 		pathChange.again = false
 		retireForNewPath()
-		pathChange.timer.Reset(pathChangeWindow)
+		pathChange.timer.Reset(time.Duration(pathChangeWindow.Load()))
 	})
 }
 
 func retireForNewPath() {
+	var retired []*XmuxClient
 	globalDialerAccess.Lock()
 	for _, dialer := range globalDialerMap {
-		dialer.retire()
+		retired = append(retired, dialer.retire()...)
 	}
 	globalDialerAccess.Unlock()
+	closeUnused(retired)
 	// Connections retired earlier still carry sessions, so they are checked again.
-	livePaths.check(pathCheckBound)
+	livePaths.check(time.Duration(pathCheckBound.Load()))
 }
 
 // livePaths holds every open XHTTP/2 and XHTTP/3 connection.
 var livePaths pathConns
+
+// beforePathRegister, when set by a test, runs in an HTTP/3 dial just before its connection registers.
+var beforePathRegister atomic.Pointer[func()]
 
 // pathConns are HTTP/2 and HTTP/3 connections, each with its check.
 type pathConns struct {
@@ -196,10 +229,7 @@ func (p *pathConns) register(conn any, probe internet.CarrierProbe, generation u
 	p.all[conn] = path
 	p.mu.Unlock()
 	if internet.PathGeneration() != generation {
-		pathChange.Lock()
-		bound := pathCheckBound
-		pathChange.Unlock()
-		path.watch.Check(probe, bound)
+		path.watch.Check(probe, time.Duration(pathCheckBound.Load()))
 	}
 }
 
@@ -487,6 +517,9 @@ func createHTTPClient(releaseCtx context.Context, dest net.Destination, streamSe
 			// Elarni: in a gap without any network, sends that fail past quic-go's grace no longer
 			// close the connection; its idle timeout still does if no network comes.
 			conn.SetNetworkGapHold(func() bool { return route() == internet.RouteMissing })
+			if hook := beforePathRegister.Load(); hook != nil {
+				(*hook)()
+			}
 			livePaths.register(conn, internet.CarrierProbe{
 				Probe:    func() bool { return pingSent(conn) },
 				Received: func() uint64 { return conn.ConnectionStats().PacketsReceived },

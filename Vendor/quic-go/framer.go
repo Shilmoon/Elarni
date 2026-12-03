@@ -42,9 +42,9 @@ type framer struct {
 	connFlowController         *connectionFlowController
 	queuedTooManyControlFrames bool
 
-	// Elarni: trackedPings are the PING frames queued with QueueTrackedPing, each with what runs once it
-	// was packed.
-	trackedPings map[*wire.PingFrame]func()
+	// Elarni: trackedPings wait for a PING (QueueTrackedPing): the next packet with room for one carries a
+	// single PING for all of them and runs each once packed.
+	trackedPings []func()
 }
 
 func newFramer(connFlowController *connectionFlowController) *framer {
@@ -64,7 +64,7 @@ func (f *framer) HasData() bool {
 	}
 	f.controlFrameMutex.Lock()
 	defer f.controlFrameMutex.Unlock()
-	return len(f.streamsWithControlFrames) > 0 || len(f.controlFrames) > 0 || len(f.pathResponses) > 0
+	return len(f.streamsWithControlFrames) > 0 || len(f.controlFrames) > 0 || len(f.pathResponses) > 0 || len(f.trackedPings) > 0
 }
 
 func (f *framer) QueueControlFrame(frame wire.Frame) {
@@ -89,20 +89,17 @@ func (f *framer) QueueControlFrame(frame wire.Frame) {
 	f.controlFrames = append(f.controlFrames, frame)
 }
 
-// QueueTrackedPing (Elarni) queues ping and runs packed, on the packing goroutine, once ping was packed
-// into a packet. A ping the queue refuses (QueuedTooManyControlFrames) is never packed.
-func (f *framer) QueueTrackedPing(ping *wire.PingFrame, packed func()) {
+// QueueTrackedPing (Elarni) asks for a PING and runs packed, on the packing goroutine, once a PING was
+// packed into a packet: one PING serves every waiter queued before it. A waiter the queue refuses
+// (QueuedTooManyControlFrames) is never run.
+func (f *framer) QueueTrackedPing(packed func()) {
 	f.controlFrameMutex.Lock()
 	defer f.controlFrameMutex.Unlock()
-	if len(f.controlFrames) >= maxControlFrames {
+	if len(f.controlFrames)+len(f.trackedPings) >= maxControlFrames {
 		f.queuedTooManyControlFrames = true
 		return
 	}
-	if f.trackedPings == nil {
-		f.trackedPings = map[*wire.PingFrame]func(){}
-	}
-	f.trackedPings[ping] = packed
-	f.controlFrames = append(f.controlFrames, ping)
+	f.trackedPings = append(f.trackedPings, packed)
 }
 
 // AppendStreamFrames appends STREAM frames.
@@ -227,11 +224,18 @@ func (f *framer) AppendControlFrames(
 		frames = append(frames, ackhandler.Frame{Frame: frame})
 		length += frameLen
 		f.controlFrames = f.controlFrames[:len(f.controlFrames)-1]
-		if ping, ok := frame.(*wire.PingFrame); ok && len(f.trackedPings) > 0 {
-			if packed, ok := f.trackedPings[ping]; ok {
-				delete(f.trackedPings, ping)
+	}
+
+	// Elarni: one PING for every tracked PING waiter, which is told it was packed.
+	if len(f.trackedPings) > 0 {
+		ping := &wire.PingFrame{}
+		if frameLen := ping.Length(v); length+frameLen <= maxLen {
+			frames = append(frames, ackhandler.Frame{Frame: ping})
+			length += frameLen
+			for _, packed := range f.trackedPings {
 				packed()
 			}
+			f.trackedPings = nil
 		}
 	}
 

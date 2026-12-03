@@ -186,6 +186,54 @@ func TestAnOfflineVerdictDoesNotOutliveItsGeneration(t *testing.T) {
 	}
 }
 
+// Elarni: the write of check A's probe was held past A's window, which ended unprobed; it went out and was
+// answered before the next change. Check B took A's buffered completion as its own probe going out and
+// started its answer timer while its own write was still held: a carrier closed before the new path had
+// been probed. Only a probe that went out after B's window started counts for B.
+func TestAnEarlierCheckProbeDoesNotStartALaterWindow(t *testing.T) {
+	var w CarrierWatch
+	s := newStubCarrier()
+	gateA, gateB := make(chan struct{}), make(chan struct{})
+	defer close(gateB)
+	var calls atomic.Int32
+	s.probe = func() bool {
+		if calls.Add(1) == 1 {
+			<-gateA
+		} else {
+			<-gateB
+		}
+		return true
+	}
+	w.Check(s.probes(false), testBound)
+	waitState(t, &w, CarrierUnprobed, 3*testBound)
+	close(gateA)
+	// A's probe went out and its completion waits for a reader; then the server answers it.
+	for deadline := time.Now().Add(testBound); len(w.probing) == 0; time.Sleep(time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatal("A's probe did not complete")
+		}
+	}
+	s.received.Add(1)
+
+	pathGeneration.Add(1)
+	w.Check(s.probes(false), testBound)
+	for deadline := time.Now().Add(3 * testBound); ; time.Sleep(time.Millisecond) {
+		state, _ := w.State()
+		if state == CarrierFailed || s.failed.Load() {
+			t.Fatalf("check B failed the carrier while its own probe was still held (state %v)", state)
+		}
+		if state == CarrierUnprobed {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("check B ended in state %v, want %v", state, CarrierUnprobed)
+		}
+	}
+	if n := calls.Load(); n != 2 {
+		t.Fatalf("%d probes started, want 2: B's own", n)
+	}
+}
+
 // A carrier that closes ends its check without a Fail of its own.
 func TestClosedCarrierEndsItsCheck(t *testing.T) {
 	var w CarrierWatch
