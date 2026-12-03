@@ -68,6 +68,10 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
   mobile data. It restarts only when a server address cannot work on the new network, such as one
   your Wi-Fi's own DNS gave, or when a server that could not be found at connect now can, also with
   that setting off. A transfer stall seen on Wi-Fi no longer counts against the server on mobile data.
+  6 seconds.
+- The iPhone no longer restarts the connection when it moves between Wi-Fi and mobile data, which
+  cut every open connection: those that can go on over the new network are kept. On macOS and the
+  iPhone the app now reacts to a new network after 1 second instead of 6.
 
 ## 0.6.6 - 2026-11-30
 
