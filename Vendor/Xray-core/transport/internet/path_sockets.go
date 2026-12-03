@@ -349,7 +349,7 @@ func checkPathSockets(sockets []*pathSocket) {
 		}
 		// A probe that failed for another reason than a missing route (no descriptor left, a controller
 		// refusing) tells nothing of the path.
-		if result.err != nil && !isNoRoute(result.err) {
+		if result.err != nil && !noRoute(result.err) {
 			continue
 		}
 		if s.checkDeadPeer(conn) {

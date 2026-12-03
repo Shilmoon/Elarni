@@ -71,6 +71,42 @@ func SocketPathChanged() {
 	}
 }
 
+// udpControl is the control of the system dialer's UDP sockets to destAddr: the external controllers, the
+// outbound's socket options and the required controller, which need the destination (ListenPacket supplies
+// a local address). Nil when there is nothing to apply. Elarni: shared with RouteStateOf, whose probe must
+// take the path a socket of the same dial takes.
+func udpControl(ctx context.Context, destAddr *net.UDPAddr, sockopt *SocketConfig) func(network, address string, c syscall.RawConn) error {
+	if sockopt == nil && len(Controllers) == 0 && RequiredSocketController == nil {
+		return nil
+	}
+	return func(network, _ string, c syscall.RawConn) error {
+		// ListenPacket supplies a local address; dialer controllers need the destination.
+		for _, ctl := range Controllers {
+			if err := ctl(network, destAddr.String(), c); err != nil {
+				return errors.New("failed to apply external controller").Base(err)
+			}
+		}
+		if sockopt != nil {
+			var sockErr, controlErr error
+			controlErr = c.Control(func(fd uintptr) {
+				if sockErr = applyOutboundSocketOptions(network, destAddr.String(), fd, sockopt); sockErr != nil {
+					errors.LogInfoInner(ctx, sockErr, "failed to apply socket options")
+				}
+			})
+			if _, ok := sockErr.(*BindError); ok {
+				return sockErr
+			}
+			if controlErr != nil {
+				return controlErr
+			}
+		}
+		if RequiredSocketController != nil {
+			return RequiredSocketController(network, destAddr.String(), c)
+		}
+		return nil
+	}
+}
+
 type SystemDialer interface {
 	Dial(ctx context.Context, source net.Address, destination net.Destination, sockopt *SocketConfig) (net.Conn, error)
 	DestIpAddress() net.IP
@@ -129,34 +165,7 @@ func (d *DefaultSystemDialer) Dial(ctx context.Context, src net.Address, dest ne
 			}
 		}
 		var lc net.ListenConfig
-		if sockopt != nil || len(Controllers) > 0 || RequiredSocketController != nil {
-			lc.Control = func(network, _ string, c syscall.RawConn) error {
-				// ListenPacket supplies a local address; dialer controllers need the destination.
-				for _, ctl := range Controllers {
-					if err := ctl(network, destAddr.String(), c); err != nil {
-						return errors.New("failed to apply external controller").Base(err)
-					}
-				}
-				if sockopt != nil {
-					var sockErr, controlErr error
-					controlErr = c.Control(func(fd uintptr) {
-						if sockErr = applyOutboundSocketOptions(network, destAddr.String(), fd, sockopt); sockErr != nil {
-							errors.LogInfoInner(ctx, sockErr, "failed to apply socket options")
-						}
-					})
-					if _, ok := sockErr.(*BindError); ok {
-						return sockErr
-					}
-					if controlErr != nil {
-						return controlErr
-					}
-				}
-				if RequiredSocketController != nil {
-					return RequiredSocketController(network, destAddr.String(), c)
-				}
-				return nil
-			}
-		}
+		lc.Control = udpControl(ctx, destAddr, sockopt)
 		packetConn, err := lc.ListenPacket(ctx, srcAddr.Network(), srcAddr.String())
 		var bindErr *BindError
 		if err != nil && runtime.GOOS == "windows" && goerrors.As(err, &bindErr) {

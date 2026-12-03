@@ -6,6 +6,7 @@ import (
 	"io"
 	"net"
 	"os"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -24,10 +25,51 @@ func TestMain(m *testing.M) {
 	os.Exit(m.Run())
 }
 
-// relay stands in for the network between a client and a server until it is cut.
+// relay stands in for the network between a client and a server until it is cut. offline stands for no
+// network at all: no route to the server, and the client's sends fail.
 type relay struct {
 	net.PacketConn
-	cut atomic.Bool
+	cut     atomic.Bool
+	offline atomic.Bool
+	held    atomic.Pointer[chan struct{}] // closed when the client's held sends may go
+}
+
+// holdSends makes the client's sends wait, as behind a send queue that does not drain, until release.
+func (r *relay) holdSends(t *testing.T) (release func()) {
+	gate := make(chan struct{})
+	r.held.Store(&gate)
+	release = sync.OnceFunc(func() { r.held.Store(nil); close(gate) })
+	t.Cleanup(release)
+	return release
+}
+
+// gap starts or ends a time without any network.
+func (r *relay) gap(on bool) {
+	r.offline.Store(on)
+	r.cut.Store(on)
+}
+
+func (r *relay) route() internet.RouteState {
+	if r.offline.Load() {
+		return internet.RouteMissing
+	}
+	return internet.RouteAvailable
+}
+
+// gapSocket is a client socket whose sends fail as without a network while its relay is offline.
+type gapSocket struct {
+	net.PacketConn
+	r *relay
+}
+
+func (s *gapSocket) WriteTo(p []byte, addr net.Addr) (int, error) {
+	if gate := s.r.held.Load(); gate != nil {
+		<-*gate
+	}
+	if s.r.offline.Load() {
+		return 0, &net.OpError{Op: "write", Net: "udp", Err: os.NewSyscallError("sendto", errNetworkUnreachable)}
+	}
+	return s.PacketConn.WriteTo(p, addr)
 }
 
 func newRelay(t *testing.T, server net.Addr) *relay {
@@ -99,18 +141,32 @@ func echoServer(t *testing.T) *quic.Listener {
 
 // pooledClient is a client in the pool whose connection reaches the server through r.
 func pooledClient(t *testing.T, r *relay) *client {
+	return pooledClientWith(t, r, &internet.QuicParams{DisableChromeParrot: true})
+}
+
+func pooledClientWith(t *testing.T, r *relay, params *internet.QuicParams) *client {
 	socket, err := net.ListenPacket("udp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
 	}
-	tr := &quic.Transport{Conn: socket}
+	tr := &quic.Transport{Conn: &gapSocket{PacketConn: socket, r: r}}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	conn, err := tr.Dial(ctx, r.LocalAddr(), &gotls.Config{InsecureSkipVerify: true, NextProtos: []string{"h3"}}, newQuicConfig(&internet.QuicParams{DisableChromeParrot: true}))
+	conn, err := tr.Dial(ctx, r.LocalAddr(), &gotls.Config{InsecureSkipVerify: true, NextProtos: []string{"h3"}}, newQuicConfig(params))
 	if err != nil {
 		t.Fatal(err)
 	}
-	c := &client{lock: make(chan struct{}, 1), current: &connection{Conn: conn, tr: tr, pktConn: socket}}
+	// The dial returns before the server has the client's Finished: a cut right after it would leave the
+	// server unable to read anything the client sends. An answer to a 1-RTT PING shows it has the keys.
+	received := conn.ConnectionStats().PacketsReceived
+	for conn.ConnectionStats().PacketsReceived == received {
+		if ctx.Err() != nil {
+			t.Fatal("the server did not confirm the handshake")
+		}
+		conn.Ping()
+		time.Sleep(10 * time.Millisecond)
+	}
+	c := &client{lock: make(chan struct{}, 1), current: &connection{Conn: conn, tr: tr, pktConn: socket, route: r.route}}
 	key := dialerConf{xnet.DestinationFromAddr(socket.LocalAddr()), &internet.MemoryStreamConfig{}}
 	initmanager.Do(manager.start)
 	manager.Lock()
@@ -211,16 +267,7 @@ func TestPathChangeClosesAConnectionThatStoppedAnswering(t *testing.T) {
 func TestNewStreamsUseTheRetiredConnectionWhileAFreshDialFails(t *testing.T) {
 	defer func(d time.Duration) { dialTimeout = d }(dialTimeout)
 	dialTimeout = 300 * time.Millisecond
-	silent, err := net.ListenPacket("udp", "127.0.0.1:0") // where a fresh dial goes and gets no answer
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer silent.Close()
-	failingDials := func(r *relay) *client {
-		c := pooledClient(t, r)
-		c.dest, c.config, c.tlsConfig = xnet.DestinationFromAddr(silent.LocalAddr()), &Config{}, &gotls.Config{InsecureSkipVerify: true}
-		return c
-	}
+	failingDials := func(r *relay) *client { return failingDialsClient(t, r) }
 	c := failingDials(newRelay(t, echoServer(t).Addr()))
 	old := retired(t, c)
 	stream, err := c.tcp(context.Background())
@@ -341,4 +388,16 @@ func TestConcurrentDialsShareOneBoundedDial(t *testing.T) {
 	if len(seen) != 1 {
 		t.Errorf("5 concurrent flows dialed from %d sockets, want 1", len(seen))
 	}
+}
+
+// failingDialsClient is a pooled client through r whose fresh dials go where nothing answers.
+func failingDialsClient(t *testing.T, r *relay) *client {
+	silent, err := net.ListenPacket("udp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { silent.Close() })
+	c := pooledClient(t, r)
+	c.dest, c.config, c.tlsConfig = xnet.DestinationFromAddr(silent.LocalAddr()), &Config{}, &gotls.Config{InsecureSkipVerify: true}
+	return c
 }

@@ -51,8 +51,10 @@ type connection struct {
 	tr        *quic.Transport
 	pktConn   net.PacketConn
 	udpSM     *udpSessionManager
-	streams   atomic.Int32 // open TCP streams
-	idleAfter time.Time    // once retired, when it may close for having nothing open
+	streams   atomic.Int32               // open TCP streams
+	idleAfter time.Time                  // once retired, when it may close for having nothing open
+	route     func() internet.RouteState // whether its server can be reached now; nil: unknown
+	watch     internet.CarrierWatch      // its check after network changes
 }
 
 type dialing struct {
@@ -86,29 +88,34 @@ func (c *connection) close() {
 	c.tr.Close()
 }
 
-// answers reports whether the server acknowledges probes within bound. A reset unidirectional
-// stream is ack-eliciting, and HTTP/3 servers ignore it. Packets counted by the first tick may
-// predate the path change. Without stream credit to probe, the idle timeout decides as before.
-func (c *connection) answers(bound time.Duration) bool {
-	var received uint64
-	probed := false
-	for tick := range 5 {
-		if stream, err := c.OpenUniStream(); err == nil {
-			stream.CancelWrite(closeErrCodeOK)
-			probed = true
-		}
-		select {
-		case <-c.Context().Done():
-			return false
-		case <-time.After(bound / 5):
-		}
-		now := c.ConnectionStats().PacketsReceived
-		if tick > 0 && now != received {
-			return true
-		}
-		received = now
+// carrier is what the connection's check after a network change needs: a PING draws an acknowledgement
+// (it needs no stream credit, and HTTP/3 servers answer it like any packet), packets received count as
+// answers, and with no route to the server the connection waits for a network instead. The probe went
+// out once the packet with the PING was written, not when it was queued behind sends that do not drain.
+func (c *connection) carrier() internet.CarrierProbe {
+	route := c.route
+	if route == nil {
+		route = func() internet.RouteState { return internet.RouteUnknown }
 	}
-	return !probed
+	return internet.CarrierProbe{
+		Probe: func() bool {
+			select {
+			case <-c.PingSent():
+				return c.active()
+			case <-c.Context().Done():
+				return false
+			}
+		},
+		Received: func() uint64 { return c.ConnectionStats().PacketsReceived },
+		Route:    route,
+		Done:     c.Context().Done(),
+		Fail:     c.close,
+	}
+}
+
+// check checks the connection after the latest network change.
+func (c *connection) check() {
+	c.watch.Check(c.carrier(), probeBound)
 }
 
 // newQuicConfig is the client's QUIC configuration for quicParams.
@@ -174,6 +181,7 @@ func (c *client) dialAddress(ctx context.Context, dest net.Destination) (*connec
 
 	var pktConn net.PacketConn
 	var udpAddr net.Addr
+	route := func() internet.RouteState { return internet.RouteUnknown } // a final mask may go elsewhere
 	if c.finalMask != nil {
 		conn, err := c.finalMask.DialUDP(ctx, dest)
 		if err != nil {
@@ -182,7 +190,8 @@ func (c *client) dialAddress(ctx context.Context, dest net.Destination) (*connec
 		pktConn = conn.(*net.PacketConnWrapper).PacketConn
 		udpAddr = conn.RemoteAddr()
 	} else {
-		conn, err := internet.DialSystem(ctx, dest, c.socketConfig)
+		sockopt := c.socketConfig
+		conn, err := internet.DialSystem(ctx, dest, sockopt)
 		if err != nil {
 			return nil, errors.New("failed to dial to dest").Base(err)
 		}
@@ -190,6 +199,7 @@ func (c *client) dialAddress(ctx context.Context, dest net.Destination) (*connec
 		case *net.PacketConnWrapper:
 			pktConn = c.PacketConn
 			udpAddr = c.RemoteAddr()
+			route = internet.PacketRouteState(ctx, dest, sockopt, udpAddr)
 		case *cnc.Connection:
 			pktConn = &internet.FakePacketConn{Conn: c}
 			udpAddr = &net.UDPAddr{IP: []byte{0, 0, 0, 0}}
@@ -285,7 +295,10 @@ func (c *client) dialAddress(ctx context.Context, dest net.Destination) (*connec
 	}
 	go udpSM.run()
 
-	return &connection{Conn: conn, tr: tr, pktConn: pktConn, udpSM: udpSM}, nil
+	// Elarni: in a gap without any network, failed sends past quic-go's grace no longer close the
+	// connection; its idle timeout still does if no network comes.
+	conn.SetNetworkGapHold(func() bool { return route() == internet.RouteMissing })
+	return &connection{Conn: conn, tr: tr, pktConn: pktConn, udpSM: udpSM, route: route}, nil
 }
 
 func (c *client) unlock() {
@@ -324,7 +337,7 @@ func (c *client) connection(ctx context.Context) (*connection, error) {
 	select {
 	case <-d.done:
 		if d.err != nil {
-			if conn := c.fallback(); conn != nil {
+			if conn := c.fallback(ctx); conn != nil {
 				return conn, nil
 			}
 		}
@@ -334,17 +347,37 @@ func (c *client) connection(ctx context.Context) (*connection, error) {
 	}
 }
 
-// fallback is the last retired connection still open, for new streams while a fresh dial fails:
-// in a handoff's gap no dial gets through, and a retired connection's socket follows the route to
-// the new network once it is up. One that stops answering is closed by its check.
-func (c *client) fallback() *connection {
+// fallback is a retired connection for new streams while a fresh dial fails: one that answered after the
+// latest network change, else one waiting for a network (in a handoff's gap no dial gets through, and a
+// retired connection's socket follows the route to the new network once it is up), else one whose check
+// still runs, once it answered. Never one whose path is there and dead.
+func (c *client) fallback(ctx context.Context) *connection {
 	c.lock <- struct{}{}
-	defer c.unlock()
 	if c.forced {
+		c.unlock()
 		return nil
 	}
+	candidates := make([]*connection, 0, len(c.retired))
 	for _, conn := range slices.Backward(c.retired) {
 		if conn.active() {
+			candidates = append(candidates, conn)
+		}
+	}
+	c.unlock()
+	for _, conn := range candidates {
+		if conn.watch.Proven() {
+			return conn
+		}
+	}
+	for _, conn := range candidates {
+		if conn.watch.Offline() {
+			return conn
+		}
+	}
+	ctx, cancel := context.WithTimeout(ctx, probeBound+time.Second)
+	defer cancel()
+	for _, conn := range candidates {
+		if conn.watch.Usable(ctx) && conn.active() {
 			return conn
 		}
 	}
@@ -407,10 +440,16 @@ func (c *client) udp(ctx context.Context) (stat.Connection, error) {
 	return conn.udpSM.udp()
 }
 
-// moved retires the connection new streams open on, after the socket path changed.
+// moved retires the connection new streams open on, after the socket path changed, and checks again
+// the retired ones that still carry flows: a path that answered after one change may be dead after the next.
 func (c *client) moved() {
 	c.lock <- struct{}{}
 	c.moves++
+	for _, conn := range c.retired {
+		if conn.active() && !conn.idle() {
+			conn.check()
+		}
+	}
 	if c.current != nil {
 		c.retire(c.current)
 		c.current = nil
@@ -418,15 +457,12 @@ func (c *client) moved() {
 	c.unlock()
 }
 
-// retire keeps conn for its open streams, and closes it if the server stops answering.
+// retire keeps conn for its open streams, and closes it if its path is there and the server stops
+// answering; without a route it waits for a network (see internet.CarrierWatch).
 func (c *client) retire(conn *connection) {
 	conn.idleAfter = time.Now().Add(probeBound)
 	c.retired = append(c.retired, conn)
-	go func() {
-		if !conn.answers(probeBound) {
-			conn.close()
-		}
-	}()
+	conn.check()
 }
 
 func (c *client) clean(force bool) {

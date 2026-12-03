@@ -197,6 +197,7 @@ type recordingConn struct {
 }
 
 func (c *recordingConn) Write(p []byte) (int, error) { return c.written.Write(p) }
+func (c *recordingConn) Close() error                { return nil }
 
 // The client writes frames in pieces, and a header block spans frames; a PING slipped in
 // anywhere else breaks the connection and every stream on it.
@@ -212,7 +213,7 @@ func TestMaxFrameClampPingWaitsForFrameBoundaries(t *testing.T) {
 		conn := &recordingConn{}
 		clamp := &maxFrameClamp{Conn: conn}
 		clamp.Write(stream[:cut])
-		clamp.writePing()
+		clamp.requestPing()
 		clamp.Write(stream[cut:])
 		written := conn.written.Bytes()
 		if !bytes.HasPrefix(written, []byte(http2.ClientPreface)) {

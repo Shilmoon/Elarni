@@ -547,7 +547,7 @@ func (c *Conn) preSetup() {
 	c.initialStream = newInitialCryptoStream(c.perspective == protocol.PerspectiveClient, c.config.ChromeParrot)
 	c.handshakeStream = newCryptoStream()
 	c.sendErrors.grace = networkChangeGrace
-	c.sendQueue = newSendQueue(c.conn, &c.sendErrors)
+	c.sendQueue = newSendQueue(c.conn, &c.sendErrors, c.retryPings)
 	c.retransmissionQueue = newRetransmissionQueue()
 	c.frameParser = *wire.NewFrameParser(
 		c.config.EnableDatagrams,
@@ -961,7 +961,7 @@ func (c *Conn) switchToNewPath(tr *Transport, now monotime.Time) {
 	c.mtuDiscoverer.Reset(now, initialPacketSize, c.maxMTU())
 	c.conn = newSendConn(tr.conn, c.conn.RemoteAddr(), packetInfo{}, utils.DefaultLogger) // TODO: find a better way
 	c.sendQueue.Close()
-	c.sendQueue = newSendQueue(c.conn, &c.sendErrors)
+	c.sendQueue = newSendQueue(c.conn, &c.sendErrors, c.retryPings)
 	go func() {
 		if err := c.sendQueue.Run(); err != nil {
 			c.destroyImpl(err)
@@ -2916,6 +2916,14 @@ func (c *Conn) writeUntilInitialPacketSizeTried(buf *packetBuffer, ecn protocol.
 	size := buf.Len()
 	err := c.conn.Write(buf.Data, 0, ecn)
 	buf.Release()
+	if queue, ok := c.sendQueue.(*sendQueue); ok {
+		// Elarni: see PingSent; a PING whose packet did not leave goes with a later one.
+		if err == nil {
+			queue.wrote()
+		} else if waiters := queue.unwritten(); len(waiters) > 0 {
+			c.retryPings(waiters)
+		}
+	}
 	initialPacketSize := c.initialPacketSize()
 	if size >= initialPacketSize {
 		c.initialPacketSizeTried = true
@@ -3107,6 +3115,43 @@ func (c *Conn) tryQueueingUndecryptablePacket(p receivedPacket, pt qlog.PacketTy
 // connection this way after the device's network changes.
 func (c *Conn) Ping() {
 	c.queueControlFrame(&wire.PingFrame{})
+}
+
+// SetNetworkGapHold (Elarni) tells the connection how to learn of a known gap without any network: past
+// the network-change grace, a send that fails with a lost interface, route or local address loses only its
+// packet while hold reports true, instead of closing the connection; the idle timeout still ends it. hold
+// runs on the send path, at most once a second.
+func (c *Conn) SetNetworkGapHold(hold func() bool) { c.sendErrors.hold.Store(&hold) }
+
+// PingSent (Elarni) queues a PING frame, like Ping, and returns a channel closed once the packet carrying
+// it was written to the socket: a check of the path times the answer from then, not from a PING that
+// waits behind sends that do not drain. A connection that ends first may leave it open.
+func (c *Conn) PingSent() <-chan struct{} {
+	sent := make(chan struct{})
+	c.trackPing(sent)
+	c.scheduleSending()
+	return sent
+}
+
+// trackPing (Elarni) asks for a PING whose packet closes sent once a write of it went through.
+func (c *Conn) trackPing(sent chan struct{}) {
+	c.framer.QueueTrackedPing(func() {
+		// packing runs on the run loop, which owns the send queue
+		if queue, ok := c.sendQueue.(*sendQueue); ok {
+			queue.packed = append(queue.packed, sent)
+		} else {
+			close(sent)
+		}
+	})
+}
+
+// retryPings (Elarni) takes the waiters of a packet the socket refused (a dropped transient failure): a
+// later packet carries a PING for them, and they close once that one was written.
+func (c *Conn) retryPings(waiters []chan struct{}) {
+	for _, sent := range waiters {
+		c.trackPing(sent)
+	}
+	c.scheduleSending()
 }
 
 func (c *Conn) queueControlFrame(f wire.Frame) {
