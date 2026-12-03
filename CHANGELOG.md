@@ -18,6 +18,9 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
   it). It took any `GO*`, `CARGO_*` or `RUST*` variable for a compiler override and rebuilt every
   time; `GOROOT` now counts by value, and variables that only move caches or quiet output are
   ignored.
+- For contributors: Rust tests and other development builds keep only line tables for debugging
+  (`debug = "line-tables-only"`), so backtraces still give file and line. On the Mac a clean build
+  of the test targets took 25 s instead of 32 s and `target/debug` was 1.8 GB instead of 2.4 GB.
 
 ## 0.6.6 - 2026-11-30
 
