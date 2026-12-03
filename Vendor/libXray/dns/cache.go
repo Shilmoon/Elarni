@@ -165,19 +165,16 @@ func replyTTL(q question, id uint16, reply []byte) (time.Duration, bool) {
 	}
 }
 
-// cachedConn carries one UDP exchange of Go's resolver: one query, then reads until its reply.
-// It dials only when the cache cannot answer.
+// cachedConn carries one UDP exchange of Go's resolver: one query, then its reply. The cache
+// answers when it can; otherwise the first read asks the servers ([resolverConfig.exchange]).
 type cachedConn struct {
 	cache    *answerCache
 	ctx      context.Context
 	address  string
-	dial     func(context.Context) (net.Conn, error)
-	exchange func(context.Context, []byte, question, uint16) ([]byte, error)
-	conn     net.Conn
+	exchange func(context.Context, []byte, question, uint16) ([]byte, *answerCache, error)
 	deadline time.Time
 	asked    question
 	id       uint16
-	known    bool // asked is a parsed query
 	reply    []byte
 	query    []byte
 }
@@ -193,33 +190,23 @@ func parseQuery(b []byte) (question, uint16, bool) {
 }
 
 func (c *cachedConn) Write(b []byte) (int, error) {
-	if c.asked, c.id, c.known = parseQuery(b); c.known {
-		reply, repeat := c.cache.lookup(c.asked, c.address)
-		if reply != nil {
-			binary.BigEndian.PutUint16(reply, c.id)
-			c.reply = reply
-			return len(b), nil
-		}
-		if repeat {
-			// Reported like the timeout it repeats.
-			return 0, &net.OpError{Op: "write", Net: "udp", Err: os.ErrDeadlineExceeded}
-		}
-		if c.exchange != nil {
-			c.query = slices.Clone(b)
-			return len(b), nil
-		}
+	asked, id, known := parseQuery(b)
+	if !known {
+		return 0, errUnparsedQuery
 	}
-	if c.conn == nil {
-		conn, err := c.dial(c.ctx)
-		if err != nil {
-			return 0, err
-		}
-		c.conn = conn
-		if !c.deadline.IsZero() {
-			_ = conn.SetDeadline(c.deadline)
-		}
+	c.asked, c.id = asked, id
+	reply, repeat := c.cache.lookup(c.asked, c.address)
+	if reply != nil {
+		binary.BigEndian.PutUint16(reply, c.id)
+		c.reply = reply
+		return len(b), nil
 	}
-	return c.conn.Write(b)
+	if repeat {
+		// Reported like the timeout it repeats.
+		return 0, &net.OpError{Op: "write", Net: "udp", Err: os.ErrDeadlineExceeded}
+	}
+	c.query = slices.Clone(b)
+	return len(b), nil
 }
 
 func (c *cachedConn) Read(b []byte) (int, error) {
@@ -228,38 +215,27 @@ func (c *cachedConn) Read(b []byte) (int, error) {
 		c.reply = nil
 		return n, nil
 	}
-	if c.query != nil {
-		query := c.query
-		c.query = nil
-		ctx := c.ctx
-		if !c.deadline.IsZero() {
-			var cancel context.CancelFunc
-			ctx, cancel = context.WithDeadline(ctx, c.deadline)
-			defer cancel()
-		}
-		reply, err := c.exchange(ctx, query, c.asked, c.id)
-		if err == nil {
-			c.cache.store(c.asked, c.id, reply)
-			return copy(b, reply), nil
-		}
-		if errors.Is(err, context.DeadlineExceeded) {
-			c.cache.timedOut(c.asked, c.address)
-		}
-		return 0, err
-	}
-	if c.conn == nil {
+	if c.query == nil {
 		return 0, net.ErrClosed
 	}
-	n, err := c.conn.Read(b)
-	if c.known {
-		var netErr net.Error
-		if err == nil {
-			c.cache.store(c.asked, c.id, b[:n])
-		} else if errors.As(err, &netErr) && netErr.Timeout() {
-			c.cache.timedOut(c.asked, c.address)
-		}
+	query := c.query
+	c.query = nil
+	ctx := c.ctx
+	if !c.deadline.IsZero() {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithDeadline(ctx, c.deadline)
+		defer cancel()
 	}
-	return n, err
+	reply, cache, err := c.exchange(ctx, query, c.asked, c.id)
+	if err == nil {
+		cache.store(c.asked, c.id, reply)
+		return copy(b, reply), nil
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		c.cache.timedOut(c.asked, c.address)
+		return 0, &net.OpError{Op: "read", Net: "udp", Err: os.ErrDeadlineExceeded}
+	}
+	return 0, err
 }
 
 // ReadFrom and WriteTo make Go's resolver frame queries as datagrams; it calls only Read and Write.
@@ -270,45 +246,9 @@ func (c *cachedConn) ReadFrom(b []byte) (int, net.Addr, error) {
 
 func (c *cachedConn) WriteTo(b []byte, _ net.Addr) (int, error) { return c.Write(b) }
 
-func (c *cachedConn) Close() error {
-	if c.conn == nil {
-		return nil
-	}
-	return c.conn.Close()
-}
-
-func (c *cachedConn) LocalAddr() net.Addr {
-	if c.conn == nil {
-		return &net.UDPAddr{}
-	}
-	return c.conn.LocalAddr()
-}
-
-func (c *cachedConn) RemoteAddr() net.Addr {
-	if c.conn == nil {
-		return &net.UDPAddr{}
-	}
-	return c.conn.RemoteAddr()
-}
-
-func (c *cachedConn) SetDeadline(t time.Time) error {
-	c.deadline = t
-	if c.conn == nil {
-		return nil
-	}
-	return c.conn.SetDeadline(t)
-}
-
-func (c *cachedConn) SetReadDeadline(t time.Time) error {
-	if c.conn == nil {
-		return nil
-	}
-	return c.conn.SetReadDeadline(t)
-}
-
-func (c *cachedConn) SetWriteDeadline(t time.Time) error {
-	if c.conn == nil {
-		return nil
-	}
-	return c.conn.SetWriteDeadline(t)
-}
+func (c *cachedConn) Close() error                      { return nil }
+func (c *cachedConn) LocalAddr() net.Addr               { return &net.UDPAddr{} }
+func (c *cachedConn) RemoteAddr() net.Addr              { return &net.UDPAddr{} }
+func (c *cachedConn) SetDeadline(t time.Time) error     { c.deadline = t; return nil }
+func (c *cachedConn) SetReadDeadline(t time.Time) error { c.deadline = t; return nil }
+func (c *cachedConn) SetWriteDeadline(time.Time) error  { return nil }

@@ -600,7 +600,7 @@
     <string name="tls_fragmentation">TLS fragmentation</string>
     <string name="traffic_sniffing">Traffic sniffing</string>
     <string name="bootstrap_dns_server">Bootstrap DNS server</string>
-    <string name="numeric_ipv4_or_ipv6_address_used">Numeric IPv4 or IPv6 address for lookups outside the tunnel. For the core’s own lookups the default is a fallback after the network’s DNS servers. A custom address is tried first.</string>
+    <string name="numeric_ipv4_or_ipv6_address_used">Numeric IPv4 or IPv6 address for lookups outside the tunnel. The core’s own lookups also ask your network’s DNS servers, in plain text outside the tunnel, but not while Android’s Private DNS is on. The default address is asked after them. An address you set is asked first until another server answers faster; from then on the server that answered is asked first.</string>
     <string name="private_dns_on">Private DNS is on (%1$s)</string>
     <string name="private_dns_rule_notice">Apps use that DNS provider instead of Elarni for lookups. Elarni’s DNS settings and DNS-based rules do not apply to those lookups.</string>
     <string name="private_dns_open_settings">Open settings</string>

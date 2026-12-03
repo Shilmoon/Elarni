@@ -436,6 +436,7 @@
         "Vendor/libXray/android_wrapper.go",
         "Vendor/libXray/dns/cache.go",
         "Vendor/libXray/dns/dns_android.go",
+        "Vendor/libXray/dns/install.go",
         "Vendor/libXray/dns/resolver.go",
         "Vendor/libXray/dns/resolver_test.go"
       ],

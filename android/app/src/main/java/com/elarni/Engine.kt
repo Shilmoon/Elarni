@@ -137,14 +137,15 @@ class Engine(private val app: ElarniApplication, private val assets: RoutingAsse
      *  of the tunnel's DNS; null otherwise. Read by the repository's publish. */
     @Volatile var privateDnsHost: String? = null
         private set
-    /** Points the core's own lookups at [network]'s DNS servers and the bootstrap server ([androidResolverServers]), and
-     *  reads [network]'s Private DNS provider. The caller holds [Native.runtimeLock]. */
+    /** Points the core's own lookups at [network]'s DNS servers and the bootstrap server ([androidResolverServers]), the
+     *  bootstrap server alone while its Private DNS is on, and reads its strict Private DNS provider. The caller holds
+     *  [Native.runtimeLock]. */
     private fun applyResolver(network: Network?, settings: JSONObject) {
         val links = network?.let(connectivity::getLinkProperties)
         privateDnsHost = links?.takeIf { it.isPrivateDnsActive }?.privateDnsServerName
         val configured = settings.getString("bootstrapDNS")
-        val servers = androidResolverServers(
-            Settings.numericAddress(configured), configured == Settings.DEFAULT_BOOTSTRAP_DNS, links?.dnsServers.orEmpty())
+        val servers = androidResolverServers(Settings.numericAddress(configured), configured == Settings.DEFAULT_BOOTSTRAP_DNS,
+            links?.dnsServers.orEmpty(), privateDns = links?.isPrivateDnsActive == true)
         if (network == resolverNetwork && servers == resolverServers) return
         LibXray.setDNS(app.socketController, servers)
         resolverNetwork = network

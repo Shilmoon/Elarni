@@ -24,6 +24,34 @@ class AndroidDnsTest {
         assertEquals("Without network servers the bootstrap server alone", "192.0.2.9:53", androidResolverServers(bootstrap, true, emptyList()))
     }
 
+    // With Private DNS on (strict or opportunistic) the network's servers would get the core's lookups in plain text, which
+    // Android itself sends them over TLS: the bootstrap server alone, as before the network's servers were added.
+    @Test fun privateDnsLeavesTheBootstrapServerAlone() {
+        val bootstrap = address(9)
+        assertEquals("192.0.2.9:53", androidResolverServers(bootstrap, true, listOf(address(1), address(2)), privateDns = true))
+        assertEquals("192.0.2.9:53", androidResolverServers(bootstrap, false, listOf(address(1)), privateDns = true))
+        assertEquals("192.0.2.9:53,192.0.2.1:53", androidResolverServers(bootstrap, false, listOf(address(1)), privateDns = false))
+    }
+
+    // Go names a link-local server's interface by its number: the name Android writes may not resolve in the core.
+    @Test fun aLinkLocalServerKeepsItsScopeAsANumber() {
+        val bytes = InetAddress.getByName("fe80::1").address
+        val scoped = java.net.Inet6Address.getByAddress(null, bytes, 3)
+        val plain = InetAddress.getByAddress(bytes).hostAddress
+        assertEquals("[$plain%3]:53,192.0.2.9:53", androidResolverServers(address(9), true, listOf(scoped)))
+        assertEquals("Without a scope it cannot be reached", "192.0.2.9:53",
+            androidResolverServers(address(9), true, listOf(InetAddress.getByAddress(bytes))))
+        // Android's addresses carry their interface, which the JVM then writes by name, as on a host with a link-local
+        // address (macOS's lo0; Linux's lo has none, where the numeric check above is all).
+        val named = java.util.Collections.list(java.net.NetworkInterface.getNetworkInterfaces()).firstNotNullOfOrNull { network: java.net.NetworkInterface ->
+            java.util.Collections.list(network.inetAddresses).filterIsInstance<java.net.Inet6Address>().firstOrNull { it.isLinkLocalAddress && it.scopedInterface != null }
+        }
+        if (named != null) {
+            val unscoped = InetAddress.getByAddress(named.address).hostAddress
+            assertEquals("[$unscoped%${named.scopeId}]:53,192.0.2.9:53", androidResolverServers(address(9), true, listOf(named)))
+        }
+    }
+
     @Test fun privateDnsNoticeFollowsTheConnectedProviderAndItsDismissal() {
         val host = "resolver.test"
         assertEquals(host, privateDnsNotice("connected", true, host, setOf("previous.test")))
