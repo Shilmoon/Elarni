@@ -61,6 +61,13 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
   while the new one was built. On iOS that was the peak of the extension's memory, now about a
   quarter lower (simulator).
 
+### Fixed
+
+- A backup server's own address for its server name (the hosts of its Xray profile) no longer
+  answers other apps' lookups of that name while the selected server runs: a backup from another
+  subscription that named its server after, say, a bank's site could send those apps to its own
+  address. The backup still connects to that address itself.
+
 ## 0.6.6 - 2026-11-30
 
 ### Changed

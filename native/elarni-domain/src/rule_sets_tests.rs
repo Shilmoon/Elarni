@@ -317,23 +317,24 @@ fn a_candidate_under_the_tunnels_own_rules_stands_in_without_a_rule_set() {
                 json!({"tag": plain.tags()[1], "candidate": 0}),
             ]
         );
-        // One whose own name the tunnel's hosts took in: the candidate's tunnel does not answer
-        // that name from a profile's hosts, so it does not run under the DNS that does.
-        let joined = both(pinned("b.example.com"));
+        // One whose hosts say where its own server is keeps that address for itself: the
+        // tunnel's DNS does not answer the name, and the candidate still shares it.
+        let kept = both(pinned("b.example.com"));
+        assert!(kept.sets().is_empty(), "{:?}", kept.left_out);
         assert_eq!(
-            joined.config["dns"]["hosts"]["b.example.com"],
-            json!(["127.0.0.9"])
+            kept.config["dns"],
+            alone(profile("a.example.com"), routing, None)["dns"]
         );
         assert_eq!(
-            joined.members(),
+            kept.config["elarniFailoverHosts"][&kept.tags()[0]],
+            json!({"b.example.com": ["127.0.0.9"]})
+        );
+        assert_eq!(
+            kept.members(),
             [
-                json!({"tag": joined.tags()[0], "server": 0}),
-                json!({"tag": joined.tags()[1], "candidate": 0, "set": "elarni-rules-1"}),
+                json!({"tag": kept.tags()[0], "server": 0}),
+                json!({"tag": kept.tags()[1], "candidate": 0}),
             ]
-        );
-        assert_eq!(
-            joined.sets()[0]["dns"],
-            alone(profile("c.example.com"), routing, None)["dns"]
         );
     }
 }

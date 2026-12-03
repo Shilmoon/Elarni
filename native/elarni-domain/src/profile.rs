@@ -356,28 +356,14 @@ pub(crate) fn own_hosts(endpoints: &[ProfileEndpoint], index: usize) -> Vec<Fail
         .collect()
 }
 
-/// Gives a DNS section the addresses of a server that stands in: its own hosts may hold the only
-/// address of its server, as the first outbound's do. Its server's names keep theirs; nothing
-/// else of its hosts joins, and a name the section's hosts already have keeps what they say.
-pub(crate) fn join_hosts(dns: &mut Value, hosts: Vec<FailoverHost>) {
-    if hosts.is_empty() || !dns.is_object() {
-        return;
-    }
-    if dns["hosts"].is_null() {
-        dns["hosts"] = json!({});
-    }
-    if let Some(known) = dns["hosts"].as_object_mut() {
-        for (name, addresses) in hosts {
-            if !known.keys().any(|key| {
-                key.strip_prefix("full:")
-                    .unwrap_or(key)
-                    .eq_ignore_ascii_case(&name)
-            }) {
-                known.insert(name, json!(addresses));
-            }
-        }
-    }
-}
+/// The key of the addresses the backups of `RuntimeOptions::failover_servers` have of their own
+/// servers, by the backup's outbound tag: `{tag: {name: [address]}}`. A backup's own hosts may hold
+/// the only address of its server, as the first outbound's do; they stay out of the tunnel's DNS,
+/// where they would answer that name for every app before any move, and a backup of another
+/// subscription would choose where the apps' lookups of, say, a bank lead. `profile_endpoints`
+/// reads them for that backup's endpoints alone, and `prepare_config` takes the key out: the core
+/// never sees it.
+pub(crate) const FAILOVER_HOSTS_KEY: &str = "elarniFailoverHosts";
 
 /// What went to the first outbound goes to a balancer that selects only it; the core's failover
 /// overrides that selection with a server that stands in. A provider's balancer may have the name.
@@ -630,7 +616,8 @@ pub(crate) fn compile_tunnel(
     // as the first does: the same hello, fragments and mux. They are no provider members: the
     // provider's selectors and rules do not see them.
     let mut failover_members = Vec::new();
-    let mut failover_hosts = Vec::new();
+    // Each backup's own server names with their addresses, by its tag (`FAILOVER_HOSTS_KEY`).
+    let mut failover_hosts = serde_json::Map::new();
     let led = outbounds[0]["protocol"]
         .as_str()
         .is_some_and(is_client_protocol)
@@ -649,7 +636,6 @@ pub(crate) fn compile_tunnel(
             else {
                 continue;
             };
-            failover_hosts.extend(hosts);
             // Named after its settings without their secrets, as a per-app server is: the running
             // tunnel takes a routing change only while every outbound keeps its tag and settings.
             let named = format!(
@@ -669,6 +655,12 @@ pub(crate) fn compile_tunnel(
                 })
                 .unwrap();
             known.push(outbound.clone());
+            if !hosts.is_empty() {
+                let hosts = hosts
+                    .into_iter()
+                    .map(|(name, addresses)| (name, json!(addresses)));
+                failover_hosts.insert(tag.clone(), Value::Object(hosts.collect()));
+            }
             outbound["tag"] = json!(tag);
             outbounds.push(outbound);
             failover_members.push(ProfileFailoverMember {
@@ -1002,7 +994,9 @@ pub(crate) fn compile_tunnel(
             }
         }
     }
-    join_hosts(&mut owned["dns"], failover_hosts);
+    if !failover_hosts.is_empty() {
+        owned[FAILOVER_HOSTS_KEY] = Value::Object(failover_hosts);
+    }
     for section in [
         "observatory",
         "burstObservatory",
@@ -1412,6 +1406,7 @@ pub fn profile_endpoints<'a>(config: &'a Value) -> Result<Vec<ProfileEndpoint>, 
     // The migration rewrites outbounds only, so the routing rules are not copied.
     let dns_hosts = &config["dns"]["hosts"];
     let rule_sets = &config[crate::rule_sets::RULE_SETS_KEY]["sets"];
+    let failover_hosts = &config[FAILOVER_HOSTS_KEY];
     let mut migrated = json!({"outbounds": config["outbounds"]});
     migrate_removed_keys(&mut migrated)?;
     let config = &migrated;
@@ -1579,6 +1574,20 @@ pub fn profile_endpoints<'a>(config: &'a Value) -> Result<Vec<ProfileEndpoint>, 
         .flatten()
         .map(|set| (&set["members"], by_name(&set["dns"]["hosts"])))
         .collect();
+    // A backup of the tunnel's own rules is resolved by the tunnel's hosts, and by its own for
+    // its server's names those do not give (`FAILOVER_HOSTS_KEY`).
+    let failover_hosts: BTreeMap<&str, BTreeMap<String, &Value>> = failover_hosts
+        .as_object()
+        .into_iter()
+        .flatten()
+        .map(|(tag, own)| {
+            let mut joined = hosts.clone();
+            for (name, addresses) in by_name(own) {
+                joined.entry(name).or_insert(addresses);
+            }
+            (tag.as_str(), joined)
+        })
+        .collect();
     for endpoint in &mut endpoints {
         let index = endpoint
             .address_path
@@ -1594,7 +1603,13 @@ pub fn profile_endpoints<'a>(config: &'a Value) -> Result<Vec<ProfileEndpoint>, 
                     .as_array()
                     .is_some_and(|members| members.contains(&outbound["tag"]))
             })
-            .map_or(&hosts, |(_, hosts)| hosts);
+            .map(|(_, hosts)| hosts)
+            .or_else(|| {
+                outbound["tag"]
+                    .as_str()
+                    .and_then(|tag| failover_hosts.get(tag))
+            })
+            .unwrap_or(&hosts);
         endpoint.addresses = bootstrap_addresses(hosts, &endpoint.host, &mut BTreeSet::new());
         let stream = endpoint
             .stream_path
@@ -2052,8 +2067,8 @@ pub fn prepare_config(
             return Err(CompileError::InvalidOutbound);
         }
     }
-    if pin {
-        pin_config(config, resolved)
+    let mut config = if pin {
+        pin_config(config, resolved)?
     } else {
         let static_hosts = endpoints
             .iter()
@@ -2061,8 +2076,13 @@ pub fn prepare_config(
             .map(|endpoint| endpoint.host.clone())
             .chain(pin_hosts.iter().cloned())
             .collect();
-        pin_selected_config(config, resolved, Some(&static_hosts))
+        pin_selected_config(config, resolved, Some(&static_hosts))?
+    };
+    // The backups' own addresses were read with the endpoints; the core is not handed them.
+    if let Some(root) = config.as_object_mut() {
+        root.remove(FAILOVER_HOSTS_KEY);
     }
+    Ok(config)
 }
 
 fn append_endpoint(

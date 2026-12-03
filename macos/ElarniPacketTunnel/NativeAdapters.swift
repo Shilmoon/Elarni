@@ -54,16 +54,33 @@ private struct CompiledEndpoint: Sendable {
     return tags
   }
 
+  /// The tunnel's DNS with a backup's own addresses of its server's names that the tunnel's hosts do not name (a key
+  /// equal to the name in any case, with or without "full:"). A backup's own hosts give only its own address and never
+  /// join the DNS the apps ask: this section only finds that backup's endpoints.
+  private static func joined(_ dns: Any, backup: [String: Any]) -> Any {
+    var dns = dns as? [String: Any] ?? [:]
+    if dns["hosts"] == nil || dns["hosts"] is NSNull { dns["hosts"] = [String: Any]() }
+    guard var hosts = dns["hosts"] as? [String: Any] else { return dns }
+    func name(_ key: String) -> String { (key.hasPrefix("full:") ? String(key.dropFirst(5)) : key).lowercased() }
+    let named = Set(hosts.keys.map(name))
+    for (key, addresses) in backup where !named.contains(name(key)) { hosts[key] = addresses }
+    dns["hosts"] = hosts
+    return dns
+  }
+
   /// How the physical endpoints are found, by address path: what the hosts of the DNS each is found under say of its
   /// name, and the IP preference of the backup it belongs to. A server that stands in under a rule set of its own (the
   /// config's "elarniRuleSets") is found as its own tunnel finds it: by that set's DNS, whose hosts may give its name
-  /// another address than the tunnel's own give the same name, and by its own IP preference.
+  /// another address than the tunnel's own give the same name, and by its own IP preference. A backup under the tunnel's
+  /// own rules is found by the tunnel's DNS and by its own addresses of its server's names (the config's
+  /// "elarniFailoverHosts"), for the names the tunnel's hosts do not give.
   func lookups(plan: TunnelPlan, mappings: (_ section: String, _ hosts: [String]) throws -> [String: Any])
     throws -> (mappings: [String: [String: Any]], preferences: [String: String]) {
     guard let data = config.data(using: .utf8), let object = try JSONSerialization.jsonObject(with: data) as? [String: Any]
     else { throw NativeAdapterError.invalidResponse }
     let tags = outboundTags(object)
     let sets = (object["elarniRuleSets"] as? [String: Any])?["sets"] as? [[String: Any]] ?? []
+    let backups = object["elarniFailoverHosts"] as? [String: Any] ?? [:]
     var sections: [String: [NativeProfileEndpoint]] = [:]
     for endpoint in endpoints where endpoint.physical {
       let tag = tags[endpoint.addressPath]
@@ -71,7 +88,9 @@ private struct CompiledEndpoint: Sendable {
         guard let tag else { return false }
         return (set["members"] as? [String] ?? []).contains(tag)
       }
-      let section = try JSONSerialization.data(withJSONObject: ["dns": own?["dns"] ?? object["dns"] ?? NSNull()], options: [.sortedKeys])
+      var dns = own?["dns"] ?? object["dns"] ?? NSNull()
+      if own == nil, let tag, let hosts = backups[tag] as? [String: Any] { dns = Self.joined(dns, backup: hosts) }
+      let section = try JSONSerialization.data(withJSONObject: ["dns": dns], options: [.sortedKeys])
       sections[String(decoding: section, as: UTF8.self), default: []].append(endpoint)
     }
     var found: [String: [String: Any]] = [:]

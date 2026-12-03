@@ -22,9 +22,9 @@ use serde_json::{Map, Value, json};
 use crate::compiler::{CompileError, fnv1a_64, per_app_name_settings};
 use crate::model::{FailoverBudget, FailoverCandidate, PreferredIp, RouteModel};
 use crate::profile::{
-    FAILOVER_SERVERS, ProfileFailover, ProfileFailoverMember, Tunnel, apply_group_selections,
-    chooses_among_servers, download_settings, lead_to_balancer, outbound_dependencies,
-    profile_endpoints, server_profile, standing_outbound, uses_fake_dns,
+    FAILOVER_HOSTS_KEY, FAILOVER_SERVERS, ProfileFailover, ProfileFailoverMember, Tunnel,
+    apply_group_selections, chooses_among_servers, download_settings, lead_to_balancer,
+    outbound_dependencies, profile_endpoints, server_profile, standing_outbound, uses_fake_dns,
 };
 
 /// The key of the rule sets in a config, as libXray's rule_sets.go reads it.
@@ -478,7 +478,15 @@ fn one_per_core(tunnel: &Value, its: &Value) -> Option<&'static str> {
     {
         return Some("fakeDns");
     }
-    let carried = ["routing", "dns", "outbounds", "fakeDns", RULE_SETS_KEY];
+    // A backup of the tunnel's own rules keeps the addresses of its server beside them.
+    let carried = [
+        "routing",
+        "dns",
+        "outbounds",
+        "fakeDns",
+        RULE_SETS_KEY,
+        FAILOVER_HOSTS_KEY,
+    ];
     let keys: BTreeSet<&String> = [tunnel, its]
         .iter()
         .filter_map(|config| config.as_object())

@@ -4680,8 +4680,10 @@ fn a_backup_whose_hosts_answer_the_apps_differently_is_left_out() {
         json!([{"tag": "proxy"}, {"tag": tags[0], "server": 3}, {"tag": tags[1], "server": 4}])
     );
     assert_eq!(config["dns"]["hosts"]["full:service.test"], "127.0.0.1");
+    // Each backup keeps the address of its own server for itself, out of the apps' DNS.
+    assert!(config["dns"]["hosts"].get("f.example.com").is_none());
     assert_eq!(
-        config["dns"]["hosts"]["f.example.com"],
+        config["elarniFailoverHosts"][&tags[1]]["f.example.com"],
         json!(["127.0.0.8"])
     );
 }
@@ -4834,8 +4836,9 @@ fn a_backup_that_names_no_server_is_left_out() {
 }
 
 // A backup that is a profile keeps the address its own hosts give its server, which may have no
-// other: the name is looked up there as when that profile runs alone. The names that lead there
-// stay out of the tunnel's hosts, and what the first outbound's profile says of the name stands.
+// other: the name is looked up there as when that profile runs alone, for that backup only. The
+// name and those that lead there stay out of the tunnel's hosts, and what the first outbound's
+// profile says of the name stands.
 #[test]
 fn a_backup_keeps_the_address_its_own_hosts_give_its_server() {
     let backup = json!({"outbounds": [node("b", "Backup.Invalid")],
@@ -4866,16 +4869,80 @@ fn a_backup_keeps_the_address_its_own_hosts_give_its_server() {
             of(&crate::profile::profile_endpoints(&config).unwrap()),
             found
         );
-        (found, config["dns"]["hosts"].clone())
+        let tag = serde_json::to_value(compiled.failover.unwrap()).unwrap()["members"][1]["tag"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        (
+            found,
+            config["dns"]["hosts"].clone(),
+            config["elarniFailoverHosts"][tag].clone(),
+        )
     };
-    let (found, hosts) = addresses(json!({"outbounds": [node("proxy", "a.example.com")]}));
+    let (found, hosts, own) = addresses(json!({"outbounds": [node("proxy", "a.example.com")]}));
     assert_eq!(found, ["127.0.0.2"]);
-    assert_eq!(hosts["backup.invalid"], json!(["127.0.0.2"]));
+    assert_eq!(own, json!({"backup.invalid": ["127.0.0.2"]}));
+    assert!(hosts.get("backup.invalid").is_none(), "{hosts}");
     assert!(hosts.get("alias.invalid").is_none(), "{hosts}");
-    let (found, hosts) = addresses(json!({"outbounds": [node("proxy", "a.example.com")],
+    let (found, hosts, _) = addresses(json!({"outbounds": [node("proxy", "a.example.com")],
         "dns": {"hosts": {"full:backup.invalid": "127.0.0.9"}}}));
     assert_eq!(found, ["127.0.0.9"]);
     assert!(hosts.get("backup.invalid").is_none(), "{hosts}");
+}
+
+// A backup's own hosts give its server's name an address for that backup alone: in the tunnel's
+// DNS they would answer that name for every app before any move, so a backup of another
+// subscription would choose where the apps' lookups of, say, a bank lead.
+#[test]
+fn a_backup_answers_no_name_for_the_apps() {
+    let mut server = node("b", "bank.example");
+    server["streamSettings"]["tlsSettings"]
+        .as_object_mut()
+        .unwrap()
+        .remove("serverName");
+    let backup = json!({"outbounds": [server], "dns": {"hosts": {"bank.example": "127.0.0.9"}}});
+    let (config, failover, _) = compile_failover(
+        json!({"outbounds": [node("proxy", "a.example.com")]}),
+        &failover_runtime(json!([backup])),
+    );
+    let tags = failover_tags(&failover);
+    assert_eq!(tags.len(), 1);
+    let named = config["dns"]["hosts"]
+        .as_object()
+        .into_iter()
+        .flatten()
+        .any(|(key, _)| crate::profile::host_key(key) == "bank.example");
+    assert!(!named, "{}", config["dns"]);
+    assert_eq!(
+        config["elarniFailoverHosts"][&tags[0]]["bank.example"],
+        json!(["127.0.0.9"])
+    );
+    let endpoint = crate::profile::profile_endpoints(&config)
+        .unwrap()
+        .into_iter()
+        .find(|endpoint| endpoint.host == "bank.example")
+        .unwrap();
+    assert_eq!(endpoint.addresses, ["127.0.0.9"]);
+    let prepared = crate::profile::prepare_config(
+        config.clone(),
+        &[(endpoint.address_path.clone(), "127.0.0.9".to_owned())].into(),
+        &Default::default(),
+        false,
+        &Default::default(),
+    )
+    .unwrap();
+    let outbound = prepared["outbounds"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|outbound| outbound["tag"] == tags[0].as_str())
+        .unwrap();
+    assert_eq!(outbound["settings"]["address"], "127.0.0.9");
+    assert_eq!(
+        outbound["streamSettings"]["tlsSettings"]["serverName"],
+        "bank.example"
+    );
+    assert!(prepared.get("elarniFailoverHosts").is_none());
 }
 
 // A backup connects as the first outbound does: the same hello, fragments and mux.

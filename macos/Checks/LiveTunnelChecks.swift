@@ -23,6 +23,7 @@ struct LiveTunnelChecks {
     try await preparedReuse()
     try await coreFailover()
     try await coreFailoverUnderOwnRules()
+    try await backupOwnHosts()
     try require(elarni_packet_abi_version() == ELARNI_PACKET_ABI_VERSION, "packet bridge ABI")
     let hosts = try invoke("profileHostMappings", ["configJSON": "{\"dns\":{\"hosts\":{\"domain:provider.test\":\"192.0.2.8\"}}}", "hosts": ["edge.provider.test"]]) as! [String: Any]
     let host = hosts["edge.provider.test"] as? [String: Any]
@@ -712,6 +713,60 @@ struct LiveTunnelChecks {
       throw error
     }
     print("PASS the core moves to a backup under another routing profile with that profile's rules, and on to one under the plan's own")
+  }
+
+  // A backup's own hosts give its server's name an address for that backup alone: the plan's own server of the
+  // same name is looked up as before, and the apps' DNS never has the backup's answer for it.
+  static func backupOwnHosts() async throws {
+    let attempt = ProviderBoundaryEvidence.reset()
+    defer { ProviderBoundaryEvidence.finish(attempt) }
+    func profile(_ port: Int, hosts: [String: Any]? = nil) throws -> SecretValue {
+      let outbound: [String: Any] = ["protocol": "vless", "streamSettings": ["network": "tcp", "security": "none"],
+        "settings": ["vnext": [["address": "bank.example", "port": port,
+                                "users": [["id": "00000000-0000-4000-8000-000000000001", "encryption": "none"]]]]]]
+      var profile: [String: Any] = ["outbounds": [outbound]]
+      if let hosts { profile["dns"] = ["hosts": hosts] }
+      return SecretValue(bytes: try JSONSerialization.data(withJSONObject: profile, options: [.sortedKeys]))
+    }
+    let plan = TunnelPlan(schemaVersion: 1, secretRef: "hosts-a", socksPort: 18081, mtu: 1500,
+      dnsServers: ["192.0.2.53"], controlledRoutes: [], staticHosts: [:], outboundFormat: .xrayProfile,
+      fallbackAction: nil, routingRevision: nil, routingDigest: nil, assetRevision: nil,
+      backend: .nativeTun2Proxy, settings: nil,
+      failover: TunnelFailover(servers: ["hosts-b"], targets: ["http://127.0.0.1:9/"]))
+    try plan.validate()
+    final class Asked: @unchecked Sendable {
+      private let lock = NSLock()
+      private var names: [String] = []
+      func add(_ name: String) { lock.withLock { names.append(name) } }
+      var all: [String] { lock.withLock { names } }
+    }
+    let asked = Asked()
+    let core = NativeXrayCore()
+    core.lookup = { name, _ in
+      asked.add(name)
+      return name == "bank.example" ? ["127.0.0.1"] : []
+    }
+    var endpoint = try profile(1)
+    defer { endpoint.clear() }
+    let prepared = try await core.prepare(plan: plan, endpoint: &endpoint,
+      servers: ["hosts-b": try profile(2, hosts: ["bank.example": "127.0.0.9"])], inboundCredentials: nil, attempt: attempt)
+    guard let failover = prepared.failover, failover.members.count == 2, failover.servers[failover.members[1]] == "hosts-b"
+    else { throw Failure(message: "the backup with its own hosts did not stand in: \(String(describing: prepared.failover))") }
+    let config = try JSONSerialization.jsonObject(with: Data(prepared.config.utf8)) as? [String: Any] ?? [:]
+    let outbounds = config["outbounds"] as? [[String: Any]] ?? []
+    func address(_ tag: String) -> String? {
+      let server = outbounds.first { $0["tag"] as? String == tag }
+      return (((server?["settings"] as? [String: Any])?["vnext"] as? [[String: Any]])?.first)?["address"] as? String
+    }
+    let hosts = (config["dns"] as? [String: Any])?["hosts"] as? [String: Any] ?? [:]
+    // The backup is reached by the address its own hosts give; the plan's own server by the lookup, not by that
+    // answer, which the DNS section of its endpoint does not have.
+    try require(address(failover.members[1]) == "127.0.0.9", "the backup's address: \(String(describing: address(failover.members[1])))")
+    try require(address(failover.members[0]) == "127.0.0.1" && asked.all == ["bank.example"],
+      "the plan's own server: \(String(describing: address(failover.members[0]))), names looked up \(asked.all)")
+    try require(!hosts.keys.contains { $0.lowercased().hasSuffix("bank.example") } && config["elarniFailoverHosts"] == nil,
+      "the backup's own hosts reached the core: \(hosts.keys.sorted())")
+    print("PASS a backup's own hosts give only its own address and never join the DNS the apps ask")
   }
 
   // Packet-flow readers must accept complete offloaded packets and IP fragments.
