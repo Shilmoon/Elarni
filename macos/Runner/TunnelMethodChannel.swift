@@ -69,6 +69,10 @@ final class TunnelMethodChannel {
   var automationNow: () -> Double = { ProcessInfo.processInfo.systemUptime }
   var automationSleep: (Double) async throws -> Void = { try await Task.sleep(for: .seconds($0)) }
   var automationJitter: () -> Double = { Double.random(in: -1...1) }
+  /// Failed switches that are putting the previous plan back right now; see `publicationRestored()`.
+  var restoringPublication = 0
+  /// One latency sample of a server through a probe core of its own, in milliseconds.
+  var automationProbe: ([String: Any]) async throws -> Double = { try await TunnelMethodChannel.automaticNativeProbe($0).delay }
   /// Shared with the extension: the log level it reads and the lines it kept when it stopped.
   var logsDirectory: () -> URL? = {
     FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: "group.com.elarni.mac")?
@@ -116,6 +120,8 @@ final class TunnelMethodChannel {
           // Stop must remain available even if the catalog cannot be opened.
           let stopping = ["disconnect", "repairTunnel"].contains(call.method)
           let store = stopping ? try? self.subscriptionStore() : try self.subscriptionStore()
+          // Stop does not wait: it ends the switch and settles what it left.
+          if !stopping { await self.publicationRestored() }
           if store?.runtimeReconciliationRequired == true {
             try await self.commands.perform(intent: .disconnected) {
               try await self.reconcileInterruptedPublication()
@@ -789,6 +795,7 @@ final class TunnelMethodChannel {
           try await performConnectionAction(action, confirm: true)
           continue
         }
+        await publicationRestored()
         if try subscriptionStore().runtimeReconciliationRequired {
           try await commands.perform(intent: .disconnected) {
             try await self.reconcileInterruptedPublication()
@@ -826,6 +833,7 @@ final class TunnelMethodChannel {
       guard await confirmLink(String(localized: "A link asks Elarni to disconnect."), action: String(localized: "Disconnect")) else { return }
     }
     let recoveryStore = stopping ? try? subscriptionStore() : try subscriptionStore()
+    if !stopping { await publicationRestored() }
     if recoveryStore?.runtimeReconciliationRequired == true {
       try await commands.perform(intent: .disconnected) {
         try await self.reconcileInterruptedPublication()
@@ -1218,6 +1226,15 @@ final class TunnelMethodChannel {
       }
     }
     return store
+  }
+
+  /// A failed server switch puts the previous plan back under the catalog's mark of an interrupted
+  /// switch, and clears the mark when the plan is back. A call that arrives meanwhile waits for
+  /// that here: taking the mark for an interruption stops the tunnel and saves a Stop nobody gave.
+  /// The window reads its state every second, also while recovery switches servers.
+  @MainActor
+  func publicationRestored() async {
+    if restoringPublication > 0 { await commands.settled() }
   }
 
   @MainActor

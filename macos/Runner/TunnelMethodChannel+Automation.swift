@@ -423,7 +423,7 @@ extension TunnelMethodChannel {
     }
   }
 
-  nonisolated private static func automaticNativeProbe(_ payload: [String: Any]) async throws -> (delay: Double, diagnostics: [String: Any]) {
+  nonisolated static func automaticNativeProbe(_ payload: [String: Any]) async throws -> (delay: Double, diagnostics: [String: Any]) {
     let id = UUID().uuidString.lowercased()
     _ = try invokeLibXray(method: "prepareProbe", payload: ["operationId": id, "timeout": 5])
     defer { _ = try? invokeLibXray(method: "releaseProbe", payload: ["operationId": id]) }
@@ -751,7 +751,7 @@ extension TunnelMethodChannel {
   }
 
   @MainActor
-  private func selectAutomatically(current: AutomationContext, healthy: Bool) async throws {
+  func selectAutomatically(current: AutomationContext, healthy: Bool) async throws {
     if !healthy {
       // Try the explicitly permitted candidate through the managed provider.
       // No physical-path probe or route exclusion is introduced during outage.
@@ -857,14 +857,16 @@ extension TunnelMethodChannel {
           guard self.automationNow() + 5 <= deadline else { throw AutomationFailure.deadline }
           let target = automationConfiguration.targets[0]
           do {
-            samples.append(try await Self.automaticNativeProbe([
+            samples.append(try await automationProbe([
               "configJSON": config, "proxy": "socks5://127.0.0.1:\(port)",
               "url": target.url, "method": "GET", "mode": "default",
               "expectedStatus": target.expectedStatus, "expectedBody": target.expectedBody,
-            ]).delay)
+            ]))
           } catch is CancellationError { throw CancellationError() }
           catch AutomationFailure.quarantine { throw AutomationFailure.quarantine }
-          catch { sampleFailed = true }
+          // The server is out of the round, as on desktop and iPhone: its other samples would
+          // only hold the round up, 5 s each for a server that does not answer.
+          catch { sampleFailed = true; break }
         }
         try requireAutomationContext(candidate)
         automation.observe(node: node, passed: !sampleFailed, russianEntry: russianEntry(node))
@@ -958,6 +960,9 @@ extension TunnelMethodChannel {
       try store.finishSelectionPublication(nodeID: candidate.nodeID)
     } catch {
       try store.rollbackPublication(recoveringAfterInterruption: true)
+      // The mark is this switch's own until the previous plan is back or the way back fails.
+      restoringPublication += 1
+      defer { restoringPublication -= 1 }
       try Task.checkCancellation()
       try requireAutomationContext(previous)
       if candidate.nodeID != previous.nodeID {

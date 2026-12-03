@@ -4,6 +4,21 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
 
 ## Unreleased
 
+### Fixed
+
+- macOS: the window and `elarni-cli` no longer wait up to 15 seconds for the connection state while
+  connection recovery measures a server that does not answer. Reading the state, the servers, the
+  settings, the logs and the diagnostics used to wait for the whole background check; they now wait
+  only for a command that is running, such as Connect or a change of server. The check also stops
+  measuring a server at its first failed sample, as on Windows, Linux and iPhone, instead of taking
+  all three, 5 seconds each.
+- macOS: a switch to another server that fails, by hand or by connection recovery, no longer ends
+  with the VPN disconnected. While the app put the previous server back, any request to it, such as
+  the window's own state read, was taken for a switch that a crash had interrupted: the app stopped
+  the tunnel and remembered a Disconnect. Such a request now waits until the previous server is back.
+- Android: **System info** and **Route table** open at once while a refresh, a Connect or a
+  recovery check is running. They used to show "Loading…" until it ended, up to a minute.
+
 ## 0.6.6 - 2026-11-30
 
 ### Changed

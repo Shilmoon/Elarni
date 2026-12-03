@@ -64,6 +64,8 @@ final class TunnelCommandCoordinator {
   private(set) var intent: Intent?
   private var pending: [UUID: Task<Void, Error>] = [:]
   private var tail: Task<Void, Never>?
+  /// The tail as the last command left it: work that is neither automatic nor shared.
+  private var commandTail: Task<Void, Never>?
   private var concurrentPredecessor: Task<Void, Never>?
   private var concurrentTail = false
   private var automatic: Set<UUID> = []
@@ -74,6 +76,10 @@ final class TunnelCommandCoordinator {
   func invalidateAutomatic() {
     for id in automatic { pending[id]?.cancel() }
   }
+
+  /// Ends when the work queued so far has ended.
+  @MainActor
+  func settled() async { await tail?.value }
 
   init(defaults: UserDefaults = .standard) {
     self.defaults = defaults
@@ -161,7 +167,10 @@ final class TunnelCommandCoordinator {
     let id = UUID()
     let previousTail = tail
     if shared && !concurrentTail { concurrentPredecessor = tail }
-    let predecessor = shared ? concurrentPredecessor : tail
+    // A read waits for the last command only, not for automatic work: a recovery round measures
+    // servers for up to a minute, and the window reads its state every second. A probe starts a
+    // core of its own, so it still waits for automatic work.
+    let predecessor = readOnly ? commandTail : shared ? concurrentPredecessor : tail
     concurrentTail = shared
     let task = Task { @MainActor in
       await predecessor?.value
@@ -177,6 +186,7 @@ final class TunnelCommandCoordinator {
       if shared { await previousTail?.value }
       _ = await task.result
     }
+    if !shared && !isAutomatic { commandTail = tail }
     defer { pending.removeValue(forKey: id); automatic.remove(id); probes.remove(id) }
     try await withTaskCancellationHandler {
       try await task.value

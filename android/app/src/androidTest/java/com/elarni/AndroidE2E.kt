@@ -400,6 +400,20 @@ class AndroidE2E {
             store.save(original)
         }
     }
+    @Test fun e_systemPagesAnswerWhileACommandHoldsTheLock() {
+        // A recovery round, a refresh or a Connect holds the catalog lock for up to a minute; neither page reads the catalog.
+        val held = java.util.concurrent.CountDownLatch(1)
+        val release = java.util.concurrent.CountDownLatch(1)
+        val holder = Executors.newSingleThreadExecutor()
+        val command = holder.submit { runCatching { runBlocking { repo.execute("read", unless = { held.countDown(); release.await(); true }) } } }
+        try {
+            assertTrue("The command never took the lock", held.await(10, java.util.concurrent.TimeUnit.SECONDS))
+            val info = runBlocking { kotlinx.coroutines.withTimeoutOrNull(3000) { repo.execute("systemInfo") } }
+            assertTrue("System info waited for a command that holds the lock", info?.has("platform") == true)
+            val routes = runBlocking { kotlinx.coroutines.withTimeoutOrNull(3000) { repo.execute("routeTable") } }
+            assertTrue("The route table waited for a command that holds the lock", routes?.has("networks") == true)
+        } finally { release.countDown(); command.get(); holder.shutdown() }
+    }
     @Test fun e_disconnectBeforeServiceStartEndsTheService() {
         HTTPFixture().use { feed ->
             feed.body = link()

@@ -653,6 +653,7 @@ class Repository(private val app: ElarniApplication) {
     suspend fun execute(command: String, args: JSONObject = JSONObject(), unless: () -> Boolean = { false }): JSONObject = withContext(Dispatchers.IO) {
         // The installed apps are read as the editor reads them ([installedApps]), so a test of this command tests its path.
         if (command == "apps") { ready.await(); return@withContext installedApps(mutable.value.catalog.mapObject("settings").strings("perAppProcesses")) }
+        if (command == "systemInfo" || command == "routeTable") return@withContext systemPage(command)
         ready.await(); mutex.withLock {
             storageFailure?.let { throw AppFailure(it) }
             if (unless()) throw AppFailure("cancelled")
@@ -731,8 +732,6 @@ class Repository(private val app: ElarniApplication) {
                 // Sealing validates the catalog as a restore would; a refusal names the limits, not a bad password.
                 catch (error: AppFailure) { throw if (error.code == "invalid_backup") AppFailure("backup_unsupported") else error }
             "diagnostics" -> return obj("text" to diagnostics().toString(2))
-            "systemInfo" -> return systemInfo()
-            "routeTable" -> return routeTable()
             "repair" -> {
                 stopRequested.set(true); cancel(); automation.stop()
                 catalog.data.put("connectionIntent", false).put("automationEpisode", automation.episode())
@@ -1009,6 +1008,15 @@ class Repository(private val app: ElarniApplication) {
         "sourceCount" to catalog.sources.size, "nodeCount" to catalog.nodes.size, "routingCount" to catalog.routes.size,
         "systemVPN" to catalog.settings.optBoolean("xrayTunEnabled"), "perAppMode" to catalog.settings.string("perAppMode"),
         "metrics" to mutable.value.metrics, "automation" to automation.status, "recentIssues" to JSONArray(mutable.value.issues.map { it.copy().apply { remove("apps") } }))
+    /** What the System info and Route table pages show, read without the lock like the installed apps ([installedApps]):
+     *  neither reads the catalog, and a recovery round, a refresh or a Connect that holds the lock kept the page on
+     *  "Loading…" until it ended, up to a minute. */
+    private suspend fun systemPage(page: String): JSONObject {
+        ready.await()
+        storageFailure?.let { throw AppFailure(it) }
+        try { return (if (page == "systemInfo") systemInfo() else routeTable()).also { mutable.update { succeeded(it) } } }
+        catch (error: Exception) { val code = code(error); report(error, null, refusedMark(code, committed = false)); throw AppFailure(code) }
+    }
     private fun systemInfo() = obj("platform" to "Android ${Build.VERSION.RELEASE}", "sdk" to Build.VERSION.SDK_INT, "device" to "${Build.MANUFACTURER} ${Build.MODEL}",
         "abis" to JSONArray(Build.SUPPORTED_ABIS.toList()), "cores" to Runtime.getRuntime().availableProcessors(), "app" to BuildConfig.VERSION_NAME,
         "core" to Native.call("xrayVersion").string("version"), "vpnConsent" to vpnConsented(app),

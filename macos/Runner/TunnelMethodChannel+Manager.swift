@@ -312,6 +312,9 @@ extension TunnelMethodChannel {
         // Even cancellation must retain a durable obligation to reconcile the
         // provider/OS plan. Stop owns the next transition after cancellation.
         try store.rollbackPublication(recoveringAfterInterruption: true)
+        // The mark is this switch's own until the previous plan is back or the way back fails.
+        restoringPublication += 1
+        defer { restoringPublication -= 1 }
         try Task.checkCancellation()
         guard activated else {
           // The previous plan is still running and saved, so nothing is left to reconcile.
