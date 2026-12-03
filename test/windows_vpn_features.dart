@@ -509,7 +509,7 @@ void main() {
           {'nodeID': id('Backup'), 'state': 'standby'},
         ],
       });
-      final owner = await _tunnelOwners();
+      final owner = await _tunnelOwners(helper.pid);
       expect(int.tryParse(owner), isNotNull, reason: 'tunnel owners: $owner');
       printOnFailure('Reached: the server in use ends');
       await first.process.stdin.close();
@@ -540,7 +540,7 @@ void main() {
       expect(metrics['connectedSince'], since);
       expect(helperExited, isFalse);
       expect(
-        await _tunnelOwners(),
+        await _tunnelOwners(helper.pid),
         owner,
         reason: 'the tunnel was started again',
       );
@@ -748,7 +748,7 @@ void main() {
       // The tunnel runs under the first server's profile.
       expect(await _reaches(page(3)), isTrue);
       expect(await _reaches(page(4)), isFalse);
-      final owner = await _tunnelOwners();
+      final owner = await _tunnelOwners(helper.pid);
       expect(int.tryParse(owner), isNotNull, reason: 'tunnel owners: $owner');
       printOnFailure('Reached: the server in use ends');
       await first.process.stdin.close();
@@ -778,7 +778,7 @@ void main() {
       expect(metrics['connectedSince'], since);
       expect(helperExited, isFalse);
       expect(
-        await _tunnelOwners(),
+        await _tunnelOwners(helper.pid),
         owner,
         reason: 'the tunnel was started again',
       );
@@ -892,6 +892,8 @@ Future<bool> _reaches(String page) async {
 }
 
 // The elevated processes that run a tunnel's core, by their IDs.
-Future<String> _tunnelOwners() async =>
-    '${(await Process.run('powershell', ['-NoProfile', '-NonInteractive', '-Command', r"@(Get-CimInstance Win32_Process | Where-Object { $_.Name -eq 'elarni-core.exe' -and $_.CommandLine -like '*--vpn-child*' } | ForEach-Object ProcessId) -join ','"])).stdout}'
+// The elevated owners of the tunnels that broker started: its PID ends their
+// command line. Another Elarni on the test host keeps an owner of its own.
+Future<String> _tunnelOwners(int broker) async =>
+    '${(await Process.run('powershell', ['-NoProfile', '-NonInteractive', '-Command', "@(Get-CimInstance Win32_Process | Where-Object { \$_.Name -eq 'elarni-core.exe' -and \$_.CommandLine -like '*--vpn-child *' -and \$_.CommandLine.TrimEnd().EndsWith(' $broker') } | ForEach-Object ProcessId) -join ','"])).stdout}'
         .trim();
