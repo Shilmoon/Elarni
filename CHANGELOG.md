@@ -4,6 +4,29 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
 
 ## Unreleased
 
+### Changed
+
+- For contributors: the Go checks (`scripts/check-tests go` and `race`) build with `-trimpath`, so
+  a new git worktree reuses the Go packages another worktree compiled instead of compiling all of
+  `Vendor/` again. Go's build cache keyed each package on its directory before.
+- For contributors: local check runs wait for a free machine-wide slot, one per 16 GB of memory
+  (`ELARNI_CHECK_SLOTS` changes it), so checks started from several git worktrees at once no
+  longer build and test side by side until the machine runs out of memory. A waiting run says
+  which runs hold the slots; the checks of one `check-changed` run still run together.
+- For contributors: `scripts/check-android --avd ...` started on the Mac while every check slot is
+  taken runs on the Linux server (`ELARNI_LINUX_HOST`) in its container instead of waiting, when
+  CI does not work on that server: its self-hosted runners are idle and no job waits for them
+  (jobs on GitHub's hosted runners do not count). A self-hosted CI job that starts meanwhile stops
+  it, and it waits for a Mac slot as before; `ELARNI_ANDROID_OFFLOAD=0` turns this off.
+- For contributors: `scripts/native-build` reuses the Mac's last Rust and Go libraries again in a
+  shell that has `GOROOT` and `GOBIN` (mise sets them) or `CARGO_TERM_QUIET` (`check-changed` sets
+  it). It took any `GO*`, `CARGO_*` or `RUST*` variable for a compiler override and rebuilt every
+  time; `GOROOT` now counts by value, and variables that only move caches or quiet output are
+  ignored.
+- For contributors: Rust tests and other development builds keep only line tables for debugging
+  (`debug = "line-tables-only"`), so backtraces still give file and line. On the Mac a clean build
+  of the test targets took 25 s instead of 32 s and `target/debug` was 1.8 GB instead of 2.4 GB.
+
 ### Fixed
 
 - macOS: the window and `elarni-cli` no longer wait up to 15 seconds for the connection state while

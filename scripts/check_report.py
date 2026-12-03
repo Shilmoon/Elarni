@@ -11,6 +11,8 @@ import subprocess
 import sys
 import tempfile
 
+import check_slots
+
 REPORT_ENV = 'ELARNI_CHECK_REPORT'
 
 
@@ -29,6 +31,12 @@ def git_output(root, *args):
 def run(command, root=None):
     if os.environ.get(REPORT_ENV):
         return subprocess.call(command)
+    # Waiting for a slot comes before the report, so its times cover only the check.
+    with check_slots.held(' '.join(map(str, command))):
+        return record(command, root)
+
+
+def record(command, root):
     root = Path(root or Path.cwd())
     output = root / '.build/check-results'
     output.mkdir(parents=True, exist_ok=True)
