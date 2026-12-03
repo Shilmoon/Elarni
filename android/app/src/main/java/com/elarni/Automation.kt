@@ -52,6 +52,14 @@ class Automation(saved: JSONObject) {
             if (!initial && attempts == 0) rearm(time) else healthAt = time
         }
     }
+    /** The path the running core's sockets take moved ([NetworkWatch.generation]): health failures seen on the old path, and
+     *  the retry they scheduled, which would restart a core that may work on the new one, say nothing about it. The episode
+     *  starts over and the new path's health is checked at [time]; an exhausted one stays, as for [path]. */
+    fun pathMoved(time: Double) {
+        failures = 0
+        if (exhausted) return
+        attempts = 0; episodeStarted = null; retryAt = null; healthAt = time
+    }
     fun unattended(time: Double) {
         if (!intent || !exhausted || !online || sleeping) { rearmAt = null; return }
         // TSPU freezes an SNI for about 120 s after a burst of handshakes, so
@@ -221,6 +229,8 @@ class TransferCheck {
     /** The server recovery restarted for a confirmed stall; null once a check passes, another server runs or the network
      *  path changes. */
     private var restarted: String? = null
+    /** Counts the network path's changes ([pathChanged]); a check carries the one it began on. */
+    private var path = 0L
     /** A core of [server] (its id and revision) came up at [time]. */
     fun started(time: Double, server: String) {
         dueAt = time + delay; uplink = null; stalls = 0; now = false; stale = inFlight != null
@@ -253,24 +263,37 @@ class TransferCheck {
         this.uplink = uplink
         return verdict == STALLED && stalls == 2
     }
-    /** Starts a check: whatever runs it hands its verdict over through the returned [Pending]. */
-    fun begin(): Pending = Pending().also { inFlight = it; stale = false }
+    /** Starts a check at path [generation], the one the network callback published ([NetworkWatch.generation]): whatever
+     *  runs it hands its verdict over through the returned [Pending]. */
+    fun begin(generation: Long): Pending = Pending(path, generation).also { inFlight = it; stale = false }
     /** The verdict of the check in flight once it ended, for [record]: null while it runs, with none, or when the core it
-     *  checked has stopped since. Taking it ends the check. */
-    fun takeVerdict(): String? {
-        val verdict = inFlight?.take() ?: return null
+     *  checked has stopped or the network path changed since: one the repository processed, or one published since
+     *  ([generation], now), which the repository has yet to process. Taking it ends the check. */
+    fun takeVerdict(generation: Long): String? {
+        val pending = inFlight ?: return null
+        val verdict = pending.take() ?: return null
         inFlight = null
-        return verdict.takeUnless { stale }
+        return verdict.takeUnless { stale || pending.path != path || pending.generation != generation }
     }
     /** Whether recovery may restart [server] for its confirmed stall: once per episode. A frozen network still carries small
      *  exchanges, and a restart in a loop would cut those too; moving to another server is not held back. */
     fun mayRestart(server: String) = server != restarted
     /** Recovery restarts [server] for its confirmed stall. */
     fun restarting(server: String) { restarted = server }
-    /** The network path changed: a stall seen on the last one says nothing about it. */
-    fun pathChanged() { restarted = null }
-    /** A check in flight; the thread that runs it calls [finish] once. */
-    class Pending {
+    /** The network path changed: a stall seen on the last one says nothing about it, nor does a check still running on it.
+     *  When either was there, the new path is checked at the next tick. */
+    fun pathChanged() {
+        if (dueAt != null && (stalls > 0 || inFlight != null)) now = true
+        restarted = null; stalls = 0; path++
+    }
+    /** The path generation the network callback told the core of ([NetworkWatch.generation]) that this check last saw. */
+    private var generation = 0L
+    /** The path the core's sockets take is at [generation]: a newer one is a [pathChanged]. Only the selected network and its
+     *  link count (a gateway change too), as the core is told of them; a standby network that came leaves the evidence. */
+    fun path(generation: Long) { if (generation != this.generation) { this.generation = generation; pathChanged() } }
+    /** A check in flight, begun on network [path] generation, the published path being at [generation]; the thread that
+     *  runs it calls [finish] once. */
+    class Pending(val path: Long = 0, val generation: Long = 0) {
         private val verdict = java.util.concurrent.atomic.AtomicReference<String?>()
         fun finish(value: String) = verdict.set(value)
         internal fun take(): String? = verdict.getAndSet(null)
@@ -311,6 +334,49 @@ class TransferCheck {
     }
 }
 
+/** The running core's checks of the network path its sockets take, which a change of that path ([NetworkWatch.generation])
+ *  the repository processes ([follow]) starts over: liveness failures, transfer stalls and a check still running on the old
+ *  path, and the health failures and retry of recovery ([Automation.pathMoved]), say nothing about the new one, which is
+ *  checked afresh. Not thread-safe: the repository's lock serializes. */
+class PathChecks(val liveness: LivenessCheck, val transfer: TransferCheck) {
+    /** The path generation last processed. */
+    var seen = 0L
+        private set
+    /** Processes path [generation] at [time]; true when it is a newer one. Recovery's state counts only while the core is
+     *  [running]: otherwise its retry is a start, which no path holds back. */
+    fun follow(generation: Long, automation: Automation, running: Boolean, time: Double): Boolean {
+        if (generation == seen) return false
+        seen = generation
+        liveness.path(generation); transfer.path(generation)
+        if (running) automation.pathMoved(time)
+        return true
+    }
+}
+
+/** The running core's liveness checks against the network path they ran on. The network callback advances the path
+ *  generation ([NetworkWatch.generation]) as it tells the core, before it waits for the repository's lock; a check the tick
+ *  holds that lock for can end after the core's sockets moved, and its result, measured on the old path, says nothing about
+ *  the new one. It is dropped ([counts]), and the new path is checked at the next tick. A move the repository processed
+ *  ([path]) drops the failures seen on the old path too, so one there and one on the new path are no run of two. Times are
+ *  [Automation.clock] seconds. Not thread-safe: the repository's lock serializes. */
+class LivenessCheck {
+    /** When the last check that counted ended; null before the first of this core or of this path, which runs at once. */
+    var at: Double? = null
+    private val core = DeadCore()
+    private var path = 0L
+    /** The path generation is [generation] now; a newer one drops the old path's failures, and its first check is due. */
+    fun path(generation: Long) {
+        if (generation == path) return
+        path = generation; at = null; core.moved()
+    }
+    /** Whether a check that began on path generation [begun] counts, the repository having processed the path since ([path]). */
+    fun counts(begun: Long) = begun == path
+    /** Records a check of [server] that counts, ended at [time]; true when its core should restart now ([DeadCore.checked]). */
+    fun checked(server: String, ok: Boolean, time: Double): Boolean { at = time; return core.checked(server, ok) }
+    /** A start, a stop or a change of state: the next core is checked at once. */
+    fun reset() { at = null; core.reset() }
+}
+
 /** As on desktop, a server that passed a liveness check since its core started and then failed two in a row gets a new
  *  core. One that never passed (its exit may refuse the check targets) is only reported, so it cannot restart forever;
  *  the restart [reset]s the pass, so only a new one allows the next. */
@@ -319,6 +385,9 @@ class DeadCore {
     private var passed: String? = null
     /** A start, a stop or a change of state. */
     fun reset() { failures = 0; passed = null }
+    /** The network path moved: failures seen on the old one say nothing about the new one. The pass stays: it showed that
+     *  the server's exit answers the checks. */
+    fun moved() { failures = 0 }
     /** Records a check of [server], its id and configuration revision; true when its core should restart now. */
     fun checked(server: String, ok: Boolean): Boolean {
         if (ok) { failures = 0; passed = server; return false }

@@ -12,6 +12,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
@@ -306,7 +307,7 @@ class Repository(private val app: ElarniApplication) {
     }
     private fun state(value: String) {
         if (value != mutable.value.connection) {
-            livenessAt = null; deadCore.reset()
+            livenessCheck.reset()
             if (value == "connected") transfer.started(Automation.clock(), runningServer()) else transfer.stopped()
         }
         // A new start counts from zero again.
@@ -319,12 +320,24 @@ class Repository(private val app: ElarniApplication) {
     /** Whether the app's screen is in front (MainActivity sets it), where Home shows the speed. */
     @Volatile var inFront = false
     private var trafficSample: LongArray? = null
-    private var livenessAt: Double? = null
     private var livenessUplink = 0L
-    /** The liveness checks of the running core that restart it. */
-    private val deadCore = DeadCore()
+    /** The liveness checks of the running core that restart it, against the network path they ran on. */
+    private val livenessCheck = LivenessCheck()
+    /** The network callbacks' state ([ElarniApplication]); its path generation advances, outside this lock, as the callback
+     *  accepts a change of the core's sockets' path. */
+    val watch = NetworkWatch()
+    /** Processes a change of the path the core's sockets take that the network callback reported ([NetworkWatch.generation]):
+     *  liveness failures, stalls and a transfer check still running on the old path, and recovery's health failures and
+     *  retry, say nothing about the new one, which is checked afresh ([PathChecks]). Under the lock, at each tick, network
+     *  pass and check result, as the callback does not wait for it. */
+    private fun followPath() {
+        if (!pathChecks.follow(watch.generation, automation, engine.running, Automation.clock())) return
+        if (mutable.value.stalled != transfer.confirmed) { mutable.update { it.copy(stalled = transfer.confirmed) }; publish() }
+    }
     /** The running core's transfer checks; two stalls in a row show and fail its health check. */
     private val transfer = TransferCheck()
+    /** The checks [followPath] starts over on a newer path. */
+    private val pathChecks = PathChecks(livenessCheck, transfer)
     private val crashRestarts = CrashRestarts()
     // The downlink proves nothing: listener replies and direct routes move it while the server is gone.
     private fun uplink() = Native.call("getRuntimeMetrics").optLong("uplinkBytes")
@@ -333,24 +346,29 @@ class Repository(private val app: ElarniApplication) {
     // "connected" means only that the core runs. Checks the server once after Connect, then each
     // interval while traffic leaves or the last check failed, and says whether it probed. A server that
     // passed traffic and then failed two checks in a row gets a new core, as on desktop; failover has its own path.
+    // A check that ended after the core's sockets moved to another path is dropped, and the next tick checks that path.
     private fun liveness(catalog: Catalog, generation: Long): Boolean {
-        val last = livenessAt
+        val last = livenessCheck.at
         if (last != null) {
             if (Automation.clock() - last < Automation.livenessInterval) return false
-            if (mutable.value.liveness == "ok" && !uplinkGrew()) { livenessAt = Automation.clock(); return false }
+            if (mutable.value.liveness == "ok" && !uplinkGrew()) { livenessCheck.at = Automation.clock(); return false }
         }
         val configured = catalog.data.optJSONObject("automation")?.objects("targets").orEmpty()
         val targets = configured.ifEmpty { Automation.livenessTargets.let { all -> (0 until all.length()).map(all::getJSONObject) } }
+        val begun = watch.generation
         val ok = targets.any { target -> runCatching { engine.probe(catalog, catalog.selected, target.copy().put("protocol", "activeProxy").put("method", "GET").put("timeout", 5)) }.isSuccess }
         check(generation)
-        if (checked(ok) && automation.online && connectionWanted() && !catalog.data.mapObject("automation").optBoolean("enabled")) restartInTunnel(generation)
+        followPath()
+        if (!livenessCheck.counts(begun)) return true
+        // The restart goes with the path it was decided on, and a newer one drops it before the core stops.
+        if (checked(ok) && automation.online && connectionWanted() && !catalog.data.mapObject("automation").optBoolean("enabled")) restartInTunnel(generation, PathDecision(watch, begun))
         return true
     }
     /** Shows a check of the connected server and says whether its core should restart; the traffic baseline starts after the check's own requests. */
     private fun checked(ok: Boolean): Boolean {
         if (!engine.running || mutable.value.connection != "connected") return false
-        livenessAt = Automation.clock(); livenessUplink = uplink()
-        val dead = deadCore.checked(catalog.selected + ":" + catalog.nodeOrNull(catalog.selected)?.string("configurationRevision", catalog.selected), ok)
+        livenessUplink = uplink()
+        val dead = livenessCheck.checked(catalog.selected + ":" + catalog.nodeOrNull(catalog.selected)?.string("configurationRevision", catalog.selected), ok, Automation.clock())
         mutable.update { it.copy(liveness = if (ok) "ok" else "noTraffic", noTrafficSince = if (ok) null else it.noTrafficSince ?: System.currentTimeMillis()) }
         if (!ok) transfer.noTraffic()
         publish()
@@ -360,14 +378,16 @@ class Repository(private val app: ElarniApplication) {
     private fun runningServer() = catalog.selected + ":" + catalog.nodeOrNull(catalog.selected)?.string("configurationRevision", catalog.selected)
     /** Records the verdict of the running core's transfer check that ended since the last tick and shows a confirmed stall,
      *  which makes the next health check due now; with [start], begins the next check when it is due. A check takes up to
-     *  about 20 s, so it runs on its own coroutine, one at a time, and the tick never waits for it. */
+     *  about 20 s, so it runs on its own coroutine, one at a time, and the tick never waits for it. A check carries the path
+     *  generation it began at, and one that ended on an older path than the one published now is dropped before it is
+     *  recorded: the new path would take the old one's stall. */
     private fun transferCheck(time: Double, start: Boolean) {
-        transfer.takeVerdict()?.let { verdict ->
+        transfer.takeVerdict(watch.generation)?.let { verdict ->
             if (transfer.record(verdict, Automation.clock(), uplink())) automation.healthAt = automation.healthAt?.let { minOf(it, Automation.clock()) }
             if (mutable.value.stalled != transfer.confirmed) { mutable.update { it.copy(stalled = transfer.confirmed) }; publish() }
         }
         if (!start || !transfer.due(time) { uplink() }) return
-        val pending = transfer.begin()
+        val pending = transfer.begin(watch.generation)
         // The engine is read here, under the actor's lock; the check itself calls only the core.
         val measure = try { engine.runningTransfer() } catch (_: Exception) { pending.finish(TransferCheck.INCONCLUSIVE); return }
         scope.launch {
@@ -541,10 +561,12 @@ class Repository(private val app: ElarniApplication) {
      *  ([withoutListedApp]); a refresh must not fail for a per-app setting, and a running tunnel's own restart (a listed app
      *  removed, another network) starts as before; with no listed app left, no app enters it ([packagesChanged]).
      *  [answers]: the server's names, looked up before ([Engine.lookUp]). A tunnel built with its app lists ends lockdown's
-     *  notice, which no longer holds. */
+     *  notice, which no longer holds. [decision]: the network path a restart or switch of the running core was decided on,
+     *  which must still hold when the start begins and right before it stops that core ([dropped]). */
     private fun start(value: Catalog, generation: Long, keepTunnel: Boolean = wantsRecovery(), requireListedApp: Boolean = false,
-        answers: Map<String, Result<List<java.net.InetAddress>>> = emptyMap()) {
+        answers: Map<String, Result<List<java.net.InetAddress>>> = emptyMap(), decision: PathDecision? = null) {
         check(generation)
+        decision?.check()
         // Before the running tunnel stops.
         if (requireListedApp && engine.noListedAppInstalled(value.settings)) throw AppFailure("per_app_none_installed")
         val route = value.routeFor(value.selected)
@@ -553,14 +575,15 @@ class Repository(private val app: ElarniApplication) {
             if (route.string("assetRevision").isEmpty()) { assets.prepare(value, route.getString("id")); edits++ }
         }
         check(generation)
-        engine.start(value, keepTunnel, answers) { check(generation) }
+        engine.start(value, keepTunnel, answers, decided = { decision?.check() }) { check(generation) }
         if (engine.service?.splitsApps == true) clearError("per_app_lockdown_on")
     }
     /** [requireListedApp]: as for [start], which a change that restarts the tunnel asks for; a refresh does not, nor a delete
      *  or hide that only gave the apps routed through its servers the routing rules ([targetsMoved]). Such a change restarts
-     *  the tunnel only when the compiled tunnel changes: not for a target of an app not listed, or with Per-app routing off. */
+     *  the tunnel only when the compiled tunnel changes: not for a target of an app not listed, or with Per-app routing off.
+     *  [decision]: as for [start], for failover's switch. */
     private fun apply(candidate: Catalog, generation: Long, refresh: Boolean = false, targetsMoved: Boolean = false,
-        requireListedApp: Boolean = !refresh && !targetsMoved): JSONObject {
+        requireListedApp: Boolean = !refresh && !targetsMoved, decision: PathDecision? = null): JSONObject {
         check(generation); candidate.reconcileSelection(); candidate.validate()
         if (candidate.data.mapObject("automation").optBoolean("enabled")) {
             runCatching { Automation.validate(candidate.data.getJSONObject("automation"), candidate) }.onFailure { candidate.data.getJSONObject("automation").put("enabled", false) }
@@ -593,7 +616,7 @@ class Repository(private val app: ElarniApplication) {
                 persist(before, candidate); journal = true
                 state("connecting")
                 if (candidate.selected.isEmpty()) { engine.stop(); candidate.data.put("connectionIntent", false); automation.stop() }
-                else { start(candidate, generation, requireListedApp = requireListedApp); started = true }
+                else { start(candidate, generation, requireListedApp = requireListedApp, decision = decision); started = true }
             }
             check(generation)
             persist(candidate)
@@ -1042,17 +1065,83 @@ class Repository(private val app: ElarniApplication) {
         val available = networks.isNotEmpty()
         val path = automation.path
         automation.path(signature, available, Automation.clock())
-        if (automation.path != path) transfer.pathChanged()
+        if (automation.path != path) pathGeneration++
+        // Stalls, liveness failures and checks still running on the old path of the core's sockets say nothing about this
+        // one; a standby network that came or went leaves them.
+        followPath()
+        moveCheck?.let { moved(it, physical) }
         // A start waiting for the network tries now rather than after its delay.
         if (waiting != null && available) startRetry.networkAvailable(Automation.clock())
         // The VPN's underlying network is the default one, which Android tracks itself: the core binds no socket.
-        // New sockets follow the default network, and the default-network callback tells the core's pooled ones
-        // to move. A restart resets every tunneled connection, so only a network that is gone takes one. The new
-        // default often comes before the old network leaves the list; that later loss calls here again.
-        // An open approval does not hold recovery back; it gates only its own candidate.
-        if (engine.running && physical != engine.network && engine.network !in networks && available && wantsRecovery() && !automation.sleeping)
-            restart(epoch.get())
+        // New sockets follow the default network, and the network callbacks tell the core when its sockets' path changed.
+        // A restart resets every tunneled connection, so the network the core uses leaving restarts it only when one of its
+        // endpoints cannot work on the next one ([checkMove]), whether recovery is on or not. The new default often comes
+        // before the old network leaves the list; that later loss calls here again.
+        // An open approval does not hold this back; it gates only its own candidate.
+        val used = engine.network
+        if (engine.running && used != null && used !in networks && physical != null && connectionWanted()) checkMove(physical)
         publish()
+    }
+    /** Counts the network path's changes ([observeNetwork]); a move check carries the one it began on. */
+    private var pathGeneration = 0L
+    /** The move check in flight ([checkMove]), until it decides, a newer one replaces it or another network is selected. */
+    private var moveCheck: MoveCheck<android.net.Network>? = null
+    /** Whether [check] is still the running core's: the same core runs, on the network the check followed, and is wanted. */
+    private fun owns(check: MoveCheck<android.net.Network>) =
+        engine.endpoints === check.table && engine.running && connectionWanted() && (!check.followed || engine.network == check.network)
+    /** The repository processed a newer path while [check] was open, [selected] being the physical network now. Another
+     *  network selected (one that came, such as Wi-Fi coming back while the core went on over mobile data) ends the check:
+     *  an answer on its network would restart sessions that already use the other one, whose own check takes the names when
+     *  the followed network leaves. Its own network still selected, its link changed: the answers it holds are judged again
+     *  on the new link ([MoveLookups.relinked]), so a route that came after the answer restarts the core for it. */
+    private fun moved(check: MoveCheck<android.net.Network>, selected: android.net.Network?) {
+        if (check.generation == watch.generation) return
+        if (!check.moved(selected, watch.generation) || !owns(check)) { moveCheck = null; return }
+        if (!check.followed) return
+        val reason = check.lookups.relinked(runCatching { engine.link(check.network) }.getOrNull())
+        if (reason != null || check.lookups.complete) moveCheck = null
+        if (reason != null) restart(epoch.get(), PathDecision(watch, check.generation))
+    }
+    /** The network the running core uses left, and [next] is the physical network now. The core was told at once, by the
+     *  network callback (ElarniApplication), and runs on: its connections go on over [next] where their transport can. Its
+     *  endpoints' names are looked up again on [next] and its link read, outside this lock; then the core goes on over [next]
+     *  ([Engine.follow]), and restarts only when that showed an endpoint that cannot work there ([NetworkMove.restartReason]).
+     *  A round's answers act only on the path it began on ([MoveCheck.holds]): a newer path meanwhile drops them, and the
+     *  pass that processes it decides whether the check goes on ([moved]). A newer automation path or another core drops the
+     *  first round's result too: the pass that saw it decides for itself. Names whose lookup failed on [next] are looked up
+     *  again, outside this lock, with a growing delay ([MoveLookups]) while the connection is wanted, the same core runs and
+     *  [next] is still the network it uses. An answer whose address has no route on [next] yet waits, without another
+     *  lookup, for a change of [next]'s link that brings the route. The check ends, and the move is complete, only once
+     *  nothing is pending. */
+    private fun checkMove(next: android.net.Network) {
+        val table = engine.endpoints ?: return
+        if (moveCheck?.let { it.network == next && it.path == pathGeneration && it.table === table } == true) return
+        val check = MoveCheck(next, pathGeneration, table, watch.generation).also { moveCheck = it }
+        scope.launch {
+            val lookups = check.lookups
+            var dropped = false
+            while (true) {
+                if (check.followed || dropped) delay((lookups.delay() * 1000).toLong())
+                val begun = check.generation
+                val answers = engine.lookUp(lookups.pending, next).await()
+                val link = runCatching { engine.link(next) }.getOrNull()
+                val again = mutex.withLock {
+                    if (moveCheck !== check) return@withLock false
+                    val current = if (check.followed) engine.network == next else check.path == pathGeneration
+                    if (!current || !owns(check)) { moveCheck = null; return@withLock false }
+                    dropped = !check.holds(begun, watch.generation)
+                    if (dropped) return@withLock true
+                    val reason = lookups.answered(answers, link)
+                    if (!check.followed) { engine.follow(next); check.followed = true }
+                    if (reason != null || lookups.complete) moveCheck = null
+                    if (reason != null) restart(epoch.get(), PathDecision(watch, begun))
+                    publish()
+                    // Only answers that wait for their route left: the changes of the link bring them ([moved]).
+                    moveCheck === check && lookups.pending.isNotEmpty()
+                }
+                if (!again) return@launch
+            }
+        }
     }
     /** A listed app installed, removed or reinstalled while connected takes its route once the tunnel is built again.
      *  When Only listed apps has none of its apps left installed, the connection stays up with no other app in the tunnel,
@@ -1074,10 +1163,12 @@ class Repository(private val app: ElarniApplication) {
     /** Restarts the core on the current network; a Disconnect or Cancel meanwhile is no failure. Returns whether the restart
      *  failed, which it reports. A per-app server target that a refresh took fails the start before it stops the old core,
      *  which then carries traffic as before: the state stays Connected and says why, as after a change that fails so
-     *  ([apply]), and no retry can succeed until the target changes ([keptAfter]). */
-    private fun restart(generation: Long): Boolean {
-        try { state("connecting"); start(catalog, generation); automation.healthy(Automation.clock()); state("connected"); return false }
+     *  ([apply]), and no retry can succeed until the target changes ([keptAfter]). [decision]: as for [start]; a restart it
+     *  drops is no failure either. */
+    private fun restart(generation: Long, decision: PathDecision? = null): Boolean {
+        try { state("connecting"); start(catalog, generation, decision = decision); automation.healthy(Automation.clock()); state("connected"); return false }
         catch (error: Exception) {
+            if (dropped(error)) { state("connected"); return false }
             if (code(error) == "cancelled") return false
             if (keptAfter(error)) state("connected")
             else { state("failed"); automation.schedule(Automation.clock()) }
@@ -1085,6 +1176,9 @@ class Repository(private val app: ElarniApplication) {
             return true
         }
     }
+    /** Whether a start ended with [error] because the network path its restart or switch was decided on moved, before it
+     *  stopped the running core ([PathDecision]), which runs on and is checked afresh on the new path. */
+    private fun dropped(error: Exception) = (error as? AppFailure)?.code == PathDecision.MOVED && engine.running
     /** Whether the old core still carries traffic as before after a restart failed with [error]: a per-app target's server
      *  gone fails the start before the old core stops. A tunnel that no longer fits Block connections without VPN
      *  ([lockdownSwitch]) does not: lockdown blocks the apps it leaves out. */
@@ -1112,10 +1206,11 @@ class Repository(private val app: ElarniApplication) {
     /** Restarts the core inside the interface it has, so nothing leaves outside the VPN meanwhile. Without recovery to
      *  retry it, a start that fails releases the interface: Android has no kill switch of the app's own to keep it for.
      *  A Disconnect or Cancel meanwhile is no failure, and the old core that still runs after a per-app target's server
-     *  went stays Connected, as for [restart]. */
-    private fun restartInTunnel(generation: Long) {
-        try { state("connecting"); start(catalog, generation, keepTunnel = true); automation.healthy(Automation.clock()); state("connected") }
+     *  went stays Connected, as for [restart], as does the core a [decision] that a newer path dropped did not stop. */
+    private fun restartInTunnel(generation: Long, decision: PathDecision? = null) {
+        try { state("connecting"); start(catalog, generation, keepTunnel = true, decision = decision); automation.healthy(Automation.clock()); state("connected") }
         catch (error: Exception) {
+            if (dropped(error)) { state("connected"); return }
             if (code(error) == "cancelled") return
             if (keptAfter(error)) { state("connected"); report(error); return }
             val recovery = wantsRecovery()
@@ -1148,6 +1243,8 @@ class Repository(private val app: ElarniApplication) {
             // An approval gates only applying its candidate; recovery keeps running on the applied catalog.
             if (storageFailure != null || stopRequested.get()) return
             val time = Automation.clock(); val generation = epoch.get()
+            // A move the callback reported while a command held the lock: before any check reads or records a result.
+            followPath()
             lockdownSwitched(generation)
             // A start that waits for the network tries again when it is due. Recovery, once turned on, retries instead.
             waiting?.let { pending ->
@@ -1183,7 +1280,7 @@ class Repository(private val app: ElarniApplication) {
                     }
                 }
                 // With failover on, its health check stands in for liveness after the first check: one probe a tick, none offline.
-                if (engine.running && mutable.value.connection == "connected" && automation.online && (livenessAt == null || !config.optBoolean("enabled")))
+                if (engine.running && mutable.value.connection == "connected" && automation.online && (livenessCheck.at == null || !config.optBoolean("enabled")))
                     probed = liveness(catalog, generation)
                 // About 100 KB, so none starts in a tick that probed.
                 if (engine.running && mutable.value.connection == "connected" && TransferCheck.targets.length() > 0)
@@ -1194,12 +1291,22 @@ class Repository(private val app: ElarniApplication) {
                 val targets = config.objects("targets")
                 var healthy = engine.running
                 if (config.optBoolean("enabled") && engine.running && automation.online && !probed &&
-                    automation.healthDue(time, mutable.value.liveness == "ok") { uplinkGrew() }) {
+                    automation.healthDue(time, mutable.value.liveness == "ok") { uplinkGrew() }) run health@{
+                    val begun = watch.generation
+                    // A path the callback published since this tick began is processed first: the stall evidence read next
+                    // must be the path's that the check begins on, not the old one's.
+                    followPath()
                     // A server whose transfers stalled twice in a row fails the check whatever its small probes do.
                     val stalled = transfer.confirmed
                     // As on desktop and macOS, one passing target keeps the server.
                     healthy = !stalled && targets.any { target -> runCatching { engine.probe(catalog, catalog.selected, target.copy().put("protocol", "activeProxy").put("method", "GET").put("timeout", 5)) }.isSuccess }
                     check(generation)
+                    // The core's sockets moved to another path meanwhile: this check of the old one counts for nothing, and the
+                    // next tick checks the new one.
+                    followPath()
+                    if (!livenessCheck.counts(begun)) { healthy = engine.running; automation.healthAt = time; return@health }
+                    // A switch this check leads to goes with its path through the candidate round, which can take 60 s.
+                    val decision = PathDecision(watch, begun)
                     if (!stalled) checked(healthy)
                     val russian = config.strings("russianEntryNodeIDs").toSet()
                     automation.observe(catalog.selected, healthy, catalog.selected in russian)
@@ -1241,8 +1348,12 @@ class Repository(private val app: ElarniApplication) {
                             chosen = automation.choose(config.string("policy"), order, catalog.selected, scores, healthy, time)
                         }
                         if (chosen != null && chosen != catalog.selected) {
+                            // The path moved during the round: the core may work on the new one, which the next tick checks.
+                            if (!decision.current) { healthy = engine.running; automation.healthAt = time; return@health }
                             val candidate = catalog.copy(); candidate.data.put("selectedNodeId", chosen)
-                            apply(candidate, generation, requireListedApp = !withoutListedApp); automation.lastSwitch = time; automation.healthy(time); healthy = true
+                            try { apply(candidate, generation, requireListedApp = !withoutListedApp, decision = decision) }
+                            catch (error: Exception) { if (!dropped(error)) throw error; healthy = engine.running; automation.healthAt = time; return@health }
+                            automation.lastSwitch = time; automation.healthy(time); healthy = true
                         }
                         automation.lastOptimization = time
                     }
@@ -1257,8 +1368,15 @@ class Repository(private val app: ElarniApplication) {
                     val stall = engine.running && transfer.confirmed
                     if (!stall || transfer.mayRestart(runningServer())) {
                         if (stall) transfer.restarting(runningServer())
-                        try { state("connecting"); start(catalog, generation, requireListedApp = !withoutListedApp); automation.healthy(Automation.clock()); state("connected") }
-                        catch (error: Exception) { check(generation); state("failed"); automation.schedule(Automation.clock()) }
+                        // A running core's restart was decided on the path processed last ([followPath] clears a retry from an
+                        // older one); a newer path meanwhile drops it before the core stops. A core that is not running has
+                        // nothing to keep.
+                        val decision = PathDecision(watch, pathChecks.seen).takeIf { engine.running }
+                        try { state("connecting"); start(catalog, generation, requireListedApp = !withoutListedApp, decision = decision); automation.healthy(Automation.clock()); state("connected") }
+                        catch (error: Exception) {
+                            if (dropped(error)) state("connected")
+                            else { check(generation); state("failed"); automation.schedule(Automation.clock()) }
+                        }
                     }
                 }
             }

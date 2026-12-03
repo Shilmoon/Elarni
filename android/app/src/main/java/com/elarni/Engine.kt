@@ -52,6 +52,27 @@ class Engine(private val app: ElarniApplication, private val assets: RoutingAsse
          *  validated, then by [transport] (Ethernet, Wi-Fi, mobile data, other); equal ones keep their order. Null for none. */
         fun <T> preferredPhysical(networks: List<T>, validated: (T) -> Boolean, transport: (T) -> Transport): T? =
             networks.minWithOrNull(compareBy<T>({ !validated(it) }, { transport(it) }))
+        /** The family preference the settings give a start: the profile's override, else the app's. */
+        fun preference(settings: JSONObject) = settings.string("profilePreferredIP").takeUnless { it == "inherit" } ?: settings.getString("preferredIP")
+        /** Of a server's [values], those its family [preference] and its outbound's domain [strategy] allow, in the order a
+         *  start takes them; the first is the one it uses. */
+        fun select(values: List<InetAddress>, preference: String, strategy: String): List<InetAddress> {
+            val v4 = values.filterIsInstance<Inet4Address>(); val v6 = values.filterIsInstance<Inet6Address>()
+            return when (preference) {
+                "ipv4" -> v4; "ipv6" -> v6
+                else -> when (strategy.lowercase()) {
+                    "forceipv4" -> v4; "forceipv6" -> v6
+                    "useipv4" -> v4.ifEmpty { values }; "useipv6" -> v6.ifEmpty { values }
+                    "useipv4v6", "forceipv4v6" -> v4 + v6
+                    "useipv6v4", "forceipv6v4" -> v6 + v4
+                    else -> values
+                }
+            }
+        }
+        /** The value at JSON pointer [path] of [root], or null. */
+        private fun pointer(root: JSONObject, path: String): Any? = path.split('/').drop(1).fold<String, Any?>(root) { node, key ->
+            when (node) { is JSONObject -> node.opt(key); is JSONArray -> key.toIntOrNull()?.let(node::opt); else -> null }
+        }
         private fun sessionCredentials(): JSONObject {
             val random = java.security.SecureRandom()
             fun token() = ByteArray(16).also(random::nextBytes).joinToString("") { "%02x".format(it) }
@@ -62,9 +83,24 @@ class Engine(private val app: ElarniApplication, private val assets: RoutingAsse
         private set
     var running = false
         private set
-    /** The physical network the running core was started on. */
-    var network: Network? = null
+    /** The physical network the running core uses: the one it started on, until that one left and the core went on over the
+     *  next ([follow]). Read by the network callbacks too. */
+    @Volatile var network: Network? = null
         private set
+    /** What the running core's start applied for its server endpoints; a restart replaces it, so it also tells one running
+     *  core from the next. Null while none runs. */
+    @Volatile var endpoints: EndpointTable? = null
+        private set
+    /** The network the core started on left, and the running core goes on over [next] without a restart. */
+    fun follow(next: Network) { if (running) network = next }
+    /** What [network]'s link offers for [NetworkMove]: its addresses and unicast routes, and whether 464XLAT carries IPv4 over
+     *  it ([NetworkMove.translates]), read now; null once it is gone. */
+    fun link(network: Network): NetworkMove.Link? {
+        val properties = connectivity.getLinkProperties(network) ?: return null
+        return NetworkMove.Link(properties.linkAddresses.map { it.address },
+            properties.routes.filter { it.type == android.net.RouteInfo.RTN_UNICAST }.map { NetworkMove.Route(it.destination.address, it.destination.prefixLength) },
+            NetworkMove.translates(properties.nat64Prefix != null, NetworkMove.clat(properties.interfaceName)))
+    }
     private var activeAssets = ""
     /** The listed apps' UIDs the running tunnel and per-app rules took, or null when per-app routing does not apply. */
     private var listedUids: Map<String, Int?>? = null
@@ -101,30 +137,15 @@ class Engine(private val app: ElarniApplication, private val assets: RoutingAsse
         if (mapping.optBoolean("blocked")) throw AppFailure("connection_failed")
         val host = mapping.string("alias", endpoint.getString("host"))
         val hints = if (mapping.has("addresses")) mapping.strings("addresses") else endpoint.strings("addresses")
-        var values = if (hints.isNotEmpty()) hints.map(Settings::numericAddress) else {
+        val values = if (hints.isNotEmpty()) hints.map(Settings::numericAddress) else {
             runCatching { Settings.numericAddress(host) }.getOrNull()?.let(::listOf) ?: (answers[host] ?: lookUp(listOf(host)).await().getValue(host)).getOrThrow()
         }
-        val preference = settings.string("profilePreferredIP").takeUnless { it == "inherit" } ?: settings.getString("preferredIP")
-        val v4 = values.filterIsInstance<Inet4Address>(); val v6 = values.filterIsInstance<Inet6Address>()
-        values = when (preference) {
-            "ipv4" -> v4; "ipv6" -> v6
-            else -> when (endpoint.string("domainStrategy").lowercase()) {
-                "forceipv4" -> v4; "forceipv6" -> v6
-                "useipv4" -> v4.ifEmpty { values }; "useipv6" -> v6.ifEmpty { values }
-                "useipv4v6", "forceipv4v6" -> v4 + v6
-                "useipv6v4", "forceipv6v4" -> v6 + v4
-                else -> values
-            }
-        }
-        if (values.isEmpty()) throw AppFailure("connection_failed")
-        return values
+        return select(values, preference(settings), endpoint.string("domainStrategy")).ifEmpty { throw AppFailure("connection_failed") }
     }
-    /** Sends a DNS query for each of [names] on the physical network now; the answers come with [Lookups.await], which
-     *  needs no lock. */
-    fun lookUp(names: Collection<String>): Lookups {
-        val network = physical()
-        return Lookups(names.distinct().associateWith { host -> dns.submit<List<InetAddress>> { (network?.getAllByName(host) ?: InetAddress.getAllByName(host)).toList() } })
-    }
+    /** Sends a DNS query for each of [names] on [network], by default the physical network now; the answers come with
+     *  [Lookups.await], which needs no lock. */
+    fun lookUp(names: Collection<String>, network: Network? = physical()): Lookups =
+        Lookups(names.distinct().associateWith { host -> dns.submit<List<InetAddress>> { (network?.getAllByName(host) ?: InetAddress.getAllByName(host)).toList() } })
     /** The names a start of server [id] looks up in DNS: not one its host mapping blocks or gives addresses, nor an address. */
     fun names(catalog: Catalog, id: String): List<String> {
         val config = catalog.compile(id, app)
@@ -139,32 +160,54 @@ class Engine(private val app: ElarniApplication, private val assets: RoutingAsse
     private fun physicalEndpoints(config: JSONObject) = Native.domain("profileEndpoints", obj("config" to config)).objects("endpoints").filter { it.optBoolean("physical") }
     private fun mappings(config: JSONObject, endpoints: List<JSONObject>) = Native.call("profileHostMappings", obj("configJSON" to config.toString(), "hosts" to JSONArray(endpoints.map { it.getString("host") }.distinct())))
     /** [answers]: as for [addresses]. */
-    fun prepare(catalog: Catalog, id: String, inboundAuth: JSONObject? = null, answers: Map<String, Result<List<InetAddress>>> = emptyMap()): JSONObject {
+    fun prepare(catalog: Catalog, id: String, inboundAuth: JSONObject? = null, answers: Map<String, Result<List<InetAddress>>> = emptyMap()): JSONObject =
+        prepared(catalog, id, inboundAuth, answers).first
+    /** The config [prepare] gives, and what it applied for each server endpoint, which only a start that worked keeps. */
+    private fun prepared(catalog: Catalog, id: String, inboundAuth: JSONObject?, answers: Map<String, Result<List<InetAddress>>>): Pair<JSONObject, EndpointTable> {
         val config = catalog.compile(id, app, inboundAuth = inboundAuth)
         val endpoints = physicalEndpoints(config)
         val resolved = JSONObject(); val unavailable = JSONArray(); val mappings = mappings(config, endpoints)
         val settings = catalog.settings
         catalog.node(id).string("ipPreference").takeIf { it.isNotEmpty() }?.let { settings.put("profilePreferredIP", it) }
+        val pin = settings.getBoolean("resolveServer")
         var unanswered: java.net.UnknownHostException? = null
-        endpoints.forEach { endpoint ->
-            try { resolved.put(endpoint.getString("addressPath"), addresses(endpoint, settings, mappings.mapObject(endpoint.getString("host")), answers).first().hostAddress) }
+        val entries = endpoints.map { endpoint ->
+            val mapping = mappings.mapObject(endpoint.getString("host"))
+            val host = mapping.string("alias", endpoint.getString("host"))
+            val hints = if (mapping.has("addresses")) mapping.strings("addresses") else endpoint.strings("addresses")
+            val blocked = mapping.optBoolean("blocked")
+            val fixed = blocked || hints.isNotEmpty() || runCatching { Settings.numericAddress(host) }.isSuccess
+            var selected: InetAddress? = null; var closed: String? = null
+            try { selected = addresses(endpoint, settings, mapping, answers).first(); resolved.put(endpoint.getString("addressPath"), selected.hostAddress) }
             catch (error: Exception) {
                 unavailable.put(endpoint.getString("addressPath"))
+                closed = when { blocked -> "blocked"; lookupFailed(error) -> "lookup"; else -> "noAddress" }
                 if (unanswered == null && lookupFailed(error)) unanswered = java.net.UnknownHostException(endpoint.getString("host"))
             }
+            endpoint to EndpointTable.Entry(endpoint.getString("addressPath"), host, selected, preference(settings), endpoint.string("domainStrategy"), pin, fixed, false, closed)
         }
-        return try {
+        val prepared = try {
             Native.domain("prepareConfig", obj("config" to config, "resolved" to resolved, "unavailable" to unavailable,
-                "pin" to settings.getBoolean("resolveServer"), "pinHosts" to JSONArray(mappings.keys().asSequence().toList()))).getJSONObject("config")
+                "pin" to pin, "pinHosts" to JSONArray(mappings.keys().asSequence().toList()))).getJSONObject("config")
         } catch (error: AppFailure) {
             // The profile compiled above; with servers left out, a failure means none could be reached. The cause tells a
             // start at boot that a name had no answer, which the network coming up may give.
             throw if (unavailable.length() > 0) AppFailure("connection_failed", unanswered) else error
         }
+        // The config holds the address where the domain engine pinned it (an explicit pin, a host mapping, WireGuard, a
+        // domain strategy); elsewhere it keeps the name, which the core looks up itself.
+        val table = EndpointTable(entries.map { (endpoint, entry) ->
+            val value = (pointer(prepared, entry.path) as? String)?.let { if (endpoint.optBoolean("endpointString")) it.substringBeforeLast(':').removeSurrounding("[", "]") else it }
+            entry.copy(written = entry.selected != null && value != null && runCatching { Settings.numericAddress(value) }.isSuccess)
+        })
+        return prepared to table
     }
     // keepTunnel leaves a failed start's interface up, so traffic is dropped
     // instead of leaving the device while automatic recovery retries; not one this app alone enters ([stop]). answers: as for addresses().
-    fun start(catalog: Catalog, keepTunnel: Boolean = false, answers: Map<String, Result<List<InetAddress>>> = emptyMap(), valid: () -> Unit) = synchronized(Native.runtimeLock) {
+    // decided: called after the preparation, right before the running core stops, the start's first change of the runtime; it
+    // throws to drop a restart or switch decided on a network path that moved meanwhile ([PathDecision]), and the core runs on.
+    fun start(catalog: Catalog, keepTunnel: Boolean = false, answers: Map<String, Result<List<InetAddress>>> = emptyMap(), decided: () -> Unit = {},
+        valid: () -> Unit) = synchronized(Native.runtimeLock) {
         val owner = service ?: throw AppFailure("service_unavailable")
         // Read before the tunnel and rules resolve them, so an install meanwhile shows up as a change.
         val uids = if (catalog.settings.getBoolean("xrayTunEnabled")) Catalog.listedUids(catalog.settings, ::uid) else null
@@ -172,9 +215,10 @@ class Engine(private val app: ElarniApplication, private val assets: RoutingAsse
         if (BuildConfig.ELARNI_RECORDING) runCatching { record(catalog.settings.optBoolean("recordDiagnostics")) }
         val network = physical()
         val auth = catalog.settings.takeIf { it.getBoolean("xrayTunEnabled") && !it.optBoolean("inboundAuthEnabled") }?.let { sessionCredentials() }
-        val config = prepare(catalog, catalog.selected, auth, answers)
+        val (config, endpoints) = prepared(catalog, catalog.selected, auth, answers)
         val directory = assets.directory(catalog.routeFor(catalog.selected)?.string("assetRevision") ?: "")
         valid()
+        decided()
         val setting = catalog.settings
         val vpn = setting.getBoolean("xrayTunEnabled")
         // Keep the service's old descriptor until Android hands over to the new
@@ -201,7 +245,7 @@ class Engine(private val app: ElarniApplication, private val assets: RoutingAsse
             // installing the new VPN network and UID routes after reconfiguration.
             if (vpn) owner.awaitTunnelReady(valid)
             valid()
-            activeAssets = directory; running = true; sessionAuth = auth; fetchProxy = socksProxy(catalog); this.network = network; listedUids = uids
+            activeAssets = directory; running = true; sessionAuth = auth; fetchProxy = socksProxy(catalog); this.network = network; this.endpoints = endpoints; listedUids = uids
         } catch (error: Exception) { stop(releaseTunnel = !keepTunnel); throw error }
     }
     /** Stops the core; [releaseTunnel] false keeps its interface for recovery to retry in, so the apps in it are not sent
@@ -211,7 +255,7 @@ class Engine(private val app: ElarniApplication, private val assets: RoutingAsse
     private fun halt(releaseTunnel: Boolean) = synchronized(Native.runtimeLock) {
         try { Native.call("stopXray") }
         finally {
-            running = false; activeAssets = ""; fetchProxy = null; sessionAuth = null; listedUids = null
+            running = false; activeAssets = ""; fetchProxy = null; sessionAuth = null; listedUids = null; endpoints = null
             runCatching { LibXray.setTunFD(-1) }
             if (releaseTunnel) service?.closeTunnel()
             LibXray.resetDNS()
