@@ -26,6 +26,10 @@ and `output.log`. [docs/TESTING.md](docs/TESTING.md) lists each suite.
   (`DesktopProxy(replyTimeout:, helperExitGrace:, automationProbeSeconds:)` in Dart,
   `splithttp.SetSetupTimeout` in Go).
 - Do not weaken assertions or skip failing tests to get a pass.
+- While fixing, rerun only the tests the change can affect (one Go package with `-run`, one
+  `flutter test` file, `xcodebuild -only-testing:`, `gradlew --tests`, one emulator test on a
+  running emulator). Run the whole suite (`check-changed`, `check-ios`, `check-android`) once,
+  when the change is done: one `check-ios` run took 18 minutes on the Mac (2026-12-03).
 
 ## Concurrency and remote runs
 
