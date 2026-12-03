@@ -60,6 +60,11 @@ private final class PumpBridge: PacketBridge, @unchecked Sendable {
   }
   let state = Locked(State())
   private let output = NSCondition()
+  private var ended = false
+  // Models a bridge whose worker ended: a waiting reader wakes and every wait reports it stopped.
+  func endOutput() {
+    output.withLock { ended = true; output.broadcast() }
+  }
   func start(socksPort: UInt16, mtu: UInt16, tcpMaxConnections: Int, udpMaxConnections: Int,
              inboundCredentials: InboundCredentials?, attempt: ProviderBoundaryAttempt) async throws {}
   func submit(_ packet: Data) throws { state.withValue { $0.submitted.append(packet) } }
@@ -78,8 +83,8 @@ private final class PumpBridge: PacketBridge, @unchecked Sendable {
     output.withLock {
       let ready = { self.state.withValue { $0.offset < $0.packets.count } }
       let (seconds, attoseconds) = timeout.components
-      if !ready() { _ = output.wait(until: Date(timeIntervalSinceNow: Double(seconds) + Double(attoseconds) / 1e18)) }
-      return ready()
+      if !ended && !ready() { _ = output.wait(until: Date(timeIntervalSinceNow: Double(seconds) + Double(attoseconds) / 1e18)) }
+      return ended ? nil : ready()
     }
   }
   func stop(deadline: Duration) async throws {}
@@ -781,6 +786,22 @@ struct CoreChecks {
   }
 
   static func packetFlowChecks() async throws {
+    // A bridge that ends under an idle running pump fails it once; one that ends after the pump
+    // stopped (a normal disconnect stops the pump first) reports nothing.
+    let idleBridge = PumpBridge(), exits = Locked(0)
+    let idlePump = PacketFlowPump(flow: PumpFlow(), bridge: idleBridge) { _ in exits.withValue { $0 += 1 } }
+    idlePump.start()
+    idleBridge.endOutput()
+    try await until("a bridge that ended under an idle pump went unnoticed") { exits.snapshot == 1 }
+    idlePump.stop()
+    let stoppedBridge = PumpBridge()
+    let stoppedPump = PacketFlowPump(flow: PumpFlow(), bridge: stoppedBridge) { _ in exits.withValue { $0 += 1 } }
+    stoppedPump.start()
+    stoppedPump.stop()
+    stoppedBridge.endOutput()
+    try await Task.sleep(for: .milliseconds(50))
+    try expect(exits.snapshot == 1, "a bridge that ended after its pump stopped reported a failure")
+    print("PASS packet pump fails once when its bridge ends while idle, not after a stop")
     let flow = PumpFlow(), bridge = PumpBridge()
     let failed = Signal(), failures = Locked(0)
     let pump = PacketFlowPump(flow: flow, bridge: bridge, rejectionGrace: 0.3) { _ in

@@ -708,6 +708,49 @@ async fn a_waiting_device_write_does_not_stop_reads() {
     }
 }
 
+/// A device whose reads end: at EOF, or with an error.
+struct EndedDevice {
+    error: bool,
+}
+
+impl AsyncRead for EndedDevice {
+    fn poll_read(self: Pin<&mut Self>, _: &mut Context<'_>, _: &mut ReadBuf<'_>) -> Poll<std::io::Result<()>> {
+        Poll::Ready(if self.error {
+            Err(std::io::Error::other("device gone"))
+        } else {
+            Ok(())
+        })
+    }
+}
+
+impl AsyncWrite for EndedDevice {
+    fn poll_write(self: Pin<&mut Self>, _: &mut Context<'_>, buf: &[u8]) -> Poll<std::io::Result<usize>> {
+        Poll::Ready(Ok(buf.len()))
+    }
+    fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Poll::Ready(Ok(()))
+    }
+    fn poll_shutdown(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Poll::Ready(Ok(()))
+    }
+}
+
+// EOF fed the stack an empty read again and again, each one accepted as a junk packet, and a read
+// error left the device unread until another event woke the loop: neither ended the stack, so its
+// user never learned the device was gone.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_device_at_eof_or_failing_ends_the_stack() {
+    for error in [false, true] {
+        let mut stack = IpStack::new(IpStackConfig::default(), EndedDevice { error });
+        match tokio::time::timeout(Duration::from_secs(2), stack.accept()).await {
+            Ok(Err(crate::IpStackError::AcceptError)) => {}
+            Ok(Ok(_)) => panic!("a device that ended (error: {error}) produced a stream"),
+            Ok(Err(other)) => panic!("unexpected accept error {other} (device error: {error})"),
+            Err(_) => panic!("a device that ended (error: {error}) left the stack running"),
+        }
+    }
+}
+
 // With the device waiting, datagrams queued without bound while a tunnel stopped reading.
 #[test]
 fn a_waiting_device_queue_drops_datagrams_past_its_bound_but_keeps_tcp() {

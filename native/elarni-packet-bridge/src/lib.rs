@@ -236,6 +236,8 @@ fn new_bridge(
     );
     let thread_cancellation = cancellation.clone();
     let thread_state = state.clone();
+    let thread_output = output.clone();
+    let thread_output_ready = output_ready.clone();
     let session_metrics = Arc::new(tun2proxy::SessionMetrics::default());
     let args = Args {
         proxy,
@@ -277,6 +279,10 @@ fn new_bridge(
             let _ = thread_state.fetch_update(Ordering::AcqRel, Ordering::Acquire, |current| {
                 (current != ElarniPacketState::Failed as u8).then_some(final_state as u8)
             });
+            // A worker that ends on its own must wake a reader sleeping on an empty queue, as stop
+            // does; taking the lock orders this wake after the reader's last look at the state.
+            drop(thread_output.lock());
+            thread_output_ready.notify_all();
         });
     let Ok(worker) = worker else {
         return ptr::null_mut();

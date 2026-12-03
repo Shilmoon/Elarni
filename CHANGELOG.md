@@ -27,6 +27,13 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
   (`debug = "line-tables-only"`), so backtraces still give file and line. On the Mac a clean build
   of the test targets took 25 s instead of 32 s and `target/debug` was 1.8 GB instead of 2.4 GB.
 
+### Fixed
+
+- iPhone and Mac: when the packet bridge stops on its own, the tunnel reports the failure at once so
+  the app can recover it, even while idle; before, an idle tunnel kept showing Connected with no
+  traffic passing. Incoming packets also no longer wait behind outgoing ones while the outgoing
+  queue is full.
+
 ## 0.6.6 - 2026-11-30
 
 ### Changed

@@ -352,7 +352,18 @@ fn run<Device: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
         let mut upstream = AbortOnDrop(upstream);
         loop {
             select! {
-                Ok(n) = reader.read(&mut buffer) => {
+                // Elarni: EOF or a read error is the end of the device and ends the stack, so accept
+                // reports it. `Ok(n)` as the pattern fed EOF to the parser as an empty packet, again
+                // and again, and a read error only skipped reads until another branch woke the loop.
+                read = reader.read(&mut buffer) => {
+                    let n = read?;
+                    if n == 0 {
+                        return Err(std::io::Error::from(std::io::ErrorKind::UnexpectedEof).into());
+                    }
+                    // A read shorter than the packet-information prefix carries no packet.
+                    if n < offset {
+                        continue;
+                    }
                     if let Err(e) = process_device_read(&buffer[offset..n], &mut fragments, &mut sessions, &session_remove_tx, &up_pkt_sender, &config, &accept_sender).await {
                         let io_err: std::io::Error = e.into();
                         if io_err.kind() == std::io::ErrorKind::ConnectionRefused {
