@@ -27,6 +27,14 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
   (`debug = "line-tables-only"`), so backtraces still give file and line. On the Mac a clean build
   of the test targets took 25 s instead of 32 s and `target/debug` was 1.8 GB instead of 2.4 GB.
 
+### Fixed
+
+- **The app showed the tunnel connected after its network interface was gone**, and nothing went
+  through it, on Android, Windows, Linux and with the Xray TUN backend on macOS and iOS: when the
+  system deleted or revoked the interface, or Windows' Wintun ring broke, the core stopped reading
+  it but still reported itself running. It now reports itself stopped, so the app restarts or ends
+  the tunnel as for a core that stopped.
+
 ## 0.6.6 - 2026-11-30
 
 ### Changed

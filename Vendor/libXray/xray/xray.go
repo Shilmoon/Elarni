@@ -138,7 +138,8 @@ func RunXrayFromJSON(configJSON string) (err error) {
 func GetXrayState() bool {
 	coreServerMu.Lock()
 	defer coreServerMu.Unlock()
-	return coreServer != nil && coreServer.IsRunning()
+	// A core whose TUN inbound stopped reading carries nothing: the apps take it as stopped.
+	return coreServer != nil && coreServer.IsHealthy()
 }
 
 // Stop Xray instance.
