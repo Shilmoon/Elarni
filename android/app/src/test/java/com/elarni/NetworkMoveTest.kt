@@ -300,6 +300,19 @@ class NetworkMoveTest {
         assertTrue(watch.defaultAvailable(2))
     }
 
+    // Android may report this app's own VPN as its default network although the VPN leaves the app out; its core's sockets
+    // keep the physical network, so neither the VPN's coming nor its going is a change of their path. Found on a OnePlus 12.
+    @Test fun thisAppsOwnVpnAsTheDefaultIsNoMove() {
+        val watch = NetworkWatch()
+        assertTrue(watch.defaultAvailable(1))
+        val generation = watch.generation
+        assertFalse("This app's own VPN became the default", watch.defaultAvailable(9, ownVpn = true))
+        assertFalse("Its loss", watch.defaultLost(9))
+        assertFalse("The physical default again", watch.defaultAvailable(1))
+        assertEquals(generation, watch.generation)
+        assertTrue("Another physical network after it", watch.defaultAvailable(2))
+    }
+
     // Inside its own VPN the app's default network is the VPN, so the physical network the core uses changes without it.
     @Test fun theSelectedPhysicalNetworkChangesOnlyWhenAnotherIsSelected() {
         val watch = NetworkWatch()

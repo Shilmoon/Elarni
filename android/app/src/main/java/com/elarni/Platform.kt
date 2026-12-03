@@ -128,7 +128,11 @@ class ElarniApplication : Application() {
             override fun onLost(network: Network) { if (synchronized(watch) { watch.lost(network.networkHandle) }) changed(left = network) }
         })
         connectivity.registerDefaultNetworkCallback(object : ConnectivityManager.NetworkCallback() {
-            override fun onAvailable(network: Network) { if (synchronized(watch) { watch.defaultAvailable(network.networkHandle) }) moved() }
+            // Each onAvailable is followed at once by the network's capabilities, which tell this app's own VPN apart.
+            override fun onCapabilitiesChanged(network: Network, capabilities: NetworkCapabilities) {
+                val ownVpn = capabilities.hasTransport(NetworkCapabilities.TRANSPORT_VPN) && capabilities.ownerUid == android.os.Process.myUid()
+                if (synchronized(watch) { watch.defaultAvailable(network.networkHandle, ownVpn) }) moved()
+            }
             override fun onLost(network: Network) { if (synchronized(watch) { watch.defaultLost(network.networkHandle) }) moved() }
         })
         changed()

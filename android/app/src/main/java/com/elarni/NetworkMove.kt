@@ -196,8 +196,10 @@ class NetworkWatch {
     /** The network left; true when it was there. */
     fun lost(network: Long) = networks.remove(network) != null
     /** The default network is [network]; true when it moved, which is a change of the path: new sockets leave through the
-     *  new one, and the caller tells the core. */
-    fun defaultAvailable(network: Long) = (default != network).also { if (it) { default = network; count.incrementAndGet() } }
+     *  new one, and the caller tells the core. This app's own VPN ([ownVpn]) moves nothing: Android may report it as this
+     *  app's default although the VPN leaves the app out, and the core's sockets keep the physical network. */
+    fun defaultAvailable(network: Long, ownVpn: Boolean = false) =
+        (!ownVpn && default != network).also { if (it) { default = network; count.incrementAndGet() } }
     /** The default network [network] went; true when it was the default, which is a change of the path as well. */
     fun defaultLost(network: Long) = (default == network).also { if (it) { default = null; count.incrementAndGet() } }
     /** The physical network the core would use is [network], null offline; true when another one was before. */
