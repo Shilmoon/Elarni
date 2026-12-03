@@ -60,6 +60,9 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
   and for ten seconds after a failover move: a change of server that restarts the core held both
   while the new one was built. On iOS that was the peak of the extension's memory, now about a
   quarter lower (simulator).
+- When the server the traffic moved to fails within 10 seconds of the one it left, the core asks
+  the server it left again as soon as that one's failure is 10 seconds old, not at its next
+  spaced retry, seconds later.
 
 ### Fixed
 

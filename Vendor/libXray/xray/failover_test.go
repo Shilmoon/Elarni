@@ -937,6 +937,95 @@ func TestFailoverGoesBackToAServerItLeftWhenNoOtherAnswers(t *testing.T) {
 	}
 }
 
+// When the second server fails before the failure of the one the traffic left is revisit old, the
+// first is asked again as soon as it is, not at the next retry step. Found on a phone: the way back
+// took the 8 s retry step after the second server's fault instead of the 5 s left of the revisit.
+func TestFailoverGoesBackWhenTheServerItLeftMayBeAskedAgain(t *testing.T) {
+	timings := testFailoverTimings()
+	// revisit is longer than the second server's failure takes to be seen (stall, then a probe).
+	timings.cooldown, timings.revisit = time.Hour, time.Second
+	timings.retries = []time.Duration{5 * time.Second}
+	c := startFailoverCore(t, timings)
+	core := runningCore()
+	c.a.silent.Store(true)
+	go c.fetch("site.test", "/", time.Second)
+	waitFailover(t, "after the first server went silent", func(status FailoverStatus) bool { return status.Active == "b" })
+	left := time.Now()
+	c.a.silent.Store(false)
+	c.b.silent.Store(true)
+	go c.fetch("site.test", "/", time.Second)
+	status := waitFailover(t, "after the second server went silent", func(status FailoverStatus) bool {
+		return status.Active == "a" && !status.Exhausted
+	})
+	if took := time.Since(left); took >= 2*time.Second {
+		t.Fatalf("the way back took %v, revisit is %v", took, timings.revisit)
+	}
+	if status.Switches != 2 {
+		t.Fatalf("back on the first server: %+v", status)
+	}
+	if runningCore() != core {
+		t.Fatal("the core was started again")
+	}
+}
+
+// The way back is as quick to a server the traffic left because its transfers stalled: it failed
+// while it carried the traffic, however its failure was found.
+func TestFailoverGoesBackSoonToAServerWhoseTransfersStalled(t *testing.T) {
+	timings := testFailoverTimings()
+	timings.cooldown, timings.revisit = time.Hour, time.Second
+	timings.retries = []time.Duration{5 * time.Second}
+	timings.transferDelay = 50 * time.Millisecond
+	c := newFailoverCore(t)
+	c.a.frozen.Store(200)
+	c.start(timings, true)
+	status := waitFailover(t, "after two transfers stalled", func(status FailoverStatus) bool { return status.Active == "b" })
+	if status.Members[0].Reason != "stalled" {
+		t.Fatalf("after the switch: %+v", status)
+	}
+	left := time.Now()
+	c.a.frozen.Store(0)
+	c.b.silent.Store(true)
+	go c.fetch("site.test", "/", time.Second)
+	status = waitFailover(t, "after the second server went silent", func(status FailoverStatus) bool {
+		return status.Active == "a" && !status.Exhausted
+	})
+	if took := time.Since(left); took >= 2*time.Second {
+		t.Fatalf("the way back took %v, revisit is %v", took, timings.revisit)
+	}
+	if status.Switches != 2 {
+		t.Fatalf("back on the first server: %+v", status)
+	}
+}
+
+// A server that a round asked and that failed keeps the spacing of the retries: only the one the
+// traffic left is asked at its revisit.
+func TestFailoverKeepsTheRetrySpacingForServersItAsked(t *testing.T) {
+	timings := testFailoverTimings()
+	timings.cooldown, timings.revisit = time.Hour, 100*time.Millisecond
+	timings.retries = []time.Duration{50 * time.Millisecond, 1500 * time.Millisecond}
+	c := startFailoverCore(t, timings)
+	c.a.silent.Store(true)
+	c.b.silent.Store(true)
+	go c.fetch("site.test", "/", time.Second)
+	waitFailover(t, "with no server left", func(status FailoverStatus) bool { return status.Exhausted })
+	// The first round asks b, the second one 50 ms after it; the next one waits 1.5 s.
+	deadline := time.Now().Add(10 * time.Second)
+	for c.b.accepted.Load() < 2 {
+		if time.Now().After(deadline) {
+			t.Fatalf("the second round did not ask the second server: %d connections", c.b.accepted.Load())
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	asked := c.b.accepted.Load()
+	time.Sleep(time.Second)
+	if again := c.b.accepted.Load() - asked; again != 0 {
+		t.Fatalf("the second server was asked %d more times within 1 s of a 1.5 s retry step", again)
+	}
+	if status, _ := ReadFailover(); !status.Exhausted || status.Active != "a" {
+		t.Fatalf("with no server left: %+v", status)
+	}
+}
+
 // A server that failed a moment ago is not asked again at once, whatever else fails: two servers
 // that fail in turn must not pass the traffic to and fro with a handshake each time.
 func TestFailoverLeavesAServerThatJustFailedAlone(t *testing.T) {

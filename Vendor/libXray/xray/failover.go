@@ -173,6 +173,8 @@ type failoverMember struct {
 	// says that everything that went through it was ended for that.
 	doubted time.Time
 	ended   bool
+	// It failed while it carried the traffic, and no round has asked it since.
+	carried bool
 }
 
 type failover struct {
@@ -635,6 +637,7 @@ func (member *failoverMember) fail(reason string, doubted time.Time) {
 
 func (member *failoverMember) recovered() {
 	member.failedAt, member.reason, member.doubted, member.ended, member.asked = time.Time{}, "", time.Time{}, false, time.Time{}
+	member.carried = false
 }
 
 // doubt notes whether the server in use shows a sign of failure that no probe has answered yet.
@@ -694,6 +697,7 @@ func (f *failover) round(ctx context.Context, reason string, doubted time.Time) 
 	now := time.Now()
 	failed := f.members[f.active]
 	failed.fail(reason, doubted)
+	failed.carried = true
 	// First the servers that did not fail lately, in the user's order; with none of them to take
 	// the traffic, those that failed at least revisit ago. One that failed in this round waits.
 	var candidates, cooling []int
@@ -713,10 +717,12 @@ func (f *failover) round(ctx context.Context, reason string, doubted time.Time) 
 		}
 		if !f.probe(ctx, member) {
 			member.fail("probe", time.Time{})
+			member.carried = false
 			continue
 		}
 		if len(f.spec.Transfers) != 0 && f.transfer(ctx, member) == nodep.TransferStalled {
 			member.fail("stalled", time.Time{})
+			member.carried = false
 			continue
 		}
 		// The move is the server, its rules and its DNS in one step, made when the checks that
@@ -752,11 +758,28 @@ func (f *failover) round(ctx context.Context, reason string, doubted time.Time) 
 		return
 	}
 	if !f.exhausted {
-		log.Record(&log.GeneralMessage{Severity: log.Severity_Warning, Content: fmt.Sprintf(
-			"Failover: server [%s] failed (%s) and no other server answers; the traffic stays with it.", failed.tag, reason)})
+		if len(candidates)+len(cooling) > 0 {
+			log.Record(&log.GeneralMessage{Severity: log.Severity_Warning, Content: fmt.Sprintf(
+				"Failover: server [%s] failed (%s) and no other server answers; the traffic stays with it.", failed.tag, reason)})
+		} else {
+			log.Record(&log.GeneralMessage{Severity: log.Severity_Warning, Content: fmt.Sprintf(
+				"Failover: server [%s] failed (%s); the other servers failed less than %s ago and are asked again then; the traffic stays with it.",
+				failed.tag, reason, f.timings.revisit)})
+		}
 	}
 	f.exhausted = true
 	f.retryAt = time.Now().Add(f.timings.retries[min(f.rounds, len(f.timings.retries)-1)])
+	// A server the traffic left that failed too lately to be asked in this round may be back: it is
+	// asked once its failure is revisit old, not at the next retry step. One that a round asked and
+	// that failed keeps the spacing of the retries.
+	for i, member := range f.members {
+		if i == f.active || !member.carried || member.failedAt.IsZero() || now.Sub(member.failedAt) >= f.timings.revisit {
+			continue
+		}
+		if next := member.failedAt.Add(f.timings.revisit); next.Before(f.retryAt) {
+			f.retryAt = next
+		}
+	}
 	f.rounds++
 	f.publish()
 	// No move is coming that a failed lookup could wait for.
