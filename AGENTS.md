@@ -64,7 +64,6 @@ and `output.log`. [docs/TESTING.md](docs/TESTING.md) lists each suite.
 - Never commit keys, signing material, real server addresses or subscription URLs; tests use
   loopback fixtures.
 - Pull requests state the AI tool used and what it did (see CONTRIBUTING.md).
-- In the final handoff, report where the change landed: for work still on a branch, give the
-  branch and commit (or say it is uncommitted) and link its pull request. A local commit with no
-  pushed branch and no pull request is not delivered: say so. Report a change as merged only after
-  checking that it reached `main`.
+- In the final handoff, report where the change landed: the branch and commit, and whether that
+  commit is pushed and in its pull request (link it), or that the work is uncommitted or only a
+  local commit. Report a change as merged only after checking that it reached `main`.
