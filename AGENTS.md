@@ -40,6 +40,10 @@ and `output.log`. [docs/TESTING.md](docs/TESTING.md) lists each suite.
 - Local check runs share machine-wide slots, one per 16 GB of memory (`ELARNI_CHECK_SLOTS` sets
   the number, 0 for no limit): `check-changed` or a check started alone waits, printing which runs
   hold them, and its own checks run side by side inside its slot.
+- With `ELARNI_LINUX_HOST` set, `check-android --avd ...` started while every slot is taken and
+  CI does not work on that server (its self-hosted runners idle, no job waiting for them) runs in
+  its Linux container instead; a self-hosted CI job that starts meanwhile stops it and it falls
+  back to the Mac. `ELARNI_ANDROID_OFFLOAD=0` keeps it local.
 - `scripts/check-linux-container` (Linux CI in a warm Ubuntu 22.04 container, local Docker or
   `--host`) and `scripts/check-mac --host` (a kept workspace on a Mac) run one at a time per
   host: a second run is refused, not queued (only a CI job waits, up to 45 minutes, for a manual

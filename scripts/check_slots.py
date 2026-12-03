@@ -48,6 +48,29 @@ def holders(directory, slots):
     return '; '.join(found) or 'unknown'
 
 
+def slot_directory():
+    return Path(os.environ.get('ELARNI_CHECK_SLOT_DIR') or Path.home() / '.cache/elarni-check-slots')
+
+
+def taken():
+    """Which runs hold the slots when every one is taken right now; None when a run started now would not wait."""
+    slots = 0 if any(os.environ.get(name) for name in INSIDE) else count()
+    if fcntl is None or slots <= 0:
+        return None
+    directory = slot_directory()
+    directory.mkdir(parents=True, exist_ok=True)
+    for index in range(slots):
+        # A lock taken and dropped at once: the slot stays free for whoever asks next.
+        with open(directory / f'slot-{index}', 'a+') as handle:
+            try:
+                fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                continue
+            fcntl.flock(handle, fcntl.LOCK_UN)
+            return None
+    return holders(directory, slots)
+
+
 @contextlib.contextmanager
 def held(label):
     """Hold a free slot for the block, waiting for one; the processes it starts inherit the slot."""
@@ -55,7 +78,7 @@ def held(label):
     if fcntl is None or slots <= 0:
         yield
         return
-    directory = Path(os.environ.get('ELARNI_CHECK_SLOT_DIR') or Path.home() / '.cache/elarni-check-slots')
+    directory = slot_directory()
     directory.mkdir(parents=True, exist_ok=True)
     waiting = False
     try:
