@@ -22,6 +22,11 @@ strip = "debuginfo"
 inherits = "release"
 codegen-units = 1
 
+# Tests and other development builds keep file and line in backtraces but not full debug info, which made
+# target/ several gigabytes in each git worktree.
+[profile.dev]
+debug = "line-tables-only"
+
 [profile.native-dev]
 inherits = "release"
 opt-level = 1

@@ -26,6 +26,10 @@ and `output.log`. [docs/TESTING.md](docs/TESTING.md) lists each suite.
   (`DesktopProxy(replyTimeout:, helperExitGrace:, automationProbeSeconds:)` in Dart,
   `splithttp.SetSetupTimeout` in Go).
 - Do not weaken assertions or skip failing tests to get a pass.
+- While fixing, rerun only the tests the change can affect (one Go package with `-run`, one
+  `flutter test` file, `xcodebuild -only-testing:`, `gradlew --tests`, one emulator test on a
+  running emulator). Run the whole suite (`check-changed`, `check-ios`, `check-android`) once,
+  when the change is done: one `check-ios` run took 18 minutes on the Mac (2026-12-03).
 
 ## Concurrency and remote runs
 
@@ -33,6 +37,9 @@ and `output.log`. [docs/TESTING.md](docs/TESTING.md) lists each suite.
   before committing, and never switch branches or reset files you did not change. Work in a
   git worktree inside the session's folder (for example `claude -w`), one per task, removed
   when its pull request merges.
+- Local check runs share machine-wide slots, one per 16 GB of memory (`ELARNI_CHECK_SLOTS` sets
+  the number, 0 for no limit): `check-changed` or a check started alone waits, printing which runs
+  hold them, and its own checks run side by side inside its slot.
 - `scripts/check-linux-container` (Linux CI in a warm Ubuntu 22.04 container, local Docker or
   `--host`) and `scripts/check-mac --host` (a kept workspace on a Mac) run one at a time per
   host: a second run is refused, not queued (only a CI job waits, up to 45 minutes, for a manual

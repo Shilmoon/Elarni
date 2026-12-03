@@ -18,8 +18,9 @@ func Artifact(t testing.TB, name string) string {
 	t.Helper()
 	directory := os.Getenv("ELARNI_SHADOWQUIC_ARTIFACTS")
 	if directory == "" {
-		_, file, _, _ := runtime.Caller(0)
-		directory = filepath.Join(filepath.Dir(file), "..", "..", "..", "..", "target", "debug")
+		// go test runs in the package's directory; a source path from runtime.Caller is not a
+		// file path under -trimpath.
+		directory, _ = filepath.Abs(filepath.Join("..", "..", "..", "..", "target", "debug"))
 	}
 	path := filepath.Join(directory, filepath.FromSlash(name))
 	if _, err := os.Stat(path); err != nil {
