@@ -3360,6 +3360,31 @@ fn dns_outbound_forwards_other_query_types_to_the_inherited_resolver() {
     assert_eq!(forward["settings"]["inboundTag"], "provider-dns");
 }
 
+// A provider's DNS without a tag forwards its lookups as a compiled DNS does, under the tag
+// of Elarni's DNS client.
+#[test]
+fn an_inherited_dns_without_a_tag_takes_the_dns_client_tag() {
+    for dns in [
+        json!({"servers": ["8.8.8.8"]}),
+        json!({"tag": null, "servers": ["8.8.8.8"]}),
+        json!({"tag": "", "servers": ["8.8.8.8"]}),
+    ] {
+        let config = compile(
+            json!({"outbounds": [node("provider", "edge.example.com")], "dns": dns}),
+            None,
+        );
+        assert_eq!(config["dns"]["tag"], "elarni-dns-client");
+        assert_eq!(config["dns"]["servers"], json!(["8.8.8.8"]));
+        let forward = config["outbounds"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|outbound| outbound["tag"] == "elarni-dns-forward")
+            .unwrap();
+        assert_eq!(forward["settings"]["inboundTag"], "elarni-dns-client");
+    }
+}
+
 // A resolver that skips fallback answers only its own domains, so lookups of other
 // names must not reach it, often directly, as a domestic resolver.
 #[test]

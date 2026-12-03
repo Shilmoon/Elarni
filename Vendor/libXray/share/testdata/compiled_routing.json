@@ -2672,7 +2672,8 @@
       },
       "servers": [
         "192.0.2.53"
-      ]
+      ],
+      "tag": "elarni-dns-client"
     },
     "inbounds": [
       {
@@ -2738,7 +2739,7 @@
       {
         "protocol": "loopback",
         "settings": {
-          "inboundTag": ""
+          "inboundTag": "elarni-dns-client"
         },
         "tag": "elarni-dns-forward"
       },
@@ -5285,7 +5286,8 @@
     "dns": {
       "servers": [
         "192.0.2.53"
-      ]
+      ],
+      "tag": "elarni-dns-client"
     },
     "inbounds": [
       {
@@ -5366,7 +5368,7 @@
       {
         "protocol": "loopback",
         "settings": {
-          "inboundTag": ""
+          "inboundTag": "elarni-dns-client"
         },
         "tag": "elarni-dns-forward"
       },

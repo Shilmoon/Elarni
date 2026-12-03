@@ -1014,6 +1014,65 @@ fn a_candidate_whose_dns_path_differs_is_left_out() {
     assert_eq!(compiled.members().len(), 1);
 }
 
+// A provider's DNS without a tag of its own forwards its DNS outbound's queries as a compiled
+// DNS does: either server stands in for the other, under a rule set with its own DNS.
+#[test]
+fn an_inherited_untagged_dns_and_a_compiled_one_stand_in_for_each_other() {
+    let inherited =
+        |host: &str| json!({"outbounds": [node("proxy", host)], "dns": {"servers": ["9.9.9.9"]}});
+    let compiled_dns = |host: &str| json!({"outbounds": [node("proxy", host)]});
+    for (tunnel, candidate, its_resolver) in [
+        (
+            inherited("a.example.com"),
+            compiled_dns("b.example.com"),
+            "1.1.1.1",
+        ),
+        (
+            compiled_dns("a.example.com"),
+            inherited("b.example.com"),
+            "9.9.9.9",
+        ),
+    ] {
+        let compiled = compile_with(
+            tunnel,
+            None,
+            json!({"failoverCandidates": [{"server": candidate}]}),
+            None,
+        );
+        assert_eq!(compiled.left_out, json!([]));
+        let members = compiled.members();
+        assert_eq!(members.len(), 1);
+        let sets = compiled.sets();
+        assert_eq!(sets.len(), 1);
+        assert_eq!(members[0]["set"], sets[0]["name"]);
+        assert_eq!(
+            sets[0]["dnsOutbounds"]["elarni-dns"]["address"],
+            its_resolver
+        );
+        assert_eq!(compiled.config["dns"]["tag"], "elarni-dns-client");
+        assert_eq!(sets[0]["dns"]["tag"], compiled.config["dns"]["tag"]);
+    }
+}
+
+// A provider's DNS with a tag of its own keeps it, as its rules may name it: a server whose DNS
+// is compiled still needs a restart to stand in for it.
+#[test]
+fn an_inherited_dns_with_its_own_tag_still_needs_a_restart() {
+    let compiled = compile_with(
+        json!({"outbounds": [node("proxy", "a.example.com")],
+            "dns": {"tag": "provider-dns", "servers": ["9.9.9.9"]}}),
+        None,
+        json!({"failoverCandidates": [
+            {"server": {"outbounds": [node("proxy", "b.example.com")]}}]}),
+        None,
+    );
+    assert_eq!(
+        compiled.reasons(),
+        BTreeMap::from([(0, "dnsOutbound".to_owned())])
+    );
+    assert_eq!(compiled.config["dns"]["tag"], "provider-dns");
+}
+
 // The list is as long as the selector's, and the tunnel as large as the caller can hand on.
 #[test]
 fn candidates_beyond_the_limits_are_left_out() {

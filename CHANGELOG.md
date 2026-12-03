@@ -56,6 +56,9 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
   backups under other rules take 768 KiB together at most, and a backup past that is reached by
   a restart, as is one whose rules read a geofile list the selected server's files lack. Backups
   under the selected server's own rules do not count toward it.
+- A backup whose subscription brings its own DNS, without a tag of its own, now stands in without
+  a restart for a server under Elarni's DNS, and the other way round; it needed a restart before.
+  A subscription DNS with its own tag still does.
 - A core that stopped is released at once. The process kept it until the next core had started,
   and for ten seconds after a failover move: a change of server that restarts the core held both
   while the new one was built. On iOS that was the peak of the extension's memory, now about a

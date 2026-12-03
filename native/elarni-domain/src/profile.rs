@@ -959,6 +959,14 @@ pub(crate) fn compile_tunnel(
             return Err(CompileError::InvalidDns);
         }
         owned["dns"] = dns.clone();
+        // A provider DNS without a tag takes the tag of Elarni's compiled DNS client: the two
+        // then forward their lookups alike, so a server under either stands in for one under
+        // the other without a restart. No rule of an inheriting tunnel names that tag. A
+        // provider's own tag stays, as its rules may name it.
+        if nonempty_tag(dns.get("tag")).is_none() {
+            owned["dns"]["tag"] = json!("elarni-dns-client");
+        }
+        let dns_tag = owned["dns"]["tag"].clone();
         // Lookups other than A and AAAA follow the inherited resolvers too.
         let (forwarder, forward) = (format!("{prefix}dns"), format!("{prefix}dns-forward"));
         for outbound in owned["outbounds"].as_array_mut().unwrap() {
@@ -968,11 +976,7 @@ pub(crate) fn compile_tunnel(
                     owned_runtime.preferred_ip,
                 );
             } else if outbound["tag"] == forward.as_str() {
-                outbound["settings"]["inboundTag"] = dns
-                    .get("tag")
-                    .filter(|tag| tag.is_string())
-                    .cloned()
-                    .unwrap_or(json!(""));
+                outbound["settings"]["inboundTag"] = dns_tag.clone();
             }
         }
     } else if let Some(dns) = provider_dns {
