@@ -249,6 +249,7 @@ object PerAppList {
 }
 
 object Settings {
+    const val DEFAULT_BOOTSTRAP_DNS = "1.1.1.1"
     val logLevels = listOf("none", "error", "warning", "info", "debug")
     /** A section's name in the interface language; [SettingField.section] stays the English key. */
     fun sectionTitle(section: String) = when (section) {
@@ -283,7 +284,7 @@ object Settings {
         SettingField("autoUpdate", tr(R.string.install_updates_automatically), true, "General", detail = tr(R.string.elarni_downloads_a_new_release_on)),
         SettingField("allowExternalControl", tr(R.string.let_other_apps_control_the_connection), false, "General", detail = tr(R.string.automation_apps_such_as_tasker_can)),
         SettingField("profileDNSMode", tr(R.string.dns_override), "inherit", "DNS", listOf("inherit", "default", "routing")),
-        SettingField("bootstrapDNS", tr(R.string.bootstrap_dns_server), "1.1.1.1", "DNS", detail = tr(R.string.numeric_ipv4_or_ipv6_address_used)),
+        SettingField("bootstrapDNS", tr(R.string.bootstrap_dns_server), DEFAULT_BOOTSTRAP_DNS, "DNS", detail = tr(R.string.numeric_ipv4_or_ipv6_address_used)),
         SettingField("sniffingEnabled", tr(R.string.traffic_sniffing), true, "Advanced"),
         SettingField("fragmentationEnabled", tr(R.string.tls_fragmentation), false, "Advanced"),
         SettingField("fragmentPackets", tr(R.string.packets_to_fragment), "tlshello", "Advanced"),

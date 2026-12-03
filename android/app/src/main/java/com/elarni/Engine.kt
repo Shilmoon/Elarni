@@ -130,6 +130,31 @@ class Engine(private val app: ElarniApplication, private val assets: RoutingAsse
             }
         }?.first
     }
+    /** The network and servers the running core's resolver took ([applyResolver]). */
+    private var resolverNetwork: Network? = null
+    private var resolverServers: String? = null
+    /** The strict Private DNS provider of the physical network the running core's resolver follows, which apps ask instead
+     *  of the tunnel's DNS; null otherwise. Read by the repository's publish. */
+    @Volatile var privateDnsHost: String? = null
+        private set
+    /** Points the core's own lookups at [network]'s DNS servers and the bootstrap server ([androidResolverServers]), and
+     *  reads [network]'s Private DNS provider. The caller holds [Native.runtimeLock]. */
+    private fun applyResolver(network: Network?, settings: JSONObject) {
+        val links = network?.let(connectivity::getLinkProperties)
+        privateDnsHost = links?.takeIf { it.isPrivateDnsActive }?.privateDnsServerName
+        val configured = settings.getString("bootstrapDNS")
+        val servers = androidResolverServers(
+            Settings.numericAddress(configured), configured == Settings.DEFAULT_BOOTSTRAP_DNS, links?.dnsServers.orEmpty())
+        if (network == resolverNetwork && servers == resolverServers) return
+        LibXray.setDNS(app.socketController, servers)
+        resolverNetwork = network
+        resolverServers = servers
+    }
+    /** The physical network or its DNS servers changed: the running core's lookups follow [network], without a restart. A
+     *  core that does not run takes the network as it starts. A list the core refuses keeps the one it has. */
+    fun updateResolver(network: Network?, settings: JSONObject) = synchronized(Native.runtimeLock) {
+        if (running) runCatching { applyResolver(network, settings) }
+    }
     fun attach(owner: ElarniVpnService) { service = owner }
     fun detach(owner: ElarniVpnService) { if (service === owner) service = null }
     /** [answers]: names looked up before, by [lookUp]; another name is looked up now. */
@@ -229,8 +254,7 @@ class Engine(private val app: ElarniApplication, private val assets: RoutingAsse
             app.vpnOwner = if (vpn) owner else null
             app.requiresProtection = vpn
             LibXray.useAndroidAssets(directory)
-            val dnsAddress = Settings.numericAddress(setting.getString("bootstrapDNS")).hostAddress!!
-            LibXray.setDNS(app.socketController, if (dnsAddress.contains(':')) "[$dnsAddress]:53" else "$dnsAddress:53")
+            applyResolver(network, setting)
             LibXray.setAndroidSessionLimits(setting.getInt("tcpMaxConnections").toLong(), setting.getInt("udpMaxConnections").toLong())
             val limit = setting.getInt("memoryLimitMB").let { if (it == 0) 192 else it }
             Native.call("setMemoryLimit", obj("bytes" to limit.toLong() * 1024 * 1024))
@@ -259,6 +283,7 @@ class Engine(private val app: ElarniApplication, private val assets: RoutingAsse
             runCatching { LibXray.setTunFD(-1) }
             if (releaseTunnel) service?.closeTunnel()
             LibXray.resetDNS()
+            resolverNetwork = null; resolverServers = null; privateDnsHost = null
             app.requiresProtection = false; app.vpnOwner = null
             runCatching { LibXray.useAndroidAssets("") }
         }

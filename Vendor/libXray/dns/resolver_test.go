@@ -20,14 +20,15 @@ type fakeDNS struct {
 	conn    net.PacketConn
 	mu      sync.Mutex
 	queries map[string]int // "name type"
+	silent  bool
 }
 
-func startFakeDNS(t testing.TB) *fakeDNS {
+func startFakeDNS(t testing.TB, silent ...bool) *fakeDNS {
 	conn, err := net.ListenPacket("udp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
 	}
-	server := &fakeDNS{conn: conn, queries: map[string]int{}}
+	server := &fakeDNS{conn: conn, queries: map[string]int{}, silent: len(silent) > 0 && silent[0]}
 	t.Cleanup(func() { _ = conn.Close() })
 	go server.serve()
 	return server
@@ -61,9 +62,94 @@ func (s *fakeDNS) serve() {
 		s.mu.Lock()
 		s.queries[name+" "+question.Type.String()]++
 		s.mu.Unlock()
-		if reply := answer(header.ID, question, name); reply != nil {
+		if reply := answer(header.ID, question, name); !s.silent && reply != nil {
 			_, _ = s.conn.WriteTo(reply, from)
 		}
+	}
+}
+
+func TestResolverFallbackAndNetworkReset(t *testing.T) {
+	first := startFakeDNS(t, true)
+	second := startFakeDNS(t)
+	replacement := startFakeDNS(t)
+	resolver, config, err := newConfigurableResolver(first.address()+","+second.address(), nil, 25*time.Millisecond)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lookup := func(name string) {
+		t.Helper()
+		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+		defer cancel()
+		if _, err := resolver.LookupIP(ctx, "ip4", name); err != nil {
+			t.Fatal(err)
+		}
+	}
+	lookup("first.ok.test.")
+	lookup("next.ok.test.")
+	if first.count("first.ok.test.", dnsmessage.TypeA) != 1 ||
+		first.count("next.ok.test.", dnsmessage.TypeA) != 0 ||
+		second.count("next.ok.test.", dnsmessage.TypeA) != 1 {
+		t.Fatal("the second resolver did not become the preferred one")
+	}
+	if err := config.update(replacement.address() + "," + second.address()); err != nil {
+		t.Fatal(err)
+	}
+	lookup("next.ok.test.")
+	if replacement.count("next.ok.test.", dnsmessage.TypeA) != 1 ||
+		second.count("next.ok.test.", dnsmessage.TypeA) != 1 {
+		t.Fatal("the new network reused the old resolver preference or cache")
+	}
+}
+
+func TestResolverTCPFallsBackAfterRefusedConnection(t *testing.T) {
+	first := startFakeDNS(t)
+	second, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer second.Close()
+	resolver, _, err := newConfigurableResolver(first.address()+","+second.Addr().String(), nil, time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	conn, err := resolver.Dial(ctx, "tcp", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	if conn.RemoteAddr().String() != second.Addr().String() {
+		t.Fatalf("connected to %s, want %s", conn.RemoteAddr(), second.Addr())
+	}
+}
+
+// A server that took a TCP query becomes the preferred one, as a UDP answer makes it.
+func TestResolverTCPFallbackRemembersTheServer(t *testing.T) {
+	first := startFakeDNS(t, true) // no TCP listener: refused
+	second := startFakeDNS(t)
+	stream, err := net.Listen("tcp", second.address())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stream.Close()
+	resolver, _, err := newConfigurableResolver(first.address()+","+second.address(), nil, 200*time.Millisecond)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	conn, err := resolver.Dial(ctx, "tcp", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = conn.Close()
+	if _, err := resolver.LookupIP(ctx, "ip4", "after.ok.test."); err != nil {
+		t.Fatal(err)
+	}
+	if first.count("after.ok.test.", dnsmessage.TypeA) != 0 || second.count("after.ok.test.", dnsmessage.TypeA) != 1 {
+		t.Fatalf("after a TCP fallback the lookup asked the first server %d times and the second %d times, want 0 and 1",
+			first.count("after.ok.test.", dnsmessage.TypeA), second.count("after.ok.test.", dnsmessage.TypeA))
 	}
 }
 

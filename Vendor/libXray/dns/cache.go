@@ -172,12 +172,14 @@ type cachedConn struct {
 	ctx      context.Context
 	address  string
 	dial     func(context.Context) (net.Conn, error)
+	exchange func(context.Context, []byte, question, uint16) ([]byte, error)
 	conn     net.Conn
 	deadline time.Time
 	asked    question
 	id       uint16
 	known    bool // asked is a parsed query
 	reply    []byte
+	query    []byte
 }
 
 func parseQuery(b []byte) (question, uint16, bool) {
@@ -202,6 +204,10 @@ func (c *cachedConn) Write(b []byte) (int, error) {
 			// Reported like the timeout it repeats.
 			return 0, &net.OpError{Op: "write", Net: "udp", Err: os.ErrDeadlineExceeded}
 		}
+		if c.exchange != nil {
+			c.query = slices.Clone(b)
+			return len(b), nil
+		}
 	}
 	if c.conn == nil {
 		conn, err := c.dial(c.ctx)
@@ -221,6 +227,25 @@ func (c *cachedConn) Read(b []byte) (int, error) {
 		n := copy(b, c.reply)
 		c.reply = nil
 		return n, nil
+	}
+	if c.query != nil {
+		query := c.query
+		c.query = nil
+		ctx := c.ctx
+		if !c.deadline.IsZero() {
+			var cancel context.CancelFunc
+			ctx, cancel = context.WithDeadline(ctx, c.deadline)
+			defer cancel()
+		}
+		reply, err := c.exchange(ctx, query, c.asked, c.id)
+		if err == nil {
+			c.cache.store(c.asked, c.id, reply)
+			return copy(b, reply), nil
+		}
+		if errors.Is(err, context.DeadlineExceeded) {
+			c.cache.timedOut(c.asked, c.address)
+		}
+		return 0, err
 	}
 	if c.conn == nil {
 		return 0, net.ErrClosed

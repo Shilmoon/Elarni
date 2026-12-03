@@ -457,6 +457,13 @@ private val LocalReselect = compositionLocalOf { 0 }
     Column(Modifier.fillMaxWidth().padding(start = 24.dp, end = 24.dp, top = 8.dp, bottom = 12.dp), verticalArrangement = Arrangement.spacedBy(8.dp), horizontalAlignment = Alignment.CenterHorizontally) {
         freshness()
         val prefs = remember { activity.getSharedPreferences("ui", android.content.Context.MODE_PRIVATE) }
+        // Strict Private DNS sends apps' lookups to its provider over TLS, past the tunnel's DNS; hidden per provider.
+        var hiddenPrivateDns by remember { mutableStateOf(prefs.getStringSet("hiddenPrivateDns", emptySet()).orEmpty().toSet()) }
+        privateDnsNotice(state.connection, catalog.settings.optBoolean("xrayTunEnabled"), state.privateDnsHost, hiddenPrivateDns)?.let { host ->
+            HomeNotice(tr(R.string.private_dns_on, host), tr(R.string.private_dns_rule_notice),
+                tr(R.string.private_dns_open_settings) to { activity.networkSettings() },
+                tr(R.string.hide_2) to { hiddenPrivateDns = hiddenPrivateDns + host; prefs.edit().putStringSet("hiddenPrivateDns", hiddenPrivateDns).apply() })
+        }
         var loginNoticeHidden by remember { mutableStateOf(prefs.getBoolean("loginWarningDismissed", false)) }
         // With System VPN on, the proxy always needs a login; only local proxy mode can be open.
         if (!catalog.settings.optBoolean("xrayTunEnabled") && !catalog.settings.optBoolean("inboundAuthEnabled") && !loginNoticeHidden)

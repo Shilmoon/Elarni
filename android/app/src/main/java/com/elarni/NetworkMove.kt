@@ -178,7 +178,7 @@ class PathDecision(private val watch: NetworkWatch, val generation: Long) {
  *  capability updates such as signal strength that change nothing the app reads. Networks are their handles. Not
  *  thread-safe: callers serialize. */
 class NetworkWatch {
-    private class Seen(var capabilities: String? = null, var link: String? = null)
+    private class Seen(var capabilities: String? = null, var link: String? = null, var dns: String? = null)
     private val networks = HashMap<Long, Seen>()
     private var default: Long? = null
     private var selectedKnown = false
@@ -192,6 +192,11 @@ class NetworkWatch {
     /** Its addresses and routes read [signature]; true when they changed since its first reading. */
     fun link(network: Long, signature: String) = networks[network]?.let { seen ->
         (seen.link != null && seen.link != signature).also { seen.link = signature }
+    } == true
+    /** Its DNS servers and Private DNS read [signature] ([dnsSignature]); true when they changed since its first reading. No
+     *  change of the path: the core's sockets keep it, and only its resolver and the Private DNS notice follow. */
+    fun dns(network: Long, signature: String) = networks[network]?.let { seen ->
+        (seen.dns != null && seen.dns != signature).also { seen.dns = signature }
     } == true
     /** The network left; true when it was there. */
     fun lost(network: Long) = networks.remove(network) != null

@@ -36,6 +36,8 @@ data class AppState(
     /** Subscription updates the user started that have not ended; one runs a command for each subscription. */
     val updates: Int = 0,
     val connection: String = "disconnected",
+    /** The strict Private DNS provider apps ask instead of the tunnel's DNS while the core runs ([Engine.privateDnsHost]). */
+    val privateDnsHost: String? = null,
     /** Only [Repository.reported] sets it, to [eventError]; everything else only clears it. So while it is set it is the
      *  latest event's code, and [eventApps] are its apps. */
     val error: String? = null,
@@ -284,13 +286,14 @@ class Repository(private val app: ElarniApplication) {
     private fun publish(loading: Boolean = mutable.value.loading) {
         // The 2 s tick publishes too; an unchanged state must not re-parse the
         // catalog, recompose the UI or repost the tile and notification.
-        val signature = listOf(loading, edits, approval?.warning, automation.status, automation.whitelist, mutable.value.connection, mutable.value.trafficState).joinToString("\u0000")
+        val signature = listOf(loading, edits, approval?.warning, automation.status, automation.whitelist,
+            mutable.value.connection, mutable.value.trafficState, engine.privateDnsHost).joinToString("\u0000")
         if (signature == published) return
         published = signature
         // The core reads its log level as it records, so the saved one applies without a reconnect.
         runCatching { Native.call("setLogLevel", obj("level" to catalog.settings.string("logLevel", "warning"))) }
         val copy = if (copied == edits) mutable.value.catalog else catalog.data.copy().also { copied = edits }
-        mutable.update { it.copy(catalog = copy, loading = loading,
+        mutable.update { it.copy(catalog = copy, loading = loading, privateDnsHost = engine.privateDnsHost,
             approval = approval?.warning?.copy(), automationStatus = automation.status, whitelistMode = automation.whitelist) }
         app.refreshTile()
         Widgets.refresh(app, mutable.value)
@@ -1061,6 +1064,8 @@ class Repository(private val app: ElarniApplication) {
             } == true
         }
         val physical = engine.physical()
+        // The core's own lookups ask the network its sockets take now, whose DNS servers may have changed alone.
+        engine.updateResolver(physical, catalog.settings)
         val signature = "${physical?.networkHandle ?: 0}:" + networks.map { it.networkHandle }.sorted().joinToString(",")
         val available = networks.isNotEmpty()
         val path = automation.path
