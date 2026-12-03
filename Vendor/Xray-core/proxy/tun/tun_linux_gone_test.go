@@ -4,6 +4,7 @@ package tun
 
 import (
 	"context"
+	"errors"
 	"os"
 	"sync/atomic"
 	"testing"
@@ -25,9 +26,16 @@ func TestDeletedInterfaceEndsTheReading(t *testing.T) {
 		for _, waiting := range []bool{true, false} {
 			t.Run(name+map[bool]string{true: "/while reading", false: "/between reads"}[waiting], func(t *testing.T) {
 				const device = "elarnigone0"
-				fd, err := open(device, features)
+				// exclusive: an interface of that name that is there already is not taken over, and not deleted
+				fd, err := open(device, features|unix.IFF_TUN_EXCL)
 				if err != nil {
-					t.Skip("no tun to make: ", err)
+					// a system without a tun device, or a process that may not make one
+					for _, missing := range []error{unix.ENOENT, unix.ENODEV, unix.ENXIO, unix.EPERM, unix.EACCES} {
+						if errors.Is(err, missing) {
+							t.Skip("no tun to make: ", err)
+						}
+					}
+					t.Fatal("making the tun: ", err)
 				}
 				link, err := setup(device, 1500)
 				if err != nil {

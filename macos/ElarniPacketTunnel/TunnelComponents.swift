@@ -28,19 +28,20 @@ protocol XrayCore: AnyObject, Sendable {
   #endif
 }
 
-/// What the provider's monitor does with a core that no longer reports itself running. One whose TUN stopped
-/// reading says so while it still serves its proxy listeners and the connections it has, so it is stopped first;
-/// stopping one that ended changes nothing, and a stop that fails still leaves the failure shown. Then the running
-/// generation enters the failure state, which keeps the routes and the packets until recovery or Stop. A
-/// generation that a switch or Stop has taken over by then is left alone: its core is theirs. A switch waits for
-/// the monitor before it stops or starts a core, so this stop never meets the next core. True when it entered
-/// the failure state.
+/// What the provider's monitor does with a core that no longer reports itself running. The running generation
+/// enters the failure state first, in one step, which keeps the routes and the packets until recovery or Stop; a
+/// generation that a switch or Stop has taken over is left alone, as its core is theirs. Then the core is stopped:
+/// one whose TUN stopped reading says it no longer runs while it still serves its proxy listeners and the
+/// connections it has. Stopping one that ended changes nothing, and a stop that fails leaves the failure shown.
+/// A switch admitted during the stop begins in the failure, so one that fails before it commits restores the
+/// failure, not "connected" over the stopped core; one that commits waits for the monitor before it stops or starts
+/// a core, so this stop never meets the next core. True when it entered the failure state.
 enum ProviderCoreLoss {
   static func protect(core: XrayCore, lifecycle: ProviderLifecycleCoordinator,
                       generation: ProviderLifecycleGeneration) async -> Bool {
-    guard lifecycle.state == .running(generation) else { return false }
+    guard lifecycle.protectFailure(generation) else { return false }
     try? await core.stop()
-    return lifecycle.protectFailure(generation)
+    return true
   }
 }
 
