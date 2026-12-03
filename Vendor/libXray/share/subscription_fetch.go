@@ -782,10 +782,13 @@ func fetchResourceAttempt(ctx context.Context, request SubscriptionFetchRequest,
 		var content any = string(body)
 		if binaryBody {
 			content = body
-		} else {
-			applySubscriptionBodyMetadata(headers, response.Header, string(body))
 		}
 		result := map[string]any{"body": content, "url": u.String(), "headers": headers, "approvedChain": chain, "usedOverrides": custom}
+		if !binaryBody {
+			if filled := applySubscriptionBodyMetadata(headers, response.Header, string(body)); len(filled) > 0 {
+				result["bodyMetadata"] = filled
+			}
+		}
 		if destination != "" {
 			delete(result, "body")
 			result["bytes"] = size
@@ -800,16 +803,24 @@ func fetchResourceAttempt(ctx context.Context, request SubscriptionFetchRequest,
 	return nil, errors.New("fetch_failed")
 }
 
-// All subscription clients consume this same response. Fill absent metadata
-// headers from the feed; display text and links still go through the clients'
-// normal decoding and validation. Routing and migration hints have their own rules.
-func applySubscriptionBodyMetadata(headers map[string]string, response http.Header, body string) {
-	input, err := NormalizeClientInput(body)
-	if err != nil {
-		return
+// All subscription clients consume this same response. Fill absent metadata headers from
+// the feed's own lines and return their keys, sorted, so a client can tell them from headers
+// the provider sent (Apple asks only the latter for account info, and lets that info win over
+// them). Display text and links still go through the clients' normal decoding and validation.
+// Only unindented lines count: an indented one may be part of a YAML value, such as a Clash
+// server name. A base64 feed has no '#', so it is decoded once; plain text is read as it is.
+func applySubscriptionBodyMetadata(headers map[string]string, response http.Header, body string) []string {
+	text := strings.TrimPrefix(body, "\ufeff")
+	if !strings.Contains(text, "#") {
+		decoded, err := decodeBase64Text(text)
+		if err != nil || !strings.Contains(decoded, "#") || !utf8.ValidString(decoded) {
+			return nil
+		}
+		text = strings.TrimPrefix(decoded, "\ufeff")
 	}
-	for line := range strings.SplitSeq(input.Text, "\n") {
-		comment, ok := strings.CutPrefix(strings.TrimSpace(line), "#")
+	var filled []string
+	for line := range strings.SplitSeq(text, "\n") {
+		comment, ok := strings.CutPrefix(strings.TrimRight(line, " \t\r"), "#")
 		if !ok {
 			continue
 		}
@@ -830,9 +841,12 @@ func applySubscriptionBodyMetadata(headers map[string]string, response http.Head
 		if len(value) > 0 && len(value) <= 16*1024 && strings.IndexFunc(value, unicode.IsControl) == -1 {
 			if _, present := headers[key]; !present {
 				headers[key] = value
+				filled = append(filled, key)
 			}
 		}
 	}
+	slices.Sort(filled)
+	return filled
 }
 
 // happEncrypted reports a feed that Happ decrypts: an Encrypt-Tag header and a key parameter in

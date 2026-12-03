@@ -24,6 +24,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"strconv"
 	"strings"
@@ -728,7 +729,53 @@ func TestSubscriptionMetadataFallsBackToBodyComments(t *testing.T) {
 					t.Errorf("%s = %q, want %q", key, got, want)
 				}
 			}
+			// Apple asks a provider that sent metadata headers for its account info; a static
+			// file's own lines must not start that request, so the reply names them.
+			if got, want := response["bodyMetadata"], []string{"profile-title", "profile-update-interval", "subscription-userinfo"}; !reflect.DeepEqual(got, want) {
+				t.Errorf("bodyMetadata = %v, want %v", got, want)
+			}
 		})
+	}
+}
+
+func TestSubscriptionBodyMetadataReadsOnlyFeedLevelComments(t *testing.T) {
+	// A Clash server named by a block scalar whose text looks like a feed comment.
+	body := "proxies:\n  - name: |-\n      #profile-title: Server A\n    type: ss\n" +
+		"#announce: News\n"
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = io.WriteString(w, body)
+	}))
+	defer server.Close()
+	value, err := FetchSubscription(context.Background(), SubscriptionFetchRequest{
+		URL: server.URL, ApprovedChain: []string{approvalFingerprint(server.URL, []string{"cleartext_http", "loopback_target"})},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	response := value.(map[string]any)
+	headers := response["headers"].(map[string]string)
+	if _, present := headers["profile-title"]; present || headers["announce"] != "News" {
+		t.Fatalf("headers = %v, want only the unindented announce", headers)
+	}
+	if got := response["bodyMetadata"]; !reflect.DeepEqual(got, []string{"announce"}) {
+		t.Fatalf("bodyMetadata = %v", got)
+	}
+}
+
+func TestSubscriptionWithoutBodyMetadataNamesNone(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Announce", "Header announcement")
+		_, _ = io.WriteString(w, "vless://00000000-0000-0000-0000-000000000000@127.0.0.1:1?security=none#A\n")
+	}))
+	defer server.Close()
+	value, err := FetchSubscription(context.Background(), SubscriptionFetchRequest{
+		URL: server.URL, ApprovedChain: []string{approvalFingerprint(server.URL, []string{"cleartext_http", "loopback_target"})},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, present := value.(map[string]any)["bodyMetadata"]; present {
+		t.Fatalf("bodyMetadata = %v, want none", got)
 	}
 }
 
