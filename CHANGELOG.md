@@ -42,6 +42,12 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
   network instead of sending into the lost one until they time out, and a direct UDP flow (a call,
   a game) starts again on the new adapter with its next packet. A connection on an adapter that
   still works stays where it is.
+- Windows and Linux: the connection now notices a new router or a new address on the same Wi-Fi or
+  cable, and a network that dropped and came back within a second, also with the system proxy
+  instead of the VPN; it used to notice only a move to another adapter, and with the system proxy
+  nothing at all. A check that failed while the network changed no longer counts toward restarting
+  the connection, so a network change cannot restart a working one, while a server that stopped
+  still does.
 
 ## 0.6.6 - 2026-11-30
 

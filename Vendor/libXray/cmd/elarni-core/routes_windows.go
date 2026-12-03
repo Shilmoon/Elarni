@@ -43,10 +43,9 @@ type physicalNetworkCache struct {
 	snapshot   atomic.Pointer[physicalNetworkSnapshot]
 	dirty      atomic.Bool
 	refreshing atomic.Bool
-	resumed    atomic.Bool
-	changes    atomic.Uint64 // route and adapter notifications so far
+	pathEvents // route, adapter and address notifications
 	load       func() (*physicalNetworkSnapshot, error)
-	wake       chan struct{}
+	readPath   func(indexes *[2]uint32) windowsPath // readWindowsPath unless a test reads its own
 }
 
 var physicalNetwork physicalNetworkCache
@@ -134,32 +133,45 @@ func bindPhysicalRoutes() error {
 		}}
 		xnet.DefaultResolver = net.DefaultResolver
 		physicalNetwork.wake = make(chan struct{}, 1)
-		go physicalNetwork.watchDefaults(physicalNetwork.defaults(), time.Second, internet.SocketPathChanged)
-		// Notifications only invalidate; no enumeration, socket work or unregister
-		// inside callbacks. Both registrations belong to this helper process.
-		_, routeErr := winipcfg.RegisterRouteChangeCallback(func(winipcfg.MibNotificationType, *winipcfg.MibIPforwardRow2) { physicalNetwork.invalidate() })
-		_, ifaceErr := winipcfg.RegisterInterfaceChangeCallback(func(winipcfg.MibNotificationType, *winipcfg.MibIPInterfaceRow) { physicalNetwork.invalidate() })
+		physicalNetwork.watch(nil, windowsPathSubscriptions(), defaultPathTiming, internet.SocketPathChanged, func(err error) {
+			if flightrecorder.Enabled() {
+				flightrecorder.Record(flightrecorder.Event{Name: "windows_network_watch", Code: probe.Code(err)})
+			}
+		})
 		physicalNetwork.dirty.Store(true)
-		if flightrecorder.Enabled() {
-			flightrecorder.Record(flightrecorder.Event{Name: "windows_network_watch", Code: probe.Code(errors.Join(routeErr, ifaceErr))})
-		}
 	})
 	return nil
 }
 
-func (c *physicalNetworkCache) invalidate() {
-	c.changes.Add(1)
-	c.dirty.Store(true)
-	select {
-	case c.wake <- struct{}{}:
-	default:
+// watch starts the watcher of the helper's default paths and keeps its registrations up until stop
+// closes (nil: for the life of the process); wait returns once each loop it started has ended.
+// Notifications only invalidate and record; no enumeration, socket work or unregister inside
+// callbacks. Each registration that fails is retried on its own while the watcher polls: they
+// count as down before the watcher starts, so it polls from its first wait. The first sample is
+// taken before subscribing; each registration reconciles it once it is up.
+func (c *physicalNetworkCache) watch(stop <-chan struct{}, subscriptions []pathSubscribe, timing pathTiming, moved func(), failed func(error)) (wait func()) {
+	c.down.Add(int32(len(subscriptions)))
+	var loops sync.WaitGroup
+	start := c.defaultPath()
+	loops.Go(func() { watchPath(&c.pathEvents, stop, start, timing.settle, timing.poll, c.defaultPath, moved) })
+	for _, subscribe := range subscriptions {
+		loops.Go(func() { keepSubscribed(&c.pathEvents, stop, subscribe, c.changed, timing.backoff, failed) })
 	}
+	return loops.Wait
 }
+
+// changed records a notification: a loss when it took away a default route or an address.
+func (c *physicalNetworkCache) changed(change pathChange) {
+	c.dirty.Store(true)
+	c.record(change)
+}
+
+func (c *physicalNetworkCache) invalidate() { c.changed(pathChange{}) }
 
 // resume reopens long-lived sockets after a sleep even when the routes look the same.
 func (c *physicalNetworkCache) resume() {
-	c.resumed.Store(true)
-	c.invalidate()
+	c.dirty.Store(true)
+	c.pathEvents.resume()
 }
 
 // The interfaces of the IPv4 and IPv6 default routes, read now.
@@ -173,10 +185,24 @@ func (c *physicalNetworkCache) defaults() (indexes [2]uint32) {
 	return indexes
 }
 
+// The IPv4 and IPv6 default paths, read now: each one's physical interface, next hop and that
+// interface's addresses. The snapshot is refreshed on the way, and the interfaces published for the
+// notifications that follow.
+func (c *physicalNetworkCache) defaultPath() windowsPath {
+	indexes := c.defaults()
+	read := c.readPath
+	if read == nil {
+		read = readWindowsPath
+	}
+	path := read(&indexes)
+	c.publish(windowsPathScope(path))
+	return path
+}
+
 // Sockets keep the interface they were bound to, so long-lived ones reopen or
-// verify themselves through moved when a default route changes interface.
-func (c *physicalNetworkCache) watchDefaults(last [2]uint32, settle time.Duration, moved func()) {
-	watchSocketPath(c.wake, &c.resumed, last, settle, c.defaults, moved)
+// verify themselves through moved when a default path changes or was lost meanwhile.
+func (c *physicalNetworkCache) watchDefaults(last windowsPath, settle time.Duration, moved func()) {
+	watchPath(&c.pathEvents, nil, last, settle, defaultPathTiming.poll, c.defaultPath, moved)
 }
 
 var queryUnbiasedInterruptTime = windows.NewLazySystemDLL("kernel32.dll").NewProc("QueryUnbiasedInterruptTime")

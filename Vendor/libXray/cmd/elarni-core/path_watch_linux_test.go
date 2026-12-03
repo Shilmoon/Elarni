@@ -1,0 +1,308 @@
+//go:build linux
+
+package main
+
+import (
+	"net"
+	"reflect"
+	"runtime"
+	"testing"
+	"time"
+
+	"github.com/vishvananda/netlink"
+	"golang.org/x/sys/unix"
+)
+
+// Each notification only records what it says: a default route or an address that went away is a
+// loss, with its routing table or its link.
+func TestLinuxNotificationsRecordLosses(t *testing.T) {
+	prefix := func(text string) *net.IPNet {
+		_, network, err := net.ParseCIDR(text)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return network
+	}
+	for _, test := range []struct {
+		kind uint16
+		dst  *net.IPNet
+		loss bool
+	}{
+		{unix.RTM_DELROUTE, nil, true},
+		{unix.RTM_DELROUTE, prefix("0.0.0.0/0"), true},
+		{unix.RTM_DELROUTE, prefix("::/0"), true},
+		{unix.RTM_DELROUTE, prefix("192.168.1.0/24"), false},
+		{unix.RTM_DELROUTE, prefix("203.0.113.7/32"), false}, // a route to one server is not watched
+		{unix.RTM_NEWROUTE, nil, false},
+		{unix.RTM_NEWROUTE, prefix("0.0.0.0/0"), false},
+	} {
+		update := netlink.RouteUpdate{Type: test.kind, Route: netlink.Route{Dst: test.dst, Table: 1234, LinkIndex: 5}}
+		want := pathChange{loss: test.loss}
+		if test.loss {
+			want.table, want.interfaces = 1234, []uint32{5}
+		}
+		if got := linuxRouteLoss(update); !reflect.DeepEqual(got, want) {
+			t.Errorf("route %d %v: %+v, want %+v", test.kind, test.dst, got, want)
+		}
+	}
+	// Review 3, finding 41: a multipath default names the link of each next hop; one without any
+	// link counts on any path.
+	multipath := netlink.RouteUpdate{Type: unix.RTM_DELROUTE, Route: netlink.Route{Table: 254, MultiPath: []*netlink.NexthopInfo{{LinkIndex: 3}, {LinkIndex: 4}}}}
+	if got, want := linuxRouteLoss(multipath), (pathChange{loss: true, table: 254, interfaces: []uint32{3, 4}}); !reflect.DeepEqual(got, want) {
+		t.Errorf("a multipath default: %+v, want %+v", got, want)
+	}
+	unlinked := netlink.RouteUpdate{Type: unix.RTM_DELROUTE, Route: netlink.Route{Table: 254}}
+	if got, want := linuxRouteLoss(unlinked), (pathChange{loss: true, table: 254}); !reflect.DeepEqual(got, want) {
+		t.Errorf("a default without a link: %+v, want %+v", got, want)
+	}
+	if got := linuxAddressLoss(netlink.AddrUpdate{LinkIndex: 7, NewAddr: false}); !reflect.DeepEqual(got, pathChange{loss: true, interfaces: []uint32{7}}) {
+		t.Errorf("a deleted address: %+v, want a loss on link 7", got)
+	}
+	if got := linuxAddressLoss(netlink.AddrUpdate{LinkIndex: 7, NewAddr: true}); !reflect.DeepEqual(got, pathChange{}) {
+		t.Errorf("an added address: %+v, want no loss", got)
+	}
+}
+
+// Review 2, finding 18: an address deleted on a link the path does not use, or a default route
+// deleted in a table its lookup does not consult, is no loss of it; one of its link, or of the main
+// table or the table its lookup answered from, is.
+func TestLinuxLossesCountOnThePathOnly(t *testing.T) {
+	scope := linuxPathScope([2]linuxRoute{{2, "192.0.2.1", "192.0.2.10", 100}, {}})
+	deletedAddress := func(link int) pathChange { return linuxAddressLoss(netlink.AddrUpdate{LinkIndex: link}) }
+	deletedDefault := func(table int) pathChange {
+		return linuxRouteLoss(netlink.RouteUpdate{Type: unix.RTM_DELROUTE, Route: netlink.Route{Table: table}})
+	}
+	// One link is the route's own; more are a multipath route's next hops.
+	deletedDefaultOn := func(table int, links ...int) pathChange {
+		route := netlink.Route{Table: table}
+		if len(links) == 1 {
+			route.LinkIndex = links[0]
+		} else {
+			for _, link := range links {
+				route.MultiPath = append(route.MultiPath, &netlink.NexthopInfo{LinkIndex: link})
+			}
+		}
+		return linuxRouteLoss(netlink.RouteUpdate{Type: unix.RTM_DELROUTE, Route: route})
+	}
+	for _, test := range []struct {
+		name   string
+		change pathChange
+		lost   bool
+	}{
+		{"an address of the path's link", deletedAddress(2), true},
+		{"an address of another link", deletedAddress(3), false},
+		{"the main table's default route", deletedDefault(unix.RT_TABLE_MAIN), true},
+		{"the default route of the table the lookup answered from", deletedDefault(100), true},
+		{"another table's default route", deletedDefault(200), false},
+		// Review 3, finding 41: a default in the path's table counts only on the path's link.
+		{"the main table's default on the path's link", deletedDefaultOn(unix.RT_TABLE_MAIN, 2), true},
+		{"the main table's standby default on another link", deletedDefaultOn(unix.RT_TABLE_MAIN, 3), false},
+		{"a multipath default with a next hop on the path's link", deletedDefaultOn(unix.RT_TABLE_MAIN, 3, 2), true},
+		{"a multipath default on other links", deletedDefaultOn(unix.RT_TABLE_MAIN, 3, 4), false},
+		{"another table's default on the path's link", deletedDefaultOn(200, 2), false},
+	} {
+		if got := scope.lost(test.change); got != test.lost {
+			t.Errorf("%s: lost %t, want %t", test.name, got, test.lost)
+		}
+	}
+}
+
+// linuxPathNamespace moves the test's thread into a private network namespace, which needs root
+// (without it the test skips), with a dummy link per name and address given. It returns the
+// namespace and each link's index. The namespaced thread is never unlocked, so Go discards it
+// with the test.
+func linuxPathNamespace(t *testing.T, links map[string]string) (namespace int, index map[string]int) {
+	t.Helper()
+	runtime.LockOSThread()
+	if err := unix.Unshare(unix.CLONE_NEWNET); err != nil {
+		t.Skip("a private network namespace needs root:", err)
+	}
+	namespace, err := unix.Open("/proc/thread-self/ns/net", unix.O_RDONLY|unix.O_CLOEXEC, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { unix.Close(namespace) })
+	index = map[string]int{}
+	for name, address := range links {
+		attrs := netlink.NewLinkAttrs()
+		attrs.Name = name
+		if err := netlink.LinkAdd(&netlink.Dummy{LinkAttrs: attrs}); err != nil {
+			t.Fatal(name, err)
+		}
+		link, err := netlink.LinkByName(name)
+		if err != nil {
+			t.Fatal(name, err)
+		}
+		parsed, err := netlink.ParseAddr(address)
+		if err != nil || netlink.AddrAdd(link, parsed) != nil || netlink.LinkSetUp(link) != nil {
+			t.Fatal(name, address, err)
+		}
+		index[name] = link.Attrs().Index
+	}
+	return namespace, index
+}
+
+// observeLinuxPathIn runs the proxy core's path watcher in the namespace: its sample, scope and
+// subscriptions as proxyPathWatch has them, on a thread that entered the namespace (another
+// goroutine's thread is outside it). The settle is long enough that a route deleted and added
+// back at once is read as the path it started with.
+func observeLinuxPathIn(t *testing.T, namespace int, settle time.Duration) (moves chan struct{}, events *pathEvents) {
+	t.Helper()
+	moves, events = make(chan struct{}, 16), newPathEvents()
+	done, ready, ended := make(chan struct{}), make(chan error, 1), make(chan struct{})
+	go func() {
+		defer close(ended)
+		runtime.LockOSThread() // never unlocked: the thread ends with this goroutine
+		if err := unix.Setns(namespace, unix.CLONE_NEWNET); err != nil {
+			ready <- err
+			return
+		}
+		read := func() [2]linuxRoute {
+			path := linuxPhysicalPath(0)
+			events.publish(linuxPathScope(path))
+			return path
+		}
+		start := read()
+		// Each netlink socket belongs to the namespace of the thread that opens it.
+		for _, subscribe := range linuxPathSubscriptions(nil) {
+			_, cancel, err := subscribe(events.record)
+			if err != nil {
+				ready <- err
+				return
+			}
+			defer cancel()
+		}
+		ready <- nil
+		watchPath(events, done, start, settle, time.Hour, read, func() { moves <- struct{}{} })
+	}()
+	if err := <-ready; err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		close(done)
+		<-ended
+	})
+	return moves, events
+}
+
+// heard waits until the watcher has heard count notifications in all.
+func heard(t *testing.T, events *pathEvents, count uint64) {
+	t.Helper()
+	for deadline := time.Now().Add(5 * time.Second); events.changes.Load() < count; time.Sleep(time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatalf("heard %d notifications, want %d", events.changes.Load(), count)
+		}
+	}
+}
+
+func linuxDefaultVia(t *testing.T, link int, gateway string, metric int) *netlink.Route {
+	t.Helper()
+	_, all, _ := net.ParseCIDR("0.0.0.0/0")
+	return &netlink.Route{LinkIndex: link, Dst: all, Gw: net.ParseIP(gateway), Priority: metric}
+}
+
+// Review 3, finding 41: withdrawing the standby default (metric 20 on another link, beside the
+// active metric 10 in the same table) and its address leaves the path as it was; withdrawing the
+// active default and restoring it before the watcher reads moves it.
+func TestLinuxStandbyDefaultWithdrawalMovesNothingInANamespace(t *testing.T) {
+	namespace, links := linuxPathNamespace(t, map[string]string{"eth8": "10.97.0.10/24", "eth9": "10.98.0.10/24"})
+	active := linuxDefaultVia(t, links["eth8"], "10.97.0.1", 10)
+	standby := linuxDefaultVia(t, links["eth9"], "10.98.0.1", 20)
+	for _, route := range []*netlink.Route{active, standby} {
+		if err := netlink.RouteAdd(route); err != nil {
+			t.Fatal(route, err)
+		}
+	}
+	const settle = 300 * time.Millisecond
+	moves, events := observeLinuxPathIn(t, namespace, settle)
+	if path := linuxPhysicalPath(0); path[0].link != links["eth8"] {
+		t.Fatalf("the path %+v is not on the active link %d", path, links["eth8"])
+	}
+	seen := events.changes.Load()
+	if err := netlink.RouteDel(standby); err != nil {
+		t.Fatal(err)
+	}
+	eth9, _ := netlink.LinkByIndex(links["eth9"])
+	address, _ := netlink.ParseAddr("10.98.0.10/24")
+	if err := netlink.AddrDel(eth9, address); err != nil {
+		t.Fatal(err)
+	}
+	heard(t, events, seen+2)
+	select {
+	case <-moves:
+		t.Fatal("withdrawing the standby default and its address moved the path on the active link")
+	case <-time.After(settle + 500*time.Millisecond):
+	}
+	if err := netlink.RouteDel(active); err != nil {
+		t.Fatal(err)
+	}
+	if err := netlink.RouteAdd(active); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-moves:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the active default withdrawn and restored did not move the path")
+	}
+	select {
+	case <-moves:
+		t.Fatal("one withdrawal moved the path twice")
+	case <-time.After(settle + 500*time.Millisecond):
+	}
+}
+
+// Review 3, finding 42: under a route that filters the documentation prefix the path is sampled
+// toward (unreachable 192.0.2.0/24), a default gateway changed in place still moves the path;
+// the filter changed under the same default does not.
+func TestLinuxPathUnderAFilteredSampleAddressFollowsTheDefaultInANamespace(t *testing.T) {
+	namespace, links := linuxPathNamespace(t, map[string]string{"eth8": "10.97.0.10/24"})
+	if err := netlink.RouteAdd(linuxDefaultVia(t, links["eth8"], "10.97.0.1", 10)); err != nil {
+		t.Fatal(err)
+	}
+	_, documentation, _ := net.ParseCIDR("192.0.2.0/24")
+	filter := &netlink.Route{Dst: documentation, Type: unix.RTN_UNREACHABLE}
+	if err := netlink.RouteAdd(filter); err != nil {
+		t.Fatal(err)
+	}
+	const settle = 100 * time.Millisecond
+	moves, events := observeLinuxPathIn(t, namespace, settle)
+	if err := netlink.RouteReplace(linuxDefaultVia(t, links["eth8"], "10.97.0.2", 10)); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-moves:
+	case <-time.After(5 * time.Second):
+		t.Fatal("a default gateway changed in place under the filter did not move the path")
+	}
+	select {
+	case <-moves:
+		t.Fatal("one gateway change moved the path twice")
+	case <-time.After(settle + 500*time.Millisecond):
+	}
+	seen := events.changes.Load()
+	filter.Type = unix.RTN_PROHIBIT
+	if err := netlink.RouteReplace(filter); err != nil {
+		t.Fatal(err)
+	}
+	heard(t, events, seen+1)
+	select {
+	case <-moves:
+		t.Fatal("the filter changed under the same default moved the path")
+	case <-time.After(settle + 500*time.Millisecond):
+	}
+}
+
+// The proxy core runs as the user: its route and address subscriptions need no privilege, and end with it.
+func TestLinuxPathSubscriptionsOpenAndEnd(t *testing.T) {
+	for i, subscribe := range linuxPathSubscriptions(nil) {
+		ended, cancel, err := subscribe(func(pathChange) {})
+		if err != nil {
+			t.Fatalf("subscription %d: %v", i, err)
+		}
+		cancel()
+		<-ended
+	}
+	if path := linuxPhysicalPath(0); path[0].link == 0 && path[1].link == 0 {
+		t.Log("this machine has no default route")
+	}
+}

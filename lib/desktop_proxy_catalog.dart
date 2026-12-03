@@ -276,6 +276,10 @@ extension _ProxyCatalog on DesktopProxy {
     // Failover: the server to start instead of one that failed to start or
     // verify, or null to roll back.
     String? Function(Object error)? next,
+    // An automatic change: the automation epoch its check ran in. A path
+    // change or sleep since then moves it, and the change then stops before
+    // it touches the running core.
+    int? automationEpoch,
   }) async {
     _checkGeneration(await _interruptManualProbes());
     if (_operation != null || {'connecting', 'disconnecting'}.contains(_state))
@@ -406,6 +410,11 @@ extension _ProxyCatalog on DesktopProxy {
         final hold =
             candidate.selected != null && candidate.settings.xrayTunEnabled;
         Future<void> stop() async {
+          // The configuration work and the journal save above yield: a check
+          // that a path change has since made stale must not stop a core
+          // that may work on the new path.
+          if (!runtimeChanged && automationEpoch != null)
+            _checkAutomation(automationEpoch, failover: false);
           runtimeChanged = true;
           // The exit of a deliberately stopped core is not a connection failure.
           if (_state == 'connected') _state = 'connecting';
