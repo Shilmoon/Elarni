@@ -33,6 +33,9 @@ and `output.log`. [docs/TESTING.md](docs/TESTING.md) lists each suite.
   before committing, and never switch branches or reset files you did not change. Work in a
   git worktree inside the session's folder (for example `claude -w`), one per task, removed
   when its pull request merges.
+- Local check runs share machine-wide slots, one per 16 GB of memory (`ELARNI_CHECK_SLOTS` sets
+  the number, 0 for no limit): `check-changed` or a check started alone waits, printing which runs
+  hold them, and its own checks run side by side inside its slot.
 - `scripts/check-linux-container` (Linux CI in a warm Ubuntu 22.04 container, local Docker or
   `--host`) and `scripts/check-mac --host` (a kept workspace on a Mac) run one at a time per
   host: a second run is refused, not queued (only a CI job waits, up to 45 minutes, for a manual
