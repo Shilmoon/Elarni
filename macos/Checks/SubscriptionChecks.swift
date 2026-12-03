@@ -124,12 +124,14 @@ struct SubscriptionChecks {
       try expect(key(["protocol": "vless", "settings": ["address": "192.0.2.3"]]) == nil, "a plain server got an SNI key")
       try expect(key(["protocol": "shadowquic", "settings": ["address": "192.0.2.4", "port": 443, "serverName": "Cover.Example"]]) == "cover.example",
         "ShadowQUIC's server name is not the probe key")
-      var lanes = ProbeLanes(Array(0..<8)) { $0 < 6 ? "shared" : "other" }
-      var started: [Int] = []
-      while let next = lanes.next() { started.append(next.item) }
-      try expect(started == [0, 1, 6, 7], "more than two probes shared one SNI")
-      lanes.finish("shared")
-      try expect(lanes.next()?.item == 2 && lanes.next() == nil, "a finished probe did not free its SNI")
+      var lanes = ProbeLanes(Array(0..<8)) { [$0 < 6 ? "shared" : "other", "sni\($0)"] }
+      let first = lanes.next(at: 0)
+      try expect(first?.item == 0 && lanes.next(at: 0)?.item == 6, "unrelated addresses did not start together")
+      try expect(lanes.next(at: 0.499) == nil && lanes.nextStart() == 0.5, "shared address started early")
+      try expect(lanes.next(at: 0.5)?.item == 1 && lanes.next(at: 0.5)?.item == 7, "second probes did not start")
+      try expect(lanes.next(at: 1) == nil, "three probes shared one address")
+      lanes.finish(first!.keys)
+      try expect(lanes.next(at: 1)?.item == 2 && lanes.next(at: 1) == nil, "a finished probe did not free its address")
     }
     try check("an undecodable base64 profile title is not shown") {
       try expect(decodedProfileTitle("base64:%%%") == nil, "the raw base64 header became the provider name")

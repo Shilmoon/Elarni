@@ -56,27 +56,51 @@ extension _ProxyProbes on DesktopProxy {
     if (id is! String || catalog.node(id)['format'] != 'xrayProfile')
       throw desktopError('invalid_profile');
     final timeout = args['timeout']! as int;
+    // A sampled probe's warm-up and each sample keep the timeout; the core
+    // bounds the whole probe by their sum.
+    final budget = DesktopAutomation.probeSeconds(
+      timeout,
+      args['samples'] as int? ?? 0,
+    );
+    final active =
+        _state == 'connected' &&
+        id == catalog.selected &&
+        {'proxy', 'activeProxy'}.contains(protocol);
     if (automatic) {
       // TSPU freezes an SNI after more than 3 handshakes under ~50 ms apart.
       // A near server's probe can end sooner, so starts 50 ms apart keep any
       // 50 ms window to two even when one dial takes up to 50 ms longer than
       // the next (40 ms let two handshakes 46 ms apart through on loaded CI).
-      final wait = _lastAutomaticProbe + 50 - _clock.elapsedMilliseconds;
-      if (wait > 0) await Future<void>.delayed(Duration(milliseconds: wait));
-      _lastAutomaticProbe = _clock.elapsedMilliseconds;
+      final lanes = active
+          ? const <String>{}
+          : DesktopCatalog.probeLanes(catalog.node(id));
+      for (;;) {
+        _checkGeneration(generation);
+        final now = _clock.elapsedMilliseconds;
+        _automaticProbeStarts.removeWhere((_, start) => now - start >= 500);
+        var nextStart = _lastAutomaticProbe + 50;
+        for (final key in lanes) {
+          final start = _automaticProbeStarts[key];
+          if (start != null && nextStart < start + 500) nextStart = start + 500;
+        }
+        if (nextStart <= now) {
+          _lastAutomaticProbe = now;
+          for (final key in lanes) {
+            _automaticProbeStarts[key] = now;
+          }
+          break;
+        }
+        await Future<void>.delayed(Duration(milliseconds: nextStart - now));
+      }
     }
     final clock = Stopwatch()..start();
     Duration timeLeft() {
       _checkGeneration(generation);
-      final remaining = Duration(seconds: timeout) - clock.elapsed;
+      final remaining = Duration(seconds: budget) - clock.elapsed;
       if (remaining <= Duration.zero) throw desktopError('ping_failed');
       return remaining;
     }
 
-    final active =
-        _state == 'connected' &&
-        id == catalog.selected &&
-        {'proxy', 'activeProxy'}.contains(protocol);
     // Xray's userspace ICMP echo does not measure the remote endpoint.
     if (protocol == 'icmp' &&
         _state == 'connected' &&
@@ -144,6 +168,7 @@ extension _ProxyProbes on DesktopProxy {
                     ])
             key: args[key],
           if (args['trace'] == true) 'trace': true,
+          if (args['samples'] case final int samples) 'samples': samples,
           if (transfer) 'transfer': true,
         };
         // Only-listed mode sends the probe process direct, so it uses the proxy listener.
@@ -205,7 +230,7 @@ extension _ProxyProbes on DesktopProxy {
         final response = await _native(
           'ping',
           payload,
-          timeout: automatic ? Duration(seconds: timeout + 5) : timeLeft(),
+          timeout: automatic ? Duration(seconds: budget + 5) : timeLeft(),
         );
         latency = response['delay']! as int;
         if (latency < 0) throw desktopError('ping_failed');

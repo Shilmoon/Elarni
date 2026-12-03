@@ -704,32 +704,46 @@ extension _HomeController on _ElarniHomeState {
       }
       _pingPending.addAll(nodeIds);
     });
-    // TSPU freezes an SNI after more than 3 near-simultaneous handshakes, so
-    // at most two probes share one at a time.
-    final queues = <String, List<String>>{};
-    for (final id in nodeIds) {
-      (queues[_findNode(id)?.probeKey ?? id] ??= []).add(id);
-    }
+    // Cap concurrent probes and space starts that share a name or address.
+    final queues = {
+      for (final id in nodeIds)
+        id: {
+          if (_findNode(id)?.probeKey case final key?) key,
+          if (_findNode(id)?.probeAddress case final address?) address,
+        },
+    };
     final busy = <String, int>{};
+    final startTimers = <String, Timer>{};
     var needsDisconnect = false;
     Completer<void>? freed;
+    void wakeWorkers() {
+      final released = freed;
+      freed = null;
+      released?.complete();
+    }
+
     Future<void> worker() async {
       while (mounted && run == _pingRun && queues.isNotEmpty) {
-        String? key;
-        for (final candidate in queues.keys) {
-          if ((busy[candidate] ?? 0) < 2) {
-            key = candidate;
-            break;
-          }
-        }
-        if (key == null) {
+        final next = queues.entries
+            .where(
+              (candidate) => candidate.value.every(
+                (key) => (busy[key] ?? 0) < 2 && !startTimers.containsKey(key),
+              ),
+            )
+            .firstOrNull;
+        if (next == null) {
           await (freed ??= Completer<void>()).future;
           continue;
         }
-        final waiting = queues[key]!;
-        final nodeId = waiting.removeAt(0);
-        if (waiting.isEmpty) queues.remove(key);
-        busy[key] = (busy[key] ?? 0) + 1;
+        final nodeId = next.key;
+        final lanes = queues.remove(nodeId)!;
+        for (final key in lanes) {
+          busy[key] = (busy[key] ?? 0) + 1;
+          startTimers[key] = Timer(const Duration(milliseconds: 500), () {
+            startTimers.remove(key);
+            wakeWorkers();
+          });
+        }
         final bound = _pingTimeout.clamp(5, 7);
         final watch = Stopwatch()..start();
         try {
@@ -765,10 +779,10 @@ extension _HomeController on _ElarniHomeState {
             });
           }
         } finally {
-          busy[key] = busy[key]! - 1;
-          final released = freed;
-          freed = null;
-          released?.complete();
+          for (final key in lanes) {
+            busy[key] = busy[key]! - 1;
+          }
+          wakeWorkers();
           if (mounted && run == _pingRun) {
             _set(() => _pingPending.remove(nodeId));
           }
@@ -817,6 +831,9 @@ extension _HomeController on _ElarniHomeState {
         });
       }
     } finally {
+      for (final timer in startTimers.values) {
+        timer.cancel();
+      }
       if (mounted) {
         _set(() => _pinging = _pingCancelled = false);
         _pingQueuedServers();

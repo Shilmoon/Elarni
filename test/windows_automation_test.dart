@@ -4,6 +4,22 @@ import 'package:elarni/desktop_catalog.dart';
 
 void main() {
   test(
+    'a sampled probe keeps the timeout for its warm-up and each sample, and starts only when it fits',
+    () {
+      // One probe of a lowest-latency round times three samples after a
+      // warm-up; three probes used to give each request its own timeout.
+      expect(DesktopAutomation.roundSamples, 3);
+      expect(DesktopAutomation.probeSeconds(5, 0), 5);
+      expect(DesktopAutomation.probeSeconds(5, 3), 20);
+      expect(DesktopAutomation.probeSeconds(2, 3), 8);
+      expect(DesktopAutomation.sampledProbeFits(40, 60, 5), true);
+      expect(DesktopAutomation.sampledProbeFits(40.5, 60, 5), false);
+      // Five seconds left fit a single probe, never a sampled one.
+      expect(DesktopAutomation.sampledProbeFits(55, 60, 5), false);
+    },
+  );
+
+  test(
     'unattended retry waits past the SNI freeze, longer each time, and honors manual stop',
     () {
       final policy = DesktopAutomation({'attempts': 6})..intent = true;

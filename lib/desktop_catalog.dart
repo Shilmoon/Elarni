@@ -808,7 +808,28 @@ final class DesktopCatalog {
           ? 'TLS'
           : display(stream['security']) ?? (wireguard ? 'encrypted' : 'none'),
       'probeKey': _probeKey(outbounds),
+      'probeAddress': _probeAddress(outbounds),
     };
+  }
+
+  static Set<String> probeLanes(CatalogMap node) {
+    final outbounds = catalogList(catalogMap(node['config'])['outbounds']);
+    return {
+      if (_probeKey(outbounds) case final key?) key,
+      if (_probeAddress(outbounds) case final address?) address,
+    };
+  }
+
+  static String? _probeAddress(List<CatalogMap> outbounds) {
+    for (final outbound in outbounds) {
+      final settings = catalogMap(outbound['settings'] ?? const {});
+      final servers = catalogList(
+        settings['vnext'] ?? settings['servers'] ?? const [],
+      );
+      final address = settings['address'] ?? servers.firstOrNull?['address'];
+      if (address is String && address.isNotEmpty) return address.toLowerCase();
+    }
+    return null;
   }
 
   // The SNI a probe's handshake sends: bulk tests run at most two probes per

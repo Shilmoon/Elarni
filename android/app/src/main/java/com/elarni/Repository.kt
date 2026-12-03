@@ -11,6 +11,7 @@ import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -145,6 +146,7 @@ class Repository(private val app: ElarniApplication) {
             state.eventError?.takeIf { it == state.error || state.eventRefused && state.event != opened }
     }
     private var automation = Automation(JSONObject())
+    private val probeStarts = ProbeStarts()
     /** Only listed apps lost its last installed app while connected, and the connection the user has stays up with no app in
      *  it ([packagesChanged]). Recovery and failover restart that connection as it is, where a Connect refuses it; a Connect,
      *  a Disconnect, the VPN's end or a listed app installed again ends it. */
@@ -763,19 +765,18 @@ class Repository(private val app: ElarniApplication) {
                 // The actor holds the catalog read-only until all workers join;
                 // Engine copies disposable proxy configurations. Submit one round
                 // at a time so large subscriptions cannot queue catalog copies.
-                // TSPU freezes an SNI after more than 3 near-simultaneous handshakes, so at most two probes share one at a time.
-                val queues = LinkedHashMap<String, ArrayDeque<String>>()
+                // TSPU freezes an SNI after more than 3 near-simultaneous handshakes: at most two probes share an SNI or a
+                // server address at a time, and starts on either are at least 500 ms apart.
                 val scoped = scope.associateBy { it.getString("id") }
                 val epoch = edits
-                ids.forEach { queues.getOrPut(Catalog.probeKey(scoped.getValue(it)) ?: it) { ArrayDeque() }.add(it) }
-                val busy = mutableMapOf<String, Int>(); val keys = mutableMapOf<String, String>()
+                val lanes = ProbeLanes(ids.associateWith { Catalog.probeKeys(scoped.getValue(it)) }.toMutableMap(), probeStarts)
+                val keys = mutableMapOf<String, Set<String>>()
                 var running = 0
                 try {
                     fun submitNext(): Boolean {
-                        val key = queues.keys.firstOrNull { (busy[it] ?: 0) < 2 } ?: return false
-                        val waiting = queues.getValue(key); val nodeID = waiting.removeFirst(); val options = probing.copy()
-                        if (waiting.isEmpty()) queues.remove(key)
-                        busy[key] = (busy[key] ?: 0) + 1; keys[nodeID] = key; running++
+                        val (nodeID, used) = lanes.next(android.os.SystemClock.elapsedRealtime()) ?: return false
+                        val options = probing.copy()
+                        keys[nodeID] = used; running++
                         completed.submit(java.util.concurrent.Callable {
                             check(generation)
                             val result = try { engine.probe(catalog, nodeID, options, epoch) }
@@ -785,20 +786,18 @@ class Repository(private val app: ElarniApplication) {
                         })
                         return true
                     }
-                    // A cancel misses a test still being set up, so the wait checks for it; the finally block below stops what started since.
-                    fun nextCompletion(): java.util.concurrent.Future<JSONObject> {
-                        while (true) { completed.poll(250, TimeUnit.MILLISECONDS)?.let { return it }; check(generation) }
-                    }
-                    while (running < 32 && submitNext()) { }
-                    repeat(ids.size) {
-                        val completion = nextCompletion()
+                    // A cancel misses a test still being set up, so the wait checks for it; the finally block below stops what
+                    // started since. The wait also ends when a held start may go.
+                    while (results.size < ids.size) {
                         check(generation)
+                        while (running < 32 && submitNext()) { }
+                        val untilReady = if (running < 32) lanes.nextDelay(android.os.SystemClock.elapsedRealtime()) else null
+                        val completion = completed.poll(untilReady?.coerceIn(1, 250) ?: 250, TimeUnit.MILLISECONDS) ?: continue
                         val result = completion.get()
                         check(generation); results.add(result)
                         val nodeID = result.getString("nodeId")
                         mutable.update { if (trace) it.copy(exits = it.exits + (nodeID to result)) else it.copy(pings = it.pings + (nodeID to result)) }
-                        keys[nodeID]?.let { busy[it] = busy.getValue(it) - 1 }; running--
-                        while (running < 32 && submitNext()) { }
+                        lanes.finish(keys.remove(nodeID).orEmpty()); running--
                     }
                 } finally {
                     workers.shutdownNow()
@@ -1215,16 +1214,24 @@ class Repository(private val app: ElarniApplication) {
                         for (id in automation.round(order, catalog.selected, time)) {
                             check(generation)
                             if (Automation.clock() + 5 > deadline) break
-                            // Like the health check, a candidate qualifies on the targets that answer.
+                            // Like the health check, a candidate qualifies on a target that answers; the second target is
+                            // tried only when the first fails, as each costs a handshake. Starts toward one SNI or server
+                            // address are at least 500 ms apart, and a probe starts only when its 5 s fit the round.
+                            val keys = catalog.nodeOrNull(id)?.let { Catalog.probeKeys(it) }.orEmpty()
                             var cut = false
-                            val values = targets.mapNotNull { target ->
-                                if (cut || Automation.clock() + 5 > deadline) { cut = true; null }
-                                else runCatching { engine.probe(catalog, id, target.copy().put("protocol", "proxy").put("method", "GET").put("timeout", 5)).getDouble("latencyMs") }.getOrNull()
+                            val score = targets.firstNotNullOfOrNull { target ->
+                                check(generation)
+                                val gap = probeStarts.delay(keys, android.os.SystemClock.elapsedRealtime())
+                                if (cut || Automation.clock() + gap / 1000.0 + 5 > deadline) { cut = true; return@firstNotNullOfOrNull null }
+                                if (gap > 0) delay(gap)
+                                check(generation)
+                                probeStarts.started(keys, android.os.SystemClock.elapsedRealtime())
+                                runCatching { engine.probe(catalog, id, target.copy().put("protocol", "proxy").put("method", "GET").put("timeout", 5)).getDouble("latencyMs") }.getOrNull()
                             }
                             // One the deadline left unmeasured waits out the cooldown without counting as a failure.
-                            if (cut && values.isEmpty()) { automation.cooldown[id] = time + 60; continue }
-                            automation.observe(id, values.isNotEmpty(), id in russian)
-                            if (values.isEmpty()) automation.cooldown[id] = time + 60 else scores[id] = values.average()
+                            if (cut && score == null) { automation.cooldown[id] = time + 60; continue }
+                            automation.observe(id, score != null, id in russian)
+                            if (score == null) automation.cooldown[id] = time + 60 else scores[id] = score
                         }
                         var chosen = automation.choose(config.string("policy"), order, catalog.selected, scores, healthy, time)
                         // The server about to replace this one must pass transfers too; one that stalls is skipped. The next

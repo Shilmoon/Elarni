@@ -960,6 +960,19 @@ final class SubscriptionStore {
     return value
   }
   private var revisions: [String: (key: String, value: String)] = [:]
+  private var probeAddressKeys: [String: (reference: String, key: String?)] = [:]
+
+  private func probeAddressKey(_ node: SubscriptionNode) -> String? {
+    if let cached = probeAddressKeys[node.id], cached.reference == node.outboundRef { return cached.key }
+    if probeAddressKeys.count >= 4096 { probeAddressKeys.removeAll(keepingCapacity: true) }
+    guard node.format != "telegram", let data = try? readSecret(ref: node.outboundRef),
+          let profile = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else { return nil }
+    let key = probeAddress(outbound: profile).map { address in
+      Data(SHA256.hash(data: Data(address.utf8))).base64EncodedString()
+    }
+    probeAddressKeys[node.id] = (node.outboundRef, key)
+    return key
+  }
 
   func recordSuccess(nodeID: String, revision: String, session: String? = nil) throws {
     guard try configurationRevision(nodeID: nodeID) == revision else { return }
@@ -1920,6 +1933,7 @@ final class SubscriptionStore {
           "lastSuccessAt": node.lastSuccessAt?.timeIntervalSince1970 ?? NSNull(),
           "lastSuccessCurrent": node.lastSuccessRevision != nil && node.lastSuccessRevision == revision,
           "probeKey": node.probeKey as Any? ?? NSNull(),
+          "probeAddress": probeAddressKey(node) as Any? ?? NSNull(),
         ] as [String: Any]
       },
     ]

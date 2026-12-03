@@ -195,6 +195,20 @@ final class DesktopAutomation {
 
   static const recheckSeconds = 10;
 
+  /// A lowest-latency round times this many samples over one probe's
+  /// connection, after a warm-up request.
+  static const roundSamples = 3;
+
+  /// How long a probe of [samples] requests may take: its warm-up and each
+  /// sample keep [timeout] seconds each, as separate probes did.
+  static int probeSeconds(int timeout, int samples) =>
+      timeout * (max(samples, 0) + 1);
+
+  /// Whether a round's sampled probe of [timeout] started at [now] can end
+  /// by [deadline].
+  static bool sampledProbeFits(double now, double deadline, int timeout) =>
+      now + probeSeconds(timeout, roundSamples) <= deadline;
+
   // True when this failed check fails over: the third in a row, or a retry's.
   // The next check comes sooner than after a pass, so a dead server is left
   // within about 50 s of its first failed check, not 90 s.

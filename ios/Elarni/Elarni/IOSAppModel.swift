@@ -1070,10 +1070,15 @@ final class IOSAppModel {
         let mode = self.preferences.probeMode
         let intentRevision = self.commands.revision
         self.testingIDs = Set(eligible.map(\.id))
-        try await withThrowingTaskGroup(of: (String, ProbeResult).self) { group in
-          var lanes = ProbeLanes(eligible) { $0.raw["probeKey"] as? String ?? $0.id }
-          var keys: [String: String] = [:]
+        enum BulkProbeEvent {
+          case result(String, ProbeResult)
+          case laneReady
+        }
+        try await withThrowingTaskGroup(of: BulkProbeEvent.self) { group in
+          var lanes = ProbeLanes(eligible) { $0.probeKeys }
+          var keys: [String: Set<String>] = [:]
           var running = 0
+          var waiting = false
           func enqueue(_ node: ServerNode) {
             group.addTask { @MainActor in
               try Task.checkCancellation()
@@ -1088,20 +1093,35 @@ final class IOSAppModel {
                 result = ProbeResult(milliseconds: nil, status: "Failed", revision: node.revision, date: Date(), mode: mode,
                   failure: Self.probeFailure(error), serverFailure: Self.probeFailedToReachServer(error))
               }
-              return (node.id, result)
+              return .result(node.id, result)
             }
           }
           func fill() {
-            while running < 32, let (key, node) = lanes.next() { keys[node.id] = key; running += 1; enqueue(node) }
+            let now = ProcessInfo.processInfo.systemUptime
+            while running < 32, let (key, node) = lanes.next(at: now) {
+              keys[node.id] = key; running += 1; enqueue(node)
+            }
+            if running < 32, !waiting, let next = lanes.nextStart() {
+              waiting = true
+              group.addTask {
+                try await Task.sleep(for: .seconds(max(0, next - ProcessInfo.processInfo.systemUptime)))
+                return .laneReady
+              }
+            }
           }
           fill()
-          while let (id, result) = try await group.next() {
+          while let event = try await group.next() {
             try Task.checkCancellation()
+            guard case let .result(id, result) = event else {
+              waiting = false
+              fill()
+              continue
+            }
             guard self.commands.revision == intentRevision,
                   self.nodes.first(where: { $0.id == id })?.revision == result.revision else { throw AutomationFailure.staleContext }
             self.probes[id] = result
             self.testingIDs.remove(id)
-            if let key = keys[id] { lanes.finish(key) }
+            if let key = keys.removeValue(forKey: id) { lanes.finish(key) }
             running -= 1
             fill()
           }
@@ -1173,6 +1193,8 @@ final class IOSAppModel {
     let operation = UUID().uuidString.lowercased()
     var prepare: [String: Any] = ["operationId": operation, "timeout": payload["timeout"] as? Int ?? 5]
     if payload["transfer"] as? Bool == true { prepare["transfer"] = true }
+    // A sampled probe's warm-up and samples keep the timeout each; the operation gets their sum.
+    if let samples = payload["samples"] as? Int { prepare["samples"] = samples }
     _ = try NativeAPI.invoke("prepareProbe", prepare)
     defer { _ = try? NativeAPI.invoke("releaseProbe", ["operationId": operation]) }
     var request = payload; request["operationId"] = operation
@@ -1195,13 +1217,14 @@ final class IOSAppModel {
   }
 
   private func measure(_ node: ServerNode, mode: String, target: AutomationConfiguration.Target? = nil, expectedPlan: Data? = nil,
-                       trace: Bool = false) async throws -> (delay: Int, exit: [String: Any]?) {
+                       trace: Bool = false, samples: Int? = nil) async throws -> (delay: Int, exit: [String: Any]?, delays: [Double]) {
     let store = try catalog()
     let revision = try store.configurationRevision(nodeID: node.id)
     let intentRevision = commands.revision
     let config = try store.outbound(nodeID: node.id)
     let delay: Int
     var exit: [String: Any]?
+    var delays: [Double] = []
     if mode == "tcp" || mode == "icmp" {
       guard !vpn.active else { throw IOSAppError.busy }
       let endpoints = try RoutingDomainDecoder.request("profileEndpoints", payload: ["config": config])["endpoints"] as? [[String: Any]] ?? []
@@ -1221,14 +1244,16 @@ final class IOSAppModel {
         "method": target == nil ? preferences.probeMethod : "GET", "mode": target == nil ? preferences.probeVariant : "default",
         "timeout": target == nil ? preferences.probeTimeout : 5]
       if trace { payload["trace"] = true }
+      if let samples { payload["samples"] = samples }
       let reply = try await coreReply(node, payload: payload, mode: mode, expectedPlan: expectedPlan, store: store, config: config)
       delay = reply["delay"] as? Int ?? 0
       exit = reply["exit"] as? [String: Any]
+      delays = (reply["delays"] as? [NSNumber] ?? []).map(\.doubleValue)
     }
     try Task.checkCancellation()
     guard commands.revision == intentRevision, try store.configurationRevision(nodeID: node.id) == revision else { throw AutomationFailure.staleContext }
     if !["tcp", "icmp"].contains(mode) { try store.recordSuccess(nodeID: node.id, revision: revision) }
-    return (delay, exit)
+    return (delay, exit, delays)
   }
 
   /// The core's reply to a ping `payload` for `node`: through the tunnel's packet path while it runs the
@@ -1367,24 +1392,29 @@ final class IOSAppModel {
     let epoch = recovery.epoch
     let deadline = ProcessInfo.processInfo.systemUptime + 60
     let round = recovery.round(nodes: config.nodeIDs, current: current, now: ProcessInfo.processInfo.systemUptime)
+    var starts = ProbeStartSpacing()
+    // The probe's warm-up and samples keep their timeout each; one that cannot end by the deadline does not start.
+    let budget = AutomationPolicy.probeSeconds(timeout: 5, samples: AutomationPolicy.roundSamples)
     defer { testingIDs = [] }
     for id in round {
       try Task.checkCancellation()
       guard foreground, epoch == recovery.epoch else { throw CancellationError() }
-      guard ProcessInfo.processInfo.systemUptime + 5 < deadline else { break }
+      guard ProcessInfo.processInfo.systemUptime + budget < deadline else { break }
       guard let node = nodes.first(where: { $0.id == id }) else { continue }
       recoveryStatus = String(localized: "Comparing allowed servers")
       testingIDs = [id]
       do {
-        var samples: [Double] = []
-        for _ in 0..<3 {
-          guard ProcessInfo.processInfo.systemUptime + 5 < deadline else { throw AutomationFailure.deadline }
-          samples.append(Double(try await probe(node, mode: "activeProxy", target: target)))
-          try Task.checkCancellation()
-          guard foreground, epoch == recovery.epoch else { throw CancellationError() }
-        }
-        recovery.record(node: id, reference: try store.configurationRevision(nodeID: id), samples: samples, now: ProcessInfo.processInfo.systemUptime)
-        probes[id] = ProbeResult(milliseconds: Int(samples.sorted()[1]), status: "Passed", revision: node.revision, date: Date(), mode: "activeProxy")
+        let start = max(ProcessInfo.processInfo.systemUptime, starts.earliestStart(node.probeKeys))
+        guard start + budget < deadline else { throw AutomationFailure.deadline }
+        try await Task.sleep(for: .seconds(max(0, start - ProcessInfo.processInfo.systemUptime)))
+        guard foreground, epoch == recovery.epoch else { throw CancellationError() }
+        starts.started(node.probeKeys, at: ProcessInfo.processInfo.systemUptime)
+        let result = try await measure(node, mode: "activeProxy", target: target, samples: AutomationPolicy.roundSamples)
+        try Task.checkCancellation()
+        guard foreground, epoch == recovery.epoch else { throw CancellationError() }
+        guard !result.delays.isEmpty else { throw AutomationFailure.endpointFailure }
+        recovery.record(node: id, reference: try store.configurationRevision(nodeID: id), samples: result.delays, now: ProcessInfo.processInfo.systemUptime)
+        probes[id] = ProbeResult(milliseconds: result.delay, status: "Passed", revision: node.revision, date: Date(), mode: "activeProxy")
       } catch is CancellationError { throw CancellationError() }
       catch {
         if probeQuarantined { throw AutomationFailure.quarantine }
@@ -1538,10 +1568,14 @@ final class IOSAppModel {
         let confirmedFailure = self.recovery.failedHealth(failure)
         if retry || confirmedFailure || failure == .providerFailure {
           if config.policy != .fixed && confirmedFailure {
+            var starts = ProbeStartSpacing()
             for id in self.recovery.recoveryCandidates(policy: config.policy, order: self.recoveryOrder(current: node.id), current: node.id, now: now) {
               guard let candidate = self.nodes.first(where: { $0.id == id }) else { continue }
-              if ProcessInfo.processInfo.systemUptime + 10 >= deadline { break }
+              let start = max(ProcessInfo.processInfo.systemUptime, starts.earliestStart(candidate.probeKeys))
+              if start + 10 >= deadline { break }
               do {
+                try await Task.sleep(for: .seconds(max(0, start - ProcessInfo.processInfo.systemUptime)))
+                starts.started(candidate.probeKeys, at: ProcessInfo.processInfo.systemUptime)
                 try self.requireRecoveryPolicy(candidate)
                 try await self.replaceAutomatically(candidate)
                 self.recovery.switched(now: ProcessInfo.processInfo.systemUptime)

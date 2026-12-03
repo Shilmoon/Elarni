@@ -133,6 +133,9 @@ type PingRequest struct {
 	// send nothing once the answer started.
 	Transfer       bool `json:"transfer,omitempty"`
 	TransferIdleMs int  `json:"transferIdleMs,omitempty"`
+	// Samples, from 1 to 5, times that many requests over one connection after a warm-up
+	// request instead of measuring as Mode does: one handshake to the server for them all.
+	Samples int `json:"samples,omitempty"`
 }
 
 type PingResponse struct {
@@ -142,6 +145,8 @@ type PingResponse struct {
 	// A transfer check's verdict (ok, stalled or inconclusive) and the body bytes it received.
 	Verdict       string `json:"verdict,omitempty"`
 	TransferBytes int64  `json:"transferBytes,omitempty"`
+	// Delays are the samples available on the one connection; Delay is their median.
+	Delays []int64 `json:"delays,omitempty"`
 }
 
 type RunXrayFromJSONRequest struct {

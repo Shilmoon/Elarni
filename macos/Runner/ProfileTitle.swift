@@ -17,6 +17,10 @@ func decodedBase64Text(_ encoded: String) -> String? {
 /// ShadowQUIC keeps its name in its own settings.
 func probeKey(outbound data: Data) -> String? {
   guard let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return nil }
+  return probeKey(outbound: root)
+}
+
+private func probeKey(outbound root: [String: Any]) -> String? {
   for outbound in root["outbounds"] as? [[String: Any]] ?? [root] {
     let stream = outbound["streamSettings"] as? [String: Any]
     let settings = outbound["settings"] as? [String: Any]
@@ -31,31 +35,63 @@ func probeKey(outbound data: Data) -> String? {
   return nil
 }
 
-/// TSPU freezes an SNI after more than 3 near-simultaneous handshakes, so bulk
-/// tests run at most two probes per key at a time, in the given order otherwise.
-struct ProbeLanes<Item> {
-  private var queues: [(key: String, items: [Item])] = []
-  private var busy: [String: Int] = [:]
-
-  init(_ items: [Item], key: (Item) -> String) {
-    var index: [String: Int] = [:]
-    for item in items {
-      let name = key(item)
-      if let position = index[name] { queues[position].items.append(item) }
-      else { index[name] = queues.count; queues.append((name, [item])) }
+func probeAddress(outbound root: [String: Any]) -> String? {
+  for outbound in root["outbounds"] as? [[String: Any]] ?? [root] {
+    let settings = outbound["settings"] as? [String: Any]
+    let server = ((settings?["vnext"] ?? settings?["servers"]) as? [[String: Any]])?.first
+    if let address = settings?["address"] as? String ?? server?["address"] as? String, !address.isEmpty {
+      return address.lowercased()
     }
   }
+  return nil
+}
 
-  mutating func next() -> (key: String, item: Item)? {
-    guard let position = queues.firstIndex(where: { busy[$0.key, default: 0] < 2 }) else { return nil }
-    let key = queues[position].key
-    let item = queues[position].items.removeFirst()
-    if queues[position].items.isEmpty { queues.remove(at: position) }
-    busy[key, default: 0] += 1
-    return (key, item)
+func probeKeys(outbound root: [String: Any]) -> Set<String> {
+  Set([probeKey(outbound: root), probeAddress(outbound: root)].compactMap { $0 })
+}
+
+struct ProbeStartSpacing {
+  private var lastStart: [String: Double] = [:]
+
+  func earliestStart(_ keys: Set<String>) -> Double {
+    keys.compactMap { lastStart[$0] }.max().map { $0 + 0.5 } ?? -.infinity
   }
 
-  mutating func finish(_ key: String) { busy[key, default: 1] -= 1 }
+  mutating func started(_ keys: Set<String>, at now: Double) {
+    lastStart = lastStart.filter { now - $0.value < 0.5 }
+    for key in keys { lastStart[key] = now }
+  }
+}
+
+/// At most two probes share either key, with at least half a second between starts.
+struct ProbeLanes<Item> {
+  private var queue: [(keys: Set<String>, item: Item)]
+  private var busy: [String: Int] = [:]
+  private var starts = ProbeStartSpacing()
+
+  init(_ items: [Item], keys: (Item) -> Set<String>) {
+    queue = items.map { (keys($0), $0) }
+  }
+
+  mutating func next(at now: Double) -> (keys: Set<String>, item: Item)? {
+    guard let position = queue.firstIndex(where: { canRun($0.keys) && starts.earliestStart($0.keys) <= now }) else { return nil }
+    let entry = queue.remove(at: position)
+    for key in entry.keys {
+      busy[key, default: 0] += 1
+    }
+    starts.started(entry.keys, at: now)
+    return entry
+  }
+
+  func nextStart() -> Double? {
+    queue.lazy.filter { canRun($0.keys) }.map { starts.earliestStart($0.keys) }.min()
+  }
+
+  mutating func finish(_ keys: Set<String>) {
+    for key in keys { busy[key, default: 1] -= 1 }
+  }
+
+  private func canRun(_ keys: Set<String>) -> Bool { keys.allSatisfy { busy[$0, default: 0] < 2 } }
 }
 
 func prioritizingSelection(_ ids: [String], selected: String?) -> [String] {

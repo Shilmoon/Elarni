@@ -429,11 +429,21 @@ struct CoreChecks {
       }
     }
 
+    try check("a sampled probe keeps the timeout for its warm-up and each sample") {
+      // Three probes of a candidate gave each request its own timeout; one probe now times
+      // the round's samples after a warm-up, and a round starts it only when all of them fit.
+      try expect(AutomationPolicy.roundSamples == 3, "round sample count")
+      try expect(AutomationPolicy.probeSeconds(timeout: 5, samples: 0) == 5, "a single probe's time")
+      try expect(AutomationPolicy.probeSeconds(timeout: 5, samples: 3) == 20, "a sampled probe got one timeout for all its requests")
+    }
+
     try check("automation invalidates stale measurements without renewing interrupted budget") {
       var policy = AutomationPolicy()
       policy.pathChanged("wifi", available: true, now: 0)
       policy.record(node: "a", reference: "r1", samples: [30, 10, 20], now: 1)
       try expect(policy.score(node: "a", reference: "r1", now: 2) == 20, "median score")
+      policy.record(node: "closed", reference: "r1", samples: [24], now: 1)
+      try expect(policy.score(node: "closed", reference: "r1", now: 2) == 24, "a server that closes after one request lost its score")
       try expect(policy.score(node: "a", reference: "r2", now: 2) == nil && policy.score(node: "a", reference: "r1", now: 301) == nil, "stale measurement accepted")
       let due = policy.scheduleRetry(now: 2, jitter: 0)
       let epoch = policy.epoch

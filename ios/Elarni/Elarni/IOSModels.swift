@@ -2,6 +2,9 @@ import Foundation
 import Darwin
 
 struct ServerNode: Identifiable {
+  var probeKeys: Set<String> {
+    Set([raw["probeKey"] as? String, raw["probeAddress"] as? String].compactMap { $0 })
+  }
   let raw: [String: Any]
   let subscriptionID: String
   var id: String { raw["id"] as? String ?? "" }

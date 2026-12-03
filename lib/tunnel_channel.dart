@@ -1816,6 +1816,7 @@ final class SubscriptionNode {
     this.lastSuccessAt,
     this.lastSuccessCurrent = false,
     this.probeKey,
+    this.probeAddress,
   });
 
   factory SubscriptionNode.fromMap(Map<String, Object?> value) =>
@@ -1833,6 +1834,7 @@ final class SubscriptionNode {
         lastSuccessAt: (value['lastSuccessAt'] as num?)?.toDouble(),
         lastSuccessCurrent: value['lastSuccessCurrent'] == true,
         probeKey: value['probeKey'] as String?,
+        probeAddress: value['probeAddress'] as String?,
         groups: (value['groups'] as List<Object?>? ?? const [])
             .map(
               (item) => ProfileGroupChoice.fromMap(
@@ -1856,6 +1858,7 @@ final class SubscriptionNode {
   final double? lastSuccessAt;
   // The SNI a probe's handshake names, else its server address.
   final String? probeKey;
+  final String? probeAddress;
   String get revision => configurationRevision ?? id;
   bool get isVPN => format != 'telegram';
 }

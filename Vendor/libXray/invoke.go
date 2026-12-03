@@ -347,10 +347,12 @@ func invokeProbeOperation(method LibXrayMethod, payload json.RawMessage) string 
 	defer probeOperations.Unlock()
 	op := probeOperations.items[request.OperationID]
 	if method == LibXrayMethodPrepareProbe {
-		if op != nil || len(probeOperations.items) >= maxConcurrentProbes || request.Timeout < 1 || request.Timeout > 15 {
+		if op != nil || len(probeOperations.items) >= maxConcurrentProbes || request.Timeout < 1 || request.Timeout > 15 ||
+			request.Samples < 0 || request.Samples > 5 {
 			return encodeInvokeResponse(nil, errors.New("probe_admission_failed"))
 		}
-		limit := time.Duration(request.Timeout) * time.Second
+		// A sampled probe's requests keep the timeout each; prepare it with the same samples.
+		limit := nodep.ProbeLimit(request.Timeout, request.Samples)
 		if request.Transfer {
 			limit += transferStartMargin
 		}
@@ -380,7 +382,8 @@ func invokePing(payload json.RawMessage) string {
 		len(*request.ExpectedBody) > 4096 || request.Timeout < 1 || request.Timeout > 15 ||
 		(request.Method != "GET" && request.Method != "HEAD") ||
 		(request.Method == "HEAD" && *request.ExpectedBody != "") ||
-		(request.Trace && request.Method != "GET") {
+		(request.Trace && request.Method != "GET") ||
+		request.Samples < 0 || request.Samples > 5 {
 		return encodeInvokeResponse(nil, errors.New("invalid_response_contract"))
 	}
 	// A transfer check names no response contract.
@@ -402,6 +405,8 @@ func invokePing(payload json.RawMessage) string {
 	if request.Transfer {
 		// The check keeps its whole limit; a temporary core starts within the margin.
 		limit += transferStartMargin
+	} else {
+		limit = nodep.ProbeLimit(request.Timeout, request.Samples)
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), limit)
 	defer cancel()
@@ -435,8 +440,8 @@ func invokePing(payload json.RawMessage) string {
 		if request.ConfigJSON != "" || request.Proxy != "" || request.PacketPath {
 			return encodeInvokeResponse(nil, errors.New("invalid_running_core_probe"))
 		}
-		delay, err := xray.PingRunningCore(ctx, request.Timeout, request.URL, request.Method, expected)
-		return encodeInvokeResponse(&PingResponse{Delay: delay, Exit: exit(err)}, err)
+		delay, delays, err := xray.PingRunningCore(ctx, request.Timeout, request.URL, request.Method, request.Samples, expected)
+		return encodeInvokeResponse(&PingResponse{Delay: delay, Exit: exit(err), Delays: delays}, err)
 	}
 	if request.PacketPath {
 		if request.ConfigJSON != "" || request.Proxy != "" {
@@ -444,7 +449,7 @@ func invokePing(payload json.RawMessage) string {
 		}
 		ctx, recorder := probe.New(ctx, "")
 		probe.Emit(ctx, "request_begin", nil, 0)
-		delay, err := nodep.MeasureDelayContext(ctx, request.Timeout, request.URL, "", request.Method, request.Mode, expected)
+		delay, delays, err := nodep.MeasureContext(ctx, request.Timeout, request.URL, "", request.Method, request.Mode, request.Samples, expected)
 		probe.Emit(ctx, "request_end", err, 0)
 		id, events := recorder.Snapshot()
 		stage, code := packetProbeFailure(err)
@@ -460,14 +465,14 @@ func invokePing(payload json.RawMessage) string {
 		if err != nil {
 			err = errors.New(diagnostic.Code)
 		}
-		return encodeInvokeResponse(&PingResponse{Delay: delay, Diagnostics: diagnostic, Exit: exit(err)}, err)
+		return encodeInvokeResponse(&PingResponse{Delay: delay, Diagnostics: diagnostic, Exit: exit(err), Delays: delays}, err)
 	}
-	delay, diagnostic, err := xray.PingJSONWithPreparation(ctx, request.ConfigJSON, request.Timeout, request.URL, request.Proxy, request.Method, request.Mode, request.DiagnosticVariant,
+	delay, delays, diagnostic, err := xray.PingJSONWithPreparation(ctx, request.ConfigJSON, request.Timeout, request.URL, request.Proxy, request.Method, request.Mode, request.DiagnosticVariant, request.Samples,
 		func() (func(), error) { return prepareProbeAssets(request.AndroidAssetDirectory) }, expected)
 	if err != nil {
 		err = fmt.Errorf("%s", diagnostic.Code)
 	}
-	return encodeInvokeResponse(&PingResponse{Delay: delay, Diagnostics: diagnostic, Exit: exit(err)}, err)
+	return encodeInvokeResponse(&PingResponse{Delay: delay, Diagnostics: diagnostic, Exit: exit(err), Delays: delays}, err)
 }
 
 const transferStartMargin = 2 * time.Second

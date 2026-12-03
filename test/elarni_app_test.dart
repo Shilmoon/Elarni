@@ -799,7 +799,7 @@ void main() {
     );
 
     testWidgets(
-      'bulk ping runs at most two probes per SNI at once on ${platform.name}',
+      'bulk ping spaces shared endpoints and caps concurrent probes on ${platform.name}',
       (tester) async {
         // TSPU freezes an SNI after more than 3 near-simultaneous handshakes.
         final pending = List.generate(8, (_) => Completer<PingResult>());
@@ -820,7 +820,8 @@ void main() {
                       transport: 'tcp',
                       security: 'reality',
                       selected: false,
-                      probeKey: i < 6 ? 'shared.example' : 'other.example',
+                      probeKey: 'sni-$i.example',
+                      probeAddress: i < 6 ? 'shared.example' : 'other.example',
                     ),
                 ],
               ),
@@ -835,6 +836,11 @@ void main() {
           ),
         );
         await tester.pumpAndSettle();
+        // The first open group is tested on load and also follows the spacing.
+        for (var i = 0; i < 8; i++) {
+          await tester.pump(const Duration(milliseconds: 500));
+        }
+        await tester.pumpAndSettle();
         control.onPing = (id) {
           calls.add(int.parse(id));
           return pending[int.parse(id)].future;
@@ -848,6 +854,12 @@ void main() {
         await reveal(tester, find.byKey(const Key('ping-all')));
         await tester.tap(find.byKey(const Key('ping-all')));
         await tester.pump();
+        expect(calls.toSet(), {0, 6});
+        await tester.pump(const Duration(milliseconds: 499));
+        expect(calls.toSet(), {0, 6});
+        await tester.pump(const Duration(milliseconds: 1));
+        expect(calls.toSet(), {0, 1, 6, 7});
+        await tester.pump(const Duration(milliseconds: 500));
         expect(calls.toSet(), {0, 1, 6, 7});
         pending[0].complete(passed(0));
         await tester.pump();
@@ -856,7 +868,7 @@ void main() {
         for (var i = 1; i < 8; i++) {
           if (!pending[i].isCompleted) pending[i].complete(passed(i));
           await tester.pump();
-          await tester.pump(const Duration(milliseconds: 16));
+          await tester.pump(const Duration(milliseconds: 500));
         }
         await tester.pumpAndSettle();
         expect(calls.toSet(), {0, 1, 2, 3, 4, 5, 6, 7});
@@ -900,6 +912,10 @@ void main() {
           ),
         );
         await tester.pumpAndSettle();
+        for (var i = 0; i < 6; i++) {
+          await tester.pump(const Duration(milliseconds: 500));
+        }
+        await tester.pumpAndSettle();
         control.pingCalls.clear();
         control.onPing = (id) => pending[int.parse(id)].future;
         List<String> called() => [
@@ -914,6 +930,7 @@ void main() {
         await reveal(tester, find.byKey(const Key('ping-all')));
         await tester.tap(find.byKey(const Key('ping-all')));
         await tester.pump();
+        await tester.pump(const Duration(milliseconds: 500));
         // Two probes share the SNI; the rest wait for them.
         expect(called(), ['0', '1']);
         expect(find.text('Testing…'), findsWidgets);
@@ -946,6 +963,10 @@ void main() {
           pending[i].complete(passed(i));
         }
         await tester.tap(find.byKey(const Key('ping-all')));
+        await tester.pumpAndSettle();
+        for (var i = 0; i < 6; i++) {
+          await tester.pump(const Duration(milliseconds: 500));
+        }
         await tester.pumpAndSettle();
         expect(called().toSet(), {'0', '1', '2', '3', '4', '5'});
         expect(find.text('41 ms'), findsWidgets);

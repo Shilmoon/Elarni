@@ -272,6 +272,7 @@ final class DesktopProxy {
   bool _automationBusy = false;
   final CatalogMap _candidateFailures = {};
   int _lastAutomaticProbe = -1000;
+  final _automaticProbeStarts = <String, int>{};
   double get _now => _clock.elapsedMilliseconds / 1000;
   CatalogMap get _automationConfig => catalogMap(
     _catalog?.data['automation'] ??

@@ -179,6 +179,12 @@ struct ProbeDiagnostic {
 
 // Pure policy. All scheduling uses monotonic seconds supplied by the owning app.
 struct AutomationPolicy {
+  /// A lowest-latency round times this many samples over one probe's connection, after a warm-up request.
+  static let roundSamples = 3
+  /// How long a probe of `samples` requests may take: its warm-up and each sample keep `timeout` seconds
+  /// each, as separate probes did.
+  static func probeSeconds(timeout: Int, samples: Int) -> Double { Double(timeout * (max(samples, 0) + 1)) }
+
   struct Episode: Codable {
     var schemaVersion = 1
     var attempts = 0
@@ -191,8 +197,8 @@ struct AutomationPolicy {
     let epoch: UInt64
     let reference: String
     var median: Double? {
-      guard samples.count == 3, samples.allSatisfy({ $0.isFinite && $0 >= 0 }) else { return nil }
-      return samples.sorted()[1]
+      guard (1...3).contains(samples.count), samples.allSatisfy({ $0.isFinite && $0 >= 0 }) else { return nil }
+      return samples.sorted()[(samples.count - 1) / 2]
     }
   }
 

@@ -731,6 +731,14 @@ class Catalog(val data: JSONObject, private val snapshot: Boolean = false) {
             }
             return null
         }
+        fun probeKeys(node: JSONObject): Set<String> {
+            val address = node.mapObject("config").objects("outbounds").firstNotNullOfOrNull { outbound ->
+                val settings = outbound.mapObject("settings")
+                val first = (settings.optJSONArray("vnext") ?: settings.optJSONArray("servers"))?.optJSONObject(0)
+                settings.string("address").ifEmpty { first?.string("address").orEmpty() }.ifEmpty { null }
+            }
+            return setOfNotNull(probeKey(node), address?.lowercase())
+        }
         /** A subscription response's provider headers, added to [metadata] and [links]. */
         fun readHeaders(headers: JSONObject, metadata: JSONObject, links: JSONObject) {
             val seen = mutableSetOf<String>()

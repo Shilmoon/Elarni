@@ -432,6 +432,7 @@ extension _ProxyAutomation on DesktopProxy {
     }
 
     var node = nextCandidate();
+    final starts = <String, int>{};
     _automation.status = 'replacing';
     // Validate traffic through the managed replacement itself. Never send a
     // direct-path candidate probe merely because the current path failed.
@@ -440,6 +441,20 @@ extension _ProxyAutomation on DesktopProxy {
     await _mutate(
       (candidate) async {
         _checkAutomation(epoch);
+        final keys = DesktopCatalog.probeLanes(candidate.node(node));
+        final now = _clock.elapsedMilliseconds;
+        final start = keys.fold(
+          now,
+          (latest, key) => max(latest, (starts[key] ?? -500) + 500),
+        );
+        if (start > now) {
+          await Future<void>.delayed(Duration(milliseconds: start - now));
+        }
+        _checkAutomation(epoch);
+        if (_now + 10 > deadline) throw desktopError('deadline');
+        for (final key in keys) {
+          starts[key] = _clock.elapsedMilliseconds;
+        }
         candidate.data['selectedNodeId'] = node;
         return {};
       },
@@ -805,32 +820,34 @@ extension _ProxyAutomation on DesktopProxy {
             scores[id] = cached;
             continue;
           }
-          if (_now + 5 >= deadline) continue;
+          // The probe's warm-up and samples each keep their timeout; one that
+          // cannot end by the deadline does not start.
+          if (!DesktopAutomation.sampledProbeFits(
+            _now,
+            deadline,
+            _automationProbeSeconds,
+          ))
+            continue;
           // The last measurement yielded; a user change may now own the slot.
           if (_operation != null) return;
           final done = _operation = Completer<void>();
           try {
-            final samples = <int>[];
-            for (var i = 0; i < 3; i++) {
-              _checkAutomation(epoch);
-              if (_now + 5 >= deadline) throw desktopError('deadline');
-              final result = await _ping(
-                {
-                  ...catalogList(_automationConfig['targets']).first,
-                  'nodeId': id,
-                  'protocol': 'proxy',
-                  'method': 'GET',
-                  'mode': 'default',
-                  'timeout': _automationProbeSeconds,
-                },
-                _generation,
-                automatic: true,
-              );
-              samples.add(result['latencyMs']! as int);
-            }
-            samples.sort();
+            final result = await _ping(
+              {
+                ...catalogList(_automationConfig['targets']).first,
+                'nodeId': id,
+                'protocol': 'proxy',
+                'method': 'GET',
+                'mode': 'default',
+                'samples': DesktopAutomation.roundSamples,
+                'timeout': _automationProbeSeconds,
+              },
+              _generation,
+              automatic: true,
+            );
+            _checkAutomation(epoch);
             _automation.observe(id, true, _russianEntry(id));
-            scores[id] = samples[1].toDouble();
+            scores[id] = (result['latencyMs']! as int).toDouble();
             _automation.measurements[id] = (
               score: scores[id]!,
               at: _now,

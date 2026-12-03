@@ -5979,10 +5979,10 @@ if tunnel: note('closed')
         expect((await backend.control.runtimeMetrics())['liveness'], 'ok');
         await Future<void>.delayed(const Duration(seconds: 1));
         // The connection itself opens only when traffic passes; automation adds a
-        // health check and three sequential samples per candidate.
+        // health check and one connection carrying three samples per candidate.
         expect(
           handshakes,
-          hasLength(lessThanOrEqualTo(lowestLatency ? 2 + 3 * 3 : 1)),
+          hasLength(lessThanOrEqualTo(lowestLatency ? 2 + 3 : 1)),
         );
         // TSPU counts handshakes under ~50 ms apart; never three in one window.
         for (var i = 2; i < handshakes.length; i++)

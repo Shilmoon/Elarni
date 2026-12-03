@@ -6,6 +6,11 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
 
 ### Changed
 
+- **Server tests make fewer connections to one server in a row.** Choosing the fastest server
+  opens one connection per server and times three requests over it instead of three separate
+  tests, and each request still gets the whole test timeout, so a slow server that answers is not
+  dropped. Testing all servers starts tests that share a server name or address at least 0.5 s
+  apart, at most two at a time; Android tries the second test address only when the first fails.
 - For contributors: the Go checks (`scripts/check-tests go` and `race`) build with `-trimpath`, so
   a new git worktree reuses the Go packages another worktree compiled instead of compiling all of
   `Vendor/` again. Go's build cache keyed each package on its directory before.
