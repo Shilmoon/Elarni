@@ -844,9 +844,11 @@ extension TunnelMethodChannel {
       return port
     }
     var scores: [String: Double] = [:]
+    // The first server the deadline left unmeasured opens the next round.
+    var unmeasured: String?
     for node in nodes {
       try requireAutomationContext(current)
-      guard self.automationNow() + 5 <= deadline else { break }
+      guard self.automationNow() + 5 <= deadline else { unmeasured = unmeasured ?? node; break }
       let candidate: AutomationContext
       do { candidate = try automationContext(nodeID: node) }
       catch { automation.reject(node: node, transient: false, now: self.automationNow()); continue }
@@ -856,7 +858,7 @@ extension TunnelMethodChannel {
       }
       // The probe's warm-up and samples keep their timeout each; one that cannot end by the deadline does not start.
       let budget = AutomationPolicy.probeSeconds(timeout: 5, samples: AutomationPolicy.roundSamples)
-      guard self.automationNow() + budget <= deadline else { continue }
+      guard self.automationNow() + budget <= deadline else { unmeasured = unmeasured ?? node; continue }
       // This branch optimizes a verified healthy path. Outage recovery above
       // verifies permitted candidates through managed provider replacement.
       let config: String
@@ -885,15 +887,16 @@ extension TunnelMethodChannel {
         scores[node] = automation.score(node: node, reference: candidate.reference, now: self.automationNow())
       } catch is CancellationError { throw CancellationError() }
       catch AutomationFailure.quarantine { throw AutomationFailure.quarantine }
+      // Waiting its turn took the time it needed: it is not a failure.
+      catch AutomationFailure.deadline { unmeasured = unmeasured ?? node }
       catch {
         try requireAutomationContext(candidate)
-        if (error as? AutomationFailure) != .deadline {
-          automation.observe(node: node, passed: false, russianEntry: russianEntry(node))
-        }
+        automation.observe(node: node, passed: false, russianEntry: russianEntry(node))
         automation.reject(node: node, transient: true, now: self.automationNow())
         automationCandidateFailures[node] = (error as? AutomationFailure)?.rawValue ?? "probeFailed"
       }
     }
+    if let unmeasured { automation.roundStopped(unmeasured) }
     try requireAutomationContext(current)
     guard self.automationNow() < deadline else { throw AutomationFailure.deadline }
     guard var chosen = automation.choose(policy: automationConfiguration.policy,

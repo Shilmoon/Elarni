@@ -432,7 +432,6 @@ extension _ProxyAutomation on DesktopProxy {
     }
 
     var node = nextCandidate();
-    final starts = <String, int>{};
     _automation.status = 'replacing';
     // Validate traffic through the managed replacement itself. Never send a
     // direct-path candidate probe merely because the current path failed.
@@ -441,25 +440,25 @@ extension _ProxyAutomation on DesktopProxy {
     await _mutate(
       (candidate) async {
         _checkAutomation(epoch);
-        final keys = DesktopCatalog.probeLanes(candidate.node(node));
-        final now = _clock.elapsedMilliseconds;
-        final start = keys.fold(
-          now,
-          (latest, key) => max(latest, (starts[key] ?? -500) + 500),
-        );
-        if (start > now) {
-          await Future<void>.delayed(Duration(milliseconds: start - now));
-        }
-        _checkAutomation(epoch);
-        if (_now + 10 > deadline) throw desktopError('deadline');
-        for (final key in keys) {
-          starts[key] = _clock.elapsedMilliseconds;
-        }
         candidate.data['selectedNodeId'] = node;
         return {};
       },
       forceRestart: true,
       refreshAssets: false,
+      // Each attempt, the first and every backup after a failed one, waits
+      // out 500 ms since the last probe toward its SNI or server (the failed
+      // server's check included); its own check records its start.
+      beforeAttempt: (candidate) async {
+        _checkAutomation(epoch);
+        final keys = candidate.probeLanes(candidate.node(candidate.selected!));
+        final now = _clock.elapsedMilliseconds;
+        final start = _probeSpacing.earliestStart(keys, now);
+        if (start > now) {
+          await Future<void>.delayed(Duration(milliseconds: start - now));
+        }
+        _checkAutomation(epoch);
+        if (_now + 10 > deadline) throw desktopError('deadline');
+      },
       verifyRuntime: (candidate) async {
         await _automaticHealth(candidate);
         _checkAutomation(epoch);
@@ -810,6 +809,8 @@ extension _ProxyAutomation on DesktopProxy {
         final order = (_automationConfig['nodeIDs']! as List).cast<String>();
         final scores = <String, double>{};
         final deadline = _now + 60;
+        // The first server the deadline left unmeasured opens the next round.
+        String? unmeasured;
         for (final id in _automation.round(order, current, _now)) {
           _checkAutomation(epoch);
           // A measurement holds for the config it was taken with.
@@ -826,8 +827,10 @@ extension _ProxyAutomation on DesktopProxy {
             _now,
             deadline,
             _automationProbeSeconds,
-          ))
+          )) {
+            unmeasured ??= id;
             continue;
+          }
           // The last measurement yielded; a user change may now own the slot.
           if (_operation != null) return;
           final done = _operation = Completer<void>();
@@ -844,6 +847,7 @@ extension _ProxyAutomation on DesktopProxy {
               },
               _generation,
               automatic: true,
+              deadline: deadline,
             );
             _checkAutomation(epoch);
             _automation.observe(id, true, _russianEntry(id));
@@ -857,8 +861,12 @@ extension _ProxyAutomation on DesktopProxy {
             _candidateFailures.remove(id);
           } on PlatformException catch (error) {
             _checkAutomation(epoch);
-            if (error.code != 'deadline')
-              _automation.observe(id, false, _russianEntry(id));
+            // Waiting its turn took the time it needed: it is not a failure.
+            if (error.code == 'deadline') {
+              unmeasured ??= id;
+              continue;
+            }
+            _automation.observe(id, false, _russianEntry(id));
             _automation.cooldown[id] = _now + 60;
             _candidateFailures[id] = error.code;
           } finally {
@@ -866,6 +874,7 @@ extension _ProxyAutomation on DesktopProxy {
             done.complete();
           }
         }
+        if (unmeasured != null) _automation.roundStopped(unmeasured);
         _checkAutomation(epoch);
         chosen = _automation.choose(
           policy,

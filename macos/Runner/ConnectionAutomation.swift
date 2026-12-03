@@ -221,6 +221,8 @@ struct AutomationPolicy {
   private(set) var exhaustions = 0
   private(set) var unattendedRearmAt: Double?
   private var rotation = 0
+  // The first server a deadline left unmeasured: the next round starts with it.
+  private var resumeAt: String?
   // Mobile whitelists pass Russian addresses only: set when a Russian-entry
   // server passes after two foreign-entry ones failed, cleared by a foreign pass.
   private(set) var whitelist = false
@@ -251,6 +253,7 @@ struct AutomationPolicy {
       cooldown.removeAll()
       invalid.removeAll()
       rotation = 0
+      resumeAt = nil
       lastSwitch = nil
       lastOptimization = nil
     }
@@ -404,13 +407,19 @@ struct AutomationPolicy {
   mutating func round(nodes: [String], current: String?, now: Double) -> [String] {
     let eligible = nodes.filter { !invalid.contains($0) && (cooldown[$0] ?? 0) <= now }
     let rest = eligible.filter { $0 != current }
-    let offset = rest.isEmpty ? 0 : rotation % rest.count
+    let resume = resumeAt.flatMap { rest.firstIndex(of: $0) }
+    resumeAt = nil
+    let offset = rest.isEmpty ? 0 : resume ?? rotation % rest.count
     let ordered = Array(rest.dropFirst(offset)) + Array(rest.prefix(offset))
     let first = current.flatMap { eligible.contains($0) ? [$0] : nil } ?? []
     let result = Array((first + ordered).prefix(10))
     if !rest.isEmpty { rotation = (offset + max(0, result.count - first.count)) % rest.count }
     return result
   }
+
+  /// The last round ended before measuring `id`: the next starts with it, so servers after a
+  /// deadline's cut are not left out round after round.
+  mutating func roundStopped(_ id: String) { resumeAt = id }
 
   /// DPI cuts UDP transports and unusual ports first; TCP 443 looks like HTTPS.
   static func tcp443(_ outbound: [String: Any]) -> Bool {

@@ -348,13 +348,13 @@ func invokeProbeOperation(method LibXrayMethod, payload json.RawMessage) string 
 	op := probeOperations.items[request.OperationID]
 	if method == LibXrayMethodPrepareProbe {
 		if op != nil || len(probeOperations.items) >= maxConcurrentProbes || request.Timeout < 1 || request.Timeout > 15 ||
-			request.Samples < 0 || request.Samples > 5 {
+			request.Samples < 0 || request.Samples > 5 || request.Transfer && request.Samples != 0 {
 			return encodeInvokeResponse(nil, errors.New("probe_admission_failed"))
 		}
 		// A sampled probe's requests keep the timeout each; prepare it with the same samples.
 		limit := nodep.ProbeLimit(request.Timeout, request.Samples)
 		if request.Transfer {
-			limit += transferStartMargin
+			limit = time.Duration(request.Timeout)*time.Second + transferStartMargin
 		}
 		ctx, cancel := context.WithTimeout(context.Background(), limit)
 		probeOperations.items[request.OperationID] = &probeOperation{ctx: ctx, cancel: cancel}
@@ -373,7 +373,8 @@ func invokePing(payload json.RawMessage) string {
 		return encodeInvokeResponse(nil, err)
 	}
 	if request.Transfer {
-		if request.Method != "GET" || request.Trace || request.Timeout < 1 || request.Timeout > 15 ||
+		// A transfer check is one download: it takes no latency samples.
+		if request.Method != "GET" || request.Trace || request.Samples != 0 || request.Timeout < 1 || request.Timeout > 15 ||
 			request.TransferIdleMs != 0 && (request.TransferIdleMs < 100 || request.TransferIdleMs > 4000 ||
 				request.TransferIdleMs >= request.Timeout*1000) {
 			return encodeInvokeResponse(nil, errors.New("invalid_transfer_check"))

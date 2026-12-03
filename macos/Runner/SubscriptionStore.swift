@@ -960,19 +960,6 @@ final class SubscriptionStore {
     return value
   }
   private var revisions: [String: (key: String, value: String)] = [:]
-  private var probeAddressKeys: [String: (reference: String, key: String?)] = [:]
-
-  private func probeAddressKey(_ node: SubscriptionNode) -> String? {
-    if let cached = probeAddressKeys[node.id], cached.reference == node.outboundRef { return cached.key }
-    if probeAddressKeys.count >= 4096 { probeAddressKeys.removeAll(keepingCapacity: true) }
-    guard node.format != "telegram", let data = try? readSecret(ref: node.outboundRef),
-          let profile = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else { return nil }
-    let key = probeAddress(outbound: profile).map { address in
-      Data(SHA256.hash(data: Data(address.utf8))).base64EncodedString()
-    }
-    probeAddressKeys[node.id] = (node.outboundRef, key)
-    return key
-  }
 
   func recordSuccess(nodeID: String, revision: String, session: String? = nil) throws {
     guard try configurationRevision(nodeID: nodeID) == revision else { return }
@@ -1272,7 +1259,7 @@ final class SubscriptionStore {
           transport: node.transport, security: node.security, outboundRef: ref, format: node.format,
           groups: node.groups, groupOverrides: raw["groupOverrides"] as? [String: String],
           ipPreference: raw["ipPreference"] as? String, favorite: raw["favorite"] as? Bool == true ? true : nil,
-          manualName: provider == nil ? nil : node.name, probeKey: probeKey(outbound: node.outbound))
+          manualName: provider == nil ? nil : node.name, probeKeys: probeKeys(outbound: node.outbound).sorted())
       }
     }
     do {
@@ -1484,7 +1471,7 @@ final class SubscriptionStore {
           lastSuccessAt: previous?.lastSuccessAt,
           lastSuccessRevision: previous?.lastSuccessRevision,
           lastSuccessSession: previous?.lastSuccessSession,
-          probeKey: probeKey(outbound: parsedNode.outbound),
+          probeKeys: probeKeys(outbound: parsedNode.outbound).sorted(),
           feedIndex: position
         ))
       }
@@ -1793,7 +1780,7 @@ final class SubscriptionStore {
       lastSuccessAt: old.lastSuccessAt,
       lastSuccessRevision: old.lastSuccessRevision,
       lastSuccessSession: old.lastSuccessSession,
-      probeKey: probeKey(outbound: edit.outbound),
+      probeKeys: probeKeys(outbound: edit.outbound).sorted(),
       feedIndex: old.feedIndex
     )
     record.retiredSecretRefs = (record.retiredSecretRefs ?? []) + [old.outboundRef]
@@ -1932,8 +1919,8 @@ final class SubscriptionStore {
           "configurationRevision": revision ?? "unavailable",
           "lastSuccessAt": node.lastSuccessAt?.timeIntervalSince1970 ?? NSNull(),
           "lastSuccessCurrent": node.lastSuccessRevision != nil && node.lastSuccessRevision == revision,
-          "probeKey": node.probeKey as Any? ?? NSNull(),
-          "probeAddress": probeAddressKey(node) as Any? ?? NSNull(),
+          // Computed where the server's profile was at hand; older records name only their SNI.
+          "probeKeys": node.probeKeys ?? node.probeKey.map { [probeFingerprint($0)] } ?? [],
         ] as [String: Any]
       },
     ]
@@ -2249,8 +2236,11 @@ private struct SubscriptionNode: Codable {
   var lastSuccessAt: Date? = nil
   var lastSuccessRevision: String? = nil
   var lastSuccessSession: String? = nil
-  /// The SNI its probes send; nil for records saved before 0.3.7 until their next refresh.
+  /// The SNI its probes send, in records saved before `probeKeys`; read until their next refresh.
   var probeKey: String? = nil
+  /// Its probes' lanes (`probeKeys(outbound:)`, hashed): computed at import, refresh and edit, so a
+  /// snapshot reads no Keychain item. Nil in records saved before it until their next refresh.
+  var probeKeys: [String]? = nil
   /// Its place in the feed it came from, the order the next refresh pairs in; nil until a refresh.
   var feedIndex: Int? = nil
   var displayName: String { manualName ?? name }

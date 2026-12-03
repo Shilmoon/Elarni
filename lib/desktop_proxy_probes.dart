@@ -49,6 +49,9 @@ extension _ProxyProbes on DesktopProxy {
     int generation, {
     DesktopCatalog? usingCatalog,
     bool automatic = false,
+    // A round's end (in [_now] seconds): a probe that no longer fits by
+    // then is not sent and fails with "deadline".
+    double? deadline,
   }) async {
     final catalog = usingCatalog ?? _catalog!;
     final protocol = args['protocol']! as String;
@@ -66,28 +69,30 @@ extension _ProxyProbes on DesktopProxy {
         _state == 'connected' &&
         id == catalog.selected &&
         {'proxy', 'activeProxy'}.contains(protocol);
+    void fits() {
+      if (deadline != null && _now + budget > deadline)
+        throw desktopError('deadline');
+    }
+
     if (automatic) {
       // TSPU freezes an SNI after more than 3 handshakes under ~50 ms apart.
       // A near server's probe can end sooner, so starts 50 ms apart keep any
       // 50 ms window to two even when one dial takes up to 50 ms longer than
       // the next (40 ms let two handshakes 46 ms apart through on loaded CI).
-      final lanes = active
-          ? const <String>{}
-          : DesktopCatalog.probeLanes(catalog.node(id));
+      // Starts toward one SNI or server, the selected one's checks included,
+      // are 500 ms apart.
+      final lanes = catalog.probeLanes(catalog.node(id));
       for (;;) {
         _checkGeneration(generation);
         final now = _clock.elapsedMilliseconds;
-        _automaticProbeStarts.removeWhere((_, start) => now - start >= 500);
-        var nextStart = _lastAutomaticProbe + 50;
-        for (final key in lanes) {
-          final start = _automaticProbeStarts[key];
-          if (start != null && nextStart < start + 500) nextStart = start + 500;
-        }
+        final nextStart = max(
+          _lastAutomaticProbe + 50,
+          _probeSpacing.earliestStart(lanes, now),
+        );
         if (nextStart <= now) {
+          fits();
           _lastAutomaticProbe = now;
-          for (final key in lanes) {
-            _automaticProbeStarts[key] = now;
-          }
+          _probeSpacing.started(lanes, now);
           break;
         }
         await Future<void>.delayed(Duration(milliseconds: nextStart - now));
@@ -225,6 +230,8 @@ extension _ProxyProbes on DesktopProxy {
           payload['proxy'] = 'socks5://$username:$password@127.0.0.1:$port';
         }
         _checkGeneration(generation);
+        // Pacing, the port and the config took their time.
+        fits();
         // Automatic probes keep their whole timeout for the core, which ends
         // them itself; the margin only bounds a hung core.
         final response = await _native(
@@ -254,7 +261,7 @@ extension _ProxyProbes on DesktopProxy {
       };
     } on Object catch (error) {
       if (error is PlatformException &&
-          error.code == 'unsupported_ping_method') {
+          {'unsupported_ping_method', 'deadline'}.contains(error.code)) {
         _checkGeneration(generation);
         rethrow;
       }

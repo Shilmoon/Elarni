@@ -437,6 +437,17 @@ struct CoreChecks {
       try expect(AutomationPolicy.probeSeconds(timeout: 5, samples: 3) == 20, "a sampled probe got one timeout for all its requests")
     }
 
+    try check("a round cut short starts the next one at its first unmeasured server") {
+      var policy = AutomationPolicy()
+      let nodes = (0..<12).map { "n\($0)" }
+      try expect(policy.round(nodes: nodes, current: "n0", now: 0) == Array(nodes.prefix(10)), "first round")
+      // The deadline left n4 and the servers after it unmeasured.
+      policy.roundStopped("n4")
+      try expect(policy.round(nodes: nodes, current: "n0", now: 0) == ["n0"] + Array(nodes[4...]) + ["n1"],
+        "the next round skipped the servers the deadline left unmeasured")
+      try expect(policy.round(nodes: nodes, current: "n0", now: 0)[1] == "n2", "a full round did not move past itself")
+    }
+
     try check("automation invalidates stale measurements without renewing interrupted budget") {
       var policy = AutomationPolicy()
       policy.pathChanged("wifi", available: true, now: 0)

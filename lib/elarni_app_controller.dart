@@ -706,14 +706,9 @@ extension _HomeController on _ElarniHomeState {
     });
     // Cap concurrent probes and space starts that share a name or address.
     final queues = {
-      for (final id in nodeIds)
-        id: {
-          if (_findNode(id)?.probeKey case final key?) key,
-          if (_findNode(id)?.probeAddress case final address?) address,
-        },
+      for (final id in nodeIds) id: _findNode(id)?.probeKeys ?? const {},
     };
     final busy = <String, int>{};
-    final startTimers = <String, Timer>{};
     var needsDisconnect = false;
     Completer<void>? freed;
     void wakeWorkers() {
@@ -727,7 +722,8 @@ extension _HomeController on _ElarniHomeState {
         final next = queues.entries
             .where(
               (candidate) => candidate.value.every(
-                (key) => (busy[key] ?? 0) < 2 && !startTimers.containsKey(key),
+                (key) =>
+                    (busy[key] ?? 0) < 2 && !_probeStartHolds.containsKey(key),
               ),
             )
             .firstOrNull;
@@ -739,9 +735,12 @@ extension _HomeController on _ElarniHomeState {
         final lanes = queues.remove(nodeId)!;
         for (final key in lanes) {
           busy[key] = (busy[key] ?? 0) + 1;
-          startTimers[key] = Timer(const Duration(milliseconds: 500), () {
-            startTimers.remove(key);
-            wakeWorkers();
+          _probeStartHolds[key]?.cancel();
+          _probeStartHolds[key] = Timer(const Duration(milliseconds: 500), () {
+            _probeStartHolds.remove(key);
+            for (final wake in [..._probeHoldWaiters]) {
+              wake();
+            }
           });
         }
         final bound = _pingTimeout.clamp(5, 7);
@@ -792,6 +791,7 @@ extension _HomeController on _ElarniHomeState {
       }
     }
 
+    _probeHoldWaiters.add(wakeWorkers);
     try {
       // While the Linux VPN runs, its root probe service starts 8 probe cores at
       // a time; probes queued behind them would run out their 7 s bound.
@@ -831,9 +831,7 @@ extension _HomeController on _ElarniHomeState {
         });
       }
     } finally {
-      for (final timer in startTimers.values) {
-        timer.cancel();
-      }
+      _probeHoldWaiters.remove(wakeWorkers);
       if (mounted) {
         _set(() => _pinging = _pingCancelled = false);
         _pingQueuedServers();

@@ -122,7 +122,8 @@ func callLinuxProbe(method string, payload json.RawMessage, assets map[string][]
 		return nil, errors.New("ping_failed"), true
 	}
 	defer conn.Close()
-	_ = conn.SetDeadline(time.Now().Add(22 * time.Second))
+	socket, _, _ := linuxProbeDeadlines(payload)
+	_ = conn.SetDeadline(time.Now().Add(socket))
 	if writeLinuxProbe(conn, linuxProbeRequest{Method: method, Payload: payload, assets: assets}) != nil {
 		return nil, errors.New("ping_failed"), true
 	}
@@ -301,7 +302,9 @@ func startLinuxProbeServer(parent context.Context, uid int, executable string, m
 				defer stopClose()
 				defer func() { <-slots }()
 				defer conn.Close()
-				deadline := time.Now().Add(25 * time.Second)
+				// Until the request is read its samples are unknown: the fixed deadline bounds the read.
+				accepted := time.Now()
+				deadline := accepted.Add(25 * time.Second)
 				_ = conn.SetDeadline(deadline)
 				var reserved int64
 				defer func() {
@@ -321,6 +324,9 @@ func startLinuxProbeServer(parent context.Context, uid int, executable string, m
 				if err != nil {
 					return
 				}
+				_, service, childLimit := linuxProbeDeadlines(request.Payload)
+				deadline = accepted.Add(service)
+				_ = conn.SetDeadline(deadline)
 				admission, cancel := context.WithDeadline(ctx, deadline)
 				err = runs.Acquire(admission, 1)
 				cancel()
@@ -329,7 +335,7 @@ func startLinuxProbeServer(parent context.Context, uid int, executable string, m
 				}
 				defer runs.Release(1)
 				request.Mark = mark()
-				childCtx, childCancel := context.WithTimeout(ctx, 20*time.Second)
+				childCtx, childCancel := context.WithTimeout(ctx, childLimit)
 				defer childCancel()
 				command := exec.CommandContext(childCtx, executable, "--linux-probe")
 				input, err := command.StdinPipe()

@@ -799,6 +799,73 @@ void main() {
     );
 
     testWidgets(
+      'a test batch waits out the spacing of the batch before it on ${platform.name}',
+      (tester) async {
+        // Test all starts its own batch right after the load batch; its first
+        // test shares a server with the test the load batch just started.
+        final calls = <String>[];
+        SubscriptionNode server(String id) => SubscriptionNode(
+          id: id,
+          name: 'Node $id',
+          protocol: 'VLESS',
+          transport: 'tcp',
+          security: 'reality',
+          selected: false,
+          probeKeys: {'sni-$id.example', 'shared.example'},
+        );
+        final control = FakeTunnelControl()
+          ..snapshot = SubscriptionSnapshot(
+            subscriptions: [
+              SubscriptionGroup(
+                id: 'group',
+                name: 'Fixture',
+                status: 'ready',
+                nodes: [server('a0'), server('b0')],
+              ),
+            ],
+          )
+          ..onPing = (id) {
+            calls.add(id);
+            return Future.value(
+              PingResult(
+                nodeId: id,
+                status: 'success',
+                latencyMs: 10,
+                timestamp: DateTime.now().millisecondsSinceEpoch / 1000,
+              ),
+            );
+          };
+        // Tall enough that Test all is built and shown without scrolling.
+        await tester.binding.setSurfaceSize(const Size(1200, 3000));
+        addTearDown(() => tester.binding.setSurfaceSize(null));
+        await tester.pumpWidget(
+          ElarniApp(
+            tunnelControl: control,
+            windows: platform == TargetPlatform.windows,
+          ),
+        );
+        await tester.pump(const Duration(milliseconds: 10));
+        expect(calls, ['a0']);
+        for (var i = 0; i < 100 && calls.length < 2; i++) {
+          await tester.pump(const Duration(milliseconds: 10));
+        }
+        expect(calls, ['a0', 'b0']);
+        await tester.tap(find.byKey(const Key('ping-all')));
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 300));
+        expect(calls, [
+          'a0',
+          'b0',
+        ], reason: 'the next batch started within 500 ms of b0');
+        await tester.pump(const Duration(milliseconds: 250));
+        expect(calls, ['a0', 'b0', 'a0']);
+        await tester.pumpWidget(const SizedBox());
+        await tester.pump(const Duration(seconds: 1));
+      },
+      variant: TargetPlatformVariant.only(platform),
+    );
+
+    testWidgets(
       'bulk ping spaces shared endpoints and caps concurrent probes on ${platform.name}',
       (tester) async {
         // TSPU freezes an SNI after more than 3 near-simultaneous handshakes.
@@ -820,8 +887,10 @@ void main() {
                       transport: 'tcp',
                       security: 'reality',
                       selected: false,
-                      probeKey: 'sni-$i.example',
-                      probeAddress: i < 6 ? 'shared.example' : 'other.example',
+                      probeKeys: {
+                        'sni-$i.example',
+                        i < 6 ? 'shared.example' : 'other.example',
+                      },
                     ),
                 ],
               ),
@@ -897,7 +966,7 @@ void main() {
                       transport: 'tcp',
                       security: 'reality',
                       selected: false,
-                      probeKey: 'shared.example',
+                      probeKeys: const {'shared.example'},
                     ),
                 ],
               ),

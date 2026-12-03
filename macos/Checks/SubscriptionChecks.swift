@@ -114,16 +114,34 @@ struct SubscriptionChecks {
       try expect(pick([], enabled: false, from: "empty") == nil, "a server of another subscription replaced the removed one")
     }
 
-    try check("bulk tests run at most two probes per SNI, keyed by the name the handshake sends") {
-      func key(_ outbound: [String: Any]) throws -> String? { probeKey(outbound: try JSONSerialization.data(withJSONObject: outbound)) }
-      try expect(key(["protocol": "vless", "settings": ["address": "192.0.2.1"],
-        "streamSettings": ["security": "reality", "realitySettings": ["serverName": "Shared.Example"]]]) == "shared.example",
-        "the REALITY server name is not the probe key")
-      try expect(key(["outbounds": [["protocol": "vmess", "settings": ["vnext": [["address": "Address.Example"]]],
-        "streamSettings": ["security": "tls"]]]]) == "address.example", "TLS without a name did not key by its address")
-      try expect(key(["protocol": "vless", "settings": ["address": "192.0.2.3"]]) == nil, "a plain server got an SNI key")
-      try expect(key(["protocol": "shadowquic", "settings": ["address": "192.0.2.4", "port": 443, "serverName": "Cover.Example"]]) == "cover.example",
-        "ShadowQUIC's server name is not the probe key")
+    try check("bulk tests run at most two probes per SNI or dialed host, keyed by what the handshake sends") {
+      func keys(_ outbound: [String: Any]) throws -> Set<String> {
+        probeKeys(outbound: try JSONSerialization.data(withJSONObject: outbound))
+      }
+      func hashed(_ lanes: String...) -> Set<String> { Set(lanes.map(probeFingerprint)) }
+      try expect(probeFingerprint("Shared.Example") == probeFingerprint("shared.example") &&
+        probeFingerprint("shared.example").count == 64, "a lane is not normalised before its hash")
+      try expect(keys(["protocol": "vless", "settings": ["address": "192.0.2.1", "port": 443],
+        "streamSettings": ["security": "reality", "realitySettings": ["serverName": "Shared.Example"]]]) ==
+        hashed("shared.example", "192.0.2.1"), "the REALITY server name and its address are not the probe keys")
+      try expect(keys(["outbounds": [["protocol": "vmess", "settings": ["vnext": [["address": "Address.Example", "port": 443]]],
+        "streamSettings": ["security": "tls"]]]]) == hashed("address.example"), "TLS without a name did not key by its address")
+      try expect(keys(["protocol": "vless", "settings": ["address": "192.0.2.3", "port": 443]]) == hashed("192.0.2.3"),
+        "a plain server got an SNI key")
+      try expect(keys(["protocol": "shadowquic", "settings": ["address": "192.0.2.4", "port": 443, "serverName": "Cover.Example"]]) ==
+        hashed("cover.example", "192.0.2.4"), "ShadowQUIC's server name is not the probe key")
+      // A chain dials its first hop: the proxy's own name and address travel inside that connection.
+      try expect(keys(["outbounds": [
+        ["tag": "proxy", "protocol": "vless", "settings": ["address": "inner.example", "port": 443],
+         "streamSettings": ["security": "reality", "realitySettings": ["serverName": "inner-sni.example"],
+                            "sockopt": ["dialerProxy": "hop"]]],
+        ["tag": "hop", "protocol": "trojan", "settings": ["servers": [["address": "Hop.Example", "port": 443, "password": "x"]]],
+         "streamSettings": ["security": "tls", "tlsSettings": ["serverName": "Hop-SNI.example"]]],
+      ]]) == hashed("hop-sni.example", "hop.example"), "a chain's lanes are not its first hop's")
+      // WireGuard dials each peer, never its interface address.
+      try expect(keys(["protocol": "wireguard", "settings": ["address": ["10.0.0.2/32"], "secretKey": "x",
+        "peers": [["endpoint": "[2001:DB8::1]:51820", "publicKey": "y"], ["endpoint": "Peer.Example:443", "publicKey": "z"]]]]) ==
+        hashed("2001:db8::1", "peer.example"), "WireGuard's lanes are not its peers")
       var lanes = ProbeLanes(Array(0..<8)) { [$0 < 6 ? "shared" : "other", "sni\($0)"] }
       let first = lanes.next(at: 0)
       try expect(first?.item == 0 && lanes.next(at: 0)?.item == 6, "unrelated addresses did not start together")
@@ -1380,8 +1398,15 @@ struct SubscriptionChecks {
       result = try await store.refresh(id: id, challenge: challenge)
     }
     try expect(result.warning == nil && publications == 1, "initial refresh fixture did not publish")
-    try expect(node(store)["probeKey"] as? String == "example.com", "the snapshot does not name the server's SNI")
     let nodeID = node(store)["id"] as! String
+    // The snapshot reads no Keychain item and names the lanes native scheduling uses, hashed alike.
+    secrets.reads = 0
+    let snapshotKeys = Set(node(store)["probeKeys"] as? [String] ?? [])
+    try expect(secrets.reads == 0, "the snapshot read \(secrets.reads) Keychain items for probe keys")
+    try expect(snapshotKeys == [probeFingerprint("example.com"), probeFingerprint("192.0.2.1")],
+      "the snapshot does not name the server's SNI and address")
+    try expect(snapshotKeys == probeKeys(outbound: try store.outbound(nodeID: nodeID)),
+      "the snapshot's probe keys differ from the native ones")
     try store.commitSelection(nodeID: nodeID)
     _ = try store.setFavorite(nodeID: nodeID, favorite: true)
     let revision = try store.configurationRevision(nodeID: nodeID)
@@ -1624,6 +1649,7 @@ struct SubscriptionChecks {
   final class MemorySecrets {
     var values: [String: Data] = [:]
     var failApprovalWrites = false
+    var reads = 0
     func key(_ query: CFDictionary) -> String {
       let query = query as NSDictionary
       return "\(query[kSecUseDataProtectionKeychain] as? Bool ?? false):\(query[kSecAttrAccount] as! String)"
@@ -1637,6 +1663,7 @@ struct SubscriptionChecks {
         self.values[key] = (query as NSDictionary)[kSecValueData] as? Data
         return errSecSuccess
       }, copy: { query, output in
+        self.reads += 1
         guard let value = self.values[self.key(query)] else { return errSecItemNotFound }
         output?.pointee = value as CFData
         return errSecSuccess

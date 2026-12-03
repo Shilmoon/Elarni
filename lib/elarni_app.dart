@@ -377,6 +377,10 @@ class _ElarniHomeState extends State<ElarniHome> {
   final Map<String, PingFailure> _pingUnavailable = <String, PingFailure>{};
   final Set<String> _pingSkipped = <String>{};
   final Set<String> _pingPending = <String>{};
+  // A test's start holds its SNI and server address for 500 ms, across test
+  // batches too; a batch waiting on a hold is woken when it ends.
+  final Map<String, Timer> _probeStartHolds = <String, Timer>{};
+  final Set<void Function()> _probeHoldWaiters = <void Function()>{};
   // When each server was last tested, so a failed one is not retried by every group open.
   final Map<String, double> _pingTriedAt = <String, double>{};
   // Servers of groups opened during a test; tested when it ends.
@@ -572,6 +576,9 @@ class _ElarniHomeState extends State<ElarniHome> {
       gate._ask = null;
     widget.desktop.onAction = null;
     widget.desktop.removeListener(_restorePingSettings);
+    for (final hold in _probeStartHolds.values) {
+      hold.cancel();
+    }
     _lifecycle?.dispose();
     _trafficRate.dispose();
     _pingSaveTimer?.cancel();

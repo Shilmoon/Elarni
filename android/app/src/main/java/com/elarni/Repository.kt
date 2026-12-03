@@ -1211,9 +1211,11 @@ class Repository(private val app: ElarniApplication) {
                             ids.filter { id -> runCatching { Automation.tcp443(catalog.node(id).mapObject("config")) }.getOrDefault(false) }.toSet(), russian) }
                         // As on the other platforms the round ends 60 s after it began: it runs inside the tick, which holds the lock.
                         val deadline = Automation.clock() + 60
+                        // The first server the deadline left unmeasured opens the next round.
+                        var unmeasured: String? = null
                         for (id in automation.round(order, catalog.selected, time)) {
                             check(generation)
-                            if (Automation.clock() + 5 > deadline) break
+                            if (Automation.clock() + 5 > deadline) { unmeasured = unmeasured ?: id; break }
                             // Like the health check, a candidate qualifies on a target that answers; the second target is
                             // tried only when the first fails, as each costs a handshake. Starts toward one SNI or server
                             // address are at least 500 ms apart, and a probe starts only when its 5 s fit the round.
@@ -1228,11 +1230,12 @@ class Repository(private val app: ElarniApplication) {
                                 probeStarts.started(keys, android.os.SystemClock.elapsedRealtime())
                                 runCatching { engine.probe(catalog, id, target.copy().put("protocol", "proxy").put("method", "GET").put("timeout", 5)).getDouble("latencyMs") }.getOrNull()
                             }
-                            // One the deadline left unmeasured waits out the cooldown without counting as a failure.
-                            if (cut && score == null) { automation.cooldown[id] = time + 60; continue }
+                            // One the deadline left unmeasured is no failure: the next round starts with it.
+                            if (cut && score == null) { unmeasured = unmeasured ?: id; continue }
                             automation.observe(id, score != null, id in russian)
                             if (score == null) automation.cooldown[id] = time + 60 else scores[id] = score
                         }
+                        unmeasured?.let(automation::roundStopped)
                         var chosen = automation.choose(config.string("policy"), order, catalog.selected, scores, healthy, time)
                         // The server about to replace this one must pass transfers too; one that stalls is skipped. The next
                         // winner, unchecked past the deadline, does not replace the selected server.

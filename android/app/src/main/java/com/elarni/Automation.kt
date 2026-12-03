@@ -88,11 +88,17 @@ class Automation(saved: JSONObject) {
     fun round(order: List<String>, current: String, time: Double): List<String> {
         val eligible = order.filter { (cooldown[it] ?: 0.0) <= time }
         val rest = eligible.filter { it != current }
-        val offset = if (rest.isEmpty()) 0 else rotation % rest.size
+        val resume = resumeAt?.let(rest::indexOf) ?: -1
+        resumeAt = null
+        val offset = if (rest.isEmpty()) 0 else if (resume >= 0) resume else rotation % rest.size
         val output = (eligible.filter { it == current } + rest.drop(offset) + rest.take(offset)).take(10)
         if (rest.isNotEmpty()) rotation = (offset + output.count { it != current }) % rest.size
         return output
     }
+    private var resumeAt: String? = null
+    /** The last round ended before measuring [id]: the next starts with it, so servers after a deadline's cut are not
+     *  left out round after round. */
+    fun roundStopped(id: String) { resumeAt = id }
     fun choose(policy: String, order: List<String>, current: String, scores: Map<String, Double>, healthy: Boolean, time: Double): String? {
         val eligible = order.filter { scores.containsKey(it) && (healthy || it != current) }
         if (policy == "fixed") return current.takeIf { it in eligible }

@@ -79,14 +79,16 @@ func MeasureDelayContext(ctx context.Context, timeout int, url string, proxy str
 		return PingDelayError, err
 	}
 	defer c.CloseIdleConnections()
-	request := func() (int64, error) { return pingHTTPRequestContext(ctx, c, url, timeout, method, expected...) }
+	request := func(reuse bool) (int64, error) {
+		return pingHTTPRequestContext(ctx, c, url, timeout, method, reuse, expected...)
+	}
 	if mode == "keepalive" {
-		if _, err := request(); err != nil {
+		if _, err := request(true); err != nil {
 			return PingDelayError, err
 		}
-		return request()
+		return request(false)
 	}
-	first, err := request()
+	first, err := request(false)
 	if mode != "double" || err != nil {
 		return first, err
 	}
@@ -153,6 +155,9 @@ func PingHTTPSamplesContext(ctx context.Context, c *http.Client, url string, tim
 	}
 	dial := transport.DialContext
 	if dial == nil {
+		// Go offers HTTP/2 only to a transport with its own dialer when asked: the guard below must
+		// not turn a probe of an HTTP/2 target into an HTTP/1.1 one.
+		transport.ForceAttemptHTTP2 = true
 		dial = (&net.Dialer{}).DialContext
 	}
 	var dialed atomic.Bool
@@ -162,13 +167,13 @@ func PingHTTPSamplesContext(ctx context.Context, c *http.Client, url string, tim
 		}
 		return dial(ctx, network, address)
 	}
-	warmup, err := pingHTTPRequestContext(ctx, c, url, timeout, method, expected...)
+	warmup, err := pingHTTPRequestContext(ctx, c, url, timeout, method, true, expected...)
 	if err != nil {
 		return warmup, nil, err
 	}
 	delays := make([]int64, 0, samples)
-	for range samples {
-		delay, err := pingHTTPRequestContext(ctx, c, url, timeout, method, expected...)
+	for sample := range samples {
+		delay, err := pingHTTPRequestContext(ctx, c, url, timeout, method, sample < samples-1, expected...)
 		if errors.Is(err, errSampleRedial) {
 			break
 		}
@@ -188,6 +193,8 @@ func PingHTTPSamplesContext(ctx context.Context, c *http.Client, url string, tim
 func coreHTTPClient(timeout time.Duration, proxy string, keepAlive bool) (*http.Client, error) {
 	tr := &http.Transport{
 		DisableKeepAlives: !keepAlive,
+		// What Go offers a plain transport, kept when a caller sets its dialer or TLS.
+		ForceAttemptHTTP2: true,
 	}
 
 	if len(proxy) > 0 {
@@ -207,10 +214,13 @@ func coreHTTPClient(timeout time.Duration, proxy string, keepAlive bool) (*http.
 
 // PingHTTPRequestContext checks one request with the caller's client, such as one that dials through a running core.
 func PingHTTPRequestContext(ctx context.Context, c *http.Client, url string, timeout int, method string, expected ...*ExpectedResponse) (int64, error) {
-	return pingHTTPRequestContext(ctx, c, url, timeout, method, expected...)
+	return pingHTTPRequestContext(ctx, c, url, timeout, method, false, expected...)
 }
 
-func pingHTTPRequestContext(ctx context.Context, c *http.Client, url string, timeout int, method string, expected ...*ExpectedResponse) (int64, error) {
+// pingHTTPRequestContext checks one request. reuse says the connection carries another request
+// after this one: a passed answer's body is then read to its end, up to drainLimit, so the
+// connection can be kept; otherwise the body is closed at once.
+func pingHTTPRequestContext(ctx context.Context, c *http.Client, url string, timeout int, method string, reuse bool, expected ...*ExpectedResponse) (int64, error) {
 	if method != "GET" && method != "HEAD" {
 		return PingDelayError, fmt.Errorf("unsupported HTTP method")
 	}
@@ -236,10 +246,12 @@ func pingHTTPRequestContext(ctx context.Context, c *http.Client, url string, tim
 		}
 		return PingDelayError, err
 	}
-	// The rest of a body is read, up to drainLimit, so a kept connection can carry the next
-	// request; the delay does not include it.
+	// The delay does not include reading the rest of a passed body.
+	passed := false
 	defer func() {
-		_, _ = io.Copy(io.Discard, io.LimitReader(response.Body, drainLimit))
+		if reuse && passed {
+			_, _ = io.Copy(io.Discard, io.LimitReader(response.Body, drainLimit))
+		}
 		response.Body.Close()
 	}()
 	if response.StatusCode < 200 || response.StatusCode >= 300 {
@@ -255,12 +267,16 @@ func pingHTTPRequestContext(ctx context.Context, c *http.Client, url string, tim
 			return PingDelayError, err
 		}
 		if contract.Trace != nil {
-			if len(body) > 4096 || !contract.Trace.read(string(body)) {
+			// Each answer names its own exit; one without it fails, whatever an earlier one said.
+			var exit Exit
+			if len(body) > 4096 || !exit.read(string(body)) {
 				return PingDelayError, fmt.Errorf("unexpected_response_body")
 			}
+			*contract.Trace = exit
 		} else if len(body) > 4096 || string(body) != contract.Body {
 			return PingDelayError, fmt.Errorf("unexpected_response_body")
 		}
 	}
+	passed = true
 	return time.Since(start).Milliseconds(), nil
 }

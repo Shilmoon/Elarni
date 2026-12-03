@@ -2,6 +2,7 @@ package nodep
 
 import (
 	"context"
+	"crypto/tls"
 	"io"
 	"net"
 	"net/http"
@@ -156,5 +157,121 @@ func TestSamplesReuseTheConnectionAfterABody(t *testing.T) {
 	}
 	if n, m := connections.Load(), requests.Load(); n != 1 || m != 4 {
 		t.Errorf("a %d-byte body: %d connections and %d requests, want 1 and 4", len(body), n, m)
+	}
+}
+
+// h2Target serves 204 over HTTP/2 only (ALPN h2, no http/1.1), counts its connections and records
+// the protocols each client offered.
+func h2Target(t *testing.T) (*httptest.Server, *atomic.Int32, func() [][]string) {
+	var connections atomic.Int32
+	var mu sync.Mutex
+	var offered [][]string
+	target := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.ProtoMajor != 2 {
+			w.WriteHeader(http.StatusHTTPVersionNotSupported)
+			return
+		}
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	target.EnableHTTP2 = true
+	target.TLS = &tls.Config{GetConfigForClient: func(hello *tls.ClientHelloInfo) (*tls.Config, error) {
+		mu.Lock()
+		offered = append(offered, slices.Clone(hello.SupportedProtos))
+		mu.Unlock()
+		return nil, nil
+	}}
+	target.Config.ConnState = func(_ net.Conn, state http.ConnState) {
+		if state == http.StateNew {
+			connections.Add(1)
+		}
+	}
+	target.StartTLS()
+	target.TLS.NextProtos = []string{"h2"}
+	t.Cleanup(target.Close)
+	return target, &connections, func() [][]string { mu.Lock(); defer mu.Unlock(); return slices.Clone(offered) }
+}
+
+// The one-dial guard of a sampled probe replaced the transport's dialer, and Go then stopped
+// offering HTTP/2: a target that speaks only HTTP/2 passed one probe and failed a sampled one.
+func TestSamplesOfferTheSameProtocolsAsOneRequest(t *testing.T) {
+	target, _, offered := h2Target(t)
+	// The test target's certificate is not trusted here: only the client's hello counts.
+	_, _ = MeasureDelayContext(context.Background(), 2, target.URL, "", "GET", "default", noContent)
+	_, _, _ = MeasureContext(context.Background(), 2, target.URL, "", "GET", "default", 3, noContent)
+	hellos := offered()
+	if len(hellos) != 2 || !slices.Contains(hellos[0], "h2") || !slices.Equal(hellos[0], hellos[1]) {
+		t.Fatalf("one request and a sampled probe offered %v, want the same protocols with h2", hellos)
+	}
+}
+
+// With the target's certificate trusted, an HTTP/2-only target passes one request and a sampled
+// probe, and the samples share one connection.
+func TestSamplesReachAnHTTP2OnlyTarget(t *testing.T) {
+	target, connections, _ := h2Target(t)
+	trusted := func(keepAlive bool) *http.Client {
+		c, err := coreHTTPClient(2*time.Second, "", keepAlive)
+		if err != nil {
+			t.Fatal(err)
+		}
+		c.Transport.(*http.Transport).TLSClientConfig = target.Client().Transport.(*http.Transport).TLSClientConfig.Clone()
+		return c
+	}
+	if _, err := pingHTTPRequestContext(context.Background(), trusted(false), target.URL, 2, "GET", false, noContent); err != nil {
+		t.Errorf("one request to an HTTP/2-only target failed: %v", err)
+	}
+	connections.Store(0)
+	sampled := trusted(true)
+	defer sampled.CloseIdleConnections()
+	_, delays, err := PingHTTPSamplesContext(context.Background(), sampled, target.URL, 2, "GET", 3, noContent)
+	if err != nil || len(delays) != 3 {
+		t.Fatalf("a sampled probe of an HTTP/2-only target gave %v, %v", delays, err)
+	}
+	if n := connections.Load(); n != 1 {
+		t.Errorf("three samples over HTTP/2 opened %d connections, want 1", n)
+	}
+}
+
+// A failed answer was read to its end before the probe returned: a target that answered 503 and
+// held its body back kept a single probe until its timeout.
+func TestFailedAnswerReturnsWithoutReadingItsBody(t *testing.T) {
+	release := make(chan struct{})
+	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Length", "1000")
+		w.WriteHeader(http.StatusServiceUnavailable)
+		w.(http.Flusher).Flush()
+		<-release
+	}))
+	defer target.Close()
+	defer close(release)
+	for _, samples := range []int{0, 3} {
+		started := time.Now()
+		_, _, err := MeasureContext(context.Background(), 1, target.URL, "", "GET", "default", samples, noContent)
+		if elapsed := time.Since(started); err == nil || elapsed > 500*time.Millisecond {
+			t.Errorf("samples %d: a 503 with a held body returned after %v with %v, want a failure at once", samples, elapsed, err)
+		}
+	}
+}
+
+// Each sample's trace body is read into its own exit: a later sample whose body carries no trace
+// fails the probe instead of passing on the warm-up's exit.
+func TestEverySampleMustCarryTheTrace(t *testing.T) {
+	var requests atomic.Int32
+	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		if requests.Add(1) == 1 {
+			_, _ = io.WriteString(w, "fl=1\nip=192.0.2.7\nloc=NL\n")
+			return
+		}
+		_, _ = io.WriteString(w, "unrelated text")
+	}))
+	defer target.Close()
+	exit := &Exit{}
+	_, delays, err := MeasureContext(context.Background(), 2, target.URL, "", "GET", "default", 3, &ExpectedResponse{Status: 200, Trace: exit})
+	if err == nil {
+		t.Errorf("samples without a trace passed with delays %v and exit %+v", delays, *exit)
+	}
+	requests.Store(0)
+	exit = &Exit{}
+	if _, err := MeasureDelayContext(context.Background(), 2, target.URL, "", "GET", "default", &ExpectedResponse{Status: 200, Trace: exit}); err != nil || *exit != (Exit{IP: "192.0.2.7", Country: "NL"}) {
+		t.Errorf("one traced request gave %+v, %v", *exit, err)
 	}
 }

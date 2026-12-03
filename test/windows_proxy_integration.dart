@@ -321,13 +321,15 @@ void main() {
     target = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
     target.listen((request) async {
       targetRequests++;
-      request.response.persistentConnection = false;
+      // Keep the connection open when the client asks for keep-alive (sampled
+      // probes time their samples over one connection); clients that send
+      // Connection: close still close it.
       // As Cloudflare's trace, which Check exit reads.
-      request.response.write(
-        request.uri.path == '/cdn-cgi/trace'
-            ? 'fl=29f\nh=cp.cloudflare.com\nip=203.0.113.7\ncolo=FRA\nloc=DE\n'
-            : body,
-      );
+      final text = request.uri.path == '/cdn-cgi/trace'
+          ? 'fl=29f\nh=cp.cloudflare.com\nip=203.0.113.7\ncolo=FRA\nloc=DE\n'
+          : body;
+      request.response.contentLength = utf8.encode(text).length;
+      request.response.write(text);
       await request.response.close();
     });
     final port = await freePort();

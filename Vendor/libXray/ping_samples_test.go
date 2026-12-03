@@ -217,3 +217,46 @@ func TestPingSamplesKeepTheTimeoutForEachRequest(t *testing.T) {
 	defer xray.StopXray()
 	passed("running core", ping(map[string]any{"runningCore": true, "mode": nil}, ""))
 }
+
+// A transfer check takes no samples: both the operation and the request refuse them, and a
+// prepared transfer keeps its own deadline, the timeout and the start margin.
+func TestTransferChecksTakeNoSamples(t *testing.T) {
+	type reply struct {
+		Success bool   `json:"success"`
+		Error   string `json:"error"`
+	}
+	call := func(invoke func(json.RawMessage) string, request map[string]any) reply {
+		t.Helper()
+		payload, _ := json.Marshal(request)
+		var response reply
+		if err := json.Unmarshal([]byte(invoke(payload)), &response); err != nil {
+			t.Fatal(err)
+		}
+		return response
+	}
+	prepare := func(payload json.RawMessage) string { return invokeProbeOperation(LibXrayMethodPrepareProbe, payload) }
+	release := func(id string) {
+		payload, _ := json.Marshal(map[string]any{"operationId": id})
+		invokeProbeOperation(LibXrayMethodReleaseProbe, payload)
+	}
+	sampled := "00000000-0000-4000-8000-00000000b001"
+	if response := call(prepare, map[string]any{"operationId": sampled, "timeout": 2, "transfer": true, "samples": 3}); response.Success {
+		release(sampled)
+		t.Errorf("a transfer operation took samples")
+	}
+	if response := call(invokePing, map[string]any{"url": "http://127.0.0.1:1/", "method": "GET", "timeout": 2,
+		"transfer": true, "samples": 3, "packetPath": true}); response.Success || response.Error != "invalid_transfer_check" {
+		t.Errorf("a transfer check with samples: %+v", response)
+	}
+	plain := "00000000-0000-4000-8000-00000000b002"
+	if response := call(prepare, map[string]any{"operationId": plain, "timeout": 2, "transfer": true}); !response.Success {
+		t.Fatalf("a transfer operation was refused: %+v", response)
+	}
+	defer release(plain)
+	probeOperations.Lock()
+	deadline, ok := probeOperations.items[plain].ctx.Deadline()
+	probeOperations.Unlock()
+	if limit := 2*time.Second + transferStartMargin; !ok || time.Until(deadline) > limit {
+		t.Errorf("a transfer operation's deadline is %v away, want at most %v", time.Until(deadline), limit)
+	}
+}

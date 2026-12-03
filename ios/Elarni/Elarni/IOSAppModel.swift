@@ -1396,10 +1396,12 @@ final class IOSAppModel {
     // The probe's warm-up and samples keep their timeout each; one that cannot end by the deadline does not start.
     let budget = AutomationPolicy.probeSeconds(timeout: 5, samples: AutomationPolicy.roundSamples)
     defer { testingIDs = [] }
+    // The first server the deadline left unmeasured opens the next round.
+    var unmeasured: String?
     for id in round {
       try Task.checkCancellation()
       guard foreground, epoch == recovery.epoch else { throw CancellationError() }
-      guard ProcessInfo.processInfo.systemUptime + budget < deadline else { break }
+      guard ProcessInfo.processInfo.systemUptime + budget < deadline else { unmeasured = unmeasured ?? id; break }
       guard let node = nodes.first(where: { $0.id == id }) else { continue }
       recoveryStatus = String(localized: "Comparing allowed servers")
       testingIDs = [id]
@@ -1416,11 +1418,14 @@ final class IOSAppModel {
         recovery.record(node: id, reference: try store.configurationRevision(nodeID: id), samples: result.delays, now: ProcessInfo.processInfo.systemUptime)
         probes[id] = ProbeResult(milliseconds: result.delay, status: "Passed", revision: node.revision, date: Date(), mode: "activeProxy")
       } catch is CancellationError { throw CancellationError() }
+      // Waiting its turn took the time it needed: it is not a failure.
+      catch AutomationFailure.deadline { unmeasured = unmeasured ?? id }
       catch {
         if probeQuarantined { throw AutomationFailure.quarantine }
         recovery.reject(node: id, transient: true, now: ProcessInfo.processInfo.systemUptime)
       }
     }
+    if let unmeasured { recovery.roundStopped(unmeasured) }
     var scores: [String: Double] = [:]
     for id in round {
       scores[id] = recovery.score(node: id, reference: try store.configurationRevision(nodeID: id), now: ProcessInfo.processInfo.systemUptime)

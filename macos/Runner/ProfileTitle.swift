@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 
 /// An undecodable "base64:" title is absent, as on Android and desktop.
@@ -12,42 +13,52 @@ func decodedBase64Text(_ encoded: String) -> String? {
   (try? RoutingDomainDecoder.request("decodeBase64Text", payload: ["text": encoded]))?["text"] as? String
 }
 
-/// The SNI a probe's handshake sends: bulk tests run at most two probes per SNI,
-/// as TSPU counts handshakes per SNI. TLS without a name sends the address;
-/// ShadowQUIC keeps its name in its own settings.
-func probeKey(outbound data: Data) -> String? {
-  guard let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return nil }
-  return probeKey(outbound: root)
+/// The lanes a probe of a server uses, hashed (`probeFingerprint`): the hosts the device dials (the physical
+/// endpoints profileEndpoints names: a chain's first hop, each WireGuard peer, never an interface address) and
+/// the SNI their handshakes send. TSPU counts handshakes per SNI and per server, so tests that share a lane
+/// start at least 500 ms apart, two at a time. Empty for a profile the domain rejects.
+func probeKeys(outbound root: [String: Any]) -> Set<String> {
+  let config: [String: Any] = root["outbounds"] is [Any] ? root : ["outbounds": [root]]
+  guard let reply = try? RoutingDomainDecoder.request("profileEndpoints", payload: ["config": config]) else { return [] }
+  return Set(probeLanes(outbounds: config["outbounds"] as? [[String: Any]] ?? [],
+    endpoints: reply["endpoints"] as? [[String: Any]] ?? []).map(probeFingerprint))
 }
 
-private func probeKey(outbound root: [String: Any]) -> String? {
-  for outbound in root["outbounds"] as? [[String: Any]] ?? [root] {
-    let stream = outbound["streamSettings"] as? [String: Any]
-    let settings = outbound["settings"] as? [String: Any]
-    let server = ((settings?["vnext"] ?? settings?["servers"]) as? [[String: Any]])?.first
-    let named = ["realitySettings", "tlsSettings"].lazy
-      .compactMap { (stream?[$0] as? [String: Any])?["serverName"] as? String }.first { !$0.isEmpty }
-    let address = ["tls", "reality"].contains(stream?["security"] as? String ?? "")
-      ? settings?["address"] as? String ?? server?["address"] as? String : nil
-    let own = outbound["protocol"] as? String == "shadowquic" ? settings?["serverName"] as? String : nil
-    if let key = named ?? own.flatMap({ $0.isEmpty ? nil : $0 }) ?? address, !key.isEmpty { return key.lowercased() }
-  }
-  return nil
+func probeKeys(outbound data: Data) -> Set<String> {
+  guard let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return [] }
+  return probeKeys(outbound: root)
 }
 
-func probeAddress(outbound root: [String: Any]) -> String? {
-  for outbound in root["outbounds"] as? [[String: Any]] ?? [root] {
-    let settings = outbound["settings"] as? [String: Any]
-    let server = ((settings?["vnext"] ?? settings?["servers"]) as? [[String: Any]])?.first
-    if let address = settings?["address"] as? String ?? server?["address"] as? String, !address.isEmpty {
-      return address.lowercased()
+/// The plain lanes of `endpoints` as profileEndpoints returns them for `outbounds`.
+func probeLanes(outbounds: [[String: Any]], endpoints: [[String: Any]]) -> Set<String> {
+  var lanes = Set<String>()
+  for endpoint in endpoints {
+    guard endpoint["physical"] as? Bool == true, let host = endpoint["host"] as? String, !host.isEmpty else { continue }
+    lanes.insert(host.lowercased())
+    let path = (endpoint["addressPath"] as? String ?? "").split(separator: "/")
+    if path.count > 2, path[0] == "outbounds", let index = Int(path[1]), outbounds.indices.contains(index),
+       let name = probeName(outbound: outbounds[index], host: host) {
+      lanes.insert(name)
     }
   }
-  return nil
+  return lanes
 }
 
-func probeKeys(outbound root: [String: Any]) -> Set<String> {
-  Set([probeKey(outbound: root), probeAddress(outbound: root)].compactMap { $0 })
+/// The SNI a handshake to `host` sends: TLS without a name sends the address; ShadowQUIC keeps its name in its
+/// own settings.
+private func probeName(outbound: [String: Any], host: String) -> String? {
+  let stream = outbound["streamSettings"] as? [String: Any]
+  let settings = outbound["settings"] as? [String: Any]
+  let named = ["realitySettings", "tlsSettings"].lazy
+    .compactMap { (stream?[$0] as? [String: Any])?["serverName"] as? String }.first { !$0.isEmpty }
+  let own = outbound["protocol"] as? String == "shadowquic" ? settings?["serverName"] as? String : nil
+  let address = ["tls", "reality"].contains(stream?["security"] as? String ?? "") ? host : nil
+  return (named ?? own.flatMap { $0.isEmpty ? nil : $0 } ?? address)?.lowercased()
+}
+
+/// A lane as snapshots and stored servers carry it: no server name or address leaves the store in the clear.
+func probeFingerprint(_ lane: String) -> String {
+  SHA256.hash(data: Data(lane.lowercased().utf8)).map { String(format: "%02x", $0) }.joined()
 }
 
 struct ProbeStartSpacing {

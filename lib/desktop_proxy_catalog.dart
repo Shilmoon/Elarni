@@ -276,6 +276,9 @@ extension _ProxyCatalog on DesktopProxy {
     // Failover: the server to start instead of one that failed to start or
     // verify, or null to roll back.
     String? Function(Object error)? next,
+    // Runs before each attempt to start a selected server, the first and
+    // each [next] one; its failure ends the change.
+    Future<void> Function(DesktopCatalog)? beforeAttempt,
   }) async {
     _checkGeneration(await _interruptManualProbes());
     if (_operation != null || {'connecting', 'disconnecting'}.contains(_state))
@@ -415,6 +418,7 @@ extension _ProxyCatalog on DesktopProxy {
 
         // Semantics do not depend on the selection, so they hold for each try.
         for (;;) {
+          if (candidate.selected != null) await beforeAttempt?.call(candidate);
           try {
             // A running VPN captures this app's lookups too, so the
             // replacement's servers would resolve through the old tunnel,
