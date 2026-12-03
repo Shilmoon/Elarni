@@ -40,6 +40,18 @@ func movableSocket(ctx context.Context) bool {
 	return movable
 }
 
+type trackedSocketKey struct{}
+
+// ContextWithTrackedSocket returns a context whose system dialer calls tracked for each UDP socket it records
+// for MovePacketSocket, before the dial returns it (Elarni). A caller that would reopen its socket after a
+// network change learns that the platform keeps this one where it still reaches its server and moves it
+// when it stops; a socket the platform does not record (no hook, pinned to a source or an interface,
+// transparent) keeps its path, so its caller reopens it. A dial through another outbound (dialerProxy) may
+// call tracked for that outbound's own socket, later: its caller does not count it.
+func ContextWithTrackedSocket(ctx context.Context, tracked func()) context.Context {
+	return context.WithValue(ctx, trackedSocketKey{}, tracked)
+}
+
 // packetSocket is one UDP socket of the system dialer.
 type packetSocket struct {
 	conn    weak.Pointer[stdnet.UDPConn] // weak, and no RawConn kept: the set holds no descriptor open
@@ -94,6 +106,9 @@ func trackPacketSocket(ctx context.Context, conn net.PacketConn, dest *stdnet.UD
 			udp.Close()
 			return errPacketSocketLost
 		}
+	}
+	if tracked, _ := ctx.Value(trackedSocketKey{}).(func()); tracked != nil {
+		tracked()
 	}
 	return nil
 }

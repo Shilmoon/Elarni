@@ -60,6 +60,9 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
 - Android: with per-app routing set to only apps that are not installed, the app's own ShadowQUIC
   connection to the server could enter its own VPN. It now always goes outside it, as the app's
   other connections do.
+- A WireGuard or AmneziaWG server whose connection could not move to a new network at once comes
+  back with the next network change, and calls, games and downloads already going through it
+  continue. Before, they stayed dead until an app opened a new connection.
 
 ## 0.6.6 - 2026-11-30
 
