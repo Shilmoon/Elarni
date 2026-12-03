@@ -9,6 +9,11 @@ import tempfile
 import time
 import unittest
 
+try:
+    import fcntl
+except ImportError:  # Windows
+    fcntl = None
+
 RECORDER = Path(__file__).with_name('check_report.py').resolve()
 
 
@@ -19,6 +24,10 @@ class CheckReportIntegration(unittest.TestCase):
         self.root = Path(self.temporary.name).resolve()
         self.env = os.environ.copy()
         self.env.pop('ELARNI_CHECK_REPORT', None)
+        self.env.pop('ELARNI_CHECK_SLOT', None)
+        # The machine's real check slots stay out of the tests.
+        self.slots = self.root / 'slots'
+        self.env.update(ELARNI_CHECK_SLOT_DIR=str(self.slots), ELARNI_CHECK_SLOTS='1')
 
     def run_check(self, command):
         return subprocess.run([sys.executable, str(RECORDER), '--', *command],
@@ -103,6 +112,60 @@ finally:
             if process.poll() is None:
                 process.kill()
                 process.communicate()
+
+    def hold_slot(self):
+        """Take slot 0 the way another check run would; released at cleanup."""
+        self.slots.mkdir(parents=True, exist_ok=True)
+        handle = open(self.slots / 'slot-0', 'a+')
+        self.addCleanup(handle.close)
+        fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        handle.write('pid 1 in /elsewhere: sh scripts/check-tests rust\n')
+        handle.flush()
+        return handle
+
+    @unittest.skipIf(fcntl is None, 'Windows has no check slots')
+    def test_a_check_waits_for_the_slot_another_run_holds_and_names_it(self):
+        holder = self.hold_slot()
+        process = subprocess.Popen([sys.executable, str(RECORDER), '--', sys.executable, '-c',
+                                    'from pathlib import Path; Path("ran").touch()'],
+                                   cwd=self.root, env=self.env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        try:
+            deadline = time.monotonic() + 3
+            while process.poll() is None and time.monotonic() < deadline:
+                time.sleep(.05)
+            self.assertIsNone(process.poll(), 'the check did not wait for the held slot')
+            self.assertFalse((self.root / 'ran').exists())
+            holder.close()
+            stdout, stderr = process.communicate(timeout=20)
+            self.assertEqual(process.returncode, 0, stderr)
+            self.assertTrue((self.root / 'ran').exists())
+            self.assertIn('Waiting for a check slot', stderr)
+            self.assertIn('/elsewhere: sh scripts/check-tests rust', stderr)
+        finally:
+            if process.poll() is None:
+                process.kill()
+                process.communicate()
+
+    @unittest.skipIf(fcntl is None, 'Windows has no check slots')
+    def test_checks_inside_a_run_and_without_a_limit_do_not_wait(self):
+        self.hold_slot()
+        command = [sys.executable, '-c', 'print("ran")']
+        for extra in ({'ELARNI_CHECK_SLOT': '0'}, {'ELARNI_CHECK_REPORT': str(self.root)}, {'ELARNI_CHECK_SLOTS': '0'}):
+            with self.subTest(env=extra):
+                result = subprocess.run([sys.executable, str(RECORDER), '--', *command], cwd=self.root,
+                                        env=dict(self.env, **extra), capture_output=True, text=True, timeout=20)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertIn('ran', result.stdout)
+                self.assertNotIn('Waiting for a check slot', result.stderr)
+
+    @unittest.skipIf(fcntl is None, 'Windows has no check slots')
+    def test_the_slot_holder_passes_it_to_the_checks_it_starts(self):
+        # A nested check_report run inside the outer one sees the slot and runs at once.
+        nested = [sys.executable, str(RECORDER), '--', sys.executable, '-c',
+                  'import os; print("slot", os.environ.get("ELARNI_CHECK_SLOT"))']
+        result = self.run_check(nested)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn('slot 0', result.stdout)
 
 
 if __name__ == '__main__':
