@@ -7,6 +7,9 @@ for elarni_python in python3 python; do "$elarni_python" -c '' 2>/dev/null && br
 if [ -z "${ELARNI_CHECK_REPORT:-}" ]; then
   exec "$elarni_python" scripts/check_report.py -- sh "$root/scripts/check-tests" "$@"
 fi
+# Without -trimpath Go's build cache keys every package on its directory, so a new worktree compiled all of
+# Vendor/ again; with it, worktrees share compiled packages.
+case "${1:-}" in go|race) export GOFLAGS="${GOFLAGS:+$GOFLAGS }-trimpath" ;; esac
 case "${1:-}" in
   go)
     # The ShadowQUIC outbound's tests start the client program, load the client library and run the test server.
