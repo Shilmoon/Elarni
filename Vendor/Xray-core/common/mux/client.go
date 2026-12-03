@@ -4,8 +4,10 @@ import (
 	"context"
 	goerrors "errors"
 	"io"
+	"runtime"
 	"sync"
 	"time"
+	"weak"
 
 	"github.com/xtls/xray-core/common"
 	"github.com/xtls/xray-core/common/buf"
@@ -51,6 +53,40 @@ type IncrementalWorkerPicker struct {
 	access      sync.Mutex
 	workers     []*ClientWorker
 	cleanupTask *task.Periodic
+	watching    bool // Elarni: retireWorkers runs on each socket path change
+}
+
+// Elarni: a network change may leave the connections of the workers on a dead path, where a new session
+// waits for the connection's timeout. The workers this picker dialed take no new session after a change:
+// new sessions go to a new connection while the open ones drain on the old.
+
+// watchPathChanges registers retireWorkers once; under p.access. The listener holds p weakly and leaves
+// when p is collected: a picker has no Close.
+func (p *IncrementalWorkerPicker) watchPathChanges() {
+	if p.watching {
+		return
+	}
+	p.watching = true
+	picker := weak.Make(p)
+	remove := internet.OnSocketPathChange(func() {
+		if p := picker.Value(); p != nil {
+			p.retireWorkers()
+		}
+	})
+	runtime.AddCleanup(p, func(remove func()) { remove() }, remove)
+}
+
+// retireWorkers retires the workers this picker dialed and lets go of the ones closed.
+func (p *IncrementalWorkerPicker) retireWorkers() {
+	p.access.Lock()
+	defer p.access.Unlock()
+
+	for _, w := range p.workers {
+		if w.dialed {
+			w.sessionManager.Retire()
+		}
+	}
+	p.cleanup()
 }
 
 func (p *IncrementalWorkerPicker) cleanupFunc() error {
@@ -99,6 +135,7 @@ func (p *IncrementalWorkerPicker) pickInternal() (*ClientWorker, bool, error) {
 	}
 
 	p.cleanup()
+	p.watchPathChanges()
 
 	worker, err := p.Factory.Create()
 	if err != nil {
@@ -147,6 +184,7 @@ func (f *DialingWorkerFactory) Create() (*ClientWorker, error) {
 	if err != nil {
 		return nil, err
 	}
+	c.dialed = true // Elarni: a network change retires it, the picker dials its replacement
 
 	go func(p proxy.Outbound, d internet.Dialer, c common.Closable) {
 		outbounds := []*session.Outbound{{
@@ -179,6 +217,9 @@ type ClientWorker struct {
 	done           *done.Instance
 	timer          *time.Ticker
 	strategy       ClientStrategy
+	// Elarni: opened by DialingWorkerFactory, so a network change may retire it. A reverse portal's
+	// worker is not: its picker cannot open another.
+	dialed bool
 }
 
 var (
@@ -227,6 +268,7 @@ func (m *ClientWorker) Close() error {
 func (m *ClientWorker) monitor() {
 	defer m.timer.Stop()
 
+	drained := m.sessionManager.drained.Wait()
 	for {
 		checkSize := m.sessionManager.Size()
 		checkCount := m.sessionManager.Count()
@@ -234,9 +276,19 @@ func (m *ClientWorker) monitor() {
 		case <-m.done.Wait():
 			// Elarni: the sessions still open lost their carrier
 			m.sessionManager.Interrupt()
-			common.Interrupt(m.link.Writer)
+			// Elarni: MutexWriter passes on only writes; the carrier below it is interrupted, so that the
+			// outbound ends the connection now rather than at its idle timeout.
+			if w, ok := m.link.Writer.(*MutexWriter); ok {
+				common.Interrupt(w.Writer)
+			} else {
+				common.Interrupt(m.link.Writer)
+			}
 			common.Interrupt(m.link.Reader)
 			return
+		case <-drained:
+			// Elarni: retired by a network change, and its last session ended: the carrier ends now
+			drained = nil
+			common.Must(m.done.Close())
 		case <-m.timer.C:
 			if m.sessionManager.CloseIfNoSessionAndIdle(checkSize, checkCount) {
 				common.Must(m.done.Close())
@@ -324,7 +376,7 @@ func (m *ClientWorker) IsClosing() bool {
 // IsFull returns true if this ClientWorker is unable to accept more connections.
 // it might be because it is closing, or the number of connections has reached the limit.
 func (m *ClientWorker) IsFull() bool {
-	if m.IsClosing() || m.Closed() {
+	if m.IsClosing() || m.Closed() || m.sessionManager.Retired() { // Elarni: retired by a network change
 		return true
 	}
 

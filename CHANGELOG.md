@@ -75,6 +75,9 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
 - Apps that use the system proxy now see a connection that a network change cut as dropped, not as
   finished, so a cut download ends with an error instead of looking complete. With multiplexing on,
   a reply the server reports as failed also ends with an error.
+- With mux turned on for a server, new connections after a network change open a new server
+  connection instead of waiting on the old one, which the change may have left dead; connections
+  already open stay on the old one until they end.
 
 ## 0.6.6 - 2026-11-30
 
