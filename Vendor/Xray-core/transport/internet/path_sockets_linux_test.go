@@ -9,13 +9,17 @@ import (
 	"os"
 	"os/exec"
 	"regexp"
+	"runtime"
+	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
 
 	"github.com/xtls/xray-core/common/net"
+	"golang.org/x/sys/unix"
 )
 
 // A live server that stops reading keeps its window shut and answers each window probe: the dead-peer check
@@ -60,11 +64,19 @@ func TestDeadPeerCheckKeepsLivePeerThatStopsReading(t *testing.T) {
 // deletes. lift lets the packets through again; the test's end does too.
 func blackhole(t *testing.T, conn net.Conn) (lift func()) {
 	t.Helper()
+	return blackholeOn(t, conn, "lo")
+}
+
+// blackholeOn is blackhole for a connection whose packets arrive on the interface iif: the replies of its
+// server are dropped (and, on loopback, its own packets too), so that its sender gets no ACK and an idle
+// receiver no answer to its keepalives.
+func blackholeOn(t *testing.T, conn net.Conn, iif string) (lift func()) {
+	t.Helper()
 	tool := firewallTool()
 	if tool == "" {
 		t.Skip("dropping one connection's packets needs nft or iptables")
 	}
-	undo, err := dropTuple(tool, blackholeName(), conn.LocalAddr().(*stdnet.TCPAddr), conn.RemoteAddr().(*stdnet.TCPAddr))
+	undo, err := dropTuple(tool, blackholeName(), iif, conn.LocalAddr().(*stdnet.TCPAddr), conn.RemoteAddr().(*stdnet.TCPAddr))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -96,8 +108,10 @@ var blackholes atomic.Uint32
 
 // blackholeName is a table or chain name of this test process alone (iptables allows 28 characters).
 func blackholeName() string {
-	return fmt.Sprintf("elarni_t%d_%d", os.Getpid(), blackholes.Add(1))
+	return blackholeNameOf(os.Getpid(), blackholes.Add(1))
 }
+
+func blackholeNameOf(pid int, n uint32) string { return fmt.Sprintf("elarni_t%d_%d", pid, n) }
 
 func runTool(name string, args ...string) (string, error) {
 	out, err := exec.Command(name, args...).CombinedOutput()
@@ -107,9 +121,10 @@ func runTool(name string, args ...string) (string, error) {
 	return string(out), nil
 }
 
-// dropTuple drops the packets between local and remote that arrive on loopback, in the table or chain name,
-// which it creates: one that exists already fails it, and is left alone. undo deletes what it created.
-func dropTuple(tool, name string, local, remote *stdnet.TCPAddr) (undo func() error, err error) {
+// dropTuple drops the packets between local and remote that arrive on the interface iif, in the table or
+// chain name, which it creates: one that exists already fails it, and is left alone. undo deletes what it
+// created; each step's undoing is registered only once the step succeeded.
+func dropTuple(tool, name, iif string, local, remote *stdnet.TCPAddr) (undo func() error, err error) {
 	var steps []func() error // what undoes each step that succeeded, in order
 	undo = func() error {
 		var first error
@@ -136,11 +151,11 @@ func dropTuple(tool, name string, local, remote *stdnet.TCPAddr) (undo func() er
 			return fail(err)
 		}
 		steps = append(steps, func() error { _, err := runTool("nft", "delete", "table", "inet", name); return err })
-		if _, err := runTool("nft", "add", "chain", "inet", name, "input", "{", "type", "filter", "hook", "input", "priority", "0", ";", "}"); err != nil {
+		if _, err := runTool("nft", "create", "chain", "inet", name, "input", "{", "type", "filter", "hook", "input", "priority", "0", ";", "}"); err != nil {
 			return fail(err)
 		}
 		for _, way := range ways {
-			if _, err := runTool("nft", "add", "rule", "inet", name, "input", "iifname", "lo",
+			if _, err := runTool("nft", "add", "rule", "inet", name, "input", "iifname", iif,
 				family, "saddr", way[0].IP.String(), family, "daddr", way[1].IP.String(),
 				"tcp", "sport", fmt.Sprint(way[0].Port), "tcp", "dport", fmt.Sprint(way[1].Port), "drop"); err != nil {
 				return fail(err)
@@ -161,7 +176,7 @@ func dropTuple(tool, name string, local, remote *stdnet.TCPAddr) (undo func() er
 	}
 	steps = append(steps, func() error { _, err := runTool(tool, "-F", name); return err })
 	for _, way := range ways {
-		jump := []string{"INPUT", "-i", "lo", "-p", "tcp", "-s", way[0].IP.String(), "-d", way[1].IP.String(),
+		jump := []string{"INPUT", "-i", iif, "-p", "tcp", "-s", way[0].IP.String(), "-d", way[1].IP.String(),
 			"--sport", fmt.Sprint(way[0].Port), "--dport", fmt.Sprint(way[1].Port), "-j", name}
 		if _, err := runTool(tool, append([]string{"-I"}, jump...)...); err != nil {
 			return fail(err)
@@ -174,10 +189,18 @@ func dropTuple(tool, name string, local, remote *stdnet.TCPAddr) (undo func() er
 // ruleset is the firewall's rules except those of the table or chain skip, without counters.
 func ruleset(t *testing.T, tool, skip string) string {
 	t.Helper()
+	rules, err := readRuleset(tool, skip)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return rules
+}
+
+func readRuleset(tool, skip string) (string, error) {
 	if tool == "nft" {
 		tables, err := runTool("nft", "list", "tables")
 		if err != nil {
-			t.Fatal(err)
+			return "", err
 		}
 		var all strings.Builder
 		for _, line := range strings.Split(strings.TrimSpace(tables), "\n") {
@@ -187,11 +210,11 @@ func ruleset(t *testing.T, tool, skip string) string {
 			}
 			out, err := runTool("nft", "-s", "list", "table", fields[1], fields[2])
 			if err != nil {
-				t.Fatal(err)
+				return "", err
 			}
 			all.WriteString(out)
 		}
-		return all.String()
+		return all.String(), nil
 	}
 	var all strings.Builder
 	for _, save := range []string{"iptables-save", "ip6tables-save"} {
@@ -200,7 +223,7 @@ func ruleset(t *testing.T, tool, skip string) string {
 		}
 		out, err := runTool(save)
 		if err != nil {
-			t.Fatal(err)
+			return "", err
 		}
 		for _, line := range strings.Split(out, "\n") {
 			if strings.HasPrefix(line, "#") || (skip != "" && strings.Contains(line, skip)) {
@@ -209,16 +232,19 @@ func ruleset(t *testing.T, tool, skip string) string {
 			all.WriteString(counters.ReplaceAllString(line, "") + "\n")
 		}
 	}
-	return all.String()
+	return all.String(), nil
 }
 
 var counters = regexp.MustCompile(`\[\d+:\d+\]`)
 
 // The blackhole changes nothing of the firewall but its own table or chain: one of the same name that exists
 // (the caller's) fails it and is left as it was, its rules drop only the one tuple, and lifting it leaves the
-// ruleset as it found it.
+// ruleset as it found it. The test's own stand-in for the caller's table is created the same way: only once it
+// was created does the test's end delete it.
 func TestBlackholeChangesOnlyItsOwnRules(t *testing.T) {
-	needRoot(t)
+	if !needRoot(t) {
+		return
+	}
 	tool := firewallTool()
 	if tool == "" {
 		t.Skip("dropping one connection's packets needs nft or iptables")
@@ -230,26 +256,27 @@ func TestBlackholeChangesOnlyItsOwnRules(t *testing.T) {
 	initial := ruleset(t, tool, "")
 	// The caller's own table or chain, of the name the fixture would take.
 	theirs := blackholeName()
-	var create, remove [][]string
-	if tool == "nft" {
-		create = [][]string{{"add", "table", "inet", theirs}, {"add", "chain", "inet", theirs, "own"}, {"add", "rule", "inet", theirs, "own", "tcp", "dport", "9", "drop"}}
-		remove = [][]string{{"delete", "table", "inet", theirs}}
-	} else {
-		create = [][]string{{"-N", theirs}, {"-A", theirs, "-p", "tcp", "--dport", "9", "-j", "DROP"}}
-		remove = [][]string{{"-F", theirs}, {"-X", theirs}}
-	}
-	t.Cleanup(func() {
+	remove, err := createOwnTable(tool, theirs)
+	t.Cleanup(func() { // what was created, only
 		for _, args := range remove {
 			runTool(tool, args...)
 		}
 	})
-	for _, args := range create {
-		if _, err := runTool(tool, args...); err != nil {
-			t.Fatal(err)
-		}
+	if err != nil {
+		t.Fatal(err)
 	}
 	before := ruleset(t, tool, "")
-	if undo, err := dropTuple(tool, theirs, local, remote); err == nil {
+	// The stand-in itself takes no table or chain that exists: it fails and changes nothing.
+	if again, err := createOwnTable(tool, theirs); err == nil {
+		for _, args := range again {
+			runTool(tool, args...)
+		}
+		t.Fatal("the test's stand-in table took one that existed already for its own")
+	}
+	if got := ruleset(t, tool, ""); got != before {
+		t.Fatalf("a stand-in table that failed changed the ruleset:\n%s\nwant:\n%s", got, before)
+	}
+	if undo, err := dropTuple(tool, theirs, "lo", local, remote); err == nil {
 		undo()
 		t.Fatal("the blackhole took a table or chain that existed already for its own")
 	}
@@ -257,7 +284,7 @@ func TestBlackholeChangesOnlyItsOwnRules(t *testing.T) {
 		t.Fatalf("a blackhole that failed changed the ruleset:\n%s\nwant:\n%s", got, before)
 	}
 	name := blackholeName()
-	undo, err := dropTuple(tool, name, local, remote)
+	undo, err := dropTuple(tool, name, "lo", local, remote)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -295,11 +322,165 @@ func TestBlackholeChangesOnlyItsOwnRules(t *testing.T) {
 	}
 }
 
-// needRoot skips a test that drops packets in its network namespace.
-func needRoot(t *testing.T) {
-	if os.Geteuid() != 0 {
-		t.Skip("dropping one connection's packets needs root: the Linux container runs this as root")
+// createOwnTable creates the table (nft) or chain (iptables) name with a chain and a rule of its own, as a
+// caller's would be, and returns the commands that delete it. One that exists already fails it and is left
+// alone: nothing is returned to delete then.
+func createOwnTable(tool, name string) (remove [][]string, err error) {
+	if tool == "nft" {
+		if _, err := runTool(tool, "create", "table", "inet", name); err != nil {
+			return nil, err
+		}
+		remove = [][]string{{"delete", "table", "inet", name}}
+		for _, args := range [][]string{{"create", "chain", "inet", name, "own"}, {"add", "rule", "inet", name, "own", "tcp", "dport", "9", "drop"}} {
+			if _, err := runTool(tool, args...); err != nil {
+				return remove, err
+			}
+		}
+		return remove, nil
 	}
+	if _, err := runTool(tool, "-N", name); err != nil {
+		return nil, err
+	}
+	remove = [][]string{{"-F", name}, {"-X", name}}
+	if _, err := runTool(tool, "-A", name, "-p", "tcp", "--dport", "9", "-j", "DROP"); err != nil {
+		return remove, err
+	}
+	return remove, nil
+}
+
+// TestMain, run as root, checks that the tests leave the caller's network namespace as they found it: its
+// interfaces, addresses, IPv4 routes and firewall rules. Each test that changes them runs in a network
+// namespace of its own (needRoot).
+func TestMain(m *testing.M) {
+	if os.Geteuid() != 0 || os.Getenv(privateNetworkEnv) != "" {
+		os.Exit(m.Run())
+	}
+	tool := firewallTool()
+	before, err := callersNetwork(tool)
+	code := 1
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "reading the caller's network:", err)
+	} else {
+		code = m.Run()
+		if after, err := callersNetwork(tool); err != nil {
+			fmt.Fprintln(os.Stderr, "reading the caller's network:", err)
+			code = 1
+		} else if after != before {
+			fmt.Fprintf(os.Stderr, "FAIL: the tests changed the caller's network namespace:\n%s\nwant:\n%s\n", after, before)
+			code = 1
+		}
+	}
+	os.Exit(code)
+}
+
+// callersNetwork lists the network namespace's interfaces with their state and addresses, its IPv4 routes and
+// its firewall rules.
+func callersNetwork(tool string) (string, error) {
+	interfaces, err := stdnet.Interfaces()
+	if err != nil {
+		return "", err
+	}
+	var all strings.Builder
+	for _, ifc := range interfaces {
+		addresses, err := ifc.Addrs()
+		if err != nil {
+			return "", err
+		}
+		var list []string
+		for _, address := range addresses {
+			list = append(list, address.String())
+		}
+		slices.Sort(list)
+		fmt.Fprintf(&all, "%s up=%v %v\n", ifc.Name, ifc.Flags&stdnet.FlagUp != 0, list)
+	}
+	if _, err := exec.LookPath("ip"); err == nil {
+		routes, err := runTool("ip", "-4", "route", "show", "table", "all")
+		if err != nil {
+			return "", err
+		}
+		all.WriteString(routes)
+	}
+	if tool != "" {
+		rules, err := readRuleset(tool, "")
+		if err != nil {
+			return "", err
+		}
+		all.WriteString(rules)
+	}
+	return all.String(), nil
+}
+
+// privateNetworkEnv marks a test binary that runs one root test in a network namespace of its own.
+const privateNetworkEnv = "ELARNI_TEST_PRIVATE_NETNS"
+
+// needRoot runs a test that changes firewall rules, interfaces, addresses or routes in a network namespace of
+// its own, so that nothing it does reaches the caller's network, and reports whether to run the test's body
+// here: inside that namespace it brings loopback up and says yes. Outside it, it runs the test binary for this
+// one test under unshare --net and reports that run's result as the test's: its failure with its output, its
+// skip, else a pass. It skips without root or where unshare is missing or refused.
+func needRoot(t *testing.T) bool {
+	t.Helper()
+	if os.Getenv(privateNetworkEnv) != "" {
+		if err := setLinkUp("lo"); err != nil {
+			t.Fatal("loopback in the test's own network namespace: ", err)
+		}
+		return true
+	}
+	if os.Geteuid() != 0 {
+		t.Skip("changing the network needs root: the Linux container runs this as root")
+	}
+	unshare, err := exec.LookPath("unshare")
+	if err != nil {
+		t.Skip("a network namespace of the test's own needs unshare (util-linux)")
+	}
+	if out, err := exec.Command(unshare, "--net", "true").CombinedOutput(); err != nil {
+		t.Skipf("unshare --net was refused: %v: %s", err, out)
+	}
+	binary, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	if deadline, ok := t.Deadline(); ok {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithDeadline(ctx, deadline)
+		defer cancel()
+	}
+	args := []string{"--net", "--", binary, "-test.run=^" + regexp.QuoteMeta(t.Name()) + "$", "-test.count=1", "-test.v"}
+	if testing.Short() {
+		args = append(args, "-test.short")
+	}
+	cmd := exec.CommandContext(ctx, unshare, args...)
+	cmd.Env = append(os.Environ(), privateNetworkEnv+"=1")
+	out, err := cmd.CombinedOutput()
+	switch {
+	case err != nil:
+		t.Fatalf("in a network namespace of its own: %v\n%s", err, out)
+	case strings.Contains(string(out), "--- SKIP: "+t.Name()+" "):
+		t.Skipf("in a network namespace of its own:\n%s", out)
+	case !strings.Contains(string(out), "--- PASS: "+t.Name()+" "):
+		t.Fatalf("did not run in a network namespace of its own:\n%s", out)
+	}
+	t.Logf("in a network namespace of its own:\n%s", out)
+	return false
+}
+
+// setLinkUp brings the interface name up.
+func setLinkUp(name string) error {
+	fd, err := unix.Socket(unix.AF_INET, unix.SOCK_DGRAM|unix.SOCK_CLOEXEC, 0)
+	if err != nil {
+		return err
+	}
+	defer unix.Close(fd)
+	ifr, err := unix.NewIfreq(name)
+	if err != nil {
+		return err
+	}
+	if err := unix.IoctlIfreq(fd, unix.SIOCGIFFLAGS, ifr); err != nil {
+		return err
+	}
+	ifr.SetUint16(ifr.Uint16() | unix.IFF_UP)
+	return unix.IoctlIfreq(fd, unix.SIOCSIFFLAGS, ifr)
 }
 
 // ended waits up to within for the end of a socket the check should cut: its reads fail, not time out.
@@ -322,7 +503,9 @@ func ended(conn net.Conn, within time.Duration) error {
 // receiver: keepalives with no answer), both cut within the window; a live idle one and a live one whose
 // server keeps its window shut, both kept, with their own settings back after the window.
 func TestSameSourceCheckEndsBlackholedConnectionsAndKeepsLiveOnes(t *testing.T) {
-	needRoot(t)
+	if !needRoot(t) {
+		return
+	}
 	timeout, window := deadPeerTimeout, deadPeerWindow
 	deadPeerTimeout, deadPeerWindow = 500*time.Millisecond, 7*time.Second
 	t.Cleanup(func() { deadPeerTimeout, deadPeerWindow = timeout, window })
@@ -397,7 +580,9 @@ func TestSameSourceCheckEndsBlackholedConnectionsAndKeepsLiveOnes(t *testing.T) 
 // connection's tuple still works. Its data waited out the gap unacknowledged; the check must judge it by
 // what happens after the route came back, not by the retransmissions nothing could answer in the gap.
 func TestSameSourceCheckKeepsAConnectionThatWasOfflineAndCameBack(t *testing.T) {
-	needRoot(t)
+	if !needRoot(t) {
+		return
+	}
 	timeout, window := deadPeerTimeout, deadPeerWindow
 	deadPeerTimeout, deadPeerWindow = 500*time.Millisecond, 3*time.Second
 	t.Cleanup(func() { deadPeerTimeout, deadPeerWindow = timeout, window })
@@ -454,7 +639,9 @@ func retransmissions(t *testing.T, conn net.Conn) uint8 {
 // keeps the check going and two fresh retransmissions with no ACK end it. A sender in the same backoff whose
 // path comes back right after the change gets its ACK, is kept, and transfers.
 func TestSameSourceCheckEndsABackedOffSenderAndKeepsOneThatRecovers(t *testing.T) {
-	needRoot(t)
+	if !needRoot(t) {
+		return
+	}
 	timeout, window := deadPeerTimeout, deadPeerWindow
 	deadPeerTimeout, deadPeerWindow = 500*time.Millisecond, 2*time.Second
 	t.Cleanup(func() { deadPeerTimeout, deadPeerWindow = timeout, window })
@@ -525,10 +712,16 @@ func hostInterface(t *testing.T) (name string, address stdnet.IP) {
 
 // A direct connection to this host's own address on an interface that goes down is still delivered inside
 // the host (the local route stays): the change neither cuts nor checks it. A socket to another host whose
-// source is that address still ends: its packets would leave by another interface with a source nobody
-// answers there.
+// source is that address is not cut for its interface alone either: Linux still sends from the address
+// (the weak host model), so the socket is judged as any other, here by the same source's check, which keeps
+// it while it works (TestPathChangeJudgesASourceOnADownInterfaceByEvidence: a dead path ends).
 func TestPathChangeLeavesSocketsToThisHostOnADownInterface(t *testing.T) {
-	needRoot(t)
+	if !needRoot(t) {
+		return
+	}
+	window := deadPeerWindow
+	deadPeerWindow = 500 * time.Millisecond
+	t.Cleanup(func() { deadPeerWindow = window })
 	name, address := hostInterface(t)
 	local := newPathFixtureOn(t, stdnet.JoinHostPort(address.String(), "0"))
 	local.onHost = true
@@ -542,10 +735,16 @@ func TestPathChangeLeavesSocketsToThisHostOnADownInterface(t *testing.T) {
 		}
 	}
 	own := ownSettings(t, conn)
+	farOwn := ownSettings(t, far)
 	if _, err := runTool("ip", "link", "set", name, "down"); err != nil {
 		t.Fatal(err)
 	}
 	pathChanged() // the real interfaces: the address is on an interface that is down
+	// The probe's source is the far socket's own (the address is still assigned and reaches the server).
+	expectSameSourceCheck(t, far, farServer, farOwn)
+	if !streamEchoes(t, far, farServer) {
+		t.Fatal("the socket to another host from an address whose interface is down stopped carrying data")
+	}
 	for _, c := range []struct {
 		conn   net.Conn
 		server stdnet.Conn
@@ -564,8 +763,231 @@ func TestPathChangeLeavesSocketsToThisHostOnADownInterface(t *testing.T) {
 	if got := ownSettings(t, conn); got != own {
 		t.Fatalf("settings %+v on a connection to this host's own address, want its own %+v", got, own)
 	}
-	endedSoon(t, farServer)
-	if err := ended(far, time.Second); err != nil {
-		t.Fatalf("the socket to another host whose source went down: %v", err)
+}
+
+// streamEchoes reports whether a byte crosses the connection each way.
+func streamEchoes(t *testing.T, conn net.Conn, server stdnet.Conn) bool {
+	if !alive(t, conn, server) {
+		return false
+	}
+	if _, err := server.Write([]byte("y")); err != nil {
+		return false
+	}
+	conn.SetReadDeadline(time.Now().Add(time.Second))
+	defer conn.SetReadDeadline(time.Time{})
+	_, err := io.ReadFull(conn, make([]byte, 1))
+	return err == nil
+}
+
+// peerNamespace starts a process in a network namespace of its own, which stands in for another host, and
+// returns its pid; the test's end ends it.
+func peerNamespace(t *testing.T) int {
+	t.Helper()
+	cmd := exec.Command("unshare", "--net", "sleep", "600")
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		cmd.Process.Kill()
+		cmd.Wait()
+	})
+	own, err := os.Readlink("/proc/self/ns/net")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for deadline := time.Now().Add(5 * time.Second); ; time.Sleep(10 * time.Millisecond) {
+		// unshare leaves the namespace before it runs sleep.
+		if theirs, err := os.Readlink(fmt.Sprintf("/proc/%d/ns/net", cmd.Process.Pid)); err == nil && theirs != own {
+			return cmd.Process.Pid
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("the peer's process did not enter a network namespace of its own")
+		}
+	}
+}
+
+// listenIn listens on address in the network namespace of the process pid: the socket stays there.
+func listenIn(t *testing.T, pid int, address string) stdnet.Listener {
+	t.Helper()
+	type result struct {
+		listener stdnet.Listener
+		err      error
+	}
+	done := make(chan result, 1)
+	go func() {
+		// Never unlocked: the thread, which enters the peer's namespace, ends with this goroutine.
+		runtime.LockOSThread()
+		ns, err := unix.Open(fmt.Sprintf("/proc/%d/ns/net", pid), unix.O_RDONLY|unix.O_CLOEXEC, 0)
+		if err != nil {
+			done <- result{err: err}
+			return
+		}
+		defer unix.Close(ns)
+		if err := unix.Setns(ns, unix.CLONE_NEWNET); err != nil {
+			done <- result{err: err}
+			return
+		}
+		listener, err := stdnet.Listen("tcp4", address)
+		done <- result{listener, err}
+	}()
+	r := <-done
+	if r.err != nil {
+		t.Fatal(r.err)
+	}
+	return r.listener
+}
+
+// Linux sends from an address whose interface is down (the weak host model): a connection whose source is
+// such an address goes on by whatever route reaches its server, and the replies are taken. A network change
+// must not cut it for its interface alone: the probe and the check its kind calls for judge it, as any other
+// socket. The server is another host (a namespace of its own) behind a veth pair; the source is a /32 on a
+// separate interface that goes down. A live connection is kept through the check's window; one whose path died
+// ends by the check's evidence, within its bound.
+func TestPathChangeJudgesASourceOnADownInterfaceByEvidence(t *testing.T) {
+	if !needRoot(t) {
+		return
+	}
+	for _, tool := range []string{"ip", "nsenter"} {
+		if _, err := exec.LookPath(tool); err != nil {
+			t.Skip("another host in a namespace of its own needs ", tool)
+		}
+	}
+	timeout, window := deadPeerTimeout, deadPeerWindow
+	deadPeerTimeout, deadPeerWindow = 500*time.Millisecond, 5*time.Second
+	t.Cleanup(func() { deadPeerTimeout, deadPeerWindow = timeout, window })
+	name, source := hostInterface(t)
+	peer := peerNamespace(t)
+	if _, err := runTool("ip", "link", "add", "eltv0", "type", "veth", "peer", "name", "eltv1"); err != nil {
+		t.Skip("no veth interface: ", err)
+	}
+	t.Cleanup(func() { runTool("ip", "link", "del", "eltv0") })
+	for _, args := range [][]string{
+		{"link", "set", "eltv1", "netns", fmt.Sprint(peer)},
+		{"addr", "add", "198.19.0.1/24", "dev", "eltv0"},
+		{"link", "set", "eltv0", "up"},
+	} {
+		if _, err := runTool("ip", args...); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, args := range [][]string{
+		{"link", "set", "lo", "up"},
+		{"addr", "add", "198.19.0.2/24", "dev", "eltv1"},
+		{"link", "set", "eltv1", "up"},
+		{"route", "add", source.String() + "/32", "via", "198.19.0.1"}, // the replies to the source
+	} {
+		if _, err := runTool("nsenter", append([]string{"-t", fmt.Sprint(peer), "-n", "ip"}, args...)...); err != nil {
+			t.Fatal(err)
+		}
+	}
+	f := newPathFixtureFrom(t, listenIn(t, peer, "198.19.0.2:0"))
+	live, liveServer := f.dialFrom(t, context.Background(), net.IPAddress(source))
+	dead, deadServer := f.dialFrom(t, context.Background(), net.IPAddress(source))
+	for _, c := range []struct {
+		conn   net.Conn
+		server stdnet.Conn
+	}{{live, liveServer}, {dead, deadServer}} {
+		if !c.conn.LocalAddr().(*stdnet.TCPAddr).IP.Equal(source) {
+			t.Fatalf("source %v, want the interface's %v", c.conn.LocalAddr(), source)
+		}
+		if !streamEchoes(t, c.conn, c.server) {
+			t.Fatal("the connection to the other host does not carry data")
+		}
+	}
+	own := ownSettings(t, live)
+	if _, err := runTool("ip", "link", "set", name, "down"); err != nil {
+		t.Fatal(err)
+	}
+	if !streamEchoes(t, live, liveServer) {
+		t.Fatal("this system does not send from an address whose interface is down: the test's premise")
+	}
+	blackholeOn(t, dead, "eltv0")
+	if _, err := dead.Write([]byte("x")); err != nil { // outstanding, never acknowledged
+		t.Fatal(err)
+	}
+	time.Sleep(100 * time.Millisecond)
+	changed := time.Now()
+	pathChanged() // the real interfaces: the source is on an interface that is down
+	if !streamEchoes(t, live, liveServer) {
+		t.Fatal("a network change cut a working connection whose source's interface is down")
+	}
+	if err := ended(dead, deadPeerWindow-time.Second); err != nil {
+		t.Errorf("the connection on a dead path whose source's interface is down: %v", err)
+	} else {
+		// It ended at once before the check judged such a source by evidence.
+		t.Logf("the connection on a dead path ended %v after the change (check timeout %v)", time.Since(changed).Round(10*time.Millisecond), deadPeerTimeout)
+	}
+	for deadline := time.Now().Add(deadPeerWindow + 2*time.Second); ownSettings(t, live) != own; time.Sleep(100 * time.Millisecond) {
+		if !streamEchoes(t, live, liveServer) {
+			t.Fatal("the check cut a working connection whose source's interface is down")
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("settings %+v after the window, want the socket's own %+v", ownSettings(t, live), own)
+		}
+	}
+	if !streamEchoes(t, live, liveServer) {
+		t.Fatal("a working connection whose source's interface is down did not outlive the check")
+	}
+}
+
+// Two changes of the same kind in a row: the first one's check read the loss of a path that died, the path
+// came back, and a second change came before the poll that read the loss acted on it. The second change
+// starts the evidence afresh: the poll that read the first path's loss does not end the sender, which
+// recovered.
+func TestSecondChangeStartsTheEvidenceAfresh(t *testing.T) {
+	if !needRoot(t) {
+		return
+	}
+	timeout, window := deadPeerTimeout, deadPeerWindow
+	deadPeerTimeout, deadPeerWindow = 500*time.Millisecond, 5*time.Second
+	t.Cleanup(func() { deadPeerTimeout, deadPeerWindow = timeout, window })
+	f := newPathFixture(t)
+	conn, server := f.dial(t, context.Background())
+	own := ownSettings(t, conn)
+	read, release := make(chan struct{}), make(chan struct{})
+	var gate, released sync.Once
+	free := func() { released.Do(func() { close(release) }) }
+	t.Cleanup(free)
+	hook := func(silent bool) {
+		if !silent {
+			return
+		}
+		gate.Do(func() { // the first poll that reads the loss waits
+			close(read)
+			<-release
+		})
+	}
+	pathPollRead.Store(&hook)
+	t.Cleanup(func() { pathPollRead.Store(nil) })
+	pathChanged() // the real routes: the same source, the check starts
+	lift := blackhole(t, conn)
+	if _, err := conn.Write([]byte("x")); err != nil { // outstanding, not acknowledged until the path is back
+		t.Fatal(err)
+	}
+	select {
+	case <-read:
+	case <-time.After(10 * time.Second):
+		t.Fatalf("the check never read the loss: %d retransmissions", retransmissions(t, conn))
+	}
+	lift()
+	pathChanged() // the same source again, while the poll that read the loss waits
+	free()
+	server.SetReadDeadline(time.Now().Add(10 * time.Second))
+	if _, err := io.ReadFull(server, make([]byte, 1)); err != nil {
+		t.Fatalf("the data of the sender whose path came back did not arrive: %v", err)
+	}
+	if !streamEchoes(t, conn, server) {
+		t.Fatal("a poll that read the first path's loss ended the sender after its path came back")
+	}
+	for deadline := time.Now().Add(deadPeerWindow + 2*time.Second); ownSettings(t, conn) != own; time.Sleep(100 * time.Millisecond) {
+		if !streamEchoes(t, conn, server) {
+			t.Fatal("the check ended a sender whose path came back")
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("settings %+v after the window, want the socket's own %+v", ownSettings(t, conn), own)
+		}
+	}
+	if !streamEchoes(t, conn, server) {
+		t.Fatal("the check ended a sender whose path came back")
 	}
 }

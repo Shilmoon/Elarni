@@ -34,6 +34,9 @@ const (
 	// Elarni: a socket on the same source gets checkSameSource: keepalives for an idle receiver,
 	// SIO_TCP_INFO for a sender (senderEvidence), never TCP_MAXRT.
 	sameSourceChecked = true
+	// A socket bound to an address cannot send through another adapter (the strong host model, the default):
+	// an address whose adapter is down ends its sockets at once.
+	downAddressSends = false
 )
 
 type deadPeerOption struct {

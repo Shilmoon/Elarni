@@ -15,6 +15,9 @@ const (
 	deadPeerMonitored  = true
 	// Elarni: a socket on the same source gets checkSameSource, which TCP_INFO and keepalives decide.
 	sameSourceChecked = true
+	// Elarni: Linux and Android send from an address whose interface is down (the weak host model): the
+	// packets leave by whatever route reaches the server and its replies are taken. Such a source is not gone.
+	downAddressSends = true
 )
 
 // peerState reads the socket's TCP state for silentPeer.

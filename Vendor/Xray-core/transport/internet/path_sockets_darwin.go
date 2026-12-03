@@ -14,6 +14,7 @@ const (
 	tcpRetransmitLimit = unix.TCP_RXT_CONNDROPTIME
 	deadPeerMonitored  = false
 	sameSourceChecked  = false
+	downAddressSends   = false // an address whose interface is down ends its sockets at once
 )
 
 func retransmitLimitValue() int { return int(deadPeerTimeout.Seconds()) }

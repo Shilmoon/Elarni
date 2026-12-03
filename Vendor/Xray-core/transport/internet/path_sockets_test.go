@@ -33,6 +33,11 @@ func newPathFixtureOn(t *testing.T, address string) *pathFixture {
 	if err != nil {
 		t.Fatal(err)
 	}
+	return newPathFixtureFrom(t, listener)
+}
+
+// newPathFixtureFrom serves listener, as newPathFixtureOn does.
+func newPathFixtureFrom(t *testing.T, listener stdnet.Listener) *pathFixture {
 	f := &pathFixture{listener: listener, accepted: make(chan stdnet.Conn, 16)}
 	served := listener.Addr().(*stdnet.TCPAddr)
 	onHost := peerOnThisHost
@@ -90,6 +95,18 @@ func network(t *testing.T, addresses localAddresses, gone bool, source stdnet.IP
 	readLocalAddresses = func() localAddresses { return addresses }
 	addressGone = func(*stdnet.TCPAddr) bool { return gone }
 	probeSource = func(*pathSocket) (*stdnet.UDPAddr, error) { return &stdnet.UDPAddr{IP: source}, nil }
+}
+
+// sourceGone is a network in which a socket's source 127.0.0.1 no longer carries traffic, so that a change
+// ends the socket at once: its interface is down where the system sends from no such address (Windows, Apple
+// systems), the address is no longer assigned where it does (Linux, Android: downAddressSends). A new socket
+// would get source.
+func sourceGone(t *testing.T, source stdnet.IP) {
+	if downAddressSends {
+		network(t, localAddresses{listed: true, up: map[string]bool{}}, true, source)
+		return
+	}
+	network(t, localAddresses{listed: true, up: map[string]bool{"127.0.0.1": false}}, false, source)
 }
 
 // probeFails makes the probe of a new socket's source fail with err.
@@ -152,9 +169,9 @@ func isReset(err error) bool {
 	return goerrors.Is(err, syscall.ECONNRESET) || goerrors.Is(err, syscall.Errno(10054))
 }
 
-// The bench's network switch: the link of the socket's address went down (the address stays). The
-// socket must end at once and its session hear of it first, or the app sees a FIN and the stalled
-// connection waits out the keepalive.
+// The bench's network switch: the link of the socket's address went down (the address stays; on Linux and
+// Android, which still send from it, the address went too: sourceGone). The socket must end at once and its
+// session hear of it first, or the app sees a FIN and the stalled connection waits out the keepalive.
 func TestPathChangeEndsSocketOnDownInterface(t *testing.T) {
 	f := newPathFixture(t)
 	var lostBeforeClose []bool
@@ -164,7 +181,7 @@ func TestPathChangeEndsSocketOnDownInterface(t *testing.T) {
 		lostBeforeClose = append(lostBeforeClose, err == nil)
 	})
 	conn, server := f.dial(t, ctx)
-	network(t, localAddresses{listed: true, up: map[string]bool{"127.0.0.1": false}}, false, stdnet.IPv4(127, 0, 0, 1))
+	sourceGone(t, stdnet.IPv4(127, 0, 0, 1))
 	pathChanged()
 	if len(lostBeforeClose) != 1 || !lostBeforeClose[0] {
 		t.Fatalf("session told %v; want once, before the socket closed", lostBeforeClose)
@@ -182,7 +199,7 @@ func TestPathChangeResetsSocketThatItsSessionClosesFirst(t *testing.T) {
 	f := newPathFixture(t)
 	var conn net.Conn
 	conn, server := f.dial(t, ContextWithPathLoss(context.Background(), func() { conn.Close() }))
-	network(t, localAddresses{listed: true, up: map[string]bool{"127.0.0.1": false}}, false, stdnet.IPv4(127, 0, 0, 1))
+	sourceGone(t, stdnet.IPv4(127, 0, 0, 1))
 	pathChanged()
 	if err := endedSoon(t, server); !isReset(err) {
 		t.Fatalf("the cut socket ended with %v; want a reset", err)
@@ -452,7 +469,9 @@ func TestPathChangeBackToTheOriginalSource(t *testing.T) {
 
 // A direct connection to this host's own address (a local service by its Wi-Fi address) is delivered inside
 // the host: its interface going down, or another network taking the default route, does not touch it. It is
-// neither cut nor checked. A socket to another host whose source is on that interface still ends.
+// neither cut nor checked. A socket to another host whose source is on that interface still ends, except on
+// Linux and Android, which still send from that address: there it gets the check of a socket left on another
+// network, which its evidence decides.
 func TestPathChangeLeavesASocketToThisHost(t *testing.T) {
 	local := newPathFixture(t)
 	local.onHost = true
@@ -460,7 +479,7 @@ func TestPathChangeLeavesASocketToThisHost(t *testing.T) {
 	other, otherServer := local.dial(t, context.Background())
 	own := ownSettings(t, conn)
 	remote := newPathFixture(t)
-	_, remoteServer := remote.dial(t, context.Background())
+	remoteConn, remoteServer := remote.dial(t, context.Background())
 	network(t, localAddresses{listed: true, up: map[string]bool{"127.0.0.1": false}}, false, stdnet.IPv4(192, 0, 2, 7))
 	pathChanged()
 	for _, c := range []struct {
@@ -481,7 +500,16 @@ func TestPathChangeLeavesASocketToThisHost(t *testing.T) {
 	if got := ownSettings(t, conn); got != own {
 		t.Fatalf("settings %+v on a connection to this host's own address, want its own %+v", got, own)
 	}
-	endedSoon(t, remoteServer)
+	if downAddressSends {
+		if got := keepAliveIdle(t, remoteConn); got != int(deadPeerIdle.Seconds()) {
+			t.Fatalf("keepalive idle %d s on a socket to another host from an address whose interface is down, want the dead-peer check's %v", got, deadPeerIdle)
+		}
+		if !alive(t, remoteConn, remoteServer) {
+			t.Fatal("a socket to another host was cut for its source's interface alone, on a system that still sends from it")
+		}
+	} else {
+		endedSoon(t, remoteServer)
+	}
 	// An address of an interface that is down is still this host's.
 	if !peerOnThisHost(localAddresses{listed: true, up: map[string]bool{"192.0.2.9": false}}, &stdnet.TCPAddr{IP: stdnet.IPv4(192, 0, 2, 9)}) {
 		t.Fatal("an address of a down interface not taken for this host's own")
@@ -594,16 +622,29 @@ func TestAddressGoneByBinding(t *testing.T) {
 }
 
 // A link-local address belongs to its interface: the same one on another interface that is up does not
-// keep a socket on a link that went down, nor make a new socket's source the same.
+// keep a socket on a link that went down (where an address of a down link ends its sockets), nor make a new
+// socket's source the same, nor count as assigned to a link that does not have it.
 func TestScopedAddressesKeepTheirInterface(t *testing.T) {
+	bind := addressGone
+	t.Cleanup(func() { addressGone = bind })
+	addressGone = func(*stdnet.TCPAddr) bool { return true } // what the listing lacks is no longer assigned
 	ip := stdnet.ParseIP("fe80::1")
 	l := localAddresses{listed: true}
 	l.add(ip, "en0", false)
 	l.add(ip, "en1", true)
 	l.add(stdnet.IPv4(192, 0, 2, 1), "en0", false)
 	l.add(stdnet.IPv4(192, 0, 2, 1), "en1", true)
-	if !l.gone(&stdnet.TCPAddr{IP: ip, Zone: "en0"}) {
+	l.add(stdnet.ParseIP("fe80::2"), "en1", true)
+	if downAddressSends {
+		// Linux, Android: an address still assigned to a link that is down still sends.
+		if l.gone(&stdnet.TCPAddr{IP: ip, Zone: "en0"}) {
+			t.Error("fe80::1, still assigned to a link that went down, reported gone on a system that sends from it")
+		}
+	} else if !l.gone(&stdnet.TCPAddr{IP: ip, Zone: "en0"}) {
 		t.Error("fe80::1 on the link that went down kept by the same address on another link")
+	}
+	if !l.gone(&stdnet.TCPAddr{IP: stdnet.ParseIP("fe80::2"), Zone: "en0"}) {
+		t.Error("fe80::2 of another link taken for an address of en0, which does not have it")
 	}
 	if l.gone(&stdnet.TCPAddr{IP: ip, Zone: "en1"}) {
 		t.Error("fe80::1 on a link that is up reported gone")
@@ -661,7 +702,7 @@ func TestSocketDialedAcrossAPathChangeIsChecked(t *testing.T) {
 	}
 	t.Cleanup(func() { conn.Close() })
 	server := f.server(t)
-	network(t, localAddresses{listed: true, up: map[string]bool{"127.0.0.1": false}}, false, stdnet.IPv4(127, 0, 0, 1))
+	sourceGone(t, stdnet.IPv4(127, 0, 0, 1))
 	before := pathGeneration.Load()
 	pathChanged() // the change the dial did not see
 	trackPathSocket(context.Background(), conn, &stdnet.Dialer{}, nil, before)

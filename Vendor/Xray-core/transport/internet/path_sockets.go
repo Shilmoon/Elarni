@@ -33,12 +33,17 @@ type pathSocket struct {
 }
 
 // deadPeerCheck is the dead-peer check of one socket: the socket's own settings, and when they come back.
+// Its fields are under pathSockets, but for kind, saved and timeout, which do not change.
 type deadPeerCheck struct {
 	kind    checkKind
-	saved   deadPeerSettings
+	saved   deadPeerSettings // the socket's own, from before the first change, put back at the end
 	until   time.Time
 	timeout time.Duration
-	watch   peerWatch // what the check reads of the socket's TCP state; only its watcher uses it
+	// Elarni: what the check reads of the socket's TCP state, from the baseline of the last change that armed
+	// or renewed the check. Each renewal starts a fresh baseline and the next generation: a poll reads a copy
+	// and acts on it, and keeps it, only if no renewal came in between.
+	watch      peerWatch
+	generation uint64
 }
 
 // checkKind tells the two dead-peer checks apart.
@@ -247,11 +252,13 @@ var addressGone = func(address *stdnet.TCPAddr) bool {
 }
 
 // gone reports a source address no packet can use any more: no longer assigned, or on an interface that
-// is down.
+// is down where the system does not send from such an address (downAddressSends).
 func (l localAddresses) gone(address *stdnet.TCPAddr) bool {
 	if l.listed {
 		if up, ok := l.up[addressKey(address.IP, address.Zone)]; ok {
-			return !up
+			// Elarni: on Linux and Android a socket from an address still assigned to an interface that is
+			// down may still carry traffic by another route: the probe and its check judge it, not this.
+			return !up && !downAddressSends
 		}
 	}
 	return addressGone(address)
@@ -328,7 +335,8 @@ func runPathChecks() {
 }
 
 // checkPathSockets runs after a network change: a socket to this host's own address is left alone
-// (Elarni), one whose source address is gone ends at once, one whose server a new socket would now reach
+// (Elarni), one whose source address is gone ends at once (on Linux and Android, an address still assigned
+// to an interface that is down is not gone: Elarni), one whose server a new socket would now reach
 // from another address gets a dead-peer check, one whose server no route reaches now is held with its own
 // settings until a change with a route judges it (Elarni), and one whose source a new socket would get too
 // gets the check that cannot end a live peer where the system tells enough (sameSourceChecked), else its
@@ -424,7 +432,14 @@ func (s *pathSocket) checkDeadPeer(conn *stdnet.TCPConn, kind checkKind) bool {
 	until := time.Now().Add(deadPeerWindow)
 	if check := s.check; check != nil {
 		if check.kind == kind {
-			check.until = until // the path may have died only now; the saved settings stay the socket's own
+			// The path may have died only now, or come back since the last change: Elarni: the evidence starts
+			// afresh (sender sample, retransmission counts, loss episode), so that a poll that read the earlier
+			// path's loss does not end a sender that recovered. The saved settings stay the socket's own.
+			if raw, err := conn.SyscallConn(); err == nil {
+				raw.Control(func(fd uintptr) { check.watch = newPeerWatch(fd, kind) })
+			}
+			check.generation++
+			check.until = until
 			return true
 		}
 		// The socket's source was a new socket's at an earlier change and now it is not, or (Elarni) the
@@ -499,39 +514,58 @@ func (s *pathSocket) watchDeadPeer(check *deadPeerCheck) {
 		pathSockets.Unlock()
 		time.Sleep(min(wait, deadPeerPoll))
 		conn := s.open()
+		pathSockets.Lock()
+		if s.check != check {
+			pathSockets.Unlock()
+			return
+		}
 		if conn == nil {
-			pathSockets.Lock()
-			if s.check == check {
-				s.check = nil
-			}
+			s.check = nil
 			pathSockets.Unlock()
 			return
 		}
-		if s.silent(conn, check) {
-			pathSockets.Lock()
-			current := s.check == check
-			if current {
-				s.check = nil
-			}
-			pathSockets.Unlock()
-			if !current {
-				return // disarmed while the state was read: the route went, the socket waits for it
-			}
-			errors.LogInfo(context.Background(), "network change: ended a connection whose server stopped answering")
-			s.cut(conn)
-			return
+		generation, watch := check.generation, check.watch
+		pathSockets.Unlock()
+		silent := s.silent(conn, &watch, check.timeout)
+		if hook := pathPollRead.Load(); hook != nil {
+			(*hook)(silent)
 		}
+		pathSockets.Lock()
+		if s.check != check {
+			pathSockets.Unlock()
+			return // disarmed or replaced while the state was read: the route went, or the path changed again
+		}
+		if check.generation != generation {
+			// Elarni: a later change renewed the check while the state was read: what was read belongs to the
+			// path before it, the fresh baseline decides.
+			pathSockets.Unlock()
+			continue
+		}
+		check.watch = watch
+		if !silent {
+			pathSockets.Unlock()
+			continue
+		}
+		s.check = nil
+		pathSockets.Unlock()
+		errors.LogInfo(context.Background(), "network change: ended a connection whose server stopped answering")
+		s.cut(conn)
+		return
 	}
 }
 
-// silent reads the socket's TCP state for its check.
-func (s *pathSocket) silent(conn *stdnet.TCPConn, check *deadPeerCheck) bool {
+// pathPollRead, when set (tests), runs after a check's poll read the socket's TCP state and before the poll
+// acts on what it read.
+var pathPollRead atomic.Pointer[func(silent bool)]
+
+// silent reads the socket's TCP state into watch, a copy of its check's.
+func (s *pathSocket) silent(conn *stdnet.TCPConn, watch *peerWatch, timeout time.Duration) bool {
 	raw, err := conn.SyscallConn()
 	if err != nil {
 		return false
 	}
 	silent := false
-	raw.Control(func(fd uintptr) { silent = check.watch.silent(fd, check.timeout, time.Now()) })
+	raw.Control(func(fd uintptr) { silent = watch.silent(fd, timeout, time.Now()) })
 	return silent
 }
 

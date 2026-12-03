@@ -20,6 +20,7 @@ func isNoRoute(err error) bool {
 const (
 	deadPeerMonitored = false
 	sameSourceChecked = false
+	downAddressSends  = false
 )
 
 func armDeadPeer(uintptr, checkKind) (deadPeerSettings, error) {
