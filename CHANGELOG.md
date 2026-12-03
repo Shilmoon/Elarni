@@ -21,14 +21,14 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
 - For contributors: Rust tests and other development builds keep only line tables for debugging
   (`debug = "line-tables-only"`), so backtraces still give file and line. On the Mac a clean build
   of the test targets took 25 s instead of 32 s and `target/debug` was 1.8 GB instead of 2.4 GB.
+
 ### Fixed
 
 - After a network change (Wi-Fi to mobile data, a cable unplugged) a call or game over UDP comes
   back in about a second instead of two minutes, and a download that the change cut ends with an
   error at once instead of hanging for minutes or looking finished. Connections that still work on
   a network that stays up are kept; those on a network that stopped answering end within about
-  6 seconds. On macOS and the iPhone this starts after the 6 seconds the app lets a new network
-  settle.
+  6 seconds.
 - Hysteria2 and TUIC: connections opened in the seconds between losing one network and getting the
   next (Wi-Fi to mobile data) failed at once; they now wait and go through once the new network is
   up, as ShadowQUIC's did. Connections that were open already moved to the new network before.
@@ -68,7 +68,6 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
   mobile data. It restarts only when a server address cannot work on the new network, such as one
   your Wi-Fi's own DNS gave, or when a server that could not be found at connect now can, also with
   that setting off. A transfer stall seen on Wi-Fi no longer counts against the server on mobile data.
-  6 seconds.
 - The iPhone no longer restarts the connection when it moves between Wi-Fi and mobile data, which
   cut every open connection: those that can go on over the new network are kept. On macOS and the
   iPhone the app now reacts to a new network after 1 second instead of 6.
