@@ -132,6 +132,12 @@ never set it.
 
 ## Before you package
 
+Before choosing the release commit, run `git fetch origin` in the development checkout and
+review, beside the open pull requests (`gh pr list --state open`), the local branches that are
+not in `main` (`git branch --no-merged origin/main`) and the commits no remote has
+(`git log --branches --not --remotes --oneline`). A change meant for this release must be in the
+release commit; flag any that is not before starting the build.
+
 1. Bump `version` in `pubspec.yaml`; never reuse a published version.
 2. Build with the pinned toolchains (`mise.toml`, `rust-toolchain.toml`) from a
    clean checkout, using `lib/main.dart`.
