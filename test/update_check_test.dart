@@ -1163,7 +1163,7 @@ void main() {
         expect(control.installRelaunches, isEmpty);
         expect(quits, isEmpty);
         expect(find.textContaining('draft is kept'), findsOneWidget);
-        expect(find.widgetWithText(Tab, 'Per-app routing'), findsOneWidget);
+        expect(find.byKey(const Key('routing-back')), findsOneWidget);
         expect(find.text('Example Browser'), findsOneWidget);
         // Saved on the way to Home, the release still waits for Install.
         control.onUpdate = null;

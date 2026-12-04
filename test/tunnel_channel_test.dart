@@ -540,4 +540,32 @@ void main() {
       expect(await control.connect(), 'failed');
     },
   );
+
+  test(
+    'SubscriptionNode serverRouting requires explicit true instead of inferring from xrayProfile format',
+    () {
+      final plainLink = SubscriptionNode.fromMap({
+        'id': 'n1',
+        'name': 'VLESS',
+        'protocol': 'VLESS',
+        'transport': 'tcp',
+        'security': 'tls',
+        'selected': true,
+        'format': 'xrayProfile',
+      });
+      expect(plainLink.serverRouting, isFalse);
+
+      final providerRouted = SubscriptionNode.fromMap({
+        'id': 'n2',
+        'name': 'Full config',
+        'protocol': 'Xray profile',
+        'transport': 'tcp',
+        'security': 'tls',
+        'selected': true,
+        'format': 'xrayProfile',
+        'serverRouting': true,
+      });
+      expect(providerRouted.serverRouting, isTrue);
+    },
+  );
 }

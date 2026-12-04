@@ -151,13 +151,14 @@ Future<void> main(List<String> arguments) async {
       await desktop?.dispose(keepBlock: keepBlock);
     }
   }();
-  final quitGate = QuitGate();
+  final quitGate = QuitGate(onConfirming: showWindowForQuit);
   if (desktop != null) {
     AppLifecycleListener(
       onExitRequested: () => quitDesktop(
         desktop.releaseSystemProxy,
         close,
         beforeQuit: () => askBeforeQuit(quitGate.allows),
+        isConfirming: () => quitGate.confirming || quitGate.deciding,
       ),
     );
   } else {
@@ -218,11 +219,23 @@ Future<AppExitResponse> quitDesktop(
   Future<void> Function() releaseSystemProxy,
   Future<void> Function() close, {
   Future<bool> Function()? beforeQuit,
+  bool Function()? isConfirming,
   Duration timeout = const Duration(seconds: 8),
 }) async {
   try {
-    if (beforeQuit != null && !await beforeQuit().timeout(timeout))
-      return AppExitResponse.cancel;
+    if (beforeQuit != null) {
+      final ask = beforeQuit();
+      final allowed = await Future.any<bool?>([
+        ask,
+        Future<bool?>.delayed(timeout, () => null),
+      ]);
+      // An unanswered user confirmation dialog (e.g. Discard routing changes)
+      // must never time out into quitting and dropping the draft; a hung
+      // backend save still times out so the app can exit.
+      final result =
+          allowed ?? (isConfirming?.call() == true ? await ask : true);
+      if (!result) return AppExitResponse.cancel;
+    }
   } on Object {
     // A first step that breaks or hangs, such as a save to a core that does
     // not answer, must not keep the proxy set or the app running.
@@ -234,6 +247,18 @@ Future<AppExitResponse> quitDesktop(
     // A core that does not answer must not keep the app from quitting.
   }
   return AppExitResponse.exit;
+}
+
+/// Presents the desktop window over [channel] before awaiting a quit-time
+/// confirmation dialog so a hidden tray window does not block Quit unseen.
+Future<void> showWindowForQuit({
+  MethodChannel channel = DesktopIntegration.channel,
+}) async {
+  try {
+    await channel.invokeMethod<void>('showWindow');
+  } on Object {
+    // A runner without the method still keeps confirmation free of timeout.
+  }
 }
 
 /// Asks [step] whether a quit of the window may go on. A quit it refuses

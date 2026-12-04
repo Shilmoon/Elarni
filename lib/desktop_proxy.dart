@@ -503,7 +503,11 @@ final class DesktopProxy {
           );
           await _save({'version': 1, 'committed': _catalog!.data});
         }
-        await _retireAssets();
+        // A catalog from before the core named geofile originals gets them,
+        // so the Routing page reads the lists without a new download.
+        if (await _retireAssets() case final root?
+            when _catalog!.backfillOriginals(root, Platform.pathSeparator))
+          await _save({'version': 1, 'committed': _catalog!.data});
         _automation = DesktopAutomation(
           switch (_catalog!.data['automationEpisode']) {
             final Map episode => catalogMap(episode),
@@ -609,22 +613,29 @@ final class DesktopProxy {
     return reset;
   }
 
-  Future<void> _retireAssets() async {
+  /// Removes asset revisions no route uses; the asset folder, or null when
+  /// the core did not answer.
+  Future<String?> _retireAssets() async {
     if (!(Platform.isWindows || Platform.isLinux) ||
         _storageLost ||
         _disposed ||
         _catalog == null)
-      return;
+      return null;
     try {
-      await _native('retireRoutingAssets', {
+      final result = await _native('retireRoutingAssets', {
         'keep': _catalog!.routes
             .map((route) => route['assetRevision'])
             .whereType<String>()
             .toSet()
             .toList(),
       });
+      return switch (result['root']) {
+        final String root when root.isNotEmpty => root,
+        _ => null,
+      };
     } on Object {
       /* Retry reclamation at the next publication or relaunch. */
+      return null;
     }
   }
 

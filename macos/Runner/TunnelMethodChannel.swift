@@ -434,10 +434,14 @@ final class TunnelMethodChannel {
                 throw RoutingStoreError.notFound
               }
               let store = try self.subscriptionStore()
+              guard store.hasSubscription(id: subscriptionID) else {
+                throw SubscriptionError.notFound
+              }
               result(try await self.performRoutingMutation(store) {
                 try store.routing.assign(
                   subscriptionID: subscriptionID,
-                  profileID: arguments["profileId"] as? String
+                  profileID: arguments["profileId"] as? String,
+                  enable: arguments["enable"] as? Bool ?? false
                 )
               })
             case "updateSubscriptionFetchOptions":

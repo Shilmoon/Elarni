@@ -56,6 +56,91 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
   platform. Only the links to other formats it names on the subscription's own address, and a
   request to hide the subscription's URL, are kept: a 3x-ui behind a reverse proxy names its
   internal port. A provider's request to hide the URL is never lifted by a later answer.
+- The desktop Routing page now opens on the path a connection takes, in the order Elarni checks
+  it: network routes, apps, the rules of the routing profile the chosen server's subscription uses
+  (block, direct and proxy groups in the profile's own order), then everything else, with the DNS
+  the profile sets beside it: each resolver and whether its own lookups go through the server or
+  directly under the rules, the fixed addresses behind their count, and Fake DNS. Each app with its
+  own route shows as a chip with where it goes. A list shows its own name, whether it holds sites or networks, and
+  its size when known; only names with a fixed meaning are worded (`domain:ru` is "All .ru sites",
+  `geoip:ng` is "Nigeria", `private` is "Local network", `youtube` is "YouTube"). Each step's Edit
+  opens its page, and the profile a subscription uses can be changed on the page.
+- The network routes (included and excluded routes, Enforce tunnel routes, Include all networks and
+  Compatibility route exclusions), which act on every app, have a page of their own instead of
+  "Advanced network routes" at the end of the per-app list. A route list now saves with its
+  dialog's Save instead of the per-app Save changes. A checkbox the routes cannot take, such as
+  Enforce tunnel routes with 0.0.0.0/0, stays off and the page says why.
+- On the desktop per-app routing page, what an app's target can be moved from under the app list
+  into the question-mark help beside the Per-app routing heading, and the line above it ("Choose
+  which apps use the VPN") is gone, as is the line under Other apps.
+- The desktop routing profile editor is a page of the Routing page instead of a dialog. Its Rules
+  tab shows the block, direct and proxy groups in the order the profile checks them (drag a group
+  to change it; the order is no longer on the Advanced tab), each rule as a chip with the list's
+  name and size. A click on a chip opens a small box over the page with examples from the list, a
+  Block | Direct | Proxy switch that moves the rule, and Remove; a rule without a prefix, which matches every name that contains it, is marked and
+  can become `domain:`. A typed rule is explained before it is added, Add a list picks from the
+  lists in the profile's downloaded files, and Edit as text keeps the one-rule-per-line box. Beside
+  the tabs, Check a site says which rule takes a name or an address under the rules as edited,
+  and Changes lists what Save will change; leaving with changes not saved asks first. The sizes
+  also show on the Routing page.
+- In the desktop rules editor and on the Routing page, a rule whose sites or networks a group
+  checked earlier already takes is marked with a count, and its box names a few of them and the
+  rule that takes them (`youtube.ru` → Direct, by All .ru sites); a rule all of whose entries go
+  elsewhere first is marked as never applying. Each line in Changes has an undo button that
+  reverts only that change.
+- The DNS tab of the desktop routing profile editor shows the two resolvers in the order they are
+  asked, each with a DoH | UDP switch and where its own lookups go; the sites the second one
+  answers are chips with Add and Add a list; fixed addresses are a site and address table; Fake
+  DNS has its own switch. The Advanced tab names the three network list modes in words, and a
+  downloaded list's destination and match mode are switches instead of menus.
+- The desktop Routing page picks its profile the way the Subscriptions page picks a subscription:
+  a picker under the title shows each profile with where it comes from, its rule count and the
+  subscriptions that use it, and marks the one the chosen server's subscription runs as In use.
+  Picking a profile only shows it; while it is not the one in use, a strip says which one runs and
+  Use for <subscription> assigns it. Before, the menu in the rules step assigned the profile at once.
+- The desktop Routing page no longer has a separate profile list behind Manage profiles: what it
+  did is on the page, laid out like the Subscriptions page. The profile count is under the title
+  and the refresh at the top right reloads the profiles; beside the picker, a switch turns the
+  shown profile on or off, a refresh downloads its routing data again and a menu edits it (routing
+  and DNS, or JSON), shows its details, shares, exports or duplicates it (the page then shows the
+  copy), resets it to the subscription version and deletes it. The picker lists each subscription's
+  profiles under its name, then the others, dims turned-off ones and marks edited ones; a profile
+  whose lists failed to download says so under the picker, with Refresh routing data.
+- The desktop Routing page has a field over the path: a site or an address typed there gets one
+  answer with one tag, the step where its connection stops and the rule that takes it, and the
+  path marks that rule and fades the steps and groups it passes by. The field also finds the apps
+  of the Apps list by name or path ("iterm"): an app with a route of its own stops the path at
+  step 2 with that route. A word without a dot ("telegram") is taken as an app or a service, not a
+  site: it stops at the first rule named like it, instead of being checked as a host name (which
+  the Local network list takes).
+- On the desktop Routing page and in the rules editor, downloaded lists are a section of their own
+  after the rules, in the order the core checks them. A profile a subscription is assigned but that
+  is turned off is marked Off, and its strip offers Turn on and use. With a server whose
+  configuration carries its own routing and no profile, the last step says that configuration's
+  rules decide. The second DNS server of a profile whose site list is empty says it is used for no
+  site. In the rules editor, a group can be moved with the arrow keys from its handle, and the
+  editor fits a 400-pixel window. Edit DNS in Settings returns to Settings. Check a site reads an
+  address with a port, a name in another script and inverted networks (`!192.0.2.0/24`,
+  `geoip:!ru`) as the core does, and a rule is marked as never applying only when earlier rules
+  take all of it. A list with attributes (`geosite:google@cn`) shows the size and examples of
+  those entries only.
+- On iOS and Android, the Routing tab opens on the path a connection takes, as on the desktop:
+  network routes, the apps step (Android), the rules of the shown routing profile in its own
+  order, then everything else, with the profile's DNS under them. A picker over the path chooses
+  the profile and marks the one in use, a switch turns it on or off, and its menu holds what the
+  profile list did (edit, JSON, details, share, duplicate, new profile, reset, delete). Check a
+  site (on Android also an app) gives one answer and marks the rule that takes it.
+- On iOS and Android, the routing profile editor has the desktop's Rules, DNS and Advanced tabs:
+  rules are chips in their groups in the order they are checked, a chip's sheet shows examples,
+  the rule in words, the rules checked earlier that take its entries, a group switch and Remove;
+  Add explains a typed rule and offers the profile's lists; a bar counts the changes Save will
+  make and lists them with an undo for each. Leaving with changes not saved asks first; on Android
+  the editor used to save them.
+- For contributors: what the phone apps show about a routing profile (the path, Check a site, the
+  lists, their examples, a rule in words and overlaps) comes from the Rust `elarni-domain`
+  operations `routingOverview`, `routingCheck`, `routingLists`, `routingEntries` and
+  `routingDescribe`, which read the profile's geosite and geoip files. The desktop keeps its Dart
+  code for now.
 - For contributors: the Go checks (`scripts/check-tests go` and `race`) build with `-trimpath`, so
   a new git worktree reuses the Go packages another worktree compiled instead of compiling all of
   `Vendor/` again. Go's build cache keyed each package on its directory before.
@@ -164,6 +249,13 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
 - **Android: the speed on Home and on the widget stood still while Elarni checked servers**,
   switched to another one after a failure or ran a server test, for up to a minute. It now keeps
   updating every 2 seconds meanwhile.
+- The desktop rules editor showed "Connect directly" for what no rule takes when a profile did not
+  set it, while the core sends that traffic through the server; it now shows Use proxy.
+- On the desktop, updating or deleting a subscription did not reload the routing profiles, so a
+  profile the update brought, changed or dropped showed as before until Elarni restarted.
+- On macOS, a downloaded list of a routing profile that failed to download was not reported in the
+  profile's details. On the desktop, after a failed Refresh routing data or another failed routing
+  change, the profile showed its state from before until the profiles were read again.
 
 ## 0.6.6 - 2026-11-30
 

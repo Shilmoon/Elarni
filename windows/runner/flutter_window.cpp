@@ -252,8 +252,12 @@ bool FlutterWindow::OnCreate() {
         result->Success(EncodableValue(winrt::to_string(json))); return;
       }
       if (call.method_name() == "requestNotifications") { result->Success(EncodableValue(true)); return; }
-      // Dart kept the app for edits it could not save: the window, maybe hidden in the tray, shows why.
-      if (call.method_name() == "quitCancelled") { ShowAppWindow(GetHandle()); result->Success(); return; }
+      // Dart kept the app for edits it could not save, or needs a discard confirmation in view.
+      if (call.method_name() == "showWindow" || call.method_name() == "quitCancelled") {
+        ShowAppWindow(GetHandle());
+        result->Success();
+        return;
+      }
       // Shown once, when a close first hid the window to the tray.
       if (call.method_name() == "showTrayHint") {
         if (!tray_added_) { result->Error("notifications_failed", "Notification unavailable."); return; }

@@ -242,8 +242,9 @@ abstract interface class TunnelControl {
   Future<RoutingSnapshot> setRoutingProfileEnabled(String id, bool enabled);
   Future<RoutingSnapshot> assignRoutingProfile(
     String subscriptionId,
-    String? profileId,
-  );
+    String? profileId, {
+    bool enable = false,
+  });
   Future<RoutingSnapshot> refreshRoutingGeofiles(String id, {String? file});
 
   /// Downloads a routing profile's managed domain lists again, or only
@@ -715,11 +716,13 @@ final class NativeTunnelControl implements TunnelControl {
   @override
   Future<RoutingSnapshot> assignRoutingProfile(
     String subscriptionId,
-    String? profileId,
-  ) async => RoutingSnapshot.fromMap(
+    String? profileId, {
+    bool enable = false,
+  }) async => RoutingSnapshot.fromMap(
     await _mapResult('assignRoutingProfile', <String, Object?>{
       'subscriptionId': subscriptionId,
       'profileId': profileId,
+      if (enable) 'enable': true,
     }),
   );
 
@@ -1822,6 +1825,7 @@ final class SubscriptionNode {
     required this.security,
     required this.selected,
     this.format = 'xrayOutbound',
+    this.serverRouting = false,
     this.groups = const [],
     this.ipPreference,
     this.favorite = false,
@@ -1840,6 +1844,7 @@ final class SubscriptionNode {
         security: value['security']! as String,
         selected: value['selected']! as bool,
         format: value['format'] as String? ?? 'xrayOutbound',
+        serverRouting: value['serverRouting'] == true,
         ipPreference: value['ipPreference'] as String?,
         favorite: value['favorite'] == true,
         configurationRevision: value['configurationRevision'] as String?,
@@ -1865,6 +1870,10 @@ final class SubscriptionNode {
   final String security;
   final bool selected;
   final String format;
+
+  /// Whether this server is a full Xray configuration whose own routing graph
+  /// decides connections delegated to Proxy.
+  final bool serverRouting;
   final List<ProfileGroupChoice> groups;
   final String? ipPreference;
   final bool favorite, lastSuccessCurrent;
@@ -1902,7 +1911,11 @@ final class NodeSelectionResult {
 }
 
 final class RoutingSnapshot {
-  const RoutingSnapshot({required this.profiles, required this.assignments});
+  const RoutingSnapshot({
+    required this.profiles,
+    required this.assignments,
+    this.duplicatedId,
+  });
 
   factory RoutingSnapshot.fromMap(Map<String, Object?> value) =>
       RoutingSnapshot(
@@ -1916,10 +1929,13 @@ final class RoutingSnapshot {
         assignments: Map<String, String>.from(
           value['assignments'] as Map? ?? const <String, String>{},
         ),
+        duplicatedId: value['duplicatedId'] as String?,
       );
 
   final List<RoutingProfile> profiles;
   final Map<String, String> assignments;
+  // Returned by duplicateRoutingProfile so the page opens the exact copy.
+  final String? duplicatedId;
 }
 
 final class RoutingProfile {
@@ -1944,7 +1960,39 @@ final class RoutingProfile {
   // macOS reports a provider's profile as 'subscription', Windows and Linux as 'provider'.
   bool get fromSubscription => source == 'subscription' || source == 'provider';
 
-  factory RoutingProfile.fromMap(Map<String, Object?> value) => RoutingProfile(
+  factory RoutingProfile.fromMap(Map<String, Object?> value) {
+    // macOS says per list how its last download went: "refresh" when it
+    // failed, "authorization" when its source needs approval.
+    final category = [
+      for (final item in value['managedStatus'] as List? ?? const [])
+        if (item case {'error': final String error} when error.isNotEmpty)
+          error,
+    ].firstOrNull;
+    final (managedCode, managedText) = switch (value['managedError']) {
+      final String text when text.isNotEmpty => (
+        value['managedErrorCode'] as String?,
+        text,
+      ),
+      _ => switch (category) {
+        null => (null, null),
+        'authorization' => (
+          'approval_required',
+          'This source needs approval before it can be contacted.',
+        ),
+        _ => (
+          'fetch_failed',
+          'The download failed. Check this device’s network, then retry.',
+        ),
+      },
+    };
+    return RoutingProfile._fromMap(value, managedCode, managedText);
+  }
+
+  factory RoutingProfile._fromMap(
+    Map<String, Object?> value,
+    String? managedErrorCode,
+    String? managedError,
+  ) => RoutingProfile(
     id: value['id']! as String,
     name: value['name']! as String,
     source: value['source']! as String,
@@ -1962,8 +2010,8 @@ final class RoutingProfile {
       value['skippedGeodata'] as List? ?? const [],
     ),
     providerSubscriptionId: value['providerSubscriptionId'] as String?,
-    managedError: value['managedError'] as String?,
-    managedErrorCode: value['managedErrorCode'] as String?,
+    managedError: managedError,
+    managedErrorCode: managedErrorCode,
   );
 
   final String id;

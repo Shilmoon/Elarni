@@ -275,8 +275,10 @@ struct SubscriptionChecks {
       try routes.importProvider(content, subscriptionID: "first")
       let id = (routes.snapshot()["assignments"] as! [String: String])["first"]!
       _ = try routes.assign(subscriptionID: "second", profileID: id)
-      let copies = try routes.duplicate(id: id)["profiles"] as! [[String: Any]]
+      let duplicated = try routes.duplicate(id: id)
+      let copies = duplicated["profiles"] as! [[String: Any]]
       let keptID = copies.first { $0["id"] as? String != id }!["id"] as! String
+      try expect(duplicated["duplicatedId"] as? String == keptID, "duplicate did not report the created copy's id")
       _ = try routes.assign(subscriptionID: "unrelated", profileID: keptID)
       let original = routes.snapshot() as NSDictionary
       let revision = try routes.runtimeRevision(subscriptionID: "first")!.digest
@@ -300,6 +302,25 @@ struct SubscriptionChecks {
       try expect((reloaded.snapshot() as NSDictionary).isEqual(original), "unknown deletion changed routing")
     }
 
+    try check("enabling and assigning a routing profile runs in one atomic save") {
+      let routeDirectory = directory.appendingPathComponent("routing-enable-assign")
+      let routes = try RoutingStore(directory: routeDirectory)
+      let content = #"{"Name":"Disabled fixture","RemoteDNSType":"DoU","RemoteDNSIP":"1.1.1.1","DomesticDNSType":"DoU","DomesticDNSIP":"8.8.8.8"}"#
+      let imported = try routes.importContent(content, selectedSubscriptionID: nil)
+      let id = (imported["profiles"] as! [[String: Any]]).first!["id"] as! String
+      _ = try routes.setEnabled(id: id, enabled: false)
+      do {
+        _ = try routes.assign(subscriptionID: "sub", profileID: "missing", enable: true)
+        throw Failure(message: "assigning an unknown profile succeeded")
+      } catch RoutingStoreError.notFound { }
+      let stillOff = (routes.snapshot()["profiles"] as! [[String: Any]]).first { $0["id"] as? String == id }!
+      try expect(stillOff["enabled"] as? Bool == false, "failed atomic assign changed enabled state")
+      let assigned = try routes.assign(subscriptionID: "sub", profileID: id, enable: true)
+      let turnedOn = (assigned["profiles"] as! [[String: Any]]).first { $0["id"] as? String == id }!
+      try expect(turnedOn["enabled"] as? Bool == true, "atomic assign did not enable the profile")
+      try expect((assigned["assignments"] as? [String: String])?["sub"] == id, "atomic assign did not assign the profile")
+    }
+
     try check("plaintext subscription accepts companion metadata") {
       let nodes = try store.parseImport(Data(feed.utf8)).nodes
       try expect(nodes.map(\.protocolName) == ["VLESS", "Hysteria2"], "mixed feed node count/protocols")
@@ -319,6 +340,10 @@ struct SubscriptionChecks {
       let node = try store.parseImport(Data(vless.utf8)).nodes[0]
       let profile = try JSONSerialization.jsonObject(with: node.outbound) as! [String: Any]
       try expect(node.format == "xrayProfile", "complete profile format")
+      try expect(node.serverRouting == false, "plain VLESS link must not report serverRouting")
+      let providerRouted = #"{"outbounds":[{"tag":"proxy","protocol":"socks","settings":{"servers":[{"address":"127.0.0.1","port":1080}]}},{"tag":"direct","protocol":"freedom"}],"routing":{"rules":[{"type":"field","domain":["geosite:private"],"outboundTag":"direct"}]}}"#
+      let routedNode = try store.parseImport(Data(providerRouted.utf8)).nodes[0]
+      try expect(routedNode.serverRouting == true, "full Xray config with routing rules must report serverRouting")
       let outbound = (profile["outbounds"] as! [[String: Any]])[0]
       let settings = outbound["settings"] as! [String: Any]
       let stream = outbound["streamSettings"] as! [String: Any]
@@ -1072,6 +1097,11 @@ struct SubscriptionChecks {
       // Xray loads the empty MISSING record as a category that matches nothing.
       try expect(runtime == complete + field(1, field(1, Data("MISSING".utf8))),
         "runtime geodata lacks the empty skipped record (chunked: \(chunked))")
+      // The interface reads the complete lists from the downloaded original.
+      let files = record()["geofiles"] as! [[String: Any]]
+      let original = (files.first { $0["name"] as? String == "geosite" }?["original"] as? String)
+        .flatMap { try? Data(contentsOf: URL(fileURLWithPath: $0)) }
+      try expect(original?.starts(with: complete) == true, "the geosite original is not reported (chunked: \(chunked))")
     }
     print("PASS Direct, Block and domestic DNS rules skip codes missing from the geofiles")
     try routes.importProvider(profile(#""DirectSites":["geosite:missing"],"ProxySites":["geosite:missing"]"#, chunked: true),
@@ -1483,6 +1513,106 @@ struct SubscriptionChecks {
     try expect(proxy != root && proxyGroup?["isLocal"] as? Bool == true &&
       (proxyGroup?["nodes"] as? [[String: Any]] ?? []).map { $0["name"] as? String } == ["Office"],
       "an http root URL named in its fragment did not import as an HTTP proxy")
+    try expect((proxyGroup?["nodes"] as? [[String: Any]])?.first?["serverRouting"] as? Bool == false,
+      "snapshot reported serverRouting for a plain proxy link")
+    let providerRouted = #"{"outbounds":[{"tag":"proxy","protocol":"socks","settings":{"servers":[{"address":"127.0.0.1","port":1080}]}},{"tag":"direct","protocol":"freedom"}],"routing":{"rules":[{"type":"field","domain":["geosite:private"],"outboundTag":"direct"}]}}"#
+    let routed = try store.registerProfiles(providerRouted)
+    _ = try await store.refresh(id: routed)
+    let routedGroup = (store.snapshot()["subscriptions"] as! [[String: Any]]).first { $0["id"] as? String == routed }
+    try expect((routedGroup?["nodes"] as? [[String: Any]])?.last?["serverRouting"] as? Bool == true,
+      "snapshot omitted serverRouting for a full Xray profile with routing rules")
+    // Upgraded legacy catalog: a single-freedom profile saved without serverRouting is
+    // backfilled once on SubscriptionStore.init, with zero Keychain reads during snapshot().
+    let freedomOnly = #"{"outbounds":[{"tag":"direct","protocol":"freedom"}]}"#
+    let freedomSub = try store.registerProfiles(freedomOnly)
+    _ = try await store.refresh(id: freedomSub)
+    let catalogFile = directory.appendingPathComponent("subscriptions-v1.json")
+    var legacyJson = try JSONSerialization.jsonObject(with: Data(contentsOf: catalogFile)) as! [String: Any]
+    var legacySubs = legacyJson["subscriptions"] as! [[String: Any]]
+    for sIdx in legacySubs.indices {
+      var nodes = legacySubs[sIdx]["nodes"] as! [[String: Any]]
+      for nIdx in nodes.indices { nodes[nIdx].removeValue(forKey: "serverRouting") }
+      legacySubs[sIdx]["nodes"] = nodes
+    }
+    legacyJson["subscriptions"] = legacySubs
+    try JSONSerialization.data(withJSONObject: legacyJson).write(to: catalogFile)
+    var nodeKeychainReads = 0
+    var countingAccess = secrets.access()
+    let baseCopy = countingAccess.copy
+    countingAccess.copy = { query, result in
+      if let dict = query as? [String: Any],
+         let account = dict[kSecAttrAccount as String] as? String,
+         account.contains(".node.") {
+        nodeKeychainReads += 1
+      }
+      return baseCopy(query, result)
+    }
+    let upgraded = try SubscriptionStore(directory: directory, secretAccess: countingAccess)
+    try expect(nodeKeychainReads > 0, "expected init backfill to read legacy node configs once")
+    // Reopening a second time must NOT re-read node configs (backfill persisted to disk).
+    nodeKeychainReads = 0
+    let reopened = try SubscriptionStore(directory: directory, secretAccess: countingAccess)
+    try expect(nodeKeychainReads == 0, "second init re-read node configs (\(nodeKeychainReads))")
+    let upgradedGroup = (upgraded.snapshot()["subscriptions"] as! [[String: Any]]).first { $0["id"] as? String == freedomSub }
+    let reopenedGroup = (reopened.snapshot()["subscriptions"] as! [[String: Any]]).first { $0["id"] as? String == freedomSub }
+    // Neither snapshot() may read node configs for serverRouting.
+    let upgradedNodes = upgradedGroup?["nodes"] as? [[String: Any]] ?? []
+    let reopenedNodes = reopenedGroup?["nodes"] as? [[String: Any]] ?? []
+    try expect(upgradedNodes.last?["serverRouting"] as? Bool == true,
+      "upgraded single-freedom profile did not backfill serverRouting == true")
+    try expect(reopenedNodes.last?["serverRouting"] as? Bool == true,
+      "reopened catalog did not persist backfilled serverRouting == true")
+    // Verify a warm snapshot performs zero node Keychain reads.
+    nodeKeychainReads = 0
+    _ = reopened.snapshot()
+    try expect(nodeKeychainReads == 0, "snapshot() performed node Keychain reads (\(nodeKeychainReads))")
+    // Transient Keychain failure at launch on a legacy single-outbound full profile with routing.rules:
+    // backfill retries when Keychain becomes readable instead of staying stuck on the heuristic (false).
+    store = try openStore()
+    let singleRouted = #"{"outbounds":[{"tag":"proxy","protocol":"socks","settings":{"servers":[{"address":"127.0.0.1","port":1081}]}}],"routing":{"rules":[{"type":"field","domain":["geosite:private"],"outboundTag":"proxy"}]}}"#
+    let singleRoutedSub = try store.registerProfiles(singleRouted)
+    _ = try await store.refresh(id: singleRoutedSub)
+    var transientJson = try JSONSerialization.jsonObject(with: Data(contentsOf: catalogFile)) as! [String: Any]
+    var transientSubs = transientJson["subscriptions"] as! [[String: Any]]
+    for sIdx in transientSubs.indices {
+      var nodes = transientSubs[sIdx]["nodes"] as! [[String: Any]]
+      for nIdx in nodes.indices { nodes[nIdx].removeValue(forKey: "serverRouting") }
+      transientSubs[sIdx]["nodes"] = nodes
+    }
+    transientJson["subscriptions"] = transientSubs
+    try JSONSerialization.data(withJSONObject: transientJson).write(to: catalogFile)
+    var failNodeReads = true
+    var transientAccess = secrets.access()
+    let transientBaseCopy = transientAccess.copy
+    nodeKeychainReads = 0
+    transientAccess.copy = { query, result in
+      if let dict = query as? [String: Any],
+         let account = dict[kSecAttrAccount as String] as? String,
+         account.contains(".node.") {
+        nodeKeychainReads += 1
+        if failNodeReads {
+          return errSecInteractionNotAllowed
+        }
+      }
+      return transientBaseCopy(query, result)
+    }
+    let lockedStore = try SubscriptionStore(directory: directory, secretAccess: transientAccess)
+    // Keychain becomes readable after launch; snapshot() retries backfill and persists it.
+    failNodeReads = false
+    nodeKeychainReads = 0
+    let retriedGroup = (lockedStore.snapshot()["subscriptions"] as! [[String: Any]]).first { $0["id"] as? String == singleRoutedSub }
+    let retriedNodes = retriedGroup?["nodes"] as? [[String: Any]] ?? []
+    try expect(nodeKeychainReads > 0, "snapshot() did not retry serverRouting backfill after transient Keychain failure")
+    try expect(retriedNodes.last?["serverRouting"] as? Bool == true,
+      "retried backfill did not detect serverRouting == true on single-outbound profile with routing.rules")
+    nodeKeychainReads = 0
+    _ = lockedStore.snapshot()
+    try expect(nodeKeychainReads == 0, "snapshot() re-read Keychain after retried backfill completed (\(nodeKeychainReads))")
+    let afterRetryReopen = try SubscriptionStore(directory: directory, secretAccess: transientAccess)
+    try expect(nodeKeychainReads == 0, "reopening after retried backfill re-read Keychain (\(nodeKeychainReads))")
+    let persistedGroup = (afterRetryReopen.snapshot()["subscriptions"] as! [[String: Any]]).first { $0["id"] as? String == singleRoutedSub }
+    try expect((persistedGroup?["nodes"] as? [[String: Any]])?.last?["serverRouting"] as? Bool == true,
+      "reopened catalog lost retried serverRouting == true")
     print("PASS an http root URL named in its fragment stays an HTTP proxy")
     return 4
   }

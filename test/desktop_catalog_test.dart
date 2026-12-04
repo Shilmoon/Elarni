@@ -35,6 +35,55 @@ void main() {
     expect(kept.data['inboundCredentials'], isNull);
   });
 
+  test('geofiles prepared before originals were named get their path', () {
+    const revision =
+        '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef';
+    final data = DesktopCatalog.empty()
+      ..['profiles'] = [
+        {
+          'id': 'old',
+          'assetRevision': revision,
+          'geofiles': [
+            {'name': 'geoip', 'bytes': 10},
+            {'name': 'geosite', 'bytes': 20},
+          ],
+        },
+        {
+          'id': 'new',
+          'assetRevision': revision,
+          'geofiles': [
+            {'name': 'geoip', 'original': '/kept/geoip.original.dat'},
+          ],
+        },
+        // Not a revision the core makes: no path is made from it.
+        {
+          'id': 'odd',
+          'assetRevision': '../outside',
+          'geofiles': [
+            {'name': 'geoip'},
+          ],
+        },
+      ];
+    final catalog = DesktopCatalog(
+      data,
+      (method, payload) async => throw StateError(method),
+      (operation, payload) => throw StateError(operation),
+    );
+    expect(catalog.backfillOriginals(r'C:\Cache\Elarni\assets', r'\'), isTrue);
+    final routes = catalog.routes;
+    expect(catalogList(routes[0]['geofiles']).map((file) => file['original']), [
+      'C:\\Cache\\Elarni\\assets\\$revision\\geoip.original.dat',
+      'C:\\Cache\\Elarni\\assets\\$revision\\geosite.original.dat',
+    ]);
+    expect(
+      catalogList(routes[1]['geofiles']).single['original'],
+      '/kept/geoip.original.dat',
+    );
+    expect(catalogList(routes[2]['geofiles']).single['original'], isNull);
+    // Named once: a second pass changes nothing.
+    expect(catalog.backfillOriginals('/cache', '/'), isFalse);
+  });
+
   // A server test compiles one server. Its catalog used to be a JSON copy of the
   // whole catalog, made for every server of a bulk test.
   test('a server test gets a catalog of that server alone, without a copy', () {

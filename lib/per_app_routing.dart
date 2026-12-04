@@ -712,12 +712,7 @@ class PerAppRoutingDraft {
   bool get dirty =>
       settings.perAppMode != _saved.perAppMode ||
       !listEquals(settings.perAppProcesses, _saved.perAppProcesses) ||
-      !mapEquals(settings.perAppTargets, _saved.perAppTargets) ||
-      settings.enforceRoutes != _saved.enforceRoutes ||
-      settings.includeAllNetworks != _saved.includeAllNetworks ||
-      settings.hideVPNIcon != _saved.hideVPNIcon ||
-      !listEquals(settings.includedRoutes, _saved.includedRoutes) ||
-      !listEquals(settings.excludedRoutes, _saved.excludedRoutes);
+      !mapEquals(settings.perAppTargets, _saved.perAppTargets);
 
   /// Set by the editor while it is on screen: saves the draft as "Save
   /// changes" does and tells whether it was saved. Leaving the page calls it.
@@ -744,23 +739,8 @@ class PerAppRoutingDraft {
           if (processes.contains(key)) key: value,
       },
       // The connection mode stays: outside VPN mode the app saves per-app
-      // routing paused, as leaving VPN mode does.
-      enforceRoutes: settings.enforceRoutes == _saved.enforceRoutes
-          ? saved.enforceRoutes
-          : settings.enforceRoutes,
-      includeAllNetworks:
-          settings.includeAllNetworks == _saved.includeAllNetworks
-          ? saved.includeAllNetworks
-          : settings.includeAllNetworks,
-      hideVPNIcon: settings.hideVPNIcon == _saved.hideVPNIcon
-          ? saved.hideVPNIcon
-          : settings.hideVPNIcon,
-      includedRoutes: listEquals(settings.includedRoutes, _saved.includedRoutes)
-          ? saved.includedRoutes
-          : settings.includedRoutes,
-      excludedRoutes: listEquals(settings.excludedRoutes, _saved.excludedRoutes)
-          ? saved.excludedRoutes
-          : settings.excludedRoutes,
+      // routing paused, as leaving VPN mode does. The network routes, on
+      // their own tab, save on their own and stay as saved.
     );
   }
 }
@@ -774,7 +754,7 @@ class PerAppRoutingEditor extends StatefulWidget {
     this.linux = false,
     this.enabled = true,
     this.settingsLoaded = true,
-    this.advancedRoutes,
+    this.onShowNetworkRoutes,
     this.draft,
     this.onCancel,
     this.servers = const [],
@@ -796,7 +776,9 @@ class PerAppRoutingEditor extends StatefulWidget {
   /// name, protocol).
   final List<(String, String, String, String)> servers;
   final Future<void> Function(TunnelSettings) onSave;
-  final Widget? advancedRoutes;
+
+  /// Opens the tab where the included and excluded routes are set.
+  final VoidCallback? onShowNetworkRoutes;
   final PerAppRoutingDraft? draft;
   final VoidCallback? onCancel;
 
@@ -2317,11 +2299,11 @@ class _PerAppRoutingEditorState extends State<PerAppRoutingEditor> {
     );
   }
 
-  Widget _footer(List<Widget> children) => Padding(
+  Widget _footer(List<Widget> children, {bool divider = true}) => Padding(
     padding: const EdgeInsets.only(top: 16),
     child: Column(
       children: [
-        const Divider(height: 1),
+        if (divider) const Divider(height: 1),
         const SizedBox(height: 16),
         Align(
           alignment: Alignment.centerRight,
@@ -2575,11 +2557,13 @@ class _PerAppRoutingEditorState extends State<PerAppRoutingEditor> {
           children: [
             ElarniHelpLabel(
               l10n.perAppRouting,
-              help: switch (mode) {
-                'bypass' => l10n.perAppBypassHelp,
-                'proxyOnly' => l10n.perAppOnlyHelp,
-                _ => l10n.perAppOffHelp,
-              },
+              // What the mode does, then what an app's target can be.
+              help:
+                  '${switch (mode) {
+                    'bypass' => l10n.perAppBypassHelp,
+                    'proxyOnly' => l10n.perAppOnlyHelp,
+                    _ => l10n.perAppOffHelp,
+                  }}\n\n${l10n.perAppTargetsHelp}',
             ),
             // The help label above names the control for screen readers too.
             Semantics(
@@ -2660,28 +2644,8 @@ class _PerAppRoutingEditorState extends State<PerAppRoutingEditor> {
                       : l10n.targetFollowRouting,
                 ),
               ),
-            const SizedBox(height: 16),
-            Row(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Icon(
-                  CupertinoIcons.info,
-                  size: 16,
-                  color: Theme.of(context).colorScheme.onSurfaceVariant,
-                ),
-                const SizedBox(width: 8),
-                Expanded(
-                  child: Text(
-                    l10n.perAppTargetsHelp,
-                    style: TextStyle(
-                      color: Theme.of(context).colorScheme.onSurfaceVariant,
-                    ),
-                  ),
-                ),
-              ],
-            ),
             if (_routesNarrowed) ...[
-              const SizedBox(height: 8),
+              const SizedBox(height: 16),
               Row(
                 key: const Key('per-app-routes-narrowed'),
                 crossAxisAlignment: CrossAxisAlignment.start,
@@ -2693,19 +2657,37 @@ class _PerAppRoutingEditorState extends State<PerAppRoutingEditor> {
                   ),
                   const SizedBox(width: 8),
                   Expanded(
-                    child: Text(
-                      l10n.perAppRoutesNarrowed,
-                      style: TextStyle(
-                        color: Theme.of(context).colorScheme.onSurfaceVariant,
-                      ),
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Text(
+                          l10n.perAppRoutesNarrowed,
+                          style: TextStyle(
+                            color: Theme.of(
+                              context,
+                            ).colorScheme.onSurfaceVariant,
+                          ),
+                        ),
+                        if (widget.onShowNetworkRoutes case final show?)
+                          TextButton.icon(
+                            key: const Key('per-app-open-network-routes'),
+                            style: TextButton.styleFrom(
+                              padding: EdgeInsets.zero,
+                              visualDensity: VisualDensity.compact,
+                            ),
+                            onPressed: show,
+                            icon: const Icon(
+                              CupertinoIcons.chevron_right,
+                              size: 14,
+                            ),
+                            iconAlignment: IconAlignment.end,
+                            label: Text(l10n.networkRoutes),
+                          ),
+                      ],
                     ),
                   ),
                 ],
               ),
-            ],
-            if (widget.advancedRoutes != null) ...[
-              const SizedBox(height: 20),
-              widget.advancedRoutes!,
             ],
             _footer([
               TextButton(
@@ -2722,7 +2704,7 @@ class _PerAppRoutingEditorState extends State<PerAppRoutingEditor> {
                 onPressed: enabled ? _save : null,
                 child: Text(l10n.saveChanges),
               ),
-            ]),
+            ], divider: false),
           ],
         );
       },

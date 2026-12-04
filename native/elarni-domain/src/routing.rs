@@ -232,7 +232,7 @@ pub enum RouteOrder {
 }
 
 impl RouteOrder {
-    fn actions(self) -> [RouteAction; 3] {
+    pub(crate) fn actions(self) -> [RouteAction; 3] {
         use RouteAction::{Block, Direct, Proxy};
         match self {
             Self::BlockDirectProxy => [Block, Direct, Proxy],
@@ -719,7 +719,7 @@ fn negation_beside_code(target: &str) -> String {
 
 /// TLS and DNS carry punycode names, so a non-ASCII site never matches as
 /// written; managed lists convert the same way.
-fn punycode_site(target: &str) -> String {
+pub(crate) fn punycode_site(target: &str) -> String {
     if target.is_ascii() {
         return target.to_owned();
     }

@@ -811,6 +811,246 @@ class AppLocalizationsRu extends AppLocalizations {
   String get saveChanges => 'Сохранить изменения';
 
   @override
+  String get networkRoutes => 'Сетевые маршруты';
+
+  @override
+  String get networkRoutesHelp =>
+      'Какие адреса идут в VPN, для всех приложений. Профили маршрутизации и цели приложений действуют только на трафик, который идёт в VPN.';
+
+  @override
+  String networkRoutesInMode(String mode) {
+    return 'Используются только в режиме подключения «$mode».';
+  }
+
+  @override
+  String get routingStepApps => 'Приложения';
+
+  @override
+  String get routingStepRules => 'Правила';
+
+  @override
+  String get routingStepOther => 'Всё остальное';
+
+  @override
+  String get routingServerRules => 'По правилам конфигурации сервера';
+
+  @override
+  String get routingManagedSection =>
+      'Скачиваемые списки — после правил выше, по порядку';
+
+  @override
+  String get networkRoutesAll => 'Все адреса идут в VPN.';
+
+  @override
+  String get networkRoutesAllAddresses => 'Все адреса';
+
+  @override
+  String get perAppAllFollowRules => 'Все приложения следуют правилам ниже.';
+
+  @override
+  String get routingNoServer =>
+      'Выберите сервер, чтобы увидеть, какие правила он использует.';
+
+  @override
+  String get routingNoProfile =>
+      'Нет профиля маршрутизации: весь трафик идёт на сервер, если в конфигурации самого сервера нет правил.';
+
+  @override
+  String routingProfileOff(String name) {
+    return 'Профиль «$name» выключен, его правила не действуют.';
+  }
+
+  @override
+  String routingForSubscription(String subscription) {
+    return 'Для «$subscription»';
+  }
+
+  @override
+  String get profileInUse => 'Используется';
+
+  @override
+  String profileUsedFor(String names) {
+    return 'для $names';
+  }
+
+  @override
+  String get profileNotUsed => 'нигде не используется';
+
+  @override
+  String get profileTurnedOff => 'выключен';
+
+  @override
+  String get turnOffProfile => 'Выключить профиль';
+
+  @override
+  String get turnOnProfile => 'Включить профиль';
+
+  @override
+  String get profileOn => 'Включён';
+
+  @override
+  String get profileOff => 'Выключен';
+
+  @override
+  String profileRuleCount(int count) {
+    String _temp0 = intl.Intl.pluralLogic(
+      count,
+      locale: localeName,
+      other: '$count правил',
+      few: '$count правила',
+      one: '$count правило',
+      zero: 'без правил',
+    );
+    return '$_temp0';
+  }
+
+  @override
+  String routingViewing(String viewed, String subscription, String active) {
+    return 'Вы смотрите «$viewed». Для «$subscription» сейчас работает «$active».';
+  }
+
+  @override
+  String routingViewingNone(String viewed, String subscription) {
+    return 'Вы смотрите «$viewed». У «$subscription» сейчас нет своей маршрутизации.';
+  }
+
+  @override
+  String routingUseFor(String subscription) {
+    return 'Использовать для «$subscription»';
+  }
+
+  @override
+  String routingViewingOff(String viewed, String subscription, String active) {
+    return 'Вы смотрите «$viewed». Для «$subscription» выбран «$active», но он выключен.';
+  }
+
+  @override
+  String routingTurnOnAndUseFor(String subscription) {
+    return 'Включить и использовать для «$subscription»';
+  }
+
+  @override
+  String get routingBackToCurrent => 'Вернуться к текущему';
+
+  @override
+  String get routingViewProfileHint =>
+      'Выберите профиль, чтобы увидеть его правила';
+
+  @override
+  String get routingProfileEmpty =>
+      'Правил нет: все соединения идут дальше, на шаг 4.';
+
+  @override
+  String routingMore(String first, int count) {
+    return '$first и ещё $count';
+  }
+
+  @override
+  String routingMoreApps(int count) {
+    String _temp0 = intl.Intl.pluralLogic(
+      count,
+      locale: localeName,
+      other: 'ещё $count приложений',
+      few: 'ещё $count приложения',
+      one: 'ещё $count приложение',
+    );
+    return '$_temp0';
+  }
+
+  @override
+  String routingMoreHosts(int count) {
+    String _temp0 = intl.Intl.pluralLogic(
+      count,
+      locale: localeName,
+      other: 'ещё $count имён',
+      few: 'ещё $count имени',
+      one: 'ещё $count имя',
+    );
+    return '$_temp0';
+  }
+
+  @override
+  String routingManagedList(String host) {
+    return 'Список с $host';
+  }
+
+  @override
+  String routingEntryCount(int count) {
+    final intl.NumberFormat countNumberFormat =
+        intl.NumberFormat.decimalPattern(localeName);
+    final String countString = countNumberFormat.format(count);
+
+    return '$countString';
+  }
+
+  @override
+  String allTldSites(String tld) {
+    return 'Все сайты .$tld';
+  }
+
+  @override
+  String get routingDnsFromSettings => '1.1.1.1, выбран в Настройки → DNS.';
+
+  @override
+  String get routingDnsNoProfile => 'Из конфигурации сервера, иначе 1.1.1.1.';
+
+  @override
+  String routingProfilesCount(int count, int enabled) {
+    String _temp0 = intl.Intl.pluralLogic(
+      count,
+      locale: localeName,
+      other: '$count профилей',
+      few: '$count профиля',
+      one: '$count профиль',
+    );
+    return '$_temp0, включено: $enabled';
+  }
+
+  @override
+  String get localNetwork => 'Локальная сеть';
+
+  @override
+  String routingListLabel(String name, String size) {
+    return '$name · $size';
+  }
+
+  @override
+  String get routingSitesKind => 'сайты';
+
+  @override
+  String get routingNetworksKind => 'сети';
+
+  @override
+  String routingSitesCount(int count, String formatted) {
+    String _temp0 = intl.Intl.pluralLogic(
+      count,
+      locale: localeName,
+      other: '$formatted сайтов',
+      few: '$formatted сайта',
+      one: '$formatted сайт',
+    );
+    return '$_temp0';
+  }
+
+  @override
+  String routingNetworksCount(int count, String formatted) {
+    String _temp0 = intl.Intl.pluralLogic(
+      count,
+      locale: localeName,
+      other: '$formatted сетей',
+      few: '$formatted сети',
+      one: '$formatted сеть',
+    );
+    return '$_temp0';
+  }
+
+  @override
+  String get backToRouting => 'Назад к маршрутизации';
+
+  @override
+  String get backToSettings => 'Назад к настройкам';
+
+  @override
   String get perAppTargetsHelp =>
       'Каждое приложение может подключаться напрямую, идти по вашим правилам маршрутизации, быть заблокированным, использовать сервер из любой подписки или локальный SOCKS5- или HTTP-прокси, например ByeByeDPI. Только трафик VPN; правила DNS и локального прокси не меняются.';
 
@@ -857,10 +1097,6 @@ class AppLocalizationsRu extends AppLocalizations {
 
   @override
   String get perAppRouting => 'Маршрутизация приложений';
-
-  @override
-  String get perAppRoutingIntro =>
-      'Выберите, какие приложения используют VPN. Действует для всех подписок.';
 
   @override
   String get perAppOffHelp =>
@@ -2063,9 +2299,6 @@ class AppLocalizationsRu extends AppLocalizations {
   String get enforceTunnelRoutes => 'Принудительные маршруты туннеля';
 
   @override
-  String get advancedNetworkRoutes => 'Дополнительные сетевые маршруты';
-
-  @override
   String get memoryLimitAutomatic => 'автоматически';
 
   @override
@@ -2512,11 +2745,6 @@ class AppLocalizationsRu extends AppLocalizations {
   }
 
   @override
-  String enableProfile(Object name) {
-    return 'Включить $name';
-  }
-
-  @override
   String get managedListsNeedAttention => 'Управляемые списки требуют внимания';
 
   @override
@@ -2822,6 +3050,9 @@ class AppLocalizationsRu extends AppLocalizations {
     );
     return '$_temp0';
   }
+
+  @override
+  String get exhausted => 'Исчерпан';
 
   @override
   String get profileFromSubscription => 'Из подписки';
@@ -3889,4 +4120,563 @@ class AppLocalizationsRu extends AppLocalizations {
   String serverHasNoShareLink(Object name) {
     return 'У сервера «$name» нет ссылки, которая сохранила бы все его настройки. Поделитесь им через «Поделиться сервером» в его меню.';
   }
+
+  @override
+  String ruleSiteList(String size, String examples) {
+    return 'Список из файла сайтов профиля: $size, например $examples.';
+  }
+
+  @override
+  String ruleSiteListSize(String size) {
+    return 'Список из файла сайтов профиля: $size.';
+  }
+
+  @override
+  String ruleNetworkList(String size, String examples) {
+    return 'Список из файла сетей профиля: $size, например $examples.';
+  }
+
+  @override
+  String ruleNetworkListSize(String size) {
+    return 'Список из файла сетей профиля: $size.';
+  }
+
+  @override
+  String ruleListMissing(String code) {
+    return 'В файле профиля нет списка $code, поэтому это правило ничего не выбирает.';
+  }
+
+  @override
+  String get ruleSiteListNotRead =>
+      'Список из файла сайтов профиля; файл ещё не загружен.';
+
+  @override
+  String get ruleNetworkListNotRead =>
+      'Список из файла сетей профиля; файл ещё не загружен.';
+
+  @override
+  String get ruleOutsideList => 'Все адреса вне этого списка.';
+
+  @override
+  String ruleExtFile(String file) {
+    return 'Список из файла $file.';
+  }
+
+  @override
+  String ruleNotNetwork(String network) {
+    return 'Все адреса вне $network.';
+  }
+
+  @override
+  String ruleNetwork(String network) {
+    return 'Адреса из сети $network.';
+  }
+
+  @override
+  String ruleAddress(String address) {
+    return 'Адрес $address.';
+  }
+
+  @override
+  String ruleRegexp(String pattern) {
+    return 'Имена, подходящие под шаблон $pattern.';
+  }
+
+  @override
+  String ruleTld(String tld) {
+    return 'Все имена, оканчивающиеся на .$tld.';
+  }
+
+  @override
+  String ruleDomain(String domain) {
+    return '$domain и его поддомены.';
+  }
+
+  @override
+  String ruleFull(String domain) {
+    return 'Только $domain, без поддоменов.';
+  }
+
+  @override
+  String ruleKeyword(String text) {
+    return 'Имена, в которых есть «$text».';
+  }
+
+  @override
+  String ruleDotless(String text) {
+    return 'Имена без точки, в которых есть «$text».';
+  }
+
+  @override
+  String rulePlain(String text) {
+    return 'Имена, в которых есть «$text»: например, www.$text, но и $text.example.net.';
+  }
+
+  @override
+  String rulePlainHint(String text) {
+    return 'Чтобы выбрать только сайт и его поддомены, используйте domain:$text.';
+  }
+
+  @override
+  String ruleInvalidAddress(String rule) {
+    return '$rule — не адрес, не сеть и не список geoip:.';
+  }
+
+  @override
+  String get routingListLimit =>
+      'В профиль больше не помещаются загружаемые списки.';
+
+  @override
+  String get routingLanesHint =>
+      'Проверяются сверху вниз; решает первая подходящая группа. Перетащите группу, чтобы изменить порядок.';
+
+  @override
+  String get dragToReorder =>
+      'Перетащите или выберите и нажмите ↑ ↓, чтобы изменить порядок';
+
+  @override
+  String get moveGroupUp => 'Выше';
+
+  @override
+  String get moveGroupDown => 'Ниже';
+
+  @override
+  String routingRuleCount(int count) {
+    String _temp0 = intl.Intl.pluralLogic(
+      count,
+      locale: localeName,
+      other: '$count правил',
+      few: '$count правила',
+      one: '$count правило',
+      zero: 'Нет правил',
+    );
+    return '$_temp0';
+  }
+
+  @override
+  String get showRules => 'Показать правилами';
+
+  @override
+  String get editAsText => 'Изменить текстом';
+
+  @override
+  String get routingContains => 'содержит';
+
+  @override
+  String get routingDownloadedList => 'загружаемый список';
+
+  @override
+  String routingMoreRules(int count) {
+    String _temp0 = intl.Intl.pluralLogic(
+      count,
+      locale: localeName,
+      other: 'ещё $count',
+      few: 'ещё $count',
+      one: 'ещё $count',
+    );
+    return '$_temp0';
+  }
+
+  @override
+  String ruleManaged(String url, String match) {
+    return 'Список, загружаемый с $url ($match).';
+  }
+
+  @override
+  String useRule(String rule) {
+    return 'Использовать $rule';
+  }
+
+  @override
+  String get addRuleHint => 'Добавьте сайт, адрес или список…';
+
+  @override
+  String get addRule => 'Добавить';
+
+  @override
+  String get addList => 'Добавить список';
+
+  @override
+  String addListTo(String group) {
+    return 'Добавить список в «$group»';
+  }
+
+  @override
+  String get listSectionSites => 'Сайты';
+
+  @override
+  String get listSectionNetworks => 'Сети';
+
+  @override
+  String inGroup(String group) {
+    return 'в «$group»';
+  }
+
+  @override
+  String get searchLists => 'Поиск списков';
+
+  @override
+  String get listsNotRead =>
+      'Файлы списков профиля ещё не загружены. Введите список как geosite:имя или geoip:имя.';
+
+  @override
+  String removeRule(String rule) {
+    return 'Удалить $rule';
+  }
+
+  @override
+  String get checkASite => 'Проверить сайт';
+
+  @override
+  String get checkHint => 'Сайт или адрес';
+
+  @override
+  String get checkNoRule =>
+      'Ни одно правило его не выбирает, поэтому он идёт туда же, куда всё остальное.';
+
+  @override
+  String checkBy(String rule) {
+    return 'по правилу $rule';
+  }
+
+  @override
+  String checkAlso(String rule, String group, String winner) {
+    return '$rule в «$group» тоже его выбирает, но «$winner» проверяется раньше.';
+  }
+
+  @override
+  String get checkAddressNext =>
+      'Ни одно правило сайтов его не выбирает, поэтому дальше Xray проверяет его адрес по правилам сетей. Введите адрес, чтобы проверить это.';
+
+  @override
+  String get checkAddressFirst =>
+      'Правила сетей выше сначала проверяются по его адресу. Введите адрес, чтобы проверить их.';
+
+  @override
+  String get checkReading => 'Чтение списков…';
+
+  @override
+  String checkUnchecked(String rules) {
+    return 'Не проверены, их содержимое не прочитано: $rules';
+  }
+
+  @override
+  String get checkInvalid => 'Введите имя сайта или адрес.';
+
+  @override
+  String get routingCheckHintApps => 'Проверить сайт, адрес или приложение';
+
+  @override
+  String get checkInvalidApps =>
+      'Введите сайт, адрес или приложение из списка «Приложения».';
+
+  @override
+  String checkAppListed(String app) {
+    return '$app в списке приложений.';
+  }
+
+  @override
+  String checkAppFollows(String app) {
+    return '$app в списке приложений и следует правилам: его соединения идут дальше, на шаг 3.';
+  }
+
+  @override
+  String get checkAppTypeSite =>
+      'Чтобы узнать, куда пойдёт сайт, введите его имя.';
+
+  @override
+  String checkNotListedOwn(String name) {
+    return '«$name» нет в списке приложений, а другие приложения идут так.';
+  }
+
+  @override
+  String checkNoNamedRules(String name) {
+    return 'Ни в одном правиле нет «$name» в имени.';
+  }
+
+  @override
+  String checkNothingNamed(String name) {
+    return 'Ни в списке приложений, ни в правилах нет «$name».';
+  }
+
+  @override
+  String checkAppOff(String app, String mode) {
+    return '$app в списке приложений, но маршрутизация приложений работает только в режиме подключения «$mode».';
+  }
+
+  @override
+  String changeAdded(String rule, String group) {
+    return '$rule, в «$group»';
+  }
+
+  @override
+  String changeMoved(String rule, String from, String to) {
+    return '$rule: из «$from» в «$to»';
+  }
+
+  @override
+  String changeRemoved(String rule, String group) {
+    return '$rule, из «$group»';
+  }
+
+  @override
+  String changeSetting(String setting) {
+    return 'Изменено: $setting';
+  }
+
+  @override
+  String changeOrder(String order) {
+    return 'Порядок: $order';
+  }
+
+  @override
+  String changeFallback(String choice) {
+    return 'Всё остальное: $choice';
+  }
+
+  @override
+  String routingChanges(int count) {
+    String _temp0 = intl.Intl.pluralLogic(
+      count,
+      locale: localeName,
+      other: '$count изменений',
+      few: '$count изменения',
+      one: '$count изменение',
+      zero: 'Изменений нет',
+    );
+    return '$_temp0';
+  }
+
+  @override
+  String get discardRoutingChanges => 'Не сохранять изменения?';
+
+  @override
+  String discardRoutingChangesMessage(String name) {
+    return 'Изменения в «$name» ещё не сохранены.';
+  }
+
+  @override
+  String get discard => 'Не сохранять';
+
+  @override
+  String get routingDnsLookups => 'Запросы';
+
+  @override
+  String get routingDnsSecond =>
+      'Если первый не ответил или отвечает дольше 2 с';
+
+  @override
+  String get routingDnsNoSites =>
+      'Ни для каких сайтов: список сайтов для него пуст';
+
+  @override
+  String routingDnsFor(String names) {
+    return 'Для: $names';
+  }
+
+  @override
+  String get routingDnsFixed => 'Хосты';
+
+  @override
+  String get routingDnsFake => 'Fake DNS';
+
+  @override
+  String get fakeDnsHelp =>
+      'Приложения получают подставные адреса, поэтому правила всегда видят имя сайта.';
+
+  @override
+  String get switchOn => 'Вкл.';
+
+  @override
+  String get remove => 'Удалить';
+
+  @override
+  String get routingNetworkAsIs =>
+      'Сетевые списки срабатывают только для соединений по адресу';
+
+  @override
+  String get routingNetworkIfNoMatch =>
+      'Если ни одно правило не сработало по имени сайта, его адрес проверяется по сетевым спискам';
+
+  @override
+  String get routingNetworkOnDemand =>
+      'Адрес сайта ищется, когда очередь доходит до сетевого списка';
+
+  @override
+  String routingNetworkHelp(String setting, String tab) {
+    return 'Задаётся настройкой «$setting» на вкладке «$tab» профиля.';
+  }
+
+  @override
+  String overlapSites(int count) {
+    String _temp0 = intl.Intl.pluralLogic(
+      count,
+      locale: localeName,
+      other: '$count сайтов раньше уходят в другую группу:',
+      few: '$count сайта раньше уходят в другую группу:',
+      one: '$count сайт раньше уходит в другую группу:',
+    );
+    return '$_temp0';
+  }
+
+  @override
+  String overlapNetworks(int count) {
+    String _temp0 = intl.Intl.pluralLogic(
+      count,
+      locale: localeName,
+      other: '$count сетей раньше уходят в другую группу:',
+      few: '$count сети раньше уходят в другую группу:',
+      one: '$count сеть раньше уходит в другую группу:',
+    );
+    return '$_temp0';
+  }
+
+  @override
+  String get overlapNever => 'Не действует: группа выше забирает всё.';
+
+  @override
+  String get overlapNeverShort => 'не действует';
+
+  @override
+  String overlapMore(int count) {
+    return 'и ещё $count';
+  }
+
+  @override
+  String overlapExample(String item, String group, String rule) {
+    return '$item → $group, по правилу $rule';
+  }
+
+  @override
+  String overlapLabel(int count) {
+    String _temp0 = intl.Intl.pluralLogic(
+      count,
+      locale: localeName,
+      other: '$count раньше уходят в другую группу',
+      few: '$count раньше уходят в другую группу',
+      one: '$count раньше уходит в другую группу',
+    );
+    return '$_temp0';
+  }
+
+  @override
+  String get undoChange => 'Отменить';
+
+  @override
+  String get dnsLookupsHint => 'опрашиваются по порядку';
+
+  @override
+  String get dnsAskedFirst => 'Опрашивается первым';
+
+  @override
+  String get dnsAskedForSites => 'Опрашивается только для этих сайтов';
+
+  @override
+  String get dnsTypeDoh => 'DoH';
+
+  @override
+  String get dnsTypeUdp => 'UDP';
+
+  @override
+  String get dnsLookupsGo => 'его запросы идут';
+
+  @override
+  String get dnsOnlySomeSites => 'Только для некоторых сайтов';
+
+  @override
+  String get dnsOnlySomeSitesHelp =>
+      'Вкл.: он отвечает только для этих сайтов, остальные — первый. Выкл.: он опрашивается, если первый не ответил или отвечает дольше 2 с.';
+
+  @override
+  String get dnsAddSiteHint => 'Добавьте сайт или список…';
+
+  @override
+  String get dnsFixedAddresses => 'Постоянные адреса';
+
+  @override
+  String get dnsFixedHint => 'отвечаются без запроса';
+
+  @override
+  String get dnsHostSite => 'Сайт';
+
+  @override
+  String get dnsHostAddress => 'Адрес';
+
+  @override
+  String get networkListsTitle => 'Сетевые списки';
+
+  @override
+  String get networkListsHelp =>
+      'Сетевые списки (списки geoip:, адреса и сети) проверяют адрес соединения. У имени сайта адреса нет, пока его не найдут; здесь задаётся, когда это происходит.';
+
+  @override
+  String get strategyAsIs => 'Только соединения по адресу';
+
+  @override
+  String get strategyIfNoMatch =>
+      'Ещё и адрес сайта, если ни одно правило не сработало по имени';
+
+  @override
+  String get strategyIfNoMatchNote => 'Ищет адрес каждого такого сайта';
+
+  @override
+  String get strategyOnDemand =>
+      'Адрес сайта, найденный, когда очередь доходит до сетевого списка';
+
+  @override
+  String get listFilesTitle => 'Файлы списков';
+
+  @override
+  String get downloadedLists => 'Скачиваемые списки доменов';
+
+  @override
+  String get downloadedListsNone =>
+      'Нет. Список по ссылке добавляет свои сайты в группу.';
+
+  @override
+  String get sitesGoTo => 'Сайты идут в';
+
+  @override
+  String checkStopsAt(int step) {
+    return 'Останавливается на шаге $step:';
+  }
+
+  @override
+  String checkMayStopAt(int step) {
+    return 'Может остановиться на шаге $step:';
+  }
+
+  @override
+  String get checkMayBe => 'Возможно:';
+
+  @override
+  String checkNamedRule(int step) {
+    return 'Подходящее правило на шаге $step:';
+  }
+
+  @override
+  String get checkNamedRuleOverridden =>
+      'Правила выше перехватывают его полностью.';
+
+  @override
+  String get checkNamedRulePartial =>
+      'Правила выше перехватывают часть адресов.';
+
+  @override
+  String routingOutside(String name) {
+    return 'Кроме: $name';
+  }
+
+  @override
+  String get checkOutsideVpn => 'этот адрес не идёт в VPN.';
+
+  @override
+  String get checkStopsNoRule => 'ни одно правило его не выбирает.';
+
+  @override
+  String get checkOnlyListedApps =>
+      'Правила проходят только приложения из списка; остальные идут напрямую.';
+
+  @override
+  String get clearCheck => 'Очистить';
 }

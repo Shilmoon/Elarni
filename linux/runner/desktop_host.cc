@@ -51,8 +51,11 @@ struct DesktopHost {
   ElarniCamera* camera = nullptr;
   std::string icon;
   std::vector<std::string> links;
-  // The tray's Quit or Ctrl+Q asked for the close: it quits even with a tray.
+  // A quit request has been sent to Dart (from the tray's Quit, Ctrl+Q, or a close without a tray)
+  // and has not been cancelled yet; extra closes while Dart is confirming are ignored.
   bool quitting = false;
+  // One programmatic gtk_window_close is queued for the quit above and must pass through to Flutter.
+  bool quit_pending = false;
   // A start hidden in the tray waits for a tray host to take the icon.
   TrayWait tray_wait;
 };
@@ -739,16 +742,24 @@ void picker(DesktopHost* host, FlMethodCall* call, bool apps) {
   gtk_widget_destroy(dialog);
   if (error) fail(call, error); else success(call, result);
 }
+void request_quit(DesktopHost* host) {
+  if (host->quitting) {
+    gtk_window_present(host->window);
+    return;
+  }
+  // Closing the window sends Dart the exit request, which restores the system proxy and disconnects.
+  // A quit Dart cancels clears the flag again (quitCancelled), so a later close hides to the tray.
+  host->quitting = true;
+  host->quit_pending = true;
+  gtk_window_close(host->window);
+}
 void tray_action(GtkMenuItem* item, gpointer data) {
   auto* host = static_cast<DesktopHost*>(data);
   if (GTK_WIDGET(item) == host->connect || GTK_WIDGET(item) == host->disconnect) {
     g_autoptr(FlValue) action = fl_value_new_string(GTK_WIDGET(item) == host->connect ? "connect" : "disconnect");
     notify(host->desktop, "action", action);
   } else if (g_object_get_data(G_OBJECT(item), "quit")) {
-    // Closing the window sends Dart the exit request, which restores the system proxy and disconnects.
-    // A quit Dart cancels clears the flag again (quitCancelled), so a later close hides to the tray.
-    host->quitting = true;
-    gtk_window_close(host->window);
+    request_quit(host);
   } else gtk_window_present(host->window);
 }
 void desktop_call(FlMethodChannel*, FlMethodCall* call, gpointer data) {
@@ -779,9 +790,14 @@ void desktop_call(FlMethodChannel*, FlMethodCall* call, gpointer data) {
     else success(call);
   } else if (method == "requestNotifications") {
     g_autoptr(FlValue) value = fl_value_new_bool(true); success(call, value);
+  } else if (method == "showWindow") {
+    // Present the hidden tray window before awaiting a quit-time confirmation dialog, keeping host->quitting intact.
+    gtk_window_present(host->window);
+    success(call);
   } else if (method == "quitCancelled") {
     // Dart kept the app for edits it could not save: the window shows why, and its close hides it again.
     host->quitting = false;
+    host->quit_pending = false;
     gtk_window_present(host->window);
     success(call);
   } else if (method == "showTrayHint") {
@@ -892,10 +908,7 @@ void sleep_changed(GDBusConnection*, const gchar*, const gchar*, const gchar*, c
   notify(host->platform, "sleepChanged", value);
 }
 void quit_action(GSimpleAction*, GVariant*, gpointer data) {
-  auto* host = static_cast<DesktopHost*>(data);
-  // Cleared by quitCancelled when Dart cancels the quit.
-  host->quitting = true;
-  gtk_window_close(host->window);
+  request_quit(static_cast<DesktopHost*>(data));
 }
 void settings_action(GSimpleAction*, GVariant*, gpointer data) {
   auto* host = static_cast<DesktopHost*>(data);
@@ -1015,6 +1028,22 @@ void desktop_host_links(DesktopHost* host, char** arguments) {
     host->links.emplace_back(*item);
   }
   if (!host->links.empty()) notify(host->platform, "linksAvailable", nullptr);
+}
+DesktopHostClose desktop_host_on_close(DesktopHost* host) {
+  if (!host) return DesktopHostClose::kQuit;
+  if (host->quit_pending) {
+    host->quit_pending = false;
+    return DesktopHostClose::kQuit;
+  }
+  if (host->quitting) {
+    // Ignore additional close clicks while Dart is confirming a quit so no
+    // second exit request or duplicate Discard dialog is opened.
+    return DesktopHostClose::kIgnore;
+  }
+  if (desktop_host_hides_on_close(host)) return DesktopHostClose::kHideToTray;
+  // Without a tray host, closing the window starts a quit.
+  host->quitting = true;
+  return DesktopHostClose::kQuit;
 }
 bool desktop_host_hides_on_close(DesktopHost* host) {
   if (!host || host->quitting || !host->indicator) return false;

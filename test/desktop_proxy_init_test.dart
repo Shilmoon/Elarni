@@ -931,4 +931,90 @@ void main() {
       );
     },
   );
+
+  test(
+    'duplicateRoutingProfile returns duplicatedId and assignRoutingProfile(enable: true) is atomic',
+    () async {
+      Map<String, Object?> stored = {
+        'version': 1,
+        'committed': DesktopCatalog.empty()
+          ..['subscriptions'] = [
+            {
+              'id': 'sub-1',
+              'name': 'Provider',
+              'status': 'ready',
+              'format': 'source',
+              'nodes': const <Object?>[],
+            },
+          ]
+          ..['profiles'] = [
+            {
+              'id': 'route-1',
+              'name': 'Disabled route',
+              'source': 'custom',
+              'edited': false,
+              'enabled': false,
+              'geofileStatus': 'ready',
+              'profile': {
+                'Name': 'Disabled route',
+                'RouteOrder': 'block-direct-proxy',
+                'RemoteDNSType': 'DoU',
+                'RemoteDNSIP': '1.1.1.1',
+                'DomesticDNSType': 'DoU',
+                'DomesticDNSIP': '8.8.8.8',
+              },
+              'routeModel': <String, Object?>{},
+            },
+          ],
+      };
+      var rev = 1;
+      final proxy = DesktopProxy(
+        corePath: 'unused-core',
+        domainPath: 'unused-domain',
+        catalogIO: (method, payload) async {
+          if (method == 'loadCatalog') {
+            return {'revision': 'r$rev', 'catalog': jsonDecode(jsonEncode(stored))};
+          }
+          if (method == 'saveCatalog') {
+            stored = jsonDecode(jsonEncode(payload['catalog'])) as Map<String, Object?>;
+            rev++;
+            return {'revision': 'r$rev'};
+          }
+          return {};
+        },
+        platformIO: (_, _) async => {},
+      );
+      addTearDown(proxy.dispose);
+
+      // Public duplicateRoutingProfile response must preserve duplicatedId.
+      final dup = await proxy.control.duplicateRoutingProfile('route-1');
+      expect(dup.duplicatedId, isNotNull);
+      expect(dup.duplicatedId, isNot('route-1'));
+      expect(dup.profiles.map((p) => p.id), contains(dup.duplicatedId));
+
+      // Failing to assign with enable: true must NOT leave the profile enabled.
+      await expectLater(
+        proxy.control.assignRoutingProfile('missing-sub', 'route-1', enable: true),
+        throwsA(isA<PlatformException>()),
+      );
+      final afterFail = await proxy.control.routingProfiles();
+      expect(
+        afterFail.profiles.firstWhere((p) => p.id == 'route-1').enabled,
+        isFalse,
+      );
+      expect(afterFail.assignments, isEmpty);
+
+      // Succeeding with enable: true enables and assigns in one transaction.
+      final assigned = await proxy.control.assignRoutingProfile(
+        'sub-1',
+        'route-1',
+        enable: true,
+      );
+      expect(
+        assigned.profiles.firstWhere((p) => p.id == 'route-1').enabled,
+        isTrue,
+      );
+      expect(assigned.assignments['sub-1'], 'route-1');
+    },
+  );
 }

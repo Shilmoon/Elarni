@@ -1,0 +1,295 @@
+package com.elarni
+
+import org.json.JSONArray
+import org.json.JSONObject
+
+/*
+ * The Routing tab's data: what the domain library's routingOverview and routingCheck say about a profile
+ * (native/elarni-domain/src/routing_explain.rs documents each field), and the check field's matching of the
+ * per-app list, ported from the desktop page (lib/routing_overview.dart _find, _namedApps, _appTarget). Every
+ * routing decision is the library's; this file reads its answers and adds only what the library cannot know:
+ * which listed app a typed word names. No Android classes, so JVM tests can call it.
+ */
+
+/** What a rule group does with the connections it takes. */
+enum class PathAction {
+    Block, Direct, Proxy;
+    companion object {
+        fun of(value: Any?) = when (value) { "block" -> Block; "direct" -> Direct; "proxy" -> Proxy; else -> null }
+    }
+}
+
+/** How the library names a rule ("private", "brand", "country", "list", "tld", "site", "raw") and its value. */
+data class PathLabel(val kind: String, val value: String)
+
+/** A rule as a group shows it: [listKind] ("sites" or "networks") and [count] when it names a list, the count only
+ *  when its file is read. */
+data class PathRule(val text: String, val field: String, val label: PathLabel, val listKind: String?, val count: Int?, val inverted: Boolean)
+data class PathGroup(val action: PathAction, val rules: List<PathRule>)
+/** A downloaded list and where its sites go. */
+data class PathList(val action: PathAction, val url: String)
+/** A resolver in the order the core asks them: "DoH" or "DoU", the host to show, where its own lookups go; [role] "remote" or "domestic". */
+data class PathResolver(val type: String, val host: String, val route: PathAction?, val role: String = "")
+/** What the second resolver answers: "fallback", "sites" (its [sites] and [lists] only) or "none". */
+data class PathSecond(val answers: String, val sites: List<PathRule>, val lists: List<String>)
+data class PathDns(val resolvers: List<PathResolver>, val second: PathSecond?, val hosts: List<Pair<String, String>>, val fakeDns: Boolean)
+/** One name or network an earlier group takes, and the rule there that takes it. */
+data class PathOverlapExample(val item: String, val action: PathAction, val rule: String)
+/** What earlier groups take of a rule: how many of its sites (else networks, [sites] false) or networks, or all of it
+ *  ([never]); up to three [examples]. */
+data class PathOverlap(val never: Boolean, val taken: Int, val sites: Boolean = true, val examples: List<PathOverlapExample> = emptyList())
+
+/** routingOverview's answer. [networkNote] is the domain strategy, only when the profile has network rules. */
+data class PathOverview(val groups: List<PathGroup>, val managed: List<PathList>, val proxyFallback: Boolean, val networkNote: String?,
+    val dns: PathDns, val overlaps: Map<Pair<PathAction, String>, PathOverlap>) {
+    /** The profile's rules, its downloaded lists counted as one each, as the picker counts them. */
+    val ruleCount get() = groups.sumOf { it.rules.size } + managed.size
+    /** The rule [text] of the profile, as its groups show it; null for one the groups do not hold (a link). */
+    fun rule(text: String): PathRule? = groups.firstNotNullOfOrNull { group -> group.rules.firstOrNull { it.text == text } }
+}
+
+/** routingCheck's answer for one typed text: the site [name] or [address] it is (neither when it is no site), whether the
+ *  network routes keep it out of the VPN, where it goes and by which rule ([hit]), the rules the check cannot see, and a note. */
+data class PathCheck(val name: String?, val address: String?, val outsideVpn: Boolean, val action: PathAction?, val hit: Pair<PathAction, String>?,
+    val unchecked: List<String>, val note: String?, val also: List<Pair<PathAction, String>> = emptyList(), val uncertain: Boolean = false) {
+    val valid get() = name != null || address != null
+}
+
+/**
+ * routingDescribe's answer: what a typed rule matches. [form] names the branch of routing_explain.rs RuleMeaning and [value]
+ * its own parameter (the url, list code, file, network, address, pattern, tld, domain, name, keyword or text); a list
+ * has [kind] ("sites" or "networks"), [state] ("read", "missing" or "unread") and, read, [count] and [examples]; an
+ * address or a network says whether the compiler takes it ([valid]); a plain rule offers its [suggestion].
+ */
+data class PathMeaning(val form: String, val value: String, val kind: String? = null, val inverted: Boolean = false, val state: String? = null,
+    val count: Int? = null, val examples: List<String> = emptyList(), val valid: Boolean? = null, val matchMode: String? = null, val suggestion: String? = null) {
+    /** Whether the rule goes into a group's network rules: a network list, an address or a network, or one outside them. */
+    val network get() = form in setOf("notNetwork", "network", "address") || form == "list" && kind == "networks"
+    /** An address or a network the compiler refuses. */
+    val invalidAddress get() = valid == false
+}
+/** A list of the profile's files to add ("geosite:youtube"), with its [count] of entries. */
+data class PathListItem(val rule: String, val code: String, val label: PathLabel, val count: Int)
+/** routingLists' answer: each file's lists; null for a file not read. */
+data class PathLists(val sites: List<PathListItem>?, val networks: List<PathListItem>?)
+/** routingEntries' answer: the list's size and its first entries, or [unread] when its file is not read. */
+data class PathEntries(val unread: Boolean, val kind: String? = null, val inverted: Boolean = false, val missing: Boolean = false, val count: Int = 0,
+    val examples: List<String> = emptyList())
+
+object RoutingExplain {
+    private fun JSONObject.text(key: String): String? = if (isNull(key)) null else optString(key)
+    private fun rule(value: JSONObject): PathRule {
+        val label = value.getJSONObject("label")
+        val list = value.optJSONObject("list")
+        return PathRule(value.getString("text"), value.getString("field"), PathLabel(label.getString("kind"), label.text("value").orEmpty()),
+            list?.getString("kind"), list?.takeUnless { it.isNull("count") }?.getInt("count"), value.optBoolean("inverted"))
+    }
+    private fun JSONArray?.rules() = this?.objects()?.map(::rule) ?: emptyList()
+
+    /** Reads a routingOverview response. */
+    fun overview(response: JSONObject): PathOverview {
+        val dns = response.getJSONObject("dns")
+        val second = dns.optJSONObject("second")
+        val overlaps = response.optJSONArray("overlaps")?.objects()?.mapNotNull { item ->
+            PathAction.of(item.opt("action"))?.let { (it to item.getString("rule")) to PathOverlap(item.optBoolean("never"), item.optInt("taken"), item.optBoolean("sites", true),
+                item.optJSONArray("examples")?.objects()?.mapNotNull { example -> PathAction.of(example.opt("action"))?.let { PathOverlapExample(example.getString("item"), it, example.getString("rule")) } } ?: emptyList()) }
+        }?.toMap() ?: emptyMap()
+        return PathOverview(
+            groups = response.getJSONArray("groups").objects().mapNotNull { group ->
+                PathAction.of(group.opt("action"))?.let { PathGroup(it, group.optJSONArray("rules").rules()) }
+            },
+            managed = response.optJSONArray("managed")?.objects()?.mapNotNull { list -> PathAction.of(list.opt("action"))?.let { PathList(it, list.getString("url")) } } ?: emptyList(),
+            proxyFallback = response.optBoolean("proxyFallback", true),
+            networkNote = response.text("networkNote"),
+            dns = PathDns(
+                resolvers = dns.optJSONArray("resolvers")?.objects()?.map { PathResolver(it.getString("type"), it.getString("host"), PathAction.of(it.opt("route")), it.string("role")) } ?: emptyList(),
+                second = second?.let { PathSecond(it.getString("answers"), it.optJSONArray("sites").rules(), it.optJSONArray("lists")?.strings() ?: emptyList()) },
+                hosts = dns.optJSONArray("hosts")?.objects()?.map { it.getString("name") to it.getString("address") } ?: emptyList(),
+                fakeDns = dns.optBoolean("fakeDns"),
+            ),
+            overlaps = overlaps,
+        )
+    }
+
+    /** Reads a routingCheck response. */
+    fun check(response: JSONObject): PathCheck {
+        val target = response.optJSONObject("target")
+        val hit = response.optJSONObject("hit")
+        return PathCheck(target?.text("name"), target?.text("address"), response.optBoolean("outsideVpn"), PathAction.of(response.opt("action")),
+            hit?.let { value -> PathAction.of(value.opt("action"))?.let { it to value.getString("rule") } },
+            response.optJSONArray("unchecked")?.strings() ?: emptyList(), response.text("note"),
+            response.optJSONArray("alsoMatch")?.objects()?.mapNotNull { value -> PathAction.of(value.opt("action"))?.let { it to value.getString("rule") } } ?: emptyList(),
+            response.optBoolean("uncertain"))
+    }
+
+    /** Reads a routingDescribe response. */
+    fun meaning(response: JSONObject): PathMeaning {
+        val form = response.getString("form")
+        // Each form's own parameter, as routing_explain.rs RuleMeaning names it.
+        val value = when (form) {
+            "managedList" -> response.string("url"); "list" -> response.string("code"); "extFile" -> response.string("file")
+            "notNetwork", "network" -> response.string("network"); "address" -> response.string("address"); "regexp" -> response.string("pattern")
+            "tld" -> response.string("tld"); "domain" -> response.string("domain"); "full" -> response.string("name"); "keyword" -> response.string("keyword")
+            "dotless" -> response.string("value"); else -> response.string("text")
+        }
+        return PathMeaning(form, value, response.text("kind"), response.optBoolean("inverted"), response.text("state"),
+            response.takeUnless { it.isNull("count") }?.optInt("count"), response.optJSONArray("examples")?.strings() ?: emptyList(),
+            if (response.has("valid")) response.optBoolean("valid") else null, response.text("matchMode"), response.text("suggestion"))
+    }
+    /** Reads a routingLists response. */
+    fun lists(response: JSONObject): PathLists {
+        fun items(key: String) = response.optJSONArray(key)?.objects()?.map { item ->
+            val label = item.getJSONObject("label")
+            PathListItem(item.getString("rule"), item.getString("code"), PathLabel(label.getString("kind"), label.text("value").orEmpty()), item.optInt("count"))
+        }
+        return PathLists(items("sites"), items("networks"))
+    }
+    /** Reads a routingEntries response. */
+    fun entries(response: JSONObject): PathEntries = if (response.optBoolean("unread")) PathEntries(unread = true) else
+        PathEntries(false, response.text("kind"), response.optBoolean("inverted"), response.optBoolean("missing"), response.optInt("count"), response.optJSONArray("examples")?.strings() ?: emptyList())
+
+    fun describeRequest(rule: String, files: JSONObject) = obj("rule" to rule, "files" to files)
+    fun listsRequest(files: JSONObject) = obj("files" to files)
+    fun entriesRequest(files: JSONObject, rule: String, limit: Int = 4) = obj("files" to files, "rule" to rule, "limit" to limit)
+
+    // The lists of a profile's files, by request: the add sheet reads them each time it opens.
+    private val listCache = object : LinkedHashMap<String, PathLists>(4, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, PathLists>) = size > 4
+    }
+    /** routingLists of [request] from the last ones read, or [read] of it (called off the main thread); null when it fails. */
+    fun lists(request: JSONObject, read: (JSONObject) -> JSONObject): PathLists? {
+        val key = request.toString()
+        synchronized(listCache) { listCache[key]?.let { return it } }
+        val value = try { lists(read(request)) } catch (_: AppFailure) { return null }
+        synchronized(listCache) { listCache[key] = value }
+        return value
+    }
+    /** routingEntries of [request]; null for a rule that names no list, or when the library refuses it. */
+    fun entries(request: JSONObject, read: (JSONObject) -> JSONObject): PathEntries? = try { entries(read(request)) } catch (_: AppFailure) { null }
+    /** routingDescribe of [request]; null when the library refuses it. */
+    fun meaning(request: JSONObject, read: (JSONObject) -> JSONObject): PathMeaning? = try { meaning(read(request)) } catch (_: AppFailure) { null }
+
+    fun overviewRequest(profile: String, files: JSONObject, serverCarriesUdp: Boolean) =
+        obj("profile" to profile, "files" to files, "serverCarriesUdp" to serverCarriesUdp)
+    /** [profile] null checks with no profile: no rules, and what no rule takes goes to the server. */
+    fun checkRequest(profile: String?, files: JSONObject, target: String, routes: JSONObject?) = JSONObject().apply {
+        if (profile != null) put("profile", profile)
+        put("files", files); put("target", target)
+        if (routes != null) put("routes", routes)
+    }
+    // Effective tunnel routes mirror Settings.Cidr.routes: discovery multicast stays outside the VPN
+    // unless Android lockdown ("Block connections without VPN") is active, loopback stays outside,
+    // and custom include lists always carry tunnel DNS and FakeDNS pools.
+    private val androidDiscovery = listOf("224.0.0.0/4", "255.255.255.255/32", "ff00::/8")
+    private val androidLoopback = listOf("127.0.0.0/8", "::1/128")
+    private val androidRequiredV4 = listOf("198.51.100.252/30", "198.18.0.0/15")
+    private val androidRequiredV6 = listOf("fdfe:dcba:9876::/126", "fc00::/18")
+
+    /** Whether discovery multicast is routed inside the tunnel: uses the active tunnel's
+     *  [tunnelKeepDiscovery] while a tunnel is open ([tunnelOpen]), else [lockdown] for the next connect. */
+    fun keepDiscovery(tunnelOpen: Boolean, tunnelKeepDiscovery: Boolean, lockdown: Boolean): Boolean =
+        if (tunnelOpen) tunnelKeepDiscovery else lockdown
+
+    /** The effective network routes the check applies: none outside System VPN, where they do not apply. */
+    fun routes(settings: JSONObject, lockdown: Boolean = false): JSONObject? {
+        if (!settings.optBoolean("xrayTunEnabled", true)) return null
+        val includeAll = settings.optBoolean("includeAllNetworks")
+        val configured = settings.strings("includedRoutes")
+        val routesIPv6 = configured.any { ':' in it }
+        val included = if (includeAll) listOf("0.0.0.0/0", "::/0")
+            else (configured + androidRequiredV4 + if (routesIPv6) androidRequiredV6 else emptyList()).distinct()
+        val excluded = (settings.strings("excludedRoutes") + androidLoopback + if (lockdown) emptyList() else androidDiscovery).distinct()
+        return obj("included" to JSONArray(included), "excluded" to JSONArray(excluded), "includeAll" to includeAll)
+    }
+
+    // The last overviews, by request: a tab switch or a return from an editor reads the same profile and files again.
+    private val overviews = object : LinkedHashMap<String, PathOverview?>(16, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, PathOverview?>) = size > 24
+    }
+    /** The overview of [request] from the last ones read, or [read] of it (called off the main thread). Null when the library
+     *  refuses the profile (invalidRouting): the native bridge reports every refusal as one failure. */
+    fun overview(request: JSONObject, read: (JSONObject) -> JSONObject): PathOverview? {
+        val key = request.toString()
+        synchronized(overviews) { if (overviews.containsKey(key)) return overviews[key] }
+        val value = try { overview(read(request)) } catch (_: AppFailure) { null }
+        synchronized(overviews) { overviews[key] = value }
+        return value
+    }
+    /** The overview already read for [request], if any: the first frame shows it without waiting. */
+    fun cached(request: JSONObject): Result<PathOverview?>? = synchronized(overviews) {
+        val key = request.toString()
+        if (overviews.containsKey(key)) Result.success(overviews[key]) else null
+    }
+    /** routingCheck of [request]; null when the library refuses it. */
+    fun check(request: JSONObject, read: (JSONObject) -> JSONObject): PathCheck? = try { check(read(request)) } catch (_: AppFailure) { null }
+}
+
+/** The per-app settings as the check reads them. */
+data class PathApps(val tun: Boolean, val mode: String, val processes: List<String>, val targets: Map<String, String>) {
+    /** Whether per-app routing has a list of apps, in use or not. */
+    val listed get() = (mode == "bypass" || mode == "proxyOnly") && processes.isNotEmpty()
+    /** Where the list sends [app]'s connections: "direct", "block", "routing", "node:<id>" or "proxy:<url>". */
+    fun target(app: String) = targets[app]?.takeIf(String::isNotEmpty) ?: if (mode == "bypass") "direct" else "routing"
+    /** The listed apps [text] names, by the app's name ([label]) or its package. */
+    fun named(text: String, label: (String) -> String): List<String> =
+        if (!listed) emptyList() else processes.filter { PerAppList.matches(label(it), it, text) }
+    companion object {
+        fun of(settings: JSONObject) = PathApps(settings.optBoolean("xrayTunEnabled", true), settings.string("perAppMode", "off"),
+            settings.strings("perAppProcesses"), settings.optJSONObject("perAppTargets")?.let { map -> map.keys().asSequence().associateWith { map.optString(it) } } ?: emptyMap())
+    }
+}
+
+/** A rule named like a typed word, and its group. */
+data class PathNamed(val action: PathAction, val rule: String)
+
+/**
+ * What the check field found, one answer: the first listed [app] it names; whether it is a [word] (an app or a service, not
+ * a site); the first rule [named] like the word; the routingCheck answer for a site or address ([check], with its [siteStep]);
+ * and the [step] the path stops at. [pending] while the site's check is still to come.
+ */
+data class PathFound(val app: String?, val word: Boolean, val named: PathNamed?, val check: PathCheck?, val siteStep: Int?, val step: Int?, val pending: Boolean) {
+    /** The rule the path marks: the one a site stops at, or the one named like a word. */
+    val marked: PathNamed? get() = named ?: check?.hit?.takeIf { step == 3 }?.let { PathNamed(it.first, it.second) }
+}
+
+object RoutingPathCheck {
+    private val prefix = Regex("^(geosite|geoip|domain|full|keyword|regexp|ext:[^:]*):", RegexOption.IGNORE_CASE)
+
+    /** A word without . : / \ is an app or a service, never a host: a connection never names a host "telegram". */
+    fun isWord(text: String) = !Regex("[.:/\\\\]").containsMatchIn(text)
+
+    /** The first rule of [overview] whose value or [name] holds [word], in the order the groups are checked; then the
+     *  downloaded lists by [listName]. Inverted rules name what they leave out. */
+    fun namedRule(overview: PathOverview?, word: String, name: (PathRule) -> String, listName: (String) -> String): PathNamed? {
+        if (overview == null) return null
+        val query = word.lowercase()
+        for (group in overview.groups) for (rule in group.rules) {
+            if (!rule.inverted && (rule.text.replaceFirst(prefix, "").lowercase().contains(query) || name(rule).lowercase().contains(query)))
+                return PathNamed(group.action, rule.text)
+        }
+        // Downloaded lists come after every rule above.
+        return overview.managed.firstOrNull { listName(it.url).lowercase().contains(query) }?.let { PathNamed(it.action, it.url) }
+    }
+
+    /**
+     * Where the path stops for [input]: at step 2 for the first listed app it names when that app has a route of its own
+     * (one with Only listed apps that the list leaves out goes directly); at step 3 for a word a rule is named like; else
+     * where routingCheck's [check] of the site or address stops it (1 outside the VPN, 3 at a rule, 4 at no rule). [named]
+     * finds a rule named like a word. Null when the field is empty.
+     */
+    fun find(input: String, apps: PathApps, label: (String) -> String, named: (String) -> PathNamed?, check: PathCheck?): PathFound? {
+        val text = input.trim()
+        if (text.isEmpty()) return null
+        val app = apps.named(text, label).firstOrNull()
+        val word = isWord(text)
+        // A listed app first, then a rule named like the word, then the word as an app the list leaves out.
+        val listed = apps.tun && app != null && apps.target(app) != "routing"
+        val rule = if (word && !listed) named(text) else null
+        // Only listed apps use the VPN: other apps go directly.
+        val own = listed || apps.tun && app == null && rule == null && word && apps.listed && apps.mode == "proxyOnly"
+        val needsSite = !word && !own
+        val site = check?.takeIf { needsSite && it.valid }
+        val siteStep = site?.let { if (it.outsideVpn) 1 else if (it.hit == null) 4 else 3 }
+        return PathFound(app, word, rule, site, siteStep, if (own) 2 else if (rule != null) 3 else siteStep, needsSite && check == null)
+    }
+}

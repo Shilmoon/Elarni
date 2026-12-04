@@ -36,7 +36,8 @@ traffic that enters the VPN:
   through that target. Queries the system resolver makes are judged by normal routing.
 - Apps that use Elarni's own SOCKS or HTTP listener follow normal routing.
 - With a narrowed **Included routes** list, only destinations inside it enter the VPN, so
-  Block and server targets apply only to those; the editor says so under the targets.
+  Block and server targets apply only to those; the editor says so under the targets, with a
+  link to the **Network routes** page of the desktop Routing page, where the routes are set.
 
 Rules match the program's path or name, which any program can copy. In Bypass
 mode, list only apps you trust, by exact path in folders other users can't write.

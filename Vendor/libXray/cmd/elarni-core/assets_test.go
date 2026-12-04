@@ -193,6 +193,12 @@ func TestIdenticalAssetRefreshRetainsRevision(t *testing.T) {
 		if value.(map[string]any)["assetRevision"] != revision {
 			t.Fatal("identical assets acquired a different runtime revision")
 		}
+		// The interface reads the whole original from the revision that is kept.
+		file := value.(map[string]any)["geofiles"].([]map[string]any)[0]
+		if body, err := os.ReadFile(file["original"].(string)); err != nil || !bytes.Equal(body, original) ||
+			file["original"] != filepath.Join(root, revision, "geosite.original.dat") {
+			t.Fatalf("original %v: %v", file["original"], err)
+		}
 	}
 	if fetches != 2 {
 		t.Fatalf("got %d downloads, want initial and forced refresh only", fetches)

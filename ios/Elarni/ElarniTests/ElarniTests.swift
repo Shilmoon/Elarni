@@ -1487,16 +1487,16 @@ final class ElarniTests: XCTestCase {
 
   // Every preset entry is a target the native compiler takes, so a profile using the preset connects.
   func testRussianSitesPresetCompiles() async throws {
-    XCTAssertEqual(Array(RoutingEditor.russianSitesPreset.prefix(3)), ["domain:ru", "domain:xn--p1ai", "domain:su"])
-    XCTAssertEqual(lines((["example.com", "domain:ru"] + RoutingEditor.russianSitesPreset).joined(separator: "\n")),
-      ["example.com"] + RoutingEditor.russianSitesPreset, "the preset added a repeat or moved the user's entries")
+    XCTAssertEqual(Array(RoutingDraft.russianSitesPreset.prefix(3)), ["domain:ru", "domain:xn--p1ai", "domain:su"])
+    XCTAssertEqual(lines((["example.com", "domain:ru"] + RoutingDraft.russianSitesPreset).joined(separator: "\n")),
+      ["example.com"] + RoutingDraft.russianSitesPreset, "the preset added a repeat or moved the user's entries")
     let model = IOSAppModel()
     await model.start()
     let group = try await importLocal(model, "socks://127.0.0.1:1080#Russian%20Sites")
     let node = try XCTUnwrap(group.nodes.first)
     try await model.select(node)
     let profile = try JSONSerialization.data(withJSONObject: ["Name": "Russian sites", "RemoteDNSType": "DoU", "RemoteDNSIP": "1.1.1.1",
-      "DomesticDNSType": "DoU", "DomesticDNSIP": "8.8.8.8", "DirectSites": RoutingEditor.russianSitesPreset])
+      "DomesticDNSType": "DoU", "DomesticDNSIP": "8.8.8.8", "DirectSites": RoutingDraft.russianSitesPreset])
     try await model.importInput("happ://routing/onadd/" + profile.base64EncodedString())
     model.reload()
     _ = try await model.makePlan(nodeID: node.id)
@@ -2109,8 +2109,8 @@ final class ElarniTests: XCTestCase {
     try routing.importProvider(#"{"Name":"Legacy DNS","RemoteDNSType":"DoU","RemoteDns":"8.8.8.8","DomesticDNSType":"DoU","DomesticDNSIP":"1.1.1.1"}"#,
       subscriptionID: "fixture")
     let profile = RoutingProfile(raw: try XCTUnwrap((routing.snapshot()["profiles"] as? [[String: Any]])?.first))
-    XCTAssertEqual(RoutingEditor.draft(profile)["RemoteDNSIP"] as? String, "8.8.8.8")
-    XCTAssertEqual(RoutingEditor.draft(profile)["DomesticDNSIP"] as? String, "1.1.1.1")
+    XCTAssertEqual(RoutingDraft.draft(profile)["RemoteDNSIP"] as? String, "8.8.8.8")
+    XCTAssertEqual(RoutingDraft.draft(profile)["DomesticDNSIP"] as? String, "1.1.1.1")
   }
 
   // Deleting a provider removes its routing profile, also where another subscription

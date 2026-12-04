@@ -76,6 +76,38 @@ class AndroidUIE2E {
         ui.waitForIdle()
         ui.onNode(match).assertIsDisplayed().performClick()
     }
+    /** Shows the routing profile [name] on the Routing tab, picked from its sheet; [line] is what the sheet says under the name. */
+    private fun viewRouting(name: String, line: String? = null) {
+        ui.onNode(hasText("Routing") and hasClickAction()).performClick()
+        ui.onNode(hasScrollToIndexAction()).performScrollToIndex(0)
+        ui.onNodeWithTag("routing-profile-picker").performClick()
+        val item = hasText(name) and hasAnyAncestor(hasTestTag("routing-picker-sheet")) and hasClickAction()
+        ui.waitUntil(5000) { ui.onAllNodes(item).fetchSemanticsNodes().isNotEmpty() }
+        if (line != null) ui.waitUntil(5000) { ui.onAllNodes(item and hasText(line)).fetchSemanticsNodes().isNotEmpty() }
+        ui.onNode(item).performScrollTo().performClick()
+        ui.waitUntil(5000) { ui.onAllNodesWithTag("routing-picker-sheet").fetchSemanticsNodes().isEmpty() }
+    }
+    /** Opens [item] in the Routing tab's menu of the profile it shows. */
+    private fun routingMenu(item: String) {
+        ui.onNodeWithTag("routing-actions").performClick()
+        click(item)
+    }
+    // The routing editor saves from its top bar and closes once the profile is stored.
+    private fun saveRoutingEditor() {
+        dismissKeyboard()
+        ui.onNodeWithTag("routing-editor-save").performClick()
+        ui.waitUntil(5000) { ui.onAllNodesWithTag("routing-editor").fetchSemanticsNodes().isEmpty() }
+    }
+    // Adds [rule] to [group]'s rules with the group's "+ Add"; the sheet explains it before it is added.
+    private fun addRule(group: String, rule: String) {
+        ui.onNode(hasScrollToIndexAction() and hasAnyAncestor(hasTestTag("routing-editor"))).performScrollToNode(hasTestTag("routing-editor-add:$group"))
+        ui.onNodeWithTag("routing-editor-add:$group").performClick()
+        ui.waitUntil(5000) { ui.onAllNodesWithTag("routing-add-field").fetchSemanticsNodes().isNotEmpty() }
+        ui.onNodeWithTag("routing-add-field").performTextInput(rule)
+        ui.waitUntil(10_000) { ui.onAllNodesWithTag("routing-add-explain").fetchSemanticsNodes().isNotEmpty() }
+        ui.onNodeWithTag("routing-add-confirm").performClick()
+        ui.waitUntil(5000) { ui.onAllNodesWithTag("routing-add-sheet").fetchSemanticsNodes().isEmpty() }
+    }
     // A setting shows its value on a row; the row's dialog edits it.
     private fun editSetting(title: String, value: String) {
         click(title)
@@ -144,8 +176,11 @@ class AndroidUIE2E {
         val source = snapshot().sources.single()
         assertEquals(0, snapshot().assignments.length())
         ui.onNode(hasText("Routing") and hasClickAction()).performClick()
-        ui.onNodeWithText("Enabled · Manual · Not assigned").assertExists()
-        click("Editor fixture")
+        // The chosen server's subscription runs no profile; the sheet lists the one there is.
+        ui.onNode(hasTestTag("routing-profile-picker") and hasText("No custom routing")).assertExists()
+        viewRouting("Editor fixture", "Custom · no rules · not used")
+        ui.onNodeWithTag("routing-viewing").assertExists()
+        routingMenu("Profile details")
         ui.onNodeWithText("Not assigned").assertExists()
         click("Assign to subscription")
         ui.onNodeWithText(source.getString("name")).performClick()
@@ -160,7 +195,7 @@ class AndroidUIE2E {
         ui.onNodeWithText("Hostname").performScrollTo().assertTextContains("fixture.test")
         ui.onNodeWithText("IPv4 or IPv6 address").performScrollTo().assertTextContains("192.0.2.81")
         assertFalse(snapshot().route(id).mapObject("profile").mapObject("DnsHosts").has("fixture.test"))
-        click("Save changes")
+        saveRoutingEditor()
         ui.waitUntil(5000) { snapshot().route(id).mapObject("profile").mapObject("DnsHosts").string("fixture.test") == "192.0.2.81" }
         click("Duplicate")
         ui.waitUntil(5000) { snapshot().routes.size == 2 }
@@ -175,9 +210,9 @@ class AndroidUIE2E {
         click("New profile")
         click("Advanced")
         ui.onNodeWithText("Profile name").performTextReplacement("JSON fixture")
-        click("Save changes")
+        saveRoutingEditor()
         ui.waitUntil(5000) { snapshot().routes.isNotEmpty() }
-        click("JSON fixture"); click("Edit JSON")
+        viewRouting("JSON fixture"); routingMenu("Edit JSON")
         val jsonField = ui.onNode(hasText("Routing JSON") and hasSetTextAction())
         val defaults = JSONObject(jsonField.fetchSemanticsNode().config[androidx.compose.ui.semantics.SemanticsProperties.EditableText].text)
         assertEquals("block-direct-proxy", defaults.string("RouteOrder"))
@@ -188,8 +223,10 @@ class AndroidUIE2E {
         jsonField.performTextReplacement(profile.toString())
         click("Save changes")
         ui.waitUntil(5000) { snapshot().routes.singleOrNull()?.string("name") == "Saved raw fixture" }
-        click("Edit rules and DNS")
-        ui.onAllNodesWithText("Domains").onFirst().performScrollTo().assertTextContains("domain:example.test")
+        // The Rules card opens the editor of the profile shown.
+        ui.onNode(hasScrollToIndexAction()).performScrollToNode(hasTestTag("routing-step-rules"))
+        ui.onNodeWithTag("routing-step-rules").performClick()
+        ui.waitUntil(5000) { ui.onAllNodes(hasTestTag("routing-editor-chip:direct:domain:example.test") and hasAnyAncestor(hasTestTag("routing-editor-group:direct"))).fetchSemanticsNodes().isNotEmpty() }
         click("Advanced")
         ui.onNodeWithText("Profile name").assertTextContains("Saved raw fixture")
     }
@@ -1542,10 +1579,15 @@ class AndroidUIE2E {
             feed.headers = mapOf("profile-title" to "Northwind",
                 "routing" to "happ://routing/onadd/" + android.util.Base64.encodeToString(profile.toString().toByteArray(), android.util.Base64.NO_WRAP))
             call("approveSource", obj("token" to call("import", obj("text" to feed.url)).getJSONObject("warning").getString("token")))
+            // The Routing tab shows the profile the chosen server's subscription runs.
             ui.onNode(hasText("Routing") and hasClickAction()).performClick()
+            ui.waitUntil(5000) { ui.onAllNodes(hasTestTag("routing-profile-picker") and hasText("Provider routing") and hasText("In use")).fetchSemanticsNodes().isNotEmpty() }
+            ui.onNode(hasText("Subscriptions") and hasClickAction()).performClick()
+            click("Northwind")
             // Below the tile, the group's rounded clip cut the note's end; inside, it is part of the tile.
-            val tile = hasText("Northwind") and hasText("Set by your provider") and hasClickAction()
-            ui.waitUntil(5000) { ui.onAllNodes(tile).fetchSemanticsNodes().isNotEmpty() }
+            val tile = hasText("Routing profile") and hasText("Set by your provider") and hasClickAction()
+            ui.waitUntil(5000) { runCatching { ui.onNode(hasScrollToIndexAction()).performScrollToNode(tile) }.isSuccess }
+            ui.onNode(tile).assertExists()
         }
     }
     @Test fun refreshOverrideFieldAndTheIntervalThatApplies() {
@@ -1842,10 +1884,11 @@ class AndroidUIE2E {
             val height = ui.onNode(server).getBoundsInRoot().height
             assertTrue("Server row is $height tall", height <= 72.dp)
             ui.onNode(hasText("Routing") and hasClickAction()).performClick()
-            ui.onNode(hasScrollToIndexAction()).performScrollToNode(hasText("Assignments"))
-            ui.onNodeWithText("Assignments").assertExists()
-            ui.onNode(hasScrollToIndexAction()).performScrollToNode(hasTestTag("routing-${route.string("id")}"))
-            ui.onNodeWithTag("routing-${route.string("id")}").performClick()
+            // The selected server's subscription runs it: the tab shows it in use, and its details list where it is used.
+            ui.waitUntil(5000) { ui.onAllNodes(hasTestTag("routing-profile-picker") and hasText("Parity routing") and hasText("In use")).fetchSemanticsNodes().isNotEmpty() }
+            routingMenu("Profile details")
+            ui.onNodeWithText("Assignments").performScrollTo()
+            ui.onNodeWithText("Assigned to Parity provider").assertExists()
             ui.onNodeWithText("Edit rules and DNS").assertExists()
             ui.onNodeWithText("Edit JSON").assertExists()
             ui.onNodeWithText("Duplicate").assertExists()
@@ -1854,12 +1897,14 @@ class AndroidUIE2E {
             click("Edit rules and DNS")
             capture("routing-rules-parity")
             click("DNS")
-            ui.onNodeWithText("Keep domain identity with Fake DNS").assertExists()
+            ui.onNodeWithTag("routing-fake-dns").performScrollTo().assertExists()
             capture("routing-dns-parity")
             click("Advanced")
             ui.onNodeWithText("Profile name").assertExists()
             capture("routing-advanced-parity")
-            click("Cancel")
+            // Unchanged, the editor's Back leaves without asking, and the details' Back returns to the tab.
+            ui.onNodeWithContentDescription("Back").performClick()
+            ui.waitUntil(5000) { ui.onAllNodesWithTag("routing-editor").fetchSemanticsNodes().isEmpty() }
             ui.onNodeWithContentDescription("Back").performClick()
             capture("routing-parity")
             ui.onNode(hasText("Subscriptions") and hasClickAction()).performClick()
@@ -2085,13 +2130,267 @@ class AndroidUIE2E {
         call("saveRouting", obj("text" to obj("Name" to "Legacy DNS", "RemoteDNSType" to "DoH", "RemoteDNSDomain" to "https://dns.google/dns-query",
             "RemoteDns" to "8.8.8.8", "DomesticDNSType" to "DoU", "DomesticDNSIP" to "1.1.1.1").toString()))
         val id = snapshot().routes.single().getString("id")
-        ui.onNode(hasText("Routing") and hasClickAction()).performClick()
-        click("Legacy DNS")
-        click("Edit rules and DNS")
+        viewRouting("Legacy DNS")
+        routingMenu("Edit routing and DNS")
         click("DNS")
-        ui.onAllNodesWithText("Resolver or bootstrap IP")[0].performScrollTo().performTextClearance()
-        click("Save changes")
+        // A DoH resolver's own address is its bootstrap IP.
+        ui.onNodeWithText("Bootstrap IP").assertExists()
+        ui.onNodeWithTag("routing-dns-ip:Remote").performScrollTo().performTextClearance()
+        saveRoutingEditor()
         ui.waitUntil(5000) { snapshot().route(id).mapObject("profile").let { it.string("RemoteDNSIP").isEmpty() && it.string("RemoteDns").isEmpty() } }
+    }
+    // The Routing tab draws the checks a connection passes, in the order Elarni makes them; a check of a site or an app
+    // stops on one of them with one answer and dims the rest, and clearing it shows the whole path again.
+    @Test fun routingTabDrawsThePathAndOneCheckAnswer() {
+        call("import", obj("text" to "vless://00000000-0000-4000-8000-000000000003@127.0.0.1:18080?encryption=none#Path%20server"))
+        val source = snapshot().sources.single().string("id")
+        fun profile(name: String) = obj("Name" to name, "RouteOrder" to "block-direct-proxy", "GlobalProxy" to "true", "DomainStrategy" to "AsIs",
+            "RemoteDNSType" to "DoU", "RemoteDNSIP" to "1.1.1.1", "DomesticDNSType" to "DoU", "DomesticDNSIP" to "8.8.8.8")
+        call("saveRouting", obj("text" to profile("Path fixture").put("BlockSites", JSONArray(listOf("domain:ads.example")))
+            .put("DirectSites", JSONArray(listOf("domain:example.ru", "full:bank.example"))).put("DirectIp", JSONArray(listOf("192.0.2.0/24")))
+            .put("ProxySites", JSONArray(listOf("domain:video.example"))).toString()))
+        val id = snapshot().routes.single().string("id")
+        call("saveRouting", obj("text" to profile("Other fixture").toString()))
+        val other = snapshot().routes.single { it.string("id") != id }.string("id")
+        call("assignRouting", obj("id" to source, "routeId" to id))
+        // Settings is in the Apps list with its own route: direct, as the list's Bypass mode sends it.
+        call("settings", obj("settings" to Settings.defaults().put("perAppMode", "bypass").put("perAppProcesses", JSONArray(listOf("com.android.settings")))))
+        fun node(tag: String) = ui.onNodeWithTag(tag)
+        // A step's card opens its editor, so TalkBack reads it as one control: its lanes and chips are in the unmerged tree.
+        fun inner(tag: String) = ui.onNodeWithTag(tag, useUnmergedTree = true)
+        fun scroll(tag: String) {
+            val item = when { tag.startsWith("routing-chip:app:") -> "routing-step-apps"; tag.startsWith("routing-lane-") || tag.startsWith("routing-chip:") -> "routing-step-rules"; else -> tag }
+            ui.onNode(hasScrollToIndexAction()).performScrollToNode(hasTestTag(item))
+        }
+        fun flag(key: androidx.compose.ui.semantics.SemanticsPropertyKey<Boolean>, tag: String): Boolean {
+            scroll(tag); return inner(tag).fetchSemanticsNode().config.getOrNull(key) == true
+        }
+        fun dimmed(tag: String) = flag(RoutingDimmed, tag)
+        fun top() = ui.onNode(hasScrollToIndexAction()).performScrollToIndex(0)
+        fun check(text: String) {
+            top(); node("routing-check").performTextReplacement(text)
+            ui.waitUntil(10_000) { ui.onAllNodesWithTag("routing-check-result").fetchSemanticsNodes().isNotEmpty() }
+            dismissKeyboard()
+        }
+        val steps = listOf("routing-step-network", "routing-step-apps", "routing-step-rules", "routing-step-other")
+        ui.onNode(hasText("Routing") and hasClickAction()).performClick()
+        // The subscription's profile is shown, in use: its groups in run order, each rule a chip in the profile's order.
+        ui.waitUntil(5000) { ui.onAllNodes(hasTestTag("routing-profile-picker") and hasText("Path fixture") and hasText("In use")).fetchSemanticsNodes().isNotEmpty() }
+        // The domain library reads the profile off the main thread.
+        scroll("routing-step-rules")
+        ui.waitUntil(10_000) { ui.onAllNodesWithTag("routing-chip:domain:video.example", useUnmergedTree = true).fetchSemanticsNodes().isNotEmpty() }
+        val lanes = listOf("block", "direct", "proxy").map { inner("routing-lane-$it").fetchSemanticsNode().boundsInRoot.top }
+        assertEquals(lanes.sorted(), lanes)
+        ui.onNode(hasTestTag("routing-chip:domain:ads.example") and hasAnyAncestor(hasTestTag("routing-lane-block")), useUnmergedTree = true).assertExists()
+        val direct = listOf("domain:example.ru", "full:bank.example", "192.0.2.0/24").map { rule ->
+            ui.onNode(hasTestTag("routing-chip:$rule") and hasAnyAncestor(hasTestTag("routing-lane-direct")), useUnmergedTree = true).fetchSemanticsNode().boundsInRoot
+        }
+        assertTrue("Direct chips out of order: $direct", direct.zipWithNext().all { (a, b) -> a.top < b.top || a.top == b.top && a.left < b.left })
+        // Everything else goes to the server, as GlobalProxy says.
+        scroll("routing-step-other")
+        ui.onNode(hasText("Proxy") and hasAnyAncestor(hasTestTag("routing-step-other")), useUnmergedTree = true).assertExists()
+        assertFalse(steps.any(::dimmed))
+        top(); capture("routing-path-en")
+
+        // A site the Direct group takes: one answer, at step 3, by its rule; the rule is ringed, the rest of the path dims.
+        check("music.example.ru")
+        ui.onAllNodesWithTag("routing-check-result").assertCountEquals(1)
+        node("routing-check-result").assert(hasText("Stops at step 3:")).assert(hasText("example.ru", substring = true))
+        capture("routing-check-site-en")
+        assertEquals(listOf(true, true, false, true), steps.map(::dimmed))
+        assertEquals(listOf(true, false, true), listOf("block", "direct", "proxy").map { dimmed("routing-lane-$it") })
+        assertTrue(flag(RoutingRinged, "routing-chip:domain:example.ru"))
+        assertTrue(dimmed("routing-chip:full:bank.example"))
+        // A listed app with its own route stops at step 2, where it is ringed.
+        check("settings")
+        ui.onAllNodesWithTag("routing-check-result").assertCountEquals(1)
+        node("routing-check-result").assert(hasText("Stops at step 2:")).assert(hasText("Settings is in the Apps list."))
+        capture("routing-check-app-en")
+        assertEquals(listOf(true, false, true, true), steps.map(::dimmed))
+        assertTrue(flag(RoutingRinged, "routing-chip:app:com.android.settings"))
+        // Cleared, the whole path shows again.
+        top(); inner("routing-check-clear").performClick()
+        ui.onAllNodesWithTag("routing-check-result").assertCountEquals(0)
+        assertFalse(steps.any(::dimmed))
+        assertFalse(listOf("block", "direct", "proxy").any { dimmed("routing-lane-$it") })
+        assertFalse(flag(RoutingRinged, "routing-chip:domain:example.ru"))
+
+        // The other screens of the tab, in English and then in Russian (the app language needs API 33).
+        fun tour(language: String) {
+            top(); node("routing-profile-picker").performClick()
+            ui.waitUntil(5000) { ui.onAllNodesWithTag("routing-picker-item:$other").fetchSemanticsNodes().isNotEmpty() }
+            capture("routing-picker-$language")
+            node("routing-picker-item:$other").performScrollTo().performClick()
+            ui.waitUntil(5000) { ui.onAllNodesWithTag("routing-viewing").fetchSemanticsNodes().isNotEmpty() }
+            capture("routing-viewing-$language")
+            node("routing-view-current").performClick()
+            ui.waitUntil(5000) { ui.onAllNodesWithTag("routing-viewing").fetchSemanticsNodes().isEmpty() }
+            node("routing-actions").performClick()
+            ui.waitUntil(5000) { ui.onAllNodes(hasText(tr(R.string.profile_details)) and hasClickAction()).fetchSemanticsNodes().isNotEmpty() }
+            capture("routing-menu-$language")
+            InstrumentationRegistry.getInstrumentation().sendKeyDownUpSync(android.view.KeyEvent.KEYCODE_BACK)
+            ui.waitUntil(5000) { ui.onAllNodes(hasText(tr(R.string.profile_details))).fetchSemanticsNodes().isEmpty() }
+            node("routing-profile-enabled").performClick()
+            ui.waitUntil(5000) { !snapshot().route(id).optBoolean("enabled", true) }
+            ui.waitUntil(5000) { ui.onAllNodesWithTag("routing-profile-off-tag", useUnmergedTree = true).fetchSemanticsNodes().isNotEmpty() }
+            capture("routing-off-$language")
+            node("routing-profile-enabled").performClick()
+            ui.waitUntil(5000) { snapshot().route(id).optBoolean("enabled", true) }
+        }
+        tour("en")
+        // Off, the profile's rules apply nowhere: the Rules step said so; on again, they are back.
+        ui.waitUntil(5000) { ui.onAllNodesWithTag("routing-profile-off-tag", useUnmergedTree = true).fetchSemanticsNodes().isEmpty() }
+        if (android.os.Build.VERSION.SDK_INT < 33) return
+        try {
+            language("ru")
+            ui.waitUntil(10_000) { shows("Главная") }
+            ui.onNode(hasText(tr(R.string.routing)) and hasClickAction()).performClick()
+            ui.waitUntil(10_000) { ui.onAllNodes(hasTestTag("routing-profile-picker") and hasText("Используется")).fetchSemanticsNodes().isNotEmpty() }
+            capture("routing-path-ru")
+            check("music.example.ru")
+            node("routing-check-result").assert(hasText("example.ru", substring = true))
+            capture("routing-check-site-ru")
+            check("settings")
+            capture("routing-check-app-ru")
+            top(); inner("routing-check-clear").performClick()
+            tour("ru")
+        } finally {
+            language("")
+            ui.waitUntil(10_000) { shows("Home") }
+        }
+    }
+    // The Rules card opens the rules editor: a typed rule is explained before it is added, each change is undone on its own,
+    // Save brings the rule to the path, a chip's sheet moves it to another group, and Back with changes asks first.
+    @Test fun routingEditorExplainsAddsMovesAndAsksBeforeLeaving() {
+        HTTPFixture().use { feed ->
+            feed.binary = site("YOUTUBE", "youtube.com") + site("CATEGORY-ADS", "ads.example") + site("TEST", "example.test")
+            call("import", obj("text" to "vless://00000000-0000-4000-8000-000000000004@127.0.0.1:18080?encryption=none#Editor%20server"))
+            val source = snapshot().sources.single().string("id")
+            call("select", obj("id" to snapshot().nodes.single().string("id")))
+            call("saveRouting", obj("text" to obj("Name" to "Editor rules", "RouteOrder" to "block-direct-proxy", "GlobalProxy" to "true", "DomainStrategy" to "AsIs",
+                "RemoteDNSType" to "DoH", "RemoteDNSDomain" to "https://dns.example/dns-query", "RemoteDNSIP" to "1.1.1.1", "DomesticDNSType" to "DoU", "DomesticDNSIP" to "8.8.8.8",
+                "Geositeurl" to feed.url, "UseChunkFiles" to "true", "BlockSites" to JSONArray(listOf("geosite:category-ads")), "DirectSites" to JSONArray(listOf("domain:example.ru")),
+                "ProxySites" to JSONArray(listOf("geosite:youtube", "domain:video.example")), "DnsHosts" to obj("router.lan" to "192.168.1.1")).toString()))
+            val id = snapshot().routes.single().string("id")
+            call("approveResource", obj("token" to call("refreshGeofiles", obj("id" to id)).getJSONObject("warning").getString("token")))
+            ui.waitUntil(10_000) { snapshot().route(id).string("assetRevision").isNotEmpty() }
+            call("assignRouting", obj("id" to source, "routeId" to id))
+            fun node(tag: String) = ui.onNodeWithTag(tag)
+            fun has(tag: String) = ui.onAllNodesWithTag(tag).fetchSemanticsNodes().isNotEmpty()
+            fun list() = ui.onNode(hasScrollToIndexAction() and hasAnyAncestor(hasTestTag("routing-editor")))
+            fun back() = InstrumentationRegistry.getInstrumentation().sendKeyDownUpSync(android.view.KeyEvent.KEYCODE_BACK)
+            fun openEditor() {
+                ui.onNode(hasText(tr(R.string.routing)) and hasClickAction()).performClick()
+                ui.waitUntil(5000) { ui.onAllNodes(hasTestTag("routing-profile-picker") and hasText("Editor rules")).fetchSemanticsNodes().isNotEmpty() }
+                ui.onNode(hasScrollToIndexAction()).performScrollToNode(hasTestTag("routing-step-rules"))
+                node("routing-step-rules").performClick()
+                ui.waitUntil(5000) { has("routing-editor") }
+                // The library names and sizes the chips off the main thread.
+                ui.waitUntil(10_000) { ui.onAllNodes(hasTestTag("routing-editor-chip:proxy:geosite:youtube") and hasText(" · ", substring = true)).fetchSemanticsNodes().isNotEmpty() }
+            }
+            fun typeInAdd(text: String) {
+                node("routing-add-field").performTextReplacement(text)
+                ui.waitUntil(10_000) { has("routing-add-explain") }
+            }
+            // The other screens of the editor, for the design record.
+            fun tour(language: String) {
+                openEditor()
+                capture("editor-rules-$language")
+                node("routing-editor-chip:proxy:geosite:youtube").performClick()
+                ui.waitUntil(10_000) { has("routing-chip-examples") && has("routing-chip-describe") }
+                node("routing-chip-examples").assert(hasText("youtube.com", substring = true))
+                capture("editor-chip-$language")
+                back(); ui.waitUntil(5000) { !has("routing-chip-sheet") }
+                list().performScrollToNode(hasTestTag("routing-editor-add:direct"))
+                node("routing-editor-add:direct").performClick()
+                typeInAdd("youtube")
+                // The list the typed name finds is in Proxy already, so it cannot be added again.
+                ui.waitUntil(10_000) { has("routing-add-list:geosite:youtube") }
+                node("routing-add-list:geosite:youtube").assertIsNotEnabled()
+                node("routing-add-suggestion").assertExists()
+                dismissKeyboard()
+                capture("editor-add-$language")
+                typeInAdd("domain:example.net")
+                node("routing-add-confirm").performClick()
+                ui.waitUntil(5000) { !has("routing-add-sheet") && has("routing-changes-bar") }
+                node("routing-changes-bar").performClick()
+                ui.waitUntil(5000) { has("routing-changes-sheet") }
+                capture("editor-changes-$language")
+                node("routing-changes-discard").performClick()
+                ui.waitUntil(5000) { !has("routing-changes-bar") }
+                node("routing-editor-section:dns").performClick()
+                ui.waitUntil(5000) { has("routing-dns:Remote") }
+                capture("editor-dns-$language")
+                node("routing-editor-section:advanced").performClick()
+                ui.waitUntil(5000) { has("routing-name") }
+                capture("editor-advanced-$language")
+                node("routing-editor-section:rules").performClick()
+                // Unchanged, Back leaves without asking.
+                back(); ui.waitUntil(5000) { !has("routing-editor") }
+            }
+
+            openEditor()
+            // All three groups in the order they are checked, empty or not.
+            val groups = listOf("block", "direct", "proxy").map { node("routing-editor-group:$it").fetchSemanticsNode().boundsInRoot.top }
+            assertEquals(groups.sorted(), groups)
+            // "+ Add" in Direct: the rule is explained before it is added.
+            list().performScrollToNode(hasTestTag("routing-editor-add:direct"))
+            node("routing-editor-add:direct").performClick()
+            typeInAdd("domain:example.org")
+            node("routing-add-explain").assert(hasAnyDescendant(hasText("example.org", substring = true)))
+            node("routing-add-confirm").performClick()
+            ui.waitUntil(5000) { !has("routing-add-sheet") }
+            node("routing-editor-chip:direct:domain:example.org").assertExists()
+            node("routing-changes-bar").assert(hasText("1 change"))
+            // Undone from the change list, the rule and the bar are gone.
+            node("routing-changes-bar").performClick()
+            ui.waitUntil(5000) { has("routing-changes-sheet") }
+            node("routing-change:0").assert(hasAnyDescendant(hasText("example.org", substring = true)))
+            node("routing-undo:0").performClick()
+            ui.waitUntil(5000) { !has("routing-changes-bar") && !has("routing-changes-sheet") }
+            assertFalse(has("routing-editor-chip:direct:domain:example.org"))
+            addRule("direct", "domain:example.org")
+            node("routing-changes-bar").assert(hasText("1 change"))
+            saveRoutingEditor()
+            ui.waitUntil(5000) { snapshot().route(id).mapObject("profile").strings("DirectSites") == listOf("domain:example.ru", "domain:example.org") }
+            // Back on the path, the new chip is in Direct.
+            ui.onNode(hasScrollToIndexAction()).performScrollToNode(hasTestTag("routing-step-rules"))
+            ui.waitUntil(10_000) { ui.onAllNodes(hasTestTag("routing-chip:domain:example.org") and hasAnyAncestor(hasTestTag("routing-lane-direct")), useUnmergedTree = true).fetchSemanticsNodes().isNotEmpty() }
+            // Its sheet moves it to Proxy.
+            node("routing-step-rules").performClick()
+            ui.waitUntil(5000) { has("routing-editor") }
+            list().performScrollToNode(hasTestTag("routing-editor-chip:direct:domain:example.org"))
+            node("routing-editor-chip:direct:domain:example.org").performClick()
+            ui.waitUntil(10_000) { has("routing-chip-describe") }
+            node("routing-chip-move:Proxy").performClick()
+            ui.waitUntil(5000) { has("routing-editor-chip:proxy:domain:example.org") }
+            back(); ui.waitUntil(5000) { !has("routing-chip-sheet") }
+            assertFalse(has("routing-editor-chip:direct:domain:example.org"))
+            node("routing-changes-bar").assert(hasText("1 change"))
+            // Back with a change asks; Keep editing stays, Discard leaves without saving.
+            back()
+            ui.waitUntil(5000) { ui.onAllNodesWithText("Discard changes?").fetchSemanticsNodes().isNotEmpty() }
+            click("Keep editing")
+            ui.waitUntil(5000) { ui.onAllNodesWithText("Discard changes?").fetchSemanticsNodes().isEmpty() }
+            node("routing-editor-chip:proxy:domain:example.org").assertExists()
+            back()
+            ui.waitUntil(5000) { ui.onAllNodesWithText("Discard changes?").fetchSemanticsNodes().isNotEmpty() }
+            click("Discard")
+            ui.waitUntil(5000) { !has("routing-editor") }
+            assertEquals(listOf("domain:example.ru", "domain:example.org"), snapshot().route(id).mapObject("profile").strings("DirectSites"))
+            assertEquals(listOf("geosite:youtube", "domain:video.example"), snapshot().route(id).mapObject("profile").strings("ProxySites"))
+
+            tour("en")
+            if (android.os.Build.VERSION.SDK_INT < 33) return
+            try {
+                language("ru")
+                ui.waitUntil(10_000) { shows("Главная") }
+                tour("ru")
+            } finally {
+                language("")
+                ui.waitUntil(10_000) { shows("Home") }
+            }
+        }
     }
     // A save leaves the editor open; setting a field back to the value it opened with is still an edit.
     @Test fun otherAppsControlTheConnectionOnlyWhenAllowed() {
@@ -2215,13 +2514,15 @@ class AndroidUIE2E {
             assertEquals(idle, snapshot().settings.getInt("idleTimeoutSeconds"))
             assertTrue(snapshot().settings.getBoolean("muxEnabled"))
             // A saved routing profile's switch goes onto the stored profile without the rules typed beside it.
-            ui.onNode(hasText("Routing") and hasClickAction()).performClick()
-            click("Switch fixture"); click("Edit rules and DNS")
-            ui.onAllNodesWithText("Domains").onFirst().performScrollTo().performTextInput("domain:typed.test")
-            click("Proxy unmatched traffic")
+            viewRouting("Switch fixture"); routingMenu("Edit routing and DNS")
+            addRule("direct", "domain:typed.test")
+            ui.onNode(hasScrollToIndexAction()).performScrollToNode(hasTestTag("routing-fallback"))
+            click("Everything else"); click("Connect directly")
             ui.waitUntil(5000) { snapshot().route(id).mapObject("profile").string("GlobalProxy") == "false" }
             assertEquals(emptyList<String>(), snapshot().route(id).mapObject("profile").strings("DirectSites"))
-            click("Save changes")
+            // The switch saved is no change left to save; the typed rule is.
+            ui.onNodeWithTag("routing-changes-bar").assert(hasText("1 change"))
+            saveRoutingEditor()
             ui.waitUntil(5000) { snapshot().route(id).mapObject("profile").strings("DirectSites") == listOf("domain:typed.test") }
             assertEquals("false", snapshot().route(id).mapObject("profile").string("GlobalProxy"))
         } finally { autoApplyMillis = 1000 }
@@ -2284,29 +2585,6 @@ class AndroidUIE2E {
         assertEquals("Per-app routing sends 2 apps through them (Chrome, Firefox). Those apps will follow the routing rules.",
             english.getQuantityString(R.plurals.per_app_apps_follow_routing_servers, 2, 2, "Chrome, Firefox"))
         if (android.os.Build.VERSION.SDK_INT < 33) return
-        val locales = app.getSystemService(android.app.LocaleManager::class.java)
-        fun shows(text: String) = runCatching { ui.onAllNodes(hasText(text) and hasClickAction()).fetchSemanticsNodes().isNotEmpty() }.getOrDefault(false)
-        fun resumed(): android.app.Activity? {
-            var activity: android.app.Activity? = null
-            InstrumentationRegistry.getInstrumentation().runOnMainSync {
-                activity = androidx.test.runner.lifecycle.ActivityLifecycleMonitorRegistry.getInstance()
-                    .getActivitiesInStage(androidx.test.runner.lifecycle.Stage.RESUMED).firstOrNull()
-            }
-            return activity
-        }
-        // The activity restarts in the new language. Compose is queried only once the new one is resumed: a root
-        // detached while Compose waits for its next frame leaves that wait looping forever, past waitUntil's timeout.
-        fun language(tags: String) {
-            val target = android.os.LocaleList.forLanguageTags(tags)
-            if (locales.applicationLocales == target) return
-            val before = resumed()
-            locales.applicationLocales = target
-            val deadline = android.os.SystemClock.uptimeMillis() + 10_000
-            while (resumed().let { it == null || it === before }) {
-                assertTrue("The activity did not restart for language '$tags'", android.os.SystemClock.uptimeMillis() < deadline)
-                Thread.sleep(50)
-            }
-        }
         try {
             language("ru")
             ui.waitUntil(10_000) { shows("Главная") }
@@ -2316,6 +2594,29 @@ class AndroidUIE2E {
         } finally {
             language("")
             ui.waitUntil(10_000) { shows("Home") }
+        }
+    }
+    private fun shows(text: String) = runCatching { ui.onAllNodes(hasText(text) and hasClickAction()).fetchSemanticsNodes().isNotEmpty() }.getOrDefault(false)
+    private fun resumed(): android.app.Activity? {
+        var activity: android.app.Activity? = null
+        InstrumentationRegistry.getInstrumentation().runOnMainSync {
+            activity = androidx.test.runner.lifecycle.ActivityLifecycleMonitorRegistry.getInstance()
+                .getActivitiesInStage(androidx.test.runner.lifecycle.Stage.RESUMED).firstOrNull()
+        }
+        return activity
+    }
+    // The activity restarts in the new language (API 33+). Compose is queried only once the new one is resumed: a root
+    // detached while Compose waits for its next frame leaves that wait looping forever, past waitUntil's timeout.
+    private fun language(tags: String) {
+        val locales = ui.activity.application.getSystemService(android.app.LocaleManager::class.java)
+        val target = android.os.LocaleList.forLanguageTags(tags)
+        if (locales.applicationLocales == target) return
+        val before = resumed()
+        locales.applicationLocales = target
+        val deadline = android.os.SystemClock.uptimeMillis() + 10_000
+        while (resumed().let { it == null || it === before }) {
+            assertTrue("The activity did not restart for language '$tags'", android.os.SystemClock.uptimeMillis() < deadline)
+            Thread.sleep(50)
         }
     }
     // TalkBack's view of each screen: every control and field speaks a name, and the

@@ -351,6 +351,18 @@ class FakeTunnelControl implements TunnelControl {
   }
 
   @override
+  Future<RoutingSnapshot> assignRoutingProfile(
+    String subscriptionId,
+    String? profileId, {
+    bool enable = false,
+  }) async {
+    routingActions.add(
+      'assign:$subscriptionId:$profileId${enable ? ':enable' : ''}',
+    );
+    return routingSnapshot;
+  }
+
+  @override
   Future<RoutingSnapshot> setRoutingProfileEnabled(
     String id,
     bool enabled,

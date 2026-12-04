@@ -1699,7 +1699,7 @@ fn target_strategy(preferred_ip: PreferredIp) -> &'static str {
 
 // Xray refuses to load a geodata reference without its file, code or an attribute after '@',
 // and a dotless rule with a dot (common/geodata/rule_parser.go); a negation may stand on either side.
-fn unreadable_geodata(target: &str) -> bool {
+pub(crate) fn unreadable_geodata(target: &str) -> bool {
     let target = target.trim_start_matches('!');
     if let Some(substring) = target.strip_prefix("dotless:") {
         return substring.contains('.');

@@ -169,6 +169,7 @@ final class SubscriptionStore {
       transaction = recovery
       try rollbackPublication(recoveringAfterInterruption: true)
     }
+    backfillServerRouting()
     // Only full profiles carry their own rules.
     routing.serverRefs = { [weak self] subscriptions in
       self?.catalog.subscriptions.filter { subscriptions.contains($0.id) }.flatMap(\.nodes)
@@ -182,7 +183,49 @@ final class SubscriptionStore {
     }
   }
 
+  /// True while any legacy `xrayProfile` node still has `serverRouting == nil` due to a
+  /// transient Keychain failure at launch, so `snapshot()` / `outbound(nodeID:)` retry backfill
+  /// once the Keychain becomes readable.
+  private var needsServerRoutingBackfill = false
+
+  /// One-time migration for upgraded catalogs saved before `serverRouting` existed:
+  /// reads each legacy `xrayProfile` node's stored config once and persists its `serverRouting`
+  /// flag so warm `snapshot()` calls never touch the Keychain. Retries automatically when a
+  /// transient Keychain error clears and the secret becomes readable.
+  private func backfillServerRouting() {
+    var changed = false
+    var pending = false
+    for sIndex in catalog.subscriptions.indices {
+      for nIndex in catalog.subscriptions[sIndex].nodes.indices {
+        let node = catalog.subscriptions[sIndex].nodes[nIndex]
+        guard node.format == "xrayProfile", node.serverRouting == nil else { continue }
+        do {
+          let raw = try readSecret(ref: node.outboundRef)
+          let config = try JSONSerialization.jsonObject(with: raw) as? [String: Any]
+          catalog.subscriptions[sIndex].nodes[nIndex].serverRouting = config.map(Self.hasServerRouting) ?? false
+          changed = true
+        } catch SubscriptionError.keychainFailure where !secretIsMissing(ref: node.outboundRef) {
+          // Transient Keychain unavailability (e.g. locked device): retry once readable.
+          pending = true
+        } catch {
+          // Permanently missing or undecodable secret; do not hammer Keychain on every snapshot.
+        }
+      }
+    }
+    needsServerRoutingBackfill = pending
+    if changed {
+      try? saveCatalog()
+    }
+  }
+
+  func hasSubscription(id: String) -> Bool {
+    catalog.subscriptions.contains { $0.id == id }
+  }
+
   func snapshot() -> [String: Any] {
+    if needsServerRoutingBackfill {
+      backfillServerRouting()
+    }
     let context = previewContext()
     let subscriptions = catalog.subscriptions.map { subscriptionMap($0, context: context) }
     if revisions.count > 2 * catalog.subscriptions.reduce(0, { $0 + $1.nodes.count }) + 64 {
@@ -1269,6 +1312,9 @@ final class SubscriptionStore {
   }
 
   func outbound(nodeID: String) throws -> [String: Any] {
+    if needsServerRoutingBackfill {
+      backfillServerRouting()
+    }
     let data = try readSecret(ref: outboundRef(nodeID: nodeID))
     guard let outbound = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
       throw SubscriptionError.invalidFeed
@@ -1422,7 +1468,7 @@ final class SubscriptionStore {
     guard parsed.count == 1 else { throw SubscriptionError.invalidFeed }
     var result = ParsedNode(name: try storedName(name), protocolName: parsed[0].protocolName,
       transport: parsed[0].transport, security: parsed[0].security, outbound: parsed[0].outbound,
-      format: parsed[0].format, groups: parsed[0].groups)
+      format: parsed[0].format, groups: parsed[0].groups, serverRouting: parsed[0].serverRouting)
     let choices = node["groupOverrides"] as? [String: String] ?? [:]
     guard choices.allSatisfy({ name, choice in result.groups?.contains(where: { $0.name == name && $0.options.contains(choice) }) == true }) else {
       throw SubscriptionError.invalidFeed
@@ -1461,7 +1507,8 @@ final class SubscriptionStore {
           transport: node.transport, security: node.security, outboundRef: ref, format: node.format,
           groups: node.groups, groupOverrides: raw["groupOverrides"] as? [String: String],
           ipPreference: raw["ipPreference"] as? String, favorite: raw["favorite"] as? Bool == true ? true : nil,
-          manualName: provider == nil ? nil : node.name, probeKeys: probeKeys(outbound: node.outbound).sorted())
+          manualName: provider == nil ? nil : node.name, probeKeys: probeKeys(outbound: node.outbound).sorted(),
+          serverRouting: node.serverRouting)
       }
     }
     do {
@@ -1663,7 +1710,8 @@ final class SubscriptionStore {
           lastSuccessRevision: previous?.lastSuccessRevision,
           lastSuccessSession: previous?.lastSuccessSession,
           probeKeys: probeKeys(outbound: parsedNode.outbound).sorted(),
-          feedIndex: position
+          feedIndex: position,
+          serverRouting: parsedNode.serverRouting
         )
         if matches[position].hidden { hidden.append(node) } else { nodes.append(node) }
       }
@@ -1842,10 +1890,19 @@ final class SubscriptionStore {
         security: security,
         outbound: encoded,
         format: format,
-        groups: try profileGroups(config)
+        groups: try profileGroups(config),
+        serverRouting: Self.hasServerRouting(config)
       ))
     }
     return feed
+  }
+
+  private static func hasServerRouting(_ config: [String: Any]) -> Bool {
+    let routing = config["routing"] as? [String: Any]
+    let rules = routing?["rules"] as? [Any] ?? []
+    let outbounds = config["outbounds"] as? [[String: Any]] ?? []
+    let firstProtocol = (outbounds.first?["protocol"] as? String)?.lowercased()
+    return !rules.isEmpty || outbounds.count > 1 || firstProtocol == "freedom" || firstProtocol == "blackhole"
   }
 
   private func profileGroups(_ config: [String: Any]) throws -> [ProfileGroupSelection]? {
@@ -1866,6 +1923,7 @@ final class SubscriptionStore {
     var updated = node
     updated.outbound = try JSONSerialization.data(withJSONObject: config, options: [.sortedKeys])
     updated.groups = try profileGroups(config)
+    updated.serverRouting = Self.hasServerRouting(config)
     return updated
   }
 
@@ -1898,9 +1956,11 @@ final class SubscriptionStore {
           record.nodes[position].groups?.contains(where: { $0.name == group && $0.options.contains(choice) }) == true else {
       throw SubscriptionError.invalidState
     }
-    var parsed = try record.nodes.map { node in
-      ParsedNode(name: node.name, protocolName: node.protocolName, transport: node.transport, security: node.security,
-        outbound: try readSecret(ref: node.outboundRef), format: node.format ?? "xrayOutbound", groups: node.groups)
+    var parsed = try record.nodes.map { node -> ParsedNode in
+      let raw = try readSecret(ref: node.outboundRef)
+      let routing = node.serverRouting ?? ((try? JSONSerialization.jsonObject(with: raw) as? [String: Any]).map(Self.hasServerRouting) ?? false)
+      return ParsedNode(name: node.name, protocolName: node.protocolName, transport: node.transport, security: node.security,
+        outbound: raw, format: node.format ?? "xrayOutbound", groups: node.groups, serverRouting: routing)
     }
     parsed[position] = try applyingGroups(parsed[position], selections: [group: choice])
     let links = providerLinks(record)
@@ -1975,7 +2035,8 @@ final class SubscriptionStore {
       lastSuccessRevision: old.lastSuccessRevision,
       lastSuccessSession: old.lastSuccessSession,
       probeKeys: probeKeys(outbound: edit.outbound).sorted(),
-      feedIndex: old.feedIndex
+      feedIndex: old.feedIndex,
+      serverRouting: edit.serverRouting
     )
     record.retiredSecretRefs = (record.retiredSecretRefs ?? []) + [old.outboundRef]
     record.publishedRevision = UUID().uuidString.lowercased()
@@ -2070,6 +2131,7 @@ final class SubscriptionStore {
           "transport": node.transport,
           "security": node.security,
           "format": node.format ?? "xrayOutbound",
+          "serverRouting": node.serverRouting ?? (node.protocolName == "Xray profile"),
           "ipPreference": node.ipPreference as Any? ?? NSNull(),
           "groups": (node.groups ?? []).map { ["name": $0.name, "options": $0.options, "selected": $0.selected] as [String: Any] },
           "selected": node.id == catalog.selectedNodeID,
@@ -2483,6 +2545,8 @@ private struct SubscriptionNode: Codable {
   var probeKeys: [String]? = nil
   /// Its place in the feed it came from, the order the next refresh pairs in; nil until a refresh.
   var feedIndex: Int? = nil
+  /// Whether this node's Xray config defines its own routing graph (rules, multiple outbounds, or freedom/blackhole).
+  var serverRouting: Bool? = nil
   var displayName: String { manualName ?? name }
   var pacingKeys: [String] { probeKeys ?? probeKey.map { [probeFingerprint($0)] } ?? [] }
 }
@@ -2501,6 +2565,7 @@ struct ParsedNode {
   var outbound: Data
   var format: String = "xrayProfile"
   var groups: [ProfileGroupSelection]? = nil
+  var serverRouting: Bool = false
 }
 
 /// What the core read from one feed (SubscriptionStore.readImport).

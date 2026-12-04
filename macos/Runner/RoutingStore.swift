@@ -403,7 +403,9 @@ final class RoutingStore {
     let previous = catalog
     catalog.profiles.append(copy)
     do { try save() } catch { catalog = previous; throw error }
-    return snapshot()
+    var result = snapshot()
+    result["duplicatedId"] = copy.id
+    return result
   }
 
   func delete(id: String) throws -> [String: Any] {
@@ -454,10 +456,14 @@ final class RoutingStore {
     return snapshot()
   }
 
-  func assign(subscriptionID: String, profileID: String?) throws -> [String: Any] {
+  func assign(subscriptionID: String, profileID: String?, enable: Bool = false) throws -> [String: Any] {
     if let profileID {
-      guard catalog.profiles.contains(where: { $0.id == profileID }) else {
+      guard let index = catalog.profiles.firstIndex(where: { $0.id == profileID }) else {
         throw RoutingStoreError.notFound
+      }
+      if enable {
+        catalog.profiles[index].enabled = true
+        catalog.profiles[index].updatedAt = Date()
       }
     }
     assignByUser(subscriptionID, profileID)
@@ -1142,9 +1148,14 @@ final class RoutingStore {
         }
         var url = source.flatMap { URLComponents(string: $0) }
         url?.user = nil; url?.password = nil; url?.query = nil; url?.fragment = nil
+        // The interface reads the complete lists from the original.
+        let original = (profile.originalAssetRevision ?? profile.assetRevision).map {
+          assetsURL.appendingPathComponent($0).appendingPathComponent(name + ".dat").path
+        }
         return ["name": name, "source": url?.string ?? "Not configured",
                 "bytes": bytes(profile.assetRevision),
                 "originalBytes": bytes(profile.originalAssetRevision ?? profile.assetRevision),
+                "original": original ?? NSNull(),
                 "updatedAt": updated.map { ISO8601DateFormatter().string(from: $0) } ?? "Never"] as [String: Any]
       },
       "json": json,

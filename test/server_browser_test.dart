@@ -84,9 +84,12 @@ class NoticeControl extends FakeTunnelControl {
   @override
   Future<RoutingSnapshot> assignRoutingProfile(
     String subscriptionId,
-    String? profileId,
-  ) async {
-    routingActions.add('assign:$subscriptionId:$profileId');
+    String? profileId, {
+    bool enable = false,
+  }) async {
+    routingActions.add(
+      'assign:$subscriptionId:$profileId${enable ? ':enable' : ''}',
+    );
     routingSnapshot = RoutingSnapshot(
       profiles: routingSnapshot.profiles,
       assignments: {

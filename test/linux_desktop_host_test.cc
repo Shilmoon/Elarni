@@ -459,6 +459,36 @@ int main(int argc, char** argv) {
     assert(shown == 1);
     g_object_unref(indicator);
   }
+  // A close during a pending quit confirmation must be ignored so clicking the window's
+  // close button while the Discard dialog is open does not spawn a second quit/dialog race.
+  {
+    auto* indicator = static_cast<FakeIndicator*>(g_object_new(fake_indicator_get_type(), nullptr));
+    DesktopHost host{};
+    host.indicator = reinterpret_cast<AppIndicator*>(indicator);
+    // Tray connected: normal close hides to tray.
+    indicator->connected = TRUE;
+    assert(desktop_host_on_close(&host) == DesktopHostClose::kHideToTray);
+    assert(!host.quitting && !host.quit_pending);
+    // Tray Quit sets quitting + quit_pending; the programmatic delete-event passes through once.
+    host.quitting = true;
+    host.quit_pending = true;
+    assert(desktop_host_on_close(&host) == DesktopHostClose::kQuit);
+    assert(host.quitting && !host.quit_pending);
+    // While Dart shows the Discard dialog (showWindow keeps quitting true), clicking [X] is ignored.
+    assert(desktop_host_on_close(&host) == DesktopHostClose::kIgnore);
+    // After quitCancelled clears quitting, closing hides to tray again.
+    host.quitting = false;
+    host.quit_pending = false;
+    assert(desktop_host_on_close(&host) == DesktopHostClose::kHideToTray);
+    // Without a tray, the first close starts a quit and a second close while confirming is ignored.
+    indicator->connected = FALSE;
+    assert(desktop_host_on_close(&host) == DesktopHostClose::kQuit);
+    assert(host.quitting);
+    assert(desktop_host_on_close(&host) == DesktopHostClose::kIgnore);
+    host.quitting = false;
+    assert(desktop_host_on_close(&host) == DesktopHostClose::kQuit);
+    g_object_unref(indicator);
+  }
   // Dart learns the window is hidden as the engine would tell it: a window GTK never maps sends
   // no state of its own.
   {

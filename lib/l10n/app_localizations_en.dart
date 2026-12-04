@@ -805,6 +805,239 @@ class AppLocalizationsEn extends AppLocalizations {
   String get saveChanges => 'Save changes';
 
   @override
+  String get networkRoutes => 'Network routes';
+
+  @override
+  String get networkRoutesHelp =>
+      'Which addresses go into the VPN, for every app. Routing profiles and per-app targets act only on traffic that goes into it.';
+
+  @override
+  String networkRoutesInMode(String mode) {
+    return 'Used only in the $mode connection mode.';
+  }
+
+  @override
+  String get routingStepApps => 'Apps';
+
+  @override
+  String get routingStepRules => 'Rules';
+
+  @override
+  String get routingStepOther => 'Everything else';
+
+  @override
+  String get routingServerRules => 'By the server configuration\'s rules';
+
+  @override
+  String get routingManagedSection =>
+      'Downloaded lists — checked after the rules above, in this order';
+
+  @override
+  String get networkRoutesAll => 'All addresses go into the VPN.';
+
+  @override
+  String get networkRoutesAllAddresses => 'All addresses';
+
+  @override
+  String get perAppAllFollowRules => 'All apps follow the rules below.';
+
+  @override
+  String get routingNoServer => 'Choose a server to see the rules it uses.';
+
+  @override
+  String get routingNoProfile =>
+      'No routing profile: all traffic goes to the server, unless the server’s own configuration has rules.';
+
+  @override
+  String routingProfileOff(String name) {
+    return '$name is turned off, so its rules don’t apply.';
+  }
+
+  @override
+  String routingForSubscription(String subscription) {
+    return 'For $subscription';
+  }
+
+  @override
+  String get profileInUse => 'In use';
+
+  @override
+  String profileUsedFor(String names) {
+    return 'for $names';
+  }
+
+  @override
+  String get profileNotUsed => 'not used';
+
+  @override
+  String get profileTurnedOff => 'turned off';
+
+  @override
+  String get turnOffProfile => 'Turn off profile';
+
+  @override
+  String get turnOnProfile => 'Turn on profile';
+
+  @override
+  String get profileOn => 'On';
+
+  @override
+  String get profileOff => 'Off';
+
+  @override
+  String profileRuleCount(int count) {
+    String _temp0 = intl.Intl.pluralLogic(
+      count,
+      locale: localeName,
+      other: '$count rules',
+      one: '1 rule',
+      zero: 'no rules',
+    );
+    return '$_temp0';
+  }
+
+  @override
+  String routingViewing(String viewed, String subscription, String active) {
+    return 'You are looking at “$viewed”. $subscription runs “$active” now.';
+  }
+
+  @override
+  String routingViewingNone(String viewed, String subscription) {
+    return 'You are looking at “$viewed”. $subscription has no routing profile now.';
+  }
+
+  @override
+  String routingUseFor(String subscription) {
+    return 'Use for $subscription';
+  }
+
+  @override
+  String routingViewingOff(String viewed, String subscription, String active) {
+    return 'You are looking at “$viewed”. $subscription has “$active”, which is turned off.';
+  }
+
+  @override
+  String routingTurnOnAndUseFor(String subscription) {
+    return 'Turn on and use for $subscription';
+  }
+
+  @override
+  String get routingBackToCurrent => 'Back to current';
+
+  @override
+  String get routingViewProfileHint => 'Choose a profile to see its rules';
+
+  @override
+  String get routingProfileEmpty =>
+      'No rules: every connection goes on to step 4.';
+
+  @override
+  String routingMore(String first, int count) {
+    return '$first and $count more';
+  }
+
+  @override
+  String routingMoreApps(int count) {
+    String _temp0 = intl.Intl.pluralLogic(
+      count,
+      locale: localeName,
+      other: '$count more apps',
+      one: '1 more app',
+    );
+    return '$_temp0';
+  }
+
+  @override
+  String routingMoreHosts(int count) {
+    String _temp0 = intl.Intl.pluralLogic(
+      count,
+      locale: localeName,
+      other: '$count more names',
+      one: '1 more name',
+    );
+    return '$_temp0';
+  }
+
+  @override
+  String routingManagedList(String host) {
+    return 'List from $host';
+  }
+
+  @override
+  String routingEntryCount(int count) {
+    final intl.NumberFormat countNumberFormat =
+        intl.NumberFormat.decimalPattern(localeName);
+    final String countString = countNumberFormat.format(count);
+
+    return '$countString';
+  }
+
+  @override
+  String allTldSites(String tld) {
+    return 'All .$tld sites';
+  }
+
+  @override
+  String get routingDnsFromSettings => '1.1.1.1, chosen in Settings → DNS.';
+
+  @override
+  String get routingDnsNoProfile =>
+      'From the server’s configuration, else 1.1.1.1.';
+
+  @override
+  String routingProfilesCount(int count, int enabled) {
+    String _temp0 = intl.Intl.pluralLogic(
+      count,
+      locale: localeName,
+      other: '$count profiles',
+      one: '1 profile',
+    );
+    return '$_temp0, $enabled enabled';
+  }
+
+  @override
+  String get localNetwork => 'Local network';
+
+  @override
+  String routingListLabel(String name, String size) {
+    return '$name · $size';
+  }
+
+  @override
+  String get routingSitesKind => 'sites';
+
+  @override
+  String get routingNetworksKind => 'networks';
+
+  @override
+  String routingSitesCount(int count, String formatted) {
+    String _temp0 = intl.Intl.pluralLogic(
+      count,
+      locale: localeName,
+      other: '$formatted sites',
+      one: '$formatted site',
+    );
+    return '$_temp0';
+  }
+
+  @override
+  String routingNetworksCount(int count, String formatted) {
+    String _temp0 = intl.Intl.pluralLogic(
+      count,
+      locale: localeName,
+      other: '$formatted networks',
+      one: '$formatted network',
+    );
+    return '$_temp0';
+  }
+
+  @override
+  String get backToRouting => 'Back to Routing';
+
+  @override
+  String get backToSettings => 'Back to Settings';
+
+  @override
   String get perAppTargetsHelp =>
       'Each app can connect directly, follow your routing rules, be blocked, use a server from any subscription, or use a local SOCKS5 or HTTP proxy such as ByeByeDPI. VPN traffic only; DNS and local proxy rules are unchanged.';
 
@@ -850,10 +1083,6 @@ class AppLocalizationsEn extends AppLocalizations {
 
   @override
   String get perAppRouting => 'Per-app routing';
-
-  @override
-  String get perAppRoutingIntro =>
-      'Choose which apps use the VPN. Applies to every subscription.';
 
   @override
   String get perAppOffHelp =>
@@ -2037,9 +2266,6 @@ class AppLocalizationsEn extends AppLocalizations {
   String get enforceTunnelRoutes => 'Enforce tunnel routes';
 
   @override
-  String get advancedNetworkRoutes => 'Advanced network routes';
-
-  @override
   String get memoryLimitAutomatic => 'automatic';
 
   @override
@@ -2479,11 +2705,6 @@ class AppLocalizationsEn extends AppLocalizations {
   }
 
   @override
-  String enableProfile(Object name) {
-    return 'Enable $name';
-  }
-
-  @override
   String get managedListsNeedAttention => 'Managed lists need attention';
 
   @override
@@ -2781,6 +3002,9 @@ class AppLocalizationsEn extends AppLocalizations {
     );
     return '$_temp0';
   }
+
+  @override
+  String get exhausted => 'Exhausted';
 
   @override
   String get profileFromSubscription => 'Subscription';
@@ -3822,4 +4046,552 @@ class AppLocalizationsEn extends AppLocalizations {
   String serverHasNoShareLink(Object name) {
     return '$name has no share link that keeps all its settings. Share it with Share server in its menu.';
   }
+
+  @override
+  String ruleSiteList(String size, String examples) {
+    return 'A list in the profile’s site file: $size, such as $examples.';
+  }
+
+  @override
+  String ruleSiteListSize(String size) {
+    return 'A list in the profile’s site file: $size.';
+  }
+
+  @override
+  String ruleNetworkList(String size, String examples) {
+    return 'A list in the profile’s network file: $size, such as $examples.';
+  }
+
+  @override
+  String ruleNetworkListSize(String size) {
+    return 'A list in the profile’s network file: $size.';
+  }
+
+  @override
+  String ruleListMissing(String code) {
+    return 'The profile’s file has no list named $code, so this rule matches nothing.';
+  }
+
+  @override
+  String get ruleSiteListNotRead =>
+      'A list in the profile’s site file, which is not downloaded yet.';
+
+  @override
+  String get ruleNetworkListNotRead =>
+      'A list in the profile’s network file, which is not downloaded yet.';
+
+  @override
+  String get ruleOutsideList => 'Every address outside this list.';
+
+  @override
+  String ruleExtFile(String file) {
+    return 'A list from the file $file.';
+  }
+
+  @override
+  String ruleNotNetwork(String network) {
+    return 'Every address outside $network.';
+  }
+
+  @override
+  String ruleNetwork(String network) {
+    return 'Addresses in $network.';
+  }
+
+  @override
+  String ruleAddress(String address) {
+    return 'The address $address.';
+  }
+
+  @override
+  String ruleRegexp(String pattern) {
+    return 'Names that match the pattern $pattern.';
+  }
+
+  @override
+  String ruleTld(String tld) {
+    return 'Every name that ends in .$tld.';
+  }
+
+  @override
+  String ruleDomain(String domain) {
+    return '$domain and its subdomains.';
+  }
+
+  @override
+  String ruleFull(String domain) {
+    return 'Only $domain, not its subdomains.';
+  }
+
+  @override
+  String ruleKeyword(String text) {
+    return 'Names that contain “$text”.';
+  }
+
+  @override
+  String ruleDotless(String text) {
+    return 'Names without a dot that contain “$text”.';
+  }
+
+  @override
+  String rulePlain(String text) {
+    return 'Names that contain “$text”, such as www.$text, and also $text.example.net.';
+  }
+
+  @override
+  String rulePlainHint(String text) {
+    return 'For the site and its subdomains only, use domain:$text.';
+  }
+
+  @override
+  String ruleInvalidAddress(String rule) {
+    return '$rule is not an address, a network or a geoip: list.';
+  }
+
+  @override
+  String get routingListLimit =>
+      'No more downloaded lists fit in this profile.';
+
+  @override
+  String get routingLanesHint =>
+      'Checked from the top; the first group that matches decides. Drag a group to change the order.';
+
+  @override
+  String get dragToReorder =>
+      'Drag, or focus and press ↑ ↓, to change the order';
+
+  @override
+  String get moveGroupUp => 'Move up';
+
+  @override
+  String get moveGroupDown => 'Move down';
+
+  @override
+  String routingRuleCount(int count) {
+    String _temp0 = intl.Intl.pluralLogic(
+      count,
+      locale: localeName,
+      other: '$count rules',
+      one: '1 rule',
+      zero: 'No rules',
+    );
+    return '$_temp0';
+  }
+
+  @override
+  String get showRules => 'Show as rules';
+
+  @override
+  String get editAsText => 'Edit as text';
+
+  @override
+  String get routingContains => 'contains';
+
+  @override
+  String get routingDownloadedList => 'downloaded list';
+
+  @override
+  String routingMoreRules(int count) {
+    String _temp0 = intl.Intl.pluralLogic(
+      count,
+      locale: localeName,
+      other: '$count more',
+      one: '1 more',
+    );
+    return '$_temp0';
+  }
+
+  @override
+  String ruleManaged(String url, String match) {
+    return 'A list downloaded from $url ($match).';
+  }
+
+  @override
+  String useRule(String rule) {
+    return 'Use $rule';
+  }
+
+  @override
+  String get addRuleHint => 'Add a site, an address or a list…';
+
+  @override
+  String get addRule => 'Add';
+
+  @override
+  String get addList => 'Add a list';
+
+  @override
+  String addListTo(String group) {
+    return 'Add a list to $group';
+  }
+
+  @override
+  String get listSectionSites => 'Sites';
+
+  @override
+  String get listSectionNetworks => 'Networks';
+
+  @override
+  String inGroup(String group) {
+    return 'in $group';
+  }
+
+  @override
+  String get searchLists => 'Search lists';
+
+  @override
+  String get listsNotRead =>
+      'The profile’s list files are not downloaded yet. Type a list as geosite:name or geoip:name.';
+
+  @override
+  String removeRule(String rule) {
+    return 'Remove $rule';
+  }
+
+  @override
+  String get checkASite => 'Check a site';
+
+  @override
+  String get checkHint => 'A site or an address';
+
+  @override
+  String get checkNoRule =>
+      'No rule takes it, so it goes where everything else goes.';
+
+  @override
+  String checkBy(String rule) {
+    return 'by $rule';
+  }
+
+  @override
+  String checkAlso(String rule, String group, String winner) {
+    return '$rule in $group also has it, but $winner is checked first.';
+  }
+
+  @override
+  String get checkAddressNext =>
+      'No site rule takes it, so Xray checks its address against the network rules next. Enter the address to check that.';
+
+  @override
+  String get checkAddressFirst =>
+      'Network rules above are checked against its address first. Enter the address to check them.';
+
+  @override
+  String get checkReading => 'Reading lists…';
+
+  @override
+  String checkUnchecked(String rules) {
+    return 'Not checked, their contents are not read: $rules';
+  }
+
+  @override
+  String get checkInvalid => 'Enter a site name or an address.';
+
+  @override
+  String get routingCheckHintApps => 'Check a site, an address or an app';
+
+  @override
+  String get checkInvalidApps =>
+      'Enter a site, an address or an app from the Apps list.';
+
+  @override
+  String checkAppListed(String app) {
+    return '$app is in the Apps list.';
+  }
+
+  @override
+  String checkAppFollows(String app) {
+    return '$app is in the Apps list and follows the rules: its connections go on to step 3.';
+  }
+
+  @override
+  String get checkAppTypeSite => 'Type a site to see where it goes.';
+
+  @override
+  String checkNotListedOwn(String name) {
+    return '“$name” is not in the Apps list, and other apps go this way.';
+  }
+
+  @override
+  String checkNoNamedRules(String name) {
+    return 'No rule has “$name” in its name.';
+  }
+
+  @override
+  String checkNothingNamed(String name) {
+    return 'Neither the Apps list nor the rules have “$name”.';
+  }
+
+  @override
+  String checkAppOff(String app, String mode) {
+    return '$app is in the Apps list, but per-app routing works only in the $mode connection mode.';
+  }
+
+  @override
+  String changeAdded(String rule, String group) {
+    return '$rule, in $group';
+  }
+
+  @override
+  String changeMoved(String rule, String from, String to) {
+    return '$rule: $from to $to';
+  }
+
+  @override
+  String changeRemoved(String rule, String group) {
+    return '$rule, from $group';
+  }
+
+  @override
+  String changeSetting(String setting) {
+    return '$setting changed';
+  }
+
+  @override
+  String changeOrder(String order) {
+    return 'Order: $order';
+  }
+
+  @override
+  String changeFallback(String choice) {
+    return 'Everything else: $choice';
+  }
+
+  @override
+  String routingChanges(int count) {
+    String _temp0 = intl.Intl.pluralLogic(
+      count,
+      locale: localeName,
+      other: '$count changes',
+      one: '1 change',
+      zero: 'No changes',
+    );
+    return '$_temp0';
+  }
+
+  @override
+  String get discardRoutingChanges => 'Discard changes?';
+
+  @override
+  String discardRoutingChangesMessage(String name) {
+    return 'Changes to $name are not saved yet.';
+  }
+
+  @override
+  String get discard => 'Discard';
+
+  @override
+  String get routingDnsLookups => 'Lookups';
+
+  @override
+  String get routingDnsSecond => 'Used when the first fails or takes over 2 s';
+
+  @override
+  String get routingDnsNoSites => 'Used for no site: its site list is empty';
+
+  @override
+  String routingDnsFor(String names) {
+    return 'For $names';
+  }
+
+  @override
+  String get routingDnsFixed => 'Fixed';
+
+  @override
+  String get routingDnsFake => 'Fake DNS';
+
+  @override
+  String get fakeDnsHelp =>
+      'Apps get stand-in addresses, so the rules always see the site\'s name.';
+
+  @override
+  String get switchOn => 'On';
+
+  @override
+  String get remove => 'Remove';
+
+  @override
+  String get routingNetworkAsIs =>
+      'Network lists match only connections made to an address';
+
+  @override
+  String get routingNetworkIfNoMatch =>
+      'Network lists also match a site\'s address when no rule matches its name';
+
+  @override
+  String get routingNetworkOnDemand =>
+      'Network lists match a site\'s address, looked up when they are checked';
+
+  @override
+  String routingNetworkHelp(String setting, String tab) {
+    return 'Set by “$setting” on the profile\'s $tab tab.';
+  }
+
+  @override
+  String overlapSites(int count) {
+    String _temp0 = intl.Intl.pluralLogic(
+      count,
+      locale: localeName,
+      other: '$count sites go elsewhere first:',
+      one: '1 site goes elsewhere first:',
+    );
+    return '$_temp0';
+  }
+
+  @override
+  String overlapNetworks(int count) {
+    String _temp0 = intl.Intl.pluralLogic(
+      count,
+      locale: localeName,
+      other: '$count networks go elsewhere first:',
+      one: '1 network goes elsewhere first:',
+    );
+    return '$_temp0';
+  }
+
+  @override
+  String get overlapNever => 'Never applies: a group above takes all of it.';
+
+  @override
+  String get overlapNeverShort => 'never applies';
+
+  @override
+  String overlapMore(int count) {
+    return 'and $count more';
+  }
+
+  @override
+  String overlapExample(String item, String group, String rule) {
+    return '$item → $group, by $rule';
+  }
+
+  @override
+  String overlapLabel(int count) {
+    String _temp0 = intl.Intl.pluralLogic(
+      count,
+      locale: localeName,
+      other: '$count go elsewhere first',
+      one: '1 goes elsewhere first',
+    );
+    return '$_temp0';
+  }
+
+  @override
+  String get undoChange => 'Undo';
+
+  @override
+  String get dnsLookupsHint => 'asked in this order';
+
+  @override
+  String get dnsAskedFirst => 'Asked first';
+
+  @override
+  String get dnsAskedForSites => 'Asked for these sites only';
+
+  @override
+  String get dnsTypeDoh => 'DoH';
+
+  @override
+  String get dnsTypeUdp => 'UDP';
+
+  @override
+  String get dnsLookupsGo => 'its lookups go';
+
+  @override
+  String get dnsOnlySomeSites => 'Use it only for some sites';
+
+  @override
+  String get dnsOnlySomeSitesHelp =>
+      'On: it answers only these sites, and the first answers the rest. Off: it is asked when the first fails or takes over 2 s.';
+
+  @override
+  String get dnsAddSiteHint => 'Add a site or a list…';
+
+  @override
+  String get dnsFixedAddresses => 'Fixed addresses';
+
+  @override
+  String get dnsFixedHint => 'answered without a lookup';
+
+  @override
+  String get dnsHostSite => 'Site';
+
+  @override
+  String get dnsHostAddress => 'Address';
+
+  @override
+  String get networkListsTitle => 'Network lists';
+
+  @override
+  String get networkListsHelp =>
+      'Network lists (geoip: lists, addresses and networks) see a connection\'s address. A site\'s name has none until it is looked up; this says when that happens.';
+
+  @override
+  String get strategyAsIs => 'Match only connections made to an address';
+
+  @override
+  String get strategyIfNoMatch =>
+      'Also match a site\'s address when no rule matches its name';
+
+  @override
+  String get strategyIfNoMatchNote => 'Looks up the address of each such site';
+
+  @override
+  String get strategyOnDemand =>
+      'Match a site\'s address, looked up when a network list is checked';
+
+  @override
+  String get listFilesTitle => 'List files';
+
+  @override
+  String get downloadedLists => 'Downloaded domain lists';
+
+  @override
+  String get downloadedListsNone =>
+      'None. A list from a URL adds its sites to a group.';
+
+  @override
+  String get sitesGoTo => 'Sites go to';
+
+  @override
+  String checkStopsAt(int step) {
+    return 'Stops at step $step:';
+  }
+
+  @override
+  String checkMayStopAt(int step) {
+    return 'May stop at step $step:';
+  }
+
+  @override
+  String get checkMayBe => 'May be';
+
+  @override
+  String checkNamedRule(int step) {
+    return 'Matching rule in step $step:';
+  }
+
+  @override
+  String get checkNamedRuleOverridden => 'Earlier rules take all of it.';
+
+  @override
+  String get checkNamedRulePartial => 'Earlier rules take some of it.';
+
+  @override
+  String routingOutside(String name) {
+    return 'Not $name';
+  }
+
+  @override
+  String get checkOutsideVpn => 'this address does not go into the VPN.';
+
+  @override
+  String get checkStopsNoRule => 'no rule takes it.';
+
+  @override
+  String get checkOnlyListedApps =>
+      'Only the apps in the list reach the rules; other apps go directly.';
+
+  @override
+  String get clearCheck => 'Clear';
 }
