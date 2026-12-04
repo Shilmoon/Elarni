@@ -1020,9 +1020,7 @@ extension TunnelMethodChannel {
         try await waitForConnected()
       } else {
         do {
-          try await switchProvider(plan: candidate.plan, selected: selected, automatic: automatic, onMutated: {
-            restartedProvider = true
-          })
+          try await switchProvider(plan: candidate.plan, selected: selected, automatic: automatic)
         } catch RunnerTunnelError.bridgeLost {
           // The packet bridge died before or during the live switch; stop and start the provider
           // with the intended plan unless automatic restart is disallowed (kill switch or budget).
@@ -1050,6 +1048,8 @@ extension TunnelMethodChannel {
       try requireAutomationContext(candidate)
       try store.finishSelectionPublication(nodeID: candidate.nodeID)
     } catch {
+      activeRollbackDepth += 1
+      defer { activeRollbackDepth -= 1 }
       try store.rollbackPublication(recoveringAfterInterruption: true)
       try Task.checkCancellation()
       try requireAutomationContext(previous)

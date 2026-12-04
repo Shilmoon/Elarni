@@ -249,12 +249,23 @@ final class IOSVPNController {
         guard allowBridgeRestart() else { throw IOSAppError.bridgeLost }
       }
     } else {
-      if connected { try? await refreshProvider() }
-      if bridgeLost {
+      let previouslyLost = bridgeLost
+      var refreshFailed = false
+      if connected {
+        do { try await refreshProvider() }
+        catch { refreshFailed = true }
+      }
+      if previouslyLost || bridgeLost {
         guard allowBridgeRestart() else { throw IOSAppError.bridgeLost }
-      } else if automatic && active && !allowsAutomaticProviderRestart(settings: settings) {
-        // Never tear down a kill-switch-protected tunnel automatically for a non-live switch.
-        throw AutomationFailure.unsupportedPolicy
+      } else if automatic && active {
+        if !allowsAutomaticProviderRestart(settings: settings) {
+          // Never tear down a kill-switch-protected tunnel automatically for a non-live switch.
+          throw AutomationFailure.unsupportedPolicy
+        }
+        if refreshFailed {
+          // Provider state could not be verified; abort automatic teardown rather than assuming healthy.
+          throw AutomationFailure.indeterminate
+        }
       }
     }
     if active { try await disconnect() }

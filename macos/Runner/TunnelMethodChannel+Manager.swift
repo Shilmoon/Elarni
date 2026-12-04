@@ -320,6 +320,8 @@ extension TunnelMethodChannel {
       } catch {
         // Even cancellation must retain a durable obligation to reconcile the
         // provider/OS plan. Stop owns the next transition after cancellation.
+        activeRollbackDepth += 1
+        defer { activeRollbackDepth -= 1 }
         try store.rollbackPublication(recoveringAfterInterruption: true)
         try Task.checkCancellation()
         guard activated || restartedProvider else {
@@ -439,6 +441,9 @@ extension TunnelMethodChannel {
       "schemaVersion": 1, "operation": "cancelSwitch", "operationID": operationID,
     ])
     let responseData: Data?
+    // Mark mutation before sending the live switch request so cancellation or restore_failed
+    // leaves durable reconciliation pending unless a confirmed refusal or restore clears it.
+    onMutated()
     do {
       responseData = try await withTaskCancellationHandler {
         // The provider bounds a switch at 15 s and then says whether the old core still runs.

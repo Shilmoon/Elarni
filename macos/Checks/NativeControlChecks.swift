@@ -1043,6 +1043,178 @@ struct NativeControlChecks {
       throw Failure(message: "performRoutingMutation did not keep runtimeReconciliationRequired pending on failed restore")
     }
     try pubStore.finishRuntimeReconciliation()
+
+    // 10. Scheduled refresh removing selected server on a healthy non-live (Xray TUN) kill-switch
+    // tunnel must propagate AutomationFailure.unsupportedPolicy instead of falling through to disconnect().
+    defaults.set(try JSONSerialization.data(withJSONObject: ["xrayTunEnabled": true, "includeAllNetworks": true]),
+      forKey: "ElarniTunnelSettingsV1")
+    let xrayMessenger = ControlMessenger()
+    let xrayController = TunnelMethodChannel(messenger: xrayMessenger, defaults: defaults, observesSystem: false,
+      makeSubscriptions: { pubStore }, loadPreferences: { [pubManager] })
+    defer { withExtendedLifetime(xrayController) {} }
+    xrayController.validateRefresh = { _ in }
+    _ = try await xrayMessenger.call("state")
+    let xraySelectedPlan = try xrayController.makePlan(secretRef: try pubStore.outboundRef(nodeID: pubSelected))
+    (pubManager.protocolConfiguration as! NETunnelProviderProtocol).providerConfiguration = ["planPayload": xraySelectedPlan]
+    pubManager.fixtureSession.fixtureStatus = .connected
+    pubManager.fixtureSession.bridgeLost = false
+    pubManager.fixtureSession.switchBridgeLost = false
+    pubManager.fixtureSession.providerState = "connected"
+    let stopsBeforeXray = pubManager.fixtureSession.stops
+    let startsBeforeXray = pubManager.fixtureSession.starts
+    pubValues["subscription.\(pubSubID).source"] = Data("socks://127.0.0.1:1081#Backup".utf8)
+    do {
+      _ = try await pubStore.refresh(id: pubSubID, interactive: false)
+      throw Failure(message: "scheduled refresh removing selected server on healthy Xray TUN kill-switch bypassed unsupportedPolicy")
+    } catch AutomationFailure.unsupportedPolicy {}
+    guard pubManager.fixtureSession.stops == stopsBeforeXray, pubManager.fixtureSession.starts == startsBeforeXray,
+          pubManager.fixtureSession.fixtureStatus == .connected,
+          TunnelCommandCoordinator(defaults: defaults).intent == .connected,
+          pubStore.selectedNodeID() == pubSelected, !pubStore.runtimeReconciliationRequired else {
+      throw Failure(message: "scheduled refresh disconnected healthy kill-switch tunnel on unsupportedPolicy")
+    }
+
+    // 11. Live switchProvider returning restore_failed in performRoutingMutation keeps
+    // runtimeReconciliationRequired pending because onMutated() runs before sending the request.
+    defaults.set(try JSONSerialization.data(withJSONObject: ["xrayTunEnabled": false, "includeAllNetworks": false]),
+      forKey: "ElarniTunnelSettingsV1")
+    let liveMessenger = ControlMessenger()
+    let liveController = TunnelMethodChannel(messenger: liveMessenger, defaults: defaults, observesSystem: false,
+      makeSubscriptions: { pubStore }, loadPreferences: { [pubManager] })
+    defer { withExtendedLifetime(liveController) {} }
+    liveController.validateRefresh = { _ in }
+    _ = try await liveMessenger.call("state")
+    (pubManager.protocolConfiguration as! NETunnelProviderProtocol).providerConfiguration = ["planPayload": openSelectedPlan]
+    pubManager.fixtureSession.fixtureStatus = .connected
+    pubManager.fixtureSession.bridgeLost = false
+    pubManager.fixtureSession.switchBridgeLost = false
+    pubManager.fixtureSession.providerState = "connected"
+    pubManager.fixtureSession.switchCode = "restore_failed"
+    do {
+      _ = try await liveMessenger.call("assignRoutingProfile", arguments: ["subscriptionId": pubSubID, "profileId": pubProfileID])
+      throw Failure(message: "routing mutation with live restore_failed succeeded")
+    } catch {}
+    pubManager.fixtureSession.switchCode = "switched"
+    guard (pubStore.routing.snapshot()["assignments"] as? [String: String])?[pubSubID] == nil,
+          pubStore.runtimeReconciliationRequired else {
+      throw Failure(message: "live restore_failed in performRoutingMutation did not keep runtimeReconciliationRequired pending")
+    }
+    try pubStore.finishRuntimeReconciliation()
+
+    // 12. Passive `state` poll must NOT tear down a kill-switch-blocking tunnel when
+    // runtimeReconciliationRequired is pending; explicit `disconnect` reconciles and clears it.
+    defaults.set(try JSONSerialization.data(withJSONObject: ["xrayTunEnabled": false, "includeAllNetworks": true]),
+      forKey: "ElarniTunnelSettingsV1")
+    let ksMessenger = ControlMessenger()
+    let ksController = TunnelMethodChannel(messenger: ksMessenger, defaults: defaults, observesSystem: false,
+      makeSubscriptions: { pubStore }, loadPreferences: { [pubManager] })
+    defer { withExtendedLifetime(ksController) {} }
+    _ = try await ksMessenger.call("state")
+    try pubStore.beginRoutingPublication()
+    try pubStore.rollbackPublication(recoveringAfterInterruption: true)
+    pubManager.fixtureSession.fixtureStatus = .reasserting
+    pubManager.fixtureSession.bridgeLost = true
+    pubManager.fixtureSession.providerState = "protectedFailure"
+    let stopsBeforePoll = pubManager.fixtureSession.stops
+    _ = try await ksMessenger.call("state")
+    guard pubManager.fixtureSession.stops == stopsBeforePoll,
+          pubManager.fixtureSession.fixtureStatus == .reasserting,
+          TunnelCommandCoordinator(defaults: defaults).intent == .connected,
+          pubStore.runtimeReconciliationRequired else {
+      throw Failure(message: "state poll tore down kill-switch-blocking tunnel during pending reconciliation")
+    }
+    _ = try await ksMessenger.call("disconnect")
+    guard pubManager.fixtureSession.stops == stopsBeforePoll + 1,
+          pubManager.fixtureSession.fixtureStatus == .disconnected,
+          TunnelCommandCoordinator(defaults: defaults).intent == .disconnected,
+          !pubStore.runtimeReconciliationRequired else {
+      throw Failure(message: "explicit disconnect did not reconcile pending kill-switch tunnel")
+    }
+
+    // 13. Passive `state` poll arriving while a rollback is restoring the previous plan must NOT
+    // cancel the rollback via commands.perform(intent: .disconnected).
+    try TunnelCommandCoordinator(defaults: defaults).persist(.connected)
+    defaults.set(try JSONSerialization.data(withJSONObject: ["xrayTunEnabled": false, "includeAllNetworks": false]),
+      forKey: "ElarniTunnelSettingsV1")
+    let raceMessenger = ControlMessenger()
+    let raceController = TunnelMethodChannel(messenger: raceMessenger, defaults: defaults, observesSystem: false,
+      makeSubscriptions: { pubStore }, loadPreferences: { [pubManager] })
+    defer { withExtendedLifetime(raceController) {} }
+    raceController.validateRefresh = { _ in }
+    _ = try await raceMessenger.call("state")
+    (pubManager.protocolConfiguration as! NETunnelProviderProtocol).providerConfiguration = ["planPayload": openSelectedPlan]
+    pubManager.fixtureSession.fixtureStatus = .connected
+    pubManager.fixtureSession.bridgeLost = false
+    pubManager.fixtureSession.providerState = "connected"
+    let pubBackup = pubNodes[1]["id"] as! String
+    let stopsBeforeRace = pubManager.fixtureSession.stops
+    // Fail candidate persistPlan so selectNode enters rollback, then pause rollback's persistPlan.
+    pubManager.failNextSave = true
+    pubManager.pauseSave = true
+    let failingSwitch = Task { try await raceMessenger.call("selectNode", arguments: ["id": pubBackup]) }
+    while pubManager.pendingSave == nil { await Task.yield() }
+    guard pubStore.runtimeReconciliationRequired, raceController.activeRollbackDepth == 1 else {
+      throw Failure(message: "rollback did not pause with activeRollbackDepth and runtimeReconciliationRequired")
+    }
+    let statePoll = Task { try await raceMessenger.call("state") }
+    for _ in 0..<5 { await Task.yield() }
+    guard TunnelCommandCoordinator(defaults: defaults).intent == .connected,
+          pubManager.fixtureSession.stops == stopsBeforeRace else {
+      throw Failure(message: "state poll cancelled in-progress rollback or stopped the tunnel")
+    }
+    pubManager.resumeSave()
+    do { _ = try await failingSwitch.value; throw Failure(message: "failed save selectNode succeeded") } catch {}
+    let pollReply = try await statePoll.value
+    guard pollReply["state"] as? String == "connected",
+          pubManager.fixtureSession.stops == stopsBeforeRace,
+          TunnelCommandCoordinator(defaults: defaults).intent == .connected,
+          !pubStore.runtimeReconciliationRequired,
+          pubStore.selectedNodeID() == pubSelected else {
+      throw Failure(message: "state poll interfered with active rollback completion")
+    }
+
+    // 14. Interrupted performRoutingMutation restores the pre-edit routing checkpoint on relaunch,
+    // and SubscriptionStore.delete synchronizing shared routes reuses the deletion transaction.
+    let interruptedRoutingDir = FileManager.default.temporaryDirectory.appendingPathComponent("elarni-interrupted-routing-\(UUID())")
+    defer { try? FileManager.default.removeItem(at: interruptedRoutingDir) }
+    pubManager.pauseSave = true
+    let routingEdit = Task {
+      try await raceMessenger.call("assignRoutingProfile", arguments: ["subscriptionId": pubSubID, "profileId": pubProfileID])
+    }
+    while pubManager.pendingSave == nil { await Task.yield() }
+    try FileManager.default.copyItem(at: pubDir, to: interruptedRoutingDir)
+    let reopenedRouting = try SubscriptionStore(directory: interruptedRoutingDir,
+      routing: RoutingStore(directory: interruptedRoutingDir.appendingPathComponent("routing")), secretAccess: pubSecrets)
+    guard (reopenedRouting.routing.snapshot()["assignments"] as? [String: String])?[pubSubID] == nil,
+          reopenedRouting.runtimeReconciliationRequired else {
+      throw Failure(message: "interrupted routing edit did not restore pre-edit routing checkpoint on relaunch")
+    }
+    pubManager.resumeSave()
+    _ = try await routingEdit.value
+    // Register another subscription with a provider-owned routing profile, assign it to pubSubID,
+    // and delete the provider subscription while connected: performRoutingMutation must reuse the
+    // outer deletion transaction instead of throwing invalidState.
+    pubStore.publishRefresh = { candidate in
+      _ = try pubStore.beginPublication(candidate); try pubStore.finishPublication(candidate)
+    }
+    let providerSubID = try pubStore.registerProfiles("#hide-url: yes\nsocks://127.0.0.1:1089#ProviderOnly")
+    guard providerSubID != pubSubID else { throw Failure(message: "provider routing fixture did not create a distinct subscription") }
+    _ = try await pubStore.refresh(id: providerSubID)
+    // Re-bind publishRefresh to raceController cleanly (raceController already owns pubStore).
+    _ = try await raceMessenger.call("state")
+    try pubStore.routing.importProvider(pubRoutingContent, subscriptionID: providerSubID)
+    let providerProfileID = (pubStore.routing.snapshot()["assignments"] as? [String: String])?[providerSubID] ?? ""
+    guard !providerProfileID.isEmpty else { throw Failure(message: "provider routing fixture") }
+    _ = try await raceMessenger.call("assignRoutingProfile", arguments: ["subscriptionId": pubSubID, "profileId": providerProfileID])
+    let planWithProviderRoute = (pubManager.protocolConfiguration as! NETunnelProviderProtocol).providerConfiguration?["planPayload"] as? Data
+    _ = try await raceMessenger.call("deleteSubscription", arguments: ["id": providerSubID])
+    let planAfterDelete = (pubManager.protocolConfiguration as! NETunnelProviderProtocol).providerConfiguration?["planPayload"] as? Data
+    guard !pubStore.publicationInProgress, !pubStore.runtimeReconciliationRequired,
+          pubStore.selectedNodeID() == pubSelected,
+          planAfterDelete != planWithProviderRoute,
+          (pubStore.routing.snapshot()["assignments"] as? [String: String])?[pubSubID] == nil else {
+      throw Failure(message: "deleteSubscription failed to synchronize shared provider routing")
+    }
     print("PASS plan switches/refreshes handle bridge loss safely (kill switch preserved, refresh rollback, durable reconciliation)")
   }
 
@@ -2832,6 +3004,7 @@ struct NativeControlChecks {
 
 final class SwitchManager: NETunnelProviderManager {
   let fixtureSession = SwitchSession()
+  var failNextSave = false
   var pauseSave = false
   var pendingSave: ((Error?) -> Void)?
   init(plan: Data) {
@@ -2845,6 +3018,7 @@ final class SwitchManager: NETunnelProviderManager {
   required init?(coder: NSCoder) { fatalError("unused fixture initializer") }
   override var connection: NEVPNConnection { fixtureSession }
   override func saveToPreferences(completionHandler: ((Error?) -> Void)? = nil) {
+    if failNextSave { failNextSave = false; completionHandler?(NSError(domain: NEVPNErrorDomain, code: 5)); return }
     if pauseSave { pendingSave = completionHandler; pauseSave = false }
     else { completionHandler?(nil) }
   }

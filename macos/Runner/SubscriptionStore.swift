@@ -800,6 +800,24 @@ final class SubscriptionStore {
     transaction = nil
   }
 
+  func beginRoutingPublication(checkpoint: Data? = nil) throws {
+    guard transaction == nil, !publicationRecoveryRequired, !runtimeReconciliationRequired else {
+      throw SubscriptionError.invalidState
+    }
+    let marker = RefreshTransaction(schemaVersion: 1,
+      subscriptions: try JSONEncoder().encode(catalog), routing: try checkpoint ?? routing.checkpoint(),
+      subscriptionID: "", approvedChain: [], candidateSecretRefs: [],
+      catalogReplacement: true, selection: false)
+    try JSONEncoder().encode(marker).write(to: transactionURL, options: [.atomic])
+    transaction = marker
+  }
+
+  func finishRoutingPublication() throws {
+    guard transaction != nil, transaction?.selection != true else { throw SubscriptionError.invalidState }
+    try FileManager.default.removeItem(at: transactionURL)
+    transaction = nil
+  }
+
   func commitSelection(nodeID: String) throws {
     _ = try outboundRef(nodeID: nodeID)
     let previous = catalog.selectedNodeID

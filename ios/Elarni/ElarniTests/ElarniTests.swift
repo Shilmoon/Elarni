@@ -1065,6 +1065,41 @@ final class ElarniTests: XCTestCase {
     XCTAssertEqual(tunnel.session.stops, stopsBefore)
     XCTAssertTrue(IOSVPNController.keptPreviousPlan(AutomationFailure.unsupportedPolicy))
 
+    // 2c. Failed state query during non-live automatic replacePlan (with kill switch OFF)
+    // preserves known bridgeLost and never assumes healthy when state query fails.
+    try await model.saveSettings(noKillSwitch)
+    let startsBefore2c = tunnel.session.starts
+    let stopsBefore2c = tunnel.session.stops
+    tunnel.session.bridgeLost = true
+    tunnel.session.providerState = "protectedFailure"
+    tunnel.session.fixtureStatus = .connected
+    try await model.vpn.refreshProvider()
+    XCTAssertTrue(model.vpn.bridgeLost)
+    tunnel.session.failStateQuery = true
+    do {
+      try await model.vpn.replacePlan(nonLivePlan, settings: noKillSwitch, automatic: true, allowBridgeRestart: { false })
+      XCTFail("replacePlan forgot known bridgeLost when refreshProvider failed")
+    } catch {
+      XCTAssertEqual(error as? IOSAppError, .bridgeLost)
+    }
+    XCTAssertEqual(tunnel.session.starts, startsBefore2c)
+    XCTAssertEqual(tunnel.session.stops, stopsBefore2c)
+    tunnel.session.failStateQuery = false
+    tunnel.session.bridgeLost = false
+    tunnel.session.providerState = "connected"
+    try await model.vpn.refreshProvider()
+    XCTAssertFalse(model.vpn.bridgeLost)
+    tunnel.session.failStateQuery = true
+    do {
+      try await model.vpn.replacePlan(nonLivePlan, settings: noKillSwitch, automatic: true, allowBridgeRestart: { true })
+      XCTFail("replacePlan proceeded automatically when refreshProvider failed")
+    } catch {
+      XCTAssertEqual(error as? AutomationFailure, .indeterminate)
+    }
+    tunnel.session.failStateQuery = false
+    XCTAssertEqual(tunnel.session.starts, startsBefore2c)
+    XCTAssertEqual(tunnel.session.stops, stopsBefore2c)
+
     // 3. Rollback preserves a path even when candidate spent the last automatic restart slot:
     // with kill switch off, pre-spend 1/2 slot, let candidate spend slot 2/2 and fail verification,
     // and verify rollback still full-restarts back to `first` and finishes reconciliation.
@@ -1072,7 +1107,6 @@ final class ElarniTests: XCTestCase {
     tunnel.session.providerState = "connected"
     tunnel.session.fixtureStatus = .connected
     try await model.vpn.refreshProvider()
-    try await model.saveSettings(noKillSwitch)
     model.resetBridgeRestarts()
     XCTAssertTrue(model.takeAutoBridgeRestart())
     let startsBeforeRollback = tunnel.session.starts
@@ -2312,6 +2346,7 @@ private final class FixtureSession: NETunnelProviderSession {
   var bridgeLost = false
   var switchBridgeLost = false
   var alwaysSwitchBridgeLost = false
+  var failStateQuery = false
   var reply = "switched"
   var liveness: String?
   var switches = 0
@@ -2330,6 +2365,10 @@ private final class FixtureSession: NETunnelProviderSession {
   }
   override func stopVPNTunnel() { stops += 1; fixtureStatus = .disconnected }
   override func sendProviderMessage(_ messageData: Data, responseHandler: ((Data?) -> Void)? = nil) throws {
+    if failStateQuery && messageData == Data("state".utf8) {
+      responseHandler?(nil)
+      return
+    }
     var response: [String: Any] = [
       "state": providerState,
       "bridgeLost": bridgeLost,

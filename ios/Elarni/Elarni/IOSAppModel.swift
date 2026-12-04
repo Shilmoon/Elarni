@@ -1510,8 +1510,8 @@ final class IOSAppModel {
           try store.finishRuntimeReconciliation()
           throw AutomationFailure.providerFailure
         }
-        if error as? AutomationFailure == .unsupportedPolicy, vpn.savedPlan == previous {
-          // Kill switch disallowed a non-live automatic restart before mutating the tunnel.
+        if IOSVPNController.keptPreviousPlan(error), vpn.savedPlan == previous {
+          // Candidate was refused before mutating the running tunnel or saved plan.
           try store.finishRuntimeReconciliation()
           throw error
         }
