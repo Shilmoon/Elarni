@@ -8,7 +8,6 @@ import (
 	"encoding/binary"
 	"hash/fnv"
 	"io"
-	"math"
 
 	"github.com/xtls/xray-core/common"
 	"github.com/xtls/xray-core/common/bitmask"
@@ -268,12 +267,12 @@ func (c *ClientSession) DecodeResponseBody(request *protocol.RequestHeader, read
 
 func GenerateChunkNonce(nonce []byte, size uint32) crypto.BytesGenerator {
 	c := append([]byte(nil), nonce...)
-	count := uint32(0)
+	count := uint16(0)
 	return func() []byte {
-		if count > math.MaxUint16 || len(c) < 2 || int(size) > len(c) {
+		if len(c) < 2 || int(size) > len(c) {
 			return nil
 		}
-		binary.BigEndian.PutUint16(c, uint16(count))
+		binary.BigEndian.PutUint16(c, count)
 		count++
 		return c[:size]
 	}

@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"crypto/tls"
 	"math/big"
+	"reflect"
 	"slices"
 	"sync"
 	"sync/atomic"
@@ -90,74 +91,9 @@ func Server(c net.Conn, config *tls.Config) net.Conn {
 type UConn struct {
 	*utls.UConn
 	suppressCloseNotify atomic.Bool
-
-	policyErr             error
-	minVersion            uint16
-	maxVersion            uint16
-	cipherSuites          []uint16
-	needsRandomizedFilter bool
-	filterMu              sync.Mutex
-	filtered              bool
 }
 
 var _ Interface = (*UConn)(nil)
-
-func (c *UConn) preparePolicy() error {
-	if c.policyErr != nil {
-		return c.policyErr
-	}
-	if !c.needsRandomizedFilter {
-		return nil
-	}
-	c.filterMu.Lock()
-	defer c.filterMu.Unlock()
-	if c.filtered {
-		return nil
-	}
-	if err := c.UConn.BuildHandshakeStateWithoutSession(); err != nil {
-		return err
-	}
-	lo, hi, err := effectiveTLSVersionRange(c.minVersion, c.maxVersion)
-	if err != nil {
-		return err
-	}
-	c.Extensions = filterUTLSExtensionsForPolicy(c.Extensions, lo, hi)
-	filteredSuites, err := filterUTLSCipherSuitesForPolicy(c.HandshakeState.Hello.CipherSuites, lo, hi, c.cipherSuites)
-	if err != nil {
-		return err
-	}
-	c.HandshakeState.Hello.CipherSuites = filteredSuites
-	if err := c.UConn.SetTLSVers(lo, hi, c.Extensions); err != nil {
-		return err
-	}
-	c.filtered = true
-	return nil
-}
-
-func (c *UConn) Handshake() error {
-	return c.HandshakeContext(context.Background())
-}
-
-func (c *UConn) HandshakeContext(ctx context.Context) error {
-	if err := c.preparePolicy(); err != nil {
-		return err
-	}
-	return c.UConn.HandshakeContext(ctx)
-}
-
-func (c *UConn) Read(b []byte) (int, error) {
-	if err := c.preparePolicy(); err != nil {
-		return 0, err
-	}
-	return c.UConn.Read(b)
-}
-
-func (c *UConn) Write(b []byte) (int, error) {
-	if err := c.preparePolicy(); err != nil {
-		return 0, err
-	}
-	return c.UConn.Write(b)
-}
 
 func (c *UConn) SuppressCloseNotify() {
 	c.suppressCloseNotify.Store(true)
@@ -192,9 +128,6 @@ func (c *UConn) HandshakeContextServerName(ctx context.Context) string {
 // WebsocketHandshakeContext basically calls UConn.Handshake inside it but it will try
 // to build outer ALPN to `http/1.1` or `h2 http/1.1` (if manually specified for camouflage)
 func (c *UConn) WebsocketHandshakeContext(ctx context.Context) error {
-	if err := c.preparePolicy(); err != nil {
-		return err
-	}
 	configField := utils.AccessField[*utls.Config](c, "config")
 	if configField == nil || *configField == nil {
 		return errors.New("failed to access uTLS config")
@@ -242,6 +175,42 @@ func (c *UConn) NegotiatedProtocol() string {
 
 var globalUTLSSessionCache = utls.NewLRUClientSessionCache(128)
 
+type customUTLSCacheKey struct {
+	cache    tls.ClientSessionCache
+	insecure bool
+}
+
+var (
+	customUTLSCachesMu   sync.Mutex
+	customUTLSCaches     = make(map[customUTLSCacheKey]utls.ClientSessionCache)
+	customUTLSCacheOrder []customUTLSCacheKey
+)
+
+func getCustomUTLSSessionCache(cache tls.ClientSessionCache, insecure bool) utls.ClientSessionCache {
+	if t := reflect.TypeOf(cache); t == nil || !t.Comparable() {
+		return utls.NewLRUClientSessionCache(64)
+	}
+	key := customUTLSCacheKey{cache: cache, insecure: insecure}
+	customUTLSCachesMu.Lock()
+	defer customUTLSCachesMu.Unlock()
+	if existing, ok := customUTLSCaches[key]; ok {
+		if idx := slices.Index(customUTLSCacheOrder, key); idx >= 0 && idx != len(customUTLSCacheOrder)-1 {
+			copy(customUTLSCacheOrder[idx:], customUTLSCacheOrder[idx+1:])
+			customUTLSCacheOrder[len(customUTLSCacheOrder)-1] = key
+		}
+		return existing
+	}
+	if len(customUTLSCaches) >= maxPolicySessionCaches && len(customUTLSCacheOrder) > 0 {
+		evict := customUTLSCacheOrder[0]
+		customUTLSCacheOrder = customUTLSCacheOrder[1:]
+		delete(customUTLSCaches, evict)
+	}
+	created := utls.NewLRUClientSessionCache(64)
+	customUTLSCaches[key] = created
+	customUTLSCacheOrder = append(customUTLSCacheOrder, key)
+	return created
+}
+
 func convertUTLSConnectionState(s utls.ConnectionState) tls.ConnectionState {
 	var state tls.ConnectionState
 	state.HandshakeComplete = s.HandshakeComplete
@@ -263,172 +232,13 @@ func (c *UConn) ConnectionState() tls.ConnectionState {
 	return convertUTLSConnectionState(c.UConn.ConnectionState())
 }
 
-func isUTLSGREASE(v uint16) bool {
-	return (v&0x0f0f) == 0x0a0a && (v>>8) == (v&0xff)
-}
-
-func isTLS13CipherSuite(v uint16) bool {
-	return v >= 0x1301 && v <= 0x1305
-}
-
-func effectiveTLSVersionRange(minV, maxV uint16) (uint16, uint16, error) {
-	lo := minV
-	if lo == 0 {
-		lo = tls.VersionTLS10
-	}
-	hi := maxV
-	if hi == 0 {
-		hi = tls.VersionTLS13
-	}
-	if lo < tls.VersionTLS10 {
-		lo = tls.VersionTLS10
-	}
-	if hi > tls.VersionTLS13 {
-		hi = tls.VersionTLS13
-	}
-	if lo > hi {
-		return 0, 0, errors.New("tls: configured minVersion exceeds maxVersion")
-	}
-	return lo, hi, nil
-}
-
-func allowedTLSVersionsDesc(lo, hi uint16) []uint16 {
-	all := []uint16{tls.VersionTLS13, tls.VersionTLS12, tls.VersionTLS11, tls.VersionTLS10}
-	out := make([]uint16, 0, len(all))
-	for _, v := range all {
-		if v >= lo && v <= hi {
-			out = append(out, v)
-		}
-	}
-	return out
-}
-
-func filterUTLSExtensionsForPolicy(exts []utls.TLSExtension, lo, hi uint16) []utls.TLSExtension {
-	out := make([]utls.TLSExtension, 0, len(exts))
-	hasSupportedVersions := false
-	for _, ext := range exts {
-		if hi < tls.VersionTLS13 {
-			switch ext.(type) {
-			case *utls.KeyShareExtension, *utls.PSKKeyExchangeModesExtension, utls.PreSharedKeyExtension:
-				continue
-			}
-		}
-		if sv, ok := ext.(*utls.SupportedVersionsExtension); ok {
-			hasSupportedVersions = true
-			filtered := make([]uint16, 0, len(sv.Versions))
-			realCount := 0
-			for _, v := range sv.Versions {
-				if isUTLSGREASE(v) {
-					filtered = append(filtered, v)
-					continue
-				}
-				if v >= lo && v <= hi {
-					filtered = append(filtered, v)
-					realCount++
-				}
-			}
-			if realCount == 0 {
-				filtered = append(filtered, allowedTLSVersionsDesc(lo, hi)...)
-			}
-			sv.Versions = filtered
-		}
-		out = append(out, ext)
-	}
-	if !hasSupportedVersions && hi >= tls.VersionTLS13 {
-		out = append(out, &utls.SupportedVersionsExtension{Versions: allowedTLSVersionsDesc(lo, hi)})
-	}
-	return out
-}
-
-func filterUTLSCipherSuitesForPolicy(suites []uint16, lo, hi uint16, allowedSuites []uint16) ([]uint16, error) {
-	out := make([]uint16, 0, len(suites)+len(allowedSuites))
-	realTLS12 := 0
-	realTotal := 0
-	for _, s := range suites {
-		if isUTLSGREASE(s) {
-			out = append(out, s)
-			continue
-		}
-		if isTLS13CipherSuite(s) {
-			if hi >= tls.VersionTLS13 {
-				out = append(out, s)
-				realTotal++
-			}
-			continue
-		}
-		if lo >= tls.VersionTLS13 {
-			continue
-		}
-		if len(allowedSuites) > 0 && !slices.Contains(allowedSuites, s) {
-			continue
-		}
-		out = append(out, s)
-		realTLS12++
-		realTotal++
-	}
-	if lo < tls.VersionTLS13 && len(allowedSuites) > 0 && realTLS12 == 0 {
-		for _, s := range allowedSuites {
-			if !isTLS13CipherSuite(s) && !slices.Contains(out, s) {
-				out = append(out, s)
-				realTLS12++
-				realTotal++
-			}
-		}
-	}
-	if realTotal == 0 {
-		return nil, errors.New("tls: no cipher suites remain after applying configured policy")
-	}
-	return out, nil
-}
-
-func newUTLSClientConn(c net.Conn, config *tls.Config, fingerprint utls.ClientHelloID) (*utls.UConn, bool, error) {
-	ucfg := copyConfig(config)
-	hasPolicy := config != nil && (config.MinVersion != 0 || config.MaxVersion != 0 || len(config.CipherSuites) > 0)
-	if !hasPolicy || fingerprint == utls.HelloGolang || fingerprint == utls.HelloCustom {
-		return utls.UClient(c, ucfg, fingerprint), false, nil
-	}
-	lo, hi, err := effectiveTLSVersionRange(config.MinVersion, config.MaxVersion)
-	if err != nil {
-		return utls.UClient(c, ucfg, fingerprint), false, err
-	}
-	spec, err := utls.UTLSIdToSpec(fingerprint)
-	if err != nil {
-		// Randomized presets do not have a static spec; filter after BuildHandshakeStateWithoutSession.
-		return utls.UClient(c, ucfg, fingerprint), true, nil
-	}
-	spec.TLSVersMin = lo
-	spec.TLSVersMax = hi
-	spec.Extensions = filterUTLSExtensionsForPolicy(spec.Extensions, lo, hi)
-	spec.CipherSuites, err = filterUTLSCipherSuitesForPolicy(spec.CipherSuites, lo, hi, config.CipherSuites)
-	if err != nil {
-		return utls.UClient(c, ucfg, fingerprint), false, err
-	}
-	ucfg.PreferSkipResumptionOnNilExtension = true
-	utlsConn := utls.UClient(c, ucfg, utls.HelloCustom)
-	if err := utlsConn.ApplyPreset(&spec); err != nil {
-		return utlsConn, false, err
-	}
-	return utlsConn, false, nil
-}
-
 func UClient(c net.Conn, config *tls.Config, fingerprint *utls.ClientHelloID) net.Conn {
-	utlsConn, needsRandFilter, policyErr := newUTLSClientConn(c, config, *fingerprint)
-	uc := &UConn{
-		UConn:                 utlsConn,
-		policyErr:             policyErr,
-		needsRandomizedFilter: needsRandFilter,
-	}
-	if config != nil {
-		uc.minVersion = config.MinVersion
-		uc.maxVersion = config.MaxVersion
-		uc.cipherSuites = slices.Clone(config.CipherSuites)
-	}
-	return uc
+	utlsConn := utls.UClient(c, copyConfig(config), *fingerprint)
+	return &UConn{UConn: utlsConn}
 }
 
 func GeneraticUClient(c net.Conn, config *tls.Config) *utls.UConn {
-	utlsConn, _, _ := newUTLSClientConn(c, config, utls.HelloChrome_Auto)
-	return utlsConn
+	return utls.UClient(c, copyConfig(config), utls.HelloChrome_Auto)
 }
 
 func copyConfig(c *tls.Config) *utls.Config {
@@ -454,8 +264,8 @@ func copyConfig(c *tls.Config) *utls.Config {
 			if c.ClientSessionCache == globalSessionCache && !c.InsecureSkipVerify {
 				config.ClientSessionCache = globalUTLSSessionCache
 			} else {
-				// Isolate non-global / custom-auth session caches so tickets never cross policies.
-				config.ClientSessionCache = utls.NewLRUClientSessionCache(64)
+				// Keep per-cache uTLS resumption working across dials without sharing across auth policies.
+				config.ClientSessionCache = getCustomUTLSSessionCache(c.ClientSessionCache, c.InsecureSkipVerify)
 			}
 		}
 	}

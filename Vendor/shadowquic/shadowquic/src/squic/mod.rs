@@ -512,16 +512,25 @@ impl IDStore {
         owner: u64,
         val: (Arc<dyn UdpSend>, SocksAddr),
     ) -> SResult<()> {
+        enum GuardState {
+            Disarmed,
+            Claimed,
+            Promoted,
+        }
         struct ClaimGuard<'a> {
             store: &'a IDStore,
             id: u16,
             owner: u64,
-            armed: bool,
+            state: GuardState,
         }
         impl Drop for ClaimGuard<'_> {
             fn drop(&mut self) {
-                if self.armed {
-                    self.store.release_claim(self.id, self.owner);
+                match self.state {
+                    GuardState::Disarmed => {}
+                    GuardState::Claimed => self.store.release_claim(self.id, self.owner),
+                    GuardState::Promoted => {
+                        self.store.remove_owned([self.id], self.owner);
+                    }
                 }
             }
         }
@@ -533,13 +542,13 @@ impl IDStore {
             store: self,
             id,
             owner,
-            armed: false,
+            state: GuardState::Disarmed,
         };
         for round in 0..=MAX_PRELUDE_ROUNDS {
             enum Action {
                 AlreadyOwned,
                 Drain(Vec<Bytes>),
-                Promoted(Option<Sender<()>>),
+                Promoted(Option<Sender<()>>, Vec<Bytes>),
             }
 
             let action = {
@@ -552,7 +561,7 @@ impl IDStore {
                 match h.get_mut(&id) {
                     Some(Ok(existing)) => {
                         if existing.owner == owner {
-                            claim_guard.armed = false;
+                            claim_guard.state = GuardState::Disarmed;
                             Action::AlreadyOwned
                         } else {
                             error!(
@@ -581,7 +590,7 @@ impl IDStore {
                             && !pending.expired()
                         {
                             pending.claiming_owner = Some(owner);
-                            claim_guard.armed = true;
+                            claim_guard.state = GuardState::Claimed;
                             let batch = std::mem::take(&mut pending.buffer);
                             self.release_pending(batch.len());
                             Action::Drain(batch)
@@ -596,13 +605,17 @@ impl IDStore {
                                     val: val.clone(),
                                 }),
                             );
-                            claim_guard.armed = false;
                             match prev {
                                 Ok(_) => unreachable!("checked pending"),
                                 Err(n) => {
                                     self.release_pending(n.buffer.len());
-                                    let (notify, _overflow) = n.into_fresh_buffer();
-                                    Action::Promoted(Some(notify))
+                                    let (notify, overflow) = n.into_fresh_buffer();
+                                    claim_guard.state = if overflow.is_empty() {
+                                        GuardState::Disarmed
+                                    } else {
+                                        GuardState::Promoted
+                                    };
+                                    Action::Promoted(Some(notify), overflow)
                                 }
                             }
                         }
@@ -615,8 +628,8 @@ impl IDStore {
                                 val: val.clone(),
                             }),
                         );
-                        claim_guard.armed = false;
-                        Action::Promoted(None)
+                        claim_guard.state = GuardState::Disarmed;
+                        Action::Promoted(None, Vec::new())
                     }
                 }
             };
@@ -629,7 +642,14 @@ impl IDStore {
                         socket.send_to(bytes, addr.clone()).await?;
                     }
                 }
-                Action::Promoted(notify) => {
+                Action::Promoted(notify, overflow) => {
+                    if !overflow.is_empty() {
+                        let (socket, addr) = &val;
+                        for bytes in overflow {
+                            socket.send_to(bytes, addr.clone()).await?;
+                        }
+                        claim_guard.state = GuardState::Disarmed;
+                    }
                     if let Some(notify) = notify {
                         notify.send(()).unwrap_or_else(|_| {
                             debug!(

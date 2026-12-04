@@ -201,6 +201,7 @@ impl Default for ShadowQuicClientCfg {
     fn default() -> Self {
         Self {
             half_close_timeout: crate::config::default_half_close_timeout(),
+            connect_timeout: None,
             max_concurrent_bidi_streams: crate::config::default_outbound_max_streams(),
             max_concurrent_uni_streams: crate::config::default_outbound_max_streams(),
             stream_receive_window: crate::config::default_stream_receive_window(),
@@ -355,6 +356,12 @@ pub struct ShadowQuicClientCfg {
     #[serde(default = "default_half_close_timeout")]
     pub half_close_timeout: u64,
 
+    /// Maximum time in milliseconds to wait for DNS resolution and the QUIC/JLS
+    /// handshake when establishing a connection. Left unset (or zero), derived
+    /// from the transport idle/keep-alive window (default 30 seconds).
+    #[serde(default)]
+    pub connect_timeout: Option<u64>,
+
     /// Streams the peer may hold open concurrently. Each proxied request and
     /// each UDP association holds one for its whole lifetime, so this is also
     /// the ceiling on concurrent sessions over a single connection; a peer that
@@ -460,5 +467,17 @@ mod tests {
                 "server accepted {value}"
             );
         }
+    }
+
+    #[test]
+    fn connect_timeout_defaults_to_none_and_parses_optional_milliseconds() {
+        assert_eq!(ShadowQuicClientCfg::default().connect_timeout, None);
+
+        let default_client: ShadowQuicClientCfg = serde_saphyr::from_str(CLIENT).unwrap();
+        assert_eq!(default_client.connect_timeout, None);
+
+        let custom_client: ShadowQuicClientCfg =
+            serde_saphyr::from_str(&format!("{CLIENT}connect-timeout: 45000\n")).unwrap();
+        assert_eq!(custom_client.connect_timeout, Some(45_000));
     }
 }

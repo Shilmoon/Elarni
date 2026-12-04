@@ -141,7 +141,7 @@ func (c *udpCustomClientConn) WriteTo(p []byte, addr net.Addr) (n int, err error
 	}
 	if len(evaluated) > len(b) || len(p) > len(b)-len(evaluated) {
 		errors.LogError(context.Background(), "[mask] drop packet to ", addr, " with size ", len(p), " > packet too large")
-		return 0, errors.New("udp custom packet too large: ", len(evaluated)+len(p), " > ", len(b))
+		return 0, nil
 	}
 	c.header.state.set(udpStateKey(addr), ctx.vars)
 	copy(b, evaluated)
@@ -282,7 +282,7 @@ func (c *udpCustomServerConn) WriteTo(p []byte, addr net.Addr) (n int, err error
 	}
 	if len(evaluated) > len(b) || len(p) > len(b)-len(evaluated) {
 		errors.LogError(context.Background(), "[mask] drop packet to ", addr, " with size ", len(p), " > packet too large")
-		return 0, errors.New("udp custom packet too large: ", len(evaluated)+len(p), " > ", len(b))
+		return 0, nil
 	}
 	c.header.state.set(udpStateKey(addr), ctx.vars)
 	copy(b, evaluated)

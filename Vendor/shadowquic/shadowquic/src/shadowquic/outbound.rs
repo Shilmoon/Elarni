@@ -22,7 +22,16 @@ use crate::squic::{SQConn, handle_udp_packet_recv};
 
 pub type ShadowQuicConn = SQConn<<EndClient as QuicClient>::C>;
 
-const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+/// Matches Quinn's default `max_idle_timeout` (30 s) so slow or lossy censored links
+/// get the full QUIC handshake window when `connect_timeout` is not explicitly configured.
+const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
+
+fn connect_timeout_for(cfg: &ShadowQuicClientCfg) -> Duration {
+    match cfg.connect_timeout {
+        Some(ms) if ms > 0 => Duration::from_millis(ms),
+        _ => DEFAULT_CONNECT_TIMEOUT.max(Duration::from_millis(u64::from(cfg.keep_alive_interval))),
+    }
+}
 
 #[derive(Clone)]
 enum ConnectState {
@@ -148,6 +157,7 @@ impl ShadowQuicClient {
                 let (tx, rx) = watch::channel(ConnectState::Pending);
                 *in_flight = Some(rx.clone());
                 let config = self.config.clone();
+                let connect_timeout = connect_timeout_for(&config);
                 let quic_end = self.quic_end.clone();
                 let addr_resolver = self.addr_resolver.clone();
                 let socket_factory = self.socket_factory.clone();
@@ -156,7 +166,7 @@ impl ShadowQuicClient {
                 tokio::spawn(
                     async move {
                         let result = tokio::time::timeout(
-                            CONNECT_TIMEOUT,
+                            connect_timeout,
                             Self::connect_once(config, quic_end, addr_resolver, socket_factory),
                         )
                         .await;
@@ -279,7 +289,7 @@ impl UserManager for ShadowQuicClient {
 impl Outbound for ShadowQuicClient {
     #[instrument(name = "outbound", skip_all, fields(tag = %self.config.tag))]
     async fn handle(&self, req: crate::ProxyRequest) -> Result<(), crate::error::SError> {
-        let conn = tokio::time::timeout(std::time::Duration::from_secs(10), self.prepare_conn())
+        let conn = tokio::time::timeout(connect_timeout_for(&self.config), self.prepare_conn())
             .await
             .map_err(std::io::Error::from)??;
 
@@ -371,5 +381,72 @@ mod tests {
         };
         assert!(err2.to_string().contains("sentinel-socket-error"));
         assert_eq!(calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn connect_timeout_derives_from_transport_and_honors_config_override() {
+        let default_cfg = ShadowQuicClientCfg::default();
+        assert_eq!(connect_timeout_for(&default_cfg), Duration::from_secs(30));
+
+        let keep_alive_cfg = ShadowQuicClientCfg {
+            keep_alive_interval: 45_000,
+            ..Default::default()
+        };
+        assert_eq!(
+            connect_timeout_for(&keep_alive_cfg),
+            Duration::from_secs(45)
+        );
+
+        let override_cfg = ShadowQuicClientCfg {
+            connect_timeout: Some(12_500),
+            keep_alive_interval: 45_000,
+            ..Default::default()
+        };
+        assert_eq!(
+            connect_timeout_for(&override_cfg),
+            Duration::from_millis(12_500)
+        );
+
+        let zero_override_cfg = ShadowQuicClientCfg {
+            connect_timeout: Some(0),
+            ..Default::default()
+        };
+        assert_eq!(
+            connect_timeout_for(&zero_override_cfg),
+            Duration::from_secs(30)
+        );
+    }
+
+    #[tokio::test]
+    async fn prepare_conn_respects_configured_connect_timeout() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let started = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+
+        let mut client = ShadowQuicClient::new(
+            ShadowQuicClientCfg {
+                addr: "127.0.0.1:443".to_owned(),
+                server_name: "localhost".to_owned(),
+                connect_timeout: Some(50),
+                ..Default::default()
+            },
+            Arc::new(ResolverManager::new()),
+        );
+        client.socket_factory = Arc::new(BlockingSocketFactory {
+            calls,
+            started,
+            release,
+        });
+
+        let start = std::time::Instant::now();
+        let err = match client.prepare_conn().await {
+            Ok(_) => panic!("expected configured connect_timeout to abort stalled handshake"),
+            Err(err) => err,
+        };
+        assert!(
+            err.to_string().contains("timed out"),
+            "unexpected error: {err}"
+        );
+        assert!(start.elapsed() < Duration::from_secs(2));
     }
 }

@@ -17,13 +17,14 @@ import (
 	"github.com/xtls/xray-core/proxy/vmess"
 )
 
-func TestGenerateChunkNonceStopsBeforeUint16Wrap(t *testing.T) {
+func TestGenerateChunkNonceWrapsUint16CounterAndGuardsShortInput(t *testing.T) {
 	base := make([]byte, 12)
 	for i := range base {
 		base[i] = byte(i + 1)
 	}
 	gen := GenerateChunkNonce(base, 12)
 
+	var first [12]byte
 	seen := make(map[[12]byte]struct{}, 65536)
 	for i := 0; i < 65536; i++ {
 		iv := gen()
@@ -32,13 +33,26 @@ func TestGenerateChunkNonceStopsBeforeUint16Wrap(t *testing.T) {
 		}
 		var key [12]byte
 		copy(key[:], iv)
+		if i == 0 {
+			first = key
+		}
 		if _, dup := seen[key]; dup {
 			t.Fatalf("duplicate nonce at count %d", i)
 		}
 		seen[key] = struct{}{}
 	}
-	if iv := gen(); iv != nil {
-		t.Fatalf("expected nil after 65536 nonces, got %x", iv)
+	// Stock VMess AEAD wraps the 16-bit chunk counter so long-lived streams (>65536 chunks / ~512 MiB) stay alive.
+	wrapped := gen()
+	if len(wrapped) != 12 || !bytes.Equal(wrapped, first[:]) {
+		t.Fatalf("nonce 65536 = %x, want wrap to %x", wrapped, first[:])
+	}
+
+	// Defensive bounds checks prevent panics on malformed/short nonce inputs.
+	if iv := GenerateChunkNonce([]byte{0x01}, 12)(); iv != nil {
+		t.Fatalf("expected nil for <2 byte nonce, got %x", iv)
+	}
+	if iv := GenerateChunkNonce(make([]byte, 4), 12)(); iv != nil {
+		t.Fatalf("expected nil when size > len(nonce), got %x", iv)
 	}
 }
 

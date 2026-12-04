@@ -696,3 +696,105 @@ async fn framed_udp_packet_concurrent_frames_against_blocked_udp_sink_no_deadloc
     assert_eq!(conn.uni_inflight_budget.available_permits(), 128);
     h.abort();
 }
+
+struct ReentrantFeedingUdpSend {
+    store: IDStore<(AnyUdpSend, SocksAddr)>,
+    id: u16,
+    remaining_feeds: AtomicUsize,
+    fail_on_call: Option<usize>,
+    calls: AtomicUsize,
+    received: Arc<std::sync::Mutex<Vec<Bytes>>>,
+}
+
+#[async_trait]
+impl UdpSend for ReentrantFeedingUdpSend {
+    async fn send_to(&self, buf: Bytes, _addr: SocksAddr) -> Result<usize, SError> {
+        let call_idx = self.calls.fetch_add(1, Ordering::SeqCst);
+        if self.fail_on_call == Some(call_idx) {
+            return Err(SError::Io(std::io::Error::other(
+                "simulated overflow send failure",
+            )));
+        }
+        self.received.lock().unwrap().push(buf.clone());
+        // Feed another datagram while the prelude drain is running to force promotion with non-empty overflow.
+        if self
+            .remaining_feeds
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+            .is_ok()
+        {
+            let next_tag = (call_idx + 1) as u8;
+            let buffered = self
+                .store
+                .feed_datagram(self.id, Bytes::copy_from_slice(&[next_tag]))
+                .await?;
+            assert!(
+                buffered,
+                "expected datagram {next_tag} to buffer while slot is still pending"
+            );
+        }
+        Ok(buf.len())
+    }
+}
+
+#[tokio::test]
+async fn id_store_promotion_delivers_overflow_datagrams_and_rolls_back_on_error() {
+    // 1. Continuous arrivals across all MAX_PRELUDE_ROUNDS drains leave overflow on promotion;
+    // every single datagram must be delivered in order without dropping overflow.
+    let store: IDStore<(AnyUdpSend, SocksAddr)> = IDStore::default();
+    assert!(
+        store
+            .feed_datagram(88, Bytes::from_static(&[0]))
+            .await
+            .unwrap()
+    );
+    let received = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let sender = Arc::new(ReentrantFeedingUdpSend {
+        store: store.clone(),
+        id: 88,
+        // 4 re-entrant feeds: rounds 0, 1, 2, 3 each trigger one more packet so round 4 promotes with [4] in overflow.
+        remaining_feeds: AtomicUsize::new(4),
+        fail_on_call: None,
+        calls: AtomicUsize::new(0),
+        received: received.clone(),
+    });
+    let mut session = AssociateRecvSession::new(store.clone());
+    session
+        .store_socket(88, "1.1.1.1:53".parse().unwrap(), sender)
+        .await
+        .unwrap();
+
+    let got: Vec<u8> = received.lock().unwrap().iter().map(|b| b[0]).collect();
+    assert_eq!(
+        got,
+        vec![0, 1, 2, 3, 4],
+        "promotion dropped overflow datagrams"
+    );
+
+    // 2. If delivering an overflow datagram fails after promotion, the promoted slot is rolled back cleanly.
+    let store_err: IDStore<(AnyUdpSend, SocksAddr)> = IDStore::default();
+    assert!(
+        store_err
+            .feed_datagram(89, Bytes::from_static(&[0]))
+            .await
+            .unwrap()
+    );
+    let failing_overflow = Arc::new(ReentrantFeedingUdpSend {
+        store: store_err.clone(),
+        id: 89,
+        remaining_feeds: AtomicUsize::new(4),
+        // Call index 4 is the overflow packet delivered after promotion.
+        fail_on_call: Some(4),
+        calls: AtomicUsize::new(0),
+        received: Arc::new(std::sync::Mutex::new(Vec::new())),
+    });
+    let owner = store_err.next_owner();
+    let err = store_err
+        .store_socket_with_prelude(89, owner, (failing_overflow, "1.1.1.1:53".parse().unwrap()))
+        .await
+        .unwrap_err();
+    assert!(matches!(err, SError::Io(_)));
+    assert!(
+        !store_err.inner.read().unwrap().contains_key(&89),
+        "promoted slot leaked after overflow send_to failure"
+    );
+}

@@ -17,6 +17,9 @@ import (
 // may still complete.
 const openedSettle = time.Second
 
+// openedSleep waits between mover passes; tests replace it to synchronize without sleeping.
+var openedSleep = time.Sleep
+
 // movePass lets one mover pass run at a time: each hands keep the outside list it found, which
 // must not be replaced by the list of a pass that looked earlier.
 var movePass sync.Mutex
@@ -48,18 +51,22 @@ func tunnelPrefixes() []netip.Prefix {
 // into the tunnel are looked at, see xray.MoveOpenedConnectionsSince.
 func moveOpenedConnections(routed, cut func(netip.Addr) bool, keep func([]xnet.TCPConnection), since *xray.PerAppGate) {
 	tunnel := tunnelPrefixes()
+	gen := xray.CurrentTunnelGeneration()
 	passes := 1
 	if routed != nil {
 		passes = 2
 	}
 	for pass := range passes {
 		if pass > 0 {
-			time.Sleep(openedSettle)
+			openedSleep(openedSettle)
+		}
+		if !gen.Active() {
+			return
 		}
 		movePass.Lock()
-		reset, kept, outside := xray.MoveOpenedConnectionsSince(tunnel, routed, cut, since)
+		reset, kept, outside := xray.MoveOpenedConnectionsForGeneration(gen, tunnel, routed, cut, since)
 		// A pass that could not tell leaves the list as it was.
-		if keep != nil && outside != nil {
+		if keep != nil && outside != nil && gen.Active() {
 			keep(outside)
 		}
 		movePass.Unlock()

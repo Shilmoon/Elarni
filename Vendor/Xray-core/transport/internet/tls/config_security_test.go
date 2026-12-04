@@ -11,6 +11,7 @@ import (
 	"encoding/pem"
 	"math/big"
 	gonet "net"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -226,7 +227,7 @@ func TestUTLSResumptionCannotBypassChangedPinOrVerifyByName(t *testing.T) {
 		}
 	}()
 
-	dialWithProfile := func(cfg *Config) error {
+	dialWithProfile := func(cfg *Config) (bool, error) {
 		raw, err := gonet.Dial("tcp", ln.Addr().String())
 		if err != nil {
 			t.Fatal(err)
@@ -234,26 +235,30 @@ func TestUTLSResumptionCannotBypassChangedPinOrVerifyByName(t *testing.T) {
 		defer raw.Close()
 		_ = raw.SetDeadline(time.Now().Add(3 * time.Second))
 
-		uconn := UClient(raw, cfg.GetTLSConfig(), &utls.HelloChrome_Auto).(*UConn)
+		// Use a PSK-capable uTLS preset so TLS 1.3 resumption is genuinely active on the wire.
+		uconn := UClient(raw, cfg.GetTLSConfig(), &utls.HelloGolang).(*UConn)
 		if err := uconn.Handshake(); err != nil {
-			return err
+			return false, err
 		}
 		var b [1]byte
 		_, _ = uconn.Read(b[:])
-		return nil
+		return uconn.ConnectionState().DidResume, nil
 	}
 
 	caCertCfg := []*Certificate{{Usage: Certificate_AUTHORITY_VERIFY, Certificate: caPEM}}
 
-	// 1. Warm a session for loopback.test with resumption enabled (no pin).
+	// 1. Warm a session for loopback.test with resumption enabled (no pin), and confirm resumption works.
 	warmProfile := &Config{
 		ServerName:              "loopback.test",
 		Certificate:             caCertCfg,
 		DisableSystemRoot:       true,
 		EnableSessionResumption: true,
 	}
-	if err := dialWithProfile(warmProfile); err != nil {
+	if _, err := dialWithProfile(warmProfile); err != nil {
 		t.Fatalf("initial warming handshake failed: %v", err)
+	}
+	if resumed, err := dialWithProfile(warmProfile); err != nil || !resumed {
+		t.Fatalf("second warming handshake (resumed=%v, err=%v), expected resumed=true", resumed, err)
 	}
 
 	// 2. Profile with mismatching PinnedPeerCertSha256 MUST fail (no shared-cache resumption bypass).
@@ -264,7 +269,7 @@ func TestUTLSResumptionCannotBypassChangedPinOrVerifyByName(t *testing.T) {
 		EnableSessionResumption: true,
 		PinnedPeerCertSha256:    [][]byte{wrongPin},
 	}
-	if err := dialWithProfile(mismatchPinProfile); err == nil {
+	if _, err := dialWithProfile(mismatchPinProfile); err == nil {
 		t.Fatal("uTLS handshake bypassed mismatching PinnedPeerCertSha256 after warmed session")
 	}
 
@@ -276,7 +281,7 @@ func TestUTLSResumptionCannotBypassChangedPinOrVerifyByName(t *testing.T) {
 		EnableSessionResumption: true,
 		VerifyPeerCertByName:    []string{"other.invalid"},
 	}
-	if err := dialWithProfile(mismatchNameProfile); err == nil {
+	if _, err := dialWithProfile(mismatchNameProfile); err == nil {
 		t.Fatal("uTLS handshake bypassed mismatching VerifyPeerCertByName after warmed session")
 	}
 
@@ -288,24 +293,34 @@ func TestUTLSResumptionCannotBypassChangedPinOrVerifyByName(t *testing.T) {
 		EnableSessionResumption: true,
 		PinnedPeerCertSha256:    [][]byte{goodLeafPin[:]},
 	}
-	if err := dialWithProfile(goodPinProfile); err != nil {
+	if _, err := dialWithProfile(goodPinProfile); err != nil {
 		t.Fatalf("matching PinnedPeerCertSha256 failed unexpectedly: %v", err)
 	}
 }
 
-func TestUTLSFiltersClientHelloForDualStackServerAndCipherSuites(t *testing.T) {
+func TestUTLSPreservesBrowserClientHelloAndEnforcesPolicyPostHandshake(t *testing.T) {
 	_, caPEM, serverCert, _ := generateTestCAAndLeaf(t, "loopback.test")
 	roots := x509.NewCertPool()
 	if !roots.AppendCertsFromPEM(caPEM) {
 		t.Fatal("failed to add test CA")
 	}
 
-	runDial := func(srvCfg *tls.Config, clientCfg *tls.Config, fp *utls.ClientHelloID) (tls.ConnectionState, error) {
+	runDial := func(srvCfg *tls.Config, clientCfg *tls.Config, fp *utls.ClientHelloID) (*tls.ClientHelloInfo, tls.ConnectionState, error) {
 		ln, err := gonet.Listen("tcp", "127.0.0.1:0")
 		if err != nil {
 			t.Fatal(err)
 		}
 		defer ln.Close()
+
+		var seenHello *tls.ClientHelloInfo
+		wrappedSrv := srvCfg.Clone()
+		wrappedSrv.GetConfigForClient = func(chi *tls.ClientHelloInfo) (*tls.Config, error) {
+			seenHello = &tls.ClientHelloInfo{
+				CipherSuites:      slices.Clone(chi.CipherSuites),
+				SupportedVersions: slices.Clone(chi.SupportedVersions),
+			}
+			return nil, nil
+		}
 
 		serverDone := make(chan struct{})
 		go func() {
@@ -315,7 +330,7 @@ func TestUTLSFiltersClientHelloForDualStackServerAndCipherSuites(t *testing.T) {
 				return
 			}
 			defer conn.Close()
-			s := tls.Server(conn, srvCfg)
+			s := tls.Server(conn, wrappedSrv)
 			_ = s.SetDeadline(time.Now().Add(3 * time.Second))
 			_ = s.Handshake()
 		}()
@@ -331,50 +346,87 @@ func TestUTLSFiltersClientHelloForDualStackServerAndCipherSuites(t *testing.T) {
 		err = uconn.Handshake()
 		var state tls.ConnectionState
 		if err == nil {
-			cs := uconn.ConnectionState()
-			state = tls.ConnectionState{
-				Version:     cs.Version,
-				CipherSuite: cs.CipherSuite,
-			}
+			state = uconn.ConnectionState()
 		}
 		_ = raw.Close()
 		<-serverDone
-		return state, err
+		return seenHello, state, err
 	}
 
-	// 1. Dual-stack server offering BOTH TLS 1.2 and TLS 1.3; client caps MaxVersion at TLS 1.2.
-	// ClientHello must filter out TLS 1.3 so the server negotiates TLS 1.2 cleanly instead of selecting 1.3 and failing.
-	dualStackSrv := &tls.Config{
+	// 1. Configuring MinVersion TLS 1.3 MUST NOT alter the Chrome uTLS ClientHello fingerprint
+	// (TLS 1.2 cipher suites and supported versions remain identical to the unmodified preset).
+	tls13Srv := &tls.Config{
 		Certificates: []tls.Certificate{serverCert},
-		MinVersion:   tls.VersionTLS12,
+		MinVersion:   tls.VersionTLS13,
 		MaxVersion:   tls.VersionTLS13,
 	}
-	for _, fp := range []*utls.ClientHelloID{&utls.HelloChrome_Auto, &utls.HelloRandomized} {
-		state, err := runDial(dualStackSrv, &tls.Config{
-			ServerName: "loopback.test",
-			RootCAs:    roots,
-			MinVersion: tls.VersionTLS12,
-			MaxVersion: tls.VersionTLS12,
-		}, fp)
-		if err != nil {
-			t.Fatalf("fp=%v dual-stack server with client MaxVersion=TLS1.2 failed: %v", fp.Str(), err)
+	baseHello, _, err := runDial(tls13Srv, &tls.Config{
+		ServerName: "loopback.test",
+		RootCAs:    roots,
+	}, &utls.HelloChrome_Auto)
+	if err != nil {
+		t.Fatalf("baseline Chrome handshake failed: %v", err)
+	}
+	policyHello, state, err := runDial(tls13Srv, &tls.Config{
+		ServerName: "loopback.test",
+		RootCAs:    roots,
+		MinVersion: tls.VersionTLS13,
+	}, &utls.HelloChrome_Auto)
+	if err != nil {
+		t.Fatalf("TLS 1.3 Chrome handshake with MinVersion=TLS1.3 failed: %v", err)
+	}
+	if state.Version != tls.VersionTLS13 {
+		t.Fatalf("negotiated version %x, want TLS 1.3", state.Version)
+	}
+	if baseHello == nil || policyHello == nil {
+		t.Fatal("expected server to capture ClientHelloInfo")
+	}
+	// Strip randomized GREASE codepoints (0x?a?a) before comparing exact Chrome suite/version lists.
+	stripGREASE := func(vals []uint16) []uint16 {
+		out := make([]uint16, 0, len(vals))
+		for _, v := range vals {
+			if (v&0x0f0f) == 0x0a0a && (v>>8) == (v&0xff) {
+				continue
+			}
+			out = append(out, v)
 		}
-		if state.Version != tls.VersionTLS12 {
-			t.Fatalf("fp=%v negotiated version %x, want TLS 1.2 (%x)", fp.Str(), state.Version, tls.VersionTLS12)
-		}
+		return out
+	}
+	if !slices.Equal(stripGREASE(baseHello.CipherSuites), stripGREASE(policyHello.CipherSuites)) {
+		t.Fatalf("Chrome ClientHello CipherSuites altered by MinVersion policy:\nbase:   %x\npolicy: %x",
+			stripGREASE(baseHello.CipherSuites), stripGREASE(policyHello.CipherSuites))
+	}
+	if !slices.Equal(stripGREASE(baseHello.SupportedVersions), stripGREASE(policyHello.SupportedVersions)) {
+		t.Fatalf("Chrome ClientHello SupportedVersions altered by MinVersion policy:\nbase:   %x\npolicy: %x",
+			stripGREASE(baseHello.SupportedVersions), stripGREASE(policyHello.SupportedVersions))
 	}
 
-	// 2. TLS 1.2 server offering both AES-128-GCM and AES-256-GCM; client restricts CipherSuites to AES-256-GCM.
-	multiSuiteSrv := &tls.Config{
+	// 2. Post-handshake VerifyConnection fails closed when the server selects a disallowed TLS 1.2 cipher suite,
+	// while still preserving the browser ClientHello on the wire.
+	disallowedSuiteSrv := &tls.Config{
 		Certificates: []tls.Certificate{serverCert},
 		MinVersion:   tls.VersionTLS12,
 		MaxVersion:   tls.VersionTLS12,
-		CipherSuites: []uint16{
-			tls.TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256,
-			tls.TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384,
-		},
+		CipherSuites: []uint16{tls.TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256},
 	}
-	state, err := runDial(multiSuiteSrv, &tls.Config{
+	if _, _, err := runDial(disallowedSuiteSrv, &tls.Config{
+		ServerName:   "loopback.test",
+		RootCAs:      roots,
+		MinVersion:   tls.VersionTLS12,
+		MaxVersion:   tls.VersionTLS12,
+		CipherSuites: []uint16{tls.TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384},
+	}, &utls.HelloChrome_Auto); err == nil {
+		t.Fatal("expected post-handshake VerifyConnection to reject disallowed TLS 1.2 cipher suite")
+	}
+
+	// 3. When the server negotiates an allowed TLS 1.2 cipher suite, handshake succeeds cleanly.
+	allowedSuiteSrv := &tls.Config{
+		Certificates: []tls.Certificate{serverCert},
+		MinVersion:   tls.VersionTLS12,
+		MaxVersion:   tls.VersionTLS12,
+		CipherSuites: []uint16{tls.TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384},
+	}
+	_, allowedState, err := runDial(allowedSuiteSrv, &tls.Config{
 		ServerName:   "loopback.test",
 		RootCAs:      roots,
 		MinVersion:   tls.VersionTLS12,
@@ -382,9 +434,149 @@ func TestUTLSFiltersClientHelloForDualStackServerAndCipherSuites(t *testing.T) {
 		CipherSuites: []uint16{tls.TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384},
 	}, &utls.HelloChrome_Auto)
 	if err != nil {
-		t.Fatalf("TLS 1.2 restricted cipher suite handshake failed: %v", err)
+		t.Fatalf("TLS 1.2 allowed cipher suite handshake failed: %v", err)
 	}
-	if state.CipherSuite != tls.TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384 {
-		t.Fatalf("negotiated cipher suite %x, want %x", state.CipherSuite, tls.TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384)
+	if allowedState.CipherSuite != tls.TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384 {
+		t.Fatalf("negotiated cipher suite %x, want %x", allowedState.CipherSuite, tls.TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384)
+	}
+}
+
+func TestCustomTrustSessionCachePersistsAcrossDialsAndIsolatesPolicies(t *testing.T) {
+	_, caPEM, serverCert, _ := generateTestCAAndLeaf(t, "loopback.test")
+	_, otherCAPEM, _, _ := generateTestCAAndLeaf(t, "loopback.test")
+
+	ln, err := gonet.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+
+	srvCfg := &tls.Config{
+		Certificates:           []tls.Certificate{serverCert},
+		MinVersion:             tls.VersionTLS13,
+		MaxVersion:             tls.VersionTLS13,
+		SessionTicketsDisabled: false,
+	}
+	srvCfg.SetSessionTicketKeys([][32]byte{{9, 8, 7, 6, 5, 4, 3, 2}})
+
+	go func() {
+		for {
+			conn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func(c gonet.Conn) {
+				defer c.Close()
+				s := tls.Server(c, srvCfg)
+				_ = s.SetDeadline(time.Now().Add(3 * time.Second))
+				if err := s.Handshake(); err != nil {
+					return
+				}
+				// Write 1 byte so TLS 1.3 NewSessionTicket is delivered before closing.
+				_, _ = s.Write([]byte{0x55})
+				var sink [16]byte
+				_, _ = s.Read(sink[:])
+			}(conn)
+		}
+	}()
+
+	customCAProfile := &Config{
+		ServerName:              "loopback.test",
+		Certificate:             []*Certificate{{Usage: Certificate_AUTHORITY_VERIFY, Certificate: caPEM}},
+		DisableSystemRoot:       true,
+		EnableSessionResumption: true,
+	}
+	otherCAProfile := &Config{
+		ServerName:              "loopback.test",
+		Certificate:             []*Certificate{{Usage: Certificate_AUTHORITY_VERIFY, Certificate: otherCAPEM}},
+		DisableSystemRoot:       true,
+		EnableSessionResumption: true,
+	}
+	insecureProfile := &Config{
+		ServerName:              "loopback.test",
+		AllowInsecure:           true,
+		EnableSessionResumption: true,
+	}
+
+	// Same trust policy gets the exact same persistent cache across GetTLSConfig calls.
+	cfg1 := customCAProfile.GetTLSConfig()
+	cfg2 := customCAProfile.GetTLSConfig()
+	if cfg1.ClientSessionCache == nil || cfg1.ClientSessionCache != cfg2.ClientSessionCache {
+		t.Fatal("expected repeated GetTLSConfig calls for the same custom-trust policy to reuse the same ClientSessionCache")
+	}
+	// Differing trust policies must get distinct caches (and never share globalSessionCache).
+	cfgOther := otherCAProfile.GetTLSConfig()
+	cfgInsecure := insecureProfile.GetTLSConfig()
+	if cfgOther.ClientSessionCache == cfg1.ClientSessionCache {
+		t.Fatal("different custom CA policies shared the same ClientSessionCache")
+	}
+	if cfgInsecure.ClientSessionCache == cfg1.ClientSessionCache || cfgInsecure.ClientSessionCache == globalSessionCache {
+		t.Fatal("AllowInsecure policy shared a ClientSessionCache with verified trust policy")
+	}
+
+	dialUTLS := func(profile *Config) (bool, error) {
+		raw, err := gonet.Dial("tcp", ln.Addr().String())
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer raw.Close()
+		_ = raw.SetDeadline(time.Now().Add(3 * time.Second))
+
+		uconn := UClient(raw, profile.GetTLSConfig(), &utls.HelloGolang).(*UConn)
+		if err := uconn.Handshake(); err != nil {
+			return false, err
+		}
+		var b [1]byte
+		_, _ = uconn.Read(b[:])
+		return uconn.ConnectionState().DidResume, nil
+	}
+
+	dialStdTLS := func(profile *Config) (bool, error) {
+		raw, err := gonet.Dial("tcp", ln.Addr().String())
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer raw.Close()
+		_ = raw.SetDeadline(time.Now().Add(3 * time.Second))
+
+		conn := Client(raw, profile.GetTLSConfig()).(*Conn)
+		if err := conn.Handshake(); err != nil {
+			return false, err
+		}
+		var b [1]byte
+		_, _ = conn.Read(b[:])
+		return conn.ConnectionState().DidResume, nil
+	}
+
+	// Standard TLS: first dial warms policy cache, second fresh GetTLSConfig() dial resumes.
+	if resumed, err := dialStdTLS(customCAProfile); err != nil || resumed {
+		t.Fatalf("first std TLS custom-CA dial = (resumed=%v, err=%v), want (false, nil)", resumed, err)
+	}
+	if resumed, err := dialStdTLS(customCAProfile); err != nil || !resumed {
+		t.Fatalf("second std TLS custom-CA dial = (resumed=%v, err=%v), want (true, nil)", resumed, err)
+	}
+
+	// uTLS: first dial warms policy uTLS cache, second fresh GetTLSConfig() dial resumes.
+	resumed1, err := dialUTLS(customCAProfile)
+	if err != nil {
+		t.Fatalf("first uTLS custom-CA dial failed: %v", err)
+	}
+	if resumed1 {
+		t.Fatal("expected first uTLS dial not to resume")
+	}
+	resumed2, err := dialUTLS(customCAProfile)
+	if err != nil {
+		t.Fatalf("second uTLS custom-CA dial failed: %v", err)
+	}
+	if !resumed2 {
+		t.Fatal("expected second uTLS dial with same custom-trust profile to resume TLS session")
+	}
+	// A different policy (AllowInsecure) must NOT inherit the cached session from customCAProfile.
+	resumedInsecure, err := dialUTLS(insecureProfile)
+	if err != nil {
+		t.Fatalf("AllowInsecure dial failed: %v", err)
+	}
+	if resumedInsecure {
+		t.Fatal("AllowInsecure profile unexpectedly resumed a session from customCAProfile")
 	}
 }
