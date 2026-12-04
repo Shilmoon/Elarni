@@ -197,4 +197,11 @@ final class RoutingExplainTests: XCTestCase {
     XCTAssertEqual(RoutingWords.label(RuleLabel(kind: "list", value: "category-ru")), "category-ru")
     XCTAssertEqual(RoutingWords.label(RuleLabel(kind: "site", value: "example.com")), "example.com")
   }
+
+  func testServerNodeDistinguishesPlainLinksFromProviderRouting() {
+    let plain = ServerNode(raw: ["id": "n1", "name": "VLESS", "format": "xrayProfile"], subscriptionID: "s1")
+    XCTAssertFalse(plain.serverRouting)
+    let routed = ServerNode(raw: ["id": "n2", "name": "Config", "format": "xrayProfile", "serverRouting": true], subscriptionID: "s1")
+    XCTAssertTrue(routed.serverRouting)
+  }
 }

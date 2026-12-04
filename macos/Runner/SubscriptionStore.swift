@@ -181,6 +181,10 @@ final class SubscriptionStore {
     }
   }
 
+  func hasSubscription(id: String) -> Bool {
+    catalog.subscriptions.contains { $0.id == id }
+  }
+
   func snapshot() -> [String: Any] {
     let context = previewContext()
     let subscriptions = catalog.subscriptions.map { subscriptionMap($0, context: context) }
@@ -1220,7 +1224,7 @@ final class SubscriptionStore {
     guard parsed.count == 1 else { throw SubscriptionError.invalidFeed }
     var result = ParsedNode(name: try displayText(name), protocolName: parsed[0].protocolName,
       transport: parsed[0].transport, security: parsed[0].security, outbound: parsed[0].outbound,
-      format: parsed[0].format, groups: parsed[0].groups)
+      format: parsed[0].format, groups: parsed[0].groups, serverRouting: parsed[0].serverRouting)
     let choices = node["groupOverrides"] as? [String: String] ?? [:]
     guard choices.allSatisfy({ name, choice in result.groups?.contains(where: { $0.name == name && $0.options.contains(choice) }) == true }) else {
       throw SubscriptionError.invalidFeed
@@ -1259,7 +1263,8 @@ final class SubscriptionStore {
           transport: node.transport, security: node.security, outboundRef: ref, format: node.format,
           groups: node.groups, groupOverrides: raw["groupOverrides"] as? [String: String],
           ipPreference: raw["ipPreference"] as? String, favorite: raw["favorite"] as? Bool == true ? true : nil,
-          manualName: provider == nil ? nil : node.name, probeKey: probeKey(outbound: node.outbound))
+          manualName: provider == nil ? nil : node.name, probeKey: probeKey(outbound: node.outbound),
+          serverRouting: node.serverRouting)
       }
     }
     do {
@@ -1472,7 +1477,8 @@ final class SubscriptionStore {
           lastSuccessRevision: previous?.lastSuccessRevision,
           lastSuccessSession: previous?.lastSuccessSession,
           probeKey: probeKey(outbound: parsedNode.outbound),
-          feedIndex: position
+          feedIndex: position,
+          serverRouting: parsedNode.serverRouting
         ))
       }
       guard !nodes.isEmpty || !notices.isEmpty else { throw SubscriptionError.noSupportedNodes }
@@ -1641,7 +1647,8 @@ final class SubscriptionStore {
         security: security,
         outbound: encoded,
         format: format,
-        groups: try profileGroups(config)
+        groups: try profileGroups(config),
+        serverRouting: Self.hasServerRouting(config)
       )
     }
     // With nothing left the import fails, for the reason the last member was refused.
@@ -1650,6 +1657,14 @@ final class SubscriptionStore {
     for kind in skippedKinds where !kind.isEmpty && !kinds.contains(kind) && kinds.count < 5 { kinds.append(kind) }
     return (nodes, imported["directives"] as? [String] ?? [], imported["hideURL"] as? Bool == true, imported["newSourceURL"] as? String,
       imported["systemResolverDNS"] as? Bool == true, imported["fallbackURL"] as? String, skippedCount, kinds.joined(separator: ", "), notices)
+  }
+
+  private static func hasServerRouting(_ config: [String: Any]) -> Bool {
+    let routing = config["routing"] as? [String: Any]
+    let rules = routing?["rules"] as? [Any] ?? []
+    let outbounds = config["outbounds"] as? [[String: Any]] ?? []
+    let firstProtocol = (outbounds.first?["protocol"] as? String)?.lowercased()
+    return !rules.isEmpty || outbounds.count > 1 || firstProtocol == "freedom" || firstProtocol == "blackhole"
   }
 
   private func profileGroups(_ config: [String: Any]) throws -> [ProfileGroupSelection]? {
@@ -1670,6 +1685,7 @@ final class SubscriptionStore {
     var updated = node
     updated.outbound = try JSONSerialization.data(withJSONObject: config, options: [.sortedKeys])
     updated.groups = try profileGroups(config)
+    updated.serverRouting = Self.hasServerRouting(config)
     return updated
   }
 
@@ -1702,9 +1718,11 @@ final class SubscriptionStore {
           record.nodes[position].groups?.contains(where: { $0.name == group && $0.options.contains(choice) }) == true else {
       throw SubscriptionError.invalidState
     }
-    var parsed = try record.nodes.map { node in
-      ParsedNode(name: node.name, protocolName: node.protocolName, transport: node.transport, security: node.security,
-        outbound: try readSecret(ref: node.outboundRef), format: node.format ?? "xrayOutbound", groups: node.groups)
+    var parsed = try record.nodes.map { node -> ParsedNode in
+      let raw = try readSecret(ref: node.outboundRef)
+      let routing = node.serverRouting ?? ((try? JSONSerialization.jsonObject(with: raw) as? [String: Any]).map(Self.hasServerRouting) ?? false)
+      return ParsedNode(name: node.name, protocolName: node.protocolName, transport: node.transport, security: node.security,
+        outbound: raw, format: node.format ?? "xrayOutbound", groups: node.groups, serverRouting: routing)
     }
     parsed[position] = try applyingGroups(parsed[position], selections: [group: choice])
     let links = providerLinks(record)
@@ -1781,7 +1799,8 @@ final class SubscriptionStore {
       lastSuccessRevision: old.lastSuccessRevision,
       lastSuccessSession: old.lastSuccessSession,
       probeKey: probeKey(outbound: edit.outbound),
-      feedIndex: old.feedIndex
+      feedIndex: old.feedIndex,
+      serverRouting: edit.serverRouting
     )
     record.retiredSecretRefs = (record.retiredSecretRefs ?? []) + [old.outboundRef]
     record.publishedRevision = UUID().uuidString.lowercased()
@@ -1912,6 +1931,7 @@ final class SubscriptionStore {
           "transport": node.transport,
           "security": node.security,
           "format": node.format ?? "xrayOutbound",
+          "serverRouting": node.serverRouting ?? (node.protocolName == "Xray profile"),
           "ipPreference": node.ipPreference as Any? ?? NSNull(),
           "groups": (node.groups ?? []).map { ["name": $0.name, "options": $0.options, "selected": $0.selected] as [String: Any] },
           "selected": node.id == catalog.selectedNodeID,
@@ -2239,6 +2259,8 @@ private struct SubscriptionNode: Codable {
   var probeKey: String? = nil
   /// Its place in the feed it came from, the order the next refresh pairs in; nil until a refresh.
   var feedIndex: Int? = nil
+  /// Whether this node's Xray config defines its own routing graph (rules, multiple outbounds, or freedom/blackhole).
+  var serverRouting: Bool? = nil
   var displayName: String { manualName ?? name }
 }
 
@@ -2256,6 +2278,7 @@ struct ParsedNode {
   var outbound: Data
   var format: String = "xrayProfile"
   var groups: [ProfileGroupSelection]? = nil
+  var serverRouting: Bool = false
 }
 
 enum SubscriptionError: Error, Equatable {

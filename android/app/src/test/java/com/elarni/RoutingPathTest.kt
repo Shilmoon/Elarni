@@ -144,6 +144,14 @@ class RoutingPathTest {
         val defaultRoutes = RoutingExplain.routes(obj("xrayTunEnabled" to true, "includedRoutes" to org.json.JSONArray(listOf("0.0.0.0/0", "::/0")),
             "excludedRoutes" to org.json.JSONArray(), "includeAllNetworks" to false))!!
         assertTrue(defaultRoutes.strings("included").containsAll(listOf("198.18.0.0/15", "fc00::/18")))
+        assertTrue(defaultRoutes.strings("excluded").containsAll(listOf("224.0.0.0/4", "255.255.255.255/32", "ff00::/8", "127.0.0.0/8", "::1/128")))
+        // Under Android lockdown ("Block connections without VPN"), discovery multicast stays inside the VPN while loopback stays excluded.
+        val lockdownRoutes = RoutingExplain.routes(obj("xrayTunEnabled" to true, "includedRoutes" to org.json.JSONArray(listOf("0.0.0.0/0", "::/0")),
+            "excludedRoutes" to org.json.JSONArray(), "includeAllNetworks" to false), lockdown = true)!!
+        assertFalse(lockdownRoutes.strings("excluded").contains("224.0.0.0/4"))
+        assertFalse(lockdownRoutes.strings("excluded").contains("255.255.255.255/32"))
+        assertFalse(lockdownRoutes.strings("excluded").contains("ff00::/8"))
+        assertTrue(lockdownRoutes.strings("excluded").containsAll(listOf("127.0.0.0/8", "::1/128")))
     }
 
     // The overview reads the full lists: <name>.original.dat of the revision the route uses, or of the one it reduces again.

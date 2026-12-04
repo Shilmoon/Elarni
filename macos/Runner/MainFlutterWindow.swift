@@ -182,8 +182,8 @@ class MainFlutterWindow: NSWindow, UNUserNotificationCenterDelegate {
         UNUserNotificationCenter.current().requestAuthorization(options: [.alert]) { allowed, _ in
           DispatchQueue.main.async { result(allowed) }
         }
-      case "quitCancelled":
-        // Dart kept the app for edits it could not save: the window, maybe closed, shows why.
+      case "showWindow", "quitCancelled":
+        // Dart kept the app for edits it could not save, or needs a discard confirmation in view.
         self.desktopShow()
         result(nil)
       case "showExpiryReminder":

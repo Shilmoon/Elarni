@@ -177,21 +177,23 @@ object RoutingExplain {
         put("files", files); put("target", target)
         if (routes != null) put("routes", routes)
     }
-    // Effective tunnel routes mirror Settings.Cidr.routes: discovery multicast and loopback
-    // stay outside the VPN, while custom include lists always carry tunnel DNS and FakeDNS pools.
-    private val androidDiscovery = listOf("224.0.0.0/4", "255.255.255.255/32", "ff00::/8", "127.0.0.0/8", "::1/128")
+    // Effective tunnel routes mirror Settings.Cidr.routes: discovery multicast stays outside the VPN
+    // unless Android lockdown ("Block connections without VPN") is active, loopback stays outside,
+    // and custom include lists always carry tunnel DNS and FakeDNS pools.
+    private val androidDiscovery = listOf("224.0.0.0/4", "255.255.255.255/32", "ff00::/8")
+    private val androidLoopback = listOf("127.0.0.0/8", "::1/128")
     private val androidRequiredV4 = listOf("198.51.100.252/30", "198.18.0.0/15")
     private val androidRequiredV6 = listOf("fdfe:dcba:9876::/126", "fc00::/18")
 
     /** The effective network routes the check applies: none outside System VPN, where they do not apply. */
-    fun routes(settings: JSONObject): JSONObject? {
+    fun routes(settings: JSONObject, lockdown: Boolean = false): JSONObject? {
         if (!settings.optBoolean("xrayTunEnabled", true)) return null
         val includeAll = settings.optBoolean("includeAllNetworks")
         val configured = settings.strings("includedRoutes")
         val routesIPv6 = configured.any { ':' in it }
         val included = if (includeAll) listOf("0.0.0.0/0", "::/0")
             else (configured + androidRequiredV4 + if (routesIPv6) androidRequiredV6 else emptyList()).distinct()
-        val excluded = (settings.strings("excludedRoutes") + androidDiscovery).distinct()
+        val excluded = (settings.strings("excludedRoutes") + androidLoopback + if (lockdown) emptyList() else androidDiscovery).distinct()
         return obj("included" to JSONArray(included), "excluded" to JSONArray(excluded), "includeAll" to includeAll)
     }
 

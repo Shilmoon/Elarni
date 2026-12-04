@@ -308,6 +308,10 @@ struct SubscriptionChecks {
       let node = try store.parseImport(Data(vless.utf8)).nodes[0]
       let profile = try JSONSerialization.jsonObject(with: node.outbound) as! [String: Any]
       try expect(node.format == "xrayProfile", "complete profile format")
+      try expect(node.serverRouting == false, "plain VLESS link must not report serverRouting")
+      let providerRouted = #"{"outbounds":[{"tag":"proxy","protocol":"socks","settings":{"servers":[{"address":"127.0.0.1","port":1080}]}},{"tag":"direct","protocol":"freedom"}],"routing":{"rules":[{"type":"field","domain":["geosite:private"],"outboundTag":"direct"}]}}"#
+      let routedNode = try store.parseImport(Data(providerRouted.utf8)).nodes[0]
+      try expect(routedNode.serverRouting == true, "full Xray config with routing rules must report serverRouting")
       let outbound = (profile["outbounds"] as! [[String: Any]])[0]
       let settings = outbound["settings"] as! [String: Any]
       let stream = outbound["streamSettings"] as! [String: Any]
@@ -1364,6 +1368,14 @@ struct SubscriptionChecks {
     try expect(proxy != root && proxyGroup?["isLocal"] as? Bool == true &&
       (proxyGroup?["nodes"] as? [[String: Any]] ?? []).map { $0["name"] as? String } == ["Office"],
       "an http root URL named in its fragment did not import as an HTTP proxy")
+    try expect((proxyGroup?["nodes"] as? [[String: Any]])?.first?["serverRouting"] as? Bool == false,
+      "snapshot reported serverRouting for a plain proxy link")
+    let providerRouted = #"{"outbounds":[{"tag":"proxy","protocol":"socks","settings":{"servers":[{"address":"127.0.0.1","port":1080}]}},{"tag":"direct","protocol":"freedom"}],"routing":{"rules":[{"type":"field","domain":["geosite:private"],"outboundTag":"direct"}]}}"#
+    let routed = try store.registerProfiles(providerRouted)
+    _ = try await store.refresh(id: routed)
+    let routedGroup = (store.snapshot()["subscriptions"] as! [[String: Any]]).first { $0["id"] as? String == routed }
+    try expect((routedGroup?["nodes"] as? [[String: Any]])?.last?["serverRouting"] as? Bool == true,
+      "snapshot omitted serverRouting for a full Xray profile with routing rules")
     print("PASS an http root URL named in its fragment stays an HTTP proxy")
     return 3
   }

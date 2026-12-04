@@ -4,7 +4,8 @@ import 'dart:ui' show AppExitResponse;
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:elarni/desktop_integration.dart';
-import 'package:elarni/main.dart' show askBeforeQuit, quitDesktop;
+import 'package:elarni/elarni_app.dart' show QuitGate;
+import 'package:elarni/main.dart' show askBeforeQuit, quitDesktop, showWindowForQuit;
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
@@ -234,5 +235,45 @@ void main() {
       expect(await askBeforeQuit(() async => false), isFalse);
       expect(shown, ['quitCancelled']);
     });
+
+    test(
+      'a hidden tray window is shown before waiting on a discard confirmation dialog',
+      () async {
+        for (final discard in [false, true]) {
+          shown.clear();
+          final calls = <String>[];
+          final dialog = Completer<bool>();
+          final quitGate = QuitGate(onConfirming: showWindowForQuit);
+          final response = quitDesktop(
+            () async => calls.add('release'),
+            () async => calls.add('close'),
+            beforeQuit: () => askBeforeQuit(() async {
+              await quitGate.beginConfirming();
+              try {
+                return await dialog.future;
+              } finally {
+                quitGate.confirming = false;
+              }
+            }),
+            isConfirming: () => quitGate.confirming,
+            timeout: const Duration(milliseconds: 20),
+          );
+          await Future<void>.delayed(const Duration(milliseconds: 60));
+          // Window was presented BEFORE the user answered and BEFORE timeout.
+          expect(shown, ['showWindow']);
+          expect(calls, isEmpty);
+          dialog.complete(discard);
+          expect(
+            await response,
+            discard ? AppExitResponse.exit : AppExitResponse.cancel,
+          );
+          expect(
+            shown,
+            discard ? ['showWindow'] : ['showWindow', 'quitCancelled'],
+          );
+          expect(calls, discard ? ['release', 'close'] : isEmpty);
+        }
+      },
+    );
   });
 }

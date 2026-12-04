@@ -341,6 +341,65 @@ void main() {
     );
 
     testWidgets(
+      'pending route checkbox autosave resumes after a failed route-list save cancels quit ($windows)',
+      (tester) async {
+        final listWrite = Completer<void>();
+        final control = RejectableEditors()
+          ..reject = true
+          ..settings = const TunnelSettings(
+            xrayTunEnabled: true,
+            includedRoutes: ['10.0.0.0/8'],
+          );
+        final quitGate = QuitGate();
+        await mount(tester, control, quitGate: quitGate);
+        await openNetworkRoutes(tester);
+        // Flip Enforce (pending in _routeChecks, debounce timer armed).
+        final enforce = find.text('Enforce tunnel routes');
+        await reveal(tester, enforce);
+        await tester.tap(enforce);
+        await tester.pump();
+        expect(control.writes, 0);
+        // Open Excluded routes and start a save BEFORE Enforce's debounce fires.
+        await reveal(tester, find.text('Excluded routes'));
+        await tester.tap(find.text('Excluded routes'));
+        await tester.pump();
+        await tester.enterText(
+          find.descendant(
+            of: find.byType(AlertDialog),
+            matching: find.byType(TextField),
+          ),
+          '192.168.0.0/16',
+        );
+        control.pending = listWrite;
+        await tester.tap(find.widgetWithText(FilledButton, 'Save'));
+        await tester.pump();
+        expect(control.writes, 1);
+        // Quit while the route-list save is in flight: cancels debounce timer,
+        // awaits list save, which rejects and cancels quit.
+        final quitResult = quitGate.allows();
+        await tester.pump();
+        control.pending = null;
+        listWrite.complete();
+        await tester.pumpAndSettle();
+        expect(await quitResult, isFalse);
+        // Dismiss the failed dialog and allow writes: Enforce must still flush!
+        await tester.tap(
+          find.descendant(
+            of: find.byType(AlertDialog),
+            matching: find.text('Cancel'),
+          ),
+        );
+        control.reject = false;
+        await tester.pump();
+        await tester.pump(settingsAutoApplyDelay);
+        await tester.pumpAndSettle();
+        expect(control.writes, 2);
+        expect(control.settings.enforceRoutes, isTrue);
+        await tester.pumpWidget(const SizedBox());
+      },
+    );
+
+    testWidgets(
       'a quit takes ownership of a pending route checkbox before the timer fires ($windows)',
       (tester) async {
         final busyWrite = Completer<void>();

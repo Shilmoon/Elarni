@@ -41,8 +41,8 @@ struct RoutingView: View {
   private var viewing: Bool { subscription != nil && shown != nil && shown?.id != assignedID }
   private var active: RoutingProfile? { shown?.enabled == true ? shown : nil }
   private var serverCarriesUdp: Bool { model.selected?.protocolName.uppercased() != "HTTP" }
-  /// Full Xray configurations delegate Proxy outcomes into the provider's own routing graph.
-  private var serverRouting: Bool { model.selected?.format == "xrayProfile" }
+  /// Full Xray configurations with their own routing graph delegate Proxy outcomes to the server config.
+  private var serverRouting: Bool { model.selected?.serverRouting == true }
   private var overviewKey: RoutingExplainCache.OverviewKey? {
     active.map { .init(profile: $0.json, files: $0.explainFiles, udp: serverCarriesUdp) }
   }

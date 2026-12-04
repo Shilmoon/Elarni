@@ -1092,12 +1092,15 @@ extension _HomeController on _ElarniHomeState {
   /// be saved keep the page open, where the editor says why; Cancel drops them.
   /// Whether the Routing view open now may close: an editor's changes not
   /// saved are asked about, per-app edits are saved or not as asked.
-  Future<bool> _leaveRoutingView() async {
+  Future<bool> _leaveRoutingView({bool forQuit = false}) async {
     if (_page != DesktopPage.routing) return true;
     if (_routingTab == 3) {
       final editing = _routingEditing;
       if (editing == null || !editing.draft.dirty) return true;
-      widget.quitGate?.confirming = true;
+      if (forQuit) {
+        await widget.quitGate?.beginConfirming();
+        if (!mounted) return true;
+      }
       try {
         return await _confirmRouting(
           l10n.discardRoutingChanges,
@@ -1105,7 +1108,7 @@ extension _HomeController on _ElarniHomeState {
           l10n.discard,
         );
       } finally {
-        widget.quitGate?.confirming = false;
+        if (forQuit) widget.quitGate?.confirming = false;
       }
     }
     final draft = _perAppDraft;
@@ -1280,16 +1283,25 @@ extension _HomeController on _ElarniHomeState {
   /// waits for any in-flight write, and stays when one is refused; then asks
   /// what leaving the open routing view asks.
   Future<bool> _beforeQuit() async {
+    bool cancelQuit() {
+      // Quit cancelled the debounce timer before waiting; if pending checkbox
+      // edits remain when quit gives up ownership, resume autosaving them.
+      if (mounted && _routeChecks != null && _routeChecksSave == null) {
+        _routeToggled();
+      }
+      return false;
+    }
+
     for (var pass = 0; pass < 8; pass++) {
       // Cancel the debounce timer before waiting so it cannot fire and clear
       // _routeChecks behind quit's back.
       _routeToggleTimer?.cancel();
       if (_routeListSave case final active?) {
-        if (!await active) return false;
+        if (!await active) return cancelQuit();
         continue;
       }
       if (_routeChecksSave case final active?) {
-        if (!await active) return false;
+        if (!await active) return cancelQuit();
         continue;
       }
       if (_routeChecks == null) break;
@@ -1306,14 +1318,14 @@ extension _HomeController on _ElarniHomeState {
         await Future<void>.delayed(const Duration(milliseconds: 50));
       }
       if (_routeListSave != null || _routeChecksSave != null) continue;
-      if (_busy || !await _saveRouteChecks()) return false;
+      if (_busy || !await _saveRouteChecks()) return cancelQuit();
     }
     if (_routeListSave != null ||
         _routeChecksSave != null ||
         _routeChecks != null) {
-      return false;
+      return cancelQuit();
     }
-    return _leaveRoutingView();
+    return _leaveRoutingView(forQuit: true);
   }
 
   Future<void> _toggleHideVPNIcon(bool enabled) async {

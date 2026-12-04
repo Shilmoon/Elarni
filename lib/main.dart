@@ -151,7 +151,7 @@ Future<void> main(List<String> arguments) async {
       await desktop?.dispose(keepBlock: keepBlock);
     }
   }();
-  final quitGate = QuitGate();
+  final quitGate = QuitGate(onConfirming: showWindowForQuit);
   if (desktop != null) {
     AppLifecycleListener(
       onExitRequested: () => quitDesktop(
@@ -247,6 +247,18 @@ Future<AppExitResponse> quitDesktop(
     // A core that does not answer must not keep the app from quitting.
   }
   return AppExitResponse.exit;
+}
+
+/// Presents the desktop window over [channel] before awaiting a quit-time
+/// confirmation dialog so a hidden tray window does not block Quit unseen.
+Future<void> showWindowForQuit({
+  MethodChannel channel = DesktopIntegration.channel,
+}) async {
+  try {
+    await channel.invokeMethod<void>('showWindow');
+  } on Object {
+    // A runner without the method still keeps confirmation free of timeout.
+  }
 }
 
 /// Asks [step] whether a quit of the window may go on. A quit it refuses

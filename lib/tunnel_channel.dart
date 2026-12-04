@@ -1812,7 +1812,7 @@ final class SubscriptionNode {
     required this.security,
     required this.selected,
     this.format = 'xrayOutbound',
-    bool? serverRouting,
+    this.serverRouting = false,
     this.groups = const [],
     this.ipPreference,
     this.favorite = false,
@@ -1820,7 +1820,7 @@ final class SubscriptionNode {
     this.lastSuccessAt,
     this.lastSuccessCurrent = false,
     this.probeKey,
-  }) : serverRouting = serverRouting ?? format == 'xrayProfile';
+  });
 
   factory SubscriptionNode.fromMap(Map<String, Object?> value) {
     final format = value['format'] as String? ?? 'xrayOutbound';
@@ -1832,7 +1832,7 @@ final class SubscriptionNode {
       security: value['security']! as String,
       selected: value['selected']! as bool,
       format: format,
-      serverRouting: value['serverRouting'] as bool? ?? format == 'xrayProfile',
+      serverRouting: value['serverRouting'] == true,
       ipPreference: value['ipPreference'] as String?,
       favorite: value['favorite'] == true,
       configurationRevision: value['configurationRevision'] as String?,

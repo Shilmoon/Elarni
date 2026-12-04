@@ -122,12 +122,27 @@ class _ConnectionRevealClipper extends CustomClipper<Rect> {
 /// saves its unsaved edits first, as leaving it does, and edits it cannot
 /// save cancel the quit, with the page open and the reason in the editor.
 final class QuitGate {
+  QuitGate({Future<void> Function()? onConfirming})
+    : _onConfirming = onConfirming;
+
   Future<bool> Function()? _ask;
+  final Future<void> Function()? _onConfirming;
 
   /// True while waiting for the user to answer a quit-time confirmation
   /// dialog (such as discarding unsaved routing edits), which must not time
   /// out into quitting.
   bool confirming = false;
+
+  /// Marks that a quit-time confirmation dialog is about to open and presents
+  /// a hidden tray window so the user can actually see and answer it.
+  Future<void> beginConfirming() async {
+    confirming = true;
+    try {
+      await _onConfirming?.call();
+    } on Object {
+      // A window that cannot be shown still keeps the dialog free of timeout.
+    }
+  }
 
   /// Whether the quit may go on; true while no page answers.
   Future<bool> allows() async => await _ask?.call() ?? true;

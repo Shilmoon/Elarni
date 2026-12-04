@@ -747,6 +747,10 @@ void desktop_call(FlMethodChannel*, FlMethodCall* call, gpointer data) {
     else success(call);
   } else if (method == "requestNotifications") {
     g_autoptr(FlValue) value = fl_value_new_bool(true); success(call, value);
+  } else if (method == "showWindow") {
+    // Present the hidden tray window before awaiting a quit-time confirmation dialog, keeping host->quitting intact.
+    gtk_window_present(host->window);
+    success(call);
   } else if (method == "quitCancelled") {
     // Dart kept the app for edits it could not save: the window shows why, and its close hides it again.
     host->quitting = false;

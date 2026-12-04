@@ -998,6 +998,25 @@ struct NativeControlChecks {
     guard manager.fixtureSession.starts == 0 else { throw Failure(message: "a deleted per-app target server started the tunnel") }
     print("PASS per-app server targets reach the plan by keychain entry; a deleted one fails Connect, not catalog changes")
 
+    // Assigning a disabled routing profile with enable: true to a deleted/unknown subscription must fail without enabling it.
+    let importedRoute = try await messenger.call("importRouting", arguments: [
+      "content": #"{"Name":"Stale Sub Fixture","RemoteDNSType":"DoU","RemoteDNSIP":"1.1.1.1","DomesticDNSType":"DoU","DomesticDNSIP":"8.8.8.8"}"#,
+    ])
+    let routeId = ((importedRoute["profiles"] as? [[String: Any]])?.first { $0["name"] as? String == "Stale Sub Fixture" }?["id"] as? String)!
+    _ = try await messenger.call("setRoutingProfileEnabled", arguments: ["id": routeId, "enabled": false])
+    do {
+      _ = try await messenger.call("assignRoutingProfile", arguments: [
+        "subscriptionId": other.subscription, "profileId": routeId, "enable": true,
+      ])
+      throw Failure(message: "assignRoutingProfile accepted a deleted subscription ID")
+    } catch let failure as Failure where failure.message.hasPrefix("assignRoutingProfile:") {}
+    let routingAfter = try await messenger.call("routingProfiles")
+    let routeAfter = (routingAfter["profiles"] as? [[String: Any]])?.first { $0["id"] as? String == routeId }
+    guard routeAfter?["enabled"] as? Bool == false else {
+      throw Failure(message: "failed assignRoutingProfile with stale subscription ID enabled the profile")
+    }
+    print("PASS macOS assignRoutingProfile validates subscriptionID before enabling a disabled profile")
+
     _ = try await messenger.call("disconnect")
     _ = try await update([apps[0]: "node:\(selected.node)"])
     let password = "per-app-target-check"

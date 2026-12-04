@@ -232,17 +232,27 @@ void main() {
     expect(checkTarget('и\u0306.example')?.name, checkTarget('й.example')?.name);
     // Fullwidth ASCII folds to lowercase ASCII.
     expect(checkTarget('ＡＢＣ.example')?.name, 'abc.example');
+    // Halfwidth katakana maps to fullwidth katakana identically to Rust url::Host::parse.
+    expect(checkTarget('ｶﾀｶﾅ.example')?.name, 'xn--lcka3d1b.example');
+    expect(checkTarget('カタカナ.example')?.name, 'xn--lcka3d1b.example');
+    // Ligatures and ignored characters (soft hyphen) follow UTS #46.
+    expect(checkTarget('ﬁle.example')?.name, 'file.example');
+    expect(checkTarget('ex\u00ADample.com')?.name, 'example.com');
     // Non-transitional IDNA2008 keeps ß distinct from ss.
     expect(checkTarget('straße.example')?.name, 'xn--strae-oqa.example');
 
     final nfcRules = _rules({
       'RouteOrder': 'block-direct-proxy',
-      'BlockSites': ['full:$precomposed'],
+      'BlockSites': ['full:$precomposed', 'full:カタカナ.example'],
       'DirectSites': ['domain:й.example'],
     });
     expect(checkRoute(decomposed, nfcRules, _lists)!.hit, (
       action: RuleAction.block,
       rule: 'full:$precomposed',
+    ));
+    expect(checkRoute('ｶﾀｶﾅ.example', nfcRules, _lists)!.hit, (
+      action: RuleAction.block,
+      rule: 'full:カタカナ.example',
     ));
     expect(checkRoute('sub.и\u0306.example', nfcRules, _lists)!.hit, (
       action: RuleAction.direct,

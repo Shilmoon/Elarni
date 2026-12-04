@@ -104,6 +104,7 @@ final _forbidden = RegExp(r'[\x00-\x20#%/:<>?@\[\\\]^|\x7f]');
 /// punycode_site (url::Host::parse). Null when it cannot be a host name.
 String? _wireName(String name) {
   var normalized = normalizeIdna(name);
+  if (normalized == null) return null;
   if (normalized.endsWith('.')) {
     normalized = normalized.substring(0, normalized.length - 1);
   }
