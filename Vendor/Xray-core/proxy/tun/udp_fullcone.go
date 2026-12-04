@@ -62,15 +62,14 @@ func newUdpConnectionHandler(handleConnection func(conn net.Conn, dest net.Desti
 func (u *udpConnectionHandler) HandlePacket(src net.Destination, dst net.Destination, data *buf.Buffer) {
 	data.UDP = &dst
 	key, own := flowKey(src, dst), udpFlowKey{src, dst}
-	named := key != own && u.real != nil && u.fake(dst.Address)
 	u.RLock()
 	if u.closed {
 		u.RUnlock()
 		data.Release()
 		return
 	}
-	if named && u.udpConns[own] != nil {
-		key = own // the name has a flow of its own
+	if key != own && u.udpConns[own] != nil {
+		key = own // this destination has a flow of its own
 	}
 	if conn, found := u.udpConns[key]; found {
 		queued, retired, apart := conn.take(dst, data)
@@ -87,7 +86,7 @@ func (u *udpConnectionHandler) HandlePacket(src net.Destination, dst net.Destina
 
 	u.Lock()
 	defer u.Unlock()
-	if named && u.udpConns[own] != nil {
+	if key != own && u.udpConns[own] != nil {
 		key = own
 	}
 	u.place(key, src, dst, data)
@@ -210,12 +209,15 @@ const (
 
 // take hands the flow a datagram the app sent to dst. apart says it belongs in a flow of dst's own.
 func (c *udpConn) take(dst net.Destination, b *buf.Buffer) (queued, retired, apart bool) {
-	if c.handler.real == nil || dst == c.dst {
+	if dst == c.dst {
 		queued, retired = c.enqueue(b)
 		return queued, retired, false
 	}
-	if !c.handler.fake(dst.Address) {
-		c.noteLiteral(dst)
+	isFake := c.handler.real != nil && c.handler.fake != nil && c.handler.fake(dst.Address)
+	if !isFake && (c.route == nil || c.handler.alike == nil) {
+		if dst.Address.Family().IsIP() {
+			c.noteLiteral(dst)
+		}
 		queued, retired = c.enqueue(b)
 		return queued, retired, false
 	}
@@ -227,19 +229,29 @@ func (c *udpConn) take(dst net.Destination, b *buf.Buffer) (queued, retired, apa
 		if !alike {
 			return false, false, true
 		}
-		queued, retired = c.enqueueFor(names, dst.Address, b)
+		if isFake {
+			queued, retired = c.enqueueFor(names, dst.Address, b)
+			return queued, retired, false
+		}
+		c.noteLiteralLocked(names, dst)
+		queued, retired = c.enqueue(b)
 		return queued, retired, false
 	}
 	held, settling := names.waiting[peer]
-	if !settling && len(names.alike)+len(names.waiting) >= fakeNameLimit {
-		return false, false, true
+	if !settling {
+		if isFake && len(names.alike)+len(names.waiting) >= fakeNameLimit {
+			return false, false, true
+		}
+		if !isFake && len(names.waiting) >= fakeNameLimit {
+			return false, false, true
+		}
 	}
 	if len(held) >= fakeNameBacklog {
 		return false, false, false
 	}
 	names.waiting[peer] = append(held, b)
 	if !settling {
-		go c.settle(names, dst)
+		go c.settle(names, dst, isFake)
 	}
 	return true, false, false
 }
@@ -260,16 +272,20 @@ func (c *udpConn) loadNames() *fakeNames {
 }
 
 // noteLiteral remembers that the app last sent to dst, an address that is no FakeDNS one, by that address.
-// When the flow's first destination is a FakeDNS address, the outbound may resolve it asynchronously after
-// the app has already sent to a literal peer on the same host, so literals are recorded even before
-// Resolved() is set and checked against it in appPeer.
+// When the flow's first destination is a FakeDNS address, the outbound may resolve it asynchronously (or
+// remotely on a proxy outbound) after the app has already sent to a literal peer, so literals are recorded
+// even before Resolved() is set and checked against it in appPeer.
 func (c *udpConn) noteLiteral(dst net.Destination) {
+	if !dst.Address.Family().IsIP() {
+		return
+	}
 	peer := udpPeer{dst.Address, dst.Port}
 	var first net.Address
 	if c.route != nil {
 		first = c.route.Resolved()
 	}
-	if c.route == nil || (first != nil && dst.Address != first) || (first == nil && !c.handler.fake(c.dst.Address)) {
+	firstIsFake := c.handler.fake != nil && c.handler.fake(c.dst.Address)
+	if c.route == nil || (first != nil && dst.Address != first) || (first == nil && !firstIsFake) {
 		if names := c.names.Load(); names != nil {
 			names.Lock()
 			delete(names.fake, peer)
@@ -280,7 +296,24 @@ func (c *udpConn) noteLiteral(dst net.Destination) {
 	names := c.loadNames()
 	names.Lock()
 	defer names.Unlock()
+	c.noteLiteralLocked(names, dst)
+}
+
+// noteLiteralLocked updates literal/fake mappings for a literal IP destination; names is locked.
+func (c *udpConn) noteLiteralLocked(names *fakeNames, dst net.Destination) {
+	if !dst.Address.Family().IsIP() {
+		return
+	}
+	peer := udpPeer{dst.Address, dst.Port}
 	delete(names.fake, peer)
+	var first net.Address
+	if c.route != nil {
+		first = c.route.Resolved()
+	}
+	firstIsFake := c.handler.fake != nil && c.handler.fake(c.dst.Address)
+	if (first != nil && dst.Address != first) || (first == nil && !firstIsFake) {
+		return
+	}
 	if _, known := names.literal[peer]; known {
 		return
 	}
@@ -298,9 +331,10 @@ func (c *udpConn) noteLiteral(dst net.Destination) {
 	}
 }
 
-// settle finds out whether what the app sends to the fake address dst belongs in this flow and where it
-// goes from it, then passes on the datagrams that waited, in order.
-func (c *udpConn) settle(names *fakeNames, dst net.Destination) {
+// settle finds out whether what the app sends to dst (FakeDNS address, literal IP, or domain) belongs
+// in this flow and, for FakeDNS addresses, resolves where it goes from it, then passes on the datagrams
+// that waited, in order.
+func (c *udpConn) settle(names *fakeNames, dst net.Destination, isFake bool) {
 	peer := udpPeer{dst.Address, dst.Port}
 	if c.route != nil && !c.handler.alike(c.route, dst) {
 		// Under the table's lock no datagram to dst passes the ones that waited on its way to their flow.
@@ -309,10 +343,28 @@ func (c *udpConn) settle(names *fakeNames, dst net.Destination) {
 		names.Lock()
 		held := names.waiting[peer]
 		delete(names.waiting, peer)
-		names.alike[peer] = false
+		if isFake || len(names.alike) < fakeNameLimit {
+			names.alike[peer] = false
+		}
 		names.Unlock()
 		for _, b := range held {
 			c.handler.place(udpFlowKey{c.src, dst}, c.src, dst, b)
+		}
+		return
+	}
+	if !isFake {
+		names.Lock()
+		defer names.Unlock()
+		held := names.waiting[peer]
+		delete(names.waiting, peer)
+		if len(names.alike) < fakeNameLimit {
+			names.alike[peer] = true
+		}
+		c.noteLiteralLocked(names, dst)
+		for _, b := range held {
+			if queued, _ := c.enqueue(b); !queued {
+				b.Release()
+			}
 		}
 		return
 	}
@@ -379,6 +431,10 @@ func (c *udpConn) appPeer(peer net.Destination) net.Destination {
 		first = c.route.Resolved()
 	}
 	atFirst := first != nil && peer.Address == first
+	// A proxy outbound (Shadowsocks, Trojan, XUDP, ...) may resolve the flow's first FakeDNS
+	// destination remotely and report the real server IP on replies without calling FlowRoute.Resolve.
+	remoteFirst := first == nil && c.handler.fake != nil && c.handler.fake(c.dst.Address)
+	p := udpPeer{peer.Address, peer.Port}
 	if names := c.names.Load(); names != nil {
 		names.Lock()
 		defer names.Unlock()
@@ -386,16 +442,22 @@ func (c *udpConn) appPeer(peer net.Destination) net.Destination {
 			peer.Address = c.dst.Address
 			return peer
 		}
-		p := udpPeer{peer.Address, peer.Port}
 		if fake, ok := names.fake[p]; ok {
 			peer.Address = fake
 			return peer
 		}
-		if atFirst {
+		if atFirst || remoteFirst {
 			if _, ok := names.literal[p]; ok {
 				return peer
 			}
 		}
+		if remoteFirst && (peer.Port == c.dst.Port || names.alike[udpPeer{c.dst.Address, peer.Port}]) {
+			peer.Address = c.dst.Address
+			return peer
+		}
+	} else if remoteFirst && peer.Port == c.dst.Port {
+		peer.Address = c.dst.Address
+		return peer
 	}
 	if atFirst {
 		peer.Address = c.dst.Address

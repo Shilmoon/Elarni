@@ -54,14 +54,28 @@ type Handler struct {
 
 // fakeAddress reports an address FakeDNS gave out for a name.
 func (t *Handler) fakeAddress(address net.Address) bool {
-	engine := t.fakeDNS.Load()
+	return fakeDNSAddress(t.fakeDNS.Load(), address)
+}
+
+// realAddress looks up the address of the name a FakeDNS address stands for (fakeDNSRealAddress).
+func (t *Handler) realAddress(fake net.Address) (net.Address, error) {
+	return fakeDNSRealAddress(t.ctx, t.fakeDNS.Load(), fake)
+}
+
+// sharesRoute reports whether a destination goes the way of the socket's flow (destinationSharesRoute).
+func (t *Handler) sharesRoute(flow *routing_session.FlowRoute, dst net.Destination) bool {
+	return destinationSharesRoute(t.dispatcher, t.fakeDNS.Load(), flow, dst)
+}
+
+// fakeDNSAddress reports an address FakeDNS gave out for a name; engine is the instance's FakeDNS pool, nil
+// without one. The TUN and SocketFlows share it and the two below (Elarni).
+func fakeDNSAddress(engine *dns.FakeDNSEngineRev0, address net.Address) bool {
 	return engine != nil && address.Family().IsIP() && (*engine).IsIPInIPPool(address)
 }
 
-// realAddress looks up the address of the name a FakeDNS address stands for, in that address's family, by
-// this core's DNS: the lookup the app would have made itself without FakeDNS.
-func (t *Handler) realAddress(fake net.Address) (net.Address, error) {
-	engine := t.fakeDNS.Load()
+// fakeDNSRealAddress looks up the address of the name a FakeDNS address stands for, in that address's
+// family, by the DNS of the core in ctx: the lookup the app would have made itself without FakeDNS.
+func fakeDNSRealAddress(ctx context.Context, engine *dns.FakeDNSEngineRev0, fake net.Address) (net.Address, error) {
 	if engine == nil {
 		return nil, errors.New("no FakeDNS")
 	}
@@ -73,29 +87,33 @@ func (t *Handler) realAddress(fake net.Address) (net.Address, error) {
 	if fake.Family().IsIPv6() {
 		strategy = internet.DomainStrategy_FORCE_IP6
 	}
-	ips, err := internet.LookupForIPContext(t.ctx, name, strategy, nil)
+	ips, err := internet.LookupForIPContext(ctx, name, strategy, nil)
 	if err != nil {
 		return nil, errors.New("failed to look up ", name).Base(err)
 	}
 	return net.IPAddress(ips[0]), nil
 }
 
-// sharesRoute reports whether the rules send what a socket sends to the FakeDNS address fake to the outbound
-// that the socket's flow, whose route the dispatcher noted in flow, went to. It waits until that flow is
-// routed. A dispatcher that cannot tell leaves every name in the socket's flow.
-func (t *Handler) sharesRoute(flow *routing_session.FlowRoute, fake net.Destination) bool {
-	rules, ok := t.dispatcher.(interface {
+// destinationSharesRoute reports whether the rules send what a socket sends to dst (a FakeDNS
+// address, a literal IP, or a domain name) to the outbound that the socket's flow, whose route
+// dispatcher noted in flow, went to. It waits until that flow is routed. A dispatcher that cannot
+// tell leaves every destination in the socket's flow.
+func destinationSharesRoute(dispatcher routing.Dispatcher, engine *dns.FakeDNSEngineRev0, flow *routing_session.FlowRoute, dst net.Destination) bool {
+	rules, ok := dispatcher.(interface {
 		SharesOutbound(flow *routing_session.FlowRoute, original, target net.Destination) bool
 	}) // app/dispatcher
-	engine := t.fakeDNS.Load()
-	if !ok || engine == nil {
+	if !ok {
 		return true
 	}
-	name := (*engine).GetDomainFromFakeDNS(fake.Address)
-	if name == "" {
-		return true // realAddress says so
+	target := dst
+	if fakeDNSAddress(engine, dst.Address) {
+		name := (*engine).GetDomainFromFakeDNS(dst.Address)
+		if name == "" {
+			return true // fakeDNSRealAddress says so
+		}
+		target = net.UDPDestination(net.DomainAddress(name), dst.Port)
 	}
-	return rules.SharesOutbound(flow, fake, net.UDPDestination(net.DomainAddress(name), fake.Port))
+	return rules.SharesOutbound(flow, dst, target)
 }
 
 type tunUDPStatsWriter struct {

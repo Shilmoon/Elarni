@@ -37,6 +37,17 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
   from the first name's address, which the app had not sent to there, so it dropped the answer (a
   STUN or media server that serves several names on one address). Each answer now comes from the
   address the app sent to at that port.
+- iPhone and Mac (default backend): a UDP datagram that reached an app's socket from another
+  port or another host than the one the app sent to was delivered as coming from the address the
+  app sent to. A peer-to-peer app could not tell its peer from its server, and a datagram from
+  anyone who reached the socket's public port passed as the server's. It now arrives from the
+  sender the proxy reports. DNS answers and replies for a FakeDNS address keep the address the app
+  used.
+- iPhone and Mac (default backend): everything an app sends from one UDP socket now leaves from
+  one port, as on the other platforms. Each destination of a socket had a port of its own, so
+  the port a STUN server reported was not the one a peer saw, and peer-to-peer connections
+  (calls, games, screen sharing) failed or fell back to a relay. Destinations that the rules
+  route to another outbound or block (whether by name or by IP) still keep their own route.
 
 ## 0.6.6 - 2026-11-30
 

@@ -114,6 +114,7 @@
         "Vendor/Xray-core/infra/conf/shadowquic.go",
         "Vendor/Xray-core/infra/conf/shadowquic_test.go",
         "Vendor/Xray-core/infra/conf/socks.go",
+        "Vendor/Xray-core/infra/conf/socks_test.go",
         "Vendor/Xray-core/infra/conf/transport_method.go",
         "Vendor/Xray-core/infra/conf/transport_security.go",
         "Vendor/Xray-core/infra/conf/tuic.go",
@@ -163,10 +164,13 @@
         "Vendor/Xray-core/proxy/shadowsocks/client.go",
         "Vendor/Xray-core/proxy/shadowsocks/protocol.go",
         "Vendor/Xray-core/proxy/socks/client.go",
+        "Vendor/Xray-core/proxy/socks/config.pb.go",
+        "Vendor/Xray-core/proxy/socks/config.proto",
         "Vendor/Xray-core/proxy/socks/protocol.go",
         "Vendor/Xray-core/proxy/socks/server.go",
         "Vendor/Xray-core/proxy/socks/temp_udp_listen.go",
         "Vendor/Xray-core/proxy/socks/temp_udp_listen_test.go",
+        "Vendor/Xray-core/proxy/socks/udp_socket_flows_test.go",
         "Vendor/Xray-core/proxy/trojan/client.go",
         "Vendor/Xray-core/proxy/tuic/bbr_upload_test.go",
         "Vendor/Xray-core/proxy/tuic/client.go",
@@ -185,6 +189,8 @@
         "Vendor/Xray-core/proxy/tun/route_next_hop_test.go",
         "Vendor/Xray-core/proxy/tun/session_limits.go",
         "Vendor/Xray-core/proxy/tun/session_limits_test.go",
+        "Vendor/Xray-core/proxy/tun/socket_flows.go",
+        "Vendor/Xray-core/proxy/tun/socket_flows_test.go",
         "Vendor/Xray-core/proxy/tun/stack.go",
         "Vendor/Xray-core/proxy/tun/stack_gone_linux.go",
         "Vendor/Xray-core/proxy/tun/stack_gone_other.go",
@@ -448,9 +454,10 @@
         "Vendor/tun2proxy/src/error.rs",
         "Vendor/tun2proxy/src/lib.rs",
         "Vendor/tun2proxy/src/proxy_handler.rs",
-        "Vendor/tun2proxy/src/socks.rs"
+        "Vendor/tun2proxy/src/socks.rs",
+        "Vendor/tun2proxy/src/udp_socket.rs"
       ],
-      "purpose": "joined session shutdown, preservation of fragmented DNS-over-TCP responses, and unconnected SOCKS UDP relay sockets compatible with Darwin send_to, and TCP_NODELAY on the proxy connection; session limits and counters per protocol with sessions reserved for DNS, DNS sessions that end with their answer, and DNS answers forwarded as received; bytes read with the last SOCKS reply delivered to the client, and ICMP echo requests answered; only the library the Apple packet bridge runs is kept (SOCKS5 sessions and DNS over TCP): the command-line programs, the HTTP and SOCKS4 proxies, virtual DNS, the UDP gateway, socket transfer between namespaces, the Android and Windows service entry points, the C API and the build script are removed"
+      "purpose": "joined session shutdown, preservation of fragmented DNS-over-TCP responses, and unconnected SOCKS UDP relay sockets compatible with Darwin send_to, and TCP_NODELAY on the proxy connection; session limits and counters per protocol with sessions reserved for DNS, DNS sessions that end with their answer, and DNS answers forwarded as received; bytes read with the last SOCKS reply delivered to the client, and ICMP echo requests answered; one SOCKS5 UDP association per app socket for all its destinations but DNS, each reply delivered from the sender the relay names; only the library the Apple packet bridge runs is kept (SOCKS5 sessions and DNS over TCP): the command-line programs, the HTTP and SOCKS4 proxies, virtual DNS, the UDP gateway, socket transfer between namespaces, the Android and Windows service entry points, the C API and the build script are removed"
     },
     {
       "name": "quic-go",

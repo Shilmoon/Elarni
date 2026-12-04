@@ -71,6 +71,7 @@ struct LiveTunnelChecks {
       try packetRoundTrip(socksPort: socks.port, echo: echo, cycle: cycle)
       try await adapterRoundTrip(adapter, socksPort: socks.port, echo: echo, cycle: cycle)
       if cycle == 1 { try await coreSwitchDatagram(adapter, socksPort: socks.port, echo: echo, configJSON: configJSON) }
+      try await oneSocketTwoHosts(adapter, socksPort: socks.port, echo: echo, cycle: cycle)
       try await largeDatagramReplies(adapter, socksPort: socks.port, echo: echo)
       try await largeDatagramReplies(adapter, socksPort: socks.port, echo: echo6, ipv6: true)
       try await fragmentedDatagramRequests(adapter, socksPort: socks.port, echo: echo)
@@ -306,6 +307,50 @@ struct LiveTunnelChecks {
     }
   }
 
+  // One app socket that sends to two hosts must reach both from one public port, as STUN and WebRTC
+  // need, and each reply must come back from the host that sent it to that socket.
+  static func oneSocketTwoHosts(_ bridge: NativePacketBridge, socksPort: UInt16,
+                                echo: (fd: Int32, port: UInt16), cycle: Int) async throws {
+    let attempt = ProviderBoundaryEvidence.reset()
+    defer { ProviderBoundaryEvidence.finish(attempt) }
+    let other = try boundSocket(SOCK_DGRAM)
+    defer { Darwin.close(other.fd) }
+    try await bridge.start(socksPort: socksPort, mtu: 1500, tcpMaxConnections: 8,
+      udpMaxConnections: 8, inboundCredentials: nil, attempt: attempt)
+    do {
+      let appPort: UInt16 = 53100
+      var senders: [UInt16] = []
+      for (index, host) in [echo, other].enumerated() {
+        let payload = Array("one-socket-\(cycle)-host-\(index)".utf8)
+        try bridge.submit(Data(udpPacket(port: host.port, payload: payload, sourcePort: appPort)))
+        senders.append(try echoDatagram(host.fd, expected: payload))
+        let deadline = ContinuousClock.now.advanced(by: .seconds(5))
+        var response = bridge.receive()
+        while response == nil && ContinuousClock.now < deadline {
+          try await Task.sleep(for: .milliseconds(5)); response = bridge.receive()
+        }
+        guard let packet = response.map(Array.init), packet.count >= 28 else {
+          throw Failure(message: "the reply from host \(index) did not reach the app socket")
+        }
+        let headerLength = Int(packet[0] & 15) * 4
+        try require(packet[0] >> 4 == 4 && packet[9] == 17 && packet.count >= headerLength + 8,
+          "reply from host \(index): IP/UDP header")
+        let word: (Int) -> UInt16 = { UInt16(packet[$0]) << 8 | UInt16(packet[$0 + 1]) }
+        try require(Array(packet[12..<20]) == [127, 0, 0, 1, 10, 0, 0, 2]
+          && word(headerLength) == host.port && word(headerLength + 2) == appPort,
+          "reply from host \(index) came from port \(word(headerLength)) to \(word(headerLength + 2)), expected \(host.port) to \(appPort)")
+        try require(Array(packet.dropFirst(headerLength + 8)) == payload, "reply from host \(index): payload")
+      }
+      try require(senders[0] == senders[1],
+        "one app socket reached two hosts from different ports: \(senders[0]) and \(senders[1])")
+      try await bridge.stop(deadline: .seconds(5))
+      print("PASS one app socket reaches two hosts from one port and gets each reply from its host \(cycle)")
+    } catch {
+      try await bridge.stop(deadline: .seconds(5))
+      throw error
+    }
+  }
+
   actor ResolverCompletion {
     var done = false
     var cancelled = false
@@ -411,6 +456,13 @@ struct LiveTunnelChecks {
       text.utf8.withContiguousStorageIfAvailable { UnsafeRawPointer($0.baseAddress) } ?? nil
     }
     let first = try await prepare(port: 9)
+    // The packet bridge relays each app socket's UDP over one association, which the core keeps on one
+    // public port only when the provider's own compile asks for it.
+    let inbounds = (try JSONSerialization.jsonObject(with: Data(first.config.utf8)) as? [String: Any])?["inbounds"]
+    let socksSettings = (inbounds as? [[String: Any]])?.first { $0["tag"] as? String == "elarni-socks" }?["settings"]
+    try require((socksSettings as? [String: Any])?["udpSocketFlows"] as? Bool == true,
+      "the provider compiled the packet bridge's SOCKS inbound without udpSocketFlows")
+    print("PASS the provider compiles the packet bridge's SOCKS inbound with one UDP flow table per app socket")
     try await core.start(first, attempt: attempt)
     do {
       let again = try await prepare(port: 9)
@@ -571,6 +623,8 @@ struct LiveTunnelChecks {
       "schemaVersion": 1, "operation": "compileOutbound", "payload": [
         "outbound": outbound, "socksPort": Int(socksPort),
         "routes": ["rules": [], "dnsServers": ["192.0.2.53"], "fallbackAction": "proxy"],
+        // The packet bridge is this core's SOCKS client, as in the provider.
+        "runtime": ["udpSocketFlows": true],
       ],
     ])
     guard let handle = elarni_handle_new() else { throw Failure(message: "domain handle") }
@@ -901,7 +955,9 @@ struct LiveTunnelChecks {
     return ip + udp
   }
 
-  static func echoDatagram(_ fd: Int32, expected: [UInt8], reply: [UInt8]? = nil) throws {
+  // Returns the port the datagram came from: the core's public port for the app socket.
+  @discardableResult
+  static func echoDatagram(_ fd: Int32, expected: [UInt8], reply: [UInt8]? = nil) throws -> UInt16 {
     var payload = [UInt8](repeating: 0, count: 65535)
     var peer = sockaddr_storage()
     var peerLength = socklen_t(MemoryLayout<sockaddr_storage>.size)
@@ -919,5 +975,11 @@ struct LiveTunnelChecks {
       }
     }
     try require(sent == response.count, "UDP echo response (bytes=\(response.count), sent=\(sent), errno=\(errno))")
+    return withUnsafePointer(to: &peer) {
+      if Int32($0.pointee.ss_family) == AF_INET6 {
+        return $0.withMemoryRebound(to: sockaddr_in6.self, capacity: 1) { UInt16(bigEndian: $0.pointee.sin6_port) }
+      }
+      return $0.withMemoryRebound(to: sockaddr_in.self, capacity: 1) { UInt16(bigEndian: $0.pointee.sin_port) }
+    }
   }
 }

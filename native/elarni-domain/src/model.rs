@@ -193,6 +193,11 @@ pub struct RuntimeOptions {
     pub use_dns_from_json: bool,
     #[serde(default)]
     pub profile_dns_mode: ProfileDnsMode,
+    /// The SOCKS inbound's UDP client is the Apple packet bridge, which opens one association per app
+    /// socket: the core serves each association as one socket with one public port for all its
+    /// destinations. Other SOCKS clients (proxy-only mode) keep the stock UDP handling.
+    #[serde(default)]
+    pub udp_socket_flows: bool,
 }
 
 impl Default for RuntimeOptions {
@@ -216,6 +221,7 @@ impl Default for RuntimeOptions {
             inbound_auth: None,
             use_dns_from_json: true,
             profile_dns_mode: ProfileDnsMode::Inherit,
+            udp_socket_flows: false,
         }
     }
 }

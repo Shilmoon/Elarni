@@ -34,6 +34,8 @@ type SocksServerConfig struct {
 	UDP        bool            `json:"udp"`
 	Host       *Address        `json:"ip"`
 	UserLevel  uint32          `json:"userLevel"`
+	// UDPSocketFlows serves each UDP association as one app socket, as the TUN serves one (Elarni).
+	UDPSocketFlows bool `json:"udpSocketFlows"`
 }
 
 func (v *SocksServerConfig) Build() (proto.Message, error) {
@@ -59,6 +61,7 @@ func (v *SocksServerConfig) Build() (proto.Message, error) {
 	}
 
 	config.UdpEnabled = v.UDP
+	config.UdpSocketFlows = v.UDPSocketFlows
 	if v.Host != nil {
 		config.Address = v.Host.Build()
 	}
