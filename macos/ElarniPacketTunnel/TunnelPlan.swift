@@ -177,7 +177,12 @@ struct TunnelPlan: Codable, Sendable {
 
   static func routeModel(revision: String, digest: String, container: URL) throws -> [String: Any] {
     let data = try Data(contentsOf: routeModelURL(revision: revision, container: container), options: [.mappedIfSafe])
-    guard data.count <= 8 * 1024 * 1024,
+#if os(iOS)
+    let maxBytes = 2 * 1024 * 1024
+#else
+    let maxBytes = 8 * 1024 * 1024
+#endif
+    guard data.count <= maxBytes,
           SHA256.hash(data: data).map({ String(format: "%02x", $0) }).joined() == digest,
           let model = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
       throw TunnelPlanError.invalidRoutingRevision
@@ -323,8 +328,18 @@ struct TunnelRuntimeSettings: Codable, Sendable, Equatable {
   let tcpMaxConnections: Int
   let udpMaxConnections: Int
   let sniffingEnabled: Bool
-  let monitoringEnabled: Bool
+  var monitoringEnabled: Bool
   let hideVPNIcon: Bool
+
+  /// Whether `other` can replace this plan's core in place without restarting the provider.
+  /// `monitoringEnabled` is a UI-only preference never read by the provider.
+  func matchesForLiveSwitch(_ other: TunnelRuntimeSettings) -> Bool {
+    var lhs = self
+    var rhs = other
+    lhs.monitoringEnabled = false
+    rhs.monitoringEnabled = false
+    return lhs == rhs
+  }
   let includedRoutes: [String]
   let excludedRoutes: [String]
 
@@ -458,11 +473,12 @@ struct ControlledRoute: Codable, Sendable {
 }
 
 struct TunnelPlanEnvelope: Codable, Sendable {
+  static let maxPayloadBytes = 64 * 1024
   let payload: Data
   let digest: Data
 
   func validatedPlan() throws -> TunnelPlan {
-    guard payload.count <= 64 * 1024, digest.count == SHA256.byteCount else {
+    guard payload.count <= Self.maxPayloadBytes, digest.count == SHA256.byteCount else {
       throw TunnelPlanError.invalidBounds
     }
     guard Data(SHA256.hash(data: payload)) == digest else { throw TunnelPlanError.digestMismatch }

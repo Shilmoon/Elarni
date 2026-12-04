@@ -20,7 +20,12 @@ final class IOSVPNController {
   @ObservationIgnored private var observer: NSObjectProtocol?
   /// Whether Connect on untrusted Wi-Fi may install its rules now; the app model decides.
   @ObservationIgnored var untrustedWiFiArmed: () -> Bool = { false }
-  var active: Bool { [.connected, .connecting, .reasserting, .disconnecting].contains(status) }
+  /// Injectable preference loader so tests can exercise duplicate-manager load and repair without OS VPN preferences.
+  @ObservationIgnored var loadPreferences: (() async throws -> [NETunnelProviderManager])?
+  private static func isActive(_ status: NEVPNStatus) -> Bool {
+    [.connected, .connecting, .reasserting, .disconnecting].contains(status)
+  }
+  var active: Bool { Self.isActive(status) }
   var connected: Bool { [.connected, .reasserting].contains(status) }
   var providerReady: Bool {
     status == .connected && provider["state"] as? String == "connected"
@@ -69,18 +74,39 @@ final class IOSVPNController {
     }
   }
 
-  func load() async throws {
+  func ownedManagers() async throws -> [NETunnelProviderManager] {
+    let managers: [NETunnelProviderManager]
+    if let loadPreferences {
+      managers = try await loadPreferences()
+    } else {
 #if targetEnvironment(simulator)
-    status = .disconnected
+      managers = manager.map { [$0] } ?? []
 #else
-    let managers = try await NETunnelProviderManager.loadAllFromPreferences()
-    let matches = managers.filter { ($0.protocolConfiguration as? NETunnelProviderProtocol)?.providerBundleIdentifier == extensionID }
-    guard matches.count <= 1 else { throw IOSAppError.providerUnavailable }
+      managers = try await NETunnelProviderManager.loadAllFromPreferences()
+#endif
+    }
+    return managers.filter {
+      ($0.protocolConfiguration as? NETunnelProviderProtocol)?.providerBundleIdentifier == extensionID
+    }
+  }
+
+  func load() async throws {
+    if loadPreferences == nil {
+#if targetEnvironment(simulator)
+      status = .disconnected
+      return
+#endif
+    }
+    let matches = try await ownedManagers()
+    guard matches.count <= 1 else {
+      manager = nil
+      updateStatus()
+      throw IOSAppError.providerUnavailable
+    }
     manager = matches.first
     // Covers a configuration saved before this note existed, and On Demand changed in iOS Settings.
     IOSOnDemandRestart.setArmed(manager?.isOnDemandEnabled == true)
     updateStatus()
-#endif
   }
 
   private func updateStatus() {
@@ -200,12 +226,52 @@ final class IOSVPNController {
   }
 
   func removePlan() async throws {
-    guard let manager else { return }
     guard !active else { throw IOSAppError.busy }
-    try await manager.removeFromPreferences()
+    var targets = try await ownedManagers()
+    if let current = manager, !targets.contains(where: { $0 === current }) {
+      targets.append(current)
+    }
+    var firstError: Error?
+    for item in targets {
+      try Task.checkCancellation()
+      if item.isOnDemandEnabled || !(item.onDemandRules ?? []).isEmpty {
+        item.isOnDemandEnabled = false
+        item.onDemandRules = nil
+        do {
+          try await item.saveToPreferences()
+          try await item.loadFromPreferences()
+        } catch is CancellationError {
+          throw CancellationError()
+        } catch {
+          // Best-effort On-Demand disarm before stopping and removing the profile.
+        }
+      }
+      if Self.isActive(item.connection.status) {
+        item.connection.stopVPNTunnel()
+        let deadline = Date().addingTimeInterval(20)
+        while Self.isActive(item.connection.status) {
+          try Task.checkCancellation()
+          if Date() >= deadline {
+            if firstError == nil { firstError = IOSAppError.operationTimedOut }
+            break
+          }
+          try await Task.sleep(for: .milliseconds(150))
+        }
+      }
+      do {
+        try await item.removeFromPreferences()
+      } catch is CancellationError {
+        throw CancellationError()
+      } catch {
+        if firstError == nil { firstError = error }
+      }
+    }
     IOSOnDemandRestart.setArmed(false)
     self.manager = nil
     updateStatus()
+    if let firstError { throw firstError }
+    let remaining = try await ownedManagers()
+    guard remaining.isEmpty else { throw IOSAppError.providerUnavailable }
   }
 
   func clearSavedPlan() async throws {
@@ -244,7 +310,7 @@ final class IOSVPNController {
     guard let old, let previous = try? JSONDecoder().decode(TunnelPlan.self, from: old),
           let candidate = try? JSONDecoder().decode(TunnelPlan.self, from: next) else { return false }
     return previous.effectiveBackend == .nativeTun2Proxy && candidate.effectiveBackend == .nativeTun2Proxy &&
-      previous.runtimeSettings == candidate.runtimeSettings && previous.socksPort == candidate.socksPort && previous.mtu == candidate.mtu
+      previous.runtimeSettings.matchesForLiveSwitch(candidate.runtimeSettings) && previous.socksPort == candidate.socksPort && previous.mtu == candidate.mtu
   }
 
   func replacePlan(_ data: Data, settings: IOSTunnelSettings,
@@ -255,8 +321,11 @@ final class IOSVPNController {
         try await switchPlan(data)
         return
       } catch IOSAppError.bridgeLost {
-        // The packet bridge died before or during the live switch; fall through to a full restart.
-        guard allowBridgeRestart() else { throw IOSAppError.bridgeLost }
+        // The packet bridge died before or during the live switch; fall through to a full restart
+        // only when automatic teardown is allowed (never under kill switch).
+        guard (!automatic || allowsAutomaticProviderRestart(settings: settings)) && allowBridgeRestart() else {
+          throw IOSAppError.bridgeLost
+        }
       }
     } else {
       let previouslyLost = bridgeLost
@@ -277,8 +346,13 @@ final class IOSVPNController {
         }
       }
       if previouslyLost || bridgeLost {
-        guard allowBridgeRestart() else { throw IOSAppError.bridgeLost }
+        guard (!automatic || allowsAutomaticProviderRestart(settings: settings)) && allowBridgeRestart() else {
+          throw IOSAppError.bridgeLost
+        }
       }
+    }
+    if automatic && active && !allowsAutomaticProviderRestart(settings: settings) {
+      throw bridgeLost ? IOSAppError.bridgeLost : AutomationFailure.unsupportedPolicy
     }
     if active { try await disconnect() }
     try Task.checkCancellation()

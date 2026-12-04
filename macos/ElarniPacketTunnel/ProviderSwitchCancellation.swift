@@ -1,17 +1,29 @@
 import Foundation
 
-// Cancellation may arrive before the switch message. Keep its identity until
-// admission; saturation rejects further work instead of forgetting cancellation.
+// Cancellation may arrive before the switch message. Keep its identity within
+// the active session epoch until admission; saturation rejects further work
+// instead of forgetting cancellation.
 final class ProviderSwitchCancellation: @unchecked Sendable {
+  private static let maxCancelled = 64
+  private static let maxFinished = 128
+
   private let lock = NSLock()
+  private var epoch: UInt64 = 0
   private var active: UUID?
   private var cancelled: Set<UUID> = []
+  private var finishedOrder: [UUID] = []
+  private var finishedSet: Set<UUID> = []
 
-  var saturated: Bool { lock.withLock { cancelled.count >= 64 } }
+  var saturated: Bool { lock.withLock { cancelled.count >= Self.maxCancelled } }
+
+  var currentEpoch: UInt64 { lock.withLock { epoch } }
 
   func admit(_ id: UUID) -> Bool {
     lock.withLock {
-      guard active == nil, cancelled.count < 64, !cancelled.contains(id) else { return false }
+      guard active == nil,
+            cancelled.count < Self.maxCancelled,
+            !cancelled.contains(id),
+            !finishedSet.contains(id) else { return false }
       active = id
       return true
     }
@@ -19,7 +31,9 @@ final class ProviderSwitchCancellation: @unchecked Sendable {
 
   func cancel(_ id: UUID) -> Bool {
     lock.withLock {
-      if cancelled.count < 64 || active == id { cancelled.insert(id) }
+      // A switch that already finished cleanly must not consume a cancellation slot.
+      if finishedSet.contains(id) { return false }
+      if cancelled.count < Self.maxCancelled || active == id { cancelled.insert(id) }
       return active == id
     }
   }
@@ -31,7 +45,27 @@ final class ProviderSwitchCancellation: @unchecked Sendable {
   func finish(_ id: UUID) {
     lock.withLock {
       if active == id { active = nil }
-      // Keep cancelled identities: a delayed duplicate cannot revive an attempt.
+      // Keep cancelled identities for the session epoch so a delayed duplicate cannot revive
+      // an attempt; record completed non-cancelled identities in a bounded FIFO so late
+      // cancel messages for already-finished switches do not saturate the cancellation set.
+      if !cancelled.contains(id), finishedSet.insert(id).inserted {
+        finishedOrder.append(id)
+        if finishedOrder.count > Self.maxFinished {
+          let evicted = finishedOrder.removeFirst()
+          finishedSet.remove(evicted)
+        }
+      }
+    }
+  }
+
+  /// Advances the session epoch on provider cleanup so a restarted tunnel session starts fresh.
+  func reset() {
+    lock.withLock {
+      epoch &+= 1
+      active = nil
+      cancelled.removeAll()
+      finishedOrder.removeAll()
+      finishedSet.removeAll()
     }
   }
 }

@@ -491,6 +491,48 @@ struct ProviderPathTracker {
   }
 }
 
+/// Tracks the in-flight path restart by its own monotonic identity (separate from the reused
+/// lifecycle generation) so a yielded restart never poisons later overlapping switches or retries.
+struct ProviderPathRestartState {
+  struct Active: Equatable {
+    let id: UInt64
+    let generation: ProviderLifecycleGeneration
+  }
+
+  private var nextID: UInt64 = 0
+  private(set) var active: Active?
+  private var yieldedID: UInt64?
+
+  mutating func begin(_ generation: ProviderLifecycleGeneration) -> UInt64 {
+    nextID &+= 1
+    let id = nextID
+    active = Active(id: id, generation: generation)
+    yieldedID = nil
+    return id
+  }
+
+  /// Marks the currently active path restart as yielded to a user switch; returns its generation
+  /// once per restart so concurrent switches do not double-yield the same restart.
+  mutating func yield() -> ProviderLifecycleGeneration? {
+    guard let current = active, yieldedID != current.id else { return nil }
+    yieldedID = current.id
+    return current.generation
+  }
+
+  /// Completes path restart `id` and returns whether a user switch made it yield.
+  mutating func finish(_ id: UInt64) -> Bool {
+    let yielded = yieldedID == id
+    if active?.id == id { active = nil }
+    if yieldedID == id { yieldedID = nil }
+    return yielded
+  }
+
+  mutating func reset() {
+    active = nil
+    yieldedID = nil
+  }
+}
+
 // Whether the connected server passes traffic: checked once after Connect, then
 // each interval while traffic leaves. An idle tunnel is not checked, even after a
 // failed check: nothing needs the server, and each check keeps the radio awake.

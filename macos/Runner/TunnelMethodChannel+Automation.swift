@@ -432,6 +432,9 @@ extension TunnelMethodChannel {
       self.coreFailover = nil
       self.invalidateAutomation()
     }
+    if connection.status == .invalid {
+      self.manager = nil
+    }
     // A core or bridge that stops by itself leaves the provider reasserting behind its routes.
     if connection.status == .reasserting, let selected = self.manager {
       self.restartStoppedCore(selected)

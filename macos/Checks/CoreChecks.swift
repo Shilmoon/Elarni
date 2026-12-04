@@ -573,6 +573,57 @@ struct CoreChecks {
       try expect(!cancellations.admit(active), "duplicate revived finished cancellation")
       for _ in 0..<62 { _ = cancellations.cancel(UUID()) }
       try expect(cancellations.saturated && !cancellations.admit(UUID()), "saturated cancellation cache forgot identity")
+      let epochBefore = cancellations.currentEpoch
+      cancellations.reset()
+      try expect(cancellations.currentEpoch != epochBefore && !cancellations.saturated, "reset did not clear saturation")
+      // Late cancels for already-finished switches must not saturate the cancellation cache.
+      for _ in 0..<80 {
+        let completed = UUID()
+        try expect(cancellations.admit(completed), "completed switch rejected before saturation")
+        cancellations.finish(completed)
+        try expect(!cancellations.cancel(completed), "late cancel on finished switch claimed active")
+      }
+      try expect(!cancellations.saturated && cancellations.admit(UUID()), "finished-switch cancels saturated cache")
+    }
+
+    try check("path restart yield identity resets per restart on the same lifecycle generation") {
+      let generation = ProviderLifecycleGeneration(rawValue: 1)
+      var restarts = ProviderPathRestartState()
+      var tracker = ProviderPathTracker()
+      tracker.pathChanged(signature: "wifi:1", satisfied: true, running: true)
+      tracker.noteCore(tracker.token())
+      tracker.pathChanged(signature: "cell:2", satisfied: true, running: true)
+
+      let firstID = restarts.begin(generation)
+      try expect(restarts.yield() == generation, "first path restart did not yield to user switch")
+      try expect(restarts.yield() == nil, "same path restart yielded twice")
+      try expect(restarts.finish(firstID), "first path restart forgot yield status")
+      try expect(tracker.delayAfterRefresh(code: "cancelled", stalled: false, yielded: true) == nil,
+                 "yielded restart scheduled duplicate retry")
+
+      // A later path restart on the same session generation must be fresh: both yieldable
+      // and able to retry when cancelled without yielding.
+      let secondID = restarts.begin(generation)
+      try expect(secondID != firstID, "path restart ID did not advance")
+      let secondYielded = restarts.finish(secondID)
+      try expect(!secondYielded, "later path restart inherited stale yielded flag")
+      try expect(tracker.delayAfterRefresh(code: "cancelled", stalled: false, yielded: secondYielded) != nil,
+                 "non-yielded cancelled path restart silently halted retries")
+
+      let thirdID = restarts.begin(generation)
+      try expect(restarts.yield() == generation, "later path restart on same generation could not yield")
+      restarts.reset()
+      try expect(!restarts.finish(thirdID) && restarts.active == nil, "reset did not clear path restart state")
+    }
+
+    try check("runtime live-switch comparison ignores UI-only monitoringEnabled") {
+      var modified = TunnelRuntimeSettings.defaults
+      modified.monitoringEnabled = true
+      try expect(TunnelRuntimeSettings.defaults.matchesForLiveSwitch(modified),
+                 "monitoringEnabled toggle forced non-live restart")
+      let changed = try plan(settings: ["muxEnabled": true]).runtimeSettings
+      try expect(!TunnelRuntimeSettings.defaults.matchesForLiveSwitch(changed),
+                 "real runtime setting change passed live-switch match")
     }
 
     try check("runtime rejects stale reservations and late callbacks") {

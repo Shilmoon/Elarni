@@ -227,6 +227,26 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
 
 ### Fixed
 
+- iOS: automatic recovery now builds the replacement plan first and recovers an active tunnel via
+  an in-provider live switch instead of disconnecting and dropping On Demand, so a kill-switch-protected
+  connection (`Include all networks`) stays blocking if plan building, live switching, or recovery fails.
+- macOS: explicit Disconnect and Repair now treat pre-stop provider IPC as bounded best-effort so an
+  unresponsive or rejected packet tunnel extension can no longer block disabling On Demand and stopping
+  the tunnel.
+- macOS and iOS: Repair now enumerates and removes all Elarni VPN configurations (recovering from
+  duplicate `NETunnelProviderManager` profiles) and verifies none remain; macOS also invalidates a
+  cached `.invalid` VPN manager on reload.
+- macOS: ICMP ping refuses while connected with `Include all networks` enabled instead of tearing
+  down the kill switch; intentional restarts for ICMP and settings edits track `providerRestartDepth`
+  so disconnect notifications do not trigger false unexpected-drop recovery; newly chosen occupied
+  listener ports and oversized (> 64 KiB) tunnel plans are rejected before stopping or saving.
+- iOS: policy-only settings edits (On Demand, untrusted Wi-Fi rules, and monitoring toggle) update
+  preferences and On-Demand rules without disconnecting an active VPN.
+- Apple packet tunnel provider: path-restart yield tracking uses a monotonic per-restart identity,
+  switch cancellation resets per session epoch and ignores late cancels for already-finished switches,
+  cleanup cancels pending path settle timers and clears stale plan digest state, and native JSON
+  compilation releases temporary Foundation objects promptly via `autoreleasepool` while clearing
+  cached core manifests on stop.
 - Server names from a provider lose control characters and text-direction overrides, and line
   breaks and tabs in them become spaces. A server without a name, or with one over 256 characters, is named
   after its protocol, transport and security ("VLESS · tcp · reality") on every platform, instead

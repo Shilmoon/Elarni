@@ -957,7 +957,9 @@ final class IOSAppModel {
                                                       edited: edited || recoveryEdited) : nil)
     try plan.validate()
     let encoder = JSONEncoder(); encoder.outputFormatting = [.sortedKeys]
-    return try encoder.encode(plan)
+    let data = try encoder.encode(plan)
+    guard data.count <= TunnelPlanEnvelope.maxPayloadBytes else { throw IOSAppError.invalidSettings }
+    return data
   }
 
   func compile(_ config: [String: Any], routes: [String: Any]?, preference: String?, port: Int,
@@ -998,11 +1000,45 @@ final class IOSAppModel {
     guard next != settings else { return }
     if next.connectOnUntrustedWiFi == true && settings.connectOnUntrustedWiFi != true { commands.armUntrustedWiFi() }
     try await changingTunnel { [self] in
-      guard vpn.connected || !vpn.active else { throw IOSAppError.busy }
       let previous = settings
+      var connectionSettings = next
+      connectionSettings.onDemandEnabled = previous.onDemandEnabled
+      connectionSettings.connectOnUntrustedWiFi = previous.connectOnUntrustedWiFi
+      connectionSettings.trustedWiFiNetworks = previous.trustedWiFiNetworks
+      connectionSettings.monitoringEnabled = previous.monitoringEnabled
+      // Policy/UI-only edits update preferences and On-Demand rules without tearing down an active VPN.
+      let policyOnly = connectionSettings == previous
+      guard policyOnly || vpn.connected || !vpn.active else { throw IOSAppError.busy }
       let wasConnected = vpn.connected
       let waiting = onDemandWaiting
       let previousPlan = vpn.savedPlan
+      if policyOnly {
+        let onDemandChanged = next.onDemandEnabled != previous.onDemandEnabled
+          || next.connectOnUntrustedWiFi != previous.connectOnUntrustedWiFi
+          || next.trustedWiFiNetworks != previous.trustedWiFiNetworks
+        do {
+          settings = next
+          if onDemandChanged {
+            if vpn.active, let existingPlan = previousPlan {
+              try await vpn.persist(existingPlan, settings: next, allowOnDemand: commands.intent == .connected)
+            } else if onDemandWaiting, let id = selectedID {
+              try await vpn.persist(try await makePlan(nodeID: id), settings: next, allowOnDemand: commands.intent == .connected)
+            } else if !vpn.active {
+              try await vpn.clearSavedPlan()
+            }
+          }
+          try write(next, name: "ios-settings.json")
+        } catch {
+          settings = previous
+          try Task.checkCancellation()
+          if onDemandChanged, vpn.active || waiting, let previousPlan {
+            do { try await vpn.persist(previousPlan, settings: previous, allowOnDemand: commands.intent == .connected) }
+            catch { throw IOSAppError.switchRestoreFailed }
+          }
+          throw error
+        }
+        return
+      }
       if vpn.active { try await vpn.disconnect() }
       do {
         settings = next
@@ -1142,6 +1178,7 @@ final class IOSAppModel {
     try commands.persist(.disconnected)
     recovery.stop(); try saveEpisode()
     if let store, store.runtimeReconciliationRequired { try store.finishRuntimeReconciliation() }
+    if !loaded { await start() }
     notice = String(localized: "VPN configuration removed. Connect to create it again.")
   }
 
@@ -1893,9 +1930,23 @@ final class IOSAppModel {
         if retry, !(self.healthFailureUnverified.contains(node.id) && self.vpn.connected && !failed),
            !stalled || self.recovery.restartForStall(server: self.stallServer(node)) {
           try await self.changingTunnel { [self] in
-            if vpn.active { try await vpn.disconnect() }
+            // Build the replacement plan before any switch or teardown, and never drop a
+            // kill-switch-protected tunnel automatically: recover via live in-provider switch.
+            let plan = try await makePlan(nodeID: node.id)
             try Task.checkCancellation()
-            try await vpn.connect(try await makePlan(nodeID: node.id), settings: settings)
+            do {
+              try await vpn.replacePlan(plan, settings: settings, automatic: true, allowBridgeRestart: {
+                self.vpn.allowsAutomaticProviderRestart(settings: self.settings) && self.takeAutoBridgeRestart()
+              })
+            } catch IOSAppError.bridgeLost {
+              throw AutomationFailure.providerFailure
+            } catch AutomationFailure.unsupportedPolicy where vpn.active && !vpn.allowsAutomaticProviderRestart(settings: settings) {
+              throw AutomationFailure.providerFailure
+            }
+            try Task.checkCancellation()
+            if vpn.savedPlan != plan {
+              try await vpn.persist(plan, settings: settings, allowOnDemand: commands.intent == .connected)
+            }
           }
         }
         if !canVerifyTraffic {

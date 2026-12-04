@@ -148,9 +148,52 @@ extension TunnelMethodChannel {
     do { try await setOnDemand(selected, enabled: false) }
     catch is CancellationError { throw CancellationError() }
     catch { suspensionFailed = true }
-    try await disconnectAndWait(since: stopRequestedAt)
+    try await disconnectAndWait(selected, since: stopRequestedAt)
     rolledBackPlanDigests.removeAll()
     if suspensionFailed { throw RunnerTunnelError.onDemandSuspensionFailed }
+    try commands.requireReadableIntent()
+    try? subscriptions?.reclaimRetiredSecrets()
+    await reclaimRoutingFiles()
+  }
+  @MainActor
+  func repairTunnel() async throws {
+    guard commands.intent == .disconnected else { throw RunnerTunnelError.invalidState }
+    bridgeRestartFailed = false
+    let stopRequestedAt = Date()
+    let matching = try await loadAllOwnedManagers()
+    manager = nil
+    var firstError: Error?
+    for selected in matching {
+      try Task.checkCancellation()
+      if selected.connection.status != .invalid {
+        try await prepareProviderStop(selected)
+        do { try await setOnDemand(selected, enabled: false) }
+        catch is CancellationError { throw CancellationError() }
+        catch {
+          // Best-effort On-Demand disarm before stopping and removing the profile.
+        }
+        do { try await disconnectAndWait(selected, since: stopRequestedAt) }
+        catch is CancellationError { throw CancellationError() }
+        catch { if firstError == nil { firstError = error } }
+      }
+      do {
+        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+          selected.removeFromPreferences { error in
+            if let error { continuation.resume(throwing: error) }
+            else { continuation.resume(returning: ()) }
+          }
+        }
+      } catch is CancellationError {
+        throw CancellationError()
+      } catch {
+        if firstError == nil { firstError = error }
+      }
+    }
+    manager = nil
+    rolledBackPlanDigests.removeAll()
+    if let firstError { throw firstError }
+    let remaining = try await loadAllOwnedManagers()
+    guard remaining.isEmpty else { throw RunnerTunnelError.invalidState }
     try commands.requireReadableIntent()
     try? subscriptions?.reclaimRetiredSecrets()
     await reclaimRoutingFiles()
@@ -188,23 +231,26 @@ extension TunnelMethodChannel {
       let generation: UInt64
       let code: String?
     }
-    guard let session = selected.connection as? NETunnelProviderSession,
-          let state = try await sendProviderMessage(Data("state".utf8), session: session),
-          let identity = try? JSONDecoder().decode(Reply.self, from: state),
-          !identity.instanceID.isEmpty, identity.instanceID.count <= 64 else {
-      throw RunnerTunnelError.invalidState
+    do {
+      guard let session = selected.connection as? NETunnelProviderSession,
+            let state = try await sendProviderMessage(Data("state".utf8), session: session, timeout: 2.5),
+            let identity = try? JSONDecoder().decode(Reply.self, from: state),
+            !identity.instanceID.isEmpty, identity.instanceID.count <= 64 else {
+        try Task.checkCancellation()
+        return
+      }
+      let request = try JSONSerialization.data(withJSONObject: [
+        "schemaVersion": 1, "operation": "prepareStop",
+        "instanceID": identity.instanceID, "generation": identity.generation,
+      ])
+      // Best-effort orderly drain while routes are up; a wedged, restarting, or rejected
+      // provider must never block explicit Disconnect or Repair from disabling On Demand and stopping.
+      _ = try await sendProviderMessage(request, session: session, timeout: 3)
+    } catch is CancellationError {
+      throw CancellationError()
+    } catch {
+      try Task.checkCancellation()
     }
-    let request = try JSONSerialization.data(withJSONObject: [
-      "schemaVersion": 1, "operation": "prepareStop",
-      "instanceID": identity.instanceID, "generation": identity.generation,
-    ])
-    // A fail-closed (quarantined) provider has no runtime left to drain, and
-    // stopping it is the user's way out of its blocked network.
-    guard let data = try await sendProviderMessage(request, session: session),
-          let reply = try? JSONDecoder().decode(Reply.self, from: data),
-          reply.code == "stopped" || reply.code == "quarantined",
-          reply.instanceID == identity.instanceID,
-          reply.generation == identity.generation else { throw RunnerTunnelError.invalidState }
     try Task.checkCancellation()
   }
   @MainActor
@@ -606,7 +652,10 @@ extension TunnelMethodChannel {
   }
   @MainActor
   func disconnectAndWait(since stopRequestedAt: Date = Date()) async throws {
-    let selected = try await loadManager()
+    try await disconnectAndWait(try await loadManager(), since: stopRequestedAt)
+  }
+  @MainActor
+  func disconnectAndWait(_ selected: NETunnelProviderManager, since stopRequestedAt: Date = Date()) async throws {
 #if DEBUG
     // Disabling On Demand can itself initiate the orderly provider stop.
     let stopStartedAt = Int64(stopRequestedAt.timeIntervalSince1970 * 1000)
@@ -693,15 +742,23 @@ extension TunnelMethodChannel {
     throw RunnerTunnelError.invalidState
   }
   @MainActor
-  func loadManager() async throws -> NETunnelProviderManager {
+  func loadAllOwnedManagers() async throws -> [NETunnelProviderManager] {
     try Task.checkCancellation()
-    if let manager { return manager }
     let managers = try await loadPreferences()
     try Task.checkCancellation()
-    let matching = managers.filter {
+    return managers.filter {
       ($0.protocolConfiguration as? NETunnelProviderProtocol)?.providerBundleIdentifier ==
         "com.elarni.mac.packet-tunnel"
     }
+  }
+  @MainActor
+  func loadManager() async throws -> NETunnelProviderManager {
+    try Task.checkCancellation()
+    if let cached = manager {
+      if cached.connection.status != .invalid { return cached }
+      manager = nil
+    }
+    let matching = try await loadAllOwnedManagers()
     guard matching.count <= 1 else { throw RunnerTunnelError.invalidState }
     guard let selected = matching.first else { throw RunnerTunnelError.notPrepared }
     manager = selected
@@ -830,15 +887,17 @@ extension TunnelMethodChannel {
   func makePlan(
     secretRef: String,
     routingRevision: RuntimeRoutingRevision? = nil,
-    automation: AutomationConfiguration? = nil
+    automation: AutomationConfiguration? = nil,
+    settings overrideSettings: AppTunnelSettings? = nil
   ) throws -> Data {
     let store = try subscriptionStore()
     let nodeID = try store.nodeID(secretRef: secretRef)
-    let settings = settingsStore.current.applyingIPPreference(try store.ipPreference(nodeID: nodeID))
+    let baseSettings = overrideSettings ?? settingsStore.current
+    let settings = baseSettings.applyingIPPreference(try store.ipPreference(nodeID: nodeID))
     var plan: [String: Any] = [
       "schemaVersion": 1,
       "secretRef": secretRef,
-      "socksPort": settingsStore.current.socksPort,
+      "socksPort": baseSettings.socksPort,
       "mtu": 1_500,
       "dnsServers": ["198.18.0.1", "2001:2::1"],
       "controlledRoutes": [],
@@ -855,7 +914,7 @@ extension TunnelMethodChannel {
         plan["assetRevision"] = assetRevision
       }
     }
-    if settingsStore.current.xrayTunEnabled {
+    if baseSettings.xrayTunEnabled {
       plan["backend"] = "xrayTun"
     }
     if format == "xrayProfile", let failover = coreFailover(nodeID: nodeID, routingRevision: routingRevision, store: store,
@@ -863,7 +922,11 @@ extension TunnelMethodChannel {
          edited: automation.map { $0.nodeIDs != automationConfiguration.nodeIDs } ?? false) {
       plan["failover"] = failover
     }
-    return try JSONSerialization.data(withJSONObject: plan, options: [.sortedKeys])
+    let data = try JSONSerialization.data(withJSONObject: plan, options: [.sortedKeys])
+    guard data.count <= AppTunnelSettings.maxPlanPayloadBytes else {
+      throw RunnerTunnelError.invalidSettings
+    }
+    return data
   }
 }
 

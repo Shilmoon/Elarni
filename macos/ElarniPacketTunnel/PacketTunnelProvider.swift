@@ -38,9 +38,8 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
   // Stall restarts since a check last passed; each one doubles the failed checks the next needs.
   private var stallRestarts = 0
   private var pathSettle: Task<Void, Never>?
-  // The path restart in flight, and the one a user switch made give way.
-  private var pathRestart: ProviderLifecycleGeneration?
-  private var pathRestartYielded: ProviderLifecycleGeneration?
+  // The path restart in flight, tracked by a distinct monotonic ID per restart.
+  private var pathRestart = ProviderPathRestartState()
   // The switch past its point of no return: the old core's monitor is paused and the core stops next.
   private var switchCommitted: ProviderLifecycleGeneration?
   // Counts the switches that stopped the core. A path restart keeps the plan, its digest and the lifecycle
@@ -275,8 +274,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
         // A path restart in flight gives way, or, past its commit, finishes first: this switch
         // restarts the core on the new path too.
         if debugGeneration == nil, let pending = backendLock.withLock({ () -> (restart: ProviderLifecycleGeneration, committed: Bool)? in
-          guard let restart = pathRestart, restart != pathRestartYielded else { return nil }
-          pathRestartYielded = restart
+          guard let restart = pathRestart.yield() else { return nil }
           return (restart, switchCommitted == restart)
         }) {
           if !pending.committed { runtime.cancelStartup(pending.restart) }
@@ -514,23 +512,24 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
       }
       return
     }
-    backendLock.withLock { pathRestart = generation }
+    let restartID = backendLock.withLock { pathRestart.begin(generation) }
     DiagnosticLog.record("path_restart", ["generation": Int64(generation.rawValue), "refresh": work.refreshOnly ? 1 : 0])
     let launched = runtime.launchStartup(generation: generation) { [weak self] in
       guard let self else { return }
-      self.finishPathRestart(generation, code: await self.boundedSwitch(plan: plan, generation: generation,
-                                                                       refreshOnly: work.refreshOnly))
+      self.finishPathRestart(generation, restartID: restartID,
+                             code: await self.boundedSwitch(plan: plan, generation: generation,
+                                                            refreshOnly: work.refreshOnly))
     }
     if !launched {
       lifecycle.finishSwitch(generation, restored: true)
       backendLock.withLock {
-        pathRestart = nil
+        _ = pathRestart.finish(restartID)
         retryPathCheck()
       }
     }
   }
 
-  private func finishPathRestart(_ generation: ProviderLifecycleGeneration, code: String) {
+  private func finishPathRestart(_ generation: ProviderLifecycleGeneration, restartID: UInt64, code: String) {
 #if os(iOS)
     let current = lifecycle.state
     if current == .protectedFailure(generation) || current == .quarantinedFailClosed(generation) {
@@ -542,10 +541,10 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
     DiagnosticLog.record("path_restart_done", ["switched": code == "switched" ? 1 : 0])
     runtime.startupFinished(generation)
     backendLock.withLock {
-      pathRestart = nil
+      let yielded = pathRestart.finish(restartID)
       if !lifecycle.bridgeLost(generation),
          let delay = pathTracker.delayAfterRefresh(code: code, stalled: coreStalled,
-                                                   yielded: pathRestartYielded == generation) {
+                                                   yielded: yielded) {
         schedulePathCheck(after: delay)
       }
     }
@@ -796,7 +795,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
     guard let (oldPlan, oldCore) = previous,
           plan.effectiveBackend == .nativeTun2Proxy,
           oldPlan.effectiveBackend == plan.effectiveBackend,
-          oldPlan.runtimeSettings == plan.runtimeSettings,
+          oldPlan.runtimeSettings.matchesForLiveSwitch(plan.runtimeSettings),
           oldPlan.socksPort == plan.socksPort, oldPlan.mtu == plan.mtu else {
       lifecycle.finishSwitch(generation, restored: true)
       return "rejected"
@@ -1110,6 +1109,10 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
     startupCompletion: ((Error?) -> Void)? = nil,
     debugRequestID: UUID? = nil
   ) {
+    backendLock.withLock {
+      pathSettle?.cancel()
+      pathSettle = nil
+    }
     let requiresSettingsRollback = startupError != nil
     ProviderLifecycleRuntime.cleanup(
       detached: detached,
@@ -1173,6 +1176,11 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
         self.setActiveBackend(nil)
         self.backendLock.withLock {
           self.activeConfiguration = nil
+          self.activePlanDigest = nil
+          self.pathSettle?.cancel()
+          self.pathSettle = nil
+          self.pathRestart.reset()
+          self.switchCommitted = nil
           self.pathTracker.reset()
           self.sleepClock = ProviderSleepClock()
           self.coreStalled = false
@@ -1180,6 +1188,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
           self.sessionCredentials?.clear()
           self.sessionCredentials = nil
         }
+        self.switchCancellation.reset()
 #if DEBUG
         self.debugFaults.finish(ownersRemain ? "cleanupFailed" : (startupError == nil ? "stopped" : "startupFailed"),
                                generation: generation.rawValue, requestID: debugRequestID)

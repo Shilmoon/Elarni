@@ -234,6 +234,10 @@ struct NativeControlChecks {
     await record { try await nodeConfigCheck(defaults: defaults) }
     await record { try await shareLinksCheck(defaults: defaults) }
     await record { try await versionsFolderCheck() }
+    await record { try await unresponsivePrepareStopDisconnectAndRepairCheck(defaults: defaults) }
+    await record { try await duplicateManagersRepairAndInvalidCacheCheck(defaults: defaults) }
+    await record { try await icmpKillSwitchGuardAndSettingsRestartCheck(defaults: defaults) }
+    await record { try await oversizedPlanCapCheck(defaults: defaults) }
 
     // Call the actual socket probe without measureICMP, which requires an OS
     // VPN manager. Loopback exposes address-family selection without a tunnel.
@@ -309,6 +313,275 @@ struct NativeControlChecks {
           channelExact == nil, channelRelative == nil, channelMissingKey == nil
     else { throw Failure(message: "routingApplicationRule channel handler returned unexpected result: \(String(describing: channelSuggested))") }
     print("PASS apps in version folders, such as Claude Code, match every version")
+  }
+
+  private static func makeFixtureStore(in directory: URL) throws -> SubscriptionStore {
+    var values: [String: Data] = [:]
+    func key(_ query: CFDictionary) -> String { (query as NSDictionary)[kSecAttrAccount] as! String }
+    let secrets = SubscriptionSecretAccess(add: { query, _ in
+      values[key(query)] = (query as NSDictionary)[kSecValueData] as? Data; return errSecSuccess
+    }, copy: { query, output in
+      guard let data = values[key(query)] else { return errSecItemNotFound }
+      output?.pointee = data as CFData; return errSecSuccess
+    }, update: { query, attributes in
+      values[key(query)] = (attributes as NSDictionary)[kSecValueData] as? Data; return errSecSuccess
+    }, delete: { query in values.removeValue(forKey: key(query)); return errSecSuccess },
+      accessGroup: { "TEST.com.elarni.audit-checks" })
+    let store = try SubscriptionStore(directory: directory,
+      routing: RoutingStore(directory: directory.appendingPathComponent("routing")), secretAccess: secrets)
+    store.publishRefresh = { [weak store] candidate in
+      guard let store else { throw SubscriptionError.invalidState }
+      _ = try store.beginPublication(candidate)
+      try store.finishPublication(candidate)
+    }
+    return store
+  }
+
+  // P0-5.1: Explicit Disconnect and Repair must proceed past unresponsive, nil, or rejected
+  // prepareStop IPC to disable On Demand and stop the OS tunnel.
+  static func unresponsivePrepareStopDisconnectAndRepairCheck(defaults: UserDefaults) async throws {
+    let dir = FileManager.default.temporaryDirectory.appendingPathComponent("elarni-p0-5-1-\(UUID().uuidString)")
+    try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let store = try makeFixtureStore(in: dir)
+    let plan = Data("{}".utf8)
+
+    for (label, configure) in [
+      ("rejected prepareStop", { (s: SwitchSession) in s.stopCode = "rejected" }),
+      ("nil prepareStop", { (s: SwitchSession) in s.dropPrepareStop = true }),
+      ("nil state", { (s: SwitchSession) in s.dropState = true }),
+    ] {
+      try TunnelCommandCoordinator(defaults: defaults).persist(.connected)
+      let manager = SwitchManager(plan: plan)
+      manager.onDemandRules = [NEOnDemandRuleConnect()]
+      manager.isOnDemandEnabled = true
+      configure(manager.fixtureSession)
+      let messenger = ControlMessenger()
+      let controller = TunnelMethodChannel(messenger: messenger, defaults: defaults,
+        observesSystem: false, makeSubscriptions: { store }, loadPreferences: { [manager] })
+      controller.automationSleep = { _ in }
+      defer { withExtendedLifetime(controller) {} }
+      let reply = try await messenger.call("disconnect")
+      guard reply["state"] as? String == "disconnected",
+            manager.fixtureSession.status == .disconnected,
+            manager.fixtureSession.stops == 1,
+            !manager.isOnDemandEnabled else {
+        throw Failure(message: "disconnect failed under \(label): status=\(manager.fixtureSession.status.rawValue), onDemand=\(manager.isOnDemandEnabled)")
+      }
+    }
+
+    // Repair also proceeds past a wedged provider IPC and removes the profile.
+    try TunnelCommandCoordinator(defaults: defaults).persist(.connected)
+    let wedged = SwitchManager(plan: plan)
+    wedged.onDemandRules = [NEOnDemandRuleConnect()]
+    wedged.isOnDemandEnabled = true
+    wedged.fixtureSession.dropPrepareStop = true
+    var profiles: [NETunnelProviderManager] = [wedged]
+    wedged.removed = { profiles.removeAll { $0 === wedged } }
+    let repairMessenger = ControlMessenger()
+    let repairController = TunnelMethodChannel(messenger: repairMessenger, defaults: defaults,
+      observesSystem: false, makeSubscriptions: { store }, loadPreferences: { profiles })
+    repairController.automationSleep = { _ in }
+    defer { withExtendedLifetime(repairController) {} }
+    let repairReply = try await repairMessenger.call("repairTunnel")
+    guard repairReply["state"] as? String == "disconnected",
+          profiles.isEmpty,
+          wedged.fixtureSession.status == .disconnected,
+          !wedged.isOnDemandEnabled else {
+      throw Failure(message: "repairTunnel did not clear wedged provider profile")
+    }
+    print("PASS explicit Disconnect and Repair proceed past unresponsive or rejected prepareStop IPC")
+  }
+
+  // 5.11: Duplicate NETunnelProviderManagers must not brick repairTunnel, repair must verify
+  // count == 0 afterwards, and a cached .invalid manager must be invalidated on reload.
+  static func duplicateManagersRepairAndInvalidCacheCheck(defaults: UserDefaults) async throws {
+    let dir = FileManager.default.temporaryDirectory.appendingPathComponent("elarni-5-11-\(UUID().uuidString)")
+    try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let store = try makeFixtureStore(in: dir)
+    let plan = Data("{}".utf8)
+
+    try TunnelCommandCoordinator(defaults: defaults).persist(.connected)
+    let first = SwitchManager(plan: plan)
+    first.onDemandRules = [NEOnDemandRuleConnect()]
+    first.isOnDemandEnabled = true
+    let second = SwitchManager(plan: plan)
+    second.fixtureSession.fixtureStatus = .disconnected
+    second.onDemandRules = [NEOnDemandRuleConnect()]
+    second.isOnDemandEnabled = true
+    var profiles: [NETunnelProviderManager] = [first, second]
+    first.removed = { profiles.removeAll { $0 === first } }
+    second.removed = { profiles.removeAll { $0 === second } }
+
+    let messenger = ControlMessenger()
+    let controller = TunnelMethodChannel(messenger: messenger, defaults: defaults,
+      observesSystem: false, makeSubscriptions: { store }, loadPreferences: { profiles })
+    controller.automationSleep = { _ in }
+    defer { withExtendedLifetime(controller) {} }
+    let reply = try await messenger.call("repairTunnel")
+    guard reply["state"] as? String == "disconnected",
+          profiles.isEmpty,
+          first.fixtureSession.status == .disconnected, !first.isOnDemandEnabled,
+          second.fixtureSession.status == .disconnected, !second.isOnDemandEnabled else {
+      throw Failure(message: "repairTunnel did not remove all duplicate VPN profiles")
+    }
+
+    // If a duplicate remains after removeFromPreferences reports nil, repair must fail rather than report success.
+    let sticky = SwitchManager(plan: plan)
+    sticky.fixtureSession.fixtureStatus = .disconnected
+    let stickyMessenger = ControlMessenger()
+    let stickyController = TunnelMethodChannel(messenger: stickyMessenger, defaults: defaults,
+      observesSystem: false, makeSubscriptions: { store }, loadPreferences: { [sticky] })
+    defer { withExtendedLifetime(stickyController) {} }
+    do {
+      _ = try await stickyMessenger.call("repairTunnel")
+      throw Failure(message: "repairTunnel reported success while a profile still remained")
+    } catch let failure as Failure where failure.message == "repairTunnel: connection_failed" {}
+
+    // Cached .invalid manager must be reloaded from loadPreferences rather than served stale.
+    let stale = SwitchManager(plan: plan)
+    stale.fixtureSession.fixtureStatus = .disconnected
+    let replacement = SwitchManager(plan: plan)
+    replacement.fixtureSession.fixtureStatus = .disconnected
+    var activeProfiles: [NETunnelProviderManager] = [stale]
+    let cacheMessenger = ControlMessenger()
+    let cacheController = TunnelMethodChannel(messenger: cacheMessenger, defaults: defaults,
+      observesSystem: false, makeSubscriptions: { store }, loadPreferences: { activeProfiles })
+    defer { withExtendedLifetime(cacheController) {} }
+    let initial = try await cacheController.loadManager()
+    guard initial === stale else { throw Failure(message: "did not cache initial manager") }
+    stale.fixtureSession.fixtureStatus = .invalid
+    activeProfiles = [replacement]
+    let reloaded = try await cacheController.loadManager()
+    guard reloaded === replacement else { throw Failure(message: "cached .invalid manager was not invalidated") }
+    print("PASS repairTunnel removes duplicate profiles, verifies empty result, and loadManager invalidates .invalid cache")
+  }
+
+  // 5.5: ICMP probe refuses under includeAllNetworks without stopping; apply(settings:) checks
+  // newly chosen occupied listener ports before stopping and increments providerRestartDepth
+  // around intentional restarts so status notifications do not invalidate automation.
+  static func icmpKillSwitchGuardAndSettingsRestartCheck(defaults: UserDefaults) async throws {
+    let dir = FileManager.default.temporaryDirectory.appendingPathComponent("elarni-5-5-\(UUID().uuidString)")
+    try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let store = try makeFixtureStore(in: dir)
+    let subID = try store.registerProfiles("socks://127.0.0.1:1080#Node%20One")
+    _ = try await store.refresh(id: subID)
+    let nodeID = ((store.snapshot()["subscriptions"] as? [[String: Any]])?.first?["nodes"] as? [[String: Any]])?.first?["id"] as? String ?? ""
+    guard !nodeID.isEmpty else { throw Failure(message: "missing node in ICMP check fixture") }
+    try store.commitSelection(nodeID: nodeID)
+
+    defaults.set(try JSONEncoder().encode(AppTunnelSettings.defaults), forKey: "ElarniTunnelSettingsV1")
+    try TunnelCommandCoordinator(defaults: defaults).persist(.connected)
+    let manager = SwitchManager(plan: Data("{}".utf8))
+    manager.fixtureSession.fixtureStatus = .connected
+    manager.fixtureSession.startable = true
+    manager.isOnDemandEnabled = true
+    manager.onDemandRules = [NEOnDemandRuleConnect()]
+    (manager.protocolConfiguration as? NETunnelProviderProtocol)?.includeAllNetworks = true
+
+    let messenger = ControlMessenger()
+    let controller = TunnelMethodChannel(messenger: messenger, defaults: defaults,
+      observesSystem: false, makeSubscriptions: { store }, loadPreferences: { [manager] })
+    controller.automationSleep = { _ in }
+    defer { withExtendedLifetime(controller) {} }
+
+    // 1. ICMP probe while connected under includeAllNetworks must throw disconnect_to_test without stopping.
+    do {
+      _ = try await messenger.call("pingNode", arguments: [
+        "nodeId": nodeID, "protocol": "icmp", "method": "GET", "mode": "default",
+        "timeout": 5, "url": "https://www.gstatic.com/generate_204",
+      ])
+      throw Failure(message: "ICMP probe bypassed includeAllNetworks kill switch")
+    } catch let failure as Failure where failure.message == "pingNode: disconnect_to_test" {}
+    guard manager.fixtureSession.stops == 0, manager.fixtureSession.status == .connected, manager.isOnDemandEnabled else {
+      throw Failure(message: "ICMP probe stopped kill-switch-protected tunnel or disabled On Demand")
+    }
+
+    // 2. Changing socksPort to an occupied TCP port while connected must fail BEFORE stopping the tunnel.
+    let occupiedSocket = socket(AF_INET, SOCK_STREAM, 0)
+    guard occupiedSocket >= 0 else { throw Failure(message: "could not create probe socket") }
+    defer { close(occupiedSocket) }
+    var addr = sockaddr_in()
+    addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+    addr.sin_family = sa_family_t(AF_INET)
+    addr.sin_addr.s_addr = inet_addr("127.0.0.1")
+    addr.sin_port = 0
+    let bound = withUnsafePointer(to: &addr) {
+      $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { bind(occupiedSocket, $0, socklen_t(MemoryLayout<sockaddr_in>.size)) }
+    }
+    guard bound == 0, listen(occupiedSocket, 1) == 0 else { throw Failure(message: "could not bind occupied port") }
+    var boundLen = socklen_t(MemoryLayout<sockaddr_in>.size)
+    _ = withUnsafeMutablePointer(to: &addr) {
+      $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { getsockname(occupiedSocket, $0, &boundLen) }
+    }
+    let occupiedPort = Int(UInt16(bigEndian: addr.sin_port))
+    do {
+      _ = try await messenger.call("updateTunnelSettings", arguments: ["socksPort": occupiedPort])
+      throw Failure(message: "updateTunnelSettings accepted occupied listener port")
+    } catch let failure as Failure where failure.message == "updateTunnelSettings: listener_unavailable" {}
+    guard manager.fixtureSession.stops == 0, manager.fixtureSession.status == .connected else {
+      throw Failure(message: "updateTunnelSettings stopped tunnel before rejecting occupied new listener port")
+    }
+
+    // 3. Intentional settings restart increments providerRestartDepth so handleProviderStatusChange
+    // does not invalidate automation or clear coreFailover during the stop.
+    var depthDuringStop = -1
+    var epochUnchangedDuringStop = false
+    var failoverPreservedDuringStop = false
+    controller.coreFailover = ["active": "fixture", "exhausted": false]
+    manager.fixtureSession.onStop = {
+      depthDuringStop = controller.providerRestartDepth
+      let epochBeforeHandler = controller.automation.epoch
+      controller.handleProviderStatusChange(manager.connection)
+      epochUnchangedDuringStop = controller.automation.epoch == epochBeforeHandler
+      failoverPreservedDuringStop = controller.coreFailover != nil
+    }
+    _ = try await messenger.call("updateTunnelSettings", arguments: ["muxEnabled": true])
+    guard depthDuringStop > 0, controller.providerRestartDepth == 0,
+          epochUnchangedDuringStop, failoverPreservedDuringStop else {
+      throw Failure(message: "apply(settings:) did not guard intentional stop with providerRestartDepth (depth=\(depthDuringStop), final=\(controller.providerRestartDepth))")
+    }
+    print("PASS ICMP enforces kill switch, occupied new ports fail before stop, and settings restart tracks providerRestartDepth")
+  }
+
+  // 5.10: Settings and makePlan enforce the provider's 64 KiB TunnelPlanEnvelope cap before saving.
+  static func oversizedPlanCapCheck(defaults: UserDefaults) async throws {
+    let dir = FileManager.default.temporaryDirectory.appendingPathComponent("elarni-5-10-\(UUID().uuidString)")
+    try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let store = try makeFixtureStore(in: dir)
+    let subID = try store.registerProfiles("socks://127.0.0.1:1080#Node%20One")
+    _ = try await store.refresh(id: subID)
+    let nodeID = ((store.snapshot()["subscriptions"] as? [[String: Any]])?.first?["nodes"] as? [[String: Any]])?.first?["id"] as? String ?? ""
+    let secretRef = try store.outboundRef(nodeID: nodeID)
+
+    defaults.set(try JSONEncoder().encode(AppTunnelSettings.defaults), forKey: "ElarniTunnelSettingsV1")
+    let messenger = ControlMessenger()
+    let controller = TunnelMethodChannel(messenger: messenger, defaults: defaults,
+      observesSystem: false, makeSubscriptions: { store }, loadPreferences: { [] })
+    defer { withExtendedLifetime(controller) {} }
+
+    // 80 entries * ~900 bytes = ~72 KiB (under individual count/length bounds, over 64 KiB envelope).
+    let oversizedApps = (0..<80).map { "/Applications/App-\($0)-" + String(repeating: "x", count: 880) + ".app/" }
+    do {
+      _ = try await messenger.call("updateTunnelSettings", arguments: [
+        "xrayTunEnabled": true, "perAppMode": "bypass", "perAppProcesses": oversizedApps,
+      ])
+      throw Failure(message: "oversized per-app settings bypassed 64 KiB plan envelope validation")
+    } catch let failure as Failure where failure.message == "updateTunnelSettings: invalid_settings" {}
+
+    // Also verify makePlan itself rejects a plan whose encoded JSON exceeds 64 KiB.
+    var huge = AppTunnelSettings.defaults
+    huge.xrayTunEnabled = true
+    huge.perAppMode = "bypass"
+    huge.perAppProcesses = (0..<80).map { "/Applications/P-\($0)-" + String(repeating: "y", count: 880) + ".app/" }
+    do {
+      _ = try controller.makePlan(secretRef: secretRef, settings: huge)
+      throw Failure(message: "makePlan emitted payload exceeding 64 KiB envelope cap")
+    } catch RunnerTunnelError.invalidSettings {}
+    print("PASS oversized per-app settings and TunnelPlan payloads over 64 KiB are rejected before save/connect")
   }
 
   // Other local apps must not reach a fresh install's listeners without a login (v2rayNG #5457).
@@ -4079,6 +4352,8 @@ final class SwitchSession: NETunnelProviderSession {
   var bridgeLost = false
   var switchBridgeLost = false
   var alwaysSwitchBridgeLost = false
+  var dropState = false
+  var dropPrepareStop = false
   var failNextStart = false
   var failStarts = 0
   var onStop: (() -> Void)?
@@ -4130,6 +4405,7 @@ final class SwitchSession: NETunnelProviderSession {
   override func sendProviderMessage(_ messageData: Data, responseHandler: ((Data?) -> Void)? = nil) throws {
     let identity: [String: Any] = ["instanceID": instanceID, "generation": 1]
     if messageData == Data("state".utf8) {
+      if dropState { responseHandler?(nil); return }
       var state = identity
       state["extensionVersion"] = extensionVersion
       state["state"] = providerState
@@ -4169,7 +4445,9 @@ final class SwitchSession: NETunnelProviderSession {
       if ["adopted", "lost"].contains(adoptCode), runningPlan != nil { runningPlan = adopted }
       if ["lost", "dropped"].contains(adoptCode) { responseHandler?(nil); return }
       response = ["code": adoptCode, "digest": envelope["digest"]!]
-    case "prepareStop": response["code"] = stopCode
+    case "prepareStop":
+      if dropPrepareStop { responseHandler?(nil); return }
+      response["code"] = stopCode
     case "cancelSwitch": response = [:]
     case "logs":
       let after = request["after"] as! Int
