@@ -1,0 +1,505 @@
+package geo
+
+import (
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"errors"
+	"os"
+	"path/filepath"
+	"runtime"
+	"slices"
+	"strings"
+	"testing"
+
+	"github.com/xtls/xray-core/common/geodata"
+	"google.golang.org/protobuf/encoding/protowire"
+	"google.golang.org/protobuf/proto"
+)
+
+func testSite(entries ...*geodata.GeoSite) []byte {
+	data, _ := proto.Marshal(&geodata.GeoSiteList{Entry: entries})
+	return data
+}
+
+func testSiteEntry(code, domain string) *geodata.GeoSite {
+	return &geodata.GeoSite{Code: code, Domain: []*geodata.Domain{{Value: domain, Type: geodata.Domain_Full}}}
+}
+
+func testIP(code string, ip []byte, prefix uint32) []byte {
+	data, _ := proto.Marshal(&geodata.GeoIPList{Entry: []*geodata.GeoIP{{Code: code, Cidr: []*geodata.CIDR{{Ip: ip, Prefix: prefix}}}}})
+	return data
+}
+
+// bodies adapts a fetch that ignores validators, as a server without them would.
+func bodies(fetch func(string) ([]byte, error)) Fetch {
+	return func(_ context.Context, _, url string, _ Validators, destination string) (bool, Validators, error) {
+		body, err := fetch(url)
+		if err != nil {
+			return false, Validators{}, err
+		}
+		return true, Validators{}, os.WriteFile(destination, body, 0o600)
+	}
+}
+
+func TestAssetPublicationKeepsLastGoodRevision(t *testing.T) {
+	root := t.TempDir()
+	original := testSite(testSiteEntry("TEST", "example.com"))
+	request := PrepareRequest{Files: map[string]string{"geosite": "https://example.invalid/geosite.dat"}, Selectors: []string{"geosite:test"}, Reduce: true}
+	value, err := Prepare(context.Background(), root, request, bodies(func(string) ([]byte, error) { return original, nil }))
+	if err != nil {
+		t.Fatal(err)
+	}
+	revision := value.AssetRevision
+	wantDigest := sha256.Sum256(original)
+	if len(value.Geofiles) != 1 || value.Geofiles[0].OriginalSha256 != hex.EncodeToString(wantDigest[:]) || !value.Geofiles[0].Downloaded {
+		t.Fatalf("expected originalSha256 %x and downloaded=true, got %+v", wantDigest, value.Geofiles)
+	}
+	path := filepath.Join(root, revision, "geosite.dat")
+	good, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	request.Previous, request.Refresh = revision, true
+	if _, err := Prepare(context.Background(), root, request, bodies(func(string) ([]byte, error) { return nil, errors.New("fetch_failed") })); err == nil {
+		t.Fatal("failed download published")
+	}
+	if _, err := Prepare(context.Background(), root, request, bodies(func(string) ([]byte, error) { return []byte("invalid"), nil })); err == nil {
+		t.Fatal("invalid data published")
+	}
+	if after, err := os.ReadFile(path); err != nil || !bytes.Equal(after, good) {
+		t.Fatal("previous revision changed")
+	}
+	if entries, _ := os.ReadDir(root); len(entries) != 1 {
+		t.Fatal("failed staging was not removed")
+	}
+	changed := testSite(testSiteEntry("TEST", "changed.example"))
+	newValue, err := Prepare(context.Background(), root, request, bodies(func(string) ([]byte, error) { return changed, nil }))
+	if err != nil {
+		t.Fatal(err)
+	}
+	newDigest := sha256.Sum256(changed)
+	if len(newValue.Geofiles) != 1 || newValue.Geofiles[0].OriginalSha256 != hex.EncodeToString(newDigest[:]) {
+		t.Fatalf("expected updated originalSha256 %x, got %+v", newDigest, newValue.Geofiles)
+	}
+	newRevision := newValue.AssetRevision
+	unrelated := filepath.Join(root, "unrelated")
+	if err := os.Mkdir(unrelated, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if Retire(root, []string{revision, newRevision}, false) != nil {
+		t.Fatal("pending and committed revisions must both survive")
+	}
+	if _, err := os.Stat(path); err != nil {
+		t.Fatal("rollback revision retired before commit")
+	}
+	if Retire(root, []string{newRevision}, false) != nil {
+		t.Fatal("retirement failed")
+	}
+	if _, err := os.Stat(path); !errors.Is(err, os.ErrNotExist) {
+		t.Fatal("unreferenced revision retained")
+	}
+	// A retired previous revision is downloaded again from its links.
+	request.Refresh = false
+	if _, err := Prepare(context.Background(), root, request, bodies(func(string) ([]byte, error) { return changed, nil })); err != nil {
+		t.Fatal(err)
+	}
+	for _, retained := range []string{unrelated, filepath.Join(root, newRevision, "geosite.dat")} {
+		if _, err := os.Stat(retained); err != nil {
+			t.Fatal("retirement removed retained data")
+		}
+	}
+}
+
+func TestPreparedAssetsSkipOptionalAndAggregateMissingCodes(t *testing.T) {
+	root := t.TempDir()
+	downloads := map[string][]byte{
+		"https://example.invalid/geoip.dat":   testIP("PRIVATE", []byte{10, 0, 0, 0}, 8),
+		"https://example.invalid/geosite.dat": testSite(testSiteEntry("TEST", "example.com")),
+	}
+	fetch := bodies(func(url string) ([]byte, error) { return downloads[url], nil })
+	request := PrepareRequest{
+		Files:     map[string]string{"geoip": "https://example.invalid/geoip.dat", "geosite": "https://example.invalid/geosite.dat"},
+		Selectors: []string{"geosite:test"},
+		Optional:  []string{"geoip:ru", "geoip:private", "geosite:missing"},
+	}
+	for _, reduce := range []bool{true, false} {
+		request.Reduce = reduce
+		result, err := Prepare(context.Background(), root, request, fetch)
+		if err != nil {
+			t.Fatalf("reduce=%v: %v", reduce, err)
+		}
+		wantStatus := ReductionDisabled
+		if reduce {
+			wantStatus = ReductionReady
+		}
+		if result.ReductionStatus != wantStatus || !slices.Equal(result.SkippedGeodata, []string{"geoip:ru", "geosite:missing"}) {
+			t.Fatalf("reduce=%v: status=%q skipped=%v", reduce, result.ReductionStatus, result.SkippedGeodata)
+		}
+	}
+	// Missing required codes aggregate sorted across both files and leave no stage directory.
+	before, _ := os.ReadDir(root)
+	request.Selectors = []string{"geosite:proxied", "geosite:test", "geoip:ru", "geoip:aa"}
+	var missing MissingError
+	if _, err := Prepare(context.Background(), root, request, fetch); !errors.As(err, &missing) ||
+		!slices.Equal(missing, MissingError{"geoip:aa", "geoip:ru", "geosite:proxied"}) {
+		t.Fatalf("missing=%v err=%v", missing, err)
+	}
+	if after, _ := os.ReadDir(root); len(after) != len(before) {
+		t.Fatal("missing-code failure left a stage directory")
+	}
+	// fullFileFallback on either file wins.
+	request.Reduce = true
+	request.Selectors = []string{"ext:geosite.dat:test", "geoip:private"}
+	fallback, err := Prepare(context.Background(), root, request, fetch)
+	if err != nil || fallback.ReductionStatus != ReductionFullFileFallback {
+		t.Fatalf("fallback: %+v %v", fallback, err)
+	}
+}
+
+func TestIdenticalAssetRefreshRetainsRevision(t *testing.T) {
+	root := t.TempDir()
+	original := testSite(testSiteEntry("TEST", "example.com"), testSiteEntry("OTHER", "other.example"))
+	request := PrepareRequest{Files: map[string]string{"geosite": "https://example.invalid/geosite.dat"}, Selectors: []string{"geosite:test"}, Reduce: true}
+	fetches := 0
+	fetch := bodies(func(string) ([]byte, error) { fetches++; return original, nil })
+	first, err := Prepare(context.Background(), root, request, fetch)
+	if err != nil {
+		t.Fatal(err)
+	}
+	revision := first.AssetRevision
+	request.Previous = revision
+	for _, refresh := range []bool{false, true} {
+		request.Refresh = refresh
+		value, err := Prepare(context.Background(), root, request, fetch)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if value.AssetRevision != revision || value.Geofiles[0].Downloaded != refresh {
+			t.Fatalf("refresh=%v: rev=%s downloaded=%v", refresh, value.AssetRevision, value.Geofiles[0].Downloaded)
+		}
+		file := value.Geofiles[0]
+		if body, err := os.ReadFile(file.Original); err != nil || !bytes.Equal(body, original) ||
+			file.Original != filepath.Join(root, revision, "geosite.original.dat") {
+			t.Fatalf("original %v: %v", file.Original, err)
+		}
+	}
+	if fetches != 2 {
+		t.Fatalf("got %d downloads, want initial and forced refresh only", fetches)
+	}
+	if entries, err := os.ReadDir(root); err != nil || len(entries) != 1 {
+		t.Fatal("redundant staging revision retained", err)
+	}
+	request.Refresh, request.Selectors = false, []string{"geosite:other"}
+	changed, err := Prepare(context.Background(), root, request, fetch)
+	if err != nil || changed.AssetRevision == revision || fetches != 2 || changed.Geofiles[0].Downloaded {
+		t.Fatalf("changed selectors: %+v fetches=%d err=%v", changed, fetches, err)
+	}
+}
+
+// A refresh sends the stored original's validators and keeps that original when the server reports it unchanged.
+func TestAssetRefreshDownloadsOnlyChangedGeofiles(t *testing.T) {
+	root := t.TempDir()
+	site := func(domain string) []byte { return testSite(testSiteEntry("TEST", domain)) }
+	var sent []Validators
+	reply := func(body []byte, validators Validators) Fetch {
+		return func(_ context.Context, _, _ string, stored Validators, destination string) (bool, Validators, error) {
+			sent = append(sent, stored)
+			if body == nil {
+				return false, validators, nil
+			}
+			return true, validators, os.WriteFile(destination, body, 0o600)
+		}
+	}
+	request := PrepareRequest{Files: map[string]string{"geosite": "https://example.invalid/geosite.dat"}, Selectors: []string{"geosite:test"}, Reduce: true}
+	prepare := func(fetch Fetch, wantDownloaded bool) string {
+		t.Helper()
+		value, err := Prepare(context.Background(), root, request, fetch)
+		if err != nil || value.Geofiles[0].Downloaded != wantDownloaded {
+			t.Fatalf("err=%v downloaded=%v want=%v", err, value != nil && value.Geofiles[0].Downloaded, wantDownloaded)
+		}
+		request.Previous, request.Refresh = value.AssetRevision, true
+		return request.Previous
+	}
+	tagged := Validators{ETag: `"v1"`, LastModified: "Wed, 28 Oct 2026 10:00:00 GMT"}
+	first := prepare(reply(site("example.com"), tagged), true)
+	if prepare(reply(nil, Validators{}), false) != first {
+		t.Fatal("an unchanged geofile prepared a new revision")
+	}
+	// The same bytes under a new tag keep the revision and send the new tag next time.
+	if prepare(reply(site("example.com"), Validators{ETag: `"v2"`}), true) != first {
+		t.Fatal("identical bytes prepared a new revision")
+	}
+	changed := prepare(reply(site("changed.example"), Validators{ETag: `"v3"`}), true)
+	if changed == first {
+		t.Fatal("a changed geofile kept the old revision")
+	}
+	if prepare(reply(nil, Validators{}), false) != changed {
+		t.Fatal("an unchanged geofile prepared a new revision")
+	}
+	// Another link's server must not judge this copy.
+	request.Files["geosite"] = "https://other.invalid/geosite.dat"
+	prepare(reply(site("other.example"), Validators{}), true)
+	want := []Validators{{}, tagged, tagged, {ETag: `"v2"`}, {ETag: `"v3"`}, {}}
+	if !slices.Equal(sent, want) {
+		t.Fatalf("sent validators %v, want %v", sent, want)
+	}
+	if entries, _ := os.ReadDir(root); len(entries) != 3 {
+		t.Fatalf("got %d revisions, want the first, the changed and the other link's", len(entries))
+	}
+}
+
+// A runetfreedom geosite.dat is 85 MB, most of it categories few profiles name (Elarni).
+func TestPreparedAssetsTrimAGeofileOverTheCoreLimit(t *testing.T) {
+	root := t.TempDir()
+	small := testSite(testSiteEntry("TEST", "example.com"))
+	const filler = 66 << 20
+	head := protowire.AppendBytes(protowire.AppendTag(nil, 1, protowire.BytesType), []byte("BIG"))
+	head = protowire.AppendVarint(protowire.AppendTag(head, 15, protowire.BytesType), filler)
+	framing := protowire.AppendVarint(protowire.AppendTag(nil, 1, protowire.BytesType), uint64(len(head)+filler))
+	original := slices.Concat(small, framing, head)
+	fetch := func(_ context.Context, _, _ string, _ Validators, destination string) (bool, Validators, error) {
+		file, err := os.Create(destination)
+		if err != nil {
+			return false, Validators{}, err
+		}
+		_, err = file.Write(original)
+		return true, Validators{}, errors.Join(err, file.Truncate(int64(len(original)+filler)), file.Close())
+	}
+	request := PrepareRequest{Files: map[string]string{"geosite": "https://example.invalid/geosite.dat"}, Selectors: []string{"geosite:test"}, Reduce: true}
+	value, err := Prepare(context.Background(), root, request, fetch)
+	if err != nil {
+		t.Fatal(err)
+	}
+	file := value.Geofiles[0]
+	if file.Bytes != int64(len(small)) || file.OriginalBytes != int64(len(original)+filler) {
+		t.Fatalf("sizes %+v", file)
+	}
+	// The core would load the complete file whole.
+	request.Reduce = false
+	if _, err := Prepare(context.Background(), root, request, fetch); err == nil || err.Error() != "input_too_large" {
+		t.Fatalf("complete file: %v, want input_too_large", err)
+	}
+}
+
+// Elarni: runetfreedom's RU geosite.dat passed 64 MiB and still prepares via streaming reduction.
+func TestGeofilesLargerThan64MiBArePrepared(t *testing.T) {
+	root := t.TempDir()
+	original := testSite(testSiteEntry("TEST", "example.com"),
+		&geodata.GeoSite{Code: "BIG", Domain: []*geodata.Domain{{Value: string(bytes.Repeat([]byte("a"), 82<<20)), Type: geodata.Domain_Substr}}})
+	request := PrepareRequest{Files: map[string]string{"geosite": "https://example.invalid/geosite.dat"}, Selectors: []string{"geosite:test"}, Reduce: true}
+	value, err := Prepare(context.Background(), root, request, bodies(func(string) ([]byte, error) { return original, nil }))
+	if err != nil {
+		t.Fatalf("download of a %d MiB geosite: %v", len(original)>>20, err)
+	}
+	request.Previous = value.AssetRevision
+	if _, err := Prepare(context.Background(), root, request, bodies(func(string) ([]byte, error) { return nil, errors.New("fetch_failed") })); err != nil {
+		t.Fatalf("stored %d MiB geosite: %v", len(original)>>20, err)
+	}
+}
+
+// A stored geofile that became unreadable is downloaded again in full without stale validators.
+func TestDamagedStoredGeofileIsDownloadedAgain(t *testing.T) {
+	root := t.TempDir()
+	original := testSite(testSiteEntry("TEST", "example.com"))
+	tagged := Validators{ETag: `"v1"`}
+	downloads := 0
+	fetch := func(_ context.Context, _, _ string, stored Validators, destination string) (bool, Validators, error) {
+		if stored == tagged {
+			return false, stored, nil
+		}
+		downloads++
+		return true, tagged, os.WriteFile(destination, original, 0o600)
+	}
+	request := PrepareRequest{Files: map[string]string{"geosite": "https://example.invalid/geosite.dat"}, Selectors: []string{"geosite:test"}, Reduce: true}
+	first, err := Prepare(context.Background(), root, request, fetch)
+	if err != nil {
+		t.Fatal(err)
+	}
+	request.Previous = first.AssetRevision
+	if err := os.WriteFile(filepath.Join(root, request.Previous, "geosite.original.dat"), original[:len(original)/2], 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for _, refresh := range []bool{false, true} {
+		request.Refresh = refresh
+		repaired, err := Prepare(context.Background(), root, request, fetch)
+		if err != nil || !repaired.Geofiles[0].Downloaded {
+			t.Fatalf("refresh %v: %+v %v", refresh, repaired, err)
+		}
+	}
+	if downloads != 3 {
+		t.Fatalf("downloads = %d, want 3", downloads)
+	}
+}
+
+func TestPrepareAndRetireRootContainment(t *testing.T) {
+	base := t.TempDir()
+	realDir := filepath.Join(base, "real")
+	if err := os.Mkdir(realDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	fileLeaf := filepath.Join(base, "file")
+	if err := os.WriteFile(fileLeaf, []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	badRoots := []string{"", "relative/assets", base + string(os.PathSeparator) + "a" + string(os.PathSeparator) + ".." + string(os.PathSeparator) + "real", realDir + string(os.PathSeparator), realDir + string(os.PathSeparator) + string(os.PathSeparator) + "sub", fileLeaf}
+	if runtime.GOOS != "windows" {
+		linkLeaf := filepath.Join(base, "link")
+		if err := os.Symlink(realDir, linkLeaf); err != nil {
+			t.Fatal(err)
+		}
+		badRoots = append(badRoots, linkLeaf)
+		// Symlink in a parent component (like /var -> /private/var on iOS) is allowed.
+		childUnderLink := filepath.Join(linkLeaf, "assets")
+		if _, err := Prepare(context.Background(), childUnderLink, PrepareRequest{}, nil); err != nil {
+			t.Fatalf("parent symlink rejected: %v", err)
+		}
+	}
+	for _, bad := range badRoots {
+		if _, err := Prepare(context.Background(), bad, PrepareRequest{}, nil); err == nil || err.Error() != "invalid_assets" {
+			t.Errorf("Prepare(%q): got %v, want invalid_assets", bad, err)
+		}
+		if err := Retire(bad, nil, false); err == nil || err.Error() != "invalid_assets" {
+			t.Errorf("Retire(%q): got %v, want invalid_assets", bad, err)
+		}
+	}
+}
+
+func TestPrepareRejectsSymlinkedPreviousAndStoredOriginal(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("symlinks require privileges on Windows")
+	}
+	root := t.TempDir()
+	outside := t.TempDir()
+	secret := testSite(testSiteEntry("TEST", "secret.example"))
+	if err := os.WriteFile(filepath.Join(outside, "geosite.original.dat"), secret, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	rev1 := strings.Repeat("a", 64)
+	if err := os.Symlink(outside, filepath.Join(root, rev1)); err != nil {
+		t.Fatal(err)
+	}
+	req := PrepareRequest{Previous: rev1, Files: map[string]string{"geosite": "https://example.invalid/geosite.dat"}, Selectors: []string{"geosite:test"}, Reduce: true}
+	if _, err := Prepare(context.Background(), root, req, bodies(func(string) ([]byte, error) { return nil, errors.New("should_not_fetch") })); err == nil || err.Error() != "invalid_assets" {
+		t.Fatalf("symlinked previous: got %v, want invalid_assets", err)
+	}
+	rev2 := strings.Repeat("b", 64)
+	if err := os.Mkdir(filepath.Join(root, rev2), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Join(outside, "geosite.original.dat"), filepath.Join(root, rev2, "geosite.original.dat")); err != nil {
+		t.Fatal(err)
+	}
+	req.Previous = rev2
+	if _, err := Prepare(context.Background(), root, req, bodies(func(string) ([]byte, error) { return nil, errors.New("should_not_fetch") })); err == nil || err.Error() != "invalid_assets" {
+		t.Fatalf("symlinked original: got %v, want invalid_assets", err)
+	}
+	if entries, _ := os.ReadDir(root); len(entries) != 2 {
+		t.Fatalf("failed symlink prepare left stage behind: %d entries", len(entries))
+	}
+}
+
+func TestPrepareCallerRevisionAndCollision(t *testing.T) {
+	root := t.TempDir()
+	chosen := strings.Repeat("1", 64)
+	original := testSite(testSiteEntry("TEST", "example.com"))
+	fetch := bodies(func(string) ([]byte, error) { return original, nil })
+	req := PrepareRequest{Revision: chosen, Files: map[string]string{"geosite": "https://example.invalid/geosite.dat"}, Selectors: []string{"geosite:test"}, Reduce: true}
+	prepared, err := Prepare(context.Background(), root, req, fetch)
+	if err != nil || prepared.AssetRevision != chosen {
+		t.Fatalf("caller revision: %+v %v", prepared, err)
+	}
+	marker := filepath.Join(root, chosen, "geosite.dat")
+	before, _ := os.ReadFile(marker)
+	if _, err := Prepare(context.Background(), root, req, fetch); err == nil || err.Error() != "assets_unavailable" {
+		t.Fatalf("collision: got %v, want assets_unavailable", err)
+	}
+	if after, err := os.ReadFile(marker); err != nil || !bytes.Equal(before, after) {
+		t.Fatal("collision damaged existing revision")
+	}
+	for _, bad := range []string{"00000000-0000-4000-8000-000000000001", "../escape", strings.Repeat("A", 64)} {
+		req.Revision = bad
+		if _, err := Prepare(context.Background(), root, req, fetch); err == nil || err.Error() != "invalid_assets" {
+			t.Errorf("bad revision %q: got %v, want invalid_assets", bad, err)
+		}
+	}
+}
+
+func TestPrepareCancellationRemovesStage(t *testing.T) {
+	root := t.TempDir()
+	original := testSite(testSiteEntry("TEST", "example.com"))
+	req := PrepareRequest{Files: map[string]string{"geosite": "https://example.invalid/geosite.dat"}, Selectors: []string{"geosite:test"}, Reduce: true}
+	// Cancel mid-fetch.
+	ctx, cancel := context.WithCancel(context.Background())
+	_, err := Prepare(ctx, root, req, func(ctx context.Context, _, _ string, _ Validators, _ string) (bool, Validators, error) {
+		cancel()
+		return false, Validators{}, ctx.Err()
+	})
+	if err == nil || err.Error() != "canceled" {
+		t.Fatalf("mid-fetch cancel: got %v, want canceled", err)
+	}
+	// Cancel right after fetch (before reduce).
+	ctx2, cancel2 := context.WithCancel(context.Background())
+	_, err = Prepare(ctx2, root, req, func(_ context.Context, _, _ string, _ Validators, dst string) (bool, Validators, error) {
+		err := os.WriteFile(dst, original, 0o600)
+		cancel2()
+		return true, Validators{}, err
+	})
+	if err == nil || err.Error() != "canceled" {
+		t.Fatalf("post-fetch cancel: got %v, want canceled", err)
+	}
+	if entries, _ := os.ReadDir(root); len(entries) != 0 {
+		t.Fatalf("canceled prepare left %d stage entries", len(entries))
+	}
+}
+
+func TestRetireLegacyUUID(t *testing.T) {
+	root := t.TempDir()
+	hexKeep, hexDrop := strings.Repeat("a", 64), strings.Repeat("b", 64)
+	uuidKeep, uuidDrop := "11111111-2222-4333-8444-555555555555", "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee"
+	for _, name := range []string{hexKeep, hexDrop, uuidKeep, uuidDrop, "other"} {
+		if err := os.Mkdir(filepath.Join(root, name), 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var uuidLink string
+	if runtime.GOOS != "windows" {
+		uuidLink = "99999999-2222-4333-8444-555555555555"
+		if err := os.Symlink(t.TempDir(), filepath.Join(root, uuidLink)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := Retire(root, []string{uuidKeep}, false); err == nil || err.Error() != "invalid_assets" {
+		t.Fatalf("UUID keep with legacyUUID=false: %v", err)
+	}
+	if err := Retire(root, []string{hexKeep}, false); err != nil {
+		t.Fatal(err)
+	}
+	// Without legacyUUID, UUID directories are untouched while unkept hex is removed.
+	if _, err := os.Stat(filepath.Join(root, hexDrop)); !errors.Is(err, os.ErrNotExist) {
+		t.Fatal("hexDrop survived")
+	}
+	if _, err := os.Stat(filepath.Join(root, uuidDrop)); err != nil {
+		t.Fatal("uuidDrop removed without legacyUUID")
+	}
+	if err := Retire(root, []string{strings.ToUpper(uuidDrop)}, true); err == nil || err.Error() != "invalid_assets" {
+		t.Fatalf("uppercase UUID accepted: %v", err)
+	}
+	if err := Retire(root, []string{hexKeep, uuidKeep}, true); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(root, uuidDrop)); !errors.Is(err, os.ErrNotExist) {
+		t.Fatal("uuidDrop survived legacyUUID retire")
+	}
+	for _, kept := range []string{hexKeep, uuidKeep, "other"} {
+		if _, err := os.Stat(filepath.Join(root, kept)); err != nil {
+			t.Fatalf("%s was removed", kept)
+		}
+	}
+	if uuidLink != "" {
+		if _, err := os.Lstat(filepath.Join(root, uuidLink)); err != nil {
+			t.Fatal("symlinked UUID directory was removed")
+		}
+	}
+}

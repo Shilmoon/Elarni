@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"path/filepath"
+	"runtime/debug"
 	"sync"
 	"time"
 
@@ -20,15 +21,21 @@ var fetchOperations = struct {
 
 // Prepare before dispatch. A cancelled or released ID can never start a fetch.
 func invokeFetch(method LibXrayMethod, payload json.RawMessage) string {
+	if method == LibXrayMethodRetireRoutingAssets {
+		return invokeRetireRoutingAssets(payload)
+	}
 	var request struct {
 		share.SubscriptionFetchRequest
+		geo.PrepareRequest
 		OperationID  string `json:"operationId"`
 		ResourceKind string `json:"resourceKind"`
 		// A geofile's body goes to this file as it arrives (Elarni). An update's files go to
 		// this directory, which holds nothing else.
 		Destination string `json:"destination"`
 		// The files of the release an update feed names, for downloadUpdate.
-		Assets []update.Asset `json:"assets"`
+		Assets         []update.Asset      `json:"assets"`
+		Root           string              `json:"root"`
+		ApprovedChains map[string][]string `json:"approvedChains"`
 	}
 	if json.Unmarshal(payload, &request) != nil || len(request.OperationID) != 36 {
 		return encodeInvokeResponse(nil, errors.New("invalid_fetch_operation"))
@@ -42,10 +49,16 @@ func invokeFetch(method LibXrayMethod, payload json.RawMessage) string {
 	if request.ResourceKind == "geofile" {
 		limit, timeout = geo.MaxSourceBytes, 180*time.Second
 	}
+	if request.ResourceKind == "routingAssets" {
+		timeout = 420 * time.Second
+	}
 	if request.ResourceKind == "update" {
 		timeout = 30 * time.Minute
 	}
 	if method == LibXrayMethodDownloadUpdate && (request.ResourceKind != "update" || !filepath.IsAbs(request.Destination)) {
+		return encodeInvokeResponse(nil, errors.New("invalid_fetch_options"))
+	}
+	if method == LibXrayMethodPrepareRoutingAssets && request.ResourceKind != "routingAssets" {
 		return encodeInvokeResponse(nil, errors.New("invalid_fetch_options"))
 	}
 	if method == LibXrayMethodFetchResource && request.ResourceKind != "geofile" && request.ResourceKind != "domains" {
@@ -55,7 +68,8 @@ func invokeFetch(method LibXrayMethod, payload json.RawMessage) string {
 		request.Destination != "" && !filepath.IsAbs(request.Destination)) {
 		return encodeInvokeResponse(nil, errors.New("invalid_fetch_options"))
 	}
-	fetching := method == LibXrayMethodFetchSubscription || method == LibXrayMethodSubscriptionAccountInfo || method == LibXrayMethodFetchResource || method == LibXrayMethodDownloadUpdate
+	fetching := method == LibXrayMethodFetchSubscription || method == LibXrayMethodSubscriptionAccountInfo ||
+		method == LibXrayMethodFetchResource || method == LibXrayMethodDownloadUpdate || method == LibXrayMethodPrepareRoutingAssets
 	fetchOperations.Lock()
 	op := fetchOperations.items[request.OperationID]
 	if method == LibXrayMethodPrepareFetch {
@@ -95,6 +109,48 @@ func invokeFetch(method LibXrayMethod, payload json.RawMessage) string {
 		op.cancel()
 		delete(fetchOperations.items, request.OperationID)
 	}()
+	if method == LibXrayMethodPrepareRoutingAssets {
+		for key := range request.ApprovedChains {
+			if key != "geoip" && key != "geosite" {
+				return encodeInvokeResponse(nil, errors.New("invalid_assets"))
+			}
+		}
+		var warning map[string]any
+		errWarning := errors.New("approval_required")
+		fetch := func(ctx context.Context, name, url string, stored geo.Validators, destination string) (bool, geo.Validators, error) {
+			result, err := share.FetchResourceToFile(ctx, share.SubscriptionFetchRequest{
+				URL: url, ApprovedChain: request.ApprovedChains[name],
+				ETag: stored.ETag, LastModified: stored.LastModified, Proxy: request.Proxy,
+			}, geo.MaxSourceBytes, 180*time.Second, destination)
+			if err != nil {
+				return false, geo.Validators{}, err
+			}
+			value := result.(map[string]any)
+			if w := value["warning"]; w != nil {
+				warning = map[string]any{"warning": w, "file": name}
+				return false, geo.Validators{}, errWarning
+			}
+			if value["notModified"] == true {
+				return false, stored, nil
+			}
+			etag, _ := value["etag"].(string)
+			modified, _ := value["lastModified"].(string)
+			return true, geo.Validators{ETag: etag, LastModified: modified}, nil
+		}
+		prepared, err := geo.Prepare(op.ctx, request.Root, request.PrepareRequest, fetch)
+		debug.FreeOSMemory()
+		if errors.Is(err, errWarning) && warning != nil {
+			return encodeInvokeResponse(warning, nil)
+		}
+		var missing geo.MissingError
+		if errors.As(err, &missing) {
+			return encodeInvokeResponse(map[string]any{"missing": []string(missing)}, missing)
+		}
+		if err != nil {
+			return encodeInvokeResponse(nil, err)
+		}
+		return encodeInvokeResponse(prepared, nil)
+	}
 	if method == LibXrayMethodDownloadUpdate {
 		// Android installs only an APK signed like the installed one; the release key's
 		// signature also keeps a damaged or foreign download from reaching the installer.
@@ -111,4 +167,16 @@ func invokeFetch(method LibXrayMethod, payload json.RawMessage) string {
 	}
 	result, err := share.FetchSubscription(op.ctx, request.SubscriptionFetchRequest)
 	return encodeInvokeResponse(result, err)
+}
+
+func invokeRetireRoutingAssets(payload json.RawMessage) string {
+	var request struct {
+		Root       string   `json:"root"`
+		Keep       []string `json:"keep"`
+		LegacyUUID bool     `json:"legacyUUID"`
+	}
+	if json.Unmarshal(payload, &request) != nil {
+		return encodeInvokeResponse(nil, errors.New("invalid_assets"))
+	}
+	return encodeInvokeNoDataResponse(geo.Retire(request.Root, request.Keep, request.LegacyUUID))
 }
