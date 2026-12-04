@@ -603,6 +603,68 @@ class AutomationTest {
         assertTrue("The start is retried", failed.begin(11.0))
     }
 
+    @Test fun pathMovedKeepsARunningEpisodesBudgetWhileClearingFailuresAndRetry() {
+        // Unspent episode (attempts == 0): pathMoved resets episodeStarted and retryAt as path() does.
+        val unspent = ready()
+        unspent.path("1:1", true, 0.0)
+        unspent.schedule(10.0)
+        assertEquals(10.0, unspent.episodeStarted!!, 0.0)
+        assertNotNull(unspent.retryAt)
+        unspent.pathMoved(10.5)
+        assertNull(unspent.episodeStarted)
+        assertNull(unspent.retryAt)
+        assertEquals(0, unspent.failures)
+        assertEquals(10.5, unspent.healthAt!!, 0.0)
+
+        // Running episode (attempts > 0): flapping path moves keep attempts and episodeStarted so recovery still exhausts.
+        val running = ready()
+        running.path("1:1", true, 0.0)
+        running.schedule(0.0)
+        assertTrue(running.begin(1.0))
+        assertEquals(1, running.attempts)
+        assertEquals(0.0, running.episodeStarted!!, 0.0)
+        repeat(3) { running.failures++ }
+        running.schedule(10.0)
+        assertEquals(12.0, running.retryAt!!, 0.0)
+        running.pathMoved(11.0)
+        assertEquals("Old-path failures cleared", 0, running.failures)
+        assertNull("Old-path retry cleared so working new path is checked first", running.retryAt)
+        assertEquals("New path checked at once", 11.0, running.healthAt!!, 0.0)
+        assertEquals("Attempt count preserved across path moves", 1, running.attempts)
+        assertEquals("Episode start preserved across path moves", 0.0, running.episodeStarted!!, 0.0)
+        // Even with another move at 100 s, scheduling at 119 s exceeds the 120 s window (119 + 2 >= 120) and exhausts.
+        running.pathMoved(100.0)
+        running.schedule(119.0)
+        assertTrue("Episode still exhausts within its original 120 s budget", running.exhausted)
+    }
+
+    @Test fun aTransferCheckDroppedByGenerationMakesTheNewPathsCheckDueAtOnce() = shortTransferTimings {
+        val watch = wifiWithMobileStandby()
+        val checks = PathChecks(LivenessCheck(), TransferCheck())
+        val transfer = checks.transfer
+        val automation = ready()
+        checks.follow(watch.generation, automation, running = true, time = 0.0)
+        transfer.started(0.0, "a:1")
+        // After a passing check (stalls == 0, uplink == 100L), start a scheduled check once the interval elapses.
+        assertFalse(transfer.record(TransferCheck.OK, 2.0, 100L))
+        assertTrue(transfer.due(32.0) { 200L })
+        val onOld = transfer.begin(checks.seen)
+        onOld.finish(TransferCheck.STALLED)
+        // Path moves to 2 and takeVerdict runs BEFORE followPath processes generation 2.
+        assertTrue(watch.defaultAvailable(2))
+        assertTrue(watch.changed(left = 1, used = 1, selected = 2))
+        assertNull("Old-path verdict is dropped", transfer.takeVerdict(watch.generation))
+        // Now followPath processes generation 2 with inFlight already null and stalls == 0:
+        // with unchanged uplink (100L), due(32.5) is true ONLY because takeVerdict armed now = true.
+        assertTrue(checks.follow(watch.generation, automation, running = true, time = 32.5))
+        assertTrue("New path check is due at once after a generation drop", transfer.due(32.5) { 100L })
+        // Beginning with the processed generation (checks.seen) keeps a check that runs entirely on path 2.
+        val onNew = transfer.begin(checks.seen)
+        onNew.finish(TransferCheck.STALLED)
+        assertFalse(checks.follow(watch.generation, automation, running = true, time = 33.0))
+        assertEquals("Check begun on processed path 2 counts", TransferCheck.STALLED, transfer.takeVerdict(watch.generation))
+    }
+
     // Review-3 finding 37: a tick processed A's path, then paused in its metrics while A's second stalled transfer check had
     // ended and B was published. Resumed, it must not take A's stall as one of B: B gets a fresh probe, no cooldown, and no
     // recovery for a stall it never showed.

@@ -242,6 +242,83 @@ class NetworkMoveTest {
         assertTrue(done.complete)
     }
 
+    @Test fun aRoutablePublicSelectedAddressDoesNotStayRoutePending() {
+        val publicEntry = entry("203.0.113.7", host = "main.example")
+        val move = MoveLookups(EndpointTable(listOf(publicEntry)))
+        assertNull(move.answered(answer("2001:db8::7", "203.0.113.7", host = "main.example"), ipv4Only))
+        assertEquals("Public routable address never needs a restart when IPv6 arrives", emptyList<String>(), move.routePending)
+        assertTrue("Move completes without waiting on an irrelevant IPv6 route", move.complete)
+
+        // A local selected address that is still present in the new network's answer needs no restart either.
+        val localKept = MoveLookups(EndpointTable(listOf(entry("192.168.1.10", host = "lan.example"))))
+        assertNull(localKept.answered(answer("2001:db8::7", "192.168.1.10", host = "lan.example"), ipv4Only))
+        assertEquals(emptyList<String>(), localKept.routePending)
+        assertTrue(localKept.complete)
+
+        // A local selected address absent from the new answer DOES wait when the replacement's route is missing.
+        val localMissing = MoveLookups(EndpointTable(listOf(entry("192.168.1.10", host = "lan.example"))))
+        assertNull(localMissing.answered(answer("2001:db8::7", host = "lan.example"), ipv4Only))
+        assertEquals(listOf("lan.example"), localMissing.routePending)
+        assertFalse(localMissing.complete)
+        assertNotNull(localMissing.relinked(dualStack))
+        assertTrue(localMissing.complete)
+
+        // An unroutable selected address DOES wait when the replacement's route is not yet installed.
+        val noRoutesYet = Link(emptyList(), emptyList(), nat64 = false)
+        val unroutable = MoveLookups(EndpointTable(listOf(entry("2001:db8::7", host = "main.example"))))
+        assertNull(unroutable.answered(answer("203.0.113.7", host = "main.example"), noRoutesYet))
+        assertEquals(listOf("main.example"), unroutable.routePending)
+        assertNotNull(unroutable.relinked(ipv4Only))
+        assertTrue(unroutable.complete)
+    }
+
+    @Test fun linkSignatureIgnoresAddressRotationsWithinTheSameFamily() {
+        val routes = listOf("0.0.0.0/0>10.0.0.1@wlan0:1", "::/0>fe80::1@wlan0:1")
+        val initial = NetworkMove.linkSignature("wlan0", nat64 = false,
+            listOf(ip("10.0.0.5"), ip("2001:db8:1::10"), ip("fe80::10")), routes)
+        val privacyAdded = NetworkMove.linkSignature("wlan0", nat64 = false,
+            listOf(ip("10.0.0.5"), ip("2001:db8:1::10"), ip("2001:db8:1::abcd"), ip("fe80::10")), routes)
+        val privacyRotated = NetworkMove.linkSignature("wlan0", nat64 = false,
+            listOf(ip("10.0.0.5"), ip("2001:db8:1::ef01"), ip("fe80::10")), routes)
+        assertEquals("Adding an IPv6 temporary privacy address does not move the path", initial, privacyAdded)
+        assertEquals("Rotating an IPv6 temporary privacy address does not move the path", initial, privacyRotated)
+
+        val gatewayChanged = NetworkMove.linkSignature("wlan0", nat64 = false,
+            listOf(ip("10.0.0.5"), ip("2001:db8:1::10"), ip("fe80::10")),
+            listOf("0.0.0.0/0>10.0.0.254@wlan0:1", "::/0>fe80::1@wlan0:1"))
+        val clatUp = NetworkMove.linkSignature("wlan0", nat64 = true,
+            listOf(ip("10.0.0.5"), ip("2001:db8:1::10"), ip("fe80::10")), routes)
+        val v4Lost = NetworkMove.linkSignature("wlan0", nat64 = false,
+            listOf(ip("2001:db8:1::10"), ip("fe80::10")), routes)
+        val v6OnlyLinkLocal = NetworkMove.linkSignature("wlan0", nat64 = false,
+            listOf(ip("10.0.0.5"), ip("fe80::10")), routes)
+        assertFalse("Gateway change moves the path", initial == gatewayChanged)
+        assertFalse("464XLAT change moves the path", initial == clatUp)
+        assertFalse("Losing IPv4 moves the path", initial == v4Lost)
+        assertFalse("Losing global IPv6 moves the path", initial == v6OnlyLinkLocal)
+    }
+
+    @Test fun moveCheckTracksDroppedRestartAcrossLinkUpdate() {
+        val watch = NetworkWatch()
+        watch.available(1); watch.available(2)
+        watch.defaultAvailable(2)
+        val check = MoveCheck(2L, path = 1, table = EndpointTable(listOf(entry("192.168.1.10"))), generation = watch.generation)
+        check.followed = true
+        val begun = check.generation
+        assertNotNull(check.lookups.answered(answer("203.0.113.7"), ipv6Only(nat64 = true)))
+        // Restart decided at `begun` is dropped when CLAT/route updates on network 2.
+        watch.link(2, "rmnet0 464xlat:true v4:false v6:true")
+        assertFalse(watch.link(2, "rmnet0 464xlat:true v4:false v6:true"))
+        assertTrue(watch.link(2, "rmnet0 464xlat:true v4:true v6:true"))
+        assertTrue(watch.changed(link = 2, used = 2, selected = 2))
+        assertFalse("Decision from old generation is dropped", PathDecision(watch, begun).current)
+        check.restartDropped = true
+        // When observeNetwork runs for the new generation, check stays on network 2 and relinked re-decides the restart.
+        assertTrue(check.moved(2L, watch.generation))
+        assertTrue(PathDecision(watch, check.generation).current)
+        assertNotNull(check.lookups.relinked(dualStack))
+    }
+
     @Test fun theFamilyPreferenceAndStrategySelectAsTheStartDid() {
         val both = listOf(ip("2001:db8:2::7"), ip("203.0.113.7"))
         assertEquals(listOf(ip("203.0.113.7")), Engine.select(both, "ipv4", "UseIPv6"))
