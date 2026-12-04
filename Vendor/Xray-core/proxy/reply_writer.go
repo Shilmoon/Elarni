@@ -6,7 +6,6 @@ import (
 	"github.com/xtls/xray-core/common"
 	"github.com/xtls/xray-core/common/buf"
 	"github.com/xtls/xray-core/common/net"
-	"github.com/xtls/xray-core/transport/internet/stat"
 )
 
 // NewReplyWriter returns the writer of a reply to the client of a stream inbound, SOCKS or an HTTP CONNECT
@@ -33,8 +32,21 @@ func (w *replyWriter) Interrupt() {
 	if w.ended.Load() {
 		return
 	}
-	if tcp, ok := stat.TryUnwrapStatsConn(w.conn).(interface{ SetLinger(int) error }); ok {
+	SuppressOuterCloseNotify(w.conn)
+	raw, _, _ := UnwrapRawConn(w.conn)
+	for {
+		if nc, ok := raw.(interface{ NetConn() net.Conn }); ok && nc.NetConn() != nil {
+			raw = nc.NetConn()
+			continue
+		}
+		break
+	}
+	if tcp, ok := raw.(interface{ SetLinger(int) error }); ok {
 		tcp.SetLinger(0)
+		// Close the underlying TCP socket first so a TLS wrapper cannot write close_notify before the RST.
+		if raw != w.conn {
+			raw.Close()
+		}
 	}
 	w.conn.Close()
 }
