@@ -113,7 +113,13 @@ type bind struct {
 	// platform moves it.
 	openedChanges uint64
 	tracked       bool
+	open          atomic.Bool // true while PacketConn != nil; readable without b.mu
 	mu            sync.Mutex
+}
+
+// isOpen reports whether the bind currently has an open socket, without blocking on b.mu.
+func (b *bind) isOpen() bool {
+	return b != nil && b.open.Load()
 }
 
 // opened returns the generation of the socket Open opened last and the count of network changes before
@@ -150,6 +156,7 @@ func (b *bind) Open(port uint16) (fns []conn.ReceiveFunc, actualPort uint16, err
 	}
 	enlargeBuffers(c)
 	b.PacketConn = c
+	b.open.Store(true)
 	ch := make(chan struct{})
 	b.closeCh = ch
 	b.generation++
@@ -238,6 +245,7 @@ func (b *bind) Close() error {
 		close(b.closeCh)
 		_ = b.PacketConn.Close()
 		b.PacketConn, b.batch, b.counter = nil, nil, nil
+		b.open.Store(false)
 	}
 	return nil
 }
