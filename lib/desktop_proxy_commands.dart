@@ -1,18 +1,29 @@
 part of 'desktop_proxy.dart';
 
 extension _ProxyCommands on DesktopProxy {
-  Future<CatalogMap> _stop({required bool release}) =>
-      _disconnecting ??= () async {
-        _automation.manualStop();
-        await _disconnect(release: release);
-        // Stop must clear persisted intent even as the first command. Loading
-        // replaces the automation object, so stop the restored episode too.
-        await _initialize();
-        _automation.manualStop();
-        _state = 'disconnected';
-        if (!_storageLost) await _persistAutomation();
-        return <String, Object?>{'state': _state};
-      }().whenComplete(() => _disconnecting = null);
+  Future<CatalogMap> _stop({required bool release}) {
+    if (_manualDisconnecting != null) return _manualDisconnecting!;
+    final prior = _disconnecting;
+    Future<CatalogMap>? task;
+    task = () async {
+      if (prior != null) {
+        await prior.catchError((Object _) => <String, Object?>{});
+      }
+      _automation.manualStop();
+      await _disconnect(release: release);
+      // Stop must clear persisted intent even as the first command. Loading
+      // replaces the automation object, so stop the restored episode too.
+      await _initialize();
+      _automation.manualStop();
+      _state = 'disconnected';
+      if (!_storageLost) await _persistAutomation();
+      return <String, Object?>{'state': _state};
+    }().whenComplete(() {
+      if (_manualDisconnecting == task) _manualDisconnecting = null;
+      if (_disconnecting == task) _disconnecting = null;
+    });
+    return _manualDisconnecting = _disconnecting = task;
+  }
 
   Future<CatalogMap> _invoke(
     String method,
