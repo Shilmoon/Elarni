@@ -188,6 +188,49 @@ struct ProviderPathCheck {
     guard !sleeping, moved || stalled, satisfied, running else { return .none }
     return stalled ? .restart : .tell
   }
+
+  /// Pooled connections may be dead after a sleep on an unchanged path: a Mac's network sleeps with it, and an
+  /// iPhone locked this long on the same Wi-Fi kept dead ones until two liveness checks failed.
+  static let longSleep = Duration.seconds(600)
+
+  /// Whether a wake counts as a moved path, so the core checks its connections.
+  static func movedOnWake(mac: Bool, asleep: Duration?) -> Bool {
+    mac || asleep.map { $0 >= longSleep } == true
+  }
+}
+
+/// How long the provider has spent asleep since the core was last told or the last non-brief wake.
+/// ContinuousClock keeps counting while the device sleeps. Brief background wakes shorter than `briefWake`
+/// do not reset the accumulated sleep time, so a long sleep split into short pieces still reaches `longSleep`.
+struct ProviderSleepClock {
+  /// An awake gap shorter than this counts as a brief background wake inside one sleep.
+  static let briefWake = Duration.seconds(60)
+  private var started: ContinuousClock.Instant?
+  private var lastWake: ContinuousClock.Instant?
+  private var accumulated: Duration = .zero
+
+  mutating func sleep(at now: ContinuousClock.Instant) {
+    guard started == nil else { return }
+    if let lastWake, lastWake.duration(to: now) >= Self.briefWake {
+      accumulated = .zero
+    }
+    started = now
+  }
+
+  /// Cumulative sleep duration ending at this wake, or nil for a wake without a sleep before it.
+  mutating func wake(at now: ContinuousClock.Instant) -> Duration? {
+    guard let begin = started else { return nil }
+    started = nil
+    lastWake = now
+    accumulated += begin.duration(to: now)
+    return accumulated
+  }
+
+  /// Clears accumulated sleep once the core has been told about the path or restarted.
+  mutating func reset() {
+    accumulated = .zero
+    lastWake = nil
+  }
 }
 
 /// Tracks the network path the core last started or was told on against later path changes and wakes.

@@ -24,6 +24,9 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
 
 ### Fixed
 
+- iPhone: when the phone wakes after sleeping 10 minutes or more on the same Wi-Fi, Elarni has the
+  core check its pooled connections at once, as on a Mac, so those that died during the sleep no
+  longer wait for up to two minutes of failed checks.
 - After a network change (Wi-Fi to mobile data, a cable unplugged) a call or game over UDP comes
   back in about a second instead of two minutes, and a download that the change cut ends with an
   error at once instead of hanging for minutes or looking finished. Connections that still work on

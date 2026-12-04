@@ -19,6 +19,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
   private var activePlanDigest: Data?
   private let instanceID = UUID().uuidString
   private var sleeping = false
+  private var sleepClock = ProviderSleepClock()
   private var bridgeFailure: ProviderLifecycleGeneration?
   // The monitor's latest verdict, for the generation it watched.
   private var liveness: (generation: UInt64, state: String?)?
@@ -344,6 +345,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
     DiagnosticLog.record("sleep")
     backendLock.withLock {
       sleeping = true
+      sleepClock.sleep(at: .now)
 #if os(iOS)
       // A sleeping extension cannot push the pending alert back; the monitor re-arms after wake.
       IOSConnectionAlerts.disarm()
@@ -353,13 +355,19 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
     completionHandler()
   }
   override func wake() {
-    backendLock.withLock { sleeping = false }
-    DiagnosticLog.record("wake")
-    backendLock.withLock {
+    let asleep: Duration? = backendLock.withLock {
+      sleeping = false
+      return sleepClock.wake(at: .now)
+    }
+    DiagnosticLog.record("wake", ["asleep_s": asleep.map { $0.components.seconds } ?? -1])
 #if os(macOS)
-      // A Mac's network sleeps with it: its pooled connections may be gone on the same path.
-      pathTracker.markMoved()
+    let mac = true
+#else
+    let mac = false
 #endif
+    backendLock.withLock {
+      // Pooled connections may be gone on the same path (ProviderPathCheck.movedOnWake).
+      if ProviderPathCheck.movedOnWake(mac: mac, asleep: asleep) { pathTracker.markMoved() }
       // Give Wi-Fi time to reconnect after wake before acting on the pre-sleep path signature.
       schedulePathCheck(after: ProviderPathCheck.wakeSettle)
     }
@@ -1091,6 +1099,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
         self.backendLock.withLock {
           self.activeConfiguration = nil
           self.pathTracker.reset()
+          self.sleepClock = ProviderSleepClock()
           self.coreStalled = false
           self.stallRestarts = 0
           self.sessionCredentials?.clear()
@@ -1110,6 +1119,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
   private func noteCorePath(_ token: ProviderPathTracker.Token, clearStalled: Bool = true) {
     backendLock.withLock {
       pathTracker.noteCore(token)
+      sleepClock.reset()
       if clearStalled { coreStalled = false }
     }
   }
