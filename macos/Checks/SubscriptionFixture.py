@@ -29,11 +29,25 @@ class Handler(BaseHTTPRequestHandler):
             body = bytes([0, 255, 128, 7]) * 1024
         elif target.path == "/redirect" or target.path.startswith(("/long/", "/longpage/")):
             # /longpage/ ends at a 3x-ui account page, whose feed is one more target to approve.
+            raw_prefix, _, tail = target.path.rpartition("/")
+            if raw_prefix == "/long":
+                prefix = "/long"
+                end = "/feed"
+                step = int(tail)
+            elif raw_prefix == "/longpage":
+                prefix = "/longpage"
+                end = "/feed?format=info"
+                step = int(tail)
+            else:
+                prefix = ""
+                end = "/feed"
+                step = 4
+            location = f"{prefix}/{step + 1}" if step < 4 else end
+            if "\r" in location or "\n" in location:
+                self.send_error(400)
+                return
             self.send_response(302)
-            prefix = target.path.rsplit("/", 1)[0]
-            step = int(target.path.rsplit("/", 1)[-1]) if prefix in ("/long", "/longpage") else 4
-            end = "/feed?format=info" if prefix == "/longpage" else "/feed"
-            self.send_header("Location", f"{prefix}/{step + 1}" if step < 4 else end)
+            self.send_header("Location", location)
             self.send_header("Content-Length", "0")
             self.end_headers()
             return

@@ -8591,9 +8591,23 @@ if tunnel: note('closed')
   test('a subscription\'s account page is asked live', () async {
     final feed = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
     final queries = <String>[];
+    var serveAccountPage = false;
     feed.listen((request) async {
       queries.add(request.uri.query);
-      request.response.write('socks://127.0.0.1:1080#First\n');
+      if (serveAccountPage && request.uri.queryParameters['format'] == 'info') {
+        request.response.write(
+          jsonEncode({
+            'sId': 'fixture',
+            'enabled': true,
+            'isOnline': true,
+            'uploadByte': 512,
+            'downloadByte': 1024,
+            'totalByte': 4096,
+          }),
+        );
+      } else {
+        request.response.write('socks://127.0.0.1:1080#First\n');
+      }
       await request.response.close();
     });
     try {
@@ -8610,8 +8624,17 @@ if tunnel: note('closed')
       expect(result.snapshot.subscriptions.single.nodes, hasLength(1));
       final before = jsonEncode(storedCatalog);
       final refreshes = queries.length;
+      // Same-origin approval covers ?format=info; a plain feed answer maps to null without altering the catalog.
       expect(await backend.control.subscriptionAccountInfo(id), isNull);
-      expect(queries, hasLength(refreshes));
+      expect(queries, hasLength(refreshes + 1));
+      expect(queries.last, 'lang=en&format=info');
+      expect(jsonEncode(storedCatalog), before);
+      // When the same approved origin serves a 3x-ui account page, live details are returned without storing status.
+      serveAccountPage = true;
+      final info = await backend.control.subscriptionAccountInfo(id);
+      expect(info?['enabled'], isTrue);
+      expect(info?['online'], isTrue);
+      expect(queries, hasLength(refreshes + 2));
       expect(jsonEncode(storedCatalog), before);
       // A subscription that is not there is refused.
       await expectLater(

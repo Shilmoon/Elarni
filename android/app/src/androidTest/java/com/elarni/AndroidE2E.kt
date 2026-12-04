@@ -1618,14 +1618,16 @@ class AndroidE2E {
             feed.body = accountPage(raw.url)
             val id = subscribe(feed)
             assertEquals(raw.url, snapshot().source(id).mapObject("links").string("raw"))
-            // D-4: no refresh stores whether the account is enabled or online; the details ask the page live. The feed's approval
-            // does not cover the page's own link (?format=info) on this loopback server, so the ask meets a review, which shows
-            // nothing and reaches no server (the parsed answer is the core's test, TestSubscriptionAccountInfoAsksTheInfoFormat).
+            // D-4: no refresh stores whether the account is enabled or online; the details ask the page live. The feed's
+            // same-origin approval covers its ?format=info request, so the live ask reaches the server and returns its status.
             assertFalse(snapshot().source(id).mapObject("metadata").let { it.has("enabled") || it.has("online") })
             val asked = feed.requests.get()
-            assertNull(runBlocking { repo.accountInfo(id) })
-            assertEquals(asked, feed.requests.get())
+            val live = runBlocking { repo.accountInfo(id) }
+            assertNotNull(live)
+            assertEquals(true, live!!.optBoolean("enabled"))
+            assertEquals(asked + 1, feed.requests.get())
             assertNull(repo.state.value.approval)
+            assertFalse(snapshot().source(id).mapObject("metadata").let { it.has("enabled") || it.has("online") })
             fun refresh(format: String = "") = approvingAll(call("refresh", obj("id" to id, "format" to format)))
             refresh("raw")
             refresh()

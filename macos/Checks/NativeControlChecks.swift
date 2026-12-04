@@ -1422,7 +1422,7 @@ struct NativeControlChecks {
       policy: .orderedFallback,
       subscriptionID: id,
       nodeIDs: [selected, fallback],
-      targets: [AutomationConfiguration.Target(id: "probe", url: "https://www.gstatic.com/generate_204", expectedStatus: 204, expectedBody: "")]
+      targets: [AutomationConfiguration.Target(id: "probe", url: "https://probe.example/", expectedStatus: 204, expectedBody: "")]
     )
     session.fixtureStatus = .connected
     values["subscription.\(id).source"] = Data("socks://127.0.0.1:1082#Fallback".utf8)

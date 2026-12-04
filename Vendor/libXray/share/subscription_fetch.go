@@ -61,6 +61,9 @@ type SubscriptionFetchRequest struct {
 	destinations []string
 	// reportDestinations returns the approved hops' destinations with a successful fetch.
 	reportDestinations bool
+	// Set by subscriptionAccountInfo: the subscription's own URL whose first-hop approval covers
+	// the same-origin ?format=info request with identical risks and connection overrides.
+	approvedOriginURL string
 }
 
 var privateNetworks = func() []netip.Prefix {
@@ -598,11 +601,21 @@ func fetchResourceAttempt(ctx context.Context, request SubscriptionFetchRequest,
 				return nil, errors.New("invalid_target")
 			}
 			target := u.String()
+			overrideSuffix := ""
 			if override && (request.ConnectAddress != "" || request.HTTPHost != "") {
-				target += "\nconnect=" + request.ConnectAddress + "\nhost=" + request.HTTPHost
+				overrideSuffix = "\nconnect=" + request.ConnectAddress + "\nhost=" + request.HTTPHost
+				target += overrideSuffix
 			}
 			fingerprint := approvalFingerprint(target, risks)
 			position := len(chain)
+			approved := position < len(request.ApprovedChain) && request.ApprovedChain[position] == fingerprint
+			if !approved && redirects == 0 && request.approvedOriginURL != "" && position < len(request.ApprovedChain) {
+				if base, err := feedTarget(request.approvedOriginURL); err == nil &&
+					base.Scheme+"://"+base.Host == u.Scheme+"://"+u.Host &&
+					request.ApprovedChain[position] == approvalFingerprint(base.String()+overrideSuffix, risks) {
+					approved = true
+				}
+			}
 			chain = append(chain, fingerprint)
 			named := u.Scheme + "://" + u.Host
 			if dialHost != u.Hostname() {
@@ -610,7 +623,7 @@ func fetchResourceAttempt(ctx context.Context, request SubscriptionFetchRequest,
 				named += " → " + dialHost
 			}
 			*destinations = append(*destinations, named)
-			if position >= len(request.ApprovedChain) || request.ApprovedChain[position] != fingerprint {
+			if !approved {
 				// The chain is fingerprints, which name nothing to the user: destinations does.
 				return map[string]any{"warning": map[string]any{"riskCodes": risks, "chain": chain, "destinations": *destinations}}, nil
 			}

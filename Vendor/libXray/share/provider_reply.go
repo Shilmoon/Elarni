@@ -339,7 +339,7 @@ func generatedServerName(config json.RawMessage) string {
 		return value
 	}
 	wireguard := protocol == "wireguard" || protocol == "amneziawg"
-	transport, security := label(outbound.StreamSettings.Network, protocol), label(outbound.StreamSettings.Security, "none")
+	transport, security := label(outbound.StreamSettings.Network, "tcp"), label(outbound.StreamSettings.Security, "none")
 	switch {
 	case protocol == "tuic" || protocol == "shadowquic":
 		transport, security = "QUIC", "TLS"

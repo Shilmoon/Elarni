@@ -685,6 +685,20 @@ struct SubscriptionChecks {
       try expect(joinedID == joinerID && joinedNames == [family, "Second"], "the joined group lost or renamed a server: \(joinedNames)")
       try expect(joinerNodes().map { $0["name"] as! String } == [family, "Second"], "the restore lost or renamed a server")
     }
+    // Older builds counted Characters (<= 256), so a backed-up name with > 256 unicode scalars
+    // (100 flag emoji + 100 ASCII chars = 200 Characters, 300 scalars, 900 UTF-8 bytes) must still restore cleanly.
+    let flags = String(repeating: "\u{1F1FA}\u{1F1F8}", count: 100) + String(repeating: "a", count: 100)
+    var legacyBackup = try joinerStore.backupCatalog().document
+    var legacySources = legacyBackup["subscriptions"] as! [[String: Any]]
+    var legacyNodes = legacySources[0]["nodes"] as! [[String: Any]]
+    legacyNodes[0]["name"] = flags
+    legacySources[0]["nodes"] = legacyNodes
+    legacyBackup["subscriptions"] = legacySources
+    _ = try joinerStore.beginBackupRestore(legacyBackup)
+    try joinerStore.finishBackupRestore()
+    try check("a backup with a multi-scalar emoji name up to 256 Characters restores cleanly") {
+      try expect(joinerNodes().first?["name"] as? String == flags, "multi-scalar backup name was rejected or altered")
+    }
     try check("a local group shares its servers as links in group order") {
       let group = (localStore.snapshot()["subscriptions"] as! [[String: Any]]).first { $0["id"] as? String == localID }!
       let ids = (group["nodes"] as! [[String: Any]]).map { $0["id"] as! String }
@@ -878,9 +892,23 @@ struct SubscriptionChecks {
       legacyResult = try await infoStore.refresh(id: legacyID, challenge: challenge)
     }
     try check("previously stored labelled QR subscriptions can be refreshed") {
-      let group = (infoStore.snapshot()["subscriptions"] as! [[String: Any]])[1]
+      let group = (infoStore.snapshot()["subscriptions"] as! [[String: Any]]).first { $0["id"] as? String == legacyID }!
       try expect(legacyResult.warning == nil && group["status"] as? String == "ready" &&
         !(group["nodes"] as! [[String: Any]]).isEmpty, "legacy QR source still fails to refresh")
+    }
+    // A plain subscription link approved on a cleartext/loopback origin inherits that approval for ?format=info.
+    let plainID = try infoStore.register(urlText: url.appendingPathComponent("feed").absoluteString)
+    var plainRefresh = try await infoStore.refresh(id: plainID)
+    for _ in 0..<8 {
+      guard let challenge = plainRefresh.warning?.challenge else { break }
+      plainRefresh = try await infoStore.refresh(id: plainID, challenge: challenge)
+    }
+    let plainAsked = try await infoRequests()
+    let plainPage = try await infoStore.accountPage(subscriptionID: plainID)
+    let plainPageRequests = try await infoRequests() - plainAsked
+    try check("a plain approved subscription inherits its same-origin approval for ?format=info") {
+      try expect(plainRefresh.warning == nil && plainPageRequests == 1 && plainPage?.info["enabled"] as? Bool == true,
+        "plain approved subscription did not inherit same-origin approval for ?format=info")
     }
     passed += try await subscriptionNameChecks(fixture: url)
     passed += try await refreshChecks(fixture: url)
@@ -2555,15 +2583,35 @@ struct SubscriptionChecks {
 
     for value in ["malformed", "oversized", "device_limit"] {
       try await mode(value)
+      var caught: Error?
       do { _ = try await recovered.refresh(id: id); throw Failure(message: "invalid feed published") }
       catch is Failure { throw Failure(message: "invalid feed published") }
-      catch { }
+      catch { caught = error }
       try expect(recovered.selectedOutboundRef() == updatedRef && secrets.data(updatedRef) != nil, "invalid feed discarded last working node")
+      if value == "malformed" {
+        let group = (recovered.snapshot()["subscriptions"] as! [[String: Any]])[0]
+        let nextAt = group["nextRefreshAt"] as? Double ?? 0
+        try expect(nextAt - Date().timeIntervalSince1970 > 3600,
+          "unsupported feed did not wait the full interval on the shared schedule")
+      }
+      if value == "oversized" {
+        try expect(caught as? SubscriptionError == .feedTooLarge, "oversized feed did not map to feedTooLarge")
+      }
       if value == "device_limit" {
         let group = (recovered.snapshot()["subscriptions"] as! [[String: Any]])[0]
         try expect(group["status"] as? String == "device_limit", "HWID rejection reported as generic 404")
       }
     }
+    let noNodesCode = SubscriptionStore.failureCode(SubscriptionError.noSupportedNodes)
+    let noNodesSchedule = try RoutingDomainDecoder.request("subscriptionSchedule", payload: [
+      "op": "failure", "state": [:], "hours": ["provider": 6], "now": 0, "manual": true, "code": noNodesCode,
+    ])
+    try expect(noNodesCode == "unsupported_profile" &&
+      (noNodesSchedule["state"] as? [String: Any])?["nextRefreshAt"] as? Double == 6 * 3600 &&
+      SubscriptionStore.failureCode(SubscriptionError.invalidURL) == "invalid_url" &&
+      SubscriptionStore.failureCode(SubscriptionError.feedTooLarge) == "input_too_large" &&
+      SubscriptionStore.failureCode(SubscriptionError.unencryptedServer) == "unencrypted_server",
+      "SubscriptionStore.failureCode drifted from desktop/shared schedule codes")
     print("PASS malformed and oversized HTTP responses preserve working nodes")
 
     for (value, code) in [("status_404", "subscription_unavailable"), ("status_403", "subscription_denied"),

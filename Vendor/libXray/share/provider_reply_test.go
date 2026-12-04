@@ -103,6 +103,12 @@ func TestServerNamesAreCleanedOnceForEveryApp(t *testing.T) {
 	if err != nil || len(imported.Profiles) != 2 || imported.Profiles[0].Name != "Trojan · ws · tls" || imported.Profiles[1].Name != "Trojan · ws · tls" {
 		t.Fatalf("unnamed profiles %+v %v", imported, err)
 	}
+	// An Xray JSON outbound without streamSettings defaults to Xray's raw/TCP transport, not the protocol name.
+	noStream := `{"outbounds":[{"protocol":"vless","settings":{"vnext":[{"address":"127.0.0.1","port":443,"users":[{"id":"00000000-0000-4000-8000-000000000001","encryption":"none"}]}]}}]}`
+	imported, err = ImportFeedProfiles(noStream, "")
+	if err != nil || len(imported.Profiles) != 1 || imported.Profiles[0].Name != "VLESS · tcp · none" {
+		t.Fatalf("default transport name %+v %v", imported, err)
+	}
 }
 
 func accountPageServer(t *testing.T, page func(base string) map[string]any) (*httptest.Server, *[]string) {
@@ -247,6 +253,36 @@ func TestSubscriptionAccountInfoAsksTheInfoFormat(t *testing.T) {
 	want := `{"enabled":true,"online":true,"lastOnline":1767225600,"usage":{"upload":1024},"formatLinks":{"raw":"` + server.URL + `/sub/abc"},"hideURL":true}`
 	if string(encoded) != want {
 		t.Fatalf("account info\n got %s\nwant %s", encoded, want)
+	}
+	// The subscription's own same-origin approval covers its ?format=info request with the same risks and overrides.
+	inherited, err := subscriptionAccountInfo(SubscriptionFetchRequest{URL: link, ApprovedChain: loopbackApprovals(link)}, directFetch)
+	if err != nil {
+		t.Fatalf("same-origin approval was not inherited: %v", err)
+	}
+	if encodedInherited, _ := json.Marshal(inherited); string(encodedInherited) != want {
+		t.Fatalf("inherited account info\n got %s\nwant %s", encodedInherited, want)
+	}
+	// Without approval, ?format=info still returns a warning and never reaches the server.
+	query = ""
+	unapproved, err := subscriptionAccountInfo(SubscriptionFetchRequest{URL: link}, directFetch)
+	if err != nil {
+		t.Fatalf("unapproved info error: %v", err)
+	}
+	if reply, ok := unapproved.(map[string]any); !ok || reply["warning"] == nil || query != "" {
+		t.Fatalf("unapproved info bypassed review: %#v (query=%q)", unapproved, query)
+	}
+	// Redirecting ?format=info to an unapproved destination still requires review.
+	redirected := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, server.URL+"/other", http.StatusFound)
+	}))
+	defer redirected.Close()
+	redirectLink := redirected.URL + "/sub/abc"
+	redirectReply, err := subscriptionAccountInfo(SubscriptionFetchRequest{URL: redirectLink, ApprovedChain: loopbackApprovals(redirectLink)}, directFetch)
+	if err != nil {
+		t.Fatalf("redirected info error: %v", err)
+	}
+	if reply, ok := redirectReply.(map[string]any); !ok || reply["warning"] == nil {
+		t.Fatalf("unapproved redirect bypassed review: %#v", redirectReply)
 	}
 	server.Config.Handler = http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { _, _ = w.Write([]byte(providerFixtureLink)) })
 	if _, err := subscriptionAccountInfo(SubscriptionFetchRequest{URL: link, ApprovedChain: loopbackApprovals(info)}, directFetch); err == nil || err.Error() != "invalid_feed" {

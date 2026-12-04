@@ -256,12 +256,14 @@ func SubscriptionAccountInfo(ctx context.Context, request SubscriptionFetchReque
 }
 
 func subscriptionAccountInfo(request SubscriptionFetchRequest, fetch func(SubscriptionFetchRequest) (any, error)) (any, error) {
+	original := request.URL
 	target, err := accountInfoURL(request.URL)
 	if err != nil {
 		return nil, err
 	}
 	origins := subscriptionOrigins(request)
 	request.URL = target
+	request.approvedOriginURL = original
 	request.FallbackHosts, request.FallbackURL, request.ETag, request.LastModified = nil, "", "", ""
 	result, err := fetch(request)
 	reply, ok := result.(map[string]any)

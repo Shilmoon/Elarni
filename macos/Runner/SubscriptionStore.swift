@@ -543,13 +543,16 @@ final class SubscriptionStore {
   }
 
   /// The code the shared schedule reads a failed refresh by (D-3).
-  private static func failureCode(_ error: Error) -> String {
+  static func failureCode(_ error: Error) -> String {
     switch error as? SubscriptionError {
     case .fetchClass(let code)?: code
     case .hwidRequired?: "hwid_required"
     case .hwidLimit?: "hwid_limit"
     case .invalidFeed?: "invalid_feed"
-    case .incompatibleProfile?: "unsupported_profile"
+    case .incompatibleProfile?, .noSupportedNodes?: "unsupported_profile"
+    case .invalidURL?: "invalid_url"
+    case .feedTooLarge?: "input_too_large"
+    case .unencryptedServer?: "unencrypted_server"
     default: "fetch_failed"
     }
   }
@@ -2089,11 +2092,12 @@ final class SubscriptionStore {
     return trimmed
   }
 
-  /// A name the core produced or a backup holds, read back: what the core's naming allows (N-5, D-7), trimmed, 1...256
-  /// code points and no control character (Cc). A format character (Cf), such as the joiner inside an emoji, stays.
+  /// A name the core produced or a backup holds, read back: trimmed, 1...256 Characters (accepting what older
+  /// builds stored in backups, such as flag emoji sequences, as well as the core's 1...256 code-point names) and
+  /// no control character (Cc). A format character (Cf), such as the joiner inside an emoji, stays.
   private func storedName(_ text: String) throws -> String {
     let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-    guard !trimmed.isEmpty, trimmed.unicodeScalars.count <= 256,
+    guard !trimmed.isEmpty, trimmed.count <= 256,
           !trimmed.unicodeScalars.contains(where: { $0.properties.generalCategory == .control }) else {
       throw SubscriptionError.invalidDisplayName
     }
