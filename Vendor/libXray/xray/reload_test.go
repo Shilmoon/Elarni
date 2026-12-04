@@ -10,11 +10,15 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/xtls/libxray/share"
+	"github.com/xtls/xray-core/common/geodata"
+	"github.com/xtls/xray-core/common/platform"
 	"golang.org/x/net/proxy"
+	"google.golang.org/protobuf/proto"
 )
 
 // reloadFixture is a listener that answers every connection with its name.
@@ -376,5 +380,98 @@ func TestOnlyAChangeOfThePerAppRulesReroutes(t *testing.T) {
 		if got := perAppRulesChanged(test.before, test.after); got != test.changed {
 			t.Errorf("%s: changed %t, want %t", test.name, got, test.changed)
 		}
+	}
+}
+
+// Concurrent WithAssetScope (e.g. profileHostMappings for another routing profile) must not race
+// with ReloadRouting or StartXrayFromJSON reading the active tunnel's geodata assets.
+func TestReloadRoutingAndStartCoreSerializeWithAssetScope(t *testing.T) {
+	writeGeoSite := func(dir, code, domain string) {
+		raw, err := proto.Marshal(&geodata.GeoSiteList{Entry: []*geodata.GeoSite{{
+			Code:   code,
+			Domain: []*geodata.Domain{{Value: domain, Type: geodata.Domain_Full}},
+		}}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "geosite.dat"), raw, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	dirP1 := t.TempDir()
+	dirP2 := t.TempDir()
+	writeGeoSite(dirP1, "ALPHA", "alpha.example")
+	writeGeoSite(dirP2, "BETA", "beta.example")
+
+	t.Setenv(platform.AssetLocation, dirP1)
+
+	cfg := func(extraDomain string) string {
+		rules := `{"type":"field","domain":["geosite:alpha"],"outboundTag":"direct"}`
+		if extraDomain != "" {
+			rules += `,{"type":"field","domain":["full:` + extraDomain + `"],"outboundTag":"block"}`
+		}
+		return `{"log":{"loglevel":"none"},"outbounds":[{"tag":"direct","protocol":"freedom"},{"tag":"block","protocol":"blackhole"}],"routing":{"domainStrategy":"AsIs","rules":[` + rules + `]}}`
+	}
+	if err := RunXrayFromJSON(cfg("")); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = StopXray() }()
+
+	const iterations = 25
+	var wg sync.WaitGroup
+	errCh := make(chan error, 3)
+
+	// Goroutine 1: repeatedly swaps process asset location to dirP2 (which lacks ALPHA) inside WithAssetScope.
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for range iterations {
+			err := WithAssetScope(func() (func(), error) {
+				prev := os.Getenv(platform.AssetLocation)
+				if err := os.Setenv(platform.AssetLocation, dirP2); err != nil {
+					return nil, err
+				}
+				return func() { _ = os.Setenv(platform.AssetLocation, prev) }, nil
+			}, func() error {
+				_, err := share.ProfileHostMappings(`{"dns":{"hosts":{"geosite:beta":"192.0.2.2"}}}`, []string{"beta.example"})
+				return err
+			})
+			if err != nil {
+				errCh <- fmt.Errorf("WithAssetScope failed: %w", err)
+				return
+			}
+		}
+	}()
+
+	// Goroutine 2: repeatedly reloads routing referencing geosite:alpha from dirP1.
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for i := range iterations {
+			if err := ReloadRouting(cfg(fmt.Sprintf("extra-%d.test", i))); err != nil {
+				errCh <- fmt.Errorf("ReloadRouting saw swapped assets on iter %d: %w", i, err)
+				return
+			}
+		}
+	}()
+
+	// Goroutine 3: repeatedly starts and closes a core referencing geosite:alpha from dirP1.
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for i := range iterations {
+			inst, err := StartXrayFromJSON(cfg(""))
+			if err != nil {
+				errCh <- fmt.Errorf("StartXrayFromJSON saw swapped assets on iter %d: %w", i, err)
+				return
+			}
+			_ = inst.Close()
+		}
+	}()
+
+	wg.Wait()
+	close(errCh)
+	for err := range errCh {
+		t.Fatal(err)
 	}
 }

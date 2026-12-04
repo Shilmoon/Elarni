@@ -15,11 +15,17 @@ import (
 	"time"
 
 	"github.com/xtls/libxray/nodep"
+	"github.com/xtls/xray-core/app/dispatcher"
 	appdns "github.com/xtls/xray-core/app/dns"
+	proxyman "github.com/xtls/xray-core/app/proxyman/outbound"
+	"github.com/xtls/xray-core/app/router"
 	"github.com/xtls/xray-core/common/buf"
 	xnet "github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/core"
 	featuredns "github.com/xtls/xray-core/features/dns"
+	"github.com/xtls/xray-core/features/outbound"
+	"github.com/xtls/xray-core/features/routing"
+	"github.com/xtls/xray-core/infra/conf"
 	proxydns "github.com/xtls/xray-core/proxy/dns"
 	"github.com/xtls/xray-core/transport"
 	"github.com/xtls/xray-core/transport/internet"
@@ -1329,5 +1335,187 @@ func TestFailoverProbeExpirationClosesStalledHTTPProxySocket(t *testing.T) {
 	case <-closed:
 	case <-time.After(2 * time.Second):
 		t.Fatal("physical probe socket stayed open after probe expired")
+	}
+}
+
+// A passing backup that routes.Select refuses (e.g. a live ReloadRuleSets left its rule set
+// without the failover balancer while its probe ran) must be marked failed with reason "select"
+// and skipped so failover tries the next candidate or falls through to exhausted/retryAt when
+// none remain.
+func TestFailoverRefusedSelectSkipsCandidateAndExhausts(t *testing.T) {
+	sa := newFailoverServer(t, "a")
+	sc := newFailoverServer(t, "c")
+
+	var onProbeB func()
+	var probeBMu sync.Mutex
+	listenerB, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = listenerB.Close() })
+	go func() {
+		for {
+			conn, err := listenerB.Accept()
+			if err != nil {
+				return
+			}
+			go func(c net.Conn) {
+				defer c.Close()
+				reader := bufio.NewReader(c)
+				if _, err := http.ReadRequest(reader); err != nil {
+					return
+				}
+				probeBMu.Lock()
+				hook := onProbeB
+				probeBMu.Unlock()
+				if hook != nil {
+					hook()
+				}
+				_, _ = c.Write([]byte("HTTP/1.1 200 OK\r\nContent-Length: 1\r\nConnection: close\r\n\r\nb"))
+			}(conn)
+		}
+	}()
+
+	buildRouter := func(withBalancer bool) *router.Config {
+		t.Helper()
+		raw := `{"domainStrategy":"AsIs","rules":[{"type":"field","network":"tcp,udp","outboundTag":"b"}]}`
+		if withBalancer {
+			raw = `{"domainStrategy":"AsIs","rules":[{"type":"field","network":"tcp,udp","balancerTag":"elarni-failover"}],"balancers":[{"tag":"elarni-failover","selector":["elarni-exact:a"]}]}`
+		}
+		var cfg conf.RouterConfig
+		if err := json.Unmarshal([]byte(raw), &cfg); err != nil {
+			t.Fatal(err)
+		}
+		built, err := cfg.Build()
+		if err != nil {
+			t.Fatal(err)
+		}
+		return built
+	}
+
+	raw, err := json.Marshal(map[string]any{
+		"log": map[string]any{"loglevel": "none"},
+		"dns": map[string]any{},
+		"outbounds": []any{
+			map[string]any{"tag": "a", "protocol": "freedom", "settings": map[string]any{"redirect": sa.address}},
+			map[string]any{"tag": "b", "protocol": "freedom", "settings": map[string]any{"redirect": listenerB.Addr().String()}},
+			map[string]any{"tag": "c", "protocol": "freedom", "settings": map[string]any{"redirect": sc.address}},
+		},
+		"routing": map[string]any{
+			"domainStrategy": "AsIs",
+			"rules":          []any{map[string]any{"type": "field", "network": "tcp,udp", "balancerTag": "elarni-failover"}},
+			"balancers":      []any{map[string]any{"tag": "elarni-failover", "selector": []string{"elarni-exact:a"}}},
+		},
+		"elarniRuleSets": map[string]any{
+			"sets": []any{
+				map[string]any{
+					"name":    "set-b",
+					"members": []string{"b"},
+					"routing": map[string]any{
+						"domainStrategy": "AsIs",
+						"rules":          []any{map[string]any{"type": "field", "network": "tcp,udp", "balancerTag": "elarni-failover"}},
+						"balancers":      []any{map[string]any{"tag": "elarni-failover", "selector": []string{"elarni-exact:b"}}},
+					},
+				},
+			},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	server, err := StartXrayFromJSON(string(raw))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = server.Close() }()
+
+	routes := server.GetFeature(routing.RouterType()).(*router.Router)
+	manager := server.GetFeature(outbound.ManagerType()).(outbound.Manager)
+	open := server.GetFeature(routing.DispatcherType()).(*dispatcher.DefaultDispatcher)
+	healthOf := func(tag string) *proxyman.Health {
+		return manager.GetHandler(tag).(*proxyman.Handler).Health()
+	}
+	timings := testFailoverTimings()
+
+	// While b's probe is in flight (after PinTo succeeded), reload set-b without the balancer so
+	// b's probe passes but routes.Select refuses b.
+	dropBalancerFromSetB := func() {
+		if err := routes.ReloadRuleSets(buildRouter(true), map[string]*router.Config{"set-b": buildRouter(false)}); err != nil {
+			t.Errorf("ReloadRuleSets failed: %v", err)
+		}
+	}
+	restoreBalancerOnSetB := func() {
+		if err := routes.ReloadRuleSets(buildRouter(true), map[string]*router.Config{"set-b": buildRouter(true)}); err != nil {
+			t.Fatalf("restore ReloadRuleSets failed: %v", err)
+		}
+	}
+
+	// Case 1: candidate b passes probe, Select refuses b -> marked "select", failover continues
+	// to c and switches to c.
+	probeBMu.Lock()
+	onProbeB = dropBalancerFromSetB
+	probeBMu.Unlock()
+	f := &failover{
+		spec: FailoverSpec{
+			Balancer: "elarni-failover",
+			Members:  []string{"a", "b", "c"},
+			Targets:  []FailoverTarget{{URL: "http://probe.test/"}},
+		},
+		timings: timings,
+		server:  server,
+		routes:  routes,
+		open:    open,
+		done:    make(chan struct{}),
+		turn:    make(chan struct{}),
+		members: []*failoverMember{
+			{tag: "a", health: healthOf("a")},
+			{tag: "b", set: "set-b", health: healthOf("b")},
+			{tag: "c", health: healthOf("c")},
+		},
+	}
+	f.round(context.Background(), "dial", time.Time{})
+	if f.active != 2 || f.switches != 1 || f.exhausted {
+		t.Fatalf("expected failover to skip refused b and select c: active=%d switches=%d exhausted=%v", f.active, f.switches, f.exhausted)
+	}
+	if f.members[1].reason != "select" || f.members[1].failedAt.IsZero() {
+		t.Fatalf("expected refused candidate b to be marked failed with reason 'select': %+v", f.members[1])
+	}
+
+	// Case 2: only remaining candidate b passes probe and is refused by Select -> marked "select"
+	// and round falls through to exhausted + retryAt + rounds++.
+	restoreBalancerOnSetB()
+	probeBMu.Lock()
+	onProbeB = dropBalancerFromSetB
+	probeBMu.Unlock()
+	f2 := &failover{
+		spec: FailoverSpec{
+			Balancer: "elarni-failover",
+			Members:  []string{"a", "b"},
+			Targets:  []FailoverTarget{{URL: "http://probe.test/"}},
+		},
+		timings: timings,
+		server:  server,
+		routes:  routes,
+		open:    open,
+		done:    make(chan struct{}),
+		turn:    make(chan struct{}),
+		members: []*failoverMember{
+			{tag: "a", health: healthOf("a")},
+			{tag: "b", set: "set-b", health: healthOf("b")},
+		},
+	}
+	f2.round(context.Background(), "dial", time.Time{})
+	if f2.active != 0 || !f2.exhausted || f2.retryAt.IsZero() || f2.rounds != 1 {
+		t.Fatalf("expected exhausted round with retryAt set: active=%d exhausted=%v retryAt=%v rounds=%d",
+			f2.active, f2.exhausted, f2.retryAt, f2.rounds)
+	}
+	if f2.members[1].reason != "select" || f2.members[1].failedAt.IsZero() {
+		t.Fatalf("expected refused candidate b to be marked failed with reason 'select': %+v", f2.members[1])
+	}
+	f2.mu.Lock()
+	status := f2.status
+	f2.mu.Unlock()
+	if !status.Exhausted || status.Members[1].State != "failed" || status.Members[1].Reason != "select" {
+		t.Fatalf("unexpected published status after refused Select: %+v", status)
 	}
 }

@@ -154,7 +154,7 @@ extension _ProxyCatalog on DesktopProxy {
     final raw = compiled.raw;
     final config = catalogMap(jsonDecode(raw));
     final endpoints = catalogList(
-      (await DesktopProxy._domainOff(domainPath, 'profileEndpoints', {
+      (await _domainOffCall('profileEndpoints', {
         'config': config,
       }))['endpoints'],
     );
@@ -190,7 +190,10 @@ extension _ProxyCatalog on DesktopProxy {
     final (:mappings, failed: failedMappings) = await _endpointMappings(
       config,
       physical,
-      assets: DesktopProxy._runtimeAssets(catalog),
+      assets: DesktopProxy._runtimeAssets(
+        catalog,
+        nodeId: node['id'] as String?,
+      ),
       optional: (endpoint) => backup(endpoint) != null,
     );
     // A backup's endpoint is optional, and reached as that server's own
@@ -247,7 +250,7 @@ extension _ProxyCatalog on DesktopProxy {
     }
     final CatalogMap prepared;
     try {
-      prepared = await DesktopProxy._domainOff(domainPath, 'prepareConfig', {
+      prepared = await _domainOffCall('prepareConfig', {
         'config': config,
         'resolved': resolved,
         'unavailable': unavailable,
@@ -777,11 +780,14 @@ extension _ProxyCatalog on DesktopProxy {
       if (known == null) missing.add(id);
     }
     if (missing.isNotEmpty) {
-      final digests = await DesktopProxy._digestsOff(
-        domainPath,
-        catalog.data,
-        missing,
-      );
+      final digests = _domainIO != null
+          ? Map<String, String>.from(
+              await _domainIO('digests', {
+                'catalog': catalog.data,
+                'nodeIds': missing.toList(),
+              }),
+            )
+          : await DesktopProxy._digestsOff(domainPath, catalog.data, missing);
       for (final MapEntry(key: id, value: digest) in digests.entries) {
         final node = nodes[id]!..compiled = digest;
         (_compiledMemo[node.shared] ??= {})[node.key] = _Compiled(digest, pass);
@@ -896,8 +902,25 @@ extension _ProxyCatalog on DesktopProxy {
     return DesktopProxy._requestWith(_domain!, operation, payload);
   }
 
-  Future<String> _compile(DesktopCatalog catalog, CatalogMap node) =>
-      DesktopProxy._compileOff(domainPath, catalog.data, node['id']! as String);
+  Future<CatalogMap> _domainOffCall(String operation, CatalogMap payload) =>
+      _domainIO != null
+      ? _domainIO(operation, payload)
+      : DesktopProxy._domainOff(domainPath, operation, payload);
+
+  Future<String> _compile(DesktopCatalog catalog, CatalogMap node) async {
+    if (_domainIO case final io?) {
+      final reply = await io('compileProfile', {
+        'nodeId': node['id']! as String,
+        'catalog': catalog.data,
+      });
+      return reply['configUtf8']! as String;
+    }
+    return DesktopProxy._compileOff(
+      domainPath,
+      catalog.data,
+      node['id']! as String,
+    );
+  }
 
   // A tunnel's config: with [backups] behind the server, and what the
   // compiler made of them.
@@ -908,12 +931,18 @@ extension _ProxyCatalog on DesktopProxy {
   ) async {
     if (backups.isEmpty)
       return (raw: await _compile(catalog, node), failover: null);
-    final reply = await DesktopProxy._compileTunnelOff(
-      domainPath,
-      catalog.data,
-      node['id']! as String,
-      backups,
-    );
+    final reply = _domainIO != null
+        ? await _domainIO('compileTunnel', {
+            'nodeId': node['id']! as String,
+            'backups': backups,
+            'catalog': catalog.data,
+          })
+        : await DesktopProxy._compileTunnelOff(
+            domainPath,
+            catalog.data,
+            node['id']! as String,
+            backups,
+          );
     return (raw: reply['configUtf8']! as String, failover: reply['failover']);
   }
 }

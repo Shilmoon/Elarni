@@ -101,6 +101,10 @@ func InvokeRequest(request LibXrayInvokeRequest) string {
 		if err != nil || (payload.AndroidAssetDirectory != nil && payload.AssetDirectory != nil) {
 			return encodeInvokeResponse(nil, errors.New("invalid profile hosts payload"))
 		}
+		if !share.ProfileHostMappingsNeedsAssets(payload.ConfigJSON) {
+			result, err := share.ProfileHostMappings(payload.ConfigJSON, payload.Hosts)
+			return encodeInvokeResponse(result, err)
+		}
 		var result map[string]any
 		err = xray.WithAssetScope(func() (func(), error) {
 			if payload.AndroidAssetDirectory != nil {

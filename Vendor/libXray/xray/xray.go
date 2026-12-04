@@ -102,20 +102,29 @@ func startCore(configJSON string) (_ *core.Instance, _ *ruleSets, startErr error
 			flightrecorder.Record(flightrecorder.Event{Name: "core_start_done", Code: probe.Code(startErr), Values: map[string]int64{"elapsed_ms": time.Since(started).Milliseconds()}})
 		}()
 	}
-	config, err := core.LoadConfig("json", bytes.NewReader([]byte(configJSON)))
-	if err != nil {
-		return nil, nil, fmt.Errorf("xray_config_invalid: %w", err)
+	var (
+		server *core.Instance
+		sets   *ruleSets
+	)
+	if err := WithAssetScope(nil, func() error {
+		config, err := core.LoadConfig("json", bytes.NewReader([]byte(configJSON)))
+		if err != nil {
+			return fmt.Errorf("xray_config_invalid: %w", err)
+		}
+		section, err := readRuleSets(configJSON)
+		if err != nil {
+			return fmt.Errorf("xray_config_invalid: %w", err)
+		}
+		server, err = core.New(config)
+		if err != nil {
+			return fmt.Errorf("xray_initialization_failed: %w", err)
+		}
+		// Before the listeners serve: the first connection is routed by the server the core starts on.
+		sets = installRuleSets(server, configJSON, section)
+		return nil
+	}); err != nil {
+		return nil, nil, err
 	}
-	section, err := readRuleSets(configJSON)
-	if err != nil {
-		return nil, nil, fmt.Errorf("xray_config_invalid: %w", err)
-	}
-	server, err := core.New(config)
-	if err != nil {
-		return nil, nil, fmt.Errorf("xray_initialization_failed: %w", err)
-	}
-	// Before the listeners serve: the first connection is routed by the server the core starts on.
-	sets := installRuleSets(server, configJSON, section)
 	if err := server.Start(); err != nil {
 		_ = server.Close()
 		return nil, nil, fmt.Errorf("xray_start_failed: %w", err)

@@ -657,6 +657,30 @@ func TelegramProxyURL(text string) (string, bool) {
 	return (&url.URL{Scheme: "tg", Host: "proxy", RawQuery: query.Encode()}).String(), true
 }
 
+// ProfileHostMappingsNeedsAssets reports whether configJSON's dns.hosts section
+// references geodata or external site lists and therefore requires the caller's
+// asset directory to be installed before ProfileHostMappings runs.
+func ProfileHostMappingsNeedsAssets(configJSON string) bool {
+	var profile struct {
+		DNS struct {
+			Hosts map[string]json.RawMessage `json:"hosts"`
+		} `json:"dns"`
+	}
+	if err := json.Unmarshal([]byte(configJSON), &profile); err != nil {
+		return false
+	}
+	for rule := range profile.DNS.Hosts {
+		if strings.HasPrefix(rule, "geosite:") ||
+			strings.HasPrefix(rule, "geoip:") ||
+			strings.HasPrefix(rule, "ext:") ||
+			strings.HasPrefix(rule, "ext-domain:") ||
+			strings.HasPrefix(rule, "ext-site:") {
+			return true
+		}
+	}
+	return false
+}
+
 // ProfileHostMappings uses the same matching, blocking and alias semantics as
 // the running core. It performs no network queries.
 func ProfileHostMappings(configJSON string, hosts []string) (map[string]any, error) {

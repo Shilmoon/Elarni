@@ -14,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/xtls/libxray/share"
 	"github.com/xtls/libxray/xray"
 	"github.com/xtls/xray-core/common/errors"
 	"github.com/xtls/xray-core/common/geodata"
@@ -519,5 +520,39 @@ func TestProfileHostMappingsUsesAssetDirectory(t *testing.T) {
 	empty := ""
 	if ok, data := call(&empty); ok {
 		t.Fatalf("empty assetDirectory leaked stale env assets: %#v", data)
+	}
+
+	// Profiles whose dns.hosts carry no geodata/ext keys need no asset swap at all.
+	if share.ProfileHostMappingsNeedsAssets(`{"dns":{"hosts":{"edge.test":"192.0.2.1","domain:example.com":"192.0.2.2"}}}`) {
+		t.Fatal("plain/domain hosts should not require geodata assets")
+	}
+	for _, key := range []string{"geosite:custom", "geoip:private", "ext:custom.dat:foo", "ext-site:custom.dat:foo", "ext-domain:custom.dat:foo"} {
+		if !share.ProfileHostMappingsNeedsAssets(`{"dns":{"hosts":{"` + key + `":"192.0.2.1"}}}`) {
+			t.Fatalf("expected key %q to require geodata assets", key)
+		}
+	}
+	plainReq, _ := json.Marshal(map[string]any{
+		"apiVersion": 1,
+		"method":     LibXrayMethodProfileHostMappings,
+		"payload": map[string]any{
+			"configJSON":     `{"dns":{"hosts":{"edge.plain.test":"192.0.2.5"}}}`,
+			"hosts":          []string{"edge.plain.test"},
+			"assetDirectory": filepath.Join(t.TempDir(), "nonexistent"),
+		},
+	})
+	var plainResp struct {
+		Success bool           `json:"success"`
+		Data    map[string]any `json:"data"`
+	}
+	if err := json.Unmarshal([]byte(Invoke(string(plainReq))), &plainResp); err != nil {
+		t.Fatal(err)
+	}
+	if !plainResp.Success {
+		t.Fatalf("plain profileHostMappings failed: %#v", plainResp)
+	}
+	plainEntry, _ := plainResp.Data["edge.plain.test"].(map[string]any)
+	plainAddrs, _ := plainEntry["addresses"].([]any)
+	if len(plainAddrs) != 1 || plainAddrs[0] != "192.0.2.5" {
+		t.Fatalf("unexpected plain mapping: %#v", plainResp.Data)
 	}
 }

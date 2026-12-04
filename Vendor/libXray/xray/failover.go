@@ -749,7 +749,11 @@ func (f *failover) round(ctx context.Context, reason string, doubted time.Time) 
 			return
 		}
 		if _, err := f.routes.Select(f.spec.Balancer, member.tag, member.set); err != nil {
-			return
+			log.Record(&log.GeneralMessage{Severity: log.Severity_Warning, Content: fmt.Sprintf(
+				"Failover: server [%s] could not be selected (%v); skipping it.", member.tag, err)})
+			member.fail("select", time.Time{})
+			member.carried = false
+			continue
 		}
 		log.Record(&log.GeneralMessage{Severity: log.Severity_Warning, Content: fmt.Sprintf(
 			"Failover: server [%s] failed (%s); new connections go through [%s].", failed.tag, reason, member.tag)})

@@ -105,6 +105,7 @@ struct LiveTunnelChecks {
       while true {
         let peer = accept(target.fd, nil, nil)
         guard peer >= 0 else { return }
+        setSocketTimeouts(peer)
         var request = [UInt8](repeating: 0, count: 4096)
         _ = read(peer, &request, request.count)
         _ = reply.withUnsafeBytes { write(peer, $0.baseAddress, $0.count) }
@@ -487,6 +488,7 @@ struct LiveTunnelChecks {
       while true {
         let peer = accept(target.fd, nil, nil)
         guard peer >= 0 else { return }
+        setSocketTimeouts(peer)
         var request = [UInt8](repeating: 0, count: 4096)
         _ = read(peer, &request, request.count)
         _ = reply.withUnsafeBytes { write(peer, $0.baseAddress, $0.count) }
@@ -610,6 +612,7 @@ struct LiveTunnelChecks {
       while true {
         let peer = accept(target.fd, nil, nil)
         guard peer >= 0 else { return }
+        setSocketTimeouts(peer)
         var request = [UInt8](repeating: 0, count: 4096)
         _ = read(peer, &request, request.count)
         _ = reply.withUnsafeBytes { write(peer, $0.baseAddress, $0.count) }
@@ -1203,13 +1206,21 @@ struct LiveTunnelChecks {
     try require(stoppedCounters.active_tcp_sessions == 0 && stoppedCounters.active_udp_sessions == 0, "sessions survived stop")
   }
 
+  static func setSocketTimeouts(_ fd: Int32, seconds: Int = 5) {
+    var on: Int32 = 1
+    setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &on, socklen_t(MemoryLayout<Int32>.size))
+    var tv = timeval(tv_sec: seconds, tv_usec: 0)
+    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
+    setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
+  }
+
   /// One GET of an address's page through the SOCKS inbound, as an app's connection goes: whether the page answered.
   static func fetched(socksPort: UInt16, address: String, port: UInt16) -> Bool {
     guard let client = try? boundSocket(SOCK_STREAM) else { return false }
     defer { Darwin.close(client.fd) }
     // A refused connection is closed under the request: an answer here, not a signal.
-    var on: Int32 = 1
-    setsockopt(client.fd, SOL_SOCKET, SO_NOSIGPIPE, &on, socklen_t(MemoryLayout<Int32>.size))
+    // Bounded socket timeouts ensure a stalled loopback read cannot hang the suite watchdog.
+    setSocketTimeouts(client.fd)
     var inbound = sockaddr_in()
     inbound.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
     inbound.sin_family = sa_family_t(AF_INET)

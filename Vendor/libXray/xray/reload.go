@@ -288,15 +288,25 @@ func ReloadRouting(configJSON string) error {
 	if err := share.ValidateClientFileAccess([]byte(configJSON)); err != nil {
 		return fmt.Errorf("xray_config_invalid: %w", err)
 	}
-	config, err := core.LoadConfig("json", bytes.NewReader([]byte(configJSON)))
-	if err != nil {
-		return fmt.Errorf("xray_config_invalid: %w", err)
-	}
-	sets, err := ruleSetRules(configJSON, held)
-	if errors.Is(err, ErrRestartNeeded) {
+	var (
+		config *core.Config
+		sets   map[string]*router.Config
+	)
+	if err := WithAssetScope(nil, func() error {
+		var loadErr error
+		config, loadErr = core.LoadConfig("json", bytes.NewReader([]byte(configJSON)))
+		if loadErr != nil {
+			return fmt.Errorf("xray_config_invalid: %w", loadErr)
+		}
+		sets, loadErr = ruleSetRules(configJSON, held)
+		if errors.Is(loadErr, ErrRestartNeeded) {
+			return loadErr
+		} else if loadErr != nil {
+			return fmt.Errorf("xray_config_invalid: %w", loadErr)
+		}
+		return nil
+	}); err != nil {
 		return err
-	} else if err != nil {
-		return fmt.Errorf("xray_config_invalid: %w", err)
 	}
 	// The router's own configuration, as the core would start with it. Without one the new
 	// configuration has no rules, which a running router cannot be told.
@@ -352,12 +362,14 @@ func ReloadRouting(configJSON string) error {
 		}
 	}
 	// Rules first, outbounds last: no rule may name an outbound that is gone. With rule sets, all
-	// of them or none.
-	if sets != nil {
-		err = routes.ReloadRuleSets(rules, sets)
-	} else {
-		err = routes.ReloadRules(rules, false)
-	}
+	// of them or none. Reloading builds geodata matchers from the process asset reader/env, so it
+	// must serialize with WithAssetScope (e.g. concurrent profileHostMappings or probe startups).
+	err = WithAssetScope(nil, func() error {
+		if sets != nil {
+			return routes.ReloadRuleSets(rules, sets)
+		}
+		return routes.ReloadRules(rules, false)
+	})
 	if err != nil {
 		undo()
 		return fmt.Errorf("xray_reload_failed: %w", err)

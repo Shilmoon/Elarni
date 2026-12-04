@@ -34,6 +34,7 @@ final class DesktopProxy {
     Future<Process> Function(String)? startProcess,
     DesktopRequest? catalogIO,
     DesktopRequest? platformIO,
+    DesktopRequest? domainIO,
     Future<String> Function(Future<String> Function(Uint8List))? cameraScan,
     void Function()? cancelCamera,
     Future<bool> Function(String prompt)? confirmLink,
@@ -60,6 +61,7 @@ final class DesktopProxy {
            ((path) => Process.start(path, const [], runInShell: false)),
        _catalogIO = catalogIO,
        _platformIO = platformIO,
+       _domainIO = domainIO,
        _cameraScan = cameraScan,
        _cancelCamera = cancelCamera,
        _confirmLink = confirmLink,
@@ -106,7 +108,7 @@ final class DesktopProxy {
     CatalogMap arguments = const {},
   ]) => _invoke(method, arguments);
   final Future<Process> Function(String) _startProcess;
-  final DesktopRequest? _catalogIO, _platformIO;
+  final DesktopRequest? _catalogIO, _platformIO, _domainIO;
   final Future<String> Function(Future<String> Function(Uint8List))?
   _cameraScan;
   final void Function()? _cancelCamera;

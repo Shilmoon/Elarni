@@ -23,7 +23,8 @@ var probeStartup sync.Mutex
 var probeQuarantine atomic.Int32
 
 // WithAssetScope serializes asset-reader or environment installation for a
-// synchronous configuration read against probe core startups.
+// synchronous configuration read against probe starts, tunnel core starts,
+// routing reloads, and Android asset swaps.
 func WithAssetScope(prepare func() (func(), error), work func() error) error {
 	probeStartup.Lock()
 	defer probeStartup.Unlock()
