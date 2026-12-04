@@ -147,18 +147,10 @@ class Repository(private val app: ElarniApplication) {
         /** The codes [report] passes on that say something is back to normal: once the app has shown one, it is no longer the
          *  state's error ([clearError]); its recent issue stays. */
         val notices = setOf("per_app_lockdown_off")
-        /** Whether a subscription approval is still valid for [givenToken] at [time]: same token, not a route-resource
-         *  review, unexpired, and created under the same [currentIntent] state (so an approval built before Connect
-         *  expires on Connect, while concurrent refreshes of other subscriptions do not expire it). */
-        fun sourceApprovalValid(
-            command: String,
-            expectedToken: String,
-            givenToken: String,
-            expires: Double,
-            time: Double,
-            createdIntent: Boolean,
-            currentIntent: Boolean,
-        ): Boolean = command.isEmpty() && expectedToken == givenToken && expires >= time && createdIntent == currentIntent
+        /** Whether [requestConnect] should clear an open approval: a fresh Connect from disconnected
+         *  (`hadIntent == false`) closes a pre-Connect review so it cannot linger or race the new session,
+         *  while resuming an already-intended session (such as from sleep pause) keeps an open review. */
+        fun clearsApprovalOnConnect(hadIntent: Boolean): Boolean = !hadIntent
         /** Whether a subscription warning must keep an already displayed approval intact rather than replacing it:
          *  background refreshes record their own retry wait without evicting a pending import or active review. */
         fun preservesActiveApproval(manual: Boolean, hasActiveApproval: Boolean): Boolean = !manual && hasActiveApproval
@@ -522,10 +514,12 @@ class Repository(private val app: ElarniApplication) {
             if (catalog.settings.optBoolean("xrayTunEnabled") && VpnService.prepare(app) != null) throw AppFailure("vpn_consent_required")
             if (manual) automation.rearm(Automation.clock())
             stopRequested.set(false)
+            if (clearsApprovalOnConnect(catalog.data.optBoolean("connectionIntent"))) approval = null
             automation.intent = true
             withoutListedApp = false; wakeResuming = false
             catalog.data.put("connectionIntent", true).put("automationEpisode", automation.episode())
-            // An approval built before Connect would undo it. Connect works without the save, as Stop does.
+            // Clear a pre-Connect review above so it closes cleanly on Connect rather than lingering stale.
+            // Connect works without the save, as Stop does.
             runCatching { persist(catalog) }.onFailure { if (it is Exception) report(it) }; revision++; state("connecting")
             try { app.startForegroundService(Intent(app, ElarniVpnService::class.java).setAction(ElarniVpnService.CONNECT).putExtra(ElarniVpnService.GENERATION, generation)
                 .apply { if (boot) putExtra(ElarniVpnService.BOOT, true) }) }
@@ -962,12 +956,8 @@ class Repository(private val app: ElarniApplication) {
             "approveSource" -> {
                 val value = approval ?: throw AppFailure("approval_expired")
                 // A subscription's review runs its refresh again on the catalog as it is now, so the refreshes of other
-                // subscriptions meanwhile do not expire it (D-2), while a Connect/Disconnect transition since it was
-                // created expires it cleanly.
-                if (!sourceApprovalValid(value.command, value.token, args.string("token"), value.expires, now(),
-                        value.candidate.data.optBoolean("connectionIntent"), catalog.data.optBoolean("connectionIntent"))) {
-                    throw AppFailure("approval_expired")
-                }
+                // subscriptions meanwhile do not expire it (D-2).
+                if (value.command.isNotEmpty() || value.token != args.string("token") || value.expires < now()) throw AppFailure("approval_expired")
                 approval = null
                 val sourceId = value.warning.getString("subscriptionId")
                 val approved = catalog.copy()

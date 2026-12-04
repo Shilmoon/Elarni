@@ -190,15 +190,42 @@ object RoutingExplain {
     fun keepDiscovery(tunnelOpen: Boolean, tunnelKeepDiscovery: Boolean, lockdown: Boolean): Boolean =
         if (tunnelOpen) tunnelKeepDiscovery else lockdown
 
+    private fun parseNumeric(text: String): java.net.InetAddress {
+        val trimmed = text.trim()
+        if (trimmed.isEmpty() || !Regex("^[0-9a-fA-F:.]+$").matches(trimmed)) throw AppFailure("invalid_settings")
+        return try { android.net.InetAddresses.parseNumericAddress(trimmed) }
+        catch (error: RuntimeException) {
+            // JVM unit tests run against android.jar stubs where InetAddresses.parseNumericAddress throws "not mocked".
+            if (error is IllegalArgumentException || error.message?.contains("not mocked") != true) throw AppFailure("invalid_settings")
+            if (':' !in trimmed && !Regex("^\\d{1,3}(\\.\\d{1,3}){3}$").matches(trimmed)) throw AppFailure("invalid_settings")
+            try { java.net.InetAddress.getByName(trimmed) } catch (_: Exception) { throw AppFailure("invalid_settings") }
+        }
+    }
+
     /** The effective network routes the check applies: none outside System VPN, where they do not apply. */
     fun routes(settings: JSONObject, lockdown: Boolean = false): JSONObject? {
         if (!settings.optBoolean("xrayTunEnabled", true)) return null
         val includeAll = settings.optBoolean("includeAllNetworks")
         val configured = settings.strings("includedRoutes")
-        val routesIPv6 = configured.any { ':' in it }
+        val baseIncluded = if (includeAll) listOf("0.0.0.0/0", "::/0") else configured
+        val userExcluded = settings.strings("excludedRoutes")
+        val parsedIncluded = baseIncluded.mapNotNull { runCatching { Cidr.parse(it, ::parseNumeric) }.getOrNull() }
+        val parsedUserExcluded = userExcluded.mapNotNull { runCatching { Cidr.parse(it, ::parseNumeric) }.getOrNull() }
+        // Mirror Cidr.routes: IPv6 required ranges join only when IPv6 traffic remains routed after exclusions.
+        val routesIPv6 = parsedIncluded.filter { it.width == 128 }.any { cidr ->
+            parsedUserExcluded.fold(listOf(cidr)) { acc, ex -> acc.flatMap { it.subtract(ex) } }.isNotEmpty()
+        }
+        val required = (androidRequiredV4 + if (routesIPv6) androidRequiredV6 else emptyList())
+            .map { Cidr.parse(it, ::parseNumeric) }
         val included = if (includeAll) listOf("0.0.0.0/0", "::/0")
             else (configured + androidRequiredV4 + if (routesIPv6) androidRequiredV6 else emptyList()).distinct()
-        val excluded = (settings.strings("excludedRoutes") + androidLoopback + if (lockdown) emptyList() else androidDiscovery).distinct()
+        val rawExcluded = (userExcluded + androidLoopback + if (lockdown) emptyList() else androidDiscovery).distinct()
+        // Mirror Cidr.routes: exclusions cannot carve out required tunnel DNS or FakeDNS ranges.
+        val excluded = rawExcluded.flatMap { entry ->
+            val cidr = runCatching { Cidr.parse(entry, ::parseNumeric) }.getOrNull() ?: return@flatMap listOf(entry)
+            val kept = required.fold(listOf(cidr)) { acc, needed -> acc.flatMap { it.subtract(needed) } }
+            if (kept.size == 1 && kept.single() == cidr) listOf(entry) else kept.map(Cidr::toString)
+        }.distinct()
         return obj("included" to JSONArray(included), "excluded" to JSONArray(excluded), "includeAll" to includeAll)
     }
 

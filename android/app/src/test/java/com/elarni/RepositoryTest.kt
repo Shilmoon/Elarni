@@ -87,19 +87,11 @@ class RepositoryTest {
         assertFalse("Running core (e.g. failed lockdown rebuild before stop) keeps its service", Repository.shouldFinishAfterFailure(wantsRecovery = false, engineRunning = true, sleeping = false))
         assertFalse(Repository.shouldFinishAfterFailure(wantsRecovery = false, engineRunning = false, sleeping = true))
     }
-    @Test fun sourceApprovalExpiresAcrossConnectTransitionButSurvivesUnrelatedRefreshes() {
-        assertTrue(Repository.sourceApprovalValid("", "tok", "tok", expires = 500.0, time = 400.0, createdIntent = false, currentIntent = false))
-        assertTrue(Repository.sourceApprovalValid("", "tok", "tok", expires = 500.0, time = 400.0, createdIntent = true, currentIntent = true))
-        assertFalse("Pre-Connect approval expires once Connect sets connectionIntent=true",
-            Repository.sourceApprovalValid("", "tok", "tok", expires = 500.0, time = 400.0, createdIntent = false, currentIntent = true))
-        assertFalse("Connected approval expires after Disconnect",
-            Repository.sourceApprovalValid("", "tok", "tok", expires = 500.0, time = 400.0, createdIntent = true, currentIntent = false))
-        assertFalse("Resource review command is rejected by approveSource",
-            Repository.sourceApprovalValid("refreshManaged", "tok", "tok", expires = 500.0, time = 400.0, createdIntent = false, currentIntent = false))
-        assertFalse("Expired timestamp",
-            Repository.sourceApprovalValid("", "tok", "tok", expires = 399.0, time = 400.0, createdIntent = false, currentIntent = false))
-        assertFalse("Wrong token",
-            Repository.sourceApprovalValid("", "tok", "other", expires = 500.0, time = 400.0, createdIntent = false, currentIntent = false))
+    @Test fun requestConnectClearsPreConnectApprovalWithoutClearingActiveSessionApproval() {
+        assertTrue("Fresh Connect from disconnected clears a pre-Connect approval so approveSource fails cleanly with approval_expired",
+            Repository.clearsApprovalOnConnect(hadIntent = false))
+        assertFalse("Resuming while connectionIntent is already true (e.g. from sleep pause) keeps an active approval open",
+            Repository.clearsApprovalOnConnect(hadIntent = true))
     }
     // The rebuilt tunnel's state says what changed. Turned off under Only listed apps with none of its apps installed, the
     // split lets no other app in, and the state says so, as for the app removed while connected.

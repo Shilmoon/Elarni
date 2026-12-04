@@ -241,7 +241,7 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
   coroutine cancellation in background ticks, handled `keptAfter`/`ResourceReview` and service
   cleanup on terminal restart failures, deferred `automation.stop()` in `apply()` until persistence
   succeeds, persisted managed lists and retired old routing assets after restarts, preserved
-  `storage_locked` in `EncryptedStore.save()`, and expired pre-Connect subscription approvals on
+  `storage_locked` in `EncryptedStore.save()`, and cleared pre-Connect subscription approvals on
   Connect.
 - Server names from a provider lose control characters and text-direction overrides, and line
   breaks and tabs in them become spaces. A server without a name, or with one over 256 characters, is named

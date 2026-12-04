@@ -171,6 +171,38 @@ class RoutingPathTest {
         assertTrue(RoutingExplain.keepDiscovery(connectedWithDiscovery.tunnelOpen, connectedWithDiscovery.keepDiscovery, connectedWithDiscovery.lockdown))
     }
 
+    @Test fun routesMirrorsCidrRoutesWhenExclusionsOverlapRequiredDnsOrFakeDns() {
+        fun excludedCovers(routes: JSONObject, ip: String): Boolean {
+            val addr = java.net.InetAddress.getByName(ip)
+            return routes.strings("excluded").any { addr in Cidr.parse(it, java.net.InetAddress::getByName) }
+        }
+        val overlapping = RoutingExplain.routes(obj(
+            "xrayTunEnabled" to true,
+            "includedRoutes" to org.json.JSONArray(listOf("0.0.0.0/0", "::/0")),
+            "excludedRoutes" to org.json.JSONArray(listOf("198.18.0.0/15", "198.51.100.0/24", "fc00::/7")),
+            "includeAllNetworks" to false,
+        ))!!
+        // Required IPv4 & IPv6 tunnel DNS and FakeDNS addresses stay inside the tunnel (not in excluded).
+        assertFalse("IPv4 FakeDNS must not be excluded", excludedCovers(overlapping, "198.18.0.81"))
+        assertFalse("IPv4 tunnel DNS must not be excluded", excludedCovers(overlapping, "198.51.100.254"))
+        assertFalse("IPv6 FakeDNS must not be excluded", excludedCovers(overlapping, "fc00::5"))
+        assertFalse("IPv6 tunnel DNS must not be excluded", excludedCovers(overlapping, "fdfe:dcba:9876::2"))
+        // Non-required portions of the user's exclusions remain excluded.
+        assertTrue("Non-DNS part of 198.51.100.0/24 stays excluded", excludedCovers(overlapping, "198.51.100.1"))
+        assertTrue("Non-FakeDNS/DNS part of fc00::/7 stays excluded", excludedCovers(overlapping, "fd00::1"))
+
+        // Excluding all IPv6 omits IPv6 required ranges while still protecting IPv4 DNS/FakeDNS.
+        val ipv6Excluded = RoutingExplain.routes(obj(
+            "xrayTunEnabled" to true,
+            "includedRoutes" to org.json.JSONArray(listOf("0.0.0.0/0", "::/0")),
+            "excludedRoutes" to org.json.JSONArray(listOf("::/0", "198.18.0.0/15")),
+            "includeAllNetworks" to false,
+        ))!!
+        assertFalse("IPv6 FakeDNS not added when ::/0 is excluded", ipv6Excluded.strings("included").contains("fc00::/18"))
+        assertTrue("::/0 remains excluded", excludedCovers(ipv6Excluded, "fc00::5"))
+        assertFalse("IPv4 FakeDNS stays inside the tunnel", excludedCovers(ipv6Excluded, "198.18.0.81"))
+    }
+
     // The overview reads the full lists: <name>.original.dat of the revision the route uses, or of the one it reduces again.
     @Test fun originalsAreTheFullFilesOfTheRoutesRevision() {
         val root = folder.newFolder("routing-assets")
