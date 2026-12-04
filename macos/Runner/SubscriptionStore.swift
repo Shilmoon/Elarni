@@ -477,7 +477,7 @@ final class SubscriptionStore {
         && !replacement.record.nodes.contains(where: { $0.id == catalog.selectedNodeID })
       guard let publishRefresh else { throw SubscriptionError.invalidState }
       let candidate = RefreshCandidate(record: replacement.record, generation: generation,
-        routingContent: routingContent, approvedChain: fetched.unsafeTargetChain)
+        routingContent: routingContent, approvedChain: fetched.unsafeTargetChain, interactive: interactive)
       // Compiling every server validates the candidate before publication.
       let original = catalog
       let routingStage = try routing.beginStaging()
@@ -2164,6 +2164,14 @@ struct RefreshCandidate {
   fileprivate let generation: UUID
   fileprivate let routingContent: String?
   fileprivate let approvedChain: [String]
+  let interactive: Bool
+  fileprivate init(record: SubscriptionRecord, generation: UUID, routingContent: String?, approvedChain: [String], interactive: Bool = true) {
+    self.record = record
+    self.generation = generation
+    self.routingContent = routingContent
+    self.approvedChain = approvedChain
+    self.interactive = interactive
+  }
   /// The subscription this candidate publishes.
   var subscriptionID: String { record.id }
 }

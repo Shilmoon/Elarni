@@ -7,6 +7,10 @@ import Security
 import UIKit
 import UserNotifications
 
+private enum AutomaticPublication {
+  @TaskLocal static var active = false
+}
+
 @MainActor @Observable
 final class IOSAppModel {
   /// The app's model; Shortcuts and Control Center reach it too. Unit tests swap in their own.
@@ -57,6 +61,7 @@ final class IOSAppModel {
   @ObservationIgnored private var recovery = AutomationPolicy()
   // Full provider restarts after a lost packet bridge: at most twice in ten minutes, recovery on or off.
   @ObservationIgnored var bridgeRestarts = CoreRestartBudget()
+  @ObservationIgnored var bridgeRestartNow: () -> Double = { Date().timeIntervalSince1970 }
   @ObservationIgnored private let pathMonitor = NWPathMonitor()
   @ObservationIgnored private var reminderSnapshot: String?
   @ObservationIgnored private var isolation: String?
@@ -82,6 +87,7 @@ final class IOSAppModel {
     let defaults = isolation.flatMap { UserDefaults(suiteName: "elarni.ios.tests.\($0)") } ?? .standard
     self.defaults = defaults
     commands = TunnelCommandCoordinator(defaults: defaults)
+    bridgeRestarts = CoreRestartBudget(defaults: defaults, now: Date().timeIntervalSince1970)
     vpn.untrustedWiFiArmed = { [weak self] in self?.untrustedWiFiArmed ?? false }
   }
 
@@ -247,7 +253,11 @@ final class IOSAppModel {
     }
     for item in store.routing.dueManagedSources() {
       guard foreground, !Task.isCancelled else { return }
-      _ = await perform(automatic: true, reportError: false) { try await store.routing.refreshManaged(id: item.profileID, sourceID: item.sourceID) }
+      _ = await perform(automatic: true, reportError: false) {
+        try await AutomaticPublication.$active.withValue(true) {
+          try await store.routing.refreshManaged(id: item.profileID, sourceID: item.sourceID)
+        }
+      }
     }
     for id in store.routing.dueGeofiles() {
       guard foreground, !Task.isCancelled else { return }
@@ -649,6 +659,7 @@ final class IOSAppModel {
   }
 
   private func publish(_ candidate: RefreshCandidate) async throws {
+    let automatic = !candidate.interactive || AutomaticPublication.active
     try await changingTunnel { [self] in
       let store = try catalog()
       let previous = vpn.savedPlan
@@ -660,7 +671,7 @@ final class IOSAppModel {
         // A server the provider dropped hands over to the next one instead of disconnecting.
         let next = removed ? fallback(after: selected, in: store) : nil
         if let next { try store.commitSelection(nodeID: next.id) }
-        try await synchronize()
+        try await synchronize(automatic: automatic)
         try store.finishPublication(candidate)
         if let selected, let next, wasConnected {
           notice = String(localized: "\(selected.name) is gone from \(subscriptions.first { $0.id == selected.subscriptionID }?.name ?? String(localized: "its subscription")). Connected to \(next.name).")
@@ -670,8 +681,16 @@ final class IOSAppModel {
         try store.rollbackPublication(recoveringAfterInterruption: true)
         try Task.checkCancellation()
         if wasConnected, let previous {
-          if !IOSVPNController.keptPreviousPlan(error) {
-            try await vpn.replacePlan(previous, settings: settings)
+          if case IOSAppError.bridgeLost = error, vpn.savedPlan == previous {
+            // Automatic bridge restart was disallowed before changing the saved plan.
+          } else if !IOSVPNController.keptPreviousPlan(error) {
+            do {
+              try await vpn.replacePlan(previous, settings: settings, allowBridgeRestart: {
+                !automatic || self.vpn.allowsAutomaticProviderRestart(settings: self.settings)
+              })
+            } catch IOSAppError.bridgeLost {
+              // Kill switch is enabled: keep the failed tunnel blocking and restore only the saved plan.
+            }
             try await vpn.persist(previous, settings: settings, allowOnDemand: commands.intent == .connected)
           }
         } else if waiting, let previous { try await vpn.persist(previous, settings: settings, allowOnDemand: commands.intent == .connected) }
@@ -702,12 +721,14 @@ final class IOSAppModel {
       (commands.intent != .connected || !preferences.automation.enabled)
   }
 
-  private func synchronize() async throws {
+  private func synchronize(automatic: Bool = AutomaticPublication.active) async throws {
     let store = try catalog()
     if vpn.connected, let node = store.selectedNodeID() {
       let plan = try await makePlan(nodeID: node)
       if plan != vpn.savedPlan {
-        try await vpn.replacePlan(plan, settings: settings)
+        try await vpn.replacePlan(plan, settings: settings, allowBridgeRestart: {
+          !automatic || (self.vpn.allowsAutomaticProviderRestart(settings: self.settings) && self.takeAutoBridgeRestart())
+        })
         try await vpn.persist(plan, settings: settings, allowOnDemand: commands.intent == .connected)
       }
     } else if vpn.connected, store.selectedNodeID() == nil {
@@ -730,6 +751,7 @@ final class IOSAppModel {
   }
 
   private func commitRouting(_ mutation: @escaping (RoutingStore) throws -> Void) async throws {
+    let automatic = AutomaticPublication.active
     try await changingTunnel { [self] in
       let store = try catalog()
       let checkpoint = try store.routing.checkpoint()
@@ -740,7 +762,7 @@ final class IOSAppModel {
       if node != nil { try store.beginSelectionPublication() }
       do {
         try mutation(store.routing)
-        try await synchronize()
+        try await synchronize(automatic: automatic)
         if let node { try store.finishSelectionPublication(nodeID: node) }
       } catch {
         // A selection's rollback restores no routing, so the checkpoint is restored either way.
@@ -748,8 +770,16 @@ final class IOSAppModel {
         try store.routing.restore(checkpoint)
         try Task.checkCancellation()
         if wasConnected, let previousPlan {
-          if !IOSVPNController.keptPreviousPlan(error) {
-            try await vpn.replacePlan(previousPlan, settings: settings)
+          if case IOSAppError.bridgeLost = error, vpn.savedPlan == previousPlan {
+            // Automatic bridge restart was disallowed before changing the saved plan.
+          } else if !IOSVPNController.keptPreviousPlan(error) {
+            do {
+              try await vpn.replacePlan(previousPlan, settings: settings, allowBridgeRestart: {
+                !automatic || self.vpn.allowsAutomaticProviderRestart(settings: self.settings)
+              })
+            } catch IOSAppError.bridgeLost {
+              // Kill switch is enabled: keep the failed tunnel blocking and restore only the saved plan.
+            }
             try await vpn.persist(previousPlan, settings: settings, allowOnDemand: commands.intent == .connected)
           }
         } else if waiting, let previousPlan { try await vpn.persist(previousPlan, settings: settings, allowOnDemand: commands.intent == .connected) }
@@ -1430,6 +1460,22 @@ final class IOSAppModel {
     return chosen
   }
 
+  func canAutoRestartBridge() -> Bool {
+    bridgeRestarts.allows(now: bridgeRestartNow())
+  }
+
+  func takeAutoBridgeRestart() -> Bool {
+    let now = bridgeRestartNow()
+    guard bridgeRestarts.take(now: now) else { return false }
+    bridgeRestarts.save(to: defaults, now: now)
+    return true
+  }
+
+  func resetBridgeRestarts() {
+    bridgeRestarts = CoreRestartBudget()
+    defaults.removeObject(forKey: CoreRestartBudget.bridgeRestartsKey)
+  }
+
   func replaceAutomatically(_ node: ServerNode) async throws {
     try await changingTunnel { [self] in
       let store = try catalog()
@@ -1438,7 +1484,7 @@ final class IOSAppModel {
       try store.beginSelectionPublication()
       do {
         try await vpn.replacePlan(plan, settings: settings, allowBridgeRestart: {
-          self.bridgeRestarts.take(now: ProcessInfo.processInfo.systemUptime)
+          self.vpn.allowsAutomaticProviderRestart(settings: self.settings) && self.takeAutoBridgeRestart()
         })
         try await activeHealth(node, expectedPlan: plan)
         // The server failover is about to keep must pass transfers too; one that stalls is skipped with the 60 s cooldown.
@@ -1455,37 +1501,48 @@ final class IOSAppModel {
         try store.rollbackPublication(recoveringAfterInterruption: true)
         try Task.checkCancellation() // Stop owns cleanup; never reconnect after it.
         if case IOSAppError.bridgeLost = error {
-          // Bridge-restart budget was spent before persist ran; saved plan is still `previous`.
+          // Automatic bridge restart was disallowed (kill switch or spent budget) before persist ran;
+          // saved plan is still `previous` and the failed tunnel keeps blocking traffic.
           try store.finishRuntimeReconciliation()
           throw AutomationFailure.providerFailure
         }
         if error as? AutomationFailure == .quarantine { throw error }
+        var keptBlockingKillSwitch = false
         do {
-          try await vpn.replacePlan(previous, settings: settings, allowBridgeRestart: {
-            self.bridgeRestarts.take(now: ProcessInfo.processInfo.systemUptime)
-          })
+          do {
+            // Rollback restores previously committed safe state even when the automatic budget is full,
+            // while never dropping kill-switch protection.
+            try await vpn.replacePlan(previous, settings: settings, allowBridgeRestart: {
+              self.vpn.allowsAutomaticProviderRestart(settings: self.settings)
+            })
+          } catch IOSAppError.bridgeLost {
+            keptBlockingKillSwitch = true
+          }
           try await vpn.persist(previous, settings: settings, allowOnDemand: commands.intent == .connected)
           try store.finishRuntimeReconciliation()
         } catch { throw IOSAppError.switchRestoreFailed }
+        if keptBlockingKillSwitch { throw AutomationFailure.providerFailure }
         throw error
       }
     }
   }
 
   /// Restarts the provider in full after its packet bridge stopped on its own, at most twice in ten
-  /// minutes (CoreRestartBudget), with recovery on or off.
+  /// minutes (CoreRestartBudget, persisted across relaunches), with recovery on or off. Skipped when
+  /// Include all networks (kill switch) is enabled so the failed tunnel keeps blocking traffic.
   func restartLostBridgeIfNeeded(requireForeground: Bool = true) async {
-    let now = ProcessInfo.processInfo.systemUptime
     guard loaded, !requireForeground || foreground, commands.intent == .connected, !busy,
           let store, !store.runtimeReconciliationRequired,
-          vpn.bridgeLost, bridgeRestarts.allows(now: now) else { return }
+          vpn.bridgeLost, vpn.allowsAutomaticProviderRestart(settings: settings),
+          canAutoRestartBridge() else { return }
     _ = await perform(automatic: true, reportError: false) {
       try? await self.vpn.refreshProvider()
       guard self.commands.intent == .connected,
             let store = self.store, !store.runtimeReconciliationRequired,
             self.vpn.bridgeLost,
+            self.vpn.allowsAutomaticProviderRestart(settings: self.settings),
             let nodeID = store.selectedNodeID(),
-            self.bridgeRestarts.take(now: ProcessInfo.processInfo.systemUptime) else { return }
+            self.takeAutoBridgeRestart() else { return }
       try await self.changingTunnel { [self] in
         let plan = try await makePlan(nodeID: nodeID)
         if vpn.active { try await vpn.disconnect() }

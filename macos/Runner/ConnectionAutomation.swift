@@ -507,19 +507,34 @@ struct AutomationPolicy {
   }
 }
 
-/// Restarts of a core that stopped by itself, which the app makes while recovery is off:
+/// Restarts of a core or packet bridge that stopped by itself:
 /// at most two in ten minutes, then the connection stays failed until the user acts.
 struct CoreRestartBudget: Equatable {
   static let limit = 2
   static let window = 600.0
+  static let bridgeRestartsKey = "ElarniBridgeRestartsV1"
   private(set) var restarts: [Double] = []
 
+  init(restarts: [Double] = []) {
+    self.restarts = restarts
+  }
+
+  init(defaults: UserDefaults, key: String = bridgeRestartsKey, now: Double = Date().timeIntervalSince1970) {
+    let saved = defaults.array(forKey: key) as? [Double] ?? []
+    self.restarts = Array(saved.filter { $0.isFinite && $0 <= now && now - $0 < Self.window }.suffix(Self.limit))
+  }
+
+  func save(to defaults: UserDefaults, key: String = bridgeRestartsKey, now: Double) {
+    let active = restarts.filter { $0.isFinite && $0 <= now && now - $0 < Self.window }
+    defaults.set(active, forKey: key)
+  }
+
   func allows(now: Double) -> Bool {
-    restarts.filter { now - $0 < Self.window }.count < Self.limit
+    restarts.filter { $0.isFinite && $0 <= now && now - $0 < Self.window }.count < Self.limit
   }
 
   mutating func take(now: Double) -> Bool {
-    restarts.removeAll { now - $0 >= Self.window }
+    restarts.removeAll { !$0.isFinite || $0 > now || now - $0 >= Self.window }
     guard restarts.count < Self.limit else { return false }
     restarts.append(now)
     return true

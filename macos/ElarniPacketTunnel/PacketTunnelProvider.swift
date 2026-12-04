@@ -7,7 +7,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
   private let secretStore: KeychainSecretStore = SystemKeychainSecretStore()
   private let xray: XrayCore = NativeXrayCore()
   private let bridge: PacketBridge = NativePacketBridge()
-  private let lifecycle = ProviderLifecycleCoordinator()
+  private let lifecycle: ProviderLifecycleCoordinator
   private let runtime = ProviderLifecycleRuntime()
   private let switchCancellation = ProviderSwitchCancellation()
   private let backendLock = NSLock()
@@ -25,17 +25,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
   // and whether the last one that answered passed.
   private var transferStalled: (generation: UInt64, confirmed: Bool, passed: Bool)?
 #if os(iOS)
-  private lazy var alerts = ProviderAlertPublisher(
-    lifecycle: lifecycle,
-    refreshSeconds: IOSConnectionAlerts.refreshSeconds,
-    actions: .init(
-      connected: { IOSConnectionAlerts.connected() },
-      arm: { IOSConnectionAlerts.arm() },
-      disarm: { IOSConnectionAlerts.disarm() },
-      failed: { IOSConnectionAlerts.failed() },
-      stopped: { IOSConnectionAlerts.stopped($0) }
-    )
-  )
+  private let alerts: ProviderAlertPublisher
 #endif
   // Pooled outbound connections stay on a path that is gone after a handoff, and the app
   // may not be running to notice; the extension tells the core or restarts it itself.
@@ -69,6 +59,25 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
     let build = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? ""
     return build.isEmpty ? short : "\(short)+\(build)"
   }()
+
+  override init() {
+    let lifecycle = ProviderLifecycleCoordinator()
+    self.lifecycle = lifecycle
+#if os(iOS)
+    self.alerts = ProviderAlertPublisher(
+      lifecycle: lifecycle,
+      refreshSeconds: IOSConnectionAlerts.refreshSeconds,
+      actions: .init(
+        connected: { IOSConnectionAlerts.connected() },
+        arm: { IOSConnectionAlerts.arm() },
+        disarm: { IOSConnectionAlerts.disarm() },
+        failed: { IOSConnectionAlerts.failed() },
+        stopped: { IOSConnectionAlerts.stopped($0) }
+      )
+    )
+#endif
+    super.init()
+  }
 
   override func startTunnel(
     options: [String: NSObject]?,

@@ -623,12 +623,21 @@ struct NativeControlChecks {
     print("PASS a core that stopped by itself shows as failed, restarts live twice in ten minutes, then on Connect")
   }
 
-  // A lost packet bridge cannot be replaced by a live switch; with intent connected, the app does
-  // a bounded full provider restart (at most twice in ten minutes) with recovery on or off, and
-  // leaves unconfirmed-cleanup quarantine untouched.
+  // A lost packet bridge cannot be replaced by a live switch; with intent connected and kill switch
+  // off, the app does a bounded full provider restart (at most twice in ten minutes, persisted
+  // across relaunches) with recovery on or off, survives its own `.disconnected` status
+  // notification, and keeps kill-switch (`includeAllNetworks`) and quarantine tunnels blocking.
   static func lostBridgeRecoveryCheck(store: SubscriptionStore, defaults: UserDefaults, plan: Data) async throws {
     let kept = defaults.object(forKey: "ElarniConnectionIntentV1")
-    defer { defaults.set(kept, forKey: "ElarniConnectionIntentV1") }
+    let keptSettings = defaults.data(forKey: "ElarniTunnelSettingsV1")
+    defer {
+      defaults.set(kept, forKey: "ElarniConnectionIntentV1")
+      defaults.set(keptSettings, forKey: "ElarniTunnelSettingsV1")
+      defaults.removeObject(forKey: CoreRestartBudget.bridgeRestartsKey)
+    }
+    defaults.removeObject(forKey: CoreRestartBudget.bridgeRestartsKey)
+    defaults.set(try JSONSerialization.data(withJSONObject: ["xrayTunEnabled": false, "includeAllNetworks": false]),
+      forKey: "ElarniTunnelSettingsV1")
     try TunnelCommandCoordinator(defaults: defaults).persist(.connected)
     let manager = SwitchManager(plan: plan)
     let session = manager.fixtureSession
@@ -637,6 +646,16 @@ struct NativeControlChecks {
     let controller = TunnelMethodChannel(messenger: messenger, defaults: defaults, observesSystem: false,
       makeSubscriptions: { store }, loadPreferences: { [manager] })
     defer { withExtendedLifetime(controller) {} }
+    var clock = 10_000.0
+    controller.bridgeRestartNow = { clock }
+    // Fire the status-change handler synchronously on every `.disconnected` transition during restart
+    // to verify an intentional restart is not cancelled by its own stop notification.
+    session.onStop = { [weak controller, weak session] in
+      Task { @MainActor in
+        guard let controller, let session else { return }
+        controller.handleProviderStatusChange(session)
+      }
+    }
     func state() async throws -> String { try await messenger.call("state")["state"] as? String ?? "" }
     func loseBridge() {
       session.fixtureStatus = .reasserting
@@ -649,31 +668,61 @@ struct NativeControlChecks {
         throw Failure(message: "bridge restart \(expectedStarts) did not restore connected state")
       }
     }
-    // Recovery off: bounded to two full restarts in ten minutes, with no live switches.
+    // Kill switch (`includeAllNetworks`) enabled: must NOT stop the failed provider or drop routes.
+    defaults.set(try JSONSerialization.data(withJSONObject: ["xrayTunEnabled": false, "includeAllNetworks": true]),
+      forKey: "ElarniTunnelSettingsV1")
+    let ksController = TunnelMethodChannel(messenger: ControlMessenger(), defaults: defaults, observesSystem: false,
+      makeSubscriptions: { store }, loadPreferences: { [manager] })
+    defer { withExtendedLifetime(ksController) {} }
+    loseBridge()
+    ksController.restartLostBridge(manager)
+    guard ksController.bridgeRestartWork == nil, session.stops == 0, session.starts == 0, session.bridgeLost else {
+      throw Failure(message: "automatic bridge restart tore down a tunnel with includeAllNetworks enabled")
+    }
+    defaults.set(try JSONSerialization.data(withJSONObject: ["xrayTunEnabled": false, "includeAllNetworks": false]),
+      forKey: "ElarniTunnelSettingsV1")
+
+    // Recovery off: bounded to two full restarts in ten minutes, surviving `.disconnected` status.
+    let epochBefore = controller.automation.epoch
     loseBridge()
     guard try await state() == "failed" else { throw Failure(message: "lost bridge did not report failed") }
     try await waitForRestart(1)
-    guard session.stops == 1, session.switches == 0 else {
-      throw Failure(message: "first bridge restart did not stop and start the provider cleanly")
+    guard session.stops == 1, session.switches == 0, controller.automation.epoch == epochBefore else {
+      throw Failure(message: "first bridge restart failed or was invalidated by its own disconnect notification")
     }
+    clock += 60
     loseBridge()
     guard try await state() == "failed" else { throw Failure(message: "second bridge loss did not report failed") }
     try await waitForRestart(2)
     guard session.stops == 2, session.switches == 0 else {
       throw Failure(message: "second bridge restart did not stop and start the provider cleanly")
     }
+    clock += 60
     loseBridge()
     guard try await state() == "failed", controller.bridgeRestartWork == nil,
           session.starts == 2, session.stops == 2 else {
       throw Failure(message: "lost bridge restarted more than twice in ten minutes")
     }
+    // App relaunch retains the persisted ten-minute budget and still refuses a third restart.
+    let relaunchedMessenger = ControlMessenger()
+    let relaunched = TunnelMethodChannel(messenger: relaunchedMessenger, defaults: defaults, observesSystem: false,
+      makeSubscriptions: { store }, loadPreferences: { [manager] })
+    defer { withExtendedLifetime(relaunched) {} }
+    relaunched.bridgeRestartNow = { clock }
+    // Reload with the synthetic clock to verify persisted entries survive relaunch.
+    relaunched.bridgeRestarts = CoreRestartBudget(defaults: defaults, now: clock)
+    guard try await relaunchedMessenger.call("state")["state"] as? String == "failed",
+          relaunched.bridgeRestartWork == nil, session.starts == 2 else {
+      throw Failure(message: "app relaunch forgot the persisted bridge-restart budget")
+    }
+
     // Explicit Connect still recovers past the automatic bound.
     _ = try await messenger.call("connect")
     guard session.starts == 3, session.stops == 3, session.switches == 0, try await state() == "connected" else {
       throw Failure(message: "Connect did not full-restart a lost bridge")
     }
-    // Recovery on: still performs bounded full restarts and does not pause automation.
-    controller.bridgeRestarts = CoreRestartBudget()
+    // Recovery on (without kill switch): still performs bounded full restarts and does not pause automation.
+    controller.resetBridgeRestarts()
     controller.automationConfiguration.enabled = true
     controller.automationPaused = false
     loseBridge()
@@ -689,7 +738,7 @@ struct NativeControlChecks {
       throw Failure(message: "lost bridge with recovery on ignored the two-in-ten-minutes bound or paused automation")
     }
     // Unconfirmed cleanup quarantine must never trigger an automatic bridge restart.
-    controller.bridgeRestarts = CoreRestartBudget()
+    controller.resetBridgeRestarts()
     session.fixtureStatus = .reasserting
     session.providerState = "quarantinedFailClosed"
     session.bridgeLost = true
@@ -698,12 +747,15 @@ struct NativeControlChecks {
       throw Failure(message: "quarantinedFailClosed triggered an automatic restart")
     }
     controller.automationConfiguration.enabled = false
-    print("PASS lost packet bridge triggers bounded full provider restart with recovery on or off, not for quarantine")
+    print("PASS lost packet bridge triggers bounded persisted full restart (preserving kill switch and surviving disconnect notification)")
   }
 
-  // A plan switch interrupted by a lost bridge recovers via full provider restart inside the
-  // replacement transaction (intended plan for selectNode; intended or rollback plan for
-  // replaceAutomatically) and clears runtime reconciliation.
+  // Plan switches and refreshes interrupted by a lost bridge:
+  // - manual selectNode full-restarts without being cancelled by its own `.disconnected` status,
+  // - automatic replaceAutomatically under `includeAllNetworks` keeps the failed tunnel blocking and reconciles,
+  // - applyRefreshPlan restores the saved plan when a full restart fails to connect,
+  // - scheduled/automatic refresh charges bridgeRestarts, while rollback still restores the previous plan
+  //   even when the candidate spent the last restart slot.
   static func bridgeLostSwitchCheck(store: SubscriptionStore, defaults: UserDefaults, nodes: [String]) async throws {
     guard let current = store.selectedNodeID(), let other = nodes.first(where: { $0 != current }) else {
       throw Failure(message: "bridge-lost switch fixture")
@@ -714,12 +766,15 @@ struct NativeControlChecks {
       defaults.set(keptIntent, forKey: "ElarniConnectionIntentV1")
       defaults.set(keptSettings, forKey: "ElarniTunnelSettingsV1")
       defaults.removeObject(forKey: TunnelMethodChannel.automationKey)
+      defaults.removeObject(forKey: CoreRestartBudget.bridgeRestartsKey)
     }
-    defaults.set(try JSONSerialization.data(withJSONObject: ["xrayTunEnabled": false, "includeAllNetworks": true]),
+    defaults.removeObject(forKey: CoreRestartBudget.bridgeRestartsKey)
+    defaults.set(try JSONSerialization.data(withJSONObject: ["xrayTunEnabled": false, "includeAllNetworks": false]),
       forKey: "ElarniTunnelSettingsV1")
     try TunnelCommandCoordinator(defaults: defaults).persist(.connected)
 
-    // 1. Manual selectNode interrupted by bridge loss restarts the provider with the intended plan.
+    // 1. Manual selectNode interrupted by bridge loss restarts the provider with the intended plan
+    // and survives its own `.disconnected` status notification.
     let manualManager = SwitchManager(plan: Data("{}".utf8))
     manualManager.fixtureSession.startable = true
     let manualMessenger = ControlMessenger()
@@ -727,25 +782,77 @@ struct NativeControlChecks {
       makeSubscriptions: { store }, loadPreferences: { [manualManager] })
     defer { withExtendedLifetime(manualController) {} }
     let currentPlan = try manualController.makePlan(secretRef: try store.outboundRef(nodeID: current))
+    let otherPlan = try manualController.makePlan(secretRef: try store.outboundRef(nodeID: other))
     (manualManager.protocolConfiguration as! NETunnelProviderProtocol).providerConfiguration = ["planPayload": currentPlan]
+    manualManager.fixtureSession.onStop = { [weak manualController, weak session = manualManager.fixtureSession] in
+      Task { @MainActor in
+        guard let manualController, let session else { return }
+        manualController.handleProviderStatusChange(session)
+      }
+    }
     manualManager.fixtureSession.switchBridgeLost = true
+    let manualEpoch = manualController.automation.epoch
     _ = try await manualMessenger.call("selectNode", arguments: ["id": other])
+    // `selectNode` invalidates automation once on entry; `.disconnected` during the bridge restart must not add a second invalidation.
     guard store.selectedNodeID() == other, !store.runtimeReconciliationRequired,
+          manualController.automation.epoch == manualEpoch + 1,
           manualManager.fixtureSession.switches == 1, manualManager.fixtureSession.stops == 1,
           manualManager.fixtureSession.starts == 1, manualManager.fixtureSession.fixtureStatus == .connected else {
       throw Failure(message: "manual selectNode did not recover from bridge loss with a full restart")
     }
-    // Restore selection back to `current` for the automatic check.
     _ = try await manualMessenger.call("selectNode", arguments: ["id": current])
 
-    // 2. replaceAutomatically interrupted by bridge loss full-restarts, verifies, rolls back on
-    // health failure (also recovering if bridge dies during rollback), and finishes reconciliation.
+    // 2. applyRefreshPlan:
+    // (a) When full restart persists the refreshed plan and then fails to connect, rollback restores
+    //     the previous OS-saved plan and running tunnel.
+    // (b) Scheduled/automatic refresh charges `bridgeRestarts`; even when the candidate spends the
+    //     last restart slot (2 of 2), rollback still restores the previous plan; a subsequent
+    //     automatic refresh is refused by the spent budget.
+    let refreshManager = SwitchManager(plan: currentPlan)
+    refreshManager.fixtureSession.startable = true
+    let refreshMessenger = ControlMessenger()
+    let refreshController = TunnelMethodChannel(messenger: refreshMessenger, defaults: defaults, observesSystem: false,
+      makeSubscriptions: { store }, loadPreferences: { [refreshManager] })
+    defer { withExtendedLifetime(refreshController) {} }
+    refreshController.validateRefresh = { _ in }
+    refreshController.resetBridgeRestarts()
+    // Pre-consume 1 of 2 automatic slots so the candidate below spends the last slot.
+    guard refreshController.takeAutoBridgeRestart() else { throw Failure(message: "first budget slot") }
+    refreshManager.fixtureSession.switchBridgeLost = true
+    refreshManager.fixtureSession.failNextStart = true
+    do {
+      try await refreshController.applyRefreshPlan(otherPlan, previous: currentPlan, selected: refreshManager,
+                                                   health: nil, automatic: true)
+      throw Failure(message: "refresh with failed candidate start succeeded")
+    } catch {}
+    let restoredSaved = (refreshManager.protocolConfiguration as! NETunnelProviderProtocol).providerConfiguration!["planPayload"] as? Data
+    guard restoredSaved == currentPlan, refreshManager.fixtureSession.fixtureStatus == .connected,
+          !refreshController.canAutoRestartBridge() else {
+      throw Failure(message: "applyRefreshPlan failed to restore saved plan or did not charge automatic budget")
+    }
+    // Budget is now full (2/2): another automatic refresh hitting bridge loss must not restart.
+    let startsAfterBudgetSpent = refreshManager.fixtureSession.starts
+    refreshManager.fixtureSession.switchBridgeLost = true
+    do {
+      try await refreshController.applyRefreshPlan(otherPlan, previous: currentPlan, selected: refreshManager,
+                                                   health: nil, automatic: true)
+      throw Failure(message: "automatic refresh restarted past spent bridge budget")
+    } catch RunnerTunnelError.bridgeLost {}
+    guard refreshManager.fixtureSession.starts == startsAfterBudgetSpent else {
+      throw Failure(message: "automatic refresh bypassed spent bridge-restart budget")
+    }
+
+    // 3. Automatic replaceAutomatically with `includeAllNetworks: true` (kill switch) must NOT tear
+    // down the failed provider on bridge loss; it keeps routes blocking and clears reconciliation.
+    defaults.set(try JSONSerialization.data(withJSONObject: ["xrayTunEnabled": false, "includeAllNetworks": true]),
+      forKey: "ElarniTunnelSettingsV1")
     let autoManager = SwitchManager(plan: Data("{}".utf8))
     autoManager.fixtureSession.startable = true
     let autoMessenger = ControlMessenger()
     let autoController = TunnelMethodChannel(messenger: autoMessenger, defaults: defaults, observesSystem: false,
       makeSubscriptions: { store }, loadPreferences: { [autoManager] })
     defer { withExtendedLifetime(autoController) {} }
+    autoController.resetBridgeRestarts()
     func target(_ id: String) -> [String: Any] {
       ["id": id, "url": "https://\(id).invalid/", "expectedStatus": 204, "expectedBody": ""]
     }
@@ -755,23 +862,20 @@ struct NativeControlChecks {
     let running = try autoController.automationContext(nodeID: current).plan
     (autoManager.protocolConfiguration as! NETunnelProviderProtocol).providerConfiguration = ["planPayload": running]
     autoController.automation.pathChanged("fixture", available: true, now: 0)
-    // Candidate switch hits bridge loss -> full restart -> activeHealth fails (providerState/targets)
-    // -> rollback switch ALSO hits bridge loss -> full restart onto previous plan -> reconciled.
     autoManager.fixtureSession.switchBridgeLost = true
-    autoManager.fixtureSession.alwaysSwitchBridgeLost = true
     do {
       try await autoController.replaceAutomatically(try autoController.automationContext(nodeID: other), previousHealthy: false)
-      throw Failure(message: "unhealthy candidate succeeded")
-    } catch AutomationFailure.replacementRestored {}
+      throw Failure(message: "bridge-lost candidate under kill switch succeeded")
+    } catch AutomationFailure.providerFailure {}
     let saved = (autoManager.protocolConfiguration as! NETunnelProviderProtocol).providerConfiguration!["planPayload"] as? Data
     guard !store.runtimeReconciliationRequired, store.selectedNodeID() == current,
-          saved == running, autoManager.fixtureSession.starts == 2, autoManager.fixtureSession.stops == 2,
-          autoManager.fixtureSession.fixtureStatus == .connected else {
-      throw Failure(message: "replaceAutomatically did not recover bridge loss and finish reconciliation")
+          saved == running, autoManager.fixtureSession.starts == 0, autoManager.fixtureSession.stops == 0,
+          autoManager.fixtureSession.fixtureStatus == .reasserting else {
+      throw Failure(message: "replaceAutomatically dropped kill switch or left reconciliation pending on bridge loss")
     }
 
-    // 3. True quarantinedFailClosed is NOT treated as bridge loss and does not full-restart.
-    autoController.bridgeRestarts = CoreRestartBudget()
+    // 4. True quarantinedFailClosed is NOT treated as bridge loss and does not full-restart.
+    autoController.resetBridgeRestarts()
     autoManager.fixtureSession.alwaysSwitchBridgeLost = false
     autoManager.fixtureSession.switchBridgeLost = false
     autoManager.fixtureSession.switchCode = "quarantined"
@@ -781,11 +885,11 @@ struct NativeControlChecks {
       try await autoController.replaceAutomatically(try autoController.automationContext(nodeID: other), previousHealthy: false)
       throw Failure(message: "quarantined switch succeeded")
     } catch AutomationFailure.quarantine {}
-    guard autoManager.fixtureSession.starts == 2, store.runtimeReconciliationRequired else {
+    guard autoManager.fixtureSession.starts == 0, store.runtimeReconciliationRequired else {
       throw Failure(message: "quarantinedFailClosed restarted the provider or cleared reconciliation")
     }
     try store.finishRuntimeReconciliation()
-    print("PASS plan switches interrupted by bridge loss recover with full provider restart and finish reconciliation")
+    print("PASS plan switches/refreshes handle bridge loss safely (kill switch preserved, refresh rollback, budget charged)")
   }
 
   // A stale build can register its own extension, which macOS then runs for this app; the app says so once per instance.
@@ -2619,6 +2723,8 @@ final class SwitchSession: NETunnelProviderSession {
   var bridgeLost = false
   var switchBridgeLost = false
   var alwaysSwitchBridgeLost = false
+  var failNextStart = false
+  var onStop: (() -> Void)?
   weak var owner: NEVPNManager?
   // As the system does, a stop under a Connect rule shows disconnected once, then the tunnel is back.
   var onDemandRestarts = 0
@@ -2633,9 +2739,14 @@ final class SwitchSession: NETunnelProviderSession {
     stops += 1
     fixtureStatus = .disconnected
     demandPending = owner?.isOnDemandEnabled == true && owner?.onDemandRules?.contains { $0.action == .connect } == true
+    onStop?()
   }
   override func startVPNTunnel() throws {
     guard startable else { fatalError("selection recovery must not start a VPN") }
+    if failNextStart {
+      failNextStart = false
+      throw RunnerTunnelError.invalidState
+    }
     starts += 1
     bridgeLost = false
     if providerState == "protectedFailure" { providerState = "connected" }

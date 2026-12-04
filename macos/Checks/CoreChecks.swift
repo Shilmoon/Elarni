@@ -680,6 +680,20 @@ struct CoreChecks {
       // Ten minutes after a restart it no longer counts.
       try expect(budget.allows(now: 600) && budget.take(now: 600), "the first restart never expired")
       try expect(!budget.take(now: 899) && budget.take(now: 900), "the second restart expired early or never")
+      // Persisted budget survives relaunch, prunes expired entries, and ignores future timestamps.
+      let suite = "elarni-budget-\(UUID().uuidString)"
+      let defaults = UserDefaults(suiteName: suite)!
+      defer { defaults.removePersistentDomain(forName: suite) }
+      var persisted = CoreRestartBudget()
+      try expect(persisted.take(now: 1_000) && persisted.take(now: 1_200), "persisted budget initial slots")
+      persisted.save(to: defaults, now: 1_200)
+      let reloaded = CoreRestartBudget(defaults: defaults, now: 1_500)
+      try expect(!reloaded.allows(now: 1_500), "relaunch cleared the ten-minute restart budget")
+      let aged = CoreRestartBudget(defaults: defaults, now: 1_600)
+      try expect(aged.allows(now: 1_600), "expired persisted restart did not free a slot")
+      defaults.set([9_999.0], forKey: CoreRestartBudget.bridgeRestartsKey)
+      let clamped = CoreRestartBudget(defaults: defaults, now: 1_500)
+      try expect(clamped.allows(now: 1_500), "future timestamp blocked restart budget")
       // The provider's own failure states, as the iPhone app reads them; a switch in progress is not one.
       for state in ["protectedFailure", "quarantinedFailClosed"] {
         try expect(CoreRestartBudget.coreFailed(["state": state]), state)

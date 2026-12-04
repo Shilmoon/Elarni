@@ -34,6 +34,14 @@ final class IOSVPNController {
   var failed: Bool { active && CoreRestartBudget.coreFailed(provider) }
   /// The provider's packet bridge stopped on its own; only a full provider restart recovers it.
   var bridgeLost: Bool { active && CoreRestartBudget.bridgeLost(provider) }
+  /// Whether stopping and starting the provider automatically is safe: when Include all networks
+  /// (the kill switch) is enabled on settings or the installed profile, stopping the failed
+  /// provider would drop its routes and leak traffic, so the failed tunnel stays blocking until
+  /// the user explicitly disconnects or reconnects.
+  func allowsAutomaticProviderRestart(settings: IOSTunnelSettings) -> Bool {
+    !settings.includeAllNetworks
+      && (manager?.protocolConfiguration as? NETunnelProviderProtocol)?.includeAllNetworks != true
+  }
   var extensionID: String { (Bundle.main.bundleIdentifier ?? "com.elarni.ios.Elarni") + ".ElarniPacketTunnel" }
   var savedPlan: Data? { (manager?.protocolConfiguration as? NETunnelProviderProtocol)?.providerConfiguration?["planPayload"] as? Data }
   var stateLabel: String {

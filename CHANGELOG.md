@@ -31,9 +31,10 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
 
 - iPhone and Mac: when the packet bridge stops on its own, the tunnel reports the failure at once and
   both apps restart the tunnel in full (at most twice in ten minutes, with Recovery on or off, and
-  during interrupted server switches) instead of pausing Recovery; before, the tunnel could show
-  Connected with no traffic passing, and network changes retried every minute in vain. Incoming
-  packets also no longer wait behind outgoing ones while the outgoing queue is full.
+  during interrupted server switches; when the kill switch is on, the tunnel stays blocking until
+  you reconnect) instead of pausing Recovery; before, the tunnel could show Connected with no
+  traffic passing, and network changes retried every minute in vain. Incoming packets also no longer
+  wait behind outgoing ones while the outgoing queue is full.
 
 ## 0.6.6 - 2026-11-30
 

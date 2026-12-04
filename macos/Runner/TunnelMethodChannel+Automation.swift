@@ -225,22 +225,31 @@ extension TunnelMethodChannel {
       forName: .NEVPNStatusDidChange, object: nil, queue: .main
     ) { [weak self] notification in
       Task { @MainActor in
-        guard let self, let connection = notification.object as? NEVPNConnection,
-              connection === self.manager?.connection else { return }
-        guard self.observedProviderStatus != connection.status else { return }
-        self.observedProviderStatus = connection.status
-        if [.disconnected, .invalid].contains(connection.status) {
-          self.invalidateAutomation()
-        }
-        // A core or bridge that stops by itself leaves the provider reasserting behind its routes.
-        if connection.status == .reasserting, let selected = self.manager {
-          self.restartStoppedCore(selected)
-          self.restartLostBridge(selected)
-        }
-        if self.automationWork == nil { self.scheduleAutomation(immediate: true) }
+        guard let self, let connection = notification.object as? NEVPNConnection else { return }
+        self.handleProviderStatusChange(connection)
       }
     })
     scheduleAutomation()
+  }
+
+  @MainActor
+  func handleProviderStatusChange(_ connection: NEVPNConnection) {
+    guard connection === self.manager?.connection else { return }
+    guard self.observedProviderStatus != connection.status else { return }
+    self.observedProviderStatus = connection.status
+    // An intentional provider restart expects `.disconnected` between stop and connect;
+    // do not cancel it here (explicit Stop still cancels through automationCommandReceived).
+    if [.disconnected, .invalid].contains(connection.status), self.providerRestartDepth == 0 {
+      self.invalidateAutomation()
+    }
+    // A core or bridge that stops by itself leaves the provider reasserting behind its routes.
+    if connection.status == .reasserting, let selected = self.manager {
+      self.restartStoppedCore(selected)
+      self.restartLostBridge(selected)
+    }
+    if self.providerRestartDepth == 0, self.automationWork == nil {
+      self.scheduleAutomation(immediate: true)
+    }
   }
 
   @MainActor
@@ -383,24 +392,26 @@ extension TunnelMethodChannel {
   }
 
   /// Restarts the provider in full after its packet bridge stopped on its own, at most twice in ten
-  /// minutes (CoreRestartBudget), with recovery on or off. A live switch cannot replace the bridge;
-  /// stopping and starting creates a new generation with a fresh bridge.
+  /// minutes (CoreRestartBudget, persisted across relaunches), with recovery on or off. Skipped when
+  /// Include all networks (kill switch) is enabled so the failed tunnel keeps blocking traffic.
   @MainActor
   func restartLostBridge(_ selected: NETunnelProviderManager) {
     guard bridgeRestartWork == nil, commands.intent == .connected,
+          allowsAutomaticProviderRestart(selected),
           (try? subscriptionStore().runtimeReconciliationRequired) != true,
-          bridgeRestarts.allows(now: automationNow()) else { return }
+          canAutoRestartBridge() else { return }
     bridgeRestartWork = Task { @MainActor [weak self] in
       guard let self else { return }
       defer { self.bridgeRestartWork = nil }
       try? await self.commands.perform(automatic: true) {
         let selected = try await self.loadManager()
         guard self.commands.intent == .connected,
+              self.allowsAutomaticProviderRestart(selected),
               [.connected, .reasserting].contains(selected.connection.status),
               (try? self.subscriptionStore().runtimeReconciliationRequired) != true else { return }
         let metrics = try await self.runtimeMetrics()
         guard CoreRestartBudget.bridgeLost(metrics),
-              self.bridgeRestarts.take(now: self.automationNow()) else { return }
+              self.takeAutoBridgeRestart() else { return }
         var restarted = false
         do {
           try await self.fullRestartProvider(selected)
@@ -713,9 +724,10 @@ extension TunnelMethodChannel {
     } else if [.connected, .reasserting].contains(selected.connection.status),
               let metrics = try? await runtimeMetrics(),
               CoreRestartBudget.bridgeLost(metrics) {
-      // A lost packet bridge needs a bounded full provider restart rather than pausing recovery.
+      // A lost packet bridge needs a bounded full provider restart unless kill switch is enabled
+      // (in which case the failed tunnel keeps blocking traffic until the user acts).
       try requireAutomationContext(context, allowOffline: restartingOffline)
-      guard bridgeRestarts.take(now: automationNow()) else {
+      guard allowsAutomaticProviderRestart(selected), takeAutoBridgeRestart() else {
         automationStatus = "providerFailure"
         automation.scheduleHealth(now: automationNow(), jitter: automationJitter())
         return
@@ -752,7 +764,9 @@ extension TunnelMethodChannel {
         do {
           try await switchProvider(plan: context.plan, selected: selected, refreshOnly: true)
         } catch RunnerTunnelError.bridgeLost {
-          guard bridgeRestarts.take(now: automationNow()) else { throw AutomationFailure.providerFailure }
+          guard allowsAutomaticProviderRestart(selected), takeAutoBridgeRestart() else {
+            throw AutomationFailure.providerFailure
+          }
           do { try await fullRestartProvider(selected, plan: context.plan) }
           catch is CancellationError { throw CancellationError() }
           catch { throw AutomationFailure.providerFailure }
@@ -1009,8 +1023,8 @@ extension TunnelMethodChannel {
           try await switchProvider(plan: candidate.plan, selected: selected)
         } catch RunnerTunnelError.bridgeLost {
           // The packet bridge died before or during the live switch; stop and start the provider
-          // with the intended plan so this transaction can verify and finish reconciliation.
-          guard !automatic || bridgeRestarts.take(now: automationNow()) else {
+          // with the intended plan unless automatic restart is disallowed (kill switch or budget).
+          guard !automatic || (allowsAutomaticProviderRestart(selected) && takeAutoBridgeRestart()) else {
             throw RunnerTunnelError.bridgeLost
           }
           restartedProvider = true
@@ -1044,7 +1058,8 @@ extension TunnelMethodChannel {
         automation.reject(node: candidate.nodeID, transient: !permanent, now: automationNow())
       }
       if !restartedProvider, !activated, case RunnerTunnelError.bridgeLost = error {
-        // Bridge-restart budget was spent before persistPlan ran; the saved plan is still `previous`.
+        // Bridge restart was disallowed (kill switch or spent budget) before persistPlan ran;
+        // the saved plan is still `previous` and the failed tunnel keeps blocking traffic.
         try store.finishRuntimeReconciliation()
         throw AutomationFailure.providerFailure
       }
@@ -1054,6 +1069,7 @@ extension TunnelMethodChannel {
         if Self.keptPreviousPlan(error) { try store.finishRuntimeReconciliation() }
         throw error
       }
+      var keptBlockingKillSwitch = false
       do {
         let currentManager = try await loadManager()
         if startingDisconnected && currentManager.connection.status == .disconnected {
@@ -1066,15 +1082,19 @@ extension TunnelMethodChannel {
           do {
             try await switchProvider(plan: previous.plan, selected: currentManager)
           } catch RunnerTunnelError.bridgeLost {
-            guard !automatic || bridgeRestarts.take(now: automationNow()) else {
-              throw AutomationFailure.restorationFailed
+            if !automatic || allowsAutomaticProviderRestart(currentManager) {
+              // Rollback restores previously committed safe state even when the automatic budget is full.
+              try await fullRestartProvider(currentManager, plan: previous.plan)
+            } else {
+              // Kill switch is enabled: keep the failed tunnel blocking traffic, ensure the saved
+              // OS plan matches `previous`, and finish reconciliation without stopping the provider.
+              keptBlockingKillSwitch = true
             }
-            try await fullRestartProvider(currentManager, plan: previous.plan)
           }
         }
         // An outage already established that the previous path is unhealthy.
         // Restore its protected configuration without requiring working traffic.
-        if previousHealthy { _ = try await activeHealth(previous) }
+        if !keptBlockingKillSwitch, previousHealthy { _ = try await activeHealth(previous) }
         try requireAutomationContext(previous)
         try await persistPlan(previous.plan)
         try store.finishRuntimeReconciliation()
@@ -1082,6 +1102,7 @@ extension TunnelMethodChannel {
         try Task.checkCancellation()
         throw AutomationFailure.restorationFailed
       }
+      if keptBlockingKillSwitch { throw AutomationFailure.providerFailure }
       throw AutomationFailure.replacementRestored
     }
   }

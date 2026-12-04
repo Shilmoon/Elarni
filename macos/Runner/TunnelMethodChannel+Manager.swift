@@ -604,10 +604,37 @@ extension TunnelMethodChannel {
     try await setOnDemand(selected, enabled: false)
     try await disconnectAndWait()
   }
+  /// Whether stopping and starting the provider automatically is safe: when Include all networks
+  /// (the kill switch) is enabled on settings or the installed profile, stopping the failed
+  /// provider would drop its routes and leak traffic, so the failed tunnel stays blocking until
+  /// the user explicitly disconnects or reconnects.
+  @MainActor
+  func allowsAutomaticProviderRestart(_ selected: NETunnelProviderManager) -> Bool {
+    !settingsStore.current.includeAllNetworks
+      && (selected.protocolConfiguration as? NETunnelProviderProtocol)?.includeAllNetworks != true
+  }
+  @MainActor
+  func canAutoRestartBridge() -> Bool {
+    bridgeRestarts.allows(now: bridgeRestartNow())
+  }
+  @MainActor
+  func takeAutoBridgeRestart() -> Bool {
+    let now = bridgeRestartNow()
+    guard bridgeRestarts.take(now: now) else { return false }
+    bridgeRestarts.save(to: automationDefaults, now: now)
+    return true
+  }
+  @MainActor
+  func resetBridgeRestarts() {
+    bridgeRestarts = CoreRestartBudget()
+    automationDefaults.removeObject(forKey: CoreRestartBudget.bridgeRestartsKey)
+  }
   /// Stops and starts the provider again (with `plan`, if given, else its saved plan) so a new
   /// generation creates a fresh packet bridge.
   @MainActor
   func fullRestartProvider(_ selected: NETunnelProviderManager, plan: Data? = nil) async throws {
+    providerRestartDepth += 1
+    defer { providerRestartDepth -= 1 }
     try await stopForRestart(selected)
     if let plan { try await persistPlan(plan) }
     try await connect()
