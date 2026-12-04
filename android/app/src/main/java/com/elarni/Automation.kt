@@ -152,9 +152,9 @@ class Automation(saved: JSONObject) {
             val needed = mutableSetOf<String>(); val skipped = mutableSetOf<String>()
             fun collect(value: Any?, into: MutableSet<String> = needed) {
                 when (value) {
-                    // Xray reads a leading ! on an IP rule like one before the code.
-                    is String -> if (listOf("geoip:", "geosite:", "ext:", "ext-ip:", "ext-site:", "ext-domain:").any { value.trimStart('!').startsWith(it) }) into.add(value)
-                    is JSONObject -> value.keys().forEach { collect(value.get(it), into) }
+                    // Xray reads a leading ! on an IP rule like one before the code, and matches prefixes case-insensitively.
+                    is String -> if (listOf("geoip:", "geosite:", "ext:", "ext-ip:", "ext-site:", "ext-domain:").any { value.lowercase().trimStart('!').startsWith(it) }) into.add(value)
+                    is JSONObject -> value.keys().forEach { collect(it, into); collect(value.get(it), into) }
                     is JSONArray -> (0 until value.length()).forEach { collect(value.get(it), into) }
                 }
             }

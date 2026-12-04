@@ -141,6 +141,7 @@ final class DesktopAutomation {
   // Xray reads a leading ! on an IP rule like one before the code.
   static final _geodataSelector = RegExp(
     r'^!*(geoip:|geosite:|ext:|ext-ip:|ext-site:|ext-domain:)',
+    caseSensitive: false,
   );
 
   /// The lists of the geofiles that a routing profile and the servers under
@@ -155,7 +156,10 @@ final class DesktopAutomation {
     final needed = <String>{}, skipped = <String>{};
     void collect(Object? value, Set<String> into) {
       if (value is Map) {
-        for (final item in value.values) collect(item, into);
+        for (final entry in value.entries) {
+          collect(entry.key, into);
+          collect(entry.value, into);
+        }
       }
       if (value is List) {
         for (final item in value) collect(item, into);

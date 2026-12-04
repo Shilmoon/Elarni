@@ -505,14 +505,22 @@ final class RoutingStore {
   }
 
   /// The lists of the geofiles a profile's rules and its servers' own name, as its files' preparation reports one it
-  /// left empty ("geosite:cn" in `skippedGeodata`). The servers' are the ones the last preparation read.
-  private nonisolated static func geodataLists(routeModel: Data, servers: [String]) -> Set<String> {
+  /// left empty ("geosite:cn" in `skippedGeodata`), and whether any rule or host key names an external selector
+  /// ("ext:", "ext-ip:", "ext-site:", "ext-domain:"), which reads lists that reduced geofiles drop. The servers' are
+  /// the ones the last preparation read.
+  private nonisolated static func geodataLists(routeModel: Data, servers: [String]) -> (lists: Set<String>, external: Bool) {
     var lists: Set<String> = []
+    var external = false
     func collect(_ value: Any) {
-      if let values = value as? [String: Any] { values.values.forEach(collect) }
-      else if let values = value as? [Any] { values.forEach(collect) }
+      if let values = value as? [String: Any] {
+        for (key, item) in values { collect(key); collect(item) }
+      } else if let values = value as? [Any] { values.forEach(collect) }
       else if let value = value as? String {
         let bare = value.lowercased().drop(while: { $0 == "!" })
+        if ["ext:", "ext-ip:", "ext-site:", "ext-domain:"].contains(where: bare.hasPrefix) {
+          external = true
+          return
+        }
         for file in ["geoip:", "geosite:"] where bare.hasPrefix(file) {
           let code = bare.dropFirst(file.count).drop(while: { $0 == "!" }).split(separator: "@", maxSplits: 1, omittingEmptySubsequences: false).first ?? ""
           if !code.isEmpty { lists.insert(file + code) }
@@ -521,7 +529,7 @@ final class RoutingStore {
     }
     if let model = try? JSONSerialization.jsonObject(with: routeModel) { collect(model) }
     collect(servers)
-    return lists
+    return (lists, external)
   }
 
   /// Whether the rules of a server of `subscriptionID` find in the geofiles of `own`'s tunnel what they find in their
@@ -544,16 +552,17 @@ final class RoutingStore {
           (try? serverSelectors(its.id)) == (its.serverGeodata ?? []) else { return false }
     let named = Self.geodataLists(routeModel: its.routeModel, servers: its.serverGeodata ?? [])
     // Without lists to read its rules find the same in any files, and in none.
-    if named.isEmpty { return true }
+    if !named.external && named.lists.isEmpty { return true }
     // The files `own`'s tunnel has: made for the rules it has now, and when reduced, holding the lists they were made
     // for and no other, which are the profile's own and the other profiles' of that time.
     guard let held, held.geofileStatus == "ready" else { return false }
     if held.reductionStatus == "reduced",
-       !named.isSubset(of: Self.geodataLists(routeModel: held.routeModel, servers: (held.serverGeodata ?? []) + (held.otherGeodata ?? []))) {
+       named.external ||
+       !named.lists.isSubset(of: Self.geodataLists(routeModel: held.routeModel, servers: (held.serverGeodata ?? []) + (held.otherGeodata ?? [])).lists) {
       return false
     }
     // The lists only one of the two profiles' files have.
-    return named.isDisjoint(with: Set(held.skippedGeodata ?? []).symmetricDifference(its.skippedGeodata ?? []))
+    return named.lists.isDisjoint(with: Set(held.skippedGeodata ?? []).symmetricDifference(its.skippedGeodata ?? []))
   }
 
   /// The lists the other profiles that are on name over the geofile links of profile `id`: its files keep them, for
@@ -566,7 +575,7 @@ final class RoutingStore {
     var lists: Set<String> = []
     for other in catalog.profiles where other.enabled && other.id != id &&
       [other.geoipURL ?? "", other.geositeURL ?? ""] == [record.geoipURL ?? "", record.geositeURL ?? ""] {
-      lists.formUnion(Self.geodataLists(routeModel: other.routeModel, servers: other.serverGeodata ?? []))
+      lists.formUnion(Self.geodataLists(routeModel: other.routeModel, servers: other.serverGeodata ?? []).lists)
     }
     return lists.sorted()
 #else
@@ -680,10 +689,12 @@ final class RoutingStore {
 
   private func serverSelectors(_ id: String) throws -> [String] {
     func selectors(_ value: Any) -> Set<String> {
-      if let values = value as? [String: Any] { return values.values.reduce(into: []) { $0.formUnion(selectors($1)) } }
+      if let values = value as? [String: Any] {
+        return values.reduce(into: []) { $0.formUnion(selectors($1.key)); $0.formUnion(selectors($1.value)) }
+      }
       if let values = value as? [Any] { return values.reduce(into: []) { $0.formUnion(selectors($1)) } }
-      // Xray reads a leading ! on an IP rule like one before the code.
-      guard let value = value as? String, ["geoip:", "geosite:", "ext:", "ext-ip:", "ext-site:", "ext-domain:"].contains(where: String(value.drop(while: { $0 == "!" })).hasPrefix) else { return [] }
+      // Xray reads a leading ! on an IP rule like one before the code, and matches prefixes case-insensitively.
+      guard let value = value as? String, ["geoip:", "geosite:", "ext:", "ext-ip:", "ext-site:", "ext-domain:"].contains(where: String(value.lowercased().drop(while: { $0 == "!" })).hasPrefix) else { return [] }
       return [value]
     }
     return try serverConfigs(assignedSubscriptions(id)).reduce(into: Set<String>()) { $0.formUnion(selectors($1)) }.sorted()
@@ -1085,16 +1096,18 @@ final class RoutingStore {
     var references: [String: Set<String>] = ["geoip": [], "geosite": []]
     var optional: [String: Set<String>] = ["geoip": [], "geosite": []]
     func collect(_ value: Any, skippable: Bool = false) throws {
-      if let values = value as? [String: Any] { for value in values.values { try collect(value, skippable: skippable) } }
-      else if let values = value as? [Any] { for value in values { try collect(value, skippable: skippable) } }
+      if let values = value as? [String: Any] {
+        for (key, value) in values { try collect(key, skippable: skippable); try collect(value, skippable: skippable) }
+      } else if let values = value as? [Any] { for value in values { try collect(value, skippable: skippable) } }
       else if let value = value as? String {
         // Xray reads a leading ! on an IP rule like one before the code.
         let bare = String(value.drop(while: { $0 == "!" }))
+        let lowered = bare.lowercased()
         // Xray reads ext-site: and ext-domain: from the named file as it does ext:.
-        guard !["ext:", "ext-ip:", "ext-site:", "ext-domain:"].contains(where: bare.hasPrefix) else {
+        guard !["ext:", "ext-ip:", "ext-site:", "ext-domain:"].contains(where: lowered.hasPrefix) else {
           throw RoutingStoreError.invalidImport
         }
-        for kind in ["geoip", "geosite"] where bare.hasPrefix(kind + ":") {
+        for kind in ["geoip", "geosite"] where lowered.hasPrefix(kind + ":") {
           let selector = bare.dropFirst(kind.count + 1)
           let code = selector.split(separator: "@", maxSplits: 1).first
             .map { String($0).trimmingCharacters(in: CharacterSet(charactersIn: "!" )).uppercased() } ?? ""

@@ -361,7 +361,7 @@ void main() {
         reason: name,
       );
     expect(same(held: ['geosite:test'], domains: ['geosite:TEST@ads']), false);
-    // And a list its own server's profile names.
+    // And a list its own server's profile names, in a rule or a DNS hosts key.
     expect(
       same(
         held: ['geoip:ru'],
@@ -373,6 +373,17 @@ void main() {
                 'outboundTag': 'proxy',
               },
             ],
+          },
+        },
+      ),
+      false,
+    );
+    expect(
+      same(
+        held: ['geosite:ads'],
+        config: {
+          'dns': {
+            'hosts': {'GeoSite:ads': '127.0.0.1'},
           },
         },
       ),

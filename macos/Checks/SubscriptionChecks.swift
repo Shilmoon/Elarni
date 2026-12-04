@@ -1056,12 +1056,28 @@ struct SubscriptionChecks {
     try await shared.prepareAssets(subscriptionID: "one")
     try expect(try files("one") == both && shared.sameLists(subscriptionID: "two", as: "one"), "files made again with the other profile's list are not read for its servers")
     var own: [Any] = []
-    shared.serverRefs = { ids in ids == ["two"] && !own.isEmpty ? ["server"] : [] }
+    var ownRef = "server"
+    shared.serverRefs = { ids in ids == ["two"] && !own.isEmpty ? [ownRef] : [] }
     shared.serverConfigs = { ids in ids == ["two"] ? own : [] }
     own = [["routing": ["rules": [["domain": ["geosite:gone"], "outboundTag": "direct"]]]]]
     try expect(!shared.sameLists(subscriptionID: "two", as: "one"), "files made before a server of the other profile named a list are read for it")
+    // A list named as a DNS hosts key (and with mixed case) is collected like a rule value.
+    own = [["dns": ["hosts": ["GeoSite:other": "127.0.0.1"]]]]
+    ownRef = "server-hosts-other"
+    try await shared.prepareAssets(subscriptionID: "two")
+    try expect(shared.sameLists(subscriptionID: "two", as: "one"), "a DNS hosts key in a server config was not matched against the shared files")
+    own = [["dns": ["hosts": ["GeoSite:gone": "127.0.0.1"]]]]
+    ownRef = "server-hosts-gone"
+    try expect(!shared.sameLists(subscriptionID: "two", as: "one"), "a DNS hosts key missing from the held reduced files was treated as present")
+    // A profile whose rules name an external geodata selector keeps complete files and must not share reduced files.
     own = []
-    try expect(shared.sameLists(subscriptionID: "two", as: "one"), "the other profile's servers name nothing new and the files are not read for them")
+    try shared.importProvider(named("Two", #""ProxySites":["ext:geosite.dat:other"]"#), subscriptionID: "two")
+    try await shared.prepareAssets(subscriptionID: "two")
+    try expect(!shared.sameLists(subscriptionID: "two", as: "one"), "a backup with an external selector shared reduced geofiles")
+    try shared.importProvider(profile(#""ProxySites":["geosite:test"]"#, chunked: false).replacingOccurrences(of: "Missing codes", with: "One"), subscriptionID: "one")
+    try await shared.prepareAssets(subscriptionID: "one")
+    try expect(shared.sameLists(subscriptionID: "two", as: "one"), "a backup with an external selector did not share complete geofiles")
+    try shared.importProvider(named("One", #""ProxySites":["geosite:test"]"#), subscriptionID: "one")
     // A profile over other links, and one that is off, name nothing these files keep.
     try shared.importProvider(named("Two", #""ProxySites":["geosite:other"]"#).replacingOccurrences(of: "geosite.dat", with: "other.dat"), subscriptionID: "two")
     try await shared.prepareAssets(subscriptionID: "one")

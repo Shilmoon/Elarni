@@ -93,6 +93,10 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
   answers other apps' lookups of that name while the selected server runs: a backup from another
   subscription that named its server after, say, a bank's site could send those apps to its own
   address. The backup still connects to that address itself.
+- Geodata selectors in DNS `hosts` keys and mixed-case `geoip:`/`geosite:`/`ext:` prefixes are
+  now kept when reducing geofiles and checked when sharing geofiles with backup rule sets; on
+  Apple, a backup whose rules name an external geodata selector (`ext:`/`ext-ip:`/`ext-site:`/`ext-domain:`)
+  no longer shares reduced geofiles.
 
 ## 0.6.6 - 2026-11-30
 

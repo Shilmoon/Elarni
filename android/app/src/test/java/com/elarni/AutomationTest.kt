@@ -609,8 +609,9 @@ class AutomationTest {
         // Empty in the files the core holds, the list itself in its own: however its rule writes the name.
         listOf("geoip:ru", "!geoip:RU", "geoip:!ru").forEach { assertFalse(it, same(held = listOf("geoip:ru"), ips = listOf(it))) }
         assertFalse(same(held = listOf("geosite:test"), domains = listOf("geosite:TEST@ads")))
-        // And a list its own server's profile names.
+        // And a list its own server's profile names, in a rule or a DNS hosts key.
         assertFalse(same(held = listOf("geoip:ru"), config = obj("routing" to obj("rules" to JSONArray(listOf(obj("ip" to JSONArray(listOf("geoip:ru")), "outboundTag" to "proxy")))))))
+        assertFalse(same(held = listOf("geosite:ads"), config = obj("dns" to obj("hosts" to obj("GeoSite:ads" to "127.0.0.1")))))
         // The list itself in the files the core holds, empty in its own.
         assertFalse(same(own = listOf("geoip:ru"), ips = listOf("geoip:ru")))
         // Empty in both, as its own tunnel reads it.
