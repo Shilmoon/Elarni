@@ -5038,38 +5038,46 @@ if tunnel: note('closed')
     () async {
       const telegram =
           'tg://proxy?server=127.0.0.1&port=443&secret=0123456789abcdef0123456789abcdef';
+      const wireKey = 'AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=';
+      const wireguard =
+          'wireguard://$wireKey@127.0.0.1:51820?publickey=AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE%3D&address=10.0.0.2%2F32#WG';
       final group = (await backend.control.importClientProfiles(
-        content: '$profile\nhttp://127.0.0.1:8080#Web\n$telegram',
+        content: '$profile\nhttp://127.0.0.1:8080#Web\n$wireguard\n$telegram',
       )).snapshot.subscriptions.single;
       expect(group.isLocal, isTrue);
-      final [vless, web, proxy] = group.nodes;
+      final [vless, web, wg, proxy] = group.nodes;
       expect(
-        [vless.name, web.name, proxy.format],
-        ['Fixture', 'Web', 'telegram'],
+        [vless.name, web.name, wg.name, proxy.format],
+        ['Fixture', 'Web', 'WG', 'telegram'],
       );
       await backend.control.renameNode(vless.id, 'Renamed');
-      final [link, shared] = (await backend.control.shareLinks(group.id, [
-        proxy.id,
-        vless.id,
-      ])).split('\n');
+      final [link, httpLink, shared] = (await backend.control.shareLinks(
+        group.id,
+        [proxy.id, web.id, vless.id],
+      )).split('\n');
       final parsed = Uri.parse(link);
       expect(parsed.scheme, 'vless');
       expect(parsed.userInfo, userID);
       expect(parsed.port, Uri.parse(profile).port);
       expect(parsed.fragment, 'Renamed');
+      final parsedHttp = Uri.parse(httpLink);
+      expect(parsedHttp.scheme, 'http');
+      expect(parsedHttp.host, '127.0.0.1');
+      expect(parsedHttp.port, 8080);
+      expect(parsedHttp.fragment, 'Web');
       // The import keeps the Telegram link with its parameters sorted.
       expect(shared, startsWith('tg://proxy?'));
       expect(
         Uri.parse(shared).queryParameters,
         Uri.parse(telegram).queryParameters,
       );
-      // libXray writes no link for an HTTP proxy.
+      // libXray writes no link for WireGuard.
       await expectLater(
-        backend.control.shareLinks(group.id, [vless.id, web.id]),
+        backend.control.shareLinks(group.id, [vless.id, wg.id]),
         throwsA(
           isA<PlatformException>()
               .having((error) => error.code, 'code', 'no_share_link')
-              .having((error) => error.details, 'details', 'Web'),
+              .having((error) => error.details, 'details', 'WG'),
         ),
       );
     },
