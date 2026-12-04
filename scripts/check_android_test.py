@@ -26,16 +26,30 @@ elif 'ro.build.version.sdk' in text:
 elif 'PAGESIZE' in text:
     print('4096' if api30 else '16384')
 elif 'am instrument' in text:
-    mode = os.environ.get('FAKE_ADB_' + serial[-4:], 'pass')
-    counter = Path(os.environ['FAKE_ADB_STATE']) / serial
-    runs = int(counter.read_text()) if counter.exists() else 0
-    counter.write_text(str(runs + 1))
-    print('INSTRUMENTATION_STATUS: class=com.elarni.AndroidUIE2E\nINSTRUMENTATION_STATUS: test=slowButton')
-    if mode == 'pass' or mode in ('flaky', 'short') and runs:
+    if 'f_leaveEncryptedCatalogForProcessRestart' in text:
+        leave_mode = os.environ.get('FAKE_ADB_LEAVE', 'pass')
+        if leave_mode == 'crash':
+            print('INSTRUMENTATION_STATUS: class=com.elarni.AndroidE2E\nINSTRUMENTATION_STATUS: test=f_leaveEncryptedCatalogForProcessRestart')
+            print('INSTRUMENTATION_STATUS_CODE: -2\n\nFAILURES!!!\nTests run: 0,  Failures: 1\n\nINSTRUMENTATION_CODE: -1')
+        else:
+            print('INSTRUMENTATION_STATUS: class=com.elarni.AndroidE2E\nINSTRUMENTATION_STATUS: test=f_leaveEncryptedCatalogForProcessRestart')
+            print('INSTRUMENTATION_STATUS_CODE: 0\n\nOK (1 test)\n\nINSTRUMENTATION_CODE: -1')
+    elif 'com.elarni.AndroidE2E' in text and 'notClass' in text:
+        print('INSTRUMENTATION_STATUS: class=com.elarni.AndroidE2E\nINSTRUMENTATION_STATUS: test=a_shard')
+        print('INSTRUMENTATION_STATUS_CODE: 0\n\nOK (38 tests)\n\nINSTRUMENTATION_CODE: -1')
+    elif any(cls in text for cls in ('AndroidRestartE2E', 'AndroidJournalSeedE2E', 'e_geofileOverTheCoreLimitIsReducedOrRefused')):
         print('INSTRUMENTATION_STATUS_CODE: 0\n\nOK (1 test)\n\nINSTRUMENTATION_CODE: -1')
     else:
-        ran = 0 if mode == 'short' else 1
-        print(f'INSTRUMENTATION_STATUS_CODE: -2\n\nFAILURES!!!\nTests run: {ran},  Failures: 1\n\nINSTRUMENTATION_CODE: -1')
+        mode = os.environ.get('FAKE_ADB_' + serial[-4:], 'pass')
+        counter = Path(os.environ['FAKE_ADB_STATE']) / serial
+        runs = int(counter.read_text()) if counter.exists() else 0
+        counter.write_text(str(runs + 1))
+        print('INSTRUMENTATION_STATUS: class=com.elarni.AndroidUIE2E\nINSTRUMENTATION_STATUS: test=slowButton')
+        if mode == 'pass' or mode in ('flaky', 'short') and runs:
+            print('INSTRUMENTATION_STATUS_CODE: 0\n\nOK (1 test)\n\nINSTRUMENTATION_CODE: -1')
+        else:
+            ran = 0 if mode == 'short' else 1
+            print(f'INSTRUMENTATION_STATUS_CODE: -2\n\nFAILURES!!!\nTests run: {ran},  Failures: 1\n\nINSTRUMENTATION_CODE: -1')
 '''
 
 
@@ -95,6 +109,23 @@ class AcceptanceVerdict(unittest.TestCase):
         self.assertIn('Summary: 1 run(s) failed', output)
         self.assertIn(f'Elarni_API_36_16K emulator-5556: FAILED {TEST}', output)
         self.assertIn(f'Elarni_API_30 emulator-5554: FLAKY {TEST}', output)
+
+    def test_leave_shard_count_emitted_only_when_leave_executed_one_test(self):
+        def run_shard(leave_mode):
+            env = dict(os.environ, ANDROID_HOME=str(self.sdk), FAKE_ADB_STATE=str(self.sdk / 'state'),
+                       ELARNI_CHECK_REPORT='test', FAKE_ADB_LEAVE=leave_mode)
+            command = [sys.executable, str(SCRIPT), '--skip-build', '--case', 'catalog',
+                       '--serial', 'emulator-5554', '--shard', '0/2']
+            result = subprocess.run(command, env=env, capture_output=True, text=True, timeout=60)
+            return result.returncode, result.stdout + result.stderr
+
+        code, output = run_shard('pass')
+        self.assertEqual(code, 0, output)
+        self.assertIn('elarni-ran com.elarni.AndroidE2E=1', output)
+
+        code, output = run_shard('crash')
+        self.assertEqual(code, 1, output)
+        self.assertNotIn('elarni-ran com.elarni.AndroidE2E=1', output)
 
 
 if __name__ == '__main__':

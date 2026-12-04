@@ -34,6 +34,7 @@ jobs:
     outputs:
       linux: ${{ steps.files.outputs.linux }}
       matrix: ${{ steps.files.outputs.matrix }}
+      server_cores: ${{ steps.files.outputs.server_cores }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -56,6 +57,12 @@ jobs:
              {"job": "macos", "os": "macos-15", "part": "checks", "checks": true},
              {"job": "macos-release", "os": "macos-15", "part": "release", "release": true},
              {"job": "apple", "os": "macos-26", "part": "swift and ios", "swift": true, "ios": true}]
+          # Upstream :latest server-core compatibility checks always run on ephemeral GitHub-hosted runners,
+          # never on privileged persistent self-hosted runners.
+          SERVER_CORES_MATRIX: >-
+            [{"job": "linux", "os": "ubuntu-latest"},
+             {"job": "windows", "os": "windows-2022"},
+             {"job": "macos-release", "os": "macos-15"}]
         run: |
           if [ "$GITHUB_EVENT_NAME" = pull_request ]; then
             # A moved file counts under both names: its old folder lost it. GitHub lists at most 3000 files of a
@@ -75,6 +82,7 @@ jobs:
           {
             echo "linux=$linux"
             echo "matrix=$(jq -c --arg jobs "$jobs" '[.[] | select(.job as $job | $jobs | split(" ") | index($job))]' <<< "$MATRIX")"
+            echo "server_cores=$(jq -c --arg jobs "$jobs" '[.[] | select(.job as $job | $jobs | split(" ") | index($job))]' <<< "$SERVER_CORES_MATRIX")"
           } | tee -a "$GITHUB_OUTPUT"
 
   linux:
@@ -88,7 +96,7 @@ jobs:
     name: linux checks and release
     needs: changes
     if: needs.changes.outputs.linux == 'true'
-    runs-on: ${{ (github.event.pull_request.head.repo.fork || inputs.hosted || vars.ELARNI_HOSTED == 'true') && 'ubuntu-24.04' || fromJSON('["self-hosted", "elarni-linux"]') }}
+    runs-on: ${{ ((github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository) || inputs.hosted || vars.ELARNI_HOSTED == 'true') && 'ubuntu-24.04' || fromJSON('["self-hosted", "elarni-linux"]') }}
     timeout-minutes: 90
     steps:
       - name: Free disk space for the container's toolchains
@@ -114,7 +122,6 @@ jobs:
               $(pkg-config --cflags --libs gtk+-3.0 ayatana-appindicator3-0.1 gmodule-no-export-2.0) \
               -o .build/linux-desktop-host-test
             LD_LIBRARY_PATH=linux/flutter/ephemeral python scripts/check_report.py -- .build/linux-desktop-host-test
-            python scripts/check-server-cores
             rm -rf .build/release-candidate .build/release-source .build/release-dependencies
             # The image keeps the source packages of the tray libraries the AppImage carries: no package archive needed.
             python scripts/check_report.py -- python scripts/package-linux --output .build/release-candidate
@@ -141,7 +148,7 @@ jobs:
           echo emulators=$emulators >> "$GITHUB_OUTPUT"
           if [ $main = true ] ||
              git diff --name-only "$(git merge-base origin/main HEAD)" HEAD | grep -E \
-               '^(android/|Vendor/|native/|include/|go\.work|Cargo\.|rust-toolchain\.toml|\.github/workflows/|scripts/(check-android|build-android-native|prepare-android-linux|tuic_fixture\.py|shadowquic_fixture\.py|check-linux-container|check_report\.py)$)' > /dev/null
+               '^(android/|Vendor/|native/|include/|go\.work|Cargo\.|rust-toolchain\.toml|mise\.toml|LICENSE|NOTICE|THIRD_PARTY_NOTICES|\.github/workflows/|scripts/(check-android|check-android-release|build-android-native|prepare-android-linux|export-android-.*|tuic_fixture\.py|shadowquic_fixture\.py|check-linux-container|check_report\.py)$)' > /dev/null
           then echo run=true; else echo run=false; fi >> "$GITHUB_OUTPUT"
       - name: Android unsigned release build
         if: steps.android.outputs.run == 'true'
@@ -215,7 +222,7 @@ jobs:
     if: needs.changes.outputs.matrix != '[]'
     # Windows runs on the self-hosted VM on the Linux server (scripts/windows-ci-vm), which keeps its own caches;
     # pull requests from forks, and ELARNI_HOSTED runs, use the GitHub-hosted image, as in the linux job.
-    runs-on: ${{ startsWith(matrix.os, 'windows') && !(github.event.pull_request.head.repo.fork || inputs.hosted || vars.ELARNI_HOSTED == 'true') && fromJSON('["self-hosted", "elarni-windows"]') || matrix.os }}
+    runs-on: ${{ startsWith(matrix.os, 'windows') && !((github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository) || inputs.hosted || vars.ELARNI_HOSTED == 'true') && fromJSON('["self-hosted", "elarni-windows"]') || matrix.os }}
     timeout-minutes: 60
     strategy:
       fail-fast: false
@@ -281,23 +288,14 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Fetch Flutter dependencies
         run: flutter pub get
-      - name: Check report process integration
-        if: matrix.checks
-        run: python scripts/check_report.py -- python -m unittest discover -s scripts -p check_report_test.py -v
-      - name: Change selection checks
-        if: matrix.checks
-        run: python scripts/check_report.py -- python -m unittest discover -s scripts -p check_changed_test.py -v
       - name: Install WiX Toolset v5
         if: runner.os == 'Windows'
         run: |
           dotnet tool update --global wix --version 5.0.2
           echo "$USERPROFILE\\.dotnet\\tools" >> "$GITHUB_PATH"
-      - name: Packaging process checks
+      - name: Script unit and integration checks
         if: matrix.checks
-        run: python scripts/check_report.py -- python -m unittest discover -s scripts -p package_release_test.py -v
-      - name: Release draft checks
-        if: matrix.checks
-        run: python scripts/check_report.py -- python -m unittest discover -s scripts -p release_draft_test.py -v
+        run: python scripts/check_report.py -- python -m unittest discover -s scripts -p '*_test.py' -v
       - name: Flutter analysis and widget checks
         if: matrix.checks
         run: sh scripts/check-tests flutter
@@ -327,11 +325,9 @@ jobs:
         run: |
           flutter precache --macos
           sh scripts/check-tests swift
-      - name: Newest server core gate
-        if: matrix.release
-        env:
-          GITHUB_TOKEN: ${{ github.token }}
-        run: python scripts/check-server-cores
+      - name: macOS acceptance harness check
+        if: matrix.swift
+        run: sh scripts/check-macos-harness
       - name: Windows release build
         if: matrix.release && runner.os == 'Windows'
         run: flutter build windows --release --target=lib/main.dart
@@ -351,6 +347,9 @@ jobs:
         run: |
           flutter build macos --release --config-only --target=lib/main.dart
           python scripts/check_report.py -- xcodebuild -quiet -workspace macos/Runner.xcworkspace -scheme Runner -configuration Release -derivedDataPath .build/release-macos CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO ARCHS=arm64 ONLY_ACTIVE_ARCH=YES build
+      - name: macOS ExtensionIntegration unsigned test build
+        if: matrix.release && runner.os == 'macOS'
+        run: python3 scripts/check_report.py -- python3 scripts/check-extension --build-only
       - name: Package Windows candidate
         if: matrix.release && runner.os == 'Windows'
         run: python scripts/check_report.py -- python scripts/package-windows --bundle build/windows/x64/runner/Release --output .build/release-candidate --unsigned --msi
@@ -361,6 +360,9 @@ jobs:
       - name: Windows diagnostic candidate
         if: matrix.release && runner.os == 'Windows'
         run: python scripts/check_report.py -- python scripts/build-diagnostics-windows --bundle build/windows/x64/runner/Release --output .build/diagnostics-windows
+      - name: Windows diagnostic recording check
+        if: matrix.release && runner.os == 'Windows'
+        run: python scripts/check-windows-diagnostics --core .build/diagnostics-windows/elarni-core.exe
       - name: macOS unsigned diagnostic build
         if: matrix.release && runner.os == 'macOS' && github.event_name != 'pull_request'
         # scripts/build-diagnostics-macos needs the team's signing identity; this builds its configuration unsigned.
@@ -370,9 +372,27 @@ jobs:
         # The Rust libraries use the release profile a phone's Release build links, so a
         # release-only Rust or link failure fails here; the app itself compiles as Debug.
         run: |
-          rustup target add aarch64-apple-ios
+          rustup target add aarch64-apple-ios aarch64-apple-ios-sim
           CONFIGURATION=Release sh scripts/build-ios-native iphoneos
           python scripts/check_report.py -- xcodebuild -quiet -project ios/Elarni/Elarni.xcodeproj -scheme Elarni -configuration Debug -destination 'generic/platform=iOS' -derivedDataPath .build/ios/Device CODE_SIGNING_ALLOWED=NO build
+      - name: iOS simulator test build
+        if: matrix.ios
+        run: sh scripts/check-ios --build
+      - name: iOS unit tests on Simulator
+        if: matrix.ios
+        run: |
+          udid=$(xcrun simctl list devices available -j | python3 -c "import json, sys
+          data = json.load(sys.stdin)
+          for runtime, devices in sorted(data.get('devices', {}).items(), reverse=True):
+              if 'SimRuntime.iOS-' not in runtime:
+                  continue
+              for device in devices:
+                  if device.get('isAvailable') and 'iPhone' in device.get('name', ''):
+                      print(device['udid'])
+                      raise SystemExit(0)
+          raise SystemExit('No available iPhone simulator found')")
+          echo "Running ElarniTests on iOS Simulator $udid"
+          sh scripts/check-ios --unit "$udid"
       - name: Retain candidates (not production releases)
         if: matrix.release && github.event_name != 'pull_request'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -405,11 +425,53 @@ jobs:
           if-no-files-found: warn
           retention-days: 14
 
+  server-cores:
+    # Mutable upstream :latest server binaries run strictly on ephemeral GitHub-hosted runners,
+    # never on persistent self-hosted runners (elarni-linux / elarni-windows).
+    name: ${{ matrix.os }} server cores
+    needs: changes
+    if: needs.changes.outputs.server_cores != '[]'
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.changes.outputs.server_cores) }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: jdx/mise-action@924e7c586e33d7d4bae9c14e26c5d22e2beb6e78 # v5.3.0
+        with:
+          version: 2026.9.8
+          install_args: go
+      - name: Newest server core gate
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          for py in python3 python; do "$py" -c '' 2>/dev/null && break; done
+          "$py" scripts/check-server-cores
+      - name: Retain synthetic check results
+        if: always()
+        continue-on-error: true
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: checks-server-cores-${{ matrix.os }}
+          path: |
+            .build/check-results/*/summary.json
+            .build/check-results/*/output.log
+          include-hidden-files: true
+          if-no-files-found: warn
+          retention-days: 14
+
   passed:
     # The one required check: it fails when any job failed or was cancelled, and passes when they were skipped.
     name: checks passed
     if: always()
-    needs: [changes, linux, checks]
+    needs: [changes, linux, checks, server-cores]
     runs-on: ubuntu-24.04
     permissions:
       actions: read

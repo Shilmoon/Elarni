@@ -3,9 +3,25 @@
 import argparse
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
+
+
+def go_toolchain(root):
+    """Read the pinned Go version from go.work (or mise.toml) instead of hardcoding it."""
+    go_work = root / 'go.work'
+    if go_work.is_file():
+        match = re.search(r'^go\s+(\d+\.\d+(?:\.\d+)?)\s*$', go_work.read_text(encoding='utf-8'), re.M)
+        if match:
+            return 'go' + match[1]
+    mise_toml = root / 'mise.toml'
+    if mise_toml.is_file():
+        match = re.search(r'^go\s*=\s*"(\d+\.\d+(?:\.\d+)?)"\s*$', mise_toml.read_text(encoding='utf-8'), re.M)
+        if match:
+            return 'go' + match[1]
+    sys.exit('Could not determine pinned Go version from go.work or mise.toml.')
 
 # ABI: Rust target (also the NDK clang prefix) and gomobile target.
 ABIS = {'arm64-v8a': ('aarch64-linux-android', 'android/arm64'), 'x86_64': ('x86_64-linux-android', 'android/amd64')}
@@ -30,7 +46,7 @@ libraries = output / 'jniLibs' / abi
 libraries.mkdir(parents=True, exist_ok=True)
 # The ShadowQUIC client's cryptography (ring) compiles C for the target as well.
 environment = dict(os.environ, ANDROID_HOME=str(sdk), ANDROID_NDK_HOME=str(ndk),
-    GOTOOLCHAIN='go1.27.4', CARGO_TARGET_DIR=str(output / 'rust'),
+    GOTOOLCHAIN=go_toolchain(root), CARGO_TARGET_DIR=str(output / 'rust'),
     **{f'CARGO_TARGET_{target.upper().replace("-", "_")}_LINKER': str(clang),
        f'CC_{target.replace("-", "_")}': str(clang), f'AR_{target.replace("-", "_")}': str(clang.parent / 'llvm-ar')})
 # gomobile runs go in a temporary module, where a mise shim finds no pinned version: put the real go first.

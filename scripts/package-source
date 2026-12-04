@@ -9,7 +9,7 @@ import json
 from pathlib import Path
 import tarfile
 
-from release_support import ROOT, prepare_output, source_paths, version, write_manifest
+from release_support import ROOT, prepare_output, root_owned, source_paths, version, write_manifest
 
 
 def main():
@@ -28,7 +28,7 @@ def main():
     archive = args.output / (name + '.tar.gz')
     with tarfile.open(archive, 'x:gz') as package:
         for path in files:
-            package.add(ROOT / path, arcname=Path(name) / path, recursive=False)
+            package.add(ROOT / path, arcname=Path(name) / path, recursive=False, filter=root_owned)
     print(json.dumps(write_manifest(args.output, [archive], 'source', 'project-source'), indent=2))
 
 

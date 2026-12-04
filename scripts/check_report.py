@@ -5,11 +5,13 @@ import json
 import os
 from pathlib import Path
 import platform
+import select
 import signal
 import threading
 import subprocess
 import sys
 import tempfile
+import time
 
 import check_slots
 
@@ -67,25 +69,51 @@ def record(command, root):
         signals.append(signal.SIGBREAK)
     handlers = {number: signal.signal(number, interrupted) for number in signals}
     try:
+        drain_seconds = float(os.environ.get('ELARNI_CHECK_REPORT_DRAIN_SECONDS', 5))
+        stop_reading = threading.Event()
+        drained = False
         with (directory / 'output.log').open('wb') as transcript:
             try:
-                child = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                child = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, bufsize=0,
                                          env=dict(os.environ, **{REPORT_ENV: str(directory)}),
                                          start_new_session=os.name != 'nt',
                                          creationflags=subprocess.CREATE_NEW_PROCESS_GROUP if os.name == 'nt' else 0)
                 def copy():
-                    while chunk := child.stdout.read1(65536):
-                        transcript.write(chunk)
-                        transcript.flush()
-                        sys.stdout.buffer.write(chunk)
-                        sys.stdout.buffer.flush()
+                    fd = child.stdout.fileno()
+                    try:
+                        while True:
+                            if os.name != 'nt':
+                                ready, _, _ = select.select([fd], [], [], .1)
+                                if not ready:
+                                    if stop_reading.is_set():
+                                        break
+                                    continue
+                                chunk = os.read(fd, 65536)
+                            else:
+                                chunk = child.stdout.read(65536)
+                            if not chunk:
+                                break
+                            transcript.write(chunk)
+                            transcript.flush()
+                            sys.stdout.buffer.write(chunk)
+                            sys.stdout.buffer.flush()
+                    except (OSError, ValueError):
+                        pass
                 reader = threading.Thread(target=copy, daemon=True)
                 reader.start()
-                # Windows never interrupts a blocking pipe read for a console
-                # control event; short joins let the signal handler run.
-                while reader.is_alive():
+                # Windows never interrupts a blocking pipe read for a console control event, and a leaked
+                # grandchild can keep stdout open after the child exits; poll child exit while draining.
+                while reader.is_alive() and child.poll() is None:
                     reader.join(.1)
                 code = child.wait()
+                if reader.is_alive():
+                    deadline = time.monotonic() + drain_seconds
+                    while reader.is_alive() and time.monotonic() < deadline:
+                        reader.join(min(.1, max(0.0, deadline - time.monotonic())))
+                    stop_reading.set()
+                    if reader.is_alive():
+                        reader.join(.5)
+                drained = True
                 report.update(status='completed', exitCode=code if code >= 0 else 128 - code)
                 if code < 0:
                     report.update(status='interrupted', signal=-code)
@@ -120,9 +148,15 @@ def record(command, root):
                                 except ProcessLookupError:
                                     pass
                             child.wait()
-                    if reader is not None:
-                        reader.join(5)  # A surviving grandchild may hold the pipe.
-                    child.stdout.close()
+                    if reader is not None and not drained:
+                        deadline = time.monotonic() + drain_seconds
+                        while reader.is_alive() and time.monotonic() < deadline:
+                            reader.join(min(.1, max(0.0, deadline - time.monotonic())))
+                        stop_reading.set()
+                        if reader.is_alive():
+                            reader.join(.5)
+                    if reader is None or not reader.is_alive():
+                        child.stdout.close()
     finally:
         for number, handler in handlers.items():
             signal.signal(number, handler)

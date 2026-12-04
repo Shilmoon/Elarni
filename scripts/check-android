@@ -265,7 +265,7 @@ def instrumentation(class_name, expected=None, options=(), timeout=600, sharded=
     except (RuntimeError, subprocess.TimeoutExpired) as error:
         failures.append(f'INCOMPLETE {class_name}: {error}')
         print(failures[-1], flush=True)
-        return
+        return 0
     measurements.extend(re.findall(r'elarni-measurement=(.*)', output))
     passed = re.search(r'OK \((\d+) tests?\)', output)
     ran = int(passed.group(1)) if passed else int((re.search(r'Tests run: (\d+)', output) or [0, 0])[1])
@@ -274,7 +274,7 @@ def instrumentation(class_name, expected=None, options=(), timeout=600, sharded=
     failed = failed_tests(output)
     if passed and not failed and (shard or ran == expected) and not re.search(r'FAILURES!!!|INSTRUMENTATION_FAILED|INSTRUMENTATION_STATUS_CODE: -[1234]', output):
         counts.append((class_name, ran))
-        return
+        return ran
     if not failed or (not shard and ran != expected) or re.search(r'INSTRUMENTATION_FAILED|Process crashed', output):
         # A crash or a count mismatch names no single test to rerun; a suite that ran too few tests stays incomplete
         # whatever its failed tests do alone.
@@ -297,6 +297,7 @@ def instrumentation(class_name, expected=None, options=(), timeout=600, sharded=
                 ok = False
             failures.append(f'FLAKY {test}: failed, then passed when rerun alone' if ok else f'FAILED {test}: failed again when rerun alone')
         print(failures[-1], flush=True)
+    return ran
 
 if args.case != 'native':
     run(*device, 'install', '-r', 'android/app/build/outputs/apk/debug/app-debug.apk')
@@ -314,8 +315,8 @@ if args.case != 'native':
         instrumentation('com.elarni.AndroidE2E', EXPECTED['com.elarni.AndroidE2E'] - 1,
                         options=() if args.test_method else ('-e', 'notClass', excluded), timeout=1500, sharded=True)
         if not args.test_method and first_shard:
-            instrumentation(leave, 1)
-            if shard_count > 1:
+            leave_ran = instrumentation(leave, 1)
+            if shard_count > 1 and leave_ran == 1:
                 print('elarni-ran com.elarni.AndroidE2E=1', flush=True)
             shell('am', 'force-stop', 'com.elarni.debug')
             instrumentation('com.elarni.AndroidRestartE2E', 1)

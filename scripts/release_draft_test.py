@@ -1,4 +1,5 @@
 """What the publish stage accepts as a draft release: one build's whole set of files, and nothing else."""
+import base64
 import hashlib
 from pathlib import Path
 import sys
@@ -7,8 +8,21 @@ import unittest
 import zipfile
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from release_draft import DraftError, check_draft  # noqa: E402
+import release_draft  # noqa: E402
+from release_draft import (  # noqa: E402
+    DraftError,
+    SIGNED_FOR,
+    UPDATE_PUBLIC_KEYS,
+    check_draft,
+    ed25519_verify,
+    load_update_public_keys,
+    parse_aapt_badging,
+    parse_apksigner_output,
+    pubspec_version,
+    verify_sums_signature,
+)
 
+ROOT = Path(__file__).resolve().parent.parent
 COMMIT = '54a46f71cfb8a880a292cbcabb7ab9b660e2b7e1'
 RUN = 'https://github.com/example/elarni/actions/runs/7/attempts/1'
 OTHER_RUN = 'https://github.com/example/elarni/actions/runs/6/attempts/1'
@@ -19,6 +33,49 @@ BUILT = ['elarni_0.7.0-17_amd64.deb', 'Elarni-0.7.0-17-x86_64.AppImage', 'elarni
          'Elarni-0.7.0-17-project-source.tar.gz', 'elarni-go-module-sources.tar.gz']
 RENAMED = {'elarni-go-module-sources.tar.gz': 'Elarni-0.7.0-17-go-module-sources.tar.gz'}
 UNSIGNED, SIGNED = 'app-release-unsigned.apk', 'Elarni-0.7.0-17-android-arm64.apk'
+PROVENANCE = 'Elarni-0.7.0-17.intoto.jsonl'
+TEST_SEED = bytes.fromhex('9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60')
+OTHER_SEED = bytes.fromhex('4ccd089b28ff96da9db6c346ec114e0f5b8a319f35aba624da8cf6ed4fb8a6fb')
+CERT_SHA256 = 'a' * 64
+
+
+def _ed_encode_point(point):
+    x, y, z, _ = point
+    z_inv = pow(z, release_draft._ED_P - 2, release_draft._ED_P)
+    x_aff = (x * z_inv) % release_draft._ED_P
+    y_aff = (y * z_inv) % release_draft._ED_P
+    return (y_aff | ((x_aff & 1) << 255)).to_bytes(32, 'little')
+
+
+def ed25519_keypair(seed):
+    """Test-only RFC 8032 key derivation from a 32-byte seed."""
+    h = hashlib.sha512(seed).digest()
+    a = bytearray(h[:32])
+    a[0] &= 248
+    a[31] &= 63
+    a[31] |= 64
+    scalar = int.from_bytes(a, 'little')
+    public = _ed_encode_point(release_draft._ed_scalarmult(release_draft._ED_BASE, scalar))
+    return public, scalar, h[32:]
+
+
+def ed25519_sign(seed, message):
+    """Test-only RFC 8032 Ed25519 signer (matches Go crypto/ed25519.Sign)."""
+    public, scalar, prefix = ed25519_keypair(seed)
+    r = int.from_bytes(hashlib.sha512(prefix + message).digest(), 'little') % release_draft._ED_L
+    r_enc = _ed_encode_point(release_draft._ed_scalarmult(release_draft._ED_BASE, r))
+    k = int.from_bytes(hashlib.sha512(r_enc + public + message).digest(), 'little') % release_draft._ED_L
+    s = (r + k * scalar) % release_draft._ED_L
+    return r_enc + s.to_bytes(32, 'little')
+
+
+def sign_update_sums(seed, sums_bytes):
+    sig = ed25519_sign(seed, SIGNED_FOR + sums_bytes)
+    return (base64.b64encode(sig).decode('ascii') + '\n').encode('ascii')
+
+
+TEST_PUB_B64 = base64.b64encode(ed25519_keypair(TEST_SEED)[0]).decode('ascii')
+OTHER_PUB_B64 = base64.b64encode(ed25519_keypair(OTHER_SEED)[0]).decode('ascii')
 
 
 def digest(path):
@@ -29,6 +86,107 @@ def apk(path, entries):
     with zipfile.ZipFile(path, 'w') as archive:
         for name, data in entries.items():
             archive.writestr(name, data)
+
+
+class Ed25519AndParsers(unittest.TestCase):
+    def test_rfc8032_vectors_and_rejections(self):
+        # RFC 8032 Section 7.1 TEST 1 (empty message) and TEST 2 (0x72).
+        vectors = [
+            (
+                '9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60',
+                'd75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a',
+                '',
+                'e5564300c360ac729086e2cc806e828a84877f1eb8e5d974d873e06522490155'
+                '5fb8821590a33bacc61e39701cf9b46bd25bf5f0595bbe24655141438e7a100b',
+            ),
+            (
+                '4ccd089b28ff96da9db6c346ec114e0f5b8a319f35aba624da8cf6ed4fb8a6fb',
+                '3d4017c3e843895a92b70aa74d1b7ebc9c982ccf2ec4968cc0cd55f12af4660c',
+                '72',
+                '92a009a9f0d4cab8720e820b5f642540a2b27b5416503f8fb3762223ebdb69da'
+                '085ac1e43e15996e458f3613d0f11d8c387b2eaeb4302aeeb00d291612bb0c00',
+            ),
+            (
+                'c5aa8df43f9f837bedb7442f31dcb7b166d38535076f094b85ce3a2e0b4458f7',
+                'fc51cd8e6218a1a38da47ed00230f0580816ed13ba3303ac5deb911548908025',
+                'af82',
+                '6291d657deec24024827e69c3abe01a30ce548a284743a445e3680d7db5ac3ac'
+                '18ff9b538d16f290ae67f760984dc6594a7c15e9716ed28dc027beceea1ec40a',
+            ),
+        ]
+        for seed_hex, pub_hex, msg_hex, sig_hex in vectors:
+            pub, _, _ = ed25519_keypair(bytes.fromhex(seed_hex))
+            self.assertEqual(pub.hex(), pub_hex)
+            msg = bytes.fromhex(msg_hex)
+            sig = ed25519_sign(bytes.fromhex(seed_hex), msg)
+            self.assertEqual(sig.hex(), sig_hex)
+            self.assertTrue(ed25519_verify(pub, msg, sig))
+            tampered = bytearray(sig)
+            tampered[-1] ^= 1
+            self.assertFalse(ed25519_verify(pub, msg, bytes(tampered)))
+            self.assertFalse(ed25519_verify(pub, msg + b'\x00', sig))
+            # Malleated S = S + L must be rejected.
+            s_plus_l = (int.from_bytes(sig[32:], 'little') + release_draft._ED_L).to_bytes(32, 'little')
+            self.assertFalse(ed25519_verify(pub, msg, sig[:32] + s_plus_l))
+
+    def test_pinned_update_public_keys_match_update_go(self):
+        update_go = ROOT / 'Vendor/libXray/update/update.go'
+        self.assertTrue(update_go.is_file())
+        self.assertEqual(load_update_public_keys(update_go), UPDATE_PUBLIC_KEYS)
+
+    def test_verify_sums_signature_rejects_dummy_and_wrong_key(self):
+        sums = b'a' * 64 + b'  elarni_0.7.0-17_amd64.deb\n'
+        good = sign_update_sums(TEST_SEED, sums)
+        verify_sums_signature(sums, good, public_keys=(TEST_PUB_B64,))
+        with self.assertRaises(DraftError):
+            verify_sums_signature(sums, b'signature', public_keys=(TEST_PUB_B64,))
+        with self.assertRaises(DraftError):
+            verify_sums_signature(sums, sign_update_sums(OTHER_SEED, sums), public_keys=(TEST_PUB_B64,))
+        with self.assertRaises(DraftError):
+            verify_sums_signature(sums + b'extra', good, public_keys=(TEST_PUB_B64,))
+        with self.assertRaises(DraftError):
+            verify_sums_signature(b'x' * (64 * 1024 + 1), good, public_keys=(TEST_PUB_B64,))
+
+    def test_parse_apksigner_output_checks_scheme_and_pinned_cert(self):
+        valid = (
+            'Verifies\n'
+            'Verified using v1 scheme (JAR signing): false\n'
+            'Verified using v2 scheme (APK Signature Scheme v2): true\n'
+            'Verified using v3 scheme (APK Signature Scheme v3): true\n'
+            f'Signer #1 certificate SHA-256 digest: {CERT_SHA256}\n'
+        )
+        self.assertEqual(parse_apksigner_output(valid), CERT_SHA256)
+        colon_fp = ':'.join(CERT_SHA256[i:i + 2].upper() for i in range(0, 64, 2))
+        self.assertEqual(parse_apksigner_output(valid, expected_cert_sha256=colon_fp), CERT_SHA256)
+        with self.assertRaises(DraftError):
+            parse_apksigner_output(valid, expected_cert_sha256='b' * 64)
+        v1_only = (
+            'Verifies\n'
+            'Verified using v1 scheme (JAR signing): true\n'
+            'Verified using v2 scheme (APK Signature Scheme v2): false\n'
+            'Verified using v3 scheme (APK Signature Scheme v3): false\n'
+            f'Signer #1 certificate SHA-256 digest: {CERT_SHA256}\n'
+        )
+        with self.assertRaises(DraftError):
+            parse_apksigner_output(v1_only)
+
+    def test_parse_aapt_badging_checks_package_version_and_release_mode(self):
+        good = "package: name='com.elarni' versionCode='17' versionName='0.7.0' platformBuildVersionName='15'\n"
+        self.assertEqual(parse_aapt_badging(good, '0.7.0', '17'),
+                         {'package': 'com.elarni', 'version': '0.7.0', 'build': '17'})
+        with self.assertRaises(DraftError):
+            parse_aapt_badging(good, '0.7.1', '17')
+        with self.assertRaises(DraftError):
+            parse_aapt_badging(good, '0.7.0', '18')
+        with self.assertRaises(DraftError):
+            parse_aapt_badging(good + 'application-debuggable\n', '0.7.0', '17')
+        with self.assertRaises(DraftError):
+            parse_aapt_badging("package: name='com.elarni.debug' versionCode='17' versionName='0.7.0'\n", '0.7.0', '17')
+
+    def test_pubspec_version_parses_repository_pubspec(self):
+        ver, bld = pubspec_version(ROOT / 'pubspec.yaml')
+        self.assertRegex(ver, r'^\d+\.\d+\.\d+$')
+        self.assertRegex(bld, r'^\d+$')
 
 
 class Draft(unittest.TestCase):
@@ -48,18 +206,26 @@ class Draft(unittest.TestCase):
         self.subjects[UNSIGNED] = digest(self.build / UNSIGNED)
         apk(self.draft / SIGNED, {**self.code, 'META-INF/CERT.SF': 'signature', 'META-INF/CERT.RSA': 'key',
                                   'META-INF/MANIFEST.MF': 'digests'})
-        (self.draft / 'Elarni-0.7.0-17.intoto.jsonl').write_text('{}\n')
-        (self.draft / 'SHA256SUMS.sig').write_bytes(b'signature')
+        (self.build / PROVENANCE).write_text('{"predicateType":"https://slsa.dev/provenance/v1"}\n')
+        (self.draft / PROVENANCE).write_bytes((self.build / PROVENANCE).read_bytes())
         # Per file digest: the builds whose provenance GitHub holds for it.
         self.runs = {value: [RUN] for value in self.subjects.values()}
         self.other = dict(self.subjects)
         self.fetched = []
+        self.fetched_provenance = []
+        self.verified_apks = []
+        self.verified_meta = []
+        self.apk_cert_error = None
+        self.apk_meta_error = None
         self.sums()
 
-    def sums(self, skip=()):
+    def sums(self, skip=(), sign_seed=TEST_SEED):
         lines = [f'{digest(path)}  {path.name}' for path in sorted(self.draft.iterdir())
-                 if path.name not in ('SHA256SUMS', 'SHA256SUMS.sig', *skip)]
-        (self.draft / 'SHA256SUMS').write_text('\n'.join(lines) + '\n')
+                 if path.name not in ('SHA256SUMS', 'SHA256SUMS.sig', 'SHA256SUMS.sigstore.json', *skip)]
+        sums_bytes = ('\n'.join(lines) + '\n').encode('utf-8')
+        (self.draft / 'SHA256SUMS').write_bytes(sums_bytes)
+        if sign_seed is not None:
+            (self.draft / 'SHA256SUMS.sig').write_bytes(sign_update_sums(sign_seed, sums_bytes))
 
     def verify(self, path):
         return [{'run': run, 'subjects': self.subjects if run == RUN else self.other}
@@ -69,8 +235,30 @@ class Draft(unittest.TestCase):
         self.fetched.append((run, name, sha256))
         return self.build / UNSIGNED
 
-    def check(self, tag='v0.7.0', commit=COMMIT):
-        return check_draft(self.draft, tag, commit, self.verify, self.unsigned)
+    def provenance(self, run, expected_name):
+        self.fetched_provenance.append((run, expected_name))
+        return self.build / PROVENANCE
+
+    def verify_apk(self, path):
+        self.verified_apks.append(path.name)
+        if self.apk_cert_error:
+            raise DraftError(self.apk_cert_error)
+        return CERT_SHA256
+
+    def verify_apk_meta(self, path, ver, bld):
+        self.verified_meta.append((path.name, ver, bld))
+        if self.apk_meta_error:
+            raise DraftError(self.apk_meta_error)
+        return {'package': 'com.elarni', 'version': ver, 'build': bld}
+
+    def check(self, tag='v0.7.0', commit=COMMIT, public_keys=(TEST_PUB_B64,)):
+        return check_draft(
+            self.draft, tag, commit, self.verify, self.unsigned,
+            public_keys=public_keys,
+            provenance_bundle=self.provenance,
+            verify_apk=self.verify_apk,
+            verify_apk_meta=self.verify_apk_meta,
+        )
 
     def refused(self, text, **arguments):
         with self.assertRaises(DraftError) as raised:
@@ -78,8 +266,13 @@ class Draft(unittest.TestCase):
         self.assertIn(text, str(raised.exception))
 
     def test_one_build_with_every_file_passes(self):
-        self.assertEqual(self.check(), {'run': RUN, 'version': '0.7.0', 'build': '17', 'files': 12})
+        self.assertEqual(self.check(), {
+            'run': RUN, 'version': '0.7.0', 'build': '17', 'files': 12, 'apk_cert_sha256': CERT_SHA256,
+        })
         self.assertEqual(self.fetched, [(RUN, UNSIGNED, self.subjects[UNSIGNED])])
+        self.assertEqual(self.fetched_provenance, [(RUN, PROVENANCE)])
+        self.assertEqual(self.verified_apks, [SIGNED])
+        self.assertEqual(self.verified_meta, [(SIGNED, '0.7.0', '17')])
 
     def test_a_publish_that_stopped_after_its_upload_can_run_again(self):
         (self.draft / 'SHA256SUMS.sigstore.json').write_text('{}')
@@ -108,15 +301,52 @@ class Draft(unittest.TestCase):
         self.sums(skip=['Elarni-0.7.0-17-x86_64.AppImage'])
         self.refused('Elarni-0.7.0-17-x86_64.AppImage is not in SHA256SUMS')
         self.sums()
-        (self.draft / 'Elarni-0.7.0-17.intoto.jsonl').write_text('changed\n')
-        self.refused('Elarni-0.7.0-17.intoto.jsonl does not match SHA256SUMS')
+        (self.draft / PROVENANCE).write_text('changed\n')
+        self.refused(f'{PROVENANCE} does not match SHA256SUMS')
         self.sums()
-        (self.draft / 'Elarni-0.7.0-17.intoto.jsonl').unlink()
-        self.refused('Elarni-0.7.0-17.intoto.jsonl is in SHA256SUMS but not in the draft')
+        (self.draft / PROVENANCE).unlink()
+        self.refused(f'{PROVENANCE} is in SHA256SUMS but not in the draft')
 
-    def test_the_release_key_signature_is_required(self):
+    def test_the_release_key_signature_is_cryptographically_verified(self):
         (self.draft / 'SHA256SUMS.sig').write_bytes(b'')
         self.refused('SHA256SUMS.sig')
+        (self.draft / 'SHA256SUMS.sig').write_bytes(b'signature')
+        self.refused('base64')
+        self.sums(sign_seed=OTHER_SEED)
+        self.refused('Ed25519 verification')
+        # Valid signature for modified SHA256SUMS under wrong key fails, and stale signature fails.
+        self.sums(sign_seed=TEST_SEED)
+        stale_sig = (self.draft / 'SHA256SUMS.sig').read_bytes()
+        (self.draft / 'SHA256SUMS').write_bytes((self.draft / 'SHA256SUMS').read_bytes() + b' ')
+        (self.draft / 'SHA256SUMS.sig').write_bytes(stale_sig)
+        self.refused('Ed25519 verification')
+
+    def test_extra_or_tampered_intoto_provenance_is_refused(self):
+        (self.draft / 'extra.intoto.jsonl').write_text('{}\n')
+        self.sums()
+        self.refused('exactly one provenance bundle')
+        (self.draft / 'extra.intoto.jsonl').unlink()
+        (self.draft / PROVENANCE).write_text('{"tampered":true}\n')
+        self.sums()
+        self.refused('unsigned-candidate-provenance')
+        (self.draft / PROVENANCE).rename(self.draft / 'Elarni-0.7.0-99.intoto.jsonl')
+        self.sums()
+        self.refused('expected \'Elarni-0.7.0-17.intoto.jsonl\'')
+
+    def test_misnamed_updater_packages_are_refused_even_when_digest_matches(self):
+        (self.draft / 'Elarni-0.7.0-17-x86_64.AppImage').rename(self.draft / 'renamed.AppImage')
+        self.sums()
+        self.refused('updater appimage')
+        (self.draft / 'renamed.AppImage').rename(self.draft / 'Elarni-0.7.0-17-x86_64.AppImage')
+        (self.draft / SIGNED).rename(self.draft / 'elarni.apk')
+        self.sums()
+        self.refused('updater apk')
+        (self.draft / 'elarni.apk').rename(self.draft / SIGNED)
+        # Signed MSI without -UNSIGNED still satisfies updater regex.
+        (self.draft / 'Elarni-0.7.0-17-windows-x64-UNSIGNED.msi').rename(
+            self.draft / 'Elarni-0.7.0-17-windows-x64.msi')
+        self.sums()
+        self.assertEqual(self.check()['version'], '0.7.0')
 
     def test_the_tag_names_the_version_that_was_built(self):
         self.refused('v0.7.1', tag='v0.7.1')
@@ -143,6 +373,13 @@ class Draft(unittest.TestCase):
         apk(self.draft / SIGNED, {**without, 'META-INF/CERT.SF': 'signature'})
         self.sums()
         self.refused('lib/arm64-v8a/libxray.so')
+
+    def test_the_signed_apk_signature_and_version_must_verify(self):
+        self.apk_cert_error = 'signed APK certificate SHA-256 mismatch'
+        self.refused('certificate SHA-256 mismatch')
+        self.apk_cert_error = None
+        self.apk_meta_error = 'APK version 0.7.0+16 does not match expected 0.7.0+17'
+        self.refused('does not match expected 0.7.0+17')
 
     def test_the_unsigned_apk_compared_is_the_attested_one(self):
         apk(self.build / UNSIGNED, {**self.code, 'classes.dex': 'other code'})

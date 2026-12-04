@@ -19,6 +19,15 @@ PUBLIC_DIRECTORIES = {'.github', 'Vendor', 'android', 'docs', 'ios', 'bin', 'inc
                       'native', 'scripts', 'test', 'third_party', 'assets'}
 EXCLUDED_PARTS = {'.git', '.build', '.toolchains', '.dart_tool', 'build', 'target',
                   'Evidence', 'artifacts', 'ephemeral', '__pycache__', 'node_modules', '.gradle', '.kotlin'}
+PRIVATE_SUFFIXES = {'.key', '.pem', '.p12', '.pfx', '.jks', '.keystore', '.mobileprovision', '.token'}
+
+
+def root_owned(info):
+    """Normalize tarball entry ownership and permissions so builder UID/GID are never embedded."""
+    info.uid = info.gid = 0
+    info.uname = info.gname = 'root'
+    info.mode &= ~0o022
+    return info
 
 
 def version(root=ROOT):
@@ -76,16 +85,18 @@ def prepare_output(output):
 def source_paths(root=ROOT):
     def permitted(relative):
         return (not relative.is_absolute() and '..' not in relative.parts
-                and not any(part in EXCLUDED_PARTS for part in relative.parts)
+                and not any(part in EXCLUDED_PARTS or part.startswith('.env') for part in relative.parts)
+                and relative.suffix.lower() not in PRIVATE_SUFFIXES
                 and (relative.parts[0] != 'android' or relative.name not in {'local.properties', 'GeneratedPluginRegistrant.java'}
-                     and relative.suffix not in {'.jks', '.keystore', '.apk', '.aab'})
+                     and relative.suffix.lower() not in {'.apk', '.aab'})
                 and (relative.parts[0] != 'ios' or 'xcuserdata' not in relative.parts
-                     and relative.suffix not in {'.mobileprovision', '.p12', '.ipa'})
+                     and relative.suffix.lower() not in {'.ipa'})
                 and (relative.as_posix() in PUBLIC_ROOT_FILES
                      or len(relative.parts) > 1 and relative.parts[0] in PUBLIC_DIRECTORIES))
 
+    # Tracked files only (--cached): untracked local scratch or secret files never enter a source archive.
     entries = subprocess.check_output(
-        ['git', '-C', str(root), 'ls-files', '-z', '--cached', '--others', '--exclude-standard'])
+        ['git', '-C', str(root), 'ls-files', '-z', '--cached'])
     result = []
     for text in sorted(set(os.fsdecode(value) for value in entries.split(b'\0') if value)):
         relative = Path(text)

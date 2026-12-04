@@ -7,6 +7,7 @@ Each check still writes its own .build/check-results report.
 import argparse
 import os
 from pathlib import Path
+import signal
 import subprocess
 import sys
 import tempfile
@@ -27,6 +28,19 @@ COMMANDS = {
     'race': ['sh', 'scripts/check-tests', 'race'],
 }
 QUIET = ('.md', '.txt', 'LICENSE', '.gitignore', '.gitattributes')
+PACKAGED_LINUX_DOCS = ('linux/README.md', 'linux/HEADLESS.md', 'docs/HEADLESS.md')
+
+
+def is_quiet(path):
+    """True only for non-build documentation/ignore files that need no local check."""
+    if path == 'CMakeLists.txt' or path.endswith('/CMakeLists.txt'):
+        return False
+    if path.startswith('windows/') and path.endswith('_LICENSE.txt'):
+        return False
+    if path in PACKAGED_LINUX_DOCS:
+        return False
+    return (path.endswith(QUIET) or path.startswith('docs/')
+            or path.startswith('.') and not path.startswith('.github/'))
 # Go's timing tests (TestRealtimeFlowSkipsDownloadQueues) miss their bounds while other suites load the CPU,
 # so go (about 30 s) runs alone before the rest start.
 ALONE_FIRST = 'go'
@@ -62,9 +76,9 @@ def select(paths):
     for path in paths:
         hits = set()
         if path.startswith(('Vendor/Xray-core/', 'Vendor/libXray/', 'Vendor/quic-go/', 'Vendor/sagernet-quic-go/', 'Vendor/wireguard-go/')) or path in ('go.work', 'go.work.sum'):
-            hits |= {'go', 'windows', 'swift'}
+            hits |= {'go', 'windows', 'swift', 'ios'}
         if path.startswith(('native/', 'Vendor/tun2proxy/', 'Vendor/shadowquic/')) or path in ('Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml'):
-            hits |= {'rust', 'swift'}
+            hits |= {'rust', 'swift', 'ios'}
             # The Go outbound's tests carry traffic through the ShadowQUIC client built from these.
             if path.startswith(('native/elarni-shadowquic/', 'Vendor/shadowquic/')):
                 hits.add('go')
@@ -75,12 +89,20 @@ def select(paths):
         if path.startswith('test/'):
             # The desktop flow also picks the windows_*.png codes from its file dialog.
             desktop = path.startswith('test/windows_proxy') or path.startswith('test/windows_') and path.endswith('.png')
-            hits |= {'flutter', 'windows'} if desktop else {'flutter'}
+            if desktop:
+                hits |= {'flutter', 'windows'}
+            elif path.endswith('_test.dart') or path.startswith('test/support/'):
+                hits.add('flutter')
         # The iPhone app links the macOS sources (ios/Elarni/*/Shared); the macOS suites compile nothing of ios/.
+        # test/l10n_test.dart validates Apple localization catalogs and MainMenu strings/XIB.
         if path.startswith('macos/'):
             hits |= {'swift', 'ios'}
+            if path.endswith(('.xcstrings', '.strings', '.xib')):
+                hits.add('flutter')
         if path.startswith('ios/'):
             hits.add('ios')
+            if path.endswith(('.xcstrings', '.strings')):
+                hits.add('flutter')
         if path == 'scripts/check-tests':
             hits |= {'go', 'rust', 'flutter', 'swift'}
         elif path == 'scripts/check-windows':
@@ -91,7 +113,7 @@ def select(paths):
         hits -= {'windows'} if sys.platform == 'darwin' else {'swift', 'ios'}
         if hits:
             selected |= hits
-        elif not (path.endswith(QUIET) or path.startswith('docs/') or path.startswith('.') and not path.startswith('.github/')):
+        elif not is_quiet(path):
             unmapped.append(path)
     # CI's static checks (rustfmt, clippy, gofmt) run only on Linux.
     if sys.platform.startswith('linux') and selected & {'go', 'rust'}:
@@ -101,8 +123,8 @@ def select(paths):
 
 # The jobs of .github/workflows/checks.yml, and the ones a change inside a platform's own folder needs. Its own build
 # is not all: the Flutter suite reads the Android, iPhone and macOS translations (test/l10n_test.dart), the script
-# tests name files of each folder in the source package, the iPhone app links macOS sources, and the Linux build
-# installs two license files from windows/. Any other code runs every job.
+# tests name files of each folder in the source package, the iPhone app links macOS sources, and both the Linux and
+# macOS builds install license files from windows/. Any other code runs every job.
 CI_JOBS = ('linux', 'windows', 'macos', 'macos-release', 'apple')
 PLATFORM_JOBS = {'android/': {'linux'}, 'ios/': {'macos', 'apple'}, 'macos/': {'macos', 'macos-release', 'apple'},
                  'windows/': {'linux', 'windows'}, 'linux/': {'linux'}}
@@ -111,8 +133,14 @@ PLATFORM_JOBS = {'android/': {'linux'}, 'ios/': {'macos', 'apple'}, 'macos/': {'
 def ci_jobs(paths, every):
     jobs = set()
     for path in paths:
+        if path in PACKAGED_LINUX_DOCS:
+            jobs |= set(CI_JOBS) if every else {'linux'}
+            continue
         # Documentation, as the workflow has always told it from code.
         if path.endswith('.md') or path.startswith('docs/') or path == 'LICENSE':
+            continue
+        if path.startswith('windows/') and path.endswith('_LICENSE.txt'):
+            jobs |= set(CI_JOBS) if every else {'linux', 'windows', 'macos-release'}
             continue
         own = next((needed for folder, needed in PLATFORM_JOBS.items() if path.startswith(folder)), None)
         jobs |= set(CI_JOBS) if every or own is None else own
@@ -161,6 +189,41 @@ def main():
         return run(selected, unmapped)
 
 
+def _terminate_pending(pending):
+    if not pending:
+        return
+    for process, _log, _began in pending.values():
+        if process.poll() is not None:
+            continue
+        if os.name == 'nt':
+            try:
+                process.send_signal(signal.CTRL_BREAK_EVENT)
+            except OSError:
+                process.terminate()
+        else:
+            try:
+                os.killpg(process.pid, signal.SIGTERM)
+            except ProcessLookupError:
+                pass
+    deadline = time.monotonic() + 5.0
+    for process, log, _began in pending.values():
+        remaining = max(0.0, deadline - time.monotonic())
+        try:
+            process.wait(timeout=remaining)
+        except subprocess.TimeoutExpired:
+            if os.name == 'nt':
+                process.kill()
+            else:
+                try:
+                    os.killpg(process.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+            process.wait()
+        finally:
+            log.close()
+    pending.clear()
+
+
 def run(selected, unmapped):
     environment = dict(os.environ, ELARNI_FLUTTER_REPORTER='failures-only', CARGO_TERM_QUIET='true')
     environment.pop('ELARNI_CHECK_REPORT', None)
@@ -169,31 +232,59 @@ def run(selected, unmapped):
     after = AFTER if cap is not None and cap < ROOMY else {}
     waiting, pending = list(selected), {}
     failed = []
-    while waiting or pending:
-        for name in list(waiting):
-            if any(other in waiting or other in pending for other in after.get(name, ())):
-                continue
-            if name == ALONE_FIRST or (ALONE_FIRST not in waiting and ALONE_FIRST not in pending):
-                waiting.remove(name)
-                log = tempfile.TemporaryFile()
-                pending[name] = (subprocess.Popen(COMMANDS[name], cwd=root, env=environment, stdout=log, stderr=subprocess.STDOUT), log, time.monotonic())
-        for name, (process, log, began) in list(pending.items()):
-            code = process.poll()
-            if code is None:
-                continue
-            del pending[name]
-            log.seek(0)
-            output = log.read().decode(errors='replace')
-            report = next((line.split(': ', 1)[1] for line in output.splitlines() if line.startswith('Check report: ')), '')
-            print(f"{'PASS' if code == 0 else 'FAIL'} {name} {time.monotonic() - began:.0f}s {report}".rstrip(), flush=True)
-            # A check that passed only on its retry says so on a FLAKY line.
-            for line in output.splitlines():
-                if line.startswith('FLAKY '):
-                    print(line, flush=True)
-            if code:
-                failed.append(name)
-                print(tail(output), flush=True)
-        time.sleep(.2)
+    interrupted_signal = None
+
+    def handle_signal(number, _frame):
+        nonlocal interrupted_signal
+        interrupted_signal = number
+        raise KeyboardInterrupt
+
+    signals = [signal.SIGINT, signal.SIGTERM]
+    if os.name == 'nt':
+        signals.append(signal.SIGBREAK)
+    handlers = {number: signal.signal(number, handle_signal) for number in signals}
+    try:
+        while waiting or pending:
+            for name in list(waiting):
+                if any(other in waiting or other in pending for other in after.get(name, ())):
+                    continue
+                if name == ALONE_FIRST or (ALONE_FIRST not in waiting and ALONE_FIRST not in pending):
+                    waiting.remove(name)
+                    log = tempfile.TemporaryFile()
+                    pending[name] = (
+                        subprocess.Popen(
+                            COMMANDS[name], cwd=root, env=environment, stdout=log, stderr=subprocess.STDOUT,
+                            start_new_session=os.name != 'nt',
+                            creationflags=subprocess.CREATE_NEW_PROCESS_GROUP if os.name == 'nt' else 0,
+                        ),
+                        log, time.monotonic(),
+                    )
+            for name, (process, log, began) in list(pending.items()):
+                code = process.poll()
+                if code is None:
+                    continue
+                del pending[name]
+                try:
+                    log.seek(0)
+                    output = log.read().decode(errors='replace')
+                finally:
+                    log.close()
+                report = next((line.split(': ', 1)[1] for line in output.splitlines() if line.startswith('Check report: ')), '')
+                print(f"{'PASS' if code == 0 else 'FAIL'} {name} {time.monotonic() - began:.0f}s {report}".rstrip(), flush=True)
+                # A check that passed only on its retry says so on a FLAKY line.
+                for line in output.splitlines():
+                    if line.startswith('FLAKY '):
+                        print(line, flush=True)
+                if code:
+                    failed.append(name)
+                    print(tail(output), flush=True)
+            time.sleep(.2)
+    except KeyboardInterrupt:
+        return 128 + (interrupted_signal or signal.SIGINT)
+    finally:
+        _terminate_pending(pending)
+        for number, handler in handlers.items():
+            signal.signal(number, handler)
     print(f"{'FAILED: ' + ' '.join(failed) if failed else 'All passed'} in {time.monotonic() - started:.0f}s")
     if unmapped:
         print('UNCHECKED: only CI covers ' + ', '.join(unmapped))

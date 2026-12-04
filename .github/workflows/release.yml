@@ -24,22 +24,42 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  ref-guard:
+    name: require main branch
+    if: github.ref != 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    steps:
+      - run: |
+          echo "REFUSED: release workflow may only run on refs/heads/main (got $GITHUB_REF)" >&2
+          exit 1
+
   checked:
     name: commit passed its checks
-    if: inputs.stage == 'build'
+    if: inputs.stage == 'build' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-24.04
     permissions:
       checks: read
+      actions: read
     steps:
-      - name: Require a successful "checks passed" on the selected commit
-        # A release must never be built from a commit whose checks are red, cancelled or never ran.
+      - name: Require a successful full "checks passed" on the selected commit
+        # A release must never be built from a feature branch or from a partial PR run that skipped platforms.
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          conclusion=$(gh api "repos/$GITHUB_REPOSITORY/commits/$GITHUB_SHA/check-runs?check_name=checks%20passed" \
-            --jq '[.check_runs[] | select(.status == "completed")] | sort_by(.completed_at) | last | .conclusion // "missing"')
-          echo "checks passed on $GITHUB_SHA: $conclusion"
-          test "$conclusion" = success
+          set -eu
+          test "$GITHUB_REF" = refs/heads/main
+          runs=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/checks.yml/runs?head_sha=$GITHUB_SHA&status=completed&per_page=100" \
+            --jq '[.workflow_runs[] | select(.conclusion == "success" and ((.event == "push" and .head_branch == "main") or .event == "workflow_dispatch"))] | sort_by(.updated_at) | reverse | .[].id')
+          for run_id in $runs; do
+            conclusion=$(gh api --paginate "repos/$GITHUB_REPOSITORY/actions/runs/$run_id/jobs?per_page=100" \
+              --jq '[.jobs[] | select(.name == "checks passed")] | last | .conclusion // "missing"')
+            if [ "$conclusion" = success ]; then
+              echo "full checks passed on $GITHUB_SHA (run $run_id)"
+              exit 0
+            fi
+          done
+          echo "REFUSED: no successful full Development checks run (push on main or workflow_dispatch) for $GITHUB_SHA" >&2
+          exit 1
 
   linux:
     name: linux and android
@@ -69,6 +89,9 @@ jobs:
             python scripts/build-android-native
             android/gradlew -p android :app:assembleRelease --no-daemon --console=plain
             mkdir -p .build/android-release && cp android/app/build/outputs/apk/release/*.apk .build/android-release/
+            for apk in .build/android-release/*.apk; do
+              python3 scripts/release_draft.py --check-apk-version "$apk" --pubspec pubspec.yaml
+            done
             cp -r .build/release-candidate .build/release-source .build/release-dependencies .build/android-release /out/'
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -163,13 +186,13 @@ jobs:
           retention-days: 30
 
   publish:
-    if: inputs.stage == 'publish'
+    if: inputs.stage == 'publish' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-24.04
     permissions:
       contents: write
       id-token: write
       attestations: read
-      # The unsigned APK of the build, which the signed one is compared with.
+      # The unsigned APK and provenance bundle of the build.
       actions: read
     env:
       GH_TOKEN: ${{ github.token }}
@@ -179,23 +202,32 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-          sparse-checkout: scripts
+          sparse-checkout: |
+            scripts
+            Vendor/libXray/update/update.go
+            pubspec.yaml
+          sparse-checkout-cone-mode: false
       - name: Download the draft
         id: draft
         run: |
-          set -e
+          set -eu
+          test "$GITHUB_REF" = refs/heads/main
           test "$(gh release view "$TAG" --json isDraft --jq .isDraft)" = true
-          echo "commit=$(gh release view "$TAG" --json targetCommitish --jq .targetCommitish)" >> "$GITHUB_OUTPUT"
+          commit=$(gh release view "$TAG" --json targetCommitish --jq .targetCommitish)
+          status=$(gh api "repos/$GITHUB_REPOSITORY/compare/$commit...main" --jq .status)
+          test "$status" = identical -o "$status" = ahead
+          echo "commit=$commit" >> "$GITHUB_OUTPUT"
           gh release download "$TAG" --dir dist
       - name: Check that the draft is one build's whole set of files
-        # scripts/release_draft.py: every file is in SHA256SUMS; every package has provenance from this workflow at
-        # the draft's commit and from one run; nothing that run attested is left out; the tag names the version it
-        # built. The signed APK differs from the attested unsigned one by its signature, so it is compared entry by
-        # entry with the run's unsigned APK. SHA256SUMS.sig is the release key's signature, which installed builds
-        # need to update themselves.
+        # scripts/release_draft.py: SHA256SUMS.sig verifies cryptographically against the pinned Ed25519 key in
+        # Vendor/libXray/update/update.go; every file is in SHA256SUMS; every package has provenance from this
+        # workflow at the draft's commit and from one run; updater filenames match update.go's regexes and the tag;
+        # exactly one .intoto.jsonl matches unsigned-candidate-provenance; and the signed APK passes apksigner
+        # v2/v3 verification, matches versionName/versionCode, and holds the unsigned APK's entries byte for byte.
         env:
           COMMIT: ${{ steps.draft.outputs.commit }}
-        run: python3 scripts/release_draft.py dist --repo "$GH_REPO" --tag "$TAG" --commit "$COMMIT"
+          ELARNI_APK_CERT_SHA256: ${{ vars.ELARNI_APK_CERT_SHA256 }}
+        run: python3 scripts/release_draft.py dist --repo "$GH_REPO" --tag "$TAG" --commit "$COMMIT" --update-go Vendor/libXray/update/update.go
       - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
       - name: Sign SHA256SUMS
         # Keyless: the signature names this workflow; check it with cosign verify-blob (docs/RELEASING.md).

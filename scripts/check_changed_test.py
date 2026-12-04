@@ -2,6 +2,7 @@
 import os
 from pathlib import Path
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -67,16 +68,16 @@ class CheckChangedSelection(unittest.TestCase):
     def test_untracked_and_deleted_files_select_their_checks(self):
         self.write('Vendor/Xray-core/proxy/new.go')
         (self.root / 'native/elarni-domain/src/lib.rs').unlink()
-        self.assertEqual(self.selection()[0], sorted(['go', 'rust', 'windows'] + LINT) if DESKTOP else ['go', 'rust', 'swift'])
+        self.assertEqual(self.selection()[0], sorted(['go', 'rust', 'windows'] + LINT) if DESKTOP else ['go', 'ios', 'rust', 'swift'])
 
     def test_the_wireguard_go_fork_runs_the_go_checks(self):
         self.write('Vendor/wireguard-go/device/send.go')
-        self.assertEqual(self.selection()[0], sorted(['go', 'windows'] + LINT) if DESKTOP else ['go', 'swift'])
+        self.assertEqual(self.selection()[0], sorted(['go', 'windows'] + LINT) if DESKTOP else ['go', 'ios', 'swift'])
 
     def test_the_quic_go_forks_run_the_go_checks(self):
         for fork in ('quic-go', 'sagernet-quic-go'):
             self.write(f'Vendor/{fork}/flow_controller_connection.go')
-            self.assertEqual(self.selection()[0], sorted(['go', 'windows'] + LINT) if DESKTOP else ['go', 'swift'])
+            self.assertEqual(self.selection()[0], sorted(['go', 'windows'] + LINT) if DESKTOP else ['go', 'ios', 'swift'])
 
     def test_documentation_only_runs_nothing(self):
         self.write('README.md', 'changed\n')
@@ -97,13 +98,79 @@ class CheckChangedSelection(unittest.TestCase):
     def test_scripts_and_tun2proxy_map_to_their_own_checks(self):
         self.write('scripts/release_support.py')
         self.write('Vendor/tun2proxy/src/lib.rs')
-        self.assertEqual(self.selection()[0], sorted(['rust', 'scripts'] + LINT) if DESKTOP else ['rust', 'scripts', 'swift'])
+        self.assertEqual(self.selection()[0], sorted(['rust', 'scripts'] + LINT) if DESKTOP else ['ios', 'rust', 'scripts', 'swift'])
 
     def test_the_shadowquic_client_runs_the_go_checks_that_start_it(self):
         for path in ('Vendor/shadowquic/shadowquic/src/lib.rs', 'native/elarni-shadowquic/src/lib.rs'):
             self.write(path)
-            self.assertEqual(self.selection()[0], sorted(['go', 'rust', 'windows'] + LINT) if DESKTOP else ['go', 'rust', 'swift'], path)
+            self.assertEqual(self.selection()[0], sorted(['go', 'rust', 'windows'] + LINT) if DESKTOP else ['go', 'ios', 'rust', 'swift'], path)
             (self.root / path).unlink()
+
+    def test_cmakelists_and_non_test_dart_files_under_test_are_unmapped_not_quiet_or_green(self):
+        for path in ('windows/CMakeLists.txt', 'linux/runner/CMakeLists.txt',
+                     'test/linux_desktop_host_test.cc', 'test/windows_vpn_features.dart'):
+            with self.subTest(path=path):
+                self.write(path)
+                selected, notes = self.selection()
+                self.assertEqual(selected, [], path)
+                self.assertIn(path, notes)
+                (self.root / path).unlink()
+
+    def test_apple_localization_edits_select_flutter_l10n_checks(self):
+        self.write('ios/Elarni/Elarni/Localizable.xcstrings')
+        selected, _ = self.selection()
+        self.assertEqual(selected, ['flutter', 'ios'] if MAC else ['flutter'])
+        (self.root / 'ios/Elarni/Elarni/Localizable.xcstrings').unlink()
+        self.write('macos/Runner/ru.lproj/MainMenu.strings')
+        selected, _ = self.selection()
+        self.assertEqual(selected, ['flutter', 'ios', 'swift'] if MAC else ['flutter'])
+
+    @unittest.skipIf(os.name == 'nt', 'POSIX process-group SIGTERM cleanup test')
+    def test_sigterm_terminates_running_child_process_groups(self):
+        # Child spawns a grandchild process in the same process group and records its PID.
+        (self.root / 'scripts/check-tests').write_text(
+            '#!/bin/sh\n'
+            'sleep 60 &\n'
+            'echo $! > grandchild.pid\n'
+            'touch child.ready\n'
+            'wait\n'
+        )
+        (self.root / 'scripts/check-windows').write_text('raise SystemExit(0)\n')
+        self.git('add', '-A')
+        self.git('commit', '-qm', 'fake slow check')
+        self.write('lib/app.dart', 'changed\n')
+        proc = subprocess.Popen([sys.executable, str(self.root / 'scripts/check-changed')],
+                                cwd=self.root, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        grandchild_pid = None
+        try:
+            deadline = time.monotonic() + 10
+            while not (self.root / 'child.ready').exists() and time.monotonic() < deadline:
+                time.sleep(0.05)
+            self.assertTrue((self.root / 'child.ready').exists(), 'child did not start')
+            grandchild_pid = int((self.root / 'grandchild.pid').read_text().strip())
+            proc.send_signal(signal.SIGTERM)
+            proc.communicate(timeout=15)
+            self.assertNotEqual(proc.returncode, 0)
+            # Grandchild in the child's process group must also be terminated.
+            dead_by = time.monotonic() + 5
+            alive = True
+            while time.monotonic() < dead_by:
+                try:
+                    os.kill(grandchild_pid, 0)
+                except ProcessLookupError:
+                    alive = False
+                    break
+                time.sleep(0.05)
+            self.assertFalse(alive, f'grandchild pid {grandchild_pid} survived SIGTERM')
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.communicate()
+            if grandchild_pid is not None:
+                try:
+                    os.kill(grandchild_pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
 
     def test_an_iphone_source_builds_the_iphone_app_and_not_the_mac_suites(self):
         # The macOS suites compile nothing under ios/, so they cannot stand for a check of it.
@@ -213,6 +280,7 @@ class CheckChangedSelection(unittest.TestCase):
             '#!/bin/sh\necho "$ELARNI_CHECK_SLOT" > "$1.slot"\nn=0\n'
             'while [ $n -lt 50 ] && [ $(ls *.slot | wc -l) -lt 2 ]; do n=$((n+1)); sleep 0.1; done\n'
             '[ $(ls *.slot | wc -l) -ge 2 ]\n')
+        (self.root / 'scripts/check-ios').write_text('#!/bin/sh\necho "$ELARNI_CHECK_SLOT" > ios.slot\n')
         (self.root / 'scripts/check-windows').write_text('raise SystemExit(0)\n')
         self.git('add', '-A')
         self.git('commit', '-qm', 'fake checks')
@@ -279,10 +347,14 @@ class CIJobSelection(unittest.TestCase):
 
     def test_a_windows_runner_change_runs_windows_and_the_linux_build_that_installs_its_license_files(self):
         self.assertEqual(self.jobs('windows/runner/main.cpp'), 'linux windows')
-        self.assertEqual(self.jobs('windows/GOZXING_LICENSE.txt'), 'linux windows')
+        self.assertEqual(self.jobs('windows/GOZXING_LICENSE.txt'), 'linux windows macos-release')
+        self.assertEqual(self.jobs('windows/XERRORS_LICENSE.txt'), 'linux windows macos-release')
 
     def test_a_linux_runner_change_runs_only_linux(self):
         self.assertEqual(self.jobs('linux/runner/my_application.cc'), 'linux')
+        self.assertEqual(self.jobs('linux/README.md'), 'linux')
+        self.assertEqual(self.jobs('linux/HEADLESS.md'), 'linux')
+        self.assertEqual(self.jobs('docs/HEADLESS.md'), 'linux')
 
     def test_platform_changes_add_up_and_one_shared_file_runs_every_job(self):
         self.assertEqual(self.jobs('android/app/build.gradle.kts', 'ios/Elarni/Elarni/Info.plist'), 'linux macos apple')

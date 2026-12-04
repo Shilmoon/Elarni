@@ -2,6 +2,7 @@
 import importlib.machinery
 import importlib.util
 from pathlib import Path
+import tempfile
 import unittest
 
 SCRIPT = Path(__file__).with_name('native-build')
@@ -50,6 +51,22 @@ class EnvironmentReuse(unittest.TestCase):
         self.assertNotEqual(first, second)
         identity, _ = native_build.environment_identity(dict(BASE, CARGO_REGISTRY_TOKEN='secret-value'))
         self.assertNotIn('secret-value', repr(identity))
+
+    def test_shadowquic_vendor_edits_invalidate_rust_fingerprint(self):
+        self.assertIn('Vendor/shadowquic', native_build.TREES['rust'])
+        with tempfile.TemporaryDirectory(prefix='elarni-native-fp-') as temporary:
+            root = Path(temporary)
+            for rel in (*native_build.FILES['rust'], 'scripts/native-build',
+                        'native/elarni-shadowquic/src/lib.rs', 'Vendor/tun2proxy/src/lib.rs',
+                        'Vendor/shadowquic/shadowquic/src/lib.rs'):
+                path = root / rel
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text('v1\n')
+            before = native_build.fingerprint(root, 'rust', 'test-id')
+            (root / 'Vendor/shadowquic/shadowquic/src/lib.rs').write_text('v2\n')
+            after = native_build.fingerprint(root, 'rust', 'test-id')
+            self.assertIsNotNone(before)
+            self.assertNotEqual(before, after)
 
 
 if __name__ == '__main__':
