@@ -68,13 +68,24 @@ object UpdateCheck {
     private var retryAt = 0L
     private val lock = Mutex()
     private val work = Mutex()
-    /** Tests may override staging directory, clock, and failed-version persistence without an Android Application. */
+    /** Tests may override staging directory, legacy cache directory, clock, and failed-version persistence without an Android Application. */
     @Volatile internal var directoryOverride: File? = null
+    @Volatile internal var legacyDirectoryOverride: File? = null
     @Volatile internal var clock: () -> Long = { System.currentTimeMillis() }
     @Volatile internal var readFailedVersion: () -> String = { prefs(ElarniApplication.instance).getString(FAILED, "") ?: "" }
+    private val legacyCleaned = java.util.concurrent.atomic.AtomicBoolean(false)
     private val directory get() = directoryOverride ?: File(ElarniApplication.instance.filesDir, "update")
     // The release key decided, or the release has no APK: asking again gets the same answer.
     private val refusals = setOf("update_unsigned", "update_signature_invalid", "update_invalid", "update_package_missing", "update_not_newer", "update_checksum_mismatch")
+
+    /** Deletes legacy APKs staged under `cacheDir/update` before staging moved to `filesDir/update` (once per process). */
+    internal fun cleanupLegacyCache(context: Context? = null) {
+        if (!legacyCleaned.compareAndSet(false, true)) return
+        val legacy = legacyDirectoryOverride ?: runCatching {
+            File((context ?: ElarniApplication.instance).cacheDir, "update")
+        }.getOrNull() ?: return
+        runCatching { if (legacy.exists()) legacy.deleteRecursively() }
+    }
 
     internal fun resetForTest() {
         available.value = null
@@ -87,6 +98,7 @@ object UpdateCheck {
         refused = ""
         retryAt = 0L
         clock = { System.currentTimeMillis() }
+        legacyCleaned.set(false)
     }
 
     internal fun setStagedForTest(file: File?) {
@@ -96,6 +108,7 @@ object UpdateCheck {
 
     // A debug build's name ends in -dev, which marks the build type, not a pre-release.
     suspend fun refresh(feed: String, version: String = BuildConfig.VERSION_NAME.substringBefore('-')) = lock.withLock {
+        withContext(Dispatchers.IO) { cleanupLegacyCache() }
         if (feed.isEmpty()) {
             checked = null
             releaseFeed = null
@@ -338,13 +351,36 @@ object UpdateCheck {
 class UpdateReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
         if (intent.action == Intent.ACTION_MY_PACKAGE_REPLACED) {
-            // Check without consuming so a durable handoff via JobScheduler still sees the marker if goAsync() times out.
+            // Check without consuming so a durable handoff still sees the marker if goAsync() times out.
             if (!UpdateCheck.hasPendingReconnect(context)) return
             val app = context.applicationContext as ElarniApplication
-            // Android lets this broadcast start the VPN's foreground service from the background.
-            dispatchAsync(app.repository.scope, handoff = {
-                BroadcastWorkJobService.schedule(app, BroadcastWorkJobService.JOB_UPDATE_RECONNECT, BroadcastWorkJobService.WORK_UPDATE_RECONNECT)
-            }) {
+            val xrayTunEnabled = java.util.concurrent.atomic.AtomicBoolean(true)
+            val hasSelection = java.util.concurrent.atomic.AtomicBoolean(false)
+            // Android lets this broadcast start the VPN/local-proxy foreground service from the background.
+            dispatchAsync(
+                app.repository.scope,
+                handoff = {
+                    handoffConnectWork(
+                        app = app,
+                        action = ACTION_CONNECT,
+                        xrayTunEnabled = xrayTunEnabled.get(),
+                        hasSelection = hasSelection.get(),
+                        jobId = BroadcastWorkJobService.JOB_UPDATE_RECONNECT,
+                        workKind = BroadcastWorkJobService.WORK_UPDATE_RECONNECT
+                    )
+                },
+                prepare = {
+                    app.repository.awaitReady()
+                    if (!UpdateCheck.hasPendingReconnect(app)) {
+                        false
+                    } else {
+                        val catalog = Catalog(app.repository.state.value.catalog)
+                        xrayTunEnabled.set(catalog.settings.optBoolean("xrayTunEnabled", true))
+                        hasSelection.set(catalog.selected.isNotEmpty())
+                        true
+                    }
+                }
+            ) {
                 UpdateCheck.reconnectAfterUpdate(app)
             }
             return

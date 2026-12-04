@@ -758,15 +758,17 @@ final class NativeXrayCore: XrayCore, @unchecked Sendable {
   }
 
   func stop() async throws {
-    // Fence and drain any queued or in-flight moveOpenedConnections pass before stopping the core
-    // so rapid stop/start cannot execute a stale pass against the next tunnel session.
+    // Fence and drain any queued or in-flight moveOpenedConnections pass (bounded) before stopping the core,
+    // and only clear running/started after stopXray succeeds so a failed stop preserves observable running state.
+    let wasRunning = lock.withLock { running }
+    try await moveOpened.stopQuiescing(wasRunning: wasRunning) {
+      _ = try await ProviderLifecycleRuntime.runBlocking {
+        try self.invoke(method: "stopXray", payload: [:])
+      }
+    }
     lock.withLock {
       running = false
       started = nil
-    }
-    await moveOpened.invalidateAndQuiesce()
-    _ = try await ProviderLifecycleRuntime.runBlocking {
-      try self.invoke(method: "stopXray", payload: [:])
     }
   }
 

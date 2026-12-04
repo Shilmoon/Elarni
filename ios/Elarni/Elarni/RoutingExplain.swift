@@ -259,11 +259,11 @@ struct RoutingNetworkRoutes: Hashable, Sendable {
   /// Effective tunnel routes matching TunnelSettingsFactory: discovery exclusions (unless
   /// includeAllNetworks keeps everything inside), hide-icon exclusions, and FakeDNS/DNS pools.
   var payload: [String: Any] {
-    let routesIPv6 = included.contains { $0.contains(":") }
+    let routesIPv6 = TunnelSettingsFactory.routesIPv6(includedRoutes: included)
     let effectiveIncluded = includeAll
       ? ["0.0.0.0/0", "::/0"]
       : included + Self.requiredV4 + (routesIPv6 ? Self.requiredV6 : [])
-    var effectiveExcluded = TunnelSettingsFactory.protectedExclusions(excluded, routesIPv6: includeAll || routesIPv6)
+    var effectiveExcluded = TunnelSettingsFactory.protectedExclusions(excluded, routesIPv6: routesIPv6)
     if !includeAll { effectiveExcluded += Self.discoveryRoutes }
     if hideVPNIcon { effectiveExcluded += Self.hideVPNIconRoutes }
     return ["included": effectiveIncluded, "excluded": effectiveExcluded, "includeAll": includeAll]

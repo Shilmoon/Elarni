@@ -204,4 +204,26 @@ final class RoutingExplainTests: XCTestCase {
     let routed = ServerNode(raw: ["id": "n2", "name": "Config", "format": "xrayProfile", "serverRouting": true], subscriptionID: "s1")
     XCTAssertTrue(routed.serverRouting)
   }
+
+  func testKillSwitchWithIPv4OnlyIncludedRoutesMatchesTunnelSettingsFactoryIPv6Protection() {
+    var ipv4Only = IOSTunnelSettings()
+    ipv4Only.includeAllNetworks = true
+    ipv4Only.includedRoutes = ["10.0.0.0/8"]
+    ipv4Only.excludedRoutes = ["198.18.0.0/15", "fc00::/7"]
+    XCTAssertFalse(TunnelSettingsFactory.routesIPv6(includedRoutes: ipv4Only.includedRoutes))
+    XCTAssertEqual(TunnelSettingsFactory.dnsServers(includedRoutes: ipv4Only.includedRoutes), ["198.18.0.1"])
+    let ipv4Payload = RoutingNetworkRoutes(ipv4Only).payload
+    let ipv4Excluded = (ipv4Payload["excluded"] as? [String]) ?? []
+    XCTAssertFalse(ipv4Excluded.contains("198.18.0.0/15"), "IPv4 FakeDNS/DNS must stay protected")
+    XCTAssertTrue(ipv4Excluded.contains("fc00::/7"), "IPv6 exclusions must not claim IPv6 protection when includedRoutes is IPv4-only")
+
+    var dualStack = ipv4Only
+    dualStack.includedRoutes = ["10.0.0.0/8", "::/0"]
+    XCTAssertTrue(TunnelSettingsFactory.routesIPv6(includedRoutes: dualStack.includedRoutes))
+    XCTAssertEqual(TunnelSettingsFactory.dnsServers(includedRoutes: dualStack.includedRoutes), ["198.18.0.1", "2001:2::1"])
+    let dualPayload = RoutingNetworkRoutes(dualStack).payload
+    let dualExcluded = (dualPayload["excluded"] as? [String]) ?? []
+    XCTAssertFalse(dualExcluded.contains("fc00::/7"), "IPv6 FakeDNS must be protected when IPv6 is routed")
+    XCTAssertTrue(dualExcluded.contains("fd00::/8"), "Non-overlapping ULA remainder must stay excluded")
+  }
 }

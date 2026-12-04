@@ -313,7 +313,7 @@ class WiFiWatch : BroadcastReceiver() {
             else @Suppress("DEPRECATION") intent.getParcelableExtra(ConnectivityManager.EXTRA_NETWORK)
         }.getOrNull()
         dispatchAsync(app.repository.scope, handoff = {
-            BroadcastWorkJobService.scheduleWiFiArm(app, check = isCheck)
+            BroadcastWorkJobService.scheduleWiFiArm(app, check = isCheck, callbackNetworkHandle = callbackNetwork?.networkHandle)
         }) { WiFiRule.arm(app, check = isCheck, callbackNetwork = callbackNetwork) }
     }
 }

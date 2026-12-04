@@ -967,9 +967,8 @@ final class IOSAppModel {
     // Compile before asking iOS to start the provider, including unsupported-rule checks.
     _ = try compile(try store.outbound(nodeID: nodeID), routes: try store.routing.previewRoutes(subscriptionID: source), preference: preference, port: settings.socksPort)
     let format = OutboundFormat(rawValue: try store.outboundFormat(secretRef: ref))
-    let routesIPv6 = settings.includedRoutes.contains { $0.contains(":") }
     let plan = TunnelPlan(schemaVersion: 1, secretRef: ref, socksPort: UInt16(settings.socksPort), mtu: 1500,
-      dnsServers: routesIPv6 ? ["198.18.0.1", "2001:2::1"] : ["198.18.0.1"], controlledRoutes: [], staticHosts: [:],
+      dnsServers: TunnelSettingsFactory.dnsServers(includedRoutes: settings.includedRoutes), controlledRoutes: [], staticHosts: [:],
       outboundFormat: format, fallbackAction: .proxy,
       routingRevision: routes?.name, routingDigest: routes?.digest, assetRevision: routes?.assetRevision,
       backend: .nativeTun2Proxy, settings: try settings.runtime(nodePreference: preference),

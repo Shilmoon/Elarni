@@ -16,6 +16,8 @@ import android.os.PowerManager
 import android.os.SystemClock
 import android.view.View
 import android.widget.RemoteViews
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -104,24 +106,40 @@ fun connectsWithoutApp(context: Context, catalog: Catalog) =
     connectsWithoutApp(catalog.selected, catalog.settings.optBoolean("xrayTunEnabled", true), vpnConsented(context))
 
 /**
- * Runs broadcast [work] on [scope] while holding `PendingResult` for at most [maxWaitMs].
+ * Runs broadcast [work] on [scope] while holding `PendingResult` across any optional [prepare]
+ * phase (such as cold-start catalog loading and key verification) and then for at most [maxWaitMs].
  * Fast operations complete and finish immediately. If [work] is still running at [maxWaitMs]
  * (e.g., waiting on a 60 s recovery round holding `Repository.mutex`), [handoff] transfers the
- * operation to durable execution (`BroadcastWorkJobService` via `JobScheduler`) BEFORE [finish]
- * runs, cancelling the timed-out inline attempt once handed off so work is neither lost nor
- * duplicated. If [handoff] returns false, the inline coroutine remains running as best-effort
- * fallback while [finish] still runs to prevent a broadcast ANR.
+ * operation to durable execution BEFORE [finish] runs, cancelling the timed-out inline attempt
+ * once handed off so work is neither lost nor duplicated. If [handoff] returns false, the inline
+ * coroutine remains running as best-effort fallback while [finish] still runs to prevent ANR.
  */
 internal fun dispatchBounded(
     scope: CoroutineScope,
     maxWaitMs: Long,
     finish: () -> Unit,
     handoff: () -> Boolean = { false },
+    prepare: (suspend () -> Boolean)? = null,
     work: suspend () -> Unit
 ): Job {
+    val prepared = CompletableDeferred<Boolean>()
+    if (prepare == null) prepared.complete(true)
     val completed = java.util.concurrent.atomic.AtomicBoolean(false)
     val job = scope.launch {
         try {
+            if (prepare != null) {
+                val proceed = try {
+                    prepare()
+                } catch (cancelled: CancellationException) {
+                    prepared.complete(false)
+                    throw cancelled
+                } catch (error: Throwable) {
+                    prepared.complete(false)
+                    throw error
+                }
+                prepared.complete(proceed)
+                if (!proceed) return@launch
+            }
             work()
         } finally {
             completed.set(true)
@@ -129,10 +147,13 @@ internal fun dispatchBounded(
     }
     scope.launch {
         try {
-            withTimeoutOrNull(maxWaitMs) { job.join() }
-            if (!completed.get() && job.isActive) {
-                val handedOff = runCatching { handoff() }.getOrDefault(false)
-                if (handedOff) job.cancel()
+            val proceed = prepared.await()
+            if (proceed) {
+                withTimeoutOrNull(maxWaitMs) { job.join() }
+                if (!completed.get() && job.isActive) {
+                    val handedOff = runCatching { handoff() }.getOrDefault(false)
+                    if (handedOff) job.cancel()
+                }
             }
         } finally {
             finish()
@@ -145,10 +166,89 @@ internal fun BroadcastReceiver.dispatchAsync(
     scope: CoroutineScope,
     maxWaitMs: Long = 5_000L,
     handoff: () -> Boolean = { false },
+    prepare: (suspend () -> Boolean)? = null,
     work: suspend () -> Unit
 ) {
     val result = goAsync()
-    dispatchBounded(scope, maxWaitMs, result::finish, handoff, work)
+    dispatchBounded(scope, maxWaitMs, result::finish, handoff, prepare, work)
+}
+
+internal enum class ConnectHandoffMode { JOB_SCHEDULER, FOREGROUND_SERVICE }
+
+/**
+ * Chooses durable handoff when broadcast connect/control work exceeds its bounded wait:
+ * - `ACTION_DISCONNECT` never starts a foreground service and always uses [BroadcastWorkJobService].
+ * - System VPN (`xrayTunEnabled == true`), an already-running foreground service, or a missing
+ *   selection either hold `VpnService` exemption or do not start a foreground service, so
+ *   [BroadcastWorkJobService] is safe.
+ * - Local Proxy connects (`xrayTunEnabled == false`) when the service is not yet running depend on
+ *   Android 12+'s broadcast FGS exemption and must start [ElarniVpnService] directly via
+ *   `PENDING_CONNECT` before `PendingResult.finish()`.
+ */
+internal fun connectHandoffMode(
+    action: String,
+    xrayTunEnabled: Boolean,
+    hasSelection: Boolean = true,
+    serviceRunning: Boolean = false
+): ConnectHandoffMode =
+    if (action == ACTION_DISCONNECT || serviceRunning || xrayTunEnabled || !hasSelection)
+        ConnectHandoffMode.JOB_SCHEDULER
+    else
+        ConnectHandoffMode.FOREGROUND_SERVICE
+
+internal fun handoffConnectWork(
+    app: ElarniApplication,
+    action: String,
+    xrayTunEnabled: Boolean,
+    hasSelection: Boolean,
+    jobId: Int,
+    workKind: String,
+    controlAction: String? = null
+): Boolean {
+    return when (connectHandoffMode(action, xrayTunEnabled, hasSelection, app.vpnServiceRuns)) {
+        ConnectHandoffMode.JOB_SCHEDULER -> when (workKind) {
+            BroadcastWorkJobService.WORK_CONTROL ->
+                BroadcastWorkJobService.scheduleControl(app, controlAction ?: action)
+            BroadcastWorkJobService.WORK_WIDGET_TOGGLE ->
+                BroadcastWorkJobService.scheduleWidgetToggle(app, controlAction ?: action)
+            else -> BroadcastWorkJobService.schedule(app, jobId, workKind)
+        }
+        ConnectHandoffMode.FOREGROUND_SERVICE ->
+            ElarniVpnService.startPendingConnect(app, workKind, controlAction ?: action)
+    }
+}
+
+/** Runs a connect call and reports non-cancellation failures while always propagating coroutine cancellation. */
+internal suspend fun runConnectReporting(
+    connect: suspend () -> Unit,
+    report: (Exception) -> Unit,
+    ignoreCancelledFailure: Boolean = true
+) {
+    try {
+        connect()
+    } catch (cancelled: CancellationException) {
+        throw cancelled
+    } catch (error: Exception) {
+        if (!ignoreCancelledFailure || error !is AppFailure || error.code != "cancelled") report(error)
+    }
+}
+
+/** Classifies why a background widget connect needed the app so the user gets an actionable prompt. */
+internal fun widgetConnectActionReason(selected: String): String =
+    if (selected.isEmpty()) "no_selection" else "vpn_consent_required"
+
+/** Runs deferred widget toggle work and notifies/refreshes when connecting needs the app (selection or VPN consent). */
+internal suspend fun handleDeferredWidgetToggle(
+    target: String,
+    control: suspend (String) -> Boolean,
+    selected: () -> String,
+    notifyNeedsApp: (String) -> Unit,
+    refreshWidget: () -> Unit
+): Boolean {
+    if (control(target)) return true
+    notifyNeedsApp(widgetConnectActionReason(selected()))
+    refreshWidget()
+    return false
 }
 
 /** Resolves ACTION_TOGGLE into an idempotent CONNECT or DISCONNECT target for durable handoff. */
@@ -177,7 +277,7 @@ suspend fun ElarniApplication.control(action: String): Boolean {
     if (running) return true
     if (!connectsWithoutApp(this, catalog)) return false
     // VPN consent exempts this foreground-service start from Android 12+ background limits.
-    try { repository.requestConnect() } catch (error: Exception) { if (error !is AppFailure || error.code != "cancelled") repository.report(error) }
+    runConnectReporting({ repository.requestConnect() }, repository::report)
     return true
 }
 
@@ -216,21 +316,48 @@ class RemoteControl : BroadcastReceiver() {
         // Any app may send this; extras of a class this app lacks throw while they unparcel.
         val key = runCatching { intent.getStringExtra(EXTRA_KEY) }.getOrNull()
         val app = context.applicationContext as ElarniApplication
-        val authorized = java.util.concurrent.atomic.AtomicBoolean(false)
         val resolvedAction = java.util.concurrent.atomic.AtomicReference(action)
-        dispatchAsync(app.repository.scope, handoff = {
-            // Only hand off after key authorization succeeded; never persist the control key in JobScheduler extras.
-            authorized.get() && BroadcastWorkJobService.scheduleControl(app, resolvedAction.get())
-        }) {
-            app.repository.awaitReady()
-            val catalog = Catalog(app.repository.state.value.catalog)
-            if (!catalog.settings.optBoolean("allowExternalControl")) return@dispatchAsync
-            // Not the user's failure: another app guessed or kept an old key.
-            if (!authorized(catalog.data.string("externalControlKey"), key)) { refused(); return@dispatchAsync }
-            val target = resolveControlAction(action, app.repository.state.value.connection)
-            resolvedAction.set(target)
-            authorized.set(true)
-            if (!app.control(target)) app.repository.report(AppFailure(if (catalog.selected.isEmpty()) "no_selection" else "vpn_consent_required"))
+        val xrayTunEnabled = java.util.concurrent.atomic.AtomicBoolean(true)
+        val hasSelection = java.util.concurrent.atomic.AtomicBoolean(false)
+        dispatchAsync(
+            app.repository.scope,
+            handoff = {
+                // Prepare runs to completion before the bounded timer begins, so key authorization is
+                // always verified before handoff and the control key is never persisted in job extras.
+                val target = resolvedAction.get()
+                handoffConnectWork(
+                    app = app,
+                    action = target,
+                    xrayTunEnabled = xrayTunEnabled.get(),
+                    hasSelection = hasSelection.get(),
+                    jobId = BroadcastWorkJobService.JOB_CONTROL,
+                    workKind = BroadcastWorkJobService.WORK_CONTROL,
+                    controlAction = target
+                )
+            },
+            prepare = {
+                app.repository.awaitReady()
+                val state = app.repository.state.value
+                val catalog = Catalog(state.catalog)
+                if (!catalog.settings.optBoolean("allowExternalControl")) {
+                    false
+                } else if (!authorized(catalog.data.string("externalControlKey"), key)) {
+                    // Not the user's failure: another app guessed or kept an old key.
+                    refused()
+                    false
+                } else {
+                    resolvedAction.set(resolveControlAction(action, state.connection))
+                    xrayTunEnabled.set(catalog.settings.optBoolean("xrayTunEnabled", true))
+                    hasSelection.set(catalog.selected.isNotEmpty())
+                    true
+                }
+            }
+        ) {
+            val target = resolvedAction.get()
+            if (!app.control(target)) {
+                val selected = Catalog(app.repository.state.value.catalog).selected
+                app.repository.report(AppFailure(widgetConnectActionReason(selected)))
+            }
         }
     }
     companion object {
@@ -266,12 +393,33 @@ class WidgetToggle : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
         val app = context.applicationContext as ElarniApplication
         val resolvedAction = java.util.concurrent.atomic.AtomicReference(ACTION_TOGGLE)
-        dispatchAsync(app.repository.scope, handoff = {
-            BroadcastWorkJobService.scheduleWidgetToggle(app, resolvedAction.get())
-        }) {
-            app.repository.awaitReady()
-            val target = resolveControlAction(ACTION_TOGGLE, app.repository.state.value.connection)
-            resolvedAction.set(target)
+        val xrayTunEnabled = java.util.concurrent.atomic.AtomicBoolean(true)
+        val hasSelection = java.util.concurrent.atomic.AtomicBoolean(false)
+        dispatchAsync(
+            app.repository.scope,
+            handoff = {
+                val target = resolvedAction.get()
+                handoffConnectWork(
+                    app = app,
+                    action = target,
+                    xrayTunEnabled = xrayTunEnabled.get(),
+                    hasSelection = hasSelection.get(),
+                    jobId = BroadcastWorkJobService.JOB_WIDGET_TOGGLE,
+                    workKind = BroadcastWorkJobService.WORK_WIDGET_TOGGLE,
+                    controlAction = target
+                )
+            },
+            prepare = {
+                app.repository.awaitReady()
+                val state = app.repository.state.value
+                val catalog = Catalog(state.catalog)
+                resolvedAction.set(resolveControlAction(ACTION_TOGGLE, state.connection))
+                xrayTunEnabled.set(catalog.settings.optBoolean("xrayTunEnabled", true))
+                hasSelection.set(catalog.selected.isNotEmpty())
+                true
+            }
+        ) {
+            val target = resolvedAction.get()
             // Consent can be lost after the widget drew its button.
             if (!app.control(target)) { app.startActivity(openConnect(app)); Widgets.refresh(app, app.repository.state.value) }
         }

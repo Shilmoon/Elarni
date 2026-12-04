@@ -229,4 +229,231 @@ class RemoteControlTest {
         assertTrue("Work must still complete when durable handoff failed", workCompleted.await())
         fallbackJob.join()
     }
+
+    @Test fun broadcastDispatchHoldsPendingResultAcrossSlowColdStartPrepare() = runBlocking {
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        val prepareRelease = CompletableDeferred<Boolean>()
+        val finished = CountDownLatch(1)
+        val handoffs = AtomicInteger(0)
+        val workRan = AtomicBoolean(false)
+
+        // Cold-start prepare takes longer than maxWaitMs: PendingResult must stay open until prepare resolves.
+        val job = dispatchBounded(
+            scope,
+            maxWaitMs = 80L,
+            finish = { finished.countDown() },
+            handoff = { handoffs.incrementAndGet(); true },
+            prepare = { prepareRelease.await() }
+        ) {
+            workRan.set(true)
+        }
+        assertFalse("PendingResult must NOT finish while slow cold-start authorization is pending", finished.await(200, TimeUnit.MILLISECONDS))
+        assertEquals(0, handoffs.get())
+        prepareRelease.complete(true)
+        assertTrue("PendingResult must finish once authorized work completes", finished.await(2, TimeUnit.SECONDS))
+        job.join()
+        assertTrue(workRan.get())
+        assertEquals(0, handoffs.get())
+
+        // Unauthorized prepare returns false: neither work nor handoff runs, and PendingResult finishes immediately.
+        val deniedFinished = CountDownLatch(1)
+        val deniedWork = AtomicBoolean(false)
+        val deniedHandoffs = AtomicInteger(0)
+        val deniedJob = dispatchBounded(
+            scope,
+            maxWaitMs = 80L,
+            finish = { deniedFinished.countDown() },
+            handoff = { deniedHandoffs.incrementAndGet(); true },
+            prepare = { false }
+        ) {
+            deniedWork.set(true)
+        }
+        assertTrue(deniedFinished.await(2, TimeUnit.SECONDS))
+        deniedJob.join()
+        assertFalse(deniedWork.get())
+        assertEquals(0, deniedHandoffs.get())
+
+        // After a slow prepare resolves true, mutex contention in work() hands off cleanly.
+        val mutex = Mutex()
+        mutex.lock()
+        val slowPrepare2 = CompletableDeferred<Boolean>()
+        val contendedFinished = CountDownLatch(1)
+        val contendedHandoffs = AtomicInteger(0)
+        val contendedWork = AtomicBoolean(false)
+        val contendedJob = dispatchBounded(
+            scope,
+            maxWaitMs = 80L,
+            finish = { contendedFinished.countDown() },
+            handoff = { contendedHandoffs.incrementAndGet(); true },
+            prepare = { slowPrepare2.await() }
+        ) {
+            mutex.withLock { contendedWork.set(true) }
+        }
+        assertFalse(contendedFinished.await(150, TimeUnit.MILLISECONDS))
+        slowPrepare2.complete(true)
+        assertTrue(contendedFinished.await(2, TimeUnit.SECONDS))
+        contendedJob.join()
+        mutex.unlock()
+        assertEquals(1, contendedHandoffs.get())
+        assertTrue(contendedJob.isCancelled)
+        assertFalse(contendedWork.get())
+    }
+
+    @Test fun connectHandoffPreservesBroadcastExemptionInLocalProxyMode() {
+        assertEquals(
+            "Local Proxy connect must start ElarniVpnService directly while broadcast exemption is active",
+            ConnectHandoffMode.FOREGROUND_SERVICE,
+            connectHandoffMode(ACTION_CONNECT, xrayTunEnabled = false, hasSelection = true, serviceRunning = false)
+        )
+        assertEquals(
+            "System VPN connect can hand off to JobScheduler via VpnService exemption",
+            ConnectHandoffMode.JOB_SCHEDULER,
+            connectHandoffMode(ACTION_CONNECT, xrayTunEnabled = true, hasSelection = true, serviceRunning = false)
+        )
+        assertEquals(
+            "Disconnect never starts a foreground service and always uses JobScheduler",
+            ConnectHandoffMode.JOB_SCHEDULER,
+            connectHandoffMode(ACTION_DISCONNECT, xrayTunEnabled = false, hasSelection = true, serviceRunning = false)
+        )
+        assertEquals(
+            "Already-running foreground service can hand off to JobScheduler",
+            ConnectHandoffMode.JOB_SCHEDULER,
+            connectHandoffMode(ACTION_CONNECT, xrayTunEnabled = false, hasSelection = true, serviceRunning = true)
+        )
+        assertEquals(
+            "Missing server selection never starts a foreground service",
+            ConnectHandoffMode.JOB_SCHEDULER,
+            connectHandoffMode(ACTION_CONNECT, xrayTunEnabled = false, hasSelection = false, serviceRunning = false)
+        )
+    }
+
+    @Test fun deferredWidgetToggleNotifiesActionAndRefreshesWhenAppNeeded() = runBlocking {
+        val reasons = mutableListOf<String>()
+        var refreshes = 0
+        assertFalse(
+            handleDeferredWidgetToggle(
+                target = ACTION_CONNECT,
+                control = { false },
+                selected = { "" },
+                notifyNeedsApp = { reasons.add(it) },
+                refreshWidget = { refreshes++ }
+            )
+        )
+        assertEquals(listOf("no_selection"), reasons)
+        assertEquals(1, refreshes)
+
+        assertFalse(
+            handleDeferredWidgetToggle(
+                target = ACTION_CONNECT,
+                control = { false },
+                selected = { "node-1" },
+                notifyNeedsApp = { reasons.add(it) },
+                refreshWidget = { refreshes++ }
+            )
+        )
+        assertEquals(listOf("no_selection", "vpn_consent_required"), reasons)
+        assertEquals(2, refreshes)
+
+        assertTrue(
+            handleDeferredWidgetToggle(
+                target = ACTION_CONNECT,
+                control = { true },
+                selected = { "node-1" },
+                notifyNeedsApp = { reasons.add(it) },
+                refreshWidget = { refreshes++ }
+            )
+        )
+        assertEquals(2, reasons.size)
+        assertEquals(2, refreshes)
+    }
+
+    @Test fun handoffCancellationDoesNotReportOperationFailed() = runBlocking {
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        val mutex = Mutex()
+        val reported = CopyOnWriteArrayList<Exception>()
+        val finished = CountDownLatch(1)
+
+        mutex.lock()
+        val job = dispatchBounded(
+            scope,
+            maxWaitMs = 80L,
+            finish = { finished.countDown() },
+            handoff = { true }
+        ) {
+            runConnectReporting(
+                connect = { mutex.withLock {} },
+                report = { reported.add(it) },
+                ignoreCancelledFailure = false
+            )
+        }
+        assertTrue(finished.await(2, TimeUnit.SECONDS))
+        job.join()
+        mutex.unlock()
+        assertTrue("Inline connect must be cancelled after handoff", job.isCancelled)
+        assertTrue("CancellationException from handoff must never be reported as operation_failed: $reported", reported.isEmpty())
+
+        // Genuine errors are still reported, while AppFailure("cancelled") obeys ignoreCancelledFailure.
+        val boom = IllegalStateException("boom")
+        runConnectReporting(connect = { throw boom }, report = { reported.add(it) }, ignoreCancelledFailure = true)
+        assertEquals(listOf(boom), reported)
+        reported.clear()
+        runConnectReporting(connect = { throw AppFailure("cancelled") }, report = { reported.add(it) }, ignoreCancelledFailure = true)
+        assertTrue(reported.isEmpty())
+        runConnectReporting(connect = { throw AppFailure("cancelled") }, report = { reported.add(it) }, ignoreCancelledFailure = false)
+        assertEquals(1, reported.size)
+    }
+
+    @Test fun jobRunTrackerPreservesRestartedHandleAndSkipsFinishAfterStop() = runBlocking {
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        val tracker = JobRunTracker()
+        val finishedEvents = CopyOnWriteArrayList<String>()
+        val run1Entered = CountDownLatch(1)
+        val run2Entered = CountDownLatch(1)
+        val releaseRun1 = CompletableDeferred<Unit>()
+        val releaseRun2 = CompletableDeferred<Unit>()
+
+        val run1 = tracker.start(
+            scope = scope,
+            jobId = BroadcastWorkJobService.JOB_WIDGET_TOGGLE,
+            onFinished = { reschedule -> finishedEvents.add("run1:$reschedule") }
+        ) {
+            run1Entered.countDown()
+            releaseRun1.await()
+        }
+        assertTrue(run1Entered.await(2, TimeUnit.SECONDS))
+
+        // Restarting the same jobId cancels run1; run1's finally must NOT evict run2 or call jobFinished.
+        val run2 = tracker.start(
+            scope = scope,
+            jobId = BroadcastWorkJobService.JOB_WIDGET_TOGGLE,
+            onFinished = { reschedule -> finishedEvents.add("run2:$reschedule") }
+        ) {
+            run2Entered.countDown()
+            releaseRun2.await()
+        }
+        assertTrue(run2Entered.await(2, TimeUnit.SECONDS))
+        run1.join()
+        assertTrue("Superseded run1 must be cancelled", run1.isCancelled)
+        assertTrue("Restarted run2 must remain tracked after run1's finally ran", tracker.isTracked(BroadcastWorkJobService.JOB_WIDGET_TOGGLE))
+        assertTrue("Superseded run1 must not call jobFinished", finishedEvents.isEmpty())
+
+        // onStopJob cancels run2 and suppresses jobFinished.
+        assertTrue(tracker.stop(BroadcastWorkJobService.JOB_WIDGET_TOGGLE))
+        run2.join()
+        assertTrue("onStopJob must cancel active run2", run2.isCancelled)
+        assertFalse(tracker.isTracked(BroadcastWorkJobService.JOB_WIDGET_TOGGLE))
+        assertTrue("onStopJob must suppress jobFinished", finishedEvents.isEmpty())
+
+        // Normal completion reports jobFinished(false) once and untrack cleans up.
+        val run3Done = CountDownLatch(1)
+        val run3 = tracker.start(
+            scope = scope,
+            jobId = BroadcastWorkJobService.JOB_WIDGET_TOGGLE,
+            onFinished = { reschedule -> finishedEvents.add("run3:$reschedule"); run3Done.countDown() }
+        ) {}
+        assertTrue(run3Done.await(2, TimeUnit.SECONDS))
+        run3.join()
+        assertEquals(listOf("run3:false"), finishedEvents)
+        assertFalse(tracker.isTracked(BroadcastWorkJobService.JOB_WIDGET_TOGGLE))
+    }
 }

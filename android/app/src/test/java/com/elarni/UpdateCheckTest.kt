@@ -179,4 +179,34 @@ class UpdateCheckTest {
             tempDir.deleteRecursively()
         }
     }
+
+    @Test fun cleanupLegacyCacheDeletesOldCacheUpdateDirectoryOnce() = runBlocking {
+        val tempDir = File(System.getProperty("java.io.tmpdir"), "elarni-update-new-${System.nanoTime()}").apply { mkdirs() }
+        val legacyDir = File(System.getProperty("java.io.tmpdir"), "elarni-update-legacy-${System.nanoTime()}").apply { mkdirs() }
+        val origDir = UpdateCheck.directoryOverride
+        val origLegacy = UpdateCheck.legacyDirectoryOverride
+        try {
+            UpdateCheck.resetForTest()
+            UpdateCheck.directoryOverride = tempDir
+            UpdateCheck.legacyDirectoryOverride = legacyDir
+            val staleApk = File(legacyDir, "Elarni-old.apk").apply { writeText("stale-apk") }
+            assertTrue(staleApk.exists())
+
+            UpdateCheck.refresh("", version = "1.0.0")
+            assertFalse("Legacy cacheDir/update APK must be deleted on first refresh", staleApk.exists())
+            assertFalse("Legacy cacheDir/update directory must be removed", legacyDir.exists())
+
+            // Cleanup runs once per process until reset.
+            legacyDir.mkdirs()
+            val later = File(legacyDir, "marker.txt").apply { writeText("keep") }
+            UpdateCheck.cleanupLegacyCache()
+            assertTrue("Cleanup must be a one-shot no-op after first run", later.exists())
+        } finally {
+            UpdateCheck.directoryOverride = origDir
+            UpdateCheck.legacyDirectoryOverride = origLegacy
+            UpdateCheck.resetForTest()
+            tempDir.deleteRecursively()
+            legacyDir.deleteRecursively()
+        }
+    }
 }

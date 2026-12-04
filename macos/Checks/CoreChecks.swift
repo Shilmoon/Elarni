@@ -1123,6 +1123,10 @@ struct CoreChecks {
       try expect(v6.includedRoutes?.map(\.destinationAddress) == ["2001:db8::", "fc00::", "2001:2::1"], "IPv6 list lost its DNS address or FakeDNS range")
       try expect(v4.includedRoutes?.count == 1, "the default route got a second FakeDNS route")
       let narrow = try TunnelSettingsFactory.make(plan: plan(["dnsServers": ["198.18.0.1", "2001:2::1"]], settings: ["includedRoutes": ["10.0.0.0/8"]]), excludedEndpointAddresses: ["203.0.113.1"])
+      try expect(!TunnelSettingsFactory.routesIPv6(includedRoutes: ["10.0.0.0/8"]), "IPv4-only routes must not claim IPv6")
+      try expect(TunnelSettingsFactory.dnsServers(includedRoutes: ["10.0.0.0/8"]) == ["198.18.0.1"], "IPv4-only DNS servers")
+      try expect(TunnelSettingsFactory.routesIPv6(includedRoutes: ["10.0.0.0/8", "::/0"]), "dual-stack routes must enable IPv6")
+      try expect(TunnelSettingsFactory.dnsServers(includedRoutes: ["10.0.0.0/8", "::/0"]) == ["198.18.0.1", "2001:2::1"], "dual-stack DNS servers")
       try expect(narrow.ipv4Settings?.includedRoutes?.map(\.destinationAddress) == ["10.0.0.0", "198.18.0.0"], "IPv4 list lost its DNS address and FakeDNS range")
       try expect(narrow.ipv4Settings?.includedRoutes?.last?.destinationSubnetMask == "255.254.0.0" && narrow.ipv6Settings == nil, "IPv4-only list must omit ipv6Settings")
       try expect(narrow.dnsSettings?.servers == ["198.18.0.1"], "IPv4-only list must not advertise unrouted IPv6 DNS server")
@@ -1185,7 +1189,8 @@ struct CoreChecks {
       try await Task.sleep(for: .milliseconds(30))
       try expect(state.lock.withLock { state.firstEntered && !state.firstCompleted }, "quiesce returned before in-flight pass completed")
       state.releaseFirst.signal()
-      await quiesce.value
+      let firstDrained = await quiesce.value
+      try expect(firstDrained, "in-flight pass should drain before timeout")
       await pass1.value
       await pass2.value
       try expect(state.lock.withLock { state.firstCompleted && state.invocations == 1 }, "queued gen-1 pass ran after stop invalidation")
@@ -1196,6 +1201,68 @@ struct CoreChecks {
       try expect(state.lock.withLock { state.invocations == 1 }, "stale provider generation executed against gen-2")
       await coordinator.run(shouldRun: { true })
       try expect(state.lock.withLock { state.invocations == 2 }, "gen-2 moveOpenedConnections pass did not execute")
+
+      // Bounded quiesce: a stalled native moveOpenedConnections call must not hang stopTunnel past timeout,
+      // queued passes remain fenced, and a failing stopCore restores activation when the core was running.
+      final class StallState: @unchecked Sendable {
+        let lock = NSLock()
+        var invocations = 0
+        var entered = false
+        let release = DispatchSemaphore(value: 0)
+      }
+      let stall = StallState()
+      let stalledCoordinator = MoveOpenedCoordinator {
+        let n: Int = stall.lock.withLock {
+          stall.invocations += 1
+          return stall.invocations
+        }
+        if n == 1 {
+          stall.lock.withLock { stall.entered = true }
+          stall.release.wait()
+        }
+      }
+      stalledCoordinator.activate()
+      let hungPass = Task { await stalledCoordinator.run() }
+      for _ in 0..<200 where !stall.lock.withLock({ stall.entered }) {
+        try await Task.sleep(for: .milliseconds(10))
+      }
+      try expect(stall.lock.withLock { stall.entered }, "stalled pass did not start")
+      let queuedBehindHang = Task { await stalledCoordinator.run() }
+      try await Task.sleep(for: .milliseconds(20))
+      let started = ProcessInfo.processInfo.systemUptime
+      let drained = await stalledCoordinator.invalidateAndQuiesce(timeout: .milliseconds(60))
+      let elapsed = ProcessInfo.processInfo.systemUptime - started
+      try expect(!drained, "stalled pass unexpectedly reported drained")
+      try expect(elapsed < 1.0, "quiesce hung past bounded timeout: \(elapsed)")
+      stall.release.signal()
+      await hungPass.value
+      await queuedBehindHang.value
+      try expect(stall.lock.withLock { stall.invocations == 1 }, "queued pass behind stalled call ran after invalidation")
+
+      // When stopCore fails on a running core, stopQuiescing rethrows AND restores coordinator activation.
+      enum StopBoom: Error { case failed }
+      stalledCoordinator.activate()
+      var caught = false
+      do {
+        try await stalledCoordinator.stopQuiescing(wasRunning: true, timeout: .milliseconds(60)) {
+          throw StopBoom.failed
+        }
+      } catch StopBoom.failed {
+        caught = true
+      }
+      try expect(caught, "stopQuiescing swallowed stopCore failure")
+      await stalledCoordinator.run()
+      try expect(stall.lock.withLock { stall.invocations == 2 }, "failed stop did not restore MoveOpenedCoordinator activation")
+
+      // When stopCore fails on a core that was not running, activation stays inactive.
+      _ = await stalledCoordinator.invalidateAndQuiesce(timeout: .milliseconds(60))
+      do {
+        try await stalledCoordinator.stopQuiescing(wasRunning: false, timeout: .milliseconds(60)) {
+          throw StopBoom.failed
+        }
+      } catch StopBoom.failed {}
+      await stalledCoordinator.run()
+      try expect(stall.lock.withLock { stall.invocations == 2 }, "failed stop activated coordinator when core was not running")
     }
 
     // elarni-cli accepts a single check target; its timeouts alone must count.

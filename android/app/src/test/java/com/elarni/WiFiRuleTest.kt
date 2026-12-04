@@ -30,4 +30,17 @@ class WiFiRuleTest {
         assertEquals("first-wifi", WiFiRule.selectWiFi(listOf("first-wifi", "second-wifi"), active = null, underlying = null, callback = "gone-wifi"))
         assertNull(WiFiRule.selectWiFi<String>(emptyList(), active = "primary-wifi", callback = "new-wifi"))
     }
+
+    @Test fun broadcastJobRestoresCallbackNetworkHandleGracefully() {
+        var invoked = false
+        assertNull(BroadcastWorkJobService.restoreNetwork(null) { invoked = true; throw AssertionError("unexpected call") })
+        assertFalse("Null handle must not invoke Network.fromNetworkHandle", invoked)
+
+        var seenHandle: Long? = null
+        assertNull(BroadcastWorkJobService.restoreNetwork(123456789L) { handle ->
+            seenHandle = handle
+            throw IllegalArgumentException("stale handle")
+        })
+        assertEquals(123456789L, seenHandle)
+    }
 }
