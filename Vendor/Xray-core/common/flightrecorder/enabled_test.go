@@ -320,7 +320,7 @@ func TestNewSegmentNeverAppendsToAPlantedFile(t *testing.T) {
 
 func TestSampleRuntimeMetricsAndFlushExitsPromptlyOnHalt(t *testing.T) {
 	vals := sampleRuntimeMetrics()
-	for _, key := range []string{"heap", "heap_sys", "sys", "heap_released", "stack_sys", "goroutines", "gc_count", "gc_pause_ns"} {
+	for _, key := range []string{"heap", "heap_sys", "sys", "heap_released", "stack_sys", "goroutines", "gc_count", "gc_pause_cpu_ns"} {
 		if _, ok := vals[key]; !ok {
 			t.Fatalf("sampleRuntimeMetrics missing key %q", key)
 		}

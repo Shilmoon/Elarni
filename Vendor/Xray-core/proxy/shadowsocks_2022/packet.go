@@ -449,6 +449,7 @@ func (c *UDPCodec) NewClientSession() (*ClientUDPSession, error) {
 }
 
 func (s *ClientUDPSession) lookupOrPrepareServerSession(sessionID uint64, now int64) (*serverSessionState, bool, error) {
+	// Pre-authentication lookup MUST be side-effect free (never evicting s.old or touching replay state).
 	cur := s.current.Load()
 	if cur != nil && cur.sessionID == sessionID {
 		return cur, false, nil
@@ -457,7 +458,6 @@ func (s *ClientUDPSession) lookupOrPrepareServerSession(sessionID uint64, now in
 	old := s.old.Load()
 	if old != nil && old.sessionID == sessionID {
 		if now-old.lastSeen.Load() > 60 {
-			s.old.CompareAndSwap(old, nil)
 			return nil, false, errors.New("old server session expired")
 		}
 		return old, false, nil
@@ -491,15 +491,6 @@ func (s *ClientUDPSession) commitServerSession(candidate *serverSessionState, is
 	s.sessionMu.Lock()
 	defer s.sessionMu.Unlock()
 
-	if !isNew {
-		if !candidate.check(packetID) {
-			return ErrPacketIdNotUnique
-		}
-		candidate.add(packetID)
-		candidate.lastSeen.Store(now)
-		return nil
-	}
-
 	cur := s.current.Load()
 	if cur != nil && cur.sessionID == candidate.sessionID {
 		if !cur.check(packetID) {
@@ -509,6 +500,7 @@ func (s *ClientUDPSession) commitServerSession(candidate *serverSessionState, is
 		cur.lastSeen.Store(now)
 		return nil
 	}
+
 	old := s.old.Load()
 	if old != nil && old.sessionID == candidate.sessionID {
 		if now-old.lastSeen.Load() > 60 {
@@ -522,6 +514,13 @@ func (s *ClientUDPSession) commitServerSession(candidate *serverSessionState, is
 		old.lastSeen.Store(now)
 		return nil
 	}
+
+	// If lookup matched an existing session that has since been rotated out by newer sessions,
+	// do not re-promote the detached session over newer ones.
+	if !isNew {
+		return errors.New("server session rotated out before commit")
+	}
+
 	if old != nil && now-old.lastSeen.Load() < 60 {
 		return errors.New("newer server session rejected: old session is less than 1 minute old")
 	}

@@ -7,6 +7,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"sync"
 	"testing"
 	"time"
 
@@ -161,5 +162,88 @@ func TestHTTPUpgradeConnRFHandlesZeroAndShortReadsWithPipelinedBytes(t *testing.
 	}
 	if string(got) != pipelined {
 		t.Fatalf("got %q, want %q", string(got), pipelined)
+	}
+}
+
+func TestHTTPUpgradeConnRFConcurrentReadsAndLatchedHandshakeError(t *testing.T) {
+	// 1. Concurrent Read calls with deferred handshake (First: true) and pipelined bytes
+	// must serialize validation and buffered draining without data races.
+	clientPipe, serverPipe := net.Pipe()
+	defer clientPipe.Close()
+	defer serverPipe.Close()
+
+	const payload = "0123456789abcdef-concurrent-drain-payload"
+	go func() {
+		_, _ = serverPipe.Write([]byte(
+			"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n" + payload,
+		))
+		_ = serverPipe.Close()
+	}()
+
+	req, err := http.NewRequest(http.MethodGet, "http://127.0.0.1/", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	connRF := &httpupgrade.ConnRF{
+		Conn:  clientPipe,
+		Req:   req,
+		First: true,
+	}
+
+	var mu sync.Mutex
+	var totalBytes int
+	var wg sync.WaitGroup
+	for range 4 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			buf := make([]byte, 3)
+			for {
+				n, err := connRF.Read(buf)
+				if n > 0 {
+					mu.Lock()
+					totalBytes += n
+					mu.Unlock()
+				}
+				if err == io.EOF {
+					return
+				}
+				if err != nil {
+					t.Errorf("unexpected Read error: %v", err)
+					return
+				}
+			}
+		}()
+	}
+	wg.Wait()
+	if totalBytes != len(payload) {
+		t.Fatalf("concurrent readers drained %d bytes, want %d", totalBytes, len(payload))
+	}
+
+	// 2. Failed handshake validation must latch its error so later Read calls never fall
+	// through to the raw underlying connection.
+	badClient, badServer := net.Pipe()
+	defer badClient.Close()
+	defer badServer.Close()
+
+	go func() {
+		_, _ = badServer.Write([]byte("HTTP/1.1 200 OK\r\nContent-Length: 11\r\n\r\nSECRET-BODY"))
+		_, _ = badServer.Write([]byte("MORE-UNVALIDATED-DATA"))
+		_ = badServer.Close()
+	}()
+
+	badRF := &httpupgrade.ConnRF{
+		Conn:  badClient,
+		Req:   req,
+		First: true,
+	}
+	buf := make([]byte, 64)
+	if _, err := badRF.Read(buf); err == nil {
+		t.Fatal("first Read accepted non-101 HTTP response")
+	}
+	for i := range 3 {
+		if n, err := badRF.Read(buf); err == nil || n != 0 {
+			t.Fatalf("subsequent Read #%d fell through to raw conn: n=%d data=%q err=%v", i+1, n, buf[:n], err)
+		}
 	}
 }

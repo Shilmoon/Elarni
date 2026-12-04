@@ -352,16 +352,17 @@ func udpStateKey(addr net.Addr) string {
 
 type udpCustomStandaloneClientConn struct {
 	net.PacketConn
-	client  []*UDPItem
-	server  []*UDPItem
-	state   *stateStore
-	read    int
-	mu      sync.Mutex
-	once    sync.Once
-	queue   chan udpStandalonePacket
-	wait    map[string][]*udpStandaloneWaiter
-	closeCh chan struct{}
-	closed  bool
+	client    []*UDPItem
+	server    []*UDPItem
+	state     *stateStore
+	read      int
+	mu        sync.Mutex
+	once      sync.Once
+	queue     chan udpStandalonePacket
+	wait      map[string][]*udpStandaloneWaiter
+	closeCh   chan struct{}
+	closed    bool
+	readerErr error
 }
 
 type udpStandalonePacket struct {
@@ -399,6 +400,9 @@ func (c *udpCustomStandaloneClientConn) Close() error {
 	var waiters []*udpStandaloneWaiter
 	if !c.closed {
 		c.closed = true
+		if c.readerErr == nil {
+			c.readerErr = net.ErrClosed
+		}
 		close(c.closeCh)
 		for _, ws := range c.wait {
 			waiters = append(waiters, ws...)
@@ -423,6 +427,12 @@ func (c *udpCustomStandaloneClientConn) ReadFrom(p []byte) (n int, addr net.Addr
 	select {
 	case packet, ok := <-c.queue:
 		if !ok {
+			c.mu.Lock()
+			readerErr := c.readerErr
+			c.mu.Unlock()
+			if readerErr != nil {
+				return 0, nil, readerErr
+			}
 			return 0, nil, net.ErrClosed
 		}
 		if packet.err != nil {
@@ -498,6 +508,11 @@ func (c *udpCustomStandaloneClientConn) registerWaiter(key string, vars map[stri
 		c.mu.Unlock()
 		return nil, net.ErrClosed
 	}
+	if c.readerErr != nil {
+		err := c.readerErr
+		c.mu.Unlock()
+		return nil, err
+	}
 	c.wait[key] = append(c.wait[key], waiter)
 	c.mu.Unlock()
 	return waiter, nil
@@ -520,15 +535,44 @@ func (c *udpCustomStandaloneClientConn) unregisterWaiter(key string, waiter *udp
 	c.mu.Unlock()
 }
 
+func (c *udpCustomStandaloneClientConn) enqueuePayload(queue chan udpStandalonePacket, pkt udpStandalonePacket) bool {
+	select {
+	case <-c.closeCh:
+		return false
+	default:
+	}
+	select {
+	case queue <- pkt:
+		return true
+	case <-c.closeCh:
+		return false
+	default:
+		// Drop the oldest unread datagram when the delivery queue is full so
+		// payload backpressure never blocks readerLoop from observing handshake
+		// replies or terminal socket errors.
+		select {
+		case <-queue:
+		default:
+		}
+		select {
+		case queue <- pkt:
+		case <-c.closeCh:
+			return false
+		default:
+		}
+		return true
+	}
+}
+
 func (c *udpCustomStandaloneClientConn) readerLoop(queue chan udpStandalonePacket) {
 	buf := make([]byte, udpStandaloneBufferSize)
 	for {
 		n, addr, err := c.PacketConn.ReadFrom(buf)
 		if err != nil {
-			c.failWaiters(err)
+			c.finishReader(err)
 			select {
 			case queue <- udpStandalonePacket{addr: addr, err: err}:
-			case <-c.closeCh:
+			default:
 			}
 			close(queue)
 			return
@@ -537,10 +581,8 @@ func (c *udpCustomStandaloneClientConn) readerLoop(queue chan udpStandalonePacke
 		if c.tryCompleteHandshake(addr, data) {
 			continue
 		}
-		select {
-		case queue <- udpStandalonePacket{data: data, addr: addr}:
-		case <-c.closeCh:
-			c.failWaiters(net.ErrClosed)
+		if !c.enqueuePayload(queue, udpStandalonePacket{data: data, addr: addr}) {
+			c.finishReader(net.ErrClosed)
 			close(queue)
 			return
 		}
@@ -583,15 +625,22 @@ func (c *udpCustomStandaloneClientConn) tryCompleteHandshake(addr net.Addr, data
 	return true
 }
 
-func (c *udpCustomStandaloneClientConn) failWaiters(err error) {
+func (c *udpCustomStandaloneClientConn) finishReader(err error) {
+	if err == nil {
+		err = net.ErrClosed
+	}
 	c.mu.Lock()
+	if c.readerErr == nil {
+		c.readerErr = err
+	}
+	terminalErr := c.readerErr
 	waiters := c.wait
 	c.wait = make(map[string][]*udpStandaloneWaiter)
 	c.mu.Unlock()
 	for _, ws := range waiters {
 		for _, waiter := range ws {
 			select {
-			case waiter.done <- err:
+			case waiter.done <- terminalErr:
 			default:
 			}
 		}

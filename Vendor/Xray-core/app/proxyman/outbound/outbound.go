@@ -66,16 +66,22 @@ func (m *Manager) Start() error {
 // Close implements core.Feature
 func (m *Manager) Close() error {
 	m.access.Lock()
-	defer m.access.Unlock()
-
 	m.running = false
-
-	var errs []error
+	handlers := make([]outbound.Handler, 0, len(m.taggedHandler)+len(m.untaggedHandlers))
 	for _, h := range m.taggedHandler {
-		errs = append(errs, h.Close())
+		handlers = append(handlers, h)
 	}
+	handlers = append(handlers, m.untaggedHandlers...)
+	clear(m.taggedHandler)
+	m.untaggedHandlers = nil
+	m.defaultHandler = nil
+	m.tagsCache.Store(&sync.Map{})
+	m.access.Unlock()
 
-	for _, h := range m.untaggedHandlers {
+	// Close handlers outside m.access so workers shutting down (e.g. VLESS testpre with dialerProxy)
+	// cannot deadlock waiting on Manager.GetHandler's read lock.
+	var errs []error
+	for _, h := range handlers {
 		errs = append(errs, h.Close())
 	}
 

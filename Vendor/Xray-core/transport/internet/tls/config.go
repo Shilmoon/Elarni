@@ -13,6 +13,7 @@ import (
 	"sync"
 	"time"
 
+	utls "github.com/refraction-networking/utls"
 	"github.com/xtls/xray-core/common/errors"
 	"github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/ocsp"
@@ -364,11 +365,16 @@ func (r *RandCarrier) Read(p []byte) (n int, err error) {
 	return rand.Read(p)
 }
 
+type policySessionCache struct {
+	tls.ClientSessionCache
+	utlsCache utls.ClientSessionCache
+}
+
 // GetTLSConfig converts this Config into tls.Config.
 func (c *Config) GetTLSConfig(opts ...Option) *tls.Config {
 	if c == nil {
 		return &tls.Config{
-			ClientSessionCache:     globalSessionCache,
+			ClientSessionCache:     nil,
 			RootCAs:                loadCA(false),
 			SessionTicketsDisabled: true,
 		}
@@ -388,13 +394,32 @@ func (c *Config) GetTLSConfig(opts ...Option) *tls.Config {
 		VerifyPeerCertByName: slices.Clone(c.VerifyPeerCertByName),
 		PinnedPeerCertSha256: c.PinnedPeerCertSha256,
 	}
+	hasPinOrNameOverride := len(c.PinnedPeerCertSha256) > 0 || len(c.VerifyPeerCertByName) > 0
+	hasCustomTrust := c.DisableSystemRoot || len(c.Certificate) > 0 || c.AllowInsecure
+
+	// Never share a process-wide session cache across differing peer authentication policies.
+	// Disable resumption when pinning or alternate-name verification is configured so a resumed
+	// session ticket cannot skip VerifyPeerCertificate; isolate tickets per custom trust policy.
+	sessionTicketsDisabled := !c.EnableSessionResumption || hasPinOrNameOverride
+	var sessionCache tls.ClientSessionCache
+	if !sessionTicketsDisabled {
+		if hasCustomTrust {
+			sessionCache = &policySessionCache{
+				ClientSessionCache: tls.NewLRUClientSessionCache(64),
+				utlsCache:          utls.NewLRUClientSessionCache(64),
+			}
+		} else {
+			sessionCache = globalSessionCache
+		}
+	}
+
 	config := &tls.Config{
 		Rand:                   randCarrier,
 		InsecureSkipVerify:     c.AllowInsecure,
-		ClientSessionCache:     globalSessionCache,
+		ClientSessionCache:     sessionCache,
 		RootCAs:                root,
 		NextProtos:             slices.Clone(c.NextProtocol),
-		SessionTicketsDisabled: !c.EnableSessionResumption,
+		SessionTicketsDisabled: sessionTicketsDisabled,
 		VerifyPeerCertificate:  randCarrier.verifyPeerCert,
 	}
 	randCarrier.Config = config
@@ -408,6 +433,10 @@ func (c *Config) GetTLSConfig(opts ...Option) *tls.Config {
 	} else {
 		randCarrier.PinnedPeerCertSha256 = nil
 	}
+	// Note: Do not set config.VerifyConnection here because apernet/quic-go with
+	// ChromeParrot rejects any tls.Config with a non-nil VerifyConnection callback.
+	// Resumption is already disabled above when pinning or VerifyPeerCertByName is
+	// configured, and uTLS copyConfig also revalidates VerifyPeerCertificate on DidResume.
 
 	for _, opt := range opts {
 		opt(config)

@@ -512,9 +512,29 @@ impl IDStore {
         owner: u64,
         val: (Arc<dyn UdpSend>, SocksAddr),
     ) -> SResult<()> {
-        // Drain any early datagrams with the lock released while holding a claim on `id`
-        // so ordering is preserved, conflicts are rejected, and errors leave no leaked slot.
+        struct ClaimGuard<'a> {
+            store: &'a IDStore,
+            id: u16,
+            owner: u64,
+            armed: bool,
+        }
+        impl Drop for ClaimGuard<'_> {
+            fn drop(&mut self) {
+                if self.armed {
+                    self.store.release_claim(self.id, self.owner);
+                }
+            }
+        }
+
+        // Drain any early datagrams with the lock released while holding a generation-checked
+        // RAII claim guard on `id` so cancellation or errors during `send_to` never strand it.
         const MAX_PRELUDE_ROUNDS: usize = 4;
+        let mut claim_guard = ClaimGuard {
+            store: self,
+            id,
+            owner,
+            armed: false,
+        };
         for round in 0..=MAX_PRELUDE_ROUNDS {
             enum Action {
                 AlreadyOwned,
@@ -532,6 +552,7 @@ impl IDStore {
                 match h.get_mut(&id) {
                     Some(Ok(existing)) => {
                         if existing.owner == owner {
+                            claim_guard.armed = false;
                             Action::AlreadyOwned
                         } else {
                             error!(
@@ -560,6 +581,7 @@ impl IDStore {
                             && !pending.expired()
                         {
                             pending.claiming_owner = Some(owner);
+                            claim_guard.armed = true;
                             let batch = std::mem::take(&mut pending.buffer);
                             self.release_pending(batch.len());
                             Action::Drain(batch)
@@ -574,6 +596,7 @@ impl IDStore {
                                     val: val.clone(),
                                 }),
                             );
+                            claim_guard.armed = false;
                             match prev {
                                 Ok(_) => unreachable!("checked pending"),
                                 Err(n) => {
@@ -592,6 +615,7 @@ impl IDStore {
                                 val: val.clone(),
                             }),
                         );
+                        claim_guard.armed = false;
                         Action::Promoted(None)
                     }
                 }
@@ -602,10 +626,7 @@ impl IDStore {
                 Action::Drain(batch) => {
                     let (socket, addr) = &val;
                     for bytes in batch {
-                        if let Err(err) = socket.send_to(bytes, addr.clone()).await {
-                            self.release_claim(id, owner);
-                            return Err(err);
-                        }
+                        socket.send_to(bytes, addr.clone()).await?;
                     }
                 }
                 Action::Promoted(notify) => {
@@ -952,7 +973,7 @@ pub async fn handle_udp_packet_recv<C: QuicConnection>(conn: SQConn<C>) -> Resul
                     info!(event = "squic:udp_stream_started", context_id = id, peer_addr = %peer_addr, dst = %addr, "udp over stream");
                     loop {
                         let l: usize = u16::decode(&mut uni_stream).await? as usize;
-                        let packet = read_framed_udp_packet(&mut uni_stream, l, &budget, UNI_FRAME_READ_TIMEOUT).await?;
+                        let (packet, _permit) = read_framed_udp_packet(&mut uni_stream, l, &budget, UNI_FRAME_READ_TIMEOUT).await?;
                         udp.send_to(packet, addr.clone()).await?;
                     }
                     #[allow(unreachable_code)]
@@ -965,22 +986,45 @@ pub async fn handle_udp_packet_recv<C: QuicConnection>(conn: SQConn<C>) -> Resul
     Ok(())
 }
 
-/// Reads a single length-prefixed UDP payload incrementally so a peer advertising
-/// `len = 65535` without sending bytes allocates nothing up front, times out after
-/// `deadline`, and cannot exceed the connection's aggregate in-flight byte `budget`.
+/// Reads a single length-prefixed UDP payload with an atomic per-frame budget
+/// reservation that starts only once payload bytes arrive and stays held by the
+/// returned permit through downstream UDP delivery.
 async fn read_framed_udp_packet<R: tokio::io::AsyncRead + Unpin>(
     stream: &mut R,
     len: usize,
     budget: &Arc<Semaphore>,
     deadline: Duration,
-) -> SResult<Bytes> {
+) -> SResult<(Bytes, Option<tokio::sync::OwnedSemaphorePermit>)> {
     if len == 0 {
-        return Ok(Bytes::new());
+        return Ok((Bytes::new(), None));
+    }
+    if len > UNI_INFLIGHT_MAX_BYTES {
+        return Err(SError::ProtocolViolation);
     }
     let read_all = async {
-        let mut out = BytesMut::new();
-        let mut held_permits = Vec::new();
+        // Wait for the first payload bytes before reserving budget or allocating
+        // heap so stalled headers hold zero permits and zero memory.
         let mut scratch = [0u8; UNI_FRAME_CHUNK_SIZE];
+        let first_to_read = len.min(scratch.len());
+        let first_n = stream.read(&mut scratch[..first_to_read]).await?;
+        if first_n == 0 {
+            return Err(SError::from(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                "unexpected EOF reading udp stream frame",
+            )));
+        }
+
+        // Reserve the entire frame's budget atomically in a single permit so
+        // concurrent incomplete frames cannot deadlock each other and the
+        // reservation remains held until `udp.send_to` completes.
+        let permit = budget
+            .clone()
+            .acquire_many_owned(len as u32)
+            .await
+            .map_err(|_| SError::UDPSessionClosed("udp frame budget closed".into()))?;
+
+        let mut out = BytesMut::with_capacity(first_n);
+        out.extend_from_slice(&scratch[..first_n]);
         while out.len() < len {
             let to_read = (len - out.len()).min(scratch.len());
             let n = stream.read(&mut scratch[..to_read]).await?;
@@ -990,15 +1034,9 @@ async fn read_framed_udp_packet<R: tokio::io::AsyncRead + Unpin>(
                     "unexpected EOF reading udp stream frame",
                 )));
             }
-            let permit = budget
-                .clone()
-                .acquire_many_owned(n as u32)
-                .await
-                .map_err(|_| SError::UDPSessionClosed("udp frame budget closed".into()))?;
-            held_permits.push(permit);
             out.extend_from_slice(&scratch[..n]);
         }
-        Ok(out.freeze())
+        Ok((out.freeze(), Some(permit)))
     };
     tokio::time::timeout(deadline, read_all)
         .await

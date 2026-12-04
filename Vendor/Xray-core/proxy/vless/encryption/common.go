@@ -224,6 +224,7 @@ func ParsePadding(padding string, paddingLens, paddingGaps *[][3]int) (err error
 	if padding == "" {
 		return
 	}
+	const maxTotalPaddingLen = 18 + 65535
 	maxLen := 0
 	for i, s := range strings.Split(padding, ".") {
 		x := strings.Split(s, "-")
@@ -240,18 +241,22 @@ func ParsePadding(padding string, paddingLens, paddingGaps *[][3]int) (err error
 		if y[2], err = strconv.Atoi(x[2]); err != nil {
 			return
 		}
+		if y[0] < 0 || y[1] < 0 || y[2] < 0 {
+			return errors.New("invalid negative padding parameter: " + s)
+		}
 		if i == 0 && (y[0] < 100 || y[1] < 18+17 || y[2] < 18+17) {
 			return errors.New("first padding length must not be smaller than 35")
 		}
 		if i%2 == 0 {
+			itemMax := max(y[1], y[2])
+			if itemMax > maxTotalPaddingLen-maxLen {
+				return errors.New("total padding length must not be larger than 65553")
+			}
 			*paddingLens = append(*paddingLens, y)
-			maxLen += max(y[1], y[2])
+			maxLen += itemMax
 		} else {
 			*paddingGaps = append(*paddingGaps, y)
 		}
-	}
-	if maxLen > 18+65535 {
-		return errors.New("total padding length must not be larger than 65553")
 	}
 	return
 }

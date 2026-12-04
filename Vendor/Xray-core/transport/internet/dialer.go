@@ -19,6 +19,7 @@ import (
 	"github.com/xtls/xray-core/transport"
 	"github.com/xtls/xray-core/transport/internet/stat"
 	"github.com/xtls/xray-core/transport/pipe"
+	"google.golang.org/protobuf/proto"
 )
 
 // Dialer is the interface for dialing outbound connections.
@@ -224,14 +225,72 @@ func redirect(ctx context.Context, dst net.Destination, obt string, h outbound.H
 }
 
 var (
-	addressPortLookupSRV = func(ctx context.Context, service, proto, name string) (string, []*gonet.SRV, error) {
-		return net.DefaultResolver.LookupSRV(ctx, service, proto, name)
-	}
-	addressPortLookupTXT = func(ctx context.Context, name string) ([]string, error) {
-		return net.DefaultResolver.LookupTXT(ctx, name)
-	}
+	addressPortLookupSRV     func(ctx context.Context, service, proto, name string, sockopt *SocketConfig) (string, []*gonet.SRV, error)
+	addressPortLookupTXT     func(ctx context.Context, name string, sockopt *SocketConfig) ([]string, error)
 	addressPortLookupTimeout = 5 * time.Second
 )
+
+func init() {
+	addressPortLookupSRV = func(ctx context.Context, service, proto, name string, sockopt *SocketConfig) (string, []*gonet.SRV, error) {
+		return addressPortResolver(ctx, name, sockopt).LookupSRV(ctx, service, proto, name)
+	}
+	addressPortLookupTXT = func(ctx context.Context, name string, sockopt *SocketConfig) ([]string, error) {
+		return addressPortResolver(ctx, name, sockopt).LookupTXT(ctx, name)
+	}
+}
+
+func addressPortResolver(ctx context.Context, domain string, sockopt *SocketConfig) *gonet.Resolver {
+	dc, _ := systemDialerFeatures(ctx)
+	var forcedServer net.Destination
+	hasForcedServer := false
+	if sl, ok := dc.(dns.ServerLookup); ok {
+		if srv, found := sl.ServerFor(domain); found && srv.IsValid() {
+			forcedServer = srv
+			hasForcedServer = true
+		}
+	}
+	needsProtectedDial := hasForcedServer ||
+		RequiredSocketController != nil ||
+		len(Controllers) > 0 ||
+		(sockopt != nil && (len(sockopt.DialerProxy) > 0 || sockopt.Mark != 0 || sockopt.Interface != ""))
+	if !needsProtectedDial {
+		return net.DefaultResolver
+	}
+	var dialSockopt *SocketConfig
+	if sockopt != nil {
+		cloned := proto.Clone(sockopt).(*SocketConfig)
+		cloned.AddressPortStrategy = AddressPortStrategy_None
+		cloned.DomainStrategy = DomainStrategy_AS_IS
+		dialSockopt = cloned
+	}
+	return &gonet.Resolver{
+		PreferGo: true,
+		Dial: func(dialCtx context.Context, network, address string) (gonet.Conn, error) {
+			var target net.Destination
+			if hasForcedServer {
+				target = forcedServer
+				if target.Network == net.Network_Unknown {
+					if strings.HasPrefix(network, "tcp") {
+						target.Network = net.Network_TCP
+					} else {
+						target.Network = net.Network_UDP
+					}
+				}
+			} else {
+				netProto := "udp"
+				if strings.HasPrefix(network, "tcp") {
+					netProto = "tcp"
+				}
+				var err error
+				target, err = net.ParseDestination(netProto + ":" + address)
+				if err != nil {
+					return nil, err
+				}
+			}
+			return DialSystem(dialCtx, target, dialSockopt)
+		},
+	}
+}
 
 func checkAddressPortStrategy(ctx context.Context, dest net.Destination, sockopt *SocketConfig) (*net.Destination, error) {
 	if sockopt.AddressPortStrategy == AddressPortStrategy_None {
@@ -282,7 +341,7 @@ func checkAddressPortStrategy(ctx context.Context, dest net.Destination, sockopt
 		if len(parts) != 3 || len(parts[0]) <= 1 || len(parts[1]) <= 1 || parts[0][0] != '_' || parts[1][0] != '_' || len(parts[2]) == 0 {
 			return nil, errors.New("invalid address format ", dest.Address.String())
 		}
-		_, srvRecords, err := addressPortLookupSRV(lookupCtx, parts[0][1:], parts[1][1:], parts[2])
+		_, srvRecords, err := addressPortLookupSRV(lookupCtx, parts[0][1:], parts[1][1:], parts[2], sockopt)
 		if err != nil {
 			return nil, errors.New("failed to lookup SRV record").Base(err)
 		}
@@ -304,7 +363,7 @@ func checkAddressPortStrategy(ctx context.Context, dest net.Destination, sockopt
 	}
 	if OverrideBy == "txt" {
 		errors.LogDebug(ctx, "query TXT record for "+dest.Address.String())
-		txtRecords, err := addressPortLookupTXT(lookupCtx, dest.Address.String())
+		txtRecords, err := addressPortLookupTXT(lookupCtx, dest.Address.String(), sockopt)
 		if err != nil {
 			errors.LogError(ctx, "failed to lookup TXT record: "+err.Error())
 			return nil, errors.New("failed to lookup TXT record").Base(err)
@@ -332,6 +391,7 @@ func checkAddressPortStrategy(ctx context.Context, dest net.Destination, sockopt
 			}
 			return &newDest, nil
 		}
+		return nil, errors.New("no valid TXT record for ", dest.Address.String())
 	}
 	return nil, nil
 }
@@ -371,7 +431,9 @@ func DialSystem(ctx context.Context, dest net.Destination, sockopt *SocketConfig
 		return effectiveSystemDialer.Dial(ctx, src, dest, sockopt)
 	}
 
-	if newDest, err := checkAddressPortStrategy(ctx, dest, sockopt); err == nil && newDest != nil {
+	if newDest, err := checkAddressPortStrategy(ctx, dest, sockopt); err != nil {
+		return nil, errors.New("failed to apply address/port strategy").Base(err)
+	} else if newDest != nil {
 		errors.LogInfo(ctx, "replace destination with "+newDest.String())
 		dest = *newDest
 	}

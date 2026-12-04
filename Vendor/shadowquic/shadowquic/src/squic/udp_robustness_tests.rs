@@ -414,14 +414,16 @@ async fn framed_udp_packet_read_enforces_aggregate_inflight_budget() {
         .unwrap_err();
     assert!(matches!(err, SError::UDPSessionClosed(_)));
 
-    // Releasing the budget lets a fresh frame succeed and returns permits on completion.
+    // Releasing the budget lets a fresh frame succeed; the returned permit stays held until dropped.
     drop(held);
     let (mut writer2, mut reader2) = tokio::io::duplex(4096);
     writer2.write_all(&[0xCD; 64]).await.unwrap();
-    let frame = read_framed_udp_packet(&mut reader2, 64, &budget, Duration::from_secs(1))
+    let (frame, permit) = read_framed_udp_packet(&mut reader2, 64, &budget, Duration::from_secs(1))
         .await
         .unwrap();
     assert_eq!(frame.len(), 64);
+    assert_eq!(budget.available_permits(), 64);
+    drop(permit);
     assert_eq!(budget.available_permits(), 128);
 }
 
@@ -504,4 +506,193 @@ async fn id_store_rejects_conflicting_owner_and_drop_is_generation_keyed() {
     // Dropping session1 removes its slot synchronously without spawning a task.
     drop(session1);
     assert!(!store.inner.read().unwrap().contains_key(&55));
+}
+
+struct BlockingUdpSend {
+    entered: mpsc::Sender<Bytes>,
+    gate: Arc<tokio::sync::Notify>,
+}
+
+#[async_trait]
+impl UdpSend for BlockingUdpSend {
+    async fn send_to(&self, buf: Bytes, _addr: SocksAddr) -> Result<usize, SError> {
+        let len = buf.len();
+        let _ = self.entered.send(buf).await;
+        self.gate.notified().await;
+        Ok(len)
+    }
+}
+
+#[tokio::test]
+async fn id_store_cancellation_during_prelude_send_releases_claim_for_reuse() {
+    let store: IDStore<(AnyUdpSend, SocksAddr)> = IDStore::default();
+    assert!(
+        store
+            .feed_datagram(77, Bytes::from_static(b"prelude-pkt"))
+            .await
+            .unwrap()
+    );
+
+    let (entered_tx, mut entered_rx) = mpsc::channel(4);
+    let gate = Arc::new(tokio::sync::Notify::new());
+    let blocker = Arc::new(BlockingUdpSend {
+        entered: entered_tx,
+        gate: gate.clone(),
+    });
+
+    let store_clone = store.clone();
+    let task = tokio::spawn(async move {
+        let mut session1 = AssociateRecvSession::new(store_clone);
+        let _ = session1
+            .store_socket(77, "1.1.1.1:53".parse().unwrap(), blocker)
+            .await;
+    });
+
+    // Wait until session1 holds claiming_owner and is suspended inside socket.send_to().
+    let got = tokio::time::timeout(Duration::from_secs(2), entered_rx.recv())
+        .await
+        .expect("timed out waiting for prelude send_to")
+        .unwrap();
+    assert_eq!(&got[..], b"prelude-pkt");
+
+    // Cancel the association task mid-send.
+    task.abort();
+    let _ = task.await;
+
+    // Claim MUST have been released synchronously on drop so ID 77 is never stranded.
+    {
+        let guard = store.inner.read().unwrap();
+        if let Some(Err(pending)) = guard.get(&77) {
+            assert_eq!(
+                pending.claiming_owner, None,
+                "cancelled store_socket_with_prelude left claiming_owner stranded"
+            );
+        }
+    }
+
+    // A subsequent association can immediately claim and reuse context ID 77.
+    let (tx2, mut rx2) = mpsc::channel::<(Bytes, SocksAddr)>(8);
+    let mut session2 = AssociateRecvSession::new(store.clone());
+    session2
+        .store_socket(77, "8.8.8.8:53".parse().unwrap(), Arc::new(tx2))
+        .await
+        .unwrap();
+    assert!(
+        !store
+            .feed_datagram(77, Bytes::from_static(b"reused-ok"))
+            .await
+            .unwrap()
+    );
+    assert_eq!(
+        delivered(&mut rx2).await,
+        Some(Bytes::from_static(b"reused-ok"))
+    );
+}
+
+#[tokio::test]
+async fn framed_udp_packet_concurrent_frames_against_blocked_udp_sink_no_deadlock_and_hold_budget()
+{
+    // 1. Two concurrent fragmented 96-byte frames sharing a 128-byte budget must NOT
+    // deadlock each other: atomic per-frame reservation lets frame 1 complete and release,
+    // then frame 2 acquires and completes.
+    let budget = Arc::new(Semaphore::new(128));
+    let (mut w1, mut r1) = tokio::io::duplex(256);
+    let (mut w2, mut r2) = tokio::io::duplex(256);
+    w1.write_all(&[0x11; 48]).await.unwrap();
+    w2.write_all(&[0x22; 48]).await.unwrap();
+
+    let b1 = budget.clone();
+    let t1 = tokio::spawn(async move {
+        let (pkt, permit) = read_framed_udp_packet(&mut r1, 96, &b1, Duration::from_secs(2))
+            .await
+            .unwrap();
+        drop(permit);
+        pkt
+    });
+    let b2 = budget.clone();
+    let t2 = tokio::spawn(async move {
+        let (pkt, permit) = read_framed_udp_packet(&mut r2, 96, &b2, Duration::from_secs(2))
+            .await
+            .unwrap();
+        drop(permit);
+        pkt
+    });
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    w1.write_all(&[0x11; 48]).await.unwrap();
+    w2.write_all(&[0x22; 48]).await.unwrap();
+
+    let (p1, p2) = tokio::time::timeout(Duration::from_secs(2), async {
+        (t1.await.unwrap(), t2.await.unwrap())
+    })
+    .await
+    .expect("concurrent partial frames deadlocked under shared budget");
+    assert_eq!(p1.len(), 96);
+    assert_eq!(p2.len(), 96);
+    assert_eq!(budget.available_permits(), 128);
+
+    // 2. End-to-end unistream delivery against a blocked UDP sink:
+    // the frame's budget reservation stays held through udp.send_to() so a second frame
+    // waits until delivery unblocks rather than bypassing the cap.
+    let (conn, _ds, us, _) = mock();
+    let _held_budget = conn
+        .uni_inflight_budget
+        .clone()
+        .acquire_many_owned((UNI_INFLIGHT_MAX_BYTES - 128) as u32)
+        .await
+        .unwrap();
+    let (entered_tx, mut entered_rx) = mpsc::channel(4);
+    let gate = Arc::new(tokio::sync::Notify::new());
+    let blocker = Arc::new(BlockingUdpSend {
+        entered: entered_tx,
+        gate: gate.clone(),
+    });
+    conn.recv_id_store
+        .store_socket(6, (blocker as AnyUdpSend, "1.1.1.1:53".parse().unwrap()))
+        .await;
+    let h = tokio::spawn(handle_udp_packet_recv(conn.clone()));
+
+    let send_uni_frame = |us: mpsc::Sender<tokio::io::DuplexStream>, byte: u8| async move {
+        let (mut w, r) = tokio::io::duplex(512);
+        let mut buf = Vec::new();
+        SQPacketDatagramHeader { id: 6 }
+            .encode(&mut buf)
+            .await
+            .unwrap();
+        100u16.encode(&mut buf).await.unwrap();
+        buf.extend_from_slice(&[byte; 100]);
+        w.write_all(&buf).await.unwrap();
+        us.send(r).await.unwrap();
+        w
+    };
+
+    let _w1 = send_uni_frame(us.clone(), 0xAA).await;
+    let got1 = tokio::time::timeout(Duration::from_secs(2), entered_rx.recv())
+        .await
+        .expect("frame 1 did not reach udp.send_to")
+        .unwrap();
+    assert_eq!(got1.len(), 100);
+    // While frame 1 is blocked inside udp.send_to, its 100-byte reservation MUST remain held.
+    assert_eq!(conn.uni_inflight_budget.available_permits(), 28);
+
+    // Frame 2 (100 bytes) cannot exceed the 128-byte budget while frame 1 is blocked.
+    let _w2 = send_uni_frame(us.clone(), 0xBB).await;
+    assert!(
+        tokio::time::timeout(Duration::from_millis(80), entered_rx.recv())
+            .await
+            .is_err(),
+        "frame 2 bypassed aggregate budget while frame 1 was blocked in udp.send_to"
+    );
+
+    // Unblock frame 1 -> its permit drops -> frame 2 acquires budget and reaches udp.send_to.
+    gate.notify_one();
+    let got2 = tokio::time::timeout(Duration::from_secs(2), entered_rx.recv())
+        .await
+        .expect("frame 2 did not proceed after frame 1 unblocked")
+        .unwrap();
+    assert_eq!(got2.len(), 100);
+    assert_eq!(got2[0], 0xBB);
+    gate.notify_one();
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    assert_eq!(conn.uni_inflight_budget.available_permits(), 128);
+    h.abort();
 }

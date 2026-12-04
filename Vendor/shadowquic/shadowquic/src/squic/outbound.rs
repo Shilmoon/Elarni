@@ -117,8 +117,10 @@ pub async fn handle_request<C: QuicConnection>(
 }
 
 /// Waits for the first of the two: the early data outcome, or the end of the
-/// request that was started as early data. `Ok(rejected)` when the handshake
-/// has finished and `request` is still to be driven or replaced.
+/// request that was started as early data.
+///
+/// Never publishes a successful 0-RTT result or transitions into 1-RTT without
+/// first observing a successful authentication verdict from `outcome`.
 async fn early_data_rejected<T>(
     outcome: &mut EarlyDataOutcome,
     request: &mut (impl Future<Output = Result<T, SError>> + Unpin),
@@ -127,13 +129,27 @@ async fn early_data_rejected<T>(
         biased;
         rejected = &mut *outcome => Ok(Ok(rejected?)),
         ended = &mut *request => match ended {
-            Ok(done) => Ok(Err(done)),
+            Ok(done) => {
+                // Enforce the authentication / JLS verdict before publishing any
+                // result that arrived while the 0-RTT handshake was still pending.
+                let rejected = (&mut *outcome).await?;
+                if rejected {
+                    Ok(Ok(true))
+                } else {
+                    Ok(Err(done))
+                }
+            }
             // A rejected stream fails as soon as the handshake finishes, which
             // can be seen here before the outcome was polled again.
             Err(error) => match poll_now(&mut *outcome) {
                 Some(Ok(true)) => Ok(Ok(true)),
                 Some(Err(auth_err)) => Err(auth_err.into()),
-                _ => Err(error),
+                Some(Ok(false)) => Err(error),
+                None => match (&mut *outcome).await {
+                    Ok(true) => Ok(Ok(true)),
+                    Err(auth_err) => Err(auth_err.into()),
+                    Ok(false) => Err(error),
+                },
             },
         },
     }
@@ -259,27 +275,25 @@ async fn relay_udp<C: QuicConnection>(
 }
 
 /// Sends `req` on a new stream and decodes the reply. A request sent as early
-/// data that the server rejected is sent once more.
+/// data that the server rejected is sent once more. Never returns a 0-RTT reply
+/// before the handshake and JLS authentication verdict succeed.
 async fn request_reply<C: QuicConnection, R: SDecode>(
     sq_conn: &SQConn<C>,
     req: &SQReq,
 ) -> SResult<R> {
     let (mut send, mut recv, _id) = sq_conn.open_bi().await?;
-    let early = sq_conn.conn.early_data_outcome(&send);
-    let first = async {
+    let Some(mut outcome) = sq_conn.conn.early_data_outcome(&send) else {
+        req.encode(&mut send).await?;
+        return R::decode(&mut recv).await;
+    };
+    let mut first = Box::pin(async {
         req.encode(&mut send).await?;
         R::decode(&mut recv).await
-    };
-    let error = match first.await {
-        Ok(reply) => return Ok(reply),
-        Err(error) => error,
-    };
-    let rejected = match early {
-        Some(outcome) => outcome.await?,
-        None => false,
-    };
-    if !rejected {
-        return Err(error);
+    });
+    match early_data_rejected(&mut outcome, &mut first).await? {
+        Err(reply) => return Ok(reply),
+        Ok(false) => return first.await,
+        Ok(true) => drop(first),
     }
     let (mut send, mut recv, _id) = sq_conn.open_bi().await?;
     req.encode(&mut send).await?;
@@ -653,5 +667,148 @@ mod tests {
         assert!(print_stats(&sq_conn).await.is_ok());
         assert!(print_stats(&sq_conn).await.is_ok());
         assert_eq!(open_bi_calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[derive(Clone)]
+    struct ReplyMockConn {
+        reply_bytes: Bytes,
+        early_outcome: Arc<tokio::sync::Mutex<Option<EarlyDataOutcome>>>,
+    }
+
+    #[async_trait]
+    impl QuicConnection for ReplyMockConn {
+        type SendStream = tokio::io::DuplexStream;
+        type RecvStream = tokio::io::DuplexStream;
+
+        async fn open_bi(
+            &self,
+        ) -> Result<(Self::SendStream, Self::RecvStream, u64), QuicErrorRepr> {
+            let (send, mut peer_recv) = tokio::io::duplex(256);
+            let (mut peer_send, recv) = tokio::io::duplex(256);
+            let reply = self.reply_bytes.clone();
+            tokio::spawn(async move {
+                let mut sink = [0u8; 64];
+                let _ = peer_recv.read(&mut sink).await;
+                let _ = peer_send.write_all(&reply).await;
+                let _ = peer_send.shutdown().await;
+            });
+            Ok((send, recv, 0))
+        }
+
+        async fn accept_bi(
+            &self,
+        ) -> Result<(Self::SendStream, Self::RecvStream, u64), QuicErrorRepr> {
+            std::future::pending().await
+        }
+        async fn open_uni(&self) -> Result<(Self::SendStream, u64), QuicErrorRepr> {
+            std::future::pending().await
+        }
+        async fn accept_uni(&self) -> Result<(Self::RecvStream, u64), QuicErrorRepr> {
+            std::future::pending().await
+        }
+        async fn read_datagram(&self) -> Result<Bytes, QuicErrorRepr> {
+            std::future::pending().await
+        }
+        async fn send_datagram(&self, _bytes: Bytes) -> Result<(), QuicErrorRepr> {
+            Ok(())
+        }
+        fn close(&self, _error_code: u64, _reason: &[u8]) {}
+        fn close_reason(&self) -> Option<QuicErrorRepr> {
+            None
+        }
+        fn remote_address(&self) -> SocketAddr {
+            "127.0.0.1:443".parse().unwrap()
+        }
+        fn peer_id(&self) -> u64 {
+            0
+        }
+        fn early_data_outcome(&self, _stream: &Self::SendStream) -> Option<EarlyDataOutcome> {
+            self.early_outcome
+                .try_lock()
+                .ok()
+                .and_then(|mut g| g.take())
+        }
+    }
+
+    #[tokio::test]
+    async fn request_reply_enforces_jls_verdict_before_returning_early_reply() {
+        let mut wire = Vec::new();
+        let reply: Result<ConnStats, SQExtError> = Ok(ConnStats {
+            lost_packets: 0,
+            sent_packets: 1,
+            rtt: 1.0,
+            current_mtu: 1300,
+        });
+        reply.encode(&mut wire).await.unwrap();
+
+        let (tx, rx) = tokio::sync::oneshot::channel::<Result<bool, QuicErrorRepr>>();
+        let outcome: EarlyDataOutcome =
+            Box::pin(async move { rx.await.unwrap_or(Err(QuicErrorRepr::JlsAuthFailed)) });
+        let mock = ReplyMockConn {
+            reply_bytes: Bytes::from(wire),
+            early_outcome: Arc::new(tokio::sync::Mutex::new(Some(outcome))),
+        };
+        let sq_conn = SQConn::new(mock, SetOnce::new_with(Some(Ok("user".into()))));
+        let req = SQReq::SQExtension(SQExtOpcode::Conn(ExtOpcodeConn::GetConnStats));
+
+        let mut fut = Box::pin(request_reply::<_, Result<ConnStats, SQExtError>>(
+            &sq_conn, &req,
+        ));
+        // Even though the peer sends a complete reply immediately, request_reply MUST NOT
+        // return Ok(reply) while the 0-RTT JLS verdict is still pending.
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), &mut fut)
+                .await
+                .is_err(),
+            "request_reply published a 0-RTT reply before the JLS verdict arrived"
+        );
+
+        let _ = tx.send(Err(QuicErrorRepr::JlsAuthFailed));
+        let err = match fut.await {
+            Ok(_) => panic!("request_reply returned Ok despite JlsAuthFailed"),
+            Err(err) => err,
+        };
+        assert!(matches!(
+            err,
+            SError::QuicError(QuicErrorRepr::JlsAuthFailed)
+        ));
+    }
+
+    #[tokio::test]
+    async fn early_data_rejected_blocks_early_success_and_aborts_open_stream_on_jls_failure() {
+        // 1. Request completes Ok before outcome resolves -> must wait and fail on JlsAuthFailed.
+        let (tx, rx) = tokio::sync::oneshot::channel::<Result<bool, QuicErrorRepr>>();
+        let mut outcome: EarlyDataOutcome = Box::pin(async move { rx.await.unwrap() });
+        let mut fast_ok = Box::pin(async { Ok::<u32, SError>(42) });
+        let handle =
+            tokio::spawn(async move { early_data_rejected(&mut outcome, &mut fast_ok).await });
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert!(
+            !handle.is_finished(),
+            "must not return Ok before JLS verdict"
+        );
+        tx.send(Err(QuicErrorRepr::JlsAuthFailed)).unwrap();
+        let err = handle.await.unwrap().unwrap_err();
+        assert!(matches!(
+            err,
+            SError::QuicError(QuicErrorRepr::JlsAuthFailed)
+        ));
+
+        // 2. Open stream still pending when outcome fails -> aborts immediately without 1-RTT transition.
+        let (tx2, rx2) = tokio::sync::oneshot::channel::<Result<bool, QuicErrorRepr>>();
+        let mut outcome2: EarlyDataOutcome = Box::pin(async move { rx2.await.unwrap() });
+        let mut stalled = Box::pin(std::future::pending::<Result<u32, SError>>());
+        let handle2 =
+            tokio::spawn(async move { early_data_rejected(&mut outcome2, &mut stalled).await });
+        tx2.send(Err(QuicErrorRepr::JlsAuthFailed)).unwrap();
+        let err2 = tokio::time::timeout(Duration::from_secs(1), handle2)
+            .await
+            .expect("open stream must abort promptly on JLS failure")
+            .unwrap()
+            .unwrap_err();
+        assert!(matches!(
+            err2,
+            SError::QuicError(QuicErrorRepr::JlsAuthFailed)
+        ));
     }
 }

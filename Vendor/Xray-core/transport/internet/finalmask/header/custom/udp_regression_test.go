@@ -1,7 +1,9 @@
 package custom
 
 import (
+	"errors"
 	"net"
+	"os"
 	"sync"
 	"testing"
 	"time"
@@ -13,6 +15,7 @@ type stubPacketConn struct {
 	mu       sync.Mutex
 	closed   bool
 	readCh   chan []byte
+	readErr  chan error
 	local    net.Addr
 	written  [][]byte
 	closeCh  chan struct{}
@@ -21,7 +24,8 @@ type stubPacketConn struct {
 
 func newStubPacketConn() *stubPacketConn {
 	return &stubPacketConn{
-		readCh:  make(chan []byte, 32),
+		readCh:  make(chan []byte, 64),
+		readErr: make(chan error, 4),
 		local:   &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 12345},
 		closeCh: make(chan struct{}),
 	}
@@ -29,6 +33,8 @@ func newStubPacketConn() *stubPacketConn {
 
 func (s *stubPacketConn) ReadFrom(p []byte) (int, net.Addr, error) {
 	select {
+	case err := <-s.readErr:
+		return 0, nil, err
 	case pkt := <-s.readCh:
 		n := copy(p, pkt)
 		return n, &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 54321}, nil
@@ -161,5 +167,73 @@ func TestUDPStandaloneCloseUnblocksConcurrentWaitersAndFullQueue(t *testing.T) {
 		case <-time.After(2 * time.Second):
 			t.Fatal("WriteTo waiter hung after Close")
 		}
+	}
+}
+
+func TestUDPStandaloneRejectsWaiterAfterReaderExitAndCompletesHandshakeUnderFullQueue(t *testing.T) {
+	cfg := &UDPStandaloneConfig{
+		Client: []*UDPItem{{Packet: []byte{0x01, 0x02}}},
+		Server: []*UDPItem{{Packet: []byte{0x03, 0x04}}},
+	}
+	peer := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 54321}
+
+	// 1. After readerLoop exits on a socket error (e.g. read deadline), a subsequent WriteTo
+	// must reject waiter registration immediately instead of blocking forever.
+	rawErr := newStubPacketConn()
+	connErr, err := NewConnClientUDPStandalone(cfg, rawErr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer connErr.Close()
+
+	rawErr.readErr <- os.ErrDeadlineExceeded
+	var sink [16]byte
+	if _, _, err := connErr.ReadFrom(sink[:]); !errors.Is(err, os.ErrDeadlineExceeded) {
+		t.Fatalf("ReadFrom err = %v, want os.ErrDeadlineExceeded", err)
+	}
+
+	writeDone := make(chan error, 1)
+	go func() {
+		_, err := connErr.WriteTo([]byte("after-reader-exit"), peer)
+		writeDone <- err
+	}()
+	select {
+	case err := <-writeDone:
+		if !errors.Is(err, os.ErrDeadlineExceeded) {
+			t.Fatalf("WriteTo after reader exit err = %v, want os.ErrDeadlineExceeded", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("WriteTo hung registering waiter after readerLoop exited")
+	}
+
+	// 2. A full payload queue (no active ReadFrom draining it) must NOT stall readerLoop
+	// from observing an incoming handshake reply.
+	rawFull := newStubPacketConn()
+	connFull, err := NewConnClientUDPStandalone(cfg, rawFull)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer connFull.Close()
+
+	// Saturate the 16-slot delivery queue with 24 non-handshake packets before WriteTo.
+	for i := 0; i < 24; i++ {
+		rawFull.readCh <- []byte{0x99, 0x99, byte(i)}
+	}
+	handshakeDone := make(chan error, 1)
+	go func() {
+		_, err := connFull.WriteTo([]byte("hello"), peer)
+		handshakeDone <- err
+	}()
+	// Wait briefly until WriteTo registers its waiter, then send the handshake reply.
+	time.Sleep(30 * time.Millisecond)
+	rawFull.readCh <- []byte{0x03, 0x04}
+
+	select {
+	case err := <-handshakeDone:
+		if err != nil {
+			t.Fatalf("WriteTo handshake under full queue failed: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("handshake stalled behind full payload delivery queue")
 	}
 }

@@ -65,6 +65,7 @@ type Handler struct {
 	reverse       *Reverse
 
 	testpre    uint32
+	baseCtx    context.Context
 	preMu      sync.Mutex
 	preStarted bool
 	preClosed  bool
@@ -98,6 +99,7 @@ func New(ctx context.Context, config *Config) (*Handler, error) {
 		server:        server,
 		policyManager: v.GetFeature(policy.ManagerType()).(policy.Manager),
 		cone:          ctx.Value("cone").(bool),
+		baseCtx:       core.ToBackgroundDetachedContext(ctx),
 	}
 
 	a := handler.server.User.Account.(*vless.MemoryAccount)
@@ -188,7 +190,7 @@ func (h *Handler) Close() error {
 	return nil
 }
 
-func (h *Handler) ensurePreConns(dialer internet.Dialer, dest net.Destination) (chan *ConnExpire, context.Context, bool) {
+func (h *Handler) ensurePreConns(flowCtx context.Context, dialer internet.Dialer, dest net.Destination) (chan *ConnExpire, context.Context, bool) {
 	h.preMu.Lock()
 	defer h.preMu.Unlock()
 	if h.preClosed {
@@ -196,7 +198,16 @@ func (h *Handler) ensurePreConns(dialer internet.Dialer, dest net.Destination) (
 	}
 	if !h.preStarted {
 		h.preStarted = true
-		h.preCtx, h.preCancel = context.WithCancel(context.Background())
+		parentCtx := h.baseCtx
+		if parentCtx == nil {
+			parentCtx = context.Background()
+			if flowCtx != nil {
+				if features := internet.SystemDialerFeatures(flowCtx); features != nil {
+					parentCtx = internet.ContextWithSystemDialerFeatures(parentCtx, features)
+				}
+			}
+		}
+		h.preCtx, h.preCancel = context.WithCancel(parentCtx)
 		h.preConns = make(chan *ConnExpire)
 		workers := min(h.testpre, maxVLESSPreConns)
 		for range workers {
@@ -215,6 +226,10 @@ func (h *Handler) preConnWorker(workerCtx context.Context, ch chan *ConnExpire, 
 			return
 		}
 		dialCtx := xctx.ContextWithID(workerCtx, session.NewID())
+		dialCtx = session.ContextWithOutbounds(dialCtx, []*session.Outbound{{
+			Name:   "vless",
+			Target: dest,
+		}})
 		conn, err := dialer.Dial(dialCtx, dest)
 		if err != nil {
 			if workerCtx.Err() != nil {
@@ -273,8 +288,14 @@ func (h *Handler) Process(ctx context.Context, link *transport.Link, dialer inte
 		return errors.New("XTLS rejected UDP/443 traffic")
 	}
 
-	if h.testpre > 0 && h.reverse == nil {
-		preCh, preCtx, ok := h.ensurePreConns(dialer, rec.Destination)
+	perFlowGateway := ob.Gateway != nil
+	if !perFlowGateway {
+		if pg, ok := dialer.(interface{ HasPerFlowGateway() bool }); ok && pg.HasPerFlowGateway() {
+			perFlowGateway = true
+		}
+	}
+	if h.testpre > 0 && h.reverse == nil && !perFlowGateway {
+		preCh, preCtx, ok := h.ensurePreConns(ctx, dialer, rec.Destination)
 		if !ok {
 			return errors.New("closed handler")
 		}

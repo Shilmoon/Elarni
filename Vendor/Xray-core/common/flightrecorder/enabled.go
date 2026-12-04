@@ -204,23 +204,19 @@ func sampleRuntimeMetrics() map[string]int64 {
 	stackSys := u64(samples[5]) + u64(samples[6])
 	goroutines := u64(samples[7])
 	gcCount := u64(samples[8])
-	var gcPauseNs int64
+	var gcPauseCPUNs int64
 	if samples[9].Value.Kind() == metrics.KindFloat64 {
-		procs := runtime.GOMAXPROCS(0)
-		if procs < 1 {
-			procs = 1
-		}
-		gcPauseNs = int64(samples[9].Value.Float64() / float64(procs) * float64(time.Second))
+		gcPauseCPUNs = int64(samples[9].Value.Float64() * float64(time.Second))
 	}
 	return map[string]int64{
-		"heap":          int64(heapObjects),
-		"heap_sys":      int64(heapObjects + heapUnused + heapFree + heapReleased),
-		"sys":           int64(totalSys),
-		"heap_released": int64(heapReleased),
-		"stack_sys":     int64(stackSys),
-		"goroutines":    int64(goroutines),
-		"gc_count":      int64(gcCount),
-		"gc_pause_ns":   gcPauseNs,
+		"heap":            int64(heapObjects),
+		"heap_sys":        int64(heapObjects + heapUnused + heapFree + heapReleased),
+		"sys":             int64(totalSys),
+		"heap_released":   int64(heapReleased),
+		"stack_sys":       int64(stackSys),
+		"goroutines":      int64(goroutines),
+		"gc_count":        int64(gcCount),
+		"gc_pause_cpu_ns": gcPauseCPUNs,
 	}
 }
 

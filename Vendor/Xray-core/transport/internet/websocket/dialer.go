@@ -5,6 +5,7 @@ import (
 	_ "embed"
 	"encoding/base64"
 	"io"
+	"os"
 	"sync"
 	"time"
 
@@ -165,16 +166,29 @@ func dialWebSocket(ctx context.Context, dest net.Destination, streamSettings *in
 }
 
 type delayDialConn struct {
-	mu             sync.Mutex
-	conn           net.Conn
-	closed         bool
-	dialed         chan struct{}
-	dialedOnce     sync.Once
-	cancel         context.CancelFunc
-	ctx            context.Context
-	dest           net.Destination
-	streamSettings *internet.MemoryStreamConfig
-	dial           func(context.Context, net.Destination, *internet.MemoryStreamConfig, []byte) (net.Conn, error)
+	mu               sync.Mutex
+	writeMu          sync.Mutex
+	conn             net.Conn
+	closed           bool
+	dialed           chan struct{}
+	dialedOnce       sync.Once
+	readDeadline     time.Time
+	hasReadDeadline  bool
+	writeDeadline    time.Time
+	hasWriteDeadline bool
+	readDeadlineCh   chan struct{}
+	cancel           context.CancelFunc
+	ctx              context.Context
+	dest             net.Destination
+	streamSettings   *internet.MemoryStreamConfig
+	dial             func(context.Context, net.Destination, *internet.MemoryStreamConfig, []byte) (net.Conn, error)
+}
+
+func (d *delayDialConn) notifyReadDeadlineLocked() {
+	if d.readDeadlineCh != nil {
+		close(d.readDeadlineCh)
+		d.readDeadlineCh = make(chan struct{})
+	}
 }
 
 // LocalAddr returns nil until the deferred WebSocket dial has completed.
@@ -202,43 +216,64 @@ func (d *delayDialConn) RemoteAddr() net.Addr {
 func (d *delayDialConn) SetDeadline(t time.Time) error {
 	d.mu.Lock()
 	c := d.conn
-	d.mu.Unlock()
 	if c == nil {
+		d.readDeadline = t
+		d.hasReadDeadline = !t.IsZero()
+		d.writeDeadline = t
+		d.hasWriteDeadline = !t.IsZero()
+		d.notifyReadDeadlineLocked()
+		d.mu.Unlock()
 		return nil
 	}
+	d.mu.Unlock()
 	return c.SetDeadline(t)
 }
 
 func (d *delayDialConn) SetReadDeadline(t time.Time) error {
 	d.mu.Lock()
 	c := d.conn
-	d.mu.Unlock()
 	if c == nil {
+		d.readDeadline = t
+		d.hasReadDeadline = !t.IsZero()
+		d.notifyReadDeadlineLocked()
+		d.mu.Unlock()
 		return nil
 	}
+	d.mu.Unlock()
 	return c.SetReadDeadline(t)
 }
 
 func (d *delayDialConn) SetWriteDeadline(t time.Time) error {
 	d.mu.Lock()
 	c := d.conn
-	d.mu.Unlock()
 	if c == nil {
+		d.writeDeadline = t
+		d.hasWriteDeadline = !t.IsZero()
+		d.mu.Unlock()
 		return nil
 	}
+	d.mu.Unlock()
 	return c.SetWriteDeadline(t)
 }
 
 func (d *delayDialConn) Write(b []byte) (int, error) {
+	d.writeMu.Lock()
+	defer d.writeMu.Unlock()
+
 	d.mu.Lock()
 	if d.closed {
 		d.mu.Unlock()
 		return 0, io.ErrClosedPipe
 	}
 	c := d.conn
+	hasWriteDeadline := d.hasWriteDeadline
+	writeDeadline := d.writeDeadline
 	d.mu.Unlock()
 
 	if c == nil {
+		if hasWriteDeadline && !time.Now().Before(writeDeadline) {
+			return 0, os.ErrDeadlineExceeded
+		}
 		ed := b
 		if len(ed) > int(d.streamSettings.ProtocolSettings.(*Config).Ed) {
 			ed = nil
@@ -247,8 +282,17 @@ func (d *delayDialConn) Write(b []byte) (int, error) {
 		if dialFn == nil {
 			dialFn = dialWebSocket
 		}
-		dialedConn, err := dialFn(d.ctx, d.dest, d.streamSettings, ed)
+		dialCtx := d.ctx
+		var dialCancel context.CancelFunc
+		if hasWriteDeadline {
+			dialCtx, dialCancel = context.WithDeadline(d.ctx, writeDeadline)
+			defer dialCancel()
+		}
+		dialedConn, err := dialFn(dialCtx, d.dest, d.streamSettings, ed)
 		if err != nil {
+			if hasWriteDeadline && d.ctx.Err() == nil && dialCtx.Err() == context.DeadlineExceeded {
+				return 0, os.ErrDeadlineExceeded
+			}
 			_ = d.Close()
 			return 0, errors.New("failed to dial WebSocket").Base(err)
 		}
@@ -258,18 +302,17 @@ func (d *delayDialConn) Write(b []byte) (int, error) {
 			_ = dialedConn.Close()
 			return 0, io.ErrClosedPipe
 		}
-		if d.conn == nil {
-			d.conn = dialedConn
-			c = dialedConn
-			d.dialedOnce.Do(func() {
-				close(d.dialed)
-			})
-		} else {
-			c = d.conn
-			d.mu.Unlock()
-			_ = dialedConn.Close()
-			return c.Write(b)
+		if d.hasReadDeadline {
+			_ = dialedConn.SetReadDeadline(d.readDeadline)
 		}
+		if d.hasWriteDeadline {
+			_ = dialedConn.SetWriteDeadline(d.writeDeadline)
+		}
+		d.conn = dialedConn
+		c = dialedConn
+		d.dialedOnce.Do(func() {
+			close(d.dialed)
+		})
 		d.mu.Unlock()
 		if ed != nil {
 			return len(ed), nil
@@ -279,17 +322,41 @@ func (d *delayDialConn) Write(b []byte) (int, error) {
 }
 
 func (d *delayDialConn) Read(b []byte) (int, error) {
-	d.mu.Lock()
-	if d.closed {
+	for {
+		d.mu.Lock()
+		if d.closed {
+			d.mu.Unlock()
+			return 0, io.ErrClosedPipe
+		}
+		c := d.conn
+		if c != nil {
+			d.mu.Unlock()
+			return c.Read(b)
+		}
+		hasDeadline := d.hasReadDeadline
+		deadline := d.readDeadline
+		if d.readDeadlineCh == nil {
+			d.readDeadlineCh = make(chan struct{})
+		}
+		notify := d.readDeadlineCh
 		d.mu.Unlock()
-		return 0, io.ErrClosedPipe
-	}
-	c := d.conn
-	d.mu.Unlock()
 
-	if c == nil {
+		var timer *time.Timer
+		var timerCh <-chan time.Time
+		if hasDeadline {
+			rem := time.Until(deadline)
+			if rem <= 0 {
+				return 0, os.ErrDeadlineExceeded
+			}
+			timer = time.NewTimer(rem)
+			timerCh = timer.C
+		}
+
 		select {
 		case <-d.ctx.Done():
+			if timer != nil {
+				timer.Stop()
+			}
 			d.mu.Lock()
 			closed := d.closed
 			d.mu.Unlock()
@@ -298,16 +365,17 @@ func (d *delayDialConn) Read(b []byte) (int, error) {
 			}
 			return 0, io.ErrUnexpectedEOF
 		case <-d.dialed:
+			if timer != nil {
+				timer.Stop()
+			}
+		case <-notify:
+			if timer != nil {
+				timer.Stop()
+			}
+		case <-timerCh:
+			return 0, os.ErrDeadlineExceeded
 		}
-		d.mu.Lock()
-		if d.closed || d.conn == nil {
-			d.mu.Unlock()
-			return 0, io.ErrClosedPipe
-		}
-		c = d.conn
-		d.mu.Unlock()
 	}
-	return c.Read(b)
 }
 
 func (d *delayDialConn) Close() error {

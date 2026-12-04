@@ -44,6 +44,15 @@ async fn r2_6_4_vec_and_string_decode_enforce_hard_cap() {
     };
     let client = ShadowQuicClient::new(cfg, Arc::new(ResolverManager::new()));
     assert!(client.init_endpoint().await.is_ok());
+
+    // Nested Vec<String> (e.g. ListUsers reply) exceeding shared 1 MiB per-message budget is rejected.
+    let nested: Vec<String> = (0..32).map(|_| "z".repeat(48 * 1024)).collect();
+    let mut nested_wire = Vec::new();
+    nested.encode(&mut nested_wire).await.unwrap();
+    assert!(matches!(
+        Vec::<String>::decode(&mut Cursor::new(&nested_wire)).await,
+        Err(SError::ProtocolViolation)
+    ));
 }
 
 #[tokio::test]

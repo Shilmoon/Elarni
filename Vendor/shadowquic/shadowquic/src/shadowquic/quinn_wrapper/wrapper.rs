@@ -83,17 +83,14 @@ fn ensure_jls_allowed(conn: &Connection) -> Result<(), QuicErrorRepr> {
             conn.close(0u8.into(), b"");
             Err(QuicErrorRepr::JlsAuthFailed)
         }
-        None => {
-            if poll_now(conn.authenticated()).is_some() {
-                error!(
-                    event = "jls:jls_authentication_failed",
-                    "JLS authentication did not succeed after handshake"
-                );
+        None => match poll_now(conn.authenticated()) {
+            Some(Ok(())) => ensure_jls_authenticated(conn),
+            Some(Err(err)) => {
                 conn.close(0u8.into(), b"");
-                return Err(QuicErrorRepr::JlsAuthFailed);
+                Err(err.into())
             }
-            Ok(())
-        }
+            None => Ok(()),
+        },
     }
 }
 
@@ -274,6 +271,7 @@ impl QuicClient for EndClient {
                         async move {
                             if let Err(error) = conn_clone.authenticated().await {
                                 debug!(event = "quic:zero_rtt_handshake_failed", %error, "0-RTT handshake failed");
+                                conn_clone.close(0u8.into(), b"");
                                 return;
                             }
                             debug!(event = "quic:zero_rtt_handshake_completed", "0-RTT handshake completed");
@@ -864,23 +862,7 @@ mod tests {
             }
         });
 
-        // Client MUST reject a non-JLS QUIC server immediately in both 1-RTT and 0-RTT modes.
-        for zero_rtt in [false, true] {
-            let cfg = client_cfg_for(plain_addr, "correct-password", zero_rtt);
-            let client = EndClient::new(&cfg).await.unwrap();
-            let res = tokio::time::timeout(
-                Duration::from_secs(5),
-                client.connect(plain_addr, "localhost"),
-            )
-            .await
-            .expect("non-JLS connect must fail promptly, not hang");
-            assert!(
-                res.is_err(),
-                "non-JLS peer must be rejected (zero_rtt={zero_rtt})"
-            );
-        }
-
-        // 2. Real loopback JLS server.
+        // 1. Real loopback JLS server with 0-RTT enabled (issues 0-RTT session tickets).
         let jls_server_cfg = ShadowQuicServerCfg {
             tag: "test-jls".to_owned(),
             default_outbound: None,
@@ -895,7 +877,7 @@ mod tests {
                 rate_limit: u64::MAX,
             },
             alpn: vec!["h3".to_owned()],
-            zero_rtt: false,
+            zero_rtt: true,
             congestion_control: CongestionControl::Bbr,
             initial_mtu: 1300,
             min_mtu: 1290,
@@ -918,20 +900,84 @@ mod tests {
             while let Some(incoming) = jls_server_clone.next_incoming().await {
                 let s = jls_server_clone.clone();
                 tokio::spawn(async move {
-                    let _ = s.handshake(incoming).await;
+                    if let Ok(conn) = s.handshake(incoming).await {
+                        // Keep connection alive briefly so NewSessionTicket reaches client.
+                        let _ = tokio::time::timeout(Duration::from_secs(2), conn.closed()).await;
+                    }
                 });
             }
         });
 
-        // Matching JLS credentials succeed and authenticate as JLS.
-        let good_cfg = client_cfg_for(jls_addr, "correct-password", false);
-        let good_client = EndClient::new(&good_cfg).await.unwrap();
-        let conn = good_client.connect(jls_addr, "localhost").await.unwrap();
-        assert_eq!(conn.is_jls(), Some(true));
-        let _ = QuicConnection::open_bi(&conn).await.unwrap();
-        conn.close(0u8.into(), b"done");
+        // 2. Client MUST reject a non-JLS QUIC server immediately in 1-RTT mode.
+        {
+            let cfg = client_cfg_for(plain_addr, "correct-password", false);
+            let client = EndClient::new(&cfg).await.unwrap();
+            let res = tokio::time::timeout(
+                Duration::from_secs(5),
+                client.connect(plain_addr, "localhost"),
+            )
+            .await
+            .expect("non-JLS 1-RTT connect must fail promptly, not hang");
+            assert!(res.is_err(), "non-JLS peer must be rejected in 1-RTT");
+        }
 
-        // Wrong JLS password cannot authenticate (either rejected or dropped by server).
+        // 3. Matching JLS credentials succeed, authenticate as JLS, and warm a 0-RTT ticket
+        // on a single reused EndClient endpoint.
+        let good_cfg = client_cfg_for(jls_addr, "correct-password", true);
+        let warmed_client = EndClient::new(&good_cfg).await.unwrap();
+        let conn1 = warmed_client.connect(jls_addr, "localhost").await.unwrap();
+        conn1.authenticated().await.unwrap();
+        assert_eq!(conn1.is_jls(), Some(true));
+        // ensure_jls_allowed MUST succeed after handshake completion on a valid JLS conn.
+        assert!(ensure_jls_allowed(&conn1).is_ok());
+        let _ = QuicConnection::open_bi(&conn1).await.unwrap();
+        // Wait briefly for TLS 1.3 NewSessionTicket messages from the JLS server to arrive.
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        conn1.close(0u8.into(), b"warmed");
+
+        // 4. Verify the warmed endpoint genuinely enters 0-RTT against the JLS server
+        // and still passes ensure_jls_allowed after handshake completion.
+        let conn_jls_0rtt = warmed_client
+            .inner
+            .connect(jls_addr, "localhost")
+            .unwrap()
+            .into_0rtt()
+            .expect("warmed endpoint must have cached a 0-RTT ticket for localhost");
+        conn_jls_0rtt.authenticated().await.unwrap();
+        assert_eq!(conn_jls_0rtt.is_jls(), Some(true));
+        assert!(ensure_jls_allowed(&conn_jls_0rtt).is_ok());
+        // Wait briefly so fresh tickets replenish the client cache for the next check.
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        conn_jls_0rtt.close(0u8.into(), b"done");
+
+        // 5. Reusing the SAME warmed endpoint to connect to the non-JLS server MUST actually
+        // enter 0-RTT and STILL reject the connection at handshake / early_data_outcome.
+        let plain_0rtt_conn = warmed_client
+            .inner
+            .connect(plain_addr, "localhost")
+            .unwrap()
+            .into_0rtt()
+            .expect("warmed endpoint must actually enter 0-RTT against plain_addr");
+        let (send, _recv, _) = QuicConnection::open_bi(&plain_0rtt_conn)
+            .await
+            .expect("0-RTT stream opens before server response");
+        let outcome = plain_0rtt_conn
+            .early_data_outcome(&send)
+            .expect("0-RTT stream must provide an EarlyDataOutcome");
+        let outcome_res = tokio::time::timeout(Duration::from_secs(5), outcome)
+            .await
+            .expect("0-RTT non-JLS early_data_outcome timed out");
+        assert!(
+            outcome_res.is_err(),
+            "non-JLS peer in 0-RTT must fail authentication, got {outcome_res:?}"
+        );
+        assert_ne!(plain_0rtt_conn.is_jls(), Some(true));
+        assert!(
+            QuicConnection::open_bi(&plain_0rtt_conn).await.is_err(),
+            "post-handshake open_bi on non-JLS 0-RTT connection must fail"
+        );
+
+        // 6. Wrong JLS password cannot authenticate (either rejected or dropped by server).
         let bad_cfg = client_cfg_for(jls_addr, "wrong-password", false);
         let bad_client = EndClient::new(&bad_cfg).await.unwrap();
         let bad_res = tokio::time::timeout(
