@@ -66,6 +66,12 @@ data class AppState(
     val stalled: Boolean = false,
     /** The speed while connected, from the last two readings of the counters; null before the second. */
     val rate: TrafficRate? = null,
+    /** Whether a VPN tunnel interface is currently established. */
+    val tunnelOpen: Boolean = false,
+    /** Whether the established VPN tunnel kept local discovery multicast inside the VPN. */
+    val keepDiscovery: Boolean = false,
+    /** Last observed Android "Block connections without VPN" (lockdown) setting. */
+    val lockdown: Boolean = false,
 ) {
     /** What Home, the tile, the widget and the notification show: "noTraffic" first, then "stalled", else [liveness]. */
     val trafficState get() = if (liveness != "noTraffic" && stalled) "stalled" else liveness
@@ -277,6 +283,14 @@ class Repository(private val app: ElarniApplication) {
         val issue = obj("code" to code, "timestamp" to now()).apply { if (apps.isNotEmpty()) put("apps", JSONArray(apps)) }
         mutable.update { reported(it, code, source, refused, issue, apps) }
     }
+    /** Updates observable tunnel and lockdown state for Compose screens (such as RoutingPathScreen). */
+    fun syncTunnelState(tunnelOpen: Boolean, keepDiscovery: Boolean, lockdown: Boolean? = null) {
+        mutable.update { current ->
+            val nextLockdown = lockdown ?: current.lockdown
+            if (current.tunnelOpen == tunnelOpen && current.keepDiscovery == keepDiscovery && current.lockdown == nextLockdown) current
+            else current.copy(tunnelOpen = tunnelOpen, keepDiscovery = keepDiscovery, lockdown = nextLockdown)
+        }
+    }
     /** The state's error is no longer [code], if it still is: the app showed that notice ([notices]). A newer error stays. */
     fun clearError(code: String) = mutable.update { it.copy(error = it.error.takeUnless { error -> error == code }) }
     private var published: String? = null
@@ -441,6 +455,7 @@ class Repository(private val app: ElarniApplication) {
             if (requestedGeneration != null && requestedGeneration != generation) { owner.finish(startId); return }
             if (engine.service === owner && engine.running) { state("connected"); return }
             engine.attach(owner)
+            syncTunnelState(tunnelOpen = owner.tunnelOpen, keepDiscovery = owner.keepDiscovery, lockdown = Build.VERSION.SDK_INT >= 29 && owner.readLockdown())
             try {
                 storageFailure?.let { if (alwaysOn && catalogUnavailable) blockedStart = "alwaysOn"; throw AppFailure(it) }
                 if (restart && !automation.intent && !alwaysOn) { owner.finish(); return }
@@ -528,7 +543,9 @@ class Repository(private val app: ElarniApplication) {
             if (engine.service !== owner) { owner.closeTunnel(); return }
             runCatching { engine.stop() }
             if (BuildConfig.ELARNI_RECORDING) runCatching { engine.record(false) }
+            val lockdown = Build.VERSION.SDK_INT >= 29 && owner.readLockdown()
             engine.detach(owner); waiting = null; startRetry.reset(); withoutListedApp = false
+            syncTunnelState(tunnelOpen = false, keepDiscovery = false, lockdown = lockdown)
             if (revoked) {
                 automation.stop(); catalog.data.put("connectionIntent", false)
                 runCatching { persist(catalog) }; revision++; report(AppFailure("vpn_revoked"))
@@ -1103,6 +1120,7 @@ class Repository(private val app: ElarniApplication) {
     private fun lockdownSwitched(generation: Long) {
         val service = engine.service ?: return
         val lockdown = service.readLockdown()
+        syncTunnelState(tunnelOpen = service.tunnelOpen, keepDiscovery = service.keepDiscovery, lockdown = Build.VERSION.SDK_INT >= 29 && lockdown)
         val on = lockdownSwitch(engine.running, service.splitsApps, service.splitDropped, lockdown) ?: run { lockdownFailure = null; return }
         val attempt = "$lockdown:$revision"
         if (lockdownFailure == attempt) return

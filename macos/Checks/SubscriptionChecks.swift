@@ -1421,6 +1421,53 @@ struct SubscriptionChecks {
     nodeKeychainReads = 0
     _ = reopened.snapshot()
     try expect(nodeKeychainReads == 0, "snapshot() performed node Keychain reads (\(nodeKeychainReads))")
+    // Transient Keychain failure at launch on a legacy single-outbound full profile with routing.rules:
+    // backfill retries when Keychain becomes readable instead of staying stuck on the heuristic (false).
+    store = try openStore()
+    let singleRouted = #"{"outbounds":[{"tag":"proxy","protocol":"socks","settings":{"servers":[{"address":"127.0.0.1","port":1081}]}}],"routing":{"rules":[{"type":"field","domain":["geosite:private"],"outboundTag":"proxy"}]}}"#
+    let singleRoutedSub = try store.registerProfiles(singleRouted)
+    _ = try await store.refresh(id: singleRoutedSub)
+    var transientJson = try JSONSerialization.jsonObject(with: Data(contentsOf: catalogFile)) as! [String: Any]
+    var transientSubs = transientJson["subscriptions"] as! [[String: Any]]
+    for sIdx in transientSubs.indices {
+      var nodes = transientSubs[sIdx]["nodes"] as! [[String: Any]]
+      for nIdx in nodes.indices { nodes[nIdx].removeValue(forKey: "serverRouting") }
+      transientSubs[sIdx]["nodes"] = nodes
+    }
+    transientJson["subscriptions"] = transientSubs
+    try JSONSerialization.data(withJSONObject: transientJson).write(to: catalogFile)
+    var failNodeReads = true
+    var transientAccess = secrets.access()
+    let transientBaseCopy = transientAccess.copy
+    nodeKeychainReads = 0
+    transientAccess.copy = { query, result in
+      if let dict = query as? [String: Any],
+         let account = dict[kSecAttrAccount as String] as? String,
+         account.contains(".node.") {
+        nodeKeychainReads += 1
+        if failNodeReads {
+          return errSecInteractionNotAllowed
+        }
+      }
+      return transientBaseCopy(query, result)
+    }
+    let lockedStore = try SubscriptionStore(directory: directory, secretAccess: transientAccess)
+    // Keychain becomes readable after launch; snapshot() retries backfill and persists it.
+    failNodeReads = false
+    nodeKeychainReads = 0
+    let retriedGroup = (lockedStore.snapshot()["subscriptions"] as! [[String: Any]]).first { $0["id"] as? String == singleRoutedSub }
+    let retriedNodes = retriedGroup?["nodes"] as? [[String: Any]] ?? []
+    try expect(nodeKeychainReads > 0, "snapshot() did not retry serverRouting backfill after transient Keychain failure")
+    try expect(retriedNodes.last?["serverRouting"] as? Bool == true,
+      "retried backfill did not detect serverRouting == true on single-outbound profile with routing.rules")
+    nodeKeychainReads = 0
+    _ = lockedStore.snapshot()
+    try expect(nodeKeychainReads == 0, "snapshot() re-read Keychain after retried backfill completed (\(nodeKeychainReads))")
+    let afterRetryReopen = try SubscriptionStore(directory: directory, secretAccess: transientAccess)
+    try expect(nodeKeychainReads == 0, "reopening after retried backfill re-read Keychain (\(nodeKeychainReads))")
+    let persistedGroup = (afterRetryReopen.snapshot()["subscriptions"] as! [[String: Any]]).first { $0["id"] as? String == singleRoutedSub }
+    try expect((persistedGroup?["nodes"] as? [[String: Any]])?.last?["serverRouting"] as? Bool == true,
+      "reopened catalog lost retried serverRouting == true")
     print("PASS an http root URL named in its fragment stays an HTTP proxy")
     return 3
   }

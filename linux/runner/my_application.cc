@@ -65,10 +65,17 @@ static void first_frame_cb(FlView* view, gpointer data) {
 // handler, connected after this one, sends Dart the exit request as before.
 static gboolean delete_event_cb(GtkWidget* window, GdkEvent*, gpointer data) {
   auto* self = MY_APPLICATION(data);
-  if (!desktop_host_hides_on_close(self->host)) return FALSE;
-  gtk_widget_hide(window);
-  desktop_host_closed_to_tray(self->host);
-  return TRUE;
+  switch (desktop_host_on_close(self->host)) {
+    case DesktopHostClose::kQuit:
+      return FALSE;
+    case DesktopHostClose::kHideToTray:
+      gtk_widget_hide(window);
+      desktop_host_closed_to_tray(self->host);
+      return TRUE;
+    case DesktopHostClose::kIgnore:
+      return TRUE;
+  }
+  return FALSE;
 }
 
 static void my_application_activate(GApplication* application) {

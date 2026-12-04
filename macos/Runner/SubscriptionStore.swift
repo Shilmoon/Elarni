@@ -182,21 +182,36 @@ final class SubscriptionStore {
     }
   }
 
+  /// True while any legacy `xrayProfile` node still has `serverRouting == nil` due to a
+  /// transient Keychain failure at launch, so `snapshot()` / `outbound(nodeID:)` retry backfill
+  /// once the Keychain becomes readable.
+  private var needsServerRoutingBackfill = false
+
   /// One-time migration for upgraded catalogs saved before `serverRouting` existed:
-  /// reads each legacy `xrayProfile` node's stored config once outside `snapshot()`
-  /// and persists its `serverRouting` flag so `snapshot()` never touches the Keychain.
+  /// reads each legacy `xrayProfile` node's stored config once and persists its `serverRouting`
+  /// flag so warm `snapshot()` calls never touch the Keychain. Retries automatically when a
+  /// transient Keychain error clears and the secret becomes readable.
   private func backfillServerRouting() {
     var changed = false
+    var pending = false
     for sIndex in catalog.subscriptions.indices {
       for nIndex in catalog.subscriptions[sIndex].nodes.indices {
         let node = catalog.subscriptions[sIndex].nodes[nIndex]
         guard node.format == "xrayProfile", node.serverRouting == nil else { continue }
-        guard let raw = try? readSecret(ref: node.outboundRef),
-              let config = try? JSONSerialization.jsonObject(with: raw) as? [String: Any] else { continue }
-        catalog.subscriptions[sIndex].nodes[nIndex].serverRouting = Self.hasServerRouting(config)
-        changed = true
+        do {
+          let raw = try readSecret(ref: node.outboundRef)
+          let config = try JSONSerialization.jsonObject(with: raw) as? [String: Any]
+          catalog.subscriptions[sIndex].nodes[nIndex].serverRouting = config.map(Self.hasServerRouting) ?? false
+          changed = true
+        } catch SubscriptionError.keychainFailure where !secretIsMissing(ref: node.outboundRef) {
+          // Transient Keychain unavailability (e.g. locked device): retry once readable.
+          pending = true
+        } catch {
+          // Permanently missing or undecodable secret; do not hammer Keychain on every snapshot.
+        }
       }
     }
+    needsServerRoutingBackfill = pending
     if changed {
       try? saveCatalog()
     }
@@ -207,6 +222,9 @@ final class SubscriptionStore {
   }
 
   func snapshot() -> [String: Any] {
+    if needsServerRoutingBackfill {
+      backfillServerRouting()
+    }
     let context = previewContext()
     let subscriptions = catalog.subscriptions.map { subscriptionMap($0, context: context) }
     if revisions.count > 2 * catalog.subscriptions.reduce(0, { $0 + $1.nodes.count }) + 64 {
@@ -1092,6 +1110,9 @@ final class SubscriptionStore {
   }
 
   func outbound(nodeID: String) throws -> [String: Any] {
+    if needsServerRoutingBackfill {
+      backfillServerRouting()
+    }
     let data = try readSecret(ref: outboundRef(nodeID: nodeID))
     guard let outbound = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
       throw SubscriptionError.invalidFeed

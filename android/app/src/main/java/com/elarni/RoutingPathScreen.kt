@@ -297,7 +297,17 @@ internal fun serverCarriesUdp(node: JSONObject) = node.mapObject("config").objec
 }
 
 @OptIn(ExperimentalMaterial3Api::class)
-@Composable fun RoutingScreen(catalog: Catalog, busy: Boolean, activity: MainActivity, viewed: String, view: (String) -> Unit, navigate: (String, String) -> Unit) {
+@Composable fun RoutingScreen(
+    catalog: Catalog,
+    busy: Boolean,
+    activity: MainActivity,
+    viewed: String,
+    view: (String) -> Unit,
+    navigate: (String, String) -> Unit,
+    tunnelOpen: Boolean = false,
+    tunnelKeepDiscovery: Boolean = false,
+    lockdown: Boolean = false,
+) {
     val context = LocalContext.current
     val state = remember(catalog, viewed) { RoutingShown(catalog, viewed) }
     val settings = catalog.settings
@@ -353,11 +363,9 @@ internal fun serverCarriesUdp(node: JSONObject) = node.mapObject("config").objec
     var query by rememberSaveable { mutableStateOf("") }
     val named = { word: String -> RoutingPathCheck.namedRule(overview, word, ::ruleName, ::listName) }
     val first = RoutingPathCheck.find(query, apps, ::label, named, null)
-    val service = activity.repository.engine.service
-    val lockdown = android.os.Build.VERSION.SDK_INT >= 29 && service?.readLockdown?.invoke() == true
     val keepDiscovery = RoutingExplain.keepDiscovery(
-        tunnelOpen = service?.tunnelOpen == true,
-        tunnelKeepDiscovery = service?.keepDiscovery == true,
+        tunnelOpen = tunnelOpen,
+        tunnelKeepDiscovery = tunnelKeepDiscovery,
         lockdown = lockdown,
     )
     val routes = RoutingExplain.routes(settings, lockdown = keepDiscovery)

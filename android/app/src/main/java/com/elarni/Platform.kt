@@ -282,6 +282,7 @@ class ElarniVpnService : VpnService() {
         tunnelInterface = java.net.NetworkInterface.getNetworkInterfaces().asSequence().firstOrNull {
             it.name !in interfaces && it.inetAddresses.asSequence().any { address -> address.hostAddress == "198.51.100.253" }
         }?.name ?: throw AppFailure("vpn_network_unavailable")
+        app.repository.syncTunnelState(tunnelOpen = true, keepDiscovery = keepDiscovery, lockdown = Build.VERSION.SDK_INT >= 29 && readLockdown())
         return descriptor!!.fd
     }
     /** The tunnel for [apps] ([Catalog.tunnelApps]), whether this app alone enters it ([selfOnly]), and whether it kept discovery ([keepDiscovery]). */
@@ -326,6 +327,7 @@ class ElarniVpnService : VpnService() {
         val previousInterface = tunnelInterface
         runCatching { previousDescriptor?.close() }; previousDescriptor = null
         runCatching { descriptor?.close() }; descriptor = null; tunnelInterface = null; splitsApps = false; splitDropped = false; selfOnly = false; keepDiscovery = false
+        app.repository.syncTunnelState(tunnelOpen = false, keepDiscovery = false, lockdown = Build.VERSION.SDK_INT >= 29 && readLockdown())
         if (previousInterface != null) {
             // Do not publish disconnected while Android is still removing this
             // network's UID routes. A following Connect can otherwise race it.

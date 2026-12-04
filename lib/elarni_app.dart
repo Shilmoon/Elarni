@@ -133,6 +133,11 @@ final class QuitGate {
   /// out into quitting.
   bool confirming = false;
 
+  /// True while `_beforeQuit` is deciding whether the quit may proceed
+  /// (waiting for in-flight saves or busy work before showing a confirmation
+  /// dialog), so a slow save cannot time out into quitting without asking.
+  bool deciding = false;
+
   /// Marks that a quit-time confirmation dialog is about to open and presents
   /// a hidden tray window so the user can actually see and answer it.
   Future<void> beginConfirming() async {

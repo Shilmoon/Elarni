@@ -158,7 +158,7 @@ Future<void> main(List<String> arguments) async {
         desktop.releaseSystemProxy,
         close,
         beforeQuit: () => askBeforeQuit(quitGate.allows),
-        isConfirming: () => quitGate.confirming,
+        isConfirming: () => quitGate.confirming || quitGate.deciding,
       ),
     );
   } else {

@@ -267,12 +267,33 @@ void main() {
     ));
     expect(checkTarget('example.com:443')?.name, 'example.com');
     expect(checkTarget('example.com.')?.name, 'example.com');
+    expect(checkTarget('пример.рф.')?.name, 'xn--e1afmkfd.xn--p1ai');
+    expect(checkTarget('пример.рф。')?.name, 'xn--e1afmkfd.xn--p1ai');
     expect(
       checkTarget('[2001:db8::1]')?.address,
       InternetAddress('2001:db8::1'),
     );
     expect(checkTarget('two words'), isNull);
     expect(checkTarget('  '), isNull);
+  });
+
+  test('site rules with trailing dots keep them as punycode_site compiles them', () {
+    final trailingDot = _rules({
+      'RouteOrder': 'block-direct-proxy',
+      'DirectSites': [
+        'domain:example.com.',
+        'domain:пример.рф.',
+        'full:пример.рф.',
+        'domain:пример.рф。',
+      ],
+      'GlobalProxy': 'true',
+    });
+    // Compiled rules keep the trailing dot and therefore do not match wire hostnames.
+    expect(checkRoute('example.com', trailingDot, _lists)!.hit, isNull);
+    expect(checkRoute('example.com.', trailingDot, _lists)!.hit, isNull);
+    expect(checkRoute('пример.рф', trailingDot, _lists)!.hit, isNull);
+    expect(checkRoute('пример.рф.', trailingDot, _lists)!.hit, isNull);
+    expect(checkRoute('www.пример.рф', trailingDot, _lists)!.hit, isNull);
   });
 
   test('an address with a port is still an address', () {

@@ -275,5 +275,53 @@ void main() {
         }
       },
     );
+
+    test(
+      'a slow save before confirmation keeps deciding true so quitDesktop waits instead of exiting',
+      () async {
+        final calls = <String>[];
+        final save = Completer<void>();
+        final dialog = Completer<bool>();
+        final quitGate = QuitGate(onConfirming: showWindowForQuit);
+        var finished = false;
+        final response =
+            quitDesktop(
+              () async => calls.add('release'),
+              () async => calls.add('close'),
+              beforeQuit: () => askBeforeQuit(() async {
+                quitGate.deciding = true;
+                try {
+                  await save.future;
+                  await quitGate.beginConfirming();
+                  try {
+                    return await dialog.future;
+                  } finally {
+                    quitGate.confirming = false;
+                  }
+                } finally {
+                  quitGate.deciding = false;
+                }
+              }),
+              isConfirming: () => quitGate.confirming || quitGate.deciding,
+              timeout: const Duration(milliseconds: 20),
+            ).then((value) {
+              finished = true;
+              return value;
+            });
+        await Future<void>.delayed(const Duration(milliseconds: 60));
+        expect(finished, isFalse);
+        expect(quitGate.deciding, isTrue);
+        expect(calls, isEmpty);
+        save.complete();
+        await Future<void>.delayed(const Duration(milliseconds: 30));
+        expect(finished, isFalse);
+        expect(shown, ['showWindow']);
+        dialog.complete(false);
+        expect(await response, AppExitResponse.cancel);
+        expect(quitGate.deciding, isFalse);
+        expect(quitGate.confirming, isFalse);
+        expect(calls, isEmpty);
+      },
+    );
   });
 }

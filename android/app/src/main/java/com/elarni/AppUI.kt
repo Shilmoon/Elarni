@@ -423,7 +423,17 @@ private val LocalReselect = compositionLocalOf { 0 }
                                 else -> CompositionLocalProvider(LocalReselect provides reselect) { when (page) {
                                     "home" -> HomeScreen(catalog, state, splitHome, activity, ::navigate)
                                     "sources" -> SourcesScreen(catalog, state.busy, state.refreshing, activity, ::navigate)
-                                    "routing" -> RoutingScreen(catalog, state.busy, activity, routingViewed, { routingViewed = it }, ::navigate)
+                                    "routing" -> RoutingScreen(
+                                        catalog,
+                                        state.busy,
+                                        activity,
+                                        routingViewed,
+                                        { routingViewed = it },
+                                        ::navigate,
+                                        tunnelOpen = state.tunnelOpen,
+                                        tunnelKeepDiscovery = state.keepDiscovery,
+                                        lockdown = state.lockdown,
+                                    )
                                     "settings" -> SettingsScreen(catalog, activity, ::navigate)
                                 } }
                             } }

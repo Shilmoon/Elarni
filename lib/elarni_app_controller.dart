@@ -1283,49 +1283,55 @@ extension _HomeController on _ElarniHomeState {
   /// waits for any in-flight write, and stays when one is refused; then asks
   /// what leaving the open routing view asks.
   Future<bool> _beforeQuit() async {
-    bool cancelQuit() {
-      // Quit cancelled the debounce timer before waiting; if pending checkbox
-      // edits remain when quit gives up ownership, resume autosaving them.
-      if (mounted && _routeChecks != null && _routeChecksSave == null) {
-        _routeToggled();
+    final gate = widget.quitGate;
+    gate?.deciding = true;
+    try {
+      bool cancelQuit() {
+        // Quit cancelled the debounce timer before waiting; if pending checkbox
+        // edits remain when quit gives up ownership, resume autosaving them.
+        if (mounted && _routeChecks != null && _routeChecksSave == null) {
+          _routeToggled();
+        }
+        return false;
       }
-      return false;
-    }
 
-    for (var pass = 0; pass < 8; pass++) {
-      // Cancel the debounce timer before waiting so it cannot fire and clear
-      // _routeChecks behind quit's back.
-      _routeToggleTimer?.cancel();
-      if (_routeListSave case final active?) {
-        if (!await active) return cancelQuit();
-        continue;
+      for (var pass = 0; pass < 8; pass++) {
+        // Cancel the debounce timer before waiting so it cannot fire and clear
+        // _routeChecks behind quit's back.
+        _routeToggleTimer?.cancel();
+        if (_routeListSave case final active?) {
+          if (!await active) return cancelQuit();
+          continue;
+        }
+        if (_routeChecksSave case final active?) {
+          if (!await active) return cancelQuit();
+          continue;
+        }
+        if (_routeChecks == null) break;
+        // A running save ends within its own timeouts; this bounds the wait.
+        for (
+          var wait = 0;
+          _busy &&
+              _routeChecksSave == null &&
+              _routeListSave == null &&
+              mounted &&
+              wait < 600;
+          wait++
+        ) {
+          await Future<void>.delayed(const Duration(milliseconds: 50));
+        }
+        if (_routeListSave != null || _routeChecksSave != null) continue;
+        if (_busy || !await _saveRouteChecks()) return cancelQuit();
       }
-      if (_routeChecksSave case final active?) {
-        if (!await active) return cancelQuit();
-        continue;
+      if (_routeListSave != null ||
+          _routeChecksSave != null ||
+          _routeChecks != null) {
+        return cancelQuit();
       }
-      if (_routeChecks == null) break;
-      // A running save ends within its own timeouts; this bounds the wait.
-      for (
-        var wait = 0;
-        _busy &&
-            _routeChecksSave == null &&
-            _routeListSave == null &&
-            mounted &&
-            wait < 600;
-        wait++
-      ) {
-        await Future<void>.delayed(const Duration(milliseconds: 50));
-      }
-      if (_routeListSave != null || _routeChecksSave != null) continue;
-      if (_busy || !await _saveRouteChecks()) return cancelQuit();
+      return await _leaveRoutingView(forQuit: true);
+    } finally {
+      gate?.deciding = false;
     }
-    if (_routeListSave != null ||
-        _routeChecksSave != null ||
-        _routeChecks != null) {
-      return cancelQuit();
-    }
-    return _leaveRoutingView(forQuit: true);
   }
 
   Future<void> _toggleHideVPNIcon(bool enabled) async {

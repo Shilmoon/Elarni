@@ -85,12 +85,16 @@ final _port = RegExp(r'^:\d{1,5}$');
     if (!_port.hasMatch(text.substring(colon))) return null;
     host = text.substring(0, colon);
   }
-  if (host.endsWith('.')) host = host.substring(0, host.length - 1);
+  final hadDot = host.endsWith('.');
+  if (hadDot) host = host.substring(0, host.length - 1);
   if (host.isEmpty) return null;
   if (InternetAddress.tryParse(host) case final address?) {
     return (name: null, address: address);
   }
-  final name = _wireName(host);
+  var name = _wireName(host);
+  if (name != null && !hadDot && name.endsWith('.')) {
+    name = name.substring(0, name.length - 1);
+  }
   return name == null || name.isEmpty ? null : (name: name, address: null);
 }
 
@@ -103,11 +107,8 @@ final _forbidden = RegExp(r'[\x00-\x20#%/:<>?@\[\\\]^|\x7f]');
 /// with each non-ASCII label in punycode ("xn--"), matching the compiler's
 /// punycode_site (url::Host::parse). Null when it cannot be a host name.
 String? _wireName(String name) {
-  var normalized = normalizeIdna(name);
+  final normalized = normalizeIdna(name);
   if (normalized == null) return null;
-  if (normalized.endsWith('.')) {
-    normalized = normalized.substring(0, normalized.length - 1);
-  }
   if (normalized.isEmpty || _forbidden.hasMatch(normalized)) return null;
   if (_ascii.hasMatch(normalized)) return normalized;
   final labels = <String>[];

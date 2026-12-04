@@ -162,6 +162,13 @@ class RoutingPathTest {
         assertTrue(RoutingExplain.keepDiscovery(tunnelOpen = true, tunnelKeepDiscovery = true, lockdown = false))
         assertTrue(RoutingExplain.keepDiscovery(tunnelOpen = false, tunnelKeepDiscovery = false, lockdown = true))
         assertFalse(RoutingExplain.keepDiscovery(tunnelOpen = false, tunnelKeepDiscovery = true, lockdown = false))
+        // Observable AppState carries tunnelOpen, keepDiscovery, and last-observed lockdown across disconnect.
+        val disconnectedLockdown = AppState(catalog = org.json.JSONObject(), tunnelOpen = false, keepDiscovery = false, lockdown = true)
+        assertTrue(RoutingExplain.keepDiscovery(disconnectedLockdown.tunnelOpen, disconnectedLockdown.keepDiscovery, disconnectedLockdown.lockdown))
+        val connectedWithoutDiscovery = disconnectedLockdown.copy(tunnelOpen = true, keepDiscovery = false)
+        assertFalse(RoutingExplain.keepDiscovery(connectedWithoutDiscovery.tunnelOpen, connectedWithoutDiscovery.keepDiscovery, connectedWithoutDiscovery.lockdown))
+        val connectedWithDiscovery = connectedWithoutDiscovery.copy(keepDiscovery = true, lockdown = false)
+        assertTrue(RoutingExplain.keepDiscovery(connectedWithDiscovery.tunnelOpen, connectedWithDiscovery.keepDiscovery, connectedWithDiscovery.lockdown))
     }
 
     // The overview reads the full lists: <name>.original.dat of the revision the route uses, or of the one it reduces again.

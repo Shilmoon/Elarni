@@ -645,6 +645,34 @@ void main() {
         expect(await allowed, isTrue);
         expect(control.writes, 1);
         expect(control.settings.enforceRoutes, isTrue);
+        expect(quitGate.deciding, isFalse);
+        await tester.pumpWidget(const SizedBox());
+      },
+    );
+
+    testWidgets(
+      'a quit sets deciding while awaiting an in-flight checkbox save and clears it on cancel ($windows)',
+      (tester) async {
+        final pending = Completer<void>();
+        final control = RejectableEditors()
+          ..reject = true
+          ..pending = pending
+          ..settings = const TunnelSettings(includedRoutes: ['10.0.0.0/8']);
+        final quitGate = QuitGate();
+        await mount(tester, control, quitGate: quitGate);
+        await openNetworkRoutes(tester);
+        await reveal(tester, find.text('Enforce tunnel routes'));
+        await tester.tap(find.text('Enforce tunnel routes'));
+        await tester.pump(settingsAutoApplyDelay);
+        expect(control.writes, 1);
+        final allowed = quitGate.allows();
+        await tester.pump();
+        expect(quitGate.deciding, isTrue);
+        pending.complete();
+        await tester.pumpAndSettle();
+        expect(await allowed, isFalse);
+        expect(quitGate.deciding, isFalse);
+        expect(quitGate.confirming, isFalse);
         await tester.pumpWidget(const SizedBox());
       },
     );
