@@ -1020,7 +1020,9 @@ extension TunnelMethodChannel {
         try await waitForConnected()
       } else {
         do {
-          try await switchProvider(plan: candidate.plan, selected: selected)
+          try await switchProvider(plan: candidate.plan, selected: selected, automatic: automatic, onMutated: {
+            restartedProvider = true
+          })
         } catch RunnerTunnelError.bridgeLost {
           // The packet bridge died before or during the live switch; stop and start the provider
           // with the intended plan unless automatic restart is disallowed (kill switch or budget).
@@ -1080,7 +1082,7 @@ extension TunnelMethodChannel {
           try await waitForConnected()
         } else {
           do {
-            try await switchProvider(plan: previous.plan, selected: currentManager)
+            try await switchProvider(plan: previous.plan, selected: currentManager, automatic: automatic, rollback: true)
           } catch RunnerTunnelError.bridgeLost {
             if !automatic || allowsAutomaticProviderRestart(currentManager) {
               // Rollback restores previously committed safe state even when the automatic budget is full.

@@ -238,6 +238,7 @@ final class IOSVPNController {
   }
 
   func replacePlan(_ data: Data, settings: IOSTunnelSettings,
+                   automatic: Bool = false,
                    allowBridgeRestart: () -> Bool = { true }) async throws {
     if connected && !bridgeLost && Self.canSwitchLive(from: savedPlan, to: data) {
       do {
@@ -247,8 +248,14 @@ final class IOSVPNController {
         // The packet bridge died before or during the live switch; fall through to a full restart.
         guard allowBridgeRestart() else { throw IOSAppError.bridgeLost }
       }
-    } else if bridgeLost {
-      guard allowBridgeRestart() else { throw IOSAppError.bridgeLost }
+    } else {
+      if connected { try? await refreshProvider() }
+      if bridgeLost {
+        guard allowBridgeRestart() else { throw IOSAppError.bridgeLost }
+      } else if automatic && active && !allowsAutomaticProviderRestart(settings: settings) {
+        // Never tear down a kill-switch-protected tunnel automatically for a non-live switch.
+        throw AutomationFailure.unsupportedPolicy
+      }
     }
     if active { try await disconnect() }
     try Task.checkCancellation()
@@ -292,7 +299,7 @@ final class IOSVPNController {
     if case IOSAppError.switchFailed = error { return true }
     if case IOSAppError.serverUnresolvable = error { return true }
     guard let failure = error as? AutomationFailure else { return false }
-    return [.missingCredentials, .invalidConfiguration, .indeterminate].contains(failure)
+    return [.missingCredentials, .invalidConfiguration, .indeterminate, .unsupportedPolicy].contains(failure)
   }
 
   private func message(_ data: Data, timeout: Double) async throws -> [String: Any] {

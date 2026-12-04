@@ -889,7 +889,161 @@ struct NativeControlChecks {
       throw Failure(message: "quarantinedFailClosed restarted the provider or cleared reconciliation")
     }
     try store.finishRuntimeReconciliation()
-    print("PASS plan switches/refreshes handle bridge loss safely (kill switch preserved, refresh rollback, budget charged)")
+
+    // 5. Non-live automatic switchProvider under kill switch checks bridge-loss and kill-switch
+    // policy BEFORE stopping the VPN (both with bridgeLost == true and bridgeLost == false).
+    var nonLiveObject = try JSONSerialization.jsonObject(with: otherPlan) as! [String: Any]
+    nonLiveObject["mtu"] = 1400
+    let nonLivePlan = try JSONSerialization.data(withJSONObject: nonLiveObject)
+    autoManager.fixtureSession.switchCode = "switched"
+    autoManager.fixtureSession.providerState = "protectedFailure"
+    autoManager.fixtureSession.bridgeLost = true
+    autoManager.fixtureSession.fixtureStatus = .reasserting
+    do {
+      try await autoController.switchProvider(plan: nonLivePlan, selected: autoManager, automatic: true)
+      throw Failure(message: "non-live automatic switch bypassed kill switch with bridgeLost")
+    } catch RunnerTunnelError.bridgeLost {}
+    guard autoManager.fixtureSession.stops == 0, autoManager.fixtureSession.starts == 0 else {
+      throw Failure(message: "non-live automatic switch stopped VPN on bridgeLost under kill switch")
+    }
+    autoManager.fixtureSession.bridgeLost = false
+    autoManager.fixtureSession.providerState = "connected"
+    autoManager.fixtureSession.fixtureStatus = .connected
+    do {
+      try await autoController.switchProvider(plan: nonLivePlan, selected: autoManager, automatic: true)
+      throw Failure(message: "non-live automatic switch bypassed kill switch when healthy")
+    } catch AutomationFailure.unsupportedPolicy {}
+    guard autoManager.fixtureSession.stops == 0, autoManager.fixtureSession.starts == 0 else {
+      throw Failure(message: "non-live automatic switch stopped VPN under kill switch")
+    }
+
+    // 6-9. Isolated store checks for scheduled refresh fallback under kill switch, durable
+    // reconciliation on failed publish/routing restoration, and automatic routing publication.
+    let pubDir = FileManager.default.temporaryDirectory.appendingPathComponent("elarni-bridge-pub-\(UUID())")
+    defer { try? FileManager.default.removeItem(at: pubDir) }
+    var pubValues: [String: Data] = [:]
+    func pubKey(_ query: CFDictionary) -> String { (query as NSDictionary)[kSecAttrAccount] as! String }
+    let pubSecrets = SubscriptionSecretAccess(add: { query, _ in
+      let account = pubKey(query)
+      guard pubValues[account] == nil else { return errSecDuplicateItem }
+      pubValues[account] = (query as NSDictionary)[kSecValueData] as? Data
+      return errSecSuccess
+    }, copy: { query, output in
+      guard let data = pubValues[pubKey(query)] else { return errSecItemNotFound }
+      output?.pointee = data as CFData; return errSecSuccess
+    }, update: { query, attributes in
+      pubValues[pubKey(query)] = (attributes as NSDictionary)[kSecValueData] as? Data; return errSecSuccess
+    }, delete: { query in pubValues.removeValue(forKey: pubKey(query)); return errSecSuccess },
+      accessGroup: { "TEST.com.elarni.bridge-pub-checks" })
+    let pubStore = try SubscriptionStore(directory: pubDir,
+      routing: RoutingStore(directory: pubDir.appendingPathComponent("routing")), secretAccess: pubSecrets)
+    pubStore.publishRefresh = { candidate in
+      _ = try pubStore.beginPublication(candidate); try pubStore.finishPublication(candidate)
+    }
+    let pubSubID = try pubStore.registerProfiles("socks://127.0.0.1:1080#Selected\nsocks://127.0.0.1:1081#Backup")
+    _ = try await pubStore.refresh(id: pubSubID)
+    let pubNodes = (pubStore.snapshot()["subscriptions"] as! [[String: Any]])[0]["nodes"] as! [[String: Any]]
+    let pubSelected = pubNodes[0]["id"] as! String
+    try pubStore.commitSelection(nodeID: pubSelected)
+    let pubRoutingContent = #"{"Name":"Bridge routing","RemoteDNSType":"DoU","RemoteDNSIP":"1.1.1.1","DomesticDNSType":"DoU","DomesticDNSIP":"8.8.8.8","DirectSites":["full:direct.example"]}"#
+    let pubProfileID = try pubStore.routing.importContent(pubRoutingContent, selectedSubscriptionID: nil)["profiles"]
+      .flatMap { ($0 as? [[String: Any]])?.first?["id"] as? String } ?? ""
+    guard !pubProfileID.isEmpty else { throw Failure(message: "bridge routing fixture profile") }
+    let pubManager = SwitchManager(plan: Data("{}".utf8))
+    pubManager.fixtureSession.startable = true
+    let pubMessenger = ControlMessenger()
+    let pubController = TunnelMethodChannel(messenger: pubMessenger, defaults: defaults, observesSystem: false,
+      makeSubscriptions: { pubStore }, loadPreferences: { [pubManager] })
+    defer { withExtendedLifetime(pubController) {} }
+    pubController.validateRefresh = { _ in }
+    _ = try await pubMessenger.call("state")
+    let pubSelectedPlan = try pubController.makePlan(secretRef: try pubStore.outboundRef(nodeID: pubSelected))
+    (pubManager.protocolConfiguration as! NETunnelProviderProtocol).providerConfiguration = ["planPayload": pubSelectedPlan]
+
+    // 6. Scheduled refresh removing the selected node under kill switch + bridgeLost must rethrow
+    // bridgeLost and NOT call disconnect() (kill switch preserved).
+    defaults.set(try JSONSerialization.data(withJSONObject: ["xrayTunEnabled": false, "includeAllNetworks": true]),
+      forKey: "ElarniTunnelSettingsV1")
+    pubManager.fixtureSession.fixtureStatus = .connected
+    pubManager.fixtureSession.bridgeLost = false
+    pubManager.fixtureSession.switchBridgeLost = true
+    pubValues["subscription.\(pubSubID).source"] = Data("socks://127.0.0.1:1081#Backup".utf8)
+    do {
+      _ = try await pubStore.refresh(id: pubSubID, interactive: false)
+      throw Failure(message: "scheduled refresh removing selected server bypassed kill switch on bridgeLost")
+    } catch RunnerTunnelError.bridgeLost {}
+    guard pubManager.fixtureSession.stops == 0, pubManager.fixtureSession.starts == 0,
+          pubManager.fixtureSession.fixtureStatus == .reasserting,
+          TunnelCommandCoordinator(defaults: defaults).intent == .connected,
+          pubStore.selectedNodeID() == pubSelected, !pubStore.runtimeReconciliationRequired else {
+      throw Failure(message: "scheduled refresh dropped kill switch or left dirty state on bridgeLost")
+    }
+
+    // 7. Scheduled routing/geofile publication (`automaticPublication == true`) obeys kill switch.
+    pubManager.fixtureSession.fixtureStatus = .connected
+    pubManager.fixtureSession.bridgeLost = false
+    pubManager.fixtureSession.providerState = "connected"
+    pubManager.fixtureSession.switchBridgeLost = true
+    do {
+      _ = try await TunnelMethodChannel.$automaticPublication.withValue(true) {
+        try await pubMessenger.call("assignRoutingProfile", arguments: ["subscriptionId": pubSubID, "profileId": pubProfileID])
+      }
+      throw Failure(message: "automatic routing publication bypassed kill switch on bridgeLost")
+    } catch {}
+    guard pubManager.fixtureSession.stops == 0, pubManager.fixtureSession.starts == 0,
+          pubManager.fixtureSession.fixtureStatus == .reasserting,
+          (pubStore.routing.snapshot()["assignments"] as? [String: String])?[pubSubID] == nil,
+          !pubStore.runtimeReconciliationRequired else {
+      throw Failure(message: "automatic routing publication dropped kill switch or leaked assignment")
+    }
+
+    // 8. publishSubscription keeps runtimeReconciliationRequired pending when restoration fails
+    // after mutating the provider/saved plan.
+    defaults.set(try JSONSerialization.data(withJSONObject: ["xrayTunEnabled": false, "includeAllNetworks": false]),
+      forKey: "ElarniTunnelSettingsV1")
+    let openMessenger = ControlMessenger()
+    let openController = TunnelMethodChannel(messenger: openMessenger, defaults: defaults, observesSystem: false,
+      makeSubscriptions: { pubStore }, loadPreferences: { [pubManager] })
+    defer { withExtendedLifetime(openController) {} }
+    openController.validateRefresh = { _ in }
+    _ = try await openMessenger.call("state")
+    openController.resetBridgeRestarts()
+    let openSelectedPlan = try openController.makePlan(secretRef: try pubStore.outboundRef(nodeID: pubSelected))
+    (pubManager.protocolConfiguration as! NETunnelProviderProtocol).providerConfiguration = ["planPayload": openSelectedPlan]
+    pubManager.fixtureSession.fixtureStatus = .connected
+    pubManager.fixtureSession.bridgeLost = false
+    pubManager.fixtureSession.providerState = "connected"
+    pubManager.fixtureSession.switchBridgeLost = true
+    pubManager.fixtureSession.failStarts = 2
+    pubValues["subscription.\(pubSubID).source"] = Data("socks://127.0.0.1:1082#Selected\nsocks://127.0.0.1:1081#Backup".utf8)
+    do {
+      _ = try await pubStore.refresh(id: pubSubID, interactive: false)
+      throw Failure(message: "publishSubscription with failed restore succeeded")
+    } catch RunnerTunnelError.nodeSwitchRestoreFailed {}
+    guard pubStore.runtimeReconciliationRequired else {
+      throw Failure(message: "publishSubscription cleared runtimeReconciliationRequired when restore failed")
+    }
+    try pubStore.finishRuntimeReconciliation()
+
+    // 9. performRoutingMutation journals durable reconciliation when applyRefreshPlan fails to
+    // restore after mutating the provider/saved plan.
+    openController.resetBridgeRestarts()
+    (pubManager.protocolConfiguration as! NETunnelProviderProtocol).providerConfiguration = ["planPayload": openSelectedPlan]
+    pubManager.fixtureSession.fixtureStatus = .connected
+    pubManager.fixtureSession.bridgeLost = false
+    pubManager.fixtureSession.providerState = "connected"
+    pubManager.fixtureSession.switchBridgeLost = true
+    pubManager.fixtureSession.failStarts = 2
+    do {
+      _ = try await openMessenger.call("assignRoutingProfile", arguments: ["subscriptionId": pubSubID, "profileId": pubProfileID])
+      throw Failure(message: "routing mutation with failed restore succeeded")
+    } catch {}
+    guard (pubStore.routing.snapshot()["assignments"] as? [String: String])?[pubSubID] == nil,
+          pubStore.runtimeReconciliationRequired else {
+      throw Failure(message: "performRoutingMutation did not keep runtimeReconciliationRequired pending on failed restore")
+    }
+    try pubStore.finishRuntimeReconciliation()
+    print("PASS plan switches/refreshes handle bridge loss safely (kill switch preserved, refresh rollback, durable reconciliation)")
   }
 
   // A stale build can register its own extension, which macOS then runs for this app; the app says so once per instance.
@@ -2724,6 +2878,7 @@ final class SwitchSession: NETunnelProviderSession {
   var switchBridgeLost = false
   var alwaysSwitchBridgeLost = false
   var failNextStart = false
+  var failStarts = 0
   var onStop: (() -> Void)?
   weak var owner: NEVPNManager?
   // As the system does, a stop under a Connect rule shows disconnected once, then the tunnel is back.
@@ -2745,6 +2900,10 @@ final class SwitchSession: NETunnelProviderSession {
     guard startable else { fatalError("selection recovery must not start a VPN") }
     if failNextStart {
       failNextStart = false
+      throw RunnerTunnelError.invalidState
+    }
+    if failStarts > 0 {
+      failStarts -= 1
       throw RunnerTunnelError.invalidState
     }
     starts += 1

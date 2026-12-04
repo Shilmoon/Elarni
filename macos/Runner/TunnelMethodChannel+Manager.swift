@@ -370,7 +370,9 @@ extension TunnelMethodChannel {
     try await persistPlan(plan)
   }
   @MainActor
-  func switchProvider(plan: Data, selected: NETunnelProviderManager, refreshOnly: Bool = false, debugFault: Data? = nil) async throws {
+  func switchProvider(plan: Data, selected: NETunnelProviderManager, refreshOnly: Bool = false,
+                      debugFault: Data? = nil, automatic: Bool = false, rollback: Bool = false,
+                      onMutated: () -> Void = {}) async throws {
     try Task.checkCancellation()
     let candidate = try JSONSerialization.jsonObject(with: plan) as? [String: Any]
     let saved = (selected.protocolConfiguration as? NETunnelProviderProtocol)?.providerConfiguration?["planPayload"] as? Data
@@ -379,6 +381,21 @@ extension TunnelMethodChannel {
       guard debugFault == nil, !refreshOnly, let previous = saved else {
         throw RunnerTunnelError.invalidState
       }
+      if automatic {
+        // Never drop kill-switch protection automatically, and enforce the bridge-loss policy
+        // before a non-live switch calls disconnect().
+        let metrics = try? await runtimeMetrics()
+        let lost = metrics.map(CoreRestartBudget.bridgeLost) == true
+        guard allowsAutomaticProviderRestart(selected) else {
+          throw lost ? RunnerTunnelError.bridgeLost : AutomationFailure.unsupportedPolicy
+        }
+        if lost, !rollback {
+          guard takeAutoBridgeRestart() else { throw RunnerTunnelError.bridgeLost }
+        }
+      }
+      onMutated()
+      providerRestartDepth += 1
+      defer { providerRestartDepth -= 1 }
       // Xray owns the TUN device; the provider's live switch supports native tun2proxy only.
       do {
         try await TunnelCommandCoordinator.reconnect(from: previous, to: plan, stop: {
@@ -488,7 +505,7 @@ extension TunnelMethodChannel {
   static func keptPreviousPlan(_ error: Error) -> Bool {
     if case RunnerTunnelError.nodeSwitchFailedRestored = error { return true }
     guard let failure = error as? AutomationFailure else { return false }
-    return [.missingCredentials, .invalidConfiguration, .indeterminate].contains(failure)
+    return [.missingCredentials, .invalidConfiguration, .indeterminate, .unsupportedPolicy].contains(failure)
   }
 #if DEBUG
   func debugFault(_ arguments: [String: Any]) async throws -> [String: Any] {

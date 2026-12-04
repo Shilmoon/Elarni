@@ -1036,6 +1036,35 @@ final class ElarniTests: XCTestCase {
     XCTAssertEqual(tunnel.session.stops, stopsBefore)
     XCTAssertEqual(tunnel.session.fixtureStatus, .reasserting)
 
+    // 2b. Non-live automatic replacePlan under `includeAllNetworks: true` must refuse BEFORE
+    // calling disconnect(), both when bridgeLost == true and when healthy (unsupportedPolicy).
+    let secondPlan = try await model.makePlan(nodeID: second.id)
+    var nonLiveObject = try XCTUnwrap(JSONSerialization.jsonObject(with: secondPlan) as? [String: Any])
+    nonLiveObject["mtu"] = 1400
+    let nonLivePlan = try JSONSerialization.data(withJSONObject: nonLiveObject)
+    XCTAssertFalse(IOSVPNController.canSwitchLive(from: model.vpn.savedPlan, to: nonLivePlan))
+    do {
+      try await model.vpn.replacePlan(nonLivePlan, settings: strict, automatic: true, allowBridgeRestart: { false })
+      XCTFail("non-live automatic replacePlan bypassed kill switch on bridgeLost")
+    } catch {
+      XCTAssertEqual(error as? IOSAppError, .bridgeLost)
+    }
+    XCTAssertEqual(tunnel.session.starts, startsBefore)
+    XCTAssertEqual(tunnel.session.stops, stopsBefore)
+    tunnel.session.bridgeLost = false
+    tunnel.session.providerState = "connected"
+    tunnel.session.fixtureStatus = .connected
+    try await model.vpn.refreshProvider()
+    do {
+      try await model.vpn.replacePlan(nonLivePlan, settings: strict, automatic: true, allowBridgeRestart: { false })
+      XCTFail("non-live automatic replacePlan bypassed kill switch when healthy")
+    } catch {
+      XCTAssertEqual(error as? AutomationFailure, .unsupportedPolicy)
+    }
+    XCTAssertEqual(tunnel.session.starts, startsBefore)
+    XCTAssertEqual(tunnel.session.stops, stopsBefore)
+    XCTAssertTrue(IOSVPNController.keptPreviousPlan(AutomationFailure.unsupportedPolicy))
+
     // 3. Rollback preserves a path even when candidate spent the last automatic restart slot:
     // with kill switch off, pre-spend 1/2 slot, let candidate spend slot 2/2 and fail verification,
     // and verify rollback still full-restarts back to `first` and finishes reconciliation.
