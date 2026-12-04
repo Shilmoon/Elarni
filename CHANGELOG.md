@@ -234,11 +234,13 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
   itself fails). If a replacement tunnel starts cleanly but removing the previous network fails,
   the healthy new kill switch stays intact instead of being torn down.
 - Windows and Linux: quitting while `runVPN` or `reloadVPN` is in flight with `Block traffic
-  without VPN` enabled now waits briefly for the reply to send `stopVPN {release: true}` (and runs
-  a fallback `clearVPNGuard` within the shared quit release budget only if that in-flight session
-  had to be reaped, preserving silent quit for already-crashed helpers). The desktop quit
-  `close()` deadline is raised to 15 s (exceeding the 10 s helper exit grace) while keeping the
-  8 s `beforeQuit` timeout separate.
+  without VPN` enabled now waits briefly for the reply to send `stopVPN {release: true}` over the
+  live session. If a hung in-flight session had to be reaped, quit attempts a non-interactive
+  fallback `clearVPNGuard` within the shared quit release budget (clearing silently via the
+  installed Windows VPN service or root on Linux without popping a consent prompt; when
+  interactive consent is required, the app still exits cleanly and Repair clears the guard on the
+  next launch). The desktop quit `close()` deadline is raised to 15 s (exceeding the 10 s helper
+  exit grace) while keeping the 8 s `beforeQuit` timeout separate.
 - Windows and Linux: a failed `runVPN` before installing a guard (such as `vpn_guard_busy` or
   `elevation_denied`) no longer marks the kill-switch guard as kept or held, and sleep-triggered
   disconnects serialize through `_disconnecting` without overwriting post-wake status back to

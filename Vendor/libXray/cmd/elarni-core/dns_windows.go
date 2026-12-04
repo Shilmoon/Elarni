@@ -7,6 +7,7 @@ package main
 import (
 	"context"
 	"encoding/binary"
+	"encoding/json"
 	"errors"
 	"net"
 	"net/netip"
@@ -323,13 +324,21 @@ func liveGuard() bool {
 }
 
 // clearVPNGuard backs Repair and the first connect after a helper crash, and asks
-// for consent only when a guard may remain.
-func clearVPNGuard() (any, error) {
+// for consent only when a guard may remain (unless nonInteractive is requested,
+// as during app quit, where only the non-interactive VPN service clears it).
+func clearVPNGuard(payload json.RawMessage) (any, error) {
 	if !staleGuard() {
 		return map[string]any{}, nil
 	}
 	if _, err := askVPNService(serviceRequest{Action: "clearGuard"}); err == nil {
 		return map[string]any{}, nil
+	}
+	var options struct {
+		NonInteractive bool `json:"nonInteractive"`
+	}
+	_ = json.Unmarshal(payload, &options)
+	if options.NonInteractive {
+		return nil, errors.New("elevation_denied")
 	}
 	helper, err := windowsHelper()
 	if err != nil {

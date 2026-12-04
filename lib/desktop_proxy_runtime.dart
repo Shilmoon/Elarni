@@ -263,7 +263,7 @@ extension _ProxyRuntime on DesktopProxy {
     try {
       await _native(
         'clearVPNGuard',
-        {},
+        {if (allowDisposed) 'nonInteractive': true},
         timeout: limit,
         allowDisposed: allowDisposed,
       );

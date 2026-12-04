@@ -641,6 +641,7 @@ void main() {
               return Completer<Map<String, Object?>>().future;
             }
             if (method == 'clearVPNGuard') {
+              expect(payload['nonInteractive'], isTrue);
               stale = false;
               return {'success': true, 'data': {}};
             }

@@ -479,14 +479,22 @@ func stopVPN(payload json.RawMessage) (any, error) {
 }
 
 // clearVPNGuard backs Repair and the first connect after a helper crash, and asks
-// for consent only when a guard may remain.
-func clearVPNGuard() (any, error) {
+// for consent only when a guard may remain (unless nonInteractive is requested,
+// as during app quit, which avoids popping a doomed polkit prompt under a quit deadline).
+func clearVPNGuard(payload json.RawMessage) (any, error) {
 	if !linuxGuardLeft() {
 		return map[string]any{}, nil
 	}
 	if os.Geteuid() == 0 {
 		reapLinuxNetworks(linuxNetworkRecords, linuxNetwork.cleanup)
 		return map[string]any{}, nil
+	}
+	var options struct {
+		NonInteractive bool `json:"nonInteractive"`
+	}
+	_ = json.Unmarshal(payload, &options)
+	if options.NonInteractive {
+		return nil, errors.New("elevation_denied")
 	}
 	executable, err := os.Executable()
 	if err != nil {
