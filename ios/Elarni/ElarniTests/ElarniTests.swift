@@ -201,6 +201,21 @@ final class ElarniTests: XCTestCase {
     XCTAssertEqual((groups.first?["nodes"] as? [[String: Any]])?.first?["name"] as? String, "QR Fixture")
   }
 
+  func testQRCoreImageSoftwareFallbackDecodesGeneratedCode() throws {
+    let text = "socks://127.0.0.1:1080#QR%20Software%20Fallback"
+    let png = try XCTUnwrap(IOSImport.qr(text)?.pngData())
+    XCTAssertEqual(try IOSImport.decodeQRWithCoreImage(png), text)
+
+    // Non-QR blank image must still fail cleanly with invalidFile.
+    let blank = UIGraphicsImageRenderer(size: CGSize(width: 64, height: 64)).pngData { ctx in
+      UIColor.white.setFill()
+      ctx.fill(CGRect(x: 0, y: 0, width: 64, height: 64))
+    }
+    XCTAssertThrowsError(try IOSImport.decodeQRWithCoreImage(blank)) { error in
+      XCTAssertEqual(error as? IOSAppError, .invalidFile)
+    }
+  }
+
   // A backup leaves out what it may not hold instead of failing; the notice names those subscriptions and why.
   func testASavedBackupNamesTheSubscriptionsItLeftOut() {
     XCTAssertNil(IOSAppModel.backupLeftOut([]))
@@ -921,7 +936,14 @@ final class ElarniTests: XCTestCase {
     defer { _ = try? NativeAPI.invoke("stopXray") }
     let model = IOSAppModel()
     await model.start()
-    let values = try await importLocal(model, upstreams.enumerated().map { "socks://127.0.0.1:\($1)#Germany%20Parallel%20\($0)" }.joined(separator: "\n")).nodes
+    // All 26 mock servers bind 127.0.0.1 on the simulator (the only unprivileged IPv4 loopback address);
+    // give each fixture node its own host pacing key so ProbeLanes treats them as 26 distinct upstream hosts.
+    let imported = try await importLocal(model, upstreams.enumerated().map { "socks://127.0.0.1:\($1)#Germany%20Parallel%20\($0)" }.joined(separator: "\n")).nodes
+    let values = imported.enumerated().map { index, node in
+      var raw = node.raw
+      raw["probeKeys"] = ["parallel-fixture-host-\(index)"]
+      return ServerNode(raw: raw, subscriptionID: node.subscriptionID)
+    }
     XCTAssertEqual(values.count, 26)
     let previous = model.preferences
     defer { model.cancelTests(); try? model.savePreferences(previous) }
@@ -1491,7 +1513,10 @@ final class ElarniTests: XCTestCase {
     tunnel.isOnDemandEnabled = true
     tunnel.onDemandRules = [NEOnDemandRuleConnect()]
     model.vpn.allowSimulatorConnect = true
-    try await model.vpn.refreshProvider()
+    // importLocal deleted group (the selected server while connected), which persisted .disconnected intent;
+    // re-establish connected intent so recovery actually runs steps 5 and 6 instead of exiting at the intent guard.
+    let established = await model.perform(intent: .connected) { try await model.vpn.refreshProvider() }
+    XCTAssertTrue(established)
     var prefs2 = model.preferences
     prefs2.automation = AutomationConfiguration(enabled: true, policy: .fixed, subscriptionID: group2.id,
       nodeIDs: [node2.id], targets: [AutomationConfiguration.Target(id: "t1", url: "https://probe.invalid/204", expectedStatus: 204, expectedBody: "")])
@@ -3275,6 +3300,154 @@ final class ElarniTests: XCTestCase {
     }
     return (connections.port, { queue.sync { connections.all.forEach { $0.cancel() }; server.cancel() } }, { queue.sync { connections.failing = true } },
             { path in queue.sync { connections.hwids[path] } })
+  }
+
+  func testAppIntentsRequireLocalDeviceAuthentication() {
+    XCTAssertEqual(ConnectionControlIntent.authenticationPolicy, .requiresLocalDeviceAuthentication)
+    XCTAssertEqual(ConnectIntent.authenticationPolicy, .requiresLocalDeviceAuthentication)
+    XCTAssertEqual(DisconnectIntent.authenticationPolicy, .requiresLocalDeviceAuthentication)
+    XCTAssertEqual(ToggleConnectionIntent.authenticationPolicy, .requiresLocalDeviceAuthentication)
+  }
+
+  func testExternalConnectionURLsRequireConfirmation() async throws {
+    let model = IOSAppModel()
+    await model.start()
+    let group = try await importLocal(model, "socks://127.0.0.1:1080#DeepLink%20Server")
+    do {
+      try await model.select(try XCTUnwrap(group.nodes.first))
+      let tunnel = FixtureTunnel(plan: Data())
+      tunnel.session.fixtureStatus = .disconnected
+      model.vpn.manager = tunnel
+      try await model.vpn.refreshProvider()
+
+      for link in ["elarni://connect", "elarni://open", "elarni://toggle"] {
+        model.linkConnectRequested = false
+        model.linkStopRequested = false
+        model.acceptURL(try XCTUnwrap(URL(string: link)))
+        for _ in 0..<20 where !model.linkConnectRequested { try await Task.sleep(for: .milliseconds(20)) }
+        XCTAssertTrue(model.linkConnectRequested, "\(link) did not ask for connect confirmation")
+        XCTAssertFalse(model.linkStopRequested, "\(link) unexpectedly requested disconnect")
+        XCTAssertEqual(tunnel.session.fixtureStatus, .disconnected, "\(link) started tunnel without confirmation")
+      }
+
+      tunnel.session.fixtureStatus = .connected
+      try await model.vpn.refreshProvider()
+      for link in ["elarni://disconnect", "elarni://toggle"] {
+        model.linkConnectRequested = false
+        model.linkStopRequested = false
+        model.acceptURL(try XCTUnwrap(URL(string: link)))
+        for _ in 0..<20 where !model.linkStopRequested { try await Task.sleep(for: .milliseconds(20)) }
+        XCTAssertTrue(model.linkStopRequested, "\(link) did not ask for disconnect confirmation")
+        XCTAssertEqual(tunnel.session.fixtureStatus, .connected, "\(link) stopped tunnel without confirmation")
+      }
+      model.vpn.manager = nil
+      try await model.delete(group)
+    } catch {
+      model.vpn.manager = nil
+      try? await model.delete(group)
+      throw error
+    }
+  }
+
+  func testConnectionWidgetPublishesAndReadsSharedState() {
+    let suite = "elarni.ios.widget-test.\(UUID().uuidString)"
+    let defaults = UserDefaults(suiteName: suite)!
+    defer { defaults.removePersistentDomain(forName: suite) }
+
+    let bootA = "boot-session-A"
+    let bootB = "boot-session-B"
+    XCTAssertEqual(ConnectionWidgetStatus.state(in: defaults, nowUptime: 100, bootID: bootA), .disconnected)
+
+    ConnectionWidgetStatus.publish(state: .connecting, in: defaults, nowUptime: 100, bootID: bootA, reload: false)
+    XCTAssertEqual(ConnectionWidgetStatus.state(in: defaults, nowUptime: 150, bootID: bootA), .connecting)
+    // Unrefreshed .connecting expires past connectingTTL.
+    XCTAssertEqual(ConnectionWidgetStatus.state(in: defaults, nowUptime: 100 + ConnectionWidgetStatus.connectingTTL + 1, bootID: bootA), .unknown)
+
+    ConnectionWidgetStatus.publish(state: .connected, in: defaults, nowUptime: 200, bootID: bootA, reload: false)
+    XCTAssertEqual(ConnectionWidgetStatus.state(in: defaults, nowUptime: 260, bootID: bootA), .connected)
+    // Heartbeat extends the connected lease without requiring a stop/start transition.
+    ConnectionWidgetStatus.heartbeat(state: .connected, in: defaults, nowUptime: 400, bootID: bootA)
+    XCTAssertEqual(ConnectionWidgetStatus.state(in: defaults, nowUptime: 400 + ConnectionWidgetStatus.connectedTTL - 10, bootID: bootA), .connected)
+    // Unclean provider exit without stop callback: lease expires to .unknown instead of staying Connected indefinitely.
+    XCTAssertEqual(ConnectionWidgetStatus.state(in: defaults, nowUptime: 400 + ConnectionWidgetStatus.connectedTTL + 1, bootID: bootA), .unknown)
+    // Device reboot (different boot session UUID) immediately invalidates a previously published .connected state.
+    XCTAssertEqual(ConnectionWidgetStatus.state(in: defaults, nowUptime: 410, bootID: bootB), .unknown)
+    // Unknown state presents an honest unavailable label and offers Connect.
+    XCTAssertEqual(ConnectionWidgetStatus.presentation(state: .unknown, server: "DE Berlin"),
+                   .init(status: String(localized: "Status unavailable"), server: "DE Berlin", action: String(localized: "Connect"), connects: true))
+
+    // Disconnected remains disconnected regardless of time elapsed or reboot.
+    ConnectionWidgetStatus.publish(state: .disconnected, in: defaults, nowUptime: 500, bootID: bootA, reload: false)
+    XCTAssertEqual(ConnectionWidgetStatus.state(in: defaults, nowUptime: 100_000, bootID: bootB), .disconnected)
+  }
+
+  func testBackupExclusionAndMissingInboundCredentialDetection() async throws {
+    let fixture = try CatalogFixture()
+    defer { fixture.remove() }
+    let routingDir = fixture.directory.appendingPathComponent("Routing", isDirectory: true)
+    let store = try fixture.store()
+    for name in ["Revisions", "Assets"] {
+      let values = try routingDir.appendingPathComponent(name, isDirectory: true).resourceValues(forKeys: [.isExcludedFromBackupKey])
+      XCTAssertEqual(values.isExcludedFromBackup, true, "Routing/\(name) must be excluded from backup")
+    }
+    let ref = try store.storeInboundCredentials(username: "alice", password: "secret-password")
+    XCTAssertFalse(try store.inboundCredentialsMissing(ref: ref))
+    fixture.secrets.removeValue(forKey: ref)
+    XCTAssertTrue(try store.inboundCredentialsMissing(ref: ref))
+
+    // A temporarily locked Keychain must throw rather than look like a missing item.
+    let lockedAccess = SubscriptionSecretAccess(
+      add: { _, _ in errSecInteractionNotAllowed },
+      copy: { _, _ in errSecInteractionNotAllowed },
+      update: { _, _ in errSecInteractionNotAllowed },
+      delete: { _ in errSecInteractionNotAllowed },
+      accessGroup: { "fixture.ios.shared" }
+    )
+    let lockedStore = try SubscriptionStore(
+      directory: fixture.directory.appendingPathComponent("Locked", isDirectory: true),
+      routing: try RoutingStore(directory: fixture.directory.appendingPathComponent("LockedRouting", isDirectory: true)),
+      secretAccess: lockedAccess
+    )
+    XCTAssertThrowsError(try lockedStore.inboundCredentialsMissing(ref: ref))
+
+    // App model creates Logs & Diagnostics with backup exclusion.
+    let model = IOSAppModel()
+    await model.start()
+    if let logsDir = model.logsDirectory {
+      XCTAssertEqual(try logsDir.resourceValues(forKeys: [.isExcludedFromBackupKey]).isExcludedFromBackup, true)
+      let diagDir = logsDir.deletingLastPathComponent().appendingPathComponent("Diagnostics", isDirectory: true)
+      XCTAssertEqual(try diagDir.resourceValues(forKeys: [.isExcludedFromBackupKey]).isExcludedFromBackup, true)
+    }
+  }
+
+  func testIOSImportReadTextEnforcesSizeBound() throws {
+    let file = FileManager.default.temporaryDirectory.appendingPathComponent("ios-import-bound-\(UUID().uuidString).txt")
+    defer { try? FileManager.default.removeItem(at: file) }
+    try Data(repeating: 0x78, count: 65).write(to: file)
+    XCTAssertThrowsError(try IOSImport.readText(file, limit: 64))
+    XCTAssertEqual(try IOSImport.readText(file, limit: 65).count, 65)
+  }
+
+  func testMakePlanOmitsIPv6DNSOnIPv4OnlyRoutes() async throws {
+    let model = IOSAppModel()
+    await model.start()
+    let group = try await importLocal(model, "socks://127.0.0.1:1080#IPv4Only")
+    let previous = model.settings
+    do {
+      let node = try XCTUnwrap(group.nodes.first)
+      var ipv4Only = previous
+      ipv4Only.includedRoutes = ["10.0.0.0/8"]
+      try await model.saveSettings(ipv4Only)
+      let encoded = try await model.makePlan(nodeID: node.id)
+      let plan = try JSONDecoder().decode(TunnelPlan.self, from: encoded)
+      XCTAssertEqual(plan.dnsServers, ["198.18.0.1"])
+      try await model.saveSettings(previous)
+      try await model.delete(group)
+    } catch {
+      try? await model.saveSettings(previous)
+      try? await model.delete(group)
+      throw error
+    }
   }
 }
 

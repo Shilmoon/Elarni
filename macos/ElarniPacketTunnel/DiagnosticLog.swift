@@ -24,6 +24,11 @@ enum DiagnosticLog {
   @discardableResult
   static func start(role: String) -> Bool {
     guard let directory else { return false }
+    try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+    var target = directory
+    var values = URLResourceValues()
+    values.isExcludedFromBackup = true
+    try? target.setResourceValues(values)
     let started = (try? command(["action": "start", "directory": directory.path, "role": role]))?["collecting"] as? Bool == true
     lock.lock(); collecting = started; lock.unlock()
     if started, let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String,

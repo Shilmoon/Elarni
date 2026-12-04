@@ -13,23 +13,39 @@ struct NativeControlChecks {
 
   // Selection checks record their failure; run() fails once at the end so each one reports.
   static var selectionFailures: [String] = []
-  static func record(_ body: () async throws -> Void) async {
+  static func record(_ name: String, _ body: () async throws -> Void) async {
+    currentCheck = name
     do { try await body() }
-    catch let failure as Failure { selectionFailures.append(failure.message) }
-    catch { selectionFailures.append("\(error)") }
+    catch let failure as Failure { selectionFailures.append("[\(name)] \(failure.message)") }
+    catch {
+      let ns = error as NSError
+      selectionFailures.append("[\(name)] \(type(of: error)) (\(ns.domain)#\(ns.code))")
+    }
+  }
+
+  private nonisolated static let checkLock = NSLock()
+  private nonisolated(unsafe) static var activeCheck = "startup"
+  nonisolated static var currentCheck: String {
+    get { checkLock.withLock { activeCheck } }
+    set { checkLock.withLock { activeCheck = newValue } }
   }
 
   static func main() async {
     DispatchQueue.global().asyncAfter(deadline: .now() + 20) {
-      fputs("FAIL native control checks timed out\n", stderr)
+      fputs("FAIL [\(currentCheck)] native control checks timed out\n", stderr)
       exit(1)
     }
     do { try await run() }
-    catch let failure as Failure { fputs("FAIL \(failure.message)\n", stderr); exit(1) }
-    catch { fputs("FAIL native control checks\n", stderr); exit(1) }
+    catch let failure as Failure { fputs("FAIL [\(currentCheck)] \(failure.message)\n", stderr); exit(1) }
+    catch {
+      let ns = error as NSError
+      fputs("FAIL [\(currentCheck)] unexpected native control error: \(type(of: error)) (\(ns.domain)#\(ns.code))\n", stderr)
+      exit(1)
+    }
   }
 
   static func run() async throws {
+    currentCheck = "startup"
     let suite = "com.elarni.control-checks.\(UUID())"
     let defaults = UserDefaults(suiteName: suite)!
     defer { defaults.removePersistentDomain(forName: suite) }
@@ -94,6 +110,7 @@ struct NativeControlChecks {
     defaults.set(keptIntent, forKey: "ElarniConnectionIntentV1")
     print("PASS a Shortcuts Connect without a selected server fails instead of reporting success")
 
+    currentCheck = "startStopCancellation"
     let startingMessenger = ControlMessenger()
     var pendingLoad: CheckedContinuation<[NETunnelProviderManager], Error>?
     var pauseFirstLoad = true
@@ -204,40 +221,44 @@ struct NativeControlChecks {
       throw Failure(message: "unreadable intent prevented cleanup or lost durable recovery state")
     }
     print("PASS unreadable intent allows Stop cleanup and preserves unknown durable state")
+    currentCheck = "selectionChecks"
     try await selectionChecks(defaults: defaults)
+    currentCheck = "freshInstallLoginChecks"
     try await freshInstallLoginChecks()
-    await record { try await otherSubscriptionAssetsCheck(defaults: defaults) }
-    await record { try await crossSubscriptionRecoveryCheck(defaults: defaults) }
-    await record { try await coreFailoverCheck(defaults: defaults) }
-    await record { try await coreFailoverOrderCheck(defaults: defaults) }
-    await record { try await coreFailoverUnderRulesCheck(defaults: defaults) }
-    await record { try await perAppTargetCheck(defaults: defaults) }
-    await record { try await perAppTargetRestoreCheck(defaults: defaults) }
-    await record { try await perAppTargetRestoreFallbackCheck(defaults: defaults) }
-    await record { try await perAppTargetRestoreHiddenCheck(defaults: defaults) }
-    await record { try await perAppTargetRefreshCheck(defaults: defaults) }
-    await record { try await missingTargetSettingsCheck(defaults: defaults) }
-    await record { try await replacedTargetSettingsCheck(defaults: defaults) }
-    await record { try await reassertingSettingsCheck(defaults: defaults) }
-    await record { try await settlingSettingsCheck(defaults: defaults) }
-    await record { try await settlingOnDemandCheck(defaults: defaults) }
-    await record { try await perAppTargetStoreErrorCheck(defaults: defaults) }
-    await record { try await perAppTargetSelectionRefreshCheck(defaults: defaults) }
-    await record { try await probePolicyRefreshHandoverCheck(defaults: defaults) }
-    await record { try await perAppTargetRulesCheck(defaults: defaults) }
-    await record { try await perAppTargetChainedCheck(defaults: defaults) }
-    await record { try await perAppTargetChainedRefreshCheck(defaults: defaults) }
-    await record { try await perAppTargetChainedFallbackFailureCheck(defaults: defaults) }
-    await record { try await retiredSecretDeletionCheck(defaults: defaults) }
-    await record { try await failedDeletionCheck(defaults: defaults) }
-    await record { try await coreLogCheck(defaults: defaults) }
-    await record { try await nodeConfigCheck(defaults: defaults) }
-    await record { try await shareLinksCheck(defaults: defaults) }
-    await record { try await versionsFolderCheck() }
-    await record { try await unresponsivePrepareStopDisconnectAndRepairCheck(defaults: defaults) }
-    await record { try await duplicateManagersRepairAndInvalidCacheCheck(defaults: defaults) }
-    await record { try await icmpKillSwitchGuardAndSettingsRestartCheck(defaults: defaults) }
-    await record { try await oversizedPlanCapCheck(defaults: defaults) }
+    await record("otherSubscriptionAssetsCheck") { try await otherSubscriptionAssetsCheck(defaults: defaults) }
+    await record("crossSubscriptionRecoveryCheck") { try await crossSubscriptionRecoveryCheck(defaults: defaults) }
+    await record("coreFailoverCheck") { try await coreFailoverCheck(defaults: defaults) }
+    await record("coreFailoverOrderCheck") { try await coreFailoverOrderCheck(defaults: defaults) }
+    await record("coreFailoverUnderRulesCheck") { try await coreFailoverUnderRulesCheck(defaults: defaults) }
+    await record("perAppTargetCheck") { try await perAppTargetCheck(defaults: defaults) }
+    await record("perAppTargetRestoreCheck") { try await perAppTargetRestoreCheck(defaults: defaults) }
+    await record("perAppTargetRestoreFallbackCheck") { try await perAppTargetRestoreFallbackCheck(defaults: defaults) }
+    await record("perAppTargetRestoreHiddenCheck") { try await perAppTargetRestoreHiddenCheck(defaults: defaults) }
+    await record("perAppTargetRefreshCheck") { try await perAppTargetRefreshCheck(defaults: defaults) }
+    await record("missingTargetSettingsCheck") { try await missingTargetSettingsCheck(defaults: defaults) }
+    await record("replacedTargetSettingsCheck") { try await replacedTargetSettingsCheck(defaults: defaults) }
+    await record("reassertingSettingsCheck") { try await reassertingSettingsCheck(defaults: defaults) }
+    await record("settlingSettingsCheck") { try await settlingSettingsCheck(defaults: defaults) }
+    await record("settlingOnDemandCheck") { try await settlingOnDemandCheck(defaults: defaults) }
+    await record("perAppTargetStoreErrorCheck") { try await perAppTargetStoreErrorCheck(defaults: defaults) }
+    await record("perAppTargetSelectionRefreshCheck") { try await perAppTargetSelectionRefreshCheck(defaults: defaults) }
+    await record("probePolicyRefreshHandoverCheck") { try await probePolicyRefreshHandoverCheck(defaults: defaults) }
+    await record("perAppTargetRulesCheck") { try await perAppTargetRulesCheck(defaults: defaults) }
+    await record("perAppTargetChainedCheck") { try await perAppTargetChainedCheck(defaults: defaults) }
+    await record("perAppTargetChainedRefreshCheck") { try await perAppTargetChainedRefreshCheck(defaults: defaults) }
+    await record("perAppTargetChainedFallbackFailureCheck") { try await perAppTargetChainedFallbackFailureCheck(defaults: defaults) }
+    await record("retiredSecretDeletionCheck") { try await retiredSecretDeletionCheck(defaults: defaults) }
+    await record("failedDeletionCheck") { try await failedDeletionCheck(defaults: defaults) }
+    await record("coreLogCheck") { try await coreLogCheck(defaults: defaults) }
+    await record("nodeConfigCheck") { try await nodeConfigCheck(defaults: defaults) }
+    await record("shareLinksCheck") { try await shareLinksCheck(defaults: defaults) }
+    await record("versionsFolderCheck") { try await versionsFolderCheck() }
+    await record("unresponsivePrepareStopDisconnectAndRepairCheck") { try await unresponsivePrepareStopDisconnectAndRepairCheck(defaults: defaults) }
+    await record("duplicateManagersRepairAndInvalidCacheCheck") { try await duplicateManagersRepairAndInvalidCacheCheck(defaults: defaults) }
+    await record("icmpKillSwitchGuardAndSettingsRestartCheck") { try await icmpKillSwitchGuardAndSettingsRestartCheck(defaults: defaults) }
+    await record("oversizedPlanCapCheck") { try await oversizedPlanCapCheck(defaults: defaults) }
+
+    currentCheck = "icmpProbeChecks"
 
     // Call the actual socket probe without measureICMP, which requires an OS
     // VPN manager. Loopback exposes address-family selection without a tunnel.
@@ -894,8 +915,8 @@ struct NativeControlChecks {
     }
     defaults.set(savedSettings, forKey: "ElarniTunnelSettingsV1")
     print("PASS a settings change and an ICMP ping restart the provider themselves and keep On Demand")
-    await record { try await untrustedWiFiCheck(store: store, defaults: defaults, plan: candidate) }
-    await record { try await shortcutConnectionCheck(store: store, defaults: defaults, plan: candidate) }
+    await record("untrustedWiFiCheck") { try await untrustedWiFiCheck(store: store, defaults: defaults, plan: candidate) }
+    await record("shortcutConnectionCheck") { try await shortcutConnectionCheck(store: store, defaults: defaults, plan: candidate) }
     // Back on the second server's plan, clearing the first server's preference changes no running plan,
     // which this fixture could not validate without the core helper.
     try store.commitSelection(nodeID: second)
@@ -906,17 +927,18 @@ struct NativeControlChecks {
     defer { withExtendedLifetime(resettingController) {} }
     _ = try await resettingMessenger.call("state")
     _ = try await store.setNodeIPPreference(nodeID: first, preference: nil)
+    currentCheck = "pingChecks"
     try await pingChecks(store: store, defaults: defaults)
-    await record { try await fixedAutomationSelectionCheck(store: store, defaults: defaults, plan: candidate, pinned: second, other: first) }
-    await record { try await refusedAutomaticSwitchCheck(store: store, defaults: defaults, nodes: [first, second]) }
-    await record { try await failedSampleCheck(store: store, defaults: defaults, nodes: [first, second]) }
-    await record { try await restoringSwitchCheck(store: store, defaults: defaults, nodes: [first, second]) }
-    await record { try await restoringSwitchEdgeCasesCheck(store: store, defaults: defaults, nodes: [first, second]) }
-    await record { try await extensionVersionCheck(store: store, defaults: defaults, plan: candidate) }
-    await record { try await stateDuringAutomaticWorkCheck(store: store, defaults: defaults, plan: candidate) }
-    await record { try await stoppedCoreCheck(store: store, defaults: defaults, plan: candidate) }
-    await record { try await lostBridgeRecoveryCheck(store: store, defaults: defaults, plan: candidate) }
-    await record { try await bridgeLostSwitchCheck(store: store, defaults: defaults, nodes: [first, second]) }
+    await record("fixedAutomationSelectionCheck") { try await fixedAutomationSelectionCheck(store: store, defaults: defaults, plan: candidate, pinned: second, other: first) }
+    await record("refusedAutomaticSwitchCheck") { try await refusedAutomaticSwitchCheck(store: store, defaults: defaults, nodes: [first, second]) }
+    await record("failedSampleCheck") { try await failedSampleCheck(store: store, defaults: defaults, nodes: [first, second]) }
+    await record("restoringSwitchCheck") { try await restoringSwitchCheck(store: store, defaults: defaults, nodes: [first, second]) }
+    await record("restoringSwitchEdgeCasesCheck") { try await restoringSwitchEdgeCasesCheck(store: store, defaults: defaults, nodes: [first, second]) }
+    await record("extensionVersionCheck") { try await extensionVersionCheck(store: store, defaults: defaults, plan: candidate) }
+    await record("stateDuringAutomaticWorkCheck") { try await stateDuringAutomaticWorkCheck(store: store, defaults: defaults, plan: candidate) }
+    await record("stoppedCoreCheck") { try await stoppedCoreCheck(store: store, defaults: defaults, plan: candidate) }
+    await record("lostBridgeRecoveryCheck") { try await lostBridgeRecoveryCheck(store: store, defaults: defaults, plan: candidate) }
+    await record("bridgeLostSwitchCheck") { try await bridgeLostSwitchCheck(store: store, defaults: defaults, nodes: [first, second]) }
   }
 
   // A recovery round measures servers for up to a minute; the window reads its state every second.
@@ -1216,10 +1238,9 @@ struct NativeControlChecks {
     guard currentDigest != candidateDigest else { throw Failure(message: "distinct digests fixture") }
     // Run an actual failed switch to `other` that rolls back to `current`.
     pubManager.saveError = NSError(domain: NEVPNErrorDomain, code: 5)
-    do {
-      _ = try await pubMessenger.call("selectNode", arguments: ["id": other])
-      throw Failure(message: "expected selectNode rollback fixture to fail")
-    } catch {}
+    var rollbackFixtureFailed = false
+    do { _ = try await pubMessenger.call("selectNode", arguments: ["id": other]) } catch { rollbackFixtureFailed = true }
+    guard rollbackFixtureFailed else { throw Failure(message: "expected selectNode rollback fixture to fail") }
     guard store.selectedNodeID() == current, !store.runtimeReconciliationRequired else {
       throw Failure(message: "rollback fixture did not restore selected node cleanly")
     }
@@ -1623,11 +1644,12 @@ struct NativeControlChecks {
     guard refreshController.takeAutoBridgeRestart() else { throw Failure(message: "first budget slot") }
     refreshManager.fixtureSession.switchBridgeLost = true
     refreshManager.fixtureSession.failNextStart = true
+    var refreshFailed = false
     do {
       try await refreshController.applyRefreshPlan(otherPlan, previous: currentPlan, selected: refreshManager,
                                                    health: nil, automatic: true)
-      throw Failure(message: "refresh with failed candidate start succeeded")
-    } catch {}
+    } catch { refreshFailed = true }
+    guard refreshFailed else { throw Failure(message: "refresh with failed candidate start succeeded") }
     let restoredSaved = (refreshManager.protocolConfiguration as! NETunnelProviderProtocol).providerConfiguration!["planPayload"] as? Data
     guard restoredSaved == currentPlan, refreshManager.fixtureSession.fixtureStatus == .connected,
           !refreshController.canAutoRestartBridge() else {
@@ -1789,12 +1811,13 @@ struct NativeControlChecks {
     pubManager.fixtureSession.bridgeLost = false
     pubManager.fixtureSession.providerState = "connected"
     pubManager.fixtureSession.switchBridgeLost = true
+    var routingKillSwitchBlocked = false
     do {
       _ = try await TunnelMethodChannel.$automaticPublication.withValue(true) {
         try await pubMessenger.call("assignRoutingProfile", arguments: ["subscriptionId": pubSubID, "profileId": pubProfileID])
       }
-      throw Failure(message: "automatic routing publication bypassed kill switch on bridgeLost")
-    } catch {}
+    } catch { routingKillSwitchBlocked = true }
+    guard routingKillSwitchBlocked else { throw Failure(message: "automatic routing publication bypassed kill switch on bridgeLost") }
     guard pubManager.fixtureSession.stops == 0, pubManager.fixtureSession.starts == 0,
           pubManager.fixtureSession.fixtureStatus == .reasserting,
           (pubStore.routing.snapshot()["assignments"] as? [String: String])?[pubSubID] == nil,
@@ -1840,10 +1863,11 @@ struct NativeControlChecks {
     pubManager.fixtureSession.providerState = "connected"
     pubManager.fixtureSession.switchBridgeLost = true
     pubManager.fixtureSession.failStarts = 2
+    var routingRestoreFailed = false
     do {
       _ = try await openMessenger.call("assignRoutingProfile", arguments: ["subscriptionId": pubSubID, "profileId": pubProfileID])
-      throw Failure(message: "routing mutation with failed restore succeeded")
-    } catch {}
+    } catch { routingRestoreFailed = true }
+    guard routingRestoreFailed else { throw Failure(message: "routing mutation with failed restore succeeded") }
     guard (pubStore.routing.snapshot()["assignments"] as? [String: String])?[pubSubID] == nil,
           pubStore.runtimeReconciliationRequired else {
       throw Failure(message: "performRoutingMutation did not keep runtimeReconciliationRequired pending on failed restore")
@@ -1896,10 +1920,11 @@ struct NativeControlChecks {
     pubManager.fixtureSession.switchBridgeLost = false
     pubManager.fixtureSession.providerState = "connected"
     pubManager.fixtureSession.switchCode = "restore_failed"
+    var liveRestoreFailed = false
     do {
       _ = try await liveMessenger.call("assignRoutingProfile", arguments: ["subscriptionId": pubSubID, "profileId": pubProfileID])
-      throw Failure(message: "routing mutation with live restore_failed succeeded")
-    } catch {}
+    } catch { liveRestoreFailed = true }
+    guard liveRestoreFailed else { throw Failure(message: "routing mutation with live restore_failed succeeded") }
     pubManager.fixtureSession.switchCode = "switched"
     guard (pubStore.routing.snapshot()["assignments"] as? [String: String])?[pubSubID] == nil,
           pubStore.runtimeReconciliationRequired else {
@@ -1975,7 +2000,9 @@ struct NativeControlChecks {
       throw Failure(message: "state poll cancelled in-progress rollback or stopped the tunnel")
     }
     pubManager.resumeSave()
-    do { _ = try await failingSwitch.value; throw Failure(message: "failed save selectNode succeeded") } catch {}
+    var failedSaveThrew = false
+    do { _ = try await failingSwitch.value } catch { failedSaveThrew = true }
+    guard failedSaveThrew else { throw Failure(message: "failed save selectNode succeeded") }
     let pollReply = try await statePoll.value
     guard pollReply["state"] as? String == "connected",
           pubManager.fixtureSession.stops == stopsBeforeRace,
@@ -4269,11 +4296,34 @@ struct NativeControlChecks {
         throw Failure(message: "a Shortcuts \(action) did not stop: \(reached())")
       }
     }
+    var confirmedActions: [String] = []
+    var allowLinkAction = false
+    controller.confirmLinkAction = { _, action in
+      confirmedActions.append(action)
+      return allowLinkAction
+    }
+    // Unconfirmed external links (connect / toggle) must not start the tunnel when declined.
+    try await controller.performConnectionAction("connect", confirm: true)
+    try await controller.performConnectionAction("toggle", confirm: true)
+    guard manager.fixtureSession.fixtureStatus == .disconnected, manager.fixtureSession.starts == 0,
+          confirmedActions == ["Connect", "Connect"] else {
+      throw Failure(message: "declined link Connect/Toggle started the tunnel or skipped confirmation: \(confirmedActions)")
+    }
+    allowLinkAction = true
     try await controller.performConnectionAction("connect", confirm: true)
     let link = reached()
-    guard manager.fixtureSession.fixtureStatus == .connected, manager.fixtureSession.starts == 1 else {
-      throw Failure(message: "a link's Connect did not start the tunnel: \(link)")
+    guard manager.fixtureSession.fixtureStatus == .connected, manager.fixtureSession.starts == 1,
+          confirmedActions == ["Connect", "Connect", "Connect"] else {
+      throw Failure(message: "confirmed link Connect did not start the tunnel: \(link)")
     }
+    // Declined link Disconnect leaves the tunnel connected.
+    allowLinkAction = false
+    try await controller.performConnectionAction("disconnect", confirm: true)
+    guard manager.fixtureSession.fixtureStatus == .connected, confirmedActions.last == "Disconnect" else {
+      throw Failure(message: "declined link Disconnect stopped the tunnel")
+    }
+    // Authenticated Shortcuts (confirm: false) bypass link confirmation prompts.
+    let promptsBeforeShortcuts = confirmedActions.count
     try await controller.performConnectionAction("disconnect", confirm: false)
     try stopped("Disconnect")
     try await controller.performConnectionAction("connect", confirm: false)
@@ -4282,7 +4332,19 @@ struct NativeControlChecks {
     }
     try await controller.performConnectionAction("toggle", confirm: false)
     try stopped("Toggle")
-    print("PASS a Shortcuts Connect reaches a link's state; its Disconnect and Toggle stop without the link's confirmation")
+    guard confirmedActions.count == promptsBeforeShortcuts else {
+      throw Failure(message: "Shortcuts actions triggered link confirmation")
+    }
+    // Bounded file read rejects oversized routing imports before reading past limit + 1.
+    let importFile = FileManager.default.temporaryDirectory.appendingPathComponent("elarni-import-limit-\(UUID()).txt")
+    defer { try? FileManager.default.removeItem(at: importFile) }
+    try Data(repeating: 0x61, count: 65).write(to: importFile)
+    var oversizedRejected = false
+    do { _ = try RoutingImportReader.readFile(at: importFile, limit: 64) } catch RoutingStoreError.invalidImport { oversizedRejected = true }
+    guard oversizedRejected, try RoutingImportReader.readFile(at: importFile, limit: 65).count == 65 else {
+      throw Failure(message: "RoutingImportReader.readFile did not enforce size limit")
+    }
+    print("PASS external links confirm Connect/Disconnect/Toggle; Shortcuts stay direct; import reads are bounded")
   }
 
   // A manual server choice while connected under a pinned automation server switches to it.

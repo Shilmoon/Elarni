@@ -65,6 +65,7 @@
             <meta-data android:name="android.service.quicksettings.ACTIVE_TILE" android:value="true" />
         </service>
         <service android:name=".RefreshJobService" android:exported="true" android:permission="android.permission.BIND_JOB_SERVICE" />
+        <service android:name=".BroadcastWorkJobService" android:exported="true" android:permission="android.permission.BIND_JOB_SERVICE" />
         <!-- The home screen widget. Its button reaches only WidgetToggle, or the app when connecting needs it. -->
         <receiver android:name=".ConnectionWidget" android:label="Elarni" android:exported="false">
             <intent-filter><action android:name="android.appwidget.action.APPWIDGET_UPDATE" /></intent-filter>

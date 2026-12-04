@@ -101,6 +101,13 @@ final class RoutingStore {
   // Their secret references, which change whenever a config does; reading them costs nothing.
   var serverRefs: ([String]) -> [String] = { _ in [] }
 
+  private static func excludeFromBackup(_ url: URL) {
+    var target = url
+    var values = URLResourceValues()
+    values.isExcludedFromBackup = true
+    try? target.setResourceValues(values)
+  }
+
   init(directory: URL? = nil) throws {
     let root: URL
     if let directory {
@@ -114,8 +121,10 @@ final class RoutingStore {
     try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
     revisionsURL = root.appendingPathComponent("Revisions", isDirectory: true)
     try FileManager.default.createDirectory(at: revisionsURL, withIntermediateDirectories: true)
+    Self.excludeFromBackup(revisionsURL)
     assetsURL = root.appendingPathComponent("Assets", isDirectory: true)
     try FileManager.default.createDirectory(at: assetsURL, withIntermediateDirectories: true)
+    Self.excludeFromBackup(assetsURL)
     catalogURL = root.appendingPathComponent("routing-v1.json")
     if FileManager.default.fileExists(atPath: catalogURL.path) {
       let data = try Data(contentsOf: catalogURL, options: [.mappedIfSafe])
@@ -124,6 +133,9 @@ final class RoutingStore {
         throw RoutingStoreError.invalidCatalog
       }
       catalog = decoded
+      // Assets/ is excluded from backup; after an iOS device restore, reconcile any missing asset
+      // directories back to pending so plans are never published with dangling asset revisions.
+      try reconcileAllMissingAssets()
     } else {
       catalog = RoutingCatalog(schemaVersion: 1, profiles: [], assignments: [:])
       try save()
@@ -682,10 +694,67 @@ final class RoutingStore {
     try await refreshGeofiles(id: id, force: force, file: file, publish: publishManaged)
   }
 
+  private func requiredGeofileNames(for record: RoutingRecord) -> [String] {
+    var files: [String] = []
+    if let url = record.geoipURL, !url.isEmpty { files.append("geoip.dat") }
+    if let url = record.geositeURL, !url.isEmpty { files.append("geosite.dat") }
+    return files
+  }
+
+  private func assetDirectoryPresent(_ revision: String, requiredFiles: [String]) -> Bool {
+    guard let path = try? assetDirectory(revision) else { return false }
+    let base = URL(fileURLWithPath: path, isDirectory: true)
+    return requiredFiles.allSatisfy { FileManager.default.fileExists(atPath: base.appendingPathComponent($0).path) }
+  }
+
+  @discardableResult
+  private func reconcileMissingAssets(at index: Int) -> Bool {
+    var record = catalog.profiles[index]
+    let requiredFiles = requiredGeofileNames(for: record)
+    var changed = false
+    if let rev = record.assetRevision, !assetDirectoryPresent(rev, requiredFiles: requiredFiles) {
+      record.assetRevision = nil
+      changed = true
+    }
+    if let orig = record.originalAssetRevision, !assetDirectoryPresent(orig, requiredFiles: requiredFiles) {
+      record.originalAssetRevision = nil
+      record.originalGeofileDigests = nil
+      record.geoipValidators = nil
+      record.geositeValidators = nil
+      changed = true
+    }
+    if !requiredFiles.isEmpty && record.assetRevision == nil {
+      if record.geofileStatus == "ready" {
+        record.geofileStatus = "pending"
+        record.lastGeoRefresh = nil
+        changed = true
+      } else if record.lastGeoRefresh != nil {
+        record.lastGeoRefresh = nil
+        changed = true
+      }
+    }
+    if changed { catalog.profiles[index] = record }
+    return changed
+  }
+
+  private func reconcileAllMissingAssets() throws {
+    var changed = false
+    for index in catalog.profiles.indices {
+      if reconcileMissingAssets(at: index) { changed = true }
+    }
+    if changed { try save() }
+  }
+
   // Called inside the existing catalog transaction, before changing the active plan.
   func prepareAssets(subscriptionID: String?) async throws {
     guard let subscriptionID, let id = catalog.assignments[subscriptionID],
-          let record = catalog.profiles.first(where: { $0.id == id }), record.enabled else { return }
+          let index = catalog.profiles.firstIndex(where: { $0.id == id }),
+          catalog.profiles[index].enabled else { return }
+    // Reconcile missing on-disk Assets/ before checking readiness (e.g. restored backup or removed directory).
+    if !refreshingGeofiles.contains(id), reconcileMissingAssets(at: index) {
+      try save()
+    }
+    let record = catalog.profiles[index]
     // Servers whose own rules name other codes need the geofiles reduced again. Their configs
     // are read only after one changed, so connecting reads no secrets of servers it does not use.
     var reapply = false

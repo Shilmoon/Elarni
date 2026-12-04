@@ -248,6 +248,36 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
   held through delivery, shared per-message nested `SDecode` budgets, derived/configurable QUIC
   connect timeout, and generation-checked RAII context-ID claim cleanup without dropping overflow
   prelude datagrams.
+- iOS and macOS: require local device authentication on iOS AppIntents (`ConnectionControlIntent`,
+  `ConnectIntent`, `DisconnectIntent`, `ToggleConnectionIntent`) and require user confirmation for
+  external `elarni://connect`, `open`, and `toggle` URLs while keeping authenticated AppIntents
+  direct; publish iOS live connection state with boot-session UUID and monotonic heartbeat leases in
+  the App Group so widgets and Control Center read shared state without `loadAllFromPreferences()`
+  and expire stale sessions to "Status unavailable" after an unclean provider exit or reboot.
+- iOS and macOS: protect tunnel DNS and FakeDNS prefixes from user `excludedRoutes`, omit IPv6
+  tunnel settings and `2001:2::1` when IPv6 is unrouted, and reject plans with no reachable DNS
+  resolver; exclude App Group `Logs/`, `Diagnostics/`, `Routing/Assets/`, and `Routing/Revisions/`
+  from backups while reconciling missing geofiles back to pending after restore and regenerating
+  missing Keychain inbound credentials (`errSecItemNotFound`) without clobbering locked Keychains;
+  preserve empty `DomesticDNSDomains` in `RoutingDraft.composed()`, stream bounded file imports,
+  scope QR caches to view state, serialize and generation-fence macOS `moveOpenedConnections()`
+  across teardown, add backoff and incremental persistence to iOS expiry reminders, harden ICMP and
+  network probe cancellation, and remove unused iOS ATS exceptions and legacy macOS plist copy.
+- Android: route external `ACTION_SEND` text and stream imports behind the confirmation dialog;
+  harden lock-screen controls by gating Quick Settings tile taps behind `unlockAndRun`, scrubbing
+  the cached server name on lock and stop-listening transitions, honoring `connectsWithoutApp()` for
+  Local-Proxy tiles, requiring authentication on API 31+ notification Disconnect actions, omitting
+  the direct notification Disconnect action on API 30, and rejecting direct `DISCONNECT` service
+  intents while a secure keyguard is locked.
+- Android: hand off contended `BroadcastReceiver` `goAsync()` work to durable
+  `BroadcastWorkJobService` (`JobScheduler`) jobs before finishing `PendingResult` (keeping the
+  post-update reconnect marker intact until connect handoff completes); stage update APKs in
+  `filesDir/update`, scope cached update state to the configured feed URL, and treat missing staged
+  APKs as re-downloadable; mark copied device IDs and shared configs sensitive, mask
+  `externalControlKey` behind a Show/Hide toggle with reference-counted `FLAG_SECURE`, prefer the
+  active physical or VPN underlay Wi-Fi network over secondary Dual-STA callbacks while
+  re-evaluating on default-network changes, guard malformed subscription URLs and `replaceNodeConfig`
+  refusals, and release the Camera2 preview `Surface` when `QRScanner` tears down.
 - iOS: automatic recovery now builds the replacement plan first and recovers a kill-switch-protected
   tunnel (`Include all networks`) via live in-provider switch instead of disconnecting and dropping
   On Demand, while keeping full restart recovery for wedged providers when the kill switch is off.

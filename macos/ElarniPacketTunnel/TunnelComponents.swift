@@ -26,7 +26,7 @@ protocol XrayCore: AnyObject, Sendable {
   func socketPathChanged() async -> Bool
   /// Lists the listed apps' connections that were open before the tunnel started and still run
   /// outside it, for the connections view; macOS lets no program reset another's connections.
-  func moveOpenedConnections() async
+  func moveOpenedConnections(shouldRun: @escaping @Sendable () -> Bool) async
   #if DEBUG
   func injectExit()
   #endif
@@ -41,6 +41,112 @@ enum CoreRunningState: Equatable, Sendable {
 extension XrayCore {
   func isRunning() async -> Bool { await runningState() == .running }
   func clearPreparedCache() {}
+  func moveOpenedConnections() async { await moveOpenedConnections(shouldRun: { true }) }
+}
+
+/// Serializes `moveOpenedConnections` passes and binds each queued pass to a monotonic core
+/// generation so rapid stop/start teardown quiesces in-flight work and stale passes can never
+/// operate on a subsequent tunnel session.
+final class MoveOpenedCoordinator: @unchecked Sendable {
+  private let lock = NSLock()
+  private let queue = DispatchQueue(label: "elarni.xray.move-opened", qos: .userInitiated)
+  private var active = false
+  private var generation: UInt64 = 0
+  private let invoke: @Sendable () -> Void
+
+  init(invoke: @escaping @Sendable () -> Void) {
+    self.invoke = invoke
+  }
+
+  /// Marks a tunnel core active under a fresh monotonic generation token.
+  @discardableResult
+  func activate() -> UInt64 {
+    lock.withLock {
+      generation &+= 1
+      active = true
+      return generation
+    }
+  }
+
+  /// Invalidates the active generation immediately so queued passes skip on wakeup, then awaits
+  /// completion of any pass already executing on the serial queue up to `timeout`.
+  /// Returns `true` if the serial queue drained before the deadline, or `false` if timed out.
+  @discardableResult
+  func invalidateAndQuiesce(timeout: Duration = .seconds(2)) async -> Bool {
+    lock.withLock {
+      active = false
+      generation &+= 1
+    }
+    let (seconds, attoseconds) = timeout.components
+    let nanosDouble = Double(seconds) * 1_000_000_000 + Double(attoseconds) / 1_000_000_000
+    let delayNanos = Int(max(0, min(nanosDouble, Double(Int.max / 2))))
+    return await withCheckedContinuation { (continuation: CheckedContinuation<Bool, Never>) in
+      final class Gate: @unchecked Sendable {
+        let lock = NSLock()
+        var continuation: CheckedContinuation<Bool, Never>?
+        var timer: DispatchWorkItem?
+        init(_ continuation: CheckedContinuation<Bool, Never>) {
+          self.continuation = continuation
+        }
+        func finish(_ drained: Bool) {
+          let pending: (CheckedContinuation<Bool, Never>?, DispatchWorkItem?) = lock.withLock {
+            let cont = continuation
+            continuation = nil
+            let item = timer
+            timer = nil
+            return (cont, item)
+          }
+          pending.1?.cancel()
+          pending.0?.resume(returning: drained)
+        }
+      }
+      let gate = Gate(continuation)
+      let timer = DispatchWorkItem { gate.finish(false) }
+      gate.lock.withLock { gate.timer = timer }
+      DispatchQueue.global(qos: .userInitiated).asyncAfter(
+        deadline: .now() + .nanoseconds(delayNanos),
+        execute: timer
+      )
+      queue.async {
+        gate.finish(true)
+      }
+    }
+  }
+
+  /// Quiesces in-flight move passes up to `timeout`, runs `stopCore`, and restores activation when
+  /// `wasRunning` was true and `stopCore` throws so failed stops leave running state intact.
+  func stopQuiescing(
+    wasRunning: Bool,
+    timeout: Duration = .seconds(2),
+    stopCore: () async throws -> Void
+  ) async throws {
+    _ = await invalidateAndQuiesce(timeout: timeout)
+    do {
+      try await stopCore()
+    } catch {
+      if wasRunning { activate() }
+      throw error
+    }
+  }
+
+  /// Enqueues a move pass pinned to the current monotonic generation and caller-supplied predicate.
+  func run(shouldRun: @escaping @Sendable () -> Bool = { true }) async {
+    let captured: UInt64? = lock.withLock {
+      guard active else { return nil }
+      return generation
+    }
+    guard let token = captured else { return }
+    await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+      queue.async {
+        defer { continuation.resume() }
+        let stillCurrent = self.lock.withLock {
+          self.active && self.generation == token
+        }
+        guard stillCurrent, shouldRun() else { return }
+        self.invoke()
+      }
+    }
+  }
 }
 
 /// What the provider's monitor does with a core that no longer reports itself running. The running generation

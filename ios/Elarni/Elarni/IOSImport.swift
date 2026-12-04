@@ -1,5 +1,6 @@
 import AVFoundation
 import CoreImage.CIFilterBuiltins
+import CoreML
 import ImageIO
 import PhotosUI
 import SwiftUI
@@ -8,51 +9,124 @@ import Vision
 
 enum IOSImport {
   static func readText(_ url: URL, limit: Int = 4 * 1024 * 1024) throws -> String {
+    guard limit > 0 else { throw IOSAppError.invalidFile }
     let scoped = url.startAccessingSecurityScopedResource()
     defer { if scoped { url.stopAccessingSecurityScopedResource() } }
-    let size = try url.resourceValues(forKeys: [.fileSizeKey]).fileSize ?? 0
-    guard size <= limit else { throw IOSAppError.invalidFile }
-    let data = try Data(contentsOf: url, options: .mappedIfSafe)
-    guard data.count <= limit, let text = String(data: data, encoding: .utf8), !text.isEmpty else { throw IOSAppError.invalidFile }
+    if let size = (try? url.resourceValues(forKeys: [.fileSizeKey]))?.fileSize, size > limit {
+      throw IOSAppError.invalidFile
+    }
+    let file = try FileHandle(forReadingFrom: url)
+    defer { try? file.close() }
+    var data = Data()
+    while let chunk = try file.read(upToCount: min(64 * 1024, limit + 1 - data.count)), !chunk.isEmpty {
+      data.append(chunk)
+      guard data.count <= limit else { throw IOSAppError.invalidFile }
+    }
+    guard let text = String(data: data, encoding: .utf8), !text.isEmpty else { throw IOSAppError.invalidFile }
     return text
+  }
+
+  private static func loadQRThumbnail(_ data: Data) throws -> CGImage {
+    guard data.count <= 24 * 1024 * 1024, let source = CGImageSourceCreateWithData(data as CFData, nil),
+          let image = CGImageSourceCreateThumbnailAtIndex(source, 0, [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceThumbnailMaxPixelSize: 2560,
+            kCGImageSourceCreateThumbnailWithTransform: true] as CFDictionary) else {
+      throw IOSAppError.invalidFile
+    }
+    return image
+  }
+
+  private static func padWithWhiteMargin(_ image: CGImage) -> CGImage? {
+    let margin = max(32, min(image.width, image.height) / 5)
+    let width = image.width + margin * 2
+    let height = image.height + margin * 2
+    guard let context = CGContext(
+      data: nil,
+      width: width,
+      height: height,
+      bitsPerComponent: 8,
+      bytesPerRow: 0,
+      space: CGColorSpaceCreateDeviceRGB(),
+      bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+    ) else { return nil }
+    context.setFillColor(red: 1, green: 1, blue: 1, alpha: 1)
+    context.fill(CGRect(x: 0, y: 0, width: width, height: height))
+    context.interpolationQuality = .none
+    context.draw(image, in: CGRect(x: margin, y: margin, width: image.width, height: image.height))
+    return context.makeImage()
+  }
+
+  /// Pure-CPU Core Image QR decoder used when Vision fails or returns no results (such as headless
+  /// CI Simulator VMs without GPU/E5RT support). Retries with a white quiet zone for tight-cropped QR images.
+  static func decodeQRWithCoreImage(_ image: CGImage) -> Set<String> {
+    let context = CIContext(options: [.useSoftwareRenderer: true])
+    guard let detector = CIDetector(
+      ofType: CIDetectorTypeQRCode,
+      context: context,
+      options: [CIDetectorAccuracy: CIDetectorAccuracyHigh]
+    ) else { return [] }
+    func detect(_ candidate: CGImage) -> Set<String> {
+      Set(detector.features(in: CIImage(cgImage: candidate))
+        .compactMap { ($0 as? CIQRCodeFeature)?.messageString }
+        .filter { !$0.isEmpty })
+    }
+    let direct = detect(image)
+    if !direct.isEmpty { return direct }
+    guard let padded = padWithWhiteMargin(image) else { return [] }
+    return detect(padded)
+  }
+
+  static func decodeQRWithCoreImage(_ data: Data) throws -> String {
+    let image = try loadQRThumbnail(data)
+    let values = decodeQRWithCoreImage(image)
+    guard !values.isEmpty else { throw IOSAppError.invalidFile }
+    return values.sorted().joined(separator: "\n")
   }
 
   static func decodeQR(_ data: Data) async throws -> String {
     try await Task.detached(priority: .userInitiated) {
-      guard data.count <= 24 * 1024 * 1024, let source = CGImageSourceCreateWithData(data as CFData, nil),
-            let image = CGImageSourceCreateThumbnailAtIndex(source, 0, [
-              kCGImageSourceCreateThumbnailFromImageAlways: true,
-              kCGImageSourceThumbnailMaxPixelSize: 2560,
-              kCGImageSourceCreateThumbnailWithTransform: true] as CFDictionary) else { throw IOSAppError.invalidFile }
+      let image = try loadQRThumbnail(data)
       let request = VNDetectBarcodesRequest(); request.symbologies = [.qr]
-      let values: Set<String>
+#if targetEnvironment(simulator)
+      // Prefer CPU compute in Simulator VMs where Vision's neural/GPU compiler may be unavailable.
+      if let stageDevices = try? request.supportedComputeStageDevices {
+        for (stage, devices) in stageDevices {
+          if let cpu = devices.first(where: { if case .cpu = $0 { return true }; return false }) {
+            request.setComputeDevice(cpu, for: stage)
+          }
+        }
+      }
+#endif
+      var values: Set<String> = []
+      var visionError: Error?
       do {
         try VNImageRequestHandler(cgImage: image).perform([request])
-        values = Set((request.results ?? []).compactMap(\.payloadStringValue))
+        values = Set((request.results ?? []).compactMap(\.payloadStringValue).filter { !$0.isEmpty })
       } catch {
-        // Some Simulator runtimes ship an incomplete Vision filter bundle.
-        // Core Image provides a public QR decoder without that Vision request.
-        let detector = CIDetector(ofType: CIDetectorTypeQRCode, context: nil, options: [CIDetectorAccuracy: CIDetectorAccuracyHigh])
-        values = Set((detector?.features(in: CIImage(cgImage: image)) ?? []).compactMap { ($0 as? CIQRCodeFeature)?.messageString })
-        if values.isEmpty { throw error }
+        visionError = error
       }
-      guard !values.isEmpty else { throw IOSAppError.invalidFile }
+      if values.isEmpty {
+        // Fall back to CPU Core Image whenever Vision throws or yields no codes (e.g. headless Simulator VMs).
+        values = decodeQRWithCoreImage(image)
+      }
+      guard !values.isEmpty else { throw visionError ?? IOSAppError.invalidFile }
       return values.sorted().joined(separator: "\n")
     }.value
   }
 
   @MainActor static func qr(_ text: String) -> UIImage? {
-    if let last = lastQR, last.text == text { return last.image }
     let generator = CIFilter.qrCodeGenerator()
     generator.message = Data(text.utf8)
-    var result: UIImage?
-    if let output = generator.outputImage?.transformed(by: CGAffineTransform(scaleX: 8, y: 8)),
-       let image = CIContext().createCGImage(output, from: output.extent) { result = UIImage(cgImage: image) }
-    lastQR = (text, result)
-    return result
+    guard let output = generator.outputImage?.transformed(by: CGAffineTransform(scaleX: 8, y: 8)) else { return nil }
+    if let image = CIContext().createCGImage(output, from: output.extent) {
+      return UIImage(cgImage: image)
+    }
+    guard let image = CIContext(options: [.useSoftwareRenderer: true]).createCGImage(output, from: output.extent) else {
+      return nil
+    }
+    return UIImage(cgImage: image)
   }
-  // A view asks again on every pass over its body; the code of one text is drawn once.
-  @MainActor private static var lastQR: (text: String, image: UIImage?)?
 }
 
 struct TextFile: FileDocument {
@@ -86,16 +160,17 @@ struct ShareView: View {
   @Environment(\.dismiss) private var dismiss
   @State private var exporting = false
   @State private var copied = false
+  @State private var qr: UIImage?
+  @State private var qrLoaded = false
   var body: some View {
     NavigationStack {
-      let qr = IOSImport.qr(item.text)
       AppList {
         Section {
           if let image = qr {
             Image(uiImage: image).interpolation(.none).resizable().scaledToFit()
               .padding(16).background(.white).clipShape(.rect(cornerRadius: 12))
               .accessibilityLabel("QR code for \(item.title)")
-          } else { Text("This configuration is too large for a single QR code. Copy it or save it to Files.").foregroundStyle(AppPalette.secondary) }
+          } else if qrLoaded { Text("This configuration is too large for a single QR code. Copy it or save it to Files.").foregroundStyle(AppPalette.secondary) }
         } footer: { Text("This export may contain private server credentials. Share it only with people you trust.") }
         Section {
           Button(copied ? String(localized: "Copied") : String(localized: "Copy"), systemImage: "doc.on.doc") { UIPasteboard.general.setItems([[UIPasteboard.typeAutomatic: item.text]], options: [.localOnly: true, .expirationDate: Date().addingTimeInterval(120)]); copied = true }
@@ -112,6 +187,16 @@ struct ShareView: View {
       }
       .navigationTitle(item.title).navigationBarTitleDisplayMode(.inline)
       .toolbar { ToolbarItem(placement: .confirmationAction) { Button("Done") { dismiss() } } }
+      .onAppear {
+        if !qrLoaded {
+          qr = IOSImport.qr(item.text)
+          qrLoaded = true
+        }
+      }
+      .onDisappear {
+        qr = nil
+        qrLoaded = false
+      }
       .fileExporter(isPresented: $exporting, document: TextFile(item.text), contentType: .plainText, defaultFilename: "Elarni-export") { result in
         if case .failure(let error) = result { model.show(error) }
       }.appErrors()
