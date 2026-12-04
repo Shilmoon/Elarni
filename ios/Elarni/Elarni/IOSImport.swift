@@ -1,5 +1,6 @@
 import AVFoundation
 import CoreImage.CIFilterBuiltins
+import CoreML
 import ImageIO
 import PhotosUI
 import SwiftUI
@@ -25,26 +26,91 @@ enum IOSImport {
     return text
   }
 
+  private static func loadQRThumbnail(_ data: Data) throws -> CGImage {
+    guard data.count <= 24 * 1024 * 1024, let source = CGImageSourceCreateWithData(data as CFData, nil),
+          let image = CGImageSourceCreateThumbnailAtIndex(source, 0, [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceThumbnailMaxPixelSize: 2560,
+            kCGImageSourceCreateThumbnailWithTransform: true] as CFDictionary) else {
+      throw IOSAppError.invalidFile
+    }
+    return image
+  }
+
+  private static func padWithWhiteMargin(_ image: CGImage) -> CGImage? {
+    let margin = max(32, min(image.width, image.height) / 5)
+    let width = image.width + margin * 2
+    let height = image.height + margin * 2
+    guard let context = CGContext(
+      data: nil,
+      width: width,
+      height: height,
+      bitsPerComponent: 8,
+      bytesPerRow: 0,
+      space: CGColorSpaceCreateDeviceRGB(),
+      bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+    ) else { return nil }
+    context.setFillColor(red: 1, green: 1, blue: 1, alpha: 1)
+    context.fill(CGRect(x: 0, y: 0, width: width, height: height))
+    context.interpolationQuality = .none
+    context.draw(image, in: CGRect(x: margin, y: margin, width: image.width, height: image.height))
+    return context.makeImage()
+  }
+
+  /// Pure-CPU Core Image QR decoder used when Vision fails or returns no results (such as headless
+  /// CI Simulator VMs without GPU/E5RT support). Retries with a white quiet zone for tight-cropped QR images.
+  static func decodeQRWithCoreImage(_ image: CGImage) -> Set<String> {
+    let context = CIContext(options: [.useSoftwareRenderer: true])
+    guard let detector = CIDetector(
+      ofType: CIDetectorTypeQRCode,
+      context: context,
+      options: [CIDetectorAccuracy: CIDetectorAccuracyHigh]
+    ) else { return [] }
+    func detect(_ candidate: CGImage) -> Set<String> {
+      Set(detector.features(in: CIImage(cgImage: candidate))
+        .compactMap { ($0 as? CIQRCodeFeature)?.messageString }
+        .filter { !$0.isEmpty })
+    }
+    let direct = detect(image)
+    if !direct.isEmpty { return direct }
+    guard let padded = padWithWhiteMargin(image) else { return [] }
+    return detect(padded)
+  }
+
+  static func decodeQRWithCoreImage(_ data: Data) throws -> String {
+    let image = try loadQRThumbnail(data)
+    let values = decodeQRWithCoreImage(image)
+    guard !values.isEmpty else { throw IOSAppError.invalidFile }
+    return values.sorted().joined(separator: "\n")
+  }
+
   static func decodeQR(_ data: Data) async throws -> String {
     try await Task.detached(priority: .userInitiated) {
-      guard data.count <= 24 * 1024 * 1024, let source = CGImageSourceCreateWithData(data as CFData, nil),
-            let image = CGImageSourceCreateThumbnailAtIndex(source, 0, [
-              kCGImageSourceCreateThumbnailFromImageAlways: true,
-              kCGImageSourceThumbnailMaxPixelSize: 2560,
-              kCGImageSourceCreateThumbnailWithTransform: true] as CFDictionary) else { throw IOSAppError.invalidFile }
+      let image = try loadQRThumbnail(data)
       let request = VNDetectBarcodesRequest(); request.symbologies = [.qr]
-      let values: Set<String>
+#if targetEnvironment(simulator)
+      // Prefer CPU compute in Simulator VMs where Vision's neural/GPU compiler may be unavailable.
+      if let stageDevices = try? request.supportedComputeStageDevices {
+        for (stage, devices) in stageDevices {
+          if let cpu = devices.first(where: { if case .cpu = $0 { return true }; return false }) {
+            request.setComputeDevice(cpu, for: stage)
+          }
+        }
+      }
+#endif
+      var values: Set<String> = []
+      var visionError: Error?
       do {
         try VNImageRequestHandler(cgImage: image).perform([request])
-        values = Set((request.results ?? []).compactMap(\.payloadStringValue))
+        values = Set((request.results ?? []).compactMap(\.payloadStringValue).filter { !$0.isEmpty })
       } catch {
-        // Some Simulator runtimes ship an incomplete Vision filter bundle.
-        // Core Image provides a public QR decoder without that Vision request.
-        let detector = CIDetector(ofType: CIDetectorTypeQRCode, context: nil, options: [CIDetectorAccuracy: CIDetectorAccuracyHigh])
-        values = Set((detector?.features(in: CIImage(cgImage: image)) ?? []).compactMap { ($0 as? CIQRCodeFeature)?.messageString })
-        if values.isEmpty { throw error }
+        visionError = error
       }
-      guard !values.isEmpty else { throw IOSAppError.invalidFile }
+      if values.isEmpty {
+        // Fall back to CPU Core Image whenever Vision throws or yields no codes (e.g. headless Simulator VMs).
+        values = decodeQRWithCoreImage(image)
+      }
+      guard !values.isEmpty else { throw visionError ?? IOSAppError.invalidFile }
       return values.sorted().joined(separator: "\n")
     }.value
   }
@@ -52,8 +118,13 @@ enum IOSImport {
   @MainActor static func qr(_ text: String) -> UIImage? {
     let generator = CIFilter.qrCodeGenerator()
     generator.message = Data(text.utf8)
-    guard let output = generator.outputImage?.transformed(by: CGAffineTransform(scaleX: 8, y: 8)),
-          let image = CIContext().createCGImage(output, from: output.extent) else { return nil }
+    guard let output = generator.outputImage?.transformed(by: CGAffineTransform(scaleX: 8, y: 8)) else { return nil }
+    if let image = CIContext().createCGImage(output, from: output.extent) {
+      return UIImage(cgImage: image)
+    }
+    guard let image = CIContext(options: [.useSoftwareRenderer: true]).createCGImage(output, from: output.extent) else {
+      return nil
+    }
     return UIImage(cgImage: image)
   }
 }

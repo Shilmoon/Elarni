@@ -201,6 +201,21 @@ final class ElarniTests: XCTestCase {
     XCTAssertEqual((groups.first?["nodes"] as? [[String: Any]])?.first?["name"] as? String, "QR Fixture")
   }
 
+  func testQRCoreImageSoftwareFallbackDecodesGeneratedCode() throws {
+    let text = "socks://127.0.0.1:1080#QR%20Software%20Fallback"
+    let png = try XCTUnwrap(IOSImport.qr(text)?.pngData())
+    XCTAssertEqual(try IOSImport.decodeQRWithCoreImage(png), text)
+
+    // Non-QR blank image must still fail cleanly with invalidFile.
+    let blank = UIGraphicsImageRenderer(size: CGSize(width: 64, height: 64)).pngData { ctx in
+      UIColor.white.setFill()
+      ctx.fill(CGRect(x: 0, y: 0, width: 64, height: 64))
+    }
+    XCTAssertThrowsError(try IOSImport.decodeQRWithCoreImage(blank)) { error in
+      XCTAssertEqual(error as? IOSAppError, .invalidFile)
+    }
+  }
+
   // A backup leaves out what it may not hold instead of failing; the notice names those subscriptions and why.
   func testASavedBackupNamesTheSubscriptionsItLeftOut() {
     XCTAssertNil(IOSAppModel.backupLeftOut([]))
