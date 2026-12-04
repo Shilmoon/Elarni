@@ -7,6 +7,8 @@ import (
 	"runtime"
 	"strings"
 	"testing"
+
+	"github.com/xtls/libxray/update"
 )
 
 func TestUpdateArgumentAdmitsOnlyAPlainAbsoluteDirectory(t *testing.T) {
@@ -102,5 +104,53 @@ func TestMarkFailedUpdateKeepsOnlyTheVersion(t *testing.T) {
 	}
 	if data, _ := os.ReadFile(filepath.Join(directory, failedUpdate)); strings.TrimSpace(string(data)) != "0.7.0" {
 		t.Fatalf("%q", data)
+	}
+}
+
+func TestResolveUpdateDirectoryResolvesSymlinkedCacheAncestors(t *testing.T) {
+	base := t.TempDir()
+	realCache := filepath.Join(base, "real-cache")
+	if err := os.MkdirAll(realCache, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	userCache := filepath.Join(base, "user-cache")
+	if err := os.Symlink(realCache, userCache); err != nil {
+		t.Skipf("symlink creation unavailable: %v", err)
+	}
+	evalReal, err := filepath.EvalSymlinks(realCache)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Before Elarni/update exists, the symlinked cache ancestor is still resolved.
+	symlinked := filepath.Join(userCache, "Elarni", "update")
+	want := filepath.Join(evalReal, "Elarni", "update")
+	if got := resolveUpdateDirectory(symlinked); got != want {
+		t.Fatalf("resolveUpdateDirectory(nonexistent leaf) = %q, want %q", got, want)
+	}
+	if !updateArgument(want) {
+		t.Fatalf("resolved path %q was rejected by updateArgument", want)
+	}
+
+	// After creating the download directory through the symlink, the unresolved
+	// symlink is refused by Stage's strict walk (update_invalid), whereas the
+	// unprivileged resolved path reaches signature verification cleanly.
+	if err := os.MkdirAll(symlinked, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(symlinked, update.SumsName), []byte("deadbeef"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(symlinked, update.SignatureName), []byte("bad"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if got := resolveUpdateDirectory(symlinked); got != want {
+		t.Fatalf("resolveUpdateDirectory(existing leaf) = %q, want %q", got, want)
+	}
+	if !update.ValidLocalDirectory(want) {
+		t.Fatalf("resolved path %q failed ValidLocalDirectory", want)
+	}
+	if _, _, err := update.Stage(want, filepath.Join(t.TempDir(), "staged"), update.Deb, "0.6.1"); err == nil || err.Error() != "update_signature_invalid" {
+		t.Fatalf("Stage on resolved symlinked cache returned %v, want update_signature_invalid", err)
 	}
 }

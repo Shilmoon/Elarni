@@ -39,6 +39,8 @@ func deviceVersion() string {
 // The VPN child records apart from this profile (recording_windows.go), so export reads both.
 func recordingDirectories() []string { return windowsRecordingDirectories() }
 
+func processElevated() bool { return windows.GetCurrentProcessToken().IsElevated() }
+
 var localProxyPath sync.Once
 
 // watchLocalProxyPath tells the core in this process, a local proxy, that the network it dials

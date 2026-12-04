@@ -4,7 +4,8 @@ extension _ProxyRuntime on DesktopProxy {
   // [listsMissing]: the routing profile still lacks a list Connect could not
   // download, which the window hears once the connection is up.
   Future<CatalogMap> _connect({bool listsMissing = false}) async {
-    if (_operation != null ||
+    if (_updateReserved ||
+        _operation != null ||
         !{'disconnected', 'prepared', 'failed'}.contains(_state))
       throw desktopError('busy');
     final done = _operation = Completer<void>(), generation = _generation;
@@ -1124,7 +1125,10 @@ extension _ProxyRuntime on DesktopProxy {
 
   // release: the user's Disconnect or quitting (see _stopProcess). Other
   // stops, such as a sleep's, are plain.
-  Future<void> _disconnect({bool release = false}) async {
+  Future<void> _disconnect({
+    bool release = false,
+    bool syncProxy = true,
+  }) async {
     _cancelCamera?.call();
     _linkStopGeneration++;
     _generation++;
@@ -1166,7 +1170,7 @@ extension _ProxyRuntime on DesktopProxy {
     // After the operation it waited for, which may have failed on a port.
     _listenerFailure = _listenerLogged = null;
     _state = 'disconnected';
-    await _syncSystemProxy();
+    if (syncProxy) await _syncSystemProxy(force: true);
   }
 }
 

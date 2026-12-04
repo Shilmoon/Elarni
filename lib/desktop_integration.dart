@@ -92,6 +92,10 @@ final class DesktopIntegration extends ChangeNotifier {
   /// Asked before an update that ends this process starts, as a quit asks:
   /// false keeps the app, and the release waits for the user.
   Future<bool> Function()? beforeQuit;
+
+  /// Optional UI check for automatic startup installs: false while the window
+  /// is busy or connecting, so a silent startup update never cuts a tunnel.
+  bool Function()? canAutoInstall;
   UpdateStage updateStage = UpdateStage.none;
   String? updateVersion;
 
@@ -478,9 +482,20 @@ final class DesktopIntegration extends ChangeNotifier {
     var assets = const <UpdateAsset>[];
     var read = false;
     try {
-      final body = await updateFeedFetch(
-        Uri.parse(feed),
-      ).timeout(const Duration(seconds: 30));
+      String? proxy;
+      if (updateControl != null) {
+        try {
+          proxy = await updateControl!.fetchProxy();
+        } on Object {
+          proxy = null;
+        }
+      }
+      final body = await (updateFeedFetchWithProxy != null
+              ? updateFeedFetchWithProxy!(Uri.parse(feed), proxy: proxy)
+              : identical(updateFeedFetch, fetchUpdateFeed)
+              ? fetchUpdateFeed(Uri.parse(feed), proxy: proxy)
+              : updateFeedFetch(Uri.parse(feed)))
+          .timeout(const Duration(seconds: 30));
       final update = parseUpdateFeed(body);
       read = update != null;
       if (update != null &&
@@ -569,10 +584,32 @@ final class DesktopIntegration extends ChangeNotifier {
     }
   }
 
+  // Whether a non-user silent startup install may end this process: the tunnel
+  // must be idle (disconnected or prepared) with no connect or reconnect queued.
+  Future<bool> _canInstallAtStart() async {
+    final control = updateControl;
+    if (_closed ||
+        control == null ||
+        reconnectAfterUpdate ||
+        _connectPending ||
+        canAutoInstall?.call() == false)
+      return false;
+    try {
+      final state = await control.state();
+      if (_closed ||
+          reconnectAfterUpdate ||
+          _connectPending ||
+          canAutoInstall?.call() == false)
+        return false;
+      return state == 'disconnected' || state == 'prepared';
+    } on Object {
+      return false;
+    }
+  }
+
   Future<void> _installAtStart(String version) async {
-    // Saved first: an installer that dies must not make every start exit.
-    if (await _store(updateAttempted: version))
-      await _install(reconnect: false, user: false);
+    if (!await _canInstallAtStart()) return;
+    await _install(reconnect: false, user: false, markAttempted: version);
   }
 
   // Starts the automatic download when everything allows it. A version put
@@ -649,7 +686,11 @@ final class DesktopIntegration extends ChangeNotifier {
   Future<void> installUpdate({required bool reconnect}) =>
       _install(reconnect: reconnect, user: true);
 
-  Future<void> _install({required bool reconnect, required bool user}) async {
+  Future<void> _install({
+    required bool reconnect,
+    required bool user,
+    String? markAttempted,
+  }) async {
     final control = updateControl, found = availableUpdate;
     if (_closed || control == null) return;
     if (updateStage == UpdateStage.none &&
@@ -660,6 +701,8 @@ final class DesktopIntegration extends ChangeNotifier {
         updateStage != UpdateStage.ready ||
         !user && updateVersion == dismissedUpdate)
       return;
+    final silentStart = !user && updateSupport?.kind != 'appimage';
+    if (silentStart && !await _canInstallAtStart()) return;
     // Asked after the download, so nothing is edited between the answer and
     // the install. Only the automatic AppImage swap keeps this process.
     if ((user || updateSupport?.kind != 'appimage') && !await _quitAllowed()) {
@@ -667,6 +710,46 @@ final class DesktopIntegration extends ChangeNotifier {
       return;
     }
     if (_closed || updateStage != UpdateStage.ready) return;
+    var reserved = false;
+    Future<void> releaseReservation() async {
+      if (!reserved) return;
+      reserved = false;
+      try {
+        await control.releaseIdleUpdate();
+      } on Object {
+        // Best-effort cleanup if the backend is already closing.
+      }
+    }
+
+    if (silentStart) {
+      if (!await _canInstallAtStart()) return;
+      try {
+        reserved = await control.reserveIdleUpdate();
+      } on Object {
+        return;
+      }
+      if (!reserved) return;
+      if (_closed ||
+          updateStage != UpdateStage.ready ||
+          reconnectAfterUpdate ||
+          _connectPending ||
+          canAutoInstall?.call() == false) {
+        await releaseReservation();
+        return;
+      }
+    }
+    if (markAttempted != null) {
+      // Saved only after acquiring the silent-install reservation, so a
+      // concurrent Connect cannot race ahead and leave updateAttempted burned.
+      if (!await _store(updateAttempted: markAttempted)) {
+        await releaseReservation();
+        return;
+      }
+      if (_closed || updateStage != UpdateStage.ready) {
+        await releaseReservation();
+        return;
+      }
+    }
     updateStage = UpdateStage.installing;
     notifyListeners();
     if (reconnect) await _store(reconnectAfterUpdate: true);
@@ -677,12 +760,18 @@ final class DesktopIntegration extends ChangeNotifier {
     } on Object catch (error) {
       failure = error;
     }
-    if (_closed) return;
+    if (_closed) {
+      if (reply?['exit'] != true) await releaseReservation();
+      return;
+    }
     if (reply?['exit'] == true) {
       // A helper installs once this process is gone and starts the new build.
+      // Keep the reservation held until quit disposes the proxy so no late
+      // Connect can start before exit.
       await onQuit?.call(restart: false);
       return;
     }
+    await releaseReservation();
     if (reply?['restart'] == true) {
       updateStage = UpdateStage.installed;
       notifyListeners();

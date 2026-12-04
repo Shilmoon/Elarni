@@ -22,9 +22,10 @@ executable=str(bundle/'elarni')
 quoted='"'+''.join(('\\'+char if char in '"\\`$' else '%%' if char=='%' else char) for char in executable)+'"'
 if args.remove:
     desktop.unlink(missing_ok=True);icon.unlink(missing_ok=True)
-    # Launch at login writes the same quoting; an entry for another copy stays.
+    # Launch at login writes the same quoting (optionally with --hidden); an entry for another copy stays.
     try:
-        if 'Exec='+quoted.replace('\\','\\\\') in autostart.read_text().splitlines(): autostart.unlink()
+        exec_line='Exec='+quoted.replace('\\','\\\\')
+        if any(line in (exec_line,exec_line+' --hidden') for line in autostart.read_text().splitlines()): autostart.unlink()
     except FileNotFoundError: pass
 else:
     if any(char in executable for char in '\r\n'): raise SystemExit('Move the bundle to a path without line breaks.')

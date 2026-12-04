@@ -454,6 +454,9 @@ final class _Reader {
         throw const FormatException('truncated varint');
       }
       final byte = bytes[position++];
+      if (shift == 63 && byte > 0x01) {
+        throw const FormatException('varint overflow');
+      }
       value |= (byte & 0x7f) << shift;
       if (byte < 0x80) return value;
       shift += 7;
@@ -464,7 +467,7 @@ final class _Reader {
   (int, int) delimited() {
     final length = varint();
     final start = position;
-    if (length < 0 || start + length > end) {
+    if (length < 0 || length > end - start) {
       throw const FormatException('truncated field');
     }
     position = start + length;
@@ -476,15 +479,16 @@ final class _Reader {
       case 0:
         varint();
       case 1:
+        if (end - position < 8) throw const FormatException('truncated field');
         position += 8;
       case 2:
         delimited();
       case 5:
+        if (end - position < 4) throw const FormatException('truncated field');
         position += 4;
       default:
         throw FormatException('wire type $wire');
     }
-    if (position > end) throw const FormatException('truncated field');
   }
 
   String text(int start, int end) => utf8.decode(
@@ -734,7 +738,7 @@ GeoEntries decodeGeoList(Uint8List bytes, ListKind kind) {
         entry.skip(field & 7);
       }
     }
-    if (type < SiteMatch.values.length) {
+    if (type >= 0 && type < SiteMatch.values.length) {
       final match = SiteMatch.values[type];
       sites.add((
         match: match,

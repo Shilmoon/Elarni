@@ -1133,7 +1133,9 @@ func linuxWorker(ctx context.Context, input io.Reader, output io.Writer) (code i
 	} else {
 		routed = nil
 	}
-	go moveOpenedConnections(routed, cut, keep, nil)
+	moveCtx, cancelMove := context.WithCancel(ctx)
+	defer cancelMove()
+	go moveOpenedConnections(moveCtx, routed, cut, keep, nil)
 	ticker := time.NewTicker(time.Second)
 	defer ticker.Stop()
 	var gate metricsGate
@@ -1146,7 +1148,7 @@ func linuxWorker(ctx context.Context, input io.Reader, output io.Writer) (code i
 		// A connection opened while the table was missing got no tag, and looks older than the
 		// firewall once it is back: a mover pass runs, as at the start, and hands the firewall what
 		// it leaves outside the tunnel.
-		firewall.afterRestore = func() { go moveOpenedConnections(routed, cut, keep, nil) }
+		firewall.afterRestore = func() { go moveOpenedConnections(moveCtx, routed, cut, keep, nil) }
 	}
 	for {
 		select {
@@ -1173,7 +1175,7 @@ func linuxWorker(ctx context.Context, input io.Reader, output io.Writer) (code i
 			} else {
 				// As at the start, for the apps the change put into the tunnel: they have
 				// connections outside it. The other apps' are left as they are.
-				go moveOpenedConnections(routed, cut, keep, xray.ReplacedPerAppGate())
+				go moveOpenedConnections(moveCtx, routed, cut, keep, xray.ReplacedPerAppGate())
 			}
 			if linuxWriteFrame(output, reply) != nil {
 				return 1

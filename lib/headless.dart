@@ -294,17 +294,18 @@ Future<Process?> watchLinuxSleep(
   } on ProcessException {
     return null;
   }
-  unawaited(monitor.stderr.drain<void>());
-  monitor.stdout.transform(utf8.decoder).transform(const LineSplitter()).listen(
-    (line) {
-      for (final sleeping in [true, false]) {
-        if (line.endsWith(
-          'org.freedesktop.login1.Manager.PrepareForSleep ($sleeping,)',
-        ))
-          changed(sleeping);
-      }
-    },
-  );
+  unawaited(monitor.stderr.drain<void>().catchError((Object _) {}));
+  monitor.stdout
+      .transform(const Utf8Decoder(allowMalformed: true))
+      .transform(const LineSplitter())
+      .listen((line) {
+        for (final sleeping in [true, false]) {
+          if (line.endsWith(
+            'org.freedesktop.login1.Manager.PrepareForSleep ($sleeping,)',
+          ))
+            changed(sleeping);
+        }
+      }, onError: (Object _) {});
   return monitor;
 }
 
@@ -410,7 +411,14 @@ Future<void> serveHeadless(
     for (final signal in signals) {
       await signal.cancel();
     }
-    sleep?.kill();
+    if (sleep != null) {
+      sleep.kill();
+      try {
+        await sleep.exitCode.timeout(const Duration(seconds: 2));
+      } on Object {
+        sleep.kill(ProcessSignal.sigkill);
+      }
+    }
     await server?.close();
   }
 }
@@ -478,30 +486,7 @@ Future<void> runHeadless({
             'launchAtLoginStatus': 'managedByService',
           };
         if (method == 'routeTable' && Platform.isLinux) {
-          final table = StringBuffer();
-          // Debian keeps ip in /usr/sbin, Arch in /usr/bin, NixOS elsewhere.
-          final ip =
-              [
-                '/usr/sbin/ip',
-                '/usr/bin/ip',
-                '/sbin/ip',
-                '/run/current-system/sw/bin/ip',
-              ].firstWhere(
-                (path) => File(path).existsSync(),
-                orElse: () => '/usr/sbin/ip',
-              );
-          for (final family in ['-4', '-6']) {
-            final result = await Process.run(ip, [
-              family,
-              'route',
-              'show',
-              'table',
-              'all',
-            ]);
-            if (result.exitCode != 0) throw desktopError('diagnostics_failed');
-            table.write(result.stdout);
-          }
-          return {'table': table.toString()};
+          return {'table': await readLinuxRouteTable()};
         }
         throw desktopError('desktop_operation_unavailable');
       },
@@ -519,4 +504,65 @@ Future<void> runHeadless({
       if (keyring != null) await keyring.exitCode;
     }
   }
+}
+
+/// Reads the Linux IPv4 and IPv6 route tables with a per-command timeout.
+/// Tolerates an IPv6 failure (for example on ipv6.disable=1 hosts) when IPv4
+/// succeeds, and throws `diagnostics_failed` only if neither family succeeds.
+Future<String> readLinuxRouteTable({
+  Future<ProcessResult> Function(String executable, List<String> arguments)?
+  run,
+  Duration timeout = const Duration(seconds: 5),
+}) async {
+  // Debian keeps ip in /usr/sbin, Arch in /usr/bin, NixOS elsewhere.
+  final ip =
+      [
+        '/usr/sbin/ip',
+        '/usr/bin/ip',
+        '/sbin/ip',
+        '/run/current-system/sw/bin/ip',
+      ].firstWhere(
+        (path) => File(path).existsSync(),
+        orElse: () => '/usr/sbin/ip',
+      );
+  Future<ProcessResult> runBounded(List<String> args) async {
+    if (run != null) {
+      return run(ip, args).timeout(timeout);
+    }
+    final process = await Process.start(ip, args);
+    final stdoutFuture = const Utf8Decoder(
+      allowMalformed: true,
+    ).bind(process.stdout).join();
+    final stderrFuture = const Utf8Decoder(
+      allowMalformed: true,
+    ).bind(process.stderr).join();
+    try {
+      final code = await process.exitCode.timeout(timeout);
+      final out = await stdoutFuture.timeout(timeout);
+      final err = await stderrFuture.timeout(timeout);
+      return ProcessResult(process.pid, code, out, err);
+    } on TimeoutException {
+      process.kill(ProcessSignal.sigkill);
+      unawaited(stdoutFuture.catchError((Object _) => ''));
+      unawaited(stderrFuture.catchError((Object _) => ''));
+      unawaited(process.exitCode.catchError((Object _) => -1));
+      rethrow;
+    }
+  }
+
+  final table = StringBuffer();
+  var succeeded = 0;
+  for (final family in ['-4', '-6']) {
+    try {
+      final result = await runBounded([family, 'route', 'show', 'table', 'all']);
+      if (result.exitCode == 0) {
+        table.write(result.stdout);
+        succeeded++;
+      }
+    } on Object {
+      // Tolerate one address family failing when the other succeeds.
+    }
+  }
+  if (succeeded == 0) throw desktopError('diagnostics_failed');
+  return table.toString();
 }

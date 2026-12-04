@@ -5611,6 +5611,11 @@ if tunnel: note('closed')
       await expectClosed(settings.socksPort);
       await backend.handleLinks(['elarni://status']);
       expect(await backend.control.state(), 'prepared');
+      linkAnswer = false;
+      await backend.handleLinks(['incy://connect']);
+      expect(await backend.control.state(), 'prepared');
+      await expectClosed(settings.socksPort);
+      linkAnswer = true;
       await backend.handleLinks(['incy://connect']);
       await checkSocks(settings.socksPort, target.port);
       await backend.handleLinks(['elarni://connect']);
@@ -5634,12 +5639,15 @@ if tunnel: note('closed')
             .length,
         3,
       );
-      // Connect links run directly; imports and stops ask first.
+      // Connect, disconnect and import links all require confirmation.
       expect(linkPrompts, [
         'importClient',
         'importClient',
+        'connect',
+        'connect',
         'disconnect',
         'disconnect',
+        'connect',
         'disconnect',
       ]);
     },

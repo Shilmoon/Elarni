@@ -1154,6 +1154,12 @@ abstract class AppLocalizations {
   /// **'Desktop status could not be updated.'**
   String get desktopStatusNotUpdated;
 
+  /// No description provided for @linkAsksConnect.
+  ///
+  /// In en, this message translates to:
+  /// **'A link asks Elarni to connect.'**
+  String get linkAsksConnect;
+
   /// No description provided for @linkAsksDisconnect.
   ///
   /// In en, this message translates to:
