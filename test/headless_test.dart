@@ -1113,6 +1113,7 @@ if ($env:ELARNI_TEST_CHANGE -eq 'inherited') {
     'watchLinuxSleep tolerates malformed UTF-8 output without crashing',
     () async {
       final events = <bool>[];
+      final done = Completer<void>();
       final script = await Directory.systemTemp.createTemp('elarni-sleep-');
       addTearDown(() => script.delete(recursive: true));
       final fake = File('${script.path}/fake-gdbus');
@@ -1123,10 +1124,13 @@ if ($env:ELARNI_TEST_CHANGE -eq 'inherited') {
         'printf "signal org.freedesktop.login1.Manager.PrepareForSleep (false,)\\n"\n',
       );
       await Process.run('chmod', ['+x', fake.path]);
-      final process = await watchLinuxSleep(events.add, gdbus: fake.path);
+      final process = await watchLinuxSleep((sleeping) {
+        events.add(sleeping);
+        if (events.length == 2 && !done.isCompleted) done.complete();
+      }, gdbus: fake.path);
       expect(process, isNotNull);
       await process!.exitCode;
-      await pumpEventQueue();
+      await done.future.timeout(const Duration(seconds: 5));
       expect(events, [true, false]);
     },
     skip: Platform.isWindows,

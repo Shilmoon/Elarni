@@ -597,10 +597,16 @@ func TestVPNServiceWorkerPoolOverflowRepliesBusy(t *testing.T) {
 		}
 	}()
 	for i := 0; i < maxServiceWorkers; i++ {
-		h, err := windows.CreateFile(path, windows.GENERIC_READ|windows.GENERIC_WRITE, 0, nil, windows.OPEN_EXISTING,
-			windows.FILE_FLAG_OVERLAPPED|windows.SECURITY_SQOS_PRESENT|windows.SECURITY_ANONYMOUS, 0)
-		if err != nil {
-			t.Fatalf("stalled client %d failed to connect: %v", i, err)
+		var h windows.Handle
+		for deadline := time.Now().Add(2 * time.Second); ; time.Sleep(5 * time.Millisecond) {
+			h, err = windows.CreateFile(path, windows.GENERIC_READ|windows.GENERIC_WRITE, 0, nil, windows.OPEN_EXISTING,
+				windows.FILE_FLAG_OVERLAPPED|windows.SECURITY_SQOS_PRESENT|windows.SECURITY_ANONYMOUS, 0)
+			if err == nil {
+				break
+			}
+			if !errors.Is(err, windows.ERROR_PIPE_BUSY) || time.Now().After(deadline) {
+				t.Fatalf("stalled client %d failed to connect: %v", i, err)
+			}
 		}
 		stalled = append(stalled, h)
 	}
