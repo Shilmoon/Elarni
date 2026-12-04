@@ -1,5 +1,5 @@
 use crate::{
-    IpStackError, PacketReceiver, PacketSender, TTL,
+    IpStackError, PacketSender, TTL,
     packet::{IpHeader, NetworkPacket, TransportHeader},
 };
 use etherparse::{IpFragOffset, IpNumber, Ipv4Header, Ipv6FlowLabel, Ipv6FragmentHeader, Ipv6Header, UdpHeader};
@@ -42,11 +42,14 @@ use tokio::{
 /// # Ok(())
 /// # }
 /// ```
+/// Maximum datagrams buffered per live UDP stream before tail-dropping (Elarni).
+pub(crate) const UDP_STREAM_QUEUE_CAPACITY: usize = 64;
+
 #[derive(Debug)]
 pub struct IpStackUdpStream {
     dst_addr: SocketAddr,
-    stream_sender: PacketSender,
-    stream_receiver: PacketReceiver,
+    stream_sender: mpsc::Sender<NetworkPacket>,
+    stream_receiver: mpsc::Receiver<NetworkPacket>,
     // Elarni: builds and sends what goes to the local socket, as `replier` hands it out.
     replier: IpStackUdpReplier,
     first_payload: Option<Vec<u8>>,
@@ -77,7 +80,7 @@ impl IpStackUdpStream {
         timeout_interval: Duration,
         destroy_messenger: Option<::tokio::sync::oneshot::Sender<()>>,
     ) -> Self {
-        let (stream_sender, stream_receiver) = mpsc::unbounded_channel::<NetworkPacket>();
+        let (stream_sender, stream_receiver) = mpsc::channel::<NetworkPacket>(UDP_STREAM_QUEUE_CAPACITY);
         let deadline = tokio::time::Instant::now() + timeout_interval;
         IpStackUdpStream {
             dst_addr,
@@ -95,7 +98,7 @@ impl IpStackUdpStream {
         }
     }
 
-    pub(crate) fn stream_sender(&self) -> PacketSender {
+    pub(crate) fn stream_sender(&self) -> mpsc::Sender<NetworkPacket> {
         self.stream_sender.clone()
     }
 
@@ -405,7 +408,7 @@ mod tests {
         let mut s = stream(Vec::new());
         s.first_payload = None; // skip to the stream_receiver branch
         let pkt = s.replier.create_rev_packet(s.peer_addr(), 64, vec![9u8; 1250]).unwrap();
-        s.stream_sender().send(pkt).unwrap();
+        s.stream_sender().try_send(pkt).unwrap();
         let mut small = [0u8; 502];
         assert_eq!(s.read(&mut small).await.unwrap(), 502);
     }
@@ -436,7 +439,7 @@ mod tests {
     // Sends a short and a fragmented datagram through `send`; both must reach `client` from `from`.
     fn assert_sent_from(
         mut send: impl FnMut(&[u8]) -> std::io::Result<()>,
-        up_rx: &mut PacketReceiver,
+        up_rx: &mut crate::PacketReceiver,
         (client, from, header, fragment_header): (SocketAddr, SocketAddr, usize, usize),
     ) {
         send(b"reply").unwrap();
@@ -506,8 +509,8 @@ mod tests {
 
         let empty_pkt = s.replier.create_rev_packet(s.peer_addr(), 64, Vec::new()).unwrap();
         let data_pkt = s.replier.create_rev_packet(s.peer_addr(), 64, b"ping".to_vec()).unwrap();
-        s.stream_sender().send(empty_pkt).unwrap();
-        s.stream_sender().send(data_pkt).unwrap();
+        s.stream_sender().try_send(empty_pkt).unwrap();
+        s.stream_sender().try_send(data_pkt).unwrap();
 
         assert_eq!(s.recv_datagram(&mut buf).await.unwrap(), Some(0));
         assert!(buf.is_empty());
@@ -531,5 +534,27 @@ mod tests {
         assert_eq!(short.recv_datagram(&mut buf).await.unwrap(), Some(5));
         let err = short.recv_datagram(&mut buf).await.unwrap_err();
         assert_eq!(err.kind(), std::io::ErrorKind::TimedOut);
+    }
+
+    // Elarni (3.2): per-flow UDP receive queue is bounded and tail-drops without blocking.
+    #[tokio::test]
+    async fn udp_stream_queue_is_bounded_and_tail_drops() {
+        let mut s = stream(b"first".to_vec());
+        let sender = s.stream_sender();
+        for i in 0..UDP_STREAM_QUEUE_CAPACITY {
+            let pkt = s.replier.create_rev_packet(s.peer_addr(), 64, vec![i as u8]).unwrap();
+            assert!(sender.try_send(pkt).is_ok(), "queue rejected packet {i} before capacity");
+        }
+        let overflow = s.replier.create_rev_packet(s.peer_addr(), 64, vec![0xFF]).unwrap();
+        assert!(matches!(sender.try_send(overflow), Err(mpsc::error::TrySendError::Full(_))));
+
+        let mut buf = Vec::new();
+        assert_eq!(s.recv_datagram(&mut buf).await.unwrap(), Some(5));
+        assert_eq!(buf, b"first");
+        for i in 0..UDP_STREAM_QUEUE_CAPACITY {
+            buf.clear();
+            assert_eq!(s.recv_datagram(&mut buf).await.unwrap(), Some(1));
+            assert_eq!(buf, [i as u8]);
+        }
     }
 }

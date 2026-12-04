@@ -12,7 +12,22 @@ use tokio::{
 
 pub(crate) type PacketSender = UnboundedSender<NetworkPacket>;
 pub(crate) type PacketReceiver = UnboundedReceiver<NetworkPacket>;
-pub(crate) type SessionCollection = AHashMap<NetworkTuple, PacketSender>;
+
+pub(crate) enum SessionSender {
+    Tcp(UnboundedSender<NetworkPacket>),
+    Udp(mpsc::Sender<NetworkPacket>),
+}
+
+impl SessionSender {
+    fn is_closed(&self) -> bool {
+        match self {
+            Self::Tcp(sender) => sender.is_closed(),
+            Self::Udp(sender) => sender.is_closed(),
+        }
+    }
+}
+
+pub(crate) type SessionCollection = AHashMap<NetworkTuple, SessionSender>;
 
 mod error;
 mod packet;
@@ -443,7 +458,7 @@ async fn process_device_read(
     // Elarni: a session that ended while its removal is still queued hands the packet to a new session;
     // the packet was dropped, so a query sent right after the previous answer on the same port was lost.
     let packet = match sessions.get(&network_tuple) {
-        Some(sender) => {
+        Some(SessionSender::Tcp(sender)) => {
             let len = packet.payload.as_ref().map(|p| p.len()).unwrap_or(0);
             match sender.send(packet) {
                 Ok(()) => {
@@ -451,6 +466,20 @@ async fn process_device_read(
                     return Ok(());
                 }
                 Err(mpsc::error::SendError(packet)) => packet,
+            }
+        }
+        Some(SessionSender::Udp(sender)) => {
+            let len = packet.payload.as_ref().map(|p| p.len()).unwrap_or(0);
+            match sender.try_send(packet) {
+                Ok(()) => {
+                    log::trace!("packet sent to stream: {network_tuple} len {len}");
+                    return Ok(());
+                }
+                Err(mpsc::error::TrySendError::Full(_)) => {
+                    log::trace!("dropped UDP packet on full per-flow queue: {network_tuple} len {len}");
+                    return Ok(());
+                }
+                Err(mpsc::error::TrySendError::Closed(packet)) => packet,
             }
         }
         None => packet,
@@ -473,7 +502,7 @@ async fn process_device_read(
 
 /// Removes an ended session, unless a new one already took over its tuple.
 fn remove_session(sessions: &mut SessionCollection, network_tuple: NetworkTuple) {
-    if sessions.get(&network_tuple).is_some_and(PacketSender::is_closed) {
+    if sessions.get(&network_tuple).is_some_and(SessionSender::is_closed) {
         sessions.remove(&network_tuple);
         log::debug!("session destroyed: {network_tuple}");
     }

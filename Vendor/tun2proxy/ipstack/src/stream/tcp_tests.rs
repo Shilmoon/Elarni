@@ -1162,3 +1162,143 @@ async fn dropping_a_closed_stream_sends_no_reset() {
     let segments = peer.collect(Duration::from_millis(200)).await;
     assert!(segments.iter().all(|(_, s)| !s.rst), "{segments:?}");
 }
+
+// Elarni (3.1): a segment without ACK or with an out-of-range ACK (> tcb.seq) must not wipe
+// the in-flight retransmit queue before PacketType::Invalid filtering.
+#[tokio::test(flavor = "multi_thread")]
+async fn invalid_and_non_ack_segments_do_not_wipe_inflight_packets() {
+    let (mut peer, mut stream) = connect(65535, &[]).await;
+    let payload = b"must-retransmit";
+    stream.write_all(payload).await.unwrap();
+    let sent = peer.collect_until(Duration::from_secs(1), |s| s.len == payload.len()).await;
+    let first = sent
+        .iter()
+        .find(|(_, s)| s.len == payload.len())
+        .map(|(_, s)| s.clone())
+        .expect("initial payload segment not sent");
+
+    // 1. Segment with no ACK flag carrying an acknowledgment_number past our payload.
+    let no_ack = client_packet(ISN + 1, None, Flags::default(), 65535, &[], &[]);
+    peer.input.send(no_ack).unwrap();
+
+    // 2. Segment with ACK flag set to an out-of-range sequence number (> tcb.seq).
+    peer.send(0, first.seq.wrapping_add(payload.len() as u32 + 500), Flags::default(), 65535, &[]);
+
+    // Because neither segment was a valid ACK, the unacknowledged payload must still retransmit.
+    let retransmitted = peer
+        .collect_until(Duration::from_secs(2), |s| s.seq == first.seq && s.len == payload.len())
+        .await;
+    assert!(
+        retransmitted.iter().any(|(_, s)| s.seq == first.seq && s.payload == payload),
+        "in-flight payload was wiped instead of retransmitted: {retransmitted:?}"
+    );
+}
+
+// Elarni (3.3): in FIN_WAIT_1, a single segment carrying both remaining payload and a piggybacked
+// FIN (with incoming_ack covering our FIN) must deliver the payload, ACK the FIN, wake the
+// reader to EOF, and transition cleanly to TIME_WAIT.
+#[tokio::test(flavor = "multi_thread")]
+async fn fin_wait1_handles_piggybacked_data_and_fin_in_one_segment() {
+    let (mut peer, stream) = connect(65535, &[]).await;
+    let (mut reader, mut writer) = tokio::io::split(stream);
+    let read = tokio::spawn(async move {
+        let mut rest = Vec::new();
+        reader.read_to_end(&mut rest).await.map(|_| rest)
+    });
+    let shutdown = tokio::spawn(async move { writer.shutdown().await });
+    let fin = peer.fin().await;
+
+    // Single ACK|FIN segment carrying data while the stack is still in FIN_WAIT_1.
+    let last = b"piggyback";
+    peer.send(0, fin.wrapping_add(1), FIN, 65535, last);
+
+    let rest = tokio::time::timeout(Duration::from_secs(1), read)
+        .await
+        .expect("read hung on piggybacked DATA+FIN in FIN_WAIT_1")
+        .unwrap()
+        .unwrap();
+    assert_eq!(rest, last);
+
+    let expected_ack = ISN + 1 + last.len() as u32 + 1;
+    let acks = peer
+        .collect_until(Duration::from_secs(1), |s| s.acked && s.ack == expected_ack)
+        .await;
+    assert!(
+        acks.iter().any(|(_, s)| s.acked && s.ack == expected_ack),
+        "piggybacked FIN in FIN_WAIT_1 was not ACKed (want ack {expected_ack}): {acks:?}"
+    );
+    tokio::time::timeout(Duration::from_secs(4), shutdown)
+        .await
+        .expect("shutdown hung after piggybacked DATA+FIN in FIN_WAIT_1")
+        .unwrap()
+        .unwrap();
+}
+
+// Elarni (3.3): in FIN_WAIT_1, an ACK|FIN whose incoming_ack does not yet cover our FIN
+// (simultaneous close) must ACK the peer's FIN without prematurely entering TIME_WAIT, and
+// close once the peer sends the final ACK of our FIN.
+#[tokio::test(flavor = "multi_thread")]
+async fn fin_wait1_simultaneous_close_waits_for_ack_of_our_fin() {
+    let (mut peer, stream) = connect(65535, &[]).await;
+    let (mut reader, mut writer) = tokio::io::split(stream);
+    let read = tokio::spawn(async move {
+        let mut rest = Vec::new();
+        reader.read_to_end(&mut rest).await.map(|_| rest)
+    });
+    let shutdown = tokio::spawn(async move { writer.shutdown().await });
+    let fin = peer.fin().await;
+
+    // Peer sends FIN with ack == fin (not fin + 1): our FIN is not yet acknowledged.
+    peer.send(0, fin, FIN, 65535, b"");
+
+    let rest = tokio::time::timeout(Duration::from_secs(1), read)
+        .await
+        .expect("read hung on simultaneous close")
+        .unwrap()
+        .unwrap();
+    assert!(rest.is_empty());
+
+    // Our FIN is ACKed in a second segment, completing LastAck -> Closed.
+    peer.send(1, fin.wrapping_add(1), Flags::default(), 65535, b"");
+    tokio::time::timeout(Duration::from_secs(4), shutdown)
+        .await
+        .expect("shutdown hung after simultaneous close ACK")
+        .unwrap()
+        .unwrap();
+}
+
+// Elarni (3.2): flooding an unread UDP stream tail-drops past its bounded queue without blocking
+// process_device_read.
+#[tokio::test(flavor = "current_thread")]
+async fn udp_stream_overflow_tail_drops_without_blocking() {
+    let (mut sessions, mut fragments) = (crate::SessionCollection::new(), crate::packet::FragmentReassembler::new());
+    let (remove, _removed) = unbounded_channel();
+    let (up, _output) = unbounded_channel();
+    let (accept, mut accepted) = unbounded_channel();
+    let config = IpStackConfig::default();
+
+    let total = crate::stream::udp::UDP_STREAM_QUEUE_CAPACITY + 16;
+    for i in 0..=total {
+        let mut bytes = Vec::new();
+        PacketBuilder::ipv4(CLIENT, SERVER, 64)
+            .udp(42000, 5353)
+            .write(&mut bytes, &[i as u8])
+            .unwrap();
+        crate::process_device_read(&bytes, &mut fragments, &mut sessions, &remove, &up, &config, &accept)
+            .await
+            .unwrap();
+    }
+
+    let IpStackStream::Udp(mut udp) = accepted.try_recv().unwrap() else {
+        panic!("expected UDP stream");
+    };
+    let mut received = Vec::new();
+    let mut buf = Vec::new();
+    for _ in 0..=crate::stream::udp::UDP_STREAM_QUEUE_CAPACITY {
+        buf.clear();
+        assert_eq!(udp.recv_datagram(&mut buf).await.unwrap(), Some(1));
+        received.push(buf[0]);
+    }
+    let expected: Vec<u8> = (0..=crate::stream::udp::UDP_STREAM_QUEUE_CAPACITY as u8).collect();
+    assert_eq!(received, expected);
+}

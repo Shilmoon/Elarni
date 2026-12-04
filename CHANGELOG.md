@@ -227,6 +227,30 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
 
 ### Fixed
 
+- Scoped split-DNS forwarding in the core now keys cached upstreams by both routing state and
+  resolver address, and evicts the least-recently-used scoped upstream when the 4-entry pool is
+  full instead of silently falling back to the default public resolver. All platforms.
+- HTTP/2 outbound proxy connections are now isolated per outbound client instead of shared across
+  a process-wide map, evict broken connections on `CONNECT` errors, retire cleanly on network path
+  changes and client close, and close the socket when TLS negotiates an unsupported ALPN protocol.
+  All platforms.
+- Core transport and lifecycle hardening: XHTTP HTTP/1.1 upload connections close the underlying
+  socket on terminal write failure when idle; mux worker selection returns the swapped available
+  worker and propagates system dialer features; ShadowQUIC bounds `locate` and `keepsServer`
+  lookups to a client-owned cancellable context so `Close()` does not stall; TUN full-cone UDP
+  re-checks stale confirmation state under lock before evicting a confirmed flow; retired gRPC and
+  XHTTP/3 clients and pending HTTP/3 dials are tracked and closed on core stop; and Android's
+  process DNS installer uses one immutable wrapper resolver to eliminate `DefaultResolver` data
+  races while preserving post-swap singleflight isolation. All platforms.
+- Packet bridge and ShadowQUIC native safety: `ipstack` validates TCP `ACK` flags and sequence
+  bounds before mutating duplicate-ACK or in-flight retransmit state, handles piggybacked
+  `DATA+FIN` and simultaneous close in `FIN_WAIT_1`, and bounds per-flow UDP queues to 64
+  tail-dropping datagrams while `tun2proxy` grows UDP relay buffers dynamically instead of
+  reserving 64 KiB per flow; `elarni-packet-bridge` wraps all C FFI entry points in
+  `catch_unwind`, enforces `mtu <= max_packet_bytes`, and uses atomic transitions in `stop_bridge`
+  to preserve sticky `Failed` state; ShadowQUIC synchronizes dynamic-load symbol reads and closes
+  failed `dlopen` handles, drops the stop signal before runtime shutdown on startup error, and
+  uses Tokio `try_io` in Android `protect_socket` to avoid `WouldBlock` busy loops. All platforms.
 - Server names from a provider lose control characters and text-direction overrides, and line
   breaks and tabs in them become spaces. A server without a name, or with one over 256 characters, is named
   after its protocol, transport and security ("VLESS · tcp · reality") on every platform, instead

@@ -156,6 +156,7 @@ pub fn start(config: &[u8]) -> Result<Client, String> {
             runtime: Some(runtime),
         }),
         Err(error) => {
+            drop(stop);
             runtime.shutdown_timeout(STOP_TIMEOUT);
             Err(error)
         }
