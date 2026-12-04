@@ -387,7 +387,9 @@ class Repository(private val app: ElarniApplication) {
             if (mutable.value.stalled != transfer.confirmed) { mutable.update { it.copy(stalled = transfer.confirmed) }; publish() }
         }
         if (!start || !transfer.due(time) { uplink() }) return
-        val pending = transfer.begin(watch.generation)
+        // Process any published path change first so the new check's generation matches transfer's path.
+        followPath()
+        val pending = transfer.begin(pathChecks.seen)
         // The engine is read here, under the actor's lock; the check itself calls only the core.
         val measure = try { engine.runningTransfer() } catch (_: Exception) { pending.finish(TransferCheck.INCONCLUSIVE); return }
         scope.launch {
@@ -564,7 +566,7 @@ class Repository(private val app: ElarniApplication) {
      *  notice, which no longer holds. [decision]: the network path a restart or switch of the running core was decided on,
      *  which must still hold when the start begins and right before it stops that core ([dropped]). */
     private fun start(value: Catalog, generation: Long, keepTunnel: Boolean = wantsRecovery(), requireListedApp: Boolean = false,
-        answers: Map<String, Result<List<java.net.InetAddress>>> = emptyMap(), decision: PathDecision? = null) {
+        answers: Map<String, Result<List<java.net.InetAddress>>> = emptyMap(), decision: PathDecision? = null, beforeStop: () -> Unit = {}) {
         check(generation)
         decision?.check()
         // Before the running tunnel stops.
@@ -575,7 +577,7 @@ class Repository(private val app: ElarniApplication) {
             if (route.string("assetRevision").isEmpty()) { assets.prepare(value, route.getString("id")); edits++ }
         }
         check(generation)
-        engine.start(value, keepTunnel, answers, decided = { decision?.check() }) { check(generation) }
+        engine.start(value, keepTunnel, answers, decided = { decision?.check(); beforeStop() }) { check(generation) }
         if (engine.service?.splitsApps == true) clearError("per_app_lockdown_on")
     }
     /** [requireListedApp]: as for [start], which a change that restarts the tunnel asks for; a refresh does not, nor a delete
@@ -614,9 +616,9 @@ class Repository(private val app: ElarniApplication) {
         try {
             if (runtimeChanged) {
                 persist(before, candidate); journal = true
-                state("connecting")
-                if (candidate.selected.isEmpty()) { engine.stop(); candidate.data.put("connectionIntent", false); automation.stop() }
-                else { start(candidate, generation, requireListedApp = requireListedApp, decision = decision); started = true }
+                if (candidate.selected.isEmpty()) { state("connecting"); engine.stop(); candidate.data.put("connectionIntent", false); automation.stop() }
+                else if (decision != null) { start(candidate, generation, requireListedApp = requireListedApp, decision = decision, beforeStop = { state("connecting") }); started = true }
+                else { state("connecting"); start(candidate, generation, requireListedApp = requireListedApp); started = true }
             }
             check(generation)
             persist(candidate)
@@ -645,7 +647,7 @@ class Repository(private val app: ElarniApplication) {
         } catch (error: Exception) {
             if (journal) {
                 // Lists, geofiles and the config are prepared before the engine stops the old core, which then still serves.
-                if (!started && wasRunning && engine.running) state("connected")
+                if (!started && wasRunning && engine.running) { if (!dropped(error)) state("connected") }
                 else {
                     runCatching { engine.stop(releaseTunnel = !wantsRecovery()) }
                     if (epoch.get() == generation && wasRunning) {
@@ -1096,11 +1098,19 @@ class Repository(private val app: ElarniApplication) {
      *  on the new link ([MoveLookups.relinked]), so a route that came after the answer restarts the core for it. */
     private fun moved(check: MoveCheck<android.net.Network>, selected: android.net.Network?) {
         if (check.generation == watch.generation) return
-        if (!check.moved(selected, watch.generation) || !owns(check)) { moveCheck = null; return }
+        val retry = check.restartDropped
+        if (!check.moved(selected, watch.generation) || !owns(check)) {
+            moveCheck = null
+            if (retry && selected != null && engine.running && engine.endpoints === check.table && connectionWanted()) checkMove(selected)
+            return
+        }
         if (!check.followed) return
+        check.restartDropped = false
         val reason = check.lookups.relinked(runCatching { engine.link(check.network) }.getOrNull())
-        if (reason != null || check.lookups.complete) moveCheck = null
-        if (reason != null) restart(epoch.get(), PathDecision(watch, check.generation))
+        if (reason != null) {
+            if (restart(epoch.get(), PathDecision(watch, check.generation)) == RestartOutcome.DROPPED) check.restartDropped = true
+            else moveCheck = null
+        } else if (check.lookups.complete) moveCheck = null
     }
     /** The network the running core uses left, and [next] is the physical network now. The core was told at once, by the
      *  network callback (ElarniApplication), and runs on: its connections go on over [next] where their transport can. Its
@@ -1132,9 +1142,14 @@ class Repository(private val app: ElarniApplication) {
                     dropped = !check.holds(begun, watch.generation)
                     if (dropped) return@withLock true
                     val reason = lookups.answered(answers, link)
-                    if (!check.followed) { engine.follow(next); check.followed = true }
-                    if (reason != null || lookups.complete) moveCheck = null
-                    if (reason != null) restart(epoch.get(), PathDecision(watch, begun))
+                    if (reason != null) {
+                        val droppedRestart = restart(epoch.get(), PathDecision(watch, begun)) == RestartOutcome.DROPPED
+                        if (droppedRestart && check.followed) check.restartDropped = true
+                        else moveCheck = null
+                    } else {
+                        if (!check.followed) { engine.follow(next); check.followed = true }
+                        if (lookups.complete) moveCheck = null
+                    }
                     publish()
                     // Only answers that wait for their route left: the changes of the link bring them ([moved]).
                     moveCheck === check && lookups.pending.isNotEmpty()
@@ -1160,20 +1175,24 @@ class Repository(private val app: ElarniApplication) {
             publish()
         }
     }
-    /** Restarts the core on the current network; a Disconnect or Cancel meanwhile is no failure. Returns whether the restart
-     *  failed, which it reports. A per-app server target that a refresh took fails the start before it stops the old core,
+    private enum class RestartOutcome { RESTARTED, DROPPED, CANCELLED, FAILED }
+    /** Restarts the core on the current network; a Disconnect or Cancel meanwhile is no failure. Returns the outcome;
+     *  failures are reported. A per-app server target that a refresh took fails the start before it stops the old core,
      *  which then carries traffic as before: the state stays Connected and says why, as after a change that fails so
      *  ([apply]), and no retry can succeed until the target changes ([keptAfter]). [decision]: as for [start]; a restart it
-     *  drops is no failure either. */
-    private fun restart(generation: Long, decision: PathDecision? = null): Boolean {
-        try { state("connecting"); start(catalog, generation, decision = decision); automation.healthy(Automation.clock()); state("connected"); return false }
-        catch (error: Exception) {
-            if (dropped(error)) { state("connected"); return false }
-            if (code(error) == "cancelled") return false
+     *  drops is no failure either and leaves the running core's state and checks intact. */
+    private fun restart(generation: Long, decision: PathDecision? = null): RestartOutcome {
+        try {
+            if (decision == null) state("connecting")
+            start(catalog, generation, decision = decision, beforeStop = { if (decision != null) state("connecting") })
+            automation.healthy(Automation.clock()); state("connected"); return RestartOutcome.RESTARTED
+        } catch (error: Exception) {
+            if (dropped(error)) return RestartOutcome.DROPPED
+            if (code(error) == "cancelled") return RestartOutcome.CANCELLED
             if (keptAfter(error)) state("connected")
             else { state("failed"); automation.schedule(Automation.clock()) }
             report(error)
-            return true
+            return RestartOutcome.FAILED
         }
     }
     /** Whether a start ended with [error] because the network path its restart or switch was decided on moved, before it
@@ -1197,7 +1216,7 @@ class Repository(private val app: ElarniApplication) {
         val on = lockdownSwitch(engine.running, service.splitsApps, service.splitDropped, lockdown) ?: run { lockdownFailure = null; return }
         val attempt = "$lockdown:$revision"
         if (lockdownFailure == attempt) return
-        lockdownFailure = attempt.takeIf { restart(generation) }
+        lockdownFailure = attempt.takeIf { restart(generation) == RestartOutcome.FAILED }
         if (lockdownFailure == null && engine.running && mutable.value.connection == "connected" && engine.service?.let { if (on) it.splitDropped else it.splitsApps } == true)
             report(AppFailure(lockdownNotice(on, engine.noListedAppInstalled(catalog.settings))))
     }
@@ -1208,9 +1227,12 @@ class Repository(private val app: ElarniApplication) {
      *  A Disconnect or Cancel meanwhile is no failure, and the old core that still runs after a per-app target's server
      *  went stays Connected, as for [restart], as does the core a [decision] that a newer path dropped did not stop. */
     private fun restartInTunnel(generation: Long, decision: PathDecision? = null) {
-        try { state("connecting"); start(catalog, generation, keepTunnel = true, decision = decision); automation.healthy(Automation.clock()); state("connected") }
-        catch (error: Exception) {
-            if (dropped(error)) { state("connected"); return }
+        try {
+            if (decision == null) state("connecting")
+            start(catalog, generation, keepTunnel = true, decision = decision, beforeStop = { if (decision != null) state("connecting") })
+            automation.healthy(Automation.clock()); state("connected")
+        } catch (error: Exception) {
+            if (dropped(error)) return
             if (code(error) == "cancelled") return
             if (keptAfter(error)) { state("connected"); report(error); return }
             val recovery = wantsRecovery()
@@ -1372,10 +1394,12 @@ class Repository(private val app: ElarniApplication) {
                         // older one); a newer path meanwhile drops it before the core stops. A core that is not running has
                         // nothing to keep.
                         val decision = PathDecision(watch, pathChecks.seen).takeIf { engine.running }
-                        try { state("connecting"); start(catalog, generation, requireListedApp = !withoutListedApp, decision = decision); automation.healthy(Automation.clock()); state("connected") }
-                        catch (error: Exception) {
-                            if (dropped(error)) state("connected")
-                            else { check(generation); state("failed"); automation.schedule(Automation.clock()) }
+                        try {
+                            if (decision == null) state("connecting")
+                            start(catalog, generation, requireListedApp = !withoutListedApp, decision = decision, beforeStop = { if (decision != null) state("connecting") })
+                            automation.healthy(Automation.clock()); state("connected")
+                        } catch (error: Exception) {
+                            if (!dropped(error)) { check(generation); state("failed"); automation.schedule(Automation.clock()) }
                         }
                     }
                 }

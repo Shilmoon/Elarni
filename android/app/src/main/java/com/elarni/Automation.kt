@@ -53,12 +53,14 @@ class Automation(saved: JSONObject) {
         }
     }
     /** The path the running core's sockets take moved ([NetworkWatch.generation]): health failures seen on the old path, and
-     *  the retry they scheduled, which would restart a core that may work on the new one, say nothing about it. The episode
-     *  starts over and the new path's health is checked at [time]; an exhausted one stays, as for [path]. */
+     *  the retry they scheduled, which would restart a core that may work on the new one, say nothing about it. A running
+     *  episode keeps its budget ([attempts] and [episodeStarted]), as for [path]; an unspent episode starts over and the new
+     *  path's health is checked at [time]. An exhausted one stays. */
     fun pathMoved(time: Double) {
         failures = 0
         if (exhausted) return
-        attempts = 0; episodeStarted = null; retryAt = null; healthAt = time
+        retryAt = null; healthAt = time
+        if (attempts == 0) episodeStarted = null
     }
     fun unattended(time: Double) {
         if (!intent || !exhausted || !online || sleeping) { rearmAt = null; return }
@@ -268,12 +270,18 @@ class TransferCheck {
     fun begin(generation: Long): Pending = Pending(path, generation).also { inFlight = it; stale = false }
     /** The verdict of the check in flight once it ended, for [record]: null while it runs, with none, or when the core it
      *  checked has stopped or the network path changed since: one the repository processed, or one published since
-     *  ([generation], now), which the repository has yet to process. Taking it ends the check. */
+     *  ([generation], now), which the repository has yet to process. Taking it ends the check; one dropped for a path change
+     *  makes the new path's check due at once, even when [pathChanged] has yet to run. */
     fun takeVerdict(generation: Long): String? {
         val pending = inFlight ?: return null
         val verdict = pending.take() ?: return null
         inFlight = null
-        return verdict.takeUnless { stale || pending.path != path || pending.generation != generation }
+        if (stale) return null
+        if (pending.path != path || pending.generation != generation) {
+            if (dueAt != null) now = true
+            return null
+        }
+        return verdict
     }
     /** Whether recovery may restart [server] for its confirmed stall: once per episode. A frozen network still carries small
      *  exchanges, and a restart in a loop would cut those too; moving to another server is not held back. */

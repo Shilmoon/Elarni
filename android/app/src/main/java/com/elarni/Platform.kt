@@ -111,13 +111,13 @@ class ElarniApplication : Application() {
         // transport ([Engine.physical]); the core's sockets follow the default network's addresses and routes.
         fun capabilitySignature(capabilities: NetworkCapabilities) = listOf(NetworkCapabilities.TRANSPORT_ETHERNET, NetworkCapabilities.TRANSPORT_WIFI, NetworkCapabilities.TRANSPORT_CELLULAR)
             .filter(capabilities::hasTransport).joinToString(",") + ":" + capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
-        // The interface, and addresses without their flags and lifetimes, which each router advertisement renews. Whether
-        // 464XLAT carries IPv4 too: its CLAT link, stacked on this one, is not in the lists an app can read, and its coming up
-        // is a change of the path (IPv4 gets a route).
-        fun linkSignature(properties: LinkProperties) = (listOf("${properties.interfaceName}",
-            "464xlat:" + NetworkMove.translates(properties.nat64Prefix != null, NetworkMove.clat(properties.interfaceName))) +
-            properties.linkAddresses.map { "${it.address.hostAddress}/${it.prefixLength}" }.sorted() +
-            properties.routes.map { "${it.destination}>${it.gateway?.hostAddress}@${it.`interface`}:${it.type}" }.sorted()).joinToString(" ")
+        // The interface, 464XLAT state, routable address families and routes (with gateways). Individual addresses are left
+        // out so IPv6 temporary (privacy) address rotations do not trigger spurious path moves while existing sockets work.
+        fun linkSignature(properties: LinkProperties) = NetworkMove.linkSignature(
+            properties.interfaceName,
+            NetworkMove.translates(properties.nat64Prefix != null, NetworkMove.clat(properties.interfaceName)),
+            properties.linkAddresses.map { it.address },
+            properties.routes.map { "${it.destination}>${it.gateway?.hostAddress}@${it.`interface`}:${it.type}" })
         val physicalRequest = NetworkRequest.Builder().addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET).addCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN).build()
         val networkHandler = android.os.Handler(android.os.HandlerThread("elarni-network").apply { start() }.looper)
         connectivity.registerNetworkCallback(physicalRequest, object : ConnectivityManager.NetworkCallback() {
