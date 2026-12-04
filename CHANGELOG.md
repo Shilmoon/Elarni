@@ -201,6 +201,9 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
 - When the server the traffic moved to fails within 10 seconds of the one it left, the core asks
   the server it left again as soon as that one's failure is 10 seconds old, not at its next
   spaced retry, seconds later.
+- For contributors: release preparation reviews local branches and commits that never reached
+  `main` or GitHub beside the open pull requests, and AI-only agent configuration files
+  (`AGENTS.md`, `CLAUDE.md`, `.claude/settings.json`) are no longer tracked in the repository.
 - For contributors: the Go checks (`scripts/check-tests go` and `race`) build with `-trimpath`, so
   a new git worktree reuses the Go packages another worktree compiled instead of compiling all of
   `Vendor/` again. Go's build cache keyed each package on its directory before.
