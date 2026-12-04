@@ -855,14 +855,13 @@ final class DesktopCatalog {
     if (config is! Map) return const {};
     return _probeLanes[config] ??= () {
       try {
-        return probeLanesOf(
-          catalogList(config['outbounds']),
-          catalogList(
-            domain('profileEndpoints', {
-              'config': catalogMap(config),
-            })['endpoints'],
-          ),
-        );
+        final lanes = domain('profileEndpoints', {
+          'config': catalogMap(config),
+        })['probeLanes'];
+        return {
+          for (final lane in lanes as List? ?? const [])
+            if (lane is String && lane.isNotEmpty) lane,
+        };
       } on Object {
         // A profile the domain rejects is not probed either.
         return const <String>{};
@@ -873,76 +872,6 @@ final class DesktopCatalog {
   // Snapshots ask for every server's lanes; a server's config map is replaced
   // whenever it changes.
   static final _probeLanes = Expando<Set<String>>();
-
-  /// [probeLanes] for [endpoints] as profileEndpoints returns them for
-  /// [outbounds].
-  static Set<String> probeLanesOf(
-    List<CatalogMap> outbounds,
-    List<CatalogMap> endpoints,
-  ) {
-    final lanes = <String>{};
-    final root = {'outbounds': outbounds};
-    for (final endpoint in endpoints) {
-      final host = endpoint['host'];
-      if (endpoint['physical'] != true || host is! String || host.isEmpty)
-        continue;
-      lanes.add(host.toLowerCase());
-      for (final address in endpoint['addresses'] as List? ?? const []) {
-        if (address is String && address.isNotEmpty) {
-          lanes.add(address.toLowerCase());
-        }
-      }
-      final streamPath = endpoint['streamPath'];
-      final stream = streamPath is String && streamPath.isNotEmpty
-          ? _jsonPointer(root, streamPath)
-          : null;
-      final index = int.tryParse(
-        RegExp(
-              r'^/outbounds/(\d+)/',
-            ).firstMatch('${endpoint['addressPath']}')?.group(1) ??
-            '',
-      );
-      final outbound = index != null && index < outbounds.length
-          ? outbounds[index]
-          : null;
-      if (_probeName(outbound, stream, host) case final name?) lanes.add(name);
-    }
-    return lanes;
-  }
-
-  static Object? _jsonPointer(Object? root, String path) {
-    if (!path.startsWith('/')) return null;
-    var current = root;
-    for (final raw in path.substring(1).split('/')) {
-      final token = raw.replaceAll('~1', '/').replaceAll('~0', '~');
-      if (current is Map) {
-        current = current[token];
-      } else if (current is List) {
-        final index = int.tryParse(token);
-        if (index == null || index < 0 || index >= current.length) return null;
-        current = current[index];
-      } else {
-        return null;
-      }
-    }
-    return current;
-  }
-
-  // The SNI a handshake on [stream] to [host] sends: TLS without a name sends
-  // the address; ShadowQUIC keeps its name in its own settings.
-  static String? _probeName(CatalogMap? outbound, Object? stream, String host) {
-    Object? field(Object? map, String key) => map is Map ? map[key] : null;
-    final settings = outbound?['settings'];
-    final name =
-        [
-          field(field(stream, 'realitySettings'), 'serverName'),
-          field(field(stream, 'tlsSettings'), 'serverName'),
-          if (outbound?['protocol'] == 'shadowquic')
-            field(settings, 'serverName'),
-        ].whereType<String>().where((name) => name.isNotEmpty).firstOrNull ??
-        ({'tls', 'reality'}.contains(field(stream, 'security')) ? host : null);
-    return name?.toLowerCase();
-  }
 
   CatalogMap routingSnapshot() => {
     'assignments': assignments,

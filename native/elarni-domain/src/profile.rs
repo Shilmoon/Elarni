@@ -1603,7 +1603,20 @@ fn is_physical_dependency(
             .all(|tag| is_physical_dependency(Some(tag), outbounds, visited))
 }
 
-pub fn profile_endpoints<'a>(config: &'a Value) -> Result<Vec<ProfileEndpoint>, CompileError> {
+pub fn profile_endpoints(config: &Value) -> Result<Vec<ProfileEndpoint>, CompileError> {
+    profile_endpoints_internal(config, false).map(|(endpoints, _)| endpoints)
+}
+
+pub fn profile_endpoints_with_lanes(
+    config: &Value,
+) -> Result<(Vec<ProfileEndpoint>, Vec<String>), CompileError> {
+    profile_endpoints_internal(config, true)
+}
+
+fn profile_endpoints_internal<'a>(
+    config: &'a Value,
+    include_lanes: bool,
+) -> Result<(Vec<ProfileEndpoint>, Vec<String>), CompileError> {
     // The migration rewrites outbounds only, so the routing rules are not copied.
     let dns_hosts = &config["dns"]["hosts"];
     let rule_sets = &config[crate::rule_sets::RULE_SETS_KEY]["sets"];
@@ -1871,7 +1884,100 @@ pub fn profile_endpoints<'a>(config: &'a Value) -> Result<Vec<ProfileEndpoint>, 
             dependency = nonempty_tag(helper.pointer("/streamSettings/sockopt/dialerProxy"));
         }
     }
-    Ok(endpoints)
+    let lanes = if include_lanes {
+        compute_probe_lanes(config, &endpoints)
+    } else {
+        Vec::new()
+    };
+    Ok((endpoints, lanes))
+}
+
+fn normalize_probe_lane(value: &str) -> Option<String> {
+    let trimmed = value.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_lowercase())
+}
+
+/// The SNI a handshake on `stream` to `host` sends: TLS/REALITY without a name sends the
+/// address; ShadowQUIC keeps its name in its own settings.
+fn probe_name(
+    outbound: Option<&Value>,
+    stream: Option<&serde_json::Map<String, Value>>,
+    host: &str,
+) -> Option<String> {
+    let stream_name = |key: &str| {
+        stream
+            .and_then(|s| s.get(key))
+            .and_then(|settings| settings.get("serverName"))
+            .and_then(Value::as_str)
+            .and_then(normalize_probe_lane)
+    };
+    let shadowquic_name = || {
+        (outbound
+            .and_then(|o| o.get("protocol"))
+            .and_then(Value::as_str)
+            == Some("shadowquic"))
+        .then(|| {
+            outbound
+                .and_then(|o| o.get("settings"))
+                .and_then(|s| s.get("serverName"))
+                .and_then(Value::as_str)
+                .and_then(normalize_probe_lane)
+        })
+        .flatten()
+    };
+    let security_host = || {
+        stream
+            .and_then(|s| s.get("security"))
+            .and_then(Value::as_str)
+            .is_some_and(|security| {
+                security.eq_ignore_ascii_case("tls") || security.eq_ignore_ascii_case("reality")
+            })
+            .then(|| normalize_probe_lane(host))
+            .flatten()
+    };
+    stream_name("realitySettings")
+        .or_else(|| stream_name("tlsSettings"))
+        .or_else(shadowquic_name)
+        .or_else(security_host)
+}
+
+/// The deduplicated, lowercased lanes a probe of `config` dials: every physical endpoint's host,
+/// static bootstrap addresses, and handshake SNI, sorted deterministically.
+fn compute_probe_lanes(config: &Value, endpoints: &[ProfileEndpoint]) -> Vec<String> {
+    let outbounds = config["outbounds"]
+        .as_array()
+        .map_or(&[][..], Vec::as_slice);
+    let mut lanes = BTreeSet::new();
+    for endpoint in endpoints {
+        if !endpoint.physical {
+            continue;
+        }
+        let Some(host) = normalize_probe_lane(&endpoint.host) else {
+            continue;
+        };
+        lanes.insert(host);
+        for address in &endpoint.addresses {
+            if let Some(lane) = normalize_probe_lane(address) {
+                lanes.insert(lane);
+            }
+        }
+        let stream = endpoint
+            .stream_path
+            .as_deref()
+            .filter(|path| !path.is_empty())
+            .and_then(|path| config.pointer(path))
+            .and_then(Value::as_object);
+        let outbound = endpoint
+            .address_path
+            .split('/')
+            .nth(2)
+            .and_then(|value| value.parse::<usize>().ok())
+            .and_then(|index| outbounds.get(index));
+        if let Some(name) = probe_name(outbound, stream, &endpoint.host) {
+            lanes.insert(name);
+        }
+    }
+    lanes.into_iter().collect()
 }
 
 fn endpoint_strategy<'a>(outbound: &'a Value, stream: Option<&'a Value>) -> Option<&'a str> {

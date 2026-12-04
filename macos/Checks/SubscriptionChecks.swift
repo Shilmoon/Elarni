@@ -146,6 +146,8 @@ struct SubscriptionChecks {
         ]],
       ]) == hashed("up.example", "up-sni.example", "192.0.2.10", "down.example", "down-sni.example", "192.0.2.20", "2001:db8::20"),
         "XHTTP download streamPath SNI or static dns.hosts addresses were missing from probe keys")
+      try expect(keys(["url": "tg://proxy?server=1"]) == [],
+        "a profile the domain rejects did not return empty probe keys")
       var lanes = ProbeLanes(Array(0..<8)) { [$0 < 6 ? "shared" : "other", "sni\($0)"] }
       let first = lanes.next(at: 0)
       try expect(first?.item == 0 && lanes.next(at: 0)?.item == 6, "unrelated addresses did not start together")

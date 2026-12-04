@@ -1097,7 +1097,7 @@ void main() {
         ],
       },
       (method, payload) async => throw StateError(method),
-      // profileEndpoints as the domain answers for single outbounds.
+      // profileEndpoints as the domain answers with normalized probeLanes.
       (operation, payload) => switch (operation) {
         'profileEndpoints' => () {
           final outbound = catalogList(
@@ -1107,18 +1107,16 @@ void main() {
           final server = catalogList(
             settings['vnext'] ?? settings['servers'] ?? [],
           ).firstOrNull;
-          return {
-            'endpoints': [
-              {
-                'host': settings['address'] ?? server!['address'],
-                'addressPath': '/outbounds/0/settings/address',
-                'streamPath': outbound['streamSettings'] is Map
-                    ? '/outbounds/0/streamSettings'
-                    : null,
-                'physical': true,
-              },
-            ],
+          final host = (settings['address'] ?? server!['address']) as String;
+          final lanes = switch (host) {
+            '192.0.2.1' => ['shared.example', '192.0.2.1'],
+            '192.0.2.2' => ['192.0.2.2', 'shared.example'],
+            'Address.Example' => ['address.example'],
+            '192.0.2.3' => ['192.0.2.3'],
+            '192.0.2.4' => ['shared.example', '192.0.2.4', 'shared.example'],
+            _ => throw StateError(host),
           };
+          return {'endpoints': <Object?>[], 'probeLanes': lanes};
         }(),
         _ => throw StateError(operation),
       },

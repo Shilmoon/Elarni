@@ -2126,3 +2126,62 @@ fn rejects_plus_signs_xray_does_not_read() {
         CompileError::InvalidRoute
     );
 }
+
+#[test]
+fn ffi_profile_endpoints_returns_endpoints_and_probe_lanes() {
+    let handle = FfiHandle::new();
+    let request = json!({
+        "schemaVersion": 1,
+        "operation": "profileEndpoints",
+        "payload": {
+            "config": {
+                "dns": {"hosts": {"hop.example": "192.0.2.9"}},
+                "outbounds": [
+                    {
+                        "tag": "proxy",
+                        "protocol": "vless",
+                        "settings": {"address": "inner.example", "port": 443},
+                        "streamSettings": {
+                            "security": "reality",
+                            "realitySettings": {"serverName": "inner-sni.example"},
+                            "sockopt": {"dialerProxy": "hop"}
+                        }
+                    },
+                    {
+                        "tag": "hop",
+                        "protocol": "trojan",
+                        "settings": {"servers": [{"address": "Hop.Example", "port": 443}]},
+                        "streamSettings": {
+                            "security": "tls",
+                            "tlsSettings": {"serverName": " Hop-SNI.Example "}
+                        }
+                    }
+                ]
+            }
+        }
+    });
+    let (status, response) = handle.request(&serde_json::to_vec(&request).unwrap());
+    assert_eq!(status, ELARNI_STATUS_OK, "{response:?}");
+    let reply = response.unwrap();
+    assert_eq!(reply["schemaVersion"], 1);
+    let endpoints = reply["endpoints"].as_array().unwrap();
+    assert_eq!(endpoints.len(), 2);
+    assert_eq!(endpoints[0]["host"], "inner.example");
+    assert_eq!(endpoints[0]["physical"], false);
+    assert_eq!(endpoints[1]["host"], "Hop.Example");
+    assert_eq!(endpoints[1]["physical"], true);
+    assert_eq!(endpoints[1]["addresses"], json!(["192.0.2.9"]));
+    assert_eq!(
+        reply["probeLanes"],
+        json!(["192.0.2.9", "hop-sni.example", "hop.example"])
+    );
+
+    let invalid = json!({
+        "schemaVersion": 1,
+        "operation": "profileEndpoints",
+        "payload": {"config": {"url": "tg://proxy?server=1"}}
+    });
+    let (status, response) = handle.request(&serde_json::to_vec(&invalid).unwrap());
+    assert_eq!(status, ELARNI_STATUS_COMPILE_ERROR, "{response:?}");
+    assert!(response.unwrap()["error"].is_string());
+}

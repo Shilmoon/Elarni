@@ -5147,3 +5147,376 @@ fn compile_profile_rejects_lua_scripts() {
         .is_ok()
     );
 }
+
+#[test]
+fn probe_lanes_extract_single_outbound_hosts_and_sni() {
+    let lanes = |config: Value| -> Vec<String> {
+        crate::profile::profile_endpoints_with_lanes(&config)
+            .unwrap()
+            .1
+    };
+
+    // REALITY serverName and dialed IPv4 address, sorted and lowercased.
+    assert_eq!(
+        lanes(json!({"outbounds": [{
+            "protocol": "vless",
+            "settings": {"address": "192.0.2.1", "port": 443},
+            "streamSettings": {
+                "security": "reality",
+                "realitySettings": {"serverName": "Shared.Example"}
+            }
+        }]})),
+        vec!["192.0.2.1", "shared.example"]
+    );
+
+    // Trojan TLS serverName in servers[0].
+    assert_eq!(
+        lanes(json!({"outbounds": [{
+            "protocol": "trojan",
+            "settings": {"servers": [{"address": "192.0.2.2", "port": 443}]},
+            "streamSettings": {
+                "security": "tls",
+                "tlsSettings": {"serverName": "TLS.Example"}
+            }
+        }]})),
+        vec!["192.0.2.2", "tls.example"]
+    );
+
+    // TLS without serverName sends the dialed host, deduplicated.
+    assert_eq!(
+        lanes(json!({"outbounds": [{
+            "protocol": "vmess",
+            "settings": {"vnext": [{"address": "Address.Example", "port": 443}]},
+            "streamSettings": {"security": "tls"}
+        }]})),
+        vec!["address.example"]
+    );
+
+    // Plain server has no SNI and ignores non-ShadowQUIC settings.serverName.
+    assert_eq!(
+        lanes(json!({"outbounds": [{
+            "protocol": "vless",
+            "settings": {"address": "192.0.2.3", "port": 80, "serverName": "ignored.example"}
+        }]})),
+        vec!["192.0.2.3"]
+    );
+
+    // ShadowQUIC reads serverName from its own settings.
+    assert_eq!(
+        lanes(json!({"outbounds": [{
+            "protocol": "shadowquic",
+            "settings": {"address": "192.0.2.4", "port": 443, "serverName": "Cover.Example"}
+        }]})),
+        vec!["192.0.2.4", "cover.example"]
+    );
+
+    // ShadowQUIC without or with blank serverName yields only the address.
+    assert_eq!(
+        lanes(json!({"outbounds": [{
+            "protocol": "shadowquic",
+            "settings": {"address": "192.0.2.4", "port": 443, "serverName": "  \t "}
+        }]})),
+        vec!["192.0.2.4"]
+    );
+
+    // realitySettings.serverName takes priority over tlsSettings.serverName when both exist.
+    assert_eq!(
+        lanes(json!({"outbounds": [{
+            "protocol": "vless",
+            "settings": {"address": "192.0.2.5", "port": 443},
+            "streamSettings": {
+                "security": "reality",
+                "realitySettings": {"serverName": "Real.Example"},
+                "tlsSettings": {"serverName": "Fallback.Example"}
+            }
+        }]})),
+        vec!["192.0.2.5", "real.example"]
+    );
+}
+
+#[test]
+fn probe_lanes_follow_chains_and_freedom_helpers() {
+    let lanes = |config: Value| -> Vec<String> {
+        crate::profile::profile_endpoints_with_lanes(&config)
+            .unwrap()
+            .1
+    };
+
+    // Chain via sockopt.dialerProxy: only the physical first hop's host and SNI count.
+    assert_eq!(
+        lanes(json!({"outbounds": [
+            {
+                "tag": "proxy",
+                "protocol": "vless",
+                "settings": {"address": "inner.example", "port": 443},
+                "streamSettings": {
+                    "security": "reality",
+                    "realitySettings": {"serverName": "inner-sni.example"},
+                    "sockopt": {"dialerProxy": "hop"}
+                }
+            },
+            {
+                "tag": "hop",
+                "protocol": "trojan",
+                "settings": {"servers": [{"address": "Hop.Example.NET", "port": 443}]},
+                "streamSettings": {
+                    "security": "tls",
+                    "tlsSettings": {"serverName": "Hop-SNI.example"}
+                }
+            }
+        ]})),
+        vec!["hop-sni.example", "hop.example.net"]
+    );
+
+    // Legacy proxySettings migrates to dialerProxy and yields the same first-hop lanes.
+    assert_eq!(
+        lanes(json!({"outbounds": [
+            {
+                "tag": "proxy",
+                "protocol": "vless",
+                "settings": {"address": "inner.example", "port": 443},
+                "proxySettings": {"tag": "hop"},
+                "streamSettings": {
+                    "security": "reality",
+                    "realitySettings": {"serverName": "inner-sni.example"}
+                }
+            },
+            {
+                "tag": "hop",
+                "protocol": "trojan",
+                "settings": {"servers": [{"address": "Hop.Example.NET", "port": 443}]},
+                "streamSettings": {
+                    "security": "tls",
+                    "tlsSettings": {"serverName": "Hop-SNI.example"}
+                }
+            }
+        ]})),
+        vec!["hop-sni.example", "hop.example.net"]
+    );
+
+    // A plain freedom helper (e.g. fragmentation) keeps the client outbound physical.
+    assert_eq!(
+        lanes(json!({"outbounds": [
+            {
+                "tag": "proxy",
+                "protocol": "vless",
+                "settings": {"address": "Edge.Example", "port": 443},
+                "streamSettings": {
+                    "security": "tls",
+                    "tlsSettings": {"serverName": "Cover.Example"},
+                    "sockopt": {"dialerProxy": "frag"}
+                }
+            },
+            {"tag": "frag", "protocol": "freedom", "settings": {}}
+        ]})),
+        vec!["cover.example", "edge.example"]
+    );
+
+    // A freedom outbound with a host redirect is the physical hop; the inner outbound is not.
+    assert_eq!(
+        lanes(json!({"outbounds": [
+            {
+                "tag": "proxy",
+                "protocol": "vless",
+                "settings": {"address": "inner.example", "port": 443},
+                "streamSettings": {
+                    "security": "tls",
+                    "tlsSettings": {"serverName": "inner-sni.example"},
+                    "sockopt": {"dialerProxy": "relay"}
+                }
+            },
+            {"tag": "relay", "protocol": "freedom", "settings": {"redirect": "Relay.Example:443"}}
+        ]})),
+        vec!["relay.example"]
+    );
+}
+
+#[test]
+fn probe_lanes_cover_wireguard_peers_xhttp_download_and_static_addresses() {
+    let lanes = |config: Value| -> Vec<String> {
+        crate::profile::profile_endpoints_with_lanes(&config)
+            .unwrap()
+            .1
+    };
+
+    // WireGuard and AmneziaWG dial each peer, never the tunnel interface addresses.
+    for protocol in ["wireguard", "amneziawg"] {
+        assert_eq!(
+            lanes(json!({
+                "dns": {"hosts": {"peer.example": "192.0.2.30"}},
+                "outbounds": [{
+                    "protocol": protocol,
+                    "settings": {
+                        "address": ["10.0.0.2/32", "fd00::2/128"],
+                        "peers": [
+                            {"endpoint": "[2001:DB8::1]:51820"},
+                            {"endpoint": "Peer.Example:443"}
+                        ]
+                    }
+                }]
+            })),
+            vec!["192.0.2.30", "2001:db8::1", "peer.example"],
+            "{protocol}"
+        );
+    }
+
+    // XHTTP downloadSettings reads SNI from its own stream path and includes static dns.hosts IPs.
+    assert_eq!(
+        lanes(json!({
+            "dns": {"hosts": {
+                "up.example": "192.0.2.10",
+                "down.example": ["192.0.2.20", "2001:DB8::20"]
+            }},
+            "outbounds": [{
+                "protocol": "vless",
+                "settings": {"address": "up.example", "port": 443},
+                "streamSettings": {
+                    "network": "xhttp",
+                    "security": "reality",
+                    "realitySettings": {"serverName": "Up-SNI.example"},
+                    "xhttpSettings": {"extra": {"downloadSettings": {
+                        "address": "down.example",
+                        "port": 443,
+                        "security": "tls",
+                        "tlsSettings": {"serverName": "Down-SNI.example"}
+                    }}}
+                }
+            }]
+        })),
+        vec![
+            "192.0.2.10",
+            "192.0.2.20",
+            "2001:db8::20",
+            "down-sni.example",
+            "down.example",
+            "up-sni.example",
+            "up.example",
+        ]
+    );
+
+    // SplitHTTP downloadSettings routed through a dialerProxy excludes the inner download host/SNI.
+    assert_eq!(
+        lanes(json!({"outbounds": [
+            {
+                "tag": "proxy",
+                "protocol": "vless",
+                "settings": {"address": "up.example", "port": 443},
+                "streamSettings": {
+                    "network": "splithttp",
+                    "security": "tls",
+                    "tlsSettings": {"serverName": "up-sni.example"},
+                    "splithttpSettings": {"downloadSettings": {
+                        "address": "inner-down.example",
+                        "port": 443,
+                        "security": "tls",
+                        "tlsSettings": {"serverName": "inner-down-sni.example"},
+                        "sockopt": {"dialerProxy": "edge"}
+                    }}
+                }
+            },
+            {
+                "tag": "edge",
+                "protocol": "trojan",
+                "settings": {"servers": [{"address": "edge.example", "port": 443}]},
+                "streamSettings": {
+                    "security": "tls",
+                    "tlsSettings": {"serverName": "edge-sni.example"}
+                }
+            }
+        ]})),
+        vec![
+            "edge-sni.example",
+            "edge.example",
+            "up-sni.example",
+            "up.example",
+        ]
+    );
+}
+
+#[test]
+fn probe_lanes_normalize_literals_case_whitespace_deduplicate_and_handle_empty_or_invalid() {
+    let lanes = |config: Value| -> Vec<String> {
+        crate::profile::profile_endpoints_with_lanes(&config)
+            .unwrap()
+            .1
+    };
+
+    // Bracketed IPv6 literal and IPv4 literal deduplicate with their own bootstrap addresses.
+    assert_eq!(
+        lanes(json!({"outbounds": [{
+            "protocol": "vless",
+            "settings": {"address": "[2001:DB8::1]", "port": 443},
+            "streamSettings": {
+                "security": "tls",
+                "tlsSettings": {"serverName": "  Cover.Example \t\n"}
+            }
+        }]})),
+        vec!["2001:db8::1", "cover.example"]
+    );
+
+    // Uncompressed IPv6 keeps both lowercased host and canonical bootstrap address so pacing
+    // matches either spelling.
+    assert_eq!(
+        lanes(json!({"outbounds": [{
+            "protocol": "vless",
+            "settings": {"address": "2001:0DB8:0000:0000:0000:0000:0000:0001", "port": 443}
+        }]})),
+        vec!["2001:0db8:0000:0000:0000:0000:0000:0001", "2001:db8::1"]
+    );
+
+    // Whitespace-only realitySettings.serverName falls back to trimmed tlsSettings.serverName;
+    // duplicate lanes across multiple physical outbounds deduplicate in sorted order.
+    assert_eq!(
+        lanes(json!({"outbounds": [
+            {
+                "tag": "a",
+                "protocol": "vless",
+                "settings": {"address": "192.0.2.1", "port": 443},
+                "streamSettings": {
+                    "security": "reality",
+                    "realitySettings": {"serverName": "   "},
+                    "tlsSettings": {"serverName": " Shared.Example "}
+                }
+            },
+            {
+                "tag": "b",
+                "protocol": "shadowquic",
+                "settings": {"address": "192.0.2.1", "port": 443, "serverName": "SHARED.EXAMPLE"}
+            }
+        ]})),
+        vec!["192.0.2.1", "shared.example"]
+    );
+
+    // Empty outbounds, non-client outbounds, and non-physical cycles return no lanes.
+    assert!(lanes(json!({"outbounds": []})).is_empty());
+    assert!(
+        lanes(json!({"outbounds": [
+            {"protocol": "blackhole", "settings": {}},
+            {"protocol": "freedom", "settings": {}}
+        ]}))
+        .is_empty()
+    );
+    assert!(
+        lanes(json!({"outbounds": [{
+            "tag": "loop",
+            "protocol": "vless",
+            "settings": {"address": "loop.example", "port": 443},
+            "streamSettings": {"sockopt": {"dialerProxy": "loop"}}
+        }]}))
+        .is_empty()
+    );
+
+    // Invalid or non-profile configs fail as profile_endpoints does.
+    assert!(crate::profile::profile_endpoints_with_lanes(&json!({})).is_err());
+    assert!(
+        crate::profile::profile_endpoints_with_lanes(&json!({"url": "tg://proxy?server=1"}))
+            .is_err()
+    );
+    assert!(
+        crate::profile::profile_endpoints_with_lanes(&json!({"outbounds": [{
+            "protocol": "vless",
+            "settings": {"address": "bad host", "port": 443}
+        }]}))
+        .is_err()
+    );
+}
