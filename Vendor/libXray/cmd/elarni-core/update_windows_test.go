@@ -60,6 +60,18 @@ func TestApplyUpdatePreservesVerifiedPackageOnElevationDenied(t *testing.T) {
 		t.Fatalf("failed marker was written after elevation_denied: %v", statErr)
 	}
 
+	// Transient vpn_service_busy must also preserve the staged MSI.
+	err = applyUpdateWith(directory, readStaged, func(string) error { return errors.New("vpn_service_busy") })
+	if err == nil || err.Error() != "vpn_service_busy" {
+		t.Fatalf("got %v, want vpn_service_busy", err)
+	}
+	if _, statErr := os.Stat(pkg); statErr != nil {
+		t.Fatalf("staged MSI was deleted after vpn_service_busy: %v", statErr)
+	}
+	if _, statErr := os.Stat(filepath.Join(directory, failedUpdate)); !os.IsNotExist(statErr) {
+		t.Fatalf("failed marker was written after vpn_service_busy: %v", statErr)
+	}
+
 	// Non-cancellation install failure marks the version failed and removes the package.
 	err = applyUpdateWith(directory, readStaged, func(string) error { return errors.New("update_failed") })
 	if err == nil || err.Error() != "update_failed" {
@@ -86,5 +98,55 @@ func TestUpdateArgumentRejectsUNCDirectoriesAndDevicePaths(t *testing.T) {
 		if updateArgument(bad) {
 			t.Errorf("updateArgument accepted %q", bad)
 		}
+	}
+}
+
+func TestElevateUpdatePropagatesBusyAndPassesCallerPIDToUAC(t *testing.T) {
+	dir := t.TempDir()
+	runAsCalls := 0
+	var gotCaller uint32
+	_, err := elevateUpdateWith(
+		dir,
+		4242,
+		func(serviceRequest) (serviceReply, error) {
+			return serviceReply{}, errors.New("vpn_service_busy")
+		},
+		func(_ string, caller uint32) (windows.Handle, error) {
+			runAsCalls++
+			gotCaller = caller
+			return 1, nil
+		},
+	)
+	if err == nil || err.Error() != "vpn_service_busy" {
+		t.Fatalf("got %v, want vpn_service_busy", err)
+	}
+	if runAsCalls != 0 {
+		t.Fatalf("UAC fallback ran %d times on vpn_service_busy, want 0", runAsCalls)
+	}
+
+	// When the service is unavailable, UAC fallback must receive the caller PID.
+	handle, err := elevateUpdateWith(
+		dir,
+		4242,
+		func(serviceRequest) (serviceReply, error) {
+			return serviceReply{}, errVPNServiceUnavailable
+		},
+		func(gotDir string, caller uint32) (windows.Handle, error) {
+			runAsCalls++
+			gotCaller = caller
+			if gotDir != dir {
+				t.Errorf("got dir %q, want %q", gotDir, dir)
+			}
+			return 99, nil
+		},
+	)
+	if err != nil || handle != 99 || runAsCalls != 1 || gotCaller != 4242 {
+		t.Fatalf("UAC fallback mismatch: handle=%v err=%v calls=%d caller=%d", handle, err, runAsCalls, gotCaller)
+	}
+}
+
+func TestInstallStagedUpdateRejectsZeroCaller(t *testing.T) {
+	if err := installStagedUpdate(t.TempDir(), 0); err == nil || err.Error() != "update_invalid" {
+		t.Fatalf("installStagedUpdate with caller=0 returned %v, want update_invalid", err)
 	}
 }

@@ -24,6 +24,10 @@ const windowsAdminOnlyACL = "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)"
 // windowsUpdateFolder holds staged updates under windowsHelperRoot with windowsAdminOnlyACL.
 const windowsUpdateFolder = ".updates"
 
+// windowsGuardFolder holds elevated DNS-guard lock and owner coordination files
+// under windowsHelperRoot with windowsAdminOnlyACL (no BUILTIN\Users read access).
+const windowsGuardFolder = ".guard"
+
 var errElevationDenied = errors.New("elevation_denied")
 
 func windowsHelperRoot() (string, error) {
@@ -218,6 +222,9 @@ func installWindowsHelper() error {
 	defer image.Close()
 	root, err := protectHelperRoot()
 	if err != nil {
+		return err
+	}
+	if _, err := prepareGuardRoot(root); err != nil {
 		return err
 	}
 	digest, err := readerDigest(image)

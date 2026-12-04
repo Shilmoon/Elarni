@@ -66,6 +66,7 @@ func replyWithChild(client, child windows.Handle, access uint32) (serviceReply, 
 }
 
 type serviceChildSlot struct {
+	token   uint64
 	pending bool
 	handle  windows.Handle
 }
@@ -110,6 +111,8 @@ func (l *serviceLimiter) reserve(slot *serviceChildSlot) (func(windows.Handle) e
 		windows.CloseHandle(slot.handle)
 		slot.handle = 0
 	}
+	slot.token++
+	token := slot.token
 	slot.pending = true
 	commit := func(child windows.Handle) error {
 		var watch windows.Handle
@@ -117,6 +120,11 @@ func (l *serviceLimiter) reserve(slot *serviceChildSlot) (func(windows.Handle) e
 			return err
 		}
 		l.mu.Lock()
+		if slot.token != token || !slot.pending {
+			l.mu.Unlock()
+			windows.CloseHandle(watch)
+			return errors.New("vpn_service_failed")
+		}
 		slot.pending = false
 		slot.handle = watch
 		l.mu.Unlock()
@@ -124,10 +132,12 @@ func (l *serviceLimiter) reserve(slot *serviceChildSlot) (func(windows.Handle) e
 	}
 	release := func() {
 		l.mu.Lock()
-		slot.pending = false
-		if slot.handle != 0 {
-			windows.CloseHandle(slot.handle)
-			slot.handle = 0
+		if slot.token == token {
+			slot.pending = false
+			if slot.handle != 0 {
+				windows.CloseHandle(slot.handle)
+				slot.handle = 0
+			}
 		}
 		l.mu.Unlock()
 	}

@@ -126,23 +126,40 @@ func applyUpdateWith(directory string, readStaged func(string) (update.Package, 
 	}
 	if err == nil {
 		update.Discard(directory)
-	} else if staged.Version != "" && !errors.Is(err, errElevationDenied) {
+	} else if staged.Version != "" && !errors.Is(err, errElevationDenied) && err.Error() != "vpn_service_busy" {
 		markFailedUpdate(directory, staged.Version)
 	}
 	return err
 }
 
+func elevateUpdateWith(
+	directory string,
+	caller uint32,
+	ask func(serviceRequest) (serviceReply, error),
+	runAs func(string, uint32) (windows.Handle, error),
+) (windows.Handle, error) {
+	reply, err := ask(serviceRequest{Action: "update", Directory: directory})
+	if err == nil && reply.Handle != 0 {
+		return windows.Handle(reply.Handle), nil
+	}
+	if err != nil && err.Error() == "vpn_service_busy" {
+		return 0, err
+	}
+	return runAs(directory, caller)
+}
+
 // elevateUpdate has the staged update installed and waits for it: through the service for an
-// account it serves, otherwise behind a consent prompt.
+// account it serves, otherwise behind a consent prompt. Both paths pass the originating
+// broker PID so --install-update always opens source files under the caller's token.
 func elevateUpdate(directory string) error {
 	executable, err := os.Executable()
 	if err != nil {
 		return err
 	}
-	var process windows.Handle
-	if reply, err := askVPNService(serviceRequest{Action: "update", Directory: directory}); err == nil && reply.Handle != 0 {
-		process = windows.Handle(reply.Handle)
-	} else if process, err = shellRunAs(executable, windows.ComposeCommandLine([]string{"--install-update", directory})); err != nil {
+	process, err := elevateUpdateWith(directory, uint32(os.Getpid()), askVPNService, func(dir string, caller uint32) (windows.Handle, error) {
+		return shellRunAs(executable, windows.ComposeCommandLine([]string{"--install-update", dir, strconv.FormatUint(uint64(caller), 10)}))
+	})
+	if err != nil {
 		return err
 	}
 	defer windows.CloseHandle(process)
@@ -298,21 +315,17 @@ func callerImpersonator(caller uint32) (func(func() error) error, func(), error)
 }
 
 // installStagedUpdate runs elevated or as SYSTEM. directory is its caller's and may hold
-// anything: only the release key's signature on the copies made here lets the MSI run.
+// anything: source files are always opened under the verified caller's token, and only
+// the release key's signature on the copies made here lets the MSI run.
 func installStagedUpdate(directory string, caller uint32) error {
-	if !updateArgument(directory) {
+	if !updateArgument(directory) || caller == 0 {
 		return errors.New("update_invalid")
 	}
-	var asCaller func(func() error) error
-	if caller != 0 {
-		var cleanup func()
-		var err error
-		asCaller, cleanup, err = callerImpersonator(caller)
-		if err != nil {
-			return err
-		}
-		defer cleanup()
+	asCaller, cleanup, err := callerImpersonator(caller)
+	if err != nil {
+		return err
 	}
+	defer cleanup()
 	root, err := protectUpdateRoot()
 	if err != nil {
 		return err

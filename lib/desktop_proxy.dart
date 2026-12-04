@@ -138,6 +138,9 @@ final class DesktopProxy {
   Map<String, Object?> _coreRevisions = const {};
   bool _followingCore = false;
   bool _proxyReleased = false;
+  Future<void>? _proxyRelease;
+  int _pendingConnects = 0;
+  bool _updateReserved = false;
   Timer? _wifiTimer;
   // The network last acted on: its name, or for a name that cannot be read,
   // a NUL and the addresses it was read on; null before the first reading.
@@ -1069,9 +1072,9 @@ final class DesktopProxy {
 
   /// Puts the user's proxy setting back. A quit waits for [dispose] only so
   /// long, and the OS proxy must not outlive its listener.
-  Future<void> releaseSystemProxy() async {
+  Future<void> releaseSystemProxy() {
     _proxyReleased = true;
-    await _syncSystemProxy(force: true);
+    return _proxyRelease ??= _syncSystemProxy(force: true);
   }
 
   // The OS proxy follows a running System proxy session, restarts included:
@@ -1141,26 +1144,39 @@ final class DesktopProxy {
     if (_disposed) return;
     // Commands are refused from here on; only this stop still reaches the helper.
     _disposed = true;
-    await _syncSystemProxy(force: true);
     _timer?.cancel();
     _initRetry?.cancel();
     _automationTimer?.cancel();
     _wifiTimer?.cancel();
     _listener = null;
-    await _disconnect(release: !keepBlock);
+    // Start proxy restoration if quitDesktop did not already start one, without
+    // letting a hung OS proxy subprocess starve VPN/helper teardown.
+    final proxyRelease = _proxyReleased ? null : releaseSystemProxy();
     try {
-      await _initializing;
-    } on Object {
-      /* Preserve unreadable storage. */
+      await _disconnect(release: !keepBlock);
+      try {
+        await _initializing;
+      } on Object {
+        /* Preserve unreadable storage. */
+      }
+      await _reap(_lease);
+      await _reap(_vpnSession);
+      _vpnSession = null;
+      _lease = null;
+      _catalog = null;
+      _challenges.clear();
+      _domain?.dispose();
+      _domain = null;
+    } finally {
+      if (proxyRelease != null) {
+        try {
+          await proxyRelease.timeout(_helperExitGrace);
+        } on Object {
+          // A hung OS proxy tool must not keep dispose from finishing after
+          // VPN cleanup has already completed.
+        }
+      }
     }
-    await _reap(_lease);
-    await _reap(_vpnSession);
-    _vpnSession = null;
-    _lease = null;
-    _catalog = null;
-    _challenges.clear();
-    _domain?.dispose();
-    _domain = null;
   }
 }
 

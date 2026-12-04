@@ -7,7 +7,10 @@ import (
 	"errors"
 	"net"
 	"net/netip"
+	"os"
+	"path/filepath"
 	"runtime"
+	"strings"
 	"sync/atomic"
 	"syscall"
 	"testing"
@@ -195,6 +198,465 @@ func TestGuardFilterConditionsRequireElevatedUserForProgramPermits(t *testing.T)
 	}
 	if programFilters == 0 {
 		t.Fatal("expected at least one program permit filter")
+	}
+}
+
+func TestUnreadableFallbackOwnerBlocksClaimAndRepair(t *testing.T) {
+	user, err := windows.GetCurrentProcessToken().GetTokenUser()
+	if err != nil {
+		t.Fatal(err)
+	}
+	squat, err := squatEvent(testGuardName(t), "O:"+user.User.Sid.String()+"D:(A;;GA;;;WD)")
+	if err != nil {
+		t.Fatal(err)
+	}
+	owner, err := claimGuard()
+	if errors.Is(err, windows.ERROR_INVALID_OWNER) {
+		windows.CloseHandle(squat)
+		t.Skip("only an elevated helper can own the DNS guard")
+	}
+	if err != nil {
+		windows.CloseHandle(squat)
+		t.Fatal(err)
+	}
+	// Release the squatted primary so the primary name is free again while the
+	// fallback owner event is still held.
+	windows.CloseHandle(squat)
+
+	markerPath, err := guardOwnerFile()
+	if err != nil {
+		windows.CloseHandle(owner)
+		t.Fatal(err)
+	}
+	markerPtr, err := windows.UTF16PtrFromString(markerPath)
+	if err != nil {
+		windows.CloseHandle(owner)
+		t.Fatal(err)
+	}
+	// Open with shareMode = 0 so os.ReadFile hits ERROR_SHARING_VIOLATION.
+	locked, err := windows.CreateFile(markerPtr, windows.GENERIC_READ, 0, nil, windows.OPEN_EXISTING, windows.FILE_ATTRIBUTE_NORMAL, 0)
+	if err != nil {
+		windows.CloseHandle(owner)
+		t.Fatal(err)
+	}
+	released := 0
+	release := func() error { released++; return nil }
+	if !liveGuard() {
+		windows.CloseHandle(locked)
+		windows.CloseHandle(owner)
+		t.Fatal("elevated liveGuard returned false for unreadable fallback owner marker")
+	}
+	if second, claimErr := claimGuard(); claimErr == nil {
+		windows.CloseHandle(second)
+		windows.CloseHandle(locked)
+		windows.CloseHandle(owner)
+		t.Fatal("claimGuard granted a second claim while fallback owner marker was unreadable")
+	}
+	if clearErr := clearStaleGuard(release); clearErr == nil || released != 0 {
+		windows.CloseHandle(locked)
+		windows.CloseHandle(owner)
+		t.Fatalf("clearStaleGuard ran cleanup with unreadable fallback owner marker: err=%v released=%d", clearErr, released)
+	}
+	windows.CloseHandle(locked)
+	windows.CloseHandle(owner)
+	if clearErr := clearStaleGuard(release); clearErr != nil || released != 1 {
+		t.Fatalf("clearStaleGuard failed after fallback owner closed and marker became readable: err=%v released=%d", clearErr, released)
+	}
+}
+
+func TestReleaseGuardKeepsFallbackOwnerOnRouteCleanupFailure(t *testing.T) {
+	if !windows.GetCurrentProcessToken().IsElevated() {
+		t.Skip("only an elevated helper manages the admin-only .guard folder")
+	}
+	testGuardName(t)
+	guardDir, unlock, err := lockGuardOwner()
+	if err != nil {
+		t.Fatal(err)
+	}
+	fallback := guardOwnerName + "-" + strings.Repeat("a", 32)
+	if err := writeGuardOwnerFallback(guardDir, fallback); err != nil {
+		unlock()
+		t.Fatal(err)
+	}
+	unlock()
+
+	markerPath, err := guardOwnerFile()
+	if err != nil {
+		t.Fatal(err)
+	}
+	routeErr := errors.New("route_cleanup_failed")
+	if err := releaseGuardWith(func() error { return nil }, func() error { return routeErr }); !errors.Is(err, routeErr) {
+		t.Fatalf("got %v, want %v", err, routeErr)
+	}
+	if _, statErr := os.Stat(markerPath); statErr != nil {
+		t.Fatalf("fallback owner marker was deleted when route cleanup failed: %v", statErr)
+	}
+	if err := releaseGuardWith(func() error { return nil }, func() error { return nil }); err != nil {
+		t.Fatalf("releaseGuardWith failed on retry: %v", err)
+	}
+	if _, statErr := os.Stat(markerPath); !os.IsNotExist(statErr) {
+		t.Fatalf("fallback owner marker remained after cleanup succeeded: %v", statErr)
+	}
+}
+
+func TestGuardLockDirectoryUsesAdminOnlyACLAndBoundsWait(t *testing.T) {
+	if !windows.GetCurrentProcessToken().IsElevated() {
+		t.Skip("setting a protected SY/BA-only DACL requires elevation")
+	}
+	testGuardName(t)
+	prevTimeout := guardLockTimeout
+	guardLockTimeout = 80 * time.Millisecond
+	t.Cleanup(func() { guardLockTimeout = prevTimeout })
+
+	guardDir, unlock, err := lockGuardOwner()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer unlock()
+
+	for _, target := range []string{guardDir, filepath.Join(guardDir, ".dns-guard-lock")} {
+		sd, err := windows.GetNamedSecurityInfo(target, windows.SE_FILE_OBJECT, windows.DACL_SECURITY_INFORMATION)
+		if err != nil {
+			t.Fatal(err)
+		}
+		sddl := sd.String()
+		if strings.Contains(sddl, "BU") || strings.Contains(sddl, "S-1-5-32-545") {
+			t.Fatalf("%s DACL grants BUILTIN\\Users access: %s", target, sddl)
+		}
+		if !strings.Contains(sddl, "SY") || !strings.Contains(sddl, "BA") {
+			t.Fatalf("%s DACL missing SY or BA: %s", target, sddl)
+		}
+	}
+
+	started := time.Now()
+	_, _, lockErr := lockGuardOwner()
+	if !errors.Is(lockErr, errGuardLockTimeout) {
+		t.Fatalf("second lockGuardOwner returned %v, want %v", lockErr, errGuardLockTimeout)
+	}
+	if elapsed := time.Since(started); elapsed > 2*time.Second {
+		t.Fatalf("lockGuardOwner waited %v past bounded timeout", elapsed)
+	}
+}
+
+var (
+	advapi32Test            = windows.NewLazySystemDLL("advapi32.dll")
+	procGetEffectiveRights  = advapi32Test.NewProc("GetEffectiveRightsFromAclW")
+	procCreateRestrictedTok = advapi32Test.NewProc("CreateRestrictedToken")
+	procAccessCheck         = advapi32Test.NewProc("AccessCheck")
+)
+
+type genericMapping struct {
+	GenericRead    uint32
+	GenericWrite   uint32
+	GenericExecute uint32
+	GenericAll     uint32
+}
+
+type privilegeSet struct {
+	PrivilegeCount uint32
+	Control        uint32
+	Privilege      [1]windows.LUIDAndAttributes
+}
+
+func makeRestrictedNonAdminToken(t *testing.T) windows.Token {
+	t.Helper()
+	var current windows.Token
+	if err := windows.OpenProcessToken(windows.CurrentProcess(), windows.TOKEN_DUPLICATE|windows.TOKEN_QUERY|windows.TOKEN_ASSIGN_PRIMARY, &current); err != nil {
+		t.Fatal(err)
+	}
+	defer current.Close()
+	admins, err := windows.CreateWellKnownSid(windows.WinBuiltinAdministratorsSid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	disable := []windows.SIDAndAttributes{{Sid: admins}}
+	const disableMaxPrivilege = 1
+	var restricted windows.Token
+	ok, _, callErr := procCreateRestrictedTok.Call(
+		uintptr(current),
+		disableMaxPrivilege,
+		uintptr(len(disable)),
+		uintptr(unsafe.Pointer(&disable[0])),
+		0, 0, 0, 0,
+		uintptr(unsafe.Pointer(&restricted)),
+	)
+	if ok == 0 {
+		t.Fatalf("CreateRestrictedToken failed: %v", callErr)
+	}
+	runtime.KeepAlive(disable)
+	runtime.KeepAlive(admins)
+	return restricted
+}
+
+func accessCheckFWP(t *testing.T, dacl *windows.ACL, primary windows.Token) bool {
+	t.Helper()
+	sd, err := windows.NewSecurityDescriptor()
+	if err != nil {
+		t.Fatal(err)
+	}
+	sy, err := windows.CreateWellKnownSid(windows.WinLocalSystemSid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := sd.SetOwner(sy, false); err != nil {
+		t.Fatal(err)
+	}
+	if err := sd.SetGroup(sy, false); err != nil {
+		t.Fatal(err)
+	}
+	if err := sd.SetDACL(dacl, true, false); err != nil {
+		t.Fatal(err)
+	}
+	var imp windows.Token
+	if err := windows.DuplicateTokenEx(primary, windows.TOKEN_QUERY|windows.TOKEN_IMPERSONATE, nil,
+		windows.SecurityImpersonation, windows.TokenImpersonation, &imp); err != nil {
+		t.Fatal(err)
+	}
+	defer imp.Close()
+	mapping := genericMapping{GenericRead: 1, GenericWrite: 1, GenericExecute: 1, GenericAll: 1}
+	var privs privilegeSet
+	privLen := uint32(unsafe.Sizeof(privs))
+	var granted uint32
+	var status int32
+	const fwpActrlMatchFilter = 1
+	ok, _, callErr := procAccessCheck.Call(
+		uintptr(unsafe.Pointer(sd)),
+		uintptr(imp),
+		fwpActrlMatchFilter,
+		uintptr(unsafe.Pointer(&mapping)),
+		uintptr(unsafe.Pointer(&privs)),
+		uintptr(unsafe.Pointer(&privLen)),
+		uintptr(unsafe.Pointer(&granted)),
+		uintptr(unsafe.Pointer(&status)),
+	)
+	if ok == 0 {
+		t.Fatalf("AccessCheck failed: %v", callErr)
+	}
+	return status != 0 && granted&fwpActrlMatchFilter != 0
+}
+
+func TestGuardPermitUserSecurityDescriptorEnforcesElevatedAccess(t *testing.T) {
+	sd, _, err := guardPermitUserBlob()
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctrl, _, err := sd.Control()
+	if err != nil || ctrl&windows.SE_SELF_RELATIVE == 0 {
+		t.Fatalf("guardPermitUserBlob SD is not self-relative: ctrl=%x err=%v", ctrl, err)
+	}
+	dacl, defaulted, err := sd.DACL()
+	if err != nil || dacl == nil || defaulted {
+		t.Fatalf("guardPermitUserBlob DACL invalid: dacl=%v defaulted=%v err=%v", dacl, defaulted, err)
+	}
+	const fwpActrlMatchFilter = 1
+	for _, tc := range []struct {
+		name  string
+		sid   windows.WELL_KNOWN_SID_TYPE
+		allow bool
+	}{
+		{"SYSTEM", windows.WinLocalSystemSid, true},
+		{"Administrators", windows.WinBuiltinAdministratorsSid, true},
+		{"Users", windows.WinBuiltinUsersSid, false},
+		{"Everyone", windows.WinWorldSid, false},
+	} {
+		sid, err := windows.CreateWellKnownSid(tc.sid)
+		if err != nil {
+			t.Fatal(err)
+		}
+		trustee := windows.TRUSTEE{
+			TrusteeForm:  windows.TRUSTEE_IS_SID,
+			TrusteeType:  windows.TRUSTEE_IS_UNKNOWN,
+			TrusteeValue: windows.TrusteeValueFromSID(sid),
+		}
+		var mask uint32
+		ret, _, _ := procGetEffectiveRights.Call(uintptr(unsafe.Pointer(dacl)), uintptr(unsafe.Pointer(&trustee)), uintptr(unsafe.Pointer(&mask)))
+		if ret != 0 {
+			t.Fatalf("GetEffectiveRightsFromAclW(%s) failed: %v", tc.name, syscall.Errno(ret))
+		}
+		allowed := mask&fwpActrlMatchFilter != 0
+		if allowed != tc.allow {
+			t.Fatalf("%s effective FWP_ACTRL_MATCH_FILTER = %v (mask=0x%x), want %v", tc.name, allowed, mask, tc.allow)
+		}
+	}
+
+	restricted := makeRestrictedNonAdminToken(t)
+	defer restricted.Close()
+	if accessCheckFWP(t, dacl, restricted) {
+		t.Fatal("restricted non-admin token was permitted by guardPermitUserBlob DACL")
+	}
+	if windows.GetCurrentProcessToken().IsElevated() {
+		var current windows.Token
+		if err := windows.OpenProcessToken(windows.CurrentProcess(), windows.TOKEN_DUPLICATE|windows.TOKEN_QUERY, &current); err != nil {
+			t.Fatal(err)
+		}
+		defer current.Close()
+		if !accessCheckFWP(t, dacl, current) {
+			t.Fatal("elevated token was denied by guardPermitUserBlob DACL")
+		}
+	}
+}
+
+func TestWFPFilterAddAndEnforcementWithALEUserID(t *testing.T) {
+	if target := os.Getenv("ELARNI_WFP_DIAL_TARGET"); target != "" {
+		conn, err := net.DialTimeout("tcp4", target, 2*time.Second)
+		if err != nil {
+			os.Exit(2)
+		}
+		_ = conn.Close()
+		os.Exit(0)
+	}
+	if !windows.GetCurrentProcessToken().IsElevated() {
+		t.Skip("WFP filter submission requires elevation")
+	}
+	listener, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+	go func() {
+		for {
+			conn, err := listener.Accept()
+			if err != nil {
+				return
+			}
+			_ = conn.Close()
+		}
+	}()
+	port := uint16(listener.Addr().(*net.TCPAddr).Port)
+
+	// Use a dynamic WFP session so Windows removes the test sublayer and filters
+	// automatically when the session handle closes.
+	namePtr, _ := windows.UTF16PtrFromString("Elarni WFP ALE_USER_ID Test")
+	session := wfpSession{Display: wfpDisplay{Name: namePtr, Description: namePtr}, Flags: 1, Timeout: 5000}
+	var engine uintptr
+	if code, _, _ := wfpOpen.Call(0, 10, 0, uintptr(unsafe.Pointer(&session)), uintptr(unsafe.Pointer(&engine))); code != 0 {
+		t.Fatalf("FwpmEngineOpen0 failed: %v", syscall.Errno(code))
+	}
+	defer wfpClose.Call(engine)
+
+	executable, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	exePtr, _ := windows.UTF16PtrFromString(executable)
+	var appID *wfpBlob
+	if code, _, _ := wfpAppID.Call(uintptr(unsafe.Pointer(exePtr)), uintptr(unsafe.Pointer(&appID))); code != 0 {
+		t.Fatalf("FwpmGetAppIdFromFileName0 failed: %v", syscall.Errno(code))
+	}
+	defer wfpFree.Call(uintptr(unsafe.Pointer(&appID)))
+
+	userSD, userBlob, err := guardPermitUserBlob()
+	if err != nil {
+		t.Fatal(err)
+	}
+	testSublayerKey := wfpGUID("9e714f6e-6b4d-48c5-9f88-58c2a6b81c41")
+	display := wfpDisplay{Name: namePtr, Description: namePtr}
+	sublayer := wfpSublayer{Key: testSublayerKey, Display: display, Weight: 65534}
+	layerV4 := wfpGUID("c38d57d1-05a7-4c33-904f-7fbceee60e82")
+
+	if code, _, _ := wfpBegin.Call(engine, 0); code != 0 {
+		t.Fatalf("FwpmTransactionBegin0 failed: %v", syscall.Errno(code))
+	}
+	if code, _, _ := wfpAddSublayer.Call(engine, uintptr(unsafe.Pointer(&sublayer)), 0); code != 0 {
+		wfpAbort.Call(engine)
+		t.Fatalf("FwpmSubLayerAdd0 failed: %v", syscall.Errno(code))
+	}
+
+	var pin runtime.Pinner
+	pin.Pin(userSD)
+	pin.Pin(&userBlob)
+	defer pin.Unpin()
+
+	loopbackPrefix := netip.MustParsePrefix("127.0.0.1/32")
+	var blockV4 [2]uint32
+	var blockV6 wfpV6AddrMask
+	blockConds := guardFilterConditions(guardFilter{remote: loopbackPrefix}, new(uint64), nil, nil, &userBlob, &blockV4, &blockV6, &pin)
+	blockConds = append(blockConds,
+		wfpCondition{Field: wfpCondRemotePort, Value: wfpValue{Type: 2, Value: uintptr(port)}},
+		wfpCondition{Field: wfpCondProtocol, Value: wfpValue{Type: 1, Value: 6}},
+	)
+	blockFilter := wfpFilter{
+		Key: wfpGUID("9e714f6e-6b4d-48c5-9f88-58c2a6b81c42"), Display: display,
+		Layer: layerV4, Sublayer: testSublayerKey, Weight: wfpValue{Type: 1, Value: 1},
+		Count: uint32(len(blockConds)), Conditions: &blockConds[0], Action: wfpAction{Type: 0x1001},
+	}
+	if code, _, _ := wfpAddFilter.Call(engine, uintptr(unsafe.Pointer(&blockFilter)), 0, 0); code != 0 {
+		wfpAbort.Call(engine)
+		t.Fatalf("FwpmFilterAdd0(block) failed: %v", syscall.Errno(code))
+	}
+	runtime.KeepAlive(blockConds)
+
+	var permitV4 [2]uint32
+	var permitV6 wfpV6AddrMask
+	permitConds := guardFilterConditions(guardFilter{program: 1, remote: loopbackPrefix}, new(uint64), nil, []*wfpBlob{appID}, &userBlob, &permitV4, &permitV6, &pin)
+	permitConds = append(permitConds,
+		wfpCondition{Field: wfpCondRemotePort, Value: wfpValue{Type: 2, Value: uintptr(port)}},
+		wfpCondition{Field: wfpCondProtocol, Value: wfpValue{Type: 1, Value: 6}},
+	)
+	permitFilter := wfpFilter{
+		Key: wfpGUID("9e714f6e-6b4d-48c5-9f88-58c2a6b81c43"), Display: display,
+		Layer: layerV4, Sublayer: testSublayerKey, Weight: wfpValue{Type: 1, Value: 2},
+		Count: uint32(len(permitConds)), Conditions: &permitConds[0], Action: wfpAction{Type: 0x1002},
+	}
+	if code, _, _ := wfpAddFilter.Call(engine, uintptr(unsafe.Pointer(&permitFilter)), 0, 0); code != 0 {
+		wfpAbort.Call(engine)
+		t.Fatalf("FwpmFilterAdd0(permit with ALE_USER_ID) failed: %v", syscall.Errno(code))
+	}
+	runtime.KeepAlive(permitConds)
+
+	if code, _, _ := wfpCommit.Call(engine); code != 0 {
+		wfpAbort.Call(engine)
+		t.Fatalf("FwpmTransactionCommit0 failed: %v", syscall.Errno(code))
+	}
+
+	// Elevated helper process must match the ALE_APP_ID + ALE_USER_ID permit filter.
+	conn, err := net.DialTimeout("tcp4", listener.Addr().String(), 2*time.Second)
+	runtime.KeepAlive(appID)
+	runtime.KeepAlive(userSD)
+	if err != nil {
+		t.Fatalf("elevated helper was blocked by ALE_USER_ID permit filter: %v", err)
+	}
+	_ = conn.Close()
+
+	// Restricted non-admin child running the exact same binary must be blocked.
+	restricted := makeRestrictedNonAdminToken(t)
+	defer restricted.Close()
+	envEntries := append(os.Environ(), "ELARNI_WFP_DIAL_TARGET="+listener.Addr().String())
+	var envUTF16 []uint16
+	for _, entry := range envEntries {
+		encoded, err := windows.UTF16FromString(entry)
+		if err != nil {
+			t.Fatal(err)
+		}
+		envUTF16 = append(envUTF16, encoded...)
+	}
+	envUTF16 = append(envUTF16, 0)
+	cmdLine, err := windows.UTF16PtrFromString(windows.ComposeCommandLine([]string{executable, "-test.run=^TestWFPFilterAddAndEnforcementWithALEUserID$"}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	dirPtr, err := windows.UTF16PtrFromString(filepath.Dir(executable))
+	if err != nil {
+		t.Fatal(err)
+	}
+	startup := windows.StartupInfo{Cb: uint32(unsafe.Sizeof(windows.StartupInfo{}))}
+	var pi windows.ProcessInformation
+	if err := windows.CreateProcessAsUser(restricted, exePtr, cmdLine, nil, nil, false,
+		windows.CREATE_NO_WINDOW|windows.CREATE_UNICODE_ENVIRONMENT, &envUTF16[0], dirPtr, &startup, &pi); err != nil {
+		t.Fatalf("CreateProcessAsUser(restricted) failed: %v", err)
+	}
+	defer windows.CloseHandle(pi.Process)
+	windows.CloseHandle(pi.Thread)
+	if state, err := windows.WaitForSingleObject(pi.Process, 10_000); err != nil || state != windows.WAIT_OBJECT_0 {
+		_ = windows.TerminateProcess(pi.Process, 1)
+		t.Fatalf("restricted child did not exit cleanly: state=%v err=%v", state, err)
+	}
+	var exitCode uint32
+	if err := windows.GetExitCodeProcess(pi.Process, &exitCode); err != nil {
+		t.Fatal(err)
+	}
+	if exitCode != 2 {
+		t.Fatalf("unelevated restricted copy of the helper was NOT blocked by WFP (exit=%d, want 2)", exitCode)
 	}
 }
 

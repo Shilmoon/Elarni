@@ -3,6 +3,7 @@
 package update
 
 import (
+	"os"
 	"path/filepath"
 	"testing"
 )
@@ -50,5 +51,31 @@ func TestStageWithInvokesCallerHookOnWindows(t *testing.T) {
 	}
 	if calls != 4 {
 		t.Fatalf("asCaller called %d times, want 4", calls)
+	}
+}
+
+func TestStageRefusesSymlinkAndChecksDirectChildPathOnWindows(t *testing.T) {
+	if !isDirectChildFinalPath(`\\?\C:\`, `\\?\C:\Users`) {
+		t.Fatal("expected direct child of volume root to match")
+	}
+	if !isDirectChildFinalPath(`\\?\C:\Users`, `\\?\C:\Users\runneradmin`) {
+		t.Fatal("expected direct child to match")
+	}
+	if isDirectChildFinalPath(`\\?\C:\Users`, `\\?\C:\Users\a\b`) {
+		t.Fatal("nested path must not match direct child check")
+	}
+	if isDirectChildFinalPath(`\\?\C:\Users`, `\\?\C:\Windows\System32`) {
+		t.Fatal("redirected path on same drive must not match direct child check")
+	}
+
+	private := testKey(t)
+	source, _ := release(t, private, "0.7.0", []byte("package"))
+	link := filepath.Join(t.TempDir(), "link")
+	if err := os.Symlink(source, link); err != nil {
+		t.Skipf("symlink creation unavailable: %v", err)
+	}
+	target := filepath.Join(t.TempDir(), "protected")
+	if _, _, err := Stage(link, target, Deb, "0.6.1"); errorText(err) != "update_invalid" {
+		t.Fatalf("symlinked source directory returned %v, want update_invalid", err)
 	}
 }

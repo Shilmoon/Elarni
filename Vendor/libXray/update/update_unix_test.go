@@ -75,7 +75,16 @@ func TestStageRefusesFIFOAndDirectorySymlinks(t *testing.T) {
 				t.Fatal(err)
 			}
 		}
-		linkParent := filepath.Join(parent, "link")
+		// Place the symlink in a writable directory (mode&0o022 != 0) so
+		// trustedAncestorSymlink refuses it even if the test runner executes as root.
+		linkHolder := filepath.Join(parent, "writable")
+		if err := os.Mkdir(linkHolder, 0o775); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(linkHolder, 0o775); err != nil {
+			t.Fatal(err)
+		}
+		linkParent := filepath.Join(linkHolder, "link")
 		if err := os.Symlink(realDir, linkParent); err != nil {
 			t.Skipf("symlink unavailable: %v", err)
 		}

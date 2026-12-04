@@ -113,28 +113,45 @@ type shellExecuteInfo struct {
 	Process                           windows.Handle
 }
 
+func elevateWith(
+	pipe string,
+	ask func(serviceRequest) (serviceReply, error),
+	installHelper func() error,
+	runAs func(string) (windows.Handle, error),
+) (windows.Handle, error) {
+	// The VPN service, where an administrator allowed this account, starts the
+	// same helper without a prompt; busy is propagated so the broker cannot
+	// bypass the service's child cap via UAC.
+	start := serviceRequest{Action: "start", Pipe: pipe}
+	reply, err := ask(start)
+	if err != nil && err.Error() == "vpn_service_outdated" {
+		// It runs another build's helper. Pointing it at this one takes the prompt
+		// this connect asks for anyway, and later connects ask none.
+		if err := installHelper(); err != nil {
+			return 0, err
+		}
+		reply, err = ask(start)
+	}
+	if err == nil {
+		return windows.Handle(reply.Handle), nil
+	}
+	if err.Error() == "vpn_service_busy" {
+		return 0, err
+	}
+	return runAs(pipe)
+}
+
 func elevate(pipe string) (windows.Handle, error) {
 	helper, err := windowsHelper()
 	if err != nil {
 		return 0, err
 	}
-	// The VPN service, where an administrator allowed this account, starts the
-	// same helper without a prompt; anything else it says falls back to the prompt.
-	start := serviceRequest{Action: "start", Pipe: pipe}
-	reply, err := askVPNService(start)
-	if err != nil && err.Error() == "vpn_service_outdated" {
-		// It runs another build's helper. Pointing it at this one takes the prompt
-		// this connect asks for anyway, and later connects ask none.
-		if err := runElevated(helper, "--install-helper"); err != nil {
-			return 0, err
-		}
-		reply, err = askVPNService(start)
-	}
-	if err == nil {
-		return windows.Handle(reply.Handle), nil
-	}
-	// Only process identity crosses the command line; configuration uses the pipe.
-	return shellRunAs(helper, "--vpn-child "+pipe+" "+strconv.Itoa(os.Getpid()))
+	return elevateWith(pipe, askVPNService, func() error {
+		return runElevated(helper, "--install-helper")
+	}, func(pipe string) (windows.Handle, error) {
+		// Only process identity crosses the command line; configuration uses the pipe.
+		return shellRunAs(helper, "--vpn-child "+pipe+" "+strconv.Itoa(os.Getpid()))
+	})
 }
 
 func writeFrame(writer io.Writer, value any) error {
@@ -609,19 +626,15 @@ func platformMain() (bool, int) {
 		}
 		return true, 0
 	}
-	if (len(os.Args) == 3 || len(os.Args) == 4) && os.Args[1] == "--install-update" {
+	if len(os.Args) == 4 && os.Args[1] == "--install-update" {
 		if !windows.GetCurrentProcessToken().IsElevated() {
 			return true, 1
 		}
-		var caller uint32
-		if len(os.Args) == 4 {
-			pid, err := strconv.ParseUint(os.Args[3], 10, 32)
-			if err != nil || pid == 0 {
-				return true, 1
-			}
-			caller = uint32(pid)
+		pid, err := strconv.ParseUint(os.Args[3], 10, 32)
+		if err != nil || pid == 0 {
+			return true, 1
 		}
-		if installStagedUpdate(os.Args[2], caller) != nil {
+		if installStagedUpdate(os.Args[2], uint32(pid)) != nil {
 			return true, 1
 		}
 		return true, 0

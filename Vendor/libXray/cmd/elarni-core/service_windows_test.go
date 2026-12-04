@@ -439,3 +439,96 @@ func TestVPNServiceUserChangesKeepCanonicalSIDs(t *testing.T) {
 		}
 	}
 }
+
+func TestServiceLimiterStaleRollbackDoesNotEraseReusedSlot(t *testing.T) {
+	limiter := newServiceLimiter()
+	defer limiter.close()
+
+	// Unsignaled event simulates a running child (WaitForSingleObject == WAIT_TIMEOUT);
+	// signaling it simulates child exit (WAIT_OBJECT_0).
+	child1, err := windows.CreateEvent(nil, 1, 0, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer windows.CloseHandle(child1)
+	child2, err := windows.CreateEvent(nil, 1, 0, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer windows.CloseHandle(child2)
+
+	commit1, release1, ok := limiter.reserveUpdate()
+	if !ok {
+		t.Fatal("first reservation failed")
+	}
+	if err := commit1(child1); err != nil {
+		t.Fatal(err)
+	}
+	// Child 1 exits before request 1 discovers writeFrame failed.
+	if err := windows.SetEvent(child1); err != nil {
+		t.Fatal(err)
+	}
+
+	// Request 2 reuses the slot for a live replacement child.
+	commit2, release2, ok := limiter.reserveUpdate()
+	if !ok {
+		t.Fatal("second reservation failed after child1 exited")
+	}
+	if err := commit2(child2); err != nil {
+		t.Fatal(err)
+	}
+
+	// Request 1's late rollback must NOT close child2's watch handle or clear the slot.
+	release1()
+	if _, _, ok := limiter.reserveUpdate(); ok {
+		t.Fatal("stale rollback cleared an active replacement reservation")
+	}
+
+	// Once child2 exits (or release2 runs), the slot becomes available again.
+	release2()
+	_, release3, ok := limiter.reserveUpdate()
+	if !ok {
+		t.Fatal("slot remained stuck after replacement released")
+	}
+	release3()
+}
+
+func TestElevatePropagatesVPNServiceBusyWithoutUACFallback(t *testing.T) {
+	runAsCalls := 0
+	_, err := elevateWith(
+		testVPNPipe,
+		func(serviceRequest) (serviceReply, error) {
+			return serviceReply{}, errors.New("vpn_service_busy")
+		},
+		func() error {
+			t.Fatal("installHelper should not run on vpn_service_busy")
+			return nil
+		},
+		func(string) (windows.Handle, error) {
+			runAsCalls++
+			return 1, nil
+		},
+	)
+	if err == nil || err.Error() != "vpn_service_busy" {
+		t.Fatalf("got %v, want vpn_service_busy", err)
+	}
+	if runAsCalls != 0 {
+		t.Fatalf("runAs called %d times on vpn_service_busy, want 0", runAsCalls)
+	}
+
+	// When the service is unavailable, broker falls back to UAC as expected.
+	handle, err := elevateWith(
+		testVPNPipe,
+		func(serviceRequest) (serviceReply, error) {
+			return serviceReply{}, errVPNServiceUnavailable
+		},
+		func() error { return nil },
+		func(string) (windows.Handle, error) {
+			runAsCalls++
+			return 42, nil
+		},
+	)
+	if err != nil || handle != 42 || runAsCalls != 1 {
+		t.Fatalf("fallback failed: handle=%v err=%v runAsCalls=%d", handle, err, runAsCalls)
+	}
+}

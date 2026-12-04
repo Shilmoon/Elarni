@@ -4,7 +4,8 @@ extension _ProxyRuntime on DesktopProxy {
   // [listsMissing]: the routing profile still lacks a list Connect could not
   // download, which the window hears once the connection is up.
   Future<CatalogMap> _connect({bool listsMissing = false}) async {
-    if (_operation != null ||
+    if (_updateReserved ||
+        _operation != null ||
         !{'disconnected', 'prepared', 'failed'}.contains(_state))
       throw desktopError('busy');
     final done = _operation = Completer<void>(), generation = _generation;

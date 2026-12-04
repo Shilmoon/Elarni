@@ -741,6 +741,138 @@ void main() {
       );
       await expectLater(linux.read(), throwsA(isA<OSError>()));
     });
+
+    test(
+      'mid-restore GNOME key failure writes non-mode keys before mode, retains backup, and finishes on retry',
+      () async {
+        final gsettings = <String, String>{
+          'org.gnome.system.proxy mode': "'none'",
+          'org.gnome.system.proxy ignore-hosts': "['localhost']",
+          'org.gnome.system.proxy.http host': "'corp.example'",
+          'org.gnome.system.proxy.http port': '8080',
+          'org.gnome.system.proxy.https host': "'corp.example'",
+          'org.gnome.system.proxy.https port': '8080',
+          'org.gnome.system.proxy.socks host': "''",
+          'org.gnome.system.proxy.socks port': '0',
+        };
+        final writeLog = <String>[];
+        var failHttpsPort = false;
+        final linux = LinuxSystemProxy(
+          const {'XDG_CURRENT_DESKTOP': 'GNOME'},
+          run: (command, args) async {
+            if (command == 'gsettings' && args[0] == 'get') {
+              return ProcessResult(0, 0, gsettings['${args[1]} ${args[2]}']!, '');
+            }
+            if (command == 'gsettings' && args[0] == 'set') {
+              final fullKey = '${args[1]} ${args[2]}';
+              writeLog.add(fullKey);
+              if (failHttpsPort && fullKey == 'org.gnome.system.proxy.https port') {
+                return ProcessResult(0, 1, '', 'transient dconf error');
+              }
+              gsettings[fullKey] = args[3];
+              return ProcessResult(0, 0, '', '');
+            }
+            return ProcessResult(0, 1, '', 'unexpected $command');
+          },
+        );
+        final backupFile = File('${temporary.path}/gnome-partial.json');
+        final partialSession = SystemProxySession(linux, backupFile);
+        expect(await partialSession.sync(10891), isNull);
+        writeLog.clear();
+
+        // Fail mid-restore on https port: mode must NOT have been flipped yet,
+        // and the backup must stay with remaining keys recorded.
+        failHttpsPort = true;
+        expect(await partialSession.release(), 'system_proxy_restore_failed');
+        expect(writeLog, isNot(contains('org.gnome.system.proxy mode')));
+        expect(gsettings['org.gnome.system.proxy mode'], "'manual'");
+        expect(await backupFile.exists(), isTrue);
+
+        // Retry finishes the remaining keys (ending with mode) and deletes backup.
+        failHttpsPort = false;
+        writeLog.clear();
+        expect(await partialSession.release(), isNull);
+        expect(writeLog.last, 'org.gnome.system.proxy mode');
+        expect(gsettings['org.gnome.system.proxy mode'], "'none'");
+        expect(gsettings['org.gnome.system.proxy.https port'], '8080');
+        expect(gsettings['org.gnome.system.proxy.http host'], "'corp.example'");
+        expect(await backupFile.exists(), isFalse);
+      },
+    );
+
+    test(
+      'failed KDE dbus-send reload after kioslaverc restore retains backup and completes reload on retry',
+      () async {
+        final gsettings = <String, String>{
+          'org.gnome.system.proxy mode': "'none'",
+          'org.gnome.system.proxy ignore-hosts': "['localhost']",
+          'org.gnome.system.proxy.http host': "''",
+          'org.gnome.system.proxy.http port': '0',
+          'org.gnome.system.proxy.https host': "''",
+          'org.gnome.system.proxy.https port': '0',
+          'org.gnome.system.proxy.socks host': "''",
+          'org.gnome.system.proxy.socks port': '0',
+        };
+        final kioslaverc = <String, String>{
+          'ProxyType': '0',
+          'httpProxy': '',
+          'httpsProxy': '',
+          'socksProxy': '',
+          'NoProxyFor': 'localhost',
+        };
+        var failReload = false;
+        var reloadAttempts = 0;
+        final kdeWrites = <String>[];
+        final plasma = LinuxSystemProxy(
+          const {'XDG_CURRENT_DESKTOP': 'KDE', 'KDE_SESSION_VERSION': '6'},
+          run: (command, args) async {
+            if (command == 'gsettings' && args[0] == 'get') {
+              return ProcessResult(0, 0, gsettings['${args[1]} ${args[2]}']!, '');
+            }
+            if (command == 'gsettings' && args[0] == 'set') {
+              gsettings['${args[1]} ${args[2]}'] = args[3];
+              return ProcessResult(0, 0, '', '');
+            }
+            if (command == 'kreadconfig6') {
+              return ProcessResult(0, 0, kioslaverc[args[5]] ?? '', '');
+            }
+            if (command == 'kwriteconfig6') {
+              kdeWrites.add(args[5]);
+              kioslaverc[args[5]] = args[6];
+              return ProcessResult(0, 0, '', '');
+            }
+            if (command == 'dbus-send') {
+              reloadAttempts++;
+              if (failReload) return ProcessResult(0, 1, '', 'dbus unavailable');
+              return ProcessResult(0, 0, '', '');
+            }
+            return ProcessResult(0, 1, '', 'unexpected $command');
+          },
+        );
+        final backupFile = File('${temporary.path}/kde-reload.json');
+        final plasmaSession = SystemProxySession(plasma, backupFile);
+        expect(await plasmaSession.sync(10891), isNull);
+        kdeWrites.clear();
+        reloadAttempts = 0;
+
+        // kioslaverc keys succeed (including ProxyType=0), then dbus-send fails.
+        failReload = true;
+        expect(await plasmaSession.release(), 'system_proxy_restore_failed');
+        expect(kdeWrites.last, 'ProxyType');
+        expect(kioslaverc['ProxyType'], '0');
+        expect(reloadAttempts, 1);
+        expect(await backupFile.exists(), isTrue);
+
+        // Retry must STILL send the pending KDE reload signal even though
+        // ProxyType is already 0, and then delete the backup.
+        failReload = false;
+        kdeWrites.clear();
+        expect(await plasmaSession.release(), isNull);
+        expect(kdeWrites, isEmpty);
+        expect(reloadAttempts, 2);
+        expect(await backupFile.exists(), isFalse);
+      },
+    );
   });
 
   test('Windows: a change is a field Elarni set that differs', () {

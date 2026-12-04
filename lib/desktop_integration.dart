@@ -482,9 +482,20 @@ final class DesktopIntegration extends ChangeNotifier {
     var assets = const <UpdateAsset>[];
     var read = false;
     try {
-      final body = await updateFeedFetch(
-        Uri.parse(feed),
-      ).timeout(const Duration(seconds: 30));
+      String? proxy;
+      if (updateControl != null) {
+        try {
+          proxy = await updateControl!.fetchProxy();
+        } on Object {
+          proxy = null;
+        }
+      }
+      final body = await (updateFeedFetchWithProxy != null
+              ? updateFeedFetchWithProxy!(Uri.parse(feed), proxy: proxy)
+              : identical(updateFeedFetch, fetchUpdateFeed)
+              ? fetchUpdateFeed(Uri.parse(feed), proxy: proxy)
+              : updateFeedFetch(Uri.parse(feed)))
+          .timeout(const Duration(seconds: 30));
       final update = parseUpdateFeed(body);
       read = update != null;
       if (update != null &&
@@ -699,15 +710,45 @@ final class DesktopIntegration extends ChangeNotifier {
       return;
     }
     if (_closed || updateStage != UpdateStage.ready) return;
-    if (silentStart && !await _canInstallAtStart()) return;
-    if (markAttempted != null) {
-      // Saved before the installer runs: an installer that dies must not make
-      // every start exit.
-      if (!await _store(updateAttempted: markAttempted)) return;
+    var reserved = false;
+    Future<void> releaseReservation() async {
+      if (!reserved) return;
+      reserved = false;
+      try {
+        await control.releaseIdleUpdate();
+      } on Object {
+        // Best-effort cleanup if the backend is already closing.
+      }
+    }
+
+    if (silentStart) {
+      if (!await _canInstallAtStart()) return;
+      try {
+        reserved = await control.reserveIdleUpdate();
+      } on Object {
+        return;
+      }
+      if (!reserved) return;
       if (_closed ||
           updateStage != UpdateStage.ready ||
-          (silentStart && !await _canInstallAtStart()))
+          reconnectAfterUpdate ||
+          _connectPending ||
+          canAutoInstall?.call() == false) {
+        await releaseReservation();
         return;
+      }
+    }
+    if (markAttempted != null) {
+      // Saved only after acquiring the silent-install reservation, so a
+      // concurrent Connect cannot race ahead and leave updateAttempted burned.
+      if (!await _store(updateAttempted: markAttempted)) {
+        await releaseReservation();
+        return;
+      }
+      if (_closed || updateStage != UpdateStage.ready) {
+        await releaseReservation();
+        return;
+      }
     }
     updateStage = UpdateStage.installing;
     notifyListeners();
@@ -719,12 +760,18 @@ final class DesktopIntegration extends ChangeNotifier {
     } on Object catch (error) {
       failure = error;
     }
-    if (_closed) return;
+    if (_closed) {
+      if (reply?['exit'] != true) await releaseReservation();
+      return;
+    }
     if (reply?['exit'] == true) {
       // A helper installs once this process is gone and starts the new build.
+      // Keep the reservation held until quit disposes the proxy so no late
+      // Connect can start before exit.
       await onQuit?.call(restart: false);
       return;
     }
+    await releaseReservation();
     if (reply?['restart'] == true) {
       updateStage = UpdateStage.installed;
       notifyListeners();

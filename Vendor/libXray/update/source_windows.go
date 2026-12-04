@@ -6,7 +6,9 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
+	"unsafe"
 
 	"golang.org/x/sys/windows"
 )
@@ -67,79 +69,124 @@ func openSourceDir(source string, asCaller func(func() error) error) (*sourceDir
 	return dir, nil
 }
 
-// openSourceDirDirect verifies every ancestor component and the source
-// directory itself with FILE_FLAG_OPEN_REPARSE_POINT and GetFinalPathNameByHandleW
-// so junctions, symlinks, volume mount points and NT object-manager redirects
-// cannot redirect privileged reads.
+func ntOpenRelative(parent windows.Handle, name string, access, share, options uint32) (windows.Handle, error) {
+	if name == "" || name == "." || name == ".." || strings.ContainsAny(name, `\/:?*`+"\x00") {
+		return 0, errInvalid
+	}
+	objName, err := windows.NewNTUnicodeString(name)
+	if err != nil {
+		return 0, errInvalid
+	}
+	oa := &windows.OBJECT_ATTRIBUTES{
+		Length:        uint32(unsafe.Sizeof(windows.OBJECT_ATTRIBUTES{})),
+		RootDirectory: parent,
+		ObjectName:    objName,
+		Attributes:    windows.OBJ_CASE_INSENSITIVE,
+	}
+	var handle windows.Handle
+	var iosb windows.IO_STATUS_BLOCK
+	err = windows.NtCreateFile(&handle, access, oa, &iosb, nil, 0, share, windows.FILE_OPEN, options, 0, 0)
+	runtime.KeepAlive(objName)
+	runtime.KeepAlive(oa)
+	if err != nil {
+		if errors.Is(err, windows.STATUS_OBJECT_NAME_NOT_FOUND) || errors.Is(err, windows.STATUS_OBJECT_PATH_NOT_FOUND) {
+			return 0, errMissing
+		}
+		return 0, errInvalid
+	}
+	return handle, nil
+}
+
+func isDirectChildFinalPath(parentFinal, childFinal string) bool {
+	prefix := parentFinal
+	if !strings.HasSuffix(prefix, `\`) {
+		prefix += `\`
+	}
+	if len(childFinal) <= len(prefix) || !strings.EqualFold(childFinal[:len(prefix)], prefix) {
+		return false
+	}
+	leaf := childFinal[len(prefix):]
+	return leaf != "" && !strings.ContainsAny(leaf, `\/`)
+}
+
+// openSourceDirDirect walks source strictly relative to retained directory
+// handles using NtCreateFile with RootDirectory and FILE_OPEN_REPARSE_POINT,
+// checking every component for reparse points and verifying direct-child final
+// paths on the fixed local volume so renamed ancestors, junctions, symlinks,
+// volume mount points, and SUBST drive aliases cannot redirect reads.
 func openSourceDirDirect(source string) (*sourceDir, error) {
 	parts := strings.Split(source[3:], `\`)
 	if len(parts) == 0 {
 		return nil, errInvalid
 	}
 	const shareAll = windows.FILE_SHARE_READ | windows.FILE_SHARE_WRITE | windows.FILE_SHARE_DELETE
-	current := source[:2]
-	var dirHandle windows.Handle
+	rootExpected := `\\?\` + source[:3]
+	rootPtr, err := windows.UTF16PtrFromString(rootExpected)
+	if err != nil {
+		return nil, errInvalid
+	}
+	current, err := windows.CreateFile(rootPtr,
+		windows.FILE_READ_ATTRIBUTES|windows.FILE_TRAVERSE|windows.SYNCHRONIZE,
+		shareAll, nil, windows.OPEN_EXISTING,
+		windows.FILE_FLAG_BACKUP_SEMANTICS|windows.FILE_FLAG_OPEN_REPARSE_POINT, 0)
+	if err != nil {
+		return nil, errInvalid
+	}
+	var rootInfo windows.ByHandleFileInformation
+	if err := windows.GetFileInformationByHandle(current, &rootInfo); err != nil ||
+		rootInfo.FileAttributes&windows.FILE_ATTRIBUTE_DIRECTORY == 0 ||
+		rootInfo.FileAttributes&windows.FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+		windows.CloseHandle(current)
+		return nil, errInvalid
+	}
+	currentFinal, err := finalPathByHandle(current)
+	if err != nil || !isFixedLocalExtendedRoot(currentFinal) || !strings.EqualFold(currentFinal, rootExpected) {
+		windows.CloseHandle(current)
+		return nil, errInvalid
+	}
 	for index, part := range parts {
-		if part == "" || part == "." || part == ".." {
-			return nil, errInvalid
-		}
-		current += `\` + part
 		leaf := index == len(parts)-1
-		access := uint32(windows.FILE_READ_ATTRIBUTES | windows.SYNCHRONIZE)
+		access := uint32(windows.FILE_READ_ATTRIBUTES | windows.FILE_TRAVERSE | windows.SYNCHRONIZE)
 		if leaf {
 			access |= windows.FILE_LIST_DIRECTORY
 		}
-		pathPtr, err := windows.UTF16PtrFromString(`\\?\` + current)
+		options := uint32(windows.FILE_DIRECTORY_FILE | windows.FILE_SYNCHRONOUS_IO_NONALERT | windows.FILE_OPEN_REPARSE_POINT)
+		child, err := ntOpenRelative(current, part, access, shareAll, options)
 		if err != nil {
-			return nil, errInvalid
-		}
-		handle, err := windows.CreateFile(pathPtr, access, shareAll, nil, windows.OPEN_EXISTING,
-			windows.FILE_FLAG_BACKUP_SEMANTICS|windows.FILE_FLAG_OPEN_REPARSE_POINT, 0)
-		if err != nil {
-			if errors.Is(err, windows.ERROR_FILE_NOT_FOUND) || errors.Is(err, windows.ERROR_PATH_NOT_FOUND) {
-				return nil, errMissing
-			}
-			return nil, errInvalid
+			windows.CloseHandle(current)
+			return nil, err
 		}
 		var info windows.ByHandleFileInformation
-		if err := windows.GetFileInformationByHandle(handle, &info); err != nil ||
+		if err := windows.GetFileInformationByHandle(child, &info); err != nil ||
 			info.FileAttributes&windows.FILE_ATTRIBUTE_DIRECTORY == 0 ||
 			info.FileAttributes&windows.FILE_ATTRIBUTE_REPARSE_POINT != 0 {
-			windows.CloseHandle(handle)
+			windows.CloseHandle(child)
+			windows.CloseHandle(current)
 			return nil, errInvalid
 		}
-		if leaf {
-			dirHandle = handle
-		} else {
-			windows.CloseHandle(handle)
+		childFinal, err := finalPathByHandle(child)
+		if err != nil || !isFixedLocalExtendedPath(childFinal) || !isDirectChildFinalPath(currentFinal, childFinal) {
+			windows.CloseHandle(child)
+			windows.CloseHandle(current)
+			return nil, errInvalid
 		}
+		windows.CloseHandle(current)
+		current = child
+		currentFinal = childFinal
 	}
-	final, err := finalPathByHandle(dirHandle)
-	if err != nil || !isFixedLocalExtendedPath(final) || !strings.EqualFold(final[4:6], source[:2]) {
-		windows.CloseHandle(dirHandle)
-		return nil, errInvalid
-	}
-	return &sourceDir{handle: dirHandle, finalPath: strings.TrimRight(final[4:], `\`)}, nil
+	return &sourceDir{handle: current, finalPath: strings.TrimRight(currentFinal[4:], `\`)}, nil
 }
 
 func (d *sourceDir) openRegular(name string, limit int64, asCaller func(func() error) error) (*os.File, error) {
-	if name == "" || name == "." || name == ".." || strings.ContainsAny(name, `\/:`+"\x00") {
+	if name == "" || name == "." || name == ".." || strings.ContainsAny(name, `\/:?*`+"\x00") {
 		return nil, errInvalid
 	}
 	var file *os.File
 	open := func() error {
-		expected := `\\?\` + d.finalPath + `\` + name
-		pathPtr, err := windows.UTF16PtrFromString(expected)
+		const options = windows.FILE_NON_DIRECTORY_FILE | windows.FILE_SYNCHRONOUS_IO_NONALERT | windows.FILE_OPEN_REPARSE_POINT
+		handle, err := ntOpenRelative(d.handle, name, windows.FILE_GENERIC_READ|windows.SYNCHRONIZE, windows.FILE_SHARE_READ, options)
 		if err != nil {
-			return errInvalid
-		}
-		handle, err := windows.CreateFile(pathPtr, windows.GENERIC_READ, windows.FILE_SHARE_READ, nil, windows.OPEN_EXISTING,
-			windows.FILE_FLAG_OPEN_REPARSE_POINT, 0)
-		if err != nil {
-			if errors.Is(err, windows.ERROR_FILE_NOT_FOUND) || errors.Is(err, windows.ERROR_PATH_NOT_FOUND) {
-				return errMissing
-			}
-			return errInvalid
+			return err
 		}
 		fileType, err := windows.GetFileType(handle)
 		if err != nil || fileType != windows.FILE_TYPE_DISK {
@@ -157,8 +204,9 @@ func (d *sourceDir) openRegular(name string, limit int64, asCaller func(func() e
 			windows.CloseHandle(handle)
 			return errInvalid
 		}
+		expected := `\\?\` + d.finalPath + `\` + name
 		final, err := finalPathByHandle(handle)
-		if err != nil || !strings.EqualFold(final, expected) {
+		if err != nil || !isFixedLocalExtendedPath(final) || !strings.EqualFold(final, expected) {
 			windows.CloseHandle(handle)
 			return errInvalid
 		}
@@ -197,8 +245,8 @@ func finalPathByHandle(handle windows.Handle) (string, error) {
 	}
 }
 
-func isFixedLocalExtendedPath(path string) bool {
-	if !strings.HasPrefix(path, `\\?\`) || len(path) < 8 {
+func isFixedLocalExtendedRoot(path string) bool {
+	if len(path) != 7 || !strings.HasPrefix(path, `\\?\`) {
 		return false
 	}
 	drive := path[4]
@@ -210,4 +258,11 @@ func isFixedLocalExtendedPath(path string) bool {
 		return false
 	}
 	return windows.GetDriveType(root) == windows.DRIVE_FIXED
+}
+
+func isFixedLocalExtendedPath(path string) bool {
+	if !strings.HasPrefix(path, `\\?\`) || len(path) < 8 {
+		return false
+	}
+	return isFixedLocalExtendedRoot(path[:7])
 }
