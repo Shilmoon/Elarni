@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	goerrors "errors"
+	"io"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -48,15 +49,30 @@ func (*echoDispatcher) DispatchLink(context.Context, net.Destination, *transport
 // testCarrier is one connection to the mux server; a silent one drops everything both ways, as a path a
 // network change left behind.
 type testCarrier struct {
-	silent atomic.Bool
-	closed chan struct{}
+	silent     atomic.Bool
+	holdUpload atomic.Pointer[uploadGate]
+	closed     chan struct{}
+}
+
+type uploadGate struct {
+	paused  chan struct{}
+	release chan struct{}
+	once    sync.Once
 }
 
 func (c *testCarrier) relay(from buf.Reader, to buf.Writer) {
 	for {
+		if g := c.holdUpload.Load(); g != nil {
+			g.once.Do(func() { close(g.paused) })
+			<-g.release
+		}
 		mb, err := from.ReadMultiBuffer()
 		if err != nil {
-			common.Interrupt(to)
+			if goerrors.Is(err, io.EOF) {
+				common.Close(to)
+			} else {
+				common.Interrupt(to)
+			}
 			return
 		}
 		if c.silent.Load() {
@@ -72,10 +88,11 @@ func (c *testCarrier) relay(from buf.Reader, to buf.Writer) {
 
 // testServer is an outbound whose every Process is a new connection to an echoing mux server.
 type testServer struct {
-	open     atomic.Int32 // connections whose Process has not returned
-	mu       sync.Mutex
-	carriers []*testCarrier
-	sessions echoDispatcher // its ends, when made, gets the server's side of the first sessions
+	open       atomic.Int32 // connections whose Process has not returned
+	mu         sync.Mutex
+	carriers   []*testCarrier
+	sessions   echoDispatcher     // its ends, when made, gets the server's side of the first sessions
+	dispatcher routing.Dispatcher // optional override for sessions
 }
 
 func (s *testServer) Process(ctx context.Context, link *transport.Link, _ internet.Dialer) error {
@@ -90,18 +107,45 @@ func (s *testServer) Process(ctx context.Context, link *transport.Link, _ intern
 	}()
 	upReader, upWriter := pipe.New(pipe.WithoutSizeLimit())
 	downReader, downWriter := pipe.New(pipe.WithoutSizeLimit())
-	server, err := NewServerWorker(context.Background(), &s.sessions, &transport.Link{Reader: upReader, Writer: downWriter})
+	dispatcher := s.dispatcher
+	if dispatcher == nil {
+		dispatcher = &s.sessions
+	}
+	server, err := NewServerWorker(context.Background(), dispatcher, &transport.Link{Reader: upReader, Writer: downWriter})
 	if err != nil {
 		return err
 	}
 	defer server.Close()
-	// A connection ends both ways at once.
+	// A connection ends both ways at once. Wait for the server worker to drain upWriter on EOF.
 	go func() {
 		c.relay(link.Reader, upWriter)
+		<-server.WaitClosed()
 		downReader.Interrupt()
 	}()
-	c.relay(downReader, link.Writer)
+	c.relayDown(downReader, link.Writer)
 	return nil
+}
+
+func (c *testCarrier) relayDown(from buf.Reader, to buf.Writer) {
+	for {
+		mb, err := from.ReadMultiBuffer()
+		if err != nil {
+			if goerrors.Is(err, io.EOF) {
+				common.Close(to)
+			} else {
+				common.Interrupt(to)
+			}
+			return
+		}
+		if c.silent.Load() {
+			buf.ReleaseMulti(mb)
+			continue
+		}
+		if err := to.WriteMultiBuffer(mb); err != nil {
+			common.Interrupt(from)
+			return
+		}
+	}
 }
 
 func (s *testServer) carrier(t *testing.T, i int) *testCarrier {
@@ -424,5 +468,128 @@ func TestPathChangeBurstLeavesNoIdleConnections(t *testing.T) {
 	picker.access.Unlock()
 	if n > 2 {
 		t.Fatalf("the picker keeps %d workers, want at most 2", n)
+	}
+}
+
+// uploadSink records every byte received by the server-side destination and the error that ended it.
+type uploadSink struct {
+	started chan struct{}
+	done    chan uploadResult
+}
+
+type uploadResult struct {
+	data []byte
+	err  error
+}
+
+func (*uploadSink) Type() interface{} { return routing.DispatcherType() }
+func (*uploadSink) Start() error      { return nil }
+func (*uploadSink) Close() error      { return nil }
+func (d *uploadSink) Dispatch(context.Context, net.Destination) (*transport.Link, error) {
+	upR, upW := pipe.New(pipe.WithoutSizeLimit())
+	downR, downW := pipe.New(pipe.WithoutSizeLimit())
+	select {
+	case d.started <- struct{}{}:
+	default:
+	}
+	go func() {
+		var got []byte
+		for {
+			mb, err := upR.ReadMultiBuffer()
+			for _, b := range mb {
+				got = append(got, b.Bytes()...)
+			}
+			buf.ReleaseMulti(mb)
+			if err != nil {
+				common.Close(downW)
+				d.done <- uploadResult{data: got, err: err}
+				return
+			}
+		}
+	}()
+	return &transport.Link{Reader: downR, Writer: upW}, nil
+}
+
+func (*uploadSink) DispatchLink(context.Context, net.Destination, *transport.Link) error {
+	return goerrors.New("not used")
+}
+
+// When the last session of a retired worker finishes uploading and closes, its final bytes and End frame
+// buffered in the uplink pipe still reach the server cleanly instead of being discarded by Interrupt.
+func TestDrainedRetiredWorkerDeliversBufferedUpload(t *testing.T) {
+	sink := &uploadSink{
+		started: make(chan struct{}, 1),
+		done:    make(chan uploadResult, 1),
+	}
+	server := &testServer{dispatcher: sink}
+	m, picker := dialingManager(server)
+	s := openSession(t, m)
+
+	prefix := []byte("hello-")
+	if err := s.upload.WriteMultiBuffer(buf.MultiBuffer{buf.FromBytes(prefix)}); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-sink.started:
+	case <-time.After(replyWait):
+		t.Fatal("server session did not start")
+	}
+
+	picker.access.Lock()
+	old := picker.workers[0]
+	picker.access.Unlock()
+	carrier := server.carrier(t, 0)
+
+	// Retire the worker, then hold the carrier's uplink reader so the final upload and End frame sit
+	// buffered in the 64 KB uplink pipe when the worker drains and closes.
+	internet.SocketPathChanged()
+	gate := &uploadGate{paused: make(chan struct{}), release: make(chan struct{})}
+	carrier.holdUpload.Store(gate)
+	// Send one byte to advance relay out of ReadMultiBuffer and onto gate.release.
+	trigger := []byte("!")
+	if err := s.upload.WriteMultiBuffer(buf.MultiBuffer{buf.FromBytes(trigger)}); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-gate.paused:
+	case <-time.After(replyWait):
+		t.Fatal("carrier did not pause before final upload")
+	}
+
+	tail := bytes.Repeat([]byte("abcdefgh"), 4*1024) // 32 KB (< 64 KB uplink pipe)
+	if err := s.upload.WriteMultiBuffer(buf.MultiBuffer{buf.FromBytes(tail)}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.upload.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	// Wait until the worker has drained and closed the uplink while the carrier is still paused.
+	select {
+	case <-old.WaitClosed():
+	case <-time.After(replyWait):
+		t.Fatal("retired worker did not close after its last session ended")
+	}
+
+	// Release the carrier: all buffered bytes and the End frame must still reach the server.
+	close(gate.release)
+
+	select {
+	case res := <-sink.done:
+		if !goerrors.Is(res.err, io.EOF) {
+			t.Fatalf("server upload ended with %v, want clean io.EOF", res.err)
+		}
+		want := append(append(append([]byte(nil), prefix...), trigger...), tail...)
+		if !bytes.Equal(res.data, want) {
+			t.Fatalf("server received %d bytes, want %d", len(res.data), len(want))
+		}
+	case <-time.After(replyWait):
+		t.Fatal("server never received the drained upload")
+	}
+
+	select {
+	case <-carrier.closed:
+	case <-time.After(replyWait):
+		t.Fatal("carrier stayed open after drained upload completed")
 	}
 }

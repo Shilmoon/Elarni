@@ -193,6 +193,7 @@ func (f *DialingWorkerFactory) Create() (*ClientWorker, error) {
 		ctx := session.ContextWithOutbounds(context.Background(), outbounds)
 		ctx, cancel := context.WithCancel(ctx)
 
+		defer common.Close(downlinkWriter)
 		if errP := p.Process(ctx, &transport.Link{Reader: uplinkReader, Writer: downlinkWriter}, d); errP != nil {
 			errC := errors.Cause(errP)
 			if !(goerrors.Is(errC, io.EOF) || goerrors.Is(errC, io.ErrClosedPipe) || goerrors.Is(errC, context.Canceled)) {
@@ -265,6 +266,13 @@ func (m *ClientWorker) Close() error {
 	return m.done.Close()
 }
 
+func (m *ClientWorker) carrierWriter() buf.Writer {
+	if w, ok := m.link.Writer.(*MutexWriter); ok {
+		return w.Writer
+	}
+	return m.link.Writer
+}
+
 func (m *ClientWorker) monitor() {
 	defer m.timer.Stop()
 
@@ -278,19 +286,17 @@ func (m *ClientWorker) monitor() {
 			m.sessionManager.Interrupt()
 			// Elarni: MutexWriter passes on only writes; the carrier below it is interrupted, so that the
 			// outbound ends the connection now rather than at its idle timeout.
-			if w, ok := m.link.Writer.(*MutexWriter); ok {
-				common.Interrupt(w.Writer)
-			} else {
-				common.Interrupt(m.link.Writer)
-			}
+			common.Interrupt(m.carrierWriter())
 			common.Interrupt(m.link.Reader)
 			return
 		case <-drained:
-			// Elarni: retired by a network change, and its last session ended: the carrier ends now
-			drained = nil
+			// Elarni: retired by a network change, and its last session ended. Close the uplink rather
+			// than interrupting it so frames still buffered in the pipe reach the server before EOF.
 			common.Must(m.done.Close())
+			common.Close(m.carrierWriter())
+			return
 		case <-m.timer.C:
-			if m.sessionManager.CloseIfNoSessionAndIdle(checkSize, checkCount) {
+			if !m.sessionManager.drained.Done() && m.sessionManager.CloseIfNoSessionAndIdle(checkSize, checkCount) {
 				common.Must(m.done.Close())
 			}
 		}
