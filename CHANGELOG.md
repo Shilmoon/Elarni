@@ -6,6 +6,11 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
 
 ### Changed
 
+- For contributors: desktop Routing Overview (`lib/routing_overview.dart`, `lib/elarni_app.dart`)
+  now reads rules, overlaps, DNS, picker rule counts, and site/address checks asynchronously
+  through an app-lifetime `RoutingExplainClient` and `LatestRequest` using `elarni-domain` DTOs
+  (dropping `ProfileListsLoader`, `ListEntries`, `GeodataSource`, `checkRoute`, and `findOverlaps`
+  from the overview page, with graceful `checkReading`/`checkUnreadable` degradation).
 - For contributors: desktop gains `RoutingExplainClient` (32-entry LRU cache with synchronous
   `peek*`, in-flight deduplication, single-flight FIFO serialization, and `invalid_routing`-only
   error caching), `LatestRequest<V>` (settle debounce, parked latest-wins, generation/key guards),

@@ -1989,6 +1989,7 @@ extension _HomeEditors on _ElarniHomeState {
                                           id,
                                           file: file['name'] as String,
                                         ),
+                                    clearExplain: true,
                                   );
                                   update(() {});
                                   await result;

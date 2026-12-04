@@ -1,28 +1,26 @@
+import 'dart:async';
 import 'dart:convert';
-import 'dart:io';
 
 import 'package:flutter/cupertino.dart' show CupertinoIcons, CupertinoSwitch;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
 import 'country_names.dart';
-import 'geodata.dart';
 import 'elarni_widgets.dart';
-import 'profile_lists.dart';
-import 'rule_check.dart';
+import 'geodata.dart' show ListKind;
+import 'latest_request.dart';
 import 'per_app_routing.dart' show perAppRuleName, rulePath, serverLabels;
+import 'routing_explain.dart' hide ListKind, RuleHit;
+import 'routing_rule_text.dart';
+import 'rule_check.dart' show Overlap, isInvertedRule;
 import 'strings.dart';
 import 'tunnel_channel.dart';
 
-/// What a rule group of a routing profile does with the connections it takes.
-enum RuleAction { block, direct, proxy }
+export 'routing_explain.dart' show RuleAction;
+export 'rule_check.dart' show resolverRoute;
 
 /// The group's name, as the interface writes it.
-String actionName(RuleAction action) => switch (action) {
-  RuleAction.block => l10n.ruleGroupBlock,
-  RuleAction.direct => l10n.ruleGroupDirect,
-  RuleAction.proxy => l10n.ruleGroupProxy,
-};
+String actionName(RuleAction action) => ruleActionName(action);
 
 /// The group's prefix in a profile's keys: BlockSites, DirectIp.
 String ruleKey(RuleAction action) => switch (action) {
@@ -319,13 +317,14 @@ class RoutingOverview extends StatefulWidget {
     required this.onEditApps,
     required this.onEditProfile,
     required this.onAssign,
+    required this.explain,
+    this.files,
+    this.checkSettle = const Duration(milliseconds: 150),
     this.viewedId,
     this.onView,
     this.onProfileAction,
     this.subscriptions = const {},
     this.usedBy = const {},
-    this.lists = const ProfileLists(),
-    this.geodata = const GeodataFiles(),
     this.serverCarriesUdp = true,
     this.serverRouting = false,
   });
@@ -374,10 +373,15 @@ class RoutingOverview extends StatefulWidget {
   /// The names of the subscriptions each profile is assigned to, by ID.
   final Map<String, List<String>> usedBy;
 
-  /// The lists of the profile's files, as far as they are read: their sizes,
-  /// and where the DNS resolvers' lookups go.
-  final ProfileLists lists;
-  final GeodataSource geodata;
+  /// Async explanation client backed by `elarni-domain`.
+  final RoutingExplainClient explain;
+
+  /// Original geofile paths for the shown profile; defaults to the active
+  /// profile's [GeoFilePaths.fromProfile].
+  final GeoFilePaths? files;
+
+  /// Debounce before sending site/address checks; tests inject [Duration.zero].
+  final Duration checkSettle;
 
   /// Whether the chosen server carries UDP; an HTTP server does not.
   final bool serverCarriesUdp;
@@ -397,8 +401,10 @@ class RoutingOverview extends StatefulWidget {
 typedef _Found = ({
   String? app,
   bool word,
+  bool pending,
+  bool unreadable,
   ({RuleAction action, String rule})? named,
-  ({int step, RuleCheck? check})? site,
+  ({int step, RoutingCheckData check})? site,
   int? step,
 });
 
@@ -410,64 +416,147 @@ class _RoutingOverviewState extends State<RoutingOverview> {
   String? get subscriptionName => widget.subscriptionName;
   List<(String, String, String, String)> get servers => widget.servers;
   bool get enabled => widget.enabled;
-  ProfileLists get lists => widget.lists;
-  GeodataSource get geodata => widget.geodata;
   bool get serverCarriesUdp => widget.serverCarriesUdp;
 
   /// The site or address the path is checked for.
   final _check = TextEditingController();
-  late final _entries = ListEntries(widget.geodata, () {
-    if (mounted) setState(() {});
-  });
+  late final _overview = LatestRequest<RoutingOverviewData>(settle: Duration.zero)
+    ..addListener(_onAsyncChanged);
+  late LatestRequest<RoutingCheckData> _checkRequest =
+      LatestRequest<RoutingCheckData>(settle: widget.checkSettle)
+        ..addListener(_onAsyncChanged);
 
-  // The overlaps last found, with the rules and lists they were found in.
-  ({String key, Map<RuleHit, Overlap> found})? _overlapCache;
+  // Picker rule counts learned from the client cache or completed overviews.
+  final _pickerCounts = <(RoutingExplainClient, String), int>{};
+  final _pickerRequested = <(RoutingExplainClient, String)>{};
 
-  // Each profile's rules as last read, by ID: a big profile is not read
-  // again on each keystroke in the check field or each picker build.
-  final _parsed = <String, ({String json, RoutingRules? rules})>{};
+  @override
+  void initState() {
+    super.initState();
+    _syncOverview(notify: false);
+    _syncPickerCounts();
+  }
 
-  RoutingRules? _rulesOf(RoutingProfile profile) {
-    if (_parsed[profile.id] case (
-      :final json,
-      :final rules,
-    ) when identical(json, profile.json) || json == profile.json) {
-      return rules;
+  @override
+  void didUpdateWidget(RoutingOverview oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (widget.checkSettle != oldWidget.checkSettle) {
+      _checkRequest
+        ..removeListener(_onAsyncChanged)
+        ..dispose();
+      _checkRequest = LatestRequest<RoutingCheckData>(settle: widget.checkSettle)
+        ..addListener(_onAsyncChanged);
     }
-    final rules = RoutingRules.tryParse(profile.json);
-    _parsed[profile.id] = (json: profile.json, rules: rules);
-    return rules;
+    _syncOverview(notify: false);
+    _syncPickerCounts();
+    _syncCheck(notify: false);
   }
 
   @override
   void dispose() {
-    _entries.close();
+    _overview
+      ..removeListener(_onAsyncChanged)
+      ..dispose();
+    _checkRequest
+      ..removeListener(_onAsyncChanged)
+      ..dispose();
     _check.dispose();
     super.dispose();
   }
 
-  GeoEntries? _lookup(ListKind kind, String code) =>
-      _entries.lookup(lists, kind, code);
-
-  /// What groups checked earlier take of each rule of [rules].
-  Map<RuleHit, Overlap> _overlaps(RoutingRules? rules) {
-    if (rules == null) return const {};
-    final key = jsonEncode([
-      identityHashCode(lists.sites),
-      identityHashCode(lists.networks),
-      for (final group in rules.groups)
-        [group.action.name, group.sites, group.ips],
-    ]);
-    if (_overlapCache case (
-      key: final cached,
-      :final found,
-    ) when cached == key) {
-      return found;
+  void _onAsyncChanged() {
+    if (_active case final active? when _overview.value != null) {
+      _pickerCounts[(widget.explain, active.json)] = _overview.value!.ruleCount;
     }
-    final found = findOverlaps(rules, _lookup);
-    if (found == null) return const {};
-    _overlapCache = (key: key, found: found);
-    return found;
+    if (mounted) setState(() {});
+  }
+
+  GeoFilePaths get _activeFiles => switch (_active) {
+    final active? => widget.files ?? GeoFilePaths.fromProfile(active),
+    null => GeoFilePaths.none,
+  };
+
+  void _syncOverview({required bool notify}) {
+    final active = _active;
+    if (active == null) return _overview.clear(notify: notify);
+    final client = widget.explain, files = _activeFiles;
+    final key = (client, client.cacheEpoch, active.json, files, serverCarriesUdp);
+    final cached = client.peekOverview(
+      profile: active.json, files: files, serverCarriesUdp: serverCarriesUdp,
+    );
+    if (cached != null) {
+      _pickerCounts[(client, active.json)] = cached.ruleCount;
+      return _overview.resolve(key, cached, notify: notify);
+    }
+    _overview.ask(
+      key,
+      () => client.routingOverview(
+        profile: active.json, files: files, serverCarriesUdp: serverCarriesUdp,
+      ),
+      notify: notify,
+    );
+  }
+
+  void _syncPickerCounts() {
+    final client = widget.explain, activeJson = _active?.json;
+    final current = {for (final p in profiles) (client, p.json)};
+    _pickerCounts.removeWhere((k, _) => !current.contains(k));
+    _pickerRequested.removeWhere((k) => !current.contains(k));
+    for (final profile in profiles) {
+      if (profile.json == activeJson) continue;
+      final key = (client, profile.json);
+      if (_pickerCounts.containsKey(key) || _pickerRequested.contains(key)) continue;
+      final cached = client.peekOverview(profile: profile.json, files: GeoFilePaths.none);
+      if (cached != null) {
+        _pickerCounts[key] = cached.ruleCount;
+        continue;
+      }
+      _pickerRequested.add(key);
+      final json = profile.json;
+      unawaited(
+        client.routingOverview(profile: json, files: GeoFilePaths.none).then(
+          (overview) {
+            if (mounted && identical(widget.explain, client) &&
+                profiles.any((p) => p.json == json) &&
+                _pickerCounts[key] != overview.ruleCount) {
+              setState(() => _pickerCounts[key] = overview.ruleCount);
+            }
+          },
+          onError: (Object _, StackTrace _) {},
+        ),
+      );
+    }
+  }
+
+  int? _ruleCountOf(RoutingProfile profile) {
+    if (_active case final active?
+        when active.json == profile.json && _overview.value != null) {
+      return _overview.value!.ruleCount;
+    }
+    final key = (widget.explain, profile.json);
+    return _pickerCounts[key] ??
+        switch (widget.explain.peekOverview(profile: profile.json, files: GeoFilePaths.none)) {
+          final cached? => _pickerCounts[key] = cached.ruleCount,
+          null => null,
+        };
+  }
+
+  void _syncCheck({required bool notify}) {
+    final text = _check.text.trim();
+    final app = text.isEmpty ? null : _namedApps(text).firstOrNull;
+    final word = !RegExp(r'[.:/\\]').hasMatch(text);
+    final listed = settings.xrayTunEnabled && app != null && _appTarget(app) != 'routing';
+    if (text.isEmpty || word || listed) return _checkRequest.clear(notify: notify);
+    final client = widget.explain, profile = _active?.json, files = _activeFiles;
+    final routes = effectiveRoutes(settings, desktopCore: desktopCore, linux: widget.linux);
+    final key = (client, client.cacheEpoch, profile, files, text, routes);
+    final cached = client.peekCheck(profile: profile, files: files, target: text, routes: routes);
+    if (cached != null) return _checkRequest.resolve(key, cached, notify: notify);
+    _checkRequest.ask(
+      key,
+      () => client.routingCheck(profile: profile, files: files, target: text, routes: routes),
+      notify: notify,
+    );
   }
 
   RoutingProfile? get _assigned =>
@@ -504,12 +593,8 @@ class _RoutingOverviewState extends State<RoutingOverview> {
   @override
   Widget build(BuildContext context) {
     final active = _active;
-    // Profiles no longer listed are not kept.
-    _parsed.removeWhere(
-      (id, _) => !profiles.any((profile) => profile.id == id),
-    );
-    final rules = active == null ? null : _rulesOf(active);
-    final found = _find(rules);
+    final overview = active == null ? null : _overview.value;
+    final found = _find(overview);
     final step = found?.step;
     final app = found?.app;
     // An app the list does not have stops at Other apps.
@@ -517,7 +602,7 @@ class _RoutingOverviewState extends State<RoutingOverview> {
     final path = Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
-        _checkField(context, rules, found),
+        _checkField(context, overview, found),
         _Step(
           key: const Key('routing-step-network'),
           number: 1,
@@ -560,7 +645,7 @@ class _RoutingOverviewState extends State<RoutingOverview> {
           showEdit: active != null,
           children: _rules(
             context,
-            rules,
+            overview,
             step == 3 ? _marked(found!) : const {},
           ),
         ),
@@ -573,7 +658,7 @@ class _RoutingOverviewState extends State<RoutingOverview> {
           last: true,
           compact: true,
           trailing: _outcomeTag(
-            rules == null || rules.proxyFallback
+            overview == null || overview.proxyFallback
                 ? RuleAction.proxy
                 : RuleAction.direct,
             serverKey: const Key('routing-server-rules'),
@@ -582,7 +667,7 @@ class _RoutingOverviewState extends State<RoutingOverview> {
         ),
       ],
     );
-    final side = _dns(active, rules);
+    final side = _dns(active, overview);
     return LayoutBuilder(
       builder: (context, constraints) => Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -651,65 +736,72 @@ class _RoutingOverviewState extends State<RoutingOverview> {
   /// a site: a connection never names a host "telegram", and the rules would
   /// answer for that name alone. It stops at step 3 when a rule is named like
   /// it. Null when the field is empty.
-  _Found? _find(RoutingRules? rules) {
+  _Found? _find(RoutingOverviewData? overview) {
     final text = _check.text.trim();
     if (text.isEmpty) return null;
     final app = _namedApps(text).firstOrNull;
     final word = !RegExp(r'[.:/\\]').hasMatch(text);
     final tun = settings.xrayTunEnabled;
-    // A listed app first, then a rule named like the word, then the word as
-    // an app the list leaves out.
-    final listed = tun && app != null && _appTarget(app) != 'routing';
-    final named = word && !listed ? _namedRule(rules, text) : null;
-    final own =
-        listed ||
-        // Only listed apps use the VPN: other apps go directly.
-        tun &&
-            app == null &&
-            named == null &&
-            word &&
-            _appList &&
-            settings.perAppMode == 'proxyOnly';
-    final site = word || own ? null : _stop(rules);
-    return (
+    _Found found({
+      bool pending = false,
+      bool unreadable = false,
+      ({RuleAction action, String rule})? named,
+      ({int step, RoutingCheckData check})? site,
+      int? step,
+    }) => (
       app: app,
       word: word,
+      pending: pending,
+      unreadable: unreadable,
       named: named,
       site: site,
-      step: own
-          ? 2
-          : named != null
-          ? 3
-          : site?.step,
+      step: step,
     );
+    // A listed app first, then a rule named like the word, then the word as
+    // an app the list leaves out.
+    if (tun && app != null && _appTarget(app) != 'routing') return found(step: 2);
+    if (word) {
+      if (_active != null && _overview.pending) return found(pending: true);
+      if (_active != null && _overview.error != null) return found(unreadable: true);
+      final named = _namedRule(overview, text);
+      // Only listed apps use the VPN: other apps go directly.
+      final otherApp =
+          tun && app == null && named == null && _appList && settings.perAppMode == 'proxyOnly';
+      return found(named: named, step: otherApp ? 2 : named != null ? 3 : null);
+    }
+    if (_checkRequest.pending) return found(pending: true);
+    if (_checkRequest.error != null) return found(unreadable: true);
+    final check = _checkRequest.value;
+    if (check == null || check.target == null) return found();
+    final step = check.outsideVpn ? 1 : check.hit == null ? 4 : 3;
+    return found(site: (step: step, check: check), step: step);
   }
 
-  /// The first rule of [rules] whose name or value holds [word]: a list's
+  /// The first rule of [overview] whose name or value holds [word]: a list's
   /// code or name ("telegram", "YouTube"), or a site ("tiktok.com"), in the
   /// order the groups are checked. Inverted rules name what they leave out.
   ({RuleAction action, String rule})? _namedRule(
-    RoutingRules? rules,
+    RoutingOverviewData? overview,
     String word,
   ) {
-    if (rules == null) return null;
+    if (overview == null) return null;
     final query = word.toLowerCase();
-    final counts = lists.counts;
     final prefix = RegExp(
       r'^(geosite|geoip|domain|full|keyword|regexp|ext:[^:]*):',
       caseSensitive: false,
     );
-    for (final group in rules.groups) {
-      for (final rule in [...group.sites, ...group.ips]) {
-        if (!isInvertedRule(rule) &&
-            (rule.replaceFirst(prefix, '').toLowerCase().contains(query) ||
-                ruleName(rule, counts).toLowerCase().contains(query))) {
-          return (action: group.action, rule: rule);
+    for (final group in overview.groups) {
+      for (final rule in group.rules) {
+        if (!rule.inverted &&
+            (rule.text.replaceFirst(prefix, '').toLowerCase().contains(query) ||
+                ruleViewName(rule).toLowerCase().contains(query))) {
+          return (action: group.action, rule: rule.text);
         }
       }
     }
     // Downloaded lists come after every rule above.
-    for (final list in rules.managed) {
-      if (_listName(list.url).toLowerCase().contains(query)) {
+    for (final list in overview.managed) {
+      if (managedListName(list.url).toLowerCase().contains(query)) {
         return (action: list.action, rule: list.url);
       }
     }
@@ -720,7 +812,7 @@ class _RoutingOverviewState extends State<RoutingOverview> {
   /// a word.
   Map<RuleAction, Set<String>> _marked(_Found found) => {
     if (found.named case final named?) named.action: {named.rule},
-    if (found.site?.check?.hit case final hit?) hit.action: {hit.rule},
+    if (found.site?.check.hit case final hit?) hit.action: {hit.rule},
   };
 
   /// Whether per-app routing has a list of apps, in use or not.
@@ -784,97 +876,25 @@ class _RoutingOverviewState extends State<RoutingOverview> {
     );
   }
 
-  /// Where the path stops for the site or address [_check] holds: the step,
-  /// and the rules' check when the rules decide. Null when it names neither.
-  ({int step, RuleCheck? check})? _stop(RoutingRules? rules) {
-    final target = checkTarget(_check.text);
-    if (target == null) return null;
-    if (target.address case final address? when _outsideVpn(address)) {
-      return (step: 1, check: null);
-    }
-    final check = checkRoute(
-      _check.text,
-      rules ?? RoutingRules.tryParse('{}')!,
-      _lookup,
-    );
-    return (step: check?.hit == null ? 4 : 3, check: check);
-  }
-
-  // LAN discovery (multicast, limited broadcast) stays on the physical
-  // network unless the kill switch keeps everything inside.
-  static const _discoveryRoutes = [
-    '224.0.0.0/4',
-    '255.255.255.255/32',
-    'ff00::/8',
-  ];
-  static const _hideVpnIconRoutes = ['0.0.0.0/8', '::/128'];
-
-  /// Whether the platform's effective tunnel routes keep [address] out of the
-  /// VPN: configured routes plus LAN discovery exclusions, compatibility
-  /// exclusions, and required FakeDNS/tunnel DNS ranges.
-  bool _outsideVpn(InternetAddress address) {
-    // Outside the VPN mode the network routes do not apply.
-    if (desktopCore && !settings.xrayTunEnabled) return false;
-    bool holds(String route) {
-      final slash = route.indexOf('/');
-      final network = InternetAddress.tryParse(
-        slash < 0 ? route : route.substring(0, slash),
-      );
-      if (network == null) return false;
-      final bits = slash < 0 ? null : int.tryParse(route.substring(slash + 1));
-      // An IPv4-mapped IPv6 address travels as the IPv4 address it holds.
-      return inNetwork(
-        unmappedAddress(address.rawAddress),
-        network.rawAddress,
-        bits ?? network.rawAddress.length * 8,
-      );
-    }
-
-    final keepDiscovery = desktopCore
-        ? settings.blockWithoutVPN
-        : settings.includeAllNetworks;
-    final effectiveExcluded = [
-      ...settings.excludedRoutes,
-      if (!keepDiscovery) ..._discoveryRoutes,
-      if (settings.hideVPNIcon && !widget.linux) ..._hideVpnIconRoutes,
-    ];
-    if (effectiveExcluded.any(holds)) return true;
-    final all =
-        settings.includeAllNetworks ||
-        (desktopCore && settings.blockWithoutVPN) ||
-        settings.includedRoutes.toSet().containsAll(['0.0.0.0/0', '::/0']);
-    if (all) return false;
-    final routesIPv6 = settings.includedRoutes.any((r) => r.contains(':'));
-    // FakeDNS and tunnel DNS ranges are always added to custom route lists.
-    final effectiveIncluded = [
-      ...settings.includedRoutes,
-      '198.18.0.0/15',
-      if (routesIPv6) 'fc00::/18',
-      if (routesIPv6 && !desktopCore) '2001:2::1/128',
-    ];
-    return !effectiveIncluded.any(holds);
-  }
-
   /// The field above the path that checks a site, an address or an app, and
   /// where the path stops for it.
-  Widget _checkField(BuildContext context, RoutingRules? rules, _Found? found) {
+  Widget _checkField(
+    BuildContext context,
+    RoutingOverviewData? overview,
+    _Found? found,
+  ) {
     final stop = found?.site;
     final subtle = _subtle(context).copyWith(fontSize: 12.5);
     final text = _check.text.trim();
-    void clear() => setState(_check.clear);
-    final counts = lists.counts;
-    String name(String rule) =>
-        RegExp(r'^https?://', caseSensitive: false).hasMatch(rule)
-        ? _listName(rule)
-        : ruleName(rule, counts);
+    void clear() => setState(() {
+      _check.clear();
+      _syncCheck(notify: false);
+    });
     final check = stop?.check;
     final tun = settings.xrayTunEnabled;
     final namedOverlap = found?.named == null
         ? null
-        : _overlaps(rules)[(
-            action: found!.named!.action,
-            rule: found.named!.rule,
-          )];
+        : overview?.overlap(found!.named!.action, found.named!.rule);
     // The check gives one answer with one tag: where the path stops.
     final lines = <Widget>[
       if (found?.app case final app? when !tun)
@@ -884,7 +904,7 @@ class _RoutingOverviewState extends State<RoutingOverview> {
               : l10n.perAppNeedsXrayTun,
           style: subtle,
         ),
-      if (found != null) ?_answer(context, found, rules, name, subtle),
+      if (found != null) ?_answer(context, found, overview, subtle),
       if (namedOverlap != null)
         Text(
           namedOverlap.never
@@ -892,11 +912,15 @@ class _RoutingOverviewState extends State<RoutingOverview> {
               : l10n.checkNamedRulePartial,
           style: subtle,
         ),
-      if (found != null && found.word && found.step == null)
+      if (found != null &&
+          found.word &&
+          !found.pending &&
+          !found.unreadable &&
+          found.step == null)
         Text(l10n.checkAppTypeSite, style: subtle),
       // What may change the answer: the address checked next, lists not
       // read yet, and apps the rules never see.
-      if (check != null) ...[
+      if (check != null && !check.outsideVpn) ...[
         if (check.note case final note?)
           Text(
             note == CheckNote.addressNext
@@ -904,11 +928,13 @@ class _RoutingOverviewState extends State<RoutingOverview> {
                 : l10n.checkAddressFirst,
             style: subtle,
           ),
-        if (_entries.reading)
-          Text(l10n.checkReading, style: subtle)
-        else if (check.unchecked.isNotEmpty)
+        if (check.unchecked.isNotEmpty)
           Text(
-            l10n.checkUnchecked(check.unchecked.map(name).join(', ')),
+            l10n.checkUnchecked(
+              check.unchecked
+                  .map((rule) => overviewRuleName(overview, rule))
+                  .join(', '),
+            ),
             style: subtle,
           ),
       ],
@@ -954,7 +980,7 @@ class _RoutingOverviewState extends State<RoutingOverview> {
                         icon: const Icon(CupertinoIcons.xmark),
                       ),
               ),
-              onChanged: (_) => setState(() {}),
+              onChanged: (_) => setState(() => _syncCheck(notify: false)),
             ),
           ),
           if (lines.isNotEmpty)
@@ -986,8 +1012,7 @@ class _RoutingOverviewState extends State<RoutingOverview> {
   Widget? _answer(
     BuildContext context,
     _Found found,
-    RoutingRules? rules,
-    String Function(String rule) name,
+    RoutingOverviewData? overview,
     TextStyle subtle,
   ) {
     const key = Key('routing-check-result');
@@ -1014,6 +1039,8 @@ class _RoutingOverviewState extends State<RoutingOverview> {
         ],
       ),
     );
+    if (found.pending) return Text(l10n.checkReading, style: subtle);
+    if (found.unreadable) return Text(l10n.checkUnreadable, style: subtle);
     final text = _check.text.trim();
     final app = found.app;
     final tun = settings.xrayTunEnabled;
@@ -1036,25 +1063,25 @@ class _RoutingOverviewState extends State<RoutingOverview> {
       return stops(
         3,
         _outcomeTag(named.action),
-        '${name(named.rule)}.',
+        '${overviewRuleName(overview, named.rule, action: named.action)}.',
         lead: l10n.checkNamedRule(3),
       );
     }
     if (found.site case final stop?) {
       if (stop.step == 1) return stops(1, null, l10n.checkOutsideVpn);
-      final hit = stop.check?.hit;
-      final fallback = rules == null || rules.proxyFallback
+      final hit = stop.check.hit;
+      final fallback = overview == null || overview.proxyFallback
           ? RuleAction.proxy
           : RuleAction.direct;
-      final action = hit?.action ?? fallback;
+      final action = stop.check.action ?? hit?.action ?? fallback;
       final providerHandled = _serverRouting && action == RuleAction.proxy;
       return stops(
         stop.step,
         _outcomeTag(action),
         hit == null
             ? (providerHandled ? '' : l10n.checkStopsNoRule)
-            : '${l10n.checkBy(name(hit.rule))}.',
-        uncertain: stop.check?.uncertain ?? false,
+            : '${l10n.checkBy(overviewRuleName(overview, hit.rule, action: hit.action))}.',
+        uncertain: stop.check.uncertain,
       );
     }
     // A listed app outside the VPN mode is named in the line above.
@@ -1441,7 +1468,7 @@ class _RoutingOverviewState extends State<RoutingOverview> {
     bool problem = true,
   }) {
     final scheme = Theme.of(context).colorScheme;
-    final rules = _rulesOf(profile);
+    final ruleCount = _ruleCountOf(profile);
     final assigned = subscriptionName != null && profile.id == assignedId;
     // A turned-off profile runs for no one, assigned or not.
     final inUse = assigned && profile.enabled;
@@ -1455,14 +1482,7 @@ class _RoutingOverviewState extends State<RoutingOverview> {
           ? l10n.profileFromSubscription
           : l10n.profileCustom,
       if (profile.edited) l10n.profileEdited,
-      if (rules != null)
-        l10n.profileRuleCount(
-          rules.groups.fold(
-                0,
-                (count, group) => count + group.sites.length + group.ips.length,
-              ) +
-              rules.managed.length,
-        ),
+      if (ruleCount != null) l10n.profileRuleCount(ruleCount),
       // The assigned one says it in its tag.
       if (!profile.enabled) ...[
         if (!assigned) l10n.profileTurnedOff,
@@ -1587,10 +1607,9 @@ class _RoutingOverviewState extends State<RoutingOverview> {
 
   List<Widget> _rules(
     BuildContext context,
-    RoutingRules? rules,
+    RoutingOverviewData? overview,
     Map<RuleAction, Set<String>> marked,
   ) {
-    final overlaps = _overlaps(rules);
     final shown = _shown;
     if (shown == null && subscriptionName == null) {
       return [Text(l10n.routingNoServer, style: _subtle(context))];
@@ -1609,7 +1628,7 @@ class _RoutingOverviewState extends State<RoutingOverview> {
         !held.any((rule) => marked[action]?.contains(rule) ?? false);
     // Runs of downloaded lists that go the same way, in the profile's order.
     final runs = <({RuleAction action, List<String> urls})>[];
-    for (final list in rules?.managed ?? const <ManagedList>[]) {
+    for (final list in overview?.managed ?? const <ManagedListView>[]) {
       if (runs.lastOrNull case final run? when run.action == list.action) {
         run.urls.add(list.url);
       } else {
@@ -1617,18 +1636,22 @@ class _RoutingOverviewState extends State<RoutingOverview> {
       }
     }
     return [
-      if (rules != null) ...[
-        if (rules.groups.isEmpty && rules.managed.isEmpty)
+      if (overview == null)
+        Text(
+          _overview.pending ? l10n.checkReading : l10n.checkUnreadable,
+          style: _subtle(context),
+        )
+      else ...[
+        if (overview.groups.isEmpty && overview.managed.isEmpty)
           Text(l10n.routingProfileEmpty, style: _subtle(context)),
-        for (final (index, group) in rules.groups.indexed) ...[
+        for (final (index, group) in overview.groups.indexed) ...[
           if (index > 0) const Divider(height: 1),
           _Lane(
             key: Key('routing-lane-${group.action.name}'),
             group: group,
-            counts: lists.counts,
-            overlaps: overlaps,
+            overview: overview,
             ring: marked[group.action] ?? const {},
-            dim: dim(group.action, [...group.sites, ...group.ips]),
+            dim: dim(group.action, group.rules.map((rule) => rule.text)),
           ),
         ],
         // The core checks them after every rule above.
@@ -1637,7 +1660,7 @@ class _RoutingOverviewState extends State<RoutingOverview> {
             key: const Key('routing-managed-lists'),
             crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
-              if (rules.groups.isNotEmpty) const Divider(height: 1),
+              if (overview.groups.isNotEmpty) const Divider(height: 1),
               Padding(
                 padding: const EdgeInsets.only(top: 10, bottom: 2),
                 child: Text(
@@ -1659,7 +1682,7 @@ class _RoutingOverviewState extends State<RoutingOverview> {
                         for (final url in run.urls)
                           _Chip(
                             key: ValueKey('routing-overview-list:$url'),
-                            label: _listName(url),
+                            label: managedListName(url),
                             tooltip: url,
                             ring: marked[run.action]?.contains(url) ?? false,
                           ),
@@ -1670,18 +1693,14 @@ class _RoutingOverviewState extends State<RoutingOverview> {
             ],
           ),
         // How a name meets the network lists matters only when there are any.
-        if (rules.groups.any((group) => group.ips.isNotEmpty))
+        if (overview.networkNote case final strategy?)
           Padding(
             key: const Key('routing-network-matching'),
             padding: const EdgeInsets.only(top: 4, bottom: 2),
             child: DefaultTextStyle.merge(
               style: _subtle(context).copyWith(fontSize: 12.5),
               child: ElarniHelpLabel(
-                switch (rules.domainStrategy) {
-                  'AsIs' => l10n.routingNetworkAsIs,
-                  'IPOnDemand' => l10n.routingNetworkOnDemand,
-                  _ => l10n.routingNetworkIfNoMatch,
-                },
+                networkNoteText(strategy),
                 help: l10n.routingNetworkHelp(
                   l10n.resolveDomainsForRouting,
                   l10n.settingsAdvanced,
@@ -1693,42 +1712,17 @@ class _RoutingOverviewState extends State<RoutingOverview> {
     ];
   }
 
-  Widget _dns(RoutingProfile? active, RoutingRules? rules) => _DnsPanel(
-    key: const Key('routing-dns-panel'),
-    fromProfile: settings.useDNSFromJSON,
-    rules: rules,
-    lists: lists,
-    geodata: geodata,
-    serverCarriesUdp: serverCarriesUdp,
-    onEdit: active != null && enabled && settings.useDNSFromJSON
-        ? () => widget.onEditProfile(active, section: 1)
-        : null,
-  );
-}
-
-/// Where the lookups of the resolver at [index] of [rules] go, as the core
-/// routes them (native/elarni-domain/src/compiler.rs): a first resolver asked
-/// over UDP, and one named by its host, always take the server; one at an
-/// address follows the rules, as Xray dials it at that address and no site
-/// rule takes an address. Null while that cannot be told.
-RuleAction? resolverRoute(
-  RoutingRules rules,
-  int index,
-  ProfileResolver resolver, {
-  required bool serverCarriesUdp,
-  required GeoEntries? Function(ListKind kind, String code) entries,
-}) {
-  final udp = resolver.type == 'DoU';
-  final host = udp
-      ? resolver.address
-      : Uri.tryParse(resolver.address)?.host ?? '';
-  final address = InternetAddress.tryParse(host);
-  // An HTTP server carries no UDP: those lookups follow the rules too.
-  if (udp && index == 0 && serverCarriesUdp) return RuleAction.proxy;
-  if (!udp && address == null && host.isNotEmpty) return RuleAction.proxy;
-  if (address == null) return null;
-  final check = checkRoute(address.address, rules, entries);
-  return check == null || check.unchecked.isNotEmpty ? null : check.action;
+  Widget _dns(RoutingProfile? active, RoutingOverviewData? overview) =>
+      _DnsPanel(
+        key: const Key('routing-dns-panel'),
+        fromProfile: settings.useDNSFromJSON,
+        hasProfile: active != null,
+        dns: overview?.dns,
+        pending: active != null && _overview.pending,
+        onEdit: active != null && enabled && settings.useDNSFromJSON
+            ? () => widget.onEditProfile(active, section: 1)
+            : null,
+      );
 }
 
 /// The profile's DNS: one fact a row, with where each resolver's own
@@ -1737,19 +1731,19 @@ class _DnsPanel extends StatefulWidget {
   const _DnsPanel({
     super.key,
     required this.fromProfile,
-    required this.rules,
-    required this.lists,
-    required this.geodata,
-    required this.serverCarriesUdp,
+    required this.hasProfile,
+    required this.dns,
+    required this.pending,
     required this.onEdit,
   });
 
   /// Whether the DNS is the profile's; Settings > DNS can set its own.
   final bool fromProfile;
-  final RoutingRules? rules;
-  final ProfileLists lists;
-  final GeodataSource geodata;
-  final bool serverCarriesUdp;
+
+  /// Whether an enabled profile is shown.
+  final bool hasProfile;
+  final DnsView? dns;
+  final bool pending;
   final VoidCallback? onEdit;
 
   @override
@@ -1757,31 +1751,15 @@ class _DnsPanel extends StatefulWidget {
 }
 
 class _DnsPanelState extends State<_DnsPanel> {
-  late final _entries = ListEntries(widget.geodata, () => setState(() {}));
   var _showHosts = false;
-
-  @override
-  void dispose() {
-    _entries.close();
-    super.dispose();
-  }
-
-  RuleAction? _route(RoutingRules rules, int index, ProfileResolver resolver) =>
-      resolverRoute(
-        rules,
-        index,
-        resolver,
-        serverCarriesUdp: widget.serverCarriesUdp,
-        entries: (kind, code) => _entries.lookup(widget.lists, kind, code),
-      );
 
   @override
   Widget build(BuildContext context) {
     final subtle = _subtle(context);
     final small = subtle.copyWith(fontSize: 12);
-    final rules = widget.rules;
-    String resolver(ProfileResolver resolver) => resolver.type == 'DoH'
-        ? '${Uri.tryParse(resolver.address)?.host.nonEmpty ?? resolver.address} · DoH'
+    final dns = widget.dns;
+    String resolver(ResolverView resolver) => resolver.type == DnsType.doH
+        ? '${resolver.host.nonEmpty ?? resolver.address} · DoH'
         : '${resolver.address} · UDP';
     Widget row(String label, Widget value, {Key? key}) => Padding(
       key: key,
@@ -1798,22 +1776,20 @@ class _DnsPanelState extends State<_DnsPanel> {
     final List<Widget> children;
     if (!widget.fromProfile) {
       children = [Text(l10n.routingDnsFromSettings, style: subtle)];
-    } else if (rules == null) {
+    } else if (!widget.hasProfile) {
       children = [Text(l10n.routingDnsNoProfile, style: subtle)];
+    } else if (dns == null) {
+      children = [Text(widget.pending ? l10n.checkReading : l10n.checkUnreadable, style: subtle)];
     } else {
-      final servers = [?rules.remoteDns, ?rules.domesticDns];
+      final servers = dns.resolvers;
+      final second = dns.second;
       final directNames = [
-        for (final domain in rules.directDnsDomains ?? const <String>[])
-          switch (ruleText(domain, widget.lists.counts)) {
-            (:final name, size: null) => name,
-            (:final name, size: final size?) => l10n.routingListLabel(
-              name,
-              size,
-            ),
-          },
-        for (final url in rules.directDnsLists) _listName(url),
+        for (final site in second?.sites ?? const <RuleView>[])
+          ruleViewName(site),
+        for (final url in second?.lists ?? const <String>[])
+          managedListName(url),
       ];
-      final hosts = rules.hosts.entries.toList();
+      final hosts = dns.hosts;
       children = [
         row(
           l10n.routingDnsLookups,
@@ -1832,7 +1808,7 @@ class _DnsPanelState extends State<_DnsPanel> {
                         overflow: TextOverflow.ellipsis,
                       ),
                     ),
-                    if (_route(rules, index, server) case final route?) ...[
+                    if (server.route case final route?) ...[
                       const SizedBox(width: 6),
                       RuleOutcome(route, compact: true),
                     ],
@@ -1848,9 +1824,9 @@ class _DnsPanelState extends State<_DnsPanel> {
               ],
               // A site list set but empty leaves it no site, and the core
               // skips it as a fallback too (compiler.rs skipFallback).
-              if (servers.length > 1 && directNames.isEmpty)
+              if (second != null && second.answers != SecondAnswers.sites)
                 Text(
-                  rules.directDnsDomains == null
+                  second.answers == SecondAnswers.fallback
                       ? l10n.routingDnsSecond
                       : l10n.routingDnsNoSites,
                   key: const Key('routing-dns-second'),
@@ -1890,20 +1866,20 @@ class _DnsPanelState extends State<_DnsPanel> {
             ),
           ),
           if (_showHosts) ...[
-            for (final MapEntry(:key, :value) in hosts.take(8))
+            for (final host in hosts.take(8))
               Padding(
                 padding: const EdgeInsets.only(top: 2),
                 child: Row(
                   children: [
                     Expanded(
                       child: Text(
-                        key,
+                        host.name,
                         maxLines: 1,
                         overflow: TextOverflow.ellipsis,
                       ),
                     ),
                     const SizedBox(width: 8),
-                    Text(value, style: subtle),
+                    Text(host.address, style: subtle),
                   ],
                 ),
               ),
@@ -1916,7 +1892,7 @@ class _DnsPanelState extends State<_DnsPanel> {
           Align(
             alignment: AlignmentDirectional.centerStart,
             child: ElarniHelpLabel(
-              rules.fakeDns ? l10n.switchOn : l10n.off,
+              dns.fakeDns ? l10n.switchOn : l10n.off,
               help: l10n.fakeDnsHelp,
             ),
           ),
@@ -1931,9 +1907,6 @@ class _DnsPanelState extends State<_DnsPanel> {
     );
   }
 }
-
-String _listName(String url) =>
-    l10n.routingManagedList(Uri.tryParse(url)?.host.nonEmpty ?? url);
 
 TextStyle _subtle(BuildContext context) =>
     TextStyle(color: Theme.of(context).colorScheme.onSurfaceVariant);
@@ -2218,15 +2191,13 @@ class _Lane extends StatelessWidget {
   const _Lane({
     super.key,
     required this.group,
-    required this.counts,
-    this.overlaps = const {},
+    required this.overview,
     this.ring = const {},
     this.dim = false,
   });
 
-  final RuleGroup group;
-  final Map<String, int> counts;
-  final Map<RuleHit, Overlap> overlaps;
+  final RuleGroupView group;
+  final RoutingOverviewData overview;
 
   /// The rules a check marks: the one a connection stops at, or those named
   /// like a word.
@@ -2239,19 +2210,20 @@ class _Lane extends StatelessWidget {
   Widget build(BuildContext context) {
     final named = <Widget>[];
     final single = <(String, String)>[];
-    for (final rule in [...group.sites, ...group.ips]) {
-      final (:name, :size) = ruleText(rule, counts);
-      if (size == null && name == _plain(rule)) {
-        single.add((name, rule));
+    for (final rule in group.rules) {
+      final (:name, :size) = ruleViewText(rule);
+      if (size == null && rule.label.kind != RuleLabelKind.tld) {
+        single.add((name, rule.text));
       } else {
         named.add(
           _Chip(
-            key: ValueKey('routing-overview-chip:$rule'),
+            key: ValueKey('routing-overview-chip:${rule.text}'),
             label: name,
             detail: size,
-            tooltip: rule,
-            overlap: overlaps[(action: group.action, rule: rule)],
-            ring: ring.contains(rule),
+            tooltip: rule.text,
+            overlap: overview.overlap(group.action, rule.text),
+            overview: overview,
+            ring: ring.contains(rule.text),
           ),
         );
       }
@@ -2259,7 +2231,8 @@ class _Lane extends StatelessWidget {
     Widget chip((String, String) item) => _Chip(
       key: ValueKey('routing-overview-chip:${item.$2}'),
       label: item.$1,
-      overlap: overlaps[(action: group.action, rule: item.$2)],
+      overlap: overview.overlap(group.action, item.$2),
+      overview: overview,
       ring: ring.contains(item.$2),
     );
     // Many single sites fold into one chip, all but those a check marks or
@@ -2269,7 +2242,7 @@ class _Lane extends StatelessWidget {
         : [
             for (final item in single)
               if (!ring.contains(item.$2) &&
-                  !overlaps.containsKey((action: group.action, rule: item.$2)))
+                  overview.overlap(group.action, item.$2) == null)
                 item,
           ];
     return AnimatedOpacity(
@@ -2296,11 +2269,6 @@ class _Lane extends StatelessWidget {
       ),
     );
   }
-
-  // A rule as its chip shows a single site or address: without "domain:"
-  // or "full:".
-  static String _plain(String rule) =>
-      rule.replaceFirst(RegExp(r'^(domain|full):', caseSensitive: false), '');
 }
 
 class _Chip extends StatelessWidget {
@@ -2310,6 +2278,7 @@ class _Chip extends StatelessWidget {
     this.detail,
     this.tooltip,
     this.overlap,
+    this.overview,
     this.ring = false,
   });
 
@@ -2320,7 +2289,8 @@ class _Chip extends StatelessWidget {
   final String? tooltip;
 
   /// What groups checked earlier take of its rule.
-  final Overlap? overlap;
+  final OverlapView? overlap;
+  final RoutingOverviewData? overview;
 
   /// Whether a checked connection stops at it.
   final bool ring;
@@ -2366,12 +2336,18 @@ class _Chip extends StatelessWidget {
           ),
           if (overlap != null) ...[
             const SizedBox(width: 6),
-            OverlapBadge(overlap!),
+            OverlapBadge.view(overlap!),
           ],
         ],
       ),
     );
-    final words = overlap == null ? null : overlapWords(overlap!);
+    final words = overlap == null
+        ? null
+        : overlapText(
+            overlap!,
+            ruleNameOf: (action, rule) =>
+                overviewRuleLabel(overview, rule, action: action),
+          );
     final message = [
       if (tooltip != null && tooltip != label) tooltip!,
       if (words != null) [words.heading, ...words.lines].join('\n'),
@@ -2445,17 +2421,23 @@ class RuleOutcome extends StatelessWidget {
 /// On a rule's chip: how many of its sites or networks a group checked
 /// earlier takes, or that it never applies.
 class OverlapBadge extends StatelessWidget {
-  const OverlapBadge(this.overlap, {super.key});
+  OverlapBadge.view(OverlapView overlap, {super.key})
+    : never = overlap.never,
+      taken = overlap.taken;
 
-  final Overlap overlap;
+  // Legacy constructor kept for routing_rules_editor.dart until PR 4a.
+  OverlapBadge(Overlap overlap, {super.key})
+    : never = overlap.never,
+      taken = overlap.taken;
+
+  final bool never;
+  final int taken;
 
   @override
   Widget build(BuildContext context) {
     final colors = cautionColors(context);
     return Semantics(
-      label: overlap.never
-          ? l10n.overlapNeverShort
-          : l10n.overlapLabel(overlap.taken),
+      label: never ? l10n.overlapNeverShort : l10n.overlapLabel(taken),
       child: ExcludeSemantics(
         child: Container(
           height: 16,
@@ -2474,7 +2456,7 @@ class OverlapBadge extends StatelessWidget {
               ),
               const SizedBox(width: 3),
               Text(
-                overlap.never ? l10n.overlapNeverShort : '${overlap.taken}',
+                never ? l10n.overlapNeverShort : '$taken',
                 style: TextStyle(
                   fontSize: 11,
                   fontWeight: FontWeight.w700,

@@ -546,6 +546,10 @@ final class RoutingExplainClient implements RoutingExplain {
   var _running = false;
   var _cacheEpoch = 0;
 
+  /// Monotonic counter incremented on [clearCache], so consumers keyed on
+  /// request inputs can re-query after geofiles refresh at the same path.
+  int get cacheEpoch => _cacheEpoch;
+
   /// Clears cached answers (for example after geofiles refresh) while keeping
   /// any running native call serialized ahead of later ones.
   void clearCache() {

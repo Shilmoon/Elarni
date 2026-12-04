@@ -12,7 +12,7 @@ import 'tunnel_channel.dart';
 import 'routing_editor.dart';
 import 'desktop_integration.dart';
 import 'per_app_routing.dart';
-import 'profile_lists.dart' show ProfileListsLoader;
+import 'routing_explain.dart' show GeoFilePaths, RoutingExplainClient;
 import 'routing_overview.dart' show ProfileAction, RoutingOverview;
 import 'update_check.dart' show isHttpsURL;
 import 'logs_view.dart';
@@ -378,6 +378,9 @@ class ElarniHome extends StatefulWidget {
 }
 
 class _ElarniHomeState extends State<ElarniHome> {
+  late RoutingExplainClient _explainClient = RoutingExplainClient(
+    widget.tunnelControl,
+  );
   final _editorSaving = ValueNotifier<bool>(false);
   final TextEditingController _nodeSearch = TextEditingController();
   final TextEditingController _settingsSearch = TextEditingController();
@@ -624,6 +627,14 @@ class _ElarniHomeState extends State<ElarniHome> {
         unawaited(widget.desktop.checkForUpdate());
       }
     });
+  }
+
+  @override
+  void didUpdateWidget(ElarniHome oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (widget.tunnelControl != oldWidget.tunnelControl) {
+      _explainClient = RoutingExplainClient(widget.tunnelControl);
+    }
   }
 
   @override
@@ -921,58 +932,57 @@ class _ElarniHomeState extends State<ElarniHome> {
     final viewedProfile = _routing.profiles
         .where((profile) => profile.id == _viewedRoutingProfile)
         .firstOrNull;
-    // The list sizes come from the shown profile's files.
-    Widget routingOverview() => ProfileListsLoader(
-      geofiles: (viewedProfile ?? assignedProfile)?.geofiles ?? const [],
-      builder: (context, lists) => RoutingOverview(
-        key: const Key('routing-overview'),
-        viewedId: viewedProfile?.id,
-        onView: (id) => _set(() => _viewedRoutingProfile = id),
-        usedBy: usedBy,
-        lists: lists,
-        serverCarriesUdp: _selectedNode?.protocol != 'HTTP',
-        serverRouting: _selectedNode?.serverRouting ?? false,
-        settings: _withRouteChecks(perAppSettings),
-        desktopCore: widget.desktopCore,
-        linux: widget.linux,
-        profiles: _routing.profiles,
-        assignedId: routedGroup == null
-            ? null
-            : _routing.assignments[routedGroup.id],
-        subscriptionName: routedGroup?.name,
-        servers: perAppServers,
-        enabled: !_busy,
-        onEditNetworkRoutes: () => unawaited(_openRoutingTab(2)),
-        onEditApps: () => unawaited(_openRoutingTab(1)),
-        subscriptions: {
-          for (final group in _subscriptions.subscriptions)
-            group.id: group.name,
-        },
-        onProfileAction: (profile, action) =>
-            unawaited(_profileAction(profile, action)),
-        onEditProfile: (profile, {section = 0}) =>
-            unawaited(_editStructuredRouting(profile, initialSection: section)),
-        onAssign: (id) {
-          if (routedGroup case final group?) {
-            final off = _routing.profiles.any(
-              (profile) => profile.id == id && !profile.enabled,
+    final shownProfile = viewedProfile ?? assignedProfile;
+    Widget routingOverview() => RoutingOverview(
+      key: const Key('routing-overview'),
+      explain: _explainClient,
+      files: shownProfile == null
+          ? GeoFilePaths.none
+          : GeoFilePaths.fromProfile(shownProfile),
+      viewedId: viewedProfile?.id,
+      onView: (id) => _set(() => _viewedRoutingProfile = id),
+      usedBy: usedBy,
+      serverCarriesUdp: _selectedNode?.protocol != 'HTTP',
+      serverRouting: _selectedNode?.serverRouting ?? false,
+      settings: _withRouteChecks(perAppSettings),
+      desktopCore: widget.desktopCore,
+      linux: widget.linux,
+      profiles: _routing.profiles,
+      assignedId: routedGroup == null
+          ? null
+          : _routing.assignments[routedGroup.id],
+      subscriptionName: routedGroup?.name,
+      servers: perAppServers,
+      enabled: !_busy,
+      onEditNetworkRoutes: () => unawaited(_openRoutingTab(2)),
+      onEditApps: () => unawaited(_openRoutingTab(1)),
+      subscriptions: {
+        for (final group in _subscriptions.subscriptions) group.id: group.name,
+      },
+      onProfileAction: (profile, action) =>
+          unawaited(_profileAction(profile, action)),
+      onEditProfile: (profile, {section = 0}) =>
+          unawaited(_editStructuredRouting(profile, initialSection: section)),
+      onAssign: (id) {
+        if (routedGroup case final group?) {
+          final off = _routing.profiles.any(
+            (profile) => profile.id == id && !profile.enabled,
+          );
+          unawaited(() async {
+            final ok = await _runRouting(
+              () => widget.tunnelControl.assignRoutingProfile(
+                group.id,
+                id,
+                enable: off,
+              ),
             );
-            unawaited(() async {
-              final ok = await _runRouting(
-                () => widget.tunnelControl.assignRoutingProfile(
-                  group.id,
-                  id,
-                  enable: off,
-                ),
-              );
-              // Follow the subscription again once the chosen profile runs.
-              if (ok && mounted && _routing.assignments[group.id] == id) {
-                _set(() => _viewedRoutingProfile = null);
-              }
-            }());
-          }
-        },
-      ),
+            // Follow the subscription again once the chosen profile runs.
+            if (ok && mounted && _routing.assignments[group.id] == id) {
+              _set(() => _viewedRoutingProfile = null);
+            }
+          }());
+        }
+      },
     );
     Widget networkRoutes() => Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
