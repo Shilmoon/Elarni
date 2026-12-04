@@ -117,6 +117,7 @@ class _RoutingEditorState extends State<RoutingEditor> {
   late bool _explicitDNS;
   String? _error;
   bool _saving = false;
+  bool _pendingAdd = false;
   late int _section;
 
   /// What the direct resolver's site field holds before it is added.
@@ -419,7 +420,7 @@ class _RoutingEditorState extends State<RoutingEditor> {
   }
 
   Future<void> _save() async {
-    if (_saving) return;
+    if (_saving || _pendingAdd) return;
     final profile = _compose();
     for (final key in ['DirectIp', 'ProxyIp', 'BlockIp']) {
       if (!(profile[key] as List).cast<String>().every(validIpTarget)) {
@@ -562,6 +563,11 @@ class _RoutingEditorState extends State<RoutingEditor> {
     explain: widget.explain,
     files: _draftFiles,
     describeSettle: widget.describeSettle ?? widget.overviewSettle,
+    onPendingAddChanged: (pending) {
+      if (_pendingAdd != pending && mounted) {
+        setState(() => _pendingAdd = pending);
+      }
+    },
     extras: {
       RuleAction.direct: MenuAnchor(
         menuChildren: [
@@ -1255,7 +1261,7 @@ class _RoutingEditorState extends State<RoutingEditor> {
               ),
               const SizedBox(width: 8),
               FilledButton(
-                onPressed: _saving ? null : _save,
+                onPressed: _saving || _pendingAdd ? null : _save,
                 child: Text(l10n.validateAndSave),
               ),
             ];
@@ -1286,7 +1292,10 @@ class _RoutingEditorState extends State<RoutingEditor> {
         TabBar(
           isScrollable: true,
           tabAlignment: TabAlignment.start,
-          onTap: (index) => setState(() => _section = index),
+          onTap: (index) => setState(() {
+            _section = index;
+            if (index != 0) _pendingAdd = false;
+          }),
           tabs: [
             Tab(text: l10n.rulesTab),
             Tab(text: SettingsCategory.dns.label),

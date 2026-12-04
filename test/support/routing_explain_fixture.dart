@@ -206,15 +206,16 @@ const _sitePrefixes = {
 };
 
 ({String kind, String code, bool inverted})? _parseFixtureList(String rule) {
-  final text = rule.trim(), body = text.replaceFirst(RegExp('^!+'), '');
-  final lead = text.length - body.length;
-  final (kind, rest) = body.startsWith('geosite:')
-      ? ('sites', body.substring(8))
-      : body.startsWith('geoip:') ? ('networks', body.substring(6)) : ('', '');
-  if (kind.isEmpty) return null;
+  final text = rule.trim();
+  if (text.startsWith('geosite:')) {
+    final code = text.substring(8).split('@').first.toLowerCase();
+    return code.isEmpty ? null : (kind: 'sites', code: code, inverted: false);
+  }
+  final body = text.replaceFirst(RegExp('^!+'), '');
+  if (!body.startsWith('geoip:')) return null;
+  final lead = text.length - body.length, rest = body.substring(6);
   final bare = rest.replaceFirst(RegExp('^!+'), ''), code = bare.split('@').first.toLowerCase();
-  if (code.isEmpty) return null;
-  return (kind: kind, code: code, inverted: kind == 'networks' && ((lead + rest.length - bare.length) & 1) == 1);
+  return code.isEmpty ? null : (kind: 'networks', code: code, inverted: ((lead + rest.length - bare.length) & 1) == 1);
 }
 
 bool _cidrContains(String cidr, String ip) {
@@ -242,9 +243,11 @@ Map<String, Object?> _fixtureDescribe(String rule, bool hasSites, bool hasNets) 
       'count': entries?.length, 'examples': entries?.take(4).toList() ?? <String>[],
     };
   }
-  final slash = text.indexOf('/');
+  final slash = text.indexOf('/'), host = slash < 0 ? text : text.substring(0, slash);
+  final pct = host.indexOf('%');
   final isNet = text.startsWith('!') || RegExp('^(geoip|ext-ip):', caseSensitive: false).hasMatch(text) ||
-      InternetAddress.tryParse(slash < 0 ? text : text.substring(0, slash)) != null;
+      InternetAddress.tryParse(host) != null ||
+      (pct > 0 && pct + 1 < host.length && InternetAddress.tryParse(host.substring(0, pct))?.type == InternetAddressType.IPv6);
   if (isNet) {
     final inv = text.startsWith('!'), net = text.replaceFirst(RegExp('^!+'), '');
     if (RegExp('^(ext|ext-ip):', caseSensitive: false).hasMatch(net)) {
@@ -290,8 +293,7 @@ Map<String, Object?> _fixtureCheck(Map<String, Object?> payload, bool hasSites, 
     if (decoded is! Map) throw PlatformException(code: 'invalid_routing');
     p = Map<String, Object?>.from(decoded);
   }
-  final target = '${payload['target'] ?? ''}'.trim().toLowerCase();
-  final isAddr = InternetAddress.tryParse(target) != null;
+  final target = '${payload['target'] ?? ''}'.trim().toLowerCase(), isAddr = InternetAddress.tryParse(target) != null;
   if (!isAddr && (target.isEmpty || !RegExp(r'^[a-z0-9.-]+$').hasMatch(target))) {
     return {'schemaVersion': 1, 'target': null, 'outsideVpn': false, 'action': null, 'hit': null, 'alsoMatch': <Object?>[], 'unchecked': <String>[], 'note': null, 'uncertain': false};
   }
@@ -306,12 +308,8 @@ Map<String, Object?> _fixtureCheck(Map<String, Object?> payload, bool hasSites, 
       if (_parseFixtureList(rule) case (:final kind, :final code, inverted: _) when kind == 'sites') {
         return (_fixtureSiteEntries[code] ?? const []).any((d) => target == d.toLowerCase() || target.endsWith('.${d.toLowerCase()}'));
       }
-      final c = rule.indexOf(':'), pre = c < 0 ? '' : rule.substring(0, c), val = (c < 0 ? rule : rule.substring(c + 1)).toLowerCase();
-      final bare = val.replaceFirst(RegExp(r'^\.'), '');
-      return switch (pre) {
-        'domain' => target == bare || target.endsWith('.$bare'), 'full' => target == val,
-        'keyword' => target.contains(val), _ => !_sitePrefixes.contains(pre) && target.contains(rule.toLowerCase()),
-      };
+      final c = rule.indexOf(':'), pre = c < 0 ? '' : rule.substring(0, c), val = (c < 0 ? rule : rule.substring(c + 1)).toLowerCase(), bare = val.replaceFirst(RegExp(r'^\.'), '');
+      return switch (pre) { 'domain' => target == bare || target.endsWith('.$bare'), 'full' => target == val, 'keyword' => target.contains(val), _ => !_sitePrefixes.contains(pre) && target.contains(rule.toLowerCase()) };
     }
     if (_parseFixtureList(rule) case (:final kind, :final code, :final inverted) when kind == 'networks') {
       final matched = (_fixtureNetworkEntries[code] ?? const []).any((n) => _cidrContains(n, target));
@@ -323,13 +321,11 @@ Map<String, Object?> _fixtureCheck(Map<String, Object?> payload, bool hasSites, 
   Map<String, Object?>? hit;
   final also = <Map<String, Object?>>[], unchecked = <String>[], uncheckedA = <String>[], ipA = <String>[], earlierIpA = <String>[];
   for (final action in order) {
-    final sites = strs('${keyOf[action]}Sites'), ips = strs('${keyOf[action]}Ip');
+    final sites = strs('${keyOf[action]}Sites'), ips = strs('${keyOf[action]}Ip'), groupUnchecked = <String>[];
     var groupHit = false;
-    final groupUnchecked = <String>[];
     for (final rule in isAddr ? ips : sites) {
       final list = _parseFixtureList(rule);
-      if ((list != null && !(list.kind == 'sites' ? hasSites : hasNets)) ||
-          RegExp('^(ext|ext-ip|ext-site|ext-domain):', caseSensitive: false).hasMatch(rule.replaceFirst(RegExp('^!+'), ''))) {
+      if ((list != null && !(list.kind == 'sites' ? hasSites : hasNets)) || RegExp('^(ext|ext-ip|ext-site|ext-domain):', caseSensitive: false).hasMatch(rule.replaceFirst(RegExp('^!+'), ''))) {
         if (hit == null) groupUnchecked.add(rule);
       } else if (match(rule)) {
         groupHit = true;
@@ -343,48 +339,31 @@ Map<String, Object?> _fixtureCheck(Map<String, Object?> payload, bool hasSites, 
   }
   if (!isAddr && hit == null && p['ManagedSources'] is List) {
     for (final s in p['ManagedSources']! as List) {
-      if (s case {'url': final String u, 'destination': final String d} when keyOf.containsKey(d) && u.trim().isNotEmpty) {
-        unchecked.add(u.trim()); uncheckedA.add(d);
-      }
+      if (s case {'url': final String u, 'destination': final String d} when keyOf.containsKey(d) && u.trim().isNotEmpty) { unchecked.add(u.trim()); uncheckedA.add(d); }
     }
   }
   final action = hit?['action'] as String? ?? (fallback ? 'proxy' : 'direct');
-  final note = isAddr || strategy == 'AsIs' ? null
-      : hit == null && ipA.isNotEmpty ? 'addressNext'
-      : hit != null && strategy == 'IPOnDemand' && earlierIpA.isNotEmpty ? 'addressFirst' : null;
-  final uncertain = uncheckedA.any((a) => a != action) ||
-      (note == 'addressFirst' && earlierIpA.any((a) => a != action)) ||
-      (note == 'addressNext' && ipA.any((a) => a != action));
-  return {
-    'schemaVersion': 1, 'target': isAddr ? {'address': target} : {'name': target},
-    'outsideVpn': false, 'action': action, 'hit': hit, 'alsoMatch': also,
-    'unchecked': unchecked, 'note': note, 'uncertain': uncertain,
-  };
+  final note = isAddr || strategy == 'AsIs' ? null : hit == null && ipA.isNotEmpty ? 'addressNext' : hit != null && strategy == 'IPOnDemand' && earlierIpA.isNotEmpty ? 'addressFirst' : null;
+  final uncertain = uncheckedA.any((a) => a != action) || (note == 'addressFirst' && earlierIpA.any((a) => a != action)) || (note == 'addressNext' && ipA.any((a) => a != action));
+  return {'schemaVersion': 1, 'target': isAddr ? {'address': target} : {'name': target}, 'outsideVpn': false, 'action': action, 'hit': hit, 'alsoMatch': also, 'unchecked': unchecked, 'note': note, 'uncertain': uncertain};
 }
 
 /// Opt-in [RoutingExplainHandler] for editor widget tests whose edits produce
 /// dynamic draft profiles/rules not present verbatim in [RoutingExplainFixture.shared].
 /// Never installed by default on [FakeRoutingExplain].
 Map<String, Object?>? editorDraftOverview(String operation, Map<String, Object?> payload) {
-  if (operation != 'routingOverview' && RoutingExplainFixture.shared.lookup(operation, payload) != null) {
-    return null;
-  }
+  if (operation != 'routingOverview' && RoutingExplainFixture.shared.lookup(operation, payload) != null) return null;
   final files = payload['files'] is Map ? payload['files']! as Map : const {};
   final hasSites = files['sites'] == '@sites', hasNets = files['networks'] == '@networks';
   switch (operation) {
     case 'routingLists':
       final golden = RoutingExplainFixture.shared.cases.singleWhere((c) => c.name == 'lists: read site and network files').response;
       return {'schemaVersion': 1, 'sites': hasSites ? golden['sites'] : null, 'networks': hasNets ? golden['networks'] : null};
-    case 'routingEntries':
-      return _fixtureEntries('${payload['rule'] ?? ''}', hasSites, hasNets, payload['limit'] as int? ?? 4);
-    case 'routingDescribe':
-      return _fixtureDescribe('${payload['rule'] ?? ''}', hasSites, hasNets);
-    case 'routingCheck':
-      return _fixtureCheck(payload, hasSites, hasNets);
-    case 'routingOverview':
-      break;
-    default:
-      return null;
+    case 'routingEntries': return _fixtureEntries('${payload['rule'] ?? ''}', hasSites, hasNets, payload['limit'] as int? ?? 4);
+    case 'routingDescribe': return _fixtureDescribe('${payload['rule'] ?? ''}', hasSites, hasNets);
+    case 'routingCheck': return _fixtureCheck(payload, hasSites, hasNets);
+    case 'routingOverview': break;
+    default: return null;
   }
   final rawProfile = payload['profile'];
   if (rawProfile is! String) throw PlatformException(code: 'invalid_routing');

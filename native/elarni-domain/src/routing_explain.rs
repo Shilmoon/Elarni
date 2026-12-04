@@ -11,7 +11,7 @@
 
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashMap, HashSet};
-use std::net::IpAddr;
+use std::net::{IpAddr, Ipv6Addr};
 use std::sync::Arc;
 
 use regex::Regex;
@@ -846,12 +846,18 @@ impl Overlap {
 /// geoip:code; a ! inverts a network list, before the code or the whole rule.
 fn list_rule(rule: &str) -> Option<(ListKind, String, Vec<String>)> {
     let text = rule.trim();
-    let text = text.trim_start_matches('!');
     let (kind, rest) = match text.strip_prefix("geosite:") {
         Some(rest) => (ListKind::Sites, rest),
-        None => (ListKind::Networks, text.strip_prefix("geoip:")?),
+        None => (
+            ListKind::Networks,
+            text.trim_start_matches('!').strip_prefix("geoip:")?,
+        ),
     };
-    let bare = rest.trim_start_matches('!');
+    let bare = if kind == ListKind::Networks {
+        rest.trim_start_matches('!')
+    } else {
+        rest
+    };
     let end = bare.find('@').unwrap_or(bare.len());
     let (code, attributes) = if end > 0 {
         (&bare[..end], &bare[end..])
@@ -1656,9 +1662,12 @@ pub fn is_network_rule(rule: &str) -> bool {
     if lower.starts_with("geoip:") || lower.starts_with("ext-ip:") {
         return true;
     }
-    text.split('/')
-        .next()
-        .is_some_and(|address| address.parse::<IpAddr>().is_ok())
+    text.split('/').next().is_some_and(|address| {
+        address.parse::<IpAddr>().is_ok()
+            || address
+                .split_once('%')
+                .is_some_and(|(host, scope)| !scope.is_empty() && host.parse::<Ipv6Addr>().is_ok())
+    })
 }
 
 /// The prefixes Xray reads on a site rule; a rule without one matches any name containing it.

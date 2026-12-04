@@ -76,6 +76,7 @@ class RuleLanes extends StatefulWidget {
     required this.explain,
     this.files = GeoFilePaths.none,
     this.describeSettle = const Duration(milliseconds: 150),
+    this.onPendingAddChanged,
     this.labels = const {},
     this.overview,
     this.unreadable = false,
@@ -98,6 +99,7 @@ class RuleLanes extends StatefulWidget {
   final RoutingExplainClient explain;
   final GeoFilePaths files;
   final Duration describeSettle;
+  final ValueChanged<bool>? onPendingAddChanged;
 
   /// Accumulated rule views keyed by `(field, rule text)` from successful
   /// overviews.
@@ -126,6 +128,7 @@ class _RuleLanesState extends State<RuleLanes> {
   final _addErrors = <RuleAction, String>{};
   final _adding = <RuleAction>{};
   final _addGen = <RuleAction, int>{};
+  var _pendingReported = false;
   final _asText = <RuleAction>{};
   final _showAll = <RuleAction>{};
 
@@ -180,10 +183,24 @@ class _RuleLanesState extends State<RuleLanes> {
     request.ask(key, () => client.routingDescribe(typed, files), notify: notify);
   }
 
+  void _notifyPending({bool postFrame = false}) {
+    final pending = _adding.isNotEmpty;
+    if (pending == _pendingReported) return;
+    _pendingReported = pending;
+    final callback = widget.onPendingAddChanged;
+    if (callback == null) return;
+    if (postFrame) {
+      WidgetsBinding.instance.addPostFrameCallback((_) => callback(pending));
+    } else {
+      callback(pending);
+    }
+  }
+
   void _cancelAdd(RuleAction action) {
     _addGen[action] = (_addGen[action] ?? 0) + 1;
     _adding.remove(action);
     _addErrors.remove(action);
+    _notifyPending();
   }
 
   @override
@@ -196,11 +213,14 @@ class _RuleLanesState extends State<RuleLanes> {
     if (!identical(widget.explain, oldWidget.explain) || widget.files != oldWidget.files) {
       for (final a in RuleAction.values) { _addGen[a] = (_addGen[a] ?? 0) + 1; }
       _adding.clear();
+      _notifyPending(postFrame: true);
     }
   }
 
   @override
   void dispose() {
+    _adding.clear();
+    _notifyPending(postFrame: true);
     for (final r in _addDescribes.values) { r..removeListener(_onDescribeChanged)..dispose(); }
     for (final field in _adds.values) { field.dispose(); }
     super.dispose();
@@ -272,8 +292,12 @@ class _RuleLanesState extends State<RuleLanes> {
     final gen = (_addGen[action] ?? 0) + 1;
     _addGen[action] = gen;
     setState(() { _adding.add(action); _addErrors.remove(action); });
+    _notifyPending();
     bool stale() => !mounted || _addGen[action] != gen || !identical(widget.explain, client) || widget.files != files;
-    void fail(String message) => setState(() { _adding.remove(action); _addErrors[action] = message; });
+    void fail(String message) {
+      setState(() { _adding.remove(action); _addErrors[action] = message; });
+      _notifyPending();
+    }
     try {
       final meanings = <RuleMeaning?>[];
       for (final item in items) {
@@ -295,10 +319,14 @@ class _RuleLanesState extends State<RuleLanes> {
       field.clear();
       _addDescribes[action]!.clear(notify: false);
       setState(() { _adding.remove(action); _addErrors.remove(action); });
+      _notifyPending();
     } on Object {
       if (!stale()) fail(l10n.checkUnreadable);
     } finally {
-      if (mounted && _addGen[action] == gen && _adding.remove(action)) setState(() {});
+      if (mounted && _addGen[action] == gen && _adding.remove(action)) {
+        setState(() {});
+        _notifyPending();
+      }
     }
   }
 
@@ -1087,11 +1115,9 @@ typedef _DetailText = ({String words, String? suggestion});
 /// popover; mounted only while the popover is open.
 class _RuleMeaningSection extends StatefulWidget {
   const _RuleMeaningSection({
-    required this.rule, required this.field, required this.view,
-    required this.explain, required this.files, required this.style,
-    required this.onReplace,
+    required this.rule, required this.field, required this.view, required this.explain,
+    required this.files, required this.style, required this.onReplace,
   });
-
   final String rule;
   final RuleField field;
   final RuleView? view;
@@ -1099,24 +1125,18 @@ class _RuleMeaningSection extends StatefulWidget {
   final GeoFilePaths files;
   final TextStyle style;
   final ValueChanged<String> onReplace;
-
   @override
   State<_RuleMeaningSection> createState() => _RuleMeaningSectionState();
 }
 
 class _RuleMeaningSectionState extends State<_RuleMeaningSection> {
-  late final _request = LatestRequest<_DetailText>(settle: Duration.zero)
-    ..addListener(_onChanged);
-
+  late final _request = LatestRequest<_DetailText>(settle: Duration.zero)..addListener(_onChanged);
   @override
   void initState() { super.initState(); _sync(notify: false); }
-
   @override
   void didUpdateWidget(_RuleMeaningSection oldWidget) { super.didUpdateWidget(oldWidget); _sync(notify: false); }
-
   @override
   void dispose() { _request..removeListener(_onChanged)..dispose(); super.dispose(); }
-
   void _onChanged() { if (mounted) setState(() {}); }
 
   _DetailText _fromMeaning(RuleMeaning meaning) => (
@@ -1165,11 +1185,7 @@ class _RuleMeaningSectionState extends State<_RuleMeaningSection> {
         ? (l10n.checkReading, const Key('routing-detail-reading'), null)
         : _request.error != null
         ? (l10n.checkUnreadable, const Key('routing-detail-unreadable'), null)
-        : (
-            _request.value?.words,
-            null,
-            widget.field == RuleField.sites ? _request.value?.suggestion : null,
-          );
+        : (_request.value?.words, null, widget.field == RuleField.sites ? _request.value?.suggestion : null);
     return Column(
       mainAxisSize: MainAxisSize.min,
       crossAxisAlignment: CrossAxisAlignment.start,
@@ -1182,10 +1198,7 @@ class _RuleMeaningSectionState extends State<_RuleMeaningSection> {
         if (suggestion != null)
           TextButton(
             key: const Key('routing-use-domain'),
-            style: TextButton.styleFrom(
-              padding: EdgeInsets.zero,
-              visualDensity: VisualDensity.compact,
-            ),
+            style: TextButton.styleFrom(padding: EdgeInsets.zero, visualDensity: VisualDensity.compact),
             onPressed: () => widget.onReplace(suggestion),
             child: Text(l10n.useRule(suggestion)),
           ),
@@ -1198,10 +1211,8 @@ class _RuleMeaningSectionState extends State<_RuleMeaningSection> {
 /// none is picked. [used] names the group a list is in already.
 Future<String?> pickList(
   BuildContext context, {
-  required String title,
-  required RoutingExplainClient explain,
-  GeoFilePaths files = GeoFilePaths.none,
-  Map<String, RuleAction> used = const {},
+  required String title, required RoutingExplainClient explain,
+  GeoFilePaths files = GeoFilePaths.none, Map<String, RuleAction> used = const {},
   Set<ListKind> kinds = const {ListKind.sites, ListKind.networks},
 }) async => (await _pickListEntry(
   context, title: title, explain: explain, files: files, used: used, kinds: kinds,
@@ -1209,60 +1220,42 @@ Future<String?> pickList(
 
 Future<({String rule, ListKind kind})?> _pickListEntry(
   BuildContext context, {
-  required String title,
-  required RoutingExplainClient explain,
-  GeoFilePaths files = GeoFilePaths.none,
-  Map<String, RuleAction> used = const {},
+  required String title, required RoutingExplainClient explain,
+  GeoFilePaths files = GeoFilePaths.none, Map<String, RuleAction> used = const {},
   Set<ListKind> kinds = const {ListKind.sites, ListKind.networks},
 }) => showDialog<({String rule, ListKind kind})>(
   context: context,
-  builder: (context) => _ListPicker(
-    title: title, explain: explain, files: files, used: used, kinds: kinds,
-  ),
+  builder: (context) => _ListPicker(title: title, explain: explain, files: files, used: used, kinds: kinds),
 );
 
 /// The lists of the profile's files to add one from.
 class _ListPicker extends StatefulWidget {
   const _ListPicker({
-    required this.title,
-    required this.explain,
-    required this.files,
-    required this.used,
-    required this.kinds,
+    required this.title, required this.explain, required this.files, required this.used, required this.kinds,
   });
-
   final String title;
   final RoutingExplainClient explain;
   final GeoFilePaths files;
   final Map<String, RuleAction> used;
   final Set<ListKind> kinds;
-
   @override
   State<_ListPicker> createState() => _ListPickerState();
 }
 
 class _ListPickerState extends State<_ListPicker> {
   final _search = TextEditingController();
-  late final _request = LatestRequest<RoutingListsData>(settle: Duration.zero)
-    ..addListener(_onChanged);
-
+  late final _request = LatestRequest<RoutingListsData>(settle: Duration.zero)..addListener(_onChanged);
   @override
   void initState() { super.initState(); _sync(notify: false); }
-
   @override
   void didUpdateWidget(_ListPicker oldWidget) { super.didUpdateWidget(oldWidget); _sync(notify: false); }
-
   @override
   void dispose() { _request..removeListener(_onChanged)..dispose(); _search.dispose(); super.dispose(); }
-
   void _onChanged() { if (mounted) setState(() {}); }
 
   void _sync({required bool notify}) {
-    final client = widget.explain, files = widget.files;
-    final key = (client, client.cacheEpoch, files);
-    if (client.peekLists(files) case final cached?) {
-      return _request.resolve(key, cached, notify: notify);
-    }
+    final client = widget.explain, files = widget.files, key = (client, client.cacheEpoch, files);
+    if (client.peekLists(files) case final cached?) return _request.resolve(key, cached, notify: notify);
     _request.ask(key, () => client.routingLists(files), notify: notify);
   }
 
@@ -1614,35 +1607,24 @@ class EditorPanel extends StatelessWidget {
 /// Checks where a site or an address goes under the rules as edited.
 class RuleCheckPanel extends StatefulWidget {
   const RuleCheckPanel({
-    super.key,
-    required this.explain,
-    required this.profileJson,
-    this.files = GeoFilePaths.none,
-    this.overview,
-    this.labels = const {},
-    this.settle = const Duration(milliseconds: 150),
+    super.key, required this.explain, required this.profileJson, this.files = GeoFilePaths.none,
+    this.overview, this.labels = const {}, this.settle = const Duration(milliseconds: 150),
   });
-
   final RoutingExplainClient explain;
   final String profileJson;
   final GeoFilePaths files;
   final RoutingOverviewData? overview;
   final Map<(RuleField, String), RuleView> labels;
   final Duration settle;
-
   @override
   State<RuleCheckPanel> createState() => _RuleCheckPanelState();
 }
 
 class _RuleCheckPanelState extends State<RuleCheckPanel> {
   final _input = TextEditingController();
-  late LatestRequest<RoutingCheckData> _request =
-      LatestRequest<RoutingCheckData>(settle: widget.settle)
-        ..addListener(_onChanged);
-
+  late var _request = LatestRequest<RoutingCheckData>(settle: widget.settle)..addListener(_onChanged);
   @override
   void initState() { super.initState(); _sync(notify: false); }
-
   @override
   void didUpdateWidget(RuleCheckPanel oldWidget) {
     super.didUpdateWidget(oldWidget);
@@ -1652,10 +1634,8 @@ class _RuleCheckPanelState extends State<RuleCheckPanel> {
     }
     _sync(notify: false);
   }
-
   @override
   void dispose() { _request..removeListener(_onChanged)..dispose(); _input.dispose(); super.dispose(); }
-
   void _onChanged() { if (mounted) setState(() {}); }
 
   void _sync({required bool notify}) {
@@ -1666,11 +1646,7 @@ class _RuleCheckPanelState extends State<RuleCheckPanel> {
     if (client.peekCheck(profile: profile, files: files, target: target) case final cached?) {
       return _request.resolve(key, cached, notify: notify);
     }
-    _request.ask(
-      key,
-      () => client.routingCheck(profile: profile, files: files, target: target),
-      notify: notify,
-    );
+    _request.ask(key, () => client.routingCheck(profile: profile, files: files, target: target), notify: notify);
   }
 
   String _ruleName(String rule, {RuleAction? action, RuleField? field}) {

@@ -1463,7 +1463,7 @@ void main() {
   );
 
   testWidgets(
-    'settled typed-rule describe and async _addTyped place rules, guard double-submit/stale edits, and handle native_unavailable',
+    'settled typed-rule describe and async _addTyped place rules, disable Save while pending, refuse invalid rules, and handle errors',
     (tester) async {
       Completer<void>? describeGate;
       var failDescribe = false;
@@ -1472,9 +1472,7 @@ void main() {
         (op, payload) => op == 'routingDescribe' && failDescribe
             ? (throw PlatformException(code: 'native_unavailable'))
             : editorDraftOverview(op, payload),
-        (op, payload) async {
-          if (op == 'routingDescribe' && describeGate != null) await describeGate.future;
-        },
+        (op, payload) async { if (op == 'routingDescribe' && describeGate != null) await describeGate.future; },
         Duration.zero, null, true, true, const Duration(milliseconds: 150),
       );
       final add = find.byKey(const ValueKey('routing-add:proxy'));
@@ -1504,16 +1502,21 @@ void main() {
       await tester.tap(addBtn);
       await tester.sendKeyEvent(LogicalKeyboardKey.enter);
       await tester.pump();
-      expect(
-        editor.fake.explainCalls
-            .where((c) => c.operation == 'routingDescribe' && c.payload['rule'] == 'ext-ip:custom.dat:ru')
-            .length,
-        1,
-      );
+      expect(editor.fake.explainCalls.where((c) => c.operation == 'routingDescribe' && c.payload['rule'] == 'ext-ip:custom.dat:ru').length, 1);
       describeGate.complete();
       describeGate = null;
       await tester.pumpAndSettle();
       expect(_inLane('proxy', 'ext-ip:custom.dat:ru'), findsOneWidget);
+
+      // Negated geosite and scoped IPv6 are refused as invalid network rules without changing draft.
+      for (final bad in ['!geosite:youtube', 'fe80::1%1']) {
+        await tester.enterText(add, bad);
+        await tester.pump();
+        await tester.tap(addBtn);
+        await tester.pumpAndSettle();
+        expect(find.text(l10n.ruleInvalidAddress(bad)), findsOneWidget);
+        expect(find.byKey(ValueKey('routing-chip:$bad')), findsNothing);
+      }
 
       // Editing text while _addTyped awaits routingDescribe drops the stale add cleanly.
       final staleGate = Completer<void>();
@@ -1544,8 +1547,23 @@ void main() {
       expect(find.text(l10n.checkUnreadable), findsOneWidget);
       expect(find.byKey(const ValueKey('routing-chip:203.0.113.7')), findsNothing);
       expect(tester.widget<TextField>(add).controller!.text, '203.0.113.7');
+      failDescribe = false;
 
+      // Save is disabled while a submitted Block rule awaits routingDescribe, then saves it once.
+      describeGate = Completer<void>();
+      await tester.enterText(find.byKey(const ValueKey('routing-add:block')), 'domain:ads.example');
+      await tester.pump();
+      await tester.tap(find.byKey(const ValueKey('routing-add-button:block')));
+      await tester.pump();
+      expect(tester.widget<FilledButton>(find.widgetWithText(FilledButton, 'Validate and save')).onPressed, isNull);
+      await tester.tap(find.text('Validate and save'));
+      await tester.pump();
+      expect(editor.saved, isNull);
+      describeGate.complete();
+      describeGate = null;
+      await tester.pumpAndSettle();
       await _save(tester);
+      expect(editor.result['BlockSites'], ['geosite:win-spy', 'domain:ads.example']);
       expect(editor.result['ProxySites'], ['geosite:youtube', 'domain:fresh.example']);
       expect(editor.result['ProxyIp'], ['ext-ip:custom.dat:ru']);
     },
@@ -1558,28 +1576,18 @@ void main() {
       var failDetail = false, failOverview = false;
       final editor = await _open(
         tester,
-        {
-          ..._profile(),
-          'DirectSites': ['domain:ru', '192.0.2.1', 'geosite:whitelist'],
-          'ProxyIp': ['192.0.2.1'],
-        },
+        {..._profile(), 'DirectSites': ['domain:ru', '192.0.2.1', 'geosite:whitelist'], 'ProxyIp': ['192.0.2.1']},
         const Size(1300, 1100),
         (op, payload) {
           if (op == 'routingOverview' && failOverview) throw PlatformException(code: 'invalid_routing');
-          if ((op == 'routingEntries' || op == 'routingDescribe') && failDetail) {
-            throw PlatformException(code: 'native_unavailable');
-          }
+          if ((op == 'routingEntries' || op == 'routingDescribe') && failDetail) throw PlatformException(code: 'native_unavailable');
           return editorDraftOverview(op, payload);
         },
-        (op, payload) async {
-          if (op == 'routingEntries' && entriesGate != null) await entriesGate.future;
-        },
+        (op, payload) async { if (op == 'routingEntries' && entriesGate != null) await entriesGate.future; },
       );
       final details = find.byKey(const Key('routing-rule-details'));
-      Future<void> esc() async {
-        await tester.sendKeyEvent(LogicalKeyboardKey.escape);
-        await tester.pumpAndSettle();
-      }
+      Future<void> esc() async { await tester.sendKeyEvent(LogicalKeyboardKey.escape); await tester.pumpAndSettle(); }
+      Future<void> tapSettle(Finder f) async { await tester.tap(f); await tester.pumpAndSettle(); }
 
       // List chip: pending shows checkReading; closing mid-flight causes no setState-after-dispose.
       entriesGate = Completer<void>();
@@ -1593,47 +1601,37 @@ void main() {
       await tester.pumpAndSettle();
       expect(tester.takeException(), isNull);
 
-      // Reopening resolves list entries summary.
-      await tester.tap(find.byKey(const ValueKey('routing-chip:geosite:youtube')));
-      await tester.pumpAndSettle();
+      await tapSettle(find.byKey(const ValueKey('routing-chip:geosite:youtube')));
       expect(find.descendant(of: details, matching: find.text('yt.be · youtu.be · ytimg.com · youtube.ru · …')), findsOneWidget);
       await esc();
 
       // IP field chip uses routingDescribe; IP-shaped text in DirectSites stays plain wording.
-      await tester.tap(_inLane('proxy', '192.0.2.1'));
-      await tester.pumpAndSettle();
+      await tapSettle(_inLane('proxy', '192.0.2.1'));
       expect(find.descendant(of: details, matching: find.text('The address 192.0.2.1.')), findsOneWidget);
       await esc();
 
-      await tester.tap(_inLane('direct', '192.0.2.1 · contains'));
-      await tester.pumpAndSettle();
+      await tapSettle(_inLane('direct', '192.0.2.1 · contains'));
       expect(find.descendant(of: details, matching: find.textContaining('Names that contain “192.0.2.1”')), findsOneWidget);
       expect(find.text('The address 192.0.2.1.'), findsNothing);
       await esc();
 
       // Unlabeled chip: routingEntries returns null (not_a_list_rule) -> falls back to routingDescribe and still protects sites.
       failOverview = true;
-      await tester.tap(find.byKey(const ValueKey('routing-text:direct')));
-      await tester.pumpAndSettle();
+      await tapSettle(find.byKey(const ValueKey('routing-text:direct')));
       await tester.enterText(find.byKey(const ValueKey('routing-field:DirectSites')), 'domain:ru\n192.0.2.9\nfull:exact.example');
-      await tester.tap(find.byKey(const ValueKey('routing-text:direct')));
-      await tester.pumpAndSettle();
-      await tester.tap(_inLane('direct', 'full:exact.example'));
-      await tester.pumpAndSettle();
+      await tapSettle(find.byKey(const ValueKey('routing-text:direct')));
+      await tapSettle(_inLane('direct', 'full:exact.example'));
       expect(find.descendant(of: details, matching: find.text('Only exact.example, not its subdomains.')), findsOneWidget);
       await esc();
 
-      await tester.tap(_inLane('direct', '192.0.2.9'));
-      await tester.pumpAndSettle();
+      await tapSettle(_inLane('direct', '192.0.2.9'));
       expect(find.descendant(of: details, matching: find.textContaining('Names that contain “192.0.2.9”')), findsOneWidget);
       expect(find.byKey(const Key('routing-use-domain')), findsOneWidget);
       await esc();
 
-      // Error in popover shows checkUnreadable.
       failDetail = true;
       editor.client.clearCache();
-      await tester.tap(find.byKey(const ValueKey('routing-chip:geosite:win-spy')));
-      await tester.pumpAndSettle();
+      await tapSettle(find.byKey(const ValueKey('routing-chip:geosite:win-spy')));
       expect(find.byKey(const Key('routing-detail-unreadable')), findsOneWidget);
     },
   );
@@ -1648,13 +1646,11 @@ void main() {
         (op, payload) => op == 'routingLists' && failLists
             ? (throw PlatformException(code: 'native_unavailable'))
             : editorDraftOverview(op, payload),
-        (op, payload) async {
-          if (op == 'routingLists' && listsGate != null) await listsGate.future;
-        },
+        (op, payload) async { if (op == 'routingLists' && listsGate != null) await listsGate.future; },
       );
       int listCalls() => editor.fake.explainCalls.where((c) => c.operation == 'routingLists').length;
+      Future<void> tapSettle(Finder f) async { await tester.tap(f); await tester.pumpAndSettle(); }
 
-      // Pending state shows checkReading; resolving populates lists and picking geoip puts it in ProxyIp.
       listsGate = Completer<void>();
       await tester.tap(find.byKey(const ValueKey('routing-add-list:proxy')));
       await tester.pump();
@@ -1665,32 +1661,24 @@ void main() {
       expect(listCalls(), 1);
       await tester.enterText(find.byKey(const Key('routing-list-search')), 'geoip:direct');
       await tester.pumpAndSettle();
-      await tester.tap(find.byKey(const ValueKey('routing-list-item:geoip:direct')));
-      await tester.pumpAndSettle();
+      await tapSettle(find.byKey(const ValueKey('routing-list-item:geoip:direct')));
       expect(_inLane('proxy', 'direct · 2 networks'), findsOneWidget);
 
-      // Reopening uses RoutingExplainClient cache (still 1 routingLists call).
-      await tester.tap(find.byKey(const ValueKey('routing-add-list:proxy')));
-      await tester.pumpAndSettle();
+      await tapSettle(find.byKey(const ValueKey('routing-add-list:proxy')));
       expect(listCalls(), 1);
-      await tester.tap(find.text('Cancel').last);
-      await tester.pumpAndSettle();
+      await tapSettle(find.text('Cancel').last);
 
-      // Unavailable error shows checkUnreadable; unread files show listsNotRead.
       failLists = true;
       editor.client.clearCache();
-      await tester.tap(find.byKey(const ValueKey('routing-add-list:proxy')));
-      await tester.pumpAndSettle();
+      await tapSettle(find.byKey(const ValueKey('routing-add-list:proxy')));
       expect(find.byKey(const Key('routing-list-error')), findsOneWidget);
-      await tester.tap(find.text('Cancel').last);
-      await tester.pumpAndSettle();
+      await tapSettle(find.text('Cancel').last);
 
       await _save(tester);
       expect(editor.result['ProxyIp'], ['geoip:direct']);
 
       await _open(tester, null, const Size(1300, 1100), null, null, Duration.zero, const []);
-      await tester.tap(find.byKey(const ValueKey('routing-add-list:proxy')));
-      await tester.pumpAndSettle();
+      await tapSettle(find.byKey(const ValueKey('routing-add-list:proxy')));
       expect(find.text(l10n.listsNotRead), findsOneWidget);
     },
   );
@@ -1702,27 +1690,19 @@ void main() {
       String? failCode;
       final editor = await _open(
         tester,
-        {
-          ..._profile(),
-          'ManagedSources': [
-            {'id': 'm1', 'url': 'https://lists.example/block.txt', 'destination': 'block', 'matchMode': 'subdomains'},
-          ],
-        },
+        {..._profile(), 'ManagedSources': [{'id': 'm1', 'url': 'https://lists.example/block.txt', 'destination': 'block', 'matchMode': 'subdomains'}]},
         const Size(1300, 1100),
         (op, payload) => op == 'routingCheck' && failCode != null
             ? (throw PlatformException(code: failCode))
             : editorDraftOverview(op, payload),
         (op, payload) async {
-          if (op == 'routingCheck' && payload['target'] == 'youtube.ru' && firstGate != null) {
-            await firstGate.future;
-          }
+          if (op == 'routingCheck' && payload['target'] == 'youtube.ru' && firstGate != null) await firstGate.future;
         },
         Duration.zero, null, true, true, Duration.zero, const Duration(milliseconds: 150),
       );
       final check = find.byKey(const Key('routing-check'));
       int checkCalls() => editor.fake.explainCalls.where((c) => c.operation == 'routingCheck').length;
 
-      // Rapid typing coalesces into one settled routingCheck call; pending shows checkReading.
       await tester.enterText(check, 'you');
       await tester.pump(const Duration(milliseconds: 60));
       expect(checkCalls(), 0);
@@ -1734,7 +1714,6 @@ void main() {
       expect(checkCalls(), 1);
       expect(find.byKey(const Key('routing-check-reading')), findsOneWidget);
 
-      // Superseding target before first completes drops the stale response and renders the latest.
       await tester.enterText(check, 'example.org');
       await tester.pump(const Duration(milliseconds: 150));
       firstGate.complete();
@@ -1745,13 +1724,11 @@ void main() {
       expect(find.textContaining('List from lists.example'), findsOneWidget);
       expect(find.text('by All .ru sites'), findsNothing);
 
-      // Invalid target shows checkInvalid.
       await tester.enterText(check, 'bad site.com');
       await tester.pump(const Duration(milliseconds: 150));
       await tester.pumpAndSettle();
       expect(find.text(l10n.checkInvalid), findsOneWidget);
 
-      // Both invalid_routing and native_unavailable show checkUnreadable with no stale result.
       for (final code in ['invalid_routing', 'native_unavailable']) {
         failCode = code;
         await tester.enterText(check, '$code.example');
