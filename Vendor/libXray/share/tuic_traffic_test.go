@@ -382,9 +382,19 @@ func TestTUICConcurrentCancellationDatagramsAndCleanup(t *testing.T) {
 			}
 			manager := client.GetFeature(stats.ManagerType()).(stats.Manager)
 			for _, direction := range []string{"uplink", "downlink"} {
-				counter := manager.GetCounter("outbound>>>proxy>>>traffic>>>" + direction)
-				if counter == nil || counter.Value() < 6000 {
-					t.Fatalf("TUIC %s traffic is not counted", direction)
+				// CounterConnection increments WriteCounter immediately after Write returns, so
+				// on fast loopback the echoed reply can arrive microseconds before Add runs.
+				deadline := time.Now().Add(500 * time.Millisecond)
+				var counter stats.Counter
+				for {
+					counter = manager.GetCounter("outbound>>>proxy>>>traffic>>>" + direction)
+					if counter != nil && counter.Value() >= 6000 {
+						break
+					}
+					if time.Now().After(deadline) {
+						t.Fatalf("TUIC %s traffic is not counted", direction)
+					}
+					time.Sleep(2 * time.Millisecond)
 				}
 			}
 			stop()
