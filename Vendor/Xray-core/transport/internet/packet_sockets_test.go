@@ -210,14 +210,6 @@ func TestPathChangeClosesALostUnmovableSocket(t *testing.T) {
 // change follows.
 func TestPacketSocketsForgetReleasedSockets(t *testing.T) {
 	installMover(t, nil)
-	interval := pathSweepInterval
-	pathSweepInterval = 20 * time.Millisecond
-	t.Cleanup(func() { pathSweepInterval = interval })
-	packetSockets.Lock()
-	if packetSockets.sweeper != nil {
-		packetSockets.sweeper.Reset(pathSweepInterval)
-	}
-	packetSockets.Unlock()
 	server := udpServer(t)
 	port := serverPort(server)
 	var collected atomic.Int32
@@ -236,6 +228,21 @@ func TestPacketSocketsForgetReleasedSockets(t *testing.T) {
 	if n := packetSocketCount(port); n != 6 {
 		t.Fatalf("%d of 6 sockets entered the set", n)
 	}
+	packetSockets.Lock()
+	interval := packetSweepInterval
+	packetSweepInterval = 20 * time.Millisecond
+	if packetSockets.sweeper != nil {
+		packetSockets.sweeper.Reset(packetSweepInterval)
+	}
+	packetSockets.Unlock()
+	t.Cleanup(func() {
+		packetSockets.Lock()
+		packetSweepInterval = interval
+		if packetSockets.sweeper != nil {
+			packetSockets.sweeper.Reset(packetSweepInterval)
+		}
+		packetSockets.Unlock()
+	})
 	for deadline := time.Now().Add(5 * time.Second); collected.Load() != 3 || packetSocketCount(port) != 0; time.Sleep(10 * time.Millisecond) {
 		runtime.GC()
 		if time.Now().After(deadline) {
@@ -276,6 +283,7 @@ func TestPacketSocketOpenedAcrossAChangeIsReconciled(t *testing.T) {
 }
 
 // A socket its dial pinned to a source address stays where it is: the mover never sees it.
+// An unspecified source (0.0.0.0 or ::, e.g. sendThrough "::") is unpinned and still tracked.
 func TestPathChangeLeavesAPinnedPacketSocketAlone(t *testing.T) {
 	m := installMover(t, func(*stdnet.UDPAddr, bool) bool { return true })
 	server := udpServer(t)
@@ -290,6 +298,21 @@ func TestPathChangeLeavesAPinnedPacketSocketAlone(t *testing.T) {
 	}
 	if !echoes(conn.(*net.PacketConnWrapper)) {
 		t.Fatal("the pinned socket stopped working")
+	}
+	// Verify sendThrough "::" (net.AnyIPv6) is tracked as unpinned.
+	server6, err := stdnet.ListenUDP("udp6", &stdnet.UDPAddr{IP: stdnet.IPv6loopback})
+	if err != nil {
+		return // host without IPv6 loopback
+	}
+	t.Cleanup(func() { server6.Close() })
+	conn6, err := (&DefaultSystemDialer{}).Dial(ContextWithMovableSocket(context.Background()), net.AnyIPv6, net.DestinationFromAddr(server6.LocalAddr()), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { conn6.Close() })
+	SocketPathChanged()
+	if calls := m.called(serverPort(server6)); len(calls) != 1 || !calls[0].movable {
+		t.Fatalf("mover calls %+v for an unpinned :: socket, want 1 movable call", calls)
 	}
 }
 

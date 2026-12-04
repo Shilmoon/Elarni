@@ -48,6 +48,8 @@ type packetSocket struct {
 	lost    func() // from the dial's context, see ContextWithPathLoss
 }
 
+var packetSweepInterval = pathSweepInterval
+
 var packetSockets struct {
 	sync.Mutex
 	all     map[*packetSocket]struct{}
@@ -69,7 +71,8 @@ func trackPacketSocket(ctx context.Context, conn net.PacketConn, dest *stdnet.UD
 		return nil
 	}
 	// A socket its dial pinned to a source address or an interface, or a transparent one, keeps its path.
-	if src != nil && src != net.AnyIP || sockopt != nil && (sockopt.Interface != "" || sockopt.Tproxy.IsEnabled()) {
+	pinned := src != nil && !(src.Family().IsIP() && src.IP().IsUnspecified())
+	if pinned || sockopt != nil && (sockopt.Interface != "" || sockopt.Tproxy.IsEnabled()) {
 		return nil
 	}
 	s := &packetSocket{conn: weak.Make(udp), dest: dest, movable: movableSocket(ctx), lost: PathLossFromContext(ctx)}
@@ -83,15 +86,17 @@ func trackPacketSocket(ctx context.Context, conn net.PacketConn, dest *stdnet.UD
 		sweepPacketSocketsLocked()
 	}
 	if packetSockets.sweeper == nil {
-		packetSockets.sweeper = time.AfterFunc(pathSweepInterval, sweepPacketSockets)
+		packetSockets.sweeper = time.AfterFunc(packetSweepInterval, sweepPacketSockets)
 	}
 	packetSockets.Unlock()
 	// The socket may have been bound on the path a change since left, after that change copied the set.
 	if pathGeneration.Load() != generation {
 		if _, lost := s.reconcile(MovePacketSocket); lost {
 			// The caller never gets it: its dial fails as one does on a path that is gone.
-			s.forget()
-			udp.Close()
+			// Close only when this dial removed it; if movePacketSockets won forget(), it closed it.
+			if s.forget() {
+				udp.Close()
+			}
 			return errPacketSocketLost
 		}
 	}
@@ -116,7 +121,7 @@ func sweepPacketSockets() {
 		packetSockets.sweeper = nil
 		return
 	}
-	packetSockets.sweeper.Reset(pathSweepInterval)
+	packetSockets.sweeper.Reset(packetSweepInterval)
 }
 
 // open returns the socket's connection while it is open.

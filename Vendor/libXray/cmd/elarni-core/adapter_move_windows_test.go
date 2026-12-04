@@ -72,8 +72,11 @@ func testAdapters(t *testing.T, ipv6 bool) (loopback, other testAdapter) {
 			}
 		}
 	}
-	if loopback.index == 0 || other.index == 0 {
-		t.Fatalf("this test needs the loopback interface and an up adapter with an address of the family (IPv6: %v): got %+v and %+v", ipv6, loopback, other)
+	if loopback.index == 0 {
+		t.Fatalf("this test needs the loopback interface: got %+v", loopback)
+	}
+	if other.index == 0 {
+		t.Skipf("no up adapter with an address of the family (IPv6: %v)", ipv6)
 	}
 	return loopback, other
 }
@@ -82,11 +85,13 @@ func testAdapters(t *testing.T, ipv6 bool) (loopback, other testAdapter) {
 type moveFixture struct {
 	cache  *physicalNetworkCache
 	routes atomic.Pointer[[]physicalRoute]
+	loads  atomic.Int32
 }
 
 func newMoveFixture(t *testing.T, routes ...physicalRoute) *moveFixture {
 	f := &moveFixture{cache: &physicalNetworkCache{}}
 	f.cache.load = func() (*physicalNetworkSnapshot, error) {
+		f.loads.Add(1)
 		return &physicalNetworkSnapshot{routes: *f.routes.Load()}, nil
 	}
 	f.set(routes...)
@@ -162,7 +167,11 @@ func TestPathChangeMovesALostAdapterSocket(t *testing.T) {
 				t.Fatalf("socket opened on interface %d, want %d", got, other.index)
 			}
 			f.set(loopback.route(family.anywhere, 10)) // the first adapter lost its routes
+			loadsBefore := f.loads.Load()
 			internet.SocketPathChanged()
+			if got := f.loads.Load(); got != loadsBefore {
+				t.Fatalf("SocketPathChanged enumerated routes %d times during move, want 0", got-loadsBefore)
+			}
 			if got := boundIndex(t, conn, family.ipv6); got != loopback.index {
 				t.Fatalf("socket on interface %d after its adapter was lost, want %d", got, loopback.index)
 			}
