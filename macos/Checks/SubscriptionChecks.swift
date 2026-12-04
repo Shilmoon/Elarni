@@ -173,6 +173,33 @@ struct SubscriptionChecks {
       try expect(sharedStarts.earliestStart(["laneA"]) == 20.7,
                  "ProbeLanes advancing another lane erased concurrent laneA start")
       try expect(concurrent.next(at: 20.7)?.item == "x", "laneA did not start once shared spacing elapsed")
+      // A padded SNI emits both the normalized lane and the untrimmed lowercase lane so freshly
+      // computed keys still overlap persisted pre-change Apple digests across different server IPs.
+      let paddedKeys = try keys([
+        "protocol": "trojan",
+        "settings": ["servers": [["address": "192.0.2.9", "port": 443, "password": "x"]]],
+        "streamSettings": ["security": "tls", "tlsSettings": ["serverName": " Hop-SNI.Example "]],
+      ])
+      try expect(paddedKeys == hashed("192.0.2.9", "hop-sni.example", " hop-sni.example "),
+        "padded SNI did not retain both normalized and legacy untrimmed probe fingerprints")
+      let legacyPersisted: Set<String> = [probeFingerprint("192.0.2.8"), probeFingerprint(" hop-sni.example ")]
+      var migrationLanes = ProbeLanes(["persisted", "fresh"]) { $0 == "persisted" ? legacyPersisted : paddedKeys }
+      try expect(migrationLanes.next(at: 30.0)?.item == "persisted", "persisted pre-change server did not start")
+      try expect(migrationLanes.next(at: 30.499) == nil && migrationLanes.nextStart() == 30.5,
+        "freshly computed padded-SNI probe did not wait 500 ms behind persisted pre-change digest")
+      try expect(migrationLanes.next(at: 30.5)?.item == "fresh",
+        "freshly computed padded-SNI probe did not start after 500 ms")
+      let cleanKeys = try keys([
+        "protocol": "trojan",
+        "settings": ["servers": [["address": "192.0.2.10", "port": 443, "password": "x"]]],
+        "streamSettings": ["security": "tls", "tlsSettings": ["serverName": "hop-sni.example"]],
+      ])
+      var normalizedLanes = ProbeLanes(["padded", "clean"]) { $0 == "padded" ? paddedKeys : cleanKeys }
+      try expect(normalizedLanes.next(at: 40.0)?.item == "padded", "padded-SNI server did not start")
+      try expect(normalizedLanes.next(at: 40.499) == nil && normalizedLanes.nextStart() == 40.5,
+        "clean-SNI probe did not wait 500 ms behind padded-SNI probe")
+      try expect(normalizedLanes.next(at: 40.5)?.item == "clean",
+        "clean-SNI probe did not start after 500 ms")
     }
     // The core reads the provider's title and texts (D-1, D-7): provider_reply_cases.json "title: padded base64",
     // "announcement: undecodable base64 is absent", "announcement: base64 with CRLF and TAB keeps lines (D-1)".

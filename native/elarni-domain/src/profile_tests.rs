@@ -5441,7 +5441,9 @@ fn probe_lanes_normalize_literals_case_whitespace_deduplicate_and_handle_empty_o
             .1
     };
 
-    // Bracketed IPv6 literal and IPv4 literal deduplicate with their own bootstrap addresses.
+    // Bracketed IPv6 literal and IPv4 literal deduplicate with their own bootstrap addresses;
+    // padded SNI retains both the normalized lane and the untrimmed lowercase lane so fresh
+    // Apple probe fingerprints still overlap pre-change persisted digests.
     assert_eq!(
         lanes(json!({"outbounds": [{
             "protocol": "vless",
@@ -5451,7 +5453,7 @@ fn probe_lanes_normalize_literals_case_whitespace_deduplicate_and_handle_empty_o
                 "tlsSettings": {"serverName": "  Cover.Example \t\n"}
             }
         }]})),
-        vec!["2001:db8::1", "cover.example"]
+        vec!["  cover.example \t\n", "2001:db8::1", "cover.example"]
     );
 
     // Uncompressed IPv6 keeps both lowercased host and canonical bootstrap address so pacing
@@ -5464,8 +5466,9 @@ fn probe_lanes_normalize_literals_case_whitespace_deduplicate_and_handle_empty_o
         vec!["2001:0db8:0000:0000:0000:0000:0000:0001", "2001:db8::1"]
     );
 
-    // Whitespace-only realitySettings.serverName falls back to trimmed tlsSettings.serverName;
-    // duplicate lanes across multiple physical outbounds deduplicate in sorted order.
+    // Whitespace-only realitySettings.serverName falls back to tlsSettings.serverName (emitting
+    // both normalized and legacy untrimmed lowercase lanes when padded); duplicate lanes across
+    // multiple physical outbounds deduplicate in sorted order.
     assert_eq!(
         lanes(json!({"outbounds": [
             {
@@ -5484,7 +5487,7 @@ fn probe_lanes_normalize_literals_case_whitespace_deduplicate_and_handle_empty_o
                 "settings": {"address": "192.0.2.1", "port": 443, "serverName": "SHARED.EXAMPLE"}
             }
         ]})),
-        vec!["192.0.2.1", "shared.example"]
+        vec![" shared.example ", "192.0.2.1", "shared.example"]
     );
 
     // Empty outbounds, non-client outbounds, and non-physical cycles return no lanes.

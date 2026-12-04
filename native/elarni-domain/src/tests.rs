@@ -2173,7 +2173,12 @@ fn ffi_profile_endpoints_returns_endpoints_and_probe_lanes() {
     assert_eq!(endpoints[1]["addresses"], json!(["192.0.2.9"]));
     assert_eq!(
         reply["probeLanes"],
-        json!(["192.0.2.9", "hop-sni.example", "hop.example"])
+        json!([
+            " hop-sni.example ",
+            "192.0.2.9",
+            "hop-sni.example",
+            "hop.example"
+        ])
     );
 
     let invalid = json!({

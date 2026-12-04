@@ -1897,48 +1897,61 @@ fn normalize_probe_lane(value: &str) -> Option<String> {
     (!trimmed.is_empty()).then(|| trimmed.to_lowercase())
 }
 
-/// The SNI a handshake on `stream` to `host` sends: TLS/REALITY without a name sends the
-/// address; ShadowQUIC keeps its name in its own settings.
-fn probe_name(
+/// Inserts the normalized lane for `value`, plus its untrimmed lowercased form when
+/// leading/trailing whitespace was stripped, so freshly computed Apple `probeFingerprint`
+/// sets still overlap persisted pre-change digests that hashed untrimmed SNIs.
+fn push_sni_lanes(value: &str, lanes: &mut BTreeSet<String>) -> bool {
+    let Some(normalized) = normalize_probe_lane(value) else {
+        return false;
+    };
+    let raw_lower = value.to_lowercase();
+    if raw_lower != normalized {
+        lanes.insert(raw_lower);
+    }
+    lanes.insert(normalized);
+    true
+}
+
+/// Adds the SNI lane(s) a handshake on `stream` to `host` sends: TLS/REALITY without a name
+/// sends the address; ShadowQUIC keeps its name in its own settings.
+fn push_probe_name(
     outbound: Option<&Value>,
     stream: Option<&serde_json::Map<String, Value>>,
     host: &str,
-) -> Option<String> {
-    let stream_name = |key: &str| {
-        stream
+    lanes: &mut BTreeSet<String>,
+) {
+    for key in ["realitySettings", "tlsSettings"] {
+        if let Some(name) = stream
             .and_then(|s| s.get(key))
             .and_then(|settings| settings.get("serverName"))
             .and_then(Value::as_str)
-            .and_then(normalize_probe_lane)
-    };
-    let shadowquic_name = || {
-        (outbound
-            .and_then(|o| o.get("protocol"))
+            && push_sni_lanes(name, lanes)
+        {
+            return;
+        }
+    }
+    if outbound
+        .and_then(|o| o.get("protocol"))
+        .and_then(Value::as_str)
+        == Some("shadowquic")
+        && let Some(name) = outbound
+            .and_then(|o| o.get("settings"))
+            .and_then(|s| s.get("serverName"))
             .and_then(Value::as_str)
-            == Some("shadowquic"))
-        .then(|| {
-            outbound
-                .and_then(|o| o.get("settings"))
-                .and_then(|s| s.get("serverName"))
-                .and_then(Value::as_str)
-                .and_then(normalize_probe_lane)
+        && push_sni_lanes(name, lanes)
+    {
+        return;
+    }
+    if stream
+        .and_then(|s| s.get("security"))
+        .and_then(Value::as_str)
+        .is_some_and(|security| {
+            security.eq_ignore_ascii_case("tls") || security.eq_ignore_ascii_case("reality")
         })
-        .flatten()
-    };
-    let security_host = || {
-        stream
-            .and_then(|s| s.get("security"))
-            .and_then(Value::as_str)
-            .is_some_and(|security| {
-                security.eq_ignore_ascii_case("tls") || security.eq_ignore_ascii_case("reality")
-            })
-            .then(|| normalize_probe_lane(host))
-            .flatten()
-    };
-    stream_name("realitySettings")
-        .or_else(|| stream_name("tlsSettings"))
-        .or_else(shadowquic_name)
-        .or_else(security_host)
+        && let Some(lane) = normalize_probe_lane(host)
+    {
+        lanes.insert(lane);
+    }
 }
 
 /// The deduplicated, lowercased lanes a probe of `config` dials: every physical endpoint's host,
@@ -1973,9 +1986,7 @@ fn compute_probe_lanes(config: &Value, endpoints: &[ProfileEndpoint]) -> Vec<Str
             .nth(2)
             .and_then(|value| value.parse::<usize>().ok())
             .and_then(|index| outbounds.get(index));
-        if let Some(name) = probe_name(outbound, stream, &endpoint.host) {
-            lanes.insert(name);
-        }
+        push_probe_name(outbound, stream, &endpoint.host, &mut lanes);
     }
     lanes.into_iter().collect()
 }
