@@ -154,15 +154,25 @@ func Select(sums, signature []byte, kind Kind, current string) (Package, error) 
 	return *found, nil
 }
 
-// CheckFile reports whether the file at path is this package.
-func (p Package) CheckFile(path string) error {
+func (p Package) checkFileDigest(path string) error {
 	file, err := os.Open(path)
 	if err != nil {
-		return errChecksum
+		return errStorage
 	}
 	defer file.Close()
 	hash := sha256.New()
-	if _, err := io.Copy(hash, file); err != nil || hex.EncodeToString(hash.Sum(nil)) != p.SHA256 {
+	if _, err := io.Copy(hash, file); err != nil {
+		return errStorage
+	}
+	if hex.EncodeToString(hash.Sum(nil)) != p.SHA256 {
+		return errChecksum
+	}
+	return nil
+}
+
+// CheckFile reports whether the file at path is this package.
+func (p Package) CheckFile(path string) error {
+	if err := p.checkFileDigest(path); err != nil {
 		return errChecksum
 	}
 	return nil

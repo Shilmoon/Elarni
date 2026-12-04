@@ -238,4 +238,46 @@ func TestDownloadStorageFailureIsRetryable(t *testing.T) {
 	if staged, err := Staged(directory, Deb, "0.6.1"); err != nil || staged != got {
 		t.Fatalf("staged after retry: %+v, %v", staged, err)
 	}
+
+	// 3. Failing to open or read the downloaded package during digest verification (e.g. cache eviction
+	// or local read I/O error) returns retryable assets_unavailable rather than update_checksum_mismatch.
+	for name, sabotage := range map[string]func(string) error{
+		"missing package file": func(path string) error { return os.Remove(path) },
+		"unreadable directory": func(path string) error {
+			if err := os.Remove(path); err != nil {
+				return err
+			}
+			return os.Mkdir(path, 0o700)
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			dir := filepath.Join(t.TempDir(), "update")
+			req := Request{Assets: assets, Kind: Deb, Directory: dir}
+			once := true
+			sabotagedFetch := func(ctx context.Context, address string, limit int64, destination string) ([]byte, error) {
+				body, err := server.fetch(ctx, address, limit, destination)
+				if err == nil && destination != "" && once {
+					once = false
+					if err := sabotage(destination); err != nil {
+						return nil, err
+					}
+				}
+				return body, err
+			}
+			_, err := Download(context.Background(), req, "0.6.1", sabotagedFetch)
+			if errorText(err) != "assets_unavailable" || Permanent(err) {
+				t.Fatalf("%s: err=%v permanent=%v, want retryable assets_unavailable", name, err, Permanent(err))
+			}
+			if left := entries(t, dir); len(left) != 0 {
+				t.Fatalf("%s: failed staging left %v", name, left)
+			}
+			got, err := Download(context.Background(), req, "0.6.1", server.fetch)
+			if err != nil || got.Version != "0.7.0" {
+				t.Fatalf("%s retry: got=%+v err=%v", name, got, err)
+			}
+			if staged, err := Staged(dir, Deb, "0.6.1"); err != nil || staged != got {
+				t.Fatalf("%s staged after retry: %+v, %v", name, staged, err)
+			}
+		})
+	}
 }

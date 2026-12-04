@@ -87,7 +87,7 @@ func download(ctx context.Context, request Request, current string, fetch Fetch)
 	if _, err := fetch(ctx, source, maxPackage, path); err != nil {
 		return Package{}, err
 	}
-	if err := found.CheckFile(path); err != nil {
+	if err := found.checkFileDigest(path); err != nil {
 		return Package{}, err
 	}
 	// The signed sums come last: Staged finds nothing until the package is whole.
