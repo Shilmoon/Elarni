@@ -69,5 +69,34 @@ class EnvironmentReuse(unittest.TestCase):
             self.assertNotEqual(before, after)
 
 
+class BuildAndroidNativeGoToolchain(unittest.TestCase):
+    def _load(self):
+        path = Path(__file__).with_name('build-android-native')
+        loader = importlib.machinery.SourceFileLoader('build_android_native', str(path))
+        spec = importlib.util.spec_from_loader('build_android_native', loader)
+        assert spec is not None
+        module = importlib.util.module_from_spec(spec)
+        loader.exec_module(module)
+        return module
+
+    def test_prefers_mise_three_part_version_and_rejects_two_part_go_work(self):
+        mod = self._load()
+        with tempfile.TemporaryDirectory(prefix='elarni-android-go-') as tmp:
+            root = Path(tmp)
+            # Two-part go.work alone must be rejected rather than emitting invalid GOTOOLCHAIN=go1.28.
+            (root / 'go.work').write_text('go 1.28\n', encoding='utf-8')
+            with self.assertRaises(SystemExit):
+                mod.go_toolchain(root)
+            # mise.toml three-part pin wins over two-part go.work.
+            (root / 'mise.toml').write_text('[tools]\ngo = "1.27.4"\n', encoding='utf-8')
+            self.assertEqual(mod.go_toolchain(root), 'go1.27.4')
+            # Without mise.toml, a three-part toolchain directive in go.work is preferred over two-part go.
+            (root / 'mise.toml').unlink()
+            (root / 'go.work').write_text('go 1.28\ntoolchain go1.28.1\n', encoding='utf-8')
+            self.assertEqual(mod.go_toolchain(root), 'go1.28.1')
+            # Real repository pin resolves cleanly.
+            self.assertRegex(mod.go_toolchain(Path(__file__).resolve().parent.parent), r'^go\d+\.\d+\.\d+$')
+
+
 if __name__ == '__main__':
     unittest.main(verbosity=2)

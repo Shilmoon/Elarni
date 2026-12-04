@@ -151,9 +151,14 @@ def ed25519_verify(public_key, message, signature):
 
 def load_update_public_keys(update_go=None):
     """Load pinned base64 Ed25519 release public keys from Vendor/libXray/update/update.go."""
-    path = Path(update_go) if update_go is not None else ROOT / 'Vendor/libXray/update/update.go'
-    if not path.is_file():
-        return UPDATE_PUBLIC_KEYS
+    if update_go is not None:
+        path = Path(update_go)
+        if not path.is_file():
+            raise DraftError(f'update public-key source does not exist: {path}')
+    else:
+        path = ROOT / 'Vendor/libXray/update/update.go'
+        if not path.is_file():
+            return UPDATE_PUBLIC_KEYS
     text = path.read_text(encoding='utf-8')
     block = re.search(r'var\s+keys\s*=\s*publicKeys\s*\((.*?)\)', text, re.S)
     if not block:
@@ -389,6 +394,14 @@ def sha256(path):
     return digest.hexdigest()
 
 
+def run_sort_key(run_uri):
+    """Order GitHub Actions runInvocationURI values numerically by (run_id, attempt)."""
+    match = re.search(r'/actions/runs/(\d+)(?:/attempts/(\d+))?$', run_uri)
+    if match:
+        return (1, int(match[1]), int(match[2] or 1), run_uri)
+    return (0, 0, 0, run_uri)
+
+
 def check_draft(directory, tag, commit, verify, unsigned_apk, *,
                 public_keys=None, verify_bundle=None, verify_apk=None, verify_apk_meta=None,
                 expected_apk_cert_sha256=None, allow_unpinned_apk_cert=False):
@@ -453,7 +466,7 @@ def check_draft(directory, tag, commit, verify, unsigned_apk, *,
     if not common:
         raise DraftError('the files are not from one build: ' +
                          ', '.join(f'{name} from {" or ".join(sorted(runs))}' for name, runs in builds.items()))
-    run = sorted(common)[-1]
+    run = max(common, key=run_sort_key)
     subjects = {}
     for runs in builds.values():
         subjects.update(runs[run])

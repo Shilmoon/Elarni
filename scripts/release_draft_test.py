@@ -25,6 +25,7 @@ from release_draft import (  # noqa: E402
     parse_apksigner_output,
     parse_detached_provenance_bundle,
     pubspec_version,
+    run_sort_key,
     verify_sums_signature,
 )
 
@@ -178,6 +179,16 @@ class Ed25519AndParsers(unittest.TestCase):
         update_go = ROOT / 'Vendor/libXray/update/update.go'
         self.assertTrue(update_go.is_file())
         self.assertEqual(load_update_public_keys(update_go), UPDATE_PUBLIC_KEYS)
+        with self.assertRaises(DraftError) as raised:
+            load_update_public_keys(ROOT / 'Vendor/libXray/update/does_not_exist.go')
+        self.assertIn('does not exist', str(raised.exception))
+
+    def test_run_sort_key_orders_run_and_attempt_numerically(self):
+        r9 = 'https://github.com/example/elarni/actions/runs/10/attempts/9'
+        r10 = 'https://github.com/example/elarni/actions/runs/10/attempts/10'
+        r100 = 'https://github.com/example/elarni/actions/runs/100/attempts/1'
+        self.assertEqual(max([r9, r10], key=run_sort_key), r10)
+        self.assertEqual(max([r9, r10, r100], key=run_sort_key), r100)
 
     def test_verify_sums_signature_rejects_dummy_and_wrong_key(self):
         sums = b'a' * 64 + b'  elarni_0.7.0-17_amd64.deb\n'
@@ -518,6 +529,36 @@ class Draft(unittest.TestCase):
     def test_the_unsigned_apk_compared_is_the_attested_one(self):
         apk(self.build / UNSIGNED, {**self.code, 'classes.dex': 'other code'})
         self.refused('unsigned APK')
+
+    def test_numeric_attempt_selection_picks_attempt_10_over_attempt_9(self):
+        attempt_9 = 'https://github.com/example/elarni/actions/runs/7/attempts/9'
+        attempt_10 = 'https://github.com/example/elarni/actions/runs/7/attempts/10'
+        (self.draft / PROVENANCE).write_text(make_intoto_bundle(self.subjects, run=attempt_10))
+        self.sums()
+        seen = []
+
+        def verify(path):
+            d = digest(path)
+            if d in self.subjects.values():
+                return [{'run': attempt_9, 'subjects': dict(self.subjects)},
+                        {'run': attempt_10, 'subjects': dict(self.subjects)}]
+            return []
+
+        def verify_bundle(bundle_path, _sample_path):
+            seen.append(bundle_path.name)
+            return [{'run': attempt_10, 'commit': COMMIT, 'subjects': dict(self.subjects)}]
+
+        checked = check_draft(
+            self.draft, 'v0.7.0', COMMIT, verify,
+            lambda run, name, _d: self.build / name,
+            verify_bundle=verify_bundle,
+            public_keys=(TEST_PUB_B64,),
+            expected_apk_cert_sha256=CERT_SHA256,
+            verify_apk=lambda _p: CERT_SHA256,
+            verify_apk_meta=lambda _p, _v, _b: {'version': '0.7.0', 'build': '17'},
+        )
+        self.assertEqual(checked['run'], attempt_10)
+        self.assertEqual(seen, [PROVENANCE])
 
     def test_the_apk_must_be_signed_and_alone(self):
         (self.draft / SIGNED).write_bytes((self.build / UNSIGNED).read_bytes())

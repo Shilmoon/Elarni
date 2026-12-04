@@ -14,6 +14,9 @@ function Get-Verified {
         [Parameter(Mandatory)] [ValidatePattern('^[0-9A-Fa-f]{64}$')] [string]$sha256
     )
     $file = Join-Path $downloads ([IO.Path]::GetFileName($url))
+    if ((Test-Path $file) -and (Get-FileHash $file -Algorithm SHA256).Hash -ne $sha256) {
+        Remove-Item $file -Force
+    }
     if (-not (Test-Path $file)) {
         $partial = "$file.partial"
         Invoke-WebRequest $url -OutFile $partial

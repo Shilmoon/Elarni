@@ -81,7 +81,7 @@ jobs:
           jobs=$(printf '%s\n' "$files" | python3 scripts/check-changed --ci-jobs $all)
           case " $jobs " in *' linux '*) linux=true ;; *) linux=false ;; esac
           ios_ui=false
-          if [ "$GITHUB_EVENT_NAME" != pull_request ] || printf '%s\n' "$files" | grep -qE '^ios/'; then
+          if [ "$GITHUB_EVENT_NAME" != pull_request ] || [ "$files" = many ] || printf '%s\n' "$files" | grep -qE '^(ios/|macos/)'; then
             ios_ui=true
           fi
           {
@@ -364,11 +364,9 @@ jobs:
         # The disk image is packaged on main and manual runs; pull requests check the ZIP.
         run: python scripts/check_report.py -- python scripts/package-macos --app .build/release-macos/Build/Products/Release/Elarni.app --output .build/release-candidate --unsigned ${{ github.event_name != 'pull_request' && '--dmg' || '' }}
       - name: Windows diagnostic candidate
+        # scripts/build-diagnostics-windows also runs scripts/check-windows-diagnostics on the staged core.
         if: matrix.release && runner.os == 'Windows'
         run: python scripts/check_report.py -- python scripts/build-diagnostics-windows --bundle build/windows/x64/runner/Release --output .build/diagnostics-windows
-      - name: Windows diagnostic recording check
-        if: matrix.release && runner.os == 'Windows'
-        run: python scripts/check-windows-diagnostics --core .build/diagnostics-windows/bundle/elarni-core.exe
       - name: macOS unsigned diagnostic build
         if: matrix.release && runner.os == 'macOS' && github.event_name != 'pull_request'
         # scripts/build-diagnostics-macos needs the team's signing identity; this builds its configuration unsigned.

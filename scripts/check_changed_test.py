@@ -106,15 +106,25 @@ class CheckChangedSelection(unittest.TestCase):
             self.assertEqual(self.selection()[0], sorted(['go', 'rust', 'windows'] + LINT) if DESKTOP else ['go', 'ios', 'rust', 'swift'], path)
             (self.root / path).unlink()
 
-    def test_cmakelists_and_non_test_dart_files_under_test_are_unmapped_not_quiet_or_green(self):
+    def test_cmakelists_packaged_notices_and_native_tests_are_unmapped_not_quiet(self):
         for path in ('windows/CMakeLists.txt', 'linux/runner/CMakeLists.txt',
-                     'test/linux_desktop_host_test.cc', 'test/windows_vpn_features.dart',
+                     'test/linux_desktop_host_test.cc',
                      'LICENSE', 'NOTICE', 'THIRD_PARTY_NOTICES'):
             with self.subTest(path=path):
                 self.write(path)
                 selected, notes = self.selection()
                 self.assertEqual(selected, [], path)
                 self.assertIn(path, notes)
+                (self.root / path).unlink()
+
+    def test_all_dart_files_under_test_select_flutter(self):
+        for path in ('test/windows_vpn_features.dart', 'test/linux_desktop_acceptance.dart',
+                     'test/support/fake_tunnel_control.dart'):
+            with self.subTest(path=path):
+                self.write(path)
+                selected, notes = self.selection()
+                self.assertEqual(selected, ['flutter'], path)
+                self.assertEqual(notes, '', path)
                 (self.root / path).unlink()
 
     def test_apple_localization_edits_select_flutter_l10n_checks(self):

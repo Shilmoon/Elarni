@@ -92,7 +92,7 @@ def select(paths):
             desktop = path.startswith('test/windows_proxy') or path.startswith('test/windows_') and path.endswith('.png')
             if desktop:
                 hits |= {'flutter', 'windows'}
-            elif path.endswith('_test.dart') or path.startswith('test/support/'):
+            elif path.endswith('.dart'):
                 hits.add('flutter')
         # The iPhone app links the macOS sources (ios/Elarni/*/Shared); the macOS suites compile nothing of ios/.
         # test/l10n_test.dart validates Apple localization catalogs and MainMenu strings/XIB.

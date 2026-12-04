@@ -38,11 +38,21 @@ jobs:
 
   govulncheck:
     name: go vulnerabilities (${{ matrix.goos }})
-    runs-on: ubuntu-24.04
+    runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
-        goos: [linux, windows, darwin]
+        include:
+          - goos: linux
+            os: ubuntu-24.04
+            cgo: '0'
+          - goos: windows
+            os: ubuntu-24.04
+            cgo: '0'
+          # Darwin builds enable cgo (linked_cgo.go, cgo_bridge), which requires a native macOS toolchain.
+          - goos: darwin
+            os: macos-15
+            cgo: '1'
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -51,7 +61,7 @@ jobs:
         with:
           version: 2026.9.8
           install_args: go
-      # Build govulncheck for the Linux host first so cross-OS GOOS scans never try to execute a foreign binary.
+      # Build govulncheck for the runner host first so cross-OS GOOS scans never try to execute a foreign binary.
       - name: Install govulncheck for the host
         run: GOBIN="$RUNNER_TEMP/bin" go install golang.org/x/vuln/cmd/govulncheck@v1.9.0
       # Reports only vulnerabilities the shipped core can reach on each desktop/mobile OS tag set.
@@ -59,7 +69,7 @@ jobs:
         working-directory: Vendor/libXray
         env:
           GOOS: ${{ matrix.goos }}
-          CGO_ENABLED: 0
+          CGO_ENABLED: ${{ matrix.cgo }}
         run: '"$RUNNER_TEMP/bin/govulncheck" ./...'
 
   cargo-audit:
