@@ -29,6 +29,7 @@ if [ "$unit_only" -eq 0 ] && [ "$target" = --build ]; then
 fi
 mkdir -p .build/ios/checks
 run=$(mktemp -d "$root/.build/ios/checks/run-XXXXXX")
+test_status=0
 if [ "$unit_only" -eq 1 ]; then
   xcodebuild -quiet -project ios/Elarni/Elarni.xcodeproj -scheme Elarni \
     -configuration Debug -destination "platform=iOS Simulator,id=$target" \
@@ -36,14 +37,64 @@ if [ "$unit_only" -eq 1 ]; then
     -parallel-testing-enabled NO -collect-test-diagnostics never \
     -test-timeouts-enabled YES -default-test-execution-time-allowance 30 -maximum-test-execution-time-allowance 60 \
     -only-testing:ElarniTests \
-    CODE_SIGNING_ALLOWED=YES CODE_SIGN_IDENTITY=- test
+    CODE_SIGNING_ALLOWED=YES CODE_SIGN_IDENTITY=- test || test_status=$?
 else
   xcodebuild -quiet -project ios/Elarni/Elarni.xcodeproj -scheme Elarni \
     -configuration Debug -destination "platform=iOS Simulator,id=$target" \
     -derivedDataPath .build/ios/DerivedData -resultBundlePath "$run/Tests.xcresult" \
     -parallel-testing-enabled NO -collect-test-diagnostics never \
     -test-timeouts-enabled YES -default-test-execution-time-allowance 30 -maximum-test-execution-time-allowance 60 \
-    CODE_SIGNING_ALLOWED=YES CODE_SIGN_IDENTITY=- test
+    CODE_SIGNING_ALLOWED=YES CODE_SIGN_IDENTITY=- test || test_status=$?
+fi
+if [ "$test_status" -ne 0 ]; then
+  if [ -d "$run/Tests.xcresult" ]; then
+    xcrun xcresulttool get test-results summary --path "$run/Tests.xcresult" > "$run/summary.json" 2>/dev/null || true
+    xcrun xcresulttool get test-results tests --path "$run/Tests.xcresult" > "$run/tests.json" 2>/dev/null || true
+    "$elarni_python" - "$run/summary.json" "$run/tests.json" <<'PY' || true
+import json, sys
+from pathlib import Path
+
+summary_path, tests_path = Path(sys.argv[1]), Path(sys.argv[2])
+summary = json.loads(summary_path.read_text()) if summary_path.is_file() and summary_path.stat().st_size else {}
+tests = json.loads(tests_path.read_text()) if tests_path.is_file() and tests_path.stat().st_size else {}
+if 'passedTests' in summary:
+    print(f"iOS: {summary.get('passedTests', 0)} passed, {summary.get('failedTests', 0)} failed, {summary.get('skippedTests', 0)} skipped")
+print(f"Results: {summary_path.parent}")
+
+printed = 0
+for item in summary.get('testFailures') or ():
+    target = item.get('targetName') or ''
+    test_id = item.get('testIdentifierString') or item.get('testName') or 'unknown'
+    label = f'{target}/{test_id}' if target and not test_id.startswith(target + '/') else test_id
+    message = ' '.join((item.get('failureText') or '').split()) or 'failed without message'
+    print(f'FAILED {label}: {message}')
+    printed += 1
+
+if not printed and tests:
+    def walk_failed(nodes, trail=()):
+        for node in nodes:
+            name = node.get('name', '')
+            ntype = node.get('nodeType', '')
+            if ntype == 'Test Case' and node.get('result') not in (None, 'Passed', 'Expected Failure'):
+                msgs = []
+                def collect(children):
+                    for child in children:
+                        if child.get('nodeType') == 'Failure Message':
+                            text = ' '.join(filter(None, [child.get('name', ''), child.get('details', '')]))
+                            if text:
+                                msgs.append(text)
+                        collect(child.get('children', ()))
+                collect(node.get('children', ()))
+                label = '/'.join((*trail, name)) if trail else name
+                detail = ' | '.join(msgs) if msgs else (node.get('details') or node.get('result') or 'failed')
+                print(f'FAILED {label}: {detail}')
+            else:
+                next_trail = (*trail, name.removesuffix('.xctest')) if ntype in ('Unit test bundle', 'UI test bundle', 'Test Suite') and name else trail
+                walk_failed(node.get('children', ()), next_trail)
+    walk_failed(tests.get('testNodes', ()))
+PY
+  fi
+  exit "$test_status"
 fi
 xcrun xcresulttool get test-results summary --path "$run/Tests.xcresult" > "$run/summary.json"
 xcrun xcresulttool get test-results tests --path "$run/Tests.xcresult" > "$run/tests.json"
