@@ -14,7 +14,6 @@ import (
 	"path/filepath"
 	"runtime"
 	"strconv"
-	"strings"
 	"sync/atomic"
 	"syscall"
 	"time"
@@ -42,7 +41,7 @@ func readPhysicalDNSServers() ([]string, error) {
 	servers := []string{}
 	seen := map[string]bool{}
 	for _, adapter := range adapters {
-		if adapter.OperStatus != winipcfg.IfOperStatusUp || strings.HasPrefix(strings.ToLower(adapter.FriendlyName()), "elarni-") {
+		if adapter.OperStatus != winipcfg.IfOperStatusUp || isTunnelInterface(adapter.LUID, adapter.FriendlyName()) {
 			continue
 		}
 		for dns := adapter.FirstDNSServerAddress; dns != nil; dns = dns.Next {

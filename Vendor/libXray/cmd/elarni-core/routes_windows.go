@@ -405,6 +405,26 @@ func routesOn(routes []physicalRoute, index uint32, address netip.Addr) bool {
 	return false
 }
 
+// activeTunnelLUID holds the running Elarni TUN adapter's InterfaceLUID so physical
+// route and DNS enumeration exclude the tunnel by identity rather than its mutable alias.
+var activeTunnelLUID atomic.Uint64
+
+func setActiveTunnelLUID(luid winipcfg.LUID) {
+	activeTunnelLUID.Store(uint64(luid))
+}
+
+// isTunnelInterface reports whether an interface is Elarni's active TUN adapter.
+// When an active tunnel LUID is registered, exclusion matches that LUID directly
+// (so a renamed TUN adapter is still excluded and an unrelated "elarni-*" interface
+// is not mistakenly dropped); when no LUID is registered, it falls back to the
+// "elarni-" alias prefix.
+func isTunnelInterface(luid winipcfg.LUID, alias string) bool {
+	if active := activeTunnelLUID.Load(); active != 0 {
+		return uint64(luid) == active
+	}
+	return strings.HasPrefix(strings.ToLower(alias), "elarni-")
+}
+
 // Exclude our capture adapters on every refresh, including after TUN startup.
 // Retain longest-prefix routing for LAN/overlay destinations and normal metrics.
 // The loopback interface is left out too: Block traffic without VPN keeps its fallback routes
@@ -421,14 +441,17 @@ func readPhysicalNetwork(control func(string, string, syscall.RawConn) error) (*
 		return nil, errors.New("route_unavailable")
 	}
 	available := make(map[uint32]bool, len(interfaces))
+	names := make(map[uint32]string, len(interfaces))
 	for _, iface := range interfaces {
-		available[uint32(iface.Index)] = iface.Flags&net.FlagUp != 0 && iface.Flags&net.FlagLoopback == 0 && !strings.HasPrefix(strings.ToLower(iface.Name), "elarni-")
+		index := uint32(iface.Index)
+		available[index] = iface.Flags&net.FlagUp != 0 && iface.Flags&net.FlagLoopback == 0
+		names[index] = iface.Name
 	}
 	routes := []physicalRoute{}
 	metrics := map[[2]uint32]uint64{}
 	for _, row := range rows {
 		prefix := row.DestinationPrefix.Prefix()
-		if !prefix.IsValid() || !available[row.InterfaceIndex] {
+		if !prefix.IsValid() || !available[row.InterfaceIndex] || isTunnelInterface(row.InterfaceLUID, names[row.InterfaceIndex]) {
 			continue
 		}
 		family := windows.AF_INET

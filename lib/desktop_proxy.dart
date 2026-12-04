@@ -26,6 +26,8 @@ part 'desktop_proxy_runtime.dart';
 part 'desktop_proxy_automation.dart';
 
 final class DesktopProxy {
+  static const defaultHelperExitGrace = Duration(seconds: 10);
+
   ({String node, double at, int epoch})? _verifiedHealth;
   DesktopProxy({
     required this.corePath,
@@ -67,7 +69,7 @@ final class DesktopProxy {
        _confirmLink = confirmLink,
        // Tests shorten these waits; the defaults bound real helpers and networks.
        _replyTimeout = replyTimeout ?? const Duration(seconds: 20),
-       _helperExitGrace = helperExitGrace ?? const Duration(seconds: 10),
+       _helperExitGrace = helperExitGrace ?? defaultHelperExitGrace,
        _managedListTimeout = managedListTimeout ?? const Duration(seconds: 10),
        _automationProbeSeconds = automationProbeSeconds ?? 5,
        _automationRetrySeconds = automationRetrySeconds,
@@ -260,6 +262,7 @@ final class DesktopProxy {
   // past the ports.
   ({int port, String reason, int seq})? _listenerLogged;
   Future<CatalogMap>? _disconnecting;
+  Future<CatalogMap>? _manualDisconnecting;
   Future<Process>? _process, _lease;
   StreamIterator<List<int>>? _leaseOutput;
   Future<int>? _leaseExit;
@@ -1029,8 +1032,23 @@ final class DesktopProxy {
       for (final worker in _workers.toList()) {
         worker.kill();
       }
-      if (_catalog?.settings.disconnectOnSleep == true) await _disconnect();
-      _automation.status = 'sleeping';
+      if (_catalog?.settings.disconnectOnSleep == true) {
+        final existing = _disconnecting;
+        if (existing != null) {
+          await existing.catchError((Object _) => <String, Object?>{});
+        } else {
+          Future<CatalogMap>? task;
+          task = () async {
+            await _disconnect();
+            return <String, Object?>{'state': _state};
+          }().whenComplete(() {
+            if (_disconnecting == task) _disconnecting = null;
+          });
+          _disconnecting = task;
+          await task;
+        }
+      }
+      if (_automation.sleeping) _automation.status = 'sleeping';
     }
   }
 

@@ -263,24 +263,57 @@ func startVPN(payload json.RawMessage) (any, error) {
 	return map[string]any{"adapter": reply.Adapter, "helperPid": expected}, nil
 }
 
+var (
+	vpnStartWriteWait = 15 * time.Second
+	vpnStartWait      = 45 * time.Second
+)
+
 // sendVPNStart writes a start and the geofiles that follow it, then waits for the child's answer.
 func sendVPNStart(pipe io.Writer, replies <-chan vpnReply, handshake vpnHandshake, assets map[string][]byte) (vpnReply, bool, error) {
 	handshake.Assets = map[string]int{}
 	for name, data := range assets {
 		handshake.Assets[name] = len(data)
 	}
-	if err := writeFrame(pipe, handshake); err != nil {
-		return vpnReply{}, false, err
+	deadliner, hasDeadline := pipe.(interface{ SetWriteDeadline(time.Time) error })
+	if hasDeadline {
+		_ = deadliner.SetWriteDeadline(time.Now().Add(vpnStartWriteWait))
 	}
-	for _, name := range []string{"geoip.dat", "geosite.dat"} {
-		if data := assets[name]; data != nil {
-			if _, err := io.Copy(pipe, bytes.NewReader(data)); err != nil {
-				return vpnReply{}, false, err
+	sent := make(chan error, 1)
+	go func() {
+		if err := writeFrame(pipe, handshake); err != nil {
+			sent <- err
+			return
+		}
+		for _, name := range []string{"geoip.dat", "geosite.dat"} {
+			if data := assets[name]; data != nil {
+				if _, err := io.Copy(pipe, bytes.NewReader(data)); err != nil {
+					sent <- err
+					return
+				}
 			}
 		}
+		sent <- nil
+	}()
+	select {
+	case err := <-sent:
+		if hasDeadline {
+			_ = deadliner.SetWriteDeadline(time.Time{})
+		}
+		if err != nil {
+			return vpnReply{}, false, err
+		}
+	case <-awakeAfter(vpnStartWriteWait):
+		if hasDeadline {
+			_ = deadliner.SetWriteDeadline(time.Now())
+		}
+		return vpnReply{}, false, errors.New("vpn_timeout")
 	}
-	reply, ok := <-replies
-	return reply, ok, nil
+	select {
+	case reply, ok := <-replies:
+		return reply, ok, nil
+	case <-awakeAfter(vpnStartWait):
+		return vpnReply{}, false, errors.New("vpn_timeout")
+	}
 }
 
 // handshake is what the child is told of a request: for a start, and for a reload, which the
@@ -1016,6 +1049,8 @@ func runVPNTunnel(pipe io.Writer, parent windows.Handle, request vpnCommand, com
 	} else {
 		xray.SetMemoryLimit(math.MaxInt64)
 	}
+	// Clear after StopXray closes the Wintun adapter so shutdown refreshes still exclude it by LUID.
+	defer setActiveTunnelLUID(0)
 	// The caller lifts the DNS guard after this returns, so DNS stays blocked until
 	// the tunnel is gone.
 	go func() { started <- xray.RunXrayFromJSON(string(config)) }()
@@ -1053,6 +1088,8 @@ func runVPNTunnel(pipe io.Writer, parent windows.Handle, request vpnCommand, com
 	if err != nil {
 		return fail("adapter", err)
 	}
+	setActiveTunnelLUID(iface.InterfaceLUID)
+	physicalNetwork.invalidate()
 	protected, err := share.WindowsProtectedRoutes(request.RoutePolicy)
 	if err != nil {
 		return fail("routes", err)

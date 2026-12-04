@@ -227,6 +227,21 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
 
 ### Fixed
 
+- Linux: cancelling or quitting while a replacement tunnel is starting no longer strands the
+  previous kill-switch network or leaves two `/run/elarni-vpn/*.json` records behind. When
+  releasing (`Block traffic without VPN` off), both networks are cleaned up; when keeping the kill
+  switch, only the half-started replacement is cleaned up so the previous record stays single-owner.
+- Windows and Linux: quitting while `runVPN` or `reloadVPN` is in flight with `Block traffic
+  without VPN` enabled now waits briefly for the reply to send `stopVPN {release: true}` (and runs
+  a bounded fallback `clearVPNGuard` if the helper had to be reaped), and the default desktop quit
+  deadline (15 s) now exceeds the 10 s helper exit grace.
+- Windows and Linux: a failed `runVPN` before installing a guard (such as `vpn_guard_busy` or
+  `elevation_denied`) no longer marks the kill-switch guard as kept or held, and sleep-triggered
+  disconnects serialize through `_disconnecting` without overwriting post-wake status back to
+  `sleeping`.
+- Windows: `sendVPNStart` now bounds both pipe writes and startup replies with awake-time
+  deadlines, and physical route and DNS enumeration exclude the active TUN adapter by its
+  `InterfaceLUID` (falling back to the `elarni-` alias prefix only when no tunnel LUID is active).
 - Server names from a provider lose control characters and text-direction overrides, and line
   breaks and tabs in them become spaces. A server without a name, or with one over 256 characters, is named
   after its protocol, transport and security ("VLESS · tcp · reality") on every platform, instead

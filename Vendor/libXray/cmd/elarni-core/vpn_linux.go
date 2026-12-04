@@ -717,6 +717,7 @@ const linuxPauseWait = 10 * time.Second
 func superviseLinuxTunnels(ctx context.Context, commands <-chan linuxCommand, closed <-chan struct{}, send func(linuxReply) error, owner int, host linuxTunnelHost) (code int) {
 	var worker *linuxChild
 	var network linuxNetwork
+	var previous linuxNetwork
 	var active *os.File
 	// With Block traffic without VPN, only a requested stop removes the network. After
 	// any other end it stays, with the tunnel lock, and blocks traffic until the next
@@ -725,12 +726,26 @@ func superviseLinuxTunnels(ctx context.Context, commands <-chan linuxCommand, cl
 	// held says the app's restart stop kept the network: unlike a lost tunnel's, a plain
 	// stop then removes it, so a disconnect during a restart leaves nothing blocked.
 	var held bool
+	// starting is true while a worker has been sent "start" and has not yet answered:
+	// it is not in its command loop, so cleanup stops it directly without sending "pause".
+	var starting bool
+	releaseNetwork := func(target *linuxNetwork) error {
+		if target.Name == "" {
+			return nil
+		}
+		if err := host.cleanup(*target); err != nil {
+			return err
+		}
+		host.forget(*target)
+		*target = linuxNetwork{}
+		return nil
+	}
 	// release removes interception before the worker's DNS listener and tunnel, then the
 	// rest. A failure keeps the network recorded for another attempt. A worker that had to
 	// be killed leaves no state in this process.
 	release := func() error {
 		if worker != nil {
-			if network.Name != "" {
+			if network.Name != "" && !starting {
 				// Its firewall keeper would put back what this removes. A worker that does not
 				// answer has its input closed by the request; the cleanup after its stop removes
 				// whatever it put back.
@@ -740,18 +755,32 @@ func superviseLinuxTunnels(ctx context.Context, commands <-chan linuxCommand, cl
 			_ = worker.stop()
 			worker = nil
 		}
-		if network.Name == "" {
-			return nil
-		}
-		if err := host.cleanup(network); err != nil {
-			return err
-		}
-		host.forget(network)
-		network = linuxNetwork{}
-		return nil
+		starting = false
+		return releaseNetwork(&network)
 	}
 	// ended follows a tunnel that ended without a requested stop.
 	ended := func() error {
+		if previous.Name != "" {
+			// A replacement start ended before replacing previous (cancel/EOF while
+			// waiting on the worker, or an earlier cleanup failure):
+			// - When release is intended (!block), clean up both network and previous
+			//   so an old host-wide kill switch is never stranded.
+			// - When block is true, clean up the half-started replacement and keep
+			//   only previous so deadLinuxNetwork() still sees a single record.
+			errNet := release()
+			if !block {
+				errPrev := releaseNetwork(&previous)
+				if errNet != nil {
+					return errNet
+				}
+				return errPrev
+			}
+			if errNet != nil {
+				return errNet
+			}
+			network, previous = previous, linuxNetwork{}
+			return nil
+		}
 		if !block || network.Name == "" {
 			return release()
 		}
@@ -759,10 +788,11 @@ func superviseLinuxTunnels(ctx context.Context, commands <-chan linuxCommand, cl
 			_ = worker.stop()
 			worker = nil
 		}
+		starting = false
 		return nil
 	}
 	unlock := func() {
-		if active != nil && network.Name == "" {
+		if active != nil && network.Name == "" && previous.Name == "" {
 			active.Close()
 			active = nil
 		}
@@ -847,15 +877,16 @@ func superviseLinuxTunnels(ctx context.Context, commands <-chan linuxCommand, cl
 			// removed first, traffic left outside while the tunnel started. Its tunnel is
 			// gone, so its table is empty and its rules route nothing; its guard rejects
 			// this tunnel's traffic for the moment both exist.
-			previous := network
+			previous = network
 			network, held = linuxNetwork{}, false
+			wantBlock := command.Request.RoutePolicy != nil && command.Request.RoutePolicy.BlockWithoutVPN
+			block = wantBlock
 			reply := linuxReply{Error: "vpn_start_failed"}
 			var err error
 			if active == nil {
 				active, err = host.lock()
 			}
-			if err == nil && previous.Name == "" && host.adopt != nil &&
-				command.Request.RoutePolicy != nil && command.Request.RoutePolicy.BlockWithoutVPN {
+			if err == nil && previous.Name == "" && host.adopt != nil && wantBlock {
 				// A supervisor that died (its app was killed, or quit for an update) left its
 				// kill switch. Reaped before this tunnel started, traffic left outside for as
 				// long as the start took: it is kept like one of this supervisor's own.
@@ -871,12 +902,12 @@ func superviseLinuxTunnels(ctx context.Context, commands <-chan linuxCommand, cl
 				}
 			} else {
 				command.Network = network
-				block = command.Request.RoutePolicy != nil && command.Request.RoutePolicy.BlockWithoutVPN
 				command.Owner = owner
 				if worker, err = host.worker(func(reply linuxReply) { _ = send(reply) }); err != nil {
 					worker = nil
 					reply.Error = "vpn_worker_failed"
 				} else {
+					starting = true
 					started := make(chan error, 1)
 					go func(child *linuxChild, command linuxCommand) {
 						_, err := child.request(command, 40*time.Second)
@@ -888,6 +919,7 @@ func superviseLinuxTunnels(ctx context.Context, commands <-chan linuxCommand, cl
 					case <-closed:
 						return 0
 					case err := <-started:
+						starting = false
 						if err == nil {
 							reply = linuxReply{Ready: true, Adapter: network.Name, PID: os.Getpid()}
 						}
@@ -898,21 +930,18 @@ func superviseLinuxTunnels(ctx context.Context, commands <-chan linuxCommand, cl
 			command.assets = nil
 			debug.FreeOSMemory()
 			if previous.Name != "" {
-				kept := !reply.Ready && command.Request.RoutePolicy != nil && command.Request.RoutePolicy.BlockWithoutVPN
+				kept := !reply.Ready && wantBlock
 				if kept {
 					// What the failed start installed may be partial; the previous kill
 					// switch is whole. Without the block setting nothing may stay blocked.
-					block = false
 					if release() != nil {
 						return 1
 					}
-					network, block = previous, true
-				} else if host.cleanup(previous) != nil {
+					network, previous, block = previous, linuxNetwork{}, true
+				} else if releaseNetwork(&previous) != nil {
 					// Its guard would reject the new tunnel's traffic: the next connect
 					// sees the leftover and offers to clear it.
 					return 1
-				} else {
-					host.forget(previous)
 				}
 			}
 			if !reply.Ready {

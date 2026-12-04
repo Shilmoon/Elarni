@@ -592,3 +592,51 @@ func TestReloadWithOtherFailoverServersNeedsARestart(t *testing.T) {
 		}
 	}
 }
+
+type blockingDeadlineWriter struct {
+	unblock  chan struct{}
+	deadline atomic.Int64
+}
+
+func (w *blockingDeadlineWriter) SetWriteDeadline(t time.Time) error {
+	w.deadline.Store(t.UnixNano())
+	return nil
+}
+
+func (w *blockingDeadlineWriter) Write(p []byte) (int, error) {
+	<-w.unblock
+	return 0, errors.New("closed")
+}
+
+// Regression (4.7): sendVPNStart must bound both the pipe write and the child's reply wait.
+func TestSendVPNStartBoundsWriteAndReplyWaits(t *testing.T) {
+	prevWrite, prevReply := vpnStartWriteWait, vpnStartWait
+	vpnStartWriteWait = 30 * time.Millisecond
+	vpnStartWait = 30 * time.Millisecond
+	t.Cleanup(func() {
+		vpnStartWriteWait = prevWrite
+		vpnStartWait = prevReply
+	})
+
+	t.Run("reply timeout", func(t *testing.T) {
+		var pipe bytes.Buffer
+		replies := make(chan vpnReply)
+		_, ok, err := sendVPNStart(&pipe, replies, vpnHandshake{Version: 1}, nil)
+		if ok || err == nil || err.Error() != "vpn_timeout" {
+			t.Fatalf("sendVPNStart reply timeout: ok=%t err=%v, want vpn_timeout", ok, err)
+		}
+	})
+
+	t.Run("write timeout", func(t *testing.T) {
+		writer := &blockingDeadlineWriter{unblock: make(chan struct{})}
+		defer close(writer.unblock)
+		replies := make(chan vpnReply, 1)
+		_, ok, err := sendVPNStart(writer, replies, vpnHandshake{Version: 1}, nil)
+		if ok || err == nil || err.Error() != "vpn_timeout" {
+			t.Fatalf("sendVPNStart write timeout: ok=%t err=%v, want vpn_timeout", ok, err)
+		}
+		if writer.deadline.Load() == 0 {
+			t.Fatal("sendVPNStart did not apply a write deadline")
+		}
+	})
+}

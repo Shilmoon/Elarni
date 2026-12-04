@@ -1,11 +1,20 @@
 import 'dart:async';
+import 'dart:convert';
+import 'dart:io';
 import 'dart:ui' show AppExitResponse;
 
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:elarni/desktop_catalog.dart';
 import 'package:elarni/desktop_integration.dart';
+import 'package:elarni/desktop_proxy.dart';
 import 'package:elarni/elarni_app.dart' show QuitGate;
-import 'package:elarni/main.dart' show askBeforeQuit, quitDesktop, showWindowForQuit;
+import 'package:elarni/main.dart'
+    show
+        askBeforeQuit,
+        defaultQuitDesktopTimeout,
+        quitDesktop,
+        showWindowForQuit;
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
@@ -324,4 +333,411 @@ void main() {
       },
     );
   });
+
+  group('kill-switch release during in-flight VPN commands (4.5)', () {
+    test('defaultQuitDesktopTimeout exceeds defaultHelperExitGrace', () {
+      expect(
+        defaultQuitDesktopTimeout,
+        greaterThan(DesktopProxy.defaultHelperExitGrace),
+      );
+    });
+
+    Future<({DesktopProxy proxy, int socksPort, void Function() cleanup})>
+    makeBlockingVPNProxy({
+      required Future<Map<String, Object?>> Function(
+        String method,
+        Map<String, Object?> payload,
+      )
+      onRequest,
+      bool Function()? staleGuard,
+      Duration helperExitGrace = const Duration(milliseconds: 120),
+    }) async {
+      final probe = await ServerSocket.bind(InternetAddress.loopbackIPv4, 0);
+      final socksPort = probe.port;
+      await probe.close();
+      ServerSocket? socksServer;
+
+      final catalog = DesktopCatalog(
+        DesktopCatalog.empty(),
+        (_, _) async => {},
+        (_, _) => {},
+      );
+      catalog.putSource({
+        'id': 'source',
+        'name': 'Provider',
+        'format': 'source',
+        'status': 'ready',
+        'nodes': [
+          {
+            'id': 'node-a',
+            'name': 'Node A',
+            'format': 'xrayProfile',
+            'configurationRevision': 'rev-a',
+            'config': {'protocol': 'vless'},
+          },
+        ],
+      });
+      catalog.data['selectedNodeId'] = 'node-a';
+      final settings = catalog.settings.copyWith(
+        xrayTunEnabled: true,
+        blockWithoutVPN: true,
+        socksPort: socksPort,
+        httpInboundEnabled: false,
+      );
+      catalog.data['settings'] = settings.toMap();
+      var committed = copyCatalog(catalog.data);
+      var revision = 1;
+
+      final compiledConfig = {
+        'inbounds': [
+          {'tag': 'elarni-tun', 'protocol': 'tun', 'settings': {}},
+          {
+            'tag': 'socks-in',
+            'protocol': 'socks',
+            'listen': '127.0.0.1',
+            'port': socksPort,
+          },
+        ],
+        'outbounds': [
+          {
+            'tag': 'proxy',
+            'protocol': 'socks',
+            'settings': {
+              'servers': [
+                {'address': '127.0.0.1', 'port': 1080},
+              ],
+            },
+          },
+        ],
+      };
+
+      final proxy = DesktopProxy(
+        corePath: 'unused-core',
+        domainPath: 'unused-domain',
+        replyTimeout: const Duration(seconds: 2),
+        helperExitGrace: helperExitGrace,
+        catalogIO: (method, payload) async {
+          if (method == 'loadCatalog') {
+            return {
+              'revision': '$revision',
+              'catalog': {'version': 1, 'committed': copyCatalog(committed)},
+            };
+          }
+          if (method == 'saveCatalog') {
+            committed = copyCatalog(
+              catalogMap(catalogMap(payload['catalog'])['committed']),
+            );
+            revision++;
+            return {'revision': '$revision'};
+          }
+          if (method == 'staleVPNGuard') {
+            return {'stale': staleGuard?.call() ?? false};
+          }
+          return {'revision': '$revision'};
+        },
+        platformIO: (_, _) async => {},
+        domainIO: (operation, payload) async {
+          if (operation == 'compileTunnel' || operation == 'compileProfile') {
+            return {'configUtf8': jsonEncode(compiledConfig)};
+          }
+          if (operation == 'profileEndpoints') {
+            return {'endpoints': <Object?>[]};
+          }
+          if (operation == 'digests') {
+            final ids = (payload['nodeIds'] as List).cast<String>();
+            final perApp =
+                ((payload['catalog'] as Map)['settings'] as Map)['perAppMode'];
+            return {for (final id in ids) id: '$id-$perApp'};
+          }
+          if (operation == 'prepareConfig') {
+            return {'config': payload['config']};
+          }
+          return {};
+        },
+        startProcess: (_) async => _FakeQuitSessionProcess(
+          (request) async {
+            final method = request['method'] as String;
+            final payload = catalogMap(request['payload']);
+            final reply = await onRequest(method, payload);
+            if (method == 'runVPN' && reply['success'] == true) {
+              socksServer ??= await ServerSocket.bind(
+                InternetAddress.loopbackIPv4,
+                socksPort,
+              );
+            } else if (method == 'stopVPN') {
+              await socksServer?.close();
+              socksServer = null;
+            }
+            return reply;
+          },
+          keepOpen: (request) => const {
+            'runVPN',
+            'reloadVPN',
+            'stopVPN',
+          }.contains(request['method']),
+        ),
+      );
+      return (
+        proxy: proxy,
+        socksPort: socksPort,
+        cleanup: () {
+          unawaited(socksServer?.close());
+          socksServer = null;
+        },
+      );
+    }
+
+    test(
+      'dispose(keepBlock: false) during in-flight runVPN awaits reply and sends stopVPN release',
+      () async {
+        final events = <String>[];
+        final runEntered = Completer<void>();
+        final releaseRun = Completer<void>();
+        final (:proxy, socksPort: _, :cleanup) = await makeBlockingVPNProxy(
+          helperExitGrace: const Duration(milliseconds: 600),
+          onRequest: (method, payload) async {
+            if (method == 'runVPN') {
+              events.add('runVPN');
+              runEntered.complete();
+              await releaseRun.future;
+              return {'success': true, 'data': {}};
+            }
+            if (method == 'stopVPN') {
+              events.add(
+                payload['release'] == true
+                    ? 'stopVPN release'
+                    : payload['hold'] == true
+                    ? 'stopVPN hold'
+                    : 'stopVPN',
+              );
+              return {'success': true, 'data': {}};
+            }
+            if (const {'runVPN', 'reloadVPN', 'stopVPN', 'clearVPNGuard'}
+                .contains(method)) {
+              events.add(method);
+            }
+            return {'success': true, 'data': {}};
+          },
+        );
+        addTearDown(cleanup);
+
+        final connect = expectLater(
+          proxy.request('connect'),
+          throwsA(isA<PlatformException>()),
+        );
+        await runEntered.future;
+
+        final disposing = proxy.dispose(keepBlock: false);
+        await Future<void>.delayed(const Duration(milliseconds: 20));
+        releaseRun.complete();
+
+        await disposing;
+        await connect;
+        expect(events, ['runVPN', 'stopVPN release']);
+      },
+    );
+
+    test(
+      'dispose(keepBlock: false) during in-flight reloadVPN awaits reply and sends stopVPN release',
+      () async {
+        final events = <String>[];
+        final reloadEntered = Completer<void>();
+        final releaseReload = Completer<void>();
+        final (:proxy, socksPort: _, :cleanup) = await makeBlockingVPNProxy(
+          helperExitGrace: const Duration(milliseconds: 600),
+          onRequest: (method, payload) async {
+            if (method == 'reloadVPN') {
+              events.add('reloadVPN');
+              reloadEntered.complete();
+              await releaseReload.future;
+              return {'success': true, 'data': {}};
+            }
+            if (method == 'stopVPN') {
+              events.add(
+                payload['release'] == true
+                    ? 'stopVPN release'
+                    : payload['hold'] == true
+                    ? 'stopVPN hold'
+                    : 'stopVPN',
+              );
+              return {'success': true, 'data': {}};
+            }
+            if (const {'runVPN', 'reloadVPN', 'stopVPN', 'clearVPNGuard'}
+                .contains(method)) {
+              events.add(method);
+            }
+            return {'success': true, 'data': {}};
+          },
+        );
+        addTearDown(cleanup);
+
+        await proxy.request('connect');
+        final current = await proxy.control.tunnelSettings();
+        final reload = expectLater(
+          proxy.control.updateTunnelSettings(
+            current.copyWith(perAppMode: 'bypass', perAppProcesses: ['app.exe']),
+          ),
+          throwsA(isA<PlatformException>()),
+        );
+        await reloadEntered.future;
+
+        final disposing = proxy.dispose(keepBlock: false);
+        await Future<void>.delayed(const Duration(milliseconds: 20));
+        releaseReload.complete();
+
+        await disposing;
+        await reload;
+        expect(events, ['runVPN', 'reloadVPN', 'stopVPN release']);
+      },
+    );
+
+    test(
+      'dispose(keepBlock: false) runs fallback clearVPNGuard when in-flight runVPN hangs',
+      () async {
+        final events = <String>[];
+        final runEntered = Completer<void>();
+        var stale = false;
+        final (:proxy, socksPort: _, :cleanup) = await makeBlockingVPNProxy(
+          helperExitGrace: const Duration(milliseconds: 90),
+          staleGuard: () => stale,
+          onRequest: (method, payload) async {
+            if (const {'runVPN', 'reloadVPN', 'stopVPN', 'clearVPNGuard'}
+                .contains(method)) {
+              events.add(method);
+            }
+            if (method == 'runVPN') {
+              stale = true;
+              runEntered.complete();
+              // Never answers: forces timeout, reap, and fallback clearVPNGuard.
+              return Completer<Map<String, Object?>>().future;
+            }
+            if (method == 'clearVPNGuard') {
+              stale = false;
+              return {'success': true, 'data': {}};
+            }
+            return {'success': true, 'data': {}};
+          },
+        );
+        addTearDown(cleanup);
+
+        final connect = expectLater(
+          proxy.request('connect'),
+          throwsA(isA<PlatformException>()),
+        );
+        await runEntered.future;
+
+        await proxy.dispose(keepBlock: false);
+        await connect;
+        expect(events, ['runVPN', 'clearVPNGuard']);
+        expect(stale, isFalse);
+      },
+    );
+
+    test(
+      'dispose(keepBlock: true) during in-flight runVPN preserves kill switch without release or clear',
+      () async {
+        final events = <String>[];
+        final runEntered = Completer<void>();
+        var stale = false;
+        final (:proxy, socksPort: _, :cleanup) = await makeBlockingVPNProxy(
+          helperExitGrace: const Duration(milliseconds: 90),
+          staleGuard: () => stale,
+          onRequest: (method, payload) async {
+            if (const {'runVPN', 'reloadVPN', 'stopVPN', 'clearVPNGuard'}
+                .contains(method)) {
+              events.add(method);
+            }
+            if (method == 'runVPN') {
+              stale = true;
+              runEntered.complete();
+              return Completer<Map<String, Object?>>().future;
+            }
+            return {'success': true, 'data': {}};
+          },
+        );
+        addTearDown(cleanup);
+
+        final connect = expectLater(
+          proxy.request('connect'),
+          throwsA(isA<PlatformException>()),
+        );
+        await runEntered.future;
+
+        await proxy.dispose(keepBlock: true);
+        await connect;
+        expect(events, ['runVPN']);
+        expect(stale, isTrue);
+      },
+    );
+  });
+}
+
+class _FakeQuitSessionProcess implements Process {
+  _FakeQuitSessionProcess(this._handle, {required this.keepOpen}) {
+    final buffer = StringBuffer();
+    _stdinController.stream.listen(
+      (chunk) {
+        buffer.write(utf8.decode(chunk));
+        while (true) {
+          final text = buffer.toString();
+          final newline = text.indexOf('\n');
+          if (newline < 0) break;
+          final line = text.substring(0, newline).trim();
+          buffer
+            ..clear()
+            ..write(text.substring(newline + 1));
+          if (line.isEmpty) continue;
+          final request = jsonDecode(line) as Map<String, Object?>;
+          unawaited(_dispatch(request));
+        }
+      },
+      onDone: () {
+        if (!_stdoutController.isClosed) _stdoutController.close();
+        if (!_stderrController.isClosed) _stderrController.close();
+        if (!_exit.isCompleted) _exit.complete(0);
+      },
+    );
+  }
+
+  Future<void> _dispatch(Map<String, Object?> request) async {
+    final reply = await _handle(request);
+    if (_stdoutController.isClosed) return;
+    _stdoutController.add(utf8.encode('${jsonEncode(reply)}\n'));
+    if (!keepOpen(request)) {
+      await _stdoutController.close();
+      await _stderrController.close();
+      if (!_exit.isCompleted) _exit.complete(0);
+    }
+  }
+
+  final Future<Map<String, Object?>> Function(Map<String, Object?>) _handle;
+  final bool Function(Map<String, Object?>) keepOpen;
+  final _stdinController = StreamController<List<int>>();
+  final _stdoutController = StreamController<List<int>>();
+  final _stderrController = StreamController<List<int>>();
+  final _exit = Completer<int>();
+  late final IOSink _stdin = IOSink(_stdinController.sink);
+
+  @override
+  IOSink get stdin => _stdin;
+
+  @override
+  Stream<List<int>> get stdout => _stdoutController.stream;
+
+  @override
+  Stream<List<int>> get stderr => _stderrController.stream;
+
+  @override
+  Future<int> get exitCode => _exit.future;
+
+  @override
+  int get pid => 1;
+
+  @override
+  bool kill([ProcessSignal signal = ProcessSignal.sigterm]) {
+    if (!_stdoutController.isClosed) _stdoutController.close();
+    if (!_stderrController.isClosed) _stderrController.close();
+    if (!_exit.isCompleted) _exit.complete(0);
+    return true;
+  }
 }

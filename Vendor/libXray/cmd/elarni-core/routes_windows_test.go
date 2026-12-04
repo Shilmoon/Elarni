@@ -645,3 +645,26 @@ func TestWindowsSystemPathNamesTheDefaultRoute(t *testing.T) {
 		cancel()
 	}
 }
+
+// Regression (4.7): physical route and DNS filters exclude the active TUN adapter by its
+// InterfaceLUID rather than its mutable alias, falling back to the "elarni-" prefix only
+// when no tunnel LUID is registered.
+func TestIsTunnelInterfacePrefersRegisteredLUID(t *testing.T) {
+	t.Cleanup(func() { setActiveTunnelLUID(0) })
+
+	setActiveTunnelLUID(0)
+	if !isTunnelInterface(100, "elarni-tun-1") || !isTunnelInterface(100, "ELARNI-custom") {
+		t.Fatal("without a registered LUID, elarni- prefix fallback must exclude Elarni adapters")
+	}
+	if isTunnelInterface(100, "Ethernet") {
+		t.Fatal("without a registered LUID, non-elarni adapter must not be excluded")
+	}
+
+	setActiveTunnelLUID(42)
+	if !isTunnelInterface(42, "Renamed Adapter") {
+		t.Fatal("registered tunnel LUID must be excluded even when renamed")
+	}
+	if isTunnelInterface(99, "elarni-other") {
+		t.Fatal("with a registered LUID, another interface named elarni-* must not be excluded")
+	}
+}

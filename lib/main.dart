@@ -210,6 +210,11 @@ Future<void> main(List<String> arguments) async {
   if (desktop != null) unawaited(desktop.handleLinks(arguments));
 }
 
+/// Default quit deadline on Windows and Linux. Strictly exceeds
+/// [DesktopProxy.defaultHelperExitGrace] so an in-flight VPN command can
+/// settle and send `stopVPN {release: true}` before the app exits.
+const defaultQuitDesktopTimeout = Duration(seconds: 15);
+
 /// Answers a quit of the window on Windows and Linux: asks [beforeQuit] first,
 /// whose false cancels the quit with nothing released, then puts the user's
 /// proxy setting back, then disconnects, which stops the VPN helper normally and
@@ -220,7 +225,7 @@ Future<AppExitResponse> quitDesktop(
   Future<void> Function() close, {
   Future<bool> Function()? beforeQuit,
   bool Function()? isConfirming,
-  Duration timeout = const Duration(seconds: 8),
+  Duration timeout = defaultQuitDesktopTimeout,
 }) async {
   try {
     if (beforeQuit != null) {

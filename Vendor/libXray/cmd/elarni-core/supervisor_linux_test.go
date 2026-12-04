@@ -113,6 +113,16 @@ func TestLinuxWorkerFixture(t *testing.T) {
 	if err != nil || command.Action != "start" || mode == "fail" {
 		os.Exit(1)
 	}
+	if mode == "hang" {
+		if path := os.Getenv("ELARNI_LINUX_WORKER_STARTED"); path != "" {
+			_ = os.WriteFile(path, nil, 0o600)
+		}
+		for {
+			if _, err := linuxReadCommand(input); err != nil {
+				os.Exit(0)
+			}
+		}
+	}
 	if linuxWriteFrame(os.Stdout, linuxReply{Ready: true, Adapter: command.Network.Name}) != nil {
 		os.Exit(1)
 	}
@@ -824,5 +834,174 @@ func TestLinuxBrokerTellsEventsFromReplies(t *testing.T) {
 	case <-child.done:
 		t.Fatal("events ended the child")
 	default:
+	}
+}
+
+// Regression (4.4): cancelling or closing the broker while a replacement tunnel is
+// starting used to skip cleanup of the loop-local previous kill-switch network.
+// When the replacement has block==false, both networks must be cleaned up so no old
+// kill switch is stranded; when block==true, only the half-started replacement is
+// cleaned up and previous stays as the sole recorded kill switch.
+func TestLinuxSupervisorReconcilesPreviousNetworkOnExitDuringRestart(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		nextBlock bool
+		viaCancel bool
+	}{
+		{name: "release_ctx_cancel", nextBlock: false, viaCancel: true},
+		{name: "release_broker_eof", nextBlock: false, viaCancel: false},
+		{name: "keep_ctx_cancel", nextBlock: true, viaCancel: true},
+		{name: "keep_broker_eof", nextBlock: true, viaCancel: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			lock := filepath.Join(dir, "vpn.lock")
+			startedMarker := filepath.Join(dir, "worker-started")
+			var mu sync.Mutex
+			var calls []string
+			recorded := map[string]bool{}
+			call := func(format string, values ...any) {
+				mu.Lock()
+				defer mu.Unlock()
+				calls = append(calls, fmt.Sprintf(format, values...))
+			}
+			modes := []string{"run", "hang"}
+			reserved := 0
+			host := linuxTunnelHost{
+				lock: func() (*os.File, error) { return acquireLinuxVPNLock(lock) },
+				reserve: func() (linuxNetwork, error) {
+					reserved++
+					network := linuxNetwork{
+						Name:     fmt.Sprintf("rv%012d", reserved),
+						Table:    12000 + reserved,
+						Priority: 12000 + reserved,
+						Mark:     0x52560000 | uint32(12000+reserved),
+						DNSPort:  5353,
+					}
+					mu.Lock()
+					recorded[network.Name] = true
+					mu.Unlock()
+					call("reserve %s", network.Name)
+					return network, nil
+				},
+				cleanup: func(network linuxNetwork) error {
+					call("cleanup %s", network.Name)
+					return nil
+				},
+				forget: func(network linuxNetwork) {
+					mu.Lock()
+					delete(recorded, network.Name)
+					mu.Unlock()
+					call("forget %s", network.Name)
+				},
+				worker: func(events func(linuxReply)) (*linuxChild, error) {
+					mode := modes[0]
+					modes = modes[1:]
+					cmd := linuxWorkerFixture(mode)
+					if mode == "hang" {
+						cmd.Env = append(cmd.Env, "ELARNI_LINUX_WORKER_STARTED="+startedMarker)
+					}
+					return startLinuxChild(cmd, events)
+				},
+			}
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			commands, closed, replies := make(chan linuxCommand), make(chan struct{}), make(chan linuxReply, 4)
+			done := make(chan int, 1)
+			go func() {
+				done <- superviseLinuxTunnels(ctx, commands, closed, func(reply linuxReply) error { replies <- reply; return nil }, os.Getuid(), host)
+			}()
+			step := func(stage string, command linuxCommand) {
+				t.Helper()
+				select {
+				case commands <- command:
+				case code := <-done:
+					t.Fatalf("%s: supervisor exited early with %d", stage, code)
+				}
+				select {
+				case reply := <-replies:
+					if !reply.Ready {
+						t.Fatalf("%s answered %+v", stage, reply)
+					}
+				case <-time.After(10 * time.Second):
+					t.Fatalf("%s: supervisor did not answer", stage)
+				}
+			}
+			blocking := linuxCommand{Action: "start", Request: vpnRequest{
+				Config:      linuxConfigFixture,
+				RoutePolicy: &share.WindowsRoutePolicy{IncludedRoutes: []string{"0.0.0.0/0"}, BlockWithoutVPN: true},
+			}}
+			open := linuxCommand{Action: "start", Request: vpnRequest{Config: linuxConfigFixture}}
+			hold := linuxCommand{Action: "stop", Hold: true}
+
+			step("initial blocking start", blocking)
+			step("restart hold stop", hold)
+			mu.Lock()
+			calls = nil
+			mu.Unlock()
+
+			next := open
+			if tc.nextBlock {
+				next = blocking
+			}
+			select {
+			case commands <- next:
+			case code := <-done:
+				t.Fatalf("replacement start: supervisor exited early with %d", code)
+			}
+			deadline := time.Now().Add(10 * time.Second)
+			for {
+				if _, err := os.Stat(startedMarker); err == nil {
+					break
+				}
+				if time.Now().After(deadline) {
+					t.Fatal("replacement worker did not receive start")
+				}
+				time.Sleep(10 * time.Millisecond)
+			}
+
+			if tc.viaCancel {
+				cancel()
+			} else {
+				close(closed)
+			}
+			select {
+			case code := <-done:
+				if code != 0 {
+					t.Fatalf("supervisor exit = %d, want 0", code)
+				}
+			case <-time.After(10 * time.Second):
+				t.Fatal("supervisor did not exit after cancel/EOF during restart")
+			}
+
+			mu.Lock()
+			gotCalls := append([]string(nil), calls...)
+			left := make([]string, 0, len(recorded))
+			for name := range recorded {
+				left = append(left, name)
+			}
+			mu.Unlock()
+			if tc.nextBlock {
+				wantCalls := []string{"reserve rv000000000002", "cleanup rv000000000002", "forget rv000000000002"}
+				if fmt.Sprint(gotCalls) != fmt.Sprint(wantCalls) {
+					t.Fatalf("calls = %v, want %v", gotCalls, wantCalls)
+				}
+				if fmt.Sprint(left) != "[rv000000000001]" {
+					t.Fatalf("recorded networks left = %v, want only [rv000000000001]", left)
+				}
+			} else {
+				wantCalls := []string{
+					"reserve rv000000000002",
+					"cleanup rv000000000002", "forget rv000000000002",
+					"cleanup rv000000000001", "forget rv000000000001",
+				}
+				if fmt.Sprint(gotCalls) != fmt.Sprint(wantCalls) {
+					t.Fatalf("calls = %v, want %v", gotCalls, wantCalls)
+				}
+				if len(left) != 0 {
+					t.Fatalf("recorded networks left = %v, want none", left)
+				}
+			}
+		})
 	}
 }
