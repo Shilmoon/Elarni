@@ -203,6 +203,12 @@ final class DesktopProxy {
   // restarted for one again until a transfer check passes, another server
   // runs or the network path changes. Moving to another server is not held.
   String? _stallRestart;
+  // The path generation the running core last reported (SocketPathChanged
+  // calls in it), and that core. _pathEpoch counts the changes: a liveness,
+  // transfer or health result measured on an older one counts for nothing.
+  Process? _pathCore;
+  int? _pathGeneration;
+  int _pathEpoch = 0;
   // What the connection reports: 'noTraffic' first, then a confirmed stall.
   String? get _reportedLiveness =>
       _liveness != 'noTraffic' && _transferStalls >= 2 ? 'stalled' : _liveness;

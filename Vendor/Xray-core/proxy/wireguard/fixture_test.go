@@ -71,7 +71,7 @@ func newTunnelFixture(tb testing.TB, o fixtureOptions) *tunnelFixture {
 	if o.wrapServer != nil {
 		socket = o.wrapServer(serverSocket)
 	}
-	serverBind := &bind{preserveHeader: o.amnezia, listenFunc: func() (net.PacketConn, error) { return socket, nil }}
+	serverBind := &bind{preserveHeader: o.amnezia, listenFunc: func() (net.PacketConn, bool, error) { return socket, false, nil }}
 	var server tunnelDevice
 	if o.amnezia {
 		server = amneziaDevice{awg.NewDevice(adaptAmneziaTUN(serverTun), &amneziaBind{serverBind}, &awg.Logger{Verbosef: func(string, ...any) {}, Errorf: tb.Logf})}

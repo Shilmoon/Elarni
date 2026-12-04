@@ -2404,7 +2404,7 @@ func TestLinuxPhysicalPathFollowsTheMarkedRoute(t *testing.T) {
 		t.Skip("no IPv4 route on this host:", err)
 	}
 	path := linuxPhysicalPath(0x52562ee1) // no rule matches the mark, so the main table answers
-	if want := (linuxRoute{routes[0].LinkIndex, routes[0].Gw.String(), routes[0].Src.String()}); path[0] != want || want.link == 0 {
+	if want := (linuxRoute{routes[0].LinkIndex, routes[0].Gw.String(), routes[0].Src.String(), routes[0].Table}); path[0] != want || want.link == 0 {
 		t.Fatalf("marked path %+v, want %+v", path[0], want)
 	}
 }

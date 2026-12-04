@@ -23,6 +23,7 @@ type queueEntry struct {
 	buf     *packetBuffer
 	gsoSize uint16
 	ecn     protocol.ECN
+	written []chan struct{} // Elarni: closed once buf was written (see packed)
 }
 
 type sendQueue struct {
@@ -33,14 +34,21 @@ type sendQueue struct {
 	conn        sendConn
 	// Elarni: the connection's, which its direct writes during the handshake share.
 	sendErrors *sendErrors
+	// Elarni: packed are closed once what was packed since the last Send was written: the next Send's entry
+	// carries them. Only the connection's run loop, which packs and sends, uses them.
+	packed []chan struct{}
+	// Elarni: unsent takes the waiters of a packet whose write failed and was dropped (sendErrors.transient):
+	// they wait for a later packet to carry their PING. Without it they stay open.
+	unsent func([]chan struct{})
 }
 
 var _ sender = &sendQueue{}
 
 const sendQueueCapacity = 8
 
-func newSendQueue(conn sendConn, errs *sendErrors) sender {
+func newSendQueue(conn sendConn, errs *sendErrors, unsent func([]chan struct{})) sender {
 	return &sendQueue{
+		unsent:      unsent,
 		conn:        conn,
 		runStopped:  make(chan struct{}),
 		closeCalled: make(chan struct{}),
@@ -57,6 +65,14 @@ func newSendQueue(conn sendConn, errs *sendErrors) sender {
 // at once instead of at the idle timeout. A variable so that tests can shorten it.
 var networkChangeGrace = 5 * time.Second
 
+// SetNetworkChangeGraceForTest sets networkChangeGrace for new connections until the returned
+// function restores it (Elarni).
+func SetNetworkChangeGraceForTest(d time.Duration) (restore func()) {
+	saved := networkChangeGrace
+	networkChangeGrace = d
+	return func() { networkChangeGrace = saved }
+}
+
 // Elarni: sendErrors tells a failed send that loses only its packet, which loss recovery resends,
 // from one that closes the connection. A connection's send queues and its direct writes during the
 // handshake share one.
@@ -69,11 +85,36 @@ type sendErrors struct {
 	networkChangeSince atomic.Int64
 	// grace is networkChangeGrace when the connection was set up.
 	grace time.Duration
+	// hold, when set (SetNetworkGapHold), reports a known gap without any network: past grace, such a
+	// failure stays transient while it lasts, and the idle timeout ends a connection whose gap does not end.
+	hold atomic.Pointer[func() bool]
+	// holdChecked is the monotonic time hold last ran, holdAnswer what it said; it runs at most once per
+	// holdRecheck, from the send path.
+	holdChecked atomic.Int64
+	holdAnswer  atomic.Bool
+}
+
+// holdRecheck is how long an answer of a network gap hold stands.
+const holdRecheck = time.Second
+
+// held reports whether the hold, if any, says the network is gone for now.
+func (s *sendErrors) held(now int64) bool {
+	hold := s.hold.Load()
+	if hold == nil {
+		return false
+	}
+	if checked := s.holdChecked.Load(); checked != 0 && now-checked < int64(holdRecheck) {
+		return s.holdAnswer.Load()
+	}
+	answer := (*hold)()
+	s.holdAnswer.Store(answer)
+	s.holdChecked.Store(now)
+	return answer
 }
 
 // transient reports whether a send that failed with err loses only its packet: a full socket or
 // interface queue (ENOBUFS), or a lost interface, route or local address once the handshake is
-// complete, until the streak of such failures is grace old.
+// complete, until the streak of such failures is grace old or, past it, while a hold reports a gap.
 func (s *sendErrors) transient(err error) bool {
 	if isNoBufferSpaceErr(err) {
 		return true
@@ -87,7 +128,7 @@ func (s *sendErrors) transient(err error) bool {
 		s.networkChangeSince.Store(now)
 		return true
 	}
-	return time.Duration(now-since) < s.grace
+	return time.Duration(now-since) < s.grace || s.held(now)
 }
 
 // sent ends a streak of failed sends.
@@ -101,8 +142,10 @@ func (s *sendErrors) sent() {
 // Callers need to make sure that there's actually space in the send queue by calling WouldBlock.
 // Otherwise Send will panic.
 func (h *sendQueue) Send(p *packetBuffer, gsoSize uint16, ecn protocol.ECN) {
+	written := h.packed
+	h.packed = nil
 	select {
-	case h.queue <- queueEntry{buf: p, gsoSize: gsoSize, ecn: ecn}:
+	case h.queue <- queueEntry{buf: p, gsoSize: gsoSize, ecn: ecn, written: written}:
 		// clear available channel if we've reached capacity
 		if len(h.queue) == sendQueueCapacity {
 			select {
@@ -111,8 +154,28 @@ func (h *sendQueue) Send(p *packetBuffer, gsoSize uint16, ecn protocol.ECN) {
 			}
 		}
 	case <-h.runStopped:
+		closeAll(written)
 	default:
 		panic("sendQueue.Send would have blocked")
+	}
+}
+
+// wrote (Elarni) reports that what was packed so far was written directly, past the queue.
+func (h *sendQueue) wrote() {
+	closeAll(h.packed)
+	h.packed = nil
+}
+
+// unwritten (Elarni) takes the waiters of what was packed so far, whose direct write failed.
+func (h *sendQueue) unwritten() []chan struct{} {
+	waiters := h.packed
+	h.packed = nil
+	return waiters
+}
+
+func closeAll(chans []chan struct{}) {
+	for _, ch := range chans {
+		close(ch)
 	}
 }
 
@@ -153,8 +216,13 @@ func (h *sendQueue) Run() error {
 				if !isSendMsgSizeErr(err) && !h.sendErrors.transient(err) && !errors.As(err, &tooLarge) {
 					return err
 				}
+				// Elarni: the packet did not leave; a later one carries the PING its waiters wait for.
+				if len(e.written) > 0 && h.unsent != nil {
+					h.unsent(e.written)
+				}
 			} else {
 				h.sendErrors.sent()
+				closeAll(e.written)
 			}
 			e.buf.Release()
 			select {

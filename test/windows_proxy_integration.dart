@@ -290,6 +290,55 @@ final class _RecordedSink implements IOSink {
   void writeCharCode(int charCode) => _sink.writeCharCode(charCode);
 }
 
+// A core whose network path the test moves: its output carries the core's
+// own lines and, between them, the path reports the test adds, as the core's
+// path watcher sends them. started hears the method each launch runs.
+final class PathProcess implements Process {
+  PathProcess(this._process, this._started) {
+    _process.stdout
+        .transform(utf8.decoder)
+        .transform(const LineSplitter())
+        .listen(
+          (line) => _output.add(utf8.encode('$line\n')),
+          onError: _output.addError,
+          onDone: _output.close,
+        );
+  }
+  final Process _process;
+  final void Function(PathProcess, String) _started;
+  final _output = StreamController<List<int>>();
+  String? method;
+
+  void reportPath(int generation) {
+    if (_output.isClosed) return;
+    _output.add(
+      utf8.encode(
+        '${jsonEncode({
+          'event': 'path',
+          'data': {'generation': generation},
+        })}\n',
+      ),
+    );
+  }
+
+  @override
+  late final IOSink stdin = _RecordedSink(_process.stdin, (line) {
+    if (method != null) return;
+    _started(this, method = (jsonDecode(line) as Map)['method'] as String);
+  });
+  @override
+  int get pid => _process.pid;
+  @override
+  Future<int> get exitCode => _process.exitCode;
+  @override
+  Stream<List<int>> get stdout => _output.stream;
+  @override
+  Stream<List<int>> get stderr => _process.stderr;
+  @override
+  bool kill([ProcessSignal signal = ProcessSignal.sigterm]) =>
+      _process.kill(signal);
+}
+
 void main() {
   final corePath = Platform.environment['ELARNI_TEST_CORE']!;
   final domainPath = Platform.environment['ELARNI_TEST_DOMAIN']!;
@@ -311,6 +360,9 @@ void main() {
   var launches = 0;
   // The methods cores were asked to run, while a test sets this.
   List<String>? coreMethods;
+  // Hears each core launch and the method it runs, while a test sets this;
+  // the test can then report path changes for it.
+  void Function(PathProcess, String)? pathCores;
   // Each saved catalog document, while a test sets this.
   List<CatalogMap>? savedDocuments;
   CatalogMap? storedCatalog;
@@ -318,6 +370,9 @@ void main() {
   var rejectNextCommit = false;
   Completer<void>? commitGate;
   Completer<void>? commitEntered;
+  // Holds the next journal marker (a pending save) once it is stored.
+  Completer<void>? journalGate;
+  Completer<void>? journalEntered;
   String? pickedPath;
   // The Wi-Fi network the backend reads; the real one is left alone.
   WiFiReading wifi = (name: null, denied: false);
@@ -354,6 +409,12 @@ void main() {
       commitEntered!.complete();
       final gate = commitGate!;
       commitGate = null;
+      await gate.future;
+    }
+    if (document['pending'] == true && journalGate != null) {
+      journalEntered!.complete();
+      final gate = journalGate!;
+      journalGate = null;
       await gate.future;
     }
     return {'revision': '$storageRevision'};
@@ -541,7 +602,8 @@ void main() {
         final process = await (stub == null
             ? startCore(path)
             : Process.start(python, [stub!], environment: coreEnvironment));
-        final methods = coreMethods;
+        final methods = coreMethods, paths = pathCores;
+        if (paths != null) return lastProcess = PathProcess(process, paths);
         return lastProcess = methods == null
             ? process
             : RecordedProcess(
@@ -569,10 +631,13 @@ void main() {
     storedCatalog = null;
     savedDocuments = null;
     coreMethods = null;
+    pathCores = null;
     storageRevision = 0;
     rejectNextCommit = false;
     commitGate = null;
     commitEntered = null;
+    journalGate = null;
+    journalEntered = null;
     stub = null;
     launchGate = null;
     launchEntered = null;
@@ -5847,6 +5912,9 @@ if tunnel: note('closed')
         (await backend.control.tunnelSettings()).socksPort,
       );
       peers.add(client);
+      // The core resets it when the session ends before a reply (the
+      // restart, the disconnect): no test failure.
+      unawaited(client.done.catchError((Object _) => client));
       client.add([
         5,
         1,
@@ -5936,6 +6004,8 @@ if tunnel: note('closed')
         (await backend.control.tunnelSettings()).socksPort,
       );
       peers.add(client);
+      // The restart resets it: its session ends before a reply.
+      unawaited(client.done.catchError((Object _) => client));
       client.add([
         5,
         1,
@@ -5970,6 +6040,528 @@ if tunnel: note('closed')
       await relay.close();
     }
   });
+
+  // Decision D1 across network changes (R10): the core reports its path
+  // generation, and only liveness failures measured on the path it runs on
+  // now count toward the restart. A dead server still restarts the tunnel.
+  group('a server that stopped while the core path changes', () {
+    late ServerSocket relay;
+    final peers = <Socket>{};
+    var reachable = false;
+    PathProcess? core;
+    var cores = 0, generation = 1000;
+    // Liveness probes started since the server stopped, and how many had
+    // started when the tunnel was started again.
+    var probes = 0;
+    int? probesBeforeRestart;
+    void Function(PathProcess)? probeStarted;
+    late CatalogMap first;
+
+    Future<CatalogMap> metrics(bool Function(CatalogMap) done) async {
+      for (var i = 0; i < 240; i++) {
+        final value = await backend.control.runtimeMetrics();
+        if (done(value)) return value;
+        await Future<void>.delayed(const Duration(milliseconds: 250));
+      }
+      return backend.control.runtimeMetrics();
+    }
+
+    setUp(() async {
+      reachable = false;
+      peers.clear();
+      core = null;
+      cores = probes = 0;
+      generation = 1000;
+      probesBeforeRestart = null;
+      probeStarted = null;
+      pathCores = (process, method) {
+        if (method == 'runXrayFromJson') {
+          if (cores++ > 0) probesBeforeRestart ??= probes;
+          core = process;
+        } else if (method == 'ping') {
+          probes++;
+          probeStarted?.call(process);
+        }
+      };
+      await backend.dispose();
+      backend = createBackend(
+        automationProbeSeconds: 2,
+        // Longer than the restart takes after the second failure, so no
+        // probe of the dead tunnel starts meanwhile and the counts are exact.
+        livenessInterval: const Duration(seconds: 5),
+        livenessTargets: [
+          {
+            'id': 'fixture',
+            'url': 'http://127.0.0.1:${target.port}/fixture',
+            'expectedStatus': 200,
+            'expectedBody': body,
+          },
+        ],
+      );
+      relay = await ServerSocket.bind(InternetAddress.loopbackIPv4, 0);
+      relay.listen((client) async {
+        peers.add(client);
+        if (!reachable) return;
+        final server = await Socket.connect(
+          '127.0.0.1',
+          Uri.parse(profile).port,
+        );
+        peers.add(server);
+        unawaited(
+          client
+              .cast<List<int>>()
+              .pipe(server)
+              .catchError((Object _) => server),
+        );
+        unawaited(
+          server
+              .cast<List<int>>()
+              .pipe(client)
+              .catchError((Object _) => client),
+        );
+      });
+      final imported = await backend.control.importClientProfiles(
+        content: Uri.parse(profile).replace(port: relay.port).toString(),
+      );
+      await backend.control.selectNode(
+        imported.snapshot.subscriptions.single.nodes.single.id,
+      );
+      reachable = true;
+      expect(await backend.control.connect(), 'connected');
+      // The path the core starts on.
+      core!.reportPath(generation);
+      first = await metrics((m) => m['liveness'] == 'ok');
+      expect(first['liveness'], 'ok');
+      // The server stops while traffic still leaves, so liveness checks again.
+      reachable = false;
+      for (final peer in peers) peer.destroy();
+      probes = 0;
+      final client = await Socket.connect(
+        InternetAddress.loopbackIPv4,
+        (await backend.control.tunnelSettings()).socksPort,
+      );
+      peers.add(client);
+      // The restart resets it: its session ends before a reply.
+      unawaited(client.done.catchError((Object _) => client));
+      client.add([
+        5,
+        1,
+        0,
+        5,
+        1,
+        0,
+        1,
+        127,
+        0,
+        0,
+        1,
+        target.port >> 8,
+        target.port & 255,
+        ...List.filled(4096, 0x16),
+      ]);
+    });
+
+    tearDown(() async {
+      pathCores = null;
+      for (final peer in peers) peer.destroy();
+      await relay.close();
+    });
+
+    Future<void> expectRestart() async {
+      final restarted = await metrics(
+        (m) =>
+            m['connectedSince'] != null &&
+            m['connectedSince'] != first['connectedSince'],
+      );
+      expect(restarted['connectedSince'], isNot(first['connectedSince']));
+      expect(restarted['state'], 'connected');
+    }
+
+    test(
+      'a failure measured before the path changed does not count',
+      () async {
+        // The second check starts on the old path and ends after the core
+        // reported a new one: its failure says nothing about the new path.
+        probeStarted = (_) {
+          if (probes != 2) return;
+          Future<void>.delayed(
+            const Duration(milliseconds: 300),
+            () => core!.reportPath(++generation),
+          );
+        };
+        await expectRestart();
+        // The first failure was cleared by the change, the second dropped:
+        // two more on the new path restart the dead server's tunnel.
+        expect(probesBeforeRestart, 4);
+      },
+      timeout: const Timeout(Duration(seconds: 120)),
+    );
+
+    test(
+      'a path change while a failure waits for its confirmation clears it',
+      () async {
+        // The first failure counts; the path changes before the next check.
+        probeStarted = (probe) {
+          if (probes != 1) return;
+          unawaited(
+            probe.exitCode.then(
+              (_) => Future<void>.delayed(
+                const Duration(milliseconds: 500),
+                () => core!.reportPath(++generation),
+              ),
+            ),
+          );
+        };
+        await expectRestart();
+        // Two failures on the new path, not one on each side of the change.
+        expect(probesBeforeRestart, 3);
+      },
+      timeout: const Timeout(Duration(seconds: 120)),
+    );
+
+    test(
+      'a path that holds still restarts a dead server after two failures',
+      () async {
+        await expectRestart();
+        expect(probesBeforeRestart, 2);
+      },
+      timeout: const Timeout(Duration(seconds: 120)),
+    );
+  });
+
+  // A health check begun on one path that ends after the core reported
+  // another says nothing about the new one: a pass is not the new path's
+  // verified result, and neither it nor a failure postpones the check the
+  // path change asked for at once.
+  for (final passes in [true, false])
+    test(
+      'a health check that ends on a newer path publishes nothing '
+      '(${passes ? 'pass' : 'invalid target'})',
+      () async {
+        await backend.dispose();
+        backend = createBackend(
+          automationProbeSeconds: 5,
+          livenessInterval: const Duration(minutes: 5),
+          livenessTargets: [
+            {
+              'id': 'fixture',
+              'url': 'http://127.0.0.1:${target.port}/fixture',
+              'expectedStatus': 200,
+              'expectedBody': body,
+            },
+          ],
+        );
+        PathProcess? core;
+        pathCores = (process, method) {
+          if (method == 'runXrayFromJson') core = process;
+        };
+        // The health target: each request waits for the test's answer, a
+        // pass or a status the check does not expect.
+        final health = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+        final answers = <Completer<bool>>[];
+        final requests = StreamController<Completer<bool>>();
+        final arrivals = StreamIterator(requests.stream);
+        health.listen((request) async {
+          final answer = Completer<bool>();
+          answers.add(answer);
+          requests.add(answer);
+          final ok = await answer.future;
+          request.response.persistentConnection = false;
+          request.response.statusCode = ok ? 200 : 404;
+          request.response.write(body);
+          await request.response.close();
+        });
+        try {
+          final imported = await backend.control.importClientProfiles(
+            content: profile,
+          );
+          final group = imported.snapshot.subscriptions.single;
+          final node = group.nodes.single.id;
+          await backend.control.selectNode(node);
+          await backend.control.configureAutomation(
+            AutomationConfiguration(
+              enabled: true,
+              policy: AutomationSelectionPolicy.fixed,
+              subscriptionId: group.id,
+              nodeIds: [node],
+              targets: [
+                AutomationTarget(
+                  id: 'health',
+                  url: 'http://127.0.0.1:${health.port}/health',
+                  expectedStatus: 200,
+                  expectedBody: body,
+                ),
+              ],
+            ),
+          );
+          expect(await backend.control.connect(), 'connected');
+          // The path the core starts on (A).
+          core!.reportPath(1000);
+          // The first check runs on A and waits for its answer.
+          expect(
+            await arrivals.moveNext().timeout(const Duration(seconds: 20)),
+            isTrue,
+          );
+          final first = arrivals.current;
+          // The core moves to B while that check runs; then it ends.
+          core!.reportPath(1001);
+          await Future<void>.delayed(const Duration(milliseconds: 300));
+          first.complete(passes);
+          // B is checked at once, not 30 s later.
+          final checked = await arrivals.moveNext().timeout(
+            const Duration(seconds: 8),
+            onTimeout: () => false,
+          );
+          // While B's check runs, nothing has verified B.
+          final status = await backend.control.automationStatus();
+          expect(
+            status['healthNodeID'],
+            isNull,
+            reason: 'a pass measured on A was published for B',
+          );
+          expect(
+            checked,
+            isTrue,
+            reason: 'the check B asked for at once was postponed',
+          );
+        } finally {
+          for (final answer in answers) {
+            if (!answer.isCompleted) answer.complete(true);
+          }
+          await backend.control.disconnect();
+          await health.close(force: true);
+          // A held value pauses the iterator; closing would wait for it.
+          await arrivals.cancel();
+          await requests.close();
+        }
+      },
+      timeout: const Timeout(Duration(seconds: 90)),
+    );
+
+  // Review 3, finding 43: a check begun on one path whose first target fails
+  // after the core reported another ends there, cancelled: it does not hold
+  // the checker for another target's timeout before the new path's check.
+  test(
+    'a health check whose target fails on a newer path tries no further target',
+    () async {
+      await backend.dispose();
+      backend = createBackend(
+        automationProbeSeconds: 5,
+        livenessInterval: const Duration(minutes: 5),
+        livenessTargets: [
+          {
+            'id': 'fixture',
+            'url': 'http://127.0.0.1:${target.port}/fixture',
+            'expectedStatus': 200,
+            'expectedBody': body,
+          },
+        ],
+      );
+      PathProcess? core;
+      pathCores = (process, method) {
+        if (method == 'runXrayFromJson') core = process;
+      };
+      // The two health targets: each request waits for the test's answer, a
+      // pass or a status the check does not expect.
+      final health = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+      final answers = <Completer<bool>>[];
+      final requests =
+          StreamController<({String path, Completer<bool> answer})>();
+      final arrivals = StreamIterator(requests.stream);
+      health.listen((request) async {
+        final answer = Completer<bool>();
+        answers.add(answer);
+        requests.add((path: request.uri.path, answer: answer));
+        final ok = await answer.future;
+        request.response.persistentConnection = false;
+        request.response.statusCode = ok ? 200 : 404;
+        request.response.write(body);
+        await request.response.close();
+      });
+      // Two targets need two host names; an IPv4-mapped literal reaches the
+      // same IPv4 listener without a lookup.
+      AutomationTarget healthTarget(String name, String host) =>
+          AutomationTarget(
+            id: name,
+            url: 'http://$host:${health.port}/$name',
+            expectedStatus: 200,
+            expectedBody: body,
+          );
+      try {
+        final imported = await backend.control.importClientProfiles(
+          content: profile,
+        );
+        final group = imported.snapshot.subscriptions.single;
+        final node = group.nodes.single.id;
+        await backend.control.selectNode(node);
+        await backend.control.configureAutomation(
+          AutomationConfiguration(
+            enabled: true,
+            policy: AutomationSelectionPolicy.fixed,
+            subscriptionId: group.id,
+            nodeIds: [node],
+            targets: [
+              healthTarget('first', '127.0.0.1'),
+              healthTarget('second', '[::ffff:127.0.0.1]'),
+            ],
+          ),
+        );
+        expect(await backend.control.connect(), 'connected');
+        // The path the core starts on (A).
+        core!.reportPath(1000);
+        // A's check asks its first target and waits for the answer.
+        expect(
+          await arrivals.moveNext().timeout(const Duration(seconds: 20)),
+          isTrue,
+        );
+        expect(arrivals.current.path, '/first');
+        final first = arrivals.current.answer;
+        // The core moves to B while that request runs; then it fails.
+        core!.reportPath(1001);
+        await Future<void>.delayed(const Duration(milliseconds: 300));
+        first.complete(false);
+        // The next request is B's check, at its first target.
+        expect(
+          await arrivals.moveNext().timeout(
+            const Duration(seconds: 8),
+            onTimeout: () => false,
+          ),
+          isTrue,
+          reason: 'no request followed the failed one',
+        );
+        expect(
+          arrivals.current.path,
+          '/first',
+          reason: "A's stale check went on to its second target",
+        );
+        // B's first request stays unanswered, so B asks nothing more: any
+        // request now would be A's second target.
+        expect(
+          await arrivals.moveNext().timeout(
+            const Duration(seconds: 1),
+            onTimeout: () => false,
+          ),
+          isFalse,
+          reason: "A's stale check asked its second target",
+        );
+      } finally {
+        for (final answer in answers) {
+          if (!answer.isCompleted) answer.complete(true);
+        }
+        await backend.control.disconnect();
+        await health.close(force: true);
+        // A held value pauses the iterator; closing would wait for it. Not
+        // awaited: an iterator that never listened leaves it pending.
+        await arrivals.cancel();
+        unawaited(requests.close());
+      }
+    },
+    timeout: const Timeout(Duration(seconds: 90)),
+  );
+
+  // A failover whose failed check ran before a path change must not stop the
+  // core: the journal save yields before the restart, and the core may work
+  // on the new path.
+  test(
+    'failover that a path change overtook leaves the core running',
+    () async {
+      await backend.dispose();
+      final check = {
+        'id': 'fixture',
+        'url': 'http://127.0.0.1:${target.port}/fixture',
+        'expectedStatus': 200,
+        'expectedBody': body,
+      };
+      backend = createBackend(
+        automationProbeSeconds: 2,
+        automationRetrySeconds: 1,
+        livenessInterval: const Duration(minutes: 5),
+        livenessTargets: [check],
+      );
+      PathProcess? core;
+      var starts = 0;
+      pathCores = (process, method) {
+        if (method != 'runXrayFromJson') return;
+        core = process;
+        starts++;
+      };
+      // The primary accepts connections and passes nothing.
+      final relay = await ServerSocket.bind(InternetAddress.loopbackIPv4, 0);
+      final peers = <Socket>{};
+      relay.listen(peers.add);
+      // The journal gate this test holds, released on the way out at the latest.
+      Completer<void>? held;
+      try {
+        String server(int port, String name) =>
+            Uri.parse(profile).replace(port: port, fragment: name).toString();
+        final imported = await backend.control.importClientProfiles(
+          content: [server(relay.port, 'Primary'), profile].join('\n'),
+        );
+        final group = imported.snapshot.subscriptions.single;
+        String id(String name) =>
+            group.nodes.singleWhere((node) => node.name == name).id;
+        await backend.control.selectNode(id('Primary'));
+        await backend.control.configureAutomation(
+          AutomationConfiguration(
+            enabled: true,
+            policy: AutomationSelectionPolicy.orderedFallback,
+            subscriptionId: group.id,
+            nodeIds: [id('Primary'), id('Fixture')],
+            targets: [
+              AutomationTarget(
+                id: 'fixture',
+                url: check['url']! as String,
+                expectedStatus: 200,
+                expectedBody: body,
+              ),
+            ],
+          ),
+        );
+        expect(await backend.control.connect(), 'connected');
+        final primary = core!;
+        primary.reportPath(1000);
+        var exited = false;
+        unawaited(primary.exitCode.then((_) => exited = true));
+        // The failed checks start failover, whose journal marker waits.
+        savedDocuments = [];
+        final entered = journalEntered = Completer<void>();
+        final gate = held = journalGate = Completer<void>();
+        await entered.future.timeout(const Duration(seconds: 60));
+        final startsBefore = starts;
+        // Saved before it: the failed checks' episode.
+        final marker = savedDocuments!.length;
+        expect(savedDocuments!.last['pending'], isTrue);
+        // The core moves to a new path meanwhile; then the save completes.
+        primary.reportPath(1001);
+        await Future<void>.delayed(const Duration(milliseconds: 300));
+        gate.complete();
+        // The round ends with its next save: the rollback of the marker, or
+        // the commit of a switch.
+        bool ended() =>
+            savedDocuments!.skip(marker).any((saved) => saved['pending'] == null);
+        for (var i = 0; i < 300 && !ended(); i++) {
+          await Future<void>.delayed(const Duration(milliseconds: 100));
+        }
+        expect(ended(), isTrue, reason: 'the failover round did not end');
+        expect(starts - startsBefore, 0, reason: 'a core was started');
+        expect(exited, isFalse, reason: 'the running core was stopped');
+        expect(await backend.control.state(), 'connected');
+        expect(
+          catalogMap(storedCatalog!['committed'])['selectedNodeId'],
+          id('Primary'),
+        );
+      } finally {
+        journalGate = null;
+        if (held?.isCompleted == false) held!.complete();
+        await backend.control.disconnect();
+        await relay.close();
+        for (final peer in peers) {
+          peer.destroy();
+        }
+      }
+    },
+    timeout: const Timeout(Duration(seconds: 120)),
+  );
 
   // TSPU freezes an SNI after more than 3 near-simultaneous handshakes; count
   // what one Connect opens to its server (all candidates share one here).

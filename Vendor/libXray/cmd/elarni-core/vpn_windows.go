@@ -29,6 +29,7 @@ import (
 	"github.com/xtls/xray-core/common/log"
 	"github.com/xtls/xray-core/common/platform/filesystem"
 	"github.com/xtls/xray-core/proxy/tun"
+	"github.com/xtls/xray-core/transport/internet"
 	"golang.org/x/sys/windows"
 	"golang.zx2c4.com/wireguard/windows/tunnel/winipcfg"
 )
@@ -43,6 +44,7 @@ var vpnBroker struct {
 	up      bool   // the child's tunnel started and was neither stopped nor lost, in pipe order
 	assets  string // the revision of the child's last started tunnel, whose files it may still hold
 	metrics *xray.RuntimeMetrics
+	path    *uint64 // the child's path generation, once its running tunnel reported it
 	replies chan vpnReply
 }
 
@@ -90,6 +92,8 @@ type vpnReply struct {
 	Lost        bool                    `json:"lost,omitempty"` // the tunnel ended without a stop; the child waits
 	// The failover's status, when it changed.
 	Failover *xray.FailoverStatus `json:"failover,omitempty"`
+	// The child's path generation (SocketPathChanged calls), sent when it changed and first by each tunnel.
+	PathGeneration *uint64 `json:"pathGeneration,omitempty"`
 }
 
 // SHELLEXECUTEINFOW is pointer-aligned by Go on the supported Windows x64 build.
@@ -214,6 +218,7 @@ func startVPN(payload json.RawMessage) (any, error) {
 	vpnBroker.Lock()
 	pipe, process, replies := vpnBroker.pipe, vpnBroker.process, vpnBroker.replies
 	vpnBroker.metrics = nil
+	vpnBroker.path = nil
 	vpnBroker.assets = "" // until the child confirms this start
 	vpnBroker.Unlock()
 	if pipe == nil {
@@ -327,6 +332,7 @@ func stopVPN(payload json.RawMessage) (any, error) {
 	vpnBroker.Lock()
 	pipe, replies := vpnBroker.pipe, vpnBroker.replies
 	vpnBroker.metrics = nil
+	vpnBroker.path = nil
 	vpnBroker.Unlock()
 	if pipe == nil {
 		return nil, errors.New("vpn_failed")
@@ -381,6 +387,7 @@ func connectVPN() error {
 	vpnBroker.up = false
 	vpnBroker.assets = ""
 	vpnBroker.metrics = nil
+	vpnBroker.path = nil
 	vpnBroker.Unlock()
 	connected := make(chan error, 1)
 	go func() {
@@ -455,12 +462,17 @@ func readVPNReplies(pipe *os.File, replies chan<- vpnReply) {
 		if readFrame(pipe, &reply) != nil {
 			return
 		}
-		// Metrics, log lines, connections, the failover's status and a tunnel loss are events, not replies.
-		event := reply.Metrics != nil || len(reply.Logs) > 0 || reply.Connections != nil || reply.Failover != nil || reply.Lost
+		// Metrics, log lines, connections, the failover's status, the path generation and a tunnel loss are events, not replies.
+		event := reply.Metrics != nil || len(reply.Logs) > 0 || reply.Connections != nil || reply.Failover != nil || reply.Lost || reply.PathGeneration != nil
 		vpnBroker.Lock()
 		if vpnBroker.pipe == pipe && !vpnBroker.closed {
 			if reply.Metrics != nil || reply.Lost {
 				vpnBroker.metrics = reply.Metrics
+			}
+			if reply.PathGeneration != nil {
+				vpnBroker.path = reply.PathGeneration
+			} else if reply.Lost {
+				vpnBroker.path = nil
 			}
 			xray.AppendLogs(reply.Logs)
 			relayedConnections.add(reply.Connections)
@@ -493,6 +505,15 @@ func platformMetrics() (xray.RuntimeMetrics, error) {
 	return *vpnBroker.metrics, nil
 }
 
+func platformPathGeneration() (uint64, bool) {
+	vpnBroker.Lock()
+	defer vpnBroker.Unlock()
+	if vpnBroker.closed || vpnBroker.path == nil {
+		return 0, false
+	}
+	return *vpnBroker.path, true
+}
+
 func platformTunnelUp() bool {
 	vpnBroker.Lock()
 	defer vpnBroker.Unlock()
@@ -522,6 +543,7 @@ func platformStop() error {
 	vpnBroker.process = 0
 	vpnBroker.up = false
 	vpnBroker.metrics = nil
+	vpnBroker.path = nil
 	vpnBroker.Unlock()
 	relayFailover(nil)
 	if pipe != nil {
@@ -1068,6 +1090,9 @@ func runVPNTunnel(pipe io.Writer, parent windows.Handle, request vpnCommand, com
 	var gate metricsGate
 	var connections connectionsCursor
 	var failover failoverCursor
+	// The path generation last sent to the broker, which passes it on to the app.
+	var pathSent bool
+	var pathLast uint64
 	for {
 		select {
 		case <-closed:
@@ -1131,7 +1156,10 @@ func runVPNTunnel(pipe io.Writer, parent windows.Handle, request vpnCommand, com
 				reply.Connections = connections.read()
 			}
 			reply.Failover = failover.read()
-			if (reply.Metrics != nil || reply.Logs != nil || reply.Connections != nil || reply.Failover != nil) && writeFrame(pipe, reply) != nil {
+			if generation := internet.PathGeneration(); !pathSent || generation != pathLast {
+				reply.PathGeneration, pathSent, pathLast = &generation, true, generation
+			}
+			if (reply.Metrics != nil || reply.Logs != nil || reply.Connections != nil || reply.Failover != nil || reply.PathGeneration != nil) && writeFrame(pipe, reply) != nil {
 				return 1, true, true
 			}
 		}

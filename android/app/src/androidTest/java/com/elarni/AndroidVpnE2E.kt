@@ -143,6 +143,24 @@ class AndroidVpnE2E {
             shell("appops set $other ACTIVATE_VPN default")
         }
     }
+    /** The tunnel's own network is no change of the network path. Android may report it to this app's default-network
+     *  callback although the VPN leaves the app out; each start then told the core of a network change (a probe of the
+     *  server in use, downloads stopped, a check measured just before counted as old). Found on a OnePlus 12, Android 16.
+     *  The waits give late callbacks time to come: what is asserted is that none counts. */
+    @Test fun theTunnelsOwnNetworkIsNoNetworkChange() {
+        SocksFixture().use { upstream ->
+            call("import", obj("text" to "socks://127.0.0.1:${upstream.port}#Own%20network%20fixture"))
+            call("select", obj("id" to snapshot().nodes.single().getString("id")))
+            val before = repo.watch.generation
+            connect()
+            assertEquals("connected", repo.state.value.connection)
+            Thread.sleep(3000)
+            assertEquals("Connecting counted as a network change", before, repo.watch.generation)
+            repo.requestStop(); ui.waitUntil(10_000) { repo.state.value.connection == "disconnected" }
+            Thread.sleep(3000)
+            assertEquals("Disconnecting counted as a network change", before, repo.watch.generation)
+        }
+    }
     @Test fun assignedRoutingControlsVpnTrafficAndBrandedActivation() {
         SocksFixture().use { upstream ->
             call("import", obj("text" to "socks://127.0.0.1:${upstream.port}#Routing%20fixture"))
@@ -1575,6 +1593,81 @@ class AndroidVpnE2E {
                 assertTrue("Wi-Fi to mobile data took $toMobile ms with reconnect $reconnect", toMobile < 30_000)
             }
             measured("handover (API ${android.os.Build.VERSION.SDK_INT}) " + results.joinToString("; "))
+        } finally {
+            // Later tests need Wi-Fi joined; the test's own failure, if any, stays the one reported.
+            runCatching { shell("cmd wifi set-wifi-enabled enabled"); shell("cmd wifi connect-network $ssid open"); ui.waitUntil(30_000) { ssid() != null } }
+        }
+    }
+
+    /** A request held open through the running core's SOCKS listener, which this app may use although the VPN leaves it out:
+     *  its session credentials are those of [Engine.fetchProxy]. The TUIC peer sends each TCP flow to the host's HTTP
+     *  fixture, which answers once the request is complete. */
+    private class HeldStream(proxy: String, port: Int) : AutoCloseable {
+        private val socket = Socket()
+        init {
+            val uri = URI(proxy)
+            val (user, password) = uri.userInfo.split(":", limit = 2).map { it.toByteArray(Charsets.US_ASCII) }
+            socket.soTimeout = 20_000
+            socket.connect(InetSocketAddress(uri.host, uri.port), 5000)
+            val output = socket.getOutputStream(); val input = DataInputStream(socket.getInputStream())
+            output.write(byteArrayOf(5, 1, 2))
+            assertEquals("SOCKS version", 5, input.readUnsignedByte()); assertEquals("SOCKS login method", 2, input.readUnsignedByte())
+            output.write(byteArrayOf(1, user.size.toByte()) + user + byteArrayOf(password.size.toByte()) + password)
+            assertEquals(1, input.readUnsignedByte()); assertEquals("SOCKS login", 0, input.readUnsignedByte())
+            output.write(byteArrayOf(5, 1, 0, 1) + InetAddress.getByName("198.18.0.81").address + byteArrayOf((port shr 8).toByte(), port.toByte()))
+            assertEquals(5, input.readUnsignedByte()); assertEquals("SOCKS connect", 0, input.readUnsignedByte())
+            input.readUnsignedByte()
+            val length = when (input.readUnsignedByte()) { 1 -> 4; 4 -> 16; else -> input.readUnsignedByte() }
+            input.readFully(ByteArray(length + 2))
+        }
+        fun send(text: String) { socket.getOutputStream().write(text.toByteArray(Charsets.US_ASCII)); socket.getOutputStream().flush() }
+        fun reply(): String = socket.getInputStream().readBytes().toString(Charsets.UTF_8)
+        override fun close() = socket.close()
+    }
+
+    /** The network the core started on leaving no longer restarts it (PLAN-2 PR-8): a TUIC stream opened on Wi-Fi carries the
+     *  rest of its request and the whole reply after Wi-Fi went, the core now on mobile data is the same one, and a fresh
+     *  request through the tunnel works there. The same with "Reconnect automatically" off and on. */
+    @Test fun heldTuicStreamContinuesFromWiFiToMobileData() {
+        call("import", obj("text" to tuicFixtureProfile("Held stream fixture", "native").toString()))
+        call("select", obj("id" to snapshot().nodes.single().getString("id")))
+        val connectivity = ui.activity.getSystemService(android.net.ConnectivityManager::class.java)
+        fun on(network: android.net.Network?, transport: Int) = connectivity.getNetworkCapabilities(network)?.hasTransport(transport) == true
+        val wifi = android.net.NetworkCapabilities.TRANSPORT_WIFI; val cellular = android.net.NetworkCapabilities.TRANSPORT_CELLULAR
+        fun ssid() = Regex("connected to \"(.+?)\"").find(shell("cmd wifi status"))?.groupValues?.get(1)
+        val ssid = joinedWiFi()
+        try {
+            val results = mutableListOf<String>()
+            for (reconnect in listOf(false, true)) {
+                call("settings", obj("settings" to obj("onDemandEnabled" to reconnect)))
+                // Each round's core starts on Wi-Fi: a core that followed mobile data stays there when Wi-Fi returns.
+                repo.requestStop(); ui.waitUntil(10_000) { repo.state.value.connection == "disconnected" }
+                ui.waitUntil(30_000) { on(repo.engine.physical(), wifi) }
+                connect()
+                recoveryMillis { on(repo.engine.physical(), wifi) && on(repo.engine.network, wifi) }
+                val core = repo.engine.endpoints
+                assertNotNull("A running core keeps the endpoints its start applied", core)
+                HeldStream(Engine.fetchProxy!!, httpPort).use { stream ->
+                    stream.send("GET /fixture HTTP/1.1\r\nHost: fixture.elarni.test\r\n")
+                    val left = android.os.SystemClock.elapsedRealtime()
+                    shell("cmd wifi set-wifi-enabled disabled")
+                    ui.waitUntil(30_000) { on(repo.engine.physical(), cellular) }
+                    // The repository has followed the move: the core it runs uses mobile data now.
+                    ui.waitUntil(30_000) { on(repo.engine.network, cellular) }
+                    assertSame("Reconnect $reconnect: the move restarted the core", core, repo.engine.endpoints)
+                    assertEquals("connected", repo.state.value.connection)
+                    stream.send("Connection: close\r\n\r\n")
+                    val reply = stream.reply()
+                    results += "reconnect ${if (reconnect) "on" else "off"}: held stream answered ${android.os.SystemClock.elapsedRealtime() - left} ms after Wi-Fi went"
+                    assertTrue("Reconnect $reconnect: the held stream's reply after the move: $reply", reply.contains("proxy:elarni-synthetic"))
+                }
+                val fresh = recoveryMillis { on(repo.engine.physical(), cellular) }
+                assertTrue("Reconnect $reconnect: a fresh request on mobile data took $fresh ms", fresh < 30_000)
+                assertSame("Reconnect $reconnect: no restart after the move either", core, repo.engine.endpoints)
+                shell("cmd wifi set-wifi-enabled enabled"); shell("cmd wifi connect-network $ssid open")
+                ui.waitUntil(30_000) { ssid() != null }
+            }
+            measured("held TUIC stream (API ${android.os.Build.VERSION.SDK_INT}) " + results.joinToString("; "))
         } finally {
             // Later tests need Wi-Fi joined; the test's own failure, if any, stays the one reported.
             runCatching { shell("cmd wifi set-wifi-enabled enabled"); shell("cmd wifi connect-network $ssid open"); ui.waitUntil(30_000) { ssid() != null } }

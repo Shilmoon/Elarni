@@ -21,13 +21,48 @@ type SessionManager struct {
 	sessions map[uint16]*Session
 	count    uint16
 	closed   bool
+	// Elarni: a retired manager takes no new session; when its last one ends it closes and drained
+	// closes with it.
+	retired bool
+	drained *done.Instance
 }
 
 func NewSessionManager() *SessionManager {
 	return &SessionManager{
 		count:    0,
 		sessions: make(map[uint16]*Session, 16),
+		drained:  done.New(),
 	}
+}
+
+// Retire stops m from taking new sessions (Elarni): its carrier may be on a path a network change left
+// behind. The sessions it has keep it; it closes when the last one ends, at once when it has none.
+func (m *SessionManager) Retire() {
+	m.Lock()
+	defer m.Unlock()
+
+	if m.closed {
+		return
+	}
+	m.retired = true
+	m.closeIfDrainedLocked()
+}
+
+// Retired reports whether m was retired.
+func (m *SessionManager) Retired() bool {
+	m.RLock()
+	defer m.RUnlock()
+
+	return m.retired
+}
+
+func (m *SessionManager) closeIfDrainedLocked() {
+	if !m.retired || m.closed || len(m.sessions) != 0 {
+		return
+	}
+	m.closed = true
+	m.sessions = nil
+	m.drained.Close()
 }
 
 func (m *SessionManager) Closed() bool {
@@ -58,7 +93,8 @@ func (m *SessionManager) Allocate(Strategy *ClientStrategy, input buf.Reader, ou
 	MaxConcurrency := int(Strategy.MaxConcurrency)
 	MaxConnection := uint16(Strategy.MaxConnection)
 
-	if m.closed || (MaxConcurrency > 0 && len(m.sessions) >= MaxConcurrency) || (MaxConnection > 0 && m.count >= MaxConnection) {
+	// Elarni: a worker picked before its retirement must refuse the session it would allocate after it.
+	if m.closed || m.retired || (MaxConcurrency > 0 && len(m.sessions) >= MaxConcurrency) || (MaxConnection > 0 && m.count >= MaxConnection) {
 		return nil
 	}
 
@@ -99,6 +135,7 @@ func (m *SessionManager) Remove(locked bool, id uint16) {
 	}
 
 	delete(m.sessions, id)
+	m.closeIfDrainedLocked() // Elarni
 
 	/*
 		if len(m.sessions) == 0 {
@@ -155,6 +192,25 @@ func (m *SessionManager) Close() error {
 	return nil
 }
 
+// Interrupt ends the sessions of a carrier that ended under them (Elarni): their replies were cut, so
+// their outputs are interrupted rather than closed as replies that ended.
+func (m *SessionManager) Interrupt() {
+	m.Lock()
+	defer m.Unlock()
+
+	if m.closed {
+		return
+	}
+
+	m.closed = true
+
+	for _, s := range m.sessions {
+		s.end(true, true)
+	}
+
+	m.sessions = nil
+}
+
 // Session represents a client connection in a Mux connection.
 type Session struct {
 	input        buf.Reader
@@ -169,6 +225,15 @@ type Session struct {
 
 // Close closes all resources associated with this session.
 func (s *Session) Close(locked bool) error {
+	return s.end(locked, false)
+}
+
+// Interrupt ends a session whose carrier failed (Elarni): its output is interrupted, not closed.
+func (s *Session) Interrupt(locked bool) {
+	s.end(locked, true)
+}
+
+func (s *Session) end(locked, interrupted bool) error {
 	if !locked {
 		s.parent.Lock()
 		defer s.parent.Unlock()
@@ -178,13 +243,22 @@ func (s *Session) Close(locked bool) error {
 		return nil
 	}
 	s.closed = true
-	if s.done != nil {
-		s.done.Close()
-	}
 	if s.XUDP == nil {
 		common.Interrupt(s.input)
-		common.Close(s.output)
+		if interrupted {
+			common.Interrupt(s.output)
+		} else {
+			common.Close(s.output)
+		}
+		// Elarni: the output ends before the dispatch waiter wakes; woken first, the inbound would close the
+		// app's socket with a FIN before an interrupted output could reset it.
+		if s.done != nil {
+			s.done.Close()
+		}
 	} else {
+		if s.done != nil {
+			s.done.Close()
+		}
 		// Stop existing handle(), then trigger writer.Close().
 		// Note that s.output may be dispatcher.SizeStatWriter.
 		s.input.(*pipe.Reader).ReturnAnError(io.EOF)

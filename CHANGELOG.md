@@ -347,6 +347,83 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
     backups, compares full effective DNS-host views (IPs, aliases, blocked answers, and pattern
     keys) before reusing physical helper outbounds or deduplicating servers, and checks geodata
     references inside DNS outbound rules when geofiles differ.
+- iPhone: when the phone wakes after sleeping 10 minutes or more on the same Wi-Fi, Elarni has the
+  core check its pooled connections at once, as on a Mac, so those that died during the sleep no
+  longer wait for up to two minutes of failed checks.
+- Android: starting or stopping the VPN no longer counts as a network change, which made each start
+  check the server once more and stop subscription downloads in progress.
+- Android 12+: while a VPN is the default network, the core now follows Android's own choice of
+  underlying network (including a Wi-Fi network you chose to stay on without internet validation,
+  or Android's Wi-Fi avoidance) instead of always preferring validated mobile data.
+- After a network change (Wi-Fi to mobile data, a cable unplugged) a call or game over UDP comes
+  back in about a second instead of two minutes, and a download that the change cut ends with an
+  error at once instead of hanging for minutes or looking finished. Connections that still work on
+  a network that stays up are kept; those on a network that stopped answering end within about
+  6 seconds.
+- Hysteria2 and TUIC: connections opened in the seconds between losing one network and getting the
+  next (Wi-Fi to mobile data) failed at once; they now wait and go through once the new network is
+  up, as ShadowQUIC's did. Connections that were open already moved to the new network before.
+- Hysteria2, TUIC and XHTTP over HTTP/3: a connection now lives through the seconds without any
+  network (Wi-Fi gone, mobile data not up yet) and goes on with the next network, instead of being
+  closed with every download and call on it. One whose network is up but no longer reaches the
+  server still ends within about 5 seconds, also after a later network change, and new connections
+  no longer wait on it.
+- Hysteria2 and TUIC: fewer connection attempts in a row to a server that does not answer. Each new
+  connection in an app tried the server again at once, and some networks block an address that
+  gets many attempts in a short time. After a failed attempt the next one now waits 0.5 s, then 1,
+  2, 4 and 8 s; connections opened meanwhile use the connection from before a network change if it
+  still works, else wait for that attempt. A working connection or a network change starts over at
+  once.
+- Windows (VPN mode): when the network adapter in use goes away (Wi-Fi off, cable unplugged),
+  Hysteria2, TUIC, XHTTP over HTTP/3 and WireGuard connections move to the adapter that now has the
+  network instead of sending into the lost one until they time out, and a direct UDP flow (a call,
+  a game) starts again on the new adapter with its next packet. A connection on an adapter that
+  still works stays where it is.
+- Windows and Linux: the connection now notices a new router or a new address on the same Wi-Fi or
+  cable, and a network that dropped and came back within a second, also with the system proxy
+  instead of the VPN; it used to notice only a move to another adapter, and with the system proxy
+  nothing at all. A check that failed while the network changed no longer counts toward restarting
+  the connection, so a network change cannot restart a working one, while a server that stopped
+  still does.
+- VLESS, Trojan and other TCP connections, and XHTTP over HTTP/2, now wait through the seconds
+  without any network and go on when the same network comes back, instead of being ended in the
+  gap. On Windows, Linux and Android, a connection that a network change left dead behind the same
+  address (a router that restarted, a provider that switched its public address) ends within
+  seconds instead of minutes; a working one is never cut, even when its server is slow to read.
+- ShadowQUIC: a network change that moved the way to the server (another adapter, a new server
+  address, IPv4 to IPv6) restarted the client and cut every download and call on it. Connections
+  that still work now go on until they end, while new ones go through a client on the new path;
+  on Windows, connections whose adapter no longer reaches the server end at once.
+- Android: with per-app routing set to only apps that are not installed, the app's own ShadowQUIC
+  connection to the server could enter its own VPN. It now always goes outside it, as the app's
+  other connections do.
+- A WireGuard or AmneziaWG server whose connection could not move to a new network at once comes
+  back with the next network change, and calls, games and downloads already going through it
+  continue. Before, they stayed dead until an app opened a new connection.
+- Windows (VPN mode): on a network change, a working WireGuard or AmneziaWG tunnel keeps its
+  socket on the current adapter while that adapter still routes the server instead of rebinding
+  onto a newly preferred adapter.
+- Android: going from Wi-Fi to mobile data no longer restarts the connection with "Reconnect
+  automatically" on, which cut every call, download and game in progress; they now go on over
+  mobile data. It restarts only when a server address cannot work on the new network, such as one
+  your Wi-Fi's own DNS gave, or when a server that could not be found at connect now can, also with
+  that setting off. A transfer stall seen on Wi-Fi no longer counts against the server on mobile data.
+- Android: the core's own DNS lookups, such as a server's name, now also ask your network's DNS
+  servers, in plain text outside the tunnel, and then 1.1.1.1, so a network that blocks 1.1.1.1 no
+  longer makes them fail. While Android's Private DNS is on they ask only the bootstrap server, as
+  before. At first any other bootstrap server you set is asked before the network's servers and the
+  default 1.1.1.1 after them; from then on the server that answered last is asked first. Home also
+  tells you when Android's Private DNS is set to a provider, which sends apps' lookups past Elarni's
+  DNS settings and rules.
+- The iPhone no longer restarts the connection when it moves between Wi-Fi and mobile data, which
+  cut every open connection: those that can go on over the new network are kept. On macOS and the
+  iPhone the app now reacts to a new network after 1 second instead of 6.
+- Apps that use the system proxy now see a connection that a network change cut as dropped, not as
+  finished, so a cut download ends with an error instead of looking complete. With multiplexing on,
+  a reply the server reports as failed also ends with an error.
+- With mux turned on for a server, new connections after a network change open a new server
+  connection instead of waiting on the old one, which the change may have left dead; connections
+  already open stay on the old one until they end.
 
 ## 0.6.6 - 2026-11-30
 

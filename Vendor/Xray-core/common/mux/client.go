@@ -4,8 +4,10 @@ import (
 	"context"
 	goerrors "errors"
 	"io"
+	"runtime"
 	"sync"
 	"time"
+	"weak"
 
 	"github.com/xtls/xray-core/common"
 	"github.com/xtls/xray-core/common/buf"
@@ -62,6 +64,40 @@ type IncrementalWorkerPicker struct {
 	access      sync.Mutex
 	workers     []*ClientWorker
 	cleanupTask *task.Periodic
+	watching    bool // Elarni: retireWorkers runs on each socket path change
+}
+
+// Elarni: a network change may leave the connections of the workers on a dead path, where a new session
+// waits for the connection's timeout. The workers this picker dialed take no new session after a change:
+// new sessions go to a new connection while the open ones drain on the old.
+
+// watchPathChanges registers retireWorkers once; under p.access. The listener holds p weakly and leaves
+// when p is collected: a picker has no Close.
+func (p *IncrementalWorkerPicker) watchPathChanges() {
+	if p.watching {
+		return
+	}
+	p.watching = true
+	picker := weak.Make(p)
+	remove := internet.OnSocketPathChange(func() {
+		if p := picker.Value(); p != nil {
+			p.retireWorkers()
+		}
+	})
+	runtime.AddCleanup(p, func(remove func()) { remove() }, remove)
+}
+
+// retireWorkers retires the workers this picker dialed and lets go of the ones closed.
+func (p *IncrementalWorkerPicker) retireWorkers() {
+	p.access.Lock()
+	defer p.access.Unlock()
+
+	for _, w := range p.workers {
+		if w.dialed {
+			w.sessionManager.Retire()
+		}
+	}
+	p.cleanup()
 }
 
 func (p *IncrementalWorkerPicker) cleanupFunc() error {
@@ -110,6 +146,7 @@ func (p *IncrementalWorkerPicker) pickInternal(flow context.Context) (*ClientWor
 	}
 
 	p.cleanup()
+	p.watchPathChanges()
 
 	var worker *ClientWorker
 	var err error
@@ -178,6 +215,7 @@ func (f *DialingWorkerFactory) CreateFor(flow context.Context) (*ClientWorker, e
 	if err != nil {
 		return nil, err
 	}
+	c.dialed = true // Elarni: a network change retires it, the picker dials its replacement
 
 	go func(p proxy.Outbound, d internet.Dialer, c common.Closable) {
 		outbounds := []*session.Outbound{{
@@ -192,6 +230,7 @@ func (f *DialingWorkerFactory) CreateFor(flow context.Context) (*ClientWorker, e
 		}
 		ctx, cancel := context.WithCancel(ctx)
 
+		defer common.Close(downlinkWriter)
 		if errP := p.Process(ctx, &transport.Link{Reader: uplinkReader, Writer: downlinkWriter}, d); errP != nil {
 			errC := errors.Cause(errP)
 			if !(goerrors.Is(errC, io.EOF) || goerrors.Is(errC, io.ErrClosedPipe) || goerrors.Is(errC, context.Canceled)) {
@@ -216,6 +255,9 @@ type ClientWorker struct {
 	done           *done.Instance
 	timer          *time.Ticker
 	strategy       ClientStrategy
+	// Elarni: opened by DialingWorkerFactory, so a network change may retire it. A reverse portal's
+	// worker is not: its picker cannot open another.
+	dialed bool
 }
 
 var (
@@ -261,20 +303,37 @@ func (m *ClientWorker) Close() error {
 	return m.done.Close()
 }
 
+func (m *ClientWorker) carrierWriter() buf.Writer {
+	if w, ok := m.link.Writer.(*MutexWriter); ok {
+		return w.Writer
+	}
+	return m.link.Writer
+}
+
 func (m *ClientWorker) monitor() {
 	defer m.timer.Stop()
 
+	drained := m.sessionManager.drained.Wait()
 	for {
 		checkSize := m.sessionManager.Size()
 		checkCount := m.sessionManager.Count()
 		select {
 		case <-m.done.Wait():
-			m.sessionManager.Close()
-			common.Interrupt(m.link.Writer)
+			// Elarni: the sessions still open lost their carrier
+			m.sessionManager.Interrupt()
+			// Elarni: MutexWriter passes on only writes; the carrier below it is interrupted, so that the
+			// outbound ends the connection now rather than at its idle timeout.
+			common.Interrupt(m.carrierWriter())
 			common.Interrupt(m.link.Reader)
 			return
+		case <-drained:
+			// Elarni: retired by a network change, and its last session ended. Close the uplink rather
+			// than interrupting it so frames still buffered in the pipe reach the server before EOF.
+			common.Must(m.done.Close())
+			common.Close(m.carrierWriter())
+			return
 		case <-m.timer.C:
-			if m.sessionManager.CloseIfNoSessionAndIdle(checkSize, checkCount) {
+			if !m.sessionManager.drained.Done() && m.sessionManager.CloseIfNoSessionAndIdle(checkSize, checkCount) {
 				common.Must(m.done.Close())
 			}
 		}
@@ -309,9 +368,17 @@ func fetchInput(ctx context.Context, s *Session, output buf.Writer) {
 	if session.IsReverseMuxFromContext(ctx) {
 		inbound = session.InboundFromContext(ctx)
 	}
-	writer := NewWriter(s.ID, ob.Target, output, transferType, xudp.GetGlobalID(ctx), inbound)
-	defer s.Close(false)
-	defer writer.Close()
+	carrier := &carrierWriter{Writer: output}
+	writer := NewWriter(s.ID, ob.Target, carrier, transferType, xudp.GetGlobalID(ctx), inbound)
+	defer func() {
+		writer.Close()
+		// Elarni: a carrier that failed under the session cut its reply as well
+		if carrier.failed {
+			s.Interrupt(false)
+		} else {
+			s.Close(false)
+		}
+	}()
 
 	errors.LogInfo(ctx, "dispatching request to ", ob.Target)
 	if err := writeFirstPayload(ctx, s.input, writer, ob.Target); err != nil {
@@ -327,6 +394,20 @@ func fetchInput(ctx context.Context, s *Session, output buf.Writer) {
 	}
 }
 
+// carrierWriter notes that the carrier refused a session's frame (Elarni).
+type carrierWriter struct {
+	buf.Writer
+	failed bool
+}
+
+func (w *carrierWriter) WriteMultiBuffer(mb buf.MultiBuffer) error {
+	err := w.Writer.WriteMultiBuffer(mb)
+	if err != nil {
+		w.failed = true
+	}
+	return err
+}
+
 func (m *ClientWorker) IsClosing() bool {
 	sm := m.sessionManager
 	if m.strategy.MaxConnection > 0 && sm.Count() >= int(m.strategy.MaxConnection) {
@@ -338,7 +419,7 @@ func (m *ClientWorker) IsClosing() bool {
 // IsFull returns true if this ClientWorker is unable to accept more connections.
 // it might be because it is closing, or the number of connections has reached the limit.
 func (m *ClientWorker) IsFull() bool {
-	if m.IsClosing() || m.Closed() {
+	if m.IsClosing() || m.Closed() || m.sessionManager.Retired() { // Elarni: retired by a network change
 		return true
 	}
 
@@ -410,7 +491,13 @@ func (m *ClientWorker) handleStatusKeep(meta *FrameMetadata, reader *buf.Buffere
 
 func (m *ClientWorker) handleStatusEnd(meta *FrameMetadata, reader *buf.BufferedReader) error {
 	if s, found := m.sessionManager.Get(meta.SessionID); found {
-		s.Close(false)
+		// Elarni: the server ends a session with its error option when its copy of the reply failed: the
+		// reply was cut, so its output is interrupted (the app gets a reset), not closed as a reply that ended.
+		if meta.Option.Has(OptionError) {
+			s.Interrupt(false)
+		} else {
+			s.Close(false)
+		}
 	}
 	if meta.Option.Has(OptionData) {
 		return buf.Copy(NewStreamReader(reader), buf.Discard)

@@ -18,15 +18,17 @@ func SetSetupTimeout(d time.Duration) (restore func()) {
 
 // SetPathChangeTiming shortens how long a connection may stay silent after a network change, and how long changes coalesce.
 func SetPathChangeTiming(bound, window time.Duration) (restore func()) {
-	pathChange.Lock()
-	defer pathChange.Unlock()
-	previousBound, previousWindow := pathCheckBound, pathChangeWindow
-	pathCheckBound, pathChangeWindow = bound, window
+	previousBound, previousWindow := pathCheckBound.Swap(int64(bound)), pathChangeWindow.Swap(int64(window))
 	return func() {
-		pathChange.Lock()
-		defer pathChange.Unlock()
-		pathCheckBound, pathChangeWindow = previousBound, previousWindow
+		pathCheckBound.Store(previousBound)
+		pathChangeWindow.Store(previousWindow)
 	}
+}
+
+// SetBeforePathRegister makes every HTTP/3 dial run hook just before its connection registers for checks.
+func SetBeforePathRegister(hook func()) (restore func()) {
+	beforePathRegister.Store(&hook)
+	return func() { beforePathRegister.Store(nil) }
 }
 
 // DialQUIC runs the HTTP/3 dial of a new XHTTP client for dest and settings, as its first request
@@ -53,4 +55,18 @@ func XmuxConnClosed(dest net.Destination, settings *internet.MemoryStreamConfig)
 		}
 	}
 	return false
+}
+
+// PathCheckState returns the state of the check of the open XHTTP/2 or XHTTP/3 connection to remote, and
+// whether one is open.
+func PathCheckState(remote string) (internet.CarrierState, bool) {
+	livePaths.mu.Lock()
+	defer livePaths.mu.Unlock()
+	for conn, path := range livePaths.all {
+		if c, ok := conn.(interface{ RemoteAddr() net.Addr }); ok && c.RemoteAddr().String() == remote {
+			state, _ := path.watch.State()
+			return state, true
+		}
+	}
+	return internet.CarrierUnchecked, false
 }

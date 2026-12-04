@@ -588,6 +588,10 @@ extension _ProxyRuntime on DesktopProxy {
         _latestMetrics = {};
         _metricsAt = null;
         _connections.clear();
+        // Each tunnel's first path report is its baseline, even when a
+        // reused session process carries it.
+        _pathCore = null;
+        _pathGeneration = null;
       }
       if (session) {
         // A session whose output ended answers nothing more; its exit clears it.
@@ -753,6 +757,7 @@ extension _ProxyRuntime on DesktopProxy {
                 event != 'logs' &&
                 event != 'connections' &&
                 event != 'failover' &&
+                event != 'path' &&
                 event != 'stopped' &&
                 session) {
               final pending = _vpnReply;
@@ -783,6 +788,11 @@ extension _ProxyRuntime on DesktopProxy {
             } else if (event == 'failover' && value['data'] is Map) {
               if (_metricsProcess == process)
                 _coreChanged(catalogMap(value['data']));
+            } else if (event == 'path' && value['data'] is Map) {
+              final generation = catalogMap(value['data'])['generation'];
+              if (generation is! int) throw const FormatException();
+              if (_metricsProcess == process)
+                _corePathReported(process, generation);
             } else {
               if (event != 'metrics' || value['data'] is! Map)
                 throw const FormatException();
@@ -803,6 +813,29 @@ extension _ProxyRuntime on DesktopProxy {
       cancelOnError: true,
     );
     return ready.future;
+  }
+
+  // The core reports its path generation when it starts and each time it
+  // found its network path changed (the tunnel's helper, in VPN mode). A
+  // change makes what was measured before it stale: liveness failures and
+  // transfer stalls start over, and a check that was in flight is dropped
+  // when it ends. A suspicion is checked again on the new path at once.
+  void _corePathReported(Process process, int generation) {
+    final known = _pathCore == process ? _pathGeneration : null;
+    _pathCore = process;
+    _pathGeneration = generation;
+    if (known == null || known == generation) return;
+    _pathEpoch++;
+    final suspected = _livenessFailures > 0 || _transferStalls > 0;
+    final stalled = _transferStalls > 0;
+    _livenessFailures = 0;
+    _transferStalls = 0;
+    _stallRestart = null;
+    if (suspected && _state == 'connected') {
+      _livenessAt = null;
+      if (stalled) _transferNow = true;
+    }
+    _automation.corePathChanged(_now);
   }
 
   void _reportUnexpectedStop({required bool session}) {

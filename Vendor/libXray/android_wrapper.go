@@ -9,6 +9,7 @@ import (
 
 	c "github.com/xtls/libxray/controller"
 	"github.com/xtls/libxray/dns"
+	"github.com/xtls/xray-core/proxy/shadowquic"
 	"github.com/xtls/xray-core/proxy/tun"
 	xinternet "github.com/xtls/xray-core/transport/internet"
 )
@@ -62,8 +63,15 @@ func SetAndroidSocketController(controller DialerController) {
 	})
 }
 
-// SetDNS installs an Android VPN-aware process resolver. server must be an IP
-// endpoint such as 8.8.8.8:53 or [2001:4860:4860::8888]:53.
+// SetAndroidProtectDirectory names a directory private to the app where the ShadowQUIC client asks the
+// core to protect its own sockets, as SetAndroidSocketController does for the core's (Elarni). Call it
+// before the core starts.
+func SetAndroidProtectDirectory(directory string) {
+	shadowquic.SetProtectDirectory(directory)
+}
+
+// SetDNS installs or updates the Android VPN-aware process resolver. server
+// lists comma-separated numeric IPv4 or bracketed IPv6 endpoints with ports.
 func SetDNS(controller DialerController, server string) error {
 	if controller == nil {
 		return errors.New("dns dialer controller is nil")

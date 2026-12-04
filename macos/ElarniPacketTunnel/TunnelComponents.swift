@@ -353,6 +353,144 @@ final class PacketFlowPump: @unchecked Sendable {
 
 enum PacketFlowError: Error { case writeRejected, bridgeStopped }
 
+enum ProviderPathAction: Equatable {
+  case none
+  /// The core resets the connections the change left on a dead path and keeps those that still work (a QUIC
+  /// connection follows the new path); the refresh after it restarts the core only when its server addresses
+  /// or DNS moved.
+  case tell
+  /// The core failed its liveness checks: start it again on the same path.
+  case restart
+}
+
+/// What the extension does with its core once the network held after a change, or once the core stalled.
+struct ProviderPathCheck {
+  /// A handoff flaps for a moment; telling the core is cheap, so it hears of a change that held this long,
+  /// as on Linux and Windows.
+  static let settle = Duration.seconds(1)
+  /// After sleep, Wi-Fi may still be reconnecting while NWPath holds the pre-sleep signature.
+  static let wakeSettle = Duration.seconds(6)
+  var sleeping = false
+  /// The path left the one the core last opened its connections on, or a Mac woke from sleep.
+  var moved = false
+  var stalled = false
+  var satisfied = false
+  var running = false
+  var action: ProviderPathAction {
+    guard !sleeping, moved || stalled, satisfied, running else { return .none }
+    return stalled ? .restart : .tell
+  }
+
+  /// Pooled connections may be dead after a sleep on an unchanged path: a Mac's network sleeps with it, and an
+  /// iPhone locked this long on the same Wi-Fi kept dead ones until two liveness checks failed.
+  static let longSleep = Duration.seconds(600)
+
+  /// Whether a wake counts as a moved path, so the core checks its connections.
+  static func movedOnWake(mac: Bool, asleep: Duration?) -> Bool {
+    mac || asleep.map { $0 >= longSleep } == true
+  }
+}
+
+/// How long the provider has spent asleep since the core was last told or the last non-brief wake.
+/// ContinuousClock keeps counting while the device sleeps. Brief background wakes shorter than `briefWake`
+/// do not reset the accumulated sleep time, so a long sleep split into short pieces still reaches `longSleep`.
+struct ProviderSleepClock {
+  /// An awake gap shorter than this counts as a brief background wake inside one sleep.
+  static let briefWake = Duration.seconds(60)
+  private var started: ContinuousClock.Instant?
+  private var lastWake: ContinuousClock.Instant?
+  private var accumulated: Duration = .zero
+
+  mutating func sleep(at now: ContinuousClock.Instant) {
+    guard started == nil else { return }
+    if let lastWake, lastWake.duration(to: now) >= Self.briefWake {
+      accumulated = .zero
+    }
+    started = now
+  }
+
+  /// Cumulative sleep duration ending at this wake, or nil for a wake without a sleep before it.
+  mutating func wake(at now: ContinuousClock.Instant) -> Duration? {
+    guard let begin = started else { return nil }
+    started = nil
+    lastWake = now
+    accumulated += begin.duration(to: now)
+    return accumulated
+  }
+
+  /// Clears accumulated sleep once the core has been told about the path or restarted.
+  mutating func reset() {
+    accumulated = .zero
+    lastWake = nil
+  }
+}
+
+/// Tracks the network path the core last started or was told on against later path changes and wakes.
+struct ProviderPathTracker {
+  struct Token: Equatable {
+    let signature: String?
+    let version: UInt64
+  }
+
+  private(set) var latest: (signature: String, satisfied: Bool)?
+  private(set) var corePath: String?
+  private(set) var moved = false
+  private(set) var retries = 0
+  private var version: UInt64 = 0
+
+  var satisfied: Bool { latest?.satisfied == true }
+
+  mutating func pathChanged(signature: String, satisfied: Bool, running: Bool) {
+    let changed = latest?.signature != signature
+    latest = (signature, satisfied)
+    if corePath == nil, running { corePath = signature }
+    if changed { version &+= 1 }
+    if let corePath, signature != corePath { moved = true }
+  }
+
+  mutating func markMoved() {
+    moved = true
+    version &+= 1
+  }
+
+  /// Captures the current path right before starting a core or telling it `socketPathChanged()`.
+  func token() -> Token { Token(signature: latest?.signature, version: version) }
+
+  /// Records that the core now knows `token`; leaves `moved` set if another change arrived since.
+  mutating func noteCore(_ token: Token) {
+    corePath = token.signature
+    moved = version != token.version || latest?.signature != token.signature
+    retries = 0
+  }
+
+  /// Next backoff delay after a failed path refresh: 12, 24, 48, then 60 s.
+  mutating func nextRetryDelay() -> Duration {
+    retries = min(retries + 1, 4)
+    return .seconds(min(6 << retries, 60))
+  }
+
+  /// Wait when `beginSwitch()` returned nil: wait for a running switch instead of counting a retry.
+  func delayWhenBusy(state: ProviderLifecycleState) -> Duration? {
+    switch state {
+    case .running, .protectedFailure, .starting: ProviderPathCheck.settle
+    case .switching, .idle, .stopping, .quarantinedFailClosed: nil
+    }
+  }
+
+  /// Delay for a follow-up check after a path refresh finishes.
+  mutating func delayAfterRefresh(code: String, stalled: Bool, yielded: Bool) -> Duration? {
+    guard moved || stalled, code != "cancelled" || !yielded else { return nil }
+    if code == "unchanged" || code == "switched" { return ProviderPathCheck.settle }
+    return nextRetryDelay()
+  }
+
+  mutating func reset() {
+    corePath = nil
+    moved = false
+    retries = 0
+  }
+}
+
 // Whether the connected server passes traffic: checked once after Connect, then
 // each interval while traffic leaves. An idle tunnel is not checked, even after a
 // failed check: nothing needs the server, and each check keeps the radio awake.

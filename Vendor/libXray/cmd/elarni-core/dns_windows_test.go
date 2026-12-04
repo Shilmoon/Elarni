@@ -121,10 +121,10 @@ func TestPhysicalDNSSkipsSiteLocalPlaceholders(t *testing.T) {
 }
 
 func TestPhysicalDNSUsesSharedXrayResolver(t *testing.T) {
-	previous, previousXray, previousControl := net.DefaultResolver, xnet.DefaultResolver, internet.RequiredSocketController
+	previous, previousXray, previousControl, previousMove := net.DefaultResolver, xnet.DefaultResolver, internet.RequiredSocketController, internet.MovePacketSocket
 	t.Cleanup(func() {
 		net.DefaultResolver, xnet.DefaultResolver = previous, previousXray
-		internet.RequiredSocketController = previousControl
+		internet.RequiredSocketController, internet.MovePacketSocket = previousControl, previousMove
 	})
 	if err := bindPhysicalRoutes(); err != nil {
 		t.Fatal(err)

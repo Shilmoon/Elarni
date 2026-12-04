@@ -9,6 +9,7 @@ import (
 	"runtime"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -84,9 +85,14 @@ func perPacketError(err error) bool {
 }
 
 type bind struct {
-	resolveFunc    func(host string) (net.IP, error)
-	listenFunc     func() (net.PacketConn, error)
-	downFunc       func() error
+	resolveFunc func(host string) (net.IP, error)
+	// listenFunc opens the bind's socket. Elarni: tracked reports that the platform moves the socket after a
+	// network change (internet.ContextWithTrackedSocket), so that a change need not reopen it.
+	listenFunc func() (c net.PacketConn, tracked bool, err error)
+	// downFunc takes the device down after its socket closed under it. Elarni: it gets the
+	// generation of that socket, so that the late close of a socket a rebind has since replaced
+	// cannot take down the device the rebind brought back.
+	downFunc       func(generation uint64) error
 	reserved       []byte
 	preserveHeader bool
 	// receiveRetry bounds the waits between reads of a socket that keeps failing, receiveRetryMin
@@ -94,12 +100,41 @@ type bind struct {
 	receiveRetry retry.Backoff
 	// sleep, set before the device starts, checks for sleep as a client's bind sends (sleep.go).
 	sleep *sleepWatch
+	// pathChanges, set before the device starts, counts the network changes a client's handler took
+	// (Elarni); nil for a server's bind.
+	pathChanges *atomic.Uint64
 
 	net.PacketConn
-	batch   *ipv4.PacketConn
-	counter *PacketCounterConnection
-	closeCh chan struct{}
-	mu      sync.Mutex
+	batch      *ipv4.PacketConn
+	counter    *PacketCounterConnection
+	closeCh    chan struct{}
+	generation uint64 // counts the sockets Open opened (Elarni)
+	// Elarni: of the socket Open opened last, the count of pathChanges before it opened, and whether the
+	// platform moves it.
+	openedChanges uint64
+	tracked       bool
+	open          atomic.Bool // true while PacketConn != nil; readable without b.mu
+	mu            sync.Mutex
+}
+
+// isOpen reports whether the bind currently has an open socket, without blocking on b.mu.
+func (b *bind) isOpen() bool {
+	return b != nil && b.open.Load()
+}
+
+// opened returns the generation of the socket Open opened last and the count of network changes before
+// it opened.
+func (b *bind) opened() (generation, changes uint64) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.generation, b.openedChanges
+}
+
+// socketMoves reports whether the bind has a socket open that the platform moves after a network change.
+func (b *bind) socketMoves() bool {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.PacketConn != nil && b.tracked
 }
 
 func (b *bind) Open(port uint16) (fns []conn.ReceiveFunc, actualPort uint16, err error) {
@@ -110,14 +145,23 @@ func (b *bind) Open(port uint16) (fns []conn.ReceiveFunc, actualPort uint16, err
 		return nil, 0, conn.ErrBindAlreadyOpen
 	}
 
-	c, err := b.listenFunc()
+	// Elarni: counted before the socket opens, so that a change while it opens counts as one after it.
+	var changes uint64
+	if b.pathChanges != nil {
+		changes = b.pathChanges.Load()
+	}
+	c, tracked, err := b.listenFunc()
 	if err != nil {
 		return nil, 0, err
 	}
 	enlargeBuffers(c)
 	b.PacketConn = c
+	b.open.Store(true)
 	ch := make(chan struct{})
 	b.closeCh = ch
+	b.generation++
+	generation := b.generation
+	b.openedChanges, b.tracked = changes, tracked
 	batch, counter := batchConn(c)
 	var messages []ipv4.Message
 	if batch != nil {
@@ -156,7 +200,7 @@ func (b *bind) Open(port uint16) (fns []conn.ReceiveFunc, actualPort uint16, err
 							errors.LogErrorInner(context.Background(), err, "unexpected closed")
 							if b.downFunc != nil {
 								go func() {
-									common.Must(b.downFunc())
+									common.Must(b.downFunc(generation))
 								}()
 							}
 						}
@@ -201,6 +245,7 @@ func (b *bind) Close() error {
 		close(b.closeCh)
 		_ = b.PacketConn.Close()
 		b.PacketConn, b.batch, b.counter = nil, nil, nil
+		b.open.Store(false)
 	}
 	return nil
 }

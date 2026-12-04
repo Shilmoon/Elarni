@@ -52,6 +52,33 @@ class Engine(private val app: ElarniApplication, private val assets: RoutingAsse
          *  validated, then by [transport] (Ethernet, Wi-Fi, mobile data, other); equal ones keep their order. Null for none. */
         fun <T> preferredPhysical(networks: List<T>, validated: (T) -> Boolean, transport: (T) -> Transport): T? =
             networks.minWithOrNull(compareBy<T>({ !validated(it) }, { transport(it) }))
+        /** Picks the physical network: [active] when the default network is physical; else Android's
+         *  best-matching non-VPN internet network ([best]) while it is still present and physical; else [fallback]
+         *  (ranked with [preferredPhysical]), which covers API 30, pre-callback startup, and the LOST-before-AVAILABLE
+         *  handover gap before returning null when no physical network remains. */
+        fun <T> choosePhysical(active: T?, best: T?, fallback: () -> T?): T? =
+            active ?: best ?: fallback()
+        /** The family preference the settings give a start: the profile's override, else the app's. */
+        fun preference(settings: JSONObject) = settings.string("profilePreferredIP").takeUnless { it == "inherit" } ?: settings.getString("preferredIP")
+        /** Of a server's [values], those its family [preference] and its outbound's domain [strategy] allow, in the order a
+         *  start takes them; the first is the one it uses. */
+        fun select(values: List<InetAddress>, preference: String, strategy: String): List<InetAddress> {
+            val v4 = values.filterIsInstance<Inet4Address>(); val v6 = values.filterIsInstance<Inet6Address>()
+            return when (preference) {
+                "ipv4" -> v4; "ipv6" -> v6
+                else -> when (strategy.lowercase()) {
+                    "forceipv4" -> v4; "forceipv6" -> v6
+                    "useipv4" -> v4.ifEmpty { values }; "useipv6" -> v6.ifEmpty { values }
+                    "useipv4v6", "forceipv4v6" -> v4 + v6
+                    "useipv6v4", "forceipv6v4" -> v6 + v4
+                    else -> values
+                }
+            }
+        }
+        /** The value at JSON pointer [path] of [root], or null. */
+        private fun pointer(root: JSONObject, path: String): Any? = path.split('/').drop(1).fold<String, Any?>(root) { node, key ->
+            when (node) { is JSONObject -> node.opt(key); is JSONArray -> key.toIntOrNull()?.let(node::opt); else -> null }
+        }
         private fun sessionCredentials(): JSONObject {
             val random = java.security.SecureRandom()
             fun token() = ByteArray(16).also(random::nextBytes).joinToString("") { "%02x".format(it) }
@@ -62,13 +89,28 @@ class Engine(private val app: ElarniApplication, private val assets: RoutingAsse
         private set
     var running = false
         private set
-    /** The physical network the running core was started on. */
-    var network: Network? = null
+    /** The physical network the running core uses: the one it started on, until that one left and the core went on over the
+     *  next ([follow]). Read by the network callbacks too. */
+    @Volatile var network: Network? = null
         private set
     /** The servers the running core moves between by itself, by outbound in its order ([CorePlan.nodes]); null
      *  for a core that has only its own. */
     var coreNodes: Map<String, String>? = null
         private set
+    /** What the running core's start applied for its server endpoints; a restart replaces it, so it also tells one running
+     *  core from the next. Null while none runs. */
+    @Volatile var endpoints: EndpointTable? = null
+        private set
+    /** The network the core started on left, and the running core goes on over [next] without a restart. */
+    fun follow(next: Network) { if (running) network = next }
+    /** What [network]'s link offers for [NetworkMove]: its addresses and unicast routes, and whether 464XLAT carries IPv4 over
+     *  it ([NetworkMove.translates]), read now; null once it is gone. */
+    fun link(network: Network): NetworkMove.Link? {
+        val properties = connectivity.getLinkProperties(network) ?: return null
+        return NetworkMove.Link(properties.linkAddresses.map { it.address },
+            properties.routes.filter { it.type == android.net.RouteInfo.RTN_UNICAST }.map { NetworkMove.Route(it.destination.address, it.destination.prefixLength) },
+            NetworkMove.translates(properties.nat64Prefix != null, NetworkMove.clat(properties.interfaceName)))
+    }
     private var activeAssets = ""
     /** The listed apps' UIDs the running tunnel and per-app rules took, or null when per-app routing does not apply. */
     private var listedUids: Map<String, Int?>? = null
@@ -78,26 +120,69 @@ class Engine(private val app: ElarniApplication, private val assets: RoutingAsse
     fun listedAppsChanged() = running && listedUids?.let { it != it.keys.associateWith(::uid) } == true
     private val dns = Executors.newFixedThreadPool(32)
     private val connectivity get() = app.getSystemService(ConnectivityManager::class.java)
+    @Volatile private var bestPhysical: Network? = null
+    /** Records Android's best-matching non-VPN internet network (API 31+ registerBestMatchingNetworkCallback). */
+    fun updateBestPhysical(network: Network) { bestPhysical = network }
+    /** Clears Android's best-matching non-VPN internet network when it leaves. */
+    fun clearBestPhysical(network: Network) { if (bestPhysical == network) bestPhysical = null }
     private fun isPhysical(capabilities: NetworkCapabilities?) =
         capabilities?.let { it.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) && it.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN) } == true
-    /** The default network when it is physical. Inside this app's own VPN (Only listed apps with none of its apps installed)
-     *  the default is the VPN, and the physical networks come in no defined order: the one the system would choose is taken,
-     *  as the core's protected sockets use it. The VPN's underlying networks would say which that is, but this app cannot read
-     *  them (a system-only API), so it is guessed as the system ranks networks in the common case ([preferredPhysical]).
-     *  Android's avoidance of a bad Wi-Fi network is not followed. */
+    /** The default network when it is physical. When the default network is a VPN, prefers Android's own
+     *  best-matching non-VPN internet network (API 31+, which follows user choice such as staying on an
+     *  unvalidated Wi-Fi), falling back to [preferredPhysical] on API 30, before the first callback, or
+     *  during the LOST-before-AVAILABLE handover gap while another physical network is still up. */
     fun physical(): Network? {
         val connectivity = connectivity
-        connectivity.activeNetwork?.takeIf { isPhysical(connectivity.getNetworkCapabilities(it)) }?.let { return it }
-        val networks = connectivity.allNetworks.mapNotNull { network -> connectivity.getNetworkCapabilities(network)?.takeIf(::isPhysical)?.let { network to it } }
-        return preferredPhysical(networks, { it.second.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED) }) { (_, capabilities) ->
-            when {
-                capabilities.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) -> Transport.Ethernet
-                capabilities.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) -> Transport.WiFi
-                capabilities.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) -> Transport.Cellular
-                else -> Transport.Other
-            }
-        }?.first
+        val active = connectivity.activeNetwork?.takeIf { isPhysical(connectivity.getNetworkCapabilities(it)) }
+        val best = bestPhysical?.takeIf { isPhysical(connectivity.getNetworkCapabilities(it)) }
+        return choosePhysical(active, best) {
+            val networks = connectivity.allNetworks.mapNotNull { network -> connectivity.getNetworkCapabilities(network)?.takeIf(::isPhysical)?.let { network to it } }
+            preferredPhysical(networks, { it.second.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED) }) { (_, capabilities) ->
+                when {
+                    capabilities.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) -> Transport.Ethernet
+                    capabilities.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) -> Transport.WiFi
+                    capabilities.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) -> Transport.Cellular
+                    else -> Transport.Other
+                }
+            }?.first
+        }
     }
+    /** The default network when it is physical and this app is outside its own VPN; null when offline or inside a VPN,
+     *  where Android hides the underlying network and [physical] can only guess it. */
+    private fun defaultPhysical(): Network? {
+        if (service?.selfOnly == true) return null
+        val connectivity = connectivity
+        return connectivity.activeNetwork?.takeIf { isPhysical(connectivity.getNetworkCapabilities(it)) }
+    }
+    /** Serializes the core's resolver under its own short lock (outside [Native.runtimeLock] and the repository's mutex). */
+    private val resolver = ResolverState(
+        currentNetwork = ::defaultPhysical,
+        readLink = { network -> connectivity.getLinkProperties(network)?.let { ResolverLink(it.dnsServers, it.isPrivateDnsActive, it.privateDnsServerName) } },
+        apply = { servers -> LibXray.setDNS(app.socketController, servers) },
+        clear = { LibXray.resetDNS() },
+    )
+    /** The strict Private DNS provider of the identified physical network the running core's resolver follows, which apps
+     *  ask instead of the tunnel's DNS; null otherwise. Read by the repository's publish. */
+    val privateDnsHost: String? get() = resolver.privateDnsHost
+    /** The configured bootstrap DNS address and whether it is the default ([Settings.DEFAULT_BOOTSTRAP_DNS], 1.1.1.1),
+     *  which is always asked after the network's DNS servers; any other address is asked before them. */
+    private fun bootstrap(settings: JSONObject): Pair<InetAddress, Boolean> {
+        val address = Settings.numericAddress(settings.getString("bootstrapDNS"))
+        return address to (address.hostAddress == Settings.DEFAULT_BOOTSTRAP_DNS)
+    }
+    /** Whether the installed resolver currently follows [network]. */
+    fun followsResolver(network: Network) = resolver.follows(network)
+    /** The physical network or its DNS servers changed: the running core's lookups follow the current identified physical
+     *  network with the bootstrap settings it started with, without a restart. A core that does not run takes the network
+     *  as it starts. A list the core refuses keeps the one it has. */
+    fun updateResolver() = resolver.update()
+    /** The default network moved or went: re-apply the installed resolver now, outside the repository's and runtime locks,
+     *  so lookups do not keep asking or reading the cache of the old network while another task holds those locks. */
+    fun resolverNetworkChanged() = resolver.networkChanged()
+    /** [network]'s DNS servers or Private DNS changed. When the installed resolver follows it, re-apply it now, outside the
+     *  repository's and runtime locks, with the bootstrap server it was applied with. Returns whether the resolver or
+     *  Private DNS host changed. */
+    fun resolverLinkChanged(network: Network): Boolean = resolver.linkChanged(network)
     fun attach(owner: ElarniVpnService) { service = owner }
     fun detach(owner: ElarniVpnService) { if (service === owner) service = null }
     /** [answers]: names looked up before, by [lookUp]; another name is looked up now. */
@@ -105,30 +190,15 @@ class Engine(private val app: ElarniApplication, private val assets: RoutingAsse
         if (mapping.optBoolean("blocked")) throw AppFailure("connection_failed")
         val host = mapping.string("alias", endpoint.getString("host"))
         val hints = if (mapping.has("addresses")) mapping.strings("addresses") else endpoint.strings("addresses")
-        var values = if (hints.isNotEmpty()) hints.map(Settings::numericAddress) else {
+        val values = if (hints.isNotEmpty()) hints.map(Settings::numericAddress) else {
             runCatching { Settings.numericAddress(host) }.getOrNull()?.let(::listOf) ?: (answers[host] ?: lookUp(listOf(host)).await().getValue(host)).getOrThrow()
         }
-        val preference = settings.string("profilePreferredIP").takeUnless { it == "inherit" } ?: settings.getString("preferredIP")
-        val v4 = values.filterIsInstance<Inet4Address>(); val v6 = values.filterIsInstance<Inet6Address>()
-        values = when (preference) {
-            "ipv4" -> v4; "ipv6" -> v6
-            else -> when (endpoint.string("domainStrategy").lowercase()) {
-                "forceipv4" -> v4; "forceipv6" -> v6
-                "useipv4" -> v4.ifEmpty { values }; "useipv6" -> v6.ifEmpty { values }
-                "useipv4v6", "forceipv4v6" -> v4 + v6
-                "useipv6v4", "forceipv6v4" -> v6 + v4
-                else -> values
-            }
-        }
-        if (values.isEmpty()) throw AppFailure("connection_failed")
-        return values
+        return select(values, preference(settings), endpoint.string("domainStrategy")).ifEmpty { throw AppFailure("connection_failed") }
     }
-    /** Sends a DNS query for each of [names] on the physical network now; the answers come with [Lookups.await], which
-     *  needs no lock. */
-    fun lookUp(names: Collection<String>): Lookups {
-        val network = physical()
-        return Lookups(names.distinct().associateWith { host -> dns.submit<List<InetAddress>> { (network?.getAllByName(host) ?: InetAddress.getAllByName(host)).toList() } })
-    }
+    /** Sends a DNS query for each of [names] on [network], by default the physical network now; the answers come with
+     *  [Lookups.await], which needs no lock. */
+    fun lookUp(names: Collection<String>, network: Network? = physical()): Lookups =
+        Lookups(names.distinct().associateWith { host -> dns.submit<List<InetAddress>> { (network?.getAllByName(host) ?: InetAddress.getAllByName(host)).toList() } })
     /** The names a start of server [id] looks up in DNS: not one its host mapping blocks or gives addresses, nor an address. */
     fun names(catalog: Catalog, id: String): List<String> {
         // A start of the selected server takes the servers its core may move to as well.
@@ -170,8 +240,9 @@ class Engine(private val app: ElarniApplication, private val assets: RoutingAsse
     /** [answers]: as for [addresses]. */
     fun prepare(catalog: Catalog, id: String, inboundAuth: JSONObject? = null, answers: Map<String, Result<List<InetAddress>>> = emptyMap()): JSONObject =
         prepareTunnel(catalog, id, inboundAuth, answers, emptyList()).config
-    /** A config with its addresses, and what its core is asked to change servers by; null with no server to move to. */
-    private class Prepared(val config: JSONObject, val core: CorePlan?)
+    /** A config with its addresses, what its core is asked to change servers by (null with no server to move to),
+     *  and what the start applied for each server endpoint. */
+    private class Prepared(val config: JSONObject, val core: CorePlan?, val endpoints: EndpointTable)
     /** [backups]: the servers the core may move to by itself ([Catalog.coreBackups]). The tunnel starts without one whose
      *  name has no address, as a closed outbound, and not without its own server. */
     private fun prepareTunnel(catalog: Catalog, id: String, inboundAuth: JSONObject?, answers: Map<String, Result<List<InetAddress>>>, backups: List<String>): Prepared {
@@ -193,30 +264,55 @@ class Engine(private val app: ElarniApplication, private val assets: RoutingAsse
         // make a failed start one the network coming up may mend.
         val standIns = owners.keys.let { tags ->
             if (tags.isEmpty()) emptyList() else config.objects("outbounds").withIndex().filter { it.value.string("tag") in tags }.map { "/outbounds/${it.index}/" } }
+        val pin = settings.getBoolean("resolveServer")
         var unanswered: java.net.UnknownHostException? = null
-        endpoints.forEach { endpoint ->
+        val entries = endpoints.map { endpoint ->
             val path = endpoint.getString("addressPath")
-            if (path in failedMappings) { unavailable.put(path); return@forEach }
-            try { resolved.put(path, addresses(endpoint, reachedAs(endpoint), mappings[path] ?: JSONObject(), known).first().hostAddress) }
-            catch (error: Exception) {
+            val reachedSetting = reachedAs(endpoint)
+            val mapping = mappings[path] ?: JSONObject()
+            val host = mapping.string("alias", endpoint.getString("host"))
+            val hints = if (mapping.has("addresses")) mapping.strings("addresses") else endpoint.strings("addresses")
+            val blocked = mapping.optBoolean("blocked")
+            val fixed = blocked || hints.isNotEmpty() || runCatching { Settings.numericAddress(host) }.isSuccess
+            var selected: InetAddress? = null; var closed: String? = null
+            if (path in failedMappings) {
                 unavailable.put(path)
-                if (unanswered == null && lookupFailed(error) && standIns.none(path::startsWith)) unanswered = java.net.UnknownHostException(endpoint.getString("host"))
+                closed = "noAddress"
+            } else {
+                try {
+                    selected = addresses(endpoint, reachedSetting, mapping, known).first()
+                    resolved.put(path, selected.hostAddress)
+                } catch (error: Exception) {
+                    unavailable.put(path)
+                    closed = when { blocked -> "blocked"; lookupFailed(error) -> "lookup"; else -> "noAddress" }
+                    if (unanswered == null && lookupFailed(error) && standIns.none(path::startsWith)) unanswered = java.net.UnknownHostException(endpoint.getString("host"))
+                }
             }
+            endpoint to EndpointTable.Entry(path, host, selected, preference(reachedSetting), endpoint.string("domainStrategy"), pin, fixed, false, closed)
         }
         val prepared = try {
             Native.domain("prepareConfig", obj("config" to config, "resolved" to resolved, "unavailable" to unavailable,
-                "pin" to settings.getBoolean("resolveServer"),
+                "pin" to pin,
                 "pinHosts" to JSONArray(endpoints.filter { it.getString("addressPath") in mappings }.map { it.getString("host") }.distinct()))).getJSONObject("config")
         } catch (error: AppFailure) {
             // The profile compiled above; with servers left out, a failure means none could be reached. The cause tells a
             // start at boot that a name had no answer, which the network coming up may give.
             throw if (unavailable.length() > 0) AppFailure("connection_failed", unanswered) else error
         }
-        return Prepared(prepared, Automation.corePlan(prepared, failover, id, backups, catalog.data.optJSONObject("automation")?.objects("targets").orEmpty(), transferTargets()))
+        // The config holds the address where the domain engine pinned it (an explicit pin, a host mapping, WireGuard, a
+        // domain strategy); elsewhere it keeps the name, which the core looks up itself.
+        val table = EndpointTable(entries.map { (endpoint, entry) ->
+            val value = (pointer(prepared, entry.path) as? String)?.let { if (endpoint.optBoolean("endpointString")) it.substringBeforeLast(':').removeSurrounding("[", "]") else it }
+            entry.copy(written = entry.selected != null && value != null && runCatching { Settings.numericAddress(value) }.isSuccess)
+        })
+        return Prepared(prepared, Automation.corePlan(prepared, failover, id, backups, catalog.data.optJSONObject("automation")?.objects("targets").orEmpty(), transferTargets()), table)
     }
     // keepTunnel leaves a failed start's interface up, so traffic is dropped
     // instead of leaving the device while automatic recovery retries; not one this app alone enters ([stop]). answers: as for addresses().
-    fun start(catalog: Catalog, keepTunnel: Boolean = false, answers: Map<String, Result<List<InetAddress>>> = emptyMap(), valid: () -> Unit) = synchronized(Native.runtimeLock) {
+    // decided: called after the preparation, right before the running core stops, the start's first change of the runtime; it
+    // throws to drop a restart or switch decided on a network path that moved meanwhile ([PathDecision]), and the core runs on.
+    fun start(catalog: Catalog, keepTunnel: Boolean = false, answers: Map<String, Result<List<InetAddress>>> = emptyMap(), decided: () -> Unit = {},
+        valid: () -> Unit) = synchronized(Native.runtimeLock) {
         val owner = service ?: throw AppFailure("service_unavailable")
         // Read before the tunnel and rules resolve them, so an install meanwhile shows up as a change.
         val uids = if (catalog.settings.getBoolean("xrayTunEnabled")) Catalog.listedUids(catalog.settings, ::uid) else null
@@ -228,6 +324,7 @@ class Engine(private val app: ElarniApplication, private val assets: RoutingAsse
         val config = prepared.config
         val directory = assets.directory(catalog.routeFor(catalog.selected)?.string("assetRevision") ?: "")
         valid()
+        decided()
         val setting = catalog.settings
         val vpn = setting.getBoolean("xrayTunEnabled")
         // Keep the service's old descriptor until Android hands over to the new
@@ -238,12 +335,12 @@ class Engine(private val app: ElarniApplication, private val assets: RoutingAsse
             app.vpnOwner = if (vpn) owner else null
             app.requiresProtection = vpn
             LibXray.useAndroidAssets(directory)
-            val dnsAddress = Settings.numericAddress(setting.getString("bootstrapDNS")).hostAddress!!
-            LibXray.setDNS(app.socketController, if (dnsAddress.contains(':')) "[$dnsAddress]:53" else "$dnsAddress:53")
             LibXray.setAndroidSessionLimits(setting.getInt("tcpMaxConnections").toLong(), setting.getInt("udpMaxConnections").toLong())
             val limit = setting.getInt("memoryLimitMB").let { if (it == 0) 192 else it }
             Native.call("setMemoryLimit", obj("bytes" to limit.toLong() * 1024 * 1024))
             if (vpn) LibXray.setTunFD(owner.establishTunnel(setting).toLong())
+            // After establishTunnel, so service.selfOnly is known before deciding whether a physical network's DNS may be used.
+            bootstrap(setting).let { (server, useDefault) -> resolver.install(server, useDefault) }
             valid()
             // A selector the core refuses costs the tunnel only its failover: readFailover then reports none.
             Native.call("runXrayFromJson", obj("configJSON" to config.toString()).apply { prepared.core?.let { put("failover", it.spec) } })
@@ -255,7 +352,7 @@ class Engine(private val app: ElarniApplication, private val assets: RoutingAsse
             // installing the new VPN network and UID routes after reconfiguration.
             if (vpn) owner.awaitTunnelReady(valid)
             valid()
-            activeAssets = directory; running = true; sessionAuth = auth; fetchProxy = socksProxy(catalog); this.network = network; listedUids = uids
+            activeAssets = directory; running = true; sessionAuth = auth; fetchProxy = socksProxy(catalog); this.network = network; this.endpoints = prepared.endpoints; listedUids = uids
             coreNodes = prepared.core?.nodes
         } catch (error: Exception) { stop(releaseTunnel = !keepTunnel); throw error }
     }
@@ -266,10 +363,10 @@ class Engine(private val app: ElarniApplication, private val assets: RoutingAsse
     private fun halt(releaseTunnel: Boolean) = synchronized(Native.runtimeLock) {
         try { Native.call("stopXray") }
         finally {
-            running = false; activeAssets = ""; fetchProxy = null; sessionAuth = null; listedUids = null; coreNodes = null
+            running = false; activeAssets = ""; fetchProxy = null; sessionAuth = null; listedUids = null; endpoints = null; coreNodes = null
             runCatching { LibXray.setTunFD(-1) }
+            resolver.reset()
             if (releaseTunnel) service?.closeTunnel()
-            LibXray.resetDNS()
             app.requiresProtection = false; app.vpnOwner = null
             runCatching { LibXray.useAndroidAssets("") }
         }

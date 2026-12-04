@@ -424,7 +424,7 @@ extension _ProxyAutomation on DesktopProxy {
     var qualifying = 0;
     var invalidTarget = false;
     final targets = catalogList(_automationConfig['targets']);
-    final runtime = _connectedAt;
+    final runtime = _connectedAt, path = _pathEpoch;
     // A server whose check passed before: when its requests are now refused,
     // reset or closed, its service or route has gone. One that never passed
     // may be rejecting the credentials, or its exit the check targets, which
@@ -450,6 +450,9 @@ extension _ProxyAutomation on DesktopProxy {
             )
             .isNotEmpty;
     for (final target in targets) {
+      // A check the core's path left ends at once, cancelled: its next target
+      // would hold the checker the new path's check waits for.
+      _checkPath(path);
       try {
         await _ping(
           {
@@ -464,6 +467,9 @@ extension _ProxyAutomation on DesktopProxy {
           usingCatalog: catalog,
           automatic: true,
         );
+        // A pass measured on a path the core has since left says nothing
+        // about the new one, which the path change asked to check at once.
+        _checkPath(path);
         _automation.observe(
           catalog.selected!,
           true,
@@ -484,6 +490,8 @@ extension _ProxyAutomation on DesktopProxy {
         }
         return;
       } on PlatformException catch (error) {
+        // Nor does its failure count on the new path.
+        _checkPath(path);
         final details = error.details is Map
             ? catalogMap(error.details)
             : <String, Object?>{};
@@ -505,6 +513,8 @@ extension _ProxyAutomation on DesktopProxy {
         if (error.code == 'cancelled') rethrow;
       }
     }
+    // Nor does a failure, which would count or postpone that check.
+    _checkPath(path);
     final code = invalidTarget
         ? 'invalidTarget'
         // Switching servers needs both targets to fail, when there are two.
@@ -521,6 +531,12 @@ extension _ProxyAutomation on DesktopProxy {
         _russianEntry(catalog.selected!),
       );
     throw desktopError(code);
+  }
+
+  // A check begun on an earlier path ends as cancelled: it publishes no
+  // result and changes no schedule.
+  void _checkPath(int path) {
+    if (path != _pathEpoch) throw desktopError('cancelled');
   }
 
   Future<void> _recoverAllowed(int epoch) async {
@@ -568,6 +584,7 @@ extension _ProxyAutomation on DesktopProxy {
         _checkAutomation(epoch);
         if (_now + 10 > deadline) throw desktopError('deadline');
       },
+      automationEpoch: epoch,
       verifyRuntime: (candidate) async {
         await _automaticHealth(candidate);
         _checkAutomation(epoch);
@@ -640,6 +657,7 @@ extension _ProxyAutomation on DesktopProxy {
     }
     _livenessBusy = true;
     final generation = _generation, catalog = _catalog!, runtime = _connectedAt;
+    final path = _pathEpoch;
     var result = 'noTraffic';
     try {
       for (final target in _livenessTargets) {
@@ -666,10 +684,13 @@ extension _ProxyAutomation on DesktopProxy {
     } finally {
       _livenessBusy = false;
     }
-    // A restart during the check reset liveness for the new core.
+    // A restart during the check reset liveness for the new core. A result
+    // measured on a path the core has since left says nothing about this one:
+    // the next tick checks again.
     if (generation != _generation ||
         _state != 'connected' ||
-        _connectedAt != runtime)
+        _connectedAt != runtime ||
+        path != _pathEpoch)
       return;
     _liveness = result;
     _livenessFailures = result == 'ok' ? 0 : _livenessFailures + 1;
@@ -753,6 +774,7 @@ extension _ProxyAutomation on DesktopProxy {
     _automationBusy = true;
     final done = _operation = Completer<void>();
     final generation = _generation, catalog = _catalog!, runtime = _connectedAt;
+    final path = _pathEpoch;
     String verdict;
     try {
       verdict = await _transferCheck(catalog, catalog.selected!, generation);
@@ -764,11 +786,16 @@ extension _ProxyAutomation on DesktopProxy {
       _automationBusy = false;
       _transferBusy = false;
     }
-    // A restart during the check starts the schedule over for the new core.
+    // A restart during the check starts the schedule over for the new core;
+    // a path change, with a check on the new path.
     if (generation != _generation ||
         _state != 'connected' ||
         _connectedAt != runtime)
       return;
+    if (path != _pathEpoch) {
+      _transferNow = true;
+      return;
+    }
     // An inconclusive check neither counts as a stall nor ends a run of them.
     if (verdict == 'ok') {
       _transferStalls = 0;
@@ -812,14 +839,16 @@ extension _ProxyAutomation on DesktopProxy {
       return;
     }
     // The core runs, but a server that passed traffic failed two liveness
-    // checks in a row. One that never passed (its exit may refuse the check
-    // targets) is only reported, so it cannot restart forever.
+    // checks in a row, on the path it runs on now. One that never passed (its
+    // exit may refuse the check targets) is only reported, so it cannot
+    // restart forever.
     // A core that changes servers by itself leaves this one without it.
-    final dead =
+    bool deadNow() =>
         _state == 'connected' &&
         !_coreSelecting &&
         _livenessFailures >= 2 &&
         _trafficServer == _serverRevision(_catalog!);
+    final dead = deadNow();
     // A plain session that is up needs no path reads or saves; one that
     // passes traffic again ends its episode.
     if (!enabled &&
@@ -884,6 +913,8 @@ extension _ProxyAutomation on DesktopProxy {
         // Liveness, or the health check, ends the episode once traffic passes.
         if (!enabled) return;
       } else if (dead) {
+        // A path change since the tick began cleared the failures.
+        if (!deadNow()) return;
         await _restart();
         _automation.healthAt = _now;
         return;
@@ -898,6 +929,9 @@ extension _ProxyAutomation on DesktopProxy {
         _automation.healthy(_now);
       } on PlatformException catch (error) {
         if (error.code != 'endpointFailure') rethrow;
+        // A failure measured on a path the core has since left neither counts
+        // nor restarts anything; the path change asked for a new check.
+        _checkAutomation(epoch, failover: false);
         // The core has seen the same traffic fail and is moving, or has found
         // the server alive by its own probe: this check only reports, for as
         // long as DesktopAutomation.leftToCore says. After that it fails over
@@ -1067,6 +1101,7 @@ extension _ProxyAutomation on DesktopProxy {
             return {};
           },
           forceRestart: !healthy,
+          automationEpoch: epoch,
           verifyRuntime: (candidate) async {
             await _automaticHealth(candidate);
             _checkAutomation(epoch, failover: switching);

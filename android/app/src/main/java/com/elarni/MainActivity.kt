@@ -368,6 +368,7 @@ class MainActivity : ComponentActivity() {
         try { startActivity(intent) } catch (_: ActivityNotFoundException) { repository.report(AppFailure("system_screen_unavailable")) }
     }
     fun vpnSettings() = systemScreen(Intent(AndroidSettings.ACTION_VPN_SETTINGS))
+    fun networkSettings() = systemScreen(Intent(AndroidSettings.ACTION_WIRELESS_SETTINGS))
     fun appSettings() = systemScreen(Intent(AndroidSettings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:$packageName")))
     /** Xiaomi's and Honor's systems show an app no other installed apps until their own permission allows it, which the
      *  app's page in Android's settings grants; other systems have no such permission. */

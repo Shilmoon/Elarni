@@ -1344,6 +1344,100 @@ struct CoreChecks {
       try expect(tracker.state == "ok" && tracker.failures == 0, "a passing check did not end the failures")
       try expect(!tracker.needsProbe(uplink: 1, at: 4) && tracker.needsProbe(uplink: 2, at: 5), "idle and busy intervals after a pass")
     }
+    try check("a network change tells the core within about a second; only a stalled core restarts") {
+      func action(sleeping: Bool = false, moved: Bool = true, stalled: Bool = false, satisfied: Bool = true,
+                  running: Bool = true) -> ProviderPathAction {
+        ProviderPathCheck(sleeping: sleeping, moved: moved, stalled: stalled, satisfied: satisfied, running: running).action
+      }
+      // The iPhone restarted the core when its primary path moved, which cut every connection, also the QUIC
+      // ones that follow the new path; the core now resets only those the change left on a dead path.
+      try expect(action() == .tell, "a moved path restarted the core")
+      try expect(action(stalled: true) == .restart && action(moved: false, stalled: true) == .restart,
+                 "a stalled core was not restarted")
+      try expect(action(moved: false) == .none, "the core was told without a change")
+      try expect(action(satisfied: false) == .none && action(stalled: true, satisfied: false) == .none,
+                 "the core was told or restarted without a network")
+      try expect(action(sleeping: true) == .none && action(running: false) == .none,
+                 "the core was told while asleep or stopped")
+      // UDP calls carried inside a connection on the old path came back only once the core heard of the change.
+      try expect(ProviderPathCheck.settle <= .seconds(1), "a new network waits \(ProviderPathCheck.settle) for the core")
+      // After sleep, Wi-Fi may still be reconnecting while NWPath holds the pre-sleep signature.
+      try expect(ProviderPathCheck.wakeSettle >= .seconds(6), "wake settle shortened to \(ProviderPathCheck.wakeSettle)")
+    }
+    try check("path tracker keeps later moves across a refresh and does not back off while a refresh runs") {
+      var tracker = ProviderPathTracker()
+      tracker.pathChanged(signature: "wifi-a", satisfied: true, running: true)
+      try expect(tracker.corePath == "wifi-a" && !tracker.moved, "initial path marked moved")
+      // Wi-Fi A -> cellular B -> Wi-Fi C while the refresh for B is in flight.
+      tracker.pathChanged(signature: "cell-b", satisfied: true, running: true)
+      try expect(tracker.moved, "move to B not tracked")
+      let tokenB = tracker.token()
+      tracker.pathChanged(signature: "wifi-c", satisfied: true, running: true)
+      tracker.noteCore(tokenB)
+      try expect(tracker.corePath == "cell-b" && tracker.moved, "noteCore overwrote C or cleared moved")
+      try expect(tracker.delayAfterRefresh(code: "unchanged", stalled: false, yielded: false) == ProviderPathCheck.settle,
+                 "pending move C after unchanged refresh did not reschedule at settle")
+      // Move back to A while the tell for B is in flight must also remain moved.
+      tracker.noteCore(tracker.token())
+      try expect(tracker.corePath == "wifi-c" && !tracker.moved, "telling C did not clear moved")
+      tracker.pathChanged(signature: "cell-b", satisfied: true, running: true)
+      let tokenB2 = tracker.token()
+      tracker.pathChanged(signature: "wifi-c", satisfied: true, running: true)
+      tracker.noteCore(tokenB2)
+      try expect(tracker.corePath == "cell-b" && tracker.moved, "return to C during tell for B was lost")
+      // Path updates firing while a refresh is running (.switching) wait without incrementing retry backoff.
+      let generation = ProviderLifecycleGeneration(rawValue: 1)
+      for _ in 0..<5 {
+        try expect(tracker.delayWhenBusy(state: .switching(generation)) == nil, "busy switching scheduled retry")
+      }
+      try expect(tracker.retries == 0, "busy switching raised retry count to \(tracker.retries)")
+      try expect(tracker.delayAfterRefresh(code: "resolution_failed", stalled: false, yielded: false) == .seconds(12),
+                 "first real failure did not start at 12 s backoff")
+      // After telling the core cleanly, a failed lookup returns unchanged with no retry loop.
+      tracker.noteCore(tracker.token())
+      try expect(!tracker.moved && tracker.retries == 0, "noteCore did not reset moved/retries")
+      try expect(tracker.delayAfterRefresh(code: "unchanged", stalled: false, yielded: false) == nil,
+                 "unchanged refresh without new move still scheduled a retry")
+    }
+    try check("a wake tells the core on a Mac, and on an iPhone after a long lock") {
+      // An iPhone locked half an hour on the same Wi-Fi kept its dead pooled connections until two liveness
+      // checks failed, up to about 2 minutes with traffic; a Mac is told at every wake.
+      try expect(ProviderPathCheck.movedOnWake(mac: true, asleep: nil)
+                   && ProviderPathCheck.movedOnWake(mac: true, asleep: .seconds(1)), "a Mac wake was not told")
+      try expect(ProviderPathCheck.movedOnWake(mac: false, asleep: .seconds(30 * 60)), "a long iPhone lock was not told")
+      try expect(ProviderPathCheck.movedOnWake(mac: false, asleep: .seconds(600)),
+                 "an iPhone sleep of ten minutes was not told")
+      try expect(!ProviderPathCheck.movedOnWake(mac: false, asleep: .seconds(599)), "a short iPhone sleep was told")
+      try expect(!ProviderPathCheck.movedOnWake(mac: false, asleep: nil), "an iPhone wake without a sleep was told")
+      // The sleep is timed from the first sleep() since the last wake(); a second wake has no sleep.
+      let start = ContinuousClock.now
+      var clock = ProviderSleepClock()
+      clock.sleep(at: start)
+      clock.sleep(at: start + .seconds(590))
+      try expect(clock.wake(at: start + .seconds(600)) == .seconds(600), "a repeated sleep restarted the sleep time")
+      try expect(clock.wake(at: start + .seconds(700)) == nil, "a second wake counted the earlier sleep again")
+      clock.sleep(at: start + .seconds(800))
+      try expect(clock.wake(at: start + .seconds(830)) == .seconds(30), "a later sleep was not timed on its own")
+      // Brief background wakes during one lock accumulate sleep instead of resetting to zero,
+      // and telling the core (reset) starts a fresh count for subsequent sleep.
+      var split = ProviderSleepClock()
+      split.sleep(at: start)
+      try expect(split.wake(at: start + .seconds(240)) == .seconds(240), "first piece")
+      split.sleep(at: start + .seconds(245)) // 5 s brief wake
+      try expect(split.wake(at: start + .seconds(485)) == .seconds(480), "second piece did not accumulate")
+      split.sleep(at: start + .seconds(490)) // 5 s brief wake
+      let third = split.wake(at: start + .seconds(670))
+      try expect(third == .seconds(660) && ProviderPathCheck.movedOnWake(mac: false, asleep: third),
+                 "brief background wakes prevented reaching longSleep")
+      // Once the core is told, the next pieces start from zero and still trigger after 10 min of further sleep.
+      split.reset()
+      split.sleep(at: start + .seconds(680))
+      try expect(split.wake(at: start + .seconds(980)) == .seconds(300), "sleep after reset did not start fresh")
+      split.sleep(at: start + .seconds(985))
+      let afterReset = split.wake(at: start + .seconds(1285))
+      try expect(afterReset == .seconds(600) && ProviderPathCheck.movedOnWake(mac: false, asleep: afterReset),
+                 "further sleep after a background-wake tell did not trigger at unlock")
+    }
     try check("transfer checks run after connect, again soon after a first stall, and confirm two stalls in a row") {
       var transfer = ProviderTransferCheck(delay: 1, recheck: 2, interval: 30)
       try expect(!transfer.due(at: 100), "a check ran before any core started")

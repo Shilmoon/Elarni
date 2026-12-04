@@ -69,6 +69,9 @@ class ElarniApplication : Application() {
         notifications.createNotificationChannel(NotificationChannel(CONNECTION_CHANNEL, tr(R.string.vpn_connection), NotificationManager.IMPORTANCE_LOW))
         notifications.createNotificationChannel(NotificationChannel(REVIEW_CHANNEL, tr(R.string.subscription_updates), NotificationManager.IMPORTANCE_DEFAULT))
         NativeBindings.startCore { LibXray.setAndroidSocketController(socketController) }  // the first Go call
+        // The ShadowQUIC client's own socket to its server is protected through a socket of the core here: with
+        // the app itself in the VPN (an allowed-apps list none of whose apps is installed) it would loop otherwise.
+        LibXray.setAndroidProtectDirectory(java.io.File(noBackupFilesDir, "shadowquic").path)
         // A single callback delegates to the current owner. Shared-UID apps necessarily share a rule. The core gets the
         // UID the rules name, so an app's second copy and its SDK sandbox follow the app's rule and carry its name.
         LibXray.registerProcessFinder(ProcessFinder { network, source, sourcePort, destination, destinationPort ->
@@ -82,25 +85,87 @@ class ElarniApplication : Application() {
         repository = Repository(this)
         publishShortcuts()
         val connectivity = getSystemService(ConnectivityManager::class.java)
-        fun changed() {
-            repository.scope.launch { repository.networkChanged() }
+        // The callbacks' state without its repeats; they come on one thread, and the passes they start read it on others.
+        val watch = repository.watch
+        /** A physical network came, went or changed ([left] the one that went, [link] the one whose addresses or routes
+         *  changed). Whether the core's sockets' path changed ([NetworkWatch.changed]) is decided here, as the callback accepts
+         *  the change, which advances the path generation before anything waits: a check or a restart the repository runs
+         *  meanwhile then knows it was measured or decided on the old path. The core is told, outside the repository's lock,
+         *  and then the repository reads the path. */
+        fun changed(left: Network? = null, link: Network? = null) {
+            val engine = repository.engine
+            val physical = engine.physical()
+            val change = synchronized(watch) { watch.changedDetails(left?.networkHandle, link?.networkHandle, engine.network?.networkHandle, physical?.networkHandle, engine.service?.selfOnly == true) }
+            repository.scope.launch {
+                if (change.moved) repository.engine.resolverNetworkChanged()
+                if (change.activePathChanged) Native.cancelOperations("Fetch")
+                if (change.moved) LibXray.socketPathChanged()
+                repository.networkChanged()
+            }
         }
-        // The default network moved or went: new sockets already leave through the new one. The core's pooled
-        // connections move as well, and downloads still on the old path stop, rather than hold the repository
-        // lock until they time out; server checks keep running, as a cancelled one would count as a failure.
+        // The default network moved or went, which its callback published already ([NetworkWatch.defaultAvailable]): new
+        // sockets already leave through the new one. The core's resolver switches to the new network at once (outside the
+        // repository's and runtime locks), its pooled connections move as well, and downloads still on the old path stop,
+        // rather than hold the repository lock until they time out; server checks keep running, as a cancelled one would
+        // count as a failure.
         fun moved() {
-            repository.scope.launch { Native.cancelOperations("Fetch"); LibXray.socketPathChanged(); repository.networkChanged() }
+            repository.scope.launch {
+                repository.engine.resolverNetworkChanged()
+                Native.cancelOperations("Fetch")
+                LibXray.socketPathChanged()
+                repository.networkChanged()
+            }
         }
-        // Membership needs only these two capabilities, which the request requires, and a new default network
-        // arrives as onAvailable, so capability updates such as signal strength need no pass.
-        connectivity.registerNetworkCallback(NetworkRequest.Builder().addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET).addCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN).build(), object : ConnectivityManager.NetworkCallback() {
-            override fun onAvailable(network: Network) = changed()
-            override fun onLost(network: Network) = changed()
-        })
+        // Registering replays each network's state, and capability updates such as signal strength change nothing read here:
+        // the watch passes on only what changed. The physical network the app would choose ranks networks by validation and
+        // transport ([Engine.physical]); the core's sockets follow the default network's addresses and routes.
+        fun capabilitySignature(capabilities: NetworkCapabilities) = listOf(NetworkCapabilities.TRANSPORT_ETHERNET, NetworkCapabilities.TRANSPORT_WIFI, NetworkCapabilities.TRANSPORT_CELLULAR)
+            .filter(capabilities::hasTransport).joinToString(",") + ":" + capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
+        // The interface, 464XLAT state, routable address families and routes (with gateways). Individual addresses are left
+        // out so IPv6 temporary (privacy) address rotations do not trigger spurious path moves while existing sockets work.
+        fun linkSignature(properties: LinkProperties) = NetworkMove.linkSignature(
+            properties.interfaceName,
+            NetworkMove.translates(properties.nat64Prefix != null, NetworkMove.clat(properties.interfaceName)),
+            properties.linkAddresses.map { it.address },
+            properties.routes.map { "${it.destination}>${it.gateway?.hostAddress}@${it.`interface`}:${it.type}" })
+        val physicalRequest = NetworkRequest.Builder().addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET).addCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN).build()
+        val networkHandler = android.os.Handler(android.os.HandlerThread("elarni-network").apply { start() }.looper)
+        connectivity.registerNetworkCallback(physicalRequest, object : ConnectivityManager.NetworkCallback() {
+            override fun onAvailable(network: Network) { if (synchronized(watch) { watch.available(network.networkHandle) }) changed() }
+            override fun onCapabilitiesChanged(network: Network, capabilities: NetworkCapabilities) {
+                if (synchronized(watch) { watch.capabilities(network.networkHandle, capabilitySignature(capabilities)) }) changed()
+            }
+            override fun onLinkPropertiesChanged(network: Network, properties: LinkProperties) {
+                val dns = dnsSignature(properties.dnsServers, properties.isPrivateDnsActive, properties.privateDnsServerName)
+                val (path, resolver) = synchronized(watch) { watch.link(network.networkHandle, linkSignature(properties)) to watch.dns(network.networkHandle, dns) }
+                // DNS changed (or the followed network delivered its first link properties after a move): the core's
+                // resolver takes the network's new servers, or the bootstrap server alone once Private DNS is on, right
+                // away, outside the repository's and runtime locks ([Engine.resolverLinkChanged]). Only DNS changed:
+                // the path stays, and the repository's pass updates Home's Private DNS notice.
+                if (resolver || repository.engine.followsResolver(network)) repository.scope.launch {
+                    val updated = repository.engine.resolverLinkChanged(network)
+                    if (!path && (resolver || updated)) repository.networkChanged()
+                }
+                if (path) changed(link = network)
+            }
+            override fun onLost(network: Network) { if (synchronized(watch) { watch.lost(network.networkHandle) }) changed(left = network) }
+        }, networkHandler)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            // Tracks Android's own best-matching non-VPN internet network (respecting explicit user choices
+            // such as staying on an unvalidated Wi-Fi) while our VPN shadows registerDefaultNetworkCallback.
+            connectivity.registerBestMatchingNetworkCallback(physicalRequest, object : ConnectivityManager.NetworkCallback() {
+                override fun onAvailable(network: Network) { repository.engine.updateBestPhysical(network); changed() }
+                override fun onLost(network: Network) { repository.engine.clearBestPhysical(network); changed() }
+            }, networkHandler)
+        }
         connectivity.registerDefaultNetworkCallback(object : ConnectivityManager.NetworkCallback() {
-            override fun onAvailable(network: Network) = moved()
-            override fun onLost(network: Network) = moved()
-        })
+            // Each onAvailable is followed at once by the network's capabilities, which tell this app's own VPN apart.
+            override fun onCapabilitiesChanged(network: Network, capabilities: NetworkCapabilities) {
+                val ownVpn = capabilities.hasTransport(NetworkCapabilities.TRANSPORT_VPN) && capabilities.ownerUid == android.os.Process.myUid()
+                if (synchronized(watch) { watch.defaultAvailable(network.networkHandle, ownVpn) }) moved()
+            }
+            override fun onLost(network: Network) { if (synchronized(watch) { watch.defaultLost(network.networkHandle) }) moved() }
+        }, networkHandler)
         changed()
     }
     fun openApp(): PendingIntent = PendingIntent.getActivity(this, 0, Intent(this, MainActivity::class.java), PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)

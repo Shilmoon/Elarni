@@ -164,6 +164,8 @@ type TCPWriter struct {
 	Counter stats.Counter
 	// CloseWrite, if set, ends what the app receives (Elarni)
 	CloseWrite func() error
+	// Reset, if set, ends the app's connection with a RST (Elarni)
+	Reset func()
 }
 
 // Close sends the app a FIN once the response has ended (Elarni): otherwise the app sees it only when the
@@ -173,6 +175,17 @@ func (w *TCPWriter) Close() error {
 		return nil
 	}
 	return w.CloseWrite()
+}
+
+// Interrupt ends a response the outbound could not finish with a RST (Elarni): its socket failed (timed
+// out on a path that is gone, reset), or the mux carrier under it ended. A FIN would pass the cut for the
+// end of a reply without a length. A reply that already ended keeps its FIN.
+func (w *TCPWriter) Interrupt() {
+	if w.Reset != nil {
+		w.Reset()
+		return
+	}
+	w.Close()
 }
 
 func (w *TCPWriter) WriteMultiBuffer(mb buf.MultiBuffer) error {
@@ -408,6 +421,11 @@ func (t *Handler) serve(conn net.Conn, destination net.Destination, admitted *ad
 		// An app that resets its connection cancels the outbound, which reads nothing from it while it
 		// dials (Elarni). Not a FIN: the app may still await the reply.
 		stream.whenReset(cancel)
+		// A network change that leaves the outbound's socket on a gone path resets the app's connection.
+		ctx = internet.ContextWithPathLoss(ctx, stream.Reset)
+	} else if flow != nil {
+		// and ends a UDP flow, so the app's next datagram opens one on the new path (Elarni)
+		ctx = internet.ContextWithPathLoss(ctx, func() { cancel(); closeConn() })
 	}
 	if destination.Network == net.Network_UDP {
 		idle := t.udpIdle
@@ -464,7 +482,7 @@ func (t *Handler) serve(conn net.Conn, destination net.Destination, admitted *ad
 	if destination.Network != net.Network_UDP {
 		tcpWriter := &TCPWriter{Writer: writer, Counter: t.downlinkCounter}
 		if stream != nil {
-			tcpWriter.CloseWrite = stream.CloseWrite
+			tcpWriter.CloseWrite, tcpWriter.Reset = stream.CloseWrite, stream.Reset
 		}
 		writer = tcpWriter
 	} else if t.downlinkCounter != nil {

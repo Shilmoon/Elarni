@@ -558,6 +558,19 @@ final class DesktopAutomation {
     }
   }
 
+  // The core found its network path changed, which the addresses read here
+  // may not show (a new gateway). Checks in flight measured the old path, so
+  // they are dropped, and the path is checked again, as after an address change.
+  void corePathChanged(double now) {
+    invalidate();
+    if (!_pathKnown || !online) return;
+    if (attempts == 0) {
+      rearm(now);
+    } else if (!exhausted) {
+      healthAt = now;
+    }
+  }
+
   void sleepChanged(bool value, double now) {
     if (sleeping == value) return;
     sleeping = value;

@@ -238,6 +238,141 @@ func TestPathChangeClosesAConnectionThatStoppedAnswering(t *testing.T) {
 	}
 }
 
+// A path change hands new flows to a new connection. In a handoff's gap, before the new network is
+// up, its dial fails at once, and every new flow failed for those seconds, although the old
+// connection, whose socket follows the route, went on once the network was back.
+func TestNewFlowsUseTheRetiredConnectionWhileANewOneCannotDial(t *testing.T) {
+	defer func(h time.Duration) { handshakeTimeout = h }(handshakeTimeout)
+	handshakeTimeout = 150 * time.Millisecond
+	silent, err := net.ListenPacket("udp", "127.0.0.1:0") // where a new connection goes and gets no answer
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer silent.Close()
+	away := func(c *Client) {
+		at := silent.LocalAddr().(*net.UDPAddr)
+		c.config.Address, c.config.Port = xnet.NewIPOrDomain(xnet.IPAddress(at.IP)), uint32(at.Port)
+	}
+	waitAnswered := func(u *upstream) {
+		t.Helper()
+		for deadline := time.Now().Add(2*probeBound + time.Second); !u.liveAnswered(); time.Sleep(10 * time.Millisecond) {
+			if time.Now().After(deadline) {
+				t.Fatal("retired connection did not answer after the move")
+			}
+		}
+	}
+
+	r := newRelay(t, startService(t, echo{}))
+	c := tuicClient(t, r)
+	flow, old := dialFlow(t, c)
+	if err := echoes(flow); err != nil {
+		t.Fatal(err)
+	}
+	away(c)
+	signalMove(t, c)
+	waitAnswered(old)
+	ctx1, cancel1 := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel1()
+	fresh, err := c.dialTCP(ctx1, noGateway{}, xnet.TCPDestination(xnet.LocalHostIP, 80))
+	if err != nil {
+		t.Fatalf("a new flow failed while the old connection still answered: %v", err)
+	}
+	defer fresh.Close()
+	if err := echoes(fresh); err != nil {
+		t.Fatalf("a new flow on the old connection broke: %v", err)
+	}
+
+	// A retired connection whose path died has not answered since the move, so new flows do not
+	// hang on it even before its check closes it; and once closed, its retired dialer refuses new
+	// sockets.
+	r = newRelay(t, startService(t, echo{}))
+	c = tuicClient(t, r)
+	flow, old = dialFlow(t, c)
+	if err := echoes(flow); err != nil {
+		t.Fatal(err)
+	}
+	away(c)
+	r.cut.Store(true)
+	signalMove(t, c)
+	if !closesWithin(old, probeBound+time.Second) {
+		t.Fatal("a connection on a dead path stayed open")
+	}
+	// Fresh context after closesWithin so the second half cannot pass by DeadlineExceeded.
+	ctx2, cancel2 := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel2()
+	started := time.Now()
+	if late, err := c.dialTCP(ctx2, noGateway{}, xnet.TCPDestination(xnet.LocalHostIP, 80)); err == nil {
+		late.Close()
+		t.Fatal("a new flow opened on a closed connection")
+	}
+	if elapsed := time.Since(started); elapsed > handshakeTimeout+time.Second {
+		t.Errorf("a new flow took %v to fail, handshake bound %v", elapsed, handshakeTimeout)
+	}
+	// Dialing directly on the retired upstream must refuse to open a fresh socket.
+	if _, err := old.DialConn(ctx2, M.ParseSocksaddr("127.0.0.1:80")); err == nil {
+		t.Fatal("retired upstream dialed a new socket after its connection closed")
+	}
+	if len(old.sockets.open()) != 0 {
+		t.Fatalf("retired upstream opened %d sockets after close", len(old.sockets.open()))
+	}
+}
+
+// A dead retired connection must not take fallback flows before its probe closes it, and a
+// server-side TLS/auth rejection on a fresh dial must not silently fall back to the old connection.
+func TestFallbackRefusesUnprovenOrServerRejectedDials(t *testing.T) {
+	defer func(h time.Duration) { handshakeTimeout = h }(handshakeTimeout)
+	handshakeTimeout = 150 * time.Millisecond
+
+	silent, err := net.ListenPacket("udp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer silent.Close()
+
+	// Case 1: old path is dead (check still running, not answered) and new dial times out.
+	r := newRelay(t, startService(t, echo{}))
+	c := tuicClient(t, r)
+	flow, old := dialFlow(t, c)
+	if err := echoes(flow); err != nil {
+		t.Fatal(err)
+	}
+	at := silent.LocalAddr().(*net.UDPAddr)
+	c.config.Address, c.config.Port = xnet.NewIPOrDomain(xnet.IPAddress(at.IP)), uint32(at.Port)
+	r.cut.Store(true)
+	signalMove(t, c)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	started := time.Now()
+	if late, err := c.dialTCP(ctx, noGateway{}, xnet.TCPDestination(xnet.LocalHostIP, 80)); err == nil {
+		late.Close()
+		t.Fatal("a new flow fell back to an unproven dead retired connection")
+	}
+	if elapsed := time.Since(started); elapsed > handshakeTimeout+time.Second {
+		t.Fatalf("flow waited %v instead of failing right after handshakeTimeout (%v)", elapsed, handshakeTimeout)
+	}
+	old.close()
+
+	// Case 2: old connection answered, but fresh dial fails with TLS verification error (server answered).
+	r2 := newRelay(t, startService(t, echo{}))
+	c2 := tuicClient(t, r2)
+	flow2, old2 := dialFlow(t, c2)
+	if err := echoes(flow2); err != nil {
+		t.Fatal(err)
+	}
+	// Make the next dial reject the server's self-signed certificate.
+	xTLS.ConfigFromStreamSettings(c2.stream).AllowInsecure = false
+	signalMove(t, c2)
+	for deadline := time.Now().Add(2*probeBound + time.Second); !old2.liveAnswered(); time.Sleep(10 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatal("healthy retired connection did not answer")
+		}
+	}
+	if bad, err := c2.dialTCP(ctx, noGateway{}, xnet.TCPDestination(xnet.LocalHostIP, 80)); err == nil {
+		bad.Close()
+		t.Fatal("a TLS verification failure silently fell back to the retired connection")
+	}
+}
+
 // The change is often reported while the old path still delivers what was in flight, or a
 // moment before it dies. What arrives then is no answer: counted as one, it kept the dead
 // connection and its flows until the idle timeout.

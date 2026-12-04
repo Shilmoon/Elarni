@@ -24,7 +24,8 @@ func TestWatchedNetworkTellsThatItsDefaultRouteMoved(t *testing.T) {
 	}}
 	const settle = 10 * time.Millisecond
 	moved := make(chan struct{}, 8)
-	network.watch(settle, func() {
+	network.wake = make(chan struct{}, 1)
+	go network.watchDefaults(network.defaultPath(), settle, func() {
 		select {
 		case moved <- struct{}{}:
 		default:
