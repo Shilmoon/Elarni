@@ -6,6 +6,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/xtls/xray-core/common/session"
 	"github.com/xtls/xray-core/features/stats"
 	"github.com/xtls/xray-core/transport/internet/stat"
 )
@@ -19,13 +20,16 @@ import (
 // through and drops the rest answers new connections while the older ones hang, so bytes on one
 // connection say nothing about the request another still waits for.
 
-type probeKey struct{}
-
 // ContextWithProbe marks what is dialed with ctx as a probe of the server, by whoever reads the
 // account: its bytes prove the server alive, and are neither an app's use of the server nor, when
 // it hangs or is given up, an app's evidence against it.
 func ContextWithProbe(ctx context.Context) context.Context {
-	return context.WithValue(ctx, probeKey{}, true)
+	return session.ContextWithProbe(ctx)
+}
+
+// IsProbe reports whether ctx carries the failover probe marker set by ContextWithProbe.
+func IsProbe(ctx context.Context) bool {
+	return session.IsProbe(ctx)
 }
 
 // Health is what an outbound's connections to its server say about the server.

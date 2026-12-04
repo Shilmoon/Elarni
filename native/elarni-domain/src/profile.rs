@@ -37,10 +37,113 @@ pub struct CompiledProfile {
 }
 
 /// A server's identity for failover deduplication: its tag-stripped standing outbound plus the
-/// effective bootstrap addresses its DNS hosts give its own server names. Two subscriptions with
-/// identical outbound credentials and hostname but different bootstrap IPs in `dns.hosts` are
-/// distinct servers.
-pub(crate) type ServerIdentity = (Value, BTreeMap<String, Vec<String>>);
+/// Canonical effective DNS-host view for a physical outbound: captures exact-key entries
+/// (including literal IPs, domain aliases, and blocked answers like `#3` or `[]`) along the
+/// alias chain starting from the outbound's hostnames, plus all pattern-based host keys
+/// (`domain:`, `regexp:`, `keyword:`, `geosite:`, `ext:`, ...) whenever the outbound dials a
+/// hostname. Empty for IP-literal outbounds.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub(crate) struct OutboundDnsView {
+    pub(crate) exact: BTreeMap<String, Vec<Value>>,
+    pub(crate) patterns: BTreeMap<String, Value>,
+}
+
+/// Server identity for failover deduplication: the standing outbound (without tag) paired with
+/// its effective DNS-host resolution view (exact IPs, aliases, blocked answers, and pattern keys).
+pub(crate) type ServerIdentity = (Value, OutboundDnsView);
+
+/// Returns the normalized exact hostname if `key` is a bare domain or `full:` key (case-insensitive);
+/// returns `None` for pattern/matcher keys (`domain:`, `regexp:`, `geosite:`, `keyword:`, `ext:`, ...).
+pub(crate) fn exact_host_key(key: &str) -> Option<String> {
+    let lower = key.to_ascii_lowercase();
+    let bare = lower.strip_prefix("full:").unwrap_or(&lower);
+    if bare.contains(':') {
+        return None;
+    }
+    Some(bare.trim_end_matches('.').to_owned())
+}
+
+fn normalize_host_entry(entry: &str) -> String {
+    if let Ok(ip) = entry.parse::<std::net::IpAddr>() {
+        ip.to_string()
+    } else {
+        entry.trim_end_matches('.').to_ascii_lowercase()
+    }
+}
+
+fn normalize_host_value(value: &Value) -> Value {
+    match value {
+        Value::String(s) => Value::Array(vec![Value::String(normalize_host_entry(s))]),
+        Value::Array(items) => Value::Array(
+            items
+                .iter()
+                .map(|item| match item {
+                    Value::String(s) => Value::String(normalize_host_entry(s)),
+                    other => other.clone(),
+                })
+                .collect(),
+        ),
+        other => other.clone(),
+    }
+}
+
+/// Computes the effective DNS-host view affecting physical endpoints of outbound `index`.
+pub(crate) fn outbound_dns_view(
+    endpoints: &[ProfileEndpoint],
+    index: usize,
+    dns_hosts: &Value,
+) -> OutboundDnsView {
+    let base = format!("/outbounds/{index}/");
+    let mut queue: Vec<String> = endpoints
+        .iter()
+        .filter(|endpoint| endpoint.physical && endpoint.address_path.starts_with(&base))
+        .map(|endpoint| endpoint.host.trim_end_matches('.').to_ascii_lowercase())
+        .filter(|host| !host.is_empty() && host.parse::<std::net::IpAddr>().is_err())
+        .collect();
+    if queue.is_empty() {
+        return OutboundDnsView::default();
+    }
+    let Some(map) = dns_hosts.as_object() else {
+        return OutboundDnsView::default();
+    };
+    let mut patterns = BTreeMap::new();
+    for (key, value) in map {
+        if exact_host_key(key).is_none() {
+            patterns.insert(key.to_ascii_lowercase(), normalize_host_value(value));
+        }
+    }
+    let mut exact = BTreeMap::new();
+    let mut visited = BTreeSet::new();
+    while let Some(name) = queue.pop() {
+        if visited.len() >= 64 || !visited.insert(name.clone()) {
+            continue;
+        }
+        let mut matched: Vec<Value> = map
+            .iter()
+            .filter(|(key, _)| exact_host_key(key).as_deref() == Some(name.as_str()))
+            .map(|(_, value)| normalize_host_value(value))
+            .collect();
+        if matched.is_empty() {
+            continue;
+        }
+        matched.sort_by_cached_key(Value::to_string);
+        for value in &matched {
+            if let Value::Array(items) = value {
+                for item in items {
+                    if let Some(target) = item.as_str()
+                        && !target.is_empty()
+                        && !target.starts_with('#')
+                        && target.parse::<std::net::IpAddr>().is_err()
+                    {
+                        queue.push(target.to_owned());
+                    }
+                }
+            }
+        }
+        exact.insert(name, matched);
+    }
+    OutboundDnsView { exact, patterns }
+}
 
 /// A tunnel as one profile compiles to, before the servers of other rules join it (rule_sets.rs).
 pub(crate) struct Tunnel {
@@ -366,14 +469,6 @@ pub(crate) fn own_hosts(endpoints: &[ProfileEndpoint], index: usize) -> Vec<Fail
         .collect()
 }
 
-/// Canonical bootstrap-address map for outbound `index` from `profile_endpoints`.
-pub(crate) fn bootstrap_hosts(
-    endpoints: &[ProfileEndpoint],
-    index: usize,
-) -> BTreeMap<String, Vec<String>> {
-    own_hosts(endpoints, index).into_iter().collect()
-}
-
 /// The key of the addresses the backups of `RuntimeOptions::failover_servers` have of their own
 /// servers, by the backup's outbound tag: `{tag: {name: [address]}}`. A backup's own hosts may hold
 /// the only address of its server, as the first outbound's do; they stay out of the tunnel's DNS,
@@ -691,7 +786,14 @@ pub(crate) fn compile_tunnel(
             "dns": {"hosts": &tunnel_dns_hosts},
         }))
         .unwrap_or_default();
-        known.push((first, bootstrap_hosts(&first_endpoints, 0)));
+        known.push((
+            first,
+            outbound_dns_view(
+                &first_endpoints,
+                0,
+                &Value::Object(tunnel_dns_hosts.clone()),
+            ),
+        ));
         for (index, server) in runtime.failover_servers.iter().enumerate() {
             if failover_members.len() == FAILOVER_SERVERS {
                 break;
@@ -708,12 +810,16 @@ pub(crate) fn compile_tunnel(
                     merged.insert(name.clone(), json!(addresses));
                 }
             }
+            let merged_value = Value::Object(merged);
             let backup_endpoints = profile_endpoints(&json!({
                 "outbounds": [&outbound],
-                "dns": {"hosts": merged},
+                "dns": {"hosts": &merged_value},
             }))
             .unwrap_or_default();
-            let identity = (outbound.clone(), bootstrap_hosts(&backup_endpoints, 0));
+            let identity = (
+                outbound.clone(),
+                outbound_dns_view(&backup_endpoints, 0, &merged_value),
+            );
             if known.contains(&identity) {
                 continue;
             }

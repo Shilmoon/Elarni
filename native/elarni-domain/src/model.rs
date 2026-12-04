@@ -284,6 +284,10 @@ pub struct FailoverBudget {
     /// The compiled config's size in bytes.
     pub config_bytes: usize,
     pub outbounds: usize,
+    /// Optional cap on total serialized bytes of newly materialized rule sets (leaves backups
+    /// that share the tunnel's own rules or an existing rule set uncharged).
+    #[serde(default)]
+    pub rule_set_bytes: Option<usize>,
 }
 
 /// `target` is direct, routing, block, server (with `server`: a node's outbound, or a

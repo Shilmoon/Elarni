@@ -441,7 +441,7 @@ extension _ProxyProbes on DesktopProxy {
           'config': config,
         }))['endpoints'],
       ).where((e) => e['physical'] == true).toList();
-      final (:mappings, failed: _) = await _endpointMappings(
+      final (:mappings, :failed) = await _endpointMappings(
         config,
         endpoints,
         assets: DesktopProxy._runtimeAssets(catalog),
@@ -449,11 +449,12 @@ extension _ProxyProbes on DesktopProxy {
       );
       await Future.wait([
         for (final endpoint in endpoints)
-          _endpointAddresses(
-            endpoint,
-            DesktopProxy._nodeSettings(catalog, node),
-            mapping: mappings[endpoint['addressPath']],
-          ).then<void>((_) {}, onError: (Object _) {}),
+          if (!failed.contains(endpoint['addressPath']))
+            _endpointAddresses(
+              endpoint,
+              DesktopProxy._nodeSettings(catalog, node),
+              mapping: mappings[endpoint['addressPath']],
+            ).then<void>((_) {}, onError: (Object _) {}),
         // A dead tunnel answers nothing; the restart must not wait for it.
       ]).timeout(const Duration(seconds: 3));
     } on Object {

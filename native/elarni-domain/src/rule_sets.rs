@@ -23,8 +23,8 @@ use crate::compiler::{CompileError, fnv1a_64, per_app_name_settings};
 use crate::model::{FailoverBudget, FailoverCandidate, PreferredIp, RouteModel};
 use crate::profile::{
     FAILOVER_HOSTS_KEY, FAILOVER_SERVERS, OwnRules, ProfileEndpoint, ProfileFailover,
-    ProfileFailoverMember, ServerIdentity, Tunnel, apply_group_selections, bootstrap_hosts,
-    chooses_among_servers, download_settings, host_key, lead_to_balancer, outbound_dependencies,
+    ProfileFailoverMember, ServerIdentity, Tunnel, apply_group_selections, chooses_among_servers,
+    download_settings, host_key, lead_to_balancer, outbound_dependencies, outbound_dns_view,
     own_hosts, own_rules, profile_endpoints, server_profile, standing_outbound, uses_fake_dns,
 };
 
@@ -58,6 +58,7 @@ pub struct FailoverLeftOut {
 const BUDGET: FailoverBudget = FailoverBudget {
     config_bytes: 8 << 20,
     outbounds: 1024,
+    rule_set_bytes: None,
 };
 
 /// What the candidates are compared with: the tunnel before any of them joined.
@@ -73,8 +74,10 @@ struct Own {
 struct Combined {
     config: Value,
     failover: Option<ProfileFailover>,
-    /// Its servers as their profiles give them (without tags) and their effective bootstrap hosts.
+    /// Its servers as their profiles give them (without tags) and their effective DNS-host view.
     servers: Vec<ServerIdentity>,
+    /// Total serialized bytes of newly materialized rule sets so far.
+    rule_set_bytes: usize,
 }
 
 /// The tunnel with the candidates that can stand in for its first outbound, what the core's
@@ -108,6 +111,7 @@ where
         config: tunnel.config,
         failover: tunnel.failover,
         servers: tunnel.servers,
+        rule_set_bytes: 0,
     };
     let mut left_out = Vec::new();
     for (place, candidate) in candidates.iter().enumerate() {
@@ -171,7 +175,10 @@ impl Combined {
         .map_err(|_| "invalid")?;
         let own_endpoints = profile_endpoints(&self.config).map_err(|_| "invalid")?;
         let its_endpoints = profile_endpoints(&its.config).map_err(|_| "invalid")?;
-        let identity = (server, bootstrap_hosts(&its_endpoints, 0));
+        let identity = (
+            server,
+            outbound_dns_view(&its_endpoints, 0, &its.config["dns"]["hosts"]),
+        );
         if self.servers.contains(&identity) {
             return Err("sameServer");
         }
@@ -308,12 +315,10 @@ impl Combined {
                         merged.insert(name, json!(addresses));
                     }
                 }
-                profile_endpoints(&json!({
-                    "outbounds": [&its.config["outbounds"][0]],
-                    "dns": {"hosts": merged},
-                }))
-                .ok()
-                .is_some_and(|ep| bootstrap_hosts(&ep, 0) == identity.1)
+                // Only share without a rule set when the IP-only `elarniFailoverHosts` overlay
+                // produces the exact same effective DNS-host view (literal IPs, aliases, blocked
+                // answers like `#3`/`[]`, and pattern rules) as the candidate's own DNS.
+                outbound_dns_view(&its_endpoints, 0, &Value::Object(merged)) == identity.1
             };
         // Where its tunnel runs on this server: under the tunnel's own rules, under a rule set
         // that is there, or under a new one. It shares a DNS only with a server whose own tunnel
@@ -358,13 +363,21 @@ impl Combined {
             Some(set["name"].as_str().ok_or("invalid")?.to_owned())
         } else {
             let name = format!("{}rules-{}", own.prefix, sets.len() + 1);
+            let new_set = json!({
+                "name": name, "members": [tag], "routing": routing, "dns": dns,
+                "dnsOutbounds": dns_outbounds});
+            if let Some(limit) = budget.rule_set_bytes {
+                let added = serde_json::to_vec(&new_set).map_or(usize::MAX, |bytes| bytes.len());
+                if next.rule_set_bytes.saturating_add(added) > limit {
+                    return Err("budget");
+                }
+                next.rule_set_bytes += added;
+            }
             let root = next.config.as_object_mut().ok_or("invalid")?;
             let sets = root
                 .entry(RULE_SETS_KEY)
                 .or_insert_with(|| json!({"sets": []}));
-            sets["sets"].as_array_mut().ok_or("invalid")?.push(json!({
-                "name": name, "members": [tag], "routing": routing, "dns": dns,
-                "dnsOutbounds": dns_outbounds}));
+            sets["sets"].as_array_mut().ok_or("invalid")?.push(new_set);
             Some(name)
         };
         let after = profile_endpoints(&next.config).map_err(|_| "invalid")?;
@@ -478,34 +491,10 @@ impl Placed<'_> {
         if own != its {
             return false;
         }
-        // If the helper dials a non-IP hostname and either DNS has pattern-based host keys
-        // (domain:/regexp:/geosite:/keyword:) that differ, the runtime host mappings can diverge
-        // even when exact `profile_endpoints` hints match.
-        let has_hostname = own
-            .iter()
-            .any(|(host, _, _)| host.parse::<std::net::IpAddr>().is_err());
-        if has_hostname && self.own_dns_hosts != self.its_dns_hosts {
-            let has_pattern = |hosts: &Value| {
-                hosts.as_object().into_iter().flatten().any(|(key, _)| {
-                    let lower = key.to_ascii_lowercase();
-                    [
-                        "domain:",
-                        "regexp:",
-                        "geosite:",
-                        "keyword:",
-                        "ext:",
-                        "ext-site:",
-                        "ext-domain:",
-                    ]
-                    .iter()
-                    .any(|prefix| lower.starts_with(prefix))
-                })
-            };
-            if has_pattern(self.own_dns_hosts) || has_pattern(self.its_dns_hosts) {
-                return false;
-            }
-        }
-        true
+        // Compare effective DNS-host views (literal IPs, aliases, blocked answers such as `#3` or
+        // `[]`, and pattern-based host keys) before reusing a physical helper outbound.
+        outbound_dns_view(self.own_endpoints, own_index, self.own_dns_hosts)
+            == outbound_dns_view(self.its_endpoints, its_index, self.its_dns_hosts)
     }
 
     /// The tag in the running tunnel of the candidate's outbound `tag`: the tunnel's own

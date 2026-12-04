@@ -1649,3 +1649,202 @@ fn same_routes_candidate_handles_differing_provider_dns_and_own_hosts() {
         json!(["192.0.2.9"])
     );
 }
+
+// Re-review P1 #1: Materialized rule sets (including sameRoutes backups whose provider DNS differs)
+// are charged against failoverBudget.ruleSetBytes, while backups sharing primary rules or an
+// existing rule set remain uncharged.
+#[test]
+fn same_routes_materialized_rule_sets_respect_rule_set_bytes_budget() {
+    // Build a route model large enough that each materialized rule set is ~35 KiB.
+    let domains: Vec<Value> = (0..1200)
+        .map(|i| json!(format!("full:domain-{i:04}.example.invalid")))
+        .collect();
+    let routes = json!({
+        "rules": [{"action": "direct", "domains": domains, "ips": []}],
+        "dnsServers": ["1.1.1.1"],
+        "staticHosts": {}
+    });
+    let primary = json!({"outbounds": [node("proxy", "192.0.2.1")]});
+    let mut candidates = Vec::new();
+    // 8 sameRoutes backups with distinct provider DNS: each would materialize a full copy of the
+    // primary's ~35 KiB routing rules if uncharged.
+    for i in 1..=8u8 {
+        candidates.push(json!({
+            "server": {
+                "outbounds": [node("proxy", &format!("192.0.2.{}", 10 + i))],
+                "dns": {"servers": [format!("9.9.9.{i}")]}
+            },
+            "sameRoutes": true,
+            "sameGeofiles": true
+        }));
+    }
+    // Budget allows 1 materialized rule set (~35-45 KiB) but not 2 (~70+ KiB).
+    let compiled = compile_with(
+        primary.clone(),
+        Some(&routes),
+        json!({
+            "failoverCandidates": candidates,
+            "failoverBudget": {"configBytes": 8 << 20, "outbounds": 1024, "ruleSetBytes": 50_000}
+        }),
+        None,
+    );
+    assert_eq!(compiled.sets().len(), 1);
+    assert_eq!(compiled.members().len(), 1);
+    assert_eq!(compiled.reasons().len(), 7);
+    assert!(compiled.reasons().values().all(|r| r == "budget"));
+
+    // Truly shared-rule backups and backups reusing an already-materialized set are uncharged.
+    let mixed = vec![
+        // Materializes set 1 (fits in 50_000).
+        json!({
+            "server": {
+                "outbounds": [node("proxy", "192.0.2.21")],
+                "dns": {"servers": ["9.9.9.1"]}
+            },
+            "sameRoutes": true,
+            "sameGeofiles": true
+        }),
+        // Reuses set 1 (0 extra bytes -> admitted).
+        json!({
+            "server": {
+                "outbounds": [node("proxy", "192.0.2.22")],
+                "dns": {"servers": ["9.9.9.1"]}
+            },
+            "sameRoutes": true,
+            "sameGeofiles": true
+        }),
+        // Shares primary's own rules (0 extra bytes -> admitted).
+        json!({
+            "server": {"outbounds": [node("proxy", "192.0.2.23")]},
+            "sameRoutes": true,
+            "sameGeofiles": true
+        }),
+        // Would materialize set 2 (exceeds 50_000 -> rejected with "budget").
+        json!({
+            "server": {
+                "outbounds": [node("proxy", "192.0.2.24")],
+                "dns": {"servers": ["9.9.9.2"]}
+            },
+            "sameRoutes": true,
+            "sameGeofiles": true
+        }),
+    ];
+    let compiled_mixed = compile_with(
+        primary,
+        Some(&routes),
+        json!({
+            "failoverCandidates": mixed,
+            "failoverBudget": {"configBytes": 8 << 20, "outbounds": 1024, "ruleSetBytes": 50_000}
+        }),
+        None,
+    );
+    assert_eq!(compiled_mixed.sets().len(), 1);
+    assert_eq!(compiled_mixed.members().len(), 3);
+    assert_eq!(
+        compiled_mixed.reasons(),
+        BTreeMap::from([(3, "budget".to_owned())])
+    );
+}
+
+// Re-review P1 #4: A sameRoutes backup whose dns.hosts gives an alias or blocked answer (`#3`)
+// must materialize a rule set instead of collapsing onto the IP-only elarniFailoverHosts path.
+#[test]
+fn same_routes_backup_preserves_dns_alias_and_blocked_answer() {
+    let primary = json!({"outbounds": [node("proxy", "primary.example.com")]});
+    let with_alias = json!({
+        "outbounds": [node("proxy", "backup-alias.example")],
+        "dns": {"hosts": {"backup-alias.example": "target-alias.example"}}
+    });
+    let with_block = json!({
+        "outbounds": [node("proxy", "backup-blocked.example")],
+        "dns": {"hosts": {"backup-blocked.example": "#3"}}
+    });
+    let compiled = compile_with(
+        primary,
+        None,
+        json!({"failoverCandidates": [
+            {"server": with_alias, "sameRoutes": true, "sameGeofiles": true},
+            {"server": with_block, "sameRoutes": true, "sameGeofiles": true}
+        ]}),
+        None,
+    );
+    assert_eq!(compiled.left_out, json!([]));
+    let members = compiled.members();
+    assert_eq!(members.len(), 2);
+    assert_eq!(members[0]["set"], "elarni-rules-1");
+    assert_eq!(members[1]["set"], "elarni-rules-2");
+    let sets = compiled.sets();
+    assert_eq!(sets.len(), 2);
+    assert_eq!(
+        sets[0]["dns"]["hosts"]["backup-alias.example"],
+        json!("target-alias.example")
+    );
+    assert_eq!(
+        sets[1]["dns"]["hosts"]["backup-blocked.example"],
+        json!("#3")
+    );
+    assert!(compiled.config.get("elarniFailoverHosts").is_none());
+}
+
+// Re-review P1 #5: A routed physical helper outbound whose hostname maps to a different DNS alias
+// or blocked answer (`#3`) must not be reused across profiles.
+#[test]
+fn a_helper_with_different_dns_alias_or_block_is_not_reused() {
+    let with_helper_mapping = |host: &str, mapping: Value| {
+        json!({
+            "outbounds": [
+                node("proxy", host),
+                {"tag": "relay", "protocol": "freedom", "settings": {"redirect": "redir.example:8443"}}
+            ],
+            "routing": {"rules": [{"type": "field", "domain": ["full:app.example"], "outboundTag": "relay"}]},
+            "dns": {"hosts": {"redir.example": mapping}}
+        })
+    };
+    let alias_diff = compile_with(
+        with_helper_mapping("192.0.2.1", json!("first.example")),
+        None,
+        json!({"failoverCandidates": [{"server": with_helper_mapping("192.0.2.2", json!("other.example"))}]}),
+        None,
+    );
+    assert_eq!(
+        alias_diff.reasons(),
+        BTreeMap::from([(0, "endpoint".to_owned())])
+    );
+
+    let block_diff = compile_with(
+        with_helper_mapping("192.0.2.1", json!("#3")),
+        None,
+        json!({"failoverCandidates": [{"server": with_helper_mapping("192.0.2.2", json!("other.example"))}]}),
+        None,
+    );
+    assert_eq!(
+        block_diff.reasons(),
+        BTreeMap::from([(0, "endpoint".to_owned())])
+    );
+}
+
+// Re-review P1 #6: Identical outbounds dialing a hostname whose patterned DNS host mappings differ
+// (e.g. `domain:edge.example` -> 127.0.0.1 vs 127.0.0.2) must not collapse as sameServer.
+#[test]
+fn identical_outbounds_with_different_patterned_dns_hosts_are_distinct_servers() {
+    let with_pattern = |ip: &str| {
+        json!({
+            "outbounds": [node("proxy", "edge.example")],
+            "dns": {"hosts": {"domain:edge.example": ip}}
+        })
+    };
+    let compiled = compile_with(
+        with_pattern("127.0.0.1"),
+        None,
+        json!({"failoverCandidates": [
+            {"server": with_pattern("127.0.0.2")},
+            {"server": with_pattern("127.0.0.1")}
+        ]}),
+        None,
+    );
+    assert_eq!(
+        compiled.reasons(),
+        BTreeMap::from([(1, "sameServer".to_owned())])
+    );
+    assert_eq!(compiled.members().len(), 1);
+}

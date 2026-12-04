@@ -362,7 +362,7 @@ class Automation(saved: JSONObject) {
             config.mapObject("elarniRuleSets").objects("sets").forEach { set ->
                 val members = set.strings("members")
                 val owner = members.firstNotNullOfOrNull { owners[it] } ?: return@forEach
-                members.forEach { result[it] = owner }
+                members.forEach { result.putIfAbsent(it, owner) }
             }
             return result
         }

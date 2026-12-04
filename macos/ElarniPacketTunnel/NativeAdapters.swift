@@ -241,11 +241,17 @@ private enum ElarniDomainCompiler {
     // provider DNS or rules differ, and competing for the 8-backup limit in the user's configured order.
     let backups: [String] = []
     var ruled: [String] = [], candidates: [[String: Any]] = []
+    var ruleSetBudget: Int?
     if plan.outboundFormat == .xrayProfile, let failover = plan.failover {
       // Sizes are read before anything of a backup is: the request repeats a route model for each server under it.
-      let asked = plan.backupRequests(own: endpoint.bytes.count, servers: servers.mapValues(\.bytes.count), model: { revision in
+      let modelBytes: (String) -> Int? = { revision in
         routing.flatMap { (try? TunnelPlan.routeModelURL(revision: revision, container: $0).resourceValues(forKeys: [.fileSizeKey]))?.fileSize }
-      })
+      }
+      let asked = plan.backupRequests(own: endpoint.bytes.count, servers: servers.mapValues(\.bytes.count), model: modelBytes)
+      // Charge every newly materialized rule set (including `sameRoutes` backups whose provider DNS differs)
+      // against the platform's rule-model memory budget, leaving truly shared-rule backups uncharged.
+      let ownModelBytes = plan.routingRevision.flatMap(modelBytes) ?? 0
+      ruleSetBudget = max(0, TunnelFailover.maxBytes - endpoint.bytes.count - ownModelBytes)
       let shared = Set(asked.shared)
       let ruledByRef = Dictionary(uniqueKeysWithValues: asked.ruled.map { ($0.ref, $0.member) })
       for ref in failover.servers {
@@ -269,7 +275,12 @@ private enum ElarniDomainCompiler {
         }
       }
     }
-    if !candidates.isEmpty { runtime["failoverCandidates"] = candidates }
+    if !candidates.isEmpty {
+      runtime["failoverCandidates"] = candidates
+      if let ruleSetBudget {
+        runtime["failoverBudget"] = ["configBytes": 8 << 20, "outbounds": 1024, "ruleSetBytes": ruleSetBudget]
+      }
+    }
     if plan.outboundFormat == .xrayProfile {
       guard let profile = try JSONSerialization.jsonObject(with: endpoint.bytes) as? [String: Any]
       else { throw NativeAdapterError.invalidResponse }

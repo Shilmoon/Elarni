@@ -99,21 +99,24 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
   no longer shares reduced geofiles.
 - Core failover and backup rule sets:
   - On macOS and iOS, backups with differing untagged provider DNS now compile as rule sets instead
-    of being dropped on the shared-only path, and the 8-backup limit is applied in the user's
-    configured order across shared and ruled backups.
-  - Expiring failover probes now cancel and close their underlying physical outbound socket so
-    stalled HTTP/1.1 proxy handshakes cannot leak sockets or goroutines.
+    of being dropped on the shared-only path, newly materialized rule sets are charged against the
+    platform rule-model memory budget (leaving truly shared-rule backups uncharged), and the
+    8-backup limit is applied in the user's configured order across shared and ruled backups.
+  - Expiring failover probes now cancel and close their underlying physical outbound socket without
+    sharing HTTP/2 proxy connections with application traffic, so stalled handshakes cannot leak
+    sockets/goroutines or reset live HTTP/2 streams.
   - Geofiles fetched independently from the same URL are shared across different asset revisions
     only when their downloaded source SHA-256 digests match (Desktop, Android, Apple).
-  - Backup DNS host-mapping lookups now resolve against the selected routing assets and isolate
+  - Backup DNS host-mapping lookups now resolve against the selected routing assets, isolate
     matcher failures to the affected backup instead of aborting primary startup (Desktop, Android,
-    Apple).
+    Apple), skip failed backup DNS sections during desktop restart pre-resolution, and preserve
+    each Android backup's own server owner/IP preference in a shared rule set.
   - Standby backup DNS views no longer cause incoming queries from a local listener sharing a
     standby nameserver tag to bypass the active DNS policy.
-  - Backup rule-set compilation now compares routed helper endpoint mappings before reusing an
-    outbound, checks geodata references inside DNS outbound rules when geofiles differ, and
-    includes effective bootstrap IP mappings in server identity so distinct servers sharing a
-    hostname and credentials are not collapsed.
+  - Backup rule-set compilation now preserves DNS aliases and blocked answers (`#3`) on shared-route
+    backups, compares full effective DNS-host views (IPs, aliases, blocked answers, and pattern
+    keys) before reusing physical helper outbounds or deduplicating servers, and checks geodata
+    references inside DNS outbound rules when geofiles differ.
 
 ## 0.6.6 - 2026-11-30
 

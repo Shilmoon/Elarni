@@ -209,7 +209,7 @@ func (h *Handler) Dispatch(ctx context.Context, link *transport.Link) {
 	// WireGuard, ShadowQUIC and Hysteria open their own carriers: the account sees no bytes of
 	// theirs, and would take a server that carries everything for one nobody uses.
 	if health := h.health.Load(); health != nil {
-		if probe, _ := ctx.Value(probeKey{}).(bool); !probe {
+		if !session.IsProbe(ctx) {
 			health.used.Store(time.Now().UnixNano())
 		}
 	}
@@ -341,7 +341,7 @@ func (h *Handler) Dial(ctx context.Context, dest net.Destination) (stat.Connecti
 
 	// Elarni: a watched handler notes each dial and counts the connection's bytes into its account.
 	health := h.health.Load()
-	probe, _ := ctx.Value(probeKey{}).(bool)
+	probe := session.IsProbe(ctx)
 	var dial uint64
 	if health != nil {
 		dial = health.dialBegan(probe)

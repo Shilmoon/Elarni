@@ -7341,7 +7341,7 @@ else:
           'settings': {
             'vnext': [
               {
-                'address': 'primary.elarni.test',
+                'address': '127.0.0.1',
                 'port': 443,
                 'users': [
                   {'id': userID, 'encryption': 'none'},
@@ -7513,6 +7513,171 @@ for line in sys.stdin:
       outbounds.where((o) => o['protocol'] == 'blackhole'),
       isNotEmpty,
     );
+    await backend.control.disconnect();
+  });
+
+  // Re-review P1 #7: During a kill-switch-preserving restart, _rememberAddresses
+  // must skip backup endpoints whose DNS host-mapping section failed so it never
+  // sends an unmapped system DNS lookup for a hostname that should be aliased or blocked.
+  test('restart pre-resolution skips failed backup DNS sections', () async {
+    await backend.dispose();
+    backend = createBackend(coreFailover: true);
+    final lookups = File.fromUri(temporary.uri.resolve('remember-lookups'));
+    const userID = '00000000-0000-4000-8000-000000000001';
+    final primaryProfile = jsonEncode({
+      'remarks': 'Primary',
+      'outbounds': [
+        {
+          'tag': 'proxy',
+          'protocol': 'vless',
+          'streamSettings': {'network': 'tcp', 'security': 'none'},
+          'settings': {
+            'vnext': [
+              {
+                'address': '127.0.0.1',
+                'port': 443,
+                'users': [
+                  {'id': userID, 'encryption': 'none'},
+                ],
+              },
+            ],
+          },
+        },
+      ],
+    });
+    final badBackupProfile = jsonEncode({
+      'remarks': 'BadBackup',
+      'dns': {
+        'hosts': {'geosite:missing': '127.0.0.9'},
+        'servers': ['9.9.9.9'],
+      },
+      'outbounds': [
+        {
+          'tag': 'proxy',
+          'protocol': 'vless',
+          'streamSettings': {'network': 'tcp', 'security': 'none'},
+          'settings': {
+            'vnext': [
+              {
+                'address': 'never-lookup-failed-backup.elarni.test',
+                'port': 444,
+                'users': [
+                  {'id': userID, 'encryption': 'none'},
+                ],
+              },
+            ],
+          },
+        },
+      ],
+    });
+    final goodBackupProfile = jsonEncode({
+      'remarks': 'GoodBackup',
+      'outbounds': [
+        {
+          'tag': 'proxy',
+          'protocol': 'vless',
+          'streamSettings': {'network': 'tcp', 'security': 'none'},
+          'settings': {
+            'vnext': [
+              {
+                'address': 'good-backup.elarni.test',
+                'port': 445,
+                'users': [
+                  {'id': userID, 'encryption': 'none'},
+                ],
+              },
+            ],
+          },
+        },
+      ],
+    });
+    final sub = (await backend.control.importClientProfiles(
+      content: jsonEncode([
+        jsonDecode(primaryProfile),
+        jsonDecode(badBackupProfile),
+        jsonDecode(goodBackupProfile),
+      ]),
+    )).snapshot.subscriptions.single;
+    String nodeId(String name) =>
+        sub.nodes.singleWhere((n) => n.name == name).id;
+    final primaryId = nodeId('Primary');
+    final badBackupId = nodeId('BadBackup');
+    final goodBackupId = nodeId('GoodBackup');
+    await useStub('''
+import json, socket, sys
+listeners = []
+for line in sys.stdin:
+    request = json.loads(line)
+    method = request['method']
+    payload = request.get('payload', {})
+    if method == 'profileHostMappings':
+        if 'geosite:missing' in payload.get('configJSON', ''):
+            print(json.dumps({'success': False, 'error': 'invalid_profile'}), flush=True)
+        else:
+            print(json.dumps({'success': True, 'data': {}}), flush=True)
+        break
+    elif method == 'lookupHost':
+        with open(${jsonEncode(lookups.path)}, 'a') as log:
+            print(payload.get('host', ''), file=log)
+        print(json.dumps({'success': True, 'data': {'addresses': ['127.0.0.1']}}), flush=True)
+        break
+    elif method == 'validateConfig':
+        print(json.dumps({'success': True, 'data': {'valid': True}}), flush=True)
+        break
+    elif method == 'runVPN':
+        config = json.loads(payload['configJSON'])
+        for inbound in config['inbounds']:
+            if inbound['protocol'] in ('socks', 'http'):
+                listener = socket.socket()
+                listener.bind(('127.0.0.1', inbound['port']))
+                listener.listen(32)
+                listeners.append(listener)
+        print(json.dumps({'success': True, 'data': {}}), flush=True)
+        continue
+    elif method == 'stopVPN':
+        for listener in listeners: listener.close()
+        listeners.clear()
+        print(json.dumps({'success': True, 'data': {}}), flush=True)
+        continue
+    else:
+        print(json.dumps({'success': True, 'data': {}}), flush=True)
+        break
+''');
+    await backend.control.selectNode(primaryId);
+    final settings = (await backend.control.tunnelSettings()).copyWith(
+      xrayTunEnabled: true,
+      blockWithoutVPN: true,
+      enforceRoutes: false,
+      useDNSFromJSON: true,
+    );
+    await backend.control.updateTunnelSettings(settings);
+    await backend.control.configureAutomation(
+      AutomationConfiguration(
+        enabled: true,
+        policy: AutomationSelectionPolicy.orderedFallback,
+        subscriptionId: sub.id,
+        nodeIds: [primaryId, badBackupId, goodBackupId],
+        targets: const [
+          AutomationTarget(
+            id: 'probe',
+            url: 'http://127.0.0.1:9/',
+            expectedStatus: 204,
+            expectedBody: '',
+          ),
+        ],
+      ),
+    );
+    await backend.control.connect();
+    expect(await backend.control.state(), 'connected');
+    // Trigger a kill-switch-preserving restart (e.g. toggling sniffing) so
+    // _rememberAddresses runs while connected.
+    await backend.control.updateTunnelSettings(
+      settings.copyWith(sniffingEnabled: !settings.sniffingEnabled),
+    );
+    expect(await backend.control.state(), 'connected');
+    final asked = lookups.existsSync() ? await lookups.readAsLines() : const [];
+    expect(asked, contains('good-backup.elarni.test'));
+    expect(asked, isNot(contains('never-lookup-failed-backup.elarni.test')));
     await backend.control.disconnect();
   });
 

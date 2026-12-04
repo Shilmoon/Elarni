@@ -782,6 +782,16 @@ class AutomationTest {
         )))
         val owners = Automation.ruleSetOwners(config, Automation.coreServers(compiled, listOf("b-bad", "b-good")))
         assertEquals("b-bad", owners["f-bad-helper"])
+        // Two backups sharing one rule set must each retain their own server owner (and IP preference).
+        val sharedConfig = obj(
+            "elarniRuleSets" to obj("sets" to JSONArray(listOf(
+                obj("name" to "s-shared", "members" to JSONArray(listOf("f-v4", "f-v6", "f-helper"))),
+            ))),
+        )
+        val sharedOwners = Automation.ruleSetOwners(sharedConfig, mapOf("f-v4" to "b-v4", "f-v6" to "b-v6"))
+        assertEquals("b-v4", sharedOwners["f-v4"])
+        assertEquals("b-v6", sharedOwners["f-v6"])
+        assertEquals("b-v4", sharedOwners["f-helper"])
         val endpoints = listOf(
             obj("host" to "primary.example", "addressPath" to "/outbounds/0/settings/vnext/0/address"),
             obj("host" to "bad.example", "addressPath" to "/outbounds/1/settings/vnext/0/address"),
