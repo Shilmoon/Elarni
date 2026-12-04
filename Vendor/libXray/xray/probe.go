@@ -37,11 +37,12 @@ type ProbeDiagnostics struct {
 // PingJSONWithPreparation returns only typed, endpoint-free diagnostic fields.
 // The HTTP timeout still measures the original request; cleanup retains ownership.
 // prepare installs platform assets until configuration construction completes.
-func PingJSONWithPreparation(parent context.Context, configJSON string, timeout int, targetURL, proxyURL, method, mode, variant string, prepare func() (func(), error), expected ...*nodep.ExpectedResponse) (delay int64, diagnostic *ProbeDiagnostics, err error) {
+// samples, when not 0, measures as nodep.MeasureContext does and fills delays.
+func PingJSONWithPreparation(parent context.Context, configJSON string, timeout int, targetURL, proxyURL, method, mode, variant string, samples int, prepare func() (func(), error), expected ...*nodep.ExpectedResponse) (delay int64, delays []int64, diagnostic *ProbeDiagnostics, err error) {
 	delay = nodep.PingDelayError
-	diagnostic, err = runProbeCore(parent, configJSON, timeout, targetURL, method, mode, variant, prepare, func(ctx context.Context) error {
+	diagnostic, err = runProbeCore(parent, configJSON, nodep.ProbeLimit(timeout, samples, mode), targetURL, method, mode, variant, prepare, func(ctx context.Context) error {
 		var measured error
-		delay, measured = nodep.MeasureDelayContext(ctx, timeout, targetURL, proxyURL, method, mode, expected...)
+		delay, delays, measured = nodep.MeasureContext(ctx, timeout, targetURL, proxyURL, method, mode, samples, expected...)
 		return measured
 	})
 	return
@@ -52,15 +53,16 @@ func PingJSONWithPreparation(parent context.Context, configJSON string, timeout 
 // A check that ran returns its verdict and no error; err is the core's own failure.
 func TransferJSONWithPreparation(parent context.Context, configJSON string, timeout int, targetURL, proxyURL string, limits nodep.TransferLimits, prepare func() (func(), error)) (result nodep.TransferResult, diagnostic *ProbeDiagnostics, err error) {
 	result = nodep.TransferResult{Verdict: nodep.TransferInconclusive}
-	diagnostic, err = runProbeCore(parent, configJSON, timeout, targetURL, "GET", "default", "", prepare, func(ctx context.Context) error {
+	diagnostic, err = runProbeCore(parent, configJSON, time.Duration(timeout)*time.Second, targetURL, "GET", "default", "", prepare, func(ctx context.Context) error {
 		result = nodep.MeasureTransferContext(ctx, targetURL, proxyURL, limits)
 		return nil
 	})
 	return
 }
 
-// runProbeCore starts a temporary core from configJSON, runs measure through it and closes it.
-func runProbeCore(parent context.Context, configJSON string, timeout int, targetURL, method, mode, variant string, prepare func() (func(), error), measure func(context.Context) error) (diagnostic *ProbeDiagnostics, err error) {
+// runProbeCore starts a temporary core from configJSON, runs measure through it and closes it,
+// all within limit.
+func runProbeCore(parent context.Context, configJSON string, limit time.Duration, targetURL, method, mode, variant string, prepare func() (func(), error), measure func(context.Context) error) (diagnostic *ProbeDiagnostics, err error) {
 	diagnostic = &ProbeDiagnostics{CleanupState: "not_started", Stage: "admission"}
 	if err = share.ValidateClientFileAccess([]byte(configJSON)); err != nil {
 		diagnostic.Code = "invalid_configuration"
@@ -73,7 +75,7 @@ func runProbeCore(parent context.Context, configJSON string, timeout int, target
 		diagnostic.TransportCode = diagnostic.Code
 		return diagnostic, errors.New("invalid_target")
 	}
-	ctx, cancel := context.WithTimeout(parent, time.Duration(timeout)*time.Second)
+	ctx, cancel := context.WithTimeout(parent, limit)
 	ctx, recorder := probe.New(ctx, target.Hostname())
 	defer cancel()
 	defer func() {

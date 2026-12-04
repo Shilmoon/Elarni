@@ -1045,17 +1045,41 @@ void main() {
         ],
       },
       (method, payload) async => throw StateError(method),
-      (operation, payload) => throw StateError(operation),
+      // profileEndpoints as the domain answers for single outbounds.
+      (operation, payload) => switch (operation) {
+        'profileEndpoints' => () {
+          final outbound = catalogList(
+            catalogMap(payload['config'])['outbounds'],
+          ).single;
+          final settings = catalogMap(outbound['settings']);
+          final server = catalogList(
+            settings['vnext'] ?? settings['servers'] ?? [],
+          ).firstOrNull;
+          return {
+            'endpoints': [
+              {
+                'host': settings['address'] ?? server!['address'],
+                'addressPath': '/outbounds/0/settings/address',
+                'streamPath': outbound['streamSettings'] is Map
+                    ? '/outbounds/0/streamSettings'
+                    : null,
+                'physical': true,
+              },
+            ],
+          };
+        }(),
+        _ => throw StateError(operation),
+      },
     );
     final nodes = catalogList(
       catalogList(catalog.snapshot()['subscriptions']).single['nodes'],
     );
-    expect(nodes.map((node) => node['probeKey']), [
-      'shared.example',
-      'shared.example',
-      'address.example',
-      null,
-      'shared.example',
+    expect(nodes.map((node) => node['probeKeys']), [
+      ['192.0.2.1', 'shared.example'],
+      ['192.0.2.2', 'shared.example'],
+      ['address.example'],
+      ['192.0.2.3'],
+      ['192.0.2.4', 'shared.example'],
     ]);
   });
 

@@ -13,26 +13,34 @@ import (
 )
 
 // PingRunningCore checks a target through the running core's routing, the way app
-// traffic goes, without a listener login or a second core.
-func PingRunningCore(ctx context.Context, timeout int, url, method string, expected *nodep.ExpectedResponse) (int64, error) {
-	client, err := runningCoreClient(time.Duration(timeout) * time.Second)
+// traffic goes, without a listener login or a second core. With samples it times that
+// many requests over one connection, as nodep.MeasureContext does; delays are then the
+// samples in order.
+func PingRunningCore(ctx context.Context, timeout int, url, method string, samples int, expected *nodep.ExpectedResponse) (int64, []int64, error) {
+	client, err := runningCoreClient(time.Duration(timeout)*time.Second, samples > 0)
 	if err != nil {
-		return nodep.PingDelayError, err
+		return nodep.PingDelayError, nil, err
 	}
-	return nodep.PingHTTPRequestContext(ctx, client, url, timeout, method, expected)
+	if samples > 0 {
+		defer client.CloseIdleConnections()
+		return nodep.PingHTTPSamplesContext(ctx, client, url, timeout, method, samples, expected)
+	}
+	delay, err := nodep.PingHTTPRequestContext(ctx, client, url, timeout, method, expected)
+	return delay, nil, err
 }
 
 // TransferRunningCore runs a transfer check through the running core's routing, over one connection.
 func TransferRunningCore(ctx context.Context, url string, limits nodep.TransferLimits) (nodep.TransferResult, error) {
-	client, err := runningCoreClient(0)
+	client, err := runningCoreClient(0, false)
 	if err != nil {
 		return nodep.TransferResult{Verdict: nodep.TransferInconclusive, Err: err}, err
 	}
 	return nodep.TransferHTTPRequestContext(ctx, client, url, limits), nil
 }
 
-// runningCoreClient dials through the running core, a new connection for each request.
-func runningCoreClient(timeout time.Duration) (*http.Client, error) {
+// runningCoreClient dials through the running core, a new connection for each request
+// unless keepAlive keeps one between them.
+func runningCoreClient(timeout time.Duration, keepAlive bool) (*http.Client, error) {
 	coreServerMu.Lock()
 	server := coreServer
 	coreServerMu.Unlock()
@@ -41,7 +49,7 @@ func runningCoreClient(timeout time.Duration) (*http.Client, error) {
 	}
 	return &http.Client{
 		Timeout: timeout,
-		Transport: &http.Transport{DisableKeepAlives: true, DialContext: func(ctx context.Context, network, address string) (net.Conn, error) {
+		Transport: &http.Transport{DisableKeepAlives: !keepAlive, DialContext: func(ctx context.Context, network, address string) (net.Conn, error) {
 			destination, err := xnet.ParseDestination(network + ":" + address)
 			if err != nil {
 				return nil, err

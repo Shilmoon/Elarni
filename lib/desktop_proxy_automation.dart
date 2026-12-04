@@ -445,6 +445,20 @@ extension _ProxyAutomation on DesktopProxy {
       },
       forceRestart: true,
       refreshAssets: false,
+      // Each attempt, the first and every backup after a failed one, waits
+      // out 500 ms since the last probe toward its SNI or server (the failed
+      // server's check included); its own check records its start.
+      beforeAttempt: (candidate) async {
+        _checkAutomation(epoch);
+        final keys = candidate.probeLanes(candidate.node(candidate.selected!));
+        final now = _clock.elapsedMilliseconds;
+        final start = _probeSpacing.earliestStart(keys, now);
+        if (start > now) {
+          await Future<void>.delayed(Duration(milliseconds: start - now));
+        }
+        _checkAutomation(epoch);
+        if (_now + 10 > deadline) throw desktopError('deadline');
+      },
       verifyRuntime: (candidate) async {
         await _automaticHealth(candidate);
         _checkAutomation(epoch);
@@ -795,6 +809,8 @@ extension _ProxyAutomation on DesktopProxy {
         final order = (_automationConfig['nodeIDs']! as List).cast<String>();
         final scores = <String, double>{};
         final deadline = _now + 60;
+        // The first server the deadline left unmeasured opens the next round.
+        String? unmeasured;
         for (final id in _automation.round(order, current, _now)) {
           _checkAutomation(epoch);
           // A measurement holds for the config it was taken with.
@@ -805,43 +821,57 @@ extension _ProxyAutomation on DesktopProxy {
             scores[id] = cached;
             continue;
           }
-          if (_now + 5 >= deadline) continue;
+          // The probe's warm-up and samples each keep their timeout; one that
+          // cannot end by the deadline does not start.
+          if (!DesktopAutomation.sampledProbeFits(
+            _now,
+            deadline,
+            _automationProbeSeconds,
+          )) {
+            unmeasured ??= id;
+            continue;
+          }
           // The last measurement yielded; a user change may now own the slot.
           if (_operation != null) return;
           final done = _operation = Completer<void>();
           try {
-            final samples = <int>[];
-            for (var i = 0; i < 3; i++) {
-              _checkAutomation(epoch);
-              if (_now + 5 >= deadline) throw desktopError('deadline');
-              final result = await _ping(
-                {
-                  ...catalogList(_automationConfig['targets']).first,
-                  'nodeId': id,
-                  'protocol': 'proxy',
-                  'method': 'GET',
-                  'mode': 'default',
-                  'timeout': _automationProbeSeconds,
-                },
-                _generation,
-                automatic: true,
-              );
-              samples.add(result['latencyMs']! as int);
-            }
-            samples.sort();
-            _automation.observe(id, true, _russianEntry(id));
-            scores[id] = samples[1].toDouble();
-            _automation.measurements[id] = (
-              score: scores[id]!,
-              at: _now,
-              epoch: epoch,
-              reference: reference,
+            final result = await _ping(
+              {
+                ...catalogList(_automationConfig['targets']).first,
+                'nodeId': id,
+                'protocol': 'proxy',
+                'method': 'GET',
+                'mode': 'default',
+                'samples': DesktopAutomation.roundSamples,
+                'timeout': _automationProbeSeconds,
+              },
+              _generation,
+              automatic: true,
+              deadline: deadline,
             );
+            _checkAutomation(epoch);
+            _automation.observe(id, true, _russianEntry(id));
             _candidateFailures.remove(id);
+            // Warm-up-only replies omit `delays` because they include the handshake
+            // and are not comparable to post-warm-up request samples.
+            final delays = result['delays'];
+            if (delays is List && delays.isNotEmpty) {
+              scores[id] = (result['latencyMs']! as int).toDouble();
+              _automation.measurements[id] = (
+                score: scores[id]!,
+                at: _now,
+                epoch: epoch,
+                reference: reference,
+              );
+            }
           } on PlatformException catch (error) {
             _checkAutomation(epoch);
-            if (error.code != 'deadline')
-              _automation.observe(id, false, _russianEntry(id));
+            // Waiting its turn took the time it needed: it is not a failure.
+            if (error.code == 'deadline') {
+              unmeasured ??= id;
+              continue;
+            }
+            _automation.observe(id, false, _russianEntry(id));
             _automation.cooldown[id] = _now + 60;
             _candidateFailures[id] = error.code;
           } finally {
@@ -849,6 +879,7 @@ extension _ProxyAutomation on DesktopProxy {
             done.complete();
           }
         }
+        if (unmeasured != null) _automation.roundStopped(unmeasured);
         _checkAutomation(epoch);
         chosen = _automation.choose(
           policy,

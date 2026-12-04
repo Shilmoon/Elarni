@@ -56,6 +56,16 @@ class AutomationTest {
         assertTrue("A cooldown ends at its time", "s1" in automation.round(listOf("current", "s1", "s2", "s3"), "current", 60.0))
     }
 
+    @Test fun aRoundCutShortStartsTheNextAtItsFirstUnmeasuredServer() {
+        val automation = ready()
+        val order = (0..11).map { "n$it" }
+        assertEquals(order.take(10), automation.round(order, "n0", 0.0))
+        // The deadline left n4 and the servers after it unmeasured.
+        automation.roundStopped("n4")
+        assertEquals(listOf("n0") + (4..11).map { "n$it" } + "n1", automation.round(order, "n0", 0.0))
+        assertEquals("A round that measured everything moves past it", "n2", automation.round(order, "n0", 0.0)[1])
+    }
+
     @Test fun retriesBackOffThenExhaustTheEpisode() {
         val automation = ready()
         val retries = mutableListOf<Double>()

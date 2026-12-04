@@ -8,6 +8,15 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
 
 - The DTLS library that the core's STUN code brings along is updated to pion/dtls 3.1.14. All
   platforms.
+- **Server tests make fewer connections to one server in a row.** Choosing the fastest server
+  opens one connection per server and times three requests over it instead of three separate
+  tests, and each request still gets the whole test timeout, so a slow server that answers is not
+  dropped. Testing all servers starts tests that share a server name or address at least 0.5 s
+  apart, at most two at a time, also across test batches and failover attempts; the spacing
+  follows the address the device dials (a chain's first hop, each WireGuard peer). Android tries
+  the second test address only when the first fails. A round of tests cut short by its time limit
+  starts the next round at the first server it left untested, and that server does not count as
+  failed.
 - For contributors: the Go checks (`scripts/check-tests go` and `race`) build with `-trimpath`, so
   a new git worktree reuses the Go packages another worktree compiled instead of compiling all of
   `Vendor/` again. Go's build cache keyed each package on its directory before.

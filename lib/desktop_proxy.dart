@@ -272,6 +272,8 @@ final class DesktopProxy {
   bool _automationBusy = false;
   final CatalogMap _candidateFailures = {};
   int _lastAutomaticProbe = -1000;
+  // Automatic probes and failover attempts, by SNI and server address.
+  final _probeSpacing = ProbeSpacing();
   double get _now => _clock.elapsedMilliseconds / 1000;
   CatalogMap get _automationConfig => catalogMap(
     _catalog?.data['automation'] ??

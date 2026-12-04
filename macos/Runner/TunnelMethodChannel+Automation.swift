@@ -524,9 +524,14 @@ extension TunnelMethodChannel {
     }
   }
 
-  nonisolated private static func automaticNativeProbe(_ payload: [String: Any]) async throws -> (delay: Double, diagnostics: [String: Any]) {
+  private typealias NativeProbeResult = (delay: Double, delays: [Double], diagnostics: [String: Any])
+
+  nonisolated private static func automaticNativeProbe(_ payload: [String: Any]) async throws -> NativeProbeResult {
     let id = UUID().uuidString.lowercased()
-    _ = try invokeLibXray(method: "prepareProbe", payload: ["operationId": id, "timeout": 5])
+    // A sampled probe's warm-up and samples keep the timeout each; the operation gets their sum.
+    var prepare: [String: Any] = ["operationId": id, "timeout": 5]
+    if let samples = payload["samples"] as? Int { prepare["samples"] = samples }
+    _ = try invokeLibXray(method: "prepareProbe", payload: prepare)
     defer { _ = try? invokeLibXray(method: "releaseProbe", payload: ["operationId": id]) }
     var request = payload
     request["operationId"] = id
@@ -546,7 +551,8 @@ extension TunnelMethodChannel {
       try Task.checkCancellation()
       guard let delay = response["delay"] as? NSNumber, delay.doubleValue >= 0,
             delay.doubleValue < 5000 else { throw AutomationFailure.endpointFailure }
-      return (delay.doubleValue, sanitizedProbeDiagnostics(response["diagnostics"]) ?? [:])
+      let delays = (response["delays"] as? [NSNumber] ?? []).map(\.doubleValue)
+      return (delay.doubleValue, delays, sanitizedProbeDiagnostics(response["diagnostics"]) ?? [:])
     } onCancel: {
       _ = try? invokeLibXray(method: "cancelProbe", payload: ["operationId": id])
     }
@@ -653,7 +659,7 @@ extension TunnelMethodChannel {
       do {
         try requireAutomationContext(context)
         try requireProbePolicy(subscriptionID: subscriptionStore().subscriptionID(nodeID: context.nodeID))
-        let response: Result<(delay: Double, diagnostics: [String: Any]), Error>
+        let response: Result<NativeProbeResult, Error>
         do {
           response = .success(try await Self.automaticNativeProbe([
             "packetPath": true, "url": target.url, "method": "GET", "mode": "default",
@@ -880,6 +886,19 @@ extension TunnelMethodChannel {
 
   @MainActor
   private func selectAutomatically(current: AutomationContext, healthy: Bool) async throws {
+    let store = try subscriptionStore()
+    let starts = ProbeStartSpacing()
+    func spaceProbe(_ node: String, keys: Set<String>? = nil, deadline: Double, budget: Double) async throws {
+      let keys = keys ?? store.persistedPacingKeys(nodeID: node)
+        ?? (try? store.outbound(nodeID: node)).map { probeKeys(outbound: $0) }
+        ?? store.pacingKeys(nodeID: node)
+      let start = max(automationNow(), starts.earliestStart(keys))
+      guard start + budget <= deadline else { throw AutomationFailure.deadline }
+      if start > automationNow() { try await automationSleep(max(0, start - automationNow())) }
+      try requireAutomationContext(current)
+      guard automationNow() + budget <= deadline else { throw AutomationFailure.deadline }
+      starts.started(keys, at: automationNow())
+    }
     if !healthy {
       // Try the explicitly permitted candidate through the managed provider.
       // No physical-path probe or route exclusion is introduced during outage.
@@ -902,6 +921,7 @@ extension TunnelMethodChannel {
         try requireAutomationContext(current)
         guard automationNow() + 10 <= deadline else { throw AutomationFailure.deadline }
         do {
+          try await spaceProbe(node, deadline: deadline, budget: 10)
           try await replaceAutomatically(automationContext(nodeID: node), previousHealthy: false, checkTransfer: true)
           automation.switched(now: automationNow())
           verifiedHealth = (node, automationNow(), automation.epoch)
@@ -920,7 +940,6 @@ extension TunnelMethodChannel {
       }
       throw AutomationFailure.exhaustedCandidates
     }
-    let store = try subscriptionStore()
     let nodes = automation.round(nodes: automationConfiguration.nodeIDs, current: current.nodeID, now: self.automationNow())
     guard !nodes.isEmpty else { throw AutomationFailure.exhaustedCandidates }
     let deadline = self.automationNow() + 60
@@ -936,17 +955,20 @@ extension TunnelMethodChannel {
       self.commands.invalidateAutomatic()
     }
     defer { roundDeadline.cancel() }
-    // A probe core's configuration for `node`, and the SOCKS port it listens on.
-    func probeConfig(_ node: String) throws -> String {
+    // A probe core's configuration for `node`, and its full hashed pacing lanes (reusing the
+    // already-loaded outbound for legacy records saved before `probeKeys` existed).
+    func probeConfig(_ node: String) throws -> (config: String, keys: Set<String>) {
       let snapshot = try store.routing.runtimeProbeConfiguration(subscriptionID: store.subscriptionID(nodeID: node))
       let outbound = try store.outbound(nodeID: node)
+      let keys = store.pacingKeys(nodeID: node, outbound: outbound)
       let settings = settingsStore.current.applyingIPPreference(try store.ipPreference(nodeID: node))
       var runtime = settings.compilerRuntime
       runtime["httpInboundEnabled"] = false
       runtime["allowLan"] = false
-      return try Self.compilePingConfig(outbound: outbound, socksPort: Self.freePort(),
+      let config = try Self.compilePingConfig(outbound: outbound, socksPort: Self.freePort(),
         routes: snapshot.routes, runtime: runtime, assetDirectory: snapshot.assetDirectory,
         profilePreferredIP: settings.profilePreferredIP)
+      return (config, keys)
     }
     func socksPort(_ config: String) throws -> Int {
       guard let object = try JSONSerialization.jsonObject(with: Data(config.utf8)) as? [String: Any],
@@ -956,9 +978,12 @@ extension TunnelMethodChannel {
       return port
     }
     var scores: [String: Double] = [:]
+    var warmupOnlyPassed = false
+    // The first server the deadline left unmeasured opens the next round.
+    var unmeasured: String?
     for node in nodes {
       try requireAutomationContext(current)
-      guard self.automationNow() + 5 <= deadline else { break }
+      guard self.automationNow() + 5 <= deadline else { unmeasured = unmeasured ?? node; break }
       let candidate: AutomationContext
       do { candidate = try automationContext(nodeID: node) }
       catch { automation.reject(node: node, transient: false, now: self.automationNow()); continue }
@@ -966,51 +991,59 @@ extension TunnelMethodChannel {
         scores[node] = score
         continue
       }
+      // The probe's warm-up and samples keep their timeout each; one that cannot end by the deadline does not start.
+      let budget = AutomationPolicy.probeSeconds(timeout: 5, samples: AutomationPolicy.roundSamples)
+      guard self.automationNow() + budget <= deadline else { unmeasured = unmeasured ?? node; continue }
       // This branch optimizes a verified healthy path. Outage recovery above
       // verifies permitted candidates through managed provider replacement.
-      let config: String
-      do { config = try probeConfig(node) } catch {
+      let prepared: (config: String, keys: Set<String>)
+      do { prepared = try probeConfig(node) } catch {
         automation.reject(node: node, transient: false, now: self.automationNow())
         if case SubscriptionError.keychainFailure = error {
           automationCandidateFailures[node] = AutomationFailure.missingCredentials.rawValue
         } else { automationCandidateFailures[node] = AutomationFailure.invalidConfiguration.rawValue }
         continue
       }
+      let config = prepared.config
       let port = try socksPort(config)
-      var samples: [Double] = []
       do {
-        var sampleFailed = false
-        for _ in 0..<3 {
-          try requireAutomationContext(candidate)
-          guard self.automationNow() + 5 <= deadline else { throw AutomationFailure.deadline }
-          let target = automationConfiguration.targets[0]
-          do {
-            samples.append(try await Self.automaticNativeProbe([
-              "configJSON": config, "proxy": "socks5://127.0.0.1:\(port)",
-              "url": target.url, "method": "GET", "mode": "default",
-              "expectedStatus": target.expectedStatus, "expectedBody": target.expectedBody,
-            ]).delay)
-          } catch is CancellationError { throw CancellationError() }
-          catch AutomationFailure.quarantine { throw AutomationFailure.quarantine }
-          catch { sampleFailed = true }
-        }
         try requireAutomationContext(candidate)
-        automation.observe(node: node, passed: !sampleFailed, russianEntry: russianEntry(node))
-        if sampleFailed { throw AutomationFailure.endpointFailure }
-        automation.record(node: node, reference: candidate.reference, samples: samples, now: self.automationNow())
-        scores[node] = automation.score(node: node, reference: candidate.reference, now: self.automationNow())
+        try await spaceProbe(node, keys: prepared.keys, deadline: deadline, budget: budget)
+        try requireAutomationContext(candidate)
+        let target = automationConfiguration.targets[0]
+        let result = try await Self.automaticNativeProbe([
+          "configJSON": config, "proxy": "socks5://127.0.0.1:\(port)",
+          "url": target.url, "method": "GET", "mode": "default", "samples": AutomationPolicy.roundSamples,
+          "expectedStatus": target.expectedStatus, "expectedBody": target.expectedBody,
+        ])
+        try requireAutomationContext(candidate)
+        automation.observe(node: node, passed: true, russianEntry: russianEntry(node))
+        // Warm-up-only replies omit `delays` (they include handshakes) and are not comparable to
+        // post-warm-up request samples, so do not feed them into persistent-connection scores.
+        if !result.delays.isEmpty {
+          automation.record(node: node, reference: candidate.reference, samples: result.delays, now: self.automationNow())
+          scores[node] = automation.score(node: node, reference: candidate.reference, now: self.automationNow())
+        } else {
+          warmupOnlyPassed = true
+        }
       } catch is CancellationError { throw CancellationError() }
       catch AutomationFailure.quarantine { throw AutomationFailure.quarantine }
+      // Waiting its turn took the time it needed: it is not a failure.
+      catch AutomationFailure.deadline { unmeasured = unmeasured ?? node }
       catch {
+        try requireAutomationContext(candidate)
+        automation.observe(node: node, passed: false, russianEntry: russianEntry(node))
         automation.reject(node: node, transient: true, now: self.automationNow())
         automationCandidateFailures[node] = (error as? AutomationFailure)?.rawValue ?? "probeFailed"
       }
     }
+    if let unmeasured { automation.roundStopped(unmeasured) }
     try requireAutomationContext(current)
     guard self.automationNow() < deadline else { throw AutomationFailure.deadline }
     guard var chosen = automation.choose(policy: automationConfiguration.policy,
       order: automationConfiguration.nodeIDs, current: current.nodeID, scores: scores,
       healthy: healthy, now: self.automationNow()) else {
+      if healthy && scores.isEmpty && warmupOnlyPassed { return }
       if !nodes.isEmpty && nodes.allSatisfy({ automationCandidateFailures[$0] == AutomationFailure.missingCredentials.rawValue }) {
         throw AutomationFailure.missingCredentials
       }
@@ -1021,7 +1054,7 @@ extension TunnelMethodChannel {
     var skipped = false
     while chosen != current.nodeID, !AutomationConfiguration.transferTargets.isEmpty {
       if skipped && automationNow() >= deadline { return }
-      guard let config = try? probeConfig(chosen) else { break }
+      guard let config = (try? probeConfig(chosen))?.config else { break }
       let port = try socksPort(config)
       let verdict = try await Self.automaticTransfer(["configJSON": config, "proxy": "socks5://127.0.0.1:\(port)"])
       try requireAutomationContext(current)

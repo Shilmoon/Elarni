@@ -11,6 +11,7 @@ import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -145,6 +146,7 @@ class Repository(private val app: ElarniApplication) {
             state.eventError?.takeIf { it == state.error || state.eventRefused && state.event != opened }
     }
     private var automation = Automation(JSONObject())
+    private val probeStarts = ProbeStarts()
     /** Only listed apps lost its last installed app while connected, and the connection the user has stays up with no app in
      *  it ([packagesChanged]). Recovery and failover restart that connection as it is, where a Connect refuses it; a Connect,
      *  a Disconnect, the VPN's end or a listed app installed again ends it. */
@@ -333,7 +335,7 @@ class Repository(private val app: ElarniApplication) {
     // "connected" means only that the core runs. Checks the server once after Connect, then each
     // interval while traffic leaves or the last check failed, and says whether it probed. A server that
     // passed traffic and then failed two checks in a row gets a new core, as on desktop; failover has its own path.
-    private fun liveness(catalog: Catalog, generation: Long): Boolean {
+    private suspend fun liveness(catalog: Catalog, generation: Long): Boolean {
         val last = livenessAt
         if (last != null) {
             if (Automation.clock() - last < Automation.livenessInterval) return false
@@ -341,7 +343,10 @@ class Repository(private val app: ElarniApplication) {
         }
         val configured = catalog.data.optJSONObject("automation")?.objects("targets").orEmpty()
         val targets = configured.ifEmpty { Automation.livenessTargets.let { all -> (0 until all.length()).map(all::getJSONObject) } }
-        val ok = targets.any { target -> runCatching { engine.probe(catalog, catalog.selected, target.copy().put("protocol", "activeProxy").put("method", "GET").put("timeout", 5)) }.isSuccess }
+        val keys = catalog.nodeOrNull(catalog.selected)?.let { Catalog.probeKeys(it) }.orEmpty()
+        val ok = spacedProbeAttempt(targets, keys, probeStarts, { android.os.SystemClock.elapsedRealtime() }, checkActive = { check(generation) }) { target ->
+            engine.probe(catalog, catalog.selected, target.copy().put("protocol", "activeProxy").put("method", "GET").put("timeout", 5))
+        }.value != null
         check(generation)
         if (checked(ok) && automation.online && connectionWanted() && !catalog.data.mapObject("automation").optBoolean("enabled")) restartInTunnel(generation)
         return true
@@ -763,19 +768,18 @@ class Repository(private val app: ElarniApplication) {
                 // The actor holds the catalog read-only until all workers join;
                 // Engine copies disposable proxy configurations. Submit one round
                 // at a time so large subscriptions cannot queue catalog copies.
-                // TSPU freezes an SNI after more than 3 near-simultaneous handshakes, so at most two probes share one at a time.
-                val queues = LinkedHashMap<String, ArrayDeque<String>>()
+                // TSPU freezes an SNI after more than 3 near-simultaneous handshakes: at most two probes share an SNI or a
+                // server address at a time, and starts on either are at least 500 ms apart.
                 val scoped = scope.associateBy { it.getString("id") }
                 val epoch = edits
-                ids.forEach { queues.getOrPut(Catalog.probeKey(scoped.getValue(it)) ?: it) { ArrayDeque() }.add(it) }
-                val busy = mutableMapOf<String, Int>(); val keys = mutableMapOf<String, String>()
+                val lanes = ProbeLanes(ids.associateWith { Catalog.probeKeys(scoped.getValue(it)) }.toMutableMap(), probeStarts)
+                val keys = mutableMapOf<String, Set<String>>()
                 var running = 0
                 try {
                     fun submitNext(): Boolean {
-                        val key = queues.keys.firstOrNull { (busy[it] ?: 0) < 2 } ?: return false
-                        val waiting = queues.getValue(key); val nodeID = waiting.removeFirst(); val options = probing.copy()
-                        if (waiting.isEmpty()) queues.remove(key)
-                        busy[key] = (busy[key] ?: 0) + 1; keys[nodeID] = key; running++
+                        val (nodeID, used) = lanes.next(android.os.SystemClock.elapsedRealtime()) ?: return false
+                        val options = probing.copy()
+                        keys[nodeID] = used; running++
                         completed.submit(java.util.concurrent.Callable {
                             check(generation)
                             val result = try { engine.probe(catalog, nodeID, options, epoch) }
@@ -785,20 +789,18 @@ class Repository(private val app: ElarniApplication) {
                         })
                         return true
                     }
-                    // A cancel misses a test still being set up, so the wait checks for it; the finally block below stops what started since.
-                    fun nextCompletion(): java.util.concurrent.Future<JSONObject> {
-                        while (true) { completed.poll(250, TimeUnit.MILLISECONDS)?.let { return it }; check(generation) }
-                    }
-                    while (running < 32 && submitNext()) { }
-                    repeat(ids.size) {
-                        val completion = nextCompletion()
+                    // A cancel misses a test still being set up, so the wait checks for it; the finally block below stops what
+                    // started since. The wait also ends when a held start may go.
+                    while (results.size < ids.size) {
                         check(generation)
+                        while (running < 32 && submitNext()) { }
+                        val untilReady = if (running < 32) lanes.nextDelay(android.os.SystemClock.elapsedRealtime()) else null
+                        val completion = completed.poll(untilReady?.coerceIn(1, 250) ?: 250, TimeUnit.MILLISECONDS) ?: continue
                         val result = completion.get()
                         check(generation); results.add(result)
                         val nodeID = result.getString("nodeId")
                         mutable.update { if (trace) it.copy(exits = it.exits + (nodeID to result)) else it.copy(pings = it.pings + (nodeID to result)) }
-                        keys[nodeID]?.let { busy[it] = busy.getValue(it) - 1 }; running--
-                        while (running < 32 && submitNext()) { }
+                        lanes.finish(keys.remove(nodeID).orEmpty()); running--
                     }
                 } finally {
                     workers.shutdownNow()
@@ -1197,8 +1199,12 @@ class Repository(private val app: ElarniApplication) {
                     automation.healthDue(time, mutable.value.liveness == "ok") { uplinkGrew() }) {
                     // A server whose transfers stalled twice in a row fails the check whatever its small probes do.
                     val stalled = transfer.confirmed
-                    // As on desktop and macOS, one passing target keeps the server.
-                    healthy = !stalled && targets.any { target -> runCatching { engine.probe(catalog, catalog.selected, target.copy().put("protocol", "activeProxy").put("method", "GET").put("timeout", 5)) }.isSuccess }
+                    // As on desktop and macOS, one passing target keeps the server; route through probeStarts so an
+                    // immediately following round probe waits out the 500 ms gap on the selected server's lanes.
+                    val selectedKeys = catalog.nodeOrNull(catalog.selected)?.let { Catalog.probeKeys(it) }.orEmpty()
+                    healthy = !stalled && spacedProbeAttempt(targets, selectedKeys, probeStarts, { android.os.SystemClock.elapsedRealtime() }, checkActive = { check(generation) }) { target ->
+                        engine.probe(catalog, catalog.selected, target.copy().put("protocol", "activeProxy").put("method", "GET").put("timeout", 5))
+                    }.value != null
                     check(generation)
                     if (!stalled) checked(healthy)
                     val russian = config.strings("russianEntryNodeIDs").toSet()
@@ -1212,20 +1218,26 @@ class Repository(private val app: ElarniApplication) {
                             ids.filter { id -> runCatching { Automation.tcp443(catalog.node(id).mapObject("config")) }.getOrDefault(false) }.toSet(), russian) }
                         // As on the other platforms the round ends 60 s after it began: it runs inside the tick, which holds the lock.
                         val deadline = Automation.clock() + 60
+                        // The first server the deadline left unmeasured opens the next round.
+                        var unmeasured: String? = null
                         for (id in automation.round(order, catalog.selected, time)) {
                             check(generation)
-                            if (Automation.clock() + 5 > deadline) break
-                            // Like the health check, a candidate qualifies on the targets that answer.
-                            var cut = false
-                            val values = targets.mapNotNull { target ->
-                                if (cut || Automation.clock() + 5 > deadline) { cut = true; null }
-                                else runCatching { engine.probe(catalog, id, target.copy().put("protocol", "proxy").put("method", "GET").put("timeout", 5)).getDouble("latencyMs") }.getOrNull()
+                            if (Automation.clock() + 5 > deadline) { unmeasured = unmeasured ?: id; break }
+                            // Like the health check, a candidate qualifies on a target that answers; the second target is
+                            // tried only when the first fails, as each costs a handshake. Starts toward one SNI or server
+                            // address are at least 500 ms apart, and a probe starts only when its 5 s fit the round.
+                            val keys = catalog.nodeOrNull(id)?.let { Catalog.probeKeys(it) }.orEmpty()
+                            val attempt = spacedProbeAttempt(targets, keys, probeStarts, { android.os.SystemClock.elapsedRealtime() },
+                                deadline = deadline, budget = 5, checkActive = { check(generation) }) { target ->
+                                engine.probe(catalog, id, target.copy().put("protocol", "proxy").put("method", "GET").put("timeout", 5), deadline = deadline).getDouble("latencyMs")
                             }
-                            // One the deadline left unmeasured waits out the cooldown without counting as a failure.
-                            if (cut && values.isEmpty()) { automation.cooldown[id] = time + 60; continue }
-                            automation.observe(id, values.isNotEmpty(), id in russian)
-                            if (values.isEmpty()) automation.cooldown[id] = time + 60 else scores[id] = values.average()
+                            // One the deadline left unmeasured is no failure: the next round starts with it.
+                            if (attempt.cut && attempt.value == null) { unmeasured = unmeasured ?: id; continue }
+                            val score = attempt.value
+                            automation.observe(id, score != null, id in russian)
+                            if (score == null) automation.cooldown[id] = time + 60 else scores[id] = score
                         }
+                        unmeasured?.let(automation::roundStopped)
                         var chosen = automation.choose(config.string("policy"), order, catalog.selected, scores, healthy, time)
                         // The server about to replace this one must pass transfers too; one that stalls is skipped. The next
                         // winner, unchecked past the deadline, does not replace the selected server.

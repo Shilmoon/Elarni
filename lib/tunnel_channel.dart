@@ -1815,7 +1815,7 @@ final class SubscriptionNode {
     this.configurationRevision,
     this.lastSuccessAt,
     this.lastSuccessCurrent = false,
-    this.probeKey,
+    this.probeKeys = const {},
   });
 
   factory SubscriptionNode.fromMap(Map<String, Object?> value) =>
@@ -1832,7 +1832,10 @@ final class SubscriptionNode {
         configurationRevision: value['configurationRevision'] as String?,
         lastSuccessAt: (value['lastSuccessAt'] as num?)?.toDouble(),
         lastSuccessCurrent: value['lastSuccessCurrent'] == true,
-        probeKey: value['probeKey'] as String?,
+        probeKeys: {
+          for (final key in value['probeKeys'] as List? ?? const [])
+            if (key is String) key,
+        },
         groups: (value['groups'] as List<Object?>? ?? const [])
             .map(
               (item) => ProfileGroupChoice.fromMap(
@@ -1854,8 +1857,9 @@ final class SubscriptionNode {
   final bool favorite, lastSuccessCurrent;
   final String? configurationRevision;
   final double? lastSuccessAt;
-  // The SNI a probe's handshake names, else its server address.
-  final String? probeKey;
+  // The hosts a probe dials and the SNI its handshake names: tests that
+  // share one are spaced (hashed on Apple platforms).
+  final Set<String> probeKeys;
   String get revision => configurationRevision ?? id;
   bool get isVPN => format != 'telegram';
 }

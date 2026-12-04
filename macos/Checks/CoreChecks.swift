@@ -767,11 +767,35 @@ struct CoreChecks {
       }
     }
 
+    try check("a sampled probe keeps the timeout for its warm-up and each sample") {
+      // Three probes of a candidate gave each request its own timeout; one probe now times
+      // the round's samples after a warm-up, and a round starts it only when all of them fit.
+      try expect(AutomationPolicy.roundSamples == 3, "round sample count")
+      try expect(AutomationPolicy.probeSeconds(timeout: 5, samples: 0) == 5, "a single probe's time")
+      try expect(AutomationPolicy.probeSeconds(timeout: 5, samples: 3) == 20, "a sampled probe got one timeout for all its requests")
+      try expect(AutomationPolicy.probeFits(now: 39.5, deadline: 60, timeout: 5, samples: 3), "a probe with slack did not fit")
+      try expect(!AutomationPolicy.probeFits(now: 40.0, deadline: 60, timeout: 5, samples: 3), "a probe past the deadline still fit")
+      try expect(AutomationPolicy.probeFits(now: 100, deadline: nil, timeout: 5, samples: 3), "an unbounded probe did not fit")
+    }
+
+    try check("a round cut short starts the next one at its first unmeasured server") {
+      var policy = AutomationPolicy()
+      let nodes = (0..<12).map { "n\($0)" }
+      try expect(policy.round(nodes: nodes, current: "n0", now: 0) == Array(nodes.prefix(10)), "first round")
+      // The deadline left n4 and the servers after it unmeasured.
+      policy.roundStopped("n4")
+      try expect(policy.round(nodes: nodes, current: "n0", now: 0) == ["n0"] + Array(nodes[4...]) + ["n1"],
+        "the next round skipped the servers the deadline left unmeasured")
+      try expect(policy.round(nodes: nodes, current: "n0", now: 0)[1] == "n2", "a full round did not move past itself")
+    }
+
     try check("automation invalidates stale measurements without renewing interrupted budget") {
       var policy = AutomationPolicy()
       policy.pathChanged("wifi", available: true, now: 0)
       policy.record(node: "a", reference: "r1", samples: [30, 10, 20], now: 1)
       try expect(policy.score(node: "a", reference: "r1", now: 2) == 20, "median score")
+      policy.record(node: "closed", reference: "r1", samples: [24], now: 1)
+      try expect(policy.score(node: "closed", reference: "r1", now: 2) == 24, "a server that closes after one request lost its score")
       try expect(policy.score(node: "a", reference: "r2", now: 2) == nil && policy.score(node: "a", reference: "r1", now: 301) == nil, "stale measurement accepted")
       let due = policy.scheduleRetry(now: 2, jitter: 0)
       let epoch = policy.epoch

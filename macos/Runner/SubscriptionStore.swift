@@ -785,6 +785,28 @@ final class SubscriptionStore {
     return node.ipPreference
   }
 
+  /// The server's persisted hashed pacing lanes, with no Keychain read; `nil` for legacy records saved
+  /// before `probeKeys` existed (so callers that already loaded the outbound can derive full lanes).
+  func persistedPacingKeys(nodeID: String) -> Set<String>? {
+    guard let node = catalog.subscriptions.lazy.flatMap(\.nodes).first(where: { $0.id == nodeID }) else { return nil }
+    if node.format == "telegram" { return [] }
+    return node.probeKeys.map(Set.init)
+  }
+
+  /// The server's persisted hashed pacing lanes, with no Keychain read; falls back to legacy `probeKey`
+  /// when saved before `probeKeys`, or empty when absent or Telegram.
+  func pacingKeys(nodeID: String) -> Set<String> {
+    guard let node = catalog.subscriptions.lazy.flatMap(\.nodes).first(where: { $0.id == nodeID }),
+          node.format != "telegram" else { return [] }
+    return Set(node.pacingKeys)
+  }
+
+  /// Full hashed pacing lanes for `nodeID`, using persisted `probeKeys` when present (zero Keychain
+  /// reads) and deriving from the already-loaded `outbound` only for legacy records saved before `probeKeys`.
+  func pacingKeys(nodeID: String, outbound: [String: Any]) -> Set<String> {
+    persistedPacingKeys(nodeID: nodeID) ?? probeKeys(outbound: outbound)
+  }
+
   func beginSelectionPublication() throws {
     guard transaction == nil, !publicationRecoveryRequired, !runtimeReconciliationRequired else {
       throw SubscriptionError.invalidState
@@ -1281,7 +1303,7 @@ final class SubscriptionStore {
           transport: node.transport, security: node.security, outboundRef: ref, format: node.format,
           groups: node.groups, groupOverrides: raw["groupOverrides"] as? [String: String],
           ipPreference: raw["ipPreference"] as? String, favorite: raw["favorite"] as? Bool == true ? true : nil,
-          manualName: provider == nil ? nil : node.name, probeKey: probeKey(outbound: node.outbound))
+          manualName: provider == nil ? nil : node.name, probeKeys: probeKeys(outbound: node.outbound).sorted())
       }
     }
     do {
@@ -1493,7 +1515,7 @@ final class SubscriptionStore {
           lastSuccessAt: previous?.lastSuccessAt,
           lastSuccessRevision: previous?.lastSuccessRevision,
           lastSuccessSession: previous?.lastSuccessSession,
-          probeKey: probeKey(outbound: parsedNode.outbound),
+          probeKeys: probeKeys(outbound: parsedNode.outbound).sorted(),
           feedIndex: position
         ))
       }
@@ -1802,7 +1824,7 @@ final class SubscriptionStore {
       lastSuccessAt: old.lastSuccessAt,
       lastSuccessRevision: old.lastSuccessRevision,
       lastSuccessSession: old.lastSuccessSession,
-      probeKey: probeKey(outbound: edit.outbound),
+      probeKeys: probeKeys(outbound: edit.outbound).sorted(),
       feedIndex: old.feedIndex
     )
     record.retiredSecretRefs = (record.retiredSecretRefs ?? []) + [old.outboundRef]
@@ -1941,7 +1963,8 @@ final class SubscriptionStore {
           "configurationRevision": revision ?? "unavailable",
           "lastSuccessAt": node.lastSuccessAt?.timeIntervalSince1970 ?? NSNull(),
           "lastSuccessCurrent": node.lastSuccessRevision != nil && node.lastSuccessRevision == revision,
-          "probeKey": node.probeKey as Any? ?? NSNull(),
+          // Computed where the server's profile was at hand; older records name only their SNI.
+          "probeKeys": node.pacingKeys,
         ] as [String: Any]
       },
     ]
@@ -2265,11 +2288,15 @@ private struct SubscriptionNode: Codable {
   var lastSuccessAt: Date? = nil
   var lastSuccessRevision: String? = nil
   var lastSuccessSession: String? = nil
-  /// The SNI its probes send; nil for records saved before 0.3.7 until their next refresh.
+  /// The SNI its probes send, in records saved before `probeKeys`; read until their next refresh.
   var probeKey: String? = nil
+  /// Its probes' lanes (`probeKeys(outbound:)`, hashed): computed at import, refresh and edit, so a
+  /// snapshot reads no Keychain item. Nil in records saved before it until their next refresh.
+  var probeKeys: [String]? = nil
   /// Its place in the feed it came from, the order the next refresh pairs in; nil until a refresh.
   var feedIndex: Int? = nil
   var displayName: String { manualName ?? name }
+  var pacingKeys: [String] { probeKeys ?? probeKey.map { [probeFingerprint($0)] } ?? [] }
 }
 
 struct ProfileGroupSelection: Codable {

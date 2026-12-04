@@ -179,6 +179,16 @@ struct ProbeDiagnostic {
 
 // Pure policy. All scheduling uses monotonic seconds supplied by the owning app.
 struct AutomationPolicy {
+  /// A lowest-latency round times this many samples over one probe's connection, after a warm-up request.
+  static let roundSamples = 3
+  /// How long a probe of `samples` requests may take: its warm-up and each sample keep `timeout` seconds
+  /// each, as separate probes did.
+  static func probeSeconds(timeout: Int, samples: Int) -> Double { Double(timeout * (max(samples, 0) + 1)) }
+  /// Whether a probe of `timeout` and `samples` still fits before `deadline` at `now`.
+  static func probeFits(now: Double, deadline: Double?, timeout: Int, samples: Int) -> Bool {
+    deadline.map { now + probeSeconds(timeout: timeout, samples: samples) < $0 } ?? true
+  }
+
   struct Episode: Codable {
     var schemaVersion = 1
     var attempts = 0
@@ -191,8 +201,8 @@ struct AutomationPolicy {
     let epoch: UInt64
     let reference: String
     var median: Double? {
-      guard samples.count == 3, samples.allSatisfy({ $0.isFinite && $0 >= 0 }) else { return nil }
-      return samples.sorted()[1]
+      guard (1...3).contains(samples.count), samples.allSatisfy({ $0.isFinite && $0 >= 0 }) else { return nil }
+      return samples.sorted()[(samples.count - 1) / 2]
     }
   }
 
@@ -215,6 +225,8 @@ struct AutomationPolicy {
   private(set) var exhaustions = 0
   private(set) var unattendedRearmAt: Double?
   private var rotation = 0
+  // The first server a deadline left unmeasured: the next round starts with it.
+  private var resumeAt: String?
   // Mobile whitelists pass Russian addresses only: set when a Russian-entry
   // server passes after two foreign-entry ones failed, cleared by a foreign pass.
   private(set) var whitelist = false
@@ -245,6 +257,7 @@ struct AutomationPolicy {
       cooldown.removeAll()
       invalid.removeAll()
       rotation = 0
+      resumeAt = nil
       lastSwitch = nil
       lastOptimization = nil
     }
@@ -398,13 +411,19 @@ struct AutomationPolicy {
   mutating func round(nodes: [String], current: String?, now: Double) -> [String] {
     let eligible = nodes.filter { !invalid.contains($0) && (cooldown[$0] ?? 0) <= now }
     let rest = eligible.filter { $0 != current }
-    let offset = rest.isEmpty ? 0 : rotation % rest.count
+    let resume = resumeAt.flatMap { rest.firstIndex(of: $0) }
+    resumeAt = nil
+    let offset = rest.isEmpty ? 0 : resume ?? rotation % rest.count
     let ordered = Array(rest.dropFirst(offset)) + Array(rest.prefix(offset))
     let first = current.flatMap { eligible.contains($0) ? [$0] : nil } ?? []
     let result = Array((first + ordered).prefix(10))
     if !rest.isEmpty { rotation = (offset + max(0, result.count - first.count)) % rest.count }
     return result
   }
+
+  /// The last round ended before measuring `id`: the next starts with it, so servers after a
+  /// deadline's cut are not left out round after round.
+  mutating func roundStopped(_ id: String) { resumeAt = id }
 
   /// DPI cuts UDP transports and unusual ports first; TCP 443 looks like HTTPS.
   static func tcp443(_ outbound: [String: Any]) -> Bool {

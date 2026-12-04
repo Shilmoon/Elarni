@@ -369,13 +369,15 @@ void main() {
     target = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
     target.listen((request) async {
       targetRequests++;
-      request.response.persistentConnection = false;
+      // Keep the connection open when the client asks for keep-alive (sampled
+      // probes time their samples over one connection); clients that send
+      // Connection: close still close it.
       // As Cloudflare's trace, which Check exit reads.
-      request.response.write(
-        request.uri.path == '/cdn-cgi/trace'
-            ? 'fl=29f\nh=cp.cloudflare.com\nip=203.0.113.7\ncolo=FRA\nloc=DE\n'
-            : body,
-      );
+      final text = request.uri.path == '/cdn-cgi/trace'
+          ? 'fl=29f\nh=cp.cloudflare.com\nip=203.0.113.7\ncolo=FRA\nloc=DE\n'
+          : body;
+      request.response.contentLength = utf8.encode(text).length;
+      request.response.write(text);
       await request.response.close();
     });
     final port = await freePort();
@@ -6027,10 +6029,10 @@ if tunnel: note('closed')
         expect((await backend.control.runtimeMetrics())['liveness'], 'ok');
         await Future<void>.delayed(const Duration(seconds: 1));
         // The connection itself opens only when traffic passes; automation adds a
-        // health check and three sequential samples per candidate.
+        // health check and one connection carrying three samples per candidate.
         expect(
           handshakes,
-          hasLength(lessThanOrEqualTo(lowestLatency ? 2 + 3 * 3 : 1)),
+          hasLength(lessThanOrEqualTo(lowestLatency ? 2 + 3 : 1)),
         );
         // TSPU counts handshakes under ~50 ms apart; never three in one window.
         for (var i = 2; i < handshakes.length; i++)

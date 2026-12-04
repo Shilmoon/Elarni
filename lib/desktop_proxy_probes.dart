@@ -49,6 +49,9 @@ extension _ProxyProbes on DesktopProxy {
     int generation, {
     DesktopCatalog? usingCatalog,
     bool automatic = false,
+    // A round's end (in [_now] seconds): a probe that no longer fits by
+    // then is not sent and fails with "deadline".
+    double? deadline,
   }) async {
     final catalog = usingCatalog ?? _catalog!;
     final protocol = args['protocol']! as String;
@@ -56,27 +59,53 @@ extension _ProxyProbes on DesktopProxy {
     if (id is! String || catalog.node(id)['format'] != 'xrayProfile')
       throw desktopError('invalid_profile');
     final timeout = args['timeout']! as int;
+    // A sampled probe's warm-up and each sample keep the timeout; the core
+    // bounds the whole probe by their sum.
+    final budget = DesktopAutomation.probeSeconds(
+      timeout,
+      args['samples'] as int? ?? 0,
+    );
+    final active =
+        _state == 'connected' &&
+        id == catalog.selected &&
+        {'proxy', 'activeProxy'}.contains(protocol);
+    void fits() {
+      if (deadline != null && _now + budget > deadline)
+        throw desktopError('deadline');
+    }
+
     if (automatic) {
       // TSPU freezes an SNI after more than 3 handshakes under ~50 ms apart.
       // A near server's probe can end sooner, so starts 50 ms apart keep any
       // 50 ms window to two even when one dial takes up to 50 ms longer than
       // the next (40 ms let two handshakes 46 ms apart through on loaded CI).
-      final wait = _lastAutomaticProbe + 50 - _clock.elapsedMilliseconds;
-      if (wait > 0) await Future<void>.delayed(Duration(milliseconds: wait));
-      _lastAutomaticProbe = _clock.elapsedMilliseconds;
+      // Starts toward one SNI or server, the selected one's checks included,
+      // are 500 ms apart.
+      final lanes = catalog.probeLanes(catalog.node(id));
+      for (;;) {
+        _checkGeneration(generation);
+        final now = _clock.elapsedMilliseconds;
+        final nextStart = max(
+          _lastAutomaticProbe + 50,
+          _probeSpacing.earliestStart(lanes, now),
+        );
+        if (nextStart <= now) {
+          fits();
+          _lastAutomaticProbe = now;
+          _probeSpacing.started(lanes, now);
+          break;
+        }
+        await Future<void>.delayed(Duration(milliseconds: nextStart - now));
+      }
     }
     final clock = Stopwatch()..start();
     Duration timeLeft() {
       _checkGeneration(generation);
-      final remaining = Duration(seconds: timeout) - clock.elapsed;
+      final remaining = Duration(seconds: budget) - clock.elapsed;
       if (remaining <= Duration.zero) throw desktopError('ping_failed');
       return remaining;
     }
 
-    final active =
-        _state == 'connected' &&
-        id == catalog.selected &&
-        {'proxy', 'activeProxy'}.contains(protocol);
     // Xray's userspace ICMP echo does not measure the remote endpoint.
     if (protocol == 'icmp' &&
         _state == 'connected' &&
@@ -89,6 +118,7 @@ extension _ProxyProbes on DesktopProxy {
     try {
       int latency;
       Object? exit, verdict, transferBytes;
+      List<int>? delays;
       if (protocol == 'tcp' || protocol == 'icmp') {
         final (:endpoint, :mapping) = await _probeTarget(catalog, id);
         if (protocol == 'tcp' && endpoint['supportsTcpProbe'] != true) {
@@ -144,6 +174,7 @@ extension _ProxyProbes on DesktopProxy {
                     ])
             key: args[key],
           if (args['trace'] == true) 'trace': true,
+          if (args['samples'] case final int samples) 'samples': samples,
           if (transfer) 'transfer': true,
         };
         // Only-listed mode sends the probe process direct, so it uses the proxy listener.
@@ -200,18 +231,24 @@ extension _ProxyProbes on DesktopProxy {
           payload['proxy'] = 'socks5://$username:$password@127.0.0.1:$port';
         }
         _checkGeneration(generation);
+        // Pacing, the port and the config took their time.
+        fits();
         // Automatic probes keep their whole timeout for the core, which ends
         // them itself; the margin only bounds a hung core.
         final response = await _native(
           'ping',
           payload,
-          timeout: automatic ? Duration(seconds: timeout + 5) : timeLeft(),
+          timeout: automatic ? Duration(seconds: budget + 5) : timeLeft(),
         );
         latency = response['delay']! as int;
         if (latency < 0) throw desktopError('ping_failed');
         exit = response['exit'];
         verdict = response['verdict'];
         transferBytes = response['transferBytes'];
+        final rawDelays = response['delays'];
+        if (rawDelays is List) {
+          delays = rawDelays.whereType<num>().map((v) => v.toInt()).toList();
+        }
         if (transfer && verdict is! String) throw desktopError('ping_failed');
       }
       _checkGeneration(generation);
@@ -226,10 +263,11 @@ extension _ProxyProbes on DesktopProxy {
         'exit': ?exit,
         'verdict': ?verdict,
         'transferBytes': ?transferBytes,
+        if (delays != null && delays.isNotEmpty) 'delays': delays,
       };
     } on Object catch (error) {
       if (error is PlatformException &&
-          error.code == 'unsupported_ping_method') {
+          {'unsupported_ping_method', 'deadline'}.contains(error.code)) {
         _checkGeneration(generation);
         rethrow;
       }

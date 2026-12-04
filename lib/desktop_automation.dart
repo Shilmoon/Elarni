@@ -195,6 +195,20 @@ final class DesktopAutomation {
 
   static const recheckSeconds = 10;
 
+  /// A lowest-latency round times this many samples over one probe's
+  /// connection, after a warm-up request.
+  static const roundSamples = 3;
+
+  /// How long a probe of [samples] requests may take: its warm-up and each
+  /// sample keep [timeout] seconds each, as separate probes did.
+  static int probeSeconds(int timeout, int samples) =>
+      timeout * (max(samples, 0) + 1);
+
+  /// Whether a round's sampled probe of [timeout] started at [now] can end
+  /// by [deadline].
+  static bool sampledProbeFits(double now, double deadline, int timeout) =>
+      now + probeSeconds(timeout, roundSamples) <= deadline;
+
   // True when this failed check fails over: the third in a row, or a retry's.
   // The next check comes sooner than after a pass, so a dead server is left
   // within about 50 s of its first failed check, not 90 s.
@@ -248,7 +262,13 @@ final class DesktopAutomation {
   List<String> round(List<String> nodes, String? current, double now) {
     final eligible = nodes.where((id) => (cooldown[id] ?? 0) <= now).toList();
     final rest = eligible.where((id) => id != current).toList();
-    final offset = rest.isEmpty ? 0 : rotation % rest.length;
+    final resume = _resumeAt == null ? -1 : rest.indexOf(_resumeAt!);
+    _resumeAt = null;
+    final offset = rest.isEmpty
+        ? 0
+        : resume >= 0
+        ? resume
+        : rotation % rest.length;
     final result = [
       if (eligible.contains(current)) current!,
       ...rest.skip(offset),
@@ -259,6 +279,12 @@ final class DesktopAutomation {
           (offset + result.where((id) => id != current).length) % rest.length;
     return result;
   }
+
+  String? _resumeAt;
+
+  /// The last round ended before measuring [id]: the next starts with it, so
+  /// servers after a deadline's cut are not left out round after round.
+  void roundStopped(String id) => _resumeAt = id;
 
   // DPI cuts UDP transports and unusual ports first; TCP 443 looks like HTTPS.
   static bool tcp443(CatalogMap config) {
@@ -362,5 +388,27 @@ final class DesktopAutomation {
         return current;
     }
     return best;
+  }
+}
+
+/// Starts toward one SNI or server address at least 500 ms apart: TSPU freezes
+/// an SNI after more than 3 near-simultaneous handshakes. Times are
+/// milliseconds of a monotonic clock.
+final class ProbeSpacing {
+  static const gap = 500;
+  final _starts = <String, int>{};
+
+  int earliestStart(Set<String> keys, int now) {
+    _starts.removeWhere((_, start) => now - start >= gap);
+    return keys.fold(
+      now,
+      (latest, key) => max(latest, (_starts[key] ?? now - gap) + gap),
+    );
+  }
+
+  void started(Set<String> keys, int now) {
+    for (final key in keys) {
+      _starts[key] = now;
+    }
   }
 }

@@ -256,8 +256,10 @@ class Engine(private val app: ElarniApplication, private val assets: RoutingAsse
         if (keep) synchronized(probeTargets) { if (probeEpoch == epoch) probeTargets[id] = target }
         return target
     }
-    /** [epoch] counts the catalog's changes; with it a direct test reuses what the last one learned about the server. */
-    fun probe(catalog: Catalog, id: String, args: JSONObject, epoch: Long? = null): JSONObject {
+    /** [epoch] counts the catalog's changes; with it a direct test reuses what the last one learned about the server.
+     *  With [deadline] (in [clock] seconds), a probe whose timeout no longer fits after preparation throws `deadline`
+     *  before dispatching to the native core. */
+    fun probe(catalog: Catalog, id: String, args: JSONObject, epoch: Long? = null, deadline: Double? = null, clock: () -> Double = Automation::clock): JSONObject {
         val method = args.string("protocol", "proxy")
         if (method !in listOf("tcp", "icmp", "proxy", "activeProxy")) throw AppFailure("unsupported_ping_method")
         val timeout = args.optInt("timeout", 5)
@@ -311,6 +313,7 @@ class Engine(private val app: ElarniApplication, private val assets: RoutingAsse
                     request.put("configJSON", prepare(probe, id, auth).toString()).put("proxy", "socks5://${auth.getString("username")}:${auth.getString("password")}@127.0.0.1:$port")
                         .put("androidAssetDirectory", assets.directory(catalog.routeFor(id)?.string("assetRevision") ?: ""))
                 }
+                if (deadline != null && clock() + timeout > deadline) throw AppFailure("deadline")
                 val reply = Native.cancellable("ping", request)
                 delay = reply.getLong("delay")
                 if (delay < 0) throw AppFailure("ping_failed")

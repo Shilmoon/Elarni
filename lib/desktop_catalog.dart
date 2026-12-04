@@ -807,34 +807,107 @@ final class DesktopCatalog {
       'security': quic
           ? 'TLS'
           : display(stream['security']) ?? (wireguard ? 'encrypted' : 'none'),
-      'probeKey': _probeKey(outbounds),
+      'probeKeys': probeLanes(node).toList()..sort(),
     };
   }
 
-  // The SNI a probe's handshake sends: bulk tests run at most two probes per
-  // SNI, as TSPU counts handshakes per SNI. TLS without a name sends the address;
-  // ShadowQUIC keeps its name in its own settings.
-  static String? _probeKey(List<CatalogMap> outbounds) {
-    Object? field(Object? map, String key) => map is Map ? map[key] : null;
-    for (final outbound in outbounds) {
-      final stream = outbound['streamSettings'],
-          settings = outbound['settings'];
-      final servers = field(settings, 'vnext') ?? field(settings, 'servers');
-      final key =
-          field(field(stream, 'realitySettings'), 'serverName') ??
-          field(field(stream, 'tlsSettings'), 'serverName') ??
-          (outbound['protocol'] == 'shadowquic'
-              ? field(settings, 'serverName')
-              : null) ??
-          (!{'tls', 'reality'}.contains(field(stream, 'security'))
-              ? null
-              : field(settings, 'address') ??
-                    (servers is List && servers.isNotEmpty
-                        ? field(servers.first, 'address')
-                        : null));
-      if (key is String && key.isNotEmpty) return key.toLowerCase();
+  /// The lanes a probe of [node] uses: the hosts the device dials (the
+  /// physical endpoints profileEndpoints names: a chain's first hop, each
+  /// WireGuard peer, never an interface address) and the SNI their handshakes
+  /// send. TSPU counts handshakes per SNI and per server, so tests that share
+  /// a lane start at least 500 ms apart and at most two run at a time.
+  Set<String> probeLanes(CatalogMap node) {
+    final config = node['config'];
+    if (config is! Map) return const {};
+    return _probeLanes[config] ??= () {
+      try {
+        return probeLanesOf(
+          catalogList(config['outbounds']),
+          catalogList(
+            domain('profileEndpoints', {
+              'config': catalogMap(config),
+            })['endpoints'],
+          ),
+        );
+      } on Object {
+        // A profile the domain rejects is not probed either.
+        return const <String>{};
+      }
+    }();
+  }
+
+  // Snapshots ask for every server's lanes; a server's config map is replaced
+  // whenever it changes.
+  static final _probeLanes = Expando<Set<String>>();
+
+  /// [probeLanes] for [endpoints] as profileEndpoints returns them for
+  /// [outbounds].
+  static Set<String> probeLanesOf(
+    List<CatalogMap> outbounds,
+    List<CatalogMap> endpoints,
+  ) {
+    final lanes = <String>{};
+    final root = {'outbounds': outbounds};
+    for (final endpoint in endpoints) {
+      final host = endpoint['host'];
+      if (endpoint['physical'] != true || host is! String || host.isEmpty)
+        continue;
+      lanes.add(host.toLowerCase());
+      for (final address in endpoint['addresses'] as List? ?? const []) {
+        if (address is String && address.isNotEmpty) {
+          lanes.add(address.toLowerCase());
+        }
+      }
+      final streamPath = endpoint['streamPath'];
+      final stream = streamPath is String && streamPath.isNotEmpty
+          ? _jsonPointer(root, streamPath)
+          : null;
+      final index = int.tryParse(
+        RegExp(
+              r'^/outbounds/(\d+)/',
+            ).firstMatch('${endpoint['addressPath']}')?.group(1) ??
+            '',
+      );
+      final outbound = index != null && index < outbounds.length
+          ? outbounds[index]
+          : null;
+      if (_probeName(outbound, stream, host) case final name?) lanes.add(name);
     }
-    return null;
+    return lanes;
+  }
+
+  static Object? _jsonPointer(Object? root, String path) {
+    if (!path.startsWith('/')) return null;
+    var current = root;
+    for (final raw in path.substring(1).split('/')) {
+      final token = raw.replaceAll('~1', '/').replaceAll('~0', '~');
+      if (current is Map) {
+        current = current[token];
+      } else if (current is List) {
+        final index = int.tryParse(token);
+        if (index == null || index < 0 || index >= current.length) return null;
+        current = current[index];
+      } else {
+        return null;
+      }
+    }
+    return current;
+  }
+
+  // The SNI a handshake on [stream] to [host] sends: TLS without a name sends
+  // the address; ShadowQUIC keeps its name in its own settings.
+  static String? _probeName(CatalogMap? outbound, Object? stream, String host) {
+    Object? field(Object? map, String key) => map is Map ? map[key] : null;
+    final settings = outbound?['settings'];
+    final name =
+        [
+          field(field(stream, 'realitySettings'), 'serverName'),
+          field(field(stream, 'tlsSettings'), 'serverName'),
+          if (outbound?['protocol'] == 'shadowquic')
+            field(settings, 'serverName'),
+        ].whereType<String>().where((name) => name.isNotEmpty).firstOrNull ??
+        ({'tls', 'reality'}.contains(field(stream, 'security')) ? host : null);
+    return name?.toLowerCase();
   }
 
   CatalogMap routingSnapshot() => {
