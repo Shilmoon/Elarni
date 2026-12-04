@@ -162,13 +162,16 @@ func TestLinuxInboundRepliesFollowWhereTheConnectionBegan(t *testing.T) {
 		if strings.Count(script, "ct direction reply") != 2 || strings.Count(script, fmt.Sprintf("ct mark { 0, %d } ct direction reply", linuxOlderFlow)) != 2 {
 			t.Fatalf("a reply-direction rule is not limited to older connections:\n%s", script)
 		}
-		// Replies are marked only where the setting asks for it. (dns_guard reads ct status, no mark.)
-		if without := network.firewall(protected, false, linuxDNS{}); strings.Contains(without, "inbound") || strings.Contains(without, " ct mark ") {
+		// Replies are marked only where the setting asks for it. (dns tags only exempt UDP:53 flows with linuxExemptDNSFlow.)
+		if without := network.firewall(protected, false, linuxDNS{}); strings.Contains(without, "inbound") ||
+			strings.Contains(without, strconv.Itoa(linuxInboundFlow)) ||
+			strings.Contains(without, strconv.Itoa(linuxSeenFlow)) ||
+			strings.Contains(without, strconv.Itoa(linuxOlderFlow)) {
 			t.Fatalf("inbound replies are marked without the setting:\n%s", without)
 		}
 	}
 	// Each tag is one of Elarni's own values, not the mark of any network.
-	for _, tag := range []uint32{linuxInboundFlow, linuxSeenFlow, linuxOlderFlow} {
+	for _, tag := range []uint32{linuxInboundFlow, linuxSeenFlow, linuxOlderFlow, linuxExemptDNSFlow} {
 		if table := tag &^ 0x52560000; tag&0xffff0000 != 0x52560000 || table >= 12000 && table < 28000 {
 			t.Errorf("tag %#x can be a network's mark", tag)
 		}
@@ -187,8 +190,8 @@ func TestLinuxFirewallMarksEachChain(t *testing.T) {
 		{nil, false, false, []string{"elarni dns", "elarni dns_guard"}},
 		{[]netip.Prefix{netip.MustParsePrefix("0.0.0.0/0")}, false, false, []string{"elarni dns", "elarni dns_guard", "elarni guard", "elarni forward_guard"}},
 		{[]netip.Prefix{netip.MustParsePrefix("0.0.0.0/0")}, true, false, []string{"elarni inbound", "elarni inbound_reply", "elarni dns", "elarni dns_guard", "elarni guard", "elarni forward_guard"}},
-		{nil, false, true, []string{"elarni older_in", "elarni older", "elarni dns", "elarni dns_guard"}},
-		{[]netip.Prefix{netip.MustParsePrefix("0.0.0.0/0")}, true, true, []string{"elarni inbound", "elarni inbound_reply", "elarni older_in", "elarni older", "elarni dns", "elarni dns_guard", "elarni guard", "elarni forward_guard"}},
+		{nil, false, true, []string{"elarni older_in", "elarni older", "elarni older_rp", "elarni dns", "elarni dns_guard"}},
+		{[]netip.Prefix{netip.MustParsePrefix("0.0.0.0/0")}, true, true, []string{"elarni inbound", "elarni inbound_reply", "elarni older_in", "elarni older", "elarni older_rp", "elarni dns", "elarni dns_guard", "elarni guard", "elarni forward_guard"}},
 	} {
 		network := linuxNetwork{Name: "rv0123456789ab", Mark: 0x52562ee1, DNSPort: 35123, KeepOlder: test.keepOlder}
 		script := network.firewall(test.protected, test.inbound, linuxDNS{})
@@ -232,6 +235,8 @@ func TestLinuxFirewallKeepsOlderConnectionsOnlyWithAPerAppGate(t *testing.T) {
 		`add rule inet rv0123456789ab older ct mark 1381367811 meta mark 0 oifname "rv0123456789ab" ip saddr != 198.51.100.252/30 ip saddr . tcp sport . ip daddr . tcp dport @older4 meta mark set 1381379809`,
 		"add set inet rv0123456789ab older6 { type ipv6_addr . inet_service . ipv6_addr . inet_service; }",
 		`add rule inet rv0123456789ab older ct mark 1381367811 meta mark 0 oifname "rv0123456789ab" ip6 saddr != fd76:6f75:7465::/126 ip6 saddr . tcp sport . ip6 daddr . tcp dport @older6 meta mark set 1381379809`,
+		"add chain inet rv0123456789ab older_rp { type filter hook prerouting priority raw - 1; policy accept; }",
+		`add rule inet rv0123456789ab older_rp iifname != { "lo", "rv0123456789ab" } meta mark 0 meta l4proto tcp tcp flags & syn == 0 ip6 daddr . tcp dport . ip6 saddr . tcp sport @older6 meta mark set 1381379809 comment "elarni older_rp"`,
 	}, "\n") + "\n"
 	for _, protected := range [][]netip.Prefix{nil, {netip.MustParsePrefix("0.0.0.0/0")}} {
 		for _, answerInbound := range []bool{false, true} {
@@ -331,9 +336,10 @@ func TestLinuxStrictReversePathTakesTheHigherValue(t *testing.T) {
 			t.Errorf("interface %q: strict %t, want %t", iface, got, want)
 		}
 	}
-	// Regression (stress run 2026-12-01): with no IPv4 default path the physical name was empty and
-	// counted as strict, so a host without one (IPv6-only, or only specific routes) lost keeping.
-	// Every interface counts there: strict only when one of them is, and with none only all's value.
+	// Regression (stress run 2026-12-01 + review): with no IPv4 routes (IPv6-only host) the list is
+	// empty and IPv4 rp_filter cannot drop kept connections, even when all=1. A link whose
+	// per-interface rp_filter file does not exist (removed concurrently or non-IPv4) is skipped,
+	// while any other read error (such as EACCES) still fails closed.
 	for _, test := range []struct {
 		all    string
 		ifaces map[string]string
@@ -344,7 +350,9 @@ func TestLinuxStrictReversePathTakesTheHigherValue(t *testing.T) {
 		{"0\n", map[string]string{"eth0": "2\n", "wlan0": "1\n"}, true},
 		{"1\n", map[string]string{"eth0": "0\n", "wlan0": "2\n"}, true},
 		{"0\n", map[string]string{}, false},
-		{"1\n", map[string]string{}, true},
+		{"1\n", map[string]string{}, false},
+		{"0\n", map[string]string{"eth0": "0\n", "can0": "enoent"}, false},
+		{"0\n", map[string]string{"eth0": "0\n", "eth1": "eacces"}, true},
 	} {
 		read := func(path string) ([]byte, error) {
 			if path == "/proc/sys/net/ipv4/conf/all/rp_filter" {
@@ -352,7 +360,14 @@ func TestLinuxStrictReversePathTakesTheHigherValue(t *testing.T) {
 			}
 			for name, value := range test.ifaces {
 				if path == "/proc/sys/net/ipv4/conf/"+name+"/rp_filter" {
-					return []byte(value), nil
+					switch value {
+					case "enoent":
+						return nil, os.ErrNotExist
+					case "eacces":
+						return nil, os.ErrPermission
+					default:
+						return []byte(value), nil
+					}
 				}
 			}
 			return nil, os.ErrNotExist
@@ -364,6 +379,73 @@ func TestLinuxStrictReversePathTakesTheHigherValue(t *testing.T) {
 		if got := linuxStrictReversePath(read, names); got != test.want {
 			t.Errorf("all %q, interfaces %v: strict %t, want %t", test.all, test.ifaces, got, test.want)
 		}
+	}
+}
+
+// Review regressions:
+//  1. dns_guard must match only the original direction so a local DNS server's replies to a client
+//     that sent from source port 53 are not dropped.
+//  2. Claim-mode conntrack cleanup must spare exempt lookups (the core's marked lookups,
+//     systemd-resolved's upstream queries, and lookups through another active VPN) while still
+//     clearing stale physical lookups and lookups whose other VPN went away.
+func TestLinuxDNSGuardDirectionAndExemptFlowMatching(t *testing.T) {
+	network := linuxNetwork{Name: "rv0123456789ab", Mark: 0x52562ee1, DNSPort: 35123}
+	script := network.firewall(nil, false, linuxDNS{})
+	wantGuard := "add rule inet rv0123456789ab dns_guard udp dport 53 ct direction original ct status & dnat == 0 drop\n"
+	if !strings.Contains(script, wantGuard) {
+		t.Fatalf("dns_guard missing original-direction filter:\n%s", script)
+	}
+	wantExempt := fmt.Sprintf("add rule inet rv0123456789ab dns meta mark %d udp dport 53 ct mark set %d return comment \"elarni dns\"\n", network.Mark, linuxExemptDNSFlow)
+	if !strings.Contains(script, wantExempt) {
+		t.Fatalf("dns chain missing exempt UDP:53 ct mark rule:\n%s", script)
+	}
+
+	_, local4, _ := net.ParseCIDR("10.98.0.1/32")
+	flow := func(dst string, revIP string, revPort uint16, mark uint32) *netlink.ConntrackFlow {
+		return &netlink.ConntrackFlow{
+			Forward: netlink.IPTuple{Protocol: unix.IPPROTO_UDP, SrcIP: net.ParseIP("10.98.0.1"), SrcPort: 40000, DstIP: net.ParseIP(dst), DstPort: 53},
+			Reverse: netlink.IPTuple{Protocol: unix.IPPROTO_UDP, SrcIP: net.ParseIP(revIP), SrcPort: revPort, DstIP: net.ParseIP("10.98.0.1"), DstPort: 40000},
+			Mark:    mark,
+		}
+	}
+	stalePhysical := flow("10.98.0.53", "10.98.0.53", 53, 0)
+	redirected := flow("10.98.0.53", "127.0.0.1", 35123, 0)
+	exemptMarked := flow("10.98.0.53", "10.98.0.53", 53, linuxExemptDNSFlow)
+	loopbackResolver := flow("127.0.0.2", "127.0.0.2", 53, 0)
+	otherVPN := flow("10.99.0.53", "10.99.0.53", 53, 0)
+
+	cleanup := linuxDNSFlows{local: []*net.IPNet{local4}, port: 35123, claim: false}
+	if !cleanup.MatchConntrackFlow(redirected) {
+		t.Error("cleanup should delete redirected DNS flows")
+	}
+	for name, f := range map[string]*netlink.ConntrackFlow{
+		"stalePhysical": stalePhysical, "exemptMarked": exemptMarked, "loopback": loopbackResolver, "otherVPN": otherVPN,
+	} {
+		if cleanup.MatchConntrackFlow(f) {
+			t.Errorf("cleanup should leave %s untouched", name)
+		}
+	}
+
+	claimWithWG := linuxDNSFlows{
+		local:           []*net.IPNet{local4},
+		port:            35123,
+		claim:           true,
+		throughOtherVPN: func(_, dst net.IP) bool { return dst.Equal(net.ParseIP("10.99.0.53")) },
+	}
+	if !claimWithWG.MatchConntrackFlow(stalePhysical) {
+		t.Error("claim should delete stale unredirected physical DNS flows")
+	}
+	for name, f := range map[string]*netlink.ConntrackFlow{
+		"redirected": redirected, "exemptMarked": exemptMarked, "loopback": loopbackResolver, "activeOtherVPN": otherVPN,
+	} {
+		if claimWithWG.MatchConntrackFlow(f) {
+			t.Errorf("claim should spare %s", name)
+		}
+	}
+
+	claimWithoutWG := linuxDNSFlows{local: []*net.IPNet{local4}, port: 35123, claim: true}
+	if !claimWithoutWG.MatchConntrackFlow(otherVPN) {
+		t.Error("claim should delete flows whose other VPN device left")
 	}
 }
 

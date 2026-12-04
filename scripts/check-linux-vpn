@@ -154,7 +154,7 @@ def peer_main(core, protocol='vless'):
             self.socket.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 1)
             super().server_bind()
     servers = []
-    for cls, address in ((http.server.ThreadingHTTPServer, '0.0.0.0'), (V6HTTP, '::')):
+    for cls, address in ((http.server.ThreadingHTTPServer, TARGET4), (V6HTTP, TARGET6)):
         server = cls((address, 18081), Handler)
         servers.append(server)
         threading.Thread(target=server.serve_forever, daemon=True).start()
@@ -179,13 +179,13 @@ def peer_main(core, protocol='vless'):
                 response = packet[:2] + struct.pack('!HHHHH', 0x8180, 1, 1, 0, 0) + packet[12:end+5] + answer
                 server.sendto(response, peer)
             except (IndexError, struct.error): continue
-    for family, address in ((socket.AF_INET, '0.0.0.0'), (socket.AF_INET6, '::')):
+    for family, address in ((socket.AF_INET, TARGET4), (socket.AF_INET6, TARGET6)):
         server = socket.socket(family, socket.SOCK_DGRAM)
         if family == socket.AF_INET6: server.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 1)
         server.bind((address, 18082))
         threading.Thread(target=udp, args=(server,), daemon=True).start()
-    for family, address, port, profile in ((socket.AF_INET, '0.0.0.0', 53, False), (socket.AF_INET6, '::', 53, False),
-                                           (socket.AF_INET, '0.0.0.0', 15353, True)):
+    for family, address, port, profile in ((socket.AF_INET, PEER4, 53, False), (socket.AF_INET6, PEER6, 53, False),
+                                           (socket.AF_INET, PEER4, 15353, True)):
         server = socket.socket(family, socket.SOCK_DGRAM)
         if family == socket.AF_INET6: server.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 1)
         server.bind((address, port))
@@ -483,7 +483,7 @@ def isolated_main(core, selected, protocol='vless'):
                     with ExitStack() as sockets:
                         def kept_sockets():
                             pair = []
-                            for family, address in ((socket.AF_INET, '0.0.0.0'), (socket.AF_INET6, '::')):
+                            for family, address in ((socket.AF_INET, CLIENT4), (socket.AF_INET6, CLIENT6)):
                                 kept = sockets.enter_context(socket.socket(family, socket.SOCK_DGRAM))
                                 kept.bind((address, 0)); pair.append(kept)
                             return pair

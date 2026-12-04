@@ -201,6 +201,7 @@ def check(bundle):
                                   f'http://127.0.0.1:{target.server_port}/check', success=False)
                 if failure.get('error') != 'busy' or time.monotonic() > deadline: break
                 time.sleep(.5)
+            assert failure.get('error') != 'busy', f'probe stayed busy: {failure}'
             assert failure['diagnostics']['stage'] == 'target_request', failure
             assert set(failure['diagnostics']) <= {'stage', 'code', 'httpStatus', 'cleanupState'}
             passed.append('failed-probe-has-safe-diagnostics')

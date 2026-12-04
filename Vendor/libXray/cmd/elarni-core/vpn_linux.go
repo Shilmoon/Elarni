@@ -1181,55 +1181,58 @@ func linuxPhysicalPath(mark uint32) (path [2]linuxRoute) {
 }
 
 // linuxStrictReversePath reports whether the IPv4 reverse-path filter is strict (1) on any of the
-// interfaces kept connections use: the kernel takes the higher of the values for all interfaces and
-// for the one a packet arrives on. A kept connection's replies then fail the check, whose route
-// points into the tunnel, and are dropped: the connection hangs instead of reconnecting. A value it
-// cannot read, or a name that is no interface's, counts as strict; with no interface only all's
-// value counts. read is os.ReadFile, which a test replaces.
+// interfaces kept IPv4 connections use: the kernel takes the higher of the values for all interfaces
+// and for the one a packet arrives on. A kept IPv4 connection's replies then fail the check, whose
+// route points into the tunnel, and are dropped: the connection hangs instead of reconnecting. With
+// no IPv4 interface (for example an IPv6-only host) there are no kept IPv4 connections, so IPv4
+// rp_filter cannot drop anything and this returns false. A link whose per-interface file is absent
+// (removed concurrently or without IPv4 setup) is skipped; any other unreadable value or invalid
+// name fails closed as strict. read is os.ReadFile, which a test replaces.
 func linuxStrictReversePath(read func(string) ([]byte, error), ifaces []string) bool {
-	value := func(name string) (int, bool) {
+	if len(ifaces) == 0 {
+		return false
+	}
+	value := func(name string) (int, error) {
 		text, err := read("/proc/sys/net/ipv4/conf/" + name + "/rp_filter")
 		if err != nil {
-			return 0, false
+			return 0, err
 		}
-		mode, err := strconv.Atoi(strings.TrimSpace(string(text)))
-		return mode, err == nil
+		return strconv.Atoi(strings.TrimSpace(string(text)))
 	}
-	all, ok := value("all")
-	if !ok {
+	all, err := value("all")
+	if err != nil {
 		return true
-	}
-	if len(ifaces) == 0 {
-		return all == 1
 	}
 	for _, iface := range ifaces {
 		// No interface name is empty, "." or "..", or holds a slash; a VLAN's holds a dot.
 		if iface == "" || iface == "." || iface == ".." || strings.Contains(iface, "/") {
 			return true
 		}
-		mode, ok := value(iface)
-		if !ok || max(all, mode) == 1 {
+		mode, err := value(iface)
+		if errors.Is(err, os.ErrNotExist) {
+			continue
+		}
+		if err != nil || max(all, mode) == 1 {
 			return true
 		}
 	}
 	return false
 }
 
-// linuxKeptInterfaces names the interfaces connections kept outside the tunnel can use: the one
-// marked IPv4 sockets leave by. Without an IPv4 default path (an IPv6-only host, or one with only
-// specific routes) a kept IPv4 connection takes the route to its address, so the interfaces of the
-// IPv4 routes count, of any table but the local one and the tunnel's (table), and but loopback and
-// the tunnel. One with no IPv4 route carries no kept IPv4 connection. Counting the physical one as
-// strict turned keeping off for nothing; so did a strict interface with only IPv6.
+// linuxKeptInterfaces names every up, non-loopback, non-tunnel interface that an IPv4 route uses
+// (in any table except local and the tunnel's own table), including the default marked IPv4 uplink
+// as well as interfaces with more specific routes. On an IPv6-only host with no IPv4 routes this
+// returns an empty slice; on a netlink error it returns a sentinel empty name so the caller fails
+// closed.
 func linuxKeptInterfaces(mark uint32, tunnel string, table int) []string {
-	if name := linuxPhysicalName(mark); name != "" {
-		return []string{name}
-	}
 	routes, err := netlink.RouteListFiltered(netlink.FAMILY_V4, &netlink.Route{Table: unix.RT_TABLE_UNSPEC}, netlink.RT_FILTER_TABLE)
 	if err != nil {
 		return []string{""}
 	}
 	names := []string{}
+	if physical := linuxPhysicalName(mark); physical != "" && physical != tunnel {
+		names = append(names, physical)
+	}
 	add := func(index int) {
 		link, err := netlink.LinkByIndex(index)
 		if err != nil {

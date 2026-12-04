@@ -46,11 +46,30 @@ Future<int> freePort() async {
       // Taken, or reserved (Windows excludes port ranges for Hyper-V): try another.
     }
   }
-  // All of them taken or reserved: one the system picks.
-  final socket = await ServerSocket.bind(InternetAddress.loopbackIPv4, 0);
-  final port = socket.port;
-  await socket.close();
-  return port;
+  // All of them taken or reserved: fall back to a system-assigned port, verifying both TCP and
+  // UDP, and log the exhaustion so any intermittent port-collision flake is diagnosable.
+  stderr.writeln(
+    'warning: shard $_shard port range (${12000 + _shard * 1000}..${12999 + _shard * 1000}) exhausted; falling back to ephemeral port',
+  );
+  for (var attempt = 0; attempt < 32; attempt++) {
+    final tcp = await ServerSocket.bind(InternetAddress.loopbackIPv4, 0);
+    final port = tcp.port;
+    await tcp.close();
+    try {
+      final udp = await RawDatagramSocket.bind(
+        InternetAddress.loopbackIPv4,
+        port,
+        reuseAddress: false,
+      );
+      udp.close();
+      return port;
+    } on SocketException {
+      // UDP side was taken; try another ephemeral port.
+    }
+  }
+  throw StateError(
+    'No free TCP+UDP loopback port available for shard $_shard',
+  );
 }
 
 // The core retires every asset revision its catalog does not name, so a test
