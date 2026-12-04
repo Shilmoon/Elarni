@@ -98,20 +98,40 @@ struct TunnelPlan: Codable, Sendable {
       object["secretRef"] = nil
       object["failover"] = nil
       object["assetRevision"] = nil
+      if var settings = object["settings"] as? [String: Any] {
+        // UI-only preference never read by the provider.
+        settings["monitoringEnabled"] = nil
+        if ruled {
+          // A profile is compiled and its addresses chosen by `profilePreferredIP` alone (effectivePreferredIP).
+          settings["preferredIP"] = nil
+          settings["profilePreferredIP"] = nil
+        }
+        object["settings"] = settings
+      }
       if ruled {
         object["routingRevision"] = nil
         object["routingDigest"] = nil
-        // A profile is compiled and its addresses chosen by `profilePreferredIP` alone (effectivePreferredIP).
-        if var settings = object["settings"] as? [String: Any] {
-          settings["preferredIP"] = nil
-          settings["profilePreferredIP"] = nil
-          object["settings"] = settings
-        }
       }
       return try? JSONSerialization.data(withJSONObject: object, options: [.sortedKeys])
     }
     guard let mine = rest(self), let its = rest(running) else { return false }
     return mine == its
+  }
+
+  /// Whether two serialized plans are identical for the provider (ignoring UI-only `monitoringEnabled`).
+  static func sameEffectivePlan(_ a: Data?, _ b: Data) -> Bool {
+    guard let a else { return false }
+    if a == b { return true }
+    func normalized(_ data: Data) -> Data? {
+      guard var object = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return nil }
+      if var settings = object["settings"] as? [String: Any] {
+        settings["monitoringEnabled"] = nil
+        object["settings"] = settings
+      }
+      return try? JSONSerialization.data(withJSONObject: object, options: [.sortedKeys])
+    }
+    guard let left = normalized(a), let right = normalized(b) else { return false }
+    return left == right
   }
 
   /// The rules each server of a plan that names them runs under, by server: the plan's own and its backups'.

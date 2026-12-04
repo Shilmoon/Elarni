@@ -1473,6 +1473,42 @@ final class ElarniTests: XCTestCase {
     XCTAssertEqual(tunnel.session.stops, stopsBefore, "failed plan build disconnected kill-switch tunnel")
     XCTAssertTrue(tunnel.isOnDemandEnabled, "failed plan build disabled On Demand")
     XCTAssertTrue(model.vpn.active, "failed plan build dropped active tunnel")
+
+    // 5. Failed automatic connect while inactive under includeAllNetworks keeps On Demand armed
+    // instead of calling disconnect() to drop kill-switch protection.
+    let group2 = try await importLocal(model, "socks://127.0.0.1:1081#Recovery%20Node%202")
+    let node2 = try XCTUnwrap(group2.nodes.first)
+    addTeardownBlock { @MainActor in
+      model.vpn.allowSimulatorConnect = false
+      try? await model.delete(group2)
+    }
+    try await model.select(node2)
+    let plan2 = try await model.makePlan(nodeID: node2.id)
+    tunnel.setPlan(plan2)
+    (tunnel.protocolConfiguration as? NETunnelProviderProtocol)?.includeAllNetworks = true
+    tunnel.session.fixtureStatus = .disconnected
+    tunnel.session.failStart = true
+    tunnel.isOnDemandEnabled = true
+    tunnel.onDemandRules = [NEOnDemandRuleConnect()]
+    model.vpn.allowSimulatorConnect = true
+    try await model.vpn.refreshProvider()
+    var prefs2 = model.preferences
+    prefs2.automation = AutomationConfiguration(enabled: true, policy: .fixed, subscriptionID: group2.id,
+      nodeIDs: [node2.id], targets: [AutomationConfiguration.Target(id: "t1", url: "https://probe.invalid/204", expectedStatus: 204, expectedBody: "")])
+    try model.savePreferences(prefs2)
+    let stopsBeforeAutoConnect = tunnel.session.stops
+    _ = model.recovery.scheduleRetry(now: ProcessInfo.processInfo.systemUptime - 60, jitter: 0)
+    await model.recoverIfNeeded()
+    XCTAssertEqual(tunnel.session.stops, stopsBeforeAutoConnect, "failed automatic connect called disconnect() under kill switch")
+    XCTAssertTrue(tunnel.isOnDemandEnabled, "failed automatic connect disarmed On Demand under kill switch")
+    // Contrast: manual connect failure still disarms On Demand cleanly.
+    do {
+      try await model.vpn.connect(plan2, settings: strict)
+      XCTFail("manual connect with failStart succeeded")
+    } catch {}
+    XCTAssertFalse(tunnel.isOnDemandEnabled, "manual connect failure did not clean up On Demand")
+    tunnel.session.failStart = false
+    model.vpn.allowSimulatorConnect = false
   }
 
   // 5.5: iOS saveSettings policyOnly fast-path updates On Demand / monitoring without tearing down
@@ -1506,10 +1542,36 @@ final class ElarniTests: XCTestCase {
     XCTAssertEqual(tunnel.session.stops, stopsBefore, "policyOnly saveSettings stopped active VPN")
     XCTAssertEqual(tunnel.session.starts, startsBefore, "policyOnly saveSettings restarted active VPN")
     XCTAssertEqual(model.settings, next)
-    // Toggling monitoringEnabled must not break subsequent live switches.
+    // Toggling monitoringEnabled must not break subsequent live switches, core adoption, or synchronize().
     let secondPlan = try await model.makePlan(nodeID: second.id)
     XCTAssertTrue(IOSVPNController.canSwitchLive(from: model.vpn.savedPlan, to: secondPlan),
                   "monitoringEnabled toggle broke live switch compatibility")
+    let currentPlan = try await model.makePlan(nodeID: first.id)
+    XCTAssertTrue(TunnelPlan.sameEffectivePlan(model.vpn.savedPlan, currentPlan),
+                  "monitoringEnabled toggle caused effective plan mismatch")
+    let savedDecoded = try JSONDecoder().decode(TunnelPlan.self, from: try XCTUnwrap(model.vpn.savedPlan))
+    let firstPlanWithFailover = TunnelPlan(schemaVersion: savedDecoded.schemaVersion, secretRef: savedDecoded.secretRef,
+      socksPort: savedDecoded.socksPort, mtu: savedDecoded.mtu, dnsServers: savedDecoded.dnsServers,
+      controlledRoutes: savedDecoded.controlledRoutes, staticHosts: savedDecoded.staticHosts,
+      outboundFormat: .xrayProfile, fallbackAction: savedDecoded.fallbackAction,
+      routingRevision: savedDecoded.routingRevision, routingDigest: savedDecoded.routingDigest,
+      assetRevision: savedDecoded.assetRevision, backend: savedDecoded.backend, settings: savedDecoded.runtimeSettings,
+      failover: TunnelFailover(servers: ["fixture.backup"], targets: ["https://probe.invalid/204"]))
+    let candidateDecoded = try JSONDecoder().decode(TunnelPlan.self, from: currentPlan)
+    let backupPlanWithFailover = TunnelPlan(schemaVersion: candidateDecoded.schemaVersion, secretRef: "fixture.backup",
+      socksPort: candidateDecoded.socksPort, mtu: candidateDecoded.mtu, dnsServers: candidateDecoded.dnsServers,
+      controlledRoutes: candidateDecoded.controlledRoutes, staticHosts: candidateDecoded.staticHosts,
+      outboundFormat: .xrayProfile, fallbackAction: candidateDecoded.fallbackAction,
+      routingRevision: candidateDecoded.routingRevision, routingDigest: candidateDecoded.routingDigest,
+      assetRevision: candidateDecoded.assetRevision, backend: candidateDecoded.backend, settings: candidateDecoded.runtimeSettings,
+      failover: TunnelFailover(servers: [savedDecoded.secretRef], targets: ["https://probe.invalid/204"]))
+    XCTAssertTrue(backupPlanWithFailover.adopts(firstPlanWithFailover),
+                  "monitoringEnabled toggle broke TunnelPlan.adopts for followCore")
+    // Trigger synchronize() via a no-op routing edit after toggling monitoringEnabled: must not restart or switch.
+    let switchesBeforeSync = tunnel.session.switches
+    try await model.editRouting { _ in }
+    XCTAssertEqual(tunnel.session.switches, switchesBeforeSync, "synchronize() switched/restarted core after monitoringEnabled toggle")
+    XCTAssertEqual(tunnel.session.stops, stopsBefore, "synchronize() stopped tunnel after monitoringEnabled toggle")
   }
 
   // 5.11: Duplicate iOS NETunnelProviderManagers must not brick repair(); repair enumerates and
@@ -1558,6 +1620,22 @@ final class ElarniTests: XCTestCase {
     XCTAssertTrue(profiles.isEmpty, "repair() left duplicate VPN profiles behind")
     XCTAssertFalse(first.isOnDemandEnabled)
     XCTAssertFalse(second.isOnDemandEnabled)
+
+    // Device loadAllFromPreferences() returns fresh manager instances (!== cached vpn.manager):
+    // repair() must NOT attempt to remove the cached copy a second time and fail.
+    let cached = makeOwnedTunnel()
+    var cachedRemoveCalls = 0
+    cached.removeError = IOSAppError.providerUnavailable
+    cached.removed = { cachedRemoveCalls += 1 }
+    let fresh = makeOwnedTunnel()
+    var freshProfiles: [NETunnelProviderManager] = [fresh]
+    fresh.removed = { freshProfiles.removeAll { $0 === fresh } }
+    model.vpn.manager = cached
+    model.vpn.loadPreferences = { freshProfiles }
+    try await model.repair()
+    XCTAssertTrue(freshProfiles.isEmpty, "repair() did not remove fresh loaded profile")
+    XCTAssertEqual(cachedRemoveCalls, 0, "repair() redundantly removed stale cached manager instance")
+    XCTAssertNil(model.vpn.manager)
 
     // If a profile remains after removeFromPreferences, repair() must throw instead of reporting success.
     let sticky = makeOwnedTunnel()
@@ -3278,6 +3356,7 @@ private final class FixtureSession: NETunnelProviderSession {
   var switchBridgeLost = false
   var alwaysSwitchBridgeLost = false
   var failStateQuery = false
+  var failStart = false
   var reply = "switched"
   var liveness: String?
   var switches = 0
@@ -3296,6 +3375,7 @@ private final class FixtureSession: NETunnelProviderSession {
   override var status: NEVPNStatus { fixtureStatus }
   override var connectedDate: Date? { nil }
   override func startTunnel(options: [String: Any]? = nil) throws {
+    if failStart { throw IOSAppError.providerUnavailable }
     starts += 1
     generation += 1
     bridgeLost = false

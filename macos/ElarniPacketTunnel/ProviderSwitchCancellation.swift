@@ -45,10 +45,12 @@ final class ProviderSwitchCancellation: @unchecked Sendable {
   func finish(_ id: UUID) {
     lock.withLock {
       if active == id { active = nil }
-      // Keep cancelled identities for the session epoch so a delayed duplicate cannot revive
-      // an attempt; record completed non-cancelled identities in a bounded FIFO so late
-      // cancel messages for already-finished switches do not saturate the cancellation set.
-      if !cancelled.contains(id), finishedSet.insert(id).inserted {
+      // Move finished IDs (including cancelled-while-active ones) out of `cancelled` and into
+      // the bounded finished FIFO: `admit` still rejects replays of recently finished IDs,
+      // while >64 cancelled or timed-out switches in one long provider session never permanently
+      // saturate `cancelled` or quarantine the tunnel.
+      cancelled.remove(id)
+      if finishedSet.insert(id).inserted {
         finishedOrder.append(id)
         if finishedOrder.count > Self.maxFinished {
           let evicted = finishedOrder.removeFirst()

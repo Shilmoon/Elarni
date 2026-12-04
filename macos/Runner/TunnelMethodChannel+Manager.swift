@@ -161,7 +161,6 @@ extension TunnelMethodChannel {
     bridgeRestartFailed = false
     let stopRequestedAt = Date()
     let matching = try await loadAllOwnedManagers()
-    manager = nil
     var firstError: Error?
     for selected in matching {
       try Task.checkCancellation()
@@ -190,10 +189,11 @@ extension TunnelMethodChannel {
       }
     }
     manager = nil
+    coreFailover = nil
+    observedProviderStatus = .disconnected
     rolledBackPlanDigests.removeAll()
-    if let firstError { throw firstError }
     let remaining = try await loadAllOwnedManagers()
-    guard remaining.isEmpty else { throw RunnerTunnelError.invalidState }
+    guard remaining.isEmpty else { throw firstError ?? RunnerTunnelError.invalidState }
     try commands.requireReadableIntent()
     try? subscriptions?.reclaimRetiredSecrets()
     await reclaimRoutingFiles()

@@ -161,7 +161,7 @@ final class IOSVPNController {
     updateStatus()
   }
 
-  func connect(_ data: Data, settings: IOSTunnelSettings) async throws {
+  func connect(_ data: Data, settings: IOSTunnelSettings, preserveOnDemandOnFailure: Bool = false) async throws {
 #if targetEnvironment(simulator)
     guard allowSimulatorConnect, manager != nil else { throw IOSAppError.unavailableSimulator }
 #endif
@@ -190,6 +190,13 @@ final class IOSVPNController {
     }
     } catch {
       let failure = error
+      // On a failed automatic recovery connect under Include all networks (kill switch),
+      // keep On Demand armed instead of calling disconnect() so protection is not dropped
+      // between retries or after the retry limit. Explicit Stop (CancellationError) still cleans up.
+      if preserveOnDemandOnFailure && settings.includeAllNetworks && !(failure is CancellationError) {
+        updateStatus()
+        throw failure
+      }
       // Join cleanup even when Connect was cancelled. The serialized Stop
       // command must never inherit a late start or enabled on-demand rule.
       do { try await Task { @MainActor in try await self.disconnect() }.value }
@@ -228,8 +235,11 @@ final class IOSVPNController {
   func removePlan() async throws {
     guard !active else { throw IOSAppError.busy }
     var targets = try await ownedManagers()
-    if let current = manager, !targets.contains(where: { $0 === current }) {
-      targets.append(current)
+    // On simulator without an injected loader, a fixture manager may omit providerBundleIdentifier;
+    // on device (or with loadPreferences), loadAllFromPreferences() returns fresh instances so
+    // never append the cached `manager` copy alongside them.
+    if loadPreferences == nil, targets.isEmpty, let current = manager {
+      targets = [current]
     }
     var firstError: Error?
     for item in targets {
@@ -269,9 +279,8 @@ final class IOSVPNController {
     IOSOnDemandRestart.setArmed(false)
     self.manager = nil
     updateStatus()
-    if let firstError { throw firstError }
     let remaining = try await ownedManagers()
-    guard remaining.isEmpty else { throw IOSAppError.providerUnavailable }
+    guard remaining.isEmpty else { throw firstError ?? IOSAppError.providerUnavailable }
   }
 
   func clearSavedPlan() async throws {
@@ -356,7 +365,7 @@ final class IOSVPNController {
     }
     if active { try await disconnect() }
     try Task.checkCancellation()
-    try await connect(data, settings: settings)
+    try await connect(data, settings: settings, preserveOnDemandOnFailure: automatic && settings.includeAllNetworks)
   }
 
   func switchPlan(_ data: Data) async throws {

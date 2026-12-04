@@ -418,13 +418,33 @@ struct NativeControlChecks {
     let controller = TunnelMethodChannel(messenger: messenger, defaults: defaults,
       observesSystem: false, makeSubscriptions: { store }, loadPreferences: { profiles })
     controller.automationSleep = { _ in }
+    controller.coreFailover = ["active": "fixture", "exhausted": false]
+    controller.observedProviderStatus = .connected
     defer { withExtendedLifetime(controller) {} }
     let reply = try await messenger.call("repairTunnel")
     guard reply["state"] as? String == "disconnected",
           profiles.isEmpty,
+          controller.coreFailover == nil,
+          controller.observedProviderStatus == .disconnected,
           first.fixtureSession.status == .disconnected, !first.isOnDemandEnabled,
           second.fixtureSession.status == .disconnected, !second.isOnDemandEnabled else {
-      throw Failure(message: "repairTunnel did not remove all duplicate VPN profiles")
+      throw Failure(message: "repairTunnel did not remove all duplicate VPN profiles or clear stale provider state")
+    }
+
+    // Even if disconnectAndWait times out on a stuck tunnel, repairTunnel succeeds when the profile is removed.
+    try TunnelCommandCoordinator(defaults: defaults).persist(.connected)
+    let stuck = SwitchManager(plan: plan)
+    stuck.fixtureSession.ignoreStop = true
+    var stuckProfiles: [NETunnelProviderManager] = [stuck]
+    stuck.removed = { stuckProfiles.removeAll { $0 === stuck } }
+    let stuckMessenger = ControlMessenger()
+    let stuckController = TunnelMethodChannel(messenger: stuckMessenger, defaults: defaults,
+      observesSystem: false, makeSubscriptions: { store }, loadPreferences: { stuckProfiles })
+    stuckController.automationSleep = { _ in }
+    defer { withExtendedLifetime(stuckController) {} }
+    let stuckReply = try await stuckMessenger.call("repairTunnel")
+    guard stuckReply["state"] as? String == "disconnected", stuckProfiles.isEmpty else {
+      throw Failure(message: "repairTunnel failed despite removing a stuck-disconnect profile")
     }
 
     // If a duplicate remains after removeFromPreferences reports nil, repair must fail rather than report success.
@@ -4354,6 +4374,7 @@ final class SwitchSession: NETunnelProviderSession {
   var alwaysSwitchBridgeLost = false
   var dropState = false
   var dropPrepareStop = false
+  var ignoreStop = false
   var failNextStart = false
   var failStarts = 0
   var onStop: (() -> Void)?
@@ -4383,8 +4404,10 @@ final class SwitchSession: NETunnelProviderSession {
   }
   override func stopVPNTunnel() {
     stops += 1
-    fixtureStatus = .disconnected
-    demandPending = owner?.isOnDemandEnabled == true && owner?.onDemandRules?.contains { $0.action == .connect } == true
+    if !ignoreStop {
+      fixtureStatus = .disconnected
+      demandPending = owner?.isOnDemandEnabled == true && owner?.onDemandRules?.contains { $0.action == .connect } == true
+    }
     onStop?()
   }
   override func startVPNTunnel() throws {

@@ -571,7 +571,18 @@ struct CoreChecks {
       try expect(cancellations.cancel(active) && cancellations.isCancelled(active), "active cancellation lost")
       cancellations.finish(active)
       try expect(!cancellations.admit(active), "duplicate revived finished cancellation")
-      for _ in 0..<62 { _ = cancellations.cancel(UUID()) }
+      // >64 cancelled-while-active switches in one session must never saturate `cancelled`.
+      for _ in 0..<70 {
+        let cancelledWhileActive = UUID()
+        try expect(cancellations.admit(cancelledWhileActive), "cancelled-while-active switch rejected before 64th")
+        try expect(cancellations.cancel(cancelledWhileActive) && cancellations.isCancelled(cancelledWhileActive),
+                   "active switch cancel failed")
+        cancellations.finish(cancelledWhileActive)
+        try expect(!cancellations.admit(cancelledWhileActive), "finished cancelled switch revived")
+      }
+      try expect(!cancellations.saturated, "cancelled-while-active switches saturated cache")
+      // 63 more unmatched pre-admission cancels (plus `early`) reach the 64-slot saturation bound.
+      for _ in 0..<63 { _ = cancellations.cancel(UUID()) }
       try expect(cancellations.saturated && !cancellations.admit(UUID()), "saturated cancellation cache forgot identity")
       let epochBefore = cancellations.currentEpoch
       cancellations.reset()
@@ -616,7 +627,7 @@ struct CoreChecks {
       try expect(!restarts.finish(thirdID) && restarts.active == nil, "reset did not clear path restart state")
     }
 
-    try check("runtime live-switch comparison ignores UI-only monitoringEnabled") {
+    try check("runtime live-switch comparison, adopts, and effective plan ignore UI-only monitoringEnabled") {
       var modified = TunnelRuntimeSettings.defaults
       modified.monitoringEnabled = true
       try expect(TunnelRuntimeSettings.defaults.matchesForLiveSwitch(modified),
@@ -624,6 +635,26 @@ struct CoreChecks {
       let changed = try plan(settings: ["muxEnabled": true]).runtimeSettings
       try expect(!TunnelRuntimeSettings.defaults.matchesForLiveSwitch(changed),
                  "real runtime setting change passed live-switch match")
+
+      let encoder = JSONEncoder()
+      encoder.outputFormatting = [.sortedKeys]
+      let running = try plan(["outboundFormat": "xrayProfile", "secretRef": "fixture.a",
+        "failover": ["servers": ["fixture.b"], "targets": ["https://probe.invalid/"]]],
+        settings: ["monitoringEnabled": false])
+      let sameWithMonitoring = try plan(["outboundFormat": "xrayProfile", "secretRef": "fixture.a",
+        "failover": ["servers": ["fixture.b"], "targets": ["https://probe.invalid/"]]],
+        settings: ["monitoringEnabled": true])
+      let backupWithMonitoring = try plan(["outboundFormat": "xrayProfile", "secretRef": "fixture.b",
+        "failover": ["servers": ["fixture.a"], "targets": ["https://probe.invalid/"]]],
+        settings: ["monitoringEnabled": true])
+      try expect(backupWithMonitoring.adopts(running), "adopts refused plan differing only in monitoringEnabled")
+      try expect(TunnelPlan.sameEffectivePlan(try encoder.encode(running), try encoder.encode(sameWithMonitoring)),
+                 "sameEffectivePlan treated monitoringEnabled toggle as a plan change")
+      let realDiff = try plan(["outboundFormat": "xrayProfile", "secretRef": "fixture.a",
+        "failover": ["servers": ["fixture.b"], "targets": ["https://probe.invalid/"]]],
+        settings: ["muxEnabled": true])
+      try expect(!TunnelPlan.sameEffectivePlan(try encoder.encode(running), try encoder.encode(realDiff)),
+                 "sameEffectivePlan ignored real runtime change")
     }
 
     try check("runtime rejects stale reservations and late callbacks") {

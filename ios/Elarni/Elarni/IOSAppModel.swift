@@ -811,7 +811,7 @@ final class IOSAppModel {
     let store = try catalog()
     if vpn.connected, let node = store.selectedNodeID() {
       let plan = try await makePlan(nodeID: node)
-      if plan != vpn.savedPlan {
+      if !TunnelPlan.sameEffectivePlan(vpn.savedPlan, plan) {
         try await vpn.replacePlan(plan, settings: settings, automatic: automatic, allowBridgeRestart: {
           !automatic || (self.vpn.allowsAutomaticProviderRestart(settings: self.settings) && self.takeAutoBridgeRestart())
         })
