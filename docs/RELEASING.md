@@ -13,7 +13,8 @@ Release files are built by `.github/workflows/release.yml` on GitHub-hosted runn
 any cache from earlier builds. The self-hosted CI runners also run pull request and Dependabot code, so
 nothing they build is published.
 
-1. Run the workflow with stage `build` on the commit to release. It refuses a commit without a
+1. Choose the release commit after checking [Before you package](#before-you-package), then run the
+   workflow with stage `build` on it. It refuses a commit without a
    successful "checks passed" from Development checks, then builds the Linux packages, the Windows ZIP
    and MSI, the source archives and the unsigned APK, and records build provenance for each file.
 2. On the release machine, which holds the Android signing key and the release key, sign the APK,
@@ -134,13 +135,17 @@ never set it.
 
 Before choosing the release commit, run `git fetch --prune origin` in the development checkout
 and review, beside every open pull request (`gh pr list --state open --limit 500`), the work that
-`main` may lack: local branches not merged into it (`git branch --no-merged origin/main`), commits
-no remote branch has (`git log --branches --not --remotes --oneline`), detached worktree heads
-(`git worktree list`) and stashes (`git stash list`). These are candidates: a branch whose change
-landed under other commits still shows, so compare its change with `main` (`git merge-tree
---write-tree origin/main <branch>` prints the tree of `origin/main` when nothing is missing). A
-change meant for this release must be in the release commit; flag any that is not before starting
-the build.
+`main` may lack: local and remote branches not merged into it (`git branch --no-merged origin/main`
+and `git branch -r --no-merged origin/main`), commits no remote branch has
+(`git log --branches --not --remotes --oneline`), detached worktree heads and uncommitted changes
+in every worktree (`git worktree list`, then `git -C <path> status --short` for each path), and
+stashes (`git stash list`). These are candidates: a branch whose change landed under other commits
+still shows, so compare its change with `main`. With Git 2.38+, `git merge-tree --write-tree
+origin/main <branch>` prints the same tree OID as `git rev-parse 'origin/main^{tree}'` when
+nothing is missing; if it exits 1 with conflict output, `main` may have edited the same lines
+after the change landed rather than missed it, so inspect the diff directly. On older Git (or on
+conflict), inspect `git diff origin/main...<branch>`. A change meant for this release must be in
+the release commit; flag any that is not before starting the build.
 
 1. Bump `version` in `pubspec.yaml`; never reuse a published version.
 2. Build with the pinned toolchains (`mise.toml`, `rust-toolchain.toml`) from a
