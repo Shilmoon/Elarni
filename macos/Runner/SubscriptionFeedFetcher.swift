@@ -99,7 +99,7 @@ struct FeedResponse {
   var formatLinks: [String: String] = [:]
 }
 enum SubscriptionFeedFetcher {
-  static func invoke(_ method: String, _ payload: [String: Any]) throws -> [String: Any] {
+  static func invokeEnvelope(_ method: String, _ payload: [String: Any]) throws -> [String: Any] {
     let data = try JSONSerialization.data(withJSONObject: ["apiVersion": 1, "method": method, "payload": payload])
     guard let text = String(data: data, encoding: .utf8), let pointer = strdup(text) else { throw SubscriptionError.invalidFeed }
     defer { free(pointer) }
@@ -107,20 +107,27 @@ enum SubscriptionFeedFetcher {
     defer { CGoFree(response) }
     guard let bytes = String(cString: response).data(using: .utf8),
           let envelope = try JSONSerialization.jsonObject(with: bytes) as? [String: Any] else { throw SubscriptionError.fetchFailed }
-    guard envelope["success"] as? Bool == true else {
-      switch envelope["error"] as? String {
-      case "hwid_limit": throw SubscriptionError.hwidLimit
-      case "hwid_required": throw SubscriptionError.hwidRequired
-      case "invalid_target", "invalid_fetch_options": throw SubscriptionError.invalidURL
-      case "input_too_large": throw SubscriptionError.feedTooLarge
-      case "invalid_feed": throw SubscriptionError.invalidFeed
-      case "fetch_cancelled": throw CancellationError()
-      case let code? where ["dns_failed", "provider_unreachable", "provider_error", "rate_limited",
-                            "subscription_denied", "subscription_unavailable", "encrypted_feed"].contains(code):
-        throw SubscriptionError.fetchClass(code)
-      default: throw SubscriptionError.fetchFailed
-      }
+    return envelope
+  }
+
+  static func error(from envelope: [String: Any]) -> Error {
+    switch envelope["error"] as? String {
+    case "hwid_limit": return SubscriptionError.hwidLimit
+    case "hwid_required": return SubscriptionError.hwidRequired
+    case "invalid_target", "invalid_fetch_options": return SubscriptionError.invalidURL
+    case "input_too_large": return SubscriptionError.feedTooLarge
+    case "invalid_feed": return SubscriptionError.invalidFeed
+    case "canceled", "fetch_cancelled": return CancellationError()
+    case let code? where ["dns_failed", "provider_unreachable", "provider_error", "rate_limited",
+                          "subscription_denied", "subscription_unavailable", "encrypted_feed"].contains(code):
+      return SubscriptionError.fetchClass(code)
+    default: return SubscriptionError.fetchFailed
     }
+  }
+
+  static func invoke(_ method: String, _ payload: [String: Any]) throws -> [String: Any] {
+    let envelope = try invokeEnvelope(method, payload)
+    guard envelope["success"] as? Bool == true else { throw error(from: envelope) }
     guard let result = envelope["data"] as? [String: Any] else { throw SubscriptionError.fetchFailed }
     return result
   }
@@ -218,6 +225,68 @@ enum RoutingResourceFetcher {
     guard (result["bytes"] as? NSNumber)?.int64Value ?? 0 > 0 else { throw SubscriptionError.invalidFeed }
     let validators = GeofileValidators(etag: result["etag"] as? String, lastModified: result["lastModified"] as? String)
     return (true, validators == GeofileValidators() ? nil : validators)
+  }
+
+  /// Prepares routing assets in the core under a cancellable fetch operation (420 s budget).
+  static func prepareRoutingAssets(_ request: [String: Any]) async throws -> [String: Any] {
+    let id = UUID().uuidString.lowercased()
+    var arguments = request
+    arguments["operationId"] = id
+    arguments["resourceKind"] = "routingAssets"
+    let payload = arguments
+    _ = try SubscriptionFeedFetcher.invoke("prepareFetch", ["operationId": id, "resourceKind": "routingAssets"])
+    defer { _ = try? SubscriptionFeedFetcher.invoke("releaseFetch", ["operationId": id]) }
+    return try await withTaskCancellationHandler {
+      try Task.checkCancellation()
+      let envelope = try await Task.detached {
+        try SubscriptionFeedFetcher.invokeEnvelope("prepareRoutingAssets", payload)
+      }.value
+      try Task.checkCancellation()
+      return try decodeRoutingAssetsResponse(envelope)
+    } onCancel: {
+      _ = try? SubscriptionFeedFetcher.invoke("cancelFetch", ["operationId": id])
+    }
+  }
+
+  /// Removes unreferenced 64-hex (and, when enabled, legacy UUID) asset directories in the core.
+  static func retireRoutingAssets(root: URL, keep: [String], legacyUUID: Bool = true) throws {
+    let envelope = try SubscriptionFeedFetcher.invokeEnvelope("retireRoutingAssets", [
+      "root": root.standardizedFileURL.path,
+      "keep": keep,
+      "legacyUUID": legacyUUID,
+    ])
+    guard envelope["success"] as? Bool == true else {
+      throw RoutingStoreError.invalidCatalog
+    }
+  }
+
+  private static func decodeRoutingAssetsResponse(_ envelope: [String: Any]) throws -> [String: Any] {
+    guard envelope["success"] as? Bool == true else {
+      switch envelope["error"] as? String {
+      case "canceled", "fetch_cancelled": throw CancellationError()
+      case "input_too_large": throw RoutingStoreError.geofileTooLarge
+      case "missing_geodata":
+        if let data = envelope["data"] as? [String: Any],
+           let missing = data["missing"] as? [String], !missing.isEmpty {
+          throw RoutingStoreError.missingGeodata(missing)
+        }
+        throw RoutingStoreError.invalidImport
+      case "invalid_assets", "invalid_geodata", "assets_unavailable":
+        throw RoutingStoreError.invalidImport
+      default:
+        throw SubscriptionFeedFetcher.error(from: envelope)
+      }
+    }
+    guard let result = envelope["data"] as? [String: Any] else { throw SubscriptionError.fetchFailed }
+    if let warning = result["warning"] as? [String: Any],
+       let codes = warning["riskCodes"] as? [String], let chain = warning["chain"] as? [String] {
+      throw SubscriptionApprovalRequirement(
+        riskCodes: codes.compactMap(SubscriptionRiskCode.init(rawValue:)),
+        candidateChain: chain,
+        destinations: warning["destinations"] as? [String] ?? []
+      )
+    }
+    return result
   }
 
   private static func fetchResource(_ url: URL, kind: String, approvedChain: [String], stored: GeofileValidators?,

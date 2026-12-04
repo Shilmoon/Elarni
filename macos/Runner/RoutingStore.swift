@@ -11,7 +11,7 @@ enum RoutingStoreError: Error {
   // Selectors whose codes the geofiles lack although a Proxy rule or another reference needs them.
   case missingGeodata([String])
   case routeModelTooLarge
-  // A geofile the core would load whole is over maxGeofileBytes.
+  // A geofile the core would load whole is over 64 MiB.
   case geofileTooLarge
 }
 struct RuntimeRoutingRevision: Equatable {
@@ -28,9 +28,6 @@ final class RoutingStore {
 #else
   static let maxRouteModelBytes = 8 * 1024 * 1024
 #endif
-  // The core reads each geofile whole; a downloaded original may be up to libXray's geo.MaxSourceBytes.
-  nonisolated static let maxGeofileBytes = 64 * 1024 * 1024
-  nonisolated static let maxOriginalGeofileBytes = 256 * 1024 * 1024
   nonisolated static let geofileTooLargeMessage = "A geofile is over 64 MB, which the core cannot load whole. " +
     "Turn on Reduce routing-data size for this profile or use a smaller geofile."
   private var staging = false
@@ -92,9 +89,9 @@ final class RoutingStore {
   var publishManaged: ((ManagedCandidate) async throws -> Void)?
   var now: () -> Date = Date.init
   var jitter: () -> Double = { Double.random(in: -1...1) }
-  // Saves the download to the given file. Given the stored file's validators, false means that file is current.
-  var fetchGeofile: (URL, GeofileValidators?, URL) async throws -> (downloaded: Bool, validators: GeofileValidators?) = { url, stored, file in
-    try await RoutingResourceFetcher.fetchGeofile(url, stored: stored, to: file)
+  // Prepares the profile's geoip/geosite files in the core; tests may intercept the invoke request.
+  var prepareRoutingAssets: ([String: Any]) async throws -> [String: Any] = { request in
+    try await RoutingResourceFetcher.prepareRoutingAssets(request)
   }
   // The server configs of these subscriptions; their own rules may name geodata codes.
   var serverConfigs: ([String]) throws -> [Any] = { _ in [] }
@@ -182,7 +179,8 @@ final class RoutingStore {
         workingProfile: try JSONSerialization.data(withJSONObject: profile, options: [.sortedKeys]),
         routeModel: try JSONSerialization.data(withJSONObject: model, options: [.sortedKeys]),
         edited: edited, enabled: enabled, updatedAt: Date(), geofileStatus: hasGeo ? "pending" : "ready",
-        geoipURL: profile["Geoipurl"] as? String, geositeURL: profile["Geositeurl"] as? String))
+        geoipURL: profile["Geoipurl"] as? String, geositeURL: profile["Geositeurl"] as? String,
+        reductionStatus: "disabled"))
       try rebuildManaged(index: catalog.profiles.count - 1)
     }
     for (source, route) in assignments {
@@ -267,7 +265,8 @@ final class RoutingStore {
         geoipURL: profile["Geoipurl"] as? String,
         geositeURL: profile["Geositeurl"] as? String,
         lastGeoRefresh: nil,
-        assetRevision: nil
+        assetRevision: nil,
+        reductionStatus: "disabled"
       ))
     }
     if decoded.activate {
@@ -327,7 +326,8 @@ final class RoutingStore {
         geoipURL: profile["Geoipurl"] as? String,
         geositeURL: profile["Geositeurl"] as? String,
         lastGeoRefresh: nil,
-        assetRevision: nil
+        assetRevision: nil,
+        reductionStatus: "disabled"
       ))
       if catalog.assignments[subscriptionID] == nil, !isManual(subscriptionID: subscriptionID) {
         catalog.assignments[subscriptionID] = id
@@ -385,7 +385,6 @@ final class RoutingStore {
     catalog.profiles[index].geositeURL = profile["Geositeurl"] as? String
     catalog.profiles[index].geofileStatus = "pending"
     // The active plan keeps its usable revision until preparation succeeds.
-    catalog.profiles[index].reductionStatus = "Awaiting routing data update."
   }
 
   func duplicate(id: String) throws -> [String: Any] {
@@ -577,7 +576,7 @@ final class RoutingStore {
               }) else { return false }
       }
     }
-    if held.reductionStatus == "reduced",
+    if held.reductionStatus == "ready",
        named.external ||
        !named.lists.isSubset(of: Self.geodataLists(routeModel: held.routeModel, servers: (held.serverGeodata ?? []) + (held.otherGeodata ?? [])).lists) {
       return false
@@ -614,23 +613,18 @@ final class RoutingStore {
     let keptAssets = assetRevisions
       .union(catalog.profiles.flatMap { [$0.assetRevision, $0.originalAssetRevision].compactMap { $0 } })
       .union(pendingAssetRevisions.values.flatMap { $0 })
-    let keys: Set<URLResourceKey> = [.isDirectoryKey, .isRegularFileKey, .isSymbolicLinkKey]
-    for (directory, kept, assets) in [(revisionsURL, keptRoutes, false), (assetsURL, keptAssets, true)] {
-      for url in try FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: Array(keys), options: [.skipsHiddenFiles]) {
-        let name = url.lastPathComponent
-        guard !kept.contains(name) else { continue }
-        let values = try url.resourceValues(forKeys: keys)
-        guard values.isSymbolicLink != true else { continue }
-        if assets {
-          guard values.isDirectory == true, UUID(uuidString: name)?.uuidString.lowercased() == name else { continue }
-        } else {
-          guard values.isRegularFile == true, name.hasPrefix("route-model-"), name.hasSuffix(".json") else { continue }
-          let digest = name.dropFirst("route-model-".count).dropLast(".json".count)
-          guard digest.count == 64, digest.allSatisfy(\.isHexDigit) else { continue }
-        }
-        try FileManager.default.removeItem(at: url)
-      }
+    let keys: Set<URLResourceKey> = [.isRegularFileKey, .isSymbolicLinkKey]
+    for url in try FileManager.default.contentsOfDirectory(at: revisionsURL, includingPropertiesForKeys: Array(keys), options: [.skipsHiddenFiles]) {
+      let name = url.lastPathComponent
+      guard !keptRoutes.contains(name) else { continue }
+      let values = try url.resourceValues(forKeys: keys)
+      guard values.isSymbolicLink != true, values.isRegularFile == true,
+            name.hasPrefix("route-model-"), name.hasSuffix(".json") else { continue }
+      let digest = name.dropFirst("route-model-".count).dropLast(".json".count)
+      guard digest.count == 64, digest.allSatisfy(\.isHexDigit) else { continue }
+      try FileManager.default.removeItem(at: url)
     }
+    try RoutingResourceFetcher.retireRoutingAssets(root: assetsURL, keep: keptAssets.sorted(), legacyUUID: true)
   }
 
   /// Whether the routes a probe would get leave every connection to the proxy, which nested probes need; nil
@@ -652,10 +646,49 @@ final class RoutingStore {
   private var probePolicies: [String: Bool] = [:]
   private var modelDigests: [String: (model: Data, digest: String)] = [:]
 
+  nonisolated static func isHexAssetRevision(_ value: String) -> Bool {
+    let bytes = Array(value.utf8)
+    return bytes.count == 64 && bytes.allSatisfy { ($0 >= 0x30 && $0 <= 0x39) || ($0 >= 0x61 && $0 <= 0x66) }
+  }
+
+  nonisolated static func isLegacyUUIDAssetRevision(_ value: String) -> Bool {
+    let bytes = Array(value.utf8)
+    guard bytes.count == 36 else { return false }
+    for (index, byte) in bytes.enumerated() {
+      if index == 8 || index == 13 || index == 18 || index == 23 {
+        guard byte == 0x2d else { return false }
+      } else {
+        guard (byte >= 0x30 && byte <= 0x39) || (byte >= 0x61 && byte <= 0x66) else { return false }
+      }
+    }
+    return true
+  }
+
+  nonisolated static func isValidAssetRevision(_ value: String) -> Bool {
+    isHexAssetRevision(value) || isLegacyUUIDAssetRevision(value)
+  }
+
+  nonisolated static func normalizeReductionStatus(_ raw: String?) -> String? {
+    switch raw {
+    case nil: return "disabled"
+    case "ready", "disabled", "fullFileFallback": return raw
+    case "reduced": return "ready"
+    case let value? where value.hasPrefix("Using complete files"): return "fullFileFallback"
+    case let value? where value.hasPrefix("Awaiting"): return nil
+    default: return raw
+    }
+  }
+
+  private nonisolated static func randomHexRevision() throws -> String {
+    var bytes = [UInt8](repeating: 0, count: 32)
+    guard SecRandomCopyBytes(kSecRandomDefault, bytes.count, &bytes) == errSecSuccess else {
+      throw RoutingStoreError.invalidCatalog
+    }
+    return bytes.map { String(format: "%02x", $0) }.joined()
+  }
+
   private func assetDirectory(_ revision: String) throws -> String {
-    guard revision.count <= 64,
-          revision.allSatisfy({ $0.isASCII && ($0.isLetter || $0.isNumber || ".-_".contains($0)) })
-    else { throw RoutingStoreError.invalidCatalog }
+    guard Self.isValidAssetRevision(revision) else { throw RoutingStoreError.invalidCatalog }
     let url = assetsURL.appendingPathComponent(revision, isDirectory: true)
     var isDirectory: ObjCBool = false
     guard FileManager.default.fileExists(atPath: url.path, isDirectory: &isDirectory),
@@ -747,11 +780,12 @@ final class RoutingStore {
       return snapshot()
     }
     guard let publish else { throw RoutingStoreError.invalidImport }
-    let sources = [
-      (catalog.profiles[index].geoipURL, "geoip.dat", "geoip", "ip"),
-      (catalog.profiles[index].geositeURL, "geosite.dat", "geosite", "domain"),
-    ].compactMap { source, filename, name, kind in
-      source.flatMap { $0.isEmpty ? nil : ($0, filename, name, kind) }
+    let sources: [(name: String, url: String, downloadedSource: String?, validators: GeofileValidators?)] = [
+      ("geoip", previous.geoipURL, previous.geoipDownloadedSource, previous.geoipValidators),
+      ("geosite", previous.geositeURL, previous.geositeDownloadedSource, previous.geositeValidators),
+    ].compactMap { name, source, downloaded, validators in
+      guard let source, !source.isEmpty else { return nil }
+      return (name, source, downloaded, validators)
     }
     if sources.isEmpty {
       var updated = previous
@@ -760,128 +794,136 @@ final class RoutingStore {
       updated.assetRevision = nil
       updated.originalAssetRevision = nil
       updated.originalGeofileDigests = nil
+      updated.geoipDownloadedSource = nil
+      updated.geositeDownloadedSource = nil
+      updated.geoipValidators = nil
+      updated.geositeValidators = nil
       updated.reductionStatus = "disabled"
       updated.skippedGeodata = nil
       try await publish(ManagedCandidate(record: updated, generation: previous.publicationGeneration))
       return snapshot()
     }
-    let staging = assetsURL.appendingPathComponent(".staging-\(UUID().uuidString)", isDirectory: true)
     do {
-      try FileManager.default.createDirectory(at: staging, withIntermediateDirectories: true)
-      var updated = previous
-      for (source, filename, name, kind) in sources {
-        let oldFile = (previous.originalAssetRevision ?? previous.assetRevision).map {
-          assetsURL.appendingPathComponent($0).appendingPathComponent(filename)
-        }
-        let downloadedSource = name == "geoip" ? previous.geoipDownloadedSource : previous.geositeDownloadedSource
-        if ((!force && fresh) || (file != nil && file != name)), source == downloadedSource, let oldFile,
-           FileManager.default.fileExists(atPath: oldFile.path) {
-          try FileManager.default.copyItem(at: oldFile, to: staging.appendingPathComponent(filename))
-        } else {
-          guard let url = URL(string: source) else { throw RoutingStoreError.invalidImport }
-          // The stored file's validators hold only for the link it came from.
-          let current = source == downloadedSource ? oldFile.flatMap { FileManager.default.fileExists(atPath: $0.path) ? $0 : nil } : nil
-          let stored = current == nil ? nil : (name == "geoip" ? previous.geoipValidators : previous.geositeValidators)
-          let download = try await fetchGeofile(url, stored, staging.appendingPathComponent(filename))
+      let profile = try JSONSerialization.jsonObject(with: previous.workingProfile) as? [String: Any]
+      let chunked = profile?["UseChunkFiles"] as? Bool == true || profile?["UseChunkFiles"] as? String == "true"
+      let refs = serverRefs(assignedSubscriptions(id))
+      let servers = try serverSelectors(id)
+      let others = otherSelectors(id)
+      let collected = try Self.collectAssetSelectors(routes: previous.routeModel, servers: servers, others: others)
+
+      var previousHex = ""
+      if let legacyBase = previous.originalAssetRevision ?? previous.assetRevision {
+        if Self.isHexAssetRevision(legacyBase) {
+          previousHex = legacyBase
+        } else if Self.isLegacyUUIDAssetRevision(legacyBase) {
+          let seedRevision = try Self.randomHexRevision()
+          pendingAssetRevisions[id, default: []].insert(seedRevision)
+          let assets = assetsURL
+          let seeded = try await Self.offMain {
+            try Self.seedLegacyAssets(assets: assets, legacyRevision: legacyBase, seedRevision: seedRevision, sources: sources)
+          }
           try Task.checkCancellation()
           guard catalog.profiles.first(where: { $0.id == id })?.publicationGeneration == previous.publicationGeneration else {
             throw CancellationError()
           }
-          if download.downloaded {
-            guard FileManager.default.fileExists(atPath: staging.appendingPathComponent(filename).path) else { throw RoutingStoreError.invalidImport }
-          } else if let current, stored != nil {
-            try FileManager.default.copyItem(at: current, to: staging.appendingPathComponent(filename))
-          } else {
-            throw RoutingStoreError.invalidImport
-          }
-          if name == "geoip" {
-            updated.geoipUpdatedAt = now(); updated.geoipDownloadedSource = source; updated.geoipValidators = download.validators
-          } else {
-            updated.geositeUpdatedAt = now(); updated.geositeDownloadedSource = source; updated.geositeValidators = download.validators
-          }
+          if seeded { previousHex = seedRevision }
         }
-        try await Self.offMain { try Self.validateGeofile(directory: staging, name: name, kind: kind) }
       }
+
+      // Named before its files exist, so a concurrent reclaimUnusedFiles never removes the in-flight stage.
+      let reservedRevision = try Self.randomHexRevision()
+      pendingAssetRevisions[id, default: []].insert(reservedRevision)
+
+      let files = Dictionary(uniqueKeysWithValues: sources.map { ($0.name, $0.url) })
+      let changedFiles = sources.filter { $0.downloadedSource != nil && $0.url != $0.downloadedSource }.map(\.name)
+      let requestRefresh: Bool
+      let requestFile: String
+      if force || !fresh || previous.geofileStatus == "failed" {
+        requestRefresh = true
+        requestFile = file ?? ""
+      } else if !changedFiles.isEmpty {
+        requestRefresh = true
+        requestFile = changedFiles.count == 1 ? changedFiles[0] : ""
+      } else {
+        requestRefresh = false
+        requestFile = ""
+      }
+      let request: [String: Any] = [
+        "root": assetsURL.standardizedFileURL.path,
+        "revision": reservedRevision,
+        "previous": previousHex,
+        "files": files,
+        "selectors": collected.selectors,
+        "optional": collected.optional,
+        "reduce": chunked,
+        "refresh": requestRefresh,
+        "file": requestFile,
+      ]
+      let prepared = try await prepareRoutingAssets(request)
+      try Task.checkCancellation()
       guard let currentIndex = catalog.profiles.firstIndex(where: { $0.id == id }),
             catalog.profiles[currentIndex].publicationGeneration == previous.publicationGeneration else {
+        throw CancellationError()
+      }
+      guard let revision = prepared["assetRevision"] as? String,
+            Self.isHexAssetRevision(revision),
+            let preparedFiles = prepared["geofiles"] as? [[String: Any]],
+            let reductionStatus = prepared["reductionStatus"] as? String,
+            ["ready", "disabled", "fullFileFallback"].contains(reductionStatus) else {
         throw RoutingStoreError.invalidImport
       }
-      let beforePublish = catalog.profiles[currentIndex]
-      let downloadMetadata = updated
-      updated = beforePublish
-      updated.geoipUpdatedAt = downloadMetadata.geoipUpdatedAt
-      updated.geositeUpdatedAt = downloadMetadata.geositeUpdatedAt
-      updated.geoipDownloadedSource = downloadMetadata.geoipDownloadedSource
-      updated.geositeDownloadedSource = downloadMetadata.geositeDownloadedSource
-      updated.geoipValidators = downloadMetadata.geoipValidators
-      updated.geositeValidators = downloadMetadata.geositeValidators
-      let revision: String
-      let assets = assetsURL
-      let retainedOriginal = previous.originalAssetRevision ?? previous.assetRevision
-      let unchanged = try await Self.offMain { retainedOriginal.map { Self.sameGeofiles(staging, assets.appendingPathComponent($0)) } ?? false }
-      if let retained = retainedOriginal, unchanged {
-        revision = retained
-        try FileManager.default.removeItem(at: staging)
-      } else {
-        revision = UUID().uuidString.lowercased()
-        pendingAssetRevisions[id, default: []].insert(revision)
-        try FileManager.default.moveItem(at: staging, to: assetsURL.appendingPathComponent(revision))
+
+      var updated = catalog.profiles[currentIndex]
+      let completedAt = now()
+      var digests: [String: String] = [:]
+      for entry in preparedFiles {
+        guard let name = entry["name"] as? String,
+              let sha = entry["originalSha256"] as? String, !sha.isEmpty else {
+          throw RoutingStoreError.invalidImport
+        }
+        digests[name] = sha
+        let downloaded = entry["downloaded"] as? Bool == true
+        if name == "geoip" {
+          if downloaded {
+            updated.geoipUpdatedAt = completedAt
+            updated.geoipDownloadedSource = files["geoip"]
+          } else if updated.geoipDownloadedSource == nil {
+            updated.geoipDownloadedSource = files["geoip"]
+          }
+        } else if name == "geosite" {
+          if downloaded {
+            updated.geositeUpdatedAt = completedAt
+            updated.geositeDownloadedSource = files["geosite"]
+          } else if updated.geositeDownloadedSource == nil {
+            updated.geositeDownloadedSource = files["geosite"]
+          }
+        }
       }
-      let destination = assetsURL.appendingPathComponent(revision, isDirectory: true)
-      updated.originalAssetRevision = revision
-      updated.originalGeofileDigests = try await Self.offMain { try Self.geofileDigests(in: destination) }
+      guard Set(digests.keys) == Set(files.keys) else { throw RoutingStoreError.invalidImport }
+      if files["geoip"] == nil { updated.geoipDownloadedSource = nil }
+      if files["geosite"] == nil { updated.geositeDownloadedSource = nil }
       updated.assetRevision = revision
-      updated.reductionStatus = "disabled"
-      updated.skippedGeodata = nil
-      let profile = try JSONSerialization.jsonObject(with: previous.workingProfile) as? [String: Any]
-      let chunked = profile?["UseChunkFiles"] as? Bool == true || profile?["UseChunkFiles"] as? String == "true"
-      updated.serverGeodataRefs = serverRefs(assignedSubscriptions(id))
-      let servers = try serverSelectors(id)
+      updated.originalAssetRevision = revision
+      updated.originalGeofileDigests = digests.isEmpty ? nil : digests
+      // Validators now live in each revision's <name>.source.json.
+      updated.geoipValidators = nil
+      updated.geositeValidators = nil
+      updated.reductionStatus = reductionStatus
+      updated.skippedGeodata = prepared["skippedGeodata"] as? [String] ?? []
+      updated.serverGeodataRefs = refs
       updated.serverGeodata = servers
-      let others = otherSelectors(id)
       updated.otherGeodata = others
-      do {
-        // Complete files need a derived revision only to hold empty records for skipped codes.
-        // Named before its files exist, so that reclaimUnusedFiles leaves them while they are written off the main actor.
-        let derivedRevision = UUID().uuidString.lowercased()
-        pendingAssetRevisions[id, default: []].insert(derivedRevision)
-        let routeModel = previous.routeModel, retainedDerived = previous.assetRevision
-        let derived = try await Self.offMain { () -> (skipped: [String], kept: Bool)? in
-          guard let skipped = try Self.reduceGeofiles(assets: assets, revision: derivedRevision, original: destination,
-            routes: routeModel, servers: servers, others: others, reduce: chunked) else { return nil }
-          let kept = retainedDerived.map {
-            Self.sameGeofiles(assets.appendingPathComponent(derivedRevision), assets.appendingPathComponent($0))
-          } ?? false
-          if kept { try FileManager.default.removeItem(at: assets.appendingPathComponent(derivedRevision)) }
-          return (skipped, kept)
-        }
-        if let derived {
-          updated.assetRevision = derived.kept ? retainedDerived : derivedRevision
-          updated.skippedGeodata = derived.skipped
-        }
-        if chunked { updated.reductionStatus = "reduced" }
-      } catch RoutingStoreError.missingGeodata(let missing) {
-        throw RoutingStoreError.missingGeodata(missing)
-      } catch RoutingStoreError.geofileTooLarge {
-        throw RoutingStoreError.geofileTooLarge
-      } catch {
-        if chunked { updated.reductionStatus = "Using complete files: reduction could not preserve every reference." }
-      }
-      // Complete files serve when reduction is off or fails.
-      let loaded = assetsURL.appendingPathComponent(updated.assetRevision ?? revision)
-      guard ["geoip.dat", "geosite.dat"].allSatisfy({
-        ((try? loaded.appendingPathComponent($0).resourceValues(forKeys: [.fileSizeKey]))?.fileSize ?? 0) <= Self.maxGeofileBytes
-      }) else { throw RoutingStoreError.geofileTooLarge }
-      updated.lastGeoRefresh = now()
+      updated.lastGeoRefresh = completedAt
       updated.geofileStatus = "ready"
       updated.geofileError = nil
       updated.publicationGeneration = UUID()
       try await publish(ManagedCandidate(record: updated, generation: previous.publicationGeneration))
       geofileRetryAfter.removeValue(forKey: id)
       return snapshot()
+    } catch is CancellationError {
+      throw CancellationError()
     } catch {
       geofileRetryAfter[id] = now().addingTimeInterval(15 * 60)
-      try? FileManager.default.removeItem(at: staging)
       if let currentIndex = catalog.profiles.firstIndex(where: { $0.id == id }),
          catalog.profiles[currentIndex].publicationGeneration == previous.publicationGeneration {
         catalog.profiles[currentIndex].geofileStatus = "failed"
@@ -897,34 +939,48 @@ final class RoutingStore {
     }
   }
 
-  /// Reading, comparing and writing geofiles of tens of megabytes runs off the main actor, which draws the window.
+  /// Copies a legacy UUID directory's originals and stored validators into a temporary 64-hex directory
+  /// so the first Go preparation reuses them without re-downloading.
+  private nonisolated static func seedLegacyAssets(
+    assets: URL,
+    legacyRevision: String,
+    seedRevision: String,
+    sources: [(name: String, url: String, downloadedSource: String?, validators: GeofileValidators?)]
+  ) throws -> Bool {
+    let legacyDir = assets.appendingPathComponent(legacyRevision, isDirectory: true)
+    let dirValues = try? legacyDir.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey])
+    guard dirValues?.isSymbolicLink != true, dirValues?.isDirectory == true else { return false }
+    let seedDir = assets.appendingPathComponent(seedRevision, isDirectory: true)
+    var copied = false
+    do {
+      for item in sources where item.downloadedSource == nil || item.downloadedSource == item.url {
+        let sourceFile = legacyDir.appendingPathComponent(item.name + ".dat")
+        let values = try? sourceFile.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey])
+        guard values?.isSymbolicLink != true, values?.isRegularFile == true else { continue }
+        if !copied {
+          try FileManager.default.createDirectory(at: seedDir, withIntermediateDirectories: false)
+          copied = true
+        }
+        try FileManager.default.copyItem(at: sourceFile, to: seedDir.appendingPathComponent(item.name + ".original.dat"))
+        if let downloadedSource = item.downloadedSource, !downloadedSource.isEmpty, let validators = item.validators,
+           (validators.etag?.isEmpty == false || validators.lastModified?.isEmpty == false) {
+          var meta: [String: String] = ["url": downloadedSource]
+          if let etag = validators.etag, !etag.isEmpty { meta["etag"] = etag }
+          if let lastModified = validators.lastModified, !lastModified.isEmpty { meta["lastModified"] = lastModified }
+          try JSONSerialization.data(withJSONObject: meta, options: [.sortedKeys])
+            .write(to: seedDir.appendingPathComponent(item.name + ".source.json"), options: [.atomic])
+        }
+      }
+      return copied
+    } catch {
+      if copied { try? FileManager.default.removeItem(at: seedDir) }
+      throw error
+    }
+  }
+
+  /// Disk I/O during one-time legacy asset seeding runs off the main actor, which draws the window.
   private nonisolated static func offMain<T: Sendable>(_ work: @escaping @Sendable () throws -> T) async throws -> T {
     try await Task.detached(priority: .userInitiated, operation: work).value
-  }
-
-  private nonisolated static func sameGeofiles(_ first: URL, _ second: URL) -> Bool {
-    ["geoip.dat", "geosite.dat"].allSatisfy { name in
-      let a = first.appendingPathComponent(name).path, b = second.appendingPathComponent(name).path
-      let exists = FileManager.default.fileExists(atPath: a)
-      return exists == FileManager.default.fileExists(atPath: b) &&
-        (!exists || FileManager.default.contentsEqual(atPath: a, andPath: b))
-    }
-  }
-
-  private nonisolated static func geofileDigests(in directory: URL) throws -> [String: String] {
-    var digests: [String: String] = [:]
-    for name in ["geoip", "geosite"] {
-      let file = directory.appendingPathComponent(name + ".dat")
-      guard FileManager.default.fileExists(atPath: file.path) else { continue }
-      let handle = try FileHandle(forReadingFrom: file)
-      defer { try? handle.close() }
-      var hasher = SHA256()
-      while let chunk = try handle.read(upToCount: 65_536), !chunk.isEmpty {
-        hasher.update(data: chunk)
-      }
-      digests[name] = hasher.finalize().map { String(format: "%02x", $0) }.joined()
-    }
-    return digests
   }
 
   // A failed refresh is due again after its retry delay, like a pending one: one failure (offline at the
@@ -1125,135 +1181,71 @@ final class RoutingStore {
     }) else { throw CancellationError() }
   }
 
-  // Returns nil when complete files serve unchanged. Direct and Block rules and domestic DNS
-  // domains may name codes the geofiles lack: those get empty records, which Xray loads as
-  // matching nothing. Every other reference needs its record.
-  // The reduced files go to the directory [revision] of [assets]; the result names the skipped codes.
-  /// `others`: lists kept when the files have them, and left empty when not ("geosite:cn", `otherSelectors`).
-  private nonisolated static func reduceGeofiles(assets: URL, revision: String, original: URL, routes: Data, servers: [String],
-    others: [String] = [], reduce: Bool) throws -> [String]? {
-    var references: [String: Set<String>] = ["geoip": [], "geosite": []]
-    var optional: [String: Set<String>] = ["geoip": [], "geosite": []]
-    func collect(_ value: Any, skippable: Bool = false) throws {
+  // Collects required (`selectors`) and skippable (`optional`) geodata references for libXray/geo.
+  // Direct and Block rules, domestic DNS domains, and `others` (`otherSelectors`) are optional so missing codes
+  // become empty records; Proxy rules, server configs, and negated selectors are required.
+  private nonisolated static func collectAssetSelectors(routes: Data, servers: [String],
+    others: [String] = []) throws -> (selectors: [String], optional: [String]) {
+    var selectors: Set<String> = []
+    var optional: Set<String> = []
+    func collect(_ value: Any, skippable: Bool = false) {
       if let values = value as? [String: Any] {
-        for (key, value) in values { try collect(key, skippable: skippable); try collect(value, skippable: skippable) }
-      } else if let values = value as? [Any] { for value in values { try collect(value, skippable: skippable) } }
+        for (key, value) in values { collect(key, skippable: skippable); collect(value, skippable: skippable) }
+      } else if let values = value as? [Any] { for value in values { collect(value, skippable: skippable) } }
       else if let value = value as? String {
         // Xray reads a leading ! on an IP rule like one before the code.
         let bare = String(value.drop(while: { $0 == "!" }))
         let lowered = bare.lowercased()
         // Xray reads ext-site: and ext-domain: from the named file as it does ext:.
-        guard !["ext:", "ext-ip:", "ext-site:", "ext-domain:"].contains(where: lowered.hasPrefix) else {
-          throw RoutingStoreError.invalidImport
+        if ["ext:", "ext-ip:", "ext-site:", "ext-domain:"].contains(where: lowered.hasPrefix) {
+          let leading = String(value.prefix(while: { $0 == "!" }))
+          selectors.insert(leading + lowered)
+          return
         }
         for kind in ["geoip", "geosite"] where lowered.hasPrefix(kind + ":") {
           let selector = bare.dropFirst(kind.count + 1)
           let code = selector.split(separator: "@", maxSplits: 1).first
-            .map { String($0).trimmingCharacters(in: CharacterSet(charactersIn: "!" )).uppercased() } ?? ""
-          guard !code.isEmpty else { throw RoutingStoreError.invalidImport }
+            .map { String($0).trimmingCharacters(in: CharacterSet(charactersIn: "!")) } ?? ""
+          guard !code.isEmpty else { continue }
           // An empty record would make a negated selector match everything.
-          if skippable && bare == value && !selector.hasPrefix("!") { optional[kind, default: []].insert(code) }
-          else { references[kind, default: []].insert(code) }
+          if skippable && bare == value && !selector.hasPrefix("!") {
+            optional.insert("\(kind):\(code.lowercased())")
+          } else {
+            selectors.insert(value)
+          }
         }
       }
     }
     var model = try JSONSerialization.jsonObject(with: routes) as? [String: Any] ?? [:]
     for rule in model.removeValue(forKey: "rules") as? [Any] ?? [] {
-      try collect(rule, skippable: ["direct", "block"].contains((rule as? [String: Any])?["action"] as? String ?? ""))
+      collect(rule, skippable: ["direct", "block"].contains((rule as? [String: Any])?["action"] as? String ?? ""))
     }
     if var dns = model["dnsPolicy"] as? [String: Any] {
-      try collect(dns.removeValue(forKey: "domesticDomains") ?? [], skippable: true)
+      collect(dns.removeValue(forKey: "domesticDomains") ?? [], skippable: true)
       model["dnsPolicy"] = dns
     }
-    try collect(model)
-    try collect(servers)
+    collect(model)
+    collect(servers)
     for list in others {
-      for kind in ["geoip", "geosite"] where list.hasPrefix(kind + ":") {
-        optional[kind, default: []].insert(list.dropFirst(kind.count + 1).uppercased())
-      }
+      optional.insert(list)
     }
-    var outputs: [(name: String, kind: String, data: Data)] = []
-    var skipped: [String] = []
-    for (name, kind) in [("geoip", "ip"), ("geosite", "domain")] {
-      let file = original.appendingPathComponent(name + ".dat")
-      let wanted = references[name, default: []].union(optional[name, default: []])
-      guard FileManager.default.fileExists(atPath: file.path) else {
-        guard wanted.isEmpty else { throw RoutingStoreError.invalidImport }
-        continue
-      }
-      // Mapped, the original's pages stay file-backed and evictable instead of filling the heap.
-      let retained = try Self.retainGeodataRecords(Data(contentsOf: file, options: .alwaysMapped), codes: wanted, keepAll: !reduce)
-      guard retained.data.count <= Self.maxGeofileBytes else { throw RoutingStoreError.geofileTooLarge }
-      let missing = retained.missing.intersection(references[name, default: []])
-      guard missing.isEmpty else {
-        throw RoutingStoreError.missingGeodata(missing.sorted().map { "\(name):\($0.lowercased())" })
-      }
-      var data = retained.data
-      for code in retained.missing.sorted() {
-        // Field 1 holding a record whose only field is the code; Xray needs one-byte lengths.
-        let bytes = Data(code.utf8)
-        guard bytes.count < 126 else { throw RoutingStoreError.invalidImport }
-        data.append(contentsOf: [10, UInt8(bytes.count + 2), 10, UInt8(bytes.count)])
-        data.append(bytes)
-        skipped.append("\(name):\(code.lowercased())")
-      }
-      outputs.append((name: name, kind: kind, data: data))
-    }
-    guard reduce || !skipped.isEmpty else { return nil }
-    let derived = assets.appendingPathComponent(revision, isDirectory: true)
-    try FileManager.default.createDirectory(at: derived, withIntermediateDirectories: true)
-    do {
-      for (name, kind, data) in outputs {
-        try data.write(to: derived.appendingPathComponent(name + ".dat"), options: [.atomic])
-        try validateGeofile(directory: derived, name: name, kind: kind)
-      }
-      return skipped
-    } catch {
-      try? FileManager.default.removeItem(at: derived)
-      throw error
-    }
+    return (selectors.sorted(), optional.sorted())
   }
 
-  // Keep complete protobuf records for `codes`, or every record with `keepAll`, including
-  // attributes and unknown nested fields. Also returns the requested codes the data lacks.
-  nonisolated static func retainGeodataRecords(_ data: Data, codes: Set<String>, keepAll: Bool = false) throws -> (data: Data, missing: Set<String>) {
-    guard data.count <= maxOriginalGeofileBytes else { throw RoutingStoreError.invalidImport }
-    var offset = 0
-    func varint(end: Int) throws -> Int {
-      var value: UInt64 = 0
-      for shift in stride(from: 0, through: 63, by: 7) {
-        guard offset < end else { throw RoutingStoreError.invalidImport }
-        let byte = data[offset]; offset += 1
-        guard shift != 63 || byte <= 1 else { throw RoutingStoreError.invalidImport }
-        value |= UInt64(byte & 127) << shift
-        if byte & 128 == 0 {
-          guard value <= UInt64(Int.max) else { throw RoutingStoreError.invalidImport }
-          return Int(value)
-        }
+  /// Resolves the complete original geofile as `<rev>/<name>.original.dat` when present,
+  /// falling back to the legacy `<orig>/<name>.dat` layout.
+  private func originalAssetURL(for profile: RoutingRecord, name: String) -> URL? {
+    if let rev = profile.assetRevision, Self.isValidAssetRevision(rev) {
+      let current = assetsURL.appendingPathComponent(rev, isDirectory: true)
+        .appendingPathComponent(name + ".original.dat")
+      if FileManager.default.fileExists(atPath: current.path) {
+        return current
       }
-      throw RoutingStoreError.invalidImport
     }
-    var result = Data()
-    var found = Set<String>()
-    while offset < data.count {
-      let start = offset
-      guard try varint(end: data.count) == 10 else { throw RoutingStoreError.invalidImport }
-      let length = try varint(end: data.count)
-      guard length <= data.count - offset else { throw RoutingStoreError.invalidImport }
-      let end = offset + length
-      guard try varint(end: end) == 10 else { throw RoutingStoreError.invalidImport }
-      let codeLength = try varint(end: end)
-      guard codeLength <= end - offset,
-            let code = String(data: data[offset..<(offset + codeLength)], encoding: .utf8) else {
-        throw RoutingStoreError.invalidImport
-      }
-      if codes.contains(code.uppercased()) {
-        if !keepAll { result.append(data[start..<end]) }
-        found.insert(code.uppercased())
-      }
-      offset = end
-    }
-    return (keepAll ? data : result, codes.subtracting(found))
+    guard let legacy = profile.originalAssetRevision ?? profile.assetRevision,
+          Self.isValidAssetRevision(legacy) else { return nil }
+    return assetsURL.appendingPathComponent(legacy, isDirectory: true)
+      .appendingPathComponent(name + ".dat")
   }
 
   private func profileMap(_ profile: RoutingRecord) -> [String: Any] {
@@ -1277,21 +1269,23 @@ final class RoutingStore {
       },
       "geofiles": [("geoip", profile.geoipURL, profile.geoipUpdatedAt),
                    ("geosite", profile.geositeURL, profile.geositeUpdatedAt)].map { name, source, updated in
-        func bytes(_ revision: String?) -> Int {
-          guard let revision else { return 0 }
-          let file = assetsURL.appendingPathComponent(revision).appendingPathComponent(name + ".dat")
+        func fileBytes(_ file: URL?) -> Int {
+          guard let file else { return 0 }
           return (try? file.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
         }
+        let runtimeFile = profile.assetRevision.flatMap {
+          Self.isValidAssetRevision($0)
+            ? assetsURL.appendingPathComponent($0, isDirectory: true).appendingPathComponent(name + ".dat")
+            : nil
+        }
+        let originalFile = originalAssetURL(for: profile, name: name)
         var url = source.flatMap { URLComponents(string: $0) }
         url?.user = nil; url?.password = nil; url?.query = nil; url?.fragment = nil
         // The interface reads the complete lists from the original.
-        let original = (profile.originalAssetRevision ?? profile.assetRevision).map {
-          assetsURL.appendingPathComponent($0).appendingPathComponent(name + ".dat").path
-        }
         return ["name": name, "source": url?.string ?? "Not configured",
-                "bytes": bytes(profile.assetRevision),
-                "originalBytes": bytes(profile.originalAssetRevision ?? profile.assetRevision),
-                "original": original ?? NSNull(),
+                "bytes": fileBytes(runtimeFile),
+                "originalBytes": fileBytes(originalFile),
+                "original": originalFile?.path ?? NSNull(),
                 "updatedAt": updated.map { ISO8601DateFormatter().string(from: $0) } ?? "Never"] as [String: Any]
       },
       "json": json,
@@ -1303,26 +1297,6 @@ final class RoutingStore {
     let encoder = JSONEncoder()
     encoder.outputFormatting = [.sortedKeys]
     try encoder.encode(catalog).write(to: catalogURL, options: [.atomic])
-  }
-
-  private nonisolated static func validateGeofile(directory: URL, name: String, kind: String) throws {
-    let request: [String: Any] = [
-      "apiVersion": 1,
-      "method": "countGeoData",
-      "payload": ["datDir": directory.path, "name": name, "geoType": kind],
-    ]
-    let data = try JSONSerialization.data(withJSONObject: request)
-    guard let text = String(data: data, encoding: .utf8),
-          let pointer = strdup(text) else { throw RoutingStoreError.invalidImport }
-    defer { free(pointer) }
-    guard let responsePointer = CGoInvoke(pointer) else { throw RoutingStoreError.invalidImport }
-    defer { CGoFree(responsePointer) }
-    let response = String(cString: responsePointer)
-    guard let responseData = response.data(using: .utf8),
-          let envelope = try JSONSerialization.jsonObject(with: responseData) as? [String: Any],
-          envelope["success"] as? Bool == true else {
-      throw RoutingStoreError.invalidImport
-    }
   }
 }
 enum RoutingDomainDecoder {
@@ -1397,6 +1371,28 @@ private struct RoutingCatalog: Codable {
   var publishedRevision: String?
   /// Subscriptions whose routing the user chose; the provider's directives no longer change it.
   var manualAssignments: [String]?
+
+  init(schemaVersion: Int, profiles: [RoutingRecord], assignments: [String: String],
+       publishedRevision: String? = nil, manualAssignments: [String]? = nil) {
+    self.schemaVersion = schemaVersion
+    self.profiles = profiles
+    self.assignments = assignments
+    self.publishedRevision = publishedRevision
+    self.manualAssignments = manualAssignments
+  }
+
+  init(from decoder: Decoder) throws {
+    let container = try decoder.container(keyedBy: CodingKeys.self)
+    schemaVersion = try container.decode(Int.self, forKey: .schemaVersion)
+    var decoded = try container.decode([RoutingRecord].self, forKey: .profiles)
+    for index in decoded.indices {
+      decoded[index].reductionStatus = RoutingStore.normalizeReductionStatus(decoded[index].reductionStatus)
+    }
+    profiles = decoded
+    assignments = try container.decode([String: String].self, forKey: .assignments)
+    publishedRevision = try container.decodeIfPresent(String.self, forKey: .publishedRevision)
+    manualAssignments = try container.decodeIfPresent([String].self, forKey: .manualAssignments)
+  }
 }
 private struct ManagedSourceConfiguration: Codable, Equatable {
   let id: String
