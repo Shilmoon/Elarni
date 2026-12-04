@@ -54,10 +54,12 @@ type Handler struct {
 	configured   bool          // dev accepted the config; until then each dial retries IpcSet
 	pathDown     bool          // Elarni: a network change or a socket closing under the bind took dev down
 	pathChanges  atomic.Uint64 // Elarni: the network changes pathChanged took, counted under mu
+	rebinding    atomic.Bool   // Elarni: true while pathChanged runs dev.BindUpdate outside h.mu
 	restored     uint64        // Elarni: the closed socket generation after which socketClosed last tried to bring dev up
 	sleep        *sleepWatch   // expires dev's keys after a sleep (sleep.go)
 	stopWatchers func()        // ends the rebind and sleep watchers of dev
-	mu           sync.Mutex
+	mu           sync.Mutex    // short bookkeeping lock; never held across BindUpdate/Up/Down
+	pathMu       sync.Mutex    // serializes pathChanged, socketClosed, init-up, and Close's dev.Close
 	diagnosticID uint64
 }
 
@@ -294,18 +296,21 @@ func (h *Handler) Process(ctx context.Context, link *transport.Link, dialer inte
 
 func (h *Handler) Close() (err error) {
 	h.mu.Lock()
-	defer h.mu.Unlock()
-	if h.stopWatchers != nil {
-		h.stopWatchers()
-		h.stopWatchers = nil
+	stopWatchers := h.stopWatchers
+	h.stopWatchers = nil
+	dev, tunDev := h.dev, h.tun
+	h.dev = nil
+	h.tun = nil
+	h.mu.Unlock()
+	if stopWatchers != nil {
+		stopWatchers()
 	}
-	if h.dev != nil {
-		h.dev.Close()
-		h.dev = nil
-		h.tun = nil
-	} else if h.tun != nil {
-		h.tun.Close()
-		h.tun = nil
+	h.pathMu.Lock()
+	defer h.pathMu.Unlock()
+	if dev != nil {
+		dev.Close()
+	} else if tunDev != nil {
+		tunDev.Close()
 	}
 	return nil
 }
@@ -329,17 +334,18 @@ func (h *Handler) newDevice(ctx context.Context) tunnelDevice {
 		var pktConn net.PacketConn
 		// Elarni: WireGuard carries on from another interface: after a network change the socket may move there.
 		socketCtx := internet.ContextWithMovableSocket(ctx)
-		// Elarni: also through a mask, the socket under it is the one the platform moves.
-		var moves atomic.Bool
-		socketCtx = internet.ContextWithTrackedSocket(socketCtx, func() { moves.Store(true) })
 		if h.streamSettings.FinalMask != nil {
+			// Elarni: a FinalMask returns its own PacketConn (e.g. udphop) rather than the inner system
+			// UDP socket, so closing an inner socket may not surface as net.ErrClosed to the bind.
+			// Treat FinalMask binds as untracked so pathChanged rebinds them on a network change.
 			conn, err := h.streamSettings.FinalMask.DialUDP(socketCtx, dest)
 			if err != nil {
 				return nil, false, err
 			}
 			pktConn = conn.(*net.PacketConnWrapper).PacketConn
-			tracked = moves.Load()
 		} else {
+			var moves atomic.Bool
+			socketCtx = internet.ContextWithTrackedSocket(socketCtx, func() { moves.Store(true) })
 			conn, err := internet.DialSystem(socketCtx, dest, h.streamSettings.SocketSettings)
 			if err != nil {
 				return nil, false, err
@@ -347,7 +353,9 @@ func (h *Handler) newDevice(ctx context.Context) tunnelDevice {
 			switch c := conn.(type) {
 			case *net.PacketConnWrapper:
 				pktConn = c.PacketConn
-				tracked = moves.Load()
+				if _, isUDP := pktConn.(*gonet.UDPConn); isUDP {
+					tracked = moves.Load()
+				}
 			case *cnc.Connection:
 				pktConn = &internet.FakePacketConn{Conn: c} // through another outbound: not a socket of the bind's own
 			default:
@@ -419,18 +427,25 @@ func (h *Handler) newDevice(ctx context.Context) tunnelDevice {
 // device down until the next change or dial. Where the platform moves UDP sockets itself
 // (internet.MovePacketSocket, Windows), an up device keeps a socket the platform moves: see below.
 func (h *Handler) pathChanged() {
+	h.pathMu.Lock()
+	defer h.pathMu.Unlock()
 	h.mu.Lock()
-	defer h.mu.Unlock()
 	// Elarni: counted before any return, so that a socket closing under the bind, whose report may come
-	// after this change, finds that the change came: see socketClosed. Under mu: a change still waiting
+	// after this change, finds that the change came: see socketClosed. Under pathMu: a change still waiting
 	// for it brings the device up itself, and a report that counted it would bring it up twice.
 	h.pathChanges.Add(1)
-	if h.dev == nil {
+	dev, b, down := h.dev, h.bind, h.pathDown
+	h.mu.Unlock()
+	if dev == nil {
 		return // closed
 	}
-	if h.pathDown {
-		if h.dev.Up() == nil {
-			h.pathDown = false
+	if down {
+		if dev.Up() == nil {
+			h.mu.Lock()
+			if h.dev == dev {
+				h.pathDown = false
+			}
+			h.mu.Unlock()
 		}
 		return
 	}
@@ -438,14 +453,22 @@ func (h *Handler) pathChanged() {
 	// moves it to the adapter that does once it no longer does; a socket that closes under the bind takes
 	// the device down for the branch above. A rebind would close a socket that still works and open one on
 	// the adapter preferred now, which may drop the peer's UDP while the old one carries it. A socket the
-	// platform does not move (pinned to an interface or a source, through another outbound) is reopened
-	// as everywhere else: an interface that came back under its name may have a new index.
-	if h.bind.socketMoves() {
+	// platform does not move (pinned to an interface or a source, through another outbound, or wrapped in
+	// a FinalMask) is reopened as everywhere else: an interface that came back under its name may have a
+	// new index.
+	if b.socketMoves() {
 		return
 	}
-	if h.dev.BindUpdate() != nil {
-		h.dev.Down()
-		h.pathDown = true
+	h.rebinding.Store(true)
+	err := dev.BindUpdate()
+	h.rebinding.Store(false)
+	if err != nil {
+		dev.Down()
+		h.mu.Lock()
+		if h.dev == dev {
+			h.pathDown = true
+		}
+		h.mu.Unlock()
 	}
 }
 
@@ -456,20 +479,41 @@ func (h *Handler) pathChanged() {
 // after the socket opened, the device comes back up here at once, as that change would have brought it,
 // once per closed socket. An Up that fails leaves the device down for the next change.
 func (h *Handler) socketClosed(generation uint64) error {
+	h.pathMu.Lock()
+	defer h.pathMu.Unlock()
 	h.mu.Lock()
-	defer h.mu.Unlock()
-	opened, changes := h.bind.opened()
-	if h.dev == nil || opened != generation {
+	dev, b := h.dev, h.bind
+	h.mu.Unlock()
+	if dev == nil {
+		return nil
+	}
+	opened, changes := b.opened()
+	if opened != generation {
+		return nil
+	}
+	h.mu.Lock()
+	if h.dev != dev {
+		h.mu.Unlock()
 		return nil
 	}
 	h.pathDown = true
-	if err := h.dev.Down(); err != nil {
+	h.mu.Unlock()
+	if err := dev.Down(); err != nil {
 		return err
 	}
-	if h.pathChanges.Load() != changes && h.restored != generation {
+	h.mu.Lock()
+	retryUp := h.dev == dev && h.pathChanges.Load() != changes && h.restored != generation
+	if retryUp {
 		h.restored = generation
-		if h.dev.Up() == nil {
-			h.pathDown = false
+	}
+	h.mu.Unlock()
+	if retryUp {
+		if dev.Up() == nil {
+			h.mu.Lock()
+			if h.dev == dev {
+				h.pathDown = false
+			}
+			h.mu.Unlock()
 		}
 	}
 	return nil
@@ -497,23 +541,48 @@ func coalesce(moves, done <-chan struct{}, gap time.Duration, pass func()) {
 
 func (h *Handler) init(ctx context.Context) error {
 	h.mu.Lock()
-	defer h.mu.Unlock()
 	if h.tun == nil {
+		h.mu.Unlock()
+		return errors.New("closed")
+	}
+	if h.configured && !h.pathDown && (h.bind.isOpen() || h.rebinding.Load()) {
+		sleep := h.sleep
+		h.mu.Unlock()
+		// Fast path: the device is already up (or rebinding in place), so new flows do not block
+		// behind an in-flight pathChanged BindUpdate.
+		sleep.dialing()
+		return nil
+	}
+	h.mu.Unlock()
+
+	h.pathMu.Lock()
+	defer h.pathMu.Unlock()
+	h.mu.Lock()
+	if h.tun == nil {
+		h.mu.Unlock()
 		return errors.New("closed")
 	}
 	if h.configured {
-		if err := h.dev.Up(); err != nil {
+		dev, sleep := h.dev, h.sleep
+		h.mu.Unlock()
+		if err := dev.Up(); err != nil {
 			return err
 		}
-		h.pathDown = false
+		h.mu.Lock()
+		if h.dev == dev {
+			h.pathDown = false
+		}
+		h.mu.Unlock()
 		// Elarni: a dial after a long sleep waits for a new handshake instead of sending with keys
 		// the server may have dropped.
-		h.sleep.dialing()
+		sleep.dialing()
 		return nil
 	}
 	if h.dev == nil {
 		h.dev = h.newDevice(context.WithoutCancel(ctx)) // the device outlives the dial that starts it
 	}
+	dev := h.dev
+	h.mu.Unlock()
 	var cfg strings.Builder
 	cfg.WriteString("private_key=" + h.conf.SecretKey + "\n")
 	keys := make([]string, 0, len(h.conf.AmneziaSettings))
@@ -537,12 +606,17 @@ func (h *Handler) init(ctx context.Context) error {
 			cfg.WriteString("persistent_keepalive_interval=" + peer.KeepAlive + "\n")
 		}
 	}
-	err := h.dev.IpcSet(cfg.String())
-	if err != nil {
+	if err := dev.IpcSet(cfg.String()); err != nil {
 		return err
 	}
+	h.mu.Lock()
+	if h.dev != dev {
+		h.mu.Unlock()
+		return errors.New("closed")
+	}
 	h.configured = true
-	return h.dev.Up()
+	h.mu.Unlock()
+	return dev.Up()
 }
 
 func (h *Handler) resolveLocal(host string) (net.IP, error) {

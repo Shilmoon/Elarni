@@ -77,6 +77,9 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
 - A WireGuard or AmneziaWG server whose connection could not move to a new network at once comes
   back with the next network change, and calls, games and downloads already going through it
   continue. Before, they stayed dead until an app opened a new connection.
+- Windows (VPN mode): on a network change, a working WireGuard or AmneziaWG tunnel keeps its
+  socket on the current adapter while that adapter still routes the server instead of rebinding
+  onto a newly preferred adapter.
 - Android: going from Wi-Fi to mobile data no longer restarts the connection with "Reconnect
   automatically" on, which cut every call, download and game in progress; they now go on over
   mobile data. It restarts only when a server address cannot work on the new network, such as one
