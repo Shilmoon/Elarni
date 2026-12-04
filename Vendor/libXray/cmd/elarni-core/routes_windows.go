@@ -233,6 +233,37 @@ func selectPhysicalRoute(routes []physicalRoute, address netip.Addr) *physicalRo
 	return best
 }
 
+func bindSocketToSnapshot(s *physicalNetworkSnapshot, ip netip.Addr, conn syscall.RawConn) (selected uint32, retry bool, err error) {
+	route := selectPhysicalRoute(s.routes, ip)
+	if route == nil {
+		return 0, false, internet.ErrRouteUnavailable
+	}
+	selected = route.index
+	// Interface indices can be reused after another VPN removes its adapter.
+	// Validate the stable LUID, not just the index accepted by setsockopt.
+	iface, err := route.luid.Interface()
+	if err != nil || iface.InterfaceIndex != selected || iface.OperStatus != winipcfg.IfOperStatusUp {
+		return selected, true, internet.ErrRouteUnavailable
+	}
+	var socketError error
+	err = conn.Control(func(fd uintptr) {
+		if ip.Unmap().Is6() {
+			socketError = windows.SetsockoptInt(windows.Handle(fd), windows.IPPROTO_IPV6, 31, int(selected))
+		} else {
+			var index [4]byte
+			binary.BigEndian.PutUint32(index[:], selected)
+			socketError = windows.SetsockoptInt(windows.Handle(fd), windows.IPPROTO_IP, 31, int(binary.NativeEndian.Uint32(index[:])))
+		}
+	})
+	if err != nil {
+		return selected, false, err
+	}
+	if errors.Is(socketError, windows.WSAEINVAL) || errors.Is(socketError, windows.WSAEADDRNOTAVAIL) {
+		return selected, true, socketError
+	}
+	return selected, false, socketError
+}
+
 func (c *physicalNetworkCache) bind(network, address string, conn syscall.RawConn) (bindErr error) {
 	var selected uint32
 	var family int64
@@ -260,37 +291,12 @@ func (c *physicalNetworkCache) bind(network, address string, conn syscall.RawCon
 		if err != nil {
 			return err
 		}
-		route := selectPhysicalRoute(s.routes, ip)
-		if route == nil {
-			return internet.ErrRouteUnavailable
-		}
-		selected = route.index
-		// Interface indices can be reused after another VPN removes its adapter.
-		// Validate the stable LUID, not just the index accepted by setsockopt.
-		iface, err := route.luid.Interface()
-		if err != nil || iface.InterfaceIndex != selected || iface.OperStatus != winipcfg.IfOperStatusUp {
-			if attempt == 0 {
-				continue
-			}
-			return internet.ErrRouteUnavailable
-		}
-		var socketError error
-		err = conn.Control(func(fd uintptr) {
-			if ip.Is6() {
-				socketError = windows.SetsockoptInt(windows.Handle(fd), windows.IPPROTO_IPV6, 31, int(selected))
-			} else {
-				var index [4]byte
-				binary.BigEndian.PutUint32(index[:], selected)
-				socketError = windows.SetsockoptInt(windows.Handle(fd), windows.IPPROTO_IP, 31, int(binary.NativeEndian.Uint32(index[:])))
-			}
-		})
-		if err != nil {
-			return err
-		}
-		if attempt == 0 && (errors.Is(socketError, windows.WSAEINVAL) || errors.Is(socketError, windows.WSAEADDRNOTAVAIL)) {
+		var retry bool
+		selected, retry, err = bindSocketToSnapshot(s, ip, conn)
+		if attempt == 0 && retry {
 			continue
 		}
-		return socketError
+		return err
 	}
 	return internet.ErrRouteUnavailable
 }
@@ -320,7 +326,9 @@ func (c *physicalNetworkCache) move(dest *net.UDPAddr, conn syscall.RawConn, mov
 		return false, true
 	}
 	// Without a route anywhere the socket stays where it is: a QUIC connection waits out the gap.
-	return c.bind("udp", dest.String(), conn) == nil, false
+	// Rebind directly from the already-loaded snapshot without enumerating routes inline.
+	_, _, err := bindSocketToSnapshot(s, ip, conn)
+	return err == nil, false
 }
 
 // getsockoptInt reads a socket option; a test replaces it to return an interface index its machine does not have.
