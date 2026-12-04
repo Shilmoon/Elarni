@@ -7,7 +7,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
   private let secretStore: KeychainSecretStore = SystemKeychainSecretStore()
   private let xray: XrayCore = NativeXrayCore()
   private let bridge: PacketBridge = NativePacketBridge()
-  private let lifecycle = ProviderLifecycleCoordinator()
+  private let lifecycle: ProviderLifecycleCoordinator
   private let runtime = ProviderLifecycleRuntime()
   private let switchCancellation = ProviderSwitchCancellation()
   private let backendLock = NSLock()
@@ -19,14 +19,13 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
   private var activePlanDigest: Data?
   private let instanceID = UUID().uuidString
   private var sleeping = false
-  private var bridgeFailure: ProviderLifecycleGeneration?
   // The monitor's latest verdict, for the generation it watched.
   private var liveness: (generation: UInt64, state: String?)?
   // The monitor's transfer checks, for the generation it watched: whether they stalled twice in a row,
   // and whether the last one that answered passed.
   private var transferStalled: (generation: UInt64, confirmed: Bool, passed: Bool)?
 #if os(iOS)
-  private var alertArmedAt = -Double.infinity
+  private let alerts: ProviderAlertPublisher
 #endif
   // Pooled outbound connections stay on a path that is gone after a handoff, and the app
   // may not be running to notice; the extension tells the core or restarts it itself.
@@ -60,6 +59,25 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
     let build = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? ""
     return build.isEmpty ? short : "\(short)+\(build)"
   }()
+
+  override init() {
+    let lifecycle = ProviderLifecycleCoordinator()
+    self.lifecycle = lifecycle
+#if os(iOS)
+    self.alerts = ProviderAlertPublisher(
+      lifecycle: lifecycle,
+      refreshSeconds: IOSConnectionAlerts.refreshSeconds,
+      actions: .init(
+        connected: { IOSConnectionAlerts.connected() },
+        arm: { IOSConnectionAlerts.arm() },
+        disarm: { IOSConnectionAlerts.disarm() },
+        failed: { IOSConnectionAlerts.failed() },
+        stopped: { IOSConnectionAlerts.stopped($0) }
+      )
+    )
+#endif
+    super.init()
+  }
 
   override func startTunnel(
     options: [String: NSObject]?,
@@ -109,8 +127,9 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
     if reason == .userInitiated { IOSOnDemandRestart.userStopped(); IOSConnectionAlerts.userStopped() }
     // Alert after cleanup has joined the monitor, so a late refresh cannot re-arm it.
     let cause = Self.unexpectedStopCause(reason)
+    let stoppedGeneration = lifecycle.state.generation.map(ProviderLifecycleGeneration.init(rawValue:))
     let completion = {
-      if let cause { IOSConnectionAlerts.stopped(cause) } else { IOSConnectionAlerts.disarm() }
+      self.alerts.stopped(stoppedGeneration, cause: cause)
       DiagnosticLog.stop()
       completionHandler()
     }
@@ -217,8 +236,8 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
         return
       }
       let id = request.operationID ?? UUID()
-      let failedGeneration = backendLock.withLock { bridgeFailure }
-      guard failedGeneration == nil || failedGeneration?.rawValue != lifecycle.state.generation else {
+      // A lost packet bridge is not replaced in place: only a new start of the tunnel recovers it.
+      guard !lifecycle.currentBridgeLost else {
         completionHandler?(Self.switchResponse("quarantined"))
         return
       }
@@ -242,11 +261,16 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
         }
       }
 #endif
-      guard let generation = lifecycle.beginSwitch(requiringRunning: debugGeneration != nil) else {
+      let admission = lifecycle.beginSwitch(requiringRunning: debugGeneration != nil)
+      guard case let .admitted(generation) = admission else {
 #if DEBUG
         if let debugGeneration { debugFaults.finish("cancelled", generation: debugGeneration, requestID: id) }
 #endif
         switchCancellation.finish(id)
+        if admission == .bridgeLost || admission == .quarantined {
+          completionHandler?(Self.switchResponse("quarantined"))
+          return
+        }
         // A path restart in flight gives way, or, past its commit, finishes first: this switch
         // restarts the core on the new path too.
         if debugGeneration == nil, let pending = backendLock.withLock({ () -> (restart: ProviderLifecycleGeneration, committed: Bool)? in
@@ -262,7 +286,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
           }
           return
         }
-        completionHandler?(Self.switchResponse(lifecycle.state.label == "quarantinedFailClosed" ? "quarantined" : "rejected"))
+        completionHandler?(Self.switchResponse("rejected"))
         return
       }
       let launched = runtime.launchStartup(generation: generation) { [weak self] in
@@ -276,8 +300,12 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
           onDeadline: { self.switchCancellation.cancel(id) }, cancelled: { self.switchCancellation.isCancelled(id) })
         if code == "switched" { self.backendLock.withLock { self.activePlanDigest = request.envelope.digest } }
 #if os(iOS)
-        if ["protectedFailure", "quarantinedFailClosed"].contains(self.lifecycle.state.label) { IOSConnectionAlerts.failed() }
-        else if code == "switched" { IOSConnectionAlerts.connected() }
+        let current = self.lifecycle.state
+        if current == .protectedFailure(generation) || current == .quarantinedFailClosed(generation) {
+          self.alerts.failed(generation)
+        } else if code == "switched" {
+          self.alerts.connected(generation, now: ProcessInfo.processInfo.systemUptime)
+        }
 #endif
 #if DEBUG
         if request.debugFault != nil { self.debugFaults.finish(code, generation: generation.rawValue, requestID: id) }
@@ -313,14 +341,16 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
       }
       // What the apps show: no traffic first, then transfers cut off, as on desktop and Android.
       let liveness = checked != "noTraffic" && transferStalled ? "stalled" : checked
+      let bridgeLost = lifecycleState.generation.map {
+        lifecycle.bridgeLost(ProviderLifecycleGeneration(rawValue: $0))
+      } ?? false
       let response: [String: Any] = [
         "schemaVersion": 1,
         "state": lifecycleState.label,
         "instanceID": instanceID,
         "sleeping": backendLock.withLock { sleeping },
-        "resourceRecoveryRequired": backendLock.withLock {
-          bridgeFailure.map { $0.rawValue == lifecycleState.generation } ?? false
-        },
+        "bridgeLost": bridgeLost,
+        "resourceRecoveryRequired": bridgeLost,
         "configurationDigest": backendLock.withLock { activePlanDigest?.base64EncodedString() ?? "" },
         "generation": lifecycleState.generation ?? 0,
         "counters": counters,
@@ -343,18 +373,18 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
 
   override func sleep(completionHandler: @escaping () -> Void) {
     DiagnosticLog.record("sleep")
-    backendLock.withLock {
-      sleeping = true
+    backendLock.withLock { sleeping = true }
 #if os(iOS)
-      // A sleeping extension cannot push the pending alert back; the monitor re-arms after wake.
-      IOSConnectionAlerts.disarm()
-      alertArmedAt = -.infinity
+    // A sleeping extension cannot push the pending alert back; the monitor re-arms after wake.
+    alerts.sleep()
 #endif
-    }
     completionHandler()
   }
   override func wake() {
     backendLock.withLock { sleeping = false }
+#if os(iOS)
+    alerts.wake()
+#endif
     DiagnosticLog.record("wake")
     backendLock.withLock {
 #if os(macOS)
@@ -432,6 +462,9 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
   }
 
   private func restartIfPathMoved() {
+    // A lost packet bridge ends path restarts: a switch cannot replace it, and each retry would
+    // report the same failure again. The app restarts the whole tunnel instead.
+    guard !lifecycle.currentBridgeLost else { return }
     let work: (plan: TunnelPlan, refreshOnly: Bool)? = backendLock.withLock {
       guard !sleeping, pathMoved || coreStalled, latestPath?.satisfied == true,
             let plan = activeConfiguration?.0 else { return nil }
@@ -455,9 +488,11 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
       return
     }
     let plan = work.plan
-    guard let generation = lifecycle.beginSwitch() else {
+    let admission = lifecycle.beginSwitch()
+    guard case let .admitted(generation) = admission else {
       // A switch or refresh is running; its core may have started on the old path.
-      backendLock.withLock { retryPathCheck() }
+      // A lost bridge or quarantine cannot be recovered by a path restart.
+      if admission == .rejected { backendLock.withLock { retryPathCheck() } }
       return
     }
     backendLock.withLock { pathRestart = generation }
@@ -478,15 +513,20 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
 
   private func finishPathRestart(_ generation: ProviderLifecycleGeneration, code: String) {
 #if os(iOS)
-    if ["protectedFailure", "quarantinedFailClosed"].contains(lifecycle.state.label) { IOSConnectionAlerts.failed() }
-    else if code == "switched" { IOSConnectionAlerts.connected() }
+    let current = lifecycle.state
+    if current == .protectedFailure(generation) || current == .quarantinedFailClosed(generation) {
+      alerts.failed(generation)
+    } else if code == "switched" {
+      alerts.connected(generation, now: ProcessInfo.processInfo.systemUptime)
+    }
 #endif
     DiagnosticLog.record("path_restart_done", ["switched": code == "switched" ? 1 : 0])
     runtime.startupFinished(generation)
     backendLock.withLock {
       pathRestart = nil
       // Failed before the core stopped (DNS or the Keychain not ready on the new path), or gave way.
-      if pathMoved || coreStalled, code != "cancelled" || pathRestartYielded != generation { retryPathCheck() }
+      if pathMoved || coreStalled, code != "cancelled" || pathRestartYielded != generation,
+         !lifecycle.bridgeLost(generation) { retryPathCheck() }
     }
   }
 
@@ -633,15 +673,8 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
 
       if backend == .nativeTun2Proxy {
         ProviderBoundaryEvidence.begin(.packetPump, attempt: attempt)
-        let packetPump = PacketFlowPump(flow: packetFlow, bridge: bridge) { [weak self] error in
-          guard let self, self.lifecycle.isActive(generation) else { return }
-          ProviderBoundaryEvidence.failure(
-            .packetPump,
-            code: .packetPumpRuntimeFailed,
-            attempt: attempt
-          )
-          ProviderBoundaryEvidence.finalFailure(attempt: attempt)
-          self.handlePacketBridgeFailure(generation)
+        let packetPump = PacketFlowPump(flow: packetFlow, bridge: bridge) { [weak self] _ in
+          self?.handlePacketBridgeFailure(generation, attempt: attempt)
         }
         guard runtime.installAndStartPump(packetPump, generation: generation) else {
           packetPump.stop()
@@ -663,7 +696,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
       ProviderBoundaryEvidence.success(.providerLifecycle, attempt: attempt)
       runtime.startupFinished(generation)
 #if os(iOS)
-      IOSConnectionAlerts.connected()
+      alerts.connected(generation, now: ProcessInfo.processInfo.systemUptime)
       // On Demand has undone a stop from the iOS VPN switch; only the app can turn it off.
       if IOSOnDemandRestart.restarted() { IOSOnDemandRestart.notify() }
 #endif
@@ -723,11 +756,17 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
       if committed { lifecycle.protectFailure(generation) }
       code = "cancelled"
     }
+    // The bridge was lost during the switch: finishSwitch ended it in a protected failure, whatever
+    // the core did, and the app restarts the tunnel.
+    if lifecycle.bridgeLost(generation), lifecycle.state == .protectedFailure(generation) {
+      reasserting = true
+      code = "quarantined"
+    }
     return code
   }
 
   private func runSwitch(plan: TunnelPlan, generation: ProviderLifecycleGeneration, refreshOnly: Bool = false, operationID: UUID? = nil) async -> String {
-    guard backendLock.withLock({ bridgeFailure != generation }) else {
+    guard !lifecycle.bridgeLost(generation) else {
       lifecycle.finishSwitch(generation, restored: false)
       return "quarantined"
     }
@@ -940,13 +979,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
         DiagnosticLog.record("runtime_metrics", diagnostic)
       }
 #if os(iOS)
-      backendLock.withLock {
-        let now = ProcessInfo.processInfo.systemUptime
-        guard !sleeping, now - alertArmedAt >= IOSConnectionAlerts.refreshSeconds,
-              lifecycle.state == .running(generation) else { return }
-        IOSConnectionAlerts.arm()
-        alertArmedAt = now
-      }
+      alerts.refreshIfDue(generation, now: ProcessInfo.processInfo.systemUptime)
 #endif
       // A sleeping tunnel is not asked; an exit while asleep shows at the first check after wake.
       if !backendLock.withLock({ sleeping }) {
@@ -966,7 +999,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
           ProviderBoundaryEvidence.finalFailure(attempt: attempt)
           reasserting = true
 #if os(iOS)
-          IOSConnectionAlerts.failed()
+          alerts.failed(generation)
 #endif
 #if DEBUG
           debugFaults.finish("coreExited", generation: generation.rawValue)
@@ -977,18 +1010,23 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
     }
   }
 
-  private func handlePacketBridgeFailure(_ generation: ProviderLifecycleGeneration) {
-    guard lifecycle.isActive(generation) else { return }
-    backendLock.withLock {
-      if (bridgeFailure?.rawValue ?? 0) <= generation.rawValue { bridgeFailure = generation }
-    }
+  /// The pump saw this generation's packet bridge stop. The loss is latched while the generation
+  /// still owns the bridge, also in a protected failure (see `recordBridgeLoss`); a stop or a later
+  /// generation ignores it.
+  private func handlePacketBridgeFailure(_ generation: ProviderLifecycleGeneration, attempt: ProviderBoundaryAttempt) {
+    guard let found = lifecycle.recordBridgeLoss(generation, onAccepted: { _ in
+      // Record before startup can see the latch fail markRunning and finalize the attempt.
+      ProviderBoundaryEvidence.failure(.packetPump, code: .packetPumpRuntimeFailed, attempt: attempt)
+    }) else { return }
+    ProviderBoundaryEvidence.finalFailure(attempt: attempt)
+    // A startup in flight then fails at markRunning, and a switch ends in a protected failure that
+    // boundedSwitch reports; cancelling ends either without waiting for its next step.
     runtime.cancelStartup(generation)
-    if lifecycle.protectFailure(generation) {
-      reasserting = true
+    guard found == .running(generation) else { return }
+    reasserting = true
 #if os(iOS)
-      IOSConnectionAlerts.failed()
+    alerts.failed(generation)
 #endif
-    }
   }
 
   private func prepareStop(_ message: Data, completionHandler: ((Data?) -> Void)?) {

@@ -13,18 +13,34 @@ final class IOSVPNController {
   private(set) var noTrafficSince: Date?
   // Settable so unit tests can install a fixture tunnel; the simulator has no VPN.
   var manager: NETunnelProviderManager?
+#if targetEnvironment(simulator)
+  /// Test-only opt-in to exercise full connect/restart flows against an injected fixture manager.
+  var allowSimulatorConnect = false
+#endif
   @ObservationIgnored private var observer: NSObjectProtocol?
   /// Whether Connect on untrusted Wi-Fi may install its rules now; the app model decides.
   @ObservationIgnored var untrustedWiFiArmed: () -> Bool = { false }
   var active: Bool { [.connected, .connecting, .reasserting, .disconnecting].contains(status) }
   var connected: Bool { [.connected, .reasserting].contains(status) }
-  var providerReady: Bool { status == .connected && provider["state"] as? String == "connected" && provider["resourceRecoveryRequired"] as? Bool != true }
+  var providerReady: Bool {
+    status == .connected && provider["state"] as? String == "connected"
+      && provider["bridgeLost"] as? Bool != true
+      && provider["resourceRecoveryRequired"] as? Bool != true
+  }
   var noTraffic: Bool { providerReady && provider["liveness"] as? String == "noTraffic" }
   /// Small probes pass, but two transfer checks in a row stalled: the server's network cuts transfers off.
   var stalled: Bool { providerReady && provider["liveness"] as? String == "stalled" }
   /// The provider holds routes but carries no traffic until it is restarted.
-  var failed: Bool {
-    active && (["protectedFailure", "quarantinedFailClosed"].contains(provider["state"] as? String ?? "") || provider["resourceRecoveryRequired"] as? Bool == true)
+  var failed: Bool { active && CoreRestartBudget.coreFailed(provider) }
+  /// The provider's packet bridge stopped on its own; only a full provider restart recovers it.
+  var bridgeLost: Bool { active && CoreRestartBudget.bridgeLost(provider) }
+  /// Whether stopping and starting the provider automatically is safe: when Include all networks
+  /// (the kill switch) is enabled on settings or the installed profile, stopping the failed
+  /// provider would drop its routes and leak traffic, so the failed tunnel stays blocking until
+  /// the user explicitly disconnects or reconnects.
+  func allowsAutomaticProviderRestart(settings: IOSTunnelSettings) -> Bool {
+    !settings.includeAllNetworks
+      && (manager?.protocolConfiguration as? NETunnelProviderProtocol)?.includeAllNetworks != true
   }
   var extensionID: String { (Bundle.main.bundleIdentifier ?? "com.elarni.ios.Elarni") + ".ElarniPacketTunnel" }
   var savedPlan: Data? { (manager?.protocolConfiguration as? NETunnelProviderProtocol)?.providerConfiguration?["planPayload"] as? Data }
@@ -111,8 +127,8 @@ final class IOSVPNController {
 
   func connect(_ data: Data, settings: IOSTunnelSettings) async throws {
 #if targetEnvironment(simulator)
-    throw IOSAppError.unavailableSimulator
-#else
+    guard allowSimulatorConnect, manager != nil else { throw IOSAppError.unavailableSimulator }
+#endif
     do {
     try await persist(data, settings: settings, allowOnDemand: true)
     guard let session = manager?.connection as? NETunnelProviderSession else { throw IOSAppError.providerUnavailable }
@@ -144,7 +160,6 @@ final class IOSVPNController {
       catch { throw IOSAppError.cleanupFailed }
       throw failure
     }
-#endif
   }
 
   func disconnect() async throws {
@@ -222,13 +237,42 @@ final class IOSVPNController {
       previous.runtimeSettings == candidate.runtimeSettings && previous.socksPort == candidate.socksPort && previous.mtu == candidate.mtu
   }
 
-  func replacePlan(_ data: Data, settings: IOSTunnelSettings) async throws {
-    if connected && Self.canSwitchLive(from: savedPlan, to: data) { try await switchPlan(data) }
-    else {
-      if active { try await disconnect() }
-      try Task.checkCancellation()
-      try await connect(data, settings: settings)
+  func replacePlan(_ data: Data, settings: IOSTunnelSettings,
+                   automatic: Bool = false,
+                   allowBridgeRestart: () -> Bool = { true }) async throws {
+    if connected && !bridgeLost && Self.canSwitchLive(from: savedPlan, to: data) {
+      do {
+        try await switchPlan(data)
+        return
+      } catch IOSAppError.bridgeLost {
+        // The packet bridge died before or during the live switch; fall through to a full restart.
+        guard allowBridgeRestart() else { throw IOSAppError.bridgeLost }
+      }
+    } else {
+      let previouslyLost = bridgeLost
+      var refreshFailed = false
+      if connected {
+        do { try await refreshProvider() }
+        catch is CancellationError { throw CancellationError() }
+        catch { refreshFailed = true }
+      }
+      if automatic && active {
+        if !allowsAutomaticProviderRestart(settings: settings) {
+          // Never tear down a kill-switch-protected tunnel automatically for a non-live switch.
+          throw (previouslyLost || bridgeLost) ? IOSAppError.bridgeLost : AutomationFailure.unsupportedPolicy
+        }
+        if refreshFailed {
+          // Provider state could not be verified; abort automatic teardown before consuming a restart slot.
+          throw previouslyLost ? IOSAppError.bridgeLost : AutomationFailure.indeterminate
+        }
+      }
+      if previouslyLost || bridgeLost {
+        guard allowBridgeRestart() else { throw IOSAppError.bridgeLost }
+      }
     }
+    if active { try await disconnect() }
+    try Task.checkCancellation()
+    try await connect(data, settings: settings)
   }
 
   func switchPlan(_ data: Data) async throws {
@@ -247,7 +291,10 @@ final class IOSVPNController {
     }
     guard ["switched", "unchanged"].contains(response["code"] as? String ?? ""), response["digest"] as? String == digest.base64EncodedString() else {
       switch response["code"] as? String {
-      case "quarantined": throw AutomationFailure.quarantine
+      case "quarantined":
+        try? await refreshProvider()
+        if bridgeLost { throw IOSAppError.bridgeLost }
+        throw AutomationFailure.quarantine
       case "missing_credentials": throw AutomationFailure.missingCredentials
       case "invalid_configuration": throw AutomationFailure.invalidConfiguration
       // As on Android, a server name that does not resolve is a connection failure, not an unknown one.
@@ -265,7 +312,7 @@ final class IOSVPNController {
     if case IOSAppError.switchFailed = error { return true }
     if case IOSAppError.serverUnresolvable = error { return true }
     guard let failure = error as? AutomationFailure else { return false }
-    return [.missingCredentials, .invalidConfiguration, .indeterminate].contains(failure)
+    return [.missingCredentials, .invalidConfiguration, .indeterminate, .unsupportedPolicy].contains(failure)
   }
 
   private func message(_ data: Data, timeout: Double) async throws -> [String: Any] {

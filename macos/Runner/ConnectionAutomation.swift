@@ -102,7 +102,7 @@ enum ConnectionSupportSnapshot {
       "disconnecting", "reasserting", "reconnecting", "invalid", "failed", "unavailable"]
     var counters: [String: Any] = [:]
     for key in ["generation", "uptimeSeconds", "uplinkBytes", "downlinkBytes", "txBytes", "rxBytes",
-                "tcpConnections", "udpConnections", "memoryBytes", "metricsAvailable", "resourceRecoveryRequired"] {
+                "tcpConnections", "udpConnections", "memoryBytes", "metricsAvailable", "bridgeLost", "resourceRecoveryRequired"] {
       if let value = provider[key] as? NSNumber, value.doubleValue.isFinite { counters[key] = value }
     }
     if let source = provider["counters"] as? [String: Any] {
@@ -507,19 +507,34 @@ struct AutomationPolicy {
   }
 }
 
-/// Restarts of a core that stopped by itself, which the app makes while recovery is off:
+/// Restarts of a core or packet bridge that stopped by itself:
 /// at most two in ten minutes, then the connection stays failed until the user acts.
 struct CoreRestartBudget: Equatable {
   static let limit = 2
   static let window = 600.0
+  static let bridgeRestartsKey = "ElarniBridgeRestartsV1"
   private(set) var restarts: [Double] = []
 
+  init(restarts: [Double] = []) {
+    self.restarts = restarts
+  }
+
+  init(defaults: UserDefaults, key: String = bridgeRestartsKey, now: Double = Date().timeIntervalSince1970) {
+    let saved = defaults.array(forKey: key) as? [Double] ?? []
+    self.restarts = Array(saved.filter { $0.isFinite && $0 <= now && now - $0 < Self.window }.suffix(Self.limit))
+  }
+
+  func save(to defaults: UserDefaults, key: String = bridgeRestartsKey, now: Double) {
+    let active = restarts.filter { $0.isFinite && $0 <= now && now - $0 < Self.window }
+    defaults.set(active, forKey: key)
+  }
+
   func allows(now: Double) -> Bool {
-    restarts.filter { now - $0 < Self.window }.count < Self.limit
+    restarts.filter { $0.isFinite && $0 <= now && now - $0 < Self.window }.count < Self.limit
   }
 
   mutating func take(now: Double) -> Bool {
-    restarts.removeAll { now - $0 >= Self.window }
+    restarts.removeAll { !$0.isFinite || $0 > now || now - $0 >= Self.window }
     guard restarts.count < Self.limit else { return false }
     restarts.append(now)
     return true
@@ -529,6 +544,14 @@ struct CoreRestartBudget: Equatable {
   /// leaks, but carries no traffic until a restart. The iPhone app reads it the same way.
   static func coreFailed(_ provider: [String: Any]) -> Bool {
     ["protectedFailure", "quarantinedFailClosed"].contains(provider["state"] as? String ?? "")
+      || provider["bridgeLost"] as? Bool == true
       || provider["resourceRecoveryRequired"] as? Bool == true
+  }
+
+  /// The provider's packet bridge stopped on its own and cleanup was not quarantined: a live core
+  /// switch cannot replace the bridge, so only stopping and starting the provider recovers it.
+  static func bridgeLost(_ provider: [String: Any]) -> Bool {
+    provider["state"] as? String != "quarantinedFailClosed"
+      && provider["bridgeLost"] as? Bool == true
   }
 }

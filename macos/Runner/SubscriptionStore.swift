@@ -481,7 +481,7 @@ final class SubscriptionStore {
         && !replacement.record.nodes.contains(where: { $0.id == catalog.selectedNodeID })
       guard let publishRefresh else { throw SubscriptionError.invalidState }
       let candidate = RefreshCandidate(record: replacement.record, generation: generation,
-        routingContent: routingContent, approvedChain: fetched.unsafeTargetChain)
+        routingContent: routingContent, approvedChain: fetched.unsafeTargetChain, interactive: interactive)
       // Compiling every server validates the candidate before publication.
       let original = catalog
       let routingStage = try routing.beginStaging()
@@ -800,6 +800,24 @@ final class SubscriptionStore {
   func finishSelectionPublication(nodeID: String) throws {
     guard transaction?.selection == true else { throw SubscriptionError.invalidState }
     try commitSelection(nodeID: nodeID)
+    try FileManager.default.removeItem(at: transactionURL)
+    transaction = nil
+  }
+
+  func beginRoutingPublication(checkpoint: Data? = nil) throws {
+    guard transaction == nil, !publicationRecoveryRequired, !runtimeReconciliationRequired else {
+      throw SubscriptionError.invalidState
+    }
+    let marker = RefreshTransaction(schemaVersion: 1,
+      subscriptions: try JSONEncoder().encode(catalog), routing: try checkpoint ?? routing.checkpoint(),
+      subscriptionID: "", approvedChain: [], candidateSecretRefs: [],
+      catalogReplacement: true, selection: false)
+    try JSONEncoder().encode(marker).write(to: transactionURL, options: [.atomic])
+    transaction = marker
+  }
+
+  func finishRoutingPublication() throws {
+    guard transaction != nil, transaction?.selection != true else { throw SubscriptionError.invalidState }
     try FileManager.default.removeItem(at: transactionURL)
     transaction = nil
   }
@@ -2168,6 +2186,14 @@ struct RefreshCandidate {
   fileprivate let generation: UUID
   fileprivate let routingContent: String?
   fileprivate let approvedChain: [String]
+  let interactive: Bool
+  fileprivate init(record: SubscriptionRecord, generation: UUID, routingContent: String?, approvedChain: [String], interactive: Bool = true) {
+    self.record = record
+    self.generation = generation
+    self.routingContent = routingContent
+    self.approvedChain = approvedChain
+    self.interactive = interactive
+  }
   /// The subscription this candidate publishes.
   var subscriptionID: String { record.id }
 }

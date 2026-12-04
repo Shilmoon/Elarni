@@ -59,7 +59,15 @@ private final class PumpBridge: PacketBridge, @unchecked Sendable {
     var submitted: [Data] = []
   }
   let state = Locked(State())
+  // True while a reader is inside output.wait(...) under the condition lock; `waiter` is its thread.
+  let waiting = Locked(false)
+  let waiter = Locked<Thread?>(nil)
   private let output = NSCondition()
+  private var ended = false
+  // Models a bridge whose worker ended: a waiting reader wakes and every wait reports it stopped.
+  func endOutput() {
+    output.withLock { ended = true; output.broadcast() }
+  }
   func start(socksPort: UInt16, mtu: UInt16, tcpMaxConnections: Int, udpMaxConnections: Int,
              inboundCredentials: InboundCredentials?, attempt: ProviderBoundaryAttempt) async throws {}
   func submit(_ packet: Data) throws { state.withValue { $0.submitted.append(packet) } }
@@ -75,11 +83,16 @@ private final class PumpBridge: PacketBridge, @unchecked Sendable {
     output.withLock { state.withValue { $0.packets += packets }; output.broadcast() }
   }
   func awaitOutput(timeout: Duration) -> Bool? {
-    output.withLock {
+    return output.withLock {
+      waiter.withValue { $0 = Thread.current }
       let ready = { self.state.withValue { $0.offset < $0.packets.count } }
       let (seconds, attoseconds) = timeout.components
-      if !ready() { _ = output.wait(until: Date(timeIntervalSinceNow: Double(seconds) + Double(attoseconds) / 1e18)) }
-      return ready()
+      if !ended && !ready() {
+        waiting.withValue { $0 = true }
+        _ = output.wait(until: Date(timeIntervalSinceNow: Double(seconds) + Double(attoseconds) / 1e18))
+        waiting.withValue { $0 = false }
+      }
+      return ended ? nil : ready()
     }
   }
   func stop(deadline: Duration) async throws {}
@@ -236,16 +249,17 @@ struct CoreChecks {
         let lifecycle = ProviderLifecycleCoordinator()
         let generation = lifecycle.beginStart()!
         try expect(lifecycle.markRunning(generation), "startup transition")
-        try expect(lifecycle.beginSwitch() == generation, "switch admission")
+        try expect(lifecycle.beginSwitch() == .admitted(generation), "switch admission")
+        try expect(lifecycle.beginSwitch() == .rejected, "concurrent switch admitted")
         try expect(lifecycle.finishSwitch(generation, restored: restored), "switch completion")
         try expect(lifecycle.state == (restored ? .running(generation) : .protectedFailure(generation)), "restore outcome")
         if !restored {
-          try expect(lifecycle.beginSwitch(requiringRunning: true) == nil, "unhealthy generation admitted")
+          try expect(lifecycle.beginSwitch(requiringRunning: true) == .rejected, "unhealthy generation admitted")
           // A switch that changes nothing must not report a failed tunnel as running.
-          try expect(lifecycle.beginSwitch() == generation, "recovery switch admission")
+          try expect(lifecycle.beginSwitch() == .admitted(generation), "recovery switch admission")
           try expect(lifecycle.finishSwitch(generation, restored: true), "unchanged recovery switch")
           try expect(lifecycle.state == .protectedFailure(generation), "unchanged switch claimed recovery")
-          try expect(lifecycle.beginSwitch() == generation, "second recovery switch admission")
+          try expect(lifecycle.beginSwitch() == .admitted(generation), "second recovery switch admission")
           try expect(lifecycle.finishSwitch(generation, restored: true, started: true), "recovered switch")
           try expect(lifecycle.state == .running(generation), "started core not running")
           try expect(lifecycle.protectFailure(generation), "failure after recovery")
@@ -253,7 +267,7 @@ struct CoreChecks {
         _ = lifecycle.beginStop {}
         lifecycle.finishStop(generation, ownersRemain: true)
         try expect(lifecycle.state == .quarantinedFailClosed(generation), "unconfirmed cleanup lost protection")
-        try expect(lifecycle.beginStart() == nil && lifecycle.beginSwitch() == nil, "quarantine admitted new work")
+        try expect(lifecycle.beginStart() == nil && lifecycle.beginSwitch() == .quarantined, "quarantine admitted new work")
       }
     }
 
@@ -274,7 +288,7 @@ struct CoreChecks {
       try expect(again == .done && core.stops.snapshot.count == 1, "a failed generation was stopped again")
       let switching = ProviderLifecycleCoordinator()
       let other = switching.beginStart()!
-      try expect(switching.markRunning(other) && switching.beginSwitch() == other, "switch admission")
+      try expect(switching.markRunning(other) && switching.beginSwitch() == .admitted(other), "switch admission")
       let owned = LostCore(switching, failsToStop: failsToStop)
       let taken = await ProviderCoreLoss.protect(core: owned, lifecycle: switching, generation: other)
       try expect(taken == .keepMonitoring && owned.stops.snapshot.isEmpty && switching.state == .switching(other),
@@ -308,7 +322,7 @@ struct CoreChecks {
       let loss = Task { await ProviderCoreLoss.protect(core: core, lifecycle: lifecycle, generation: generation) }
       await stopping.wait()
       let admitted = lifecycle.beginSwitch()
-      try expect(admitted == generation, "switch was not admitted while lost core stopped")
+      try expect(admitted == .admitted(generation), "switch was not admitted while lost core stopped")
       try expect(lifecycle.state == .switching(generation), "switch did not enter switching state")
       await release.fire()
       let protected = await loss.value
@@ -327,7 +341,7 @@ struct CoreChecks {
       let runtime = ProviderLifecycleRuntime()
       let generation = lifecycle.beginStart(reserving: { runtime.reserve($0) })!
       try expect(lifecycle.markRunning(generation), "startup transition")
-      try expect(lifecycle.beginSwitch() == generation, "switch admission")
+      try expect(lifecycle.beginSwitch() == .admitted(generation), "switch admission")
       let core = LostCore(lifecycle)
       let protectedCallbacks = Locked<Int>(0)
       let firstPollDone = Signal(), nextPoll = Signal(), monitorExited = Signal()
@@ -363,7 +377,7 @@ struct CoreChecks {
       let runtime = ProviderLifecycleRuntime()
       let generation = lifecycle.beginStart(reserving: { runtime.reserve($0) })!
       try expect(lifecycle.markRunning(generation), "startup transition")
-      try expect(lifecycle.beginSwitch() == generation, "switch admission")
+      try expect(lifecycle.beginSwitch() == .admitted(generation), "switch admission")
       let core = LostCore(lifecycle)
       let protectedCallbacks = Locked<Int>(0)
       let firstPollDone = Signal()
@@ -403,6 +417,143 @@ struct CoreChecks {
     }
     passed += 1
     print("PASS a lost core is stopped in its generation's failure state, which a failed switch keeps")
+
+    try check("a packet bridge lost while its generation owns it ends that generation in failure") {
+      // Startup: the pump runs before markRunning, so the bridge can be lost while still starting.
+      let lifecycle = ProviderLifecycleCoordinator()
+      let generation = lifecycle.beginStart()!
+      try expect(lifecycle.recordBridgeLoss(generation) == .starting(generation), "loss during startup ignored")
+      try expect(!lifecycle.markRunning(generation), "startup marked a generation whose bridge was lost connected")
+      try expect(lifecycle.beginFailureCleanup(generation), "startup with a lost bridge could not fail")
+      try expect(lifecycle.recordBridgeLoss(generation) == nil, "a stopping generation recorded a loss")
+      lifecycle.finishStop(generation, ownersRemain: false)
+      let next = lifecycle.beginStart()!
+      try expect(lifecycle.recordBridgeLoss(generation) == nil, "a stale generation recorded a loss")
+      try expect(!lifecycle.bridgeLost(next) && !lifecycle.currentBridgeLost, "a loss reached the next generation")
+      try expect(lifecycle.markRunning(next), "the next generation could not start")
+      // Running: a protected failure that a core-only recovery switch cannot clear; only a new start can.
+      try expect(lifecycle.recordBridgeLoss(next) == .running(next), "loss while running ignored")
+      try expect(lifecycle.state == .protectedFailure(next) && lifecycle.currentBridgeLost, "loss left the tunnel running")
+      try expect(lifecycle.beginSwitch() == .bridgeLost, "a core-only switch did not report bridge loss")
+      try expect(lifecycle.beginSwitch(requiringRunning: true) == .bridgeLost, "requiringRunning switch hid bridge loss")
+
+      // A switch, before or after its commit, restoring or starting a core, ends in a protected failure.
+      for (restored, started, quarantined) in [(true, false, false), (true, true, false), (false, false, false),
+                                               (false, false, true)] {
+        let lifecycle = ProviderLifecycleCoordinator()
+        let generation = lifecycle.beginStart()!
+        try expect(lifecycle.markRunning(generation) && lifecycle.beginSwitch() == .admitted(generation), "switch admission")
+        try expect(lifecycle.recordBridgeLoss(generation) == .switching(generation), "loss during a switch ignored")
+        try expect(lifecycle.beginSwitch() == .bridgeLost, "switch during bridge-lost switch hid bridge loss")
+        try expect(lifecycle.finishSwitch(generation, restored: restored, started: started, quarantined: quarantined),
+                   "switch completion")
+        let expected: ProviderLifecycleState = quarantined ? .quarantinedFailClosed(generation) : .protectedFailure(generation)
+        try expect(lifecycle.state == expected,
+                   "a switch (restored \(restored), started \(started)) over a lost bridge ended \(lifecycle.state.label)")
+        try expect(lifecycle.beginSwitch() == (quarantined ? .quarantined : .bridgeLost),
+                   "a switch over a lost bridge returned the wrong refusal")
+      }
+
+      // The core failed first: the provider still owns the bridge, so its loss is recorded too.
+      let failed = ProviderLifecycleCoordinator()
+      let owned = failed.beginStart()!
+      try expect(failed.markRunning(owned) && failed.protectFailure(owned), "core failure")
+      try expect(failed.recordBridgeLoss(owned) == .protectedFailure(owned), "loss after a core failure ignored")
+      try expect(failed.state == .protectedFailure(owned) && failed.currentBridgeLost, "loss after a core failure lost")
+      try expect(failed.beginSwitch() == .bridgeLost, "a core-only recovery did not report bridge loss")
+      // A stop owns the bridge's end; its loss is not a failure of the tunnel.
+      let stopping = ProviderLifecycleCoordinator()
+      let stopped = stopping.beginStart()!
+      try expect(stopping.markRunning(stopped), "startup transition")
+      _ = stopping.beginStop {}
+      var acceptedOnStop = false
+      try expect(stopping.recordBridgeLoss(stopped, onAccepted: { _ in acceptedOnStop = true }) == nil
+        && !acceptedOnStop && !stopping.currentBridgeLost, "a stop recorded a loss")
+    }
+
+    try check("bridge loss records packetPumpRuntimeFailed before startup can finalize the attempt") {
+      let emitted = Locked<[ProviderBoundaryMarker]>([])
+      let gate = ProviderBoundaryGate(emitter: { marker in emitted.withValue { $0.append(marker) } })
+      let lifecycle = ProviderLifecycleCoordinator()
+      let generation = lifecycle.beginStart()!
+      let attempt = gate.reset()
+      let found = lifecycle.recordBridgeLoss(generation, onAccepted: { _ in
+        gate.emit(
+          ProviderBoundaryMarker(stage: .packetPump, event: .failure, code: .packetPumpRuntimeFailed,
+                                 statusClass: .none, status: 0),
+          attempt: attempt
+        )
+      })
+      try expect(found == .starting(generation), "startup bridge loss rejected")
+      try expect(!lifecycle.markRunning(generation), "markRunning succeeded after bridge loss")
+      // Startup's catch block finalizes immediately after markRunning returns false.
+      gate.finalFailure(attempt: attempt)
+      let finalMarker = emitted.snapshot.last
+      try expect(finalMarker?.event == .finalFailure && finalMarker?.stage == .packetPump
+        && finalMarker?.code == .packetPumpRuntimeFailed,
+        "startup finalized with \(String(describing: finalMarker?.code)) instead of packetPumpRuntimeFailed")
+    }
+
+    try check("connection alert publisher orders transitions per generation and deduplicates failures") {
+      let events = Locked<[String]>([])
+      let lifecycle = ProviderLifecycleCoordinator()
+      let alerts = ProviderAlertPublisher(lifecycle: lifecycle, refreshSeconds: 60, actions: .init(
+        connected: { events.withValue { $0.append("connected") } },
+        arm: { events.withValue { $0.append("arm") } },
+        disarm: { events.withValue { $0.append("disarm") } },
+        failed: { events.withValue { $0.append("failed") } },
+        stopped: { cause in events.withValue { $0.append("stopped:\(cause)") } }
+      ))
+      // Bridge dies after markRunning before startup calls connected(): late connected() cannot overwrite failed().
+      let first = lifecycle.beginStart()!
+      try expect(lifecycle.markRunning(first), "first start")
+      try expect(lifecycle.recordBridgeLoss(first) == .running(first), "first bridge loss")
+      alerts.failed(first)
+      alerts.connected(first, now: 10)
+      alerts.failed(first) // Duplicate notice (e.g. switch completion + bridge-loss handler) schedules once.
+      alerts.sleep() // Sleeping after a published failure must not disarm the failure alert.
+      alerts.wake()
+      try expect(events.snapshot == ["failed"], "late connected or duplicate failed corrupted alerts: \(events.snapshot)")
+
+      // Reverse race: late connected() runs after recordBridgeLoss() but before failed().
+      events.withValue { $0.removeAll() }
+      _ = lifecycle.beginStop {}
+      lifecycle.finishStop(first, ownersRemain: false)
+      let second = lifecycle.beginStart()!
+      try expect(lifecycle.markRunning(second), "second start")
+      try expect(lifecycle.recordBridgeLoss(second) == .running(second), "second bridge loss")
+      alerts.connected(second, now: 20)
+      alerts.failed(second)
+      try expect(events.snapshot == ["failed"], "late connected before failed scheduled watchdog: \(events.snapshot)")
+
+      // Healthy run, watchdog refresh, sleep disarm, core failure, recovery switch, and second core failure.
+      events.withValue { $0.removeAll() }
+      _ = lifecycle.beginStop {}
+      lifecycle.finishStop(second, ownersRemain: false)
+      let third = lifecycle.beginStart()!
+      try expect(lifecycle.markRunning(third), "third start")
+      alerts.connected(third, now: 100)
+      alerts.refreshIfDue(third, now: 130) // Not due yet.
+      alerts.refreshIfDue(third, now: 160) // Due after 60 s.
+      alerts.sleep()
+      alerts.refreshIfDue(third, now: 300) // Asleep: no refresh.
+      alerts.wake()
+      alerts.refreshIfDue(third, now: 300) // Re-arms after wake.
+      try expect(lifecycle.protectFailure(third), "first core failure")
+      alerts.failed(third)
+      alerts.failed(third)
+      try expect(lifecycle.beginSwitch() == .admitted(third) && lifecycle.finishSwitch(third, restored: true, started: true),
+                 "recovery switch")
+      alerts.connected(third, now: 320)
+      try expect(lifecycle.protectFailure(third), "second core failure")
+      alerts.failed(third)
+      // Stale generation stop/connect must not touch the newer generation.
+      alerts.stopped(first, cause: "stale")
+      alerts.connected(first, now: 400)
+      alerts.stopped(third, cause: "unexpected")
+      try expect(events.snapshot == ["connected", "arm", "disarm", "arm", "failed", "connected", "failed", "stopped:unexpected"],
+                 "unexpected alert sequence: \(events.snapshot)")
+    }
 
     try check("cancelled switch identities reject late messages and saturation") {
       let cancellations = ProviderSwitchCancellation()
@@ -716,11 +867,31 @@ struct CoreChecks {
       // Ten minutes after a restart it no longer counts.
       try expect(budget.allows(now: 600) && budget.take(now: 600), "the first restart never expired")
       try expect(!budget.take(now: 899) && budget.take(now: 900), "the second restart expired early or never")
+      // Persisted budget survives relaunch, prunes expired entries, and ignores future timestamps.
+      let suite = "elarni-budget-\(UUID().uuidString)"
+      let defaults = UserDefaults(suiteName: suite)!
+      defer { defaults.removePersistentDomain(forName: suite) }
+      var persisted = CoreRestartBudget()
+      try expect(persisted.take(now: 1_000) && persisted.take(now: 1_200), "persisted budget initial slots")
+      persisted.save(to: defaults, now: 1_200)
+      let reloaded = CoreRestartBudget(defaults: defaults, now: 1_500)
+      try expect(!reloaded.allows(now: 1_500), "relaunch cleared the ten-minute restart budget")
+      let aged = CoreRestartBudget(defaults: defaults, now: 1_600)
+      try expect(aged.allows(now: 1_600), "expired persisted restart did not free a slot")
+      defaults.set([9_999.0], forKey: CoreRestartBudget.bridgeRestartsKey)
+      let clamped = CoreRestartBudget(defaults: defaults, now: 1_500)
+      try expect(clamped.allows(now: 1_500), "future timestamp blocked restart budget")
       // The provider's own failure states, as the iPhone app reads them; a switch in progress is not one.
       for state in ["protectedFailure", "quarantinedFailClosed"] {
         try expect(CoreRestartBudget.coreFailed(["state": state]), state)
       }
       try expect(CoreRestartBudget.coreFailed(["state": "connected", "resourceRecoveryRequired": true]), "a failed packet bridge")
+      try expect(CoreRestartBudget.coreFailed(["state": "protectedFailure", "bridgeLost": true])
+        && CoreRestartBudget.bridgeLost(["state": "protectedFailure", "bridgeLost": true]), "bridgeLost flag")
+      try expect(!CoreRestartBudget.bridgeLost(["state": "quarantinedFailClosed", "bridgeLost": true]),
+        "quarantinedFailClosed must not be treated as a recoverable bridge loss")
+      try expect(!CoreRestartBudget.bridgeLost(["state": "protectedFailure", "bridgeLost": false]),
+        "core-only protectedFailure counted as bridge loss")
       for state in ["reasserting", "connected", "connecting", "disconnecting"] {
         try expect(!CoreRestartBudget.coreFailed(["state": state, "resourceRecoveryRequired": false]), state + " counted as failed")
       }
@@ -968,6 +1139,31 @@ struct CoreChecks {
   }
 
   static func packetFlowChecks() async throws {
+    // A bridge that ends under an idle running pump fails it once; one that ends after the pump
+    // stopped (a normal disconnect stops the pump first) reports nothing. Both cases wait until
+    // the output thread has entered NSCondition.wait under its lock so a missing broadcast cannot pass.
+    let idleBridge = PumpBridge(), exits = Locked(0)
+    let idlePump = PacketFlowPump(flow: PumpFlow(), bridge: idleBridge) { _ in exits.withValue { $0 += 1 } }
+    idlePump.start()
+    try await until("idle pump output thread never slept in awaitOutput") { idleBridge.waiting.snapshot }
+    idleBridge.endOutput()
+    try await until("a bridge that ended under an idle pump went unnoticed") { exits.snapshot == 1 }
+    try await until("idle pump output thread did not exit promptly after its bridge ended") {
+      idleBridge.waiter.snapshot?.isFinished == true
+    }
+    idlePump.stop()
+    let stoppedBridge = PumpBridge()
+    let stoppedPump = PacketFlowPump(flow: PumpFlow(), bridge: stoppedBridge) { _ in exits.withValue { $0 += 1 } }
+    stoppedPump.start()
+    try await until("stopped pump output thread never slept in awaitOutput") { stoppedBridge.waiting.snapshot }
+    stoppedPump.stop()
+    // The output loop's thread ends promptly after waking from the stopped bridge; only then is the count final.
+    stoppedBridge.endOutput()
+    try await until("stopped pump output thread did not exit promptly after its bridge ended") {
+      stoppedBridge.waiter.snapshot?.isFinished == true
+    }
+    try expect(exits.snapshot == 1, "a bridge that ended after its pump stopped reported a failure")
+    print("PASS packet pump fails once when its bridge ends while idle, not after a stop")
     let flow = PumpFlow(), bridge = PumpBridge()
     let failed = Signal(), failures = Locked(0)
     let pump = PacketFlowPump(flow: flow, bridge: bridge, rejectionGrace: 0.3) { _ in

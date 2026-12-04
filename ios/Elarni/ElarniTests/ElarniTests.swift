@@ -861,6 +861,295 @@ final class ElarniTests: XCTestCase {
     try await model.delete(group)
   }
 
+#if targetEnvironment(simulator)
+  func testLostBridgeRestartsProviderAtMostTwiceInTenMinutes() async throws {
+    let model = IOSAppModel()
+    await model.start()
+    let previousPrefs = model.preferences
+    let previousSettings = model.settings
+    model.resetBridgeRestarts()
+    defer {
+      model.resetBridgeRestarts()
+      try? model.savePreferences(previousPrefs)
+      model.vpn.allowSimulatorConnect = false
+      model.vpn.manager = nil
+    }
+    var noKillSwitch = previousSettings
+    noKillSwitch.includeAllNetworks = false
+    if noKillSwitch != model.settings { try await model.saveSettings(noKillSwitch) }
+    let group = try await importLocal(model, "socks://127.0.0.1:1080#Bridge%20A")
+    let first = try XCTUnwrap(group.nodes.first)
+    try await model.select(first)
+    let tunnel = FixtureTunnel(plan: try await model.makePlan(nodeID: first.id))
+    model.vpn.manager = tunnel
+    model.vpn.allowSimulatorConnect = true
+    // Establish connected intent without triggering iOS's interactive notification-permission prompt.
+    let established = await model.perform(intent: .connected) { try await model.vpn.refreshProvider() }
+    XCTAssertTrue(established)
+    XCTAssertTrue(model.vpn.providerReady)
+
+    func loseBridge() async throws {
+      tunnel.session.fixtureStatus = .reasserting
+      tunnel.session.providerState = "protectedFailure"
+      tunnel.session.bridgeLost = true
+      try await model.vpn.refreshProvider()
+      XCTAssertTrue(model.vpn.bridgeLost)
+      XCTAssertTrue(model.vpn.failed)
+    }
+
+    // Kill switch (`includeAllNetworks`) enabled: must NOT stop the failed provider or drop routes.
+    var killSwitch = model.settings
+    killSwitch.includeAllNetworks = true
+    try await model.saveSettings(killSwitch)
+    let ksStarts = tunnel.session.starts
+    let ksStops = tunnel.session.stops
+    try await loseBridge()
+    await model.restartLostBridgeIfNeeded(requireForeground: false)
+    XCTAssertEqual(tunnel.session.starts, ksStarts, "automatic bridge restart tore down kill switch")
+    XCTAssertEqual(tunnel.session.stops, ksStops)
+    XCTAssertTrue(model.vpn.bridgeLost)
+    tunnel.session.bridgeLost = false
+    tunnel.session.providerState = "connected"
+    tunnel.session.fixtureStatus = .connected
+    try await model.vpn.refreshProvider()
+    try await model.saveSettings(noKillSwitch)
+    let baseStarts = tunnel.session.starts
+    let baseStops = tunnel.session.stops
+
+    // Recovery off: restarts provider in full twice, then stops at the ten-minute bound.
+    try await loseBridge()
+    await model.restartLostBridgeIfNeeded(requireForeground: false)
+    XCTAssertEqual(tunnel.session.starts, baseStarts + 1)
+    XCTAssertEqual(tunnel.session.stops, baseStops + 1)
+    XCTAssertTrue(model.vpn.providerReady)
+
+    try await loseBridge()
+    await model.restartLostBridgeIfNeeded(requireForeground: false)
+    XCTAssertEqual(tunnel.session.starts, baseStarts + 2)
+    XCTAssertEqual(tunnel.session.stops, baseStops + 2)
+    XCTAssertTrue(model.vpn.providerReady)
+
+    try await loseBridge()
+    await model.restartLostBridgeIfNeeded(requireForeground: false)
+    XCTAssertEqual(tunnel.session.starts, baseStarts + 2, "third bridge loss within ten minutes must not restart")
+    XCTAssertTrue(model.vpn.bridgeLost)
+
+    // Relaunching the app preserves the persisted ten-minute budget and still refuses a third restart.
+    let relaunched = IOSAppModel()
+    await relaunched.start()
+    relaunched.vpn.manager = tunnel
+    relaunched.vpn.allowSimulatorConnect = true
+    try await relaunched.vpn.refreshProvider()
+    await relaunched.restartLostBridgeIfNeeded(requireForeground: false)
+    XCTAssertEqual(tunnel.session.starts, baseStarts + 2, "relaunched app bypassed persisted bridge-restart budget")
+    relaunched.vpn.allowSimulatorConnect = false
+    relaunched.vpn.manager = nil
+
+    // Recovery on (fixed policy, kill switch off): still performs bounded full restarts, and ignores quarantine.
+    model.resetBridgeRestarts()
+    var enabled = model.preferences
+    enabled.automation = AutomationConfiguration(enabled: true, policy: .fixed, subscriptionID: group.id,
+      nodeIDs: [first.id], targets: [.init(id: "a", url: "https://a.invalid/204", expectedStatus: 204, expectedBody: "")])
+    try model.savePreferences(enabled)
+    await model.restartLostBridgeIfNeeded(requireForeground: false)
+    XCTAssertEqual(tunnel.session.starts, baseStarts + 3)
+    XCTAssertTrue(model.vpn.providerReady)
+
+    // True quarantine (unconfirmed cleanup) is never restarted as a bridge loss.
+    tunnel.session.fixtureStatus = .reasserting
+    tunnel.session.providerState = "quarantinedFailClosed"
+    tunnel.session.bridgeLost = true
+    try await model.vpn.refreshProvider()
+    XCTAssertFalse(model.vpn.bridgeLost)
+    XCTAssertTrue(model.vpn.failed)
+    await model.restartLostBridgeIfNeeded(requireForeground: false)
+    XCTAssertEqual(tunnel.session.starts, baseStarts + 3)
+
+    await model.disconnect()
+    model.vpn.manager = nil
+    if previousSettings != model.settings { try await model.saveSettings(previousSettings) }
+    try await model.delete(group)
+  }
+
+  func testSwitchInterruptedByBridgeLossRecoversWithFullRestartAndReconciles() async throws {
+    let model = IOSAppModel()
+    await model.start()
+    let previousPrefs = model.preferences
+    let previousSettings = model.settings
+    model.resetBridgeRestarts()
+    defer {
+      model.resetBridgeRestarts()
+      try? model.savePreferences(previousPrefs)
+      model.vpn.allowSimulatorConnect = false
+      model.vpn.manager = nil
+    }
+    var noKillSwitch = previousSettings
+    noKillSwitch.includeAllNetworks = false
+    if noKillSwitch != model.settings { try await model.saveSettings(noKillSwitch) }
+    let group = try await importLocal(model, "socks://127.0.0.1:1080#Bridge%20First\nsocks://127.0.0.1:1081#Bridge%20Second")
+    let first = try XCTUnwrap(group.nodes.first), second = try XCTUnwrap(group.nodes.last)
+    try await model.select(first)
+    let firstPlan = try await model.makePlan(nodeID: first.id)
+    let tunnel = FixtureTunnel(plan: firstPlan)
+    model.vpn.manager = tunnel
+    model.vpn.allowSimulatorConnect = true
+    let established = await model.perform(intent: .connected) { try await model.vpn.refreshProvider() }
+    XCTAssertTrue(established)
+
+    // 1. Manual select interrupted by bridge loss recovers via full provider restart to the intended plan.
+    tunnel.session.switchBridgeLost = true
+    try await model.select(second)
+    XCTAssertEqual(model.selectedID, second.id)
+    XCTAssertEqual(tunnel.session.switches, 1)
+    XCTAssertEqual(tunnel.session.stops, 1)
+    XCTAssertEqual(tunnel.session.starts, 1)
+    XCTAssertTrue(model.vpn.providerReady)
+    // Switch back to `first` cleanly.
+    try await model.select(first)
+    XCTAssertEqual(model.selectedID, first.id)
+
+    // 2. replaceAutomatically with `includeAllNetworks: true` (kill switch) must NOT tear down the
+    // failed provider on bridge loss; it keeps routes blocking and clears reconciliation.
+    var recovery = model.preferences
+    recovery.automation = AutomationConfiguration(enabled: true, policy: .orderedFallback, subscriptionID: group.id,
+      nodeIDs: [first.id, second.id],
+      targets: [.init(id: "a", url: "https://a.invalid/204", expectedStatus: 204, expectedBody: ""),
+                .init(id: "b", url: "https://b.invalid/204", expectedStatus: 204, expectedBody: "")])
+    try model.savePreferences(recovery)
+    var strict = previousSettings
+    strict.includeAllNetworks = true
+    strict.excludedRoutes = []
+    strict.includedRoutes = ["0.0.0.0/0", "::/0"]
+    if strict != model.settings { try await model.saveSettings(strict) }
+    model.resetBridgeRestarts()
+    let startsBefore = tunnel.session.starts
+    let stopsBefore = tunnel.session.stops
+    tunnel.session.switchBridgeLost = true
+    do {
+      try await model.replaceAutomatically(second)
+      XCTFail("bridge-lost candidate under kill switch succeeded")
+    } catch {
+      XCTAssertEqual(error as? AutomationFailure, .providerFailure)
+    }
+    XCTAssertEqual(model.selectedID, first.id)
+    XCTAssertEqual(tunnel.session.starts, startsBefore, "replaceAutomatically restarted under kill switch")
+    XCTAssertEqual(tunnel.session.stops, stopsBefore)
+    XCTAssertEqual(tunnel.session.fixtureStatus, .reasserting)
+
+    // 2b. Non-live automatic replacePlan under `includeAllNetworks: true` must refuse BEFORE
+    // calling disconnect(), both when bridgeLost == true and when healthy (unsupportedPolicy).
+    let secondPlan = try await model.makePlan(nodeID: second.id)
+    var nonLiveObject = try XCTUnwrap(JSONSerialization.jsonObject(with: secondPlan) as? [String: Any])
+    nonLiveObject["mtu"] = 1400
+    let nonLivePlan = try JSONSerialization.data(withJSONObject: nonLiveObject)
+    XCTAssertFalse(IOSVPNController.canSwitchLive(from: model.vpn.savedPlan, to: nonLivePlan))
+    do {
+      try await model.vpn.replacePlan(nonLivePlan, settings: strict, automatic: true, allowBridgeRestart: { false })
+      XCTFail("non-live automatic replacePlan bypassed kill switch on bridgeLost")
+    } catch {
+      XCTAssertEqual(error as? IOSAppError, .bridgeLost)
+    }
+    XCTAssertEqual(tunnel.session.starts, startsBefore)
+    XCTAssertEqual(tunnel.session.stops, stopsBefore)
+    tunnel.session.bridgeLost = false
+    tunnel.session.providerState = "connected"
+    tunnel.session.fixtureStatus = .connected
+    try await model.vpn.refreshProvider()
+    do {
+      try await model.vpn.replacePlan(nonLivePlan, settings: strict, automatic: true, allowBridgeRestart: { false })
+      XCTFail("non-live automatic replacePlan bypassed kill switch when healthy")
+    } catch {
+      XCTAssertEqual(error as? AutomationFailure, .unsupportedPolicy)
+    }
+    XCTAssertEqual(tunnel.session.starts, startsBefore)
+    XCTAssertEqual(tunnel.session.stops, stopsBefore)
+    XCTAssertTrue(IOSVPNController.keptPreviousPlan(AutomationFailure.unsupportedPolicy))
+
+    // 2c. Failed state query during non-live automatic replacePlan (with kill switch OFF)
+    // aborts BEFORE consulting allowBridgeRestart() (even when budget remains) or disconnecting,
+    // and preserves CancellationError.
+    try await model.saveSettings(noKillSwitch)
+    let startsBefore2c = tunnel.session.starts
+    let stopsBefore2c = tunnel.session.stops
+    tunnel.session.bridgeLost = true
+    tunnel.session.providerState = "protectedFailure"
+    tunnel.session.fixtureStatus = .connected
+    try await model.vpn.refreshProvider()
+    XCTAssertTrue(model.vpn.bridgeLost)
+    tunnel.session.failStateQuery = true
+    var consultedBudget = false
+    do {
+      try await model.vpn.replacePlan(nonLivePlan, settings: noKillSwitch, automatic: true, allowBridgeRestart: {
+        consultedBudget = true; return true
+      })
+      XCTFail("replacePlan consumed budget or disconnected when refreshProvider failed")
+    } catch {
+      XCTAssertEqual(error as? IOSAppError, .bridgeLost)
+    }
+    XCTAssertFalse(consultedBudget, "replacePlan consumed restart budget after failed state query")
+    XCTAssertEqual(tunnel.session.starts, startsBefore2c)
+    XCTAssertEqual(tunnel.session.stops, stopsBefore2c)
+    tunnel.session.failStateQuery = false
+    tunnel.session.bridgeLost = false
+    tunnel.session.providerState = "connected"
+    try await model.vpn.refreshProvider()
+    XCTAssertFalse(model.vpn.bridgeLost)
+    tunnel.session.failStateQuery = true
+    do {
+      try await model.vpn.replacePlan(nonLivePlan, settings: noKillSwitch, automatic: true, allowBridgeRestart: { true })
+      XCTFail("replacePlan proceeded automatically when refreshProvider failed")
+    } catch {
+      XCTAssertEqual(error as? AutomationFailure, .indeterminate)
+    }
+    tunnel.session.failStateQuery = false
+    XCTAssertEqual(tunnel.session.starts, startsBefore2c)
+    XCTAssertEqual(tunnel.session.stops, stopsBefore2c)
+
+    // 2d. Live switch followed by a keptPreviousPlan error (unsupportedPolicy) from activeHealth
+    // MUST roll back the provider (keptPreviousPlan shortcut applies only to refusals from replacePlan).
+    let switchesBefore2d = tunnel.session.switches
+    do {
+      try await model.replaceAutomatically(second)
+      XCTFail("replaceAutomatically with failing activeHealth succeeded")
+    } catch {
+      XCTAssertEqual(error as? AutomationFailure, .unsupportedPolicy)
+    }
+    XCTAssertEqual(tunnel.session.switches, switchesBefore2d + 2, "live switch was not rolled back after activeHealth refusal")
+    XCTAssertEqual(model.selectedID, first.id)
+
+    // 3. Rollback preserves a path even when candidate spent the last automatic restart slot:
+    // with kill switch off, pre-spend 1/2 slot, let candidate spend slot 2/2 and fail verification,
+    // and verify rollback still full-restarts back to `first` and finishes reconciliation.
+    tunnel.session.bridgeLost = false
+    tunnel.session.providerState = "connected"
+    tunnel.session.fixtureStatus = .connected
+    try await model.vpn.refreshProvider()
+    model.resetBridgeRestarts()
+    XCTAssertTrue(model.takeAutoBridgeRestart())
+    let startsBeforeRollback = tunnel.session.starts
+    tunnel.session.alwaysSwitchBridgeLost = true
+    do {
+      try await model.replaceAutomatically(second)
+      XCTFail("unhealthy candidate succeeded")
+    } catch {
+      XCTAssertNotEqual(error as? IOSAppError, .switchRestoreFailed, "rollback denied when budget was full: \(error)")
+    }
+    XCTAssertEqual(model.selectedID, first.id)
+    XCTAssertEqual(tunnel.session.starts, startsBeforeRollback + 2, "candidate + rollback full restarts")
+    XCTAssertFalse(model.canAutoRestartBridge(), "candidate restart was not charged to automatic budget")
+    XCTAssertTrue(model.vpn.providerReady)
+    // Confirm reconciliation is finished: another switch succeeds cleanly without being blocked.
+    tunnel.session.alwaysSwitchBridgeLost = false
+    try await model.select(second)
+    XCTAssertEqual(model.selectedID, second.id)
+
+    await model.disconnect()
+    model.vpn.manager = nil
+    if previousSettings != model.settings { try await model.saveSettings(previousSettings) }
+    try await model.delete(group)
+  }
+#endif
+
   // Deleting a listed server keeps automatic recovery over the ones that remain.
   func testDeletingARecoveryServerKeepsRecovery() async throws {
     let model = IOSAppModel()
@@ -1374,7 +1663,7 @@ final class ElarniTests: XCTestCase {
     try await model.vpn.refreshProvider()
     _ = try await ConnectIntent().perform()
     XCTAssertEqual(tunnel.session.fixtureStatus, .connected, "Connect stopped the running VPN")
-    var control = ConnectionControlIntent(); control.value = false
+    let control = ConnectionControlIntent(); control.value = false
     _ = try await control.perform()
     XCTAssertEqual(tunnel.session.fixtureStatus, .disconnected)
     XCTAssertFalse(model.vpn.active)
@@ -2070,18 +2359,52 @@ private final class FixtureTunnel: NETunnelProviderManager {
 
 private final class FixtureSession: NETunnelProviderSession {
   var fixtureStatus = NEVPNStatus.connected
+  var providerState = "connected"
+  var bridgeLost = false
+  var switchBridgeLost = false
+  var alwaysSwitchBridgeLost = false
+  var failStateQuery = false
   var reply = "switched"
   var liveness: String?
   var switches = 0
+  var starts = 0
+  var stops = 0
+  var generation: UInt64 = 1
   var logReads: [Int] = []
   override var status: NEVPNStatus { fixtureStatus }
   override var connectedDate: Date? { nil }
-  override func stopVPNTunnel() { fixtureStatus = .disconnected }
+  override func startTunnel(options: [String: Any]? = nil) throws {
+    starts += 1
+    generation += 1
+    bridgeLost = false
+    providerState = "connected"
+    fixtureStatus = .connected
+  }
+  override func stopVPNTunnel() { stops += 1; fixtureStatus = .disconnected }
   override func sendProviderMessage(_ messageData: Data, responseHandler: ((Data?) -> Void)? = nil) throws {
-    var response: [String: Any] = ["state": "connected", "liveness": liveness.map { $0 as Any } ?? NSNull()]
+    if failStateQuery && messageData == Data("state".utf8) {
+      responseHandler?(nil)
+      return
+    }
+    var response: [String: Any] = [
+      "state": providerState,
+      "bridgeLost": bridgeLost,
+      "resourceRecoveryRequired": bridgeLost,
+      "instanceID": "fixture",
+      "generation": generation,
+      "liveness": liveness.map { $0 as Any } ?? NSNull(),
+    ]
     if let request = try? JSONSerialization.jsonObject(with: messageData) as? [String: Any], request["operation"] as? String == "switch" {
       switches += 1
-      response = ["code": reply, "digest": (request["envelope"] as? [String: Any])?["digest"] ?? ""]
+      if switchBridgeLost || alwaysSwitchBridgeLost {
+        switchBridgeLost = false
+        bridgeLost = true
+        providerState = "protectedFailure"
+        fixtureStatus = .reasserting
+        response = ["code": "quarantined"]
+      } else {
+        response = ["code": reply, "digest": (request["envelope"] as? [String: Any])?["digest"] ?? ""]
+      }
     } else if let request = try? JSONSerialization.jsonObject(with: messageData) as? [String: Any], request["operation"] as? String == "logs" {
       let after = request["after"] as? Int ?? 0
       logReads.append(after)

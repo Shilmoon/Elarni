@@ -152,9 +152,15 @@ final class PacketFlowPump: @unchecked Sendable {
     guard let started else { return }
     // The output thread sleeps in the bridge until a packet is ready: an idle tunnel wakes once a
     // minute instead of polling. A stopped pump's thread ends at its next wake, a stopped bridge's at once.
+    // A bridge that stops under a running pump (its worker ended) fails the pump, so the owner learns
+    // of it even on an idle tunnel; a normal disconnect stops the pump first, and fail() ignores it.
     let output = Thread { [weak self] in
       var rejectedSince: TimeInterval?
-      while let self, self.isCurrent(started), let ready = self.bridge.awaitOutput(timeout: .seconds(60)) {
+      while let self, self.isCurrent(started) {
+        guard let ready = self.bridge.awaitOutput(timeout: .seconds(60)) else {
+          self.fail(PacketFlowError.bridgeStopped, generation: started)
+          return
+        }
         // A thread's own pool drains only when the thread ends; without one per wake every written NEPacket stays alive.
         if ready { autoreleasepool { self.drainOutput(generation: started, rejectedSince: &rejectedSince) } }
       }
@@ -223,7 +229,7 @@ final class PacketFlowPump: @unchecked Sendable {
   }
 }
 
-enum PacketFlowError: Error { case writeRejected }
+enum PacketFlowError: Error { case writeRejected, bridgeStopped }
 
 // Whether the connected server passes traffic: checked once after Connect, then
 // each interval while traffic leaves. An idle tunnel is not checked, even after a

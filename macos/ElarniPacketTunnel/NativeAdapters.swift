@@ -675,6 +675,9 @@ final class NativePacketBridge: PacketBridge, @unchecked Sendable {
   private let lock = NSLock()
   // Held while a thread waits in the bridge, so stop frees it only after that thread returns.
   private let waitLock = NSLock()
+  // Held across a native submit, which waits up to 10 ms for room in a full input queue, for the
+  // same reason. Holding `lock` there instead would stall receive, and so packet delivery, behind it.
+  private let submitLock = NSLock()
   private var bridge: OpaquePointer?
   private var receiveBuffer = [UInt8](repeating: 0, count: 65_535)
 
@@ -772,8 +775,8 @@ final class NativePacketBridge: PacketBridge, @unchecked Sendable {
   }
 
   func submit(_ packet: Data) throws {
-    try lock.withLock {
-      guard let active = bridge else { throw NativeAdapterError.notRunning }
+    try submitLock.withLock {
+      guard let active = lock.withLock({ bridge }) else { throw NativeAdapterError.notRunning }
       guard !packet.isEmpty else { return }
       let status = packet.withUnsafeBytes { bytes in
         elarni_packet_bridge_submit(
@@ -833,7 +836,7 @@ final class NativePacketBridge: PacketBridge, @unchecked Sendable {
       bridge = nil
       return active
     }
-    if let stopped { waitLock.withLock { elarni_packet_bridge_free(stopped) } }
+    if let stopped { waitLock.withLock { submitLock.withLock { elarni_packet_bridge_free(stopped) } } }
   }
 
   var counters: [String: UInt64] {

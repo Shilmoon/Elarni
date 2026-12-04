@@ -83,6 +83,12 @@ stack reading its input, which the bridge then dropped. While that write waits, 
 ICMP packets beyond 1024 queued are dropped like a full TUN queue drops them,
 since their senders never wait and a tunnel that stopped reading grew the queue
 without bound; TCP packets stay queued, bounded by each connection's window.
+A device read that reaches EOF or fails ends the stack, so `accept` returns
+`AcceptError` and its user learns the device is gone; EOF used to be parsed as an
+empty packet on every turn of the loop, and a read error only skipped reads until
+another event woke it. An interrupted read (`ErrorKind::Interrupted`) is retried.
+A read shorter than the packet-information prefix is skipped instead of slicing
+past its end.
 
 `IpStackUdpStream::replier` (`src/stream/udp.rs`, tests there) hands out an
 `IpStackUdpReplier` (exported), whose `send_from` sends a datagram to the

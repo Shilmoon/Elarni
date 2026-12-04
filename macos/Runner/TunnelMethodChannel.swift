@@ -31,6 +31,7 @@ final class TunnelMethodChannel {
   /// True while a server edit publishes. Unlike a provider's update, an edit that cannot reach the running
   /// tunnel is refused. The command owner's task inherits the value.
   @TaskLocal private static var publishingEdit = false
+  @TaskLocal static var automaticPublication = false
   var healthDiagnostics: [ProbeDiagnostic] = []
   var verifiedHealth: (node: String, at: Double, epoch: UInt64)?
   /// The last failed health check counted only because another server may take over (`countsAgainstServer`).
@@ -51,6 +52,28 @@ final class TunnelMethodChannel {
   // Restarts of a core that stopped by itself while recovery is off (restartStoppedCore).
   var coreRestarts = CoreRestartBudget()
   var coreRestartWork: Task<Void, Never>?
+  // Full provider restarts after a lost packet bridge (restartLostBridge), with recovery on or off.
+  var bridgeRestarts = CoreRestartBudget()
+  var bridgeRestartWork: Task<Void, Never>?
+  var bridgeRestartNow: () -> Double = { Date().timeIntervalSince1970 }
+  /// True when an automatic bridge restart stopped the provider and failed to bring it back.
+  var bridgeRestartFailed = false
+  /// Non-zero while fullRestartProvider intentionally stops and starts the tunnel; its expected
+  /// `.disconnected` notification must not cancel the restart, while explicit Stop still does.
+  var providerRestartDepth = 0
+  /// Non-zero while a publication or selection rollback is restoring the previous plan; passive
+  /// polls must not cancel the active restoration with an interrupted-publication Stop.
+  var activeRollbackDepth = 0
+  /// Explicit user actions that may cancel an in-progress rollback or tear down a kill-switch-blocking
+  /// tunnel when runtime reconciliation is pending.
+  private static let explicitTeardownMethods: Set<String> = [
+    "connect", "disconnect", "repairTunnel", "restoreCatalogBackup",
+  ]
+  private static let readOnlyMethods: Set<String> = [
+    "state", "subscriptions", "routingProfiles", "tunnelSettings", "inboundCredentials",
+    "automationStatus", "runtimeMetrics", "readLogs", "readConnections", "systemInfo", "routeTable",
+    "nodeConfig", "qrCode", "shareLinks", "subscriptionDeviceID",
+  ]
   private var maintenanceTimer: Task<Void, Never>?
   private var maintenanceWork: Task<Void, Never>?
   private var maintenanceNow: () -> Date = Date.init
@@ -69,6 +92,8 @@ final class TunnelMethodChannel {
   var automationNow: () -> Double = { ProcessInfo.processInfo.systemUptime }
   var automationSleep: (Double) async throws -> Void = { try await Task.sleep(for: .seconds($0)) }
   var automationJitter: () -> Double = { Double.random(in: -1...1) }
+  /// Optional override for tests that run without the bundled `elarni-core` auxiliary executable.
+  var validateRefresh: ((Data) async throws -> Void)?
   /// Shared with the extension: the log level it reads and the lines it kept when it stopped.
   var logsDirectory: () -> URL? = {
     FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: "group.com.elarni.mac")?
@@ -90,6 +115,7 @@ final class TunnelMethodChannel {
     commands = TunnelCommandCoordinator(defaults: defaults)
     settingsStore = TunnelSettingsStore(defaults: defaults)
     automationDefaults = defaults
+    bridgeRestarts = CoreRestartBudget(defaults: defaults, now: Date().timeIntervalSince1970)
     self.observesSystem = observesSystem
     self.loadPreferences = loadPreferences
     self.makeSubscriptions = makeSubscriptions
@@ -115,10 +141,19 @@ final class TunnelMethodChannel {
           }
           // Stop must remain available even if the catalog cannot be opened.
           let stopping = ["disconnect", "repairTunnel"].contains(call.method)
+          let readOnly = Self.readOnlyMethods.contains(call.method)
+          let allowsTeardown = Self.explicitTeardownMethods.contains(call.method)
           let store = stopping ? try? self.subscriptionStore() : try self.subscriptionStore()
-          if store?.runtimeReconciliationRequired == true {
-            try await self.commands.perform(intent: .disconnected) {
-              try await self.reconcileInterruptedPublication()
+          if store?.runtimeReconciliationRequired == true, allowsTeardown || self.activeRollbackDepth == 0 {
+            if allowsTeardown {
+              try await self.commands.perform(intent: .disconnected) {
+                try await self.reconcileInterruptedPublication(allowProtectedTeardown: true)
+              }
+            } else {
+              // Non-connection calls must never cancel an in-progress rollback or drop kill-switch protection.
+              try await self.commands.perform {
+                try await self.reconcileInterruptedPublication(allowProtectedTeardown: false)
+              }
             }
           }
           self.automationCommandReceived(call.method)
@@ -218,9 +253,6 @@ final class TunnelMethodChannel {
             ? .disconnected : (call.method == "connect" ? .connected : nil)
           let concurrentProbe = call.method == "pingNode" &&
             (call.arguments as? [String: Any])?["protocol"] as? String != "icmp"
-          let readOnly = ["state", "subscriptions", "routingProfiles", "tunnelSettings", "inboundCredentials",
-                          "automationStatus", "runtimeMetrics", "readLogs", "readConnections", "systemInfo", "routeTable",
-                          "nodeConfig", "qrCode", "shareLinks"].contains(call.method)
           try await self.commands.perform(intent: intent, concurrent: concurrentProbe, readOnly: readOnly) {
             if !["disconnect", "restoreCatalogBackup", "repairTunnel"].contains(call.method) { try await self.reconcileDisconnectedIntent() }
             switch call.method {
@@ -619,12 +651,20 @@ final class TunnelMethodChannel {
               do {
                 let selected = try await self.loadManager()
                 state = self.stateName(selected.connection.status)
+                if state == "connected" { self.bridgeRestartFailed = false }
                 if ["connected", "reasserting"].contains(state) { metrics = try? await self.runtimeMetrics() }
                 // The provider keeps its routes when its core stops by itself, and the system then
                 // says reasserting, as during a server switch; the provider tells the two apart.
                 if state == "reasserting", let metrics, CoreRestartBudget.coreFailed(metrics) {
                   state = "failed"
-                  self.restartStoppedCore(selected)
+                  if CoreRestartBudget.bridgeLost(metrics) {
+                    self.restartLostBridge(selected)
+                  } else {
+                    self.restartStoppedCore(selected)
+                  }
+                } else if state == "disconnected", self.bridgeRestartFailed, self.commands.intent == .connected {
+                  state = "failed"
+                  self.restartLostBridge(selected)
                 }
               }
               // A successful preferences read with no Elarni profile is a
@@ -721,7 +761,7 @@ final class TunnelMethodChannel {
           result(FlutterError(code: "unencrypted_server", message: "This server has no encryption: no TLS, REALITY or VLESS encryption. Elarni accepts such a server only on a private network.", details: nil))
         } catch SubscriptionError.invalidFeed {
           result(FlutterError(code: "invalid_profile", message: "The input is not a valid client profile or subscription.", details: nil))
-        } catch RunnerTunnelError.invalidState {
+        } catch RunnerTunnelError.invalidState, RunnerTunnelError.bridgeLost, RunnerTunnelError.protectedRestartForbidden {
           result(Self.flutterError("connection_failed"))
         } catch RunnerTunnelError.notPrepared {
           result(Self.flutterError("native_unavailable"))
@@ -757,7 +797,7 @@ final class TunnelMethodChannel {
       guard let self else { return }
       try? await self.commands.perform {
         try await self.reconcileDisconnectedIntent()
-        try await self.reconcileInterruptedPublication()
+        try await self.reconcileInterruptedPublication(allowProtectedTeardown: false)
       }
       self.startAutomationObservation()
       self.scheduleMaintenance()
@@ -789,9 +829,9 @@ final class TunnelMethodChannel {
           try await performConnectionAction(action, confirm: true)
           continue
         }
-        if try subscriptionStore().runtimeReconciliationRequired {
-          try await commands.perform(intent: .disconnected) {
-            try await self.reconcileInterruptedPublication()
+        if try subscriptionStore().runtimeReconciliationRequired, activeRollbackDepth == 0 {
+          try await commands.perform {
+            try await self.reconcileInterruptedPublication(allowProtectedTeardown: false)
           }
         }
         let store = try subscriptionStore()
@@ -827,8 +867,16 @@ final class TunnelMethodChannel {
     }
     let recoveryStore = stopping ? try? subscriptionStore() : try subscriptionStore()
     if recoveryStore?.runtimeReconciliationRequired == true {
-      try await commands.perform(intent: .disconnected) {
-        try await self.reconcileInterruptedPublication()
+      if method == "status" {
+        if activeRollbackDepth == 0 {
+          try await commands.perform {
+            try await self.reconcileInterruptedPublication(allowProtectedTeardown: false)
+          }
+        }
+      } else {
+        try await commands.perform(intent: .disconnected) {
+          try await self.reconcileInterruptedPublication(allowProtectedTeardown: true)
+        }
       }
     }
     // The native control checks run no application, so NSApp is nil there.
@@ -1066,22 +1114,48 @@ final class TunnelMethodChannel {
     }
     let previousPlan = (selected?.protocolConfiguration as? NETunnelProviderProtocol)?
       .providerConfiguration?["planPayload"] as? Data
+    let node = store.selectedNodeID()
+    let ownsJournal = node != nil && !store.publicationInProgress
+    var journaled = false
+    var planMutated = false
+    var planRestored = false
     defer { scheduleMaintenance() }
     do {
+      if ownsJournal {
+        try store.beginRoutingPublication(checkpoint: checkpoint)
+        journaled = true
+      }
       _ = try await mutation()
       try await store.routing.prepareAssets(subscriptionID: store.selectedSubscriptionID())
       try Task.checkCancellation()
-      if let node = store.selectedNodeID() {
+      if let node {
         let revision = try store.routing.runtimeRevision(subscriptionID: store.subscriptionID(nodeID: node))
         if let plan = try planUnlessTargetMissing(secretRef: store.outboundRef(nodeID: node),
                                                   routingRevision: revision, active: active) {
-          try await applyRefreshPlan(plan, previous: previousPlan, selected: active ? selected : nil, health: nil)
+          try await applyRefreshPlan(plan, previous: previousPlan, selected: active ? selected : nil, health: nil,
+                                     automatic: Self.automaticPublication,
+                                     onMutated: { planMutated = true; planRestored = false },
+                                     onRestored: { planRestored = true })
         }
+      }
+      if journaled {
+        try store.finishRoutingPublication()
+        journaled = false
       }
       await reclaimRoutingFiles()
       return store.routing.snapshot()
     } catch {
+      let restoreFailed: Bool
+      if case RunnerTunnelError.nodeSwitchRestoreFailed = error { restoreFailed = true }
+      else { restoreFailed = false }
+      let unconfirmedMutation = restoreFailed || (planMutated && !planRestored)
       try store.routing.restore(checkpoint)
+      if journaled {
+        try store.rollbackPublication(recoveringAfterInterruption: unconfirmedMutation)
+      } else if unconfirmedMutation, store.publicationInProgress {
+        // Outer deletion transaction owns the journal; mark reconciliation pending before it unwinds.
+        try store.rollbackPublication(recoveringAfterInterruption: true)
+      }
       throw error
     }
   }
@@ -1221,9 +1295,24 @@ final class TunnelMethodChannel {
   }
 
   @MainActor
-  private func reconcileInterruptedPublication() async throws {
+  private func reconcileInterruptedPublication(allowProtectedTeardown: Bool = true) async throws {
     let store = try subscriptionStore()
     guard store.runtimeReconciliationRequired else { return }
+    let selected: NETunnelProviderManager?
+    do { selected = try await loadManager() }
+    catch RunnerTunnelError.notPrepared { selected = nil }
+    catch {
+      if allowProtectedTeardown || !settingsStore.current.includeAllNetworks {
+        if commands.intent != .disconnected { try? commands.persist(.disconnected) }
+      }
+      throw error
+    }
+    if !allowProtectedTeardown, let selected,
+       !allowsAutomaticProviderRestart(selected),
+       ![.disconnected, .invalid].contains(selected.connection.status) {
+      // Keep a kill-switch-blocking tunnel up until an explicit user Stop or Connect reconciles it.
+      return
+    }
     // The provider can outlive a host crash after candidate activation. A rolled
     // back catalog is not proof that the runtime or OS-saved plan rolled back.
     if commands.intent != .disconnected { try commands.persist(.disconnected) }
@@ -1231,9 +1320,6 @@ final class TunnelMethodChannel {
     automation.stop()
     automationStatus = "stopped"
     saveEpisode()
-    let selected: NETunnelProviderManager?
-    do { selected = try await loadManager() }
-    catch RunnerTunnelError.notPrepared { selected = nil }
     if let selected {
       if selected.connection.status == .invalid {
         // There is no active tunnel to stop; discard the unusable saved plan.
@@ -1277,9 +1363,12 @@ final class TunnelMethodChannel {
     let previousNode = store.selectedNodeID()
     let previousNames = previousNode.flatMap { store.names(nodeID: $0) }
     let previousSubscription = previousNode.flatMap { try? store.subscriptionID(nodeID: $0) }
+    let automatic = !candidate.interactive || Self.automaticPublication
     let removed = try store.beginPublication(candidate)
     var released = selected == nil || selected?.connection.status == .disconnected || selected?.connection.status == .invalid
     var applied = false
+    var planMutated = false
+    var planRestored = false
     var stopped = false
     var stoppedIntent = false
     var perAppTargetGone = false
@@ -1298,7 +1387,10 @@ final class TunnelMethodChannel {
             guard let context = try? automationContext(nodeID: node) else { continue }
             do {
               try requireProbePolicy(subscriptionID: store.subscriptionID(nodeID: node))
-              try await applyRefreshPlan(context.plan, previous: previousPlan, selected: selected, health: context)
+              try await applyRefreshPlan(context.plan, previous: previousPlan, selected: selected, health: context,
+                                         automatic: automatic,
+                                         onMutated: { planMutated = true; planRestored = false },
+                                         onRestored: { planRestored = true })
               applied = true
               try store.commitSelection(nodeID: node)
               replaced = true
@@ -1306,6 +1398,9 @@ final class TunnelMethodChannel {
               break
             } catch is CancellationError { throw CancellationError() }
             catch RunnerTunnelError.nodeSwitchRestoreFailed { throw RunnerTunnelError.nodeSwitchRestoreFailed }
+            catch RunnerTunnelError.bridgeLost { throw RunnerTunnelError.bridgeLost }
+            catch RunnerTunnelError.protectedRestartForbidden { throw RunnerTunnelError.protectedRestartForbidden }
+            catch AutomationFailure.quarantine { throw AutomationFailure.quarantine }
             catch { automationCandidateFailures[node] = "refreshReplacementFailed" }
           }
         }
@@ -1324,7 +1419,10 @@ final class TunnelMethodChannel {
                                        keepsRunning: active)
             if case .plan(let plan) = next {
               if let plan {
-                try await applyRefreshPlan(plan, previous: previousPlan, selected: active ? selected : nil, health: nil)
+                try await applyRefreshPlan(plan, previous: previousPlan, selected: active ? selected : nil, health: nil,
+                                           automatic: automatic,
+                                           onMutated: { planMutated = true; planRestored = false },
+                                           onRestored: { planRestored = true })
               }
               applied = true
             }
@@ -1340,6 +1438,9 @@ final class TunnelMethodChannel {
             }
           } catch is CancellationError { throw CancellationError() }
           catch RunnerTunnelError.nodeSwitchRestoreFailed { throw RunnerTunnelError.nodeSwitchRestoreFailed }
+          catch RunnerTunnelError.bridgeLost { throw RunnerTunnelError.bridgeLost }
+          catch RunnerTunnelError.protectedRestartForbidden { throw RunnerTunnelError.protectedRestartForbidden }
+          catch AutomationFailure.quarantine { throw AutomationFailure.quarantine }
           catch {}
         }
         if !replaced {
@@ -1355,7 +1456,10 @@ final class TunnelMethodChannel {
                                keepsRunning: active && !Self.publishingEdit) {
         case .plan(let plan):
           if let plan {
-            try await applyRefreshPlan(plan, previous: previousPlan, selected: active ? selected : nil, health: nil)
+            try await applyRefreshPlan(plan, previous: previousPlan, selected: active ? selected : nil, health: nil,
+                                       automatic: automatic,
+                                       onMutated: { planMutated = true; planRestored = false },
+                                       onRestored: { planRestored = true })
           }
           applied = true
           released = true
@@ -1371,13 +1475,47 @@ final class TunnelMethodChannel {
       }
       try store.finishPublication(candidate)
     } catch {
-      // Restore durable state even when Stop cancelled this operation. Stop owns the next transition.
-      try store.rollbackPublication()
+      // Restore durable state even when Stop cancelled this operation. Mark reconciliation pending
+      // on the first rollback whenever the provider or saved plan may have changed, and clear it
+      // only after confirming restoration; an explicit Stop need not reconnect.
+      activeRollbackDepth += 1
+      defer { activeRollbackDepth -= 1 }
+      let restoreFailed: Bool
+      if case RunnerTunnelError.nodeSwitchRestoreFailed = error { restoreFailed = true }
+      else { restoreFailed = false }
+      let unconfirmedMutation = restoreFailed || (planMutated && !planRestored) || applied || stopped
+      try store.rollbackPublication(recoveringAfterInterruption: unconfirmedMutation)
       if !Task.isCancelled, stoppedIntent { try commands.persist(.connected) }
-      if !Task.isCancelled, active, applied || stopped, let selected, let previousPlan {
-        if !stopped { try await switchProvider(plan: previousPlan, selected: selected) }
-        try await persistPlan(previousPlan)
-        if stopped { try await connect(); try await waitForConnected() }
+      if !Task.isCancelled, unconfirmedMutation {
+        if case RunnerTunnelError.nodeSwitchRestoreFailed = error { throw error }
+        if error as? AutomationFailure == .quarantine { throw error }
+        if !applied, !stopped, case RunnerTunnelError.bridgeLost = error { throw error }
+        if active, selected != nil, let previousPlan {
+          if !stopped {
+            let current = try await loadManager()
+            if current.connection.status == .disconnected {
+              try await persistPlan(previousPlan)
+              try await connect()
+              try await waitForConnected()
+            } else {
+              do { try await switchProvider(plan: previousPlan, selected: current, automatic: automatic, rollback: true) }
+              catch RunnerTunnelError.bridgeLost {
+                if !automatic || allowsAutomaticProviderRestart(current) {
+                  try await fullRestartProvider(current, plan: previousPlan)
+                } else {
+                  try await persistPlan(previousPlan)
+                  throw RunnerTunnelError.bridgeLost
+                }
+              }
+            }
+          }
+          try await persistPlan(previousPlan)
+          if stopped { try await connect(); try await waitForConnected() }
+          try store.finishRuntimeReconciliation()
+        } else if !active, selected != nil, let previousPlan {
+          try await persistPlan(previousPlan)
+          try store.finishRuntimeReconciliation()
+        }
       }
       throw error
     }
@@ -1427,26 +1565,90 @@ final class TunnelMethodChannel {
   }
 
   @MainActor
-  private func applyRefreshPlan(_ plan: Data, previous: Data?, selected: NETunnelProviderManager?,
-                                health: AutomationContext?) async throws {
+  func applyRefreshPlan(_ plan: Data, previous: Data?, selected: NETunnelProviderManager?,
+                        health: AutomationContext?, automatic: Bool = false,
+                        onMutated: () -> Void = {}, onRestored: () -> Void = {}) async throws {
     // Feed timestamps and display metadata must not interrupt the active tunnel.
     guard plan != previous else { return }
-    try await validateRefreshPlan(plan)
-    var activated = false
+    if let validateRefresh { try await validateRefresh(plan) }
+    else { try await validateRefreshPlan(plan) }
+    var mutated = false
+    var switched = false
     do {
       if let selected {
-        try await switchProvider(plan: plan, selected: selected)
-        activated = true
+        do {
+          try await switchProvider(plan: plan, selected: selected, automatic: automatic, onMutated: {
+            mutated = true
+            onMutated()
+          })
+        } catch RunnerTunnelError.bridgeLost {
+          guard !automatic || (allowsAutomaticProviderRestart(selected) && takeAutoBridgeRestart()) else {
+            // Do not call onRestored(): bridge loss during a live switch may have already mutated
+            // provider routes/core, so keep reconciliation pending if the switch was attempted.
+            throw RunnerTunnelError.bridgeLost
+          }
+          // Track from the first side effect: fullRestartProvider stops the provider and persists
+          // `plan` before connecting, so any failure after this must restore `previous`.
+          mutated = true
+          onMutated()
+          try await fullRestartProvider(selected, plan: plan)
+        }
+        switched = true
+        mutated = true
+        onMutated()
         if let health { _ = try await activeHealth(health) }
       }
       try Task.checkCancellation()
+      mutated = true
+      onMutated()
       try await persistPlan(plan)
     } catch {
-      if activated, !Task.isCancelled, let selected, let previous {
+      if !switched, Self.keptPreviousPlan(error) {
+        // Provider or non-live reconnect confirmed `previous` is still running and saved.
+        onRestored()
+        throw error
+      }
+      if case RunnerTunnelError.nodeSwitchRestoreFailed = error {
+        // Provider or non-live reconnect failed to restore `previous`; keep reconciliation pending.
+        throw error
+      }
+      if case RunnerTunnelError.bridgeLost = error {
+        // Bridge restart was disallowed before changing the saved plan (handled above),
+        // or rollback hit bridgeLost under kill switch (reconciliation stays pending).
+        throw error
+      }
+      if error as? AutomationFailure == .quarantine {
+        // A pre-switch `quarantined` reply means the provider refused the switch before changing
+        // anything; only a post-switch quarantine leaves reconciliation pending.
+        if !switched { onRestored() }
+        throw error
+      }
+      if mutated, !Task.isCancelled, selected != nil, let previous {
         do {
-          try await switchProvider(plan: previous, selected: selected)
+          let current = try await loadManager()
+          if current.connection.status == .disconnected {
+            try await persistPlan(previous)
+            try await connect()
+            try await waitForConnected()
+          } else {
+            do { try await switchProvider(plan: previous, selected: current, automatic: automatic, rollback: true) }
+            catch RunnerTunnelError.bridgeLost {
+              if !automatic || allowsAutomaticProviderRestart(current) {
+                // Rollback restores previously committed safe state even if the automatic budget is full.
+                try await fullRestartProvider(current, plan: previous)
+              } else {
+                try await persistPlan(previous)
+                throw RunnerTunnelError.bridgeLost
+              }
+            }
+          }
           try await persistPlan(previous)
-        } catch { throw RunnerTunnelError.nodeSwitchRestoreFailed }
+          onRestored()
+        } catch RunnerTunnelError.bridgeLost {
+          throw RunnerTunnelError.bridgeLost
+        } catch {
+          throw RunnerTunnelError.nodeSwitchRestoreFailed
+        }
       }
       throw error
     }
@@ -1539,11 +1741,15 @@ final class TunnelMethodChannel {
         }
         for source in sources {
           if Task.isCancelled || store.publicationRecoveryRequired { return }
-          try? await store.routing.refreshManaged(id: source.profileID, sourceID: source.sourceID)
+          try? await Self.$automaticPublication.withValue(true) {
+            try await store.routing.refreshManaged(id: source.profileID, sourceID: source.sourceID)
+          }
         }
         for id in geofiles {
           if Task.isCancelled || store.publicationRecoveryRequired { return }
-          _ = try? await store.routing.refreshGeofiles(id: id)
+          _ = try? await Self.$automaticPublication.withValue(true) {
+            try await store.routing.refreshGeofiles(id: id)
+          }
         }
         try? await self.commands.perform { await self.reclaimRoutingFiles() }
       }
@@ -1659,6 +1865,9 @@ enum RunnerTunnelError: Error {
   /// in the order of the app list.
   case perAppTargetChained([String])
   case invalidState
+  case bridgeLost
+  /// Automatic non-live provider restart refused because kill switch (`includeAllNetworks`) is enabled.
+  case protectedRestartForbidden
   case notPrepared
   case nodeSwitchFailedRestored
   case nodeSwitchRestoreFailed
