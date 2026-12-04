@@ -248,6 +248,7 @@ func canFallback(ctx context.Context, err error) bool {
 	var ne net.Error
 	return goerrors.As(err, &ne) && ne.Timeout()
 }
+
 // dialTCP opens a TCP flow on the connection new flows take (see open).
 func (c *Client) dialTCP(ctx context.Context, dialer internet.Dialer, target xnet.Destination) (conn net.Conn, err error) {
 	err = c.open(ctx, dialer, func(ctx context.Context, client *quic.Client) (err error) {
