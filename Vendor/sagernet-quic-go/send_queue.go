@@ -65,6 +65,14 @@ func newSendQueue(conn sendConn, errs *sendErrors, unsent func([]chan struct{}))
 // at once instead of at the idle timeout. A variable so that tests can shorten it.
 var networkChangeGrace = 5 * time.Second
 
+// SetNetworkChangeGraceForTest sets networkChangeGrace for new connections until the returned
+// function restores it (Elarni).
+func SetNetworkChangeGraceForTest(d time.Duration) (restore func()) {
+	saved := networkChangeGrace
+	networkChangeGrace = d
+	return func() { networkChangeGrace = saved }
+}
+
 // Elarni: sendErrors tells a failed send that loses only its packet, which loss recovery resends,
 // from one that closes the connection. A connection's send queues and its direct writes during the
 // handshake share one.

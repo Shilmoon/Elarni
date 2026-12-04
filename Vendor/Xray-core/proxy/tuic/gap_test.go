@@ -7,6 +7,7 @@ import (
 	"testing"
 	"time"
 
+	quic "github.com/sagernet/sing-quic/tuic"
 	M "github.com/sagernet/sing/common/metadata"
 	xnet "github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/transport/internet"
@@ -155,5 +156,39 @@ func TestARetiredUpstreamOpensNoNewSocket(t *testing.T) {
 	if socket, err := old.sockets.DialContext(ctx, "udp", M.SocksaddrFromNet(r.LocalAddr())); err == nil {
 		socket.Close()
 		t.Fatal("a retired upstream opened a new socket")
+	}
+}
+
+// If a path change retires the upstream right after initialize handed its client to open (so the
+// dial hits errRetired, e.g. after an idle close), open must initialize a fresh current upstream
+// instead of failing through fallback.
+func TestOpenRetriesOnCurrentAfterErrRetired(t *testing.T) {
+	r := newRelay(t, startService(t, echo{}))
+	c := tuicClient(t, r)
+	// Initialize c.current without dialing any socket (simulating an idle-closed upstream).
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	var calls int
+	var conn net.Conn
+	err := c.open(ctx, noGateway{}, func(client *quic.Client) error {
+		calls++
+		if calls == 1 {
+			// Concurrent path change retires this upstream before DialConn opens a socket.
+			c.moved()
+		}
+		var dialErr error
+		conn, dialErr = client.DialConn(ctx, M.ParseSocksaddr("127.0.0.1:80"))
+		return dialErr
+	})
+	if err != nil {
+		t.Fatalf("open failed after racing moved(): %v", err)
+	}
+	defer conn.Close()
+	if calls != 2 {
+		t.Fatalf("open called flow %d times, want 2 (retry on fresh current)", calls)
+	}
+	if err := echoes(conn); err != nil {
+		t.Fatalf("flow on fresh current broke: %v", err)
 	}
 }

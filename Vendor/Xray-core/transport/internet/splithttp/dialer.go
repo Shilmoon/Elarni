@@ -521,11 +521,12 @@ func createHTTPClient(releaseCtx context.Context, dest net.Destination, streamSe
 				(*hook)()
 			}
 			livePaths.register(conn, internet.CarrierProbe{
-				Probe:    func() bool { return pingSent(conn) },
-				Received: func() uint64 { return conn.ConnectionStats().PacketsReceived },
-				Route:    route,
-				Done:     conn.Context().Done(),
-				Fail:     func() { conn.CloseWithError(0, "") },
+				Probe:      func() bool { return pingSent(conn) },
+				Received:   func() uint64 { return conn.ConnectionStats().PacketsReceived },
+				Route:      route,
+				Done:       conn.Context().Done(),
+				Fail:       func() { conn.CloseWithError(0, "") },
+				StallFails: true,
 			}, generation)
 			context.AfterFunc(conn.Context(), func() { open.Add(-1); livePaths.remove(conn); pktConn.Close(); tr.Close() })
 

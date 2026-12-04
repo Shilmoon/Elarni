@@ -4,6 +4,7 @@ package tuic
 import (
 	"context"
 	"crypto/tls"
+	goerrors "errors"
 	"io"
 	"net"
 	"net/http"
@@ -205,15 +206,22 @@ func (c *Client) listenUDP(ctx context.Context, dialer internet.Dialer) (conn ne
 	return conn, err
 }
 
-// open runs flow on the connection new flows take. While that one cannot dial, it runs it on a
-// retired connection (see fallback).
+// open runs flow on the connection new flows take. When a concurrent path change retired the
+// client initialize just returned (errRetired), it retries on the new current connection before
+// falling back to a retired connection (see fallback).
 func (c *Client) open(ctx context.Context, dialer internet.Dialer, flow func(*quic.Client) error) error {
-	client, err := c.initialize(ctx, dialer)
-	if err != nil {
-		return err
-	}
-	if err = flow(client); err == nil {
-		return nil
+	var err error
+	for range 2 {
+		client, initErr := c.initialize(ctx, dialer)
+		if initErr != nil {
+			return initErr
+		}
+		if err = flow(client); err == nil {
+			return nil
+		}
+		if !goerrors.Is(err, errRetired) {
+			break
+		}
 	}
 	if retired := c.fallback(ctx); retired == nil || flow(retired.Client) != nil {
 		return err
@@ -654,6 +662,7 @@ func (c *ownedSocket) carrier() internet.CarrierProbe {
 			}
 			c.Close()
 		},
+		StallFails: true,
 	}
 }
 
