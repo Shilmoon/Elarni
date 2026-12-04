@@ -353,8 +353,14 @@ internal fun serverCarriesUdp(node: JSONObject) = node.mapObject("config").objec
     var query by rememberSaveable { mutableStateOf("") }
     val named = { word: String -> RoutingPathCheck.namedRule(overview, word, ::ruleName, ::listName) }
     val first = RoutingPathCheck.find(query, apps, ::label, named, null)
-    val lockdown = android.os.Build.VERSION.SDK_INT >= 29 && activity.repository.engine.service?.readLockdown?.invoke() == true
-    val routes = RoutingExplain.routes(settings, lockdown = lockdown)
+    val service = activity.repository.engine.service
+    val lockdown = android.os.Build.VERSION.SDK_INT >= 29 && service?.readLockdown?.invoke() == true
+    val keepDiscovery = RoutingExplain.keepDiscovery(
+        tunnelOpen = service?.tunnelOpen == true,
+        tunnelKeepDiscovery = service?.keepDiscovery == true,
+        lockdown = lockdown,
+    )
+    val routes = RoutingExplain.routes(settings, lockdown = keepDiscovery)
     val checkKey = if (first?.pending == true) listOf(query.trim(), overviewKey, unreadable, routes?.toString()) else null
     var checked by remember { mutableStateOf<Pair<Any?, PathCheck>?>(null) }
     LaunchedEffect(checkKey) {

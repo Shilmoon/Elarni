@@ -1376,6 +1376,51 @@ struct SubscriptionChecks {
     let routedGroup = (store.snapshot()["subscriptions"] as! [[String: Any]]).first { $0["id"] as? String == routed }
     try expect((routedGroup?["nodes"] as? [[String: Any]])?.last?["serverRouting"] as? Bool == true,
       "snapshot omitted serverRouting for a full Xray profile with routing rules")
+    // Upgraded legacy catalog: a single-freedom profile saved without serverRouting is
+    // backfilled once on SubscriptionStore.init, with zero Keychain reads during snapshot().
+    let freedomOnly = #"{"outbounds":[{"tag":"direct","protocol":"freedom"}]}"#
+    let freedomSub = try store.registerProfiles(freedomOnly)
+    _ = try await store.refresh(id: freedomSub)
+    let catalogFile = directory.appendingPathComponent("subscriptions-v1.json")
+    var legacyJson = try JSONSerialization.jsonObject(with: Data(contentsOf: catalogFile)) as! [String: Any]
+    var legacySubs = legacyJson["subscriptions"] as! [[String: Any]]
+    for sIdx in legacySubs.indices {
+      var nodes = legacySubs[sIdx]["nodes"] as! [[String: Any]]
+      for nIdx in nodes.indices { nodes[nIdx].removeValue(forKey: "serverRouting") }
+      legacySubs[sIdx]["nodes"] = nodes
+    }
+    legacyJson["subscriptions"] = legacySubs
+    try JSONSerialization.data(withJSONObject: legacyJson).write(to: catalogFile)
+    var nodeKeychainReads = 0
+    var countingAccess = secrets.access()
+    let baseCopy = countingAccess.copy
+    countingAccess.copy = { query, result in
+      if let dict = query as? [String: Any],
+         let account = dict[kSecAttrAccount as String] as? String,
+         account.contains(".node.") {
+        nodeKeychainReads += 1
+      }
+      return baseCopy(query, result)
+    }
+    let upgraded = try SubscriptionStore(directory: directory, secretAccess: countingAccess)
+    try expect(nodeKeychainReads > 0, "expected init backfill to read legacy node configs once")
+    // Reopening a second time must NOT re-read node configs (backfill persisted to disk).
+    nodeKeychainReads = 0
+    let reopened = try SubscriptionStore(directory: directory, secretAccess: countingAccess)
+    try expect(nodeKeychainReads == 0, "second init re-read node configs (\(nodeKeychainReads))")
+    let upgradedGroup = (upgraded.snapshot()["subscriptions"] as! [[String: Any]]).first { $0["id"] as? String == freedomSub }
+    let reopenedGroup = (reopened.snapshot()["subscriptions"] as! [[String: Any]]).first { $0["id"] as? String == freedomSub }
+    // Neither snapshot() may read node configs for serverRouting.
+    let upgradedNodes = upgradedGroup?["nodes"] as? [[String: Any]] ?? []
+    let reopenedNodes = reopenedGroup?["nodes"] as? [[String: Any]] ?? []
+    try expect(upgradedNodes.last?["serverRouting"] as? Bool == true,
+      "upgraded single-freedom profile did not backfill serverRouting == true")
+    try expect(reopenedNodes.last?["serverRouting"] as? Bool == true,
+      "reopened catalog did not persist backfilled serverRouting == true")
+    // Verify a warm snapshot performs zero node Keychain reads.
+    nodeKeychainReads = 0
+    _ = reopened.snapshot()
+    try expect(nodeKeychainReads == 0, "snapshot() performed node Keychain reads (\(nodeKeychainReads))")
     print("PASS an http root URL named in its fragment stays an HTTP proxy")
     return 3
   }

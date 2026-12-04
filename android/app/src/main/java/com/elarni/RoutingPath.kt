@@ -185,6 +185,11 @@ object RoutingExplain {
     private val androidRequiredV4 = listOf("198.51.100.252/30", "198.18.0.0/15")
     private val androidRequiredV6 = listOf("fdfe:dcba:9876::/126", "fc00::/18")
 
+    /** Whether discovery multicast is routed inside the tunnel: uses the active tunnel's
+     *  [tunnelKeepDiscovery] while a tunnel is open ([tunnelOpen]), else [lockdown] for the next connect. */
+    fun keepDiscovery(tunnelOpen: Boolean, tunnelKeepDiscovery: Boolean, lockdown: Boolean): Boolean =
+        if (tunnelOpen) tunnelKeepDiscovery else lockdown
+
     /** The effective network routes the check applies: none outside System VPN, where they do not apply. */
     fun routes(settings: JSONObject, lockdown: Boolean = false): JSONObject? {
         if (!settings.optBoolean("xrayTunEnabled", true)) return null

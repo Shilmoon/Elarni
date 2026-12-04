@@ -152,6 +152,16 @@ class RoutingPathTest {
         assertFalse(lockdownRoutes.strings("excluded").contains("255.255.255.255/32"))
         assertFalse(lockdownRoutes.strings("excluded").contains("ff00::/8"))
         assertTrue(lockdownRoutes.strings("excluded").containsAll(listOf("127.0.0.0/8", "::1/128")))
+        // An open tunnel built before lockdown turned on still excludes discovery until reconnected;
+        // when disconnected, lockdown predicts the next tunnel.
+        val activeBeforeLockdown = RoutingExplain.routes(
+            obj("xrayTunEnabled" to true, "includedRoutes" to org.json.JSONArray(listOf("0.0.0.0/0", "::/0")), "excludedRoutes" to org.json.JSONArray()),
+            lockdown = RoutingExplain.keepDiscovery(tunnelOpen = true, tunnelKeepDiscovery = false, lockdown = true),
+        )!!
+        assertTrue(activeBeforeLockdown.strings("excluded").contains("224.0.0.0/4"))
+        assertTrue(RoutingExplain.keepDiscovery(tunnelOpen = true, tunnelKeepDiscovery = true, lockdown = false))
+        assertTrue(RoutingExplain.keepDiscovery(tunnelOpen = false, tunnelKeepDiscovery = false, lockdown = true))
+        assertFalse(RoutingExplain.keepDiscovery(tunnelOpen = false, tunnelKeepDiscovery = true, lockdown = false))
     }
 
     // The overview reads the full lists: <name>.original.dat of the revision the route uses, or of the one it reduces again.

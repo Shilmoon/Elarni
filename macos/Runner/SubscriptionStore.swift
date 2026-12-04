@@ -168,6 +168,7 @@ final class SubscriptionStore {
       transaction = recovery
       try rollbackPublication(recoveringAfterInterruption: true)
     }
+    backfillServerRouting()
     // Only full profiles carry their own rules.
     routing.serverRefs = { [weak self] subscriptions in
       self?.catalog.subscriptions.filter { subscriptions.contains($0.id) }.flatMap(\.nodes)
@@ -178,6 +179,26 @@ final class SubscriptionStore {
       return try self.catalog.subscriptions.filter { subscriptions.contains($0.id) }.flatMap(\.nodes)
         .filter { $0.format == "xrayProfile" }
         .map { try JSONSerialization.jsonObject(with: self.readSecret(ref: $0.outboundRef)) }
+    }
+  }
+
+  /// One-time migration for upgraded catalogs saved before `serverRouting` existed:
+  /// reads each legacy `xrayProfile` node's stored config once outside `snapshot()`
+  /// and persists its `serverRouting` flag so `snapshot()` never touches the Keychain.
+  private func backfillServerRouting() {
+    var changed = false
+    for sIndex in catalog.subscriptions.indices {
+      for nIndex in catalog.subscriptions[sIndex].nodes.indices {
+        let node = catalog.subscriptions[sIndex].nodes[nIndex]
+        guard node.format == "xrayProfile", node.serverRouting == nil else { continue }
+        guard let raw = try? readSecret(ref: node.outboundRef),
+              let config = try? JSONSerialization.jsonObject(with: raw) as? [String: Any] else { continue }
+        catalog.subscriptions[sIndex].nodes[nIndex].serverRouting = Self.hasServerRouting(config)
+        changed = true
+      }
+    }
+    if changed {
+      try? saveCatalog()
     }
   }
 
