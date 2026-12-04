@@ -30,8 +30,8 @@ func TestSameSourceCheckKeepsLivePeerThatStopsReading(t *testing.T) {
 	}()
 	time.Sleep(200 * time.Millisecond) // the server's window shuts
 	pathChanged()                      // the real routes: the source the socket has
-	if got := keepAliveIdle(t, conn); got != int(deadPeerIdle.Seconds()) {
-		t.Fatalf("keepalive idle %d s: the check did not start", got)
+	if got := keepAliveIdle(t, conn); got != int(deadPeerSameSourceIdle.Seconds()) {
+		t.Fatalf("keepalive idle %d s: the check did not start (want %v)", got, deadPeerSameSourceIdle)
 	}
 	time.Sleep(6 * deadPeerTimeout) // the server's window stays shut, its probes answered
 	select {

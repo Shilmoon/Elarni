@@ -270,7 +270,7 @@ func ownSettings(t *testing.T, conn net.Conn) socketSettings {
 var sameSourceCheckArmed = runtime.GOOS != "darwin" && runtime.GOOS != "ios"
 
 // expectSameSourceCheck asserts the check of a socket whose source a new socket would get too, right after
-// the change: keepalive 2 s, then every 1 s, 3 times, the retransmission limit the socket's own; the live
+// the change: same-source keepalive settings, the retransmission limit the socket's own; the live
 // peer is not cut through the window, and the socket's own settings are back after it. Apple systems
 // change nothing.
 func expectSameSourceCheck(t *testing.T, conn net.Conn, server stdnet.Conn, own socketSettings) {
@@ -282,7 +282,7 @@ func expectSameSourceCheck(t *testing.T, conn net.Conn, server stdnet.Conn, own 
 		if got != own {
 			t.Fatalf("settings %+v on a socket whose path did not change, want its own %+v", got, own)
 		}
-	} else if want := (socketSettings{int(deadPeerIdle.Seconds()), 1, deadPeerCount, own.limit}); got != want {
+	} else if want := (socketSettings{int(deadPeerSameSourceIdle.Seconds()), int(deadPeerSameSourceInterval.Seconds()), deadPeerSameSourceCount, own.limit}); got != want {
 		t.Fatalf("settings %+v during the check of a socket on the same source, want %+v (its own %+v)", got, want, own)
 	}
 	if !alive(t, conn, server) {
@@ -944,5 +944,84 @@ func TestContextWithNilPathLossClearsParent(t *testing.T) {
 	cleared := ContextWithPathLoss(parent, nil)
 	if PathLossFromContext(cleared) != nil {
 		t.Fatal("ContextWithPathLoss(parent, nil) did not clear parent loss function")
+	}
+}
+
+// Flapping network changes every few seconds must not throw away ongoing unacknowledged-loss
+// evidence; only recovery (an ACK or nothing in flight) resets the baseline.
+func TestEvidenceRenewalKeepsBaselineAcrossFlappingChanges(t *testing.T) {
+	start := time.Unix(1000, 0)
+	// Linux/Android freshEvidence: retransmits accumulate across renewals every 2 s with no ACK.
+	f := newFreshEvidence(0, 0, start)
+	if f.silent(1, 0, 2*time.Second, 6*time.Second, start.Add(2*time.Second)) {
+		t.Fatal("freshEvidence dead too soon at 2 s")
+	}
+	if f.renew(2, 0, 3*time.Second, start.Add(3*time.Second)) {
+		t.Fatal("freshEvidence reset baseline without an ACK")
+	}
+	if f.renew(3, 0, 5*time.Second, start.Add(5*time.Second)) {
+		t.Fatal("freshEvidence reset baseline at 5 s without an ACK")
+	}
+	if !f.silent(4, 0, 6*time.Second, 6*time.Second, start.Add(6*time.Second)) {
+		t.Fatal("freshEvidence did not declare dead at 6 s after flapping renewals")
+	}
+	// Once an ACK arrives (retransmits fall to 0), renewal resets the baseline.
+	if !f.renew(0, 0, 100*time.Millisecond, start.Add(7*time.Second)) {
+		t.Fatal("freshEvidence did not reset baseline after recovery")
+	}
+	if f.silent(3, 0, 3*time.Second, 6*time.Second, start.Add(10*time.Second)) {
+		t.Fatal("freshEvidence did not start fresh clock after recovery")
+	}
+
+	// Windows senderEvidence: stalled upload across renewals every 3 s with no sign of peer.
+	base := senderSample{bytesIn: 100, acked: 5000, inFlight: 1000, window: 65535, timeouts: 1, retrans: 1000}
+	s := newSenderEvidence(base, start)
+	step1 := base
+	step1.timeouts, step1.retrans = 2, 2000
+	if s.renew(step1, start.Add(3*time.Second)) {
+		t.Fatal("senderEvidence reset baseline while data stayed unacknowledged")
+	}
+	step2 := step1
+	step2.retrans = 3000
+	if !s.stalled(step2, 6*time.Second, start.Add(6*time.Second)) {
+		t.Fatal("senderEvidence did not declare stalled at 6 s after flapping renewal")
+	}
+	// Once the peer ACKs data, renewal resets the baseline.
+	recovered := step2
+	recovered.acked += 500
+	recovered.inFlight -= 500
+	if !s.renew(recovered, start.Add(7*time.Second)) {
+		t.Fatal("senderEvidence did not reset baseline after peer ACK")
+	}
+}
+
+// StreamRouteState indexes tracked sockets by 4-tuple and cleans up closed entries on sweep.
+func TestStreamRouteStateTupleIndex(t *testing.T) {
+	f := newPathFixture(t)
+	conn, _ := f.dial(t, context.Background())
+	tuple, ok := makeSocketTuple(conn.LocalAddr().(*stdnet.TCPAddr), conn.RemoteAddr().(*stdnet.TCPAddr))
+	if !ok {
+		t.Fatal("failed to build tuple for dialed socket")
+	}
+	pathSockets.Lock()
+	_, indexed := pathSockets.byTuple[tuple]
+	pathSockets.Unlock()
+	if !indexed {
+		t.Fatal("tracked socket missing from byTuple index")
+	}
+	state := StreamRouteState(conn)
+	if got := state(); got != RouteAvailable {
+		t.Fatalf("StreamRouteState on live loopback socket = %v, want RouteAvailable", got)
+	}
+	conn.Close()
+	if got := StreamRouteState(conn)(); got != RouteUnknown {
+		t.Fatalf("StreamRouteState on closed socket = %v, want RouteUnknown", got)
+	}
+	pathSockets.Lock()
+	sweepLocked()
+	_, stillIndexed := pathSockets.byTuple[tuple]
+	pathSockets.Unlock()
+	if stillIndexed {
+		t.Fatal("closed socket remained in byTuple index after sweep")
 	}
 }

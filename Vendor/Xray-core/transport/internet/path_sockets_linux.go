@@ -45,6 +45,17 @@ func newPeerWatch(fd uintptr, kind checkKind) peerWatch {
 // lossContinues reports a sender's loss episode under checkSameSource that the check must see to its end.
 func (w *peerWatch) lossContinues() bool { return w.kind == checkSameSource && w.fresh.lossContinues() }
 
+func (w *peerWatch) renew(fd uintptr, now time.Time) bool {
+	retransmits, probes, sinceAck, ok := peerState(fd)
+	if !ok {
+		return false
+	}
+	if w.kind == checkMoved {
+		return retransmits == 0 && probes == 0
+	}
+	return w.fresh.renew(retransmits, probes, sinceAck, now)
+}
+
 func (w *peerWatch) silent(fd uintptr, timeout time.Duration, now time.Time) bool {
 	retransmits, probes, sinceAck, ok := peerState(fd)
 	if !ok {
