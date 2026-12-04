@@ -224,7 +224,7 @@ func prepareGuardRoot(helperRoot string) (string, error) {
 		return "", err
 	}
 	handle, err := windows.CreateFile(pathPtr,
-		windows.FILE_READ_ATTRIBUTES|windows.WRITE_DAC|windows.SYNCHRONIZE,
+		windows.READ_CONTROL|windows.WRITE_DAC|windows.FILE_READ_ATTRIBUTES|windows.FILE_LIST_DIRECTORY|windows.FILE_TRAVERSE|windows.SYNCHRONIZE,
 		windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE|windows.FILE_SHARE_DELETE,
 		nil, windows.OPEN_EXISTING,
 		windows.FILE_FLAG_BACKUP_SEMANTICS|windows.FILE_FLAG_OPEN_REPARSE_POINT, 0)
@@ -510,7 +510,7 @@ func lockGuardOwner() (string, func(), error) {
 	if err != nil {
 		return "", nil, err
 	}
-	descriptor, err := windows.SecurityDescriptorFromString(windowsAdminOnlyACL)
+	descriptor, err := windows.SecurityDescriptorFromString(windowsAdminOnlyFileACL)
 	if err != nil {
 		return "", nil, err
 	}
@@ -526,7 +526,7 @@ func lockGuardOwner() (string, func(), error) {
 		Length:             uint32(unsafe.Sizeof(windows.SecurityAttributes{})),
 		SecurityDescriptor: descriptor,
 	}
-	handle, err := windows.CreateFile(lockPath, windows.GENERIC_READ|windows.GENERIC_WRITE|windows.WRITE_DAC,
+	handle, err := windows.CreateFile(lockPath, windows.GENERIC_READ|windows.GENERIC_WRITE|windows.READ_CONTROL|windows.WRITE_DAC,
 		windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE, &attrs, windows.OPEN_ALWAYS,
 		windows.FILE_ATTRIBUTE_NORMAL|windows.FILE_FLAG_OPEN_REPARSE_POINT, 0)
 	if err != nil {

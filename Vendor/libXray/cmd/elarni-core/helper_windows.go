@@ -18,8 +18,11 @@ import (
 // Users may read and run the helper; only administrators and SYSTEM may change it.
 const windowsHelperACL = "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x1200a9;;;BU)"
 
-// Admin-only ACL for staged update directories (no BUILTIN\Users read access).
+// Admin-only ACL for staged update and guard directories (no BUILTIN\Users read access).
 const windowsAdminOnlyACL = "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)"
+
+// Admin-only ACL for regular coordination files (no OICI inheritance flags).
+const windowsAdminOnlyFileACL = "D:P(A;;FA;;;SY)(A;;FA;;;BA)"
 
 // windowsUpdateFolder holds staged updates under windowsHelperRoot with windowsAdminOnlyACL.
 const windowsUpdateFolder = ".updates"

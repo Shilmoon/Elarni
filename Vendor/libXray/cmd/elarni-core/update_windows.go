@@ -226,7 +226,7 @@ func prepareUpdateRoot(helperRoot string) (string, error) {
 		return "", err
 	}
 	handle, err := windows.CreateFile(pathPtr,
-		windows.FILE_READ_ATTRIBUTES|windows.WRITE_DAC|windows.SYNCHRONIZE,
+		windows.READ_CONTROL|windows.WRITE_DAC|windows.FILE_READ_ATTRIBUTES|windows.FILE_LIST_DIRECTORY|windows.FILE_TRAVERSE|windows.SYNCHRONIZE,
 		windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE|windows.FILE_SHARE_DELETE,
 		nil, windows.OPEN_EXISTING,
 		windows.FILE_FLAG_BACKUP_SEMANTICS|windows.FILE_FLAG_OPEN_REPARSE_POINT, 0)

@@ -36,6 +36,13 @@ func TestPrepareUpdateRootUsesAdminOnlyDACL(t *testing.T) {
 	if !strings.Contains(sddl, "SY") || !strings.Contains(sddl, "BA") {
 		t.Fatalf("update root DACL missing SY or BA: %s", sddl)
 	}
+	// Re-applying prepareUpdateRoot on an existing non-empty directory must also succeed.
+	if err := os.WriteFile(filepath.Join(updateRoot, "existing.tmp"), []byte("ok"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if again, err := prepareUpdateRoot(helperRoot); err != nil || again != updateRoot {
+		t.Fatalf("second prepareUpdateRoot = (%q, %v), want (%q, nil)", again, err, updateRoot)
+	}
 }
 
 func TestApplyUpdatePreservesVerifiedPackageOnElevationDenied(t *testing.T) {
