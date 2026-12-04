@@ -591,6 +591,33 @@ final class DesktopCatalog {
 
   // The old 256 TCP / 128 UDP defaults refuse new TUN flows under daily load.
   // Raise them once; a value the user picks afterwards is kept.
+  /// Names the original of each geofile of a route prepared before the core
+  /// named them, where the core keeps it: `<root>/<revision>/<name>.original.dat`
+  /// in the asset folder [root]. True when one was named.
+  bool backfillOriginals(String root, String separator) {
+    var changed = false;
+    for (final route in data['profiles'] as List? ?? const []) {
+      if (route is! Map) continue;
+      final revision = route['assetRevision'];
+      // The core names a revision by 32 random bytes in hex.
+      if (revision is! String || !RegExp(r'^[0-9a-f]{64}$').hasMatch(revision))
+        continue;
+      for (final file in route['geofiles'] as List? ?? const []) {
+        if (file is! Map || file['original'] != null) continue;
+        if (file['name'] case final String name
+            when name == 'geoip' || name == 'geosite') {
+          file['original'] = [
+            root,
+            revision,
+            '$name.original.dat',
+          ].join(separator);
+          changed = true;
+        }
+      }
+    }
+    return changed;
+  }
+
   bool migrateSessionLimits() {
     if (data['sessionLimitsMigrated'] == true) return false;
     final value = settings;

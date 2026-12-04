@@ -12,6 +12,8 @@ import 'tunnel_channel.dart';
 import 'routing_editor.dart';
 import 'desktop_integration.dart';
 import 'per_app_routing.dart';
+import 'profile_lists.dart' show ProfileListsLoader;
+import 'routing_overview.dart' show ProfileAction, RoutingOverview;
 import 'update_check.dart' show isHttpsURL;
 import 'logs_view.dart';
 import 'elarni_widgets.dart';
@@ -248,6 +250,18 @@ bool probeFresh(PingResult result, String? revision, DateTime now) {
 /// failed to reach the server.
 typedef PingFailure = ({DateTime at, bool unreachable});
 
+/// The profile a Routing editor view shows: as it opened, the tab it opened
+/// on, the page and Routing view it goes back to, and whether it has changes.
+typedef _RoutingEditing = ({
+  String id,
+  String name,
+  String json,
+  int section,
+  DesktopPage from,
+  int? back,
+  RoutingEditorDraft draft,
+});
+
 /// The record a failed server test leaves at [at], or null when the test
 /// never ran (busy or cancelled). It is unreachable unless the test was
 /// refused before reaching the server, or [cutShort] by the bulk test's bound
@@ -413,11 +427,18 @@ class _ElarniHomeState extends State<ElarniHome> {
   final _trafficRate = ValueNotifier<({double down, double up})?>(null);
   AppLifecycleListener? _lifecycle;
   // A quit asks what leaving the page asks; kept to unregister only this one.
-  late final Future<bool> Function() _askQuit = _leavePerApp;
+  late final Future<bool> Function() _askQuit = _beforeQuit;
   Timer? _localStateTimer;
   Timer? _routeToggleTimer;
+  // Network route checkboxes flipped and not saved yet, each null when not
+  // flipped; they save together, onto the settings as saved by then.
+  ({bool? enforceRoutes, bool? includeAllNetworks, bool? hideVPNIcon})?
+  _routeChecks;
+  // An in-flight save of [_routeChecks], so quit can wait for its outcome.
+  Future<bool>? _routeChecksSave;
+  // Why the last route checkbox or list could not be saved as it is.
+  String? _routesNotice;
   // Bumped when a tab change is refused, so the tab bar shows the open tab again.
-  int _routingTabRefusals = 0;
   TunnelState _state = TunnelState.disconnected;
   TunnelState? _lastKnownState;
   bool _connectFailed = false;
@@ -493,8 +514,15 @@ class _ElarniHomeState extends State<ElarniHome> {
   final _subscriptionsScroll = ScrollController();
   final _subscriptionFooter = GlobalKey();
   SettingsCategory _settingsCategory = SettingsCategory.general;
-  // The Routing page's tab: 0 routing profiles, 1 per-app routing.
-  int _routingTab = 0;
+  // The Routing page's view: null for the path a connection takes, with the
+  // profiles, else 1 per-app routing, 2 the network routes, 3 a profile's
+  // editor ([_routingEditing]).
+  int? _routingTab;
+  // The profile the editor view shows, and the view it goes back to.
+  _RoutingEditing? _routingEditing;
+  // The profile the Routing page shows, picked to look at; null shows the
+  // one the chosen server's subscription runs.
+  String? _viewedRoutingProfile;
   // A connect asked for before the first load finished runs once it has.
   bool _firstLoaded = false, _connectAfterLoad = false;
   bool get _canConnect =>
@@ -777,37 +805,32 @@ class _ElarniHomeState extends State<ElarniHome> {
       _perAppDraft ??= PerAppRoutingDraft(perAppSettings);
     }
     _perAppDraft?.rebase(perAppSettings);
-    final appRoutes = _perAppDraft?.settings ?? _settings;
+    final routes = _withRouteChecks(_settings);
+    final routesEditable = !_busy && _settingsLoaded;
+    const routeRowPadding = EdgeInsets.symmetric(horizontal: 4);
     Widget routeToggle(
       String title,
       bool value,
       TunnelSettings Function(TunnelSettings, bool) update, {
       String? help,
     }) => ElarniCheckboxTile(
+      contentPadding: routeRowPadding,
       title: help == null ? Text(title) : ElarniHelpLabel(title, help: help),
       value: value,
-      onChanged: _busy
-          ? null
-          // The per-app editor changes the draft without rebuilding this row.
-          : (value) {
-              setState(
-                () => _perAppDraft!.settings = update(
-                  _perAppDraft!.settings,
-                  value,
-                ),
-              );
-              _routeToggled();
-            },
+      onChanged: routesEditable
+          ? (value) => _flipRoute((settings) => update(settings, value))
+          : null,
     );
+    final perAppServers = [
+      for (final group in _subscriptions.subscriptions)
+        for (final node in group.nodes)
+          if (node.isVPN) (node.id, node.name, group.name, node.protocol),
+    ];
     Widget perAppRouting() => PerAppRoutingEditor(
       settings: perAppSettings,
       windows: widget.windows,
       linux: widget.linux,
-      servers: [
-        for (final group in _subscriptions.subscriptions)
-          for (final node in group.nodes)
-            if (node.isVPN) (node.id, node.name, group.name, node.protocol),
-      ],
+      servers: perAppServers,
       enabled: !_busy,
       settingsLoaded: _settingsLoaded,
       draft: _perAppDraft,
@@ -843,53 +866,152 @@ class _ElarniHomeState extends State<ElarniHome> {
         }
         if (mounted) setState(() => _perAppDraft!.reset(_perAppSettings));
       },
-      advancedRoutes: ExpansionTile(
-        key: const Key('advanced-network-routes'),
-        title: Text(l10n.advancedNetworkRoutes),
-        tilePadding: EdgeInsets.zero,
-        children: [
-          routeToggle(
-            l10n.enforceTunnelRoutes,
-            appRoutes.enforceRoutes,
-            (routes, value) => routes.copyWith(enforceRoutes: value),
-            help: widget.desktopCore
-                ? l10n.enforceRoutesDesktopHelp
-                : l10n.enforceRoutesMacHelp,
-          ),
-          if (widget.desktopCore)
-            routeToggle(
-              l10n.includeAllNetworks,
-              appRoutes.includeAllNetworks,
-              (routes, value) => routes.copyWith(includeAllNetworks: value),
-              help: l10n.includeAllNetworksHelp,
-            ),
-          if (!widget.linux)
-            ElarniCheckboxTile(
-              title: ElarniHelpLabel(
-                l10n.compatibilityRouteExclusions,
-                help: l10n.compatibilityRouteExclusionsHelp,
-              ),
-              value: appRoutes.hideVPNIcon,
-              onChanged: _busy ? null : _toggleHideVPNIcon,
-            ),
-          ListTile(
-            title: Text(l10n.includedRoutes),
-            subtitle: Text(appRoutes.includedRoutes.join(', ')),
-            trailing: const Icon(CupertinoIcons.chevron_right),
-            onTap: _busy ? null : () => _editRoutes(included: true),
-          ),
-          ListTile(
-            title: Text(l10n.excludedRoutes),
-            subtitle: Text(
-              appRoutes.excludedRoutes.isEmpty
-                  ? l10n.none
-                  : appRoutes.excludedRoutes.join(', '),
-            ),
-            trailing: const Icon(CupertinoIcons.chevron_right),
-            onTap: _busy ? null : () => _editRoutes(included: false),
-          ),
-        ],
+      onShowNetworkRoutes: () => unawaited(_openRoutingTab(2)),
+    );
+    // The rules are those of the chosen server's subscription.
+    final routedGroup = _selectedNode == null ? null : _selectedSubscription;
+    final assignedProfile = routedGroup == null
+        ? null
+        : _routing.profiles
+              .where(
+                (profile) => profile.id == _routing.assignments[routedGroup.id],
+              )
+              .firstOrNull;
+    // The subscriptions each profile is assigned to.
+    final usedBy = <String, List<String>>{};
+    for (final group in _subscriptions.subscriptions) {
+      if (_routing.assignments[group.id] case final id?) {
+        (usedBy[id] ??= []).add(group.name);
+      }
+    }
+    final viewedProfile = _routing.profiles
+        .where((profile) => profile.id == _viewedRoutingProfile)
+        .firstOrNull;
+    // The list sizes come from the shown profile's files.
+    Widget routingOverview() => ProfileListsLoader(
+      geofiles: (viewedProfile ?? assignedProfile)?.geofiles ?? const [],
+      builder: (context, lists) => RoutingOverview(
+        key: const Key('routing-overview'),
+        viewedId: viewedProfile?.id,
+        onView: (id) => _set(() => _viewedRoutingProfile = id),
+        usedBy: usedBy,
+        lists: lists,
+        serverCarriesUdp: _selectedNode?.protocol != 'HTTP',
+        serverRouting: _selectedNode?.format == 'xrayProfile',
+        settings: _withRouteChecks(perAppSettings),
+        desktopCore: widget.desktopCore,
+        profiles: _routing.profiles,
+        assignedId: routedGroup == null
+            ? null
+            : _routing.assignments[routedGroup.id],
+        subscriptionName: routedGroup?.name,
+        servers: perAppServers,
+        enabled: !_busy,
+        onEditNetworkRoutes: () => unawaited(_openRoutingTab(2)),
+        onEditApps: () => unawaited(_openRoutingTab(1)),
+        subscriptions: {
+          for (final group in _subscriptions.subscriptions)
+            group.id: group.name,
+        },
+        onProfileAction: (profile, action) =>
+            unawaited(_profileAction(profile, action)),
+        onEditProfile: (profile, {section = 0}) =>
+            unawaited(_editStructuredRouting(profile, initialSection: section)),
+        onAssign: (id) {
+          if (routedGroup case final group?) {
+            final off = _routing.profiles.any(
+              (profile) => profile.id == id && !profile.enabled,
+            );
+            unawaited(() async {
+              final ok = await _runRouting(() async {
+                // A turned-off profile would run for no one.
+                if (off) {
+                  await widget.tunnelControl.setRoutingProfileEnabled(
+                    id!,
+                    true,
+                  );
+                }
+                return widget.tunnelControl.assignRoutingProfile(group.id, id);
+              });
+              // Follow the subscription again once the chosen profile runs.
+              if (ok && mounted && _routing.assignments[group.id] == id) {
+                _set(() => _viewedRoutingProfile = null);
+              }
+            }());
+          }
+        },
       ),
+    );
+    Widget networkRoutes() => Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        Align(
+          alignment: AlignmentDirectional.centerStart,
+          child: ElarniHelpLabel(
+            l10n.networkRoutes,
+            // Windows and Linux use the routes in one connection mode only.
+            help: widget.desktopCore
+                ? '${l10n.networkRoutesHelp} '
+                      '${l10n.networkRoutesInMode(l10n.systemWideVpn)}'
+                : l10n.networkRoutesHelp,
+          ),
+        ),
+        const SizedBox(height: 8),
+        for (final included in [true, false])
+          ElarniSelectTile(
+            contentPadding: routeRowPadding,
+            title: Text(included ? l10n.includedRoutes : l10n.excludedRoutes),
+            subtitle: Text(switch (included
+                ? routes.includedRoutes
+                : routes.excludedRoutes) {
+              [] => l10n.none,
+              final list => list.join(', '),
+            }),
+            onTap: routesEditable
+                ? () => unawaited(_editRoutes(included: included))
+                : null,
+            trailing: OutlinedButton(
+              onPressed: routesEditable
+                  ? () => unawaited(_editRoutes(included: included))
+                  : null,
+              child: Text(l10n.edit),
+            ),
+          ),
+        const Divider(height: 24),
+        routeToggle(
+          l10n.enforceTunnelRoutes,
+          routes.enforceRoutes,
+          (routes, value) => routes.copyWith(enforceRoutes: value),
+          help: widget.desktopCore
+              ? l10n.enforceRoutesDesktopHelp
+              : l10n.enforceRoutesMacHelp,
+        ),
+        if (widget.desktopCore)
+          routeToggle(
+            l10n.includeAllNetworks,
+            routes.includeAllNetworks,
+            (routes, value) => routes.copyWith(includeAllNetworks: value),
+            help: l10n.includeAllNetworksHelp,
+          ),
+        if (!widget.linux)
+          ElarniCheckboxTile(
+            contentPadding: routeRowPadding,
+            title: ElarniHelpLabel(
+              l10n.compatibilityRouteExclusions,
+              help: l10n.compatibilityRouteExclusionsHelp,
+            ),
+            value: routes.hideVPNIcon,
+            onChanged: routesEditable ? _toggleHideVPNIcon : null,
+          ),
+        if (_routesNotice case final notice?)
+          Padding(
+            padding: const EdgeInsets.only(top: 12),
+            child: Semantics(
+              liveRegion: true,
+              child: Text(notice, key: const Key('network-routes-notice')),
+            ),
+          ),
+      ],
     );
     // "Launch app at login" shows it on, and "Start hidden in the tray" can change, alike.
     final loginOn = const [
@@ -1872,6 +1994,10 @@ class _ElarniHomeState extends State<ElarniHome> {
             padding: EdgeInsets.all(narrowPage ? 16 : 24),
             children: [
               Row(
+                // The action sits by the title, not by the caption under it.
+                crossAxisAlignment: caption == null
+                    ? CrossAxisAlignment.center
+                    : CrossAxisAlignment.start,
                 children: [
                   Expanded(
                     child: Column(
@@ -1958,29 +2084,99 @@ class _ElarniHomeState extends State<ElarniHome> {
                       },
                       children: settingsSections[_settingsCategory]!(),
                     ),
+                    // An editor scrolls its own sections under its tabs.
+                    DesktopPage.routing
+                        when _routingTab == 3 && _routingEditing != null =>
+                      Material(
+                        color: Theme.of(
+                          context,
+                        ).colorScheme.surfaceContainerLow,
+                        child: Align(
+                          alignment: Alignment.topCenter,
+                          child: ConstrainedBox(
+                            constraints: const BoxConstraints(maxWidth: 1040),
+                            child: Padding(
+                              padding: EdgeInsets.fromLTRB(
+                                narrowPage ? 16 : 24,
+                                narrowPage ? 16 : 24,
+                                narrowPage ? 16 : 24,
+                                0,
+                              ),
+                              child: Column(
+                                crossAxisAlignment: CrossAxisAlignment.stretch,
+                                children: [
+                                  Align(
+                                    alignment: AlignmentDirectional.centerStart,
+                                    child: TextButton.icon(
+                                      key: const Key('routing-back'),
+                                      onPressed: () =>
+                                          unawaited(_leaveRoutingEditor()),
+                                      icon: const Icon(
+                                        CupertinoIcons.chevron_left,
+                                        size: 16,
+                                      ),
+                                      label: Text(
+                                        _routingEditing!.from ==
+                                                DesktopPage.settings
+                                            ? l10n.backToSettings
+                                            : l10n.backToRouting,
+                                      ),
+                                    ),
+                                  ),
+                                  const SizedBox(height: 4),
+                                  Expanded(
+                                    child: _routingEditor(_routingEditing!),
+                                  ),
+                                ],
+                              ),
+                            ),
+                          ),
+                        ),
+                      ),
                     DesktopPage.routing => pageList(
                       'routing-list',
                       l10n.routing,
                       [
-                        DefaultTabController(
-                          // An import that opens the profiles moves the tab too.
-                          key: ValueKey((_routingTab, _routingTabRefusals)),
-                          length: 2,
-                          initialIndex: _routingTab,
-                          child: TabBar(
-                            isScrollable: true,
-                            tabAlignment: TabAlignment.start,
-                            onTap: (index) => unawaited(_openRoutingTab(index)),
-                            tabs: [
-                              Tab(text: l10n.routingProfiles),
-                              Tab(text: l10n.perAppRouting),
-                            ],
-                          ),
-                        ),
-                        const SizedBox(height: 12),
-                        if (_routingTab == 0)
-                          ..._routingItems()
+                        if (_routingTab == null)
+                          Padding(
+                            padding: EdgeInsets.fromLTRB(
+                              narrowPage ? 0 : 20,
+                              4,
+                              narrowPage ? 0 : 20,
+                              0,
+                            ),
+                            child: routingOverview(),
+                          )
                         else
+                          Align(
+                            alignment: AlignmentDirectional.centerStart,
+                            child: Padding(
+                              padding: EdgeInsetsDirectional.only(
+                                start: narrowPage ? 0 : 12,
+                              ),
+                              child: TextButton.icon(
+                                key: const Key('routing-back'),
+                                onPressed: () =>
+                                    unawaited(_openRoutingTab(null)),
+                                icon: const Icon(
+                                  CupertinoIcons.chevron_left,
+                                  size: 16,
+                                ),
+                                label: Text(l10n.backToRouting),
+                              ),
+                            ),
+                          ),
+                        if (_routingTab == 2)
+                          Padding(
+                            padding: EdgeInsets.fromLTRB(
+                              narrowPage ? 0 : 20,
+                              8,
+                              narrowPage ? 0 : 20,
+                              0,
+                            ),
+                            child: networkRoutes(),
+                          )
+                        else if (_routingTab == 1)
                           Padding(
                             padding: EdgeInsets.fromLTRB(
                               narrowPage ? 0 : 20,
@@ -1991,18 +2187,9 @@ class _ElarniHomeState extends State<ElarniHome> {
                             child: Column(
                               crossAxisAlignment: CrossAxisAlignment.start,
                               children: [
-                                Text(
-                                  l10n.perAppRoutingIntro,
-                                  style: TextStyle(
-                                    color: Theme.of(
-                                      context,
-                                    ).colorScheme.onSurfaceVariant,
-                                  ),
-                                ),
                                 // Defaults shown before a load name no mode.
                                 if (_settingsLoaded &&
                                     !_settings.xrayTunEnabled) ...[
-                                  const SizedBox(height: 8),
                                   Text(
                                     // macOS has no connection mode, only the
                                     // Xray TUN switch.
@@ -2018,15 +2205,25 @@ class _ElarniHomeState extends State<ElarniHome> {
                                       ).colorScheme.onSurfaceVariant,
                                     ),
                                   ),
+                                  const SizedBox(height: 16),
                                 ],
-                                const SizedBox(height: 16),
                                 perAppRouting(),
                               ],
                             ),
                           ),
                       ],
                       narrowPage: narrowPage,
-                      action: _routingTab == 0
+                      // The path lists the profiles, as Subscriptions does.
+                      caption:
+                          _routingTab == null && _routing.profiles.isNotEmpty
+                          ? l10n.routingProfilesCount(
+                              _routing.profiles.length,
+                              _routing.profiles
+                                  .where((profile) => profile.enabled)
+                                  .length,
+                            )
+                          : null,
+                      action: _routingTab == null
                           ? IconButton(
                               tooltip: l10n.refreshProfiles,
                               onPressed: _busy ? null : _refreshRouting,

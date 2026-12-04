@@ -643,6 +643,7 @@ extension _ProxyCommands on DesktopProxy {
         }
       }
 
+      String? duplicatedId;
       switch (method) {
         case 'importClientProfiles':
           final input = await _native('normalizeClientInput', {
@@ -889,9 +890,10 @@ extension _ProxyCommands on DesktopProxy {
             ...catalogMap(old['profile']),
             'Name': '${old['name']} copy',
           };
+          duplicatedId = desktopID();
           candidate.putRoute({
             ...copyCatalog(old),
-            'id': desktopID(),
+            'id': duplicatedId,
             'name': '${old['name']} copy',
             'profile': profile,
             'original': profile,
@@ -975,6 +977,10 @@ extension _ProxyCommands on DesktopProxy {
         'updateSubscriptionFetchOptions' => candidate.snapshot(),
         'updateTunnelSettings' ||
         'updateInboundCredentials' => candidate.settingsSnapshot(),
+        'duplicateRoutingProfile' => {
+          ...candidate.routingSnapshot(),
+          'duplicatedId': duplicatedId,
+        },
         _ => candidate.routingSnapshot(),
       };
     }, subscriptionRefresh: method == 'refreshSubscription');

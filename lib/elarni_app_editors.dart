@@ -518,41 +518,14 @@ extension _HomeEditors on _ElarniHomeState {
       ) ??
       false;
 
+  /// Edits the included or excluded routes; Save saves them, with the route
+  /// checkboxes flipped and not saved yet. A list the checkboxes cannot take,
+  /// or one the platform refuses, keeps the dialog open with the reason.
   Future<void> _editRoutes({required bool included}) async {
+    final shown = _withRouteChecks(_settings);
     final controller = TextEditingController(
-      text:
-          (included
-                  ? _perAppDraft!.settings.includedRoutes
-                  : _perAppDraft!.settings.excludedRoutes)
-              .join('\n'),
+      text: (included ? shown.includedRoutes : shown.excludedRoutes).join('\n'),
     );
-    final value = await _showEditorDialog<String>(
-      context: context,
-      builder: (context) => AlertDialog(
-        title: Text(included ? l10n.includedRoutes : l10n.excludedRoutes),
-        content: TextField(
-          controller: controller,
-          minLines: 6,
-          maxLines: 12,
-          decoration: InputDecoration(
-            border: OutlineInputBorder(),
-            hintText: l10n.oneCidrPerLine,
-          ),
-        ),
-        actions: <Widget>[
-          TextButton(
-            onPressed: () => Navigator.pop(context),
-            child: Text(l10n.cancel),
-          ),
-          FilledButton(
-            onPressed: () => Navigator.pop(context, controller.text),
-            child: Text(l10n.save),
-          ),
-        ],
-      ),
-    );
-    controller.dispose();
-    if (value == null) return;
     // Pasted lists also use commas and spaces. Every platform takes CIDR
     // only, so a bare address is that one host.
     String cidr(String route) {
@@ -572,17 +545,65 @@ extension _HomeEditors on _ElarniHomeState {
       }
     }
 
-    final routes = value
+    List<String> parse(String value) => value
         .split(RegExp(r'[\s,]+'))
         .where((route) => route.isNotEmpty)
         .map(cidr)
         .toSet()
         .toList(growable: false);
-    _set(
-      () => _perAppDraft!.settings = included
-          ? _perAppDraft!.settings.copyWith(includedRoutes: routes)
-          : _perAppDraft!.settings.copyWith(excludedRoutes: routes),
+
+    String? error;
+    await _showEditorDialog<void>(
+      context: context,
+      builder: (context) => StatefulBuilder(
+        builder: (context, update) => AlertDialog(
+          title: Text(included ? l10n.includedRoutes : l10n.excludedRoutes),
+          content: TextField(
+            controller: controller,
+            minLines: 6,
+            maxLines: 12,
+            decoration: InputDecoration(
+              border: const OutlineInputBorder(),
+              hintText: l10n.oneCidrPerLine,
+              errorText: error,
+              errorMaxLines: 4,
+            ),
+          ),
+          actions: <Widget>[
+            _EditorCancelButton(saving: _editorSaving),
+            FilledButton(
+              onPressed: () async {
+                if (_busy) return;
+                final routes = parse(controller.text);
+                final base = _withRouteChecks(_settings);
+                final next = included
+                    ? base.copyWith(includedRoutes: routes)
+                    : base.copyWith(excludedRoutes: routes);
+                if (next.routeEnforcementError case final code?) {
+                  update(() => error = routeEnforcementText(code));
+                  return;
+                }
+                await _commitEditor(context, () async {
+                  final saved = await _saveSettings(next);
+                  if (saved && mounted) {
+                    _routeToggleTimer?.cancel();
+                    _set(() {
+                      _routeChecks = null;
+                      _routesNotice = null;
+                    });
+                  }
+                  return saved;
+                });
+                if (context.mounted && _message != null)
+                  update(() => error = _message);
+              },
+              child: Text(l10n.save),
+            ),
+          ],
+        ),
+      ),
     );
+    controller.dispose();
   }
 
   Future<void> _editTrustedWiFi() async {
@@ -1711,6 +1732,8 @@ extension _HomeEditors on _ElarniHomeState {
       try {
         final value = await widget.tunnelControl.deleteSubscription(group.id);
         if (mounted) _set(() => _applySnapshot(value));
+        // Its routing profile and assignment go with it.
+        await _refreshRouting();
         await _refreshState();
         return true;
       } on Object catch (error) {
@@ -1763,21 +1786,65 @@ extension _HomeEditors on _ElarniHomeState {
     controller.dispose();
   }
 
+  /// Opens [profile]'s editor as a view of the Routing page; Cancel and Save
+  /// go back to the view it was opened from.
   Future<void> _editStructuredRouting(
     RoutingProfile profile, {
     int initialSection = 0,
   }) async {
-    await showDialog<String>(
-      context: context,
-      barrierDismissible: false,
-      builder: (context) => RoutingEditor(
+    if (!await _leaveRoutingView() || !mounted) return;
+    _set(() {
+      final reopened = _page == DesktopPage.routing && _routingTab == 3;
+      _routingEditing = (
+        id: profile.id,
+        name: profile.name,
         json: profile.json,
-        initialSection: initialSection,
-        onSave: (content) => _runRouting(
-          () => widget.tunnelControl.updateRoutingProfile(profile.id, content),
-        ),
-      ),
-    );
+        section: initialSection,
+        // Settings' Edit DNS goes back to Settings.
+        from: reopened ? _routingEditing?.from ?? _page : _page,
+        back: reopened ? _routingEditing?.back : _routingTab,
+        draft: RoutingEditorDraft(),
+      );
+      _page = DesktopPage.routing;
+      _routingTab = 3;
+      _routesNotice = null;
+    });
+  }
+
+  Widget _routingEditor(_RoutingEditing editing) => RoutingEditor(
+    // Each opening starts from the profile as saved.
+    key: ObjectKey(editing.draft),
+    json: editing.json,
+    initialSection: editing.section,
+    geofiles:
+        _routing.profiles
+            .where((profile) => profile.id == editing.id)
+            .firstOrNull
+            ?.geofiles ??
+        const [],
+    draft: editing.draft,
+    serverCarriesUdp: _selectedNode?.protocol != 'HTTP',
+    onSave: (content) => _runRouting(
+      () => widget.tunnelControl.updateRoutingProfile(editing.id, content),
+    ),
+    onClose: (_) => _set(() => _closeRoutingEditor(editing)),
+  );
+
+  /// Shows what the editor [editing] was opened from: a Routing view, or
+  /// Settings with Routing as it was.
+  void _closeRoutingEditor(_RoutingEditing editing) {
+    _routingTab = editing.back;
+    _routingEditing = null;
+    _page = editing.from;
+  }
+
+  /// The editor's Back: its changes not saved are asked about first.
+  Future<void> _leaveRoutingEditor() async {
+    final editing = _routingEditing;
+    if (editing == null || !await _leaveRoutingView() || !mounted) return;
+    if (identical(_routingEditing, editing)) {
+      _set(() => _closeRoutingEditor(editing));
+    }
   }
 
   Future<bool> _confirmRouting(

@@ -9,7 +9,28 @@ import java.io.FileOutputStream
 
 class RoutingAssets(context: Context) {
     private val root = File(context.noBackupFilesDir, "routing-assets").apply { mkdirs() }
-    private val revisionPattern = Regex("^[a-f0-9]{64}$")
+    companion object {
+        private val revisionPattern = Regex("^[a-f0-9]{64}$")
+        /**
+         * The full geofiles [route]'s lists are read from on the Routing tab, as routingOverview's `files`: {"sites": the
+         * geosite path, "networks": the geoip path}, each only when it is on disk. [prepare] keeps each download as
+         * `<name>.original.dat` beside the reduced `<name>.dat` in the revision it commits, whether it reduced, copied or
+         * reused it: a revision used again (`same`) already holds the originals it compared, and a new one gets the reused
+         * ones copied in. After a rule edit the route keeps only `originalAssetRevision`, the download it reduces again,
+         * until [prepare] commits; reduction off still keeps the original. [root] is the assets directory.
+         */
+        fun originals(root: File, route: JSONObject): JSONObject {
+            val files = JSONObject()
+            val revision = route.string("assetRevision").ifEmpty { route.string("originalAssetRevision") }
+            if (!revisionPattern.matches(revision)) return files
+            listOf("geosite" to "sites", "geoip" to "networks").forEach { (name, key) ->
+                File(File(root, revision), "$name.original.dat").takeIf { it.isFile }?.let { files.put(key, it.absolutePath) }
+            }
+            return files
+        }
+    }
+    /** [originals] of [route] in this app's assets. */
+    fun originals(route: JSONObject) = originals(root, route)
     fun directory(revision: String): String {
         if (revision.isEmpty()) return ""
         if (!revisionPattern.matches(revision)) throw AppFailure("invalid_assets")

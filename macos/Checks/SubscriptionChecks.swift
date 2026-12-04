@@ -243,8 +243,10 @@ struct SubscriptionChecks {
       try routes.importProvider(content, subscriptionID: "first")
       let id = (routes.snapshot()["assignments"] as! [String: String])["first"]!
       _ = try routes.assign(subscriptionID: "second", profileID: id)
-      let copies = try routes.duplicate(id: id)["profiles"] as! [[String: Any]]
+      let duplicated = try routes.duplicate(id: id)
+      let copies = duplicated["profiles"] as! [[String: Any]]
       let keptID = copies.first { $0["id"] as? String != id }!["id"] as! String
+      try expect(duplicated["duplicatedId"] as? String == keptID, "duplicate did not report the created copy's id")
       _ = try routes.assign(subscriptionID: "unrelated", profileID: keptID)
       let original = routes.snapshot() as NSDictionary
       let revision = try routes.runtimeRevision(subscriptionID: "first")!.digest
@@ -944,6 +946,11 @@ struct SubscriptionChecks {
       // Xray loads the empty MISSING record as a category that matches nothing.
       try expect(runtime == complete + field(1, field(1, Data("MISSING".utf8))),
         "runtime geodata lacks the empty skipped record (chunked: \(chunked))")
+      // The interface reads the complete lists from the downloaded original.
+      let files = record()["geofiles"] as! [[String: Any]]
+      let original = (files.first { $0["name"] as? String == "geosite" }?["original"] as? String)
+        .flatMap { try? Data(contentsOf: URL(fileURLWithPath: $0)) }
+      try expect(original?.starts(with: complete) == true, "the geosite original is not reported (chunked: \(chunked))")
     }
     print("PASS Direct, Block and domestic DNS rules skip codes missing from the geofiles")
     try routes.importProvider(profile(#""DirectSites":["geosite:missing"],"ProxySites":["geosite:missing"]"#, chunked: true),

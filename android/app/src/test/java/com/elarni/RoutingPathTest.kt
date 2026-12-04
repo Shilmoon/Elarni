@@ -1,0 +1,237 @@
+package com.elarni
+
+import org.json.JSONObject
+import org.junit.Assert.*
+import org.junit.Rule
+import org.junit.Test
+import org.junit.rules.TemporaryFolder
+import java.io.File
+
+class RoutingPathTest {
+    @get:Rule val folder = TemporaryFolder()
+
+    // routingOverview's answer for native/elarni-domain's ffi_profile() with its test geofiles read (routing_explain_tests.rs).
+    private val overviewJson = """{
+        "schemaVersion": 1,
+        "groups": [
+          {"action": "block", "rules": [
+            {"text": "geosite:google@cn", "field": "sites", "label": {"kind": "list", "value": "google@cn"}, "list": {"kind": "sites", "code": "google", "count": 2}, "inverted": false}]},
+          {"action": "direct", "rules": [
+            {"text": "domain:ru", "field": "sites", "label": {"kind": "tld", "value": "ru"}, "list": null, "inverted": false},
+            {"text": "geoip:ru", "field": "ips", "label": {"kind": "country", "value": "RU"}, "list": {"kind": "networks", "code": "ru", "count": 3}, "inverted": false},
+            {"text": "geoip:!cn", "field": "ips", "label": {"kind": "list", "value": "!cn"}, "list": {"kind": "networks", "code": "cn", "count": 1}, "inverted": true}]},
+          {"action": "proxy", "rules": [
+            {"text": "geosite:youtube", "field": "sites", "label": {"kind": "brand", "value": "YouTube"}, "list": {"kind": "sites", "code": "youtube", "count": 26}, "inverted": false},
+            {"text": "geosite:telegram", "field": "sites", "label": {"kind": "brand", "value": "Telegram"}, "list": {"kind": "sites", "code": "telegram", "count": 26}, "inverted": false},
+            {"text": "full:www.google.cn", "field": "sites", "label": {"kind": "site", "value": "www.google.cn"}, "list": null, "inverted": false}]}
+        ],
+        "managed": [{"action": "block", "url": "https://lists.example/ads.txt"}],
+        "proxyFallback": true,
+        "domainStrategy": "IPIfNonMatch",
+        "networkNote": "IPIfNonMatch",
+        "dns": {
+          "resolvers": [
+            {"role": "remote", "type": "DoH", "address": "https://cloudflare-dns.com/dns-query", "host": "cloudflare-dns.com", "route": "proxy", "forced": true},
+            {"role": "domestic", "type": "DoU", "address": "77.88.8.8", "host": "77.88.8.8", "route": null, "forced": false}],
+          "second": {"answers": "sites", "sites": [{"text": "domain:ru", "field": "sites", "label": {"kind": "tld", "value": "ru"}, "list": null, "inverted": false}], "lists": ["https://lists.example/ru.txt"]},
+          "hosts": [{"name": "router.lan", "address": "192.168.1.1"}],
+          "fakeDns": true
+        },
+        "overlaps": [
+          {"action": "proxy", "rule": "full:www.google.cn", "sites": true, "taken": 1, "whole": 1, "checked": 1, "complete": true, "never": true,
+           "examples": [{"item": "www.google.cn", "action": "block", "rule": "geosite:google@cn"}]},
+          {"action": "proxy", "rule": "geosite:youtube", "sites": true, "taken": 3, "whole": 0, "checked": 26, "complete": true, "never": false, "examples": []}
+        ]
+    }"""
+    private val overview = RoutingExplain.overview(JSONObject(overviewJson))
+
+    @Test fun overviewReadsGroupsListsDnsAndOverlaps() {
+        assertEquals(listOf(PathAction.Block, PathAction.Direct, PathAction.Proxy), overview.groups.map { it.action })
+        val google = overview.groups[0].rules.single()
+        assertEquals(PathRule("geosite:google@cn", "sites", PathLabel("list", "google@cn"), "sites", 2, false), google)
+        val country = overview.groups[1].rules[1]
+        assertEquals("ips", country.field); assertEquals(PathLabel("country", "RU"), country.label); assertEquals("networks", country.listKind); assertEquals(3, country.count)
+        assertTrue(overview.groups[1].rules[2].inverted)
+        val tld = overview.groups[1].rules[0]
+        assertNull("A rule that names no list has no kind", tld.listKind); assertNull(tld.count)
+        assertEquals(listOf(PathList(PathAction.Block, "https://lists.example/ads.txt")), overview.managed)
+        assertTrue(overview.proxyFallback)
+        assertEquals("IPIfNonMatch", overview.networkNote)
+        // Seven rules and one downloaded list.
+        assertEquals(8, overview.ruleCount)
+        assertEquals(listOf(PathResolver("DoH", "cloudflare-dns.com", PathAction.Proxy, "remote"), PathResolver("DoU", "77.88.8.8", null, "domestic")), overview.dns.resolvers)
+        val second = requireNotNull(overview.dns.second)
+        assertEquals("sites", second.answers)
+        assertEquals(listOf("domain:ru"), second.sites.map { it.text })
+        assertEquals(listOf("https://lists.example/ru.txt"), second.lists)
+        assertEquals(listOf("router.lan" to "192.168.1.1"), overview.dns.hosts)
+        assertTrue(overview.dns.fakeDns)
+        assertEquals(PathOverlap(never = true, taken = 1, sites = true, examples = listOf(PathOverlapExample("www.google.cn", PathAction.Block, "geosite:google@cn"))),
+            overview.overlaps[PathAction.Proxy to "full:www.google.cn"])
+        assertEquals(PathOverlap(never = false, taken = 3, sites = true, examples = emptyList()), overview.overlaps[PathAction.Proxy to "geosite:youtube"])
+        assertNull(overview.overlaps[PathAction.Block to "geosite:google@cn"])
+        assertEquals("geoip:ru", overview.rule("geoip:ru")?.text)
+        assertNull("A downloaded list is no group rule", overview.rule("https://lists.example/ads.txt"))
+    }
+
+    @Test fun unreadFilesLeaveSizesAndOverlapsUntold() {
+        val unread = JSONObject(overviewJson).apply {
+            getJSONArray("groups").getJSONObject(0).getJSONArray("rules").getJSONObject(0).getJSONObject("list").put("count", JSONObject.NULL)
+            put("overlaps", JSONObject.NULL); put("networkNote", JSONObject.NULL)
+            getJSONObject("dns").put("second", JSONObject.NULL)
+        }
+        val read = RoutingExplain.overview(unread)
+        val rule = read.groups[0].rules.single()
+        assertEquals("The kind stays: chips say \"sites\" without a count", "sites", rule.listKind)
+        assertNull(rule.count)
+        assertTrue(read.overlaps.isEmpty())
+        assertNull(read.networkNote)
+        assertNull(read.dns.second)
+    }
+
+    @Test fun aRefusedProfileIsNoOverviewAndIsNotReadAgain() {
+        val request = RoutingExplain.overviewRequest("{\"DirectIp\": [\"not an address\"]}", JSONObject(), true)
+        var reads = 0
+        // The native bridge reports invalidRouting, as every refusal, as one failure.
+        val refused = RoutingExplain.overview(request) { reads++; throw AppFailure("invalid_input") }
+        assertNull(refused)
+        assertNull(RoutingExplain.overview(request) { reads++; JSONObject(overviewJson) })
+        assertEquals(1, reads)
+        assertEquals(Result.success<PathOverview?>(null), RoutingExplain.cached(request))
+        val other = RoutingExplain.overviewRequest("{}", JSONObject(), false)
+        assertNull(RoutingExplain.cached(other))
+        assertEquals(8, RoutingExplain.overview(other) { JSONObject(overviewJson) }?.ruleCount)
+        assertNull("A refused check is no answer", RoutingExplain.check(RoutingExplain.checkRequest(null, JSONObject(), "x", null)) { throw AppFailure("invalid_input") })
+    }
+
+    @Test fun checkReadsTargetHitAndWhatItCannotSee() {
+        val site = RoutingExplain.check(JSONObject("""{"schemaVersion": 1, "target": {"name": "www.youtube.com"}, "outsideVpn": false, "action": "proxy",
+            "hit": {"action": "proxy", "rule": "geosite:youtube"}, "alsoMatch": [], "unchecked": [], "note": null}"""))
+        assertEquals(PathCheck("www.youtube.com", null, false, PathAction.Proxy, PathAction.Proxy to "geosite:youtube", emptyList(), null), site)
+        assertTrue(site.valid)
+        val unread = RoutingExplain.check(JSONObject("""{"target": {"name": "example.org"}, "outsideVpn": false, "action": "proxy", "hit": null, "alsoMatch": [],
+            "unchecked": ["geosite:google@cn", "https://lists.example/ads.txt"], "note": "addressNext"}"""))
+        assertNull(unread.hit); assertEquals("addressNext", unread.note); assertEquals(2, unread.unchecked.size)
+        val outside = RoutingExplain.check(JSONObject("""{"target": {"address": "192.168.1.10"}, "outsideVpn": true, "action": null, "hit": null, "alsoMatch": [], "unchecked": [], "note": null}"""))
+        assertEquals("192.168.1.10", outside.address); assertTrue(outside.outsideVpn); assertNull(outside.action)
+        val none = RoutingExplain.check(JSONObject("""{"target": null, "outsideVpn": false, "action": null, "hit": null, "alsoMatch": [], "unchecked": [], "note": null}"""))
+        assertFalse(none.valid)
+    }
+
+    @Test fun requestsCarryTheProfileFilesAndRoutesTheLibraryReads() {
+        val files = obj("sites" to "/a/geosite.original.dat")
+        val check = RoutingExplain.checkRequest(null, files, "example.org", null)
+        assertFalse("No profile runs: the library checks with no rules", check.has("profile"))
+        assertFalse(check.has("routes"))
+        assertEquals("/a/geosite.original.dat", check.getJSONObject("files").getString("sites"))
+        val overviewRequest = RoutingExplain.overviewRequest("{}", files, false)
+        assertEquals(setOf("profile", "files", "serverCarriesUdp"), overviewRequest.keys().asSequence().toSet())
+        assertFalse(overviewRequest.getBoolean("serverCarriesUdp"))
+        // Outside System VPN the network routes do not apply.
+        assertNull(RoutingExplain.routes(obj("xrayTunEnabled" to false, "includedRoutes" to org.json.JSONArray(listOf("10.0.0.0/8")))))
+        val routes = RoutingExplain.routes(obj("xrayTunEnabled" to true, "includedRoutes" to org.json.JSONArray(listOf("10.0.0.0/8")),
+            "excludedRoutes" to org.json.JSONArray(listOf("10.1.0.0/16")), "includeAllNetworks" to true))!!
+        assertEquals(listOf("10.0.0.0/8"), routes.strings("included"))
+        assertEquals(listOf("10.1.0.0/16"), routes.strings("excluded"))
+        assertTrue(routes.getBoolean("includeAll"))
+    }
+
+    // The overview reads the full lists: <name>.original.dat of the revision the route uses, or of the one it reduces again.
+    @Test fun originalsAreTheFullFilesOfTheRoutesRevision() {
+        val root = folder.newFolder("routing-assets")
+        val committed = "a".repeat(64); val kept = "b".repeat(64)
+        fun write(revision: String, vararg names: String) = names.forEach { File(root, revision).apply { mkdirs() }.resolve(it).writeText(it) }
+        write(committed, "geosite.dat", "geosite.original.dat", "geoip.dat", "geoip.original.dat")
+        write(kept, "geosite.dat", "geosite.original.dat")
+        val both = RoutingAssets.originals(root, obj("assetRevision" to committed))
+        assertEquals(File(root, "$committed/geosite.original.dat").absolutePath, both.getString("sites"))
+        assertEquals(File(root, "$committed/geoip.original.dat").absolutePath, both.getString("networks"))
+        // After a rule edit the route keeps only the download it reduces again; the reduced file is never the one read.
+        val edited = RoutingAssets.originals(root, obj("originalAssetRevision" to kept))
+        assertEquals(File(root, "$kept/geosite.original.dat").absolutePath, edited.getString("sites"))
+        assertFalse("A missing file leaves its lists unread", edited.has("networks"))
+        assertEquals(both.toString(), RoutingAssets.originals(root, obj("assetRevision" to committed, "originalAssetRevision" to kept)).toString())
+        assertEquals(0, RoutingAssets.originals(root, obj()).length())
+        assertEquals("A revision is never a path", 0, RoutingAssets.originals(root, obj("assetRevision" to "../$committed")).length())
+        assertEquals(0, RoutingAssets.originals(root, obj("assetRevision" to "c".repeat(64))).length())
+    }
+
+    // The desktop's app check (test/routing_overview_test.dart), with Android packages for the Apps list.
+    private val iterm = "com.googlecode.iterm"; private val telegram = "org.telegram.messenger"; private val discord = "com.discord"
+    private val labels = mapOf(iterm to "iTerm", telegram to "Telegram", discord to "Discord")
+    private val apps = PathApps(tun = true, mode = "bypass", processes = listOf(iterm, telegram, discord), targets = mapOf(telegram to "routing", discord to "node:de"))
+    private fun named(word: String) = RoutingPathCheck.namedRule(overview, word, { rule -> labelOf(rule) }, { "List from " + java.net.URI(it).host })
+    private fun labelOf(rule: PathRule) = rule.label.value
+    private fun find(text: String, apps: PathApps = this.apps, check: PathCheck? = null) = RoutingPathCheck.find(text, apps, { labels[it] ?: it }, ::named, check)
+
+    @Test fun aListedAppWithItsOwnRouteStopsAtStepTwo() {
+        val found = find("iterm")!!
+        assertEquals(iterm, found.app); assertTrue(found.word); assertEquals(2, found.step)
+        assertNull("The word is not checked as a site", found.check); assertFalse(found.pending)
+        assertEquals("direct", apps.target(iterm))
+        // Several listed apps match: the first one answers.
+        assertEquals(iterm, find("r")!!.app)
+        // A name with a dot is an app and a site: the app's own route comes first, so the site is not checked.
+        val dotted = find(discord)!!
+        assertEquals(discord, dotted.app); assertEquals(2, dotted.step); assertFalse(dotted.word); assertFalse(dotted.pending)
+        assertEquals("node:de", apps.target(discord))
+    }
+
+    @Test fun anAppThatFollowsTheRulesStopsAtTheRuleNamedLikeIt() {
+        val found = find("TELEGRAM")!!
+        assertEquals(telegram, found.app)
+        assertEquals(3, found.step)
+        assertEquals(PathNamed(PathAction.Proxy, "geosite:telegram"), found.named)
+        assertEquals(found.named, found.marked)
+    }
+
+    @Test fun aWordNeitherTheListNorARuleHasStopsNowhere() {
+        val found = find("zoom")!!
+        assertNull(found.app); assertTrue(found.word); assertNull(found.named); assertNull(found.step); assertFalse(found.pending)
+        assertNull(find("   "))
+        // Text that names neither a site nor an address: the library's check says so.
+        assertTrue(find("bad site.com")!!.pending)
+        val invalid = find("bad site.com", check = PathCheck(null, null, false, null, null, emptyList(), null))!!
+        assertFalse(invalid.pending); assertNull(invalid.step); assertNull(invalid.check)
+    }
+
+    // A user typed "telegram" and read "Direct, by Local network": the word was checked as a host.
+    @Test fun anAppMissingFromTheListIsNotCheckedAsAHost() {
+        val listed = PathApps(true, "bypass", listOf(iterm), emptyMap())
+        val found = find("telegram", listed)!!
+        assertNull(found.app); assertEquals(3, found.step); assertFalse(found.pending)
+        assertEquals(PathNamed(PathAction.Proxy, "geosite:telegram"), found.named)
+        // With only listed apps in the VPN, a word named by a rule is still the rule's answer...
+        assertEquals(3, find("telegram", listed.copy(mode = "proxyOnly"))!!.step)
+        // ...and a word no rule names is an app the list leaves out: direct at step 2.
+        val other = find("zzqx", listed.copy(mode = "proxyOnly"))!!
+        assertNull(other.app); assertEquals(2, other.step)
+        // Outside System VPN the list does not apply.
+        val off = find("iterm", apps.copy(tun = false))!!
+        assertEquals(iterm, off.app); assertNull(off.step); assertFalse(off.pending)
+        assertTrue("Off, the mode keeps the list", PathApps(true, "off", listOf(iterm), emptyMap()).named("iterm") { it }.isEmpty())
+    }
+
+    @Test fun aSiteStopsWhereTheLibrarysCheckStopsIt() {
+        val hit = find("music.example.ru", check = PathCheck("music.example.ru", null, false, PathAction.Direct, PathAction.Direct to "domain:ru", emptyList(), null))!!
+        assertEquals(3, hit.step); assertEquals(PathNamed(PathAction.Direct, "domain:ru"), hit.marked)
+        val nothing = find("example.org", check = PathCheck("example.org", null, false, PathAction.Proxy, null, emptyList(), "addressNext"))!!
+        assertEquals(4, nothing.step); assertNull(nothing.marked)
+        val outside = find("192.168.1.10", check = PathCheck(null, "192.168.1.10", true, null, null, emptyList(), null))!!
+        assertEquals(1, outside.step); assertNull(outside.marked)
+        assertTrue("Until the check comes, the step is unknown", find("example.org")!!.let { it.pending && it.step == null })
+    }
+
+    @Test fun aRuleIsNamedByItsValueOrNameButNeverInverted() {
+        assertEquals(PathNamed(PathAction.Proxy, "geosite:youtube"), named("youtube"))
+        // By the rule's own value without its prefix: "google" is in geosite:google@cn, checked first.
+        assertEquals(PathNamed(PathAction.Block, "geosite:google@cn"), named("GOOGLE"))
+        // geoip:!cn takes what is outside it: it names nothing.
+        assertNull(named("!c"))
+        // Downloaded lists come after every rule, by their name.
+        assertEquals(PathNamed(PathAction.Block, "https://lists.example/ads.txt"), named("lists.example"))
+        assertNull(RoutingPathCheck.namedRule(null, "youtube", { it.text }, { it }))
+        assertTrue(RoutingPathCheck.isWord("telegram")); assertFalse(RoutingPathCheck.isWord("t.me")); assertFalse(RoutingPathCheck.isWord("a:b"))
+        assertFalse(RoutingPathCheck.isWord("a/b")); assertFalse(RoutingPathCheck.isWord("a\\b"))
+    }
+}

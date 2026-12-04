@@ -269,24 +269,27 @@ final class ElarniUITests: XCTestCase {
     XCTAssertTrue(name.waitForExistence(timeout: 5))
     replace(name, text: "Acceptance rules")
     app.buttons["Save"].tap()
-    let profile = app.buttons.matching(NSPredicate(format: "label CONTAINS %@", "Acceptance rules")).firstMatch
-    XCTAssertTrue(profile.waitForExistence(timeout: 10))
-    profile.tap()
-    app.buttons["Edit JSON"].tap()
+    // The page shows the new profile.
+    let picker = app.buttons["routing.picker"]
+    XCTAssertTrue(picker.waitForExistence(timeout: 10))
+    XCTAssertTrue(picker.label.contains("Acceptance rules"), picker.label)
+    routingAction(app, "Edit JSON")
     let json = app.textViews["Routing JSON"]
     XCTAssertTrue(json.waitForExistence(timeout: 5))
     let source = "{\"Name\":\"Acceptance rules\",\"GlobalProxy\":true,\"RemoteDNSType\":\"DoU\",\"RemoteDNSIP\":\"1.1.1.1\",\"DomesticDNSType\":\"DoU\",\"DomesticDNSIP\":\"1.1.1.1\",\"BlockSites\":[\"example.invalid\"],\"DnsHosts\":{\"fixture.test\":\"192.0.2.10\"}}"
     replace(json, text: source)
     app.buttons["Save"].tap()
-    app.buttons["Edit rules and DNS"].tap()
-    app.buttons["DNS"].tap()
+    XCTAssertTrue(app.descendants(matching: .any)["routing.chip.example.invalid"].waitForExistence(timeout: 10), "the path does not show the saved rule")
+    routingAction(app, "Edit routing and DNS")
+    // The page's DNS card is under the sheet: the editor's segment.
+    app.segmentedControls.buttons["DNS"].tap()
     let host = app.textFields["Hostname"]
     for _ in 0..<6 where !host.isHittable { app.swipeUp() }
     XCTAssertTrue(host.isHittable)
     XCTAssertEqual(host.value as? String, "fixture.test")
     XCTAssertEqual(app.textFields["IPv4 or IPv6 address"].value as? String, "192.0.2.10")
     app.buttons["Save"].tap()
-    app.buttons["Edit JSON"].tap()
+    routingAction(app, "Edit JSON")
     XCTAssertTrue(json.waitForExistence(timeout: 5))
     let saved = try XCTUnwrap((json.value as? String)?.data(using: .utf8))
     let object = try XCTUnwrap(JSONSerialization.jsonObject(with: saved) as? [String: Any])
@@ -295,8 +298,274 @@ final class ElarniUITests: XCTestCase {
     app.buttons["Cancel"].tap()
     app.terminate(); app.launch()
     app.tabBars.buttons["Routing"].tap()
+    // No server runs it, so after a restart the picker offers it.
+    XCTAssertTrue(picker.waitForExistence(timeout: 10))
+    picker.tap()
+    let profile = app.buttons.matching(NSPredicate(format: "label CONTAINS %@", "Acceptance rules")).firstMatch
     XCTAssertTrue(profile.waitForExistence(timeout: 10))
+    profile.tap()
+    XCTAssertTrue(app.descendants(matching: .any)["routing.chip.example.invalid"].waitForExistence(timeout: 10))
     let attachment = XCTAttachment(screenshot: app.screenshot()); attachment.name = "Routing profiles"; attachment.lifetime = .keepAlways; add(attachment)
+  }
+
+  /// A routing profile with site rules, in the order the groups run (Block, Direct, Proxy). Lists are not read.
+  private static let pathProfile = "{\"Name\":\"Path rules\",\"RouteOrder\":\"block-direct-proxy\",\"GlobalProxy\":true,\"RemoteDNSType\":\"DoU\",\"RemoteDNSIP\":\"1.1.1.1\",\"DomesticDNSType\":\"DoU\",\"DomesticDNSIP\":\"1.1.1.1\",\"BlockSites\":[\"geosite:category-ads-all\",\"keyword:tracker\"],\"DirectSites\":[\"domain:ru\",\"geosite:category-ru\",\"full:intranet.example\"],\"ProxySites\":[\"geosite:youtube\",\"geosite:telegram\",\"domain:example.com\"]}"
+
+  // The Routing tab is the path a connection takes: the steps in order, each group's chips in order; a checked
+  // site gives one answer, marks its rule and dims the rest; clearing the check restores the path.
+  @MainActor
+  func testRoutingPathShowsStepsAndChecksASite() throws {
+    try routingPath(language: nil, words: RoutingWords(answer: "Stops at step 2:", rule: "All .ru sites", duplicate: "Duplicate", turnedOff: "is turned off"))
+  }
+
+  @MainActor
+  func testRoutingPathInRussian() throws {
+    try routingPath(language: "ru", words: RoutingWords(answer: "Останавливается на шаге 2:", rule: "Все сайты .ru", duplicate: "Дублировать", turnedOff: "выключен"))
+  }
+
+  private struct RoutingWords { let answer, rule, duplicate, turnedOff: String }
+
+  @MainActor
+  private func routingPath(language: String?, words: RoutingWords) throws {
+    continueAfterFailure = false
+    let app = XCUIApplication()
+    app.launchArguments = ["--ui-testing", UUID().uuidString] + (language.map { ["-AppleLanguages", "(\($0))", "-AppleLocale", "\($0)_RU"] } ?? [])
+    app.launch()
+    let suffix = language ?? "en"
+    func shot(_ name: String) {
+      let image = XCTAttachment(screenshot: app.screenshot()); image.name = "routing-\(name)-\(suffix)"; image.lifetime = .keepAlways; add(image)
+    }
+    func element(_ id: String) -> XCUIElement { app.descendants(matching: .any)[id] }
+    importClipboard(app, text: "socks://127.0.0.1:1080#Fixture", importLabel: language == "ru" ? "Импорт из буфера обмена" : "Import from clipboard")
+    XCTAssertTrue(app.buttons["selectedServer"].waitForExistence(timeout: 15))
+    // The tab opens on an imported profile; the subscription runs none until it is used for it.
+    importClipboard(app, text: Self.pathProfile, importLabel: language == "ru" ? "Импорт из буфера обмена" : "Import from clipboard")
+    let picker = app.buttons["routing.picker"]
+    XCTAssertTrue(picker.waitForExistence(timeout: 15))
+    XCTAssertTrue(picker.label.contains("Path rules"), picker.label)
+    let viewing = element("routing.viewing")
+    XCTAssertTrue(viewing.waitForExistence(timeout: 5), "the strip does not say the subscription runs another profile")
+    app.buttons["routing.use"].tap()
+    XCTAssertTrue(viewing.waitForNonExistence(timeout: 10))
+    let network = element("routing.step.network"), rules = element("routing.step.rules"), other = element("routing.step.other")
+    XCTAssertTrue(element("routing.chip.domain:ru").waitForExistence(timeout: 10), "the rules show no chips")
+    // Steps in order, then DNS.
+    XCTAssertLessThan(network.frame.minY, rules.frame.minY)
+    XCTAssertLessThan(rules.frame.minY, other.frame.minY)
+    XCTAssertLessThan(other.frame.minY, element("routing.dns").frame.minY)
+    // Groups in the order they run, and chips in their order: named lists and labels before single sites.
+    let block = element("routing.lane.block"), direct = element("routing.lane.direct"), proxy = element("routing.lane.proxy")
+    XCTAssertLessThan(block.frame.minY, direct.frame.minY)
+    XCTAssertLessThan(direct.frame.minY, proxy.frame.minY)
+    let tld = element("routing.chip.domain:ru"), list = element("routing.chip.geosite:category-ru"), site = element("routing.chip.full:intranet.example")
+    XCTAssertTrue(tld.label.contains(words.rule), tld.label)
+    XCTAssertTrue(list.exists)
+    XCTAssertTrue(tld.frame.minY < list.frame.minY || tld.frame.minX < list.frame.minX, "chips out of order")
+    if site.exists {
+      XCTAssertTrue(list.frame.minY < site.frame.minY || list.frame.minX < site.frame.minX, "a single site comes before a list")
+    } else {
+      // Longer words fill two rows sooner: the last chip folds into "N more".
+      XCTAssertTrue(direct.descendants(matching: .any)["routing.more"].exists, "a chip is missing without \"N more\"")
+    }
+    XCTAssertTrue(direct.frame.contains(CGPoint(x: tld.frame.midX, y: tld.frame.midY)), "domain:ru is not in Direct")
+    shot("path")
+
+    // A site: one answer, its rule ringed, the other steps, groups and chips dimmed.
+    let search = app.searchFields.firstMatch
+    XCTAssertTrue(search.waitForExistence(timeout: 5))
+    search.tap()
+    search.typeText("www.example.ru")
+    let answer = element("routing.check.answer")
+    XCTAssertTrue(answer.waitForExistence(timeout: 10))
+    XCTAssertTrue(answer.label.contains(words.answer) && answer.label.contains(words.rule), answer.label)
+    XCTAssertEqual(app.descendants(matching: .any).matching(identifier: "routing.check.answer").count, 1, "more than one answer")
+    for id in ["routing.step.rules.stop", "routing.step.network.dim", "routing.step.other.dim", "routing.lane.block.dim",
+               "routing.lane.proxy.dim", "routing.lane.direct", "routing.chip.domain:ru.ring", "routing.chip.geosite:category-ru.dim"] {
+      XCTAssertTrue(element(id).waitForExistence(timeout: 5), id)
+    }
+    // Hide the keyboard for the picture; the check stays.
+    search.typeText("\n")
+    XCTAssertTrue(answer.exists)
+    shot("check")
+    // Clearing the check restores the path.
+    // The field's own clear button.
+    search.buttons.firstMatch.tap()
+    XCTAssertEqual(search.value as? String ?? "", search.placeholderValue ?? "")
+    XCTAssertTrue(answer.waitForNonExistence(timeout: 5))
+    for id in ["routing.step.rules", "routing.step.network", "routing.lane.block", "routing.chip.domain:ru", "routing.chip.geosite:category-ru"] {
+      XCTAssertTrue(element(id).waitForExistence(timeout: 5), id)
+    }
+    XCTAssertFalse(element("routing.step.rules.stop").exists)
+    // Leave the search, so the toolbar is back.
+    let close = app.buttons.matching(NSPredicate(format: "label IN %@", ["Close", "Cancel", "Закрыть", "Отменить", "Отмена"])).firstMatch
+    XCTAssertTrue(close.waitForExistence(timeout: 5))
+    close.tap()
+
+    // The picker lists the profile, and the menu its actions.
+    picker.tap()
+    let item = app.collectionViews.buttons.matching(NSPredicate(format: "label BEGINSWITH %@", "Path rules")).firstMatch
+    XCTAssertTrue(item.waitForExistence(timeout: 5), "the picker does not list the profile")
+    shot("picker")
+    item.tap()
+    app.buttons["routing.actions"].tap()
+    let duplicate = app.buttons[words.duplicate]
+    XCTAssertTrue(duplicate.waitForExistence(timeout: 5))
+    shot("menu")
+    // The copy is shown, but the subscription still runs the original: the page says so.
+    duplicate.tap()
+    XCTAssertTrue(viewing.waitForExistence(timeout: 10))
+    XCTAssertTrue(picker.label.contains("Path rules Copy"), picker.label)
+    XCTAssertTrue(app.buttons["routing.use"].exists && app.buttons["routing.back"].exists)
+    shot("viewing")
+    // Turned off, its rules apply nowhere and the path shows none.
+    let enabled = app.switches["routing.enabled"]
+    XCTAssertTrue(enabled.waitForExistence(timeout: 5))
+    // A toggle's label takes a tap at its centre; the switch is at the trailing edge.
+    enabled.coordinate(withNormalizedOffset: CGVector(dx: 0.95, dy: 0.5)).tap()
+    let off = app.staticTexts.matching(NSPredicate(format: "label CONTAINS %@", words.turnedOff)).firstMatch
+    XCTAssertTrue(off.waitForExistence(timeout: 10))
+    XCTAssertFalse(element("routing.chip.domain:ru").exists)
+    shot("off")
+    app.buttons["routing.back"].tap()
+    XCTAssertTrue(viewing.waitForNonExistence(timeout: 5))
+    XCTAssertTrue(element("routing.chip.domain:ru").waitForExistence(timeout: 10))
+  }
+
+  // The rules editor, pushed from the Rules card: "+ Add" explains a typed rule and adds it to its group, the change
+  // bar counts it and undoes it line by line, a chip's sheet moves its rule to another group, Back with changes
+  // asks first, and Save puts the rules on the path.
+  @MainActor
+  func testRoutingEditorAddsUndoesMovesAndSaves() throws {
+    try routingEditor(language: nil, words: EditorWords(explain: "example.org and its subdomains.", oneChange: "1 change", twoChanges: "2 changes",
+      proxy: "Proxy", direct: "Direct", discard: "Discard", answer: "Stops at step 2:", dns: "DNS", advanced: "Advanced", rules: "Rules"))
+  }
+
+  @MainActor
+  func testRoutingEditorInRussian() throws {
+    try routingEditor(language: "ru", words: EditorWords(explain: "example.org и его поддомены.", oneChange: "1 изменение", twoChanges: "2 изменения",
+      proxy: "Прокси", direct: "Напрямую", discard: "Не сохранять", answer: "Останавливается на шаге 2:", dns: "DNS", advanced: "Дополнительно", rules: "Правила"))
+  }
+
+  private struct EditorWords { let explain, oneChange, twoChanges, proxy, direct, discard, answer, dns, advanced, rules: String }
+
+  @MainActor
+  private func routingEditor(language: String?, words: EditorWords) throws {
+    continueAfterFailure = false
+    let app = XCUIApplication()
+    app.launchArguments = ["--ui-testing", UUID().uuidString] + (language.map { ["-AppleLanguages", "(\($0))", "-AppleLocale", "\($0)_RU"] } ?? [])
+    app.launch()
+    let suffix = language ?? "en"
+    func shot(_ name: String) {
+      let image = XCTAttachment(screenshot: app.screenshot()); image.name = "routing-editor-\(name)-\(suffix)"; image.lifetime = .keepAlways; add(image)
+    }
+    func element(_ id: String) -> XCUIElement { app.descendants(matching: .any)[id] }
+    func reach(_ item: XCUIElement) {
+      XCTAssertTrue(item.waitForExistence(timeout: 10), item.description)
+      for _ in 0..<6 where !item.isHittable { app.swipeUp() }
+      XCTAssertTrue(item.isHittable, item.description)
+    }
+    let importLabel = language == "ru" ? "Импорт из буфера обмена" : "Import from clipboard"
+    importClipboard(app, text: "socks://127.0.0.1:1080#Fixture", importLabel: importLabel)
+    XCTAssertTrue(app.buttons["selectedServer"].waitForExistence(timeout: 15))
+    importClipboard(app, text: Self.pathProfile, importLabel: importLabel)
+    XCTAssertTrue(app.buttons["routing.use"].waitForExistence(timeout: 15))
+    app.buttons["routing.use"].tap()
+    XCTAssertTrue(element("routing.chip.domain:ru").waitForExistence(timeout: 10))
+
+    // The Rules card opens the editor on its Rules tab.
+    element("routing.step.rules.open").tap()
+    let addDirect = app.buttons["routing.editor.add.direct"]
+    func addToDirect() {
+      reach(addDirect)
+      addDirect.tap()
+      let field = element("routing.add.field")
+      XCTAssertTrue(field.waitForExistence(timeout: 5))
+      field.tap()
+      field.typeText("domain:example.org")
+      let explain = element("routing.add.explain")
+      XCTAssertTrue(explain.waitForExistence(timeout: 5), "the typed rule is not explained")
+      XCTAssertEqual(explain.label, words.explain)
+    }
+    addToDirect()
+    shot("add")
+    app.buttons["routing.add.confirm"].tap()
+    let added = app.buttons["routing.editor.chip.direct.domain:example.org"]
+    XCTAssertTrue(added.waitForExistence(timeout: 5), "the rule is not in Direct")
+    let bar = app.buttons["routing.changes"]
+    XCTAssertTrue(bar.waitForExistence(timeout: 5))
+    XCTAssertTrue(bar.label.contains(words.oneChange), bar.label)
+
+    // The change list undoes the line; with nothing left the bar goes.
+    bar.tap()
+    let undo = app.buttons["routing.change.0.undo"]
+    XCTAssertTrue(undo.waitForExistence(timeout: 5))
+    undo.tap()
+    XCTAssertTrue(bar.waitForNonExistence(timeout: 5), "the change was not undone")
+    XCTAssertFalse(added.exists)
+
+    addToDirect()
+    app.buttons["routing.add.confirm"].tap()
+    XCTAssertTrue(added.waitForExistence(timeout: 5))
+    app.swipeDown(); app.swipeDown()
+    shot("rules")
+    bar.tap()
+    XCTAssertTrue(app.buttons["routing.change.0.undo"].waitForExistence(timeout: 5))
+    shot("changes")
+    app.swipeDown(velocity: .fast)
+    XCTAssertTrue(bar.waitForExistence(timeout: 5))
+
+    // A chip's sheet moves its rule to another group.
+    let tracker = app.buttons["routing.editor.chip.block.keyword:tracker"]
+    reach(tracker)
+    tracker.tap()
+    let group = app.segmentedControls["routing.chipSheet.group"]
+    XCTAssertTrue(group.waitForExistence(timeout: 5))
+    XCTAssertTrue(element("routing.chipSheet.words").waitForExistence(timeout: 5), "the sheet does not say what the rule matches")
+    shot("chip")
+    group.buttons[words.proxy].tap()
+    XCTAssertTrue(app.buttons["routing.editor.chip.proxy.keyword:tracker"].waitForExistence(timeout: 5), "the rule did not move to Proxy")
+    XCTAssertFalse(app.buttons["routing.editor.chip.block.keyword:tracker"].exists)
+    XCTAssertTrue(bar.label.contains(words.twoChanges), bar.label)
+
+    // The other tabs.
+    app.swipeDown(); app.swipeDown()
+    app.segmentedControls["routing.editor.section"].buttons[words.dns].tap()
+    XCTAssertTrue(element("routing.editor.dns.Remote").waitForExistence(timeout: 5))
+    shot("dns")
+    app.segmentedControls["routing.editor.section"].buttons[words.advanced].tap()
+    XCTAssertTrue(element("routing.editor.strategy").waitForExistence(timeout: 5))
+    shot("advanced")
+    app.segmentedControls["routing.editor.section"].buttons[words.rules].tap()
+
+    // Back with unsaved changes asks first; keeping them stays on the page.
+    app.buttons["routing.editor.back"].tap()
+    let discard = app.buttons[words.discard]
+    XCTAssertTrue(discard.waitForExistence(timeout: 5), "Back left without asking")
+    let keep = app.buttons.matching(NSPredicate(format: "label IN %@", ["Cancel", "Отмена"])).firstMatch
+    // As a popover the dialog has no Cancel: a tap outside it keeps editing.
+    if keep.exists { keep.tap() } else { app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.75)).tap() }
+    XCTAssertTrue(discard.waitForNonExistence(timeout: 5))
+    XCTAssertTrue(bar.exists, "keeping the changes lost them")
+
+    // Save: the path sends the site to Direct by the new rule.
+    app.buttons["routing.editor.save"].tap()
+    let search = app.searchFields.firstMatch
+    XCTAssertTrue(search.waitForExistence(timeout: 10), "Save did not go back to the path")
+    search.tap()
+    search.typeText("www.example.org")
+    let answer = element("routing.check.answer")
+    XCTAssertTrue(answer.waitForExistence(timeout: 10))
+    XCTAssertTrue(answer.label.contains(words.answer) && answer.label.contains(words.direct), answer.label)
+    XCTAssertTrue(element("routing.chip.domain:example.org.ring").waitForExistence(timeout: 5), "the saved rule is not on the path")
+  }
+
+  @MainActor
+  private func routingAction(_ app: XCUIApplication, _ action: String) {
+    let menu = app.buttons["routing.actions"]
+    XCTAssertTrue(menu.waitForExistence(timeout: 10))
+    menu.tap()
+    XCTAssertTrue(app.buttons[action].waitForExistence(timeout: 5), action)
+    app.buttons[action].tap()
   }
 
   // A server's page opens its stored Xray JSON. Typed quotes and dashes stay plain, so the JSON stays valid,
@@ -732,7 +1001,7 @@ final class ElarniUITests: XCTestCase {
   }
 
   @MainActor
-  private func importClipboard(_ app: XCUIApplication, text: String) {
+  private func importClipboard(_ app: XCUIApplication, text: String, importLabel: String = "Import from clipboard") {
     let monitor = addUIInterruptionMonitor(withDescription: "Clipboard permission") { alert in
       let allow = alert.buttons["Allow Paste"]
       guard allow.exists else { return false }
@@ -741,7 +1010,7 @@ final class ElarniUITests: XCTestCase {
     defer { removeUIInterruptionMonitor(monitor) }
     UIPasteboard.general.string = text
     app.buttons["import"].tap()
-    app.buttons["Import from clipboard"].tap()
+    app.buttons[importLabel].tap()
     let allow = XCUIApplication(bundleIdentifier: "com.apple.springboard").buttons["Allow Paste"]
     if allow.waitForExistence(timeout: 2) { allow.tap() }
     XCTAssertFalse(app.textViews["importText"].exists)

@@ -43,6 +43,8 @@ final class IOSAppModel {
   var incomingText: String?
   var linkStopRequested = false
   var selectedTab = 0
+  /// The routing profile the Routing tab shows instead of the one the selected subscription runs, while the app runs.
+  var routingViewedID: String?
   /// Set while a setting saves itself and for a moment after; the page title shows it.
   var saveStatus: SaveStatus?
   @ObservationIgnored private var store: SubscriptionStore?
@@ -396,7 +398,11 @@ final class IOSAppModel {
     let store = try catalog()
     guard content.utf8.count <= 4 * 1024 * 1024 else { throw IOSAppError.invalidFile }
     if RoutingDomainDecoder.isRoutingInput(content) {
+      let known = Set((store.routing.snapshot()["profiles"] as? [[String: Any]] ?? []).compactMap { $0["id"] as? String })
       try await editRouting { _ = try $0.importContent(content, selectedSubscriptionID: store.selectedSubscriptionID()) }
+      // The Routing tab opens on the profile just imported.
+      routingViewedID = (store.routing.snapshot()["profiles"] as? [[String: Any]])?
+        .compactMap { $0["id"] as? String }.first { !known.contains($0) } ?? routingViewedID
       selectedTab = 3
     } else {
       let id = try store.registerProfiles(content)

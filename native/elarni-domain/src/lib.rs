@@ -1,10 +1,12 @@
 pub mod catalog;
 pub mod compiler;
 pub mod ffi;
+pub mod geodata;
 pub mod model;
 pub mod parser;
 pub mod profile;
 pub mod routing;
+pub mod routing_explain;
 
 #[cfg(test)]
 mod tests;
@@ -20,3 +22,9 @@ mod router_fixtures;
 
 #[cfg(test)]
 mod fuzz_tests;
+
+#[cfg(test)]
+mod geodata_tests;
+
+#[cfg(test)]
+mod routing_explain_tests;

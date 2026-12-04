@@ -331,7 +331,7 @@ struct ConnectionEditor: View {
       value.inboundCredentialRef = ref; value.inboundAuthEnabled = model.settings.inboundAuthEnabled
       base.inboundCredentialRef = ref; base.inboundAuthEnabled = value.inboundAuthEnabled
     }
-    .sheet(item: $editingDNS) { RoutingEditor(profile: $0, initialSection: "dns") }
+    .sheet(item: $editingDNS) { profile in NavigationStack { RoutingEditor(profile: profile, initialSection: "dns", inSheet: true) } }
   }
 }
 

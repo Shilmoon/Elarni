@@ -1,0 +1,637 @@
+import SwiftUI
+
+/// The Routing tab: the checks a connection passes, in the order Elarni makes them, each with the way to change it.
+/// iOS has no per-app routing, so the steps are 1 Network routes, 2 Rules, 3 Everything else. The desktop's
+/// lib/routing_overview.dart is the reference; what the rules do comes from the Rust domain crate (RoutingExplain).
+struct RoutingView: View {
+  @Environment(IOSAppModel.self) private var model
+  @State private var cache = RoutingExplainCache()
+  @State private var query = ""
+  @State private var check: CheckState?
+  @State private var sheet: RoutingSheet?
+  /// The rules editor pushed on this page.
+  @State private var editing: RoutingEditorTarget?
+  @State private var details: String?
+  @State private var routes = false
+  @State private var deleting = false
+  @State private var resetting = false
+  @State private var share: SharedText?
+  @State private var showHosts = false
+  /// Set by New profile and Duplicate: the profile they add is the one to look at.
+  @State private var expectingNew = false
+
+  /// The answer for a checked text, kept while the next one is worked out.
+  struct CheckState: Equatable { let text: String; let outcome: RoutingCheckOutcome? }
+  struct CheckKey: Equatable {
+    let text: String
+    let profile: String?
+    let files: RoutingFiles
+    let routes: RoutingNetworkRoutes
+    let overview: RoutingOverviewData?
+  }
+
+  // MARK: What the page shows
+
+  /// The selected server's subscription; the rules are the ones it runs.
+  private var subscription: ServerSubscription? { model.selected == nil ? nil : model.selectedSubscription }
+  private var assignedID: String? { subscription.flatMap { model.assignments[$0.id] } }
+  private var assigned: RoutingProfile? { model.routingProfiles.first { $0.id == assignedID } }
+  /// The one picked to look at, else the one the subscription runs.
+  private var shown: RoutingProfile? { model.routingProfiles.first { $0.id == model.routingViewedID } ?? assigned }
+  private var viewing: Bool { subscription != nil && shown != nil && shown?.id != assignedID }
+  private var active: RoutingProfile? { shown?.enabled == true ? shown : nil }
+  private var serverCarriesUdp: Bool { model.selected?.protocolName.uppercased() != "HTTP" }
+  private var overviewKey: RoutingExplainCache.OverviewKey? {
+    active.map { .init(profile: $0.json, files: $0.explainFiles, udp: serverCarriesUdp) }
+  }
+  private var overviewState: RoutingOverviewState? {
+    guard let overviewKey else { return nil }
+    return cache.overview(overviewKey) ?? .loading
+  }
+  private var rules: RoutingOverviewData? { overviewState?.data }
+  private var networkRoutes: RoutingNetworkRoutes { RoutingNetworkRoutes(model.settings) }
+  private var trimmed: String { query.trimmingCharacters(in: .whitespacesAndNewlines) }
+  private var outcome: RoutingCheckOutcome? { trimmed.isEmpty ? nil : check?.outcome }
+  private var stopStep: Int? { outcome?.step }
+  private var fallback: RuleAction { rules?.proxyFallback == false ? .direct : .proxy }
+
+  var body: some View {
+    ScrollView {
+      VStack(alignment: .leading, spacing: 12) {
+        if model.routingProfiles.isEmpty { emptyState } else { profileSection }
+        answer
+        networkStep
+        rulesStep
+        otherStep
+        dnsCard
+        Text("iPhone supports domain and IP rules. Desktop executable rules cannot identify other apps on iOS. Use network rules for the traffic you want to route.")
+          .font(.footnote).foregroundStyle(AppPalette.secondary).padding(.horizontal, 4)
+      }
+      .padding(.horizontal, 16).padding(.vertical, 8)
+      .animation(.easeInOut(duration: 0.15), value: stopStep)
+    }
+    .background(AppPalette.inset)
+    .navigationTitle("Routing")
+    .searchable(text: $query, placement: .navigationBarDrawer(displayMode: .always), prompt: Text("Check a site or an address"))
+    .textInputAutocapitalization(.never).autocorrectionDisabled()
+    .toolbar { toolbar }
+    .navigationDestination(item: $details) { RoutingDetailView(profileID: $0) }
+    .navigationDestination(isPresented: $routes) { ConnectionEditor(kind: .routes, initial: model.settings, inline: true) }
+    .navigationDestination(item: $editing) { target in
+      RoutingEditor(profile: target.profileID.flatMap { id in model.routingProfiles.first { $0.id == id } }, initialSection: target.section)
+    }
+    .sheet(item: $sheet) { sheet in
+      switch sheet.kind {
+      case .json(let profile): RoutingJSONEditor(profile: profile)
+      }
+    }
+    .sheet(item: $share) { ShareView(item: $0) }
+    .confirmationDialog("Delete this routing profile?", isPresented: $deleting, titleVisibility: .visible, presenting: shown) { profile in
+      Button("Delete profile", role: .destructive) { model.launch { try await model.editRouting { _ = try $0.delete(id: profile.id) } } }
+    }
+    .confirmationDialog("Replace your edits with the provider’s version?", isPresented: $resetting, titleVisibility: .visible, presenting: shown) { profile in
+      Button("Reset edits", role: .destructive) { model.launch { try await model.editRouting { _ = try $0.reset(id: profile.id) } } }
+    }
+    .task(id: overviewKey) { if let overviewKey { await cache.load(overviewKey) } }
+    .task(id: model.routingProfiles.map(\.json)) { await cache.loadCounts(model.routingProfiles.map(\.json)) }
+    .task(id: CheckKey(text: trimmed, profile: overviewState == .invalid ? nil : active?.json, files: active?.explainFiles ?? RoutingFiles(),
+                       routes: networkRoutes, overview: rules)) { await runCheck() }
+    // A profile made or copied here is the one to look at; an import picks its own (IOSAppModel.importInput).
+    .onChange(of: model.routingProfiles.map(\.id)) { old, new in
+      let added = Set(new).subtracting(old)
+      if expectingNew, added.count == 1 { model.routingViewedID = added.first; expectingNew = false }
+    }
+    // A new profile is saved before its editor closes; one left unsaved adds nothing.
+    .onChange(of: editing == nil) { _, closed in if closed { expectingNew = false } }
+  }
+
+  // MARK: The check
+
+  private func runCheck() async {
+    let text = trimmed
+    guard !text.isEmpty else { check = nil; return }
+    if RoutingCheckOutcome.isWord(text) {
+      check = CheckState(text: text, outcome: rules.flatMap { RoutingCheckOutcome.namedRule(text, in: $0) }.map { .named($0) } ?? .nothingNamed(text))
+      return
+    }
+    // A pause while typing, so each keystroke does not read the lists again.
+    try? await Task.sleep(for: .milliseconds(150))
+    guard !Task.isCancelled else { return }
+    // While the overview loads the check waits: it answers for the profile on the page.
+    if active != nil, overviewState == .loading { return }
+    let profile = overviewState == .invalid ? nil : active?.json
+    do {
+      let data = try await RoutingExplain.check(profile: profile, files: active?.explainFiles ?? RoutingFiles(), target: text, routes: networkRoutes)
+      check = CheckState(text: text, outcome: .site(data))
+    } catch is CancellationError {
+    } catch {
+      check = CheckState(text: text, outcome: nil)
+    }
+  }
+
+  /// How a rule reads in the answer: a downloaded list by its host, else as its chip shows it.
+  private func ruleName(_ rule: String) -> String {
+    if rule.lowercased().hasPrefix("http://") || rule.lowercased().hasPrefix("https://") { return RoutingWords.managedList(rule) }
+    for group in rules?.groups ?? [] { if let found = group.rules.first(where: { $0.text == rule }) { return RoutingWords.name(found) } }
+    return rule
+  }
+
+  /// One answer: where the path stops, with one tag, then what may change it.
+  @ViewBuilder private var answer: some View {
+    if !trimmed.isEmpty, let check {
+      VStack(alignment: .leading, spacing: 4) {
+        answerLine(check)
+        ForEach(notes(check), id: \.self) { Text($0).font(.footnote).foregroundStyle(AppPalette.secondary) }
+      }
+      .frame(maxWidth: .infinity, alignment: .leading)
+      .padding(.horizontal, 12).padding(.vertical, 9)
+      .background(AppPalette.surface, in: RoundedRectangle(cornerRadius: 12))
+    }
+  }
+
+  @ViewBuilder private func answerLine(_ check: CheckState) -> some View {
+    switch check.outcome {
+    case .named(let hit)?: stops(2, tag: hit.action, String(localized: "by \(ruleName(hit.rule))") + ".")
+    case .nothingNamed(let word)?: Text("No rule has “\(word)” in its name.").font(.subheadline).accessibilityIdentifier("routing.check.answer")
+    case .site(let data)?:
+      if data.target == nil {
+        Text("Enter a site name or an address.").font(.subheadline).foregroundStyle(AppPalette.secondary).accessibilityIdentifier("routing.check.answer")
+      } else if data.outsideVpn {
+        stops(1, tag: nil, String(localized: "this address does not go into the VPN."))
+      } else if let hit = data.hit {
+        stops(2, tag: hit.action, String(localized: "by \(ruleName(hit.rule))") + ".")
+      } else {
+        stops(3, tag: data.action ?? fallback, String(localized: "no rule takes it."))
+      }
+    case nil: Text("Unavailable").font(.subheadline).foregroundStyle(AppPalette.secondary).accessibilityIdentifier("routing.check.answer")
+    }
+  }
+
+  private func stops(_ step: Int, tag: RuleAction?, _ rest: String) -> some View {
+    FlowLayout(spacing: 5, lineSpacing: 4) {
+      Text("Stops at step \(step):")
+      if let tag { RuleTag(action: tag) }
+      Text(rest)
+    }
+    .font(.subheadline)
+    .accessibilityElement(children: .combine)
+    .accessibilityIdentifier("routing.check.answer")
+  }
+
+  /// What may change the answer: the address checked next, and lists not read.
+  private func notes(_ check: CheckState) -> [String] {
+    switch check.outcome {
+    case .nothingNamed?: return [String(localized: "Type a site to see where it goes.")]
+    case .site(let data)?:
+      var lines: [String] = []
+      if data.note == "addressNext" { lines.append(String(localized: "No site rule takes it, so Xray checks its address against the network rules next. Enter the address to check that.")) }
+      if data.note == "addressFirst" { lines.append(String(localized: "Network rules above are checked against its address first. Enter the address to check them.")) }
+      if !data.unchecked.isEmpty { lines.append(String(localized: "Not checked, their contents are not read: \(data.unchecked.map(ruleName).joined(separator: ", "))")) }
+      return lines
+    default: return []
+    }
+  }
+
+  // MARK: The profile
+
+  @ViewBuilder private var emptyState: some View {
+    VStack(spacing: 4) {
+      AppEmptyState(title: "Your routing, your choice", systemImage: "arrow.triangle.branch", message: "Create rules for direct, proxy, and blocked traffic, or import a provider’s routing profile.")
+      Button("New profile", systemImage: "square.and.pencil") { expectingNew = true; editing = RoutingEditorTarget(profileID: nil, section: "rules") }
+        .buttonStyle(.bordered).disabled(model.busy).padding(.bottom, 16)
+    }
+    .frame(maxWidth: .infinity)
+    .background(AppPalette.surface, in: RoundedRectangle(cornerRadius: 12))
+  }
+
+  @ViewBuilder private var profileSection: some View {
+    VStack(spacing: 0) {
+      picker
+      if let shown {
+        Divider().padding(.leading, 14)
+        Toggle(isOn: Binding(get: { shown.enabled }, set: { value in
+          model.launch { try await model.editRouting { _ = try $0.setEnabled(id: shown.id, enabled: value) } }
+        })) {
+          Text(shown.enabled ? String(localized: "routing.profile.on", defaultValue: "On") : String(localized: "routing.profile.off", defaultValue: "Off"))
+        }
+        .disabled(model.busy)
+        .padding(.horizontal, 14).padding(.vertical, 8)
+        .accessibilityIdentifier("routing.enabled")
+      }
+    }
+    .background(AppPalette.surface, in: RoundedRectangle(cornerRadius: 12))
+    if let shown, let problem = problem(shown) { problemNote(shown, problem) }
+    if viewing, let shown, let subscription { viewingStrip(shown, subscription) }
+  }
+
+  /// The profile picker: each subscription's profiles under its name, then the others, when there is more than one
+  /// list; a check on the one shown, In use on the one the subscription runs.
+  private var picker: some View {
+    Menu {
+      let groups = pickerGroups
+      ForEach(groups.indices, id: \.self) { index in
+        if groups.count > 1 {
+          Section(groups[index].title) { pickerItems(groups[index].profiles) }
+        } else {
+          pickerItems(groups[index].profiles)
+        }
+      }
+      Divider()
+      Button("New profile", systemImage: "plus") { expectingNew = true; editing = RoutingEditorTarget(profileID: nil, section: "rules") }.disabled(model.busy)
+    } label: {
+      HStack(spacing: 8) {
+        if let shown {
+          VStack(alignment: .leading, spacing: 2) {
+            Text(shown.name).font(.headline).foregroundStyle(AppPalette.text).lineLimit(1)
+            Text(problem(shown) ?? line(shown)).font(.caption).foregroundStyle(AppPalette.secondary).lineLimit(1)
+          }
+          .opacity(shown.enabled ? 1 : 0.55)
+          Spacer(minLength: 4)
+          if let tag = tag(shown) { tag }
+        } else {
+          Text(subscription == nil ? String(localized: "Choose a profile to see its rules") : String(localized: "No custom routing"))
+            .foregroundStyle(AppPalette.secondary).lineLimit(1)
+          Spacer(minLength: 4)
+        }
+        Image(systemName: "chevron.up.chevron.down").font(.footnote.weight(.semibold)).foregroundStyle(AppPalette.secondary)
+      }
+      .padding(.horizontal, 14).padding(.vertical, 10)
+      .contentShape(Rectangle())
+    }
+    .buttonStyle(.plain)
+    .accessibilityIdentifier("routing.picker")
+  }
+
+  private var pickerGroups: [(title: String, profiles: [RoutingProfile])] {
+    let known = Set(model.subscriptions.map(\.id))
+    var groups: [(title: String, profiles: [RoutingProfile])] = model.subscriptions.compactMap { source in
+      let owned = model.routingProfiles.filter { $0.owner == source.id }
+      return owned.isEmpty ? nil : (source.name, owned)
+    }
+    let others = model.routingProfiles.filter { $0.owner.map { !known.contains($0) } ?? true }
+    if !others.isEmpty { groups.append((String(localized: "Other profiles"), others)) }
+    return groups
+  }
+
+  private func pickerItems(_ profiles: [RoutingProfile]) -> some View {
+    ForEach(profiles) { profile in
+      Toggle(isOn: Binding(get: { profile.id == shown?.id }, set: { _ in model.routingViewedID = profile.id })) {
+        Text(profile.name)
+        Text(([problem(profile) ?? line(profile)] + menuTag(profile)).joined(separator: " · "))
+      }
+      .accessibilityIdentifier("routing.profile.\(profile.name)")
+    }
+  }
+
+  /// The subscriptions each profile is assigned to.
+  private var usedBy: [String: [String]] {
+    var used: [String: [String]] = [:]
+    for source in model.subscriptions { if let id = model.assignments[source.id] { used[id, default: []].append(source.name) } }
+    return used
+  }
+
+  /// Where a profile is from, its rules and where it is used, as the desktop picker says it.
+  private func line(_ profile: RoutingProfile) -> String {
+    let assigned = subscription != nil && profile.id == assignedID
+    let inUse = assigned && profile.enabled
+    let used = (usedBy[profile.id] ?? []).filter { !inUse || $0 != subscription?.name }
+    var parts = [profile.owner != nil ? String(localized: "routing.source.subscription", defaultValue: "Subscription")
+                                      : String(localized: "routing.source.custom", defaultValue: "Custom")]
+    if profile.edited { parts.append(String(localized: "routing.profile.edited", defaultValue: "Edited")) }
+    if case let count?? = cache.counts[profile.json] { parts.append(count == 0 ? String(localized: "no rules") : String(localized: "\(count) rules")) }
+    if !profile.enabled {
+      if !assigned { parts.append(String(localized: "turned off")) }
+    } else if !used.isEmpty {
+      parts.append(String(localized: "for \(RoutingWords.join(used))"))
+    } else if !inUse {
+      parts.append(String(localized: "not used"))
+    }
+    return parts.joined(separator: " · ")
+  }
+
+  /// In use on the profile the subscription runs; Off when it is assigned but turned off.
+  private func tag(_ profile: RoutingProfile) -> RoutingPill? {
+    guard subscription != nil, profile.id == assignedID else { return nil }
+    return profile.enabled
+      ? RoutingPill(text: String(localized: "In use"), systemImage: "checkmark.circle.fill", colors: RoutingColors.tag(.proxy))
+      : RoutingPill(text: String(localized: "routing.profile.off", defaultValue: "Off"), colors: RoutingColors.caution)
+  }
+  /// A menu row cannot hold a coloured tag: its words go in the second line.
+  private func menuTag(_ profile: RoutingProfile) -> [String] {
+    guard subscription != nil, profile.id == assignedID else { return [] }
+    return [profile.enabled ? String(localized: "In use") : String(localized: "routing.profile.off", defaultValue: "Off")]
+  }
+
+  /// Why a profile's lists may be out of date.
+  private func problem(_ profile: RoutingProfile) -> String? {
+    if profile.raw["geofileError"] is String { return String(localized: "Download needs attention") }
+    if (profile.raw["managedStatus"] as? [[String: Any]] ?? []).contains(where: { $0["error"] is String }) { return String(localized: "Managed lists need attention") }
+    return nil
+  }
+
+  private func problemNote(_ profile: RoutingProfile, _ problem: String) -> some View {
+    VStack(alignment: .leading, spacing: 6) {
+      Text(problem).font(.subheadline.weight(.semibold))
+      HStack(spacing: 16) {
+        if profile.raw["geofileError"] is String {
+          Button("Refresh routing data") { model.launch { try await model.refreshAssets(profile) } }.disabled(model.busy)
+        }
+        Button("Profile details") { details = profile.id }
+      }
+      .font(.subheadline).buttonStyle(.borderless).tint(RoutingColors.failure.foreground)
+    }
+    .foregroundStyle(RoutingColors.failure.foreground)
+    .frame(maxWidth: .infinity, alignment: .leading)
+    .padding(.horizontal, 12).padding(.vertical, 9)
+    .background(RoutingColors.failure.background, in: RoundedRectangle(cornerRadius: 12))
+  }
+
+  /// While the page shows a profile the subscription does not run: which one runs, and a button that gives the
+  /// subscription this one.
+  private func viewingStrip(_ profile: RoutingProfile, _ source: ServerSubscription) -> some View {
+    let text: String = if let assigned, assigned.enabled {
+      String(localized: "You are looking at “\(profile.name)”. \(source.name) runs “\(assigned.name)” now.")
+    } else if let assigned {
+      String(localized: "You are looking at “\(profile.name)”. \(source.name) has “\(assigned.name)”, which is turned off.")
+    } else {
+      String(localized: "You are looking at “\(profile.name)”. \(source.name) has no routing profile now.")
+    }
+    let use = Button {
+      model.launch {
+        try await model.editRouting { store in
+          // A turned-off profile would run for no one.
+          if !profile.enabled { _ = try store.setEnabled(id: profile.id, enabled: true) }
+          _ = try store.assign(subscriptionID: source.id, profileID: profile.id)
+        }
+      }
+    } label: {
+      Text(profile.enabled ? String(localized: "Use for \(source.name)") : String(localized: "Turn on and use for \(source.name)"))
+        .font(.subheadline.weight(.semibold)).padding(.horizontal, 12).padding(.vertical, 7)
+    }
+    .buttonStyle(AppPrimaryButtonStyle()).disabled(model.busy).accessibilityIdentifier("routing.use")
+    let back = Button("Back to current") { model.routingViewedID = nil }
+      .buttonStyle(.borderless).underline().foregroundStyle(RoutingColors.caution.foreground).accessibilityIdentifier("routing.back")
+    return VStack(alignment: .leading, spacing: 8) {
+      Text(text).font(.subheadline).foregroundStyle(RoutingColors.caution.foreground)
+      // Side by side when they fit, else one under the other.
+      ViewThatFits(in: .horizontal) {
+        HStack(spacing: 14) { use; back }
+        VStack(alignment: .leading, spacing: 8) { use; back }
+      }
+      .font(.subheadline)
+    }
+    .frame(maxWidth: .infinity, alignment: .leading)
+    .padding(.horizontal, 12).padding(.vertical, 10)
+    .background(RoutingColors.caution.background, in: RoundedRectangle(cornerRadius: 12))
+    .accessibilityElement(children: .contain).accessibilityIdentifier("routing.viewing")
+  }
+
+  // MARK: The steps
+
+  private var networkStep: some View {
+    RoutingStep(number: 1, title: String(localized: "Network routes"), stop: stopStep == 1, dim: stopStep != nil && stopStep != 1,
+                identifier: "routing.step.network", open: { routes = true }) {
+      EmptyView()
+    } content: {
+      let routes = networkRoutes
+      if routes.all && routes.excluded.isEmpty {
+        Text("All addresses go into the VPN.").font(.footnote).foregroundStyle(AppPalette.secondary)
+      } else {
+        VStack(alignment: .leading, spacing: 2) {
+          Text(verbatim: "\(String(localized: "Included routes")): \(routes.all ? String(localized: "All addresses") : RoutingWords.join(routes.included))")
+          Text(verbatim: "\(String(localized: "Excluded routes")): \(routes.excluded.isEmpty ? String(localized: "None") : RoutingWords.join(routes.excluded))")
+        }
+        .font(.footnote).foregroundStyle(AppPalette.secondary)
+      }
+    }
+  }
+
+  private var rulesStep: some View {
+    let subtitle = subscription == nil || viewing ? nil : String(localized: "For \(subscription!.name)")
+    return RoutingStep(number: 2, title: String(localized: "Rules"), subtitle: subtitle, stop: stopStep == 2, dim: stopStep != nil && stopStep != 2,
+                       identifier: "routing.step.rules", open: rulesOpen) {
+      EmptyView()
+    } content: {
+      rulesContent
+    }
+  }
+
+  private var rulesOpen: (() -> Void)? {
+    // A profile that is off opens too: turning it on is not the only way to change it.
+    guard let shown, !model.busy else { return nil }
+    return { editing = RoutingEditorTarget(profileID: shown.id, section: "rules") }
+  }
+
+  @ViewBuilder private var rulesContent: some View {
+    if shown == nil && subscription == nil {
+      subtle(String(localized: "Choose a server to see the rules it uses."))
+    } else if let shown, !shown.enabled {
+      subtle(String(localized: "\(shown.name) is turned off, so its rules don’t apply."))
+    } else if shown == nil {
+      subtle(String(localized: "No routing profile: all traffic goes to the server, unless the server’s own configuration has rules."))
+    } else {
+      switch overviewState {
+      case .ready(let overview)?: lanes(overview)
+      case .invalid?: subtle(String(localized: "This profile can’t be read, so its rules aren’t shown.")).accessibilityIdentifier("routing.invalid")
+      case .failed?: subtle(String(localized: "Unavailable"))
+      case .loading?, nil: ProgressView().frame(maxWidth: .infinity, alignment: .leading)
+      }
+    }
+  }
+
+  private func subtle(_ text: String) -> some View {
+    Text(text).font(.footnote).foregroundStyle(AppPalette.secondary).fixedSize(horizontal: false, vertical: true)
+  }
+
+  @ViewBuilder private func lanes(_ overview: RoutingOverviewData) -> some View {
+    let marked = stopStep == 2 ? outcome?.marked : nil
+    let tagWidth = RuleTag.width(overview.groups.map(\.action) + overview.managed.map(\.action))
+    if overview.groups.isEmpty && overview.managed.isEmpty {
+      subtle(String(localized: "No rules: every connection goes on to step \(3)."))
+    }
+    ForEach(Array(overview.groups.enumerated()), id: \.offset) { index, group in
+      if index > 0 { Divider() }
+      RuleLane(action: group.action, chips: RuleChips.chips(group, overview: overview), tagWidth: tagWidth,
+               ring: marked?.action == group.action ? marked?.rule : nil,
+               dim: marked != nil && marked?.action != group.action)
+    }
+    let runs = managedRuns(overview.managed)
+    if !runs.isEmpty {
+      if !overview.groups.isEmpty { Divider() }
+      Text("Downloaded lists — checked after the rules above, in this order").font(.caption.weight(.semibold)).foregroundStyle(AppPalette.secondary)
+      ForEach(Array(runs.enumerated()), id: \.offset) { _, run in
+        let ringed = marked.flatMap { mark in run.urls.contains(mark.rule) && mark.action == run.action ? mark.rule : nil }
+        HStack(alignment: .top, spacing: 8) {
+          RuleTag(action: run.action).frame(width: tagWidth, alignment: .leading).padding(.top, 2)
+          FlowLayout(spacing: 5, lineSpacing: 5) {
+            ForEach(run.urls, id: \.self) { url in
+              RuleChipView(chip: RuleChip(rule: url, name: RoutingWords.managedList(url), detail: nil, overlap: nil),
+                           ring: url == ringed, dim: ringed != nil && url != ringed)
+            }
+          }
+        }
+        .opacity(marked != nil && ringed == nil ? routingDimmed : 1)
+      }
+    }
+    // How a name meets the network lists matters only when there are any.
+    if let note = overview.networkNote {
+      Text(RoutingWords.networkNote(note)).font(.caption).foregroundStyle(AppPalette.secondary)
+        .opacity(marked != nil ? routingDimmed : 1).accessibilityIdentifier("routing.networkNote")
+    }
+  }
+
+  /// Runs of downloaded lists that go the same way, in the profile's order.
+  private func managedRuns(_ managed: [ManagedListView]) -> [(action: RuleAction, urls: [String])] {
+    var runs: [(action: RuleAction, urls: [String])] = []
+    for list in managed {
+      if let last = runs.indices.last, runs[last].action == list.action { runs[last].urls.append(list.url) }
+      else { runs.append((list.action, [list.url])) }
+    }
+    return runs
+  }
+
+  private var otherStep: some View {
+    RoutingStep(number: 3, title: String(localized: "Everything else"), stop: stopStep == 3, dim: stopStep != nil && stopStep != 3,
+                identifier: "routing.step.other") {
+      RuleTag(action: fallback)
+    } content: {
+      EmptyView()
+    }
+  }
+
+  // MARK: DNS
+
+  private var dnsFromProfile: Bool { model.settings.profileDNSMode != "default" }
+
+  private var dnsCard: some View {
+    let open: (() -> Void)? = if let active, dnsFromProfile, !model.busy { { editing = RoutingEditorTarget(profileID: active.id, section: "dns") } } else { nil }
+    return VStack(alignment: .leading, spacing: 8) {
+      Group {
+        if let open {
+          Button(action: open) {
+            HStack { Text("DNS").font(.subheadline.weight(.semibold)); Spacer(); Image(systemName: "chevron.right").font(.footnote.weight(.semibold)).foregroundStyle(AppPalette.secondary.opacity(0.6)) }
+              .contentShape(Rectangle())
+          }.buttonStyle(.plain).accessibilityIdentifier("routing.dns.open")
+        } else {
+          Text("DNS").font(.subheadline.weight(.semibold)).accessibilityAddTraits(.isHeader)
+        }
+      }
+      dnsContent
+    }
+    .padding(.horizontal, 12).padding(.vertical, 10)
+    .frame(maxWidth: .infinity, alignment: .leading)
+    .background(AppPalette.surface, in: RoundedRectangle(cornerRadius: 12))
+    .padding(.leading, 36)
+    .accessibilityElement(children: .contain).accessibilityIdentifier("routing.dns")
+  }
+
+  @ViewBuilder private var dnsContent: some View {
+    if !dnsFromProfile {
+      subtle(String(localized: "1.1.1.1, chosen in Settings → DNS."))
+    } else if let rules {
+      dnsRows(rules)
+    } else if overviewState == .loading {
+      ProgressView().frame(maxWidth: .infinity, alignment: .leading)
+    } else {
+      subtle(String(localized: "From the server’s configuration, else 1.1.1.1."))
+    }
+  }
+
+  private func dnsRow<Value: View>(_ label: String, @ViewBuilder value: () -> Value) -> some View {
+    HStack(alignment: .firstTextBaseline, spacing: 8) {
+      Text(label).font(.footnote).foregroundStyle(AppPalette.secondary).frame(width: 72, alignment: .leading)
+      VStack(alignment: .leading, spacing: 3) { value() }.font(.footnote).frame(maxWidth: .infinity, alignment: .leading)
+    }
+  }
+
+  @ViewBuilder private func dnsRows(_ overview: RoutingOverviewData) -> some View {
+    let dns = overview.dns
+    let names = (dns.second?.sites.map(RoutingWords.name) ?? []) + (dns.second?.lists.map(RoutingWords.managedList) ?? [])
+    dnsRow(String(localized: "Lookups")) {
+      ForEach(Array(dns.resolvers.enumerated()), id: \.offset) { index, resolver in
+        HStack(spacing: 6) {
+          Text(verbatim: resolver.type == "DoH" ? "\(resolver.host.isEmpty ? resolver.address : resolver.host) · DoH" : "\(resolver.address) · UDP")
+            .lineLimit(1).truncationMode(.middle)
+          if let route = resolver.route { RuleTag(action: route, compact: true) }
+        }
+        if index == 1 && dns.second?.answers == "sites" && !names.isEmpty {
+          Text(String(format: String(localized: "routing.dns.for %@", defaultValue: "For %@"), RoutingWords.join(names)))
+            .font(.caption).foregroundStyle(AppPalette.secondary)
+        }
+      }
+      if dns.resolvers.count > 1, names.isEmpty || dns.second?.answers != "sites" {
+        Text(dns.second?.answers == "none" ? String(localized: "Used for no site: its site list is empty") : String(localized: "Used when the first fails or takes over 2 s"))
+          .font(.caption).foregroundStyle(AppPalette.secondary)
+      }
+    }
+    if !dns.hosts.isEmpty {
+      dnsRow(String(localized: "Fixed")) {
+        Button { showHosts.toggle() } label: {
+          HStack(spacing: 2) { Text("\(dns.hosts.count) sites"); Image(systemName: showHosts ? "chevron.up" : "chevron.down").font(.caption2) }
+        }.buttonStyle(.plain).accessibilityIdentifier("routing.dns.hosts")
+        if showHosts {
+          ForEach(dns.hosts.prefix(8), id: \.name) { host in
+            HStack { Text(host.name).lineLimit(1); Spacer(); Text(host.address).foregroundStyle(AppPalette.secondary) }
+          }
+          if dns.hosts.count > 8 { Text("\(dns.hosts.count - 8) more names").font(.caption).foregroundStyle(AppPalette.secondary) }
+        }
+      }
+    }
+    dnsRow(String(localized: "Fake DNS")) {
+      Text(dns.fakeDns ? String(localized: "On") : String(localized: "Off"))
+      Text("Apps get stand-in addresses, so the rules always see the site's name.").font(.caption).foregroundStyle(AppPalette.secondary)
+    }
+  }
+
+  // MARK: Toolbar
+
+  @ToolbarContentBuilder private var toolbar: some ToolbarContent {
+    ToolbarItem(placement: .topBarTrailing) {
+      Button("Refresh routing data", systemImage: "arrow.clockwise") {
+        if let shown { model.launch { try await model.refreshAssets(shown) } }
+      }
+      .disabled(shown == nil || model.busy).accessibilityIdentifier("routing.refresh")
+    }
+    ToolbarItem(placement: .topBarTrailing) {
+      Menu {
+        if let shown {
+          Button("Edit routing and DNS", systemImage: "slider.horizontal.3") { editing = RoutingEditorTarget(profileID: shown.id, section: "rules") }
+          Button("Edit JSON", systemImage: "curlybraces") { sheet = RoutingSheet(kind: .json(shown)) }
+          Button("Profile details", systemImage: "info.circle") { details = shown.id }
+          Divider()
+          Button("Share routing profile", systemImage: "square.and.arrow.up") { share = SharedText(title: shown.name, text: shown.json) }
+          Button("Duplicate", systemImage: "doc.on.doc") {
+            expectingNew = true
+            model.launch { try await model.editRouting { _ = try $0.duplicate(id: shown.id) } }
+          }
+        }
+        Button("New profile", systemImage: "plus") { expectingNew = true; editing = RoutingEditorTarget(profileID: nil, section: "rules") }
+        if let shown {
+          if shown.owner != nil {
+            Divider()
+            Button("Reset to subscription version", systemImage: "arrow.uturn.backward") { resetting = true }
+          }
+          Divider()
+          Button("Delete", systemImage: "trash", role: .destructive) { deleting = true }
+        }
+      } label: {
+        Label(shown.map { String(localized: "Actions for \($0.name)") } ?? String(localized: "Routing"), systemImage: "ellipsis.circle")
+      }
+      .disabled(model.busy).accessibilityIdentifier("routing.actions")
+    }
+  }
+}
+
+/// The rules editor the Routing tab pushes: a profile, or a new one, opened on a tab.
+struct RoutingEditorTarget: Identifiable, Hashable {
+  let profileID: String?
+  let section: String
+  let id = UUID()
+}
+
+/// A sheet the Routing tab opens.
+struct RoutingSheet: Identifiable {
+  enum Kind { case json(RoutingProfile) }
+  let id = UUID()
+  let kind: Kind
+}

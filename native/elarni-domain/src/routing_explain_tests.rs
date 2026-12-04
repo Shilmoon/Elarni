@@ -1,0 +1,1808 @@
+//! Ported from the desktop app's test/rule_check_test.dart, and the parse, label, DNS, network
+//! route and describe cases of test/routing_overview_test.dart and
+//! test/routing_rules_editor_test.dart.
+
+use std::collections::HashMap;
+use std::net::IpAddr;
+use std::sync::Arc;
+use std::time::Instant;
+
+use serde_json::{Value, json};
+
+use crate::ffi::{
+    ELARNI_STATUS_INVALID_ARGUMENT, ELARNI_STATUS_OK, ELARNI_STATUS_PARSE_ERROR, ElarniBuffer,
+    ElarniStatus, elarni_buffer_free, elarni_handle_free, elarni_handle_new, elarni_request,
+};
+use crate::geodata::{
+    Addr, GeoEntries, GeoIndex, GeoListInfo, ListKind, Network, SiteEntry, SiteMatch,
+};
+use crate::geodata_tests::{TempDir, cidr, domain, file, ip, networks_file, site, sites_file};
+use crate::routing::DomainStrategy;
+use crate::routing_explain::{
+    CheckNote, ListState, NetworkRoutes, Overlap, ProfileLists, RoutingRules, RuleAction,
+    RuleGroup, RuleHit, RuleLabel, RuleMeaning, SecondAnswers, Target, check, check_route,
+    check_target, describe_rule, find_overlaps, is_inverted_rule, list_items, overview, rule_label,
+};
+
+use RuleAction::{Block, Direct, Proxy};
+
+fn rules(profile: &Value) -> RoutingRules {
+    RoutingRules::parse(&profile.to_string()).unwrap()
+}
+
+/// [profile] with [changes] over it.
+fn with(profile: &Value, changes: Value) -> Value {
+    let mut profile = profile.clone();
+    for (key, value) in changes.as_object().unwrap() {
+        profile[key] = value.clone();
+    }
+    profile
+}
+
+fn hit(action: RuleAction, rule: &str) -> RuleHit {
+    RuleHit::new(action, rule)
+}
+
+fn domains(names: &[&str]) -> GeoEntries {
+    GeoEntries::sites(
+        names
+            .iter()
+            .map(|name| SiteEntry::new(SiteMatch::Domain, name))
+            .collect(),
+    )
+}
+
+fn network(address: &str, prefix: u32) -> Network {
+    Network {
+        address: Addr::raw(address.parse().unwrap()),
+        prefix,
+    }
+}
+
+/// Lists by kind and code; a code it does not have is unread.
+struct Lists(HashMap<(ListKind, String), Arc<GeoEntries>>);
+
+impl Lists {
+    fn new(lists: Vec<(ListKind, &str, GeoEntries)>) -> Self {
+        Self(
+            lists
+                .into_iter()
+                .map(|(kind, code, entries)| ((kind, code.to_owned()), Arc::new(entries)))
+                .collect(),
+        )
+    }
+
+    fn get(&self, kind: ListKind, code: &str) -> Option<Arc<GeoEntries>> {
+        self.0.get(&(kind, code.to_owned())).cloned()
+    }
+}
+
+/// youtube.com and youtube.ru, Yandex's 77.88.0.0/18, and a read file without "missing".
+fn fixture_lists() -> Lists {
+    Lists::new(vec![
+        (
+            ListKind::Sites,
+            "youtube",
+            domains(&["youtube.com", "youtube.ru"]),
+        ),
+        (
+            ListKind::Networks,
+            "ru",
+            GeoEntries::networks(vec![network("77.88.0.0", 18)]),
+        ),
+        // Read, but the file has no such list.
+        (ListKind::Sites, "missing", GeoEntries::empty()),
+    ])
+}
+
+fn profile() -> Value {
+    json!({
+        "RouteOrder": "block-direct-proxy",
+        "BlockSites": ["geosite:unread", "keyword:tracker"],
+        "DirectSites": ["domain:ru", "lkfl2.nalog.ru", "geosite:missing"],
+        "DirectIp": ["geoip:ru", "192.0.2.0/24"],
+        "ProxySites": ["geosite:youtube", "full:example.com", r"regexp:^cdn\d+\."],
+        "ProxyIp": ["!198.51.100.0/24"],
+    })
+}
+
+fn run(input: &str, rules: &RoutingRules, lists: &Lists) -> crate::routing_explain::RuleCheck {
+    check_route(input, rules, &|kind, code| lists.get(kind, code)).unwrap()
+}
+
+fn address(text: &str) -> IpAddr {
+    text.parse().unwrap()
+}
+
+// rule_check_test.dart
+
+#[test]
+fn the_first_group_that_matches_decides_later_ones_are_named() {
+    let check = run("youtube.ru", &rules(&profile()), &fixture_lists());
+    assert_eq!(check.action, Direct);
+    assert_eq!(check.hit, Some(hit(Direct, "domain:ru")));
+    assert_eq!(check.also_match, [hit(Proxy, "geosite:youtube")]);
+    // Block's list is not read: it could still take the name.
+    assert_eq!(check.unchecked, ["geosite:unread"]);
+    assert_eq!(check.note, None);
+}
+
+#[test]
+fn each_kind_of_site_rule_matches_as_xray_reads_it() {
+    let rules = rules(&profile());
+    let lists = fixture_lists();
+    let rule = |name: &str| run(name, &rules, &lists).hit.map(|hit| hit.rule);
+    assert_eq!(rule("www.youtube.com").as_deref(), Some("geosite:youtube"));
+    assert_eq!(rule("example.com").as_deref(), Some("full:example.com"));
+    assert_eq!(rule("www.example.com"), None);
+    assert_eq!(
+        rule("cdn42.example.net").as_deref(),
+        Some(r"regexp:^cdn\d+\.")
+    );
+    assert_eq!(
+        rule("ads.tracker.example").as_deref(),
+        Some("keyword:tracker")
+    );
+    // A rule without a prefix matches any name that contains it.
+    assert_eq!(
+        rule("lkfl2.nalog.ru.example.net").as_deref(),
+        Some("lkfl2.nalog.ru")
+    );
+    // A Happ suffix rule, domain:.ru, is the same as domain:ru.
+    let happ = self::rules(&json!({"DirectSites": ["domain:.ru"]}));
+    assert_eq!(
+        run("mail.ru", &happ, &lists).hit,
+        Some(hit(Direct, "domain:.ru"))
+    );
+    assert_eq!(run("ru.com", &happ, &lists).hit, None);
+}
+
+#[test]
+fn an_address_matches_only_network_rules() {
+    let rules = rules(&profile());
+    let lists = fixture_lists();
+    let check = |address: &str| run(address, &rules, &lists);
+    assert_eq!(check("77.88.8.8").hit, Some(hit(Direct, "geoip:ru")));
+    assert_eq!(
+        check("192.0.2.9").hit.map(|hit| hit.rule).as_deref(),
+        Some("192.0.2.0/24")
+    );
+    // !198.51.100.0/24 takes every address outside that network.
+    assert_eq!(
+        check("203.0.113.1").hit,
+        Some(hit(Proxy, "!198.51.100.0/24"))
+    );
+    assert_eq!(check("198.51.100.1").hit, None);
+    assert_eq!(check("198.51.100.1").action, Proxy);
+    // Site lists are not read for an address.
+    assert!(check("77.88.8.8").unchecked.is_empty());
+}
+
+#[test]
+fn what_no_rule_takes_goes_where_everything_else_goes() {
+    let lists = fixture_lists();
+    let direct = rules(&with(&profile(), json!({"GlobalProxy": "false"})));
+    let check = run("example.org", &direct, &lists);
+    assert_eq!(check.hit, None);
+    assert_eq!(check.action, Direct);
+    // Network rules exist: the resolved address is checked next.
+    assert_eq!(check.note, Some(CheckNote::AddressNext));
+    let as_is = rules(&with(&profile(), json!({"DomainStrategy": "AsIs"})));
+    assert_eq!(run("example.org", &as_is, &lists).note, None);
+}
+
+#[test]
+fn on_demand_a_network_rule_before_the_match_is_checked_first() {
+    let on_demand = rules(&json!({
+        "RouteOrder": "direct-proxy-block",
+        "DirectIp": ["geoip:ru"],
+        "ProxySites": ["geosite:youtube"],
+        "DomainStrategy": "IPOnDemand",
+    }));
+    assert_eq!(
+        run("youtube.com", &on_demand, &fixture_lists()).note,
+        Some(CheckNote::AddressFirst)
+    );
+}
+
+#[test]
+fn downloaded_domain_lists_come_after_every_rule_unchecked() {
+    // The crate's decoder needs each source's id, which the Dart test leaves out.
+    let managed = rules(&json!({
+        "RouteOrder": "block-proxy-direct",
+        "ManagedSources": [{
+            "id": "block",
+            "url": "https://lists.example/block.txt",
+            "destination": "block",
+            "matchMode": "subdomains",
+        }],
+        "ProxySites": ["geosite:youtube"],
+    }));
+    let lists = fixture_lists();
+    // The core checks the Block list after the Proxy rule: the rule decides.
+    let rule = run("youtube.com", &managed, &lists);
+    assert_eq!(rule.action, Proxy);
+    assert!(rule.unchecked.is_empty());
+    // What no rule takes may be in the list, which only the core reads.
+    assert_eq!(
+        run("example.org", &managed, &lists).unchecked,
+        ["https://lists.example/block.txt"]
+    );
+}
+
+#[test]
+fn unread_rule_in_a_matching_group_does_not_mark_check_unchecked() {
+    let lists = fixture_lists();
+    let same_group = rules(&json!({
+        "RouteOrder": "block-direct-proxy",
+        "BlockSites": ["geosite:unread", "domain:example.com"],
+        "BlockIp": ["ext:custom.dat:foo", "192.0.2.0/24"],
+    }));
+    let site_hit = run("example.com", &same_group, &lists);
+    assert_eq!(site_hit.action, Block);
+    assert_eq!(site_hit.hit, Some(hit(Block, "domain:example.com")));
+    assert!(site_hit.unchecked.is_empty());
+    let ip_hit = run("192.0.2.1", &same_group, &lists);
+    assert_eq!(ip_hit.action, Block);
+    assert_eq!(ip_hit.hit, Some(hit(Block, "192.0.2.0/24")));
+    assert!(ip_hit.unchecked.is_empty());
+}
+
+fn name(text: &str) -> Option<Target> {
+    Some(Target::Name(text.to_owned()))
+}
+
+fn at(text: &str) -> Option<Target> {
+    Some(Target::Address(address(text)))
+}
+
+#[test]
+fn a_pasted_link_or_address_is_checked_as_a_connection_names_it() {
+    assert_eq!(
+        check_target("https://WWW.Example.com:8443/path?q"),
+        name("www.example.com")
+    );
+    assert_eq!(check_target("example.com:443"), name("example.com"));
+    assert_eq!(check_target("example.com."), name("example.com"));
+    assert_eq!(check_target("[2001:db8::1]"), at("2001:db8::1"));
+    assert_eq!(check_target("two words"), None);
+    assert_eq!(check_target("  "), None);
+}
+
+#[test]
+fn an_address_with_a_port_is_still_an_address() {
+    assert_eq!(check_target("192.0.2.1:443"), at("192.0.2.1"));
+    assert_eq!(check_target("[2001:db8::1]:443"), at("2001:db8::1"));
+    assert_eq!(
+        check_target("https://[2001:db8::1]:8443/path"),
+        at("2001:db8::1")
+    );
+    assert_eq!(check_target("2001:db8::1"), at("2001:db8::1"));
+    assert_eq!(check_target("http://192.0.2.1./x"), at("192.0.2.1"));
+    assert_eq!(check_target("tcp://Example.com:25"), name("example.com"));
+    // Brackets hold an IPv6 address only; a port is digits.
+    assert_eq!(check_target("[example.com]:443"), None);
+    assert_eq!(check_target("example.com:http"), None);
+    let blocked = rules(&json!({"BlockIp": ["192.0.2.0/24"]}));
+    assert_eq!(
+        run("192.0.2.1:443", &blocked, &fixture_lists()).hit,
+        Some(hit(Block, "192.0.2.0/24"))
+    );
+}
+
+#[test]
+fn names_and_site_rules_compare_in_the_wire_form_as_the_core_does() {
+    // RFC 3492 sample strings, as each label goes on the wire.
+    assert_eq!(
+        check_target("www.пример.РФ"),
+        name("www.xn--e1afmkfd.xn--p1ai")
+    );
+    assert_eq!(
+        check_target("Bücher.example"),
+        name("xn--bcher-kva.example")
+    );
+    assert_eq!(check_target("münchen.de."), name("xn--mnchen-3ya.de"));
+    assert_eq!(
+        check_target("他们为什么不说中文.example"),
+        name("xn--ihqwcrb4cv8a8dqg056pqjye.example")
+    );
+    let idn = rules(&json!({
+        "RouteOrder": "block-direct-proxy",
+        "BlockSites": ["full:Пример.рф"],
+        "DirectSites": ["domain:.рф", "keyword:испытание"],
+        "ProxySites": ["bücher"],
+    }));
+    let lists = fixture_lists();
+    assert_eq!(
+        run("xn--e1afmkfd.xn--p1ai", &idn, &lists).hit,
+        Some(hit(Block, "full:Пример.рф"))
+    );
+    assert_eq!(
+        run("www.xn--p1ai", &idn, &lists).hit,
+        Some(hit(Direct, "domain:.рф"))
+    );
+    assert_eq!(
+        run("испытание.com", &idn, &lists).hit,
+        Some(hit(Direct, "keyword:испытание"))
+    );
+    assert_eq!(
+        run("xn--bcher-kva.example", &idn, &lists).hit,
+        Some(hit(Proxy, "bücher"))
+    );
+}
+
+#[test]
+fn a_rules_inverted_networks_exclude_their_union_per_family() {
+    let excluded = rules(&json!({
+        "RouteOrder": "block-direct-proxy",
+        "BlockIp": ["!10.0.0.0/8", "!192.168.0.0/16"],
+        "GlobalProxy": "false",
+    }));
+    let lists = fixture_lists();
+    let first = |address: &str| run(address, &excluded, &lists).hit;
+    assert_eq!(first("10.1.1.1"), None);
+    assert_eq!(first("192.168.1.1"), None);
+    assert_eq!(first("8.8.8.8"), Some(hit(Block, "!10.0.0.0/8")));
+    // The rule holds no IPv6 network: an IPv6 address is outside it.
+    assert_eq!(first("2001:db8::1"), None);
+    // geoip:!ru and !geoip:ru are geoip:ru inverted, and two inverted lists exclude both.
+    let mut with_cn = fixture_lists();
+    with_cn.0.insert(
+        (ListKind::Networks, "cn".to_owned()),
+        Arc::new(GeoEntries::networks(vec![network("1.0.0.0", 8)])),
+    );
+    for rule in ["geoip:!ru", "!geoip:ru"] {
+        let outside = rules(&json!({"ProxyIp": [rule], "GlobalProxy": "false"}));
+        assert_eq!(
+            run("8.8.8.8", &outside, &with_cn)
+                .hit
+                .map(|hit| hit.rule)
+                .as_deref(),
+            Some(rule)
+        );
+        assert_eq!(run("77.88.8.8", &outside, &with_cn).hit, None);
+        assert_eq!(run("2001:db8::1", &outside, &with_cn).hit, None);
+    }
+    let both = rules(&json!({"ProxyIp": ["geoip:!ru", "geoip:!cn"], "GlobalProxy": "false"}));
+    assert_eq!(run("1.1.1.1", &both, &with_cn).hit, None);
+    assert_eq!(run("77.88.8.8", &both, &with_cn).hit, None);
+    assert_eq!(
+        run("8.8.8.8", &both, &with_cn)
+            .hit
+            .map(|hit| hit.rule)
+            .as_deref(),
+        Some("geoip:!ru")
+    );
+    // An IPv4-mapped address is matched as the IPv4 address it holds.
+    assert_eq!(run("::ffff:192.168.1.1", &excluded, &lists).hit, None);
+}
+
+fn overlap_lists() -> Lists {
+    Lists::new(vec![
+        (
+            ListKind::Sites,
+            "video",
+            GeoEntries::sites(vec![
+                SiteEntry::new(SiteMatch::Domain, "video.com"),
+                SiteEntry::new(SiteMatch::Domain, "video.ru"),
+                SiteEntry::new(SiteMatch::Full, "cdn.video.ru"),
+                SiteEntry::new(SiteMatch::Domain, "mail.org"),
+            ]),
+        ),
+        (
+            ListKind::Sites,
+            "ruonly",
+            GeoEntries::sites(vec![
+                SiteEntry::new(SiteMatch::Domain, "shop.ru"),
+                SiteEntry::new(SiteMatch::Regex, r"^x\d+\.ru$"),
+            ]),
+        ),
+        (
+            ListKind::Networks,
+            "ru",
+            GeoEntries::networks(vec![network("77.88.0.0", 18)]),
+        ),
+    ])
+}
+
+fn overlapping() -> Value {
+    json!({
+        "RouteOrder": "block-direct-proxy",
+        "BlockSites": ["full:mail.org"],
+        "DirectSites": ["domain:ru"],
+        "DirectIp": ["geoip:ru"],
+        "ProxySites": [
+            "geosite:video",
+            "full:news.ru",
+            "domain:example.com",
+            "geosite:ruonly",
+        ],
+        "ProxyIp": ["77.88.8.0/24", "77.0.0.0/8", "!77.88.0.0/18"],
+    })
+}
+
+fn overlaps(rules: &RoutingRules, lists: &Lists) -> Option<HashMap<RuleHit, Overlap>> {
+    find_overlaps(rules, &|kind, code| lists.get(kind, code))
+        .map(|found| found.into_iter().collect())
+}
+
+fn items(overlap: &Overlap) -> Vec<&str> {
+    overlap
+        .examples
+        .iter()
+        .map(|example| example.item.as_str())
+        .collect()
+}
+
+#[test]
+fn a_later_rule_whose_sites_an_earlier_group_takes_is_found() {
+    let found = overlaps(&rules(&overlapping()), &overlap_lists()).unwrap();
+    let video = &found[&hit(Proxy, "geosite:video")];
+    // video.ru and cdn.video.ru go Direct first; video.com does not. Block takes mail.org by
+    // its own name, not the names under it: the name counts, the site is not taken whole.
+    assert_eq!(video.taken, 3);
+    assert_eq!(video.whole, 2);
+    assert_eq!(video.checked, 4);
+    assert!(!video.never());
+    assert_eq!(items(video), ["video.ru", "cdn.video.ru", "mail.org"]);
+    assert_eq!(video.examples[2].hit, hit(Block, "full:mail.org"));
+    assert_eq!(video.examples[0].hit, hit(Direct, "domain:ru"));
+    assert!(!found.contains_key(&hit(Proxy, "domain:example.com")));
+}
+
+#[test]
+fn a_rule_an_earlier_group_takes_whole_never_applies() {
+    let found = overlaps(&rules(&overlapping()), &overlap_lists()).unwrap();
+    assert!(found[&hit(Proxy, "full:news.ru")].never());
+    // Its pattern cannot be listed, so the list may still take a name.
+    let ru_only = &found[&hit(Proxy, "geosite:ruonly")];
+    assert_eq!(
+        (ru_only.taken, ru_only.complete, ru_only.never()),
+        (1, false, false)
+    );
+}
+
+#[test]
+fn a_network_is_taken_only_when_an_earlier_one_holds_all_of_it() {
+    let found = overlaps(&rules(&overlapping()), &overlap_lists()).unwrap();
+    let inside = &found[&hit(Proxy, "77.88.8.0/24")];
+    assert!(inside.never());
+    assert_eq!(items(inside), ["77.88.8.0/24"]);
+    assert_eq!(inside.examples[0].hit, hit(Direct, "geoip:ru"));
+    // 77.0.0.0/8 holds geoip:ru, not the other way round: only that part goes elsewhere. An
+    // inverted rule cannot be listed.
+    assert_eq!(found.keys().filter(|key| key.action == Proxy).count(), 5);
+    let wider = &found[&hit(Proxy, "77.0.0.0/8")];
+    assert_eq!((wider.taken, wider.whole, wider.never()), (1, 0, false));
+    assert_eq!(items(wider), ["77.88.0.0/18"]);
+    assert_eq!(wider.examples[0].hit, hit(Direct, "geoip:ru"));
+    assert!(!found.contains_key(&hit(Proxy, "!77.88.0.0/18")));
+}
+
+#[test]
+fn never_applies_only_when_earlier_rules_cover_all_of_it() {
+    let found = overlaps(
+        &rules(&json!({
+            "RouteOrder": "block-direct-proxy",
+            "BlockSites": ["full:example.com", "full:www.example.com"],
+            "BlockIp": ["192.0.2.0/32", "192.0.2.255/32", "198.51.100.0/25"],
+            "DirectSites": ["keyword:tracker"],
+            "DirectIp": ["198.51.100.128/25"],
+            "ProxySites": ["domain:example.com", "domain:ads.tracker.net"],
+            "ProxyIp": ["192.0.2.0/24", "198.51.100.0/24"],
+        })),
+        &overlap_lists(),
+    )
+    .unwrap();
+    // api.example.com still goes Proxy.
+    let site = &found[&hit(Proxy, "domain:example.com")];
+    assert!(!site.never());
+    assert_eq!(items(site), ["example.com", "www.example.com"]);
+    assert_eq!(site.taken, 2);
+    // Every name under ads.tracker.net holds "tracker".
+    assert!(found[&hit(Proxy, "domain:ads.tracker.net")].never());
+    // 192.0.2.1 to .254 still go Proxy.
+    let network = &found[&hit(Proxy, "192.0.2.0/24")];
+    assert!(!network.never());
+    assert_eq!(items(network), ["192.0.2.0/32", "192.0.2.255/32"]);
+    // Two halves in two groups cover the whole network.
+    let halves = &found[&hit(Proxy, "198.51.100.0/24")];
+    assert!(halves.never());
+    assert_eq!(halves.examples.len(), 1);
+    assert_eq!(halves.examples[0].hit, hit(Block, "198.51.100.0/25"));
+}
+
+#[test]
+fn inverted_earlier_networks_take_only_what_is_outside_them_all() {
+    let found = overlaps(
+        &rules(&json!({
+            "RouteOrder": "block-direct-proxy",
+            "BlockIp": ["!10.0.0.0/8", "!192.168.0.0/16"],
+            "DirectIp": ["10.1.0.0/16", "2001:db8::/32", "8.8.8.0/24"],
+        })),
+        &overlap_lists(),
+    )
+    .unwrap();
+    assert!(!found.contains_key(&hit(Direct, "10.1.0.0/16")));
+    assert!(!found.contains_key(&hit(Direct, "2001:db8::/32")));
+    let outside = &found[&hit(Direct, "8.8.8.0/24")];
+    assert!(outside.never());
+    assert_eq!(outside.examples.len(), 1);
+    assert_eq!(outside.examples[0].hit.rule, "!10.0.0.0/8");
+}
+
+#[test]
+fn the_first_group_is_never_taken_and_an_unread_list_waits() {
+    let lists = overlap_lists();
+    let found = overlaps(&rules(&overlapping()), &lists).unwrap();
+    assert!(!found.keys().any(|key| key.action == Block));
+    let unread = with(&overlapping(), json!({"BlockSites": ["geosite:unread"]}));
+    assert!(overlaps(&rules(&unread), &lists).is_none());
+}
+
+#[test]
+fn a_range_that_is_no_network_shows_its_bounds() {
+    let found = overlaps(
+        &rules(&json!({
+            "RouteOrder": "block-direct-proxy",
+            "BlockIp": ["192.0.2.1/32", "192.0.2.2/31"],
+            "DirectIp": ["192.0.2.0/24"],
+        })),
+        &overlap_lists(),
+    )
+    .unwrap();
+    let taken = &found[&hit(Direct, "192.0.2.0/24")];
+    assert_eq!(items(taken), ["192.0.2.1/32", "192.0.2.2/31"]);
+    let joined = overlaps(
+        &rules(&json!({
+            "RouteOrder": "block-direct-proxy",
+            "BlockIp": ["192.0.2.1/32", "192.0.2.2/31", "192.0.2.4/32"],
+            "DirectIp": ["192.0.2.0/24"],
+        })),
+        &overlap_lists(),
+    )
+    .unwrap();
+    // Runs of different rules stay apart; a run inside one rule that is no network shows its
+    // bounds.
+    assert_eq!(
+        items(&joined[&hit(Direct, "192.0.2.0/24")]),
+        ["192.0.2.1/32", "192.0.2.2/31", "192.0.2.4/32"]
+    );
+    let list = Lists::new(vec![(
+        ListKind::Networks,
+        "odd",
+        GeoEntries::networks(vec![network("192.0.2.1", 32), network("192.0.2.2", 31)]),
+    )]);
+    let odd = overlaps(
+        &rules(&json!({
+            "RouteOrder": "block-direct-proxy",
+            "BlockIp": ["geoip:odd"],
+            "DirectIp": ["192.0.2.0/24"],
+        })),
+        &list,
+    )
+    .unwrap();
+    assert_eq!(
+        items(&odd[&hit(Direct, "192.0.2.0/24")]),
+        ["192.0.2.1–192.0.2.3"]
+    );
+}
+
+#[test]
+fn overlaps_of_two_ten_thousand_rule_groups_are_fast() {
+    // Two lanes of unrelated and overlapping exact rules: 5,000 sites and 5,000 networks each.
+    let mut groups = Vec::new();
+    for (action, shift) in [(Direct, 0u32), (Proxy, 2_500)] {
+        let mut sites = Vec::new();
+        let mut ips = Vec::new();
+        for i in 0..5_000u32 {
+            let n = i + shift;
+            sites.push(if n % 2 == 0 {
+                format!("domain:site{n}.example")
+            } else {
+                format!("full:www.site{n}.example")
+            });
+            ips.push(format!(
+                "{}.{}.{}.0/24",
+                10 + (n >> 16),
+                (n >> 8) & 0xff,
+                n & 0xff
+            ));
+        }
+        groups.push(RuleGroup { action, sites, ips });
+    }
+    let rules = RoutingRules {
+        groups,
+        ..RoutingRules::empty()
+    };
+    let lists = Lists::new(Vec::new());
+    let started = Instant::now();
+    let found = find_overlaps(&rules, &|kind, code| lists.get(kind, code)).unwrap();
+    let elapsed = started.elapsed();
+    println!("overlaps of 2x10,000 rules: {elapsed:?}");
+    // The second half of each kind in Proxy is taken: 2,500 sites and 2,500 networks.
+    assert_eq!(found.len(), 5_000);
+    assert!(
+        found
+            .iter()
+            .all(|(key, overlap)| key.action == Proxy && overlap.never())
+    );
+    // Generous for an unoptimized build on a loaded machine; the release figure is reported.
+    assert!(elapsed.as_secs_f64() < 5.0, "{elapsed:?}");
+}
+
+#[test]
+fn is_inverted_rule_reads_each_negation() {
+    assert!(is_inverted_rule("!geoip:ru"));
+    assert!(is_inverted_rule("geoip:!ru"));
+    assert!(!is_inverted_rule("!geoip:!ru"));
+    assert!(is_inverted_rule("ext:custom.dat:!ru"));
+    assert!(!is_inverted_rule("!!192.0.2.0/24"));
+    assert!(!is_inverted_rule("geoip:ru"));
+    // A file name that changes length in lower case still leaves the code where it was.
+    assert!(is_inverted_rule("ext:İİ.dat:!ru"));
+}
+
+// routing_overview_test.dart and routing_rules_editor_test.dart
+
+/// Read lists of the sizes [counts] gives ("geoip:direct": 36529), with [examples].
+fn sized(counts: &[(&str, usize)], examples: &[(&str, &[&str])]) -> (GeoIndex, GeoIndex) {
+    let of = |prefix: &str| {
+        counts
+            .iter()
+            .filter_map(|(key, count)| {
+                let code = key.strip_prefix(prefix)?;
+                Some(GeoListInfo {
+                    code: code.to_owned(),
+                    count: *count,
+                    examples: examples
+                        .iter()
+                        .find(|(rule, _)| rule == key)
+                        .map(|(_, examples)| examples.iter().map(|e| (*e).to_owned()).collect())
+                        .unwrap_or_default(),
+                    offset: 0,
+                    length: 0,
+                })
+            })
+            .collect()
+    };
+    (
+        GeoIndex::new("geosite.dat", ListKind::Sites, of("geosite:")),
+        GeoIndex::new("geoip.dat", ListKind::Networks, of("geoip:")),
+    )
+}
+
+/// geoip:direct holds Yandex's 77.88.0.0/18; geosite:youtube holds youtube.com and youtube.ru;
+/// every other list of the index is empty.
+fn overview_lists(counts: &[(&str, usize)]) -> ProfileLists<'static> {
+    let (sites, networks) = sized(counts, &[]);
+    let codes: Vec<(ListKind, String)> = sites
+        .lists()
+        .map(|(code, _)| (ListKind::Sites, code.to_owned()))
+        .chain(
+            networks
+                .lists()
+                .map(|(code, _)| (ListKind::Networks, code.to_owned())),
+        )
+        .collect();
+    let entries = codes
+        .iter()
+        .map(|(kind, code)| {
+            let list = match (kind, code.as_str()) {
+                (ListKind::Sites, "youtube") => domains(&["youtube.com", "youtube.ru"]),
+                (ListKind::Networks, "direct") => {
+                    GeoEntries::networks(vec![network("77.88.0.0", 18)])
+                }
+                _ => GeoEntries::empty(),
+            };
+            (*kind, code.as_str(), list)
+        })
+        .collect();
+    ProfileLists::memory(Some(sites), Some(networks), entries)
+}
+
+// The profile a user sent: roscomvpn lists, block first, the rest to the VPN.
+fn roscom() -> Value {
+    json!({
+        "Name": "roscomVPN + NL",
+        "RouteOrder": "block-direct-proxy",
+        "GlobalProxy": "true",
+        "BlockSites": ["geosite:win-spy", "geosite:torrent", "geosite:category-ads"],
+        "BlockIp": [],
+        "DirectSites": [
+            "lkfl2.nalog.ru",
+            "lknpd.nalog.ru",
+            "domain:ru",
+            "geosite:category-ru",
+            "geosite:whitelist",
+            "geosite:private",
+        ],
+        "DirectIp": ["203.0.113.7", "geoip:private", "geoip:direct"],
+        "ProxySites": [
+            "geosite:youtube",
+            "geosite:telegram",
+            "tiktok.com",
+            "tiktokv.com",
+            "tiktokcdn.com",
+            "musical.ly",
+        ],
+        "ProxyIp": [],
+        "DnsHosts": {"lkfl2.nalog.ru": "198.51.100.5"},
+        "RemoteDNSType": "DoH",
+        "RemoteDNSDomain": "https://8.8.8.8/dns-query",
+        "RemoteDNSIP": "8.8.8.8",
+        "DomesticDNSType": "DoH",
+        "DomesticDNSDomain": "https://77.88.8.8/dns-query",
+        "DomesticDNSIP": "77.88.8.8",
+        "FakeDNS": "true",
+        "DomainStrategy": "AsIs",
+        "Geositeurl": "https://cdn.jsdelivr.net/gh/hydraponique/roscomvpn-geosite/release/geosite.dat",
+        "Geoipurl": "https://cdn.jsdelivr.net/gh/hydraponique/roscomvpn-geoip/release/geoip.dat",
+    })
+}
+
+// The lists of the profile, read: what a check and the overlaps look in.
+const ROSCOM_LISTS: [(&str, usize); 10] = [
+    ("geosite:youtube", 177),
+    ("geosite:telegram", 26),
+    ("geosite:whitelist", 465),
+    ("geosite:category-ru", 60),
+    ("geosite:private", 130),
+    ("geosite:win-spy", 323),
+    ("geosite:torrent", 418),
+    ("geosite:category-ads", 2),
+    ("geoip:private", 27),
+    ("geoip:direct", 36529),
+];
+
+fn list(label: &str) -> RuleLabel {
+    RuleLabel::List(label.to_owned())
+}
+
+#[test]
+fn rule_groups_run_in_the_profile_order_each_list_by_name() {
+    let lists = overview_lists(&[("geosite:whitelist", 465), ("geoip:direct", 36529)]);
+    let shown = overview(&rules(&roscom()), &lists, true);
+    let actions: Vec<RuleAction> = shown.groups.iter().map(|group| group.action).collect();
+    assert_eq!(actions, [Block, Direct, Proxy]);
+    let labels = |index: usize| -> Vec<(RuleLabel, Option<usize>)> {
+        shown.groups[index]
+            .rules
+            .iter()
+            .map(|rule| {
+                (
+                    rule.label.clone(),
+                    rule.list.as_ref().and_then(|list| list.count),
+                )
+            })
+            .collect()
+    };
+    // A list shows its own name, what it holds and its size when known; only the rule's form,
+    // the local network and service names are worded.
+    assert_eq!(
+        labels(0),
+        [
+            (list("win-spy"), None),
+            (list("torrent"), None),
+            (list("category-ads"), None),
+        ]
+    );
+    assert_eq!(
+        labels(1),
+        [
+            (RuleLabel::Raw("lkfl2.nalog.ru".to_owned()), None),
+            (RuleLabel::Raw("lknpd.nalog.ru".to_owned()), None),
+            (RuleLabel::Tld("ru".to_owned()), None),
+            (list("category-ru"), None),
+            (list("whitelist"), Some(465)),
+            (RuleLabel::Private("private".to_owned()), None),
+            (RuleLabel::Raw("203.0.113.7".to_owned()), None),
+            (RuleLabel::Private("private".to_owned()), None),
+            (list("direct"), Some(36529)),
+        ]
+    );
+    assert_eq!(
+        labels(2)[..2],
+        [
+            (RuleLabel::Brand("YouTube".to_owned()), None),
+            (RuleLabel::Brand("Telegram".to_owned()), None),
+        ]
+    );
+    let direct = &shown.groups[1].rules;
+    assert_eq!(direct[5].list.as_ref().unwrap().kind, ListKind::Sites);
+    assert_eq!(direct[7].list.as_ref().unwrap().kind, ListKind::Networks);
+    // Unmatched traffic goes to the server.
+    assert!(shown.proxy_fallback);
+    // Network lists here match only connections made to an address.
+    assert_eq!(shown.network_note, Some(DomainStrategy::AsIs));
+    // The profile's DNS, in the order it is asked, and where each resolver's lookups go under
+    // the rules: 8.8.8.8 is in no list, 77.88.8.8 is in geoip:direct.
+    let dns = &shown.dns;
+    assert_eq!(dns.resolvers[0].host, "8.8.8.8");
+    assert_eq!(dns.resolvers[0].role, "remote");
+    assert_eq!(
+        (dns.resolvers[0].route, dns.resolvers[0].forced),
+        (Some(Proxy), false)
+    );
+    assert_eq!(dns.resolvers[1].host, "77.88.8.8");
+    assert_eq!(
+        (dns.resolvers[1].route, dns.resolvers[1].forced),
+        (Some(Direct), false)
+    );
+    assert_eq!(
+        dns.second.as_ref().unwrap().answers,
+        SecondAnswers::Fallback
+    );
+    assert_eq!(dns.hosts.len(), 1);
+    assert_eq!(
+        (dns.hosts[0].name.as_str(), dns.hosts[0].address.as_str()),
+        ("lkfl2.nalog.ru", "198.51.100.5")
+    );
+    assert!(dns.fake_dns);
+}
+
+#[test]
+fn the_dns_card_says_where_each_resolvers_lookups_go() {
+    let lists = overview_lists(&[("geoip:direct", 1)]);
+    let show = |dns: Value, udp: bool| {
+        let profile = with(
+            &json!({"DirectIp": ["geoip:direct"], "GlobalProxy": "false"}),
+            dns,
+        );
+        overview(&rules(&profile), &lists, udp)
+    };
+    let routes =
+        |shown: &crate::routing_explain::OverviewResponse| -> Vec<(Option<RuleAction>, bool)> {
+            shown
+                .dns
+                .resolvers
+                .iter()
+                .map(|resolver| (resolver.route, resolver.forced))
+                .collect()
+        };
+    // A first resolver over UDP always takes the server; the second follows the rules, and
+    // here no rule takes 8.8.4.4 and the rest goes direct.
+    let shown = show(
+        json!({
+            "RemoteDNSType": "DoU",
+            "RemoteDNSIP": "1.1.1.1",
+            "DomesticDNSType": "DoU",
+            "DomesticDNSIP": "8.8.4.4",
+        }),
+        true,
+    );
+    assert_eq!(shown.dns.resolvers[0].host, "1.1.1.1");
+    assert_eq!(format!("{:?}", shown.dns.resolvers[0].kind), "DoU");
+    assert_eq!(routes(&shown), [(Some(Proxy), true), (Some(Direct), false)]);
+    // An HTTP server carries no UDP: the first follows the rules too. The crate fills the
+    // missing second resolver with Happ's default, dns.google over DoH, which the server takes.
+    let shown = show(
+        json!({"RemoteDNSType": "DoU", "RemoteDNSIP": "1.1.1.1"}),
+        false,
+    );
+    assert_eq!(routes(&shown), [(Some(Direct), false), (Some(Proxy), true)]);
+    assert_eq!(shown.dns.resolvers[1].host, "dns.google");
+    // A resolver named by its host is reached through the server.
+    let shown = show(
+        json!({
+            "RemoteDNSType": "DoH",
+            "RemoteDNSDomain": "https://dns.google/dns-query",
+            "DomesticDNSType": "DoH",
+            "DomesticDNSDomain": "https://77.88.8.8/dns-query",
+            "DomesticDNSDomains": ["domain:ru"],
+            "FakeDNS": "false",
+        }),
+        true,
+    );
+    assert_eq!(shown.dns.resolvers[0].host, "dns.google");
+    assert_eq!(routes(&shown), [(Some(Proxy), true), (Some(Direct), false)]);
+    // The second answers its own names instead of standing in for the first.
+    let second = shown.dns.second.as_ref().unwrap();
+    assert_eq!(second.answers, SecondAnswers::Sites);
+    assert_eq!(second.sites[0].label, RuleLabel::Tld("ru".to_owned()));
+    // A site list set but empty leaves the second no site at all.
+    let shown = show(
+        json!({
+            "RemoteDNSType": "DoU",
+            "RemoteDNSIP": "1.1.1.1",
+            "DomesticDNSType": "DoU",
+            "DomesticDNSIP": "77.88.8.8",
+            "DomesticDNSDomains": [],
+        }),
+        true,
+    );
+    assert_eq!(
+        shown.dns.second.as_ref().unwrap().answers,
+        SecondAnswers::None
+    );
+    assert!(!shown.dns.fake_dns);
+    // Without network rules, how names meet them is not said.
+    assert_eq!(shown.network_note, Some(DomainStrategy::IPIfNonMatch));
+    let shown = show(json!({"DirectIp": [], "DirectSites": ["domain:ru"]}), true);
+    assert_eq!(shown.network_note, None);
+}
+
+#[test]
+fn a_dns_list_or_an_unread_list_leaves_the_route_untold_or_gives_sites() {
+    // A downloaded DNS list gives the second resolver its sites.
+    let profile = with(
+        &editor_profile(),
+        json!({"ManagedSources": [{
+            "id": "dns",
+            "url": "https://lists.example/dns.txt",
+            "destination": "dns",
+            "matchMode": "subdomains",
+        }]}),
+    );
+    let shown = overview(&rules(&profile), &editor_lists(), true);
+    let second = shown.dns.second.as_ref().unwrap();
+    assert_eq!(second.answers, SecondAnswers::Sites);
+    assert_eq!(second.lists, ["https://lists.example/dns.txt"]);
+    assert!(shown.managed.is_empty());
+    // A resolver whose address an unread list may hold has no route yet.
+    let unread = ProfileLists::memory(None, None, Vec::new());
+    let shown = overview(&rules(&editor_profile()), &unread, true);
+    assert_eq!(
+        (shown.dns.resolvers[1].route, shown.dns.resolvers[1].forced),
+        (None, false)
+    );
+    assert!(shown.overlaps.is_none());
+}
+
+#[test]
+fn country_codes_name_their_country_other_lists_their_code() {
+    let other = json!({
+        "DirectSites": ["geosite:twitch", "geosite:my-list"],
+        "DirectIp": ["geoip:ng", "geoip:RU", "geoip:direct", "geoip:zz"],
+        "GlobalProxy": "false",
+    });
+    let shown = overview(&rules(&other), &overview_lists(&[]), true);
+    let labels: Vec<RuleLabel> = shown.groups[0]
+        .rules
+        .iter()
+        .map(|rule| rule.label.clone())
+        .collect();
+    assert_eq!(
+        labels,
+        [
+            RuleLabel::Brand("Twitch".to_owned()),
+            list("my-list"),
+            RuleLabel::Country("NG".to_owned()),
+            RuleLabel::Country("RU".to_owned()),
+            list("direct"),
+            // Two letters that are no country stay as written.
+            list("zz"),
+        ]
+    );
+    // Without GlobalProxy unmatched traffic connects directly.
+    assert!(!shown.proxy_fallback);
+}
+
+#[test]
+fn rule_labels_follow_the_rules_form() {
+    assert_eq!(rule_label("domain:ru"), RuleLabel::Tld("ru".to_owned()));
+    assert_eq!(
+        rule_label("domain:example.com"),
+        RuleLabel::Site("example.com".to_owned())
+    );
+    assert_eq!(
+        rule_label("full:www.example.com"),
+        RuleLabel::Site("www.example.com".to_owned())
+    );
+    assert_eq!(
+        rule_label("geosite:google@cn"),
+        RuleLabel::List("google@cn".to_owned())
+    );
+    assert_eq!(
+        rule_label("keyword:ads"),
+        RuleLabel::Raw("keyword:ads".to_owned())
+    );
+    assert_eq!(
+        rule_label("GEOSITE:youtube"),
+        RuleLabel::Raw("GEOSITE:youtube".to_owned())
+    );
+}
+
+#[test]
+fn a_profile_without_a_route_order_runs_block_proxy_direct() {
+    let rules = rules(&json!({
+        "DirectSites": ["domain:ru"],
+        "ProxySites": ["geosite:youtube"],
+        "BlockSites": ["geosite:category-ads"],
+    }));
+    let actions: Vec<RuleAction> = rules.groups.iter().map(|group| group.action).collect();
+    assert_eq!(actions, [Block, Proxy, Direct]);
+    assert!(rules.proxy_fallback);
+    assert!(RoutingRules::parse("not json").is_err());
+}
+
+#[test]
+fn a_list_whose_sites_a_group_above_takes_is_marked() {
+    let lists = overview_lists(&ROSCOM_LISTS);
+    let shown = overview(&rules(&roscom()), &lists, true);
+    // Direct is checked before Proxy: All .ru sites takes youtube.ru.
+    let found = shown.overlaps.unwrap();
+    assert_eq!(found.len(), 1);
+    let youtube = &found[0];
+    assert_eq!(
+        (youtube.action, youtube.rule.as_str()),
+        (Proxy, "geosite:youtube")
+    );
+    assert_eq!(youtube.taken, 1);
+    assert_eq!(youtube.examples.len(), 1);
+    assert_eq!(
+        (
+            youtube.examples[0].item.as_str(),
+            youtube.examples[0].action,
+            youtube.examples[0].rule.as_str()
+        ),
+        ("youtube.ru", Direct, "domain:ru")
+    );
+}
+
+fn routes(excluded: &[&str]) -> NetworkRoutes {
+    NetworkRoutes {
+        included: vec!["0.0.0.0/0".to_owned(), "::/0".to_owned()],
+        excluded: excluded.iter().map(|route| (*route).to_owned()).collect(),
+        include_all: false,
+    }
+}
+
+#[test]
+fn a_checked_site_or_address_stops_where_the_rules_or_the_routes_say() {
+    let lists = overview_lists(&ROSCOM_LISTS);
+    let rules = rules(&roscom());
+    let shown = check(&rules, &lists, "youtube.ru", None);
+    assert_eq!(shown.hit, Some(hit(Direct, "domain:ru")));
+    assert_eq!(shown.also_match, [hit(Proxy, "geosite:youtube")]);
+    // A name no rule takes goes where everything else goes.
+    let shown = check(&rules, &lists, "example.org", None);
+    assert_eq!((shown.hit, shown.action), (None, Some(Proxy)));
+    // A checked single site is taken by its own rule.
+    assert_eq!(
+        check(&rules, &lists, "musical.ly", None).hit,
+        Some(hit(Proxy, "musical.ly"))
+    );
+    // An address the network routes leave out stops before the rules.
+    let routes = routes(&["192.168.0.0/16"]);
+    let shown = check(&rules, &lists, "192.168.1.10", Some(&routes));
+    assert!(shown.outside_vpn);
+    assert_eq!((shown.action, shown.hit), (None, None));
+    // The same address written as IPv4-mapped IPv6 travels as IPv4.
+    assert!(check(&rules, &lists, "[::ffff:192.168.1.10]", Some(&routes)).outside_vpn);
+    // An address inside the VPN goes on to the rules: geoip:direct has it.
+    let shown = check(&rules, &lists, "77.88.8.8", Some(&routes));
+    assert!(!shown.outside_vpn);
+    assert_eq!(shown.hit, Some(hit(Direct, "geoip:direct")));
+    // Text that names no site or address says so.
+    let shown = check(&rules, &lists, "bad site.com", Some(&routes));
+    assert_eq!((shown.target, shown.action), (None, None));
+    // Only some networks go into the VPN: others stay outside, unless every address goes in.
+    let some = NetworkRoutes {
+        included: vec!["10.0.0.0/8".to_owned()],
+        excluded: Vec::new(),
+        include_all: false,
+    };
+    assert!(check(&rules, &lists, "8.8.8.8", Some(&some)).outside_vpn);
+    assert!(!check(&rules, &lists, "10.1.2.3", Some(&some)).outside_vpn);
+    let all = NetworkRoutes {
+        include_all: true,
+        ..some
+    };
+    assert!(!check(&rules, &lists, "8.8.8.8", Some(&all)).outside_vpn);
+    // Names are not held against the routes.
+    assert!(!check(&rules, &lists, "example.org", Some(&routes)).outside_vpn);
+    // Without a profile no rule takes it and it goes to the server.
+    let none = check(&RoutingRules::empty(), &lists, "example.org", None);
+    assert_eq!((none.hit, none.action), (None, Some(Proxy)));
+}
+
+fn editor_profile() -> Value {
+    json!({
+        "Name": "Fixture",
+        "RemoteDNSType": "DoU",
+        "RemoteDNSIP": "1.1.1.1",
+        "DomesticDNSType": "DoU",
+        "DomesticDNSIP": "8.8.8.8",
+        "RouteOrder": "block-direct-proxy",
+        "BlockSites": ["geosite:win-spy"],
+        "DirectSites": ["domain:ru", "lkfl2.nalog.ru", "geosite:whitelist"],
+        "DirectIp": ["geoip:direct"],
+        "ProxySites": ["geosite:youtube"],
+    })
+}
+
+/// Lists as the editor's profile files would hold them.
+fn editor_lists() -> ProfileLists<'static> {
+    let info = |code: &str, count: usize, examples: &[&str]| GeoListInfo {
+        code: code.to_owned(),
+        count,
+        examples: examples.iter().map(|e| (*e).to_owned()).collect(),
+        offset: 0,
+        length: 0,
+    };
+    let sites = GeoIndex::new(
+        "/sites.dat",
+        ListKind::Sites,
+        vec![
+            info("WIN-SPY", 323, &["c.msn.com"]),
+            info("WHITELIST", 465, &["1c.ru", "hh.ru"]),
+            info("YOUTUBE", 177, &["yt.be", "youtu.be"]),
+            info("TWITCH", 40, &["twitch.tv"]),
+        ],
+    );
+    let networks = GeoIndex::new(
+        "/networks.dat",
+        ListKind::Networks,
+        vec![info("DIRECT", 36529, &["2.26.8.0/24"])],
+    );
+    ProfileLists::memory(
+        Some(sites),
+        Some(networks),
+        vec![
+            (
+                ListKind::Sites,
+                "youtube",
+                domains(&["youtube.com", "youtube.ru"]),
+            ),
+            (ListKind::Sites, "whitelist", domains(&["hh.ru"])),
+            (ListKind::Sites, "win-spy", domains(&["msn.com"])),
+            (ListKind::Sites, "twitch", domains(&["twitch.tv"])),
+            (
+                ListKind::Networks,
+                "direct",
+                GeoEntries::networks(vec![network("77.88.0.0", 18)]),
+            ),
+        ],
+    )
+}
+
+#[test]
+fn a_rule_says_what_it_matches() {
+    let lists = editor_lists();
+    assert_eq!(
+        describe_rule("geosite:whitelist", &lists),
+        RuleMeaning::List {
+            kind: ListKind::Sites,
+            code: "whitelist".to_owned(),
+            inverted: false,
+            state: ListState::Read,
+            count: Some(465),
+            examples: vec!["1c.ru".to_owned(), "hh.ru".to_owned()],
+        }
+    );
+    // A name without a prefix is turned into the site and its subdomains.
+    assert_eq!(
+        describe_rule("lkfl2.nalog.ru", &lists),
+        RuleMeaning::Plain {
+            text: "lkfl2.nalog.ru".to_owned(),
+            suggestion: Some("domain:lkfl2.nalog.ru".to_owned()),
+        }
+    );
+    assert_eq!(
+        describe_rule("geosite:nothing", &lists),
+        RuleMeaning::List {
+            kind: ListKind::Sites,
+            code: "nothing".to_owned(),
+            inverted: false,
+            state: ListState::Missing,
+            count: None,
+            examples: Vec::new(),
+        }
+    );
+}
+
+#[test]
+fn a_typed_rule_is_explained_then_added_where_it_belongs() {
+    let lists = editor_lists();
+    assert_eq!(
+        describe_rule("tiktok.com", &lists),
+        RuleMeaning::Plain {
+            text: "tiktok.com".to_owned(),
+            suggestion: Some("domain:tiktok.com".to_owned()),
+        }
+    );
+    assert_eq!(
+        describe_rule("domain:tiktok.com", &lists),
+        RuleMeaning::Domain {
+            domain: "tiktok.com".to_owned()
+        }
+    );
+    // Addresses join the network rules; a wrong one is refused.
+    assert_eq!(
+        describe_rule("192.0.2.1/33", &lists),
+        RuleMeaning::Network {
+            network: "192.0.2.1/33".to_owned(),
+            valid: false,
+        }
+    );
+    assert_eq!(
+        describe_rule("203.0.113.0/24", &lists),
+        RuleMeaning::Network {
+            network: "203.0.113.0/24".to_owned(),
+            valid: true,
+        }
+    );
+    assert_eq!(
+        describe_rule("203.0.113.7", &lists),
+        RuleMeaning::Address {
+            address: "203.0.113.7".to_owned(),
+            valid: true,
+        }
+    );
+    assert_eq!(
+        describe_rule("!203.0.113.0/24", &lists),
+        RuleMeaning::NotNetwork {
+            network: "203.0.113.0/24".to_owned(),
+            valid: true,
+        }
+    );
+    // A link becomes a downloaded list sending its sites to the group's way.
+    assert_eq!(
+        describe_rule("https://lists.example/games.txt", &lists),
+        RuleMeaning::ManagedList {
+            url: "https://lists.example/games.txt".to_owned(),
+            match_mode: "subdomains".to_owned(),
+        }
+    );
+    for (rule, meaning) in [
+        (
+            "domain:ru",
+            RuleMeaning::Tld {
+                tld: "ru".to_owned(),
+            },
+        ),
+        (
+            "domain:.рф",
+            RuleMeaning::Tld {
+                tld: "рф".to_owned(),
+            },
+        ),
+        (
+            "domain:.example.com",
+            RuleMeaning::Domain {
+                domain: "example.com".to_owned(),
+            },
+        ),
+        (
+            "full:example.com",
+            RuleMeaning::Full {
+                name: "example.com".to_owned(),
+            },
+        ),
+        (
+            "keyword:ads",
+            RuleMeaning::Keyword {
+                keyword: "ads".to_owned(),
+            },
+        ),
+        (
+            "regexp:^a$",
+            RuleMeaning::Regexp {
+                pattern: "^a$".to_owned(),
+            },
+        ),
+        (
+            "dotless:lan",
+            RuleMeaning::Dotless {
+                value: "lan".to_owned(),
+            },
+        ),
+        (
+            "ext:custom.dat:ru",
+            RuleMeaning::ExtFile {
+                file: "custom.dat".to_owned(),
+            },
+        ),
+        (
+            "!ext:custom.dat:ru",
+            RuleMeaning::ExtFile {
+                file: "custom.dat".to_owned(),
+            },
+        ),
+        // A list prefix without a code names no list: no suggestion either.
+        (
+            "geosite:",
+            RuleMeaning::Plain {
+                text: "geosite:".to_owned(),
+                suggestion: None,
+            },
+        ),
+    ] {
+        assert_eq!(describe_rule(rule, &lists), meaning, "{rule}");
+    }
+}
+
+#[test]
+fn a_bang_before_a_list_code_inverts_it_as_one_before_the_rule_does() {
+    let unread = ProfileLists::memory(None, None, Vec::new());
+    // Every address outside this list.
+    assert_eq!(
+        describe_rule("geoip:!ru", &unread),
+        RuleMeaning::List {
+            kind: ListKind::Networks,
+            code: "ru".to_owned(),
+            inverted: true,
+            state: ListState::Unread,
+            count: None,
+            examples: Vec::new(),
+        }
+    );
+}
+
+#[test]
+fn lists_are_picked_from_the_profiles_files() {
+    let picked = list_items(&editor_lists());
+    let sites = picked.sites.unwrap();
+    let rules: Vec<&str> = sites.iter().map(|item| item.rule.as_str()).collect();
+    assert_eq!(
+        rules,
+        [
+            "geosite:twitch",
+            "geosite:whitelist",
+            "geosite:win-spy",
+            "geosite:youtube"
+        ]
+    );
+    assert_eq!(sites[1].count, 465);
+    assert_eq!(sites[0].label, RuleLabel::Brand("Twitch".to_owned()));
+    let networks = picked.networks.unwrap();
+    assert_eq!(networks[0].rule, "geoip:direct");
+    let unread = list_items(&ProfileLists::memory(None, None, Vec::new()));
+    assert_eq!((unread.sites, unread.networks), (None, None));
+}
+
+#[test]
+fn the_check_follows_the_rules_as_edited() {
+    let lists = editor_lists();
+    let rules = rules(&editor_profile());
+    let shown = check(&rules, &lists, "youtube.ru", None);
+    assert_eq!(shown.hit, Some(hit(Direct, "domain:ru")));
+    assert_eq!(shown.also_match, [hit(Proxy, "geosite:youtube")]);
+    assert_eq!(
+        check(&rules, &lists, "77.88.8.8", None).hit,
+        Some(hit(Direct, "geoip:direct"))
+    );
+    let shown = check(&rules, &lists, "example.org", None);
+    assert_eq!(shown.hit, None);
+    assert_eq!(shown.note, Some(CheckNote::AddressNext));
+    // Moved to Proxy, .ru sites no longer go direct.
+    let moved = with(
+        &editor_profile(),
+        json!({
+            "DirectSites": ["lkfl2.nalog.ru", "geosite:whitelist"],
+            "ProxySites": ["geosite:youtube", "domain:ru"],
+        }),
+    );
+    assert_eq!(
+        check(&self::rules(&moved), &lists, "youtube.ru", None).hit,
+        Some(hit(Proxy, "geosite:youtube"))
+    );
+}
+
+#[test]
+fn the_dns_tab_says_where_each_resolvers_lookups_go() {
+    let lists = editor_lists();
+    let profile = with(&editor_profile(), json!({"DomesticDNSIP": "77.88.8.8"}));
+    let shown = overview(&rules(&profile), &lists, true);
+    // The first, over UDP, takes the server; the second's address is in a Direct list.
+    let routes: Vec<Option<RuleAction>> = shown
+        .dns
+        .resolvers
+        .iter()
+        .map(|resolver| resolver.route)
+        .collect();
+    assert_eq!(routes, [Some(Proxy), Some(Direct)]);
+    assert_eq!(
+        shown.dns.second.as_ref().unwrap().answers,
+        SecondAnswers::Fallback
+    );
+    // With no site yet, the core never asks it.
+    let empty = with(&profile, json!({"DomesticDNSDomains": []}));
+    assert_eq!(
+        overview(&rules(&empty), &lists, true)
+            .dns
+            .second
+            .unwrap()
+            .answers,
+        SecondAnswers::None
+    );
+    let some = with(
+        &profile,
+        json!({"DomesticDNSDomains": ["domain:ru", "geosite:whitelist"]}),
+    );
+    let second = overview(&rules(&some), &lists, true).dns.second.unwrap();
+    assert_eq!(second.answers, SecondAnswers::Sites);
+    assert_eq!(second.sites[0].label, RuleLabel::Tld("ru".to_owned()));
+    assert_eq!(second.sites[1].list.as_ref().unwrap().count, Some(465));
+}
+
+#[test]
+fn a_rule_whose_sites_a_group_above_takes_is_marked_until_it_goes() {
+    let lists = editor_lists();
+    let found = overview(&rules(&editor_profile()), &lists, true)
+        .overlaps
+        .unwrap();
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0].rule, "geosite:youtube");
+    assert_eq!(found[0].examples[0].item, "youtube.ru");
+    assert_eq!(found[0].examples[0].rule, "domain:ru");
+    // Without the rule above, nothing takes them first.
+    let without = with(
+        &editor_profile(),
+        json!({"DirectSites": ["lkfl2.nalog.ru", "geosite:whitelist"]}),
+    );
+    assert_eq!(
+        overview(&rules(&without), &lists, true).overlaps.unwrap(),
+        []
+    );
+}
+
+#[test]
+fn prefixes_are_read_as_the_core_reads_them() {
+    // Xray's rule parser and the compiler read rule prefixes in lower case only: an upper-case
+    // one is part of a plain rule, which a name never holds.
+    let lists = fixture_lists();
+    let upper = rules(&json!({"DirectSites": ["Domain:ru", "GEOSITE:youtube"]}));
+    assert_eq!(run("mail.ru", &upper, &lists).hit, None);
+    assert_eq!(run("youtube.com", &upper, &lists).hit, None);
+    assert!(run("youtube.com", &upper, &lists).unchecked.is_empty());
+}
+
+// The JSON operations.
+
+struct Handle(*mut crate::ffi::ElarniHandle);
+
+impl Handle {
+    fn new() -> Self {
+        Self(elarni_handle_new())
+    }
+
+    fn call(&self, operation: &str, payload: Value) -> (ElarniStatus, Value) {
+        let request =
+            json!({"schemaVersion": 1, "operation": operation, "payload": payload}).to_string();
+        let mut output = ElarniBuffer::default();
+        // The handle, the request bytes and the output buffer live for the call.
+        unsafe {
+            let status = elarni_request(self.0, request.as_ptr(), request.len(), &mut output);
+            let response = std::slice::from_raw_parts(output.data, output.len).to_vec();
+            elarni_buffer_free(output);
+            (status, serde_json::from_slice(&response).unwrap())
+        }
+    }
+}
+
+impl Drop for Handle {
+    fn drop(&mut self) {
+        unsafe { elarni_handle_free(self.0) }
+    }
+}
+
+/// Full geofiles on disk: geosite with youtube and google, geoip with ru and not-local.
+fn geofiles(directory: &TempDir) -> Value {
+    json!({
+        "sites": directory.write("r1/geosite.original.dat", &sites_file()),
+        "networks": directory.write("r1/geoip.original.dat", &networks_file()),
+    })
+}
+
+fn ffi_profile() -> String {
+    json!({
+        "RouteOrder": "block-direct-proxy",
+        "BlockSites": ["geosite:google@cn"],
+        "DirectSites": ["domain:ru"],
+        "DirectIp": ["geoip:ru"],
+        "ProxySites": ["geosite:youtube", "full:www.google.cn"],
+        "ProxyIp": ["203.0.113.0/25"],
+        "DnsHosts": {"Router.Lan": "192.168.1.1"},
+        "ManagedSources": [{
+            "id": "ads",
+            "url": "https://lists.example/ads.txt",
+            "destination": "block",
+            "matchMode": "subdomains",
+        }],
+    })
+    .to_string()
+}
+
+#[test]
+fn ffi_routing_overview_reports_groups_dns_and_overlaps() {
+    let directory = TempDir::new("ffi-overview");
+    let handle = Handle::new();
+    let (status, response) = handle.call(
+        "routingOverview",
+        json!({"profile": ffi_profile(), "files": geofiles(&directory)}),
+    );
+    assert_eq!(status, ELARNI_STATUS_OK, "{response}");
+    assert_eq!(response["schemaVersion"], 1);
+    assert_eq!(response["groups"][0]["action"], "block");
+    assert_eq!(
+        response["groups"][0]["rules"][0],
+        json!({
+            "text": "geosite:google@cn",
+            "field": "sites",
+            "label": {"kind": "list", "value": "google@cn"},
+            "list": {"kind": "sites", "code": "google", "count": 2},
+            "inverted": false,
+        })
+    );
+    assert_eq!(
+        response["groups"][1]["rules"][1]["label"],
+        json!({"kind": "country", "value": "RU"})
+    );
+    assert_eq!(response["groups"][1]["rules"][1]["field"], "ips");
+    assert_eq!(
+        response["managed"],
+        json!([{"action": "block", "url": "https://lists.example/ads.txt"}])
+    );
+    assert_eq!(response["proxyFallback"], true);
+    assert_eq!(response["domainStrategy"], "IPIfNonMatch");
+    assert_eq!(response["networkNote"], "IPIfNonMatch");
+    let dns = &response["dns"];
+    assert_eq!(dns["resolvers"][0]["role"], "remote");
+    assert_eq!(dns["resolvers"][0]["type"], "DoH");
+    assert_eq!(dns["resolvers"][0]["host"], "cloudflare-dns.com");
+    assert_eq!(dns["resolvers"][0]["route"], "proxy");
+    assert_eq!(dns["resolvers"][0]["forced"], true);
+    assert_eq!(dns["second"]["answers"], "fallback");
+    assert_eq!(
+        dns["hosts"],
+        json!([{"name": "router.lan", "address": "192.168.1.1"}])
+    );
+    assert_eq!(dns["fakeDns"], false);
+    // youtube.ru goes Direct first; www.google.cn goes Block first; 203.0.113.0/25 is in
+    // geoip:ru, which Direct checks first.
+    let overlaps = response["overlaps"].as_array().unwrap();
+    let rules: Vec<&str> = overlaps
+        .iter()
+        .map(|overlap| overlap["rule"].as_str().unwrap())
+        .collect();
+    assert_eq!(rules, ["full:www.google.cn", "203.0.113.0/25"]);
+    assert_eq!(
+        overlaps[0],
+        json!({
+            "action": "proxy", "rule": "full:www.google.cn", "sites": true, "taken": 1,
+            "whole": 1, "checked": 1, "complete": true, "never": true,
+            "examples": [{"item": "www.google.cn", "action": "block", "rule": "geosite:google@cn"}],
+        })
+    );
+    assert_eq!(overlaps[1]["never"], true);
+    assert_eq!(overlaps[1]["examples"][0]["rule"], "geoip:ru");
+
+    // Unread files are no error: sizes and overlaps are untold.
+    let (status, response) = handle.call("routingOverview", json!({"profile": ffi_profile()}));
+    assert_eq!(status, ELARNI_STATUS_OK, "{response}");
+    assert_eq!(
+        response["groups"][0]["rules"][0]["list"]["count"],
+        Value::Null
+    );
+    assert_eq!(response["overlaps"], Value::Null);
+    let (status, response) = handle.call(
+        "routingOverview",
+        json!({"profile": ffi_profile(), "files": {"sites": "", "networks": "/nonexistent/geoip.dat"}}),
+    );
+    assert_eq!(status, ELARNI_STATUS_OK, "{response}");
+
+    // A profile the decoder refuses is a parse error; a wrong payload an invalid argument.
+    let (status, response) = handle.call(
+        "routingOverview",
+        json!({"profile": json!({"DirectIp": ["not an address"]}).to_string()}),
+    );
+    assert_eq!(status, ELARNI_STATUS_PARSE_ERROR);
+    assert_eq!(response["code"], "invalidRouting");
+    let (status, response) = handle.call("routingOverview", json!({"profiles": "{}"}));
+    assert_eq!(status, ELARNI_STATUS_INVALID_ARGUMENT);
+    assert_eq!(response["code"], "invalidPayload");
+}
+
+#[test]
+fn ffi_routing_check_says_where_a_target_goes() {
+    let directory = TempDir::new("ffi-check");
+    let handle = Handle::new();
+    let files = geofiles(&directory);
+    let (status, response) = handle.call(
+        "routingCheck",
+        json!({"profile": ffi_profile(), "files": files, "target": "https://WWW.YouTube.com/watch"}),
+    );
+    assert_eq!(status, ELARNI_STATUS_OK, "{response}");
+    assert_eq!(
+        response,
+        json!({
+            "schemaVersion": 1,
+            "target": {"name": "www.youtube.com"},
+            "outsideVpn": false,
+            "action": "proxy",
+            "hit": {"action": "proxy", "rule": "geosite:youtube"},
+            "alsoMatch": [],
+            "unchecked": [],
+            "note": null,
+        })
+    );
+    // Unread files leave list rules unchecked; a name no rule takes may be in a downloaded list.
+    let (status, response) = handle.call(
+        "routingCheck",
+        json!({"profile": ffi_profile(), "target": "example.org"}),
+    );
+    assert_eq!(status, ELARNI_STATUS_OK, "{response}");
+    assert_eq!(
+        response["unchecked"],
+        json!([
+            "geosite:google@cn",
+            "geosite:youtube",
+            "https://lists.example/ads.txt"
+        ])
+    );
+    assert_eq!(response["note"], "addressNext");
+    // The network routes keep an excluded address out of the VPN.
+    let (status, response) = handle.call(
+        "routingCheck",
+        json!({
+            "profile": ffi_profile(), "files": files, "target": "192.168.1.10",
+            "routes": {"included": ["0.0.0.0/0", "::/0"], "excluded": ["192.168.0.0/16"]},
+        }),
+    );
+    assert_eq!(status, ELARNI_STATUS_OK, "{response}");
+    assert_eq!(response["target"], json!({"address": "192.168.1.10"}));
+    assert_eq!(response["outsideVpn"], true);
+    assert_eq!(response["action"], Value::Null);
+    // No profile: everything else goes to the server; text that names nothing has no target.
+    let (status, response) = handle.call(
+        "routingCheck",
+        json!({"profile": null, "target": "203.0.113.9"}),
+    );
+    assert_eq!(status, ELARNI_STATUS_OK, "{response}");
+    assert_eq!(response["action"], "proxy");
+    let (status, response) = handle.call("routingCheck", json!({"target": "bad site"}));
+    assert_eq!(status, ELARNI_STATUS_OK, "{response}");
+    assert_eq!(response["target"], Value::Null);
+    let (status, _) = handle.call("routingCheck", json!({"profile": "{}"}));
+    assert_eq!(status, ELARNI_STATUS_INVALID_ARGUMENT);
+}
+
+#[test]
+fn ffi_routing_lists_names_each_list_of_the_files() {
+    let directory = TempDir::new("ffi-lists");
+    let handle = Handle::new();
+    let (status, response) = handle.call("routingLists", json!({"files": geofiles(&directory)}));
+    assert_eq!(status, ELARNI_STATUS_OK, "{response}");
+    assert_eq!(
+        response["sites"],
+        json!([
+            {"rule": "geosite:google", "code": "google", "label": {"kind": "brand", "value": "Google"},
+             "count": 4, "attributes": ["ads", "cn"]},
+            {"rule": "geosite:youtube", "code": "youtube", "label": {"kind": "brand", "value": "YouTube"},
+             "count": 7, "attributes": []},
+        ])
+    );
+    assert_eq!(response["networks"][0]["rule"], "geoip:not-local");
+    assert_eq!(
+        response["networks"][1]["label"],
+        json!({"kind": "country", "value": "RU"})
+    );
+    let (status, response) = handle.call("routingLists", json!({}));
+    assert_eq!(status, ELARNI_STATUS_OK, "{response}");
+    assert_eq!(response["sites"], Value::Null);
+    assert_eq!(response["networks"], Value::Null);
+}
+
+#[test]
+fn ffi_routing_entries_lists_a_rules_entries() {
+    let directory = TempDir::new("ffi-entries");
+    let handle = Handle::new();
+    let files = geofiles(&directory);
+    let (status, response) = handle.call(
+        "routingEntries",
+        json!({"files": files, "rule": "geosite:Google@CN", "limit": 10}),
+    );
+    assert_eq!(status, ELARNI_STATUS_OK, "{response}");
+    assert_eq!(
+        response,
+        json!({
+            "schemaVersion": 1, "kind": "sites", "code": "google", "inverted": false,
+            "missing": false, "count": 2, "examples": ["google.cn", "gstatic.cn"],
+        })
+    );
+    // Shortest first, as the file writes them; more than the four the index keeps.
+    let (_, response) = handle.call(
+        "routingEntries",
+        json!({"files": files, "rule": "geosite:google", "limit": 10}),
+    );
+    assert_eq!(
+        response["examples"],
+        json!(["google.cn", "gstatic.cn", "Mail.Google.COM"])
+    );
+    let (_, response) = handle.call(
+        "routingEntries",
+        json!({"files": files, "rule": "geoip:!ru", "limit": 2}),
+    );
+    assert_eq!(response["inverted"], true);
+    assert_eq!(response["count"], 4);
+    assert_eq!(
+        response["examples"],
+        json!(["203.0.113.0/24", "198.51.96.0/20"])
+    );
+    let (_, response) = handle.call(
+        "routingEntries",
+        json!({"files": files, "rule": "geoip:zz"}),
+    );
+    assert_eq!(response["missing"], true);
+    let (status, response) = handle.call("routingEntries", json!({"rule": "geosite:google"}));
+    assert_eq!(status, ELARNI_STATUS_OK, "{response}");
+    assert_eq!(response, json!({"schemaVersion": 1, "unread": true}));
+    let (status, response) = handle.call("routingEntries", json!({"rule": "domain:ru"}));
+    assert_eq!(status, ELARNI_STATUS_PARSE_ERROR);
+    assert_eq!(response["code"], "notAListRule");
+}
+
+#[test]
+fn ffi_routing_describe_explains_a_typed_rule() {
+    let directory = TempDir::new("ffi-describe");
+    let handle = Handle::new();
+    let (status, response) = handle.call(
+        "routingDescribe",
+        json!({"rule": "geosite:youtube", "files": geofiles(&directory)}),
+    );
+    assert_eq!(status, ELARNI_STATUS_OK, "{response}");
+    assert_eq!(
+        response,
+        json!({
+            "schemaVersion": 1, "form": "list", "kind": "sites", "code": "youtube",
+            "inverted": false, "state": "read", "count": 7,
+            "examples": ["yt.be", "youtu.be", "ytimg.com", "youtube.com"],
+        })
+    );
+    let (_, response) = handle.call("routingDescribe", json!({"rule": " tiktok.com "}));
+    assert_eq!(
+        response,
+        json!({"schemaVersion": 1, "form": "plain", "text": "tiktok.com", "suggestion": "domain:tiktok.com"})
+    );
+    let (_, response) = handle.call("routingDescribe", json!({"rule": "geoip:ru"}));
+    assert_eq!(response["state"], "unread");
+    let (_, response) = handle.call(
+        "routingDescribe",
+        json!({"rule": "https://lists.example/a.txt"}),
+    );
+    assert_eq!(response["form"], "managedList");
+    assert_eq!(response["matchMode"], "subdomains");
+    let (_, response) = handle.call("routingDescribe", json!({"rule": "!10.0.0.0/8"}));
+    assert_eq!(
+        response,
+        json!({"schemaVersion": 1, "form": "notNetwork", "network": "10.0.0.0/8", "valid": true})
+    );
+    let (status, _) = handle.call("routingDescribe", json!({"text": "x"}));
+    assert_eq!(status, ELARNI_STATUS_INVALID_ARGUMENT);
+}
+
+#[test]
+fn ffi_files_with_lists_on_disk_keep_matching_their_entries() {
+    // A read file's list a rule names, with attributes and a pattern entry, checked through it.
+    let directory = TempDir::new("ffi-match");
+    let handle = Handle::new();
+    let files = json!({
+        "sites": directory.write("sites.dat", &file(&[site("ADS", &[
+            domain(SiteMatch::Regex, r"^ad\d+\.", &[]),
+            domain(SiteMatch::Domain, "tracker.example", &["strict"]),
+        ])])),
+        "networks": directory.write("ips.dat", &file(&[ip("LAN", &[cidr("10.0.0.0", 8)], false)])),
+    });
+    let profile = json!({
+        "BlockSites": ["geosite:ads@strict", "geosite:ads"],
+        "DirectIp": ["geoip:lan"],
+    })
+    .to_string();
+    let target = |target: &str| {
+        handle
+            .call(
+                "routingCheck",
+                json!({"profile": profile, "files": files, "target": target}),
+            )
+            .1
+    };
+    assert_eq!(
+        target("x.tracker.example")["hit"]["rule"],
+        "geosite:ads@strict"
+    );
+    assert_eq!(target("ad42.example")["hit"]["rule"], "geosite:ads");
+    assert_eq!(target("10.2.3.4")["hit"]["rule"], "geoip:lan");
+    assert_eq!(target("example.org")["hit"], Value::Null);
+}

@@ -1424,6 +1424,300 @@ abstract class AppLocalizations {
   /// **'Save changes'**
   String get saveChanges;
 
+  /// No description provided for @networkRoutes.
+  ///
+  /// In en, this message translates to:
+  /// **'Network routes'**
+  String get networkRoutes;
+
+  /// No description provided for @networkRoutesHelp.
+  ///
+  /// In en, this message translates to:
+  /// **'Which addresses go into the VPN, for every app. Routing profiles and per-app targets act only on traffic that goes into it.'**
+  String get networkRoutesHelp;
+
+  /// No description provided for @networkRoutesInMode.
+  ///
+  /// In en, this message translates to:
+  /// **'Used only in the {mode} connection mode.'**
+  String networkRoutesInMode(String mode);
+
+  /// No description provided for @routingStepApps.
+  ///
+  /// In en, this message translates to:
+  /// **'Apps'**
+  String get routingStepApps;
+
+  /// No description provided for @routingStepRules.
+  ///
+  /// In en, this message translates to:
+  /// **'Rules'**
+  String get routingStepRules;
+
+  /// No description provided for @routingStepOther.
+  ///
+  /// In en, this message translates to:
+  /// **'Everything else'**
+  String get routingStepOther;
+
+  /// Step 4 of the Routing page when the chosen server is a full Xray configuration and no profile runs: its own routing decides.
+  ///
+  /// In en, this message translates to:
+  /// **'By the server configuration\'s rules'**
+  String get routingServerRules;
+
+  /// Heading over a routing profile's downloaded lists: the core checks them after all of its own rules.
+  ///
+  /// In en, this message translates to:
+  /// **'Downloaded lists — checked after the rules above, in this order'**
+  String get routingManagedSection;
+
+  /// No description provided for @networkRoutesAll.
+  ///
+  /// In en, this message translates to:
+  /// **'All addresses go into the VPN.'**
+  String get networkRoutesAll;
+
+  /// No description provided for @networkRoutesAllAddresses.
+  ///
+  /// In en, this message translates to:
+  /// **'All addresses'**
+  String get networkRoutesAllAddresses;
+
+  /// No description provided for @perAppAllFollowRules.
+  ///
+  /// In en, this message translates to:
+  /// **'All apps follow the rules below.'**
+  String get perAppAllFollowRules;
+
+  /// No description provided for @routingNoServer.
+  ///
+  /// In en, this message translates to:
+  /// **'Choose a server to see the rules it uses.'**
+  String get routingNoServer;
+
+  /// No description provided for @routingNoProfile.
+  ///
+  /// In en, this message translates to:
+  /// **'No routing profile: all traffic goes to the server, unless the server’s own configuration has rules.'**
+  String get routingNoProfile;
+
+  /// No description provided for @routingProfileOff.
+  ///
+  /// In en, this message translates to:
+  /// **'{name} is turned off, so its rules don’t apply.'**
+  String routingProfileOff(String name);
+
+  /// No description provided for @routingForSubscription.
+  ///
+  /// In en, this message translates to:
+  /// **'For {subscription}'**
+  String routingForSubscription(String subscription);
+
+  /// On the routing profile the chosen server's subscription runs.
+  ///
+  /// In en, this message translates to:
+  /// **'In use'**
+  String get profileInUse;
+
+  /// The subscriptions that use a routing profile.
+  ///
+  /// In en, this message translates to:
+  /// **'for {names}'**
+  String profileUsedFor(String names);
+
+  /// No subscription uses this routing profile.
+  ///
+  /// In en, this message translates to:
+  /// **'not used'**
+  String get profileNotUsed;
+
+  /// No description provided for @profileTurnedOff.
+  ///
+  /// In en, this message translates to:
+  /// **'turned off'**
+  String get profileTurnedOff;
+
+  /// No description provided for @turnOffProfile.
+  ///
+  /// In en, this message translates to:
+  /// **'Turn off profile'**
+  String get turnOffProfile;
+
+  /// No description provided for @turnOnProfile.
+  ///
+  /// In en, this message translates to:
+  /// **'Turn on profile'**
+  String get turnOnProfile;
+
+  /// No description provided for @profileOn.
+  ///
+  /// In en, this message translates to:
+  /// **'On'**
+  String get profileOn;
+
+  /// No description provided for @profileOff.
+  ///
+  /// In en, this message translates to:
+  /// **'Off'**
+  String get profileOff;
+
+  /// No description provided for @profileRuleCount.
+  ///
+  /// In en, this message translates to:
+  /// **'{count, plural, =0{no rules} =1{1 rule} other{{count} rules}}'**
+  String profileRuleCount(int count);
+
+  /// No description provided for @routingViewing.
+  ///
+  /// In en, this message translates to:
+  /// **'You are looking at “{viewed}”. {subscription} runs “{active}” now.'**
+  String routingViewing(String viewed, String subscription, String active);
+
+  /// No description provided for @routingViewingNone.
+  ///
+  /// In en, this message translates to:
+  /// **'You are looking at “{viewed}”. {subscription} has no routing profile now.'**
+  String routingViewingNone(String viewed, String subscription);
+
+  /// No description provided for @routingUseFor.
+  ///
+  /// In en, this message translates to:
+  /// **'Use for {subscription}'**
+  String routingUseFor(String subscription);
+
+  /// No description provided for @routingViewingOff.
+  ///
+  /// In en, this message translates to:
+  /// **'You are looking at “{viewed}”. {subscription} has “{active}”, which is turned off.'**
+  String routingViewingOff(String viewed, String subscription, String active);
+
+  /// No description provided for @routingTurnOnAndUseFor.
+  ///
+  /// In en, this message translates to:
+  /// **'Turn on and use for {subscription}'**
+  String routingTurnOnAndUseFor(String subscription);
+
+  /// Shows the routing the chosen server's subscription runs again, after looking at another profile.
+  ///
+  /// In en, this message translates to:
+  /// **'Back to current'**
+  String get routingBackToCurrent;
+
+  /// No description provided for @routingViewProfileHint.
+  ///
+  /// In en, this message translates to:
+  /// **'Choose a profile to see its rules'**
+  String get routingViewProfileHint;
+
+  /// The Routing page's rules step for a profile without rules.
+  ///
+  /// In en, this message translates to:
+  /// **'No rules: every connection goes on to step 4.'**
+  String get routingProfileEmpty;
+
+  /// No description provided for @routingMore.
+  ///
+  /// In en, this message translates to:
+  /// **'{first} and {count} more'**
+  String routingMore(String first, int count);
+
+  /// No description provided for @routingMoreApps.
+  ///
+  /// In en, this message translates to:
+  /// **'{count, plural, =1{1 more app} other{{count} more apps}}'**
+  String routingMoreApps(int count);
+
+  /// No description provided for @routingMoreHosts.
+  ///
+  /// In en, this message translates to:
+  /// **'{count, plural, =1{1 more name} other{{count} more names}}'**
+  String routingMoreHosts(int count);
+
+  /// No description provided for @routingManagedList.
+  ///
+  /// In en, this message translates to:
+  /// **'List from {host}'**
+  String routingManagedList(String host);
+
+  /// No description provided for @routingEntryCount.
+  ///
+  /// In en, this message translates to:
+  /// **'{count}'**
+  String routingEntryCount(int count);
+
+  /// No description provided for @allTldSites.
+  ///
+  /// In en, this message translates to:
+  /// **'All .{tld} sites'**
+  String allTldSites(String tld);
+
+  /// No description provided for @routingDnsFromSettings.
+  ///
+  /// In en, this message translates to:
+  /// **'1.1.1.1, chosen in Settings → DNS.'**
+  String get routingDnsFromSettings;
+
+  /// No description provided for @routingDnsNoProfile.
+  ///
+  /// In en, this message translates to:
+  /// **'From the server’s configuration, else 1.1.1.1.'**
+  String get routingDnsNoProfile;
+
+  /// No description provided for @routingProfilesCount.
+  ///
+  /// In en, this message translates to:
+  /// **'{count, plural, =1{1 profile} other{{count} profiles}}, {enabled} enabled'**
+  String routingProfilesCount(int count, int enabled);
+
+  /// No description provided for @localNetwork.
+  ///
+  /// In en, this message translates to:
+  /// **'Local network'**
+  String get localNetwork;
+
+  /// No description provided for @routingListLabel.
+  ///
+  /// In en, this message translates to:
+  /// **'{name} · {size}'**
+  String routingListLabel(String name, String size);
+
+  /// No description provided for @routingSitesKind.
+  ///
+  /// In en, this message translates to:
+  /// **'sites'**
+  String get routingSitesKind;
+
+  /// No description provided for @routingNetworksKind.
+  ///
+  /// In en, this message translates to:
+  /// **'networks'**
+  String get routingNetworksKind;
+
+  /// No description provided for @routingSitesCount.
+  ///
+  /// In en, this message translates to:
+  /// **'{count, plural, =1{{formatted} site} other{{formatted} sites}}'**
+  String routingSitesCount(int count, String formatted);
+
+  /// No description provided for @routingNetworksCount.
+  ///
+  /// In en, this message translates to:
+  /// **'{count, plural, =1{{formatted} network} other{{formatted} networks}}'**
+  String routingNetworksCount(int count, String formatted);
+
+  /// No description provided for @backToRouting.
+  ///
+  /// In en, this message translates to:
+  /// **'Back to Routing'**
+  String get backToRouting;
+
+  /// No description provided for @backToSettings.
+  ///
+  /// In en, this message translates to:
+  /// **'Back to Settings'**
+  String get backToSettings;
+
   /// No description provided for @perAppTargetsHelp.
   ///
   /// In en, this message translates to:
@@ -1507,12 +1801,6 @@ abstract class AppLocalizations {
   /// In en, this message translates to:
   /// **'Per-app routing'**
   String get perAppRouting;
-
-  /// No description provided for @perAppRoutingIntro.
-  ///
-  /// In en, this message translates to:
-  /// **'Choose which apps use the VPN. Applies to every subscription.'**
-  String get perAppRoutingIntro;
 
   /// No description provided for @perAppOffHelp.
   ///
@@ -3500,12 +3788,6 @@ abstract class AppLocalizations {
   /// **'Enforce tunnel routes'**
   String get enforceTunnelRoutes;
 
-  /// No description provided for @advancedNetworkRoutes.
-  ///
-  /// In en, this message translates to:
-  /// **'Advanced network routes'**
-  String get advancedNetworkRoutes;
-
   /// No description provided for @memoryLimitAutomatic.
   ///
   /// In en, this message translates to:
@@ -4280,12 +4562,6 @@ abstract class AppLocalizations {
   /// **'Actions for {name}'**
   String actionsFor(Object name);
 
-  /// No description provided for @enableProfile.
-  ///
-  /// In en, this message translates to:
-  /// **'Enable {name}'**
-  String enableProfile(Object name);
-
   /// No description provided for @managedListsNeedAttention.
   ///
   /// In en, this message translates to:
@@ -4711,12 +4987,6 @@ abstract class AppLocalizations {
   /// In en, this message translates to:
   /// **'Exhausted'**
   String get exhausted;
-
-  /// No description provided for @profileCount.
-  ///
-  /// In en, this message translates to:
-  /// **'{count, plural, =1{1 profile} other{{count} profiles}}'**
-  String profileCount(int count);
 
   /// No description provided for @profileFromSubscription.
   ///
@@ -6367,6 +6637,750 @@ abstract class AppLocalizations {
   /// In en, this message translates to:
   /// **'{name} has no share link that keeps all its settings. Share it with Share server in its menu.'**
   String serverHasNoShareLink(Object name);
+
+  /// No description provided for @ruleSiteList.
+  ///
+  /// In en, this message translates to:
+  /// **'A list in the profile’s site file: {size}, such as {examples}.'**
+  String ruleSiteList(String size, String examples);
+
+  /// No description provided for @ruleSiteListSize.
+  ///
+  /// In en, this message translates to:
+  /// **'A list in the profile’s site file: {size}.'**
+  String ruleSiteListSize(String size);
+
+  /// No description provided for @ruleNetworkList.
+  ///
+  /// In en, this message translates to:
+  /// **'A list in the profile’s network file: {size}, such as {examples}.'**
+  String ruleNetworkList(String size, String examples);
+
+  /// No description provided for @ruleNetworkListSize.
+  ///
+  /// In en, this message translates to:
+  /// **'A list in the profile’s network file: {size}.'**
+  String ruleNetworkListSize(String size);
+
+  /// No description provided for @ruleListMissing.
+  ///
+  /// In en, this message translates to:
+  /// **'The profile’s file has no list named {code}, so this rule matches nothing.'**
+  String ruleListMissing(String code);
+
+  /// No description provided for @ruleSiteListNotRead.
+  ///
+  /// In en, this message translates to:
+  /// **'A list in the profile’s site file, which is not downloaded yet.'**
+  String get ruleSiteListNotRead;
+
+  /// No description provided for @ruleNetworkListNotRead.
+  ///
+  /// In en, this message translates to:
+  /// **'A list in the profile’s network file, which is not downloaded yet.'**
+  String get ruleNetworkListNotRead;
+
+  /// No description provided for @ruleOutsideList.
+  ///
+  /// In en, this message translates to:
+  /// **'Every address outside this list.'**
+  String get ruleOutsideList;
+
+  /// No description provided for @ruleExtFile.
+  ///
+  /// In en, this message translates to:
+  /// **'A list from the file {file}.'**
+  String ruleExtFile(String file);
+
+  /// No description provided for @ruleNotNetwork.
+  ///
+  /// In en, this message translates to:
+  /// **'Every address outside {network}.'**
+  String ruleNotNetwork(String network);
+
+  /// No description provided for @ruleNetwork.
+  ///
+  /// In en, this message translates to:
+  /// **'Addresses in {network}.'**
+  String ruleNetwork(String network);
+
+  /// No description provided for @ruleAddress.
+  ///
+  /// In en, this message translates to:
+  /// **'The address {address}.'**
+  String ruleAddress(String address);
+
+  /// No description provided for @ruleRegexp.
+  ///
+  /// In en, this message translates to:
+  /// **'Names that match the pattern {pattern}.'**
+  String ruleRegexp(String pattern);
+
+  /// No description provided for @ruleTld.
+  ///
+  /// In en, this message translates to:
+  /// **'Every name that ends in .{tld}.'**
+  String ruleTld(String tld);
+
+  /// No description provided for @ruleDomain.
+  ///
+  /// In en, this message translates to:
+  /// **'{domain} and its subdomains.'**
+  String ruleDomain(String domain);
+
+  /// No description provided for @ruleFull.
+  ///
+  /// In en, this message translates to:
+  /// **'Only {domain}, not its subdomains.'**
+  String ruleFull(String domain);
+
+  /// No description provided for @ruleKeyword.
+  ///
+  /// In en, this message translates to:
+  /// **'Names that contain “{text}”.'**
+  String ruleKeyword(String text);
+
+  /// No description provided for @ruleDotless.
+  ///
+  /// In en, this message translates to:
+  /// **'Names without a dot that contain “{text}”.'**
+  String ruleDotless(String text);
+
+  /// No description provided for @rulePlain.
+  ///
+  /// In en, this message translates to:
+  /// **'Names that contain “{text}”, such as www.{text}, and also {text}.example.net.'**
+  String rulePlain(String text);
+
+  /// No description provided for @rulePlainHint.
+  ///
+  /// In en, this message translates to:
+  /// **'For the site and its subdomains only, use domain:{text}.'**
+  String rulePlainHint(String text);
+
+  /// No description provided for @ruleInvalidAddress.
+  ///
+  /// In en, this message translates to:
+  /// **'{rule} is not an address, a network or a geoip: list.'**
+  String ruleInvalidAddress(String rule);
+
+  /// No description provided for @routingListLimit.
+  ///
+  /// In en, this message translates to:
+  /// **'No more downloaded lists fit in this profile.'**
+  String get routingListLimit;
+
+  /// No description provided for @routingLanesHint.
+  ///
+  /// In en, this message translates to:
+  /// **'Checked from the top; the first group that matches decides. Drag a group to change the order.'**
+  String get routingLanesHint;
+
+  /// No description provided for @dragToReorder.
+  ///
+  /// In en, this message translates to:
+  /// **'Drag, or focus and press ↑ ↓, to change the order'**
+  String get dragToReorder;
+
+  /// No description provided for @moveGroupUp.
+  ///
+  /// In en, this message translates to:
+  /// **'Move up'**
+  String get moveGroupUp;
+
+  /// No description provided for @moveGroupDown.
+  ///
+  /// In en, this message translates to:
+  /// **'Move down'**
+  String get moveGroupDown;
+
+  /// No description provided for @routingRuleCount.
+  ///
+  /// In en, this message translates to:
+  /// **'{count, plural, =0{No rules} =1{1 rule} other{{count} rules}}'**
+  String routingRuleCount(int count);
+
+  /// No description provided for @showRules.
+  ///
+  /// In en, this message translates to:
+  /// **'Show as rules'**
+  String get showRules;
+
+  /// No description provided for @editAsText.
+  ///
+  /// In en, this message translates to:
+  /// **'Edit as text'**
+  String get editAsText;
+
+  /// No description provided for @routingContains.
+  ///
+  /// In en, this message translates to:
+  /// **'contains'**
+  String get routingContains;
+
+  /// No description provided for @routingDownloadedList.
+  ///
+  /// In en, this message translates to:
+  /// **'downloaded list'**
+  String get routingDownloadedList;
+
+  /// No description provided for @routingMoreRules.
+  ///
+  /// In en, this message translates to:
+  /// **'{count, plural, =1{1 more} other{{count} more}}'**
+  String routingMoreRules(int count);
+
+  /// No description provided for @ruleManaged.
+  ///
+  /// In en, this message translates to:
+  /// **'A list downloaded from {url} ({match}).'**
+  String ruleManaged(String url, String match);
+
+  /// No description provided for @useRule.
+  ///
+  /// In en, this message translates to:
+  /// **'Use {rule}'**
+  String useRule(String rule);
+
+  /// No description provided for @addRuleHint.
+  ///
+  /// In en, this message translates to:
+  /// **'Add a site, an address or a list…'**
+  String get addRuleHint;
+
+  /// No description provided for @addRule.
+  ///
+  /// In en, this message translates to:
+  /// **'Add'**
+  String get addRule;
+
+  /// No description provided for @addList.
+  ///
+  /// In en, this message translates to:
+  /// **'Add a list'**
+  String get addList;
+
+  /// No description provided for @addListTo.
+  ///
+  /// In en, this message translates to:
+  /// **'Add a list to {group}'**
+  String addListTo(String group);
+
+  /// No description provided for @listSectionSites.
+  ///
+  /// In en, this message translates to:
+  /// **'Sites'**
+  String get listSectionSites;
+
+  /// No description provided for @listSectionNetworks.
+  ///
+  /// In en, this message translates to:
+  /// **'Networks'**
+  String get listSectionNetworks;
+
+  /// No description provided for @inGroup.
+  ///
+  /// In en, this message translates to:
+  /// **'in {group}'**
+  String inGroup(String group);
+
+  /// No description provided for @searchLists.
+  ///
+  /// In en, this message translates to:
+  /// **'Search lists'**
+  String get searchLists;
+
+  /// No description provided for @listsNotRead.
+  ///
+  /// In en, this message translates to:
+  /// **'The profile’s list files are not downloaded yet. Type a list as geosite:name or geoip:name.'**
+  String get listsNotRead;
+
+  /// No description provided for @removeRule.
+  ///
+  /// In en, this message translates to:
+  /// **'Remove {rule}'**
+  String removeRule(String rule);
+
+  /// No description provided for @checkASite.
+  ///
+  /// In en, this message translates to:
+  /// **'Check a site'**
+  String get checkASite;
+
+  /// No description provided for @checkHint.
+  ///
+  /// In en, this message translates to:
+  /// **'A site or an address'**
+  String get checkHint;
+
+  /// No description provided for @checkNoRule.
+  ///
+  /// In en, this message translates to:
+  /// **'No rule takes it, so it goes where everything else goes.'**
+  String get checkNoRule;
+
+  /// No description provided for @checkBy.
+  ///
+  /// In en, this message translates to:
+  /// **'by {rule}'**
+  String checkBy(String rule);
+
+  /// No description provided for @checkAlso.
+  ///
+  /// In en, this message translates to:
+  /// **'{rule} in {group} also has it, but {winner} is checked first.'**
+  String checkAlso(String rule, String group, String winner);
+
+  /// No description provided for @checkAddressNext.
+  ///
+  /// In en, this message translates to:
+  /// **'No site rule takes it, so Xray checks its address against the network rules next. Enter the address to check that.'**
+  String get checkAddressNext;
+
+  /// No description provided for @checkAddressFirst.
+  ///
+  /// In en, this message translates to:
+  /// **'Network rules above are checked against its address first. Enter the address to check them.'**
+  String get checkAddressFirst;
+
+  /// No description provided for @checkReading.
+  ///
+  /// In en, this message translates to:
+  /// **'Reading lists…'**
+  String get checkReading;
+
+  /// No description provided for @checkUnchecked.
+  ///
+  /// In en, this message translates to:
+  /// **'Not checked, their contents are not read: {rules}'**
+  String checkUnchecked(String rules);
+
+  /// No description provided for @checkInvalid.
+  ///
+  /// In en, this message translates to:
+  /// **'Enter a site name or an address.'**
+  String get checkInvalid;
+
+  /// No description provided for @routingCheckHintApps.
+  ///
+  /// In en, this message translates to:
+  /// **'Check a site, an address or an app'**
+  String get routingCheckHintApps;
+
+  /// No description provided for @checkInvalidApps.
+  ///
+  /// In en, this message translates to:
+  /// **'Enter a site, an address or an app from the Apps list.'**
+  String get checkInvalidApps;
+
+  /// No description provided for @checkAppListed.
+  ///
+  /// In en, this message translates to:
+  /// **'{app} is in the Apps list.'**
+  String checkAppListed(String app);
+
+  /// No description provided for @checkAppFollows.
+  ///
+  /// In en, this message translates to:
+  /// **'{app} is in the Apps list and follows the rules: its connections go on to step 3.'**
+  String checkAppFollows(String app);
+
+  /// No description provided for @checkAppTypeSite.
+  ///
+  /// In en, this message translates to:
+  /// **'Type a site to see where it goes.'**
+  String get checkAppTypeSite;
+
+  /// No description provided for @checkNotListedOwn.
+  ///
+  /// In en, this message translates to:
+  /// **'“{name}” is not in the Apps list, and other apps go this way.'**
+  String checkNotListedOwn(String name);
+
+  /// No description provided for @checkNoNamedRules.
+  ///
+  /// In en, this message translates to:
+  /// **'No rule has “{name}” in its name.'**
+  String checkNoNamedRules(String name);
+
+  /// A word typed in the check field names no listed app and no rule.
+  ///
+  /// In en, this message translates to:
+  /// **'Neither the Apps list nor the rules have “{name}”.'**
+  String checkNothingNamed(String name);
+
+  /// No description provided for @checkAppOff.
+  ///
+  /// In en, this message translates to:
+  /// **'{app} is in the Apps list, but per-app routing works only in the {mode} connection mode.'**
+  String checkAppOff(String app, String mode);
+
+  /// No description provided for @changeAdded.
+  ///
+  /// In en, this message translates to:
+  /// **'{rule}, in {group}'**
+  String changeAdded(String rule, String group);
+
+  /// No description provided for @changeMoved.
+  ///
+  /// In en, this message translates to:
+  /// **'{rule}: {from} to {to}'**
+  String changeMoved(String rule, String from, String to);
+
+  /// No description provided for @changeRemoved.
+  ///
+  /// In en, this message translates to:
+  /// **'{rule}, from {group}'**
+  String changeRemoved(String rule, String group);
+
+  /// No description provided for @changeSetting.
+  ///
+  /// In en, this message translates to:
+  /// **'{setting} changed'**
+  String changeSetting(String setting);
+
+  /// No description provided for @changeOrder.
+  ///
+  /// In en, this message translates to:
+  /// **'Order: {order}'**
+  String changeOrder(String order);
+
+  /// No description provided for @changeFallback.
+  ///
+  /// In en, this message translates to:
+  /// **'Everything else: {choice}'**
+  String changeFallback(String choice);
+
+  /// No description provided for @routingChanges.
+  ///
+  /// In en, this message translates to:
+  /// **'{count, plural, =0{No changes} =1{1 change} other{{count} changes}}'**
+  String routingChanges(int count);
+
+  /// No description provided for @discardRoutingChanges.
+  ///
+  /// In en, this message translates to:
+  /// **'Discard changes?'**
+  String get discardRoutingChanges;
+
+  /// No description provided for @discardRoutingChangesMessage.
+  ///
+  /// In en, this message translates to:
+  /// **'Changes to {name} are not saved yet.'**
+  String discardRoutingChangesMessage(String name);
+
+  /// No description provided for @discard.
+  ///
+  /// In en, this message translates to:
+  /// **'Discard'**
+  String get discard;
+
+  /// No description provided for @routingDnsLookups.
+  ///
+  /// In en, this message translates to:
+  /// **'Lookups'**
+  String get routingDnsLookups;
+
+  /// No description provided for @routingDnsSecond.
+  ///
+  /// In en, this message translates to:
+  /// **'Used when the first fails or takes over 2 s'**
+  String get routingDnsSecond;
+
+  /// The second DNS server of a routing profile whose list of sites is set but empty: the core never asks it.
+  ///
+  /// In en, this message translates to:
+  /// **'Used for no site: its site list is empty'**
+  String get routingDnsNoSites;
+
+  /// No description provided for @routingDnsFor.
+  ///
+  /// In en, this message translates to:
+  /// **'For {names}'**
+  String routingDnsFor(String names);
+
+  /// No description provided for @routingDnsFixed.
+  ///
+  /// In en, this message translates to:
+  /// **'Fixed'**
+  String get routingDnsFixed;
+
+  /// No description provided for @routingDnsFake.
+  ///
+  /// In en, this message translates to:
+  /// **'Fake DNS'**
+  String get routingDnsFake;
+
+  /// No description provided for @fakeDnsHelp.
+  ///
+  /// In en, this message translates to:
+  /// **'Apps get stand-in addresses, so the rules always see the site\'s name.'**
+  String get fakeDnsHelp;
+
+  /// No description provided for @switchOn.
+  ///
+  /// In en, this message translates to:
+  /// **'On'**
+  String get switchOn;
+
+  /// No description provided for @remove.
+  ///
+  /// In en, this message translates to:
+  /// **'Remove'**
+  String get remove;
+
+  /// No description provided for @routingNetworkAsIs.
+  ///
+  /// In en, this message translates to:
+  /// **'Network lists match only connections made to an address'**
+  String get routingNetworkAsIs;
+
+  /// No description provided for @routingNetworkIfNoMatch.
+  ///
+  /// In en, this message translates to:
+  /// **'Network lists also match a site\'s address when no rule matches its name'**
+  String get routingNetworkIfNoMatch;
+
+  /// No description provided for @routingNetworkOnDemand.
+  ///
+  /// In en, this message translates to:
+  /// **'Network lists match a site\'s address, looked up when they are checked'**
+  String get routingNetworkOnDemand;
+
+  /// No description provided for @routingNetworkHelp.
+  ///
+  /// In en, this message translates to:
+  /// **'Set by “{setting}” on the profile\'s {tab} tab.'**
+  String routingNetworkHelp(String setting, String tab);
+
+  /// No description provided for @overlapSites.
+  ///
+  /// In en, this message translates to:
+  /// **'{count, plural, =1{1 site goes elsewhere first:} other{{count} sites go elsewhere first:}}'**
+  String overlapSites(int count);
+
+  /// No description provided for @overlapNetworks.
+  ///
+  /// In en, this message translates to:
+  /// **'{count, plural, =1{1 network goes elsewhere first:} other{{count} networks go elsewhere first:}}'**
+  String overlapNetworks(int count);
+
+  /// No description provided for @overlapNever.
+  ///
+  /// In en, this message translates to:
+  /// **'Never applies: a group above takes all of it.'**
+  String get overlapNever;
+
+  /// No description provided for @overlapNeverShort.
+  ///
+  /// In en, this message translates to:
+  /// **'never applies'**
+  String get overlapNeverShort;
+
+  /// No description provided for @overlapMore.
+  ///
+  /// In en, this message translates to:
+  /// **'and {count} more'**
+  String overlapMore(int count);
+
+  /// No description provided for @overlapExample.
+  ///
+  /// In en, this message translates to:
+  /// **'{item} → {group}, by {rule}'**
+  String overlapExample(String item, String group, String rule);
+
+  /// No description provided for @overlapLabel.
+  ///
+  /// In en, this message translates to:
+  /// **'{count, plural, =1{1 goes elsewhere first} other{{count} go elsewhere first}}'**
+  String overlapLabel(int count);
+
+  /// No description provided for @undoChange.
+  ///
+  /// In en, this message translates to:
+  /// **'Undo'**
+  String get undoChange;
+
+  /// No description provided for @dnsLookupsHint.
+  ///
+  /// In en, this message translates to:
+  /// **'asked in this order'**
+  String get dnsLookupsHint;
+
+  /// No description provided for @dnsAskedFirst.
+  ///
+  /// In en, this message translates to:
+  /// **'Asked first'**
+  String get dnsAskedFirst;
+
+  /// No description provided for @dnsAskedForSites.
+  ///
+  /// In en, this message translates to:
+  /// **'Asked for these sites only'**
+  String get dnsAskedForSites;
+
+  /// DNS over HTTPS, as a short switch label.
+  ///
+  /// In en, this message translates to:
+  /// **'DoH'**
+  String get dnsTypeDoh;
+
+  /// Plain DNS over UDP, as a short switch label.
+  ///
+  /// In en, this message translates to:
+  /// **'UDP'**
+  String get dnsTypeUdp;
+
+  /// No description provided for @dnsLookupsGo.
+  ///
+  /// In en, this message translates to:
+  /// **'its lookups go'**
+  String get dnsLookupsGo;
+
+  /// No description provided for @dnsOnlySomeSites.
+  ///
+  /// In en, this message translates to:
+  /// **'Use it only for some sites'**
+  String get dnsOnlySomeSites;
+
+  /// No description provided for @dnsOnlySomeSitesHelp.
+  ///
+  /// In en, this message translates to:
+  /// **'On: it answers only these sites, and the first answers the rest. Off: it is asked when the first fails or takes over 2 s.'**
+  String get dnsOnlySomeSitesHelp;
+
+  /// No description provided for @dnsAddSiteHint.
+  ///
+  /// In en, this message translates to:
+  /// **'Add a site or a list…'**
+  String get dnsAddSiteHint;
+
+  /// No description provided for @dnsFixedAddresses.
+  ///
+  /// In en, this message translates to:
+  /// **'Fixed addresses'**
+  String get dnsFixedAddresses;
+
+  /// No description provided for @dnsFixedHint.
+  ///
+  /// In en, this message translates to:
+  /// **'answered without a lookup'**
+  String get dnsFixedHint;
+
+  /// No description provided for @dnsHostSite.
+  ///
+  /// In en, this message translates to:
+  /// **'Site'**
+  String get dnsHostSite;
+
+  /// No description provided for @dnsHostAddress.
+  ///
+  /// In en, this message translates to:
+  /// **'Address'**
+  String get dnsHostAddress;
+
+  /// No description provided for @networkListsTitle.
+  ///
+  /// In en, this message translates to:
+  /// **'Network lists'**
+  String get networkListsTitle;
+
+  /// No description provided for @networkListsHelp.
+  ///
+  /// In en, this message translates to:
+  /// **'Network lists (geoip: lists, addresses and networks) see a connection\'s address. A site\'s name has none until it is looked up; this says when that happens.'**
+  String get networkListsHelp;
+
+  /// No description provided for @strategyAsIs.
+  ///
+  /// In en, this message translates to:
+  /// **'Match only connections made to an address'**
+  String get strategyAsIs;
+
+  /// No description provided for @strategyIfNoMatch.
+  ///
+  /// In en, this message translates to:
+  /// **'Also match a site\'s address when no rule matches its name'**
+  String get strategyIfNoMatch;
+
+  /// No description provided for @strategyIfNoMatchNote.
+  ///
+  /// In en, this message translates to:
+  /// **'Looks up the address of each such site'**
+  String get strategyIfNoMatchNote;
+
+  /// No description provided for @strategyOnDemand.
+  ///
+  /// In en, this message translates to:
+  /// **'Match a site\'s address, looked up when a network list is checked'**
+  String get strategyOnDemand;
+
+  /// No description provided for @listFilesTitle.
+  ///
+  /// In en, this message translates to:
+  /// **'List files'**
+  String get listFilesTitle;
+
+  /// No description provided for @downloadedLists.
+  ///
+  /// In en, this message translates to:
+  /// **'Downloaded domain lists'**
+  String get downloadedLists;
+
+  /// No description provided for @downloadedListsNone.
+  ///
+  /// In en, this message translates to:
+  /// **'None. A list from a URL adds its sites to a group.'**
+  String get downloadedListsNone;
+
+  /// No description provided for @sitesGoTo.
+  ///
+  /// In en, this message translates to:
+  /// **'Sites go to'**
+  String get sitesGoTo;
+
+  /// No description provided for @checkStopsAt.
+  ///
+  /// In en, this message translates to:
+  /// **'Stops at step {step}:'**
+  String checkStopsAt(int step);
+
+  /// No description provided for @checkMayStopAt.
+  ///
+  /// In en, this message translates to:
+  /// **'May stop at step {step}:'**
+  String checkMayStopAt(int step);
+
+  /// No description provided for @routingOutside.
+  ///
+  /// In en, this message translates to:
+  /// **'Not {name}'**
+  String routingOutside(String name);
+
+  /// No description provided for @checkOutsideVpn.
+  ///
+  /// In en, this message translates to:
+  /// **'this address does not go into the VPN.'**
+  String get checkOutsideVpn;
+
+  /// No description provided for @checkStopsNoRule.
+  ///
+  /// In en, this message translates to:
+  /// **'no rule takes it.'**
+  String get checkStopsNoRule;
+
+  /// No description provided for @checkOnlyListedApps.
+  ///
+  /// In en, this message translates to:
+  /// **'Only the apps in the list reach the rules; other apps go directly.'**
+  String get checkOnlyListedApps;
+
+  /// No description provided for @clearCheck.
+  ///
+  /// In en, this message translates to:
+  /// **'Clear'**
+  String get clearCheck;
 }
 
 class _AppLocalizationsDelegate

@@ -126,6 +126,20 @@ fn default_tun_mtu() -> u16 {
     1500
 }
 
+/// A routing explanation's response object with "schemaVersion": 1.
+fn explained(response: impl serde::Serialize) -> (ElarniStatus, Value) {
+    match serde_json::to_value(response) {
+        Ok(Value::Object(mut fields)) => {
+            fields.insert("schemaVersion".to_owned(), json!(1));
+            (ELARNI_STATUS_OK, Value::Object(fields))
+        }
+        _ => (
+            ELARNI_STATUS_PANIC,
+            json!({"error": "unserializable routing explanation"}),
+        ),
+    }
+}
+
 #[unsafe(no_mangle)]
 pub extern "C" fn elarni_abi_version() -> u32 {
     ELARNI_ABI_VERSION
@@ -400,6 +414,77 @@ fn execute(request: &[u8]) -> (ElarniStatus, Value) {
                 Some(text) => (ELARNI_STATUS_OK, json!({"schemaVersion":1, "text":text})),
                 None => (ELARNI_STATUS_PARSE_ERROR, json!({"code":"invalidBase64"})),
             }
+        }
+        // Routing explanations (routing_explain.rs documents each request and response).
+        "routingOverview" => {
+            let Ok(payload) =
+                serde_json::from_value::<crate::routing_explain::OverviewRequest>(envelope.payload)
+            else {
+                return (
+                    ELARNI_STATUS_INVALID_ARGUMENT,
+                    json!({"code":"invalidPayload"}),
+                );
+            };
+            match crate::routing_explain::routing_overview(&payload) {
+                Ok(overview) => explained(overview),
+                Err(error) => (
+                    ELARNI_STATUS_PARSE_ERROR,
+                    json!({"code": "invalidRouting", "error": error.to_string()}),
+                ),
+            }
+        }
+        "routingCheck" => {
+            let Ok(payload) =
+                serde_json::from_value::<crate::routing_explain::CheckRequest>(envelope.payload)
+            else {
+                return (
+                    ELARNI_STATUS_INVALID_ARGUMENT,
+                    json!({"code":"invalidPayload"}),
+                );
+            };
+            match crate::routing_explain::routing_check(&payload) {
+                Ok(check) => explained(check),
+                Err(error) => (
+                    ELARNI_STATUS_PARSE_ERROR,
+                    json!({"code": "invalidRouting", "error": error.to_string()}),
+                ),
+            }
+        }
+        "routingLists" => {
+            let Ok(payload) =
+                serde_json::from_value::<crate::routing_explain::ListsRequest>(envelope.payload)
+            else {
+                return (
+                    ELARNI_STATUS_INVALID_ARGUMENT,
+                    json!({"code":"invalidPayload"}),
+                );
+            };
+            explained(crate::routing_explain::routing_lists(&payload))
+        }
+        "routingEntries" => {
+            let Ok(payload) =
+                serde_json::from_value::<crate::routing_explain::EntriesRequest>(envelope.payload)
+            else {
+                return (
+                    ELARNI_STATUS_INVALID_ARGUMENT,
+                    json!({"code":"invalidPayload"}),
+                );
+            };
+            match crate::routing_explain::routing_entries(&payload) {
+                Some(entries) => explained(entries),
+                None => (ELARNI_STATUS_PARSE_ERROR, json!({"code":"notAListRule"})),
+            }
+        }
+        "routingDescribe" => {
+            let Ok(payload) =
+                serde_json::from_value::<crate::routing_explain::DescribeRequest>(envelope.payload)
+            else {
+                return (
+                    ELARNI_STATUS_INVALID_ARGUMENT,
+                    json!({"code":"invalidPayload"}),
+                );
+            };
+            explained(crate::routing_explain::routing_describe(&payload))
         }
         "compileHy2Uri" => {
             let payload: CompileUriRequest = match serde_json::from_value(envelope.payload) {

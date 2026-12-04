@@ -1090,67 +1090,177 @@ extension _HomeController on _ElarniHomeState {
   /// Leaving the per-app page saves its unsaved edits first, as "Save changes"
   /// does; so do an import, which lands on Home, and a quit. Edits that cannot
   /// be saved keep the page open, where the editor says why; Cancel drops them.
-  Future<bool> _leavePerApp() async {
+  /// Whether the Routing view open now may close: an editor's changes not
+  /// saved are asked about, per-app edits are saved or not as asked.
+  Future<bool> _leaveRoutingView() async {
+    if (_page != DesktopPage.routing) return true;
+    if (_routingTab == 3) {
+      final editing = _routingEditing;
+      if (editing == null || !editing.draft.dirty) return true;
+      return _confirmRouting(
+        l10n.discardRoutingChanges,
+        l10n.discardRoutingChangesMessage(editing.name),
+        l10n.discard,
+      );
+    }
     final draft = _perAppDraft;
-    if (_page != DesktopPage.routing || _routingTab != 1) return true;
+    if (_routingTab != 1) return true;
     if (draft == null || !draft.dirty) return true;
     return await draft.save?.call() ?? true;
   }
 
   Future<void> _navigate(DesktopPage page) async {
-    if (page == _page || !await _leavePerApp() || !mounted) return;
-    _set(() => _page = page);
+    // Routing again, from one of its views, goes back to its overview.
+    if (page == DesktopPage.routing && _page == page) {
+      return _openRoutingTab(null);
+    }
+    if (page == _page || !await _leaveRoutingView() || !mounted) return;
+    _set(() => _leaveRoutingFor(page));
   }
 
-  Future<void> _openRoutingTab(int index) async {
-    if (index == _routingTab) return;
-    final left = await _leavePerApp();
-    if (!mounted) return;
+  /// Shows [page] once the Routing view open now may close: an editor left
+  /// without saving is not reopened, as it was opened on what is replaced.
+  void _leaveRoutingFor(DesktopPage page) {
+    if (_page == DesktopPage.routing && _routingTab == 3) {
+      _routingTab = _routingEditing?.back;
+      _routingEditing = null;
+    }
+    _page = page;
+    // Why a route change was refused is said on the tab it was made on.
+    _routesNotice = null;
+  }
+
+  /// Opens a view of the Routing page, see [_routingTab]; per-app edits not
+  /// saved are asked about first.
+  Future<void> _openRoutingTab(int? index) async {
+    if (index == _routingTab || !await _leaveRoutingView() || !mounted) {
+      return;
+    }
     _set(() {
-      if (left) {
-        _routingTab = index;
-      } else {
-        _routingTabRefusals++;
+      if (_routingTab == 3) _routingEditing = null;
+      _routingTab = index;
+      _routesNotice = null;
+    });
+  }
+
+  /// [settings] with the network route checkboxes as flipped and not saved yet.
+  TunnelSettings _withRouteChecks(TunnelSettings settings) =>
+      switch (_routeChecks) {
+        null => settings,
+        final checks => settings.copyWith(
+          enforceRoutes: checks.enforceRoutes ?? settings.enforceRoutes,
+          includeAllNetworks:
+              checks.includeAllNetworks ?? settings.includeAllNetworks,
+          hideVPNIcon: checks.hideVPNIcon ?? settings.hideVPNIcon,
+        ),
+      };
+
+  /// Flips a network route checkbox. One the routes as they are cannot take,
+  /// such as enforcement of the default routes, stays as it is and the tab
+  /// says why; the rest save together, see [_routeToggled].
+  void _flipRoute(TunnelSettings Function(TunnelSettings) update) {
+    final before = _withRouteChecks(_settings);
+    final next = update(before);
+    final error = next.routeEnforcementError;
+    // Only what was flipped here is kept: a setting saved elsewhere in the
+    // meantime, such as the kill switch, stays as it was saved.
+    T? flipped<T>(T Function(TunnelSettings) field, T? kept) =>
+        field(next) != field(before) ? field(next) : kept;
+    _set(() {
+      _routesNotice = error == null ? null : routeEnforcementText(error);
+      if (error == null) {
+        _routeChecks = (
+          enforceRoutes: flipped(
+            (value) => value.enforceRoutes,
+            _routeChecks?.enforceRoutes,
+          ),
+          includeAllNetworks: flipped(
+            (value) => value.includeAllNetworks,
+            _routeChecks?.includeAllNetworks,
+          ),
+          hideVPNIcon: flipped(
+            (value) => value.hideVPNIcon,
+            _routeChecks?.hideVPNIcon,
+          ),
+        );
       }
     });
+    if (error == null) _routeToggled();
   }
 
   /// A flipped route checkbox saves itself once the checkboxes have been left
-  /// alone for a moment, so several flipped in a row make one save. One that
-  /// cannot be saved on its own, such as enforced routes before specific
-  /// routes are named, waits for "Save changes" with the rest of the draft.
+  /// alone for a moment, so several flipped in a row make one save.
   void _routeToggled() {
     _routeToggleTimer?.cancel();
-    _routeToggleTimer = Timer(settingsAutoApplyDelay, () async {
-      final draft = _perAppDraft;
-      if (!mounted || draft == null) return;
-      // Another save is running; this one follows it.
-      if (_busy) {
-        _routeToggled();
-        return;
-      }
-      final edited = draft.applyTo(_settings);
-      final next = _settings.copyWith(
-        enforceRoutes: edited.enforceRoutes,
-        includeAllNetworks: edited.includeAllNetworks,
-        hideVPNIcon: edited.hideVPNIcon,
-      );
-      if (next.enforceRoutes == _settings.enforceRoutes &&
-          next.includeAllNetworks == _settings.includeAllNetworks &&
-          next.hideVPNIcon == _settings.hideVPNIcon) {
-        return;
-      }
-      if (next.routeEnforcementError != null) return;
-      if (await _saveSettings(next) || !mounted) return;
-      // A refused checkbox goes back to what is saved.
-      _set(
-        () => draft.settings = draft.settings.copyWith(
-          enforceRoutes: _settings.enforceRoutes,
-          includeAllNetworks: _settings.includeAllNetworks,
-          hideVPNIcon: _settings.hideVPNIcon,
-        ),
-      );
+    _routeToggleTimer = Timer(
+      settingsAutoApplyDelay,
+      () => unawaited(_saveRouteChecks()),
+    );
+  }
+
+  /// Saves the flipped route checkboxes; false when they could not be saved
+  /// as flipped, and the page says why.
+  Future<bool> _saveRouteChecks() {
+    _routeToggleTimer?.cancel();
+    if (_routeChecksSave case final active?) return active;
+    if (!mounted) return Future.value(false);
+    if (_routeChecks == null) return Future.value(true);
+    // Another save is running; this one follows it.
+    if (_busy) {
+      _routeToggled();
+      return Future.value(false);
+    }
+    final next = _withRouteChecks(_settings);
+    if (next.enforceRoutes == _settings.enforceRoutes &&
+        next.includeAllNetworks == _settings.includeAllNetworks &&
+        next.hideVPNIcon == _settings.hideVPNIcon) {
+      _set(() => _routeChecks = null);
+      return Future.value(true);
+    }
+    // Settings saved elsewhere since the flip, such as the kill switch.
+    if (next.routeEnforcementError case final error?) {
+      _set(() {
+        _routeChecks = null;
+        _routesNotice = routeEnforcementText(error);
+      });
+      return Future.value(false);
+    }
+    late final Future<bool> save;
+    save = () async {
+      final saved = await _saveSettings(next);
+      // Saved, they are the settings; refused, the checkboxes show what is saved.
+      if (mounted) _set(() => _routeChecks = null);
+      return saved;
+    }().whenComplete(() {
+      if (identical(_routeChecksSave, save)) _routeChecksSave = null;
     });
+    _routeChecksSave = save;
+    return save;
+  }
+
+  /// A quit saves route checkboxes flipped within the pause, after a save
+  /// still running, and stays when they are refused; then asks what leaving
+  /// the per-app page asks.
+  Future<bool> _beforeQuit() async {
+    if (_routeChecksSave case final active?) {
+      if (!await active) return false;
+    }
+    if (_routeChecks != null) {
+      // A running save ends within its own timeouts; this bounds the wait.
+      for (
+        var wait = 0;
+        _busy && _routeChecksSave == null && mounted && wait < 600;
+        wait++
+      ) {
+        await Future<void>.delayed(const Duration(milliseconds: 50));
+      }
+      if (_routeChecksSave case final active?) {
+        if (!await active) return false;
+      } else if (_busy || !await _saveRouteChecks()) {
+        return false;
+      }
+    }
+    return _leaveRoutingView();
   }
 
   Future<void> _toggleHideVPNIcon(bool enabled) async {
@@ -1175,12 +1285,7 @@ extension _HomeController on _ElarniHomeState {
       if (confirmed != true) return;
     }
     if (!mounted) return;
-    _set(
-      () => _perAppDraft!.settings = _perAppDraft!.settings.copyWith(
-        hideVPNIcon: enabled,
-      ),
-    );
-    _routeToggled();
+    _flipRoute((settings) => settings.copyWith(hideVPNIcon: enabled));
   }
 
   Future<void> _refreshSubscriptions() async {
@@ -1305,6 +1410,8 @@ extension _HomeController on _ElarniHomeState {
         format: format,
       );
       if (mounted && completed) _set(() => _failedRefreshes.remove(id));
+      // A provider's update can bring, change or drop its routing profile.
+      if (completed) await _refreshRouting();
       await _refreshState();
     } on Object catch (error) {
       if (mounted) {
@@ -1440,7 +1547,7 @@ extension _HomeController on _ElarniHomeState {
   Future<void> _importProfiles(String source) async {
     if (_busy) return;
     // Before the clipboard is read or a file is asked for.
-    if (!await _leavePerApp() || !mounted || _busy) return;
+    if (!await _leaveRoutingView() || !mounted || _busy) return;
     _set(() {
       _busy = _importing = true;
       _message = null;
@@ -1463,8 +1570,9 @@ extension _HomeController on _ElarniHomeState {
       );
       if (await _applySubscriptionOperation(result)) {
         await _refreshRouting();
-        // An import lands on Home, even when it brings a routing profile.
-        if (mounted) _set(() => _page = DesktopPage.home);
+        // An import lands on Home, even when it brings a routing profile; an
+        // editor open before it showed the profile as it was.
+        if (mounted) _set(() => _leaveRoutingFor(DesktopPage.home));
       }
     } on Object catch (error) {
       if (mounted &&
@@ -1594,7 +1702,12 @@ extension _HomeController on _ElarniHomeState {
       final value = await widget.tunnelControl.selectNode(id);
       if (mounted && revision == _stateRevision) {
         _set(() {
+          final previousNode = _subscriptions.selectedNodeId;
           _applySnapshot(value.subscriptions);
+          // Follow the newly chosen server's routing instead of keeping an old preview pinned.
+          if (_subscriptions.selectedNodeId != previousNode) {
+            _viewedRoutingProfile = null;
+          }
           _state = _parseState(value.state);
           _stateAvailable = true;
           _lastKnownState = _state;
@@ -1844,6 +1957,9 @@ extension _HomeController on _ElarniHomeState {
     } on Object {
       if (mounted) {
         _set(() => _message = l10n.routingChangeFailed);
+        // A failed download keeps its error in the profile, which the page
+        // then shows with how to recover.
+        await _refreshRouting();
       }
       return false;
     } finally {

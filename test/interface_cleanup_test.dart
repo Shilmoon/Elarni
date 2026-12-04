@@ -4,9 +4,13 @@ import 'dart:io';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:elarni/routing_editor.dart' show RoutingEditor;
 import 'package:elarni/desktop_integration.dart';
 import 'package:elarni/elarni_app.dart';
+import 'package:elarni/elarni_widgets.dart' show SettingsCategory;
 import 'package:elarni/tunnel_channel.dart';
+import 'elarni_app_test.dart'
+    show openRoutingOverview, openSettings, selectCategory, showRoutingProfile;
 import 'support/fake_tunnel_control.dart';
 
 const routingFixture = RoutingSnapshot(
@@ -100,45 +104,143 @@ void main() {
             assignments: const {'two': 'a'},
           );
         await mount(tester, control);
-        await tester.tap(find.byKey(const Key('nav-routing')));
+        await openRoutingOverview(tester);
+        // The picker lists each subscription's profiles under its name, in
+        // the subscriptions' order, then the others.
+        await tester.tap(find.byKey(const Key('routing-profile-picker')));
         await tester.pumpAndSettle();
-        expect(find.text('Choose how your traffic is routed.'), findsNothing);
-        final first = find.byKey(const ValueKey('routing-group:one'));
-        final second = find.byKey(const ValueKey('routing-group:two'));
-        for (final id in ['a', 'c']) {
-          expect(
-            find.descendant(
-              of: first,
-              matching: find.byKey(ValueKey('routing:$id')),
-            ),
-            findsOneWidget,
-          );
+        double top(Finder finder) => tester.getTopLeft(finder).dy;
+        Finder row(String id) =>
+            find.byKey(ValueKey('routing-picker-item:$id'));
+        // Each profile is listed once, under the list it belongs to.
+        expect(find.text('Same routing'), findsNWidgets(5));
+        final lists = [
+          for (final title in ['BoVpn', 'Second provider', 'Other profiles'])
+            top(find.text(title)),
+          double.infinity,
+        ];
+        String listOf(String id) {
+          final y = top(row(id));
+          return switch (lists.indexWhere((start) => start > y) - 1) {
+            0 => 'BoVpn',
+            1 => 'Second provider',
+            2 => 'Other profiles',
+            _ => 'none',
+          };
         }
+
         expect(
-          find.descendant(
-            of: second,
-            matching: find.byKey(const ValueKey('routing:b')),
-          ),
-          findsOneWidget,
+          {
+            for (final id in ['a', 'b', 'c', 'local', 'orphan']) id: listOf(id),
+          },
+          {
+            'a': 'BoVpn',
+            'c': 'BoVpn',
+            'b': 'Second provider',
+            'local': 'Other profiles',
+            'orphan': 'Other profiles',
+          },
         );
-        for (final id in ['local', 'orphan']) {
-          expect(find.byKey(ValueKey('routing:$id')), findsOneWidget);
-        }
-        final enabled = find.byKey(const ValueKey('routing-enabled:b'));
-        expect(tester.widget(enabled), isA<Checkbox>());
-        await tester.tap(enabled);
+        expect(top(row('a')), lessThan(top(row('c'))));
+        expect(find.textContaining('for Second provider'), findsOneWidget);
+        // Picking one shows it; its switch turns it off.
+        await tester.tap(
+          find.descendant(of: row('b'), matching: find.text('Same routing')),
+        );
+        await tester.pumpAndSettle();
+        await tester.tap(find.byKey(const Key('routing-profile-enabled')));
         await tester.pumpAndSettle();
         expect(control.routingActions, ['enable:b:false']);
-        // Each subscription's profiles fold away under its name.
-        final owner = find.descendant(of: first, matching: find.text('BoVpn'));
-        await tester.tap(owner);
+        expect(tester.takeException(), isNull);
+      },
+    );
+
+    testWidgets('leaving a routing editor with changes asks first ($windows)', (
+      tester,
+    ) async {
+      final control = EditableRoutingControl()
+        ..routingSnapshot = routingFixture;
+      await mount(tester, control);
+      await openRoutingOverview(tester);
+      await tester.tap(find.byKey(const Key('routing-edit-rules')));
+      await tester.pumpAndSettle();
+      // Nothing changed: Back leaves at once.
+      await tester.tap(find.byKey(const Key('routing-back')));
+      await tester.pumpAndSettle();
+      expect(find.byType(RoutingEditor), findsNothing);
+      expect(find.byKey(const Key('routing-overview')), findsOneWidget);
+
+      await openRoutingOverview(tester);
+      await tester.tap(find.byKey(const Key('routing-edit-rules')));
+      await tester.pumpAndSettle();
+      await tester.enterText(
+        find.byKey(const ValueKey('routing-add:direct')),
+        'domain:example.org',
+      );
+      await tester.sendKeyEvent(LogicalKeyboardKey.enter);
+      await tester.pumpAndSettle();
+      for (final leave in [
+        find.byKey(const Key('nav-home')),
+        find.byKey(const Key('routing-back')),
+      ]) {
+        await tester.tap(leave);
         await tester.pumpAndSettle();
-        expect(find.byKey(const ValueKey('routing:a')), findsNothing);
-        expect(find.byKey(const ValueKey('routing:c')), findsNothing);
-        expect(find.byKey(const ValueKey('routing:b')), findsOneWidget);
-        await tester.tap(owner);
+        expect(find.text('Discard changes?'), findsOneWidget);
+        await tester.tap(find.text('Cancel').last);
         await tester.pumpAndSettle();
-        expect(find.byKey(const ValueKey('routing:a')), findsOneWidget);
+        // Kept, with the change.
+        expect(find.text('domain:example.org'), findsNothing);
+        expect(find.text('example.org and its subdomains.'), findsNothing);
+        expect(find.byType(RoutingEditor), findsOneWidget);
+        expect(find.textContaining('example.org, in Direct'), findsOneWidget);
+      }
+      await tester.tap(find.byKey(const Key('nav-home')));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Discard'));
+      await tester.pumpAndSettle();
+      expect(find.byType(RoutingEditor), findsNothing);
+      expect(control.savedRouting, isNull);
+      // Routing opens where the editor was opened from, without it.
+      await tester.tap(find.byKey(const Key('nav-routing')));
+      await tester.pumpAndSettle();
+      expect(find.byType(RoutingEditor), findsNothing);
+      expect(find.text('Everyday routing'), findsOneWidget);
+      expect(tester.takeException(), isNull);
+    });
+
+    testWidgets(
+      'an import closes a routing editor opened before it ($windows)',
+      (tester) async {
+        final control = EditableRoutingControl()
+          ..routingSnapshot = routingFixture;
+        await mount(tester, control);
+        await openRoutingOverview(tester);
+        await tester.tap(find.byKey(const Key('routing-edit-rules')));
+        await tester.pumpAndSettle();
+        expect(find.byType(RoutingEditor), findsOneWidget);
+        final messenger = tester.binding.defaultBinaryMessenger;
+        messenger.setMockMethodCallHandler(
+          SystemChannels.platform,
+          (call) async =>
+              call.method == 'Clipboard.getData' ? {'text': 'vless://x'} : null,
+        );
+        addTearDown(
+          () =>
+              messenger.setMockMethodCallHandler(SystemChannels.platform, null),
+        );
+        // Imported from the sidebar with the editor still open.
+        await tester.tap(find.byKey(const Key('import-toggle')));
+        await tester.pumpAndSettle();
+        await tester.tap(find.byKey(const Key('import-clipboard')));
+        await tester.pumpAndSettle();
+        expect(control.importedProfiles, ['vless://x']);
+        // The import lands on Home; Routing then shows the profile as imported,
+        // not the editor holding it as it was.
+        expect(find.byType(RoutingEditor), findsNothing);
+        await tester.tap(find.byKey(const Key('nav-routing')));
+        await tester.pumpAndSettle();
+        expect(find.byType(RoutingEditor), findsNothing);
+        expect(find.byKey(const Key('routing-overview')), findsOneWidget);
         expect(tester.takeException(), isNull);
       },
     );
@@ -149,9 +251,10 @@ void main() {
         final control = EditableRoutingControl()
           ..routingSnapshot = routingFixture;
         await mount(tester, control);
-        await tester.tap(find.byKey(const Key('nav-routing')));
+        await openRoutingOverview(tester);
+        await tester.tap(find.byKey(const Key('routing-edit-rules')));
         await tester.pumpAndSettle();
-        await tester.tap(find.text('Everyday routing'));
+        await tester.tap(find.byKey(const ValueKey('routing-text:direct')));
         await tester.pumpAndSettle();
         await tester.enterText(
           find.byKey(const ValueKey('routing-field:DirectSites')),
@@ -166,10 +269,17 @@ void main() {
         await tester.tap(find.text('Advanced'));
         await tester.pumpAndSettle();
         await tester.enterText(
-          find.widgetWithText(TextField, 'Profile name'),
+          find.byKey(const ValueKey('routing-field:Name')),
           'Draft name',
         );
         await tester.tap(find.text('Rules'));
+        await tester.pumpAndSettle();
+        // The rule typed before shows as a chip, and in the group's text.
+        expect(
+          find.byKey(const ValueKey('routing-chip:domain:example.org')),
+          findsOneWidget,
+        );
+        await tester.tap(find.byKey(const ValueKey('routing-text:direct')));
         await tester.pumpAndSettle();
         expect(
           tester
@@ -186,7 +296,9 @@ void main() {
         expect(saved['Name'], 'Draft name');
         expect(saved['RemoteDNSIP'], '9.9.9.9');
         expect(saved['DirectSites'], ['domain:example.org']);
-        expect(find.byType(AlertDialog), findsNothing);
+        expect(find.byType(RoutingEditor), findsNothing);
+        // Save goes back to the profiles it was opened from.
+        expect(find.text('Everyday routing'), findsOneWidget);
         expect(tester.takeException(), isNull);
       },
     );
@@ -257,8 +369,7 @@ void main() {
       (tester) async {
         final control = FakeTunnelControl()..routingSnapshot = routingFixture;
         await mount(tester, control);
-        await tester.tap(find.byKey(const Key('nav-routing')));
-        await tester.pumpAndSettle();
+        await openRoutingOverview(tester);
         expect(find.byKey(const ValueKey('routing-list')), findsOneWidget);
         expect(find.text('Everyday routing'), findsOneWidget);
         expect(find.textContaining('363273'), findsNothing);
@@ -280,15 +391,16 @@ void main() {
         await tester.tap(find.byTooltip('Refresh profiles'));
         await tester.pumpAndSettle();
         expect(control.routingReads, 2);
-        await tester.tap(find.byKey(const ValueKey('routing-enabled:route')));
-        await tester.pumpAndSettle();
-        expect(control.routingActions, ['enable:route:false']);
         Future<void> action(String label) async {
           await tester.tap(find.byKey(const ValueKey('routing-actions:route')));
           await tester.pumpAndSettle();
           await tester.tap(find.text(label));
           await tester.pumpAndSettle();
         }
+
+        await tester.tap(find.byKey(const Key('routing-profile-enabled')));
+        await tester.pumpAndSettle();
+        expect(control.routingActions, ['enable:route:false']);
 
         await action('Profile details');
         expect(find.textContaining('363273'), findsOneWidget);
@@ -297,9 +409,10 @@ void main() {
         await tester.pumpAndSettle();
         await tester.tap(find.text('Done'));
         await tester.pumpAndSettle();
-        for (final label in ['Refresh routing data', 'Duplicate']) {
-          await action(label);
-        }
+        // Refresh sits beside the picker, as a subscription's does.
+        await tester.tap(find.byKey(const Key('routing-refresh-profile')));
+        await tester.pumpAndSettle();
+        await action('Duplicate');
         // Destructive actions ask first; Cancel leaves the profile alone.
         await action('Delete');
         await tester.tap(
@@ -344,8 +457,7 @@ void main() {
       (tester) async {
         final control = FakeTunnelControl()..routingSnapshot = routingFixture;
         await mount(tester, control);
-        await tester.tap(find.byKey(const Key('nav-routing')));
-        await tester.pumpAndSettle();
+        await openRoutingOverview(tester);
         await tester.tap(find.byKey(const ValueKey('routing-actions:route')));
         await tester.pumpAndSettle();
         await tester.tap(find.text('Profile details'));
@@ -386,8 +498,7 @@ void main() {
         );
         final control = FakeTunnelControl()..routingSnapshot = routingFixture;
         await mount(tester, control);
-        await tester.tap(find.byKey(const Key('nav-routing')));
-        await tester.pumpAndSettle();
+        await openRoutingOverview(tester);
         await tester.tap(find.byKey(const ValueKey('routing-actions:route')));
         await tester.pumpAndSettle();
         await tester.tap(find.text('Share routing profile'));
@@ -426,8 +537,7 @@ void main() {
           ..routingSnapshot = routingFixture
           ..qrReply = base64Encode(png);
         await mount(tester, control);
-        await tester.tap(find.byKey(const Key('nav-routing')));
-        await tester.pumpAndSettle();
+        await openRoutingOverview(tester);
         Future<void> share() async {
           await tester.tap(find.byKey(const ValueKey('routing-actions:route')));
           await tester.pumpAndSettle();
@@ -490,8 +600,7 @@ void main() {
       (tester) async {
         final control = FakeTunnelControl()..routingSnapshot = routingFixture;
         await mount(tester, control);
-        await tester.tap(find.byKey(const Key('nav-routing')));
-        await tester.pumpAndSettle();
+        await openRoutingOverview(tester);
         Future<void> export() async {
           await tester.tap(find.byKey(const ValueKey('routing-actions:route')));
           await tester.pumpAndSettle();
@@ -568,9 +677,9 @@ void main() {
             assignments: const {},
           );
         await mount(tester, control);
-        await tester.tap(find.byKey(const Key('nav-routing')));
-        await tester.pumpAndSettle();
-        Future<void> details(String id) async {
+        await openRoutingOverview(tester);
+        Future<void> details(String id, String name) async {
+          await showRoutingProfile(tester, name);
           await tester.tap(find.byKey(ValueKey('routing-actions:$id')));
           await tester.pumpAndSettle();
           await tester.tap(find.text('Profile details'));
@@ -578,11 +687,11 @@ void main() {
         }
 
         // A profile without managed lists has nothing to refresh.
-        await details('plain');
+        await details('plain', 'Plain routing');
         expect(find.text('Refresh lists'), findsNothing);
         await tester.tap(find.text('Done'));
         await tester.pumpAndSettle();
-        await details('route');
+        await details('route', 'Everyday routing');
         final refresh = find.byKey(
           const ValueKey('routing-refresh-lists:route'),
         );
@@ -633,12 +742,310 @@ void main() {
           assignments: const {},
         );
       await mount(tester, control);
-      await tester.tap(find.byKey(const Key('nav-routing')));
-      await tester.pumpAndSettle();
+      await showRoutingProfile(tester, 'Everyday routing');
       expect(find.textContaining('Subscription · Edited'), findsOneWidget);
       await tester.tap(find.byKey(const ValueKey('routing-actions:route')));
       await tester.pumpAndSettle();
       expect(find.text('Reset to subscription version'), findsOneWidget);
+    });
+
+    testWidgets('Duplicate shows the copy on the Routing page ($windows)', (
+      tester,
+    ) async {
+      final control = FakeTunnelControl()..routingSnapshot = routingFixture;
+      await mount(tester, control);
+      await openRoutingOverview(tester);
+      // The core answers with the copy added.
+      final original = routingFixture.profiles.single;
+      control.routingSnapshot = RoutingSnapshot(
+        profiles: [
+          original,
+          // A provider's profile that arrived meanwhile is not the copy.
+          RoutingProfile(
+            id: 'arrived',
+            name: 'Everyday routing',
+            source: 'subscription',
+            edited: false,
+            enabled: true,
+            geofileStatus: 'ready',
+            json: original.json,
+          ),
+          RoutingProfile(
+            id: 'copy',
+            name: 'Everyday routing copy',
+            source: 'custom',
+            edited: false,
+            enabled: true,
+            geofileStatus: 'ready',
+            json: original.json,
+          ),
+        ],
+        assignments: routingFixture.assignments,
+      );
+      await tester.tap(find.byKey(const ValueKey('routing-actions:route')));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Duplicate'));
+      await tester.pumpAndSettle();
+      expect(control.routingActions, ['duplicate:route']);
+      expect(
+        find.byKey(const ValueKey('routing-actions:copy')),
+        findsOneWidget,
+      );
+      // Shown, not given to the subscription.
+      expect(find.byKey(const Key('routing-viewing')), findsOneWidget);
+      expect(tester.takeException(), isNull);
+    });
+
+    testWidgets(
+      'duplicate opens the exact duplicatedId returned by the backend ($windows)',
+      (tester) async {
+        final control = FakeTunnelControl()..routingSnapshot = routingFixture;
+        await mount(tester, control);
+        await openRoutingOverview(tester);
+        final original = routingFixture.profiles.single;
+        control.routingSnapshot = RoutingSnapshot(
+          profiles: [
+            original,
+            RoutingProfile(
+              id: 'exact-copy',
+              name: 'Everyday routing copy',
+              source: 'custom',
+              edited: false,
+              enabled: true,
+              geofileStatus: 'ready',
+              json: original.json,
+            ),
+            // Even another new custom profile with the same prefix after it.
+            RoutingProfile(
+              id: 'unrelated',
+              name: 'Everyday routing imported',
+              source: 'custom',
+              edited: false,
+              enabled: true,
+              geofileStatus: 'ready',
+              json: original.json,
+            ),
+          ],
+          assignments: routingFixture.assignments,
+          duplicatedId: 'exact-copy',
+        );
+        await tester.tap(find.byKey(const ValueKey('routing-actions:route')));
+        await tester.pumpAndSettle();
+        await tester.tap(find.text('Duplicate'));
+        await tester.pumpAndSettle();
+        expect(
+          find.byKey(const ValueKey('routing-actions:exact-copy')),
+          findsOneWidget,
+        );
+        expect(tester.takeException(), isNull);
+      },
+    );
+
+    testWidgets(
+      'switching server clears a pinned routing preview ($windows)',
+      (tester) async {
+        final original = routingFixture.profiles.single;
+        final second = RoutingProfile(
+          id: 'second-route',
+          name: 'Second rules',
+          source: 'custom',
+          edited: false,
+          enabled: true,
+          geofileStatus: 'ready',
+          json: original.json,
+        );
+        final preview = RoutingProfile(
+          id: 'preview-route',
+          name: 'Preview rules',
+          source: 'custom',
+          edited: false,
+          enabled: true,
+          geofileStatus: 'ready',
+          json: original.json,
+        );
+        const groups = [
+          SubscriptionGroup(
+            id: 'g1',
+            name: 'Provider One',
+            status: 'ready',
+            nodes: [
+              SubscriptionNode(
+                id: 'n1',
+                name: 'DE-1',
+                protocol: 'VLESS',
+                transport: 'TCP',
+                security: 'REALITY',
+                selected: true,
+              ),
+            ],
+          ),
+          SubscriptionGroup(
+            id: 'g2',
+            name: 'Provider Two',
+            status: 'ready',
+            nodes: [
+              SubscriptionNode(
+                id: 'n2',
+                name: 'NL-1',
+                protocol: 'VLESS',
+                transport: 'TCP',
+                security: 'REALITY',
+                selected: false,
+              ),
+            ],
+          ),
+        ];
+        final control = FakeTunnelControl()
+          ..snapshot = const SubscriptionSnapshot(
+            selectedNodeId: 'n1',
+            subscriptions: groups,
+          )
+          ..routingSnapshot = RoutingSnapshot(
+            profiles: [original, second, preview],
+            assignments: const {'g1': 'route', 'g2': 'second-route'},
+          );
+        control.onSelect = () async {
+          control.snapshot = const SubscriptionSnapshot(
+            selectedNodeId: 'n2',
+            subscriptions: groups,
+          );
+          return NodeSelectionResult(
+            state: control.phase,
+            subscriptions: control.snapshot,
+          );
+        };
+        await mount(tester, control);
+        await openRoutingOverview(tester);
+        await showRoutingProfile(tester, 'Preview rules');
+        expect(find.byKey(const Key('routing-viewing')), findsOneWidget);
+        // Switch server on Home to Provider Two.
+        await tester.tap(find.byKey(const Key('nav-home')));
+        await tester.pumpAndSettle();
+        await tester.ensureVisible(find.text('NL-1'));
+        await tester.pumpAndSettle();
+        await tester.tap(find.text('NL-1'));
+        await tester.pumpAndSettle();
+        expect(control.selectedIDs, ['n2']);
+        await openRoutingOverview(tester);
+        // Routing follows Provider Two's assigned profile, not the old preview.
+        expect(find.byKey(const Key('routing-viewing')), findsNothing);
+        expect(
+          find.byKey(const ValueKey('routing-actions:second-route')),
+          findsOneWidget,
+        );
+        expect(tester.takeException(), isNull);
+      },
+    );
+
+    testWidgets(
+      'using a turned-off profile turns it on, and Back to current leaves it ($windows)',
+      (tester) async {
+        final original = routingFixture.profiles.single;
+        final control = FakeTunnelControl()
+          ..routingSnapshot = RoutingSnapshot(
+            profiles: [
+              original,
+              RoutingProfile(
+                id: 'old',
+                name: 'Old rules',
+                source: 'custom',
+                edited: false,
+                enabled: false,
+                geofileStatus: 'ready',
+                json: original.json,
+              ),
+            ],
+            assignments: routingFixture.assignments,
+          );
+        await mount(tester, control);
+        await openRoutingOverview(tester);
+        await showRoutingProfile(tester, 'Old rules');
+        expect(find.byKey(const Key('routing-viewing')), findsOneWidget);
+        await tester.tap(find.byKey(const Key('routing-use-profile')));
+        await tester.pumpAndSettle();
+        expect(control.routingActions, ['enable:old:true', 'assign:group:old']);
+
+        await tester.tap(find.byKey(const Key('routing-view-current')));
+        await tester.pumpAndSettle();
+        expect(find.byKey(const Key('routing-viewing')), findsNothing);
+        expect(
+          find.byKey(const ValueKey('routing-actions:route')),
+          findsOneWidget,
+        );
+        expect(tester.takeException(), isNull);
+      },
+    );
+
+    testWidgets(
+      'a failed routing data refresh shows the error it left ($windows)',
+      (tester) async {
+        final control = _FailingGeofiles()..routingSnapshot = routingFixture;
+        await mount(tester, control);
+        await openRoutingOverview(tester);
+        expect(find.byKey(const Key('routing-profile-problem')), findsNothing);
+        await tester.tap(find.byKey(const Key('routing-refresh-profile')));
+        await tester.pumpAndSettle();
+        expect(control.routingActions, ['refresh:route:all']);
+        expect(
+          find.byKey(const Key('routing-profile-problem')),
+          findsOneWidget,
+        );
+        expect(tester.takeException(), isNull);
+      },
+    );
+
+    test('macOS list errors read as the profile\'s managed error', () {
+      RoutingProfile read(Object? error) => RoutingProfile.fromMap({
+        'id': 'a',
+        'name': 'A',
+        'source': 'manual',
+        'edited': false,
+        'enabled': true,
+        'geofileStatus': 'ready',
+        'json': '{}',
+        'managedStatus': [
+          {'id': 'one', 'error': null},
+          {'id': 'two', 'error': error},
+        ],
+      });
+      expect(read(null).managedError, isNull);
+      expect(read('refresh').managedErrorCode, 'fetch_failed');
+      expect(read('authorization').managedErrorCode, 'approval_required');
+      expect(read('refresh').managedError, isNotEmpty);
+    });
+
+    testWidgets('Edit DNS from Settings goes back to Settings ($windows)', (
+      tester,
+    ) async {
+      final control = EditableRoutingControl()
+        ..routingSnapshot = routingFixture
+        // DNS from the routing profile lists the profiles to edit.
+        ..settings = const TunnelSettings(
+          profileDNSMode: 'routing',
+          useDNSFromJSON: true,
+        );
+      await mount(tester, control);
+      for (final leave in ['routing-back', 'Cancel']) {
+        await openSettings(tester);
+        await selectCategory(tester, SettingsCategory.dns);
+        await tester.tap(find.text('Edit DNS'));
+        await tester.pumpAndSettle();
+        expect(find.byType(RoutingEditor), findsOneWidget);
+        expect(find.text('Back to Settings'), findsOneWidget);
+        await tester.tap(
+          leave == 'Cancel'
+              ? find.text('Cancel').last
+              : find.byKey(const Key('routing-back')),
+        );
+        await tester.pumpAndSettle();
+        expect(find.byType(RoutingEditor), findsNothing);
+        expect(find.text('Edit DNS'), findsOneWidget);
+      }
+      // Routing itself shows its overview, not the editor.
+      await tester.tap(find.byKey(const Key('nav-routing')));
+      await tester.pumpAndSettle();
+      expect(find.byKey(const Key('routing-overview')), findsOneWidget);
+      expect(tester.takeException(), isNull);
     });
 
     testWidgets('a routing save waits for a tray Connect ($windows)', (
@@ -649,9 +1056,8 @@ void main() {
         ..routingSnapshot = routingFixture
         ..onConnect = () => connecting.future;
       await mount(tester, control);
-      await tester.tap(find.byKey(const Key('nav-routing')));
-      await tester.pumpAndSettle();
-      await tester.tap(find.text('Everyday routing'));
+      await openRoutingOverview(tester);
+      await tester.tap(find.byKey(const Key('routing-edit-rules')));
       await tester.pumpAndSettle();
       const channel = DesktopIntegration.channel;
       await tester.binding.defaultBinaryMessenger.handlePlatformMessage(
@@ -694,12 +1100,19 @@ void main() {
           assignments: const {},
         );
       await mount(tester, control);
-      await tester.tap(find.byKey(const Key('nav-routing')));
-      await tester.pumpAndSettle();
-      expect(find.text('Managed lists need attention'), findsOneWidget);
-      await tester.tap(find.byKey(const ValueKey('routing-actions:route')));
-      await tester.pumpAndSettle();
-      await tester.tap(find.text('Profile details'));
+      await showRoutingProfile(tester, 'Everyday routing');
+      // Said under the picker, with the details that say why.
+      final note = find.byKey(const Key('routing-profile-problem'));
+      expect(
+        find.descendant(
+          of: note,
+          matching: find.text('Managed lists need attention'),
+        ),
+        findsOneWidget,
+      );
+      await tester.tap(
+        find.descendant(of: note, matching: find.text('Profile details')),
+      );
       await tester.pumpAndSettle();
       expect(find.text('Managed lists: $reason'), findsOneWidget);
       expect(tester.takeException(), isNull);
@@ -729,11 +1142,13 @@ void main() {
           assignments: const {},
         );
       await mount(tester, control);
-      await tester.tap(find.byKey(const Key('nav-routing')));
-      await tester.pumpAndSettle();
-      await tester.tap(find.byKey(const ValueKey('routing-actions:route')));
-      await tester.pumpAndSettle();
-      await tester.tap(find.text('Profile details'));
+      await showRoutingProfile(tester, 'Everyday routing');
+      await tester.tap(
+        find.descendant(
+          of: find.byKey(const Key('routing-profile-problem')),
+          matching: find.text('Profile details'),
+        ),
+      );
       await tester.pumpAndSettle();
       expect(
         find.text(
@@ -778,5 +1193,35 @@ void main() {
         expect(tester.takeException(), isNull);
       },
     );
+  }
+}
+
+/// The core saves why a routing data download failed, then reports it.
+final class _FailingGeofiles extends FakeTunnelControl {
+  @override
+  Future<RoutingSnapshot> refreshRoutingGeofiles(
+    String id, {
+    String? file,
+  }) async {
+    routingActions.add('refresh:$id:${file ?? 'all'}');
+    final profile = routingSnapshot.profiles.single;
+    routingSnapshot = RoutingSnapshot(
+      profiles: [
+        RoutingProfile(
+          id: profile.id,
+          name: profile.name,
+          source: profile.source,
+          edited: profile.edited,
+          enabled: profile.enabled,
+          geofileStatus: 'failed',
+          geofileError: 'The download failed.',
+          geofileErrorCode: 'fetch_failed',
+          json: profile.json,
+          geofiles: profile.geofiles,
+        ),
+      ],
+      assignments: routingSnapshot.assignments,
+    );
+    throw PlatformException(code: 'fetch_failed');
   }
 }

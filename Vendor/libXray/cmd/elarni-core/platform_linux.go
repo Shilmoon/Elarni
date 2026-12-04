@@ -134,7 +134,8 @@ func platformRequest(method string, payload json.RawMessage) (any, error, bool) 
 		if json.Unmarshal(payload, &request) != nil {
 			return nil, errors.New("invalid_assets"), true
 		}
-		return map[string]any{}, retireAssets(root, request.Keep), true
+		// The interface names originals of revisions prepared before it read them.
+		return map[string]any{"root": root}, retireAssets(root, request.Keep), true
 	case "runXrayFromJson", "ping", "validateConfig":
 		var request struct {
 			AssetRevision string `json:"assetRevision"`

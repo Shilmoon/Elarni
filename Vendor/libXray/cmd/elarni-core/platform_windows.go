@@ -51,7 +51,9 @@ func platformRequest(method string, payload json.RawMessage) (any, error, bool) 
 		if err != nil {
 			return nil, errors.New("assets_unavailable"), true
 		}
-		return map[string]any{}, retireAssets(filepath.Join(root, "Elarni", "assets"), request.Keep), true
+		root = filepath.Join(root, "Elarni", "assets")
+		// The interface names originals of revisions prepared before it read them.
+		return map[string]any{"root": root}, retireAssets(root, request.Keep), true
 	case "runVPN":
 		data, err := runVPN(payload)
 		return data, err, true

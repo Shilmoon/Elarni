@@ -197,6 +197,7 @@ class ElarniSelect<T> extends StatefulWidget {
     required this.onChanged,
     this.label,
     this.hint,
+    this.selectedChild,
     this.isExpanded = false,
     super.key,
   });
@@ -206,6 +207,9 @@ class ElarniSelect<T> extends StatefulWidget {
   final ValueChanged<T?>? onChanged;
   final String? label;
   final Widget? hint;
+
+  /// Shown in the closed control in place of the chosen item's child.
+  final Widget? selectedChild;
   final bool isExpanded;
 
   @override
@@ -372,8 +376,9 @@ class _ElarniSelectState<T> extends State<ElarniSelect<T>> {
                 child: Row(
                   children: [
                     Expanded(
-                      child:
-                          selected?.child ?? widget.hint ?? Text(l10n.select),
+                      child: selected == null
+                          ? widget.hint ?? Text(l10n.select)
+                          : widget.selectedChild ?? selected.child,
                     ),
                     const SizedBox(width: 12),
                     Icon(

@@ -515,243 +515,73 @@ extension _HomePages on _ElarniHomeState {
         onOpenLink: _busy ? null : () => _openProviderLink(group.id, 'banner'),
       );
 
-  List<Widget> _routingItems() {
-    final scheme = Theme.of(context).colorScheme;
-    final subscriptions = {
-      for (final group in _subscriptions.subscriptions) group.id: group.name,
-    };
-    final groups = <String?, List<RoutingProfile>>{};
-    for (final profile in _routing.profiles) {
-      final owner = subscriptions.containsKey(profile.providerSubscriptionId)
-          ? profile.providerSubscriptionId
-          : null;
-      (groups[owner] ??= []).add(profile);
+  /// Does what the Routing page's profile menu was asked to [profile].
+  Future<void> _profileAction(
+    RoutingProfile profile,
+    ProfileAction action,
+  ) async {
+    final control = widget.tunnelControl;
+    switch (action) {
+      case ProfileAction.edit:
+        _editStructuredRouting(profile);
+      case ProfileAction.json:
+        _editRouting(profile);
+      case ProfileAction.details:
+        _showRoutingDetails(profile.id);
+      case ProfileAction.refresh:
+        _runRouting(() => control.refreshRoutingGeofiles(profile.id));
+      case ProfileAction.share:
+        _shareRouting(profile);
+      case ProfileAction.export:
+        _saveFile('json', utf8.encode(profile.json));
+      case ProfileAction.duplicate:
+        final before = {for (final other in _routing.profiles) other.id};
+        if (await _runRouting(
+              () => control.duplicateRoutingProfile(profile.id),
+            ) &&
+            mounted) {
+          // Prefer the exact copy ID returned by the backend; fall back to
+          // matching a newly added custom copy for fakes that omit it.
+          final targetId =
+              _routing.duplicatedId ??
+              _routing.profiles
+                  .where(
+                    (other) =>
+                        !before.contains(other.id) &&
+                        !other.fromSubscription &&
+                        other.name.startsWith(profile.name),
+                  )
+                  .lastOrNull
+                  ?.id;
+          if (targetId != null &&
+              _routing.profiles.any((other) => other.id == targetId)) {
+            _set(() => _viewedRoutingProfile = targetId);
+          }
+        }
+      case ProfileAction.enable || ProfileAction.disable:
+        _runRouting(
+          () => control.setRoutingProfileEnabled(
+            profile.id,
+            action == ProfileAction.enable,
+          ),
+        );
+      case ProfileAction.reset:
+        if (await _confirmRouting(
+          l10n.resetRoutingProfileQuestion,
+          l10n.replaceEditsQuestion(profile.name),
+          l10n.reset,
+        )) {
+          _runRouting(() => control.resetRoutingProfile(profile.id));
+        }
+      case ProfileAction.delete:
+        if (await _confirmRouting(
+          l10n.deleteRoutingProfileQuestion,
+          l10n.deleteProfileAndRulesQuestion(profile.name),
+          l10n.delete,
+        )) {
+          _runRouting(() => control.deleteRoutingProfile(profile.id));
+        }
     }
-    return [
-      if (_routing.profiles.isEmpty)
-        Padding(
-          padding: const EdgeInsets.all(24),
-          child: Column(
-            children: [
-              const Icon(CupertinoIcons.arrow_branch, size: 28),
-              const SizedBox(height: 16),
-              Text(l10n.noRoutingProfiles),
-              const SizedBox(height: 8),
-              Text(
-                l10n.routingEmptyHelp,
-                textAlign: TextAlign.center,
-                style: TextStyle(color: scheme.onSurfaceVariant),
-              ),
-            ],
-          ),
-        ),
-      for (final group in groups.entries)
-        Padding(
-          key: ValueKey('routing-group:${group.key ?? "unassociated"}'),
-          padding: const EdgeInsets.only(top: 8, bottom: 8),
-          child: ExpansionTile(
-            key: PageStorageKey<String>(
-              'routing-group-tile:${group.key ?? "unassociated"}',
-            ),
-            initiallyExpanded: true,
-            tilePadding: const EdgeInsets.symmetric(horizontal: 20),
-            shape: const Border(),
-            collapsedShape: const Border(),
-            expandedCrossAxisAlignment: CrossAxisAlignment.stretch,
-            title: Row(
-              children: [
-                Expanded(
-                  child: Semantics(
-                    header: true,
-                    child: Text(
-                      subscriptions[group.key] ?? l10n.otherProfiles,
-                      style: const TextStyle(
-                        fontSize: 17,
-                        fontWeight: FontWeight.w600,
-                      ),
-                    ),
-                  ),
-                ),
-                Text(
-                  l10n.profileCount(group.value.length),
-                  style: TextStyle(
-                    fontSize: 12,
-                    color: scheme.onSurfaceVariant,
-                  ),
-                ),
-              ],
-            ),
-            children: [
-              for (final profile in group.value) ...[
-                Padding(
-                  key: ValueKey('routing:${profile.id}'),
-                  padding: const EdgeInsets.fromLTRB(40, 2, 8, 2),
-                  child: Row(
-                    children: [
-                      Expanded(
-                        child: InkWell(
-                          borderRadius: BorderRadius.circular(8),
-                          onTap: _busy
-                              ? null
-                              : () => _editStructuredRouting(profile),
-                          child: Padding(
-                            padding: const EdgeInsets.symmetric(vertical: 6),
-                            child: Column(
-                              crossAxisAlignment: CrossAxisAlignment.start,
-                              children: [
-                                Tooltip(
-                                  message: profile.name,
-                                  child: Text(
-                                    profile.name,
-                                    maxLines: 2,
-                                    overflow: TextOverflow.ellipsis,
-                                    style: const TextStyle(
-                                      fontSize: 14,
-                                      fontWeight: FontWeight.w500,
-                                    ),
-                                  ),
-                                ),
-                                const SizedBox(height: 2),
-                                Text(
-                                  profile.geofileError != null
-                                      ? l10n.downloadNeedsAttention
-                                      : profile.managedError != null
-                                      ? l10n.managedListsNeedAttention
-                                      : '${profile.fromSubscription ? l10n.profileFromSubscription : l10n.profileCustom}${profile.edited ? ' · ${l10n.profileEdited}' : ''}',
-                                  style: TextStyle(
-                                    fontSize: 12,
-                                    color:
-                                        profile.geofileError != null ||
-                                            profile.managedError != null
-                                        ? scheme.error
-                                        : scheme.onSurfaceVariant,
-                                  ),
-                                ),
-                              ],
-                            ),
-                          ),
-                        ),
-                      ),
-                      Semantics(
-                        label: l10n.enableProfile(profile.name),
-                        child: Checkbox(
-                          key: ValueKey('routing-enabled:${profile.id}'),
-                          value: profile.enabled,
-                          onChanged: _busy
-                              ? null
-                              : (enabled) => _runRouting(
-                                  () => widget.tunnelControl
-                                      .setRoutingProfileEnabled(
-                                        profile.id,
-                                        enabled!,
-                                      ),
-                                ),
-                        ),
-                      ),
-                      PopupMenuButton<String>(
-                        key: ValueKey('routing-actions:${profile.id}'),
-                        tooltip: l10n.actionsFor(profile.name),
-                        enabled: !_busy,
-                        icon: const Icon(CupertinoIcons.ellipsis, size: 20),
-                        itemBuilder: (_) => [
-                          PopupMenuItem(
-                            value: 'edit',
-                            child: Text(l10n.editRoutingAndDns),
-                          ),
-                          PopupMenuItem(
-                            value: 'details',
-                            child: Text(l10n.profileDetails),
-                          ),
-                          PopupMenuItem(
-                            value: 'refresh',
-                            child: Text(l10n.refreshRoutingData),
-                          ),
-                          PopupMenuItem(
-                            value: 'json',
-                            child: Text(l10n.editJson),
-                          ),
-                          PopupMenuItem(
-                            value: 'share',
-                            child: Text(l10n.shareRoutingProfile),
-                          ),
-                          PopupMenuItem(
-                            value: 'export',
-                            child: Text(l10n.exportJson),
-                          ),
-                          PopupMenuItem(
-                            value: 'duplicate',
-                            child: Text(l10n.duplicate),
-                          ),
-                          if (profile.fromSubscription)
-                            PopupMenuItem(
-                              value: 'reset',
-                              child: Text(l10n.resetToSubscriptionVersion),
-                            ),
-                          const PopupMenuDivider(),
-                          PopupMenuItem(
-                            value: 'delete',
-                            child: Text(l10n.delete),
-                          ),
-                        ],
-                        onSelected: (action) async {
-                          switch (action) {
-                            case 'edit':
-                              _editStructuredRouting(profile);
-                            case 'details':
-                              _showRoutingDetails(profile.id);
-                            case 'json':
-                              _editRouting(profile);
-                            case 'share':
-                              _shareRouting(profile);
-                            case 'export':
-                              _saveFile('json', utf8.encode(profile.json));
-                            case 'refresh':
-                              _runRouting(
-                                () => widget.tunnelControl
-                                    .refreshRoutingGeofiles(profile.id),
-                              );
-                            case 'duplicate':
-                              _runRouting(
-                                () => widget.tunnelControl
-                                    .duplicateRoutingProfile(profile.id),
-                              );
-                            case 'reset':
-                              if (await _confirmRouting(
-                                l10n.resetRoutingProfileQuestion,
-                                l10n.replaceEditsQuestion(profile.name),
-                                l10n.reset,
-                              ))
-                                _runRouting(
-                                  () => widget.tunnelControl
-                                      .resetRoutingProfile(profile.id),
-                                );
-                            case 'delete':
-                              if (await _confirmRouting(
-                                l10n.deleteRoutingProfileQuestion,
-                                l10n.deleteProfileAndRulesQuestion(
-                                  profile.name,
-                                ),
-                                l10n.delete,
-                              ))
-                                _runRouting(
-                                  () => widget.tunnelControl
-                                      .deleteRoutingProfile(profile.id),
-                                );
-                          }
-                        },
-                      ),
-                    ],
-                  ),
-                ),
-                const Padding(
-                  padding: EdgeInsets.only(left: 40, right: 20),
-                  child: Divider(),
-                ),
-              ],
-            ],
-          ),
-        ),
-    ];
   }
 
   SubscriptionGroup? get _selectedSubscription {

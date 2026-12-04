@@ -180,6 +180,10 @@ func prepareAssets(root string, request assetRequest, fetch assetFetch) (any, er
 	} else {
 		complete = true
 	}
+	// The interface reads the complete lists from the original (Elarni).
+	for _, file := range files {
+		file["original"] = filepath.Join(root, revision, file["name"].(string)+".original.dat")
+	}
 	return map[string]any{"assetRevision": revision, "geofiles": files,
 		"geofileStatus": "ready", "reductionStatus": status, "skippedGeodata": skipped}, nil
 }

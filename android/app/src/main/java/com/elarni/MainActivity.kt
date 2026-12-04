@@ -54,6 +54,8 @@ class InteractionModel : ViewModel() {
     var reviewingEditor = false
     /** Set while the open editor has unsaved edits: saves them for the move the user asked for. */
     var leaveSave: ((String) -> Unit)? = null
+    /** The open routing editor's Save, which the top bar's Save calls. */
+    var editorSave: (() -> Unit)? = null
     /** The move a draft save was started for ("back", "top", "tab <page>", "open <detail> <id>"); AppUI runs it once the draft is stored. */
     var leaveAfterSave: String? = null
     var leave by mutableStateOf<String?>(null)

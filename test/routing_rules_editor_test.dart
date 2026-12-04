@@ -1,0 +1,922 @@
+import 'dart:convert';
+
+import 'package:elarni/geodata.dart';
+import 'package:elarni/profile_lists.dart';
+import 'package:elarni/routing_editor.dart';
+import 'package:elarni/routing_overview.dart';
+import 'package:elarni/routing_rules_editor.dart';
+import 'package:elarni/rule_check.dart';
+import 'package:elarni/strings.dart';
+import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
+import 'package:flutter_test/flutter_test.dart';
+
+/// Lists as the profile's files would hold them, without reading a file.
+final class _Lists implements GeodataSource {
+  _Lists();
+
+  static GeoListInfo _info(String code, int count, List<String> examples) =>
+      (code: code, count: count, examples: examples, offset: 0, length: 0);
+
+  final sites = GeoIndex('/sites.dat', ListKind.sites, {
+    'win-spy': _info('WIN-SPY', 323, ['c.msn.com']),
+    'whitelist': _info('WHITELIST', 465, ['1c.ru', 'hh.ru']),
+    'youtube': _info('YOUTUBE', 177, ['yt.be', 'youtu.be']),
+    'twitch': _info('TWITCH', 40, ['twitch.tv']),
+  });
+  final networks = GeoIndex('/networks.dat', ListKind.networks, {
+    'direct': _info('DIRECT', 36529, ['2.26.8.0/24']),
+  });
+  final read = <String>[];
+
+  @override
+  Future<GeoIndex?> index(String path, ListKind kind) =>
+      Future.value(path == sites.path ? sites : networks);
+
+  @override
+  Future<GeoEntries?> entries(GeoIndex index, String code) {
+    read.add(code);
+    SiteEntry domain(String value) =>
+        (match: SiteMatch.domain, value: value, attributes: const []);
+    return Future.value(switch (code) {
+      'youtube' => GeoEntries.sites([
+        domain('youtube.com'),
+        domain('youtube.ru'),
+      ]),
+      'whitelist' => GeoEntries.sites([domain('hh.ru')]),
+      'win-spy' => GeoEntries.sites([domain('msn.com')]),
+      'twitch' => GeoEntries.sites([domain('twitch.tv')]),
+      'direct' => GeoEntries.networks([
+        (address: Uint8List.fromList([77, 88, 0, 0]), prefix: 18),
+      ]),
+      _ => null,
+    });
+  }
+}
+
+Map<String, Object?> _profile() => {
+  'Name': 'Fixture',
+  'RemoteDNSType': 'DoU',
+  'RemoteDNSIP': '1.1.1.1',
+  'DomesticDNSType': 'DoU',
+  'DomesticDNSIP': '8.8.8.8',
+  'RouteOrder': 'block-direct-proxy',
+  'BlockSites': ['geosite:win-spy'],
+  'DirectSites': ['domain:ru', 'lkfl2.nalog.ru', 'geosite:whitelist'],
+  'DirectIp': ['geoip:direct'],
+  'ProxySites': ['geosite:youtube'],
+};
+
+final class _Editor {
+  String? saved, closed;
+  var closes = 0;
+  final draft = RoutingEditorDraft();
+  final lists = _Lists();
+
+  Map<String, Object?> get result => jsonDecode(saved!) as Map<String, Object?>;
+}
+
+Future<_Editor> _open(
+  WidgetTester tester, [
+  Map<String, Object?>? profile,
+  Size size = const Size(1300, 1100),
+]) async {
+  await tester.binding.setSurfaceSize(size);
+  addTearDown(() => tester.binding.setSurfaceSize(null));
+  final editor = _Editor();
+  await tester.pumpWidget(
+    MaterialApp(
+      home: Scaffold(
+        body: Padding(
+          padding: const EdgeInsets.all(16),
+          child: RoutingEditor(
+            json: jsonEncode(profile ?? _profile()),
+            geofiles: const [
+              {'name': 'geosite', 'original': '/sites.dat'},
+              {'name': 'geoip', 'original': '/networks.dat'},
+            ],
+            geodata: editor.lists,
+            draft: editor.draft,
+            onSave: (content) async {
+              editor.saved = content;
+              return true;
+            },
+            onClose: (content) {
+              editor.closes++;
+              editor.closed = content;
+            },
+          ),
+        ),
+      ),
+    ),
+  );
+  await tester.pumpAndSettle();
+  return editor;
+}
+
+Finder _lane(String group) => find.byKey(ValueKey('routing-lane:$group'));
+Finder _inLane(String group, String text) =>
+    find.descendant(of: _lane(group), matching: find.text(text));
+Finder _changes(String text) => find.descendant(
+  of: find.byKey(const Key('routing-changes')),
+  matching: find.text(text),
+);
+
+Future<void> _save(WidgetTester tester) async {
+  await tester.tap(find.text('Validate and save'));
+  await tester.pumpAndSettle();
+}
+
+void main() {
+  testWidgets('groups show in the order they run, each rule by its name', (
+    tester,
+  ) async {
+    final editor = await _open(tester);
+    double top(String group) => tester.getTopLeft(_lane(group)).dy;
+    expect(top('block'), lessThan(top('direct')));
+    expect(top('direct'), lessThan(top('proxy')));
+    expect(_inLane('block', 'win-spy · 323 sites'), findsOneWidget);
+    expect(_inLane('direct', 'All .ru sites'), findsOneWidget);
+    expect(_inLane('direct', 'whitelist · 465 sites'), findsOneWidget);
+    expect(_inLane('direct', 'direct · 36,529 networks'), findsOneWidget);
+    expect(_inLane('proxy', 'YouTube · 177 sites'), findsOneWidget);
+    // A rule without a prefix is marked: it matches names that contain it.
+    expect(_inLane('direct', 'lkfl2.nalog.ru · contains'), findsOneWidget);
+    expect(find.text('No changes'), findsOneWidget);
+    expect(editor.draft.dirty, isFalse);
+  });
+
+  testWidgets('dragging a group changes the order Save writes', (tester) async {
+    final editor = await _open(tester);
+    final handle = find.byKey(const ValueKey('routing-drag:proxy'));
+    final gesture = await tester.startGesture(tester.getCenter(handle));
+    final distance =
+        tester.getTopLeft(_lane('block')).dy - tester.getCenter(handle).dy - 8;
+    for (var step = 0; step < 10; step++) {
+      await gesture.moveBy(Offset(0, distance / 10));
+      await tester.pump(const Duration(milliseconds: 16));
+    }
+    await gesture.up();
+    await tester.pumpAndSettle();
+    expect(
+      tester.getTopLeft(_lane('proxy')).dy,
+      lessThan(tester.getTopLeft(_lane('block')).dy),
+    );
+    expect(_changes('~ Order: Proxy → Block → Direct'), findsOneWidget);
+    expect(editor.draft.dirty, isTrue);
+    await _save(tester);
+    expect(editor.result['RouteOrder'], 'proxy-block-direct');
+    expect(editor.closes, 1);
+  });
+
+  testWidgets('what no rule takes goes to the server unless set otherwise', (
+    tester,
+  ) async {
+    // The decoder reads a missing GlobalProxy as true.
+    final editor = await _open(tester, _profile()..remove('RouteOrder'));
+    final fallback = find.byKey(const Key('routing-fallback'));
+    expect(
+      find.descendant(of: fallback, matching: find.text('Use proxy')),
+      findsOneWidget,
+    );
+    // Without RouteOrder the profile runs Block, Proxy, Direct.
+    expect(
+      tester.getTopLeft(_lane('proxy')).dy,
+      lessThan(tester.getTopLeft(_lane('direct')).dy),
+    );
+    await tester.tap(fallback);
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Connect directly').last);
+    await tester.pumpAndSettle();
+    expect(_changes('~ Everything else: Connect directly'), findsOneWidget);
+    await _save(tester);
+    expect(editor.result['GlobalProxy'], 'false');
+    expect(editor.result.containsKey('RouteOrder'), isFalse);
+  });
+
+  testWidgets('a rule says what it matches, moves and is removed', (
+    tester,
+  ) async {
+    final editor = await _open(tester);
+    final details = find.byKey(const Key('routing-rule-details'));
+    final height = tester.getSize(_lane('direct')).height;
+    await tester.tap(find.text('whitelist · 465 sites'));
+    await tester.pumpAndSettle();
+    // The details open over the page: nothing under the chip moves.
+    expect(tester.getSize(_lane('direct')).height, height);
+    expect(
+      find.descendant(of: details, matching: find.text('1c.ru · hh.ru · …')),
+      findsOneWidget,
+    );
+    // The group already says where its rules send connections.
+    expect(find.textContaining('Matching connections'), findsNothing);
+    await tester.sendKeyEvent(LogicalKeyboardKey.escape);
+    await tester.pumpAndSettle();
+    expect(details, findsNothing);
+
+    await tester.tap(find.text('whitelist · 465 sites'));
+    await tester.pumpAndSettle();
+    await tester.tap(
+      find.descendant(
+        of: details,
+        matching: find.byKey(const ValueKey('routing-move:proxy')),
+      ),
+    );
+    await tester.pumpAndSettle();
+    Finder chip(String group) => find.descendant(
+      of: _lane(group),
+      matching: find.byKey(const ValueKey('routing-chip:geosite:whitelist')),
+    );
+    expect(chip('proxy'), findsOneWidget);
+    expect(chip('direct'), findsNothing);
+    expect(details, findsNothing);
+
+    // A name without a prefix is turned into the site and its subdomains.
+    await tester.tap(find.text('lkfl2.nalog.ru · contains'));
+    await tester.pumpAndSettle();
+    expect(
+      find.textContaining('Names that contain “lkfl2.nalog.ru”'),
+      findsOneWidget,
+    );
+    await tester.tap(find.byKey(const Key('routing-use-domain')));
+    await tester.pumpAndSettle();
+    expect(
+      find.descendant(
+        of: _lane('direct'),
+        matching: find.byKey(
+          const ValueKey('routing-chip:domain:lkfl2.nalog.ru'),
+        ),
+      ),
+      findsOneWidget,
+    );
+
+    // A rule goes with its chip's ×, or with Remove in its details.
+    await tester.tap(
+      find.byKey(const ValueKey('routing-remove:geosite:win-spy')),
+    );
+    await tester.pumpAndSettle();
+    expect(find.text('win-spy · 323 sites'), findsNothing);
+    await tester.tap(find.text('YouTube · 177 sites'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const Key('routing-detail-remove')));
+    await tester.pumpAndSettle();
+    expect(find.text('YouTube · 177 sites'), findsNothing);
+    expect(details, findsNothing);
+    for (final line in [
+      '→ whitelist · 465 sites: Direct to Proxy',
+      '− win-spy · 323 sites, from Block',
+      '− YouTube · 177 sites, from Proxy',
+      '− lkfl2.nalog.ru, from Direct',
+      '+ lkfl2.nalog.ru, in Direct',
+    ]) {
+      expect(_changes(line), findsOneWidget, reason: line);
+    }
+    await _save(tester);
+    expect(editor.result['DirectSites'], [
+      'domain:ru',
+      'domain:lkfl2.nalog.ru',
+    ]);
+    expect(editor.result['ProxySites'], ['geosite:whitelist']);
+    expect(editor.result['BlockSites'], isEmpty);
+  });
+
+  testWidgets('a typed rule is explained, then added where it belongs', (
+    tester,
+  ) async {
+    final editor = await _open(tester);
+    final add = find.byKey(const ValueKey('routing-add:proxy'));
+    await tester.enterText(add, 'tiktok.com');
+    await tester.pumpAndSettle();
+    final explain = find.byKey(const ValueKey('routing-add-explain:proxy'));
+    expect(
+      find.descendant(
+        of: explain,
+        matching: find.textContaining('and also tiktok.com.example.net'),
+      ),
+      findsOneWidget,
+    );
+    await tester.tap(
+      find.byKey(const ValueKey('routing-add-use-domain:proxy')),
+    );
+    await tester.pumpAndSettle();
+    expect(
+      find.descendant(
+        of: explain,
+        matching: find.text('tiktok.com and its subdomains.'),
+      ),
+      findsOneWidget,
+    );
+    await tester.tap(find.byKey(const ValueKey('routing-add-button:proxy')));
+    await tester.pumpAndSettle();
+    expect(_inLane('proxy', 'tiktok.com'), findsOneWidget);
+
+    // Addresses join the network rules; a wrong one adds nothing.
+    await tester.enterText(add, '203.0.113.0/24\n192.0.2.1/33');
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const ValueKey('routing-add-button:proxy')));
+    await tester.pumpAndSettle();
+    expect(
+      find.text('192.0.2.1/33 is not an address, a network or a geoip: list.'),
+      findsOneWidget,
+    );
+    await tester.enterText(add, '203.0.113.0/24');
+    await tester.sendKeyEvent(LogicalKeyboardKey.enter);
+    await tester.pumpAndSettle();
+    expect(_inLane('proxy', '203.0.113.0/24'), findsOneWidget);
+
+    // A link becomes a downloaded list sending its sites to the group's
+    // way, shown below the groups: the core checks it after all of them.
+    await tester.enterText(add, 'https://lists.example/games.txt');
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const ValueKey('routing-add-button:proxy')));
+    await tester.pumpAndSettle();
+    expect(_inLane('proxy', 'lists.example · downloaded list'), findsNothing);
+    final downloaded = find.byKey(const Key('routing-managed-lists'));
+    expect(
+      find.descendant(
+        of: downloaded,
+        matching: find.text('lists.example · downloaded list'),
+      ),
+      findsOneWidget,
+    );
+    expect(
+      tester
+          .widget<RuleOutcome>(
+            find.descendant(of: downloaded, matching: find.byType(RuleOutcome)),
+          )
+          .action,
+      RuleAction.proxy,
+    );
+    expect(
+      tester.getTopLeft(downloaded).dy,
+      greaterThanOrEqualTo(tester.getBottomLeft(_lane('proxy')).dy),
+    );
+    await _save(tester);
+    expect(editor.result['ProxySites'], [
+      'geosite:youtube',
+      'domain:tiktok.com',
+    ]);
+    expect(editor.result['ProxyIp'], ['203.0.113.0/24']);
+    final sources = (editor.result['ManagedSources']! as List).cast<Map>();
+    expect(sources.single['url'], 'https://lists.example/games.txt');
+    expect(sources.single['destination'], 'proxy');
+  });
+
+  testWidgets('lists are picked from the profile’s files', (tester) async {
+    final editor = await _open(tester);
+    await tester.tap(find.byKey(const ValueKey('routing-add-list:proxy')));
+    await tester.pumpAndSettle();
+    final whitelist = find.byKey(
+      const ValueKey('routing-list-item:geosite:whitelist'),
+    );
+    expect(
+      find.descendant(
+        of: whitelist,
+        matching: find.text('in Direct   465 sites'),
+      ),
+      findsOneWidget,
+    );
+    expect(
+      find.byKey(const ValueKey('routing-list-item:geoip:direct')),
+      findsOneWidget,
+    );
+    await tester.enterText(find.byKey(const Key('routing-list-search')), 'twi');
+    await tester.pumpAndSettle();
+    expect(whitelist, findsNothing);
+    await tester.tap(
+      find.byKey(const ValueKey('routing-list-item:geosite:twitch')),
+    );
+    await tester.pumpAndSettle();
+    expect(_inLane('proxy', 'Twitch · 40 sites'), findsOneWidget);
+    expect(_changes('+ Twitch · 40 sites, in Proxy'), findsOneWidget);
+    await _save(tester);
+    expect(editor.result['ProxySites'], ['geosite:youtube', 'geosite:twitch']);
+  });
+
+  testWidgets('the check follows the rules as edited, before Save', (
+    tester,
+  ) async {
+    final editor = await _open(tester);
+    final result = find.byKey(const Key('routing-check-result'));
+    await tester.enterText(
+      find.byKey(const Key('routing-check')),
+      'youtube.ru',
+    );
+    await tester.pumpAndSettle();
+    expect(
+      find.descendant(of: result, matching: find.text('by All .ru sites')),
+      findsOneWidget,
+    );
+    expect(
+      find.text(
+        'YouTube · 177 sites in Proxy also has it, but Direct is checked first.',
+      ),
+      findsOneWidget,
+    );
+    // Only the lists of groups that could decide are read.
+    expect(editor.lists.read, containsAll(['win-spy', 'youtube']));
+
+    // Moved to Proxy, .ru sites no longer go direct.
+    await tester.tap(find.text('All .ru sites'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const ValueKey('routing-move:proxy')));
+    await tester.pumpAndSettle();
+    expect(
+      find.descendant(
+        of: result,
+        matching: find.text('by YouTube · 177 sites'),
+      ),
+      findsOneWidget,
+    );
+
+    await tester.enterText(find.byKey(const Key('routing-check')), '77.88.8.8');
+    await tester.pumpAndSettle();
+    expect(
+      find.descendant(
+        of: result,
+        matching: find.text('by direct · 36,529 networks'),
+      ),
+      findsOneWidget,
+    );
+    await tester.enterText(
+      find.byKey(const Key('routing-check')),
+      'example.org',
+    );
+    await tester.pumpAndSettle();
+    expect(
+      find.descendant(
+        of: result,
+        matching: find.text(
+          'No rule takes it, so it goes where everything else goes.',
+        ),
+      ),
+      findsOneWidget,
+    );
+    expect(find.textContaining('checks its address against'), findsOneWidget);
+  });
+
+  testWidgets('text and rules edit the same lines; long groups fold', (
+    tester,
+  ) async {
+    final editor = await _open(tester, {
+      ..._profile(),
+      'ProxySites': [for (var i = 0; i < 12; i++) 'full:s$i.example'],
+    });
+    expect(_inLane('proxy', 'full:s0.example'), findsNothing);
+    expect(_inLane('proxy', 's7.example'), findsOneWidget);
+    expect(_inLane('proxy', 's8.example'), findsNothing);
+    await tester.tap(find.byKey(const ValueKey('routing-more:proxy')));
+    await tester.pumpAndSettle();
+    expect(_inLane('proxy', 's11.example'), findsOneWidget);
+
+    await tester.tap(find.byKey(const ValueKey('routing-text:block')));
+    await tester.pumpAndSettle();
+    await tester.enterText(
+      find.byKey(const ValueKey('routing-field:BlockSites')),
+      'geosite:win-spy\nkeyword:tracker',
+    );
+    await tester.tap(find.byKey(const ValueKey('routing-text:block')));
+    await tester.pumpAndSettle();
+    expect(_inLane('block', 'keyword:tracker'), findsOneWidget);
+    expect(_changes('+ keyword:tracker, in Block'), findsOneWidget);
+    await tester.tap(find.text('Cancel'));
+    await tester.pumpAndSettle();
+    expect(editor.closes, 1);
+    expect(editor.closed, isNull);
+    expect(editor.saved, isNull);
+  });
+
+  test('changes outside the rules are named by their setting', () {
+    final before = {
+      'Name': 'A',
+      'RemoteDNSIP': '1.1.1.1',
+      'RemoteDNSType': 'DoU',
+      'DnsHosts': {'a.example': '192.0.2.1'},
+    };
+    final after = {
+      'Name': 'B',
+      'RemoteDNSIP': '9.9.9.9',
+      'RemoteDNSType': 'DoH',
+      'DnsHosts': {'a.example': '192.0.2.1'},
+    };
+    final changes = describeChanges(before, after);
+    expect(changes.map((change) => '$change'), [
+      '~ Profile name changed',
+      '~ Remote DNS changed',
+    ]);
+    expect(describeChanges(before, before), isEmpty);
+    // Each undoes alone, every key its name covers.
+    expect(changes[0].revert(), {...after, 'Name': 'A'});
+    expect(changes[1].revert(), {
+      ...after,
+      'RemoteDNSIP': '1.1.1.1',
+      'RemoteDNSType': 'DoU',
+    });
+  });
+
+  test('a rule change undoes to where the rule was', () {
+    final before = {
+      'BlockSites': ['geosite:ads', 'keyword:tracker'],
+      'DirectSites': ['domain:ru', 'geosite:whitelist', 'full:a.example'],
+      'ProxySites': ['geosite:youtube'],
+      'RouteOrder': 'block-direct-proxy',
+      'ManagedSources': [
+        {
+          'id': 'one',
+          'url': 'https://lists.example/a.txt',
+          'destination': 'block',
+        },
+        {
+          'id': 'two',
+          'url': 'https://lists.example/b.txt',
+          'destination': 'direct',
+        },
+      ],
+    };
+    final after = {
+      'BlockSites': ['keyword:tracker'],
+      'DirectSites': ['domain:ru', 'full:a.example'],
+      'ProxySites': ['geosite:youtube', 'geosite:whitelist', 'geosite:twitch'],
+      'RouteOrder': 'direct-block-proxy',
+      'ManagedSources': [
+        {
+          'id': 'two',
+          'url': 'https://lists.example/b.txt',
+          'destination': 'proxy',
+        },
+      ],
+    };
+    final changes = {
+      for (final change in describeChanges(before, after)) '$change': change,
+    };
+    expect(changes.keys, [
+      '→ whitelist · sites: Direct to Proxy',
+      '+ Twitch · sites, in Proxy',
+      '− ads · sites, from Block',
+      '→ lists.example: Direct to Proxy',
+      '− lists.example, from Block',
+      '~ Order: Direct → Block → Proxy',
+    ]);
+    Map<String, dynamic> undo(String line) => changes[line]!.revert();
+    // A moved rule goes back to its place in its old group.
+    expect(undo('→ whitelist · sites: Direct to Proxy'), {
+      ...after,
+      'DirectSites': ['domain:ru', 'geosite:whitelist', 'full:a.example'],
+      'ProxySites': ['geosite:youtube', 'geosite:twitch'],
+    });
+    expect(undo('+ Twitch · sites, in Proxy')['ProxySites'], [
+      'geosite:youtube',
+      'geosite:whitelist',
+    ]);
+    expect(undo('− ads · sites, from Block')['BlockSites'], [
+      'geosite:ads',
+      'keyword:tracker',
+    ]);
+    expect(undo('− lists.example, from Block')['ManagedSources'], [
+      (before['ManagedSources']! as List)[0],
+      (after['ManagedSources']! as List)[0],
+    ]);
+    expect(undo('→ lists.example: Direct to Proxy')['ManagedSources'], [
+      (before['ManagedSources']! as List)[1],
+    ]);
+    expect(
+      undo('~ Order: Direct → Block → Proxy')['RouteOrder'],
+      'block-direct-proxy',
+    );
+    // Undoing leaves the other changes as they are.
+    expect(
+      describeChanges(before, undo('+ Twitch · sites, in Proxy')),
+      hasLength(5),
+    );
+  });
+
+  testWidgets('a network rule stays a network rule when moved or removed', (
+    tester,
+  ) async {
+    // An ext: entry reads as a site rule, but this one is in DirectIp.
+    final editor = await _open(tester, {
+      ..._profile(),
+      'DirectIp': ['geoip:direct', 'ext:custom.dat:!ru'],
+    });
+    final chip = find.byKey(const ValueKey('routing-chip:ext:custom.dat:!ru'));
+    await tester.tap(chip);
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const ValueKey('routing-move:proxy')));
+    await tester.pumpAndSettle();
+    await _save(tester);
+    expect(editor.result['DirectIp'], ['geoip:direct']);
+    expect(editor.result['ProxyIp'], ['ext:custom.dat:!ru']);
+    expect(editor.result['ProxySites'], ['geosite:youtube']);
+
+    await tester.tap(chip);
+    await tester.pumpAndSettle();
+    await tester.tap(
+      find.byKey(const ValueKey('routing-remove:ext:custom.dat:!ru')).first,
+    );
+    await tester.pumpAndSettle();
+    await _save(tester);
+    expect(editor.result['ProxyIp'], isEmpty);
+    expect(editor.result['ProxySites'], ['geosite:youtube']);
+  });
+
+  testWidgets('a group moves with the keyboard from its handle', (
+    tester,
+  ) async {
+    final editor = await _open(tester);
+    // Block, Direct, Proxy: Direct moves up, then Block down to the end.
+    final direct = find.byKey(const ValueKey('routing-drag-focus:direct'));
+    Focus.of(
+      tester.element(find.byKey(const ValueKey('routing-drag:direct'))),
+    ).requestFocus();
+    await tester.pump();
+    expect(direct, findsOneWidget);
+    await tester.sendKeyEvent(LogicalKeyboardKey.arrowUp);
+    await tester.pumpAndSettle();
+    Focus.of(
+      tester.element(find.byKey(const ValueKey('routing-drag:block'))),
+    ).requestFocus();
+    await tester.pump();
+    await tester.sendKeyEvent(LogicalKeyboardKey.arrowDown);
+    await tester.pumpAndSettle();
+    await tester.sendKeyEvent(LogicalKeyboardKey.arrowDown);
+    await tester.pumpAndSettle();
+    await _save(tester);
+    expect(editor.result['RouteOrder'], 'direct-proxy-block');
+  });
+
+  test('a ! before a list code inverts it as one before the rule does', () {
+    expect(isInvertedRule('!geoip:ru'), isTrue);
+    expect(isInvertedRule('geoip:!ru'), isTrue);
+    expect(isInvertedRule('!geoip:!ru'), isFalse);
+    expect(isInvertedRule('ext:custom.dat:!ru'), isTrue);
+    expect(isInvertedRule('!!192.0.2.0/24'), isFalse);
+    expect(isInvertedRule('geoip:ru'), isFalse);
+    expect(
+      describeRule('geoip:!ru', const ProfileLists()),
+      startsWith('Every address outside this list.'),
+    );
+  });
+
+  testWidgets('a 400 px page fits every tab in each language', (tester) async {
+    addTearDown(() => appLocale = const Locale('en'));
+    for (final language in ['en', 'ru']) {
+      appLocale = Locale(language);
+      await _open(tester, {
+        ..._profile(),
+        'RemoteDNSType': 'DoH',
+        'RemoteDNSDomain': 'https://dns.google/dns-query',
+        'RemoteDNSIP': '8.8.8.8',
+        'DomesticDNSType': 'DoH',
+        'DomesticDNSDomain': 'https://77.88.8.8/dns-query',
+        'DomesticDNSIP': '77.88.8.8',
+        'DomesticDNSDomains': ['domain:ru', 'geosite:whitelist'],
+        'DnsHosts': {'router.lan': '192.168.1.1'},
+        'ManagedSources': [
+          {
+            'id': 'block',
+            'url': 'https://lists.example/ads.txt',
+            'destination': 'block',
+            'matchMode': 'subdomains',
+          },
+        ],
+      }, const Size(432, 900));
+      for (final tab in [0, 1, 2]) {
+        await tester.tap(find.byType(Tab).at(tab));
+        await tester.pumpAndSettle();
+        expect(tester.takeException(), isNull, reason: '$language tab $tab');
+      }
+    }
+  });
+
+  testWidgets('a downloaded DNS list gives the second resolver its sites', (
+    tester,
+  ) async {
+    await _open(tester, {
+      ..._profile(),
+      'ManagedSources': [
+        {
+          'id': 'dns',
+          'url': 'https://lists.example/dns.txt',
+          'destination': 'dns',
+          'matchMode': 'subdomains',
+        },
+      ],
+    });
+    await tester.tap(find.widgetWithText(Tab, 'DNS'));
+    await tester.pumpAndSettle();
+    expect(find.text('For List from lists.example'), findsOneWidget);
+    expect(
+      find.text('Used when the first fails or takes over 2 s'),
+      findsNothing,
+    );
+  });
+
+  test('a rule kept in one group and added to another is a change', () {
+    final before = {
+      'BlockSites': ['geosite:ads'],
+      'ProxySites': ['geosite:whitelist'],
+    };
+    final after = {
+      'BlockSites': ['geosite:ads', 'geosite:whitelist'],
+      'ProxySites': ['geosite:whitelist'],
+    };
+    final changes = describeChanges(before, after);
+    expect(changes.map((change) => '$change'), [
+      '+ whitelist · sites, in Block',
+    ]);
+    expect(changes.single.revert(), before);
+    // Taken out of that group again, it is a removal from it alone.
+    final back = describeChanges(after, before);
+    expect(back.map((change) => '$change'), [
+      '− whitelist · sites, from Block',
+    ]);
+    expect(back.single.revert(), after);
+  });
+
+  test('an IP rule moved to another group undoes into its IP list', () {
+    final before = {
+      'DirectIp': ['ext:custom.dat:!ru'],
+      'ProxySites': ['geosite:whitelist'],
+    };
+    final after = {
+      'ProxyIp': ['ext:custom.dat:!ru'],
+      'ProxySites': ['geosite:whitelist'],
+    };
+    final changes = describeChanges(before, after);
+    expect(changes.map((change) => '$change'), hasLength(1));
+    expect(changes.single.sign, '→');
+    expect(changes.single.revert(), {...before, 'ProxyIp': <Object?>[]});
+  });
+
+  test('the order of the groups is a change whatever they hold', () {
+    // Two empty groups swapped around the one that holds rules.
+    final before = {
+      'ProxySites': ['geosite:whitelist'],
+      'RouteOrder': 'block-proxy-direct',
+    };
+    final swapped = {...before, 'RouteOrder': 'direct-proxy-block'};
+    expect(describeChanges(before, swapped).map((change) => '$change'), [
+      '~ Order: Direct → Proxy → Block',
+    ]);
+    // A first rule in an empty group leaves the order as it was.
+    final added = {
+      ...before,
+      'BlockSites': ['geosite:ads'],
+    };
+    expect(describeChanges(before, added).map((change) => '$change'), [
+      '+ ads · sites, in Block',
+    ]);
+  });
+
+  testWidgets('a rule whose sites a group above takes is marked', (
+    tester,
+  ) async {
+    await _open(tester);
+    final youtube = find.byKey(const ValueKey('routing-chip:geosite:youtube'));
+    // Direct runs before Proxy, and All .ru sites takes youtube.ru.
+    expect(
+      find.descendant(of: youtube, matching: find.byType(OverlapBadge)),
+      findsOneWidget,
+    );
+    expect(find.byType(OverlapBadge), findsOneWidget);
+    await tester.tap(youtube);
+    await tester.pumpAndSettle();
+    final details = find.byKey(const Key('routing-overlap-details'));
+    expect(
+      find.descendant(
+        of: details,
+        matching: find.text('1 site goes elsewhere first:'),
+      ),
+      findsOneWidget,
+    );
+    expect(
+      find.descendant(of: details, matching: find.text('youtube.ru →')),
+      findsOneWidget,
+    );
+    expect(
+      find.descendant(of: details, matching: find.text('by All .ru sites')),
+      findsOneWidget,
+    );
+    await tester.sendKeyEvent(LogicalKeyboardKey.escape);
+    await tester.pumpAndSettle();
+    // Without the rule above, nothing takes them first.
+    await tester.tap(find.byKey(const ValueKey('routing-remove:domain:ru')));
+    await tester.pumpAndSettle();
+    expect(find.byType(OverlapBadge), findsNothing);
+  });
+
+  testWidgets('each change undoes on its own', (tester) async {
+    final editor = await _open(tester);
+    Finder undo(int index) => find.byKey(ValueKey('routing-undo:$index'));
+    await tester.tap(
+      find.byKey(const ValueKey('routing-remove:geosite:win-spy')),
+    );
+    await tester.pumpAndSettle();
+    await tester.tap(
+      find.byKey(const ValueKey('routing-remove:geosite:whitelist')),
+    );
+    await tester.pumpAndSettle();
+    expect(_changes('− win-spy · 323 sites, from Block'), findsOneWidget);
+    expect(_changes('− whitelist · 465 sites, from Direct'), findsOneWidget);
+    await tester.tap(undo(0));
+    await tester.pumpAndSettle();
+    expect(_inLane('block', 'win-spy · 323 sites'), findsOneWidget);
+    expect(_changes('− win-spy · 323 sites, from Block'), findsNothing);
+    expect(_changes('− whitelist · 465 sites, from Direct'), findsOneWidget);
+    // A setting's field shows its value again.
+    await tester.tap(find.widgetWithText(Tab, 'Advanced'));
+    await tester.pumpAndSettle();
+    await tester.enterText(
+      find.byKey(const ValueKey('routing-field:Name')),
+      'Other',
+    );
+    await tester.pumpAndSettle();
+    expect(_changes('~ Profile name changed'), findsOneWidget);
+    await tester.tap(undo(1));
+    await tester.pumpAndSettle();
+    final name = tester.widget<TextField>(
+      find.byKey(const ValueKey('routing-field:Name')),
+    );
+    expect(name.controller!.text, 'Fixture');
+    await tester.tap(undo(0));
+    await tester.pumpAndSettle();
+    expect(find.text('No changes'), findsOneWidget);
+    expect(editor.draft.dirty, isFalse);
+  });
+
+  testWidgets('the DNS tab says where each resolver’s lookups go', (
+    tester,
+  ) async {
+    final editor = await _open(tester, {
+      ..._profile(),
+      'DomesticDNSIP': '77.88.8.8',
+    });
+    await tester.tap(find.widgetWithText(Tab, 'DNS'));
+    await tester.pumpAndSettle();
+    String goes(String role) => tester
+        .widget<RuleOutcome>(
+          find.descendant(
+            of: find.byKey(ValueKey('routing-dns:$role')),
+            matching: find.byType(RuleOutcome),
+          ),
+        )
+        .action
+        .name;
+    // The first, over UDP, takes the server; the second's address is in a
+    // Direct list.
+    expect(goes('Remote'), 'proxy');
+    expect(goes('Domestic'), 'direct');
+    expect(
+      find.text('Used when the first fails or takes over 2 s'),
+      findsOneWidget,
+    );
+
+    // The second resolver can answer some sites only, chosen as chips.
+    // The test font is wide: the tile's middle is its help button.
+    await tester.tap(
+      find.descendant(
+        of: find.byKey(const Key('routing-dns-explicit')),
+        matching: find.byType(Checkbox),
+      ),
+    );
+    await tester.pumpAndSettle();
+    // With no site yet, the core never asks it.
+    expect(
+      find.text('Used for no site: its site list is empty'),
+      findsOneWidget,
+    );
+    await tester.enterText(
+      find.byKey(const ValueKey('routing-field:DomesticDNSDomains:add')),
+      'domain:ru',
+    );
+    await tester.tap(find.byKey(const Key('routing-dns-add')));
+    await tester.pumpAndSettle();
+    expect(find.text('All .ru sites'), findsOneWidget);
+    expect(find.text('Asked for these sites only'), findsOneWidget);
+    await tester.tap(find.byKey(const Key('routing-dns-add-list')));
+    await tester.pumpAndSettle();
+    // Only site lists can choose a resolver.
+    expect(
+      find.byKey(const ValueKey('routing-list-item:geoip:direct')),
+      findsNothing,
+    );
+    await tester.tap(
+      find.byKey(const ValueKey('routing-list-item:geosite:whitelist')),
+    );
+    await tester.pumpAndSettle();
+    expect(find.text('whitelist · 465 sites'), findsOneWidget);
+    await tester.tap(find.byKey(const Key('routing-fake-dns')));
+    await tester.pumpAndSettle();
+    await tester.tap(find.widgetWithText(Tab, 'Advanced'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const ValueKey('routing-strategy:AsIs')));
+    await tester.pumpAndSettle();
+    await _save(tester);
+    expect(editor.result['DomesticDNSDomains'], [
+      'domain:ru',
+      'geosite:whitelist',
+    ]);
+    expect(editor.result['FakeDNS'], 'true');
+    expect(editor.result['DomainStrategy'], 'AsIs');
+  });
+}
