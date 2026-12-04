@@ -35,13 +35,23 @@ protocol XrayCore: AnyObject, Sendable {
 /// connections it has. Stopping one that ended changes nothing, and a stop that fails leaves the failure shown.
 /// A switch admitted during the stop begins in the failure, so one that fails before it commits restores the
 /// failure, not "connected" over the stopped core; one that commits waits for the monitor before it stops or starts
-/// a core, so this stop never meets the next core. True when it entered the failure state.
+/// a core, so this stop never meets the next core. When a switch won first, `.keepMonitoring` tells the monitor
+/// to keep polling: a committed switch cancels and joins it, while one that fails before commit restores
+/// `.running` so the next poll claims and stops the unhealthy core.
 enum ProviderCoreLoss {
+  enum Outcome: Equatable, Sendable {
+    case protected
+    case keepMonitoring
+    case done
+  }
+
   static func protect(core: XrayCore, lifecycle: ProviderLifecycleCoordinator,
-                      generation: ProviderLifecycleGeneration) async -> Bool {
-    guard lifecycle.protectFailure(generation) else { return false }
-    try? await core.stop()
-    return true
+                      generation: ProviderLifecycleGeneration) async -> Outcome {
+    if lifecycle.protectFailure(generation) {
+      try? await core.stop()
+      return .protected
+    }
+    return !Task.isCancelled && lifecycle.isActive(generation) ? .keepMonitoring : .done
   }
 }
 
