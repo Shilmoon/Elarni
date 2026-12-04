@@ -231,6 +231,11 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
 
 ### Fixed
 
+- Android: update feed checks now run through the core (`checkUpdate`) instead of the subscription
+  fetcher, using the core's strict `X.Y.Z` version comparison and HTTPS/private-address rules;
+  permanent update download refusals (`update_*` and `approval_required`) are now returned as
+  refusals instead of being masked into generic errors, so a refused release keeps its release-page
+  link and is no longer re-downloaded every hour.
 - iOS: automatic recovery now builds the replacement plan first and recovers a kill-switch-protected
   tunnel (`Include all networks`) via live in-provider switch instead of disconnecting and dropping
   On Demand, while keeping full restart recovery for wedged providers when the kill switch is off.

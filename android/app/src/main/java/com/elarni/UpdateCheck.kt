@@ -23,14 +23,14 @@ import java.io.File
  * release's APK and hands it to Android's installer. Android installs it only if it is signed like this app and is not older.
  */
 object UpdateCheck {
-    /** Instrumentation replaces the network. The app's own sockets bypass its VPN, so a connected fetch goes through the core. */
-    @Volatile var fetch: (String) -> String = { url ->
-        Native.cancellable("fetchSubscription", obj("url" to url, "proxy" to (Engine.fetchProxy ?: JSONObject.NULL))).getString("body")
+    /** Instrumentation replaces the network. The app's own sockets bypass its VPN, so a connected check goes through the core. */
+    @Volatile var check: (String) -> JSONObject = { url ->
+        Native.cancellable("checkUpdate", obj("url" to url, "proxy" to (Engine.fetchProxy ?: JSONObject.NULL)))
     }
-    /** Downloads the release's APK into a directory that holds nothing else, checks the release key's signature and returns the file's name. */
-    @Volatile var download: (JSONArray, File) -> String = { assets, directory ->
+    /** Downloads the release's APK into a directory that holds nothing else, checks the release key's signature and returns its name or a permanent refusal. */
+    @Volatile var download: (JSONArray, File) -> JSONObject = { assets, directory ->
         Native.cancellable("downloadUpdate", obj("assets" to assets, "resourceKind" to "update", "destination" to directory.absolutePath,
-            "proxy" to (Engine.fetchProxy ?: JSONObject.NULL))).getString("name")
+            "proxy" to (Engine.fetchProxy ?: JSONObject.NULL)))
     }
     /** Hands the APK to Android's installer. A quiet install is dropped, not shown, when Android wants its user to confirm it. */
     @Volatile var install: (Context, File, Boolean) -> Unit = ::commit
@@ -66,21 +66,18 @@ object UpdateCheck {
     private val lock = Mutex()
     private val work = Mutex()
     private val directory get() = File(ElarniApplication.instance.cacheDir, "update")
-    // The release key decided, or the release has no APK: asking again gets the same answer.
-    private val refusals = setOf("update_unsigned", "update_signature_invalid", "update_invalid", "update_package_missing", "update_not_newer", "update_checksum_mismatch")
 
-    // A debug build's name ends in -dev, which marks the build type, not a pre-release.
-    suspend fun refresh(feed: String, version: String = BuildConfig.VERSION_NAME.substringBefore('-')) = lock.withLock {
+    suspend fun refresh(feed: String) = lock.withLock {
         if (feed.isEmpty()) { checked = null; show(null, JSONArray()); return@withLock }
         val now = System.currentTimeMillis()
         checked?.let { (url, at, read) -> if (url == feed && now - at < if (read) 86_400_000 else 3_600_000) return@withLock }
-        val body = withContext(Dispatchers.IO) { runCatching { fetch(feed) }.getOrNull() }
-        val release = body?.let(::parse)
-        checked = Triple(feed, now, release != null)
-        val newer = release?.takeIf { (compare(it.first, version) ?: 0) > 0 }
+        val reply = withContext(Dispatchers.IO) { runCatching { check(feed) }.getOrNull() }
+            ?.takeIf { it.string("version").isNotEmpty() && isHttps(it.string("url")) }
+        checked = Triple(feed, now, reply != null)
+        val newer = reply?.takeIf { it.optBoolean("newer") }?.let { it.string("version") to it.string("url") }
         // The feed names nothing newer, so what an earlier build downloaded is this build or older.
-        if (release != null && newer == null) withContext(Dispatchers.IO) { runCatching { directory.deleteRecursively() } }
-        show(newer, body?.let(::assets) ?: JSONArray())
+        if (reply != null && newer == null) withContext(Dispatchers.IO) { runCatching { directory.deleteRecursively() } }
+        show(newer, if (newer != null) reply.optJSONArray("assets") ?: JSONArray() else JSONArray())
     }
 
     private fun show(release: Pair<String, String>?, files: JSONArray) {
@@ -93,41 +90,7 @@ object UpdateCheck {
         available.value = release
     }
 
-    /** Elarni's own {"version", "url"} or a GitHub releases/latest reply, whose own url is its API address. */
-    fun parse(body: String): Pair<String, String>? = runCatching {
-        val value = JSONObject(body)
-        val github = value.has("tag_name")
-        val version = value.opt(if (github) "tag_name" else "version") as? String ?: return null
-        val url = value.opt(if (github) "html_url" else "url") as? String ?: return null
-        if (compare(version, "0") == null || !isHttps(url)) null else version.removePrefix("v").removePrefix("V") to url
-    }.getOrNull()
-
-    /** The release's files as {"name", "url"}: a GitHub reply names each download in browser_download_url, Elarni's own form in url. */
-    fun assets(body: String): JSONArray = runCatching {
-        val value = JSONObject(body)
-        val key = if (value.has("tag_name")) "browser_download_url" else "url"
-        val list = value.optJSONArray("assets") ?: return JSONArray()
-        JSONArray((0 until minOf(list.length(), 200)).mapNotNull { index ->
-            val item = list.optJSONObject(index) ?: return@mapNotNull null
-            val name = item.opt("name") as? String ?: return@mapNotNull null
-            val url = item.opt(key) as? String ?: return@mapNotNull null
-            if (name.isEmpty() || !isHttps(url)) null else obj("name" to name, "url" to url)
-        })
-    }.getOrDefault(JSONArray())
-
     fun isHttps(url: String) = url.startsWith("https://") && url.length <= 2048 && Catalog.safeURL(url) != null
-
-    /** Dotted numbers, an optional leading v and an ignored +build; anything else (a pre-release tag) is null. */
-    fun compare(a: String, b: String): Int? {
-        fun parts(value: String) = Regex("^[vV]?(\\d{1,9}(?:\\.\\d{1,9})*)(?:\\+.*)?$").matchEntire(value)?.groupValues?.get(1)?.split('.')?.map(String::toInt)
-        val left = parts(a) ?: return null
-        val right = parts(b) ?: return null
-        for (i in 0 until maxOf(left.size, right.size)) {
-            val difference = left.getOrElse(i) { 0 } - right.getOrElse(i) { 0 }
-            if (difference != 0) return difference
-        }
-        return 0
-    }
 
     /**
      * The refresh job's turn, with no screen. A process the job started reads the feed once a day, or each hour while a
@@ -168,14 +131,19 @@ object UpdateCheck {
 
     private suspend fun fetchPackage(version: String) {
         stage.value = "downloading"
-        val result = withContext(Dispatchers.IO) { runCatching { download(assets, directory) } }
+        val reply = withContext(Dispatchers.IO) { runCatching { download(assets, directory) }.getOrNull() }
         if (available.value?.first != version) return
-        val name = result.getOrNull()
-        stage.value = if (name != null) "ready" else "none"
-        if (name != null) staged = File(directory, name)
-        // A refused release is not asked for again, and its page stays one tap away; a download the network cut is tried again in an hour.
-        else if ((result.exceptionOrNull() as? AppFailure)?.code in refusals) { refused = version; installable.value = false }
-        else retryAt = System.currentTimeMillis() + 3_600_000
+        val refusedCode = reply?.string("refused").orEmpty()
+        val name = if (refusedCode.isEmpty()) reply?.string("name").orEmpty() else ""
+        if (name.isNotEmpty()) {
+            staged = File(directory, name)
+            stage.value = "ready"
+        } else {
+            stage.value = "none"
+            // A refused release is not asked for again, and its page stays one tap away; a download the network cut is tried again in an hour.
+            if (refusedCode.isNotEmpty()) { refused = version; installable.value = false }
+            else retryAt = System.currentTimeMillis() + 3_600_000
+        }
     }
 
     private suspend fun start(app: ElarniApplication, quiet: Boolean, reconnect: Boolean) {
