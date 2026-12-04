@@ -90,7 +90,7 @@ pub struct ElarniPacketBridge {
 
 #[unsafe(no_mangle)]
 pub extern "C" fn elarni_packet_abi_version() -> u32 {
-    ELARNI_PACKET_ABI_VERSION
+    std::panic::catch_unwind(|| ELARNI_PACKET_ABI_VERSION).unwrap_or(0)
 }
 
 // Elarni: 10 s ended game, VoIP and STUN associations between their 15-30 s keepalives. DNS sessions,
@@ -106,15 +106,18 @@ pub extern "C" fn elarni_packet_bridge_new(
     queue_packets: usize,
     max_packet_bytes: usize,
 ) -> *mut ElarniPacketBridge {
-    elarni_packet_bridge_new_with_udp_timeout(
-        socks_port,
-        mtu,
-        tcp_max_sessions,
-        udp_max_sessions,
-        queue_packets,
-        max_packet_bytes,
-        UDP_TIMEOUT_SECONDS,
-    )
+    std::panic::catch_unwind(|| {
+        elarni_packet_bridge_new_with_udp_timeout(
+            socks_port,
+            mtu,
+            tcp_max_sessions,
+            udp_max_sessions,
+            queue_packets,
+            max_packet_bytes,
+            UDP_TIMEOUT_SECONDS,
+        )
+    })
+    .unwrap_or(ptr::null_mut())
 }
 
 /// `elarni_packet_bridge_new` whose UDP sessions end after `udp_timeout_seconds` (1-600) without
@@ -129,18 +132,21 @@ pub extern "C" fn elarni_packet_bridge_new_with_udp_timeout(
     max_packet_bytes: usize,
     udp_timeout_seconds: u64,
 ) -> *mut ElarniPacketBridge {
-    new_bridge(
-        ArgProxy {
-            addr: ([127, 0, 0, 1], socks_port).into(),
-            credentials: None,
-        },
-        mtu,
-        tcp_max_sessions,
-        udp_max_sessions,
-        queue_packets,
-        max_packet_bytes,
-        udp_timeout_seconds,
-    )
+    std::panic::catch_unwind(|| {
+        new_bridge(
+            ArgProxy {
+                addr: ([127, 0, 0, 1], socks_port).into(),
+                credentials: None,
+            },
+            mtu,
+            tcp_max_sessions,
+            udp_max_sessions,
+            queue_packets,
+            max_packet_bytes,
+            udp_timeout_seconds,
+        )
+    })
+    .unwrap_or(ptr::null_mut())
 }
 
 /// # Safety
@@ -158,41 +164,44 @@ pub unsafe extern "C" fn elarni_packet_bridge_new_authenticated(
     password: *const u8,
     password_len: usize,
 ) -> *mut ElarniPacketBridge {
-    if username.is_null()
-        || password.is_null()
-        || !(1..=255).contains(&username_len)
-        || !(1..=255).contains(&password_len)
-    {
-        return ptr::null_mut();
-    }
-    let username = unsafe { slice::from_raw_parts(username, username_len) };
-    let password = unsafe { slice::from_raw_parts(password, password_len) };
-    if std::str::from_utf8(username).is_err() || std::str::from_utf8(password).is_err() {
-        return ptr::null_mut();
-    }
-    let encode = |bytes: &[u8]| {
-        bytes
-            .iter()
-            .map(|byte| format!("%{byte:02X}"))
-            .collect::<String>()
-    };
-    let uri = format!(
-        "socks5://{}:{}@127.0.0.1:{socks_port}",
-        encode(username),
-        encode(password)
-    );
-    let Ok(proxy) = ArgProxy::try_from(uri.as_str()) else {
-        return ptr::null_mut();
-    };
-    new_bridge(
-        proxy,
-        mtu,
-        tcp_max_sessions,
-        udp_max_sessions,
-        queue_packets,
-        max_packet_bytes,
-        UDP_TIMEOUT_SECONDS,
-    )
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if username.is_null()
+            || password.is_null()
+            || !(1..=255).contains(&username_len)
+            || !(1..=255).contains(&password_len)
+        {
+            return ptr::null_mut();
+        }
+        let username = unsafe { slice::from_raw_parts(username, username_len) };
+        let password = unsafe { slice::from_raw_parts(password, password_len) };
+        if std::str::from_utf8(username).is_err() || std::str::from_utf8(password).is_err() {
+            return ptr::null_mut();
+        }
+        let encode = |bytes: &[u8]| {
+            bytes
+                .iter()
+                .map(|byte| format!("%{byte:02X}"))
+                .collect::<String>()
+        };
+        let uri = format!(
+            "socks5://{}:{}@127.0.0.1:{socks_port}",
+            encode(username),
+            encode(password)
+        );
+        let Ok(proxy) = ArgProxy::try_from(uri.as_str()) else {
+            return ptr::null_mut();
+        };
+        new_bridge(
+            proxy,
+            mtu,
+            tcp_max_sessions,
+            udp_max_sessions,
+            queue_packets,
+            max_packet_bytes,
+            UDP_TIMEOUT_SECONDS,
+        )
+    }))
+    .unwrap_or(ptr::null_mut())
 }
 
 fn new_bridge(
@@ -228,6 +237,7 @@ fn create_bridge(
     if proxy.addr.port() == 0
         || !(1..=600).contains(&udp_timeout)
         || usize::from(mtu) < MIN_PACKET_BYTES
+        || usize::from(mtu) > max_packet_bytes
         || tcp_max_sessions == 0
         || udp_max_sessions == 0
         || tcp_max_sessions > 4_096
@@ -328,11 +338,13 @@ fn create_bridge(
 /// `bridge` must be null or a live pointer returned by `elarni_packet_bridge_new`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn elarni_packet_bridge_free(bridge: *mut ElarniPacketBridge) {
-    if bridge.is_null() {
-        return;
-    }
-    let _ = unsafe { elarni_packet_bridge_stop(bridge) };
-    drop(unsafe { Box::from_raw(bridge) });
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if bridge.is_null() {
+            return;
+        }
+        let _ = unsafe { elarni_packet_bridge_stop(bridge) };
+        drop(unsafe { Box::from_raw(bridge) });
+    }));
 }
 
 /// # Safety
@@ -343,44 +355,47 @@ pub unsafe extern "C" fn elarni_packet_bridge_submit(
     packet: *const u8,
     packet_len: usize,
 ) -> ElarniPacketStatus {
-    let Some(bridge) = (unsafe { bridge.as_ref() }) else {
-        return ElarniPacketStatus::InvalidArgument;
-    };
-    if packet.is_null() || packet_len == 0 {
-        return ElarniPacketStatus::InvalidArgument;
-    }
-    if bridge.state.load(Ordering::Acquire) != ElarniPacketState::Running as u8 {
-        return ElarniPacketStatus::Stopped;
-    }
-    let packet = unsafe { slice::from_raw_parts(packet, packet_len) };
-    if validate_packet(packet, bridge.max_packet_bytes).is_err() {
-        bridge.counters.malformed.fetch_add(1, Ordering::Relaxed);
-        return ElarniPacketStatus::MalformedPacket;
-    }
-    if to_many_at_once(packet) {
-        // Accepted and dropped, as a link that does not carry it would.
-        return ElarniPacketStatus::Ok;
-    }
-    let status = match bridge.input.try_send(packet.to_vec()) {
-        Ok(()) => ElarniPacketStatus::Ok,
-        Err(mpsc::error::TrySendError::Full(packet)) => bridge.send_within_wait(packet),
-        Err(mpsc::error::TrySendError::Closed(_)) => ElarniPacketStatus::Stopped,
-    };
-    match status {
-        ElarniPacketStatus::Ok => {
-            bridge.counters.packets_in.fetch_add(1, Ordering::Relaxed);
-            bridge
-                .counters
-                .bytes_in
-                .fetch_add(packet_len as u64, Ordering::Relaxed);
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let Some(bridge) = (unsafe { bridge.as_ref() }) else {
+            return ElarniPacketStatus::InvalidArgument;
+        };
+        if packet.is_null() || packet_len == 0 {
+            return ElarniPacketStatus::InvalidArgument;
         }
-        // Drop this packet like a congested link; the tunnel keeps running.
-        ElarniPacketStatus::QueueOverflow => {
-            bridge.counters.overflows.fetch_add(1, Ordering::Relaxed);
+        if bridge.state.load(Ordering::Acquire) != ElarniPacketState::Running as u8 {
+            return ElarniPacketStatus::Stopped;
         }
-        _ => {}
-    }
-    status
+        let packet = unsafe { slice::from_raw_parts(packet, packet_len) };
+        if validate_packet(packet, bridge.max_packet_bytes).is_err() {
+            bridge.counters.malformed.fetch_add(1, Ordering::Relaxed);
+            return ElarniPacketStatus::MalformedPacket;
+        }
+        if to_many_at_once(packet) {
+            // Accepted and dropped, as a link that does not carry it would.
+            return ElarniPacketStatus::Ok;
+        }
+        let status = match bridge.input.try_send(packet.to_vec()) {
+            Ok(()) => ElarniPacketStatus::Ok,
+            Err(mpsc::error::TrySendError::Full(packet)) => bridge.send_within_wait(packet),
+            Err(mpsc::error::TrySendError::Closed(_)) => ElarniPacketStatus::Stopped,
+        };
+        match status {
+            ElarniPacketStatus::Ok => {
+                bridge.counters.packets_in.fetch_add(1, Ordering::Relaxed);
+                bridge
+                    .counters
+                    .bytes_in
+                    .fetch_add(packet_len as u64, Ordering::Relaxed);
+            }
+            // Drop this packet like a congested link; the tunnel keeps running.
+            ElarniPacketStatus::QueueOverflow => {
+                bridge.counters.overflows.fetch_add(1, Ordering::Relaxed);
+            }
+            _ => {}
+        }
+        status
+    }))
+    .unwrap_or(ElarniPacketStatus::InternalError)
 }
 
 impl ElarniPacketBridge {
@@ -430,31 +445,34 @@ pub unsafe extern "C" fn elarni_packet_bridge_receive(
     output_capacity: usize,
     written: *mut usize,
 ) -> ElarniPacketStatus {
-    let Some(bridge) = (unsafe { bridge.as_ref() }) else {
-        return ElarniPacketStatus::InvalidArgument;
-    };
-    let Some(written) = (unsafe { written.as_mut() }) else {
-        return ElarniPacketStatus::InvalidArgument;
-    };
-    *written = 0;
-    let Ok(mut queue) = bridge.output.lock() else {
-        return ElarniPacketStatus::InternalError;
-    };
-    let Some(packet) = queue.front() else {
-        return ElarniPacketStatus::Empty;
-    };
-    *written = packet.len();
-    if output.is_null() || output_capacity < packet.len() {
-        return ElarniPacketStatus::BufferTooSmall;
-    }
-    unsafe { ptr::copy_nonoverlapping(packet.as_ptr(), output, packet.len()) };
-    let packet = queue.pop().expect("front existed");
-    bridge.counters.packets_out.fetch_add(1, Ordering::Relaxed);
-    bridge
-        .counters
-        .bytes_out
-        .fetch_add(packet.len() as u64, Ordering::Relaxed);
-    ElarniPacketStatus::Ok
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let Some(bridge) = (unsafe { bridge.as_ref() }) else {
+            return ElarniPacketStatus::InvalidArgument;
+        };
+        let Some(written) = (unsafe { written.as_mut() }) else {
+            return ElarniPacketStatus::InvalidArgument;
+        };
+        *written = 0;
+        let Ok(mut queue) = bridge.output.lock() else {
+            return ElarniPacketStatus::InternalError;
+        };
+        let Some(packet) = queue.front() else {
+            return ElarniPacketStatus::Empty;
+        };
+        *written = packet.len();
+        if output.is_null() || output_capacity < packet.len() {
+            return ElarniPacketStatus::BufferTooSmall;
+        }
+        unsafe { ptr::copy_nonoverlapping(packet.as_ptr(), output, packet.len()) };
+        let packet = queue.pop().expect("front existed");
+        bridge.counters.packets_out.fetch_add(1, Ordering::Relaxed);
+        bridge
+            .counters
+            .bytes_out
+            .fetch_add(packet.len() as u64, Ordering::Relaxed);
+        ElarniPacketStatus::Ok
+    }))
+    .unwrap_or(ElarniPacketStatus::InternalError)
 }
 
 /// Sleeps until `receive` has a packet (`Ok`), the bridge stops running (`Stopped`) or
@@ -467,10 +485,13 @@ pub unsafe extern "C" fn elarni_packet_bridge_wait(
     bridge: *const ElarniPacketBridge,
     timeout_ms: u32,
 ) -> ElarniPacketStatus {
-    let Some(bridge) = (unsafe { bridge.as_ref() }) else {
-        return ElarniPacketStatus::InvalidArgument;
-    };
-    wait_for_output(bridge, Duration::from_millis(timeout_ms.into()), || {})
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let Some(bridge) = (unsafe { bridge.as_ref() }) else {
+            return ElarniPacketStatus::InvalidArgument;
+        };
+        wait_for_output(bridge, Duration::from_millis(timeout_ms.into()), || {})
+    }))
+    .unwrap_or(ElarniPacketStatus::InternalError)
 }
 
 /// The wait behind `elarni_packet_bridge_wait`. `sleeping` runs each time the waiter has found no
@@ -513,26 +534,29 @@ pub unsafe extern "C" fn elarni_packet_bridge_counters(
     bridge: *const ElarniPacketBridge,
     counters: *mut ElarniPacketCounters,
 ) -> ElarniPacketStatus {
-    let Some(bridge) = (unsafe { bridge.as_ref() }) else {
-        return ElarniPacketStatus::InvalidArgument;
-    };
-    let Some(counters_out) = (unsafe { counters.as_mut() }) else {
-        return ElarniPacketStatus::InvalidArgument;
-    };
-    *counters_out = ElarniPacketCounters {
-        packets_in: bridge.counters.packets_in.load(Ordering::Relaxed),
-        bytes_in: bridge.counters.bytes_in.load(Ordering::Relaxed),
-        packets_out: bridge.counters.packets_out.load(Ordering::Relaxed),
-        bytes_out: bridge.counters.bytes_out.load(Ordering::Relaxed),
-        malformed: bridge.counters.malformed.load(Ordering::Relaxed),
-        overflows: bridge.counters.overflows.load(Ordering::Relaxed)
-            + bridge.output.lock().map_or(0, |output| output.dropped()),
-        active_tcp_sessions: bridge.session_metrics.active_tcp.load(Ordering::Relaxed) as u64,
-        active_udp_sessions: bridge.session_metrics.active_udp.load(Ordering::Relaxed) as u64,
-        dropped_tcp_sessions: bridge.session_metrics.dropped_tcp.load(Ordering::Relaxed) as u64,
-        dropped_udp_sessions: bridge.session_metrics.dropped_udp.load(Ordering::Relaxed) as u64,
-    };
-    ElarniPacketStatus::Ok
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let Some(bridge) = (unsafe { bridge.as_ref() }) else {
+            return ElarniPacketStatus::InvalidArgument;
+        };
+        let Some(counters_out) = (unsafe { counters.as_mut() }) else {
+            return ElarniPacketStatus::InvalidArgument;
+        };
+        *counters_out = ElarniPacketCounters {
+            packets_in: bridge.counters.packets_in.load(Ordering::Relaxed),
+            bytes_in: bridge.counters.bytes_in.load(Ordering::Relaxed),
+            packets_out: bridge.counters.packets_out.load(Ordering::Relaxed),
+            bytes_out: bridge.counters.bytes_out.load(Ordering::Relaxed),
+            malformed: bridge.counters.malformed.load(Ordering::Relaxed),
+            overflows: bridge.counters.overflows.load(Ordering::Relaxed)
+                + bridge.output.lock().map_or(0, |output| output.dropped()),
+            active_tcp_sessions: bridge.session_metrics.active_tcp.load(Ordering::Relaxed) as u64,
+            active_udp_sessions: bridge.session_metrics.active_udp.load(Ordering::Relaxed) as u64,
+            dropped_tcp_sessions: bridge.session_metrics.dropped_tcp.load(Ordering::Relaxed) as u64,
+            dropped_udp_sessions: bridge.session_metrics.dropped_udp.load(Ordering::Relaxed) as u64,
+        };
+        ElarniPacketStatus::Ok
+    }))
+    .unwrap_or(ElarniPacketStatus::InternalError)
 }
 
 /// # Safety
@@ -541,10 +565,13 @@ pub unsafe extern "C" fn elarni_packet_bridge_counters(
 pub unsafe extern "C" fn elarni_packet_bridge_state(
     bridge: *const ElarniPacketBridge,
 ) -> ElarniPacketState {
-    let Some(bridge) = (unsafe { bridge.as_ref() }) else {
-        return ElarniPacketState::Failed;
-    };
-    bridge_state(bridge)
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let Some(bridge) = (unsafe { bridge.as_ref() }) else {
+            return ElarniPacketState::Failed;
+        };
+        bridge_state(bridge)
+    }))
+    .unwrap_or(ElarniPacketState::Failed)
 }
 
 fn bridge_state(bridge: &ElarniPacketBridge) -> ElarniPacketState {
@@ -563,19 +590,24 @@ fn bridge_state(bridge: &ElarniPacketBridge) -> ElarniPacketState {
 pub unsafe extern "C" fn elarni_packet_bridge_stop(
     bridge: *mut ElarniPacketBridge,
 ) -> ElarniPacketStatus {
-    let Some(bridge) = (unsafe { bridge.as_ref() }) else {
-        return ElarniPacketStatus::InvalidArgument;
-    };
-    stop_bridge(bridge)
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let Some(bridge) = (unsafe { bridge.as_ref() }) else {
+            return ElarniPacketStatus::InvalidArgument;
+        };
+        stop_bridge(bridge)
+    }))
+    .unwrap_or(ElarniPacketStatus::InternalError)
 }
 
 fn stop_bridge(bridge: &ElarniPacketBridge) -> ElarniPacketStatus {
-    let current = bridge.state.load(Ordering::Acquire);
-    if current != ElarniPacketState::Failed as u8 && current != ElarniPacketState::Stopped as u8 {
-        bridge
-            .state
-            .store(ElarniPacketState::Stopping as u8, Ordering::Release);
-    }
+    // Elarni (3.4): atomic conditional transition preserves sticky Failed/Stopped states.
+    let _ = bridge
+        .state
+        .fetch_update(Ordering::AcqRel, Ordering::Acquire, |current| {
+            (current != ElarniPacketState::Failed as u8
+                && current != ElarniPacketState::Stopped as u8)
+                .then_some(ElarniPacketState::Stopping as u8)
+        });
     // Taking the lock orders this wake after a waiter's last look at the state.
     drop(bridge.output.lock());
     bridge.output_ready.notify_all();
@@ -595,11 +627,12 @@ fn stop_bridge(bridge: &ElarniPacketBridge) -> ElarniPacketStatus {
             {
                 let _ = worker.join();
             }
-            if bridge.state.load(Ordering::Acquire) != ElarniPacketState::Failed as u8 {
-                bridge
-                    .state
-                    .store(ElarniPacketState::Stopped as u8, Ordering::Release);
-            }
+            let _ = bridge
+                .state
+                .fetch_update(Ordering::AcqRel, Ordering::Acquire, |current| {
+                    (current != ElarniPacketState::Failed as u8)
+                        .then_some(ElarniPacketState::Stopped as u8)
+                });
             return ElarniPacketStatus::Ok;
         }
         if Instant::now() >= deadline {

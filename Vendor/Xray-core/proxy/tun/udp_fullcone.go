@@ -406,6 +406,11 @@ func (c *udpConn) settle(names *fakeNames, dst net.Destination, isFake bool) {
 		// Under the table's lock no datagram to dst passes the ones that waited on its way to their flow.
 		c.handler.Lock()
 		defer c.handler.Unlock()
+		// Elarni (1.3): re-check stale under the table lock so a concurrent peer that just
+		// confirmed c for this move is not evicted by a peer that sampled stale before alike().
+		// Only allow the re-check to clear stale; a non-stale peer sampled for an older move
+		// must never flip stale=true once another peer has confirmed c for a newer move.
+		stale = stale && move != c.confirmed.Load()
 		names.Lock()
 		held := names.waiting[peer]
 		delete(names.waiting, peer)
@@ -429,7 +434,14 @@ func (c *udpConn) settle(names *fakeNames, dst net.Destination, isFake bool) {
 		return
 	}
 	if stale {
-		c.confirm(move)
+		// Elarni (1.3): serialize confirmation with eviction under c.handler.Lock() so a
+		// concurrent non-matching peer cannot evict c after it is confirmed for move, and
+		// confirm only while c is still the socket's primary flow.
+		c.handler.Lock()
+		if c.handler.udpConns[c.key] == c {
+			c.confirm(move)
+		}
+		c.handler.Unlock()
 	}
 	if !isFake {
 		names.Lock()

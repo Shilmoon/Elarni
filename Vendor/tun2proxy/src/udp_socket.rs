@@ -221,14 +221,18 @@ pub(crate) async fn relay_stream(mut udp: IpStackUdpStream, association: Associa
     };
     log::info!("Beginning {info}");
     // Each datagram goes out behind the SOCKS5 header of the stream's destination, read in after it.
+    // Elarni (3.2): let the buffer grow to the actual datagram size instead of reserving 64 KiB
+    // upfront for every live UDP flow, and trim back after occasional jumbo datagrams.
     let mut datagram = Vec::new();
     UdpHeader::new(0, udp.peer_addr().into()).write_to_stream(&mut datagram)?;
     let header = datagram.len();
-    datagram.reserve_exact(u16::MAX.into());
     let closed = closed(&mut state);
     tokio::pin!(closed);
     loop {
         datagram.truncate(header);
+        if datagram.capacity() > header + 4096 {
+            datagram.shrink_to(header + 4096);
+        }
         tokio::select! {
             res = udp.recv_datagram(&mut datagram) => {
                 let Some(len) = res? else {

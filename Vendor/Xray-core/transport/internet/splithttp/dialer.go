@@ -124,7 +124,8 @@ func releaseDialers(streamSettings *internet.MemoryStreamConfig) {
 			continue
 		}
 		delete(globalDialerMap, key)
-		all = append(all, released{dialer.release, dialer.xmuxClients})
+		clients := append(dialer.xmuxClients, dialer.takeRetired()...)
+		all = append(all, released{dialer.release, clients})
 		dialer.xmuxClients = nil
 	}
 	globalDialerAccess.Unlock()
@@ -132,7 +133,7 @@ func releaseDialers(streamSettings *internet.MemoryStreamConfig) {
 	for _, dialer := range all {
 		dialer.release()
 		for _, xmuxClient := range dialer.clients {
-			common.Close(xmuxClient.XmuxConn) // HTTP/3 transports
+			xmuxClient.closeNow() // HTTP/3 transports (active and retired/rotated)
 		}
 	}
 }
@@ -533,7 +534,8 @@ func createHTTPClient(releaseCtx context.Context, dest net.Destination, streamSe
 				Fail:       func() { conn.CloseWithError(0, "") },
 				StallFails: true,
 			}, generation)
-			context.AfterFunc(conn.Context(), func() { open.Add(-1); livePaths.remove(conn); pktConn.Close(); tr.Close() })
+			stopRelease := context.AfterFunc(releaseCtx, func() { conn.CloseWithError(0, "") })
+			context.AfterFunc(conn.Context(), func() { stopRelease(); open.Add(-1); livePaths.remove(conn); pktConn.Close(); tr.Close() })
 
 			switch quicParams.Congestion {
 			case "reno":
@@ -556,6 +558,11 @@ func createHTTPClient(releaseCtx context.Context, dest net.Destination, streamSe
 				budget := setupTimeout
 				ctx, cancel := context.WithTimeout(ctx, budget)
 				defer cancel()
+				// Elarni (1.5): abort pending HTTP/3 dials immediately when the dialer is released on core Stop.
+				defer context.AfterFunc(releaseCtx, cancel)()
+				if err := releaseCtx.Err(); err != nil {
+					return nil, err
+				}
 				if !quicParams.DisableChromeParrot {
 					tlsCfg.GetCertificate = nil // before the addresses race on it
 				}
