@@ -6,6 +6,11 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
 
 ### Changed
 
+- For contributors: desktop Routing Editor (`lib/routing_rules_editor.dart`, `lib/routing_editor.dart`,
+  `lib/routing_rule_text.dart`) completes migration to `RoutingExplainClient` / `LatestRequest`:
+  typed-rule explain, async `_addTyped`, chip details popovers (`routingEntries`/`routingDescribe`),
+  list picker (`routingLists`), and `RuleCheckPanel` (`routingCheck`), removing the last live uses
+  of `ProfileLists`, `GeodataSource`, `ListEntries`, `isNetworkRule`, and `isPlainRule`.
 - For contributors: desktop Routing Editor (`lib/routing_editor.dart`, `lib/routing_rules_editor.dart`,
   `lib/elarni_app_editors.dart`) now reads draft overviews asynchronously via settled
   `LatestRequest<RoutingOverviewData>` on `RoutingExplainClient`, rendering rule chips from an
