@@ -487,9 +487,16 @@ class NetworkMoveTest {
         val retired = watch.changedDetails(left = 2, used = 2, selected = 1)
         assertEquals(NetworkWatch.Change(moved = true, activePathChanged = false), retired)
 
-        // A gateway/link change on the active Wi-Fi (1) still changes the active path.
+        // A link-property change on the active Wi-Fi (1) tells the core (moved = true) without cancelling in-flight fetches.
         val linkMoved = watch.changedDetails(link = 1, used = 1, selected = 1)
-        assertEquals(NetworkWatch.Change(moved = true, activePathChanged = true), linkMoved)
+        assertEquals(NetworkWatch.Change(moved = true, activePathChanged = false), linkMoved)
+
+        // Same when unshadowed (VPN off): a link-property change on the selected network never cancels in-flight fetches.
+        val unshadowed = NetworkWatch()
+        assertFalse(unshadowed.changed(used = 1, selected = 1))
+        assertTrue(unshadowed.defaultAvailable(1))
+        assertEquals(NetworkWatch.Change(moved = true, activePathChanged = false),
+            unshadowed.changedDetails(link = 1, used = 1, selected = 1))
     }
 
     // Inside its own VPN the app's default network is the VPN, so the physical network the core uses changes without it.

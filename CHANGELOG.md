@@ -8,6 +8,9 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
 
 - Android: starting or stopping the VPN no longer counts as a network change, which made each start
   check the server once more and stop subscription downloads in progress.
+- Android 12+: while a VPN is the default network, the core now follows Android's own choice of
+  underlying network (including a Wi-Fi network you chose to stay on without internet validation,
+  or Android's Wi-Fi avoidance) instead of always preferring validated mobile data.
 - After a network change (Wi-Fi to mobile data, a cable unplugged) a call or game over UDP comes
   back in about a second instead of two minutes, and a download that the change cut ends with an
   error at once instead of hanging for minutes or looking finished. Connections that still work on

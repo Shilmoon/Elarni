@@ -261,15 +261,15 @@ class NetworkWatch {
     /** A physical network came, went or changed: [left] the one that went, [link] the one whose addresses or routes changed;
      *  [used] is the network the running core uses ([Engine.network]), [selected] the physical one its sockets take now
      *  ([Engine.physical]), [selfOnly] inside this app's own VPN, where the default network is the VPN. Reports both whether
-     *  the core's sockets' path changed ([Change.moved]) and whether the active path for new sockets itself changed
-     *  ([Change.activePathChanged]): a late loss of a previously used network after the active path already moved on cleans up
-     *  old core sockets without cancelling fetches already started on the replacement path. */
+     *  the core's sockets' path changed ([Change.moved]) and whether the active network for new sockets itself moved while
+     *  shadowed ([Change.activePathChanged]): link-property updates and a late loss of a previously used network tell the core
+     *  without cancelling fetches already running on the current network. */
     fun changedDetails(left: Long? = null, link: Long? = null, used: Long?, selected: Long?, selfOnly: Boolean = false): Change {
         val shadowed = selfOnly || ownVpnDefault != null
         val selectedMoved = selected(selected)
         if (shadowed && (selectedMoved || default == null)) default = selected
-        val activePathChanged = link != null && link == selected || selectedMoved && shadowed
-        val moved = left != null && left == used || activePathChanged
+        val activePathChanged = selectedMoved && shadowed
+        val moved = left != null && left == used || link != null && link == selected || activePathChanged
         if (moved) count.incrementAndGet()
         return Change(moved = moved, activePathChanged = activePathChanged)
     }

@@ -44,20 +44,22 @@ class EngineTest {
         assertEquals("Equal ones keep the list order", "second wifi", pick(second, wifi))
     }
 
-    // P1 #3: When the VPN shadows activeNetwork, Android's best-matching non-VPN internet network (e.g. an
-    // unvalidated Wi-Fi the user chose to keep) takes precedence over preferredPhysical()'s ranked guess.
-    @Test fun bestMatchingPhysicalNetworkOverridesRankedGuessWhenTracked() {
+    // When the VPN shadows activeNetwork, Android's best-matching non-VPN internet network (e.g. an
+    // unvalidated Wi-Fi the user chose to keep) takes precedence over preferredPhysical()'s ranked guess,
+    // while dropping to null (e.g. during the LOST-before-AVAILABLE handover gap) falls back to the ranked
+    // physical network so no spurious offline blip happens while another physical network is still up.
+    @Test fun bestMatchingPhysicalNetworkOverridesRankedGuessAndFallsBackWhenAbsent() {
         val unvalidatedWifi = Path("unvalidated-wifi", validated = false, Transport.WiFi)
         val validatedCellular = Path("cellular", validated = true, Transport.Cellular)
         val rankedFallback = { Engine.preferredPhysical(listOf(unvalidatedWifi, validatedCellular), Path::validated, Path::transport) }
         assertEquals("Fallback ranks validated cellular first", validatedCellular, rankedFallback())
-        assertEquals("Tracked best-matching unvalidated Wi-Fi wins over ranked guess",
-            unvalidatedWifi, Engine.choosePhysical(active = null, bestTracked = true, best = unvalidatedWifi, fallback = rankedFallback))
-        assertNull("Tracked null means offline, never falls back to ranked guess",
-            Engine.choosePhysical(active = null, bestTracked = true, best = null, fallback = rankedFallback))
-        assertEquals("Untracked (API 30 / pre-callback) uses ranked fallback",
-            validatedCellular, Engine.choosePhysical(active = null, bestTracked = false, best = null, fallback = rankedFallback))
+        assertEquals("Best-matching unvalidated Wi-Fi wins over ranked guess",
+            unvalidatedWifi, Engine.choosePhysical(active = null, best = unvalidatedWifi, fallback = rankedFallback))
+        assertEquals("Null best (LOST-before-AVAILABLE gap or API 30) falls back to remaining physical network",
+            validatedCellular, Engine.choosePhysical(active = null, best = null, fallback = rankedFallback))
+        assertNull("Returns null when neither best nor fallback finds a physical network",
+            Engine.choosePhysical(active = null, best = null, fallback = { null }))
         assertEquals("Physical activeNetwork always wins",
-            unvalidatedWifi, Engine.choosePhysical(active = unvalidatedWifi, bestTracked = true, best = validatedCellular, fallback = rankedFallback))
+            unvalidatedWifi, Engine.choosePhysical(active = unvalidatedWifi, best = validatedCellular, fallback = rankedFallback))
     }
 }

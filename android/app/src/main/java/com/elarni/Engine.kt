@@ -53,10 +53,11 @@ class Engine(private val app: ElarniApplication, private val assets: RoutingAsse
         fun <T> preferredPhysical(networks: List<T>, validated: (T) -> Boolean, transport: (T) -> Transport): T? =
             networks.minWithOrNull(compareBy<T>({ !validated(it) }, { transport(it) }))
         /** Picks the physical network: [active] when the default network is physical; else Android's
-         *  best-matching non-VPN internet network ([best]) once tracked ([bestTracked]); else [fallback]
-         *  (ranked with [preferredPhysical]) on API 30 or before the best-matching callback fires. */
-        fun <T> choosePhysical(active: T?, bestTracked: Boolean, best: T?, fallback: () -> T?): T? =
-            active ?: if (bestTracked) best else fallback()
+         *  best-matching non-VPN internet network ([best]) while it is still present and physical; else [fallback]
+         *  (ranked with [preferredPhysical]), which covers API 30, pre-callback startup, and the LOST-before-AVAILABLE
+         *  handover gap before returning null when no physical network remains. */
+        fun <T> choosePhysical(active: T?, best: T?, fallback: () -> T?): T? =
+            active ?: best ?: fallback()
         /** The family preference the settings give a start: the profile's override, else the app's. */
         fun preference(settings: JSONObject) = settings.string("profilePreferredIP").takeUnless { it == "inherit" } ?: settings.getString("preferredIP")
         /** Of a server's [values], those its family [preference] and its outbound's domain [strategy] allow, in the order a
@@ -115,22 +116,22 @@ class Engine(private val app: ElarniApplication, private val assets: RoutingAsse
     fun listedAppsChanged() = running && listedUids?.let { it != it.keys.associateWith(::uid) } == true
     private val dns = Executors.newFixedThreadPool(32)
     private val connectivity get() = app.getSystemService(ConnectivityManager::class.java)
-    @Volatile private var bestPhysicalTracked = false
     @Volatile private var bestPhysical: Network? = null
     /** Records Android's best-matching non-VPN internet network (API 31+ registerBestMatchingNetworkCallback). */
-    fun updateBestPhysical(network: Network) { bestPhysical = network; bestPhysicalTracked = true }
+    fun updateBestPhysical(network: Network) { bestPhysical = network }
     /** Clears Android's best-matching non-VPN internet network when it leaves. */
-    fun clearBestPhysical(network: Network) { if (bestPhysical == network) bestPhysical = null; bestPhysicalTracked = true }
+    fun clearBestPhysical(network: Network) { if (bestPhysical == network) bestPhysical = null }
     private fun isPhysical(capabilities: NetworkCapabilities?) =
         capabilities?.let { it.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) && it.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN) } == true
     /** The default network when it is physical. When the default network is a VPN, prefers Android's own
      *  best-matching non-VPN internet network (API 31+, which follows user choice such as staying on an
-     *  unvalidated Wi-Fi), falling back to [preferredPhysical] on API 30 or before the first callback. */
+     *  unvalidated Wi-Fi), falling back to [preferredPhysical] on API 30, before the first callback, or
+     *  during the LOST-before-AVAILABLE handover gap while another physical network is still up. */
     fun physical(): Network? {
         val connectivity = connectivity
         val active = connectivity.activeNetwork?.takeIf { isPhysical(connectivity.getNetworkCapabilities(it)) }
         val best = bestPhysical?.takeIf { isPhysical(connectivity.getNetworkCapabilities(it)) }
-        return choosePhysical(active, bestPhysicalTracked, best) {
+        return choosePhysical(active, best) {
             val networks = connectivity.allNetworks.mapNotNull { network -> connectivity.getNetworkCapabilities(network)?.takeIf(::isPhysical)?.let { network to it } }
             preferredPhysical(networks, { it.second.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED) }) { (_, capabilities) ->
                 when {
