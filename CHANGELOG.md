@@ -227,6 +227,25 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
 
 ### Fixed
 
+- Xray-core runtime and transports: bounded TLS/dispatcher sniffer caching to 64 KiB even on a
+  single oversized batch while preserving FIFO overflow and data-with-EOF reads; failed closed when
+  `disableSystemRoot` or custom roots fail to load, isolated/disabled uTLS session resumption for
+  pinned or custom-trust profiles, and filtered uTLS ClientHello versions and TLS 1.2 cipher suites;
+  rejected VMess `AuthenticatedLength` on both outbound and inbound paths and returned
+  `ErrNonceExhausted` cleanly before 16-bit AEAD nonce wrap or termination; fixed HTTPUpgrade
+  buffered reader slicing/concurrency, WebSocket early-data single-flight writes and pre-dial
+  deadlines, VLESS `testpre` context/shutdown deadlocks, VLESS encryption padding overflow,
+  `geodata.FilterIPs` index mismatches, loopback hop overflow, SS-2022 UDP pre-auth purity,
+  FinalMask/FakeDNS/Freedom/REALITY bounds and cleanup, `sendThrough` CIDR validation, SRV/TXT
+  resolver/error handling, and monotonic flight-recorder GC CPU timing.
+- `libXray`: scoped opened-connection reset/cut passes to an active `TunnelGeneration` (aborting
+  with nil `outside` on mid-pass stop, restart, or per-app gate reload) and eliminated `keptOpened`
+  map races and Linux executable basename spoofing.
+- ShadowQUIC: enforced strict JLS authentication across 1-RTT, 0-RTT early data, and `request_reply`
+  transitions; pre-bound Go's loopback UDP socket before SOCKS5 `UDP ASSOCIATE` with peer-port
+  filtering on both sides; bounded iOS QUIC transport memory, atomic per-frame UDP stream budgets
+  held through delivery, shared per-message nested `SDecode` budgets, and generation-checked RAII
+  context-ID claim cleanup on cancellation.
 - iOS: automatic recovery now builds the replacement plan first and recovers a kill-switch-protected
   tunnel (`Include all networks`) via live in-provider switch instead of disconnecting and dropping
   On Demand, while keeping full restart recovery for wedged providers when the kill switch is off.
