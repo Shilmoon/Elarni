@@ -6,6 +6,8 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
 
 ### Changed
 
+- The DTLS library that the core's STUN code brings along is updated to pion/dtls 3.1.14. All
+  platforms.
 - For contributors: the Go checks (`scripts/check-tests go` and `race`) build with `-trimpath`, so
   a new git worktree reuses the Go packages another worktree compiled instead of compiling all of
   `Vendor/` again. Go's build cache keyed each package on its directory before.
