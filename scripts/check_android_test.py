@@ -1,4 +1,4 @@
-"""Exercise check-android's verdict through a fake adb: which failed tests fail the run, and which only get reported."""
+"""Exercise check-android's verdict through a fake adb: every suite failure fails the run while isolated reruns diagnose FLAKY vs FAILED."""
 import os
 from pathlib import Path
 import subprocess
@@ -80,11 +80,12 @@ class AcceptanceVerdict(unittest.TestCase):
         self.assertIn('Android acceptance passed on Elarni_API_30', output)
         self.assertNotIn('FLAKY', output)
 
-    def test_a_test_that_passes_when_rerun_alone_is_reported_and_does_not_fail_the_run(self):
+    def test_a_test_that_passes_when_rerun_alone_is_reported_as_flaky_and_still_fails_the_run(self):
         code, output = self.check('emulator_5554', emulator_5554='flaky')
-        self.assertEqual(code, 0, output)
+        self.assertEqual(code, 1, output)
         self.assertIn(f'FLAKY {TEST}: failed, then passed when rerun alone', output)
-        self.assertIn('Android acceptance passed on Elarni_API_30', output)
+        self.assertIn('Android acceptance failed on Elarni_API_30', output)
+        self.assertNotIn('Android acceptance passed on Elarni_API_30', output)
 
     def test_a_test_that_fails_again_alone_fails_the_run(self):
         code, output = self.check('emulator_5554', emulator_5554='failed')
@@ -97,16 +98,22 @@ class AcceptanceVerdict(unittest.TestCase):
         self.assertEqual(code, 1, output)
         self.assertIn('INCOMPLETE', output)
 
-    def test_several_emulators_pass_together_and_the_summary_names_the_flaky_test(self):
-        code, output = self.check('emulator_5554', 'emulator_5556', emulator_5556='flaky')
+    def test_several_emulators_pass_together_when_every_suite_passes(self):
+        code, output = self.check('emulator_5554', 'emulator_5556')
         self.assertEqual(code, 0, output)
         self.assertIn('Summary: every suite passed', output)
+        self.assertNotIn('FLAKY', output)
+
+    def test_several_emulators_fail_when_one_has_a_test_that_passes_only_alone(self):
+        code, output = self.check('emulator_5554', 'emulator_5556', emulator_5556='flaky')
+        self.assertEqual(code, 1, output)
+        self.assertIn('Summary: 1 run(s) failed; 1 test(s) failed and then passed when rerun alone', output)
         self.assertIn(f'Elarni_API_36_16K emulator-5556: FLAKY {TEST}: failed, then passed when rerun alone', output)
 
     def test_several_emulators_fail_when_one_has_a_test_that_fails_again(self):
         code, output = self.check('emulator_5554', 'emulator_5556', emulator_5554='flaky', emulator_5556='failed')
         self.assertEqual(code, 1, output)
-        self.assertIn('Summary: 1 run(s) failed', output)
+        self.assertIn('Summary: 2 run(s) failed; 1 test(s) failed and then passed when rerun alone', output)
         self.assertIn(f'Elarni_API_36_16K emulator-5556: FAILED {TEST}', output)
         self.assertIn(f'Elarni_API_30 emulator-5554: FLAKY {TEST}', output)
 

@@ -41,24 +41,44 @@ jobs:
       checks: read
       actions: read
     steps:
-      - name: Require a successful full "checks passed" on the selected commit
-        # A release must never be built from a feature branch or from a partial PR run that skipped platforms.
+      - name: Require positive platform-check passes on the selected commit
+        # A release must never be built from a feature branch, a partial PR run, or a docs-only run whose platform jobs
+        # were skipped. Every required platform job must have completed with conclusion == "success" on the same attempt.
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -eu
           test "$GITHUB_REF" = refs/heads/main
+          required_jobs=(
+            "checks passed"
+            "linux checks and release"
+            "windows-2022 checks and release"
+            "macos-15 checks"
+            "macos-15 release"
+            "macos-26 swift and ios"
+            "ubuntu-latest server cores"
+            "windows-2022 server cores"
+            "macos-15 server cores"
+          )
           runs=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/checks.yml/runs?head_sha=$GITHUB_SHA&status=completed&per_page=100" \
-            --jq '[.workflow_runs[] | select(.conclusion == "success" and ((.event == "push" and .head_branch == "main") or .event == "workflow_dispatch"))] | sort_by(.updated_at) | reverse | .[].id')
-          for run_id in $runs; do
-            conclusion=$(gh api --paginate "repos/$GITHUB_REPOSITORY/actions/runs/$run_id/jobs?per_page=100" \
-              --jq '[.jobs[] | select(.name == "checks passed")] | last | .conclusion // "missing"')
-            if [ "$conclusion" = success ]; then
-              echo "full checks passed on $GITHUB_SHA (run $run_id)"
+            --jq '[.workflow_runs[] | select(.conclusion == "success" and ((.event == "push" and .head_branch == "main") or .event == "workflow_dispatch"))] | sort_by(.updated_at) | reverse | .[] | "\(.id) \(.run_attempt)"')
+          while read -r run_id run_attempt; do
+            [ -n "$run_id" ] || continue
+            passed_jobs=$(gh api --paginate "repos/$GITHUB_REPOSITORY/actions/runs/$run_id/attempts/$run_attempt/jobs?per_page=100" \
+              --jq '.jobs[] | select(.status == "completed" and .conclusion == "success") | .name')
+            missing=()
+            for required in "${required_jobs[@]}"; do
+              if ! printf '%s\n' "$passed_jobs" | grep -Fxq "$required"; then
+                missing+=("$required")
+              fi
+            done
+            if [ "${#missing[@]}" -eq 0 ]; then
+              echo "all ${#required_jobs[@]} required platform checks passed on $GITHUB_SHA (run $run_id attempt $run_attempt)"
               exit 0
             fi
-          done
-          echo "REFUSED: no successful full Development checks run (push on main or workflow_dispatch) for $GITHUB_SHA" >&2
+            echo "run $run_id attempt $run_attempt missing non-skipped success for: ${missing[*]}" >&2
+          done <<< "$runs"
+          echo "REFUSED: no Development checks run on $GITHUB_SHA has non-skipped success for all required platform jobs" >&2
           exit 1
 
   linux:
@@ -221,9 +241,11 @@ jobs:
       - name: Check that the draft is one build's whole set of files
         # scripts/release_draft.py: SHA256SUMS.sig verifies cryptographically against the pinned Ed25519 key in
         # Vendor/libXray/update/update.go; every file is in SHA256SUMS; every package has provenance from this
-        # workflow at the draft's commit and from one run; updater filenames match update.go's regexes and the tag;
-        # exactly one .intoto.jsonl matches unsigned-candidate-provenance; and the signed APK passes apksigner
-        # v2/v3 verification, matches versionName/versionCode, and holds the unsigned APK's entries byte for byte.
+        # workflow at the draft's commit and from one run attempt; updater filenames match update.go's regexes
+        # and the tag; the detached .intoto.jsonl verifies cryptographically and structurally against that exact
+        # run attempt, workflow, commit, and subject set; and the signed APK passes apksigner v2/v3 verification
+        # against the required pinned ELARNI_APK_CERT_SHA256 fingerprint, matches versionName/versionCode, and
+        # holds the unsigned APK's entries byte for byte.
         env:
           COMMIT: ${{ steps.draft.outputs.commit }}
           ELARNI_APK_CERT_SHA256: ${{ vars.ELARNI_APK_CERT_SHA256 }}

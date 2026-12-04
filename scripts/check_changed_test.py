@@ -108,7 +108,8 @@ class CheckChangedSelection(unittest.TestCase):
 
     def test_cmakelists_and_non_test_dart_files_under_test_are_unmapped_not_quiet_or_green(self):
         for path in ('windows/CMakeLists.txt', 'linux/runner/CMakeLists.txt',
-                     'test/linux_desktop_host_test.cc', 'test/windows_vpn_features.dart'):
+                     'test/linux_desktop_host_test.cc', 'test/windows_vpn_features.dart',
+                     'LICENSE', 'NOTICE', 'THIRD_PARTY_NOTICES'):
             with self.subTest(path=path):
                 self.write(path)
                 selected, notes = self.selection()
@@ -360,8 +361,13 @@ class CIJobSelection(unittest.TestCase):
         self.assertEqual(self.jobs('android/app/build.gradle.kts', 'ios/Elarni/Elarni/Info.plist'), 'linux macos apple')
         self.assertEqual(self.jobs('android/app/build.gradle.kts', 'lib/app.dart'), self.ALL)
 
+    def test_packaged_root_notices_run_their_consuming_platform_jobs(self):
+        for path in ('LICENSE', 'NOTICE', 'THIRD_PARTY_NOTICES'):
+            self.assertEqual(self.jobs(path), 'linux windows macos-release apple', path)
+            self.assertEqual(self.jobs(path, everything=True), self.ALL, path)
+
     def test_documentation_runs_no_job_and_does_not_widen_a_platform_change(self):
-        self.assertEqual(self.jobs('README.md', 'docs/TESTING.md', 'docs/images/main.png', 'LICENSE'), '')
+        self.assertEqual(self.jobs('README.md', 'docs/TESTING.md', 'docs/images/main.png'), '')
         self.assertEqual(self.jobs('CHANGELOG.md', 'android/README.md', 'android/app/build.gradle.kts'), 'linux')
 
     def test_a_file_list_that_was_cut_short_runs_every_job(self):

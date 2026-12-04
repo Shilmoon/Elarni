@@ -35,6 +35,7 @@ jobs:
       linux: ${{ steps.files.outputs.linux }}
       matrix: ${{ steps.files.outputs.matrix }}
       server_cores: ${{ steps.files.outputs.server_cores }}
+      ios_ui: ${{ steps.files.outputs.ios_ui }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -79,10 +80,15 @@ jobs:
           if [ "$GITHUB_EVENT_NAME" != pull_request ]; then all=--all; fi
           jobs=$(printf '%s\n' "$files" | python3 scripts/check-changed --ci-jobs $all)
           case " $jobs " in *' linux '*) linux=true ;; *) linux=false ;; esac
+          ios_ui=false
+          if [ "$GITHUB_EVENT_NAME" != pull_request ] || printf '%s\n' "$files" | grep -qE '^ios/'; then
+            ios_ui=true
+          fi
           {
             echo "linux=$linux"
             echo "matrix=$(jq -c --arg jobs "$jobs" '[.[] | select(.job as $job | $jobs | split(" ") | index($job))]' <<< "$MATRIX")"
             echo "server_cores=$(jq -c --arg jobs "$jobs" '[.[] | select(.job as $job | $jobs | split(" ") | index($job))]' <<< "$SERVER_CORES_MATRIX")"
+            echo "ios_ui=$ios_ui"
           } | tee -a "$GITHUB_OUTPUT"
 
   linux:
@@ -197,8 +203,8 @@ jobs:
           if-no-files-found: error
           retention-days: 14
       - name: Name the flaky tests
-        # A test that failed and then passed on its rerun does not fail its check. The run's summary lists it, and
-        # scripts/flaky-report ranks such tests over the last runs.
+        # Surface FLAKY lines from retried checks (such as splithttp) or isolated diagnostic reruns (check-android).
+        # scripts/flaky-report ranks these over recent runs.
         if: always()
         run: |
           grep -hE '^[[:space:]]*FLAKY ' .build/check-results/*/output.log 2>/dev/null | sed -E 's/^[[:space:]]*//' | sort -u |
@@ -362,7 +368,7 @@ jobs:
         run: python scripts/check_report.py -- python scripts/build-diagnostics-windows --bundle build/windows/x64/runner/Release --output .build/diagnostics-windows
       - name: Windows diagnostic recording check
         if: matrix.release && runner.os == 'Windows'
-        run: python scripts/check-windows-diagnostics --core .build/diagnostics-windows/elarni-core.exe
+        run: python scripts/check-windows-diagnostics --core .build/diagnostics-windows/bundle/elarni-core.exe
       - name: macOS unsigned diagnostic build
         if: matrix.release && runner.os == 'macOS' && github.event_name != 'pull_request'
         # scripts/build-diagnostics-macos needs the team's signing identity; this builds its configuration unsigned.
@@ -378,8 +384,10 @@ jobs:
       - name: iOS simulator test build
         if: matrix.ios
         run: sh scripts/check-ios --build
-      - name: iOS unit tests on Simulator
+      - name: iOS tests on Simulator
         if: matrix.ios
+        env:
+          IOS_UI: ${{ needs.changes.outputs.ios_ui }}
         run: |
           udid=$(xcrun simctl list devices available -j | python3 -c "import json, sys
           data = json.load(sys.stdin)
@@ -391,8 +399,13 @@ jobs:
                       print(device['udid'])
                       raise SystemExit(0)
           raise SystemExit('No available iPhone simulator found')")
-          echo "Running ElarniTests on iOS Simulator $udid"
-          sh scripts/check-ios --unit "$udid"
+          if [ "$IOS_UI" = true ]; then
+            echo "Running ElarniTests + ElarniUITests on iOS Simulator $udid"
+            sh scripts/check-ios "$udid"
+          else
+            echo "Running ElarniTests on iOS Simulator $udid"
+            sh scripts/check-ios --unit "$udid"
+          fi
       - name: Retain candidates (not production releases)
         if: matrix.release && github.event_name != 'pull_request'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -406,8 +419,8 @@ jobs:
           if-no-files-found: error
           retention-days: 14
       - name: Name the flaky tests
-        # A test that failed and then passed on its rerun does not fail its check. The run's summary lists it, and
-        # scripts/flaky-report ranks such tests over the last runs.
+        # Surface FLAKY lines from retried checks (such as splithttp) or isolated diagnostic reruns (check-android).
+        # scripts/flaky-report ranks these over recent runs.
         if: always()
         run: |
           grep -hE '^[[:space:]]*FLAKY ' .build/check-results/*/output.log 2>/dev/null | sed -E 's/^[[:space:]]*//' | sort -u |
@@ -448,12 +461,18 @@ jobs:
         with:
           version: 2026.9.8
           install_args: go
-      - name: Newest server core gate
+      - name: Download and verify newest server cores
+        # Only the download step receives GITHUB_TOKEN (for release API rate limits); it executes no downloaded binary.
         env:
           GITHUB_TOKEN: ${{ github.token }}
         run: |
           for py in python3 python; do "$py" -c '' 2>/dev/null && break; done
-          "$py" scripts/check-server-cores
+          "$py" scripts/check-server-cores --download-only
+      - name: Run server core compatibility tests
+        # Executed without GITHUB_TOKEN; --cached re-verifies every binary's SHA-256 before execution.
+        run: |
+          for py in python3 python; do "$py" -c '' 2>/dev/null && break; done
+          "$py" scripts/check-server-cores --cached
       - name: Retain synthetic check results
         if: always()
         continue-on-error: true

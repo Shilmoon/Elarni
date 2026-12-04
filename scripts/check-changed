@@ -27,8 +27,9 @@ COMMANDS = {
     'lint': ['sh', 'scripts/check-tests', 'lint'],
     'race': ['sh', 'scripts/check-tests', 'race'],
 }
-QUIET = ('.md', '.txt', 'LICENSE', '.gitignore', '.gitattributes')
+QUIET = ('.md', '.txt', '.gitignore', '.gitattributes')
 PACKAGED_LINUX_DOCS = ('linux/README.md', 'linux/HEADLESS.md', 'docs/HEADLESS.md')
+PACKAGED_ROOT_NOTICES = ('LICENSE', 'NOTICE', 'THIRD_PARTY_NOTICES')
 
 
 def is_quiet(path):
@@ -37,7 +38,7 @@ def is_quiet(path):
         return False
     if path.startswith('windows/') and path.endswith('_LICENSE.txt'):
         return False
-    if path in PACKAGED_LINUX_DOCS:
+    if path in PACKAGED_LINUX_DOCS or path in PACKAGED_ROOT_NOTICES:
         return False
     return (path.endswith(QUIET) or path.startswith('docs/')
             or path.startswith('.') and not path.startswith('.github/'))
@@ -136,8 +137,12 @@ def ci_jobs(paths, every):
         if path in PACKAGED_LINUX_DOCS:
             jobs |= set(CI_JOBS) if every else {'linux'}
             continue
+        if path in PACKAGED_ROOT_NOTICES:
+            # Bundled into Linux/Android packages, Windows packages, macOS app, and iOS app (via symlinks).
+            jobs |= set(CI_JOBS) if every else {'linux', 'windows', 'macos-release', 'apple'}
+            continue
         # Documentation, as the workflow has always told it from code.
-        if path.endswith('.md') or path.startswith('docs/') or path == 'LICENSE':
+        if path.endswith('.md') or path.startswith('docs/'):
             continue
         if path.startswith('windows/') and path.endswith('_LICENSE.txt'):
             jobs |= set(CI_JOBS) if every else {'linux', 'windows', 'macos-release'}

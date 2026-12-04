@@ -1,10 +1,14 @@
 """What the publish stage accepts as a draft release: one build's whole set of files, and nothing else."""
 import base64
 import hashlib
+import io
+import json
+import os
 from pathlib import Path
 import sys
 import tempfile
 import unittest
+from unittest import mock
 import zipfile
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -13,18 +17,21 @@ from release_draft import (  # noqa: E402
     DraftError,
     SIGNED_FOR,
     UPDATE_PUBLIC_KEYS,
+    WORKFLOW,
     check_draft,
     ed25519_verify,
     load_update_public_keys,
     parse_aapt_badging,
     parse_apksigner_output,
+    parse_detached_provenance_bundle,
     pubspec_version,
     verify_sums_signature,
 )
 
 ROOT = Path(__file__).resolve().parent.parent
 COMMIT = '54a46f71cfb8a880a292cbcabb7ab9b660e2b7e1'
-RUN = 'https://github.com/example/elarni/actions/runs/7/attempts/1'
+RUN = 'https://github.com/example/elarni/actions/runs/7/attempts/2'
+RUN_ATTEMPT_1 = 'https://github.com/example/elarni/actions/runs/7/attempts/1'
 OTHER_RUN = 'https://github.com/example/elarni/actions/runs/6/attempts/1'
 # The names the build attests, and the names the release machine gives two of them.
 BUILT = ['elarni_0.7.0-17_amd64.deb', 'Elarni-0.7.0-17-x86_64.AppImage', 'elarni-0.7.0-17-linux-x64.tar.gz',
@@ -74,6 +81,44 @@ def sign_update_sums(seed, sums_bytes):
     return (base64.b64encode(sig).decode('ascii') + '\n').encode('ascii')
 
 
+def make_intoto_bundle(subjects, *, run=RUN, commit=COMMIT, workflow=WORKFLOW):
+    """Build a realistic Sigstore/DSSE `.intoto.jsonl` bundle line matching actions/attest-build-provenance."""
+    statement = {
+        '_type': 'https://in-toto.io/Statement/v1',
+        'subject': [{'name': name, 'digest': {'sha256': sha}} for name, sha in sorted(subjects.items())],
+        'predicateType': 'https://slsa.dev/provenance/v1',
+        'predicate': {
+            'buildDefinition': {
+                'buildType': 'https://actions.github.io/buildtypes/workflow/v1',
+                'externalParameters': {
+                    'workflow': {
+                        'ref': 'refs/heads/main',
+                        'repository': 'https://github.com/example/elarni',
+                        'path': workflow,
+                    },
+                },
+                'resolvedDependencies': [
+                    {'uri': 'git+https://github.com/example/elarni@refs/heads/main', 'digest': {'gitCommit': commit}},
+                ],
+            },
+            'runDetails': {
+                'builder': {'id': 'https://github.com/actions/runner/github-hosted'},
+                'metadata': {'invocationId': run},
+            },
+        },
+    }
+    payload_b64 = base64.b64encode(json.dumps(statement, separators=(',', ':')).encode('utf-8')).decode('ascii')
+    bundle = {
+        'mediaType': 'application/vnd.dev.sigstore.bundle+json;version=0.2',
+        'dsseEnvelope': {
+            'payloadType': 'application/vnd.in-toto+json',
+            'payload': payload_b64,
+            'signatures': [{'sig': base64.b64encode(b'sigstore-test-signature').decode('ascii')}],
+        },
+    }
+    return json.dumps(bundle, separators=(',', ':')) + '\n'
+
+
 TEST_PUB_B64 = base64.b64encode(ed25519_keypair(TEST_SEED)[0]).decode('ascii')
 OTHER_PUB_B64 = base64.b64encode(ed25519_keypair(OTHER_SEED)[0]).decode('ascii')
 
@@ -90,7 +135,7 @@ def apk(path, entries):
 
 class Ed25519AndParsers(unittest.TestCase):
     def test_rfc8032_vectors_and_rejections(self):
-        # RFC 8032 Section 7.1 TEST 1 (empty message) and TEST 2 (0x72).
+        # RFC 8032 Section 7.1 TEST 1, TEST 2, TEST 3.
         vectors = [
             (
                 '9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60',
@@ -147,7 +192,7 @@ class Ed25519AndParsers(unittest.TestCase):
         with self.assertRaises(DraftError):
             verify_sums_signature(b'x' * (64 * 1024 + 1), good, public_keys=(TEST_PUB_B64,))
 
-    def test_parse_apksigner_output_checks_scheme_and_pinned_cert(self):
+    def test_parse_apksigner_output_requires_pinned_cert_unless_explicitly_opted_out(self):
         valid = (
             'Verifies\n'
             'Verified using v1 scheme (JAR signing): false\n'
@@ -155,7 +200,13 @@ class Ed25519AndParsers(unittest.TestCase):
             'Verified using v3 scheme (APK Signature Scheme v3): true\n'
             f'Signer #1 certificate SHA-256 digest: {CERT_SHA256}\n'
         )
-        self.assertEqual(parse_apksigner_output(valid), CERT_SHA256)
+        # Missing or blank expected cert MUST fail by default.
+        for missing in (None, '', '   '):
+            with self.subTest(expected=missing), self.assertRaises(DraftError) as raised:
+                parse_apksigner_output(valid, expected_cert_sha256=missing)
+            self.assertIn('trusted APK signing certificate SHA-256 is required', str(raised.exception))
+        # Explicit opt-out allows unpinned dry-run inspection only.
+        self.assertEqual(parse_apksigner_output(valid, allow_unpinned=True), CERT_SHA256)
         colon_fp = ':'.join(CERT_SHA256[i:i + 2].upper() for i in range(0, 64, 2))
         self.assertEqual(parse_apksigner_output(valid, expected_cert_sha256=colon_fp), CERT_SHA256)
         with self.assertRaises(DraftError):
@@ -168,7 +219,7 @@ class Ed25519AndParsers(unittest.TestCase):
             f'Signer #1 certificate SHA-256 digest: {CERT_SHA256}\n'
         )
         with self.assertRaises(DraftError):
-            parse_apksigner_output(v1_only)
+            parse_apksigner_output(v1_only, expected_cert_sha256=CERT_SHA256)
 
     def test_parse_aapt_badging_checks_package_version_and_release_mode(self):
         good = "package: name='com.elarni' versionCode='17' versionName='0.7.0' platformBuildVersionName='15'\n"
@@ -188,6 +239,56 @@ class Ed25519AndParsers(unittest.TestCase):
         self.assertRegex(ver, r'^\d+\.\d+\.\d+$')
         self.assertRegex(bld, r'^\d+$')
 
+    def test_parse_detached_provenance_bundle_enforces_attempt_workflow_commit_and_subjects(self):
+        subjects = {'elarni_0.7.0-17_amd64.deb': '1' * 64}
+        with tempfile.TemporaryDirectory() as td:
+            bundle = Path(td) / PROVENANCE
+            bundle.write_text(make_intoto_bundle(subjects))
+            parse_detached_provenance_bundle(
+                bundle, expected_run=RUN, expected_commit=COMMIT,
+                expected_workflow=WORKFLOW, expected_subjects=subjects)
+            # Wrong build attempt of the same run ID is rejected.
+            with self.assertRaises(DraftError) as raised:
+                parse_detached_provenance_bundle(
+                    bundle, expected_run=RUN_ATTEMPT_1, expected_commit=COMMIT,
+                    expected_workflow=WORKFLOW, expected_subjects=subjects)
+            self.assertIn('invocationId', str(raised.exception))
+            # Wrong workflow path is rejected.
+            bundle.write_text(make_intoto_bundle(subjects, workflow='.github/workflows/checks.yml'))
+            with self.assertRaises(DraftError) as raised:
+                parse_detached_provenance_bundle(
+                    bundle, expected_run=RUN, expected_commit=COMMIT,
+                    expected_workflow=WORKFLOW, expected_subjects=subjects)
+            self.assertIn('workflow path', str(raised.exception))
+            # Wrong commit is rejected.
+            bundle.write_text(make_intoto_bundle(subjects, commit='0' * 40))
+            with self.assertRaises(DraftError) as raised:
+                parse_detached_provenance_bundle(
+                    bundle, expected_run=RUN, expected_commit=COMMIT,
+                    expected_workflow=WORKFLOW, expected_subjects=subjects)
+            self.assertIn('resolvedDependencies', str(raised.exception))
+            # Extra line appended to JSONL bundle is rejected.
+            bundle.write_text(make_intoto_bundle(subjects) + make_intoto_bundle(subjects))
+            with self.assertRaises(DraftError) as raised:
+                parse_detached_provenance_bundle(
+                    bundle, expected_run=RUN, expected_commit=COMMIT,
+                    expected_workflow=WORKFLOW, expected_subjects=subjects)
+            self.assertIn('exactly 1 JSONL bundle entry', str(raised.exception))
+
+    def test_cli_refuses_missing_or_blank_apk_cert_env_by_default(self):
+        with tempfile.TemporaryDirectory() as td:
+            for env_val in (None, '', '   '):
+                env_patch = {} if env_val is None else {'ELARNI_APK_CERT_SHA256': env_val}
+                stderr = io.StringIO()
+                with mock.patch.dict(os.environ, env_patch, clear=False), \
+                        mock.patch('sys.stderr', stderr):
+                    if env_val is None:
+                        os.environ.pop('ELARNI_APK_CERT_SHA256', None)
+                    code = release_draft.main([td, '--repo', 'example/elarni', '--tag', 'v0.7.0', '--commit', COMMIT,
+                                               '--apk-cert-sha256', '' if env_val is None else env_val])
+                self.assertEqual(code, 1)
+                self.assertIn('trusted APK signing certificate SHA-256 is required', stderr.getvalue())
+
 
 class Draft(unittest.TestCase):
     def setUp(self):
@@ -206,15 +307,16 @@ class Draft(unittest.TestCase):
         self.subjects[UNSIGNED] = digest(self.build / UNSIGNED)
         apk(self.draft / SIGNED, {**self.code, 'META-INF/CERT.SF': 'signature', 'META-INF/CERT.RSA': 'key',
                                   'META-INF/MANIFEST.MF': 'digests'})
-        (self.build / PROVENANCE).write_text('{"predicateType":"https://slsa.dev/provenance/v1"}\n')
-        (self.draft / PROVENANCE).write_bytes((self.build / PROVENANCE).read_bytes())
+        (self.draft / PROVENANCE).write_text(make_intoto_bundle(self.subjects))
         # Per file digest: the builds whose provenance GitHub holds for it.
         self.runs = {value: [RUN] for value in self.subjects.values()}
         self.other = dict(self.subjects)
         self.fetched = []
-        self.fetched_provenance = []
+        self.verified_bundles = []
+        self.bundle_verify_override = None
         self.verified_apks = []
         self.verified_meta = []
+        self.apk_cert_return = CERT_SHA256
         self.apk_cert_error = None
         self.apk_meta_error = None
         self.sums()
@@ -235,15 +337,17 @@ class Draft(unittest.TestCase):
         self.fetched.append((run, name, sha256))
         return self.build / UNSIGNED
 
-    def provenance(self, run, expected_name):
-        self.fetched_provenance.append((run, expected_name))
-        return self.build / PROVENANCE
+    def verify_bundle(self, bundle_path, sample_path):
+        self.verified_bundles.append((bundle_path.name, sample_path.name))
+        if self.bundle_verify_override is not None:
+            return self.bundle_verify_override
+        return [{'run': RUN, 'commit': COMMIT, 'subjects': self.subjects}]
 
     def verify_apk(self, path):
         self.verified_apks.append(path.name)
         if self.apk_cert_error:
             raise DraftError(self.apk_cert_error)
-        return CERT_SHA256
+        return self.apk_cert_return
 
     def verify_apk_meta(self, path, ver, bld):
         self.verified_meta.append((path.name, ver, bld))
@@ -251,13 +355,16 @@ class Draft(unittest.TestCase):
             raise DraftError(self.apk_meta_error)
         return {'package': 'com.elarni', 'version': ver, 'build': bld}
 
-    def check(self, tag='v0.7.0', commit=COMMIT, public_keys=(TEST_PUB_B64,)):
+    def check(self, tag='v0.7.0', commit=COMMIT, public_keys=(TEST_PUB_B64,),
+              expected_apk_cert_sha256=CERT_SHA256, allow_unpinned_apk_cert=False):
         return check_draft(
             self.draft, tag, commit, self.verify, self.unsigned,
             public_keys=public_keys,
-            provenance_bundle=self.provenance,
+            verify_bundle=self.verify_bundle,
             verify_apk=self.verify_apk,
             verify_apk_meta=self.verify_apk_meta,
+            expected_apk_cert_sha256=expected_apk_cert_sha256,
+            allow_unpinned_apk_cert=allow_unpinned_apk_cert,
         )
 
     def refused(self, text, **arguments):
@@ -270,7 +377,7 @@ class Draft(unittest.TestCase):
             'run': RUN, 'version': '0.7.0', 'build': '17', 'files': 12, 'apk_cert_sha256': CERT_SHA256,
         })
         self.assertEqual(self.fetched, [(RUN, UNSIGNED, self.subjects[UNSIGNED])])
-        self.assertEqual(self.fetched_provenance, [(RUN, PROVENANCE)])
+        self.assertEqual(self.verified_bundles, [(PROVENANCE, 'elarni_0.7.0-17_amd64.deb')])
         self.assertEqual(self.verified_apks, [SIGNED])
         self.assertEqual(self.verified_meta, [(SIGNED, '0.7.0', '17')])
 
@@ -314,24 +421,42 @@ class Draft(unittest.TestCase):
         self.refused('base64')
         self.sums(sign_seed=OTHER_SEED)
         self.refused('Ed25519 verification')
-        # Valid signature for modified SHA256SUMS under wrong key fails, and stale signature fails.
         self.sums(sign_seed=TEST_SEED)
         stale_sig = (self.draft / 'SHA256SUMS.sig').read_bytes()
         (self.draft / 'SHA256SUMS').write_bytes((self.draft / 'SHA256SUMS').read_bytes() + b' ')
         (self.draft / 'SHA256SUMS.sig').write_bytes(stale_sig)
         self.refused('Ed25519 verification')
 
-    def test_extra_or_tampered_intoto_provenance_is_refused(self):
+    def test_detached_provenance_attempt_workflow_commit_and_sigstore_must_match(self):
+        # Extra .intoto.jsonl file is refused.
         (self.draft / 'extra.intoto.jsonl').write_text('{}\n')
         self.sums()
         self.refused('exactly one provenance bundle')
         (self.draft / 'extra.intoto.jsonl').unlink()
-        (self.draft / PROVENANCE).write_text('{"tampered":true}\n')
+
+        # Detached bundle from attempt 1 when build is attempt 2 is refused.
+        (self.draft / PROVENANCE).write_text(make_intoto_bundle(self.subjects, run=RUN_ATTEMPT_1))
         self.sums()
-        self.refused('unsigned-candidate-provenance')
+        self.refused('invocationId')
+
+        # Detached bundle with tampered subjects is refused.
+        (self.draft / PROVENANCE).write_text(make_intoto_bundle({**self.subjects, 'extra.bin': '0' * 64}))
+        self.sums()
+        self.refused('subjects do not match')
+
+        # Valid JSONL payload whose Sigstore verification fails (empty) or names wrong attempt is refused.
+        (self.draft / PROVENANCE).write_text(make_intoto_bundle(self.subjects))
+        self.sums()
+        self.bundle_verify_override = []
+        self.refused('single Sigstore provenance bundle')
+        self.bundle_verify_override = [{'run': RUN_ATTEMPT_1, 'commit': COMMIT, 'subjects': self.subjects}]
+        self.refused('certificate run attempt')
+        self.bundle_verify_override = None
+
+        # Wrong bundle filename is refused.
         (self.draft / PROVENANCE).rename(self.draft / 'Elarni-0.7.0-99.intoto.jsonl')
         self.sums()
-        self.refused('expected \'Elarni-0.7.0-17.intoto.jsonl\'')
+        self.refused("expected 'Elarni-0.7.0-17.intoto.jsonl'")
 
     def test_misnamed_updater_packages_are_refused_even_when_digest_matches(self):
         (self.draft / 'Elarni-0.7.0-17-x86_64.AppImage').rename(self.draft / 'renamed.AppImage')
@@ -374,9 +499,18 @@ class Draft(unittest.TestCase):
         self.sums()
         self.refused('lib/arm64-v8a/libxray.so')
 
-    def test_the_signed_apk_signature_and_version_must_verify(self):
-        self.apk_cert_error = 'signed APK certificate SHA-256 mismatch'
-        self.refused('certificate SHA-256 mismatch')
+    def test_the_signed_apk_cert_pinning_signature_and_version_are_enforced(self):
+        # Missing or blank expected cert fails closed during publication.
+        self.refused('trusted APK signing certificate SHA-256 is required', expected_apk_cert_sha256=None)
+        self.refused('trusted APK signing certificate SHA-256 is required', expected_apk_cert_sha256='')
+        self.refused('trusted APK signing certificate SHA-256 is required', expected_apk_cert_sha256='   ')
+        # Wrong signer certificate fails even when apksigner itself succeeded.
+        self.apk_cert_return = 'b' * 64
+        self.refused('does not match pinned')
+        self.apk_cert_return = CERT_SHA256
+        # Explicit verifier failure and version mismatch both fail.
+        self.apk_cert_error = 'apksigner verify failed'
+        self.refused('apksigner verify failed')
         self.apk_cert_error = None
         self.apk_meta_error = 'APK version 0.7.0+16 does not match expected 0.7.0+17'
         self.refused('does not match expected 0.7.0+17')

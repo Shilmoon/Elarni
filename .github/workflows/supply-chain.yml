@@ -51,12 +51,16 @@ jobs:
         with:
           version: 2026.9.8
           install_args: go
+      # Build govulncheck for the Linux host first so cross-OS GOOS scans never try to execute a foreign binary.
+      - name: Install govulncheck for the host
+        run: GOBIN="$RUNNER_TEMP/bin" go install golang.org/x/vuln/cmd/govulncheck@v1.9.0
       # Reports only vulnerabilities the shipped core can reach on each desktop/mobile OS tag set.
-      - working-directory: Vendor/libXray
+      - name: Scan reachable vulnerabilities for ${{ matrix.goos }}
+        working-directory: Vendor/libXray
         env:
           GOOS: ${{ matrix.goos }}
           CGO_ENABLED: 0
-        run: go run golang.org/x/vuln/cmd/govulncheck@v1.9.0 ./...
+        run: '"$RUNNER_TEMP/bin/govulncheck" ./...'
 
   cargo-audit:
     name: rust advisories
