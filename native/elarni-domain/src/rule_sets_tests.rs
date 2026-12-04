@@ -1848,3 +1848,101 @@ fn identical_outbounds_with_different_patterned_dns_hosts_are_distinct_servers()
     );
     assert_eq!(compiled.members().len(), 1);
 }
+
+// Final edge case #1: Patterned DNS rules that alias to another hostname must follow that
+// alias chain so differing targets of the alias are captured in OutboundDnsView.
+#[test]
+fn patterned_dns_alias_chain_distinguishes_servers() {
+    let with_chain = |ip: &str| {
+        json!({
+            "outbounds": [node("proxy", "edge.example")],
+            "dns": {"hosts": {"domain:edge.example": "target.test", "target.test": ip}}
+        })
+    };
+    let compiled = compile_with(
+        with_chain("127.0.0.1"),
+        None,
+        json!({"failoverCandidates": [{"server": with_chain("127.0.0.2")}]}),
+        None,
+    );
+    assert_eq!(compiled.left_out, json!([]));
+    assert_eq!(compiled.members().len(), 1);
+}
+
+// Final edge case #2: Case-sensitive pattern keys (e.g. `regexp:^edge\d` vs `regexp:^edge\D`)
+// must not collide when lowercased.
+#[test]
+fn case_sensitive_regexp_pattern_keys_distinguish_servers() {
+    let with_regex = |pattern: &str| {
+        json!({
+            "outbounds": [node("proxy", "edge1.example")],
+            "dns": {"hosts": {pattern: "127.0.0.1"}}
+        })
+    };
+    let compiled = compile_with(
+        with_regex(r"regexp:^edge\d"),
+        None,
+        json!({"failoverCandidates": [{"server": with_regex(r"regexp:^edge\D")}]}),
+        None,
+    );
+    assert_eq!(compiled.left_out, json!([]));
+    assert_eq!(compiled.members().len(), 1);
+}
+
+// Final edge case #3: Trailing dots in configured exact dns.hosts keys are significant in Xray's
+// FullMatcherGroup (`edge.example` != `edge.example.`), so they must not be collapsed.
+#[test]
+fn trailing_dot_in_exact_dns_host_key_is_significant() {
+    let primary = json!({
+        "outbounds": [node("proxy", "edge.example")],
+        "dns": {"hosts": {"edge.example": "127.0.0.1"}}
+    });
+    let with_trailing_dot = json!({
+        "outbounds": [node("proxy", "edge.example")],
+        "dns": {"hosts": {"edge.example.": "127.0.0.1"}}
+    });
+    let compiled = compile_with(
+        primary,
+        None,
+        json!({"failoverCandidates": [{"server": with_trailing_dot}]}),
+        None,
+    );
+    assert_eq!(compiled.left_out, json!([]));
+    assert_eq!(compiled.members().len(), 1);
+}
+
+// Final edge case #4: Outbounds with more than 64 physical peers (e.g. WireGuard) must check
+// every peer's DNS host mapping without truncating at 64.
+#[test]
+fn multi_peer_outbound_beyond_64_peers_checks_all_dns_mappings() {
+    let wg = |last_ip: &str| {
+        let peers: Vec<Value> = (0..70)
+            .map(|i| {
+                json!({
+                    "publicKey": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+                    "endpoint": format!("peer-{i:02}.example:51820")
+                })
+            })
+            .collect();
+        json!({
+            "outbounds": [{
+                "tag": "proxy",
+                "protocol": "wireguard",
+                "settings": {
+                    "secretKey": "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB=",
+                    "address": ["10.0.0.2/32"],
+                    "peers": peers
+                }
+            }],
+            "dns": {"hosts": {"peer-69.example": last_ip}}
+        })
+    };
+    let compiled = compile_with(
+        wg("127.0.0.1"),
+        None,
+        json!({"failoverCandidates": [{"server": wg("127.0.0.2")}]}),
+        None,
+    );
+    assert_eq!(compiled.left_out, json!([]));
+    assert_eq!(compiled.members().len(), 1);
+}

@@ -52,22 +52,23 @@ pub(crate) struct OutboundDnsView {
 /// its effective DNS-host resolution view (exact IPs, aliases, blocked answers, and pattern keys).
 pub(crate) type ServerIdentity = (Value, OutboundDnsView);
 
-/// Returns the normalized exact hostname if `key` is a bare domain or `full:` key (case-insensitive);
-/// returns `None` for pattern/matcher keys (`domain:`, `regexp:`, `geosite:`, `keyword:`, `ext:`, ...).
+/// Returns the normalized exact hostname if `key` is a bare domain or `full:` key; returns `None`
+/// for pattern/matcher keys (`domain:`, `regexp:`, `geosite:`, `keyword:`, `dotless:`, `ext:`, ...).
+/// Preserves trailing dots because Xray's `FullMatcherGroup` matches configured keys verbatim
+/// (case-insensitively) without stripping trailing dots.
 pub(crate) fn exact_host_key(key: &str) -> Option<String> {
-    let lower = key.to_ascii_lowercase();
-    let bare = lower.strip_prefix("full:").unwrap_or(&lower);
+    let bare = key.strip_prefix("full:").unwrap_or(key);
     if bare.contains(':') {
         return None;
     }
-    Some(bare.trim_end_matches('.').to_owned())
+    Some(bare.to_ascii_lowercase())
 }
 
 fn normalize_host_entry(entry: &str) -> String {
     if let Ok(ip) = entry.parse::<std::net::IpAddr>() {
         ip.to_string()
     } else {
-        entry.trim_end_matches('.').to_ascii_lowercase()
+        entry.to_ascii_lowercase()
     }
 }
 
@@ -84,6 +85,20 @@ fn normalize_host_value(value: &Value) -> Value {
                 .collect(),
         ),
         other => other.clone(),
+    }
+}
+
+fn enqueue_alias_targets(value: &Value, queue: &mut Vec<String>) {
+    if let Value::Array(items) = value {
+        for item in items {
+            if let Some(target) = item.as_str()
+                && !target.is_empty()
+                && !target.starts_with('#')
+                && target.parse::<std::net::IpAddr>().is_err()
+            {
+                queue.push(target.to_owned());
+            }
+        }
     }
 }
 
@@ -109,13 +124,16 @@ pub(crate) fn outbound_dns_view(
     let mut patterns = BTreeMap::new();
     for (key, value) in map {
         if exact_host_key(key).is_none() {
-            patterns.insert(key.to_ascii_lowercase(), normalize_host_value(value));
+            let normalized = normalize_host_value(value);
+            enqueue_alias_targets(&normalized, &mut queue);
+            // Preserve pattern key casing verbatim (e.g. `regexp:^edge\d` vs `regexp:^edge\D`).
+            patterns.insert(key.clone(), normalized);
         }
     }
     let mut exact = BTreeMap::new();
     let mut visited = BTreeSet::new();
     while let Some(name) = queue.pop() {
-        if visited.len() >= 64 || !visited.insert(name.clone()) {
+        if !visited.insert(name.clone()) {
             continue;
         }
         let mut matched: Vec<Value> = map
@@ -128,17 +146,7 @@ pub(crate) fn outbound_dns_view(
         }
         matched.sort_by_cached_key(Value::to_string);
         for value in &matched {
-            if let Value::Array(items) = value {
-                for item in items {
-                    if let Some(target) = item.as_str()
-                        && !target.is_empty()
-                        && !target.starts_with('#')
-                        && target.parse::<std::net::IpAddr>().is_err()
-                    {
-                        queue.push(target.to_owned());
-                    }
-                }
-            }
+            enqueue_alias_targets(value, &mut queue);
         }
         exact.insert(name, matched);
     }
