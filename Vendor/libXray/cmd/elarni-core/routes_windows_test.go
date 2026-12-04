@@ -429,6 +429,33 @@ func TestWindowsNotificationsRecordLosses(t *testing.T) {
 	if got := windowsAddressLoss(winipcfg.MibDeleteInstance, nil); !reflect.DeepEqual(got, pathChange{loss: true}) {
 		t.Errorf("a deletion without its row: %+v, want a loss anywhere", got)
 	}
+	// Temporary (privacy), deprecated, and link-local addresses are excluded from both the signature and losses.
+	rowWithAddr := func(addr string, suffix winipcfg.SuffixOrigin, dad winipcfg.DadState) *winipcfg.MibUnicastIPAddressRow {
+		row := &winipcfg.MibUnicastIPAddressRow{InterfaceIndex: 7, SuffixOrigin: suffix, DadState: dad}
+		if err := row.Address.SetAddr(netip.MustParseAddr(addr)); err != nil {
+			t.Fatal(err)
+		}
+		return row
+	}
+	stable := rowWithAddr("2001:db8::10", winipcfg.SuffixOriginLinkLayerAddress, winipcfg.DadStatePreferred)
+	if _, ok := windowsStablePathAddress(stable); !ok {
+		t.Error("stable preferred global IPv6 address was excluded")
+	}
+	if got := windowsAddressLoss(winipcfg.MibDeleteInstance, stable); !reflect.DeepEqual(got, onSeven) {
+		t.Errorf("stable deleted address: %+v, want %+v", got, onSeven)
+	}
+	for _, ignored := range []*winipcfg.MibUnicastIPAddressRow{
+		rowWithAddr("2001:db8::99", winipcfg.SuffixOriginRandom, winipcfg.DadStatePreferred),
+		rowWithAddr("2001:db8::98", winipcfg.SuffixOriginLinkLayerAddress, winipcfg.DadStateDeprecated),
+		rowWithAddr("fe80::1", winipcfg.SuffixOriginLinkLayerAddress, winipcfg.DadStatePreferred),
+	} {
+		if _, ok := windowsStablePathAddress(ignored); ok {
+			t.Errorf("temporary/deprecated/link-local address %+v included in signature", ignored)
+		}
+		if got := windowsAddressLoss(winipcfg.MibDeleteInstance, ignored); !reflect.DeepEqual(got, pathChange{}) {
+			t.Errorf("temporary/deprecated/link-local address %+v counted as loss: %+v", ignored, got)
+		}
+	}
 }
 
 // Review 2, finding 18: an address that goes away on an interface the helper's path does not use
@@ -462,26 +489,60 @@ func TestPhysicalStandbyDefaultWithdrawalMovesNothing(t *testing.T) {
 	fixture := &windowsPathFixture{path: windowsDefaultPath{nextHop: netip.MustParseAddr("192.0.2.1"), addresses: "192.0.2.10"}}
 	cache := fixture.cache()
 	moved := watchFixture(t, cache)
-	route := func(kind winipcfg.MibNotificationType, index uint32) pathChange {
+	route := func(kind winipcfg.MibNotificationType, index uint32, nextHop string) pathChange {
 		row := winipcfg.MibIPforwardRow2{InterfaceIndex: index}
 		if err := row.DestinationPrefix.SetPrefix(netip.MustParsePrefix("0.0.0.0/0")); err != nil {
 			t.Fatal(err)
 		}
+		if nextHop != "" {
+			if err := row.NextHop.SetAddr(netip.MustParseAddr(nextHop)); err != nil {
+				t.Fatal(err)
+			}
+		}
 		return windowsRouteLoss(kind, &row)
 	}
-	cache.changed(route(winipcfg.MibDeleteInstance, 9))
+	cache.changed(route(winipcfg.MibDeleteInstance, 9, "198.51.100.1"))
+	cache.changed(route(winipcfg.MibDeleteInstance, 7, "192.0.2.2")) // standby default on same interface via another gateway
 	cache.changed(windowsAddressLoss(winipcfg.MibDeleteInstance, &winipcfg.MibUnicastIPAddressRow{InterfaceIndex: 9}))
 	select {
 	case <-moved:
-		t.Fatal("the standby default withdrawn on interface 9 with its address reopened sockets")
+		t.Fatal("a standby default or another interface's address reopened sockets")
 	case <-time.After(100 * time.Millisecond):
 	}
-	cache.changed(route(winipcfg.MibDeleteInstance, 7))
-	cache.changed(route(winipcfg.MibAddInstance, 7))
+	cache.changed(route(winipcfg.MibDeleteInstance, 7, "192.0.2.1"))
+	cache.changed(route(winipcfg.MibAddInstance, 7, "192.0.2.1"))
 	select {
 	case <-moved:
 	case <-time.After(5 * time.Second):
 		t.Fatal("the active default withdrawn and restored did not reopen sockets")
+	}
+}
+
+func TestWindowsWatchRecorderEmitsOncePerStateTransition(t *testing.T) {
+	var down atomic.Int32
+	down.Store(3)
+	var codes []string
+	filter := newWatchStateFilter(&down, func(err error) {
+		if err == nil {
+			codes = append(codes, "ok")
+		} else {
+			codes = append(codes, err.Error())
+		}
+	})
+	down.Add(-1)
+	filter(nil) // 2 still down
+	down.Add(-1)
+	filter(nil) // 1 still down
+	down.Add(-1)
+	filter(nil) // all 3 up: records ok once
+	filter(nil) // duplicate ok suppressed
+	filter(errors.New("err1"))
+	filter(errors.New("err2")) // repeated failure suppressed
+	down.Store(0)
+	filter(nil) // recovery recorded once
+	want := []string{"ok", "err1", "ok"}
+	if !reflect.DeepEqual(codes, want) {
+		t.Fatalf("recorded watch events %v, want %v", codes, want)
 	}
 }
 
@@ -496,7 +557,11 @@ func TestPhysicalNetworkWatchPollsWhileEveryRegistrationFails(t *testing.T) {
 	// Retried an hour later: the test reads only the polls in between.
 	timing := pathTiming{settle: time.Millisecond, poll: 20 * time.Millisecond, backoff: func(int) time.Duration { return time.Hour }}
 	stop := make(chan struct{})
-	wait := cache.watch(stop, []pathSubscribe{refused, refused, refused}, timing, func() { moved <- struct{}{} }, func(error) { failures.Add(1) })
+	wait := cache.watch(stop, []pathSubscribe{refused, refused, refused}, timing, func() { moved <- struct{}{} }, func(err error) {
+		if err != nil {
+			failures.Add(1)
+		}
+	})
 	// Review 3, finding 45: the watcher and each registration loop, waiting out its backoff, end with the test.
 	t.Cleanup(func() {
 		close(stop)
