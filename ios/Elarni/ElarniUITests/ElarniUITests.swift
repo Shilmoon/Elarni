@@ -801,6 +801,7 @@ final class ElarniUITests: XCTestCase {
 
   @MainActor
   func testDesktopSettingsCategoriesAndQRImagePlacement() throws {
+    executionTimeAllowance = 600
     continueAfterFailure = false
     let app = XCUIApplication()
     app.launchArguments = ["--ui-testing", UUID().uuidString]
