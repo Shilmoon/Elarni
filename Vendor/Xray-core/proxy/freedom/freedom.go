@@ -25,6 +25,7 @@ import (
 	"github.com/xtls/xray-core/common/utils"
 	"github.com/xtls/xray-core/core"
 	"github.com/xtls/xray-core/features/policy"
+	routing_session "github.com/xtls/xray-core/features/routing/session"
 	"github.com/xtls/xray-core/features/stats"
 	"github.com/xtls/xray-core/proxy"
 	"github.com/xtls/xray-core/transport"
@@ -485,6 +486,8 @@ func (h *Handler) Process(ctx context.Context, link *transport.Link, dialer inte
 		return nil
 	}
 
+	// Elarni: read before ctx may become newCtx, which does not carry the values of Process's.
+	flow := routing_session.FlowRouteFromContext(ctx)
 	responseDone := func() error {
 		defer timer.SetTimeout(plcy.Timeouts.UplinkOnly)
 		if destination.Network == net.Network_TCP && useSplice.Load() && proxy.IsRAWTransportWithoutSecurity(conn) { // it would be tls conn in special use case of MITM, we need to let link handle traffic
@@ -501,6 +504,13 @@ func (h *Handler) Process(ctx context.Context, link *transport.Link, dialer inte
 			reader = buf.NewReader(conn)
 		} else {
 			reader = NewPacketReader(conn, h, defaultRule, UDPOverride, destination)
+			// Elarni: the inbound that noted its flow's route maps replies back itself, by address and
+			// port. Relabelling every reply from the dialed host to the name would hide which port's
+			// service on that host answered.
+			if packets, ok := reader.(*PacketReader); ok && destination.Address.Family().IsDomain() && flow != nil &&
+				packets.InitChangedAddr != nil && packets.InitChangedAddr.Family().IsIP() && flow.Resolve(packets.InitChangedAddr) {
+				packets.InitUnchangedAddr = packets.InitChangedAddr
+			}
 		}
 		if err := buf.Copy(reader, output, buf.UpdateActivity(timer)); err != nil {
 			return errors.New("failed to process response").Base(err)

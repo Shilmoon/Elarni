@@ -168,7 +168,8 @@ type udpConn struct {
 	dst   net.Destination
 	// datagrams from the app minus datagrams back to it; a DNS flow at zero has every query answered (Elarni)
 	unanswered atomic.Int64
-	// the FakeDNS addresses the app talks to besides dst; nil until it sends to one (Elarni)
+	// the FakeDNS addresses the app talks to besides dst; nil until it sends to one, or by a literal address
+	// to the host of dst's name (Elarni)
 	names atomic.Pointer[fakeNames]
 	// where the dispatcher notes this flow's route, for a socket's flow whose names are checked against it
 	route *routing_session.FlowRoute
@@ -182,11 +183,15 @@ type udpConn struct {
 // port a STUN server reported. Here the names the rules send to this flow's outbound stay in the flow and
 // are looked up by this core's DNS, as the app's own lookup would be without FakeDNS. A name the rules
 // send elsewhere keeps a flow of its own, with its own route: one socket cannot leave by two outbounds
-// from one port.
+// from one port. An outbound that notes in the flow's route the address it resolved the first destination
+// to leaves replies from that address as they are, and appPeer gives them back the first destination's
+// address by port: another name or a literal peer of the app can live on that host too. Literal peers
+// keep their own set so they are noted even before the first name resolves and outside the fake-name cap.
 type fakeNames struct {
 	sync.Mutex
 	real    map[net.Address]net.Address // fake address -> the address of its name
-	fake    map[udpPeer]net.Address     // that address and the port the app sent to -> the fake address
+	fake    map[udpPeer]net.Address     // that address and the port the app sent to -> the address it sent to
+	literal map[udpPeer]struct{}        // literal address and port the app last sent to
 	alike   map[udpPeer]bool            // fake address and port -> the rules send it this flow's way
 	waiting map[udpPeer][]*buf.Buffer   // datagrams held while that is found out and the name looked up
 }
@@ -205,20 +210,16 @@ const (
 
 // take hands the flow a datagram the app sent to dst. apart says it belongs in a flow of dst's own.
 func (c *udpConn) take(dst net.Destination, b *buf.Buffer) (queued, retired, apart bool) {
-	if c.handler.real == nil || dst == c.dst || !c.handler.fake(dst.Address) {
+	if c.handler.real == nil || dst == c.dst {
 		queued, retired = c.enqueue(b)
 		return queued, retired, false
 	}
-	names := c.names.Load()
-	if names == nil {
-		c.names.CompareAndSwap(nil, &fakeNames{
-			real:    make(map[net.Address]net.Address),
-			fake:    make(map[udpPeer]net.Address),
-			alike:   make(map[udpPeer]bool),
-			waiting: make(map[udpPeer][]*buf.Buffer),
-		})
-		names = c.names.Load()
+	if !c.handler.fake(dst.Address) {
+		c.noteLiteral(dst)
+		queued, retired = c.enqueue(b)
+		return queued, retired, false
 	}
+	names := c.loadNames()
 	peer := udpPeer{dst.Address, dst.Port}
 	names.Lock()
 	defer names.Unlock()
@@ -243,6 +244,60 @@ func (c *udpConn) take(dst net.Destination, b *buf.Buffer) (queued, retired, apa
 	return true, false, false
 }
 
+// loadNames returns the flow's fakeNames, which it makes on first use.
+func (c *udpConn) loadNames() *fakeNames {
+	if names := c.names.Load(); names != nil {
+		return names
+	}
+	c.names.CompareAndSwap(nil, &fakeNames{
+		real:    make(map[net.Address]net.Address),
+		fake:    make(map[udpPeer]net.Address),
+		literal: make(map[udpPeer]struct{}),
+		alike:   make(map[udpPeer]bool),
+		waiting: make(map[udpPeer][]*buf.Buffer),
+	})
+	return c.names.Load()
+}
+
+// noteLiteral remembers that the app last sent to dst, an address that is no FakeDNS one, by that address.
+// When the flow's first destination is a FakeDNS address, the outbound may resolve it asynchronously after
+// the app has already sent to a literal peer on the same host, so literals are recorded even before
+// Resolved() is set and checked against it in appPeer.
+func (c *udpConn) noteLiteral(dst net.Destination) {
+	peer := udpPeer{dst.Address, dst.Port}
+	var first net.Address
+	if c.route != nil {
+		first = c.route.Resolved()
+	}
+	if c.route == nil || (first != nil && dst.Address != first) || (first == nil && !c.handler.fake(c.dst.Address)) {
+		if names := c.names.Load(); names != nil {
+			names.Lock()
+			delete(names.fake, peer)
+			names.Unlock()
+		}
+		return
+	}
+	names := c.loadNames()
+	names.Lock()
+	defer names.Unlock()
+	delete(names.fake, peer)
+	if _, known := names.literal[peer]; known {
+		return
+	}
+	if first != nil && len(names.literal) >= fakeNameLimit {
+		for p := range names.literal {
+			if p.address != first {
+				delete(names.literal, p)
+			}
+		}
+	}
+	if len(names.literal) < fakeNameLimit {
+		names.literal[peer] = struct{}{}
+	} else {
+		errors.LogDebug(context.Background(), "udp literal peer limit reached for ", c.src.NetAddr(), ", not noting ", dst.NetAddr())
+	}
+}
+
 // settle finds out whether what the app sends to the fake address dst belongs in this flow and where it
 // goes from it, then passes on the datagrams that waited, in order.
 func (c *udpConn) settle(names *fakeNames, dst net.Destination) {
@@ -263,7 +318,8 @@ func (c *udpConn) settle(names *fakeNames, dst net.Destination) {
 	}
 	var real net.Address
 	var err error
-	// The flow's first address at another port needs no lookup: the outbound restores its name.
+	// The flow's first address at another port needs no lookup: the outbound sends it to the address of its
+	// name, and appPeer maps the answers back.
 	if dst.Address != c.dst.Address {
 		names.Lock()
 		real = names.real[dst.Address]
@@ -300,7 +356,9 @@ func (c *udpConn) enqueueFor(names *fakeNames, fake net.Address, b *buf.Buffer) 
 		return c.enqueue(b)
 	}
 	sent := b.UDP
-	names.fake[udpPeer{real, sent.Port}] = fake
+	peer := udpPeer{real, sent.Port}
+	names.fake[peer] = fake
+	delete(names.literal, peer)
 	b.UDP = &net.Destination{Network: net.Network_UDP, Address: real, Port: sent.Port}
 	if queued, retired = c.enqueue(b); retired {
 		b.UDP = sent // the datagram starts a new flow
@@ -308,14 +366,39 @@ func (c *udpConn) enqueueFor(names *fakeNames, fake net.Address, b *buf.Buffer) 
 	return queued, retired
 }
 
-// appPeer returns the address the app knows a peer by: the fake address it sent to for a name.
+// appPeer returns the address the app knows a peer by (Elarni): the address it sent to at the peer's address
+// and port. A reply from the address the outbound resolved the flow's first destination to reaches here as
+// it is, and that host may serve the first name, other names and literal peers, each at its own port: at a
+// port the app sent to the first destination at, the reply gets the first destination's address; at a port
+// it sent to by another name or by the literal address, the address it last sent to; at any other port the
+// first destination's again, the name the app knows that host by. A reply from elsewhere gets the fake
+// address the app sent to for a name, or keeps its own.
 func (c *udpConn) appPeer(peer net.Destination) net.Destination {
+	var first net.Address
+	if c.route != nil {
+		first = c.route.Resolved()
+	}
+	atFirst := first != nil && peer.Address == first
 	if names := c.names.Load(); names != nil {
 		names.Lock()
-		if fake, ok := names.fake[udpPeer{peer.Address, peer.Port}]; ok {
-			peer.Address = fake
+		defer names.Unlock()
+		if atFirst && (peer.Port == c.dst.Port || names.alike[udpPeer{c.dst.Address, peer.Port}]) {
+			peer.Address = c.dst.Address
+			return peer
 		}
-		names.Unlock()
+		p := udpPeer{peer.Address, peer.Port}
+		if fake, ok := names.fake[p]; ok {
+			peer.Address = fake
+			return peer
+		}
+		if atFirst {
+			if _, ok := names.literal[p]; ok {
+				return peer
+			}
+		}
+	}
+	if atFirst {
+		peer.Address = c.dst.Address
 	}
 	return peer
 }
