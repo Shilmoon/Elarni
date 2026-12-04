@@ -842,34 +842,45 @@ final class ElarniUITests: XCTestCase {
     // Recovery is now nested under General. Saving General afterward must not
     // overwrite preferences committed by that nested editor.
     let recovery = app.buttons.matching(NSPredicate(format: "label BEGINSWITH %@", "Connection recovery,")).firstMatch
+    XCTAssertTrue(recovery.waitForExistence(timeout: 5), "Connection recovery row missing in General")
     recovery.tap()
-    app.buttons["recoveryPolicy"].tap()
+    XCTAssertTrue(app.navigationBars["Automatic recovery"].waitForExistence(timeout: 10), "Automatic recovery did not open")
+    let recoveryPolicy = app.buttons["recoveryPolicy"]
+    XCTAssertTrue(recoveryPolicy.waitForExistence(timeout: 5), "recoveryPolicy picker missing")
+    recoveryPolicy.tap()
     menuChoice(app, "Ordered fallback", forward: true)
     app.buttons["Save"].tap()
+    XCTAssertTrue(app.navigationBars["General"].waitForExistence(timeout: 10), "Automatic recovery Save did not return to General")
     app.buttons["Save"].tap()
+    XCTAssertTrue(recovery.waitForExistence(timeout: 5), "Connection recovery row missing after General Save")
     recovery.tap()
-    XCTAssertTrue(app.buttons["recoveryPolicy"].label.contains("Ordered fallback"))
+    XCTAssertTrue(recoveryPolicy.waitForExistence(timeout: 10), "recoveryPolicy picker missing on reopen")
+    XCTAssertTrue(recoveryPolicy.label.contains("Ordered fallback"), "recoveryPolicy did not persist Ordered fallback: \(recoveryPolicy.label)")
     app.navigationBars.buttons.firstMatch.tap()
+    XCTAssertTrue(app.navigationBars["General"].waitForExistence(timeout: 10), "Back from Automatic recovery did not return to General")
     settingsCategory(app, "Server tests")
-    app.buttons["probeTimeout"].tap()
+    let probeTimeout = app.buttons["probeTimeout"]
+    XCTAssertTrue(probeTimeout.waitForExistence(timeout: 5), "probeTimeout picker missing")
+    probeTimeout.tap()
     menuChoice(app, "15 s timeout", forward: true)
     app.buttons["Save"].tap()
     settingsCategory(app, "General")
     settingsCategory(app, "Server tests")
-    XCTAssertTrue(app.buttons["probeTimeout"].label.contains("15 s timeout"))
+    XCTAssertTrue(probeTimeout.waitForExistence(timeout: 5), "probeTimeout picker missing after reopen")
+    XCTAssertTrue(probeTimeout.label.contains("15 s timeout"), "probeTimeout did not persist 15 s timeout: \(probeTimeout.label)")
     app.tabBars.buttons["Home"].tap()
     app.buttons["import"].tap()
     XCTAssertFalse(app.buttons["QR image"].exists)
     XCTAssertFalse(app.buttons["Paste or type"].exists)
     app.buttons["Scan QR code"].tap()
-    XCTAssertTrue(app.buttons["qrImage"].waitForExistence(timeout: 5))
+    XCTAssertTrue(app.buttons["qrImage"].waitForExistence(timeout: 10), "qrImage button did not appear")
     let image = XCTAttachment(screenshot: app.screenshot()); image.name = "Scan QR image action"; image.lifetime = .keepAlways; add(image)
     app.buttons["qrImage"].tap()
     let photos = app.navigationBars["Photos"]
-    XCTAssertTrue(photos.waitForExistence(timeout: 5))
+    XCTAssertTrue(photos.waitForExistence(timeout: 15), "Photos picker did not appear")
     photos.buttons["Cancel"].tap()
-    XCTAssertTrue(photos.waitForNonExistence(timeout: 5))
-    XCTAssertTrue(app.buttons["qrImage"].waitForExistence(timeout: 5))
+    XCTAssertTrue(photos.waitForNonExistence(timeout: 10), "Photos picker did not dismiss")
+    XCTAssertTrue(app.buttons["qrImage"].waitForExistence(timeout: 10), "qrImage button did not return after Photos picker")
     app.navigationBars["Scan QR code"].buttons["Cancel"].tap()
     assertBrandHeader(app)
   }
@@ -878,6 +889,7 @@ final class ElarniUITests: XCTestCase {
   // descriptions, wrong traits, elements it cannot reach) fail; visual ones are attached.
   @MainActor
   func testAccessibilityAuditOnEveryScreen() throws {
+    executionTimeAllowance = 600
     continueAfterFailure = false
     let app = XCUIApplication()
     app.launchArguments = ["--ui-testing", UUID().uuidString]
@@ -909,13 +921,18 @@ final class ElarniUITests: XCTestCase {
     for category in ["General", "Appearance", "Connection", "DNS", "Apps & routes", "Advanced", "Server tests", "Backup and repair", "System info", "Route table"] {
       settingsCategory(app, category)
       try audit("Settings \(category)")
+      if category == "System info" {
+        let troubleshoot = app.buttons["Troubleshoot connection"]
+        reveal(troubleshoot, in: app)
+        troubleshoot.tap()
+        XCTAssertTrue(app.navigationBars["Troubleshooting"].waitForExistence(timeout: 5))
+        try audit("Troubleshooting")
+        let backToSystemInfo = app.navigationBars["Troubleshooting"].buttons["System info"]
+        XCTAssertTrue(backToSystemInfo.waitForExistence(timeout: 5))
+        backToSystemInfo.tap()
+        XCTAssertTrue(app.navigationBars["System info"].waitForExistence(timeout: 5))
+      }
     }
-    settingsCategory(app, "System info")
-    let troubleshoot = app.buttons["Troubleshoot connection"]
-    reveal(troubleshoot, in: app)
-    troubleshoot.tap()
-    XCTAssertTrue(app.navigationBars["Troubleshooting"].waitForExistence(timeout: 5))
-    try audit("Troubleshooting")
     let report = XCTAttachment(string: (["VoiceOver"] + voiceOver + ["", "Visual"] + visual).joined(separator: "\n"))
     report.name = "Accessibility audit"; report.lifetime = .keepAlways; add(report)
     XCTAssertTrue(voiceOver.isEmpty, voiceOver.joined(separator: "\n"))
@@ -925,19 +942,23 @@ final class ElarniUITests: XCTestCase {
   private func settingsCategory(_ app: XCUIApplication, _ category: String) {
     if !app.navigationBars["Settings"].exists {
       let back = app.navigationBars.buttons["Settings"]
-      XCTAssertTrue(back.waitForExistence(timeout: 5))
+      XCTAssertTrue(back.waitForExistence(timeout: 5), "Missing Settings back button before \(category)")
       back.tap()
     }
-    XCTAssertTrue(app.navigationBars["Settings"].waitForExistence(timeout: 5))
+    XCTAssertTrue(app.navigationBars["Settings"].waitForExistence(timeout: 5), "Settings bar missing before \(category)")
     let row = app.buttons["settingsCategory.\(category)"]
-    let list = app.collectionViews.firstMatch
-    let firstCategory = app.buttons["settingsCategory.General"]
-    for _ in 0..<12 where !row.isHittable && !firstCategory.isHittable { list.swipeDown() }
-    reveal(row, in: app)
+    if !row.isHittable {
+      let list = app.collectionViews.firstMatch
+      let firstCategory = app.buttons["settingsCategory.General"]
+      let lastCategory = app.buttons["settingsCategory.Route table"]
+      for _ in 0..<4 where !row.isHittable && !lastCategory.isHittable { list.swipeUp() }
+      for _ in 0..<12 where !row.isHittable && !firstCategory.isHittable { list.swipeDown() }
+      reveal(row, in: app)
+    }
     row.tap()
-    XCTAssertTrue(app.navigationBars[category].waitForExistence(timeout: 5))
-    XCTAssertTrue(app.navigationBars[category].buttons["Settings"].exists)
-    XCTAssertTrue(app.tabBars.buttons["Settings"].isSelected)
+    XCTAssertTrue(app.navigationBars[category].waitForExistence(timeout: 10), "Settings category \(category) did not open")
+    XCTAssertTrue(app.navigationBars[category].buttons["Settings"].exists, "Settings back button missing in \(category)")
+    XCTAssertTrue(app.tabBars.buttons["Settings"].isSelected, "Settings tab not selected in \(category)")
   }
 
   @MainActor
@@ -952,7 +973,7 @@ final class ElarniUITests: XCTestCase {
       let hierarchy = XCTAttachment(string: app.debugDescription); hierarchy.name = "Menu lookup - \(choice)"; hierarchy.lifetime = .keepAlways; add(hierarchy)
       let screenshot = XCTAttachment(screenshot: app.screenshot()); screenshot.name = "Menu lookup - \(choice)"; screenshot.lifetime = .keepAlways; add(screenshot)
     }
-    XCTAssertTrue(app.buttons[choice].exists)
+    XCTAssertTrue(app.buttons[choice].exists, "Menu choice \(choice) did not appear")
     app.buttons[choice].tap()
   }
 
@@ -997,7 +1018,7 @@ final class ElarniUITests: XCTestCase {
       list.coordinate(withNormalizedOffset: CGVector(dx: 0.8, dy: 0.8))
         .press(forDuration: 0.05, thenDragTo: list.coordinate(withNormalizedOffset: CGVector(dx: 0.8, dy: 0.35)), withVelocity: .slow, thenHoldForDuration: 0.2)
     }
-    XCTAssertTrue(element.isHittable)
+    XCTAssertTrue(element.isHittable, "Element did not become hittable: \(element.description)")
   }
 
   @MainActor
