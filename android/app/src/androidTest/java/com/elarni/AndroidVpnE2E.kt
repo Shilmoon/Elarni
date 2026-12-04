@@ -1056,23 +1056,27 @@ class AndroidVpnE2E {
         }
     }
 
-    // A recovery round holds the repository lock for up to a minute, and a server test for its timeout. The 2 s tick that
-    // found the lock taken skipped its traffic reading too, so Home's and the widget's speed stood still meanwhile.
+    // A recovery round holds the repository lock for up to a minute (inside the service tick itself), and a server test
+    // holds it for its timeout. Traffic sampling runs on its own 2 s job so Home's and the widget's speed keep updating
+    // in both cases.
     @Test fun speedKeepsUpdatingWhileACommandHoldsTheLock() {
-        SocksFixture().use { upstream -> ServerSocket(0, 4, InetAddress.getByName("127.0.0.1")).use { silent ->
-            call("import", obj("text" to "socks://127.0.0.1:${upstream.port}#Primary\nsocks://127.0.0.1:${silent.localPort}#Silent"))
-            val nodes = snapshot().nodes
-            call("select", obj("id" to nodes.first { it.string("name") == "Primary" }.getString("id")))
+        Automation.healthInterval = 1.0
+        try { SocksFixture().use { upstream -> ServerSocket(0, 4, InetAddress.getByName("127.0.0.1")).use { silent ->
+            call("import", obj("text" to "socks://127.0.0.1:${upstream.port}#Primary\nsocks://127.0.0.1:${silent.localPort}#Silent1\nsocks://127.0.0.1:${silent.localPort}#Silent2\nsocks://127.0.0.1:${silent.localPort}#Silent3"))
+            val catalog = snapshot()
+            val nodes = catalog.nodes
+            val primary = nodes.first { it.string("name") == "Primary" }.getString("id")
+            val silents = nodes.filter { it.string("name").startsWith("Silent") }.map { it.getString("id") }
+            call("select", obj("id" to primary))
             connect()
             // Monitoring stays off: Home in front is reason enough to read the counters.
             assertFalse(snapshot().settings.optBoolean("monitoringEnabled"))
             val fast = 100_000L
             ui.waitUntil(10_000) { repo.state.value.rate.let { it != null && it.up < fast } }
-            // A test of a server that never answers holds the lock for its whole timeout.
-            val slow = nodes.first { it.string("name") == "Silent" }.getString("id")
+            // 1. A test of a server that never answers holds the lock for its whole timeout.
             val executor = Executors.newSingleThreadExecutor()
             val probe = executor.submit {
-                runCatching { call("ping", obj("id" to slow, "protocol" to "proxy", "url" to "http://10.0.2.2:$httpPort/", "timeout" to 15, "expectedStatus" to 200, "expectedBody" to "")) }
+                runCatching { call("ping", obj("id" to silents.first(), "protocol" to "proxy", "url" to "http://10.0.2.2:$httpPort/", "timeout" to 15, "expectedStatus" to 200, "expectedBody" to "")) }
             }
             try {
                 ui.waitUntil(5_000) { repo.state.value.working }
@@ -1082,7 +1086,21 @@ class AndroidVpnE2E {
                 assertTrue("The speed stood still while the test held the lock: $rate", rate != null && rate.up >= fast)
                 assertTrue("The speed moved only once the test ended", repo.state.value.working)
             } finally { probe.get(30, java.util.concurrent.TimeUnit.SECONDS); executor.shutdown() }
-        } }
+            // 2. The service's own monitor tick probes 3 silent candidates (15 s total) while holding the lock.
+            ui.waitUntil(10_000) { repo.state.value.rate.let { it != null && it.up < fast } }
+            call("automation", obj("configuration" to obj("schemaVersion" to 1, "enabled" to true, "policy" to "lowestLatency",
+                "subscriptionID" to catalog.sources.single().getString("id"), "nodeIDs" to JSONArray(listOf(primary) + silents),
+                "targets" to JSONArray(listOf(obj("id" to "fixture", "url" to "http://10.0.2.2:$httpPort/health", "expectedStatus" to 200, "expectedBody" to "proxy:elarni-synthetic"))))))
+            // Any uplink makes the health check due on the service's own tick, which then enters the optimization round.
+            fun tickHoldsLock() = !repo.state.value.working &&
+                runBlocking { kotlinx.coroutines.withTimeoutOrNull(150) { repo.execute("read") } } == null
+            ui.waitUntil(15_000) { upload(1024); tickHoldsLock() }
+            try { ui.waitUntil(10_000) { upload(256 * 1024); repo.state.value.rate.let { it != null && it.up >= fast } } }
+            catch (_: androidx.compose.ui.test.ComposeTimeoutException) { }
+            val roundRate = repo.state.value.rate
+            assertTrue("The speed stood still while the service tick probed candidates: $roundRate", roundRate != null && roundRate.up >= fast)
+            assertTrue("The speed moved only once the service tick's round ended", tickHoldsLock())
+        } } } finally { Automation.healthInterval = 30.0 }
     }
 
     @Test fun untrustedWiFiConnectsOncePerJoin() {

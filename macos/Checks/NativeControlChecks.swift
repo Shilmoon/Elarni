@@ -1,3 +1,4 @@
+import CryptoKit
 import FlutterMacOS
 import Foundation
 import NetworkExtension
@@ -831,6 +832,7 @@ struct NativeControlChecks {
     let pubManager = SwitchManager(plan: running)
     pubManager.fixtureSession.providerState = "connected"
     pubManager.fixtureSession.transferStalled = true
+    pubManager.fixtureSession.configurationDigest = Data(SHA256.hash(data: running)).base64EncodedString()
     let pubMessenger = ControlMessenger()
     let pubController = TunnelMethodChannel(messenger: pubMessenger, defaults: defaults, observesSystem: false,
       makeSubscriptions: { store }, loadPreferences: { [pubManager] })
@@ -842,7 +844,78 @@ struct NativeControlChecks {
     guard pubController.automation.healthAt == beforeHealthAt else {
       throw Failure(message: "state read during an open publication attributed transferStalled to the old server")
     }
-    print("PASS rollback waiters, concurrent Stop, and in-flight publication reads stay consistent")
+    try store.rollbackPublication()
+
+    // 4. An in-flight metrics reply carrying a candidate's digest arriving AFTER rollback must not
+    //    apply transferPassed/transferStalled to the restored previous server.
+    let candidatePlan = try pubController.makePlan(secretRef: store.outboundRef(nodeID: other),
+      routingRevision: store.routing.runtimeRevision(subscriptionID: store.subscriptionID(nodeID: other)))
+    let currentDigest = Data(SHA256.hash(data: running)).base64EncodedString()
+    let candidateDigest = Data(SHA256.hash(data: candidatePlan)).base64EncodedString()
+    guard currentDigest != candidateDigest else { throw Failure(message: "distinct digests fixture") }
+    let serverKey = pubController.stallServer(current)
+    // Establish a stall hold on the current server (one restart already spent on this stall).
+    _ = pubController.automation.transferRead(server: serverKey, session: "fixture:1", stalled: true, passed: false, now: 10)
+    guard pubController.automation.restartForStall(server: serverKey) else { throw Failure(message: "first stall restart expected") }
+    guard !pubController.automation.restartForStall(server: serverKey) else { throw Failure(message: "hold expected after first stall restart") }
+    // A late reply from candidate B with transferPassed=true arrives after rollback restored A.
+    pubManager.fixtureSession.transferStalled = false
+    pubManager.fixtureSession.transferPassed = true
+    pubManager.fixtureSession.configurationDigest = candidateDigest
+    _ = try await pubMessenger.call("state")
+    guard !pubController.automation.restartForStall(server: serverKey) else {
+      throw Failure(message: "a late reply from another plan cleared the restored server's stall hold")
+    }
+    // A matching reply from server A itself DOES clear the hold.
+    pubManager.fixtureSession.configurationDigest = currentDigest
+    _ = try await pubMessenger.call("state")
+    guard pubController.automation.restartForStall(server: serverKey) else {
+      throw Failure(message: "a matching reply from the selected server did not clear its stall hold")
+    }
+
+    // 5. Connect arriving during a rollback followed by Disconnect must be superseded by Disconnect,
+    //    never queueing behind Disconnect to bring the VPN back up after Stop.
+    try TunnelCommandCoordinator(defaults: defaults).persist(.connected)
+    let raceManager = SwitchManager(plan: Data("{}".utf8))
+    raceManager.fixtureSession.startable = true
+    raceManager.saveError = NSError(domain: NEVPNErrorDomain, code: 5)
+    raceManager.pauseSave = true
+    let raceMessenger = ControlMessenger()
+    let raceController = TunnelMethodChannel(messenger: raceMessenger, defaults: defaults, observesSystem: false,
+      makeSubscriptions: { store }, loadPreferences: { [raceManager] })
+    defer { withExtendedLifetime(raceController) {} }
+    (raceManager.protocolConfiguration as! NETunnelProviderProtocol).providerConfiguration = ["planPayload": running]
+    let rollingSwitch = Task { @MainActor in
+      _ = try? await raceMessenger.call("selectNode", arguments: ["id": other])
+    }
+    for _ in 0..<400 where raceManager.pendingSave == nil { try await Task.sleep(for: .milliseconds(5)) }
+    guard raceManager.pendingSave != nil, store.runtimeReconciliationRequired else {
+      raceManager.resumeSave(); await rollingSwitch.value
+      throw Failure(message: "connect-vs-stop rollback did not reach its save")
+    }
+    var connectError: Error?
+    let queuedConnect = Task { @MainActor in
+      do { _ = try await raceMessenger.call("connect") } catch { connectError = error }
+    }
+    for _ in 0..<50 { await Task.yield() }
+    var disconnectError: Error?
+    let laterDisconnect = Task { @MainActor in
+      do { _ = try await raceMessenger.call("disconnect") } catch { disconnectError = error }
+    }
+    for _ in 0..<50 { await Task.yield() }
+    raceManager.resumeSave()
+    await rollingSwitch.value
+    await laterDisconnect.value
+    await queuedConnect.value
+    guard disconnectError == nil,
+          (connectError as? Failure)?.message == "connect: operation_cancelled",
+          raceManager.fixtureSession.starts == 0,
+          raceManager.fixtureSession.fixtureStatus == .disconnected,
+          raceController.commands.intent == .disconnected,
+          !store.runtimeReconciliationRequired else {
+      throw Failure(message: "older Connect superseded later Disconnect during rollback: disconnectError=\(String(describing: disconnectError)), connectError=\(String(describing: connectError)), starts=\(raceManager.fixtureSession.starts), status=\(raceManager.fixtureSession.fixtureStatus.rawValue), intent=\(String(describing: raceController.commands.intent))")
+    }
+    print("PASS rollback waiters, Connect-vs-Stop ordering, and digest-bound transfer verdicts stay consistent")
   }
 
   // The provider keeps its routes when its core stops by itself and the system says reasserting,
@@ -2741,6 +2814,8 @@ final class SwitchSession: NETunnelProviderSession {
   // The provider's lifecycle in its state answer (ProviderLifecycleState.label); nil leaves it out.
   var providerState: String?
   var transferStalled = false
+  var transferPassed = false
+  var configurationDigest: String?
   weak var owner: NEVPNManager?
   // As the system does, a stop under a Connect rule shows disconnected once, then the tunnel is back.
   var onDemandRestarts = 0
@@ -2768,6 +2843,8 @@ final class SwitchSession: NETunnelProviderSession {
       state["extensionVersion"] = extensionVersion
       state["state"] = providerState
       if transferStalled { state["transferStalled"] = true }
+      if transferPassed { state["transferPassed"] = true }
+      if let configurationDigest { state["configurationDigest"] = configurationDigest }
       responseHandler?(try JSONSerialization.data(withJSONObject: state)); return
     }
     let request = try JSONSerialization.jsonObject(with: messageData) as! [String: Any]

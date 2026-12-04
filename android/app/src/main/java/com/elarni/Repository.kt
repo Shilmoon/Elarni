@@ -1186,18 +1186,18 @@ class Repository(private val app: ElarniApplication) {
             }
         }
     }
-    suspend fun tick() {
+    /** Reads the running core's traffic counters without taking the repository lock, guided by the published
+     *  state. Runs on its own 2 s loop in [ElarniVpnService] so speed on Home and the widget keeps updating
+     *  even while [tick] itself holds the lock for a recovery round (up to a minute) or a command runs. */
+    suspend fun trafficTick() {
         ready.await()
-        if (!mutex.tryLock()) {
-            // A recovery round holds the lock for up to a minute, and a command for as long as it runs; the speed line
-            // would stand still meanwhile, while the user watches it. Only the counters are read: the published state
-            // says whether the tunnel is up and how monitoring is set ([catalog] is the lock's).
-            val state = mutable.value
-            if (state.connection == "connected" && storageFailure == null && !stopRequested.get())
-                // The core may be stopping under the lock; a failed reading is no failure of anything the user did.
-                try { sampleTraffic(state.catalog.mapObject("settings").optBoolean("monitoringEnabled"), unlocked = true) } catch (_: Exception) { }
-            return
-        }
+        val state = mutable.value
+        if (state.connection == "connected" && storageFailure == null && !stopRequested.get())
+            // The core may be stopping under the lock; a failed reading is no failure of anything the user did.
+            try { sampleTraffic(state.catalog.mapObject("settings").optBoolean("monitoringEnabled"), unlocked = true) } catch (_: Exception) { }
+    }
+    suspend fun tick() {
+        ready.await(); if (!mutex.tryLock()) return
         try {
             // An approval gates only applying its candidate; recovery keeps running on the applied catalog.
             if (storageFailure != null || stopRequested.get()) return
@@ -1219,7 +1219,6 @@ class Repository(private val app: ElarniApplication) {
                         restartInTunnel(generation)
                     } else try { engine.stop(releaseTunnel = !wantsRecovery()) } finally { state("failed") }
                 }
-                else sampleTraffic(catalog.settings.optBoolean("monitoringEnabled"))
                 // With failover on, its health check stands in for liveness after the first check: one probe a tick, none offline.
                 if (engine.running && mutable.value.connection == "connected" && automation.online && (livenessAt == null || !config.optBoolean("enabled")))
                     probed = liveness(catalog, generation)

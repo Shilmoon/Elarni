@@ -180,6 +180,7 @@ class ElarniVpnService : VpnService() {
         override fun onLost(network: Network) { synchronized(tunnelNetworks) { tunnelNetworks.remove(network) } }
     }
     private var monitor: Job? = null
+    private var trafficMonitor: Job? = null
     @Volatile private var finishing = false
     @Volatile private var latestStartId = 0
     private var foregroundStarted = false
@@ -229,6 +230,13 @@ class ElarniVpnService : VpnService() {
             while (isActive) {
                 delay(2000); app.repository.tick()
                 if (++ticks % 15 == 0) app.repository.maintenance()
+            }
+        }
+        // Runs independently of [monitor]: when [tick] itself holds the repository lock for a recovery
+        // round (up to a minute), [monitor] awaits [tick] and cannot reach a lock-free fallback.
+        if (trafficMonitor == null) trafficMonitor = app.repository.scope.launch {
+            while (isActive) {
+                delay(2000); app.repository.trafficTick()
             }
         }
         return START_STICKY
@@ -346,6 +354,7 @@ class ElarniVpnService : VpnService() {
     override fun onRevoke() { app.repository.scope.launch { app.repository.serviceGone(this@ElarniVpnService, true); finish() } }
     override fun onDestroy() {
         monitor?.cancel(); monitor = null
+        trafficMonitor?.cancel(); trafficMonitor = null
         unregisterReceiver(screen); unregisterReceiver(packages)
         app.watchService(false)
         app.repository.scope.launch {

@@ -62,8 +62,9 @@ final class TunnelMethodChannel {
   var physicalPaths: [Int: (signature: String, available: Bool,
                                    status: String, unsatisfiedReason: String)] = [:]
   var observedProviderStatus: NEVPNStatus?
-  // The connection whose success the state poll last recorded: node, provider instance, generation and plan digest.
+  // The connection whose success the state poll last recorded: node, revision, provider instance, generation and plan digest.
   private var recordedSession: String?
+  private var recordedSessionMatched = false
   // The provider instance whose version the app last compared with its own.
   private var versionCheckedInstance: String?
   var automationNow: () -> Double = { ProcessInfo.processInfo.systemUptime }
@@ -73,6 +74,14 @@ final class TunnelMethodChannel {
   var restoringPublication = 0
   private var restorationWaiters: [CheckedContinuation<Void, Never>] = []
   private var reconcilingPublication: (id: UUID, task: Task<Void, Error>)?
+  /// Advances on every explicit Stop receipt so an earlier Connect/mutation waiting in rollback or
+  /// reconciliation is rejected instead of entering the coordinator behind Stop.
+  private var explicitStopGeneration: UInt64 = 0
+  private static let readOnlyMethods: Set<String> = [
+    "state", "subscriptions", "routingProfiles", "tunnelSettings", "inboundCredentials",
+    "automationStatus", "runtimeMetrics", "readLogs", "readConnections", "systemInfo", "routeTable",
+    "nodeConfig", "qrCode", "shareLinks",
+  ]
   /// One latency sample of a server through a probe core of its own, in milliseconds.
   var automationProbe: ([String: Any]) async throws -> Double = { try await TunnelMethodChannel.automaticNativeProbe($0).delay }
   /// Shared with the extension: the log level it reads and the lines it kept when it stopped.
@@ -121,7 +130,14 @@ final class TunnelMethodChannel {
           }
           // Stop must remain available even if the catalog cannot be opened.
           let stopping = ["disconnect", "repairTunnel"].contains(call.method)
+          let explicitStop = stopping || call.method == "restoreCatalogBackup"
+          let readOnly = Self.readOnlyMethods.contains(call.method)
+          if explicitStop { self.explicitStopGeneration += 1 }
+          let stopGeneration = self.explicitStopGeneration
           try await self.reconcileInterruptedIfNeeded(stopping: stopping)
+          if !explicitStop && !readOnly && self.explicitStopGeneration != stopGeneration {
+            throw CancellationError()
+          }
           self.automationCommandReceived(call.method)
           if call.method == "setNodeIPPreference" {
             let arguments = try Self.arguments(call)
@@ -215,13 +231,13 @@ final class TunnelMethodChannel {
             return
           }
           if call.method == "connect" { try await self.downloadMissingLists() }
+          if !explicitStop && !readOnly && self.explicitStopGeneration != stopGeneration {
+            throw CancellationError()
+          }
           let intent: TunnelCommandCoordinator.Intent? = ["disconnect", "restoreCatalogBackup", "repairTunnel"].contains(call.method)
             ? .disconnected : (call.method == "connect" ? .connected : nil)
           let concurrentProbe = call.method == "pingNode" &&
             (call.arguments as? [String: Any])?["protocol"] as? String != "icmp"
-          let readOnly = ["state", "subscriptions", "routingProfiles", "tunnelSettings", "inboundCredentials",
-                          "automationStatus", "runtimeMetrics", "readLogs", "readConnections", "systemInfo", "routeTable",
-                          "nodeConfig", "qrCode", "shareLinks"].contains(call.method)
           try await self.commands.perform(intent: intent, concurrent: concurrentProbe, readOnly: readOnly) {
             if !["disconnect", "restoreCatalogBackup", "repairTunnel"].contains(call.method) { try await self.reconcileDisconnectedIntent() }
             switch call.method {
@@ -790,7 +806,9 @@ final class TunnelMethodChannel {
           try await performConnectionAction(action, confirm: true)
           continue
         }
+        let stopGeneration = explicitStopGeneration
         try await reconcileInterruptedIfNeeded(stopping: false)
+        if explicitStopGeneration != stopGeneration { throw CancellationError() }
         let store = try subscriptionStore()
         let input = try store.normalizeClientInput(value)
         let routing = RoutingDomainDecoder.isRoutingLink(input.text)
@@ -822,7 +840,10 @@ final class TunnelMethodChannel {
     if stopping && confirm {
       guard await confirmLink(String(localized: "A link asks Elarni to disconnect."), action: String(localized: "Disconnect")) else { return }
     }
+    if stopping { explicitStopGeneration += 1 }
+    let stopGeneration = explicitStopGeneration
     try await reconcileInterruptedIfNeeded(stopping: stopping)
+    if !stopping && method != "status" && explicitStopGeneration != stopGeneration { throw CancellationError() }
     // The native control checks run no application, so NSApp is nil there.
     NSApp?.mainWindow?.deminiaturize(nil)
     NSApp?.activate(ignoringOtherApps: true)
@@ -830,6 +851,7 @@ final class TunnelMethodChannel {
     automationCommandReceived(method)
     defer { scheduleAutomation(); scheduleMaintenance() }
     if !stopping { try await downloadMissingLists() }
+    if !stopping && explicitStopGeneration != stopGeneration { throw CancellationError() }
     try await commands.perform(intent: stopping ? .disconnected : .connected) {
       if stopping {
         try await self.disconnect()
@@ -978,21 +1000,28 @@ final class TunnelMethodChannel {
        let instance = object["instanceID"] as? String, let generation = object["generation"] as? UInt64,
        let store = try? subscriptionStore(), !store.publicationInProgress, let node = store.selectedNodeID() {
       // Hashing the route model and the plan takes tens of milliseconds with a large profile, on the
-      // main thread at every poll; once per node, session and running plan is enough.
-      let session = "\(node) \(instance):\(generation) \(object["configurationDigest"] as? String ?? "")"
+      // main thread at every poll; once per node, revision, session and running plan is enough.
+      let revision = (try? store.configurationRevision(nodeID: node)) ?? ""
+      let digest = object["configurationDigest"] as? String ?? ""
+      let session = "\(node) \(revision) \(instance):\(generation) \(digest)"
       if session != recordedSession {
+        recordedSessionMatched = false
         do {
           let routing = try store.routing.runtimeRevision(subscriptionID: store.subscriptionID(nodeID: node))
           let plan = try makePlan(secretRef: store.outboundRef(nodeID: node), routingRevision: routing)
-          if object["configurationDigest"] as? String == Data(SHA256.hash(data: plan)).base64EncodedString() {
-            try store.recordSuccess(nodeID: node, revision: store.configurationRevision(nodeID: node), session: "\(instance):\(generation)")
+          let matched = !digest.isEmpty && digest == Data(SHA256.hash(data: plan)).base64EncodedString()
+          recordedSessionMatched = matched
+          if matched {
+            try store.recordSuccess(nodeID: node, revision: revision, session: "\(instance):\(generation)")
           }
           recordedSession = session
         } catch { /* A failed history write must not change the connection; the next poll tries again. */ }
       }
       // A newly confirmed stall makes the health check due now, as on desktop and Android; the app's
-      // state poll reads the provider every second.
-      if automation.transferRead(server: stallServer(node), session: "\(instance):\(generation)",
+      // state poll reads the provider every second. Only apply verdicts whose plan digest matches the
+      // currently selected server (an in-flight reply from a candidate can arrive after rollback).
+      if recordedSessionMatched,
+         automation.transferRead(server: stallServer(node), session: "\(instance):\(generation)",
                                  stalled: object["transferStalled"] as? Bool == true,
                                  passed: object["transferPassed"] as? Bool == true, now: automationNow()),
          automationWork == nil {
