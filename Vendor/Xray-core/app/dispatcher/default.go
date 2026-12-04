@@ -27,6 +27,8 @@ import (
 	"github.com/xtls/xray-core/transport/pipe"
 )
 
+const maxSniffCacheBytes = 64 * 1024
+
 var errSniffingTimeout = errors.New("timeout on sniffing")
 
 type cachedReader struct {
@@ -35,7 +37,17 @@ type cachedReader struct {
 	cache  buf.MultiBuffer
 }
 
+func (r *cachedReader) cacheLen() int32 {
+	r.Lock()
+	n := r.cache.Len()
+	r.Unlock()
+	return n
+}
+
 func (r *cachedReader) Cache(b *buf.Buffer, deadline time.Duration) error {
+	if r.cacheLen() >= maxSniffCacheBytes {
+		return errSniffingTimeout
+	}
 	mb, err := r.reader.ReadMultiBufferTimeout(deadline)
 	if err != nil {
 		return err
@@ -463,6 +475,7 @@ func sniffer(ctx context.Context, cReader *cachedReader, metadataOnly bool, dest
 			case <-ctx.Done():
 				return nil, ctx.Err()
 			default:
+				prevLen := payload.Len()
 				cachingStartingTimeStamp := time.Now()
 				err := cReader.Cache(payload, cacheDeadline)
 				if err != nil {
@@ -477,14 +490,18 @@ func sniffer(ctx context.Context, cReader *cachedReader, metadataOnly bool, dest
 					case common.ErrNoClue: // No Clue: protocol not matches, and sniffer cannot determine whether there will be a match or not
 						totalAttempt++
 					case protocol.ErrProtoNeedMoreData: // Protocol Need More Data: protocol matches, but need more data to complete sniffing
-						// in this case, do not add totalAttempt(allow to read until timeout)
+						// Stop once the sniffable prefix can no longer grow or retained cache hit its cap;
+						// all cached bytes stay intact in cReader.cache for dispatch.
+						if payload.Len() >= payload.Cap() || cReader.cacheLen() >= maxSniffCacheBytes || payload.Len() <= prevLen {
+							return nil, errSniffingTimeout
+						}
 					default:
 						return result, err
 					}
 				} else {
 					totalAttempt++
 				}
-				if totalAttempt >= 2 || cacheDeadline <= 0 {
+				if totalAttempt >= 2 || cacheDeadline <= 0 || cReader.cacheLen() >= maxSniffCacheBytes {
 					return nil, errSniffingTimeout
 				}
 			}

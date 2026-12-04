@@ -171,8 +171,9 @@ func (c *UConn) NegotiatedProtocol() string {
 	return state.NegotiatedProtocol
 }
 
-func (c *UConn) ConnectionState() tls.ConnectionState {
-	s := c.UConn.ConnectionState()
+var globalUTLSSessionCache = utls.NewLRUClientSessionCache(128)
+
+func convertUTLSConnectionState(s utls.ConnectionState) tls.ConnectionState {
 	var state tls.ConnectionState
 	state.HandshakeComplete = s.HandshakeComplete
 	state.Version = s.Version
@@ -187,6 +188,10 @@ func (c *UConn) ConnectionState() tls.ConnectionState {
 	state.TLSUnique = s.TLSUnique
 	state.ECHAccepted = s.ECHAccepted
 	return state
+}
+
+func (c *UConn) ConnectionState() tls.ConnectionState {
+	return convertUTLSConnectionState(c.UConn.ConnectionState())
 }
 
 func UClient(c net.Conn, config *tls.Config, fingerprint *utls.ClientHelloID) net.Conn {
@@ -208,6 +213,49 @@ func copyConfig(c *tls.Config) *utls.Config {
 		KeyLogWriter:                   c.KeyLogWriter,
 		EncryptedClientHelloConfigList: c.EncryptedClientHelloConfigList,
 		NextProtos:                     c.NextProtos,
+		MinVersion:                     c.MinVersion,
+		MaxVersion:                     c.MaxVersion,
+		SessionTicketsDisabled:         c.SessionTicketsDisabled,
+		CipherSuites:                   slices.Clone(c.CipherSuites),
+	}
+	if c.ClientSessionCache != nil {
+		config.ClientSessionCache = globalUTLSSessionCache
+	}
+	if len(c.CurvePreferences) > 0 {
+		curves := make([]utls.CurveID, len(c.CurvePreferences))
+		for i, curve := range c.CurvePreferences {
+			curves[i] = utls.CurveID(curve)
+		}
+		config.CurvePreferences = curves
+	}
+	if c.EncryptedClientHelloRejectionVerify != nil {
+		verifyECH := c.EncryptedClientHelloRejectionVerify
+		config.EncryptedClientHelloRejectionVerify = func(cs utls.ConnectionState) error {
+			return verifyECH(convertUTLSConnectionState(cs))
+		}
+	}
+	// uTLS presets overwrite MinVersion/MaxVersion inside SetTLSVers; enforce requested version/cipher policy
+	// against the negotiated ConnectionState so presets cannot silently downgrade security policy.
+	minVersion := c.MinVersion
+	maxVersion := c.MaxVersion
+	cipherSuites := slices.Clone(c.CipherSuites)
+	origVerifyConn := c.VerifyConnection
+	if minVersion != 0 || maxVersion != 0 || len(cipherSuites) > 0 || origVerifyConn != nil {
+		config.VerifyConnection = func(cs utls.ConnectionState) error {
+			if minVersion != 0 && cs.Version < minVersion {
+				return errors.New("tls: negotiated version below configured minVersion")
+			}
+			if maxVersion != 0 && cs.Version > maxVersion {
+				return errors.New("tls: negotiated version above configured maxVersion")
+			}
+			if len(cipherSuites) > 0 && cs.Version < tls.VersionTLS13 && !slices.Contains(cipherSuites, cs.CipherSuite) {
+				return errors.New("tls: negotiated cipher suite not in configured cipherSuites")
+			}
+			if origVerifyConn != nil {
+				return origVerifyConn(convertUTLSConnectionState(cs))
+			}
+			return nil
+		}
 	}
 	if c.GetClientCertificate != nil {
 		config.GetClientCertificate = func(info *utls.CertificateRequestInfo) (*utls.Certificate, error) {

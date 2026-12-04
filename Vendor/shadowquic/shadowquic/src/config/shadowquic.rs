@@ -206,6 +206,7 @@ impl Default for ShadowQuicClientCfg {
             stream_receive_window: crate::config::default_stream_receive_window(),
             receive_window: None,
             send_window: None,
+            datagram_receive_buffer_size: None,
             #[cfg(feature = "dns-server")]
             dns: None,
             #[cfg(feature = "dns-server")]
@@ -385,6 +386,11 @@ pub struct ShadowQuicClientCfg {
     /// acknowledgement. Left out, the transport's own default is kept.
     #[serde(default)]
     pub send_window: Option<u64>,
+
+    /// Maximum bytes buffered for incoming QUIC datagrams. Left out,
+    /// `MAX_DATAGRAM_WINDOW` is used.
+    #[serde(default)]
+    pub datagram_receive_buffer_size: Option<usize>,
     /// DNS service used to resolve destination domains after routing.
     #[cfg(feature = "dns-server")]
     pub dns: Option<String>,

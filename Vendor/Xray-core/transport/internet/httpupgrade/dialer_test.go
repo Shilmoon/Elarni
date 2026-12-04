@@ -125,3 +125,41 @@ func TestHTTPUpgradeConnectionOutlivesTheHandshakeBudget(t *testing.T) {
 		t.Fatalf("echo %q, %v after the handshake budget", reply, err)
 	}
 }
+
+func TestHTTPUpgradeConnRFHandlesZeroAndShortReadsWithPipelinedBytes(t *testing.T) {
+	const pipelined = "hello-pipelined-after-101"
+	dest, _ := upgradeServer(t, func(conn net.Conn) {
+		_ = readRequest(conn)
+		_, _ = conn.Write([]byte("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n" + pipelined))
+	})
+	conn, err := httpupgrade.Dial(context.Background(), dest, upgradeSettings(nil))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	conn.SetReadDeadline(time.Now().Add(2 * time.Second))
+
+	// Zero-length first read must validate 101 without panicking or discarding pipelined bytes.
+	if n, err := conn.Read(nil); err != nil || n != 0 {
+		t.Fatalf("Read(nil) = (%d, %v), want (0, nil)", n, err)
+	}
+	if n, err := conn.Read([]byte{}); err != nil || n != 0 {
+		t.Fatalf("Read(empty) = (%d, %v), want (0, nil)", n, err)
+	}
+
+	// Small 2-byte reads must drain every buffered byte without slicing past len(b).
+	var got []byte
+	small := make([]byte, 2)
+	for len(got) < len(pipelined) {
+		n, err := conn.Read(small)
+		if n > 0 {
+			got = append(got, small[:n]...)
+		}
+		if err != nil {
+			t.Fatalf("short read after %d bytes failed: %v", len(got), err)
+		}
+	}
+	if string(got) != pipelined {
+		t.Fatalf("got %q, want %q", string(got), pipelined)
+	}
+}

@@ -3,8 +3,10 @@ package internet
 import (
 	"context"
 	"fmt"
+	gonet "net"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/xtls/xray-core/common"
 	"github.com/xtls/xray-core/common/dice"
@@ -221,6 +223,16 @@ func redirect(ctx context.Context, dst net.Destination, obt string, h outbound.H
 	return nc
 }
 
+var (
+	addressPortLookupSRV = func(ctx context.Context, service, proto, name string) (string, []*gonet.SRV, error) {
+		return net.DefaultResolver.LookupSRV(ctx, service, proto, name)
+	}
+	addressPortLookupTXT = func(ctx context.Context, name string) ([]string, error) {
+		return net.DefaultResolver.LookupTXT(ctx, name)
+	}
+	addressPortLookupTimeout = 5 * time.Second
+)
+
 func checkAddressPortStrategy(ctx context.Context, dest net.Destination, sockopt *SocketConfig) (*net.Destination, error) {
 	if sockopt.AddressPortStrategy == AddressPortStrategy_None {
 		return nil, nil
@@ -261,36 +273,52 @@ func checkAddressPortStrategy(ctx context.Context, dest net.Destination, sockopt
 		return nil, nil
 	}
 
+	lookupCtx, cancel := context.WithTimeout(ctx, addressPortLookupTimeout)
+	defer cancel()
+
 	if OverrideBy == "srv" {
 		errors.LogDebug(ctx, "query SRV record for "+dest.Address.String())
 		parts := strings.SplitN(dest.Address.String(), ".", 3)
-		if len(parts) != 3 {
-			return nil, errors.New("invalid address format", dest.Address.String())
+		if len(parts) != 3 || len(parts[0]) <= 1 || len(parts[1]) <= 1 || parts[0][0] != '_' || parts[1][0] != '_' || len(parts[2]) == 0 {
+			return nil, errors.New("invalid address format ", dest.Address.String())
 		}
-		_, srvRecords, err := net.DefaultResolver.LookupSRV(context.Background(), parts[0][1:], parts[1][1:], parts[2])
+		_, srvRecords, err := addressPortLookupSRV(lookupCtx, parts[0][1:], parts[1][1:], parts[2])
 		if err != nil {
 			return nil, errors.New("failed to lookup SRV record").Base(err)
+		}
+		if len(srvRecords) == 0 {
+			return nil, errors.New("empty SRV record for ", dest.Address.String())
 		}
 		errors.LogDebug(ctx, "SRV record: "+fmt.Sprintf("addr=%s, port=%d, priority=%d, weight=%d", srvRecords[0].Target, srvRecords[0].Port, srvRecords[0].Priority, srvRecords[0].Weight))
 		if OverridePort {
 			newDest.Port = net.Port(srvRecords[0].Port)
 		}
 		if OverrideAddress {
-			newDest.Address = net.ParseAddress(srvRecords[0].Target)
+			addr := net.ParseAddress(strings.TrimSuffix(srvRecords[0].Target, "."))
+			if addr == nil {
+				return nil, errors.New("invalid SRV target address: ", srvRecords[0].Target)
+			}
+			newDest.Address = addr
 		}
 		return &newDest, nil
 	}
 	if OverrideBy == "txt" {
 		errors.LogDebug(ctx, "query TXT record for "+dest.Address.String())
-		txtRecords, err := net.DefaultResolver.LookupTXT(ctx, dest.Address.String())
+		txtRecords, err := addressPortLookupTXT(lookupCtx, dest.Address.String())
 		if err != nil {
-			errors.LogError(ctx, "failed to lookup SRV record: "+err.Error())
-			return nil, errors.New("failed to lookup SRV record").Base(err)
+			errors.LogError(ctx, "failed to lookup TXT record: "+err.Error())
+			return nil, errors.New("failed to lookup TXT record").Base(err)
 		}
 		for _, txtRecord := range txtRecords {
 			errors.LogDebug(ctx, "TXT record: "+txtRecord)
-			addr_s, port_s, _ := net.SplitHostPort(string(txtRecord))
+			addr_s, port_s, err := net.SplitHostPort(string(txtRecord))
+			if err != nil {
+				continue
+			}
 			addr := net.ParseAddress(addr_s)
+			if addr == nil {
+				continue
+			}
 			port, err := net.PortFromString(port_s)
 			if err != nil {
 				continue

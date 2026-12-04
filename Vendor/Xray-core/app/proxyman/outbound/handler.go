@@ -7,7 +7,6 @@ import (
 	"io"
 	"math/big"
 	"sync/atomic"
-	"time"
 
 	"github.com/xtls/xray-core/common/dice"
 
@@ -211,7 +210,7 @@ func (h *Handler) Dispatch(ctx context.Context, link *transport.Link) {
 	// theirs, and would take a server that carries everything for one nobody uses.
 	if health := h.health.Load(); health != nil {
 		if !session.IsProbe(ctx) {
-			health.used.Store(time.Now().UnixNano())
+			health.used.Store(healthNow())
 		}
 	}
 	outbounds := session.OutboundsFromContext(ctx)
@@ -465,19 +464,30 @@ func (h *Handler) ProxySettings() *serial.TypedMessage {
 }
 
 func ParseRandomIP(addr net.Address, prefix string) net.Address {
-	_, ipnet, _ := net.ParseCIDR(addr.IP().String() + "/" + prefix)
+	if addr == nil || !addr.Family().IsIP() {
+		return nil
+	}
+	_, ipnet, err := net.ParseCIDR(addr.IP().String() + "/" + prefix)
+	if err != nil || ipnet == nil {
+		return nil
+	}
 
 	ones, bits := ipnet.Mask.Size()
+	if bits == 0 || ones < 0 || ones > bits {
+		return nil
+	}
 	subnetSize := new(big.Int).Lsh(big.NewInt(1), uint(bits-ones))
 
-	rnd, _ := rand.Int(rand.Reader, subnetSize)
+	rnd, err := rand.Int(rand.Reader, subnetSize)
+	if err != nil {
+		return nil
+	}
 
 	startInt := new(big.Int).SetBytes(ipnet.IP)
 	rndInt := new(big.Int).Add(startInt, rnd)
 
-	rndBytes := rndInt.Bytes()
 	padded := make([]byte, len(ipnet.IP))
-	copy(padded[len(padded)-len(rndBytes):], rndBytes)
+	rndInt.FillBytes(padded)
 
 	return net.ParseAddress(net.IP(padded).String())
 }

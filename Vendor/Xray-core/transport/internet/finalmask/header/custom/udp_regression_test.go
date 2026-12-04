@@ -1,0 +1,165 @@
+package custom
+
+import (
+	"net"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/xtls/xray-core/transport/internet/finalmask"
+)
+
+type stubPacketConn struct {
+	mu       sync.Mutex
+	closed   bool
+	readCh   chan []byte
+	local    net.Addr
+	written  [][]byte
+	closeCh  chan struct{}
+	closeOne sync.Once
+}
+
+func newStubPacketConn() *stubPacketConn {
+	return &stubPacketConn{
+		readCh:  make(chan []byte, 32),
+		local:   &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 12345},
+		closeCh: make(chan struct{}),
+	}
+}
+
+func (s *stubPacketConn) ReadFrom(p []byte) (int, net.Addr, error) {
+	select {
+	case pkt := <-s.readCh:
+		n := copy(p, pkt)
+		return n, &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 54321}, nil
+	case <-s.closeCh:
+		return 0, nil, net.ErrClosed
+	}
+}
+
+func (s *stubPacketConn) WriteTo(p []byte, addr net.Addr) (int, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return 0, net.ErrClosed
+	}
+	s.written = append(s.written, append([]byte(nil), p...))
+	return len(p), nil
+}
+
+func (s *stubPacketConn) Close() error {
+	s.closeOne.Do(func() {
+		s.mu.Lock()
+		s.closed = true
+		s.mu.Unlock()
+		close(s.closeCh)
+	})
+	return nil
+}
+
+func (s *stubPacketConn) LocalAddr() net.Addr                { return s.local }
+func (s *stubPacketConn) SetDeadline(t time.Time) error      { return nil }
+func (s *stubPacketConn) SetReadDeadline(t time.Time) error  { return nil }
+func (s *stubPacketConn) SetWriteDeadline(t time.Time) error { return nil }
+
+func TestUDPCustomWriteToRejectsOversizedPacketWithoutPanic(t *testing.T) {
+	cfg := &UDPConfig{
+		Client: []*UDPItem{{Packet: []byte{0xAA, 0xBB, 0xCC, 0xDD}}},
+		Server: []*UDPItem{{Packet: []byte{0x11, 0x22, 0x33, 0x44}}},
+	}
+	peer := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 54321}
+
+	clientConn, err := NewConnClientUDP(cfg, newStubPacketConn())
+	if err != nil {
+		t.Fatal(err)
+	}
+	oversized := make([]byte, finalmask.UDPSize)
+	if _, err := clientConn.WriteTo(oversized, peer); err == nil {
+		t.Fatal("expected client WriteTo to reject oversized payload")
+	}
+
+	serverConn, err := NewConnServerUDP(cfg, newStubPacketConn())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := serverConn.WriteTo(oversized, peer); err == nil {
+		t.Fatal("expected server WriteTo to reject oversized payload")
+	}
+}
+
+func TestUDPCustomConcurrentVarsAccessNoRace(t *testing.T) {
+	cfg := &UDPConfig{
+		Client: []*UDPItem{{Packet: []byte{0xAA, 0xBB}}},
+		Server: []*UDPItem{{Packet: []byte{0x11, 0x22}}},
+	}
+	raw := newStubPacketConn()
+	conn, err := NewConnClientUDP(cfg, raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	peer := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 54321}
+
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 50; i++ {
+			raw.readCh <- []byte{0x11, 0x22, byte(i)}
+		}
+		_ = raw.Close()
+	}()
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 50; i++ {
+			_, _ = conn.WriteTo([]byte("ping"), peer)
+		}
+	}()
+	buf := make([]byte, 64)
+	for {
+		if _, _, err := conn.ReadFrom(buf); err != nil {
+			break
+		}
+	}
+	wg.Wait()
+}
+
+func TestUDPStandaloneCloseUnblocksConcurrentWaitersAndFullQueue(t *testing.T) {
+	cfg := &UDPStandaloneConfig{
+		Client: []*UDPItem{{Packet: []byte{0x01, 0x02}}},
+		Server: []*UDPItem{{Packet: []byte{0x03, 0x04}}},
+	}
+	raw := newStubPacketConn()
+	conn, err := NewConnClientUDPStandalone(cfg, raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	peer := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 54321}
+
+	// Fill the queue beyond 16 non-handshake packets so readerLoop blocks sending to queue.
+	for i := 0; i < 24; i++ {
+		raw.readCh <- []byte{0x99, 0x99, 0x99}
+	}
+
+	// Launch two concurrent WriteTo callers waiting on the same handshake key.
+	done := make(chan error, 2)
+	for i := 0; i < 2; i++ {
+		go func() {
+			_, err := conn.WriteTo([]byte("data"), peer)
+			done <- err
+		}()
+	}
+
+	time.Sleep(30 * time.Millisecond)
+	_ = conn.Close()
+
+	for i := 0; i < 2; i++ {
+		select {
+		case err := <-done:
+			if err == nil {
+				t.Fatal("expected WriteTo to fail after Close")
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("WriteTo waiter hung after Close")
+		}
+	}
+}

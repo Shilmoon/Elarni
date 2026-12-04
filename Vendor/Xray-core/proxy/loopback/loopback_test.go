@@ -75,3 +75,34 @@ func TestLoopbacksKeepTheTagTheConnectionFirstCameInBy(t *testing.T) {
 		t.Fatalf("the loopbacks changed the inbounds they came from: %+v, %+v", origin, first.inbound)
 	}
 }
+
+type cyclicDispatcher struct {
+	routing.Dispatcher
+	loop *Loopback
+	hops int
+}
+
+func (d *cyclicDispatcher) DispatchLink(ctx context.Context, _ net.Destination, link *transport.Link) error {
+	d.hops++
+	if d.hops > maxLoopbackHops+4 {
+		panic("loopback recursion was not capped")
+	}
+	return d.loop.Process(ctx, link, nil)
+}
+
+func TestCyclicLoopbackStopsAtHopLimit(t *testing.T) {
+	d := &cyclicDispatcher{}
+	l := &Loopback{inboundTag: "self", dispatcherInstance: d}
+	d.loop = l
+
+	ctx := session.ContextWithOutbounds(context.Background(), []*session.Outbound{
+		{Target: net.TCPDestination(net.LocalHostIP, 80)},
+	})
+	err := l.Process(ctx, &transport.Link{}, nil)
+	if err == nil {
+		t.Fatal("expected cyclic loopback to fail at hop limit")
+	}
+	if d.hops != maxLoopbackHops {
+		t.Fatalf("hops = %d, want %d", d.hops, maxLoopbackHops)
+	}
+}

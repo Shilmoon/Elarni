@@ -15,6 +15,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -330,7 +331,12 @@ func TestTheMoverListsOutsideOnlyWhatItLeavesThere(t *testing.T) {
 	direct := holdConnection(t, binary, filepath.Join(dir, "direct"+suffix), listener, accepted)
 	lost := holdConnection(t, binary, filepath.Join(dir, "lost"+suffix), listener, accepted)
 	server := holdConnection(t, binary, filepath.Join(dir, "server"+suffix), listener, accepted)
-	own := holdConnection(t, binary, filepath.Join(dir, "own", filepath.Base(self)), listener, accepted)
+	var own *heldConnection
+	if runtime.GOOS == "linux" {
+		own = holdThrough(t, self, listener.Addr().String(), accepted)
+	} else {
+		own = holdConnection(t, binary, filepath.Join(dir, "own", filepath.Base(self)), listener, accepted)
+	}
 	// The program's end of each held connection.
 	end := func(held *heldConnection) xnet.TCPConnection {
 		return xnet.TCPConnection{Local: held.server.RemoteAddr().(*net.TCPAddr).AddrPort(), Remote: held.server.LocalAddr().(*net.TCPAddr).AddrPort()}
@@ -578,7 +584,13 @@ func TestMoveOpenedConnectionsResetsWhatTheTunnelNowTakes(t *testing.T) {
 			app := holdConnection(t, binary, filepath.Join(dir, "app"+suffix), listener, accepted)
 			direct := holdConnection(t, binary, filepath.Join(dir, "direct"+suffix), listener, accepted)
 			// Another process of this program, as the app's own core is to its elevated helper.
-			own := holdConnection(t, binary, filepath.Join(dir, "own", filepath.Base(self)), listener, accepted)
+			// On Linux pkexec runs the same binary path; a copied basename in another directory must not be exempted.
+			var own *heldConnection
+			if runtime.GOOS == "linux" {
+				own = holdThrough(t, self, listener.Addr().String(), accepted)
+			} else {
+				own = holdConnection(t, binary, filepath.Join(dir, "own", filepath.Base(self)), listener, accepted)
+			}
 			config := map[string]any{
 				"inbounds": []any{map[string]any{"tag": "elarni-tun", "listen": "127.0.0.1", "port": 0, "protocol": "dokodemo-door",
 					"settings": map[string]any{"network": "tcp", "address": "127.0.0.1", "port": 9}}},
@@ -737,4 +749,58 @@ func TestOutsideTunnelKeepsLocalNetworks(t *testing.T) {
 			t.Errorf("%s -> %s, the routes decide: %v, want %v", c.local, c.remote, got, c.routed)
 		}
 	}
+}
+
+func TestIsOwnExecutableLinuxRequiresCanonicalFullPath(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("canonical full-path check applies on Linux")
+	}
+	self, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !isOwnExecutable(self, self) {
+		t.Fatal("own executable path was not recognized")
+	}
+	spoofed := filepath.Join(t.TempDir(), filepath.Base(self))
+	if isOwnExecutable(spoofed, self) {
+		t.Fatalf("spoofed path %q with matching basename was wrongly treated as own executable %q", spoofed, self)
+	}
+}
+
+func TestConcurrentMoveOpenedAndOpenedOutsideNoRace(t *testing.T) {
+	config := map[string]any{
+		"inbounds": []any{map[string]any{
+			"tag": "elarni-tun", "listen": "127.0.0.1", "port": 0, "protocol": "dokodemo-door",
+			"settings": map[string]any{"network": "tcp", "address": "127.0.0.1", "port": 9},
+		}},
+		"outbounds": []any{
+			map[string]any{"tag": "elarni-direct", "protocol": "freedom"},
+		},
+		"routing": map[string]any{"rules": []any{}},
+	}
+	raw, _ := json.Marshal(config)
+	if err := RunXrayFromJSON(string(raw)); err != nil {
+		t.Fatal(err)
+	}
+	defer StopXray()
+
+	never := func(netip.Addr) bool { return false }
+	var wg sync.WaitGroup
+	for range 4 {
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			for range 5 {
+				_, _ = MoveOpenedConnections(nil, never)
+			}
+		}()
+		go func() {
+			defer wg.Done()
+			for range 5 {
+				_ = OpenedOutside(nil)
+			}
+		}()
+	}
+	wg.Wait()
 }

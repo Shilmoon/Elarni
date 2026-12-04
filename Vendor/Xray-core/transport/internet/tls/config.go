@@ -40,7 +40,7 @@ func (c *Config) loadSelfCertPool() (*x509.CertPool, error) {
 	root := x509.NewCertPool()
 	for _, cert := range c.Certificate {
 		if !root.AppendCertsFromPEM(cert.Certificate) {
-			return nil, errors.New("failed to append cert")
+			return x509.NewCertPool(), errors.New("failed to append cert")
 		}
 	}
 	return root, nil
@@ -326,7 +326,7 @@ func (r *RandCarrier) verifyPeerCert(rawCerts [][]byte, verifiedChains [][]*x509
 			}
 		}
 		if verifyResult == foundCA {
-			errors.New("peer cert is invalid (against pinned CA and verifyPeerCertByName)")
+			return errors.New("peer cert is invalid (against pinned CA and verifyPeerCertByName)")
 		}
 		return errors.New("peer cert is invalid (against root CAs and verifyPeerCertByName)")
 	}
@@ -366,16 +366,20 @@ func (r *RandCarrier) Read(p []byte) (n int, err error) {
 
 // GetTLSConfig converts this Config into tls.Config.
 func (c *Config) GetTLSConfig(opts ...Option) *tls.Config {
-	root, err := c.getCertPool()
-	if err != nil {
-		errors.LogErrorInner(context.Background(), err, "failed to load system root certificate")
-	}
-
 	if c == nil {
 		return &tls.Config{
 			ClientSessionCache:     globalSessionCache,
-			RootCAs:                root,
+			RootCAs:                loadCA(false),
 			SessionTicketsDisabled: true,
+		}
+	}
+
+	root, err := c.getCertPool()
+	if err != nil {
+		errors.LogErrorInner(context.Background(), err, "failed to load system root certificate")
+		if c.DisableSystemRoot || len(c.Certificate) > 0 {
+			// Fail closed: nil RootCAs falls back to all OS system CAs.
+			root = x509.NewCertPool()
 		}
 	}
 

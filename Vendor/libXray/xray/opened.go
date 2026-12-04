@@ -2,12 +2,15 @@ package xray
 
 import (
 	"encoding/json"
+	"maps"
 	"net/netip"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 
 	"github.com/xtls/xray-core/app/dispatcher"
 	"github.com/xtls/xray-core/app/router"
@@ -230,7 +233,34 @@ func OpenedOutside(tunnel []netip.Prefix) []xnet.TCPConnection {
 	return outside
 }
 
+var moveOpenedMu sync.Mutex
+
+func canonicalExecutablePath(path string) string {
+	if path == "" {
+		return ""
+	}
+	cleaned := filepath.Clean(path)
+	if resolved, err := filepath.EvalSymlinks(cleaned); err == nil {
+		return filepath.Clean(resolved)
+	}
+	return cleaned
+}
+
+func isOwnExecutable(processPath, ownPath string) bool {
+	if processPath == "" || ownPath == "" {
+		return false
+	}
+	if runtime.GOOS == "linux" {
+		return canonicalExecutablePath(processPath) == canonicalExecutablePath(ownPath)
+	}
+	return strings.EqualFold(filepath.Base(processPath), filepath.Base(ownPath))
+}
+
 func moveOpened(tunnel []netip.Prefix, routed, cut func(netip.Addr) bool, since *PerAppGate, move bool) (reset, kept int, outside []xnet.TCPConnection) {
+	if move {
+		moveOpenedMu.Lock()
+		defer moveOpenedMu.Unlock()
+	}
 	coreServerMu.Lock()
 	server, rules, rest := coreServer, tunnelRules, tunnelRest
 	coreServerMu.Unlock()
@@ -277,10 +307,10 @@ func moveOpened(tunnel []netip.Prefix, routed, cut func(netip.Addr) bool, since 
 	self := os.Getpid()
 	own := ""
 	if executable, err := os.Executable(); err == nil {
-		own = filepath.Base(executable)
+		own = canonicalExecutablePath(executable)
 	}
 	coreServerMu.Lock()
-	before := keptOpened
+	before := maps.Clone(keptOpened)
 	coreServerMu.Unlock()
 	var entries []dispatcher.RecentConnection
 	keeps := map[xnet.TCPConnection]bool{}
@@ -298,7 +328,7 @@ func moveOpened(tunnel []netip.Prefix, routed, cut func(netip.Addr) bool, since 
 		decided, seen := decisions[connection.PID]
 		if !seen {
 			decided.tunnel, decided.listed = gate.decides(process)
-			if !decided.listed && strings.EqualFold(filepath.Base(process.Path), own) {
+			if !decided.listed && isOwnExecutable(process.Path, own) {
 				decided.tunnel = false
 			}
 			if was != nil && decided.tunnel {

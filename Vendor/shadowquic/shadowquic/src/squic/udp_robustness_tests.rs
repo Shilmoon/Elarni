@@ -165,7 +165,7 @@ async fn unistream_with_unannounced_id_does_not_block_other_unistreams() {
 }
 
 async fn pending_bytes_and_ids(conn: &SQConn<MockConn>) -> (usize, usize) {
-    let store = conn.recv_id_store.inner.read().await;
+    let store = conn.recv_id_store.inner.read().unwrap();
     let mut bytes = 0;
     let mut ids = 0;
     for slot in store.values() {
@@ -218,10 +218,7 @@ async fn early_datagrams_are_still_delivered_once_the_id_is_announced() {
     }
     tokio::time::sleep(Duration::from_millis(100)).await;
     let (s, mut r) = mpsc::channel::<(Bytes, SocksAddr)>(64);
-    let mut session = AssociateRecvSession {
-        id_store: conn.recv_id_store.clone(),
-        id_map: Default::default(),
-    };
+    let mut session = AssociateRecvSession::new(conn.recv_id_store.clone());
     session
         .store_socket(7, "1.1.1.1:53".parse().unwrap(), Arc::new(s))
         .await
@@ -238,10 +235,7 @@ async fn stale_datagrams_are_not_delivered_to_a_later_association() {
     let h = tokio::spawn(handle_udp_packet_recv(conn.clone()));
     let (s1, mut r1) = mpsc::channel::<(Bytes, SocksAddr)>(64);
     {
-        let mut session = AssociateRecvSession {
-            id_store: conn.recv_id_store.clone(),
-            id_map: Default::default(),
-        };
+        let mut session = AssociateRecvSession::new(conn.recv_id_store.clone());
         session
             .store_socket(7, "1.1.1.1:53".parse().unwrap(), Arc::new(s1))
             .await
@@ -258,10 +252,7 @@ async fn stale_datagrams_are_not_delivered_to_a_later_association() {
     // Much later the peer's id counter wraps and id 7 names another destination.
     tokio::time::sleep(Duration::from_secs(600)).await;
     let (s2, mut r2) = mpsc::channel::<(Bytes, SocksAddr)>(64);
-    let mut session = AssociateRecvSession {
-        id_store: conn.recv_id_store.clone(),
-        id_map: Default::default(),
-    };
+    let mut session = AssociateRecvSession::new(conn.recv_id_store.clone());
     session
         .store_socket(7, "9.9.9.9:443".parse().unwrap(), Arc::new(s2))
         .await
@@ -307,12 +298,12 @@ async fn context_id_exhaustion_ends_the_association_instead_of_hanging() {
     // The ids of the ended association are released.
     let _tx = feeder.await.unwrap();
     for _ in 0..100 {
-        if store.read().await.is_empty() {
+        if store.read().unwrap().is_empty() {
             break;
         }
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
-    assert!(store.read().await.is_empty());
+    assert!(store.read().unwrap().is_empty());
 }
 
 async fn drained(ds: &mpsc::Sender<Bytes>) {
@@ -374,10 +365,7 @@ async fn long_burst_of_early_datagrams_is_delivered() {
     }
     drained(&ds).await;
     let (s, mut r) = mpsc::channel::<(Bytes, SocksAddr)>(512);
-    let mut session = AssociateRecvSession {
-        id_store: conn.recv_id_store.clone(),
-        id_map: Default::default(),
-    };
+    let mut session = AssociateRecvSession::new(conn.recv_id_store.clone());
     session
         .store_socket(7, "1.1.1.1:53".parse().unwrap(), Arc::new(s))
         .await
@@ -389,4 +377,131 @@ async fn long_burst_of_early_datagrams_is_delivered() {
         );
     }
     h.abort();
+}
+
+struct FailingUdpSend;
+
+#[async_trait]
+impl UdpSend for FailingUdpSend {
+    async fn send_to(&self, _buf: Bytes, _addr: SocksAddr) -> Result<usize, SError> {
+        Err(SError::Io(std::io::Error::other("simulated send failure")))
+    }
+}
+
+#[tokio::test]
+async fn framed_udp_packet_read_times_out_on_stalled_large_header() {
+    let (_writer, mut reader) = tokio::io::duplex(64);
+    let budget = Arc::new(Semaphore::new(64 * 1024));
+    let start = std::time::Instant::now();
+    let err = read_framed_udp_packet(&mut reader, 65_535, &budget, Duration::from_millis(50))
+        .await
+        .unwrap_err();
+    assert!(matches!(err, SError::UDPSessionClosed(_)));
+    assert!(start.elapsed() < Duration::from_secs(2));
+    assert_eq!(budget.available_permits(), 64 * 1024);
+}
+
+#[tokio::test]
+async fn framed_udp_packet_read_enforces_aggregate_inflight_budget() {
+    let (mut writer, mut reader) = tokio::io::duplex(4096);
+    let budget = Arc::new(Semaphore::new(128));
+    let held = budget.clone().acquire_many_owned(128).await.unwrap();
+    writer.write_all(&[0xAB; 64]).await.unwrap();
+
+    // Budget is saturated: frame read must block and hit its deadline.
+    let err = read_framed_udp_packet(&mut reader, 64, &budget, Duration::from_millis(50))
+        .await
+        .unwrap_err();
+    assert!(matches!(err, SError::UDPSessionClosed(_)));
+
+    // Releasing the budget lets a fresh frame succeed and returns permits on completion.
+    drop(held);
+    let (mut writer2, mut reader2) = tokio::io::duplex(4096);
+    writer2.write_all(&[0xCD; 64]).await.unwrap();
+    let frame = read_framed_udp_packet(&mut reader2, 64, &budget, Duration::from_secs(1))
+        .await
+        .unwrap();
+    assert_eq!(frame.len(), 64);
+    assert_eq!(budget.available_permits(), 128);
+}
+
+#[tokio::test]
+async fn id_store_prelude_send_error_rolls_back_claim_without_leaking_slot() {
+    let store: IDStore<(AnyUdpSend, SocksAddr)> = IDStore::default();
+    assert!(
+        store
+            .feed_datagram(42, Bytes::from_static(b"early"))
+            .await
+            .unwrap()
+    );
+
+    let owner1 = store.next_owner();
+    let err = store
+        .store_socket_with_prelude(
+            42,
+            owner1,
+            (Arc::new(FailingUdpSend), "1.1.1.1:53".parse().unwrap()),
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(err, SError::Io(_)));
+
+    // Slot must NOT have been promoted to `Ok` and must NOT remain claimed.
+    {
+        let guard = store.inner.read().unwrap();
+        match guard.get(&42) {
+            Some(Err(pending)) => assert_eq!(pending.claiming_owner, None),
+            other => panic!(
+                "expected unclaimed pending slot after error, got {:?}",
+                other.map(|r| r.is_ok())
+            ),
+        }
+    }
+
+    // Another session can now register id 42 cleanly.
+    let (tx, mut rx) = mpsc::channel::<(Bytes, SocksAddr)>(8);
+    let mut session = AssociateRecvSession::new(store.clone());
+    session
+        .store_socket(42, "1.1.1.1:53".parse().unwrap(), Arc::new(tx))
+        .await
+        .unwrap();
+    assert!(
+        !store
+            .feed_datagram(42, Bytes::from_static(b"live"))
+            .await
+            .unwrap()
+    );
+    assert_eq!(delivered(&mut rx).await, Some(Bytes::from_static(b"live")));
+}
+
+#[tokio::test]
+async fn id_store_rejects_conflicting_owner_and_drop_is_generation_keyed() {
+    let store: IDStore<(AnyUdpSend, SocksAddr)> = IDStore::default();
+    let (tx1, _rx1) = mpsc::channel::<(Bytes, SocksAddr)>(8);
+    let (tx2, _rx2) = mpsc::channel::<(Bytes, SocksAddr)>(8);
+
+    let mut session1 = AssociateRecvSession::new(store.clone());
+    session1
+        .store_socket(55, "1.1.1.1:53".parse().unwrap(), Arc::new(tx1))
+        .await
+        .unwrap();
+
+    {
+        let mut session2 = AssociateRecvSession::new(store.clone());
+        let err = session2
+            .store_socket(55, "8.8.8.8:53".parse().unwrap(), Arc::new(tx2))
+            .await
+            .unwrap_err();
+        assert!(matches!(err, SError::UDPSessionClosed(_)));
+        // Dropping session2 must not touch session1's owned slot.
+    }
+    assert!(matches!(store.inner.read().unwrap().get(&55), Some(Ok(_))));
+
+    // Even if someone calls remove_owned with a mismatched owner, slot remains intact.
+    assert_eq!(store.remove_owned([55], session1.owner + 999), 0);
+    assert!(matches!(store.inner.read().unwrap().get(&55), Some(Ok(_))));
+
+    // Dropping session1 removes its slot synchronously without spawning a task.
+    drop(session1);
+    assert!(!store.inner.read().unwrap().contains_key(&55));
 }

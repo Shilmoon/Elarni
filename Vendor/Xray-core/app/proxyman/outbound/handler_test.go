@@ -87,3 +87,26 @@ func TestHandlerAnswersItsProxysLoopbackServer(t *testing.T) {
 		t.Errorf("freedom: LoopbackServer() = %v, true; want false", server)
 	}
 }
+
+func TestParseRandomIPHandlesInvalidInputsWithoutPanicking(t *testing.T) {
+	if got := ParseRandomIP(nil, "24"); got != nil {
+		t.Fatalf("ParseRandomIP(nil) = %v, want nil", got)
+	}
+	if got := ParseRandomIP(net.DomainAddress("example.com"), "24"); got != nil {
+		t.Fatalf("ParseRandomIP(domain) = %v, want nil", got)
+	}
+	if got := ParseRandomIP(net.ParseAddress("10.0.0.1"), "not-a-prefix"); got != nil {
+		t.Fatalf("ParseRandomIP(bad prefix) = %v, want nil", got)
+	}
+	if got := ParseRandomIP(net.ParseAddress("10.0.0.1"), "99"); got != nil {
+		t.Fatalf("ParseRandomIP(out-of-range prefix) = %v, want nil", got)
+	}
+	got := ParseRandomIP(net.ParseAddress("10.1.2.3"), "24")
+	if got == nil || !got.Family().IsIPv4() {
+		t.Fatalf("ParseRandomIP(valid v4) = %v, want valid IPv4", got)
+	}
+	got6 := ParseRandomIP(net.ParseAddress("2001:db8::1"), "112")
+	if got6 == nil || !got6.Family().IsIPv6() {
+		t.Fatalf("ParseRandomIP(valid v6) = %v, want valid IPv6", got6)
+	}
+}

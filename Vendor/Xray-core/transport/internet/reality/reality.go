@@ -337,10 +337,55 @@ func UClient(c net.Conn, config *Config, ctx context.Context, dest net.Destinati
 		errors.LogError(ctx, "REALITY: received real certificate (potential MITM or redirection)")
 		keep = true
 		spider(uConn, uConn.ServerName, config, localAddr)
-		time.Sleep(time.Duration(crypto.RandBetween(config.SpiderY[8], config.SpiderY[9])) * time.Millisecond) // return
+		if returnDelay := spiderYRange(config.SpiderY, 8, 9, maxSpiderReturnDelayMs); returnDelay > 0 {
+			timer := time.NewTimer(time.Duration(returnDelay) * time.Millisecond)
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+			case <-timer.C:
+			}
+		}
 		return nil, errors.New("REALITY: processed invalid connection")
 	}
 	return uConn, nil
+}
+
+const (
+	maxSpiderBodyBytes      = 1 << 20 // 1 MiB
+	maxSpiderPaddingBytes   = 1024
+	maxSpiderConcurrency    = 8
+	maxSpiderRequestsPerJob = 8
+	maxSpiderIntervalMs     = 5000
+	maxSpiderReturnDelayMs  = 5000
+)
+
+var (
+	spiderRequestTimeout  = 10 * time.Second
+	spiderTotalTimeout    = 15 * time.Second
+	spiderIdleConnTimeout = 30 * time.Second
+)
+
+func spiderYRange(spiderY []int64, loIdx, hiIdx int, maxVal int64) int64 {
+	if len(spiderY) <= loIdx || len(spiderY) <= hiIdx {
+		return 0
+	}
+	lo, hi := spiderY[loIdx], spiderY[hiIdx]
+	if lo > hi {
+		lo, hi = hi, lo
+	}
+	if lo < 0 {
+		lo = 0
+	}
+	if hi < 0 {
+		hi = 0
+	}
+	if lo > maxVal {
+		lo = maxVal
+	}
+	if hi > maxVal {
+		hi = maxVal
+	}
+	return crypto.RandBetween(lo, hi)
 }
 
 // spider browses the cover site over conn as a browser would: upstream's anti-probing.
@@ -360,16 +405,33 @@ func spider(conn net.Conn, serverName string, config *Config, localAddr string) 
 	maps.Unlock()
 	conn = &spiderConn{Conn: conn, serverName: serverName}
 	go func() {
-		client := &http.Client{
-			Transport: &http2.Transport{
-				DialTLSContext: func(ctx context.Context, network, addr string, cfg *gotls.Config) (net.Conn, error) {
-					if config.Show {
-						fmt.Printf("REALITY localAddr: %v\tDialTLSContext\n", localAddr)
-					}
-					return conn, nil
-				},
+		spiderCtx, cancel := context.WithTimeout(context.Background(), spiderTotalTimeout)
+		var dialUsed atomic.Bool
+		var crawlFailed atomic.Bool
+		tr := &http2.Transport{
+			IdleConnTimeout: spiderIdleConnTimeout,
+			DialTLSContext: func(ctx context.Context, network, addr string, cfg *gotls.Config) (net.Conn, error) {
+				if !dialUsed.CompareAndSwap(false, true) {
+					return nil, errors.New("spider connection already used")
+				}
+				if config.Show {
+					fmt.Printf("REALITY localAddr: %v\tDialTLSContext\n", localAddr)
+				}
+				return conn, nil
 			},
 		}
+		client := &http.Client{
+			Timeout:   spiderRequestTimeout,
+			Transport: tr,
+		}
+		defer func() {
+			timedOut := spiderCtx.Err() != nil
+			cancel()
+			if !dialUsed.Load() || timedOut || crawlFailed.Load() {
+				tr.CloseIdleConnections()
+				_ = conn.Close()
+			}
+		}()
 		prefix := []byte("https://" + serverName)
 		maps.Lock()
 		if maps.maps == nil {
@@ -385,21 +447,20 @@ func spider(conn net.Conn, serverName string, config *Config, localAddr string) 
 		maps.Unlock()
 		get := func(first bool) {
 			var (
-				req  *http.Request
-				resp *http.Response
-				err  error
-				body []byte
+				req *http.Request
+				err error
 			)
 			if first {
-				req, _ = http.NewRequest("GET", firstURL, nil)
+				req, err = http.NewRequestWithContext(spiderCtx, "GET", firstURL, nil)
 			} else {
 				maps.Lock()
-				req, _ = http.NewRequest("GET", string(prefix)+getPathLocked(paths), nil)
+				nextURL := string(prefix) + getPathLocked(paths)
 				maps.Unlock()
+				req, err = http.NewRequestWithContext(spiderCtx, "GET", nextURL, nil)
 			}
-			if req == nil {
-				if first { // http2 never got the connection to close it
-					conn.Close()
+			if err != nil || req == nil {
+				if first {
+					crawlFailed.Store(true)
 				}
 				return
 			}
@@ -409,21 +470,30 @@ func spider(conn net.Conn, serverName string, config *Config, localAddr string) 
 			}
 			times := 1
 			if !first {
-				times = int(crypto.RandBetween(config.SpiderY[4], config.SpiderY[5]))
+				times = int(spiderYRange(config.SpiderY, 4, 5, maxSpiderRequestsPerJob))
 			}
 			for j := 0; j < times; j++ {
+				if spiderCtx.Err() != nil {
+					return
+				}
 				if !first && j == 0 {
 					req.Header.Set("Referer", firstURL)
 				}
-				req.AddCookie(&http.Cookie{Name: "padding", Value: strings.Repeat("0", int(crypto.RandBetween(config.SpiderY[0], config.SpiderY[1])))})
-				if resp, err = client.Do(req); err != nil {
+				padLen := int(spiderYRange(config.SpiderY, 0, 1, maxSpiderPaddingBytes))
+				req.Header.Del("Cookie")
+				req.AddCookie(&http.Cookie{Name: "padding", Value: strings.Repeat("0", padLen)})
+				resp, err := client.Do(req)
+				if err != nil {
+					crawlFailed.Store(true)
 					break
 				}
-				defer resp.Body.Close()
+				body, readErr := io.ReadAll(io.LimitReader(resp.Body, maxSpiderBodyBytes))
+				_ = resp.Body.Close()
+				if readErr != nil {
+					crawlFailed.Store(true)
+					break
+				}
 				req.Header.Set("Referer", req.URL.String())
-				if body, err = io.ReadAll(resp.Body); err != nil {
-					break
-				}
 				maps.Lock()
 				for _, m := range href.FindAllSubmatch(body, -1) {
 					m[1] = bytes.TrimPrefix(m[1], prefix)
@@ -439,16 +509,32 @@ func spider(conn net.Conn, serverName string, config *Config, localAddr string) 
 				}
 				maps.Unlock()
 				if !first {
-					time.Sleep(time.Duration(crypto.RandBetween(config.SpiderY[6], config.SpiderY[7])) * time.Millisecond) // interval
+					if interval := spiderYRange(config.SpiderY, 6, 7, maxSpiderIntervalMs); interval > 0 {
+						timer := time.NewTimer(time.Duration(interval) * time.Millisecond)
+						select {
+						case <-spiderCtx.Done():
+							timer.Stop()
+							return
+						case <-timer.C:
+						}
+					}
 				}
 			}
 		}
 		get(true)
-		concurrency := int(crypto.RandBetween(config.SpiderY[2], config.SpiderY[3]))
+		concurrency := int(spiderYRange(config.SpiderY, 2, 3, maxSpiderConcurrency))
+		var wg sync.WaitGroup
 		for i := 0; i < concurrency; i++ {
-			go get(false)
+			if spiderCtx.Err() != nil {
+				break
+			}
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				get(false)
+			}()
 		}
-		// Do not close the connection
+		wg.Wait()
 	}()
 }
 

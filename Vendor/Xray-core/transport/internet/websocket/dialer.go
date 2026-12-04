@@ -5,6 +5,7 @@ import (
 	_ "embed"
 	"encoding/base64"
 	"io"
+	"sync"
 	"time"
 
 	"github.com/gorilla/websocket"
@@ -27,7 +28,7 @@ func Dial(ctx context.Context, dest net.Destination, streamSettings *internet.Me
 	if streamSettings.ProtocolSettings.(*Config).Ed > 0 {
 		ctx, cancel := context.WithCancel(ctx)
 		conn = &delayDialConn{
-			dialed:         make(chan bool, 1),
+			dialed:         make(chan struct{}),
 			cancel:         cancel,
 			ctx:            ctx,
 			dest:           dest,
@@ -164,75 +165,160 @@ func dialWebSocket(ctx context.Context, dest net.Destination, streamSettings *in
 }
 
 type delayDialConn struct {
-	net.Conn
+	mu             sync.Mutex
+	conn           net.Conn
 	closed         bool
-	dialed         chan bool
+	dialed         chan struct{}
+	dialedOnce     sync.Once
 	cancel         context.CancelFunc
 	ctx            context.Context
 	dest           net.Destination
 	streamSettings *internet.MemoryStreamConfig
+	dial           func(context.Context, net.Destination, *internet.MemoryStreamConfig, []byte) (net.Conn, error)
 }
 
 // LocalAddr returns nil until the deferred WebSocket dial has completed.
-// Without this method, Go promotes LocalAddr from the embedded net.Conn; the
-// embedded interface is nil before the first Write, so the promoted call panics.
 func (d *delayDialConn) LocalAddr() net.Addr {
-	if d.Conn == nil {
+	d.mu.Lock()
+	c := d.conn
+	d.mu.Unlock()
+	if c == nil {
 		return nil
 	}
-	return d.Conn.LocalAddr()
+	return c.LocalAddr()
 }
 
 // RemoteAddr returns nil until the deferred WebSocket dial has completed.
-// See LocalAddr for why an explicit method is required here.
 func (d *delayDialConn) RemoteAddr() net.Addr {
-	if d.Conn == nil {
+	d.mu.Lock()
+	c := d.conn
+	d.mu.Unlock()
+	if c == nil {
 		return nil
 	}
-	return d.Conn.RemoteAddr()
+	return c.RemoteAddr()
+}
+
+func (d *delayDialConn) SetDeadline(t time.Time) error {
+	d.mu.Lock()
+	c := d.conn
+	d.mu.Unlock()
+	if c == nil {
+		return nil
+	}
+	return c.SetDeadline(t)
+}
+
+func (d *delayDialConn) SetReadDeadline(t time.Time) error {
+	d.mu.Lock()
+	c := d.conn
+	d.mu.Unlock()
+	if c == nil {
+		return nil
+	}
+	return c.SetReadDeadline(t)
+}
+
+func (d *delayDialConn) SetWriteDeadline(t time.Time) error {
+	d.mu.Lock()
+	c := d.conn
+	d.mu.Unlock()
+	if c == nil {
+		return nil
+	}
+	return c.SetWriteDeadline(t)
 }
 
 func (d *delayDialConn) Write(b []byte) (int, error) {
+	d.mu.Lock()
 	if d.closed {
+		d.mu.Unlock()
 		return 0, io.ErrClosedPipe
 	}
-	if d.Conn == nil {
+	c := d.conn
+	d.mu.Unlock()
+
+	if c == nil {
 		ed := b
 		if len(ed) > int(d.streamSettings.ProtocolSettings.(*Config).Ed) {
 			ed = nil
 		}
-		var err error
-		if d.Conn, err = dialWebSocket(d.ctx, d.dest, d.streamSettings, ed); err != nil {
-			d.Close()
+		dialFn := d.dial
+		if dialFn == nil {
+			dialFn = dialWebSocket
+		}
+		dialedConn, err := dialFn(d.ctx, d.dest, d.streamSettings, ed)
+		if err != nil {
+			_ = d.Close()
 			return 0, errors.New("failed to dial WebSocket").Base(err)
 		}
-		d.dialed <- true
+		d.mu.Lock()
+		if d.closed {
+			d.mu.Unlock()
+			_ = dialedConn.Close()
+			return 0, io.ErrClosedPipe
+		}
+		if d.conn == nil {
+			d.conn = dialedConn
+			c = dialedConn
+			d.dialedOnce.Do(func() {
+				close(d.dialed)
+			})
+		} else {
+			c = d.conn
+			d.mu.Unlock()
+			_ = dialedConn.Close()
+			return c.Write(b)
+		}
+		d.mu.Unlock()
 		if ed != nil {
 			return len(ed), nil
 		}
 	}
-	return d.Conn.Write(b)
+	return c.Write(b)
 }
 
 func (d *delayDialConn) Read(b []byte) (int, error) {
+	d.mu.Lock()
 	if d.closed {
+		d.mu.Unlock()
 		return 0, io.ErrClosedPipe
 	}
-	if d.Conn == nil {
+	c := d.conn
+	d.mu.Unlock()
+
+	if c == nil {
 		select {
 		case <-d.ctx.Done():
+			d.mu.Lock()
+			closed := d.closed
+			d.mu.Unlock()
+			if closed {
+				return 0, io.ErrClosedPipe
+			}
 			return 0, io.ErrUnexpectedEOF
 		case <-d.dialed:
 		}
+		d.mu.Lock()
+		if d.closed || d.conn == nil {
+			d.mu.Unlock()
+			return 0, io.ErrClosedPipe
+		}
+		c = d.conn
+		d.mu.Unlock()
 	}
-	return d.Conn.Read(b)
+	return c.Read(b)
 }
 
 func (d *delayDialConn) Close() error {
+	d.mu.Lock()
 	d.closed = true
+	c := d.conn
+	d.conn = nil
+	d.mu.Unlock()
 	d.cancel()
-	if d.Conn == nil {
+	if c == nil {
 		return nil
 	}
-	return d.Conn.Close()
+	return c.Close()
 }

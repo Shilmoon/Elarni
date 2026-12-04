@@ -125,15 +125,23 @@ impl<E: SEncode + Send + Sync> SEncode for Vec<E> {
         Ok(())
     }
 }
+/// Hard upper bounds on decoded `Vec<E>` payloads (`String` included)
+/// so a malicious peer cannot force multi-gigabyte allocations or CPU loops.
+/// - `Vec<u8>` / `String`: capped at 64 KiB (`MAX_DECODE_VEC_ELEMS`).
+/// - Struct / string lists (e.g., `ListUsers`): capped at 64K elements and 4 MiB shallow array size.
+pub const MAX_DECODE_VEC_ELEMS: usize = 64 * 1024;
+pub const MAX_DECODE_VEC_BYTES: usize = 4 * 1024 * 1024;
+
 #[async_trait::async_trait]
 impl<E: SDecode + Send + Sync> SDecode for Vec<E> {
     async fn decode<T: AsyncRead + Unpin + Send>(s: &mut T) -> Result<Self, SError> {
-        let len = u32::decode(s).await?;
-        // The peer chose `len`: reserve little for it, the rest grows as the
-        // elements really arrive.
-        const RESERVE_LIMIT_BYTES: usize = 64 * 1024;
-        let reserve = RESERVE_LIMIT_BYTES / std::mem::size_of::<E>().max(1);
-        let mut data = Vec::with_capacity(reserve.min(len as usize));
+        let len = u32::decode(s).await? as usize;
+        let elem_size = std::mem::size_of::<E>().max(1);
+        let max_elems = MAX_DECODE_VEC_ELEMS.min(MAX_DECODE_VEC_BYTES / elem_size);
+        if len > max_elems {
+            return Err(SError::ProtocolViolation);
+        }
+        let mut data = Vec::with_capacity(len.min(1024));
         for _ in 0..len {
             data.push(E::decode(s).await?);
         }
@@ -151,5 +159,39 @@ impl SDecode for String {
     async fn decode<T: AsyncRead + Unpin + Send>(s: &mut T) -> Result<Self, SError> {
         let data = Vec::<u8>::decode(s).await?;
         Ok(String::from_utf8(data).map_err(|_| SError::ProtocolViolation)?)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Cursor;
+
+    #[tokio::test]
+    async fn vec_and_string_decode_reject_oversized_length_prefixes() {
+        for bad_len in [(MAX_DECODE_VEC_ELEMS + 1) as u32, u32::MAX] {
+            let wire = bad_len.to_be_bytes();
+            let err = Vec::<u8>::decode(&mut Cursor::new(&wire))
+                .await
+                .unwrap_err();
+            assert!(matches!(err, SError::ProtocolViolation));
+
+            let err = String::decode(&mut Cursor::new(&wire)).await.unwrap_err();
+            assert!(matches!(err, SError::ProtocolViolation));
+        }
+
+        // Larger element types scale max element count down by `MAX_DECODE_VEC_BYTES / size_of::<E>()`.
+        let too_many_large = ((MAX_DECODE_VEC_BYTES / 65536) + 1) as u32;
+        let err = Vec::<[u8; 65536]>::decode(&mut Cursor::new(&too_many_large.to_be_bytes()))
+            .await
+            .unwrap_err();
+        assert!(matches!(err, SError::ProtocolViolation));
+
+        // Valid payload up to the cap decodes cleanly.
+        let mut encoded = Vec::new();
+        let original = "hello-shadowquic".to_owned();
+        original.encode(&mut encoded).await.unwrap();
+        let decoded = String::decode(&mut Cursor::new(&encoded)).await.unwrap();
+        assert_eq!(decoded, original);
     }
 }

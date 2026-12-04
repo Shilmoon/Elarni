@@ -61,8 +61,13 @@ type AEADAuthenticator struct {
 	AdditionalDataGenerator BytesGenerator
 }
 
+var ErrNonceExhausted = errors.New("AEAD nonce exhausted")
+
 func (v *AEADAuthenticator) Open(dst, cipherText []byte) ([]byte, error) {
 	iv := v.NonceGenerator()
+	if len(iv) == 0 {
+		return nil, ErrNonceExhausted
+	}
 	if len(iv) != v.AEAD.NonceSize() {
 		return nil, errors.New("invalid AEAD nonce size: ", len(iv))
 	}
@@ -76,6 +81,9 @@ func (v *AEADAuthenticator) Open(dst, cipherText []byte) ([]byte, error) {
 
 func (v *AEADAuthenticator) Seal(dst, plainText []byte) ([]byte, error) {
 	iv := v.NonceGenerator()
+	if len(iv) == 0 {
+		return nil, ErrNonceExhausted
+	}
 	if len(iv) != v.AEAD.NonceSize() {
 		return nil, errors.New("invalid AEAD nonce size: ", len(iv))
 	}
@@ -321,6 +329,10 @@ func (w *AuthenticationWriter) writePacket(mb buf.MultiBuffer) error {
 
 		eb, err := w.seal(b.Bytes())
 		if err != nil {
+			if errors.Cause(err) == ErrNonceExhausted {
+				buf.ReleaseMulti(mb2Write)
+				return err
+			}
 			continue
 		}
 
