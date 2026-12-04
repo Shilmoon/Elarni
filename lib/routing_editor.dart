@@ -117,7 +117,7 @@ class _RoutingEditorState extends State<RoutingEditor> {
   late bool _explicitDNS;
   String? _error;
   bool _saving = false;
-  bool _pendingAdd = false;
+  final _pendingAdds = <void Function({bool notify})>{};
   late int _section;
 
   /// What the direct resolver's site field holds before it is added.
@@ -192,6 +192,7 @@ class _RoutingEditorState extends State<RoutingEditor> {
     }
     if (!identical(widget.explain, oldWidget.explain)) {
       _labels.clear();
+      for (final cancel in _pendingAdds.toList()) { cancel(notify: false); }
     }
     _syncOverview(jsonEncode(_compose()), notify: false);
   }
@@ -420,7 +421,7 @@ class _RoutingEditorState extends State<RoutingEditor> {
   }
 
   Future<void> _save() async {
-    if (_saving || _pendingAdd) return;
+    if (_saving || _pendingAdds.isNotEmpty) return;
     final profile = _compose();
     for (final key in ['DirectIp', 'ProxyIp', 'BlockIp']) {
       if (!(profile[key] as List).cast<String>().every(validIpTarget)) {
@@ -524,6 +525,34 @@ class _RoutingEditorState extends State<RoutingEditor> {
     ].join('\n');
   }
 
+  bool _addSource(String url, RuleAction action) {
+    if (_sources.length >= _maxSources) return false;
+    setState(() => _sources.add((source: {..._newSource(), 'destination': action.name}, url: TextEditingController(text: url))));
+    return true;
+  }
+
+  PendingRuleAdd _submitRules(RuleAction action, List<String> items, bool Function() isInline) {
+    final client = widget.explain, files = _draftFiles;
+    var cancelled = false;
+    late final void Function({bool notify}) cancel;
+    void finish({bool notify = true}) {
+      if (_pendingAdds.remove(cancel) && notify && mounted) setState(() {});
+    }
+    cancel = ({bool notify = true}) { cancelled = true; finish(notify: notify); };
+    setState(() => _pendingAdds.add(cancel));
+    final done = () async {
+      try {
+        final error = await classifyAndAddRules(
+          explain: client, files: files, action: action, items: items, fields: _fields, onAddSource: _addSource,
+          cancelled: () => cancelled || !mounted || !identical(widget.explain, client),
+        );
+        if (error != null && !cancelled && !isInline() && mounted) _error = error;
+        return error;
+      } finally { finish(); }
+    }();
+    return (done: done, cancel: cancel);
+  }
+
   Widget _rules(
     RoutingOverviewData? overview, {
     required bool unreadable,
@@ -542,16 +571,7 @@ class _RoutingEditorState extends State<RoutingEditor> {
     onFallback: (value) =>
         setState(() => _profile['GlobalProxy'] = value.toString()),
     sources: _sources,
-    onAddSource: (url, action) {
-      if (_sources.length >= _maxSources) return false;
-      setState(
-        () => _sources.add((
-          source: {..._newSource(), 'destination': action.name},
-          url: TextEditingController(text: url),
-        )),
-      );
-      return true;
-    },
+    onAddSource: _addSource,
     onSource: (row, to) => setState(() {
       if (to == null) {
         _sources.remove(row);
@@ -563,11 +583,7 @@ class _RoutingEditorState extends State<RoutingEditor> {
     explain: widget.explain,
     files: _draftFiles,
     describeSettle: widget.describeSettle ?? widget.overviewSettle,
-    onPendingAddChanged: (pending) {
-      if (_pendingAdd != pending && mounted) {
-        setState(() => _pendingAdd = pending);
-      }
-    },
+    onSubmitRules: _submitRules,
     extras: {
       RuleAction.direct: MenuAnchor(
         menuChildren: [
@@ -1214,7 +1230,7 @@ class _RoutingEditorState extends State<RoutingEditor> {
     final overview = unreadable ? null : _overview.value;
     final changes = describeChanges(_baseline, draft, _ruleNameOf);
     // What Save would write, whether or not the change list names it.
-    widget.draft?.dirty = changes.isNotEmpty || !_sameJson(draft, _baseline);
+    widget.draft?.dirty = changes.isNotEmpty || !_sameJson(draft, _baseline) || _pendingAdds.isNotEmpty;
     final side = Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
@@ -1261,7 +1277,7 @@ class _RoutingEditorState extends State<RoutingEditor> {
               ),
               const SizedBox(width: 8),
               FilledButton(
-                onPressed: _saving || _pendingAdd ? null : _save,
+                onPressed: _saving || _pendingAdds.isNotEmpty ? null : _save,
                 child: Text(l10n.validateAndSave),
               ),
             ];
@@ -1292,10 +1308,7 @@ class _RoutingEditorState extends State<RoutingEditor> {
         TabBar(
           isScrollable: true,
           tabAlignment: TabAlignment.start,
-          onTap: (index) => setState(() {
-            _section = index;
-            if (index != 0) _pendingAdd = false;
-          }),
+          onTap: (index) => setState(() => _section = index),
           tabs: [
             Tab(text: l10n.rulesTab),
             Tab(text: SettingsCategory.dns.label),

@@ -1475,18 +1475,16 @@ void main() {
         (op, payload) async { if (op == 'routingDescribe' && describeGate != null) await describeGate.future; },
         Duration.zero, null, true, true, const Duration(milliseconds: 150),
       );
-      final add = find.byKey(const ValueKey('routing-add:proxy'));
-      final addBtn = find.byKey(const ValueKey('routing-add-button:proxy'));
+      final add = find.byKey(const ValueKey('routing-add:proxy')), addBtn = find.byKey(const ValueKey('routing-add-button:proxy'));
       final explain = find.byKey(const ValueKey('routing-add-explain:proxy'));
       int describeCalls() => editor.fake.explainCalls.where((c) => c.operation == 'routingDescribe').length;
+      Future<void> enter(Finder f, String t, [Duration? d]) async { await tester.enterText(f, t); await tester.pump(d); }
 
       // Rapid typing coalesces into one settled routingDescribe call; pending shows checkReading.
-      await tester.enterText(add, 'tik');
-      await tester.pump(const Duration(milliseconds: 60));
+      await enter(add, 'tik', const Duration(milliseconds: 60));
       expect(describeCalls(), 0);
       expect(find.descendant(of: explain, matching: find.text(l10n.checkReading)), findsOneWidget);
-      await tester.enterText(add, 'domain:example.org');
-      await tester.pump(const Duration(milliseconds: 60));
+      await enter(add, 'domain:example.org', const Duration(milliseconds: 60));
       expect(describeCalls(), 0);
       await tester.pump(const Duration(milliseconds: 150));
       await tester.pump();
@@ -1495,8 +1493,7 @@ void main() {
 
       // Double-submit while routingDescribe is in flight sends one call and places ext-ip: into *Ip.
       describeGate = Completer<void>();
-      await tester.enterText(add, 'ext-ip:custom.dat:ru');
-      await tester.pump();
+      await enter(add, 'ext-ip:custom.dat:ru');
       await tester.tap(addBtn);
       await tester.pump();
       await tester.tap(addBtn);
@@ -1510,8 +1507,7 @@ void main() {
 
       // Negated geosite and scoped IPv6 are refused as invalid network rules without changing draft.
       for (final bad in ['!geosite:youtube', 'fe80::1%1']) {
-        await tester.enterText(add, bad);
-        await tester.pump();
+        await enter(add, bad);
         await tester.tap(addBtn);
         await tester.pumpAndSettle();
         expect(find.text(l10n.ruleInvalidAddress(bad)), findsOneWidget);
@@ -1521,12 +1517,10 @@ void main() {
       // Editing text while _addTyped awaits routingDescribe drops the stale add cleanly.
       final staleGate = Completer<void>();
       describeGate = staleGate;
-      await tester.enterText(add, 'stale.example');
-      await tester.pump();
+      await enter(add, 'stale.example');
       await tester.tap(addBtn);
       await tester.pump();
-      await tester.enterText(add, 'domain:fresh.example');
-      await tester.pump();
+      await enter(add, 'domain:fresh.example');
       describeGate = null;
       staleGate.complete();
       await tester.pumpAndSettle();
@@ -1538,8 +1532,7 @@ void main() {
 
       // native_unavailable shows checkUnreadable without corrupting state or clearing input.
       failDescribe = true;
-      await tester.enterText(add, '203.0.113.7');
-      await tester.pump(const Duration(milliseconds: 150));
+      await enter(add, '203.0.113.7', const Duration(milliseconds: 150));
       await tester.pumpAndSettle();
       expect(find.descendant(of: explain, matching: find.text(l10n.checkUnreadable)), findsOneWidget);
       await tester.tap(addBtn);
@@ -1549,12 +1542,14 @@ void main() {
       expect(tester.widget<TextField>(add).controller!.text, '203.0.113.7');
       failDescribe = false;
 
-      // Save is disabled while a submitted Block rule awaits routingDescribe, then saves it once.
+      // Save stays disabled across tab switches while a submitted Block rule awaits routingDescribe, then saves it once.
       describeGate = Completer<void>();
-      await tester.enterText(find.byKey(const ValueKey('routing-add:block')), 'domain:ads.example');
-      await tester.pump();
+      await enter(find.byKey(const ValueKey('routing-add:block')), 'domain:ads.example');
       await tester.tap(find.byKey(const ValueKey('routing-add-button:block')));
       await tester.pump();
+      await tester.tap(find.widgetWithText(Tab, 'DNS'));
+      await tester.pumpAndSettle();
+      expect(find.byType(RuleLanes), findsNothing);
       expect(tester.widget<FilledButton>(find.widgetWithText(FilledButton, 'Validate and save')).onPressed, isNull);
       await tester.tap(find.text('Validate and save'));
       await tester.pump();

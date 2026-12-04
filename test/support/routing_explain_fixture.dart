@@ -231,36 +231,24 @@ bool _cidrContains(String cidr, String ip) {
 
 Map<String, Object?> _fixtureDescribe(String rule, bool hasSites, bool hasNets) {
   final text = rule.trim();
-  if (RegExp(r'^https?://', caseSensitive: false).hasMatch(text)) {
-    return {'schemaVersion': 1, 'form': 'managedList', 'url': text, 'matchMode': 'subdomains'};
-  }
+  if (RegExp(r'^https?://', caseSensitive: false).hasMatch(text)) return {'schemaVersion': 1, 'form': 'managedList', 'url': text, 'matchMode': 'subdomains'};
   if (_parseFixtureList(text) case (:final kind, :final code, :final inverted)) {
     final read = kind == 'sites' ? hasSites : hasNets;
     final entries = read ? (kind == 'sites' ? _fixtureSiteEntries[code] : _fixtureNetworkEntries[code]) : null;
-    return {
-      'schemaVersion': 1, 'form': 'list', 'kind': kind, 'code': code, 'inverted': inverted,
-      'state': !read ? 'unread' : entries == null ? 'missing' : 'read',
-      'count': entries?.length, 'examples': entries?.take(4).toList() ?? <String>[],
-    };
+    return {'schemaVersion': 1, 'form': 'list', 'kind': kind, 'code': code, 'inverted': inverted, 'state': !read ? 'unread' : entries == null ? 'missing' : 'read', 'count': entries?.length, 'examples': entries?.take(4).toList() ?? <String>[]};
   }
-  final slash = text.indexOf('/'), host = slash < 0 ? text : text.substring(0, slash);
-  final pct = host.indexOf('%');
+  final slash = text.indexOf('/'), host = slash < 0 ? text : text.substring(0, slash), pct = host.indexOf('%');
   final isNet = text.startsWith('!') || RegExp('^(geoip|ext-ip):', caseSensitive: false).hasMatch(text) ||
-      InternetAddress.tryParse(host) != null ||
-      (pct > 0 && pct + 1 < host.length && InternetAddress.tryParse(host.substring(0, pct))?.type == InternetAddressType.IPv6);
+      InternetAddress.tryParse(host) != null || (pct > 0 && pct + 1 < host.length && InternetAddress.tryParse(host.substring(0, pct))?.type == InternetAddressType.IPv6);
   if (isNet) {
     final inv = text.startsWith('!'), net = text.replaceFirst(RegExp('^!+'), '');
-    if (RegExp('^(ext|ext-ip):', caseSensitive: false).hasMatch(net)) {
-      final parts = net.split(':');
-      return {'schemaVersion': 1, 'form': 'extFile', 'file': parts.length > 1 ? parts[1] : '', 'kind': 'networks'};
-    }
+    if (RegExp('^(ext|ext-ip):', caseSensitive: false).hasMatch(net)) return {'schemaVersion': 1, 'form': 'extFile', 'file': net.split(':').elementAtOrNull(1) ?? '', 'kind': 'networks'};
     final valid = validIpTarget(text);
     return inv ? {'schemaVersion': 1, 'form': 'notNetwork', 'network': net, 'valid': valid}
         : net.contains('/') ? {'schemaVersion': 1, 'form': 'network', 'network': net, 'valid': valid}
         : {'schemaVersion': 1, 'form': 'address', 'address': net, 'valid': valid};
   }
-  final c = text.indexOf(':'), pre = c < 0 ? '' : text.substring(0, c), val = c < 0 ? text : text.substring(c + 1);
-  final bare = val.replaceFirst(RegExp(r'^\.'), '');
+  final c = text.indexOf(':'), pre = c < 0 ? '' : text.substring(0, c), val = c < 0 ? text : text.substring(c + 1), bare = val.replaceFirst(RegExp(r'^\.'), '');
   return switch (pre) {
     'ext' || 'ext-site' || 'ext-domain' => {'schemaVersion': 1, 'form': 'extFile', 'file': val.split(':').first, 'kind': 'sites'},
     'regexp' => {'schemaVersion': 1, 'form': 'regexp', 'pattern': val},

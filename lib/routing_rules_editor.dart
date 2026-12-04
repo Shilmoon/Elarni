@@ -16,6 +16,45 @@ import 'strings.dart';
 /// A downloaded domain list of a profile, with its link as edited.
 typedef ManagedRow = ({Map<String, dynamic> source, TextEditingController url});
 
+/// Handle for a parent-owned async rule add that survives tab switches.
+typedef PendingRuleAdd = ({Future<String?> done, VoidCallback cancel});
+
+/// Describes [items] via [explain] and adds valid rules to [fields] or
+/// [onAddSource]. Returns `null` on success/cancel, else an error message.
+Future<String?> classifyAndAddRules({
+  required RoutingExplainClient explain, required GeoFilePaths files,
+  required RuleAction action, required List<String> items,
+  required Map<String, TextEditingController> fields,
+  required bool Function(String url, RuleAction action) onAddSource,
+  required bool Function() cancelled,
+}) async {
+  try {
+    final meanings = <RuleMeaning?>[];
+    for (final item in items) {
+      if (_isLink(item)) { meanings.add(null); continue; }
+      final meaning = await explain.routingDescribe(item, files);
+      if (cancelled()) return null;
+      meanings.add(meaning);
+    }
+    for (var i = 0; i < items.length; i++) {
+      if (meanings[i]?.invalidAddress == true) return l10n.ruleInvalidAddress(items[i]);
+    }
+    for (var i = 0; i < items.length; i++) {
+      final item = items[i];
+      if (_isLink(item)) {
+        if (!onAddSource(item, action)) return l10n.routingListLimit;
+      } else {
+        final key = '${ruleKey(action)}${meanings[i]?.isNetwork == true ? 'Ip' : 'Sites'}';
+        final lines = fields[key]!.text.split(RegExp(r'[\r\n]+')).map((l) => l.trim()).where((l) => l.isNotEmpty).toList();
+        if (!lines.contains(item)) fields[key]!.text = [...lines, item].join('\n');
+      }
+    }
+    return null;
+  } on Object {
+    return cancelled() ? null : l10n.checkUnreadable;
+  }
+}
+
 // Mirrors the per-target checks of native decode_routing: routing.rs
 // validation and the IP rule check in compiler.rs (native/elarni-domain).
 bool validIpTarget(String text) {
@@ -76,7 +115,7 @@ class RuleLanes extends StatefulWidget {
     required this.explain,
     this.files = GeoFilePaths.none,
     this.describeSettle = const Duration(milliseconds: 150),
-    this.onPendingAddChanged,
+    this.onSubmitRules,
     this.labels = const {},
     this.overview,
     this.unreadable = false,
@@ -99,7 +138,7 @@ class RuleLanes extends StatefulWidget {
   final RoutingExplainClient explain;
   final GeoFilePaths files;
   final Duration describeSettle;
-  final ValueChanged<bool>? onPendingAddChanged;
+  final PendingRuleAdd Function(RuleAction action, List<String> items, bool Function() isInline)? onSubmitRules;
 
   /// Accumulated rule views keyed by `(field, rule text)` from successful
   /// overviews.
@@ -128,7 +167,7 @@ class _RuleLanesState extends State<RuleLanes> {
   final _addErrors = <RuleAction, String>{};
   final _adding = <RuleAction>{};
   final _addGen = <RuleAction, int>{};
-  var _pendingReported = false;
+  final _addCancels = <RuleAction, VoidCallback>{};
   final _asText = <RuleAction>{};
   final _showAll = <RuleAction>{};
 
@@ -183,24 +222,11 @@ class _RuleLanesState extends State<RuleLanes> {
     request.ask(key, () => client.routingDescribe(typed, files), notify: notify);
   }
 
-  void _notifyPending({bool postFrame = false}) {
-    final pending = _adding.isNotEmpty;
-    if (pending == _pendingReported) return;
-    _pendingReported = pending;
-    final callback = widget.onPendingAddChanged;
-    if (callback == null) return;
-    if (postFrame) {
-      WidgetsBinding.instance.addPostFrameCallback((_) => callback(pending));
-    } else {
-      callback(pending);
-    }
-  }
-
   void _cancelAdd(RuleAction action) {
     _addGen[action] = (_addGen[action] ?? 0) + 1;
     _adding.remove(action);
     _addErrors.remove(action);
-    _notifyPending();
+    _addCancels.remove(action)?.call();
   }
 
   @override
@@ -213,14 +239,18 @@ class _RuleLanesState extends State<RuleLanes> {
     if (!identical(widget.explain, oldWidget.explain) || widget.files != oldWidget.files) {
       for (final a in RuleAction.values) { _addGen[a] = (_addGen[a] ?? 0) + 1; }
       _adding.clear();
-      _notifyPending(postFrame: true);
+      final cancels = _addCancels.values.toList();
+      _addCancels.clear();
+      if (cancels.isNotEmpty) {
+        WidgetsBinding.instance.addPostFrameCallback((_) { for (final c in cancels) { c(); } });
+      }
     }
   }
 
   @override
   void dispose() {
-    _adding.clear();
-    _notifyPending(postFrame: true);
+    // Do not cancel parent-owned submits on unmount (e.g. tab switch).
+    _addCancels.clear();
     for (final r in _addDescribes.values) { r..removeListener(_onDescribeChanged)..dispose(); }
     for (final field in _adds.values) { field.dispose(); }
     super.dispose();
@@ -288,46 +318,25 @@ class _RuleLanesState extends State<RuleLanes> {
     // No rule has a space: a pasted list adds each of its rules.
     final items = field.text.split(RegExp(r'\s+')).where((i) => i.isNotEmpty).toList();
     if (items.isEmpty) return;
-    final client = widget.explain, files = widget.files;
-    final gen = (_addGen[action] ?? 0) + 1;
+    final client = widget.explain, files = widget.files, gen = (_addGen[action] ?? 0) + 1;
     _addGen[action] = gen;
     setState(() { _adding.add(action); _addErrors.remove(action); });
-    _notifyPending();
     bool stale() => !mounted || _addGen[action] != gen || !identical(widget.explain, client) || widget.files != files;
-    void fail(String message) {
-      setState(() { _adding.remove(action); _addErrors[action] = message; });
-      _notifyPending();
+    final Future<String?> done;
+    if (widget.onSubmitRules case final submit?) {
+      final pending = submit(action, items, () => !stale());
+      _addCancels[action] = pending.cancel;
+      done = pending.done;
+    } else {
+      done = classifyAndAddRules(explain: client, files: files, action: action, items: items, fields: widget.fields, onAddSource: widget.onAddSource, cancelled: stale);
     }
-    try {
-      final meanings = <RuleMeaning?>[];
-      for (final item in items) {
-        if (_isLink(item)) { meanings.add(null); continue; }
-        final meaning = await client.routingDescribe(item, files);
-        if (stale()) return;
-        meanings.add(meaning);
-      }
-      for (var i = 0; i < items.length; i++) {
-        if (meanings[i]?.invalidAddress == true) return fail(l10n.ruleInvalidAddress(items[i]));
-      }
-      for (var i = 0; i < items.length; i++) {
-        if (_isLink(items[i])) {
-          if (!widget.onAddSource(items[i], action)) return fail(l10n.routingListLimit);
-        } else {
-          _addRule(action, items[i], network: meanings[i]?.isNetwork ?? false);
-        }
-      }
-      field.clear();
-      _addDescribes[action]!.clear(notify: false);
-      setState(() { _adding.remove(action); _addErrors.remove(action); });
-      _notifyPending();
-    } on Object {
-      if (!stale()) fail(l10n.checkUnreadable);
-    } finally {
-      if (mounted && _addGen[action] == gen && _adding.remove(action)) {
-        setState(() {});
-        _notifyPending();
-      }
-    }
+    final error = await done;
+    if (stale()) return;
+    _addCancels.remove(action);
+    if (error != null) return setState(() { _adding.remove(action); _addErrors[action] = error; });
+    field.clear();
+    _addDescribes[action]!.clear(notify: false);
+    setState(() { _adding.remove(action); _addErrors.remove(action); });
   }
 
   void _addRule(RuleAction action, String rule, {required bool network}) {
@@ -340,23 +349,14 @@ class _RuleLanesState extends State<RuleLanes> {
     final used = <String, RuleAction>{};
     for (final group in RuleAction.values) {
       for (final field in const [RuleField.sites, RuleField.ips]) {
-        final key = _key(group, network: field == RuleField.ips);
-        for (final rule in _lines(key)) {
-          if (widget.labels[(field, rule)]?.list case final list?) {
-            final prefix = list.kind == ListKind.sites ? 'geosite' : 'geoip';
-            used['$prefix:${list.code}'] = group;
-          } else {
-            used[rule.toLowerCase()] = group;
-          }
+        for (final rule in _lines(_key(group, network: field == RuleField.ips))) {
+          final list = widget.labels[(field, rule)]?.list;
+          used[list == null ? rule.toLowerCase() : '${list.kind == ListKind.sites ? 'geosite' : 'geoip'}:${list.code}'] = group;
         }
       }
     }
     final picked = await _pickListEntry(
-      context,
-      title: l10n.addListTo(actionName(action)),
-      explain: widget.explain,
-      files: widget.files,
-      used: used,
+      context, title: l10n.addListTo(actionName(action)), explain: widget.explain, files: widget.files, used: used,
     );
     if (picked != null && mounted) {
       _addRule(action, picked.rule, network: picked.kind == ListKind.networks);
@@ -1150,32 +1150,22 @@ class _RuleMeaningSectionState extends State<_RuleMeaningSection> {
           : ruleEntriesSummary(entries, kind: view?.list?.kind, inverted: view?.inverted);
 
   void _sync({required bool notify}) {
-    final client = widget.explain, files = widget.files, rule = widget.rule;
-    final field = widget.field, view = widget.view;
+    final client = widget.explain, files = widget.files, rule = widget.rule, field = widget.field, view = widget.view;
     final key = (client, client.cacheEpoch, rule, field, view?.plain, view?.list, view?.inverted, files);
-    if (view?.plain == true) {
-      return _request.resolve(key, _fromMeaning(chipMeaning(rule, field, view, null)!), notify: notify);
-    }
+    if (view?.plain == true) return _request.resolve(key, _fromMeaning(chipMeaning(rule, field, view, null)!), notify: notify);
     if (view == null || view.list != null) {
       if (_entriesSummary(client.peekEntries(files, rule, limit: 4), field, view) case final s?) {
         return _request.resolve(key, (words: s, suggestion: null), notify: notify);
       }
-      _request.ask(key, () async {
-        if (_entriesSummary(await client.routingEntries(files, rule, limit: 4), field, view) case final s?) {
-          return (words: s, suggestion: null);
-        }
+      return _request.ask(key, () async {
+        if (_entriesSummary(await client.routingEntries(files, rule, limit: 4), field, view) case final s?) return (words: s, suggestion: null);
         return _fromMeaning(chipMeaning(rule, field, view, await client.routingDescribe(rule, files))!);
       }, notify: notify);
-      return;
     }
     if (client.peekDescribe(rule, files) case final cached?) {
       return _request.resolve(key, _fromMeaning(chipMeaning(rule, field, view, cached)!), notify: notify);
     }
-    _request.ask(
-      key,
-      () async => _fromMeaning(chipMeaning(rule, field, view, await client.routingDescribe(rule, files))!),
-      notify: notify,
-    );
+    _request.ask(key, () async => _fromMeaning(chipMeaning(rule, field, view, await client.routingDescribe(rule, files))!), notify: notify);
   }
 
   @override
@@ -1350,21 +1340,12 @@ class _ListPickerState extends State<_ListPicker> {
               ),
             Expanded(
               child: _request.pending
-                  ? Padding(
-                      padding: const EdgeInsets.only(top: 8),
-                      child: Text(l10n.checkReading, key: const Key('routing-list-reading'), style: subtle),
-                    )
+                  ? Padding(padding: const EdgeInsets.only(top: 8), child: Text(l10n.checkReading, key: const Key('routing-list-reading'), style: subtle))
                   : _request.error != null
-                  ? Padding(
-                      padding: const EdgeInsets.only(top: 8),
-                      child: Text(l10n.checkUnreadable, key: const Key('routing-list-error'), style: subtle),
-                    )
+                  ? Padding(padding: const EdgeInsets.only(top: 8), child: Text(l10n.checkUnreadable, key: const Key('routing-list-error'), style: subtle))
                   : read
                   ? ListView(children: sections)
-                  : Padding(
-                      padding: const EdgeInsets.only(top: 8),
-                      child: Text(l10n.listsNotRead),
-                    ),
+                  : Padding(padding: const EdgeInsets.only(top: 8), child: Text(l10n.listsNotRead)),
             ),
           ],
         ),
