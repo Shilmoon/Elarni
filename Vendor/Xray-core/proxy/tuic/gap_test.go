@@ -171,7 +171,7 @@ func TestOpenRetriesOnCurrentAfterErrRetired(t *testing.T) {
 
 	var calls int
 	var conn net.Conn
-	err := c.open(ctx, noGateway{}, func(client *quic.Client) error {
+	err := c.open(ctx, noGateway{}, func(ctx context.Context, client *quic.Client) error {
 		calls++
 		if calls == 1 {
 			// Concurrent path change retires this upstream before DialConn opens a socket.

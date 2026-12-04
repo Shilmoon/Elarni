@@ -40,6 +40,12 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
   closed with every download and call on it. One whose network is up but no longer reaches the
   server still ends within about 5 seconds, also after a later network change, and new connections
   no longer wait on it.
+- Hysteria2 and TUIC: fewer connection attempts in a row to a server that does not answer. Each new
+  connection in an app tried the server again at once, and some networks block an address that
+  gets many attempts in a short time. After a failed attempt the next one now waits 0.5 s, then 1,
+  2, 4 and 8 s; connections opened meanwhile use the connection from before a network change if it
+  still works, else wait for that attempt. A working connection or a network change starts over at
+  once.
 - Windows (VPN mode): when the network adapter in use goes away (Wi-Fi off, cable unplugged),
   Hysteria2, TUIC, XHTTP over HTTP/3 and WireGuard connections move to the adapter that now has the
   network instead of sending into the lost one until they time out, and a direct UDP flow (a call,
