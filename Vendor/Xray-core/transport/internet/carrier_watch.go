@@ -25,8 +25,10 @@ type CarrierProbe struct {
 	Done <-chan struct{}
 	// Fail closes the carrier: its path is there and does not answer.
 	Fail func()
-	// StallFails makes a window in which no probe could be sent a failure (a write that stays blocked on
-	// a stream socket); otherwise such a carrier is kept as unprobed, for its idle timeout to decide.
+	// StallFails makes a window in which no probe could be sent (and nothing was received) a failure:
+	// a write that stays blocked on a stream socket, or a QUIC carrier whose congestion window/PTO
+	// backoff prevented its PING from leaving while its route is available; otherwise such a carrier
+	// is kept as unprobed, for its idle timeout to decide.
 	StallFails bool
 }
 

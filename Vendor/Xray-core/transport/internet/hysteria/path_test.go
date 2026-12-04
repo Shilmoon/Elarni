@@ -166,6 +166,7 @@ func pooledClientWith(t *testing.T, r *relay, params *internet.QuicParams) *clie
 		conn.Ping()
 		time.Sleep(10 * time.Millisecond)
 	}
+	conn.SetNetworkGapHold(func() bool { return r.route() == internet.RouteMissing })
 	c := &client{lock: make(chan struct{}, 1), current: &connection{Conn: conn, tr: tr, pktConn: socket, route: r.route}}
 	key := dialerConf{xnet.DestinationFromAddr(socket.LocalAddr()), &internet.MemoryStreamConfig{}}
 	initmanager.Do(manager.start)

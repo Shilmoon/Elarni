@@ -259,25 +259,22 @@ func (c *Client) listenUDP(ctx context.Context, dialer internet.Dialer) (conn ne
 	return conn, err
 }
 
-// open runs flow on the connection new flows take. When a fresh dial fails because the new path
-// cannot reach the server, it falls back to a retired connection (see fallback). Retired dialers
-// refuse new sockets so a closing retired connection cannot open an unwatched one.
+// open runs flow on the connection new flows take. When a concurrent path change retired the
+// client initialize just returned (errRetired), it retries on the new current connection. When a
+// fresh dial fails because the new path cannot reach the server, it falls back to a retired
+// connection (see fallback).
 func (c *Client) open(ctx context.Context, dialer internet.Dialer, flow func(*quic.Client) error) error {
-	client, err := c.initialize(ctx, dialer)
-	if err != nil {
-		return err
-	}
-	err = flow(client)
-	if err == nil {
-		return nil
-	}
-	if goerrors.Is(err, errRetired) {
-		client, err = c.initialize(ctx, dialer)
-		if err != nil {
-			return err
+	var err error
+	for range 2 {
+		client, initErr := c.initialize(ctx, dialer)
+		if initErr != nil {
+			return initErr
 		}
 		if err = flow(client); err == nil {
 			return nil
+		}
+		if !goerrors.Is(err, errRetired) {
+			break
 		}
 	}
 	if !canFallback(ctx, err) {
@@ -721,6 +718,7 @@ func (c *ownedSocket) carrier() internet.CarrierProbe {
 			}
 			c.Close()
 		},
+		StallFails: true,
 	}
 }
 
