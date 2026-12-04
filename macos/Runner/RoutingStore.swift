@@ -857,6 +857,7 @@ final class RoutingStore {
         "selectors": collected.selectors,
         "optional": collected.optional,
         "reduce": chunked,
+        "dropUnreferenced": true,
         "refresh": requestRefresh,
         "file": requestFile,
       ]

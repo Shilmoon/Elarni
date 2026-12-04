@@ -379,7 +379,7 @@ func TestReduceFileTrimsAFileOverTheCoreLimitWithoutHoldingIt(t *testing.T) {
 	for _, fixture := range []struct {
 		selectors []string
 		reduce    bool
-	}{{[]string{"geosite:test"}, false}, {[]string{"ext:geosite.dat:test"}, true}} {
+	}{{[]string{"geosite:test"}, false}, {nil, true}, {[]string{"ext:geosite.dat:test"}, true}} {
 		target := filepath.Join(dir, "complete.dat")
 		if _, _, err := ReduceFile("geosite", source, target, fixture.selectors, nil, fixture.reduce); err == nil || err.Error() != "input_too_large" {
 			t.Fatalf("%v reduce=%v: %v, want input_too_large", fixture.selectors, fixture.reduce, err)
@@ -389,7 +389,7 @@ func TestReduceFileTrimsAFileOverTheCoreLimitWithoutHoldingIt(t *testing.T) {
 		}
 	}
 	unused := filepath.Join(dir, "unused.dat")
-	if status, _, err := ReduceFile("geosite", source, unused, nil, nil, true); err != nil || status != ReductionReady {
+	if status, _, err := reduceFile(context.Background(), "geosite", source, unused, nil, nil, true, true); err != nil || status != ReductionReady {
 		t.Fatalf("unused oversized file: status=%q err=%v", status, err)
 	} else if empty, err := os.ReadFile(unused); err != nil || len(empty) != 0 {
 		t.Fatalf("unused oversized file wrote %d bytes (err=%v)", len(empty), err)
@@ -520,7 +520,7 @@ func TestTrimChecksCancellationEvery1024Records(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	r := &cancelAfterReader{r: bytes.NewReader(data), cancel: cancel}
-	if _, err := trim(ctx, "geosite", r, int64(len(data)), io.Discard, []string{"geosite:c0000"}, nil, true); !errors.Is(err, errCanceled) {
+	if _, err := trim(ctx, "geosite", r, int64(len(data)), io.Discard, []string{"geosite:c0000"}, nil, true, false); !errors.Is(err, errCanceled) {
 		t.Fatalf("got %v, want canceled", err)
 	}
 }

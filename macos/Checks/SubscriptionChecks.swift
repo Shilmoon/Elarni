@@ -1474,13 +1474,12 @@ struct SubscriptionChecks {
     print("PASS geofile refresh downloads only a changed file")
 
     // Single-file refresh must also fetch the other geofile when its URL changed while disconnected.
-    let ipA = field(1, field(1, Data("US".utf8)) + field(2, field(1, Data([198, 0, 2, 0])) + Data([0x10, 24])))
-    let ipB = field(1, field(1, Data("US".utf8)) + field(2, field(1, Data([203, 0, 113, 0])) + Data([0x10, 24])))
+    let ipA = field(1, field(1, Data("US".utf8)) + field(2, field(1, Data([198, 0, 2, 0])) + Data([0x10, 24]))),
+        ipB = field(1, field(1, Data("US".utf8)) + field(2, field(1, Data([203, 0, 113, 0])) + Data([0x10, 24])))
     let splitServer = try AssetFixtureServer { path, _ in path.hasSuffix("/ip-a.dat") ? .ok(ipA) : path.hasSuffix("/ip-b.dat") ? .ok(ipB) : .ok(site("TEST", "example.com")) }
     defer { splitServer.stop() }
     let split = try RoutingStore(directory: directory.appendingPathComponent("single-file-url"))
-    split.prepareRoutingAssets = { try await splitServer.prepare($0) }
-    split.publishManaged = { try split.publish($0) }
+    split.prepareRoutingAssets = { try await splitServer.prepare($0) }; split.publishManaged = { try split.publish($0) }
     let splitCfg: (String) -> String = { #"{"Name":"Split","RemoteDNSType":"DoU","RemoteDNSIP":"1.1.1.1","DomesticDNSType":"DoU","DomesticDNSIP":"8.8.8.8","DirectSites":["geosite:TEST"],"ProxyIp":["geoip:US"],"Geoipurl":"\#($0)","Geositeurl":"https://fixture.invalid/geosite.dat","UseChunkFiles":"true"}"# }
     try split.importProvider(splitCfg("https://fixture.invalid/ip-a.dat"), subscriptionID: "source")
     try await split.prepareAssets(subscriptionID: "source")
@@ -1488,8 +1487,7 @@ struct SubscriptionChecks {
     _ = try split.update(id: splitID, content: splitCfg("https://fixture.invalid/ip-b.dat"))
     _ = try await split.refreshGeofiles(id: splitID, force: true, file: "geosite")
     let splitRev = try split.runtimeRevision(subscriptionID: "source")!.assetRevision!
-    try expect(try Data(contentsOf: directory.appendingPathComponent("single-file-url/Assets/\(splitRev)/geoip.original.dat")) == ipB,
-      "single-file refresh published superseded GeoIP URL data")
+    try expect(try Data(contentsOf: directory.appendingPathComponent("single-file-url/Assets/\(splitRev)/geoip.original.dat")) == ipB, "single-file refresh published superseded GeoIP URL data")
     print("PASS single-file geofile refresh also fetches a superseded other geofile URL")
 
     // One failed refresh must not end automatic refreshes for the profile.
@@ -1723,32 +1721,22 @@ struct SubscriptionChecks {
     // 4. Legacy reductionStatus strings normalize to canonical enum values on decode.
     let statusRoutes = try RoutingStore(directory: directory.appendingPathComponent("legacy-status"))
     for idx in 0..<4 { try statusRoutes.importProvider(baseProfile.replacingOccurrences(of: "Legacy migration", with: "Status \(idx)"), subscriptionID: "sub-\(idx)") }
-    var statusCP = try JSONSerialization.jsonObject(with: statusRoutes.checkpoint()) as! [String: Any]
-    var statusProfiles = statusCP["profiles"] as! [[String: Any]]
-    statusProfiles[0]["reductionStatus"] = "reduced"
-    statusProfiles[1]["reductionStatus"] = "Using complete files: reduction could not preserve every reference."
-    statusProfiles[2]["reductionStatus"] = "Awaiting routing data update."
-    statusProfiles[3].removeValue(forKey: "reductionStatus")
-    statusCP["profiles"] = statusProfiles
-    try statusRoutes.restore(JSONSerialization.data(withJSONObject: statusCP))
-    let decRecs = (try JSONSerialization.jsonObject(with: statusRoutes.checkpoint()) as! [String: Any])["profiles"] as! [[String: Any]]
-    let decSnaps = statusRoutes.snapshot()["profiles"] as! [[String: Any]]
+    var statusCP = try JSONSerialization.jsonObject(with: statusRoutes.checkpoint()) as! [String: Any], statusProfiles = statusCP["profiles"] as! [[String: Any]]
+    statusProfiles[0]["reductionStatus"] = "reduced"; statusProfiles[1]["reductionStatus"] = "Using complete files: reduction could not preserve every reference."
+    statusProfiles[2]["reductionStatus"] = "Awaiting routing data update."; statusProfiles[3].removeValue(forKey: "reductionStatus")
+    statusCP["profiles"] = statusProfiles; try statusRoutes.restore(JSONSerialization.data(withJSONObject: statusCP))
+    let decRecs = (try JSONSerialization.jsonObject(with: statusRoutes.checkpoint()) as! [String: Any])["profiles"] as! [[String: Any]], decSnaps = statusRoutes.snapshot()["profiles"] as! [[String: Any]]
     try expect(decRecs[0]["reductionStatus"] as? String == "ready" && decSnaps[0]["reductionStatus"] as? String == "ready" &&
       decRecs[1]["reductionStatus"] as? String == "fullFileFallback" && decSnaps[1]["reductionStatus"] as? String == "fullFileFallback" &&
       decRecs[2]["reductionStatus"] == nil && decSnaps[2]["reductionStatus"] as? String == "disabled" &&
-      decRecs[3]["reductionStatus"] as? String == "disabled" && decSnaps[3]["reductionStatus"] as? String == "disabled",
-      "legacy reductionStatus normalization failed")
+      decRecs[3]["reductionStatus"] as? String == "disabled" && decSnaps[3]["reductionStatus"] as? String == "disabled", "legacy reductionStatus normalization failed")
     print("PASS legacy reductionStatus strings normalize to canonical enum on decode")
 
     // 5. ".." is rejected as an asset revision by RoutingStore and retireRoutingAssets.
-    var badCP = try JSONSerialization.jsonObject(with: routes.checkpoint()) as! [String: Any]
-    var badProfiles = badCP["profiles"] as! [[String: Any]]
-    badProfiles[0]["assetRevision"] = ".."; badCP["profiles"] = badProfiles
-    try routes.restore(JSONSerialization.data(withJSONObject: badCP))
-    do { _ = try routes.runtimeProbeConfiguration(subscriptionID: "source"); throw Failure(message: "'..' accepted by probe") }
-    catch RoutingStoreError.invalidCatalog { }
-    do { try routes.reclaimUnusedFiles(routeNames: [], assetRevisions: [".."]); throw Failure(message: "'..' accepted by reclaim") }
-    catch RoutingStoreError.invalidCatalog { }
+    var badCP = try JSONSerialization.jsonObject(with: routes.checkpoint()) as! [String: Any], badProfiles = badCP["profiles"] as! [[String: Any]]
+    badProfiles[0]["assetRevision"] = ".."; badCP["profiles"] = badProfiles; try routes.restore(JSONSerialization.data(withJSONObject: badCP))
+    do { _ = try routes.runtimeProbeConfiguration(subscriptionID: "source"); throw Failure(message: "'..' accepted by probe") } catch RoutingStoreError.invalidCatalog { }
+    do { try routes.reclaimUnusedFiles(routeNames: [], assetRevisions: [".."]); throw Failure(message: "'..' accepted by reclaim") } catch RoutingStoreError.invalidCatalog { }
     try expect(FileManager.default.fileExists(atPath: assets.appendingPathComponent(refreshedRev).path), "failed reclaim removed assets")
     print("PASS '..' is rejected as an asset revision")
 

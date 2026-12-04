@@ -51,6 +51,8 @@ type PrepareRequest struct {
 	Reduce   bool     `json:"reduce"`
 	Refresh  bool     `json:"refresh"`
 	File     string   `json:"file"`
+	// Emit empty runtime files when Reduce is true and no selector names this file.
+	DropUnreferenced bool `json:"dropUnreferenced,omitempty"`
 }
 
 type PreparedFile struct {
@@ -199,7 +201,7 @@ func Prepare(ctx context.Context, root string, request PrepareRequest, fetch Fet
 			return nil, errCanceled
 		}
 		target := filepath.Join(stage, name+".dat")
-		reduction, skips, err := reduceFile(ctx, name, original, target, request.Selectors, request.Optional, request.Reduce)
+		reduction, skips, err := reduceFile(ctx, name, original, target, request.Selectors, request.Optional, request.Reduce, request.DropUnreferenced)
 		var lacks MissingError
 		if err != nil && !downloaded && !errors.As(err, &lacks) && !errors.Is(err, errTooLarge) && !errors.Is(err, errCanceled) && err.Error() != "assets_unavailable" {
 			// The stored copy is damaged. Its validators would only tell that the server's file has not
@@ -217,7 +219,7 @@ func Prepare(ctx context.Context, root string, request PrepareRequest, fetch Fet
 			if ctx.Err() != nil {
 				return nil, errCanceled
 			}
-			reduction, skips, err = reduceFile(ctx, name, original, target, request.Selectors, request.Optional, request.Reduce)
+			reduction, skips, err = reduceFile(ctx, name, original, target, request.Selectors, request.Optional, request.Reduce, request.DropUnreferenced)
 		}
 		if errors.As(err, &lacks) {
 			// Name the codes from both files at once.
