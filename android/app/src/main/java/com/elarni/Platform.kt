@@ -94,7 +94,7 @@ class ElarniApplication : Application() {
             val physical = engine.physical()
             val moved = synchronized(watch) { watch.changed(left?.networkHandle, link?.networkHandle, engine.network?.networkHandle, physical?.networkHandle, engine.service?.selfOnly == true) }
             repository.scope.launch {
-                if (moved) LibXray.socketPathChanged()
+                if (moved) { Native.cancelOperations("Fetch"); LibXray.socketPathChanged() }
                 repository.networkChanged()
             }
         }

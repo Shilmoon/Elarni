@@ -181,6 +181,7 @@ class NetworkWatch {
     private class Seen(var capabilities: String? = null, var link: String? = null)
     private val networks = HashMap<Long, Seen>()
     private var default: Long? = null
+    private var ownVpnDefault: Long? = null
     private var selectedKnown = false
     private var selected: Long? = null
     /** A network that meets the request arrived; true when it is new. */
@@ -197,11 +198,22 @@ class NetworkWatch {
     fun lost(network: Long) = networks.remove(network) != null
     /** The default network is [network]; true when it moved, which is a change of the path: new sockets leave through the
      *  new one, and the caller tells the core. This app's own VPN ([ownVpn]) moves nothing: Android may report it as this
-     *  app's default although the VPN leaves the app out, and the core's sockets keep the physical network. */
-    fun defaultAvailable(network: Long, ownVpn: Boolean = false) =
-        (!ownVpn && default != network).also { if (it) { default = network; count.incrementAndGet() } }
+     *  app's default although the VPN leaves the app out, and the core's sockets keep the physical network. While it shadows
+     *  the default callback, [changed] watches the selected physical network instead. */
+    fun defaultAvailable(network: Long, ownVpn: Boolean = false): Boolean {
+        if (ownVpn) {
+            ownVpnDefault = network
+            if (default == null && selectedKnown) default = selected
+            return false
+        }
+        ownVpnDefault = null
+        return (default != network).also { if (it) { default = network; count.incrementAndGet() } }
+    }
     /** The default network [network] went; true when it was the default, which is a change of the path as well. */
-    fun defaultLost(network: Long) = (default == network).also { if (it) { default = null; count.incrementAndGet() } }
+    fun defaultLost(network: Long): Boolean {
+        if (ownVpnDefault == network) { ownVpnDefault = null; return false }
+        return (default == network).also { if (it) { default = null; count.incrementAndGet() } }
+    }
     /** The physical network the core would use is [network], null offline; true when another one was before. */
     fun selected(network: Long?): Boolean {
         val moved = selectedKnown && selected != network
@@ -218,11 +230,13 @@ class NetworkWatch {
      *  [used] is the network the running core uses ([Engine.network]), [selected] the physical one its sockets take now
      *  ([Engine.physical]), [selfOnly] inside this app's own VPN, where the default network is the VPN. True when the core's
      *  sockets' path changed, which the caller tells the core: the network it uses left, the selected network's addresses or
-     *  routes changed (a gateway too), or inside its own VPN another network is selected. A standby network that came or
-     *  changed is no change of the path. */
+     *  routes changed (a gateway too), or another physical network is selected while this app's own VPN shadows the default
+     *  network callback ([selfOnly] or [ownVpnDefault]). A standby network that came or changed is no change of the path. */
     fun changed(left: Long? = null, link: Long? = null, used: Long?, selected: Long?, selfOnly: Boolean = false): Boolean {
+        val shadowed = selfOnly || ownVpnDefault != null
         val selectedMoved = selected(selected)
-        val moved = left != null && left == used || link != null && link == selected || selectedMoved && selfOnly
+        if (shadowed && (selectedMoved || default == null)) default = selected
+        val moved = left != null && left == used || link != null && link == selected || selectedMoved && shadowed
         if (moved) count.incrementAndGet()
         return moved
     }

@@ -313,6 +313,66 @@ class NetworkMoveTest {
         assertTrue("Another physical network after it", watch.defaultAvailable(2))
     }
 
+    // While Android reports this app's own VPN as default, the default callback stops reporting physical handovers;
+    // changed() must track selected physical network moves instead, and disconnecting the VPN must not fire a second move.
+    @Test fun physicalMoveWhileOwnVpnShadowsDefaultStillMovesAndDoesNotReplayOnStop() {
+        val watch = NetworkWatch()
+        assertFalse(watch.changed(used = 2, selected = 2))
+        assertTrue(watch.defaultAvailable(2))
+        assertFalse("Own VPN shadows default", watch.defaultAvailable(9, ownVpn = true))
+        val before = watch.generation
+
+        // A standby network that does not change the selected physical network is no move.
+        assertFalse("Standby network arriving", watch.changed(used = 2, selected = 2))
+        assertEquals(before, watch.generation)
+
+        // Wi-Fi (1) arrives and becomes preferred over Cellular (2), while Cellular stays up (left = null, selfOnly = false).
+        assertTrue("Physical move while shadowed", watch.changed(used = 2, selected = 1))
+        assertEquals(before + 1, watch.generation)
+
+        // Going offline and coming back online on Wi-Fi (3) while shadowed both count as moves.
+        assertTrue("Offline while shadowed", watch.changed(left = 1, used = 1, selected = null))
+        assertTrue("Back online while shadowed", watch.changed(used = 1, selected = 3))
+        val afterOnline = watch.generation
+
+        // Rebuilding the own VPN (10 arrives before old 9 is lost) keeps shadowing without a spurious move.
+        assertFalse("Replacement own VPN", watch.defaultAvailable(10, ownVpn = true))
+        assertFalse("Old own VPN lost", watch.defaultLost(9))
+        assertTrue("Physical move after rebuild", watch.changed(used = 3, selected = 4))
+        val afterMove = watch.generation
+        assertEquals(afterOnline + 1, afterMove)
+
+        // Stopping the VPN hands default back to physical network 4, which is already the active path.
+        assertFalse("Own VPN stopped", watch.defaultLost(10))
+        assertFalse("Physical default restored to same network", watch.defaultAvailable(4))
+        assertEquals(afterMove, watch.generation)
+
+        // Another app's VPN (ownVpn = false) DOES move the path both when arriving and leaving.
+        assertTrue("Third-party VPN became default", watch.defaultAvailable(88, ownVpn = false))
+        assertTrue("Third-party VPN left", watch.defaultLost(88))
+        assertTrue("Physical default after third-party VPN", watch.defaultAvailable(4))
+    }
+
+    @Test fun ownVpnAlreadyDefaultAtStartupDoesNotFireSpuriousMoveOnStop() {
+        // Order A: changed() sees physical network 1 before default callback replays own VPN 9.
+        val first = NetworkWatch()
+        assertFalse(first.changed(used = 1, selected = 1))
+        assertFalse(first.defaultAvailable(9, ownVpn = true))
+        val genA = first.generation
+        assertFalse(first.defaultLost(9))
+        assertFalse(first.defaultAvailable(1))
+        assertEquals(genA, first.generation)
+
+        // Order B: default callback replays own VPN 9 before changed() sees physical network 1.
+        val second = NetworkWatch()
+        assertFalse(second.defaultAvailable(9, ownVpn = true))
+        assertFalse(second.changed(used = 1, selected = 1))
+        val genB = second.generation
+        assertFalse(second.defaultLost(9))
+        assertFalse(second.defaultAvailable(1))
+        assertEquals(genB, second.generation)
+    }
+
     // Inside its own VPN the app's default network is the VPN, so the physical network the core uses changes without it.
     @Test fun theSelectedPhysicalNetworkChangesOnlyWhenAnotherIsSelected() {
         val watch = NetworkWatch()
