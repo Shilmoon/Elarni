@@ -6,6 +6,12 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
 
 ### Changed
 
+- For contributors: desktop Routing Editor (`lib/routing_editor.dart`, `lib/routing_rules_editor.dart`,
+  `lib/elarni_app_editors.dart`) now reads draft overviews asynchronously via settled
+  `LatestRequest<RoutingOverviewData>` on `RoutingExplainClient`, rendering rule chips from an
+  accumulated `(RuleField, String)` labels map, overlaps via `OverlapBadge.view`, DNS resolver
+  routes/second-resolver from `overview.dns`, and `describeChanges` via `nameOf` without sync
+  `findOverlaps`, `resolverRoute`, or `RoutingRules.tryParse` on draft edits.
 - For contributors: desktop Routing Overview (`lib/routing_overview.dart`, `lib/elarni_app.dart`)
   now reads rules, overlaps, DNS, picker rule counts, and site/address checks asynchronously
   through an app-lifetime `RoutingExplainClient` and `LatestRequest` using `elarni-domain` DTOs

@@ -1827,6 +1827,7 @@ extension _HomeEditors on _ElarniHomeState {
     // Each opening starts from the profile as saved.
     key: ObjectKey(editing.draft),
     json: editing.json,
+    explain: _explainClient,
     initialSection: editing.section,
     geofiles:
         _routing.profiles

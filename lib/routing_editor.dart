@@ -5,10 +5,12 @@ import 'package:flutter/cupertino.dart' show CupertinoIcons, CupertinoSwitch;
 import 'package:flutter/material.dart';
 import 'elarni_widgets.dart';
 import 'geodata.dart';
+import 'latest_request.dart';
 import 'profile_lists.dart';
+import 'routing_explain.dart' hide CheckNote, ListKind, RuleHit;
 import 'routing_overview.dart';
+import 'routing_rule_text.dart';
 import 'routing_rules_editor.dart';
-import 'rule_check.dart';
 import 'strings.dart';
 
 /// Russian national zones and the other domains these services use (v2fly
@@ -66,6 +68,7 @@ class RoutingEditor extends StatefulWidget {
   const RoutingEditor({
     super.key,
     required this.json,
+    required this.explain,
     this.onSave,
     this.onClose,
     this.initialSection = 0,
@@ -73,8 +76,12 @@ class RoutingEditor extends StatefulWidget {
     this.geodata = const GeodataFiles(),
     this.draft,
     this.serverCarriesUdp = true,
+    this.overviewSettle = const Duration(milliseconds: 150),
   });
   final String json;
+
+  /// App-lifetime explanation client backed by `elarni-domain`.
+  final RoutingExplainClient explain;
   final Future<bool> Function(String)? onSave;
 
   /// Called with the saved profile, or null on Cancel; without it the editor
@@ -90,6 +97,10 @@ class RoutingEditor extends StatefulWidget {
   /// Whether the chosen server carries UDP; an HTTP server does not.
   final bool serverCarriesUdp;
 
+  /// Debounce before querying `routingOverview` on draft edits; tests inject
+  /// [Duration.zero].
+  final Duration overviewSettle;
+
   @override
   State<RoutingEditor> createState() => _RoutingEditorState();
 }
@@ -104,12 +115,12 @@ class _RoutingEditorState extends State<RoutingEditor> {
 
   /// What the direct resolver's site field holds before it is added.
   final _dnsAdd = TextEditingController();
-  late final _entries = ListEntries(widget.geodata, () {
-    if (mounted) setState(() {});
-  });
-
-  // The overlaps last found, with the rules and lists they were found in.
-  ({String key, Map<RuleHit, Overlap> found})? _overlapCache;
+  late LatestRequest<RoutingOverviewData> _overview =
+      LatestRequest<RoutingOverviewData>(settle: widget.overviewSettle)
+        ..addListener(_onOverviewChanged);
+  // Accumulated rule views from every successful overview, keyed by
+  // (field, rule text) so identical text in site and IP fields stays distinct.
+  final _labels = <(RuleField, String), RuleView>{};
 
   String _dnsName(String role) =>
       role == 'Remote' ? l10n.remoteDns : l10n.domesticDns;
@@ -158,6 +169,24 @@ class _RoutingEditorState extends State<RoutingEditor> {
     }
     _load(profile);
     _baseline = _compose();
+    _syncOverview(jsonEncode(_baseline), notify: false);
+  }
+
+  @override
+  void didUpdateWidget(RoutingEditor oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (widget.overviewSettle != oldWidget.overviewSettle) {
+      _overview
+        ..removeListener(_onOverviewChanged)
+        ..dispose();
+      _overview = LatestRequest<RoutingOverviewData>(
+        settle: widget.overviewSettle,
+      )..addListener(_onOverviewChanged);
+    }
+    if (!identical(widget.explain, oldWidget.explain)) {
+      _labels.clear();
+    }
+    _syncOverview(jsonEncode(_compose()), notify: false);
   }
 
   /// Shows [profile] in the fields: as it opened, or as an undo leaves it.
@@ -220,29 +249,56 @@ class _RoutingEditorState extends State<RoutingEditor> {
 
   void _undo(ChangeLine change) => setState(() => _load(change.revert()));
 
-  /// What groups checked earlier take of each rule of [rules]; found again
-  /// only when the rules or the lists change.
-  Map<RuleHit, Overlap> _overlaps(RoutingRules? rules, ProfileLists lists) {
-    if (rules == null) return const {};
-    final key = jsonEncode([
-      identityHashCode(lists.sites),
-      identityHashCode(lists.networks),
-      for (final group in rules.groups)
-        [group.action.name, group.sites, group.ips],
-    ]);
-    if (_overlapCache case (
-      key: final cached,
-      :final found,
-    ) when cached == key) {
-      return found;
+  void _onOverviewChanged() {
+    if (_overview.value case final value?) _rememberLabels(value);
+    if (mounted) setState(() {});
+  }
+
+  void _rememberLabels(RoutingOverviewData overview) {
+    for (final group in overview.groups) {
+      for (final rule in group.rules) {
+        _labels[(rule.field, rule.text)] = rule;
+      }
     }
-    final found = findOverlaps(
-      rules,
-      (kind, code) => _entries.lookup(lists, kind, code),
+    for (final site in overview.dns.second?.sites ?? const <RuleView>[]) {
+      _labels[(site.field, site.text)] = site;
+    }
+  }
+
+  GeoFilePaths get _draftFiles => GeoFilePaths.fromGeofiles(_savedGeofiles);
+
+  void _syncOverview(String profileJson, {required bool notify}) {
+    final client = widget.explain;
+    final files = _draftFiles;
+    final udp = widget.serverCarriesUdp;
+    final key = (client, client.cacheEpoch, profileJson, files, udp);
+    final cached = client.peekOverview(
+      profile: profileJson,
+      files: files,
+      serverCarriesUdp: udp,
     );
-    if (found == null) return const {};
-    _overlapCache = (key: key, found: found);
-    return found;
+    if (cached != null) {
+      _rememberLabels(cached);
+      _overview.resolve(key, cached, notify: notify);
+      return;
+    }
+    _overview.ask(
+      key,
+      () => client.routingOverview(
+        profile: profileJson,
+        files: files,
+        serverCarriesUdp: udp,
+      ),
+      notify: notify,
+    );
+  }
+
+  /// How a rule reads in a change line, disambiguated by site vs IP field.
+  String _ruleNameOf(String rule, {bool network = false}) {
+    final primary = network ? RuleField.ips : RuleField.sites;
+    final fallback = network ? RuleField.sites : RuleField.ips;
+    final view = _labels[(primary, rule)] ?? _labels[(fallback, rule)];
+    return view == null ? rule : ruleViewName(view);
   }
 
   /// The profile as it opened, written as Save writes it, so only edits
@@ -251,7 +307,9 @@ class _RoutingEditorState extends State<RoutingEditor> {
 
   @override
   void dispose() {
-    _entries.close();
+    _overview
+      ..removeListener(_onOverviewChanged)
+      ..dispose();
     _dnsAdd.dispose();
     for (final field in [
       ..._fields.values,
@@ -461,9 +519,12 @@ class _RoutingEditorState extends State<RoutingEditor> {
 
   Widget _rules(
     ProfileLists lists,
-    Map<RuleHit, Overlap> overlaps,
-  ) => RuleLanes(
-    overlaps: overlaps,
+    RoutingOverviewData? overview, {
+    required bool unreadable,
+  }) => RuleLanes(
+    labels: _labels,
+    overview: overview,
+    unreadable: unreadable,
     fields: _fields,
     order: _order,
     onOrder: (order) => setState(
@@ -526,30 +587,30 @@ class _RoutingEditorState extends State<RoutingEditor> {
   /// The DNS tab: the resolvers in the order they are asked, each with
   /// where its own lookups go; the addresses answered without a lookup; and
   /// Fake DNS.
-  Widget _dns(ProfileLists lists, RoutingRules? rules) {
+  Widget _dns(
+    ProfileLists lists,
+    DnsView? dns, {
+    required bool unreadable,
+  }) {
     final scheme = Theme.of(context).colorScheme;
     final subtle = TextStyle(color: scheme.onSurfaceVariant, fontSize: 12.5);
-    RuleAction? route(String role) {
-      final resolver = role == 'Remote' ? rules?.remoteDns : rules?.domesticDns;
-      if (rules == null || resolver == null) return null;
-      return resolverRoute(
-        rules,
-        role == 'Remote' || rules.remoteDns == null ? 0 : 1,
-        resolver,
-        serverCarriesUdp: widget.serverCarriesUdp,
-        entries: (kind, code) => _entries.lookup(lists, kind, code),
-      );
+    RuleAction? route(ResolverRole role) {
+      for (final item in dns?.resolvers ?? const <ResolverView>[]) {
+        if (item.role == role) return item.route;
+      }
+      return null;
     }
 
     Widget resolver(
       int number,
       String role,
+      ResolverRole resolverRole,
       String caption, {
       List<Widget> more = const [],
     }) {
       final type = _profile['${role}DNSType'];
       final doh = type == 'DoH';
-      final goes = route(role);
+      final goes = route(resolverRole);
       return Row(
         key: ValueKey('routing-dns:$role'),
         crossAxisAlignment: CrossAxisAlignment.start,
@@ -664,14 +725,6 @@ class _RoutingEditorState extends State<RoutingEditor> {
         .toList();
     void writeSites(List<String> lines) =>
         _fields['DomesticDNSDomains']!.text = lines.join('\n');
-    // Downloaded lists whose sites go to this resolver.
-    final dnsLists = [
-      for (final row in _sources)
-        if (row.source['destination'] == 'dns' && row.url.text.trim() != '')
-          l10n.routingManagedList(
-            Uri.tryParse(row.url.text.trim())?.host ?? row.url.text.trim(),
-          ),
-    ];
     void addSites(String text) {
       final added = text.split(RegExp(r'\s+')).where((item) => item.isNotEmpty);
       writeSites([...sites, ...added.where((item) => !sites.contains(item))]);
@@ -698,11 +751,11 @@ class _RoutingEditorState extends State<RoutingEditor> {
               runSpacing: 6,
               children: [
                 for (final site in sites)
-                  switch (ruleText(site, lists.counts)) {
-                    (:final name, :final size) => RuleChip(
+                  switch (_labels[(RuleField.sites, site)]) {
+                    final view => RuleChip(
                       key: ValueKey('routing-dns-site:$site'),
-                      label: name,
-                      detail: size,
+                      label: view == null ? site : ruleViewLabel(view),
+                      detail: view == null ? null : ruleViewSize(view),
                       tooltip: site,
                       onRemove: () => writeSites([...sites]..remove(site)),
                       removeKey: ValueKey('routing-dns-remove:$site'),
@@ -766,6 +819,19 @@ class _RoutingEditorState extends State<RoutingEditor> {
         ),
       ],
     ];
+    final secondCaption = switch (dns?.second) {
+      final second? => switch (second.answers) {
+        SecondAnswers.fallback => l10n.routingDnsSecond,
+        SecondAnswers.none => l10n.routingDnsNoSites,
+        SecondAnswers.sites =>
+          _explicitDNS || second.lists.isEmpty
+              ? l10n.dnsAskedForSites
+              : l10n.routingDnsFor(
+                  second.lists.map(managedListName).join(', '),
+                ),
+      },
+      null => l10n.directDns,
+    };
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
@@ -773,15 +839,24 @@ class _RoutingEditorState extends State<RoutingEditor> {
           title: Text(l10n.routingDnsLookups),
           hint: l10n.dnsLookupsHint,
           children: [
-            resolver(1, 'Remote', l10n.dnsAskedFirst),
+            if (unreadable)
+              Padding(
+                padding: const EdgeInsets.only(bottom: 8),
+                child: Text(
+                  l10n.checkUnreadable,
+                  key: const Key('routing-dns-unreadable'),
+                  style: subtle,
+                ),
+              ),
+            resolver(1, 'Remote', ResolverRole.remote, l10n.dnsAskedFirst),
             const Divider(height: 24),
-            resolver(2, 'Domestic', switch ((_explicitDNS, dnsLists)) {
-              // The core gives it the sites of its lists too.
-              (false, []) => l10n.routingDnsSecond,
-              (false, final lists) => l10n.routingDnsFor(lists.join(', ')),
-              (true, []) when sites.isEmpty => l10n.routingDnsNoSites,
-              (true, _) => l10n.dnsAskedForSites,
-            }, more: explicit),
+            resolver(
+              2,
+              'Domestic',
+              ResolverRole.domestic,
+              secondCaption,
+              more: explicit,
+            ),
           ],
         ),
         _Section(
@@ -1127,16 +1202,19 @@ class _RoutingEditorState extends State<RoutingEditor> {
 
   Widget _page(BuildContext context, ProfileLists lists) {
     final draft = _compose();
-    final changes = describeChanges(_baseline, draft, lists.counts);
+    final profileJson = jsonEncode(draft);
+    _syncOverview(profileJson, notify: false);
+    final unreadable = _overview.error != null;
+    final overview = unreadable ? null : _overview.value;
+    final changes = describeChanges(_baseline, draft, _ruleNameOf);
     // What Save would write, whether or not the change list names it.
     widget.draft?.dirty = changes.isNotEmpty || !_sameJson(draft, _baseline);
-    final rules = RoutingRules.tryParse(jsonEncode(draft));
     final side = Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
         RuleCheckPanel(
           key: const Key('routing-check-panel'),
-          rules: rules,
+          rules: RoutingRules.tryParse(profileJson),
           lists: lists,
           source: widget.geodata,
         ),
@@ -1146,8 +1224,8 @@ class _RoutingEditorState extends State<RoutingEditor> {
     final content = KeyedSubtree(
       key: ValueKey('routing-section:$_section'),
       child: switch (_section) {
-        0 => _rules(lists, _overlaps(rules, lists)),
-        1 => _dns(lists, rules),
+        0 => _rules(lists, overview, unreadable: unreadable),
+        1 => _dns(lists, overview?.dns, unreadable: unreadable),
         _ => _advanced(),
       },
     );

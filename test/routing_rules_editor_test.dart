@@ -3,6 +3,7 @@ import 'dart:convert';
 import 'package:elarni/geodata.dart';
 import 'package:elarni/profile_lists.dart';
 import 'package:elarni/routing_editor.dart';
+import 'package:elarni/routing_explain.dart' hide ListKind;
 import 'package:elarni/routing_overview.dart';
 import 'package:elarni/routing_rules_editor.dart';
 import 'package:elarni/rule_check.dart';
@@ -11,21 +12,26 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 
+import 'support/routing_explain_fixture.dart';
+
 /// Lists as the profile's files would hold them, without reading a file.
+/// Counts match `native/elarni-domain/tests/fixtures/routing_explain.json` for
+/// the PR 4b surfaces (`pickList`, `RuleCheckPanel`, `ruleSummary`) that still
+/// read [ProfileLists] until PR 4b removes them.
 final class _Lists implements GeodataSource {
   _Lists();
 
   static GeoListInfo _info(String code, int count, List<String> examples) =>
       (code: code, count: count, examples: examples, offset: 0, length: 0);
 
-  final sites = GeoIndex('/sites.dat', ListKind.sites, {
-    'win-spy': _info('WIN-SPY', 323, ['c.msn.com']),
-    'whitelist': _info('WHITELIST', 465, ['1c.ru', 'hh.ru']),
-    'youtube': _info('YOUTUBE', 177, ['yt.be', 'youtu.be']),
-    'twitch': _info('TWITCH', 40, ['twitch.tv']),
+  final sites = GeoIndex('@sites', ListKind.sites, {
+    'win-spy': _info('WIN-SPY', 2, ['c.msn.com']),
+    'whitelist': _info('WHITELIST', 2, ['1c.ru', 'hh.ru']),
+    'youtube': _info('YOUTUBE', 5, ['yt.be', 'youtu.be']),
+    'twitch': _info('TWITCH', 1, ['twitch.tv']),
   });
-  final networks = GeoIndex('/networks.dat', ListKind.networks, {
-    'direct': _info('DIRECT', 36529, ['2.26.8.0/24']),
+  final networks = GeoIndex('@networks', ListKind.networks, {
+    'direct': _info('DIRECT', 2, ['2.26.8.0/24']),
   });
   final read = <String>[];
 
@@ -54,6 +60,31 @@ final class _Lists implements GeodataSource {
   }
 }
 
+/// Refuses all geofile entry reads and returns empty indexes, proving editor
+/// chips, overlaps, and DNS render purely from `RoutingExplainClient` DTOs.
+final class _NoEntriesGeodata implements GeodataSource {
+  var entryReads = 0;
+
+  @override
+  Future<GeoIndex?> index(String path, ListKind kind) async => null;
+
+  @override
+  Future<GeoEntries?> entries(GeoIndex index, String code) {
+    entryReads++;
+    throw StateError('Must not read geofile entries on UI isolate: $code');
+  }
+}
+
+Map<String, Object?> _fixtureResponse(String name) =>
+    jsonDecode(
+          jsonEncode(
+            RoutingExplainFixture.shared.cases
+                .singleWhere((c) => c.name == name)
+                .response,
+          ),
+        )
+        as Map<String, Object?>;
+
 Map<String, Object?> _profile() => {
   'Name': 'Fixture',
   'RemoteDNSType': 'DoU',
@@ -68,10 +99,14 @@ Map<String, Object?> _profile() => {
 };
 
 final class _Editor {
+  _Editor(this.fake, this.client);
+
   String? saved, closed;
   var closes = 0;
   final draft = RoutingEditorDraft();
   final lists = _Lists();
+  final StandaloneFakeRoutingExplain fake;
+  final RoutingExplainClient client;
 
   Map<String, Object?> get result => jsonDecode(saved!) as Map<String, Object?>;
 }
@@ -80,22 +115,40 @@ Future<_Editor> _open(
   WidgetTester tester, [
   Map<String, Object?>? profile,
   Size size = const Size(1300, 1100),
+  RoutingExplainHandler? explainHandler,
+  Future<void> Function(String, Map<String, Object?>)? explainGate,
+  Duration overviewSettle = Duration.zero,
+  GeodataSource? geodata,
+  List<Map<String, Object?>>? geofiles,
+  bool settle = true,
+  bool serverCarriesUdp = true,
 ]) async {
   await tester.binding.setSurfaceSize(size);
   addTearDown(() => tester.binding.setSurfaceSize(null));
-  final editor = _Editor();
+  final fake = StandaloneFakeRoutingExplain(
+    handler: explainHandler ?? editorDraftOverview,
+    gate: explainGate,
+  );
+  final client = RoutingExplainClient(fake);
+  final editor = _Editor(fake, client);
   await tester.pumpWidget(
     MaterialApp(
       home: Scaffold(
         body: Padding(
           padding: const EdgeInsets.all(16),
           child: RoutingEditor(
+            key: ObjectKey(editor.draft),
             json: jsonEncode(profile ?? _profile()),
-            geofiles: const [
-              {'name': 'geosite', 'original': '/sites.dat'},
-              {'name': 'geoip', 'original': '/networks.dat'},
-            ],
-            geodata: editor.lists,
+            explain: client,
+            overviewSettle: overviewSettle,
+            serverCarriesUdp: serverCarriesUdp,
+            geofiles:
+                geofiles ??
+                const [
+                  {'name': 'geosite', 'original': '@sites'},
+                  {'name': 'geoip', 'original': '@networks'},
+                ],
+            geodata: geodata ?? editor.lists,
             draft: editor.draft,
             onSave: (content) async {
               editor.saved = content;
@@ -110,7 +163,7 @@ Future<_Editor> _open(
       ),
     ),
   );
-  await tester.pumpAndSettle();
+  await (settle ? tester.pumpAndSettle() : tester.pump());
   return editor;
 }
 
@@ -135,11 +188,11 @@ void main() {
     double top(String group) => tester.getTopLeft(_lane(group)).dy;
     expect(top('block'), lessThan(top('direct')));
     expect(top('direct'), lessThan(top('proxy')));
-    expect(_inLane('block', 'win-spy · 323 sites'), findsOneWidget);
+    expect(_inLane('block', 'win-spy · 2 sites'), findsOneWidget);
     expect(_inLane('direct', 'All .ru sites'), findsOneWidget);
-    expect(_inLane('direct', 'whitelist · 465 sites'), findsOneWidget);
-    expect(_inLane('direct', 'direct · 36,529 networks'), findsOneWidget);
-    expect(_inLane('proxy', 'YouTube · 177 sites'), findsOneWidget);
+    expect(_inLane('direct', 'whitelist · 2 sites'), findsOneWidget);
+    expect(_inLane('direct', 'direct · 2 networks'), findsOneWidget);
+    expect(_inLane('proxy', 'YouTube · 5 sites'), findsOneWidget);
     // A rule without a prefix is marked: it matches names that contain it.
     expect(_inLane('direct', 'lkfl2.nalog.ru · contains'), findsOneWidget);
     expect(find.text('No changes'), findsOneWidget);
@@ -200,12 +253,12 @@ void main() {
     final editor = await _open(tester);
     final details = find.byKey(const Key('routing-rule-details'));
     final height = tester.getSize(_lane('direct')).height;
-    await tester.tap(find.text('whitelist · 465 sites'));
+    await tester.tap(find.text('whitelist · 2 sites'));
     await tester.pumpAndSettle();
     // The details open over the page: nothing under the chip moves.
     expect(tester.getSize(_lane('direct')).height, height);
     expect(
-      find.descendant(of: details, matching: find.text('1c.ru · hh.ru · …')),
+      find.descendant(of: details, matching: find.text('1c.ru · hh.ru')),
       findsOneWidget,
     );
     // The group already says where its rules send connections.
@@ -214,7 +267,7 @@ void main() {
     await tester.pumpAndSettle();
     expect(details, findsNothing);
 
-    await tester.tap(find.text('whitelist · 465 sites'));
+    await tester.tap(find.text('whitelist · 2 sites'));
     await tester.pumpAndSettle();
     await tester.tap(
       find.descendant(
@@ -255,17 +308,17 @@ void main() {
       find.byKey(const ValueKey('routing-remove:geosite:win-spy')),
     );
     await tester.pumpAndSettle();
-    expect(find.text('win-spy · 323 sites'), findsNothing);
-    await tester.tap(find.text('YouTube · 177 sites'));
+    expect(find.text('win-spy · 2 sites'), findsNothing);
+    await tester.tap(find.text('YouTube · 5 sites'));
     await tester.pumpAndSettle();
     await tester.tap(find.byKey(const Key('routing-detail-remove')));
     await tester.pumpAndSettle();
-    expect(find.text('YouTube · 177 sites'), findsNothing);
+    expect(find.text('YouTube · 5 sites'), findsNothing);
     expect(details, findsNothing);
     for (final line in [
-      '→ whitelist · 465 sites: Direct to Proxy',
-      '− win-spy · 323 sites, from Block',
-      '− YouTube · 177 sites, from Proxy',
+      '→ whitelist · 2 sites: Direct to Proxy',
+      '− win-spy · 2 sites, from Block',
+      '− YouTube · 5 sites, from Proxy',
       '− lkfl2.nalog.ru, from Direct',
       '+ lkfl2.nalog.ru, in Direct',
     ]) {
@@ -372,7 +425,7 @@ void main() {
     expect(
       find.descendant(
         of: whitelist,
-        matching: find.text('in Direct   465 sites'),
+        matching: find.text('in Direct   2 sites'),
       ),
       findsOneWidget,
     );
@@ -387,8 +440,8 @@ void main() {
       find.byKey(const ValueKey('routing-list-item:geosite:twitch')),
     );
     await tester.pumpAndSettle();
-    expect(_inLane('proxy', 'Twitch · 40 sites'), findsOneWidget);
-    expect(_changes('+ Twitch · 40 sites, in Proxy'), findsOneWidget);
+    expect(_inLane('proxy', 'Twitch · 1 site'), findsOneWidget);
+    expect(_changes('+ Twitch · 1 site, in Proxy'), findsOneWidget);
     await _save(tester);
     expect(editor.result['ProxySites'], ['geosite:youtube', 'geosite:twitch']);
   });
@@ -409,7 +462,7 @@ void main() {
     );
     expect(
       find.text(
-        'YouTube · 177 sites in Proxy also has it, but Direct is checked first.',
+        'YouTube · 5 sites in Proxy also has it, but Direct is checked first.',
       ),
       findsOneWidget,
     );
@@ -424,7 +477,7 @@ void main() {
     expect(
       find.descendant(
         of: result,
-        matching: find.text('by YouTube · 177 sites'),
+        matching: find.text('by YouTube · 5 sites'),
       ),
       findsOneWidget,
     );
@@ -434,7 +487,7 @@ void main() {
     expect(
       find.descendant(
         of: result,
-        matching: find.text('by direct · 36,529 networks'),
+        matching: find.text('by direct · 2 networks'),
       ),
       findsOneWidget,
     );
@@ -546,8 +599,15 @@ void main() {
         },
       ],
     };
+    const names = {
+      'geosite:whitelist': 'whitelist · sites',
+      'geosite:twitch': 'Twitch · sites',
+      'geosite:ads': 'ads · sites',
+    };
+    String nameOf(String rule, {bool network = false}) => names[rule] ?? rule;
     final changes = {
-      for (final change in describeChanges(before, after)) '$change': change,
+      for (final change in describeChanges(before, after, nameOf))
+        '$change': change,
     };
     expect(changes.keys, [
       '→ whitelist · sites: Direct to Proxy',
@@ -585,7 +645,7 @@ void main() {
     );
     // Undoing leaves the other changes as they are.
     expect(
-      describeChanges(before, undo('+ Twitch · sites, in Proxy')),
+      describeChanges(before, undo('+ Twitch · sites, in Proxy'), nameOf),
       hasLength(5),
     );
   });
@@ -720,13 +780,15 @@ void main() {
       'BlockSites': ['geosite:ads', 'geosite:whitelist'],
       'ProxySites': ['geosite:whitelist'],
     };
-    final changes = describeChanges(before, after);
+    String nameOf(String rule, {bool network = false}) =>
+        rule == 'geosite:whitelist' ? 'whitelist · sites' : rule;
+    final changes = describeChanges(before, after, nameOf);
     expect(changes.map((change) => '$change'), [
       '+ whitelist · sites, in Block',
     ]);
     expect(changes.single.revert(), before);
     // Taken out of that group again, it is a removal from it alone.
-    final back = describeChanges(after, before);
+    final back = describeChanges(after, before, nameOf);
     expect(back.map((change) => '$change'), [
       '− whitelist · sites, from Block',
     ]);
@@ -763,7 +825,9 @@ void main() {
       ...before,
       'BlockSites': ['geosite:ads'],
     };
-    expect(describeChanges(before, added).map((change) => '$change'), [
+    String nameOf(String rule, {bool network = false}) =>
+        rule == 'geosite:ads' ? 'ads · sites' : rule;
+    expect(describeChanges(before, added, nameOf).map((change) => '$change'), [
       '+ ads · sites, in Block',
     ]);
   });
@@ -816,13 +880,13 @@ void main() {
       find.byKey(const ValueKey('routing-remove:geosite:whitelist')),
     );
     await tester.pumpAndSettle();
-    expect(_changes('− win-spy · 323 sites, from Block'), findsOneWidget);
-    expect(_changes('− whitelist · 465 sites, from Direct'), findsOneWidget);
+    expect(_changes('− win-spy · 2 sites, from Block'), findsOneWidget);
+    expect(_changes('− whitelist · 2 sites, from Direct'), findsOneWidget);
     await tester.tap(undo(0));
     await tester.pumpAndSettle();
-    expect(_inLane('block', 'win-spy · 323 sites'), findsOneWidget);
-    expect(_changes('− win-spy · 323 sites, from Block'), findsNothing);
-    expect(_changes('− whitelist · 465 sites, from Direct'), findsOneWidget);
+    expect(_inLane('block', 'win-spy · 2 sites'), findsOneWidget);
+    expect(_changes('− win-spy · 2 sites, from Block'), findsNothing);
+    expect(_changes('− whitelist · 2 sites, from Direct'), findsOneWidget);
     // A setting's field shows its value again.
     await tester.tap(find.widgetWithText(Tab, 'Advanced'));
     await tester.pumpAndSettle();
@@ -904,7 +968,7 @@ void main() {
       find.byKey(const ValueKey('routing-list-item:geosite:whitelist')),
     );
     await tester.pumpAndSettle();
-    expect(find.text('whitelist · 465 sites'), findsOneWidget);
+    expect(find.text('whitelist · 2 sites'), findsOneWidget);
     await tester.tap(find.byKey(const Key('routing-fake-dns')));
     await tester.pumpAndSettle();
     await tester.tap(find.widgetWithText(Tab, 'Advanced'));
@@ -955,7 +1019,12 @@ void main() {
       'ProxySites': ['domain:keep.example', beforeDirect[count - 2]],
     };
     final watch = Stopwatch()..start();
-    final changes = describeChanges(before, after);
+    final changes = describeChanges(
+      before,
+      after,
+      (rule, {network = false}) =>
+          rule.startsWith('domain:') ? rule.substring(7) : rule,
+    );
     watch.stop();
     expect(changes.map((c) => '${c.sign} ${c.text}'), [
       '+ added.example, in Direct',
@@ -965,4 +1034,342 @@ void main() {
     // O(N) on 20,000 rules runs well under a second even in unoptimized debug mode.
     expect(watch.elapsedMilliseconds, lessThan(2000));
   });
+
+  test('describeChanges disambiguates site vs IP rules and reads GlobalProxy', () {
+    final before = <String, dynamic>{
+      'DirectSites': ['192.0.2.1'],
+      'ProxyIp': ['192.0.2.1'],
+      'GlobalProxy': 'true',
+    };
+    final after = <String, dynamic>{
+      'DirectSites': <String>[],
+      'ProxyIp': <String>[],
+      'BlockSites': ['192.0.2.1'],
+      'DirectIp': ['192.0.2.1'],
+      'GlobalProxy': 'false',
+    };
+    String nameOf(String rule, {bool network = false}) =>
+        '${network ? 'ip' : 'site'}:$rule';
+    final lines = describeChanges(before, after, nameOf)
+        .map((c) => '$c')
+        .toList();
+    expect(lines, [
+      '→ site:192.0.2.1: Direct to Block',
+      '→ ip:192.0.2.1: Proxy to Direct',
+      '~ Everything else: Connect directly',
+    ]);
+    // Invalid GlobalProxy values produce no fallback line.
+    expect(
+      describeChanges(
+        {'GlobalProxy': 'true'},
+        {'GlobalProxy': 'invalid'},
+        nameOf,
+      ),
+      isEmpty,
+    );
+  });
+
+  testWidgets(
+    'settled overview debounces edits and updates chips, overlaps, and DNS from DTOs',
+    (tester) async {
+      final golden = _fixtureResponse('overview: editor profile');
+      final editor = await _open(
+        tester,
+        null,
+        const Size(1300, 1100),
+        (op, payload) {
+          if (op != 'routingOverview') return null;
+          final map = jsonDecode(payload['profile']! as String) as Map;
+          // Initial profile replays the verbatim Rust golden fixture response.
+          if (map['Name'] == 'Fixture' &&
+              (map['DirectSites'] as List).contains('domain:ru')) {
+            return golden;
+          }
+          return editorDraftOverview(op, payload);
+        },
+        null,
+        const Duration(milliseconds: 150),
+        null,
+        null,
+        false,
+      );
+      // Before the settle window elapses: raw rule texts, no overlap, 0 calls.
+      expect(editor.fake.explainCalls, isEmpty);
+      expect(_inLane('proxy', 'geosite:youtube'), findsOneWidget);
+      expect(find.byType(OverlapBadge), findsNothing);
+
+      // Advance past settle: golden fixture DTO populates chips, overlap, DNS.
+      await tester.pump(const Duration(milliseconds: 150));
+      await tester.pump();
+      expect(editor.fake.explainCalls, hasLength(1));
+      expect(_inLane('proxy', 'YouTube · 5 sites'), findsOneWidget);
+      expect(_inLane('direct', 'All .ru sites'), findsOneWidget);
+      expect(_inLane('direct', 'lkfl2.nalog.ru · contains'), findsOneWidget);
+      expect(find.byType(OverlapBadge), findsOneWidget);
+
+      // Rapid edits within 150 ms coalesce into one routingOverview request.
+      await tester.tap(find.widgetWithText(Tab, 'Advanced'));
+      await tester.pump();
+      await tester.enterText(
+        find.byKey(const ValueKey('routing-field:Name')),
+        'Edit 1',
+      );
+      await tester.pump(const Duration(milliseconds: 60));
+      await tester.enterText(
+        find.byKey(const ValueKey('routing-field:Name')),
+        'Edit 2',
+      );
+      await tester.pump(const Duration(milliseconds: 60));
+      expect(editor.fake.explainCalls, hasLength(1));
+      await tester.pump(const Duration(milliseconds: 150));
+      await tester.pump();
+      expect(editor.fake.explainCalls, hasLength(2));
+      expect(
+        (jsonDecode(editor.fake.explainCalls.last.payload['profile']! as String)
+            as Map)['Name'],
+        'Edit 2',
+      );
+
+      // DNS tab reads resolver routes and second-resolver state from DTO.
+      await tester.tap(find.widgetWithText(Tab, 'DNS'));
+      await tester.pumpAndSettle();
+      expect(
+        find.descendant(
+          of: find.byKey(const ValueKey('routing-dns:Remote')),
+          matching: find.byType(RuleOutcome),
+        ),
+        findsOneWidget,
+      );
+      expect(
+        find.text('Used when the first fails or takes over 2 s'),
+        findsOneWidget,
+      );
+    },
+  );
+
+  testWidgets(
+    'identical rule text in site and IP fields keeps distinct labels and plain flags',
+    (tester) async {
+      for (final order in ['block-direct-proxy', 'proxy-direct-block']) {
+        await _open(tester, {
+          ..._profile(),
+          'RouteOrder': order,
+          'DirectSites': ['192.0.2.1'],
+          'DirectIp': <String>[],
+          'ProxySites': <String>[],
+          'ProxyIp': ['192.0.2.1'],
+        });
+        expect(_inLane('direct', '192.0.2.1 · contains'), findsOneWidget);
+        expect(_inLane('proxy', '192.0.2.1'), findsOneWidget);
+        expect(_inLane('proxy', '192.0.2.1 · contains'), findsNothing);
+
+        // Site chip offers domain: fix; IP chip does not.
+        await tester.tap(_inLane('direct', '192.0.2.1 · contains'));
+        await tester.pumpAndSettle();
+        expect(find.byKey(const Key('routing-use-domain')), findsOneWidget);
+        await tester.sendKeyEvent(LogicalKeyboardKey.escape);
+        await tester.pumpAndSettle();
+
+        await tester.tap(_inLane('proxy', '192.0.2.1'));
+        await tester.pumpAndSettle();
+        expect(find.byKey(const Key('routing-use-domain')), findsNothing);
+        await tester.sendKeyEvent(LogicalKeyboardKey.escape);
+        await tester.pumpAndSettle();
+      }
+    },
+  );
+
+  testWidgets(
+    'editing a geofile URL drops that file from overview files until restored',
+    (tester) async {
+      final editor = await _open(tester, {
+        ..._profile(),
+        'Geositeurl': 'https://a.example/geosite.dat',
+        'Geoipurl': 'https://a.example/geoip.dat',
+      });
+      expect(editor.fake.explainCalls.last.payload['files'], {
+        'sites': '@sites',
+        'networks': '@networks',
+      });
+      expect(_inLane('proxy', 'YouTube · 5 sites'), findsOneWidget);
+
+      await tester.tap(find.widgetWithText(Tab, 'Advanced'));
+      await tester.pumpAndSettle();
+      await tester.enterText(
+        find.byKey(const ValueKey('routing-field:Geositeurl')),
+        'https://b.example/geosite.dat',
+      );
+      await tester.pumpAndSettle();
+      // Only networks stays in files; geosite count drops to generic "sites".
+      expect(editor.fake.explainCalls.last.payload['files'], {
+        'networks': '@networks',
+      });
+      await tester.tap(find.widgetWithText(Tab, 'Rules'));
+      await tester.pumpAndSettle();
+      expect(_inLane('proxy', 'YouTube · sites'), findsOneWidget);
+      expect(_inLane('direct', 'direct · 2 networks'), findsOneWidget);
+
+      // Restoring the saved URL brings @sites and the list count back.
+      await tester.tap(find.widgetWithText(Tab, 'Advanced'));
+      await tester.pumpAndSettle();
+      await tester.enterText(
+        find.byKey(const ValueKey('routing-field:Geositeurl')),
+        'https://a.example/geosite.dat',
+      );
+      await tester.pumpAndSettle();
+      await tester.tap(find.widgetWithText(Tab, 'Rules'));
+      await tester.pumpAndSettle();
+      expect(_inLane('proxy', 'YouTube · 5 sites'), findsOneWidget);
+    },
+  );
+
+  testWidgets(
+    'unreadable draft and native_unavailable hide overlaps and DNS routes while keeping chip labels',
+    (tester) async {
+      for (final errorCode in ['invalid_routing', 'native_unavailable']) {
+        var fail = false;
+        await _open(
+          tester,
+          {
+            ..._profile(),
+            'DomesticDNSIP': '77.88.8.8',
+            'DomesticDNSDomains': ['domain:ru'],
+          },
+          const Size(1300, 1100),
+          (op, payload) {
+            if (fail) throw PlatformException(code: errorCode);
+            return editorDraftOverview(op, payload);
+          },
+        );
+        expect(_inLane('proxy', 'YouTube · 5 sites'), findsOneWidget);
+        expect(find.byType(OverlapBadge), findsOneWidget);
+
+        // Edit draft while explain fails with errorCode.
+        fail = true;
+        await tester.tap(find.widgetWithText(Tab, 'Advanced'));
+        await tester.pumpAndSettle();
+        await tester.enterText(
+          find.byKey(const ValueKey('routing-field:Name')),
+          'Broken $errorCode',
+        );
+        await tester.pumpAndSettle();
+
+        // Rules tab: accumulated chip labels stay; overlaps hide; unreadable shown.
+        await tester.tap(find.widgetWithText(Tab, 'Rules'));
+        await tester.pumpAndSettle();
+        expect(_inLane('proxy', 'YouTube · 5 sites'), findsOneWidget);
+        expect(_inLane('direct', 'All .ru sites'), findsOneWidget);
+        expect(_inLane('direct', 'lkfl2.nalog.ru · contains'), findsOneWidget);
+        expect(find.byType(OverlapBadge), findsNothing);
+        expect(
+          find.byKey(const Key('routing-rules-unreadable')),
+          findsOneWidget,
+        );
+        expect(find.text(l10n.checkUnreadable), findsOneWidget);
+
+        // DNS tab: resolver routes hide, unreadable shown, DNS site chip keeps label.
+        await tester.tap(find.widgetWithText(Tab, 'DNS'));
+        await tester.pumpAndSettle();
+        expect(
+          find.descendant(
+            of: find.byKey(const ValueKey('routing-dns:Remote')),
+            matching: find.byType(RuleOutcome),
+          ),
+          findsNothing,
+        );
+        expect(
+          find.descendant(
+            of: find.byKey(const ValueKey('routing-dns:Domestic')),
+            matching: find.byType(RuleOutcome),
+          ),
+          findsNothing,
+        );
+        expect(
+          find.byKey(const Key('routing-dns-unreadable')),
+          findsOneWidget,
+        );
+        expect(find.text('All .ru sites'), findsOneWidget);
+
+        // Fixing the draft restores overlaps and DNS routes.
+        fail = false;
+        await tester.tap(find.widgetWithText(Tab, 'Advanced'));
+        await tester.pumpAndSettle();
+        await tester.enterText(
+          find.byKey(const ValueKey('routing-field:Name')),
+          'Fixed $errorCode',
+        );
+        await tester.pumpAndSettle();
+        await tester.tap(find.widgetWithText(Tab, 'Rules'));
+        await tester.pumpAndSettle();
+        expect(find.byType(OverlapBadge), findsOneWidget);
+        expect(
+          find.byKey(const Key('routing-rules-unreadable')),
+          findsNothing,
+        );
+        await tester.tap(find.widgetWithText(Tab, 'DNS'));
+        await tester.pumpAndSettle();
+        expect(
+          find.descendant(
+            of: find.byKey(const ValueKey('routing-dns:Domestic')),
+            matching: find.byType(RuleOutcome),
+          ),
+          findsOneWidget,
+        );
+        expect(find.byKey(const Key('routing-dns-unreadable')), findsNothing);
+      }
+    },
+  );
+
+  testWidgets(
+    'editor chips, overlaps, and DNS run with no geofile entry I/O on the UI isolate',
+    (tester) async {
+      final geodata = _NoEntriesGeodata();
+      await _open(
+        tester,
+        {..._profile(), 'DomesticDNSIP': '77.88.8.8'},
+        const Size(1300, 1100),
+        null,
+        null,
+        Duration.zero,
+        geodata,
+      );
+      expect(geodata.entryReads, 0);
+      expect(_inLane('block', 'win-spy · 2 sites'), findsOneWidget);
+      expect(_inLane('direct', 'direct · 2 networks'), findsOneWidget);
+      expect(_inLane('proxy', 'YouTube · 5 sites'), findsOneWidget);
+      expect(find.byType(OverlapBadge), findsOneWidget);
+
+      await tester.tap(find.byKey(const ValueKey('routing-chip:geosite:youtube')));
+      await tester.pumpAndSettle();
+      final details = find.byKey(const Key('routing-overlap-details'));
+      expect(
+        find.descendant(
+          of: details,
+          matching: find.text('1 site goes elsewhere first:'),
+        ),
+        findsOneWidget,
+      );
+      expect(
+        find.descendant(of: details, matching: find.text('by All .ru sites')),
+        findsOneWidget,
+      );
+      await tester.sendKeyEvent(LogicalKeyboardKey.escape);
+      await tester.pumpAndSettle();
+
+      await tester.tap(find.widgetWithText(Tab, 'DNS'));
+      await tester.pumpAndSettle();
+      expect(
+        find.descendant(
+          of: find.byKey(const ValueKey('routing-dns:Domestic')),
+          matching: find.byType(RuleOutcome),
+        ),
+        findsOneWidget,
+      );
+      expect(
+        find.text('Used when the first fails or takes over 2 s'),
+        findsOneWidget,
+      );
+      expect(geodata.entryReads, 0);
+    },
+  );
 }

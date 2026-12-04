@@ -10,7 +10,9 @@ import 'package:flutter/services.dart';
 import 'elarni_widgets.dart';
 import 'geodata.dart';
 import 'profile_lists.dart';
+import 'routing_explain.dart' hide CheckNote, ListKind, RuleHit;
 import 'routing_overview.dart';
+import 'routing_rule_text.dart';
 import 'rule_check.dart';
 import 'strings.dart';
 
@@ -179,8 +181,10 @@ class RuleLanes extends StatefulWidget {
     required this.onAddSource,
     required this.onSource,
     required this.lists,
+    this.labels = const {},
+    this.overview,
+    this.unreadable = false,
     this.extras = const {},
-    this.overlaps = const {},
   });
 
   /// '<Group>Sites' and '<Group>Ip' for each group, as [ruleKey] names it.
@@ -198,11 +202,20 @@ class RuleLanes extends StatefulWidget {
   final void Function(ManagedRow row, RuleAction? to) onSource;
   final ProfileLists lists;
 
+  /// Accumulated rule views keyed by `(field, rule text)` from successful
+  /// overviews.
+  final Map<(RuleField, String), RuleView> labels;
+
+  /// Current settled overview for overlaps and overlap example labels; `null`
+  /// while pending or unreadable.
+  final RoutingOverviewData? overview;
+
+  /// Whether the current draft failed to parse or `elarni-domain` was
+  /// unavailable.
+  final bool unreadable;
+
   /// More controls in a group's header, such as Direct's preset.
   final Map<RuleAction, Widget> extras;
-
-  /// What groups checked earlier take of each rule, by group and rule.
-  final Map<RuleHit, Overlap> overlaps;
 
   @override
   State<RuleLanes> createState() => _RuleLanesState();
@@ -356,6 +369,15 @@ class _RuleLanesState extends State<RuleLanes> {
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
         Text(l10n.routingLanesHint, style: subtle),
+        if (widget.unreadable)
+          Padding(
+            padding: const EdgeInsets.only(top: 6),
+            child: Text(
+              l10n.checkUnreadable,
+              key: const Key('routing-rules-unreadable'),
+              style: subtle,
+            ),
+          ),
         const SizedBox(height: 10),
         ReorderableListView(
           shrinkWrap: true,
@@ -547,25 +569,48 @@ class _RuleLanesState extends State<RuleLanes> {
     );
   }
 
+  OverlapView? _overlapFor(RuleAction action, RuleField field, String rule) {
+    final overlaps = widget.overview?.overlaps;
+    if (overlaps == null) return null;
+    final wantSites = field == RuleField.sites;
+    for (final item in overlaps) {
+      if (item.action == action &&
+          item.rule == rule &&
+          item.sites == wantSites) {
+        return item;
+      }
+    }
+    return widget.overview?.overlap(action, rule);
+  }
+
   Widget _lane(BuildContext context, int index, RuleAction action) {
     final scheme = Theme.of(context).colorScheme;
     final subtle = TextStyle(color: scheme.onSurfaceVariant);
+    final siteLines = _lines(_key(action, network: false));
+    final ipLines = _lines(_key(action, network: true));
+    final siteSet = siteLines.toSet();
     // Save keeps each rule once; so do the chips.
-    final rules = {
-      ..._lines(_key(action, network: false)),
-      ..._lines(_key(action, network: true)),
-    }.toList();
-    final counts = widget.lists.counts;
+    final rules = {...siteLines, ...ipLines}.toList();
     final chips = <Widget>[], singles = <Widget>[];
     for (final rule in rules) {
-      final (:name, :size) = ruleText(rule, counts);
-      final plain = isPlainRule(rule);
-      final overlap = widget.overlaps[(action: action, rule: rule)];
+      final field = siteSet.contains(rule) ? RuleField.sites : RuleField.ips;
+      final view = widget.labels[(field, rule)];
+      final name = view == null ? rule : ruleViewLabel(view);
+      final size = view == null ? null : ruleViewSize(view);
+      final plain = view?.plain ?? false;
+      final overlap = _overlapFor(action, field, rule);
       final chip = _popover(
         action: action,
         rule: rule,
-        details: (close) =>
-            _details(context, action, rule, null, close, overlap: overlap),
+        details: (close) => _details(
+          context,
+          action,
+          rule,
+          null,
+          close,
+          view: view,
+          overlap: overlap,
+        ),
         chip: (open) => RuleChip(
           key: ValueKey('routing-chip:$rule'),
           label: name,
@@ -579,9 +624,7 @@ class _RuleLanesState extends State<RuleLanes> {
           removeKey: ValueKey('routing-remove:$rule'),
         ),
       );
-      (size == null && widget.lists.list(rule) == null ? singles : chips).add(
-        chip,
-      );
+      (view?.list == null ? singles : chips).add(chip);
     }
     final collapse =
         singles.length > _shownSingles && !_showAll.contains(action);
@@ -735,7 +778,8 @@ class _RuleLanesState extends State<RuleLanes> {
     String rule,
     ManagedRow? row,
     VoidCallback close, {
-    Overlap? overlap,
+    RuleView? view,
+    OverlapView? overlap,
   }) {
     final scheme = Theme.of(context).colorScheme;
     final subtle = TextStyle(color: scheme.onSurfaceVariant, fontSize: 12.5);
@@ -752,10 +796,11 @@ class _RuleLanesState extends State<RuleLanes> {
             : l10n.includeSubdomains,
       );
     } else {
-      (:name, :size) = ruleText(rule, widget.lists.counts);
+      name = view == null ? rule : ruleViewLabel(view);
+      size = view == null ? null : ruleViewSize(view);
       words = ruleSummary(rule, widget.lists);
     }
-    final plain = row == null && isPlainRule(rule);
+    final plain = row == null && (view?.plain ?? false);
     void move(RuleAction to) {
       if (to == action) return;
       if (row != null) {
@@ -870,9 +915,23 @@ class _RuleLanesState extends State<RuleLanes> {
   }
 
   /// What groups checked earlier take of a rule, with where each goes.
-  Widget _overlapBox(BuildContext context, Overlap overlap) {
+  Widget _overlapBox(BuildContext context, OverlapView overlap) {
     final colors = cautionColors(context);
-    final (:heading, lines: _) = overlapWords(overlap);
+    final (:heading, lines: _) = overlapText(overlap);
+    final exampleField = overlap.sites ? RuleField.sites : RuleField.ips;
+    String exampleLabel(RuleAction action, String rule) {
+      final fromOverview = widget.overview == null
+          ? null
+          : findRuleView(
+              widget.overview!,
+              rule,
+              action: action,
+              field: exampleField,
+            );
+      final view = fromOverview ?? widget.labels[(exampleField, rule)];
+      return view == null ? rule : ruleViewLabel(view);
+    }
+
     return Container(
       key: const Key('routing-overlap-details'),
       margin: const EdgeInsetsDirectional.only(top: 8, end: 10),
@@ -904,9 +963,9 @@ class _RuleLanesState extends State<RuleLanes> {
                     '${example.item} →',
                     style: const TextStyle(fontSize: 12.5),
                   ),
-                  RuleOutcome(example.hit.action, compact: true),
+                  RuleOutcome(example.action, compact: true),
                   Text(
-                    l10n.checkBy(ruleLabel(example.hit.rule).label),
+                    l10n.checkBy(exampleLabel(example.action, example.rule)),
                     style: const TextStyle(fontSize: 12.5),
                   ),
                 ],
@@ -1306,7 +1365,7 @@ class RuleChip extends StatelessWidget {
   final String label;
   final String? detail;
   final bool warn, selected;
-  final Overlap? overlap;
+  final OverlapView? overlap;
   final String? tooltip;
   final VoidCallback? onTap;
   final VoidCallback onRemove;
@@ -1357,7 +1416,7 @@ class RuleChip extends StatelessWidget {
               ),
               if (overlap != null) ...[
                 const SizedBox(width: 6),
-                OverlapBadge(overlap!),
+                OverlapBadge.view(overlap!),
               ],
               const SizedBox(width: 3),
               IconButton(
@@ -1586,12 +1645,24 @@ List<RuleAction> routeOrder(Map<String, dynamic> profile) {
   return const [RuleAction.block, RuleAction.proxy, RuleAction.direct];
 }
 
+/// Default rule formatter for [describeChanges] when no labels map is supplied.
+String _rawRuleName(String rule, {bool network = false}) => rule;
+
+/// Where what no rule takes goes: true to the server; null when the decoder
+/// would refuse the value.
+bool? _proxyFallback(Map<String, dynamic> profile) =>
+    switch (profile['GlobalProxy']) {
+      null || true || 'true' => true,
+      false || 'false' => false,
+      _ => null,
+    };
+
 /// What saving [after] changes in [before], both as the editor saves a
 /// profile, in words, each with how to undo it.
 List<ChangeLine> describeChanges(
   Map<String, dynamic> before,
   Map<String, dynamic> after, [
-  Map<String, int> counts = const {},
+  String Function(String rule, {bool network}) nameOf = _rawRuleName,
 ]) {
   final lines = <ChangeLine>[];
   // [after] with [edit] made to a copy of it.
@@ -1619,15 +1690,21 @@ List<ChangeLine> describeChanges(
   }
 
   // Each rule in each list that holds it: one rule may be in several groups.
-  List<({String rule, String key, RuleAction action})> placed(
+  List<({String rule, String key, RuleAction action, bool network})> placed(
     Map<String, dynamic> profile,
   ) => [
     for (final action in RuleAction.values)
-      for (final kind in ['Sites', 'Ip'])
-        if (profile['${ruleKey(action)}$kind'] case final List rules)
+      for (final network in [false, true])
+        if (profile['${ruleKey(action)}${network ? 'Ip' : 'Sites'}']
+            case final List rules)
           for (final rule in rules.toSet())
             if (rule is String)
-              (rule: rule, key: '${ruleKey(action)}$kind', action: action),
+              (
+                rule: rule,
+                key: '${ruleKey(action)}${network ? 'Ip' : 'Sites'}',
+                action: action,
+                network: network,
+              ),
   ];
   final was = placed(before), now = placed(after);
   final wasSet = was.toSet(), nowSet = now.toSet();
@@ -1660,7 +1737,10 @@ List<ChangeLine> describeChanges(
       lines.add(
         ChangeLine(
           '+',
-          l10n.changeAdded(ruleName(to.rule, counts), actionName(to.action)),
+          l10n.changeAdded(
+            nameOf(to.rule, network: to.network),
+            actionName(to.action),
+          ),
           undo((profile) => drop(profile, to.key, to.rule)),
         ),
       );
@@ -1672,7 +1752,7 @@ List<ChangeLine> describeChanges(
       ChangeLine(
         '→',
         l10n.changeMoved(
-          ruleName(to.rule, counts),
+          nameOf(to.rule, network: to.network),
           actionName(from.action),
           actionName(to.action),
         ),
@@ -1689,7 +1769,7 @@ List<ChangeLine> describeChanges(
       ChangeLine(
         '−',
         l10n.changeRemoved(
-          ruleName(from.rule, counts),
+          nameOf(from.rule, network: from.network),
           actionName(from.action),
         ),
         undo((profile) => restore(profile, from.key, from.rule)),
@@ -1789,20 +1869,20 @@ List<ChangeLine> describeChanges(
       ),
     );
   }
-  final order = RoutingRules.tryParse(jsonEncode(after));
-  if (RoutingRules.tryParse(jsonEncode(before)) case final old?
-      when order != null) {
-    if (old.proxyFallback != order.proxyFallback) {
-      lines.add(
-        ChangeLine(
-          '~',
-          l10n.changeFallback(
-            order.proxyFallback ? l10n.useProxy : l10n.connectDirectly,
-          ),
-          reset(['GlobalProxy']),
+  final beforeFallback = _proxyFallback(before);
+  final afterFallback = _proxyFallback(after);
+  if (beforeFallback != null &&
+      afterFallback != null &&
+      beforeFallback != afterFallback) {
+    lines.add(
+      ChangeLine(
+        '~',
+        l10n.changeFallback(
+          afterFallback ? l10n.useProxy : l10n.connectDirectly,
         ),
-      );
-    }
+        reset(['GlobalProxy']),
+      ),
+    );
   }
   // Settings changed, by their name: one name may cover several keys.
   final settings = <String, List<String>>{};
