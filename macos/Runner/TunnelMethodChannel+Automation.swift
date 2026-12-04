@@ -371,6 +371,7 @@ extension TunnelMethodChannel {
   @MainActor
   func restartStoppedCore(_ selected: NETunnelProviderManager) {
     guard coreRestartWork == nil, commands.intent == .connected, !automationConfiguration.enabled,
+          (try? subscriptionStore().runtimeReconciliationRequired) != true,
           Self.liveRestartPlan(selected) != nil, coreRestarts.allows(now: automationNow()) else { return }
     coreRestartWork = Task { @MainActor [weak self] in
       guard let self else { return }
@@ -378,6 +379,7 @@ extension TunnelMethodChannel {
       try? await self.commands.perform(automatic: true) {
         let selected = try await self.loadManager()
         guard self.commands.intent == .connected, !self.automationConfiguration.enabled,
+              (try? self.subscriptionStore().runtimeReconciliationRequired) != true,
               selected.connection.status == .reasserting else { return }
         // The provider refuses a switch out of quarantine or after a packet bridge failure.
         let metrics = try await self.runtimeMetrics()
@@ -1064,6 +1066,11 @@ extension TunnelMethodChannel {
         // the saved plan is still `previous` and the failed tunnel keeps blocking traffic.
         try store.finishRuntimeReconciliation()
         throw AutomationFailure.providerFailure
+      }
+      if !restartedProvider, !activated, case RunnerTunnelError.protectedRestartForbidden = error {
+        // Kill switch disallowed a non-live automatic restart before mutating the tunnel.
+        try store.finishRuntimeReconciliation()
+        throw AutomationFailure.unsupportedPolicy
       }
       // A provider-level failed switch may already have restored its retained core.
       if !startingDisconnected, !activated, !restartedProvider, !(error is RunnerTunnelError) {

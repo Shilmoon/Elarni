@@ -389,7 +389,7 @@ extension TunnelMethodChannel {
         let metrics = try? await runtimeMetrics()
         let lost = metrics.map(CoreRestartBudget.bridgeLost) == true
         guard allowsAutomaticProviderRestart(selected) else {
-          throw lost ? RunnerTunnelError.bridgeLost : AutomationFailure.unsupportedPolicy
+          throw lost ? RunnerTunnelError.bridgeLost : RunnerTunnelError.protectedRestartForbidden
         }
         if lost, !rollback {
           guard takeAutoBridgeRestart() else { throw RunnerTunnelError.bridgeLost }
@@ -509,6 +509,7 @@ extension TunnelMethodChannel {
   /// The provider refused the candidate in these switch failures and still runs the previous plan.
   static func keptPreviousPlan(_ error: Error) -> Bool {
     if case RunnerTunnelError.nodeSwitchFailedRestored = error { return true }
+    if case RunnerTunnelError.protectedRestartForbidden = error { return true }
     guard let failure = error as? AutomationFailure else { return false }
     return [.missingCredentials, .invalidConfiguration, .indeterminate, .unsupportedPolicy].contains(failure)
   }

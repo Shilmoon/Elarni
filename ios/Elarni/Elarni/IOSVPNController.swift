@@ -253,19 +253,21 @@ final class IOSVPNController {
       var refreshFailed = false
       if connected {
         do { try await refreshProvider() }
+        catch is CancellationError { throw CancellationError() }
         catch { refreshFailed = true }
+      }
+      if automatic && active {
+        if !allowsAutomaticProviderRestart(settings: settings) {
+          // Never tear down a kill-switch-protected tunnel automatically for a non-live switch.
+          throw (previouslyLost || bridgeLost) ? IOSAppError.bridgeLost : AutomationFailure.unsupportedPolicy
+        }
+        if refreshFailed {
+          // Provider state could not be verified; abort automatic teardown before consuming a restart slot.
+          throw previouslyLost ? IOSAppError.bridgeLost : AutomationFailure.indeterminate
+        }
       }
       if previouslyLost || bridgeLost {
         guard allowBridgeRestart() else { throw IOSAppError.bridgeLost }
-      } else if automatic && active {
-        if !allowsAutomaticProviderRestart(settings: settings) {
-          // Never tear down a kill-switch-protected tunnel automatically for a non-live switch.
-          throw AutomationFailure.unsupportedPolicy
-        }
-        if refreshFailed {
-          // Provider state could not be verified; abort automatic teardown rather than assuming healthy.
-          throw AutomationFailure.indeterminate
-        }
       }
     }
     if active { try await disconnect() }

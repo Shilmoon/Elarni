@@ -1486,10 +1486,12 @@ final class IOSAppModel {
       let plan = try await makePlan(nodeID: node.id)
       guard let previous = vpn.savedPlan else { throw IOSAppError.providerUnavailable }
       try store.beginSelectionPublication()
+      var switched = false
       do {
         try await vpn.replacePlan(plan, settings: settings, automatic: true, allowBridgeRestart: {
           self.vpn.allowsAutomaticProviderRestart(settings: self.settings) && self.takeAutoBridgeRestart()
         })
+        switched = true
         try await activeHealth(node, expectedPlan: plan)
         // The server failover is about to keep must pass transfers too; one that stalls is skipped with the 60 s cooldown.
         if !AutomationConfiguration.transferTargets.isEmpty, try await transferCheck(node, expectedPlan: plan) == "stalled" {
@@ -1504,14 +1506,14 @@ final class IOSAppModel {
       } catch {
         try store.rollbackPublication(recoveringAfterInterruption: true)
         try Task.checkCancellation() // Stop owns cleanup; never reconnect after it.
-        if case IOSAppError.bridgeLost = error {
+        if !switched, case IOSAppError.bridgeLost = error {
           // Automatic bridge restart was disallowed (kill switch or spent budget) before persist ran;
           // saved plan is still `previous` and the failed tunnel keeps blocking traffic.
           try store.finishRuntimeReconciliation()
           throw AutomationFailure.providerFailure
         }
-        if IOSVPNController.keptPreviousPlan(error), vpn.savedPlan == previous {
-          // Candidate was refused before mutating the running tunnel or saved plan.
+        if !switched, IOSVPNController.keptPreviousPlan(error), vpn.savedPlan == previous {
+          // Candidate was refused by replacePlan before mutating the running tunnel or saved plan.
           try store.finishRuntimeReconciliation()
           throw error
         }

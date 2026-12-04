@@ -912,7 +912,7 @@ struct NativeControlChecks {
     do {
       try await autoController.switchProvider(plan: nonLivePlan, selected: autoManager, automatic: true)
       throw Failure(message: "non-live automatic switch bypassed kill switch when healthy")
-    } catch AutomationFailure.unsupportedPolicy {}
+    } catch RunnerTunnelError.protectedRestartForbidden {}
     guard autoManager.fixtureSession.stops == 0, autoManager.fixtureSession.starts == 0 else {
       throw Failure(message: "non-live automatic switch stopped VPN under kill switch")
     }
@@ -975,11 +975,13 @@ struct NativeControlChecks {
     guard pubManager.fixtureSession.stops == 0, pubManager.fixtureSession.starts == 0,
           pubManager.fixtureSession.fixtureStatus == .reasserting,
           TunnelCommandCoordinator(defaults: defaults).intent == .connected,
-          pubStore.selectedNodeID() == pubSelected, !pubStore.runtimeReconciliationRequired else {
-      throw Failure(message: "scheduled refresh dropped kill switch or left dirty state on bridgeLost")
+          pubStore.selectedNodeID() == pubSelected, pubStore.runtimeReconciliationRequired else {
+      throw Failure(message: "scheduled refresh dropped kill switch or cleared reconciliation on live bridgeLost")
     }
+    try pubStore.finishRuntimeReconciliation()
 
-    // 7. Scheduled routing/geofile publication (`automaticPublication == true`) obeys kill switch.
+    // 7. Scheduled routing/geofile publication (`automaticPublication == true`) obeys kill switch
+    // and keeps reconciliation pending after a live bridge-loss switch failure.
     pubManager.fixtureSession.fixtureStatus = .connected
     pubManager.fixtureSession.bridgeLost = false
     pubManager.fixtureSession.providerState = "connected"
@@ -993,9 +995,10 @@ struct NativeControlChecks {
     guard pubManager.fixtureSession.stops == 0, pubManager.fixtureSession.starts == 0,
           pubManager.fixtureSession.fixtureStatus == .reasserting,
           (pubStore.routing.snapshot()["assignments"] as? [String: String])?[pubSubID] == nil,
-          !pubStore.runtimeReconciliationRequired else {
-      throw Failure(message: "automatic routing publication dropped kill switch or leaked assignment")
+          pubStore.runtimeReconciliationRequired else {
+      throw Failure(message: "automatic routing publication dropped kill switch or cleared reconciliation")
     }
+    try pubStore.finishRuntimeReconciliation()
 
     // 8. publishSubscription keeps runtimeReconciliationRequired pending when restoration fails
     // after mutating the provider/saved plan.
@@ -1045,7 +1048,7 @@ struct NativeControlChecks {
     try pubStore.finishRuntimeReconciliation()
 
     // 10. Scheduled refresh removing selected server on a healthy non-live (Xray TUN) kill-switch
-    // tunnel must propagate AutomationFailure.unsupportedPolicy instead of falling through to disconnect().
+    // tunnel must propagate RunnerTunnelError.protectedRestartForbidden instead of falling through to disconnect().
     defaults.set(try JSONSerialization.data(withJSONObject: ["xrayTunEnabled": true, "includeAllNetworks": true]),
       forKey: "ElarniTunnelSettingsV1")
     let xrayMessenger = ControlMessenger()
@@ -1065,13 +1068,13 @@ struct NativeControlChecks {
     pubValues["subscription.\(pubSubID).source"] = Data("socks://127.0.0.1:1081#Backup".utf8)
     do {
       _ = try await pubStore.refresh(id: pubSubID, interactive: false)
-      throw Failure(message: "scheduled refresh removing selected server on healthy Xray TUN kill-switch bypassed unsupportedPolicy")
-    } catch AutomationFailure.unsupportedPolicy {}
+      throw Failure(message: "scheduled refresh removing selected server on healthy Xray TUN kill-switch bypassed protectedRestartForbidden")
+    } catch RunnerTunnelError.protectedRestartForbidden {}
     guard pubManager.fixtureSession.stops == stopsBeforeXray, pubManager.fixtureSession.starts == startsBeforeXray,
           pubManager.fixtureSession.fixtureStatus == .connected,
           TunnelCommandCoordinator(defaults: defaults).intent == .connected,
           pubStore.selectedNodeID() == pubSelected, !pubStore.runtimeReconciliationRequired else {
-      throw Failure(message: "scheduled refresh disconnected healthy kill-switch tunnel on unsupportedPolicy")
+      throw Failure(message: "scheduled refresh disconnected healthy kill-switch tunnel on protectedRestartForbidden")
     }
 
     // 11. Live switchProvider returning restore_failed in performRoutingMutation keeps
@@ -1101,8 +1104,9 @@ struct NativeControlChecks {
     }
     try pubStore.finishRuntimeReconciliation()
 
-    // 12. Passive `state` poll must NOT tear down a kill-switch-blocking tunnel when
-    // runtimeReconciliationRequired is pending; explicit `disconnect` reconciles and clears it.
+    // 12. Passive `state` poll and non-connection queries (`subscriptionDeviceID`) must NOT tear
+    // down a kill-switch-blocking tunnel or run `restartStoppedCore` while runtimeReconciliationRequired
+    // is pending; explicit `disconnect` reconciles and clears it.
     defaults.set(try JSONSerialization.data(withJSONObject: ["xrayTunEnabled": false, "includeAllNetworks": true]),
       forKey: "ElarniTunnelSettingsV1")
     let ksMessenger = ControlMessenger()
@@ -1113,15 +1117,20 @@ struct NativeControlChecks {
     try pubStore.beginRoutingPublication()
     try pubStore.rollbackPublication(recoveringAfterInterruption: true)
     pubManager.fixtureSession.fixtureStatus = .reasserting
-    pubManager.fixtureSession.bridgeLost = true
+    pubManager.fixtureSession.bridgeLost = false
     pubManager.fixtureSession.providerState = "protectedFailure"
     let stopsBeforePoll = pubManager.fixtureSession.stops
+    let switchesBeforePoll = pubManager.fixtureSession.switches
     _ = try await ksMessenger.call("state")
+    _ = try? await ksMessenger.call("subscriptionDeviceID", arguments: ["id": pubSubID])
+    ksController.restartStoppedCore(pubManager)
+    for _ in 0..<5 { await Task.yield() }
     guard pubManager.fixtureSession.stops == stopsBeforePoll,
+          pubManager.fixtureSession.switches == switchesBeforePoll,
           pubManager.fixtureSession.fixtureStatus == .reasserting,
           TunnelCommandCoordinator(defaults: defaults).intent == .connected,
           pubStore.runtimeReconciliationRequired else {
-      throw Failure(message: "state poll tore down kill-switch-blocking tunnel during pending reconciliation")
+      throw Failure(message: "state/subscriptionDeviceID/restartStoppedCore tore down or restarted kill-switch tunnel during pending reconciliation")
     }
     _ = try await ksMessenger.call("disconnect")
     guard pubManager.fixtureSession.stops == stopsBeforePoll + 1,
@@ -1214,6 +1223,62 @@ struct NativeControlChecks {
           planAfterDelete != planWithProviderRoute,
           (pubStore.routing.snapshot()["assignments"] as? [String: String])?[pubSubID] == nil else {
       throw Failure(message: "deleteSubscription failed to synchronize shared provider routing")
+    }
+
+    // 15. Provider quarantine during refresh fallback propagates AutomationFailure.quarantine
+    // without calling disconnect() and keeps runtimeReconciliationRequired pending.
+    let quarantineMessenger = ControlMessenger()
+    let quarantineController = TunnelMethodChannel(messenger: quarantineMessenger, defaults: defaults, observesSystem: false,
+      makeSubscriptions: { pubStore }, loadPreferences: { [pubManager] })
+    defer { withExtendedLifetime(quarantineController) {} }
+    quarantineController.validateRefresh = { _ in }
+    _ = try await quarantineMessenger.call("state")
+    (pubManager.protocolConfiguration as! NETunnelProviderProtocol).providerConfiguration = ["planPayload": openSelectedPlan]
+    pubManager.fixtureSession.fixtureStatus = .connected
+    pubManager.fixtureSession.bridgeLost = false
+    pubManager.fixtureSession.switchBridgeLost = false
+    pubManager.fixtureSession.switchCode = "quarantined"
+    pubManager.fixtureSession.providerState = "quarantinedFailClosed"
+    let stopsBeforeQuarantine = pubManager.fixtureSession.stops
+    pubValues["subscription.\(pubSubID).source"] = Data("socks://127.0.0.1:1081#Backup".utf8)
+    do {
+      _ = try await pubStore.refresh(id: pubSubID, interactive: false)
+      throw Failure(message: "scheduled refresh bypassed quarantinedFailClosed provider")
+    } catch AutomationFailure.quarantine {}
+    pubManager.fixtureSession.switchCode = "switched"
+    pubManager.fixtureSession.providerState = "connected"
+    guard pubManager.fixtureSession.stops == stopsBeforeQuarantine,
+          pubStore.selectedNodeID() == pubSelected,
+          pubStore.runtimeReconciliationRequired else {
+      throw Failure(message: "quarantined refresh fallback stopped the provider or cleared reconciliation")
+    }
+    try pubStore.finishRuntimeReconciliation()
+
+    // 16. applyRefreshPlan: activeHealth throwing a keptPreviousPlan error (unsupportedPolicy)
+    // AFTER a live switch succeeded MUST roll back the provider instead of calling onRestored().
+    let backupRef = try pubStore.outboundRef(nodeID: pubBackup)
+    let backupPlan = try raceController.makePlan(secretRef: backupRef)
+    let backupContext = AutomationContext(
+      epoch: raceController.automation.epoch, intentRevision: 0,
+      nodeID: pubBackup, reference: backupRef, plan: backupPlan)
+    (pubManager.protocolConfiguration as! NETunnelProviderProtocol).providerConfiguration = ["planPayload": openSelectedPlan]
+    pubManager.fixtureSession.fixtureStatus = .connected
+    pubManager.fixtureSession.bridgeLost = false
+    pubManager.fixtureSession.switchBridgeLost = false
+    pubManager.fixtureSession.switchCode = "switched"
+    pubManager.fixtureSession.providerState = "connected"
+    let switchesBeforeHealthFail = pubManager.fixtureSession.switches
+    var restoredAfterHealthFail = false
+    do {
+      try await raceController.applyRefreshPlan(backupContext.plan, previous: openSelectedPlan,
+                                                selected: pubManager, health: backupContext, automatic: true,
+                                                onRestored: { restoredAfterHealthFail = true })
+      throw Failure(message: "applyRefreshPlan with failing activeHealth succeeded")
+    } catch AutomationFailure.unsupportedPolicy {}
+    let savedAfterHealthFail = (pubManager.protocolConfiguration as! NETunnelProviderProtocol).providerConfiguration?["planPayload"] as? Data
+    guard pubManager.fixtureSession.switches == switchesBeforeHealthFail + 2,
+          restoredAfterHealthFail, savedAfterHealthFail == openSelectedPlan else {
+      throw Failure(message: "applyRefreshPlan skipped rollback after live switch when activeHealth threw unsupportedPolicy")
     }
     print("PASS plan switches/refreshes handle bridge loss safely (kill switch preserved, refresh rollback, durable reconciliation)")
   }

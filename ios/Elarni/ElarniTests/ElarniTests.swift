@@ -1066,7 +1066,8 @@ final class ElarniTests: XCTestCase {
     XCTAssertTrue(IOSVPNController.keptPreviousPlan(AutomationFailure.unsupportedPolicy))
 
     // 2c. Failed state query during non-live automatic replacePlan (with kill switch OFF)
-    // preserves known bridgeLost and never assumes healthy when state query fails.
+    // aborts BEFORE consulting allowBridgeRestart() (even when budget remains) or disconnecting,
+    // and preserves CancellationError.
     try await model.saveSettings(noKillSwitch)
     let startsBefore2c = tunnel.session.starts
     let stopsBefore2c = tunnel.session.stops
@@ -1076,12 +1077,16 @@ final class ElarniTests: XCTestCase {
     try await model.vpn.refreshProvider()
     XCTAssertTrue(model.vpn.bridgeLost)
     tunnel.session.failStateQuery = true
+    var consultedBudget = false
     do {
-      try await model.vpn.replacePlan(nonLivePlan, settings: noKillSwitch, automatic: true, allowBridgeRestart: { false })
-      XCTFail("replacePlan forgot known bridgeLost when refreshProvider failed")
+      try await model.vpn.replacePlan(nonLivePlan, settings: noKillSwitch, automatic: true, allowBridgeRestart: {
+        consultedBudget = true; return true
+      })
+      XCTFail("replacePlan consumed budget or disconnected when refreshProvider failed")
     } catch {
       XCTAssertEqual(error as? IOSAppError, .bridgeLost)
     }
+    XCTAssertFalse(consultedBudget, "replacePlan consumed restart budget after failed state query")
     XCTAssertEqual(tunnel.session.starts, startsBefore2c)
     XCTAssertEqual(tunnel.session.stops, stopsBefore2c)
     tunnel.session.failStateQuery = false
@@ -1099,6 +1104,18 @@ final class ElarniTests: XCTestCase {
     tunnel.session.failStateQuery = false
     XCTAssertEqual(tunnel.session.starts, startsBefore2c)
     XCTAssertEqual(tunnel.session.stops, stopsBefore2c)
+
+    // 2d. Live switch followed by a keptPreviousPlan error (unsupportedPolicy) from activeHealth
+    // MUST roll back the provider (keptPreviousPlan shortcut applies only to refusals from replacePlan).
+    let switchesBefore2d = tunnel.session.switches
+    do {
+      try await model.replaceAutomatically(second)
+      XCTFail("replaceAutomatically with failing activeHealth succeeded")
+    } catch {
+      XCTAssertEqual(error as? AutomationFailure, .unsupportedPolicy)
+    }
+    XCTAssertEqual(tunnel.session.switches, switchesBefore2d + 2, "live switch was not rolled back after activeHealth refusal")
+    XCTAssertEqual(model.selectedID, first.id)
 
     // 3. Rollback preserves a path even when candidate spent the last automatic restart slot:
     // with kill switch off, pre-spend 1/2 slot, let candidate spend slot 2/2 and fail verification,
