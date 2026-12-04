@@ -28,7 +28,7 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
 - ShadowQUIC: a network change that moved the way to the server (another adapter, a new server
   address, IPv4 to IPv6) restarted the client and cut every download and call on it. Connections
   that still work now go on until they end, while new ones go through a client on the new path;
-  only connections whose adapter no longer reaches the server end at once.
+  on Windows, connections whose adapter no longer reaches the server end at once.
 - Android: with per-app routing set to only apps that are not installed, the app's own ShadowQUIC
   connection to the server could enter its own VPN. It now always goes outside it, as the app's
   other connections do.

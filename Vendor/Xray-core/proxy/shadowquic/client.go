@@ -68,8 +68,14 @@ type Client struct {
 	failedAt time.Time
 	// lookupFailedAt is when the path to the server could last not be read after a change.
 	lookupFailedAt time.Time
-	unwatch        func()
-	closed         bool
+	// replacing is true while a goroutine runs locateServer/start for a path move outside c.mu.
+	replacing bool
+	// starting is non-nil while a goroutine performs a cold start (current == nil) outside c.mu.
+	starting chan struct{}
+	// inFlight tracks active start/replace calls so Close waits for any started client to be stopped.
+	inFlight sync.WaitGroup
+	unwatch  func()
+	closed   bool
 	// moved is set when the sockets of the core may now take another path to the server. It stays set until
 	// a lookup read that path (Elarni).
 	moved atomic.Bool
@@ -82,8 +88,8 @@ type upstream struct {
 	login   *protocol.MemoryUser
 	server  netip.AddrPort // the address it connects to
 	binding binding
-	flows   int  // the flows that use it; under Client.mu
-	stopped bool // taken out of use, to be stopped by whoever did that; under Client.mu
+	flows   atomic.Int64 // the flows that use it; incremented under Client.mu, decremented atomically
+	stopped bool         // taken out of use, to be stopped by whoever did that; under Client.mu
 }
 
 // nativeClient is a running ShadowQUIC client, in this process or a child.
@@ -266,78 +272,217 @@ func (c *Client) upstream(ctx context.Context) (*upstream, error) {
 	return up, err
 }
 
-// pick is upstream under the lock; old is a client it took out of use, ended by itself or replaced while
-// no flow used it, for the caller to stop.
+// pick chooses or starts the client for a new flow. Lookups and client starts run outside c.mu so
+// other flows, release(), stopLost() and Close() never stall behind slow DNS or startup.
+// old is a client taken out of use (ended by itself or replaced while no flow used it) to stop.
 func (c *Client) pick(ctx context.Context) (up *upstream, old *upstream, err error) {
+	for {
+		c.mu.Lock()
+		if c.closed {
+			c.mu.Unlock()
+			return nil, nil, os.ErrClosed
+		}
+		c.watch()
+		cur := c.current
+		if cur != nil && cur.native.Running() {
+			// Elarni: after a lookup failed the move stays pending, and flows keep the client that runs
+			// without each waiting for another lookup until lookupRetry passed, or while one runs.
+			if !c.moved.Load() || c.replacing || time.Since(c.lookupFailedAt) < lookupRetry {
+				cur.flows.Add(1)
+				c.mu.Unlock()
+				return cur, nil, nil
+			}
+			c.replacing = true
+			c.moved.Store(false)
+			c.inFlight.Add(1)
+			c.mu.Unlock()
+			return c.replaceAfterMove(ctx, cur)
+		}
+		if cur != nil {
+			c.current = nil
+			if cur.flows.Load() > 0 && cur.native.Running() {
+				c.draining = append(c.draining, cur)
+			} else if c.forget(cur) {
+				old = cur
+			}
+		}
+		if c.failed != nil && time.Since(c.failedAt) < startRetry {
+			err = c.failed
+			c.mu.Unlock()
+			return nil, old, err
+		}
+		if wait := c.starting; wait != nil {
+			c.mu.Unlock()
+			if old != nil {
+				old.native.Stop()
+				old = nil
+			}
+			select {
+			case <-wait:
+				continue
+			case <-ctx.Done():
+				return nil, nil, ctx.Err()
+			}
+		}
+		wait := make(chan struct{})
+		c.starting = wait
+		c.moved.Store(false)
+		c.inFlight.Add(1)
+		c.mu.Unlock()
+		return c.startCold(ctx, wait, old)
+	}
+}
+
+// replaceAfterMove checks whether the server's path actually moved and starts a replacement client,
+// all outside c.mu so running flows, release(), and stopLost() are never blocked.
+func (c *Client) replaceAfterMove(ctx context.Context, cur *upstream) (up *upstream, old *upstream, err error) {
+	defer c.inFlight.Done()
+	// The client's socket follows the routes unless it is bound to an interface that is no longer the
+	// one to use, or the server's resolved address moved away from the one it connects to.
+	now, nowBound, locErr := locateServer(c, ctx)
+	if locErr != nil {
+		c.mu.Lock()
+		c.replacing = false
+		// An unreadable path keeps the client that runs; a later flow looks again (Elarni).
+		c.moved.Store(true)
+		c.lookupFailedAt = time.Now()
+		if c.closed {
+			c.mu.Unlock()
+			return nil, nil, os.ErrClosed
+		}
+		if active := c.current; active != nil && active.native.Running() {
+			active.flows.Add(1)
+			c.mu.Unlock()
+			return active, nil, nil
+		}
+		c.mu.Unlock()
+		return c.pick(ctx)
+	}
+	if nowBound == cur.binding && c.keepsServer(ctx, cur.server, now) {
+		c.mu.Lock()
+		c.replacing = false
+		if c.closed {
+			c.mu.Unlock()
+			return nil, nil, os.ErrClosed
+		}
+		if active := c.current; active != nil && active.native.Running() {
+			active.flows.Add(1)
+			c.mu.Unlock()
+			return active, nil, nil
+		}
+		c.mu.Unlock()
+		return c.pick(ctx)
+	}
+	// Elarni: the old client is not stopped, which cut every flow on it; see release and stopLost.
+	errors.LogInfo(ctx, "the path to the ShadowQUIC server moved; new flows go to a new client, the old one carries its ", cur.flows.Load(), " flows to their end")
+	next, startErr := c.start(now, nowBound)
 	c.mu.Lock()
-	defer c.mu.Unlock()
+	c.replacing = false
 	if c.closed {
+		c.mu.Unlock()
+		if next != nil {
+			next.native.Stop()
+		}
 		return nil, nil, os.ErrClosed
 	}
-	c.watch()
-	var server netip.AddrPort
-	var bound binding
-	located := false
-	if up := c.current; up != nil && up.native.Running() {
-		// Elarni: after a lookup failed the move stays pending, and flows keep the client that runs without
-		// each waiting for another lookup until lookupRetry passed.
-		if !c.moved.Load() || time.Since(c.lookupFailedAt) < lookupRetry {
-			up.flows++
-			return up, nil, nil
+	if startErr != nil {
+		c.failed, c.failedAt = startErr, time.Now()
+		if previous := c.current; previous != nil {
+			c.current = nil
+			if previous.flows.Load() > 0 && previous.native.Running() {
+				c.draining = append(c.draining, previous)
+			} else if c.forget(previous) {
+				old = previous
+			}
 		}
-		c.moved.Store(false)
-		// The client's socket follows the routes unless it is bound to an interface that is no longer the
-		// one to use, and it keeps the server address it was given.
-		now, nowBound, err := locateServer(c, ctx)
-		if err != nil {
-			// An unreadable path keeps the client that runs; a later flow looks again (Elarni).
-			c.moved.Store(true)
-			c.lookupFailedAt = time.Now()
-			up.flows++
-			return up, nil, nil
-		}
-		if now == up.server && nowBound == up.binding {
-			up.flows++
-			return up, nil, nil
-		}
-		server, bound, located = now, nowBound, true
-		// Elarni: the old client is not stopped, which cut every flow on it; see release and stopLost.
-		errors.LogInfo(ctx, "the path to the ShadowQUIC server moved; new flows go to a new client, the old one carries its ", up.flows, " flows to their end")
+		c.mu.Unlock()
+		return nil, old, startErr
 	}
 	if previous := c.current; previous != nil {
 		c.current = nil
-		if previous.flows > 0 && previous.native.Running() {
+		if previous.flows.Load() > 0 && previous.native.Running() {
 			c.draining = append(c.draining, previous)
 		} else if c.forget(previous) {
 			old = previous
 		}
 	}
-	if c.failed != nil && time.Since(c.failedAt) < startRetry {
-		return nil, old, c.failed
-	}
-	if !located {
-		c.moved.Store(false)
-		if server, bound, err = locateServer(c, ctx); err != nil {
-			err = errors.New("failed to resolve the ShadowQUIC server").Base(err)
+	next.flows.Store(1)
+	c.failed, c.current = nil, next
+	c.mu.Unlock()
+	return next, old, nil
+}
+
+// startCold performs an initial (or post-stop) lookup and client start outside c.mu.
+func (c *Client) startCold(ctx context.Context, wait chan struct{}, old *upstream) (*upstream, *upstream, error) {
+	defer func() {
+		c.mu.Lock()
+		if c.starting == wait {
+			c.starting = nil
 		}
+		c.mu.Unlock()
+		close(wait)
+		c.inFlight.Done()
+	}()
+	server, bound, err := locateServer(c, ctx)
+	if err != nil {
+		err = errors.New("failed to resolve the ShadowQUIC server").Base(err)
 	}
+	var up *upstream
 	if err == nil {
 		up, err = c.start(server, bound)
 	}
+	c.mu.Lock()
+	if c.closed {
+		c.mu.Unlock()
+		if up != nil {
+			up.native.Stop()
+		}
+		return nil, old, os.ErrClosed
+	}
 	if err != nil {
 		c.failed, c.failedAt = err, time.Now()
+		c.mu.Unlock()
 		return nil, old, err
 	}
-	up.flows = 1
+	up.flows.Store(1)
 	c.failed, c.current = nil, up
+	c.mu.Unlock()
 	return up, old, nil
+}
+
+// keepsServer reports whether the running client's server address is still valid after a change:
+// identical, or still among the domain's resolved records of the same family (avoiding churn on
+// round-robin DNS records).
+func (c *Client) keepsServer(ctx context.Context, current, next netip.AddrPort) bool {
+	if current == next {
+		return true
+	}
+	if current.Port() != next.Port() || current.Addr().Is6() != next.Addr().Is6() {
+		return false
+	}
+	addr := c.config.Address.AsAddress()
+	if !addr.Family().IsDomain() {
+		return false
+	}
+	ips, err := lookupServerAddrs(context.WithoutCancel(ctx), addr.Domain())
+	if err != nil {
+		return false
+	}
+	for _, ip := range ips {
+		if ip.Unmap() == current.Addr() {
+			return true
+		}
+	}
+	return false
 }
 
 // release gives back the client a flow used. A client a change replaced stops with its last flow.
 func (c *Client) release(up *upstream) {
+	if up.flows.Add(-1) > 0 {
+		return
+	}
 	c.mu.Lock()
-	up.flows--
-	last := up.flows == 0 && up != c.current && c.forget(up)
+	last := up.flows.Load() == 0 && up != c.current && c.forget(up)
 	c.mu.Unlock()
 	if last {
 		up.native.Stop()
@@ -509,11 +654,13 @@ func (c *Client) Close() error {
 		unwatch()
 	}
 	// A client program may take programStopTimeout to end; they end side by side.
+	// Also wait for any in-flight start/replace to notice c.closed and stop its client.
 	var stopping sync.WaitGroup
 	for _, up := range all {
 		stopping.Go(up.native.Stop)
 	}
 	stopping.Wait()
+	c.inFlight.Wait()
 	return nil
 }
 
@@ -522,6 +669,12 @@ var startClient = startNative
 
 // locateServer reads the path to the server; tests stand in for a network change.
 var locateServer = (*Client).locate
+
+// lookupServerAddrs resolves all IPs for a domain server so round-robin DNS rotation does not
+// needlessly replace a running client whose address is still in the record set.
+var lookupServerAddrs = func(ctx context.Context, host string) ([]netip.Addr, error) {
+	return xnet.DefaultResolver.LookupNetIP(ctx, "ip", host)
+}
 
 // protectSocketPath names the protect server the client asks to protect its sockets (protect.go), or ""
 // where its sockets need no protection (Elarni). Every client gets it, also one that replaces another.
