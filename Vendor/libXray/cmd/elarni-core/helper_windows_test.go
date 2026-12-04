@@ -171,7 +171,7 @@ func TestWindowsHelperHoldsThePinnedShadowQUICClient(t *testing.T) {
 	t.Cleanup(func() { shadowquicSHA256 = "" })
 	shadowquicSHA256 = pinned
 	files := windowsHelperFiles(executable, digest)
-	if len(files) != 3 || files[2] != (helperFile{shadowquicProgram, client, pinned}) {
+	if len(files) != 3 || files[2] != (helperFile{name: shadowquicProgram, source: client, digest: pinned}) {
 		t.Fatalf("installs %v", files)
 	}
 	files[1].digest = wintun // The real one is the pinned Wintun build's.
@@ -193,5 +193,21 @@ func TestWindowsHelperHoldsThePinnedShadowQUICClient(t *testing.T) {
 	}
 	if err := installHelper(root, digest, files); err == nil || windowsHelperInstalled(directory) {
 		t.Fatalf("a client that differs from the pinned build was installed (%v)", err)
+	}
+}
+
+func TestOpenRunningWindowsImageMatchesLiveExecutable(t *testing.T) {
+	image, path, err := openRunningWindowsImage()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer image.Close()
+	fromHandle, err := readerDigest(image)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fromPath, err := fileDigest(path)
+	if err != nil || fromHandle != fromPath {
+		t.Fatalf("open image digest %s vs path digest %s (%v)", fromHandle, fromPath, err)
 	}
 }

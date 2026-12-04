@@ -127,7 +127,7 @@ func installLinuxHelper() error {
 	if !linuxTrusted(linuxHelperRoot) {
 		return errors.New("helper_root_untrusted")
 	}
-	files := []helperFile{{"elarni-core", "/proc/self/exe", digest}}
+	files := []helperFile{{name: "elarni-core", source: "/proc/self/exe", digest: digest}}
 	if shadowquicSHA256 != "" {
 		// The client is read from the folder this image was started from, which its user
 		// may be able to write; the copy is kept only when it is the one built with this core.
@@ -135,7 +135,7 @@ func installLinuxHelper() error {
 		if err != nil {
 			return err
 		}
-		files = append(files, helperFile{shadowquicProgram, filepath.Join(filepath.Dir(executable), shadowquicProgram), shadowquicSHA256})
+		files = append(files, helperFile{name: shadowquicProgram, source: filepath.Join(filepath.Dir(executable), shadowquicProgram), digest: shadowquicSHA256})
 	}
 	return installHelper(linuxHelperRoot, digest, files)
 }

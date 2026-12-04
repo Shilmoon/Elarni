@@ -148,6 +148,25 @@ func TestWindowsElevationOwnsLocalResources(t *testing.T) {
 		"geodata downloader":    func(c map[string]any) { c["geodata"] = map[string]any{"assets": []any{}} },
 		"non-loopback listener": func(c map[string]any) { c["inbounds"].([]any)[1].(map[string]any)["listen"] = "0.0.0.0" },
 		"inbound server":        func(c map[string]any) { c["inbounds"].([]any)[1].(map[string]any)["protocol"] = "vless" },
+		"dns script":            func(c map[string]any) { c["dns"] = map[string]any{"script": "probe.lua"} },
+		"case-folded routing script": func(c map[string]any) {
+			c["routing"] = map[string]any{"Script": "probe.lua"}
+		},
+		"unicode-folded finalmask script": func(c map[string]any) {
+			c["outbounds"].([]any)[0].(map[string]any)["streamSettings"] = map[string]any{
+				"finalmask": map[string]any{"udp": []any{map[string]any{"type": "noise", "settings": map[string]any{"ſcript": "probe.lua"}}}}}
+		},
+		"top-level reverse": func(c map[string]any) { c["reverse"] = map[string]any{"bridges": []any{}} },
+		"vless settings reverse": func(c map[string]any) {
+			c["outbounds"].([]any)[0].(map[string]any)["settings"] = map[string]any{"reverse": map[string]any{"tag": "rev"}}
+		},
+		"case-folded vless reverse": func(c map[string]any) {
+			c["outbounds"].([]any)[0].(map[string]any)["settings"] = map[string]any{"Reverse": map[string]any{"tag": "rev"}}
+		},
+		"vless vnext user reverse": func(c map[string]any) {
+			c["outbounds"].([]any)[0].(map[string]any)["settings"] = map[string]any{
+				"vnext": []any{map[string]any{"address": "127.0.0.1", "port": float64(443), "users": []any{map[string]any{"id": "00000000-0000-4000-8000-000000000001", "reverse": map[string]any{"tag": "rev"}}}}}}
+		},
 	} {
 		t.Run(name, func(t *testing.T) {
 			c := fixture()

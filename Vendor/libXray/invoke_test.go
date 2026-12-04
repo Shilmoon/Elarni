@@ -597,3 +597,27 @@ func TestProfileHostMappingsUsesAssetDirectory(t *testing.T) {
 		t.Fatalf("unexpected plain mapping: %#v", plainResp.Data)
 	}
 }
+
+func TestInvokeRecoversFromPanicWithStructuredError(t *testing.T) {
+	previous := invokeRequestDispatch
+	invokeRequestDispatch = func(LibXrayInvokeRequest) string {
+		panic("boom")
+	}
+	t.Cleanup(func() { invokeRequestDispatch = previous })
+
+	for name, got := range map[string]string{
+		"Invoke":        Invoke(`{"apiVersion":1,"method":"xrayVersion"}`),
+		"InvokeRequest": InvokeRequest(LibXrayInvokeRequest{APIVersion: 1, Method: LibXrayMethodXrayVersion}),
+	} {
+		if got != internalErrorResponse {
+			t.Fatalf("%s returned %q, want %q", name, got, internalErrorResponse)
+		}
+		var decoded invokeResponse
+		if err := json.Unmarshal([]byte(got), &decoded); err != nil {
+			t.Fatalf("%s invalid JSON %q: %v", name, got, err)
+		}
+		if decoded.Success || decoded.Data != nil || decoded.Err != "internal_error" {
+			t.Fatalf("%s decoded %+v, want structured internal_error", name, decoded)
+		}
+	}
+}

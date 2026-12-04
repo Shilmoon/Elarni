@@ -5,16 +5,21 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"net/netip"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"regexp"
 	"strconv"
+	"strings"
 	"sync"
 	"syscall"
 	"time"
@@ -371,30 +376,92 @@ func startLinuxProbeServer(parent context.Context, uid int, executable string, m
 	return func() { cancel(); listener.Close(); workers.Wait(); _ = os.Remove(path); lock.Close() }, nil
 }
 
-func linuxProbeConfig(raw string) (string, error) {
+// linuxProbeProxyProtocols are the remote proxy protocols allowed as the primary outbound
+// of a root-marked Linux probe. Local direct-exit and sink protocols ("freedom", "blackhole",
+// "dns", "loopback") cannot be the primary outbound of a server probe.
+var linuxProbeProxyProtocols = map[string]bool{
+	"vless": true, "vmess": true, "shadowsocks": true, "trojan": true,
+	"socks": true, "http": true, "hysteria": true, "tuic": true,
+	"shadowquic": true, "wireguard": true, "amneziawg": true,
+}
+
+func randomProbeSecret() (string, error) {
+	var raw [16]byte
+	if _, err := rand.Read(raw[:]); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(raw[:]), nil
+}
+
+func linuxProbeConfig(raw, proxyURL string) (string, string, error) {
 	if len(raw) > 8*1024*1024 {
-		return "", errors.New("invalid_configuration")
+		return "", "", errors.New("invalid_configuration")
+	}
+	parsedProxy, err := url.Parse(proxyURL)
+	if err != nil || proxyURL == "" || parsedProxy.Opaque != "" || parsedProxy.Path != "" || parsedProxy.RawQuery != "" || parsedProxy.Fragment != "" {
+		return "", "", errors.New("invalid_configuration")
+	}
+	scheme := strings.ToLower(parsedProxy.Scheme)
+	var wantProtocol string
+	switch scheme {
+	case "socks5", "socks5h":
+		wantProtocol = "socks"
+	case "http":
+		wantProtocol = "http"
+	default:
+		return "", "", errors.New("invalid_configuration")
+	}
+	proxyHost, proxyPortText, err := net.SplitHostPort(parsedProxy.Host)
+	if err != nil || proxyHost != "127.0.0.1" {
+		return "", "", errors.New("invalid_configuration")
+	}
+	proxyPort, err := strconv.Atoi(proxyPortText)
+	if err != nil || proxyPort < 1024 || proxyPort > 65535 {
+		return "", "", errors.New("invalid_configuration")
 	}
 	var config map[string]any
 	if json.Unmarshal([]byte(raw), &config) != nil {
-		return "", errors.New("invalid_configuration")
+		return "", "", errors.New("invalid_configuration")
+	}
+	outbounds, ok := config["outbounds"].([]any)
+	if !ok || len(outbounds) == 0 {
+		return "", "", errors.New("invalid_configuration")
+	}
+	primary, ok := outbounds[0].(map[string]any)
+	if !ok {
+		return "", "", errors.New("invalid_configuration")
+	}
+	primaryProtocol, _ := primary["protocol"].(string)
+	if !linuxProbeProxyProtocols[primaryProtocol] {
+		return "", "", errors.New("invalid_configuration")
 	}
 	inbounds, ok := config["inbounds"].([]any)
 	if !ok || len(inbounds) < 1 || len(inbounds) > 2 {
-		return "", errors.New("invalid_configuration")
+		return "", "", errors.New("invalid_configuration")
 	}
 	hasSOCKS := false
+	matchedProxy := false
 	for _, entry := range inbounds {
 		inbound, ok := entry.(map[string]any)
 		if !ok || inbound["listen"] != "127.0.0.1" || (inbound["protocol"] != "socks" && inbound["protocol"] != "http") {
-			return "", errors.New("invalid_configuration")
+			return "", "", errors.New("invalid_configuration")
+		}
+		port, ok := inbound["port"].(float64)
+		if !ok || port != float64(int(port)) || port < 1024 || port > 65535 {
+			return "", "", errors.New("invalid_configuration")
+		}
+		if inbound["protocol"] == wantProtocol && int(port) == proxyPort {
+			matchedProxy = true
 		}
 		hasSOCKS = hasSOCKS || inbound["protocol"] == "socks"
+	}
+	if !matchedProxy {
+		return "", "", errors.New("invalid_configuration")
 	}
 	// The shared VPN validator requires SOCKS. Supply a validation-only inlet
 	// for an HTTP-only probe and remove it before starting the probe runtime.
 	if !hasSOCKS {
-		port := 1
+		port := 1024
 		if inbounds[0].(map[string]any)["port"] == float64(port) {
 			port++
 		}
@@ -404,27 +471,57 @@ func linuxProbeConfig(raw string) (string, error) {
 	source, _ := json.Marshal(config)
 	validated, err := share.WindowsTunnelConfig(source, "rvprobe")
 	if err != nil {
-		return "", err
+		return "", "", err
 	}
 	if json.Unmarshal(validated, &config) != nil {
-		return "", errors.New("invalid_configuration")
+		return "", "", errors.New("invalid_configuration")
+	}
+	user, err := randomProbeSecret()
+	if err != nil {
+		return "", "", err
+	}
+	pass, err := randomProbeSecret()
+	if err != nil {
+		return "", "", err
 	}
 	owned := config["inbounds"].([]any)
 	kept := []any{}
 	for _, entry := range owned[1:] {
-		if hasSOCKS || entry.(map[string]any)["protocol"] != "socks" {
-			kept = append(kept, entry)
+		inbound := entry.(map[string]any)
+		port, _ := inbound["port"].(float64)
+		if inbound["protocol"] != wantProtocol || int(port) != proxyPort {
+			continue
 		}
+		// Helper-generated per-request credentials keep the marked probe listener
+		// private to this child process so same-UID callers cannot hijack it.
+		settings, _ := inbound["settings"].(map[string]any)
+		if settings == nil {
+			settings = map[string]any{}
+			inbound["settings"] = settings
+		}
+		settings["accounts"] = []any{map[string]any{"user": user, "pass": pass}}
+		if inbound["protocol"] == "socks" {
+			settings["auth"] = "password"
+			settings["udp"] = true
+		}
+		kept = append(kept, inbound)
+	}
+	if len(kept) != 1 {
+		return "", "", errors.New("invalid_configuration")
 	}
 	config["inbounds"] = kept
 	// No TUN or global DNS interception exists in a probe process.
-	outbounds := config["outbounds"].([]any)
+	outbounds = config["outbounds"].([]any)
 	config["outbounds"] = outbounds[:len(outbounds)-1]
 	routing := config["routing"].(map[string]any)
 	rules := routing["rules"].([]any)
 	routing["rules"] = rules[1:]
 	result, err := json.Marshal(config)
-	return string(result), err
+	if err != nil {
+		return "", "", err
+	}
+	rewrittenProxy := fmt.Sprintf("%s://%s:%s@127.0.0.1:%d", scheme, user, pass, proxyPort)
+	return string(result), rewrittenProxy, nil
 }
 func linuxProbeChild(ctx context.Context, input io.Reader, output io.Writer) int {
 	request, err := readLinuxProbe(input)
@@ -442,7 +539,7 @@ func linuxProbeChild(ctx context.Context, input io.Reader, output io.Writer) int
 		if decodeLinuxJSON(request.Payload, &payload) != nil || payload.PacketPath || payload.OperationID != "" {
 			return 1
 		}
-		payload.ConfigJSON, err = linuxProbeConfig(payload.ConfigJSON)
+		payload.ConfigJSON, payload.Proxy, err = linuxProbeConfig(payload.ConfigJSON, payload.Proxy)
 		if err != nil {
 			return 1
 		}

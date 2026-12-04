@@ -29,11 +29,19 @@ type invokeResponse struct {
 }
 
 const (
-	maxInvokeJSONSizeMiB = 16
-	maxInvokeJSONBytes   = maxInvokeJSONSizeMiB * 1024 * 1024
+	maxInvokeJSONSizeMiB  = 16
+	maxInvokeJSONBytes    = maxInvokeJSONSizeMiB * 1024 * 1024
+	internalErrorResponse = `{"success":false,"data":null,"error":"internal_error"}`
 )
 
-func Invoke(requestJSON string) string {
+var invokeRequestDispatch = invokeRequest
+
+func Invoke(requestJSON string) (response string) {
+	defer func() {
+		if recover() != nil {
+			response = internalErrorResponse
+		}
+	}()
 	if len(requestJSON) > maxInvokeJSONBytes {
 		return encodeInvokeResponse(nil, errors.New(invokeJSONSizeLimitMessage("request")))
 	}
@@ -45,7 +53,16 @@ func Invoke(requestJSON string) string {
 }
 
 // InvokeRequest runs a request its caller parsed, within Invoke's size limit.
-func InvokeRequest(request LibXrayInvokeRequest) string {
+func InvokeRequest(request LibXrayInvokeRequest) (response string) {
+	defer func() {
+		if recover() != nil {
+			response = internalErrorResponse
+		}
+	}()
+	return invokeRequestDispatch(request)
+}
+
+func invokeRequest(request LibXrayInvokeRequest) string {
 	if err := validateAPIVersion(request.APIVersion); err != nil {
 		return encodeInvokeResponse(nil, err)
 	}

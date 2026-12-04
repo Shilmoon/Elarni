@@ -279,7 +279,11 @@ func localName(host string) bool {
 // traffic (Apple, the desktop TUN), that answers with FakeDNS placeholders, which a fetch
 // refuses as private; the name is then looked up over TLS, through that VPN. Without an
 // answer there the placeholder stays: approved, it still connects through the VPN.
+// Local names (.local and single-label hostnames) never leave the local network.
 func systemLookup(ctx context.Context, network, host string) ([]netip.Addr, error) {
+	if localName(host) {
+		return localLookup(ctx, network, host)
+	}
 	addresses, err := net.DefaultResolver.LookupNetIP(ctx, network, host)
 	if err != nil || !slices.ContainsFunc(addresses, fakeDNSAddress) {
 		return addresses, err
