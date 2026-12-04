@@ -227,6 +227,31 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
 
 ### Fixed
 
+- Windows and Linux updater: stage Windows updates inside a protected admin-only `.updates`
+  directory (`SYSTEM`/`Administrators` DACL, no `BUILTIN\Users` access), resolve source paths
+  strictly relative to retained non-reparse directory handles (`NtCreateFile` on Windows,
+  `O_DIRECTORY|O_NOFOLLOW` + `openat(..., O_NONBLOCK)` on Linux) while impersonating the verified
+  calling process token on both service and UAC paths, preserve staged packages on `elevation_denied`
+  and transient fetch errors, serialize silent startup install admission with Connect, route update
+  feed checks through the active local proxy listener across redirects with bounded total deadlines,
+  and match `--hidden` entries in `linux/install-desktop`.
+- Windows WFP, guard ownership, and `ElarniVPN` service: scope WFP program permit filters to
+  `SYSTEM` and elevated `Administrators` via `FWPM_CONDITION_ALE_USER_ID`, place guard coordination
+  files inside an admin-only `.guard` subdirectory with bounded lock waits, treat unreadable or
+  corrupt fallback guard owner markers as indeterminate and retain them until cleanup succeeds,
+  propagate guard marker write errors before committing WFP transactions, dispatch service clients
+  on a bounded worker pool with per-SID VPN and global update caps (omitting `PROCESS_TERMINATE`
+  from update handles, propagating `vpn_service_busy` without UAC fallback, and binding limiter
+  rollbacks to per-reservation tokens), cancel connection-move passes on tunnel stop, and ignore
+  `ELARNI_DIAGNOSTICS_DIR` when running elevated.
+- Desktop app, system proxy, and Linux runner: ignore `WM_COPYDATA` when headless and require
+  localized confirmation for external connect links; bypass the 30 s proxy-restore throttle on
+  explicit teardown, bound hung Linux proxy subprocesses, persist per-backend GNOME/KDE restore and
+  reload progress across partial failures, and run VPN teardown in `DesktopProxy.dispose`
+  independently of a hung proxy-release queue; fix Wi-Fi busy handling, hidden-node backup
+  restoration, empty/nested `dialerProxy` checks, editor mounted/busy guards, `UseChunkFiles` string
+  serialization, domain FFI disposal, geodata 64-bit varint bounds, headless Linux sleep/route
+  watchers, and cancellable Linux application listing.
 - iOS: automatic recovery now builds the replacement plan first and recovers a kill-switch-protected
   tunnel (`Include all networks`) via live in-provider switch instead of disconnecting and dropping
   On Demand, while keeping full restart recovery for wedged providers when the kill switch is off.
