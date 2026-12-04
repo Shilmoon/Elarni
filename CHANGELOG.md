@@ -7,8 +7,8 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
 ### Changed
 
 - For contributors: release preparation reviews local branches and commits that never reached
-  `main` or GitHub beside the open pull requests, and a handoff says when work exists only as a
-  local commit.
+  `main` or GitHub beside the open pull requests, and AI-only agent configuration files
+  (`AGENTS.md`, `CLAUDE.md`, `.claude/settings.json`) are no longer tracked in the repository.
 - For contributors: the Go checks (`scripts/check-tests go` and `race`) build with `-trimpath`, so
   a new git worktree reuses the Go packages another worktree compiled instead of compiling all of
   `Vendor/` again. Go's build cache keyed each package on its directory before.

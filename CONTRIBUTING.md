@@ -44,8 +44,7 @@ fixtures and must inject short timeouts instead of sleeping.
 
 ## AI tools
 
-AI help is fine, and [AGENTS.md](AGENTS.md) gives coding agents the project's
-commands. You answer for what you submit:
+AI help is fine. You answer for what you submit:
 
 - Name the tool in the pull request and say what it did.
 - Understand every line and be able to explain it without the tool.
