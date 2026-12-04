@@ -126,6 +126,30 @@ class RoutingPathTest {
         assertFalse(extSite.network)
     }
 
+    @Test fun editorViewAndChipMeaningKeepSameTextSiteAndIpRulesSeparate() {
+        val draft = RoutingDraft.load(JSONObject("""{"RouteOrder":"block-direct-proxy","DirectSites":["192.0.2.1"],"ProxyIp":["192.0.2.1"]}"""))
+        val sameTextOverview = RoutingExplain.overview(JSONObject("""{
+            "schemaVersion": 1,
+            "groups": [
+              {"action": "direct", "rules": [{"text": "192.0.2.1", "field": "sites", "label": {"kind": "raw", "value": "192.0.2.1"}, "list": null, "inverted": false, "plain": true}]},
+              {"action": "proxy", "rules": [{"text": "192.0.2.1", "field": "ips", "label": {"kind": "raw", "value": "192.0.2.1"}, "list": null, "inverted": false, "plain": false}]}
+            ],
+            "managed": [], "proxyFallback": true, "domainStrategy": "IPIfNonMatch", "networkNote": "IPIfNonMatch",
+            "dns": {"resolvers": [], "second": null, "hosts": [], "fakeDns": false}, "overlaps": []
+        }"""))
+        val labels = mutableMapOf<Pair<String, String>, PathRule>()
+        sameTextOverview.groups.forEach { group -> group.rules.forEach { labels[it.field to it.text] = it } }
+        val directView = RoutingExplain.editorView(PathAction.Direct, "192.0.2.1", draft, labels)
+        val proxyView = RoutingExplain.editorView(PathAction.Proxy, "192.0.2.1", draft, labels)
+        assertEquals("sites", directView?.field); assertEquals(true, directView?.plain)
+        assertEquals("ips", proxyView?.field); assertEquals(false, proxyView?.plain)
+        val described = RoutingExplain.meaning(JSONObject("""{"form": "address", "address": "192.0.2.1", "valid": true}"""))
+        val directMeaning = RoutingExplain.chipMeaning("192.0.2.1", directView, described)!!
+        assertEquals("plain", directMeaning.form); assertEquals("domain:192.0.2.1", directMeaning.suggestion)
+        val proxyMeaning = RoutingExplain.chipMeaning("192.0.2.1", proxyView, described)!!
+        assertEquals("address", proxyMeaning.form); assertNull(proxyMeaning.suggestion)
+    }
+
     @Test fun requestsCarryTheProfileFilesAndRoutesTheLibraryReads() {
         val files = obj("sites" to "/a/geosite.original.dat")
         val check = RoutingExplain.checkRequest(null, files, "example.org", null)

@@ -152,6 +152,16 @@ object RoutingExplain {
     fun listsRequest(files: JSONObject) = obj("files" to files)
     fun entriesRequest(files: JSONObject, rule: String, limit: Int = 4) = obj("files" to files, "rule" to rule, "limit" to limit)
 
+    /** Resolves a draft rule's cached overview view by its stored field ("sites" vs "ips"), so identical text in a
+     *  site field and an IP field never overwrite each other. */
+    fun editorView(action: PathAction, rule: String, draft: RoutingDraft, labels: Map<Pair<String, String>, PathRule>): PathRule? =
+        labels[draft.field(action, rule) to rule]
+
+    /** Effective chip-sheet meaning: a plain rule stored in a site field (including IP-shaped text) always describes a
+     *  substring site match rather than letting text-only routingDescribe classify it as an IP address. */
+    fun chipMeaning(rule: String, view: PathRule?, described: PathMeaning?): PathMeaning? =
+        if (view?.plain == true) PathMeaning("plain", rule, suggestion = "domain:$rule") else described
+
     // The lists of a profile's files, by request: the add sheet reads them each time it opens.
     private val listCache = object : LinkedHashMap<String, PathLists>(4, 0.75f, true) {
         override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, PathLists>) = size > 4

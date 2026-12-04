@@ -219,8 +219,8 @@ internal fun changeText(change: RoutingChange, name: (String) -> String): String
     }
     val udp = catalog.nodeOrNull(catalog.selected)?.let(::serverCarriesUdp) ?: true
 
-    // The draft's overview, read off the main thread once typing settles; the names of rules seen stay for the change list.
-    val labels = remember { mutableStateMapOf<String, PathRule>() }
+    // The draft's overview, read off the main thread once typing settles; keyed by (field, rule) so site and IP rules with identical text stay distinct.
+    val labels = remember { mutableStateMapOf<Pair<String, String>, PathRule>() }
     val overviewKey = listOf(composedText, draftFiles.toString(), udp)
     var read by remember { mutableStateOf<Pair<Any?, PathOverview?>?>(null) }
     var lastGood by remember { mutableStateOf<PathOverview?>(null) }
@@ -233,14 +233,14 @@ internal fun changeText(change: RoutingChange, name: (String) -> String): String
         read = overviewKey to value
         if (value != null) {
             lastGood = value
-            value.groups.forEach { group -> group.rules.forEach { labels[it.text] = it } }
-            value.dns.second?.sites?.forEach { labels[it.text] = it }
+            value.groups.forEach { group -> group.rules.forEach { labels[it.field to it.text] = it } }
+            value.dns.second?.sites?.forEach { labels[it.field to it.text] = it }
         }
     }
     val current = read?.takeIf { it.first == overviewKey }
     val unreadable = current != null && current.second == null
     val overview = if (unreadable) null else current?.second ?: lastGood
-    fun nameOf(rule: String) = if (isLink(rule)) listName(rule) else labels[rule]?.let(::ruleName) ?: rule
+    fun nameOf(rule: String) = if (isLink(rule)) listName(rule) else (labels["sites" to rule] ?: labels["ips" to rule])?.let(::ruleName) ?: rule
 
     // A saved profile's switch saves itself onto the stored profile; the rest waits for Save, as in the earlier editor.
     var flippedKeys by rememberSaveable { mutableStateOf(emptyList<String>()) }
@@ -318,7 +318,7 @@ internal fun changeText(change: RoutingChange, name: (String) -> String): String
         // A rule moved or removed elsewhere (an undo) closes its sheet.
         if (rule !in draft.rules(action)) { LaunchedEffect(Unit) { chip = null }; return@let }
         ModalBottomSheet({ chip = null }, Modifier.testTag("routing-chip-sheet")) {
-            ChipSheet(action, rule, labels[rule], overview?.overlaps?.get(action to rule), draftFiles, busy, ::nameOf,
+            ChipSheet(action, rule, RoutingExplain.editorView(action, rule, draft, labels), overview?.overlaps?.get(action to rule), draftFiles, busy, ::nameOf,
                 { to -> update(RoutingDraft.decode(encoded).move(action, to, rule)); chip = listOf(to.name, rule) },
                 { next -> update(RoutingDraft.decode(encoded).replace(action, rule, next)); chip = null },
                 { update(RoutingDraft.decode(encoded).remove(action, rule)); chip = null })
@@ -366,7 +366,7 @@ internal fun changeText(change: RoutingChange, name: (String) -> String): String
 }
 
 /** The Rules tab: a check of a site, the groups in the order they are checked, the downloaded lists and what no rule takes. */
-@Composable private fun RulesTab(draft: RoutingDraft, overview: PathOverview?, labels: Map<String, PathRule>, unreadable: Boolean, profileText: String, files: JSONObject,
+@Composable private fun RulesTab(draft: RoutingDraft, overview: PathOverview?, labels: Map<Pair<String, String>, PathRule>, unreadable: Boolean, profileText: String, files: JSONObject,
     busy: Boolean, nameOf: (String) -> String, update: (RoutingDraft) -> Unit, fallback: (RoutingDraft) -> Unit, add: (PathAction) -> Unit,
     open: (PathAction, String) -> Unit, asText: (PathAction) -> Unit) {
     var showAll by rememberSaveable { mutableStateOf(emptyList<String>()) }
@@ -376,7 +376,7 @@ internal fun changeText(change: RoutingChange, name: (String) -> String): String
         item(key = "hint") { Subtle(tr(R.string.routing_lanes_hint)) }
         items(order, key = { "group:${it.name}" }) { action ->
             val rules = draft.rules(action)
-            val (named, singles) = rules.partition { labels[it]?.listKind != null }
+            val (named, singles) = rules.partition { RoutingExplain.editorView(action, it, draft, labels)?.listKind != null }
             val collapse = singles.size > SHOWN_SINGLES && action.name !in showAll
             var menu by remember { mutableStateOf(false) }
             Column(Modifier.fillMaxWidth().testTag("routing-editor-group:${action.name.lowercase()}").clip(RoundedCornerShape(16.dp))
@@ -400,7 +400,7 @@ internal fun changeText(change: RoutingChange, name: (String) -> String): String
                 }
                 if (rules.isNotEmpty()) FlowRow(Modifier.padding(end = 10.dp), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                     (named + if (collapse) singles.take(SHOWN_SINGLES) else singles).forEach { rule ->
-                        val view = labels[rule]
+                        val view = RoutingExplain.editorView(action, rule, draft, labels)
                         val plain = view?.plain == true
                         RuleChip(view?.let(::ruleLabelText) ?: rule, if (plain) tr(R.string.routing_contains) else view?.let(::ruleSize), overview?.overlaps?.get(action to rule),
                             plain, "routing-editor-chip:${action.name.lowercase()}:$rule") { open(action, rule) }
@@ -493,8 +493,10 @@ private fun RoutingDraft.fallbackTo(proxy: Boolean) = flag("GlobalProxy", proxy)
             runCatching { RoutingExplain.entries(RoutingExplain.entriesRequest(files, rule)) { Native.domain("routingEntries", it) } }.getOrNull()
         }
     }
-    val meaning by produceState<PathMeaning?>(null, rule, files.toString()) {
-        value = withContext(Dispatchers.IO) { runCatching { RoutingExplain.meaning(RoutingExplain.describeRequest(rule, files)) { Native.domain("routingDescribe", it) } }.getOrNull() }
+    val meaning by produceState<PathMeaning?>(RoutingExplain.chipMeaning(rule, view, null), rule, view?.plain, files.toString()) {
+        value = if (view?.plain == true) RoutingExplain.chipMeaning(rule, view, null) else withContext(Dispatchers.IO) {
+            RoutingExplain.chipMeaning(rule, view, runCatching { RoutingExplain.meaning(RoutingExplain.describeRequest(rule, files)) { Native.domain("routingDescribe", it) } }.getOrNull())
+        }
     }
     val examples = entries?.takeIf { !it.unread && !it.missing && !it.inverted && it.examples.isNotEmpty() }?.let { (it.examples + if (it.count > it.examples.size) listOf("…") else emptyList()).joinToString(" · ") }
     Column(Modifier.verticalScroll(rememberScrollState()).padding(start = 20.dp, end = 20.dp, bottom = 24.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -626,7 +628,7 @@ private fun RoutingDraft.fallbackTo(proxy: Boolean) = flag("GlobalProxy", proxy)
 
 /** The DNS tab: the resolvers in the order they are asked, each with where its own lookups go; the addresses answered
  *  without a lookup; and Fake DNS. */
-@Composable private fun DnsTab(draft: RoutingDraft, overview: PathOverview?, labels: Map<String, PathRule>, busy: Boolean, update: (RoutingDraft) -> Unit, flip: (List<String>, RoutingDraft) -> Unit) {
+@Composable private fun DnsTab(draft: RoutingDraft, overview: PathOverview?, labels: Map<Pair<String, String>, PathRule>, busy: Boolean, update: (RoutingDraft) -> Unit, flip: (List<String>, RoutingDraft) -> Unit) {
     val scheme = MaterialTheme.colorScheme
     var siteAdd by rememberSaveable { mutableStateOf("") }
     val sites = draft.dnsSites.map(String::trim).filter(String::isNotEmpty).distinct()
@@ -671,7 +673,7 @@ private fun RoutingDraft.fallbackTo(proxy: Boolean) = flag("GlobalProxy", proxy)
                 if (draft.explicitDns) {
                     if (sites.isNotEmpty()) FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                         sites.forEach { site ->
-                            val view = labels[site]
+                            val view = labels["sites" to site]
                             InputChip(true, { update(draft.dnsSites(sites - site)) }, { Text(view?.let(::ruleName) ?: site, maxLines = 1, overflow = TextOverflow.Ellipsis) },
                                 Modifier.testTag("routing-dns-site:$site"), enabled = !busy,
                                 trailingIcon = { RouteIcon("close", tr(R.string.remove_name, view?.let { ruleLabelText(it.label) } ?: site), scheme.onSurfaceVariant, 16.dp) },

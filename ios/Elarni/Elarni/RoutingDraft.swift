@@ -99,6 +99,11 @@ struct RoutingDraft {
     return (lines(Self.key(action, network: false)) + lines(Self.key(action, network: true))).filter { seen.insert($0).inserted }
   }
 
+  /// Which field holds [rule] in [action]: "sites" or "ips".
+  func field(_ rule: String, in action: RuleAction) -> String {
+    lines(Self.key(action, network: false)).contains(rule) ? "sites" : "ips"
+  }
+
   mutating func add(_ rule: String, to action: RuleAction, network: Bool) {
     let key = Self.key(action, network: network)
     var items = lines(key)

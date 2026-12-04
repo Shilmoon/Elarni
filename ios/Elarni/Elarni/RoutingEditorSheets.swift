@@ -68,7 +68,8 @@ struct RoutingChipSheet: View {
          entries.unread != true, entries.missing != true, let first = entries.examples, !first.isEmpty {
         examples = entries.inverted == true ? nil : (first + ((entries.count ?? 0) > first.count ? ["…"] : [])).joined(separator: " · ")
       }
-      if let meaning = try? await RoutingExplain.describe(rule: rule, files: files) { words = RoutingWords.meaning(meaning) }
+      let described = view?.plain == true ? nil : (try? await RoutingExplain.describe(rule: rule, files: files))
+      if let meaning = RoutingWords.chipMeaning(rule: rule, view: view, described: described) { words = RoutingWords.meaning(meaning) }
     }
   }
 }

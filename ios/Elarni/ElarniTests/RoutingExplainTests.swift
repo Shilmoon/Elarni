@@ -216,6 +216,45 @@ final class RoutingExplainTests: XCTestCase {
     XCTAssertFalse(data.groups[1].rules[0].plain)
   }
 
+  func testEditorViewAndChipMeaningKeepSameTextSiteAndIpRulesSeparate() throws {
+    let json = """
+    {"RouteOrder":"block-direct-proxy","DirectSites":["192.0.2.1"],"ProxyIp":["192.0.2.1"]}
+    """
+    let data: RoutingOverviewData = try RoutingExplain.decode(RoutingExplain.request("routingOverview", payload: ["profile": json]))
+    var labels: [RuleViewKey: RuleView] = [:]
+    for group in data.groups { for rule in group.rules { labels[RuleViewKey(field: rule.field, text: rule.text)] = rule } }
+    let object = try XCTUnwrap(try JSONSerialization.jsonObject(with: Data(json.utf8)) as? [String: Any])
+    var draft = RoutingDraft(nil)
+    draft.load(object)
+    let directView = RoutingWords.editorView(action: .direct, rule: "192.0.2.1", draft: draft, labels: labels)
+    let proxyView = RoutingWords.editorView(action: .proxy, rule: "192.0.2.1", draft: draft, labels: labels)
+    XCTAssertEqual(directView?.field, "sites")
+    XCTAssertEqual(directView?.plain, true)
+    XCTAssertEqual(proxyView?.field, "ips")
+    XCTAssertEqual(proxyView?.plain, false)
+
+    // Reverse group order must yield the exact same per-field plain flags.
+    let reversed = """
+    {"RouteOrder":"proxy-direct-block","DirectSites":["192.0.2.1"],"ProxyIp":["192.0.2.1"]}
+    """
+    let revData: RoutingOverviewData = try RoutingExplain.decode(RoutingExplain.request("routingOverview", payload: ["profile": reversed]))
+    var revLabels: [RuleViewKey: RuleView] = [:]
+    for group in revData.groups { for rule in group.rules { revLabels[RuleViewKey(field: rule.field, text: rule.text)] = rule } }
+    XCTAssertEqual(RoutingWords.editorView(action: .direct, rule: "192.0.2.1", draft: draft, labels: revLabels)?.plain, true)
+    XCTAssertEqual(RoutingWords.editorView(action: .proxy, rule: "192.0.2.1", draft: draft, labels: revLabels)?.plain, false)
+
+    // Chip detail meaning distinguishes IP-shaped site rule (plain substring match) from IP rule (address match).
+    let described: RuleMeaning = try RoutingExplain.decode(RoutingExplain.request("routingDescribe", payload: ["rule": "192.0.2.1"]))
+    XCTAssertEqual(described.form, "address")
+    let directMeaning = try XCTUnwrap(RoutingWords.chipMeaning(rule: "192.0.2.1", view: directView, described: described))
+    XCTAssertEqual(directMeaning.form, "plain")
+    XCTAssertEqual(directMeaning.suggestion, "domain:192.0.2.1")
+    XCTAssertTrue(RoutingWords.meaning(directMeaning).contains("192.0.2.1.example.net"))
+    let proxyMeaning = try XCTUnwrap(RoutingWords.chipMeaning(rule: "192.0.2.1", view: proxyView, described: described))
+    XCTAssertEqual(proxyMeaning.form, "address")
+    XCTAssertEqual(RoutingWords.meaning(proxyMeaning), String(localized: "The address \("192.0.2.1")."))
+  }
+
   func testServerNodeDistinguishesPlainLinksFromProviderRouting() {
     let plain = ServerNode(raw: ["id": "n1", "name": "VLESS", "format": "xrayProfile"], subscriptionID: "s1")
     XCTAssertFalse(plain.serverRouting)

@@ -18,9 +18,8 @@ struct RoutingEditor: View {
   @State private var leaving = false
   @State private var overview: RoutingOverviewData?
   @State private var invalid = false
-  /// Each rule's name and list as the crate read it, kept across edits: a rule just added is named as soon as the
-  /// overview of the edited profile comes back.
-  @State private var labels: [String: RuleView] = [:]
+  /// Each rule's name and list as the crate read it, keyed by stored field ("sites"/"ips") and rule text.
+  @State private var labels: [RuleViewKey: RuleView] = [:]
   @State private var lists: RoutingListsData?
   @State private var query = ""
   @State private var check: RoutingCheckData?
@@ -105,7 +104,9 @@ struct RoutingEditor: View {
       Button("Cancel", role: .cancel) {}
     } message: { Text("Changes to \(title) are not saved yet.") }
     .sheet(item: $chip) { selection in
-      RoutingChipSheet(action: selection.action, rule: selection.rule, view: labels[selection.rule], files: files,
+      RoutingChipSheet(action: selection.action, rule: selection.rule,
+                       view: RoutingWords.editorView(action: selection.action, rule: selection.rule, draft: draft, labels: labels),
+                       files: files,
                        overlap: overview?.overlap(selection.action, selection.rule), name: ruleName,
                        move: { draft.move(selection.rule, from: selection.action, to: $0) },
                        remove: { draft.remove(selection.rule, from: selection.action) },
@@ -140,8 +141,8 @@ struct RoutingEditor: View {
     do {
       let data = try await RoutingExplain.overview(profile: input, files: files, serverCarriesUdp: serverCarriesUdp)
       overview = data; invalid = false
-      for group in data.groups { for rule in group.rules { labels[rule.text] = rule } }
-      for item in data.dns.second?.sites ?? [] { labels[item.text] = item }
+      for group in data.groups { for rule in group.rules { labels[RuleViewKey(field: rule.field, text: rule.text)] = rule } }
+      for item in data.dns.second?.sites ?? [] { labels[RuleViewKey(field: item.field, text: item.text)] = item }
     } catch RoutingExplain.Failure.invalidRouting { invalid = true }
     catch {}
   }
@@ -156,14 +157,18 @@ struct RoutingEditor: View {
 
   /// How a rule reads in a chip or a change line: its name, with a list's size.
   private func ruleName(_ rule: String) -> String {
-    guard let view = labels[rule] else { return rule }
+    guard let view = labels[RuleViewKey(field: "sites", text: rule)] ?? labels[RuleViewKey(field: "ips", text: rule)] else { return rule }
     return RoutingWords.name(view)
   }
 
   /// The lists the profile has in a group already, by rule.
   private var usedLists: [String: RuleAction] {
     var used: [String: RuleAction] = [:]
-    for action in RuleAction.allCases { for rule in draft.rules(action) where labels[rule]?.list != nil { used[rule] = used[rule] ?? action } }
+    for action in RuleAction.allCases {
+      for rule in draft.rules(action) where RoutingWords.editorView(action: action, rule: rule, draft: draft, labels: labels)?.list != nil {
+        used[rule] = used[rule] ?? action
+      }
+    }
     return used
   }
 
@@ -220,7 +225,7 @@ struct RoutingEditor: View {
   private func chips(_ action: RuleAction) -> (named: [RuleChip], singles: [RuleChip]) {
     var named: [RuleChip] = [], singles: [RuleChip] = []
     for rule in draft.rules(action) {
-      let view = labels[rule]
+      let view = RoutingWords.editorView(action: action, rule: rule, draft: draft, labels: labels)
       let isPlain = view?.plain == true
       let chip = RuleChip(rule: rule, name: view.map { RoutingWords.label($0) } ?? rule,
                           detail: isPlain ? String(localized: "contains") : RoutingWords.size(view?.list), overlap: overview?.overlap(action, rule))
@@ -385,8 +390,9 @@ struct RoutingEditor: View {
       if !sites.isEmpty {
         FlowLayout(spacing: 6, lineSpacing: 6) {
           ForEach(sites, id: \.self) { site in
+            let siteView = labels[RuleViewKey(field: "sites", text: site)]
             HStack(spacing: 4) {
-              RuleChipView(chip: RuleChip(rule: site, name: labels[site].map { RoutingWords.label($0.label) } ?? site, detail: RoutingWords.size(labels[site]?.list), overlap: nil))
+              RuleChipView(chip: RuleChip(rule: site, name: siteView.map { RoutingWords.label($0) } ?? site, detail: RoutingWords.size(siteView?.list), overlap: nil))
               Button { draft.write("DomesticDNSDomains", sites.filter { $0 != site }) } label: { Image(systemName: "xmark.circle.fill").foregroundStyle(AppPalette.secondary) }
                 .buttonStyle(.borderless).accessibilityLabel(Text("Remove \(site)"))
             }

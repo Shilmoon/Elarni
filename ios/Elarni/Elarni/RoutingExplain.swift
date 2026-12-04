@@ -25,6 +25,11 @@ struct RuleListView: Decodable, Equatable, Sendable {
   let count: Int?
 }
 
+struct RuleViewKey: Hashable, Sendable {
+  let field: String
+  let text: String
+}
+
 struct RuleView: Decodable, Equatable, Sendable {
   let text: String
   /// "sites" or "ips".
@@ -202,6 +207,12 @@ struct RuleMeaning: Decodable, Equatable, Sendable {
   var text: String?
   /// The rule to use instead of a plain one (domain:<text>).
   var suggestion: String?
+
+  init(form: String, text: String? = nil, suggestion: String? = nil) {
+    self.form = form
+    self.text = text
+    self.suggestion = suggestion
+  }
 
   /// Whether the rule goes into a group's network rules (…Ip) rather than its site rules.
   var isNetwork: Bool {
@@ -446,6 +457,21 @@ enum RoutingWords {
     case "tld": String(localized: "All .\(label.value) sites")
     default: label.value
     }
+  }
+
+  /// Resolves a draft rule's cached overview view by its stored field ("sites" vs "ips"), so identical text in a
+  /// site field and an IP field never overwrite each other.
+  static func editorView(action: RuleAction, rule: String, draft: RoutingDraft, labels: [RuleViewKey: RuleView]) -> RuleView? {
+    labels[RuleViewKey(field: draft.field(rule, in: action), text: rule)]
+  }
+
+  /// Effective chip-sheet meaning: a plain rule stored in a site field (including IP-shaped text) always describes a
+  /// substring site match rather than letting text-only `routingDescribe` classify it as an IP address.
+  static func chipMeaning(rule: String, view: RuleView?, described: RuleMeaning?) -> RuleMeaning? {
+    if view?.plain == true {
+      return RuleMeaning(form: "plain", text: rule, suggestion: "domain:\(rule)")
+    }
+    return described
   }
 
   /// A rule's readable name, wrapping inverted geoip lists as "Not <name>".
