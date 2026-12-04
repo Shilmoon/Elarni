@@ -781,11 +781,25 @@ mod tests {
     use crate::config::{AuthUser, JlsUpstream};
     use quinn::rustls::client::danger::ServerCertVerifier;
 
-    fn client_cfg_for(addr: SocketAddr, password: &str, zero_rtt: bool) -> ShadowQuicClientCfg {
+    fn random_test_secret() -> String {
+        let mut bytes = [0u8; 16];
+        crypto_provider::default_provider()
+            .secure_random
+            .fill(&mut bytes)
+            .expect("secure random");
+        bytes.iter().map(|b| format!("{b:02x}")).collect()
+    }
+
+    fn client_cfg_for(
+        addr: SocketAddr,
+        username: &str,
+        password: &str,
+        zero_rtt: bool,
+    ) -> ShadowQuicClientCfg {
         ShadowQuicClientCfg {
             addr: addr.to_string(),
             server_name: "localhost".to_owned(),
-            username: "alice".to_owned(),
+            username: username.to_owned(),
             password: password.to_owned(),
             alpn: vec!["h3".to_owned()],
             zero_rtt,
@@ -863,13 +877,19 @@ mod tests {
         });
 
         // 1. Real loopback JLS server with 0-RTT enabled (issues 0-RTT session tickets).
+        let test_user = random_test_secret();
+        let valid_secret = random_test_secret();
+        let mut invalid_secret = random_test_secret();
+        while invalid_secret == valid_secret {
+            invalid_secret = random_test_secret();
+        }
         let jls_server_cfg = ShadowQuicServerCfg {
             tag: "test-jls".to_owned(),
             default_outbound: None,
             bind_addr: "127.0.0.1:0".parse().unwrap(),
             users: vec![AuthUser {
-                username: "alice".to_owned(),
-                password: "correct-password".to_owned(),
+                username: test_user.clone(),
+                password: valid_secret.clone(),
             }],
             server_name: Some("localhost".to_owned()),
             jls_upstream: JlsUpstream {
@@ -910,7 +930,7 @@ mod tests {
 
         // 2. Client MUST reject a non-JLS QUIC server immediately in 1-RTT mode.
         {
-            let cfg = client_cfg_for(plain_addr, "correct-password", false);
+            let cfg = client_cfg_for(plain_addr, &test_user, &valid_secret, false);
             let client = EndClient::new(&cfg).await.unwrap();
             let res = tokio::time::timeout(
                 Duration::from_secs(5),
@@ -923,7 +943,7 @@ mod tests {
 
         // 3. Matching JLS credentials succeed, authenticate as JLS, and warm a 0-RTT ticket
         // on a single reused EndClient endpoint.
-        let good_cfg = client_cfg_for(jls_addr, "correct-password", true);
+        let good_cfg = client_cfg_for(jls_addr, &test_user, &valid_secret, true);
         let warmed_client = EndClient::new(&good_cfg).await.unwrap();
         let conn1 = warmed_client.connect(jls_addr, "localhost").await.unwrap();
         conn1.authenticated().await.unwrap();
@@ -978,7 +998,7 @@ mod tests {
         );
 
         // 6. Wrong JLS password cannot authenticate (either rejected or dropped by server).
-        let bad_cfg = client_cfg_for(jls_addr, "wrong-password", false);
+        let bad_cfg = client_cfg_for(jls_addr, &test_user, &invalid_secret, false);
         let bad_client = EndClient::new(&bad_cfg).await.unwrap();
         let bad_res = tokio::time::timeout(
             Duration::from_secs(2),

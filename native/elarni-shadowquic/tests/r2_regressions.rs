@@ -1,9 +1,11 @@
 //! Workspace-level regression tests for ShadowQUIC Round-2 audit fixes (`R2-6.3`, `R2-6.4`, `R2-6.10`).
 
+use std::collections::hash_map::RandomState;
+use std::hash::BuildHasher;
 use std::io::Cursor;
 use std::net::SocketAddr;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use shadowquic::config::{
     AuthUser, CongestionControl, JlsUpstream, ShadowQuicClientCfg, ShadowQuicServerCfg,
@@ -55,8 +57,24 @@ async fn r2_6_4_vec_and_string_decode_enforce_hard_cap() {
     ));
 }
 
+fn runtime_test_secret(tag: u64) -> String {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let a = RandomState::new().hash_one((tag, nanos, 1u8));
+    let b = RandomState::new().hash_one((tag, nanos, 2u8));
+    format!("{a:016x}{b:016x}")
+}
+
 #[tokio::test]
 async fn r2_6_3_jls_client_accepts_valid_jls_and_rejects_wrong_password() {
+    let test_user = runtime_test_secret(1);
+    let valid_secret = runtime_test_secret(2);
+    let mut invalid_secret = runtime_test_secret(3);
+    while invalid_secret == valid_secret {
+        invalid_secret = runtime_test_secret(4);
+    }
     let bind_addr: SocketAddr = std::net::UdpSocket::bind("127.0.0.1:0")
         .unwrap()
         .local_addr()
@@ -65,8 +83,8 @@ async fn r2_6_3_jls_client_accepts_valid_jls_and_rejects_wrong_password() {
         tag: "r2-jls-test".to_owned(),
         bind_addr,
         users: vec![AuthUser {
-            username: "alice".to_owned(),
-            password: "correct-password".to_owned(),
+            username: test_user.clone(),
+            password: valid_secret.clone(),
         }],
         server_name: Some("localhost".to_owned()),
         jls_upstream: JlsUpstream {
@@ -94,8 +112,8 @@ async fn r2_6_3_jls_client_accepts_valid_jls_and_rejects_wrong_password() {
     let good_cfg = ShadowQuicClientCfg {
         addr: bind_addr.to_string(),
         server_name: "localhost".to_owned(),
-        username: "alice".to_owned(),
-        password: "correct-password".to_owned(),
+        username: test_user.clone(),
+        password: valid_secret.clone(),
         alpn: vec!["h3".to_owned()],
         zero_rtt: false,
         ..Default::default()
@@ -111,8 +129,8 @@ async fn r2_6_3_jls_client_accepts_valid_jls_and_rejects_wrong_password() {
     let bad_cfg = ShadowQuicClientCfg {
         addr: bind_addr.to_string(),
         server_name: "localhost".to_owned(),
-        username: "alice".to_owned(),
-        password: "wrong-password".to_owned(),
+        username: test_user,
+        password: invalid_secret,
         alpn: vec!["h3".to_owned()],
         zero_rtt: false,
         ..Default::default()
