@@ -766,7 +766,11 @@ func superviseLinuxTunnels(ctx context.Context, commands <-chan linuxCommand, cl
 			// - When release is intended (!block), clean up both network and previous
 			//   so an old host-wide kill switch is never stranded.
 			// - When block is true, clean up the half-started replacement and keep
-			//   only previous so deadLinuxNetwork() still sees a single record.
+			//   only previous so deadLinuxNetwork() still sees a single record. If
+			//   cleanup of the replacement fails, both records deliberately remain
+			//   on disk so Repair reaps the half-cleaned replacement instead of
+			//   orphaning its kernel rules, and deadLinuxNetwork() refuses
+			//   single-mark adoption until Repair clears them.
 			errNet := release()
 			if !block {
 				errPrev := releaseNetwork(&previous)
@@ -939,8 +943,12 @@ func superviseLinuxTunnels(ctx context.Context, commands <-chan linuxCommand, cl
 					}
 					network, previous, block = previous, linuxNetwork{}, true
 				} else if releaseNetwork(&previous) != nil {
-					// Its guard would reject the new tunnel's traffic: the next connect
-					// sees the leftover and offers to clear it.
+					// Its guard would reject the new tunnel's traffic: leave previous
+					// recorded on disk so the next connect sees the leftover and offers
+					// to clear it, but drop the in-memory reference so deferred ended()
+					// keeps the healthy new network as the kill switch instead of tearing
+					// it down and reverting to the half-cleaned previous network.
+					previous = linuxNetwork{}
 					return 1
 				}
 			}

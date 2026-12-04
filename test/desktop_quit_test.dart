@@ -12,6 +12,7 @@ import 'package:elarni/elarni_app.dart' show QuitGate;
 import 'package:elarni/main.dart'
     show
         askBeforeQuit,
+        defaultBeforeQuitTimeout,
         defaultQuitDesktopTimeout,
         quitDesktop,
         showWindowForQuit;
@@ -340,7 +341,34 @@ void main() {
         defaultQuitDesktopTimeout,
         greaterThan(DesktopProxy.defaultHelperExitGrace),
       );
+      expect(defaultBeforeQuitTimeout, const Duration(seconds: 8));
+      expect(defaultBeforeQuitTimeout, lessThan(defaultQuitDesktopTimeout));
     });
+
+    test(
+      'quitDesktop bounds beforeQuit independently of the close timeout',
+      () async {
+        final calls = <String>[];
+        final stopwatch = Stopwatch()..start();
+        final response = await quitDesktop(
+          () async => calls.add('release'),
+          () async {
+            calls.add('close');
+            await Future<void>.delayed(const Duration(milliseconds: 60));
+          },
+          beforeQuit: () {
+            calls.add('ask');
+            return Completer<bool>().future;
+          },
+          beforeQuitTimeout: const Duration(milliseconds: 25),
+          timeout: const Duration(milliseconds: 300),
+        );
+        stopwatch.stop();
+        expect(response, AppExitResponse.exit);
+        expect(calls, ['ask', 'release', 'close']);
+        expect(stopwatch.elapsed, lessThan(const Duration(milliseconds: 250)));
+      },
+    );
 
     Future<({DesktopProxy proxy, int socksPort, void Function() cleanup})>
     makeBlockingVPNProxy({
@@ -702,6 +730,221 @@ void main() {
         stopwatch.stop();
         await connect;
         expect(stopwatch.elapsed, lessThan(const Duration(seconds: 1)));
+      },
+    );
+
+    test(
+      'dispose(keepBlock: false) after helper crash does not run elevated clearVPNGuard',
+      () async {
+        final events = <String>[];
+        var stale = false;
+        _FakeQuitSessionProcess? sessionProcess;
+        final probe = await ServerSocket.bind(InternetAddress.loopbackIPv4, 0);
+        final socksPort = probe.port;
+        await probe.close();
+        ServerSocket? socksServer;
+
+        final catalog = DesktopCatalog(
+          DesktopCatalog.empty(),
+          (_, _) async => {},
+          (_, _) => {},
+        );
+        catalog.putSource({
+          'id': 'source',
+          'name': 'Provider',
+          'format': 'source',
+          'status': 'ready',
+          'nodes': [
+            {
+              'id': 'node-a',
+              'name': 'Node A',
+              'format': 'xrayProfile',
+              'configurationRevision': 'rev-a',
+              'config': {'protocol': 'vless'},
+            },
+          ],
+        });
+        catalog.data['selectedNodeId'] = 'node-a';
+        catalog.data['settings'] = catalog.settings
+            .copyWith(
+              xrayTunEnabled: true,
+              blockWithoutVPN: true,
+              socksPort: socksPort,
+              httpInboundEnabled: false,
+            )
+            .toMap();
+        var committed = copyCatalog(catalog.data);
+        var revision = 1;
+        final compiledConfig = {
+          'inbounds': [
+            {'tag': 'elarni-tun', 'protocol': 'tun', 'settings': {}},
+            {
+              'tag': 'socks-in',
+              'protocol': 'socks',
+              'listen': '127.0.0.1',
+              'port': socksPort,
+            },
+          ],
+          'outbounds': [
+            {
+              'tag': 'proxy',
+              'protocol': 'socks',
+              'settings': {
+                'servers': [
+                  {'address': '127.0.0.1', 'port': 1080},
+                ],
+              },
+            },
+          ],
+        };
+        final proxy = DesktopProxy(
+          corePath: 'unused-core',
+          domainPath: 'unused-domain',
+          replyTimeout: const Duration(seconds: 2),
+          helperExitGrace: const Duration(milliseconds: 120),
+          catalogIO: (method, payload) async {
+            if (method == 'loadCatalog') {
+              return {
+                'revision': '$revision',
+                'catalog': {'version': 1, 'committed': copyCatalog(committed)},
+              };
+            }
+            if (method == 'saveCatalog') {
+              committed = copyCatalog(
+                catalogMap(catalogMap(payload['catalog'])['committed']),
+              );
+              revision++;
+              return {'revision': '$revision'};
+            }
+            if (method == 'staleVPNGuard') return {'stale': stale};
+            return {'revision': '$revision'};
+          },
+          platformIO: (_, _) async => {},
+          domainIO: (operation, payload) async {
+            if (operation == 'compileTunnel' || operation == 'compileProfile') {
+              return {'configUtf8': jsonEncode(compiledConfig)};
+            }
+            if (operation == 'profileEndpoints') {
+              return {'endpoints': <Object?>[]};
+            }
+            if (operation == 'digests') {
+              final ids = (payload['nodeIds'] as List).cast<String>();
+              return {for (final id in ids) id: '$id-off'};
+            }
+            if (operation == 'prepareConfig') {
+              return {'config': payload['config']};
+            }
+            return {};
+          },
+          startProcess: (_) async {
+            late _FakeQuitSessionProcess proc;
+            proc = _FakeQuitSessionProcess((request) async {
+              final method = request['method'] as String;
+              if (const {
+                'runVPN',
+                'stopVPN',
+                'clearVPNGuard',
+              }.contains(method)) {
+                events.add(method);
+              }
+              if (method == 'runVPN') {
+                sessionProcess = proc;
+                socksServer ??= await ServerSocket.bind(
+                  InternetAddress.loopbackIPv4,
+                  socksPort,
+                );
+                stale = true;
+              }
+              return {'success': true, 'data': {}};
+            }, keepOpen: (req) => req['method'] == 'runVPN');
+            return proc;
+          },
+        );
+        addTearDown(() => socksServer?.close());
+
+        await proxy.request('connect');
+        // Simulate unexpected helper crash while connected with kill switch on.
+        sessionProcess!.kill();
+        await Future<void>.delayed(const Duration(milliseconds: 30));
+
+        await proxy.dispose(keepBlock: false);
+        expect(events, ['runVPN']);
+        expect(stale, isTrue);
+      },
+    );
+
+    test(
+      'dispose(keepBlock: false) shares one deadline across in-flight settle, reap, and fallback clear',
+      () async {
+        final runEntered = Completer<void>();
+        final clearEntered = Completer<void>();
+        var stale = false;
+        final (:proxy, socksPort: _, :cleanup) = await makeBlockingVPNProxy(
+          helperExitGrace: const Duration(milliseconds: 240),
+          staleGuard: () => stale,
+          onRequest: (method, payload) async {
+            if (method == 'runVPN') {
+              stale = true;
+              runEntered.complete();
+              return Completer<Map<String, Object?>>().future;
+            }
+            if (method == 'clearVPNGuard') {
+              if (!clearEntered.isCompleted) clearEntered.complete();
+              // Never answers: must be cut off by the shared dispose deadline.
+              return Completer<Map<String, Object?>>().future;
+            }
+            return {'success': true, 'data': {}};
+          },
+        );
+        addTearDown(cleanup);
+
+        final connect = expectLater(
+          proxy.request('connect'),
+          throwsA(isA<PlatformException>()),
+        );
+        await runEntered.future;
+
+        final stopwatch = Stopwatch()..start();
+        await proxy.dispose(keepBlock: false);
+        stopwatch.stop();
+        await connect;
+        expect(clearEntered.isCompleted, isTrue);
+        expect(stopwatch.elapsed, lessThan(const Duration(milliseconds: 700)));
+      },
+    );
+
+    test(
+      'blocking disconnect during hung runVPN does not wait a double helperExitGrace',
+      () async {
+        final runEntered = Completer<void>();
+        final (:proxy, socksPort: _, :cleanup) = await makeBlockingVPNProxy(
+          blockWithoutVPN: true,
+          helperExitGrace: const Duration(milliseconds: 320),
+          onRequest: (method, payload) async {
+            if (method == 'runVPN') {
+              runEntered.complete();
+              return Completer<Map<String, Object?>>().future;
+            }
+            return {'success': true, 'data': {}};
+          },
+        );
+        addTearDown(() async {
+          await proxy.dispose();
+          cleanup();
+        });
+
+        final connect = expectLater(
+          proxy.request('connect'),
+          throwsA(isA<PlatformException>()),
+        );
+        await runEntered.future;
+
+        final stopwatch = Stopwatch()..start();
+        await proxy.request('disconnect');
+        stopwatch.stop();
+        await connect;
+        // Settle wait is grace/4 (~80ms) and reap uses only remaining grace (~240ms).
+        expect(stopwatch.elapsed, lessThan(const Duration(milliseconds: 500)));
       },
     );
   });

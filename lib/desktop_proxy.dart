@@ -248,7 +248,11 @@ final class DesktopProxy {
   // tunnels. _guardKept: one is in place, so no lookup is answered.
   // _guardHeld: a restart's stop kept it, and a plain stop lifts it.
   // _guardStale: this connect left a crashed helper's in place.
-  var _guardKept = false, _guardHeld = false, _guardStale = false;
+  // _inFlightReaped: this disconnect reaped a hung in-flight blocking session.
+  var _guardKept = false,
+      _guardHeld = false,
+      _guardStale = false,
+      _inFlightReaped = false;
   // The addresses each server name last resolved to, for starts under a kept
   // kill switch.
   final _hostAddresses = <String, List<InternetAddress>>{};

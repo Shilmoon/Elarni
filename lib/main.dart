@@ -210,7 +210,11 @@ Future<void> main(List<String> arguments) async {
   if (desktop != null) unawaited(desktop.handleLinks(arguments));
 }
 
-/// Default quit deadline on Windows and Linux. Strictly exceeds
+/// Default timeout for [beforeQuit] checks (such as saving pending edits) so a
+/// hung save does not delay starting disconnect.
+const defaultBeforeQuitTimeout = Duration(seconds: 8);
+
+/// Default quit deadline for `close()` on Windows and Linux. Strictly exceeds
 /// [DesktopProxy.defaultHelperExitGrace] so an in-flight VPN command can
 /// settle and send `stopVPN {release: true}` before the app exits.
 const defaultQuitDesktopTimeout = Duration(seconds: 15);
@@ -218,21 +222,27 @@ const defaultQuitDesktopTimeout = Duration(seconds: 15);
 /// Answers a quit of the window on Windows and Linux: asks [beforeQuit] first,
 /// whose false cancels the quit with nothing released, then puts the user's
 /// proxy setting back, then disconnects, which stops the VPN helper normally and
-/// lifts the kill switch. A first step or a disconnect that fails or takes
-/// longer than [timeout] does not keep the app from quitting.
+/// lifts the kill switch. A first step that fails or takes longer than
+/// [beforeQuitTimeout] (defaulting to [defaultBeforeQuitTimeout], capped by
+/// [timeout]) or a disconnect that fails or takes longer than [timeout] does
+/// not keep the app from quitting.
 Future<AppExitResponse> quitDesktop(
   Future<void> Function() releaseSystemProxy,
   Future<void> Function() close, {
   Future<bool> Function()? beforeQuit,
   bool Function()? isConfirming,
   Duration timeout = defaultQuitDesktopTimeout,
+  Duration? beforeQuitTimeout,
 }) async {
+  final preQuitLimit =
+      beforeQuitTimeout ??
+      (timeout < defaultBeforeQuitTimeout ? timeout : defaultBeforeQuitTimeout);
   try {
     if (beforeQuit != null) {
       final ask = beforeQuit();
       final allowed = await Future.any<bool?>([
         ask,
-        Future<bool?>.delayed(timeout, () => null),
+        Future<bool?>.delayed(preQuitLimit, () => null),
       ]);
       // An unanswered user confirmation dialog (e.g. Discard routing changes)
       // must never time out into quitting and dropping the draft; a hung

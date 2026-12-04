@@ -265,7 +265,10 @@ func startVPN(payload json.RawMessage) (any, error) {
 
 var (
 	vpnStartWriteWait = 15 * time.Second
-	vpnStartWait      = 45 * time.Second
+	// Exceeds worst-case child startup (asset install, route binding, Wintun load,
+	// 30 s core start, fallback routes, DNS protection) while staying below Dart's
+	// 120 s runVPN timeout (15 s write + 95 s reply = 110 s, matching Linux).
+	vpnStartWait = 95 * time.Second
 )
 
 // sendVPNStart writes a start and the geofiles that follow it, then waits for the child's answer.

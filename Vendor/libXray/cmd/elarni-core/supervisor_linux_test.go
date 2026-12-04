@@ -1005,3 +1005,86 @@ func TestLinuxSupervisorReconcilesPreviousNetworkOnExitDuringRestart(t *testing.
 		})
 	}
 }
+
+// Regression: when a replacement tunnel comes up Ready with BlockWithoutVPN enabled
+// and cleaning up the previous network fails, the supervisor must exit 1 without
+// tearing down the healthy new network or reverting to the half-cleaned previous one.
+func TestLinuxSupervisorKeepsHealthyNewKillSwitchWhenPreviousCleanupFails(t *testing.T) {
+	dir := t.TempDir()
+	lock := filepath.Join(dir, "vpn.lock")
+	var mu sync.Mutex
+	var cleaned []string
+	recorded := map[string]bool{}
+	reserved := 0
+	host := linuxTunnelHost{
+		lock: func() (*os.File, error) { return acquireLinuxVPNLock(lock) },
+		reserve: func() (linuxNetwork, error) {
+			reserved++
+			network := linuxNetwork{
+				Name:     fmt.Sprintf("rv%012d", reserved),
+				Table:    12000 + reserved,
+				Priority: 12000 + reserved,
+				Mark:     0x52560000 | uint32(12000+reserved),
+				DNSPort:  5353,
+			}
+			mu.Lock()
+			recorded[network.Name] = true
+			mu.Unlock()
+			return network, nil
+		},
+		cleanup: func(network linuxNetwork) error {
+			mu.Lock()
+			cleaned = append(cleaned, network.Name)
+			mu.Unlock()
+			if network.Name == "rv000000000001" {
+				return fmt.Errorf("nft error removing previous")
+			}
+			return nil
+		},
+		forget: func(network linuxNetwork) {
+			mu.Lock()
+			delete(recorded, network.Name)
+			mu.Unlock()
+		},
+		worker: func(events func(linuxReply)) (*linuxChild, error) {
+			return startLinuxChild(linuxWorkerFixture("run"), events)
+		},
+	}
+	commands, closed, replies := make(chan linuxCommand), make(chan struct{}), make(chan linuxReply, 4)
+	done := make(chan int, 1)
+	go func() {
+		done <- superviseLinuxTunnels(context.Background(), commands, closed, func(reply linuxReply) error { replies <- reply; return nil }, os.Getuid(), host)
+	}()
+	blocking := linuxCommand{Action: "start", Request: vpnRequest{
+		Config:      linuxConfigFixture,
+		RoutePolicy: &share.WindowsRoutePolicy{IncludedRoutes: []string{"0.0.0.0/0"}, BlockWithoutVPN: true},
+	}}
+	commands <- blocking
+	if r := <-replies; !r.Ready {
+		t.Fatalf("first start failed: %+v", r)
+	}
+	commands <- linuxCommand{Action: "stop", Hold: true}
+	if r := <-replies; !r.Ready {
+		t.Fatalf("hold stop failed: %+v", r)
+	}
+	commands <- blocking
+	select {
+	case code := <-done:
+		if code != 1 {
+			t.Fatalf("supervisor exit = %d, want 1", code)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("supervisor did not exit after previous cleanup failure")
+	}
+	mu.Lock()
+	gotCleaned := append([]string(nil), cleaned...)
+	hasNew := recorded["rv000000000002"]
+	hasPrev := recorded["rv000000000001"]
+	mu.Unlock()
+	if fmt.Sprint(gotCleaned) != "[rv000000000001]" {
+		t.Fatalf("cleaned = %v, want only [rv000000000001] (healthy new network must stay intact)", gotCleaned)
+	}
+	if !hasNew || !hasPrev {
+		t.Fatalf("expected healthy new network and failed-cleanup previous record to remain for Repair; got new=%v prev=%v", hasNew, hasPrev)
+	}
+}

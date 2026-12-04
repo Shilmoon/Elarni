@@ -646,15 +646,15 @@ func TestWindowsSystemPathNamesTheDefaultRoute(t *testing.T) {
 	}
 }
 
-// Regression (4.7): physical route and DNS filters exclude the active TUN adapter by its
-// InterfaceLUID rather than its mutable alias, falling back to the "elarni-" prefix only
-// when no tunnel LUID is registered.
-func TestIsTunnelInterfacePrefersRegisteredLUID(t *testing.T) {
+// Regression (4.7): physical route and DNS filters exclude both the active TUN
+// adapter by its InterfaceLUID (even if renamed) and any adapter with the "elarni-"
+// prefix (such as a second Wintun or leftover capture adapter).
+func TestIsTunnelInterfaceExcludesActiveLUIDAndElarniPrefix(t *testing.T) {
 	t.Cleanup(func() { setActiveTunnelLUID(0) })
 
 	setActiveTunnelLUID(0)
 	if !isTunnelInterface(100, "elarni-tun-1") || !isTunnelInterface(100, "ELARNI-custom") {
-		t.Fatal("without a registered LUID, elarni- prefix fallback must exclude Elarni adapters")
+		t.Fatal("without a registered LUID, elarni- prefix must exclude Elarni adapters")
 	}
 	if isTunnelInterface(100, "Ethernet") {
 		t.Fatal("without a registered LUID, non-elarni adapter must not be excluded")
@@ -664,7 +664,10 @@ func TestIsTunnelInterfacePrefersRegisteredLUID(t *testing.T) {
 	if !isTunnelInterface(42, "Renamed Adapter") {
 		t.Fatal("registered tunnel LUID must be excluded even when renamed")
 	}
-	if isTunnelInterface(99, "elarni-other") {
-		t.Fatal("with a registered LUID, another interface named elarni-* must not be excluded")
+	if !isTunnelInterface(99, "elarni-tun-2") {
+		t.Fatal("with a registered LUID, another elarni-* adapter must still be excluded")
+	}
+	if isTunnelInterface(99, "Ethernet") {
+		t.Fatal("with a registered LUID, an unrelated physical adapter must not be excluded")
 	}
 }

@@ -413,14 +413,12 @@ func setActiveTunnelLUID(luid winipcfg.LUID) {
 	activeTunnelLUID.Store(uint64(luid))
 }
 
-// isTunnelInterface reports whether an interface is Elarni's active TUN adapter.
-// When an active tunnel LUID is registered, exclusion matches that LUID directly
-// (so a renamed TUN adapter is still excluded and an unrelated "elarni-*" interface
-// is not mistakenly dropped); when no LUID is registered, it falls back to the
-// "elarni-" alias prefix.
+// isTunnelInterface reports whether an interface is Elarni's active TUN adapter
+// (matched by InterfaceLUID even if renamed) or any Elarni capture adapter
+// (matched by the "elarni-" alias prefix, including leftover or name-clashed adapters).
 func isTunnelInterface(luid winipcfg.LUID, alias string) bool {
-	if active := activeTunnelLUID.Load(); active != 0 {
-		return uint64(luid) == active
+	if active := activeTunnelLUID.Load(); active != 0 && uint64(luid) == active {
+		return true
 	}
 	return strings.HasPrefix(strings.ToLower(alias), "elarni-")
 }
