@@ -95,9 +95,11 @@ class ElarniApplication : Application() {
         fun changed(left: Network? = null, link: Network? = null) {
             val engine = repository.engine
             val physical = engine.physical()
-            val moved = synchronized(watch) { watch.changed(left?.networkHandle, link?.networkHandle, engine.network?.networkHandle, physical?.networkHandle, engine.service?.selfOnly == true) }
+            val change = synchronized(watch) { watch.changedDetails(left?.networkHandle, link?.networkHandle, engine.network?.networkHandle, physical?.networkHandle, engine.service?.selfOnly == true) }
             repository.scope.launch {
-                if (moved) { repository.engine.resolverNetworkChanged(); LibXray.socketPathChanged() }
+                if (change.moved) repository.engine.resolverNetworkChanged()
+                if (change.activePathChanged) Native.cancelOperations("Fetch")
+                if (change.moved) LibXray.socketPathChanged()
                 repository.networkChanged()
             }
         }
@@ -126,7 +128,9 @@ class ElarniApplication : Application() {
             NetworkMove.translates(properties.nat64Prefix != null, NetworkMove.clat(properties.interfaceName)),
             properties.linkAddresses.map { it.address },
             properties.routes.map { "${it.destination}>${it.gateway?.hostAddress}@${it.`interface`}:${it.type}" })
-        connectivity.registerNetworkCallback(NetworkRequest.Builder().addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET).addCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN).build(), object : ConnectivityManager.NetworkCallback() {
+        val physicalRequest = NetworkRequest.Builder().addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET).addCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN).build()
+        val networkHandler = android.os.Handler(android.os.HandlerThread("elarni-network").apply { start() }.looper)
+        connectivity.registerNetworkCallback(physicalRequest, object : ConnectivityManager.NetworkCallback() {
             override fun onAvailable(network: Network) { if (synchronized(watch) { watch.available(network.networkHandle) }) changed() }
             override fun onCapabilitiesChanged(network: Network, capabilities: NetworkCapabilities) {
                 if (synchronized(watch) { watch.capabilities(network.networkHandle, capabilitySignature(capabilities)) }) changed()
@@ -145,11 +149,23 @@ class ElarniApplication : Application() {
                 if (path) changed(link = network)
             }
             override fun onLost(network: Network) { if (synchronized(watch) { watch.lost(network.networkHandle) }) changed(left = network) }
-        })
+        }, networkHandler)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            // Tracks Android's own best-matching non-VPN internet network (respecting explicit user choices
+            // such as staying on an unvalidated Wi-Fi) while our VPN shadows registerDefaultNetworkCallback.
+            connectivity.registerBestMatchingNetworkCallback(physicalRequest, object : ConnectivityManager.NetworkCallback() {
+                override fun onAvailable(network: Network) { repository.engine.updateBestPhysical(network); changed() }
+                override fun onLost(network: Network) { repository.engine.clearBestPhysical(network); changed() }
+            }, networkHandler)
+        }
         connectivity.registerDefaultNetworkCallback(object : ConnectivityManager.NetworkCallback() {
-            override fun onAvailable(network: Network) { if (synchronized(watch) { watch.defaultAvailable(network.networkHandle) }) moved() }
+            // Each onAvailable is followed at once by the network's capabilities, which tell this app's own VPN apart.
+            override fun onCapabilitiesChanged(network: Network, capabilities: NetworkCapabilities) {
+                val ownVpn = capabilities.hasTransport(NetworkCapabilities.TRANSPORT_VPN) && capabilities.ownerUid == android.os.Process.myUid()
+                if (synchronized(watch) { watch.defaultAvailable(network.networkHandle, ownVpn) }) moved()
+            }
             override fun onLost(network: Network) { if (synchronized(watch) { watch.defaultLost(network.networkHandle) }) moved() }
-        })
+        }, networkHandler)
         changed()
     }
     fun openApp(): PendingIntent = PendingIntent.getActivity(this, 0, Intent(this, MainActivity::class.java), PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)

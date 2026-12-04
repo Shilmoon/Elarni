@@ -52,6 +52,12 @@ class Engine(private val app: ElarniApplication, private val assets: RoutingAsse
          *  validated, then by [transport] (Ethernet, Wi-Fi, mobile data, other); equal ones keep their order. Null for none. */
         fun <T> preferredPhysical(networks: List<T>, validated: (T) -> Boolean, transport: (T) -> Transport): T? =
             networks.minWithOrNull(compareBy<T>({ !validated(it) }, { transport(it) }))
+        /** Picks the physical network: [active] when the default network is physical; else Android's
+         *  best-matching non-VPN internet network ([best]) while it is still present and physical; else [fallback]
+         *  (ranked with [preferredPhysical]), which covers API 30, pre-callback startup, and the LOST-before-AVAILABLE
+         *  handover gap before returning null when no physical network remains. */
+        fun <T> choosePhysical(active: T?, best: T?, fallback: () -> T?): T? =
+            active ?: best ?: fallback()
         /** The family preference the settings give a start: the profile's override, else the app's. */
         fun preference(settings: JSONObject) = settings.string("profilePreferredIP").takeUnless { it == "inherit" } ?: settings.getString("preferredIP")
         /** Of a server's [values], those its family [preference] and its outbound's domain [strategy] allow, in the order a
@@ -110,25 +116,32 @@ class Engine(private val app: ElarniApplication, private val assets: RoutingAsse
     fun listedAppsChanged() = running && listedUids?.let { it != it.keys.associateWith(::uid) } == true
     private val dns = Executors.newFixedThreadPool(32)
     private val connectivity get() = app.getSystemService(ConnectivityManager::class.java)
+    @Volatile private var bestPhysical: Network? = null
+    /** Records Android's best-matching non-VPN internet network (API 31+ registerBestMatchingNetworkCallback). */
+    fun updateBestPhysical(network: Network) { bestPhysical = network }
+    /** Clears Android's best-matching non-VPN internet network when it leaves. */
+    fun clearBestPhysical(network: Network) { if (bestPhysical == network) bestPhysical = null }
     private fun isPhysical(capabilities: NetworkCapabilities?) =
         capabilities?.let { it.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) && it.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN) } == true
-    /** The default network when it is physical. Inside this app's own VPN (Only listed apps with none of its apps installed)
-     *  the default is the VPN, and the physical networks come in no defined order: the one the system would choose is taken,
-     *  as the core's protected sockets use it. The VPN's underlying networks would say which that is, but this app cannot read
-     *  them (a system-only API), so it is guessed as the system ranks networks in the common case ([preferredPhysical]).
-     *  Android's avoidance of a bad Wi-Fi network is not followed. */
+    /** The default network when it is physical. When the default network is a VPN, prefers Android's own
+     *  best-matching non-VPN internet network (API 31+, which follows user choice such as staying on an
+     *  unvalidated Wi-Fi), falling back to [preferredPhysical] on API 30, before the first callback, or
+     *  during the LOST-before-AVAILABLE handover gap while another physical network is still up. */
     fun physical(): Network? {
         val connectivity = connectivity
-        connectivity.activeNetwork?.takeIf { isPhysical(connectivity.getNetworkCapabilities(it)) }?.let { return it }
-        val networks = connectivity.allNetworks.mapNotNull { network -> connectivity.getNetworkCapabilities(network)?.takeIf(::isPhysical)?.let { network to it } }
-        return preferredPhysical(networks, { it.second.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED) }) { (_, capabilities) ->
-            when {
-                capabilities.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) -> Transport.Ethernet
-                capabilities.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) -> Transport.WiFi
-                capabilities.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) -> Transport.Cellular
-                else -> Transport.Other
-            }
-        }?.first
+        val active = connectivity.activeNetwork?.takeIf { isPhysical(connectivity.getNetworkCapabilities(it)) }
+        val best = bestPhysical?.takeIf { isPhysical(connectivity.getNetworkCapabilities(it)) }
+        return choosePhysical(active, best) {
+            val networks = connectivity.allNetworks.mapNotNull { network -> connectivity.getNetworkCapabilities(network)?.takeIf(::isPhysical)?.let { network to it } }
+            preferredPhysical(networks, { it.second.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED) }) { (_, capabilities) ->
+                when {
+                    capabilities.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) -> Transport.Ethernet
+                    capabilities.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) -> Transport.WiFi
+                    capabilities.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) -> Transport.Cellular
+                    else -> Transport.Other
+                }
+            }?.first
+        }
     }
     /** The default network when it is physical and this app is outside its own VPN; null when offline or inside a VPN,
      *  where Android hides the underlying network and [physical] can only guess it. */

@@ -143,6 +143,24 @@ class AndroidVpnE2E {
             shell("appops set $other ACTIVATE_VPN default")
         }
     }
+    /** The tunnel's own network is no change of the network path. Android may report it to this app's default-network
+     *  callback although the VPN leaves the app out; each start then told the core of a network change (a probe of the
+     *  server in use, downloads stopped, a check measured just before counted as old). Found on a OnePlus 12, Android 16.
+     *  The waits give late callbacks time to come: what is asserted is that none counts. */
+    @Test fun theTunnelsOwnNetworkIsNoNetworkChange() {
+        SocksFixture().use { upstream ->
+            call("import", obj("text" to "socks://127.0.0.1:${upstream.port}#Own%20network%20fixture"))
+            call("select", obj("id" to snapshot().nodes.single().getString("id")))
+            val before = repo.watch.generation
+            connect()
+            assertEquals("connected", repo.state.value.connection)
+            Thread.sleep(3000)
+            assertEquals("Connecting counted as a network change", before, repo.watch.generation)
+            repo.requestStop(); ui.waitUntil(10_000) { repo.state.value.connection == "disconnected" }
+            Thread.sleep(3000)
+            assertEquals("Disconnecting counted as a network change", before, repo.watch.generation)
+        }
+    }
     @Test fun assignedRoutingControlsVpnTrafficAndBrandedActivation() {
         SocksFixture().use { upstream ->
             call("import", obj("text" to "socks://127.0.0.1:${upstream.port}#Routing%20fixture"))
