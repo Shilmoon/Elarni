@@ -2211,6 +2211,12 @@ class _Lane extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    final overlapsByRule = <String, OverlapView>{};
+    for (final item in overview.overlaps ?? const <OverlapView>[]) {
+      if (item.action == group.action) {
+        overlapsByRule.putIfAbsent(item.rule, () => item);
+      }
+    }
     final named = <Widget>[];
     final single = <(String, String)>[];
     for (final rule in group.rules) {
@@ -2224,7 +2230,7 @@ class _Lane extends StatelessWidget {
             label: name,
             detail: size,
             tooltip: rule.text,
-            overlap: overview.overlap(group.action, rule.text),
+            overlap: overlapsByRule[rule.text],
             overview: overview,
             ring: ring.contains(rule.text),
           ),
@@ -2234,7 +2240,7 @@ class _Lane extends StatelessWidget {
     Widget chip((String, String) item) => _Chip(
       key: ValueKey('routing-overview-chip:${item.$2}'),
       label: item.$1,
-      overlap: overview.overlap(group.action, item.$2),
+      overlap: overlapsByRule[item.$2],
       overview: overview,
       ring: ring.contains(item.$2),
     );
@@ -2244,10 +2250,10 @@ class _Lane extends StatelessWidget {
         ? const <(String, String)>[]
         : [
             for (final item in single)
-              if (!ring.contains(item.$2) &&
-                  overview.overlap(group.action, item.$2) == null)
+              if (!ring.contains(item.$2) && overlapsByRule[item.$2] == null)
                 item,
           ];
+    final foldedSet = folded.toSet();
     return AnimatedOpacity(
       opacity: dim ? 0.38 : 1,
       duration: const Duration(milliseconds: 150),
@@ -2258,7 +2264,7 @@ class _Lane extends StatelessWidget {
           chips: [
             ...named,
             for (final item in single)
-              if (!folded.contains(item)) chip(item),
+              if (!foldedSet.contains(item)) chip(item),
             if (folded.length == 1)
               chip(folded.single)
             else if (folded.isNotEmpty)

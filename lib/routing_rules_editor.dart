@@ -232,8 +232,32 @@ class _RuleLanesState extends State<RuleLanes> {
   /// The chip whose details show: a rule, or a downloaded list's id.
   ({RuleAction action, String rule})? _selected;
 
+  // Indexed once per overview overlaps list so every chip lookup is O(1).
+  List<OverlapView>? _indexedOverlaps;
+  Map<(RuleAction, bool, String), OverlapView> _overlapsByField = const {};
+  Map<(RuleAction, String), OverlapView> _overlapsByRule = const {};
+
   // Single sites past this many share one chip until it is opened.
   static const _shownSingles = 8;
+
+  void _syncOverlaps() {
+    final overlaps = widget.overview?.overlaps;
+    if (identical(overlaps, _indexedOverlaps)) return;
+    _indexedOverlaps = overlaps;
+    if (overlaps == null || overlaps.isEmpty) {
+      _overlapsByField = const {};
+      _overlapsByRule = const {};
+      return;
+    }
+    final byField = <(RuleAction, bool, String), OverlapView>{};
+    final byRule = <(RuleAction, String), OverlapView>{};
+    for (final item in overlaps) {
+      byField.putIfAbsent((item.action, item.sites, item.rule), () => item);
+      byRule.putIfAbsent((item.action, item.rule), () => item);
+    }
+    _overlapsByField = byField;
+    _overlapsByRule = byRule;
+  }
 
   @override
   void dispose() {
@@ -362,6 +386,7 @@ class _RuleLanesState extends State<RuleLanes> {
 
   @override
   Widget build(BuildContext context) {
+    _syncOverlaps();
     final subtle = TextStyle(
       color: Theme.of(context).colorScheme.onSurfaceVariant,
     );
@@ -569,19 +594,9 @@ class _RuleLanesState extends State<RuleLanes> {
     );
   }
 
-  OverlapView? _overlapFor(RuleAction action, RuleField field, String rule) {
-    final overlaps = widget.overview?.overlaps;
-    if (overlaps == null) return null;
-    final wantSites = field == RuleField.sites;
-    for (final item in overlaps) {
-      if (item.action == action &&
-          item.rule == rule &&
-          item.sites == wantSites) {
-        return item;
-      }
-    }
-    return widget.overview?.overlap(action, rule);
-  }
+  OverlapView? _overlapFor(RuleAction action, RuleField field, String rule) =>
+      _overlapsByField[(action, field == RuleField.sites, rule)] ??
+      _overlapsByRule[(action, rule)];
 
   Widget _lane(BuildContext context, int index, RuleAction action) {
     final scheme = Theme.of(context).colorScheme;
@@ -920,15 +935,16 @@ class _RuleLanesState extends State<RuleLanes> {
     final (:heading, lines: _) = overlapText(overlap);
     final exampleField = overlap.sites ? RuleField.sites : RuleField.ips;
     String exampleLabel(RuleAction action, String rule) {
-      final fromOverview = widget.overview == null
-          ? null
-          : findRuleView(
-              widget.overview!,
-              rule,
-              action: action,
-              field: exampleField,
-            );
-      final view = fromOverview ?? widget.labels[(exampleField, rule)];
+      final view =
+          widget.labels[(exampleField, rule)] ??
+          (widget.overview == null
+              ? null
+              : findRuleView(
+                  widget.overview!,
+                  rule,
+                  action: action,
+                  field: exampleField,
+                ));
       return view == null ? rule : ruleViewLabel(view);
     }
 

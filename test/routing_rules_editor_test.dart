@@ -1,3 +1,4 @@
+import 'dart:collection';
 import 'dart:convert';
 
 import 'package:elarni/geodata.dart';
@@ -73,6 +74,31 @@ final class _NoEntriesGeodata implements GeodataSource {
     entryReads++;
     throw StateError('Must not read geofile entries on UI isolate: $code');
   }
+}
+
+/// Read-only list wrapper that counts element reads, proving [RuleLanes]
+/// indexes overlaps once per overview rather than scanning per chip.
+final class _CountingOverlapList extends ListBase<OverlapView> {
+  _CountingOverlapList(this._items);
+
+  final List<OverlapView> _items;
+  var elementReads = 0;
+
+  @override
+  int get length => _items.length;
+
+  @override
+  set length(int value) => throw UnsupportedError('read-only');
+
+  @override
+  OverlapView operator [](int index) {
+    elementReads++;
+    return _items[index];
+  }
+
+  @override
+  void operator []=(int index, OverlapView value) =>
+      throw UnsupportedError('read-only');
 }
 
 Map<String, Object?> _fixtureResponse(String name) =>
@@ -1370,6 +1396,144 @@ void main() {
         findsOneWidget,
       );
       expect(geodata.entryReads, 0);
+    },
+  );
+
+  testWidgets(
+    'RuleLanes indexes overlaps once per overview and preserves field preference and fallback',
+    (tester) async {
+      await tester.binding.setSurfaceSize(const Size(1300, 1100));
+      addTearDown(() => tester.binding.setSurfaceSize(null));
+      final fields = <String, TextEditingController>{
+        'BlockSites': TextEditingController(text: 'fallback.example'),
+        'BlockIp': TextEditingController(),
+        'DirectSites': TextEditingController(text: 'shared.example'),
+        'DirectIp': TextEditingController(),
+        'ProxySites': TextEditingController(
+          text: [for (var i = 0; i < 200; i++) 'full:s$i.example'].join('\n'),
+        ),
+        'ProxyIp': TextEditingController(),
+      };
+      addTearDown(() {
+        for (final c in fields.values) {
+          c.dispose();
+        }
+      });
+
+      OverlapView overlap(
+        RuleAction action,
+        String rule, {
+        required bool sites,
+        required int taken,
+      }) => OverlapView(
+        action: action,
+        rule: rule,
+        sites: sites,
+        taken: taken,
+        whole: taken,
+        checked: taken,
+        complete: true,
+        never: false,
+        examples: const [],
+      );
+
+      final overlaps = _CountingOverlapList([
+        // Field preference + first-match precedence for DirectSites 'shared.example':
+        // earlier ips overlap (9) loses to matching sites overlap (3), which beats later sites (99).
+        overlap(RuleAction.direct, 'shared.example', sites: false, taken: 9),
+        overlap(RuleAction.direct, 'shared.example', sites: true, taken: 3),
+        overlap(RuleAction.direct, 'shared.example', sites: true, taken: 99),
+        // Fallback + first-match precedence for BlockSites 'fallback.example':
+        // no sites entry exists, so falls back to first (action, rule) entry (7, not 88).
+        overlap(RuleAction.block, 'fallback.example', sites: false, taken: 7),
+        overlap(RuleAction.block, 'fallback.example', sites: false, taken: 88),
+        for (var i = 0; i < 50; i++)
+          overlap(RuleAction.proxy, 'full:s$i.example', sites: true, taken: 2),
+      ]);
+      const emptyDns = DnsView(
+        resolvers: [],
+        second: null,
+        hosts: [],
+        fakeDns: false,
+      );
+      RoutingOverviewData makeOverview(List<OverlapView> list) =>
+          RoutingOverviewData(
+            groups: const [],
+            managed: const [],
+            proxyFallback: true,
+            domainStrategy: DomainStrategy.ipIfNonMatch,
+            networkNote: null,
+            dns: emptyDns,
+            overlaps: list,
+          );
+
+      Widget harness(RoutingOverviewData overview) => MaterialApp(
+        home: Scaffold(
+          body: SingleChildScrollView(
+            child: RuleLanes(
+              fields: fields,
+              order: const [
+                RuleAction.block,
+                RuleAction.direct,
+                RuleAction.proxy,
+              ],
+              onOrder: (_) {},
+              proxyFallback: true,
+              onFallback: (_) {},
+              sources: const [],
+              onAddSource: (_, _) => true,
+              onSource: (_, _) {},
+              lists: const ProfileLists(),
+              overview: overview,
+            ),
+          ),
+        ),
+      );
+
+      final first = makeOverview(overlaps);
+      await tester.pumpWidget(harness(first));
+      await tester.pumpAndSettle();
+
+      // Single pass over the overlap list across all 202 rules (not O(rules * overlaps)).
+      expect(overlaps.elementReads, overlaps.length);
+
+      // Field preference & first-match: DirectSites 'shared.example' gets taken=3.
+      final sharedBadge = tester.widget<OverlapBadge>(
+        find.descendant(
+          of: find.byKey(const ValueKey('routing-chip:shared.example')),
+          matching: find.byType(OverlapBadge),
+        ),
+      );
+      expect(sharedBadge.taken, 3);
+
+      // Fallback & first-match: BlockSites 'fallback.example' falls back to taken=7.
+      final fallbackBadge = tester.widget<OverlapBadge>(
+        find.descendant(
+          of: find.byKey(const ValueKey('routing-chip:fallback.example')),
+          matching: find.byType(OverlapBadge),
+        ),
+      );
+      expect(fallbackBadge.taken, 7);
+
+      // Expanding the folded 200-rule lane with the same overview performs 0 extra reads.
+      await tester.tap(find.byKey(const ValueKey('routing-more:proxy')));
+      await tester.pumpAndSettle();
+      expect(overlaps.elementReads, overlaps.length);
+
+      // Updating to a new overview indexes the new overlap list exactly once.
+      final nextOverlaps = _CountingOverlapList([
+        overlap(RuleAction.direct, 'shared.example', sites: true, taken: 4),
+      ]);
+      await tester.pumpWidget(harness(makeOverview(nextOverlaps)));
+      await tester.pumpAndSettle();
+      expect(nextOverlaps.elementReads, nextOverlaps.length);
+      final updatedBadge = tester.widget<OverlapBadge>(
+        find.descendant(
+          of: find.byKey(const ValueKey('routing-chip:shared.example')),
+          matching: find.byType(OverlapBadge),
+        ),
+      );
+      expect(updatedBadge.taken, 4);
     },
   );
 }
