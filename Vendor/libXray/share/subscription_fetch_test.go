@@ -81,14 +81,15 @@ func socksFixture(t *testing.T, targets chan<- string, upstream ...string) strin
 				if len(upstream) > 0 {
 					target = upstream[0]
 				}
-				upstream, err := net.Dial("tcp", target)
+				// Avoid touching global net.DefaultResolver from background fixture goroutines.
+				upstreamConn, err := (&net.Dialer{Resolver: &net.Resolver{}}).Dial("tcp", target)
 				if err != nil {
 					return
 				}
-				defer upstream.Close()
+				defer upstreamConn.Close()
 				_, _ = conn.Write([]byte{5, 0, 0, 1, 0, 0, 0, 0, 0, 0})
-				go func() { _, _ = io.Copy(upstream, conn) }()
-				_, _ = io.Copy(conn, upstream)
+				go func() { _, _ = io.Copy(upstreamConn, conn) }()
+				_, _ = io.Copy(conn, upstreamConn)
 			}()
 		}
 	}()
@@ -160,7 +161,7 @@ func serveDNSFixture(t *testing.T, dnsServer net.Listener, answer netip.Addr) {
 					}
 					question := message.Questions[0]
 					message.Header.Response = true
-					if (question.Name.String() == "feed.test." || question.Name.String() == "feed.local.") && question.Type == dnsmessage.TypeA {
+					if (question.Name.String() == "feed.test." || question.Name.String() == "feed.local." || question.Name.String() == "router.") && question.Type == dnsmessage.TypeA {
 						message.Answers = []dnsmessage.Resource{{Header: dnsmessage.ResourceHeader{Name: question.Name, Type: dnsmessage.TypeA, Class: dnsmessage.ClassINET, TTL: 60},
 							Body: &dnsmessage.AResource{A: answer.As4()}}}
 					}
@@ -254,6 +255,49 @@ func TestFakeDNSAnswersAreLookedUpAgain(t *testing.T) {
 	// A real answer is used as it is.
 	net.DefaultResolver = system(real, roots)
 	lookup("192.0.2.7")
+}
+
+// Regression: .local and single-label LAN hostnames must never be sent to the public DoT
+// resolver (1.1.1.1:853) when FakeDNS returns a placeholder in systemLookup.
+func TestSystemLookupNeverSendsLocalNamesToPublicDoT(t *testing.T) {
+	fake, fakeRoots := dotFixture(t, netip.MustParseAddr("198.18.0.5"))
+	spyListener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer spyListener.Close()
+	leaked := make(chan struct{}, 4)
+	go func() {
+		for {
+			conn, err := spyListener.Accept()
+			if err != nil {
+				return
+			}
+			leaked <- struct{}{}
+			_ = conn.Close()
+		}
+	}()
+	previous, previousDNS, previousGroup, previousWait := net.DefaultResolver, tunnelDNS, mdnsGroup, mdnsWait
+	t.Cleanup(func() {
+		net.DefaultResolver, tunnelDNS, mdnsGroup, mdnsWait = previous, previousDNS, previousGroup, previousWait
+	})
+	net.DefaultResolver = &net.Resolver{PreferGo: true, Dial: func(ctx context.Context, _, _ string) (net.Conn, error) {
+		return (&tls.Dialer{Config: &tls.Config{RootCAs: fakeRoots, ServerName: "127.0.0.1"}}).DialContext(ctx, "tcp", fake)
+	}}
+	tunnelDNS = spyListener.Addr().String()
+	mdnsGroup, mdnsWait = "127.0.0.1:1", 20*time.Millisecond
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	for _, host := range []string{"feed.local", "feed.local.", "router"} {
+		if addresses, err := systemLookup(ctx, "ip4", host); err == nil || err.Error() != "dns_failed" || len(addresses) != 0 {
+			t.Fatalf("%s: got %v, %v; want dns_failed", host, addresses, err)
+		}
+	}
+	select {
+	case <-leaked:
+		t.Fatal("local hostname was sent to public DoT fallback")
+	default:
+	}
 }
 
 // Android keeps the app's own sockets out of its VPN, so a proxied fetch must not

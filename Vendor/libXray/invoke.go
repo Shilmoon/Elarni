@@ -5,9 +5,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	stdlog "log"
 	"net"
 	"net/netip"
 	"os"
+	"runtime/debug"
 	"sync"
 	"time"
 
@@ -29,11 +31,29 @@ type invokeResponse struct {
 }
 
 const (
-	maxInvokeJSONSizeMiB = 16
-	maxInvokeJSONBytes   = maxInvokeJSONSizeMiB * 1024 * 1024
+	maxInvokeJSONSizeMiB  = 16
+	maxInvokeJSONBytes    = maxInvokeJSONSizeMiB * 1024 * 1024
+	internalErrorResponse = `{"success":false,"data":null,"error":"internal_error"}`
 )
 
-func Invoke(requestJSON string) string {
+var invokeRequestDispatch = invokeRequest
+
+func logRecoveredPanic(boundary string, recovered any) {
+	stack := string(debug.Stack())
+	log.Record(&log.GeneralMessage{
+		Severity: log.Severity_Error,
+		Content:  fmt.Sprintf("%s recovered panic (%T): %v\n%s", boundary, recovered, recovered, stack),
+	})
+	stdlog.Printf("%s recovered panic (%T): %v\n%s", boundary, recovered, recovered, stack)
+}
+
+func Invoke(requestJSON string) (response string) {
+	defer func() {
+		if recovered := recover(); recovered != nil {
+			logRecoveredPanic("libXray.Invoke", recovered)
+			response = internalErrorResponse
+		}
+	}()
 	if len(requestJSON) > maxInvokeJSONBytes {
 		return encodeInvokeResponse(nil, errors.New(invokeJSONSizeLimitMessage("request")))
 	}
@@ -45,7 +65,17 @@ func Invoke(requestJSON string) string {
 }
 
 // InvokeRequest runs a request its caller parsed, within Invoke's size limit.
-func InvokeRequest(request LibXrayInvokeRequest) string {
+func InvokeRequest(request LibXrayInvokeRequest) (response string) {
+	defer func() {
+		if recovered := recover(); recovered != nil {
+			logRecoveredPanic("libXray.InvokeRequest", recovered)
+			response = internalErrorResponse
+		}
+	}()
+	return invokeRequestDispatch(request)
+}
+
+func invokeRequest(request LibXrayInvokeRequest) string {
 	if err := validateAPIVersion(request.APIVersion); err != nil {
 		return encodeInvokeResponse(nil, err)
 	}

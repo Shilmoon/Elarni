@@ -99,3 +99,7 @@ func TestStagedLinuxInstallerBringsThePinnedShadowQUICClient(t *testing.T) {
 		t.Fatalf("failed stages left %d entries in the cache", len(entries))
 	}
 }
+
+func openSwapTestHandle(path string) (*os.File, error) {
+	return os.Open(path)
+}

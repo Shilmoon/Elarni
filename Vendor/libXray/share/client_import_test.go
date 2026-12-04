@@ -1157,3 +1157,35 @@ func TestAmneziaVPNKeyWithoutDNSUsesAmneziaDefaults(t *testing.T) {
 		}
 	}
 }
+
+func TestClientProfileValidationRejectsLuaScripts(t *testing.T) {
+	const id = "00000000-0000-4000-8000-000000000001"
+	for name, raw := range map[string]string{
+		"dns.script":             `{"dns":{"script":"probe.lua"},"outbounds":[{"protocol":"vless","settings":{"vnext":[{"address":"127.0.0.1","port":443,"users":[{"id":"` + id + `","encryption":"none"}]}]}}]}`,
+		"dns.Script":             `{"dns":{"Script":"probe.lua"},"outbounds":[{"protocol":"vless","settings":{"vnext":[{"address":"127.0.0.1","port":443,"users":[{"id":"` + id + `","encryption":"none"}]}]}}]}`,
+		"dns.unicode script":     `{"dns":{"ſcript":"probe.lua"},"outbounds":[{"protocol":"vless","settings":{"vnext":[{"address":"127.0.0.1","port":443,"users":[{"id":"` + id + `","encryption":"none"}]}]}}]}`,
+		"routing.script":         `{"routing":{"script":"probe.lua"},"outbounds":[{"protocol":"vless","settings":{"vnext":[{"address":"127.0.0.1","port":443,"users":[{"id":"` + id + `","encryption":"none"}]}]}}]}`,
+		"finalmask noise script": `{"outbounds":[{"protocol":"vless","settings":{"vnext":[{"address":"127.0.0.1","port":443,"users":[{"id":"` + id + `","encryption":"none"}]}]},"streamSettings":{"finalmask":{"udp":[{"type":"noise","settings":{"script":"probe.lua"}}]}}}]}`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			if err := ValidateClientFileAccess([]byte(raw)); err == nil {
+				t.Fatal("ValidateClientFileAccess accepted Lua script")
+			}
+			if _, err := ImportClientProfiles(raw); err == nil {
+				t.Fatal("ImportClientProfiles accepted Lua script")
+			}
+		})
+	}
+	// Empty or null script fields carry no Lua script and remain valid.
+	empty := `{"dns":{"script":""},"routing":{"script":null},"outbounds":[{"protocol":"vless","settings":{"vnext":[{"address":"127.0.0.1","port":443,"users":[{"id":"` + id + `","encryption":"none"}]}]}}]}`
+	if err := ValidateClientFileAccess([]byte(empty)); err != nil {
+		t.Fatalf("empty/null script rejected: %v", err)
+	}
+	// wireguard://...?fm=... with a finalmask noise script must be rejected before Xray builds the mask.
+	key := base64.StdEncoding.EncodeToString(make([]byte, 32))
+	fm := url.QueryEscape(`{"udp":[{"type":"noise","settings":{"script":"probe.lua"}}]}`)
+	wgLink := "wireguard://" + url.PathEscape(key) + "@127.0.0.1:51820?address=10.20.0.2/32&publickey=" + url.QueryEscape(key) + "&fm=" + fm
+	if _, err := ImportClientProfiles(wgLink); err == nil {
+		t.Fatal("ImportClientProfiles accepted WireGuard link with finalmask Lua script")
+	}
+}

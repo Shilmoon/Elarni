@@ -607,7 +607,11 @@ func validateProfileFiles(value any, field string) error {
 				childField = field
 			}
 			// Xray decodes JSON field names case-insensitively, including nested
-			// transports. Both TLS and REALITY support session-key log files.
+			// transports. Both TLS and REALITY support session-key log files, and
+			// DNS, routing, and finalmask noise configs accept Lua script paths.
+			if strings.EqualFold(key, "script") && child != nil && child != "" {
+				return fmt.Errorf("client profiles cannot run Lua scripts")
+			}
 			if text, _ := child.(string); text != "" {
 				if strings.EqualFold(key, "masterKeyLog") {
 					return fmt.Errorf("client profiles cannot enable TLS key logging")

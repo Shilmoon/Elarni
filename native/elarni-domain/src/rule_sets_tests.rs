@@ -665,7 +665,6 @@ fn what_the_selected_server_has_one_of_keeps_candidates_out() {
             json!({"subjectSelector": ["proxy"]}),
             "observatory",
         ),
-        ("routing", json!({"script": "return 'direct'"}), "script"),
         (
             "policy",
             json!({"levels": {"0": {"handshake": 2}}}),
@@ -850,7 +849,7 @@ fn a_candidate_that_cannot_stand_in_is_left_out_with_a_reason() {
                 (6, "settings"),
                 (7, "observatory"),
                 (8, "geofiles"),
-                (9, "script"),
+                (9, "invalid"),
                 (10, "endpoint"),
                 (11, "tags"),
                 (13, "sameServer"),
