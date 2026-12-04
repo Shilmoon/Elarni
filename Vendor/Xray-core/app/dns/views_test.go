@@ -29,6 +29,7 @@ import (
 type setFlows struct {
 	mu    sync.Mutex
 	sent  map[string]int
+	ctxs  map[string]context.Context
 	ended chan string
 }
 
@@ -44,6 +45,12 @@ func (f *setFlows) Dispatch(ctx context.Context, dest net.Destination) (*transpo
 	if !bound {
 		set = "not bound"
 	}
+	f.mu.Lock()
+	if f.ctxs == nil {
+		f.ctxs = map[string]context.Context{}
+	}
+	f.ctxs[set] = ctx
+	f.mu.Unlock()
 	upReader, upWriter := pipe.New(pipe.WithoutSizeLimit())
 	downReader, downWriter := pipe.New(pipe.WithoutSizeLimit())
 	go func() {
@@ -172,17 +179,29 @@ func TestEachRuleSetHasADNSOfItsOwn(t *testing.T) {
 	}
 }
 
-// What the core asks of its DNS as a whole covers every rule set's: a query that comes back in
-// by the tag of any of them is one of its own, and the DNS of all ends with the core.
+// What the core asks of its DNS as a whole covers every rule set's: a query originated by any
+// installed DNS view is recognized as its own by context origin (not by matching an inbound tag,
+// so a standby view using a listener's tag cannot bypass the active DNS policy), and all views
+// close with the core.
 func TestTheDNSOfEveryRuleSetIsPartOfTheCoresDNS(t *testing.T) {
 	views := newTwoViews(t)
-	for _, tag := range []string{"dns-own", "dns-other"} {
-		if !views.own.IsOwnLink(session.ContextWithInbound(context.Background(), &session.Inbound{Tag: tag})) {
-			t.Errorf("a query by the tag %q was not taken for the core's own", tag)
-		}
+	lookup(t, views.own, "own.test")
+	lookup(t, views.other, "other.test")
+	views.flows.mu.Lock()
+	ownCtx, otherCtx := views.flows.ctxs[""], views.flows.ctxs["other"]
+	views.flows.mu.Unlock()
+	if !views.own.IsOwnLink(ownCtx) {
+		t.Error("a query originated by the tunnel's own DNS was not taken for the core's own")
 	}
-	if views.own.IsOwnLink(session.ContextWithInbound(context.Background(), &session.Inbound{Tag: "tun"})) {
-		t.Error("an app's query was taken for the core's own")
+	if !views.own.IsOwnLink(otherCtx) {
+		t.Error("a query originated by an installed rule set's DNS was not taken for the core's own")
+	}
+	// A listener inbound that happens to share a tag with a DNS view must never be mistaken for an
+	// internal DNS query.
+	for _, tag := range []string{"dns-own", "dns-other", "tun"} {
+		if views.own.IsOwnLink(session.ContextWithInbound(context.Background(), &session.Inbound{Tag: tag})) {
+			t.Errorf("a non-DNS query carrying inbound tag %q was taken for the core's own", tag)
+		}
 	}
 	if views.own.MayUseSystemResolver() {
 		t.Error("two rule sets with name servers of their own were said to use the system resolver")
@@ -202,13 +221,17 @@ func TestTheDNSOfEveryRuleSetIsPartOfTheCoresDNS(t *testing.T) {
 	}
 	lookup(t, views.other, "site.test")
 	common.Must(views.own.Close())
-	select {
-	case set := <-views.flows.ended:
-		if set != "other" {
-			t.Fatalf("the flow of the rule set %q ended, the one open was of \"other\"", set)
+	ended := map[string]bool{}
+	for len(ended) < 2 {
+		select {
+		case set := <-views.flows.ended:
+			ended[set] = true
+		case <-time.After(5 * time.Second):
+			t.Fatalf("only flows %v ended when the core's DNS closed, want both \"\" and \"other\"", ended)
 		}
-	case <-time.After(5 * time.Second):
-		t.Fatal("the name server flow of the rule set \"other\" outlived the core's DNS")
+	}
+	if !ended[""] || !ended["other"] {
+		t.Fatalf("ended flows %v, want both \"\" and \"other\"", ended)
 	}
 }
 
@@ -255,12 +278,15 @@ func TestADNSToldOfAnotherServerRetiresItsNameServerConnections(t *testing.T) {
 }
 
 // A rule set that could not be installed leaves no DNS behind: its name servers' connections end,
-// what comes back in by its tag is no query of the core's own, and its name is free.
+// a query from its dropped DNS is no longer the core's own, and its name is free.
 func TestTheDNSOfARuleSetThatWasNotInstalledIsDropped(t *testing.T) {
 	views := newTwoViews(t)
 	lookup(t, views.other, "site.test")
-	if !views.own.IsOwnLink(session.ContextWithInbound(context.Background(), &session.Inbound{Tag: "dns-other"})) {
-		t.Fatal("a query by the tag of the DNS of a rule set is not the core's own")
+	views.flows.mu.Lock()
+	otherCtx := views.flows.ctxs["other"]
+	views.flows.mu.Unlock()
+	if !views.own.IsOwnLink(otherCtx) {
+		t.Fatal("a query from the DNS of an installed rule set is not the core's own")
 	}
 	views.own.DropView("other")
 	select {
@@ -271,8 +297,8 @@ func TestTheDNSOfARuleSetThatWasNotInstalledIsDropped(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("the name server flow of the dropped DNS stayed open")
 	}
-	if views.own.IsOwnLink(session.ContextWithInbound(context.Background(), &session.Inbound{Tag: "dns-other"})) {
-		t.Error("a query by the tag of the dropped DNS was taken for the core's own")
+	if views.own.IsOwnLink(otherCtx) {
+		t.Error("a query from the dropped DNS was still taken for the core's own")
 	}
 	if _, err := views.own.NewView("other", viewConfig("dns-other", "other-server.test", "203.0.113.2")); err != nil {
 		t.Errorf("the name of the dropped DNS is not free: %v", err)

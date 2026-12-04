@@ -253,11 +253,29 @@ class Automation(saved: JSONObject) {
                 }
             }
         private data class CoreMember(val node: JSONObject, val route: JSONObject?, val preference: String?, val sameGeofiles: Boolean)
+        /** The SHA-256 digests of the original downloaded geofiles for each link configured on [route] (`geoip`, `geosite`);
+         *  null when any configured link has no recorded digest. */
+        fun geofileDigests(route: JSONObject?): Map<String, String>? {
+            val links = geofileLinks(route)
+            val wanted = listOf("geoip", "geosite").filterIndexed { index, _ -> links[index].isNotEmpty() }
+            if (wanted.isEmpty()) return emptyMap()
+            val byName = route?.objects("geofiles").orEmpty().mapNotNull { file ->
+                val name = file.string("name"); val digest = file.string("originalSha256")
+                if (name.isNotEmpty() && digest.isNotEmpty()) name to digest else null
+            }.toMap()
+            val result = LinkedHashMap<String, String>()
+            for (name in wanted) {
+                val digest = byName[name] ?: return null
+                result[name] = digest
+            }
+            return result
+        }
         /** Each of [ids] as its own start compiles it, and whether its rules read the lists of the files of the tunnel that the
          *  server [started] starts ([coreCandidates]). */
         private fun coreMembers(sources: List<JSONObject>, routes: List<JSONObject>, assignments: JSONObject, settings: JSONObject, started: String, ids: Collection<String>): List<CoreMember> {
             val runs = coreRunnable(sources, routes, assignments)
             val own = runs[started]?.second
+            val ownDigests = geofileDigests(own)
             val inherited = settings.string("profilePreferredIP", "inherit")
             fun empty(route: JSONObject?) = route?.strings("skippedGeodata").orEmpty().toSet()
             val same = HashMap<String, Boolean>()
@@ -267,6 +285,12 @@ class Automation(saved: JSONObject) {
                 if (route == null) return true
                 return same.getOrPut(route.string("id")) {
                     if (route.string("geofileStatus") != "ready") return@getOrPut false
+                    val ownRev = own?.string("assetRevision").orEmpty()
+                    val sameRevision = ownRev.isNotEmpty() && ownRev == route.string("assetRevision")
+                    if (!sameRevision) {
+                        val itsDigests = geofileDigests(route)
+                        if (ownDigests == null || itsDigests == null || ownDigests != itsDigests) return@getOrPut false
+                    }
                     // The lists only one of the two profiles' files have; without any, its rules are not read, which a
                     // profile may have megabytes of.
                     val apart = (empty(own) - empty(route)) + (empty(route) - empty(own))
@@ -331,6 +355,38 @@ class Automation(saved: JSONObject) {
                 sections.getOrPut(JSONObject().put("dns", dns ?: JSONObject.NULL).toString()) { mutableListOf() }.add(endpoint)
             }
             return sections
+        }
+        /** Extends [owners] with every outbound tag listed as a member of a backup's rule set. */
+        fun ruleSetOwners(config: JSONObject, owners: Map<String, String>): Map<String, String> {
+            val result = HashMap(owners)
+            config.mapObject("elarniRuleSets").objects("sets").forEach { set ->
+                val members = set.strings("members")
+                val owner = members.firstNotNullOfOrNull { owners[it] } ?: return@forEach
+                members.forEach { result[it] = owner }
+            }
+            return result
+        }
+        /** Resolves DNS host mappings per section via [lookup]. If every endpoint in a section is [optional] (belongs only
+         *  to backups), a matcher error marks those endpoints failed instead of aborting primary startup. */
+        fun resolveEndpointMappings(
+            config: JSONObject,
+            endpoints: List<JSONObject>,
+            optional: (JSONObject) -> Boolean,
+            lookup: (section: String, hosts: List<String>) -> JSONObject,
+        ): Pair<Map<String, JSONObject>, Set<String>> {
+            val found = HashMap<String, JSONObject>()
+            val failed = HashSet<String>()
+            endpointSections(config, endpoints).forEach { (section, its) ->
+                val allOptional = its.all(optional)
+                try {
+                    val mappings = lookup(section, its.map { it.getString("host") }.distinct())
+                    its.forEach { endpoint -> mappings.optJSONObject(endpoint.getString("host"))?.let { found[endpoint.getString("addressPath")] = it } }
+                } catch (error: Exception) {
+                    if (!allOptional) throw error
+                    its.forEach { failed.add(it.getString("addressPath")) }
+                }
+            }
+            return found to failed
         }
         /** [compiled] is compileProfile's "failover" for the [backups] it was given, and [prepared] that config once its addresses
          *  are resolved, where a server that has none is a closed outbound. Null when there is nothing to move to, or no page

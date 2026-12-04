@@ -59,7 +59,7 @@ class RoutingAssets(context: Context) {
                 if (source.string("etag").isNotEmpty() || source.string("lastModified").isNotEmpty())
                     FileOutputStream(File(stage, "$name.source.json")).use { it.write(source.toString().toByteArray()); it.fd.sync() }
                 Native.call("countGeoData", obj("name" to name, "geoType" to if (name == "geoip") "ip" else "domain", "datDir" to stage.absolutePath))
-                files.put(obj("name" to name, "source" to url, "bytes" to reduced.length(), "originalBytes" to input.length(), "updatedAt" to now()))
+                files.put(obj("name" to name, "source" to url, "bytes" to reduced.length(), "originalBytes" to input.length(), "originalSha256" to sha256(input), "updatedAt" to now()))
             }
             if (missing.isNotEmpty()) throw AppFailure("missing_geodata:" + missing.joinToString(","))
             val same = previous.isNotEmpty() && listOf("geoip.dat", "geoip.original.dat", "geosite.dat", "geosite.original.dat").all { name ->
@@ -83,6 +83,18 @@ class RoutingAssets(context: Context) {
         } finally { if (!committed) stage.deleteRecursively() }
     }
     /** Compares two files a chunk at a time; an original may be far larger than the app heap allows reading whole. */
+    private fun sha256(file: File): String {
+        val digest = java.security.MessageDigest.getInstance("SHA-256")
+        file.inputStream().use { input ->
+            val buffer = ByteArray(65536)
+            while (true) {
+                val read = input.read(buffer)
+                if (read < 0) break
+                digest.update(buffer, 0, read)
+            }
+        }
+        return digest.digest().joinToString("") { "%02x".format(it) }
+    }
     private fun sameContent(a: File, b: File): Boolean {
         if (a.length() != b.length()) return false
         fun java.io.InputStream.fill(buffer: ByteArray): Int {

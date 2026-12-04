@@ -132,9 +132,13 @@ class Engine(private val app: ElarniApplication, private val assets: RoutingAsse
     /** The names a start of server [id] looks up in DNS: not one its host mapping blocks or gives addresses, nor an address. */
     fun names(catalog: Catalog, id: String): List<String> {
         // A start of the selected server takes the servers its core may move to as well.
-        val config = catalog.compileTunnel(id, if (id == catalog.selected) catalog.coreBackups() else emptyList(), app).first
+        val backups = if (id == catalog.selected) catalog.coreBackups() else emptyList()
+        val (config, failover) = catalog.compileTunnel(id, backups, app)
         val endpoints = physicalEndpoints(config)
-        return lookupNames(endpoints, mappings(config, endpoints))
+        val owners = Automation.ruleSetOwners(config, Automation.coreServers(failover, backups))
+        val assetDirectory = assets.directory(catalog.routeFor(id)?.string("assetRevision") ?: "")
+        val (mappings, failed) = mappings(config, endpoints, assetDirectory) { Automation.endpointOutbound(config, it) in owners }
+        return lookupNames(endpoints.filter { it.getString("addressPath") !in failed }, mappings)
     }
     private fun lookupNames(endpoints: List<JSONObject>, mappings: Map<String, JSONObject>): List<String> {
         return endpoints.mapNotNull { endpoint ->
@@ -146,15 +150,17 @@ class Engine(private val app: ElarniApplication, private val assets: RoutingAsse
     }
     private fun physicalEndpoints(config: JSONObject) = Native.domain("profileEndpoints", obj("config" to config)).objects("endpoints").filter { it.optBoolean("physical") }
     /** What the hosts of the DNS each of a tunnel's [endpoints] is found under say of its name, by the endpoint's address
-     *  path: a backup under a rule set has that rule set's ([Automation.endpointSections]). */
-    private fun mappings(config: JSONObject, endpoints: List<JSONObject>): Map<String, JSONObject> {
-        val found = HashMap<String, JSONObject>()
-        Automation.endpointSections(config, endpoints).forEach { (section, its) ->
-            val mappings = Native.call("profileHostMappings", obj("configJSON" to section, "hosts" to JSONArray(its.map { it.getString("host") }.distinct())))
-            its.forEach { endpoint -> mappings.optJSONObject(endpoint.getString("host"))?.let { found[endpoint.getString("addressPath")] = it } }
+     *  path: a backup under a rule set has that rule set's ([Automation.endpointSections]). Sections belonging solely to
+     *  backups isolate matcher errors into the returned failed-paths set instead of aborting primary startup. */
+    private fun mappings(
+        config: JSONObject,
+        endpoints: List<JSONObject>,
+        assetDirectory: String,
+        optional: (JSONObject) -> Boolean,
+    ): Pair<Map<String, JSONObject>, Set<String>> =
+        Automation.resolveEndpointMappings(config, endpoints, optional) { section, hosts ->
+            Native.call("profileHostMappings", obj("configJSON" to section, "hosts" to JSONArray(hosts), "androidAssetDirectory" to assetDirectory))
         }
-        return found
-    }
     /** The settings server [id] is reached under: its own IP preference before the one the settings give every server. */
     private fun nodeSettings(catalog: Catalog, id: String): JSONObject {
         val preference = catalog.node(id).string("ipPreference")
@@ -171,22 +177,26 @@ class Engine(private val app: ElarniApplication, private val assets: RoutingAsse
     private fun prepareTunnel(catalog: Catalog, id: String, inboundAuth: JSONObject?, answers: Map<String, Result<List<InetAddress>>>, backups: List<String>): Prepared {
         val (config, failover) = catalog.compileTunnel(id, backups, app, inboundAuth)
         val endpoints = physicalEndpoints(config)
-        val resolved = JSONObject(); val unavailable = JSONArray(); val mappings = mappings(config, endpoints)
+        val resolved = JSONObject(); val unavailable = JSONArray()
         val settings = catalog.settings
         // A backup's endpoint is reached as that server's own settings say: the address family the user chose for the server
         // in front of it says nothing of this one.
-        val owners = Automation.coreServers(failover, backups)
+        val owners = Automation.ruleSetOwners(config, Automation.coreServers(failover, backups))
+        val assetDirectory = assets.directory(catalog.routeFor(id)?.string("assetRevision") ?: "")
+        val (mappings, failedMappings) = mappings(config, endpoints, assetDirectory) { Automation.endpointOutbound(config, it) in owners }
         val reached = HashMap<String, JSONObject>()
         fun reachedAs(endpoint: JSONObject) = (owners[Automation.endpointOutbound(config, endpoint)] ?: id).let { owner -> reached.getOrPut(owner) { nodeSettings(catalog, owner) } }
         // The names nobody looked up are asked together: one after another, each would wait 5 s for a DNS that does not answer.
-        val known = lookupNames(endpoints, mappings).filter { it !in answers }.let { if (it.isEmpty()) answers else answers + lookUp(it).await() }
+        val resolvable = endpoints.filter { it.getString("addressPath") !in failedMappings }
+        val known = lookupNames(resolvable, mappings).filter { it !in answers }.let { if (it.isEmpty()) answers else answers + lookUp(it).await() }
         // Where the backups' outbounds are in the config ("/outbounds/<index>/…"): a name of theirs without an answer does not
         // make a failed start one the network coming up may mend.
-        val standIns = Automation.standInTags(failover).let { tags ->
+        val standIns = owners.keys.let { tags ->
             if (tags.isEmpty()) emptyList() else config.objects("outbounds").withIndex().filter { it.value.string("tag") in tags }.map { "/outbounds/${it.index}/" } }
         var unanswered: java.net.UnknownHostException? = null
         endpoints.forEach { endpoint ->
             val path = endpoint.getString("addressPath")
+            if (path in failedMappings) { unavailable.put(path); return@forEach }
             try { resolved.put(path, addresses(endpoint, reachedAs(endpoint), mappings[path] ?: JSONObject(), known).first().hostAddress) }
             catch (error: Exception) {
                 unavailable.put(path)
@@ -297,7 +307,8 @@ class Engine(private val app: ElarniApplication, private val assets: RoutingAsse
         }?.let { return it }
         val config = catalog.compile(id, app)
         val endpoint = Native.domain("profileEndpoints", obj("config" to config)).objects("endpoints").firstOrNull { it.optBoolean("physical") } ?: throw AppFailure("unsupported_ping_method")
-        val target = endpoint to (mappings(config, listOf(endpoint))[endpoint.getString("addressPath")] ?: JSONObject())
+        val assetDirectory = assets.directory(catalog.routeFor(id)?.string("assetRevision") ?: "")
+        val target = endpoint to (mappings(config, listOf(endpoint), assetDirectory) { false }.first[endpoint.getString("addressPath")] ?: JSONObject())
         if (keep) synchronized(probeTargets) { if (probeEpoch == epoch) probeTargets[id] = target }
         return target
     }

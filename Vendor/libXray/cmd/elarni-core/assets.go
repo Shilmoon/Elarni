@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -162,8 +163,12 @@ func prepareAssets(root string, request assetRequest, fetch assetFetch) (any, er
 		if err != nil || !json.Valid(counts) {
 			return nil, errors.New("invalid_geodata")
 		}
+		digest, errDigest := sha256AssetFile(original)
+		if errDigest != nil {
+			return nil, errors.New("assets_unavailable")
+		}
 		files = append(files, map[string]any{"name": name, "source": url, "bytes": targetInfo.Size(),
-			"originalBytes": originalInfo.Size(), "updatedAt": float64(time.Now().UnixMilli()) / 1000})
+			"originalBytes": originalInfo.Size(), "originalSha256": digest, "updatedAt": float64(time.Now().UnixMilli()) / 1000})
 	}
 	if len(missing) > 0 {
 		return map[string]any{"missing": missing}, missing
@@ -182,6 +187,19 @@ func prepareAssets(root string, request assetRequest, fetch assetFetch) (any, er
 	}
 	return map[string]any{"assetRevision": revision, "geofiles": files,
 		"geofileStatus": "ready", "reductionStatus": status, "skippedGeodata": skipped}, nil
+}
+
+func sha256AssetFile(path string) (string, error) {
+	file, err := os.Open(path)
+	if err != nil {
+		return "", err
+	}
+	defer file.Close()
+	hash := sha256.New()
+	if _, err := io.Copy(hash, file); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(hash.Sum(nil)), nil
 }
 
 // assetSource is stored beside an original; its validators hold only for the link it came from.

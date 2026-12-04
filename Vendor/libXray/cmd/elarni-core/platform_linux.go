@@ -135,7 +135,7 @@ func platformRequest(method string, payload json.RawMessage) (any, error, bool) 
 			return nil, errors.New("invalid_assets"), true
 		}
 		return map[string]any{}, retireAssets(root, request.Keep), true
-	case "runXrayFromJson", "ping", "validateConfig":
+	case "runXrayFromJson", "ping", "validateConfig", "profileHostMappings":
 		var request struct {
 			AssetRevision string `json:"assetRevision"`
 			PacketPath    bool   `json:"packetPath"`

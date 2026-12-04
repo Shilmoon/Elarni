@@ -24,7 +24,7 @@ func watchedPipe(t *testing.T, health *Health) (*stat.CounterConnection, net.Con
 		_ = near.Close()
 		_ = far.Close()
 	})
-	return health.watch(near, nil, nil, false).(*stat.CounterConnection), far
+	return health.watch(context.Background(), near, nil, nil, false).(*stat.CounterConnection), far
 }
 
 // ended reports whether the other end of a pipe was closed.
@@ -54,7 +54,7 @@ func TestHealthCountsARequestSentThroughABufferedWriter(t *testing.T) {
 	}
 	defer far.Close()
 	health := &Health{}
-	connection := health.watch(near, nil, nil, false)
+	connection := health.watch(context.Background(), near, nil, nil, false)
 	writer := buf.NewBufferedWriter(buf.NewWriter(connection))
 	if _, err := writer.Write([]byte("header and request")); err != nil {
 		t.Fatal(err)
@@ -219,7 +219,7 @@ func TestHealthLeavesProbesOutOfTheEvidence(t *testing.T) {
 	}
 	near, far := net.Pipe()
 	defer far.Close()
-	probe := health.watch(near, nil, nil, true).(*stat.CounterConnection)
+	probe := health.watch(context.Background(), near, nil, nil, true).(*stat.CounterConnection)
 	probe.WriteCounter.Add(10)
 	if view := health.View(time.Time{}); !view.Asked.IsZero() {
 		t.Fatalf("with a probe that waits: %+v", view)

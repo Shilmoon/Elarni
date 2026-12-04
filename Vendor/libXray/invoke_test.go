@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"net"
 	"net/http"
+	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
@@ -14,7 +16,10 @@ import (
 
 	"github.com/xtls/libxray/xray"
 	"github.com/xtls/xray-core/common/errors"
+	"github.com/xtls/xray-core/common/geodata"
+	"github.com/xtls/xray-core/common/platform"
 	"github.com/xtls/xray-core/transport/internet"
+	"google.golang.org/protobuf/proto"
 )
 
 // A single successful probe cannot catch serial admission or one temporary
@@ -463,5 +468,56 @@ func TestFailoverThroughInvoke(t *testing.T) {
 	}
 	if ok, data := call("readFailover", nil); !ok || data["running"] != false {
 		t.Fatalf("a selector nobody asked for: %v %v", ok, data)
+	}
+}
+
+func TestProfileHostMappingsUsesAssetDirectory(t *testing.T) {
+	dir := t.TempDir()
+	raw, err := proto.Marshal(&geodata.GeoSiteList{Entry: []*geodata.GeoSite{{
+		Code:   "CUSTOM",
+		Domain: []*geodata.Domain{{Value: "edge.custom.test", Type: geodata.Domain_Full}},
+	}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "geosite.dat"), raw, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	call := func(assetDir *string) (bool, map[string]any) {
+		payload := map[string]any{
+			"configJSON": `{"dns":{"hosts":{"geosite:custom":"192.0.2.9"}}}`,
+			"hosts":      []string{"edge.custom.test"},
+		}
+		if assetDir != nil {
+			payload["assetDirectory"] = *assetDir
+		}
+		req, _ := json.Marshal(map[string]any{
+			"apiVersion": 1,
+			"method":     LibXrayMethodProfileHostMappings,
+			"payload":    payload,
+		})
+		var response struct {
+			Success bool           `json:"success"`
+			Data    map[string]any `json:"data"`
+		}
+		if err := json.Unmarshal([]byte(Invoke(string(req))), &response); err != nil {
+			t.Fatal(err)
+		}
+		return response.Success, response.Data
+	}
+	ok, data := call(&dir)
+	if !ok {
+		t.Fatalf("expected geosite:custom to resolve from assetDirectory %q", dir)
+	}
+	entry, _ := data["edge.custom.test"].(map[string]any)
+	addrs, _ := entry["addresses"].([]any)
+	if len(addrs) != 1 || addrs[0] != "192.0.2.9" {
+		t.Fatalf("unexpected mapping from assetDirectory: %#v", data)
+	}
+	// An explicit empty assetDirectory must not inherit a stale xray.location.asset env var.
+	t.Setenv(platform.AssetLocation, dir)
+	empty := ""
+	if ok, data := call(&empty); ok {
+		t.Fatalf("empty assetDirectory leaked stale env assets: %#v", data)
 	}
 }

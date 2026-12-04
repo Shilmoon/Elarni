@@ -553,7 +553,9 @@ class AutomationTest {
         val sites = mapOf("r1" to "full:example.com", "r3" to "full:example.org", "r4" to "full:example.com", "r5" to "full:example.net", "off" to "full:example.com")
         // [unready] are the profiles whose geofiles are not there, each with the status it has.
         fun routes(unready: Map<String, String> = emptyMap()) = sites.map { (id, site) -> obj("id" to id, "enabled" to (id != "off"),
-            "profile" to obj("Geositeurl" to if (id in setOf("r4", "r5")) lists else ""), "geofileStatus" to (unready[id] ?: "ready"), "routeModel" to model(site)) }
+            "profile" to obj("Geositeurl" to if (id in setOf("r4", "r5")) lists else ""), "geofileStatus" to (unready[id] ?: "ready"),
+            "geofiles" to JSONArray(if (id in setOf("r4", "r5")) listOf(obj("name" to "geosite", "originalSha256" to "digest-v1")) else emptyList<Any>()),
+            "routeModel" to model(site)) }
         val ids = listOf("a", "v4", "link", "c", "d", "e", "f", "g")
         val config = obj("enabled" to true, "policy" to "orderedFallback", "nodeIDs" to JSONArray(ids))
         fun candidates(selected: String, settings: JSONObject = JSONObject(), unready: Map<String, String> = emptyMap()): Map<String, JSONObject> {
@@ -596,16 +598,23 @@ class AutomationTest {
     // The core reads the selected server's files for a backup's rules too. A list those files lack is an empty one in them, where
     // a rule matches nothing and a negated one everything; the preparation of each profile's files says which ("skippedGeodata").
     @Test fun aBackupWhoseRulesNameAListOnlyOneProfilesFilesHaveDoesNotReadTheSameLists() {
-        fun same(held: List<String> = emptyList(), own: List<String> = emptyList(), ips: List<String> = emptyList(), domains: List<String> = emptyList(), config: JSONObject = JSONObject()): Boolean {
-            fun route(id: String, rule: JSONObject, empty: List<String>) = obj("id" to id, "enabled" to true, "profile" to obj("Geoipurl" to "https://fixture.invalid/geoip.dat"),
-                "geofileStatus" to "ready", "skippedGeodata" to JSONArray(empty), "routeModel" to obj("rules" to JSONArray(listOf(rule))))
-            val routes = listOf(route("r1", obj("action" to "direct", "domains" to JSONArray(), "ips" to JSONArray(listOf("geoip:us"))), held),
-                route("r2", obj("action" to "direct", "domains" to JSONArray(domains), "ips" to JSONArray(ips)), own))
+        fun same(held: List<String> = emptyList(), own: List<String> = emptyList(), ips: List<String> = emptyList(), domains: List<String> = emptyList(), config: JSONObject = JSONObject(),
+                 heldDigest: String? = "geoip-v1", ownDigest: String? = "geoip-v1"): Boolean {
+            fun route(id: String, rule: JSONObject, empty: List<String>, digest: String?) = obj("id" to id, "enabled" to true, "profile" to obj("Geoipurl" to "https://fixture.invalid/geoip.dat"),
+                "geofileStatus" to "ready", "skippedGeodata" to JSONArray(empty),
+                "geofiles" to JSONArray(if (digest != null) listOf(obj("name" to "geoip", "originalSha256" to digest)) else emptyList<Any>()),
+                "routeModel" to obj("rules" to JSONArray(listOf(rule))))
+            val routes = listOf(route("r1", obj("action" to "direct", "domains" to JSONArray(), "ips" to JSONArray(listOf("geoip:us"))), held, heldDigest),
+                route("r2", obj("action" to "direct", "domains" to JSONArray(domains), "ips" to JSONArray(ips)), own, ownDigest))
             val sources = listOf(obj("id" to "one", "nodes" to JSONArray(listOf(obj("id" to "a", "format" to "xrayProfile", "config" to JSONObject())))),
                 obj("id" to "two", "nodes" to JSONArray(listOf(obj("id" to "b", "format" to "xrayProfile", "config" to config)))))
             return Automation.coreCandidates(sources, routes, obj("one" to "r1", "two" to "r2"), JSONObject(), "a", listOf("b")).single().getBoolean("sameGeofiles")
         }
         assertTrue(same(ips = listOf("geoip:ru")))
+        // Independently refreshed files from the same link with different contents (or missing digests across revisions) must not be shared.
+        assertFalse(same(ips = listOf("geoip:ru"), heldDigest = "geoip-v1", ownDigest = "geoip-v2"))
+        assertFalse(same(ips = listOf("geoip:ru"), heldDigest = "geoip-v1", ownDigest = null))
+        assertFalse(same(ips = listOf("geoip:ru"), heldDigest = null, ownDigest = "geoip-v1"))
         // Empty in the files the core holds, the list itself in its own: however its rule writes the name.
         listOf("geoip:ru", "!geoip:RU", "geoip:!ru").forEach { assertFalse(it, same(held = listOf("geoip:ru"), ips = listOf(it))) }
         assertFalse(same(held = listOf("geosite:test"), domains = listOf("geosite:TEST@ads")))
@@ -752,5 +761,55 @@ class AutomationTest {
         assertNull("Another tunnel's outbound", Automation.coreState(reply("f-9"), nodes))
         assertNull(Automation.coreState(reply("f-2", running = false), nodes))
         assertNull(Automation.coreState(obj("running" to true), nodes))
+    }
+
+    @Test fun backupDnsMatcherFailureDoesNotAbortPrimaryStartup() {
+        val ownDns = obj("hosts" to obj("primary.example" to "192.0.2.1"))
+        val badBackupDns = obj("hosts" to obj("geosite:missing" to "192.0.2.9"))
+        val goodBackupDns = obj("hosts" to obj("good.example" to "192.0.2.2"))
+        val config = obj(
+            "dns" to ownDns,
+            "outbounds" to JSONArray(listOf("proxy", "f-bad", "f-bad-helper", "f-good").map { obj("tag" to it) }),
+            "elarniRuleSets" to obj("sets" to JSONArray(listOf(
+                obj("name" to "s-bad", "members" to JSONArray(listOf("f-bad", "f-bad-helper")), "dns" to badBackupDns),
+                obj("name" to "s-good", "members" to JSONArray(listOf("f-good")), "dns" to goodBackupDns),
+            ))),
+        )
+        val compiled = obj("balancer" to "elarni-failover", "members" to JSONArray(listOf(
+            obj("tag" to "proxy"),
+            obj("tag" to "f-bad", "candidate" to 0),
+            obj("tag" to "f-good", "candidate" to 1),
+        )))
+        val owners = Automation.ruleSetOwners(config, Automation.coreServers(compiled, listOf("b-bad", "b-good")))
+        assertEquals("b-bad", owners["f-bad-helper"])
+        val endpoints = listOf(
+            obj("host" to "primary.example", "addressPath" to "/outbounds/0/settings/vnext/0/address"),
+            obj("host" to "bad.example", "addressPath" to "/outbounds/1/settings/vnext/0/address"),
+            obj("host" to "helper.example", "addressPath" to "/outbounds/2/settings/address"),
+            obj("host" to "good.example", "addressPath" to "/outbounds/3/settings/vnext/0/address"),
+        )
+        val (mappings, failed) = Automation.resolveEndpointMappings(
+            config,
+            endpoints,
+            optional = { Automation.endpointOutbound(config, it) in owners },
+        ) { section, _ ->
+            if (section.contains("geosite:missing")) throw AppFailure("invalid_profile")
+            if (section.contains("primary.example")) obj("primary.example" to obj("addresses" to JSONArray(listOf("192.0.2.1"))))
+            else obj("good.example" to obj("addresses" to JSONArray(listOf("192.0.2.2"))))
+        }
+        assertEquals(setOf("/outbounds/1/settings/vnext/0/address", "/outbounds/2/settings/address"), failed)
+        assertEquals(listOf("192.0.2.1"), mappings.getValue("/outbounds/0/settings/vnext/0/address").strings("addresses"))
+        assertEquals(listOf("192.0.2.2"), mappings.getValue("/outbounds/3/settings/vnext/0/address").strings("addresses"))
+        // A matcher failure on the primary's own section must still fail startup.
+        var threw = false
+        try {
+            Automation.resolveEndpointMappings(config, endpoints, optional = { Automation.endpointOutbound(config, it) in owners }) { section, _ ->
+                if (section.contains("primary.example")) throw AppFailure("invalid_profile")
+                JSONObject()
+            }
+        } catch (_: AppFailure) {
+            threw = true
+        }
+        assertTrue("Primary DNS matcher failure must propagate", threw)
     }
 }

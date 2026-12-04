@@ -5,6 +5,7 @@ import (
 	"context"
 	go_errors "errors"
 	"fmt"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -16,7 +17,6 @@ import (
 	"github.com/xtls/xray-core/common/geodata"
 	"github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/probe"
-	"github.com/xtls/xray-core/common/session"
 	"github.com/xtls/xray-core/common/utils"
 	"github.com/xtls/xray-core/features/dns"
 	"github.com/xtls/xray-core/features/routing"
@@ -193,7 +193,10 @@ func New(ctx context.Context, config *Config) (*DNS, error) {
 		}
 	}
 
-	return &DNS{
+	// Elarni: marks queries originated by this DNS instance (or one of its rule-set views) so
+	// IsOwnLink identifies internal DNS traffic by context origin instead of matching inbound tags
+	// across standby views.
+	server := &DNS{
 		hosts:                  hosts,
 		ipOption:               &ipOption,
 		clients:                clients,
@@ -205,7 +208,9 @@ func New(ctx context.Context, config *Config) (*DNS, error) {
 		enableParallelQuery:    config.EnableParallelQuery,
 		checkSystem:            checkSystem,
 		script:                 script,
-	}, nil
+	}
+	server.ctx = context.WithValue(ctx, ownLinkKey{}, server)
+	return server, nil
 }
 
 // Type implements common.HasType.
@@ -262,19 +267,15 @@ func (s *DNS) Close() error {
 	return nil
 }
 
+// ownLinkKey identifies a query originated by a DNS instance (or one of its rule-set views).
+type ownLinkKey struct{}
+
 // IsOwnLink implements proxy.dns.ownLinkVerifier
 func (s *DNS) IsOwnLink(ctx context.Context) bool {
-	inbound := session.InboundFromContext(ctx)
-	if inbound == nil {
-		return false
-	}
-	// Elarni: of the DNS of any rule set.
-	for _, view := range s.every() {
-		for _, client := range view.clients {
-			if client.tag == inbound.Tag {
-				return true
-			}
-		}
+	// Elarni: identify internal DNS traffic by the originating DNS instance in ctx, never by
+	// matching an inbound tag against standby views (whose tag could collide with a real listener).
+	if origin, ok := ctx.Value(ownLinkKey{}).(*DNS); ok && origin != nil {
+		return slices.Contains(s.every(), origin)
 	}
 	return false
 }

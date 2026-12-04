@@ -1254,3 +1254,80 @@ func TestFailoverRefusesWhatTheCoreLacks(t *testing.T) {
 		t.Fatal("a refused selector runs")
 	}
 }
+
+// A probe whose HTTP/1.1 proxy accepts CONNECT and never replies must close the physical outbound
+// socket when the probe expires, not leave the outbound blocked in http.ReadResponse.
+func TestFailoverProbeExpirationClosesStalledHTTPProxySocket(t *testing.T) {
+	silentProxy, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer silentProxy.Close()
+
+	accepted := make(chan struct{}, 4)
+	closed := make(chan struct{}, 4)
+	go func() {
+		for {
+			conn, err := silentProxy.Accept()
+			if err != nil {
+				return
+			}
+			accepted <- struct{}{}
+			go func(c net.Conn) {
+				defer func() {
+					_ = c.Close()
+					closed <- struct{}{}
+				}()
+				// Read the CONNECT request and then stay completely silent until the client closes.
+				buf := make([]byte, 1024)
+				for {
+					if _, err := c.Read(buf); err != nil {
+						return
+					}
+				}
+			}(conn)
+		}
+	}()
+
+	proxyAddr := silentProxy.Addr().(*net.TCPAddr)
+	config := fmt.Sprintf(`{
+		"log": {"loglevel": "none"},
+		"outbounds": [
+			{"tag": "a", "protocol": "http", "settings": {"servers": [{"address": "127.0.0.1", "port": %d}]}},
+			{"tag": "b", "protocol": "http", "settings": {"servers": [{"address": "127.0.0.1", "port": %d}]}}
+		],
+		"routing": {
+			"balancers": [{"tag": "elarni-failover", "selector": ["elarni-exact:a"]}],
+			"rules": [{"type": "field", "network": "tcp,udp", "balancerTag": "elarni-failover"}]
+		}
+	}`, proxyAddr.Port, proxyAddr.Port)
+	if err := RunXrayFromJSON(config); err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		StopFailover()
+		_ = StopXray()
+	}()
+	timings := testFailoverTimings()
+	timings.probe = 120 * time.Millisecond
+	timings.hedge = 200 * time.Millisecond
+	timings.spacing = 0
+	if err := startFailover(FailoverSpec{
+		Balancer: "elarni-failover",
+		Members:  []string{"a", "b"},
+		Targets:  []FailoverTarget{{URL: "http://probe.test/"}},
+	}, timings); err != nil {
+		t.Fatal(err)
+	}
+	FailoverNetworkChanged()
+	select {
+	case <-accepted:
+	case <-time.After(2 * time.Second):
+		t.Fatal("silent proxy never received the probe connection")
+	}
+	select {
+	case <-closed:
+	case <-time.After(2 * time.Second):
+		t.Fatal("physical probe socket stayed open after probe expired")
+	}
+}

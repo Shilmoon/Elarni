@@ -556,6 +556,21 @@ final class RoutingStore {
     // The files `own`'s tunnel has: made for the rules it has now, and when reduced, holding the lists they were made
     // for and no other, which are the profile's own and the other profiles' of that time.
     guard let held, held.geofileStatus == "ready" else { return false }
+    // Files fetched at different times from the same link can hold different entries for the same list name:
+    // require matching source-file digests before sharing across different asset revisions.
+    let wantedFiles: [String] = [("geoip", held.geoipURL), ("geosite", held.geositeURL)].compactMap { name, url in
+      url?.isEmpty == false ? name : nil
+    }
+    if !wantedFiles.isEmpty {
+      let sameOriginal = held.originalAssetRevision != nil && held.originalAssetRevision == its.originalAssetRevision
+      if !sameOriginal {
+        guard let heldDigests = held.originalGeofileDigests, let itsDigests = its.originalGeofileDigests,
+              wantedFiles.allSatisfy({ name in
+                guard let a = heldDigests[name], !a.isEmpty, let b = itsDigests[name], !b.isEmpty else { return false }
+                return a == b
+              }) else { return false }
+      }
+    }
     if held.reductionStatus == "reduced",
        named.external ||
        !named.lists.isSubset(of: Self.geodataLists(routeModel: held.routeModel, servers: (held.serverGeodata ?? []) + (held.otherGeodata ?? [])).lists) {
@@ -738,6 +753,7 @@ final class RoutingStore {
       updated.lastGeoRefresh = now()
       updated.assetRevision = nil
       updated.originalAssetRevision = nil
+      updated.originalGeofileDigests = nil
       updated.reductionStatus = "disabled"
       updated.skippedGeodata = nil
       try await publish(ManagedCandidate(record: updated, generation: previous.publicationGeneration))
@@ -807,6 +823,7 @@ final class RoutingStore {
       }
       let destination = assetsURL.appendingPathComponent(revision, isDirectory: true)
       updated.originalAssetRevision = revision
+      updated.originalGeofileDigests = try await Self.offMain { try Self.geofileDigests(in: destination) }
       updated.assetRevision = revision
       updated.reductionStatus = "disabled"
       updated.skippedGeodata = nil
@@ -886,6 +903,22 @@ final class RoutingStore {
       return exists == FileManager.default.fileExists(atPath: b) &&
         (!exists || FileManager.default.contentsEqual(atPath: a, andPath: b))
     }
+  }
+
+  private nonisolated static func geofileDigests(in directory: URL) throws -> [String: String] {
+    var digests: [String: String] = [:]
+    for name in ["geoip", "geosite"] {
+      let file = directory.appendingPathComponent(name + ".dat")
+      guard FileManager.default.fileExists(atPath: file.path) else { continue }
+      let handle = try FileHandle(forReadingFrom: file)
+      defer { try? handle.close() }
+      var hasher = SHA256()
+      while let chunk = try handle.read(upToCount: 65_536), !chunk.isEmpty {
+        hasher.update(data: chunk)
+      }
+      digests[name] = hasher.finalize().map { String(format: "%02x", $0) }.joined()
+    }
+    return digests
   }
 
   // A failed refresh is due again after its retry delay, like a pending one: one failure (offline at the
@@ -1386,6 +1419,7 @@ private struct RoutingRecord: Codable {
   var lastGeoRefresh: Date?
   var assetRevision: String?
   var originalAssetRevision: String?
+  var originalGeofileDigests: [String: String]?
   var geoipUpdatedAt: Date?
   var geositeUpdatedAt: Date?
   var geoipDownloadedSource: String?

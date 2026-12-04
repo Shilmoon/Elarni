@@ -189,11 +189,15 @@ func (h *Health) dialEnded(dial uint64, said, connected bool) {
 
 // watch counts a connection's bytes into the account, and into the handler's own counters after
 // it. The result is the type the raw copy of proxy.CopyRawConnIfExist looks through, with its
-// counters.
-func (h *Health) watch(connection stat.Connection, downlink, uplink stats.Counter, probe bool) stat.Connection {
+// counters. For a probe, the physical connection is also bound to ctx so an expiring probe closes
+// a stalled outbound handshake (such as an HTTP CONNECT that never replies).
+func (h *Health) watch(ctx context.Context, connection stat.Connection, downlink, uplink stats.Counter, probe bool) stat.Connection {
 	state := &watched{health: h, connection: connection, probe: probe}
 	state.heard.Store(time.Now().UnixNano())
-	if !probe {
+	var release func() bool
+	if probe {
+		release = context.AfterFunc(ctx, func() { _ = connection.Close() })
+	} else {
 		h.mu.Lock()
 		if h.open == nil {
 			h.open = map[*watched]struct{}{}
@@ -205,7 +209,14 @@ func (h *Health) watch(connection stat.Connection, downlink, uplink stats.Counte
 		Connection:   connection,
 		ReadCounter:  heardCounter{connection: state, next: downlink},
 		WriteCounter: askedCounter{connection: state, next: uplink},
-		Closed:       state.closed,
+		Closed: func() {
+			if release != nil {
+				release()
+			}
+			if !probe {
+				state.closed()
+			}
+		},
 	}
 }
 

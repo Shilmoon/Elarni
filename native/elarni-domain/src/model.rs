@@ -259,6 +259,10 @@ pub struct FailoverCandidate {
     pub server: serde_json::Value,
     #[serde(default)]
     pub routes: Option<RouteModel>,
+    /// When true, the candidate compiles with the tunnel's own `routes` (and `preferred_ip` if
+    /// unset), without duplicating a large route model in the request payload.
+    #[serde(default)]
+    pub same_routes: bool,
     #[serde(default)]
     pub preferred_ip: Option<PreferredIp>,
     /// Whether the geodata files its rules read are the files the tunnel runs with. A rule

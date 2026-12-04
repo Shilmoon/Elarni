@@ -394,11 +394,13 @@ func (f *failover) publish() {
 }
 
 // checkConnection is a connection of a probe or a transfer check. heard, when set, is told of any
-// byte that comes back; release takes the connection off the check that would close it.
+// byte that comes back; release takes the connection off the check that would close it, and cancel
+// ends the physical outbound opened for it.
 type checkConnection struct {
 	net.Conn
 	heard   *atomic.Bool
 	release func() bool
+	cancel  context.CancelFunc
 }
 
 func (c *checkConnection) Read(buffer []byte) (int, error) {
@@ -411,6 +413,9 @@ func (c *checkConnection) Read(buffer []byte) (int, error) {
 
 func (c *checkConnection) Close() error {
 	c.release()
+	if c.cancel != nil {
+		c.cancel()
+	}
 	return c.Conn.Close()
 }
 
@@ -450,25 +455,37 @@ func (f *failover) client(check context.Context, member *failoverMember, heard *
 			if err := f.pace(check); err != nil {
 				return nil, err
 			}
+			// Bind the outbound's lifetime to check rather than http.Transport's dial ctx (which
+			// net/http detaches from the request context): when the probe ends or times out, the
+			// physical socket opened by the outbound closes too instead of hanging in a handshake.
+			dialCtx, dialCancel := context.WithCancel(check)
+			stopTransport := context.AfterFunc(ctx, dialCancel)
+			defer stopTransport()
 			// The server resolves the name, no rule may send the fetch elsewhere, and the
 			// server's account takes it for what it is.
-			ctx = session.ContextWithContent(ctx, &session.Content{SkipDNSResolve: true})
-			ctx = session.SetForcedOutboundTagToContext(ctx, member.tag)
+			dialCtx = session.ContextWithContent(dialCtx, &session.Content{SkipDNSResolve: true})
+			dialCtx = session.SetForcedOutboundTagToContext(dialCtx, member.tag)
 			// It goes as the server's traffic would, by that server's rules and DNS, whichever
 			// server is in use: the DNS in use may not know where a backup's server is.
-			ctx, err = f.routes.PinTo(ctx, f.spec.Balancer, member.tag, member.set)
+			dialCtx, err = f.routes.PinTo(dialCtx, f.spec.Balancer, member.tag, member.set)
 			if err != nil {
+				dialCancel()
 				return nil, err
 			}
-			connection, err := core.Dial(proxyman.ContextWithProbe(ctx), f.server, destination)
+			connection, err := core.Dial(proxyman.ContextWithProbe(dialCtx), f.server, destination)
 			if err != nil {
+				dialCancel()
 				return nil, err
 			}
 			// The HTTP client dials apart from its request and ends neither the dial nor the TLS
 			// handshake after it with the request: a server that takes the hello and says nothing
-			// would keep the connection for good. The check's end closes it.
-			return &checkConnection{Conn: connection, heard: heard,
-				release: context.AfterFunc(check, func() { _ = connection.Close() })}, nil
+			// would keep the connection for good. The check's end closes both the pipe and the
+			// physical outbound.
+			return &checkConnection{Conn: connection, heard: heard, cancel: dialCancel,
+				release: context.AfterFunc(check, func() {
+					dialCancel()
+					_ = connection.Close()
+				})}, nil
 		}},
 		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 	}

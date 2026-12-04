@@ -22,6 +22,23 @@ import (
 var probeStartup sync.Mutex
 var probeQuarantine atomic.Int32
 
+// WithAssetScope serializes asset-reader or environment installation for a
+// synchronous configuration read against probe core startups.
+func WithAssetScope(prepare func() (func(), error), work func() error) error {
+	probeStartup.Lock()
+	defer probeStartup.Unlock()
+	if prepare != nil {
+		restore, err := prepare()
+		if err != nil {
+			return err
+		}
+		if restore != nil {
+			defer restore()
+		}
+	}
+	return work()
+}
+
 type ProbeDiagnostics struct {
 	ProbeID             uint64        `json:"probeId"`
 	Events              []probe.Event `json:"events"`

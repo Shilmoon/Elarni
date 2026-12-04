@@ -123,7 +123,7 @@ func platformRequest(method string, payload json.RawMessage) (any, error, bool) 
 		delay := time.Since(started).Milliseconds()
 		conn.Close()
 		return map[string]any{"delay": delay}, nil, true
-	case "runXrayFromJson", "ping", "validateConfig":
+	case "runXrayFromJson", "ping", "validateConfig", "profileHostMappings":
 		var request struct {
 			AssetRevision string `json:"assetRevision"`
 			PacketPath    bool   `json:"packetPath"`

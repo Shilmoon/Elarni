@@ -24,6 +24,9 @@ struct LiveTunnelChecks {
     try await coreFailover()
     try await coreFailoverUnderOwnRules()
     try await backupOwnHosts()
+    try await backupWithDifferingProviderDNSCompilesAsRuleSet()
+    try await backupLimitPreservesUserOrderAcrossRuledAndShared()
+    try await backupDnsMatcherUsesSelectedAssetsAndIsolatesFailures()
     try require(elarni_packet_abi_version() == ELARNI_PACKET_ABI_VERSION, "packet bridge ABI")
     let hosts = try invoke("profileHostMappings", ["configJSON": "{\"dns\":{\"hosts\":{\"domain:provider.test\":\"192.0.2.8\"}}}", "hosts": ["edge.provider.test"]]) as! [String: Any]
     let host = hosts["edge.provider.test"] as? [String: Any]
@@ -767,6 +770,164 @@ struct LiveTunnelChecks {
     try require(!hosts.keys.contains { $0.lowercased().hasSuffix("bank.example") } && config["elarniFailoverHosts"] == nil,
       "the backup's own hosts reached the core: \(hosts.keys.sorted())")
     print("PASS a backup's own hosts give only its own address and never join the DNS the apps ask")
+  }
+
+  // With no routing profile and the same IP preference, a primary using app DNS and a backup supplying its own
+  // untagged provider DNS must compile the backup as a rule set instead of dropping it on the shared-only path.
+  static func backupWithDifferingProviderDNSCompilesAsRuleSet() async throws {
+    let attempt = ProviderBoundaryEvidence.reset()
+    defer { ProviderBoundaryEvidence.finish(attempt) }
+    func profile(_ port: Int, dns: [String: Any]? = nil) throws -> SecretValue {
+      let outbound: [String: Any] = ["protocol": "vless", "streamSettings": ["network": "tcp", "security": "none"],
+        "settings": ["vnext": [["address": "127.0.0.1", "port": port,
+                                "users": [["id": "00000000-0000-4000-8000-000000000001", "encryption": "none"]]]]]]
+      var object: [String: Any] = ["outbounds": [outbound]]
+      if let dns { object["dns"] = dns }
+      return SecretValue(bytes: try JSONSerialization.data(withJSONObject: object, options: [.sortedKeys]))
+    }
+    var settings = TunnelRuntimeSettings.defaults
+    settings.useDNSFromJSON = true
+    settings.profileDNSMode = "inherit"
+    let plan = TunnelPlan(schemaVersion: 1, secretRef: "dns-a", socksPort: 18082, mtu: 1500,
+      dnsServers: ["192.0.2.53"], controlledRoutes: [], staticHosts: [:], outboundFormat: .xrayProfile,
+      fallbackAction: nil, routingRevision: nil, routingDigest: nil, assetRevision: nil,
+      backend: .nativeTun2Proxy, settings: settings,
+      failover: TunnelFailover(servers: ["dns-b"], targets: ["http://127.0.0.1:9/"],
+        members: [TunnelFailover.Member(routingRevision: nil, routingDigest: nil, assetRevision: nil, preferredIP: nil, sameGeofiles: true)]))
+    try plan.validate()
+    let core = NativeXrayCore()
+    var endpoint = try profile(443)
+    defer { endpoint.clear() }
+    let prepared = try await core.prepare(plan: plan, endpoint: &endpoint,
+      servers: ["dns-b": try profile(444, dns: ["servers": ["9.9.9.9"]])],
+      inboundCredentials: nil, attempt: attempt)
+    guard let failover = prepared.failover, failover.members.count == 2, failover.servers[failover.members[1]] == "dns-b"
+    else { throw Failure(message: "backup with differing untagged provider DNS did not stand in: \(String(describing: prepared.failover))") }
+    let config = try JSONSerialization.jsonObject(with: Data(prepared.config.utf8)) as? [String: Any] ?? [:]
+    let sets = (config["elarniRuleSets"] as? [String: Any])?["sets"] as? [[String: Any]] ?? []
+    try require(sets.count == 1, "expected 1 rule set for differing provider DNS backup, got \(sets.count)")
+    print("PASS Apple backup with differing untagged provider DNS compiles as a rule set")
+  }
+
+  // When the first backup uses another routing profile and eight lower-priority backups share the primary's rules,
+  // the 8-backup limit must be applied in the user's configured order so the first backup keeps slot 1.
+  static func backupLimitPreservesUserOrderAcrossRuledAndShared() async throws {
+    let attempt = ProviderBoundaryEvidence.reset()
+    defer { ProviderBoundaryEvidence.finish(attempt) }
+    let container = FileManager.default.temporaryDirectory.appendingPathComponent("elarni-order-\(UUID().uuidString)", isDirectory: true)
+    let revisions = container.appendingPathComponent("Routing/Revisions", isDirectory: true)
+    try FileManager.default.createDirectory(at: revisions, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: container) }
+    let routeModel: [String: Any] = ["rules": [["action": "direct", "domains": ["full:other.example"], "ips": []]], "dnsServers": ["1.1.1.1"]]
+    let routeData = try JSONSerialization.data(withJSONObject: routeModel, options: [.sortedKeys])
+    let routeDigest = SHA256.hash(data: routeData).map { String(format: "%02x", $0) }.joined()
+    let routeName = "route-model-\(routeDigest).json"
+    try routeData.write(to: revisions.appendingPathComponent(routeName))
+    func profile(_ port: Int) throws -> SecretValue {
+      let outbound: [String: Any] = ["protocol": "vless", "streamSettings": ["network": "tcp", "security": "none"],
+        "settings": ["vnext": [["address": "127.0.0.1", "port": port,
+                                "users": [["id": "00000000-0000-4000-8000-000000000001", "encryption": "none"]]]]]]
+      return SecretValue(bytes: try JSONSerialization.data(withJSONObject: ["outbounds": [outbound]], options: [.sortedKeys]))
+    }
+    var refs = ["ruled-first"]
+    var members = [TunnelFailover.Member(routingRevision: routeName, routingDigest: routeDigest, assetRevision: nil, preferredIP: nil, sameGeofiles: true)]
+    var servers: [String: SecretValue] = ["ruled-first": try profile(1001)]
+    for i in 1...8 {
+      let ref = "shared-\(i)"
+      refs.append(ref)
+      members.append(TunnelFailover.Member(routingRevision: nil, routingDigest: nil, assetRevision: nil, preferredIP: nil, sameGeofiles: true))
+      servers[ref] = try profile(1001 + i)
+    }
+    let plan = TunnelPlan(schemaVersion: 1, secretRef: "primary", socksPort: 18083, mtu: 1500,
+      dnsServers: ["192.0.2.53"], controlledRoutes: [], staticHosts: [:], outboundFormat: .xrayProfile,
+      fallbackAction: nil, routingRevision: nil, routingDigest: nil, assetRevision: nil,
+      backend: .nativeTun2Proxy, settings: nil,
+      failover: TunnelFailover(servers: refs, targets: ["http://127.0.0.1:9/"], members: members))
+    try plan.validate()
+    let core = NativeXrayCore()
+    core.routingContainer = { container }
+    var endpoint = try profile(1000)
+    defer { endpoint.clear() }
+    let prepared = try await core.prepare(plan: plan, endpoint: &endpoint, servers: servers, inboundCredentials: nil, attempt: attempt)
+    guard let failover = prepared.failover else { throw Failure(message: "missing failover plan") }
+    let kept = failover.members.dropFirst().compactMap { failover.servers[$0] }
+    let expected = ["ruled-first", "shared-1", "shared-2", "shared-3", "shared-4", "shared-5", "shared-6", "shared-7"]
+    try require(kept == expected, "backup limit did not preserve configured order: got \(kept), expected \(expected)")
+    print("PASS Apple 8-backup limit preserves configured order across ruled and shared backups")
+  }
+
+  // Backup dns.hosts matchers must resolve against the selected routing assets, and a failing backup matcher
+  // must mark only that backup unavailable instead of aborting primary startup.
+  static func backupDnsMatcherUsesSelectedAssetsAndIsolatesFailures() async throws {
+    let attempt = ProviderBoundaryEvidence.reset()
+    defer { ProviderBoundaryEvidence.finish(attempt) }
+    func pbField(_ number: UInt8, _ bytes: Data) -> Data {
+      Data([number << 3 | 2, UInt8(bytes.count)]) + bytes
+    }
+    let geosite = pbField(1, pbField(1, Data("CUSTOM".utf8)) + pbField(2, Data([8, 3]) + pbField(2, Data("edge.custom.test".utf8))))
+    let container = FileManager.default.temporaryDirectory.appendingPathComponent("elarni-assets-\(UUID().uuidString)", isDirectory: true)
+    let assetRev = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    let assetDir = container.appendingPathComponent("Routing/Assets/\(assetRev)", isDirectory: true)
+    let revDir = container.appendingPathComponent("Routing/Revisions", isDirectory: true)
+    try FileManager.default.createDirectory(at: assetDir, withIntermediateDirectories: true)
+    try FileManager.default.createDirectory(at: revDir, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: container) }
+    try geosite.write(to: assetDir.appendingPathComponent("geosite.dat"))
+    let routeModel: [String: Any] = ["rules": [["action": "direct", "domains": ["full:example.com"], "ips": []]], "dnsServers": ["1.1.1.1"]]
+    let routeData = try JSONSerialization.data(withJSONObject: routeModel, options: [.sortedKeys])
+    let routeDigest = SHA256.hash(data: routeData).map { String(format: "%02x", $0) }.joined()
+    let routeName = "route-model-\(routeDigest).json"
+    try routeData.write(to: revDir.appendingPathComponent(routeName))
+    func profile(_ address: String, port: Int, hosts: [String: Any]? = nil, servers: [String]? = nil) throws -> SecretValue {
+      let outbound: [String: Any] = ["protocol": "vless", "streamSettings": ["network": "tcp", "security": "none"],
+        "settings": ["vnext": [["address": address, "port": port,
+                                "users": [["id": "00000000-0000-4000-8000-000000000001", "encryption": "none"]]]]]]
+      var object: [String: Any] = ["outbounds": [outbound]]
+      if hosts != nil || servers != nil {
+        var dns: [String: Any] = [:]
+        if let hosts { dns["hosts"] = hosts }
+        if let servers { dns["servers"] = servers }
+        object["dns"] = dns
+      }
+      return SecretValue(bytes: try JSONSerialization.data(withJSONObject: object, options: [.sortedKeys]))
+    }
+    var settings = TunnelRuntimeSettings.defaults
+    settings.useDNSFromJSON = true
+    settings.profileDNSMode = "inherit"
+    let plan = TunnelPlan(schemaVersion: 1, secretRef: "asset-primary", socksPort: 18084, mtu: 1500,
+      dnsServers: ["192.0.2.53"], controlledRoutes: [], staticHosts: [:], outboundFormat: .xrayProfile,
+      fallbackAction: nil, routingRevision: routeName, routingDigest: routeDigest, assetRevision: assetRev,
+      backend: .nativeTun2Proxy, settings: settings,
+      failover: TunnelFailover(servers: ["asset-good", "asset-bad"], targets: ["http://127.0.0.1:9/"],
+        members: [
+          TunnelFailover.Member(routingRevision: nil, routingDigest: nil, assetRevision: assetRev, preferredIP: nil, sameGeofiles: true),
+          TunnelFailover.Member(routingRevision: nil, routingDigest: nil, assetRevision: assetRev, preferredIP: nil, sameGeofiles: true),
+        ]))
+    try plan.validate()
+    let core = NativeXrayCore()
+    core.routingContainer = { container }
+    core.lookup = { name, _ in
+      if name == "127.0.0.1" { return ["127.0.0.1"] }
+      throw NativeAdapterError.resolutionFailed
+    }
+    var endpoint = try profile("127.0.0.1", port: 443)
+    defer { endpoint.clear() }
+    let prepared = try await core.prepare(plan: plan, endpoint: &endpoint,
+      servers: [
+        "asset-good": try profile("edge.custom.test", port: 444, hosts: ["geosite:custom": "127.0.0.8"], servers: ["9.9.9.9"]),
+        "asset-bad": try profile("edge.missing.test", port: 445, hosts: ["geosite:missing": "127.0.0.9"], servers: ["8.8.8.8"]),
+      ],
+      inboundCredentials: nil, attempt: attempt)
+    guard let failover = prepared.failover else { throw Failure(message: "primary startup lost failover after backup matcher failure") }
+    let kept = failover.members.dropFirst().compactMap { failover.servers[$0] }
+    try require(kept == ["asset-good"], "expected only asset-good to survive, got \(kept)")
+    let config = try JSONSerialization.jsonObject(with: Data(prepared.config.utf8)) as? [String: Any] ?? [:]
+    let outbounds = config["outbounds"] as? [[String: Any]] ?? []
+    let goodOutbound = outbounds.first { $0["tag"] as? String == failover.members[1] }
+    let goodVnext = (goodOutbound?["settings"] as? [String: Any])?["vnext"] as? [[String: Any]]
+    let goodAddr = goodVnext?.first?["address"] as? String
+    try require(goodAddr == "127.0.0.8", "geosite:custom backup resolved to \(String(describing: goodAddr)) instead of 127.0.0.8")
+    print("PASS backup DNS matcher uses selected routing assets and isolates failing backups from primary startup")
   }
 
   // Packet-flow readers must accept complete offloaded packets and IP fragments.

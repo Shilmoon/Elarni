@@ -7311,6 +7311,211 @@ else:
     asked('geosite:one', ['geosite:one'], ['geosite:mine']);
   });
 
+  // A backup whose dns.hosts matcher fails (for instance, a missing geosite
+  // list) must be isolated and dropped rather than aborting primary startup,
+  // and profileHostMappings must receive the selected routing asset revision.
+  test('backup DNS matcher failure isolates only the backup and passes '
+      'selected asset revision', () async {
+    await backend.dispose();
+    backend = createBackend(coreFailover: true);
+    final requests = File.fromUri(temporary.uri.resolve('host-map-requests'));
+    final started = File.fromUri(temporary.uri.resolve('host-map-started'));
+    const assetRev =
+        '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef';
+    final settings = (await backend.control.tunnelSettings()).copyWith(
+      xrayTunEnabled: false,
+      useDNSFromJSON: true,
+    );
+    await backend.control.updateTunnelSettings(settings);
+    const userID = '00000000-0000-4000-8000-000000000001';
+    final primaryProfile = jsonEncode({
+      'remarks': 'Primary',
+      'dns': {
+        'hosts': {'primary.elarni.test': '127.0.0.1'},
+      },
+      'outbounds': [
+        {
+          'tag': 'proxy',
+          'protocol': 'vless',
+          'streamSettings': {'network': 'tcp', 'security': 'none'},
+          'settings': {
+            'vnext': [
+              {
+                'address': 'primary.elarni.test',
+                'port': 443,
+                'users': [
+                  {'id': userID, 'encryption': 'none'},
+                ],
+              },
+            ],
+          },
+        },
+      ],
+    });
+    final badBackupProfile = jsonEncode({
+      'remarks': 'BadBackup',
+      'dns': {
+        'hosts': {'geosite:missing': '127.0.0.9'},
+        'servers': ['9.9.9.9'],
+      },
+      'outbounds': [
+        {
+          'tag': 'proxy',
+          'protocol': 'vless',
+          'streamSettings': {'network': 'tcp', 'security': 'none'},
+          'settings': {
+            'vnext': [
+              {
+                'address': 'bad-backup.elarni.test',
+                'port': 444,
+                'users': [
+                  {'id': userID, 'encryption': 'none'},
+                ],
+              },
+            ],
+          },
+        },
+      ],
+    });
+    final goodBackupProfile = jsonEncode({
+      'remarks': 'GoodBackup',
+      'outbounds': [
+        {
+          'tag': 'proxy',
+          'protocol': 'vless',
+          'streamSettings': {'network': 'tcp', 'security': 'none'},
+          'settings': {
+            'vnext': [
+              {
+                'address': '127.0.0.2',
+                'port': 445,
+                'users': [
+                  {'id': userID, 'encryption': 'none'},
+                ],
+              },
+            ],
+          },
+        },
+      ],
+    });
+    final sub = (await backend.control.importClientProfiles(
+      content: jsonEncode([
+        jsonDecode(primaryProfile),
+        jsonDecode(badBackupProfile),
+        jsonDecode(goodBackupProfile),
+      ]),
+    )).snapshot.subscriptions.single;
+    String nodeId(String name) =>
+        sub.nodes.singleWhere((n) => n.name == name).id;
+    final primaryId = nodeId('Primary');
+    final badBackupId = nodeId('BadBackup');
+    final goodBackupId = nodeId('GoodBackup');
+    await useStub('''
+import json, socket, sys
+listeners = []
+for line in sys.stdin:
+    request = json.loads(line)
+    method = request['method']
+    payload = request.get('payload', {})
+    if method == 'prepareRoutingAssets':
+        print(json.dumps({'success': True, 'data': {
+            'assetRevision': ${jsonEncode(assetRev)},
+            'geofileStatus': 'ready',
+            'reductionStatus': 'ready',
+            'geofiles': [{'name': 'geosite', 'originalSha256': 'sha-v1'}],
+        }}), flush=True)
+    elif method == 'profileHostMappings':
+        with open(${jsonEncode(requests.path)}, 'a') as log:
+            print(json.dumps(payload), file=log)
+        if 'geosite:missing' in payload.get('configJSON', ''):
+            print(json.dumps({'success': False, 'error': 'invalid_profile'}), flush=True)
+        else:
+            print(json.dumps({'success': True, 'data': {
+                'primary.elarni.test': {'addresses': ['127.0.0.1']},
+            }}), flush=True)
+    elif method == 'runXrayFromJson':
+        config = json.loads(payload['configJSON'])
+        with open(${jsonEncode(started.path)}, 'w') as out:
+            json.dump(payload, out)
+        for inbound in config['inbounds']:
+            if inbound['protocol'] in ('socks', 'http'):
+                listener = socket.socket()
+                listener.bind(('127.0.0.1', inbound['port']))
+                listener.listen(32)
+                listeners.append(listener)
+        print(json.dumps({'success': True, 'data': {}}), flush=True)
+        continue
+    elif method == 'getXrayState':
+        print(json.dumps({'success': True, 'data': {'running': bool(listeners)}}), flush=True)
+    elif method == 'stopXray':
+        for listener in listeners: listener.close()
+        listeners.clear()
+        print(json.dumps({'success': True, 'data': {}}), flush=True)
+    else:
+        print(json.dumps({'success': True, 'data': {}}), flush=True)
+    break
+''');
+    final routing = await backend.control.importRouting(
+      jsonEncode({
+        'Name': 'Primary Route',
+        'RemoteDNSType': 'DoU',
+        'RemoteDNSIP': '1.1.1.1',
+        'DomesticDNSType': 'DoU',
+        'DomesticDNSIP': '8.8.8.8',
+        'DirectSites': ['full:example.com'],
+        'Geositeurl': 'https://fixture.invalid/geosite.dat',
+        'UseChunkFiles': 'true',
+      }),
+    );
+    final routeId = routing.profiles.single.id;
+    await backend.control.assignRoutingProfile(sub.id, routeId);
+    await backend.control.selectNode(primaryId);
+    await backend.control.configureAutomation(
+      AutomationConfiguration(
+        enabled: true,
+        policy: AutomationSelectionPolicy.orderedFallback,
+        subscriptionId: sub.id,
+        nodeIds: [primaryId, badBackupId, goodBackupId],
+        targets: const [
+          AutomationTarget(
+            id: 'probe',
+            url: 'http://127.0.0.1:9/',
+            expectedStatus: 204,
+            expectedBody: '',
+          ),
+        ],
+      ),
+    );
+    await backend.control.connect();
+    expect(await backend.control.state(), 'connected');
+    final mapRequests = [
+      for (final line in await requests.readAsLines())
+        catalogMap(jsonDecode(line)),
+    ];
+    expect(mapRequests, isNotEmpty);
+    for (final req in mapRequests) {
+      expect(req['assetRevision'], assetRev);
+    }
+    expect(
+      mapRequests.any(
+        (req) => (req['configJSON'] as String).contains('geosite:missing'),
+      ),
+      isTrue,
+    );
+    final runPayload = catalogMap(jsonDecode(await started.readAsString()));
+    final failoverMembers =
+        ((runPayload['failover'] as Map)['members'] as List).cast<String>();
+    // Primary + GoodBackup remain; BadBackup was isolated and turned into blackhole.
+    expect(failoverMembers, hasLength(2));
+    final runConfig = catalogMap(jsonDecode(runPayload['configJSON']! as String));
+    final outbounds = catalogList(runConfig['outbounds']);
+    expect(
+      outbounds.where((o) => o['protocol'] == 'blackhole'),
+      isNotEmpty,
+    );
+    await backend.control.disconnect();
+  });
+
   // When every backup fails, the round ends where it began: the primary is
   // selected, saved and running again, started once rather than per backup.
   test(

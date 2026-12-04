@@ -205,18 +205,25 @@ func TestARuleSetThatCannotBeInstalledIsLeftOut(t *testing.T) {
 	if !slices.Equal(omitted, []string{"unbuilt", "late", "other", "", "misnamed", "taken", "unmanned", "unruled", ""}) {
 		t.Fatalf("the core left out %q", omitted)
 	}
-	for _, tag := range []string{"dns-unbuilt", "dns-unrouted", "dns-misnamed", "dns-taken", "dns-unmanned", "dns-unruled"} {
-		if c.dns().IsOwnLink(session.ContextWithInbound(context.Background(), &session.Inbound{Tag: tag})) {
-			t.Errorf("the DNS %q of a rule set that was left out is still the core's", tag)
+	// Installed rule sets can be selected; omitted ones cannot.
+	for _, name := range []string{"other", "late"} {
+		if _, err := c.router().Select("elarni-failover", "b", name); err != nil {
+			t.Errorf("installed rule set %q could not be selected: %v", name, err)
 		}
 	}
+	if _, err := c.router().Select("elarni-failover", "a", ""); err != nil {
+		t.Fatalf("restoring primary rule set failed: %v", err)
+	}
+	for _, name := range []string{"unbuilt", "misnamed", "taken", "unmanned", "unruled"} {
+		if _, err := c.router().Select("elarni-failover", "b", name); err == nil {
+			t.Errorf("omitted rule set %q is still held by the router", name)
+		}
+	}
+	// A real listener sharing a tag with an installed standby DNS view is not treated as internal DNS.
 	for _, tag := range []string{"dns-other", "dns-late"} {
-		if !c.dns().IsOwnLink(session.ContextWithInbound(context.Background(), &session.Inbound{Tag: tag})) {
-			t.Errorf("the DNS %q of an installed rule set is not the core's", tag)
+		if c.dns().IsOwnLink(session.ContextWithInbound(context.Background(), &session.Inbound{Tag: tag})) {
+			t.Errorf("inbound tag %q collided with standby DNS view in IsOwnLink", tag)
 		}
-	}
-	if _, err := c.router().Select("elarni-failover", "b", "misnamed"); err == nil {
-		t.Error("the router holds a rule set that was left out")
 	}
 	if direct, moved := c.get("direct.test"), c.get("moved.test"); direct != "side" || moved != "a" {
 		t.Fatalf("the tunnel sends direct.test to %q and moved.test to %q", direct, moved)

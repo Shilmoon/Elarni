@@ -1472,3 +1472,180 @@ fn failover_candidates_stay_out_of_the_debug_text() {
         assert!(!text.contains(hidden), "{text}");
     }
 }
+
+// Item #6: Two profiles sharing an identical routed freedom helper whose redirect hostname maps
+// to different addresses in their dns.hosts must not share the primary's helper.
+#[test]
+fn a_helper_whose_redirect_hostname_maps_to_another_address_is_not_reused() {
+    let profile_with_redirect = |host: &str, redirect_ip: &str| {
+        json!({
+            "outbounds": [
+                node("proxy", host),
+                {"tag": "hop", "protocol": "freedom", "settings": {"redirect": "redirect.example:8443"}}
+            ],
+            "dns": {"hosts": {"redirect.example": redirect_ip}},
+            "routing": {"rules": [{"type": "field", "domain": ["full:site.test"], "outboundTag": "hop"}]}
+        })
+    };
+    let compiled = compile_with(
+        profile_with_redirect("a.example.com", "192.0.2.1"),
+        None,
+        json!({"failoverCandidates": [{"server": profile_with_redirect("b.example.com", "192.0.2.2")}]}),
+        None,
+    );
+    assert_eq!(
+        compiled.reasons(),
+        BTreeMap::from([(0, "endpoint".to_owned())])
+    );
+    // When both map redirect.example to the same IP, sharing the helper succeeds.
+    let same = compile_with(
+        profile_with_redirect("a.example.com", "192.0.2.1"),
+        None,
+        json!({"failoverCandidates": [{"server": profile_with_redirect("b.example.com", "192.0.2.1")}]}),
+        None,
+    );
+    assert_eq!(same.left_out, json!([]));
+    assert_eq!(same.members().len(), 1);
+}
+
+// Item #7: A candidate referencing geodata only inside a routed DNS outbound's rules is rejected
+// with "geofiles" when sameGeofiles is false.
+#[test]
+fn a_candidate_with_geodata_only_in_dns_outbound_rules_needs_same_geofiles() {
+    let primary = json!({
+        "outbounds": [
+            node("proxy", "a.example.com"),
+            {"tag": "provider-dns", "protocol": "dns", "settings": {"network": "udp", "address": "1.1.1.1", "port": 53}}
+        ],
+        "routing": {"rules": [{"type": "field", "port": 53, "outboundTag": "provider-dns"}]}
+    });
+    let candidate = json!({
+        "outbounds": [
+            node("proxy", "b.example.com"),
+            {
+                "tag": "provider-dns",
+                "protocol": "dns",
+                "settings": {
+                    "network": "udp",
+                    "address": "1.1.1.1",
+                    "port": 53,
+                    "rules": [{"action": "drop", "domain": ["geosite:blocked"]}]
+                }
+            }
+        ],
+        "routing": {"rules": [{"type": "field", "port": 53, "outboundTag": "provider-dns"}]}
+    });
+    let rejected = compile_with(
+        primary.clone(),
+        None,
+        json!({"failoverCandidates": [{"server": candidate.clone(), "sameGeofiles": false}]}),
+        None,
+    );
+    assert_eq!(
+        rejected.reasons(),
+        BTreeMap::from([(0, "geofiles".to_owned())])
+    );
+    let accepted = compile_with(
+        primary,
+        None,
+        json!({"failoverCandidates": [{"server": candidate, "sameGeofiles": true}]}),
+        None,
+    );
+    assert_eq!(accepted.left_out, json!([]));
+    assert_eq!(accepted.members().len(), 1);
+}
+
+// Item #8: Two servers with identical outbound credentials/hostname/port but different bootstrap
+// IPs in dns.hosts are distinct servers on both failoverCandidates and failoverServers.
+#[test]
+fn identical_outbounds_with_different_bootstrap_ips_are_distinct_servers() {
+    let with_ip = |ip: &str| {
+        json!({
+            "outbounds": [node("proxy", "edge.example.com")],
+            "dns": {"hosts": {"edge.example.com": ip}}
+        })
+    };
+    // Path 1: failoverCandidates (primary has IP1, backup has IP2).
+    let candidates = compile_with(
+        with_ip("192.0.2.1"),
+        None,
+        json!({"failoverCandidates": [{"server": with_ip("192.0.2.2")}, {"server": with_ip("192.0.2.1")}]}),
+        None,
+    );
+    assert_eq!(
+        candidates.reasons(),
+        BTreeMap::from([(1, "sameServer".to_owned())])
+    );
+    assert_eq!(candidates.members().len(), 1);
+    let addrs: BTreeSet<Vec<String>> = profile_endpoints(&candidates.config)
+        .unwrap()
+        .into_iter()
+        .filter(|ep| ep.host == "edge.example.com")
+        .map(|ep| ep.addresses)
+        .collect();
+    assert_eq!(
+        addrs,
+        BTreeSet::from([vec!["192.0.2.1".to_owned()], vec!["192.0.2.2".to_owned()]])
+    );
+
+    // Path 2: failoverServers (primary is another host; two backups have identical outbound but
+    // different dns.hosts IPs).
+    let legacy = compile_with(
+        json!({"outbounds": [node("proxy", "primary.example.com")]}),
+        None,
+        json!({"failoverServers": [with_ip("192.0.2.1"), with_ip("192.0.2.2"), with_ip("192.0.2.1")]}),
+        None,
+    );
+    assert_eq!(legacy.members().len(), 2);
+    let legacy_addrs: BTreeSet<Vec<String>> = profile_endpoints(&legacy.config)
+        .unwrap()
+        .into_iter()
+        .filter(|ep| ep.host == "edge.example.com")
+        .map(|ep| ep.addresses)
+        .collect();
+    assert_eq!(
+        legacy_addrs,
+        BTreeSet::from([vec!["192.0.2.1".to_owned()], vec!["192.0.2.2".to_owned()]])
+    );
+}
+
+// Items #1 & #9: A sameRoutes candidate compiles with the tunnel's own routes: it gets a rule set
+// when its untagged provider DNS differs from the primary's app DNS, shares without a rule set
+// (using elarniFailoverHosts) when only its own server's dns.hosts differs, and preserves order.
+#[test]
+fn same_routes_candidate_handles_differing_provider_dns_and_own_hosts() {
+    let primary = json!({"outbounds": [node("proxy", "a.example.com")]});
+    let with_provider_dns = json!({
+        "outbounds": [node("proxy", "b.example.com")],
+        "dns": {"servers": ["9.9.9.9"]}
+    });
+    let with_own_hosts = json!({
+        "outbounds": [node("proxy", "bank.example")],
+        "dns": {"hosts": {"bank.example": "192.0.2.9"}}
+    });
+    let compiled = compile_with(
+        primary,
+        None,
+        json!({"failoverCandidates": [
+            {"server": with_provider_dns, "sameRoutes": true, "sameGeofiles": true},
+            {"server": with_own_hosts, "sameRoutes": true, "sameGeofiles": true}
+        ]}),
+        None,
+    );
+    assert_eq!(compiled.left_out, json!([]));
+    let members = compiled.members();
+    assert_eq!(members.len(), 2);
+    assert_eq!(members[0]["set"], "elarni-rules-1");
+    assert!(members[1].get("set").is_none());
+    assert_eq!(compiled.sets().len(), 1);
+    assert!(
+        compiled.config["dns"]["hosts"]
+            .get("bank.example")
+            .is_none()
+    );
+    let bank_tag = members[1]["tag"].as_str().unwrap();
+    assert_eq!(
+        compiled.config["elarniFailoverHosts"][bank_tag]["bank.example"],
+        json!(["192.0.2.9"])
+    );
+}

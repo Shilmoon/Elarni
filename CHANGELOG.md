@@ -97,6 +97,23 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
   now kept when reducing geofiles and checked when sharing geofiles with backup rule sets; on
   Apple, a backup whose rules name an external geodata selector (`ext:`/`ext-ip:`/`ext-site:`/`ext-domain:`)
   no longer shares reduced geofiles.
+- Core failover and backup rule sets:
+  - On macOS and iOS, backups with differing untagged provider DNS now compile as rule sets instead
+    of being dropped on the shared-only path, and the 8-backup limit is applied in the user's
+    configured order across shared and ruled backups.
+  - Expiring failover probes now cancel and close their underlying physical outbound socket so
+    stalled HTTP/1.1 proxy handshakes cannot leak sockets or goroutines.
+  - Geofiles fetched independently from the same URL are shared across different asset revisions
+    only when their downloaded source SHA-256 digests match (Desktop, Android, Apple).
+  - Backup DNS host-mapping lookups now resolve against the selected routing assets and isolate
+    matcher failures to the affected backup instead of aborting primary startup (Desktop, Android,
+    Apple).
+  - Standby backup DNS views no longer cause incoming queries from a local listener sharing a
+    standby nameserver tag to bypass the active DNS policy.
+  - Backup rule-set compilation now compares routed helper endpoint mappings before reusing an
+    outbound, checks geodata references inside DNS outbound rules when geofiles differ, and
+    includes effective bootstrap IP mappings in server identity so distinct servers sharing a
+    hostname and credentials are not collapsed.
 
 ## 0.6.6 - 2026-11-30
 

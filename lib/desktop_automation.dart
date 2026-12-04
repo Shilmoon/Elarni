@@ -255,6 +255,34 @@ final class DesktopAutomation {
     return backups;
   }
 
+  /// The SHA-256 digests of the original downloaded geofiles for each link
+  /// configured on [route] (`geoip`, `geosite`); null if any configured link
+  /// has no recorded digest (so its contents cannot be verified equal across
+  /// different asset revisions).
+  static Map<String, String>? geofileDigests(CatalogMap? route) {
+    final links = geofileLinks(route);
+    final names = const ['geoip', 'geosite'];
+    final wanted = <String>[
+      for (var i = 0; i < names.length; i++)
+        if (links[i] is String && (links[i]! as String).isNotEmpty) names[i],
+    ];
+    if (wanted.isEmpty) return const {};
+    final byName = <String, String>{};
+    for (final file in catalogList(route?['geofiles'])) {
+      if (file case {'name': final String name, 'originalSha256': final String digest}
+          when digest.isNotEmpty) {
+        byName[name] = digest;
+      }
+    }
+    final result = <String, String>{};
+    for (final name in wanted) {
+      final digest = byName[name];
+      if (digest == null) return null;
+      result[name] = digest;
+    }
+    return result;
+  }
+
   /// What the compiler is given of each of [backups], its request's
   /// "failoverCandidates": the server, and what its own start would compile
   /// it under, the routing profile that is on for it and its IP preference.
@@ -263,11 +291,12 @@ final class DesktopAutomation {
   /// server (native/elarni-domain/src/rule_sets.rs). The core holds the
   /// geofiles of the selected server's profile: "sameGeofiles" says that the
   /// backup's own tunnel reads the same lists there. Those are the lists of
-  /// its own profile when both take them from the same links, its own
-  /// preparation found the ones it needs, and each list its rules name is in
-  /// both profiles' files or in neither: the held files keep its lists
-  /// (DesktopProxy._assetSelectors), with an empty one for a list the link's
-  /// file lacked, where a rule matches nothing and a negated one everything.
+  /// its own profile when both take them from the same links with matching
+  /// downloaded file digests, its own preparation found the ones it needs, and
+  /// each list its rules name is in both profiles' files or in neither: the
+  /// held files keep its lists (DesktopProxy._assetSelectors), with an empty
+  /// one for a list the link's file lacked, where a rule matches nothing and a
+  /// negated one everything.
   static List<CatalogMap> coreCandidates(
     DesktopCatalog catalog,
     List<String> backups,
@@ -278,6 +307,7 @@ final class DesktopAutomation {
     ).profilePreferredIP;
     final own = runnable[catalog.selected]?.route;
     final held = jsonEncode(geofileLinks(own));
+    final ownDigests = geofileDigests(own);
     Set<Object?> empty(CatalogMap? route) => {
       ...?(route?['skippedGeodata'] as List?),
     };
@@ -286,6 +316,21 @@ final class DesktopAutomation {
       if (jsonEncode(geofileLinks(route)) != held) return false;
       if (route == null) return true;
       if (route['geofileStatus'] != 'ready') return false;
+      // Verify downloaded source-file contents match across different asset
+      // revisions: two profiles over the same URL may have refreshed at
+      // different times with different list contents.
+      final sameRevision =
+          own?['assetRevision'] is String &&
+          (own!['assetRevision']! as String).isNotEmpty &&
+          own['assetRevision'] == route['assetRevision'];
+      if (!sameRevision) {
+        final itsDigests = geofileDigests(route);
+        if (ownDigests == null ||
+            itsDigests == null ||
+            jsonEncode(ownDigests) != jsonEncode(itsDigests)) {
+          return false;
+        }
+      }
       // The lists only one of the two profiles' files have; without any, its
       // rules are not read, which a profile may have megabytes of.
       final there = empty(own), its = empty(route);

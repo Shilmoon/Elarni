@@ -22,9 +22,10 @@ use serde_json::{Map, Value, json};
 use crate::compiler::{CompileError, fnv1a_64, per_app_name_settings};
 use crate::model::{FailoverBudget, FailoverCandidate, PreferredIp, RouteModel};
 use crate::profile::{
-    FAILOVER_HOSTS_KEY, FAILOVER_SERVERS, ProfileFailover, ProfileFailoverMember, Tunnel,
-    apply_group_selections, chooses_among_servers, download_settings, lead_to_balancer,
-    outbound_dependencies, profile_endpoints, server_profile, standing_outbound, uses_fake_dns,
+    FAILOVER_HOSTS_KEY, FAILOVER_SERVERS, OwnRules, ProfileEndpoint, ProfileFailover,
+    ProfileFailoverMember, ServerIdentity, Tunnel, apply_group_selections, bootstrap_hosts,
+    chooses_among_servers, download_settings, host_key, lead_to_balancer, outbound_dependencies,
+    own_hosts, own_rules, profile_endpoints, server_profile, standing_outbound, uses_fake_dns,
 };
 
 /// The key of the rule sets in a config, as libXray's rule_sets.go reads it.
@@ -63,6 +64,8 @@ const BUDGET: FailoverBudget = FailoverBudget {
 struct Own {
     first: String,
     prefix: String,
+    rules: OwnRules,
+    preferred_ip: Option<PreferredIp>,
 }
 
 /// The tunnel with the candidates taken so far.
@@ -70,13 +73,14 @@ struct Own {
 struct Combined {
     config: Value,
     failover: Option<ProfileFailover>,
-    /// Its servers as their profiles give them, without their tags.
-    servers: Vec<Value>,
+    /// Its servers as their profiles give them (without tags) and their effective bootstrap hosts.
+    servers: Vec<ServerIdentity>,
 }
 
 /// The tunnel with the candidates that can stand in for its first outbound, what the core's
 /// failover is started with, and the candidates left out. `alone` compiles a candidate's own
-/// tunnel: its server, its routing profile, its IP preference.
+/// tunnel: its server, its routing profile (or the tunnel's own when `same_routes`), and its IP
+/// preference.
 pub(crate) fn stand_in<F>(
     tunnel: Tunnel,
     candidates: &[FailoverCandidate],
@@ -84,7 +88,7 @@ pub(crate) fn stand_in<F>(
     alone: F,
 ) -> (Value, Option<ProfileFailover>, Vec<FailoverLeftOut>)
 where
-    F: Fn(Value, Option<&RouteModel>, Option<PreferredIp>) -> Result<Tunnel, CompileError>,
+    F: Fn(Value, Option<&RouteModel>, bool, Option<PreferredIp>) -> Result<Tunnel, CompileError>,
 {
     let left = |candidate, reason| FailoverLeftOut { candidate, reason };
     if !tunnel.led {
@@ -96,6 +100,8 @@ where
     let own = Own {
         first: tunnel.first,
         prefix: tunnel.prefix,
+        rules: tunnel.own_rules,
+        preferred_ip: tunnel.preferred_ip,
     };
     let budget = budget.unwrap_or(BUDGET);
     let mut combined = Combined {
@@ -124,7 +130,12 @@ impl Combined {
         alone: &F,
     ) -> Result<Self, &'static str>
     where
-        F: Fn(Value, Option<&RouteModel>, Option<PreferredIp>) -> Result<Tunnel, CompileError>,
+        F: Fn(
+            Value,
+            Option<&RouteModel>,
+            bool,
+            Option<PreferredIp>,
+        ) -> Result<Tunnel, CompileError>,
     {
         let profile = server_profile(&candidate.server);
         let mut chosen = profile.clone();
@@ -139,10 +150,8 @@ impl Combined {
                 .as_array()
                 .map_or(&[][..], Vec::as_slice),
         );
+        let candidate_own_rules = own_rules(&chosen, own.rules.reads_dns);
         let server = standing_outbound(&mut chosen).ok_or("noClient")?;
-        if self.servers.contains(&server) {
-            return Err("sameServer");
-        }
         if chooses {
             return Err("choosesAmongServers");
         }
@@ -153,8 +162,19 @@ impl Combined {
         if members > FAILOVER_SERVERS {
             return Err("limit");
         }
-        let its = alone(profile, candidate.routes.as_ref(), candidate.preferred_ip)
-            .map_err(|_| "invalid")?;
+        let its = alone(
+            profile,
+            candidate.routes.as_ref(),
+            candidate.same_routes,
+            candidate.preferred_ip,
+        )
+        .map_err(|_| "invalid")?;
+        let own_endpoints = profile_endpoints(&self.config).map_err(|_| "invalid")?;
+        let its_endpoints = profile_endpoints(&its.config).map_err(|_| "invalid")?;
+        let identity = (server, bootstrap_hosts(&its_endpoints, 0));
+        if self.servers.contains(&identity) {
+            return Err("sameServer");
+        }
         if its.prefix != own.prefix {
             return Err("tags");
         }
@@ -169,10 +189,16 @@ impl Combined {
 
         let mut next = self.clone();
         let balancer = next.lead(own)?;
+        let own_dns_hosts = &self.config["dns"]["hosts"];
+        let its_dns_hosts = &its.config["dns"]["hosts"];
         // The outbounds its rules lead to, and those its server dials through.
         let mut placed = Placed {
             outbounds: next.config["outbounds"].as_array_mut().ok_or("invalid")?,
             its: &its.config["outbounds"],
+            own_endpoints: &own_endpoints,
+            its_endpoints: &its_endpoints,
+            own_dns_hosts,
+            its_dns_hosts,
             prefix: &own.prefix,
             renamed: BTreeMap::new(),
             dns_outbounds: Map::new(),
@@ -206,13 +232,32 @@ impl Combined {
             placed.place(dependency, 0)?;
         }
         rename_dependencies(&mut member, &placed.renamed);
+        // Check geodata references in effective outbounds used by the candidate (e.g. a DNS
+        // outbound's `settings.rules[].domain`), including any `dnsOutbounds` overrides.
+        if !candidate.same_geofiles
+            && (reads_geodata(&Value::Object(placed.dns_outbounds.clone()))
+                || its.config["outbounds"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .enumerate()
+                    .any(|(i, outbound)| {
+                        (i == 0
+                            || outbound["tag"]
+                                .as_str()
+                                .is_some_and(|tag| placed.renamed.contains_key(tag)))
+                            && reads_geodata(outbound)
+                    }))
+        {
+            return Err("geofiles");
+        }
         // Named after its settings without their secrets, as a server of the tunnel's own
         // rules is: the running tunnel takes a routing change only while every outbound keeps
         // its tag and settings.
         let named = format!(
             "{}failover-{:016x}",
             own.prefix,
-            fnv1a_64(per_app_name_settings(&server).to_string().as_bytes())
+            fnv1a_64(per_app_name_settings(&identity.0).to_string().as_bytes())
         );
         let tag = std::iter::once(named.clone())
             .chain((1..).map(|suffix| format!("{named}-{suffix}")))
@@ -240,6 +285,36 @@ impl Combined {
             json!([{"tag": balancer, "selector": [format!("elarni-exact:{tag}")]}]),
         );
         let dns = &its.config["dns"];
+        // A `same_routes` candidate whose own rules match the tunnel's (differing only in its own
+        // server's `dns.hosts`, and whose bootstrap addresses are not overridden by the tunnel's
+        // hosts) shares the tunnel's rules without creating a rule set, keeping its server hosts
+        // under `elarniFailoverHosts` so it does not answer app lookups or duplicate large rules.
+        let shares_with_own_hosts = candidate.same_routes
+            && dns_outbounds.is_empty()
+            && same_rules(&next.config["routing"], &routing)
+            && &next.config["dns"] != dns
+            && candidate
+                .preferred_ip
+                .unwrap_or_else(|| own.preferred_ip.unwrap_or(PreferredIp::Automatic))
+                == own.preferred_ip.unwrap_or(PreferredIp::Automatic)
+            && candidate_own_rules.same(&own.rules)
+            && {
+                let mut merged = next.config["dns"]["hosts"]
+                    .as_object()
+                    .cloned()
+                    .unwrap_or_default();
+                for (name, addresses) in own_hosts(&its_endpoints, 0) {
+                    if !merged.keys().any(|key| host_key(key) == name) {
+                        merged.insert(name, json!(addresses));
+                    }
+                }
+                profile_endpoints(&json!({
+                    "outbounds": [&its.config["outbounds"][0]],
+                    "dns": {"hosts": merged},
+                }))
+                .ok()
+                .is_some_and(|ep| bootstrap_hosts(&ep, 0) == identity.1)
+            };
         // Where its tunnel runs on this server: under the tunnel's own rules, under a rule set
         // that is there, or under a new one. It shares a DNS only with a server whose own tunnel
         // has that DNS, whole: what a profile's hosts say of its server's name answers every
@@ -257,6 +332,22 @@ impl Combined {
             && same_rules(&next.config["routing"], &routing)
             && &next.config["dns"] == dns
         {
+            None
+        } else if shares_with_own_hosts {
+            let own_server_hosts = own_hosts(&its_endpoints, 0);
+            if !own_server_hosts.is_empty() {
+                let root = next.config.as_object_mut().ok_or("invalid")?;
+                let entry = root
+                    .entry(FAILOVER_HOSTS_KEY)
+                    .or_insert_with(|| json!({}))
+                    .as_object_mut()
+                    .ok_or("invalid")?;
+                let map: Map<String, Value> = own_server_hosts
+                    .into_iter()
+                    .map(|(name, addresses)| (name, json!(addresses)))
+                    .collect();
+                entry.insert(tag.clone(), Value::Object(map));
+            }
             None
         } else if let Some(index) = shared {
             let set = &mut next.config[RULE_SETS_KEY]["sets"][index];
@@ -287,7 +378,7 @@ impl Combined {
                 candidate: Some(place),
                 set,
             });
-        next.servers.push(server);
+        next.servers.push(identity);
 
         // The apps resolve and route around the tunnel's physical endpoints before they
         // start it; only a server is one that a candidate adds.
@@ -351,6 +442,10 @@ struct Placed<'a> {
     outbounds: &'a mut Vec<Value>,
     /// The candidate's own tunnel's.
     its: &'a Value,
+    own_endpoints: &'a [ProfileEndpoint],
+    its_endpoints: &'a [ProfileEndpoint],
+    own_dns_hosts: &'a Value,
+    its_dns_hosts: &'a Value,
     prefix: &'a str,
     /// The tag each of its outbounds has in the running tunnel.
     renamed: BTreeMap<String, String>,
@@ -361,6 +456,58 @@ struct Placed<'a> {
 }
 
 impl Placed<'_> {
+    /// Whether the tunnel's outbound at `own_index` and the candidate's outbound at `its_index`
+    /// resolve their physical endpoints to the same addresses under their respective `dns.hosts`.
+    fn same_helper_endpoints(&self, own_index: usize, its_index: usize) -> bool {
+        fn extract(endpoints: &[ProfileEndpoint], index: usize) -> Vec<(&str, u16, &[String])> {
+            let base = format!("/outbounds/{index}/");
+            endpoints
+                .iter()
+                .filter(|endpoint| endpoint.physical && endpoint.address_path.starts_with(&base))
+                .map(|endpoint| {
+                    (
+                        endpoint.host.as_str(),
+                        endpoint.port,
+                        endpoint.addresses.as_slice(),
+                    )
+                })
+                .collect()
+        }
+        let own = extract(self.own_endpoints, own_index);
+        let its = extract(self.its_endpoints, its_index);
+        if own != its {
+            return false;
+        }
+        // If the helper dials a non-IP hostname and either DNS has pattern-based host keys
+        // (domain:/regexp:/geosite:/keyword:) that differ, the runtime host mappings can diverge
+        // even when exact `profile_endpoints` hints match.
+        let has_hostname = own
+            .iter()
+            .any(|(host, _, _)| host.parse::<std::net::IpAddr>().is_err());
+        if has_hostname && self.own_dns_hosts != self.its_dns_hosts {
+            let has_pattern = |hosts: &Value| {
+                hosts.as_object().into_iter().flatten().any(|(key, _)| {
+                    let lower = key.to_ascii_lowercase();
+                    [
+                        "domain:",
+                        "regexp:",
+                        "geosite:",
+                        "keyword:",
+                        "ext:",
+                        "ext-site:",
+                        "ext-domain:",
+                    ]
+                    .iter()
+                    .any(|prefix| lower.starts_with(prefix))
+                })
+            };
+            if has_pattern(self.own_dns_hosts) || has_pattern(self.its_dns_hosts) {
+                return false;
+            }
+        }
+        true
+    }
+
     /// The tag in the running tunnel of the candidate's outbound `tag`: the tunnel's own
     /// outbound of that tag when the two are the same and dial through the same outbounds, or a
     /// copy named after its content, which the rule sets that need the same one share. A DNS
@@ -370,12 +517,17 @@ impl Placed<'_> {
         if let Some(name) = self.renamed.get(tag) {
             return Ok(name.clone());
         }
-        let mut outbound = self
+        let (its_index, mut outbound) = self
             .its
             .as_array()
-            .and_then(|outbounds| outbounds.iter().find(|outbound| outbound["tag"] == tag))
+            .and_then(|outbounds| {
+                outbounds
+                    .iter()
+                    .enumerate()
+                    .find(|(_, outbound)| outbound["tag"] == tag)
+            })
             .filter(|_| depth < 16)
-            .cloned()
+            .map(|(index, outbound)| (index, outbound.clone()))
             .ok_or("invalid")?;
         let dependencies: Vec<String> = outbound_dependencies(&outbound)
             .into_iter()
@@ -387,8 +539,13 @@ impl Placed<'_> {
         // One that dials through a copy differs from the tunnel's own by its dialer's name.
         rename_dependencies(&mut outbound, &self.renamed);
         let is_dns = outbound["protocol"] == "dns";
-        if let Some(held) = self.outbounds.iter().find(|held| held["tag"] == tag) {
-            if *held == outbound {
+        if let Some((held_index, held)) = self
+            .outbounds
+            .iter()
+            .enumerate()
+            .find(|(_, held)| held["tag"] == tag)
+        {
+            if *held == outbound && self.same_helper_endpoints(held_index, its_index) {
                 self.renamed.insert(tag.to_owned(), tag.to_owned());
                 return Ok(tag.to_owned());
             }

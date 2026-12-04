@@ -36,6 +36,12 @@ pub struct CompiledProfile {
     pub left_out: Vec<FailoverLeftOut>,
 }
 
+/// A server's identity for failover deduplication: its tag-stripped standing outbound plus the
+/// effective bootstrap addresses its DNS hosts give its own server names. Two subscriptions with
+/// identical outbound credentials and hostname but different bootstrap IPs in `dns.hosts` are
+/// distinct servers.
+pub(crate) type ServerIdentity = (Value, BTreeMap<String, Vec<String>>);
+
 /// A tunnel as one profile compiles to, before the servers of other rules join it (rule_sets.rs).
 pub(crate) struct Tunnel {
     pub(crate) config: Value,
@@ -46,9 +52,13 @@ pub(crate) struct Tunnel {
     /// Whether a server can stand in for its first outbound: that is a server, and the
     /// profile's rules do not choose among its servers.
     pub(crate) led: bool,
-    /// Its servers as their profiles give them, without their tags: the first outbound's and
-    /// those of `failover`.
-    pub(crate) servers: Vec<Value>,
+    /// Its servers as their profiles give them (without tags) together with their effective
+    /// bootstrap addresses: the first outbound's and those of `failover`.
+    pub(crate) servers: Vec<ServerIdentity>,
+    /// What the primary profile says beyond its first server, for fast-path sharing on
+    /// `same_routes` candidates.
+    pub(crate) own_rules: OwnRules,
+    pub(crate) preferred_ip: Option<PreferredIp>,
 }
 
 /// What the core's failover (libXray's failover.go) is started with: the balancer that holds the
@@ -116,11 +126,11 @@ pub(crate) fn chooses_among_servers(profile: &Value, outbounds: &[Value]) -> boo
 /// app, whose selection follows the core to it, would name a tunnel that the next start changes.
 /// What it says counts as far as the tunnel reads it: two profiles that differ in what the
 /// compile drops are the same tunnel.
-struct OwnRules {
+pub(crate) struct OwnRules {
     /// The sections as the tunnel reads them, without the hosts of its DNS.
     rules: Value,
     /// Whether the tunnel takes a profile's own DNS (`reads_profile_dns`).
-    reads_dns: bool,
+    pub(crate) reads_dns: bool,
     /// The hosts of its DNS: they answer the apps, and they hold its server's address.
     hosts: serde_json::Map<String, Value>,
     /// The names its first outbound connects to and the names its hosts lead those through.
@@ -130,7 +140,7 @@ struct OwnRules {
 impl OwnRules {
     /// Whether two profiles say the same. Their hosts may differ only in what they say of the two
     /// servers' own names: a failover server's address is kept for it (`failover_outbound`).
-    fn same(&self, other: &Self) -> bool {
+    pub(crate) fn same(&self, other: &Self) -> bool {
         let rest = |own: &Self| -> BTreeMap<String, Value> {
             own.hosts
                 .iter()
@@ -161,7 +171,7 @@ fn reads_profile_dns(runtime: &RuntimeOptions, routes: Option<&RouteModel>) -> b
         && routes.is_none_or(|routes| routes.dns_policy.is_none())
 }
 
-fn own_rules(profile: &Value, reads_dns: bool) -> OwnRules {
+pub(crate) fn own_rules(profile: &Value, reads_dns: bool) -> OwnRules {
     let mut rules = serde_json::Map::new();
     let mut hosts = serde_json::Map::new();
     for key in [
@@ -356,6 +366,14 @@ pub(crate) fn own_hosts(endpoints: &[ProfileEndpoint], index: usize) -> Vec<Fail
         .collect()
 }
 
+/// Canonical bootstrap-address map for outbound `index` from `profile_endpoints`.
+pub(crate) fn bootstrap_hosts(
+    endpoints: &[ProfileEndpoint],
+    index: usize,
+) -> BTreeMap<String, Vec<String>> {
+    own_hosts(endpoints, index).into_iter().collect()
+}
+
 /// The key of the addresses the backups of `RuntimeOptions::failover_servers` have of their own
 /// servers, by the backup's outbound tag: `{tag: {name: [address]}}`. A backup's own hosts may hold
 /// the only address of its server, as the first outbound's do; they stay out of the tunnel's DNS,
@@ -511,8 +529,24 @@ pub fn compile_profile(
             tunnel,
             &candidates,
             budget,
-            |server, routes, preferred_ip| {
-                compile_tunnel(server, routes, socks_port, backend, mtu, &own, preferred_ip)
+            |server, candidate_routes, same_routes, candidate_preferred_ip| {
+                compile_tunnel(
+                    server,
+                    if same_routes {
+                        routes
+                    } else {
+                        candidate_routes
+                    },
+                    socks_port,
+                    backend,
+                    mtu,
+                    &own,
+                    if same_routes && candidate_preferred_ip.is_none() {
+                        preferred_ip
+                    } else {
+                        candidate_preferred_ip
+                    },
+                )
             },
         )
     };
@@ -539,7 +573,7 @@ pub(crate) fn compile_tunnel(
     crate::compiler::reject_ambiguous_keys(&profile)?;
     apply_group_selections(&mut profile)?;
     let inherit_dns_settings = reads_profile_dns(runtime, routes);
-    let rules = own_rules(&profile, inherit_dns_settings);
+    let profile_own_rules = own_rules(&profile, inherit_dns_settings);
     let root = profile
         .as_object_mut()
         .ok_or(CompileError::InvalidOutbound)?;
@@ -622,20 +656,67 @@ pub(crate) fn compile_tunnel(
         .as_str()
         .is_some_and(is_client_protocol)
         && !chooses_among_servers(&profile, &outbounds);
-    let mut known = Vec::new();
+    let mut known: Vec<ServerIdentity> = Vec::new();
+    // Effective tunnel DNS hosts for server-identity bootstrap resolution: app/routing static hosts
+    // win when the tunnel does not inherit the provider's DNS; provider hosts fill the rest.
+    let tunnel_dns_hosts: serde_json::Map<String, Value> = {
+        let mut hosts = serde_json::Map::new();
+        let provider_servers_present = profile
+            .get("dns")
+            .filter(|value| !value.is_null())
+            .map(without_system_resolver)
+            .is_some_and(|dns| {
+                dns["servers"]
+                    .as_array()
+                    .is_some_and(|servers| !servers.is_empty())
+            });
+        let will_inherit = inherit_dns_settings && provider_servers_present;
+        if !will_inherit && let Some(routes) = routes {
+            for (name, address) in &routes.static_hosts {
+                hosts.insert(name.clone(), json!(address));
+            }
+        }
+        if let Some(provider_hosts) = profile.pointer("/dns/hosts").and_then(Value::as_object) {
+            for (name, address) in provider_hosts {
+                hosts.entry(name.clone()).or_insert_with(|| address.clone());
+            }
+        }
+        hosts
+    };
     if led {
         let mut first = outbounds[0].clone();
         first.as_object_mut().unwrap().remove("tag");
-        known.push(first);
+        let first_endpoints = profile_endpoints(&json!({
+            "outbounds": [&outbounds[0]],
+            "dns": {"hosts": &tunnel_dns_hosts},
+        }))
+        .unwrap_or_default();
+        known.push((first, bootstrap_hosts(&first_endpoints, 0)));
         for (index, server) in runtime.failover_servers.iter().enumerate() {
             if failover_members.len() == FAILOVER_SERVERS {
                 break;
             }
-            let Some((mut outbound, hosts)) = failover_outbound(&server.0, &rules)
-                .filter(|(outbound, _)| !known.contains(outbound))
+            let Some((mut outbound, hosts)) = failover_outbound(&server.0, &profile_own_rules)
             else {
                 continue;
             };
+            // Effective bootstrap addresses for this backup as `profile_endpoints` resolves it
+            // (tunnel hosts first, then the backup's own hosts for names the tunnel does not give).
+            let mut merged = tunnel_dns_hosts.clone();
+            for (name, addresses) in &hosts {
+                if !merged.keys().any(|key| host_key(key) == *name) {
+                    merged.insert(name.clone(), json!(addresses));
+                }
+            }
+            let backup_endpoints = profile_endpoints(&json!({
+                "outbounds": [&outbound],
+                "dns": {"hosts": merged},
+            }))
+            .unwrap_or_default();
+            let identity = (outbound.clone(), bootstrap_hosts(&backup_endpoints, 0));
+            if known.contains(&identity) {
+                continue;
+            }
             // Named after its settings without their secrets, as a per-app server is: the running
             // tunnel takes a routing change only while every outbound keeps its tag and settings.
             let named = format!(
@@ -654,7 +735,7 @@ pub(crate) fn compile_tunnel(
                         .all(|member: &ProfileFailoverMember| &member.tag != tag)
                 })
                 .unwrap();
-            known.push(outbound.clone());
+            known.push(identity);
             if !hosts.is_empty() {
                 let hosts = hosts
                     .into_iter()
@@ -1083,6 +1164,8 @@ pub(crate) fn compile_tunnel(
         prefix,
         led,
         servers: known,
+        own_rules: profile_own_rules,
+        preferred_ip,
     })
 }
 

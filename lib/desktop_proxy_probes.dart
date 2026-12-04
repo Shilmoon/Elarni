@@ -314,9 +314,11 @@ extension _ProxyProbes on DesktopProxy {
         }))['endpoints'],
       ).where((e) => e['physical'] == true).firstOrNull;
       if (endpoint == null) throw desktopError('invalid_profile');
-      final mapping = _hostMappings(config, [
-        endpoint,
-      ]).then((mappings) => mappings[endpoint['host']] as Map?);
+      final mapping = _hostMappings(
+        config,
+        [endpoint],
+        assets: DesktopProxy._runtimeAssets(catalog, nodeId: id),
+      ).then((mappings) => mappings[endpoint['host']] as Map?);
       // Whoever awaits it gets the failure; the next probe tries again.
       mapping.then((_) {}, onError: forget);
       return (endpoint: endpoint, mapping: mapping);
@@ -439,7 +441,12 @@ extension _ProxyProbes on DesktopProxy {
           'config': config,
         }))['endpoints'],
       ).where((e) => e['physical'] == true).toList();
-      final mappings = await _endpointMappings(config, endpoints);
+      final (:mappings, failed: _) = await _endpointMappings(
+        config,
+        endpoints,
+        assets: DesktopProxy._runtimeAssets(catalog),
+        optional: (_) => true,
+      );
       await Future.wait([
         for (final endpoint in endpoints)
           _endpointAddresses(
@@ -471,11 +478,16 @@ extension _ProxyProbes on DesktopProxy {
   // say of its name, by the endpoint's address path. A server that stands in
   // under a rule set (the "elarniRuleSets" of [config]) is found as its own
   // tunnel finds it: by that rule set's DNS, whose hosts may give its name
-  // another address than the tunnel's own give the same name.
-  Future<Map<String, Map>> _endpointMappings(
+  // another address than the tunnel's own give the same name. A section whose
+  // endpoints are all [optional] (backups) is isolated: a matcher error (such
+  // as a missing geosite list) marks only those endpoints failed rather than
+  // aborting the primary's startup.
+  Future<({Map<String, Map> mappings, Set<String> failed})> _endpointMappings(
     CatalogMap config,
-    List<CatalogMap> endpoints,
-  ) async {
+    List<CatalogMap> endpoints, {
+    CatalogMap assets = const {},
+    bool Function(CatalogMap endpoint)? optional,
+  }) async {
     final outbounds = config['outbounds'] as List? ?? const [];
     final sets = switch (config['elarniRuleSets']) {
       {'sets': final List sets} => sets,
@@ -495,19 +507,33 @@ extension _ProxyProbes on DesktopProxy {
       (sections[jsonEncode({'dns': dns})] ??= []).add(endpoint);
     }
     final found = <String, Map>{};
+    final failed = <String>{};
     await Future.wait([
       for (final MapEntry(key: section, value: its) in sections.entries)
-        _hostMappings(section, its).then((mappings) {
-          for (final endpoint in its) {
-            if (mappings[endpoint['host']] case final Map mapping)
-              found[endpoint['addressPath']! as String] = mapping;
+        () async {
+          final allOptional = optional != null && its.every(optional);
+          try {
+            final mappings = await _hostMappings(section, its, assets: assets);
+            for (final endpoint in its) {
+              if (mappings[endpoint['host']] case final Map mapping)
+                found[endpoint['addressPath']! as String] = mapping;
+            }
+          } on Object {
+            if (!allOptional) rethrow;
+            for (final endpoint in its) {
+              failed.add(endpoint['addressPath']! as String);
+            }
           }
-        }),
+        }(),
     ]);
-    return found;
+    return (mappings: found, failed: failed);
   }
 
-  Future<CatalogMap> _hostMappings(String config, List<CatalogMap> endpoints) {
+  Future<CatalogMap> _hostMappings(
+    String config,
+    List<CatalogMap> endpoints, {
+    CatalogMap assets = const {},
+  }) {
     final hosts = endpoints
         .map((e) => e['host']! as String)
         .where((host) => InternetAddress.tryParse(host) == null)
@@ -518,6 +544,7 @@ extension _ProxyProbes on DesktopProxy {
         : _native('profileHostMappings', {
             'configJSON': config,
             'hosts': hosts,
+            ...assets,
           });
   }
 

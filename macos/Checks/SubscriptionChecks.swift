@@ -937,6 +937,7 @@ struct SubscriptionChecks {
     var profiles = checkpoint["profiles"] as! [[String: Any]]
     for index in profiles.indices where profiles[index]["providerSubscriptionID"] as? String != "five" {
       profiles[index]["assetRevision"] = "assets-\(index)"
+      profiles[index]["originalGeofileDigests"] = ["geosite": "digest-v1"]
       profiles[index]["geofileStatus"] = "ready"
       profiles[index]["lastGeoRefresh"] = Date().timeIntervalSinceReferenceDate
     }
@@ -950,6 +951,7 @@ struct SubscriptionChecks {
     profiles = checkpoint["profiles"] as! [[String: Any]]
     for index in profiles.indices where ["six", "seven"].contains(profiles[index]["providerSubscriptionID"] as? String) {
       profiles[index]["assetRevision"] = "assets-\(index)"
+      profiles[index]["originalGeofileDigests"] = ["geosite": "digest-v1"]
       profiles[index]["geofileStatus"] = "ready"
       profiles[index]["skippedGeodata"] = ["geosite:missing"]
     }
@@ -963,6 +965,15 @@ struct SubscriptionChecks {
     try expect(!reads("six"), "a list only one profile's files have is read the same")
     try expect(reads("one", as: "six"), "a profile that does not name the other's empty list does not read the same lists")
     try expect(reads("seven", as: "six"), "a list both profiles' files lack is not read the same")
+    // Two profiles over the same link with different source-file digests (independently refreshed) must not share files.
+    checkpoint = try JSONSerialization.jsonObject(with: routes.checkpoint()) as! [String: Any]
+    profiles = checkpoint["profiles"] as! [[String: Any]]
+    for index in profiles.indices where profiles[index]["providerSubscriptionID"] as? String == "seven" {
+      profiles[index]["originalGeofileDigests"] = ["geosite": "digest-v2"]
+    }
+    checkpoint["profiles"] = profiles
+    try routes.restore(JSONSerialization.data(withJSONObject: checkpoint))
+    try expect(!reads("seven", as: "six"), "a profile whose source geofile digest differs shared the primary's files")
     print("PASS a backup's rules read the selected server's geofiles only where they hold its lists")
 
     let secrets = MemorySecrets()
@@ -1078,6 +1089,16 @@ struct SubscriptionChecks {
     try await shared.prepareAssets(subscriptionID: "one")
     try expect(shared.sameLists(subscriptionID: "two", as: "one"), "a backup with an external selector did not share complete geofiles")
     try shared.importProvider(named("One", #""ProxySites":["geosite:test"]"#), subscriptionID: "one")
+    // When two profiles fetch the same URL at different times and receive different contents, sameLists must reject sharing.
+    let updatedBoth = complete + field(1, field(1, Data("OTHER".utf8)) + field(2, Data([8, 3]) + field(2, Data("updated.example.org".utf8))))
+    try shared.importProvider(named("Two", #""ProxySites":["geosite:other"]"#), subscriptionID: "two")
+    shared.fetchGeofile = { _, _, file in try both.write(to: file); return (true, nil) }
+    try await shared.prepareAssets(subscriptionID: "one")
+    shared.fetchGeofile = { _, _, file in try updatedBoth.write(to: file); return (true, nil) }
+    let twoProfileID = (shared.snapshot()["profiles"] as! [[String: Any]]).first { $0["name"] as? String == "Two" }!["id"] as! String
+    _ = try await shared.refreshGeofiles(id: twoProfileID, force: true)
+    try expect(!shared.sameLists(subscriptionID: "two", as: "one"), "independently refreshed geofiles with different contents were shared")
+    shared.fetchGeofile = { _, _, file in try both.write(to: file); return (true, nil) }
     // A profile over other links, and one that is off, name nothing these files keep.
     try shared.importProvider(named("Two", #""ProxySites":["geosite:other"]"#).replacingOccurrences(of: "geosite.dat", with: "other.dat"), subscriptionID: "two")
     try await shared.prepareAssets(subscriptionID: "one")

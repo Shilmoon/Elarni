@@ -99,11 +99,16 @@ void main() {
       String geosite = '',
       bool enabled = true,
       String status = 'ready',
+      String? digest = 'digest-v1',
     }) => {
       'id': id,
       'enabled': enabled,
       'profile': {'Geositeurl': geosite},
       'geofileStatus': status,
+      if (geosite.isNotEmpty && digest != null)
+        'geofiles': [
+          {'name': 'geosite', 'originalSha256': digest},
+        ],
       'routeModel': {
         'rules': [
           {
@@ -292,13 +297,24 @@ void main() {
       List<String> ips = const [],
       List<String> domains = const [],
       Object? config,
+      String? heldDigest = 'geoip-v1',
+      String? ownDigest = 'geoip-v1',
     }) {
-      CatalogMap route(String id, CatalogMap rule, List<String> empty) => {
+      CatalogMap route(
+        String id,
+        CatalogMap rule,
+        List<String> empty,
+        String? digest,
+      ) => {
         'id': id,
         'enabled': true,
         'profile': links,
         'geofileStatus': 'ready',
         'skippedGeodata': empty,
+        if (digest != null)
+          'geofiles': [
+            {'name': 'geoip', 'originalSha256': digest},
+          ],
         'routeModel': {
           'rules': [rule],
         },
@@ -311,12 +327,12 @@ void main() {
               'action': 'direct',
               'domains': <String>[],
               'ips': ['geoip:us'],
-            }, held),
+            }, held, heldDigest),
             route('r2', {
               'action': 'direct',
               'domains': domains,
               'ips': ips,
-            }, own),
+            }, own, ownDigest),
           ],
           'assignments': {'one': 'r1', 'two': 'r2'},
           'subscriptions': [
@@ -352,6 +368,11 @@ void main() {
     }
 
     expect(same(ips: ['geoip:ru']), true);
+    // Independently refreshed files from the same link with different contents
+    // (or missing digests across revisions) must not be shared.
+    expect(same(ips: ['geoip:ru'], heldDigest: 'geoip-v1', ownDigest: 'geoip-v2'), false);
+    expect(same(ips: ['geoip:ru'], heldDigest: 'geoip-v1', ownDigest: null), false);
+    expect(same(ips: ['geoip:ru'], heldDigest: null, ownDigest: 'geoip-v1'), false);
     // Empty in the files the core holds, the list itself in its own: however
     // its rule writes the name.
     for (final name in ['geoip:ru', '!geoip:RU', 'geoip:!ru'])

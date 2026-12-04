@@ -351,8 +351,19 @@ func (h *Handler) Dial(ctx context.Context, dest net.Destination) (stat.Connecti
 		// A dial that ended because its own connection did says nothing about the server.
 		health.dialEnded(dial, err == nil || ctx.Err() == nil, err == nil)
 		if err == nil {
-			return health.watch(conn, h.downlinkCounter, h.uplinkCounter, probe), nil
+			return health.watch(ctx, conn, h.downlinkCounter, h.uplinkCounter, probe), nil
 		}
+	}
+	if err == nil && probe {
+		raw := conn
+		release := context.AfterFunc(ctx, func() { _ = raw.Close() })
+		conn = &stat.CounterConnection{
+			Connection:   raw,
+			ReadCounter:  h.downlinkCounter,
+			WriteCounter: h.uplinkCounter,
+			Closed:       func() { release() },
+		}
+		return conn, nil
 	}
 	conn = h.getStatCouterConnection(conn)
 	return conn, err

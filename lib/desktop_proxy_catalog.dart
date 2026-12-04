@@ -161,9 +161,24 @@ extension _ProxyCatalog on DesktopProxy {
     // The outbounds of the backups, and the server each is of.
     final standby = DesktopAutomation.coreServers(compiled.failover, backups);
     final outbounds = config['outbounds'] as List? ?? const [];
+    final ruleSetOwners = <Object?, String>{};
+    if (config['elarniRuleSets'] case {'sets': final List sets}) {
+      for (final set in sets) {
+        if (set case {'members': final List members}) {
+          final owner = members.map((m) => standby[m]).nonNulls.firstOrNull;
+          if (owner != null) {
+            for (final member in members) {
+              ruleSetOwners[member] = owner;
+            }
+          }
+        }
+      }
+    }
     // The backup an endpoint is of; null for the server's own.
-    String? backup(CatalogMap endpoint) =>
-        standby[_ProxyProbes._endpointOutbound(outbounds, endpoint)];
+    String? backup(CatalogMap endpoint) {
+      final tag = _ProxyProbes._endpointOutbound(outbounds, endpoint);
+      return standby[tag] ?? ruleSetOwners[tag];
+    }
 
     final resolved = <String, Object?>{}, unavailable = <String>[];
     // A start begins anew: only what this tunnel resolved may be given to its
@@ -172,13 +187,22 @@ extension _ProxyCatalog on DesktopProxy {
     final physical = endpoints.where((e) => e['physical'] == true).toList();
     // Each endpoint's name as the hosts of the DNS it is found under give it:
     // a backup under a rule set has that rule set's.
-    final mappings = await _endpointMappings(config, physical);
+    final (:mappings, failed: failedMappings) = await _endpointMappings(
+      config,
+      physical,
+      assets: DesktopProxy._runtimeAssets(catalog),
+      optional: (endpoint) => backup(endpoint) != null,
+    );
     // A backup's endpoint is optional, and reached as that server's own
     // settings say: the address family the user chose for the server in
     // front of it says nothing of this one.
     Future<void> resolve(CatalogMap endpoint) async {
       final owner = backup(endpoint), optional = owner != null;
       final path = endpoint['addressPath']! as String;
+      if (failedMappings.contains(path)) {
+        unavailable.add(path);
+        return;
+      }
       // The endpoint as a whole, not only its host: its own address hints
       // and mapping choose among the host's addresses.
       final key = jsonEncode([

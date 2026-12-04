@@ -273,9 +273,13 @@ L:
 // toDnsContext create a new background context with parent inbound, session and dns log
 func toDnsContext(ctx context.Context, addr string) context.Context {
 	dnsCtx := probe.DNSContext(core.ToBackgroundDetachedContext(ctx), ctx)
-	// Elarni: the query is routed by the rule set of the DNS that sends it (views.go).
+	// Elarni: the query is routed by the rule set of the DNS that sends it (views.go), and carries
+	// its originating DNS instance so IsOwnLink recognizes it without tag matching.
 	if set, bound := routing.RuleSetFromContext(ctx); bound {
 		dnsCtx = routing.ContextWithRuleSet(dnsCtx, set)
+	}
+	if origin, ok := ctx.Value(ownLinkKey{}).(*DNS); ok && origin != nil {
+		dnsCtx = context.WithValue(dnsCtx, ownLinkKey{}, origin)
 	}
 	if inbound := session.InboundFromContext(ctx); inbound != nil {
 		dnsCtx = session.ContextWithInbound(dnsCtx, inbound)
