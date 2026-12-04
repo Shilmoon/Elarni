@@ -2652,7 +2652,8 @@ fn routing_explain_fixture_matches_the_library() {
         assert_eq!(actual, committed_case["response"], "{name}");
     }
     assert_eq!(
-        committed_text, expected_text,
+        committed_text.replace("\r\n", "\n"),
+        expected_text,
         "stale fixture formatting: run ELARNI_UPDATE_FIXTURES=1 cargo test -p elarni-domain routing_explain_fixture"
     );
 }
