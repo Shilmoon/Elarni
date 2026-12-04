@@ -56,6 +56,8 @@ final class TunnelMethodChannel {
   var bridgeRestarts = CoreRestartBudget()
   var bridgeRestartWork: Task<Void, Never>?
   var bridgeRestartNow: () -> Double = { Date().timeIntervalSince1970 }
+  /// True when an automatic bridge restart stopped the provider and failed to bring it back.
+  var bridgeRestartFailed = false
   /// Non-zero while fullRestartProvider intentionally stops and starts the tunnel; its expected
   /// `.disconnected` notification must not cancel the restart, while explicit Stop still does.
   var providerRestartDepth = 0
@@ -649,6 +651,7 @@ final class TunnelMethodChannel {
               do {
                 let selected = try await self.loadManager()
                 state = self.stateName(selected.connection.status)
+                if state == "connected" { self.bridgeRestartFailed = false }
                 if ["connected", "reasserting"].contains(state) { metrics = try? await self.runtimeMetrics() }
                 // The provider keeps its routes when its core stops by itself, and the system then
                 // says reasserting, as during a server switch; the provider tells the two apart.
@@ -659,6 +662,9 @@ final class TunnelMethodChannel {
                   } else {
                     self.restartStoppedCore(selected)
                   }
+                } else if state == "disconnected", self.bridgeRestartFailed, self.commands.intent == .connected {
+                  state = "failed"
+                  self.restartLostBridge(selected)
                 }
               }
               // A successful preferences read with no Elarni profile is a
@@ -1612,6 +1618,9 @@ final class TunnelMethodChannel {
         throw error
       }
       if error as? AutomationFailure == .quarantine {
+        // A pre-switch `quarantined` reply means the provider refused the switch before changing
+        // anything; only a post-switch quarantine leaves reconciliation pending.
+        if !switched { onRestored() }
         throw error
       }
       if mutated, !Task.isCancelled, selected != nil, let previous {

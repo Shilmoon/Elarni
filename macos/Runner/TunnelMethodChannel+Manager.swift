@@ -52,6 +52,7 @@ extension TunnelMethodChannel {
       try await setOnDemand(selected,
         enabled: settingsStore.current.onDemandEnabled && !automationConfiguration.enabled,
         retainingProtection: settingsStore.current.includeAllNetworks, untrustedWiFi: untrustedWiFiArmed)
+      bridgeRestartFailed = false
       return
     }
     guard selected.connection.status == .disconnected else {
@@ -104,7 +105,9 @@ extension TunnelMethodChannel {
     for _ in 0..<100 {
       try Task.checkCancellation()
       switch selected.connection.status {
-      case .connecting, .connected, .reasserting: return
+      case .connecting, .connected, .reasserting:
+        bridgeRestartFailed = false
+        return
       case .disconnected: try await automationSleep(0.05)
       default: throw RunnerTunnelError.invalidState
       }
@@ -113,6 +116,7 @@ extension TunnelMethodChannel {
   }
   @MainActor
   func disconnect() async throws {
+    bridgeRestartFailed = false
     let stopRequestedAt = Date()
 #if DEBUG
     debugStopCompletedAtMs = nil
@@ -656,6 +660,7 @@ extension TunnelMethodChannel {
   /// generation creates a fresh packet bridge.
   @MainActor
   func fullRestartProvider(_ selected: NETunnelProviderManager, plan: Data? = nil) async throws {
+    try settingsStore.current.validateRoutePolicy()
     providerRestartDepth += 1
     defer { providerRestartDepth -= 1 }
     try await stopForRestart(selected)

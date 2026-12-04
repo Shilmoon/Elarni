@@ -747,6 +747,63 @@ struct NativeControlChecks {
       throw Failure(message: "quarantinedFailClosed triggered an automatic restart")
     }
     controller.automationConfiguration.enabled = false
+
+    // Failed fullRestartProvider after stopForRestart must NOT swallow the error or leave On Demand off:
+    // restore On Demand, report "failed" while disconnected with connected intent, and allow the next
+    // poll to retry within the restart budget.
+    defaults.set(try JSONSerialization.data(withJSONObject: ["xrayTunEnabled": false, "includeAllNetworks": false, "onDemandEnabled": true]),
+      forKey: "ElarniTunnelSettingsV1")
+    let failMessenger = ControlMessenger()
+    let failController = TunnelMethodChannel(messenger: failMessenger, defaults: defaults, observesSystem: false,
+      makeSubscriptions: { store }, loadPreferences: { [manager] })
+    defer { withExtendedLifetime(failController) {} }
+    failController.resetBridgeRestarts()
+    failController.bridgeRestartNow = { clock }
+    failController.automationSleep = { _ in }
+    manager.isOnDemandEnabled = true
+    manager.onDemandRules = [NEOnDemandRuleConnect()]
+    loseBridge()
+    session.failStarts = 2 // both fullRestartProvider's connect() and the immediate fallback connect() fail
+    guard try await failMessenger.call("state")["state"] as? String == "failed" else {
+      throw Failure(message: "lost bridge before failed restart did not report failed")
+    }
+    while failController.bridgeRestartWork != nil { await Task.yield() }
+    guard session.fixtureStatus == .disconnected,
+          manager.isOnDemandEnabled,
+          failController.bridgeRestartFailed,
+          failController.commands.intent == .connected else {
+      throw Failure(message: "failed bridge restart dropped On Demand or failed to mark bridgeRestartFailed")
+    }
+    // Next state poll still reports "failed" (never silently "disconnected") and triggers bounded retry,
+    // which now succeeds and restores connected state.
+    guard try await failMessenger.call("state")["state"] as? String == "failed" else {
+      throw Failure(message: "state after failed bridge restart reported disconnected instead of failed")
+    }
+    while failController.bridgeRestartWork != nil { await Task.yield() }
+    guard try await failMessenger.call("state")["state"] as? String == "connected",
+          !failController.bridgeRestartFailed else {
+      throw Failure(message: "retry after failed bridge restart did not recover connected state")
+    }
+    // With recovery enabled, a failed bridge restart after stopForRestart invalidates and reschedules automation.
+    failController.resetBridgeRestarts()
+    failController.automationConfiguration.enabled = true
+    failController.automationPaused = false
+    let epochBeforeFailRestart = failController.automation.epoch
+    loseBridge()
+    session.failStarts = 2
+    _ = try await failMessenger.call("state")
+    while failController.bridgeRestartWork != nil { await Task.yield() }
+    guard failController.bridgeRestartFailed,
+          failController.automationStatus == "providerFailure",
+          !failController.automationPaused,
+          failController.automation.epoch != epochBeforeFailRestart else {
+      throw Failure(message: "failed bridge restart with recovery on left automation stalled")
+    }
+    failController.automationConfiguration.enabled = false
+    failController.invalidateAutomation()
+    failController.bridgeRestartFailed = false
+    defaults.set(try JSONSerialization.data(withJSONObject: ["xrayTunEnabled": false, "includeAllNetworks": false]),
+      forKey: "ElarniTunnelSettingsV1")
     print("PASS lost packet bridge triggers bounded persisted full restart (preserving kill switch and surviving disconnect notification)")
   }
 
@@ -1226,7 +1283,8 @@ struct NativeControlChecks {
     }
 
     // 15. Provider quarantine during refresh fallback propagates AutomationFailure.quarantine
-    // without calling disconnect() and keeps runtimeReconciliationRequired pending.
+    // without calling disconnect(), leaves no reconciliation obligation (neither provider nor
+    // saved plan changed), and a subsequent passive `state` poll does not disconnect the tunnel.
     let quarantineMessenger = ControlMessenger()
     let quarantineController = TunnelMethodChannel(messenger: quarantineMessenger, defaults: defaults, observesSystem: false,
       makeSubscriptions: { pubStore }, loadPreferences: { [pubManager] })
@@ -1245,14 +1303,19 @@ struct NativeControlChecks {
       _ = try await pubStore.refresh(id: pubSubID, interactive: false)
       throw Failure(message: "scheduled refresh bypassed quarantinedFailClosed provider")
     } catch AutomationFailure.quarantine {}
-    pubManager.fixtureSession.switchCode = "switched"
-    pubManager.fixtureSession.providerState = "connected"
     guard pubManager.fixtureSession.stops == stopsBeforeQuarantine,
           pubStore.selectedNodeID() == pubSelected,
-          pubStore.runtimeReconciliationRequired else {
-      throw Failure(message: "quarantined refresh fallback stopped the provider or cleared reconciliation")
+          !pubStore.runtimeReconciliationRequired else {
+      throw Failure(message: "quarantined refresh fallback stopped the provider or left stale reconciliation pending")
     }
-    try pubStore.finishRuntimeReconciliation()
+    // A passive state poll with kill switch off must NOT disconnect or clear connected intent.
+    _ = try await quarantineMessenger.call("state")
+    guard pubManager.fixtureSession.stops == stopsBeforeQuarantine,
+          quarantineController.commands.intent == .connected else {
+      throw Failure(message: "passive state poll after quarantined refresh tore down the connection")
+    }
+    pubManager.fixtureSession.switchCode = "switched"
+    pubManager.fixtureSession.providerState = "connected"
 
     // 16. applyRefreshPlan: activeHealth throwing a keptPreviousPlan error (unsupportedPolicy)
     // AFTER a live switch succeeded MUST roll back the provider instead of calling onRestored().

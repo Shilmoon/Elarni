@@ -237,6 +237,9 @@ extension TunnelMethodChannel {
     guard connection === self.manager?.connection else { return }
     guard self.observedProviderStatus != connection.status else { return }
     self.observedProviderStatus = connection.status
+    if connection.status == .connected {
+      self.bridgeRestartFailed = false
+    }
     // An intentional provider restart expects `.disconnected` between stop and connect;
     // do not cancel it here (explicit Stop still cancels through automationCommandReceived).
     if [.disconnected, .invalid].contains(connection.status), self.providerRestartDepth == 0 {
@@ -407,24 +410,69 @@ extension TunnelMethodChannel {
       defer { self.bridgeRestartWork = nil }
       try? await self.commands.perform(automatic: true) {
         let selected = try await self.loadManager()
+        let recoveringFailedRestart = self.bridgeRestartFailed && selected.connection.status == .disconnected
         guard self.commands.intent == .connected,
               self.allowsAutomaticProviderRestart(selected),
-              [.connected, .reasserting].contains(selected.connection.status),
+              [.connected, .reasserting].contains(selected.connection.status) || recoveringFailedRestart,
               (try? self.subscriptionStore().runtimeReconciliationRequired) != true else { return }
-        let metrics = try await self.runtimeMetrics()
-        guard CoreRestartBudget.bridgeLost(metrics),
-              self.takeAutoBridgeRestart() else { return }
+        if !recoveringFailedRestart {
+          let metrics = try await self.runtimeMetrics()
+          guard CoreRestartBudget.bridgeLost(metrics) else { return }
+        }
+        guard self.takeAutoBridgeRestart() else { return }
         var restarted = false
+        var restartError: Error?
         do {
           try await self.fullRestartProvider(selected)
           restarted = (try? await self.runtimeMetrics())?["state"] as? String == "connected"
+          if !restarted { restartError = RunnerTunnelError.invalidState }
         } catch is CancellationError { throw CancellationError() }
-        catch {}
+        catch { restartError = error }
         DiagnosticLog.record("app_state", ["bridge_restarted": restarted ? 1 : 0])
-        if restarted, self.automationConfiguration.enabled {
-          self.automationPaused = false
-          self.scheduleAutomation()
+        if restarted {
+          self.bridgeRestartFailed = false
+          if self.automationConfiguration.enabled {
+            self.automationPaused = false
+            self.scheduleAutomation()
+          }
+          return
         }
+        // fullRestartProvider may have stopped the provider and disabled On Demand before
+        // failing. Restore On Demand and retry connecting the saved plan; if still down, record
+        // the failure so `state` reports "failed" and subsequent polls/automation ticks retry.
+        guard self.commands.intent == .connected else {
+          if let restartError { throw restartError }
+          return
+        }
+        if let current = try? await self.loadManager(), current.connection.status == .disconnected {
+          try? await self.setOnDemand(
+            current,
+            enabled: self.settingsStore.current.onDemandEnabled && !self.automationConfiguration.enabled,
+            retainingProtection: self.settingsStore.current.includeAllNetworks,
+            untrustedWiFi: self.untrustedWiFiArmed
+          )
+          if current.connection.status == .disconnected {
+            try? await self.connect()
+            try? await self.waitForConnected()
+          }
+        }
+        if let current = try? await self.loadManager(), current.connection.status == .connected,
+           (try? await self.runtimeMetrics())?["state"] as? String == "connected" {
+          self.bridgeRestartFailed = false
+          if self.automationConfiguration.enabled {
+            self.automationPaused = false
+            self.scheduleAutomation()
+          }
+          return
+        }
+        self.bridgeRestartFailed = true
+        if self.automationConfiguration.enabled {
+          self.invalidateAutomation()
+          self.automationStatus = "providerFailure"
+          self.automationPaused = false
+          self.scheduleAutomation(immediate: true)
+        }
+        if let restartError { throw restartError }
       }
     }
   }
