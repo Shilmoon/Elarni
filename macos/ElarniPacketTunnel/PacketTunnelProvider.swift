@@ -33,17 +33,12 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
   // running to notice; the extension tells the core (see ProviderPathCheck).
   private let pathMonitor = NWPathMonitor()
   private var pathMonitorStarted = false
-  private var latestPath: (signature: String, satisfied: Bool)?
-  // The path the core last opened its connections on, and whether the primary path left it since.
-  private var corePath: String?
-  private var pathMoved = false
+  private var pathTracker = ProviderPathTracker()
   // The core failed its liveness checks; the next path check restarts it on the same path.
   private var coreStalled = false
   // Stall restarts since a check last passed; each one doubles the failed checks the next needs.
   private var stallRestarts = 0
   private var pathSettle: Task<Void, Never>?
-  // Checks after a restart that could not run or failed before the core stopped; reset when the core moves.
-  private var pathRetries = 0
   // The path restart in flight, and the one a user switch made give way.
   private var pathRestart: ProviderLifecycleGeneration?
   private var pathRestartYielded: ProviderLifecycleGeneration?
@@ -283,6 +278,9 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
 #endif
         self.runtime.startupFinished(generation)
         self.switchCancellation.finish(id)
+        self.backendLock.withLock {
+          if self.pathTracker.moved || self.coreStalled { self.schedulePathCheck() }
+        }
         completionHandler?(Self.switchResponse(code, digest: request.envelope.digest))
       }
       if !launched {
@@ -291,6 +289,9 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
 #endif
         lifecycle.finishSwitch(generation, restored: true)
         switchCancellation.finish(id)
+        backendLock.withLock {
+          if pathTracker.moved || coreStalled { schedulePathCheck() }
+        }
         completionHandler?(Self.switchResponse("rejected"))
       }
       return
@@ -366,9 +367,9 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
 #endif
     backendLock.withLock {
       // Pooled connections may be gone on the same path (ProviderPathCheck.movedOnWake).
-      if ProviderPathCheck.movedOnWake(mac: mac, asleep: asleep) { pathMoved = true }
-      // A handoff during sleep is acted on now.
-      schedulePathCheck()
+      if ProviderPathCheck.movedOnWake(mac: mac, asleep: asleep) { pathTracker.markMoved() }
+      // Give Wi-Fi time to reconnect after wake before acting on the pre-sleep path signature.
+      schedulePathCheck(after: ProviderPathCheck.wakeSettle)
     }
   }
 
@@ -399,9 +400,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
     DiagnosticLog.record("network_path", ["available": satisfied ? 1 : 0, "interfaces": Int64(interfaces.count),
       "ipv4": path.supportsIPv4 ? 1 : 0, "ipv6": path.supportsIPv6 ? 1 : 0, "expensive": path.isExpensive ? 1 : 0])
     backendLock.withLock {
-      latestPath = (signature, satisfied)
-      if corePath == nil, activeConfiguration != nil { corePath = signature }
-      if let corePath, signature != corePath { pathMoved = true }
+      pathTracker.pathChanged(signature: signature, satisfied: satisfied, running: activeConfiguration != nil)
       schedulePathCheck()
     }
   }
@@ -433,30 +432,33 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
 
   /// Call with backendLock held. Waits 12, 24, 48, then 60 s.
   private func retryPathCheck() {
-    pathRetries = min(pathRetries + 1, 4)
-    schedulePathCheck(after: .seconds(min(6 << pathRetries, 60)))
+    schedulePathCheck(after: pathTracker.nextRetryDelay())
   }
 
   private func restartIfPathMoved() {
     let work: (plan: TunnelPlan, refreshOnly: Bool)? = backendLock.withLock {
       let plan = activeConfiguration?.0
-      let check = ProviderPathCheck(sleeping: sleeping, moved: pathMoved, stalled: coreStalled,
-                                    satisfied: latestPath?.satisfied == true, running: plan != nil)
+      let check = ProviderPathCheck(sleeping: sleeping, moved: pathTracker.moved, stalled: coreStalled,
+                                    satisfied: pathTracker.satisfied, running: plan != nil)
       guard let plan, check.action != .none else { return nil }
       return (plan, check.action == .tell)
     }
     guard let work else { return }
     // runSwitch restarts only the native tun2proxy backend in place; Xray's own TUN can only be told.
     guard work.plan.effectiveBackend == .nativeTun2Proxy else {
+      let token = backendLock.withLock { pathTracker.token() }
       Task { [weak self] in
-        if await self?.xray.socketPathChanged() == true { self?.noteCorePath() }
+        if await self?.xray.socketPathChanged() == true { self?.noteCorePath(token, clearStalled: false) }
       }
       return
     }
     let plan = work.plan
     guard let generation = lifecycle.beginSwitch() else {
-      // A switch or refresh is running; its core may have started on the old path.
-      backendLock.withLock { retryPathCheck() }
+      // A switch or refresh is running; wait for it to finish instead of counting a retry.
+      let state = lifecycle.state
+      backendLock.withLock {
+        if let delay = pathTracker.delayWhenBusy(state: state) { schedulePathCheck(after: delay) }
+      }
       return
     }
     backendLock.withLock { pathRestart = generation }
@@ -484,8 +486,10 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
     runtime.startupFinished(generation)
     backendLock.withLock {
       pathRestart = nil
-      // Failed before the core stopped (DNS or the Keychain not ready on the new path), or gave way.
-      if pathMoved || coreStalled, code != "cancelled" || pathRestartYielded != generation { retryPathCheck() }
+      if let delay = pathTracker.delayAfterRefresh(code: code, stalled: coreStalled,
+                                                   yielded: pathRestartYielded == generation) {
+        schedulePathCheck(after: delay)
+      }
     }
   }
 
@@ -607,8 +611,9 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
         throw ProviderDebugFaults.Failure.injected
       }
 #endif
+      let startPath = backendLock.withLock { pathTracker.token() }
       try await xray.start(prepared, attempt: attempt)
-      noteCorePath()
+      noteCorePath(startPath)
       guard lifecycle.isActive(generation), !Task.isCancelled else {
         try? await xray.stop()
         throw ProviderError.startCancelled
@@ -745,7 +750,9 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
     }
     // The core resets the connections a network change left on a dead path and keeps the rest at once;
     // the lookups below can take a while on a network that just came up, or fail on it.
+    let toldPath = refreshOnly ? backendLock.withLock { pathTracker.token() } : nil
     let told = refreshOnly ? await xray.socketPathChanged() : false
+    if told, let toldPath { noteCorePath(toldPath, clearStalled: false) }
     var coreStopped = false
     var settingsAttempted = false
     do {
@@ -782,7 +789,6 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
       // The core keeps its connections; one that cannot be told restarts.
       if refreshOnly, told, plan.secretRef == oldPlan.secretRef, !settingsChanged {
         guard lifecycle.finishSwitch(generation, restored: true) else { return "cancelled" }
-        noteCorePath()
         return "unchanged"
       }
       backendLock.withLock { switchCommitted = generation }
@@ -806,8 +812,9 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
         throw ProviderDebugFaults.Failure.injected
       }
 #endif
+      let startPath = backendLock.withLock { pathTracker.token() }
       try await xray.start(candidate, attempt: attempt)
-      noteCorePath()
+      noteCorePath(startPath)
       try requireActive(generation)
       backendLock.withLock { activeConfiguration = (plan, candidate) }
       guard lifecycle.finishSwitch(generation, restored: true, started: true) else { return "cancelled" }
@@ -838,8 +845,9 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
             throw ProviderDebugFaults.Failure.injected
           }
 #endif
+          let restorePath = backendLock.withLock { pathTracker.token() }
           try await xray.start(oldCore, attempt: attempt)
-          noteCorePath()
+          noteCorePath(restorePath)
           try requireActive(generation)
         } catch {
           guard lifecycle.isActive(generation), !Task.isCancelled else { return "cancelled" }
@@ -857,6 +865,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
         }
       }
       if !coreStopped {
+        if refreshOnly, told, plan.secretRef == oldPlan.secretRef { return "unchanged" }
         if error is KeychainError { return "missing_credentials" }
         if case NativeAdapterError.resolutionFailed = error { return "resolution_failed" }
         return "invalid_configuration"
@@ -1089,8 +1098,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
         self.setActiveBackend(nil)
         self.backendLock.withLock {
           self.activeConfiguration = nil
-          self.corePath = nil
-          self.pathMoved = false
+          self.pathTracker.reset()
           self.coreStalled = false
           self.stallRestarts = 0
           self.sessionCredentials?.clear()
@@ -1106,13 +1114,11 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
     )
   }
 
-  /// The core just opened its connections on the latest path, or was told about it.
-  private func noteCorePath() {
+  /// The core just opened its connections on `token`, or was told about it.
+  private func noteCorePath(_ token: ProviderPathTracker.Token, clearStalled: Bool = true) {
     backendLock.withLock {
-      corePath = latestPath?.signature
-      pathMoved = false
-      coreStalled = false
-      pathRetries = 0
+      pathTracker.noteCore(token)
+      if clearStalled { coreStalled = false }
     }
   }
 

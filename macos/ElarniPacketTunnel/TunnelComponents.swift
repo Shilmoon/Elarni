@@ -176,6 +176,8 @@ struct ProviderPathCheck {
   /// A handoff flaps for a moment; telling the core is cheap, so it hears of a change that held this long,
   /// as on Linux and Windows.
   static let settle = Duration.seconds(1)
+  /// After sleep, Wi-Fi may still be reconnecting while NWPath holds the pre-sleep signature.
+  static let wakeSettle = Duration.seconds(6)
   var sleeping = false
   /// The path left the one the core last opened its connections on, or a Mac woke from sleep.
   var moved = false
@@ -210,6 +212,72 @@ struct ProviderSleepClock {
   mutating func wake(at now: ContinuousClock.Instant) -> Duration? {
     defer { started = nil }
     return started.map { $0.duration(to: now) }
+  }
+}
+
+/// Tracks the network path the core last started or was told on against later path changes and wakes.
+struct ProviderPathTracker {
+  struct Token: Equatable {
+    let signature: String?
+    let version: UInt64
+  }
+
+  private(set) var latest: (signature: String, satisfied: Bool)?
+  private(set) var corePath: String?
+  private(set) var moved = false
+  private(set) var retries = 0
+  private var version: UInt64 = 0
+
+  var satisfied: Bool { latest?.satisfied == true }
+
+  mutating func pathChanged(signature: String, satisfied: Bool, running: Bool) {
+    let changed = latest?.signature != signature
+    latest = (signature, satisfied)
+    if corePath == nil, running { corePath = signature }
+    if changed { version &+= 1 }
+    if let corePath, signature != corePath { moved = true }
+  }
+
+  mutating func markMoved() {
+    moved = true
+    version &+= 1
+  }
+
+  /// Captures the current path right before starting a core or telling it `socketPathChanged()`.
+  func token() -> Token { Token(signature: latest?.signature, version: version) }
+
+  /// Records that the core now knows `token`; leaves `moved` set if another change arrived since.
+  mutating func noteCore(_ token: Token) {
+    corePath = token.signature
+    moved = version != token.version || latest?.signature != token.signature
+    retries = 0
+  }
+
+  /// Next backoff delay after a failed path refresh: 12, 24, 48, then 60 s.
+  mutating func nextRetryDelay() -> Duration {
+    retries = min(retries + 1, 4)
+    return .seconds(min(6 << retries, 60))
+  }
+
+  /// Wait when `beginSwitch()` returned nil: wait for a running switch instead of counting a retry.
+  func delayWhenBusy(state: ProviderLifecycleState) -> Duration? {
+    switch state {
+    case .running, .protectedFailure, .starting: ProviderPathCheck.settle
+    case .switching, .idle, .stopping, .quarantinedFailClosed: nil
+    }
+  }
+
+  /// Delay for a follow-up check after a path refresh finishes.
+  mutating func delayAfterRefresh(code: String, stalled: Bool, yielded: Bool) -> Duration? {
+    guard moved || stalled, code != "cancelled" || !yielded else { return nil }
+    if code == "unchanged" || code == "switched" { return ProviderPathCheck.settle }
+    return nextRetryDelay()
+  }
+
+  mutating func reset() {
+    corePath = nil
+    moved = false
+    retries = 0
   }
 }
 
