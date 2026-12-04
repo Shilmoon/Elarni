@@ -1498,7 +1498,10 @@ final class ElarniTests: XCTestCase {
     tunnel.isOnDemandEnabled = true
     tunnel.onDemandRules = [NEOnDemandRuleConnect()]
     model.vpn.allowSimulatorConnect = true
-    try await model.vpn.refreshProvider()
+    // importLocal deleted group (the selected server while connected), which persisted .disconnected intent;
+    // re-establish connected intent so recovery actually runs steps 5 and 6 instead of exiting at the intent guard.
+    let established = await model.perform(intent: .connected) { try await model.vpn.refreshProvider() }
+    XCTAssertTrue(established)
     var prefs2 = model.preferences
     prefs2.automation = AutomationConfiguration(enabled: true, policy: .fixed, subscriptionID: group2.id,
       nodeIDs: [node2.id], targets: [AutomationConfiguration.Target(id: "t1", url: "https://probe.invalid/204", expectedStatus: 204, expectedBody: "")])
