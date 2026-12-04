@@ -6,6 +6,8 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
 
 ### Changed
 
+- For contributors: deleted retired Dart `lib/geodata.dart` and `lib/profile_lists.dart` modules
+  now superseded by Rust `elarni-domain` geodata indexing and `RoutingExplainClient`.
 - For contributors: deleted retired Dart `lib/rule_check.dart` and legacy helpers in
   `lib/routing_overview.dart` (`RoutingRules`, `ruleLabel`, `ruleText`, `ruleName`, `_brands`,
   `resolverRoute` re-export, `overlapWords`, and the legacy `OverlapBadge(Overlap)` constructor).
