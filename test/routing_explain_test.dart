@@ -1,10 +1,13 @@
 import 'dart:async';
+import 'dart:ui' show Locale;
 
 import 'package:elarni/desktop_proxy.dart';
 import 'package:elarni/domain_ffi.dart';
 import 'package:elarni/platform_services.dart';
 import 'package:elarni/routing_explain.dart';
+import 'package:elarni/routing_rule_text.dart';
 import 'package:elarni/src/generated/elarni_ffi.g.dart';
+import 'package:elarni/strings.dart';
 import 'package:elarni/tunnel_channel.dart';
 import 'package:flutter_test/flutter_test.dart';
 
@@ -262,5 +265,227 @@ void main() {
     expect(() => RuleMeaning.fromMap({'schemaVersion': 1, 'form': 'futureForm'}), throwsFormatException);
     expect(() => RoutingEntriesData.fromMap({'schemaVersion': 1, 'unread': false}), throwsFormatException);
     expect(() => CheckTarget.fromMap({'name': 'a', 'address': '1.1.1.1'}), throwsFormatException);
+  });
+
+  group('effectiveRoutes', () {
+    const discovery = ['224.0.0.0/4', '255.255.255.255/32', 'ff00::/8'];
+    const hideIcon = ['0.0.0.0/8', '::/128'];
+    const allDefault = ['0.0.0.0/0', '::/0'];
+
+    test('matches desktop tunnel routes across OS, mode, discovery, hideVPNIcon, kill switch, and split routes', () {
+      const cases = <(String, TunnelSettings, bool, bool, NetworkRoutes?)>[
+        ('Win proxy mode -> null', TunnelSettings(xrayTunEnabled: false), true, false, null),
+        ('Linux proxy mode -> null', TunnelSettings(xrayTunEnabled: false), true, true, null),
+        (
+          'macOS always VPN even with xrayTunEnabled false',
+          TunnelSettings(xrayTunEnabled: false), false, false,
+          NetworkRoutes(included: allDefault, excluded: discovery, includeAll: true),
+        ),
+        (
+          'Win TUN default excludes discovery',
+          TunnelSettings(xrayTunEnabled: true), true, false,
+          NetworkRoutes(included: allDefault, excluded: discovery, includeAll: true),
+        ),
+        (
+          'Win TUN blockWithoutVPN keeps discovery and sets includeAll',
+          TunnelSettings(xrayTunEnabled: true, blockWithoutVPN: true, includedRoutes: ['10.0.0.0/8'], excludedRoutes: ['192.168.0.0/16']),
+          true, false,
+          NetworkRoutes(included: allDefault, excluded: ['192.168.0.0/16'], includeAll: true),
+        ),
+        (
+          'Win TUN includeAllNetworks without blockWithoutVPN still excludes discovery',
+          TunnelSettings(xrayTunEnabled: true, includeAllNetworks: true, blockWithoutVPN: false, includedRoutes: ['10.0.0.0/8']),
+          true, false,
+          NetworkRoutes(included: allDefault, excluded: discovery, includeAll: true),
+        ),
+        (
+          'macOS includeAllNetworks keeps discovery and sets includeAll',
+          TunnelSettings(includeAllNetworks: true, includedRoutes: ['10.0.0.0/8'], excludedRoutes: ['192.168.0.0/16']),
+          false, false,
+          NetworkRoutes(included: allDefault, excluded: ['192.168.0.0/16'], includeAll: true),
+        ),
+        (
+          'macOS blockWithoutVPN alone does not keep discovery or set includeAll',
+          TunnelSettings(blockWithoutVPN: true, includeAllNetworks: false, includedRoutes: ['10.0.0.0/8']),
+          false, false,
+          NetworkRoutes(included: ['10.0.0.0/8', '198.18.0.0/15'], excluded: discovery, includeAll: false),
+        ),
+        (
+          'hideVPNIcon adds exclusions on Windows',
+          TunnelSettings(xrayTunEnabled: true, hideVPNIcon: true, excludedRoutes: ['192.168.0.0/16']),
+          true, false,
+          NetworkRoutes(included: allDefault, excluded: ['192.168.0.0/16', ...discovery, ...hideIcon], includeAll: true),
+        ),
+        (
+          'hideVPNIcon adds exclusions on macOS',
+          TunnelSettings(hideVPNIcon: true, includeAllNetworks: true),
+          false, false,
+          NetworkRoutes(included: allDefault, excluded: hideIcon, includeAll: true),
+        ),
+        (
+          'hideVPNIcon ignored on Linux',
+          TunnelSettings(xrayTunEnabled: true, hideVPNIcon: true, blockWithoutVPN: true),
+          true, true,
+          NetworkRoutes(included: allDefault, excluded: [], includeAll: true),
+        ),
+        (
+          'custom IPv4-only routes add IPv4 FakeDNS pool',
+          TunnelSettings(xrayTunEnabled: true, includedRoutes: ['10.0.0.0/8']),
+          true, false,
+          NetworkRoutes(included: ['10.0.0.0/8', '198.18.0.0/15'], excluded: discovery, includeAll: false),
+        ),
+        (
+          'custom IPv6 routes on desktopCore add fc00::/18 only',
+          TunnelSettings(xrayTunEnabled: true, includedRoutes: ['10.0.0.0/8', '2001:db8::/32']),
+          true, true,
+          NetworkRoutes(included: ['10.0.0.0/8', '2001:db8::/32', '198.18.0.0/15', 'fc00::/18'], excluded: discovery, includeAll: false),
+        ),
+        (
+          'custom IPv6 routes on macOS add fc00::/18 and 2001:2::1/128',
+          TunnelSettings(includedRoutes: ['10.0.0.0/8', '2001:db8::/32']),
+          false, false,
+          NetworkRoutes(included: ['10.0.0.0/8', '2001:db8::/32', '198.18.0.0/15', 'fc00::/18', '2001:2::1/128'], excluded: discovery, includeAll: false),
+        ),
+        (
+          'split default IPv4-only keeps includeAll false',
+          TunnelSettings(xrayTunEnabled: true, includedRoutes: ['0.0.0.0/0']),
+          true, false,
+          NetworkRoutes(included: ['0.0.0.0/0', '198.18.0.0/15'], excluded: discovery, includeAll: false),
+        ),
+        (
+          'split default IPv6-only keeps includeAll false',
+          TunnelSettings(includedRoutes: ['::/0']),
+          false, false,
+          NetworkRoutes(included: ['::/0', '198.18.0.0/15', 'fc00::/18', '2001:2::1/128'], excluded: discovery, includeAll: false),
+        ),
+      ];
+      for (final (name, settings, desktopCore, linux, expected) in cases) {
+        expect(effectiveRoutes(settings, desktopCore: desktopCore, linux: linux), expected, reason: name);
+      }
+    });
+  });
+
+  group('routing_rule_text', () {
+    setUp(() => appLocale = const Locale('en'));
+    tearDown(() => appLocale = const Locale('en'));
+
+    test('formats labels, inverted geoip, sizes, overlaps, meanings, and entries', () {
+      expect([ruleActionName(RuleAction.block), ruleActionName(RuleAction.direct), ruleActionName(RuleAction.proxy)], ['Block', 'Direct', 'Proxy']);
+      expect(ruleLabelText((kind: RuleLabelKind.private, value: 'private')), 'Local network');
+      expect(ruleLabelText((kind: RuleLabelKind.brand, value: 'YouTube')), 'YouTube');
+      expect(ruleLabelText((kind: RuleLabelKind.country, value: 'RU')), 'Russia');
+      expect(ruleLabelText((kind: RuleLabelKind.list, value: 'category-ru')), 'category-ru');
+      expect(ruleLabelText((kind: RuleLabelKind.tld, value: 'ru')), 'All .ru sites');
+      expect(ruleLabelText((kind: RuleLabelKind.site, value: 'example.com')), 'example.com');
+      expect(ruleLabelText((kind: RuleLabelKind.raw, value: '!192.0.2.0/24')), '!192.0.2.0/24');
+
+      const RuleView invertedRu = (
+        text: 'geoip:!ru', field: RuleField.ips, label: (kind: RuleLabelKind.country, value: 'RU'),
+        list: (kind: ListKind.networks, code: 'ru', count: 1200), inverted: true, plain: false,
+      );
+      expect(ruleViewLabel(invertedRu), 'Not Russia');
+      expect(ruleViewSize(invertedRu), '1,200 networks');
+      expect(ruleViewText(invertedRu), (name: 'Not Russia', size: '1,200 networks'));
+      expect(ruleViewName(invertedRu), 'Not Russia · 1,200 networks');
+
+      const RuleView invertedCidr = (
+        text: '!192.0.2.0/24', field: RuleField.ips, label: (kind: RuleLabelKind.raw, value: '!192.0.2.0/24'),
+        list: null, inverted: true, plain: false,
+      );
+      expect((ruleViewLabel(invertedCidr), ruleViewSize(invertedCidr), ruleViewName(invertedCidr)), ('!192.0.2.0/24', null, '!192.0.2.0/24'));
+
+      const RuleView unreadYt = (
+        text: 'geosite:youtube', field: RuleField.sites, label: (kind: RuleLabelKind.brand, value: 'YouTube'),
+        list: (kind: ListKind.sites, code: 'youtube', count: null), inverted: false, plain: false,
+      );
+      expect((ruleViewSize(unreadYt), ruleViewName(unreadYt)), ('sites', 'YouTube · sites'));
+      expect((ruleListSize(ListKind.sites, 1), ruleListSize(ListKind.networks, null)), ('1 site', 'networks'));
+
+      appLocale = const Locale('ru');
+      expect(ruleViewLabel(invertedRu), 'Кроме: Россия');
+      expect(l10n.checkUnreadable, 'Правила в этом виде не удаётся прочитать, поэтому проверка не выполняется.');
+      appLocale = const Locale('en');
+      expect(l10n.checkUnreadable, "The rules as edited can't be read, so the check can't run.");
+
+      expect(managedListName('https://lists.example.com/block.txt'), 'List from lists.example.com');
+      expect(networkNoteText(DomainStrategy.asIs), l10n.routingNetworkAsIs);
+      expect(networkNoteText(DomainStrategy.ipIfNonMatch), l10n.routingNetworkIfNoMatch);
+      expect(networkNoteText(DomainStrategy.ipOnDemand), l10n.routingNetworkOnDemand);
+
+      const overview = RoutingOverviewData(
+        groups: [
+          RuleGroupView(action: RuleAction.direct, rules: [
+            (
+              text: 'geoip:!ru', field: RuleField.sites, label: (kind: RuleLabelKind.country, value: 'RU'),
+              list: (kind: ListKind.networks, code: 'ru', count: 1200), inverted: false, plain: true,
+            ),
+            invertedRu,
+          ]),
+        ],
+        managed: [], proxyFallback: true, domainStrategy: DomainStrategy.asIs, networkNote: null,
+        dns: DnsView(resolvers: [], second: null, hosts: [], fakeDns: false), overlaps: null,
+      );
+      expect(overviewRuleLabel(overview, 'geoip:!ru', action: RuleAction.direct, field: RuleField.ips), 'Not Russia');
+      expect(overviewRuleLabel(overview, 'geoip:!ru', action: RuleAction.direct, field: RuleField.sites), 'Russia');
+      expect(overviewRuleName(overview, 'https://lists.example.com/a.txt'), 'List from lists.example.com');
+      expect(overviewRuleName(overview, 'unknown.rule'), 'unknown.rule');
+
+      // Overlaps.
+      final partialOverlap = overlapText(
+        const OverlapView(
+          action: RuleAction.proxy, rule: 'geosite:youtube', sites: true, taken: 5, whole: 1,
+          checked: 5, complete: true, never: false,
+          examples: [(item: 'youtube.ru', action: RuleAction.direct, rule: 'domain:ru')],
+        ),
+        ruleNameOf: (_, rule) => rule == 'domain:ru' ? 'All .ru sites' : rule,
+      );
+      expect(partialOverlap.heading, '5 sites go elsewhere first:');
+      expect(partialOverlap.lines, ['youtube.ru → Direct, by All .ru sites', 'and 4 more']);
+
+      final neverOverlap = overlapText(const OverlapView(
+        action: RuleAction.direct, rule: 'domain:youtube.com', sites: true, taken: 1, whole: 1,
+        checked: 1, complete: true, never: true,
+        examples: [(item: 'youtube.com', action: RuleAction.block, rule: 'domain:com')],
+      ));
+      expect(neverOverlap.heading, 'Never applies: a group above takes all of it.');
+      expect(neverOverlap.lines, ['youtube.com → Block, by domain:com']);
+      expect(
+        overlapText(const OverlapView(
+          action: RuleAction.proxy, rule: 'geoip:ru', sites: false, taken: 1, whole: 1,
+          checked: 3, complete: true, never: false,
+          examples: [(item: '77.88.0.0/18', action: RuleAction.direct, rule: 'geoip:direct')],
+        )).heading,
+        '1 network goes elsewhere first:',
+      );
+
+      // All 13 RuleMeaning forms.
+      expect(ruleMeaningText(const RuleMeaning(form: RuleMeaningForm.managedList, url: 'https://e.test/l', matchMode: 'subdomains')), l10n.ruleManaged('https://e.test/l', l10n.includeSubdomains));
+      expect(ruleMeaningText(const RuleMeaning(form: RuleMeaningForm.managedList, url: 'https://e.test/l', matchMode: 'exact')), l10n.ruleManaged('https://e.test/l', l10n.exactDomains));
+      const readList = RuleMeaning(form: RuleMeaningForm.list, kind: ListKind.sites, code: 'yt', inverted: false, state: ListState.read, count: 5, examples: ['a', 'b']);
+      expect(ruleMeaningText(readList), l10n.ruleSiteList('5 sites', 'a, b'));
+      expect(ruleMeaningText(readList, includeExamples: false), l10n.ruleSiteListSize('5 sites'));
+      expect(ruleMeaningText(const RuleMeaning(form: RuleMeaningForm.list, kind: ListKind.networks, code: 'ru', inverted: true, state: ListState.read, count: 2, examples: ['77.88.0.0/18'])), '${l10n.ruleOutsideList} ${l10n.ruleNetworkList('2 networks', '77.88.0.0/18')}');
+      expect(ruleMeaningText(const RuleMeaning(form: RuleMeaningForm.list, kind: ListKind.sites, code: 'nope', inverted: false, state: ListState.missing)), l10n.ruleListMissing('nope'));
+      expect(ruleMeaningText(const RuleMeaning(form: RuleMeaningForm.list, kind: ListKind.networks, code: 'ru', inverted: false, state: ListState.unread)), l10n.ruleNetworkListNotRead);
+      expect(ruleMeaningText(const RuleMeaning(form: RuleMeaningForm.extFile, file: 'c.dat', kind: ListKind.sites)), l10n.ruleExtFile('c.dat'));
+      expect(ruleMeaningText(const RuleMeaning(form: RuleMeaningForm.notNetwork, network: '192.0.2.0/24', valid: true)), l10n.ruleNotNetwork('192.0.2.0/24'));
+      expect(ruleMeaningText(const RuleMeaning(form: RuleMeaningForm.network, network: '192.0.2.0/24', valid: true)), l10n.ruleNetwork('192.0.2.0/24'));
+      expect(ruleMeaningText(const RuleMeaning(form: RuleMeaningForm.address, address: '192.0.2.1', valid: true)), l10n.ruleAddress('192.0.2.1'));
+      expect(ruleMeaningText(const RuleMeaning(form: RuleMeaningForm.regexp, pattern: r'\.ru$')), l10n.ruleRegexp(r'\.ru$'));
+      expect(ruleMeaningText(const RuleMeaning(form: RuleMeaningForm.tld, tld: 'ru')), l10n.ruleTld('ru'));
+      expect(ruleMeaningText(const RuleMeaning(form: RuleMeaningForm.domain, domain: 'example.com')), l10n.ruleDomain('example.com'));
+      expect(ruleMeaningText(const RuleMeaning(form: RuleMeaningForm.full, name: 'example.com')), l10n.ruleFull('example.com'));
+      expect(ruleMeaningText(const RuleMeaning(form: RuleMeaningForm.keyword, keyword: 'bank')), l10n.ruleKeyword('bank'));
+      expect(ruleMeaningText(const RuleMeaning(form: RuleMeaningForm.dotless, value: 'intranet')), l10n.ruleDotless('intranet'));
+      expect(ruleMeaningText(const RuleMeaning(form: RuleMeaningForm.plain, text: 'example.com', suggestion: 'domain:example.com')), l10n.rulePlain('example.com'));
+
+      // RoutingEntriesData summaries.
+      expect(ruleEntriesSummary(const RoutingEntriesData(kind: ListKind.sites, code: 'yt', inverted: false, missing: false, count: 5, examples: ['a', 'b'])), 'a · b · …');
+      expect(ruleEntriesSummary(const RoutingEntriesData(kind: ListKind.sites, code: 's', inverted: false, missing: false, count: 2, examples: ['a', 'b'])), 'a · b');
+      expect(ruleEntriesSummary(const RoutingEntriesData(kind: ListKind.networks, code: 'ru', inverted: true, missing: false, count: 2, examples: ['77.88.0.0/18'])), l10n.ruleOutsideList);
+      expect(ruleEntriesSummary(const RoutingEntriesData(kind: ListKind.networks, code: 'nope', inverted: true, missing: true, count: 0, examples: [])), '${l10n.ruleOutsideList} ${l10n.ruleListMissing('nope')}');
+      expect(ruleEntriesSummary(const RoutingEntriesData.unread()), isNull);
+      expect(ruleEntriesSummary(const RoutingEntriesData.unread(), kind: ListKind.networks, inverted: true), '${l10n.ruleOutsideList} ${l10n.ruleNetworkListNotRead}');
+    });
   });
 }

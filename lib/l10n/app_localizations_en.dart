@@ -4284,6 +4284,10 @@ class AppLocalizationsEn extends AppLocalizations {
   String get checkReading => 'Reading lists…';
 
   @override
+  String get checkUnreadable =>
+      'The rules as edited can\'t be read, so the check can\'t run.';
+
+  @override
   String checkUnchecked(String rules) {
     return 'Not checked, their contents are not read: $rules';
   }

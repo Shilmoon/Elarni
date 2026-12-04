@@ -1,3 +1,8 @@
+import 'dart:async';
+import 'dart:collection';
+import 'dart:convert';
+
+import 'platform_services.dart' show PlatformException;
 import 'tunnel_channel.dart' show RoutingProfile;
 
 /// Pure-Dart transport interface and wire DTOs for `elarni-domain`'s five
@@ -508,6 +513,190 @@ final class RuleMeaning extends _Value {
     form, url, matchMode, kind, code, inverted, state, count, examples,
     file, network, address, valid, pattern, tld, domain, name, keyword, value, text, suggestion,
   ];
+}
+
+sealed class _CachedExplain {
+  const _CachedExplain();
+}
+
+final class _CachedExplainValue extends _CachedExplain {
+  const _CachedExplainValue(this.value);
+  final Object? value;
+}
+
+final class _CachedExplainError extends _CachedExplain {
+  const _CachedExplainError(this.error, this.stackTrace);
+  final PlatformException error;
+  final StackTrace stackTrace;
+}
+
+/// App-lifetime wrapper over [RoutingExplain] with an LRU cache (default 32),
+/// synchronous `peek*` lookups, in-flight deduplication, single-flight FIFO
+/// execution, and per-key caching of `invalid_routing` (never caching
+/// `native_unavailable` or unexpected failures).
+final class RoutingExplainClient implements RoutingExplain {
+  RoutingExplainClient(this._backend, {this.capacity = 32}) : assert(capacity >= 0);
+
+  final RoutingExplain _backend;
+  final int capacity;
+
+  final LinkedHashMap<String, _CachedExplain> _cache = LinkedHashMap();
+  final Map<String, Future<Object?>> _inFlight = {};
+  final Queue<void Function()> _queue = Queue();
+  var _running = false;
+  var _cacheEpoch = 0;
+
+  /// Clears cached answers (for example after geofiles refresh) while keeping
+  /// any running native call serialized ahead of later ones.
+  void clearCache() {
+    _cacheEpoch++;
+    _cache.clear();
+    _inFlight.clear();
+  }
+
+  RoutingOverviewData? peekOverview({
+    required String profile,
+    GeoFilePaths files = GeoFilePaths.none,
+    bool serverCarriesUdp = true,
+  }) => _peek<RoutingOverviewData>(
+    'routingOverview',
+    routingOverviewPayload(profile: profile, files: files, serverCarriesUdp: serverCarriesUdp),
+  );
+
+  RoutingCheckData? peekCheck({
+    String? profile,
+    GeoFilePaths files = GeoFilePaths.none,
+    required String target,
+    NetworkRoutes? routes,
+  }) => _peek<RoutingCheckData>(
+    'routingCheck',
+    routingCheckPayload(profile: profile, files: files, target: target, routes: routes),
+  );
+
+  RoutingListsData? peekLists([GeoFilePaths files = GeoFilePaths.none]) =>
+      _peek<RoutingListsData>('routingLists', routingListsPayload(files));
+
+  RoutingEntriesData? peekEntries(GeoFilePaths files, String rule, {int limit = 4}) =>
+      _peek<RoutingEntriesData>('routingEntries', routingEntriesPayload(files, rule, limit: limit));
+
+  RuleMeaning? peekDescribe(String rule, [GeoFilePaths files = GeoFilePaths.none]) =>
+      _peek<RuleMeaning>('routingDescribe', routingDescribePayload(rule, files));
+
+  @override
+  Future<RoutingOverviewData> routingOverview({
+    required String profile,
+    GeoFilePaths files = GeoFilePaths.none,
+    bool serverCarriesUdp = true,
+  }) => _request(
+    'routingOverview',
+    routingOverviewPayload(profile: profile, files: files, serverCarriesUdp: serverCarriesUdp),
+    () => _backend.routingOverview(profile: profile, files: files, serverCarriesUdp: serverCarriesUdp),
+  );
+
+  @override
+  Future<RoutingCheckData> routingCheck({
+    String? profile,
+    GeoFilePaths files = GeoFilePaths.none,
+    required String target,
+    NetworkRoutes? routes,
+  }) => _request(
+    'routingCheck',
+    routingCheckPayload(profile: profile, files: files, target: target, routes: routes),
+    () => _backend.routingCheck(profile: profile, files: files, target: target, routes: routes),
+  );
+
+  @override
+  Future<RoutingListsData> routingLists([GeoFilePaths files = GeoFilePaths.none]) =>
+      _request('routingLists', routingListsPayload(files), () => _backend.routingLists(files));
+
+  @override
+  Future<RoutingEntriesData?> routingEntries(GeoFilePaths files, String rule, {int limit = 4}) =>
+      _request(
+        'routingEntries',
+        routingEntriesPayload(files, rule, limit: limit),
+        () => _backend.routingEntries(files, rule, limit: limit),
+      );
+
+  @override
+  Future<RuleMeaning> routingDescribe(String rule, [GeoFilePaths files = GeoFilePaths.none]) =>
+      _request('routingDescribe', routingDescribePayload(rule, files), () => _backend.routingDescribe(rule, files));
+
+  static String _cacheKey(String op, Map<String, Object?> payload) => jsonEncode([op, payload]);
+
+  _CachedExplain? _get(String key) {
+    final entry = _cache.remove(key);
+    if (entry != null) _cache[key] = entry;
+    return entry;
+  }
+
+  void _put(String key, _CachedExplain entry) {
+    if (capacity <= 0) return;
+    _cache.remove(key);
+    _cache[key] = entry;
+    while (_cache.length > capacity) {
+      _cache.remove(_cache.keys.first);
+    }
+  }
+
+  T? _peek<T>(String op, Map<String, Object?> payload) {
+    final entry = _get(_cacheKey(op, payload));
+    return entry is _CachedExplainValue ? entry.value as T? : null;
+  }
+
+  Future<T> _request<T>(String op, Map<String, Object?> payload, Future<T> Function() run) {
+    final key = _cacheKey(op, payload);
+    final cached = _get(key);
+    if (cached case _CachedExplainValue(:final value)) return Future<T>.value(value as T);
+    if (cached case _CachedExplainError(:final error, :final stackTrace)) {
+      return Future<T>.error(error, stackTrace);
+    }
+    final existing = _inFlight[key];
+    if (existing != null) return existing as Future<T>;
+
+    final completer = Completer<T>();
+    final future = completer.future;
+    final epoch = _cacheEpoch;
+    _inFlight[key] = future;
+
+    void start() {
+      _running = true;
+      Future<T>.sync(run).then(
+        (value) {
+          if (_cacheEpoch == epoch) {
+            _put(key, _CachedExplainValue(value));
+            if (identical(_inFlight[key], future)) _inFlight.remove(key);
+          }
+          _finish();
+          completer.complete(value);
+        },
+        onError: (Object error, StackTrace stackTrace) {
+          if (_cacheEpoch == epoch) {
+            if (error is PlatformException && error.code == 'invalid_routing') {
+              _put(key, _CachedExplainError(error, stackTrace));
+            }
+            if (identical(_inFlight[key], future)) _inFlight.remove(key);
+          }
+          _finish();
+          completer.completeError(error, stackTrace);
+        },
+      );
+    }
+
+    if (_running) {
+      _queue.addLast(start);
+    } else {
+      start();
+    }
+    return future;
+  }
+
+  void _finish() {
+    if (_queue.isNotEmpty) {
+      _queue.removeFirst()();
+    } else {
+      _running = false;
+    }
+  }
 }
 
 extension _Json on Map<String, Object?> {

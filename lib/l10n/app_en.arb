@@ -2598,6 +2598,7 @@
   "checkAddressNext": "No site rule takes it, so Xray checks its address against the network rules next. Enter the address to check that.",
   "checkAddressFirst": "Network rules above are checked against its address first. Enter the address to check them.",
   "checkReading": "Reading lists…",
+  "checkUnreadable": "The rules as edited can't be read, so the check can't run.",
   "checkUnchecked": "Not checked, their contents are not read: {rules}",
   "@checkUnchecked": {
     "placeholders": {

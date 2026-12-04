@@ -7004,6 +7004,12 @@ abstract class AppLocalizations {
   /// **'Reading lists…'**
   String get checkReading;
 
+  /// No description provided for @checkUnreadable.
+  ///
+  /// In en, this message translates to:
+  /// **'The rules as edited can\'t be read, so the check can\'t run.'**
+  String get checkUnreadable;
+
   /// No description provided for @checkUnchecked.
   ///
   /// In en, this message translates to:

@@ -6,6 +6,11 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
 
 ### Changed
 
+- For contributors: desktop gains `RoutingExplainClient` (32-entry LRU cache with synchronous
+  `peek*`, in-flight deduplication, single-flight FIFO serialization, and `invalid_routing`-only
+  error caching), `LatestRequest<V>` (settle debounce, parked latest-wins, generation/key guards),
+  DTO rule-text helpers and `effectiveRoutes` in `lib/routing_rule_text.dart`, and the
+  `checkUnreadable` localization (en/ru) ahead of wiring the Routing UI.
 - For contributors: desktop `TunnelControl` implements the pure-Dart `RoutingExplain` transport
   (`routingOverview`, `routingCheck`, `routingLists`, `routingEntries`, `routingDescribe`) wired
   to `elarni-domain` on Windows, Linux (`DesktopProxy`) and macOS (`TunnelMethodChannel`), ahead
