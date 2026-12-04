@@ -237,8 +237,9 @@ abstract interface class TunnelControl {
   Future<RoutingSnapshot> setRoutingProfileEnabled(String id, bool enabled);
   Future<RoutingSnapshot> assignRoutingProfile(
     String subscriptionId,
-    String? profileId,
-  );
+    String? profileId, {
+    bool enable = false,
+  });
   Future<RoutingSnapshot> refreshRoutingGeofiles(String id, {String? file});
 
   /// Downloads a routing profile's managed domain lists again, or only
@@ -702,11 +703,13 @@ final class NativeTunnelControl implements TunnelControl {
   @override
   Future<RoutingSnapshot> assignRoutingProfile(
     String subscriptionId,
-    String? profileId,
-  ) async => RoutingSnapshot.fromMap(
+    String? profileId, {
+    bool enable = false,
+  }) async => RoutingSnapshot.fromMap(
     await _mapResult('assignRoutingProfile', <String, Object?>{
       'subscriptionId': subscriptionId,
       'profileId': profileId,
+      if (enable) 'enable': true,
     }),
   );
 
@@ -1809,6 +1812,7 @@ final class SubscriptionNode {
     required this.security,
     required this.selected,
     this.format = 'xrayOutbound',
+    bool? serverRouting,
     this.groups = const [],
     this.ipPreference,
     this.favorite = false,
@@ -1816,31 +1820,34 @@ final class SubscriptionNode {
     this.lastSuccessAt,
     this.lastSuccessCurrent = false,
     this.probeKey,
-  });
+  }) : serverRouting = serverRouting ?? format == 'xrayProfile';
 
-  factory SubscriptionNode.fromMap(Map<String, Object?> value) =>
-      SubscriptionNode(
-        id: value['id']! as String,
-        name: value['name']! as String,
-        protocol: value['protocol']! as String,
-        transport: value['transport']! as String,
-        security: value['security']! as String,
-        selected: value['selected']! as bool,
-        format: value['format'] as String? ?? 'xrayOutbound',
-        ipPreference: value['ipPreference'] as String?,
-        favorite: value['favorite'] == true,
-        configurationRevision: value['configurationRevision'] as String?,
-        lastSuccessAt: (value['lastSuccessAt'] as num?)?.toDouble(),
-        lastSuccessCurrent: value['lastSuccessCurrent'] == true,
-        probeKey: value['probeKey'] as String?,
-        groups: (value['groups'] as List<Object?>? ?? const [])
-            .map(
-              (item) => ProfileGroupChoice.fromMap(
-                Map<String, Object?>.from(item! as Map),
-              ),
-            )
-            .toList(),
-      );
+  factory SubscriptionNode.fromMap(Map<String, Object?> value) {
+    final format = value['format'] as String? ?? 'xrayOutbound';
+    return SubscriptionNode(
+      id: value['id']! as String,
+      name: value['name']! as String,
+      protocol: value['protocol']! as String,
+      transport: value['transport']! as String,
+      security: value['security']! as String,
+      selected: value['selected']! as bool,
+      format: format,
+      serverRouting: value['serverRouting'] as bool? ?? format == 'xrayProfile',
+      ipPreference: value['ipPreference'] as String?,
+      favorite: value['favorite'] == true,
+      configurationRevision: value['configurationRevision'] as String?,
+      lastSuccessAt: (value['lastSuccessAt'] as num?)?.toDouble(),
+      lastSuccessCurrent: value['lastSuccessCurrent'] == true,
+      probeKey: value['probeKey'] as String?,
+      groups: (value['groups'] as List<Object?>? ?? const [])
+          .map(
+            (item) => ProfileGroupChoice.fromMap(
+              Map<String, Object?>.from(item! as Map),
+            ),
+          )
+          .toList(),
+    );
+  }
 
   final String id;
   final String name;
@@ -1849,6 +1856,10 @@ final class SubscriptionNode {
   final String security;
   final bool selected;
   final String format;
+
+  /// Whether this server is a full Xray configuration whose own routing graph
+  /// decides connections delegated to Proxy.
+  final bool serverRouting;
   final List<ProfileGroupChoice> groups;
   final String? ipPreference;
   final bool favorite, lastSuccessCurrent;

@@ -246,6 +246,9 @@ pub struct RuleCheck {
     /// downloaded domain lists, ext: files.
     pub unchecked: Vec<String>,
     pub note: Option<CheckNote>,
+    /// Whether an earlier unevaluated rule, downloaded list or resolved-address check could
+    /// change [action].
+    pub uncertain: bool,
 }
 
 /// A checked site or address, as a connection names it.
@@ -707,6 +710,9 @@ fn check_target_route(target: &Target, rules: &RoutingRules, entries: Lookup) ->
     let mut hit = None;
     let mut also = Vec::new();
     let mut unchecked = Vec::new();
+    let mut unchecked_actions = Vec::new();
+    let mut ip_actions = Vec::new();
+    let mut earlier_ip_actions = Vec::new();
     let (mut network_rules_before, mut network_rules) = (false, false);
     for group in &rules.groups {
         let mut group_matched = false;
@@ -746,22 +752,36 @@ fn check_target_route(target: &Target, rules: &RoutingRules, entries: Lookup) ->
             Target::Address(_) => {}
         }
         // Unread rules in a group that already matched cannot change its outcome.
-        if !group_matched {
+        if !group_matched && !group_unchecked.is_empty() {
             unchecked.extend(group_unchecked);
+            unchecked_actions.push(group.action);
         }
         if !group.ips.is_empty() {
             network_rules = true;
+            ip_actions.push(group.action);
             if hit.is_none() {
                 network_rules_before = true;
+                earlier_ip_actions.push(group.action);
             }
         }
     }
     let name = matches!(target, Target::Name(_));
     // The core checks downloaded lists after every rule above, and only it knows their sites.
     if name && hit.is_none() {
-        unchecked.extend(rules.managed.iter().map(|list| list.url.clone()));
+        for list in &rules.managed {
+            unchecked.push(list.url.clone());
+            unchecked_actions.push(list.action);
+        }
     }
     let strategy = rules.domain_strategy;
+    let action = hit.as_ref().map_or(
+        if rules.proxy_fallback {
+            RuleAction::Proxy
+        } else {
+            RuleAction::Direct
+        },
+        |hit| hit.action,
+    );
     let note = if !name || strategy == DomainStrategy::AsIs {
         None
     } else if hit.is_none() && network_rules {
@@ -771,19 +791,22 @@ fn check_target_route(target: &Target, rules: &RoutingRules, entries: Lookup) ->
     } else {
         None
     };
+    let uncertain = unchecked_actions
+        .iter()
+        .any(|&candidate| candidate != action)
+        || (note == Some(CheckNote::AddressFirst)
+            && earlier_ip_actions
+                .iter()
+                .any(|&candidate| candidate != action))
+        || (note == Some(CheckNote::AddressNext)
+            && ip_actions.iter().any(|&candidate| candidate != action));
     RuleCheck {
-        action: hit.as_ref().map_or(
-            if rules.proxy_fallback {
-                RuleAction::Proxy
-            } else {
-                RuleAction::Direct
-            },
-            |hit| hit.action,
-        ),
+        action,
         hit,
         also_match: also,
         unchecked,
         note,
+        uncertain,
     }
 }
 
@@ -2255,6 +2278,8 @@ pub struct CheckResponse {
     /// network rules next; "addressFirst": IPOnDemand checks the address against an earlier
     /// network rule first. Null for an address or when nothing is left to tell.
     pub note: Option<CheckNote>,
+    /// True when an earlier unread rule/list or a resolved-address check could change [action].
+    pub uncertain: bool,
 }
 
 /// The check of [target] under [rules] with [lists].
@@ -2272,6 +2297,7 @@ pub fn check(
         also_match: Vec::new(),
         unchecked: Vec::new(),
         note: None,
+        uncertain: false,
     };
     let Some(target) = check_target(target) else {
         return empty(None, false);
@@ -2291,6 +2317,7 @@ pub fn check(
         also_match: check.also_match,
         unchecked: check.unchecked,
         note: check.note,
+        uncertain: check.uncertain,
     }
 }
 

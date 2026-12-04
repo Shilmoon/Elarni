@@ -182,6 +182,72 @@ void main() {
       'DomainStrategy': 'IPOnDemand',
     });
     expect(checkRoute('youtube.com', onDemand, _lists)!.uncertain, isTrue);
+
+    // IPIfNonMatch fallback is uncertain when any network rule has another action.
+    final ifNonMatchOther = _rules({
+      'RouteOrder': 'block-direct-proxy',
+      'BlockIp': ['192.0.2.0/24'],
+      'GlobalProxy': 'true',
+      'DomainStrategy': 'IPIfNonMatch',
+    });
+    final fallbackUncertain = checkRoute('example.org', ifNonMatchOther, _lists)!;
+    expect(fallbackUncertain.note, CheckNote.addressNext);
+    expect(fallbackUncertain.uncertain, isTrue);
+
+    // IPIfNonMatch fallback with only same-action network rules cannot change the outcome.
+    final ifNonMatchSame = _rules({
+      'RouteOrder': 'block-direct-proxy',
+      'ProxyIp': ['192.0.2.0/24'],
+      'GlobalProxy': 'true',
+      'DomainStrategy': 'IPIfNonMatch',
+    });
+    final fallbackDefinite = checkRoute('example.org', ifNonMatchSame, _lists)!;
+    expect(fallbackDefinite.note, CheckNote.addressNext);
+    expect(fallbackDefinite.uncertain, isFalse);
+  });
+
+  test('site-rule prefixes are case-sensitive as Xray parses them', () {
+    final upper = _rules({
+      'RouteOrder': 'block-direct-proxy',
+      'BlockSites': ['FULL:host.example', 'DOMAIN:ru', 'GEOSITE:youtube'],
+      'DirectSites': ['full:host.example'],
+    });
+    // Uppercase prefixes are treated as plain substring rules, not typed prefixes.
+    expect(checkRoute('host.example', upper, _lists)!.hit, (
+      action: RuleAction.direct,
+      rule: 'full:host.example',
+    ));
+    expect(checkRoute('youtube.com', upper, _lists)!.hit, isNull);
+    expect(checkRoute('mail.ru', upper, _lists)!.hit, isNull);
+    expect(checkRoute('sub.full:host.example', upper, _lists)?.hit, isNull);
+  });
+
+  test('IDNA names and rules normalize Unicode (NFC / UTS #46) before matching', () {
+    // Decomposed cafe\u0301 must match precomposed café.
+    const decomposed = 'cafe\u0301.example';
+    const precomposed = 'caf\u00e9.example';
+    expect(checkTarget(decomposed)?.name, checkTarget(precomposed)?.name);
+    expect(checkTarget('CAFE\u0301.example')?.name, checkTarget(precomposed)?.name);
+    // Decomposed Cyrillic и + combining breve matches precomposed й.
+    expect(checkTarget('и\u0306.example')?.name, checkTarget('й.example')?.name);
+    // Fullwidth ASCII folds to lowercase ASCII.
+    expect(checkTarget('ＡＢＣ.example')?.name, 'abc.example');
+    // Non-transitional IDNA2008 keeps ß distinct from ss.
+    expect(checkTarget('straße.example')?.name, 'xn--strae-oqa.example');
+
+    final nfcRules = _rules({
+      'RouteOrder': 'block-direct-proxy',
+      'BlockSites': ['full:$precomposed'],
+      'DirectSites': ['domain:й.example'],
+    });
+    expect(checkRoute(decomposed, nfcRules, _lists)!.hit, (
+      action: RuleAction.block,
+      rule: 'full:$precomposed',
+    ));
+    expect(checkRoute('sub.и\u0306.example', nfcRules, _lists)!.hit, (
+      action: RuleAction.direct,
+      rule: 'domain:й.example',
+    ));
   });
 
   test('a pasted link or address is checked as a connection names it', () {

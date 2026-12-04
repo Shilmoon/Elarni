@@ -570,8 +570,21 @@ void main() {
         inStep4(find.byKey(const Key('routing-server-rules'))),
         findsOneWidget,
       );
-      // A profile that runs sends the rest where it says.
+      // A profile whose fallback is Proxy still hands that traffic to the
+      // server configuration's routing graph; a Direct fallback stays Direct.
       await pump(tester, serverRouting: true);
+      expect(
+        inStep4(find.byKey(const Key('routing-server-rules'))),
+        findsOneWidget,
+      );
+      final directFallback = _profile(
+        json: jsonEncode({
+          'Name': 'Direct rest',
+          'RouteOrder': 'block-direct-proxy',
+          'GlobalProxy': 'false',
+        }),
+      );
+      await pump(tester, profiles: [directFallback], serverRouting: true);
       expect(
         inStep4(find.byKey(const Key('routing-server-rules'))),
         findsNothing,
@@ -1119,7 +1132,7 @@ void main() {
     );
     expect(tester.widget<OutlinedButton>(edit).onPressed, isNotNull);
 
-    // A name no rule takes goes where everything else goes.
+    // A name no rule takes goes where everything else goes (_roscom uses AsIs).
     await tester.enterText(
       find.byKey(const Key('routing-check')),
       'example.org',
@@ -1300,10 +1313,10 @@ void main() {
     expect(inBox(find.textContaining('Telegram')), findsNothing);
     expect(inBox(find.textContaining('Discord')), findsNothing);
 
-    // An app that follows the rules stops at the rule named like it.
+    // An app that follows the rules surfaces the rule named like it.
     await check('TELEGRAM');
-    expect(answer('Stops at step 3:'), findsOneWidget);
-    expect(answer('by Telegram · 26 sites.'), findsOneWidget);
+    expect(answer('Matching rule in step 3:'), findsOneWidget);
+    expect(answer('Telegram · 26 sites.'), findsOneWidget);
     expect(find.textContaining('follows the rules'), findsNothing);
     expect(find.text('Type a site to see where it goes.'), findsNothing);
     expect(border('/Applications/Telegram.app/'), 2);
@@ -1414,11 +1427,11 @@ void main() {
       of: find.byKey(const Key('routing-check-box')),
       matching: finder,
     );
-    // A rule is named like it: the answer is that rule alone, without
-    // "not in the Apps list" or where what no rule takes goes.
-    expect(answer(find.textContaining('Stops at step 3:')), findsOneWidget);
+    // A rule is named like it: presented as a matching rule, not a definitive
+    // stop, without "not in the Apps list" or where what no rule takes goes.
+    expect(answer(find.textContaining('Matching rule in step 3:')), findsOneWidget);
     expect(
-      answer(find.textContaining('by Telegram · 26 sites.')),
+      answer(find.textContaining('Telegram · 26 sites.')),
       findsOneWidget,
     );
     expect(
@@ -1442,8 +1455,8 @@ void main() {
     );
     await tester.enterText(find.byKey(const Key('routing-check')), 'telegram');
     await tester.pumpAndSettle();
-    expect(find.textContaining('Stops at step 3:'), findsOneWidget);
-    expect(answer(find.textContaining('by Telegram')), findsOneWidget);
+    expect(find.textContaining('Matching rule in step 3:'), findsOneWidget);
+    expect(answer(find.textContaining('Telegram')), findsOneWidget);
     expect(find.textContaining('is not in the Apps list'), findsNothing);
     expect(
       find.text(
@@ -1553,4 +1566,141 @@ void main() {
     );
     expect(find.textContaining('Not checked'), findsNothing);
   });
+
+  testWidgets(
+    'a full Xray profile shows provider routing for Proxy outcomes while keeping Direct and Block',
+    (tester) async {
+      await pump(tester, counts: roscomLists, serverRouting: true);
+      Finder inResult(String text) => find.descendant(
+        of: find.byKey(const Key('routing-check-result')),
+        matching: find.textContaining(text),
+        matchRoot: true,
+      );
+      // Step 4 fallback shows provider-controlled routing instead of plain Proxy.
+      expect(
+        find.descendant(
+          of: find.byKey(const Key('routing-step-other')),
+          matching: find.textContaining('server configuration'),
+        ),
+        findsOneWidget,
+      );
+      // A Proxy rule hit hands traffic to the provider's graph.
+      await tester.enterText(
+        find.byKey(const Key('routing-check')),
+        'youtube.com',
+      );
+      await tester.pumpAndSettle();
+      expect(inResult('server configuration'), findsOneWidget);
+      // Direct and Block hits still show Direct and Block.
+      await tester.enterText(
+        find.byKey(const Key('routing-check')),
+        'youtube.ru',
+      );
+      await tester.pumpAndSettle();
+      expect(inResult('server configuration'), findsNothing);
+      expect(
+        tester
+            .widget<RuleOutcome>(
+              find.descendant(
+                of: find.byKey(const Key('routing-check-result')),
+                matching: find.byType(RuleOutcome),
+              ),
+            )
+            .action,
+        RuleAction.direct,
+      );
+    },
+  );
+
+  testWidgets(
+    'step 1 checks effective tunnel routes including discovery exclusions and FakeDNS pools',
+    (tester) async {
+      // Default Windows/Linux routes exclude discovery multicast unless kill switch is on.
+      await pump(
+        tester,
+        counts: roscomLists,
+        desktopCore: true,
+        settings: _vpn.copyWith(blockWithoutVPN: false),
+      );
+      await tester.enterText(
+        find.byKey(const Key('routing-check')),
+        '224.0.0.251',
+      );
+      await tester.pumpAndSettle();
+      expect(find.textContaining('Stops at step 1:'), findsOneWidget);
+
+      await pump(
+        tester,
+        counts: roscomLists,
+        desktopCore: true,
+        settings: _vpn.copyWith(blockWithoutVPN: true),
+      );
+      await tester.enterText(
+        find.byKey(const Key('routing-check')),
+        '224.0.0.251',
+      );
+      await tester.pumpAndSettle();
+      expect(find.textContaining('Stops at step 1:'), findsNothing);
+
+      // Narrow included routes still carry the required FakeDNS pool inside the VPN.
+      await pump(
+        tester,
+        counts: roscomLists,
+        desktopCore: true,
+        settings: _vpn.copyWith(includedRoutes: ['10.0.0.0/8']),
+      );
+      await tester.enterText(
+        find.byKey(const Key('routing-check')),
+        '198.18.0.5',
+      );
+      await tester.pumpAndSettle();
+      expect(find.textContaining('Stops at step 1:'), findsNothing);
+    },
+  );
+
+  testWidgets(
+    'rule-name search warns when earlier rules override the matched rule',
+    (tester) async {
+      final overridden = _profile(
+        json: jsonEncode({
+          'Name': 'Overridden',
+          'RouteOrder': 'block-direct-proxy',
+          'BlockSites': ['domain:com'],
+          'DirectSites': ['domain:youtube.com'],
+        }),
+      );
+      await pump(tester, profiles: [overridden], counts: roscomLists);
+      await tester.enterText(
+        find.byKey(const Key('routing-check')),
+        'youtube',
+      );
+      await tester.pumpAndSettle();
+      expect(find.textContaining('Matching rule in step 3:'), findsOneWidget);
+      expect(find.textContaining('Stops at step 3:'), findsNothing);
+      expect(find.text('Earlier rules take all of it.'), findsOneWidget);
+    },
+  );
+
+  testWidgets(
+    'IPIfNonMatch fallback qualifies step 4 when a network rule has another action',
+    (tester) async {
+      final ipNext = _profile(
+        json: jsonEncode({
+          'Name': 'IP next',
+          'RouteOrder': 'block-direct-proxy',
+          'DomainStrategy': 'IPIfNonMatch',
+          'GlobalProxy': 'true',
+          'BlockIp': ['192.0.2.0/24'],
+        }),
+      );
+      await pump(tester, profiles: [ipNext]);
+      await tester.enterText(
+        find.byKey(const Key('routing-check')),
+        'example.org',
+      );
+      await tester.pumpAndSettle();
+      expect(find.textContaining('May stop at step 4:'), findsOneWidget);
+      expect(find.textContaining('Stops at step 4:'), findsNothing);
+    },
+  );
 }

@@ -1097,11 +1097,16 @@ extension _HomeController on _ElarniHomeState {
     if (_routingTab == 3) {
       final editing = _routingEditing;
       if (editing == null || !editing.draft.dirty) return true;
-      return _confirmRouting(
-        l10n.discardRoutingChanges,
-        l10n.discardRoutingChangesMessage(editing.name),
-        l10n.discard,
-      );
+      widget.quitGate?.confirming = true;
+      try {
+        return await _confirmRouting(
+          l10n.discardRoutingChanges,
+          l10n.discardRoutingChangesMessage(editing.name),
+          l10n.discard,
+        );
+      } finally {
+        widget.quitGate?.confirming = false;
+      }
     }
     final draft = _perAppDraft;
     if (_routingTab != 1) return true;
@@ -1198,6 +1203,33 @@ extension _HomeController on _ElarniHomeState {
     );
   }
 
+  /// Clears only the checkbox fields that belonged to the [sent] batch,
+  /// preserving any newer edits confirmed while that write was in flight.
+  void _clearSentRouteChecks(
+    ({bool? enforceRoutes, bool? includeAllNetworks, bool? hideVPNIcon})? sent,
+  ) {
+    final current = _routeChecks;
+    if (current == null || sent == null) return;
+    final remaining = (
+      enforceRoutes: current.enforceRoutes == sent.enforceRoutes
+          ? null
+          : current.enforceRoutes,
+      includeAllNetworks:
+          current.includeAllNetworks == sent.includeAllNetworks
+          ? null
+          : current.includeAllNetworks,
+      hideVPNIcon: current.hideVPNIcon == sent.hideVPNIcon
+          ? null
+          : current.hideVPNIcon,
+    );
+    _routeChecks =
+        remaining.enforceRoutes == null &&
+            remaining.includeAllNetworks == null &&
+            remaining.hideVPNIcon == null
+        ? null
+        : remaining;
+  }
+
   /// Saves the flipped route checkboxes; false when they could not be saved
   /// as flipped, and the page says why.
   Future<bool> _saveRouteChecks() {
@@ -1210,26 +1242,32 @@ extension _HomeController on _ElarniHomeState {
       _routeToggled();
       return Future.value(false);
     }
+    final sent = _routeChecks!;
     final next = _withRouteChecks(_settings);
     if (next.enforceRoutes == _settings.enforceRoutes &&
         next.includeAllNetworks == _settings.includeAllNetworks &&
         next.hideVPNIcon == _settings.hideVPNIcon) {
-      _set(() => _routeChecks = null);
+      _set(() => _clearSentRouteChecks(sent));
       return Future.value(true);
     }
     // Settings saved elsewhere since the flip, such as the kill switch.
     if (next.routeEnforcementError case final error?) {
       _set(() {
-        _routeChecks = null;
+        _clearSentRouteChecks(sent);
         _routesNotice = routeEnforcementText(error);
       });
+      if (_routeChecks != null) _routeToggled();
       return Future.value(false);
     }
     late final Future<bool> save;
     save = () async {
       final saved = await _saveSettings(next);
-      // Saved, they are the settings; refused, the checkboxes show what is saved.
-      if (mounted) _set(() => _routeChecks = null);
+      // Clear only the batch that was sent so edits confirmed mid-write stay
+      // queued and flush next.
+      if (mounted) {
+        _set(() => _clearSentRouteChecks(sent));
+        if (_routeChecks != null) _routeToggled();
+      }
       return saved;
     }().whenComplete(() {
       if (identical(_routeChecksSave, save)) _routeChecksSave = null;
@@ -1238,27 +1276,42 @@ extension _HomeController on _ElarniHomeState {
     return save;
   }
 
-  /// A quit saves route checkboxes flipped within the pause, after a save
-  /// still running, and stays when they are refused; then asks what leaving
-  /// the per-app page asks.
+  /// A quit takes ownership of pending route checkbox and route-list saves,
+  /// waits for any in-flight write, and stays when one is refused; then asks
+  /// what leaving the open routing view asks.
   Future<bool> _beforeQuit() async {
-    if (_routeChecksSave case final active?) {
-      if (!await active) return false;
-    }
-    if (_routeChecks != null) {
+    for (var pass = 0; pass < 8; pass++) {
+      // Cancel the debounce timer before waiting so it cannot fire and clear
+      // _routeChecks behind quit's back.
+      _routeToggleTimer?.cancel();
+      if (_routeListSave case final active?) {
+        if (!await active) return false;
+        continue;
+      }
+      if (_routeChecksSave case final active?) {
+        if (!await active) return false;
+        continue;
+      }
+      if (_routeChecks == null) break;
       // A running save ends within its own timeouts; this bounds the wait.
       for (
         var wait = 0;
-        _busy && _routeChecksSave == null && mounted && wait < 600;
+        _busy &&
+            _routeChecksSave == null &&
+            _routeListSave == null &&
+            mounted &&
+            wait < 600;
         wait++
       ) {
         await Future<void>.delayed(const Duration(milliseconds: 50));
       }
-      if (_routeChecksSave case final active?) {
-        if (!await active) return false;
-      } else if (_busy || !await _saveRouteChecks()) {
-        return false;
-      }
+      if (_routeListSave != null || _routeChecksSave != null) continue;
+      if (_busy || !await _saveRouteChecks()) return false;
+    }
+    if (_routeListSave != null ||
+        _routeChecksSave != null ||
+        _routeChecks != null) {
+      return false;
     }
     return _leaveRoutingView();
   }

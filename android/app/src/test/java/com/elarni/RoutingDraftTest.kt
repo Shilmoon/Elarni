@@ -213,4 +213,21 @@ class RoutingDraftTest {
         assertEquals(setOf("keepDomainIdentity", "reduceRoutingDataSize", "geoipUrl"), RoutingChanges.describe(before, settings).map { it.subject }.toSet())
         assertTrue(RoutingChanges.describe(before, RoutingDraft.load(before).compose()).isEmpty())
     }
+
+    @Test fun largeRuleListsDiffInLinearTime() {
+        val count = 20000
+        val beforeDirect = (0 until count).map { "domain:s$it.example" }
+        val afterDirect = beforeDirect.subList(0, count - 2) + "domain:added.example"
+        val before = obj("RouteOrder" to "block-direct-proxy", "DirectSites" to JSONArray(beforeDirect), "ProxySites" to JSONArray(listOf("domain:keep.example")))
+        val after = obj("RouteOrder" to "block-direct-proxy", "DirectSites" to JSONArray(afterDirect), "ProxySites" to JSONArray(listOf("domain:keep.example", beforeDirect[count - 2])))
+        val start = System.nanoTime()
+        val changes = RoutingChanges.describe(before, after)
+        val elapsedMs = (System.nanoTime() - start) / 1_000_000
+        assertEquals(listOf(
+            "+ Added domain:added.example →direct []",
+            "→ Moved domain:s${count - 2}.example direct→proxy []",
+            "− Removed domain:s${count - 1}.example direct→ []",
+        ), changes.map { it.toString() })
+        assertTrue("Expected O(N) diff under 2s, took ${elapsedMs}ms", elapsedMs < 2000)
+    }
 }

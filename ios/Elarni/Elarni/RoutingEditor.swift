@@ -197,6 +197,7 @@ struct RoutingEditor: View {
     } else {
       VStack(alignment: .leading, spacing: 4) {
         FlowLayout(spacing: 6, lineSpacing: 4) {
+          if check.uncertain { Text("May be") }
           if let action = check.action { RuleTag(action: action) }
           Text(check.hit.map { String(format: String(localized: "by %@"), ruleName($0.rule)) }
             ?? String(localized: "No rule takes it, so it goes where everything else goes."))

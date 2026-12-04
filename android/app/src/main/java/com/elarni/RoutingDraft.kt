@@ -218,20 +218,28 @@ object RoutingChanges {
             listOf(false, true).flatMap { network -> RoutingDraft.key(action, network).let { key -> profile.textList(key).distinct().map { Placed(it, key, action) } } }
         }
         val was = placed(before); val now = placed(after)
-        val added = now.filter { it !in was }
-        val removed = was.filter { it !in now }.toMutableList()
+        val wasSet = was.toHashSet(); val nowSet = now.toHashSet()
+        val added = now.filter { it !in wasSet }
+        val removed = was.filter { it !in nowSet }
+        // Index removed rules by text so move detection stays O(N) on large drafts.
+        val removedByRule = hashMapOf<String, MutableList<Int>>()
+        removed.forEachIndexed { index, item -> removedByRule.getOrPut(item.rule) { mutableListOf() } += index }
+        val matched = BooleanArray(removed.size)
         for (to in added) {
             // Taken out of one group and put into another: a move.
-            val at = removed.indexOfFirst { it.rule == to.rule && it.action != to.action }
-            if (at < 0) {
+            val at = removedByRule[to.rule]?.firstOrNull { !matched[it] && removed[it].action != to.action }
+            if (at == null) {
                 lines += RoutingChange('+', ChangeKind.Added, to.rule, rule = true, to = to.action.name.lowercase(), revert = undo { drop(to.key, to.rule) })
                 continue
             }
-            val from = removed.removeAt(at)
+            matched[at] = true
+            val from = removed[at]
             lines += RoutingChange('→', ChangeKind.Moved, to.rule, rule = true, from = from.action.name.lowercase(), to = to.action.name.lowercase(),
                 revert = undo { drop(to.key, to.rule); restore(from.key, from.rule) })
         }
-        for (from in removed) lines += RoutingChange('−', ChangeKind.Removed, from.rule, rule = true, from = from.action.name.lowercase(), revert = undo { restore(from.key, from.rule) })
+        removed.forEachIndexed { index, from ->
+            if (!matched[index]) lines += RoutingChange('−', ChangeKind.Removed, from.rule, rule = true, from = from.action.name.lowercase(), revert = undo { restore(from.key, from.rule) })
+        }
 
         val oldSources = sources(before).associateBy { it.opt("id").toString() }
         val newSources = sources(after).associateBy { it.opt("id").toString() }

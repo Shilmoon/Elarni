@@ -883,6 +883,11 @@
     <string name="excluded_routes">Исключённые маршруты</string>
     <string name="routing_check_hint_apps">Проверить сайт, адрес или приложение</string>
     <string name="check_stops_at">Останавливается на шаге %1$d:</string>
+    <string name="check_may_stop_at">Может остановиться на шаге %1$d:</string>
+    <string name="check_may_be">Возможно:</string>
+    <string name="check_named_rule">Подходящее правило на шаге %1$d:</string>
+    <string name="check_named_rule_overridden">Правила выше перехватывают его полностью.</string>
+    <string name="check_named_rule_partial">Правила выше перехватывают часть адресов.</string>
     <string name="check_by">по правилу %1$s</string>
     <string name="check_stops_no_rule">ни одно правило его не выбирает.</string>
     <string name="check_outside_vpn">этот адрес не идёт в VPN.</string>

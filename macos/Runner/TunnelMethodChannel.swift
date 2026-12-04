@@ -380,7 +380,8 @@ final class TunnelMethodChannel {
               result(try await self.performRoutingMutation(store) {
                 try store.routing.assign(
                   subscriptionID: subscriptionID,
-                  profileID: arguments["profileId"] as? String
+                  profileID: arguments["profileId"] as? String,
+                  enable: arguments["enable"] as? Bool ?? false
                 )
               })
             case "updateSubscriptionFetchOptions":

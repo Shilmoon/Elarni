@@ -1479,6 +1479,7 @@ class _RuleCheckPanelState extends State<RuleCheckPanel> {
             runSpacing: 4,
             crossAxisAlignment: WrapCrossAlignment.center,
             children: [
+              if (check.uncertain) Text(l10n.checkMayBe),
               RuleOutcome(check.action),
               Text(
                 check.hit == null
@@ -1629,20 +1630,33 @@ List<ChangeLine> describeChanges(
               (rule: rule, key: '${ruleKey(action)}$kind', action: action),
   ];
   final was = placed(before), now = placed(after);
+  final wasSet = was.toSet(), nowSet = now.toSet();
   final added = [
     for (final item in now)
-      if (!was.contains(item)) item,
+      if (!wasSet.contains(item)) item,
   ];
   final removed = [
     for (final item in was)
-      if (!now.contains(item)) item,
+      if (!nowSet.contains(item)) item,
   ];
+  // Index removed entries by rule text so move detection stays O(N) on large profiles.
+  final removedByRule = <String, List<int>>{};
+  for (final (index, item) in removed.indexed) {
+    (removedByRule[item.rule] ??= []).add(index);
+  }
+  final matchedRemoved = List<bool>.filled(removed.length, false);
   for (final to in added) {
     // Taken out of one group and put into another: a move.
-    final at = removed.indexWhere(
-      (from) => from.rule == to.rule && from.action != to.action,
-    );
-    if (at < 0) {
+    int? matchIndex;
+    if (removedByRule[to.rule] case final candidates?) {
+      for (final index in candidates) {
+        if (!matchedRemoved[index] && removed[index].action != to.action) {
+          matchIndex = index;
+          break;
+        }
+      }
+    }
+    if (matchIndex == null) {
       lines.add(
         ChangeLine(
           '+',
@@ -1652,7 +1666,8 @@ List<ChangeLine> describeChanges(
       );
       continue;
     }
-    final from = removed.removeAt(at);
+    matchedRemoved[matchIndex] = true;
+    final from = removed[matchIndex];
     lines.add(
       ChangeLine(
         '→',
@@ -1668,7 +1683,8 @@ List<ChangeLine> describeChanges(
       ),
     );
   }
-  for (final from in removed) {
+  for (final (index, from) in removed.indexed) {
+    if (matchedRemoved[index]) continue;
     lines.add(
       ChangeLine(
         '−',

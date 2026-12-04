@@ -925,14 +925,18 @@ extension _ProxyCommands on DesktopProxy {
             'enabled': args['enabled'],
           });
         case 'assignRoutingProfile':
-          candidate.assignRouting(
-            candidate.source(args['subscriptionId']! as String)['id']!
-                as String,
-            args['profileId'] == null
-                ? null
-                : candidate.route(args['profileId']! as String)['id']!
-                      as String,
-          );
+          final sourceId =
+              candidate.source(args['subscriptionId']! as String)['id']!
+                  as String;
+          final routeId = args['profileId'] == null
+              ? null
+              : candidate.route(args['profileId']! as String)['id']! as String;
+          // Enabling and assigning run in one transaction so a failed
+          // assignment never leaves the profile enabled for other groups.
+          if (routeId != null && args['enable'] == true) {
+            candidate.putRoute({...candidate.route(routeId), 'enabled': true});
+          }
+          candidate.assignRouting(sourceId, routeId);
         case 'refreshRoutingGeofiles':
           try {
             await _refreshGeofiles(
@@ -1000,7 +1004,12 @@ extension _ProxyCommands on DesktopProxy {
     if (method == 'refreshManagedLists')
       _refreshBackoff.remove('managed:${args['id']}');
     if (method == 'selectNode') result['state'] = _state;
-    if (result.containsKey('profiles')) return _catalog!.routingSnapshot();
+    if (result.containsKey('profiles')) {
+      return {
+        ..._catalog!.routingSnapshot(),
+        if (result['duplicatedId'] case final String id) 'duplicatedId': id,
+      };
+    }
     return result;
   }
 

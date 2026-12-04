@@ -251,7 +251,7 @@ enum RoutingChanges {
     (try? JSONSerialization.data(withJSONObject: profile)).flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] } ?? profile
   }
 
-  private struct Placed: Equatable { let rule: String; let key: String; let action: RuleAction }
+  private struct Placed: Hashable { let rule: String; let key: String; let action: RuleAction }
 
   /// Each rule in each list that holds it: one rule may be in several groups.
   private static func placed(_ profile: [String: Any]) -> [Placed] {
@@ -287,20 +287,27 @@ enum RoutingChanges {
       profile[key] = rules
     }
     let was = placed(before), now = placed(after)
-    let added = now.filter { !was.contains($0) }
-    var removed = was.filter { !now.contains($0) }
+    let wasSet = Set(was), nowSet = Set(now)
+    let added = now.filter { !wasSet.contains($0) }
+    let removed = was.filter { !nowSet.contains($0) }
+    // Index removed entries by rule text so move detection stays O(N) on large profiles.
+    var removedByRule: [String: [Int]] = [:]
+    removedByRule.reserveCapacity(removed.count)
+    for (index, item) in removed.enumerated() { removedByRule[item.rule, default: []].append(index) }
+    var matched = Array(repeating: false, count: removed.count)
     for to in added {
       // Taken out of one group and put into another: a move.
-      guard let at = removed.firstIndex(where: { $0.rule == to.rule && $0.action != to.action }) else {
+      guard let at = removedByRule[to.rule]?.first(where: { !matched[$0] && removed[$0].action != to.action }) else {
         lines.append(("+", String(localized: "\(name(to.rule)), in \(RoutingWords.action(to.action))"),
           undo { drop(&$0, to.key, to.rule) }))
         continue
       }
-      let from = removed.remove(at: at)
+      matched[at] = true
+      let from = removed[at]
       lines.append(("→", String(localized: "\(name(to.rule)): \(RoutingWords.action(from.action)) to \(RoutingWords.action(to.action))"),
         undo { drop(&$0, to.key, to.rule); restore(&$0, from.key, from.rule) }))
     }
-    for from in removed {
+    for (index, from) in removed.enumerated() where !matched[index] {
       lines.append(("−", String(localized: "\(name(from.rule)), from \(RoutingWords.action(from.action))"),
         undo { restore(&$0, from.key, from.rule) }))
     }

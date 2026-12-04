@@ -1616,6 +1616,7 @@ fn ffi_routing_check_says_where_a_target_goes() {
             "alsoMatch": [],
             "unchecked": [],
             "note": null,
+            "uncertain": false,
         })
     );
     // Unread files leave list rules unchecked; a name no rule takes may be in a downloaded list.
@@ -1633,6 +1634,51 @@ fn ffi_routing_check_says_where_a_target_goes() {
         ])
     );
     assert_eq!(response["note"], "addressNext");
+    assert_eq!(response["uncertain"], true);
+    // Only different-action earlier unread or IP rules make a check uncertain.
+    let same_action_ip = json!({
+        "RouteOrder": "block-direct-proxy",
+        "DomainStrategy": "IPIfNonMatch",
+        "GlobalProxy": "true",
+        "ProxyIp": ["192.0.2.0/24"],
+        "ProxySites": ["geosite:unread"],
+    })
+    .to_string();
+    let (status, response) = handle.call(
+        "routingCheck",
+        json!({"profile": same_action_ip, "target": "example.org"}),
+    );
+    assert_eq!(status, ELARNI_STATUS_OK, "{response}");
+    assert_eq!(response["note"], "addressNext");
+    assert_eq!(response["uncertain"], false);
+    let diff_action_ip = json!({
+        "RouteOrder": "block-direct-proxy",
+        "DomainStrategy": "IPIfNonMatch",
+        "GlobalProxy": "true",
+        "BlockIp": ["192.0.2.0/24"],
+    })
+    .to_string();
+    let (status, response) = handle.call(
+        "routingCheck",
+        json!({"profile": diff_action_ip, "target": "example.org"}),
+    );
+    assert_eq!(status, ELARNI_STATUS_OK, "{response}");
+    assert_eq!(response["note"], "addressNext");
+    assert_eq!(response["uncertain"], true);
+    let on_demand = json!({
+        "RouteOrder": "direct-proxy-block",
+        "DomainStrategy": "IPOnDemand",
+        "DirectIp": ["192.0.2.0/24"],
+        "ProxySites": ["domain:example.org"],
+    })
+    .to_string();
+    let (status, response) = handle.call(
+        "routingCheck",
+        json!({"profile": on_demand, "target": "example.org"}),
+    );
+    assert_eq!(status, ELARNI_STATUS_OK, "{response}");
+    assert_eq!(response["note"], "addressFirst");
+    assert_eq!(response["uncertain"], true);
     // The network routes keep an excluded address out of the VPN.
     let (status, response) = handle.call(
         "routingCheck",

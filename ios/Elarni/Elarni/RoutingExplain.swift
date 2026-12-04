@@ -146,6 +146,20 @@ struct RoutingCheckData: Decodable, Equatable, Sendable {
   let unchecked: [String]
   /// "addressNext" or "addressFirst".
   let note: String?
+  /// True when an earlier unread rule/list or a resolved-address check could change `action`.
+  let uncertain: Bool
+  private enum CodingKeys: String, CodingKey { case target, outsideVpn, action, hit, alsoMatch, unchecked, note, uncertain }
+  init(from decoder: Decoder) throws {
+    let container = try decoder.container(keyedBy: CodingKeys.self)
+    target = try container.decodeIfPresent(Target.self, forKey: .target)
+    outsideVpn = try container.decode(Bool.self, forKey: .outsideVpn)
+    action = try container.decodeIfPresent(RuleAction.self, forKey: .action)
+    hit = try container.decodeIfPresent(RuleHit.self, forKey: .hit)
+    alsoMatch = try container.decodeIfPresent([RuleHit].self, forKey: .alsoMatch) ?? []
+    unchecked = try container.decodeIfPresent([String].self, forKey: .unchecked) ?? []
+    note = try container.decodeIfPresent(String.self, forKey: .note)
+    uncertain = try container.decodeIfPresent(Bool.self, forKey: .uncertain) ?? false
+  }
 }
 
 /// What a typed rule means (`routingDescribe`, RuleMeaning in routing_explain.rs): `form` names the branch.
@@ -227,13 +241,33 @@ struct RoutingFiles: Hashable, Sendable {
 
 /// The VPN's network routes, as Settings › Apps & routes saves them.
 struct RoutingNetworkRoutes: Hashable, Sendable {
+  private static let discoveryRoutes = ["224.0.0.0/4", "255.255.255.255/32", "ff00::/8"]
+  private static let hideVPNIconRoutes = ["0.0.0.0/8", "::/128"]
+  private static let requiredV4 = ["198.18.0.0/15"]
+  private static let requiredV6 = ["fc00::/18", "2001:2::1/128"]
+
   var included: [String]
   var excluded: [String]
   var includeAll: Bool
+  var hideVPNIcon: Bool
   init(_ settings: IOSTunnelSettings) {
-    included = settings.includedRoutes; excluded = settings.excludedRoutes; includeAll = settings.includeAllNetworks
+    included = settings.includedRoutes
+    excluded = settings.excludedRoutes
+    includeAll = settings.includeAllNetworks
+    hideVPNIcon = settings.hideVPNIcon == true
   }
-  var payload: [String: Any] { ["included": included, "excluded": excluded, "includeAll": includeAll] }
+  /// Effective tunnel routes matching TunnelSettingsFactory: discovery exclusions (unless
+  /// includeAllNetworks keeps everything inside), hide-icon exclusions, and FakeDNS/DNS pools.
+  var payload: [String: Any] {
+    let routesIPv6 = included.contains { $0.contains(":") }
+    let effectiveIncluded = includeAll
+      ? ["0.0.0.0/0", "::/0"]
+      : included + Self.requiredV4 + (routesIPv6 ? Self.requiredV6 : [])
+    var effectiveExcluded = excluded
+    if !includeAll { effectiveExcluded += Self.discoveryRoutes }
+    if hideVPNIcon { effectiveExcluded += Self.hideVPNIconRoutes }
+    return ["included": effectiveIncluded, "excluded": effectiveExcluded, "includeAll": includeAll]
+  }
   /// Whether every address goes into the VPN.
   var all: Bool { includeAll || Set(included).isSuperset(of: ["0.0.0.0/0", "::/0"]) }
 }

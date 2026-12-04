@@ -1827,6 +1827,16 @@
         }
       }
     },
+    "By the server configuration’s rules" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "По правилам конфигурации сервера"
+          }
+        }
+      }
+    },
     "CPU count" : {
       "localizations" : {
         "ru" : {
@@ -3080,6 +3090,26 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Каждое значение — от 1 до 255 байт UTF-8 без управляющих символов. Имя пользователя не может содержать двоеточие. Сохранение включает аутентификацию и переподключает активный VPN. Учётные данные хранятся в общей связке ключей."
+          }
+        }
+      }
+    },
+    "Earlier rules take all of it." : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Правила выше перехватывают его полностью."
+          }
+        }
+      }
+    },
+    "Earlier rules take some of it." : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Правила выше перехватывают часть адресов."
           }
         }
       }
@@ -4827,6 +4857,36 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Подходящие домены используют прямой DNS, остальные — удалённый. Если выключено, остаётся порядок с запасным вариантом."
+          }
+        }
+      }
+    },
+    "Matching rule in step %lld:" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Подходящее правило на шаге %lld:"
+          }
+        }
+      }
+    },
+    "May be" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Возможно:"
+          }
+        }
+      }
+    },
+    "May stop at step %lld:" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Может остановиться на шаге %lld:"
           }
         }
       }

@@ -106,14 +106,14 @@ class RoutingPathTest {
 
     @Test fun checkReadsTargetHitAndWhatItCannotSee() {
         val site = RoutingExplain.check(JSONObject("""{"schemaVersion": 1, "target": {"name": "www.youtube.com"}, "outsideVpn": false, "action": "proxy",
-            "hit": {"action": "proxy", "rule": "geosite:youtube"}, "alsoMatch": [], "unchecked": [], "note": null}"""))
-        assertEquals(PathCheck("www.youtube.com", null, false, PathAction.Proxy, PathAction.Proxy to "geosite:youtube", emptyList(), null), site)
+            "hit": {"action": "proxy", "rule": "geosite:youtube"}, "alsoMatch": [], "unchecked": [], "note": null, "uncertain": false}"""))
+        assertEquals(PathCheck("www.youtube.com", null, false, PathAction.Proxy, PathAction.Proxy to "geosite:youtube", emptyList(), null, uncertain = false), site)
         assertTrue(site.valid)
         val unread = RoutingExplain.check(JSONObject("""{"target": {"name": "example.org"}, "outsideVpn": false, "action": "proxy", "hit": null, "alsoMatch": [],
-            "unchecked": ["geosite:google@cn", "https://lists.example/ads.txt"], "note": "addressNext"}"""))
-        assertNull(unread.hit); assertEquals("addressNext", unread.note); assertEquals(2, unread.unchecked.size)
+            "unchecked": ["geosite:google@cn", "https://lists.example/ads.txt"], "note": "addressNext", "uncertain": true}"""))
+        assertNull(unread.hit); assertEquals("addressNext", unread.note); assertEquals(2, unread.unchecked.size); assertTrue(unread.uncertain)
         val outside = RoutingExplain.check(JSONObject("""{"target": {"address": "192.168.1.10"}, "outsideVpn": true, "action": null, "hit": null, "alsoMatch": [], "unchecked": [], "note": null}"""))
-        assertEquals("192.168.1.10", outside.address); assertTrue(outside.outsideVpn); assertNull(outside.action)
+        assertEquals("192.168.1.10", outside.address); assertTrue(outside.outsideVpn); assertNull(outside.action); assertFalse(outside.uncertain)
         val none = RoutingExplain.check(JSONObject("""{"target": null, "outsideVpn": false, "action": null, "hit": null, "alsoMatch": [], "unchecked": [], "note": null}"""))
         assertFalse(none.valid)
     }
@@ -131,9 +131,19 @@ class RoutingPathTest {
         assertNull(RoutingExplain.routes(obj("xrayTunEnabled" to false, "includedRoutes" to org.json.JSONArray(listOf("10.0.0.0/8")))))
         val routes = RoutingExplain.routes(obj("xrayTunEnabled" to true, "includedRoutes" to org.json.JSONArray(listOf("10.0.0.0/8")),
             "excludedRoutes" to org.json.JSONArray(listOf("10.1.0.0/16")), "includeAllNetworks" to true))!!
-        assertEquals(listOf("10.0.0.0/8"), routes.strings("included"))
-        assertEquals(listOf("10.1.0.0/16"), routes.strings("excluded"))
+        // includeAllNetworks expands included routes to all IPv4/IPv6 while excluding discovery/loopback.
+        assertEquals(listOf("0.0.0.0/0", "::/0"), routes.strings("included"))
+        assertTrue(routes.strings("excluded").containsAll(listOf("10.1.0.0/16", "127.0.0.0/8", "224.0.0.0/4")))
         assertTrue(routes.getBoolean("includeAll"))
+        // With custom included routes, required FakeDNS / tunnel DNS pools are appended.
+        val custom = RoutingExplain.routes(obj("xrayTunEnabled" to true, "includedRoutes" to org.json.JSONArray(listOf("10.0.0.0/8")),
+            "excludedRoutes" to org.json.JSONArray(listOf("10.1.0.0/16")), "includeAllNetworks" to false))!!
+        assertTrue(custom.strings("included").containsAll(listOf("10.0.0.0/8", "198.18.0.0/15", "198.51.100.252/30")))
+        assertTrue(custom.strings("excluded").containsAll(listOf("10.1.0.0/16", "224.0.0.0/4", "255.255.255.255/32", "ff00::/8", "127.0.0.0/8", "::1/128")))
+        // With IPv6 included, IPv6 FakeDNS / tunnel DNS pools are appended too.
+        val defaultRoutes = RoutingExplain.routes(obj("xrayTunEnabled" to true, "includedRoutes" to org.json.JSONArray(listOf("0.0.0.0/0", "::/0")),
+            "excludedRoutes" to org.json.JSONArray(), "includeAllNetworks" to false))!!
+        assertTrue(defaultRoutes.strings("included").containsAll(listOf("198.18.0.0/15", "fc00::/18")))
     }
 
     // The overview reads the full lists: <name>.original.dat of the revision the route uses, or of the one it reduces again.

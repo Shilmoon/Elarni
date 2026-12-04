@@ -143,6 +143,42 @@ void main() {
     },
   );
 
+  test(
+    'a discard confirmation dialog is never treated as permission to quit on timeout',
+    () async {
+      for (final allow in [false, true]) {
+        final calls = <String>[];
+        final asked = Completer<bool>();
+        var confirming = true;
+        var finished = false;
+        final response =
+            quitDesktop(
+              () async => calls.add('release'),
+              () async => calls.add('close'),
+              beforeQuit: () {
+                calls.add('ask');
+                return asked.future;
+              },
+              isConfirming: () => confirming,
+              timeout: const Duration(milliseconds: 20),
+            ).then((value) {
+              finished = true;
+              return value;
+            });
+        await Future<void>.delayed(const Duration(milliseconds: 60));
+        expect(finished, isFalse);
+        expect(calls, ['ask']);
+        confirming = false;
+        asked.complete(allow);
+        expect(
+          await response,
+          allow ? AppExitResponse.exit : AppExitResponse.cancel,
+        );
+        expect(calls, allow ? ['ask', 'release', 'close'] : ['ask']);
+      }
+    },
+  );
+
   group('a quit the window cancels', () {
     late List<String> shown;
     setUp(() {

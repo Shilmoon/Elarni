@@ -943,7 +943,10 @@ class Repository(private val app: ElarniApplication) {
             }
             "assignRouting" -> {
                 val route = args.string("routeId")
-                if (route.isNotEmpty()) candidate.route(route)
+                if (route.isNotEmpty()) {
+                    val item = candidate.route(route)
+                    if (args.optBoolean("enable")) item.put("enabled", true)
+                }
                 candidate.assignRouting(id, route.ifEmpty { null })
             }
             "enableRouting" -> candidate.route(id).put("enabled", args.getBoolean("value"))

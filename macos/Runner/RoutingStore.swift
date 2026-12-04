@@ -456,10 +456,14 @@ final class RoutingStore {
     return snapshot()
   }
 
-  func assign(subscriptionID: String, profileID: String?) throws -> [String: Any] {
+  func assign(subscriptionID: String, profileID: String?, enable: Bool = false) throws -> [String: Any] {
     if let profileID {
-      guard catalog.profiles.contains(where: { $0.id == profileID }) else {
+      guard let index = catalog.profiles.firstIndex(where: { $0.id == profileID }) else {
         throw RoutingStoreError.notFound
+      }
+      if enable {
+        catalog.profiles[index].enabled = true
+        catalog.profiles[index].updatedAt = Date()
       }
     }
     assignByUser(subscriptionID, profileID)

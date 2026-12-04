@@ -124,27 +124,38 @@ final class RoutingExplainTests: XCTestCase {
     XCTAssertEqual(ru.hit, RuleHit(action: .direct, rule: "domain:ru"))
     XCTAssertEqual(ru.alsoMatch, [RuleHit(action: .proxy, rule: "geosite:youtube")])
     XCTAssertEqual(ru.unchecked, [], "the read file has no such list: it takes nothing")
+    XCTAssertFalse(ru.uncertain)
     XCTAssertEqual(RoutingCheckOutcome.site(ru).step, 2)
     XCTAssertEqual(RoutingCheckOutcome.site(ru).marked, ru.hit)
     // Without the file, the lists before the decision are not checked.
     let unread = try await RoutingExplain.check(profile: profile, files: RoutingFiles(), target: "www.youtube.ru", routes: all)
     XCTAssertEqual(unread.hit, RuleHit(action: .direct, rule: "domain:ru"))
     XCTAssertEqual(unread.unchecked, ["geosite:unread-list"])
-    // No rule: everything else, the server.
+    XCTAssertTrue(unread.uncertain)
+    // No rule: everything else, the server (provisional while DirectIp can still win).
     let other = try await RoutingExplain.check(profile: profile, files: files, target: "example.org", routes: all)
     XCTAssertNil(other.hit)
     XCTAssertEqual(other.action, .proxy)
     XCTAssertEqual(other.note, "addressNext")
+    XCTAssertTrue(other.uncertain)
     XCTAssertEqual(RoutingCheckOutcome.site(other).step, 3)
     // No profile: nothing takes it.
     let none = try await RoutingExplain.check(profile: nil, files: RoutingFiles(), target: "192.0.2.1", routes: all)
     XCTAssertEqual(none.target, .address("192.0.2.1"))
     XCTAssertEqual(none.action, .proxy)
-    // The network routes keep an address out of the VPN: the rules never see it.
+    XCTAssertFalse(none.uncertain)
+    // Effective tunnel routes exclude discovery multicast when includeAllNetworks is off.
+    let multicast = try await RoutingExplain.check(profile: profile, files: files, target: "224.0.0.251", routes: all)
+    XCTAssertTrue(multicast.outsideVpn)
+    // The network routes keep an address out of the VPN: the rules never see it,
+    // while the required FakeDNS pool stays inside the VPN.
     settings.includedRoutes = ["10.0.0.0/8"]
-    let outside = try await RoutingExplain.check(profile: profile, files: files, target: "192.0.2.1", routes: RoutingNetworkRoutes(settings))
+    let narrow = RoutingNetworkRoutes(settings)
+    let outside = try await RoutingExplain.check(profile: profile, files: files, target: "192.0.2.1", routes: narrow)
     XCTAssertTrue(outside.outsideVpn)
     XCTAssertEqual(RoutingCheckOutcome.site(outside).step, 1)
+    let fakeDns = try await RoutingExplain.check(profile: profile, files: files, target: "198.18.0.5", routes: narrow)
+    XCTAssertFalse(fakeDns.outsideVpn)
     // Neither a site nor an address.
     let typo = try await RoutingExplain.check(profile: profile, files: files, target: "exa mple", routes: all)
     XCTAssertNil(typo.target)

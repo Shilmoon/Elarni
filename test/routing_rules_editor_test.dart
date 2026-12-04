@@ -919,4 +919,50 @@ void main() {
     expect(editor.result['FakeDNS'], 'true');
     expect(editor.result['DomainStrategy'], 'AsIs');
   });
+
+  testWidgets('editor check panel qualifies uncertain fallback results', (
+    tester,
+  ) async {
+    await _open(tester, {
+      ..._profile(),
+      'DomainStrategy': 'IPIfNonMatch',
+      'BlockIp': ['192.0.2.0/24'],
+      'GlobalProxy': 'true',
+    });
+    await tester.enterText(
+      find.byKey(const Key('routing-check')),
+      'example.org',
+    );
+    await tester.pumpAndSettle();
+    expect(find.text('May be'), findsOneWidget);
+  });
+
+  test('describeChanges indexes large rule lists in O(N)', () {
+    const count = 20000;
+    final beforeDirect = [for (var i = 0; i < count; i++) 'domain:s$i.example'];
+    final afterDirect = [
+      ...beforeDirect.sublist(0, count - 2),
+      'domain:added.example',
+    ];
+    final before = {
+      'RouteOrder': 'block-direct-proxy',
+      'DirectSites': beforeDirect,
+      'ProxySites': ['domain:keep.example'],
+    };
+    final after = {
+      'RouteOrder': 'block-direct-proxy',
+      'DirectSites': afterDirect,
+      'ProxySites': ['domain:keep.example', beforeDirect[count - 2]],
+    };
+    final watch = Stopwatch()..start();
+    final changes = describeChanges(before, after);
+    watch.stop();
+    expect(changes.map((c) => '${c.sign} ${c.text}'), [
+      '+ added.example, in Direct',
+      '→ s${count - 2}.example: Direct to Proxy',
+      '− s${count - 1}.example, from Direct',
+    ]);
+    // O(N) on 20,000 rules runs well under a second even in unoptimized debug mode.
+    expect(watch.elapsedMilliseconds, lessThan(2000));
+  });
 }

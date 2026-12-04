@@ -124,6 +124,11 @@ class _ConnectionRevealClipper extends CustomClipper<Rect> {
 final class QuitGate {
   Future<bool> Function()? _ask;
 
+  /// True while waiting for the user to answer a quit-time confirmation
+  /// dialog (such as discarding unsaved routing edits), which must not time
+  /// out into quitting.
+  bool confirming = false;
+
   /// Whether the quit may go on; true while no page answers.
   Future<bool> allows() async => await _ask?.call() ?? true;
 }
@@ -436,6 +441,8 @@ class _ElarniHomeState extends State<ElarniHome> {
   _routeChecks;
   // An in-flight save of [_routeChecks], so quit can wait for its outcome.
   Future<bool>? _routeChecksSave;
+  // An in-flight save from the Included/Excluded routes editor dialog.
+  Future<bool>? _routeListSave;
   // Why the last route checkbox or list could not be saved as it is.
   String? _routesNotice;
   // Bumped when a tab change is refused, so the tab bar shows the open tab again.
@@ -897,9 +904,10 @@ class _ElarniHomeState extends State<ElarniHome> {
         usedBy: usedBy,
         lists: lists,
         serverCarriesUdp: _selectedNode?.protocol != 'HTTP',
-        serverRouting: _selectedNode?.format == 'xrayProfile',
+        serverRouting: _selectedNode?.serverRouting ?? false,
         settings: _withRouteChecks(perAppSettings),
         desktopCore: widget.desktopCore,
+        linux: widget.linux,
         profiles: _routing.profiles,
         assignedId: routedGroup == null
             ? null
@@ -923,16 +931,13 @@ class _ElarniHomeState extends State<ElarniHome> {
               (profile) => profile.id == id && !profile.enabled,
             );
             unawaited(() async {
-              final ok = await _runRouting(() async {
-                // A turned-off profile would run for no one.
-                if (off) {
-                  await widget.tunnelControl.setRoutingProfileEnabled(
-                    id!,
-                    true,
-                  );
-                }
-                return widget.tunnelControl.assignRoutingProfile(group.id, id);
-              });
+              final ok = await _runRouting(
+                () => widget.tunnelControl.assignRoutingProfile(
+                  group.id,
+                  id,
+                  enable: off,
+                ),
+              );
               // Follow the subscription again once the chosen profile runs.
               if (ok && mounted && _routing.assignments[group.id] == id) {
                 _set(() => _viewedRoutingProfile = null);

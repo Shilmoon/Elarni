@@ -288,6 +288,153 @@ void main() {
     );
 
     testWidgets(
+      'a quit owns a pending route checkbox while another write is in flight ($windows)',
+      (tester) async {
+        final firstWrite = Completer<void>();
+        final control = RejectableEditors()
+          ..reject = false
+          ..settings = const TunnelSettings(
+            xrayTunEnabled: true,
+            includedRoutes: ['10.0.0.0/8'],
+          );
+        final quitGate = QuitGate();
+        await mount(tester, control, quitGate: quitGate);
+        await openNetworkRoutes(tester);
+        // Start an excluded-routes save so `_busy` is held while a checkbox is flipped.
+        await reveal(tester, find.text('Excluded routes'));
+        await tester.tap(find.text('Excluded routes'));
+        await tester.pumpAndSettle();
+        await tester.enterText(
+          find.descendant(
+            of: find.byType(AlertDialog),
+            matching: find.byType(TextField),
+          ),
+          '192.168.0.0/16',
+        );
+        control.pending = firstWrite;
+        await tester.tap(find.widgetWithText(FilledButton, 'Save'));
+        await tester.pump();
+        expect(control.writes, 1);
+        // Quit while the route-list save is still running; if refused, quit must cancel.
+        control.reject = true;
+        final refusedList = quitGate.allows();
+        await tester.pump();
+        firstWrite.complete();
+        await tester.pumpAndSettle();
+        expect(await refusedList, isFalse);
+        expect(find.byType(AlertDialog), findsOneWidget);
+        // Accepting the route-list save while quit waits lets quit proceed.
+        final secondWrite = Completer<void>();
+        control.reject = false;
+        control.pending = secondWrite;
+        await tester.tap(find.widgetWithText(FilledButton, 'Save'));
+        await tester.pump();
+        expect(control.writes, 2);
+        final acceptedList = quitGate.allows();
+        await tester.pump();
+        secondWrite.complete();
+        await tester.pumpAndSettle();
+        expect(await acceptedList, isTrue);
+        expect(control.settings.excludedRoutes, ['192.168.0.0/16']);
+        await tester.pumpWidget(const SizedBox());
+      },
+    );
+
+    testWidgets(
+      'a quit takes ownership of a pending route checkbox before the timer fires ($windows)',
+      (tester) async {
+        final busyWrite = Completer<void>();
+        final control = RejectableEditors()
+          ..reject = false
+          ..settings = const TunnelSettings(
+            xrayTunEnabled: true,
+            includedRoutes: ['10.0.0.0/8'],
+          );
+        final quitGate = QuitGate();
+        await mount(tester, control, quitGate: quitGate);
+        await openNetworkRoutes(tester);
+        // Flip Enforce, then open the Compatibility exclusions dialog BEFORE
+        // the debounce fires so the dialog is open while the Enforce save runs.
+        final enforce = find.text('Enforce tunnel routes');
+        await reveal(tester, enforce);
+        await tester.tap(enforce);
+        await tester.pump();
+        final compat = find.text('Compatibility route exclusions');
+        await reveal(tester, compat);
+        await tester.tap(compat);
+        await tester.pump();
+        control.pending = busyWrite;
+        await tester.pump(settingsAutoApplyDelay);
+        expect(control.writes, 1);
+        // Confirm the dialog while the Enforce save is in flight.
+        await tester.tap(find.widgetWithText(FilledButton, 'Continue'));
+        await tester.pump();
+        // Start quit BEFORE the debounce timer fires; advance past the debounce
+        // window while the first write is still held so the old timer would have
+        // fired if quit hadn't cancelled it.
+        final quitFuture = quitGate.allows();
+        await tester.pump(settingsAutoApplyDelay + const Duration(milliseconds: 50));
+        expect(control.writes, 1);
+        // Complete the first save and hold the second save (hideVPNIcon) so we
+        // can reject it deterministically: quit must run the second save and
+        // cancel on refusal.
+        final secondWrite = Completer<void>();
+        control.pending = secondWrite;
+        busyWrite.complete();
+        await tester.pump();
+        expect(control.writes, 2);
+        control.reject = true;
+        control.pending = null;
+        secondWrite.complete();
+        await tester.pumpAndSettle();
+        expect(await quitFuture, isFalse);
+        expect(control.settings.enforceRoutes, isTrue);
+        expect(control.settings.hideVPNIcon, isFalse);
+        await tester.pumpWidget(const SizedBox());
+      },
+    );
+
+    testWidgets(
+      'a compatibility exclusion confirmed during an in-flight checkbox write is preserved and flushed ($windows)',
+      (tester) async {
+        final inFlight = Completer<void>();
+        final control = RejectableEditors()
+          ..reject = false
+          ..settings = const TunnelSettings(
+            xrayTunEnabled: true,
+            includedRoutes: ['10.0.0.0/8'],
+          );
+        await mount(tester, control);
+        await openNetworkRoutes(tester);
+        final enforce = find.text('Enforce tunnel routes');
+        await reveal(tester, enforce);
+        await tester.tap(enforce);
+        await tester.pump();
+        // Open Compatibility route exclusions dialog before Enforce's debounce fires.
+        final compat = find.text('Compatibility route exclusions');
+        await reveal(tester, compat);
+        await tester.tap(compat);
+        await tester.pump();
+        control.pending = inFlight;
+        await tester.pump(settingsAutoApplyDelay);
+        expect(control.writes, 1);
+        // While Enforce is in flight, confirm Compatibility route exclusions.
+        await tester.tap(find.widgetWithText(FilledButton, 'Continue'));
+        await tester.pump();
+        // Finish the Enforce write; hideVPNIcon must NOT be cleared and must flush.
+        control.pending = null;
+        inFlight.complete();
+        await tester.pump();
+        await tester.pump(settingsAutoApplyDelay);
+        await tester.pumpAndSettle();
+        expect(control.writes, 2);
+        expect(control.settings.enforceRoutes, isTrue);
+        expect(control.settings.hideVPNIcon, isTrue);
+        await tester.pumpWidget(const SizedBox());
+      },
+    );
+
+    testWidgets(
       'a quit saves the per-app draft first, and a rejected draft cancels it with the page kept ($windows)',
       (tester) async {
         final control = RejectableEditors();

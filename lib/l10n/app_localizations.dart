@@ -7352,6 +7352,30 @@ abstract class AppLocalizations {
   /// **'May stop at step {step}:'**
   String checkMayStopAt(int step);
 
+  /// No description provided for @checkMayBe.
+  ///
+  /// In en, this message translates to:
+  /// **'May be'**
+  String get checkMayBe;
+
+  /// No description provided for @checkNamedRule.
+  ///
+  /// In en, this message translates to:
+  /// **'Matching rule in step {step}:'**
+  String checkNamedRule(int step);
+
+  /// No description provided for @checkNamedRuleOverridden.
+  ///
+  /// In en, this message translates to:
+  /// **'Earlier rules take all of it.'**
+  String get checkNamedRuleOverridden;
+
+  /// No description provided for @checkNamedRulePartial.
+  ///
+  /// In en, this message translates to:
+  /// **'Earlier rules take some of it.'**
+  String get checkNamedRulePartial;
+
   /// No description provided for @routingOutside.
   ///
   /// In en, this message translates to:

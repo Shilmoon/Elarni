@@ -169,4 +169,21 @@ final class RoutingDraftTests: XCTestCase {
 
     XCTAssertEqual(try json(draft.validated()), try json(saved))
   }
+
+  func testLargeRuleListsDiffInLinearTime() {
+    let count = 10_000
+    let beforeDirect = (0..<count).map { "domain:s\($0).example" }
+    let afterDirect = Array(beforeDirect.prefix(count - 2)) + ["domain:added.example"]
+    let before: [String: Any] = ["RouteOrder": "block-direct-proxy", "DirectSites": beforeDirect, "ProxySites": ["domain:keep.example"]]
+    let after: [String: Any] = ["RouteOrder": "block-direct-proxy", "DirectSites": afterDirect, "ProxySites": ["domain:keep.example", beforeDirect[count - 2]]]
+    let start = Date()
+    let changes = RoutingChanges.describe(before, after, name: { $0 })
+    let elapsed = Date().timeIntervalSince(start)
+    XCTAssertEqual(changes.map { "\($0.sign) \($0.text)" }, [
+      "+ domain:added.example, in Direct",
+      "→ domain:s\(count - 2).example: Direct to Proxy",
+      "− domain:s\(count - 1).example, from Direct",
+    ])
+    XCTAssertLessThan(elapsed, 2.0, "O(N) diff took \(elapsed)s")
+  }
 }

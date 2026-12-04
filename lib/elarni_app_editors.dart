@@ -583,16 +583,28 @@ extension _HomeEditors on _ElarniHomeState {
                   update(() => error = routeEnforcementText(code));
                   return;
                 }
-                await _commitEditor(context, () async {
-                  final saved = await _saveSettings(next);
-                  if (saved && mounted) {
-                    _routeToggleTimer?.cancel();
-                    _set(() {
-                      _routeChecks = null;
-                      _routesNotice = null;
-                    });
-                  }
-                  return saved;
+                final sentChecks = _routeChecks;
+                await _commitEditor(context, () {
+                  late final Future<bool> save;
+                  save = () async {
+                    final saved = await _saveSettings(next);
+                    if (saved && mounted) {
+                      _set(() {
+                        _clearSentRouteChecks(sentChecks);
+                        _routesNotice = null;
+                      });
+                      if (_routeChecks == null) {
+                        _routeToggleTimer?.cancel();
+                      } else {
+                        _routeToggled();
+                      }
+                    }
+                    return saved;
+                  }().whenComplete(() {
+                    if (identical(_routeListSave, save)) _routeListSave = null;
+                  });
+                  _routeListSave = save;
+                  return save;
                 });
                 if (context.mounted && _message != null)
                   update(() => error = _message);

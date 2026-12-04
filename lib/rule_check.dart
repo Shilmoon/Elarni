@@ -2,6 +2,7 @@ import 'dart:io';
 import 'dart:typed_data';
 
 import 'geodata.dart';
+import 'idna_nfc.dart';
 import 'routing_overview.dart' show RuleAction, RuleGroup, RoutingRules;
 
 /// A rule that matches what is checked, and the group it is in.
@@ -90,25 +91,26 @@ final _port = RegExp(r'^:\d{1,5}$');
     return (name: null, address: address);
   }
   final name = _wireName(host);
-  return name == null ? null : (name: name, address: null);
+  return name == null || name.isEmpty ? null : (name: name, address: null);
 }
 
 final _ascii = RegExp(r'^[\x00-\x7f]*$');
 // What a host name cannot hold (the URL standard's forbidden domain code
 // points, which the compiler's url::Host::parse refuses).
 final _forbidden = RegExp(r'[\x00-\x20#%/:<>?@\[\\\]^|\x7f]');
-// Full stops of other scripts, which IDNA reads as dots.
-final _dots = RegExp('[。．｡]');
 
-/// [name] in lower case, with each label of other scripts in punycode
-/// ("xn--"), as the compiler's punycode_site writes a site rule and TLS and
-/// DNS carry a name. Null when it cannot be a host name.
+/// [name] normalized with Unicode NFC and UTS #46 non-transitional mapping,
+/// with each non-ASCII label in punycode ("xn--"), matching the compiler's
+/// punycode_site (url::Host::parse). Null when it cannot be a host name.
 String? _wireName(String name) {
-  final lower = name.toLowerCase().replaceAll(_dots, '.');
-  if (_forbidden.hasMatch(lower)) return null;
-  if (_ascii.hasMatch(lower)) return lower;
+  var normalized = normalizeIdna(name);
+  if (normalized.endsWith('.')) {
+    normalized = normalized.substring(0, normalized.length - 1);
+  }
+  if (normalized.isEmpty || _forbidden.hasMatch(normalized)) return null;
+  if (_ascii.hasMatch(normalized)) return normalized;
   final labels = <String>[];
-  for (final label in lower.split('.')) {
+  for (final label in normalized.split('.')) {
     if (_ascii.hasMatch(label)) {
       labels.add(label);
     } else if (_punycode(label) case final encoded?) {
@@ -177,16 +179,17 @@ String? _punycode(String label) {
   return String.fromCharCodes(out);
 }
 
-/// Site [rule] as the core reads it once the compiler wrote it: its prefix
-/// in lower case ('' for a rule without one) and its value. The compiler
-/// writes a domain:, full:, keyword: or plain name of other scripts in
-/// punycode (punycode_site) and domain:.ru as domain:ru; the core compares
-/// those in lower case.
+/// Site [rule] as the core reads it once the compiler wrote it: prefixes are
+/// matched strictly in lower case (as Xray's parseCustomDomainRule does);
+/// domain:, full:, keyword: and plain rules convert non-ASCII labels via
+/// IDNA/punycode and compare values in lower case.
 ({String kind, String value}) _siteRule(String rule) {
   final text = rule.trim();
   final colon = text.indexOf(':');
-  final kind = colon < 0 ? '' : text.substring(0, colon).toLowerCase();
-  final value = text.substring(colon + 1);
+  // Xray's parseCustomDomainRule recognizes prefixes strictly in lower case:
+  // "FULL:host.example" is a plain substring rule, not a full: rule.
+  final kind = colon < 0 ? '' : text.substring(0, colon);
+  final value = colon < 0 ? text : text.substring(colon + 1);
   String wire(String name) => _ascii.hasMatch(name)
       ? name.toLowerCase()
       : _wireName(name) ?? name.toLowerCase();
@@ -206,7 +209,7 @@ String? _punycode(String label) {
         'ext-domain':
       return (kind: kind, value: value);
     default:
-      // An unknown prefix is part of a plain rule.
+      // An unknown or non-lowercase prefix is part of a plain rule.
       return (kind: '', value: text.toLowerCase());
   }
 }
@@ -250,6 +253,8 @@ RuleCheck? checkRoute(
   final also = <RuleHit>[];
   final unchecked = <String>[];
   final uncheckedActions = <RuleAction>{};
+  final ipActions = <RuleAction>{};
+  final earlierIpActions = <RuleAction>{};
   var networkRulesBefore = false, networkRules = false;
   for (final RuleGroup group in rules.groups) {
     var groupMatched = false;
@@ -292,7 +297,11 @@ RuleCheck? checkRoute(
     }
     if (group.ips.isNotEmpty) {
       networkRules = true;
-      if (hit == null) networkRulesBefore = true;
+      ipActions.add(group.action);
+      if (hit == null) {
+        networkRulesBefore = true;
+        earlierIpActions.add(group.action);
+      }
     }
   }
   // The core checks downloaded lists after every rule above, and only it
@@ -316,7 +325,10 @@ RuleCheck? checkRoute(
       : null;
   final uncertain =
       uncheckedActions.any((candidate) => candidate != action) ||
-      note == CheckNote.addressFirst;
+      (note == CheckNote.addressFirst &&
+          earlierIpActions.any((candidate) => candidate != action)) ||
+      (note == CheckNote.addressNext &&
+          ipActions.any((candidate) => candidate != action));
   return RuleCheck(
     action: action,
     hit: hit,
@@ -580,8 +592,8 @@ final class Overlap {
   bool get never => complete && checked > 0 && whole == checked;
 }
 
-// geosite:code@attribute, geoip:code, geoip:!code, !geoip:code.
-final _listRule = RegExp(r'^!*(geosite|geoip):!*([^@]+)', caseSensitive: false);
+// geosite:code@attribute, geoip:code, geoip:!code, !geoip:code (lowercase prefix, as Xray parses it).
+final _listRule = RegExp(r'^!*(geosite|geoip):!*([^@]+)');
 
 /// The rules of [rules] whose sites or networks a group checked before their
 /// own takes, as Xray's router would: a site name against earlier site rules,

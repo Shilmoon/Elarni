@@ -309,6 +309,7 @@ class RoutingOverview extends StatefulWidget {
     super.key,
     required this.settings,
     required this.desktopCore,
+    this.linux = false,
     required this.profiles,
     required this.assignedId,
     required this.subscriptionName,
@@ -333,6 +334,7 @@ class RoutingOverview extends StatefulWidget {
   /// saved yet, and per-app routing as its tab shows it.
   final TunnelSettings settings;
   final bool desktopCore;
+  final bool linux;
   final List<RoutingProfile> profiles;
 
   /// The profile the chosen server's subscription uses, or null.
@@ -486,9 +488,18 @@ class _RoutingOverviewState extends State<RoutingOverview> {
     _ => null,
   };
 
-  /// Whether the chosen server's own routing takes what no step above does:
-  /// a full configuration with no profile running.
-  bool get _serverDecides => widget.serverRouting && _active == null;
+  /// Whether the chosen server is a full Xray configuration whose own routing
+  /// graph decides any connection delegated to Proxy (with or without a
+  /// profile running).
+  bool get _serverRouting => widget.serverRouting;
+
+  /// Tag for [action]: when the chosen server is a full Xray configuration,
+  /// Proxy delegates into its own routing graph instead of guaranteeing a
+  /// proxy hop; explicit Block and Direct still apply as shown.
+  Widget _outcomeTag(RuleAction action, {Key? serverKey}) =>
+      _serverRouting && action == RuleAction.proxy
+      ? _Chip(key: serverKey, label: l10n.routingServerRules)
+      : RuleOutcome(action);
 
   @override
   Widget build(BuildContext context) {
@@ -561,16 +572,12 @@ class _RoutingOverviewState extends State<RoutingOverview> {
           title: l10n.routingStepOther,
           last: true,
           compact: true,
-          trailing: _serverDecides
-              ? _Chip(
-                  key: const Key('routing-server-rules'),
-                  label: l10n.routingServerRules,
-                )
-              : RuleOutcome(
-                  rules == null || rules.proxyFallback
-                      ? RuleAction.proxy
-                      : RuleAction.direct,
-                ),
+          trailing: _outcomeTag(
+            rules == null || rules.proxyFallback
+                ? RuleAction.proxy
+                : RuleAction.direct,
+            serverKey: const Key('routing-server-rules'),
+          ),
           children: const [],
         ),
       ],
@@ -793,7 +800,18 @@ class _RoutingOverviewState extends State<RoutingOverview> {
     return (step: check?.hit == null ? 4 : 3, check: check);
   }
 
-  /// Whether the network routes keep [address] out of the VPN.
+  // LAN discovery (multicast, limited broadcast) stays on the physical
+  // network unless the kill switch keeps everything inside.
+  static const _discoveryRoutes = [
+    '224.0.0.0/4',
+    '255.255.255.255/32',
+    'ff00::/8',
+  ];
+  static const _hideVpnIconRoutes = ['0.0.0.0/8', '::/128'];
+
+  /// Whether the platform's effective tunnel routes keep [address] out of the
+  /// VPN: configured routes plus LAN discovery exclusions, compatibility
+  /// exclusions, and required FakeDNS/tunnel DNS ranges.
   bool _outsideVpn(InternetAddress address) {
     // Outside the VPN mode the network routes do not apply.
     if (desktopCore && !settings.xrayTunEnabled) return false;
@@ -812,12 +830,29 @@ class _RoutingOverviewState extends State<RoutingOverview> {
       );
     }
 
-    if (settings.excludedRoutes.any(holds)) return true;
+    final keepDiscovery = desktopCore
+        ? settings.blockWithoutVPN
+        : settings.includeAllNetworks;
+    final effectiveExcluded = [
+      ...settings.excludedRoutes,
+      if (!keepDiscovery) ..._discoveryRoutes,
+      if (settings.hideVPNIcon && !widget.linux) ..._hideVpnIconRoutes,
+    ];
+    if (effectiveExcluded.any(holds)) return true;
     final all =
         settings.includeAllNetworks ||
-        settings.blockWithoutVPN ||
+        (desktopCore && settings.blockWithoutVPN) ||
         settings.includedRoutes.toSet().containsAll(['0.0.0.0/0', '::/0']);
-    return !all && !settings.includedRoutes.any(holds);
+    if (all) return false;
+    final routesIPv6 = settings.includedRoutes.any((r) => r.contains(':'));
+    // FakeDNS and tunnel DNS ranges are always added to custom route lists.
+    final effectiveIncluded = [
+      ...settings.includedRoutes,
+      '198.18.0.0/15',
+      if (routesIPv6) 'fc00::/18',
+      if (routesIPv6 && !desktopCore) '2001:2::1/128',
+    ];
+    return !effectiveIncluded.any(holds);
   }
 
   /// The field above the path that checks a site, an address or an app, and
@@ -834,6 +869,12 @@ class _RoutingOverviewState extends State<RoutingOverview> {
         : ruleName(rule, counts);
     final check = stop?.check;
     final tun = settings.xrayTunEnabled;
+    final namedOverlap = found?.named == null
+        ? null
+        : _overlaps(rules)[(
+            action: found!.named!.action,
+            rule: found.named!.rule,
+          )];
     // The check gives one answer with one tag: where the path stops.
     final lines = <Widget>[
       if (found?.app case final app? when !tun)
@@ -844,6 +885,13 @@ class _RoutingOverviewState extends State<RoutingOverview> {
           style: subtle,
         ),
       if (found != null) ?_answer(context, found, rules, name, subtle),
+      if (namedOverlap != null)
+        Text(
+          namedOverlap.never
+              ? l10n.checkNamedRuleOverridden
+              : l10n.checkNamedRulePartial,
+          style: subtle,
+        ),
       if (found != null && found.word && found.step == null)
         Text(l10n.checkAppTypeSite, style: subtle),
       // What may change the answer: the address checked next, lists not
@@ -944,23 +992,28 @@ class _RoutingOverviewState extends State<RoutingOverview> {
   ) {
     const key = Key('routing-check-result');
     // The tag sits in the line, so a long rule name runs on after it.
-    Widget stops(int step, Widget? tag, String rest, {bool uncertain = false}) =>
-        Text.rich(
-          key: key,
+    Widget stops(
+      int step,
+      Widget? tag,
+      String rest, {
+      bool uncertain = false,
+      String? lead,
+    }) => Text.rich(
+      key: key,
+      TextSpan(
+        children: [
           TextSpan(
-            children: [
-              TextSpan(
-                text:
-                    '${uncertain ? l10n.checkMayStopAt(step) : l10n.checkStopsAt(step)} ',
-              ),
-              if (tag != null) ...[
-                WidgetSpan(alignment: PlaceholderAlignment.middle, child: tag),
-                const TextSpan(text: ' '),
-              ],
-              TextSpan(text: rest),
-            ],
+            text:
+                '${lead ?? (uncertain ? l10n.checkMayStopAt(step) : l10n.checkStopsAt(step))} ',
           ),
-        );
+          if (tag != null) ...[
+            WidgetSpan(alignment: PlaceholderAlignment.middle, child: tag),
+            const TextSpan(text: ' '),
+          ],
+          TextSpan(text: rest),
+        ],
+      ),
+    );
     final text = _check.text.trim();
     final app = found.app;
     final tun = settings.xrayTunEnabled;
@@ -978,26 +1031,28 @@ class _RoutingOverviewState extends State<RoutingOverview> {
             );
     }
     if (found.named case final named?) {
+      // A word search finds a rule by name rather than simulating a specific
+      // host connection; earlier rules may still override some or all of it.
       return stops(
         3,
-        RuleOutcome(named.action),
-        '${l10n.checkBy(name(named.rule))}.',
+        _outcomeTag(named.action),
+        '${name(named.rule)}.',
+        lead: l10n.checkNamedRule(3),
       );
     }
     if (found.site case final stop?) {
       if (stop.step == 1) return stops(1, null, l10n.checkOutsideVpn);
       final hit = stop.check?.hit;
-      if (hit == null && _serverDecides) {
-        return stops(stop.step, _Chip(label: l10n.routingServerRules), '');
-      }
       final fallback = rules == null || rules.proxyFallback
           ? RuleAction.proxy
           : RuleAction.direct;
+      final action = hit?.action ?? fallback;
+      final providerHandled = _serverRouting && action == RuleAction.proxy;
       return stops(
         stop.step,
-        RuleOutcome(hit?.action ?? fallback),
+        _outcomeTag(action),
         hit == null
-            ? l10n.checkStopsNoRule
+            ? (providerHandled ? '' : l10n.checkStopsNoRule)
             : '${l10n.checkBy(name(hit.rule))}.',
         uncertain: stop.check?.uncertain ?? false,
       );

@@ -51,7 +51,7 @@ data class PathOverview(val groups: List<PathGroup>, val managed: List<PathList>
 /** routingCheck's answer for one typed text: the site [name] or [address] it is (neither when it is no site), whether the
  *  network routes keep it out of the VPN, where it goes and by which rule ([hit]), the rules the check cannot see, and a note. */
 data class PathCheck(val name: String?, val address: String?, val outsideVpn: Boolean, val action: PathAction?, val hit: Pair<PathAction, String>?,
-    val unchecked: List<String>, val note: String?, val also: List<Pair<PathAction, String>> = emptyList()) {
+    val unchecked: List<String>, val note: String?, val also: List<Pair<PathAction, String>> = emptyList(), val uncertain: Boolean = false) {
     val valid get() = name != null || address != null
 }
 
@@ -118,7 +118,8 @@ object RoutingExplain {
         return PathCheck(target?.text("name"), target?.text("address"), response.optBoolean("outsideVpn"), PathAction.of(response.opt("action")),
             hit?.let { value -> PathAction.of(value.opt("action"))?.let { it to value.getString("rule") } },
             response.optJSONArray("unchecked")?.strings() ?: emptyList(), response.text("note"),
-            response.optJSONArray("alsoMatch")?.objects()?.mapNotNull { value -> PathAction.of(value.opt("action"))?.let { it to value.getString("rule") } } ?: emptyList())
+            response.optJSONArray("alsoMatch")?.objects()?.mapNotNull { value -> PathAction.of(value.opt("action"))?.let { it to value.getString("rule") } } ?: emptyList(),
+            response.optBoolean("uncertain"))
     }
 
     /** Reads a routingDescribe response. */
@@ -176,10 +177,23 @@ object RoutingExplain {
         put("files", files); put("target", target)
         if (routes != null) put("routes", routes)
     }
-    /** The network routes the check applies: none outside System VPN, where they do not apply. */
-    fun routes(settings: JSONObject): JSONObject? = if (!settings.optBoolean("xrayTunEnabled", true)) null else
-        obj("included" to JSONArray(settings.strings("includedRoutes")), "excluded" to JSONArray(settings.strings("excludedRoutes")),
-            "includeAll" to settings.optBoolean("includeAllNetworks"))
+    // Effective tunnel routes mirror Settings.Cidr.routes: discovery multicast and loopback
+    // stay outside the VPN, while custom include lists always carry tunnel DNS and FakeDNS pools.
+    private val androidDiscovery = listOf("224.0.0.0/4", "255.255.255.255/32", "ff00::/8", "127.0.0.0/8", "::1/128")
+    private val androidRequiredV4 = listOf("198.51.100.252/30", "198.18.0.0/15")
+    private val androidRequiredV6 = listOf("fdfe:dcba:9876::/126", "fc00::/18")
+
+    /** The effective network routes the check applies: none outside System VPN, where they do not apply. */
+    fun routes(settings: JSONObject): JSONObject? {
+        if (!settings.optBoolean("xrayTunEnabled", true)) return null
+        val includeAll = settings.optBoolean("includeAllNetworks")
+        val configured = settings.strings("includedRoutes")
+        val routesIPv6 = configured.any { ':' in it }
+        val included = if (includeAll) listOf("0.0.0.0/0", "::/0")
+            else (configured + androidRequiredV4 + if (routesIPv6) androidRequiredV6 else emptyList()).distinct()
+        val excluded = (settings.strings("excludedRoutes") + androidDiscovery).distinct()
+        return obj("included" to JSONArray(included), "excluded" to JSONArray(excluded), "includeAll" to includeAll)
+    }
 
     // The last overviews, by request: a tab switch or a return from an editor reads the same profile and files again.
     private val overviews = object : LinkedHashMap<String, PathOverview?>(16, 0.75f, true) {

@@ -963,7 +963,7 @@ void main() {
         expect(find.byKey(const Key('routing-viewing')), findsOneWidget);
         await tester.tap(find.byKey(const Key('routing-use-profile')));
         await tester.pumpAndSettle();
-        expect(control.routingActions, ['enable:old:true', 'assign:group:old']);
+        expect(control.routingActions, ['assign:group:old:enable']);
 
         await tester.tap(find.byKey(const Key('routing-view-current')));
         await tester.pumpAndSettle();

@@ -270,6 +270,25 @@ struct SubscriptionChecks {
       try expect((reloaded.snapshot() as NSDictionary).isEqual(original), "unknown deletion changed routing")
     }
 
+    try check("enabling and assigning a routing profile runs in one atomic save") {
+      let routeDirectory = directory.appendingPathComponent("routing-enable-assign")
+      let routes = try RoutingStore(directory: routeDirectory)
+      let content = #"{"Name":"Disabled fixture","RemoteDNSType":"DoU","RemoteDNSIP":"1.1.1.1","DomesticDNSType":"DoU","DomesticDNSIP":"8.8.8.8"}"#
+      let imported = try routes.importContent(content, selectedSubscriptionID: nil)
+      let id = (imported["profiles"] as! [[String: Any]]).first!["id"] as! String
+      _ = try routes.setEnabled(id: id, enabled: false)
+      do {
+        _ = try routes.assign(subscriptionID: "sub", profileID: "missing", enable: true)
+        throw Failure(message: "assigning an unknown profile succeeded")
+      } catch RoutingStoreError.notFound { }
+      let stillOff = (routes.snapshot()["profiles"] as! [[String: Any]]).first { $0["id"] as? String == id }!
+      try expect(stillOff["enabled"] as? Bool == false, "failed atomic assign changed enabled state")
+      let assigned = try routes.assign(subscriptionID: "sub", profileID: id, enable: true)
+      let turnedOn = (assigned["profiles"] as! [[String: Any]]).first { $0["id"] as? String == id }!
+      try expect(turnedOn["enabled"] as? Bool == true, "atomic assign did not enable the profile")
+      try expect((assigned["assignments"] as? [String: String])?["sub"] == id, "atomic assign did not assign the profile")
+    }
+
     try check("plaintext subscription accepts companion metadata") {
       let nodes = try store.parseImport(Data(feed.utf8)).nodes
       try expect(nodes.map(\.protocolName) == ["VLESS", "Hysteria2"], "mixed feed node count/protocols")

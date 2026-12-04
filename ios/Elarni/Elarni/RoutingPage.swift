@@ -41,6 +41,8 @@ struct RoutingView: View {
   private var viewing: Bool { subscription != nil && shown != nil && shown?.id != assignedID }
   private var active: RoutingProfile? { shown?.enabled == true ? shown : nil }
   private var serverCarriesUdp: Bool { model.selected?.protocolName.uppercased() != "HTTP" }
+  /// Full Xray configurations delegate Proxy outcomes into the provider's own routing graph.
+  private var serverRouting: Bool { model.selected?.format == "xrayProfile" }
   private var overviewKey: RoutingExplainCache.OverviewKey? {
     active.map { .init(profile: $0.json, files: $0.explainFiles, udp: serverCarriesUdp) }
   }
@@ -149,9 +151,19 @@ struct RoutingView: View {
     }
   }
 
+  @ViewBuilder private func outcomeTag(_ action: RuleAction) -> some View {
+    if serverRouting && action == .proxy {
+      RoutingPill(text: String(localized: "By the server configuration’s rules"),
+                  colors: (background: AppPalette.field, foreground: AppPalette.text))
+    } else {
+      RuleTag(action: action)
+    }
+  }
+
   @ViewBuilder private func answerLine(_ check: CheckState) -> some View {
     switch check.outcome {
-    case .named(let hit)?: stops(2, tag: hit.action, String(localized: "by \(ruleName(hit.rule))") + ".")
+    case .named(let hit)?:
+      stops(2, tag: hit.action, ruleName(hit.rule) + ".", lead: String(localized: "Matching rule in step \(2):"))
     case .nothingNamed(let word)?: Text("No rule has “\(word)” in its name.").font(.subheadline).accessibilityIdentifier("routing.check.answer")
     case .site(let data)?:
       if data.target == nil {
@@ -159,19 +171,23 @@ struct RoutingView: View {
       } else if data.outsideVpn {
         stops(1, tag: nil, String(localized: "this address does not go into the VPN."))
       } else if let hit = data.hit {
-        stops(2, tag: hit.action, String(localized: "by \(ruleName(hit.rule))") + ".")
+        stops(2, tag: hit.action, String(localized: "by \(ruleName(hit.rule))") + ".", uncertain: data.uncertain)
       } else {
-        stops(3, tag: data.action ?? fallback, String(localized: "no rule takes it."))
+        let action = data.action ?? fallback
+        let providerHandled = serverRouting && action == .proxy
+        stops(3, tag: action, providerHandled ? "" : String(localized: "no rule takes it."), uncertain: data.uncertain)
       }
     case nil: Text("Unavailable").font(.subheadline).foregroundStyle(AppPalette.secondary).accessibilityIdentifier("routing.check.answer")
     }
   }
 
-  private func stops(_ step: Int, tag: RuleAction?, _ rest: String) -> some View {
+  private func stops(_ step: Int, tag: RuleAction?, _ rest: String, uncertain: Bool = false, lead: String? = nil) -> some View {
     FlowLayout(spacing: 5, lineSpacing: 4) {
-      Text("Stops at step \(step):")
-      if let tag { RuleTag(action: tag) }
-      Text(rest)
+      if let lead { Text(lead) }
+      else if uncertain { Text("May stop at step \(step):") }
+      else { Text("Stops at step \(step):") }
+      if let tag { outcomeTag(tag) }
+      if !rest.isEmpty { Text(rest) }
     }
     .font(.subheadline)
     .accessibilityElement(children: .combine)
@@ -181,6 +197,11 @@ struct RoutingView: View {
   /// What may change the answer: the address checked next, and lists not read.
   private func notes(_ check: CheckState) -> [String] {
     switch check.outcome {
+    case .named(let hit)?:
+      if let overlap = rules?.overlap(hit.action, hit.rule) {
+        return [overlap.never ? String(localized: "Earlier rules take all of it.") : String(localized: "Earlier rules take some of it.")]
+      }
+      return []
     case .nothingNamed?: return [String(localized: "Type a site to see where it goes.")]
     case .site(let data)?:
       var lines: [String] = []
@@ -493,7 +514,7 @@ struct RoutingView: View {
   private var otherStep: some View {
     RoutingStep(number: 3, title: String(localized: "Everything else"), stop: stopStep == 3, dim: stopStep != nil && stopStep != 3,
                 identifier: "routing.step.other") {
-      RuleTag(action: fallback)
+      outcomeTag(fallback)
     } content: {
       EmptyView()
     }

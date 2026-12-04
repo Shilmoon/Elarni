@@ -474,6 +474,7 @@ private fun RoutingDraft.fallbackTo(proxy: Boolean) = flag("GlobalProxy", proxy)
                     val action = check.hit?.first ?: check.action ?: if (proxyFallback) PathAction.Proxy else PathAction.Direct
                     FlowRow(Modifier.testTag("routing-editor-check-result").semantics(mergeDescendants = true) {}, horizontalArrangement = Arrangement.spacedBy(6.dp),
                         verticalArrangement = Arrangement.spacedBy(4.dp), itemVerticalAlignment = Alignment.CenterVertically) {
+                        if (check.uncertain) Text(tr(R.string.check_may_be), style = MaterialTheme.typography.bodyMedium)
                         Outcome(action)
                         Text(check.hit?.let { tr(R.string.check_by, nameOf(it.second)) } ?: tr(R.string.check_no_rule), style = MaterialTheme.typography.bodyMedium)
                     }

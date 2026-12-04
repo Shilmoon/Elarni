@@ -4515,6 +4515,20 @@ class AppLocalizationsEn extends AppLocalizations {
   }
 
   @override
+  String get checkMayBe => 'May be';
+
+  @override
+  String checkNamedRule(int step) {
+    return 'Matching rule in step $step:';
+  }
+
+  @override
+  String get checkNamedRuleOverridden => 'Earlier rules take all of it.';
+
+  @override
+  String get checkNamedRulePartial => 'Earlier rules take some of it.';
+
+  @override
   String routingOutside(String name) {
     return 'Not $name';
   }

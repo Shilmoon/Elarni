@@ -2749,6 +2749,17 @@
       }
     }
   },
+  "checkMayBe": "May be",
+  "checkNamedRule": "Matching rule in step {step}:",
+  "@checkNamedRule": {
+    "placeholders": {
+      "step": {
+        "type": "int"
+      }
+    }
+  },
+  "checkNamedRuleOverridden": "Earlier rules take all of it.",
+  "checkNamedRulePartial": "Earlier rules take some of it.",
   "routingOutside": "Not {name}",
   "@routingOutside": {
     "placeholders": {

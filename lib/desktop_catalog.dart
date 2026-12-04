@@ -811,7 +811,14 @@ final class DesktopCatalog {
     final stream = catalogMap(outbound['streamSettings'] ?? {});
     final wireguard = {'wireguard', 'amneziawg'}.contains(protocol);
     final quic = {'tuic', 'shadowquic'}.contains(protocol);
+    final routing = catalogMap(catalogMap(node['config'])['routing'] ?? {});
+    final hasRules = catalogList(routing['rules']).isNotEmpty;
     return {
+      'serverRouting':
+          hasRules ||
+          outbounds.length > 1 ||
+          protocol == 'freedom' ||
+          protocol == 'blackhole',
       'protocol': outbounds.length > 1
           ? 'Xray profile'
           : const {

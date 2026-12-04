@@ -4596,6 +4596,22 @@ class AppLocalizationsRu extends AppLocalizations {
   }
 
   @override
+  String get checkMayBe => 'Возможно:';
+
+  @override
+  String checkNamedRule(int step) {
+    return 'Подходящее правило на шаге $step:';
+  }
+
+  @override
+  String get checkNamedRuleOverridden =>
+      'Правила выше перехватывают его полностью.';
+
+  @override
+  String get checkNamedRulePartial =>
+      'Правила выше перехватывают часть адресов.';
+
+  @override
   String routingOutside(String name) {
     return 'Кроме: $name';
   }

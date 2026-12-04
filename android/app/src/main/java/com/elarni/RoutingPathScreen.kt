@@ -304,8 +304,13 @@ internal fun serverCarriesUdp(node: JSONObject) = node.mapObject("config").objec
     val apps = remember(settings) { PathApps.of(settings) }
     val node = catalog.nodeOrNull(catalog.selected)
     val udp = node?.let(::serverCarriesUdp) ?: true
-    // A server's own configuration with rules decides what no step above takes when no profile runs.
-    val serverRouting = (node?.mapObject("config")?.mapObject("routing")?.optJSONArray("rules")?.length() ?: 0) > 0
+    // A full Xray configuration with its own rules or multi-outbound/direct graph decides any
+    // connection delegated to Proxy (with or without a routing profile active).
+    val nodeConfig = node?.mapObject("config")
+    val nodeOutbounds = nodeConfig?.objects("outbounds").orEmpty()
+    val serverRouting = (nodeConfig?.mapObject("routing")?.optJSONArray("rules")?.length() ?: 0) > 0 ||
+        nodeOutbounds.size > 1 ||
+        nodeOutbounds.firstOrNull()?.string("protocol") in setOf("freedom", "blackhole")
     val shown = state.shown
     val active = state.active
     val profileText = remember(active) { active?.mapObject("profile")?.toString() }
@@ -366,7 +371,6 @@ internal fun serverCarriesUdp(node: JSONObject) = node.mapObject("config").objec
     val found = RoutingPathCheck.find(query, apps, ::label, named, checked?.takeIf { it.first == checkKey }?.second)
     val step = found?.step
     val marked = found?.marked
-    val serverDecides = serverRouting && active == null
     val fallback = if (overview == null || overview.proxyFallback) PathAction.Proxy else PathAction.Direct
     val servers = remember(catalog) { serverNames(catalog.targetServerList) }
     fun targetLabel(target: String) = when {
@@ -382,7 +386,7 @@ internal fun serverCarriesUdp(node: JSONObject) = node.mapObject("config").objec
     var picking by rememberSaveable { mutableStateOf(false) }
 
     LazyColumn(state = tabListState(), contentPadding = PaddingValues(top = 4.dp, bottom = 32.dp)) {
-        item(key = "check") { CheckField(query, { query = it }, found, overview, apps, ::label, { TargetTag(it) }, serverDecides, fallback) }
+        item(key = "check") { CheckField(query, { query = it }, found, overview, apps, ::label, { TargetTag(it) }, serverRouting, fallback) }
         item(key = "profile") {
             Column(Modifier.padding(bottom = 10.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 // New profile is in the toolbar while no profile is shown.
@@ -394,9 +398,8 @@ internal fun serverCarriesUdp(node: JSONObject) = node.mapObject("config").objec
                     if (state.viewing && shown != null) ViewingStrip(state, shown, busy, { view("") }) {
                         val id = shown.string("id")
                         val source = catalog.sourceFor(catalog.selected).string("id")
-                        // A turned-off profile would run for no one: using it turns it on.
-                        if (!shown.optBoolean("enabled", true)) activity.run("enableRouting", obj("id" to id, "value" to true)) { activity.run("assignRouting", obj("id" to source, "routeId" to id)) { view("") } }
-                        else activity.run("assignRouting", obj("id" to source, "routeId" to id)) { view("") }
+                        // A turned-off profile would run for no one: enable and assign atomically.
+                        activity.run("assignRouting", obj("id" to source, "routeId" to id, "enable" to !shown.optBoolean("enabled", true))) { view("") }
                     }
                 }
             }
@@ -433,7 +436,7 @@ internal fun serverCarriesUdp(node: JSONObject) = node.mapObject("config").objec
         }
         item(key = "other") {
             PathStep(4, tr(R.string.routing_step_other), "routing-step-other", stop = step == 4, dim = step != null && step != 4, trailing = {
-                if (serverDecides) PathTag(tr(R.string.routing_server_rules), MaterialTheme.colorScheme.surfaceContainerHighest to MaterialTheme.colorScheme.onSurface)
+                if (serverRouting && fallback == PathAction.Proxy) PathTag(tr(R.string.routing_server_rules), MaterialTheme.colorScheme.surfaceContainerHighest to MaterialTheme.colorScheme.onSurface)
                 else Outcome(fallback)
             })
         }
@@ -450,7 +453,7 @@ internal fun serverCarriesUdp(node: JSONObject) = node.mapObject("config").objec
 
 /** The field above the path that checks a site, an address or an app, and the one answer: where the path stops. */
 @Composable private fun CheckField(query: String, change: (String) -> Unit, found: PathFound?, overview: PathOverview?, apps: PathApps, label: (String) -> String,
-    targetTag: @Composable (String) -> Unit, serverDecides: Boolean, fallback: PathAction) {
+    targetTag: @Composable (String) -> Unit, serverRouting: Boolean, fallback: PathAction) {
     val scheme = MaterialTheme.colorScheme
     val hint = tr(R.string.routing_check_hint_apps)
     Column(Modifier.padding(start = 16.dp, end = 16.dp, bottom = 12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -464,16 +467,21 @@ internal fun serverCarriesUdp(node: JSONObject) = node.mapObject("config").objec
         val text = query.trim()
         val subtle = scheme.onSurfaceVariant
         @Composable fun Line(value: String) = Text(value, style = MaterialTheme.typography.bodySmall, color = subtle)
-        @Composable fun Stops(step: Int, tag: (@Composable () -> Unit)?, rest: String) =
+        @Composable fun OutcomeOrServer(action: PathAction) {
+            if (serverRouting && action == PathAction.Proxy) PathTag(tr(R.string.routing_server_rules), scheme.surfaceContainerHighest to scheme.onSurface)
+            else Outcome(action)
+        }
+        @Composable fun Stops(step: Int, tag: (@Composable () -> Unit)?, rest: String, uncertain: Boolean = false, lead: String? = null) =
             FlowRow(Modifier.testTag("routing-check-result").semantics(mergeDescendants = true) {}, horizontalArrangement = Arrangement.spacedBy(6.dp),
                 verticalArrangement = Arrangement.spacedBy(4.dp), itemVerticalAlignment = Alignment.CenterVertically) {
-                Text(tr(R.string.check_stops_at, step), style = MaterialTheme.typography.bodyMedium)
+                Text(lead ?: tr(if (uncertain) R.string.check_may_stop_at else R.string.check_stops_at, step), style = MaterialTheme.typography.bodyMedium)
                 tag?.invoke()
                 if (rest.isNotEmpty()) Text(rest, style = MaterialTheme.typography.bodyMedium)
             }
         @Composable fun Answer(value: String) = Text(value, Modifier.testTag("routing-check-result"), style = MaterialTheme.typography.bodyMedium)
         val name = { rule: String -> checkedName(rule, overview) }
         val app = found.app
+        val namedOverlap = found.named?.let { overview?.overlaps?.get(it.action to it.rule) }
         Column(Modifier.fillMaxWidth().testTag("routing-check-box").background(scheme.surfaceContainerLow, RoundedCornerShape(12.dp)).padding(horizontal = 12.dp, vertical = 9.dp),
             verticalArrangement = Arrangement.spacedBy(4.dp)) {
             if (app != null && !apps.tun) Line(tr(R.string.check_app_off, label(app), tr(R.string.system_vpn)))
@@ -482,17 +490,22 @@ internal fun serverCarriesUdp(node: JSONObject) = node.mapObject("config").objec
             when {
                 found.step == 2 -> if (app == null) Stops(2, { targetTag("direct") }, tr(R.string.check_not_listed_own, text))
                     else Stops(2, { targetTag(apps.target(app)) }, tr(R.string.check_app_listed, label(app)))
-                found.named != null -> Stops(3, { Outcome(found.named.action) }, tr(R.string.check_by, name(found.named.rule)) + ".")
+                found.named != null -> Stops(3, { OutcomeOrServer(found.named.action) }, name(found.named.rule) + ".", lead = tr(R.string.check_named_rule, 3))
                 site != null && found.siteStep == 1 -> Stops(1, null, tr(R.string.check_outside_vpn))
-                site != null && site.hit == null && serverDecides -> Stops(found.siteStep!!, { PathTag(tr(R.string.routing_server_rules), scheme.surfaceContainerHighest to scheme.onSurface) }, "")
-                site != null -> Stops(found.siteStep!!, { Outcome(site.hit?.first ?: site.action ?: fallback) },
-                    site.hit?.let { tr(R.string.check_by, name(it.second)) + "." } ?: tr(R.string.check_stops_no_rule))
+                site != null -> {
+                    val action = site.hit?.first ?: site.action ?: fallback
+                    val providerHandled = serverRouting && action == PathAction.Proxy
+                    Stops(found.siteStep!!, { OutcomeOrServer(action) },
+                        site.hit?.let { tr(R.string.check_by, name(it.second)) + "." } ?: if (providerHandled) "" else tr(R.string.check_stops_no_rule),
+                        uncertain = site.uncertain)
+                }
                 found.pending -> Line(tr(R.string.check_reading))
                 // A listed app outside System VPN is named in the line above.
                 app != null -> if (apps.tun) Answer(tr(R.string.check_app_follows, label(app)))
                 found.word -> Answer(if (apps.tun && apps.listed) tr(R.string.check_nothing_named, text) else tr(R.string.check_no_named_rules, text))
                 else -> Line(if (apps.listed) tr(R.string.check_invalid_apps) else tr(R.string.check_invalid))
             }
+            if (namedOverlap != null) Line(tr(if (namedOverlap.never) R.string.check_named_rule_overridden else R.string.check_named_rule_partial))
             if (found.word && found.step == null) Line(tr(R.string.check_app_type_site))
             // What may change the answer: the address checked next, lists not read yet, apps the rules never see.
             if (site != null) {

@@ -837,6 +837,11 @@
     <string name="excluded_routes">Excluded routes</string>
     <string name="routing_check_hint_apps">Check a site, an address or an app</string>
     <string name="check_stops_at">Stops at step %1$d:</string>
+    <string name="check_may_stop_at">May stop at step %1$d:</string>
+    <string name="check_may_be">May be</string>
+    <string name="check_named_rule">Matching rule in step %1$d:</string>
+    <string name="check_named_rule_overridden">Earlier rules take all of it.</string>
+    <string name="check_named_rule_partial">Earlier rules take some of it.</string>
     <string name="check_by">by %1$s</string>
     <string name="check_stops_no_rule">no rule takes it.</string>
     <string name="check_outside_vpn">this address does not go into the VPN.</string>
