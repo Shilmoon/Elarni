@@ -631,9 +631,9 @@ func (f *failover) reap(now time.Time) {
 		if i == f.active || member.failedAt.IsZero() {
 			continue
 		}
-		ended := member.health.CloseStalled(now.Add(-f.timings.stall), member.reason == "stalled")
+		ended := member.health.CloseStalledOlderThan(now, f.timings.stall, member.reason == "stalled")
 		if !member.ended && !member.doubted.IsZero() && now.Sub(member.doubted) >= f.timings.stall &&
-			member.health.View(time.Time{}).Heard.Before(member.doubted) {
+			!member.health.View(time.Time{}).Heard.After(member.doubted) {
 			member.ended = true
 			ended += f.open.CloseConnectionsThrough(member.tag)
 		}

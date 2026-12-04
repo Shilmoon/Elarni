@@ -215,7 +215,11 @@ func (w *UDPWriter) WriteMultiBuffer(mb buf.MultiBuffer) error {
 		var errTooLarge *quic.DatagramTooLargeError
 		if go_errors.As(err, &errTooLarge) {
 			msg.PacketID = uint16(rand.Intn(0xFFFF)) + 1
-			fMsgs := FragUDPMessage(msg, int(errTooLarge.MaxDatagramPayloadSize))
+			fMsgs, fragErr := FragUDPMessage(msg, int(errTooLarge.MaxDatagramPayloadSize))
+			if fragErr != nil {
+				buf.ReleaseMulti(mb[i:])
+				return fragErr
+			}
 			for _, fMsg := range fMsgs {
 				err := w.SendMessage(&fMsg)
 				if err != nil {

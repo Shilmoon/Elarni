@@ -7,7 +7,7 @@ use std::{
 
 use shadowquic_macros::{SDecode, SEncode};
 
-use super::{SDecode, SEncode};
+use super::{DecodeBudget, SDecode, SEncode};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 #[rustfmt::skip]
@@ -93,10 +93,15 @@ impl SEncode for VarVec {
 }
 #[async_trait::async_trait]
 impl SDecode for VarVec {
-    async fn decode<T: AsyncRead + Unpin + Send>(s: &mut T) -> Result<Self, SError> {
+    async fn decode_with_budget<T: AsyncRead + Unpin + Send>(
+        s: &mut T,
+        budget: &mut DecodeBudget,
+    ) -> Result<Self, SError> {
         let mut buf = [0u8; 1];
         s.read_exact(&mut buf).await?;
-        let mut buf2 = vec![0u8; buf[0] as usize];
+        let len = buf[0] as usize;
+        budget.take(len)?;
+        let mut buf2 = vec![0u8; len];
         s.read_exact(&mut buf2).await?;
         Ok(Self {
             len: buf[0],
@@ -280,7 +285,10 @@ macro_rules! gen_num_type_sdecode {
         $(
             #[async_trait::async_trait]
             impl SDecode for $t {
-                async fn decode<T: AsyncRead + Unpin + Send>(s: &mut T) -> Result<Self, SError> {
+                async fn decode_with_budget<T: AsyncRead + Unpin + Send>(
+                    s: &mut T,
+                    _budget: &mut DecodeBudget,
+                ) -> Result<Self, SError> {
                     let mut buf = [0u8; std::mem::size_of::<$t>()];
                     s.read_exact(&mut buf).await?;
                     let val = <$t>::from_be_bytes(buf);

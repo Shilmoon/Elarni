@@ -1,5 +1,6 @@
 use std::net::SocketAddr;
 use std::sync::Arc;
+use std::time::Duration;
 use tokio::net::TcpStream;
 
 use crate::config::{AuthUser, SocksServerCfg};
@@ -22,10 +23,42 @@ use socket2::{Domain, Protocol, Socket, Type};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::{TcpListener, UdpSocket};
 
+use tokio::sync::Semaphore;
 use tokio::sync::mpsc::{Receiver, Sender, channel};
-use tracing::{Instrument, error, info};
+use tracing::{Instrument, error, info, warn};
 
 use super::UdpSocksWrap;
+
+const SOCKS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+const SOCKS_MAX_INFLIGHT_HANDSHAKES: usize = 64;
+
+fn udp_associate_peer_filter(
+    stream_src_addr: Option<SocketAddr>,
+    bind_dst: &socks5::SocksAddr,
+) -> Result<(Option<std::net::IpAddr>, Option<u16>), SError> {
+    let client_ip = stream_src_addr.map(|addr| addr.ip().to_canonical());
+    let requested_ip = match bind_dst.addr {
+        AddrOrDomain::V4(ip) => {
+            let ip = std::net::IpAddr::V4(std::net::Ipv4Addr::from(ip));
+            (!ip.is_unspecified()).then_some(ip)
+        }
+        AddrOrDomain::V6(ip) => {
+            let ip = std::net::IpAddr::V6(std::net::Ipv6Addr::from(ip)).to_canonical();
+            (!ip.is_unspecified()).then_some(ip)
+        }
+        AddrOrDomain::Domain(_) => None,
+    };
+    if let (Some(client), Some(req_ip)) = (client_ip, requested_ip)
+        && client != req_ip
+    {
+        return Err(SError::SocksError(format!(
+            "UDP ASSOCIATE client IP mismatch: control={client}, requested={req_ip}"
+        )));
+    }
+    let expected_ip = client_ip.or(requested_ip);
+    let expected_port = (bind_dst.port != 0).then_some(bind_dst.port);
+    Ok((expected_ip, expected_port))
+}
 
 pub struct SocksServer {
     pub cfg: SocksServerCfg,
@@ -77,10 +110,12 @@ impl SocksServer {
                 user_context,
             })),
             SOCKS5_CMD_UDP_ASSOCIATE => {
-                let socket = Arc::new(socket.unwrap());
+                let socket = Arc::new(socket.ok_or(SError::ProtocolViolation)?);
+                let (expected_ip, expected_port) = udp_associate_peer_filter(src_addr, &req.dst)?;
+                let wrap = UdpSocksWrap::for_client(socket, expected_ip, expected_port);
                 let session = UdpSession::<AnyUdpRecv, AnyUdpSend> {
-                    recv: Box::new(UdpSocksWrap(socket.clone(), Default::default())),
-                    send: Arc::new(UdpSocksWrap(socket, Default::default())),
+                    recv: Box::new(wrap.clone()),
+                    send: Arc::new(wrap),
                     stream: Some(Box::new(s)),
                     bind_addr: req.dst.clone(),
                     dst: req.dst,
@@ -251,11 +286,14 @@ async fn handle_tcp(
     stream: TcpStream,
     sender: Sender<ProxyRequest>,
 ) -> SResult<()> {
-    let local_addr = to_ipv4_mapped(stream.local_addr().unwrap());
+    let local_addr = to_ipv4_mapped(stream.local_addr()?);
 
-    let (s, req, socket, username) = handle_socks(users, stream, local_addr)
-        .in_current_span()
-        .await?;
+    let (s, req, socket, username) = tokio::time::timeout(
+        SOCKS_HANDSHAKE_TIMEOUT,
+        handle_socks(users, stream, local_addr).in_current_span(),
+    )
+    .await
+    .map_err(|_| SError::SocksError("socks handshake timed out".into()))??;
     let stream_src_addr = s.peer_addr().ok().map(to_ipv4_mapped);
     let user_context = UserContext {
         stats: Some(StatsContext {
@@ -277,11 +315,14 @@ async fn handle_tcp(
         }
         SOCKS5_CMD_UDP_ASSOCIATE => {
             info!(event = "socks:udp_associate_request_accepted", bind_dst = %req.dst, "udp associate request accepted");
-            let socket = Arc::new(socket.unwrap());
+            let socket = Arc::new(socket.ok_or(SError::ProtocolViolation)?);
+            let (expected_ip, expected_port) =
+                udp_associate_peer_filter(stream_src_addr, &req.dst)?;
+            let wrap = UdpSocksWrap::for_client(socket, expected_ip, expected_port);
             ProxyRequest::Udp(
                 UdpSession::<AnyUdpRecv, AnyUdpSend> {
-                    recv: Box::new(UdpSocksWrap(socket.clone(), Default::default())),
-                    send: Arc::new(UdpSocksWrap(socket, Default::default())),
+                    recv: Box::new(wrap.clone()),
+                    send: Arc::new(wrap),
                     stream: Some(Box::new(s)),
                     bind_addr: req.dst.clone(),
                     dst: req.dst, // rewrite later
@@ -347,16 +388,29 @@ impl Inbound for SocksServer {
         let req_send = self.request_sender.clone();
         let users = Arc::new(self.cfg.users.clone());
         let tag = self.cfg.tag.clone();
+        let handshake_sem = Arc::new(Semaphore::new(SOCKS_MAX_INFLIGHT_HANDSHAKES));
         let fut = async move {
             loop {
-                let (stream, addr) = match listener.accept().await {
-                    Ok(connection) => connection,
-                    Err(error) => {
-                        error!(event = "socks:connection_accept_failed", %error, "failed to accept socks connection");
-                        // Avoid spinning when resource exhaustion prevents accepting.
-                        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-                        continue;
+                let (stream, addr) = tokio::select! {
+                    biased;
+                    _ = req_send.closed() => break,
+                    accepted = listener.accept() => match accepted {
+                        Ok(connection) => connection,
+                        Err(error) => {
+                            error!(event = "socks:connection_accept_failed", %error, "failed to accept socks connection");
+                            // Avoid spinning when resource exhaustion prevents accepting.
+                            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                            continue;
+                        }
                     }
+                };
+                let Ok(permit) = handshake_sem.clone().try_acquire_owned() else {
+                    warn!(
+                        event = "socks:handshake_limit_reached",
+                        %addr,
+                        "dropping socks connection: too many concurrent handshakes"
+                    );
+                    continue;
                 };
                 let req_id = fetch_add_req_cnt();
                 let span = tracing::info_span!("inbound",
@@ -385,6 +439,7 @@ impl Inbound for SocksServer {
                 let req_send = req_send.clone();
                 tokio::spawn(
                     async move {
+                        let _permit = permit;
                         REQ_ID
                             .scope(req_id, handle_tcp(users, stream, req_send))
                             .await
@@ -402,5 +457,113 @@ impl Inbound for SocksServer {
         tokio::spawn(fut.in_current_span());
 
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::UdpRecv;
+    use crate::msgs::socks5::{SocksAddr, UdpReqHeader};
+    use std::net::{IpAddr, Ipv4Addr};
+
+    #[test]
+    fn udp_associate_peer_filter_enforces_client_ip() {
+        let control: SocketAddr = "127.0.0.1:40000".parse().unwrap();
+        let mismatched = SocksAddr {
+            addr: AddrOrDomain::V4([10, 0, 0, 2]),
+            port: 5000,
+        };
+        assert!(udp_associate_peer_filter(Some(control), &mismatched).is_err());
+
+        let matching = SocksAddr {
+            addr: AddrOrDomain::V4([127, 0, 0, 1]),
+            port: 5000,
+        };
+        assert_eq!(
+            udp_associate_peer_filter(Some(control), &matching).unwrap(),
+            (Some(IpAddr::V4(Ipv4Addr::LOCALHOST)), Some(5000))
+        );
+
+        let unspecified = SocksAddr {
+            addr: AddrOrDomain::V4([0, 0, 0, 0]),
+            port: 0,
+        };
+        assert_eq!(
+            udp_associate_peer_filter(Some(control), &unspecified).unwrap(),
+            (Some(IpAddr::V4(Ipv4Addr::LOCALHOST)), None)
+        );
+    }
+
+    #[tokio::test]
+    async fn udp_socks_wrap_drops_unauthorized_peer_and_accepts_expected_client() {
+        let relay = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let relay_addr = relay.local_addr().unwrap();
+
+        let authorized = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let authorized_addr = authorized.local_addr().unwrap();
+        let rogue = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+
+        let mut wrap = UdpSocksWrap::for_client(
+            relay,
+            Some(authorized_addr.ip()),
+            Some(authorized_addr.port()),
+        );
+
+        async fn make_pkt(payload: &[u8]) -> Vec<u8> {
+            let mut buf = Vec::new();
+            UdpReqHeader {
+                rsv: 0,
+                frag: 0,
+                dst: "1.1.1.1:53".parse().unwrap(),
+            }
+            .encode(&mut buf)
+            .await
+            .unwrap();
+            buf.extend_from_slice(payload);
+            buf
+        }
+
+        rogue
+            .send_to(&make_pkt(b"spoofed").await, relay_addr)
+            .await
+            .unwrap();
+        authorized
+            .send_to(&make_pkt(b"legit").await, relay_addr)
+            .await
+            .unwrap();
+
+        let (payload, dst) = tokio::time::timeout(Duration::from_secs(2), wrap.recv_from())
+            .await
+            .expect("recv_from timed out")
+            .unwrap();
+        assert_eq!(&payload[..], b"legit");
+        assert_eq!(dst, "1.1.1.1:53".parse().unwrap());
+    }
+
+    #[tokio::test]
+    async fn socks_server_accept_loop_exits_when_dropped() {
+        let server = SocksServer::new(SocksServerCfg {
+            tag: "test-socks".to_owned(),
+            default_outbound: None,
+            bind_addr: "127.0.0.1:0".parse().unwrap(),
+            users: vec![],
+        })
+        .await
+        .unwrap();
+        server.init().await.unwrap();
+        let bound = server.bound_addr.borrow().expect("bound addr published");
+        drop(server);
+
+        // Once dropped, `req_send.closed()` wakes the accept loop and drops the listener.
+        let mut closed = false;
+        for _ in 0..50 {
+            if TcpStream::connect(bound).await.is_err() {
+                closed = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(closed, "listener stayed open after SocksServer was dropped");
     }
 }

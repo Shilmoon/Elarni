@@ -188,12 +188,24 @@ func (c *Client) Process(ctx context.Context, link *transport.Link, _ internet.D
 	defer conn.Close()
 
 	request := &protocol.RequestHeader{Version: 5, Command: protocol.RequestCommandTCP, Address: target.Address, Port: target.Port, User: up.login}
+	var localUDP *net.UDPConn
+	var udpClientBind *xnet.Destination
 	if target.Network == xnet.Network_UDP {
 		request.Command = protocol.RequestCommandUDP
+		// Bind our loopback UDP socket BEFORE UDP ASSOCIATE and advertise its port over the
+		// authenticated control connection so another local process cannot claim the relay first.
+		localUDP, err = net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+		if err != nil {
+			return errors.New("failed to bind local UDP socket for ShadowQUIC").Base(err)
+		}
+		defer localUDP.Close()
+		bound := localUDP.LocalAddr().(*net.UDPAddr)
+		dest := xnet.UDPDestination(xnet.IPAddress(bound.IP), xnet.Port(bound.Port))
+		udpClientBind = &dest
 	}
 	p := c.policy.ForLevel(0)
 	_ = conn.SetDeadline(time.Now().Add(p.Timeouts.Handshake))
-	relay, err := socks.ClientHandshake(request, conn, conn)
+	relay, err := socks.ClientHandshakeWithUDPClient(request, conn, conn, udpClientBind)
 	if err != nil {
 		return errors.New("ShadowQUIC client refused the flow").Base(err)
 	}
@@ -218,12 +230,11 @@ func (c *Client) Process(ctx context.Context, link *transport.Link, _ internet.D
 	if request.Command == protocol.RequestCommandTCP {
 		reader, writer = buf.NewReader(conn), buf.NewWriter(conn)
 	} else {
-		// The client answers with the loopback port that takes this flow's datagrams.
-		datagrams, err := net.DialUDP("udp4", nil, &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: int(relay.Port)})
-		if err != nil {
-			return errors.New("failed to reach the ShadowQUIC client").Base(err)
+		// Reuse the pre-bound loopback socket locked to the ShadowQUIC relay's port.
+		datagrams := &boundLoopbackUDPConn{
+			UDPConn: localUDP,
+			peer:    &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: int(relay.Port)},
 		}
-		defer datagrams.Close()
 		// Elarni: the association lives as long as its control connection (SOCKS5), which the client closes
 		// when it ends: stopped for a lost interface, by Close or after its listener failed, or crashed. Its
 		// datagram socket is not told, so an idle flow would wait for its timeout. A client a change only
@@ -255,6 +266,35 @@ func (c *Client) Process(ctx context.Context, link *transport.Link, _ internet.D
 		return errors.New("connection ends").Base(err)
 	}
 	return nil
+}
+
+// boundLoopbackUDPConn adapts a pre-bound net.UDPConn to a single loopback peer so the
+// same local port announced in SOCKS5 UDP ASSOCIATE carries every datagram and rejects
+// datagrams from any other local port.
+type boundLoopbackUDPConn struct {
+	*net.UDPConn
+	peer *net.UDPAddr
+}
+
+func (c *boundLoopbackUDPConn) Read(b []byte) (int, error) {
+	for {
+		n, addr, err := c.UDPConn.ReadFromUDP(b)
+		if err != nil {
+			return 0, err
+		}
+		if addr == nil || !addr.IP.Equal(c.peer.IP) || addr.Port != c.peer.Port {
+			continue
+		}
+		return n, nil
+	}
+}
+
+func (c *boundLoopbackUDPConn) Write(b []byte) (int, error) {
+	return c.UDPConn.WriteToUDP(b, c.peer)
+}
+
+func (c *boundLoopbackUDPConn) RemoteAddr() net.Addr {
+	return c.peer
 }
 
 // count adds a flow's bytes to the outbound's traffic counters, when it has them.

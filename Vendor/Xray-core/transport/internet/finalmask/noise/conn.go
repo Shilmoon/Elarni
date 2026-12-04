@@ -12,6 +12,7 @@ import (
 	"github.com/xtls/xray-core/common"
 	"github.com/xtls/xray-core/common/crypto"
 	"github.com/xtls/xray-core/common/errors"
+	"github.com/xtls/xray-core/transport/internet/finalmask"
 )
 
 const asciiLetters = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ"
@@ -49,7 +50,22 @@ func NewConnServer(c *Config, raw net.PacketConn) (net.PacketConn, error) {
 func (c *noiseConn) buildPacket(item *Item) []byte {
 	if len(item.Segments) == 0 {
 		if item.RandMax > 0 {
-			buf := make([]byte, crypto.RandBetween(item.RandMin, item.RandMax))
+			minLen := item.RandMin
+			if minLen < 0 {
+				minLen = 0
+			}
+			maxLen := item.RandMax
+			if maxLen > finalmask.UDPSize {
+				maxLen = finalmask.UDPSize
+			}
+			if minLen > maxLen {
+				minLen = maxLen
+			}
+			n := crypto.RandBetween(minLen, maxLen)
+			if n <= 0 {
+				return nil
+			}
+			buf := make([]byte, n)
 			crypto.RandBytesBetween(buf, byte(item.RandRangeMin), byte(item.RandRangeMax))
 			return buf
 		}
@@ -79,7 +95,18 @@ func (c *noiseConn) buildSegment(seg *Segment) []byte {
 		common.Must2(rand.Read(b))
 		return b
 	default:
-		size := crypto.RandBetween(seg.MinSize, seg.MaxSize)
+		minSize := seg.MinSize
+		if minSize < 0 {
+			minSize = 0
+		}
+		maxSize := seg.MaxSize
+		if maxSize > finalmask.UDPSize {
+			maxSize = finalmask.UDPSize
+		}
+		if minSize > maxSize {
+			return nil
+		}
+		size := crypto.RandBetween(minSize, maxSize)
 		if size <= 0 {
 			return nil
 		}

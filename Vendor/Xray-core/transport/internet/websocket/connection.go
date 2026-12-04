@@ -3,6 +3,7 @@ package websocket
 import (
 	"io"
 	"net"
+	"sync"
 	"time"
 
 	"github.com/gorilla/websocket"
@@ -13,6 +14,8 @@ import (
 
 var _ buf.Writer = (*connection)(nil)
 
+const maxHeartbeatPeriodSeconds uint32 = 86400
+
 // connection is a wrapper for net.Conn over WebSocket connection.
 // remoteAddr is used to pass "virtual" remote IP addresses in X-Forwarded-For.
 // so we shouldn't directly read it form conn.
@@ -20,25 +23,36 @@ type connection struct {
 	conn       *websocket.Conn
 	reader     io.Reader
 	remoteAddr net.Addr
+	closeCh    chan struct{}
+	closeOnce  sync.Once
 }
 
 func NewConnection(conn *websocket.Conn, remoteAddr net.Addr, extraReader io.Reader, heartbeatPeriod uint32) *connection {
+	c := &connection{
+		conn:       conn,
+		remoteAddr: remoteAddr,
+		reader:     extraReader,
+		closeCh:    make(chan struct{}),
+	}
 	if heartbeatPeriod != 0 {
+		period := min(heartbeatPeriod, maxHeartbeatPeriodSeconds)
 		go func() {
+			ticker := time.NewTicker(time.Duration(period) * time.Second)
+			defer ticker.Stop()
 			for {
-				time.Sleep(time.Duration(heartbeatPeriod) * time.Second)
-				if err := conn.WriteControl(websocket.PingMessage, []byte{}, time.Time{}); err != nil {
-					break
+				select {
+				case <-c.closeCh:
+					return
+				case <-ticker.C:
+					if err := conn.WriteControl(websocket.PingMessage, []byte{}, time.Now().Add(5*time.Second)); err != nil {
+						return
+					}
 				}
 			}
 		}()
 	}
 
-	return &connection{
-		conn:       conn,
-		remoteAddr: remoteAddr,
-		reader:     extraReader,
-	}
+	return c
 }
 
 // Read implements net.Conn.Read()
@@ -93,6 +107,11 @@ func (c *connection) WriteMultiBuffer(mb buf.MultiBuffer) error {
 }
 
 func (c *connection) Close() error {
+	c.closeOnce.Do(func() {
+		if c.closeCh != nil {
+			close(c.closeCh)
+		}
+	})
 	var errs []interface{}
 	if err := c.conn.WriteControl(websocket.CloseMessage, websocket.FormatCloseMessage(websocket.CloseNormalClosure, ""), time.Now().Add(time.Second*5)); err != nil {
 		errs = append(errs, err)

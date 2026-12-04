@@ -67,6 +67,9 @@ func (h *Handler) Process(ctx context.Context, link *transport.Link, dialer inte
 	ob.CanSpliceCopy = 3
 
 	rec := h.server
+	if account, ok := rec.User.Account.(*vmess.MemoryAccount); ok && account.AuthenticatedLengthExperiment {
+		return errors.New("VMess AuthenticatedLength option is disabled due to AEAD nonce reuse")
+	}
 	var conn stat.Connection
 
 	err := retry.ExponentialBackoff(5, 200).OnContext(ctx, func() error {
@@ -116,7 +119,7 @@ func (h *Handler) Process(ctx context.Context, link *transport.Link, dialer inte
 	}
 
 	if account.AuthenticatedLengthExperiment {
-		request.Option.Set(protocol.RequestOptionAuthenticatedLength)
+		return errors.New("VMess AuthenticatedLength option is disabled due to AEAD nonce reuse")
 	}
 
 	input := link.Reader

@@ -128,7 +128,7 @@ func TestHealthReadsAGivenUpWaitWithItsLength(t *testing.T) {
 	}()
 	for range 20000 {
 		health.mu.Lock()
-		health.left(time.Now().Add(-time.Second).UnixNano())
+		health.left(healthNow() - int64(time.Second))
 		health.mu.Unlock()
 		if view := health.View(time.Time{}); !view.Left.IsZero() && view.LeftFor < time.Second {
 			close(stop)
@@ -327,4 +327,28 @@ func TestHealthClosesTheConnectionsThatStalled(t *testing.T) {
 		t.Fatal("not only the silent connection was closed")
 	}
 	_ = idle
+}
+
+func TestHealthMonotonicCloseStalledOlderThanAndViewCutoff(t *testing.T) {
+	health := &Health{}
+	stalled, stalledFar := watchedPipe(t, health)
+	fresh, freshFar := watchedPipe(t, health)
+
+	stalled.WriteCounter.Add(10)
+	time.Sleep(25 * time.Millisecond)
+	fresh.WriteCounter.Add(10)
+
+	// CloseStalledOlderThan computes monotonic cutoff without stripping the monotonic clock.
+	if closed := health.CloseStalledOlderThan(time.Now(), 15*time.Millisecond, false); closed != 1 {
+		t.Fatalf("CloseStalledOlderThan closed %d connections, want 1", closed)
+	}
+	if !ended(stalledFar) || ended(freshFar) {
+		t.Fatal("expected only the older stalled connection to be closed")
+	}
+
+	// Wall-only cutoff stripped via Round(0) still works consistently with View().
+	wallOnlyFuture := time.Now().Add(time.Second).Round(0)
+	if view := health.View(wallOnlyFuture); !view.Asked.IsZero() {
+		t.Fatalf("expected future wall-only cutoff to filter out wait, got %+v", view)
+	}
 }
