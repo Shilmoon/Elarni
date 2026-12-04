@@ -2,7 +2,6 @@ package main
 
 import (
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"github.com/vishvananda/netlink"
@@ -26,43 +25,39 @@ func watchLocalProxyPath() {
 // or the system resumed from sleep, until done closes. A burst of route notifications is read
 // once, after settle. The routes are read on the caller's thread.
 func watchProxyPath(done <-chan struct{}, settle time.Duration, moved func()) {
-	wake := make(chan struct{}, 1)
-	var resumed atomic.Bool
+	events := newPathEvents()
 	routes := make(chan netlink.RouteUpdate, 16)
-	subscribed := netlink.RouteSubscribe(routes, done) == nil
+	if netlink.RouteSubscribe(routes, done) != nil {
+		routes = nil
+		events.down.Store(1)
+	}
 	go func() {
-		// The only sender, so it may close.
-		defer close(wake)
-		notify := func() {
-			select {
-			case wake <- struct{}{}:
-			default:
-			}
-		}
 		sleep := newResumeClock(linuxSuspended)
 		ticker := time.NewTicker(time.Second)
 		defer ticker.Stop()
-		for read := 0; ; {
+		for {
 			select {
 			case <-done:
 				return
-			case _, open := <-routes:
+			case update, open := <-routes:
 				if !open {
 					// The subscription ended, with done or by itself: the routes are read by the clock.
-					routes, subscribed = nil, false
+					routes = nil
+					events.down.Store(1)
 					continue
 				}
-				notify()
+				events.record(linuxRouteLoss(update))
 			case <-ticker.C:
 				if sleep.resumed() {
-					resumed.Store(true)
-					notify()
-				} else if read++; !subscribed && read%10 == 0 {
-					notify()
+					events.resume()
 				}
 			}
 		}
 	}()
-	physical := func() [2]linuxRoute { return linuxPhysicalPath(0) }
-	watchSocketPath(wake, &resumed, physical(), settle, physical, moved)
+	physical := func() [2]linuxRoute {
+		path := linuxPhysicalPath(0)
+		events.publish(linuxPathScope(path))
+		return path
+	}
+	watchPath(events, done, physical(), settle, 10*time.Second, physical, moved)
 }
