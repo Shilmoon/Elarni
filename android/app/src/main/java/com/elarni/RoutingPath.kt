@@ -191,14 +191,33 @@ object RoutingExplain {
         if (tunnelOpen) tunnelKeepDiscovery else lockdown
 
     /** The effective network routes the check applies: none outside System VPN, where they do not apply. */
-    fun routes(settings: JSONObject, lockdown: Boolean = false): JSONObject? {
+    fun routes(
+        settings: JSONObject,
+        lockdown: Boolean = false,
+        resolve: (String) -> java.net.InetAddress = Settings::numericAddress,
+    ): JSONObject? {
         if (!settings.optBoolean("xrayTunEnabled", true)) return null
         val includeAll = settings.optBoolean("includeAllNetworks")
         val configured = settings.strings("includedRoutes")
-        val routesIPv6 = configured.any { ':' in it }
+        val baseIncluded = if (includeAll) listOf("0.0.0.0/0", "::/0") else configured
+        val userExcluded = settings.strings("excludedRoutes")
+        val parsedIncluded = baseIncluded.mapNotNull { runCatching { Cidr.parse(it, resolve) }.getOrNull() }
+        val parsedUserExcluded = userExcluded.mapNotNull { runCatching { Cidr.parse(it, resolve) }.getOrNull() }
+        // Mirror Cidr.routes: IPv6 required ranges join only when IPv6 traffic remains routed after exclusions.
+        val routesIPv6 = parsedIncluded.filter { it.width == 128 }.any { cidr ->
+            parsedUserExcluded.fold(listOf(cidr)) { acc, ex -> acc.flatMap { it.subtract(ex) } }.isNotEmpty()
+        }
+        val required = (androidRequiredV4 + if (routesIPv6) androidRequiredV6 else emptyList())
+            .map { Cidr.parse(it, resolve) }
         val included = if (includeAll) listOf("0.0.0.0/0", "::/0")
             else (configured + androidRequiredV4 + if (routesIPv6) androidRequiredV6 else emptyList()).distinct()
-        val excluded = (settings.strings("excludedRoutes") + androidLoopback + if (lockdown) emptyList() else androidDiscovery).distinct()
+        val rawExcluded = (userExcluded + androidLoopback + if (lockdown) emptyList() else androidDiscovery).distinct()
+        // Mirror Cidr.routes: exclusions cannot carve out required tunnel DNS or FakeDNS ranges.
+        val excluded = rawExcluded.flatMap { entry ->
+            val cidr = runCatching { Cidr.parse(entry, resolve) }.getOrNull() ?: return@flatMap listOf(entry)
+            val kept = required.fold(listOf(cidr)) { acc, needed -> acc.flatMap { it.subtract(needed) } }
+            if (kept.size == 1 && kept.single() == cidr) listOf(entry) else kept.map(Cidr::toString)
+        }.distinct()
         return obj("included" to JSONArray(included), "excluded" to JSONArray(excluded), "includeAll" to includeAll)
     }
 

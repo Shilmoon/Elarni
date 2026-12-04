@@ -1684,11 +1684,12 @@ class AndroidE2E {
             assertEquals("approval_expired", expectFailure { call("approveSource", obj("token" to token)) })
             assertEquals(listOf(second), snapshot().sources.map { it.getString("id") })
             // A background refresh that hits an approval warning records its wait without replacing an active pending import.
+            // Make `second` due now (resetDeviceID sets nextRefreshAt = now()) so `maintenance` runs while pendingImport is fresh.
             two.redirect = moved.url
+            call("resetDeviceID", obj("id" to second))
             val pendingImport = call("import", obj("text" to one.url)).getJSONObject("warning")
             val importToken = pendingImport.getString("token")
-            val dueTwo = snapshot().source(second).getDouble("nextRefreshAt") + 1
-            runBlocking { repo.maintenance(dueTwo, wait = true) }
+            runBlocking { repo.maintenance(now() + 1, wait = true) }
             assertEquals("pending import challenge stayed active", importToken, repo.state.value.approval?.string("token"))
             assertEquals("needsApproval", snapshot().source(second).string("status"))
             call("reject")

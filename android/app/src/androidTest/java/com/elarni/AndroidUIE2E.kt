@@ -869,14 +869,16 @@ class AndroidUIE2E {
                     }
                 }
             }
-            // One upstream port per server: a local import skips a server it already has, whatever its name.
-            val reserved = List(26) { java.net.ServerSocket(0, 1, java.net.InetAddress.getByName("127.0.0.1")) }
-            val upstreams = reserved.map { it.localPort }.also { reserved.forEach(java.net.ServerSocket::close) }
+            // Distinct loopback addresses so ProbeLanes (which intentionally caps concurrent probes to 2 per host/SNI)
+            // runs all 26 test servers in parallel; one port per server also keeps local import deduplication distinct.
+            val hosts = List(26) { index -> "127.0.0.${index + 1}" }
+            val reserved = hosts.map { host -> java.net.ServerSocket(0, 1, java.net.InetAddress.getByName(host)) }
+            val upstreams = hosts.zip(reserved.map { it.localPort }).also { reserved.forEach(java.net.ServerSocket::close) }
             Native.call("runXrayFromJson", obj("configJSON" to obj("log" to obj("loglevel" to "none"),
-                "inbounds" to JSONArray(upstreams.map { obj("listen" to "127.0.0.1", "port" to it, "protocol" to "socks", "settings" to obj("auth" to "noauth")) }),
+                "inbounds" to JSONArray(upstreams.map { (host, port) -> obj("listen" to host, "port" to port, "protocol" to "socks", "settings" to obj("auth" to "noauth")) }),
                 "outbounds" to JSONArray(listOf(obj("protocol" to "freedom")))).toString()))
             try {
-                call("import", obj("text" to upstreams.withIndex().joinToString("\n") { (index, port) -> "socks://127.0.0.1:$port#Germany%20Parallel%20$index" }))
+                call("import", obj("text" to upstreams.withIndex().joinToString("\n") { (index, target) -> "socks://${target.first}:${target.second}#Germany%20Parallel%20$index" }))
                 call("settings", obj("settings" to obj("probeMode" to "proxy", "probeURL" to "http://127.0.0.1:${origin.localPort}/parallel",
                     "probeExpectedStatus" to 200, "probeExpectedBody" to "elarniOK")))
                 val started = System.nanoTime()
@@ -1828,10 +1830,14 @@ class AndroidUIE2E {
             // cancelled update would cover Refresh at the foot of the page.
             ui.onNodeWithContentDescription("Dismiss").performClick()
             ui.waitUntil(3000) { ui.onAllNodesWithContentDescription("Dismiss").fetchSemanticsNodes().isEmpty() }
+            val beforeOpen = requests()
             click("Northwind")
+            // Opening a remote subscription's details page queries its live account info (?format=info); wait for it
+            // before baselining the Refresh request count.
+            ui.waitUntil(5000) { requests() == beforeOpen + 1 }
             before = requests()
             click("Refresh")
-            ui.waitUntil(5000) { ui.onAllNodes(strip).fetchSemanticsNodes().isNotEmpty() }
+            ui.waitUntil(5000) { ui.onAllNodes(strip).fetchSemanticsNodes().isNotEmpty() && requests() == before + 1 }
             ui.onNode(cancel).assertDoesNotExist()
             ui.onNode(hasText("Cancel") and hasClickAction() and hasAnyAncestor(strip)).performClick()
             ui.waitUntil(3000) { !repo.state.value.busy }

@@ -11,9 +11,10 @@ import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
@@ -102,8 +103,10 @@ class Repository(private val app: ElarniApplication) {
     val engine = Engine(app, assets)
     private var catalog = Catalog.empty()
     private var revision = 0L
-    /** Read outside the lock too ([installedApps]). */
+    /** Read outside the lock too ([installedApps], [MainActivity.connect]). */
     @Volatile private var storageFailure: String? = null
+    /** Current catalog storage error code, or null when loaded cleanly. */
+    val catalogError: String? get() = storageFailure
     /** The stored data failed to load, so the catalog in memory is a placeholder that must never replace it. */
     private var loadFailed = false
     /** The saved catalog cannot be read, which only a reset gets past: it is damaged, or its key is gone for good.
@@ -112,15 +115,29 @@ class Repository(private val app: ElarniApplication) {
     companion object {
         /** The codes a saved catalog that cannot be read fails with. */
         val unreadable = setOf("storage_corrupt", "storage_locked")
-        /** Whether a [running] tunnel is built again for Android's Block connections without VPN ([lockdown]), which blocks
-         *  every app a VPN leaves out: true when it came on over a tunnel that [splitsApps], false when it went off under one
-         *  whose app lists were dropped for it ([splitDropped]); null when the tunnel fits, as one without app lists always does. */
-        fun lockdownSwitch(running: Boolean, splitsApps: Boolean, splitDropped: Boolean, lockdown: Boolean): Boolean? = when {
+        /** Whether a [running] VPN tunnel is built again for Android's Block connections without VPN ([lockdown]), which
+         *  blocks every app a VPN leaves out and requires local discovery routes inside the tunnel: true when lockdown came
+         *  on over a tunnel that [splitsApps] or omitted local discovery (![keepDiscovery]), false when lockdown went off
+         *  under one whose app lists were dropped ([splitDropped]) or that kept local discovery ([keepDiscovery]); null when
+         *  the tunnel already matches. */
+        fun lockdownSwitch(running: Boolean, splitsApps: Boolean, splitDropped: Boolean, lockdown: Boolean, keepDiscovery: Boolean = lockdown): Boolean? = when {
             !running -> null
-            lockdown && splitsApps -> true
-            !lockdown && splitDropped -> false
+            lockdown && (splitsApps || !keepDiscovery) -> true
+            !lockdown && (splitDropped || keepDiscovery) -> false
             else -> null
         }
+        /** Whether a foreign VPN observed during a non-explicit service start counts as `vpn_revoked` for the loaded
+         *  [settings]: Local-Proxy mode (`xrayTunEnabled == false`) never claims Android's VPN slot and survives beside
+         *  another VPN. */
+        fun vpnTaken(foreignVpn: Boolean, settings: JSONObject): Boolean = foreignVpn && settings.optBoolean("xrayTunEnabled")
+        /** Whether [tick] enters the recovery/resume branch: automatic recovery, initial resume from `paused`, or an
+         *  in-progress wake-from-sleep resume episode whose first attempt failed while auto-reconnect/failover are off. */
+        fun shouldTickRecovery(intent: Boolean, sleeping: Boolean, wantsRecovery: Boolean, connection: String, wakeResuming: Boolean): Boolean =
+            intent && !sleeping && (wantsRecovery || connection == "paused" || wakeResuming)
+        /** Whether a terminal failure should finish [ElarniVpnService] so no foreground service and 2 s tick loop stay
+         *  running without a tunnel or recovery policy. */
+        fun shouldFinishAfterFailure(wantsRecovery: Boolean, engineRunning: Boolean, sleeping: Boolean = false): Boolean =
+            !wantsRecovery && !engineRunning && !sleeping
         /** What the state says once the tunnel was built again for lockdown turned [on] or off. Off, Only listed apps with none
          *  of its apps installed ([noListedAppInstalled]) says that, as [packagesChanged] does for that tunnel. */
         fun lockdownNotice(on: Boolean, noListedAppInstalled: Boolean) = when {
@@ -131,6 +148,19 @@ class Repository(private val app: ElarniApplication) {
         /** The codes [report] passes on that say something is back to normal: once the app has shown one, it is no longer the
          *  state's error ([clearError]); its recent issue stays. */
         val notices = setOf("per_app_lockdown_off")
+        /** Whether a completed lockdown tunnel rebuild should report a per-app lockdown notice: only when the
+         *  tunnel's per-app split state actually changed (not when only local-discovery routing toggled). */
+        fun shouldReportLockdownNotice(
+            on: Boolean,
+            hadSplitsApps: Boolean,
+            hadSplitDropped: Boolean,
+            nowSplitsApps: Boolean,
+            nowSplitDropped: Boolean,
+        ): Boolean = if (on) hadSplitsApps && nowSplitDropped else hadSplitDropped && nowSplitsApps
+        /** Whether [requestConnect] should clear an open approval: resource reviews ([isResourceApproval])
+         *  snapshot the pre-Connect catalog and check [revision], so Connect clears them cleanly; subscription
+         *  reviews rebase onto the current catalog in `approveSource` and stay open across Connect. */
+        fun clearsApprovalOnConnect(isResourceApproval: Boolean): Boolean = isResourceApproval
         /** Whether a subscription warning must keep an already displayed approval intact rather than replacing it:
          *  background refreshes record their own retry wait without evicting a pending import or active review. */
         fun preservesActiveApproval(manual: Boolean, hasActiveApproval: Boolean): Boolean = !manual && hasActiveApproval
@@ -163,6 +193,8 @@ class Repository(private val app: ElarniApplication) {
      *  it ([packagesChanged]). Recovery and failover restart that connection as it is, where a Connect refuses it; a Connect,
      *  a Disconnect, the VPN's end or a listed app installed again ends it. */
     private var withoutListedApp = false
+    /** The app paused the connection for sleep and is now retrying wake-from-sleep reconnect until it succeeds or exhausts. */
+    private var wakeResuming = false
     private var approval: Approval? = null
     /** Routes whose background refresh raised an approval, until when the other routes go first. A subscription's wait is stored
      *  with it ([Catalog.awaitApproval]). */
@@ -462,7 +494,7 @@ class Repository(private val app: ElarniApplication) {
     }
     fun beginConnectionRequest(): Long { stopRequested.set(false); return cancel() }
     fun isCurrentRequest(generation: Long) = generation == epoch.get() && !stopRequested.get()
-    fun requestStop() {
+    fun requestStop(owner: ElarniVpnService? = null, startId: Int? = null) {
         stopRequested.set(true)
         cancel()
         scope.launch {
@@ -471,14 +503,14 @@ class Repository(private val app: ElarniApplication) {
                 if (!stopRequested.get()) return@withLock
                 try {
                     automation.stop(); catalog.data.put("connectionIntent", false).put("automationEpisode", automation.episode())
-                    withoutListedApp = false
+                    withoutListedApp = false; wakeResuming = false
                     // Stop remains effective even when persistence becomes unavailable.
                     runCatching { persist(catalog) }.onFailure { if (it is Exception) report(it) }
                     state("disconnecting"); engine.stop(); approval = null
                     // Lockdown's notice speaks of the tunnel, which is gone; cleared before Disconnected is shown.
                     clearError("per_app_lockdown_on")
                     state("disconnected")
-                    engine.service?.finish()
+                    (engine.service ?: owner)?.finish(startId)
                 } catch (error: Exception) { state("failed"); report(error) }
             }
         }
@@ -492,10 +524,13 @@ class Repository(private val app: ElarniApplication) {
             if (catalog.settings.optBoolean("xrayTunEnabled") && VpnService.prepare(app) != null) throw AppFailure("vpn_consent_required")
             if (manual) automation.rearm(Automation.clock())
             stopRequested.set(false)
+            if (clearsApprovalOnConnect(isResourceApproval = approval?.command?.isNotEmpty() == true)) approval = null
             automation.intent = true
-            withoutListedApp = false
+            withoutListedApp = false; wakeResuming = false
             catalog.data.put("connectionIntent", true).put("automationEpisode", automation.episode())
-            // An approval built before Connect would undo it. Connect works without the save, as Stop does.
+            // Resource approvals snapshot the pre-Connect catalog and check revision; subscription approvals
+            // rebase onto catalog.copy() in approveSource so they stay open across Connect.
+            // Connect works without the save, as Stop does.
             runCatching { persist(catalog) }.onFailure { if (it is Exception) report(it) }; revision++; state("connecting")
             try { app.startForegroundService(Intent(app, ElarniVpnService::class.java).setAction(ElarniVpnService.CONNECT).putExtra(ElarniVpnService.GENERATION, generation)
                 .apply { if (boot) putExtra(ElarniVpnService.BOOT, true) }) }
@@ -508,29 +543,31 @@ class Repository(private val app: ElarniApplication) {
             // Enabling always-on is a newer system request than an earlier in-app Stop or revoke.
             if (requestedGeneration == null && alwaysOn) stopRequested.set(false)
             val generation = epoch.get()
-            // Stop is the newest request, so the start that carried it, perhaps a Disconnect, ends the service.
-            if (stopRequested.get()) { owner.finish(); return }
+            // Stop is the newest request; pass this start's ID so a newer Connect cannot be stopped by a stale start.
+            if (stopRequested.get()) { owner.finish(startId); return }
             if (requestedGeneration != null && requestedGeneration != generation) { owner.finish(startId); return }
             if (engine.service === owner && engine.running) { state("connected"); return }
             engine.attach(owner)
             syncTunnelState(tunnelOpen = owner.tunnelOpen, keepDiscovery = owner.keepDiscovery, lockdown = Build.VERSION.SDK_INT >= 29 && owner.readLockdown())
             try {
                 storageFailure?.let { if (alwaysOn && catalogUnavailable) blockedStart = "alwaysOn"; throw AppFailure(it) }
-                if (restart && !automation.intent && !alwaysOn) { owner.finish(); return }
+                if (restart && !automation.intent && !alwaysOn) { owner.finish(startId); return }
                 // Another app took the VPN while this process was gone: as after a revoke, this app no longer wants it.
-                if (taken) {
+                // Re-evaluated after ready.await() so Local-Proxy mode survives beside another VPN on cold START_STICKY restarts.
+                if (vpnTaken(taken, catalog.settings)) {
+                    wakeResuming = false
                     automation.stop(); catalog.data.put("connectionIntent", false)
-                    runCatching { persist(catalog) }; revision++; report(AppFailure("vpn_revoked")); state("disconnected"); owner.finish(); return
+                    runCatching { persist(catalog) }; revision++; report(AppFailure("vpn_revoked")); state("disconnected"); owner.finish(startId); return
                 }
                 if (catalog.selected.isEmpty()) throw AppFailure("no_selection")
                 if (alwaysOn) { automation.intent = true; catalog.data.put("connectionIntent", true); edits++ }
-                if (!automation.intent) { owner.finish(); return }
+                if (!automation.intent) { owner.finish(startId); return }
                 // A process the system killed while paused for sleep stays paused until the screen turns on.
                 if (restart && catalog.settings.optBoolean("disconnectOnSleep") && !app.getSystemService(android.os.PowerManager::class.java).isInteractive) {
-                    automation.sleeping = true; state("paused"); return
+                    automation.sleeping = true; wakeResuming = false; state("paused"); return
                 }
                 // This start replaces one that waited for the network.
-                waiting = null; startRetry.reset()
+                waiting = null; startRetry.reset(); wakeResuming = false
                 start(catalog, generation, requireListedApp = true)
                 started()
             } catch (error: Exception) { startFailed(owner, error, generation, startId, untilOnline) }
@@ -538,10 +575,11 @@ class Repository(private val app: ElarniApplication) {
     }
     /** The selected server's start worked. */
     private fun started() {
+        wakeResuming = false
         catalog.node(catalog.selected).put("lastSuccessAt", now()).put("lastSuccessRevision", catalog.node(catalog.selected).string("configurationRevision"))
         // Start wrote intent, assets and the success time; an approval built before them would undo them.
         // A save that fails must not undo a start that worked.
-        automation.healthy(Automation.clock()); runCatching { persist(catalog) }.onFailure { if (it is Exception) report(it) }; revision++; state("connected")
+        automation.healthy(Automation.clock()); runCatching { persist(catalog) }.onFailure { if (it is Exception) report(it) }; revision++; runCatching { retireAssets() }; state("connected")
     }
     /** A start by boot or always-on that waits for the network, in [owner]'s service, which stays in the foreground meanwhile.
      *  Stop finishes that service and a newer Connect starts in it; a Cancel elsewhere, such as an update's, leaves it waiting. */
@@ -602,7 +640,7 @@ class Repository(private val app: ElarniApplication) {
             runCatching { engine.stop() }
             if (BuildConfig.ELARNI_RECORDING) runCatching { engine.record(false) }
             val lockdown = Build.VERSION.SDK_INT >= 29 && owner.readLockdown()
-            engine.detach(owner); waiting = null; startRetry.reset(); withoutListedApp = false
+            engine.detach(owner); waiting = null; startRetry.reset(); withoutListedApp = false; wakeResuming = false
             syncTunnelState(tunnelOpen = false, keepDiscovery = false, lockdown = lockdown)
             if (revoked) {
                 automation.stop(); catalog.data.put("connectionIntent", false)
@@ -689,7 +727,7 @@ class Repository(private val app: ElarniApplication) {
         try {
             if (runtimeChanged) {
                 persist(before, candidate); journal = true
-                if (candidate.selected.isEmpty()) { state("connecting"); engine.stop(); candidate.data.put("connectionIntent", false); automation.stop() }
+                if (candidate.selected.isEmpty()) { state("connecting"); engine.stop(); candidate.data.put("connectionIntent", false) }
                 else if (decision != null) { start(candidate, generation, requireListedApp = requireListedApp, decision = decision, beforeStop = { state("connecting") }); started = true }
                 else { state("connecting"); start(candidate, generation, requireListedApp = requireListedApp); started = true }
             }
@@ -707,15 +745,15 @@ class Repository(private val app: ElarniApplication) {
             }
             mutable.update { value -> value.copy(pings = value.pings.filter { (id, result) -> current(id, result) }, exits = value.exits.filter { (id, result) -> current(id, result) }) }
             if (runtimeChanged) state(if (engine.running) "connected" else "disconnected")
-            // Removing the selected server stopped the engine; end its service and notification too.
-            if (runtimeChanged && candidate.selected.isEmpty()) engine.service?.finish()
+            // Removing the selected server stopped the engine; end automation intent and its service only after persist succeeds.
+            if (runtimeChanged && candidate.selected.isEmpty()) { automation.stop(); wakeResuming = false; engine.service?.finish() }
             if (release) {
                 engine.stop()
-                if (candidate.selected.isEmpty()) { automation.stop(); state("disconnected") }
+                if (candidate.selected.isEmpty()) { automation.stop(); wakeResuming = false; state("disconnected") }
                 engine.service?.finish()
             }
             if (intentEnds && automation.intent) {
-                automation.stop(); catalog.data.put("automationEpisode", automation.episode())
+                automation.stop(); wakeResuming = false; catalog.data.put("automationEpisode", automation.episode())
                 if (!engine.running) { state("disconnected"); engine.service?.finish() }
             }
             publish()
@@ -730,12 +768,16 @@ class Repository(private val app: ElarniApplication) {
                     runCatching { engine.stop(releaseTunnel = !wantsRecovery()) }
                     if (epoch.get() == generation && wasRunning) {
                         try { start(before, generation); state("connected") }
-                        catch (_: Exception) { state("failed") }
+                        catch (_: Exception) {
+                            state("failed")
+                            if (shouldFinishAfterFailure(wantsRecovery(), engine.running, automation.sleeping)) engine.service?.finish()
+                        }
                     }
                     // A bare Cancel publishes no state of its own; the tunnel is down.
                     else if (!stopRequested.get()) state("failed")
                 }
                 runCatching { persist(before) }.onFailure { storageFailure = "storage_unavailable" }
+                runCatching { retireAssets() }
             }
             throw error
         }
@@ -837,7 +879,7 @@ class Repository(private val app: ElarniApplication) {
                 catch (error: AppFailure) { throw if (error.code == "invalid_backup") AppFailure("backup_unsupported") else error }
             "diagnostics" -> return obj("text" to diagnostics().toString(2))
             "repair" -> {
-                stopRequested.set(true); cancel(); automation.stop()
+                stopRequested.set(true); cancel(); automation.stop(); wakeResuming = false
                 catalog.data.put("connectionIntent", false).put("automationEpisode", automation.episode())
                 engine.stop(); engine.service?.finish(); approval = null; state("disconnected"); persist(catalog)
                 return obj("repaired" to true)
@@ -1304,6 +1346,13 @@ class Repository(private val app: ElarniApplication) {
             publish()
         }
     }
+    /** Persists managed lists or asset revisions [start] wrote to [catalog] and retires superseded asset directories. */
+    private fun commitStartCatalog(editsBefore: Long) {
+        if (edits == editsBefore) return
+        runCatching { persist(catalog) }.onFailure { if (it is Exception) report(it) }
+        revision++
+        runCatching { retireAssets() }
+    }
     private enum class RestartOutcome { RESTARTED, DROPPED, CANCELLED, FAILED }
     /** Restarts the core on the current network; a Disconnect or Cancel meanwhile is no failure. Returns the outcome;
      *  failures are reported. A per-app server target that a refresh took fails the start before it stops the old core,
@@ -1311,15 +1360,23 @@ class Repository(private val app: ElarniApplication) {
      *  ([apply]), and no retry can succeed until the target changes ([keptAfter]). [decision]: as for [start]; a restart it
      *  drops is no failure either and leaves the running core's state and checks intact. */
     private fun restart(generation: Long, decision: PathDecision? = null): RestartOutcome {
+        val editsBefore = edits
         try {
             if (decision == null) state("connecting")
             start(catalog, generation, decision = decision, beforeStop = { if (decision != null) state("connecting") })
+            wakeResuming = false
+            commitStartCatalog(editsBefore)
             automation.healthy(Automation.clock()); state("connected"); return RestartOutcome.RESTARTED
         } catch (error: Exception) {
             if (dropped(error)) return RestartOutcome.DROPPED
             if (code(error) == "cancelled") return RestartOutcome.CANCELLED
             if (keptAfter(error)) state("connected")
-            else { state("failed"); automation.schedule(Automation.clock()) }
+            else {
+                state("failed")
+                val recovery = wantsRecovery()
+                if (recovery) automation.schedule(Automation.clock())
+                else if (shouldFinishAfterFailure(recovery, engine.running, automation.sleeping)) engine.service?.finish()
+            }
             report(error)
             return RestartOutcome.FAILED
         }
@@ -1331,7 +1388,7 @@ class Repository(private val app: ElarniApplication) {
      *  gone fails the start before the old core stops. A tunnel that no longer fits Block connections without VPN
      *  ([lockdownSwitch]) does not: lockdown blocks the apps it leaves out. */
     private fun keptAfter(error: Exception) = code(error) == "per_app_target_missing" && engine.running &&
-        engine.service?.let { lockdownSwitch(engine.running, it.splitsApps, it.splitDropped, it.readLockdown()) } == null
+        engine.service?.let { lockdownSwitch(engine.running && it.tunnelOpen, it.splitsApps, it.splitDropped, it.readLockdown(), it.keepDiscovery) } == null
     /** The lockdown reading and the catalog [revision] a tunnel rebuild for lockdown failed with ([lockdownSwitched]). */
     private var lockdownFailure: String? = null
     /** Follows Android's Block connections without VPN switched while connected, at the 2 s tick: on, it blocks every app the
@@ -1343,11 +1400,14 @@ class Repository(private val app: ElarniApplication) {
         val service = engine.service ?: return
         val lockdown = service.readLockdown()
         syncTunnelState(tunnelOpen = service.tunnelOpen, keepDiscovery = service.keepDiscovery, lockdown = Build.VERSION.SDK_INT >= 29 && lockdown)
-        val on = lockdownSwitch(engine.running, service.splitsApps, service.splitDropped, lockdown) ?: run { lockdownFailure = null; return }
+        val hadSplitsApps = service.splitsApps
+        val hadSplitDropped = service.splitDropped
+        val on = lockdownSwitch(engine.running && service.tunnelOpen, hadSplitsApps, hadSplitDropped, lockdown, service.keepDiscovery) ?: run { lockdownFailure = null; return }
         val attempt = "$lockdown:$revision"
         if (lockdownFailure == attempt) return
         lockdownFailure = attempt.takeIf { restart(generation) == RestartOutcome.FAILED }
-        if (lockdownFailure == null && engine.running && mutable.value.connection == "connected" && engine.service?.let { if (on) it.splitDropped else it.splitsApps } == true)
+        if (lockdownFailure == null && engine.running && mutable.value.connection == "connected" &&
+            engine.service?.let { shouldReportLockdownNotice(on, hadSplitsApps, hadSplitDropped, it.splitsApps, it.splitDropped) } == true)
             report(AppFailure(lockdownNotice(on, engine.noListedAppInstalled(catalog.settings))))
     }
     /** The user still wants the connection, and neither the screen pause nor a Disconnect holds it. */
@@ -1357,9 +1417,12 @@ class Repository(private val app: ElarniApplication) {
      *  A Disconnect or Cancel meanwhile is no failure, and the old core that still runs after a per-app target's server
      *  went stays Connected, as for [restart], as does the core a [decision] that a newer path dropped did not stop. */
     private fun restartInTunnel(generation: Long, decision: PathDecision? = null) {
+        val editsBefore = edits
         try {
             if (decision == null) state("connecting")
             start(catalog, generation, keepTunnel = true, decision = decision, beforeStop = { if (decision != null) state("connecting") })
+            wakeResuming = false
+            commitStartCatalog(editsBefore)
             automation.healthy(Automation.clock()); state("connected")
         } catch (error: Exception) {
             if (dropped(error)) return
@@ -1369,6 +1432,7 @@ class Repository(private val app: ElarniApplication) {
             if (!recovery) runCatching { engine.stop() }
             state("failed")
             if (recovery) automation.schedule(Automation.clock())
+            else if (shouldFinishAfterFailure(recovery, engine.running, automation.sleeping)) engine.service?.finish()
             report(error)
         }
     }
@@ -1376,9 +1440,17 @@ class Repository(private val app: ElarniApplication) {
         ready.await(); mutex.withLock {
             if (!catalog.settings.optBoolean("disconnectOnSleep")) return
             automation.sleeping = sleeping
-            if (sleeping && engine.running) { try { engine.stop() } finally { state("paused") } }
+            if (sleeping) {
+                val hadWake = wakeResuming
+                wakeResuming = false
+                if (engine.running) { try { engine.stop() } finally { state("paused") } }
+                else if (hadWake) state("paused")
+            }
             // A tunnel that a tile, boot or an external request started while the screen was off is already up.
-            if (!sleeping && automation.intent && !engine.running) { automation.rearm(Automation.clock()); automation.schedule(Automation.clock()) }
+            if (!sleeping && automation.intent && !engine.running) {
+                if (mutable.value.connection == "paused") wakeResuming = true
+                automation.rearm(Automation.clock()); automation.schedule(Automation.clock())
+            }
         }
     }
     suspend fun boot() {
@@ -1452,7 +1524,11 @@ class Repository(private val app: ElarniApplication) {
                     if (!wantsRecovery() && connectionWanted() && crashRestarts.allow(time)) {
                         runCatching { engine.stop(releaseTunnel = false) }
                         restartInTunnel(generation)
-                    } else try { engine.stop(releaseTunnel = !wantsRecovery()) } finally { state("failed") }
+                    } else {
+                        val recovery = wantsRecovery()
+                        try { engine.stop(releaseTunnel = !recovery) } finally { state("failed") }
+                        if (shouldFinishAfterFailure(recovery, engine.running, automation.sleeping)) engine.service?.finish()
+                    }
                 }
                 if (engine.running && mutable.value.connection == "connected") engine.coreNodes?.let { nodes ->
                     val core = runCatching { Automation.coreState(Native.call("readFailover"), nodes) }.getOrNull() ?: return@let
@@ -1472,8 +1548,9 @@ class Repository(private val app: ElarniApplication) {
                 if (engine.running && mutable.value.connection == "connected" && TransferCheck.targets.length() > 0)
                     transferCheck(time, start = !probed && automation.online && !coreSelects)
             }
-            if (automation.intent && !automation.sleeping && (wantsRecovery() || mutable.value.connection == "paused")) {
-                automation.unattended(time)
+            val recovery = wantsRecovery()
+            if (shouldTickRecovery(automation.intent, automation.sleeping, recovery, mutable.value.connection, wakeResuming)) {
+                if (recovery) automation.unattended(time)
                 val targets = config.objects("targets")
                 var healthy = engine.running
                 if (config.optBoolean("enabled") && engine.running && automation.online && !probed &&
@@ -1572,14 +1649,38 @@ class Repository(private val app: ElarniApplication) {
                         // older one); a newer path meanwhile drops it before the core stops. A core that is not running has
                         // nothing to keep.
                         val decision = PathDecision(watch, pathChecks.seen).takeIf { engine.running }
+                        val editsBefore = edits
                         try {
                             if (decision == null) state("connecting")
                             start(catalog, generation, requireListedApp = !withoutListedApp, decision = decision, beforeStop = { if (decision != null) state("connecting") })
+                            wakeResuming = false
+                            commitStartCatalog(editsBefore)
                             automation.healthy(Automation.clock()); state("connected")
                         } catch (error: Exception) {
-                            if (!dropped(error)) { check(generation); state("failed"); automation.schedule(Automation.clock()) }
+                            currentCoroutineContext().ensureActive()
+                            if (!dropped(error)) {
+                                check(generation)
+                                if (keptAfter(error)) {
+                                    wakeResuming = false
+                                    state("connected")
+                                    report(error)
+                                } else if (error is ResourceReview) {
+                                    wakeResuming = false
+                                    if (!engine.running) state("failed")
+                                    challengeResource(error, "prepareConnection", JSONObject())
+                                    if (shouldFinishAfterFailure(wantsRecovery(), engine.running, automation.sleeping)) engine.service?.finish()
+                                } else {
+                                    state("failed")
+                                    automation.schedule(Automation.clock())
+                                    if (automation.exhausted) report(error)
+                                }
+                            }
                         }
                     }
+                }
+                if (wakeResuming && !wantsRecovery() && automation.exhausted) {
+                    wakeResuming = false
+                    if (shouldFinishAfterFailure(wantsRecovery = false, engine.running, automation.sleeping)) engine.service?.finish()
                 }
             }
             // Publishing compares the whole catalog; the tick has only automation news to publish.
@@ -1588,7 +1689,10 @@ class Repository(private val app: ElarniApplication) {
                 automation.whitelist != mutable.value.whitelistMode) {
                 catalog.data.put("automationEpisode", episode); edits++; publish()
             }
-        } catch (error: Exception) { if (code(error) != "cancelled") report(error) }
+        } catch (error: Exception) {
+            currentCoroutineContext().ensureActive()
+            if (code(error) != "cancelled") report(error)
+        }
         finally { mutex.unlock() }
     }
     /** [id]'s 3x-ui account page (whether the account is enabled and online), asked live (D-4). Null when the provider has none
@@ -1660,7 +1764,10 @@ class Repository(private val app: ElarniApplication) {
             }
             if (catalog.settings.optBoolean("expiryReminders")) app.expiryNotification(catalog.sources)
             if (approval != null) app.approvalNotification()
-        } catch (error: Exception) { if (code(error) != "cancelled") report(error) }
+        } catch (error: Exception) {
+            currentCoroutineContext().ensureActive()
+            if (code(error) != "cancelled") report(error)
+        }
         finally { publish(); mutex.unlock() }
     }
 }

@@ -1,5 +1,7 @@
 package com.elarni
 
+import org.json.JSONArray
+import org.json.JSONObject
 import org.junit.Assert.*
 import org.junit.Test
 
@@ -27,5 +29,62 @@ class RemoteControlTest {
             assertTrue(key, Regex("[A-Za-z0-9_-]{22}").matches(key))
             assertEquals(16, java.util.Base64.getUrlDecoder().decode(key).size)
         }
+    }
+
+    @Test fun openConnectRequiresInternalTokenAndFallsBackToConfirm() {
+        val expected = RemoteControl.newKey()
+        assertTrue(isInternalConnect(expected, ACTION_OPEN_CONNECT, expected))
+        assertEquals(OpenConnectOutcome.CONNECT, openConnectOutcome(expected, ACTION_OPEN_CONNECT, expected))
+        assertFalse("Missing token from external app or pre-upgrade widget", isInternalConnect(expected, ACTION_OPEN_CONNECT, null))
+        assertEquals(OpenConnectOutcome.CONFIRM, openConnectOutcome(expected, ACTION_OPEN_CONNECT, null))
+        assertFalse("Empty token", isInternalConnect(expected, ACTION_OPEN_CONNECT, ""))
+        assertEquals(OpenConnectOutcome.CONFIRM, openConnectOutcome(expected, ACTION_OPEN_CONNECT, ""))
+        assertFalse("Wrong token", isInternalConnect(expected, ACTION_OPEN_CONNECT, RemoteControl.newKey()))
+        assertEquals(OpenConnectOutcome.CONFIRM, openConnectOutcome(expected, ACTION_OPEN_CONNECT, RemoteControl.newKey()))
+        assertFalse("Wrong action", isInternalConnect(expected, "android.intent.action.VIEW", expected))
+        assertEquals(OpenConnectOutcome.IGNORE, openConnectOutcome(expected, "android.intent.action.VIEW", expected))
+        assertFalse("Empty expected token", isInternalConnect("", ACTION_OPEN_CONNECT, expected))
+        assertEquals(OpenConnectOutcome.CONFIRM, openConnectOutcome("", ACTION_OPEN_CONNECT, expected))
+    }
+
+    @Test fun exportedViewLinksRequireExplicitClassification() {
+        for (link in listOf("elarni://connect", "elarni://open", "happ://connect/", "incy://open/")) {
+            assertEquals(link, ViewLinkAction.CONNECT, classifyViewLink(link, "disconnected"))
+        }
+        for (link in listOf("elarni://disconnect", "happ://close/", "incy://disconnect")) {
+            assertEquals(link, ViewLinkAction.DISCONNECT, classifyViewLink(link, "connected"))
+        }
+        assertEquals(ViewLinkAction.CONNECT, classifyViewLink("elarni://toggle", "disconnected"))
+        assertEquals(ViewLinkAction.CONNECT, classifyViewLink("elarni://toggle", "failed"))
+        for (activeState in listOf("connected", "connecting", "paused")) {
+            assertEquals(activeState, ViewLinkAction.DISCONNECT, classifyViewLink("elarni://toggle", activeState))
+        }
+        assertEquals(ViewLinkAction.STATUS, classifyViewLink("elarni://status", "disconnected"))
+        for (link in listOf("elarni://connect?unexpected=1", "elarni://connect#frag", "vless://uuid@example.com:443", "elarni://routing/off")) {
+            assertEquals(link, ViewLinkAction.IMPORT, classifyViewLink(link, "disconnected"))
+        }
+    }
+
+    @Test fun connectPreflightValidatesStorageAndSelectionBeforeVpnPrepare() {
+        val empty = Catalog(JSONObject().put("subscriptions", JSONArray()))
+        assertEquals("storage_locked", connectPreflightError("storage_locked", empty))
+        assertEquals("no_selection", connectPreflightError(null, empty))
+
+        val missingSelected = Catalog(JSONObject()
+            .put("selectedNodeId", "missing")
+            .put("subscriptions", JSONArray()))
+        assertEquals("no_selection", connectPreflightError(null, missingSelected))
+
+        val unsupported = Catalog(JSONObject()
+            .put("selectedNodeId", "n1")
+            .put("subscriptions", JSONArray().put(JSONObject().put("id", "s1").put("nodes", JSONArray()
+                .put(JSONObject().put("id", "n1").put("format", "unsupported"))))))
+        assertEquals("unsupported_profile", connectPreflightError(null, unsupported))
+
+        val valid = Catalog(JSONObject()
+            .put("selectedNodeId", "n1")
+            .put("subscriptions", JSONArray().put(JSONObject().put("id", "s1").put("nodes", JSONArray()
+                .put(JSONObject().put("id", "n1").put("format", "xrayProfile"))))))
+        assertNull(connectPreflightError(null, valid))
     }
 }

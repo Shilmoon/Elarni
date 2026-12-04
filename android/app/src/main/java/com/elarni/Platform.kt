@@ -23,6 +23,8 @@ import android.net.NetworkCapabilities
 import android.net.NetworkRequest
 import android.net.VpnService
 import android.os.Build
+import android.os.Handler
+import android.os.Looper
 import android.os.ParcelFileDescriptor
 import android.os.SystemClock
 import android.service.quicksettings.Tile
@@ -248,9 +250,8 @@ class ElarniVpnService : VpnService() {
     }
     private var monitor: Job? = null
     private var trafficMonitor: Job? = null
-    @Volatile private var finishing = false
-    @Volatile private var latestStartId = 0
-    private var foregroundStarted = false
+    private val mainHandler by lazy { Handler(Looper.getMainLooper()) }
+    private val lifecycle = ServiceFinishState()
     private val screen = object : BroadcastReceiver() {
         override fun onReceive(context: Context, intent: Intent) { app.repository.scope.launch { app.repository.screenChanged(intent.action == Intent.ACTION_SCREEN_OFF) } }
     }
@@ -277,21 +278,23 @@ class ElarniVpnService : VpnService() {
         app.watchService(true)
     }
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        latestStartId = startId; finishing = false
-        if (intent?.action == DISCONNECT) { app.repository.requestStop(); return START_NOT_STICKY }
+        lifecycle.onStart(startId)
+        if (intent?.action == DISCONNECT) { app.repository.requestStop(this@ElarniVpnService, startId); return START_NOT_STICKY }
         val vpn = app.repository.state.value.catalog.mapObject("settings").optBoolean("xrayTunEnabled", true)
         // Android starts an always-on VPN with this action, before establish(), while isAlwaysOn() still reads false.
         val alwaysOn = isAlwaysOn || intent?.action == VpnService.SERVICE_INTERFACE
         // prepare() silently moves a consented VPN to this app, so a start the user did not ask for, such as
         // the one after the system killed this process, must leave a VPN another app started meanwhile.
-        val taken = vpn && intent?.action != CONNECT && !alwaysOn && connectivity.allNetworks.any { network ->
+        // Repository.serviceStart re-evaluates xrayTunEnabled after the saved catalog finishes loading so
+        // Local-Proxy mode survives a cold START_STICKY restart beside another VPN.
+        val foreignVpn = intent?.action != CONNECT && !alwaysOn && connectivity.allNetworks.any { network ->
             connectivity.getNetworkCapabilities(network)?.let { it.hasTransport(NetworkCapabilities.TRANSPORT_VPN) && it.ownerUid != android.os.Process.myUid() } == true
         }
-        try { foreground(vpn && !taken && prepare(this) == null) }
+        try { foreground(vpn && !foreignVpn && prepare(this) == null) }
         catch (_: Exception) { app.repository.report(AppFailure("foreground_start_denied")); stopSelf(); return START_NOT_STICKY }
         val generation = intent?.takeIf { it.hasExtra(GENERATION) }?.getLongExtra(GENERATION, -1)
         val untilOnline = waitsForNetwork(intent?.action, restarted = intent == null, boot = intent?.getBooleanExtra(BOOT, false) == true, isAlwaysOn = isAlwaysOn)
-        app.repository.scope.launch { app.repository.serviceStart(this@ElarniVpnService, intent?.action != CONNECT, generation, startId, taken, alwaysOn, untilOnline) }
+        app.repository.scope.launch { app.repository.serviceStart(this@ElarniVpnService, intent?.action != CONNECT, generation, startId, foreignVpn, alwaysOn, untilOnline) }
         if (monitor == null) monitor = app.repository.scope.launch {
             var ticks = 0
             while (isActive) {
@@ -312,7 +315,7 @@ class ElarniVpnService : VpnService() {
         val notification = notification(app.repository.state.value.connection)
         if (Build.VERSION.SDK_INT >= 34) startForeground(1, notification, if (vpn) ServiceInfo.FOREGROUND_SERVICE_TYPE_SYSTEM_EXEMPTED else ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE)
         else startForeground(1, notification)
-        foregroundStarted = true
+        lifecycle.onForeground()
     }
     /** Whether the tunnel keeps an app out that per-app routing lists (or lets only the listed ones in); lockdown turned on
      *  meanwhile blocks the apps it leaves out until the tunnel is built again ([Repository.lockdownSwitch]). A list that
@@ -340,9 +343,9 @@ class ElarniVpnService : VpnService() {
         val lists = Catalog.tunnelApps(settings, packageName) { runCatching { packageManager.getApplicationInfo(it, 0).uid }.getOrNull() }
         var apps = lists.takeUnless { readLockdown() }
         var replacement = tunnel(settings, apps)
-        // Lockdown reads false until this app's VPN exists, and it blocks every app the lists leave out. Also built again for
-        // lists that leave none out: the tunnel lockdown takes keeps the local discovery route.
-        if (apps != null && readLockdown()) {
+        // Lockdown reads false until this app's VPN exists, and it blocks every app the lists leave out. Also built again when
+        // per-app lists are off or leave none out: the tunnel lockdown takes keeps the local discovery route.
+        if (needsLockdownRebuild(apps, replacement.keepDiscovery, readLockdown())) {
             apps = null; interfaces = interfaceNames()
             val split = replacement.descriptor
             replacement = try { tunnel(settings, null) } finally { runCatching { split.close() } }
@@ -420,12 +423,18 @@ class ElarniVpnService : VpnService() {
             .setOngoing(true).setOnlyAlertOnce(true).setCategory(Notification.CATEGORY_SERVICE).setContentIntent(app.openApp())
             .addAction(Notification.Action.Builder(null, tr(R.string.disconnect), disconnect).build()).build()
     }
-    fun updateNotification(state: String) { if (foregroundStarted && !finishing) runCatching { getSystemService(NotificationManager::class.java).notify(1, notification(state)) } }
-    fun finish(startId: Int = latestStartId) {
-        if (!stopSelfResult(startId)) return
-        finishing = true; foregroundStarted = false; stopForeground(STOP_FOREGROUND_REMOVE)
+    fun updateNotification(state: String) { if (lifecycle.canNotify()) runCatching { getSystemService(NotificationManager::class.java).notify(1, notification(state)) } }
+    fun finish(startId: Int? = null) {
+        val targetId = lifecycle.captureStartId(startId)
+        val stop = Runnable {
+            if (lifecycle.finishOnMain(targetId, ::stopSelfResult)) stopForeground(STOP_FOREGROUND_REMOVE)
+        }
+        if (Looper.myLooper() == Looper.getMainLooper()) stop.run() else mainHandler.post(stop)
     }
-    override fun onRevoke() { app.repository.scope.launch { app.repository.serviceGone(this@ElarniVpnService, true); finish() } }
+    override fun onRevoke() {
+        val revokedStartId = lifecycle.captureStartId(null)
+        app.repository.scope.launch { app.repository.serviceGone(this@ElarniVpnService, true); finish(revokedStartId) }
+    }
     override fun onDestroy() {
         monitor?.cancel(); monitor = null
         trafficMonitor?.cancel(); trafficMonitor = null
@@ -445,9 +454,47 @@ class ElarniVpnService : VpnService() {
          *  this app [isAlwaysOn]. A Connect from the app, its tile or a widget shows its failure at once, Always-on or not. */
         fun waitsForNetwork(action: String?, restarted: Boolean, boot: Boolean, isAlwaysOn: Boolean) =
             boot || action == VpnService.SERVICE_INTERFACE || restarted && isAlwaysOn
+        /** Whether a freshly established tunnel must be rebuilt immediately because Android's lockdown became visible
+         *  after `establish()`: either app lists were attached or local discovery was excluded. */
+        fun needsLockdownRebuild(apps: Any?, keepDiscovery: Boolean, lockdown: Boolean): Boolean =
+            (apps != null || !keepDiscovery) && lockdown
         // Each TUN packet costs the userspace stack one syscall; 9000 moves bulk TCP in about 6x fewer.
         const val MTU = 9000
         const val PACKAGES_SETTLE_MS = 2000L
+    }
+}
+
+/** Tracks [ElarniVpnService] start IDs and foreground state across IO callers and Main-Thread lifecycle callbacks.
+ *  Mutations [onStart] and [finishOnMain] run strictly on the Main Thread so a stale IO finish can never strip
+ *  foreground status from a newly started `startId + 1`. */
+internal class ServiceFinishState {
+    @Volatile var finishing = false
+        private set
+    @Volatile var latestStartId = 0
+        private set
+    @Volatile var foregroundStarted = false
+        private set
+
+    fun onStart(startId: Int) {
+        latestStartId = startId
+        finishing = false
+    }
+
+    fun onForeground() {
+        foregroundStarted = true
+    }
+
+    fun captureStartId(explicit: Int?): Int = explicit ?: latestStartId
+
+    fun canNotify(): Boolean = foregroundStarted && !finishing
+
+    /** Main-thread finish transition. Returns true only when [targetId] is still the latest start and [stopSelfResult]
+     *  stopped the service, so the caller should remove foreground notification state. */
+    fun finishOnMain(targetId: Int, stopSelfResult: (Int) -> Boolean): Boolean {
+        if (targetId == 0 || targetId != latestStartId || !stopSelfResult(targetId)) return false
+        finishing = true
+        foregroundStarted = false
+        return true
     }
 }
 

@@ -25,6 +25,85 @@ class RepositoryTest {
         assertEquals("Both flags, lockdown on", true, switch(splitsApps = true, splitDropped = true, lockdown = true))
         assertEquals("Both flags, lockdown off", false, switch(splitsApps = true, splitDropped = true, lockdown = false))
     }
+    @Test fun lockdownSwitchAndColdRebuildFollowKeepDiscoveryWhenPerAppIsOff() {
+        // Under perAppMode == "off" (no app lists), keepDiscovery mismatch still requires a tunnel rebuild.
+        assertEquals(true, Repository.lockdownSwitch(running = true, splitsApps = false, splitDropped = false, lockdown = true, keepDiscovery = false))
+        assertEquals(false, Repository.lockdownSwitch(running = true, splitsApps = false, splitDropped = false, lockdown = false, keepDiscovery = true))
+        assertNull(Repository.lockdownSwitch(running = true, splitsApps = false, splitDropped = false, lockdown = true, keepDiscovery = true))
+        assertNull(Repository.lockdownSwitch(running = true, splitsApps = false, splitDropped = false, lockdown = false, keepDiscovery = false))
+        // Local-Proxy mode passes running = engine.running && service.tunnelOpen (false), so it never triggers a rebuild.
+        assertNull(Repository.lockdownSwitch(running = false, splitsApps = false, splitDropped = false, lockdown = true, keepDiscovery = false))
+        // Post-establish rebuild triggers even when apps == null if keepDiscovery was false before establish().
+        assertTrue(ElarniVpnService.needsLockdownRebuild(apps = null, keepDiscovery = false, lockdown = true))
+        assertTrue(ElarniVpnService.needsLockdownRebuild(apps = false to listOf("com.a"), keepDiscovery = true, lockdown = true))
+        assertFalse(ElarniVpnService.needsLockdownRebuild(apps = null, keepDiscovery = true, lockdown = true))
+        assertFalse(ElarniVpnService.needsLockdownRebuild(apps = null, keepDiscovery = false, lockdown = false))
+        // Per-app lockdown notice reports only when the split state actually changed (not for keepDiscovery-only rebuilds).
+        assertFalse("perAppMode off lockdown on must not show per-app notice",
+            Repository.shouldReportLockdownNotice(on = true, hadSplitsApps = false, hadSplitDropped = false, nowSplitsApps = false, nowSplitDropped = false))
+        assertFalse("perAppMode off lockdown off must not show per-app notice",
+            Repository.shouldReportLockdownNotice(on = false, hadSplitsApps = false, hadSplitDropped = false, nowSplitsApps = false, nowSplitDropped = false))
+        assertFalse("keepDiscovery-only rebuild while already splitDropped must not repeat per-app notice",
+            Repository.shouldReportLockdownNotice(on = true, hadSplitsApps = false, hadSplitDropped = true, nowSplitsApps = false, nowSplitDropped = true))
+        assertTrue("Split tunnel entering lockdown reports per-app notice",
+            Repository.shouldReportLockdownNotice(on = true, hadSplitsApps = true, hadSplitDropped = false, nowSplitsApps = false, nowSplitDropped = true))
+        assertTrue("Dropped-split tunnel leaving lockdown reports per-app notice",
+            Repository.shouldReportLockdownNotice(on = false, hadSplitsApps = false, hadSplitDropped = true, nowSplitsApps = true, nowSplitDropped = false))
+    }
+    @Test fun serviceFinishStateNeverStripsForegroundFromANewerStart() {
+        val state = ServiceFinishState()
+        state.onStart(1)
+        state.onForeground()
+        assertTrue(state.canNotify())
+        // Capture startId=1 before startId=2 arrives on the main thread.
+        val captured = state.captureStartId(null)
+        assertEquals(1, captured)
+        state.onStart(2)
+        state.onForeground()
+        var stopCalled = false
+        assertFalse("Stale finish(1) must not stop startId=2", state.finishOnMain(captured) { stopCalled = true; true })
+        assertFalse("stopSelfResult must not even run for a superseded startId", stopCalled)
+        assertTrue("startId=2 keeps foreground notification status", state.foregroundStarted)
+        assertFalse(state.finishing)
+        assertTrue(state.canNotify())
+        // If stopSelfResult returns false, foreground status stays intact.
+        assertFalse(state.finishOnMain(2) { false })
+        assertTrue(state.foregroundStarted)
+        assertTrue(state.canNotify())
+        // Matching startId=2 with stopSelfResult=true transitions cleanly.
+        assertTrue(state.finishOnMain(2) { it == 2 })
+        assertTrue(state.finishing)
+        assertFalse(state.foregroundStarted)
+        assertFalse(state.canNotify())
+    }
+    @Test fun coldStartForeignVpnOnlyRevokesSystemVpnMode() {
+        val localProxy = JSONObject().put("xrayTunEnabled", false)
+        val systemVpn = JSONObject().put("xrayTunEnabled", true)
+        assertFalse("Local-Proxy survives beside another VPN", Repository.vpnTaken(foreignVpn = true, settings = localProxy))
+        assertFalse(Repository.vpnTaken(foreignVpn = false, settings = localProxy))
+        assertTrue("System VPN yields to foreign VPN on non-explicit start", Repository.vpnTaken(foreignVpn = true, settings = systemVpn))
+        assertFalse(Repository.vpnTaken(foreignVpn = false, settings = systemVpn))
+    }
+    @Test fun wakeResumeRetriesAfterFailedFirstAttemptWithoutRecoveryAndFinishesWhenExhausted() {
+        // After a failed post-wake attempt (connection == "failed") with auto-reconnect/failover off, wakeResuming keeps tick entering.
+        assertTrue(Repository.shouldTickRecovery(intent = true, sleeping = false, wantsRecovery = false, connection = "failed", wakeResuming = true))
+        // Once wake resume exhausts (wakeResuming cleared), tick stops entering.
+        assertFalse(Repository.shouldTickRecovery(intent = true, sleeping = false, wantsRecovery = false, connection = "failed", wakeResuming = false))
+        // Sleeping or stopped never enters.
+        assertFalse(Repository.shouldTickRecovery(intent = true, sleeping = true, wantsRecovery = false, connection = "failed", wakeResuming = true))
+        assertFalse(Repository.shouldTickRecovery(intent = false, sleeping = false, wantsRecovery = false, connection = "paused", wakeResuming = true))
+        // Service finishes on terminal failure only when recovery is off, no core is running, and not paused for sleep.
+        assertTrue(Repository.shouldFinishAfterFailure(wantsRecovery = false, engineRunning = false, sleeping = false))
+        assertFalse(Repository.shouldFinishAfterFailure(wantsRecovery = true, engineRunning = false, sleeping = false))
+        assertFalse("Running core (e.g. failed lockdown rebuild before stop) keeps its service", Repository.shouldFinishAfterFailure(wantsRecovery = false, engineRunning = true, sleeping = false))
+        assertFalse(Repository.shouldFinishAfterFailure(wantsRecovery = false, engineRunning = false, sleeping = true))
+    }
+    @Test fun requestConnectClearsOnlyResourceApprovalsAndKeepsSubscriptionApprovals() {
+        assertTrue("Connect clears resource approvals whose pre-Connect catalog snapshot depends on revision",
+            Repository.clearsApprovalOnConnect(isResourceApproval = true))
+        assertFalse("Connect preserves subscription approvals (approveSource rebases onto catalog.copy())",
+            Repository.clearsApprovalOnConnect(isResourceApproval = false))
+    }
     // The rebuilt tunnel's state says what changed. Turned off under Only listed apps with none of its apps installed, the
     // split lets no other app in, and the state says so, as for the app removed while connected.
     @Test fun lockdownSwitchSaysWhatChanged() {
