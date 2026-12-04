@@ -1356,9 +1356,68 @@ enum RoutingDomainDecoder {
     return response
   }
 
+  /// Dedicated serial queue for routing explanations: reading a geofile can take 100 ms or more,
+  /// so requests run off the main actor and never read the same cold file in parallel.
+  private static let explainQueue = DispatchQueue(label: "elarni.mac.routing-explain", qos: .userInitiated)
+
+  enum ExplainError: Error, Equatable, Sendable {
+    case invalidRouting, notAListRule, nativeUnavailable
+    var code: String {
+      switch self {
+      case .invalidRouting: "invalid_routing"
+      case .notAListRule: "not_a_list_rule"
+      case .nativeUnavailable: "native_unavailable"
+      }
+    }
+  }
+
+  /// Runs a routing explanation operation on the serial explain queue and maps domain statuses to
+  /// the channel error codes shared with Windows and Linux.
+  static func explain(_ operation: String, payload: [String: Any]) async throws -> [String: Any] {
+    guard JSONSerialization.isValidJSONObject(payload),
+          let payloadData = try? JSONSerialization.data(withJSONObject: payload) else {
+      throw ExplainError.nativeUnavailable
+    }
+    let responseData: Data = try await withCheckedThrowingContinuation { continuation in
+      explainQueue.async {
+        do {
+          guard let decodedPayload = try JSONSerialization.jsonObject(with: payloadData) as? [String: Any] else {
+            throw ExplainError.nativeUnavailable
+          }
+          let reply = try requestStatus(operation, payload: decodedPayload)
+          if reply.status == ELARNI_STATUS_OK, let response = reply.response,
+             JSONSerialization.isValidJSONObject(response) {
+            continuation.resume(returning: try JSONSerialization.data(withJSONObject: response))
+            return
+          }
+          throw explainFailure(operation: operation, status: reply.status, response: reply.response)
+        } catch let failure as ExplainError {
+          continuation.resume(throwing: failure)
+        } catch {
+          continuation.resume(throwing: ExplainError.nativeUnavailable)
+        }
+      }
+    }
+    guard let response = try? JSONSerialization.jsonObject(with: responseData) as? [String: Any] else {
+      throw ExplainError.nativeUnavailable
+    }
+    return response
+  }
+
+  static func explainFailure(operation: String, status: ElarniStatus, response: [String: Any]?) -> ExplainError {
+    guard status == ELARNI_STATUS_PARSE_ERROR else { return .nativeUnavailable }
+    let code = response?["code"] as? String
+    switch operation {
+    case "routingOverview", "routingCheck": return code == "invalidRouting" ? .invalidRouting : .nativeUnavailable
+    case "routingEntries": return code == "notAListRule" ? .notAListRule : .nativeUnavailable
+    default: return .nativeUnavailable
+    }
+  }
+
   /// One request's status with its reply, for a caller that tells its failures apart.
   static func requestStatus(_ operation: String, payload: [String: Any]) throws -> (status: ElarniStatus, response: [String: Any]?) {
-    guard elarni_abi_version() == ELARNI_ABI_VERSION else {
+    guard elarni_abi_version() == ELARNI_ABI_VERSION,
+          JSONSerialization.isValidJSONObject(payload) else {
       throw RoutingStoreError.invalidImport
     }
     let request = try JSONSerialization.data(withJSONObject: [

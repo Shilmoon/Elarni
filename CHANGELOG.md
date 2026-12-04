@@ -6,6 +6,10 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
 
 ### Changed
 
+- For contributors: desktop `TunnelControl` implements the pure-Dart `RoutingExplain` transport
+  (`routingOverview`, `routingCheck`, `routingLists`, `routingEntries`, `routingDescribe`) wired
+  to `elarni-domain` on Windows, Linux (`DesktopProxy`) and macOS (`TunnelMethodChannel`), ahead
+  of catalog initialization and with golden-fixture replay in `FakeTunnelControl`.
 - The DTLS library that the core's STUN code brings along is updated to pion/dtls 3.1.14. All
   platforms.
 - **Server tests make fewer connections to one server in a row.** Choosing the fastest server

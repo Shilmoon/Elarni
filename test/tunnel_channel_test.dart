@@ -1,6 +1,9 @@
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:elarni/routing_explain.dart';
 import 'package:elarni/tunnel_channel.dart';
+
+import 'support/routing_explain_fixture.dart';
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
@@ -568,4 +571,85 @@ void main() {
       expect(providerRouted.serverRouting, isTrue);
     },
   );
+
+  test('routing explain RPCs serialize payloads and decode replies verbatim', () async {
+    final fixture = RoutingExplainFixture.shared;
+    Map<String, Object?> responseOf(String name) =>
+        fixture.cases.singleWhere((c) => c.name == name).response;
+    // StandardMethodCodec returns nested maps as Map<Object?, Object?>.
+    Object? codecize(Object? value) => switch (value) {
+      final Map map => <Object?, Object?>{for (final e in map.entries) e.key: codecize(e.value)},
+      final List list => [for (final item in list) codecize(item)],
+      _ => value,
+    };
+    const files = GeoFilePaths(sites: '/tmp/geosite.dat', networks: '/tmp/geoip.dat');
+    const wireFiles = {'sites': '/tmp/geosite.dat', 'networks': '/tmp/geoip.dat'};
+
+    reply = codecize(responseOf('overview: roscom with lists'));
+    final overview = await control.routingOverview(
+      profile: '{"Name":"Test"}', files: files, serverCarriesUdp: false,
+    );
+    expect(calls.last.method, 'routingOverview');
+    expect(calls.last.arguments, {'profile': '{"Name":"Test"}', 'files': wireFiles, 'serverCarriesUdp': false});
+    expect(overview.groups.length, 3);
+    expect(overview.groups[1].rules.first.plain, isTrue);
+
+    reply = codecize(responseOf('check: roscom address inside vpn hits network list'));
+    final checked = await control.routingCheck(
+      profile: '{"Name":"Test"}', files: files, target: '77.88.8.8',
+      routes: const NetworkRoutes(included: ['0.0.0.0/0', '::/0'], excluded: ['192.168.0.0/16'], includeAll: true),
+    );
+    expect(calls.last.method, 'routingCheck');
+    expect(calls.last.arguments, {
+      'profile': '{"Name":"Test"}', 'files': wireFiles, 'target': '77.88.8.8',
+      'routes': {'included': ['0.0.0.0/0', '::/0'], 'excluded': ['192.168.0.0/16'], 'includeAll': true},
+    });
+    expect(checked.target, const CheckTarget.address('77.88.8.8'));
+    expect(checked.hit, (action: RuleAction.direct, rule: 'geoip:direct'));
+
+    reply = codecize(responseOf('check: no profile defaults to proxy'));
+    await control.routingCheck(target: '203.0.113.9');
+    expect(calls.last.arguments, {'files': const <String, Object?>{}, 'target': '203.0.113.9'});
+
+    reply = codecize(responseOf('lists: read site and network files'));
+    final lists = await control.routingLists(files);
+    expect(calls.last.method, 'routingLists');
+    expect(calls.last.arguments, {'files': wireFiles});
+    expect(lists.sites, isNotEmpty);
+    expect(lists.networks, isNotEmpty);
+
+    reply = codecize(responseOf('entries: site list filtered by attribute'));
+    final entries = await control.routingEntries(files, 'geosite:google@cn', limit: 10);
+    expect(calls.last.method, 'routingEntries');
+    expect(calls.last.arguments, {'files': wireFiles, 'rule': 'geosite:google@cn', 'limit': 10});
+    expect(entries!.examples, ['google.cn', 'gstatic.cn']);
+
+    reply = codecize(responseOf('describe: ext-ip network file'));
+    final meaning = await control.routingDescribe('ext-ip:custom.dat:ru', files);
+    expect(calls.last.method, 'routingDescribe');
+    expect(calls.last.arguments, {'rule': 'ext-ip:custom.dat:ru', 'files': wireFiles});
+    expect(meaning, const RuleMeaning(form: RuleMeaningForm.extFile, file: 'custom.dat', kind: ListKind.networks));
+  });
+
+  test('routing explain errors map not_a_list_rule to null and propagate others', () async {
+    messenger.setMockMethodCallHandler(
+      channel,
+      (call) async => throw PlatformException(
+        code: switch (call.method) {
+          'routingEntries' => 'not_a_list_rule',
+          'routingOverview' => 'invalid_routing',
+          _ => 'native_unavailable',
+        },
+      ),
+    );
+    expect(await control.routingEntries(GeoFilePaths.none, 'domain:ru'), isNull);
+    await expectLater(
+      control.routingOverview(profile: '{bad'),
+      throwsA(isA<PlatformException>().having((e) => e.code, 'code', 'invalid_routing')),
+    );
+    await expectLater(
+      control.routingDescribe('domain:ru'),
+      throwsA(isA<PlatformException>().having((e) => e.code, 'code', 'native_unavailable')),
+    );
+  });
 }

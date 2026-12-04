@@ -1,0 +1,576 @@
+import 'tunnel_channel.dart' show RoutingProfile;
+
+/// Pure-Dart transport interface and wire DTOs for `elarni-domain`'s five
+/// routing explanation operations (`native/elarni-domain/src/routing_explain.rs`).
+abstract interface class RoutingExplain {
+  Future<RoutingOverviewData> routingOverview({
+    required String profile,
+    GeoFilePaths files = GeoFilePaths.none,
+    bool serverCarriesUdp = true,
+  });
+  Future<RoutingCheckData> routingCheck({
+    String? profile,
+    GeoFilePaths files = GeoFilePaths.none,
+    required String target,
+    NetworkRoutes? routes,
+  });
+  Future<RoutingListsData> routingLists([
+    GeoFilePaths files = GeoFilePaths.none,
+  ]);
+
+  /// A list rule's size and first [limit] entries; `null` when [rule] does not
+  /// name a geofile list (`not_a_list_rule`).
+  Future<RoutingEntriesData?> routingEntries(
+    GeoFilePaths files,
+    String rule, {
+    int limit = 4,
+  });
+  Future<RuleMeaning> routingDescribe(
+    String rule, [
+    GeoFilePaths files = GeoFilePaths.none,
+  ]);
+}
+
+Map<String, Object?> routingOverviewPayload({
+  required String profile,
+  GeoFilePaths files = GeoFilePaths.none,
+  bool serverCarriesUdp = true,
+}) => {'profile': profile, 'files': files.toMap(), 'serverCarriesUdp': serverCarriesUdp};
+
+Map<String, Object?> routingCheckPayload({
+  String? profile,
+  GeoFilePaths files = GeoFilePaths.none,
+  required String target,
+  NetworkRoutes? routes,
+}) => {
+  if (profile != null) 'profile': profile,
+  'files': files.toMap(),
+  'target': target,
+  if (routes != null) 'routes': routes.toMap(),
+};
+
+Map<String, Object?> routingListsPayload([GeoFilePaths files = GeoFilePaths.none]) =>
+    {'files': files.toMap()};
+
+Map<String, Object?> routingEntriesPayload(GeoFilePaths files, String rule, {int limit = 4}) =>
+    {'files': files.toMap(), 'rule': rule, 'limit': limit};
+
+Map<String, Object?> routingDescribePayload(String rule, [GeoFilePaths files = GeoFilePaths.none]) =>
+    {'rule': rule, 'files': files.toMap()};
+
+abstract class _Value {
+  const _Value();
+  List<Object?> get _props;
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other.runtimeType == runtimeType && _eq(_props, (other as _Value)._props);
+  @override
+  int get hashCode => Object.hash(runtimeType, _hash(_props));
+}
+
+/// Paths of a profile's full original geofiles (`GeoFiles` in Rust).
+final class GeoFilePaths extends _Value {
+  const GeoFilePaths({this.sites, this.networks});
+  static const none = GeoFilePaths();
+
+  static String? original(List<Map<String, Object?>> geofiles, String name) {
+    for (final file in geofiles) {
+      if (file['name'] == name &&
+          file['original'] is String &&
+          (file['original']! as String).isNotEmpty) {
+        return file['original']! as String;
+      }
+    }
+    return null;
+  }
+
+  factory GeoFilePaths.fromGeofiles(List<Map<String, Object?>> geofiles) =>
+      GeoFilePaths(
+        sites: original(geofiles, 'geosite'),
+        networks: original(geofiles, 'geoip'),
+      );
+
+  factory GeoFilePaths.fromProfile(RoutingProfile profile) =>
+      GeoFilePaths.fromGeofiles(profile.geofiles);
+
+  final String? sites, networks;
+  bool get isEmpty =>
+      (sites == null || sites!.isEmpty) && (networks == null || networks!.isEmpty);
+
+  Map<String, Object?> toMap() => {
+    if (sites != null && sites!.isNotEmpty) 'sites': sites,
+    if (networks != null && networks!.isNotEmpty) 'networks': networks,
+  };
+
+  @override
+  List<Object?> get _props => [
+    sites?.isEmpty == true ? null : sites,
+    networks?.isEmpty == true ? null : networks,
+  ];
+}
+
+/// Effective VPN network routes passed to `routingCheck` (`NetworkRoutes`).
+final class NetworkRoutes extends _Value {
+  const NetworkRoutes({
+    this.included = const [],
+    this.excluded = const [],
+    this.includeAll = false,
+  });
+  final List<String> included, excluded;
+  final bool includeAll;
+
+  Map<String, Object?> toMap() =>
+      {'included': included, 'excluded': excluded, 'includeAll': includeAll};
+
+  @override
+  List<Object?> get _props => [included, excluded, includeAll];
+}
+
+enum RuleAction { block, direct, proxy }
+enum RuleField { sites, ips }
+enum ListKind { sites, networks }
+enum DomainStrategy { asIs, ipIfNonMatch, ipOnDemand }
+enum DnsType { doH, doU }
+enum ResolverRole { remote, domestic }
+enum SecondAnswers { fallback, sites, none }
+enum CheckNote { addressNext, addressFirst }
+enum ListState { read, missing, unread }
+enum RuleLabelKind { private, brand, country, list, tld, site, raw }
+enum RuleMeaningForm {
+  managedList, list, extFile, notNetwork, network, address,
+  regexp, tld, domain, full, keyword, dotless, plain,
+}
+
+typedef RuleLabel = ({RuleLabelKind kind, String value});
+typedef RuleListView = ({ListKind kind, String code, int? count});
+typedef RuleView = ({
+  String text,
+  RuleField field,
+  RuleLabel label,
+  RuleListView? list,
+  bool inverted,
+  bool plain,
+});
+typedef ManagedListView = ({RuleAction action, String url});
+typedef ResolverView = ({
+  ResolverRole role,
+  DnsType type,
+  String address,
+  String host,
+  RuleAction? route,
+  bool forced,
+});
+typedef HostView = ({String name, String address});
+typedef OverlapExampleView = ({String item, RuleAction action, String rule});
+typedef RuleHit = ({RuleAction action, String rule});
+
+RuleLabel _label(Map<String, Object?> m) =>
+    (kind: m.en('kind', RuleLabelKind.values), value: m.str('value'));
+RuleHit _hit(Map<String, Object?> m) =>
+    (action: m.en('action', RuleAction.values), rule: m.str('rule'));
+
+RuleView _ruleView(Map<String, Object?> m) {
+  final list = m.objOrNull('list');
+  return (
+    text: m.str('text'),
+    field: m.en('field', RuleField.values),
+    label: _label(m.obj('label')),
+    list: list == null
+        ? null
+        : (kind: list.en('kind', ListKind.values), code: list.str('code'), count: list.intOrNull('count')),
+    inverted: m.flag('inverted'),
+    plain: m.flag('plain'),
+  );
+}
+
+ResolverView _resolverView(Map<String, Object?> m) => (
+  role: m.en('role', ResolverRole.values),
+  type: _dnsType(m['type']),
+  address: m.str('address'),
+  host: m.str('host'),
+  route: m['route'] == null ? null : m.en('route', RuleAction.values),
+  forced: m.flag('forced'),
+);
+
+final class RuleGroupView extends _Value {
+  const RuleGroupView({required this.action, required this.rules});
+  factory RuleGroupView.fromMap(Map<String, Object?> m) => RuleGroupView(
+    action: m.en('action', RuleAction.values),
+    rules: [for (final item in m.objs('rules')) _ruleView(item)],
+  );
+  final RuleAction action;
+  final List<RuleView> rules;
+  @override
+  List<Object?> get _props => [action, rules];
+}
+
+final class SecondResolverView extends _Value {
+  const SecondResolverView({required this.answers, required this.sites, required this.lists});
+  factory SecondResolverView.fromMap(Map<String, Object?> m) => SecondResolverView(
+    answers: m.en('answers', SecondAnswers.values),
+    sites: [for (final item in m.objs('sites')) _ruleView(item)],
+    lists: m.strs('lists'),
+  );
+  final SecondAnswers answers;
+  final List<RuleView> sites;
+  final List<String> lists;
+  @override
+  List<Object?> get _props => [answers, sites, lists];
+}
+
+final class DnsView extends _Value {
+  const DnsView({required this.resolvers, required this.second, required this.hosts, required this.fakeDns});
+  factory DnsView.fromMap(Map<String, Object?> m) => DnsView(
+    resolvers: [for (final item in m.objs('resolvers')) _resolverView(item)],
+    second: m.objOrNull('second') == null ? null : SecondResolverView.fromMap(m.obj('second')),
+    hosts: [for (final item in m.objs('hosts')) (name: item.str('name'), address: item.str('address'))],
+    fakeDns: m.flag('fakeDns'),
+  );
+  final List<ResolverView> resolvers;
+  final SecondResolverView? second;
+  final List<HostView> hosts;
+  final bool fakeDns;
+  @override
+  List<Object?> get _props => [resolvers, second, hosts, fakeDns];
+}
+
+final class OverlapView extends _Value {
+  const OverlapView({
+    required this.action,
+    required this.rule,
+    required this.sites,
+    required this.taken,
+    required this.whole,
+    required this.checked,
+    required this.complete,
+    required this.never,
+    required this.examples,
+  });
+  factory OverlapView.fromMap(Map<String, Object?> m) => OverlapView(
+    action: m.en('action', RuleAction.values),
+    rule: m.str('rule'),
+    sites: m.flag('sites'),
+    taken: m.numInt('taken'),
+    whole: m.numInt('whole'),
+    checked: m.numInt('checked'),
+    complete: m.flag('complete'),
+    never: m.flag('never'),
+    examples: [
+      for (final item in m.objs('examples'))
+        (item: item.str('item'), action: item.en('action', RuleAction.values), rule: item.str('rule')),
+    ],
+  );
+  final RuleAction action;
+  final String rule;
+  final bool sites, complete, never;
+  final int taken, whole, checked;
+  final List<OverlapExampleView> examples;
+  @override
+  List<Object?> get _props => [action, rule, sites, taken, whole, checked, complete, never, examples];
+}
+
+/// `routingOverview` response (`OverviewResponse`).
+final class RoutingOverviewData extends _Value {
+  const RoutingOverviewData({
+    required this.groups,
+    required this.managed,
+    required this.proxyFallback,
+    required this.domainStrategy,
+    required this.networkNote,
+    required this.dns,
+    required this.overlaps,
+  });
+
+  factory RoutingOverviewData.fromMap(Map<String, Object?> m) {
+    m.checkSchema('RoutingOverviewData');
+    return RoutingOverviewData(
+      groups: [for (final item in m.objs('groups')) RuleGroupView.fromMap(item)],
+      managed: [
+        for (final item in m.objs('managed'))
+          (action: item.en('action', RuleAction.values), url: item.str('url')),
+      ],
+      proxyFallback: m.flag('proxyFallback'),
+      domainStrategy: _domainStrategy(m['domainStrategy']),
+      networkNote: m['networkNote'] == null ? null : _domainStrategy(m['networkNote']),
+      dns: DnsView.fromMap(m.obj('dns')),
+      overlaps: m['overlaps'] == null
+          ? null
+          : [for (final item in m.objs('overlaps')) OverlapView.fromMap(item)],
+    );
+  }
+
+  final List<RuleGroupView> groups;
+  final List<ManagedListView> managed;
+  final bool proxyFallback;
+  final DomainStrategy domainStrategy;
+  final DomainStrategy? networkNote;
+  final DnsView dns;
+  final List<OverlapView>? overlaps;
+
+  int get ruleCount =>
+      groups.fold(0, (n, group) => n + group.rules.length) + managed.length;
+
+  OverlapView? overlap(RuleAction action, String rule) {
+    for (final item in overlaps ?? const <OverlapView>[]) {
+      if (item.action == action && item.rule == rule) return item;
+    }
+    return null;
+  }
+
+  @override
+  List<Object?> get _props => [groups, managed, proxyFallback, domainStrategy, networkNote, dns, overlaps];
+}
+
+/// Checked site name or IP address (`Target` in Rust).
+final class CheckTarget extends _Value {
+  const CheckTarget.name(String this.name) : address = null;
+  const CheckTarget.address(String this.address) : name = null;
+
+  factory CheckTarget.fromMap(Map<String, Object?> m) {
+    final hasName = m.containsKey('name'), hasAddr = m.containsKey('address');
+    if (hasName == hasAddr) throw const FormatException('CheckTarget must have name or address.');
+    return hasName ? CheckTarget.name(m.str('name')) : CheckTarget.address(m.str('address'));
+  }
+
+  final String? name, address;
+  bool get isAddress => address != null;
+  String get text => (name ?? address)!;
+  @override
+  List<Object?> get _props => [name, address];
+}
+
+/// `routingCheck` response (`CheckResponse`).
+final class RoutingCheckData extends _Value {
+  const RoutingCheckData({
+    required this.target,
+    required this.outsideVpn,
+    required this.action,
+    required this.hit,
+    required this.alsoMatch,
+    required this.unchecked,
+    required this.note,
+    required this.uncertain,
+  });
+
+  factory RoutingCheckData.fromMap(Map<String, Object?> m) {
+    m.checkSchema('RoutingCheckData');
+    return RoutingCheckData(
+      target: m.objOrNull('target') == null ? null : CheckTarget.fromMap(m.obj('target')),
+      outsideVpn: m.flag('outsideVpn'),
+      action: m['action'] == null ? null : m.en('action', RuleAction.values),
+      hit: m.objOrNull('hit') == null ? null : _hit(m.obj('hit')),
+      alsoMatch: [for (final item in m.objs('alsoMatch')) _hit(item)],
+      unchecked: m.strs('unchecked'),
+      note: m['note'] == null ? null : m.en('note', CheckNote.values),
+      uncertain: m.flag('uncertain'),
+    );
+  }
+
+  final CheckTarget? target;
+  final bool outsideVpn, uncertain;
+  final RuleAction? action;
+  final RuleHit? hit;
+  final List<RuleHit> alsoMatch;
+  final List<String> unchecked;
+  final CheckNote? note;
+  @override
+  List<Object?> get _props => [target, outsideVpn, action, hit, alsoMatch, unchecked, note, uncertain];
+}
+
+final class RuleListItem extends _Value {
+  const RuleListItem({
+    required this.rule, required this.code, required this.label,
+    required this.count, required this.attributes,
+  });
+  factory RuleListItem.fromMap(Map<String, Object?> m) => RuleListItem(
+    rule: m.str('rule'),
+    code: m.str('code'),
+    label: _label(m.obj('label')),
+    count: m.numInt('count'),
+    attributes: m.strs('attributes'),
+  );
+  final String rule, code;
+  final RuleLabel label;
+  final int count;
+  final List<String> attributes;
+  @override
+  List<Object?> get _props => [rule, code, label, count, attributes];
+}
+
+/// `routingLists` response (`ListsResponse`).
+final class RoutingListsData extends _Value {
+  const RoutingListsData({required this.sites, required this.networks});
+  factory RoutingListsData.fromMap(Map<String, Object?> m) {
+    m.checkSchema('RoutingListsData');
+    List<RuleListItem>? items(String k) =>
+        m[k] == null ? null : [for (final item in m.objs(k)) RuleListItem.fromMap(item)];
+    return RoutingListsData(sites: items('sites'), networks: items('networks'));
+  }
+  final List<RuleListItem>? sites, networks;
+  @override
+  List<Object?> get _props => [sites, networks];
+}
+
+/// `routingEntries` response (`EntriesResponse`).
+final class RoutingEntriesData extends _Value {
+  const RoutingEntriesData.unread()
+    : unread = true, kind = null, code = null, inverted = false,
+      missing = false, count = 0, examples = const [];
+
+  const RoutingEntriesData({
+    required ListKind this.kind, required String this.code, required this.inverted,
+    required this.missing, required this.count, required this.examples,
+  }) : unread = false;
+
+  factory RoutingEntriesData.fromMap(Map<String, Object?> m) {
+    m.checkSchema('RoutingEntriesData');
+    if (m.containsKey('unread')) {
+      if (m.flag('unread')) return const RoutingEntriesData.unread();
+      throw const FormatException('RoutingEntriesData.unread must be true.');
+    }
+    return RoutingEntriesData(
+      kind: m.en('kind', ListKind.values),
+      code: m.str('code'),
+      inverted: m.flag('inverted'),
+      missing: m.flag('missing'),
+      count: m.numInt('count'),
+      examples: m.strs('examples'),
+    );
+  }
+
+  final bool unread, inverted, missing;
+  final ListKind? kind;
+  final String? code;
+  final int count;
+  final List<String> examples;
+  @override
+  List<Object?> get _props => [unread, kind, code, inverted, missing, count, examples];
+}
+
+/// `routingDescribe` response (`RuleMeaning` in Rust, tagged by `form`).
+final class RuleMeaning extends _Value {
+  const RuleMeaning({
+    required this.form, this.url, this.matchMode, this.kind, this.code,
+    this.inverted, this.state, this.count, this.examples = const [],
+    this.file, this.network, this.address, this.valid, this.pattern,
+    this.tld, this.domain, this.name, this.keyword, this.value, this.text, this.suggestion,
+  });
+
+  factory RuleMeaning.fromMap(Map<String, Object?> m) {
+    m.checkSchema('RuleMeaning');
+    final form = m.en('form', RuleMeaningForm.values);
+    return switch (form) {
+      RuleMeaningForm.managedList => RuleMeaning(form: form, url: m.str('url'), matchMode: m.str('matchMode')),
+      RuleMeaningForm.list => RuleMeaning(
+        form: form, kind: m.en('kind', ListKind.values), code: m.str('code'),
+        inverted: m.flag('inverted'), state: m.en('state', ListState.values),
+        count: m.intOrNull('count'), examples: m.strs('examples'),
+      ),
+      RuleMeaningForm.extFile => RuleMeaning(form: form, file: m.str('file'), kind: m.en('kind', ListKind.values)),
+      RuleMeaningForm.notNetwork || RuleMeaningForm.network =>
+        RuleMeaning(form: form, network: m.str('network'), valid: m.flag('valid')),
+      RuleMeaningForm.address => RuleMeaning(form: form, address: m.str('address'), valid: m.flag('valid')),
+      RuleMeaningForm.regexp => RuleMeaning(form: form, pattern: m.str('pattern')),
+      RuleMeaningForm.tld => RuleMeaning(form: form, tld: m.str('tld')),
+      RuleMeaningForm.domain => RuleMeaning(form: form, domain: m.str('domain')),
+      RuleMeaningForm.full => RuleMeaning(form: form, name: m.str('name')),
+      RuleMeaningForm.keyword => RuleMeaning(form: form, keyword: m.str('keyword')),
+      RuleMeaningForm.dotless => RuleMeaning(form: form, value: m.str('value')),
+      RuleMeaningForm.plain => RuleMeaning(form: form, text: m.str('text'), suggestion: m.strOrNull('suggestion')),
+    };
+  }
+
+  final RuleMeaningForm form;
+  final String? url, matchMode, code, file, network, address, pattern, tld;
+  final String? domain, name, keyword, value, text, suggestion;
+  final ListKind? kind;
+  final bool? inverted, valid;
+  final ListState? state;
+  final int? count;
+  final List<String> examples;
+
+  /// Whether the rule belongs in a group's network field (`*Ip`).
+  bool get isNetwork => switch (form) {
+    RuleMeaningForm.notNetwork || RuleMeaningForm.network || RuleMeaningForm.address => true,
+    RuleMeaningForm.list || RuleMeaningForm.extFile => kind == ListKind.networks,
+    _ => false,
+  };
+
+  /// Whether this is an address or network rule that the compiler refuses.
+  bool get invalidAddress => switch (form) {
+    RuleMeaningForm.notNetwork || RuleMeaningForm.network || RuleMeaningForm.address => valid == false,
+    _ => false,
+  };
+
+  @override
+  List<Object?> get _props => [
+    form, url, matchMode, kind, code, inverted, state, count, examples,
+    file, network, address, valid, pattern, tld, domain, name, keyword, value, text, suggestion,
+  ];
+}
+
+extension _Json on Map<String, Object?> {
+  void checkSchema(String label) {
+    if (this['schemaVersion'] != 1) throw FormatException('Unsupported $label schemaVersion.');
+  }
+  String str(String k) => this[k] is String ? this[k]! as String : throw FormatException('Expected string: $k');
+  String? strOrNull(String k) => this[k] == null ? null : str(k);
+  bool flag(String k) => this[k] is bool ? this[k]! as bool : throw FormatException('Expected bool: $k');
+  int numInt(String k) => this[k] is int ? this[k]! as int : throw FormatException('Expected int: $k');
+  int? intOrNull(String k) => this[k] == null ? null : numInt(k);
+  Map<String, Object?> obj(String k) => _asMap(this[k], k);
+  Map<String, Object?>? objOrNull(String k) => this[k] == null ? null : _asMap(this[k], k);
+  List<Object?> arr(String k) => this[k] is List ? this[k]! as List<Object?> : throw FormatException('Expected list: $k');
+  List<Map<String, Object?>> objs(String k) => [for (final item in arr(k)) _asMap(item, '$k[]')];
+  List<String> strs(String k) => [
+    for (final item in arr(k)) item is String ? item : throw FormatException('Expected string in $k'),
+  ];
+  T en<T extends Enum>(String k, List<T> values) {
+    final value = this[k];
+    if (value is String) {
+      for (final item in values) {
+        if (item.name == value) return item;
+      }
+    }
+    throw FormatException('Invalid $k: $value');
+  }
+}
+
+Map<String, Object?> _asMap(Object? value, String label) {
+  if (value is! Map) throw FormatException('Expected object for $label.');
+  final out = <String, Object?>{};
+  for (final MapEntry(:key, :value) in value.entries) {
+    if (key is! String) throw FormatException('Expected string key in $label.');
+    out[key] = value;
+  }
+  return out;
+}
+
+DomainStrategy _domainStrategy(Object? value) => switch (value) {
+  'AsIs' => DomainStrategy.asIs,
+  'IPIfNonMatch' => DomainStrategy.ipIfNonMatch,
+  'IPOnDemand' => DomainStrategy.ipOnDemand,
+  _ => throw FormatException('Invalid domainStrategy: $value'),
+};
+
+DnsType _dnsType(Object? value) => switch (value) {
+  'DoH' => DnsType.doH,
+  'DoU' => DnsType.doU,
+  _ => throw FormatException('Invalid dnsType: $value'),
+};
+
+bool _eq(Object? a, Object? b) {
+  if (identical(a, b)) return true;
+  if (a is List && b is List) {
+    if (a.length != b.length) return false;
+    for (var i = 0; i < a.length; i++) {
+      if (!_eq(a[i], b[i])) return false;
+    }
+    return true;
+  }
+  return a == b;
+}
+
+int _hash(Object? value) =>
+    value is List ? Object.hashAll([for (final item in value) _hash(item)]) : value.hashCode;

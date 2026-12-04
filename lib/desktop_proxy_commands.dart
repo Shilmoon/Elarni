@@ -76,6 +76,16 @@ extension _ProxyCommands on DesktopProxy {
         throw desktopError('invalid_rules');
       return _native('checkProcessRules', {'rules': rules, 'apps': apps});
     }
+    if (const {
+      'routingOverview',
+      'routingCheck',
+      'routingLists',
+      'routingEntries',
+      'routingDescribe',
+    }.contains(method)) {
+      // Routing explanations are pure functions of profile text and file paths.
+      return _domainOffCall(method, arguments ?? const <String, Object?>{});
+    }
     final readOnly = {
       'state',
       'subscriptions',

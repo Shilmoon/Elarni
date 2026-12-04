@@ -3,6 +3,8 @@ import 'dart:typed_data';
 import 'package:elarni/tunnel_channel.dart';
 import 'package:elarni/update_check.dart' show UpdateAsset;
 
+import 'routing_explain_fixture.dart';
+
 const fixtureSubscriptions = SubscriptionSnapshot(
   selectedNodeId: 'a',
   subscriptions: [
@@ -32,7 +34,7 @@ const fixtureSubscriptions = SubscriptionSnapshot(
   ],
 );
 
-class FakeTunnelControl implements TunnelControl {
+class FakeTunnelControl with FakeRoutingExplain implements TunnelControl {
   @override
   Future<SubscriptionSnapshot> setNodeFavorite(
     String nodeId,

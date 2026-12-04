@@ -3,6 +3,7 @@ import 'dart:io';
 import 'dart:typed_data';
 
 import 'platform_services.dart';
+import 'routing_explain.dart';
 import 'update_check.dart' show UpdateAsset;
 
 /// Connection recording exists only in builds made with
@@ -106,7 +107,7 @@ enum TunnelState {
 /// allows them is unknown (`sharing_refresh_required`).
 typedef BackupExclusion = ({String name, String reason});
 
-abstract interface class TunnelControl {
+abstract interface class TunnelControl implements RoutingExplain {
   void setImportListener(void Function(String? error)? listener);
   Future<SubscriptionSnapshot> setNodeFavorite(String nodeId, bool favorite);
 
@@ -747,6 +748,51 @@ final class NativeTunnelControl implements TunnelControl {
       'sourceId': sourceId,
     }),
   );
+
+  @override
+  Future<RoutingOverviewData> routingOverview({
+    required String profile,
+    GeoFilePaths files = GeoFilePaths.none,
+    bool serverCarriesUdp = true,
+  }) async => RoutingOverviewData.fromMap(
+    await _mapResult('routingOverview', routingOverviewPayload(
+      profile: profile, files: files, serverCarriesUdp: serverCarriesUdp,
+    )),
+  );
+
+  @override
+  Future<RoutingCheckData> routingCheck({
+    String? profile,
+    GeoFilePaths files = GeoFilePaths.none,
+    required String target,
+    NetworkRoutes? routes,
+  }) async => RoutingCheckData.fromMap(
+    await _mapResult('routingCheck', routingCheckPayload(
+      profile: profile, files: files, target: target, routes: routes,
+    )),
+  );
+
+  @override
+  Future<RoutingListsData> routingLists([GeoFilePaths files = GeoFilePaths.none]) async =>
+      RoutingListsData.fromMap(await _mapResult('routingLists', routingListsPayload(files)));
+
+  @override
+  Future<RoutingEntriesData?> routingEntries(
+    GeoFilePaths files, String rule, {int limit = 4}
+  ) async {
+    try {
+      return RoutingEntriesData.fromMap(
+        await _mapResult('routingEntries', routingEntriesPayload(files, rule, limit: limit)),
+      );
+    } on PlatformException catch (error) {
+      if (error.code == 'not_a_list_rule') return null;
+      rethrow;
+    }
+  }
+
+  @override
+  Future<RuleMeaning> routingDescribe(String rule, [GeoFilePaths files = GeoFilePaths.none]) async =>
+      RuleMeaning.fromMap(await _mapResult('routingDescribe', routingDescribePayload(rule, files)));
 
   @override
   Future<TunnelSettings> tunnelSettings() async =>

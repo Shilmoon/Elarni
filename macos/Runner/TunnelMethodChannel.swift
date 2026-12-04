@@ -146,6 +146,31 @@ final class TunnelMethodChannel {
     channel = FlutterMethodChannel(name: "com.elarni/tunnel", binaryMessenger: messenger)
     channel.setMethodCallHandler { [weak self] call, result in
       guard let self else { return result(Self.flutterError("unavailable")) }
+      // Routing explanations are pure functions of profile text and file paths; they run off the
+      // main actor on a serial queue and never wait on the catalog or command coordinator.
+      switch call.method {
+      case "routingOverview", "routingCheck", "routingLists", "routingEntries", "routingDescribe":
+        Task { @MainActor in
+          do {
+            let arguments: [String: Any]
+            if call.arguments == nil || call.arguments is NSNull {
+              arguments = [:]
+            } else if let map = call.arguments as? [String: Any] {
+              arguments = map
+            } else {
+              throw RoutingDomainDecoder.ExplainError.nativeUnavailable
+            }
+            result(try await RoutingDomainDecoder.explain(call.method, payload: arguments))
+          } catch let failure as RoutingDomainDecoder.ExplainError {
+            result(Self.flutterError(failure.code))
+          } catch {
+            result(Self.flutterError("native_unavailable"))
+          }
+        }
+        return
+      default:
+        break
+      }
       Task { @MainActor in
         let checksRevision = Self.automationMutationMethods.contains(call.method)
         let revision = checksRevision ? self.automationRevision() : nil
