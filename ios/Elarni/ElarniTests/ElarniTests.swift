@@ -113,6 +113,14 @@ final class ElarniTests: XCTestCase {
     let presentation = IOSQuotaPresentation(metadata: merged)
     XCTAssertEqual(presentation.remainingFraction ?? -1, 5120.0 / 8192.0, accuracy: 0.0001)
     XCTAssertEqual(IOSQuotaPresentation.expireSeconds(merged), 0)
+    // ProviderMetadata.channelMap encodes omitted counters as NSNull; live fallback must fill them while keeping stored 0.
+    let fromChannelMap = IOSQuotaPresentation.mergedMetadata(
+      ["upload": Int64(0), "download": NSNull(), "total": NSNull(), "expire": NSNull()],
+      fallbackUsage: fallback
+    )
+    XCTAssertEqual(fromChannelMap["upload"] as? Int64, 0)
+    XCTAssertEqual(IOSQuotaPresentation(metadata: fromChannelMap).remainingFraction ?? -1, 6144.0 / 8192.0, accuracy: 0.0001)
+    XCTAssertEqual(IOSQuotaPresentation.expireSeconds(fromChannelMap), 0)
     // Stored feed counters win over live account-page fallback.
     let stored = IOSQuotaPresentation.mergedMetadata(
       ["upload": Int64(10), "download": Int64(20), "total": Int64(100)],

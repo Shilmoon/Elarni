@@ -209,8 +209,8 @@ struct IOSQuotaPresentation {
   static func mergedMetadata(_ metadata: [String: Any], fallbackUsage: [String: Any]?) -> [String: Any] {
     guard let fallbackUsage else { return metadata }
     var merged = metadata
-    for key in ["upload", "download", "total", "expire"] where merged[key] == nil {
-      if let value = fallbackUsage[key] { merged[key] = value }
+    for key in ["upload", "download", "total", "expire"] where merged[key] == nil || merged[key] is NSNull {
+      if let value = fallbackUsage[key], !(value is NSNull) { merged[key] = value }
     }
     return merged
   }
