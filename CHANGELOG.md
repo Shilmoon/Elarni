@@ -6,6 +6,9 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
 
 ### Changed
 
+- For contributors: `elarni-domain` gains a shared `serverLocation` operation (supporting single,
+  batched, and region-code list requests) to parse provider server locations consistently across
+  platforms.
 - The DTLS library that the core's STUN code brings along is updated to pion/dtls 3.1.14. All
   platforms.
 - **Server tests make fewer connections to one server in a row.** Choosing the fastest server
