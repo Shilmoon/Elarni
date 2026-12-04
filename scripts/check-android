@@ -20,7 +20,6 @@ sys.path.insert(0, str(ROOT / 'scripts'))
 from check_report import record_check
 from shadowquic_fixture import redirecting_socks, shadowquic_peer
 from tuic_fixture import android_tuic_peer
-record_check(ROOT)
 
 parser = argparse.ArgumentParser()
 parser.add_argument('--serial', action='append', default=[],
@@ -39,6 +38,11 @@ if not args.serial and not args.avd:
     parser.error('name an emulator with --serial or boot one with --avd')
 if args.test_method and (args.case not in ('catalog', 'ui', 'vpn') or not re.fullmatch(r'[A-Za-z][A-Za-z0-9_]*', args.test_method)):
     parser.error('--test-method needs --case catalog, ui, or vpn and a Kotlin method name')
+# Started on its own while this machine's check slots are all taken, it may run on the Linux server instead.
+if not os.environ.get('ELARNI_CHECK_REPORT'):
+    from check_android_offload import run_or_return
+    run_or_return(args, sys.argv[1:], ROOT)
+record_check(ROOT)
 os.chdir(ROOT)
 sdk = Path(os.environ.get('ANDROID_HOME', Path.home() / 'Library/Android/sdk'))
 env = os.environ.copy()
