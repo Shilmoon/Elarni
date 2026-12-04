@@ -229,7 +229,7 @@ jobs:
     # Windows runs on the self-hosted VM on the Linux server (scripts/windows-ci-vm), which keeps its own caches;
     # pull requests from forks, and ELARNI_HOSTED runs, use the GitHub-hosted image, as in the linux job.
     runs-on: ${{ startsWith(matrix.os, 'windows') && !((github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository) || inputs.hosted || vars.ELARNI_HOSTED == 'true') && fromJSON('["self-hosted", "elarni-windows"]') || matrix.os }}
-    timeout-minutes: 60
+    timeout-minutes: 90
     strategy:
       fail-fast: false
       matrix:

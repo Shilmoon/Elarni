@@ -315,12 +315,12 @@ final class ElarniUITests: XCTestCase {
   // site gives one answer, marks its rule and dims the rest; clearing the check restores the path.
   @MainActor
   func testRoutingPathShowsStepsAndChecksASite() throws {
-    try routingPath(language: nil, words: RoutingWords(answer: "Stops at step 2:", rule: "All .ru sites", duplicate: "Duplicate", turnedOff: "is turned off"))
+    try routingPath(language: nil, words: RoutingWords(answer: "May stop at step 2:", rule: "All .ru sites", duplicate: "Duplicate", turnedOff: "is turned off"))
   }
 
   @MainActor
   func testRoutingPathInRussian() throws {
-    try routingPath(language: "ru", words: RoutingWords(answer: "Останавливается на шаге 2:", rule: "Все сайты .ru", duplicate: "Дублировать", turnedOff: "выключен"))
+    try routingPath(language: "ru", words: RoutingWords(answer: "Может остановиться на шаге 2:", rule: "Все сайты .ru", duplicate: "Дублировать", turnedOff: "выключен"))
   }
 
   private struct RoutingWords { let answer, rule, duplicate, turnedOff: String }
@@ -437,13 +437,13 @@ final class ElarniUITests: XCTestCase {
   @MainActor
   func testRoutingEditorAddsUndoesMovesAndSaves() throws {
     try routingEditor(language: nil, words: EditorWords(explain: "example.org and its subdomains.", oneChange: "1 change", twoChanges: "2 changes",
-      proxy: "Proxy", direct: "Direct", discard: "Discard", answer: "Stops at step 2:", dns: "DNS", advanced: "Advanced", rules: "Rules"))
+      proxy: "Proxy", direct: "Direct", discard: "Discard", answer: "May stop at step 2:", dns: "DNS", advanced: "Advanced", rules: "Rules"))
   }
 
   @MainActor
   func testRoutingEditorInRussian() throws {
     try routingEditor(language: "ru", words: EditorWords(explain: "example.org и его поддомены.", oneChange: "1 изменение", twoChanges: "2 изменения",
-      proxy: "Прокси", direct: "Напрямую", discard: "Не сохранять", answer: "Останавливается на шаге 2:", dns: "DNS", advanced: "Дополнительно", rules: "Правила"))
+      proxy: "Прокси", direct: "Напрямую", discard: "Не сохранять", answer: "Может остановиться на шаге 2:", dns: "DNS", advanced: "Дополнительно", rules: "Правила"))
   }
 
   private struct EditorWords { let explain, oneChange, twoChanges, proxy, direct, discard, answer, dns, advanced, rules: String }
@@ -1034,9 +1034,25 @@ final class ElarniUITests: XCTestCase {
   @MainActor
   private func replace(_ field: XCUIElement, text: String) {
     field.tap()
-    // The name and compact JSON fixtures each contain one paragraph. Use
-    // iOS paragraph selection without keyboard shortcuts or edit-menu timing.
-    field.tap(withNumberOfTaps: 3, numberOfTouches: 1)
+    // Clear existing text deterministically instead of relying solely on triple-tap
+    // timing, which can fall back to word selection under slow CI simulators.
+    if field.elementType == .textField {
+      for _ in 0..<3 {
+        let current = (field.value as? String) ?? ""
+        if current.isEmpty || current == field.placeholderValue { break }
+        field.coordinate(withNormalizedOffset: CGVector(dx: 0.98, dy: 0.5)).tap()
+        field.typeText(String(repeating: XCUIKeyboardKey.delete.rawValue, count: current.count))
+      }
+    } else {
+      field.tap(withNumberOfTaps: 3, numberOfTouches: 1)
+      field.typeText(XCUIKeyboardKey.delete.rawValue)
+      for _ in 0..<3 {
+        let remaining = (field.value as? String) ?? ""
+        if remaining.isEmpty || remaining == field.placeholderValue { break }
+        field.coordinate(withNormalizedOffset: CGVector(dx: 0.98, dy: 0.95)).tap()
+        field.typeText(String(repeating: XCUIKeyboardKey.delete.rawValue, count: remaining.count))
+      }
+    }
     field.typeText(text)
     XCTAssertEqual(field.value as? String, text)
   }
