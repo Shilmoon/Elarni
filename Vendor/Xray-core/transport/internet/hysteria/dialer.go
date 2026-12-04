@@ -112,10 +112,11 @@ func (c *connection) carrier() internet.CarrierProbe {
 				return false
 			}
 		},
-		Received: func() uint64 { return c.ConnectionStats().PacketsReceived },
-		Route:    route,
-		Done:     c.Context().Done(),
-		Fail:     c.close,
+		Received:   func() uint64 { return c.ConnectionStats().PacketsReceived },
+		Route:      route,
+		Done:       c.Context().Done(),
+		Fail:       c.close,
+		StallFails: true,
 	}
 }
 

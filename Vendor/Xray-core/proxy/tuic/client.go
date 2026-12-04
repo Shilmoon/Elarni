@@ -218,37 +218,46 @@ func (c *Client) listenUDP(ctx context.Context, dialer internet.Dialer) (conn ne
 // (internet.RedialBackoff): meanwhile a flow takes a retired connection at once if one is usable,
 // but no longer than the step, else waits within its own deadline. The flows still waiting when
 // the step ends share sing-quic's one dial, whose handshake gets its whole timeout from then, and
-// each gets that handshake's result (see handshakes); a flow that gave up starts none.
+// each gets that handshake's result (see handshakes); a flow that gave up starts none. When a
+// concurrent path change retired the upstream initialize just returned (errRetired), it retries on
+// the new current connection before trying fallback.
 func (c *Client) open(ctx context.Context, dialer internet.Dialer, flow func(context.Context, *quic.Client) error) error {
-	u, err := c.initialize(ctx, dialer)
-	if err != nil {
-		return err
-	}
-	if over, running := u.handshakes.Step(); running {
-		asking, stop := internet.ContextUntil(ctx, over)
-		retired := c.fallback(asking)
-		if retired != nil && flow(asking, retired.Client) == nil {
+	var u *upstream
+	var err error
+	for range 2 {
+		u, err = c.initialize(ctx, dialer)
+		if err != nil {
+			return err
+		}
+		if over, running := u.handshakes.Step(); running {
+			asking, stop := internet.ContextUntil(ctx, over)
+			retired := c.fallback(asking)
+			if retired != nil && flow(asking, retired.Client) == nil {
+				stop()
+				return nil
+			}
 			stop()
+			select {
+			case <-over:
+			case <-ctx.Done():
+			}
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			// a socket path change ends the wait: the handshake goes on the new path
+			if u, err = c.initialize(ctx, dialer); err != nil {
+				return err
+			}
+		}
+		if err := ctx.Err(); err != nil { // sing-quic would start a handshake that outlives the flow
+			return err
+		}
+		if err = flow(ctx, u.Client); err == nil {
 			return nil
 		}
-		stop()
-		select {
-		case <-over:
-		case <-ctx.Done():
+		if !goerrors.Is(err, errRetired) {
+			break
 		}
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		// a socket path change ends the wait: the handshake goes on the new path
-		if u, err = c.initialize(ctx, dialer); err != nil {
-			return err
-		}
-	}
-	if err := ctx.Err(); err != nil { // sing-quic would start a handshake that outlives the flow
-		return err
-	}
-	if err = flow(ctx, u.Client); err == nil {
-		return nil
 	}
 	if goerrors.Is(err, errRedialWait) { // the handshake the flow came for failed meanwhile
 		err = u.handshakes.latest()
@@ -709,6 +718,7 @@ func (c *ownedSocket) carrier() internet.CarrierProbe {
 			}
 			c.Close()
 		},
+		StallFails: true,
 	}
 }
 

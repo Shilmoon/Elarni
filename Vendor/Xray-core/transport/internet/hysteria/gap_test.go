@@ -6,12 +6,17 @@ import (
 	"testing"
 	"time"
 
+	"github.com/apernet/quic-go"
 	"github.com/xtls/xray-core/transport/internet"
 	"github.com/xtls/xray-core/transport/internet/stat"
 )
 
-// gapLength outlasts quic-go's network-change grace (5 s), after which failed sends closed the connection.
-const gapLength = 6500 * time.Millisecond
+// testGrace shortens quic-go's network-change grace so the gap test does not sleep through the
+// 5 s production grace; gapLength outlasts both testGrace and probeBound.
+const (
+	testGrace = 200 * time.Millisecond
+	gapLength = 700 * time.Millisecond
+)
 
 // openEchoing opens a stream on c and checks that it echoes.
 func openEchoing(t *testing.T, c *client) stat.Connection {
@@ -41,15 +46,24 @@ func echoesAgain(stream stat.Connection, bound time.Duration) error {
 // carry on once the next network is up (its socket follows the routes), but its check heard nothing and
 // closed it, and past five seconds of failed sends quic-go closed it too, ending every flow on it.
 func TestCarrierSurvivesAGapWithoutARoute(t *testing.T) {
+	t.Cleanup(quic.SetNetworkChangeGraceForTest(testGrace))
 	r := newRelay(t, echoServer(t).Addr())
 	c := pooledClient(t, r)
 	stream := openEchoing(t, c)
 	r.gap(true)
 	old := retired(t, c)
+	// Trigger sends both before and after testGrace so quic-go's send-error hold is exercised.
+	old.Ping()
+	select {
+	case <-old.Context().Done():
+		t.Fatal("a connection waiting for a network was closed before grace")
+	case <-time.After(testGrace + 100*time.Millisecond):
+	}
+	old.Ping()
 	select {
 	case <-old.Context().Done():
 		t.Fatal("a connection waiting for a network was closed during the gap")
-	case <-time.After(gapLength):
+	case <-time.After(gapLength - (testGrace + 100*time.Millisecond)):
 	}
 	r.gap(false)
 	if err := echoesAgain(stream, 5*time.Second); err != nil {
@@ -194,13 +208,48 @@ func TestAnUnsentPingIsNoUnansweredOne(t *testing.T) {
 	stream := openEchoing(t, c)
 	release := r.holdSends(t)
 	old := retired(t, c)
-	time.Sleep(probeBound * 3 / 2) // past the window
+	// Hold the PING for 60% of the window, then release it while cutting replies briefly so the
+	// server's answer arrives past start+probeBound but within opened+probeBound.
+	time.Sleep(probeBound * 3 / 5)
+	r.cut.Store(true)
 	release()
+	time.Sleep(probeBound * 3 / 5)
+	r.cut.Store(false)
 	time.Sleep(probeBound)
 	if !old.active() {
-		t.Fatal("a connection whose PING had not gone out was closed")
+		t.Fatal("a connection whose PING left late was closed before its answer window ended")
 	}
 	if err := echoesAgain(stream, 5*time.Second); err != nil {
 		t.Fatalf("a stream did not go on: %v", err)
+	}
+}
+
+// On a dead path whose route is still Available (e.g. a full congestion window / long PTO backoff),
+// the PING may never leave within probeBound and nothing arrives. The QUIC carrier must still fail
+// within probeBound instead of hanging until MaxIdleTimeout.
+func TestStalledPingWithAvailableRouteClosesWithinBound(t *testing.T) {
+	r := newRelay(t, echoServer(t).Addr())
+	c := pooledClient(t, r)
+	openEchoing(t, c)
+	r.cut.Store(true)
+	release := r.holdSends(t)
+	defer release()
+	old := retired(t, c)
+	deadline := time.Now().Add(probeBound + time.Second)
+	for {
+		if state, _ := old.watch.State(); state == internet.CarrierFailed {
+			break
+		}
+		if time.Now().After(deadline) {
+			state, _ := old.watch.State()
+			t.Fatalf("carrier state %v after probeBound; want CarrierFailed when PING stalled on available route", state)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	release() // unblock gapSocket.WriteTo so CloseWithError finishes tearing down the transport
+	select {
+	case <-old.Context().Done():
+	case <-time.After(time.Second):
+		t.Fatal("failed QUIC carrier did not close after CarrierWatch marked it failed")
 	}
 }
