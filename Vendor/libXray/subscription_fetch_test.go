@@ -283,7 +283,7 @@ func TestDownloadUpdateReportsPermanentRefusalsAndKeepsTransientErrors(t *testin
 		}
 	}
 
-	for _, code := range []string{"fetch_failed", "provider_unreachable", "fetch_cancelled", "rate_limited", "dns_failed"} {
+	for _, code := range []string{"assets_unavailable", "fetch_failed", "provider_unreachable", "fetch_cancelled", "rate_limited", "dns_failed"} {
 		downloadUpdate = func(context.Context, update.Request, string) (any, error) {
 			return nil, errors.New(code)
 		}

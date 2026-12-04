@@ -25,7 +25,12 @@ type Request struct {
 // that is set. It fails on a body of more than limit bytes.
 type Fetch func(ctx context.Context, address string, limit int64, destination string) ([]byte, error)
 
-var errUnsigned = errors.New("update_unsigned")
+var (
+	errUnsigned = errors.New("update_unsigned")
+	// Local directory creation or staging writes can fail transiently (e.g. disk full)
+	// and must stay retryable rather than permanently refusing a valid signed release.
+	errStorage = errors.New("assets_unavailable")
+)
 
 // Download leaves the release's package for this install in request.Directory, beside the
 // signed sums that vouch for it, where Staged and Stage find them. A release that is unsigned,
@@ -76,7 +81,7 @@ func download(ctx context.Context, request Request, current string, fetch Fetch)
 	}
 	clearDirectory(request.Directory)
 	if err := os.MkdirAll(request.Directory, 0o700); err != nil {
-		return Package{}, errInvalid
+		return Package{}, errStorage
 	}
 	path := filepath.Join(request.Directory, found.Name)
 	if _, err := fetch(ctx, source, maxPackage, path); err != nil {
@@ -88,7 +93,7 @@ func download(ctx context.Context, request Request, current string, fetch Fetch)
 	// The signed sums come last: Staged finds nothing until the package is whole.
 	for name, data := range map[string][]byte{SumsName: sums, SignatureName: signature} {
 		if err := os.WriteFile(filepath.Join(request.Directory, name), data, 0o600); err != nil {
-			return Package{}, errInvalid
+			return Package{}, errStorage
 		}
 	}
 	return found, nil

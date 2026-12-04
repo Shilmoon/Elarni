@@ -184,3 +184,58 @@ func TestDownloadEnforcesMaxAssets(t *testing.T) {
 		t.Fatalf("MaxAssets: got %v", err)
 	}
 }
+
+func TestDownloadStorageFailureIsRetryable(t *testing.T) {
+	private := testKey(t)
+	server, assets := newSite(private, "0.7.0", []byte("package"))
+
+	// 1. Failing to create the staging directory returns retryable assets_unavailable, not update_invalid.
+	parent := t.TempDir()
+	blocker := filepath.Join(parent, "blocked")
+	if err := os.WriteFile(blocker, []byte("not a dir"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	blockedDir := filepath.Join(blocker, "update")
+	_, err := Download(context.Background(), Request{Assets: assets, Kind: Deb, Directory: blockedDir}, "0.6.1", server.fetch)
+	if errorText(err) != "assets_unavailable" || Permanent(err) {
+		t.Fatalf("mkdir failure: err=%v permanent=%v, want retryable assets_unavailable", err, Permanent(err))
+	}
+	if err := os.Remove(blocker); err != nil {
+		t.Fatal(err)
+	}
+	got, err := Download(context.Background(), Request{Assets: assets, Kind: Deb, Directory: blockedDir}, "0.6.1", server.fetch)
+	if err != nil || got.Version != "0.7.0" {
+		t.Fatalf("retry after removing mkdir blocker: got=%+v err=%v", got, err)
+	}
+
+	// 2. Failing to write staged metadata (SHA256SUMS) after the signed package passes its checksum
+	// returns retryable assets_unavailable and allows the same release to succeed on retry.
+	directory := filepath.Join(t.TempDir(), "update")
+	request := Request{Assets: assets, Kind: Deb, Directory: directory}
+	obstruct := true
+	obstructingFetch := func(ctx context.Context, address string, limit int64, destination string) ([]byte, error) {
+		body, err := server.fetch(ctx, address, limit, destination)
+		if err == nil && destination != "" && obstruct {
+			obstruct = false
+			// Creating a directory where SHA256SUMS will be written forces os.WriteFile to fail on every OS.
+			if mkErr := os.Mkdir(filepath.Join(directory, SumsName), 0o700); mkErr != nil {
+				return nil, mkErr
+			}
+		}
+		return body, err
+	}
+	_, err = Download(context.Background(), request, "0.6.1", obstructingFetch)
+	if errorText(err) != "assets_unavailable" || Permanent(err) {
+		t.Fatalf("metadata write failure: err=%v permanent=%v, want retryable assets_unavailable", err, Permanent(err))
+	}
+	if left := entries(t, directory); len(left) != 0 {
+		t.Fatalf("failed staging left %v", left)
+	}
+	got, err = Download(context.Background(), request, "0.6.1", server.fetch)
+	if err != nil || got.Version != "0.7.0" {
+		t.Fatalf("retry after metadata write failure: got=%+v err=%v", got, err)
+	}
+	if staged, err := Staged(directory, Deb, "0.6.1"); err != nil || staged != got {
+		t.Fatalf("staged after retry: %+v, %v", staged, err)
+	}
+}
