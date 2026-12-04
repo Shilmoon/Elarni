@@ -43,4 +43,21 @@ class EngineTest {
         assertEquals("Equal ones keep the list order", "wifi", pick(wifi, second))
         assertEquals("Equal ones keep the list order", "second wifi", pick(second, wifi))
     }
+
+    // P1 #3: When the VPN shadows activeNetwork, Android's best-matching non-VPN internet network (e.g. an
+    // unvalidated Wi-Fi the user chose to keep) takes precedence over preferredPhysical()'s ranked guess.
+    @Test fun bestMatchingPhysicalNetworkOverridesRankedGuessWhenTracked() {
+        val unvalidatedWifi = Path("unvalidated-wifi", validated = false, Transport.WiFi)
+        val validatedCellular = Path("cellular", validated = true, Transport.Cellular)
+        val rankedFallback = { Engine.preferredPhysical(listOf(unvalidatedWifi, validatedCellular), Path::validated, Path::transport) }
+        assertEquals("Fallback ranks validated cellular first", validatedCellular, rankedFallback())
+        assertEquals("Tracked best-matching unvalidated Wi-Fi wins over ranked guess",
+            unvalidatedWifi, Engine.choosePhysical(active = null, bestTracked = true, best = unvalidatedWifi, fallback = rankedFallback))
+        assertNull("Tracked null means offline, never falls back to ranked guess",
+            Engine.choosePhysical(active = null, bestTracked = true, best = null, fallback = rankedFallback))
+        assertEquals("Untracked (API 30 / pre-callback) uses ranked fallback",
+            validatedCellular, Engine.choosePhysical(active = null, bestTracked = false, best = null, fallback = rankedFallback))
+        assertEquals("Physical activeNetwork always wins",
+            unvalidatedWifi, Engine.choosePhysical(active = unvalidatedWifi, bestTracked = true, best = validatedCellular, fallback = rankedFallback))
+    }
 }

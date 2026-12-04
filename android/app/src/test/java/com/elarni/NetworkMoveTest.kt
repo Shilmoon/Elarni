@@ -373,6 +373,48 @@ class NetworkMoveTest {
         assertEquals(genB, second.generation)
     }
 
+    // P1 #1: Wi-Fi joins while VPN is establishing on cellular; physical callback updates selected to Wi-Fi before
+    // own VPN enters shadowing. Entering shadowing must reconcile cellular -> Wi-Fi once and not replay it on VPN stop.
+    @Test fun handoverObservedJustBeforeOwnVpnEntersShadowingIsReconciledOnce() {
+        val watch = NetworkWatch()
+        assertFalse(watch.changed(used = 2, selected = 2))
+        assertTrue(watch.defaultAvailable(2))
+        val before = watch.generation
+        // Physical callback observes Wi-Fi (1) while still unshadowed (cellular 2 still up, selfOnly = false).
+        assertFalse("Unshadowed physical callback records selected without moving", watch.changed(used = 2, selected = 1))
+        assertEquals(before, watch.generation)
+        // Own VPN (9) now becomes default before defaultCallback delivered Wi-Fi (1).
+        assertTrue("Entering shadowing must report the pending 2 -> 1 handover once", watch.defaultAvailable(9, ownVpn = true))
+        assertEquals(before + 1, watch.generation)
+        // Repeating own VPN capabilities or stopping the VPN on Wi-Fi (1) must NOT fire another move.
+        assertFalse("Repeat own VPN callback", watch.defaultAvailable(9, ownVpn = true))
+        assertFalse("Own VPN lost", watch.defaultLost(9))
+        assertFalse("Default restored to Wi-Fi (1)", watch.defaultAvailable(1))
+        assertEquals(before + 1, watch.generation)
+    }
+
+    // P1 #2: After Wi-Fi takes over from cellular, cellular later leaves while Engine.network still names cellular.
+    // Core cleanup still runs (moved = true), but activePathChanged must be false so fetches started on Wi-Fi stay alive.
+    @Test fun lateLossOfRetiredNetworkDoesNotCancelFetchesOnReplacementPath() {
+        val watch = NetworkWatch()
+        assertFalse(watch.changed(used = 2, selected = 2))
+        assertTrue(watch.defaultAvailable(2))
+        assertFalse(watch.defaultAvailable(9, ownVpn = true))
+
+        // Handover cellular (2) -> Wi-Fi (1) while cellular remains up: both moved and activePathChanged are true.
+        val handover = watch.changedDetails(used = 2, selected = 1)
+        assertEquals(NetworkWatch.Change(moved = true, activePathChanged = true), handover)
+
+        // Later cellular (2) finally disconnects while Wi-Fi (1) stays selected: core cleans up (moved = true),
+        // but new sockets' active path did not change again (activePathChanged = false).
+        val retired = watch.changedDetails(left = 2, used = 2, selected = 1)
+        assertEquals(NetworkWatch.Change(moved = true, activePathChanged = false), retired)
+
+        // A gateway/link change on the active Wi-Fi (1) still changes the active path.
+        val linkMoved = watch.changedDetails(link = 1, used = 1, selected = 1)
+        assertEquals(NetworkWatch.Change(moved = true, activePathChanged = true), linkMoved)
+    }
+
     // Inside its own VPN the app's default network is the VPN, so the physical network the core uses changes without it.
     @Test fun theSelectedPhysicalNetworkChangesOnlyWhenAnotherIsSelected() {
         val watch = NetworkWatch()

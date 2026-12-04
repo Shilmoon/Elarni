@@ -196,14 +196,28 @@ class NetworkWatch {
     } == true
     /** The network left; true when it was there. */
     fun lost(network: Long) = networks.remove(network) != null
+    /** What [changedDetails] found for the core and for in-flight fetches. */
+    data class Change(
+        /** True when the core's sockets' path changed (tell the core and advance [generation]). */
+        val moved: Boolean,
+        /** True when the active path used by new sockets itself changed (also cancel in-flight fetches),
+         *  as opposed to only a previously used network leaving after the active path already moved on. */
+        val activePathChanged: Boolean,
+    )
     /** The default network is [network]; true when it moved, which is a change of the path: new sockets leave through the
-     *  new one, and the caller tells the core. This app's own VPN ([ownVpn]) moves nothing: Android may report it as this
-     *  app's default although the VPN leaves the app out, and the core's sockets keep the physical network. While it shadows
-     *  the default callback, [changed] watches the selected physical network instead. */
+     *  new one, and the caller tells the core. This app's own VPN ([ownVpn]) moves nothing by itself: Android may report it as
+     *  this app's default although the VPN leaves the app out, and the core's sockets keep the physical network. On entry to
+     *  shadowing, any physical handover already observed in [selected] while unshadowed is reconciled and reported once; while
+     *  shadowed, [changedDetails] watches the selected physical network instead. */
     fun defaultAvailable(network: Long, ownVpn: Boolean = false): Boolean {
         if (ownVpn) {
+            val entering = ownVpnDefault == null
             ownVpnDefault = network
-            if (default == null && selectedKnown) default = selected
+            if (entering && selectedKnown) {
+                val pending = default != null && default != selected
+                default = selected
+                if (pending) { count.incrementAndGet(); return true }
+            }
             return false
         }
         ownVpnDefault = null
@@ -228,16 +242,20 @@ class NetworkWatch {
     val generation get() = count.get()
     /** A physical network came, went or changed: [left] the one that went, [link] the one whose addresses or routes changed;
      *  [used] is the network the running core uses ([Engine.network]), [selected] the physical one its sockets take now
-     *  ([Engine.physical]), [selfOnly] inside this app's own VPN, where the default network is the VPN. True when the core's
-     *  sockets' path changed, which the caller tells the core: the network it uses left, the selected network's addresses or
-     *  routes changed (a gateway too), or another physical network is selected while this app's own VPN shadows the default
-     *  network callback ([selfOnly] or [ownVpnDefault]). A standby network that came or changed is no change of the path. */
-    fun changed(left: Long? = null, link: Long? = null, used: Long?, selected: Long?, selfOnly: Boolean = false): Boolean {
+     *  ([Engine.physical]), [selfOnly] inside this app's own VPN, where the default network is the VPN. Reports both whether
+     *  the core's sockets' path changed ([Change.moved]) and whether the active path for new sockets itself changed
+     *  ([Change.activePathChanged]): a late loss of a previously used network after the active path already moved on cleans up
+     *  old core sockets without cancelling fetches already started on the replacement path. */
+    fun changedDetails(left: Long? = null, link: Long? = null, used: Long?, selected: Long?, selfOnly: Boolean = false): Change {
         val shadowed = selfOnly || ownVpnDefault != null
         val selectedMoved = selected(selected)
         if (shadowed && (selectedMoved || default == null)) default = selected
-        val moved = left != null && left == used || link != null && link == selected || selectedMoved && shadowed
+        val activePathChanged = link != null && link == selected || selectedMoved && shadowed
+        val moved = left != null && left == used || activePathChanged
         if (moved) count.incrementAndGet()
-        return moved
+        return Change(moved = moved, activePathChanged = activePathChanged)
     }
+    /** Boolean shorthand for [changedDetails]'s [Change.moved]. */
+    fun changed(left: Long? = null, link: Long? = null, used: Long?, selected: Long?, selfOnly: Boolean = false): Boolean =
+        changedDetails(left, link, used, selected, selfOnly).moved
 }
