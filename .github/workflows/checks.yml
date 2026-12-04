@@ -238,7 +238,7 @@ jobs:
         if: runner.environment == 'self-hosted'
         # Old reports would pile up and be uploaded again; the packaging scripts refuse a non-empty output folder.
         run: git clean -fdq && rm -rf .build/check-results .build/release-candidate .build/diagnostics-windows
-      - uses: jdx/mise-action@6be3c7ed4c21d4f76b208d351d95aac273ebb76d # v5.2.4
+      - uses: jdx/mise-action@924e7c586e33d7d4bae9c14e26c5d22e2beb6e78 # v5.3.0
         with:
           version: 2026.9.8
           # A self-hosted runner keeps its installs; restoring the 2 GB cache over them took 6 minutes.
