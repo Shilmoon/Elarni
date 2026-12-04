@@ -15,9 +15,10 @@ import java.net.ServerSocket
 import java.net.Socket
 import java.net.URI
 import java.util.concurrent.ExecutorService
-import java.util.concurrent.Executors
 import java.util.concurrent.Future
+import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.ThreadFactory
+import java.util.concurrent.ThreadPoolExecutor
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 import java.io.File
@@ -517,10 +518,10 @@ class Engine(private val app: ElarniApplication, private val assets: RoutingAsse
 
 /** Separates connection-critical DNS lookups (startup, handover, start-retry) from bulk probe lookups so
  *  uninterruptible native `getAllByName()` calls on a dead network during a 32-worker server-test batch
- *  cannot starve tunnel startup or path moves. */
+ *  cannot starve tunnel startup or path moves, while keeping full 32-worker concurrency for failover batches. */
 internal class DnsPools(
-    private val critical: ExecutorService = Executors.newFixedThreadPool(16, namedDaemon("elarni-dns-critical")),
-    private val probe: ExecutorService = Executors.newFixedThreadPool(32, namedDaemon("elarni-dns-probe")),
+    private val critical: ExecutorService = boundedPool(CRITICAL_THREADS, "elarni-dns-critical"),
+    private val probe: ExecutorService = boundedPool(PROBE_THREADS, "elarni-dns-probe"),
 ) {
     fun lookUp(names: Collection<String>, bulk: Boolean, resolve: (String) -> List<InetAddress>): Lookups {
         val pool = if (bulk) probe else critical
@@ -528,6 +529,11 @@ internal class DnsPools(
     }
     fun shutdownNow() { critical.shutdownNow(); probe.shutdownNow() }
     companion object {
+        const val CRITICAL_THREADS = 32
+        const val PROBE_THREADS = 32
+        private fun boundedPool(threads: Int, prefix: String): ExecutorService =
+            ThreadPoolExecutor(threads, threads, 60L, TimeUnit.SECONDS, LinkedBlockingQueue(), namedDaemon(prefix))
+                .apply { allowCoreThreadTimeOut(true) }
         private fun namedDaemon(prefix: String): ThreadFactory {
             val count = AtomicInteger()
             return ThreadFactory { task -> Thread(task, "$prefix-${count.incrementAndGet()}").apply { isDaemon = true } }

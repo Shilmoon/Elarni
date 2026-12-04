@@ -475,9 +475,7 @@ data class Cidr(val address: BigInteger, val bits: Int, val width: Int) {
             val needed = required.map { parse(it, resolve) }
                 .filter { it.width == 32 || routesIPv6 }
                 .flatMap { range -> remaining.fold(listOf(range)) { acc, existing -> acc.flatMap { it.subtract(existing) } } }
-            val result = (remaining + needed).distinct()
-            if (result.size > 4096) throw AppFailure("invalid_settings")
-            return result
+            return (remaining + needed).distinct()
         }
     }
 }

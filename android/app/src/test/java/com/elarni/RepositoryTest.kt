@@ -38,6 +38,17 @@ class RepositoryTest {
         assertTrue(ElarniVpnService.needsLockdownRebuild(apps = false to listOf("com.a"), keepDiscovery = true, lockdown = true))
         assertFalse(ElarniVpnService.needsLockdownRebuild(apps = null, keepDiscovery = true, lockdown = true))
         assertFalse(ElarniVpnService.needsLockdownRebuild(apps = null, keepDiscovery = false, lockdown = false))
+        // Per-app lockdown notice reports only when the split state actually changed (not for keepDiscovery-only rebuilds).
+        assertFalse("perAppMode off lockdown on must not show per-app notice",
+            Repository.shouldReportLockdownNotice(on = true, hadSplitsApps = false, hadSplitDropped = false, nowSplitsApps = false, nowSplitDropped = false))
+        assertFalse("perAppMode off lockdown off must not show per-app notice",
+            Repository.shouldReportLockdownNotice(on = false, hadSplitsApps = false, hadSplitDropped = false, nowSplitsApps = false, nowSplitDropped = false))
+        assertFalse("keepDiscovery-only rebuild while already splitDropped must not repeat per-app notice",
+            Repository.shouldReportLockdownNotice(on = true, hadSplitsApps = false, hadSplitDropped = true, nowSplitsApps = false, nowSplitDropped = true))
+        assertTrue("Split tunnel entering lockdown reports per-app notice",
+            Repository.shouldReportLockdownNotice(on = true, hadSplitsApps = true, hadSplitDropped = false, nowSplitsApps = false, nowSplitDropped = true))
+        assertTrue("Dropped-split tunnel leaving lockdown reports per-app notice",
+            Repository.shouldReportLockdownNotice(on = false, hadSplitsApps = false, hadSplitDropped = true, nowSplitsApps = true, nowSplitDropped = false))
     }
     @Test fun serviceFinishStateNeverStripsForegroundFromANewerStart() {
         val state = ServiceFinishState()
@@ -87,11 +98,11 @@ class RepositoryTest {
         assertFalse("Running core (e.g. failed lockdown rebuild before stop) keeps its service", Repository.shouldFinishAfterFailure(wantsRecovery = false, engineRunning = true, sleeping = false))
         assertFalse(Repository.shouldFinishAfterFailure(wantsRecovery = false, engineRunning = false, sleeping = true))
     }
-    @Test fun requestConnectClearsPreConnectApprovalWithoutClearingActiveSessionApproval() {
-        assertTrue("Fresh Connect from disconnected clears a pre-Connect approval so approveSource fails cleanly with approval_expired",
-            Repository.clearsApprovalOnConnect(hadIntent = false))
-        assertFalse("Resuming while connectionIntent is already true (e.g. from sleep pause) keeps an active approval open",
-            Repository.clearsApprovalOnConnect(hadIntent = true))
+    @Test fun requestConnectClearsOnlyResourceApprovalsAndKeepsSubscriptionApprovals() {
+        assertTrue("Connect clears resource approvals whose pre-Connect catalog snapshot depends on revision",
+            Repository.clearsApprovalOnConnect(isResourceApproval = true))
+        assertFalse("Connect preserves subscription approvals (approveSource rebases onto catalog.copy())",
+            Repository.clearsApprovalOnConnect(isResourceApproval = false))
     }
     // The rebuilt tunnel's state says what changed. Turned off under Only listed apps with none of its apps installed, the
     // split lets no other app in, and the state says so, as for the app removed while connected.

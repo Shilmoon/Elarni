@@ -127,26 +127,28 @@ class RoutingPathTest {
         val overviewRequest = RoutingExplain.overviewRequest("{}", files, false)
         assertEquals(setOf("profile", "files", "serverCarriesUdp"), overviewRequest.keys().asSequence().toSet())
         assertFalse(overviewRequest.getBoolean("serverCarriesUdp"))
+        fun explainRoutes(settings: JSONObject, lockdown: Boolean = false) =
+            RoutingExplain.routes(settings, lockdown = lockdown, resolve = java.net.InetAddress::getByName)
         // Outside System VPN the network routes do not apply.
-        assertNull(RoutingExplain.routes(obj("xrayTunEnabled" to false, "includedRoutes" to org.json.JSONArray(listOf("10.0.0.0/8")))))
-        val routes = RoutingExplain.routes(obj("xrayTunEnabled" to true, "includedRoutes" to org.json.JSONArray(listOf("10.0.0.0/8")),
+        assertNull(explainRoutes(obj("xrayTunEnabled" to false, "includedRoutes" to org.json.JSONArray(listOf("10.0.0.0/8")))))
+        val routes = explainRoutes(obj("xrayTunEnabled" to true, "includedRoutes" to org.json.JSONArray(listOf("10.0.0.0/8")),
             "excludedRoutes" to org.json.JSONArray(listOf("10.1.0.0/16")), "includeAllNetworks" to true))!!
         // includeAllNetworks expands included routes to all IPv4/IPv6 while excluding discovery/loopback.
         assertEquals(listOf("0.0.0.0/0", "::/0"), routes.strings("included"))
         assertTrue(routes.strings("excluded").containsAll(listOf("10.1.0.0/16", "127.0.0.0/8", "224.0.0.0/4")))
         assertTrue(routes.getBoolean("includeAll"))
         // With custom included routes, required FakeDNS / tunnel DNS pools are appended.
-        val custom = RoutingExplain.routes(obj("xrayTunEnabled" to true, "includedRoutes" to org.json.JSONArray(listOf("10.0.0.0/8")),
+        val custom = explainRoutes(obj("xrayTunEnabled" to true, "includedRoutes" to org.json.JSONArray(listOf("10.0.0.0/8")),
             "excludedRoutes" to org.json.JSONArray(listOf("10.1.0.0/16")), "includeAllNetworks" to false))!!
         assertTrue(custom.strings("included").containsAll(listOf("10.0.0.0/8", "198.18.0.0/15", "198.51.100.252/30")))
         assertTrue(custom.strings("excluded").containsAll(listOf("10.1.0.0/16", "224.0.0.0/4", "255.255.255.255/32", "ff00::/8", "127.0.0.0/8", "::1/128")))
         // With IPv6 included, IPv6 FakeDNS / tunnel DNS pools are appended too.
-        val defaultRoutes = RoutingExplain.routes(obj("xrayTunEnabled" to true, "includedRoutes" to org.json.JSONArray(listOf("0.0.0.0/0", "::/0")),
+        val defaultRoutes = explainRoutes(obj("xrayTunEnabled" to true, "includedRoutes" to org.json.JSONArray(listOf("0.0.0.0/0", "::/0")),
             "excludedRoutes" to org.json.JSONArray(), "includeAllNetworks" to false))!!
         assertTrue(defaultRoutes.strings("included").containsAll(listOf("198.18.0.0/15", "fc00::/18")))
         assertTrue(defaultRoutes.strings("excluded").containsAll(listOf("224.0.0.0/4", "255.255.255.255/32", "ff00::/8", "127.0.0.0/8", "::1/128")))
         // Under Android lockdown ("Block connections without VPN"), discovery multicast stays inside the VPN while loopback stays excluded.
-        val lockdownRoutes = RoutingExplain.routes(obj("xrayTunEnabled" to true, "includedRoutes" to org.json.JSONArray(listOf("0.0.0.0/0", "::/0")),
+        val lockdownRoutes = explainRoutes(obj("xrayTunEnabled" to true, "includedRoutes" to org.json.JSONArray(listOf("0.0.0.0/0", "::/0")),
             "excludedRoutes" to org.json.JSONArray(), "includeAllNetworks" to false), lockdown = true)!!
         assertFalse(lockdownRoutes.strings("excluded").contains("224.0.0.0/4"))
         assertFalse(lockdownRoutes.strings("excluded").contains("255.255.255.255/32"))
@@ -154,7 +156,7 @@ class RoutingPathTest {
         assertTrue(lockdownRoutes.strings("excluded").containsAll(listOf("127.0.0.0/8", "::1/128")))
         // An open tunnel built before lockdown turned on still excludes discovery until reconnected;
         // when disconnected, lockdown predicts the next tunnel.
-        val activeBeforeLockdown = RoutingExplain.routes(
+        val activeBeforeLockdown = explainRoutes(
             obj("xrayTunEnabled" to true, "includedRoutes" to org.json.JSONArray(listOf("0.0.0.0/0", "::/0")), "excludedRoutes" to org.json.JSONArray()),
             lockdown = RoutingExplain.keepDiscovery(tunnelOpen = true, tunnelKeepDiscovery = false, lockdown = true),
         )!!
@@ -181,7 +183,7 @@ class RoutingPathTest {
             "includedRoutes" to org.json.JSONArray(listOf("0.0.0.0/0", "::/0")),
             "excludedRoutes" to org.json.JSONArray(listOf("198.18.0.0/15", "198.51.100.0/24", "fc00::/7")),
             "includeAllNetworks" to false,
-        ))!!
+        ), resolve = java.net.InetAddress::getByName)!!
         // Required IPv4 & IPv6 tunnel DNS and FakeDNS addresses stay inside the tunnel (not in excluded).
         assertFalse("IPv4 FakeDNS must not be excluded", excludedCovers(overlapping, "198.18.0.81"))
         assertFalse("IPv4 tunnel DNS must not be excluded", excludedCovers(overlapping, "198.51.100.254"))
@@ -197,7 +199,7 @@ class RoutingPathTest {
             "includedRoutes" to org.json.JSONArray(listOf("0.0.0.0/0", "::/0")),
             "excludedRoutes" to org.json.JSONArray(listOf("::/0", "198.18.0.0/15")),
             "includeAllNetworks" to false,
-        ))!!
+        ), resolve = java.net.InetAddress::getByName)!!
         assertFalse("IPv6 FakeDNS not added when ::/0 is excluded", ipv6Excluded.strings("included").contains("fc00::/18"))
         assertTrue("::/0 remains excluded", excludedCovers(ipv6Excluded, "fc00::5"))
         assertFalse("IPv4 FakeDNS stays inside the tunnel", excludedCovers(ipv6Excluded, "198.18.0.81"))

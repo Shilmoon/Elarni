@@ -90,4 +90,16 @@ class CidrRoutesTest {
             assertTrue("Lockdown route should cover $ip", locked.covers(ip))
         }
     }
+
+    @Test fun addingRequiredDnsRangesNeverFailsValidRemainingRouteLists() {
+        // 33 scattered IPv6 /128 exclusions plus overlapping FakeDNS/DNS exclusions stay below left()'s bound
+        // while requiring all four DNS/FakeDNS ranges to be restored without failing a post-merge cap.
+        val excluded = (1..32).map { index -> "2001:db8:${index.toString(16)}::1/128" } + listOf("198.18.0.0/15", "fc00::/7")
+        val list = routes(included = listOf("0.0.0.0/0", "::/0"), excluded = excluded)
+        assertTrue(list.covers("198.51.100.254"))
+        assertTrue(list.covers("198.18.0.81"))
+        assertTrue(list.covers("fdfe:dcba:9876::2"))
+        assertTrue(list.covers("fc00::5"))
+        assertFalse(list.covers("2001:db8:1::1"))
+    }
 }

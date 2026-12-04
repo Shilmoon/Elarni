@@ -52,6 +52,17 @@ fun internalConnectToken(context: Context): String {
 fun isInternalConnect(expected: String, action: String?, token: String?): Boolean =
     action == ACTION_OPEN_CONNECT && RemoteControl.authorized(expected, token)
 
+enum class OpenConnectOutcome { CONNECT, CONFIRM, IGNORE }
+
+/** How [MainActivity] handles an [ACTION_OPEN_CONNECT] intent: internal callers carrying this install's
+ *  token connect directly; intents missing or mismatching the token (including pre-upgrade widget
+ *  PendingIntents or external callers) fall back to the confirmation dialog rather than dropping silently. */
+fun openConnectOutcome(expected: String, action: String?, token: String?): OpenConnectOutcome = when {
+    action != ACTION_OPEN_CONNECT -> OpenConnectOutcome.IGNORE
+    isInternalConnect(expected, action, token) -> OpenConnectOutcome.CONNECT
+    else -> OpenConnectOutcome.CONFIRM
+}
+
 enum class ViewLinkAction { CONNECT, DISCONNECT, STATUS, IMPORT }
 
 /** Classifies an exported `ACTION_VIEW` URI for confirmation or status display in [MainActivity]. */

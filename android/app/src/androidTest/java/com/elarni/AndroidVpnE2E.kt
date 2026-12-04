@@ -1082,12 +1082,29 @@ class AndroidVpnE2E {
             call("import", obj("text" to "socks://127.0.0.1:${upstream.port}#Removal%20fixture"))
             val node = snapshot().nodes.single().getString("id")
             call("select", obj("id" to node))
-            // An approval built before Connect would undo it: approving it later saved connectionIntent=false.
-            val warning = call("import", obj("text" to reviewFeed)).getJSONObject("warning")
+            // A resource approval built before Connect holds the pre-Connect catalog snapshot and expires cleanly on Connect...
+            call("saveRouting", obj("text" to obj("Name" to "Review", "RemoteDNSType" to "DoU", "RemoteDNSIP" to "1.1.1.1",
+                "DomesticDNSType" to "DoU", "DomesticDNSIP" to "8.8.8.8", "Geositeurl" to reviewFeed).toString()))
+            val reviewRoute = snapshot().routes.single().getString("id")
+            val resourceWarning = call("refreshGeofiles", obj("id" to reviewRoute)).getJSONObject("warning")
             connect()
-            val refused = try { call("approveSource", obj("token" to warning.getString("token"))); "approved" } catch (error: AppFailure) { error.code }
+            val refused = try { call("approveResource", obj("token" to resourceWarning.getString("token"))); "approved" } catch (error: AppFailure) { error.code }
             assertEquals("approval_expired", refused)
             assertTrue(snapshot().data.optBoolean("connectionIntent"))
+            call("deleteRouting", obj("id" to reviewRoute))
+            // ...while a subscription approval built before Connect stays open and rebases onto the connected catalog.
+            repo.requestStop(); ui.waitUntil(10_000) { repo.state.value.connection == "disconnected" }
+            HTTPFixture().use { feed ->
+                feed.body = "socks://127.0.0.1:${upstream.port}#Approved%20after%20connect"
+                val subWarning = call("import", obj("text" to feed.url)).getJSONObject("warning")
+                connect()
+                assertEquals(subWarning.getString("token"), repo.state.value.approval?.string("token"))
+                call("approveSource", obj("token" to subWarning.getString("token")))
+                assertTrue(snapshot().data.optBoolean("connectionIntent"))
+                assertEquals("connected", repo.state.value.connection)
+                val addedSource = snapshot().sources.single { it.string("url") == feed.url }.getString("id")
+                call("deleteSource", obj("id" to addedSource))
+            }
             // Settings the running core does not read keep it, and with it every connection and counter.
             assertTrue(traffic("a", "tcp", httpPort).contains("proxy:elarni-synthetic"))
             ui.waitUntil(6000) { Native.call("getRuntimeMetrics").optLong("uplinkBytes") > 0 }

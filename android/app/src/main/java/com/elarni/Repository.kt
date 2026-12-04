@@ -6,14 +6,15 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.VpnService
 import android.os.Build
-import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
@@ -147,10 +148,19 @@ class Repository(private val app: ElarniApplication) {
         /** The codes [report] passes on that say something is back to normal: once the app has shown one, it is no longer the
          *  state's error ([clearError]); its recent issue stays. */
         val notices = setOf("per_app_lockdown_off")
-        /** Whether [requestConnect] should clear an open approval: a fresh Connect from disconnected
-         *  (`hadIntent == false`) closes a pre-Connect review so it cannot linger or race the new session,
-         *  while resuming an already-intended session (such as from sleep pause) keeps an open review. */
-        fun clearsApprovalOnConnect(hadIntent: Boolean): Boolean = !hadIntent
+        /** Whether a completed lockdown tunnel rebuild should report a per-app lockdown notice: only when the
+         *  tunnel's per-app split state actually changed (not when only local-discovery routing toggled). */
+        fun shouldReportLockdownNotice(
+            on: Boolean,
+            hadSplitsApps: Boolean,
+            hadSplitDropped: Boolean,
+            nowSplitsApps: Boolean,
+            nowSplitDropped: Boolean,
+        ): Boolean = if (on) hadSplitsApps && nowSplitDropped else hadSplitDropped && nowSplitsApps
+        /** Whether [requestConnect] should clear an open approval: resource reviews ([isResourceApproval])
+         *  snapshot the pre-Connect catalog and check [revision], so Connect clears them cleanly; subscription
+         *  reviews rebase onto the current catalog in `approveSource` and stay open across Connect. */
+        fun clearsApprovalOnConnect(isResourceApproval: Boolean): Boolean = isResourceApproval
         /** Whether a subscription warning must keep an already displayed approval intact rather than replacing it:
          *  background refreshes record their own retry wait without evicting a pending import or active review. */
         fun preservesActiveApproval(manual: Boolean, hasActiveApproval: Boolean): Boolean = !manual && hasActiveApproval
@@ -514,11 +524,12 @@ class Repository(private val app: ElarniApplication) {
             if (catalog.settings.optBoolean("xrayTunEnabled") && VpnService.prepare(app) != null) throw AppFailure("vpn_consent_required")
             if (manual) automation.rearm(Automation.clock())
             stopRequested.set(false)
-            if (clearsApprovalOnConnect(catalog.data.optBoolean("connectionIntent"))) approval = null
+            if (clearsApprovalOnConnect(isResourceApproval = approval?.command?.isNotEmpty() == true)) approval = null
             automation.intent = true
             withoutListedApp = false; wakeResuming = false
             catalog.data.put("connectionIntent", true).put("automationEpisode", automation.episode())
-            // Clear a pre-Connect review above so it closes cleanly on Connect rather than lingering stale.
+            // Resource approvals snapshot the pre-Connect catalog and check revision; subscription approvals
+            // rebase onto catalog.copy() in approveSource so they stay open across Connect.
             // Connect works without the save, as Stop does.
             runCatching { persist(catalog) }.onFailure { if (it is Exception) report(it) }; revision++; state("connecting")
             try { app.startForegroundService(Intent(app, ElarniVpnService::class.java).setAction(ElarniVpnService.CONNECT).putExtra(ElarniVpnService.GENERATION, generation)
@@ -1389,11 +1400,14 @@ class Repository(private val app: ElarniApplication) {
         val service = engine.service ?: return
         val lockdown = service.readLockdown()
         syncTunnelState(tunnelOpen = service.tunnelOpen, keepDiscovery = service.keepDiscovery, lockdown = Build.VERSION.SDK_INT >= 29 && lockdown)
-        val on = lockdownSwitch(engine.running && service.tunnelOpen, service.splitsApps, service.splitDropped, lockdown, service.keepDiscovery) ?: run { lockdownFailure = null; return }
+        val hadSplitsApps = service.splitsApps
+        val hadSplitDropped = service.splitDropped
+        val on = lockdownSwitch(engine.running && service.tunnelOpen, hadSplitsApps, hadSplitDropped, lockdown, service.keepDiscovery) ?: run { lockdownFailure = null; return }
         val attempt = "$lockdown:$revision"
         if (lockdownFailure == attempt) return
         lockdownFailure = attempt.takeIf { restart(generation) == RestartOutcome.FAILED }
-        if (lockdownFailure == null && engine.running && mutable.value.connection == "connected" && engine.service?.let { if (on) it.splitDropped else it.splitsApps } == true)
+        if (lockdownFailure == null && engine.running && mutable.value.connection == "connected" &&
+            engine.service?.let { shouldReportLockdownNotice(on, hadSplitsApps, hadSplitDropped, it.splitsApps, it.splitDropped) } == true)
             report(AppFailure(lockdownNotice(on, engine.noListedAppInstalled(catalog.settings))))
     }
     /** The user still wants the connection, and neither the screen pause nor a Disconnect holds it. */
@@ -1642,9 +1656,8 @@ class Repository(private val app: ElarniApplication) {
                             wakeResuming = false
                             commitStartCatalog(editsBefore)
                             automation.healthy(Automation.clock()); state("connected")
-                        } catch (error: CancellationException) {
-                            throw error
                         } catch (error: Exception) {
+                            currentCoroutineContext().ensureActive()
                             if (!dropped(error)) {
                                 check(generation)
                                 if (keptAfter(error)) {
@@ -1658,8 +1671,8 @@ class Repository(private val app: ElarniApplication) {
                                     if (shouldFinishAfterFailure(wantsRecovery(), engine.running, automation.sleeping)) engine.service?.finish()
                                 } else {
                                     state("failed")
-                                    report(error)
                                     automation.schedule(Automation.clock())
+                                    if (automation.exhausted) report(error)
                                 }
                             }
                         }
@@ -1676,8 +1689,10 @@ class Repository(private val app: ElarniApplication) {
                 automation.whitelist != mutable.value.whitelistMode) {
                 catalog.data.put("automationEpisode", episode); edits++; publish()
             }
-        } catch (error: CancellationException) { throw error }
-        catch (error: Exception) { if (code(error) != "cancelled") report(error) }
+        } catch (error: Exception) {
+            currentCoroutineContext().ensureActive()
+            if (code(error) != "cancelled") report(error)
+        }
         finally { mutex.unlock() }
     }
     /** [id]'s 3x-ui account page (whether the account is enabled and online), asked live (D-4). Null when the provider has none
@@ -1749,8 +1764,10 @@ class Repository(private val app: ElarniApplication) {
             }
             if (catalog.settings.optBoolean("expiryReminders")) app.expiryNotification(catalog.sources)
             if (approval != null) app.approvalNotification()
-        } catch (error: CancellationException) { throw error }
-        catch (error: Exception) { if (code(error) != "cancelled") report(error) }
+        } catch (error: Exception) {
+            currentCoroutineContext().ensureActive()
+            if (code(error) != "cancelled") report(error)
+        }
         finally { publish(); mutex.unlock() }
     }
 }

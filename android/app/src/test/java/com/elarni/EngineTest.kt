@@ -105,4 +105,26 @@ class EngineTest {
             pools.shutdownNow()
         }
     }
+
+    // The default critical pool retains full 32-worker concurrency so failover groups with 20+ hosts do not queue behind each other.
+    @Test fun criticalDnsPoolRetainsFullFailoverBatchConcurrency() {
+        assertTrue("Critical DNS pool must have at least 32 workers", DnsPools.CRITICAL_THREADS >= 32)
+        val pools = DnsPools()
+        val count = 24
+        val arrived = CountDownLatch(count)
+        try {
+            val lookups = pools.lookUp((1..count).map { "node-$it.invalid" }, bulk = false) {
+                arrived.countDown()
+                assertTrue("All $count critical lookups should execute concurrently without queueing", arrived.await(2, TimeUnit.SECONDS))
+                listOf(InetAddress.getByName("198.51.100.10"))
+            }
+            val answers = lookups.await(timeoutMs = 3000)
+            assertEquals(count, answers.size)
+            for (result in answers.values) {
+                assertEquals(listOf(InetAddress.getByName("198.51.100.10")), result.getOrThrow())
+            }
+        } finally {
+            pools.shutdownNow()
+        }
+    }
 }

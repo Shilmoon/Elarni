@@ -179,7 +179,11 @@ class MainActivity : ComponentActivity() {
         if (intent.flags and Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY != 0) return
         if (intent.action == ACTION_OPEN_CONNECT) {
             val token = runCatching { intent.getStringExtra(EXTRA_CONNECT_TOKEN) }.getOrNull()
-            if (isInternalConnect(internalConnectToken(this), intent.action, token)) connect()
+            when (openConnectOutcome(internalConnectToken(this), intent.action, token)) {
+                OpenConnectOutcome.CONNECT -> connect()
+                OpenConnectOutcome.CONFIRM -> interaction.linkConnect = true
+                OpenConnectOutcome.IGNORE -> {}
+            }
             return
         }
         if (intent.action == Intent.ACTION_VIEW) intent.dataString?.let { link ->

@@ -31,14 +31,20 @@ class RemoteControlTest {
         }
     }
 
-    @Test fun openConnectRequiresInternalToken() {
+    @Test fun openConnectRequiresInternalTokenAndFallsBackToConfirm() {
         val expected = RemoteControl.newKey()
         assertTrue(isInternalConnect(expected, ACTION_OPEN_CONNECT, expected))
-        assertFalse("Missing token from external app", isInternalConnect(expected, ACTION_OPEN_CONNECT, null))
+        assertEquals(OpenConnectOutcome.CONNECT, openConnectOutcome(expected, ACTION_OPEN_CONNECT, expected))
+        assertFalse("Missing token from external app or pre-upgrade widget", isInternalConnect(expected, ACTION_OPEN_CONNECT, null))
+        assertEquals(OpenConnectOutcome.CONFIRM, openConnectOutcome(expected, ACTION_OPEN_CONNECT, null))
         assertFalse("Empty token", isInternalConnect(expected, ACTION_OPEN_CONNECT, ""))
+        assertEquals(OpenConnectOutcome.CONFIRM, openConnectOutcome(expected, ACTION_OPEN_CONNECT, ""))
         assertFalse("Wrong token", isInternalConnect(expected, ACTION_OPEN_CONNECT, RemoteControl.newKey()))
+        assertEquals(OpenConnectOutcome.CONFIRM, openConnectOutcome(expected, ACTION_OPEN_CONNECT, RemoteControl.newKey()))
         assertFalse("Wrong action", isInternalConnect(expected, "android.intent.action.VIEW", expected))
+        assertEquals(OpenConnectOutcome.IGNORE, openConnectOutcome(expected, "android.intent.action.VIEW", expected))
         assertFalse("Empty expected token", isInternalConnect("", ACTION_OPEN_CONNECT, expected))
+        assertEquals(OpenConnectOutcome.CONFIRM, openConnectOutcome("", ACTION_OPEN_CONNECT, expected))
     }
 
     @Test fun exportedViewLinksRequireExplicitClassification() {
