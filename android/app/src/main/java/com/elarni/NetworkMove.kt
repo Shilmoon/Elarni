@@ -82,6 +82,15 @@ object NetworkMove {
         runCatching { java.net.NetworkInterface.getByName(clatInterface(name))?.takeIf { it.isUp }?.inetAddresses?.toList() }.getOrNull()
     }
 
+    /** Path signature for [NetworkWatch.link]: interface, 464XLAT state, routable address families and routes (with
+     *  gateways). Individual addresses are left out so IPv6 temporary (privacy) address rotations and RA prefix renewals do
+     *  not look like path moves while existing sockets stay valid. */
+    fun linkSignature(interfaceName: String?, nat64: Boolean, addresses: List<InetAddress>, routes: List<String>): String =
+        (listOf("$interfaceName", "464xlat:$nat64",
+            "v4:" + addresses.any { it is Inet4Address },
+            "v6:" + addresses.any { it is Inet6Address && !it.isLinkLocalAddress }) +
+            routes.sorted()).joinToString(" ")
+
     /** Private (RFC 1918), link-local, shared (RFC 6598, CGNAT) or unique local (ULA): reachable only inside some networks. */
     fun local(address: InetAddress): Boolean {
         val bytes = address.address
@@ -126,9 +135,16 @@ class MoveLookups(val table: EndpointTable) {
     private fun judge(link: NetworkMove.Link): String? {
         routePending = answers.keys.filter { name ->
             val answer = answers.getValue(name).getOrThrow()
-            // The address a start would take, unless it is the one the start took, which a restart would not change.
-            table.entries.any { entry -> entry.host == name && table.open(entry) &&
-                Engine.select(answer, entry.preference, entry.strategy).firstOrNull().let { next -> next != null && next != entry.selected && !link.routes(next) } }
+            // Wait for the route to the address a start would take only when that route arriving could produce a restart reason:
+            // a closed outbound, an unroutable selected address, or a local selected address absent from this network's answer.
+            table.entries.any { entry ->
+                if (entry.host != name || !table.open(entry)) return@any false
+                val usable = Engine.select(answer, entry.preference, entry.strategy)
+                val next = usable.firstOrNull() ?: return@any false
+                if (link.routes(next)) return@any false
+                val selected = entry.selected ?: return@any true
+                next != selected && (!link.routes(selected) || NetworkMove.local(selected) && selected !in usable)
+            }
         }
         return NetworkMove.restartReason(table, answers, link)
     }
@@ -149,6 +165,8 @@ class MoveCheck<N>(val network: N, val path: Long, val table: EndpointTable, gen
         private set
     /** The core went on over [network] ([Engine.follow]) after the first round that acted. */
     var followed = false
+    /** A restart this check decided was dropped by a newer path before the core stopped. */
+    var restartDropped = false
     /** Whether a round of lookups begun at generation [begun] acts now, with the path at [now]: only at the generation the
      *  check holds for, unchanged since the round began. Otherwise its answers are dropped and its names stay pending: the
      *  repository's pass for the newer generation ends the check or carries it on ([moved]). */
