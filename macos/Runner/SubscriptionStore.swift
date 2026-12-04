@@ -488,7 +488,7 @@ final class SubscriptionStore {
       newRefs = []
       return SubscriptionOperationResult(
         snapshot: snapshot(),
-        removedSelection: removedSelection,
+        removedSelection: candidate.merge?.removedAtPublication ?? removedSelection,
         warning: nil
       )
     } catch let requirement as SubscriptionApprovalRequirement {
@@ -650,10 +650,13 @@ final class SubscriptionStore {
     let removed = catalog.subscriptions[index].nodes.contains { $0.id == catalog.selectedNodeID }
       && !candidate.record.nodes.contains { $0.id == catalog.selectedNodeID }
     do {
-      // The user selected another server since the merge, and this candidate removes it: the merge decides again
-      // for the current selection, so that the hand-over follows the one it removes.
-      if removed, let merge = candidate.merge, merge.selected != catalog.selectedNodeID {
-        merge.selection = try merge.decide(selected: catalog.selectedNodeID)
+      candidate.merge?.removedAtPublication = removed
+      // The user selected another server since the merge, and this candidate removes it: recompute the D-5
+      // handover list against the candidate's actual published node IDs so identical stored configs cannot make
+      // a second merge say "keep" for an ID this candidate does not publish.
+      if removed, let merge = candidate.merge,
+         merge.selected != catalog.selectedNodeID || merge.selection?.action != .replace {
+        merge.selection = replacementSelection(for: candidate.record)
       }
       var record = candidate.record
       record.manualName = catalog.subscriptions[index].manualName
@@ -1022,7 +1025,11 @@ final class SubscriptionStore {
     let stored = providerLinks(record)
     var links = stored
     if let formats = page.info["formatLinks"] as? [String: String], !formats.isEmpty {
-      for format in ["raw", "json", "clash"] { links.urls[format] = formats[format] }
+      let activeFormat = record.preferredFormat ?? "source"
+      for format in ["raw", "json", "clash"] {
+        if let link = formats[format] { links.urls[format] = link }
+        else if format != activeFormat { links.urls[format] = nil }
+      }
     }
     let hideURL = page.info["hideURL"] as? Bool == true && record.metadata?.hideURL != true
     guard links.urls != stored.urls || hideURL else { return nil }
@@ -1160,6 +1167,34 @@ final class SubscriptionStore {
       }
     }
     return nil
+  }
+
+  /// Recomputes the D-5 handover list against `record`'s actual published node IDs when the selection changed
+  /// between the merge and publication.
+  private func replacementSelection(for record: SubscriptionRecord) -> RefreshSelection {
+    let here = record.nodes.filter { $0.format != "telegram" }.map(\.id)
+    let hereSet = Set(here)
+    let recovery = recovery()
+    var candidates: [String] = []
+    var seen = Set<String>()
+    func add(_ id: String) {
+      if seen.insert(id).inserted { candidates.append(id) }
+    }
+    if recovery.enabled {
+      let elsewhere = Set(catalog.subscriptions.filter { $0.id != record.id }
+        .flatMap { $0.nodes.filter { $0.format != "telegram" }.map(\.id) })
+      for id in recovery.nodeIDs {
+        if hereSet.contains(id) {
+          add(id)
+        } else if elsewhere.contains(id),
+                  let ref = try? outboundRef(nodeID: id),
+                  ((try? storedSecret(ref: ref)) ?? nil) != nil {
+          add(id)
+        }
+      }
+    }
+    for id in here { add(id) }
+    return RefreshSelection(action: .replace, candidates: candidates)
   }
 
   /// The servers that may replace the selected one `candidate`'s refresh removed, in the shared merge's order (D-5):
@@ -1536,7 +1571,7 @@ final class SubscriptionStore {
         metadata?.skippedServers = count
         metadata?.skippedKinds = (skipped["kinds"] as? [String] ?? []).joined(separator: ", ")
       }
-      decision = MergeDecision(request: request, selected: catalog.selectedNodeID)
+      decision = MergeDecision(selected: catalog.selectedNodeID)
       decision?.selectionAnswer = response["selection"] as? [String: Any]
     } else {
       guard old.nodes.count == parsed.count else { throw SubscriptionError.invalidState }
@@ -2288,21 +2323,19 @@ struct SubscriptionAccountPage {
   fileprivate let url: URL
 }
 
-/// What a refresh's shared merge (subscriptionMerge) said about the selection, and the request it said it for, kept in
-/// memory only. A class, so that beginPublication's new decision reaches the caller's candidate when the user selected
-/// another server meanwhile.
+/// What a refresh's shared merge (subscriptionMerge) said about the selection, kept in memory only. A class,
+/// so that beginPublication's new decision reaches the caller's candidate when the user selected another server
+/// meanwhile.
 final class MergeDecision {
-  /// The merge request, without the selection.
-  fileprivate let request: [String: Any]
   /// The selection the merge decided for.
   let selected: String?
   /// The ID each position of the feed got.
   fileprivate var positionIDs: [String] = []
   fileprivate var selectionAnswer: [String: Any]?
   fileprivate(set) var selection: RefreshSelection?
+  fileprivate var removedAtPublication: Bool?
 
-  fileprivate init(request: [String: Any], selected: String?) {
-    self.request = request
+  fileprivate init(selected: String?) {
     self.selected = selected
   }
 
@@ -2311,13 +2344,6 @@ final class MergeDecision {
     var request = request
     if let selected { request["selected"] = selected }
     return try RoutingDomainDecoder.requestStatus("subscriptionMerge", payload: request)
-  }
-
-  /// The merge's decision for `selected` over the same feed and catalog.
-  fileprivate func decide(selected: String?) throws -> RefreshSelection? {
-    let reply = try Self.merge(request, selected: selected)
-    guard reply.status == ELARNI_STATUS_OK, let response = reply.response else { throw SubscriptionError.invalidFeed }
-    return (response["selection"] as? [String: Any]).flatMap(selection(_:))
   }
 
   /// An answer's selection: a candidate of this feed is named by its position, whose ID is known once the record is built.

@@ -2,7 +2,9 @@ package com.elarni
 
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class RepositoryTest {
@@ -127,5 +129,29 @@ class RepositoryTest {
         val watcher = Repository.reported(start, "per_app_none_installed", null, null)
         assertEquals("per_app_none_installed", Repository.eventMessage(watcher, opened = start.event))
         assertNull("Cleared, an event that was no refusal does not show", Repository.eventMessage(watcher.copy(error = null), opened = start.event))
+    }
+    @Test fun backgroundApprovalDoesNotReplaceActiveChallenge() {
+        assertTrue("Background warning keeps an active approval intact", Repository.preservesActiveApproval(manual = false, hasActiveApproval = true))
+        assertFalse("Background warning shows when no approval is active", Repository.preservesActiveApproval(manual = false, hasActiveApproval = false))
+        assertFalse("Manual action replaces an existing approval", Repository.preservesActiveApproval(manual = true, hasActiveApproval = true))
+        assertFalse("Manual action shows when no approval is active", Repository.preservesActiveApproval(manual = true, hasActiveApproval = false))
+    }
+    @Test fun accountUsageFillsMissingTrafficCountersWithoutMutatingStoredMetadata() {
+        val stored = JSONObject().put("expire", 1900000000L)
+        val account = JSONObject().put("usage", JSONObject()
+            .put("upload", 1024L).put("download", 2048L).put("total", 8192L).put("expire", 0L))
+        val merged = metadataWithAccountUsage(stored, account)
+        assertEquals(1024L, merged.getLong("upload"))
+        assertEquals(2048L, merged.getLong("download"))
+        assertEquals(8192L, merged.getLong("total"))
+        assertEquals("Stored expire takes precedence over live account fallback", 1900000000L, merged.getLong("expire"))
+        assertFalse("Stored metadata is never mutated", stored.has("upload") || stored.has("total"))
+        // Stored traffic counters win when already present.
+        val withStoredTraffic = JSONObject().put("upload", 10L).put("download", 20L).put("total", 100L)
+        val kept = metadataWithAccountUsage(withStoredTraffic, account)
+        assertEquals(10L, kept.getLong("upload"))
+        assertEquals(20L, kept.getLong("download"))
+        assertEquals(100L, kept.getLong("total"))
+        assertEquals(0L, kept.getLong("expire"))
     }
 }

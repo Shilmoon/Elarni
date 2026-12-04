@@ -2201,4 +2201,65 @@ void main() {
       );
     }
   });
+
+  // Active format link must survive when an account page stops advertising it,
+  // so subsequent refreshes in that format do not fail with invalid_format.
+  test('learnAccountInfo preserves the active format link', () async {
+    String? fetchedURL;
+    final catalog = DesktopCatalog(
+      {
+        ...DesktopCatalog.empty(),
+        'subscriptions': [
+          {
+            'id': 'feed',
+            'name': 'Feed',
+            'url': 'https://provider.example/sub',
+            'format': 'json',
+            'status': 'ready',
+            'nodes': const <Object?>[],
+            'links': {
+              'source': 'https://provider.example/sub',
+              'raw': 'https://provider.example/old-raw',
+              'json': 'https://provider.example/old-json',
+              'clash': 'https://provider.example/old-clash',
+            },
+            'metadata': <String, Object?>{},
+          },
+        ],
+      },
+      (method, payload) async {
+        if (method == 'fetchSubscription') {
+          fetchedURL = payload['url'] as String?;
+          return {
+            'body': 'raw',
+            'url': fetchedURL,
+            'headers': <String, Object?>{},
+            'approvedChain': <Object?>[],
+          };
+        }
+        if (method == 'importClientProfiles') {
+          return {'profiles': [vless('a')]};
+        }
+        throw StateError(method);
+      },
+      (operation, payload) => throw StateError(operation),
+    );
+
+    final changed = catalog.learnAccountInfo(
+      'feed',
+      'https://provider.example/sub',
+      {
+        'formatLinks': {'raw': 'https://provider.example/new-raw'},
+      },
+    );
+    expect(changed, isTrue);
+    final links = catalogMap(catalog.source('feed')['links']);
+    expect(links['raw'], 'https://provider.example/new-raw');
+    expect(links['json'], 'https://provider.example/old-json');
+    expect(links.containsKey('clash'), isFalse);
+
+    // Subsequent fetch in the active 'json' format still resolves its URL.
+    await catalog.fetchFeed('feed');
+    expect(fetchedURL, 'https://provider.example/old-json');
+  });
 }

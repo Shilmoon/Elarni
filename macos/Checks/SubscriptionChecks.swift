@@ -851,6 +851,23 @@ struct SubscriptionChecks {
       try rejects { _ = try infoStore.sharingText(id: nodeID, subscription: false) }
       try rejects { _ = try infoStore.backupCatalog() }
     }
+    // Switching to json, then opening Details when the account page stops advertising json, must keep the
+    // active json link so subsequent refreshes do not fail with invalidURL.
+    var jsonAnswer = try await infoStore.refresh(id: infoID, format: "json")
+    for _ in 0..<8 {
+      guard let challenge = jsonAnswer.warning?.challenge else { break }
+      jsonAnswer = try await infoStore.refresh(id: infoID, challenge: challenge, format: "json")
+    }
+    try await fixtureMode("page_raw_only")
+    let rawOnlyPage = try await infoStore.accountPage(subscriptionID: infoID)
+    try await fixtureMode("baseline")
+    _ = try rawOnlyPage.map { try infoStore.learn(from: $0) }
+    let afterRawOnly = try await infoStore.refresh(id: infoID)
+    try check("learning new format links from the account page preserves the active format") {
+      let group = (infoStore.snapshot()["subscriptions"] as! [[String: Any]])[0]
+      try expect(jsonAnswer.warning == nil && afterRawOnly.warning == nil && group["format"] as? String == "json",
+        "learning raw-only links broke refreshes in the active json format")
+    }
     let legacyURL = url.appendingPathComponent("feed").absoluteString + "#Legacy%20QR"
     let legacyID = try infoStore.registerProfiles(legacyURL)
     // Older builds stored the whole scanned URL before rejecting it at fetch time.
@@ -1556,7 +1573,22 @@ struct SubscriptionChecks {
     try expect(restored.count == 3 && servers(feedID) == [restored[0]] && fallbacks.last == restored[0] && handover.selectedNodeID() == nil,
       "a selection made after the merge was handed over by the merge's old decision")
     print("PASS a selection made between a refresh's merge and its publication hands over by a new decision")
-    return 10
+    // Two stored servers have identical configs and the feed drops down to one copy: the merge keeps selected A.
+    // Selecting B before publication removes B, and the handover must recompute against the candidate's actual
+    // published node IDs ([A]) instead of re-running matching to say "keep" for B.
+    try await mode("duplicate_servers")
+    _ = try await handover.refresh(id: feedID)
+    let duplicates = servers(feedID)
+    try expect(duplicates.count == 2, "duplicate_servers fixture did not produce two servers")
+    try handover.commitSelection(nodeID: duplicates[0])
+    try await mode("baseline")
+    beforePublication = { try handover.commitSelection(nodeID: duplicates[1]) }
+    let duplicateRemoved = try await handover.refresh(id: feedID)
+    try expect(duplicateRemoved.removedSelection && servers(feedID) == [duplicates[0]] &&
+      fallbacks.last == duplicates[0] && handover.selectedNodeID() == nil,
+      "selecting an identical duplicate before publication lost the published replacement server")
+    print("PASS selecting an identical duplicate before publication hands over to the published node ID")
+    return 11
   }
 
   static func rejects(_ body: () throws -> Void) throws {

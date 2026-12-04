@@ -81,7 +81,7 @@ struct SubscriptionDetailView: View {
             }
           }
           if let error = source.refreshErrorText { Text(error).foregroundStyle(AppPalette.secondary) }
-          if !source.local { QuotaView(source: source) }
+          if !source.local { QuotaView(source: source, fallbackUsage: accountInfo?["usage"] as? [String: Any]) }
         }
         // A file or pasted import has no provider, but its import can leave the same notices.
         if !source.local || hasNotices(source) { Section {

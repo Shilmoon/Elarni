@@ -671,7 +671,6 @@ extension _HomePages on _ElarniHomeState {
     final theme = Theme.of(context);
     final scheme = theme.colorScheme;
     final info = group.metadata;
-    final usage = SubscriptionUsage(info, DateTime.now());
     final warning = statusToneColors(context, StatusTone.warning).$1;
     final fetched = _fetchedAt(group);
     Widget heading(String text) => Padding(
@@ -692,56 +691,6 @@ extension _HomePages on _ElarniHomeState {
         row,
       ],
     ];
-    final dataColor = usage.exhausted
-        ? scheme.error
-        : usage.nearlyUsed
-        ? warning
-        : null;
-    final allowance = switch ((usage.used, usage.total)) {
-      (final used?, final total?) when !usage.unlimitedData => Padding(
-        padding: const EdgeInsets.only(top: 4, bottom: 12),
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.stretch,
-          children: [
-            Row(
-              crossAxisAlignment: CrossAxisAlignment.baseline,
-              textBaseline: TextBaseline.alphabetic,
-              children: [
-                Text(
-                  SubscriptionUsage.bytes(used),
-                  style: const TextStyle(
-                    fontSize: 20,
-                    fontWeight: FontWeight.w600,
-                  ),
-                ),
-                const SizedBox(width: 6),
-                Expanded(
-                  child: Text(
-                    l10n.ofTotal(SubscriptionUsage.bytes(total)),
-                    style: TextStyle(color: scheme.onSurfaceVariant),
-                  ),
-                ),
-                Text(
-                  usage.data,
-                  style: TextStyle(
-                    fontSize: 12,
-                    color: dataColor ?? scheme.onSurfaceVariant,
-                  ),
-                ),
-              ],
-            ),
-            const SizedBox(height: 8),
-            LinearProgressIndicator(
-              value: (used / total).clamp(0, 1).toDouble(),
-              minHeight: 6,
-              color: dataColor,
-              semanticsLabel: l10n.usageData,
-            ),
-          ],
-        ),
-      ),
-      _ => null,
-    };
     final updates = <Widget>[
       if (fetched != null)
         _panelRow(
@@ -809,6 +758,80 @@ extension _HomePages on _ElarniHomeState {
                               group.id,
                             ),
                   builder: (context, account) {
+                    // Display-only fallback: when the feed omitted traffic or
+                    // expiry counters, show what the live account page reports.
+                    final displayInfo = <String, Object?>{
+                      ...info,
+                      if (account['usage'] case final Map liveUsage)
+                        for (final key in [
+                          'upload',
+                          'download',
+                          'total',
+                          'expire',
+                        ])
+                          if (info[key] == null && liveUsage[key] != null)
+                            key: liveUsage[key],
+                    };
+                    final usage = SubscriptionUsage(
+                      displayInfo,
+                      DateTime.now(),
+                    );
+                    final dataColor = usage.exhausted
+                        ? scheme.error
+                        : usage.nearlyUsed
+                        ? warning
+                        : null;
+                    final allowance = switch ((usage.used, usage.total)) {
+                      (final used?, final total?) when !usage.unlimitedData =>
+                        Padding(
+                          padding: const EdgeInsets.only(top: 4, bottom: 12),
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.stretch,
+                            children: [
+                              Row(
+                                crossAxisAlignment: CrossAxisAlignment.baseline,
+                                textBaseline: TextBaseline.alphabetic,
+                                children: [
+                                  Text(
+                                    SubscriptionUsage.bytes(used),
+                                    style: const TextStyle(
+                                      fontSize: 20,
+                                      fontWeight: FontWeight.w600,
+                                    ),
+                                  ),
+                                  const SizedBox(width: 6),
+                                  Expanded(
+                                    child: Text(
+                                      l10n.ofTotal(
+                                        SubscriptionUsage.bytes(total),
+                                      ),
+                                      style: TextStyle(
+                                        color: scheme.onSurfaceVariant,
+                                      ),
+                                    ),
+                                  ),
+                                  Text(
+                                    usage.data,
+                                    style: TextStyle(
+                                      fontSize: 12,
+                                      color:
+                                          dataColor ?? scheme.onSurfaceVariant,
+                                    ),
+                                  ),
+                                ],
+                              ),
+                              const SizedBox(height: 8),
+                              LinearProgressIndicator(
+                                value: (used / total).clamp(0, 1).toDouble(),
+                                minHeight: 6,
+                                color: dataColor,
+                                semanticsLabel: l10n.usageData,
+                              ),
+                            ],
+                          ),
+                        ),
+                      _ => null,
+                    };
                     final notices = _detailNotices(group, account: account);
                     final plan = <Widget>[
                       if (usage.unlimitedData)

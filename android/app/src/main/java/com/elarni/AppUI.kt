@@ -987,6 +987,16 @@ private fun protocolParts(node: JSONObject): List<String> {
     }
 }
 
+// Display-only fallback: fill missing traffic/expiry counters from the live account page without persisting them.
+internal fun metadataWithAccountUsage(metadata: JSONObject, account: JSONObject?): JSONObject {
+    val liveUsage = account?.optJSONObject("usage") ?: return metadata
+    return metadata.copy().apply {
+        listOf("upload", "download", "total", "expire").forEach { key ->
+            if (!has(key) && !liveUsage.isNull(key)) put(key, liveUsage.get(key))
+        }
+    }
+}
+
 // Time left, data left and the remaining fraction, as the provider reports them.
 private fun quota(metadata: JSONObject): Triple<String, String, Float?> {
     val total = metadata.optLong("total", -1)
@@ -1061,7 +1071,7 @@ private fun quota(metadata: JSONObject): Triple<String, String, Float?> {
         val links = source.mapObject("links").let { links -> listOf("support" to tr(R.string.support), "account" to tr(R.string.account), "banner" to metadata.string("bannerButtonText", tr(R.string.open_provider_page))).filter { links.string(it.first).isNotEmpty() }.map { (key, title) -> title to links.getString(key) } }
         if (remote || notices.isNotEmpty() || facts.isNotEmpty()) SettingsGroup(tr(R.string.provider)) {
             if (remote) {
-                val (time, data, fraction) = quota(metadata)
+                val (time, data, fraction) = quota(metadataWithAccountUsage(metadata, account))
                 SettingsTile(tr(R.string.time), time)
                 SettingsTile(tr(R.string.data), data, below = if (fraction == null) null else {{ LinearProgressIndicator(progress = { fraction }, modifier = Modifier.fillMaxWidth().padding(top = 8.dp).semantics { contentDescription = tr(R.string.data_remaining) }) }})
             }

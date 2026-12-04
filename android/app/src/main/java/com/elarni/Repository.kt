@@ -121,6 +121,9 @@ class Repository(private val app: ElarniApplication) {
         /** The codes [report] passes on that say something is back to normal: once the app has shown one, it is no longer the
          *  state's error ([clearError]); its recent issue stays. */
         val notices = setOf("per_app_lockdown_off")
+        /** Whether a subscription warning must keep an already displayed approval intact rather than replacing it:
+         *  background refreshes record their own retry wait without evicting a pending import or active review. */
+        fun preservesActiveApproval(manual: Boolean, hasActiveApproval: Boolean): Boolean = !manual && hasActiveApproval
         /** The mark a command's failure leaves with the [code] it reports: the code when the command failed before it
          *  [committed] anything, so refusing was all it did. A command that saved the catalog, its journal or a failure record
          *  first, as a restart that fails, a failed refresh or a Connect does, failed for real: its error stays the state's.
@@ -1004,6 +1007,9 @@ class Repository(private val app: ElarniApplication) {
         }
         awaitApproval(id, warning, generation)
         check(generation)
+        // A background refresh records its own wait above without replacing an active challenge already shown
+        // to the user (for example a pending new import whose only copy lives in approval).
+        if (preservesActiveApproval(manual, approval != null)) return obj("warning" to warning)
         return challenge(candidate, warning, explicitImport)
     }
     /** A subscription whose refresh needs the user's approval waits for it in the applied catalog too, a restart included: its

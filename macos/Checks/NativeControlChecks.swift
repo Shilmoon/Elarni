@@ -219,6 +219,7 @@ struct NativeControlChecks {
     await record { try await settlingOnDemandCheck(defaults: defaults) }
     await record { try await perAppTargetStoreErrorCheck(defaults: defaults) }
     await record { try await perAppTargetSelectionRefreshCheck(defaults: defaults) }
+    await record { try await probePolicyRefreshHandoverCheck(defaults: defaults) }
     await record { try await perAppTargetRulesCheck(defaults: defaults) }
     await record { try await perAppTargetChainedCheck(defaults: defaults) }
     await record { try await perAppTargetChainedRefreshCheck(defaults: defaults) }
@@ -1366,6 +1367,75 @@ struct NativeControlChecks {
     do { _ = try await messenger.call("connect"); throw Failure(message: "Connect accepted a per-app target a refresh dropped") }
     catch let failure as Failure where failure.message == "connect: per_app_target_missing" {}
     print("PASS a refresh that drops the selected and an app's server while connected selects the replacement, keeps the tunnel and says both")
+  }
+
+  // When a refresh removes the connected server and recovery is enabled, but the active policy forbids nested
+  // probes (e.g. includeAllNetworks off or split routing), handover must fall through to the normal refreshPlan
+  // switch without probing instead of skipping the server and disconnecting.
+  static func probePolicyRefreshHandoverCheck(defaults: UserDefaults) async throws {
+    let directory = FileManager.default.temporaryDirectory.appendingPathComponent("elarni-probe-policy-handover-\(UUID())")
+    defer { try? FileManager.default.removeItem(at: directory) }
+    var values: [String: Data] = [:]
+    func key(_ query: CFDictionary) -> String { (query as NSDictionary)[kSecAttrAccount] as! String }
+    let secrets = SubscriptionSecretAccess(add: { query, _ in
+      let account = key(query)
+      guard values[account] == nil else { return errSecDuplicateItem }
+      values[account] = (query as NSDictionary)[kSecValueData] as? Data
+      return errSecSuccess
+    }, copy: { query, output in
+      guard let data = values[key(query)] else { return errSecItemNotFound }
+      output?.pointee = data as CFData; return errSecSuccess
+    }, update: { query, attributes in
+      values[key(query)] = (attributes as NSDictionary)[kSecValueData] as? Data; return errSecSuccess
+    }, delete: { query in values.removeValue(forKey: key(query)); return errSecSuccess },
+      accessGroup: { "TEST.com.elarni.probe-policy-handover-checks" })
+    let store = try SubscriptionStore(directory: directory,
+      routing: RoutingStore(directory: directory.appendingPathComponent("routing")), secretAccess: secrets)
+    store.publishRefresh = { candidate in
+      _ = try store.beginPublication(candidate); try store.finishPublication(candidate)
+    }
+    let id = try store.registerProfiles("socks://127.0.0.1:1080#Selected\nsocks://127.0.0.1:1082#Fallback")
+    _ = try await store.refresh(id: id)
+    let nodes = (store.snapshot()["subscriptions"] as! [[String: Any]])[0]["nodes"] as! [[String: Any]]
+    guard nodes.count == 2 else { throw Failure(message: "probe policy handover fixture import") }
+    let selected = nodes[0]["id"] as! String, fallback = nodes[1]["id"] as! String
+    try store.commitSelection(nodeID: selected)
+    let kept = ["ElarniTunnelSettingsV1", "ElarniConnectionIntentV1", TunnelMethodChannel.automationKey]
+      .map { ($0, defaults.object(forKey: $0)) }
+    defer { for (key, value) in kept { defaults.set(value, forKey: key) } }
+    defaults.removeObject(forKey: TunnelMethodChannel.automationKey)
+    try TunnelCommandCoordinator(defaults: defaults).persist(.connected)
+    let manager = SwitchManager(plan: Data("{}".utf8))
+    let session = manager.fixtureSession
+    session.fixtureStatus = .disconnected
+    session.startable = true
+    let messenger = ControlMessenger()
+    let controller = TunnelMethodChannel(messenger: messenger, defaults: defaults, observesSystem: false,
+      makeSubscriptions: { store }, loadPreferences: { [manager] })
+    controller.validatePlanOverride = { _ in }
+    defer { withExtendedLifetime(controller) {} }
+    // includeAllNetworks: false makes requireProbePolicy throw AutomationFailure.unsupportedPolicy.
+    _ = try await messenger.call("updateTunnelSettings", arguments: ["xrayTunEnabled": false, "includeAllNetworks": false])
+    controller.automationConfiguration = AutomationConfiguration(
+      schemaVersion: 1,
+      enabled: true,
+      policy: .orderedFallback,
+      subscriptionID: id,
+      nodeIDs: [selected, fallback],
+      targets: [AutomationConfiguration.Target(id: "probe", url: "https://www.gstatic.com/generate_204", expectedStatus: 204, expectedBody: "")]
+    )
+    session.fixtureStatus = .connected
+    values["subscription.\(id).source"] = Data("socks://127.0.0.1:1082#Fallback".utf8)
+    _ = try await messenger.call("refreshSubscription", arguments: ["id": id])
+    guard store.selectedNodeID() == fallback, session.stops == 0, session.switches == 1,
+          session.fixtureStatus == .connected, controller.automationStatus != "selectedNodeRemoved",
+          controller.automationCandidateFailures[fallback] == nil,
+          TunnelCommandCoordinator(defaults: defaults).intent == .connected else {
+      throw Failure(message: "unsupported probe policy disconnected instead of handing over: " +
+        "selected \(store.selectedNodeID() == fallback ? "fallback" : "other"), stops \(session.stops), " +
+        "switches \(session.switches), status \(session.fixtureStatus.rawValue), automation \(controller.automationStatus)")
+    }
+    print("PASS unsupported probe policy during refresh handover switches via normal plan without disconnecting")
   }
 
   // The error for a per-app server that no longer exists names every rule routed through one, in the order

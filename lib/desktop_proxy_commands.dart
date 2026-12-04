@@ -523,21 +523,10 @@ extension _ProxyCommands on DesktopProxy {
         // next refresh asks for it.
         if (reply['warning'] != null) return {'info': null};
         // The format links it names and a hide-url restriction last (D-4,
-        // D-9b): a short edit keeps them, while the subscription still
-        // fetches the address asked.
+        // D-9b): wait behind any active catalog operation and recheck the
+        // subscription ID and URL so a sharing restriction is never dropped.
         final url = request['url']! as String;
-        if (_catalog!.copy().learnAccountInfo(id, url, reply)) {
-          if (_automationBusy) await _operation?.future;
-          try {
-            await _mutate((candidate) async {
-              candidate.learnAccountInfo(id, url, reply);
-              return {};
-            });
-          } on PlatformException catch (error) {
-            // Another change holds the catalog: the next opening keeps them.
-            if (!{'busy', 'cancelled'}.contains(error.code)) rethrow;
-          }
-        }
+        await _persistAccountInfo(id, url, reply);
         return {'info': reply};
       case 'openProviderLink':
         final source = _catalog!.source(args['id']! as String);
@@ -1198,6 +1187,44 @@ extension _ProxyCommands on DesktopProxy {
     }
     while (_connections.length > 500) {
       _connections.remove(_connections.keys.first);
+    }
+  }
+
+  /// Persists format links and a hide-url restriction from a live account
+  /// reply, waiting behind any in-flight catalog operation or state transition
+  /// and rechecking [id] and [url] on the latest catalog each time.
+  Future<void> _persistAccountInfo(
+    String id,
+    String url,
+    CatalogMap reply,
+  ) async {
+    while (!_disposed && !_storageLost) {
+      final catalog = _catalog;
+      if (catalog == null || !catalog.copy().learnAccountInfo(id, url, reply)) {
+        return;
+      }
+      if (_operation case final op?) {
+        await op.future;
+        continue;
+      }
+      if (_stopping case final stop?) {
+        await stop;
+        continue;
+      }
+      if ({'connecting', 'disconnecting'}.contains(_state)) {
+        await Future<void>.delayed(const Duration(milliseconds: 25));
+        continue;
+      }
+      try {
+        await _mutate((candidate) async {
+          candidate.learnAccountInfo(id, url, reply);
+          return {};
+        });
+        return;
+      } on PlatformException catch (error) {
+        if (error.code == 'busy' || error.code == 'cancelled') continue;
+        rethrow;
+      }
     }
   }
 

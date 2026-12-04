@@ -484,6 +484,70 @@ void main() {
     );
   });
 
+  // When a 3x-ui feed omits Subscription-Userinfo traffic counters, Details
+  // displays live account-page usage as a display-only fallback, while stored
+  // feed counters still take precedence when present.
+  testWidgets(
+    'details show live account-page usage when feed metadata omits traffic counters',
+    (tester) async {
+      await tester.binding.setSurfaceSize(const Size(900, 1400));
+      addTearDown(() => tester.binding.setSurfaceSize(null));
+      final control = FakeTunnelControl()
+        ..snapshot = _group(metadata: const {'updateIntervalHours': 12})
+        ..accountInfo = {
+          'enabled': true,
+          'online': true,
+          'usage': {
+            'upload': 10 * _gib,
+            'download': 20 * _gib,
+            'total': 100 * _gib,
+            'expire': 0,
+          },
+        };
+      await _openSubscription(tester, control);
+      // Before opening Details, no usage is shown on the strip.
+      expect(find.text('30 GiB of 100 GiB'), findsNothing);
+
+      await tester.tap(find.byKey(const ValueKey('subscription-details:acme')));
+      await tester.pumpAndSettle();
+      for (final text in ['30 GiB', 'of 100 GiB', '70 GiB left', 'No expiry']) {
+        expect(
+          find.descendant(of: _panel, matching: find.text(text)),
+          findsOneWidget,
+          reason: text,
+        );
+      }
+
+      // Stored feed counters win over live account-page usage when present.
+      await tester.tap(find.byKey(const Key('subscription-details-close')));
+      await tester.pumpAndSettle();
+      control.snapshot = _group(
+        metadata: {
+          'upload': 5 * _gib,
+          'download': 5 * _gib,
+          'total': 50 * _gib,
+          'expire': 0,
+        },
+      );
+      await tester.tap(find.byKey(const ValueKey('refresh-subscription:acme')));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const ValueKey('subscription-details:acme')));
+      await tester.pumpAndSettle();
+      expect(
+        find.descendant(of: _panel, matching: find.text('10 GiB')),
+        findsOneWidget,
+      );
+      expect(
+        find.descendant(of: _panel, matching: find.text('of 50 GiB')),
+        findsOneWidget,
+      );
+      expect(
+        find.descendant(of: _panel, matching: find.text('30 GiB')),
+        findsNothing,
+      );
+    },
+  );
+
   // A provider without a 3x-ui account page answers `?format=info` with its
   // feed: the core says invalid_feed, which the details read as "no account
   // status" (review #17). Other operations still read it as a failure.

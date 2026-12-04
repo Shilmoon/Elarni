@@ -204,13 +204,43 @@ struct TrafficSection: View {
 struct IOSQuotaPresentation {
   let label: String
   let remainingFraction: Double?
+
+  /// Display-only fallback: fills missing traffic or expiry counters from the live account page without persisting them.
+  static func mergedMetadata(_ metadata: [String: Any], fallbackUsage: [String: Any]?) -> [String: Any] {
+    guard let fallbackUsage else { return metadata }
+    var merged = metadata
+    for key in ["upload", "download", "total", "expire"] where merged[key] == nil {
+      if let value = fallbackUsage[key] { merged[key] = value }
+    }
+    return merged
+  }
+
+  private static func counter(_ value: Any?) -> Int64? {
+    if let number = value as? Int64 { return number }
+    if let number = value as? Int { return Int64(number) }
+    if let number = value as? NSNumber, CFGetTypeID(number) != CFBooleanGetTypeID() {
+      let doubleValue = number.doubleValue
+      guard doubleValue.isFinite, doubleValue >= 0, doubleValue == doubleValue.rounded(), doubleValue <= Double(Int64.max) else { return nil }
+      return number.int64Value
+    }
+    return nil
+  }
+
+  static func expireSeconds(_ metadata: [String: Any]) -> Double? {
+    if let value = metadata["expire"] as? Double { return value }
+    if let value = metadata["expire"] as? Int64 { return Double(value) }
+    if let value = metadata["expire"] as? Int { return Double(value) }
+    if let value = metadata["expire"] as? NSNumber, CFGetTypeID(value) != CFBooleanGetTypeID() { return value.doubleValue }
+    return nil
+  }
+
   init(metadata: [String: Any]) {
-    guard let total = metadata["total"] as? Int64, total >= 0 else {
+    guard let total = Self.counter(metadata["total"]), total >= 0 else {
       label = String(localized: "Not provided"); remainingFraction = nil; return
     }
     if total == 0 { label = String(localized: "Unlimited"); remainingFraction = 1; return }
-    guard let upload = metadata["upload"] as? Int64, upload >= 0,
-          let download = metadata["download"] as? Int64, download >= 0 else {
+    guard let upload = Self.counter(metadata["upload"]), upload >= 0,
+          let download = Self.counter(metadata["download"]), download >= 0 else {
       label = String(localized: "Not provided"); remainingFraction = nil; return
     }
     // Subtract capped counters separately: a provider's two counters can overflow their sum.
@@ -233,11 +263,14 @@ struct ProviderNoticeLines: View {
 
 struct QuotaView: View {
   let source: ServerSubscription
+  var fallbackUsage: [String: Any]? = nil
   var body: some View {
-    let quota = IOSQuotaPresentation(metadata: source.metadata)
+    let metadata = IOSQuotaPresentation.mergedMetadata(source.metadata, fallbackUsage: fallbackUsage)
+    let quota = IOSQuotaPresentation(metadata: metadata)
+    let expire = IOSQuotaPresentation.expireSeconds(metadata) ?? source.expireSeconds
     VStack(spacing: 12) {
       LabeledContent("Time") {
-        if let expires = source.expireSeconds, expires.isFinite, expires >= 0 {
+        if let expires = expire, expires.isFinite, expires >= 0 {
           if expires == 0 { Text("No expiry") }
           else if expires <= Date().timeIntervalSince1970 { Text("Expired") }
           else { Text(Date(timeIntervalSince1970: expires), style: .date) }

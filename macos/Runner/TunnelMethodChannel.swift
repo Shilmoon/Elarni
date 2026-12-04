@@ -23,6 +23,8 @@ final class TunnelMethodChannel {
   static weak var shared: TunnelMethodChannel?
   var automation = AutomationPolicy()
   var automationConfiguration = AutomationConfiguration()
+  /// Test hook for standalone CLI checks without a bundled elarni-core executable.
+  var validatePlanOverride: ((Data) async throws -> Void)?
   var automationUnreadable = false
   var automationStatus = "disabled"
   var automationCandidateFailures: [String: String] = [:]
@@ -1335,6 +1337,10 @@ final class TunnelMethodChannel {
               break
             } catch is CancellationError { throw CancellationError() }
             catch RunnerTunnelError.nodeSwitchRestoreFailed { throw RunnerTunnelError.nodeSwitchRestoreFailed }
+            catch AutomationFailure.unsupportedPolicy {
+              // Probing is forbidden under the active tunnel or routing policy (for example split routing added
+              // in this feed): fall through to normal handover without probing instead of disconnecting.
+            }
             catch { automationCandidateFailures[node] = "refreshReplacementFailed"; continue }
           }
           do {
@@ -1483,6 +1489,7 @@ final class TunnelMethodChannel {
 
   @MainActor
   private func validateRefreshPlan(_ plan: Data) async throws {
+    if let validatePlanOverride { try await validatePlanOverride(plan); return }
     guard let object = try JSONSerialization.jsonObject(with: plan) as? [String: Any],
           let reference = object["secretRef"] as? String,
           let executable = Bundle.main.url(forAuxiliaryExecutable: "elarni-core") else {

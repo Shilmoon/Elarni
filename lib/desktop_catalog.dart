@@ -1457,11 +1457,16 @@ final class DesktopCatalog {
             case final String link)
           format: link,
     };
+    final activeFormat = current['format'] as String? ?? 'source';
     final newLinks = named.isEmpty
         ? links
         : {
             for (final MapEntry(:key, :value) in links.entries)
-              if (!const {'raw', 'json', 'clash'}.contains(key)) key: value,
+              // Keep the active format's stored link until the user refreshes in
+              // another format so fetchFeed cannot fail with invalid_format.
+              if (!const {'raw', 'json', 'clash'}.contains(key) ||
+                  key == activeFormat)
+                key: value,
             ...named,
           };
     final hide = info['hideURL'] == true && metadata['hideURL'] != true;

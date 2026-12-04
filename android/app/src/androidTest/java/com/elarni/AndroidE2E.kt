@@ -1667,6 +1667,15 @@ class AndroidE2E {
             call("deleteSource", obj("id" to first))
             assertEquals("approval_expired", expectFailure { call("approveSource", obj("token" to token)) })
             assertEquals(listOf(second), snapshot().sources.map { it.getString("id") })
+            // A background refresh that hits an approval warning records its wait without replacing an active pending import.
+            two.redirect = moved.url
+            val pendingImport = call("import", obj("text" to one.url)).getJSONObject("warning")
+            val importToken = pendingImport.getString("token")
+            val dueTwo = snapshot().source(second).getDouble("nextRefreshAt") + 1
+            runBlocking { repo.maintenance(dueTwo, wait = true) }
+            assertEquals("pending import challenge stayed active", importToken, repo.state.value.approval?.string("token"))
+            assertEquals("needsApproval", snapshot().source(second).string("status"))
+            call("reject")
         } } }
     }
     @Test fun e_cancelEndsTheBackgroundPass() {

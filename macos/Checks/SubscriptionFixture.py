@@ -81,6 +81,9 @@ class Handler(BaseHTTPRequestHandler):
                 if version == "page_update":
                     # The page names a format link the last refresh did not see and asks to hide the URL.
                     page.update({"subJsonUrl": base + "/feed?kind=json&page=2", "hide_url": True})
+                elif version == "page_raw_only":
+                    page.pop("subJsonUrl", None)
+                    page.pop("subClashUrl", None)
                 body = json.dumps(page).encode()
             elif version == "malformed":
                 body = b"vless://malformed"
@@ -88,6 +91,10 @@ class Handler(BaseHTTPRequestHandler):
                 body = "".join(f"vless://00000000-0000-4000-8000-000000000001@192.0.2.1:{443 + i}"
                                f"?encryption=none&security=tls&sni=example.com&type=tcp#{name}\n"
                                for i, name in enumerate(["First", "Second", "Third"])).encode()
+            elif version == "duplicate_servers":
+                line = ("vless://00000000-0000-4000-8000-000000000001@192.0.2.1:443"
+                        "?encryption=none&security=tls&sni=example.com&type=tcp#Test\n")
+                body = (line + line).encode()
             elif version.startswith("reality_"):
                 # 3x-ui sends one of the server's shortIds and serverNames per fetch; reality_fp changes the fingerprint.
                 sid, sni, fp = {"reality_c2d3": ("c2d3", "www.example.com", "chrome"),
