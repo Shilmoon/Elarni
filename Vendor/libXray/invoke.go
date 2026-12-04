@@ -5,9 +5,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	stdlog "log"
 	"net"
 	"net/netip"
 	"os"
+	"runtime/debug"
 	"sync"
 	"time"
 
@@ -36,9 +38,19 @@ const (
 
 var invokeRequestDispatch = invokeRequest
 
+func logRecoveredPanic(boundary string, recovered any) {
+	stack := string(debug.Stack())
+	log.Record(&log.GeneralMessage{
+		Severity: log.Severity_Error,
+		Content:  fmt.Sprintf("%s recovered panic (%T): %v\n%s", boundary, recovered, recovered, stack),
+	})
+	stdlog.Printf("%s recovered panic (%T): %v\n%s", boundary, recovered, recovered, stack)
+}
+
 func Invoke(requestJSON string) (response string) {
 	defer func() {
-		if recover() != nil {
+		if recovered := recover(); recovered != nil {
+			logRecoveredPanic("libXray.Invoke", recovered)
 			response = internalErrorResponse
 		}
 	}()
@@ -55,7 +67,8 @@ func Invoke(requestJSON string) (response string) {
 // InvokeRequest runs a request its caller parsed, within Invoke's size limit.
 func InvokeRequest(request LibXrayInvokeRequest) (response string) {
 	defer func() {
-		if recover() != nil {
+		if recovered := recover(); recovered != nil {
+			logRecoveredPanic("libXray.InvokeRequest", recovered)
 			response = internalErrorResponse
 		}
 	}()

@@ -510,12 +510,59 @@ func linuxProbeConfig(raw, proxyURL string) (string, string, error) {
 		return "", "", errors.New("invalid_configuration")
 	}
 	config["inbounds"] = kept
-	// No TUN or global DNS interception exists in a probe process.
+	// No TUN or global DNS interception exists in a probe process: strip both
+	// outbounds appended by WindowsTunnelConfig (elarni-windows-dns-forward and
+	// elarni-windows-dns) and any failover rule sets.
 	outbounds = config["outbounds"].([]any)
-	config["outbounds"] = outbounds[:len(outbounds)-1]
-	routing := config["routing"].(map[string]any)
-	rules := routing["rules"].([]any)
-	routing["rules"] = rules[1:]
+	if len(outbounds) < 3 {
+		return "", "", errors.New("invalid_configuration")
+	}
+	outbounds = outbounds[:len(outbounds)-2]
+	config["outbounds"] = outbounds
+	delete(config, "elarniRuleSets")
+
+	// Force all probe inbound traffic unconditionally to the validated primary
+	// proxy outbound so secondary direct/freedom outbounds (e.g. for dialerProxy
+	// fragmentation) can never be reached via caller routing rules or balancers.
+	primary = outbounds[0].(map[string]any)
+	primaryTag, _ := primary["tag"].(string)
+	if primaryTag == "" {
+		used := map[string]bool{}
+		for _, item := range outbounds[1:] {
+			if outbound, ok := item.(map[string]any); ok {
+				if tag, _ := outbound["tag"].(string); tag != "" {
+					used[tag] = true
+				}
+			}
+		}
+		primaryTag = "elarni-probe-proxy"
+		for used[primaryTag] {
+			primaryTag += "-"
+		}
+		primary["tag"] = primaryTag
+	} else {
+		for _, item := range outbounds[1:] {
+			if outbound, ok := item.(map[string]any); ok && outbound["tag"] == primaryTag {
+				return "", "", errors.New("invalid_configuration")
+			}
+		}
+	}
+	keptTag, _ := kept[0].(map[string]any)["tag"].(string)
+	probeRouting := map[string]any{
+		"rules": []any{
+			map[string]any{
+				"type":        "field",
+				"inboundTag":  []string{keptTag},
+				"outboundTag": primaryTag,
+			},
+		},
+	}
+	if routing, ok := config["routing"].(map[string]any); ok {
+		if strategy, ok := routing["domainStrategy"].(string); ok && strategy != "" {
+			probeRouting["domainStrategy"] = strategy
+		}
+	}
+	config["routing"] = probeRouting
 	result, err := json.Marshal(config)
 	if err != nil {
 		return "", "", err

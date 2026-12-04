@@ -6,6 +6,8 @@ package main
 import "C"
 
 import (
+	"log"
+	"runtime/debug"
 	"unsafe"
 
 	libXray "github.com/xtls/libxray"
@@ -16,7 +18,8 @@ func main() {}
 //export CGoInvoke
 func CGoInvoke(requestJSON *C.char) (result *C.char) {
 	defer func() {
-		if recover() != nil {
+		if recovered := recover(); recovered != nil {
+			log.Printf("CGoInvoke recovered panic (%T): %v\n%s", recovered, recovered, debug.Stack())
 			result = C.CString(`{"success":false,"data":null,"error":"internal_error"}`)
 		}
 	}()

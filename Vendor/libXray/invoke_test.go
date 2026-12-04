@@ -1,9 +1,11 @@
 package libXray
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
+	stdlog "log"
 	"net"
 	"net/http"
 	"os"
@@ -605,6 +607,11 @@ func TestInvokeRecoversFromPanicWithStructuredError(t *testing.T) {
 	}
 	t.Cleanup(func() { invokeRequestDispatch = previous })
 
+	var captured bytes.Buffer
+	prevOut := stdlog.Writer()
+	stdlog.SetOutput(&captured)
+	t.Cleanup(func() { stdlog.SetOutput(prevOut) })
+
 	for name, got := range map[string]string{
 		"Invoke":        Invoke(`{"apiVersion":1,"method":"xrayVersion"}`),
 		"InvokeRequest": InvokeRequest(LibXrayInvokeRequest{APIVersion: 1, Method: LibXrayMethodXrayVersion}),
@@ -619,5 +626,9 @@ func TestInvokeRecoversFromPanicWithStructuredError(t *testing.T) {
 		if decoded.Success || decoded.Data != nil || decoded.Err != "internal_error" {
 			t.Fatalf("%s decoded %+v, want structured internal_error", name, decoded)
 		}
+	}
+	logged := captured.String()
+	if !strings.Contains(logged, "recovered panic") || !strings.Contains(logged, "boom") || !strings.Contains(logged, "TestInvokeRecoversFromPanicWithStructuredError") {
+		t.Fatalf("panic value and stack were not logged: %q", logged)
 	}
 }

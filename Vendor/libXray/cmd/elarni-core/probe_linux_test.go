@@ -4,8 +4,15 @@ package main
 
 import (
 	"encoding/json"
+	"fmt"
+	"net"
+	"net/http"
+	"net/http/httptest"
 	"net/url"
+	"sync/atomic"
 	"testing"
+
+	libxray "github.com/xtls/libxray"
 )
 
 func TestLinuxProbeConfigRejectsPrivilegedPorts(t *testing.T) {
@@ -156,5 +163,113 @@ func TestLinuxProbeConfigRejectsMismatchedProxyAndDirectPrimaryOutbounds(t *test
 				t.Fatalf("primary %s outbound accepted", protocol)
 			}
 		})
+	}
+}
+
+func TestLinuxProbeConfigForcesTrafficToPrimaryOutboundAndBlocksFreedomRouting(t *testing.T) {
+	// Duplicate tag shadowing the primary proxy with a secondary freedom outbound must be rejected.
+	duplicate := `{"inbounds":[{"protocol":"socks","listen":"127.0.0.1","port":10890}],` +
+		`"outbounds":[{"tag":"proxy","protocol":"vless","settings":{}},{"tag":"proxy","protocol":"freedom"}]}`
+	if _, _, err := linuxProbeConfig(duplicate, "socks5://127.0.0.1:10890"); err == nil {
+		t.Fatal("duplicate primary tag shadowing with freedom accepted")
+	}
+
+	// Caller routing rules and balancers targeting a secondary freedom outbound must be stripped
+	// and replaced with an unconditional rule routing the kept probe inbound to outbounds[0].
+	var directHits atomic.Int32
+	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		directHits.Add(1)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer target.Close()
+
+	// Reserve two unused loopback ports: one for the probe listener, one closed port for the dummy VLESS server.
+	probeListener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	probePort := probeListener.Addr().(*net.TCPAddr).Port
+	_ = probeListener.Close()
+
+	closedListener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	closedPort := closedListener.Addr().(*net.TCPAddr).Port
+	_ = closedListener.Close()
+
+	attack := fmt.Sprintf(`{
+		"inbounds":[{"protocol":"socks","listen":"127.0.0.1","port":%d}],
+		"outbounds":[
+			{"protocol":"vless","settings":{"vnext":[{"address":"127.0.0.1","port":%d,"users":[{"id":"00000000-0000-4000-8000-000000000001","encryption":"none"}]}]}},
+			{"tag":"direct","protocol":"freedom","settings":{"finalRules":[{"action":"allow","ip":["127.0.0.1/32"]}]}}
+		],
+		"routing":{
+			"domainStrategy":"AsIs",
+			"balancers":[{"tag":"escape","selector":["direct"]}],
+			"rules":[
+				{"type":"field","network":"tcp,udp","outboundTag":"direct"},
+				{"type":"field","network":"tcp,udp","balancerTag":"escape"}
+			]
+		}
+	}`, probePort, closedPort)
+
+	rewritten, rewrittenProxy, err := linuxProbeConfig(attack, fmt.Sprintf("socks5://127.0.0.1:%d", probePort))
+	if err != nil {
+		t.Fatalf("linuxProbeConfig failed: %v", err)
+	}
+
+	var decoded struct {
+		Outbounds []struct {
+			Tag      string `json:"tag"`
+			Protocol string `json:"protocol"`
+		} `json:"outbounds"`
+		Routing struct {
+			DomainStrategy string `json:"domainStrategy"`
+			Balancers      []any  `json:"balancers"`
+			Rules          []struct {
+				InboundTag  []string `json:"inboundTag"`
+				OutboundTag string   `json:"outboundTag"`
+				BalancerTag string   `json:"balancerTag"`
+			} `json:"rules"`
+		} `json:"routing"`
+	}
+	if err := json.Unmarshal([]byte(rewritten), &decoded); err != nil {
+		t.Fatal(err)
+	}
+	if len(decoded.Outbounds) != 2 || decoded.Outbounds[0].Tag == "" || decoded.Outbounds[0].Protocol != "vless" {
+		t.Fatalf("unexpected outbounds: %+v", decoded.Outbounds)
+	}
+	if len(decoded.Routing.Balancers) != 0 || len(decoded.Routing.Rules) != 1 {
+		t.Fatalf("caller routing rules or balancers survived: %+v", decoded.Routing)
+	}
+	rule := decoded.Routing.Rules[0]
+	if len(rule.InboundTag) != 1 || rule.InboundTag[0] != "elarni-socks" ||
+		rule.OutboundTag != decoded.Outbounds[0].Tag || rule.BalancerTag != "" {
+		t.Fatalf("unexpected forced probe rule: %+v", rule)
+	}
+
+	// Execute the rewritten probe config through libXray.Invoke: the dummy VLESS server is closed,
+	// so if routing had escaped to the secondary freedom outbound, target would have been hit.
+	req, _ := json.Marshal(map[string]any{
+		"apiVersion": 1,
+		"method":     "ping",
+		"payload": libxray.PingRequest{
+			ConfigJSON: rewritten,
+			Proxy:      rewrittenProxy,
+			URL:        target.URL,
+			Method:     "GET",
+			Mode:       "default",
+			Timeout:    2,
+		},
+	})
+	var resp struct {
+		Success bool `json:"success"`
+	}
+	if err := json.Unmarshal([]byte(libxray.Invoke(string(req))), &resp); err != nil {
+		t.Fatal(err)
+	}
+	if resp.Success || directHits.Load() != 0 {
+		t.Fatalf("probe escaped to secondary freedom outbound: success=%v directHits=%d", resp.Success, directHits.Load())
 	}
 }
