@@ -228,10 +228,12 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
 ### Fixed
 
 - Scoped split-DNS forwarding in the core now keys cached upstreams by both routing state and
-  resolver address, and evicts the least-recently-used scoped upstream when the 4-entry pool is
-  full instead of silently falling back to the default public resolver. All platforms.
+  resolver address, tracks per-query ID expiry so dropped UDP answers do not pin entries busy, and
+  retires evicted upstreams gracefully when the 4-entry pool is full so in-flight answers drain
+  instead of dropping or silently falling back to the default public resolver. All platforms.
 - HTTP/2 outbound proxy connections are now isolated per outbound client instead of shared across
-  a process-wide map, evict broken connections on `CONNECT` errors, retire cleanly on network path
+  a process-wide map, evict broken connections on connection-level `CONNECT` errors (preserving
+  healthy connections across per-stream `RST_STREAM` errors), retire cleanly on network path
   changes and client close, and close the socket when TLS negotiates an unsupported ALPN protocol.
   All platforms.
 - Core transport and lifecycle hardening: XHTTP HTTP/1.1 upload connections close the underlying

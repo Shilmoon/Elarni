@@ -408,7 +408,9 @@ func (c *udpConn) settle(names *fakeNames, dst net.Destination, isFake bool) {
 		defer c.handler.Unlock()
 		// Elarni (1.3): re-check stale under the table lock so a concurrent peer that just
 		// confirmed c for this move is not evicted by a peer that sampled stale before alike().
-		stale = c.route != nil && c.handler.inUse != nil && move != c.confirmed.Load()
+		// Only allow the re-check to clear stale; a non-stale peer sampled for an older move
+		// must never flip stale=true once another peer has confirmed c for a newer move.
+		stale = stale && move != c.confirmed.Load()
 		names.Lock()
 		held := names.waiting[peer]
 		delete(names.waiting, peer)

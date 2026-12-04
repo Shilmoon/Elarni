@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/base64"
+	stderrors "errors"
 	"io"
 	"net/http"
 	"net/url"
@@ -418,7 +419,7 @@ func (c *Client) setUpHTTPTunnel(ctx context.Context, dest net.Destination, targ
 			if closeRaw {
 				rawConn.Close()
 			}
-			return nil, true, err
+			return nil, isH2ConnectionError(err), err
 		}
 
 		wg.Wait()
@@ -427,7 +428,7 @@ func (c *Client) setUpHTTPTunnel(ctx context.Context, dest net.Destination, targ
 			if closeRaw {
 				rawConn.Close()
 			}
-			return nil, true, pErr
+			return nil, isH2ConnectionError(pErr), pErr
 		}
 
 		if resp.StatusCode != http.StatusOK {
@@ -515,6 +516,23 @@ func (c *Client) setUpHTTPTunnel(ctx context.Context, dest net.Destination, targ
 		rawConn.Close()
 		return nil, errors.New("negotiated unsupported application layer protocol: " + nextProto)
 	}
+}
+
+// isH2ConnectionError reports whether err indicates a broken HTTP/2 connection that should
+// retire the shared cached ClientConn, rather than a per-stream error (such as RST_STREAM /
+// REFUSED_STREAM) or caller context cancellation on an otherwise healthy connection.
+func isH2ConnectionError(err error) bool {
+	if err == nil {
+		return false
+	}
+	if stderrors.Is(err, context.Canceled) || stderrors.Is(err, context.DeadlineExceeded) || stderrors.Is(err, io.ErrClosedPipe) {
+		return false
+	}
+	var streamErr http2.StreamError
+	if stderrors.As(err, &streamErr) {
+		return false
+	}
+	return true
 }
 
 func newHTTP2Conn(c net.Conn, pipedReqBody *io.PipeWriter, respBody io.ReadCloser, closeRaw bool) net.Conn {

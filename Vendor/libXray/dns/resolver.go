@@ -384,6 +384,9 @@ func (u *resolverUpstreams) exchangeUDP(ctx context.Context, dialer *net.Dialer,
 	if reply := firstOf(truncated, failed); reply != nil {
 		return reply, nil
 	}
+	if ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
 	return nil, lastErr
 }
 
@@ -451,6 +454,9 @@ func queryUDP(ctx context.Context, dialer *net.Dialer, address string, query []b
 	for {
 		n, err := conn.Read(reply)
 		if err != nil {
+			if ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
 			return nil, err
 		}
 		if _, matched := replyTTL(key, id, reply[:n]); matched {

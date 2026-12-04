@@ -303,11 +303,11 @@ func (h *Handler) Process(ctx context.Context, link *transport.Link, d internet.
 		for q := range u.send {
 			if err := u.writer.WriteMessage(q.msg); err != nil {
 				// The writer released q.msg. The link goes on, and the next query for server dials again.
-				u.doneQuery()
+				u.doneQuery(q.id)
 				errors.LogInfoInner(ctx, err, "failed to forward a DNS query for ", q.domain, " to ", key.server)
 				scoped.drop(key, u)
 				for rest := range u.send {
-					u.doneQuery()
+					u.doneQuery(rest.id)
 					rest.msg.Release()
 				}
 				return
@@ -327,17 +327,24 @@ func (h *Handler) Process(ctx context.Context, link *transport.Link, d internet.
 			if err != nil {
 				return
 			}
-			u.doneQuery()
+			var respID uint16
+			hasID := b.Len() >= 2
+			if hasID {
+				respID = binary.BigEndian.Uint16(b.Bytes()[:2])
+			}
 			timer.Update()
 			if truncateForUDP {
 				limit := 512
-				if b.Len() >= 2 {
-					limit = u.takeLimit(binary.BigEndian.Uint16(b.Bytes()[:2]))
+				if hasID {
+					limit = u.takeLimit(respID)
 				}
 				if int(b.Len()) > limit {
 					truncated, ok := truncateUDPResponse(b.Bytes())
 					b.Release()
 					if !ok {
+						if hasID {
+							u.doneQuery(respID)
+						}
 						continue
 					}
 					b = truncated
@@ -345,6 +352,9 @@ func (h *Handler) Process(ctx context.Context, link *transport.Link, d internet.
 			}
 			if err := writer.WriteMessage(b); err != nil {
 				return
+			}
+			if hasID {
+				u.doneQuery(respID)
 			}
 		}
 	}
@@ -754,38 +764,81 @@ type scopedQuery struct {
 	limit  int
 }
 
+// scopedQueryTimeout expires unanswered scoped DNS query IDs so a dropped UDP answer never
+// pins an upstream as permanently busy; scopedRetireTimeout bounds how long an evicted active
+// upstream stays open to finish draining in-flight answers.
+var (
+	scopedQueryTimeout  = 5 * time.Second
+	scopedRetireTimeout = 5 * time.Second
+	scopedNow           = time.Now
+)
+
 // scopedUpstream carries a link's queries for the names that the DNS client's domain rules give a
 // server other than the default upstream's (Elarni).
 type scopedUpstream struct {
-	conn     *outboundConn
-	reader   dns_proto.MessageReader
-	writer   dns_proto.MessageWriter
-	mu       sync.Mutex
-	closed   bool
-	send     chan scopedQuery
-	limits   map[uint16]int
-	inFlight atomic.Int32
+	conn        *outboundConn
+	reader      dns_proto.MessageReader
+	writer      dns_proto.MessageWriter
+	mu          sync.Mutex
+	closed      bool
+	retired     bool
+	retireTimer *time.Timer
+	onClose     func()
+	send        chan scopedQuery
+	limits      map[uint16]int
+	pending     map[uint16]time.Time
 }
 
-func (u *scopedUpstream) doneQuery() {
-	for {
-		cur := u.inFlight.Load()
-		if cur <= 0 || u.inFlight.CompareAndSwap(cur, cur-1) {
-			return
+func (u *scopedUpstream) prunePendingLocked(now time.Time) {
+	for id, expires := range u.pending {
+		if !now.Before(expires) {
+			delete(u.pending, id)
+			delete(u.limits, id)
 		}
 	}
 }
 
+func (u *scopedUpstream) doneQuery(id uint16) {
+	u.mu.Lock()
+	delete(u.pending, id)
+	u.prunePendingLocked(scopedNow())
+	shouldClose := u.retired && !u.closed && len(u.pending) == 0 && len(u.send) == 0
+	u.mu.Unlock()
+	if shouldClose {
+		u.close()
+	}
+}
+
 func (u *scopedUpstream) idle() bool {
-	return u.inFlight.Load() <= 0 && len(u.send) == 0
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	u.prunePendingLocked(scopedNow())
+	return len(u.pending) == 0 && len(u.send) == 0
 }
 
 func (u *scopedUpstream) enqueue(q scopedQuery) bool {
 	u.mu.Lock()
-	defer u.mu.Unlock()
-	if u.closed {
+	if u.closed || u.retired {
+		u.mu.Unlock()
 		return false
 	}
+	now := scopedNow()
+	u.prunePendingLocked(now)
+	if u.pending == nil {
+		u.pending = map[uint16]time.Time{}
+	}
+	if len(u.pending) >= 256 {
+		for id := range u.pending {
+			delete(u.pending, id)
+			delete(u.limits, id)
+			if len(u.pending) < 256 {
+				break
+			}
+		}
+	}
+	// Record the pending ID before sending into u.send so sendLoop/pump cannot finish
+	// and call doneQuery before enqueue registers it.
+	u.pending[q.id] = now.Add(scopedQueryTimeout)
 	if q.limit > 0 {
 		if u.limits == nil || len(u.limits) >= 256 {
 			u.limits = map[uint16]int{}
@@ -794,9 +847,12 @@ func (u *scopedUpstream) enqueue(q scopedQuery) bool {
 	}
 	select {
 	case u.send <- q:
-		u.inFlight.Add(1)
+		u.mu.Unlock()
 		return true
 	default:
+		delete(u.pending, q.id)
+		delete(u.limits, q.id)
+		u.mu.Unlock()
 		q.msg.Release()
 		return true
 	}
@@ -812,6 +868,27 @@ func (u *scopedUpstream) takeLimit(id uint16) int {
 	return 512
 }
 
+// retire stops accepting new queries on u and closes it immediately if idle, or once its
+// in-flight queries finish draining or grace elapses.
+func (u *scopedUpstream) retire(grace time.Duration) {
+	u.mu.Lock()
+	if u.closed {
+		u.mu.Unlock()
+		return
+	}
+	u.retired = true
+	u.prunePendingLocked(scopedNow())
+	if len(u.pending) == 0 && len(u.send) == 0 {
+		u.mu.Unlock()
+		u.close()
+		return
+	}
+	if u.retireTimer == nil {
+		u.retireTimer = time.AfterFunc(grace, u.close)
+	}
+	u.mu.Unlock()
+}
+
 func (u *scopedUpstream) close() {
 	u.mu.Lock()
 	if u.closed {
@@ -819,9 +896,21 @@ func (u *scopedUpstream) close() {
 		return
 	}
 	u.closed = true
+	u.retired = true
+	if u.retireTimer != nil {
+		u.retireTimer.Stop()
+		u.retireTimer = nil
+	}
+	onClose := u.onClose
+	u.onClose = nil
+	u.pending = nil
+	u.limits = nil
 	close(u.send)
 	u.mu.Unlock()
 	u.conn.Close()
+	if onClose != nil {
+		onClose()
+	}
 }
 
 // truncateUDPResponse builds a truncated (TC=1) header+question response from an oversized TCP
@@ -871,7 +960,14 @@ type scopedUpstreams struct {
 	access   sync.Mutex
 	byServer map[scopedKey]*scopedUpstream
 	order    []scopedKey
+	retired  map[*scopedUpstream]struct{}
 	closed   bool
+}
+
+func (s *scopedUpstreams) forgetRetired(u *scopedUpstream) {
+	s.access.Lock()
+	delete(s.retired, u)
+	s.access.Unlock()
 }
 
 func (s *scopedUpstreams) touchLocked(key scopedKey) {
@@ -924,8 +1020,9 @@ func (s *scopedUpstreams) pickEvictionVictimLocked(currentPin any) int {
 }
 
 // get returns the upstream for key, made with create when there is none yet; if the pool is at
-// maxScopedUpstreams, it evicts and closes an older entry (preferring stale-pin and idle entries)
-// instead of returning nil. Returns nil only when the link has ended.
+// maxScopedUpstreams, it retires an older entry (preferring stale-pin and idle entries) so
+// active in-flight answers can finish draining instead of being dropped. Returns nil only when
+// the link has ended.
 func (s *scopedUpstreams) get(key scopedKey, create func() *scopedUpstream) (u *scopedUpstream, made bool) {
 	s.access.Lock()
 	if s.closed {
@@ -944,16 +1041,23 @@ func (s *scopedUpstreams) get(key scopedKey, create func() *scopedUpstream) (u *
 		s.order = append(s.order[:victimIdx], s.order[victimIdx+1:]...)
 		evicted = s.byServer[victimKey]
 		delete(s.byServer, victimKey)
+		if evicted != nil {
+			if s.retired == nil {
+				s.retired = map[*scopedUpstream]struct{}{}
+			}
+			s.retired[evicted] = struct{}{}
+		}
 	}
 	if s.byServer == nil {
 		s.byServer = map[scopedKey]*scopedUpstream{}
 	}
 	u = create()
+	u.onClose = func() { s.forgetRetired(u) }
 	s.byServer[key] = u
 	s.order = append(s.order, key)
 	s.access.Unlock()
 	if evicted != nil {
-		evicted.close()
+		evicted.retire(scopedRetireTimeout)
 	}
 	return u, true
 }
@@ -965,17 +1069,22 @@ func (s *scopedUpstreams) drop(key scopedKey, u *scopedUpstream) {
 		delete(s.byServer, key)
 		s.removeOrderLocked(key)
 	}
+	delete(s.retired, u)
 	s.access.Unlock()
 	u.close()
 }
 
-// closeAll closes every upstream, and get makes no more.
+// closeAll closes every active and retiring upstream, and get makes no more.
 func (s *scopedUpstreams) closeAll() {
 	s.access.Lock()
 	all := s.byServer
-	s.byServer, s.order, s.closed = nil, nil, true
+	retiring := s.retired
+	s.byServer, s.order, s.retired, s.closed = nil, nil, nil, true
 	s.access.Unlock()
 	for _, u := range all {
+		u.close()
+	}
+	for u := range retiring {
 		u.close()
 	}
 }

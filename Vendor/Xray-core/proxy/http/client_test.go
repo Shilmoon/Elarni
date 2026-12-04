@@ -443,3 +443,87 @@ func TestHTTPClientClosesConnOnUnsupportedALPN(t *testing.T) {
 		t.Fatal("rawConn was not closed on unsupported ALPN protocol")
 	}
 }
+
+// Elarni: a per-stream HTTP/2 RST_STREAM error must not evict a healthy shared cached H2
+// connection; subsequent CONNECT streams reuse the existing TLS/H2 connection.
+func TestHTTP2StreamErrorDoesNotEvictCachedConn(t *testing.T) {
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tmpl := &x509.Certificate{
+		SerialNumber: big.NewInt(3),
+		Subject:      pkix.Name{CommonName: "127.0.0.1"},
+		NotBefore:    time.Now().Add(-time.Hour),
+		NotAfter:     time.Now().Add(time.Hour),
+		KeyUsage:     x509.KeyUsageDigitalSignature,
+		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+		IPAddresses:  []stdnet.IP{stdnet.ParseIP("127.0.0.1")},
+	}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &key.PublicKey, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	serverCert := tls.Certificate{Certificate: [][]byte{der}, PrivateKey: key}
+	srv := &http.Server{
+		Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Host == "reset.test:443" {
+				// Aborting the handler sends RST_STREAM on this stream only, keeping the H2 connection alive.
+				panic(http.ErrAbortHandler)
+			}
+			w.WriteHeader(http.StatusOK)
+			if flusher, ok := w.(http.Flusher); ok {
+				flusher.Flush()
+			}
+			_, _ = io.Copy(flushWriter{w}, r.Body)
+		}),
+		TLSConfig: &tls.Config{
+			Certificates: []tls.Certificate{serverCert},
+			NextProtos:   []string{"h2"},
+			MinVersion:   tls.VersionTLS13,
+		},
+	}
+	if err := http2.ConfigureServer(srv, &http2.Server{}); err != nil {
+		t.Fatal(err)
+	}
+	ln, err := stdnet.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer srv.Close()
+	go func() { _ = srv.ServeTLS(ln, "", "") }()
+
+	addr := ln.Addr().(*stdnet.TCPAddr)
+	dest := net.TCPDestination(net.IPAddress(addr.IP), net.Port(addr.Port))
+	client := &Client{server: protocol.NewServerSpec(dest, nil)}
+	t.Cleanup(func() { _ = client.Close() })
+	dialer := &h2TestDialer{
+		tlsConfig: &tls.Config{InsecureSkipVerify: true, NextProtos: []string{"h2"}},
+	}
+
+	// Establish and cache the shared H2 connection.
+	conn1, err := client.setUpHTTPTunnel(context.Background(), dest, "ok.test:443", nil, dialer, nil, nil)
+	if err != nil {
+		t.Fatalf("initial CONNECT failed: %v", err)
+	}
+	defer conn1.Close()
+	if dialer.dials.Load() != 1 {
+		t.Fatalf("expected 1 dial, got %d", dialer.dials.Load())
+	}
+
+	// A single stream receiving RST_STREAM fails this flow but must keep the cached H2 connection.
+	if bad, err := client.setUpHTTPTunnel(context.Background(), dest, "reset.test:443", nil, dialer, nil, nil); err == nil {
+		_ = bad.Close()
+		t.Fatal("expected stream reset error")
+	}
+
+	// The next healthy CONNECT must reuse the cached H2 connection without redialing TLS.
+	conn2, err := client.setUpHTTPTunnel(context.Background(), dest, "ok2.test:443", nil, dialer, nil, nil)
+	if err != nil {
+		t.Fatalf("subsequent CONNECT failed: %v", err)
+	}
+	defer conn2.Close()
+	if dialer.dials.Load() != 1 {
+		t.Fatalf("per-stream RST_STREAM evicted healthy cached H2 conn (dials=%d, want 1)", dialer.dials.Load())
+	}
+}

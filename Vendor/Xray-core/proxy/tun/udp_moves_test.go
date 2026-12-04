@@ -554,3 +554,61 @@ func TestSettleConfirmAndEvictNeverLeaveConfirmedFlowEvicted(t *testing.T) {
 		}
 	}
 }
+
+// Elarni (1.3): a peer that sampled stale=false for move 2 (taking the checkPeers path)
+// must not flip stale=true and evict c after another peer confirms c for move 3.
+func TestSettleNonStalePeerDoesNotEvictFlowConfirmedForNewerMove(t *testing.T) {
+	src := net.UDPDestination(net.ParseAddress("198.51.100.12"), 50002)
+	firstDst := net.UDPDestination(net.ParseAddress("203.0.113.20"), 443)
+	peerY := net.UDPDestination(net.ParseAddress("203.0.113.21"), 443)
+
+	var c *udpConn
+	h := &udpConnectionHandler{
+		udpConns:         make(map[udpFlowKey]*udpConn),
+		handleConnection: func(_ net.Conn, _ net.Destination) {},
+		checkPeers:       true,
+		inUse:            func() (context.Context, uint64) { return context.Background(), 2 },
+		moves:            func() uint64 { return 3 },
+		alike: func(_ context.Context, _ *routing_session.FlowRoute, _ net.Destination) bool {
+			// While peer Y is checking alike() for move 2, the tunnel advances to move 3
+			// and peer X confirms c for move 3 before Y takes the table lock.
+			c.confirm(3)
+			return false
+		},
+	}
+	key := udpFlowKey{src, net.Destination{}}
+	c = &udpConn{
+		handler: h,
+		key:     key,
+		src:     src,
+		dst:     firstDst,
+		route:   &routing_session.FlowRoute{},
+		queue:   newPacketQueue(16),
+	}
+	c.confirmed.Store(2)
+	h.udpConns[key] = c
+
+	names := c.loadNames()
+	bY := buf.New()
+	bY.WriteString("y")
+	names.Lock()
+	names.waiting[udpPeer{peerY.Address, peerY.Port}] = []*buf.Buffer{bY}
+	names.Unlock()
+
+	c.settle(names, peerY, false)
+
+	h.Lock()
+	primary := h.udpConns[key]
+	isolated := h.udpConns[udpFlowKey{src, peerY}]
+	for _, conn := range h.udpConns {
+		conn.queue.close()
+	}
+	h.Unlock()
+
+	if primary != c {
+		t.Fatal("non-stale move-2 peer evicted primary flow c that was confirmed for move 3")
+	}
+	if isolated == nil || isolated == c {
+		t.Fatal("non-matching peer Y did not get an isolated per-destination flow")
+	}
+}
