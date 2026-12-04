@@ -22,6 +22,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode"
 	"unicode/utf8"
 
 	"golang.org/x/net/dns/dnsmessage"
@@ -778,11 +779,20 @@ func fetchResourceAttempt(ctx context.Context, request SubscriptionFetchRequest,
 				headers[strings.ToLower(key)] = value
 			}
 		}
-		var content any = string(body)
+		var bodyText string
+		var content any
 		if binaryBody {
 			content = body
+		} else {
+			bodyText = string(body)
+			content = bodyText
 		}
 		result := map[string]any{"body": content, "url": u.String(), "headers": headers, "approvedChain": chain, "usedOverrides": custom}
+		if !binaryBody {
+			if filled := applySubscriptionBodyMetadata(headers, response.Header, bodyText); len(filled) > 0 {
+				result["bodyMetadata"] = filled
+			}
+		}
 		if destination != "" {
 			delete(result, "body")
 			result["bytes"] = size
@@ -795,6 +805,71 @@ func fetchResourceAttempt(ctx context.Context, request SubscriptionFetchRequest,
 		return result, nil
 	}
 	return nil, errors.New("fetch_failed")
+}
+
+// All subscription clients consume this same response. Fill absent metadata headers from
+// the feed's own lines and return their keys, sorted, so a client can tell them from headers
+// the provider sent (Apple asks only the latter for account info, and lets that info win over
+// them). Display text and links still go through the clients' normal decoding and validation.
+// Only unindented lines count: an indented one may be part of a YAML value, such as a Clash
+// server name. A base64 feed has no '#', so it is decoded once; plain text is read as it is.
+func applySubscriptionBodyMetadata(headers map[string]string, response http.Header, body string) []string {
+	text := strings.TrimPrefix(body, "\ufeff")
+	if !strings.Contains(text, "#") {
+		if !looksLikeBase64(text) {
+			return nil
+		}
+		decoded, err := decodeBase64Text(text)
+		if err != nil || !strings.Contains(decoded, "#") || !utf8.ValidString(decoded) {
+			return nil
+		}
+		text = strings.TrimPrefix(decoded, "\ufeff")
+	}
+	var filled []string
+	for line := range strings.SplitSeq(text, "\n") {
+		comment, ok := strings.CutPrefix(strings.TrimRight(line, " \t\r"), "#")
+		if !ok {
+			continue
+		}
+		rawKey, rawValue, ok := strings.Cut(comment, ":")
+		if !ok {
+			continue
+		}
+		key := strings.ToLower(strings.TrimRight(rawKey, " \t"))
+		switch key {
+		case "profile-title", "profile-update-interval", "subscription-userinfo", "support-url", "announce":
+		default:
+			continue
+		}
+		if _, supplied := response[http.CanonicalHeaderKey(key)]; supplied {
+			continue
+		}
+		value := strings.TrimSpace(rawValue)
+		if len(value) > 0 && len(value) <= 16*1024 && strings.IndexFunc(value, unicode.IsControl) == -1 {
+			if _, present := headers[key]; !present {
+				headers[key] = value
+				filled = append(filled, key)
+			}
+		}
+	}
+	slices.Sort(filled)
+	return filled
+}
+
+func looksLikeBase64(text string) bool {
+	text = strings.TrimSpace(text)
+	if text == "" {
+		return false
+	}
+	for i := 0; i < len(text); i++ {
+		c := text[i]
+		if (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') ||
+			c == '+' || c == '/' || c == '-' || c == '_' || c == '=' || c == '\r' || c == '\n' {
+			continue
+		}
+		return false
+	}
+	return true
 }
 
 // happEncrypted reports a feed that Happ decrypts: an Encrypt-Tag header and a key parameter in

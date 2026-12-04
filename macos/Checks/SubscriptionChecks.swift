@@ -580,6 +580,29 @@ struct SubscriptionChecks {
           "Banner-Button-Text": "Open account", "Banner-Bg-Color": "#102030", "Banner-Button-Color": "red"])!)!
       try expect(banner.bannerText == "Free provider notice" && banner.bannerButtonText == "Open account", "public banner headers were lost")
     }
+    try check("a feed's own metadata lines start no account-info request and fill only what is missing") {
+      let reply: [String: Any] = ["body": "vless://a", "url": "https://provider.example/feed", "approvedChain": [String](),
+        "headers": ["announce": "Body news", "subscription-userinfo": "upload=5; total=9", "profile-update-interval": "6",
+                    "profile-title": "Body title"],
+        "bodyMetadata": ["announce", "profile-title", "profile-update-interval", "subscription-userinfo"]]
+      let fromBody = try SubscriptionFeedFetcher.feedResponse(reply, maxBytes: 1024, options: [:])
+      // SubscriptionStore asks for "format=info" only when metadata came with the response's headers.
+      try expect(fromBody.metadata == nil, "a static feed's own lines made the provider look like one with account info")
+      try expect(fromBody.bodyMetadata?.announcement == "Body news" && fromBody.bodyMetadata?.upload == 5 &&
+        fromBody.bodyMetadata?.updateIntervalHours == 6 && fromBody.profileTitle == "Body title", "a feed's own metadata was lost")
+      var mixed = reply
+      mixed["headers"] = ["announce": "Header news", "subscription-userinfo": "upload=5; total=9"]
+      mixed["bodyMetadata"] = ["subscription-userinfo"]
+      let both = try SubscriptionFeedFetcher.feedResponse(mixed, maxBytes: 1024, options: [:])
+      try expect(both.metadata?.announcement == "Header news" && both.metadata?.upload == nil && both.bodyMetadata?.upload == 5,
+                 "header and feed metadata were not kept apart")
+      // Account info, then the feed's lines: info wins over them, they fill the rest.
+      var merged = ProviderMetadata()
+      merged.download = 7
+      merged.fill(from: fromBody.bodyMetadata!)
+      try expect(merged.download == 7 && merged.upload == 5 && merged.total == 9 && merged.announcement == "Body news" &&
+        merged.updateIntervalHours == 6, "the feed's lines did not fill only the missing values")
+    }
     try check("the device a feed request names is this platform") {
       let agent = SubscriptionDeviceIdentity.userAgent
       try expect(SubscriptionDeviceIdentity.operatingSystem == "macOS" && SubscriptionDeviceIdentity.model == "Mac" &&

@@ -64,6 +64,16 @@ struct ProviderMetadata: Codable {
     }
   }
 
+  /// Takes the values a feed's own lines can give (traffic, expiry, announcement, update interval) where this has none.
+  mutating func fill(from other: ProviderMetadata) {
+    upload = upload ?? other.upload
+    download = download ?? other.download
+    total = total ?? other.total
+    expire = expire ?? other.expire
+    announcement = announcement ?? other.announcement
+    updateIntervalHours = updateIntervalHours ?? other.updateIntervalHours
+  }
+
   mutating func apply(info: [String: Any]) {
     if info["hide_url"] as? Bool == true { hideURL = true }
     enabled = info["enabled"] as? Bool
@@ -135,6 +145,8 @@ struct FeedResponse {
   let routingHeader: String?
   var unsafeTargetChain: [String]
   var metadata: ProviderMetadata? = nil
+  /// Metadata from the feed's own lines, for what neither the headers nor the account info gave.
+  var bodyMetadata: ProviderMetadata? = nil
   var links = ProviderLinks()
   var transportOptions: [String: String] = [:]
 
@@ -168,6 +180,27 @@ enum SubscriptionFeedFetcher {
     return result
   }
 
+  /// The feed from a fetchSubscription reply. Metadata the feed gave in its own lines ("bodyMetadata") is kept
+  /// apart from what the provider sent as headers: only headers make a provider worth asking for its account
+  /// info, and that info wins over the feed's lines (SubscriptionStore fills from `bodyMetadata` last).
+  static func feedResponse(_ result: [String: Any], maxBytes: Int, options: [String: String]) throws -> FeedResponse {
+    guard let body = result["body"] as? String, !body.isEmpty, body.utf8.count <= maxBytes,
+          let finalText = result["url"] as? String, let finalURL = URL(string: finalText),
+          let headers = result["headers"] as? [String: String], let chain = result["approvedChain"] as? [String],
+          let response = HTTPURLResponse(url: finalURL, statusCode: 200, httpVersion: nil, headerFields: headers) else { throw SubscriptionError.invalidFeed }
+    let bodyKeys = Set(result["bodyMetadata"] as? [String] ?? [])
+    let sent = bodyKeys.isEmpty ? response
+      : HTTPURLResponse(url: finalURL, statusCode: 200, httpVersion: nil, headerFields: headers.filter { !bodyKeys.contains($0.key) })
+    let fromBody = bodyKeys.isEmpty ? nil
+      : HTTPURLResponse(url: finalURL, statusCode: 200, httpVersion: nil, headerFields: headers.filter { bodyKeys.contains($0.key) })
+    return FeedResponse(migrationHeaders: headers.filter { ["new-url", "new-domain", "fallback-url"].contains($0.key) },
+      data: Data(body.utf8), finalURL: finalURL, profileTitle: response.value(forHTTPHeaderField: "Profile-Title"),
+      routingHeader: response.value(forHTTPHeaderField: "Routing"), unsafeTargetChain: chain,
+      metadata: sent.flatMap(ProviderMetadata.init(response:)), bodyMetadata: fromBody.flatMap(ProviderMetadata.init(response:)),
+      links: ProviderLinks(response: response),
+      transportOptions: result["usedOverrides"] as? Bool == true ? options : options.filter { $0.key == "userAgent" })
+  }
+
   static func fetch(_ url: URL, maxBytes: Int, approvedChain: [String], installationID: String? = nil,
                     deviceSalt: String? = nil, encounteredChain: [String] = [], fallbackHosts: [String] = [], fallbackURL: String? = nil,
                     options: [String: String] = [:]) async throws -> FeedResponse {
@@ -194,15 +227,7 @@ enum SubscriptionFeedFetcher {
         throw SubscriptionApprovalRequirement(riskCodes: codes.compactMap(SubscriptionRiskCode.init(rawValue:)), candidateChain: chain,
           destinations: warning["destinations"] as? [String] ?? [])
       }
-      guard let body = result["body"] as? String, !body.isEmpty, body.utf8.count <= maxBytes,
-            let finalText = result["url"] as? String, let finalURL = URL(string: finalText),
-            let headers = result["headers"] as? [String: String], let chain = result["approvedChain"] as? [String],
-            let response = HTTPURLResponse(url: finalURL, statusCode: 200, httpVersion: nil, headerFields: headers) else { throw SubscriptionError.invalidFeed }
-      return FeedResponse(migrationHeaders: headers.filter { ["new-url", "new-domain", "fallback-url"].contains($0.key) },
-        data: Data(body.utf8), finalURL: finalURL, profileTitle: response.value(forHTTPHeaderField: "Profile-Title"),
-        routingHeader: response.value(forHTTPHeaderField: "Routing"), unsafeTargetChain: chain,
-        metadata: ProviderMetadata(response: response), links: ProviderLinks(response: response),
-        transportOptions: result["usedOverrides"] as? Bool == true ? options : options.filter { $0.key == "userAgent" })
+      return try feedResponse(result, maxBytes: maxBytes, options: options)
     } onCancel: {
       _ = try? invoke("cancelFetch", ["operationId": id])
     }

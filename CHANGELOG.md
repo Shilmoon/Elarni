@@ -74,6 +74,9 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
 - "Add to list" in Recent connections asks for the one program's rule instead of reading the
   whole app list again. On Windows, while the list was still loading, it saved the program's
   path of that one version, which an update replaces.
+- A subscription served as a plain file (GitHub, a CDN) can set its title, update interval,
+  traffic and expiry, support link and announcement with `#profile-title:`-style lines in the feed
+  itself; a header of the same name still wins.
 
 ## 0.6.6 - 2026-11-30
 

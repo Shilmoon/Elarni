@@ -409,6 +409,10 @@ final class SubscriptionStore {
           catch { /* Optional account information must not discard a valid feed. */ }
         }
       }
+      if let fromBody = fetched.bodyMetadata {
+        if fetched.metadata == nil { fetched.metadata = ProviderMetadata() }
+        fetched.metadata?.fill(from: fromBody)
+      }
       let index = try requireRefresh(id, generation)
       let imported: (nodes: [ParsedNode], directives: [String], hideURL: Bool, newSourceURL: String?, systemResolverDNS: Bool, fallbackURL: String?, skippedCount: Int, skippedKinds: String, notices: [String])
       if catalog.subscriptions[index].isLocal == true,
