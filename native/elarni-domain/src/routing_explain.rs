@@ -316,19 +316,14 @@ pub fn check_target(input: &str) -> Option<Target> {
         }
         host = &text[..colon];
     }
-    let had_dot = host.ends_with('.');
-    let host = host.strip_suffix('.').unwrap_or(host);
+    let host = host.strip_suffix(['.', '。', '．', '｡']).unwrap_or(host);
     if host.is_empty() {
         return None;
     }
     if let Ok(address) = host.parse::<IpAddr>() {
         return Some(Target::Address(address));
     }
-    let mut name = wire_name(host)?;
-    if !had_dot && name.ends_with('.') {
-        name.pop();
-    }
-    (!name.is_empty()).then_some(Target::Name(name))
+    wire_name(host).map(Target::Name)
 }
 
 /// What a host name cannot hold (the URL standard's forbidden domain code points, which the
@@ -1681,15 +1676,18 @@ const SITE_PREFIXES: [&str; 9] = [
     "dotless",
 ];
 
-/// Whether site [rule] has no prefix, so it matches any name that contains it.
-pub fn is_plain_rule(rule: &str) -> bool {
-    if is_network_rule(rule) {
-        return false;
-    }
+/// Whether [rule] stored in a site field has no recognized prefix, so Xray matches any name that
+/// contains it (even if the text looks like an IP address or starts with `!`).
+fn is_plain_site_rule(rule: &str) -> bool {
     match rule.split_once(':') {
         None => true,
         Some((prefix, _)) => !SITE_PREFIXES.contains(&prefix),
     }
+}
+
+/// Whether typed [rule] has no prefix and is not a network rule, so it matches any name containing it.
+pub fn is_plain_rule(rule: &str) -> bool {
+    !is_network_rule(rule) && is_plain_site_rule(rule)
 }
 
 /// Whether the compiler takes [rule] as a network rule.
@@ -2135,7 +2133,7 @@ fn rule_view(text: &str, field: RuleField, lists: &ProfileLists) -> RuleView {
             code: list.code,
         }),
         inverted: field == RuleField::Ips && is_inverted_rule(text),
-        plain: field == RuleField::Sites && is_plain_rule(text),
+        plain: field == RuleField::Sites && is_plain_site_rule(text),
     }
 }
 
