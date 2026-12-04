@@ -45,7 +45,9 @@ class MainFlutterWindow: NSWindow, UNUserNotificationCenterDelegate {
     // A close only hides the window; the Dock and the menu bar item show it again.
     isReleasedWhenClosed = false
 
+#if !ELARNI_CONTROL_CHECKS
     RegisterGeneratedPlugins(registry: flutterViewController)
+#endif
     tunnelChannel = TunnelMethodChannel(messenger: flutterViewController.engine.binaryMessenger)
     TunnelMethodChannel.shared = tunnelChannel
     installDesktop(messenger: flutterViewController.engine.binaryMessenger)
@@ -109,8 +111,6 @@ class MainFlutterWindow: NSWindow, UNUserNotificationCenterDelegate {
 #endif
 
   private func installDesktop(messenger: FlutterBinaryMessenger) {
-    let channel = FlutterMethodChannel(name: "com.elarni/desktop", binaryMessenger: messenger)
-    desktopChannel = channel
     UNUserNotificationCenter.current().delegate = self
     let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
     statusItem = item
@@ -133,6 +133,12 @@ class MainFlutterWindow: NSWindow, UNUserNotificationCenterDelegate {
     let quit = NSMenuItem(title: String(localized: "Quit Elarni"), action: #selector(NSApplication.terminate(_:)), keyEquivalent: "")
     quit.target = NSApp; menu.addItem(quit)
     item.menu = menu
+    installDesktopChannel(messenger: messenger)
+  }
+
+  func installDesktopChannel(messenger: FlutterBinaryMessenger) {
+    let channel = FlutterMethodChannel(name: "com.elarni/desktop", binaryMessenger: messenger)
+    desktopChannel = channel
     channel.setMethodCallHandler { [weak self] call, result in
       guard let self else { return result(FlutterError(code: "unavailable", message: "Desktop unavailable.", details: nil)) }
       let arguments = call.arguments as? [String: Any] ?? [:]

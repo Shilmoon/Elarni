@@ -44,6 +44,7 @@ flutter::EncodableList StartMenuApplications(std::set<std::wstring>& seen);
 // Installed Microsoft Store apps by their package family rules (WindowsApps\<name>_<publisher>\).
 flutter::EncodableList PackagedApplications(std::set<std::wstring>& seen);
 
+struct RoutingIconCache;
 class RoutingIconReader;
 
 class RoutingApplicationLookup : public std::enable_shared_from_this<RoutingApplicationLookup> {
@@ -83,6 +84,7 @@ class RoutingApplicationLookup : public std::enable_shared_from_this<RoutingAppl
   int64_t next_icon_ = 1;
   // The icon files of the last two lists: each list's first id and its files in id order.
   std::pair<int64_t, std::vector<std::wstring>> icon_files_[2];
+  std::shared_ptr<RoutingIconCache> icon_cache_;
   std::shared_ptr<RoutingIconReader> reader_;
 };
 #endif

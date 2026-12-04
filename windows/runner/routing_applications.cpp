@@ -14,6 +14,7 @@
 #include <winrt/Windows.Storage.h>
 #include <winrt/Windows.Storage.Streams.h>
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <deque>
 #include <map>
@@ -440,13 +441,45 @@ struct MtaUsage {
 
 // PNGs kept by the icon reader, about 1.3 KB each.
 constexpr size_t kIconCacheBytes = 8 << 20;
+// Cap on abandoned reader threads whose shell icon handler has not returned.
+constexpr int kMaxStuckIconReaders = 4;
 }
 
+// Shared across replacement RoutingIconReader threads so giving up a stuck thread keeps cached
+// icons and tracks how many retired threads have not exited yet.
+struct RoutingIconCache {
+  std::mutex mutex;
+  std::map<std::wstring, std::vector<uint8_t>> pngs;
+  size_t bytes = 0;
+  std::atomic<int> stuck_readers{0};
+
+  bool Find(const std::wstring& key, std::vector<uint8_t>& out) {
+    std::lock_guard lock(mutex);
+    const auto found = pngs.find(key);
+    if (found == pngs.end()) return false;
+    out = found->second;
+    return true;
+  }
+
+  void Put(const std::wstring& key, const std::vector<uint8_t>& png) {
+    std::lock_guard lock(mutex);
+    if (bytes + png.size() > kIconCacheBytes) {
+      pngs.clear();
+      bytes = 0;
+    }
+    bytes += png.size();
+    pngs.emplace(key, png);
+  }
+};
+
 // Reads icons on one thread of its own: a single-threaded apartment that pumps messages while it
-// waits, as SHGetFileInfo and the shell's icon handlers expect. It keeps the PNGs it made by file,
-// size and change time, so an app list opened again gets them without reading the files.
+// waits, as SHGetFileInfo and the shell's icon handlers expect. It keeps the PNGs it made in the
+// shared cache by file, size and change time, so an app list opened again—or a fresh reader started
+// after a hung icon handler—gets them without reading the files again.
 class RoutingIconReader {
  public:
+  explicit RoutingIconReader(std::shared_ptr<RoutingIconCache> cache) : cache_(std::move(cache)) {}
+
   struct Job {
     std::vector<std::pair<int64_t, std::wstring>> files;
     winrt::handle done{CreateEventW(nullptr, TRUE, FALSE, nullptr)};
@@ -455,15 +488,13 @@ class RoutingIconReader {
       // The ids whose files the reader had not begun when the request stopped waiting.
       std::vector<int64_t> unread;
     };
-    // The PNGs read so far. A request that stops waiting takes them and abandons the rest,
-    // which the reader then skips; after a timeout it also takes the ids not begun.
-    Taken Take(bool timed_out) {
+    // The PNGs read so far, plus any ids the reader never began (because the request timed out or
+    // the reader stopped before reaching them). Marks the job abandoned so the reader skips the rest.
+    Taken Take() {
       std::lock_guard lock(mutex);
       abandoned = true;
       Taken taken{std::move(pngs), {}};
-      if (timed_out) {
-        for (size_t index = started; index < files.size(); ++index) taken.unread.push_back(files[index].first);
-      }
+      for (size_t index = started; index < files.size(); ++index) taken.unread.push_back(files[index].first);
       return taken;
     }
     std::mutex mutex;
@@ -472,14 +503,14 @@ class RoutingIconReader {
     bool abandoned = false;
   };
 
-  static std::shared_ptr<RoutingIconReader> Start() {
-    auto reader = std::make_shared<RoutingIconReader>();
+  static std::shared_ptr<RoutingIconReader> Start(std::shared_ptr<RoutingIconCache> cache) {
+    auto reader = std::make_shared<RoutingIconReader>(std::move(cache));
     if (!reader->wake_) return nullptr;
     // The thread owns the reader until it stops; closing the window never waits for an icon.
     try {
       std::thread([reader] { reader->Run(); }).detach();
     } catch (const std::system_error&) {
-      return nullptr;  // rows keep their placeholders
+      return nullptr;  // caller reports a host error so Dart retries after a delay
     }
     return reader;
   }
@@ -508,6 +539,22 @@ class RoutingIconReader {
     std::deque<std::shared_ptr<Job>> left;
     {
       std::lock_guard lock(mutex_);
+      stopping_ = true;
+      left.swap(jobs_);
+      SetEvent(wake_.get());
+    }
+    for (const auto& job : left) SetEvent(job->done.get());
+  }
+
+  // Stops accepting work and accounts for a thread that may remain hung in a shell icon handler.
+  void Retire() {
+    std::deque<std::shared_ptr<Job>> left;
+    {
+      std::lock_guard lock(mutex_);
+      if (!retired_ && !exited_) {
+        retired_ = true;
+        ++cache_->stuck_readers;
+      }
       stopping_ = true;
       left.swap(jobs_);
       SetEvent(wake_.get());
@@ -561,11 +608,15 @@ class RoutingIconReader {
       SetEvent(job->done.get());
     }
     std::deque<std::shared_ptr<Job>> left;
+    bool was_retired = false;
     {
       std::lock_guard lock(mutex_);
       left.swap(jobs_);
+      exited_ = true;
+      was_retired = retired_;
     }
     for (const auto& job : left) SetEvent(job->done.get());
+    if (was_retired) --cache_->stuck_readers;
     if (SUCCEEDED(apartment)) CoUninitialize();
   }
 
@@ -584,25 +635,21 @@ class RoutingIconReader {
     const auto changed = (static_cast<uint64_t>(data.ftLastWriteTime.dwHighDateTime) << 32) |
         data.ftLastWriteTime.dwLowDateTime;
     const auto key = Lowered(file) + L"|" + std::to_wstring(size) + L"|" + std::to_wstring(changed);
-    if (const auto found = cache_.find(key); found != cache_.end()) return found->second;
+    std::vector<uint8_t> cached;
+    if (cache_->Find(key, cached)) return cached;
     auto png = ApplicationIcon(file);
     if (png.empty()) return png;
-    if (cached_ + png.size() > kIconCacheBytes) {
-      cache_.clear();
-      cached_ = 0;
-    }
-    cached_ += png.size();
-    cache_.emplace(key, png);
+    cache_->Put(key, png);
     return png;
   }
 
+  std::shared_ptr<RoutingIconCache> cache_;
   std::mutex mutex_;
   std::deque<std::shared_ptr<Job>> jobs_;
   bool stopping_ = false;
+  bool retired_ = false;
+  bool exited_ = false;
   winrt::handle wake_{CreateEventW(nullptr, FALSE, FALSE, nullptr)};
-  // Only on the reader's thread.
-  std::map<std::wstring, std::vector<uint8_t>> cache_;
-  size_t cached_ = 0;
 };
 
 RoutingApplicationLookup::~RoutingApplicationLookup() {
@@ -735,15 +782,27 @@ winrt::fire_and_forget RoutingApplicationLookup::Icons(flutter::EncodableList id
       }
     }
   }
-  if (!reader_ && !job->files.empty()) reader_ = RoutingIconReader::Start();
-  if (job->files.empty() || !job->done || !reader_) {
+  if (job->files.empty()) {
     result->Success(EncodableValue(flutter::EncodableMap{}));
+    co_return;
+  }
+  if (!icon_cache_) icon_cache_ = std::make_shared<RoutingIconCache>();
+  if (!reader_) {
+    if (icon_cache_->stuck_readers.load() >= kMaxStuckIconReaders) {
+      // Too many icon-handler threads are already stuck; stop accepting work so Dart stops retrying.
+      result->Success(EncodableValue(flutter::EncodableMap{}));
+      co_return;
+    }
+    reader_ = RoutingIconReader::Start(icon_cache_);
+  }
+  if (!job->done || !reader_) {
+    result->Error("icons_unavailable", "Icons could not be read.");
     co_return;
   }
   winrt::apartment_context foreground;
   MtaUsage apartment;
   if (FAILED(apartment.status)) {
-    result->Success(EncodableValue(flutter::EncodableMap{}));
+    result->Error("icons_unavailable", "Icons could not be read.");
     co_return;
   }
   const auto reply = Hold(std::move(result));
@@ -755,10 +814,15 @@ winrt::fire_and_forget RoutingApplicationLookup::Icons(flutter::EncodableList id
   try {
     signaled = co_await winrt::resume_on_signal(job->done.get(), icon_wait_);
   } catch (...) {}
-  auto taken = job->Take(!signaled);
+  auto taken = job->Take();
   if (!signaled) reader->Withdraw(job);
   try { co_await foreground; } catch (...) { co_return; }
   if (shutdown_ || !reply->result) co_return;
+  if (!signaled && reader_ == reader) {
+    // Give up the timed-out reader thread so a hung shell icon handler does not strand later icons.
+    reader_->Retire();
+    reader_.reset();
+  }
   flutter::EncodableMap pngs;
   for (auto& [id, png] : taken.pngs) pngs[EncodableValue(id)] = EncodableValue(std::move(png));
   if (!taken.unread.empty()) {

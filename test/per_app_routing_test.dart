@@ -4061,6 +4061,145 @@ void main() {
     expect(rowIcon('Browser'), findsNothing);
   });
 
+  testWidgets(
+    'permanently unread icons stop retrying after the cap instead of looping forever',
+    (tester) async {
+      await tester.binding.setSurfaceSize(const Size(1000, 1800));
+      addTearDown(() => tester.binding.setSurfaceSize(null));
+      final asked = <List<int>>[];
+      final messenger = tester.binding.defaultBinaryMessenger;
+      messenger.setMockMethodCallHandler(DesktopIntegration.channel, (
+        call,
+      ) async {
+        if (call.method == 'routingApplications') {
+          return [
+            {'name': 'Browser', 'process': r'C:\Apps\browser.exe', 'iconId': 7},
+            {'name': 'Mail', 'process': r'C:\Apps\mail.exe', 'iconId': 8},
+          ];
+        }
+        if (call.method == 'routingApplicationIcons') {
+          final ids = [...((call.arguments as Map)['ids'] as List).cast<int>()];
+          asked.add(ids);
+          // Host stays stuck: every request comes back with all ids unread.
+          return {'unread': ids};
+        }
+        return null;
+      });
+      addTearDown(
+        () => messenger.setMockMethodCallHandler(
+          DesktopIntegration.channel,
+          null,
+        ),
+      );
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: SingleChildScrollView(
+              child: PerAppRoutingEditor(
+                settings: const TunnelSettings(
+                  xrayTunEnabled: true,
+                  perAppMode: 'bypass',
+                ),
+                windows: true,
+                onSave: (_) async {},
+              ),
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Add apps'));
+      await tester.pumpAndSettle();
+      // Initial attempt plus 3 unread retries, then Dart stops asking.
+      expect(asked, hasLength(4));
+    },
+  );
+
+  testWidgets(
+    'transient host icon failures retry after a delay without counting as misses',
+    (tester) async {
+      await tester.binding.setSurfaceSize(const Size(1000, 1800));
+      addTearDown(() => tester.binding.setSurfaceSize(null));
+      final icon = base64Decode(
+        'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==',
+      );
+      final asked = <List<int>>[];
+      final messenger = tester.binding.defaultBinaryMessenger;
+      messenger.setMockMethodCallHandler(DesktopIntegration.channel, (
+        call,
+      ) async {
+        if (call.method == 'routingApplications') {
+          return [
+            {'name': 'Browser', 'process': r'C:\Apps\browser.exe', 'iconId': 7},
+          ];
+        }
+        if (call.method == 'routingApplicationIcons') {
+          final ids = [...((call.arguments as Map)['ids'] as List).cast<int>()];
+          asked.add(ids);
+          if (asked.length <= 2) {
+            throw PlatformException(
+              code: 'icons_unavailable',
+              message: 'Icons could not be read.',
+            );
+          }
+          return {for (final id in ids) id: icon};
+        }
+        return null;
+      });
+      addTearDown(
+        () => messenger.setMockMethodCallHandler(
+          DesktopIntegration.channel,
+          null,
+        ),
+      );
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: SingleChildScrollView(
+              child: PerAppRoutingEditor(
+                settings: const TunnelSettings(
+                  xrayTunEnabled: true,
+                  perAppMode: 'bypass',
+                ),
+                windows: true,
+                onSave: (_) async {},
+              ),
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Add apps'));
+      await tester.pump();
+      await tester.pump();
+      // First host error does not retry immediately.
+      expect(asked, [
+        [7],
+      ]);
+      // After 1s delay, second error schedules 2s delay.
+      await tester.pump(const Duration(seconds: 1));
+      expect(asked, [
+        [7],
+        [7],
+      ]);
+      // After 2s delay, third attempt succeeds and renders the icon.
+      await tester.pump(const Duration(seconds: 2));
+      await tester.pumpAndSettle();
+      expect(asked, [
+        [7],
+        [7],
+        [7],
+      ]);
+      expect(
+        find.descendant(
+          of: find.widgetWithText(CheckboxListTile, 'Browser'),
+          matching: find.byType(Image),
+        ),
+        findsOneWidget,
+      );
+    },
+  );
+
   // The app list scrolls inside the routing page, which scrolls below a bar.
   // A row was measured against its own list only: a row hidden under the bar
   // still counted as in view and came before the rows that were.

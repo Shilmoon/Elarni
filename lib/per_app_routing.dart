@@ -401,13 +401,20 @@ final class _HostIcons extends ChangeNotifier {
 
   final Future<Map<Object?, Object?>?> Function(List<int> ids) _read;
   static const _batch = 24;
+  static const _maxUnreadRetries = 3;
+  static const _maxErrorRetries = 3;
+  static const _errorRetryDelay = Duration(seconds: 1);
   final _bytes = <int, Uint8List>{};
   final _rows = <_HostIconState>{};
   final _sent = <int>{};
   var _ids = const <int>{};
   // Left out of a reply once: the host may read them the next time. An id it
-  // did not begin in time ("unread") is asked for again without counting.
+  // did not begin in time ("unread") is retried up to _maxUnreadRetries times
+  // so a permanently stuck host does not loop forever.
   final _missed = <int>{};
+  final _unreadRetries = <int, int>{};
+  var _errorRetries = 0;
+  Timer? _retryTimer;
   var _list = 0;
   var _reading = false, _scheduled = false, _closed = false;
 
@@ -438,11 +445,15 @@ final class _HostIcons extends ChangeNotifier {
     _bytes.clear();
     _sent.clear();
     _missed.clear();
+    _unreadRetries.clear();
+    _errorRetries = 0;
+    _retryTimer?.cancel();
+    _retryTimer = null;
     _schedule();
   }
 
   Future<void> _next() async {
-    if (_reading || _closed) return;
+    if (_reading || _closed || _retryTimer != null) return;
     final places = <int, (double, double)>{};
     final views = <RenderObject, (double, double)?>{};
     for (final row in _rows) {
@@ -470,12 +481,13 @@ final class _HostIcons extends ChangeNotifier {
     _reading = true;
     Map<Object?, Object?>? reply;
     var unsupported = false;
+    var failed = false;
     try {
       reply = await _read(ids);
     } on MissingPluginException {
       unsupported = true;
     } on Object {
-      // These rows keep their placeholder.
+      failed = true;
     }
     _reading = false;
     if (_closed) return;
@@ -483,8 +495,24 @@ final class _HostIcons extends ChangeNotifier {
       _closed = true;
       return;
     }
+    if (failed) {
+      if (list == _list) {
+        _errorRetries++;
+        if (_errorRetries <= _maxErrorRetries) {
+          // A transient host failure does not count as the file having no icon:
+          // retry after a delay rather than marking ids as missed.
+          _sent.removeAll(ids);
+          _retryTimer = Timer(_errorRetryDelay * _errorRetries, () {
+            _retryTimer = null;
+            if (!_closed) unawaited(_next());
+          });
+        }
+      }
+      return;
+    }
     var added = false;
     if (list == _list) {
+      _errorRetries = 0;
       final unread = <int>{};
       for (final MapEntry(:key, :value) in (reply ?? const {}).entries) {
         if (key is int &&
@@ -500,9 +528,15 @@ final class _HostIcons extends ChangeNotifier {
       }
       for (final id in ids) {
         if (_bytes.containsKey(id)) continue;
-        // The host answers "unread" only after waiting its full time, so these
-        // asks come no faster than that.
-        if (unread.contains(id) || _missed.add(id)) _sent.remove(id);
+        // The host answers "unread" only after waiting its full time, and
+        // retries are bounded so a permanently stuck host does not loop forever.
+        if (unread.contains(id)) {
+          final retries = (_unreadRetries[id] ?? 0) + 1;
+          _unreadRetries[id] = retries;
+          if (retries <= _maxUnreadRetries) _sent.remove(id);
+        } else if (_missed.add(id)) {
+          _sent.remove(id);
+        }
       }
     }
     if (added) notifyListeners();
@@ -516,6 +550,8 @@ final class _HostIcons extends ChangeNotifier {
   @override
   void dispose() {
     _closed = true;
+    _retryTimer?.cancel();
+    _retryTimer = null;
     _rows.clear();
     super.dispose();
   }

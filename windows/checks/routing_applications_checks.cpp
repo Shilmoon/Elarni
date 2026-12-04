@@ -443,20 +443,24 @@ int main() {
           Unread(partial.value) == std::set<int64_t>{ids[2]};
       const bool waited = queued.complete && IconIds(queued.value).empty() &&
           Unread(queued.value) == std::set<int64_t>{ids[2]};
-      SetEvent(icon_release);
-      // The reader takes jobs in order: this one's answer comes after it left the abandoned one,
-      // and the first icon comes from its cache.
-      Reply after;
+      // Even while the hung icon handler has NOT returned yet, a fresh reader reads later icons
+      // and reuses the shared cache for the icon already read.
+      Reply unstranded, after;
+      hasty->Icons({EncodableValue(ids[2])}, unstranded.Result());
+      PumpUntil(unstranded.complete);
       hasty->Icons({EncodableValue(ids[0])}, after.Result());
       PumpUntil(after.complete);
       const int read = icon_calls - before;
+      SetEvent(icon_release);
       hasty->Stop();
       Require(early, "a request past its limit did not get the icon read by then and the ids not begun");
       Require(waited, "a request that expired in the queue did not list its ids as not begun");
+      Require(unstranded.complete && IconIds(unstranded.value) == std::set<int64_t>{ids[2]} && Unread(unstranded.value).empty(),
+          "a hung icon handler stranded later icons");
       Require(after.complete && IconIds(after.value) == std::set<int64_t>{ids[0]} && Unread(after.value).empty(),
           "a read icon did not come from the cache after a timeout");
-      Require(read == 2, "the reader read the rest of an abandoned request or an expired one");
-      std::puts("PASS a request past its limit gets the icons read by then and the ids not begun, which are not read later");
+      Require(read == 3, "the reader read an abandoned request or re-read a cached icon");
+      std::puts("PASS a request past its limit retires a hung reader, unstranding later icons while keeping cached ones");
     }
     ResetEvent(icon_entered); ResetEvent(icon_release);
 
