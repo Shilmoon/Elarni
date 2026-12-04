@@ -651,7 +651,9 @@ type dialerConf struct {
 
 type clientManager struct {
 	sync.RWMutex
-	m map[dialerConf]*client
+	m            map[dialerConf]*client
+	watchMu      sync.Mutex
+	watchPending int
 }
 
 func (m *clientManager) clean() {
@@ -689,16 +691,28 @@ func (m *clientManager) watchPath(moves <-chan struct{}) {
 			c.moved()
 		}
 		time.Sleep(probeBound)
+		m.watchMu.Lock()
+		m.watchPending--
+		m.watchMu.Unlock()
 	}
+}
+
+func (m *clientManager) watchPathPending() bool {
+	m.watchMu.Lock()
+	defer m.watchMu.Unlock()
+	return m.watchPending > 0
 }
 
 func (m *clientManager) start() {
 	moves := make(chan struct{}, 1)
 	internet.OnSocketPathChange(func() {
+		m.watchMu.Lock()
 		select {
 		case moves <- struct{}{}:
+			m.watchPending++
 		default:
 		}
+		m.watchMu.Unlock()
 	})
 	go m.clean()
 	go m.watchPath(moves)

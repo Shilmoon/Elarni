@@ -170,6 +170,9 @@ func pooledClientWith(t *testing.T, r *relay, params *internet.QuicParams) *clie
 	c := &client{lock: make(chan struct{}, 1), current: &connection{Conn: conn, tr: tr, pktConn: socket, route: r.route}}
 	key := dialerConf{xnet.DestinationFromAddr(socket.LocalAddr()), &internet.MemoryStreamConfig{}}
 	initmanager.Do(manager.start)
+	for manager.watchPathPending() {
+		time.Sleep(5 * time.Millisecond)
+	}
 	manager.Lock()
 	manager.m[key] = c
 	manager.Unlock()
@@ -200,6 +203,9 @@ func echoes(conn stat.Connection) error {
 // retired waits until the socket path signal moved c off its connection, and returns that connection.
 func retired(t *testing.T, c *client) *connection {
 	old, _, _ := c.state()
+	if old == nil {
+		t.Fatal("connection was already retired before retired() ran")
+	}
 	internet.SocketPathChanged()
 	for deadline := time.Now().Add(2 * time.Second); ; time.Sleep(10 * time.Millisecond) {
 		if current, n, _ := c.state(); current == nil && n == 1 {
