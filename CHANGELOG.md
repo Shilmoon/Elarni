@@ -21,9 +21,8 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
 - iPhone and Mac (default backend): everything an app sends from one UDP socket now leaves from
   one port, as on the other platforms. Each destination of a socket had a port of its own, so
   the port a STUN server reported was not the one a peer saw, and peer-to-peer connections
-  (calls, games, screen sharing) failed or fell back to a relay. A socket's first destination now
-  decides the route for the addresses the app uses directly; names are still routed one by one,
-  and a name the rules send another way keeps its own route.
+  (calls, games, screen sharing) failed or fell back to a relay. Destinations that the rules
+  route to another outbound or block (whether by name or by IP) still keep their own route.
 
 ## 0.6.6 - 2026-11-30
 

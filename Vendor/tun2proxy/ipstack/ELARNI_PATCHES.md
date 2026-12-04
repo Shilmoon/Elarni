@@ -93,7 +93,9 @@ from the host the relay names, also after the stream of the socket's first
 destination has ended. A sender of the other address family is an error; the
 packet builder had `unreachable!()` there. The replier holds the local address,
 the packet sender and the MTU; the stream's writes go through the replier's
-packet builder, so there is one builder.
+packet builder, so there is one builder. `IpStackUdpStream::recv_datagram`
+returns `Ok(Some(0))` for zero-length UDP datagrams and `Ok(None)` only when
+the stream closes, so empty keepalives are relayed instead of ending the stream.
 
 `TcpConfig.close_wait_timeout` is removed: nothing read it.
 

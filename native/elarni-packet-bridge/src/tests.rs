@@ -1761,6 +1761,108 @@ fn the_next_datagram_replaces_an_association_the_proxy_ended() {
     assert_eq!(relayed(&second), ["#1 to 192.0.2.10:39001: second"]);
 }
 
+// A receive-only socket whose outgoing stream timed out still holds an open SOCKS association;
+// it must stay counted against `udp_max_sessions` until the association itself ends, so new
+// sockets cannot pile up unbounded associations past the cap.
+#[test]
+fn a_receive_only_udp_association_stays_counted_against_the_session_cap() {
+    let socks = FakeSocks::start();
+    // udp_max_sessions = 1, udp_timeout = 1 s
+    let bridge = elarni_packet_bridge_new_with_udp_timeout(socks.port, 1500, 4, 1, 64, 1500, 1);
+    assert!(!bridge.is_null());
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while unsafe { elarni_packet_bridge_state(bridge) } == ElarniPacketState::Starting
+        && Instant::now() < deadline
+    {
+        thread::sleep(Duration::from_millis(1));
+    }
+
+    send_from_app(bridge, 40_000, "192.0.2.10:39001", b"subscribe");
+    let events = socks.events_until(Duration::from_secs(5), |events| {
+        !datagrams(events).is_empty()
+    });
+    let Relayed { id, client, .. } = datagrams(&events)
+        .first()
+        .cloned()
+        .expect("initial datagram was not relayed");
+
+    // Keep sending replies for > udp_timeout (1 s) with no outgoing datagrams so the stream times
+    // out while the association remains alive.
+    let started = Instant::now();
+    for step in 1..=8 {
+        sleep_until(started + Duration::from_millis(200) * step);
+        socks.reply(id, client, "192.0.2.10:39001", b"push");
+    }
+
+    // Stream 1 has expired (> 1 s without uplink), yet the association is still alive and counted.
+    let active_while_receiving = active_udp_sessions(bridge);
+
+    // A second socket must be refused while socket 1's receive-only association is alive.
+    send_from_app(bridge, 40_001, "192.0.2.20:5000", b"second-socket");
+    let mut counters = ElarniPacketCounters::default();
+    let refuse_deadline = Instant::now() + Duration::from_secs(2);
+    while counters.dropped_udp_sessions == 0 && Instant::now() < refuse_deadline {
+        thread::sleep(Duration::from_millis(5));
+        unsafe { elarni_packet_bridge_counters(bridge, &mut counters) };
+    }
+    let dropped_second = counters.dropped_udp_sessions;
+
+    // Once replies stop, the association expires after udp_timeout and releases the session slot.
+    let _ = socks.events_until(Duration::from_secs(5), |batch| {
+        control_ended(batch, id).is_some()
+    });
+    let release_deadline = Instant::now() + Duration::from_secs(2);
+    while active_udp_sessions(bridge) > 0 && Instant::now() < release_deadline {
+        thread::sleep(Duration::from_millis(5));
+    }
+    let active_after_end = active_udp_sessions(bridge);
+    unsafe { elarni_packet_bridge_free(bridge) };
+
+    assert_eq!(
+        active_while_receiving, 1,
+        "receive-only association dropped its session count before ending"
+    );
+    assert_eq!(
+        dropped_second, 1,
+        "a second socket bypassed udp_max_sessions while a receive-only association lived"
+    );
+    assert_eq!(
+        active_after_end, 0,
+        "session count remained non-zero after the association ended"
+    );
+}
+
+// A zero-length UDP datagram (NAT keepalive) must be relayed without closing the stream, both as
+// the first datagram of a stream and on an already-open stream.
+#[test]
+fn a_zero_length_udp_keepalive_is_relayed_without_ending_the_stream() {
+    let socks = FakeSocks::start();
+    let bridge = udp_bridge(socks.port, 30);
+    // Empty first payload, empty follow-up keepalive, then a non-empty payload on the same stream.
+    send_from_app(bridge, 40_000, "192.0.2.10:39001", b"");
+    let first = socks.events_until(Duration::from_secs(5), |events| {
+        !datagrams(events).is_empty()
+    });
+    let sessions_after_empty = active_udp_sessions(bridge);
+    send_from_app(bridge, 40_000, "192.0.2.10:39001", b"");
+    send_from_app(bridge, 40_000, "192.0.2.10:39001", b"after");
+    let rest = socks.events_until(Duration::from_secs(5), |events| {
+        datagrams(events).len() == 2
+    });
+    unsafe { elarni_packet_bridge_free(bridge) };
+
+    assert_eq!(
+        sessions_after_empty, 1,
+        "empty UDP keepalive ended the stream"
+    );
+    assert_eq!(associations(&first), [0], "{first:?}");
+    assert_eq!(relayed(&first), ["#0 to 192.0.2.10:39001: "]);
+    assert_eq!(
+        relayed(&rest),
+        ["#0 to 192.0.2.10:39001: ", "#0 to 192.0.2.10:39001: after"]
+    );
+}
+
 /// A running bridge whose input queue the test holds instead of a native worker.
 fn held_bridge(
     input: mpsc::Sender<Vec<u8>>,

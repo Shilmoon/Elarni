@@ -134,6 +134,36 @@ impl IpStackUdpStream {
         self.replier.clone()
     }
 
+    /// Reads the next datagram into `buf`, returning `Ok(Some(len))` (including `Ok(Some(0))` for
+    /// an empty UDP datagram), `Ok(None)` once the stream has closed, or `Err(TimedOut)` when the
+    /// idle timeout expires (Elarni).
+    pub async fn recv_datagram(&mut self, buf: &mut Vec<u8>) -> std::io::Result<Option<usize>> {
+        if let Some(p) = self.first_payload.take() {
+            buf.extend_from_slice(&p);
+            return Ok(Some(p.len()));
+        }
+        tokio::select! {
+            () = self.timeout.as_mut() => {
+                Err(std::io::Error::from(std::io::ErrorKind::TimedOut))
+            }
+            packet = self.stream_receiver.recv() => {
+                match packet {
+                    Some(p) => {
+                        self.reset_timeout();
+                        let n = if let Some(payload) = p.payload {
+                            buf.extend_from_slice(&payload);
+                            payload.len()
+                        } else {
+                            0
+                        };
+                        Ok(Some(n))
+                    }
+                    None => Ok(None),
+                }
+            }
+        }
+    }
+
     fn reset_timeout(&mut self) {
         let deadline = tokio::time::Instant::now() + self.timeout_interval;
         self.timeout.as_mut().reset(deadline);
@@ -463,5 +493,43 @@ mod tests {
             assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput, "{client}");
             assert!(up_rx.try_recv().is_err(), "{client}: a packet went out");
         }
+    }
+
+    // Elarni: `recv_datagram` distinguishes zero-length UDP keepalives (`Ok(Some(0))`) from stream
+    // closure (`Ok(None)`) and idle expiry (`TimedOut`).
+    #[tokio::test]
+    async fn recv_datagram_distinguishes_empty_datagrams_from_close_and_timeout() {
+        let mut s = stream(Vec::new());
+        let mut buf = Vec::new();
+        assert_eq!(s.recv_datagram(&mut buf).await.unwrap(), Some(0));
+        assert!(buf.is_empty());
+
+        let empty_pkt = s.replier.create_rev_packet(s.peer_addr(), 64, Vec::new()).unwrap();
+        let data_pkt = s.replier.create_rev_packet(s.peer_addr(), 64, b"ping".to_vec()).unwrap();
+        s.stream_sender().send(empty_pkt).unwrap();
+        s.stream_sender().send(data_pkt).unwrap();
+
+        assert_eq!(s.recv_datagram(&mut buf).await.unwrap(), Some(0));
+        assert!(buf.is_empty());
+        assert_eq!(s.recv_datagram(&mut buf).await.unwrap(), Some(4));
+        assert_eq!(buf, b"ping");
+
+        s.stream_receiver.close();
+        assert_eq!(s.recv_datagram(&mut buf).await.unwrap(), None);
+
+        let (up_tx, _up_rx) = mpsc::unbounded_channel();
+        let mut short = IpStackUdpStream::new(
+            "127.0.0.1:1234".parse().unwrap(),
+            "127.0.0.1:53".parse().unwrap(),
+            b"first".to_vec(),
+            up_tx,
+            1500,
+            Duration::from_millis(20),
+            None,
+        );
+        buf.clear();
+        assert_eq!(short.recv_datagram(&mut buf).await.unwrap(), Some(5));
+        let err = short.recv_datagram(&mut buf).await.unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::TimedOut);
     }
 }

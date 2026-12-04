@@ -98,7 +98,7 @@ pub struct SessionMetrics {
     pub dropped_udp: std::sync::atomic::AtomicUsize,
 }
 
-struct SessionGuard(Arc<SessionMetrics>, IpProtocol);
+pub(crate) struct SessionGuard(Arc<SessionMetrics>, IpProtocol);
 
 impl Drop for SessionGuard {
     fn drop(&mut self) {
@@ -230,7 +230,10 @@ where
                     assert_eq!(args.dns, ArgDns::Direct);
                 } else {
                     // Elarni: every other destination of the app socket shares its association.
-                    let association = udp_sockets.association(&udp, &mgr, udp_timeout, &mut session_tasks);
+                    // Share the guard with a newly opened association so receive-only sockets stay
+                    // counted against `udp_max_sessions` until their association ends.
+                    let guard = Arc::new(guard);
+                    let association = udp_sockets.association(&udp, &mgr, udp_timeout, &guard, &mut session_tasks);
                     session_tasks.spawn(async move {
                         let _session = guard;
                         if let Err(err) = udp_socket::relay_stream(udp, association, info).await {

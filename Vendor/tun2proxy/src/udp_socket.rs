@@ -8,10 +8,11 @@
 //! destination through the association's relay; what comes back from any host reaches the socket
 //! through the replier of the socket's first stream. The association ends when the proxy closes its
 //! control connection, or after the UDP timeout without a datagram either way; the socket's next
-//! datagram opens a new one. The session counts and limits count streams, as before.
+//! datagram opens a new one. A new association holds a reference to its opening stream's session
+//! guard until the association ends, so receive-only sockets stay counted against `udp_max_sessions`.
 
 use crate::{
-    create_tcp_stream, create_udp_stream, datagram_buffer, handle_proxy_session,
+    SessionGuard, create_tcp_stream, create_udp_stream, datagram_buffer, handle_proxy_session,
     proxy_handler::ProxyHandlerManager,
     session_info::{IpProtocol, SessionInfo},
 };
@@ -40,6 +41,7 @@ impl UdpSockets {
         udp: &IpStackUdpStream,
         mgr: &Arc<dyn ProxyHandlerManager>,
         timeout: Duration,
+        guard: &Arc<SessionGuard>,
         tasks: &mut JoinSet<()>,
     ) -> Association {
         let socket = udp.local_addr();
@@ -60,6 +62,7 @@ impl UdpSockets {
             table: self.0.clone(),
             socket,
             activity: association.activity.clone(),
+            _session: guard.clone(),
         };
         let (mgr, replier) = (mgr.clone(), udp.replier());
         tasks.spawn(async move {
@@ -124,6 +127,7 @@ struct Ending {
     table: Arc<Mutex<HashMap<SocketAddr, Association>>>,
     socket: SocketAddr,
     activity: Arc<Activity>,
+    _session: Arc<SessionGuard>,
 }
 
 impl Drop for Ending {
@@ -226,11 +230,10 @@ pub(crate) async fn relay_stream(mut udp: IpStackUdpStream, association: Associa
     loop {
         datagram.truncate(header);
         tokio::select! {
-            len = udp.read_buf(&mut datagram) => {
-                let len = len?;
-                if len == 0 {
+            res = udp.recv_datagram(&mut datagram) => {
+                let Some(len) = res? else {
                     break;
-                }
+                };
                 crate::traffic_status::traffic_status_update(len, 0)?;
                 relay.send(&datagram).await?;
                 activity.touch();

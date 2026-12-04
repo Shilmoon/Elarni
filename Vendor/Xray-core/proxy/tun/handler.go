@@ -62,9 +62,9 @@ func (t *Handler) realAddress(fake net.Address) (net.Address, error) {
 	return fakeDNSRealAddress(t.ctx, t.fakeDNS.Load(), fake)
 }
 
-// sharesRoute reports whether a FakeDNS name goes the way of the socket's flow (fakeDNSSharesRoute).
-func (t *Handler) sharesRoute(flow *routing_session.FlowRoute, fake net.Destination) bool {
-	return fakeDNSSharesRoute(t.dispatcher, t.fakeDNS.Load(), flow, fake)
+// sharesRoute reports whether a destination goes the way of the socket's flow (destinationSharesRoute).
+func (t *Handler) sharesRoute(flow *routing_session.FlowRoute, dst net.Destination) bool {
+	return destinationSharesRoute(t.dispatcher, t.fakeDNS.Load(), flow, dst)
 }
 
 // fakeDNSAddress reports an address FakeDNS gave out for a name; engine is the instance's FakeDNS pool, nil
@@ -94,21 +94,26 @@ func fakeDNSRealAddress(ctx context.Context, engine *dns.FakeDNSEngineRev0, fake
 	return net.IPAddress(ips[0]), nil
 }
 
-// fakeDNSSharesRoute reports whether the rules send what a socket sends to the FakeDNS address fake to the
-// outbound that the socket's flow, whose route dispatcher noted in flow, went to. It waits until that flow
-// is routed. A dispatcher that cannot tell leaves every name in the socket's flow.
-func fakeDNSSharesRoute(dispatcher routing.Dispatcher, engine *dns.FakeDNSEngineRev0, flow *routing_session.FlowRoute, fake net.Destination) bool {
+// destinationSharesRoute reports whether the rules send what a socket sends to dst (a FakeDNS
+// address, a literal IP, or a domain name) to the outbound that the socket's flow, whose route
+// dispatcher noted in flow, went to. It waits until that flow is routed. A dispatcher that cannot
+// tell leaves every destination in the socket's flow.
+func destinationSharesRoute(dispatcher routing.Dispatcher, engine *dns.FakeDNSEngineRev0, flow *routing_session.FlowRoute, dst net.Destination) bool {
 	rules, ok := dispatcher.(interface {
 		SharesOutbound(flow *routing_session.FlowRoute, original, target net.Destination) bool
 	}) // app/dispatcher
-	if !ok || engine == nil {
+	if !ok {
 		return true
 	}
-	name := (*engine).GetDomainFromFakeDNS(fake.Address)
-	if name == "" {
-		return true // fakeDNSRealAddress says so
+	target := dst
+	if fakeDNSAddress(engine, dst.Address) {
+		name := (*engine).GetDomainFromFakeDNS(dst.Address)
+		if name == "" {
+			return true // fakeDNSRealAddress says so
+		}
+		target = net.UDPDestination(net.DomainAddress(name), dst.Port)
 	}
-	return rules.SharesOutbound(flow, fake, net.UDPDestination(net.DomainAddress(name), fake.Port))
+	return rules.SharesOutbound(flow, dst, target)
 }
 
 type tunUDPStatsWriter struct {

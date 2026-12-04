@@ -19,6 +19,7 @@ import (
 	"github.com/xtls/xray-core/app/router"
 	"github.com/xtls/xray-core/common/geodata"
 	"github.com/xtls/xray-core/common/net"
+	"github.com/xtls/xray-core/common/protocol"
 	"github.com/xtls/xray-core/common/serial"
 	"github.com/xtls/xray-core/core"
 	featuredns "github.com/xtls/xray-core/features/dns"
@@ -429,5 +430,315 @@ func TestSocksUDPWithoutSocketFlowsStillEchoes(t *testing.T) {
 	}
 	if n := got.Load(); n != 2 {
 		t.Errorf("the peer got %d datagrams, want 2", n)
+	}
+}
+
+// startRealIPReportingProxy starts a minimal SOCKS5 UDP relay that acts like a remote proxy
+// outbound (Shadowsocks, Trojan, XUDP): when it receives a datagram addressed to a domain name,
+// it resolves it remotely and replies with a real server IP (realServerIP) in the SOCKS5 header,
+// rather than echoing the domain name. For literal IP destinations it echoes the literal IP.
+func startRealIPReportingProxy(t *testing.T, realServerIP stdnet.IP, unsolicited *net.Destination) (port int) {
+	t.Helper()
+	tcpLn, err := stdnet.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { tcpLn.Close() })
+	udpRelay, err := stdnet.ListenPacket("udp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { udpRelay.Close() })
+	relayAddr := udpRelay.LocalAddr().(*stdnet.UDPAddr)
+
+	go func() {
+		for {
+			conn, err := tcpLn.Accept()
+			if err != nil {
+				return
+			}
+			go func(c stdnet.Conn) {
+				defer c.Close()
+				hdr := make([]byte, 2)
+				if _, err := io.ReadFull(c, hdr); err != nil {
+					return
+				}
+				methods := make([]byte, hdr[1])
+				if _, err := io.ReadFull(c, methods); err != nil {
+					return
+				}
+				_, _ = c.Write([]byte{5, 0})
+				req := make([]byte, 4)
+				if _, err := io.ReadFull(c, req); err != nil {
+					return
+				}
+				switch req[3] {
+				case 1:
+					_, _ = io.ReadFull(c, make([]byte, 4+2))
+				case 4:
+					_, _ = io.ReadFull(c, make([]byte, 16+2))
+				case 3:
+					var l [1]byte
+					_, _ = io.ReadFull(c, l[:])
+					_, _ = io.ReadFull(c, make([]byte, int(l[0])+2))
+				}
+				rep := append([]byte{5, 0, 0, 1}, relayAddr.IP.To4()...)
+				rep = binary.BigEndian.AppendUint16(rep, uint16(relayAddr.Port))
+				_, _ = c.Write(rep)
+				_, _ = io.Copy(io.Discard, c)
+			}(conn)
+		}
+	}()
+
+	go func() {
+		buf := make([]byte, 2048)
+		for {
+			n, client, err := udpRelay.ReadFrom(buf)
+			if err != nil {
+				return
+			}
+			if n < 4 {
+				continue
+			}
+			var replyIP stdnet.IP
+			var dstPort uint16
+			var payload []byte
+			rest := buf[4:n]
+			switch buf[3] {
+			case 1:
+				replyIP = stdnet.IP(append([]byte(nil), rest[:4]...))
+				dstPort = binary.BigEndian.Uint16(rest[4:6])
+				payload = rest[6:]
+			case 3:
+				dlen := int(rest[0])
+				// Remote resolution: reply carries the real server IP, not the domain.
+				replyIP = realServerIP.To4()
+				dstPort = binary.BigEndian.Uint16(rest[1+dlen : 3+dlen])
+				payload = rest[3+dlen:]
+			default:
+				continue
+			}
+			pkt := append([]byte{0, 0, 0, 1}, replyIP.To4()...)
+			pkt = binary.BigEndian.AppendUint16(pkt, dstPort)
+			pkt = append(pkt, payload...)
+			_, _ = udpRelay.WriteTo(pkt, client)
+
+			if unsolicited != nil && string(payload) == "trigger-unsolicited" {
+				upkt := append([]byte{0, 0, 0, 1}, unsolicited.Address.IP().To4()...)
+				upkt = binary.BigEndian.AppendUint16(upkt, uint16(unsolicited.Port))
+				upkt = append(upkt, "from-peer"...)
+				_, _ = udpRelay.WriteTo(upkt, client)
+			}
+		}
+	}()
+
+	return tcpLn.Addr().(*stdnet.TCPAddr).Port
+}
+
+// A proxy outbound (Shadowsocks, Trojan, XUDP, SOCKS) resolves the socket's first FakeDNS
+// destination remotely without setting FlowRoute.Resolved, and reports the server's real IP on
+// replies. The core must map replies for the first FakeDNS destination back to the fake address
+// (including IPv4 real IP -> IPv6 FakeDNS) while keeping literal peers and unsolicited full-cone
+// peers at their real addresses.
+func TestSocksUDPRemoteProxyRealIPReplyMapsBackToFirstFakeDNS(t *testing.T) {
+	realServerIP := stdnet.ParseIP("142.250.1.1")
+	unsolicited := net.UDPDestination(net.ParseAddress("198.51.100.9"), 51234)
+	remotePort := startRealIPReportingProxy(t, realServerIP, &unsolicited)
+
+	inboundPort := freeTCPPort(t)
+	instance, err := core.New(&core.Config{
+		App: []*serial.TypedMessage{
+			serial.ToTypedMessage(&applog.Config{}),
+			serial.ToTypedMessage(&dispatcher.Config{}),
+			serial.ToTypedMessage(&proxyman.InboundConfig{}),
+			serial.ToTypedMessage(&proxyman.OutboundConfig{}),
+			serial.ToTypedMessage(&dnsapp.Config{}),
+			serial.ToTypedMessage(&fakedns.FakeDnsPoolMulti{Pools: []*fakedns.FakeDnsPool{
+				{IpPool: "198.18.0.0/15", LruSize: 65535},
+				{IpPool: "fc00::/18", LruSize: 65535},
+			}}),
+			serial.ToTypedMessage(&router.Config{}),
+		},
+		Inbound: []*core.InboundHandlerConfig{{
+			Tag: "bridge",
+			ReceiverSettings: serial.ToTypedMessage(&proxyman.ReceiverConfig{
+				PortList: &net.PortList{Range: []*net.PortRange{net.SinglePortRange(net.Port(inboundPort))}},
+				Listen:   net.NewIPOrDomain(net.LocalHostIP),
+				SniffingSettings: &proxyman.SniffingConfig{
+					Enabled:             true,
+					DestinationOverride: []string{"fakedns", "http", "tls", "quic"},
+					RouteOnly:           true,
+				},
+			}),
+			ProxySettings: serial.ToTypedMessage(&socks.ServerConfig{AuthType: socks.AuthType_NO_AUTH, UdpEnabled: true, UdpSocketFlows: true}),
+		}},
+		Outbound: []*core.OutboundHandlerConfig{{
+			Tag: "proxy",
+			SenderSettings: serial.ToTypedMessage(&proxyman.SenderConfig{
+				TargetStrategy: internet.DomainStrategy_AS_IS,
+			}),
+			ProxySettings: serial.ToTypedMessage(&socks.ClientConfig{
+				Server: &protocol.ServerEndpoint{
+					Address: net.NewIPOrDomain(net.LocalHostIP),
+					Port:    uint32(remotePort),
+				},
+			}),
+		}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := instance.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { instance.Close() })
+
+	server := stdnet.JoinHostPort("127.0.0.1", strconv.Itoa(inboundPort))
+	engine := instance.GetFeature((*featuredns.FakeDNSEngine)(nil)).(featuredns.FakeDNSEngine)
+	fakeIPs := engine.GetFakeIPForDomain("quic.example.test")
+	var fakeV4, fakeV6 net.Address
+	for _, ip := range fakeIPs {
+		if ip.Family().IsIPv4() {
+			fakeV4 = ip
+		} else if ip.Family().IsIPv6() {
+			fakeV6 = ip
+		}
+	}
+	if fakeV4 == nil || fakeV6 == nil {
+		t.Fatalf("expected both IPv4 and IPv6 FakeDNS addresses, got %v", fakeIPs)
+	}
+
+	t.Run("IPv4 FakeDNS plus literal same port and unsolicited peer", func(t *testing.T) {
+		app := associate(t, server)
+		fakeDst := net.UDPDestination(fakeV4, 443)
+		app.send(t, fakeDst, "quic-v4")
+		from, payload := app.receive(t)
+		if from != fakeDst || payload != "quic-v4" {
+			t.Fatalf("reply = (%v, %q), want (%v, %q)", from, payload, fakeDst, "quic-v4")
+		}
+
+		// A literal peer on the same port 443 must keep its literal address.
+		literalDst := net.UDPDestination(net.ParseAddress("203.0.113.7"), 443)
+		app.send(t, literalDst, "literal-443")
+		from, payload = app.receive(t)
+		if from != literalDst || payload != "literal-443" {
+			t.Fatalf("literal reply = (%v, %q), want (%v, %q)", from, payload, literalDst, "literal-443")
+		}
+
+		// An unsolicited reply from another port must keep its real peer address (full cone).
+		app.send(t, fakeDst, "trigger-unsolicited")
+		gotFake, gotUnsolicited := false, false
+		for range 2 {
+			from, payload = app.receive(t)
+			switch {
+			case from == fakeDst && payload == "trigger-unsolicited":
+				gotFake = true
+			case from == unsolicited && payload == "from-peer":
+				gotUnsolicited = true
+			default:
+				t.Fatalf("unexpected reply (%v, %q)", from, payload)
+			}
+		}
+		if !gotFake || !gotUnsolicited {
+			t.Fatalf("gotFake=%v gotUnsolicited=%v, want both", gotFake, gotUnsolicited)
+		}
+	})
+
+	t.Run("IPv6 FakeDNS with IPv4 real server reply", func(t *testing.T) {
+		app := associate(t, server)
+		fakeDst := net.UDPDestination(fakeV6, 443)
+		app.send(t, fakeDst, "quic-v6")
+		from, payload := app.receive(t)
+		if from != fakeDst || payload != "quic-v6" {
+			t.Fatalf("reply = (%v, %q), want (%v, %q)", from, payload, fakeDst, "quic-v6")
+		}
+	})
+}
+
+// Literal IP and ATYP-domain destinations sent on a socket's UDP association must still obey
+// routing rules: blocked destinations are blocked, destinations routed to another outbound get
+// their own flow and port, and destinations on the same outbound keep sharing the socket's port.
+func TestSocksUDPLiteralIPAndDomainRespectRoutingRules(t *testing.T) {
+	other := otherLocalAddress(t)
+	first, _ := reflector(t, "127.0.0.1")
+	allowedPeer, _ := reflector(t, "127.0.0.1")
+	blockedPeer, gotBlockedPeer := reflector(t, other)
+	otherIPRule, err := geodata.ParseIPRules([]string{other + "/32"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	blockedDomainServer, gotBlockedDomain := reflector(t, "127.0.0.1")
+	elsewhereDomainServer, _ := reflector(t, "127.0.0.1")
+
+	f := newSocketFlowsCore(t, true, internet.DomainStrategy_FORCE_IP4,
+		map[string]string{
+			"first.test":     "127.0.0.1",
+			"blocked.test":   "127.0.0.1",
+			"elsewhere.test": "127.0.0.1",
+		},
+		&router.RoutingRule{
+			TargetTag: &router.RoutingRule_Tag{Tag: "block"},
+			Ip:        otherIPRule,
+			PortList:  &net.PortList{Range: []*net.PortRange{net.SinglePortRange(blockedPeer.Port)}},
+		},
+		&router.RoutingRule{
+			TargetTag: &router.RoutingRule_Tag{Tag: "other"},
+			Ip:        otherIPRule,
+		},
+		&router.RoutingRule{
+			TargetTag: &router.RoutingRule_Tag{Tag: "block"},
+			Domain:    named(t, "blocked.test"),
+		},
+		&router.RoutingRule{
+			TargetTag: &router.RoutingRule_Tag{Tag: "other"},
+			Domain:    named(t, "elsewhere.test"),
+		},
+	)
+	otherPeer, _ := reflector(t, other)
+
+	app := associate(t, f.server)
+	socketPort := app.ask(t, f.fake("first.test", first.Port))
+
+	// Allowed literal IP shares the socket's outbound flow and public port.
+	if port := app.ask(t, allowedPeer); port != socketPort {
+		t.Errorf("allowed literal peer left from port %s, want socket port %s", port, socketPort)
+	}
+
+	// Blocked literal IP must go to block, never reaching the server.
+	for range 2 {
+		app.send(t, blockedPeer, "blocked-ip")
+		if tag := f.outboundOf(t, other); tag != "block" {
+			t.Fatalf("blocked literal IP went to %q, want block", tag)
+		}
+	}
+
+	// Literal IP routed to "other" must leave from a different port than the socket's flow.
+	if port := app.ask(t, otherPeer); port == socketPort {
+		t.Errorf("literal IP routed to other left from socket port %s", port)
+	}
+
+	// Blocked ATYP domain must go to block, never reaching the server.
+	blockedDomain := net.UDPDestination(net.DomainAddress("blocked.test"), blockedDomainServer.Port)
+	for range 2 {
+		app.send(t, blockedDomain, "blocked-domain")
+		if tag := f.outboundOf(t, "blocked.test"); tag != "block" {
+			t.Fatalf("blocked ATYP domain went to %q, want block", tag)
+		}
+	}
+
+	// ATYP domain routed to "other" must leave from a different port.
+	elsewhereDomain := net.UDPDestination(net.DomainAddress("elsewhere.test"), elsewhereDomainServer.Port)
+	if _, port := app.exchange(t, elsewhereDomain); port == socketPort {
+		t.Errorf("ATYP domain routed to other left from socket port %s", port)
+	}
+	if tag := f.outboundOf(t, "elsewhere.test"); tag != "other" {
+		t.Errorf("ATYP domain went to %q, want other", tag)
+	}
+
+	if n := gotBlockedPeer.Load(); n != 0 {
+		t.Errorf("%d datagrams reached blocked literal IP", n)
+	}
+	if n := gotBlockedDomain.Load(); n != 0 {
+		t.Errorf("%d datagrams reached blocked ATYP domain", n)
 	}
 }
