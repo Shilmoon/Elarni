@@ -1078,11 +1078,20 @@ func runVPNTunnel(pipe io.Writer, parent windows.Handle, request vpnCommand, com
 			if state, err := windows.WaitForSingleObject(parent, 0); err != nil || state != uint32(windows.WAIT_TIMEOUT) {
 				return 1, true, true
 			}
+			// The tunnel ends when its core stopped or lost its TUN, or when its adapter is gone; the
+			// lines that say why go out first.
+			lastLogs := func() {
+				if logs := xray.ReadLogs(logCursor).Entries; len(logs) > 0 {
+					_ = writeFrame(pipe, vpnReply{Logs: logs})
+				}
+			}
 			if !xray.GetXrayState() {
+				lastLogs()
 				return 1, true, false
 			}
 			// A disabled or removed adapter carries nothing while the core keeps running.
 			if current, err := iface.InterfaceLUID.Interface(); err != nil || current.OperStatus != winipcfg.IfOperStatusUp {
+				lastLogs()
 				return 1, true, false
 			}
 			if sleep.resumed() {

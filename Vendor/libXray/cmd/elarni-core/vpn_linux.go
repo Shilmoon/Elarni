@@ -1114,15 +1114,19 @@ func linuxWorker(ctx context.Context, input io.Reader, output io.Writer) (code i
 				return 1
 			}
 		case now := <-ticker.C:
-			if !xray.GetXrayState() {
-				return 1
-			}
-			// A firewall that cannot be put back ends the tunnel, as a core that stopped does;
-			// the line that says why goes out first.
-			if firewall.keep(now) != nil {
+			// The tunnel ends when its core stopped or lost its TUN, or when the firewall cannot be put
+			// back; the lines that say why go out first.
+			lastLogs := func() {
 				if logs := xray.ReadLogs(logCursor).Entries; len(logs) > 0 {
 					_ = linuxWriteFrame(output, linuxReply{Logs: logs})
 				}
+			}
+			if !xray.GetXrayState() {
+				lastLogs()
+				return 1
+			}
+			if firewall.keep(now) != nil {
+				lastLogs()
 				return 1
 			}
 			if changes := routeChanges.Load(); followOthers && (!subscribed || linksUnread || changes != linksSeen || now.Sub(linksRead) >= 10*time.Second) {

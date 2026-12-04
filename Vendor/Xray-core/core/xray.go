@@ -4,6 +4,7 @@ import (
 	"context"
 	"reflect"
 	"sync"
+	"sync/atomic"
 
 	"github.com/xtls/xray-core/common"
 	"github.com/xtls/xray-core/common/errors"
@@ -85,10 +86,21 @@ type Instance struct {
 	pendingResolutions         []resolution
 	pendingOptionalResolutions []resolution
 	running                    bool
-	resolveLock                sync.Mutex
+	// inboundFailed is set when an inbound of this instance ended by itself, see ReportInboundFailure (Elarni)
+	inboundFailed atomic.Bool
+	resolveLock   sync.Mutex
 
 	ctx context.Context
 }
+
+// ReportInboundFailure says that an inbound of this instance ended by itself and carries nothing any more, as a
+// tun that is gone does. It is the instance's that started the inbound: a late report of one that was stopped
+// leaves the instance that replaced it as it is (Elarni)
+func (server *Instance) ReportInboundFailure() { server.inboundFailed.Store(true) }
+
+// IsHealthy tells whether the instance runs with none of its inbounds ended by itself: what its owner is told
+// as running. An instance that is not healthy still has to be closed (Elarni)
+func (server *Instance) IsHealthy() bool { return server.IsRunning() && !server.inboundFailed.Load() }
 
 // Instance state
 func (server *Instance) IsRunning() bool {

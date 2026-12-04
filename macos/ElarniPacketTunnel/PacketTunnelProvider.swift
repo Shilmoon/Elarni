@@ -949,16 +949,21 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
       }
 #endif
       // A sleeping tunnel is not asked; an exit while asleep shows at the first check after wake.
-      if !backendLock.withLock({ sleeping }), !(await xray.isRunning()) {
-        guard !Task.isCancelled, lifecycle.isActive(generation) else { return }
-        ProviderBoundaryEvidence.failure(
-          .libXrayState,
-          code: .libXrayNotRunning,
-          attempt: attempt
-        )
-        ProviderBoundaryEvidence.finalFailure(attempt: attempt)
-        // Retain routes and packet ownership until recovery or explicit stop.
-        if lifecycle.protectFailure(generation) {
+      if !backendLock.withLock({ sleeping }) {
+        // The generation fails first, then its core is stopped when it explicitly reported stopped, as one
+        // whose TUN failed still serves its proxies; routes and packet ownership are retained until recovery
+        // or explicit stop.
+        let keepMonitoring = await ProviderCoreLoss.checkPass(
+          core: xray,
+          lifecycle: lifecycle,
+          generation: generation
+        ) {
+          ProviderBoundaryEvidence.failure(
+            .libXrayState,
+            code: .libXrayNotRunning,
+            attempt: attempt
+          )
+          ProviderBoundaryEvidence.finalFailure(attempt: attempt)
           reasserting = true
 #if os(iOS)
           IOSConnectionAlerts.failed()
@@ -967,7 +972,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
           debugFaults.finish("coreExited", generation: generation.rawValue)
 #endif
         }
-        return
+        if !keepMonitoring { return }
       }
     }
   }

@@ -179,7 +179,7 @@ func perAppRulesChanged(running, next string) bool {
 // reload that fails ends no connection.
 func ReloadRouting(configJSON string) error {
 	coreServerMu.Lock()
-	running, alive := runningConfig, coreServer != nil && coreServer.IsRunning()
+	running, alive := runningConfig, coreServer != nil && coreServer.IsHealthy()
 	coreServerMu.Unlock()
 	if !alive {
 		return errors.New("xray is not running")
@@ -209,7 +209,7 @@ func ReloadRouting(configJSON string) error {
 	}
 	coreServerMu.Lock()
 	defer coreServerMu.Unlock()
-	if coreServer == nil || !coreServer.IsRunning() {
+	if coreServer == nil || !coreServer.IsHealthy() {
 		return errors.New("xray is not running")
 	}
 	// Another core, or another reload, came in between: the comparison was with what no longer runs.

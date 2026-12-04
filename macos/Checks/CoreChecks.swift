@@ -86,6 +86,46 @@ private final class PumpBridge: PacketBridge, @unchecked Sendable {
   var counters: [String: UInt64] { [:] }
 }
 
+/// A core that reports itself stopped and notes the lifecycle state each stop() saw.
+private final class LostCore: XrayCore, @unchecked Sendable {
+  let lifecycle: ProviderLifecycleCoordinator
+  let stops = Locked<[ProviderLifecycleState]>([])
+  let failsToStop: Bool
+  let reportedState: CoreRunningState
+  /// When set, stop() fires `stopping` and waits for `release` before it returns.
+  let stopping: Signal?, release: Signal?
+  init(_ lifecycle: ProviderLifecycleCoordinator, failsToStop: Bool = false,
+       reportedState: CoreRunningState = .stopped,
+       stopping: Signal? = nil, release: Signal? = nil) {
+    self.lifecycle = lifecycle
+    self.failsToStop = failsToStop
+    self.reportedState = reportedState
+    self.stopping = stopping
+    self.release = release
+  }
+  struct StopFailed: Error {}
+  func prepare(plan: TunnelPlan, endpoint: inout SecretValue, servers: [String: SecretValue],
+               inboundCredentials: InboundCredentials?, attempt: ProviderBoundaryAttempt) async throws -> PreparedXray {
+    PreparedXray(config: "", addresses: [], memoryLimitBytes: 0)
+  }
+  func start(_ prepared: PreparedXray, attempt: ProviderBoundaryAttempt) async throws {}
+  func stop() async throws {
+    stops.withValue { $0.append(lifecycle.state) }
+    await stopping?.fire()
+    await release?.wait()
+    if failsToStop { throw StopFailed() }
+  }
+  func runningState() async -> CoreRunningState { reportedState }
+  func metrics() async -> [String: UInt64] { [:] }
+  func passesTraffic(url: String, timeout: Int) async -> Bool { false }
+  func transfer(url: String, timeout: Int, idleMs: Int?) async -> String { "inconclusive" }
+  func socketPathChanged() async -> Bool { false }
+  func moveOpenedConnections() async {}
+  #if DEBUG
+  func injectExit() {}
+  #endif
+}
+
 @main
 struct CoreChecks {
   struct Failure: Error { let message: String }
@@ -216,6 +256,153 @@ struct CoreChecks {
         try expect(lifecycle.beginStart() == nil && lifecycle.beginSwitch() == nil, "quarantine admitted new work")
       }
     }
+
+    // A core whose TUN stopped reading reports itself stopped while it still serves its proxy listeners and
+    // connections: the monitor claims the failure state for its generation, then stops the core; the failure
+    // keeps the routes. It leaves a core alone that a switch or Stop owns by then, and keeps polling while a
+    // switch owns it so a pre-commit failure still loses the unhealthy core.
+    for failsToStop in [false, true] {
+      let lifecycle = ProviderLifecycleCoordinator()
+      let generation = lifecycle.beginStart()!
+      try expect(lifecycle.markRunning(generation), "startup transition")
+      let core = LostCore(lifecycle, failsToStop: failsToStop)
+      let protected = await ProviderCoreLoss.protect(core: core, lifecycle: lifecycle, generation: generation)
+      try expect(protected == .protected, "lost core did not enter the failure state")
+      try expect(core.stops.snapshot == [.protectedFailure(generation)], "lost core stopped before its generation failed")
+      try expect(lifecycle.state == .protectedFailure(generation), "lost core left \(lifecycle.state.label)")
+      let again = await ProviderCoreLoss.protect(core: core, lifecycle: lifecycle, generation: generation)
+      try expect(again == .done && core.stops.snapshot.count == 1, "a failed generation was stopped again")
+      let switching = ProviderLifecycleCoordinator()
+      let other = switching.beginStart()!
+      try expect(switching.markRunning(other) && switching.beginSwitch() == other, "switch admission")
+      let owned = LostCore(switching, failsToStop: failsToStop)
+      let taken = await ProviderCoreLoss.protect(core: owned, lifecycle: switching, generation: other)
+      try expect(taken == .keepMonitoring && owned.stops.snapshot.isEmpty && switching.state == .switching(other),
+                 "monitor stopped a switching core or gave up early: \(taken)")
+      // Reverse ordering: the switch won before protect, then failed before commit and restored `.running`.
+      // Because the monitor kept polling, the next poll claims the failure and stops the unhealthy core.
+      try expect(switching.finishSwitch(other, restored: true), "pre-commit switch failure did not finish")
+      try expect(switching.state == .running(other), "pre-commit switch did not restore running")
+      let recovered = await ProviderCoreLoss.protect(core: owned, lifecycle: switching, generation: other)
+      try expect(recovered == .protected && owned.stops.snapshot == [.protectedFailure(other)] &&
+                 switching.state == .protectedFailure(other),
+                 "monitor did not stop unhealthy core after pre-commit switch failure: \(recovered), \(switching.state.label)")
+      // A generation stopped by Stop ends monitoring without stopping the core from the monitor.
+      let stopping = ProviderLifecycleCoordinator()
+      let ended = stopping.beginStart()!
+      try expect(stopping.markRunning(ended), "startup transition")
+      _ = stopping.beginStop {}
+      let stoppedCore = LostCore(stopping, failsToStop: failsToStop)
+      let afterStop = await ProviderCoreLoss.protect(core: stoppedCore, lifecycle: stopping, generation: ended)
+      try expect(afterStop == .done && stoppedCore.stops.snapshot.isEmpty && stopping.state == .stopping(ended),
+                 "monitor kept polling or stopped core after Stop: \(afterStop)")
+    }
+    // A switch admitted while the lost core stops, which fails before it commits, restores the state it began
+    // in: that must not be "connected" over the stopped core.
+    do {
+      let lifecycle = ProviderLifecycleCoordinator()
+      let generation = lifecycle.beginStart()!
+      try expect(lifecycle.markRunning(generation), "startup transition")
+      let stopping = Signal(), release = Signal()
+      let core = LostCore(lifecycle, stopping: stopping, release: release)
+      let loss = Task { await ProviderCoreLoss.protect(core: core, lifecycle: lifecycle, generation: generation) }
+      await stopping.wait()
+      let admitted = lifecycle.beginSwitch()
+      try expect(admitted == generation, "switch was not admitted while lost core stopped")
+      try expect(lifecycle.state == .switching(generation), "switch did not enter switching state")
+      await release.fire()
+      let protected = await loss.value
+      try expect(lifecycle.finishSwitch(generation, restored: true), "switch did not finish")
+      try expect(lifecycle.state != .running(generation),
+                 "a switch that failed during the stop left a stopped core connected")
+      try expect(protected == .protected && lifecycle.state == .protectedFailure(generation) && core.stops.snapshot.count == 1,
+                 "lost core during a switch: \(protected), \(lifecycle.state.label), \(core.stops.snapshot.count) stops")
+    }
+    // Monitor-loop ordering via ProviderCoreLoss.checkPass (shared with PacketTunnelProvider.runMonitor):
+    // a switch wins before the monitor polls, then fails before commit; the same monitor stays alive on
+    // checkPass returning true without invoking onProtected, and claims/stops the unhealthy core on the
+    // next poll. A committed switch cancels and joins it via `pauseMonitor` without stopping the core.
+    do {
+      let lifecycle = ProviderLifecycleCoordinator()
+      let runtime = ProviderLifecycleRuntime()
+      let generation = lifecycle.beginStart(reserving: { runtime.reserve($0) })!
+      try expect(lifecycle.markRunning(generation), "startup transition")
+      try expect(lifecycle.beginSwitch() == generation, "switch admission")
+      let core = LostCore(lifecycle)
+      let protectedCallbacks = Locked<Int>(0)
+      let firstPollDone = Signal(), nextPoll = Signal(), monitorExited = Signal()
+      let launched = runtime.launchMonitor(generation: generation) {
+        defer { Task { await monitorExited.fire() } }
+        var polls = 0
+        while !Task.isCancelled {
+          guard lifecycle.isActive(generation) else { return }
+          let keepMonitoring = await ProviderCoreLoss.checkPass(
+            core: core, lifecycle: lifecycle, generation: generation
+          ) {
+            protectedCallbacks.withValue { $0 += 1 }
+          }
+          if !keepMonitoring { return }
+          polls += 1
+          if polls == 1 { await firstPollDone.fire() }
+          await nextPoll.wait()
+        }
+      }
+      try expect(launched, "monitor launch")
+      await firstPollDone.wait()
+      try expect(core.stops.snapshot.isEmpty && protectedCallbacks.snapshot == 0 && lifecycle.state == .switching(generation),
+                 "monitor stopped core or fired failure callback while switch was active")
+      try expect(lifecycle.finishSwitch(generation, restored: true), "switch pre-commit failure")
+      try expect(lifecycle.state == .running(generation), "switch did not restore running")
+      await nextPoll.fire()
+      await monitorExited.wait()
+      try expect(lifecycle.state == .protectedFailure(generation) && core.stops.snapshot == [.protectedFailure(generation)] && protectedCallbacks.snapshot == 1,
+                 "monitor did not claim and stop unhealthy core after failed switch: \(lifecycle.state.label)")
+    }
+    do {
+      let lifecycle = ProviderLifecycleCoordinator()
+      let runtime = ProviderLifecycleRuntime()
+      let generation = lifecycle.beginStart(reserving: { runtime.reserve($0) })!
+      try expect(lifecycle.markRunning(generation), "startup transition")
+      try expect(lifecycle.beginSwitch() == generation, "switch admission")
+      let core = LostCore(lifecycle)
+      let protectedCallbacks = Locked<Int>(0)
+      let firstPollDone = Signal()
+      let launched = runtime.launchMonitor(generation: generation) {
+        while !Task.isCancelled {
+          guard lifecycle.isActive(generation) else { return }
+          let keepMonitoring = await ProviderCoreLoss.checkPass(
+            core: core, lifecycle: lifecycle, generation: generation
+          ) {
+            protectedCallbacks.withValue { $0 += 1 }
+          }
+          if !keepMonitoring { return }
+          await firstPollDone.fire()
+          try? await Task.sleep(for: .seconds(60))
+        }
+      }
+      try expect(launched, "monitor launch")
+      await firstPollDone.wait()
+      await runtime.pauseMonitor(generation)
+      try expect(core.stops.snapshot.isEmpty && protectedCallbacks.snapshot == 0 && lifecycle.state == .switching(generation),
+                 "committed switch pause let monitor stop core or fire callback")
+    }
+    // A failed state query (.unknown) enters protectedFailure without stopping a core that may still serve.
+    do {
+      let lifecycle = ProviderLifecycleCoordinator()
+      let generation = lifecycle.beginStart()!
+      try expect(lifecycle.markRunning(generation), "startup transition")
+      let core = LostCore(lifecycle, reportedState: .unknown)
+      var protectedCount = 0
+      let keepMonitoring = await ProviderCoreLoss.checkPass(
+        core: core, lifecycle: lifecycle, generation: generation
+      ) {
+        protectedCount += 1
+      }
+      try expect(!keepMonitoring && protectedCount == 1 && lifecycle.state == .protectedFailure(generation) && core.stops.snapshot.isEmpty,
+                 "state query error stopped core or failed to enter protectedFailure: keep=\(keepMonitoring), stops=\(core.stops.snapshot.count)")
+    }
+    passed += 1
+    print("PASS a lost core is stopped in its generation's failure state, which a failed switch keeps")
 
     try check("cancelled switch identities reject late messages and saturation") {
       let cancellations = ProviderSwitchCancellation()

@@ -77,6 +77,13 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
 - A subscription served as a plain file (GitHub, a CDN) can set its title, update interval,
   traffic and expiry, support link and announcement with `#profile-title:`-style lines in the feed
   itself; a header of the same name still wins.
+- **The app showed the tunnel connected after its network interface was gone**, and nothing went
+  through it, on Android, Windows, Linux and with the Xray TUN backend on macOS and iOS: when the
+  system deleted or revoked the interface, or Windows' Wintun ring broke, the core stopped reading
+  it but still reported itself running. It now reports itself stopped, so the app restarts or ends
+  the tunnel as for a core that stopped, and shows the log line that says why; on macOS and iOS
+  the core is also stopped then, so its local proxies no longer answer while the app shows the
+  failure.
 
 ## 0.6.6 - 2026-11-30
 

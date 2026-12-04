@@ -271,6 +271,8 @@ func (t *Handler) Start() error {
 		Tun:         tunInterface,
 		MTU:         t.config.MTU,
 		IdleTimeout: t.policyManager.ForLevel(t.config.UserLevel).Timeouts.ConnectionIdle,
+		// Elarni: a tun that is gone marks the instance that started this inbound, not whichever runs by then
+		OnReadFailure: core.MustFromContext(t.ctx).ReportInboundFailure,
 	}
 	tunStack, err := NewStack(t.ctx, tunStackOptions, t)
 	if err != nil {
