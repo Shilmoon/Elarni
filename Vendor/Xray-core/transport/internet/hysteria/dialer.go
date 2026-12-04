@@ -3,6 +3,9 @@ package hysteria
 import (
 	"context"
 	gotls "crypto/tls"
+	"crypto/x509"
+	goerrors "errors"
+	stdnet "net"
 	"net/http"
 	"net/url"
 	"reflect"
@@ -52,6 +55,7 @@ type connection struct {
 	pktConn   net.PacketConn
 	udpSM     *udpSessionManager
 	streams   atomic.Int32 // open TCP streams
+	answered  atomic.Bool  // answered a probe after being retired
 	idleAfter time.Time    // once retired, when it may close for having nothing open
 }
 
@@ -323,7 +327,7 @@ func (c *client) connection(ctx context.Context) (*connection, error) {
 	c.unlock()
 	select {
 	case <-d.done:
-		if d.err != nil {
+		if d.err != nil && canFallback(ctx, d.err) {
 			if conn := c.fallback(); conn != nil {
 				return conn, nil
 			}
@@ -334,9 +338,46 @@ func (c *client) connection(ctx context.Context) (*connection, error) {
 	}
 }
 
-// fallback is the last retired connection still open, for new streams while a fresh dial fails:
-// in a handoff's gap no dial gets through, and a retired connection's socket follows the route to
-// the new network once it is up. One that stops answering is closed by its check.
+// canFallback reports whether a fresh dial failed because the new path could not reach the server,
+// rather than because the server answered with a TLS/auth rejection or the caller gave up.
+func canFallback(ctx context.Context, err error) bool {
+	if err == nil || ctx.Err() != nil {
+		return false
+	}
+	var te *quic.TransportError
+	if goerrors.As(err, &te) && (te.Remote || te.ErrorCode.IsCryptoError()) {
+		return false
+	}
+	var ae *quic.ApplicationError
+	if goerrors.As(err, &ae) {
+		return false
+	}
+	var alert gotls.AlertError
+	if goerrors.As(err, &alert) {
+		return false
+	}
+	var certInvalid x509.CertificateInvalidError
+	var unknownAuth x509.UnknownAuthorityError
+	var hostErr x509.HostnameError
+	if goerrors.As(err, &certInvalid) || goerrors.As(err, &unknownAuth) || goerrors.As(err, &hostErr) {
+		return false
+	}
+	if internet.IsNoRoute(err) {
+		return true
+	}
+	var dnsErr *stdnet.DNSError
+	if goerrors.As(err, &dnsErr) {
+		return true
+	}
+	if goerrors.Is(err, context.DeadlineExceeded) {
+		return true
+	}
+	var ne stdnet.Error
+	return goerrors.As(err, &ne) && ne.Timeout()
+}
+
+// fallback is the last retired connection that answered since the move and is still open, for new
+// streams while a fresh dial cannot reach the server.
 func (c *client) fallback() *connection {
 	c.lock <- struct{}{}
 	defer c.unlock()
@@ -344,7 +385,7 @@ func (c *client) fallback() *connection {
 		return nil
 	}
 	for _, conn := range slices.Backward(c.retired) {
-		if conn.active() {
+		if conn.active() && conn.answered.Load() {
 			return conn
 		}
 	}
@@ -423,7 +464,9 @@ func (c *client) retire(conn *connection) {
 	conn.idleAfter = time.Now().Add(probeBound)
 	c.retired = append(c.retired, conn)
 	go func() {
-		if !conn.answers(probeBound) {
+		if conn.answers(probeBound) {
+			conn.answered.Store(true)
+		} else {
 			conn.close()
 		}
 	}()
