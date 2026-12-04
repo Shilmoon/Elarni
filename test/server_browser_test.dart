@@ -347,6 +347,84 @@ void main() {
     },
   );
 
+  testWidgets(
+    'snapshots past the 8192-name cache cap keep the first server location in catalog and UI grouping',
+    (tester) async {
+      await tester.binding.setSurfaceSize(const Size(1280, 900));
+      addTearDown(() {
+        tester.binding.setSurfaceSize(null);
+        ServerLocation.clearCache();
+        appLocale = const Locale('en');
+      });
+      ServerLocation.clearCache();
+      // Confirm Dart fallback alone does not recognize CLDR "Türkiye", so TR must come from snapshot metadata.
+      expect(ServerLocation.fromName('Türkiye Istanbul'), isNull);
+      ServerLocation.clearCache();
+      final batchSizes = <int>[];
+      final catalog = DesktopCatalog(
+        DesktopCatalog.empty(),
+        (method, payload) async => throw StateError(method),
+        (operation, payload) => switch (operation) {
+          'serverLocation' => () {
+            final names = List<String>.from(payload['names']! as List);
+            batchSizes.add(names.length);
+            return {
+              'schemaVersion': 1,
+              'locations': [
+                for (final name in names)
+                  name == 'Türkiye Istanbul'
+                      ? {
+                          'code': 'TR',
+                          'russianEntry': false,
+                          'displayName': name,
+                        }
+                      : {
+                          'code': null,
+                          'russianEntry': false,
+                          'displayName': name,
+                        },
+              ],
+            };
+          }(),
+          _ => throw StateError(operation),
+        },
+      );
+      catalog.putSource({
+        'id': 's1',
+        'name': 'Large',
+        'format': 'source',
+        'status': 'ready',
+        'nodes': [
+          for (var i = 0; i < 8193; i++)
+            {
+              'id': 'n$i',
+              'name': i == 0 ? 'Türkiye Istanbul' : 'Server $i',
+              'format': 'telegram',
+              'config': {
+                'url': 'https://t.me/proxy?server=127.0.0.1&port=443&secret=00',
+              },
+            },
+        ],
+      });
+      final snapshot = SubscriptionSnapshot.fromMap(catalog.snapshot());
+      expect(batchSizes, [4096, 4096, 1]);
+      final first = snapshot.subscriptions.single.nodes.first;
+      final last = snapshot.subscriptions.single.nodes.last;
+      expect(first.location?.code, 'TR');
+      expect(last.location, isNotNull);
+      expect(ServerLocation.of(first)?.code, 'TR');
+      expect(ServerLocation.displayNameOf(first), 'Türkiye Istanbul');
+      // Group the snapshot in Home UI even after the global name cache evicted node #0.
+      final control = NoticeControl()..snapshot = snapshot;
+      await tester.pumpWidget(ElarniApp(tunnelControl: control, windows: true));
+      await tester.pumpAndSettle();
+      expect(find.byKey(const ValueKey('country:s1:TR::all')), findsOneWidget);
+      expect(find.text('Türkiye Istanbul'), findsOneWidget);
+      expect(tester.takeException(), isNull);
+      await tester.pumpWidget(const SizedBox());
+    },
+  );
+
   for (final windows in [false, true]) {
     testWidgets(
       'a failed refresh names the provider, the cause and its support link on ${windows ? 'Windows' : 'macOS'}',

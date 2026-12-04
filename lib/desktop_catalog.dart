@@ -749,10 +749,15 @@ final class DesktopCatalog {
 
   Map<String, CatalogMap> _parsedLocations(Iterable<String> names) {
     final unique = <String>{...names};
-    final missing = [
-      for (final name in unique)
-        if (!_locations.containsKey(name)) name,
-    ];
+    final result = <String, CatalogMap>{};
+    final missing = <String>[];
+    for (final name in unique) {
+      if (_locations[name] case final cached?) {
+        result[name] = cached;
+      } else {
+        missing.add(name);
+      }
+    }
     if (missing.isNotEmpty) {
       try {
         for (var start = 0; start < missing.length; start += 4096) {
@@ -767,11 +772,13 @@ final class DesktopCatalog {
             for (var i = 0; i < batch.length; i++) {
               if (entries[i] is Map) {
                 final entry = catalogMap(entries[i]);
-                _locations[batch[i]] = {
+                final parsed = <String, Object?>{
                   'code': entry['code'],
                   'russianEntry': entry['russianEntry'] == true,
                   'displayName': entry['displayName'],
                 };
+                result[batch[i]] = parsed;
+                _locations[batch[i]] = parsed;
               }
             }
           }
@@ -780,10 +787,7 @@ final class DesktopCatalog {
         // Pure Dart unit tests stub domain without serverLocation.
       }
     }
-    return {
-      for (final name in unique)
-        if (_locations[name] case final entry?) name: entry,
-    };
+    return result;
   }
 
   CatalogMap snapshot() {

@@ -56,21 +56,32 @@ class ServerLocations internal constructor(
         return value
     }
 
-    /** Parses all distinct uncached [names] in one domain call and returns their locations. */
+    /** Parses all distinct uncached [names] in batched domain calls and returns their locations. */
     fun resolve(names: Iterable<String>): Map<String, ServerLocation?> {
         val unique = names.distinct()
-        val missing = synchronized(known) { unique.filter { it !in known } }
+        val resolved = HashMap<String, Parsed>(unique.size)
+        val missing = mutableListOf<String>()
+        synchronized(known) {
+            for (name in unique) {
+                val cached = known[name]
+                if (cached != null) resolved[name] = cached else missing.add(name)
+            }
+        }
         if (missing.isNotEmpty()) {
             for (batch in missing.chunked(4096)) {
                 val rows = domain("serverLocation", obj("names" to JSONArray(batch))).objects("locations")
                 if (rows.size == batch.size) {
+                    val decoded = rows.map(::decode)
+                    batch.forEachIndexed { index, name -> resolved[name] = decoded[index] }
                     synchronized(known) {
-                        batch.forEachIndexed { index, name -> known[name] = decode(rows[index]) }
+                        batch.forEachIndexed { index, name -> known[name] = decoded[index] }
                     }
                 }
             }
         }
-        return unique.associateWith { name -> parsed(name).code?.let { ServerLocation(it, countryName(it)) } }
+        return unique.associateWith { name ->
+            (resolved[name] ?: parsed(name)).code?.let { ServerLocation(it, countryName(it)) }
+        }
     }
 
     /** An ISO country code, such as the exit country a trace reports. */

@@ -4,7 +4,7 @@ import 'package:flutter/material.dart';
 import 'package:l10n_countries/l10n_countries.dart';
 
 import 'strings.dart';
-import 'tunnel_channel.dart' show ParsedServerLocation;
+import 'tunnel_channel.dart' show ParsedServerLocation, SubscriptionNode;
 
 /// A provider's location label, not a measured or geolocated server position.
 final class ServerLocation {
@@ -100,6 +100,27 @@ final class ServerLocation {
   /// An ISO country code, such as the exit country a trace reports.
   static ServerLocation? fromCode(String code) => _locations[code];
 
+  /// Resolves [node]'s country from its domain-parsed snapshot metadata when
+  /// present, falling back to [fromName] only when tests construct nodes without it.
+  static ServerLocation? of(SubscriptionNode node) {
+    if (node.location case final parsed?) {
+      return parsed.code == null ? null : _locations[parsed.code!];
+    }
+    return fromName(node.name);
+  }
+
+  /// Resolves [node]'s display name from its domain-parsed snapshot metadata.
+  static String displayNameOf(SubscriptionNode node) {
+    if (node.location case final parsed?) {
+      return _formatDisplayName(node.name, parsed);
+    }
+    return displayName(node.name);
+  }
+
+  /// Whether [node] carries a Russian label (including a chain's entry hop).
+  static bool isRussianEntry(SubscriptionNode node) =>
+      node.location?.russianEntry ?? russianEntry(node.name);
+
   static ServerLocation? fromName(String name) {
     final code = _parsed(name).code;
     return code == null ? null : _locations[code];
@@ -158,8 +179,10 @@ final class ServerLocation {
     return codes;
   }
 
-  static String displayName(String name) {
-    final parsed = _parsed(name);
+  static String displayName(String name) =>
+      _formatDisplayName(name, _parsed(name));
+
+  static String _formatDisplayName(String name, ParsedServerLocation parsed) {
     if (parsed.displayName case final label?) return label;
     if (parsed.code case final code?) return _locations[code]?.name ?? name;
     return name;

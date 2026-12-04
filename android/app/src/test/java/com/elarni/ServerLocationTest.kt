@@ -77,4 +77,25 @@ class ServerLocationTest {
         assertEquals("Европейский союз", locations.displayName("🇪🇺"))
         assertEquals("Нидерланды", locations.fromName("🇳🇱 Amsterdam 01")?.name)
     }
+
+    @Test fun resolvePastCacheCapRetainsEveryEntryWithoutSingleCallThrash() {
+        val calls = mutableListOf<Pair<String, JSONObject>>()
+        val domain: (String, JSONObject) -> JSONObject = { op, payload ->
+            calls.add(op to payload)
+            assertEquals("serverLocation", op)
+            assertTrue("expected batched names call, got $payload", payload.has("names"))
+            val rows = payload.strings("names").map { name ->
+                if (name == "Türkiye Istanbul") obj("code" to "TR", "russianEntry" to false, "displayName" to name)
+                else obj("code" to null, "russianEntry" to false, "displayName" to name)
+            }
+            obj("schemaVersion" to 1, "locations" to JSONArray(rows))
+        }
+        val locations = ServerLocations(null, { Locale.forLanguageTag("en") }, domain)
+        val names = List(8193) { if (it == 0) "Türkiye Istanbul" else "Server $it" }
+
+        val resolved = locations.resolve(names)
+        assertEquals(listOf(4096, 4096, 1), calls.map { it.second.strings("names").size })
+        assertEquals("TR", resolved["Türkiye Istanbul"]?.code)
+        assertNull(resolved["Server 8192"])
+    }
 }

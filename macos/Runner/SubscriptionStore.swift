@@ -2119,11 +2119,19 @@ final class SubscriptionStore {
 
   private var locationCache: [String: [String: Any]] = [:]
 
-  /// Batch-parses distinct uncached server names in one domain call for snapshot consumers.
+  /// Batch-parses distinct uncached server names in domain calls for snapshot consumers.
   private func parsedLocations(for names: [String]) -> [String: [String: Any]] {
     var seen = Set<String>()
     let unique = names.filter { seen.insert($0).inserted }
-    let missing = unique.filter { locationCache[$0] == nil }
+    var result: [String: [String: Any]] = [:]
+    var missing: [String] = []
+    for name in unique {
+      if let cached = locationCache[name] {
+        result[name] = cached
+      } else {
+        missing.append(name)
+      }
+    }
     for start in stride(from: 0, to: missing.count, by: 4096) {
       let batch = Array(missing[start..<min(start + 4096, missing.count)])
       guard let reply = try? RoutingDomainDecoder.request("serverLocation", payload: ["names": batch]),
@@ -2131,16 +2139,14 @@ final class SubscriptionStore {
             entries.count == batch.count else { break }
       if locationCache.count + batch.count > 4096 { locationCache.removeAll() }
       for (name, entry) in zip(batch, entries) {
-        locationCache[name] = [
+        let parsed: [String: Any] = [
           "code": entry["code"] ?? NSNull(),
           "russianEntry": entry["russianEntry"] as? Bool ?? false,
           "displayName": entry["displayName"] ?? NSNull(),
         ]
+        result[name] = parsed
+        locationCache[name] = parsed
       }
-    }
-    var result: [String: [String: Any]] = [:]
-    for name in unique {
-      if let entry = locationCache[name] { result[name] = entry }
     }
     return result
   }
