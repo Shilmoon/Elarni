@@ -64,8 +64,9 @@ func readWindowsPath(indexes *[2]uint32) (path windowsPath) {
 			}
 		}
 		var own []string
-		for _, row := range addresses {
-			if address := row.Address.Addr(); row.InterfaceIndex == half.index && address.IsValid() && address.Is4() == (i == 0) {
+		for iRow := range addresses {
+			row := &addresses[iRow]
+			if address, ok := windowsStablePathAddress(row); ok && row.InterfaceIndex == half.index && address.Is4() == (i == 0) {
 				own = append(own, address.String())
 			}
 		}
@@ -75,11 +76,32 @@ func readWindowsPath(indexes *[2]uint32) (path windowsPath) {
 	return path
 }
 
-// windowsPathScope is where a default path lies: the interfaces of its two families.
+// windowsStablePathAddress reports whether a unicast address row belongs to the path signature:
+// temporary (privacy), deprecated, tentative, duplicate, and link-local addresses are excluded so
+// routine IPv6 privacy rotation does not look like a network move.
+func windowsStablePathAddress(row *winipcfg.MibUnicastIPAddressRow) (netip.Addr, bool) {
+	if row == nil || row.SuffixOrigin == winipcfg.SuffixOriginRandom || row.SkipAsSource {
+		return netip.Addr{}, false
+	}
+	switch row.DadState {
+	case winipcfg.DadStateDeprecated, winipcfg.DadStateTentative, winipcfg.DadStateDuplicate:
+		return netip.Addr{}, false
+	}
+	address := row.Address.Addr()
+	if !address.IsValid() || address.IsLinkLocalUnicast() || address.IsLinkLocalMulticast() {
+		return netip.Addr{}, false
+	}
+	return address, true
+}
+
+// windowsPathScope is where a default path lies: the interfaces and gateways of its two families.
 func windowsPathScope(path windowsPath) (scope pathScope) {
 	for _, half := range path {
 		if half.index != 0 {
 			scope.interfaces = append(scope.interfaces, half.index)
+			if gw, ok := normalizeGatewayAddr(half.nextHop); ok {
+				scope.gateways = append(scope.gateways, gw)
+			}
 		}
 	}
 	return scope
@@ -127,9 +149,9 @@ func windowsBestRoute(destination netip.Addr) (route winipcfg.MibIPforwardRow2, 
 	return route, failed == 0
 }
 
-// windowsRouteLoss tells a notification that took away a default route, and its interface: a path
-// on another interface (a standby default beside the active one) lost nothing. A deletion without
-// its row counts on any path.
+// windowsRouteLoss tells a notification that took away a default route, its interface and its
+// next hop: a path on another interface or via another gateway (a standby default beside the
+// active one) lost nothing. A deletion without its row counts on any path.
 func windowsRouteLoss(kind winipcfg.MibNotificationType, row *winipcfg.MibIPforwardRow2) pathChange {
 	switch {
 	case kind != winipcfg.MibDeleteInstance:
@@ -141,14 +163,31 @@ func windowsRouteLoss(kind winipcfg.MibNotificationType, row *winipcfg.MibIPforw
 	case row.InterfaceIndex == 0:
 		return pathChange{loss: true}
 	}
-	return pathChange{loss: true, interfaces: []uint32{row.InterfaceIndex}}
+	change := pathChange{loss: true, interfaces: []uint32{row.InterfaceIndex}}
+	if gw, ok := normalizeGatewayAddr(row.NextHop.Addr()); ok {
+		change.gateways = []netip.Addr{gw}
+	}
+	return change
 }
 
-// windowsAddressLoss tells a notification that took away an address, and its interface: a path
+// windowsAddressLoss tells a notification that took away a stable unicast address, and its
+// interface: temporary (privacy), deprecated and link-local addresses are ignored, and a path
 // on another interface lost nothing.
 func windowsAddressLoss(kind winipcfg.MibNotificationType, row *winipcfg.MibUnicastIPAddressRow) pathChange {
 	if kind != winipcfg.MibDeleteInstance {
 		return pathChange{}
+	}
+	if row != nil {
+		if row.SuffixOrigin == winipcfg.SuffixOriginRandom || row.SkipAsSource {
+			return pathChange{}
+		}
+		switch row.DadState {
+		case winipcfg.DadStateDeprecated, winipcfg.DadStateTentative, winipcfg.DadStateDuplicate:
+			return pathChange{}
+		}
+		if addr := row.Address.Addr(); addr.IsValid() && (addr.IsLinkLocalUnicast() || addr.IsLinkLocalMulticast()) {
+			return pathChange{}
+		}
 	}
 	change := pathChange{loss: true}
 	if row != nil && row.InterfaceIndex != 0 {

@@ -3,6 +3,7 @@ package main
 import (
 	"errors"
 	"fmt"
+	"net/netip"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -146,10 +147,16 @@ func (p *fakePath) subscribed() bool {
 	return p.notify != nil
 }
 
-// testRouteScope is where a test path lies: its link, and the main table (254) with the one its
-// lookup answered from (100 here).
+// testRouteScope is where a test path lies: its link, its gateway, and the main table (254) with
+// the one its lookup answered from (100 here).
 func testRouteScope(route testRoute) pathScope {
-	return pathScope{interfaces: []uint32{uint32(route.link)}, tables: []int{254, 100}}
+	scope := pathScope{interfaces: []uint32{uint32(route.link)}, tables: []int{254, 100}}
+	if gw, err := netip.ParseAddr(route.gateway); err == nil {
+		if gw, ok := normalizeGatewayAddr(gw); ok {
+			scope.gateways = []netip.Addr{gw}
+		}
+	}
+	return scope
 }
 
 // Short waits: the tests read the settled path within milliseconds, never a production second.
@@ -279,14 +286,22 @@ func TestPathWatchPollsWhileASubscriptionIsDown(t *testing.T) {
 		settled(t, path, moves)
 		refuse.Store(true)
 		path.end()
-		// It may have dropped a loss: the end itself is reported.
-		expectMove(t, moves, "a subscription that ended may have missed a loss")
-		expectNoMove(t, moves, "polls of an unchanged path")
+		// A subscription ending on an unchanged path (e.g. netlink ENOBUFS under unrelated churn)
+		// triggers a fresh read instead of forcing a synthetic move.
+		expectNoMove(t, moves, "an ended subscription with an unchanged path does not force a move")
 		path.set(testRoute{3, "198.51.100.1", "198.51.100.10"})
 		expectMove(t, moves, "a poll read the change no notification announced")
 		if path.cancels.Load() != 1 {
 			t.Fatalf("the ended subscription was cancelled %d times, want once", path.cancels.Load())
 		}
+	})
+	t.Run("ended with path change", func(t *testing.T) {
+		path := &fakePath{current: start}
+		moves, _ := observeFake(t, path, nil)
+		settled(t, path, moves)
+		path.set(testRoute{3, "198.51.100.1", "198.51.100.10"})
+		path.end()
+		expectMove(t, moves, "fresh read after subscription end caught the path change")
 	})
 }
 
@@ -348,18 +363,20 @@ func TestPathWatchCountsOnlyLossesOfThePathRead(t *testing.T) {
 	moves, _ := observeFake(t, path, nil)
 	settled(t, path, moves)
 	on := func(links ...uint32) []uint32 { return links }
-	path.change(pathChange{loss: true, interfaces: on(3)})                // an address of B
-	path.change(pathChange{loss: true, table: 200})                       // a default route of another table
-	path.change(pathChange{interfaces: on(2)})                            // an address of A that was added
-	path.change(pathChange{loss: true, table: 254, interfaces: on(3)})    // review 3, finding 41: B's standby default
-	path.change(pathChange{loss: true, table: 254, interfaces: on(3, 4)}) // a multipath default on B and C
+	path.change(pathChange{loss: true, interfaces: on(3)})                                                                       // an address of B
+	path.change(pathChange{loss: true, table: 200})                                                                              // a default route of another table
+	path.change(pathChange{interfaces: on(2)})                                                                                   // an address of A that was added
+	path.change(pathChange{loss: true, table: 254, interfaces: on(3)})                                                           // standby default on B
+	path.change(pathChange{loss: true, table: 254, interfaces: on(3, 4)})                                                        // a multipath default on B and C
+	path.change(pathChange{loss: true, table: 254, interfaces: on(2), gateways: []netip.Addr{netip.MustParseAddr("192.0.2.2")}}) // standby default on A via another gateway
 	expectNoMove(t, moves, "nothing of the path on A went away")
 	for _, lost := range []pathChange{
-		{loss: true, interfaces: on(2)},                // an address of A
-		{loss: true, table: 254},                       // the main table's default route
-		{loss: true, table: 100},                       // the default route of the table the lookup answered from
-		{loss: true, table: 254, interfaces: on(2)},    // the main table's default on A
-		{loss: true, table: 254, interfaces: on(3, 2)}, // a multipath default with a next hop on A
+		{loss: true, interfaces: on(2)},             // an address of A
+		{loss: true, table: 254},                    // the main table's default route
+		{loss: true, table: 100},                    // the default route of the table the lookup answered from
+		{loss: true, table: 254, interfaces: on(2)}, // the main table's default on A (unknown gateway)
+		{loss: true, table: 254, interfaces: on(2), gateways: []netip.Addr{netip.MustParseAddr("192.0.2.1")}}, // active gateway on A
+		{loss: true, table: 254, interfaces: on(3, 2)},                                                        // a multipath default with a next hop on A
 		{loss: true}, // a loss whose place is not known
 	} {
 		path.set(testRoute{})

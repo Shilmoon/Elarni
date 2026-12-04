@@ -61,6 +61,17 @@ func TestLinuxNotificationsRecordLosses(t *testing.T) {
 	if got := linuxAddressLoss(netlink.AddrUpdate{LinkIndex: 7, NewAddr: true}); !reflect.DeepEqual(got, pathChange{}) {
 		t.Errorf("an added address: %+v, want no loss", got)
 	}
+	// Temporary (privacy), deprecated, and link-local address expirations do not count as path losses.
+	for _, ignored := range []netlink.AddrUpdate{
+		{LinkIndex: 7, Flags: unix.IFA_F_TEMPORARY},
+		{LinkIndex: 7, Flags: unix.IFA_F_DEPRECATED},
+		{LinkIndex: 7, Scope: unix.RT_SCOPE_LINK},
+		{LinkIndex: 7, LinkAddress: net.IPNet{IP: net.ParseIP("fe80::1"), Mask: net.CIDRMask(64, 128)}},
+	} {
+		if got := linuxAddressLoss(ignored); !reflect.DeepEqual(got, pathChange{}) {
+			t.Errorf("ignored deleted address %+v: got %+v, want no loss", ignored, got)
+		}
+	}
 }
 
 // Review 2, finding 18: an address deleted on a link the path does not use, or a default route
@@ -84,6 +95,11 @@ func TestLinuxLossesCountOnThePathOnly(t *testing.T) {
 		}
 		return linuxRouteLoss(netlink.RouteUpdate{Type: unix.RTM_DELROUTE, Route: route})
 	}
+	deletedDefaultVia := func(table, link int, gw string) pathChange {
+		return linuxRouteLoss(netlink.RouteUpdate{Type: unix.RTM_DELROUTE, Route: netlink.Route{
+			Table: table, LinkIndex: link, Gw: net.ParseIP(gw),
+		}})
+	}
 	for _, test := range []struct {
 		name   string
 		change pathChange
@@ -94,9 +110,10 @@ func TestLinuxLossesCountOnThePathOnly(t *testing.T) {
 		{"the main table's default route", deletedDefault(unix.RT_TABLE_MAIN), true},
 		{"the default route of the table the lookup answered from", deletedDefault(100), true},
 		{"another table's default route", deletedDefault(200), false},
-		// Review 3, finding 41: a default in the path's table counts only on the path's link.
 		{"the main table's default on the path's link", deletedDefaultOn(unix.RT_TABLE_MAIN, 2), true},
 		{"the main table's standby default on another link", deletedDefaultOn(unix.RT_TABLE_MAIN, 3), false},
+		{"a standby default on the same link via another gateway", deletedDefaultVia(unix.RT_TABLE_MAIN, 2, "192.0.2.2"), false},
+		{"the active default on the same link via the active gateway", deletedDefaultVia(unix.RT_TABLE_MAIN, 2, "192.0.2.1"), true},
 		{"a multipath default with a next hop on the path's link", deletedDefaultOn(unix.RT_TABLE_MAIN, 3, 2), true},
 		{"a multipath default on other links", deletedDefaultOn(unix.RT_TABLE_MAIN, 3, 4), false},
 		{"another table's default on the path's link", deletedDefaultOn(200, 2), false},

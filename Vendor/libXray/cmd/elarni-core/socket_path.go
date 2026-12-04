@@ -1,6 +1,7 @@
 package main
 
 import (
+	"net/netip"
 	"slices"
 	"sync"
 	"sync/atomic"
@@ -9,18 +10,21 @@ import (
 
 // pathChange is what one notification said: whether it took a default route or an address away,
 // and where: the lost address's interface or the interfaces of the lost route's next hops (none:
-// not told), and the lost route's routing table (0: not told). What is not told counts on any path.
+// not told), the lost route's routing table (0: not told), and its gateway(s) (none: not told).
+// What is not told counts on any path.
 type pathChange struct {
 	loss       bool
 	interfaces []uint32
 	table      int
+	gateways   []netip.Addr
 }
 
-// pathScope is where the last path read lies: its interfaces, and the routing tables its read
-// consulted (nil: tables are not told apart). A loss elsewhere leaves that path as it was.
+// pathScope is where the last path read lies: its interfaces, its gateways, and the routing tables
+// its read consulted (nil: tables are not told apart). A loss elsewhere leaves that path as it was.
 type pathScope struct {
 	interfaces []uint32
 	tables     []int
+	gateways   []netip.Addr
 }
 
 // lost tells whether a change took away part of the path in scope; before any read, every loss does.
@@ -35,8 +39,22 @@ func (s *pathScope) lost(change pathChange) bool {
 		return false
 	case change.table != 0 && s.tables != nil && !slices.Contains(s.tables, change.table):
 		return false
+	case len(change.gateways) > 0 && len(s.gateways) > 0 && !slices.ContainsFunc(change.gateways, func(gw netip.Addr) bool { return slices.Contains(s.gateways, gw) }):
+		// Elarni: a standby default on the same link via another gateway (e.g. a second IPv6 RA router) is no loss.
+		return false
 	}
 	return true
+}
+
+func normalizeGatewayAddr(addr netip.Addr) (netip.Addr, bool) {
+	if !addr.IsValid() {
+		return netip.Addr{}, false
+	}
+	addr = addr.Unmap().WithZone("")
+	if addr.IsUnspecified() {
+		return netip.Addr{}, false
+	}
+	return addr, true
 }
 
 // pathEvents is what route and address notifications said since the watcher last read the path.
@@ -123,13 +141,19 @@ type pathSubscribe func(notify func(pathChange)) (ended <-chan struct{}, cancel 
 
 // keepSubscribed keeps one subscription up until done: one that fails or ends is retried after
 // backoff, and counts as down meanwhile. The caller counted it down before the first try.
-func keepSubscribed(events *pathEvents, done <-chan struct{}, subscribe pathSubscribe, notify func(pathChange), backoff func(failures int) time.Duration, failed func(error)) {
+// status, when set, is called once per state transition (nil when subscribed, err when failing).
+func keepSubscribed(events *pathEvents, done <-chan struct{}, subscribe pathSubscribe, notify func(pathChange), backoff func(failures int) time.Duration, status func(error)) {
 	failures := 0
+	var reported, lastFailed bool
 	for {
 		ended, cancel, err := subscribe(notify)
 		if err == nil {
 			failures = 0
 			events.down.Add(-1)
+			if status != nil && (!reported || lastFailed) {
+				reported, lastFailed = true, false
+				status(nil)
+			}
 			// Reconciles the path sampled before this subscription with the one after it.
 			notify(pathChange{})
 			select {
@@ -140,13 +164,14 @@ func keepSubscribed(events *pathEvents, done <-chan struct{}, subscribe pathSubs
 			}
 			cancel()
 			events.down.Add(1)
-			// It may have dropped notifications (a netlink socket that overflowed), a loss among them,
-			// whose place is not known.
-			notify(pathChange{loss: true})
+			// Compare a fresh read against the last path instead of forcing a synthetic move on
+			// every buffer overflow under heavy unrelated route churn.
+			notify(pathChange{})
 		} else {
 			failures++
-			if failed != nil {
-				failed(err)
+			if status != nil && (!reported || !lastFailed) {
+				reported, lastFailed = true, true
+				status(err)
 			}
 		}
 		select {

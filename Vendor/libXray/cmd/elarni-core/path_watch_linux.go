@@ -3,16 +3,17 @@
 package main
 
 import (
+	"net/netip"
 	"sync"
 
 	"github.com/vishvananda/netlink"
 	"golang.org/x/sys/unix"
 )
 
-// linuxRouteLoss tells a notification that took away a default route, its routing table and the
-// links of its next hops: a path read from other tables, or on other links (a standby default
-// beside the active one), lost nothing. Only the default routes are watched: a route to one
-// server (/32, /128) that comes or goes moves nothing here.
+// linuxRouteLoss tells a notification that took away a default route, its routing table, the
+// links of its next hops, and its gateway(s): a path read from other tables, on other links, or
+// via another gateway (a standby default beside the active one) lost nothing. Only the default
+// routes are watched: a route to one server (/32, /128) that comes or goes moves nothing here.
 func linuxRouteLoss(update netlink.RouteUpdate) pathChange {
 	if update.Type != unix.RTM_DELROUTE {
 		return pathChange{}
@@ -26,18 +27,38 @@ func linuxRouteLoss(update netlink.RouteUpdate) pathChange {
 	if update.LinkIndex > 0 {
 		change.interfaces = append(change.interfaces, uint32(update.LinkIndex))
 	}
+	if gw, ok := netip.AddrFromSlice(update.Gw); ok {
+		if gw, ok := normalizeGatewayAddr(gw); ok {
+			change.gateways = append(change.gateways, gw)
+		}
+	}
 	for _, hop := range update.MultiPath {
-		if hop != nil && hop.LinkIndex > 0 {
+		if hop == nil {
+			continue
+		}
+		if hop.LinkIndex > 0 {
 			change.interfaces = append(change.interfaces, uint32(hop.LinkIndex))
+		}
+		if gw, ok := netip.AddrFromSlice(hop.Gw); ok {
+			if gw, ok := normalizeGatewayAddr(gw); ok {
+				change.gateways = append(change.gateways, gw)
+			}
 		}
 	}
 	return change
 }
 
-// linuxAddressLoss tells a notification that took away an address, and its link: a path on
-// another link lost nothing.
+// linuxAddressLoss tells a notification that took away a non-temporary, non-deprecated,
+// non-link-local address, and its link: privacy address rotation and link-local churn move
+// nothing, and a path on another link lost nothing.
 func linuxAddressLoss(update netlink.AddrUpdate) pathChange {
 	if update.NewAddr {
+		return pathChange{}
+	}
+	if update.Flags&(unix.IFA_F_TEMPORARY|unix.IFA_F_DEPRECATED) != 0 {
+		return pathChange{}
+	}
+	if update.Scope == unix.RT_SCOPE_LINK || (update.LinkAddress.IP != nil && update.LinkAddress.IP.IsLinkLocalUnicast()) {
 		return pathChange{}
 	}
 	change := pathChange{loss: true}
@@ -47,8 +68,8 @@ func linuxAddressLoss(update netlink.AddrUpdate) pathChange {
 	return change
 }
 
-// linuxPathScope is where a path lies: the links of its two families, and the tables its lookup
-// consulted, the main one always among them.
+// linuxPathScope is where a path lies: the links and gateways of its two families, and the tables
+// its lookup consulted, the main one always among them.
 func linuxPathScope(path [2]linuxRoute) pathScope {
 	scope := pathScope{tables: []int{unix.RT_TABLE_MAIN}}
 	for _, route := range path {
@@ -57,6 +78,11 @@ func linuxPathScope(path [2]linuxRoute) pathScope {
 		}
 		if route.table != 0 {
 			scope.tables = append(scope.tables, route.table)
+		}
+		if gw, err := netip.ParseAddr(route.gateway); err == nil {
+			if gw, ok := normalizeGatewayAddr(gw); ok {
+				scope.gateways = append(scope.gateways, gw)
+			}
 		}
 	}
 	return scope

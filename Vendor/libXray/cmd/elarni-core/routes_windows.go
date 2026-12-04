@@ -133,14 +133,41 @@ func bindPhysicalRoutes() error {
 		}}
 		xnet.DefaultResolver = net.DefaultResolver
 		physicalNetwork.wake = make(chan struct{}, 1)
-		physicalNetwork.watch(nil, windowsPathSubscriptions(), defaultPathTiming, internet.SocketPathChanged, func(err error) {
-			if flightrecorder.Enabled() {
-				flightrecorder.Record(flightrecorder.Event{Name: "windows_network_watch", Code: probe.Code(err)})
-			}
-		})
+		physicalNetwork.watch(nil, windowsPathSubscriptions(), defaultPathTiming, internet.SocketPathChanged, newWindowsWatchRecorder(&physicalNetwork.down))
 		physicalNetwork.dirty.Store(true)
 	})
 	return nil
+}
+
+// newWindowsWatchRecorder records windows_network_watch once when all registrations first succeed
+// and once per change of state between healthy and failing, instead of repeating on every backoff.
+func newWindowsWatchRecorder(down *atomic.Int32) func(error) {
+	return newWatchStateFilter(down, func(err error) {
+		if flightrecorder.Enabled() {
+			flightrecorder.Record(flightrecorder.Event{Name: "windows_network_watch", Code: probe.Code(err)})
+		}
+	})
+}
+
+func newWatchStateFilter(down *atomic.Int32, record func(error)) func(error) {
+	var mu sync.Mutex
+	var reported, failed bool
+	return func(err error) {
+		mu.Lock()
+		defer mu.Unlock()
+		if err == nil {
+			if down.Load() != 0 || (reported && !failed) {
+				return
+			}
+			reported, failed = true, false
+		} else {
+			if reported && failed {
+				return
+			}
+			reported, failed = true, true
+		}
+		record(err)
+	}
 }
 
 // watch starts the watcher of the helper's default paths and keeps its registrations up until stop
@@ -149,13 +176,13 @@ func bindPhysicalRoutes() error {
 // callbacks. Each registration that fails is retried on its own while the watcher polls: they
 // count as down before the watcher starts, so it polls from its first wait. The first sample is
 // taken before subscribing; each registration reconciles it once it is up.
-func (c *physicalNetworkCache) watch(stop <-chan struct{}, subscriptions []pathSubscribe, timing pathTiming, moved func(), failed func(error)) (wait func()) {
+func (c *physicalNetworkCache) watch(stop <-chan struct{}, subscriptions []pathSubscribe, timing pathTiming, moved func(), status func(error)) (wait func()) {
 	c.down.Add(int32(len(subscriptions)))
 	var loops sync.WaitGroup
 	start := c.defaultPath()
 	loops.Go(func() { watchPath(&c.pathEvents, stop, start, timing.settle, timing.poll, c.defaultPath, moved) })
 	for _, subscribe := range subscriptions {
-		loops.Go(func() { keepSubscribed(&c.pathEvents, stop, subscribe, c.changed, timing.backoff, failed) })
+		loops.Go(func() { keepSubscribed(&c.pathEvents, stop, subscribe, c.changed, timing.backoff, status) })
 	}
 	return loops.Wait
 }
