@@ -440,6 +440,284 @@ func TestWindowsTunnelDNSKeepsTCPQueriesOnTCP(t *testing.T) {
 	}
 }
 
+// recordingResolver is a loopback DNS server, on one port for UDP and TCP, that answers each
+// question with answer and records every question it is asked.
+type recordingResolver struct {
+	port   int
+	answer func(dnsmessage.Question) (dnsmessage.RCode, []dnsmessage.Resource)
+	mu     sync.Mutex
+	asked  []resolverQuestion
+}
+
+type resolverQuestion struct {
+	network string
+	name    string
+	qType   dnsmessage.Type
+}
+
+func startRecordingResolver(t *testing.T, answer func(dnsmessage.Question) (dnsmessage.RCode, []dnsmessage.Resource)) *recordingResolver {
+	t.Helper()
+	r := &recordingResolver{port: trafficPort(t), answer: answer}
+	address := net.JoinHostPort("127.0.0.1", strconv.Itoa(r.port))
+	udp, err := net.ListenPacket("udp4", address)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { udp.Close() })
+	tcp, err := net.Listen("tcp4", address)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { tcp.Close() })
+	go func() {
+		packet := make([]byte, 2048)
+		for {
+			n, peer, err := udp.ReadFrom(packet)
+			if err != nil {
+				return
+			}
+			if out := r.reply("udp", packet[:n]); out != nil {
+				udp.WriteTo(out, peer)
+			}
+		}
+	}()
+	go func() {
+		for {
+			conn, err := tcp.Accept()
+			if err != nil {
+				return
+			}
+			go func() {
+				defer conn.Close()
+				for {
+					var size uint16
+					if binary.Read(conn, binary.BigEndian, &size) != nil {
+						return
+					}
+					packet := make([]byte, size)
+					if _, err := io.ReadFull(conn, packet); err != nil {
+						return
+					}
+					out := r.reply("tcp", packet)
+					if out == nil {
+						return
+					}
+					conn.Write(append(binary.BigEndian.AppendUint16(nil, uint16(len(out))), out...))
+				}
+			}()
+		}
+	}()
+	return r
+}
+
+func (r *recordingResolver) reply(network string, packet []byte) []byte {
+	var query dnsmessage.Message
+	if query.Unpack(packet) != nil || len(query.Questions) != 1 {
+		return nil
+	}
+	question := query.Questions[0]
+	r.mu.Lock()
+	r.asked = append(r.asked, resolverQuestion{network, question.Name.String(), question.Type})
+	r.mu.Unlock()
+	rCode, answers := r.answer(question)
+	out, err := (&dnsmessage.Message{Header: dnsmessage.Header{ID: query.ID, Response: true, RCode: rCode},
+		Questions: query.Questions, Answers: answers}).Pack()
+	if err != nil {
+		return nil
+	}
+	return out
+}
+
+// times counts the questions for name of type qType asked over network, or over either when network is "".
+func (r *recordingResolver) times(network, name string, qType dnsmessage.Type) int {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	count := 0
+	for _, q := range r.asked {
+		if (network == "" || q.network == network) && q.name == name && q.qType == qType {
+			count++
+		}
+	}
+	return count
+}
+
+// exchangeOverUDP sends each query from conn, a UDP socket to the core, and returns the answers by
+// ID; a query still unanswered after 2 s is sent again, at most three times in all.
+func exchangeOverUDP(t *testing.T, conn net.Conn, queries ...dnsmessage.Message) map[uint16]dnsmessage.Message {
+	t.Helper()
+	answers := map[uint16]dnsmessage.Message{}
+	for range 3 {
+		for _, query := range queries {
+			if _, answered := answers[query.ID]; answered {
+				continue
+			}
+			packet, err := query.Pack()
+			if err != nil {
+				t.Fatal(err)
+			}
+			conn.Write(packet)
+		}
+		conn.SetReadDeadline(time.Now().Add(2 * time.Second))
+		for len(answers) < len(queries) {
+			reply := make([]byte, 2048)
+			n, err := conn.Read(reply)
+			if err != nil {
+				break
+			}
+			var answer dnsmessage.Message
+			if answer.Unpack(reply[:n]) == nil {
+				answers[answer.ID] = answer
+			}
+		}
+		if len(answers) == len(queries) {
+			break
+		}
+	}
+	return answers
+}
+
+// A resolver that the profile gives some domains (a voice server's own zone, a company's) is the
+// one that knows their SRV, TXT and other records; the default resolver may not know them at all.
+// Xray answers A and AAAA through its DNS, which honours those domains, and forwarded the rest to
+// the default resolver, so a TeamSpeak SRV lookup for the server's own zone failed.
+func TestWindowsTunnelDNSForwardsANameToItsOwnResolver(t *testing.T) {
+	const service, unrelated = "_ts3._udp.voice.test.", "_ts3._udp.other.test."
+	scoped := startRecordingResolver(t, func(q dnsmessage.Question) (dnsmessage.RCode, []dnsmessage.Resource) {
+		if !strings.HasSuffix(q.Name.String(), ".voice.test.") {
+			return dnsmessage.RCodeRefused, nil
+		}
+		header := dnsmessage.ResourceHeader{Name: q.Name, Type: q.Type, Class: dnsmessage.ClassINET, TTL: 60}
+		switch q.Type {
+		case dnsmessage.TypeA:
+			return dnsmessage.RCodeSuccess, []dnsmessage.Resource{{Header: header, Body: &dnsmessage.AResource{A: [4]byte{192, 0, 2, 70}}}}
+		case dnsmessage.TypeSRV:
+			return dnsmessage.RCodeSuccess, []dnsmessage.Resource{{Header: header,
+				Body: &dnsmessage.SRVResource{Port: 9987, Target: dnsmessage.MustNewName("media.voice.test.")}}}
+		}
+		return dnsmessage.RCodeSuccess, nil
+	})
+	fallback := startRecordingResolver(t, func(dnsmessage.Question) (dnsmessage.RCode, []dnsmessage.Resource) {
+		return dnsmessage.RCodeNameError, nil
+	})
+	socksPort, tunPort := trafficPort(t), trafficPort(t)
+	input, err := json.Marshal(map[string]any{
+		"dns": map[string]any{"tag": "elarni-dns-client", "servers": []any{
+			map[string]any{"address": "127.0.0.1", "port": scoped.port, "domains": []string{"domain:voice.test"}, "skipFallback": true},
+			map[string]any{"address": "127.0.0.1", "port": fallback.port}}},
+		"inbounds":  []any{map[string]any{"protocol": "tun"}, map[string]any{"protocol": "socks", "listen": "127.0.0.1", "port": socksPort}},
+		"outbounds": []any{map[string]any{"protocol": "freedom", "tag": "direct"}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	owned, err := WindowsTunnelConfig(input, "elarni-fixture")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var profile map[string]any
+	if err := json.Unmarshal(owned, &profile); err != nil {
+		t.Fatal(err)
+	}
+	profile["inbounds"].([]any)[0] = map[string]any{"tag": "elarni-tun", "protocol": "dokodemo-door", "listen": "127.0.0.1", "port": tunPort,
+		"settings": map[string]any{"address": TunDNS4, "port": 53, "network": "tcp,udp"}}
+	_, stop := startTrafficCore(t, profile)
+	defer stop()
+
+	query := func(id uint16, name string, qType dnsmessage.Type) dnsmessage.Message {
+		return dnsmessage.Message{Header: dnsmessage.Header{ID: id, RecursionDesired: true},
+			Questions: []dnsmessage.Question{{Name: dnsmessage.MustNewName(name), Type: qType, Class: dnsmessage.ClassINET}}}
+	}
+	// lookup asks the core from a UDP socket of its own, as a stub resolver does.
+	lookup := func(id uint16, name string, qType dnsmessage.Type) (dnsmessage.Message, bool) {
+		t.Helper()
+		conn, err := net.Dial("udp", net.JoinHostPort("127.0.0.1", strconv.Itoa(tunPort)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer conn.Close()
+		answer, ok := exchangeOverUDP(t, conn, query(id, name, qType))[id]
+		return answer, ok
+	}
+	isScopedSRV := func(answer dnsmessage.Message) bool {
+		if answer.RCode != dnsmessage.RCodeSuccess || len(answer.Answers) != 1 {
+			return false
+		}
+		record, ok := answer.Answers[0].Body.(*dnsmessage.SRVResource)
+		return ok && record.Port == 9987 && record.Target.String() == "media.voice.test."
+	}
+
+	if answer, ok := lookup(1, service, dnsmessage.TypeSRV); !ok || !isScopedSRV(answer) {
+		t.Errorf("SRV %s: answered %t with rcode %v and %d records, want the scoped resolver's record", service, ok, answer.RCode, len(answer.Answers))
+	}
+	if answer, ok := lookup(2, unrelated, dnsmessage.TypeSRV); !ok || answer.RCode != dnsmessage.RCodeNameError {
+		t.Errorf("SRV %s: answered %t with rcode %v, want the fallback resolver's NXDOMAIN", unrelated, ok, answer.RCode)
+	}
+	if fallback.times("", unrelated, dnsmessage.TypeSRV) == 0 || scoped.times("", unrelated, dnsmessage.TypeSRV) != 0 {
+		t.Errorf("SRV %s asked the fallback resolver %d times and the scoped one %d times, want only the fallback",
+			unrelated, fallback.times("", unrelated, dnsmessage.TypeSRV), scoped.times("", unrelated, dnsmessage.TypeSRV))
+	}
+	answer, ok := lookup(3, "media.voice.test.", dnsmessage.TypeA)
+	var address [4]byte
+	if ok && len(answer.Answers) == 1 {
+		if record, isA := answer.Answers[0].Body.(*dnsmessage.AResource); isA {
+			address = record.A
+		}
+	}
+	if address != [4]byte{192, 0, 2, 70} {
+		t.Errorf("A media.voice.test.: answered %t with rcode %v and %d records, want 192.0.2.70", ok, answer.RCode, len(answer.Answers))
+	}
+
+	// One socket is one flow through the core: its queries for both resolvers share it.
+	conn, err := net.Dial("udp", net.JoinHostPort("127.0.0.1", strconv.Itoa(tunPort)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	answers := exchangeOverUDP(t, conn, query(11, service, dnsmessage.TypeSRV), query(12, unrelated, dnsmessage.TypeSRV), query(13, service, dnsmessage.TypeSRV))
+	for _, id := range []uint16{11, 13} {
+		if answer, ok := answers[id]; !ok || !isScopedSRV(answer) {
+			t.Errorf("one socket, query %d for SRV %s: answered %t with rcode %v and %d records, want the scoped resolver's record",
+				id, service, ok, answer.RCode, len(answer.Answers))
+		}
+	}
+	if answer, ok := answers[12]; !ok || answer.RCode != dnsmessage.RCodeNameError {
+		t.Errorf("one socket, query 12 for SRV %s: answered %t with rcode %v, want the fallback resolver's NXDOMAIN", unrelated, ok, answer.RCode)
+	}
+
+	// A TCP query, such as Windows' retry of a truncated answer, reaches the scoped resolver over TCP.
+	tcp, err := net.DialTimeout("tcp", net.JoinHostPort("127.0.0.1", strconv.Itoa(tunPort)), 3*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tcp.Close()
+	tcp.SetDeadline(time.Now().Add(8 * time.Second))
+	packet, err := (&dnsmessage.Message{Header: dnsmessage.Header{ID: 21, RecursionDesired: true},
+		Questions: []dnsmessage.Question{{Name: dnsmessage.MustNewName(service), Type: dnsmessage.TypeSRV, Class: dnsmessage.ClassINET}}}).Pack()
+	if err != nil {
+		t.Fatal(err)
+	}
+	tcp.Write(append(binary.BigEndian.AppendUint16(nil, uint16(len(packet))), packet...))
+	var size uint16
+	if err := binary.Read(tcp, binary.BigEndian, &size); err != nil {
+		t.Errorf("SRV %s over TCP: no reply: %v", service, err)
+	} else {
+		reply := make([]byte, size)
+		var answer dnsmessage.Message
+		if _, err := io.ReadFull(tcp, reply); err != nil || answer.Unpack(reply) != nil {
+			t.Errorf("SRV %s over TCP: the reply of %d bytes does not arrive whole or parse", service, size)
+		} else if answer.ID != 21 || !isScopedSRV(answer) {
+			t.Errorf("SRV %s over TCP: id %d rcode %v with %d records, want the scoped resolver's record", service, answer.ID, answer.RCode, len(answer.Answers))
+		}
+	}
+	if scoped.times("tcp", service, dnsmessage.TypeSRV) == 0 {
+		t.Errorf("SRV %s over TCP never reached the scoped resolver over TCP", service)
+	}
+
+	if n := fallback.times("", service, dnsmessage.TypeSRV); n != 0 {
+		t.Errorf("SRV %s asked the fallback resolver %d times, want never", service, n)
+	}
+}
+
 // A resolver that skips fallback serves only its own domains (often a domestic one, outside
 // the proxy), so other names' SRV, TXT and the rest must not go to it; the Rust compiler's
 // forward target agrees.
