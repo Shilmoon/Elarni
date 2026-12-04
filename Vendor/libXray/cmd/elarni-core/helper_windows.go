@@ -29,10 +29,6 @@ func windowsHelperRoot() (string, error) {
 // shadowquicProgram is the ShadowQUIC client the core starts from its own folder.
 const shadowquicProgram = "elarni-shadowquic.exe"
 
-// windowsVolumeNameNT requests the normalized NT device path from GetFinalPathNameByHandleW
-// (FILE_NAME_NORMALIZED | VOLUME_NAME_NT), matching QueryFullProcessImageNameW with PROCESS_NAME_NATIVE.
-const windowsVolumeNameNT = 0x2
-
 func currentProcessImagePath(flags uint32) (string, error) {
 	buffer := make([]uint16, 32768)
 	length := uint32(len(buffer))
@@ -42,42 +38,114 @@ func currentProcessImagePath(flags uint32) (string, error) {
 	return windows.UTF16ToString(buffer[:length]), nil
 }
 
-// openRunningWindowsImage opens the current process's live kernel image once with
-// FILE_SHARE_READ only and verifies that the open handle still resolves to the running
-// process's live NT image path, preventing a portable-bundle path swap between launch,
-// hashing, and copying.
-func openRunningWindowsImage() (*os.File, string, error) {
-	win32Path, err := currentProcessImagePath(0)
-	if err != nil {
-		return nil, "", err
+// currentMappedImageNTPath queries the live FILE_OBJECT backing the current process's
+// mapped executable section (K32GetMappedFileNameW -> NtQueryVirtualMemory) rather than
+// cached launch-time process metadata, so renaming the running binary is observed.
+func currentMappedImageNTPath() (string, error) {
+	var module windows.Handle
+	if err := windows.GetModuleHandleEx(windows.GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, nil, &module); err != nil {
+		return "", err
 	}
-	utf16Path, err := windows.UTF16PtrFromString(win32Path)
-	if err != nil {
-		return nil, "", err
+	proc := windows.NewLazySystemDLL("kernel32.dll").NewProc("K32GetMappedFileNameW")
+	buffer := make([]uint16, 32768)
+	length, _, callErr := proc.Call(
+		uintptr(windows.CurrentProcess()),
+		uintptr(module),
+		uintptr(unsafe.Pointer(&buffer[0])),
+		uintptr(len(buffer)),
+	)
+	if length == 0 || int(length) >= len(buffer) {
+		if callErr != nil && callErr != syscall.Errno(0) {
+			return "", callErr
+		}
+		return "", errors.New("helper_image_mismatch")
 	}
-	handle, err := windows.CreateFile(
+	return windows.UTF16ToString(buffer[:length]), nil
+}
+
+func openWindowsNTPath(ntPath string, access, share uint32) (windows.Handle, error) {
+	if !strings.HasPrefix(ntPath, `\`) {
+		return 0, errors.New("helper_image_mismatch")
+	}
+	utf16Path, err := windows.UTF16PtrFromString(`\\?\GLOBALROOT` + ntPath)
+	if err != nil {
+		return 0, err
+	}
+	return windows.CreateFile(
 		utf16Path,
-		windows.GENERIC_READ,
-		windows.FILE_SHARE_READ,
+		access,
+		share,
 		nil,
 		windows.OPEN_EXISTING,
 		windows.FILE_ATTRIBUTE_NORMAL,
 		0,
 	)
+}
+
+func sameWindowsFile(a, b windows.ByHandleFileInformation) bool {
+	return a.VolumeSerialNumber == b.VolumeSerialNumber &&
+		a.FileIndexHigh == b.FileIndexHigh &&
+		a.FileIndexLow == b.FileIndexLow
+}
+
+func windowsHandleDOSPath(handle windows.Handle) (string, error) {
+	buffer := make([]uint16, 32768)
+	length, err := windows.GetFinalPathNameByHandle(handle, &buffer[0], uint32(len(buffer)), 0)
+	if err != nil || length == 0 || int(length) >= len(buffer) {
+		return "", errors.New("helper_image_mismatch")
+	}
+	path := windows.UTF16ToString(buffer[:length])
+	if rest, ok := strings.CutPrefix(path, `\\?\UNC\`); ok {
+		return `\\` + rest, nil
+	}
+	return strings.TrimPrefix(path, `\\?\`), nil
+}
+
+// openRunningWindowsImage opens the current process's live mapped executable once with
+// FILE_SHARE_READ only (locking it against rename, delete, or overwrite while held) and
+// verifies its NTFS file identity (volume serial + file index) against a fresh lookup of
+// the mapped image section. Comparing file IDs avoids 8.3 short-name mismatches while
+// rejecting a portable-bundle rename-and-replace swap.
+func openRunningWindowsImage() (*os.File, string, error) {
+	mappedNT, err := currentMappedImageNTPath()
 	if err != nil {
 		return nil, "", err
 	}
-	file := os.NewFile(uintptr(handle), win32Path)
-	buffer := make([]uint16, 32768)
-	length, err := windows.GetFinalPathNameByHandle(handle, &buffer[0], uint32(len(buffer)), windowsVolumeNameNT)
-	if err != nil || length == 0 || int(length) >= len(buffer) {
+	handle, err := openWindowsNTPath(mappedNT, windows.GENERIC_READ, windows.FILE_SHARE_READ)
+	if err != nil {
+		return nil, "", err
+	}
+	file := os.NewFile(uintptr(handle), mappedNT)
+	var openInfo windows.ByHandleFileInformation
+	if err := windows.GetFileInformationByHandle(handle, &openInfo); err != nil {
 		file.Close()
 		return nil, "", errors.New("helper_image_mismatch")
 	}
-	liveNT, err := currentProcessImagePath(windows.PROCESS_NAME_NATIVE)
-	if err != nil || !strings.EqualFold(windows.UTF16ToString(buffer[:length]), liveNT) {
+	liveNT, err := currentMappedImageNTPath()
+	if err != nil {
 		file.Close()
 		return nil, "", errors.New("helper_image_mismatch")
+	}
+	verifyHandle, err := openWindowsNTPath(
+		liveNT,
+		windows.FILE_READ_ATTRIBUTES,
+		windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE|windows.FILE_SHARE_DELETE,
+	)
+	if err != nil {
+		file.Close()
+		return nil, "", errors.New("helper_image_mismatch")
+	}
+	var liveInfo windows.ByHandleFileInformation
+	infoErr := windows.GetFileInformationByHandle(verifyHandle, &liveInfo)
+	_ = windows.CloseHandle(verifyHandle)
+	if infoErr != nil || !sameWindowsFile(openInfo, liveInfo) {
+		file.Close()
+		return nil, "", errors.New("helper_image_mismatch")
+	}
+	win32Path, err := windowsHandleDOSPath(handle)
+	if err != nil {
+		file.Close()
+		return nil, "", err
 	}
 	return file, win32Path, nil
 }

@@ -385,6 +385,80 @@ var linuxProbeProxyProtocols = map[string]bool{
 	"shadowquic": true, "wireguard": true, "amneziawg": true,
 }
 
+func lookupFoldedMap(object map[string]any, name string) (map[string]any, bool) {
+	for key, value := range object {
+		if strings.EqualFold(key, name) {
+			nested, ok := value.(map[string]any)
+			return nested, ok
+		}
+	}
+	return nil, false
+}
+
+func lookupFoldedString(object map[string]any, name string) string {
+	for key, value := range object {
+		if strings.EqualFold(key, name) {
+			text, _ := value.(string)
+			return text
+		}
+	}
+	return ""
+}
+
+// pruneProbeOutbounds retains only outbounds[0] (the validated primary proxy) and any
+// secondary outbounds transitively referenced by streamSettings.sockopt.dialerProxy or
+// proxySettings.tag so unreferenced direct/freedom outbounds cannot exist in a probe core.
+func pruneProbeOutbounds(outbounds []any) []any {
+	byTag := map[string]int{}
+	for index, item := range outbounds {
+		outbound, ok := item.(map[string]any)
+		if !ok {
+			continue
+		}
+		if tag := lookupFoldedString(outbound, "tag"); tag != "" {
+			if _, exists := byTag[tag]; !exists {
+				byTag[tag] = index
+			}
+		}
+	}
+	keep := map[int]bool{0: true}
+	queue := []int{0}
+	for len(queue) > 0 {
+		current := queue[0]
+		queue = queue[1:]
+		outbound, ok := outbounds[current].(map[string]any)
+		if !ok {
+			continue
+		}
+		var refs []string
+		if stream, ok := lookupFoldedMap(outbound, "streamSettings"); ok {
+			if sockopt, ok := lookupFoldedMap(stream, "sockopt"); ok {
+				if dialer := lookupFoldedString(sockopt, "dialerProxy"); dialer != "" {
+					refs = append(refs, dialer)
+				}
+			}
+		}
+		if proxySettings, ok := lookupFoldedMap(outbound, "proxySettings"); ok {
+			if tag := lookupFoldedString(proxySettings, "tag"); tag != "" {
+				refs = append(refs, tag)
+			}
+		}
+		for _, ref := range refs {
+			if idx, ok := byTag[ref]; ok && !keep[idx] {
+				keep[idx] = true
+				queue = append(queue, idx)
+			}
+		}
+	}
+	pruned := make([]any, 0, len(keep))
+	for index, item := range outbounds {
+		if keep[index] {
+			pruned = append(pruned, item)
+		}
+	}
+	return pruned
+}
+
 func randomProbeSecret() (string, error) {
 	var raw [16]byte
 	if _, err := rand.Read(raw[:]); err != nil {
@@ -518,8 +592,11 @@ func linuxProbeConfig(raw, proxyURL string) (string, string, error) {
 		return "", "", errors.New("invalid_configuration")
 	}
 	outbounds = outbounds[:len(outbounds)-2]
-	config["outbounds"] = outbounds
-	delete(config, "elarniRuleSets")
+	// Strip sections that can dial outbounds directly outside routing (observatory,
+	// burstObservatory) or are unused in a single-probe core.
+	for _, section := range []string{"elarniRuleSets", "observatory", "burstObservatory", "fakeDns", "fakedns", "stats"} {
+		delete(config, section)
+	}
 
 	// Force all probe inbound traffic unconditionally to the validated primary
 	// proxy outbound so secondary direct/freedom outbounds (e.g. for dialerProxy
@@ -547,6 +624,9 @@ func linuxProbeConfig(raw, proxyURL string) (string, string, error) {
 			}
 		}
 	}
+	// Drop any secondary outbound not transitively required by primary's dialer chain.
+	outbounds = pruneProbeOutbounds(outbounds)
+	config["outbounds"] = outbounds
 	keptTag, _ := kept[0].(map[string]any)["tag"].(string)
 	probeRouting := map[string]any{
 		"rules": []any{

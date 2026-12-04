@@ -230,12 +230,15 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
 - Untrusted profiles and elevated tunnel configurations now reject Xray Lua `script` fields across
   both Go and Rust validators, and the elevated desktop tunnel validator now rejects top-level and
   VLESS `reverse` fields.
-- Windows: the elevated helper installer now opens the live running executable image once via
-  `QueryFullProcessImageNameW` (`FILE_SHARE_READ`) and verifies its NT path, hashing and copying
-  from that single handle to prevent portable-bundle path-swap TOCTOU.
+- Windows: the elevated helper installer now opens the live mapped executable image once via
+  `K32GetMappedFileNameW` (`FILE_SHARE_READ`) and verifies its NTFS file identity (volume serial
+  and file index), hashing and copying from that single handle to prevent portable-bundle
+  rename-and-replace TOCTOU without failing on 8.3 short-name paths.
 - Linux: root physical probes (`probe.sock` / `--linux-probe`) now reject privileged loopback ports
-  (`< 1024`), direct-exit primary outbounds (`freedom`), and mismatched proxy targets, and inject
-  child-private ephemeral credentials so same-UID processes cannot reuse a marked probe listener.
+  (`< 1024`), direct-exit primary outbounds (`freedom`), and mismatched proxy targets, strip
+  `observatory`/`burstObservatory` and unreferenced secondary outbounds while forcing traffic to
+  the primary proxy, and inject child-private ephemeral credentials so same-UID processes cannot
+  reuse a marked probe listener.
 - macOS and iOS: `libXray.Invoke` and `CGoInvoke` now recover panics on the calling goroutine and
   return a structured `internal_error` response instead of aborting the host process.
 - Subscription fetches without a proxy no longer send `.local` or single-label LAN hostnames to

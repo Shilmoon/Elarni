@@ -5,6 +5,7 @@ package main
 import (
 	"encoding/json"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -204,6 +205,8 @@ func TestLinuxProbeConfigForcesTrafficToPrimaryOutboundAndBlocksFreedomRouting(t
 			{"protocol":"vless","settings":{"vnext":[{"address":"127.0.0.1","port":%d,"users":[{"id":"00000000-0000-4000-8000-000000000001","encryption":"none"}]}]}},
 			{"tag":"direct","protocol":"freedom","settings":{"finalRules":[{"action":"allow","ip":["127.0.0.1/32"]}]}}
 		],
+		"observatory":{"subjectSelector":["direct"],"probeURL":%q,"probeInterval":"100ms"},
+		"burstObservatory":{"subjectSelector":["direct"],"pingConfig":{"destination":%q,"interval":"100ms"}},
 		"routing":{
 			"domainStrategy":"AsIs",
 			"balancers":[{"tag":"escape","selector":["direct"]}],
@@ -212,7 +215,7 @@ func TestLinuxProbeConfigForcesTrafficToPrimaryOutboundAndBlocksFreedomRouting(t
 				{"type":"field","network":"tcp,udp","balancerTag":"escape"}
 			]
 		}
-	}`, probePort, closedPort)
+	}`, probePort, closedPort, target.URL, target.URL)
 
 	rewritten, rewrittenProxy, err := linuxProbeConfig(attack, fmt.Sprintf("socks5://127.0.0.1:%d", probePort))
 	if err != nil {
@@ -220,7 +223,9 @@ func TestLinuxProbeConfigForcesTrafficToPrimaryOutboundAndBlocksFreedomRouting(t
 	}
 
 	var decoded struct {
-		Outbounds []struct {
+		Observatory      any `json:"observatory"`
+		BurstObservatory any `json:"burstObservatory"`
+		Outbounds        []struct {
 			Tag      string `json:"tag"`
 			Protocol string `json:"protocol"`
 		} `json:"outbounds"`
@@ -237,8 +242,11 @@ func TestLinuxProbeConfigForcesTrafficToPrimaryOutboundAndBlocksFreedomRouting(t
 	if err := json.Unmarshal([]byte(rewritten), &decoded); err != nil {
 		t.Fatal(err)
 	}
-	if len(decoded.Outbounds) != 2 || decoded.Outbounds[0].Tag == "" || decoded.Outbounds[0].Protocol != "vless" {
-		t.Fatalf("unexpected outbounds: %+v", decoded.Outbounds)
+	if decoded.Observatory != nil || decoded.BurstObservatory != nil {
+		t.Fatalf("observatory sections survived: obs=%v burst=%v", decoded.Observatory, decoded.BurstObservatory)
+	}
+	if len(decoded.Outbounds) != 1 || decoded.Outbounds[0].Tag == "" || decoded.Outbounds[0].Protocol != "vless" {
+		t.Fatalf("unreferenced secondary outbound survived: %+v", decoded.Outbounds)
 	}
 	if len(decoded.Routing.Balancers) != 0 || len(decoded.Routing.Rules) != 1 {
 		t.Fatalf("caller routing rules or balancers survived: %+v", decoded.Routing)
@@ -249,27 +257,166 @@ func TestLinuxProbeConfigForcesTrafficToPrimaryOutboundAndBlocksFreedomRouting(t
 		t.Fatalf("unexpected forced probe rule: %+v", rule)
 	}
 
-	// Execute the rewritten probe config through libXray.Invoke: the dummy VLESS server is closed,
-	// so if routing had escaped to the secondary freedom outbound, target would have been hit.
+	// Chained dialerProxy outbounds must be preserved while observatory targeting them is still stripped.
+	chained := fmt.Sprintf(`{
+		"inbounds":[{"protocol":"socks","listen":"127.0.0.1","port":%d}],
+		"outbounds":[
+			{"tag":"proxy","protocol":"vless","settings":{"vnext":[{"address":"127.0.0.1","port":%d,"users":[{"id":"00000000-0000-4000-8000-000000000001","encryption":"none"}]}]},"streamSettings":{"sockopt":{"dialerProxy":"fragment"}}},
+			{"tag":"fragment","protocol":"freedom","settings":{"fragment":{"packets":"tlshello","length":"10-20","interval":"1-2"}}},
+			{"tag":"unused-direct","protocol":"freedom"}
+		],
+		"observatory":{"subjectSelector":["fragment","unused-direct"],"probeURL":%q,"probeInterval":"100ms"}
+	}`, probePort, closedPort, target.URL)
+	chainedRewritten, _, err := linuxProbeConfig(chained, fmt.Sprintf("socks5://127.0.0.1:%d", probePort))
+	if err != nil {
+		t.Fatalf("chained linuxProbeConfig failed: %v", err)
+	}
+	var chainedDecoded struct {
+		Observatory any `json:"observatory"`
+		Outbounds   []struct {
+			Tag string `json:"tag"`
+		} `json:"outbounds"`
+	}
+	if err := json.Unmarshal([]byte(chainedRewritten), &chainedDecoded); err != nil {
+		t.Fatal(err)
+	}
+	if chainedDecoded.Observatory != nil {
+		t.Fatalf("observatory survived on chained config: %v", chainedDecoded.Observatory)
+	}
+	if len(chainedDecoded.Outbounds) != 2 || chainedDecoded.Outbounds[0].Tag != "proxy" || chainedDecoded.Outbounds[1].Tag != "fragment" {
+		t.Fatalf("unexpected chained outbounds: %+v", chainedDecoded.Outbounds)
+	}
+
+	// Execute the rewritten probe config through libXray.Invoke with a valid response contract:
+	// Xray must start cleanly and fail trying to reach the closed VLESS primary rather than
+	// rejecting the config or escaping through freedom/observatory to target.
+	emptyBody := ""
 	req, _ := json.Marshal(map[string]any{
 		"apiVersion": 1,
 		"method":     "ping",
 		"payload": libxray.PingRequest{
-			ConfigJSON: rewritten,
-			Proxy:      rewrittenProxy,
-			URL:        target.URL,
-			Method:     "GET",
-			Mode:       "default",
-			Timeout:    2,
+			ConfigJSON:     rewritten,
+			Proxy:          rewrittenProxy,
+			URL:            target.URL,
+			Method:         "GET",
+			Mode:           "default",
+			Timeout:        2,
+			ExpectedStatus: http.StatusOK,
+			ExpectedBody:   &emptyBody,
 		},
 	})
 	var resp struct {
-		Success bool `json:"success"`
+		Success bool                  `json:"success"`
+		Error   string                `json:"error"`
+		Data    *libxray.PingResponse `json:"data"`
 	}
 	if err := json.Unmarshal([]byte(libxray.Invoke(string(req))), &resp); err != nil {
 		t.Fatal(err)
 	}
 	if resp.Success || directHits.Load() != 0 {
 		t.Fatalf("probe escaped to secondary freedom outbound: success=%v directHits=%d", resp.Success, directHits.Load())
+	}
+	if resp.Data == nil || resp.Data.Diagnostics == nil {
+		t.Fatalf("probe failed before core diagnostics (error=%q): %+v", resp.Error, resp)
+	}
+	diag := resp.Data.Diagnostics
+	if diag.Stage == "" || diag.Stage == "config" || diag.Stage == "core_start" || diag.Stage == "admission" || diag.Code == "invalid_response_contract" {
+		t.Fatalf("probe failed before reaching primary outbound: stage=%q code=%q error=%q", diag.Stage, diag.Code, resp.Error)
+	}
+
+	// Positive control: a working primary HTTP proxy outbound reaches target through the rewritten config.
+	var proxyHits atomic.Int32
+	primaryProxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		proxyHits.Add(1)
+		if r.Method == http.MethodConnect {
+			upstream, err := net.Dial("tcp", r.Host)
+			if err != nil {
+				http.Error(w, err.Error(), http.StatusBadGateway)
+				return
+			}
+			hj, ok := w.(http.Hijacker)
+			if !ok {
+				_ = upstream.Close()
+				http.Error(w, "no hijack", http.StatusInternalServerError)
+				return
+			}
+			clientConn, _, err := hj.Hijack()
+			if err != nil {
+				_ = upstream.Close()
+				return
+			}
+			_, _ = io.WriteString(clientConn, "HTTP/1.1 200 Connection Established\r\n\r\n")
+			go func() {
+				defer upstream.Close()
+				defer clientConn.Close()
+				_, _ = io.Copy(upstream, clientConn)
+			}()
+			go func() {
+				defer upstream.Close()
+				defer clientConn.Close()
+				_, _ = io.Copy(clientConn, upstream)
+			}()
+			return
+		}
+		outReq, err := http.NewRequestWithContext(r.Context(), r.Method, r.RequestURI, r.Body)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		outResp, err := http.DefaultTransport.RoundTrip(outReq)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadGateway)
+			return
+		}
+		defer outResp.Body.Close()
+		w.WriteHeader(outResp.StatusCode)
+		_, _ = io.Copy(w, outResp.Body)
+	}))
+	defer primaryProxy.Close()
+
+	primaryPort := primaryProxy.Listener.Addr().(*net.TCPAddr).Port
+	goodProbeListener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	goodProbePort := goodProbeListener.Addr().(*net.TCPAddr).Port
+	_ = goodProbeListener.Close()
+
+	goodConfig := fmt.Sprintf(`{
+		"inbounds":[{"protocol":"socks","listen":"127.0.0.1","port":%d}],
+		"outbounds":[
+			{"protocol":"http","settings":{"servers":[{"address":"127.0.0.1","port":%d}]}},
+			{"tag":"direct","protocol":"freedom"}
+		]
+	}`, goodProbePort, primaryPort)
+	goodRewritten, goodRewrittenProxy, err := linuxProbeConfig(goodConfig, fmt.Sprintf("socks5://127.0.0.1:%d", goodProbePort))
+	if err != nil {
+		t.Fatalf("positive linuxProbeConfig failed: %v", err)
+	}
+	goodReq, _ := json.Marshal(map[string]any{
+		"apiVersion": 1,
+		"method":     "ping",
+		"payload": libxray.PingRequest{
+			ConfigJSON:     goodRewritten,
+			Proxy:          goodRewrittenProxy,
+			URL:            target.URL,
+			Method:         "GET",
+			Mode:           "default",
+			Timeout:        5,
+			ExpectedStatus: http.StatusOK,
+			ExpectedBody:   &emptyBody,
+		},
+	})
+	var goodResp struct {
+		Success bool                  `json:"success"`
+		Error   string                `json:"error"`
+		Data    *libxray.PingResponse `json:"data"`
+	}
+	if err := json.Unmarshal([]byte(libxray.Invoke(string(goodReq))), &goodResp); err != nil {
+		t.Fatal(err)
+	}
+	if !goodResp.Success || proxyHits.Load() == 0 || directHits.Load() == 0 {
+		t.Fatalf("positive probe failed: success=%v err=%q proxyHits=%d targetHits=%d diag=%+v",
+			goodResp.Success, goodResp.Error, proxyHits.Load(), directHits.Load(), goodResp.Data)
 	}
 }

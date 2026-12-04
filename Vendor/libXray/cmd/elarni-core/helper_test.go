@@ -70,7 +70,7 @@ func TestHelperInstallCopiesFromOpenHandleEvenIfPathIsReplaced(t *testing.T) {
 	if err := os.WriteFile(core, []byte("original running image"), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	handle, err := os.Open(core)
+	handle, err := openSwapTestHandle(core)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -80,8 +80,12 @@ func TestHelperInstallCopiesFromOpenHandleEvenIfPathIsReplaced(t *testing.T) {
 		t.Fatal(err)
 	}
 	// Replace the file at the original path after hashing from the open handle.
+	// Move the original aside first so the swap also works on Windows with FILE_SHARE_DELETE.
 	swapped := filepath.Join(source, "trojan")
 	if err := os.WriteFile(swapped, []byte("tampered replacement"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(core, filepath.Join(source, "core.old")); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.Rename(swapped, core); err != nil {
