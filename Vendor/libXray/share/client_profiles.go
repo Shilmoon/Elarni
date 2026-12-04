@@ -611,13 +611,15 @@ func ValidateClientFileAccess(raw []byte) error {
 }
 
 // validateImportClientPolicy validates untrusted raw profiles at import time before
-// elarni-domain compiles and rewrites WireGuard noKernelTun and observatory wildcards.
+// elarni-domain discards provider inbounds and rewrites WireGuard noKernelTun and observatory wildcards.
 func validateImportClientPolicy(raw []byte) error {
 	value, err := decodeStrictJSON(raw)
 	if err != nil {
 		return err
 	}
-	return validateClientPolicy(value, "", clientPolicyOptions{})
+	return validateClientPolicy(value, "", clientPolicyOptions{
+		ignoreTopLevelInbounds: true,
+	})
 }
 
 // envFields are the JSON fields (lowercase) whose Xray types (Address, PortList, PortRange) read

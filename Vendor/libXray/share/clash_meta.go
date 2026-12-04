@@ -145,9 +145,8 @@ func tryToParseClashYaml(text string) (*conf.Config, error) {
 	if err := yaml.Unmarshal([]byte(text), &doc); err != nil {
 		return nil, err
 	}
-	budget := maxClashExpandedNodes
-	if !clashNodesWithin(&doc, &budget) {
-		return nil, fmt.Errorf("invalid Clash profile: aliases expand too far")
+	if err := validateClashYAMLTree(&doc); err != nil {
+		return nil, err
 	}
 	var clash ClashYaml
 	if err := doc.Decode(&clash); err != nil {

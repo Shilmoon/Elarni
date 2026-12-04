@@ -35,6 +35,7 @@ type HealthPing struct {
 	ctx           context.Context
 	cancelCtx     context.CancelFunc
 	cancelPending atomic.Pointer[context.CancelFunc]
+	checkCursor   atomic.Uint64
 	dispatcher    routing.Dispatcher
 	access        sync.Mutex
 	ticker        *time.Ticker
@@ -196,6 +197,21 @@ func (h *HealthPing) samplingPeriod() time.Duration {
 	return interval * time.Duration(sampling)
 }
 
+// selectTagsForCheck returns up to limit tags per round, rotating round-robin when len(tags) > limit
+// so no balancer member is permanently starved while aggregate work stays bounded.
+func (h *HealthPing) selectTagsForCheck(tags []string, limit int) []string {
+	if limit <= 0 || len(tags) <= limit {
+		return tags
+	}
+	errors.LogWarning(h.ctx, "burst observatory tag count ", len(tags), " exceeds per-round cap ", limit, "; rotating across members")
+	start := int((h.checkCursor.Add(uint64(limit)) - uint64(limit)) % uint64(len(tags)))
+	batch := make([]string, limit)
+	for i := 0; i < limit; i++ {
+		batch[i] = tags[(start+i)%len(tags)]
+	}
+	return batch
+}
+
 // doCheck performs the 'rounds' amount checks in given 'duration'. You should make
 // sure all tags are valid for current balancer
 // cancel ctx will stop all pending checks
@@ -206,9 +222,7 @@ func (h *HealthPing) doCheck(ctx context.Context, tags []string, duration time.D
 	if rounds > maxSamplingCount {
 		rounds = maxSamplingCount
 	}
-	if len(tags) > maxScheduledChecks {
-		tags = tags[:maxScheduledChecks]
-	}
+	tags = h.selectTagsForCheck(tags, maxScheduledChecks)
 	if len(tags) > maxScheduledChecks/rounds {
 		rounds = max(1, maxScheduledChecks/len(tags))
 	}

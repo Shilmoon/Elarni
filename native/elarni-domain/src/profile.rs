@@ -2796,7 +2796,14 @@ fn validate_provider_policy_in(value: &Value, field: &str) -> Result<(), Compile
 fn is_non_public_ip(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(v4) => {
-            v4.is_loopback()
+            let [a, b, _, _] = v4.octets();
+            let is_this_network = a == 0; // 0.0.0.0/8 (RFC 1122)
+            let is_cgnat = a == 100 && (64..=127).contains(&b); // 100.64.0.0/10 (RFC 6598)
+            let is_reserved_or_multicast = a >= 224;
+            is_this_network
+                || is_cgnat
+                || is_reserved_or_multicast
+                || v4.is_loopback()
                 || v4.is_private()
                 || v4.is_link_local()
                 || v4.is_unspecified()
@@ -2831,7 +2838,11 @@ fn validate_public_observatory_url(raw: &str) -> Result<(), CompileError> {
     }
     let host = parsed
         .host_str()
-        .map(|h| h.trim_matches(['[', ']']).to_ascii_lowercase())
+        .map(|h| {
+            h.trim_matches(['[', ']'])
+                .trim_end_matches('.')
+                .to_ascii_lowercase()
+        })
         .filter(|h| !h.is_empty())
         .ok_or(CompileError::InvalidRoute)?;
     if host == "localhost" || host.ends_with(".localhost") {

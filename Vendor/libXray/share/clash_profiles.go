@@ -33,10 +33,10 @@ func importClashProfiles(text string) (*ClientImport, error) {
 		return nil, fmt.Errorf("invalid Clash profile")
 	}
 	// Check the entire YAML AST before typed decoding so aliases anywhere (groups, rules, DNS,
-	// proxies) cannot amplify work beyond the node budget.
-	budget := maxClashExpandedNodes
-	if !clashNodesWithin(&doc, &budget) {
-		return nil, fmt.Errorf("invalid Clash profile: aliases expand too far")
+	// proxies) cannot amplify work beyond the alias budget while large alias-free profiles
+	// (up to 100k rules + 1024x1024 groups + 1024 proxies) remain within the total node cap.
+	if err := validateClashYAMLTree(&doc); err != nil {
+		return nil, err
 	}
 	var top map[string]yaml.Node
 	if doc.Decode(&top) != nil {
@@ -298,27 +298,66 @@ func validateClashGroupCycles(groups map[string][]string) error {
 	return nil
 }
 
-// About 250 nodes for each of the 1024 proxies a profile may hold.
-const maxClashExpandedNodes = 250_000
+const (
+	// Alias-expanded node cap: bounds YAML billion-laughs expansion in any section.
+	maxClashExpandedNodes = 250_000
+	// Total AST node cap: covers 100k rules + 1024x1024 proxy-groups + 1024 proxies without aliases.
+	maxClashTotalNodes = 2_000_000
+)
 
-// clashNodesWithin counts node's tree with aliases expanded against budget.
-func clashNodesWithin(node *yaml.Node, budget *int) bool {
-	pending := []*yaml.Node{node}
+// validateClashYAMLTree bounds both total YAML AST nodes and alias-expanded nodes separately
+// so large alias-free Clash profiles are accepted while YAML alias bombs are rejected in bounded memory.
+func validateClashYAMLTree(root *yaml.Node) error {
+	totalBudget := maxClashTotalNodes
+	aliasBudget := maxClashExpandedNodes
+	pending := []*yaml.Node{root}
 	for len(pending) > 0 {
-		node = pending[len(pending)-1]
+		node := pending[len(pending)-1]
 		pending = pending[:len(pending)-1]
-		if *budget--; *budget < 0 {
+		if totalBudget--; totalBudget < 0 {
+			return fmt.Errorf("invalid Clash profile: YAML exceeds node limit")
+		}
+		if node.Kind == yaml.AliasNode && node.Alias != nil {
+			if !clashAliasNodesWithin(node.Alias, &aliasBudget, &totalBudget) {
+				if aliasBudget < 0 || totalBudget >= 0 {
+					return fmt.Errorf("invalid Clash profile: aliases expand too far")
+				}
+				return fmt.Errorf("invalid Clash profile: YAML exceeds node limit")
+			}
+		}
+		if len(node.Content) > 0 {
+			if len(pending)+len(node.Content) > totalBudget {
+				return fmt.Errorf("invalid Clash profile: YAML exceeds node limit")
+			}
+			pending = append(pending, node.Content...)
+		}
+	}
+	return nil
+}
+
+func clashAliasNodesWithin(start *yaml.Node, aliasBudget, totalBudget *int) bool {
+	pending := []*yaml.Node{start}
+	for len(pending) > 0 {
+		node := pending[len(pending)-1]
+		pending = pending[:len(pending)-1]
+		if *aliasBudget--; *aliasBudget < 0 {
+			return false
+		}
+		if *totalBudget--; *totalBudget < 0 {
 			return false
 		}
 		if node.Kind == yaml.AliasNode && node.Alias != nil {
+			if len(pending)+1 > *aliasBudget || len(pending)+1 > *totalBudget {
+				return false
+			}
 			pending = append(pending, node.Alias)
 		}
-		// Each queued node is charged when popped, so a queue longer than the budget
-		// is bound to fail; checking first bounds it even for self-referencing aliases.
-		if len(pending)+len(node.Content) > *budget {
-			return false
+		if len(node.Content) > 0 {
+			if len(pending)+len(node.Content) > *aliasBudget || len(pending)+len(node.Content) > *totalBudget {
+				return false
+			}
+			pending = append(pending, node.Content...)
 		}
-		pending = append(pending, node.Content...)
 	}
 	return true
 }

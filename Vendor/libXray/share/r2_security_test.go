@@ -534,3 +534,112 @@ func TestR2CompiledIPDoHForwardsMXAndTXTThroughProxyNotDirect(t *testing.T) {
 		}
 	}
 }
+
+func TestR2ImportAllowsProviderTProxyInboundWhileExecutionRejectsIt(t *testing.T) {
+	// Router-style provider profiles often include tproxy inbounds that elarni-domain discards on
+	// compile; import must accept them while raw execution (ValidateClientFileAccess) still refuses.
+	raw := `{
+		"inbounds":[{"tag":"tproxy-in","protocol":"dokodemo-door","port":12345,"settings":{"network":"tcp,udp","followRedirect":true},"streamSettings":{"sockopt":{"tproxy":"tproxy"}}}],
+		"outbounds":[{"tag":"proxy","protocol":"vless","settings":{"address":"127.0.0.1","port":443,"id":"00000000-0000-4000-8000-000000000001","encryption":"none"},"streamSettings":{"network":"raw","security":"tls","tlsSettings":{"serverName":"example.com"}}}]
+	}`
+	imported, err := ImportClientProfiles(raw)
+	if err != nil || len(imported.Profiles) != 1 {
+		t.Fatalf("ImportClientProfiles unexpectedly rejected router-style tproxy inbound: %+v (%v)", imported, err)
+	}
+	if err := ValidateClientFileAccess([]byte(raw)); err == nil {
+		t.Fatal("ValidateClientFileAccess unexpectedly accepted raw tproxy inbound at execution boundary")
+	}
+}
+
+func TestR2ClashLargeAliasFreeProfileAcceptedWhileAliasBombRejected(t *testing.T) {
+	// Build an alias-free Clash profile exceeding the 250k alias budget (>280k AST nodes via
+	// 300 proxy-groups x 950 options + 1000 rules) and confirm it imports without hitting the alias cap.
+	var sb strings.Builder
+	sb.WriteString("proxies:\n")
+	sb.WriteString("  - {name: node0, type: socks5, server: 127.0.0.1, port: 1080}\n")
+	sb.WriteString("proxy-groups:\n")
+	for g := 0; g < 300; g++ {
+		fmt.Fprintf(&sb, "  - name: G%d\n    type: select\n    proxies: [", g)
+		for i := 0; i < 950; i++ {
+			if i > 0 {
+				sb.WriteByte(',')
+			}
+			sb.WriteString("node0")
+		}
+		sb.WriteString("]\n")
+	}
+	sb.WriteString("rules:\n")
+	for r := 0; r < 1000; r++ {
+		fmt.Fprintf(&sb, "  - DOMAIN-SUFFIX,example%d.test,DIRECT\n", r)
+	}
+	sb.WriteString("  - MATCH,node0\n")
+
+	if _, err := ImportClientProfiles(sb.String()); err != nil {
+		t.Fatalf("large alias-free Clash profile rejected: %v", err)
+	}
+
+	// Alias bomb in rules must still fail with "aliases expand too far".
+	aliasBomb := `proxies:
+  - {name: node0, type: socks5, server: 127.0.0.1, port: 1080}
+rules:
+  - &a ["x", "x", "x", "x", "x", "x", "x", "x", "x", "x"]
+  - &b [*a, *a, *a, *a, *a, *a, *a, *a, *a, *a]
+  - &c [*b, *b, *b, *b, *b, *b, *b, *b, *b, *b]
+  - &d [*c, *c, *c, *c, *c, *c, *c, *c, *c, *c]
+  - &e [*d, *d, *d, *d, *d, *d, *d, *d, *d, *d]
+  - &f [*e, *e, *e, *e, *e, *e, *e, *e, *e, *e]
+`
+	if _, err := ImportClientProfiles(aliasBomb); err == nil || !strings.Contains(err.Error(), "aliases expand too far") {
+		t.Fatalf("expected alias bomb to fail with alias error, got %v", err)
+	}
+}
+
+func TestR2ObservatoryRejectsTrailingDotLocalhostNumericIPv4AndCGNAT(t *testing.T) {
+	for _, bad := range []string{
+		"http://localhost./admin",
+		"https://sub.localhost./check",
+		"http://2130706433/",
+		"http://0x7f.1/",
+		"http://0177.0.0.1/",
+		"http://0x7f000001./",
+		"http://0.1.2.3/",
+		"http://100.64.0.1/",
+		"http://100.127.255.254/",
+		"http://[::ffff:100.64.0.1]/",
+		"http://[::ffff:0.1.2.3]/",
+		"http://.../",
+	} {
+		if err := validatePublicObservatoryURL(bad, "GET"); err == nil {
+			t.Fatalf("validatePublicObservatoryURL unexpectedly accepted %q", bad)
+		}
+	}
+	for _, ok := range []string{
+		"https://connectivitycheck.gstatic.com/generate_204",
+		"https://1.1.1.1/generate_204",
+		"https://100.128.0.1/check",
+	} {
+		if err := validatePublicObservatoryURL(ok, "GET"); err != nil {
+			t.Fatalf("validatePublicObservatoryURL rejected valid public URL %q: %v", ok, err)
+		}
+	}
+}
+
+func TestR2TrojanWhitespaceSecurityDefaultsToTLS(t *testing.T) {
+	imported, err := ImportClientProfiles("trojan://secret@example.com:443?security=+#TrojanWS")
+	if err != nil || len(imported.Profiles) != 1 {
+		t.Fatalf("ImportClientProfiles trojan whitespace security failed: %+v (%v)", imported, err)
+	}
+	var cfg struct {
+		Outbounds []struct {
+			StreamSettings struct {
+				Security string `json:"security"`
+			} `json:"streamSettings"`
+		} `json:"outbounds"`
+	}
+	if err := json.Unmarshal(imported.Profiles[0].Config, &cfg); err != nil {
+		t.Fatal(err)
+	}
+	if len(cfg.Outbounds) != 1 || cfg.Outbounds[0].StreamSettings.Security != "tls" {
+		t.Fatalf("trojan ?security=+ got security %q, want tls", cfg.Outbounds[0].StreamSettings.Security)
+	}
+}

@@ -22,6 +22,7 @@ type clientPolicyOptions struct {
 	rejectSendThrough         bool
 	rejectReverse             bool
 	strictObservatoryWildcard bool
+	ignoreTopLevelInbounds    bool
 }
 
 const maxJSONNestingDepth = 128
@@ -323,6 +324,135 @@ func foldedString(obj map[string]any, want string) (string, bool) {
 	return text, ok
 }
 
+func isNonPublicIP(ip netip.Addr) bool {
+	ip = ip.Unmap()
+	if ip.Is4() {
+		b := ip.As4()
+		if b[0] == 0 { // 0.0.0.0/8 ("this network", RFC 1122)
+			return true
+		}
+		if b[0] == 100 && b[1] >= 64 && b[1] <= 127 { // 100.64.0.0/10 (CGNAT, RFC 6598)
+			return true
+		}
+		if b[0] >= 224 { // 224.0.0.0/4 multicast + 240.0.0.0/4 reserved + broadcast
+			return true
+		}
+		return ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsUnspecified() || ip.IsMulticast()
+	}
+	return ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsUnspecified() || ip.IsMulticast()
+}
+
+// parseWHATWGIPv4Number parses a single WHATWG URL / inet_aton IPv4 numeric part
+// (decimal, 0x-hex, or leading-0 octal). Returns (value, ok).
+func parseWHATWGIPv4Number(part string) (uint64, bool) {
+	if part == "" {
+		return 0, false
+	}
+	base := 10
+	digits := part
+	if strings.HasPrefix(part, "0x") || strings.HasPrefix(part, "0X") {
+		base = 16
+		digits = part[2:]
+		if digits == "" {
+			return 0, true // WHATWG treats bare "0x" as 0
+		}
+	} else if len(part) > 1 && part[0] == '0' {
+		base = 8
+		digits = part[1:]
+	}
+	var val uint64
+	for i := 0; i < len(digits); i++ {
+		c := digits[i]
+		var d uint64
+		switch {
+		case c >= '0' && c <= '9':
+			d = uint64(c - '0')
+		case base == 16 && c >= 'a' && c <= 'f':
+			d = uint64(c-'a') + 10
+		case base == 16 && c >= 'A' && c <= 'F':
+			d = uint64(c-'A') + 10
+		default:
+			return 0, false
+		}
+		if d >= uint64(base) {
+			return 0, false
+		}
+		if val > (math.MaxUint32-d)/uint64(base) {
+			return 0, false
+		}
+		val = val*uint64(base) + d
+	}
+	return val, true
+}
+
+// looksLikeNumericIPv4LastLabel reports whether the final label of a hostname triggers the
+// WHATWG URL IPv4 parser ("ends in a number" check: all ASCII digits, or 0x/0X hex prefix).
+func looksLikeNumericIPv4LastLabel(label string) bool {
+	if label == "" {
+		return false
+	}
+	if strings.HasPrefix(label, "0x") || strings.HasPrefix(label, "0X") {
+		for i := 2; i < len(label); i++ {
+			c := label[i]
+			if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')) {
+				return false
+			}
+		}
+		return true
+	}
+	for i := 0; i < len(label); i++ {
+		if label[i] < '0' || label[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+// parseWHATWGIPv4Host parses decimal/hex/octal/shorthand IPv4 hosts (e.g. 2130706433, 0x7f.1,
+// 0177.0.0.1) to match Rust url::Url normalization. Returns (addr, isIPv4Candidate, valid).
+func parseWHATWGIPv4Host(host string) (netip.Addr, bool, bool) {
+	parts := strings.Split(host, ".")
+	if len(parts) == 0 {
+		return netip.Addr{}, false, false
+	}
+	last := parts[len(parts)-1]
+	if !looksLikeNumericIPv4LastLabel(last) {
+		return netip.Addr{}, false, true
+	}
+	if len(parts) > 4 {
+		return netip.Addr{}, true, false
+	}
+	nums := make([]uint64, len(parts))
+	for i, part := range parts {
+		n, ok := parseWHATWGIPv4Number(part)
+		if !ok {
+			return netip.Addr{}, true, false
+		}
+		if i < len(parts)-1 && n > 255 {
+			return netip.Addr{}, true, false
+		}
+		nums[i] = n
+	}
+	shift := uint(8 * (5 - len(nums)))
+	if shift < 32 && nums[len(nums)-1] >= (uint64(1)<<shift) {
+		return netip.Addr{}, true, false
+	}
+	if shift == 32 && nums[len(nums)-1] > math.MaxUint32 {
+		return netip.Addr{}, true, false
+	}
+	var ipv4 uint32
+	for i := 0; i < len(nums)-1; i++ {
+		ipv4 |= uint32(nums[i]) << uint(8*(3-i))
+	}
+	ipv4 |= uint32(nums[len(nums)-1])
+	return netip.AddrFrom4([4]byte{
+		byte(ipv4 >> 24),
+		byte(ipv4 >> 16),
+		byte(ipv4 >> 8),
+		byte(ipv4),
+	}), true, true
+}
+
 func validatePublicObservatoryURL(raw string, method string) error {
 	if raw == "" {
 		return nil
@@ -336,15 +466,22 @@ func validatePublicObservatoryURL(raw string, method string) error {
 	}
 	scheme := strings.ToLower(u.Scheme)
 	host := strings.ToLower(u.Hostname())
-	if (scheme != "http" && scheme != "https") || host == "" {
+	trimmed := strings.TrimRight(host, ".")
+	if (scheme != "http" && scheme != "https") || trimmed == "" {
 		return fmt.Errorf("observatory URL must use http or https")
 	}
-	if host == "localhost" || strings.HasSuffix(host, ".localhost") {
+	if trimmed == "localhost" || strings.HasSuffix(trimmed, ".localhost") {
 		return fmt.Errorf("observatory URL cannot target localhost")
 	}
-	if ip, err := netip.ParseAddr(host); err == nil {
-		ip = ip.Unmap()
-		if ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsUnspecified() || ip.IsMulticast() {
+	if ip, err := netip.ParseAddr(trimmed); err == nil {
+		if isNonPublicIP(ip) {
+			return fmt.Errorf("observatory URL cannot target a non-public IP")
+		}
+	} else if ip, isNumeric, ok := parseWHATWGIPv4Host(trimmed); isNumeric {
+		if !ok {
+			return fmt.Errorf("invalid observatory URL host")
+		}
+		if isNonPublicIP(ip) {
 			return fmt.Errorf("observatory URL cannot target a non-public IP")
 		}
 	}
@@ -520,6 +657,11 @@ func validateClientPolicy(value any, field string, opts clientPolicyOptions) err
 			}
 			seen[folded] = true
 			if key == "remarks" && field == "" { // top-level display text, never an address
+				continue
+			}
+			if field == "" && opts.ignoreTopLevelInbounds && folded == "inbounds" {
+				// Provider inbounds (e.g. router-style tproxy listeners) are discarded and
+				// replaced with Elarni's own listeners during profile compilation.
 				continue
 			}
 			if field == "headers" {

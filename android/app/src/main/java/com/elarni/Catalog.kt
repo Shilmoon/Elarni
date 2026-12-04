@@ -684,10 +684,10 @@ class Catalog(val data: JSONObject, private val snapshot: Boolean = false) {
         if (canonical(config) != canonical(node.getJSONObject("config"))) node.put("config", config).put("configurationRevision", newId())
     }
     /** A profile with several outbounds has no share link; it is shared from its own page. */
-    // Nor do the protocols libXray share/generate_share.go writes no link for, such as WireGuard and HTTP. For a server
+    // Nor do the protocols libXray share/generate_share.go writes no link for, such as WireGuard. For a server
     // whose link would lose settings, the converter returns no link either, but its JSON, which [shareLinks] refuses.
     fun linkable(node: JSONObject) = node.string("format") == "telegram" || node.mapObject("config").objects("outbounds").singleOrNull()
-        ?.string("protocol") in setOf("vless", "vmess", "trojan", "shadowsocks", "socks", "hysteria", "tuic", "shadowquic")
+        ?.string("protocol") in setOf("vless", "vmess", "trojan", "shadowsocks", "socks", "http", "hysteria", "tuic", "shadowquic")
     /** Servers of a local group, which has no subscription link, as share links in group order. */
     fun shareLinks(ids: List<String>): JSONObject {
         if (ids.isEmpty()) throw AppFailure("invalid_input")

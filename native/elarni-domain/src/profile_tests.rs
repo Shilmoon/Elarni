@@ -5274,6 +5274,38 @@ fn r2_2_2_observatory_and_burst_observatory_policy_is_enforced() {
         ),
         (
             "observatory",
+            json!({"subjectSelector": ["proxy"], "probeURL": "http://localhost./admin", "probeInterval": "30s"}),
+        ),
+        (
+            "observatory",
+            json!({"subjectSelector": ["proxy"], "probeURL": "https://sub.localhost./check", "probeInterval": "30s"}),
+        ),
+        (
+            "observatory",
+            json!({"subjectSelector": ["proxy"], "probeURL": "http://2130706433/", "probeInterval": "30s"}),
+        ),
+        (
+            "observatory",
+            json!({"subjectSelector": ["proxy"], "probeURL": "http://0x7f.1/", "probeInterval": "30s"}),
+        ),
+        (
+            "observatory",
+            json!({"subjectSelector": ["proxy"], "probeURL": "http://0177.0.0.1/", "probeInterval": "30s"}),
+        ),
+        (
+            "observatory",
+            json!({"subjectSelector": ["proxy"], "probeURL": "http://0.1.2.3/", "probeInterval": "30s"}),
+        ),
+        (
+            "observatory",
+            json!({"subjectSelector": ["proxy"], "probeURL": "http://100.64.0.1/", "probeInterval": "30s"}),
+        ),
+        (
+            "observatory",
+            json!({"subjectSelector": ["proxy"], "probeURL": "http://[::ffff:100.64.0.1]/", "probeInterval": "30s"}),
+        ),
+        (
+            "observatory",
             json!({"subjectSelector": ["proxy"], "probeURL": "file:///etc/passwd", "probeInterval": "30s"}),
         ),
         (
