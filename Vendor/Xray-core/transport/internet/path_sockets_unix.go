@@ -58,15 +58,15 @@ type deadPeerOption struct {
 }
 
 func deadPeerOptions(saved *deadPeerSettings) []deadPeerOption {
-	interval := deadPeerIdle
+	idle, interval, count := deadPeerIdle, deadPeerIdle, deadPeerCount
 	if saved.kind == checkSameSource {
-		interval = deadPeerSameSourceInterval
+		idle, interval, count = deadPeerSameSourceIdle, deadPeerSameSourceInterval, deadPeerSameSourceCount
 	}
 	options := []deadPeerOption{
 		{unix.SOL_SOCKET, unix.SO_KEEPALIVE, 1, &saved.keepAlive},
-		{unix.IPPROTO_TCP, tcpKeepIdle, int(deadPeerIdle.Seconds()), &saved.idle},
+		{unix.IPPROTO_TCP, tcpKeepIdle, int(idle.Seconds()), &saved.idle},
 		{unix.IPPROTO_TCP, unix.TCP_KEEPINTVL, int(interval.Seconds()), &saved.interval},
-		{unix.IPPROTO_TCP, unix.TCP_KEEPCNT, deadPeerCount, &saved.count},
+		{unix.IPPROTO_TCP, unix.TCP_KEEPCNT, count, &saved.count},
 	}
 	// The same source's check never bounds retransmission: that would also end a live peer on a slow path.
 	if !deadPeerMonitored && saved.kind == checkMoved {

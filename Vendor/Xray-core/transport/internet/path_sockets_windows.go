@@ -45,15 +45,15 @@ type deadPeerOption struct {
 }
 
 func (saved *deadPeerSettings) keepAliveOptions() []deadPeerOption {
-	interval := deadPeerIdle
+	idle, interval, count := deadPeerIdle, deadPeerIdle, deadPeerCount
 	if saved.kind == checkSameSource {
-		interval = deadPeerSameSourceInterval
+		idle, interval, count = deadPeerSameSourceIdle, deadPeerSameSourceInterval, deadPeerSameSourceCount
 	}
 	return []deadPeerOption{
 		{windows.SOL_SOCKET, windows.SO_KEEPALIVE, 1, &saved.keepAlive},
-		{windows.IPPROTO_TCP, windows.TCP_KEEPIDLE, int32(deadPeerIdle.Seconds()), &saved.idle},
+		{windows.IPPROTO_TCP, windows.TCP_KEEPIDLE, int32(idle.Seconds()), &saved.idle},
 		{windows.IPPROTO_TCP, windows.TCP_KEEPINTVL, int32(interval.Seconds()), &saved.interval},
-		{windows.IPPROTO_TCP, windows.TCP_KEEPCNT, deadPeerCount, &saved.count},
+		{windows.IPPROTO_TCP, windows.TCP_KEEPCNT, int32(count), &saved.count},
 	}
 }
 
@@ -190,6 +190,14 @@ func newPeerWatch(fd uintptr, kind checkKind) peerWatch {
 // lossContinues: the check ends with its window; the system's own retransmission limit ends a sender the
 // check missed.
 func (*peerWatch) lossContinues() bool { return false }
+
+func (w *peerWatch) renew(fd uintptr, now time.Time) bool {
+	if !w.read {
+		return false
+	}
+	sample, ok := senderState(fd)
+	return ok && w.sender.renew(sample, now)
+}
 
 func (w *peerWatch) silent(fd uintptr, timeout time.Duration, now time.Time) bool {
 	if !w.read {

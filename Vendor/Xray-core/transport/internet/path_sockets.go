@@ -3,6 +3,7 @@ package internet
 import (
 	"context"
 	stdnet "net"
+	"net/netip"
 	"sync"
 	"sync/atomic"
 	"syscall"
@@ -19,15 +20,38 @@ import (
 // (45 s + 9 x 45 s) and one that sends waits out its retransmissions (about 15 min). A UDP flow carried by
 // such a socket (XUDP) stalls with it until the TUN's idle timer ends the flow.
 
+// socketTuple is the normalized 4-tuple of a tracked TCP socket for O(1) lookup in StreamRouteState.
+type socketTuple struct {
+	local  netip.AddrPort
+	remote netip.AddrPort
+}
+
+func makeSocketTuple(local, remote *stdnet.TCPAddr) (socketTuple, bool) {
+	if local == nil || remote == nil {
+		return socketTuple{}, false
+	}
+	l, lok := netip.AddrFromSlice(local.IP)
+	r, rok := netip.AddrFromSlice(remote.IP)
+	if !lok || !rok {
+		return socketTuple{}, false
+	}
+	return socketTuple{
+		local:  netip.AddrPortFrom(l.Unmap().WithZone(local.Zone), uint16(local.Port)),
+		remote: netip.AddrPortFrom(r.Unmap().WithZone(remote.Zone), uint16(remote.Port)),
+	}, true
+}
+
 // pathSocket is one TCP socket of the system dialer.
 type pathSocket struct {
-	conn    weak.Pointer[stdnet.TCPConn]
-	local   *stdnet.TCPAddr
-	remote  *stdnet.TCPAddr
-	bound   *stdnet.UDPAddr                                        // the dial's own source (sendThrough), or nil
-	control func(network, address string, c syscall.RawConn) error // the dial's, so a probe takes the same path
-	sockopt *SocketConfig                                          // with control: sockets sharing both share a probe
-	lost    func()                                                 // from the dial's context, see ContextWithPathLoss
+	conn     weak.Pointer[stdnet.TCPConn]
+	local    *stdnet.TCPAddr
+	remote   *stdnet.TCPAddr
+	tuple    socketTuple
+	hasTuple bool
+	bound    *stdnet.UDPAddr                                        // the dial's own source (sendThrough), or nil
+	control  func(network, address string, c syscall.RawConn) error // the dial's, so a probe takes the same path
+	sockopt  *SocketConfig                                          // with control: sockets sharing both share a probe
+	lost     func()                                                 // from the dial's context, see ContextWithPathLoss
 
 	check *deadPeerCheck // the dead-peer check that runs, or nil; under pathSockets
 }
@@ -66,6 +90,7 @@ const (
 var pathSockets struct {
 	sync.Mutex
 	all     map[*pathSocket]struct{}
+	byTuple map[socketTuple]*pathSocket
 	swept   int         // sockets left by the last sweep
 	sweeper *time.Timer // the next timed sweep while the set is not empty
 }
@@ -79,16 +104,21 @@ var pathGeneration atomic.Uint64
 // without also ending a live peer that keeps its window shut (Linux), the check reads the socket's TCP state
 // every deadPeerPoll instead (deadPeerMonitored).
 const (
-	deadPeerIdle  = 2 * time.Second
-	deadPeerCount = 3
-	deadPeerPoll  = time.Second
-	// The keepalive interval of checkSameSource: an idle receiver's dead peer ends after 2 + 3 x 1 s.
-	deadPeerSameSourceInterval = time.Second
+	deadPeerPoll = time.Second
 )
 
 var (
-	deadPeerTimeout = 6 * time.Second
-	deadPeerWindow  = 20 * time.Second
+	deadPeerIdle  = 2 * time.Second
+	deadPeerCount = 3
+	// Keepalive timings for checkSameSource: longer than checkMoved so an idle socket survives a
+	// brief stall (such as 3-8 s of Wi-Fi re-association after resume, where Linux probes at once
+	// if already idle past TCP_KEEPIDLE), while still ending an unanswered peer within deadPeerWindow
+	// (5 probes x 2 s = 10 s on an already-idle socket, up to 15 s on a freshly active one).
+	deadPeerSameSourceIdle     = 5 * time.Second
+	deadPeerSameSourceInterval = 2 * time.Second
+	deadPeerSameSourceCount    = 5
+	deadPeerTimeout            = 6 * time.Second
+	deadPeerWindow             = 20 * time.Second
 	// Closed sockets leave the set at a sweep: when the set doubled, and on this timer while it is not empty,
 	// so that the sessions their loss functions hold are let go also when no dial follows.
 	pathSweepInterval = 30 * time.Second
@@ -130,15 +160,20 @@ func trackPathSocket(ctx context.Context, conn stdnet.Conn, dialer *stdnet.Diale
 	if local == nil || remote == nil {
 		return
 	}
-	s := &pathSocket{conn: weak.Make(tcp), local: local, remote: remote, control: dialer.Control, sockopt: sockopt, lost: PathLossFromContext(ctx)}
+	tuple, hasTuple := makeSocketTuple(local, remote)
+	s := &pathSocket{conn: weak.Make(tcp), local: local, remote: remote, tuple: tuple, hasTuple: hasTuple, control: dialer.Control, sockopt: sockopt, lost: PathLossFromContext(ctx)}
 	if bound, ok := dialer.LocalAddr.(*stdnet.TCPAddr); ok && bound != nil {
 		s.bound = &stdnet.UDPAddr{IP: bound.IP, Zone: bound.Zone}
 	}
 	pathSockets.Lock()
 	if pathSockets.all == nil {
 		pathSockets.all = map[*pathSocket]struct{}{}
+		pathSockets.byTuple = map[socketTuple]*pathSocket{}
 	}
 	pathSockets.all[s] = struct{}{}
+	if s.hasTuple {
+		pathSockets.byTuple[s.tuple] = s
+	}
 	// A sweep each time the set doubled: a constant cost per socket.
 	if len(pathSockets.all) >= 2*pathSockets.swept+64 {
 		sweepLocked()
@@ -154,11 +189,18 @@ func trackPathSocket(ctx context.Context, conn stdnet.Conn, dialer *stdnet.Diale
 	}
 }
 
+func removePathSocketLocked(s *pathSocket) {
+	delete(pathSockets.all, s)
+	if s.hasTuple && pathSockets.byTuple[s.tuple] == s {
+		delete(pathSockets.byTuple, s.tuple)
+	}
+}
+
 // sweepLocked drops the closed sockets; under pathSockets.
 func sweepLocked() {
 	for other := range pathSockets.all {
 		if other.open() == nil {
-			delete(pathSockets.all, other)
+			removePathSocketLocked(other)
 		}
 	}
 	pathSockets.swept = len(pathSockets.all)
@@ -190,7 +232,7 @@ func (s *pathSocket) open() *stdnet.TCPConn {
 
 func (s *pathSocket) forget() {
 	pathSockets.Lock()
-	delete(pathSockets.all, s)
+	removePathSocketLocked(s)
 	pathSockets.Unlock()
 }
 
@@ -432,13 +474,17 @@ func (s *pathSocket) checkDeadPeer(conn *stdnet.TCPConn, kind checkKind) bool {
 	until := time.Now().Add(deadPeerWindow)
 	if check := s.check; check != nil {
 		if check.kind == kind {
-			// The path may have died only now, or come back since the last change: Elarni: the evidence starts
-			// afresh (sender sample, retransmission counts, loss episode), so that a poll that read the earlier
-			// path's loss does not end a sender that recovered. The saved settings stay the socket's own.
+			// Elarni: reset the evidence baseline only when the socket showed recovery (an ACK or
+			// no active loss); keeping the existing baseline while unacknowledged data remains
+			// stalled prevents repeated network changes (e.g. a flapping interface) from resetting
+			// the clock indefinitely. The saved settings stay the socket's own.
 			if raw, err := conn.SyscallConn(); err == nil {
-				raw.Control(func(fd uintptr) { check.watch = newPeerWatch(fd, kind) })
+				raw.Control(func(fd uintptr) {
+					if check.watch.renew(fd, time.Now()) {
+						check.generation++
+					}
+				})
 			}
-			check.generation++
 			check.until = until
 			return true
 		}
@@ -598,6 +644,17 @@ func newFreshEvidence(retransmits, probes uint8, since time.Time) freshEvidence 
 // the first one in it. The check goes on until the evidence is conclusive or an ACK ends the episode.
 func (e *freshEvidence) lossContinues() bool { return !e.acked && e.last > 0 }
 
+// renew resets the baseline on a same-kind check renewal only when an ACK arrived or no active
+// loss episode is ongoing; while unacknowledged retransmissions continue with no ACK, the baseline
+// is kept so flapping changes cannot postpone the dead-peer verdict forever.
+func (e *freshEvidence) renew(retransmits, probes uint8, sinceAck time.Duration, now time.Time) bool {
+	if e.acked || retransmits < e.last || retransmits < e.retransmits || (retransmits == 0 && probes == 0) || sinceAck < now.Sub(e.since) {
+		*e = newFreshEvidence(retransmits, probes, now)
+		return true
+	}
+	return false
+}
+
 func (e *freshEvidence) silent(retransmits, probes uint8, sinceAck, timeout time.Duration, now time.Time) bool {
 	// Only an ACK lowers the system's count.
 	if retransmits < e.last {
@@ -647,6 +704,18 @@ func newSenderEvidence(sample senderSample, at time.Time) senderEvidence {
 	return senderEvidence{last: sample, timeouts: sample.timeouts, retrans: sample.retrans, heard: at}
 }
 
+// renew resets the baseline only when the peer was heard or nothing is in flight; while unacknowledged
+// data remains stalled with no sign of the peer, the existing baseline is kept across flapping changes.
+func (e *senderEvidence) renew(now senderSample, at time.Time) bool {
+	heard := now.bytesIn != e.last.bytesIn || now.acked > e.last.acked || now.dupAcks != e.last.dupAcks
+	if heard || now.inFlight == 0 || e.last.inFlight == 0 {
+		*e = newSenderEvidence(now, at)
+		return true
+	}
+	e.last = now
+	return false
+}
+
 func (e *senderEvidence) stalled(now senderSample, timeout time.Duration, at time.Time) bool {
 	heard := now.bytesIn != e.last.bytesIn || now.acked > e.last.acked || now.dupAcks != e.last.dupAcks
 	e.last = now
@@ -680,19 +749,14 @@ func StreamRouteState(conn stdnet.Conn) func() RouteState {
 	unknown := func() RouteState { return RouteUnknown }
 	local, _ := conn.LocalAddr().(*stdnet.TCPAddr)
 	remote, _ := conn.RemoteAddr().(*stdnet.TCPAddr)
-	if local == nil || remote == nil {
+	tuple, ok := makeSocketTuple(local, remote)
+	if !ok {
 		return unknown
 	}
-	var found *pathSocket
 	pathSockets.Lock()
-	for s := range pathSockets.all {
-		if s.local.Port == local.Port && s.remote.Port == remote.Port && s.local.IP.Equal(local.IP) && s.remote.IP.Equal(remote.IP) && s.open() != nil {
-			found = s
-			break
-		}
-	}
+	found := pathSockets.byTuple[tuple]
 	pathSockets.Unlock()
-	if found == nil {
+	if found == nil || found.open() == nil {
 		return unknown
 	}
 	server := &stdnet.UDPAddr{IP: found.remote.IP, Port: found.remote.Port, Zone: found.remote.Zone}
