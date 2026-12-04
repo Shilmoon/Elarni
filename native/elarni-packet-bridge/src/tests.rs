@@ -333,28 +333,52 @@ fn wait_in_thread(bridge: *mut ElarniPacketBridge) -> JoinHandle<(ElarniPacketSt
     })
 }
 
+fn started_boxed_bridge(port: u16) -> Box<ElarniPacketBridge> {
+    let bridge = create_bridge(
+        ArgProxy {
+            addr: ([127, 0, 0, 1], port).into(),
+            credentials: None,
+        },
+        1500,
+        4,
+        4,
+        8,
+        1500,
+        UDP_TIMEOUT_SECONDS,
+    )
+    .expect("bridge creation failed");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while bridge_state(&bridge) == ElarniPacketState::Starting && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(1));
+    }
+    bridge
+}
+
 // A worker that ends on its own (here: cancelled without a stop call) must wake an idle reader at
 // once; otherwise the reader sleeps through its whole timeout and the exit goes unnoticed.
 #[test]
 fn worker_exit_wakes_an_idle_reader_without_a_stop_call() {
-    let bridge = started_bridge(10809);
-    // Raw pointers are not Send; the bridge outlives the thread that waits on it.
-    let address = bridge as usize;
-    let (checked, waiter_checked) = std::sync::mpsc::channel();
-    let waiting = thread::spawn(move || {
-        let bridge = unsafe { &*(address as *const ElarniPacketBridge) };
-        let started = Instant::now();
-        let status = wait_for_output(bridge, Duration::from_secs(10), || {
-            let _ = checked.send(());
+    let bridge = started_boxed_bridge(10809);
+    let (sleeping, waiter_sleeping) = std::sync::mpsc::channel();
+    let (status, waited) = thread::scope(|scope| {
+        let waiting = scope.spawn(|| {
+            let started = Instant::now();
+            let status = wait_for_output(&bridge, Duration::from_secs(10), || {
+                let _ = sleeping.send(());
+            });
+            (status, started.elapsed())
         });
-        (status, started.elapsed())
+        // The waiter signals once it found nothing on a running bridge, with the output lock held,
+        // and lets go of the lock only inside the condvar wait. The worker's wake takes that lock
+        // first, so it comes after the waiter sleeps: only the wake, not a late look at the state,
+        // ends the wait.
+        waiter_sleeping
+            .recv_timeout(Duration::from_secs(5))
+            .expect("the reader never went to sleep on the running bridge");
+        bridge.cancellation.cancel();
+        waiting.join().unwrap()
     });
-    // The waiter signals with the output lock held and lets go of it only inside the condvar
-    // wait; the worker's wake takes that lock first, so it cannot come before the waiter sleeps.
-    waiter_checked.recv().unwrap();
-    unsafe { (*bridge).cancellation.cancel() };
-    let (status, waited) = waiting.join().unwrap();
-    unsafe { elarni_packet_bridge_free(bridge) };
+    let _ = stop_bridge(&bridge);
     assert_eq!(status, ElarniPacketStatus::Stopped);
     assert!(
         waited < Duration::from_secs(5),

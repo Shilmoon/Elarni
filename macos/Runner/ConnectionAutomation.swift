@@ -102,7 +102,7 @@ enum ConnectionSupportSnapshot {
       "disconnecting", "reasserting", "reconnecting", "invalid", "failed", "unavailable"]
     var counters: [String: Any] = [:]
     for key in ["generation", "uptimeSeconds", "uplinkBytes", "downlinkBytes", "txBytes", "rxBytes",
-                "tcpConnections", "udpConnections", "memoryBytes", "metricsAvailable", "resourceRecoveryRequired"] {
+                "tcpConnections", "udpConnections", "memoryBytes", "metricsAvailable", "bridgeLost", "resourceRecoveryRequired"] {
       if let value = provider[key] as? NSNumber, value.doubleValue.isFinite { counters[key] = value }
     }
     if let source = provider["counters"] as? [String: Any] {
@@ -529,6 +529,14 @@ struct CoreRestartBudget: Equatable {
   /// leaks, but carries no traffic until a restart. The iPhone app reads it the same way.
   static func coreFailed(_ provider: [String: Any]) -> Bool {
     ["protectedFailure", "quarantinedFailClosed"].contains(provider["state"] as? String ?? "")
+      || provider["bridgeLost"] as? Bool == true
       || provider["resourceRecoveryRequired"] as? Bool == true
+  }
+
+  /// The provider's packet bridge stopped on its own and cleanup was not quarantined: a live core
+  /// switch cannot replace the bridge, so only stopping and starting the provider recovers it.
+  static func bridgeLost(_ provider: [String: Any]) -> Bool {
+    provider["state"] as? String != "quarantinedFailClosed"
+      && provider["bridgeLost"] as? Bool == true
   }
 }

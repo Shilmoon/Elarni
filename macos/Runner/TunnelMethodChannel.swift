@@ -51,6 +51,9 @@ final class TunnelMethodChannel {
   // Restarts of a core that stopped by itself while recovery is off (restartStoppedCore).
   var coreRestarts = CoreRestartBudget()
   var coreRestartWork: Task<Void, Never>?
+  // Full provider restarts after a lost packet bridge (restartLostBridge), with recovery on or off.
+  var bridgeRestarts = CoreRestartBudget()
+  var bridgeRestartWork: Task<Void, Never>?
   private var maintenanceTimer: Task<Void, Never>?
   private var maintenanceWork: Task<Void, Never>?
   private var maintenanceNow: () -> Date = Date.init
@@ -624,7 +627,11 @@ final class TunnelMethodChannel {
                 // says reasserting, as during a server switch; the provider tells the two apart.
                 if state == "reasserting", let metrics, CoreRestartBudget.coreFailed(metrics) {
                   state = "failed"
-                  self.restartStoppedCore(selected)
+                  if CoreRestartBudget.bridgeLost(metrics) {
+                    self.restartLostBridge(selected)
+                  } else {
+                    self.restartStoppedCore(selected)
+                  }
                 }
               }
               // A successful preferences read with no Elarni profile is a
@@ -721,7 +728,7 @@ final class TunnelMethodChannel {
           result(FlutterError(code: "unencrypted_server", message: "This server has no encryption: no TLS, REALITY or VLESS encryption. Elarni accepts such a server only on a private network.", details: nil))
         } catch SubscriptionError.invalidFeed {
           result(FlutterError(code: "invalid_profile", message: "The input is not a valid client profile or subscription.", details: nil))
-        } catch RunnerTunnelError.invalidState {
+        } catch RunnerTunnelError.invalidState, RunnerTunnelError.bridgeLost {
           result(Self.flutterError("connection_failed"))
         } catch RunnerTunnelError.notPrepared {
           result(Self.flutterError("native_unavailable"))
@@ -1375,7 +1382,10 @@ final class TunnelMethodChannel {
       try store.rollbackPublication()
       if !Task.isCancelled, stoppedIntent { try commands.persist(.connected) }
       if !Task.isCancelled, active, applied || stopped, let selected, let previousPlan {
-        if !stopped { try await switchProvider(plan: previousPlan, selected: selected) }
+        if !stopped {
+          do { try await switchProvider(plan: previousPlan, selected: selected) }
+          catch RunnerTunnelError.bridgeLost { try await fullRestartProvider(selected, plan: previousPlan) }
+        }
         try await persistPlan(previousPlan)
         if stopped { try await connect(); try await waitForConnected() }
       }
@@ -1435,7 +1445,8 @@ final class TunnelMethodChannel {
     var activated = false
     do {
       if let selected {
-        try await switchProvider(plan: plan, selected: selected)
+        do { try await switchProvider(plan: plan, selected: selected) }
+        catch RunnerTunnelError.bridgeLost { try await fullRestartProvider(selected, plan: plan) }
         activated = true
         if let health { _ = try await activeHealth(health) }
       }
@@ -1444,7 +1455,8 @@ final class TunnelMethodChannel {
     } catch {
       if activated, !Task.isCancelled, let selected, let previous {
         do {
-          try await switchProvider(plan: previous, selected: selected)
+          do { try await switchProvider(plan: previous, selected: selected) }
+          catch RunnerTunnelError.bridgeLost { try await fullRestartProvider(selected, plan: previous) }
           try await persistPlan(previous)
         } catch { throw RunnerTunnelError.nodeSwitchRestoreFailed }
       }
@@ -1659,6 +1671,7 @@ enum RunnerTunnelError: Error {
   /// in the order of the app list.
   case perAppTargetChained([String])
   case invalidState
+  case bridgeLost
   case notPrepared
   case nodeSwitchFailedRestored
   case nodeSwitchRestoreFailed

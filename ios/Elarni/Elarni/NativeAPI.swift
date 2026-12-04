@@ -57,7 +57,7 @@ struct IOSProbeFailure: LocalizedError {
 
 enum IOSAppError: LocalizedError, Equatable {
   case nativeFailure, noSelection, invalidSettings, unsupportedProcessRouting, unavailableSimulator
-  case providerUnavailable, switchFailed, switchRestoreFailed, operationTimedOut, invalidFile, busy
+  case providerUnavailable, bridgeLost, switchFailed, switchRestoreFailed, operationTimedOut, invalidFile, busy
   case invalidRecovery, notificationPermission, cleanupFailed, serverUnresolvable, recordingEmpty, recordingFailed
   /// A failed download whose text names the provider.
   case refreshFailed(String)
@@ -69,6 +69,7 @@ enum IOSAppError: LocalizedError, Equatable {
     case .unsupportedProcessRouting: String(localized: "This profile contains desktop process rules. Remove those rules or use domain and IP routing on iPhone.")
     case .unavailableSimulator: String(localized: "VPN connections require a signed app on your iPhone. Import, routing, and settings are available in Simulator.")
     case .providerUnavailable: String(localized: "The VPN extension did not report its state. Refresh status or disconnect and try again.")
+    case .bridgeLost: String(localized: "The VPN packet bridge stopped. Disconnect and reconnect to restore the connection.")
     case .switchFailed: String(localized: "The new server could not connect. The previous connection was retained.")
     case .switchRestoreFailed: String(localized: "The connection could not be restored. Disconnect before trying again.")
     case .operationTimedOut: String(localized: "The operation timed out. Refresh status before retrying.")

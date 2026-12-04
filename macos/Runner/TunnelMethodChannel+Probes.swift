@@ -92,8 +92,9 @@ extension TunnelMethodChannel {
         try requireContext()
         diagnostic.generation = before["generation"] as? UInt64
         diagnostic.outcomes[.providerBridge] = .failed
-        guard before["state"] as? String != "quarantinedFailClosed",
-              before["resourceRecoveryRequired"] as? Bool != true else { throw AutomationFailure.quarantine }
+        guard before["state"] as? String != "quarantinedFailClosed" else { throw AutomationFailure.quarantine }
+        if CoreRestartBudget.bridgeLost(before) { throw AutomationFailure.providerFailure }
+        guard before["resourceRecoveryRequired"] as? Bool != true else { throw AutomationFailure.quarantine }
         guard before["state"] as? String == "connected",
               before["configurationDigest"] as? String == Data(SHA256.hash(data: plan)).base64EncodedString(),
               let generation = before["generation"] as? UInt64,
@@ -122,6 +123,7 @@ extension TunnelMethodChannel {
           guard after["instanceID"] as? String == instance,
                 after["generation"] as? UInt64 == generation,
                 after["state"] as? String == "connected",
+                after["bridgeLost"] as? Bool != true,
                 after["resourceRecoveryRequired"] as? Bool != true,
                 after["configurationDigest"] as? String == before["configurationDigest"] as? String else {
             throw AutomationFailure.staleContext

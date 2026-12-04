@@ -41,9 +41,12 @@ extension TunnelMethodChannel {
     // A core that stopped by itself leaves the provider reasserting behind its routes; Connect
     // starts it again, live where it can, else by stopping and starting the provider.
     if selected.connection.status == .reasserting,
-       CoreRestartBudget.coreFailed((try? await runtimeMetrics()) ?? [:]),
-       try await !restartFailedCore(selected) {
-      try await stopForRestart(selected)
+       let metrics = try? await runtimeMetrics(),
+       CoreRestartBudget.coreFailed(metrics) {
+      let needsFullRestart: Bool
+      if CoreRestartBudget.bridgeLost(metrics) { needsFullRestart = true }
+      else { needsFullRestart = try await !restartFailedCore(selected) }
+      if needsFullRestart { try await stopForRestart(selected) }
     }
     if [.connected, .connecting, .reasserting].contains(selected.connection.status) {
       try await setOnDemand(selected,
@@ -285,7 +288,7 @@ extension TunnelMethodChannel {
       // Any other manual choice switches directly; the caller then makes it the primary.
       if automationConfiguration.enabled, automationConfiguration.policy != .fixed,
          automationConfiguration.nodeIDs.contains(id) {
-        try await replaceAutomatically(automationContext(nodeID: id))
+        try await replaceAutomatically(automationContext(nodeID: id), automatic: false)
         automation.switched(now: automationNow())
         automation.healthy(now: automationNow(), jitter: automationJitter())
         return ["state": "connected", "subscriptions": store.snapshot()]
@@ -300,8 +303,14 @@ extension TunnelMethodChannel {
       let candidate = try makePlan(secretRef: requestedRef, routingRevision: revision)
       try store.beginSelectionPublication()
       var activated = false
+      var restartedProvider = false
       do {
-        try await switchProvider(plan: candidate, selected: selected)
+        do {
+          try await switchProvider(plan: candidate, selected: selected)
+        } catch RunnerTunnelError.bridgeLost {
+          restartedProvider = true
+          try await fullRestartProvider(selected, plan: candidate)
+        }
         activated = true
         try Task.checkCancellation()
         try await persistPlan(candidate)
@@ -313,13 +322,21 @@ extension TunnelMethodChannel {
         // provider/OS plan. Stop owns the next transition after cancellation.
         try store.rollbackPublication(recoveringAfterInterruption: true)
         try Task.checkCancellation()
-        guard activated else {
+        guard activated || restartedProvider else {
           // The previous plan is still running and saved, so nothing is left to reconcile.
           if Self.keptPreviousPlan(error) { try store.finishRuntimeReconciliation() }
           throw error
         }
         do {
-          try await switchProvider(plan: previousPlan, selected: selected)
+          let current = try await loadManager()
+          if current.connection.status == .disconnected {
+            try await persistPlan(previousPlan)
+            try await connect()
+            try await waitForConnected()
+          } else {
+            do { try await switchProvider(plan: previousPlan, selected: current) }
+            catch RunnerTunnelError.bridgeLost { try await fullRestartProvider(current, plan: previousPlan) }
+          }
           try Task.checkCancellation()
           try await persistPlan(previousPlan)
           try store.finishRuntimeReconciliation()
@@ -424,7 +441,11 @@ extension TunnelMethodChannel {
     switch response["code"] {
     case "switched" where response["digest"] == digest: return
     case "unchanged" where refreshOnly && response["digest"] == digest: return
-    case "quarantined": throw AutomationFailure.quarantine
+    case "quarantined":
+      if let metrics = try? await runtimeMetrics(), CoreRestartBudget.bridgeLost(metrics) {
+        throw RunnerTunnelError.bridgeLost
+      }
+      throw AutomationFailure.quarantine
     case "missing_credentials": throw AutomationFailure.missingCredentials
     case "invalid_configuration": throw AutomationFailure.invalidConfiguration
     case "resolution_failed": throw AutomationFailure.indeterminate
@@ -582,6 +603,15 @@ extension TunnelMethodChannel {
   func stopForRestart(_ selected: NETunnelProviderManager) async throws {
     try await setOnDemand(selected, enabled: false)
     try await disconnectAndWait()
+  }
+  /// Stops and starts the provider again (with `plan`, if given, else its saved plan) so a new
+  /// generation creates a fresh packet bridge.
+  @MainActor
+  func fullRestartProvider(_ selected: NETunnelProviderManager, plan: Data? = nil) async throws {
+    try await stopForRestart(selected)
+    if let plan { try await persistPlan(plan) }
+    try await connect()
+    try await waitForConnected()
   }
   @MainActor
   func waitForConnected() async throws {

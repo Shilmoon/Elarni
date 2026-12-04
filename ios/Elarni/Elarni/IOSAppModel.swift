@@ -55,6 +55,8 @@ final class IOSAppModel {
   @ObservationIgnored private var probeTask: Task<Void, Never>?
   @ObservationIgnored private var foreground = false
   @ObservationIgnored private var recovery = AutomationPolicy()
+  // Full provider restarts after a lost packet bridge: at most twice in ten minutes, recovery on or off.
+  @ObservationIgnored var bridgeRestarts = CoreRestartBudget()
   @ObservationIgnored private let pathMonitor = NWPathMonitor()
   @ObservationIgnored private var reminderSnapshot: String?
   @ObservationIgnored private var isolation: String?
@@ -236,6 +238,7 @@ final class IOSAppModel {
     adoptUntrustedWiFiConnection()
     noteUnexpectedDisconnect()
     guard !busy, let store else { return }
+    await restartLostBridgeIfNeeded()
     for id in store.dueSubscriptions() {
       guard foreground, !Task.isCancelled else { return }
       _ = await perform(automatic: true, reportError: false) {
@@ -1244,6 +1247,7 @@ final class IOSAppModel {
       let digest = Data(SHA256.hash(data: plan)).base64EncodedString()
       guard before["state"] as? String == "connected", before["configurationDigest"] as? String == digest,
             let instance = before["instanceID"] as? String, let generation = before["generation"] as? UInt64,
+            before["bridgeLost"] as? Bool != true,
             before["resourceRecoveryRequired"] as? Bool != true else { throw AutomationFailure.providerFailure }
       payload["packetPath"] = true
       let outcome: Result<[String: Any], Error>
@@ -1252,6 +1256,7 @@ final class IOSAppModel {
       try await vpn.refreshProvider()
       guard vpn.connected, vpn.provider["state"] as? String == "connected", vpn.provider["instanceID"] as? String == instance,
             vpn.provider["generation"] as? UInt64 == generation, vpn.provider["configurationDigest"] as? String == digest,
+            vpn.provider["bridgeLost"] as? Bool != true,
             vpn.provider["resourceRecoveryRequired"] as? Bool != true, vpn.savedPlan == savedPlan else { throw AutomationFailure.staleContext }
       return try outcome.get()
     } else {
@@ -1425,14 +1430,16 @@ final class IOSAppModel {
     return chosen
   }
 
-  private func replaceAutomatically(_ node: ServerNode) async throws {
+  func replaceAutomatically(_ node: ServerNode) async throws {
     try await changingTunnel { [self] in
       let store = try catalog()
       let plan = try await makePlan(nodeID: node.id)
       guard let previous = vpn.savedPlan else { throw IOSAppError.providerUnavailable }
       try store.beginSelectionPublication()
       do {
-        try await vpn.replacePlan(plan, settings: settings)
+        try await vpn.replacePlan(plan, settings: settings, allowBridgeRestart: {
+          self.bridgeRestarts.take(now: ProcessInfo.processInfo.systemUptime)
+        })
         try await activeHealth(node, expectedPlan: plan)
         // The server failover is about to keep must pass transfers too; one that stalls is skipped with the 60 s cooldown.
         if !AutomationConfiguration.transferTargets.isEmpty, try await transferCheck(node, expectedPlan: plan) == "stalled" {
@@ -1447,12 +1454,46 @@ final class IOSAppModel {
       } catch {
         try store.rollbackPublication(recoveringAfterInterruption: true)
         try Task.checkCancellation() // Stop owns cleanup; never reconnect after it.
+        if case IOSAppError.bridgeLost = error {
+          // Bridge-restart budget was spent before persist ran; saved plan is still `previous`.
+          try store.finishRuntimeReconciliation()
+          throw AutomationFailure.providerFailure
+        }
+        if error as? AutomationFailure == .quarantine { throw error }
         do {
-          try await vpn.replacePlan(previous, settings: settings)
+          try await vpn.replacePlan(previous, settings: settings, allowBridgeRestart: {
+            self.bridgeRestarts.take(now: ProcessInfo.processInfo.systemUptime)
+          })
           try await vpn.persist(previous, settings: settings, allowOnDemand: commands.intent == .connected)
           try store.finishRuntimeReconciliation()
         } catch { throw IOSAppError.switchRestoreFailed }
         throw error
+      }
+    }
+  }
+
+  /// Restarts the provider in full after its packet bridge stopped on its own, at most twice in ten
+  /// minutes (CoreRestartBudget), with recovery on or off.
+  func restartLostBridgeIfNeeded(requireForeground: Bool = true) async {
+    let now = ProcessInfo.processInfo.systemUptime
+    guard loaded, !requireForeground || foreground, commands.intent == .connected, !busy,
+          let store, !store.runtimeReconciliationRequired,
+          vpn.bridgeLost, bridgeRestarts.allows(now: now) else { return }
+    _ = await perform(automatic: true, reportError: false) {
+      try? await self.vpn.refreshProvider()
+      guard self.commands.intent == .connected,
+            let store = self.store, !store.runtimeReconciliationRequired,
+            self.vpn.bridgeLost,
+            let nodeID = store.selectedNodeID(),
+            self.bridgeRestarts.take(now: ProcessInfo.processInfo.systemUptime) else { return }
+      try await self.changingTunnel { [self] in
+        let plan = try await makePlan(nodeID: nodeID)
+        if vpn.active { try await vpn.disconnect() }
+        try Task.checkCancellation()
+        try await vpn.connect(plan, settings: settings)
+      }
+      if self.preferences.automation.enabled {
+        self.recoveryStatus = String(localized: "Recovered")
       }
     }
   }
@@ -1480,6 +1521,9 @@ final class IOSAppModel {
     if recovery.episode.exhausted && recovery.rearmUnattended(now: now, intent: true) { try? saveEpisode() }
     guard !recovery.episode.exhausted else { recoveryStatus = String(localized: "Retry limit reached. Tap Connect to retry."); return }
     // A failed provider reports reasserting until it is restarted; treat it as down.
+    // Unconfirmed cleanup quarantine requires user action; a lost bridge uses its own bounded
+    // restart budget (restartLostBridgeIfNeeded) rather than burning recovery's episode.
+    guard vpn.provider["state"] as? String != "quarantinedFailClosed", !vpn.bridgeLost else { return }
     let failed = vpn.failed
     guard failed || ![.connecting, .disconnecting, .reasserting].contains(vpn.status) else { return }
     if (!vpn.connected || failed) && recovery.retryAt == nil { _ = recovery.scheduleRetry(now: now, jitter: Double.random(in: -1...1)); try? saveEpisode() }
@@ -1589,7 +1633,7 @@ final class IOSAppModel {
     case IOSAppError.cleanupFailed: "disconnect_unconfirmed"
     case IOSAppError.invalidRecovery: "invalid_recovery"
     case IOSAppError.nativeFailure, IOSAppError.invalidSettings, IOSAppError.unsupportedProcessRouting: "invalid_configuration"
-    case IOSAppError.switchFailed, IOSAppError.switchRestoreFailed, IOSAppError.serverUnresolvable: "connection_failed"
+    case IOSAppError.bridgeLost, IOSAppError.switchFailed, IOSAppError.switchRestoreFailed, IOSAppError.serverUnresolvable: "connection_failed"
     case AutomationFailure.unsupportedPolicy: "unsupported_policy"
     default: "operation_failed"
     }
