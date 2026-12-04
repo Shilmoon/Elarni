@@ -217,21 +217,12 @@ struct RoutingEditor: View {
     }
   }
 
-  private static let sitePrefixes: Set<String> = ["geosite", "ext", "ext-site", "ext-domain", "regexp", "domain", "full", "keyword", "dotless"]
-
-  /// A site rule without a prefix: it matches any name that contains it.
-  private func plain(_ rule: String, _ view: RuleView?) -> Bool {
-    guard let view, view.field == "sites" else { return false }
-    guard let colon = rule.firstIndex(of: ":") else { return true }
-    return !Self.sitePrefixes.contains(rule[..<colon].lowercased())
-  }
-
   private func chips(_ action: RuleAction) -> (named: [RuleChip], singles: [RuleChip]) {
     var named: [RuleChip] = [], singles: [RuleChip] = []
     for rule in draft.rules(action) {
       let view = labels[rule]
-      let isPlain = plain(rule, view)
-      let chip = RuleChip(rule: rule, name: view.map { RoutingWords.label($0.label) } ?? rule,
+      let isPlain = view?.plain == true
+      let chip = RuleChip(rule: rule, name: view.map { RoutingWords.label($0) } ?? rule,
                           detail: isPlain ? String(localized: "contains") : RoutingWords.size(view?.list), overlap: overview?.overlap(action, rule))
       if view?.list == nil && chip.detail == nil { singles.append(chip) } else { named.append(chip) }
     }

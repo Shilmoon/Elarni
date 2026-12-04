@@ -19,11 +19,12 @@ class RoutingPathTest {
           {"action": "direct", "rules": [
             {"text": "domain:ru", "field": "sites", "label": {"kind": "tld", "value": "ru"}, "list": null, "inverted": false},
             {"text": "geoip:ru", "field": "ips", "label": {"kind": "country", "value": "RU"}, "list": {"kind": "networks", "code": "ru", "count": 3}, "inverted": false},
-            {"text": "geoip:!cn", "field": "ips", "label": {"kind": "list", "value": "!cn"}, "list": {"kind": "networks", "code": "cn", "count": 1}, "inverted": true}]},
+            {"text": "geoip:!cn", "field": "ips", "label": {"kind": "country", "value": "CN"}, "list": {"kind": "networks", "code": "cn", "count": 1}, "inverted": true, "plain": false}]},
           {"action": "proxy", "rules": [
-            {"text": "geosite:youtube", "field": "sites", "label": {"kind": "brand", "value": "YouTube"}, "list": {"kind": "sites", "code": "youtube", "count": 26}, "inverted": false},
-            {"text": "geosite:telegram", "field": "sites", "label": {"kind": "brand", "value": "Telegram"}, "list": {"kind": "sites", "code": "telegram", "count": 26}, "inverted": false},
-            {"text": "full:www.google.cn", "field": "sites", "label": {"kind": "site", "value": "www.google.cn"}, "list": null, "inverted": false}]}
+            {"text": "geosite:youtube", "field": "sites", "label": {"kind": "brand", "value": "YouTube"}, "list": {"kind": "sites", "code": "youtube", "count": 26}, "inverted": false, "plain": false},
+            {"text": "geosite:telegram", "field": "sites", "label": {"kind": "brand", "value": "Telegram"}, "list": {"kind": "sites", "code": "telegram", "count": 26}, "inverted": false, "plain": false},
+            {"text": "full:www.google.cn", "field": "sites", "label": {"kind": "site", "value": "www.google.cn"}, "list": null, "inverted": false, "plain": false},
+            {"text": "DOMAIN:example.com", "field": "sites", "label": {"kind": "raw", "value": "DOMAIN:example.com"}, "list": null, "inverted": false, "plain": true}]}
         ],
         "managed": [{"action": "block", "url": "https://lists.example/ads.txt"}],
         "proxyFallback": true,
@@ -52,13 +53,16 @@ class RoutingPathTest {
         val country = overview.groups[1].rules[1]
         assertEquals("ips", country.field); assertEquals(PathLabel("country", "RU"), country.label); assertEquals("networks", country.listKind); assertEquals(3, country.count)
         assertTrue(overview.groups[1].rules[2].inverted)
+        assertEquals(PathLabel("country", "CN"), overview.groups[1].rules[2].label)
+        assertTrue(overview.groups[2].rules[3].plain)
+        assertFalse(overview.groups[2].rules[2].plain)
         val tld = overview.groups[1].rules[0]
         assertNull("A rule that names no list has no kind", tld.listKind); assertNull(tld.count)
         assertEquals(listOf(PathList(PathAction.Block, "https://lists.example/ads.txt")), overview.managed)
         assertTrue(overview.proxyFallback)
         assertEquals("IPIfNonMatch", overview.networkNote)
-        // Seven rules and one downloaded list.
-        assertEquals(8, overview.ruleCount)
+        // Eight rules and one downloaded list.
+        assertEquals(9, overview.ruleCount)
         assertEquals(listOf(PathResolver("DoH", "cloudflare-dns.com", PathAction.Proxy, "remote"), PathResolver("DoU", "77.88.8.8", null, "domestic")), overview.dns.resolvers)
         val second = requireNotNull(overview.dns.second)
         assertEquals("sites", second.answers)
@@ -100,7 +104,7 @@ class RoutingPathTest {
         assertEquals(Result.success<PathOverview?>(null), RoutingExplain.cached(request))
         val other = RoutingExplain.overviewRequest("{}", JSONObject(), false)
         assertNull(RoutingExplain.cached(other))
-        assertEquals(8, RoutingExplain.overview(other) { JSONObject(overviewJson) }?.ruleCount)
+        assertEquals(9, RoutingExplain.overview(other) { JSONObject(overviewJson) }?.ruleCount)
         assertNull("A refused check is no answer", RoutingExplain.check(RoutingExplain.checkRequest(null, JSONObject(), "x", null)) { throw AppFailure("invalid_input") })
     }
 
@@ -116,6 +120,10 @@ class RoutingPathTest {
         assertEquals("192.168.1.10", outside.address); assertTrue(outside.outsideVpn); assertNull(outside.action); assertFalse(outside.uncertain)
         val none = RoutingExplain.check(JSONObject("""{"target": null, "outsideVpn": false, "action": null, "hit": null, "alsoMatch": [], "unchecked": [], "note": null}"""))
         assertFalse(none.valid)
+        val extIp = RoutingExplain.meaning(JSONObject("""{"form": "extFile", "file": "custom.dat", "kind": "networks"}"""))
+        assertTrue(extIp.network)
+        val extSite = RoutingExplain.meaning(JSONObject("""{"form": "extFile", "file": "custom.dat", "kind": "sites"}"""))
+        assertFalse(extSite.network)
     }
 
     @Test fun requestsCarryTheProfileFilesAndRoutesTheLibraryReads() {

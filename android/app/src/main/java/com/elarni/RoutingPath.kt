@@ -24,7 +24,7 @@ data class PathLabel(val kind: String, val value: String)
 
 /** A rule as a group shows it: [listKind] ("sites" or "networks") and [count] when it names a list, the count only
  *  when its file is read. */
-data class PathRule(val text: String, val field: String, val label: PathLabel, val listKind: String?, val count: Int?, val inverted: Boolean)
+data class PathRule(val text: String, val field: String, val label: PathLabel, val listKind: String?, val count: Int?, val inverted: Boolean, val plain: Boolean = false)
 data class PathGroup(val action: PathAction, val rules: List<PathRule>)
 /** A downloaded list and where its sites go. */
 data class PathList(val action: PathAction, val url: String)
@@ -64,7 +64,7 @@ data class PathCheck(val name: String?, val address: String?, val outsideVpn: Bo
 data class PathMeaning(val form: String, val value: String, val kind: String? = null, val inverted: Boolean = false, val state: String? = null,
     val count: Int? = null, val examples: List<String> = emptyList(), val valid: Boolean? = null, val matchMode: String? = null, val suggestion: String? = null) {
     /** Whether the rule goes into a group's network rules: a network list, an address or a network, or one outside them. */
-    val network get() = form in setOf("notNetwork", "network", "address") || form == "list" && kind == "networks"
+    val network get() = form in setOf("notNetwork", "network", "address") || form in setOf("list", "extFile") && kind == "networks"
     /** An address or a network the compiler refuses. */
     val invalidAddress get() = valid == false
 }
@@ -82,7 +82,7 @@ object RoutingExplain {
         val label = value.getJSONObject("label")
         val list = value.optJSONObject("list")
         return PathRule(value.getString("text"), value.getString("field"), PathLabel(label.getString("kind"), label.text("value").orEmpty()),
-            list?.getString("kind"), list?.takeUnless { it.isNull("count") }?.getInt("count"), value.optBoolean("inverted"))
+            list?.getString("kind"), list?.takeUnless { it.isNull("count") }?.getInt("count"), value.optBoolean("inverted"), value.optBoolean("plain"))
     }
     private fun JSONArray?.rules() = this?.objects()?.map(::rule) ?: emptyList()
 

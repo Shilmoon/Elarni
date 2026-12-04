@@ -227,6 +227,10 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
 
 ### Fixed
 
+- Routing explain (`elarni-domain`, iOS, Android): inverted `geoip:` rules (`!geoip:ru`, `geoip:!ru`)
+  now label the underlying country or list as "Not <name>" instead of raw text, `routingCheck`
+  strips a trailing IDNA full stop (`。`, `．`, `｡`), `routingDescribe` reports `kind` on `ext:` /
+  `ext-ip:` rules, and `routingOverview` reports `plain` using Xray's case-sensitive prefixes.
 - iOS: automatic recovery now builds the replacement plan first and recovers a kill-switch-protected
   tunnel (`Include all networks`) via live in-provider switch instead of disconnecting and dropping
   On Demand, while keeping full restart recovery for wedged providers when the kill switch is off.

@@ -302,6 +302,12 @@ fn names_and_site_rules_compare_in_the_wire_form_as_the_core_does() {
         name("xn--bcher-kva.example")
     );
     assert_eq!(check_target("münchen.de."), name("xn--mnchen-3ya.de"));
+    assert_eq!(check_target("example.com。"), name("example.com"));
+    assert_eq!(check_target("example.com．"), name("example.com"));
+    assert_eq!(check_target("example.com｡"), name("example.com"));
+    assert_eq!(check_target("пример.рф。"), name("xn--e1afmkfd.xn--p1ai"));
+    assert_eq!(check_target("。"), None);
+    assert_eq!(check_target("example.com.."), name("example.com."));
     assert_eq!(
         check_target("他们为什么不说中文.example"),
         name("xn--ihqwcrb4cv8a8dqg056pqjye.example")
@@ -1001,6 +1007,29 @@ fn rule_labels_follow_the_rules_form() {
         rule_label("GEOSITE:youtube"),
         RuleLabel::Raw("GEOSITE:youtube".to_owned())
     );
+    assert_eq!(rule_label("!geoip:ru"), RuleLabel::Country("RU".to_owned()));
+    assert_eq!(rule_label("geoip:!ru"), RuleLabel::Country("RU".to_owned()));
+    assert_eq!(
+        rule_label("!geoip:!ru"),
+        RuleLabel::Country("RU".to_owned())
+    );
+    assert_eq!(
+        rule_label("geoip:!private"),
+        RuleLabel::Private("private".to_owned())
+    );
+    assert_eq!(
+        rule_label("!geoip:cloudflare"),
+        RuleLabel::Brand("Cloudflare".to_owned())
+    );
+    assert_eq!(
+        rule_label("geoip:!custom"),
+        RuleLabel::List("custom".to_owned())
+    );
+    assert_eq!(
+        rule_label("!geosite:youtube"),
+        RuleLabel::Raw("!geosite:youtube".to_owned())
+    );
+    assert_eq!(rule_label("geoip:!"), RuleLabel::Raw("geoip:!".to_owned()));
 }
 
 #[test]
@@ -1292,12 +1321,21 @@ fn a_typed_rule_is_explained_then_added_where_it_belongs() {
             "ext:custom.dat:ru",
             RuleMeaning::ExtFile {
                 file: "custom.dat".to_owned(),
+                kind: ListKind::Sites,
             },
         ),
         (
             "!ext:custom.dat:ru",
             RuleMeaning::ExtFile {
                 file: "custom.dat".to_owned(),
+                kind: ListKind::Networks,
+            },
+        ),
+        (
+            "ext-ip:custom.dat:ru",
+            RuleMeaning::ExtFile {
+                file: "custom.dat".to_owned(),
+                kind: ListKind::Networks,
             },
         ),
         // A list prefix without a code names no list: no suggestion either.
@@ -1524,6 +1562,7 @@ fn ffi_routing_overview_reports_groups_dns_and_overlaps() {
             "label": {"kind": "list", "value": "google@cn"},
             "list": {"kind": "sites", "code": "google", "count": 2},
             "inverted": false,
+            "plain": false,
         })
     );
     assert_eq!(

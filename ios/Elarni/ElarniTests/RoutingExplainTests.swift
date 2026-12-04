@@ -196,6 +196,24 @@ final class RoutingExplainTests: XCTestCase {
     XCTAssertEqual(RoutingWords.label(country, locale: Locale(identifier: "ru")), "Россия")
     XCTAssertEqual(RoutingWords.label(RuleLabel(kind: "list", value: "category-ru")), "category-ru")
     XCTAssertEqual(RoutingWords.label(RuleLabel(kind: "site", value: "example.com")), "example.com")
+    let inverted = RuleView(text: "geoip:!ru", field: "ips", label: country, list: RuleListView(kind: .networks, code: "ru", count: nil), inverted: true)
+    XCTAssertEqual(RoutingWords.label(inverted, locale: Locale(identifier: "en")), String(localized: "Not \("Russia")"))
+    let cidr = RuleView(text: "!192.0.2.0/24", field: "ips", label: RuleLabel(kind: "raw", value: "!192.0.2.0/24"), list: nil, inverted: true)
+    XCTAssertEqual(RoutingWords.label(cidr, locale: Locale(identifier: "en")), "!192.0.2.0/24")
+  }
+
+  func testDescribeReportsExtFileKindAndPlainRuleFlagFromRust() throws {
+    let extIp: RuleMeaning = try RoutingExplain.decode(RoutingExplain.request("routingDescribe", payload: ["rule": "ext-ip:custom.dat:ru"]))
+    XCTAssertEqual(extIp.form, "extFile")
+    XCTAssertEqual(extIp.kind, .networks)
+    XCTAssertTrue(extIp.isNetwork)
+    let extSite: RuleMeaning = try RoutingExplain.decode(RoutingExplain.request("routingDescribe", payload: ["rule": "ext:custom.dat:ru"]))
+    XCTAssertEqual(extSite.form, "extFile")
+    XCTAssertEqual(extSite.kind, .sites)
+    XCTAssertFalse(extSite.isNetwork)
+    let data = try overview(RoutingFiles())
+    XCTAssertTrue(data.groups[1].rules[1].plain)
+    XCTAssertFalse(data.groups[1].rules[0].plain)
   }
 
   func testServerNodeDistinguishesPlainLinksFromProviderRouting() {

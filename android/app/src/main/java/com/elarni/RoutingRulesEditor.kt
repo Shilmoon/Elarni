@@ -54,9 +54,6 @@ import org.json.JSONObject
 
 private const val SHOWN_SINGLES = 8
 private fun isLink(text: String) = Regex("^https?://", RegexOption.IGNORE_CASE).containsMatchIn(text)
-private val sitePrefixes = setOf("geosite", "ext", "ext-site", "ext-domain", "regexp", "domain", "full", "keyword", "dotless")
-/** A site rule without a prefix: it matches any name that contains it. */
-private fun isPlain(rule: String, view: PathRule?) = view?.field == "sites" && rule.substringBefore(':', "").lowercase().let { it.isEmpty() && ':' !in rule || it !in sitePrefixes }
 private fun destinationName(value: String?) = PathAction.of(value)?.let(::actionName) ?: tr(R.string.direct_dns)
 
 /** What a typed rule matches, in words (desktop describeRule). */
@@ -404,8 +401,8 @@ internal fun changeText(change: RoutingChange, name: (String) -> String): String
                 if (rules.isNotEmpty()) FlowRow(Modifier.padding(end = 10.dp), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                     (named + if (collapse) singles.take(SHOWN_SINGLES) else singles).forEach { rule ->
                         val view = labels[rule]
-                        val plain = isPlain(rule, view)
-                        RuleChip(view?.let { ruleLabelText(it.label) } ?: rule, if (plain) tr(R.string.routing_contains) else view?.let(::ruleSize), overview?.overlaps?.get(action to rule),
+                        val plain = view?.plain == true
+                        RuleChip(view?.let(::ruleLabelText) ?: rule, if (plain) tr(R.string.routing_contains) else view?.let(::ruleSize), overview?.overlaps?.get(action to rule),
                             plain, "routing-editor-chip:${action.name.lowercase()}:$rule") { open(action, rule) }
                     }
                     if (collapse) RuleChip(trPlural(R.plurals.routing_more_rules, singles.size - SHOWN_SINGLES, singles.size - SHOWN_SINGLES), null, null, false,
@@ -502,8 +499,8 @@ private fun RoutingDraft.fallbackTo(proxy: Boolean) = flag("GlobalProxy", proxy)
     val examples = entries?.takeIf { !it.unread && !it.missing && !it.inverted && it.examples.isNotEmpty() }?.let { (it.examples + if (it.count > it.examples.size) listOf("…") else emptyList()).joinToString(" · ") }
     Column(Modifier.verticalScroll(rememberScrollState()).padding(start = 20.dp, end = 20.dp, bottom = 24.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
         Text(buildAnnotatedString {
-            withStyle(SpanStyle(fontWeight = FontWeight.SemiBold)) { append(view?.let { ruleLabelText(it.label) } ?: rule) }
-            if (isPlain(rule, view)) withStyle(SpanStyle(color = scheme.onSurfaceVariant)) { append("   " + tr(R.string.routing_contains)) }
+            withStyle(SpanStyle(fontWeight = FontWeight.SemiBold)) { append(view?.let(::ruleLabelText) ?: rule) }
+            if (view?.plain == true) withStyle(SpanStyle(color = scheme.onSurfaceVariant)) { append("   " + tr(R.string.routing_contains)) }
             else view?.let(::ruleSize)?.let { withStyle(SpanStyle(color = scheme.onSurfaceVariant)) { append("   $it") } }
         }, Modifier.semantics { heading() }, style = MaterialTheme.typography.titleMedium)
         if (examples != null) Text(examples, Modifier.testTag("routing-chip-examples"), style = MaterialTheme.typography.bodyMedium, color = scheme.onSurfaceVariant)
@@ -569,7 +566,7 @@ private fun RoutingDraft.fallbackTo(proxy: Boolean) = flag("GlobalProxy", proxy)
             edit { start ->
                 items.zip(meanings).fold(start) { next, (item, found) ->
                     if (isLink(item)) next.addSource(item, action.name.lowercase()) ?: next.also { full = true }
-                    else next.add(action, item, network = found?.network == true || item.lowercase().startsWith("ext-ip:"))
+                    else next.add(action, item, network = found?.network == true)
                 }
             }
             if (full) error = tr(R.string.routing_list_limit) else close()

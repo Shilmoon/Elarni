@@ -32,6 +32,20 @@ struct RuleView: Decodable, Equatable, Sendable {
   let label: RuleLabel
   let list: RuleListView?
   let inverted: Bool
+  let plain: Bool
+  private enum CodingKeys: String, CodingKey { case text, field, label, list, inverted, plain }
+  init(text: String, field: String, label: RuleLabel, list: RuleListView?, inverted: Bool, plain: Bool = false) {
+    self.text = text; self.field = field; self.label = label; self.list = list; self.inverted = inverted; self.plain = plain
+  }
+  init(from decoder: Decoder) throws {
+    let container = try decoder.container(keyedBy: CodingKeys.self)
+    text = try container.decode(String.self, forKey: .text)
+    field = try container.decode(String.self, forKey: .field)
+    label = try container.decode(RuleLabel.self, forKey: .label)
+    list = try container.decodeIfPresent(RuleListView.self, forKey: .list)
+    inverted = try container.decode(Bool.self, forKey: .inverted)
+    plain = try container.decodeIfPresent(Bool.self, forKey: .plain) ?? false
+  }
 }
 
 struct RuleGroupView: Decodable, Equatable, Sendable {
@@ -193,7 +207,7 @@ struct RuleMeaning: Decodable, Equatable, Sendable {
   var isNetwork: Bool {
     switch form {
     case "address", "network", "notNetwork": true
-    case "list": kind == .networks
+    case "list", "extFile": kind == .networks
     default: false
     }
   }
@@ -434,6 +448,12 @@ enum RoutingWords {
     }
   }
 
+  /// A rule's readable name, wrapping inverted geoip lists as "Not <name>".
+  static func label(_ rule: RuleView, locale: Locale = .current) -> String {
+    let base = label(rule.label, locale: locale)
+    return rule.inverted && rule.list != nil ? String(localized: "Not \(base)") : base
+  }
+
   /// What a list holds, with its size when its file is read; nil for a rule that names no list.
   static func size(_ list: RuleListView?) -> String? {
     guard let list else { return nil }
@@ -447,7 +467,7 @@ enum RoutingWords {
 
   /// "name · size", or the name alone.
   static func name(_ rule: RuleView) -> String {
-    let name = label(rule.label)
+    let name = label(rule)
     return size(rule.list).map { "\(name) · \($0)" } ?? name
   }
 
@@ -540,7 +560,7 @@ enum RuleChips {
   static func chips(_ group: RuleGroupView, overview: RoutingOverviewData) -> [RuleChip] {
     var named: [RuleChip] = [], single: [RuleChip] = []
     for rule in group.rules {
-      let name = RoutingWords.label(rule.label), detail = RoutingWords.size(rule.list)
+      let name = RoutingWords.label(rule), detail = RoutingWords.size(rule.list)
       let chip = RuleChip(rule: rule.text, name: name, detail: detail, overlap: overview.overlap(group.action, rule.text))
       if detail == nil && name == plain(rule.text) { single.append(chip) } else { named.append(chip) }
     }
