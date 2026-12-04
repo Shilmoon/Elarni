@@ -3,8 +3,10 @@ package conf
 import (
 	"context"
 	"encoding/json"
+	"net/netip"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 
 	"github.com/xtls/xray-core/app/dispatcher"
@@ -324,12 +326,13 @@ func validateXDrive(ts proto.Message, ss *internet.StreamConfig, ms *proxyman.Mu
 
 // Build implements Buildable.
 func (c *OutboundDetourConfig) Build() (*core.OutboundHandlerConfig, error) {
-	if c.Protocol == "tuic" {
+	protocol := strings.ToLower(c.Protocol)
+	if protocol == "tuic" {
 		if err := validateTUICTransport(c); err != nil {
 			return nil, err
 		}
 	}
-	if c.Protocol == "shadowquic" {
+	if protocol == "shadowquic" {
 		if err := validateShadowQUICOutbound(c); err != nil {
 			return nil, err
 		}
@@ -367,19 +370,32 @@ func (c *OutboundDetourConfig) Build() (*core.OutboundHandlerConfig, error) {
 	}
 
 	if c.SendThrough != nil {
-		address := ParseSendThough(c.SendThrough)
-		// Check if CIDR exists
+		// Check if CIDR exists and validate it before handler runtime use.
 		if strings.Contains(*c.SendThrough, "/") {
-			senderSettings.ViaCidr = strings.Split(*c.SendThrough, "/")[1]
+			prefix, err := netip.ParsePrefix(*c.SendThrough)
+			if err != nil || !prefix.IsValid() {
+				return nil, errors.New("invalid sendThrough CIDR: ", *c.SendThrough).Base(err)
+			}
+			addr := prefix.Addr()
+			if addr.Is4In6() {
+				return nil, errors.New("IPv4-mapped IPv6 sendThrough CIDR is not supported: ", *c.SendThrough)
+			}
+			address := &Address{Address: net.ParseAddress(addr.String())}
+			if address.Address == nil || !address.Family().IsIP() {
+				return nil, errors.New("invalid sendThrough CIDR: ", *c.SendThrough)
+			}
+			senderSettings.Via = address.Build()
+			senderSettings.ViaCidr = strconv.Itoa(prefix.Bits())
 		} else {
+			address := ParseSendThough(c.SendThrough)
 			if address.Family().IsDomain() {
 				domain := address.Address.Domain()
 				if domain != "origin" && domain != "srcip" {
 					return nil, errors.New("unable to send through: " + address.String())
 				}
 			}
+			senderSettings.Via = address.Build()
 		}
-		senderSettings.Via = address.Build()
 	}
 
 	if c.StreamSetting != nil {
@@ -392,7 +408,7 @@ func (c *OutboundDetourConfig) Build() (*core.OutboundHandlerConfig, error) {
 		if c.StreamSetting.Method != nil {
 			network = strings.ToLower(string(*c.StreamSetting.Method))
 		}
-		if c.Protocol == "http" && strings.EqualFold(c.StreamSetting.Security, "tls") && (network == "" || network == "raw" || network == "tcp") {
+		if protocol == "http" && strings.EqualFold(c.StreamSetting.Security, "tls") && (network == "" || network == "raw" || network == "tcp") {
 			if c.StreamSetting.TLSSettings == nil {
 				c.StreamSetting.TLSSettings = &TLSConfig{}
 			}
@@ -419,7 +435,7 @@ func (c *OutboundDetourConfig) Build() (*core.OutboundHandlerConfig, error) {
 	if c.Settings != nil {
 		settings = ([]byte)(*c.Settings)
 	}
-	rawConfig, err := outboundConfigLoader.LoadWithID(settings, c.Protocol)
+	rawConfig, err := outboundConfigLoader.LoadWithID(settings, protocol)
 	if err != nil {
 		return nil, errors.New("failed to load outbound detour config for protocol ", c.Protocol).Base(err)
 	}

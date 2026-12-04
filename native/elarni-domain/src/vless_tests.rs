@@ -347,5 +347,7 @@ fn wireguard_preserves_peers_and_uses_the_remote_endpoint() {
     let (bytes, host) = compile_xray_outbound_config(source.clone(), &routes(), 1080).unwrap();
     assert_eq!(host, "2001:db8::1");
     let config: Value = serde_json::from_slice(&bytes).unwrap();
-    assert_eq!(config["outbounds"][0]["settings"], source["settings"]);
+    let mut expected = source["settings"].clone();
+    expected["noKernelTun"] = json!(true);
+    assert_eq!(config["outbounds"][0]["settings"], expected);
 }

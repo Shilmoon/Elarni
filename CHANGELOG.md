@@ -278,6 +278,27 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
   active physical or VPN underlay Wi-Fi network over secondary Dual-STA callbacks while
   re-evaluating on default-network changes, guard malformed subscription URLs and `replaceNodeConfig`
   refusals, and release the Camera2 preview `Surface` when `QRScanner` tears down.
+- Untrusted client profiles, share-link conversion, and raw core startup/probe/reload now reject
+  duplicate JSON object keys at the token layer before struct merging, disable and reject `xdrive`
+  and unsafe `finalmask` transports (`realm`, `xicmp`, `xdns`, UDP `header-custom`, and `noise`
+  scripts), require valid RFC 9460 static Base64 `echConfigList` payloads (rejecting dynamic
+  resolver URIs), track `echSockopt.dialerProxy` across dependency and per-app chaining checks, and
+  enforce cross-platform parity on `customSockopt`, `sockopt.interface`, `tproxy`,
+  `useSystemHosts`, external geodata, Unix sockets, and explicit WireGuard `noKernelTun: true`.
+- Observatory and burst observatory configurations now reject untrusted direct `connectivity`
+  checks, non-`HEAD`/`GET` methods, non-public probe URLs, non-client outbound selectors, excessive
+  sampling/overflowing intervals, and nil-request or sub-10s probe loops across Go and Rust.
+- Provider profile compilation now binds remote plain-IP DNS, IP-literal DoH (including forwarded
+  MX/TXT port-53 lookups), and DoH bootstrap queries directly to the effective proxy or balancer
+  in first-match order before provider `DIRECT`/`MATCH,DIRECT` rules while preserving inherited
+  provider DNS.
+- Hardened Xray config and share/Clash import-export parsers: rejected IPv4-mapped IPv6
+  `sendThrough` CIDRs, bounded REALITY `spiderX`/`spiderY`, VLESS `testseed`/`testpre`, XDNS
+  workers/congestion, and `Int32Range` values, removed `os.Setenv` mutation for Hysteria debug
+  flags, enforced Clash `DOMAIN-KEYWORD` prefixes, whole-AST YAML node/section/overflow caps, and
+  in-loop import limits, stripped brackets on IPv6 DoH bootstrap hosts, cleaned failed members from
+  `elarniRuleSets`, and preserved custom routing/DNS sections when exporting multi-outbound
+  profiles.
 - iOS: automatic recovery now builds the replacement plan first and recovers a kill-switch-protected
   tunnel (`Include all networks`) via live in-provider switch instead of disconnecting and dropping
   On Demand, while keeping full restart recovery for wedged providers when the kill switch is off.

@@ -1,12 +1,16 @@
 package conf
 
 import (
+	"math"
+	"net/http"
 	"strings"
+	"time"
 
 	"google.golang.org/protobuf/proto"
 
 	"github.com/xtls/xray-core/app/observatory/burst"
 	"github.com/xtls/xray-core/app/router"
+	"github.com/xtls/xray-core/common/errors"
 	"github.com/xtls/xray-core/infra/conf/cfgcommon/duration"
 )
 
@@ -53,16 +57,55 @@ type HealthCheckSettings struct {
 	HttpMethod    string            `json:"httpMethod"`
 }
 
+const (
+	maxHealthPingSamplingCount = 256
+	maxHealthPingTimeout       = 5 * time.Minute
+)
+
 func (h HealthCheckSettings) Build() (proto.Message, error) {
 	var httpMethod string
 	if h.HttpMethod == "" {
-		httpMethod = "HEAD"
+		httpMethod = http.MethodHead
 	} else {
 		httpMethod = strings.TrimSpace(h.HttpMethod)
 	}
+	if httpMethod != http.MethodHead && httpMethod != http.MethodGet {
+		return nil, errors.New("burstObservatory httpMethod must be HEAD or GET")
+	}
+	destination := strings.TrimSpace(h.Destination)
+	if err := validateObservatoryURL(destination, httpMethod); err != nil {
+		return nil, err
+	}
+	connectivity := strings.TrimSpace(h.Connectivity)
+	if err := validateObservatoryURL(connectivity, httpMethod); err != nil {
+		return nil, err
+	}
+	if h.SamplingCount < 0 || h.SamplingCount > maxHealthPingSamplingCount {
+		return nil, errors.New("burstObservatory sampling must be between 0 and 256")
+	}
+	if h.Interval < 0 {
+		return nil, errors.New("burstObservatory interval must not be negative")
+	}
+	if h.Interval != 0 && (time.Duration(h.Interval) < minObservatoryInterval || time.Duration(h.Interval) > maxObservatoryInterval) {
+		return nil, errors.New("burstObservatory interval must be between 10s and 24h")
+	}
+	if h.Timeout < 0 || time.Duration(h.Timeout) > maxHealthPingTimeout {
+		return nil, errors.New("burstObservatory timeout out of range")
+	}
+	effectiveInterval := time.Duration(h.Interval)
+	if effectiveInterval == 0 {
+		effectiveInterval = time.Minute
+	}
+	effectiveSampling := h.SamplingCount
+	if effectiveSampling == 0 {
+		effectiveSampling = 10
+	}
+	if int64(effectiveInterval) > math.MaxInt64/2/int64(effectiveSampling) {
+		return nil, errors.New("burstObservatory interval * sampling overflows duration")
+	}
 	return &burst.HealthPingConfig{
-		Destination:   h.Destination,
-		Connectivity:  h.Connectivity,
+		Destination:   destination,
+		Connectivity:  connectivity,
 		Interval:      int64(h.Interval),
 		Timeout:       int64(h.Timeout),
 		SamplingCount: int32(h.SamplingCount),

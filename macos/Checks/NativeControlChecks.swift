@@ -2309,12 +2309,15 @@ struct NativeControlChecks {
     let directory = FileManager.default.temporaryDirectory.appendingPathComponent("elarni-share-links-\(UUID())")
     defer { try? FileManager.default.removeItem(at: directory) }
     let (store, local, hidden) = try await twoSubscriptions(directory, selecting: false)
-    // libXray writes no link for an HTTP proxy; it joins the first local group.
-    _ = try await store.refresh(id: try store.registerProfiles("http://127.0.0.1:8080#Web"))
+    // HTTP proxies now export as http:// links; libXray writes no link for WireGuard.
+    let wireKey = "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE="
+    let wireLink = "wireguard://\(wireKey)@127.0.0.1:51820?publickey=\(wireKey.replacingOccurrences(of: "=", with: "%3D"))&address=10.0.0.2%2F32#WG"
+    _ = try await store.refresh(id: try store.registerProfiles("http://127.0.0.1:8080#Web\n\(wireLink)"))
     let groups = store.snapshot()["subscriptions"] as? [[String: Any]] ?? []
     let nodes = groups.first { $0["id"] as? String == local.subscription }?["nodes"] as? [[String: Any]] ?? []
-    guard let web = nodes.first(where: { $0["name"] as? String == "Web" })?["id"] as? String else {
-      throw Failure(message: "the HTTP proxy did not join the local group")
+    guard let web = nodes.first(where: { $0["name"] as? String == "Web" })?["id"] as? String,
+          let wg = nodes.first(where: { $0["name"] as? String == "WG" })?["id"] as? String else {
+      throw Failure(message: "the HTTP or WireGuard server did not join the local group")
     }
     try TunnelCommandCoordinator(defaults: defaults).persist(.disconnected)
     let messenger = ControlMessenger()
@@ -2327,8 +2330,13 @@ struct NativeControlChecks {
           text.hasPrefix("socks://"), text.hasSuffix("#Selected") else {
       throw Failure(message: "shareLinks did not return the store's link of a local group's server: \(text ?? "none")")
     }
+    let httpText = try await messenger.call("shareLinks",
+      arguments: ["subscriptionId": local.subscription, "nodeIds": [web]])["text"] as? String
+    guard let httpText, httpText.hasPrefix("http://"), httpText.hasSuffix("#Web") else {
+      throw Failure(message: "shareLinks did not return an http:// link for an HTTP proxy: \(httpText ?? "none")")
+    }
     let refusals: [(arguments: [String: Any], code: String, details: String?)] = [
-      (["subscriptionId": local.subscription, "nodeIds": [local.node, web]], "no_share_link", "Web"),
+      (["subscriptionId": local.subscription, "nodeIds": [local.node, wg]], "no_share_link", "WG"),
       (["subscriptionId": hidden.subscription, "nodeIds": [hidden.node]], "sharing_disabled", nil),
     ]
     for (arguments, code, details) in refusals {

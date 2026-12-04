@@ -24,8 +24,9 @@ use crate::model::{FailoverBudget, FailoverCandidate, PreferredIp, RouteModel};
 use crate::profile::{
     FAILOVER_HOSTS_KEY, FAILOVER_SERVERS, OwnRules, ProfileEndpoint, ProfileFailover,
     ProfileFailoverMember, ServerIdentity, Tunnel, apply_group_selections, chooses_among_servers,
-    download_settings, host_key, lead_to_balancer, outbound_dependencies, outbound_dns_view,
-    own_hosts, own_rules, profile_endpoints, server_profile, standing_outbound, uses_fake_dns,
+    host_key, lead_to_balancer, outbound_dependencies, outbound_dependency_paths,
+    outbound_dns_view, own_hosts, own_rules, profile_endpoints, server_profile, standing_outbound,
+    uses_fake_dns,
 };
 
 /// The key of the rule sets in a config, as libXray's rule_sets.go reads it.
@@ -591,9 +592,7 @@ impl Placed<'_> {
 
 /// Points an outbound's dialers at the tags its dependencies have in the running tunnel.
 fn rename_dependencies(outbound: &mut Value, renamed: &BTreeMap<String, String>) {
-    let download = download_settings(&outbound["streamSettings"], "/streamSettings")
-        .map(|(_, path)| format!("{path}/sockopt/dialerProxy"));
-    for path in std::iter::once("/streamSettings/sockopt/dialerProxy".to_owned()).chain(download) {
+    for path in outbound_dependency_paths(outbound) {
         if let Some(dialer) = outbound.pointer_mut(&path)
             && let Some(name) = dialer.as_str().and_then(|tag| renamed.get(tag))
         {

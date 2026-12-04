@@ -9,7 +9,6 @@ import (
 	"fmt"
 	"net/netip"
 	"net/url"
-	"os"
 	"regexp"
 	"strings"
 
@@ -137,6 +136,9 @@ func (c *HeaderCustomTCP) Build() (proto.Message, error) {
 			if err := validateCustomItemSpec(item.Capture, item.Packet, item.Rand, item.Reuse, item.Transform); err != nil {
 				return nil, err
 			}
+			if item.Delay.From < 0 || item.Delay.To < 0 || item.Delay.To > 60000 {
+				return nil, errors.New("invalid custom TCP delay")
+			}
 		}
 	}
 	for _, value := range c.Servers {
@@ -144,12 +146,18 @@ func (c *HeaderCustomTCP) Build() (proto.Message, error) {
 			if err := validateCustomItemSpec(item.Capture, item.Packet, item.Rand, item.Reuse, item.Transform); err != nil {
 				return nil, err
 			}
+			if item.Delay.From < 0 || item.Delay.To < 0 || item.Delay.To > 60000 {
+				return nil, errors.New("invalid custom TCP delay")
+			}
 		}
 	}
 	for _, value := range c.Errors {
 		for _, item := range value {
 			if err := validateCustomItemSpec(item.Capture, item.Packet, item.Rand, item.Reuse, item.Transform); err != nil {
 				return nil, err
+			}
+			if item.Delay.From < 0 || item.Delay.To < 0 || item.Delay.To > 60000 {
+				return nil, errors.New("invalid custom TCP delay")
 			}
 		}
 	}
@@ -283,37 +291,52 @@ func (c *FragmentMask) Build() (proto.Message, error) {
 		if err != nil {
 			return nil, errors.New("Invalid PacketsFrom").Base(err)
 		}
+		if from <= 0 || to < from {
+			return nil, errors.New("PacketsFrom must be positive and not greater than PacketsTo")
+		}
 		config.PacketsFrom = int64(from)
 		config.PacketsTo = int64(to)
-		if config.PacketsFrom == 0 {
-			return nil, errors.New("PacketsFrom can't be 0")
-		}
 	}
 
 	if len(c.Lengths) > 0 {
 		for _, r := range c.Lengths {
+			if r.From < 0 || r.To < 0 || r.To > 65535 {
+				return nil, errors.New("fragment length out of range")
+			}
 			config.LengthsMin = append(config.LengthsMin, int64(r.From))
 			config.LengthsMax = append(config.LengthsMax, int64(r.To))
 		}
 	} else {
+		if c.Length.From < 0 || c.Length.To < 0 || c.Length.To > 65535 {
+			return nil, errors.New("fragment length out of range")
+		}
 		config.LengthsMin = append(config.LengthsMin, int64(c.Length.From))
 		config.LengthsMax = append(config.LengthsMax, int64(c.Length.To))
 	}
 
-	if config.LengthsMin[len(config.LengthsMin)-1] == 0 {
-		return nil, errors.New("last lengths entry min can't be 0")
+	if config.LengthsMin[len(config.LengthsMin)-1] <= 0 {
+		return nil, errors.New("last lengths entry min must be positive")
 	}
 
 	if len(c.Delays) > 0 {
 		for _, r := range c.Delays {
+			if r.From < 0 || r.To < 0 || r.To > 60000 {
+				return nil, errors.New("fragment delay out of range")
+			}
 			config.DelaysMin = append(config.DelaysMin, int64(r.From))
 			config.DelaysMax = append(config.DelaysMax, int64(r.To))
 		}
 	} else {
+		if c.Delay.From < 0 || c.Delay.To < 0 || c.Delay.To > 60000 {
+			return nil, errors.New("fragment delay out of range")
+		}
 		config.DelaysMin = append(config.DelaysMin, int64(c.Delay.From))
 		config.DelaysMax = append(config.DelaysMax, int64(c.Delay.To))
 	}
 
+	if c.MaxSplit.From < 0 || c.MaxSplit.To < 0 {
+		return nil, errors.New("fragment maxSplit must not be negative")
+	}
 	config.MaxSplitMin = int64(c.MaxSplit.From)
 	config.MaxSplitMax = int64(c.MaxSplit.To)
 
@@ -335,6 +358,9 @@ type NoiseMask struct {
 }
 
 func (c *NoiseMask) Build() (proto.Message, error) {
+	if c.Reset.From < 0 || c.Reset.To < 0 {
+		return nil, errors.New("noise reset must not be negative")
+	}
 	if c.Script != "" {
 		if len(c.Noise) > 0 {
 			return nil, errors.New(`"script" and "noise" can't be used together`)
@@ -351,6 +377,12 @@ func (c *NoiseMask) Build() (proto.Message, error) {
 
 	noiseSlice := make([]*noise.Item, 0, len(c.Noise))
 	for _, item := range c.Noise {
+		if item.Rand.From < 0 || item.Rand.To < 0 || item.Rand.To > 65535 {
+			return nil, errors.New("noise rand length out of range")
+		}
+		if item.Delay.From < 0 || item.Delay.To < 0 || item.Delay.To > 60000 {
+			return nil, errors.New("noise delay out of range")
+		}
 		if len(item.Packet) > 0 && item.Rand.To > 0 {
 			return nil, errors.New("len(item.Packet) > 0 && item.Rand.To > 0")
 		}
@@ -520,6 +552,9 @@ func validateCustomItemSpec(capture string, packet json.RawMessage, rand int32, 
 	}
 	if err := validateCustomVarName(reuse); err != nil {
 		return err
+	}
+	if rand < 0 || rand > 65535 {
+		return errors.New("custom item rand out of range")
 	}
 
 	kindCount := 0
@@ -876,10 +911,18 @@ func (c *XDNS) Build() (proto.Message, error) {
 			})
 		}
 	}
+	const (
+		maxXDNSWorkersPerResolver = 64
+		maxXDNSTotalWorkers       = 256
+	)
+	var totalWorkers int32
 	for i := range c.Resolvers {
 		worker := c.Resolvers[i].Worker
 		if worker == 0 {
 			worker = 32
+		}
+		if worker < 0 || worker > maxXDNSWorkersPerResolver {
+			return nil, errors.New("xdns worker count out of range")
 		}
 		var tlsConfig *tls.Config
 		var quicConfig *internet.QuicParams
@@ -896,8 +939,17 @@ func (c *XDNS) Build() (proto.Message, error) {
 				return nil, err
 			}
 			quicConfig = proto.(*internet.QuicParams)
+			switch quicConfig.Congestion {
+			case "", "reno", "bbr", "force-brutal":
+			default:
+				return nil, errors.New("xdns does not support congestion control: ", quicConfig.Congestion)
+			}
 		}
 		for j := range c.Resolvers[i].Addrs {
+			if totalWorkers+worker > maxXDNSTotalWorkers {
+				return nil, errors.New("xdns total worker count exceeds limit")
+			}
+			totalWorkers += worker
 			var u *url.URL
 			var e error
 			if !strings.Contains(c.Resolvers[i].Addrs[j], "://") {
@@ -1273,11 +1325,6 @@ func (config *QuicParamsConfig) Build() (proto.Message, error) {
 	}
 	if config.MaxIncomingStreams != 0 && config.MaxIncomingStreams < 8 {
 		return nil, errors.New("MaxIncomingStreams must be at least 8")
-	}
-
-	if config.Debug {
-		os.Setenv("HYSTERIA_BBR_DEBUG", "true")
-		os.Setenv("HYSTERIA_BRUTAL_DEBUG", "true")
 	}
 
 	return &internet.QuicParams{
