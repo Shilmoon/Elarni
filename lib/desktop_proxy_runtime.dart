@@ -907,10 +907,7 @@ extension _ProxyRuntime on DesktopProxy {
           'elevation_failed',
           'native_unavailable',
           'cancelled',
-          'invalid_vpn_request',
-          'invalid_vpn_config',
           'invalid_configuration',
-          'invalid_profile',
           'unsupported_profile',
           'request_too_large',
           'assets_missing',
@@ -918,13 +915,9 @@ extension _ProxyRuntime on DesktopProxy {
           'invalid_assets',
           'invalid_geodata',
           'missing_geodata',
-          'vpn_peer_rejected',
-          'vpn_resources_failed',
           'vpn_firewall_unavailable',
-          'vpn_assets_failed',
         }.contains(code) ||
-        wintunFailure(code) ||
-        code.startsWith('vpn_routes_failed');
+        wintunFailure(code);
   }
 
   Duration _inFlightReleaseWait() => _disposed
@@ -962,20 +955,19 @@ extension _ProxyRuntime on DesktopProxy {
     bool release = false,
   }) => _stopping ??= () async {
     final launch = _process;
-    var inFlightTimedOut = false;
-    if (release &&
-        !hold &&
-        launch != null &&
-        launch == _vpnSession &&
-        _vpnReply != null &&
-        !_storageLost) {
-      inFlightTimedOut = await _awaitInFlightVPNReply();
-    }
     final blockingSession =
         launch != null &&
         launch == _vpnSession &&
         _catalog?.settings.xrayTunEnabled == true &&
         _catalog?.settings.blockWithoutVPN == true;
+    var inFlightTimedOut = false;
+    if (release &&
+        !hold &&
+        blockingSession &&
+        _vpnReply != null &&
+        !_storageLost) {
+      inFlightTimedOut = await _awaitInFlightVPNReply();
+    }
     if (launch != null &&
         launch == _vpnSession &&
         _vpnReply == null &&

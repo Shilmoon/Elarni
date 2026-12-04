@@ -350,6 +350,7 @@ void main() {
       )
       onRequest,
       bool Function()? staleGuard,
+      bool blockWithoutVPN = true,
       Duration helperExitGrace = const Duration(milliseconds: 120),
     }) async {
       final probe = await ServerSocket.bind(InternetAddress.loopbackIPv4, 0);
@@ -380,7 +381,7 @@ void main() {
       catalog.data['selectedNodeId'] = 'node-a';
       final settings = catalog.settings.copyWith(
         xrayTunEnabled: true,
-        blockWithoutVPN: true,
+        blockWithoutVPN: blockWithoutVPN,
         socksPort: socksPort,
         httpInboundEnabled: false,
       );
@@ -667,6 +668,40 @@ void main() {
         await connect;
         expect(events, ['runVPN']);
         expect(stale, isTrue);
+      },
+    );
+
+    test(
+      'non-kill-switch disconnect during hung runVPN reaps immediately without waiting for helperExitGrace',
+      () async {
+        final runEntered = Completer<void>();
+        final (:proxy, socksPort: _, :cleanup) = await makeBlockingVPNProxy(
+          blockWithoutVPN: false,
+          helperExitGrace: const Duration(seconds: 5),
+          onRequest: (method, payload) async {
+            if (method == 'runVPN') {
+              runEntered.complete();
+              return Completer<Map<String, Object?>>().future;
+            }
+            return {'success': true, 'data': {}};
+          },
+        );
+        addTearDown(() async {
+          await proxy.dispose();
+          cleanup();
+        });
+
+        final connect = expectLater(
+          proxy.request('connect'),
+          throwsA(isA<PlatformException>()),
+        );
+        await runEntered.future;
+
+        final stopwatch = Stopwatch()..start();
+        await proxy.request('disconnect');
+        stopwatch.stop();
+        await connect;
+        expect(stopwatch.elapsed, lessThan(const Duration(seconds: 1)));
       },
     );
   });

@@ -275,9 +275,6 @@ func sendVPNStart(pipe io.Writer, replies <-chan vpnReply, handshake vpnHandshak
 		handshake.Assets[name] = len(data)
 	}
 	deadliner, hasDeadline := pipe.(interface{ SetWriteDeadline(time.Time) error })
-	if hasDeadline {
-		_ = deadliner.SetWriteDeadline(time.Now().Add(vpnStartWriteWait))
-	}
 	sent := make(chan error, 1)
 	go func() {
 		if err := writeFrame(pipe, handshake); err != nil {
@@ -296,9 +293,6 @@ func sendVPNStart(pipe io.Writer, replies <-chan vpnReply, handshake vpnHandshak
 	}()
 	select {
 	case err := <-sent:
-		if hasDeadline {
-			_ = deadliner.SetWriteDeadline(time.Time{})
-		}
 		if err != nil {
 			return vpnReply{}, false, err
 		}
