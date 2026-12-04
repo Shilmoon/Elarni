@@ -58,7 +58,7 @@ class Engine(private val app: ElarniApplication, private val assets: RoutingAsse
             return obj("username" to token(), "password" to token())
         }
     }
-    var service: ElarniVpnService? = null
+    @Volatile var service: ElarniVpnService? = null
         private set
     var running = false
         private set

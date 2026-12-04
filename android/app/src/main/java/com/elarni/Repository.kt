@@ -309,18 +309,22 @@ class Repository(private val app: ElarniApplication) {
             livenessAt = null; deadCore.reset()
             if (value == "connected") transfer.started(Automation.clock(), runningServer()) else transfer.stopped()
         }
-        // A new start counts from zero again.
-        if (value != "connected" || mutable.value.connection != "connected") synchronized(sampling) { trafficSample = null }
-        mutable.update { val kept = value == "connected" && it.connection == "connected"
-            it.copy(connection = value, liveness = it.liveness.takeIf { kept }, noTrafficSince = it.noTrafficSince.takeIf { kept }, rate = it.rate.takeIf { kept },
-                stalled = it.stalled && kept) }
+        // A new start counts from zero again; keep clearing the sampler and changing the connection atomic with [sampleTraffic].
+        synchronized(sampling) {
+            val kept = value == "connected" && mutable.value.connection == "connected"
+            if (!kept) trafficSampler.reset()
+            mutable.update {
+                it.copy(connection = value, liveness = it.liveness.takeIf { kept }, noTrafficSince = it.noTrafficSince.takeIf { kept }, rate = it.rate.takeIf { kept },
+                    stalled = it.stalled && kept)
+            }
+        }
         publish()
     }
     /** Whether the app's screen is in front (MainActivity sets it), where Home shows the speed. */
     @Volatile var inFront = false
-    /** Guards [trafficSample]: the tick reads the counters without the lock too ([sampleTraffic]). */
+    /** Guards [trafficSampler] and its ordering with [state] transitions: the tick reads the counters without the lock too ([sampleTraffic]). */
     private val sampling = Any()
-    private var trafficSample: LongArray? = null
+    private val trafficSampler = TrafficSampler()
     private var livenessAt: Double? = null
     private var livenessUplink = 0L
     /** The liveness checks of the running core that restart it. */
@@ -1019,11 +1023,14 @@ class Repository(private val app: ElarniApplication) {
         try { return (if (page == "systemInfo") systemInfo() else routeTable()).also { mutable.update { succeeded(it) } } }
         catch (error: Exception) { val code = code(error); report(error, null, refusedMark(code, committed = false)); throw AppFailure(code) }
     }
-    private fun systemInfo() = obj("platform" to "Android ${Build.VERSION.RELEASE}", "sdk" to Build.VERSION.SDK_INT, "device" to "${Build.MANUFACTURER} ${Build.MODEL}",
-        "abis" to JSONArray(Build.SUPPORTED_ABIS.toList()), "cores" to Runtime.getRuntime().availableProcessors(), "app" to BuildConfig.VERSION_NAME,
-        "core" to Native.call("xrayVersion").string("version"), "vpnConsent" to vpnConsented(app),
-        "alwaysOn" to (engine.service?.isAlwaysOn == true), "lockdown" to (engine.service?.readLockdown?.invoke() == true), "networkAvailable" to (engine.physical() != null),
-        "batteryExempt" to app.getSystemService(android.os.PowerManager::class.java).isIgnoringBatteryOptimizations(app.packageName))
+    private fun systemInfo(): JSONObject {
+        val service = engine.service
+        return obj("platform" to "Android ${Build.VERSION.RELEASE}", "sdk" to Build.VERSION.SDK_INT, "device" to "${Build.MANUFACTURER} ${Build.MODEL}",
+            "abis" to JSONArray(Build.SUPPORTED_ABIS.toList()), "cores" to Runtime.getRuntime().availableProcessors(), "app" to BuildConfig.VERSION_NAME,
+            "core" to Native.call("xrayVersion").string("version"), "vpnConsent" to vpnConsented(app),
+            "alwaysOn" to (service?.isAlwaysOn == true), "lockdown" to (service?.readLockdown?.invoke() == true), "networkAvailable" to (engine.physical() != null),
+            "batteryExempt" to app.getSystemService(android.os.PowerManager::class.java).isIgnoringBatteryOptimizations(app.packageName))
+    }
     private fun routeTable(): JSONObject {
         val connectivity = app.getSystemService(android.net.ConnectivityManager::class.java)
         return obj("networks" to JSONArray(connectivity.allNetworks.mapNotNull { network ->
@@ -1153,24 +1160,30 @@ class Repository(private val app: ElarniApplication) {
         }
     }
     /** Reads the running core's counters into the speed, and into the other counters with [monitoring] on. [unlocked]: the
-     *  tick found the lock taken, so a speed for a connection that ended meanwhile is dropped. */
+     *  tick found the lock taken, so a speed for a connection that ended or switched meanwhile is dropped. */
     private fun sampleTraffic(monitoring: Boolean, unlocked: Boolean = false) {
         // A widget alone reads the counters for its speed line; the app reads them only on screen: for Home's speed
         // while it is in front, and for the other counters with monitoring on.
         if ((monitoring || inFront) && app.getSystemService(android.os.PowerManager::class.java).isInteractive || Widgets.shown(app)) {
-            val metrics = synchronized(sampling) {
-                val metrics = Native.call("getRuntimeMetrics")
-                val sample = TrafficRate.sample(metrics)
-                val rate = trafficSample?.let { TrafficRate.between(it, sample) }
-                trafficSample = sample
-                mutable.update { if (unlocked && it.connection != "connected") it else it.copy(metrics = if (monitoring) metrics else it.metrics, rate = rate ?: it.rate) }
-                metrics
+            val token = synchronized(sampling) {
+                if (unlocked && mutable.value.connection != "connected") return
+                trafficSampler.begin()
             }
-            Widgets.traffic(app, metrics, mutable.value)
+            val metrics = Native.call("getRuntimeMetrics")
+            val sample = TrafficRate.sample(metrics)
+            synchronized(sampling) {
+                if (unlocked && mutable.value.connection != "connected") return
+                val (accepted, rate) = trafficSampler.commit(token, sample)
+                if (!accepted) return
+                mutable.update { it.copy(metrics = if (monitoring) metrics else it.metrics, rate = rate ?: it.rate) }
+                Widgets.traffic(app, metrics, mutable.value)
+            }
         } else {
             // Back in front, a speed from before would be stale, and the first reading would average the time away.
-            synchronized(sampling) { trafficSample = null }
-            if (mutable.value.rate != null) mutable.update { it.copy(rate = null) }
+            synchronized(sampling) {
+                trafficSampler.reset()
+                if (mutable.value.rate != null) mutable.update { it.copy(rate = null) }
+            }
         }
     }
     suspend fun tick() {

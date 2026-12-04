@@ -1070,7 +1070,8 @@ class AndroidVpnE2E {
             ui.waitUntil(10_000) { repo.state.value.rate.let { it != null && it.up < fast } }
             // A test of a server that never answers holds the lock for its whole timeout.
             val slow = nodes.first { it.string("name") == "Silent" }.getString("id")
-            val probe = Executors.newSingleThreadExecutor().submit {
+            val executor = Executors.newSingleThreadExecutor()
+            val probe = executor.submit {
                 runCatching { call("ping", obj("id" to slow, "protocol" to "proxy", "url" to "http://10.0.2.2:$httpPort/", "timeout" to 15, "expectedStatus" to 200, "expectedBody" to "")) }
             }
             try {
@@ -1080,7 +1081,7 @@ class AndroidVpnE2E {
                 val rate = repo.state.value.rate
                 assertTrue("The speed stood still while the test held the lock: $rate", rate != null && rate.up >= fast)
                 assertTrue("The speed moved only once the test ended", repo.state.value.working)
-            } finally { probe.get(30, java.util.concurrent.TimeUnit.SECONDS) }
+            } finally { probe.get(30, java.util.concurrent.TimeUnit.SECONDS); executor.shutdown() }
         } }
     }
 

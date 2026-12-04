@@ -71,6 +71,8 @@ final class TunnelMethodChannel {
   var automationJitter: () -> Double = { Double.random(in: -1...1) }
   /// Failed switches that are putting the previous plan back right now; see `publicationRestored()`.
   var restoringPublication = 0
+  private var restorationWaiters: [CheckedContinuation<Void, Never>] = []
+  private var reconcilingPublication: (id: UUID, task: Task<Void, Error>)?
   /// One latency sample of a server through a probe core of its own, in milliseconds.
   var automationProbe: ([String: Any]) async throws -> Double = { try await TunnelMethodChannel.automaticNativeProbe($0).delay }
   /// Shared with the extension: the log level it reads and the lines it kept when it stopped.
@@ -119,14 +121,7 @@ final class TunnelMethodChannel {
           }
           // Stop must remain available even if the catalog cannot be opened.
           let stopping = ["disconnect", "repairTunnel"].contains(call.method)
-          let store = stopping ? try? self.subscriptionStore() : try self.subscriptionStore()
-          // Stop does not wait: it ends the switch and settles what it left.
-          if !stopping { await self.publicationRestored() }
-          if store?.runtimeReconciliationRequired == true {
-            try await self.commands.perform(intent: .disconnected) {
-              try await self.reconcileInterruptedPublication()
-            }
-          }
+          try await self.reconcileInterruptedIfNeeded(stopping: stopping)
           self.automationCommandReceived(call.method)
           if call.method == "setNodeIPPreference" {
             let arguments = try Self.arguments(call)
@@ -795,12 +790,7 @@ final class TunnelMethodChannel {
           try await performConnectionAction(action, confirm: true)
           continue
         }
-        await publicationRestored()
-        if try subscriptionStore().runtimeReconciliationRequired {
-          try await commands.perform(intent: .disconnected) {
-            try await self.reconcileInterruptedPublication()
-          }
-        }
+        try await reconcileInterruptedIfNeeded(stopping: false)
         let store = try subscriptionStore()
         let input = try store.normalizeClientInput(value)
         let routing = RoutingDomainDecoder.isRoutingLink(input.text)
@@ -832,13 +822,7 @@ final class TunnelMethodChannel {
     if stopping && confirm {
       guard await confirmLink(String(localized: "A link asks Elarni to disconnect."), action: String(localized: "Disconnect")) else { return }
     }
-    let recoveryStore = stopping ? try? subscriptionStore() : try subscriptionStore()
-    if !stopping { await publicationRestored() }
-    if recoveryStore?.runtimeReconciliationRequired == true {
-      try await commands.perform(intent: .disconnected) {
-        try await self.reconcileInterruptedPublication()
-      }
-    }
+    try await reconcileInterruptedIfNeeded(stopping: stopping)
     // The native control checks run no application, so NSApp is nil there.
     NSApp?.mainWindow?.deminiaturize(nil)
     NSApp?.activate(ignoringOtherApps: true)
@@ -992,7 +976,7 @@ final class TunnelMethodChannel {
     }
     if object["state"] as? String == "connected", commands.intent == .connected,
        let instance = object["instanceID"] as? String, let generation = object["generation"] as? UInt64,
-       let store = try? subscriptionStore(), let node = store.selectedNodeID() {
+       let store = try? subscriptionStore(), !store.publicationInProgress, let node = store.selectedNodeID() {
       // Hashing the route model and the plan takes tens of milliseconds with a large profile, on the
       // main thread at every poll; once per node, session and running plan is enough.
       let session = "\(node) \(instance):\(generation) \(object["configurationDigest"] as? String ?? "")"
@@ -1228,13 +1212,56 @@ final class TunnelMethodChannel {
     return store
   }
 
+  @MainActor
+  func beginPublicationRestoration() {
+    restoringPublication += 1
+  }
+
+  @MainActor
+  func endPublicationRestoration() {
+    restoringPublication -= 1
+    if restoringPublication == 0 {
+      let waiters = restorationWaiters
+      restorationWaiters = []
+      for waiter in waiters { waiter.resume() }
+    }
+  }
+
   /// A failed server switch puts the previous plan back under the catalog's mark of an interrupted
   /// switch, and clears the mark when the plan is back. A call that arrives meanwhile waits for
   /// that here: taking the mark for an interruption stops the tunnel and saves a Stop nobody gave.
   /// The window reads its state every second, also while recovery switches servers.
   @MainActor
   func publicationRestored() async {
-    if restoringPublication > 0 { await commands.settled() }
+    while restoringPublication > 0 {
+      await withCheckedContinuation { restorationWaiters.append($0) }
+    }
+  }
+
+  /// Waits for any active rollback to finish (unless `stopping`, which cancels it), then reconciles
+  /// an interrupted publication if its mark remains. Concurrent callers share one reconciliation
+  /// task so a waking read cannot cancel a Stop's in-flight reconciliation.
+  @MainActor
+  func reconcileInterruptedIfNeeded(stopping: Bool) async throws {
+    let store = stopping ? try? subscriptionStore() : try subscriptionStore()
+    while true {
+      if !stopping { await publicationRestored() }
+      guard store?.runtimeReconciliationRequired == true else { return }
+      if let active = reconcilingPublication {
+        try await active.task.value
+        continue
+      }
+      let id = UUID()
+      let task = Task { @MainActor in
+        try await self.commands.perform(intent: .disconnected) {
+          try await self.reconcileInterruptedPublication()
+        }
+      }
+      reconcilingPublication = (id, task)
+      defer { if reconcilingPublication?.id == id { reconcilingPublication = nil } }
+      try await task.value
+      return
+    }
   }
 
   @MainActor

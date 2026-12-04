@@ -961,8 +961,8 @@ extension TunnelMethodChannel {
     } catch {
       try store.rollbackPublication(recoveringAfterInterruption: true)
       // The mark is this switch's own until the previous plan is back or the way back fails.
-      restoringPublication += 1
-      defer { restoringPublication -= 1 }
+      beginPublicationRestoration()
+      defer { endPublicationRestoration() }
       try Task.checkCancellation()
       try requireAutomationContext(previous)
       if candidate.nodeID != previous.nodeID {

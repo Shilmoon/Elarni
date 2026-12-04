@@ -77,10 +77,6 @@ final class TunnelCommandCoordinator {
     for id in automatic { pending[id]?.cancel() }
   }
 
-  /// Ends when the work queued so far has ended.
-  @MainActor
-  func settled() async { await tail?.value }
-
   init(defaults: UserDefaults = .standard) {
     self.defaults = defaults
     if let data = defaults.object(forKey: Self.key) {
