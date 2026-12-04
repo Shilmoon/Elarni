@@ -1083,6 +1083,42 @@ func TestAndroidFallbackHandlesRecordTypesAndNotFoundWithoutRetry(t *testing.T) 
 	}
 }
 
+// Elarni (2.3): when the original fallbackResolver has no reachable pure-Go nameserver (matching
+// stock Android's absent /etc/resolv.conf for TXT/SRV/MX/NS), resolveViaFallback returns the
+// transport error with IsNotFound=false rather than misclassifying it as NXDOMAIN.
+func TestAndroidFallbackUnreachableNonCgoResolverPreservesTransportError(t *testing.T) {
+	refusedResolver := &net.Resolver{
+		PreferGo: true,
+		Dial: func(ctx context.Context, _, _ string) (net.Conn, error) {
+			return nil, errors.New("connection refused")
+		},
+	}
+	vpnDNS := startFakeDNS(t)
+	prevAndroid := useAndroidFallback.Swap(true)
+	androidFallbackResolver.Store(refusedResolver)
+	t.Cleanup(func() {
+		resetDNS()
+		androidFallbackResolver.Store(nil)
+		useAndroidFallback.Store(prevAndroid)
+	})
+
+	if err := setDNS(vpnDNS.address(), nil, time.Millisecond); err != nil {
+		t.Fatal(err)
+	}
+	resetDNS()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	_, err := net.DefaultResolver.LookupTXT(ctx, "txt.fallback.test")
+	if err == nil {
+		t.Fatal("expected transport error from unreachable fallback resolver")
+	}
+	var dnsErr *net.DNSError
+	if errors.As(err, &dnsErr) && dnsErr.IsNotFound {
+		t.Fatalf("unreachable fallback resolver error misclassified as IsNotFound: %v", err)
+	}
+}
+
 func answer(id uint16, question dnsmessage.Question, name string) []byte {
 	return answerWith(id, question, name, [4]byte{192, 0, 2, 1}, [16]byte{})
 }

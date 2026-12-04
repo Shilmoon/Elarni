@@ -239,6 +239,11 @@ func isNotFoundDNSError(err error) bool {
 	return errors.As(err, &dnsErr) && dnsErr.IsNotFound
 }
 
+// resolveViaFallback delegates post-resetDNS queries on Android to fallbackResolver (the original
+// net.DefaultResolver before setDNS), preserving exact parity with restoring net.DefaultResolver:
+// bionic cgo answers A/AAAA/CNAME/PTR, while TXT/SRV/MX/NS delegate to r's Go lookup methods
+// (answering when r has a reachable resolver, or returning r's transport error on stock Android
+// without /etc/resolv.conf, matching main). Only *net.DNSError{IsNotFound: true} maps to NXDOMAIN.
 func resolveViaFallback(ctx context.Context, r *net.Resolver, _ []byte, key question, id uint16) ([]byte, error) {
 	if r == nil {
 		return nil, errResolverClosed
