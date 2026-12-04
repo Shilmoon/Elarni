@@ -675,6 +675,43 @@ struct CoreChecks {
                  "the core was told while asleep or stopped")
       // UDP calls carried inside a connection on the old path came back only once the core heard of the change.
       try expect(ProviderPathCheck.settle <= .seconds(1), "a new network waits \(ProviderPathCheck.settle) for the core")
+      // After sleep, Wi-Fi may still be reconnecting while NWPath holds the pre-sleep signature.
+      try expect(ProviderPathCheck.wakeSettle >= .seconds(6), "wake settle shortened to \(ProviderPathCheck.wakeSettle)")
+    }
+    try check("path tracker keeps later moves across a refresh and does not back off while a refresh runs") {
+      var tracker = ProviderPathTracker()
+      tracker.pathChanged(signature: "wifi-a", satisfied: true, running: true)
+      try expect(tracker.corePath == "wifi-a" && !tracker.moved, "initial path marked moved")
+      // Wi-Fi A -> cellular B -> Wi-Fi C while the refresh for B is in flight.
+      tracker.pathChanged(signature: "cell-b", satisfied: true, running: true)
+      try expect(tracker.moved, "move to B not tracked")
+      let tokenB = tracker.token()
+      tracker.pathChanged(signature: "wifi-c", satisfied: true, running: true)
+      tracker.noteCore(tokenB)
+      try expect(tracker.corePath == "cell-b" && tracker.moved, "noteCore overwrote C or cleared moved")
+      try expect(tracker.delayAfterRefresh(code: "unchanged", stalled: false, yielded: false) == ProviderPathCheck.settle,
+                 "pending move C after unchanged refresh did not reschedule at settle")
+      // Move back to A while the tell for B is in flight must also remain moved.
+      tracker.noteCore(tracker.token())
+      try expect(tracker.corePath == "wifi-c" && !tracker.moved, "telling C did not clear moved")
+      tracker.pathChanged(signature: "cell-b", satisfied: true, running: true)
+      let tokenB2 = tracker.token()
+      tracker.pathChanged(signature: "wifi-c", satisfied: true, running: true)
+      tracker.noteCore(tokenB2)
+      try expect(tracker.corePath == "cell-b" && tracker.moved, "return to C during tell for B was lost")
+      // Path updates firing while a refresh is running (.switching) wait without incrementing retry backoff.
+      let generation = ProviderLifecycleGeneration(rawValue: 1)
+      for _ in 0..<5 {
+        try expect(tracker.delayWhenBusy(state: .switching(generation)) == nil, "busy switching scheduled retry")
+      }
+      try expect(tracker.retries == 0, "busy switching raised retry count to \(tracker.retries)")
+      try expect(tracker.delayAfterRefresh(code: "resolution_failed", stalled: false, yielded: false) == .seconds(12),
+                 "first real failure did not start at 12 s backoff")
+      // After telling the core cleanly, a failed lookup returns unchanged with no retry loop.
+      tracker.noteCore(tracker.token())
+      try expect(!tracker.moved && tracker.retries == 0, "noteCore did not reset moved/retries")
+      try expect(tracker.delayAfterRefresh(code: "unchanged", stalled: false, yielded: false) == nil,
+                 "unchanged refresh without new move still scheduled a retry")
     }
     try check("transfer checks run after connect, again soon after a first stall, and confirm two stalls in a row") {
       var transfer = ProviderTransferCheck(delay: 1, recheck: 2, interval: 30)
