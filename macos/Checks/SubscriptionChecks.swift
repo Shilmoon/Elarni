@@ -1430,9 +1430,40 @@ struct SubscriptionChecks {
     try expect(secrets.reads == 0, "the snapshot or store.pacingKeys read \(secrets.reads) Keychain items for probe keys")
     try expect(snapshotKeys == [probeFingerprint("example.com"), probeFingerprint("192.0.2.1")],
       "the snapshot does not name the server's SNI and address")
-    try expect(storedKeys == snapshotKeys, "store.pacingKeys differs from snapshot probeKeys")
-    try expect(snapshotKeys == probeKeys(outbound: try store.outbound(nodeID: nodeID)),
+    try expect(storedKeys == snapshotKeys && store.persistedPacingKeys(nodeID: nodeID) == snapshotKeys,
+      "store.pacingKeys differs from snapshot probeKeys")
+    let loadedOutbound = try store.outbound(nodeID: nodeID)
+    try expect(snapshotKeys == probeKeys(outbound: loadedOutbound),
       "the snapshot's probe keys differ from the native ones")
+    // A persisted record uses its stored lanes without recomputing from the outbound.
+    try expect(store.pacingKeys(nodeID: nodeID, outbound: [:]) == snapshotKeys,
+      "persisted record did not reuse its stored probeKeys")
+    // A legacy record saved before `probeKeys` existed keeps zero Keychain reads during snapshots,
+    // yet derives full address+SNI lanes from the already-loaded outbound without an extra read.
+    let catalogFile = directory.appendingPathComponent("subscriptions-v1.json")
+    let originalCatalogData = try Data(contentsOf: catalogFile)
+    var legacyJSON = try JSONSerialization.jsonObject(with: originalCatalogData) as! [String: Any]
+    var legacySubs = legacyJSON["subscriptions"] as! [[String: Any]]
+    var legacyNodes = legacySubs[0]["nodes"] as! [[String: Any]]
+    legacyNodes[0].removeValue(forKey: "probeKeys")
+    legacyNodes[0]["probeKey"] = "example.com"
+    legacySubs[0]["nodes"] = legacyNodes
+    legacyJSON["subscriptions"] = legacySubs
+    try JSONSerialization.data(withJSONObject: legacyJSON).write(to: catalogFile)
+    let legacyStore = try openStore()
+    // Warm subscription-level links cache once, then assert zero per-node Keychain reads.
+    _ = node(legacyStore)
+    secrets.reads = 0
+    try expect(Set(node(legacyStore)["probeKeys"] as? [String] ?? []) == [probeFingerprint("example.com")],
+      "legacy snapshot did not fall back to hashed probeKey")
+    try expect(legacyStore.persistedPacingKeys(nodeID: nodeID) == nil,
+      "legacy record unexpectedly reported persisted probeKeys")
+    try expect(legacyStore.pacingKeys(nodeID: nodeID) == [probeFingerprint("example.com")],
+      "legacy pacingKeys(nodeID:) did not fall back to hashed probeKey")
+    try expect(legacyStore.pacingKeys(nodeID: nodeID, outbound: loadedOutbound) == snapshotKeys,
+      "legacy record did not preserve address+SNI pacing from already-loaded outbound")
+    try expect(secrets.reads == 0, "legacy snapshot or pacingKeys read \(secrets.reads) Keychain items")
+    try originalCatalogData.write(to: catalogFile)
     try store.commitSelection(nodeID: nodeID)
     _ = try store.setFavorite(nodeID: nodeID, favorite: true)
     let revision = try store.configurationRevision(nodeID: nodeID)

@@ -760,12 +760,15 @@ extension TunnelMethodChannel {
   private func selectAutomatically(current: AutomationContext, healthy: Bool) async throws {
     let store = try subscriptionStore()
     var starts = ProbeStartSpacing()
-    func spaceProbe(_ node: String, deadline: Double, budget: Double) async throws {
-      let keys = store.pacingKeys(nodeID: node)
+    func spaceProbe(_ node: String, keys: Set<String>? = nil, deadline: Double, budget: Double) async throws {
+      let keys = keys ?? store.persistedPacingKeys(nodeID: node)
+        ?? (try? store.outbound(nodeID: node)).map { probeKeys(outbound: $0) }
+        ?? store.pacingKeys(nodeID: node)
       let start = max(automationNow(), starts.earliestStart(keys))
       guard start + budget <= deadline else { throw AutomationFailure.deadline }
       if start > automationNow() { try await automationSleep(max(0, start - automationNow())) }
       try requireAutomationContext(current)
+      guard automationNow() + budget <= deadline else { throw AutomationFailure.deadline }
       starts.started(keys, at: automationNow())
     }
     if !healthy {
@@ -824,17 +827,20 @@ extension TunnelMethodChannel {
       self.commands.invalidateAutomatic()
     }
     defer { roundDeadline.cancel() }
-    // A probe core's configuration for `node`, and the SOCKS port it listens on.
-    func probeConfig(_ node: String) throws -> String {
+    // A probe core's configuration for `node`, and its full hashed pacing lanes (reusing the
+    // already-loaded outbound for legacy records saved before `probeKeys` existed).
+    func probeConfig(_ node: String) throws -> (config: String, keys: Set<String>) {
       let snapshot = try store.routing.runtimeProbeConfiguration(subscriptionID: store.subscriptionID(nodeID: node))
       let outbound = try store.outbound(nodeID: node)
+      let keys = store.pacingKeys(nodeID: node, outbound: outbound)
       let settings = settingsStore.current.applyingIPPreference(try store.ipPreference(nodeID: node))
       var runtime = settings.compilerRuntime
       runtime["httpInboundEnabled"] = false
       runtime["allowLan"] = false
-      return try Self.compilePingConfig(outbound: outbound, socksPort: Self.freePort(),
+      let config = try Self.compilePingConfig(outbound: outbound, socksPort: Self.freePort(),
         routes: snapshot.routes, runtime: runtime, assetDirectory: snapshot.assetDirectory,
         profilePreferredIP: settings.profilePreferredIP)
+      return (config, keys)
     }
     func socksPort(_ config: String) throws -> Int {
       guard let object = try JSONSerialization.jsonObject(with: Data(config.utf8)) as? [String: Any],
@@ -861,18 +867,19 @@ extension TunnelMethodChannel {
       guard self.automationNow() + budget <= deadline else { unmeasured = unmeasured ?? node; continue }
       // This branch optimizes a verified healthy path. Outage recovery above
       // verifies permitted candidates through managed provider replacement.
-      let config: String
-      do { config = try probeConfig(node) } catch {
+      let prepared: (config: String, keys: Set<String>)
+      do { prepared = try probeConfig(node) } catch {
         automation.reject(node: node, transient: false, now: self.automationNow())
         if case SubscriptionError.keychainFailure = error {
           automationCandidateFailures[node] = AutomationFailure.missingCredentials.rawValue
         } else { automationCandidateFailures[node] = AutomationFailure.invalidConfiguration.rawValue }
         continue
       }
+      let config = prepared.config
       let port = try socksPort(config)
       do {
         try requireAutomationContext(candidate)
-        try await spaceProbe(node, deadline: deadline, budget: budget)
+        try await spaceProbe(node, keys: prepared.keys, deadline: deadline, budget: budget)
         try requireAutomationContext(candidate)
         let target = automationConfiguration.targets[0]
         let result = try await Self.automaticNativeProbe([
@@ -912,7 +919,7 @@ extension TunnelMethodChannel {
     var skipped = false
     while chosen != current.nodeID, !AutomationConfiguration.transferTargets.isEmpty {
       if skipped && automationNow() >= deadline { return }
-      guard let config = try? probeConfig(chosen) else { break }
+      guard let config = (try? probeConfig(chosen))?.config else { break }
       let port = try socksPort(config)
       let verdict = try await Self.automaticTransfer(["configJSON": config, "proxy": "socks5://127.0.0.1:\(port)"])
       try requireAutomationContext(current)

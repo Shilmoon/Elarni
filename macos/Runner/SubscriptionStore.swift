@@ -781,11 +781,26 @@ final class SubscriptionStore {
     return node.ipPreference
   }
 
-  /// The server's persisted hashed pacing lanes, with no Keychain read; empty when absent or Telegram.
+  /// The server's persisted hashed pacing lanes, with no Keychain read; `nil` for legacy records saved
+  /// before `probeKeys` existed (so callers that already loaded the outbound can derive full lanes).
+  func persistedPacingKeys(nodeID: String) -> Set<String>? {
+    guard let node = catalog.subscriptions.lazy.flatMap(\.nodes).first(where: { $0.id == nodeID }) else { return nil }
+    if node.format == "telegram" { return [] }
+    return node.probeKeys.map(Set.init)
+  }
+
+  /// The server's persisted hashed pacing lanes, with no Keychain read; falls back to legacy `probeKey`
+  /// when saved before `probeKeys`, or empty when absent or Telegram.
   func pacingKeys(nodeID: String) -> Set<String> {
     guard let node = catalog.subscriptions.lazy.flatMap(\.nodes).first(where: { $0.id == nodeID }),
           node.format != "telegram" else { return [] }
     return Set(node.pacingKeys)
+  }
+
+  /// Full hashed pacing lanes for `nodeID`, using persisted `probeKeys` when present (zero Keychain
+  /// reads) and deriving from the already-loaded `outbound` only for legacy records saved before `probeKeys`.
+  func pacingKeys(nodeID: String, outbound: [String: Any]) -> Set<String> {
+    persistedPacingKeys(nodeID: nodeID) ?? probeKeys(outbound: outbound)
   }
 
   func beginSelectionPublication() throws {
