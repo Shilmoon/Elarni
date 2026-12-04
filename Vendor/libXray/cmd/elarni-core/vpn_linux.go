@@ -49,6 +49,8 @@ type vpnRequest struct {
 	UDPMaxConnections int                       `json:"udpMaxConnections"`
 	RoutePolicy       *share.WindowsRoutePolicy `json:"routePolicy"`
 	RecordDiagnostics bool                      `json:"recordDiagnostics"`
+	// The servers the core changes between by itself (failover.go); none without it.
+	Failover *xray.FailoverSpec `json:"failover,omitempty"`
 }
 type linuxCommand struct {
 	// start, stop and reload come from the broker; pause goes only from the supervisor to its
@@ -102,7 +104,11 @@ type linuxReply struct {
 	Logs    []xray.LogEntry      `json:"logs,omitempty"`
 	// The connections view's entries that changed since the last frame.
 	Connections *xray.ConnectionsResult `json:"connections,omitempty"`
-	Lost        bool                    `json:"lost,omitempty"` // the tunnel ended without a stop; its supervisor waits
+	// The failover's status, when it changed.
+	Failover *xray.FailoverStatus `json:"failover,omitempty"`
+	Lost     bool                 `json:"lost,omitempty"` // the tunnel ended without a stop; its supervisor waits
+	// The worker's path generation (SocketPathChanged calls), sent when it changed and first by each tunnel.
+	PathGeneration *uint64 `json:"pathGeneration,omitempty"`
 }
 type linuxChild struct {
 	command *exec.Cmd
@@ -118,6 +124,7 @@ var linuxBroker struct {
 	child   *linuxChild
 	closed  bool
 	metrics *xray.RuntimeMetrics
+	path    *uint64 // the worker's path generation, once its running tunnel reported it
 }
 
 func linuxReadFrame(reader io.Reader, target any) error {
@@ -238,8 +245,9 @@ func startLinuxChild(command *exec.Cmd, events func(linuxReply)) (*linuxChild, e
 			if linuxReadFrame(output, &reply) != nil {
 				break
 			}
-			// Metrics, log lines, connections and a tunnel loss are events, not replies.
-			if reply.Metrics != nil || len(reply.Logs) > 0 || reply.Connections != nil || reply.Lost {
+			// Metrics, log lines, connections, the failover's status, the path generation and a tunnel loss are events,
+			// not replies.
+			if reply.Metrics != nil || len(reply.Logs) > 0 || reply.Connections != nil || reply.Failover != nil || reply.Lost || reply.PathGeneration != nil {
 				if reply.Lost {
 					child.up.Store(false)
 				}
@@ -378,8 +386,16 @@ func startVPN(payload json.RawMessage) (any, error) {
 				if reply.Metrics != nil || reply.Lost {
 					linuxBroker.metrics = reply.Metrics
 				}
+				if reply.PathGeneration != nil {
+					linuxBroker.path = reply.PathGeneration
+				} else if reply.Lost {
+					linuxBroker.path = nil
+				}
 				xray.AppendLogs(reply.Logs)
 				relayedConnections.add(reply.Connections)
+				if reply.Failover != nil || reply.Lost {
+					relayFailover(reply.Failover)
+				}
 			}
 		})
 		if err != nil {
@@ -389,7 +405,10 @@ func startVPN(payload json.RawMessage) (any, error) {
 		linuxBroker.child = child
 	}
 	linuxBroker.metrics = nil
+	linuxBroker.path = nil
 	linuxBroker.Unlock()
+	// The last tunnel's selector went with it.
+	relayFailover(nil)
 	reply, err := child.request(linuxCommand{Action: "start", Request: request, assets: assets}, 110*time.Second)
 	if err != nil {
 		// A supervisor that answered failed only this tunnel and waits for the next connect.
@@ -447,6 +466,7 @@ func stopVPN(payload json.RawMessage) (any, error) {
 	linuxBroker.Lock()
 	child := linuxBroker.child
 	linuxBroker.metrics = nil
+	linuxBroker.path = nil
 	linuxBroker.Unlock()
 	if child == nil {
 		return map[string]any{}, nil
@@ -510,12 +530,23 @@ func platformStop() error {
 	linuxBroker.child = nil
 	linuxBroker.closed = true
 	linuxBroker.metrics = nil
+	linuxBroker.path = nil
 	linuxBroker.Unlock()
+	relayFailover(nil)
 	if child != nil {
 		return child.stop()
 	}
 	return nil
 }
+func platformPathGeneration() (uint64, bool) {
+	linuxBroker.Lock()
+	defer linuxBroker.Unlock()
+	if linuxBroker.closed || linuxBroker.path == nil {
+		return 0, false
+	}
+	return *linuxBroker.path, true
+}
+
 func platformMetrics() (xray.RuntimeMetrics, error) {
 	linuxBroker.Lock()
 	defer linuxBroker.Unlock()
@@ -999,13 +1030,15 @@ func linuxWorker(ctx context.Context, input io.Reader, output io.Writer) (code i
 	case <-time.After(30 * time.Second):
 		return 1
 	}
+	// Its probes leave by the servers' outbounds, whose sockets carry the mark as the tunnel's do.
+	startFailover(command.Request.Failover)
 	// With a per-app gate the connections opened before the tunnel that the mover leaves outside it
 	// keep their network, as on Windows, and the mover resets those of the programs the tunnel
 	// takes. Where it cannot reset them, a listed app's would go on outside the tunnel, so they all go
 	// into it, as without a gate; so they do where a strict reverse-path filter would drop the kept
 	// ones' replies. This holds for the whole tunnel: a reload keeps the firewall. command.Network
 	// stays as the supervisor sent it, which a reload's network is compared with.
-	network.KeepOlder = xray.HasPerAppGate(string(config)) && !linuxStrictReversePath(os.ReadFile, linuxPhysicalName(network.Mark)) &&
+	network.KeepOlder = xray.HasPerAppGate(string(config)) && !linuxStrictReversePath(os.ReadFile, linuxKeptInterfaces(network.Mark, network.Name, network.Table)) &&
 		linuxResetsConnections()
 	if network.KeepOlder {
 		// Before the firewall goes in: those it keeps from the start.
@@ -1020,34 +1053,20 @@ func linuxWorker(ctx context.Context, input io.Reader, output io.Writer) (code i
 	}
 	log.Record(&log.GeneralMessage{Severity: log.Severity_Info, Content: linuxDNSLine(dns)})
 	// Marked sockets follow the kernel's physical route without re-binding, but pooled
-	// connections must learn that it moved, or that the system slept, and verify themselves.
-	wake := make(chan struct{}, 1)
-	var resumed atomic.Bool
-	notify := func() {
-		select {
-		case wake <- struct{}{}:
-		default:
-		}
-	}
-	routes, unsubscribe := make(chan netlink.RouteUpdate, 16), make(chan struct{})
-	defer close(unsubscribe)
-	// A link that comes or goes changes routes; without the subscription the links are read every second.
+	// connections must learn that it moved, was lost meanwhile, or that the system slept, and
+	// verify themselves.
+	// A link that comes or goes changes routes; while a subscription is down the links are read every second.
 	var routeChanges atomic.Uint64
-	subscribed := netlink.RouteSubscribe(routes, unsubscribe) == nil
-	if subscribed {
-		go func() {
-			for range routes {
-				routeChanges.Add(1)
-				notify()
-			}
-		}()
-	}
+	physical := func() [2]linuxRoute { return linuxPhysicalPath(network.Mark) }
+	path, stopPath := startPathObserver(pathSource[[2]linuxRoute]{read: physical, scope: linuxPathScope,
+		subscriptions: linuxPathSubscriptions(func() { routeChanges.Add(1) }), suspended: linuxSuspended}, defaultPathTiming, internet.SocketPathChanged)
+	defer stopPath()
 	var linksSeen uint64
 	var linksRead time.Time
 	var linksUnread bool
-	physical := func() [2]linuxRoute { return linuxPhysicalPath(network.Mark) }
-	go watchSocketPath(wake, &resumed, physical(), time.Second, physical, internet.SocketPathChanged)
-	sleep := newResumeClock(linuxSuspended)
+	// The path generation last sent to the supervisor, which passes it on to the app.
+	var pathSent bool
+	var pathLast uint64
 	if linuxWriteFrame(output, linuxReply{Ready: true}) != nil {
 		return 1
 	}
@@ -1074,6 +1093,7 @@ func linuxWorker(ctx context.Context, input io.Reader, output io.Writer) (code i
 	defer ticker.Stop()
 	var gate metricsGate
 	var connections connectionsCursor
+	var failover failoverCursor
 	// A reload keeps the route policy (sameSession), so the firewall it put back is the same.
 	firewall := firewallKeeper{check: network.firewallCheck(command.Request.RoutePolicy),
 		restore: func() error { return network.restoreFirewall(command.Request.RoutePolicy, dns) }}
@@ -1114,18 +1134,22 @@ func linuxWorker(ctx context.Context, input io.Reader, output io.Writer) (code i
 				return 1
 			}
 		case now := <-ticker.C:
-			if !xray.GetXrayState() {
-				return 1
-			}
-			// A firewall that cannot be put back ends the tunnel, as a core that stopped does;
-			// the line that says why goes out first.
-			if firewall.keep(now) != nil {
+			// The tunnel ends when its core stopped or lost its TUN, or when the firewall cannot be put
+			// back; the lines that say why go out first.
+			lastLogs := func() {
 				if logs := xray.ReadLogs(logCursor).Entries; len(logs) > 0 {
 					_ = linuxWriteFrame(output, linuxReply{Logs: logs})
 				}
+			}
+			if !xray.GetXrayState() {
+				lastLogs()
 				return 1
 			}
-			if changes := routeChanges.Load(); followOthers && (!subscribed || linksUnread || changes != linksSeen || now.Sub(linksRead) >= 10*time.Second) {
+			if firewall.keep(now) != nil {
+				lastLogs()
+				return 1
+			}
+			if changes := routeChanges.Load(); followOthers && (path.down.Load() > 0 || linksUnread || changes != linksSeen || now.Sub(linksRead) >= 10*time.Second) {
 				linksSeen, linksRead = changes, now
 				// Links that cannot be read leave no device exempt, and are read again with the next tick.
 				var others []string
@@ -1138,11 +1162,9 @@ func linuxWorker(ctx context.Context, input io.Reader, output io.Writer) (code i
 				if !slices.Equal(others, dns.others) && nft(network.otherVPNUpdate(others)) == nil {
 					dns.others = others
 					log.Record(&log.GeneralMessage{Severity: log.Severity_Info, Content: linuxDNSLine(dns)})
+					// A lookup that left through a device no VPN's any more kept that path.
+					network.forgetDNSFlowsOrWarn(true, dns)
 				}
-			}
-			if sleep.resumed() {
-				resumed.Store(true)
-				notify()
 			}
 			var reply linuxReply
 			if logs := xray.ReadLogs(logCursor).Entries; len(logs) > 0 {
@@ -1155,7 +1177,11 @@ func linuxWorker(ctx context.Context, input io.Reader, output io.Writer) (code i
 				}
 				reply.Connections = connections.read()
 			}
-			if (reply.Metrics != nil || reply.Logs != nil || reply.Connections != nil) && linuxWriteFrame(output, reply) != nil {
+			reply.Failover = failover.read()
+			if generation := internet.PathGeneration(); !pathSent || generation != pathLast {
+				reply.PathGeneration, pathSent, pathLast = &generation, true, generation
+			}
+			if (reply.Metrics != nil || reply.Logs != nil || reply.Connections != nil || reply.Failover != nil || reply.PathGeneration != nil) && linuxWriteFrame(output, reply) != nil {
 				return 1
 			}
 		}
@@ -1165,42 +1191,131 @@ func linuxWorker(ctx context.Context, input io.Reader, output io.Writer) (code i
 type linuxRoute struct {
 	link            int
 	gateway, source string
+	table           int // the routing table the lookup answered from
 }
 
 // linuxPhysicalPath is the route the kernel picks for marked sockets, per family. The
 // lookup (ip route get ... mark) sends nothing; documentation addresses follow the default.
 func linuxPhysicalPath(mark uint32) (path [2]linuxRoute) {
 	for i, destination := range []string{"192.0.2.1", "2001:db8::1"} {
-		if routes, err := netlink.RouteGetWithOptions(net.ParseIP(destination), &netlink.RouteGetOptions{Mark: mark}); err == nil && len(routes) > 0 {
-			path[i] = linuxRoute{routes[0].LinkIndex, routes[0].Gw.String(), routes[0].Src.String()}
+		routes, err := netlink.RouteGetWithOptions(net.ParseIP(destination), &netlink.RouteGetOptions{Mark: mark})
+		if err == nil && len(routes) > 0 && routes[0].Type == unix.RTN_UNICAST {
+			path[i] = linuxRoute{routes[0].LinkIndex, routes[0].Gw.String(), routes[0].Src.String(), routes[0].Table}
+			continue
 		}
+		// Elarni: a route that filters the documentation prefix (unreachable, prohibit, blackhole or
+		// throw 192.0.2.0/24) answers every lookup alike, which would hide a change of the default
+		// route: read that route itself.
+		path[i] = linuxMainDefault([2]int{netlink.FAMILY_V4, netlink.FAMILY_V6}[i])
 	}
 	return path
 }
 
-// linuxStrictReversePath reports whether the IPv4 reverse-path filter is strict (1) on the physical
-// interface iface: the kernel takes the higher of the values for all interfaces and for iface. A
-// kept connection's replies then fail the check, whose route points into the tunnel, and are
-// dropped: the connection hangs instead of reconnecting. A value it cannot read, or no interface,
-// counts as strict. read is os.ReadFile, which a test replaces.
-func linuxStrictReversePath(read func(string) ([]byte, error), iface string) bool {
-	// No interface name is empty, "." or "..", or holds a slash; a VLAN's holds a dot.
-	if iface == "" || iface == "." || iface == ".." || strings.Contains(iface, "/") {
-		return true
+// linuxMainDefault is the family's default route in the main table that the kernel ranks first
+// (the lowest priority), as a path sample; none gives the empty one.
+func linuxMainDefault(family int) linuxRoute {
+	routes, err := netlink.RouteListFiltered(family, &netlink.Route{Table: unix.RT_TABLE_MAIN, Type: unix.RTN_UNICAST},
+		netlink.RT_FILTER_TABLE|netlink.RT_FILTER_TYPE)
+	if err != nil {
+		return linuxRoute{}
 	}
-	mode := 0
-	for _, name := range []string{"all", iface} {
+	var first *netlink.Route
+	for i := range routes {
+		route := &routes[i]
+		if route.Dst != nil {
+			if ones, _ := route.Dst.Mask.Size(); ones != 0 {
+				continue
+			}
+		}
+		if first == nil || route.Priority < first.Priority {
+			first = route
+		}
+	}
+	if first == nil {
+		return linuxRoute{}
+	}
+	link, gateway := first.LinkIndex, first.Gw
+	if link == 0 && len(first.MultiPath) > 0 && first.MultiPath[0] != nil {
+		link, gateway = first.MultiPath[0].LinkIndex, first.MultiPath[0].Gw
+	}
+	return linuxRoute{link, gateway.String(), first.Src.String(), first.Table}
+}
+
+// linuxStrictReversePath reports whether the IPv4 reverse-path filter is strict (1) on any of the
+// interfaces kept IPv4 connections use: the kernel takes the higher of the values for all interfaces
+// and for the one a packet arrives on. A kept IPv4 connection's replies then fail the check, whose
+// route points into the tunnel, and are dropped: the connection hangs instead of reconnecting. With
+// no IPv4 interface (for example an IPv6-only host) there are no kept IPv4 connections, so IPv4
+// rp_filter cannot drop anything and this returns false. A link whose per-interface file is absent
+// (removed concurrently or without IPv4 setup) is skipped; any other unreadable value or invalid
+// name fails closed as strict. read is os.ReadFile, which a test replaces.
+func linuxStrictReversePath(read func(string) ([]byte, error), ifaces []string) bool {
+	if len(ifaces) == 0 {
+		return false
+	}
+	value := func(name string) (int, error) {
 		text, err := read("/proc/sys/net/ipv4/conf/" + name + "/rp_filter")
 		if err != nil {
-			return true
+			return 0, err
 		}
-		value, err := strconv.Atoi(strings.TrimSpace(string(text)))
-		if err != nil {
-			return true
-		}
-		mode = max(mode, value)
+		return strconv.Atoi(strings.TrimSpace(string(text)))
 	}
-	return mode == 1
+	all, err := value("all")
+	if err != nil {
+		return true
+	}
+	for _, iface := range ifaces {
+		// No interface name is empty, "." or "..", or holds a slash; a VLAN's holds a dot.
+		if iface == "" || iface == "." || iface == ".." || strings.Contains(iface, "/") {
+			return true
+		}
+		mode, err := value(iface)
+		if errors.Is(err, os.ErrNotExist) {
+			continue
+		}
+		if err != nil || max(all, mode) == 1 {
+			return true
+		}
+	}
+	return false
+}
+
+// linuxKeptInterfaces names every up, non-loopback, non-tunnel interface that an IPv4 route uses
+// (in any table except local and the tunnel's own table), including the default marked IPv4 uplink
+// as well as interfaces with more specific routes. On an IPv6-only host with no IPv4 routes this
+// returns an empty slice; on a netlink error it returns a sentinel empty name so the caller fails
+// closed.
+func linuxKeptInterfaces(mark uint32, tunnel string, table int) []string {
+	routes, err := netlink.RouteListFiltered(netlink.FAMILY_V4, &netlink.Route{Table: unix.RT_TABLE_UNSPEC}, netlink.RT_FILTER_TABLE)
+	if err != nil {
+		return []string{""}
+	}
+	names := []string{}
+	if physical := linuxPhysicalName(mark); physical != "" && physical != tunnel {
+		names = append(names, physical)
+	}
+	add := func(index int) {
+		link, err := netlink.LinkByIndex(index)
+		if err != nil {
+			return
+		}
+		attributes := link.Attrs()
+		if attributes.Flags&net.FlagUp != 0 && attributes.Flags&net.FlagLoopback == 0 && attributes.Name != tunnel && !slices.Contains(names, attributes.Name) {
+			names = append(names, attributes.Name)
+		}
+	}
+	for _, route := range routes {
+		if route.Table == unix.RT_TABLE_LOCAL || route.Table == table {
+			continue
+		}
+		if route.LinkIndex > 0 {
+			add(route.LinkIndex)
+		}
+		for _, hop := range route.MultiPath {
+			add(hop.LinkIndex)
+		}
+	}
+	return names
 }
 
 // linuxPhysicalName is the name of the interface the kernel sends marked IPv4 sockets out of, or ""

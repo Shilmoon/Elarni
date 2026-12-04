@@ -1,0 +1,1877 @@
+import 'dart:async';
+import 'dart:convert';
+import 'dart:io';
+
+import 'package:flutter/cupertino.dart' show CupertinoIcons;
+import 'package:flutter/material.dart';
+import 'package:flutter/semantics.dart' show CustomSemanticsAction;
+import 'package:flutter/services.dart';
+
+import 'elarni_widgets.dart';
+import 'geodata.dart';
+import 'profile_lists.dart';
+import 'routing_overview.dart';
+import 'rule_check.dart';
+import 'strings.dart';
+
+/// A downloaded domain list of a profile, with its link as edited.
+typedef ManagedRow = ({Map<String, dynamic> source, TextEditingController url});
+
+// Mirrors the per-target checks of native decode_routing: routing.rs
+// validation and the IP rule check in compiler.rs (native/elarni-domain).
+bool validIpTarget(String text) {
+  // Rust char::is_whitespace; RegExp \s differs at U+0085 and U+FEFF.
+  if (RegExp(r'[\t-\r \u0085   -     　]').hasMatch(text) ||
+      utf8.encode(text).length > 512) {
+    return false;
+  }
+  final target = text.replaceFirst(RegExp('^!+'), '');
+  if (RegExp('^(geoip|ext|ext-ip):').hasMatch(target)) return true;
+  final slash = target.indexOf('/');
+  final address = slash < 0 ? target : target.substring(0, slash);
+  final List<int> bytes;
+  try {
+    // Unlike InternetAddress.tryParse, these match Rust's IpAddr grammar on
+    // every platform: no scope IDs and no leading zeros.
+    bytes = address.contains(':')
+        ? Uri.parseIPv6Address(address)
+        : Uri.parseIPv4Address(address);
+  } on Object {
+    // Some malformed input such as 1:2:3:4:5:6:7::8 throws IndexError.
+    return false;
+  }
+  if (slash < 0) return true;
+  final prefix = target.substring(slash + 1);
+  // Rust u8 parsing: an optional + and decimal digits.
+  final bits = RegExp(r'^\+?[0-9]+$').hasMatch(prefix)
+      ? int.tryParse(prefix)
+      : null;
+  return bits != null && bits <= bytes.length * 8;
+}
+
+/// Whether [rule] goes into a group's network rules rather than its site
+/// rules: an address, a network, a geoip: list, or one inverted with !.
+bool isNetworkRule(String rule) {
+  final text = rule.trim();
+  if (text.startsWith('!')) return true;
+  if (RegExp('^(geoip|ext-ip):', caseSensitive: false).hasMatch(text)) {
+    return true;
+  }
+  final slash = text.indexOf('/');
+  return InternetAddress.tryParse(
+        slash < 0 ? text : text.substring(0, slash),
+      ) !=
+      null;
+}
+
+/// The prefixes Xray reads on a site rule; a rule without one matches any
+/// name that contains it.
+const _sitePrefixes = {
+  'geosite',
+  'ext',
+  'ext-site',
+  'ext-domain',
+  'regexp',
+  'domain',
+  'full',
+  'keyword',
+  'dotless',
+};
+
+/// Whether site [rule] has no prefix, so it matches any name containing it.
+bool isPlainRule(String rule) {
+  if (isNetworkRule(rule)) return false;
+  final colon = rule.indexOf(':');
+  return colon < 0 ||
+      !_sitePrefixes.contains(rule.substring(0, colon).toLowerCase());
+}
+
+String _host(String url) => Uri.tryParse(url)?.host.nonEmpty ?? url;
+
+extension on String {
+  String? get nonEmpty => isEmpty ? null : this;
+}
+
+/// What [rule] matches, in words.
+String describeRule(String rule, ProfileLists lists) {
+  final text = rule.trim();
+  if (lists.list(text) case (:final kind, :final code, :final info)) {
+    final sites = kind == ListKind.sites;
+    final String words;
+    if (info != null) {
+      final count = l10n.routingEntryCount(info.count);
+      final size = sites
+          ? l10n.routingSitesCount(info.count, count)
+          : l10n.routingNetworksCount(info.count, count);
+      final examples = info.examples.join(', ');
+      words = switch ((sites, examples.isEmpty)) {
+        (true, false) => l10n.ruleSiteList(size, examples),
+        (true, true) => l10n.ruleSiteListSize(size),
+        (false, false) => l10n.ruleNetworkList(size, examples),
+        (false, true) => l10n.ruleNetworkListSize(size),
+      };
+    } else if (lists.of(kind) != null) {
+      words = l10n.ruleListMissing(code);
+    } else {
+      words = sites ? l10n.ruleSiteListNotRead : l10n.ruleNetworkListNotRead;
+    }
+    return isInvertedRule(text) ? '${l10n.ruleOutsideList} $words' : words;
+  }
+  if (isNetworkRule(text)) {
+    final inverted = text.startsWith('!');
+    final network = text.replaceFirst(RegExp('^!+'), '');
+    if (RegExp('^(ext|ext-ip):', caseSensitive: false).hasMatch(network)) {
+      return l10n.ruleExtFile(network.split(':')[1]);
+    }
+    return inverted
+        ? l10n.ruleNotNetwork(network)
+        : network.contains('/')
+        ? l10n.ruleNetwork(network)
+        : l10n.ruleAddress(network);
+  }
+  final colon = text.indexOf(':');
+  final prefix = colon < 0 ? '' : text.substring(0, colon).toLowerCase();
+  final value = text.substring(colon + 1);
+  return switch (prefix) {
+    'ext' ||
+    'ext-site' ||
+    'ext-domain' => l10n.ruleExtFile(value.split(':').first),
+    'regexp' => l10n.ruleRegexp(value),
+    'domain' when !value.replaceFirst(RegExp(r'^\.'), '').contains('.') =>
+      l10n.ruleTld(value.replaceFirst(RegExp(r'^\.'), '')),
+    'domain' => l10n.ruleDomain(value.replaceFirst(RegExp(r'^\.'), '')),
+    'full' => l10n.ruleFull(value),
+    'keyword' => l10n.ruleKeyword(value),
+    'dotless' => l10n.ruleDotless(value),
+    _ => l10n.rulePlain(text),
+  };
+}
+
+/// What [rule] holds, for its details under its name and size: a read
+/// list's first sites or networks, else [describeRule].
+String ruleSummary(String rule, ProfileLists lists) {
+  final text = rule.trim();
+  if (lists.list(text) case (kind: _, code: _, :final info?)) {
+    final examples = [
+      ...info.examples,
+      if (info.count > info.examples.length) '…',
+    ].join(' · ');
+    // Its examples are of the list, not of what is outside it.
+    return isInvertedRule(text) ? l10n.ruleOutsideList : examples;
+  }
+  return describeRule(rule, lists);
+}
+
+/// The Rules tab: the rule groups in the order they are checked, each rule a
+/// chip that says what it is, and what no rule takes at the end.
+///
+/// The group's rules stay in [fields], one per line, as the text boxes edit
+/// them; the lanes read and write those lines.
+class RuleLanes extends StatefulWidget {
+  const RuleLanes({
+    super.key,
+    required this.fields,
+    required this.order,
+    required this.onOrder,
+    required this.proxyFallback,
+    required this.onFallback,
+    required this.sources,
+    required this.onAddSource,
+    required this.onSource,
+    required this.lists,
+    this.extras = const {},
+    this.overlaps = const {},
+  });
+
+  /// '<Group>Sites' and '<Group>Ip' for each group, as [ruleKey] names it.
+  final Map<String, TextEditingController> fields;
+  final List<RuleAction> order;
+  final ValueChanged<List<RuleAction>> onOrder;
+  final bool proxyFallback;
+  final ValueChanged<bool> onFallback;
+  final List<ManagedRow> sources;
+
+  /// Adds a downloaded list to a group; false when no more fit.
+  final bool Function(String url, RuleAction action) onAddSource;
+
+  /// Moves a downloaded list to [to], or removes it when [to] is null.
+  final void Function(ManagedRow row, RuleAction? to) onSource;
+  final ProfileLists lists;
+
+  /// More controls in a group's header, such as Direct's preset.
+  final Map<RuleAction, Widget> extras;
+
+  /// What groups checked earlier take of each rule, by group and rule.
+  final Map<RuleHit, Overlap> overlaps;
+
+  @override
+  State<RuleLanes> createState() => _RuleLanesState();
+}
+
+class _RuleLanesState extends State<RuleLanes> {
+  final _adds = {
+    for (final action in RuleAction.values) action: TextEditingController(),
+  };
+  final _addErrors = <RuleAction, String>{};
+  final _asText = <RuleAction>{};
+  final _showAll = <RuleAction>{};
+
+  /// The chip whose details show: a rule, or a downloaded list's id.
+  ({RuleAction action, String rule})? _selected;
+
+  // Single sites past this many share one chip until it is opened.
+  static const _shownSingles = 8;
+
+  @override
+  void dispose() {
+    for (final field in _adds.values) {
+      field.dispose();
+    }
+    super.dispose();
+  }
+
+  String _key(RuleAction action, {required bool network}) =>
+      '${ruleKey(action)}${network ? 'Ip' : 'Sites'}';
+
+  List<String> _lines(String key) => widget.fields[key]!.text
+      .split(RegExp(r'[\r\n]+'))
+      .map((line) => line.trim())
+      .where((line) => line.isNotEmpty)
+      .toList();
+
+  void _write(String key, List<String> lines) =>
+      widget.fields[key]!.text = lines.join('\n');
+
+  // A chip's rule is wherever the group holds it, site or network rules,
+  // whatever its text looks like: an ext: list can be either.
+  void _remove(RuleAction action, String rule) {
+    for (final network in [false, true]) {
+      final key = _key(action, network: network);
+      final lines = _lines(key);
+      if (lines.contains(rule)) {
+        _write(key, lines..removeWhere((line) => line == rule));
+      }
+    }
+    setState(() {
+      if (_selected == (action: action, rule: rule)) _selected = null;
+    });
+  }
+
+  void _move(RuleAction from, RuleAction to, String rule) {
+    for (final network in [false, true]) {
+      final source = _key(from, network: network);
+      final lines = _lines(source);
+      if (!lines.contains(rule)) continue;
+      _write(source, lines..removeWhere((line) => line == rule));
+      final target = _key(to, network: network);
+      final into = _lines(target);
+      if (!into.contains(rule)) _write(target, into..add(rule));
+    }
+    // The chip, with its popover, is now in the other group.
+    setState(() => _selected = null);
+  }
+
+  void _replace(RuleAction action, String rule, String next) {
+    final key = _key(action, network: false);
+    final lines = _lines(key);
+    final at = lines.indexOf(rule);
+    if (at < 0) return;
+    if (lines.contains(next)) {
+      lines.removeAt(at);
+    } else {
+      lines[at] = next;
+    }
+    _write(key, lines);
+    setState(() => _selected = null);
+  }
+
+  /// Adds each rule of the group's add field; nothing when one is wrong.
+  void _addTyped(RuleAction action) {
+    final field = _adds[action]!;
+    // No rule has a space: a pasted list adds each of its rules.
+    final items = field.text
+        .split(RegExp(r'\s+'))
+        .where((item) => item.isNotEmpty)
+        .toList();
+    if (items.isEmpty) return;
+    for (final item in items) {
+      if (!_isLink(item) && isNetworkRule(item) && !validIpTarget(item)) {
+        setState(() => _addErrors[action] = l10n.ruleInvalidAddress(item));
+        return;
+      }
+    }
+    for (final item in items) {
+      if (_isLink(item)) {
+        if (!widget.onAddSource(item, action)) {
+          setState(() => _addErrors[action] = l10n.routingListLimit);
+          return;
+        }
+      } else {
+        _addRule(action, item);
+      }
+    }
+    field.clear();
+    setState(() => _addErrors.remove(action));
+  }
+
+  static bool _isLink(String text) =>
+      RegExp(r'^https?://', caseSensitive: false).hasMatch(text);
+
+  void _addRule(RuleAction action, String rule) {
+    final key = _key(action, network: isNetworkRule(rule));
+    final lines = _lines(key);
+    if (!lines.contains(rule)) _write(key, lines..add(rule));
+  }
+
+  Future<void> _pickList(RuleAction action) async {
+    final used = <String, RuleAction>{
+      for (final group in RuleAction.values)
+        for (final network in [false, true])
+          for (final rule in _lines(_key(group, network: network)))
+            if (widget.lists.list(rule) case (
+              :final kind,
+              :final code,
+              info: _,
+            ))
+              '${kind == ListKind.sites ? 'geosite' : 'geoip'}:$code': group,
+    };
+    final rule = await pickList(
+      context,
+      title: l10n.addListTo(actionName(action)),
+      lists: widget.lists,
+      used: used,
+    );
+    if (rule != null && mounted) {
+      _addRule(action, rule);
+      setState(() {});
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final subtle = TextStyle(
+      color: Theme.of(context).colorScheme.onSurfaceVariant,
+    );
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        Text(l10n.routingLanesHint, style: subtle),
+        const SizedBox(height: 10),
+        ReorderableListView(
+          shrinkWrap: true,
+          physics: const NeverScrollableScrollPhysics(),
+          buildDefaultDragHandles: false,
+          // The new index already leaves out the moved group.
+          onReorderItem: (from, to) {
+            final order = [...widget.order];
+            order.insert(to, order.removeAt(from));
+            widget.onOrder(order);
+          },
+          children: [
+            for (final (index, action) in widget.order.indexed)
+              _lane(context, index, action),
+          ],
+        ),
+        ?_managed(context),
+        _Box(
+          key: const Key('routing-fallback-row'),
+          child: Row(
+            children: [
+              Expanded(
+                child: Text(
+                  l10n.routingStepOther,
+                  style: const TextStyle(fontWeight: FontWeight.w600),
+                ),
+              ),
+              ElarniSelect<bool>(
+                key: const Key('routing-fallback'),
+                value: widget.proxyFallback,
+                items: [
+                  DropdownMenuItem(value: true, child: Text(l10n.useProxy)),
+                  DropdownMenuItem(
+                    value: false,
+                    child: Text(l10n.connectDirectly),
+                  ),
+                ],
+                onChanged: (value) {
+                  if (value != null) widget.onFallback(value);
+                },
+              ),
+            ],
+          ),
+        ),
+      ],
+    );
+  }
+
+  /// Moves the group at [index] by [step]: up is -1.
+  void _shift(int index, int step) {
+    final to = index + step;
+    if (to < 0 || to >= widget.order.length) return;
+    final order = [...widget.order];
+    widget.onOrder(order..insert(to, order.removeAt(index)));
+  }
+
+  /// A group's drag handle, which a keyboard reaches too: ↑ and ↓ move the
+  /// group, as do a screen reader's Move up and Move down.
+  Widget _handle(int index, RuleAction action) => Semantics(
+    customSemanticsActions: {
+      if (index > 0)
+        CustomSemanticsAction(label: l10n.moveGroupUp): () => _shift(index, -1),
+      if (index < widget.order.length - 1)
+        CustomSemanticsAction(label: l10n.moveGroupDown): () =>
+            _shift(index, 1),
+    },
+    child: Focus(
+      key: ValueKey('routing-drag-focus:${action.name}'),
+      onKeyEvent: (node, event) {
+        if (event is! KeyDownEvent && event is! KeyRepeatEvent) {
+          return KeyEventResult.ignored;
+        }
+        final step = switch (event.logicalKey) {
+          LogicalKeyboardKey.arrowUp => -1,
+          LogicalKeyboardKey.arrowDown => 1,
+          _ => 0,
+        };
+        if (step == 0) return KeyEventResult.ignored;
+        _shift(index, step);
+        return KeyEventResult.handled;
+      },
+      child: Builder(
+        builder: (context) {
+          final scheme = Theme.of(context).colorScheme;
+          return Container(
+            decoration: BoxDecoration(
+              borderRadius: BorderRadius.circular(4),
+              border: Border.all(
+                color: Focus.of(context).hasFocus
+                    ? scheme.primary
+                    : Colors.transparent,
+                width: 2,
+              ),
+            ),
+            child: Icon(
+              Icons.drag_indicator,
+              key: ValueKey('routing-drag:${action.name}'),
+              size: 18,
+              color: scheme.outline,
+            ),
+          );
+        },
+      ),
+    ),
+  );
+
+  /// The downloaded lists, in the order the core checks them: after every
+  /// group's rules.
+  Widget? _managed(BuildContext context) {
+    final rows = [
+      for (final row in widget.sources)
+        if (RuleAction.values.any(
+          (action) => action.name == row.source['destination'],
+        ))
+          row,
+    ];
+    if (rows.isEmpty) return null;
+    final scheme = Theme.of(context).colorScheme;
+    // Runs of lists that go the same way.
+    final runs = <(RuleAction, List<ManagedRow>)>[];
+    for (final row in rows) {
+      final action = RuleAction.values.byName('${row.source['destination']}');
+      if (runs.lastOrNull case (final last, final items) when last == action) {
+        items.add(row);
+      } else {
+        runs.add((action, [row]));
+      }
+    }
+    Widget chip(RuleAction action, ManagedRow row) {
+      final id = '${row.source['id']}';
+      void remove() {
+        widget.onSource(row, null);
+        setState(() => _selected = null);
+      }
+
+      return _popover(
+        action: action,
+        rule: 'source:$id',
+        details: (close) => _details(context, action, 'source:$id', row, close),
+        chip: (open) => RuleChip(
+          key: ValueKey('routing-chip:source:$id'),
+          label: _host(row.url.text.trim()),
+          detail: l10n.routingDownloadedList,
+          selected: _selected == (action: action, rule: 'source:$id'),
+          tooltip: row.url.text.trim(),
+          onTap: open,
+          onRemove: remove,
+          removeKey: ValueKey('routing-remove:source:$id'),
+        ),
+      );
+    }
+
+    return _Box(
+      key: const Key('routing-managed-lists'),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          Text(
+            l10n.routingManagedSection,
+            style: TextStyle(
+              color: scheme.onSurfaceVariant,
+              fontSize: 12.5,
+              fontWeight: FontWeight.w600,
+            ),
+          ),
+          for (final (action, items) in runs)
+            Padding(
+              padding: const EdgeInsets.only(top: 8),
+              child: Row(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Padding(
+                    padding: const EdgeInsets.only(top: 4),
+                    child: RuleOutcome(action),
+                  ),
+                  const SizedBox(width: 8),
+                  Expanded(
+                    child: Wrap(
+                      spacing: 6,
+                      runSpacing: 6,
+                      children: [for (final row in items) chip(action, row)],
+                    ),
+                  ),
+                ],
+              ),
+            ),
+        ],
+      ),
+    );
+  }
+
+  Widget _lane(BuildContext context, int index, RuleAction action) {
+    final scheme = Theme.of(context).colorScheme;
+    final subtle = TextStyle(color: scheme.onSurfaceVariant);
+    // Save keeps each rule once; so do the chips.
+    final rules = {
+      ..._lines(_key(action, network: false)),
+      ..._lines(_key(action, network: true)),
+    }.toList();
+    final counts = widget.lists.counts;
+    final chips = <Widget>[], singles = <Widget>[];
+    for (final rule in rules) {
+      final (:name, :size) = ruleText(rule, counts);
+      final plain = isPlainRule(rule);
+      final overlap = widget.overlaps[(action: action, rule: rule)];
+      final chip = _popover(
+        action: action,
+        rule: rule,
+        details: (close) =>
+            _details(context, action, rule, null, close, overlap: overlap),
+        chip: (open) => RuleChip(
+          key: ValueKey('routing-chip:$rule'),
+          label: name,
+          detail: plain ? l10n.routingContains : size,
+          warn: plain,
+          overlap: overlap,
+          selected: _selected == (action: action, rule: rule),
+          tooltip: rule,
+          onTap: open,
+          onRemove: () => _remove(action, rule),
+          removeKey: ValueKey('routing-remove:$rule'),
+        ),
+      );
+      (size == null && widget.lists.list(rule) == null ? singles : chips).add(
+        chip,
+      );
+    }
+    final collapse =
+        singles.length > _shownSingles && !_showAll.contains(action);
+    final count = rules.length;
+    final text = _asText.contains(action);
+    return _Box(
+      key: ValueKey('routing-lane:${action.name}'),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          LayoutBuilder(
+            builder: (context, constraints) {
+              final title = [
+                ReorderableDragStartListener(
+                  index: index,
+                  child: Tooltip(
+                    message: l10n.dragToReorder,
+                    child: MouseRegion(
+                      cursor: SystemMouseCursors.grab,
+                      child: _handle(index, action),
+                    ),
+                  ),
+                ),
+                const SizedBox(width: 8),
+                RuleOutcome(action),
+                const SizedBox(width: 8),
+                // The count takes the free space: the actions sit at the end.
+                Expanded(
+                  child: Text(l10n.routingRuleCount(count), style: subtle),
+                ),
+              ];
+              final actions = [
+                ?widget.extras[action],
+                TextButton(
+                  key: ValueKey('routing-text:${action.name}'),
+                  onPressed: () => setState(() {
+                    text ? _asText.remove(action) : _asText.add(action);
+                    _selected = null;
+                  }),
+                  child: Text(text ? l10n.showRules : l10n.editAsText),
+                ),
+              ];
+              // A narrow lane puts its actions on a row of their own.
+              if (constraints.maxWidth >= 480) {
+                return Row(children: [...title, ...actions]);
+              }
+              return Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  Row(children: title),
+                  Wrap(alignment: WrapAlignment.end, children: actions),
+                ],
+              );
+            },
+          ),
+          if (text) ...[
+            for (final (network, label, hint) in [
+              (false, l10n.domains, l10n.domainRulesHint),
+              (true, l10n.ipAddressesAndNetworks, l10n.ipRulesHint),
+            ])
+              Padding(
+                padding: const EdgeInsets.symmetric(vertical: 8),
+                child: TextField(
+                  key: ValueKey(
+                    'routing-field:${_key(action, network: network)}',
+                  ),
+                  controller: widget.fields[_key(action, network: network)],
+                  minLines: 2,
+                  maxLines: 8,
+                  decoration: InputDecoration(
+                    labelText: label,
+                    helperText: hint,
+                    helperMaxLines: 3,
+                  ),
+                ),
+              ),
+          ] else ...[
+            if (count > 0) ...[
+              const SizedBox(height: 8),
+              Wrap(
+                spacing: 6,
+                runSpacing: 6,
+                children: [
+                  ...chips,
+                  ...collapse ? singles.take(_shownSingles) : singles,
+                  if (collapse)
+                    ActionChip(
+                      key: ValueKey('routing-more:${action.name}'),
+                      label: Text(
+                        l10n.routingMoreRules(singles.length - _shownSingles),
+                      ),
+                      onPressed: () => setState(() => _showAll.add(action)),
+                    ),
+                ],
+              ),
+            ],
+            const SizedBox(height: 8),
+            _addRow(context, action),
+          ],
+        ],
+      ),
+    );
+  }
+
+  /// A [chip] that opens [details] under it, over the page, so nothing
+  /// below moves; Esc, a click outside or a second click closes them.
+  Widget _popover({
+    required RuleAction action,
+    required String rule,
+    required Widget Function(VoidCallback open) chip,
+    required Widget Function(VoidCallback close) details,
+  }) {
+    final scheme = Theme.of(context).colorScheme;
+    final key = (action: action, rule: rule);
+    // Keyed by its rule: after a move, the next chip must not take over
+    // this one's open popover.
+    return MenuAnchor(
+      key: ValueKey('routing-popover:$rule'),
+      alignmentOffset: const Offset(0, 6),
+      style: MenuStyle(
+        padding: const WidgetStatePropertyAll(EdgeInsets.zero),
+        backgroundColor: WidgetStatePropertyAll(scheme.surfaceContainerHigh),
+        elevation: const WidgetStatePropertyAll(3),
+        shape: WidgetStatePropertyAll(
+          RoundedRectangleBorder(
+            borderRadius: BorderRadius.circular(10),
+            side: BorderSide(color: scheme.outlineVariant),
+          ),
+        ),
+      ),
+      onOpen: () => setState(() => _selected = key),
+      onClose: () {
+        if (mounted && _selected == key) setState(() => _selected = null);
+      },
+      menuChildren: [
+        Builder(
+          builder: (context) =>
+              details(() => MenuController.maybeOf(context)?.close()),
+        ),
+      ],
+      builder: (context, controller, _) => chip(
+        () => controller.isOpen ? controller.close() : controller.open(),
+      ),
+    );
+  }
+
+  /// What a chip's rule is, and where it can go.
+  Widget _details(
+    BuildContext context,
+    RuleAction action,
+    String rule,
+    ManagedRow? row,
+    VoidCallback close, {
+    Overlap? overlap,
+  }) {
+    final scheme = Theme.of(context).colorScheme;
+    final subtle = TextStyle(color: scheme.onSurfaceVariant, fontSize: 12.5);
+    final String name, words;
+    String? size;
+    if (row != null) {
+      final url = row.url.text.trim();
+      name = _host(url);
+      size = l10n.routingDownloadedList;
+      words = l10n.ruleManaged(
+        url,
+        row.source['matchMode'] == 'exact'
+            ? l10n.exactDomains
+            : l10n.includeSubdomains,
+      );
+    } else {
+      (:name, :size) = ruleText(rule, widget.lists.counts);
+      words = ruleSummary(rule, widget.lists);
+    }
+    final plain = row == null && isPlainRule(rule);
+    void move(RuleAction to) {
+      if (to == action) return;
+      if (row != null) {
+        widget.onSource(row, to);
+        setState(() => _selected = null);
+      } else {
+        _move(action, to, rule);
+      }
+    }
+
+    // Focus moves in, so Esc reaches the popover and closes it.
+    return Focus(
+      autofocus: true,
+      child: SizedBox(
+        key: const Key('routing-rule-details'),
+        width: 320,
+        child: Padding(
+          padding: const EdgeInsetsDirectional.fromSTEB(14, 4, 4, 12),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Row(
+                children: [
+                  Expanded(
+                    child: Text.rich(
+                      TextSpan(
+                        text: name,
+                        style: const TextStyle(fontWeight: FontWeight.w600),
+                        children: [
+                          if (size != null)
+                            TextSpan(
+                              text: '   $size',
+                              style: subtle.copyWith(
+                                fontWeight: FontWeight.normal,
+                              ),
+                            ),
+                        ],
+                      ),
+                      maxLines: 2,
+                      overflow: TextOverflow.ellipsis,
+                    ),
+                  ),
+                  IconButton(
+                    key: const Key('routing-detail-close'),
+                    tooltip: l10n.close,
+                    iconSize: 16,
+                    visualDensity: VisualDensity.compact,
+                    onPressed: close,
+                    icon: Icon(CupertinoIcons.xmark, color: scheme.outline),
+                  ),
+                ],
+              ),
+              if (words.isNotEmpty)
+                Padding(
+                  padding: const EdgeInsetsDirectional.only(end: 10),
+                  child: SelectableText(words, style: subtle),
+                ),
+              if (plain)
+                TextButton(
+                  key: const Key('routing-use-domain'),
+                  style: TextButton.styleFrom(
+                    padding: EdgeInsets.zero,
+                    visualDensity: VisualDensity.compact,
+                  ),
+                  onPressed: () =>
+                      _replace(action, rule, 'domain:${rule.trim()}'),
+                  child: Text(l10n.useRule('domain:${rule.trim()}')),
+                ),
+              if (overlap != null) _overlapBox(context, overlap),
+              const SizedBox(height: 10),
+              Padding(
+                padding: const EdgeInsetsDirectional.only(end: 10),
+                // Remove goes under the groups when longer words leave no room.
+                child: Wrap(
+                  alignment: WrapAlignment.spaceBetween,
+                  crossAxisAlignment: WrapCrossAlignment.center,
+                  spacing: 8,
+                  runSpacing: 6,
+                  children: [
+                    SegmentSwitch<RuleAction>(
+                      key: const Key('routing-move'),
+                      keyPrefix: 'routing-move',
+                      segments: [
+                        for (final target in RuleAction.values)
+                          (value: target, label: actionName(target)),
+                      ],
+                      selected: action,
+                      onSelected: move,
+                    ),
+                    TextButton(
+                      key: const Key('routing-detail-remove'),
+                      style: TextButton.styleFrom(
+                        foregroundColor: scheme.error,
+                      ),
+                      onPressed: row != null
+                          ? () {
+                              widget.onSource(row, null);
+                              setState(() => _selected = null);
+                            }
+                          : () => _remove(action, rule),
+                      child: Text(l10n.remove),
+                    ),
+                  ],
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
+  /// What groups checked earlier take of a rule, with where each goes.
+  Widget _overlapBox(BuildContext context, Overlap overlap) {
+    final colors = cautionColors(context);
+    final (:heading, lines: _) = overlapWords(overlap);
+    return Container(
+      key: const Key('routing-overlap-details'),
+      margin: const EdgeInsetsDirectional.only(top: 8, end: 10),
+      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+      decoration: BoxDecoration(
+        color: colors.background.withValues(alpha: 0.6),
+        borderRadius: BorderRadius.circular(8),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Text(
+            heading,
+            style: TextStyle(
+              color: colors.foreground,
+              fontWeight: FontWeight.w600,
+              fontSize: 12.5,
+            ),
+          ),
+          for (final example in overlap.examples)
+            Padding(
+              padding: const EdgeInsets.only(top: 4),
+              child: Wrap(
+                spacing: 5,
+                runSpacing: 2,
+                crossAxisAlignment: WrapCrossAlignment.center,
+                children: [
+                  Text(
+                    '${example.item} →',
+                    style: const TextStyle(fontSize: 12.5),
+                  ),
+                  RuleOutcome(example.hit.action, compact: true),
+                  Text(
+                    l10n.checkBy(ruleLabel(example.hit.rule).label),
+                    style: const TextStyle(fontSize: 12.5),
+                  ),
+                ],
+              ),
+            ),
+          if (overlap.taken > overlap.examples.length)
+            Padding(
+              padding: const EdgeInsets.only(top: 4),
+              child: Text(
+                l10n.overlapMore(overlap.taken - overlap.examples.length),
+                style: TextStyle(
+                  fontSize: 12.5,
+                  color: Theme.of(context).colorScheme.onSurfaceVariant,
+                ),
+              ),
+            ),
+        ],
+      ),
+    );
+  }
+
+  Widget _addRow(BuildContext context, RuleAction action) {
+    final field = _adds[action]!;
+    final typed = field.text.trim().split(RegExp(r'\s+')).first;
+    final error = _addErrors[action];
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        LayoutBuilder(
+          builder: (context, constraints) {
+            // Enter adds; a pasted list keeps its lines, which a one-line
+            // field would join.
+            final input = CallbackShortcuts(
+              bindings: {
+                const SingleActivator(LogicalKeyboardKey.enter): () =>
+                    _addTyped(action),
+                const SingleActivator(LogicalKeyboardKey.numpadEnter): () =>
+                    _addTyped(action),
+              },
+              child: TextField(
+                key: ValueKey('routing-add:${action.name}'),
+                controller: field,
+                minLines: 1,
+                maxLines: 4,
+                decoration: InputDecoration(
+                  isDense: true,
+                  contentPadding: const EdgeInsets.symmetric(
+                    horizontal: 14,
+                    vertical: 10,
+                  ),
+                  hintText: l10n.addRuleHint,
+                  errorText: error,
+                ),
+                onChanged: (_) => setState(() => _addErrors.remove(action)),
+              ),
+            );
+            final buttons = [
+              FilledButton.tonal(
+                key: ValueKey('routing-add-button:${action.name}'),
+                onPressed: typed.isEmpty ? null : () => _addTyped(action),
+                child: Text(l10n.addRule),
+              ),
+              const SizedBox(width: 8),
+              OutlinedButton(
+                key: ValueKey('routing-add-list:${action.name}'),
+                onPressed: () => unawaited(_pickList(action)),
+                child: Text(l10n.addList),
+              ),
+            ];
+            // Narrow, the buttons go under the field.
+            if (constraints.maxWidth < 480) {
+              return Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  input,
+                  const SizedBox(height: 6),
+                  Wrap(
+                    alignment: WrapAlignment.end,
+                    runSpacing: 6,
+                    children: buttons,
+                  ),
+                ],
+              );
+            }
+            return Row(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Expanded(child: input),
+                const SizedBox(width: 8),
+                ...buttons,
+              ],
+            );
+          },
+        ),
+        if (typed.isNotEmpty && error == null)
+          Container(
+            key: ValueKey('routing-add-explain:${action.name}'),
+            margin: const EdgeInsets.only(top: 6),
+            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+            decoration: BoxDecoration(
+              color: Theme.of(context).colorScheme.surfaceContainerLow,
+              borderRadius: BorderRadius.circular(8),
+            ),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(
+                  _isLink(typed)
+                      ? l10n.ruleManaged(typed, l10n.includeSubdomains)
+                      : describeRule(typed, widget.lists),
+                ),
+                if (!_isLink(typed) && isPlainRule(typed)) ...[
+                  Text(l10n.rulePlainHint(typed)),
+                  TextButton(
+                    key: ValueKey('routing-add-use-domain:${action.name}'),
+                    onPressed: () =>
+                        setState(() => field.text = 'domain:$typed'),
+                    child: Text(l10n.useRule('domain:$typed')),
+                  ),
+                ],
+              ],
+            ),
+          ),
+      ],
+    );
+  }
+}
+
+/// Asks for one of the lists of the profile's files, of [kinds]; null when
+/// none is picked. [used] names the group a list is in already.
+Future<String?> pickList(
+  BuildContext context, {
+  required String title,
+  required ProfileLists lists,
+  Map<String, RuleAction> used = const {},
+  Set<ListKind> kinds = const {ListKind.sites, ListKind.networks},
+}) => showDialog<String>(
+  context: context,
+  builder: (context) =>
+      _ListPicker(title: title, lists: lists, used: used, kinds: kinds),
+);
+
+/// The lists of the profile's files to add one from.
+class _ListPicker extends StatefulWidget {
+  const _ListPicker({
+    required this.title,
+    required this.lists,
+    required this.used,
+    required this.kinds,
+  });
+
+  final String title;
+  final ProfileLists lists;
+  final Map<String, RuleAction> used;
+  final Set<ListKind> kinds;
+
+  @override
+  State<_ListPicker> createState() => _ListPickerState();
+}
+
+class _ListPickerState extends State<_ListPicker> {
+  final _search = TextEditingController();
+
+  @override
+  void dispose() {
+    _search.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final query = _search.text.trim().toLowerCase();
+    final subtle = TextStyle(
+      color: Theme.of(context).colorScheme.onSurfaceVariant,
+    );
+    final sections = <Widget>[];
+    for (final (kind, prefix, heading) in [
+      (ListKind.sites, 'geosite', l10n.listSectionSites),
+      (ListKind.networks, 'geoip', l10n.listSectionNetworks),
+    ]) {
+      final index = widget.lists.of(kind);
+      if (index == null || !widget.kinds.contains(kind)) continue;
+      final items =
+          [
+                for (final MapEntry(key: code, value: info)
+                    in index.lists.entries)
+                  if (info.count > 0)
+                    (
+                      rule: '$prefix:$code',
+                      name: ruleLabel('$prefix:$code').label,
+                      info: info,
+                    ),
+              ]
+              .where(
+                (item) =>
+                    query.isEmpty ||
+                    item.rule.contains(query) ||
+                    item.name.toLowerCase().contains(query),
+              )
+              .toList()
+            ..sort(
+              (a, b) => a.name.toLowerCase().compareTo(b.name.toLowerCase()),
+            );
+      if (items.isEmpty) continue;
+      sections.add(
+        Padding(
+          padding: const EdgeInsets.fromLTRB(8, 10, 8, 2),
+          child: Text(
+            heading,
+            style: subtle.copyWith(fontWeight: FontWeight.w600),
+          ),
+        ),
+      );
+      for (final item in items) {
+        final count = l10n.routingEntryCount(item.info.count);
+        sections.add(
+          ListTile(
+            key: ValueKey('routing-list-item:${item.rule}'),
+            dense: true,
+            title: Text(item.name),
+            subtitle: item.name.toLowerCase() == item.rule.split(':')[1]
+                ? null
+                : Text(item.rule),
+            trailing: Text.rich(
+              TextSpan(
+                children: [
+                  if (widget.used[item.rule] case final group?)
+                    TextSpan(text: '${l10n.inGroup(actionName(group))}   '),
+                  TextSpan(
+                    text: kind == ListKind.sites
+                        ? l10n.routingSitesCount(item.info.count, count)
+                        : l10n.routingNetworksCount(item.info.count, count),
+                  ),
+                ],
+              ),
+              style: subtle,
+            ),
+            onTap: () => Navigator.pop(context, item.rule),
+          ),
+        );
+      }
+    }
+    final read = widget.lists.sites != null || widget.lists.networks != null;
+    return AlertDialog(
+      title: Text(widget.title),
+      content: SizedBox(
+        width: 460,
+        height: 460,
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            if (read)
+              TextField(
+                key: const Key('routing-list-search'),
+                controller: _search,
+                autofocus: true,
+                decoration: InputDecoration(
+                  isDense: true,
+                  hintText: l10n.searchLists,
+                  prefixIcon: const Icon(CupertinoIcons.search, size: 16),
+                ),
+                onChanged: (_) => setState(() {}),
+              ),
+            Expanded(
+              child: read
+                  ? ListView(children: sections)
+                  : Padding(
+                      padding: const EdgeInsets.only(top: 8),
+                      child: Text(l10n.listsNotRead),
+                    ),
+            ),
+          ],
+        ),
+      ),
+      actions: [
+        TextButton(
+          onPressed: () => Navigator.pop(context),
+          child: Text(l10n.cancel),
+        ),
+      ],
+    );
+  }
+}
+
+/// A row of choices with one chosen, such as Block | Direct | Proxy: a tap on
+/// another chooses it. Each choice's key is [keyPrefix]:its value's name.
+class SegmentSwitch<T> extends StatelessWidget {
+  const SegmentSwitch({
+    super.key,
+    required this.segments,
+    required this.selected,
+    required this.onSelected,
+    required this.keyPrefix,
+  });
+
+  final List<({T value, String label})> segments;
+  final T selected;
+  final ValueChanged<T> onSelected;
+  final String keyPrefix;
+
+  static String _name(Object? value) => value is Enum ? value.name : '$value';
+
+  @override
+  Widget build(BuildContext context) {
+    final scheme = Theme.of(context).colorScheme;
+    final radius = BorderRadius.circular(8);
+    return Container(
+      decoration: BoxDecoration(
+        border: Border.all(color: scheme.outlineVariant),
+        borderRadius: radius,
+      ),
+      child: ClipRRect(
+        borderRadius: radius,
+        child: SingleChildScrollView(
+          scrollDirection: Axis.horizontal,
+          child: Row(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              for (final (index, segment) in segments.indexed) ...[
+                if (index > 0)
+                  Container(width: 1, height: 30, color: scheme.outlineVariant),
+                Semantics(
+                  button: true,
+                  selected: segment.value == selected,
+                  child: Material(
+                    color: segment.value == selected
+                        ? scheme.secondaryContainer
+                        : Colors.transparent,
+                    child: InkWell(
+                      key: ValueKey('$keyPrefix:${_name(segment.value)}'),
+                      onTap: segment.value == selected
+                          ? null
+                          : () => onSelected(segment.value),
+                      child: Container(
+                        height: 30,
+                        padding: const EdgeInsets.symmetric(horizontal: 12),
+                        alignment: Alignment.center,
+                        child: Text(
+                          segment.label,
+                          style: TextStyle(
+                            fontSize: 13,
+                            fontWeight: segment.value == selected
+                                ? FontWeight.w600
+                                : FontWeight.normal,
+                            color: segment.value == selected
+                                ? scheme.onSecondaryContainer
+                                : scheme.onSurface,
+                          ),
+                        ),
+                      ),
+                    ),
+                  ),
+                ),
+              ],
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class _Box extends StatelessWidget {
+  const _Box({super.key, required this.child});
+
+  final Widget child;
+
+  @override
+  Widget build(BuildContext context) => Container(
+    margin: const EdgeInsets.only(bottom: 10),
+    padding: const EdgeInsets.fromLTRB(12, 10, 12, 10),
+    decoration: BoxDecoration(
+      color: Theme.of(context).colorScheme.surface,
+      border: Border.all(color: Theme.of(context).colorScheme.outlineVariant),
+      borderRadius: BorderRadius.circular(10),
+    ),
+    child: child,
+  );
+}
+
+/// A rule as a chip: its name and what it holds, a mark when groups checked
+/// earlier take some of it, and a button that removes it.
+class RuleChip extends StatelessWidget {
+  const RuleChip({
+    super.key,
+    required this.label,
+    required this.onRemove,
+    this.onTap,
+    required this.removeKey,
+    this.detail,
+    this.warn = false,
+    this.selected = false,
+    this.tooltip,
+    this.overlap,
+  });
+
+  final String label;
+  final String? detail;
+  final bool warn, selected;
+  final Overlap? overlap;
+  final String? tooltip;
+  final VoidCallback? onTap;
+  final VoidCallback onRemove;
+  final Key removeKey;
+
+  @override
+  Widget build(BuildContext context) {
+    final scheme = Theme.of(context).colorScheme;
+    final chip = Material(
+      color: selected
+          ? scheme.secondaryContainer
+          : warn
+          ? scheme.tertiaryContainer.withValues(alpha: 0.45)
+          : scheme.surfaceContainerLow,
+      shape: RoundedRectangleBorder(
+        side: BorderSide(
+          color: selected
+              ? scheme.primary
+              : overlap != null
+              ? cautionColors(context).foreground.withValues(alpha: 0.45)
+              : scheme.outlineVariant,
+        ),
+        borderRadius: BorderRadius.circular(7),
+      ),
+      child: InkWell(
+        onTap: onTap,
+        borderRadius: BorderRadius.circular(7),
+        child: Container(
+          height: 26,
+          padding: const EdgeInsetsDirectional.fromSTEB(9, 0, 3, 0),
+          child: Row(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Flexible(
+                child: Text.rich(
+                  TextSpan(
+                    text: label,
+                    children: [
+                      if (detail != null)
+                        TextSpan(
+                          text: ' · $detail',
+                          style: TextStyle(color: scheme.onSurfaceVariant),
+                        ),
+                    ],
+                  ),
+                  overflow: TextOverflow.ellipsis,
+                ),
+              ),
+              if (overlap != null) ...[
+                const SizedBox(width: 6),
+                OverlapBadge(overlap!),
+              ],
+              const SizedBox(width: 3),
+              IconButton(
+                key: removeKey,
+                tooltip: l10n.removeRule(label),
+                iconSize: 13,
+                constraints: const BoxConstraints.tightFor(
+                  width: 20,
+                  height: 20,
+                ),
+                padding: EdgeInsets.zero,
+                style: IconButton.styleFrom(
+                  tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                ),
+                onPressed: onRemove,
+                icon: Icon(CupertinoIcons.xmark, color: scheme.outline),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+    return tooltip == null || tooltip == label
+        ? chip
+        : Tooltip(
+            message: tooltip,
+            waitDuration: const Duration(milliseconds: 600),
+            child: chip,
+          );
+  }
+}
+
+/// A side panel of the editor.
+class EditorPanel extends StatelessWidget {
+  const EditorPanel({super.key, required this.title, required this.children});
+
+  final String title;
+  final List<Widget> children;
+
+  @override
+  Widget build(BuildContext context) => _Box(
+    child: Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        Semantics(
+          header: true,
+          child: Text(
+            title,
+            style: const TextStyle(fontWeight: FontWeight.w600),
+          ),
+        ),
+        const SizedBox(height: 8),
+        ...children,
+      ],
+    ),
+  );
+}
+
+/// Checks where a site or an address goes under the rules as edited.
+class RuleCheckPanel extends StatefulWidget {
+  const RuleCheckPanel({
+    super.key,
+    required this.rules,
+    required this.lists,
+    this.source = const GeodataFiles(),
+  });
+
+  /// The rules as they would be saved; null when they cannot be read.
+  final RoutingRules? rules;
+  final ProfileLists lists;
+  final GeodataSource source;
+
+  @override
+  State<RuleCheckPanel> createState() => _RuleCheckPanelState();
+}
+
+class _RuleCheckPanelState extends State<RuleCheckPanel> {
+  final _input = TextEditingController();
+  late final _entries = ListEntries(widget.source, () => setState(() {}));
+
+  @override
+  void dispose() {
+    _entries.close();
+    _input.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final subtle = TextStyle(
+      color: Theme.of(context).colorScheme.onSurfaceVariant,
+    );
+    final text = _input.text.trim();
+    final rules = widget.rules;
+    final check = text.isEmpty || rules == null
+        ? null
+        : checkRoute(
+            text,
+            rules,
+            (kind, code) => _entries.lookup(widget.lists, kind, code),
+          );
+    final counts = widget.lists.counts;
+    String name(String rule) =>
+        _isUrl(rule) ? _host(rule) : ruleName(rule, counts);
+    return EditorPanel(
+      title: l10n.checkASite,
+      children: [
+        TextField(
+          key: const Key('routing-check'),
+          controller: _input,
+          decoration: InputDecoration(isDense: true, hintText: l10n.checkHint),
+          onChanged: (_) => setState(() {}),
+        ),
+        if (check != null) ...[
+          const SizedBox(height: 8),
+          Wrap(
+            key: const Key('routing-check-result'),
+            spacing: 6,
+            runSpacing: 4,
+            crossAxisAlignment: WrapCrossAlignment.center,
+            children: [
+              if (check.uncertain) Text(l10n.checkMayBe),
+              RuleOutcome(check.action),
+              Text(
+                check.hit == null
+                    ? l10n.checkNoRule
+                    : l10n.checkBy(name(check.hit!.rule)),
+              ),
+            ],
+          ),
+          for (final also in check.alsoMatch)
+            Padding(
+              padding: const EdgeInsets.only(top: 4),
+              child: Text(
+                l10n.checkAlso(
+                  name(also.rule),
+                  actionName(also.action),
+                  actionName(check.action),
+                ),
+                style: subtle,
+              ),
+            ),
+          if (check.note case final note?)
+            Padding(
+              padding: const EdgeInsets.only(top: 4),
+              child: Text(
+                note == CheckNote.addressNext
+                    ? l10n.checkAddressNext
+                    : l10n.checkAddressFirst,
+                style: subtle,
+              ),
+            ),
+          if (_entries.reading)
+            Padding(
+              padding: const EdgeInsets.only(top: 4),
+              child: Text(l10n.checkReading, style: subtle),
+            )
+          else if (check.unchecked.isNotEmpty)
+            Padding(
+              padding: const EdgeInsets.only(top: 4),
+              child: Text(
+                l10n.checkUnchecked(check.unchecked.map(name).join(', ')),
+                style: subtle,
+              ),
+            ),
+        ] else if (text.isNotEmpty && rules != null)
+          Padding(
+            padding: const EdgeInsets.only(top: 6),
+            child: Text(l10n.checkInvalid, style: subtle),
+          ),
+      ],
+    );
+  }
+
+  static bool _isUrl(String text) =>
+      RegExp(r'^https?://', caseSensitive: false).hasMatch(text);
+}
+
+/// A change Save makes: '+' added, '−' removed, '→' moved, '~' changed;
+/// [revert] gives the profile with this change alone undone.
+final class ChangeLine {
+  const ChangeLine(this.sign, this.text, this.revert);
+
+  final String sign, text;
+  final Map<String, dynamic> Function() revert;
+
+  @override
+  String toString() => '$sign $text';
+}
+
+const _ruleKeys = {
+  'BlockSites',
+  'BlockIp',
+  'DirectSites',
+  'DirectIp',
+  'ProxySites',
+  'ProxyIp',
+  'RouteOrder',
+  'GlobalProxy',
+  'ManagedSources',
+};
+
+String _settingLabel(String key) => switch (key) {
+  'Name' => l10n.profileName,
+  'RemoteDNSType' || 'RemoteDNSIP' || 'RemoteDNSDomain' => l10n.remoteDns,
+  'DomesticDNSType' || 'DomesticDNSIP' || 'DomesticDNSDomain' => l10n.directDns,
+  'DomesticDNSDomains' => l10n.domainsUsingDirectDns,
+  'FakeDNS' => l10n.keepDomainIdentity,
+  'DnsHosts' => l10n.staticDnsHosts,
+  'DomainStrategy' => l10n.resolveDomainsForRouting,
+  'UseChunkFiles' => l10n.reduceRoutingDataSize,
+  'Geoipurl' || 'GeoipUrl' => l10n.geoipUrl,
+  'Geositeurl' || 'GeositeUrl' => l10n.geositeUrl,
+  _ => key,
+};
+
+/// The groups in the order [profile] checks them, as its RouteOrder names
+/// them, else the decoder's default.
+List<RuleAction> routeOrder(Map<String, dynamic> profile) {
+  final names = '${profile['RouteOrder'] ?? ''}'.toLowerCase().split('-');
+  if (names.length == 3 &&
+      names.toSet().length == 3 &&
+      names.every(RuleAction.values.map((action) => action.name).contains)) {
+    return names.map(RuleAction.values.byName).toList();
+  }
+  return const [RuleAction.block, RuleAction.proxy, RuleAction.direct];
+}
+
+/// What saving [after] changes in [before], both as the editor saves a
+/// profile, in words, each with how to undo it.
+List<ChangeLine> describeChanges(
+  Map<String, dynamic> before,
+  Map<String, dynamic> after, [
+  Map<String, int> counts = const {},
+]) {
+  final lines = <ChangeLine>[];
+  // [after] with [edit] made to a copy of it.
+  Map<String, dynamic> Function() undo(
+    void Function(Map<String, dynamic>) edit,
+  ) => () {
+    final profile = Map<String, dynamic>.from(
+      jsonDecode(jsonEncode(after)) as Map,
+    );
+    edit(profile);
+    return profile;
+  };
+  // Puts [rule] back into [key] where [before] had it.
+  void restore(Map<String, dynamic> profile, String key, String rule) {
+    final rules = [...?profile[key] as List?];
+    final at = (before[key] as List).indexOf(rule);
+    rules.insert(at.clamp(0, rules.length), rule);
+    profile[key] = rules;
+  }
+
+  void drop(Map<String, dynamic> profile, String key, String rule) {
+    if (profile[key] case final List rules) {
+      profile[key] = [...rules]..remove(rule);
+    }
+  }
+
+  // Each rule in each list that holds it: one rule may be in several groups.
+  List<({String rule, String key, RuleAction action})> placed(
+    Map<String, dynamic> profile,
+  ) => [
+    for (final action in RuleAction.values)
+      for (final kind in ['Sites', 'Ip'])
+        if (profile['${ruleKey(action)}$kind'] case final List rules)
+          for (final rule in rules.toSet())
+            if (rule is String)
+              (rule: rule, key: '${ruleKey(action)}$kind', action: action),
+  ];
+  final was = placed(before), now = placed(after);
+  final wasSet = was.toSet(), nowSet = now.toSet();
+  final added = [
+    for (final item in now)
+      if (!wasSet.contains(item)) item,
+  ];
+  final removed = [
+    for (final item in was)
+      if (!nowSet.contains(item)) item,
+  ];
+  // Index removed entries by rule text so move detection stays O(N) on large profiles.
+  final removedByRule = <String, List<int>>{};
+  for (final (index, item) in removed.indexed) {
+    (removedByRule[item.rule] ??= []).add(index);
+  }
+  final matchedRemoved = List<bool>.filled(removed.length, false);
+  for (final to in added) {
+    // Taken out of one group and put into another: a move.
+    int? matchIndex;
+    if (removedByRule[to.rule] case final candidates?) {
+      for (final index in candidates) {
+        if (!matchedRemoved[index] && removed[index].action != to.action) {
+          matchIndex = index;
+          break;
+        }
+      }
+    }
+    if (matchIndex == null) {
+      lines.add(
+        ChangeLine(
+          '+',
+          l10n.changeAdded(ruleName(to.rule, counts), actionName(to.action)),
+          undo((profile) => drop(profile, to.key, to.rule)),
+        ),
+      );
+      continue;
+    }
+    matchedRemoved[matchIndex] = true;
+    final from = removed[matchIndex];
+    lines.add(
+      ChangeLine(
+        '→',
+        l10n.changeMoved(
+          ruleName(to.rule, counts),
+          actionName(from.action),
+          actionName(to.action),
+        ),
+        undo((profile) {
+          drop(profile, to.key, to.rule);
+          restore(profile, from.key, from.rule);
+        }),
+      ),
+    );
+  }
+  for (final (index, from) in removed.indexed) {
+    if (matchedRemoved[index]) continue;
+    lines.add(
+      ChangeLine(
+        '−',
+        l10n.changeRemoved(
+          ruleName(from.rule, counts),
+          actionName(from.action),
+        ),
+        undo((profile) => restore(profile, from.key, from.rule)),
+      ),
+    );
+  }
+  List<Map> sources(Map<String, dynamic> profile) => [
+    if (profile['ManagedSources'] case final List items)
+      for (final item in items)
+        if (item is Map) item,
+  ];
+  String destination(Object? value) => switch (value) {
+    'block' => actionName(RuleAction.block),
+    'direct' => actionName(RuleAction.direct),
+    'proxy' => actionName(RuleAction.proxy),
+    _ => l10n.directDns,
+  };
+  final oldSources = {
+    for (final item in sources(before)) '${item['id']}': item,
+  };
+  final newSources = {for (final item in sources(after)) '${item['id']}': item};
+  // The downloaded lists of [profile] with [id]'s as [before] had it, or
+  // without it when [before] had none.
+  void putBack(Map<String, dynamic> profile, String id) {
+    final items = [
+      for (final item in sources(profile))
+        if ('${item['id']}' != id) item,
+    ];
+    final at = sources(before).indexWhere((item) => '${item['id']}' == id);
+    if (at >= 0) {
+      items.insert(at.clamp(0, items.length), {...sources(before)[at]});
+    }
+    profile['ManagedSources'] = items;
+  }
+
+  for (final MapEntry(key: id, value: source) in newSources.entries) {
+    final old = oldSources[id];
+    final host = _host('${source['url'] ?? ''}');
+    final revert = undo((profile) => putBack(profile, id));
+    if (old == null) {
+      lines.add(
+        ChangeLine(
+          '+',
+          l10n.changeAdded(host, destination(source['destination'])),
+          revert,
+        ),
+      );
+    } else if (old['destination'] != source['destination']) {
+      lines.add(
+        ChangeLine(
+          '→',
+          l10n.changeMoved(
+            host,
+            destination(old['destination']),
+            destination(source['destination']),
+          ),
+          revert,
+        ),
+      );
+    } else if (jsonEncode(old) != jsonEncode(source)) {
+      lines.add(ChangeLine('~', l10n.changeSetting(host), revert));
+    }
+  }
+  for (final MapEntry(key: id, value: source) in oldSources.entries) {
+    if (!newSources.containsKey(id)) {
+      lines.add(
+        ChangeLine(
+          '−',
+          l10n.changeRemoved(
+            _host('${source['url'] ?? ''}'),
+            destination(source['destination']),
+          ),
+          undo((profile) => putBack(profile, id)),
+        ),
+      );
+    }
+  }
+  // Sets [keys] of a copy of [after] as [before] has them.
+  Map<String, dynamic> Function() reset(Iterable<String> keys) =>
+      undo((profile) {
+        for (final key in keys) {
+          if (before.containsKey(key)) {
+            profile[key] = jsonDecode(jsonEncode(before[key]));
+          } else {
+            profile.remove(key);
+          }
+        }
+      });
+  // All three groups, empty or not: the order is saved as it is shown.
+  final to = routeOrder(after);
+  if (routeOrder(before).join() != to.join()) {
+    lines.add(
+      ChangeLine(
+        '~',
+        l10n.changeOrder(to.map(actionName).join(' → ')),
+        reset(['RouteOrder']),
+      ),
+    );
+  }
+  final order = RoutingRules.tryParse(jsonEncode(after));
+  if (RoutingRules.tryParse(jsonEncode(before)) case final old?
+      when order != null) {
+    if (old.proxyFallback != order.proxyFallback) {
+      lines.add(
+        ChangeLine(
+          '~',
+          l10n.changeFallback(
+            order.proxyFallback ? l10n.useProxy : l10n.connectDirectly,
+          ),
+          reset(['GlobalProxy']),
+        ),
+      );
+    }
+  }
+  // Settings changed, by their name: one name may cover several keys.
+  final settings = <String, List<String>>{};
+  for (final key in {...before.keys, ...after.keys}) {
+    if (_ruleKeys.contains(key)) continue;
+    if (jsonEncode(before[key]) != jsonEncode(after[key])) {
+      (settings[_settingLabel(key)] ??= []).add(key);
+    }
+  }
+  for (final MapEntry(key: label, value: keys) in settings.entries) {
+    lines.add(ChangeLine('~', l10n.changeSetting(label), reset(keys)));
+  }
+  return lines;
+}
+
+/// What Save will change, each with a button that undoes it.
+class ChangesPanel extends StatelessWidget {
+  const ChangesPanel({super.key, required this.changes, this.onUndo});
+
+  final List<ChangeLine> changes;
+  final ValueChanged<ChangeLine>? onUndo;
+
+  @override
+  Widget build(BuildContext context) {
+    final scheme = Theme.of(context).colorScheme;
+    return EditorPanel(
+      key: const Key('routing-changes'),
+      title: l10n.routingChanges(changes.length),
+      children: [
+        for (final (index, change) in changes.indexed)
+          Padding(
+            padding: const EdgeInsets.symmetric(vertical: 1),
+            child: Row(
+              children: [
+                Expanded(
+                  child: Text(
+                    '${change.sign} ${change.text}',
+                    style: TextStyle(
+                      color: switch (change.sign) {
+                        '+' => scheme.primary,
+                        '−' => scheme.error,
+                        _ => scheme.onSurface,
+                      },
+                    ),
+                  ),
+                ),
+                if (onUndo case final undo?)
+                  IconButton(
+                    key: ValueKey('routing-undo:$index'),
+                    tooltip: l10n.undoChange,
+                    iconSize: 15,
+                    constraints: const BoxConstraints.tightFor(
+                      width: 26,
+                      height: 26,
+                    ),
+                    padding: EdgeInsets.zero,
+                    style: IconButton.styleFrom(
+                      tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                    ),
+                    onPressed: () => undo(change),
+                    icon: Icon(
+                      CupertinoIcons.arrow_uturn_left,
+                      color: scheme.onSurfaceVariant,
+                    ),
+                  ),
+              ],
+            ),
+          ),
+      ],
+    );
+  }
+}

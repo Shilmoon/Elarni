@@ -51,6 +51,10 @@ typedef _CountryGroup = ({
         l10n.statusDeviceLimit,
         l10n.failureDeviceLimitText(provider),
       ),
+      'hwid_required' => (
+        l10n.statusDeviceRequired,
+        l10n.failureDeviceRequiredText(provider),
+      ),
       _ => null,
     };
 
@@ -109,7 +113,10 @@ extension _HomePages on _ElarniHomeState {
     if (_stalled) return l10n.serverCutsTransfersOff;
     if (_automation['enabled'] == true) {
       final status = _automation['status'];
-      if (_automation['policySupported'] == false)
+      // macOS: `checksSupported` is false where the app checks no server itself
+      // (routing rules), though recovery may be set up (`policySupported`).
+      if (_automation['policySupported'] == false ||
+          _automation['checksSupported'] == false)
         return l10n.automaticTrafficChecksUnavailable;
       if (const {'healthy', 'recovered', 'selected'}.contains(status) &&
           _automation['healthNodeID'] == _selectedNode?.id &&
@@ -280,140 +287,683 @@ extension _HomePages on _ElarniHomeState {
     final date = DateTime.fromMillisecondsSinceEpoch(
       (expire * 1000).toInt(),
     ).toLocal();
-    final months = l10n.shortMonths.split(' ');
-    final now = DateTime.now();
-    final day =
-        '${date.day} ${months[date.month - 1]}'
-        '${date.year == now.year ? '' : ' ${date.year}'}';
-    return date.isBefore(now) ? l10n.expiredOn(day) : l10n.expiresOn(day);
+    final day = _shortDay(date);
+    return date.isBefore(DateTime.now())
+        ? l10n.expiredOn(day)
+        : l10n.expiresOn(day);
   }
 
-  List<(String, String)> _subscriptionDetails(SubscriptionGroup group) {
-    final info = group.metadata;
-    final details = <(String, String)>[];
-    if (info.isNotEmpty &&
-        (group.status != 'ready' || _failedRefreshes.containsKey(group.id)))
-      details.add((l10n.detailInformation, l10n.lastReportedProviderInfo));
-    if (info['enabled'] == false)
-      details.add((l10n.detailAccount, l10n.accountDisabledValue));
-    if (info['online'] is bool)
-      details.add((
-        l10n.providerStatus,
-        info['online'] == true ? l10n.online : l10n.offline,
-      ));
-    String bytes(num count) {
-      if (count >= 1073741824)
-        return '${(count / 1073741824).toStringAsFixed(2)} ${l10n.gibibytes}';
-      if (count >= 1048576)
-        return '${(count / 1048576).toStringAsFixed(1)} ${l10n.mebibytes}';
-      return l10n.bytesCount(count.toStringAsFixed(0));
-    }
+  /// "28 Nov", with the year when it is not this one.
+  static String _shortDay(DateTime date) {
+    final months = l10n.shortMonths.split(' ');
+    return '${date.day} ${months[date.month - 1]}'
+        '${date.year == DateTime.now().year ? '' : ' ${date.year}'}';
+  }
 
-    final upload = info['upload'] as num?;
-    final download = info['download'] as num?;
-    final total = info['total'] as num?;
-    if (upload != null && download != null) {
-      final used = upload.toDouble() + download.toDouble();
-      details.add((l10n.dataUsed, bytes(used)));
-      if (total != null)
-        details.add((
-          l10n.quota,
-          total == 0
-              ? l10n.unlimited
-              : '${bytes(total)}${total > 0 && used >= total ? ' · ${l10n.exhausted}' : ''}',
-        ));
-    }
-    final expire = info['expire'] as num?;
-    if (expire == 0) details.add((l10n.expires, l10n.noExpiry));
-    if (expire != null && expire > 0 && expire <= 253402300799) {
-      final date = DateTime.fromMillisecondsSinceEpoch((expire * 1000).toInt());
-      details.add((
-        date.isBefore(DateTime.now()) ? l10n.expired : l10n.expires,
-        date.toLocal().toString().split('.').first,
-      ));
-    }
-    if (info['routingEnabled'] == false)
-      details.add((l10n.providerRouting, l10n.providerRoutingDisabled));
-    if (info['hideSettings'] == true)
-      details.add((l10n.settings, l10n.providerAsksKeepSettings));
-    if (info['directiveNotice'] case final String notice)
-      details.add((l10n.providerNotice, notice));
+  /// [seconds] since the epoch as "28 Nov 09:12", or the time alone today.
+  static String _dayAndTime(double seconds) {
+    final date = DateTime.fromMillisecondsSinceEpoch((seconds * 1000).toInt());
+    final now = DateTime.now();
+    final time =
+        '${date.hour.toString().padLeft(2, '0')}:'
+        '${date.minute.toString().padLeft(2, '0')}';
+    return date.year == now.year &&
+            date.month == now.month &&
+            date.day == now.day
+        ? time
+        : '${_shortDay(date)} $time';
+  }
+
+  /// How long ago [seconds] since the epoch was, in its largest whole unit.
+  static String _ago(double seconds) {
+    final age = max(
+      0,
+      (DateTime.now().millisecondsSinceEpoch / 1000 - seconds).floor(),
+    );
+    return age < 60
+        ? l10n.secondsAgo(age)
+        : age < Duration.secondsPerHour
+        ? l10n.minutesAgo(age ~/ 60)
+        : age < Duration.secondsPerDay
+        ? l10n.hoursAgo(age ~/ Duration.secondsPerHour)
+        : l10n.daysAgo(age ~/ Duration.secondsPerDay);
+  }
+
+  /// The last successful download, when the time is one a date can show.
+  static double? _fetchedAt(SubscriptionGroup group) =>
+      switch (group.lastSuccessfulFetch) {
+        final double at when at.isFinite && at > 0 && at <= 253402300799 => at,
+        _ => null,
+      };
+
+  /// The figures are from an earlier download than the last attempt.
+  bool _staleDetails(SubscriptionGroup group) =>
+      group.metadata.isNotEmpty &&
+      (group.status != 'ready' || _failedRefreshes.containsKey(group.id));
+
+  /// What the details panel has to say about [group] besides its figures.
+  /// [account] is the live 3x-ui account reply when the panel is open (D-4).
+  List<Widget> _detailNotices(
+    SubscriptionGroup group, {
+    Map<String, Object?> account = const {},
+  }) {
+    final info = group.metadata;
+    final failed = _failedRefreshes.containsKey(group.id);
+    final fetched = _fetchedAt(group);
     // Android stores the count as text.
     final skipped = switch (info['skippedServers']) {
       final num count => count.toInt(),
       final String count => int.tryParse(count),
       _ => null,
     };
-    if (skipped != null && skipped > 0)
-      details.add((
-        l10n.serversNotAdded,
-        l10n.serversNotAddedText(skipped, switch (info['skippedKinds']) {
-          final String kinds => kinds,
-          _ => '',
-        }),
-      ));
-    if (info['dnsNotice'] case final String notice)
-      details.add(('DNS', notice));
-    final fetched = group.lastSuccessfulFetch;
-    if (fetched != null &&
-        fetched.isFinite &&
-        fetched > 0 &&
-        fetched <= 253402300799) {
-      final date = DateTime.fromMillisecondsSinceEpoch(
-        (fetched * 1000).toInt(),
-      ).toLocal();
-      details.add((l10n.updated, date.toString().split('.').first));
-    }
-    return details;
+    return [
+      if (account['enabled'] == false)
+        DetailNotice(
+          icon: CupertinoIcons.person_crop_circle_badge_xmark,
+          title: l10n.accountDisabledByProvider,
+          warning: true,
+        ),
+      if (_staleDetails(group))
+        DetailNotice(
+          icon: CupertinoIcons.exclamationmark_triangle,
+          title: failed || group.status == 'refresh_failed'
+              ? l10n.refreshFailedLastReported
+              : group.status == 'refreshing'
+              ? l10n.refreshingLastReported
+              : group.status == 'pending'
+              ? l10n.notDownloadedYet
+              : l10n.providerAttentionLastReported,
+          body: fetched == null ? null : l10n.valuesFrom(_dayAndTime(fetched)),
+          warning: true,
+        ),
+      // The stored text is English; its presence says which notice (H-10).
+      if (info['directiveNotice'] is String)
+        DetailNotice(
+          icon: CupertinoIcons.speaker_2,
+          title: l10n.providerNotice,
+          body: l10n.unsupportedProviderDirectives,
+        ),
+      if (skipped != null && skipped > 0)
+        DetailNotice(
+          icon: CupertinoIcons.nosign,
+          title: l10n.serversNotAdded,
+          body: l10n.serversNotAddedText(
+            skipped,
+            switch (info['skippedKinds']) {
+              final String kinds => kinds,
+              _ => '',
+            },
+          ),
+        ),
+      if (info['dnsNotice'] is String)
+        DetailNotice(
+          icon: CupertinoIcons.globe,
+          title: l10n.detailsDns,
+          body: l10n.providerDnsNotice,
+        ),
+      if (info['hideSettings'] == true)
+        DetailNotice(
+          icon: CupertinoIcons.slider_horizontal_3,
+          title: l10n.settings,
+          body: l10n.providerAsksKeepSettings,
+        ),
+    ];
   }
 
-  Widget _detailRow(
-    String label,
-    String value, {
+  /// The provider's figures for the strip under the subscription picker.
+  List<Widget> _subscriptionStripItems(SubscriptionGroup group) {
+    final scheme = Theme.of(context).colorScheme;
+    final info = group.metadata;
+    final usage = SubscriptionUsage(info, DateTime.now());
+    final warning = statusToneColors(context, StatusTone.warning).$1;
+    final fetched = _fetchedAt(group);
+    final stale = _staleDetails(group);
+    Widget item(
+      String id,
+      IconData icon,
+      String text, {
+      Color? color,
+      Widget? lead,
+    }) => Row(
+      key: Key('subscription-strip-$id'),
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        Icon(icon, size: 15, color: color ?? scheme.onSurfaceVariant),
+        const SizedBox(width: 6),
+        if (lead != null) ...[lead, const SizedBox(width: 8)],
+        Text(
+          text,
+          style: TextStyle(fontSize: 13, color: color ?? scheme.onSurface),
+        ),
+      ],
+    );
+    final dataColor = usage.exhausted
+        ? scheme.error
+        : usage.nearlyUsed
+        ? warning
+        : null;
+    return [
+      if (usage.unlimitedData)
+        item(
+          'data',
+          CupertinoIcons.arrow_up_arrow_down,
+          [
+            if (usage.used case final used?)
+              l10n.amountUsed(SubscriptionUsage.bytes(used)),
+            l10n.unlimited,
+          ].join(' · '),
+        )
+      else if ((usage.used, usage.total) case (final used?, final total?))
+        item(
+          'data',
+          CupertinoIcons.arrow_up_arrow_down,
+          usage.exhausted
+              ? l10n.dataExhausted
+              : '${SubscriptionUsage.bytes(used)} '
+                    '${l10n.ofTotal(SubscriptionUsage.bytes(total))}',
+          color: dataColor,
+          lead: SizedBox(
+            width: 56,
+            child: LinearProgressIndicator(
+              key: const Key('subscription-strip-progress'),
+              value: (used / total).clamp(0, 1).toDouble(),
+              minHeight: 5,
+              color: dataColor,
+              semanticsLabel: l10n.usageData,
+            ),
+          ),
+        )
+      else if (usage.used case final used?)
+        item(
+          'data',
+          CupertinoIcons.arrow_up_arrow_down,
+          l10n.amountUsed(SubscriptionUsage.bytes(used)),
+        ),
+      if (usage.noExpiry)
+        item('time', CupertinoIcons.calendar, l10n.noExpiry)
+      else if (usage.expiresAt case final at?)
+        item(
+          'time',
+          CupertinoIcons.calendar,
+          usage.expired ? l10n.expiredDate(_shortDay(at)) : usage.time,
+          color: usage.expired
+              ? scheme.error
+              : usage.expiringSoon
+              ? warning
+              : null,
+        ),
+      if (fetched != null)
+        item(
+          'updated',
+          stale
+              ? CupertinoIcons.exclamationmark_triangle
+              : CupertinoIcons.clock,
+          l10n.updatedAgo(_ago(fetched)),
+          color: stale ? warning : scheme.onSurfaceVariant,
+        ),
+    ];
+  }
+
+  /// The subscription menu offers Details when the panel has something to show.
+  bool _hasSubscriptionDetails(SubscriptionGroup group) =>
+      !group.isLocal ||
+      _detailNotices(group).isNotEmpty ||
+      _subscriptionStripItems(group).isNotEmpty;
+
+  /// The provider's figures at the top of the page, above a table that can be
+  /// long, and the button that opens the rest.
+  Widget? _subscriptionStrip(SubscriptionGroup group) {
+    final items = _subscriptionStripItems(group);
+    final notices = _detailNotices(group).length;
+    // As _hasSubscriptionDetails, from the lists already built.
+    if (group.isLocal && items.isEmpty && notices == 0) return null;
+    final scheme = Theme.of(context).colorScheme;
+    return Padding(
+      key: ValueKey('subscription-strip:${group.id}'),
+      padding: const EdgeInsets.only(top: 8),
+      child: Row(
+        children: [
+          Expanded(
+            child: Wrap(
+              spacing: 18,
+              runSpacing: 8,
+              crossAxisAlignment: WrapCrossAlignment.center,
+              children: items,
+            ),
+          ),
+          const SizedBox(width: 8),
+          // Its label, not its padding, lines up with the table's right edge.
+          Transform.translate(
+            offset: const Offset(12, 0),
+            child: TextButton.icon(
+              key: ValueKey('subscription-details:${group.id}'),
+              style: TextButton.styleFrom(
+                padding: const EdgeInsets.symmetric(horizontal: 12),
+              ),
+              onPressed: () => _openSubscriptionDetails(group),
+              icon: const Icon(CupertinoIcons.sidebar_right, size: 16),
+              label: Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Text(l10n.details),
+                  if (notices > 0) ...[
+                    const SizedBox(width: 6),
+                    DecoratedBox(
+                      decoration: ShapeDecoration(
+                        color: scheme.surfaceContainerHighest,
+                        shape: const StadiumBorder(),
+                      ),
+                      child: Padding(
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 6,
+                          vertical: 1,
+                        ),
+                        child: Text(
+                          '$notices',
+                          style: TextStyle(
+                            fontSize: 11,
+                            fontWeight: FontWeight.w600,
+                            color: scheme.onSurface,
+                          ),
+                        ),
+                      ),
+                    ),
+                  ],
+                ],
+              ),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  void _openSubscriptionDetails(SubscriptionGroup group) =>
+      _set(() => _detailsPanel = group.id);
+
+  void _closeSubscriptionDetails() => _set(() => _detailsPanel = null);
+
+  /// The subscription whose details panel is open over the page.
+  SubscriptionGroup? get _detailsPanelGroup {
+    final group = _shownGroup;
+    return _page == DesktopPage.subscriptions &&
+            group != null &&
+            group.id == _detailsPanel
+        ? group
+        : null;
+  }
+
+  /// A text button at the end of a row whose label, not its padding, lines up
+  /// with the values in the rows above and below.
+  static Widget _edgeButton({
+    required Key key,
+    required VoidCallback? onPressed,
+    required String label,
+  }) => Transform.translate(
+    offset: const Offset(8, 0),
+    child: TextButton(
+      key: key,
+      style: TextButton.styleFrom(
+        padding: const EdgeInsets.symmetric(horizontal: 8),
+        minimumSize: const Size(0, 36),
+      ),
+      onPressed: onPressed,
+      child: Text(label),
+    ),
+  );
+
+  Widget _panelRow(
+    IconData icon,
+    String label, {
+    String? value,
+    Color? valueColor,
     String? caption,
+    Widget? trailing,
     List<Widget> actions = const [],
   }) {
     final scheme = Theme.of(context).colorScheme;
     return Padding(
       padding: const EdgeInsets.symmetric(vertical: 8),
       child: Row(
-        crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          Expanded(
-            child: Text(
-              label,
-              style: TextStyle(color: scheme.onSurfaceVariant),
-            ),
+          Icon(icon, size: 16, color: scheme.onSurfaceVariant),
+          const SizedBox(width: 12),
+          // The label keeps its width; the value takes the rest of the row,
+          // against its right edge.
+          ConstrainedBox(
+            constraints: const BoxConstraints(maxWidth: 160),
+            child: Text(label),
           ),
-          const SizedBox(width: 16),
+          const SizedBox(width: 12),
           Expanded(
-            flex: 2,
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.end,
-              children: [
-                Wrap(
-                  alignment: WrapAlignment.end,
-                  crossAxisAlignment: WrapCrossAlignment.center,
-                  spacing: 4,
-                  children: [
+            child: Align(
+              alignment: AlignmentDirectional.centerEnd,
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.end,
+                children: [
+                  if (value != null)
                     Text(
                       value,
                       textAlign: TextAlign.end,
-                      style: TextStyle(color: scheme.onSurface),
+                      style: TextStyle(color: valueColor ?? scheme.onSurface),
                     ),
-                    ...actions,
+                  ?trailing,
+                  if (caption != null)
+                    Text(
+                      caption,
+                      textAlign: TextAlign.end,
+                      style: TextStyle(
+                        fontSize: 12,
+                        color: scheme.onSurfaceVariant,
+                      ),
+                    ),
+                ],
+              ),
+            ),
+          ),
+          ...actions,
+        ],
+      ),
+    );
+  }
+
+  /// The details panel over the Subscriptions page: the provider's figures,
+  /// its notices, and the refresh interval and device ID the user can change.
+  Widget _subscriptionDetailsOverlay(SubscriptionGroup group) {
+    final theme = Theme.of(context);
+    final scheme = theme.colorScheme;
+    final info = group.metadata;
+    final warning = statusToneColors(context, StatusTone.warning).$1;
+    final fetched = _fetchedAt(group);
+    Widget heading(String text) => Padding(
+      padding: const EdgeInsets.only(top: 20, bottom: 6),
+      child: Text(
+        text.toUpperCase(),
+        style: TextStyle(
+          fontSize: 12,
+          fontWeight: FontWeight.w600,
+          letterSpacing: .5,
+          color: scheme.onSurfaceVariant,
+        ),
+      ),
+    );
+    List<Widget> divided(List<Widget> rows) => [
+      for (final (index, row) in rows.indexed) ...[
+        if (index > 0) const Divider(height: 1),
+        row,
+      ],
+    ];
+    final updates = <Widget>[
+      if (fetched != null)
+        _panelRow(
+          CupertinoIcons.clock,
+          l10n.updated,
+          value: _ago(fetched),
+          valueColor: _staleDetails(group) ? warning : null,
+          caption: _dayAndTime(fetched),
+        ),
+      if (!group.isLocal) ..._providerDetailRows(group),
+    ];
+    final dark = theme.brightness == Brightness.dark;
+    final panel = Material(
+      key: ValueKey('subscription-details-panel:${group.id}'),
+      color: scheme.surface,
+      surfaceTintColor: Colors.transparent,
+      shape: Border(left: BorderSide(color: scheme.outlineVariant)),
+      child: CallbackShortcuts(
+        bindings: {
+          const SingleActivator(LogicalKeyboardKey.escape):
+              _closeSubscriptionDetails,
+        },
+        child: FocusScope(
+          autofocus: true,
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              Padding(
+                padding: const EdgeInsets.fromLTRB(20, 12, 8, 0),
+                child: Row(
+                  children: [
+                    Expanded(
+                      child: Semantics(
+                        header: true,
+                        child: Text(
+                          group.name,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: const TextStyle(
+                            fontSize: 16,
+                            fontWeight: FontWeight.w600,
+                          ),
+                        ),
+                      ),
+                    ),
+                    IconButton(
+                      key: const Key('subscription-details-close'),
+                      tooltip: l10n.close,
+                      onPressed: _closeSubscriptionDetails,
+                      icon: const Icon(CupertinoIcons.xmark, size: 18),
+                    ),
                   ],
                 ),
-                if (caption != null)
-                  Text(
-                    caption,
-                    textAlign: TextAlign.end,
-                    style: TextStyle(
-                      fontSize: 12,
-                      color: scheme.onSurfaceVariant,
-                    ),
+              ),
+              Expanded(
+                // Asked live when the details open and after each refresh (D-4).
+                child: _LiveAccountInfo(
+                  key: ValueKey(
+                    'account-info:${group.id}|${group.lastSuccessfulFetch}',
                   ),
-              ],
+                  load: group.isLocal
+                      ? null
+                      : () =>
+                            widget.tunnelControl.subscriptionAccountInfo(
+                              group.id,
+                            ),
+                  builder: (context, account) {
+                    // Display-only fallback: when the feed omitted traffic or
+                    // expiry counters, show what the live account page reports.
+                    final displayInfo = <String, Object?>{
+                      ...info,
+                      if (account['usage'] case final Map liveUsage)
+                        for (final key in [
+                          'upload',
+                          'download',
+                          'total',
+                          'expire',
+                        ])
+                          if (info[key] == null && liveUsage[key] != null)
+                            key: liveUsage[key],
+                    };
+                    final usage = SubscriptionUsage(
+                      displayInfo,
+                      DateTime.now(),
+                    );
+                    final dataColor = usage.exhausted
+                        ? scheme.error
+                        : usage.nearlyUsed
+                        ? warning
+                        : null;
+                    final allowance = switch ((usage.used, usage.total)) {
+                      (final used?, final total?) when !usage.unlimitedData =>
+                        Padding(
+                          padding: const EdgeInsets.only(top: 4, bottom: 12),
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.stretch,
+                            children: [
+                              Row(
+                                crossAxisAlignment: CrossAxisAlignment.baseline,
+                                textBaseline: TextBaseline.alphabetic,
+                                children: [
+                                  Text(
+                                    SubscriptionUsage.bytes(used),
+                                    style: const TextStyle(
+                                      fontSize: 20,
+                                      fontWeight: FontWeight.w600,
+                                    ),
+                                  ),
+                                  const SizedBox(width: 6),
+                                  Expanded(
+                                    child: Text(
+                                      l10n.ofTotal(
+                                        SubscriptionUsage.bytes(total),
+                                      ),
+                                      style: TextStyle(
+                                        color: scheme.onSurfaceVariant,
+                                      ),
+                                    ),
+                                  ),
+                                  Text(
+                                    usage.data,
+                                    style: TextStyle(
+                                      fontSize: 12,
+                                      color:
+                                          dataColor ?? scheme.onSurfaceVariant,
+                                    ),
+                                  ),
+                                ],
+                              ),
+                              const SizedBox(height: 8),
+                              LinearProgressIndicator(
+                                value: (used / total).clamp(0, 1).toDouble(),
+                                minHeight: 6,
+                                color: dataColor,
+                                semanticsLabel: l10n.usageData,
+                              ),
+                            ],
+                          ),
+                        ),
+                      _ => null,
+                    };
+                    final notices = _detailNotices(group, account: account);
+                    final plan = <Widget>[
+                      if (usage.unlimitedData)
+                        _panelRow(
+                          CupertinoIcons.arrow_up_arrow_down,
+                          l10n.usageData,
+                          value: switch (usage.used) {
+                            final used? => l10n.amountUsed(
+                              SubscriptionUsage.bytes(used),
+                            ),
+                            null => l10n.unlimited,
+                          },
+                          caption: usage.used == null ? null : l10n.unlimited,
+                        )
+                      else if (usage.total == null && usage.used != null)
+                        _panelRow(
+                          CupertinoIcons.arrow_up_arrow_down,
+                          l10n.usageData,
+                          value: l10n.amountUsed(
+                            SubscriptionUsage.bytes(usage.used!),
+                          ),
+                        ),
+                      if (usage.noExpiry)
+                        _panelRow(
+                          CupertinoIcons.calendar,
+                          l10n.expires,
+                          value: l10n.noExpiry,
+                        )
+                      else if (usage.expiresAt case final at?)
+                        _panelRow(
+                          CupertinoIcons.calendar,
+                          usage.expired ? l10n.expired : l10n.expires,
+                          value: _shortDay(at),
+                          valueColor: usage.expired
+                              ? scheme.error
+                              : usage.expiringSoon
+                              ? warning
+                              : null,
+                          caption: usage.expired
+                              ? _ago(at.millisecondsSinceEpoch / 1000)
+                              : usage.time,
+                        ),
+                      if (account['online'] case final bool online)
+                        _panelRow(
+                          CupertinoIcons.dot_radiowaves_left_right,
+                          l10n.providerStatus,
+                          trailing: StatusPill(
+                            online ? l10n.online : l10n.offline,
+                            tone: online ? StatusTone.good : StatusTone.bad,
+                          ),
+                        ),
+                      if (info['routingEnabled'] == false)
+                        _panelRow(
+                          CupertinoIcons.arrow_branch,
+                          l10n.providerRouting,
+                          value: l10n.providerRoutingDisabled,
+                        ),
+                    ];
+                    return SelectionArea(
+                      child: ListView(
+                        padding: const EdgeInsets.fromLTRB(20, 0, 20, 20),
+                        children: [
+                          if (allowance != null || plan.isNotEmpty) ...[
+                            heading(l10n.detailsPlan),
+                            ?allowance,
+                            ...divided(plan),
+                          ],
+                          if (notices.isNotEmpty) ...[
+                            heading(l10n.detailsNotices),
+                            for (final (index, notice) in notices.indexed) ...[
+                              if (index > 0) const SizedBox(height: 8),
+                              notice,
+                            ],
+                          ],
+                          if (updates.isNotEmpty) ...[
+                            heading(l10n.detailsUpdatesDevice),
+                            ...updates,
+                          ],
+                        ],
+                      ),
+                    );
+                  },
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+    // Clipped: the shadow stays on the page, off the app's header.
+    return ClipRect(
+      child: Stack(
+        children: [
+          ModalBarrier(
+            color: Colors.black.withValues(alpha: dark ? .38 : .18),
+            semanticsLabel: l10n.close,
+            onDismiss: _closeSubscriptionDetails,
+          ),
+          Align(
+            alignment: Alignment.centerRight,
+            child: LayoutBuilder(
+              builder: (context, constraints) => SizedBox(
+                width: min(400, constraints.maxWidth),
+                height: constraints.maxHeight,
+                child: TweenAnimationBuilder<double>(
+                  tween: Tween(begin: 1, end: 0),
+                  duration: MediaQuery.disableAnimationsOf(context)
+                      ? Duration.zero
+                      : const Duration(milliseconds: 160),
+                  curve: Curves.easeOutCubic,
+                  builder: (context, offset, child) => FractionalTranslation(
+                    translation: Offset(offset, 0),
+                    child: child,
+                  ),
+                  child: DecoratedBox(
+                    decoration: BoxDecoration(
+                      boxShadow: [
+                        BoxShadow(
+                          color: Colors.black.withValues(
+                            alpha: dark ? .35 : .12,
+                          ),
+                          blurRadius: 24,
+                        ),
+                      ],
+                    ),
+                    child: panel,
+                  ),
+                ),
+              ),
             ),
           ),
         ],
@@ -423,6 +973,7 @@ extension _HomePages on _ElarniHomeState {
 
   /// The refresh interval and the device ID, which the user can change.
   List<Widget> _providerDetailRows(SubscriptionGroup group) {
+    final scheme = Theme.of(context).colorScheme;
     final info = group.metadata;
     final (hours, caption) = switch ((
       int.tryParse(group.fetchOptions['refreshHours'] ?? ''),
@@ -450,59 +1001,108 @@ extension _HomePages on _ElarniHomeState {
             },
           );
     return [
-      _detailRow(
+      if (_fetchedAt(group) != null) const Divider(height: 1),
+      _panelRow(
+        CupertinoIcons.arrow_clockwise,
         l10n.refreshes,
-        l10n.everyHours(hours),
+        value: l10n.everyHours(hours),
         caption: caption,
         actions: [
-          TextButton(
+          const SizedBox(width: 4),
+          _edgeButton(
             key: ValueKey('change-refresh:${group.id}'),
             onPressed: _busy ? null : () => _editSubscriptionFetch(group),
-            child: Text(l10n.change),
+            label: l10n.change,
           ),
         ],
       ),
+      const Divider(height: 1),
       FutureBuilder<String>(
         future: deviceID,
         builder: (context, snapshot) {
           final id = snapshot.data;
-          return _detailRow(
+          return _panelRow(
+            CupertinoIcons.device_laptop,
             l10n.deviceId,
-            id == null
-                ? (snapshot.hasError ? l10n.unavailable : l10n.loading)
-                : '${id.substring(0, 8)}…${id.substring(id.length - 4)}',
+            // The ID copies itself: one control fewer at the row's end.
+            trailing: Tooltip(
+              message: l10n.copy,
+              child: OutlinedButton(
+                key: ValueKey('copy-device-id:${group.id}'),
+                style: OutlinedButton.styleFrom(
+                  minimumSize: const Size(0, 30),
+                  padding: const EdgeInsets.symmetric(horizontal: 8),
+                  tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                ),
+                onPressed: id == null
+                    ? null
+                    : () => Clipboard.setData(ClipboardData(text: id)),
+                child: Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    // Large text shortens it; the copy holds the whole ID.
+                    Flexible(
+                      child: Text(
+                        id == null
+                            ? (snapshot.hasError
+                                  ? l10n.unavailable
+                                  : l10n.loading)
+                            : '${id.substring(0, 8)}…${id.substring(id.length - 4)}',
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: id == null
+                            ? null
+                            : const TextStyle(
+                                fontSize: 12.5,
+                                fontFamily: 'monospace',
+                                fontFamilyFallback: [
+                                  'Menlo',
+                                  'Consolas',
+                                  'DejaVu Sans Mono',
+                                ],
+                              ),
+                      ),
+                    ),
+                    if (id != null) ...[
+                      const SizedBox(width: 6),
+                      const Icon(CupertinoIcons.doc_on_doc, size: 13),
+                    ],
+                  ],
+                ),
+              ),
+            ),
             caption: info['deviceRegistered'] == true
                 ? l10n.registeredByProvider
                 : null,
             actions: [
-              TextButton(
-                key: ValueKey('copy-device-id:${group.id}'),
-                onPressed: id == null
-                    ? null
-                    : () => Clipboard.setData(ClipboardData(text: id)),
-                child: Text(l10n.copy),
-              ),
-              TextButton(
+              const SizedBox(width: 4),
+              _edgeButton(
                 key: ValueKey('reset-device-id:${group.id}'),
                 onPressed: _busy ? null : () => _resetDeviceID(group),
-                child: Text(l10n.reset),
+                label: l10n.reset,
               ),
             ],
           );
         },
       ),
       Padding(
-        padding: const EdgeInsets.only(top: 8),
+        padding: const EdgeInsets.only(top: 12),
         child: Text(
           l10n.deviceIdHelp,
-          style: TextStyle(
-            fontSize: 12,
-            color: Theme.of(context).colorScheme.onSurfaceVariant,
-          ),
+          style: TextStyle(fontSize: 12, color: scheme.onSurfaceVariant),
         ),
       ),
     ];
   }
+
+  /// A search field as tall as the toolbar buttons beside it.
+  static InputDecoration _searchDecoration() => InputDecoration(
+    hintText: l10n.searchServers,
+    prefixIcon: const Icon(CupertinoIcons.search, size: 19),
+    prefixIconConstraints: const BoxConstraints(minWidth: 40, minHeight: 40),
+    constraints: const BoxConstraints.tightFor(height: 40),
+    contentPadding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+  );
 
   Widget _providerNotice(SubscriptionGroup group, {bool compact = false}) =>
       ProviderNotice(
@@ -515,243 +1115,73 @@ extension _HomePages on _ElarniHomeState {
         onOpenLink: _busy ? null : () => _openProviderLink(group.id, 'banner'),
       );
 
-  List<Widget> _routingItems() {
-    final scheme = Theme.of(context).colorScheme;
-    final subscriptions = {
-      for (final group in _subscriptions.subscriptions) group.id: group.name,
-    };
-    final groups = <String?, List<RoutingProfile>>{};
-    for (final profile in _routing.profiles) {
-      final owner = subscriptions.containsKey(profile.providerSubscriptionId)
-          ? profile.providerSubscriptionId
-          : null;
-      (groups[owner] ??= []).add(profile);
+  /// Does what the Routing page's profile menu was asked to [profile].
+  Future<void> _profileAction(
+    RoutingProfile profile,
+    ProfileAction action,
+  ) async {
+    final control = widget.tunnelControl;
+    switch (action) {
+      case ProfileAction.edit:
+        _editStructuredRouting(profile);
+      case ProfileAction.json:
+        _editRouting(profile);
+      case ProfileAction.details:
+        _showRoutingDetails(profile.id);
+      case ProfileAction.refresh:
+        _runRouting(() => control.refreshRoutingGeofiles(profile.id));
+      case ProfileAction.share:
+        _shareRouting(profile);
+      case ProfileAction.export:
+        _saveFile('json', utf8.encode(profile.json));
+      case ProfileAction.duplicate:
+        final before = {for (final other in _routing.profiles) other.id};
+        if (await _runRouting(
+              () => control.duplicateRoutingProfile(profile.id),
+            ) &&
+            mounted) {
+          // Prefer the exact copy ID returned by the backend; fall back to
+          // matching a newly added custom copy for fakes that omit it.
+          final targetId =
+              _routing.duplicatedId ??
+              _routing.profiles
+                  .where(
+                    (other) =>
+                        !before.contains(other.id) &&
+                        !other.fromSubscription &&
+                        other.name.startsWith(profile.name),
+                  )
+                  .lastOrNull
+                  ?.id;
+          if (targetId != null &&
+              _routing.profiles.any((other) => other.id == targetId)) {
+            _set(() => _viewedRoutingProfile = targetId);
+          }
+        }
+      case ProfileAction.enable || ProfileAction.disable:
+        _runRouting(
+          () => control.setRoutingProfileEnabled(
+            profile.id,
+            action == ProfileAction.enable,
+          ),
+        );
+      case ProfileAction.reset:
+        if (await _confirmRouting(
+          l10n.resetRoutingProfileQuestion,
+          l10n.replaceEditsQuestion(profile.name),
+          l10n.reset,
+        )) {
+          _runRouting(() => control.resetRoutingProfile(profile.id));
+        }
+      case ProfileAction.delete:
+        if (await _confirmRouting(
+          l10n.deleteRoutingProfileQuestion,
+          l10n.deleteProfileAndRulesQuestion(profile.name),
+          l10n.delete,
+        )) {
+          _runRouting(() => control.deleteRoutingProfile(profile.id));
+        }
     }
-    return [
-      if (_routing.profiles.isEmpty)
-        Padding(
-          padding: const EdgeInsets.all(24),
-          child: Column(
-            children: [
-              const Icon(CupertinoIcons.arrow_branch, size: 28),
-              const SizedBox(height: 16),
-              Text(l10n.noRoutingProfiles),
-              const SizedBox(height: 8),
-              Text(
-                l10n.routingEmptyHelp,
-                textAlign: TextAlign.center,
-                style: TextStyle(color: scheme.onSurfaceVariant),
-              ),
-            ],
-          ),
-        ),
-      for (final group in groups.entries)
-        Padding(
-          key: ValueKey('routing-group:${group.key ?? "unassociated"}'),
-          padding: const EdgeInsets.only(top: 8, bottom: 8),
-          child: ExpansionTile(
-            key: PageStorageKey<String>(
-              'routing-group-tile:${group.key ?? "unassociated"}',
-            ),
-            initiallyExpanded: true,
-            tilePadding: const EdgeInsets.symmetric(horizontal: 20),
-            shape: const Border(),
-            collapsedShape: const Border(),
-            expandedCrossAxisAlignment: CrossAxisAlignment.stretch,
-            title: Row(
-              children: [
-                Expanded(
-                  child: Semantics(
-                    header: true,
-                    child: Text(
-                      subscriptions[group.key] ?? l10n.otherProfiles,
-                      style: const TextStyle(
-                        fontSize: 17,
-                        fontWeight: FontWeight.w600,
-                      ),
-                    ),
-                  ),
-                ),
-                Text(
-                  l10n.profileCount(group.value.length),
-                  style: TextStyle(
-                    fontSize: 12,
-                    color: scheme.onSurfaceVariant,
-                  ),
-                ),
-              ],
-            ),
-            children: [
-              for (final profile in group.value) ...[
-                Padding(
-                  key: ValueKey('routing:${profile.id}'),
-                  padding: const EdgeInsets.fromLTRB(40, 2, 8, 2),
-                  child: Row(
-                    children: [
-                      Expanded(
-                        child: InkWell(
-                          borderRadius: BorderRadius.circular(8),
-                          onTap: _busy
-                              ? null
-                              : () => _editStructuredRouting(profile),
-                          child: Padding(
-                            padding: const EdgeInsets.symmetric(vertical: 6),
-                            child: Column(
-                              crossAxisAlignment: CrossAxisAlignment.start,
-                              children: [
-                                Tooltip(
-                                  message: profile.name,
-                                  child: Text(
-                                    profile.name,
-                                    maxLines: 2,
-                                    overflow: TextOverflow.ellipsis,
-                                    style: const TextStyle(
-                                      fontSize: 14,
-                                      fontWeight: FontWeight.w500,
-                                    ),
-                                  ),
-                                ),
-                                const SizedBox(height: 2),
-                                Text(
-                                  profile.geofileError != null
-                                      ? l10n.downloadNeedsAttention
-                                      : profile.managedError != null
-                                      ? l10n.managedListsNeedAttention
-                                      : '${profile.fromSubscription ? l10n.profileFromSubscription : l10n.profileCustom}${profile.edited ? ' · ${l10n.profileEdited}' : ''}',
-                                  style: TextStyle(
-                                    fontSize: 12,
-                                    color:
-                                        profile.geofileError != null ||
-                                            profile.managedError != null
-                                        ? scheme.error
-                                        : scheme.onSurfaceVariant,
-                                  ),
-                                ),
-                              ],
-                            ),
-                          ),
-                        ),
-                      ),
-                      Semantics(
-                        label: l10n.enableProfile(profile.name),
-                        child: Checkbox(
-                          key: ValueKey('routing-enabled:${profile.id}'),
-                          value: profile.enabled,
-                          onChanged: _busy
-                              ? null
-                              : (enabled) => _runRouting(
-                                  () => widget.tunnelControl
-                                      .setRoutingProfileEnabled(
-                                        profile.id,
-                                        enabled!,
-                                      ),
-                                ),
-                        ),
-                      ),
-                      PopupMenuButton<String>(
-                        key: ValueKey('routing-actions:${profile.id}'),
-                        tooltip: l10n.actionsFor(profile.name),
-                        enabled: !_busy,
-                        icon: const Icon(CupertinoIcons.ellipsis, size: 20),
-                        itemBuilder: (_) => [
-                          PopupMenuItem(
-                            value: 'edit',
-                            child: Text(l10n.editRoutingAndDns),
-                          ),
-                          PopupMenuItem(
-                            value: 'details',
-                            child: Text(l10n.profileDetails),
-                          ),
-                          PopupMenuItem(
-                            value: 'refresh',
-                            child: Text(l10n.refreshRoutingData),
-                          ),
-                          PopupMenuItem(
-                            value: 'json',
-                            child: Text(l10n.editJson),
-                          ),
-                          PopupMenuItem(
-                            value: 'share',
-                            child: Text(l10n.shareRoutingProfile),
-                          ),
-                          PopupMenuItem(
-                            value: 'export',
-                            child: Text(l10n.exportJson),
-                          ),
-                          PopupMenuItem(
-                            value: 'duplicate',
-                            child: Text(l10n.duplicate),
-                          ),
-                          if (profile.fromSubscription)
-                            PopupMenuItem(
-                              value: 'reset',
-                              child: Text(l10n.resetToSubscriptionVersion),
-                            ),
-                          const PopupMenuDivider(),
-                          PopupMenuItem(
-                            value: 'delete',
-                            child: Text(l10n.delete),
-                          ),
-                        ],
-                        onSelected: (action) async {
-                          switch (action) {
-                            case 'edit':
-                              _editStructuredRouting(profile);
-                            case 'details':
-                              _showRoutingDetails(profile.id);
-                            case 'json':
-                              _editRouting(profile);
-                            case 'share':
-                              _shareRouting(profile);
-                            case 'export':
-                              _saveFile('json', utf8.encode(profile.json));
-                            case 'refresh':
-                              _runRouting(
-                                () => widget.tunnelControl
-                                    .refreshRoutingGeofiles(profile.id),
-                              );
-                            case 'duplicate':
-                              _runRouting(
-                                () => widget.tunnelControl
-                                    .duplicateRoutingProfile(profile.id),
-                              );
-                            case 'reset':
-                              if (await _confirmRouting(
-                                l10n.resetRoutingProfileQuestion,
-                                l10n.replaceEditsQuestion(profile.name),
-                                l10n.reset,
-                              ))
-                                _runRouting(
-                                  () => widget.tunnelControl
-                                      .resetRoutingProfile(profile.id),
-                                );
-                            case 'delete':
-                              if (await _confirmRouting(
-                                l10n.deleteRoutingProfileQuestion,
-                                l10n.deleteProfileAndRulesQuestion(
-                                  profile.name,
-                                ),
-                                l10n.delete,
-                              ))
-                                _runRouting(
-                                  () => widget.tunnelControl
-                                      .deleteRoutingProfile(profile.id),
-                                );
-                          }
-                        },
-                      ),
-                    ],
-                  ),
-                ),
-                const Padding(
-                  padding: EdgeInsets.only(left: 40, right: 20),
-                  child: Divider(),
-                ),
-              ],
-            ],
-          ),
-        ),
-    ];
   }
 
   SubscriptionGroup? get _selectedSubscription {
@@ -2173,7 +2603,7 @@ extension _HomePages on _ElarniHomeState {
             _selectedServers.clear();
           });
         case 'details':
-          _revealSubscriptionFooter(details: true);
+          _openSubscriptionDetails(group);
         case 'routing':
           _revealSubscriptionFooter();
         case 'pin':
@@ -2206,8 +2636,9 @@ extension _HomePages on _ElarniHomeState {
           enabled: !_busy,
           child: Text(l10n.selectServers),
         ),
-      // Both are under the table, which can be long.
-      if (_subscriptionDetails(group).isNotEmpty || !group.isLocal)
+      // Details open a panel; the routing profile is under the table, which
+      // can be long.
+      if (_hasSubscriptionDetails(group))
         PopupMenuItem(value: 'details', child: Text(l10n.details)),
       PopupMenuItem(value: 'routing', child: Text(l10n.routingProfile)),
       const PopupMenuDivider(),
@@ -2295,9 +2726,7 @@ extension _HomePages on _ElarniHomeState {
   /// A subscription's server count and, when it is not simply ready, its state.
   String _subscriptionSummaryLine(SubscriptionGroup group) {
     final failure = _failedRefreshes[group.id];
-    final status = group.metadata['enabled'] == false
-        ? l10n.accountDisabled
-        : failure != null
+    final status = failure != null
         ? [
             subscriptionFailureText(failure, group.name)?.$1 ??
                 l10n.refreshFailed,
@@ -2310,10 +2739,8 @@ extension _HomePages on _ElarniHomeState {
         '${status == null ? '' : ' · $status'}';
   }
 
-  /// Brings the routing profile and the details, which are under the table,
-  /// into view; [details] opens them first.
-  void _revealSubscriptionFooter({bool details = false}) {
-    if (details) _subscriptionDetailsTile.expand();
+  /// Brings the routing profile, which is under the table, into view.
+  void _revealSubscriptionFooter() {
     void show({required bool retry}) {
       WidgetsBinding.instance.addPostFrameCallback((_) {
         if (!mounted) return;
@@ -2361,7 +2788,6 @@ extension _HomePages on _ElarniHomeState {
                     .contains(search)))
           node,
     ]);
-    final details = _subscriptionDetails(group);
     final selecting = _selectingSubscription == group.id;
     final selectedCount = group.nodes
         .where((node) => _selectedServers.contains(node.id))
@@ -2405,16 +2831,14 @@ extension _HomePages on _ElarniHomeState {
         _shownSubscription = id;
         _selectingSubscription = null;
         _selectedServers.clear();
-        _subscriptionDetailsTile.collapse();
+        _detailsPanel = null;
       }),
     );
     final searchField = TextFormField(
       key: PageStorageKey('subscription-search:${group.id}'),
       initialValue: search,
-      decoration: InputDecoration(
-        hintText: l10n.searchServers,
-        prefixIcon: const Icon(CupertinoIcons.search, size: 19),
-      ),
+      textAlignVertical: TextAlignVertical.center,
+      decoration: _searchDecoration(),
       onChanged: (value) => _set(
         () => _subscriptionSearches[group.id] = value.trim().toLowerCase(),
       ),
@@ -2529,6 +2953,7 @@ extension _HomePages on _ElarniHomeState {
           _subscriptionActions(group),
         ],
       ),
+      ?_subscriptionStrip(group),
       if (ProviderNotice.messages(group).isNotEmpty) ...[
         const SizedBox(height: 12),
         _providerNotice(group, compact: true),
@@ -2555,8 +2980,9 @@ extension _HomePages on _ElarniHomeState {
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
             Padding(
-              // The latency heads the column left of the star and the menu.
-              padding: EdgeInsets.fromLTRB(24, 10, selecting ? 24 : 84, 10),
+              // The latency heads the column left of the star and the menu, on
+              // the edge of its text rather than of its button.
+              padding: EdgeInsets.fromLTRB(24, 10, selecting ? 30 : 90, 10),
               child: Row(
                 children: [
                   Expanded(child: Text(l10n.serverColumn, style: columnStyle)),
@@ -2627,7 +3053,8 @@ extension _HomePages on _ElarniHomeState {
       ),
       Padding(
         key: _subscriptionFooter,
-        padding: const EdgeInsets.fromLTRB(8, 8, 8, 0),
+        // Revealed from the menu, the picker keeps a margin to the window's edge.
+        padding: const EdgeInsets.fromLTRB(0, 8, 0, 16),
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
@@ -2692,30 +3119,6 @@ extension _HomePages on _ElarniHomeState {
                     color: scheme.onSurfaceVariant,
                   ),
                 ),
-              ),
-            if (details.isNotEmpty || !group.isLocal)
-              ExpansionTile(
-                key: PageStorageKey('subscription-details:${group.id}'),
-                controller: _subscriptionDetailsTile,
-                // Open at once: the menu's Details scrolls to the opened rows.
-                expansionAnimationStyle: AnimationStyle.noAnimation,
-                title: Text(l10n.details, style: const TextStyle(fontSize: 13)),
-                tilePadding: EdgeInsets.zero,
-                shape: const Border(),
-                collapsedShape: const Border(),
-                childrenPadding: const EdgeInsets.only(bottom: 16),
-                children: [
-                  SelectionArea(
-                    child: Column(
-                      key: PageStorageKey('subscription-metadata:${group.id}'),
-                      children: [
-                        for (final (label, value) in details)
-                          _detailRow(label, value),
-                        if (!group.isLocal) ..._providerDetailRows(group),
-                      ],
-                    ),
-                  ),
-                ],
               ),
           ],
         ),
@@ -2914,10 +3317,8 @@ extension _HomePages on _ElarniHomeState {
               child: TextField(
                 key: const Key('node-search'),
                 controller: _nodeSearch,
-                decoration: InputDecoration(
-                  hintText: l10n.searchServers,
-                  prefixIcon: Icon(CupertinoIcons.search, size: 19),
-                ),
+                textAlignVertical: TextAlignVertical.center,
+                decoration: _searchDecoration(),
                 onChanged: (value) =>
                     _set(() => _search = value.trim().toLowerCase()),
               ),
@@ -3043,6 +3444,42 @@ extension _HomePages on _ElarniHomeState {
           ],
         );
       },
+    );
+  }
+}
+
+/// Whether a 3x-ui subscription's account is on and online, as its account
+/// page says when the details open: asked live and never stored, since both
+/// change by the minute (D-4). Nothing for a provider without such a page or
+/// when the question fails.
+class _LiveAccountInfo extends StatefulWidget {
+  const _LiveAccountInfo({
+    super.key,
+    required this.load,
+    required this.builder,
+  });
+
+  final Future<Map<String, Object?>?> Function()? load;
+  final Widget Function(BuildContext context, Map<String, Object?> account)
+  builder;
+
+  @override
+  State<_LiveAccountInfo> createState() => _LiveAccountInfoState();
+}
+
+class _LiveAccountInfoState extends State<_LiveAccountInfo> {
+  late final Future<Map<String, Object?>?>? _info = widget.load == null
+      ? null
+      : Future.sync(widget.load!).catchError((Object _) => null);
+
+  @override
+  Widget build(BuildContext context) {
+    final info = _info;
+    if (info == null) return widget.builder(context, const <String, Object?>{});
+    return FutureBuilder<Map<String, Object?>?>(
+      future: info,
+      builder: (context, snapshot) =>
+          widget.builder(context, snapshot.data ?? const <String, Object?>{}),
     );
   }
 }

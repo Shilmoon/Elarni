@@ -18,6 +18,8 @@ struct TunnelPlan: Codable, Sendable {
   let assetRevision: String?
   let backend: TunnelBackend?
   let settings: TunnelRuntimeSettings?
+  /// The servers the core changes to by itself when this plan's own fails; none without it.
+  var failover: TunnelFailover? = nil
 
   var effectiveBackend: TunnelBackend { backend ?? .nativeTun2Proxy }
   var runtimeSettings: TunnelRuntimeSettings { settings ?? .defaults }
@@ -30,9 +32,7 @@ struct TunnelPlan: Codable, Sendable {
     guard effectiveBackend == .nativeTun2Proxy else { throw TunnelPlanError.invalidBounds }
 #endif
     guard schemaVersion == Self.schemaVersion else { throw TunnelPlanError.unsupportedSchema }
-    guard (1...128).contains(secretRef.count), secretRef.allSatisfy({
-      $0.isASCII && ($0.isLetter || $0.isNumber || ".-_".contains($0))
-    }) else { throw TunnelPlanError.invalidSecretRef }
+    guard Self.validRef(secretRef) else { throw TunnelPlanError.invalidSecretRef }
     guard socksPort != 0, (1280...9000).contains(mtu) else { throw TunnelPlanError.invalidBounds }
     guard (1...4).contains(dnsServers.count), controlledRoutes.count <= 128,
           staticHosts.count <= 32 else {
@@ -42,24 +42,117 @@ struct TunnelPlan: Codable, Sendable {
       !key.isEmpty && key.count <= 253 && key.allSatisfy(\.isASCII) &&
         (1...4).contains(addresses.count) && addresses.allSatisfy { !$0.isEmpty && $0.count <= 64 }
     }) else { throw TunnelPlanError.invalidBounds }
-    guard (routingRevision == nil) == (routingDigest == nil) else {
-      throw TunnelPlanError.invalidRoutingRevision
-    }
-    if let routingRevision, let routingDigest {
-      guard routingRevision.count <= 96,
-            routingRevision.allSatisfy({ $0.isASCII && ($0.isLetter || $0.isNumber || ".-_".contains($0)) }),
-            routingDigest.count == 64,
-            routingDigest.allSatisfy({ $0.isHexDigit }) else {
-        throw TunnelPlanError.invalidRoutingRevision
-      }
-    }
-    if let assetRevision {
-      guard assetRevision.count <= 64,
-            assetRevision.allSatisfy({ $0.isASCII && ($0.isLetter || $0.isNumber || ".-_".contains($0)) }) else {
-        throw TunnelPlanError.invalidRoutingRevision
-      }
-    }
+    try Self.validateRouting(revision: routingRevision, digest: routingDigest, assets: assetRevision)
     try runtimeSettings.validate()
+    if let failover {
+      // Only a profile compiles with servers behind its first one, and only the tun2proxy tunnel
+      // is checked through (TunnelMethodChannel.requireProbePolicy, IOSAppModel.requireRecoveryPolicy).
+      guard effectiveBackend == .nativeTun2Proxy, outboundFormat == .xrayProfile else { throw TunnelPlanError.invalidBounds }
+      try failover.validate(own: secretRef)
+    }
+  }
+
+  /// The names of a route model's file and of a copy of the geofiles, as a plan gives them.
+  static func validateRouting(revision: String?, digest: String?, assets: String?) throws {
+    guard (revision == nil) == (digest == nil) else { throw TunnelPlanError.invalidRoutingRevision }
+    if let revision, let digest {
+      guard revision.count <= 96,
+            revision.allSatisfy({ $0.isASCII && ($0.isLetter || $0.isNumber || ".-_".contains($0)) }),
+            digest.count == 64,
+            digest.allSatisfy({ $0.isHexDigit }) else {
+        throw TunnelPlanError.invalidRoutingRevision
+      }
+    }
+    if let assets {
+      guard assets.count <= 64,
+            assets.allSatisfy({ $0.isASCII && ($0.isLetter || $0.isNumber || ".-_".contains($0)) }) else {
+        throw TunnelPlanError.invalidRoutingRevision
+      }
+    }
+  }
+
+  /// A keychain entry's name.
+  static func validRef(_ ref: String) -> Bool {
+    (1...128).contains(ref.count) && ref.allSatisfy { $0.isASCII && ($0.isLetter || $0.isNumber || ".-_".contains($0)) }
+  }
+
+  /// Whether this plan is `running`'s tunnel with its servers in other roles: the core that runs
+  /// `running` has this plan's server as an outbound, and all else is equal, so that core is this
+  /// plan's too once it has moved to this plan's server. Which copy of the geofiles the rules read
+  /// is not the tunnel: each routing profile downloads its own, and two profiles that say the same
+  /// (the same route model, which the app offers only over the same links) differ in it alone.
+  ///
+  /// A plan that names its backups' rules (`TunnelFailover.members`) is `running`'s when every server of the two runs
+  /// under the same rules in both: the same route model, the same copy of the geofiles and the same IP preference,
+  /// whichever of them is the plan's own. A profile whose files were made again is another tunnel: what its rules
+  /// find in them may have changed.
+  func adopts(_ running: TunnelPlan) -> Bool {
+    guard let failover, let was = running.failover, failover.targets == was.targets,
+          Set(failover.servers + [secretRef]) == Set(was.servers + [running.secretRef]),
+          (failover.members == nil) == (was.members == nil) else { return false }
+    let ruled = failover.members != nil
+    guard ruled ? serverRules == running.serverRules : (assetRevision == nil) == (running.assetRevision == nil) else { return false }
+    func rest(_ plan: TunnelPlan) -> Data? {
+      guard let data = try? JSONEncoder().encode(plan),
+            var object = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return nil }
+      object["secretRef"] = nil
+      object["failover"] = nil
+      object["assetRevision"] = nil
+      if ruled {
+        object["routingRevision"] = nil
+        object["routingDigest"] = nil
+        // A profile is compiled and its addresses chosen by `profilePreferredIP` alone (effectivePreferredIP).
+        if var settings = object["settings"] as? [String: Any] {
+          settings["preferredIP"] = nil
+          settings["profilePreferredIP"] = nil
+          object["settings"] = settings
+        }
+      }
+      return try? JSONSerialization.data(withJSONObject: object, options: [.sortedKeys])
+    }
+    guard let mine = rest(self), let its = rest(running) else { return false }
+    return mine == its
+  }
+
+  /// The rules each server of a plan that names them runs under, by server: the plan's own and its backups'.
+  private var serverRules: [String: [String?]] {
+    var rules = [secretRef: [routingDigest, assetRevision, runtimeSettings.profilePreferredIP]]
+    for (server, member) in zip(failover?.servers ?? [], failover?.members ?? []) {
+      rules[server] = [member.routingDigest, member.assetRevision, member.preferredIP]
+    }
+    return rules
+  }
+
+  /// How the compiler is given the plan's backups, each list in the plan's order. `shared` run under the plan's own
+  /// rules (the same route model, copy of the geofiles and IP preference): the compiler holds them behind the plan's
+  /// server with nothing of their own but the server, as it does every backup of a plan that names no rules. `ruled`
+  /// are each the request its own tunnel would be compiled by, with a copy of its route model: they are counted by
+  /// their bytes into what the plan's own server and model (`own`, and its model's) leave of `budget`, and one that
+  /// does not fit beside the ones before it is passed over, as one that cannot be read is. `servers`: the bytes of a
+  /// configuration, by keychain entry, of those that can be read; `model`: those of a route model, by its revision.
+  func backupRequests(own: Int, servers: [String: Int], model: (String) -> Int?, budget: Int = TunnelFailover.maxBytes)
+    -> (shared: [String], ruled: [(ref: String, member: TunnelFailover.Member)]) {
+    guard let failover else { return ([], []) }
+    guard let members = failover.members else { return (failover.servers.filter { servers[$0] != nil }, []) }
+    // A profile compiled without an IP preference is compiled as "automatic".
+    let mine = [routingDigest, assetRevision, runtimeSettings.profilePreferredIP ?? "automatic"]
+    var left = budget - own - (routingRevision.flatMap(model) ?? 0)
+    var shared: [String] = [], ruled: [(ref: String, member: TunnelFailover.Member)] = []
+    for (ref, member) in zip(failover.servers, members) {
+      guard var size = servers[ref] else { continue }
+      if [member.routingDigest, member.assetRevision, member.preferredIP ?? "automatic"] == mine {
+        shared.append(ref)
+        continue
+      }
+      if let revision = member.routingRevision {
+        guard let bytes = model(revision) else { continue }
+        size += bytes
+      }
+      guard size <= left else { continue }
+      left -= size
+      ruled.append((ref, member))
+    }
+    return (shared, ruled)
   }
 
   func runtimeRouteModel(containerURL: () -> URL? = {
@@ -71,17 +164,33 @@ struct TunnelPlan: Codable, Sendable {
   }) throws -> [String: Any]? {
     guard let routingRevision, let routingDigest else { return nil }
     guard let container = containerURL() else { throw TunnelPlanError.invalidRoutingRevision }
-    let url = container
+    return try Self.routeModel(revision: routingRevision, digest: routingDigest, container: container)
+  }
+
+  /// Where the route model a plan names by `revision` is kept.
+  static func routeModelURL(revision: String, container: URL) -> URL {
+    container
       .appendingPathComponent("Routing", isDirectory: true)
       .appendingPathComponent("Revisions", isDirectory: true)
-      .appendingPathComponent(routingRevision, isDirectory: false)
-    let data = try Data(contentsOf: url, options: [.mappedIfSafe])
+      .appendingPathComponent(revision, isDirectory: false)
+  }
+
+  static func routeModel(revision: String, digest: String, container: URL) throws -> [String: Any] {
+    let data = try Data(contentsOf: routeModelURL(revision: revision, container: container), options: [.mappedIfSafe])
     guard data.count <= 8 * 1024 * 1024,
-          SHA256.hash(data: data).map({ String(format: "%02x", $0) }).joined() == routingDigest,
+          SHA256.hash(data: data).map({ String(format: "%02x", $0) }).joined() == digest,
           let model = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
       throw TunnelPlanError.invalidRoutingRevision
     }
     return model
+  }
+
+  static var routingContainer: URL? {
+#if os(iOS)
+    IOSPlatform.containerURL
+#else
+    FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: "group.com.elarni.mac")
+#endif
   }
 
   func assetDirectory(containerURL: () -> URL? = {
@@ -101,6 +210,67 @@ struct TunnelPlan: Codable, Sendable {
     guard FileManager.default.fileExists(atPath: url.path, isDirectory: &isDirectory),
           isDirectory.boolValue else { throw TunnelPlanError.invalidRoutingRevision }
     return url.path
+  }
+}
+
+/// The servers the running core moves new connections to by itself (libXray's xray/failover.go),
+/// without the restart a change of server is otherwise: keychain entries in the order they are
+/// tried, and the pages a server must fetch to count as working.
+struct TunnelFailover: Codable, Sendable, Equatable {
+  /// As many as the desktop apps send: the compiler takes the first 8 servers that can stand in
+  /// for the plan's own, and the core 8 pages.
+  static let maxServers = 16, maxTargets = 8
+  /// What the compiler is given of the plan's own server and route model and of the backups under other rules
+  /// together, their configurations and route models (`TunnelPlan.backupRequests`): its request repeats a model for
+  /// each server under it.
+#if os(iOS)
+  // The extension lives within 50 MB, and what it holds follows the bytes of route models in the request, however
+  // they are split among servers (ElarniTests.testCoreRuleSetsMemoryMeasurement, simulator): the core's heap is
+  // about 2.4 MiB + 13 times them, a start peaks at 1.5 MiB + 19 times, and a live switch, which prepares and
+  // starts the next core in the place of the one that ran, at 2.5 MiB + 22 times. 768 KiB keeps that worst moment
+  // under half the limit, and the core's heap under half of what Go is given.
+  static let maxBytes = 768 * 1024
+#else
+  // The compiler reads 64 MiB. The desktop apps' `coreServersBytes`.
+  static let maxBytes = 8 * 1024 * 1024
+#endif
+  let servers: [String]
+  let targets: [String]
+  /// The rules each of `servers` runs under, in their order: a backup is then held as its own tunnel, under its own
+  /// routing profile and IP preference, and the core changes rules with the server. Nil in a plan whose backups all
+  /// run under the plan's own rules, which is all an app that does not name them can ask for.
+  var members: [Member]? = nil
+
+  /// The rules of a backup: its routing profile's route model (none without a profile that is on), that profile's
+  /// copy of the geofiles, and the IP preference its profile is compiled and its addresses are chosen by. The core
+  /// reads the geofiles of the plan's own server for every server: `sameGeofiles` says that this one's rules find
+  /// in them what they find in its own, without which the compiler leaves out a backup whose rules read geofiles.
+  struct Member: Codable, Sendable, Equatable {
+    var routingRevision: String? = nil
+    var routingDigest: String? = nil
+    var assetRevision: String? = nil
+    var preferredIP: String? = nil
+    let sameGeofiles: Bool
+  }
+
+  func validate(own: String) throws {
+    if let members {
+      guard members.count == servers.count,
+            members.allSatisfy({ $0.preferredIP == nil || ["ipv4", "ipv6", "automatic"].contains($0.preferredIP!) }) else {
+        throw TunnelPlanError.invalidBounds
+      }
+      for member in members {
+        try TunnelPlan.validateRouting(revision: member.routingRevision, digest: member.routingDigest, assets: member.assetRevision)
+      }
+    }
+    guard (1...Self.maxServers).contains(servers.count), Set(servers).count == servers.count, !servers.contains(own),
+          servers.allSatisfy(TunnelPlan.validRef),
+          (1...Self.maxTargets).contains(targets.count),
+          // No narrower than a recovery target (AutomationConfiguration.Target), which these are.
+          targets.allSatisfy({ target in
+            guard target.utf8.count <= 4096, let url = URL(string: target) else { return false }
+            return ["http", "https"].contains(url.scheme ?? "") && !(url.host ?? "").isEmpty
+          }) else { throw TunnelPlanError.invalidBounds }
   }
 }
 

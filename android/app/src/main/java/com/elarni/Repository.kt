@@ -11,7 +11,9 @@ import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
@@ -35,6 +37,8 @@ data class AppState(
     /** Subscription updates the user started that have not ended; one runs a command for each subscription. */
     val updates: Int = 0,
     val connection: String = "disconnected",
+    /** The strict Private DNS provider apps ask instead of the tunnel's DNS while the core runs ([Engine.privateDnsHost]). */
+    val privateDnsHost: String? = null,
     /** Only [Repository.reported] sets it, to [eventError]; everything else only clears it. So while it is set it is the
      *  latest event's code, and [eventApps] are its apps. */
     val error: String? = null,
@@ -66,6 +70,12 @@ data class AppState(
     val stalled: Boolean = false,
     /** The speed while connected, from the last two readings of the counters; null before the second. */
     val rate: TrafficRate? = null,
+    /** Whether a VPN tunnel interface is currently established. */
+    val tunnelOpen: Boolean = false,
+    /** Whether the established VPN tunnel kept local discovery multicast inside the VPN. */
+    val keepDiscovery: Boolean = false,
+    /** Last observed Android "Block connections without VPN" (lockdown) setting. */
+    val lockdown: Boolean = false,
 ) {
     /** What Home, the tile, the widget and the notification show: "noTraffic" first, then "stalled", else [liveness]. */
     val trafficState get() = if (liveness != "noTraffic" && stalled) "stalled" else liveness
@@ -121,6 +131,9 @@ class Repository(private val app: ElarniApplication) {
         /** The codes [report] passes on that say something is back to normal: once the app has shown one, it is no longer the
          *  state's error ([clearError]); its recent issue stays. */
         val notices = setOf("per_app_lockdown_off")
+        /** Whether a subscription warning must keep an already displayed approval intact rather than replacing it:
+         *  background refreshes record their own retry wait without evicting a pending import or active review. */
+        fun preservesActiveApproval(manual: Boolean, hasActiveApproval: Boolean): Boolean = !manual && hasActiveApproval
         /** The mark a command's failure leaves with the [code] it reports: the code when the command failed before it
          *  [committed] anything, so refusing was all it did. A command that saved the catalog, its journal or a failure record
          *  first, as a restart that fails, a failed refresh or a Connect does, failed for real: its error stays the state's.
@@ -145,18 +158,22 @@ class Repository(private val app: ElarniApplication) {
             state.eventError?.takeIf { it == state.error || state.eventRefused && state.event != opened }
     }
     private var automation = Automation(JSONObject())
+    private val probeStarts = ProbeStarts()
     /** Only listed apps lost its last installed app while connected, and the connection the user has stays up with no app in
      *  it ([packagesChanged]). Recovery and failover restart that connection as it is, where a Connect refuses it; a Connect,
      *  a Disconnect, the VPN's end or a listed app installed again ends it. */
     private var withoutListedApp = false
     private var approval: Approval? = null
-    /** Routes whose background refresh raised an approval, until when the other routes go first. */
+    /** Routes whose background refresh raised an approval, until when the other routes go first. A subscription's wait is stored
+     *  with it ([Catalog.awaitApproval]). */
     private val approvalBackoff = mutableMapOf<String, Double>()
     /** Counts changes to [catalog], so that publishing copies it only when it changed. */
     private var edits = 0L
     private var copied = -1L
+    /** A subscription's review ([command] empty) records whether its subscription was being [added], absent from the applied
+     *  catalog when it was asked, and whether the user's import asked it ([explicitImport], D-6). */
     private data class Approval(val token: String, val base: Long, val expires: Double, val candidate: Catalog, val warning: JSONObject,
-        val command: String = "", val args: JSONObject = JSONObject())
+        val command: String = "", val args: JSONObject = JSONObject(), val added: Boolean = false, val explicitImport: Boolean = false)
     private val mutable = MutableStateFlow(AppState())
     val state = mutable.asStateFlow()
     private val ready = CompletableDeferred<Unit>()
@@ -261,7 +278,7 @@ class Repository(private val app: ElarniApplication) {
         return restores.edit().putLong("crashRestoredAt", time).commit()
     }
     /** Whether the background job has anything to do: a subscription or route list to refresh, or an expiry to remind of. */
-    private fun backgroundWork() = catalog.sources.any { catalog.nextRefresh(it) != null || catalog.settings.optBoolean("expiryReminders") && it.mapObject("metadata").has("expire") } ||
+    private fun backgroundWork() = catalog.sources.any { it.has("url") || catalog.settings.optBoolean("expiryReminders") && it.mapObject("metadata").has("expire") } ||
         catalog.routes.any { !it.isNull("nextManagedRefreshAt") || !it.isNull("nextGeoRefreshAt") } ||
         // The job also looks for a release to install by itself.
         !BuildConfig.ELARNI_RECORDING && catalog.settings.optBoolean("autoUpdate") && catalog.settings.string("updateFeedURL").isNotEmpty()
@@ -277,19 +294,28 @@ class Repository(private val app: ElarniApplication) {
         val issue = obj("code" to code, "timestamp" to now()).apply { if (apps.isNotEmpty()) put("apps", JSONArray(apps)) }
         mutable.update { reported(it, code, source, refused, issue, apps) }
     }
+    /** Updates observable tunnel and lockdown state for Compose screens (such as RoutingPathScreen). */
+    fun syncTunnelState(tunnelOpen: Boolean, keepDiscovery: Boolean, lockdown: Boolean? = null) {
+        mutable.update { current ->
+            val nextLockdown = lockdown ?: current.lockdown
+            if (current.tunnelOpen == tunnelOpen && current.keepDiscovery == keepDiscovery && current.lockdown == nextLockdown) current
+            else current.copy(tunnelOpen = tunnelOpen, keepDiscovery = keepDiscovery, lockdown = nextLockdown)
+        }
+    }
     /** The state's error is no longer [code], if it still is: the app showed that notice ([notices]). A newer error stays. */
     fun clearError(code: String) = mutable.update { it.copy(error = it.error.takeUnless { error -> error == code }) }
     private var published: String? = null
     private fun publish(loading: Boolean = mutable.value.loading) {
         // The 2 s tick publishes too; an unchanged state must not re-parse the
         // catalog, recompose the UI or repost the tile and notification.
-        val signature = listOf(loading, edits, approval?.warning, automation.status, automation.whitelist, mutable.value.connection, mutable.value.trafficState).joinToString("\u0000")
+        val signature = listOf(loading, edits, approval?.warning, automation.status, automation.whitelist,
+            mutable.value.connection, mutable.value.trafficState, engine.privateDnsHost).joinToString("\u0000")
         if (signature == published) return
         published = signature
         // The core reads its log level as it records, so the saved one applies without a reconnect.
         runCatching { Native.call("setLogLevel", obj("level" to catalog.settings.string("logLevel", "warning"))) }
         val copy = if (copied == edits) mutable.value.catalog else catalog.data.copy().also { copied = edits }
-        mutable.update { it.copy(catalog = copy, loading = loading,
+        mutable.update { it.copy(catalog = copy, loading = loading, privateDnsHost = engine.privateDnsHost,
             approval = approval?.warning?.copy(), automationStatus = automation.status, whitelistMode = automation.whitelist) }
         app.refreshTile()
         Widgets.refresh(app, mutable.value)
@@ -306,25 +332,43 @@ class Repository(private val app: ElarniApplication) {
     }
     private fun state(value: String) {
         if (value != mutable.value.connection) {
-            livenessAt = null; deadCore.reset()
+            livenessCheck.reset()
             if (value == "connected") transfer.started(Automation.clock(), runningServer()) else transfer.stopped()
         }
-        // A new start counts from zero again.
-        if (value != "connected" || mutable.value.connection != "connected") trafficSample = null
-        mutable.update { val kept = value == "connected" && it.connection == "connected"
-            it.copy(connection = value, liveness = it.liveness.takeIf { kept }, noTrafficSince = it.noTrafficSince.takeIf { kept }, rate = it.rate.takeIf { kept },
-                stalled = it.stalled && kept) }
+        // A new start counts from zero again; keep clearing the sampler and changing the connection atomic with [sampleTraffic].
+        synchronized(sampling) {
+            val kept = value == "connected" && mutable.value.connection == "connected"
+            if (!kept) trafficSampler.reset()
+            mutable.update {
+                it.copy(connection = value, liveness = it.liveness.takeIf { kept }, noTrafficSince = it.noTrafficSince.takeIf { kept }, rate = it.rate.takeIf { kept },
+                    stalled = it.stalled && kept)
+            }
+        }
         publish()
     }
     /** Whether the app's screen is in front (MainActivity sets it), where Home shows the speed. */
     @Volatile var inFront = false
-    private var trafficSample: LongArray? = null
-    private var livenessAt: Double? = null
+    /** Guards [trafficSampler] and its ordering with [state] transitions: the tick reads the counters without the lock too ([sampleTraffic]). */
+    private val sampling = Any()
+    private val trafficSampler = TrafficSampler()
     private var livenessUplink = 0L
-    /** The liveness checks of the running core that restart it. */
-    private val deadCore = DeadCore()
+    /** The liveness checks of the running core that restart it, against the network path they ran on. */
+    private val livenessCheck = LivenessCheck()
+    /** The network callbacks' state ([ElarniApplication]); its path generation advances, outside this lock, as the callback
+     *  accepts a change of the core's sockets' path. */
+    val watch = NetworkWatch()
+    /** Processes a change of the path the core's sockets take that the network callback reported ([NetworkWatch.generation]):
+     *  liveness failures, stalls and a transfer check still running on the old path, and recovery's health failures and
+     *  retry, say nothing about the new one, which is checked afresh ([PathChecks]). Under the lock, at each tick, network
+     *  pass and check result, as the callback does not wait for it. */
+    private fun followPath() {
+        if (!pathChecks.follow(watch.generation, automation, engine.running, Automation.clock())) return
+        if (mutable.value.stalled != transfer.confirmed) { mutable.update { it.copy(stalled = transfer.confirmed) }; publish() }
+    }
     /** The running core's transfer checks; two stalls in a row show and fail its health check. */
     private val transfer = TransferCheck()
+    /** The checks [followPath] starts over on a newer path. */
+    private val pathChecks = PathChecks(livenessCheck, transfer)
     private val crashRestarts = CrashRestarts()
     // The downlink proves nothing: listener replies and direct routes move it while the server is gone.
     private fun uplink() = Native.call("getRuntimeMetrics").optLong("uplinkBytes")
@@ -333,41 +377,69 @@ class Repository(private val app: ElarniApplication) {
     // "connected" means only that the core runs. Checks the server once after Connect, then each
     // interval while traffic leaves or the last check failed, and says whether it probed. A server that
     // passed traffic and then failed two checks in a row gets a new core, as on desktop; failover has its own path.
-    private fun liveness(catalog: Catalog, generation: Long): Boolean {
-        val last = livenessAt
+    // A check that ended after the core's sockets moved to another path is dropped, and the next tick checks that path.
+    private suspend fun liveness(catalog: Catalog, generation: Long): Boolean {
+        val last = livenessCheck.at
         if (last != null) {
             if (Automation.clock() - last < Automation.livenessInterval) return false
-            if (mutable.value.liveness == "ok" && !uplinkGrew()) { livenessAt = Automation.clock(); return false }
+            if (mutable.value.liveness == "ok" && !uplinkGrew()) { livenessCheck.at = Automation.clock(); return false }
         }
         val configured = catalog.data.optJSONObject("automation")?.objects("targets").orEmpty()
         val targets = configured.ifEmpty { Automation.livenessTargets.let { all -> (0 until all.length()).map(all::getJSONObject) } }
-        val ok = targets.any { target -> runCatching { engine.probe(catalog, catalog.selected, target.copy().put("protocol", "activeProxy").put("method", "GET").put("timeout", 5)) }.isSuccess }
+        val begun = watch.generation
+        val keys = catalog.nodeOrNull(catalog.selected)?.let { Catalog.probeKeys(it) }.orEmpty()
+        val ok = spacedProbeAttempt(targets, keys, probeStarts, { android.os.SystemClock.elapsedRealtime() }, checkActive = { check(generation) }) { target ->
+            engine.probe(catalog, catalog.selected, target.copy().put("protocol", "activeProxy").put("method", "GET").put("timeout", 5))
+        }.value != null
         check(generation)
-        if (checked(ok) && automation.online && connectionWanted() && !catalog.data.mapObject("automation").optBoolean("enabled")) restartInTunnel(generation)
+        followPath()
+        if (!livenessCheck.counts(begun)) return true
+        // The restart goes with the path it was decided on, and a newer one drops it before the core stops.
+        if (checked(ok) && automation.online && connectionWanted() && !catalog.data.mapObject("automation").optBoolean("enabled")) restartInTunnel(generation, PathDecision(watch, begun))
         return true
     }
     /** Shows a check of the connected server and says whether its core should restart; the traffic baseline starts after the check's own requests. */
     private fun checked(ok: Boolean): Boolean {
         if (!engine.running || mutable.value.connection != "connected") return false
-        livenessAt = Automation.clock(); livenessUplink = uplink()
-        val dead = deadCore.checked(catalog.selected + ":" + catalog.nodeOrNull(catalog.selected)?.string("configurationRevision", catalog.selected), ok)
+        livenessUplink = uplink()
+        val dead = livenessCheck.checked(catalog.selected + ":" + catalog.nodeOrNull(catalog.selected)?.string("configurationRevision", catalog.selected), ok, Automation.clock())
         mutable.update { it.copy(liveness = if (ok) "ok" else "noTraffic", noTrafficSince = if (ok) null else it.noTrafficSince ?: System.currentTimeMillis()) }
         if (!ok) transfer.noTraffic()
         publish()
         return dead
     }
+    /** The running core moved to another of the servers it was started with ([Engine.coreNodes]): the selection follows it
+     *  without a start, as recovery's own move does with one, so the next start begins from the server that works. A review
+     *  that waits was built on the server that was left, and lapses as it does when recovery moves. */
+    private fun followCore(id: String, time: Double) {
+        if (catalog.nodeOrNull(id)?.string("format") != "xrayProfile") return
+        val candidate = catalog.copy(); candidate.data.put("selectedNodeId", id)
+        // The tunnel runs on that server either way; a failed save leaves the next start to the server that was left.
+        runCatching { persist(candidate) }.onFailure { if (it is Exception) report(it) }
+        catalog = candidate; revision++; approval = null
+        automation.lastSwitch = time; automation.healthy(time)
+        // The checks of the server that was left say nothing of this one.
+        livenessCheck.reset(); transfer.started(Automation.clock(), runningServer())
+        mutable.update { value -> value.copy(liveness = null, noTrafficSince = null, stalled = false,
+            pings = value.pings.filter { (_, result) -> result.string("protocol") != "activeProxy" }, exits = value.exits.filter { (_, result) -> result.string("protocol") != "activeProxy" }) }
+        publish()
+    }
     /** The selected server and its revision: a restart for a stall counts per server. */
     private fun runningServer() = catalog.selected + ":" + catalog.nodeOrNull(catalog.selected)?.string("configurationRevision", catalog.selected)
     /** Records the verdict of the running core's transfer check that ended since the last tick and shows a confirmed stall,
      *  which makes the next health check due now; with [start], begins the next check when it is due. A check takes up to
-     *  about 20 s, so it runs on its own coroutine, one at a time, and the tick never waits for it. */
+     *  about 20 s, so it runs on its own coroutine, one at a time, and the tick never waits for it. A check carries the path
+     *  generation it began at, and one that ended on an older path than the one published now is dropped before it is
+     *  recorded: the new path would take the old one's stall. */
     private fun transferCheck(time: Double, start: Boolean) {
-        transfer.takeVerdict()?.let { verdict ->
+        transfer.takeVerdict(watch.generation)?.let { verdict ->
             if (transfer.record(verdict, Automation.clock(), uplink())) automation.healthAt = automation.healthAt?.let { minOf(it, Automation.clock()) }
             if (mutable.value.stalled != transfer.confirmed) { mutable.update { it.copy(stalled = transfer.confirmed) }; publish() }
         }
         if (!start || !transfer.due(time) { uplink() }) return
-        val pending = transfer.begin()
+        // Process any published path change first so the new check's generation matches transfer's path.
+        followPath()
+        val pending = transfer.begin(pathChecks.seen)
         // The engine is read here, under the actor's lock; the check itself calls only the core.
         val measure = try { engine.runningTransfer() } catch (_: Exception) { pending.finish(TransferCheck.INCONCLUSIVE); return }
         scope.launch {
@@ -441,6 +513,7 @@ class Repository(private val app: ElarniApplication) {
             if (requestedGeneration != null && requestedGeneration != generation) { owner.finish(startId); return }
             if (engine.service === owner && engine.running) { state("connected"); return }
             engine.attach(owner)
+            syncTunnelState(tunnelOpen = owner.tunnelOpen, keepDiscovery = owner.keepDiscovery, lockdown = Build.VERSION.SDK_INT >= 29 && owner.readLockdown())
             try {
                 storageFailure?.let { if (alwaysOn && catalogUnavailable) blockedStart = "alwaysOn"; throw AppFailure(it) }
                 if (restart && !automation.intent && !alwaysOn) { owner.finish(); return }
@@ -528,7 +601,9 @@ class Repository(private val app: ElarniApplication) {
             if (engine.service !== owner) { owner.closeTunnel(); return }
             runCatching { engine.stop() }
             if (BuildConfig.ELARNI_RECORDING) runCatching { engine.record(false) }
+            val lockdown = Build.VERSION.SDK_INT >= 29 && owner.readLockdown()
             engine.detach(owner); waiting = null; startRetry.reset(); withoutListedApp = false
+            syncTunnelState(tunnelOpen = false, keepDiscovery = false, lockdown = lockdown)
             if (revoked) {
                 automation.stop(); catalog.data.put("connectionIntent", false)
                 runCatching { persist(catalog) }; revision++; report(AppFailure("vpn_revoked"))
@@ -541,26 +616,31 @@ class Repository(private val app: ElarniApplication) {
      *  ([withoutListedApp]); a refresh must not fail for a per-app setting, and a running tunnel's own restart (a listed app
      *  removed, another network) starts as before; with no listed app left, no app enters it ([packagesChanged]).
      *  [answers]: the server's names, looked up before ([Engine.lookUp]). A tunnel built with its app lists ends lockdown's
-     *  notice, which no longer holds. */
+     *  notice, which no longer holds. [decision]: the network path a restart or switch of the running core was decided on,
+     *  which must still hold when the start begins and right before it stops that core ([dropped]). */
     private fun start(value: Catalog, generation: Long, keepTunnel: Boolean = wantsRecovery(), requireListedApp: Boolean = false,
-        answers: Map<String, Result<List<java.net.InetAddress>>> = emptyMap()) {
+        answers: Map<String, Result<List<java.net.InetAddress>>> = emptyMap(), decision: PathDecision? = null, beforeStop: () -> Unit = {}) {
         check(generation)
+        decision?.check()
         // Before the running tunnel stops.
         if (requireListedApp && engine.noListedAppInstalled(value.settings)) throw AppFailure("per_app_none_installed")
         val route = value.routeFor(value.selected)
         if (route != null) {
             if (route.mapObject("profile").objects("ManagedSources").any { !route.mapObject("lists").has(it.string("id")) }) { value.refreshManaged(route.getString("id")); edits++ }
-            if (route.string("assetRevision").isEmpty()) { assets.prepare(value, route.getString("id")); edits++ }
+            // The files also keep the lists of the other profiles over the same links, whose servers the core may move to with
+            // their own rules; files made for other lists are reduced again, from the download they came with.
+            if (route.string("assetRevision").isEmpty() || value.assetsStale(route.getString("id"))) { assets.prepare(value, route.getString("id")); edits++ }
         }
         check(generation)
-        engine.start(value, keepTunnel, answers) { check(generation) }
+        engine.start(value, keepTunnel, answers, decided = { decision?.check(); beforeStop() }) { check(generation) }
         if (engine.service?.splitsApps == true) clearError("per_app_lockdown_on")
     }
     /** [requireListedApp]: as for [start], which a change that restarts the tunnel asks for; a refresh does not, nor a delete
      *  or hide that only gave the apps routed through its servers the routing rules ([targetsMoved]). Such a change restarts
-     *  the tunnel only when the compiled tunnel changes: not for a target of an app not listed, or with Per-app routing off. */
+     *  the tunnel only when the compiled tunnel changes: not for a target of an app not listed, or with Per-app routing off.
+     *  [decision]: as for [start], for failover's switch. */
     private fun apply(candidate: Catalog, generation: Long, refresh: Boolean = false, targetsMoved: Boolean = false,
-        requireListedApp: Boolean = !refresh && !targetsMoved): JSONObject {
+        requireListedApp: Boolean = !refresh && !targetsMoved, decision: PathDecision? = null): JSONObject {
         check(generation); candidate.reconcileSelection(); candidate.validate()
         if (candidate.data.mapObject("automation").optBoolean("enabled")) {
             runCatching { Automation.validate(candidate.data.getJSONObject("automation"), candidate) }.onFailure { candidate.data.getJSONObject("automation").put("enabled", false) }
@@ -580,24 +660,43 @@ class Repository(private val app: ElarniApplication) {
         val next by lazy { runtime(candidate) }
         // The targets a delete or hide moved count only as the compiled tunnel above holds them.
         fun runtimeSettings(catalog: Catalog) = Catalog.canonical(Settings.runtime(catalog.settings).apply { if (targetsMoved) remove("perAppTargets") })
+        // The servers the tunnel's core moves to by itself are part of the tunnel: one that was deleted, or that recovery may
+        // no longer use, leaves it only with a new start, and one that was added enters it so.
+        fun coreInputs(catalog: Catalog) = Automation.coreInputs(catalog.data.mapObject("automation"), catalog.coreBackups())
+        // The running core keeps the servers it was started with, whatever the selection has followed it to: what a start from
+        // either catalog would take says nothing of those. A config a refresh brought waits for the next start, as on
+        // desktop: a restart for it would cut every connection, and a server that no longer answers is passed over.
+        fun revision(catalog: Catalog, id: String) = catalog.nodeOrNull(id)?.string("configurationRevision", id)
+        fun coreLeft() = engine.coreNodes?.values?.let { running ->
+            candidate.coreServersChanged(running) { !refresh && revision(before, it) != revision(candidate, it) } } == true
+        // The core holds each of its servers as the tunnel its own start compiled: its routing profile and IP preference too.
+        fun coreRules(catalog: Catalog) = engine.coreNodes?.values?.let { catalog.coreRules(it.first(), it) }
+        // And reads the geofiles of the server it was started with, wherever the selection has followed it since.
+        fun heldAssets(catalog: Catalog) = (engine.coreNodes?.values?.firstOrNull()?.takeIf { catalog.nodeOrNull(it) != null } ?: catalog.selected)
+            .takeIf(String::isNotEmpty)?.let { catalog.routeFor(it)?.string("assetRevision") }
         val runtimeChanged = wasRunning && !(refresh && candidate.selected.isNotEmpty() && next == null) &&
             (before.selected != candidate.selected || candidate.selected.isEmpty() || next.let { it != null && runtime(before) != it } ||
-            runtimeSettings(before) != runtimeSettings(candidate) ||
-            before.routeFor(before.selected)?.string("assetRevision") != candidate.routeFor(candidate.selected)?.string("assetRevision"))
+            runtimeSettings(before) != runtimeSettings(candidate) || coreInputs(before) != coreInputs(candidate) || coreLeft() ||
+            coreRules(before) != coreRules(candidate) || heldAssets(before) != heldAssets(candidate))
         // A failed start keeps its interface only for recovery to retry; without a server or recovery it just drops traffic.
         val release = !wasRunning && engine.service?.holdsTunnel == true && (candidate.selected.isEmpty() || !wantsRecovery(candidate))
         if (release && candidate.selected.isEmpty()) candidate.data.put("connectionIntent", false)
+        // A refresh that took the selected server and left none to follow it (D-5) ends the connection the user wanted, also
+        // with the core already down: paused for sleep, or failed and waiting for recovery. A later selection connects nothing.
+        val intentEnds = refresh && before.selected.isNotEmpty() && candidate.selected.isEmpty()
+        if (intentEnds) candidate.data.put("connectionIntent", false)
         var journal = false; var started = false
         try {
             if (runtimeChanged) {
                 persist(before, candidate); journal = true
-                state("connecting")
-                if (candidate.selected.isEmpty()) { engine.stop(); candidate.data.put("connectionIntent", false); automation.stop() }
-                else { start(candidate, generation, requireListedApp = requireListedApp); started = true }
+                if (candidate.selected.isEmpty()) { state("connecting"); engine.stop(); candidate.data.put("connectionIntent", false); automation.stop() }
+                else if (decision != null) { start(candidate, generation, requireListedApp = requireListedApp, decision = decision, beforeStop = { state("connecting") }); started = true }
+                else { state("connecting"); start(candidate, generation, requireListedApp = requireListedApp); started = true }
             }
             check(generation)
             persist(candidate)
-            catalog = candidate; revision++; approval = null
+            // A subscription's review refreshes the catalog as it is when approved, so a change does not expire it (D-2).
+            catalog = candidate; revision++; if (approval?.command?.isEmpty() != true) approval = null
             val routingChanged = canonicalRouting(before) != canonicalRouting(candidate)
             val oldNodes = before.nodes.associateBy { it.string("id") }
             val newNodes = candidate.nodes.associateBy { it.string("id") }
@@ -615,6 +714,10 @@ class Repository(private val app: ElarniApplication) {
                 if (candidate.selected.isEmpty()) { automation.stop(); state("disconnected") }
                 engine.service?.finish()
             }
+            if (intentEnds && automation.intent) {
+                automation.stop(); catalog.data.put("automationEpisode", automation.episode())
+                if (!engine.running) { state("disconnected"); engine.service?.finish() }
+            }
             publish()
             retireAssets()
             app.scheduleRefresh(backgroundWork())
@@ -622,7 +725,7 @@ class Repository(private val app: ElarniApplication) {
         } catch (error: Exception) {
             if (journal) {
                 // Lists, geofiles and the config are prepared before the engine stops the old core, which then still serves.
-                if (!started && wasRunning && engine.running) state("connected")
+                if (!started && wasRunning && engine.running) { if (!dropped(error)) state("connected") }
                 else {
                     runCatching { engine.stop(releaseTunnel = !wantsRecovery()) }
                     if (epoch.get() == generation && wasRunning) {
@@ -653,6 +756,7 @@ class Repository(private val app: ElarniApplication) {
     suspend fun execute(command: String, args: JSONObject = JSONObject(), unless: () -> Boolean = { false }): JSONObject = withContext(Dispatchers.IO) {
         // The installed apps are read as the editor reads them ([installedApps]), so a test of this command tests its path.
         if (command == "apps") { ready.await(); return@withContext installedApps(mutable.value.catalog.mapObject("settings").strings("perAppProcesses")) }
+        if (command == "systemInfo" || command == "routeTable") return@withContext systemPage(command)
         ready.await(); mutex.withLock {
             storageFailure?.let { throw AppFailure(it) }
             if (unless()) throw AppFailure("cancelled")
@@ -682,12 +786,13 @@ class Repository(private val app: ElarniApplication) {
         }
         return obj("results" to results)
     }
-    private fun dispatch(command: String, args: JSONObject, generation: Long): JSONObject = try {
-        dispatchUnchecked(command, args, generation)
+    /** [manual]: the user started [command], not the background pass; a manual refresh that fails starts the short retries again. */
+    private fun dispatch(command: String, args: JSONObject, generation: Long, manual: Boolean = true): JSONObject = try {
+        dispatchUnchecked(command, args, generation, manual)
     } catch (review: ResourceReview) {
         check(generation); challengeResource(review, command, args)
     }
-    private fun dispatchUnchecked(command: String, args: JSONObject, generation: Long): JSONObject {
+    private fun dispatchUnchecked(command: String, args: JSONObject, generation: Long, manual: Boolean): JSONObject {
         val id = args.string("id")
         when (command) {
             "read" -> return catalog.data.copy()
@@ -731,8 +836,6 @@ class Repository(private val app: ElarniApplication) {
                 // Sealing validates the catalog as a restore would; a refusal names the limits, not a bad password.
                 catch (error: AppFailure) { throw if (error.code == "invalid_backup") AppFailure("backup_unsupported") else error }
             "diagnostics" -> return obj("text" to diagnostics().toString(2))
-            "systemInfo" -> return systemInfo()
-            "routeTable" -> return routeTable()
             "repair" -> {
                 stopRequested.set(true); cancel(); automation.stop()
                 catalog.data.put("connectionIntent", false).put("automationEpisode", automation.episode())
@@ -763,19 +866,18 @@ class Repository(private val app: ElarniApplication) {
                 // The actor holds the catalog read-only until all workers join;
                 // Engine copies disposable proxy configurations. Submit one round
                 // at a time so large subscriptions cannot queue catalog copies.
-                // TSPU freezes an SNI after more than 3 near-simultaneous handshakes, so at most two probes share one at a time.
-                val queues = LinkedHashMap<String, ArrayDeque<String>>()
+                // TSPU freezes an SNI after more than 3 near-simultaneous handshakes: at most two probes share an SNI or a
+                // server address at a time, and starts on either are at least 500 ms apart.
                 val scoped = scope.associateBy { it.getString("id") }
                 val epoch = edits
-                ids.forEach { queues.getOrPut(Catalog.probeKey(scoped.getValue(it)) ?: it) { ArrayDeque() }.add(it) }
-                val busy = mutableMapOf<String, Int>(); val keys = mutableMapOf<String, String>()
+                val lanes = ProbeLanes(ids.associateWith { Catalog.probeKeys(scoped.getValue(it)) }.toMutableMap(), probeStarts)
+                val keys = mutableMapOf<String, Set<String>>()
                 var running = 0
                 try {
                     fun submitNext(): Boolean {
-                        val key = queues.keys.firstOrNull { (busy[it] ?: 0) < 2 } ?: return false
-                        val waiting = queues.getValue(key); val nodeID = waiting.removeFirst(); val options = probing.copy()
-                        if (waiting.isEmpty()) queues.remove(key)
-                        busy[key] = (busy[key] ?: 0) + 1; keys[nodeID] = key; running++
+                        val (nodeID, used) = lanes.next(android.os.SystemClock.elapsedRealtime()) ?: return false
+                        val options = probing.copy()
+                        keys[nodeID] = used; running++
                         completed.submit(java.util.concurrent.Callable {
                             check(generation)
                             val result = try { engine.probe(catalog, nodeID, options, epoch) }
@@ -785,20 +887,18 @@ class Repository(private val app: ElarniApplication) {
                         })
                         return true
                     }
-                    // A cancel misses a test still being set up, so the wait checks for it; the finally block below stops what started since.
-                    fun nextCompletion(): java.util.concurrent.Future<JSONObject> {
-                        while (true) { completed.poll(250, TimeUnit.MILLISECONDS)?.let { return it }; check(generation) }
-                    }
-                    while (running < 32 && submitNext()) { }
-                    repeat(ids.size) {
-                        val completion = nextCompletion()
+                    // A cancel misses a test still being set up, so the wait checks for it; the finally block below stops what
+                    // started since. The wait also ends when a held start may go.
+                    while (results.size < ids.size) {
                         check(generation)
+                        while (running < 32 && submitNext()) { }
+                        val untilReady = if (running < 32) lanes.nextDelay(android.os.SystemClock.elapsedRealtime()) else null
+                        val completion = completed.poll(untilReady?.coerceIn(1, 250) ?: 250, TimeUnit.MILLISECONDS) ?: continue
                         val result = completion.get()
                         check(generation); results.add(result)
                         val nodeID = result.getString("nodeId")
                         mutable.update { if (trace) it.copy(exits = it.exits + (nodeID to result)) else it.copy(pings = it.pings + (nodeID to result)) }
-                        keys[nodeID]?.let { busy[it] = busy.getValue(it) - 1 }; running--
-                        while (running < 32 && submitNext()) { }
+                        lanes.finish(keys.remove(nodeID).orEmpty()); running--
                     }
                 } finally {
                     workers.shutdownNow()
@@ -815,28 +915,32 @@ class Repository(private val app: ElarniApplication) {
         // A delete or hide gave the apps routed through its servers the routing rules ([apply]).
         var targetsMoved = false
         when (command) {
-            "import" -> warning = candidate.importText(args.getString("text"))
-            "refresh" -> {
-                try {
-                    warning = candidate.refresh(id, format = args.string("format").takeIf(String::isNotEmpty))
-                    // A failure to apply counts as a failed refresh too, so the retry delays apply.
-                    if (warning == null) { check(generation); return replacing(catalog.selected) { apply(candidate, generation, refresh = true) } }
-                } catch (error: Exception) {
-                    if (error is ResourceReview) throw error
-                    // The candidate may hold half the update; record the failure on the applied catalog.
-                    // A download that a network change cancelled did not fail; the next pass retries it.
-                    check(generation); if (code(error) == "fetch_cancelled") throw error
-                    val failed = catalog.copy(); failed.refreshFailed(id, code(error)); apply(failed, generation); throw error
-                }
+            "import" -> {
+                warning = candidate.importText(args.getString("text"))
+                // The import of a stored subscription that needs a review waits for it as its refresh would (D-2); approving it
+                // finishes the user's import (D-6).
+                if (warning != null) { awaitApproval(warning.getString("subscriptionId"), warning, generation); check(generation); return challenge(candidate, warning, explicitImport = true) }
             }
+            "refresh" -> return publishRefresh(id, candidate, generation, manual) { candidate.refresh(id, format = args.string("format").takeIf(String::isNotEmpty)) }
             "approveSource" -> {
                 val value = approval ?: throw AppFailure("approval_expired")
-                if (value.token != args.string("token") || value.base != revision || value.expires < now()) throw AppFailure("approval_expired")
+                // A subscription's review runs its refresh again on the catalog as it is now, so the refreshes of other
+                // subscriptions meanwhile do not expire it (D-2).
+                if (value.command.isNotEmpty() || value.token != args.string("token") || value.expires < now()) throw AppFailure("approval_expired")
                 approval = null
-                val approved = value.candidate.copy()
-                val next = approved.refresh(value.warning.getString("subscriptionId"), value.warning.getJSONArray("chain"), value.warning.string("format"))
-                if (next != null) return challenge(approved, next)
-                return replacing(catalog.selected) { apply(approved, generation) }
+                val sourceId = value.warning.getString("subscriptionId")
+                val approved = catalog.copy()
+                // A subscription an import is adding is in the review's candidate only. One that was stored when the review was
+                // asked and is gone since, deleted or replaced by a restore, stays gone.
+                if (approved.sources.none { it.string("id") == sourceId }) {
+                    if (!value.added) throw AppFailure("approval_expired")
+                    approved.putSource(value.candidate.source(sourceId).copy())
+                }
+                // The approved answer continues what asked for it: the user's import selects a server when none is (D-6); a
+                // failure is recorded as the refresh's own, a manual one.
+                return publishRefresh(sourceId, approved, generation, manual = true, explicitImport = value.explicitImport) {
+                    approved.refresh(sourceId, value.warning.getJSONArray("chain"), value.warning.string("format"), explicitImport = value.explicitImport)
+                }
             }
             "select" -> {
                 if (candidate.node(id).string("format") != "xrayProfile") throw AppFailure("unsupported_profile")
@@ -943,7 +1047,10 @@ class Repository(private val app: ElarniApplication) {
             }
             "assignRouting" -> {
                 val route = args.string("routeId")
-                if (route.isNotEmpty()) candidate.route(route)
+                if (route.isNotEmpty()) {
+                    val item = candidate.route(route)
+                    if (args.optBoolean("enable")) item.put("enabled", true)
+                }
                 candidate.assignRouting(id, route.ifEmpty { null })
             }
             "enableRouting" -> candidate.route(id).put("enabled", args.getBoolean("value"))
@@ -970,9 +1077,41 @@ class Repository(private val app: ElarniApplication) {
         if (warning != null) return challenge(candidate, warning)
         return apply(candidate, generation, targetsMoved = targetsMoved)
     }
-    private fun challenge(candidate: Catalog, warning: JSONObject): JSONObject {
+    /** Publishes the refresh of [id] that [refresh] makes in [candidate]: it applies, or the warning it returns waits for the
+     *  user's approval ([awaitApproval], [challenge]); [explicitImport] goes with that review. A failure, applying included,
+     *  is recorded on the applied catalog, so the retry delays apply (D-3); [manual] starts the short retries again. */
+    private fun publishRefresh(id: String, candidate: Catalog, generation: Long, manual: Boolean, explicitImport: Boolean = false, refresh: () -> JSONObject?): JSONObject {
+        val warning = try {
+            refresh() ?: run { check(generation); return replacing(catalog.selected) { apply(candidate, generation, refresh = true) } }
+        } catch (error: Exception) {
+            if (error is ResourceReview) throw error
+            // The candidate may hold half the update; record the failure on the applied catalog.
+            // A download that a network change cancelled did not fail; the next pass retries it.
+            check(generation); if (code(error) == "fetch_cancelled") throw error
+            // A subscription an import is adding has no stored state to record it in.
+            if (catalog.sources.any { it.string("id") == id }) { val failed = catalog.copy(); failed.refreshFailed(id, code(error), manual); apply(failed, generation) }
+            throw error
+        }
+        awaitApproval(id, warning, generation)
+        check(generation)
+        // A background refresh records its own wait above without replacing an active challenge already shown
+        // to the user (for example a pending new import whose only copy lives in approval).
+        if (preservesActiveApproval(manual, approval != null)) return obj("warning" to warning)
+        return challenge(candidate, warning, explicitImport)
+    }
+    /** A subscription whose refresh needs the user's approval waits for it in the applied catalog too, a restart included: its
+     *  next attempt is at most two hours ahead, and it holds back no other subscription (D-2). One an import is adding is not
+     *  stored yet. */
+    private fun awaitApproval(id: String, warning: JSONObject?, generation: Long) {
+        if (warning == null || catalog.sources.none { it.string("id") == id }) return
+        check(generation)
+        val waiting = catalog.copy(); waiting.awaitApproval(id, warning.optJSONArray("riskCodes"))
+        apply(waiting, generation, refresh = true)
+    }
+    private fun challenge(candidate: Catalog, warning: JSONObject, explicitImport: Boolean = false): JSONObject {
         val token = newId(); warning.put("token", token)
-        approval = Approval(token, revision, now() + 300, candidate, warning)
+        val added = catalog.sources.none { it.string("id") == warning.string("subscriptionId") }
+        approval = Approval(token, revision, now() + 300, candidate, warning, added = added, explicitImport = explicitImport)
         publish(); return obj("warning" to warning)
     }
     private fun challengeResource(review: ResourceReview, command: String, args: JSONObject): JSONObject {
@@ -1009,11 +1148,23 @@ class Repository(private val app: ElarniApplication) {
         "sourceCount" to catalog.sources.size, "nodeCount" to catalog.nodes.size, "routingCount" to catalog.routes.size,
         "systemVPN" to catalog.settings.optBoolean("xrayTunEnabled"), "perAppMode" to catalog.settings.string("perAppMode"),
         "metrics" to mutable.value.metrics, "automation" to automation.status, "recentIssues" to JSONArray(mutable.value.issues.map { it.copy().apply { remove("apps") } }))
-    private fun systemInfo() = obj("platform" to "Android ${Build.VERSION.RELEASE}", "sdk" to Build.VERSION.SDK_INT, "device" to "${Build.MANUFACTURER} ${Build.MODEL}",
-        "abis" to JSONArray(Build.SUPPORTED_ABIS.toList()), "cores" to Runtime.getRuntime().availableProcessors(), "app" to BuildConfig.VERSION_NAME,
-        "core" to Native.call("xrayVersion").string("version"), "vpnConsent" to vpnConsented(app),
-        "alwaysOn" to (engine.service?.isAlwaysOn == true), "lockdown" to (engine.service?.readLockdown?.invoke() == true), "networkAvailable" to (engine.physical() != null),
-        "batteryExempt" to app.getSystemService(android.os.PowerManager::class.java).isIgnoringBatteryOptimizations(app.packageName))
+    /** What the System info and Route table pages show, read without the lock like the installed apps ([installedApps]):
+     *  neither reads the catalog, and a recovery round, a refresh or a Connect that holds the lock kept the page on
+     *  "Loading…" until it ended, up to a minute. */
+    private suspend fun systemPage(page: String): JSONObject {
+        ready.await()
+        storageFailure?.let { throw AppFailure(it) }
+        try { return (if (page == "systemInfo") systemInfo() else routeTable()).also { mutable.update { succeeded(it) } } }
+        catch (error: Exception) { val code = code(error); report(error, null, refusedMark(code, committed = false)); throw AppFailure(code) }
+    }
+    private fun systemInfo(): JSONObject {
+        val service = engine.service
+        return obj("platform" to "Android ${Build.VERSION.RELEASE}", "sdk" to Build.VERSION.SDK_INT, "device" to "${Build.MANUFACTURER} ${Build.MODEL}",
+            "abis" to JSONArray(Build.SUPPORTED_ABIS.toList()), "cores" to Runtime.getRuntime().availableProcessors(), "app" to BuildConfig.VERSION_NAME,
+            "core" to Native.call("xrayVersion").string("version"), "vpnConsent" to vpnConsented(app),
+            "alwaysOn" to (service?.isAlwaysOn == true), "lockdown" to (service?.readLockdown?.invoke() == true), "networkAvailable" to (engine.physical() != null),
+            "batteryExempt" to app.getSystemService(android.os.PowerManager::class.java).isIgnoringBatteryOptimizations(app.packageName))
+    }
     private fun routeTable(): JSONObject {
         val connectivity = app.getSystemService(android.net.ConnectivityManager::class.java)
         return obj("networks" to JSONArray(connectivity.allNetworks.mapNotNull { network ->
@@ -1038,21 +1189,103 @@ class Repository(private val app: ElarniApplication) {
             } == true
         }
         val physical = engine.physical()
+        // The core's own lookups follow the identified default physical network (bootstrap alone inside a self-only VPN),
+        // keeping the bootstrap server the running core started with.
+        engine.updateResolver()
         val signature = "${physical?.networkHandle ?: 0}:" + networks.map { it.networkHandle }.sorted().joinToString(",")
         val available = networks.isNotEmpty()
         val path = automation.path
         automation.path(signature, available, Automation.clock())
-        if (automation.path != path) transfer.pathChanged()
+        if (automation.path != path) pathGeneration++
+        // Stalls, liveness failures and checks still running on the old path of the core's sockets say nothing about this
+        // one; a standby network that came or went leaves them.
+        followPath()
+        moveCheck?.let { moved(it, physical) }
         // A start waiting for the network tries now rather than after its delay.
         if (waiting != null && available) startRetry.networkAvailable(Automation.clock())
         // The VPN's underlying network is the default one, which Android tracks itself: the core binds no socket.
-        // New sockets follow the default network, and the default-network callback tells the core's pooled ones
-        // to move. A restart resets every tunneled connection, so only a network that is gone takes one. The new
-        // default often comes before the old network leaves the list; that later loss calls here again.
-        // An open approval does not hold recovery back; it gates only its own candidate.
-        if (engine.running && physical != engine.network && engine.network !in networks && available && wantsRecovery() && !automation.sleeping)
-            restart(epoch.get())
+        // New sockets follow the default network, and the network callbacks tell the core when its sockets' path changed.
+        // A restart resets every tunneled connection, so the network the core uses leaving restarts it only when one of its
+        // endpoints cannot work on the next one ([checkMove]), whether recovery is on or not. The new default often comes
+        // before the old network leaves the list; that later loss calls here again.
+        // An open approval does not hold this back; it gates only its own candidate.
+        val used = engine.network
+        if (engine.running && used != null && used !in networks && physical != null && connectionWanted()) checkMove(physical)
         publish()
+    }
+    /** Counts the network path's changes ([observeNetwork]); a move check carries the one it began on. */
+    private var pathGeneration = 0L
+    /** The move check in flight ([checkMove]), until it decides, a newer one replaces it or another network is selected. */
+    private var moveCheck: MoveCheck<android.net.Network>? = null
+    /** Whether [check] is still the running core's: the same core runs, on the network the check followed, and is wanted. */
+    private fun owns(check: MoveCheck<android.net.Network>) =
+        engine.endpoints === check.table && engine.running && connectionWanted() && (!check.followed || engine.network == check.network)
+    /** The repository processed a newer path while [check] was open, [selected] being the physical network now. Another
+     *  network selected (one that came, such as Wi-Fi coming back while the core went on over mobile data) ends the check:
+     *  an answer on its network would restart sessions that already use the other one, whose own check takes the names when
+     *  the followed network leaves. Its own network still selected, its link changed: the answers it holds are judged again
+     *  on the new link ([MoveLookups.relinked]), so a route that came after the answer restarts the core for it. */
+    private fun moved(check: MoveCheck<android.net.Network>, selected: android.net.Network?) {
+        if (check.generation == watch.generation) return
+        val retry = check.restartDropped
+        if (!check.moved(selected, watch.generation) || !owns(check)) {
+            moveCheck = null
+            if (retry && selected != null && engine.running && engine.endpoints === check.table && connectionWanted()) checkMove(selected)
+            return
+        }
+        if (!check.followed) return
+        check.restartDropped = false
+        val reason = check.lookups.relinked(runCatching { engine.link(check.network) }.getOrNull())
+        if (reason != null) {
+            if (restart(epoch.get(), PathDecision(watch, check.generation)) == RestartOutcome.DROPPED) check.restartDropped = true
+            else moveCheck = null
+        } else if (check.lookups.complete) moveCheck = null
+    }
+    /** The network the running core uses left, and [next] is the physical network now. The core was told at once, by the
+     *  network callback (ElarniApplication), and runs on: its connections go on over [next] where their transport can. Its
+     *  endpoints' names are looked up again on [next] and its link read, outside this lock; then the core goes on over [next]
+     *  ([Engine.follow]), and restarts only when that showed an endpoint that cannot work there ([NetworkMove.restartReason]).
+     *  A round's answers act only on the path it began on ([MoveCheck.holds]): a newer path meanwhile drops them, and the
+     *  pass that processes it decides whether the check goes on ([moved]). A newer automation path or another core drops the
+     *  first round's result too: the pass that saw it decides for itself. Names whose lookup failed on [next] are looked up
+     *  again, outside this lock, with a growing delay ([MoveLookups]) while the connection is wanted, the same core runs and
+     *  [next] is still the network it uses. An answer whose address has no route on [next] yet waits, without another
+     *  lookup, for a change of [next]'s link that brings the route. The check ends, and the move is complete, only once
+     *  nothing is pending. */
+    private fun checkMove(next: android.net.Network) {
+        val table = engine.endpoints ?: return
+        if (moveCheck?.let { it.network == next && it.path == pathGeneration && it.table === table } == true) return
+        val check = MoveCheck(next, pathGeneration, table, watch.generation).also { moveCheck = it }
+        scope.launch {
+            val lookups = check.lookups
+            var dropped = false
+            while (true) {
+                if (check.followed || dropped) delay((lookups.delay() * 1000).toLong())
+                val begun = check.generation
+                val answers = engine.lookUp(lookups.pending, next).await()
+                val link = runCatching { engine.link(next) }.getOrNull()
+                val again = mutex.withLock {
+                    if (moveCheck !== check) return@withLock false
+                    val current = if (check.followed) engine.network == next else check.path == pathGeneration
+                    if (!current || !owns(check)) { moveCheck = null; return@withLock false }
+                    dropped = !check.holds(begun, watch.generation)
+                    if (dropped) return@withLock true
+                    val reason = lookups.answered(answers, link)
+                    if (reason != null) {
+                        val droppedRestart = restart(epoch.get(), PathDecision(watch, begun)) == RestartOutcome.DROPPED
+                        if (droppedRestart && check.followed) check.restartDropped = true
+                        else moveCheck = null
+                    } else {
+                        if (!check.followed) { engine.follow(next); check.followed = true }
+                        if (lookups.complete) moveCheck = null
+                    }
+                    publish()
+                    // Only answers that wait for their route left: the changes of the link bring them ([moved]).
+                    moveCheck === check && lookups.pending.isNotEmpty()
+                }
+                if (!again) return@launch
+            }
+        }
     }
     /** A listed app installed, removed or reinstalled while connected takes its route once the tunnel is built again.
      *  When Only listed apps has none of its apps left installed, the connection stays up with no other app in the tunnel,
@@ -1071,20 +1304,29 @@ class Repository(private val app: ElarniApplication) {
             publish()
         }
     }
-    /** Restarts the core on the current network; a Disconnect or Cancel meanwhile is no failure. Returns whether the restart
-     *  failed, which it reports. A per-app server target that a refresh took fails the start before it stops the old core,
+    private enum class RestartOutcome { RESTARTED, DROPPED, CANCELLED, FAILED }
+    /** Restarts the core on the current network; a Disconnect or Cancel meanwhile is no failure. Returns the outcome;
+     *  failures are reported. A per-app server target that a refresh took fails the start before it stops the old core,
      *  which then carries traffic as before: the state stays Connected and says why, as after a change that fails so
-     *  ([apply]), and no retry can succeed until the target changes ([keptAfter]). */
-    private fun restart(generation: Long): Boolean {
-        try { state("connecting"); start(catalog, generation); automation.healthy(Automation.clock()); state("connected"); return false }
-        catch (error: Exception) {
-            if (code(error) == "cancelled") return false
+     *  ([apply]), and no retry can succeed until the target changes ([keptAfter]). [decision]: as for [start]; a restart it
+     *  drops is no failure either and leaves the running core's state and checks intact. */
+    private fun restart(generation: Long, decision: PathDecision? = null): RestartOutcome {
+        try {
+            if (decision == null) state("connecting")
+            start(catalog, generation, decision = decision, beforeStop = { if (decision != null) state("connecting") })
+            automation.healthy(Automation.clock()); state("connected"); return RestartOutcome.RESTARTED
+        } catch (error: Exception) {
+            if (dropped(error)) return RestartOutcome.DROPPED
+            if (code(error) == "cancelled") return RestartOutcome.CANCELLED
             if (keptAfter(error)) state("connected")
             else { state("failed"); automation.schedule(Automation.clock()) }
             report(error)
-            return true
+            return RestartOutcome.FAILED
         }
     }
+    /** Whether a start ended with [error] because the network path its restart or switch was decided on moved, before it
+     *  stopped the running core ([PathDecision]), which runs on and is checked afresh on the new path. */
+    private fun dropped(error: Exception) = (error as? AppFailure)?.code == PathDecision.MOVED && engine.running
     /** Whether the old core still carries traffic as before after a restart failed with [error]: a per-app target's server
      *  gone fails the start before the old core stops. A tunnel that no longer fits Block connections without VPN
      *  ([lockdownSwitch]) does not: lockdown blocks the apps it leaves out. */
@@ -1100,10 +1342,11 @@ class Repository(private val app: ElarniApplication) {
     private fun lockdownSwitched(generation: Long) {
         val service = engine.service ?: return
         val lockdown = service.readLockdown()
+        syncTunnelState(tunnelOpen = service.tunnelOpen, keepDiscovery = service.keepDiscovery, lockdown = Build.VERSION.SDK_INT >= 29 && lockdown)
         val on = lockdownSwitch(engine.running, service.splitsApps, service.splitDropped, lockdown) ?: run { lockdownFailure = null; return }
         val attempt = "$lockdown:$revision"
         if (lockdownFailure == attempt) return
-        lockdownFailure = attempt.takeIf { restart(generation) }
+        lockdownFailure = attempt.takeIf { restart(generation) == RestartOutcome.FAILED }
         if (lockdownFailure == null && engine.running && mutable.value.connection == "connected" && engine.service?.let { if (on) it.splitDropped else it.splitsApps } == true)
             report(AppFailure(lockdownNotice(on, engine.noListedAppInstalled(catalog.settings))))
     }
@@ -1112,10 +1355,14 @@ class Repository(private val app: ElarniApplication) {
     /** Restarts the core inside the interface it has, so nothing leaves outside the VPN meanwhile. Without recovery to
      *  retry it, a start that fails releases the interface: Android has no kill switch of the app's own to keep it for.
      *  A Disconnect or Cancel meanwhile is no failure, and the old core that still runs after a per-app target's server
-     *  went stays Connected, as for [restart]. */
-    private fun restartInTunnel(generation: Long) {
-        try { state("connecting"); start(catalog, generation, keepTunnel = true); automation.healthy(Automation.clock()); state("connected") }
-        catch (error: Exception) {
+     *  went stays Connected, as for [restart], as does the core a [decision] that a newer path dropped did not stop. */
+    private fun restartInTunnel(generation: Long, decision: PathDecision? = null) {
+        try {
+            if (decision == null) state("connecting")
+            start(catalog, generation, keepTunnel = true, decision = decision, beforeStop = { if (decision != null) state("connecting") })
+            automation.healthy(Automation.clock()); state("connected")
+        } catch (error: Exception) {
+            if (dropped(error)) return
             if (code(error) == "cancelled") return
             if (keptAfter(error)) { state("connected"); report(error); return }
             val recovery = wantsRecovery()
@@ -1142,12 +1389,51 @@ class Repository(private val app: ElarniApplication) {
             try { requestConnect(false, boot = true) } catch (error: Exception) { report(error) }
         }
     }
+    /** Reads the running core's counters into the speed, and into the other counters with [monitoring] on. [unlocked]: the
+     *  tick found the lock taken, so a speed for a connection that ended or switched meanwhile is dropped. */
+    private fun sampleTraffic(monitoring: Boolean, unlocked: Boolean = false) {
+        // A widget alone reads the counters for its speed line; the app reads them only on screen: for Home's speed
+        // while it is in front, and for the other counters with monitoring on.
+        if ((monitoring || inFront) && app.getSystemService(android.os.PowerManager::class.java).isInteractive || Widgets.shown(app)) {
+            val token = synchronized(sampling) {
+                if (unlocked && mutable.value.connection != "connected") return
+                trafficSampler.begin()
+            }
+            val metrics = Native.call("getRuntimeMetrics")
+            val sample = TrafficRate.sample(metrics)
+            synchronized(sampling) {
+                if (unlocked && mutable.value.connection != "connected") return
+                val (accepted, rate) = trafficSampler.commit(token, sample)
+                if (!accepted) return
+                mutable.update { it.copy(metrics = if (monitoring) metrics else it.metrics, rate = rate ?: it.rate) }
+                Widgets.traffic(app, metrics, mutable.value)
+            }
+        } else {
+            // Back in front, a speed from before would be stale, and the first reading would average the time away.
+            synchronized(sampling) {
+                trafficSampler.reset()
+                if (mutable.value.rate != null) mutable.update { it.copy(rate = null) }
+            }
+        }
+    }
+    /** Reads the running core's traffic counters without taking the repository lock, guided by the published
+     *  state. Runs on its own 2 s loop in [ElarniVpnService] so speed on Home and the widget keeps updating
+     *  even while [tick] itself holds the lock for a recovery round (up to a minute) or a command runs. */
+    suspend fun trafficTick() {
+        ready.await()
+        val state = mutable.value
+        if (state.connection == "connected" && storageFailure == null && !stopRequested.get())
+            // The core may be stopping under the lock; a failed reading is no failure of anything the user did.
+            try { sampleTraffic(state.catalog.mapObject("settings").optBoolean("monitoringEnabled"), unlocked = true) } catch (_: Exception) { }
+    }
     suspend fun tick() {
         ready.await(); if (!mutex.tryLock()) return
         try {
             // An approval gates only applying its candidate; recovery keeps running on the applied catalog.
             if (storageFailure != null || stopRequested.get()) return
             val time = Automation.clock(); val generation = epoch.get()
+            // A move the callback reported while a command held the lock: before any check reads or records a result.
+            followPath()
             lockdownSwitched(generation)
             // A start that waits for the network tries again when it is due. Recovery, once turned on, retries instead.
             waiting?.let { pending ->
@@ -1156,6 +1442,9 @@ class Repository(private val app: ElarniApplication) {
             }
             val config = catalog.data.optJSONObject("automation") ?: Automation.defaults()
             var probed = false
+            // The core leaves a server that stops answering by itself while it has one to move to. Then it runs its own
+            // transfer checks of the server in use, and this app's would only repeat them.
+            var coreSelects = false
             if (engine.running) {
                 if (!Native.call("getXrayState").optBoolean("running")) {
                     // Without recovery, a core that stopped by itself starts again at once inside its interface, so nothing
@@ -1165,41 +1454,52 @@ class Repository(private val app: ElarniApplication) {
                         restartInTunnel(generation)
                     } else try { engine.stop(releaseTunnel = !wantsRecovery()) } finally { state("failed") }
                 }
-                else {
-                    val monitoring = catalog.settings.optBoolean("monitoringEnabled")
-                    // A widget alone reads the counters for its speed line; the app reads them only on screen: for Home's speed
-                    // while it is in front, and for the other counters with monitoring on.
-                    if ((monitoring || inFront) && app.getSystemService(android.os.PowerManager::class.java).isInteractive || Widgets.shown(app)) {
-                        val metrics = Native.call("getRuntimeMetrics")
-                        val sample = TrafficRate.sample(metrics)
-                        val rate = trafficSample?.let { TrafficRate.between(it, sample) }
-                        trafficSample = sample
-                        mutable.update { it.copy(metrics = if (monitoring) metrics else it.metrics, rate = rate ?: it.rate) }
-                        Widgets.traffic(app, metrics, mutable.value)
-                    } else {
-                        // Back in front, a speed from before would be stale, and the first reading would average the time away.
-                        trafficSample = null
-                        if (mutable.value.rate != null) mutable.update { it.copy(rate = null) }
+                if (engine.running && mutable.value.connection == "connected") engine.coreNodes?.let { nodes ->
+                    val core = runCatching { Automation.coreState(Native.call("readFailover"), nodes) }.getOrNull() ?: return@let
+                    coreSelects = core.selects
+                    if (core.active != catalog.selected) followCore(core.active, time)
+                    // What this app's transfer checks said while the core had no server to move to lapses once it selects
+                    // again, with a check in flight: none of this app's runs meanwhile to take a stall back.
+                    else if (coreSelects) {
+                        transfer.started(Automation.clock(), runningServer())
+                        if (mutable.value.stalled) { mutable.update { it.copy(stalled = false) }; publish() }
                     }
                 }
                 // With failover on, its health check stands in for liveness after the first check: one probe a tick, none offline.
-                if (engine.running && mutable.value.connection == "connected" && automation.online && (livenessAt == null || !config.optBoolean("enabled")))
+                if (engine.running && mutable.value.connection == "connected" && automation.online && (livenessCheck.at == null || !config.optBoolean("enabled")))
                     probed = liveness(catalog, generation)
                 // About 100 KB, so none starts in a tick that probed.
                 if (engine.running && mutable.value.connection == "connected" && TransferCheck.targets.length() > 0)
-                    transferCheck(time, start = !probed && automation.online)
+                    transferCheck(time, start = !probed && automation.online && !coreSelects)
             }
             if (automation.intent && !automation.sleeping && (wantsRecovery() || mutable.value.connection == "paused")) {
                 automation.unattended(time)
                 val targets = config.objects("targets")
                 var healthy = engine.running
                 if (config.optBoolean("enabled") && engine.running && automation.online && !probed &&
-                    automation.healthDue(time, mutable.value.liveness == "ok") { uplinkGrew() }) {
-                    // A server whose transfers stalled twice in a row fails the check whatever its small probes do.
+                    automation.healthDue(time, mutable.value.liveness == "ok") { uplinkGrew() }) run health@{
+                    val begun = watch.generation
+                    // A path the callback published since this tick began is processed first: the stall evidence read next
+                    // must be the path's that the check begins on, not the old one's.
+                    followPath()
+                    // A server whose transfers stalled twice in a row fails the check whatever its small probes do. A core that
+                    // changes servers by itself does not hold this check back: it leaves a server within seconds, and the
+                    // selection follows, which starts the count of failed checks over. Three in a row with the core where it was
+                    // mean it finds alive a server this check, which comes in through the tunnel, cannot use.
                     val stalled = transfer.confirmed
-                    // As on desktop and macOS, one passing target keeps the server.
-                    healthy = !stalled && targets.any { target -> runCatching { engine.probe(catalog, catalog.selected, target.copy().put("protocol", "activeProxy").put("method", "GET").put("timeout", 5)) }.isSuccess }
+                    // As on desktop and macOS, one passing target keeps the server; route through probeStarts so an
+                    // immediately following round probe waits out the 500 ms gap on the selected server's lanes.
+                    val selectedKeys = catalog.nodeOrNull(catalog.selected)?.let { Catalog.probeKeys(it) }.orEmpty()
+                    healthy = !stalled && spacedProbeAttempt(targets, selectedKeys, probeStarts, { android.os.SystemClock.elapsedRealtime() }, checkActive = { check(generation) }) { target ->
+                        engine.probe(catalog, catalog.selected, target.copy().put("protocol", "activeProxy").put("method", "GET").put("timeout", 5))
+                    }.value != null
                     check(generation)
+                    // The core's sockets moved to another path meanwhile: this check of the old one counts for nothing, and the
+                    // next tick checks the new one.
+                    followPath()
+                    if (!livenessCheck.counts(begun)) { healthy = engine.running; automation.healthAt = time; return@health }
+                    // A switch this check leads to goes with its path through the candidate round, which can take 60 s.
+                    val decision = PathDecision(watch, begun)
                     if (!stalled) checked(healthy)
                     val russian = config.strings("russianEntryNodeIDs").toSet()
                     automation.observe(catalog.selected, healthy, catalog.selected in russian)
@@ -1211,21 +1511,28 @@ class Repository(private val app: ElarniApplication) {
                         val order = config.strings("nodeIDs").let { ids -> if (healthy) ids else automation.recoveryOrder(ids, catalog.selected,
                             ids.filter { id -> runCatching { Automation.tcp443(catalog.node(id).mapObject("config")) }.getOrDefault(false) }.toSet(), russian) }
                         // As on the other platforms the round ends 60 s after it began: it runs inside the tick, which holds the lock.
+                        val probeTimeout = Automation.roundProbeTimeout.coerceIn(1, 15)
                         val deadline = Automation.clock() + 60
+                        // The first server the deadline left unmeasured opens the next round.
+                        var unmeasured: String? = null
                         for (id in automation.round(order, catalog.selected, time)) {
                             check(generation)
-                            if (Automation.clock() + 5 > deadline) break
-                            // Like the health check, a candidate qualifies on the targets that answer.
-                            var cut = false
-                            val values = targets.mapNotNull { target ->
-                                if (cut || Automation.clock() + 5 > deadline) { cut = true; null }
-                                else runCatching { engine.probe(catalog, id, target.copy().put("protocol", "proxy").put("method", "GET").put("timeout", 5)).getDouble("latencyMs") }.getOrNull()
+                            if (Automation.clock() + probeTimeout > deadline) { unmeasured = unmeasured ?: id; break }
+                            // Like the health check, a candidate qualifies on a target that answers; the second target is
+                            // tried only when the first fails, as each costs a handshake. Starts toward one SNI or server
+                            // address are at least 500 ms apart, and a probe starts only when its timeout fits the round.
+                            val keys = catalog.nodeOrNull(id)?.let { Catalog.probeKeys(it) }.orEmpty()
+                            val attempt = spacedProbeAttempt(targets, keys, probeStarts, { android.os.SystemClock.elapsedRealtime() },
+                                deadline = deadline, budget = probeTimeout, checkActive = { check(generation) }) { target ->
+                                engine.probe(catalog, id, target.copy().put("protocol", "proxy").put("method", "GET").put("timeout", probeTimeout), deadline = deadline).getDouble("latencyMs")
                             }
-                            // One the deadline left unmeasured waits out the cooldown without counting as a failure.
-                            if (cut && values.isEmpty()) { automation.cooldown[id] = time + 60; continue }
-                            automation.observe(id, values.isNotEmpty(), id in russian)
-                            if (values.isEmpty()) automation.cooldown[id] = time + 60 else scores[id] = values.average()
+                            // One the deadline left unmeasured is no failure: the next round starts with it.
+                            if (attempt.cut && attempt.value == null) { unmeasured = unmeasured ?: id; continue }
+                            val score = attempt.value
+                            automation.observe(id, score != null, id in russian)
+                            if (score == null) automation.cooldown[id] = time + 60 else scores[id] = score
                         }
+                        unmeasured?.let(automation::roundStopped)
                         var chosen = automation.choose(config.string("policy"), order, catalog.selected, scores, healthy, time)
                         // The server about to replace this one must pass transfers too; one that stalls is skipped. The next
                         // winner, unchecked past the deadline, does not replace the selected server.
@@ -1241,8 +1548,12 @@ class Repository(private val app: ElarniApplication) {
                             chosen = automation.choose(config.string("policy"), order, catalog.selected, scores, healthy, time)
                         }
                         if (chosen != null && chosen != catalog.selected) {
+                            // The path moved during the round: the core may work on the new one, which the next tick checks.
+                            if (!decision.current) { healthy = engine.running; automation.healthAt = time; return@health }
                             val candidate = catalog.copy(); candidate.data.put("selectedNodeId", chosen)
-                            apply(candidate, generation, requireListedApp = !withoutListedApp); automation.lastSwitch = time; automation.healthy(time); healthy = true
+                            try { apply(candidate, generation, requireListedApp = !withoutListedApp, decision = decision) }
+                            catch (error: Exception) { if (!dropped(error)) throw error; healthy = engine.running; automation.healthAt = time; return@health }
+                            automation.lastSwitch = time; automation.healthy(time); healthy = true
                         }
                         automation.lastOptimization = time
                     }
@@ -1257,8 +1568,17 @@ class Repository(private val app: ElarniApplication) {
                     val stall = engine.running && transfer.confirmed
                     if (!stall || transfer.mayRestart(runningServer())) {
                         if (stall) transfer.restarting(runningServer())
-                        try { state("connecting"); start(catalog, generation, requireListedApp = !withoutListedApp); automation.healthy(Automation.clock()); state("connected") }
-                        catch (error: Exception) { check(generation); state("failed"); automation.schedule(Automation.clock()) }
+                        // A running core's restart was decided on the path processed last ([followPath] clears a retry from an
+                        // older one); a newer path meanwhile drops it before the core stops. A core that is not running has
+                        // nothing to keep.
+                        val decision = PathDecision(watch, pathChecks.seen).takeIf { engine.running }
+                        try {
+                            if (decision == null) state("connecting")
+                            start(catalog, generation, requireListedApp = !withoutListedApp, decision = decision, beforeStop = { if (decision != null) state("connecting") })
+                            automation.healthy(Automation.clock()); state("connected")
+                        } catch (error: Exception) {
+                            if (!dropped(error)) { check(generation); state("failed"); automation.schedule(Automation.clock()) }
+                        }
                     }
                 }
             }
@@ -1271,6 +1591,28 @@ class Repository(private val app: ElarniApplication) {
         } catch (error: Exception) { if (code(error) != "cancelled") report(error) }
         finally { mutex.unlock() }
     }
+    /** [id]'s 3x-ui account page (whether the account is enabled and online), asked live (D-4). Null when the provider has none
+     *  (invalid_feed), the answer needs a review, which the next refresh asks for, or the ask fails: the details then show
+     *  nothing. The ask reads the published catalog, without the lock; the format links and the sharing restriction the page
+     *  names are then stored in a short locked update ([Catalog.learnAccount]), the account's state never. */
+    suspend fun accountInfo(id: String): JSONObject? = withContext(Dispatchers.IO) {
+        ready.await()
+        val request = runCatching { Catalog(mutable.value.catalog).accountInfoRequest(id) }.getOrNull() ?: return@withContext null
+        val answer = runCatching { Native.cancellable("subscriptionAccountInfo", request) }.getOrNull()?.takeIf { !it.has("warning") }
+            ?: return@withContext null
+        mutex.withLock {
+            if (storageFailure != null) return@withLock
+            val learned = catalog.copy()
+            if (!learned.learnAccount(id, request.getString("url"), answer)) return@withLock
+            try {
+                persist(learned)
+                // As [apply] does: a route's review built on the catalog before would undo this.
+                catalog = learned; revision++; if (approval?.command?.isEmpty() != true) approval = null
+                publish()
+            } catch (error: Exception) { report(error) }
+        }
+        answer
+    }
     /** The refresh job [wait]s for the lock; a pass the 2 s tick or an action holds back would be its only run. */
     suspend fun maintenance(time: Double = now(), wait: Boolean = false) {
         ready.await()
@@ -1279,18 +1621,16 @@ class Repository(private val app: ElarniApplication) {
         try {
             // An unanswered approval lapses like a rejection, so background refresh resumes.
             if (approval?.let { it.expires < time } == true) approval = null
-            if (storageFailure != null || approval != null) return
-            for (source in catalog.sources) {
+            if (storageFailure != null) return
+            // A subscription's review holds back only its own subscription, which waits for it on the shared schedule (D-2);
+            // a route's review holds back the pass, as it did.
+            if (approval?.command.isNullOrEmpty()) for (source in catalog.sources) {
                 check(generation)
-                val at = catalog.nextRefresh(source) ?: continue
-                val id = source.getString("id")
-                // A subscription is scheduled its interval ahead, give or take a tenth.
-                if (!Catalog.refreshDue(at, time, catalog.refreshHours(source).coerceIn(1, 168) * 3600 * 1.1) || (approvalBackoff["refresh $id"] ?: 0.0) > time) continue
-                // A failed refresh, applying it included, records its own retry delay.
-                try { dispatch("refresh", obj("id" to id), generation) }
+                // The shared schedule: a subscription without a link has none.
+                if (!catalog.refreshDue(source, time)) continue
+                // A failed refresh, applying it included, records its own retry delay; one that meets a review records its wait.
+                try { dispatch("refresh", obj("id" to source.getString("id")), generation, manual = false) }
                 catch (_: Exception) { check(generation) }
-                // As for routes: the review stays only on its candidate, so the applied source is still due.
-                if (approval != null) { approvalBackoff["refresh $id"] = time + 7200; break }
             }
             if (approval == null) for (id in catalog.routes.map { it.getString("id") }) {
                 check(generation)

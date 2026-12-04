@@ -153,22 +153,30 @@ func realtimeStream(ctx context.Context) bool {
 }
 
 func (m *XmuxManager) GetXmuxClient(ctx context.Context) *XmuxClient { // when locking
-	return m.getXmuxClient(ctx, true)
+	xmuxClient, removed := m.getXmuxClient(ctx, true)
+	closeUnused(removed)
+	return xmuxClient
 }
 
 // holdXmuxClient returns a client held until the caller releases it, so another
 // dial cannot retire and close it before the caller's session starts running.
-func (m *XmuxManager) holdXmuxClient(ctx context.Context) *XmuxClient {
-	xmuxClient := m.getXmuxClient(ctx, true)
+// It also returns the clients it took out of use, for closeUnused once the caller
+// let go of globalDialerAccess.
+func (m *XmuxManager) holdXmuxClient(ctx context.Context) (xmuxClient *XmuxClient, removed []*XmuxClient) {
+	xmuxClient, removed = m.getXmuxClient(ctx, true)
 	xmuxClient.hold()
-	return xmuxClient
+	return xmuxClient, removed
 }
 
 func (m *XmuxManager) GetExistingXmuxClient(ctx context.Context) *XmuxClient {
-	return m.getXmuxClient(ctx, false)
+	xmuxClient, removed := m.getXmuxClient(ctx, false)
+	closeUnused(removed)
+	return xmuxClient
 }
 
-func (m *XmuxManager) getXmuxClient(ctx context.Context, create bool) *XmuxClient {
+// getXmuxClient returns a client for a new session, and the clients it took out of use, which the
+// caller passes to closeUnused. Elarni: they used to be closed here, under globalDialerAccess.
+func (m *XmuxManager) getXmuxClient(ctx context.Context, create bool) (_ *XmuxClient, removed []*XmuxClient) {
 	for i := 0; i < len(m.xmuxClients); {
 		xmuxClient := m.xmuxClients[i]
 		if xmuxClient.XmuxConn.IsClosed() ||
@@ -181,7 +189,7 @@ func (m *XmuxManager) getXmuxClient(ctx context.Context, create bool) *XmuxClien
 				", LeftRequests = ", xmuxClient.LeftRequests.Load(),
 				", UnreusableAt = ", xmuxClient.UnreusableAt)
 			xmuxClient.NotUsed.Store(true)
-			xmuxClient.maybeClose()
+			removed = append(removed, xmuxClient)
 			m.xmuxClients = append(m.xmuxClients[:i], m.xmuxClients[i+1:]...)
 		} else {
 			i++
@@ -211,10 +219,10 @@ func (m *XmuxManager) getXmuxClient(ctx context.Context, create bool) *XmuxClien
 
 	if len(pool) == 0 {
 		if !create {
-			return nil
+			return nil, removed
 		}
 		errors.LogDebug(ctx, "XMUX: creating xmuxClient because xmuxClients is empty, realtime = ", realtime)
-		return m.newXmuxClient(realtime)
+		return m.newXmuxClient(realtime), removed
 	}
 
 	limit := m.concurrency
@@ -243,19 +251,19 @@ func (m *XmuxManager) getXmuxClient(ctx context.Context, create bool) *XmuxClien
 		fresh := m.newXmuxClient(realtime)
 		// The flow takes a warm connection, if one is free, while the new one does its handshake.
 		if len(candidates) > 0 && quiet(candidates[0]) && candidates[0].warm() && m.preDial != nil && m.preDial(ctx, fresh.XmuxConn) != nil {
-			return pick(candidates)
+			return pick(candidates), removed
 		}
-		return fresh
+		return fresh, removed
 	}
 
 	if len(xmuxClients) == 0 {
 		if !create {
-			return nil
+			return nil, removed
 		}
 		errors.LogDebug(ctx, "XMUX: creating xmuxClient because maxConcurrency was hit, xmuxClients = ", len(pool), ", realtime = ", realtime)
-		return m.newXmuxClient(realtime)
+		return m.newXmuxClient(realtime), removed
 	}
-	return pick(candidates)
+	return pick(candidates), removed
 }
 
 // preferred returns the clients that pass keep, or all of them if none does.
@@ -281,12 +289,13 @@ func pick(xmuxClients []*XmuxClient) *XmuxClient {
 	return xmuxClient
 }
 
-// retire takes every connection out of use for new sessions; the ones carrying
-// none close now.
-func (m *XmuxManager) retire() {
-	for _, xmuxClient := range m.xmuxClients {
+// retire takes every connection out of use for new sessions and returns them:
+// closeUnused closes the ones carrying none.
+func (m *XmuxManager) retire() []*XmuxClient {
+	retired := m.xmuxClients
+	for _, xmuxClient := range retired {
 		xmuxClient.NotUsed.Store(true)
-		xmuxClient.maybeClose()
 	}
 	m.xmuxClients = nil
+	return retired
 }

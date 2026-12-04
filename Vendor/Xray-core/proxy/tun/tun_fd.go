@@ -34,6 +34,8 @@ type fdTun struct {
 	iovecs  []unix.Iovec
 	read    int
 	readErr error
+	// detached tells whether the tun has lost its interface, see readError (Elarni)
+	detached func() bool
 
 	writeLock sync.RWMutex
 	closed    bool
@@ -43,6 +45,7 @@ type fdTun struct {
 func newFdTun(fd, vnet int) *fdTun {
 	t := &fdTun{fd: fd, file: os.NewFile(uintptr(fd), "/dev/net/tun"), vnet: vnet}
 	t.raw, _ = t.file.SyscallConn()
+	t.detached = func() bool { return tunDetached(t.fd) }
 	t.readv = func(fd uintptr) bool {
 		for {
 			n, _, errno := unix.Syscall(unix.SYS_READV, fd, uintptr(unsafe.Pointer(&t.iovecs[0])), uintptr(len(t.iovecs)))
@@ -70,18 +73,30 @@ func (t *fdTun) ReadPacket(b []byte) ([]byte, error) {
 
 // readError makes an error that only ends when the tun does one that says it is closed: the stack reads on
 // after any other (Elarni). A read that Close ends gets the poller's "use of closed file" through raw, which is
-// not os.ErrClosed, and a tun whose interface was deleted answers EBADFD to every read, as wireguard-go knows
+// not os.ErrClosed, and a tun whose interface was deleted answers EBADFD to a read, as wireguard-go knows. But
+// once the runtime's poller has taken the EPOLLERR of such a tun, between two reads, it answers "not pollable" to
+// every read without asking the tun: an error that is not EBADFD ends the reading too when the tun says that it
+// has no interface any more. The lock keeps Close from giving the descriptor to another file meanwhile
 func (t *fdTun) readError(err error) error {
 	if err == nil {
 		return nil
 	}
 	t.writeLock.RLock()
-	closed := t.closed
-	t.writeLock.RUnlock()
-	if closed || errors.Is(err, unix.EBADFD) {
+	defer t.writeLock.RUnlock()
+	if t.closed || errors.Is(err, unix.EBADFD) || t.detached() {
 		return fmt.Errorf("%w: %w", os.ErrClosed, err)
 	}
 	return err
+}
+
+// tunDetached tells whether fd is a tun that has no interface any more: one whose interface was deleted. The
+// kernel answers EBADFD to TUNGETIFF then, as to a read; a file that is not a tun answers something else (Elarni)
+func tunDetached(fd int) bool {
+	ifr, err := unix.NewIfreq("")
+	if err != nil {
+		return false
+	}
+	return errors.Is(unix.IoctlIfreq(fd, unix.TUNGETIFF, ifr), unix.EBADFD)
 }
 
 // ReadParts implements segmenter

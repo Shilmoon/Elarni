@@ -1,0 +1,2592 @@
+import 'dart:convert';
+import 'dart:io';
+
+import 'package:flutter/cupertino.dart' show CupertinoIcons, CupertinoSwitch;
+import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
+
+import 'country_names.dart';
+import 'geodata.dart';
+import 'elarni_widgets.dart';
+import 'profile_lists.dart';
+import 'rule_check.dart';
+import 'per_app_routing.dart' show perAppRuleName, rulePath, serverLabels;
+import 'strings.dart';
+import 'tunnel_channel.dart';
+
+/// What a rule group of a routing profile does with the connections it takes.
+enum RuleAction { block, direct, proxy }
+
+/// The group's name, as the interface writes it.
+String actionName(RuleAction action) => switch (action) {
+  RuleAction.block => l10n.ruleGroupBlock,
+  RuleAction.direct => l10n.ruleGroupDirect,
+  RuleAction.proxy => l10n.ruleGroupProxy,
+};
+
+/// The group's prefix in a profile's keys: BlockSites, DirectIp.
+String ruleKey(RuleAction action) => switch (action) {
+  RuleAction.block => 'Block',
+  RuleAction.direct => 'Direct',
+  RuleAction.proxy => 'Proxy',
+};
+
+/// One rule group: the sites and addresses it matches, and the managed domain
+/// lists that add to it.
+typedef RuleGroup = ({RuleAction action, List<String> sites, List<String> ips});
+
+/// A downloaded list of a routing profile: its link and where its sites go.
+typedef ManagedList = ({RuleAction action, String url});
+
+/// A resolver of a routing profile: "DoH" with its URL, or "DoU" with its IP.
+typedef ProfileResolver = ({String type, String address});
+
+/// A routing profile as the overview reads it, with the fields, aliases and
+/// defaults native decode_routing uses (native/elarni-domain/src/routing.rs).
+final class RoutingRules {
+  const RoutingRules._({
+    required this.groups,
+    required this.managed,
+    required this.proxyFallback,
+    required this.remoteDns,
+    required this.domesticDns,
+    required this.directDnsDomains,
+    required this.directDnsLists,
+    required this.hosts,
+    required this.fakeDns,
+    required this.domainStrategy,
+  });
+
+  /// The rule groups in the order they run; one with no rules is left out.
+  final List<RuleGroup> groups;
+
+  /// The downloaded lists that route sites, in the profile's order: the core
+  /// checks them after every rule of [groups] (merge_managed_routing in
+  /// native/elarni-domain/src/routing.rs).
+  final List<ManagedList> managed;
+
+  /// Whether a connection no rule takes goes to the server.
+  final bool proxyFallback;
+  final ProfileResolver? remoteDns, domesticDns;
+
+  /// The domains the direct resolver answers; null when it answers none of
+  /// its own and is asked after the remote one.
+  final List<String>? directDnsDomains;
+  final List<String> directDnsLists;
+  final Map<String, String> hosts;
+  final bool fakeDns;
+  final String domainStrategy;
+
+  static const _orders = {
+    'block-direct-proxy',
+    'block-proxy-direct',
+    'direct-block-proxy',
+    'direct-proxy-block',
+    'proxy-block-direct',
+    'proxy-direct-block',
+  };
+
+  /// The profile [json] holds; null when it is not a profile's JSON object.
+  static RoutingRules? tryParse(String json) {
+    final Object? value;
+    try {
+      value = jsonDecode(json);
+    } on FormatException {
+      return null;
+    }
+    if (value is! Map) return null;
+    final profile = Map<String, Object?>.from(value);
+    String text(String key, [String? alias]) =>
+        '${profile[key] ?? (alias == null ? null : profile[alias]) ?? ''}'
+            .trim();
+    bool flag(String key, {required bool fallback}) {
+      final value = profile[key];
+      return value == null ? fallback : '$value'.toLowerCase() == 'true';
+    }
+
+    List<String> list(String key) => [
+      if (profile[key] case final List items)
+        for (final item in items)
+          if (item is String && item.trim().isNotEmpty) item.trim(),
+    ];
+    final managed = <ManagedList>[];
+    final dnsLists = <String>[];
+    if (profile['ManagedSources'] case final List sources) {
+      for (final source in sources) {
+        if (source case {
+          'url': final String url,
+          'destination': final String to,
+        } when url.isNotEmpty) {
+          switch (to.toLowerCase()) {
+            case 'dns':
+              dnsLists.add(url);
+            case final name
+                when RuleAction.values.any((action) => action.name == name):
+              managed.add((action: RuleAction.values.byName(name), url: url));
+          }
+        }
+      }
+    }
+    final order = text('RouteOrder').toLowerCase();
+    final groups = <RuleGroup>[
+      for (final name
+          in (_orders.contains(order) ? order : 'block-proxy-direct').split(
+            '-',
+          ))
+        (
+          action: RuleAction.values.byName(name),
+          sites: list('${ruleKey(RuleAction.values.byName(name))}Sites'),
+          ips: list('${ruleKey(RuleAction.values.byName(name))}Ip'),
+        ),
+    ];
+    ProfileResolver? resolver(String role) {
+      final type = text('${role}DNSType').toLowerCase() == 'dou'
+          ? 'DoU'
+          : 'DoH';
+      final ip = switch (text('${role}DNSIP', '${role}DNSIp')) {
+        '' => text('${role}Dns'),
+        final ip => ip,
+      };
+      final address = type == 'DoH' ? text('${role}DNSDomain') : ip;
+      return address.isEmpty && ip.isEmpty
+          ? null
+          : (type: type, address: address.isEmpty ? ip : address);
+    }
+
+    return RoutingRules._(
+      groups: [
+        for (final group in groups)
+          if (group.sites.isNotEmpty || group.ips.isNotEmpty) group,
+      ],
+      managed: managed,
+      proxyFallback: flag('GlobalProxy', fallback: true),
+      remoteDns: resolver('Remote'),
+      domesticDns: resolver('Domestic'),
+      directDnsDomains: profile['DomesticDNSDomains'] is List
+          ? list('DomesticDNSDomains')
+          : null,
+      directDnsLists: dnsLists,
+      hosts: {
+        if (profile['DnsHosts'] case final Map hosts)
+          for (final MapEntry(:key, :value) in hosts.entries) '$key': '$value',
+      },
+      fakeDns:
+          flag('FakeDNS', fallback: false) || flag('FakeDns', fallback: false),
+      domainStrategy: switch (text('DomainStrategy')) {
+        '' => 'IPIfNonMatch',
+        final strategy => strategy,
+      },
+    );
+  }
+}
+
+/// A readable name for a routing [rule]: a list's name, with what kind of
+/// list it is and its code ("geosite:youtube") to look its size up by; else
+/// the site or address as written. Names are made up only where their meaning
+/// is fixed: the rule's own form ("domain:ru"), country codes, the local
+/// network, and how well-known services write their names. Any other list is
+/// named by its code, which in the common list files is the list's name.
+({String label, ListKind? kind, String? code}) ruleLabel(String rule) {
+  final text = rule.trim();
+  final body = text.replaceFirst(RegExp('^!+'), '');
+  final leadingBang = body.length != text.length;
+  final colon = body.indexOf(':');
+  final prefix = colon < 0 ? '' : body.substring(0, colon).toLowerCase();
+  final rawValue = colon < 0 ? body : body.substring(colon + 1);
+  final code = rawValue.toLowerCase();
+  switch (prefix) {
+    case 'geosite' when !leadingBang:
+      return (
+        label: code == 'private' ? l10n.localNetwork : _brands[code] ?? rawValue,
+        kind: ListKind.sites,
+        code: 'geosite:$code',
+      );
+    case 'geoip':
+      final cleanValue = rawValue.replaceFirst(RegExp('^!+'), '');
+      final cleanCode = cleanValue.toLowerCase();
+      // Geoip files name a country's networks by its two-letter code.
+      final country = RegExp(r'^[a-z]{2}$').hasMatch(cleanCode)
+          ? countryName(cleanCode)
+          : null;
+      final base = cleanCode == 'private'
+          ? l10n.localNetwork
+          : country ?? _brands[cleanCode] ?? cleanValue;
+      return (
+        label: isInvertedRule(text) ? l10n.routingOutside(base) : base,
+        kind: ListKind.networks,
+        code: 'geoip:$cleanCode',
+      );
+    case 'domain' when !leadingBang && !rawValue.contains('.') && rawValue.isNotEmpty:
+      return (label: l10n.allTldSites(code), kind: null, code: null);
+    case 'domain' || 'full' when !leadingBang:
+      return (label: rawValue, kind: null, code: null);
+    default:
+      return (label: rule, kind: null, code: null);
+  }
+}
+
+/// How a chip shows [rule]: its name, and for a list what it holds, with its
+/// size when [counts] has the list.
+({String name, String? size}) ruleText(
+  String rule, [
+  Map<String, int> counts = const {},
+]) {
+  final label = ruleLabel(rule);
+  final count = counts[label.code];
+  final size = switch (label.kind) {
+    null => null,
+    ListKind.sites when count != null => l10n.routingSitesCount(
+      count,
+      l10n.routingEntryCount(count),
+    ),
+    ListKind.networks when count != null => l10n.routingNetworksCount(
+      count,
+      l10n.routingEntryCount(count),
+    ),
+    ListKind.sites => l10n.routingSitesKind,
+    ListKind.networks => l10n.routingNetworksKind,
+  };
+  return (name: label.label, size: size);
+}
+
+/// How a rule reads in a chip or a line: its name, with a list's size.
+String ruleName(String rule, [Map<String, int> counts = const {}]) =>
+    switch (ruleText(rule, counts)) {
+      (:final name, size: null) => name,
+      (:final name, size: final size?) => l10n.routingListLabel(name, size),
+    };
+
+/// Codes of the common lists (v2fly domain-list-community and the lists made
+/// from it) that name one service.
+const _brands = {
+  'amazon': 'Amazon',
+  'apple': 'Apple',
+  'cloudflare': 'Cloudflare',
+  'discord': 'Discord',
+  'epicgames': 'Epic Games',
+  'escapefromtarkov': 'Escape from Tarkov',
+  'facebook': 'Facebook',
+  'faceit': 'FACEIT',
+  'github': 'GitHub',
+  'google': 'Google',
+  'google-deepmind': 'Google DeepMind',
+  'google-play': 'Google Play',
+  'instagram': 'Instagram',
+  'microsoft': 'Microsoft',
+  'netflix': 'Netflix',
+  'openai': 'OpenAI',
+  'pinterest': 'Pinterest',
+  'riot': 'Riot Games',
+  'spotify': 'Spotify',
+  'steam': 'Steam',
+  'telegram': 'Telegram',
+  'tiktok': 'TikTok',
+  'twitch': 'Twitch',
+  'twitter': 'X (Twitter)',
+  'whatsapp': 'WhatsApp',
+  'youtube': 'YouTube',
+};
+
+/// The Routing page: the checks a connection passes, in the order Elarni
+/// makes them, each with the way to change it.
+/// What the menu beside the profile picker does to the profile shown.
+enum ProfileAction {
+  edit,
+  json,
+  details,
+  refresh,
+  share,
+  export,
+  duplicate,
+  enable,
+  disable,
+  reset,
+  delete,
+}
+
+class RoutingOverview extends StatefulWidget {
+  const RoutingOverview({
+    super.key,
+    required this.settings,
+    required this.desktopCore,
+    this.linux = false,
+    required this.profiles,
+    required this.assignedId,
+    required this.subscriptionName,
+    required this.servers,
+    required this.enabled,
+    required this.onEditNetworkRoutes,
+    required this.onEditApps,
+    required this.onEditProfile,
+    required this.onAssign,
+    this.viewedId,
+    this.onView,
+    this.onProfileAction,
+    this.subscriptions = const {},
+    this.usedBy = const {},
+    this.lists = const ProfileLists(),
+    this.geodata = const GeodataFiles(),
+    this.serverCarriesUdp = true,
+    this.serverRouting = false,
+  });
+
+  /// The settings as saved, with network route checkboxes flipped and not
+  /// saved yet, and per-app routing as its tab shows it.
+  final TunnelSettings settings;
+  final bool desktopCore;
+  final bool linux;
+  final List<RoutingProfile> profiles;
+
+  /// The profile the chosen server's subscription uses, or null.
+  final String? assignedId;
+
+  /// The chosen server's subscription; null when no server is chosen.
+  final String? subscriptionName;
+
+  /// The servers per-app targets may name, as (ID, name, subscription name,
+  /// protocol).
+  final List<(String, String, String, String)> servers;
+
+  /// Whether profiles can be assigned and edited; the steps' pages open
+  /// either way.
+  final bool enabled;
+  final VoidCallback onEditNetworkRoutes, onEditApps;
+  final void Function(RoutingProfile profile, {int section}) onEditProfile;
+
+  /// Gives the chosen server's subscription a profile, turning it on when
+  /// it is off.
+  final ValueChanged<String?> onAssign;
+
+  /// The profile the page shows when it is not the one [assignedId] names;
+  /// null shows that one. [onView] picks it: looking does not assign; null
+  /// goes back to what the subscription runs.
+  final String? viewedId;
+  final ValueChanged<String?>? onView;
+
+  /// Does what the menu beside the picker was asked to the profile shown.
+  final void Function(RoutingProfile profile, ProfileAction action)?
+  onProfileAction;
+
+  /// The subscriptions' names by ID, in their order: the picker lists the
+  /// profiles of each under its name, then the others.
+  final Map<String, String> subscriptions;
+
+  /// The names of the subscriptions each profile is assigned to, by ID.
+  final Map<String, List<String>> usedBy;
+
+  /// The lists of the profile's files, as far as they are read: their sizes,
+  /// and where the DNS resolvers' lookups go.
+  final ProfileLists lists;
+  final GeodataSource geodata;
+
+  /// Whether the chosen server carries UDP; an HTTP server does not.
+  final bool serverCarriesUdp;
+
+  /// Whether the chosen server is a full Xray configuration: with no profile
+  /// running, its own routing decides what the steps above do not.
+  final bool serverRouting;
+
+  @override
+  State<RoutingOverview> createState() => _RoutingOverviewState();
+}
+
+/// What the check field found, one answer: the first rule of the Apps list it
+/// names; whether it is a word (an app or a service, not a site); the first
+/// rule named like the word; where the site or address it names stops; and
+/// the step the path stops at.
+typedef _Found = ({
+  String? app,
+  bool word,
+  ({RuleAction action, String rule})? named,
+  ({int step, RuleCheck? check})? site,
+  int? step,
+});
+
+class _RoutingOverviewState extends State<RoutingOverview> {
+  TunnelSettings get settings => widget.settings;
+  bool get desktopCore => widget.desktopCore;
+  List<RoutingProfile> get profiles => widget.profiles;
+  String? get assignedId => widget.assignedId;
+  String? get subscriptionName => widget.subscriptionName;
+  List<(String, String, String, String)> get servers => widget.servers;
+  bool get enabled => widget.enabled;
+  ProfileLists get lists => widget.lists;
+  GeodataSource get geodata => widget.geodata;
+  bool get serverCarriesUdp => widget.serverCarriesUdp;
+
+  /// The site or address the path is checked for.
+  final _check = TextEditingController();
+  late final _entries = ListEntries(widget.geodata, () {
+    if (mounted) setState(() {});
+  });
+
+  // The overlaps last found, with the rules and lists they were found in.
+  ({String key, Map<RuleHit, Overlap> found})? _overlapCache;
+
+  // Each profile's rules as last read, by ID: a big profile is not read
+  // again on each keystroke in the check field or each picker build.
+  final _parsed = <String, ({String json, RoutingRules? rules})>{};
+
+  RoutingRules? _rulesOf(RoutingProfile profile) {
+    if (_parsed[profile.id] case (
+      :final json,
+      :final rules,
+    ) when identical(json, profile.json) || json == profile.json) {
+      return rules;
+    }
+    final rules = RoutingRules.tryParse(profile.json);
+    _parsed[profile.id] = (json: profile.json, rules: rules);
+    return rules;
+  }
+
+  @override
+  void dispose() {
+    _entries.close();
+    _check.dispose();
+    super.dispose();
+  }
+
+  GeoEntries? _lookup(ListKind kind, String code) =>
+      _entries.lookup(lists, kind, code);
+
+  /// What groups checked earlier take of each rule of [rules].
+  Map<RuleHit, Overlap> _overlaps(RoutingRules? rules) {
+    if (rules == null) return const {};
+    final key = jsonEncode([
+      identityHashCode(lists.sites),
+      identityHashCode(lists.networks),
+      for (final group in rules.groups)
+        [group.action.name, group.sites, group.ips],
+    ]);
+    if (_overlapCache case (
+      key: final cached,
+      :final found,
+    ) when cached == key) {
+      return found;
+    }
+    final found = findOverlaps(rules, _lookup);
+    if (found == null) return const {};
+    _overlapCache = (key: key, found: found);
+    return found;
+  }
+
+  RoutingProfile? get _assigned =>
+      profiles.where((profile) => profile.id == assignedId).firstOrNull;
+
+  /// The profile on the page: the one picked to look at, else the one the
+  /// chosen server's subscription runs.
+  RoutingProfile? get _shown =>
+      profiles.where((profile) => profile.id == widget.viewedId).firstOrNull ??
+      _assigned;
+
+  /// Whether the page shows a profile the subscription does not run.
+  bool get _viewing =>
+      subscriptionName != null && _shown != null && _shown!.id != assignedId;
+
+  RoutingProfile? get _active => switch (_shown) {
+    final profile? when profile.enabled => profile,
+    _ => null,
+  };
+
+  /// Whether the chosen server is a full Xray configuration whose own routing
+  /// graph decides any connection delegated to Proxy (with or without a
+  /// profile running).
+  bool get _serverRouting => widget.serverRouting;
+
+  /// Tag for [action]: when the chosen server is a full Xray configuration,
+  /// Proxy delegates into its own routing graph instead of guaranteeing a
+  /// proxy hop; explicit Block and Direct still apply as shown.
+  Widget _outcomeTag(RuleAction action, {Key? serverKey}) =>
+      _serverRouting && action == RuleAction.proxy
+      ? _Chip(key: serverKey, label: l10n.routingServerRules)
+      : RuleOutcome(action);
+
+  @override
+  Widget build(BuildContext context) {
+    final active = _active;
+    // Profiles no longer listed are not kept.
+    _parsed.removeWhere(
+      (id, _) => !profiles.any((profile) => profile.id == id),
+    );
+    final rules = active == null ? null : _rulesOf(active);
+    final found = _find(rules);
+    final step = found?.step;
+    final app = found?.app;
+    // An app the list does not have stops at Other apps.
+    final others = step == 2 && app == null;
+    final path = Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        _checkField(context, rules, found),
+        _Step(
+          key: const Key('routing-step-network'),
+          number: 1,
+          stop: step == 1,
+          dim: step != null && step != 1,
+          title: l10n.networkRoutes,
+          help: l10n.networkRoutesHelp,
+          onEdit: widget.onEditNetworkRoutes,
+          editKey: const Key('routing-edit-network'),
+          showEdit: true,
+          children: [_networkRoutes(context)],
+        ),
+        _Step(
+          key: const Key('routing-step-apps'),
+          number: 2,
+          stop: step == 2,
+          // The app the check names is marked in it.
+          dim: step != null && step != 2 && app == null,
+          title: l10n.routingStepApps,
+          onEdit: widget.onEditApps,
+          editKey: const Key('routing-edit-apps'),
+          showEdit: true,
+          children: [
+            _apps(context, [if (app != null) app], others: others),
+          ],
+        ),
+        _Step(
+          key: const Key('routing-step-rules'),
+          number: 3,
+          stop: step == 3,
+          dim: step != null && step != 3,
+          title: l10n.routingStepRules,
+          subtitle: subscriptionName == null || _viewing
+              ? null
+              : l10n.routingForSubscription(subscriptionName!),
+          onEdit: active != null && enabled
+              ? () => widget.onEditProfile(active)
+              : null,
+          editKey: const Key('routing-edit-rules'),
+          showEdit: active != null,
+          children: _rules(
+            context,
+            rules,
+            step == 3 ? _marked(found!) : const {},
+          ),
+        ),
+        _Step(
+          key: const Key('routing-step-other'),
+          number: 4,
+          stop: step == 4,
+          dim: step != null && step != 4,
+          title: l10n.routingStepOther,
+          last: true,
+          compact: true,
+          trailing: _outcomeTag(
+            rules == null || rules.proxyFallback
+                ? RuleAction.proxy
+                : RuleAction.direct,
+            serverKey: const Key('routing-server-rules'),
+          ),
+          children: const [],
+        ),
+      ],
+    );
+    final side = _dns(active, rules);
+    return LayoutBuilder(
+      builder: (context, constraints) => Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          if (profiles.isEmpty)
+            _noProfiles(context)
+          else ...[
+            _profileBar(context),
+            ?_problemNote(context),
+            ?_viewingStrip(context),
+          ],
+          const SizedBox(height: 16),
+          if (constraints.maxWidth >= 760)
+            Row(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Expanded(child: path),
+                const SizedBox(width: 16),
+                SizedBox(width: 280, child: side),
+              ],
+            )
+          else ...[
+            path,
+            const SizedBox(height: 4),
+            side,
+          ],
+        ],
+      ),
+    );
+  }
+
+  Widget _networkRoutes(BuildContext context) {
+    if (desktopCore && !settings.xrayTunEnabled) {
+      return Text(
+        l10n.networkRoutesInMode(l10n.systemWideVpn),
+        style: _subtle(context),
+      );
+    }
+    final all =
+        settings.includeAllNetworks ||
+        settings.blockWithoutVPN ||
+        settings.includedRoutes.toSet().containsAll(['0.0.0.0/0', '::/0']);
+    if (all && settings.excludedRoutes.isEmpty) {
+      return Text(l10n.networkRoutesAll, style: _subtle(context));
+    }
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Text(
+          '${l10n.includedRoutes}: '
+          '${all ? l10n.networkRoutesAllAddresses : _join(settings.includedRoutes)}',
+          style: _subtle(context),
+        ),
+        Text(
+          '${l10n.excludedRoutes}: '
+          '${settings.excludedRoutes.isEmpty ? l10n.none : _join(settings.excludedRoutes)}',
+          style: _subtle(context),
+        ),
+      ],
+    );
+  }
+
+  /// What the check field holds, as one answer: the step the path stops at
+  /// is 2 for the first listed app it names when that app has a route of its
+  /// own, else the site's. A word without a dot is an app or a service, not
+  /// a site: a connection never names a host "telegram", and the rules would
+  /// answer for that name alone. It stops at step 3 when a rule is named like
+  /// it. Null when the field is empty.
+  _Found? _find(RoutingRules? rules) {
+    final text = _check.text.trim();
+    if (text.isEmpty) return null;
+    final app = _namedApps(text).firstOrNull;
+    final word = !RegExp(r'[.:/\\]').hasMatch(text);
+    final tun = settings.xrayTunEnabled;
+    // A listed app first, then a rule named like the word, then the word as
+    // an app the list leaves out.
+    final listed = tun && app != null && _appTarget(app) != 'routing';
+    final named = word && !listed ? _namedRule(rules, text) : null;
+    final own =
+        listed ||
+        // Only listed apps use the VPN: other apps go directly.
+        tun &&
+            app == null &&
+            named == null &&
+            word &&
+            _appList &&
+            settings.perAppMode == 'proxyOnly';
+    final site = word || own ? null : _stop(rules);
+    return (
+      app: app,
+      word: word,
+      named: named,
+      site: site,
+      step: own
+          ? 2
+          : named != null
+          ? 3
+          : site?.step,
+    );
+  }
+
+  /// The first rule of [rules] whose name or value holds [word]: a list's
+  /// code or name ("telegram", "YouTube"), or a site ("tiktok.com"), in the
+  /// order the groups are checked. Inverted rules name what they leave out.
+  ({RuleAction action, String rule})? _namedRule(
+    RoutingRules? rules,
+    String word,
+  ) {
+    if (rules == null) return null;
+    final query = word.toLowerCase();
+    final counts = lists.counts;
+    final prefix = RegExp(
+      r'^(geosite|geoip|domain|full|keyword|regexp|ext:[^:]*):',
+      caseSensitive: false,
+    );
+    for (final group in rules.groups) {
+      for (final rule in [...group.sites, ...group.ips]) {
+        if (!isInvertedRule(rule) &&
+            (rule.replaceFirst(prefix, '').toLowerCase().contains(query) ||
+                ruleName(rule, counts).toLowerCase().contains(query))) {
+          return (action: group.action, rule: rule);
+        }
+      }
+    }
+    // Downloaded lists come after every rule above.
+    for (final list in rules.managed) {
+      if (_listName(list.url).toLowerCase().contains(query)) {
+        return (action: list.action, rule: list.url);
+      }
+    }
+    return null;
+  }
+
+  /// The rule the path marks: the one a site stops at, or the one named like
+  /// a word.
+  Map<RuleAction, Set<String>> _marked(_Found found) => {
+    if (found.named case final named?) named.action: {named.rule},
+    if (found.site?.check?.hit case final hit?) hit.action: {hit.rule},
+  };
+
+  /// Whether per-app routing has a list of apps, in use or not.
+  bool get _appList =>
+      (settings.perAppMode == 'bypass' || settings.perAppMode == 'proxyOnly') &&
+      settings.perAppProcesses.isNotEmpty;
+
+  /// The rules of the Apps list that [text] names: by the app's name or
+  /// file, or, when it holds a slash, by its path.
+  List<String> _namedApps(String text) {
+    if (!_appList) return const [];
+    String plain(String value) => value.toLowerCase().replaceAll('\\', '/');
+    final query = plain(text);
+    final byPath = query.contains('/');
+    return [
+      for (final rule in settings.perAppProcesses)
+        if (byPath
+            ? plain(rulePath(rule)).contains(query)
+            : [
+                perAppRuleName(rule),
+                rulePath(rule)
+                    .split(RegExp(r'[/\\]'))
+                    .lastWhere((part) => part.isNotEmpty, orElse: () => rule),
+              ].any((name) => name.toLowerCase().contains(query)))
+          rule,
+    ];
+  }
+
+  /// Where the Apps list sends [rule]'s connections: "direct", "block",
+  /// "routing", "node:<id>" or "proxy:<url>".
+  String _appTarget(String rule) => switch (settings.perAppTargets[rule]) {
+    final value? when value.isNotEmpty => value,
+    _ => settings.perAppMode == 'bypass' ? 'direct' : 'routing',
+  };
+
+  /// A target's words, as an app's chip shows them.
+  String _targetLabel(String value) => switch (value) {
+    'direct' => l10n.targetDirect,
+    'block' => l10n.targetBlock,
+    'routing' => l10n.targetFollowRouting,
+    final value when value.startsWith('proxy:') => l10n.targetLocalProxy(
+      Uri.tryParse(value.substring(6))?.authority ?? value.substring(6),
+    ),
+    // A chip names the server alone: "Discord.exe · DE-1".
+    final value when value.startsWith('node:') =>
+      serverLabels(servers)[value.substring(5)] ?? l10n.targetMissingServer,
+    _ => value,
+  };
+
+  /// A target as a tag: Direct and Block as the rules show them; a server or
+  /// a local proxy by its name, in the proxy colours.
+  Widget _targetTag(BuildContext context, String target) {
+    if (target == 'direct') return const RuleOutcome(RuleAction.direct);
+    if (target == 'block') return const RuleOutcome(RuleAction.block);
+    final scheme = Theme.of(context).colorScheme;
+    return _Tag(
+      label: _targetLabel(target),
+      icon: CupertinoIcons.lock,
+      background: scheme.primaryContainer,
+      foreground: scheme.onPrimaryContainer,
+    );
+  }
+
+  /// Where the path stops for the site or address [_check] holds: the step,
+  /// and the rules' check when the rules decide. Null when it names neither.
+  ({int step, RuleCheck? check})? _stop(RoutingRules? rules) {
+    final target = checkTarget(_check.text);
+    if (target == null) return null;
+    if (target.address case final address? when _outsideVpn(address)) {
+      return (step: 1, check: null);
+    }
+    final check = checkRoute(
+      _check.text,
+      rules ?? RoutingRules.tryParse('{}')!,
+      _lookup,
+    );
+    return (step: check?.hit == null ? 4 : 3, check: check);
+  }
+
+  // LAN discovery (multicast, limited broadcast) stays on the physical
+  // network unless the kill switch keeps everything inside.
+  static const _discoveryRoutes = [
+    '224.0.0.0/4',
+    '255.255.255.255/32',
+    'ff00::/8',
+  ];
+  static const _hideVpnIconRoutes = ['0.0.0.0/8', '::/128'];
+
+  /// Whether the platform's effective tunnel routes keep [address] out of the
+  /// VPN: configured routes plus LAN discovery exclusions, compatibility
+  /// exclusions, and required FakeDNS/tunnel DNS ranges.
+  bool _outsideVpn(InternetAddress address) {
+    // Outside the VPN mode the network routes do not apply.
+    if (desktopCore && !settings.xrayTunEnabled) return false;
+    bool holds(String route) {
+      final slash = route.indexOf('/');
+      final network = InternetAddress.tryParse(
+        slash < 0 ? route : route.substring(0, slash),
+      );
+      if (network == null) return false;
+      final bits = slash < 0 ? null : int.tryParse(route.substring(slash + 1));
+      // An IPv4-mapped IPv6 address travels as the IPv4 address it holds.
+      return inNetwork(
+        unmappedAddress(address.rawAddress),
+        network.rawAddress,
+        bits ?? network.rawAddress.length * 8,
+      );
+    }
+
+    final keepDiscovery = desktopCore
+        ? settings.blockWithoutVPN
+        : settings.includeAllNetworks;
+    final effectiveExcluded = [
+      ...settings.excludedRoutes,
+      if (!keepDiscovery) ..._discoveryRoutes,
+      if (settings.hideVPNIcon && !widget.linux) ..._hideVpnIconRoutes,
+    ];
+    if (effectiveExcluded.any(holds)) return true;
+    final all =
+        settings.includeAllNetworks ||
+        (desktopCore && settings.blockWithoutVPN) ||
+        settings.includedRoutes.toSet().containsAll(['0.0.0.0/0', '::/0']);
+    if (all) return false;
+    final routesIPv6 = settings.includedRoutes.any((r) => r.contains(':'));
+    // FakeDNS and tunnel DNS ranges are always added to custom route lists.
+    final effectiveIncluded = [
+      ...settings.includedRoutes,
+      '198.18.0.0/15',
+      if (routesIPv6) 'fc00::/18',
+      if (routesIPv6 && !desktopCore) '2001:2::1/128',
+    ];
+    return !effectiveIncluded.any(holds);
+  }
+
+  /// The field above the path that checks a site, an address or an app, and
+  /// where the path stops for it.
+  Widget _checkField(BuildContext context, RoutingRules? rules, _Found? found) {
+    final stop = found?.site;
+    final subtle = _subtle(context).copyWith(fontSize: 12.5);
+    final text = _check.text.trim();
+    void clear() => setState(_check.clear);
+    final counts = lists.counts;
+    String name(String rule) =>
+        RegExp(r'^https?://', caseSensitive: false).hasMatch(rule)
+        ? _listName(rule)
+        : ruleName(rule, counts);
+    final check = stop?.check;
+    final tun = settings.xrayTunEnabled;
+    final namedOverlap = found?.named == null
+        ? null
+        : _overlaps(rules)[(
+            action: found!.named!.action,
+            rule: found.named!.rule,
+          )];
+    // The check gives one answer with one tag: where the path stops.
+    final lines = <Widget>[
+      if (found?.app case final app? when !tun)
+        Text(
+          desktopCore
+              ? l10n.checkAppOff(perAppRuleName(app), l10n.systemWideVpn)
+              : l10n.perAppNeedsXrayTun,
+          style: subtle,
+        ),
+      if (found != null) ?_answer(context, found, rules, name, subtle),
+      if (namedOverlap != null)
+        Text(
+          namedOverlap.never
+              ? l10n.checkNamedRuleOverridden
+              : l10n.checkNamedRulePartial,
+          style: subtle,
+        ),
+      if (found != null && found.word && found.step == null)
+        Text(l10n.checkAppTypeSite, style: subtle),
+      // What may change the answer: the address checked next, lists not
+      // read yet, and apps the rules never see.
+      if (check != null) ...[
+        if (check.note case final note?)
+          Text(
+            note == CheckNote.addressNext
+                ? l10n.checkAddressNext
+                : l10n.checkAddressFirst,
+            style: subtle,
+          ),
+        if (_entries.reading)
+          Text(l10n.checkReading, style: subtle)
+        else if (check.unchecked.isNotEmpty)
+          Text(
+            l10n.checkUnchecked(check.unchecked.map(name).join(', ')),
+            style: subtle,
+          ),
+      ],
+      if ((stop != null && stop.step != 1 ||
+              found?.named != null && found?.app == null) &&
+          tun &&
+          _appList &&
+          settings.perAppMode == 'proxyOnly')
+        Text(l10n.checkOnlyListedApps, style: subtle),
+    ];
+    return Padding(
+      padding: const EdgeInsetsDirectional.only(
+        start: _Step._number + _Step._gap,
+        bottom: 12,
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          CallbackShortcuts(
+            bindings: {const SingleActivator(LogicalKeyboardKey.escape): clear},
+            child: TextField(
+              key: const Key('routing-check'),
+              controller: _check,
+              decoration: InputDecoration(
+                isDense: true,
+                contentPadding: const EdgeInsets.symmetric(
+                  horizontal: 12,
+                  vertical: 10,
+                ),
+                hintText: l10n.routingCheckHintApps,
+                prefixIcon: const Icon(CupertinoIcons.search, size: 16),
+                prefixIconConstraints: const BoxConstraints(
+                  minWidth: 36,
+                  minHeight: 36,
+                ),
+                suffixIcon: text.isEmpty
+                    ? null
+                    : IconButton(
+                        key: const Key('routing-check-clear'),
+                        tooltip: l10n.clearCheck,
+                        iconSize: 16,
+                        onPressed: clear,
+                        icon: const Icon(CupertinoIcons.xmark),
+                      ),
+              ),
+              onChanged: (_) => setState(() {}),
+            ),
+          ),
+          if (lines.isNotEmpty)
+            Container(
+              key: const Key('routing-check-box'),
+              margin: const EdgeInsets.only(top: 8),
+              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+              decoration: BoxDecoration(
+                color: Theme.of(context).colorScheme.surfaceContainerLow,
+                borderRadius: BorderRadius.circular(8),
+              ),
+              child: DefaultTextStyle.merge(
+                style: const TextStyle(fontSize: 13, height: 1.4),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  spacing: 3,
+                  children: lines,
+                ),
+              ),
+            ),
+        ],
+      ),
+    );
+  }
+
+  /// The check's answer: where the path stops for what [found] names, as
+  /// one line with one tag, or what it found when nothing stops it. Null
+  /// when the line above already says it all.
+  Widget? _answer(
+    BuildContext context,
+    _Found found,
+    RoutingRules? rules,
+    String Function(String rule) name,
+    TextStyle subtle,
+  ) {
+    const key = Key('routing-check-result');
+    // The tag sits in the line, so a long rule name runs on after it.
+    Widget stops(
+      int step,
+      Widget? tag,
+      String rest, {
+      bool uncertain = false,
+      String? lead,
+    }) => Text.rich(
+      key: key,
+      TextSpan(
+        children: [
+          TextSpan(
+            text:
+                '${lead ?? (uncertain ? l10n.checkMayStopAt(step) : l10n.checkStopsAt(step))} ',
+          ),
+          if (tag != null) ...[
+            WidgetSpan(alignment: PlaceholderAlignment.middle, child: tag),
+            const TextSpan(text: ' '),
+          ],
+          TextSpan(text: rest),
+        ],
+      ),
+    );
+    final text = _check.text.trim();
+    final app = found.app;
+    final tun = settings.xrayTunEnabled;
+    if (found.step == 2) {
+      return app == null
+          ? stops(
+              2,
+              _targetTag(context, 'direct'),
+              l10n.checkNotListedOwn(text),
+            )
+          : stops(
+              2,
+              _targetTag(context, _appTarget(app)),
+              l10n.checkAppListed(perAppRuleName(app)),
+            );
+    }
+    if (found.named case final named?) {
+      // A word search finds a rule by name rather than simulating a specific
+      // host connection; earlier rules may still override some or all of it.
+      return stops(
+        3,
+        _outcomeTag(named.action),
+        '${name(named.rule)}.',
+        lead: l10n.checkNamedRule(3),
+      );
+    }
+    if (found.site case final stop?) {
+      if (stop.step == 1) return stops(1, null, l10n.checkOutsideVpn);
+      final hit = stop.check?.hit;
+      final fallback = rules == null || rules.proxyFallback
+          ? RuleAction.proxy
+          : RuleAction.direct;
+      final action = hit?.action ?? fallback;
+      final providerHandled = _serverRouting && action == RuleAction.proxy;
+      return stops(
+        stop.step,
+        _outcomeTag(action),
+        hit == null
+            ? (providerHandled ? '' : l10n.checkStopsNoRule)
+            : '${l10n.checkBy(name(hit.rule))}.',
+        uncertain: stop.check?.uncertain ?? false,
+      );
+    }
+    // A listed app outside the VPN mode is named in the line above.
+    if (app != null) {
+      return tun
+          ? Text(key: key, l10n.checkAppFollows(perAppRuleName(app)))
+          : null;
+    }
+    if (found.word) {
+      return Text(
+        key: key,
+        tun && _appList
+            ? l10n.checkNothingNamed(text)
+            : l10n.checkNoNamedRules(text),
+      );
+    }
+    return Text(
+      _appList ? l10n.checkInvalidApps : l10n.checkInvalid,
+      style: subtle,
+    );
+  }
+
+  static String _join(List<String> items) => items.length <= 3
+      ? items.join(', ')
+      : l10n.routingMore(items.take(2).join(', '), items.length - 2);
+
+  Widget _apps(
+    BuildContext context,
+    List<String> marked, {
+    bool others = false,
+  }) {
+    if (!settings.xrayTunEnabled) {
+      return Text(
+        desktopCore
+            ? l10n.perAppNeedsVpnMode(l10n.systemWideVpn)
+            : l10n.perAppNeedsXrayTun,
+        style: _subtle(context),
+      );
+    }
+    final mode = settings.perAppMode;
+    if (mode != 'bypass' && mode != 'proxyOnly' ||
+        settings.perAppProcesses.isEmpty) {
+      return Text(l10n.perAppAllFollowRules, style: _subtle(context));
+    }
+    const shown = 8;
+    final apps = settings.perAppProcesses;
+    final scheme = Theme.of(context).colorScheme;
+    return Padding(
+      padding: const EdgeInsets.only(top: 2, bottom: 4),
+      child: _TagRow(
+        tag: _Tag(
+          label: mode == 'bypass'
+              ? l10n.perAppBypassSelected
+              : l10n.perAppOnlySelected,
+          background: scheme.surfaceContainerHighest,
+          foreground: scheme.onSurface,
+        ),
+        chips: [
+          for (final rule in apps.take(shown))
+            _Chip(
+              key: ValueKey('routing-overview-app:$rule'),
+              label: perAppRuleName(rule),
+              detail: _targetLabel(_appTarget(rule)),
+              tooltip: rule,
+              ring: marked.contains(rule),
+            ),
+          if (apps.length > shown)
+            _Chip(
+              label: l10n.routingMoreApps(apps.length - shown),
+              ring: apps.skip(shown).any(marked.contains),
+            ),
+          _Chip(
+            key: const Key('routing-overview-other-apps'),
+            label: l10n.otherApps,
+            detail: _targetLabel(mode == 'bypass' ? 'routing' : 'direct'),
+            ring: others,
+          ),
+        ],
+      ),
+    );
+  }
+
+  /// No profile yet: where one comes from, in place of the picker.
+  Widget _noProfiles(BuildContext context) => Row(
+    key: const Key('routing-no-profiles'),
+    children: [
+      Icon(
+        CupertinoIcons.arrow_branch,
+        size: 20,
+        color: Theme.of(context).colorScheme.onSurfaceVariant,
+      ),
+      const SizedBox(width: 12),
+      Expanded(
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Text(
+              l10n.noRoutingProfiles,
+              style: const TextStyle(fontWeight: FontWeight.w600),
+            ),
+            const SizedBox(height: 2),
+            Text(l10n.routingEmptyHelp, style: _subtle(context)),
+          ],
+        ),
+      ),
+    ],
+  );
+
+  /// The picker and, for the profile shown, a switch that turns it on or
+  /// off, a refresh of its lists and a menu of what else can be done to it,
+  /// as the Subscriptions page has them.
+  Widget _profileBar(BuildContext context) {
+    final shown = _shown;
+    final act = widget.onProfileAction;
+    final controls = [
+      if (shown != null && act != null) ...[
+        _enabledSwitch(context, shown, act),
+        IconButton(
+          key: const Key('routing-refresh-profile'),
+          tooltip: l10n.refreshRoutingData,
+          onPressed: enabled ? () => act(shown, ProfileAction.refresh) : null,
+          icon: const Icon(CupertinoIcons.arrow_clockwise, size: 19),
+        ),
+        _profileMenu(context, shown, act),
+      ],
+    ];
+    return LayoutBuilder(
+      builder: (context, constraints) =>
+          // Narrow, the picker takes its own row so the name stays readable.
+          constraints.maxWidth < 640
+          ? Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                _picker(context),
+                if (controls.isNotEmpty)
+                  Padding(
+                    padding: const EdgeInsets.only(top: 4),
+                    child: Row(
+                      mainAxisAlignment: MainAxisAlignment.end,
+                      children: controls,
+                    ),
+                  ),
+              ],
+            )
+          : Row(
+              children: [
+                Flexible(
+                  child: ConstrainedBox(
+                    constraints: const BoxConstraints(maxWidth: 420),
+                    child: _picker(context),
+                  ),
+                ),
+                if (controls.isNotEmpty) const SizedBox(width: 8),
+                ...controls,
+              ],
+            ),
+    );
+  }
+
+  /// Turns the shown profile on or off; off, its rules apply nowhere.
+  Widget _enabledSwitch(
+    BuildContext context,
+    RoutingProfile profile,
+    void Function(RoutingProfile, ProfileAction) act,
+  ) {
+    final on = profile.enabled;
+    final toggle = enabled
+        ? () => act(profile, on ? ProfileAction.disable : ProfileAction.enable)
+        : null;
+    return Tooltip(
+      message: on ? l10n.turnOffProfile : l10n.turnOnProfile,
+      child: MergeSemantics(
+        child: InkWell(
+          key: const Key('routing-profile-enabled'),
+          borderRadius: BorderRadius.circular(8),
+          onTap: toggle,
+          child: Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 6),
+            child: Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                SizedBox(
+                  width: 40,
+                  height: 24,
+                  child: FittedBox(
+                    child: CupertinoSwitch(
+                      value: on,
+                      activeTrackColor: Theme.of(context).colorScheme.primary,
+                      onChanged: toggle == null ? null : (_) => toggle(),
+                    ),
+                  ),
+                ),
+                const SizedBox(width: 8),
+                Text(on ? l10n.profileOn : l10n.profileOff),
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _profileMenu(
+    BuildContext context,
+    RoutingProfile profile,
+    void Function(RoutingProfile, ProfileAction) act,
+  ) {
+    PopupMenuItem<ProfileAction> item(
+      ProfileAction action,
+      String label, {
+      bool danger = false,
+    }) => PopupMenuItem(
+      value: action,
+      child: Text(
+        label,
+        style: danger
+            ? TextStyle(color: Theme.of(context).colorScheme.error)
+            : null,
+      ),
+    );
+    return PopupMenuButton<ProfileAction>(
+      key: ValueKey('routing-actions:${profile.id}'),
+      tooltip: l10n.actionsFor(profile.name),
+      enabled: enabled,
+      icon: const Icon(CupertinoIcons.ellipsis),
+      itemBuilder: (_) => [
+        item(ProfileAction.edit, l10n.editRoutingAndDns),
+        item(ProfileAction.json, l10n.editJson),
+        item(ProfileAction.details, l10n.profileDetails),
+        const PopupMenuDivider(),
+        item(ProfileAction.share, l10n.shareRoutingProfile),
+        item(ProfileAction.export, l10n.exportJson),
+        item(ProfileAction.duplicate, l10n.duplicate),
+        if (profile.fromSubscription) ...[
+          const PopupMenuDivider(),
+          item(ProfileAction.reset, l10n.resetToSubscriptionVersion),
+        ],
+        const PopupMenuDivider(),
+        item(ProfileAction.delete, l10n.delete, danger: true),
+      ],
+      onSelected: (action) => act(profile, action),
+    );
+  }
+
+  /// Why a profile's lists may be out of date, or null when they are not.
+  String? _problem(RoutingProfile profile) => profile.geofileError != null
+      ? l10n.downloadNeedsAttention
+      : profile.managedError != null
+      ? l10n.managedListsNeedAttention
+      : null;
+
+  /// Under the picker when the shown profile's lists failed to download:
+  /// what failed, with the refresh that fixes it and the details that say
+  /// which file. Managed lists are refreshed from the details.
+  Widget? _problemNote(BuildContext context) {
+    final shown = _shown;
+    final problem = shown == null ? null : _problem(shown);
+    if (shown == null || problem == null) return null;
+    final colors = failureColors(context);
+    final act = widget.onProfileAction;
+    final style = TextButton.styleFrom(
+      foregroundColor: colors.foreground,
+      visualDensity: VisualDensity.compact,
+    );
+    return Container(
+      key: const Key('routing-profile-problem'),
+      margin: const EdgeInsets.only(top: 10),
+      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 4),
+      decoration: BoxDecoration(
+        color: colors.background,
+        borderRadius: BorderRadius.circular(8),
+      ),
+      child: Wrap(
+        spacing: 12,
+        runSpacing: 6,
+        crossAxisAlignment: WrapCrossAlignment.center,
+        children: [
+          Text(
+            problem,
+            style: TextStyle(
+              color: colors.foreground,
+              fontWeight: FontWeight.w600,
+            ),
+          ),
+          if (act != null) ...[
+            if (shown.geofileError != null)
+              TextButton(
+                style: style,
+                onPressed: enabled
+                    ? () => act(shown, ProfileAction.refresh)
+                    : null,
+                child: Text(l10n.refreshRoutingData),
+              ),
+            TextButton(
+              style: style,
+              onPressed: () => act(shown, ProfileAction.details),
+              child: Text(l10n.profileDetails),
+            ),
+          ],
+        ],
+      ),
+    );
+  }
+
+  /// The profile picker over the page, as the Subscriptions page picks a
+  /// subscription: it picks the profile shown, and marks the one the chosen
+  /// server's subscription runs. Each subscription's profiles are listed
+  /// under its name, then the others, when there is more than one list.
+  Widget _picker(BuildContext context) {
+    final owned = <String?, List<RoutingProfile>>{};
+    for (final profile in profiles) {
+      final owner = profile.providerSubscriptionId;
+      (owned[widget.subscriptions.containsKey(owner) ? owner : null] ??= [])
+          .add(profile);
+    }
+    final groups = [
+      for (final MapEntry(:key, :value) in widget.subscriptions.entries)
+        if (owned[key] case final list?) (value, list),
+      if (owned[null] case final list?) (l10n.otherProfiles, list),
+    ];
+    final scheme = Theme.of(context).colorScheme;
+    return ElarniSelect<String>(
+      key: const Key('routing-profile-picker'),
+      value: _shown?.id,
+      // What is wrong with the profile shown is said under the picker.
+      selectedChild: switch (_shown) {
+        final shown? => _profileItem(context, shown, problem: false),
+        null => null,
+      },
+      isExpanded: true,
+      hint: Text(
+        subscriptionName == null
+            ? l10n.routingViewProfileHint
+            : l10n.noCustomRouting,
+        maxLines: 1,
+        overflow: TextOverflow.ellipsis,
+      ),
+      items: [
+        for (final (index, (title, list)) in groups.indexed) ...[
+          if (groups.length > 1)
+            DropdownMenuItem(
+              // No profile ID starts with a NUL.
+              value: '\u0000group:$index',
+              enabled: false,
+              child: Semantics(
+                header: true,
+                child: Text(
+                  title,
+                  key: ValueKey('routing-picker-group:$index'),
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: TextStyle(
+                    fontSize: 12,
+                    fontWeight: FontWeight.w600,
+                    color: scheme.onSurfaceVariant,
+                  ),
+                ),
+              ),
+            ),
+          for (final profile in list)
+            DropdownMenuItem(
+              value: profile.id,
+              child: KeyedSubtree(
+                key: ValueKey('routing-picker-item:${profile.id}'),
+                child: _profileItem(context, profile),
+              ),
+            ),
+        ],
+      ],
+      onChanged: widget.onView == null
+          ? null
+          : (id) {
+              if (id != null) widget.onView!(id);
+            },
+    );
+  }
+
+  /// A profile as the picker shows it: its name; where it is from, its
+  /// rules and where it is used, or what is wrong with it unless [problem]
+  /// is false; and In use on the one the subscription runs.
+  Widget _profileItem(
+    BuildContext context,
+    RoutingProfile profile, {
+    bool problem = true,
+  }) {
+    final scheme = Theme.of(context).colorScheme;
+    final rules = _rulesOf(profile);
+    final assigned = subscriptionName != null && profile.id == assignedId;
+    // A turned-off profile runs for no one, assigned or not.
+    final inUse = assigned && profile.enabled;
+    // In use says it for the chosen server's subscription.
+    final used = [
+      for (final name in widget.usedBy[profile.id] ?? const <String>[])
+        if (!inUse || name != subscriptionName) name,
+    ];
+    final line = [
+      profile.fromSubscription
+          ? l10n.profileFromSubscription
+          : l10n.profileCustom,
+      if (profile.edited) l10n.profileEdited,
+      if (rules != null)
+        l10n.profileRuleCount(
+          rules.groups.fold(
+                0,
+                (count, group) => count + group.sites.length + group.ips.length,
+              ) +
+              rules.managed.length,
+        ),
+      // The assigned one says it in its tag.
+      if (!profile.enabled) ...[
+        if (!assigned) l10n.profileTurnedOff,
+      ] else if (used.isNotEmpty)
+        l10n.profileUsedFor(_join(used))
+      else if (!inUse)
+        l10n.profileNotUsed,
+    ].join(' · ');
+    final wrong = problem ? _problem(profile) : null;
+    return Row(
+      children: [
+        Expanded(
+          // A turned-off profile is listed dimmed.
+          child: Opacity(
+            opacity: profile.enabled ? 1 : .55,
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(
+                  profile.name,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: const TextStyle(
+                    fontSize: 15,
+                    fontWeight: FontWeight.w600,
+                  ),
+                ),
+                const SizedBox(height: 2),
+                Text(
+                  wrong ?? line,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: TextStyle(
+                    fontSize: 12,
+                    color: wrong != null
+                        ? scheme.error
+                        : scheme.onSurfaceVariant,
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ),
+        if (inUse) ...[
+          const SizedBox(width: 8),
+          _Tag(
+            label: l10n.profileInUse,
+            icon: CupertinoIcons.checkmark_circle_fill,
+            background: scheme.primaryContainer,
+            foreground: scheme.onPrimaryContainer,
+          ),
+        ] else if (assigned) ...[
+          const SizedBox(width: 8),
+          _Tag(
+            key: const Key('routing-profile-off-tag'),
+            label: l10n.profileOff,
+            background: cautionColors(context).background,
+            foreground: cautionColors(context).foreground,
+          ),
+        ],
+      ],
+    );
+  }
+
+  /// Under the picker while it shows a profile the subscription does not
+  /// run: which one runs, and a button that gives the subscription this one.
+  Widget? _viewingStrip(BuildContext context) {
+    if (!_viewing) return null;
+    final shown = _shown!;
+    final colors = cautionColors(context);
+    return Container(
+      key: const Key('routing-viewing'),
+      margin: const EdgeInsets.only(top: 10),
+      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+      decoration: BoxDecoration(
+        color: colors.background,
+        borderRadius: BorderRadius.circular(8),
+      ),
+      child: Wrap(
+        spacing: 12,
+        runSpacing: 6,
+        crossAxisAlignment: WrapCrossAlignment.center,
+        children: [
+          Text(switch (_assigned) {
+            final active? when active.enabled => l10n.routingViewing(
+              shown.name,
+              subscriptionName!,
+              active.name,
+            ),
+            final off? => l10n.routingViewingOff(
+              shown.name,
+              subscriptionName!,
+              off.name,
+            ),
+            null => l10n.routingViewingNone(shown.name, subscriptionName!),
+          }, style: TextStyle(color: colors.foreground)),
+          FilledButton.tonal(
+            key: const Key('routing-use-profile'),
+            onPressed: enabled ? () => widget.onAssign(shown.id) : null,
+            // A turned-off profile would run for no one: using it turns it on.
+            child: Text(
+              shown.enabled
+                  ? l10n.routingUseFor(subscriptionName!)
+                  : l10n.routingTurnOnAndUseFor(subscriptionName!),
+            ),
+          ),
+          if (widget.onView case final view?)
+            TextButton(
+              key: const Key('routing-view-current'),
+              style: TextButton.styleFrom(foregroundColor: colors.foreground),
+              onPressed: () => view(null),
+              child: Text(
+                l10n.routingBackToCurrent,
+                style: const TextStyle(decoration: TextDecoration.underline),
+              ),
+            ),
+        ],
+      ),
+    );
+  }
+
+  List<Widget> _rules(
+    BuildContext context,
+    RoutingRules? rules,
+    Map<RuleAction, Set<String>> marked,
+  ) {
+    final overlaps = _overlaps(rules);
+    final shown = _shown;
+    if (shown == null && subscriptionName == null) {
+      return [Text(l10n.routingNoServer, style: _subtle(context))];
+    }
+    if (shown == null) {
+      return [Text(l10n.routingNoProfile, style: _subtle(context))];
+    }
+    if (!shown.enabled) {
+      return [
+        Text(l10n.routingProfileOff(shown.name), style: _subtle(context)),
+      ];
+    }
+    // A part of the path fades while a check stops elsewhere.
+    bool dim(RuleAction action, Iterable<String> held) =>
+        marked.isNotEmpty &&
+        !held.any((rule) => marked[action]?.contains(rule) ?? false);
+    // Runs of downloaded lists that go the same way, in the profile's order.
+    final runs = <({RuleAction action, List<String> urls})>[];
+    for (final list in rules?.managed ?? const <ManagedList>[]) {
+      if (runs.lastOrNull case final run? when run.action == list.action) {
+        run.urls.add(list.url);
+      } else {
+        runs.add((action: list.action, urls: [list.url]));
+      }
+    }
+    return [
+      if (rules != null) ...[
+        if (rules.groups.isEmpty && rules.managed.isEmpty)
+          Text(l10n.routingProfileEmpty, style: _subtle(context)),
+        for (final (index, group) in rules.groups.indexed) ...[
+          if (index > 0) const Divider(height: 1),
+          _Lane(
+            key: Key('routing-lane-${group.action.name}'),
+            group: group,
+            counts: lists.counts,
+            overlaps: overlaps,
+            ring: marked[group.action] ?? const {},
+            dim: dim(group.action, [...group.sites, ...group.ips]),
+          ),
+        ],
+        // The core checks them after every rule above.
+        if (runs.isNotEmpty)
+          Column(
+            key: const Key('routing-managed-lists'),
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              if (rules.groups.isNotEmpty) const Divider(height: 1),
+              Padding(
+                padding: const EdgeInsets.only(top: 10, bottom: 2),
+                child: Text(
+                  l10n.routingManagedSection,
+                  style: _subtle(
+                    context,
+                  ).copyWith(fontSize: 12, fontWeight: FontWeight.w600),
+                ),
+              ),
+              for (final run in runs)
+                AnimatedOpacity(
+                  opacity: dim(run.action, run.urls) ? 0.38 : 1,
+                  duration: const Duration(milliseconds: 150),
+                  child: Padding(
+                    padding: const EdgeInsets.symmetric(vertical: 6),
+                    child: _TagRow(
+                      tag: RuleOutcome(run.action),
+                      chips: [
+                        for (final url in run.urls)
+                          _Chip(
+                            key: ValueKey('routing-overview-list:$url'),
+                            label: _listName(url),
+                            tooltip: url,
+                            ring: marked[run.action]?.contains(url) ?? false,
+                          ),
+                      ],
+                    ),
+                  ),
+                ),
+            ],
+          ),
+        // How a name meets the network lists matters only when there are any.
+        if (rules.groups.any((group) => group.ips.isNotEmpty))
+          Padding(
+            key: const Key('routing-network-matching'),
+            padding: const EdgeInsets.only(top: 4, bottom: 2),
+            child: DefaultTextStyle.merge(
+              style: _subtle(context).copyWith(fontSize: 12.5),
+              child: ElarniHelpLabel(
+                switch (rules.domainStrategy) {
+                  'AsIs' => l10n.routingNetworkAsIs,
+                  'IPOnDemand' => l10n.routingNetworkOnDemand,
+                  _ => l10n.routingNetworkIfNoMatch,
+                },
+                help: l10n.routingNetworkHelp(
+                  l10n.resolveDomainsForRouting,
+                  l10n.settingsAdvanced,
+                ),
+              ),
+            ),
+          ),
+      ],
+    ];
+  }
+
+  Widget _dns(RoutingProfile? active, RoutingRules? rules) => _DnsPanel(
+    key: const Key('routing-dns-panel'),
+    fromProfile: settings.useDNSFromJSON,
+    rules: rules,
+    lists: lists,
+    geodata: geodata,
+    serverCarriesUdp: serverCarriesUdp,
+    onEdit: active != null && enabled && settings.useDNSFromJSON
+        ? () => widget.onEditProfile(active, section: 1)
+        : null,
+  );
+}
+
+/// Where the lookups of the resolver at [index] of [rules] go, as the core
+/// routes them (native/elarni-domain/src/compiler.rs): a first resolver asked
+/// over UDP, and one named by its host, always take the server; one at an
+/// address follows the rules, as Xray dials it at that address and no site
+/// rule takes an address. Null while that cannot be told.
+RuleAction? resolverRoute(
+  RoutingRules rules,
+  int index,
+  ProfileResolver resolver, {
+  required bool serverCarriesUdp,
+  required GeoEntries? Function(ListKind kind, String code) entries,
+}) {
+  final udp = resolver.type == 'DoU';
+  final host = udp
+      ? resolver.address
+      : Uri.tryParse(resolver.address)?.host ?? '';
+  final address = InternetAddress.tryParse(host);
+  // An HTTP server carries no UDP: those lookups follow the rules too.
+  if (udp && index == 0 && serverCarriesUdp) return RuleAction.proxy;
+  if (!udp && address == null && host.isNotEmpty) return RuleAction.proxy;
+  if (address == null) return null;
+  final check = checkRoute(address.address, rules, entries);
+  return check == null || check.unchecked.isNotEmpty ? null : check.action;
+}
+
+/// The profile's DNS: one fact a row, with where each resolver's own
+/// lookups go.
+class _DnsPanel extends StatefulWidget {
+  const _DnsPanel({
+    super.key,
+    required this.fromProfile,
+    required this.rules,
+    required this.lists,
+    required this.geodata,
+    required this.serverCarriesUdp,
+    required this.onEdit,
+  });
+
+  /// Whether the DNS is the profile's; Settings > DNS can set its own.
+  final bool fromProfile;
+  final RoutingRules? rules;
+  final ProfileLists lists;
+  final GeodataSource geodata;
+  final bool serverCarriesUdp;
+  final VoidCallback? onEdit;
+
+  @override
+  State<_DnsPanel> createState() => _DnsPanelState();
+}
+
+class _DnsPanelState extends State<_DnsPanel> {
+  late final _entries = ListEntries(widget.geodata, () => setState(() {}));
+  var _showHosts = false;
+
+  @override
+  void dispose() {
+    _entries.close();
+    super.dispose();
+  }
+
+  RuleAction? _route(RoutingRules rules, int index, ProfileResolver resolver) =>
+      resolverRoute(
+        rules,
+        index,
+        resolver,
+        serverCarriesUdp: widget.serverCarriesUdp,
+        entries: (kind, code) => _entries.lookup(widget.lists, kind, code),
+      );
+
+  @override
+  Widget build(BuildContext context) {
+    final subtle = _subtle(context);
+    final small = subtle.copyWith(fontSize: 12);
+    final rules = widget.rules;
+    String resolver(ProfileResolver resolver) => resolver.type == 'DoH'
+        ? '${Uri.tryParse(resolver.address)?.host.nonEmpty ?? resolver.address} · DoH'
+        : '${resolver.address} · UDP';
+    Widget row(String label, Widget value, {Key? key}) => Padding(
+      key: key,
+      padding: const EdgeInsets.only(top: 6),
+      child: Row(
+        crossAxisAlignment: CrossAxisAlignment.baseline,
+        textBaseline: TextBaseline.alphabetic,
+        children: [
+          SizedBox(width: 72, child: Text(label, style: subtle)),
+          Expanded(child: value),
+        ],
+      ),
+    );
+    final List<Widget> children;
+    if (!widget.fromProfile) {
+      children = [Text(l10n.routingDnsFromSettings, style: subtle)];
+    } else if (rules == null) {
+      children = [Text(l10n.routingDnsNoProfile, style: subtle)];
+    } else {
+      final servers = [?rules.remoteDns, ?rules.domesticDns];
+      final directNames = [
+        for (final domain in rules.directDnsDomains ?? const <String>[])
+          switch (ruleText(domain, widget.lists.counts)) {
+            (:final name, size: null) => name,
+            (:final name, size: final size?) => l10n.routingListLabel(
+              name,
+              size,
+            ),
+          },
+        for (final url in rules.directDnsLists) _listName(url),
+      ];
+      final hosts = rules.hosts.entries.toList();
+      children = [
+        row(
+          l10n.routingDnsLookups,
+          Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              for (final (index, server) in servers.indexed) ...[
+                if (index > 0) const SizedBox(height: 4),
+                Row(
+                  key: Key('routing-dns-server-$index'),
+                  children: [
+                    Expanded(
+                      child: Text(
+                        resolver(server),
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                      ),
+                    ),
+                    if (_route(rules, index, server) case final route?) ...[
+                      const SizedBox(width: 6),
+                      RuleOutcome(route, compact: true),
+                    ],
+                  ],
+                ),
+                if (index == 1 && directNames.isNotEmpty)
+                  Text(
+                    l10n.routingDnsFor(
+                      _RoutingOverviewState._join(directNames),
+                    ),
+                    style: small,
+                  ),
+              ],
+              // A site list set but empty leaves it no site, and the core
+              // skips it as a fallback too (compiler.rs skipFallback).
+              if (servers.length > 1 && directNames.isEmpty)
+                Text(
+                  rules.directDnsDomains == null
+                      ? l10n.routingDnsSecond
+                      : l10n.routingDnsNoSites,
+                  key: const Key('routing-dns-second'),
+                  style: small,
+                ),
+            ],
+          ),
+        ),
+        if (hosts.isNotEmpty) ...[
+          row(
+            l10n.routingDnsFixed,
+            Align(
+              alignment: AlignmentDirectional.centerStart,
+              child: InkWell(
+                key: const Key('routing-dns-hosts'),
+                borderRadius: BorderRadius.circular(4),
+                onTap: () => setState(() => _showHosts = !_showHosts),
+                child: Semantics(
+                  expanded: _showHosts,
+                  child: Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Text(
+                        l10n.routingSitesCount(hosts.length, '${hosts.length}'),
+                      ),
+                      Icon(
+                        _showHosts
+                            ? Icons.expand_less_rounded
+                            : Icons.expand_more_rounded,
+                        size: 18,
+                        color: subtle.color,
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+            ),
+          ),
+          if (_showHosts) ...[
+            for (final MapEntry(:key, :value) in hosts.take(8))
+              Padding(
+                padding: const EdgeInsets.only(top: 2),
+                child: Row(
+                  children: [
+                    Expanded(
+                      child: Text(
+                        key,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                      ),
+                    ),
+                    const SizedBox(width: 8),
+                    Text(value, style: subtle),
+                  ],
+                ),
+              ),
+            if (hosts.length > 8)
+              Text(l10n.routingMoreHosts(hosts.length - 8), style: small),
+          ],
+        ],
+        row(
+          l10n.routingDnsFake,
+          Align(
+            alignment: AlignmentDirectional.centerStart,
+            child: ElarniHelpLabel(
+              rules.fakeDns ? l10n.switchOn : l10n.off,
+              help: l10n.fakeDnsHelp,
+            ),
+          ),
+          key: const Key('routing-dns-fake'),
+        ),
+      ];
+    }
+    return _Panel(
+      title: SettingsCategory.dns.label,
+      onEdit: widget.onEdit,
+      children: children,
+    );
+  }
+}
+
+String _listName(String url) =>
+    l10n.routingManagedList(Uri.tryParse(url)?.host.nonEmpty ?? url);
+
+TextStyle _subtle(BuildContext context) =>
+    TextStyle(color: Theme.of(context).colorScheme.onSurfaceVariant);
+
+extension on String {
+  String? get nonEmpty => isEmpty ? null : this;
+}
+
+/// One check of the path: its number on the line that joins the checks, and
+/// a card with what it does.
+class _Step extends StatelessWidget {
+  const _Step({
+    super.key,
+    required this.number,
+    required this.title,
+    required this.children,
+    this.help,
+    this.subtitle,
+    this.trailing,
+    this.onEdit,
+    this.editKey,
+    this.showEdit = false,
+    this.last = false,
+    this.compact = false,
+    this.stop = false,
+    this.dim = false,
+  });
+
+  final int number;
+  final String title;
+  final String? help, subtitle;
+  final Widget? trailing;
+  final VoidCallback? onEdit;
+  final Key? editKey;
+
+  /// Whether the step has an Edit button; it is off while [onEdit] is null.
+  final bool showEdit;
+  final bool last;
+
+  /// Whether the title row holds no button or picker, and is lower.
+  final bool compact;
+
+  /// Whether a checked connection stops here, or passes it by.
+  final bool stop, dim;
+  final List<Widget> children;
+
+  // The title row's least height, and the card's padding above it.
+  static const _row = 40.0, _compactRow = 24.0, _cardTop = 10.0;
+
+  // The number's place: its width, the gap to the card, and how far the
+  // card's content starts inside it (its border and padding).
+  static const _number = 30.0, _gap = 10.0, _cardInset = 15.0;
+
+  @override
+  Widget build(BuildContext context) {
+    final scheme = Theme.of(context).colorScheme;
+    final row = compact ? _compactRow : _row;
+    final rtl = Directionality.of(context) == TextDirection.rtl;
+    final shift = _cardInset + _gap;
+    // A step a checked connection passes by fades, all but its Edit button,
+    // which still works and stays readable.
+    Widget fade(Widget child) => AnimatedOpacity(
+      opacity: dim ? _Card.faded : 1,
+      duration: _Card.fading,
+      child: child,
+    );
+    // Drawn in the title row, outside the card, so it is centred on the row
+    // whatever the row's height.
+    final circle = SizedBox(
+      width: 0,
+      height: _number,
+      child: OverflowBox(
+        minWidth: _number,
+        maxWidth: _number,
+        alignment: AlignmentDirectional.centerEnd,
+        child: Transform.translate(
+          offset: Offset(rtl ? shift : -shift, 0),
+          child: Container(
+            width: _number,
+            height: _number,
+            alignment: Alignment.center,
+            decoration: BoxDecoration(
+              color: stop ? scheme.primary : scheme.surfaceContainerHighest,
+              shape: BoxShape.circle,
+            ),
+            child: Text(
+              '$number',
+              style: TextStyle(
+                fontWeight: FontWeight.w700,
+                color: stop ? scheme.onPrimary : null,
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+    return Stack(
+      clipBehavior: Clip.none,
+      children: [
+        // The line runs from under this number to under the next, which are
+        // drawn over it; both sit about this far down their step.
+        if (!last)
+          const PositionedDirectional(
+            start: _number / 2 - 1,
+            top: 31,
+            bottom: -31,
+            child: _StepLine(),
+          ),
+        Row(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            const SizedBox(width: _number + _gap),
+            Expanded(
+              child: Padding(
+                padding: EdgeInsets.only(bottom: last ? 0 : 12),
+                child: _Card(
+                  dim: dim,
+                  children: [
+                    ConstrainedBox(
+                      constraints: BoxConstraints(minHeight: row),
+                      child: Row(
+                        children: [
+                          fade(circle),
+                          Expanded(
+                            // The subtitle goes under the title when the row
+                            // has no room for both.
+                            child: fade(
+                              Wrap(
+                                spacing: 10,
+                                crossAxisAlignment: WrapCrossAlignment.end,
+                                children: [
+                                  Semantics(
+                                    header: true,
+                                    child: DefaultTextStyle.merge(
+                                      style: _titleStyle,
+                                      child: help == null
+                                          ? Text(title)
+                                          : ElarniHelpLabel(title, help: help!),
+                                    ),
+                                  ),
+                                  if (subtitle != null)
+                                    Padding(
+                                      padding: const EdgeInsets.only(bottom: 1),
+                                      child: Text(
+                                        subtitle!,
+                                        style: _subtle(context),
+                                      ),
+                                    ),
+                                ],
+                              ),
+                            ),
+                          ),
+                          if (trailing != null) ...[
+                            const SizedBox(width: 10),
+                            fade(trailing!),
+                          ],
+                          if (showEdit)
+                            Padding(
+                              padding: const EdgeInsetsDirectional.only(
+                                start: 8,
+                              ),
+                              // As tall as the row on every platform, so
+                              // the number lines up with the title.
+                              child: OutlinedButton(
+                                key: editKey,
+                                style: OutlinedButton.styleFrom(
+                                  minimumSize: Size(0, row),
+                                  maximumSize: Size.fromHeight(row),
+                                  tapTargetSize:
+                                      MaterialTapTargetSize.shrinkWrap,
+                                ),
+                                onPressed: onEdit,
+                                child: Text(l10n.edit),
+                              ),
+                            ),
+                        ],
+                      ),
+                    ),
+                    if (children.isNotEmpty) const SizedBox(height: 4),
+                    for (final child in children) fade(child),
+                  ],
+                ),
+              ),
+            ),
+          ],
+        ),
+      ],
+    );
+  }
+
+  static const _titleStyle = TextStyle(
+    fontSize: 15,
+    fontWeight: FontWeight.w600,
+  );
+}
+
+class _StepLine extends StatelessWidget {
+  const _StepLine();
+
+  @override
+  Widget build(BuildContext context) =>
+      Container(width: 2, color: Theme.of(context).colorScheme.outlineVariant);
+}
+
+class _Card extends StatelessWidget {
+  const _Card({required this.children, this.dim = false});
+
+  final List<Widget> children;
+
+  /// Whether a checked connection passes it by: its border fades. Its
+  /// contents fade on their own, so a control in it can stay readable.
+  final bool dim;
+
+  static const faded = 0.38;
+  static const fading = Duration(milliseconds: 150);
+
+  @override
+  Widget build(BuildContext context) {
+    final border = Theme.of(context).colorScheme.outlineVariant;
+    return TweenAnimationBuilder<double>(
+      tween: Tween(end: dim ? faded : 1),
+      duration: fading,
+      builder: (context, opacity, child) => Container(
+        padding: const EdgeInsets.fromLTRB(14, _Step._cardTop, 14, 10),
+        decoration: BoxDecoration(
+          border: Border.all(
+            color: border.withValues(alpha: border.a * opacity),
+          ),
+          borderRadius: BorderRadius.circular(10),
+        ),
+        child: child,
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: children,
+      ),
+    );
+  }
+}
+
+class _Panel extends StatelessWidget {
+  const _Panel({required this.title, required this.children, this.onEdit});
+
+  final String title;
+  final List<Widget> children;
+  final VoidCallback? onEdit;
+
+  @override
+  Widget build(BuildContext context) => _Card(
+    children: [
+      Row(
+        children: [
+          Expanded(
+            child: Semantics(
+              header: true,
+              child: Text(
+                title,
+                style: const TextStyle(fontWeight: FontWeight.w600),
+              ),
+            ),
+          ),
+          if (onEdit != null)
+            OutlinedButton(onPressed: onEdit, child: Text(l10n.edit)),
+        ],
+      ),
+      const SizedBox(height: 6),
+      DefaultTextStyle.merge(
+        style: const TextStyle(fontSize: 13, height: 1.45),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: children,
+        ),
+      ),
+    ],
+  );
+}
+
+/// A rule group: its action, then its lists and rules, each list by name.
+/// Rules that name single sites or addresses share one chip when there are
+/// more than three of them.
+class _Lane extends StatelessWidget {
+  const _Lane({
+    super.key,
+    required this.group,
+    required this.counts,
+    this.overlaps = const {},
+    this.ring = const {},
+    this.dim = false,
+  });
+
+  final RuleGroup group;
+  final Map<String, int> counts;
+  final Map<RuleHit, Overlap> overlaps;
+
+  /// The rules a check marks: the one a connection stops at, or those named
+  /// like a word.
+  final Set<String> ring;
+
+  /// Whether a checked connection stops in another group: this one fades.
+  final bool dim;
+
+  @override
+  Widget build(BuildContext context) {
+    final named = <Widget>[];
+    final single = <(String, String)>[];
+    for (final rule in [...group.sites, ...group.ips]) {
+      final (:name, :size) = ruleText(rule, counts);
+      if (size == null && name == _plain(rule)) {
+        single.add((name, rule));
+      } else {
+        named.add(
+          _Chip(
+            key: ValueKey('routing-overview-chip:$rule'),
+            label: name,
+            detail: size,
+            tooltip: rule,
+            overlap: overlaps[(action: group.action, rule: rule)],
+            ring: ring.contains(rule),
+          ),
+        );
+      }
+    }
+    Widget chip((String, String) item) => _Chip(
+      key: ValueKey('routing-overview-chip:${item.$2}'),
+      label: item.$1,
+      overlap: overlaps[(action: group.action, rule: item.$2)],
+      ring: ring.contains(item.$2),
+    );
+    // Many single sites fold into one chip, all but those a check marks or
+    // an earlier group takes: they keep their own, by name.
+    final folded = single.length <= 3
+        ? const <(String, String)>[]
+        : [
+            for (final item in single)
+              if (!ring.contains(item.$2) &&
+                  !overlaps.containsKey((action: group.action, rule: item.$2)))
+                item,
+          ];
+    return AnimatedOpacity(
+      opacity: dim ? 0.38 : 1,
+      duration: const Duration(milliseconds: 150),
+      child: Padding(
+        padding: const EdgeInsets.symmetric(vertical: 8),
+        child: _TagRow(
+          tag: RuleOutcome(group.action),
+          chips: [
+            ...named,
+            for (final item in single)
+              if (!folded.contains(item)) chip(item),
+            if (folded.length == 1)
+              chip(folded.single)
+            else if (folded.isNotEmpty)
+              _Chip(
+                key: ValueKey('routing-overview-more:${group.action.name}'),
+                label: l10n.routingMore(folded.first.$1, folded.length - 1),
+                tooltip: folded.take(40).map((item) => item.$1).join('\n'),
+              ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  // A rule as its chip shows a single site or address: without "domain:"
+  // or "full:".
+  static String _plain(String rule) =>
+      rule.replaceFirst(RegExp(r'^(domain|full):', caseSensitive: false), '');
+}
+
+class _Chip extends StatelessWidget {
+  const _Chip({
+    super.key,
+    required this.label,
+    this.detail,
+    this.tooltip,
+    this.overlap,
+    this.ring = false,
+  });
+
+  final String label;
+
+  /// What a list holds, after its name in a quieter colour.
+  final String? detail;
+  final String? tooltip;
+
+  /// What groups checked earlier take of its rule.
+  final Overlap? overlap;
+
+  /// Whether a checked connection stops at it.
+  final bool ring;
+
+  @override
+  Widget build(BuildContext context) {
+    final scheme = Theme.of(context).colorScheme;
+    final chip = Container(
+      height: _chipHeight,
+      padding: const EdgeInsets.symmetric(horizontal: 9),
+      decoration: BoxDecoration(
+        color: scheme.surfaceContainerLow,
+        border: Border.all(
+          color: ring
+              ? scheme.primary
+              : overlap != null
+              ? cautionColors(context).foreground.withValues(alpha: 0.45)
+              : scheme.outlineVariant,
+          width: ring ? 2 : 1,
+        ),
+        borderRadius: BorderRadius.circular(7),
+      ),
+      child: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          // A name wider than the card ends in "…".
+          Flexible(
+            child: Text.rich(
+              TextSpan(
+                text: label,
+                children: [
+                  if (detail != null)
+                    TextSpan(
+                      text: ' · $detail',
+                      style: TextStyle(color: scheme.onSurfaceVariant),
+                    ),
+                ],
+              ),
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: const TextStyle(fontSize: 12.5),
+            ),
+          ),
+          if (overlap != null) ...[
+            const SizedBox(width: 6),
+            OverlapBadge(overlap!),
+          ],
+        ],
+      ),
+    );
+    final words = overlap == null ? null : overlapWords(overlap!);
+    final message = [
+      if (tooltip != null && tooltip != label) tooltip!,
+      if (words != null) [words.heading, ...words.lines].join('\n'),
+    ].join('\n\n');
+    return message.isEmpty ? chip : Tooltip(message: message, child: chip);
+  }
+}
+
+/// Where a rule group, or everything else, sends a connection: a word with
+/// its colour, so the colour is never the only sign.
+/// A pill that says where matching traffic goes.
+class RuleOutcome extends StatelessWidget {
+  const RuleOutcome(this.action, {super.key, this.compact = false});
+
+  final RuleAction action;
+
+  /// A smaller tag without its icon, beside a line of text.
+  final bool compact;
+
+  @override
+  Widget build(BuildContext context) {
+    final scheme = Theme.of(context).colorScheme;
+    final (label, icon, background, foreground) = switch (action) {
+      RuleAction.block => (
+        actionName(action),
+        CupertinoIcons.nosign,
+        scheme.errorContainer,
+        scheme.onErrorContainer,
+      ),
+      RuleAction.direct => (
+        actionName(action),
+        CupertinoIcons.arrow_right,
+        scheme.tertiaryContainer,
+        scheme.onTertiaryContainer,
+      ),
+      RuleAction.proxy => (
+        actionName(action),
+        CupertinoIcons.lock,
+        scheme.primaryContainer,
+        scheme.onPrimaryContainer,
+      ),
+    };
+    return _Tag(
+      label: label,
+      icon: compact ? null : icon,
+      background: background,
+      foreground: foreground,
+      compact: compact,
+    );
+  }
+}
+
+/// The colours of a warning that is not an error.
+({Color background, Color foreground}) cautionColors(BuildContext context) =>
+    Theme.of(context).brightness == Brightness.dark
+    ? (background: const Color(0xff4a3a12), foreground: const Color(0xffffd88a))
+    : (
+        background: const Color(0xfffff0c2),
+        foreground: const Color(0xff6b4e00),
+      );
+
+/// The colours of a failure, as Home's notices show one.
+({Color background, Color foreground}) failureColors(BuildContext context) =>
+    Theme.of(context).brightness == Brightness.dark
+    ? (background: const Color(0xff492326), foreground: const Color(0xfffca5a5))
+    : (
+        background: const Color(0xfffee2e2),
+        foreground: const Color(0xff991b1b),
+      );
+
+/// On a rule's chip: how many of its sites or networks a group checked
+/// earlier takes, or that it never applies.
+class OverlapBadge extends StatelessWidget {
+  const OverlapBadge(this.overlap, {super.key});
+
+  final Overlap overlap;
+
+  @override
+  Widget build(BuildContext context) {
+    final colors = cautionColors(context);
+    return Semantics(
+      label: overlap.never
+          ? l10n.overlapNeverShort
+          : l10n.overlapLabel(overlap.taken),
+      child: ExcludeSemantics(
+        child: Container(
+          height: 16,
+          padding: const EdgeInsets.symmetric(horizontal: 5),
+          decoration: BoxDecoration(
+            color: colors.background,
+            borderRadius: BorderRadius.circular(99),
+          ),
+          child: Row(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Icon(
+                CupertinoIcons.exclamationmark_triangle_fill,
+                size: 10,
+                color: colors.foreground,
+              ),
+              const SizedBox(width: 3),
+              Text(
+                overlap.never ? l10n.overlapNeverShort : '${overlap.taken}',
+                style: TextStyle(
+                  fontSize: 11,
+                  fontWeight: FontWeight.w700,
+                  color: colors.foreground,
+                  height: 1.1,
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+/// What a group checked earlier takes of a rule: a heading, then each
+/// example with where it goes and by which rule.
+({String heading, List<String> lines}) overlapWords(Overlap overlap) => (
+  heading: overlap.never
+      ? l10n.overlapNever
+      : overlap.sites
+      ? l10n.overlapSites(overlap.taken)
+      : l10n.overlapNetworks(overlap.taken),
+  lines: [
+    for (final example in overlap.examples)
+      l10n.overlapExample(
+        example.item,
+        actionName(example.hit.action),
+        ruleLabel(example.hit.rule).label,
+      ),
+    if (overlap.taken > overlap.examples.length)
+      l10n.overlapMore(overlap.taken - overlap.examples.length),
+  ],
+);
+
+/// A rounded word in its colours, with an optional icon before it.
+class _Tag extends StatelessWidget {
+  const _Tag({
+    super.key,
+    required this.label,
+    required this.background,
+    required this.foreground,
+    this.icon,
+    this.compact = false,
+  });
+
+  final String label;
+  final IconData? icon;
+  final Color background, foreground;
+  final bool compact;
+
+  @override
+  Widget build(BuildContext context) => Container(
+    height: compact ? 18 : 20,
+    padding: EdgeInsetsDirectional.fromSTEB(icon == null ? 8 : 7, 0, 8, 0),
+    // As wide as its word wherever it is, a Wrap or a row.
+    decoration: BoxDecoration(
+      color: background,
+      borderRadius: BorderRadius.circular(99),
+    ),
+    child: Row(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        if (icon != null) ...[
+          Icon(icon, size: 12, color: foreground),
+          const SizedBox(width: 4),
+        ],
+        Text(
+          label,
+          style: TextStyle(
+            fontSize: compact ? 11.5 : 12,
+            fontWeight: FontWeight.w600,
+            color: foreground,
+            height: 1.2,
+          ),
+        ),
+      ],
+    ),
+  );
+}
+
+/// A row of tags or chips: its [tag] in a column of its own, as wide as the
+/// longest word of the rows around it allows, beside the [chips]. The tag is
+/// centred on the first row of chips.
+class _TagRow extends StatelessWidget {
+  const _TagRow({required this.tag, required this.chips});
+
+  final Widget tag;
+  final List<Widget> chips;
+
+  @override
+  Widget build(BuildContext context) => Row(
+    crossAxisAlignment: CrossAxisAlignment.start,
+    children: [
+      // Chips line up across rows; a longer word pushes them along.
+      ConstrainedBox(
+        constraints: const BoxConstraints(minWidth: 96),
+        child: SizedBox(
+          height: _chipHeight,
+          child: Align(
+            alignment: AlignmentDirectional.centerStart,
+            widthFactor: 1,
+            child: Padding(
+              padding: const EdgeInsetsDirectional.only(end: 10),
+              child: tag,
+            ),
+          ),
+        ),
+      ),
+      Expanded(child: Wrap(spacing: 6, runSpacing: 6, children: chips)),
+    ],
+  );
+}
+
+const _chipHeight = 26.0;

@@ -37,6 +37,7 @@ mod proxy_handler;
 mod session_info;
 mod socks;
 mod traffic_status;
+mod udp_socket;
 
 const DNS_PORT: u16 = 53;
 /// Elarni: a DNS session still waiting for an answer ends after this long without traffic, as before the UDP timeout rose.
@@ -97,7 +98,7 @@ pub struct SessionMetrics {
     pub dropped_udp: std::sync::atomic::AtomicUsize,
 }
 
-struct SessionGuard(Arc<SessionMetrics>, IpProtocol);
+pub(crate) struct SessionGuard(Arc<SessionMetrics>, IpProtocol);
 
 impl Drop for SessionGuard {
     fn drop(&mut self) {
@@ -147,6 +148,8 @@ where
 
     let session_metrics = args.session_metrics.clone().unwrap_or_default();
     let mut session_tasks = JoinSet::new();
+    let udp_sockets = udp_socket::UdpSockets::default();
+    let udp_timeout = std::time::Duration::from_secs(args.udp_timeout);
     use std::sync::atomic::Ordering::Relaxed;
 
     loop {
@@ -225,6 +228,19 @@ where
                         continue;
                     }
                     assert_eq!(args.dns, ArgDns::Direct);
+                } else {
+                    // Elarni: every other destination of the app socket shares its association.
+                    // Share the guard with a newly opened association so receive-only sockets stay
+                    // counted against `udp_max_sessions` until their association ends.
+                    let guard = Arc::new(guard);
+                    let association = udp_sockets.association(&udp, &mgr, udp_timeout, &guard, &mut session_tasks);
+                    session_tasks.spawn(async move {
+                        let _session = guard;
+                        if let Err(err) = udp_socket::relay_stream(udp, association, info).await {
+                            log::info!("Ending {info} with \"{err}\"");
+                        }
+                    });
+                    continue;
                 }
                 match mgr.new_proxy_handler(info, true).await {
                     Ok(proxy_handler) => {
@@ -366,28 +382,55 @@ async fn handle_tcp_session(mut tcp_stack: IpStackTcpStream, proxy_handler: Arc<
     };
     tcp_stack.write_all(&early).await?;
 
-    let (mut t_rx, mut t_tx) = tokio::io::split(tcp_stack);
-    let (mut s_rx, mut s_tx) = tokio::io::split(server);
-
-    let res = tokio::join!(
-        async move {
-            let r = copy_and_record_traffic(&mut t_rx, &mut s_tx, true).await;
-            if let Err(err) = s_tx.shutdown().await {
-                log::trace!("{session_info} s_tx shutdown error {err}");
-            }
-            r
-        },
-        async move {
-            let r = copy_and_record_traffic(&mut s_rx, &mut t_tx, false).await;
-            if let Err(err) = t_tx.shutdown().await {
-                log::trace!("{session_info} t_tx shutdown error {err}");
-            }
-            r
-        },
-    );
+    let (t_rx, t_tx) = tokio::io::split(tcp_stack);
+    let (s_rx, s_tx) = tokio::io::split(server);
+    let res = relay(t_rx, t_tx, s_rx, s_tx).await;
     log::info!("Ending {session_info} with {res:?}");
 
     Ok(())
+}
+
+/// Copies both ways between the app's stream and the proxy's. Elarni: a reply the proxy cut (it reset its
+/// side: its outbound failed in the middle, a socket left on a gone network, a mux carrier that ended) is
+/// not closed toward the app, whose stream the caller then drops unclosed: the app gets a RST, where a FIN
+/// would pass the cut for the end of a reply without a length. The upload ends with it; the app may be
+/// sending nothing while it awaits the rest of the reply. Returns the upload's result, None when it was cut.
+async fn relay<TR, TW, SR, SW>(
+    mut t_rx: TR,
+    mut t_tx: TW,
+    mut s_rx: SR,
+    mut s_tx: SW,
+) -> (Option<std::io::Result<u64>>, std::io::Result<u64>)
+where
+    TR: tokio::io::AsyncRead + Unpin,
+    TW: tokio::io::AsyncWrite + Unpin,
+    SR: tokio::io::AsyncRead + Unpin,
+    SW: tokio::io::AsyncWrite + Unpin,
+{
+    let upload = async {
+        let r = copy_and_record_traffic(&mut t_rx, &mut s_tx, true).await;
+        if let Err(err) = s_tx.shutdown().await {
+            log::trace!("s_tx shutdown error {err}");
+        }
+        r
+    };
+    let reply = async {
+        let r = copy_and_record_traffic(&mut s_rx, &mut t_tx, false).await;
+        if r.is_ok()
+            && let Err(err) = t_tx.shutdown().await
+        {
+            log::trace!("t_tx shutdown error {err}");
+        }
+        r
+    };
+    tokio::pin!(upload, reply);
+    tokio::select! {
+        r = &mut reply => match r {
+            Ok(n) => (Some(upload.await), Ok(n)),
+            Err(err) => (None, Err(err)),
+        },
+        u = &mut upload => (Some(u), reply.await),
+    }
 }
 
 async fn handle_udp_associate_session(
@@ -641,6 +684,123 @@ async fn handle_proxy_session(server: &mut TcpStream, proxy_handler: Arc<Mutex<d
 
 #[cfg(test)]
 mod tests {
+    use std::{
+        pin::Pin,
+        sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+        },
+        task::{Context, Poll},
+        time::Duration,
+    };
+    use tokio::io::{AsyncReadExt, AsyncWrite, AsyncWriteExt};
+
+    /// The app's side of a relay, noting whether the relay closed it (a FIN to the app).
+    struct ShutdownProbe<W> {
+        inner: W,
+        shut: Arc<AtomicBool>,
+    }
+
+    impl<W: AsyncWrite + Unpin> AsyncWrite for ShutdownProbe<W> {
+        fn poll_write(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &[u8]) -> Poll<std::io::Result<usize>> {
+            Pin::new(&mut self.inner).poll_write(cx, buf)
+        }
+        fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+            Pin::new(&mut self.inner).poll_flush(cx)
+        }
+        fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+            self.shut.store(true, Ordering::SeqCst);
+            Pin::new(&mut self.inner).poll_shutdown(cx)
+        }
+    }
+
+    /// Relays an app that sends nothing (it awaits the reply) to a proxy that sends "part" and then ends
+    /// its connection, with a RST when `reset`. Returns whether the relay ended and closed the app's side.
+    async fn relay_then_proxy_ends(reset: bool) -> (bool, bool) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let server = tokio::net::TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
+        let (proxy, _) = listener.accept().await.unwrap();
+        let (mut app, stack) = tokio::io::duplex(1024);
+        let (t_rx, t_tx) = tokio::io::split(stack);
+        let shut = Arc::new(AtomicBool::new(false));
+        let t_tx = ShutdownProbe {
+            inner: t_tx,
+            shut: shut.clone(),
+        };
+        let (s_rx, s_tx) = server.into_split();
+        let relay = tokio::spawn(super::relay(t_rx, t_tx, s_rx, s_tx));
+        let mut proxy = proxy;
+        proxy.write_all(b"part").await.unwrap();
+        let mut part = [0_u8; 4];
+        app.read_exact(&mut part).await.unwrap();
+        assert_eq!(&part, b"part");
+        if reset {
+            proxy.set_zero_linger().unwrap();
+        }
+        drop(proxy);
+        if !reset {
+            // the app reads the end of the reply, then closes its own side
+            let mut rest = Vec::new();
+            app.read_to_end(&mut rest).await.unwrap();
+            assert!(rest.is_empty());
+            drop(app);
+        }
+        let ended = tokio::time::timeout(Duration::from_secs(2), relay).await.is_ok();
+        (ended, shut.load(Ordering::SeqCst))
+    }
+
+    // Elarni: a proxy that resets its side (its outbound failed in the middle of the reply: a socket left
+    // on a gone network, a mux carrier that ended) must reset the app too. A FIN would pass the cut for the
+    // end of a reply without a length; the stream dropped unclosed sends the app a RST.
+    #[tokio::test]
+    async fn a_proxy_reset_is_not_passed_on_as_the_end_of_the_reply() {
+        let (ended, closed) = relay_then_proxy_ends(true).await;
+        assert!(ended, "the relay waited for an app that awaits the rest of the reply");
+        assert!(!closed, "the app got a FIN for a cut reply");
+    }
+
+    // A reply that ended keeps its FIN.
+    #[tokio::test]
+    async fn a_finished_reply_ends_with_a_fin() {
+        let (ended, closed) = relay_then_proxy_ends(false).await;
+        assert!(ended && closed, "ended {ended}, closed {closed}");
+    }
+
+    // Elarni: when the proxy answers early (e.g. HTTP 413) and sends a FIN (CloseWrite) while the app
+    // is still uploading a large body, the bridge delivers the full reply and shuts down the app side
+    // with a FIN instead of resetting it.
+    #[tokio::test]
+    async fn an_early_reply_with_fin_during_upload_ends_with_fin() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let server = tokio::net::TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
+        let (mut proxy, _) = listener.accept().await.unwrap();
+        let (mut app, stack) = tokio::io::duplex(64 * 1024);
+        let (t_rx, t_tx) = tokio::io::split(stack);
+        let shut = Arc::new(AtomicBool::new(false));
+        let t_tx = ShutdownProbe {
+            inner: t_tx,
+            shut: shut.clone(),
+        };
+        let (s_rx, s_tx) = server.into_split();
+        let relay = tokio::spawn(super::relay(t_rx, t_tx, s_rx, s_tx));
+
+        let body = vec![b'x'; 32 * 1024];
+        app.write_all(&body).await.unwrap();
+        let early = b"HTTP/1.1 413 Payload Too Large\r\n\r\n";
+        proxy.write_all(early).await.unwrap();
+        proxy.shutdown().await.unwrap();
+
+        let mut got = Vec::new();
+        app.read_to_end(&mut got).await.unwrap();
+        assert_eq!(got, early);
+        drop(app);
+        drop(proxy);
+
+        let ended = tokio::time::timeout(Duration::from_secs(2), relay).await.is_ok();
+        assert!(ended, "relay did not finish after early reply");
+        assert!(shut.load(Ordering::SeqCst), "app side did not get a FIN after early reply");
+    }
+
     // Elarni: the replies a real stack gives; the checksums are those of the packets below.
     #[test]
     fn echo_requests_are_answered() {

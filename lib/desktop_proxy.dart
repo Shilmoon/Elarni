@@ -34,6 +34,7 @@ final class DesktopProxy {
     Future<Process> Function(String)? startProcess,
     DesktopRequest? catalogIO,
     DesktopRequest? platformIO,
+    DesktopRequest? domainIO,
     Future<String> Function(Future<String> Function(Uint8List))? cameraScan,
     void Function()? cancelCamera,
     Future<bool> Function(String prompt)? confirmLink,
@@ -54,11 +55,13 @@ final class DesktopProxy {
     Future<WiFiReading> Function()? wifiNetwork,
     Duration? wifiInterval,
     SystemProxySession? systemProxy,
+    bool? coreFailover,
   }) : _startProcess =
            startProcess ??
            ((path) => Process.start(path, const [], runInShell: false)),
        _catalogIO = catalogIO,
        _platformIO = platformIO,
+       _domainIO = domainIO,
        _cameraScan = cameraScan,
        _cancelCamera = cancelCamera,
        _confirmLink = confirmLink,
@@ -89,7 +92,8 @@ final class DesktopProxy {
        _refreshInterval = refreshInterval ?? const Duration(seconds: 30),
        _wifiNetwork = wifiNetwork ?? readWiFiNetwork,
        _wifiInterval = wifiInterval ?? const Duration(seconds: 5),
-       _systemProxy = systemProxy;
+       _systemProxy = systemProxy,
+       _coreFailover = coreFailover ?? (Platform.isLinux || Platform.isWindows);
   final String corePath, domainPath;
   // Links come from web pages and other apps. Imports and stops wait for the
   // user; without a window to ask, they are declined. The prompt is
@@ -104,7 +108,7 @@ final class DesktopProxy {
     CatalogMap arguments = const {},
   ]) => _invoke(method, arguments);
   final Future<Process> Function(String) _startProcess;
-  final DesktopRequest? _catalogIO, _platformIO;
+  final DesktopRequest? _catalogIO, _platformIO, _domainIO;
   final Future<String> Function(Future<String> Function(Uint8List))?
   _cameraScan;
   final void Function()? _cancelCamera;
@@ -115,6 +119,22 @@ final class DesktopProxy {
   final Duration _wifiInterval;
   // Null where System proxy mode does not apply: tests and the headless daemon.
   final SystemProxySession? _systemProxy;
+  // Whether the core is given the allowed backups and moves new connections
+  // to one by itself, without a restart (Vendor/libXray/xray/failover.go).
+  // On Linux and Windows, which run this class; tests choose.
+  final bool _coreFailover;
+  // The server each outbound of the running tunnel's failover is, and the
+  // core's last status of it: null until its first, and with no failover.
+  Map<String, String> _coreNodes = const {};
+  CatalogMap? _coreStatus;
+  // The servers that tunnel was started with: the one selected then and the
+  // backups behind it. The selection follows the core to a backup, and the
+  // tunnel is still the one of the server it started with.
+  ({String server, List<String> backups})? _coreLayout;
+  // The revision of each of those servers' configs the core runs. A refresh
+  // may give a backup another one, which the tunnel does not take.
+  Map<String, Object?> _coreRevisions = const {};
+  bool _followingCore = false;
   bool _proxyReleased = false;
   Timer? _wifiTimer;
   // The network last acted on: its name, or for a name that cannot be read,
@@ -183,6 +203,12 @@ final class DesktopProxy {
   // restarted for one again until a transfer check passes, another server
   // runs or the network path changes. Moving to another server is not held.
   String? _stallRestart;
+  // The path generation the running core last reported (SocketPathChanged
+  // calls in it), and that core. _pathEpoch counts the changes: a liveness,
+  // transfer or health result measured on an older one counts for nothing.
+  Process? _pathCore;
+  int? _pathGeneration;
+  int _pathEpoch = 0;
   // What the connection reports: 'noTraffic' first, then a confirmed stall.
   String? get _reportedLiveness =>
       _liveness != 'noTraffic' && _transferStalls >= 2 ? 'stalled' : _liveness;
@@ -272,6 +298,8 @@ final class DesktopProxy {
   bool _automationBusy = false;
   final CatalogMap _candidateFailures = {};
   int _lastAutomaticProbe = -1000;
+  // Automatic probes and failover attempts, by SNI and server address.
+  final _probeSpacing = ProbeSpacing();
   double get _now => _clock.elapsedMilliseconds / 1000;
   CatalogMap get _automationConfig => catalogMap(
     _catalog?.data['automation'] ??
@@ -293,9 +321,17 @@ final class DesktopProxy {
   // Saved with a connection under the Kill switch setting: the start after
   // this app is killed, or quits for an update, can look nothing up.
   Map<String, List<String>> _tunnelNames = {};
+  // [explicitImport]: the warning came from the user's add or import, which
+  // its approval finishes (D-6); a missing last success does not say so.
   final Map<
     String,
-    ({String id, String format, List<String> chain, DateTime expires})
+    ({
+      String id,
+      String format,
+      List<String> chain,
+      DateTime expires,
+      bool explicitImport,
+    })
   >
   _challenges = {};
   Future<void> _links = Future<void>.value();
@@ -493,7 +529,11 @@ final class DesktopProxy {
           );
           await _save({'version': 1, 'committed': _catalog!.data});
         }
-        await _retireAssets();
+        // A catalog from before the core named geofile originals gets them,
+        // so the Routing page reads the lists without a new download.
+        if (await _retireAssets() case final root?
+            when _catalog!.backfillOriginals(root, Platform.pathSeparator))
+          await _save({'version': 1, 'committed': _catalog!.data});
         _automation = DesktopAutomation(
           switch (_catalog!.data['automationEpisode']) {
             final Map episode => catalogMap(episode),
@@ -599,22 +639,29 @@ final class DesktopProxy {
     return reset;
   }
 
-  Future<void> _retireAssets() async {
+  /// Removes asset revisions no route uses; the asset folder, or null when
+  /// the core did not answer.
+  Future<String?> _retireAssets() async {
     if (!(Platform.isWindows || Platform.isLinux) ||
         _storageLost ||
         _disposed ||
         _catalog == null)
-      return;
+      return null;
     try {
-      await _native('retireRoutingAssets', {
+      final result = await _native('retireRoutingAssets', {
         'keep': _catalog!.routes
             .map((route) => route['assetRevision'])
             .whereType<String>()
             .toSet()
             .toList(),
       });
+      return switch (result['root']) {
+        final String root when root.isNotEmpty => root,
+        _ => null,
+      };
     } on Object {
       /* Retry reclamation at the next publication or relaunch. */
+      return null;
     }
   }
 
@@ -638,7 +685,10 @@ final class DesktopProxy {
   // Each server with what it compiles from besides its own config: the route
   // and settings it shares with other servers. A server that is not compiled
   // has neither; `error` is a per-app server that is gone, which fails the
-  // connect, not every catalog change.
+  // connect, not every catalog change. [checking]: the inputs that tell
+  // whether the compiler refuses a server (N-7): hidden servers too, and
+  // where a per-app server is gone, the context without per-app routing,
+  // which still refuses a server's own config.
   static Iterable<
     ({
       CatalogMap node,
@@ -647,7 +697,7 @@ final class DesktopProxy {
       String? error,
     })
   >
-  _compileInputs(DesktopCatalog catalog) sync* {
+  _compileInputs(DesktopCatalog catalog, {bool checking = false}) sync* {
     final settings = catalog.settings, assignments = catalog.assignments;
     final routes = {for (final route in catalog.routes) route['id']: route};
     final contexts = <String, ({CatalogMap? context, String? error})>{};
@@ -659,7 +709,10 @@ final class DesktopProxy {
       late final assetRevision = routing?['enabled'] == true
           ? routing!['assetRevision']
           : null;
-      for (final node in catalogList(source['nodes'])) {
+      for (final node in [
+        ...catalogList(source['nodes']),
+        if (checking) ...catalogList(source['hiddenNodes'] ?? const []),
+      ]) {
         final preference = node['ipPreference'] as String?;
         final shared = node['format'] != 'xrayProfile'
             ? (context: null, error: null)
@@ -675,6 +728,19 @@ final class DesktopProxy {
                   );
                 } on PlatformException catch (error) {
                   if (error.code != 'per_app_target_missing') rethrow;
+                  if (checking) {
+                    return (
+                      context: _compileContext(
+                        catalog,
+                        routing,
+                        _preferring(
+                          settings,
+                          preference,
+                        ).copyWith(perAppMode: 'off'),
+                      ),
+                      error: null,
+                    );
+                  }
                   return (context: null, error: error.code);
                 }
               }();
@@ -726,7 +792,8 @@ final class DesktopProxy {
     ),
   );
 
-  // The servers among [nodeIds] that the compiler refuses.
+  // The servers among [nodeIds] that the compiler refuses, hidden ones and
+  // those whose per-app server is gone included (see _compileInputs).
   static Future<Set<String>> _refusedOff(
     String path,
     CatalogMap data,
@@ -734,7 +801,10 @@ final class DesktopProxy {
   ) => Isolate.run(
     () => _withDomain(path, (request) {
       final refused = <String>{};
-      for (final input in _compileInputs(_workerCatalog(data, request))) {
+      for (final input in _compileInputs(
+        _workerCatalog(data, request),
+        checking: true,
+      )) {
         if (input.context == null || !nodeIds.contains(input.node['id']))
           continue;
         try {
@@ -755,7 +825,28 @@ final class DesktopProxy {
   ) => Isolate.run(
     () => _withDomain(path, (request) {
       final catalog = _workerCatalog(data, request);
-      return _compileWith(request, catalog, catalog.node(nodeId));
+      return _compileWith(request, catalog, catalog.node(nodeId))['configUtf8']!
+          as String;
+    }),
+  );
+
+  // The config of a tunnel whose core may move to [backups] by itself, and
+  // under "failover" what the compiler made of them (corePlan reads it).
+  static Future<CatalogMap> _compileTunnelOff(
+    String path,
+    CatalogMap data,
+    String nodeId,
+    List<String> backups,
+  ) => Isolate.run(
+    () => _withDomain(path, (request) {
+      final catalog = _workerCatalog(data, request);
+      final reply = _compileWith(
+        request,
+        catalog,
+        catalog.node(nodeId),
+        backups: backups,
+      );
+      return {'configUtf8': reply['configUtf8'], 'failover': reply['failover']};
     }),
   );
 
@@ -797,12 +888,8 @@ final class DesktopProxy {
       });
     } on PerAppTargetChained {
       throw desktopError('per_app_target_chained');
-    } on Object {
-      throw desktopError(
-        operation == 'compileProfile'
-            ? 'unsupported_profile'
-            : 'invalid_routing',
-      );
+    } on Object catch (error) {
+      throw desktopError(domainFailureCode(operation, error));
     }
   }
 
@@ -821,40 +908,47 @@ final class DesktopProxy {
           profilePreferredIP: preference,
         );
 
-  static String _compileWith(
+  // The compiler's whole reply. [backups] stand behind the server, each as
+  // the tunnel its own start would compile (DesktopAutomation.coreCandidates);
+  // only a tunnel's config has them.
+  static CatalogMap _compileWith(
     DomainRequest request,
     DesktopCatalog catalog,
-    CatalogMap node,
-  ) {
+    CatalogMap node, {
+    List<String> backups = const [],
+  }) {
     final source = catalog.sources.firstWhere(
       (source) =>
           catalogList(source['nodes']).any((item) => item['id'] == node['id']),
     );
     final routeID = catalog.assignments[source['id']];
-    return _compileIn(
+    return _compileReply(
       request,
       _compileContext(
         catalog,
         routeID == null ? null : catalog.route(routeID as String),
         _nodeSettings(catalog, node),
+        failoverCandidates: DesktopAutomation.coreCandidates(catalog, backups),
       ),
       node,
     );
   }
 
+  static String _compileIn(
+    DomainRequest request,
+    CatalogMap context,
+    CatalogMap node,
+  ) => _compileReply(request, context, node)['configUtf8']! as String;
+
   // The compiler turns on the counters the tunnel reads. It refuses a chained
   // per-app server without naming its rules, so they are named here.
-  static String _compileIn(
+  static CatalogMap _compileReply(
     DomainRequest request,
     CatalogMap context,
     CatalogMap node,
   ) {
     try {
-      return request('compileProfile', {
-            ...context,
-            'profile': node['config'],
-          })['configUtf8']!
-          as String;
+      return request('compileProfile', {...context, 'profile': node['config']});
     } on PlatformException catch (error) {
       if (error.code != 'per_app_target_chained') rethrow;
       throw desktopError(
@@ -870,8 +964,9 @@ final class DesktopProxy {
   static CatalogMap _compileContext(
     DesktopCatalog catalog,
     CatalogMap? routing,
-    TunnelSettings nodeSettings,
-  ) {
+    TunnelSettings nodeSettings, {
+    List<CatalogMap> failoverCandidates = const [],
+  }) {
     final settings = nodeSettings.listeners;
     return {
       'routes': routing?['enabled'] == true ? routing!['routeModel'] : null,
@@ -900,6 +995,8 @@ final class DesktopProxy {
         'perAppMode': settings.perAppMode,
         'perAppProcesses': settings.perAppProcesses,
         'perAppTargets': catalog.perAppTargets(settings),
+        if (failoverCandidates.isNotEmpty)
+          'failoverCandidates': failoverCandidates,
       },
     };
   }
@@ -1032,6 +1129,30 @@ final class DesktopProxy {
     _domain = null;
   }
 }
+
+/// The code a failed shared-code [operation] surfaces as. A feed whose every
+/// server the compiler refused fails like one refused server; any other failed
+/// merge is a request this app built wrong (duplicate IDs, say), which must not
+/// read as the provider's answer and wait its interval (review #18).
+String domainFailureCode(String operation, Object error) => switch (operation) {
+  'compileProfile' => 'unsupported_profile',
+  'subscriptionMerge' =>
+    error is ElarniDomainFailure && error.refusedInput
+        ? 'unsupported_profile'
+        : 'invalid_profile',
+  'subscriptionSchedule' => 'invalid_profile',
+  _ => 'invalid_routing',
+};
+
+// A config ready for a core: of [server], with [backups] behind it, and for a
+// tunnel whose core changes servers by itself what it is asked to do so by
+// (DesktopAutomation.corePlan).
+typedef _Prepared = ({
+  String config,
+  String server,
+  List<String> backups,
+  ({CatalogMap spec, Map<String, String> nodes})? failover,
+});
 
 final class _Compiled {
   _Compiled(this.digest, this.pass);

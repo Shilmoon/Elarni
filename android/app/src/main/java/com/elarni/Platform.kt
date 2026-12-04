@@ -69,6 +69,9 @@ class ElarniApplication : Application() {
         notifications.createNotificationChannel(NotificationChannel(CONNECTION_CHANNEL, tr(R.string.vpn_connection), NotificationManager.IMPORTANCE_LOW))
         notifications.createNotificationChannel(NotificationChannel(REVIEW_CHANNEL, tr(R.string.subscription_updates), NotificationManager.IMPORTANCE_DEFAULT))
         NativeBindings.startCore { LibXray.setAndroidSocketController(socketController) }  // the first Go call
+        // The ShadowQUIC client's own socket to its server is protected through a socket of the core here: with
+        // the app itself in the VPN (an allowed-apps list none of whose apps is installed) it would loop otherwise.
+        LibXray.setAndroidProtectDirectory(java.io.File(noBackupFilesDir, "shadowquic").path)
         // A single callback delegates to the current owner. Shared-UID apps necessarily share a rule. The core gets the
         // UID the rules name, so an app's second copy and its SDK sandbox follow the app's rule and carry its name.
         LibXray.registerProcessFinder(ProcessFinder { network, source, sourcePort, destination, destinationPort ->
@@ -82,25 +85,87 @@ class ElarniApplication : Application() {
         repository = Repository(this)
         publishShortcuts()
         val connectivity = getSystemService(ConnectivityManager::class.java)
-        fun changed() {
-            repository.scope.launch { repository.networkChanged() }
+        // The callbacks' state without its repeats; they come on one thread, and the passes they start read it on others.
+        val watch = repository.watch
+        /** A physical network came, went or changed ([left] the one that went, [link] the one whose addresses or routes
+         *  changed). Whether the core's sockets' path changed ([NetworkWatch.changed]) is decided here, as the callback accepts
+         *  the change, which advances the path generation before anything waits: a check or a restart the repository runs
+         *  meanwhile then knows it was measured or decided on the old path. The core is told, outside the repository's lock,
+         *  and then the repository reads the path. */
+        fun changed(left: Network? = null, link: Network? = null) {
+            val engine = repository.engine
+            val physical = engine.physical()
+            val change = synchronized(watch) { watch.changedDetails(left?.networkHandle, link?.networkHandle, engine.network?.networkHandle, physical?.networkHandle, engine.service?.selfOnly == true) }
+            repository.scope.launch {
+                if (change.moved) repository.engine.resolverNetworkChanged()
+                if (change.activePathChanged) Native.cancelOperations("Fetch")
+                if (change.moved) LibXray.socketPathChanged()
+                repository.networkChanged()
+            }
         }
-        // The default network moved or went: new sockets already leave through the new one. The core's pooled
-        // connections move as well, and downloads still on the old path stop, rather than hold the repository
-        // lock until they time out; server checks keep running, as a cancelled one would count as a failure.
+        // The default network moved or went, which its callback published already ([NetworkWatch.defaultAvailable]): new
+        // sockets already leave through the new one. The core's resolver switches to the new network at once (outside the
+        // repository's and runtime locks), its pooled connections move as well, and downloads still on the old path stop,
+        // rather than hold the repository lock until they time out; server checks keep running, as a cancelled one would
+        // count as a failure.
         fun moved() {
-            repository.scope.launch { Native.cancelOperations("Fetch"); LibXray.socketPathChanged(); repository.networkChanged() }
+            repository.scope.launch {
+                repository.engine.resolverNetworkChanged()
+                Native.cancelOperations("Fetch")
+                LibXray.socketPathChanged()
+                repository.networkChanged()
+            }
         }
-        // Membership needs only these two capabilities, which the request requires, and a new default network
-        // arrives as onAvailable, so capability updates such as signal strength need no pass.
-        connectivity.registerNetworkCallback(NetworkRequest.Builder().addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET).addCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN).build(), object : ConnectivityManager.NetworkCallback() {
-            override fun onAvailable(network: Network) = changed()
-            override fun onLost(network: Network) = changed()
-        })
+        // Registering replays each network's state, and capability updates such as signal strength change nothing read here:
+        // the watch passes on only what changed. The physical network the app would choose ranks networks by validation and
+        // transport ([Engine.physical]); the core's sockets follow the default network's addresses and routes.
+        fun capabilitySignature(capabilities: NetworkCapabilities) = listOf(NetworkCapabilities.TRANSPORT_ETHERNET, NetworkCapabilities.TRANSPORT_WIFI, NetworkCapabilities.TRANSPORT_CELLULAR)
+            .filter(capabilities::hasTransport).joinToString(",") + ":" + capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
+        // The interface, 464XLAT state, routable address families and routes (with gateways). Individual addresses are left
+        // out so IPv6 temporary (privacy) address rotations do not trigger spurious path moves while existing sockets work.
+        fun linkSignature(properties: LinkProperties) = NetworkMove.linkSignature(
+            properties.interfaceName,
+            NetworkMove.translates(properties.nat64Prefix != null, NetworkMove.clat(properties.interfaceName)),
+            properties.linkAddresses.map { it.address },
+            properties.routes.map { "${it.destination}>${it.gateway?.hostAddress}@${it.`interface`}:${it.type}" })
+        val physicalRequest = NetworkRequest.Builder().addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET).addCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN).build()
+        val networkHandler = android.os.Handler(android.os.HandlerThread("elarni-network").apply { start() }.looper)
+        connectivity.registerNetworkCallback(physicalRequest, object : ConnectivityManager.NetworkCallback() {
+            override fun onAvailable(network: Network) { if (synchronized(watch) { watch.available(network.networkHandle) }) changed() }
+            override fun onCapabilitiesChanged(network: Network, capabilities: NetworkCapabilities) {
+                if (synchronized(watch) { watch.capabilities(network.networkHandle, capabilitySignature(capabilities)) }) changed()
+            }
+            override fun onLinkPropertiesChanged(network: Network, properties: LinkProperties) {
+                val dns = dnsSignature(properties.dnsServers, properties.isPrivateDnsActive, properties.privateDnsServerName)
+                val (path, resolver) = synchronized(watch) { watch.link(network.networkHandle, linkSignature(properties)) to watch.dns(network.networkHandle, dns) }
+                // DNS changed (or the followed network delivered its first link properties after a move): the core's
+                // resolver takes the network's new servers, or the bootstrap server alone once Private DNS is on, right
+                // away, outside the repository's and runtime locks ([Engine.resolverLinkChanged]). Only DNS changed:
+                // the path stays, and the repository's pass updates Home's Private DNS notice.
+                if (resolver || repository.engine.followsResolver(network)) repository.scope.launch {
+                    val updated = repository.engine.resolverLinkChanged(network)
+                    if (!path && (resolver || updated)) repository.networkChanged()
+                }
+                if (path) changed(link = network)
+            }
+            override fun onLost(network: Network) { if (synchronized(watch) { watch.lost(network.networkHandle) }) changed(left = network) }
+        }, networkHandler)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            // Tracks Android's own best-matching non-VPN internet network (respecting explicit user choices
+            // such as staying on an unvalidated Wi-Fi) while our VPN shadows registerDefaultNetworkCallback.
+            connectivity.registerBestMatchingNetworkCallback(physicalRequest, object : ConnectivityManager.NetworkCallback() {
+                override fun onAvailable(network: Network) { repository.engine.updateBestPhysical(network); changed() }
+                override fun onLost(network: Network) { repository.engine.clearBestPhysical(network); changed() }
+            }, networkHandler)
+        }
         connectivity.registerDefaultNetworkCallback(object : ConnectivityManager.NetworkCallback() {
-            override fun onAvailable(network: Network) = moved()
-            override fun onLost(network: Network) = moved()
-        })
+            // Each onAvailable is followed at once by the network's capabilities, which tell this app's own VPN apart.
+            override fun onCapabilitiesChanged(network: Network, capabilities: NetworkCapabilities) {
+                val ownVpn = capabilities.hasTransport(NetworkCapabilities.TRANSPORT_VPN) && capabilities.ownerUid == android.os.Process.myUid()
+                if (synchronized(watch) { watch.defaultAvailable(network.networkHandle, ownVpn) }) moved()
+            }
+            override fun onLost(network: Network) { if (synchronized(watch) { watch.defaultLost(network.networkHandle) }) moved() }
+        }, networkHandler)
         changed()
     }
     fun openApp(): PendingIntent = PendingIntent.getActivity(this, 0, Intent(this, MainActivity::class.java), PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
@@ -168,7 +233,9 @@ class ElarniVpnService : VpnService() {
     private val app get() = application as ElarniApplication
     private var descriptor: ParcelFileDescriptor? = null
     private var previousDescriptor: ParcelFileDescriptor? = null
-    private var tunnelInterface: String? = null
+    @Volatile private var tunnelInterface: String? = null
+    /** Whether a TUN interface is currently established. */
+    val tunnelOpen: Boolean get() = tunnelInterface != null
     val holdsTunnel get() = descriptor != null
     private val connectivity get() = getSystemService(ConnectivityManager::class.java)
     private val tunnelNetworks = mutableMapOf<Network, String?>()
@@ -180,6 +247,7 @@ class ElarniVpnService : VpnService() {
         override fun onLost(network: Network) { synchronized(tunnelNetworks) { tunnelNetworks.remove(network) } }
     }
     private var monitor: Job? = null
+    private var trafficMonitor: Job? = null
     @Volatile private var finishing = false
     @Volatile private var latestStartId = 0
     private var foregroundStarted = false
@@ -231,6 +299,13 @@ class ElarniVpnService : VpnService() {
                 if (++ticks % 15 == 0) app.repository.maintenance()
             }
         }
+        // Runs independently of [monitor]: when [tick] itself holds the repository lock for a recovery
+        // round (up to a minute), [monitor] awaits [tick] and cannot reach a lock-free fallback.
+        if (trafficMonitor == null) trafficMonitor = app.repository.scope.launch {
+            while (isActive) {
+                delay(2000); app.repository.trafficTick()
+            }
+        }
         return START_STICKY
     }
     fun foreground(vpn: Boolean) {
@@ -251,9 +326,13 @@ class ElarniVpnService : VpnService() {
      *  inside its own VPN, so the tunnel is not kept without a core ([Engine.stop]) and ping does not measure it. */
     @Volatile var selfOnly = false
         private set
+    /** Whether the currently established tunnel kept discovery multicast inside the VPN. */
+    @Volatile var keepDiscovery = false
+        private set
     /** Android's Block connections without VPN, read wherever the app needs it. A test replaces the reading: it cannot
      *  switch the setting. Written by the test's thread and read on the repository's. */
     @Volatile var readLockdown: () -> Boolean = { isLockdownEnabled }
+    private data class BuiltTunnel(val descriptor: ParcelFileDescriptor, val selfOnly: Boolean, val keepDiscovery: Boolean)
     fun establishTunnel(settings: JSONObject): Int {
         if (prepare(this) != null) throw AppFailure("vpn_consent_required")
         fun interfaceNames() = java.net.NetworkInterface.getNetworkInterfaces().asSequence().map { it.name }.toSet()
@@ -265,21 +344,22 @@ class ElarniVpnService : VpnService() {
         // lists that leave none out: the tunnel lockdown takes keeps the local discovery route.
         if (apps != null && readLockdown()) {
             apps = null; interfaces = interfaceNames()
-            val split = replacement.first
+            val split = replacement.descriptor
             replacement = try { tunnel(settings, null) } finally { runCatching { split.close() } }
         }
         // A failed start can keep its interface; only the newest predecessor is still needed.
         previousDescriptor?.let { runCatching { it.close() } }
         previousDescriptor = descriptor
-        descriptor = replacement.first; selfOnly = replacement.second
+        descriptor = replacement.descriptor; selfOnly = replacement.selfOnly; keepDiscovery = replacement.keepDiscovery
         splitsApps = Catalog.keepsAppsOut(apps); splitDropped = Catalog.keepsAppsOut(lists) && apps == null
         tunnelInterface = java.net.NetworkInterface.getNetworkInterfaces().asSequence().firstOrNull {
             it.name !in interfaces && it.inetAddresses.asSequence().any { address -> address.hostAddress == "198.51.100.253" }
         }?.name ?: throw AppFailure("vpn_network_unavailable")
+        app.repository.syncTunnelState(tunnelOpen = true, keepDiscovery = keepDiscovery, lockdown = Build.VERSION.SDK_INT >= 29 && readLockdown())
         return descriptor!!.fd
     }
-    /** The tunnel for [apps] ([Catalog.tunnelApps]), and whether this app alone enters it ([selfOnly]). */
-    private fun tunnel(settings: JSONObject, apps: Pair<Boolean, List<String>>?): Pair<ParcelFileDescriptor, Boolean> {
+    /** The tunnel for [apps] ([Catalog.tunnelApps]), whether this app alone enters it ([selfOnly]), and whether it kept discovery ([keepDiscovery]). */
+    private fun tunnel(settings: JSONObject, apps: Pair<Boolean, List<String>>?): BuiltTunnel {
         val builder = Builder().setSession("Elarni").setMtu(MTU).setMetered(false)
             .addAddress("198.51.100.253", 30).addAddress("fdfe:dcba:9876::1", 126)
             // Not a public resolver: automatic Private DNS would upgrade it to DNS-over-TLS, which skips the port-53 DNS route.
@@ -298,8 +378,9 @@ class ElarniVpnService : VpnService() {
             builder.addDisallowedApplication(packageName)
             names.forEach { runCatching { builder.addDisallowedApplication(it) } }
         }
-        Cidr.routes(settings, keepDiscovery = Build.VERSION.SDK_INT >= 29 && readLockdown()).forEach { builder.addRoute(it.inet(), it.bits) }
-        return (builder.establish() ?: throw AppFailure("vpn_consent_required")) to alone
+        val discovery = Build.VERSION.SDK_INT >= 29 && readLockdown()
+        Cidr.routes(settings, keepDiscovery = discovery).forEach { builder.addRoute(it.inet(), it.bits) }
+        return BuiltTunnel(builder.establish() ?: throw AppFailure("vpn_consent_required"), alone, discovery)
     }
     fun awaitTunnelReady(valid: () -> Unit) {
         val deadline = android.os.SystemClock.elapsedRealtime() + 5000
@@ -318,7 +399,8 @@ class ElarniVpnService : VpnService() {
     fun closeTunnel() {
         val previousInterface = tunnelInterface
         runCatching { previousDescriptor?.close() }; previousDescriptor = null
-        runCatching { descriptor?.close() }; descriptor = null; tunnelInterface = null; splitsApps = false; splitDropped = false; selfOnly = false
+        runCatching { descriptor?.close() }; descriptor = null; tunnelInterface = null; splitsApps = false; splitDropped = false; selfOnly = false; keepDiscovery = false
+        app.repository.syncTunnelState(tunnelOpen = false, keepDiscovery = false, lockdown = Build.VERSION.SDK_INT >= 29 && readLockdown())
         if (previousInterface != null) {
             // Do not publish disconnected while Android is still removing this
             // network's UID routes. A following Connect can otherwise race it.
@@ -346,6 +428,7 @@ class ElarniVpnService : VpnService() {
     override fun onRevoke() { app.repository.scope.launch { app.repository.serviceGone(this@ElarniVpnService, true); finish() } }
     override fun onDestroy() {
         monitor?.cancel(); monitor = null
+        trafficMonitor?.cancel(); trafficMonitor = null
         unregisterReceiver(screen); unregisterReceiver(packages)
         app.watchService(false)
         app.repository.scope.launch {

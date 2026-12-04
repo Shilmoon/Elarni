@@ -3,6 +3,53 @@ import 'package:elarni/desktop_automation.dart';
 import 'package:elarni/desktop_catalog.dart';
 
 void main() {
+  test('probe starts toward one endpoint are half a second apart', () {
+    final spacing = ProbeSpacing();
+    // A replacement that failed at once is followed by the next backup on
+    // its server no sooner than 500 ms after its start.
+    expect(spacing.earliestStart({'hop.example', 'sni-1'}, 1000), 1000);
+    spacing.started({'hop.example', 'sni-1'}, 1000);
+    expect(spacing.earliestStart({'hop.example', 'sni-2'}, 1100), 1500);
+    expect(spacing.earliestStart({'other.example'}, 1100), 1100);
+    // The selected server's check holds its endpoint for a candidate too.
+    spacing.started({'selected.example'}, 1200);
+    expect(spacing.earliestStart({'selected.example', 'sni-3'}, 1300), 1700);
+    expect(spacing.earliestStart({'hop.example'}, 1500), 1500);
+    spacing.started({'hop.example'}, 1500);
+    expect(spacing.earliestStart({'hop.example'}, 1999), 2000);
+  });
+
+  test('a round cut short starts the next one at its first unmeasured server', () {
+    final policy = DesktopAutomation({});
+    final nodes = [for (var i = 0; i < 12; i++) 'n$i'];
+    expect(policy.round(nodes, 'n0', 0), ['n0', for (var i = 1; i < 10; i++) 'n$i']);
+    // The deadline left n4 and the servers after it unmeasured.
+    policy.roundStopped('n4');
+    expect(policy.round(nodes, 'n0', 0), [
+      'n0',
+      for (var i = 4; i < 12; i++) 'n$i',
+      'n1',
+    ]);
+    // A round that measured everything moves past it, as before.
+    expect(policy.round(nodes, 'n0', 0).skip(1).first, 'n2');
+  });
+
+  test(
+    'a sampled probe keeps the timeout for its warm-up and each sample, and starts only when it fits',
+    () {
+      // One probe of a lowest-latency round times three samples after a
+      // warm-up; three probes used to give each request its own timeout.
+      expect(DesktopAutomation.roundSamples, 3);
+      expect(DesktopAutomation.probeSeconds(5, 0), 5);
+      expect(DesktopAutomation.probeSeconds(5, 3), 20);
+      expect(DesktopAutomation.probeSeconds(2, 3), 8);
+      expect(DesktopAutomation.sampledProbeFits(40, 60, 5), true);
+      expect(DesktopAutomation.sampledProbeFits(40.5, 60, 5), false);
+      // Five seconds left fit a single probe, never a sampled one.
+      expect(DesktopAutomation.sampledProbeFits(55, 60, 5), false);
+    },
+  );
+
   test(
     'unattended retry waits past the SNI freeze, longer each time, and honors manual stop',
     () {
@@ -312,6 +359,34 @@ void main() {
       expect(policy.healthAt, 900);
     },
   );
+
+  // The core's own check of a server goes out through that server; the app's
+  // comes in through the tunnel. Checks that keep failing while the core finds
+  // its servers alive would otherwise never be repaired.
+  test('a failed check is left to a core that changes servers for a minute', () {
+    final policy = DesktopAutomation({})..intent = true;
+    policy.pathChanged('ethernet', true, 0);
+    policy.healthy(0);
+    var now = 100.0, left = 0;
+    while (policy.leftToCore(now)) {
+      expect(policy.status, 'healthFailure');
+      expect(policy.healthAt, now + DesktopAutomation.recheckSeconds);
+      left++;
+      now = policy.healthAt! + 5;
+    }
+    expect(now - 100, inInclusiveRange(60, 75));
+    expect(left, 4);
+    // The check that is this controller's again fails over at once.
+    expect(policy.checkFailed(now, retrying: true), true);
+    // A pass, and a move of the core the selection followed, start the wait over.
+    policy.healthy(now);
+    expect(policy.leftToCore(now + 30), true);
+    expect(policy.leftToCore(now + 80), true);
+    policy.invalidate();
+    expect(policy.leftToCore(now + 95), true);
+    expect(policy.leftToCore(now + 150), true);
+    expect(policy.leftToCore(now + 155), false);
+  });
 
   // Three failed checks in a row fail over. They were 30 s apart, so failover
   // began up to 120 s after the server died.

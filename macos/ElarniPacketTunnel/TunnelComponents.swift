@@ -11,12 +11,15 @@ protocol XrayCore: AnyObject, Sendable {
   ) async throws -> PreparedXray
   func start(_ prepared: PreparedXray, attempt: ProviderBoundaryAttempt) async throws
   func stop() async throws
-  func isRunning() async -> Bool
+  func runningState() async -> CoreRunningState
   func metrics() async -> [String: UInt64]
   // A request through the running core's routing, the way app traffic goes.
   func passesTraffic(url: String, timeout: Int) async -> Bool
   /// A transfer check through the running core: "ok", "stalled" or "inconclusive" (see `ProviderTransferCheck`).
   func transfer(url: String, timeout: Int, idleMs: Int?) async -> String
+  /// Where the running core's selector stands, by server; nil for a core that has one server or
+  /// could not take the others.
+  func failover() async -> ProviderFailoverStatus?
   /// Tells the running core its network moved, so it checks pooled connections and dials new ones on the
   /// current path. False when the core cannot take the signal.
   func socketPathChanged() async -> Bool
@@ -28,12 +31,195 @@ protocol XrayCore: AnyObject, Sendable {
   #endif
 }
 
+enum CoreRunningState: Equatable, Sendable {
+  case running
+  case stopped
+  case unknown
+}
+
+extension XrayCore {
+  func isRunning() async -> Bool { await runningState() == .running }
+}
+
+/// What the provider's monitor does with a core that no longer reports itself running. The running generation
+/// enters the failure state first, in one step, which keeps the routes and the packets until recovery or Stop; a
+/// generation that a switch or Stop has taken over is left alone, as its core is theirs. Then the core is stopped
+/// when it actually reported itself stopped (not when the state query itself failed): one whose TUN stopped
+/// reading says it no longer runs while it still serves its proxy listeners and the connections it has. Stopping
+/// one that ended changes nothing, and a stop that fails leaves the failure shown.
+/// A switch admitted during the stop begins in the failure, so one that fails before it commits restores the
+/// failure, not "connected" over the stopped core; one that commits waits for the monitor before it stops or starts
+/// a core, so this stop never meets the next core. When a switch won first, `.keepMonitoring` tells the monitor
+/// to keep polling: a committed switch cancels and joins it, while one that fails before commit restores
+/// `.running` so the next poll claims and stops the unhealthy core.
+enum ProviderCoreLoss {
+  enum Outcome: Equatable, Sendable {
+    case protected
+    case keepMonitoring
+    case done
+  }
+
+  static func protect(core: XrayCore, lifecycle: ProviderLifecycleCoordinator,
+                      generation: ProviderLifecycleGeneration,
+                      stopCore: Bool = true) async -> Outcome {
+    if lifecycle.protectFailure(generation) {
+      if stopCore { try? await core.stop() }
+      return .protected
+    }
+    return !Task.isCancelled && lifecycle.isActive(generation) ? .keepMonitoring : .done
+  }
+
+  /// One non-sleeping monitor pass for core health. Returns `true` when the monitor loop should keep
+  /// polling, and `false` when it should exit. `onProtected` runs only when this pass claims
+  /// `.protectedFailure` for `generation`. Only an explicit `.stopped` answer stops the core; a
+  /// failed state query (`.unknown`) still enters `.protectedFailure` without tearing down a core
+  /// that may still be serving.
+  static func checkPass(
+    core: XrayCore,
+    lifecycle: ProviderLifecycleCoordinator,
+    generation: ProviderLifecycleGeneration,
+    onProtected: () -> Void
+  ) async -> Bool {
+    let state = await core.runningState()
+    guard state != .running else { return true }
+    guard !Task.isCancelled, lifecycle.isActive(generation) else { return false }
+    switch await protect(core: core, lifecycle: lifecycle, generation: generation, stopCore: state == .stopped) {
+    case .protected:
+      onProtected()
+      return false
+    case .keepMonitoring:
+      return true
+    case .done:
+      return false
+    }
+  }
+}
+
 struct PreparedXray: Sendable {
   let config: String
   let addresses: [String]
   let memoryLimitBytes: Int
   /// Digest of everything that produced `config`; equal digests mean an equal configuration.
   var source: Data? = nil
+  /// What the core that runs `config` changes servers by; nil when it has one server.
+  var failover: PreparedFailover? = nil
+}
+
+/// What a core is asked to change servers by itself with (libXray's FailoverSpec), and the server
+/// each outbound it names is: an outbound's name is the tunnel's own, a server is a keychain entry.
+struct PreparedFailover: Sendable, Equatable {
+  let balancer: String
+  /// The servers' outbounds in the order they are tried; the first is the plan's own.
+  private(set) var members: [String]
+  let targets: [String]
+  let transfers: [String]
+  let servers: [String: String]
+
+  /// `compiled` is compileProfile's "failover" for the servers it was given (`candidates`, each under its own rules,
+  /// and `backups` under the tunnel's own: a member names its place in its list), `order` the order the plan tries
+  /// them in, and `config` that
+  /// configuration once its addresses are resolved, where a server that has none is a closed
+  /// outbound. Nil when there is nothing to move to, or no page to tell a server that answers by.
+  init?(compiled: Any?, config: [String: Any], selected: String, backups: [String], candidates: [String] = [], order: [String] = [],
+        targets: [String], transfers: [String]) {
+    guard let compiled = compiled as? [String: Any], let balancer = compiled["balancer"] as? String,
+          let named = compiled["members"] as? [[String: Any]],
+          let outbounds = config["outbounds"] as? [[String: Any]],
+          let balancers = (config["routing"] as? [String: Any])?["balancers"] as? [[String: Any]],
+          balancers.contains(where: { $0["tag"] as? String == balancer }) else { return nil }
+    let open = Set(outbounds.filter { $0["protocol"] as? String != "blackhole" }.compactMap { $0["tag"] as? String })
+    var members: [String] = [], servers: [String: String] = [:]
+    for (index, member) in named.enumerated() {
+      guard let tag = member["tag"] as? String else { return nil }
+      if index == 0 {
+        // The plan's own server; the tunnel does not start without it.
+        guard open.contains(tag) else { return nil }
+        servers[tag] = selected
+      } else if let server = Self.server(member, backups: backups, candidates: candidates), open.contains(tag), servers[tag] == nil {
+        servers[tag] = server
+      } else { continue }
+      members.append(tag)
+    }
+    // The compiler names the backups under the tunnel's rules before the others; the core tries them in the plan's order.
+    if !order.isEmpty {
+      let place = Dictionary(order.enumerated().map { ($1, $0) }, uniquingKeysWith: { first, _ in first })
+      let rest = members.dropFirst().enumerated().sorted { one, other in
+        let a = servers[one.element].flatMap { place[$0] } ?? Int.max, b = servers[other.element].flatMap { place[$0] } ?? Int.max
+        return a == b ? one.offset < other.offset : a < b
+      }
+      members = Array(members.prefix(1)) + rest.map(\.element)
+    }
+    guard members.count >= 2, !targets.isEmpty else { return nil }
+    self.balancer = balancer
+    self.members = members
+    self.targets = Array(targets.prefix(8))
+    self.transfers = Array(transfers.prefix(8))
+    self.servers = servers
+  }
+
+  /// The server a member of the compile's "failover" is: its place among the `candidates` (tunnels of their own), or
+  /// among the `backups` under the tunnel's own rules.
+  private static func server(_ member: [String: Any], backups: [String], candidates: [String]) -> String? {
+    if let place = member["candidate"] as? Int { return candidates.indices.contains(place) ? candidates[place] : nil }
+    if let place = member["server"] as? Int { return backups.indices.contains(place) ? backups[place] : nil }
+    return nil
+  }
+
+  /// This request for a core that `server` has become the plan's own of, by an adoption: it starts on
+  /// that server, and tries the others in the order they had.
+  func starting(on server: String) -> PreparedFailover {
+    guard let first = members.first(where: { servers[$0] == server }), first != members[0] else { return self }
+    var next = self
+    next.members = [first] + members.filter { $0 != first }
+    return next
+  }
+
+  /// The "failover" of the core's start request.
+  var spec: [String: Any] {
+    var spec: [String: Any] = ["balancer": balancer, "members": members, "targets": targets.map { ["url": $0] }]
+    if !transfers.isEmpty { spec["transfers"] = transfers.map { ["url": $0] } }
+    return spec
+  }
+
+  /// The selector's status (libXray's FailoverStatus) by server; nil for one that names none of
+  /// this tunnel's servers as the one in use.
+  func status(_ core: [String: Any]) -> ProviderFailoverStatus? {
+    guard let active = (core["active"] as? String).flatMap({ servers[$0] }) else { return nil }
+    let members = (core["members"] as? [[String: Any]] ?? []).compactMap { member -> ProviderFailoverStatus.Member? in
+      guard let server = (member["tag"] as? String).flatMap({ servers[$0] }) else { return nil }
+      return .init(server: server, state: member["state"] as? String ?? "", reason: member["reason"] as? String)
+    }
+    return ProviderFailoverStatus(active: active, switches: (core["switches"] as? NSNumber)?.intValue ?? 0,
+      exhausted: core["exhausted"] as? Bool == true, members: members)
+  }
+}
+
+/// Where the core's selector stands, as the provider tells the app.
+struct ProviderFailoverStatus: Sendable, Equatable {
+  struct Member: Sendable, Equatable {
+    let server: String
+    /// active, standby or failed, and why it failed last (silent, dial, probe, stalled).
+    let state: String
+    let reason: String?
+  }
+  /// The keychain entry of the server in use.
+  let active: String
+  let switches: Int
+  /// No server answers: the traffic stays where it is, and the app's own recovery takes over.
+  let exhausted: Bool
+  let members: [Member]
+
+  /// No server answers and the one in use hangs its transfers: what the provider's own transfer
+  /// check, which does not run beside the selector's, reports as a confirmed stall.
+  var stalled: Bool { exhausted && members.contains { $0.server == active && $0.reason == "stalled" } }
+
+  var map: [String: Any] {
+    ["active": active, "switches": switches, "exhausted": exhausted, "members": members.map { member -> [String: Any] in
+      var map = ["server": member.server, "state": member.state]
+      if let reason = member.reason { map["reason"] = reason }
+      return map
+    }]
+  }
 }
 
 protocol PacketBridge: AnyObject, Sendable {
@@ -88,9 +274,15 @@ final class PacketFlowPump: @unchecked Sendable {
     guard let started else { return }
     // The output thread sleeps in the bridge until a packet is ready: an idle tunnel wakes once a
     // minute instead of polling. A stopped pump's thread ends at its next wake, a stopped bridge's at once.
+    // A bridge that stops under a running pump (its worker ended) fails the pump, so the owner learns
+    // of it even on an idle tunnel; a normal disconnect stops the pump first, and fail() ignores it.
     let output = Thread { [weak self] in
       var rejectedSince: TimeInterval?
-      while let self, self.isCurrent(started), let ready = self.bridge.awaitOutput(timeout: .seconds(60)) {
+      while let self, self.isCurrent(started) {
+        guard let ready = self.bridge.awaitOutput(timeout: .seconds(60)) else {
+          self.fail(PacketFlowError.bridgeStopped, generation: started)
+          return
+        }
         // A thread's own pool drains only when the thread ends; without one per wake every written NEPacket stays alive.
         if ready { autoreleasepool { self.drainOutput(generation: started, rejectedSince: &rejectedSince) } }
       }
@@ -159,7 +351,145 @@ final class PacketFlowPump: @unchecked Sendable {
   }
 }
 
-enum PacketFlowError: Error { case writeRejected }
+enum PacketFlowError: Error { case writeRejected, bridgeStopped }
+
+enum ProviderPathAction: Equatable {
+  case none
+  /// The core resets the connections the change left on a dead path and keeps those that still work (a QUIC
+  /// connection follows the new path); the refresh after it restarts the core only when its server addresses
+  /// or DNS moved.
+  case tell
+  /// The core failed its liveness checks: start it again on the same path.
+  case restart
+}
+
+/// What the extension does with its core once the network held after a change, or once the core stalled.
+struct ProviderPathCheck {
+  /// A handoff flaps for a moment; telling the core is cheap, so it hears of a change that held this long,
+  /// as on Linux and Windows.
+  static let settle = Duration.seconds(1)
+  /// After sleep, Wi-Fi may still be reconnecting while NWPath holds the pre-sleep signature.
+  static let wakeSettle = Duration.seconds(6)
+  var sleeping = false
+  /// The path left the one the core last opened its connections on, or a Mac woke from sleep.
+  var moved = false
+  var stalled = false
+  var satisfied = false
+  var running = false
+  var action: ProviderPathAction {
+    guard !sleeping, moved || stalled, satisfied, running else { return .none }
+    return stalled ? .restart : .tell
+  }
+
+  /// Pooled connections may be dead after a sleep on an unchanged path: a Mac's network sleeps with it, and an
+  /// iPhone locked this long on the same Wi-Fi kept dead ones until two liveness checks failed.
+  static let longSleep = Duration.seconds(600)
+
+  /// Whether a wake counts as a moved path, so the core checks its connections.
+  static func movedOnWake(mac: Bool, asleep: Duration?) -> Bool {
+    mac || asleep.map { $0 >= longSleep } == true
+  }
+}
+
+/// How long the provider has spent asleep since the core was last told or the last non-brief wake.
+/// ContinuousClock keeps counting while the device sleeps. Brief background wakes shorter than `briefWake`
+/// do not reset the accumulated sleep time, so a long sleep split into short pieces still reaches `longSleep`.
+struct ProviderSleepClock {
+  /// An awake gap shorter than this counts as a brief background wake inside one sleep.
+  static let briefWake = Duration.seconds(60)
+  private var started: ContinuousClock.Instant?
+  private var lastWake: ContinuousClock.Instant?
+  private var accumulated: Duration = .zero
+
+  mutating func sleep(at now: ContinuousClock.Instant) {
+    guard started == nil else { return }
+    if let lastWake, lastWake.duration(to: now) >= Self.briefWake {
+      accumulated = .zero
+    }
+    started = now
+  }
+
+  /// Cumulative sleep duration ending at this wake, or nil for a wake without a sleep before it.
+  mutating func wake(at now: ContinuousClock.Instant) -> Duration? {
+    guard let begin = started else { return nil }
+    started = nil
+    lastWake = now
+    accumulated += begin.duration(to: now)
+    return accumulated
+  }
+
+  /// Clears accumulated sleep once the core has been told about the path or restarted.
+  mutating func reset() {
+    accumulated = .zero
+    lastWake = nil
+  }
+}
+
+/// Tracks the network path the core last started or was told on against later path changes and wakes.
+struct ProviderPathTracker {
+  struct Token: Equatable {
+    let signature: String?
+    let version: UInt64
+  }
+
+  private(set) var latest: (signature: String, satisfied: Bool)?
+  private(set) var corePath: String?
+  private(set) var moved = false
+  private(set) var retries = 0
+  private var version: UInt64 = 0
+
+  var satisfied: Bool { latest?.satisfied == true }
+
+  mutating func pathChanged(signature: String, satisfied: Bool, running: Bool) {
+    let changed = latest?.signature != signature
+    latest = (signature, satisfied)
+    if corePath == nil, running { corePath = signature }
+    if changed { version &+= 1 }
+    if let corePath, signature != corePath { moved = true }
+  }
+
+  mutating func markMoved() {
+    moved = true
+    version &+= 1
+  }
+
+  /// Captures the current path right before starting a core or telling it `socketPathChanged()`.
+  func token() -> Token { Token(signature: latest?.signature, version: version) }
+
+  /// Records that the core now knows `token`; leaves `moved` set if another change arrived since.
+  mutating func noteCore(_ token: Token) {
+    corePath = token.signature
+    moved = version != token.version || latest?.signature != token.signature
+    retries = 0
+  }
+
+  /// Next backoff delay after a failed path refresh: 12, 24, 48, then 60 s.
+  mutating func nextRetryDelay() -> Duration {
+    retries = min(retries + 1, 4)
+    return .seconds(min(6 << retries, 60))
+  }
+
+  /// Wait when `beginSwitch()` returned nil: wait for a running switch instead of counting a retry.
+  func delayWhenBusy(state: ProviderLifecycleState) -> Duration? {
+    switch state {
+    case .running, .protectedFailure, .starting: ProviderPathCheck.settle
+    case .switching, .idle, .stopping, .quarantinedFailClosed: nil
+    }
+  }
+
+  /// Delay for a follow-up check after a path refresh finishes.
+  mutating func delayAfterRefresh(code: String, stalled: Bool, yielded: Bool) -> Duration? {
+    guard moved || stalled, code != "cancelled" || !yielded else { return nil }
+    if code == "unchanged" || code == "switched" { return ProviderPathCheck.settle }
+    return nextRetryDelay()
+  }
+
+  mutating func reset() {
+    corePath = nil
+    moved = false
+    retries = 0
+  }
+}
 
 // Whether the connected server passes traffic: checked once after Connect, then
 // each interval while traffic leaves. An idle tunnel is not checked, even after a

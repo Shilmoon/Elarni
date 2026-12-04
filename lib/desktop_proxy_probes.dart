@@ -49,6 +49,9 @@ extension _ProxyProbes on DesktopProxy {
     int generation, {
     DesktopCatalog? usingCatalog,
     bool automatic = false,
+    // A round's end (in [_now] seconds): a probe that no longer fits by
+    // then is not sent and fails with "deadline".
+    double? deadline,
   }) async {
     final catalog = usingCatalog ?? _catalog!;
     final protocol = args['protocol']! as String;
@@ -56,27 +59,53 @@ extension _ProxyProbes on DesktopProxy {
     if (id is! String || catalog.node(id)['format'] != 'xrayProfile')
       throw desktopError('invalid_profile');
     final timeout = args['timeout']! as int;
+    // A sampled probe's warm-up and each sample keep the timeout; the core
+    // bounds the whole probe by their sum.
+    final budget = DesktopAutomation.probeSeconds(
+      timeout,
+      args['samples'] as int? ?? 0,
+    );
+    final active =
+        _state == 'connected' &&
+        id == catalog.selected &&
+        {'proxy', 'activeProxy'}.contains(protocol);
+    void fits() {
+      if (deadline != null && _now + budget > deadline)
+        throw desktopError('deadline');
+    }
+
     if (automatic) {
       // TSPU freezes an SNI after more than 3 handshakes under ~50 ms apart.
       // A near server's probe can end sooner, so starts 50 ms apart keep any
       // 50 ms window to two even when one dial takes up to 50 ms longer than
       // the next (40 ms let two handshakes 46 ms apart through on loaded CI).
-      final wait = _lastAutomaticProbe + 50 - _clock.elapsedMilliseconds;
-      if (wait > 0) await Future<void>.delayed(Duration(milliseconds: wait));
-      _lastAutomaticProbe = _clock.elapsedMilliseconds;
+      // Starts toward one SNI or server, the selected one's checks included,
+      // are 500 ms apart.
+      final lanes = catalog.probeLanes(catalog.node(id));
+      for (;;) {
+        _checkGeneration(generation);
+        final now = _clock.elapsedMilliseconds;
+        final nextStart = max(
+          _lastAutomaticProbe + 50,
+          _probeSpacing.earliestStart(lanes, now),
+        );
+        if (nextStart <= now) {
+          fits();
+          _lastAutomaticProbe = now;
+          _probeSpacing.started(lanes, now);
+          break;
+        }
+        await Future<void>.delayed(Duration(milliseconds: nextStart - now));
+      }
     }
     final clock = Stopwatch()..start();
     Duration timeLeft() {
       _checkGeneration(generation);
-      final remaining = Duration(seconds: timeout) - clock.elapsed;
+      final remaining = Duration(seconds: budget) - clock.elapsed;
       if (remaining <= Duration.zero) throw desktopError('ping_failed');
       return remaining;
     }
 
-    final active =
-        _state == 'connected' &&
-        id == catalog.selected &&
-        {'proxy', 'activeProxy'}.contains(protocol);
     // Xray's userspace ICMP echo does not measure the remote endpoint.
     if (protocol == 'icmp' &&
         _state == 'connected' &&
@@ -89,6 +118,7 @@ extension _ProxyProbes on DesktopProxy {
     try {
       int latency;
       Object? exit, verdict, transferBytes;
+      List<int>? delays;
       if (protocol == 'tcp' || protocol == 'icmp') {
         final (:endpoint, :mapping) = await _probeTarget(catalog, id);
         if (protocol == 'tcp' && endpoint['supportsTcpProbe'] != true) {
@@ -144,6 +174,7 @@ extension _ProxyProbes on DesktopProxy {
                     ])
             key: args[key],
           if (args['trace'] == true) 'trace': true,
+          if (args['samples'] case final int samples) 'samples': samples,
           if (transfer) 'transfer': true,
         };
         // Only-listed mode sends the probe process direct, so it uses the proxy listener.
@@ -200,18 +231,24 @@ extension _ProxyProbes on DesktopProxy {
           payload['proxy'] = 'socks5://$username:$password@127.0.0.1:$port';
         }
         _checkGeneration(generation);
+        // Pacing, the port and the config took their time.
+        fits();
         // Automatic probes keep their whole timeout for the core, which ends
         // them itself; the margin only bounds a hung core.
         final response = await _native(
           'ping',
           payload,
-          timeout: automatic ? Duration(seconds: timeout + 5) : timeLeft(),
+          timeout: automatic ? Duration(seconds: budget + 5) : timeLeft(),
         );
         latency = response['delay']! as int;
         if (latency < 0) throw desktopError('ping_failed');
         exit = response['exit'];
         verdict = response['verdict'];
         transferBytes = response['transferBytes'];
+        final rawDelays = response['delays'];
+        if (rawDelays is List) {
+          delays = rawDelays.whereType<num>().map((v) => v.toInt()).toList();
+        }
         if (transfer && verdict is! String) throw desktopError('ping_failed');
       }
       _checkGeneration(generation);
@@ -226,10 +263,11 @@ extension _ProxyProbes on DesktopProxy {
         'exit': ?exit,
         'verdict': ?verdict,
         'transferBytes': ?transferBytes,
+        if (delays != null && delays.isNotEmpty) 'delays': delays,
       };
     } on Object catch (error) {
       if (error is PlatformException &&
-          error.code == 'unsupported_ping_method') {
+          {'unsupported_ping_method', 'deadline'}.contains(error.code)) {
         _checkGeneration(generation);
         rethrow;
       }
@@ -314,9 +352,11 @@ extension _ProxyProbes on DesktopProxy {
         }))['endpoints'],
       ).where((e) => e['physical'] == true).firstOrNull;
       if (endpoint == null) throw desktopError('invalid_profile');
-      final mapping = _hostMappings(config, [
-        endpoint,
-      ]).then((mappings) => mappings[endpoint['host']] as Map?);
+      final mapping = _hostMappings(
+        config,
+        [endpoint],
+        assets: DesktopProxy._runtimeAssets(catalog, nodeId: id),
+      ).then((mappings) => mappings[endpoint['host']] as Map?);
       // Whoever awaits it gets the failure; the next probe tries again.
       mapping.then((_) {}, onError: forget);
       return (endpoint: endpoint, mapping: mapping);
@@ -328,10 +368,12 @@ extension _ProxyProbes on DesktopProxy {
     return target;
   }
 
+  // An [optional] endpoint is a backup's: the tunnel starts without it.
   Future<List<InternetAddress>> _endpointAddresses(
     CatalogMap endpoint,
     TunnelSettings settings, {
     Map? mapping,
+    bool optional = false,
   }) async {
     if (mapping?['blocked'] == true) throw desktopError('connection_failed');
     final host = mapping?['alias'] as String? ?? endpoint['host']! as String;
@@ -343,7 +385,7 @@ extension _ProxyProbes on DesktopProxy {
         ? hints.map(InternetAddress.new).toList()
         : literal != null
         ? [literal]
-        : await _hostLookup(host);
+        : await _hostLookup(host, optional: optional);
     final preferred = settings.profilePreferredIP == 'inherit'
         ? settings.preferredIP
         : settings.profilePreferredIP;
@@ -379,12 +421,17 @@ extension _ProxyProbes on DesktopProxy {
     return addresses;
   }
 
-  Future<List<InternetAddress>> _hostLookup(String host) async {
+  Future<List<InternetAddress>> _hostLookup(
+    String host, {
+    bool optional = false,
+  }) async {
     if (_guardKept) {
       // A kept kill switch answers no lookup. A restart looked the name up
       // through its old tunnel first (_rememberAddresses).
       final known = _hostAddresses[host];
       if (known != null) return known;
+      // The kill switch is not lifted for a backup's name.
+      if (optional) throw desktopError('connection_failed');
       // A name that never resolved, behind a dead tunnel: this start goes
       // without the kill switch, as every restart did, or the user could not
       // switch away from a dead server.
@@ -421,20 +468,31 @@ extension _ProxyProbes on DesktopProxy {
   Future<void> _rememberAddresses(DesktopCatalog catalog) async {
     try {
       final node = catalog.node(catalog.selected!);
-      final raw = await _compile(catalog, node);
+      // With the backups the next tunnel's core may move to.
+      final config = catalogMap(
+        jsonDecode(
+          (await _compileTunnel(catalog, node, _coreBackups(catalog))).raw,
+        ),
+      );
       final endpoints = catalogList(
         (await DesktopProxy._domainOff(domainPath, 'profileEndpoints', {
-          'config': jsonDecode(raw),
+          'config': config,
         }))['endpoints'],
       ).where((e) => e['physical'] == true).toList();
-      final mappings = await _hostMappings(raw, endpoints);
+      final (:mappings, :failed) = await _endpointMappings(
+        config,
+        endpoints,
+        assets: DesktopProxy._runtimeAssets(catalog),
+        optional: (_) => true,
+      );
       await Future.wait([
         for (final endpoint in endpoints)
-          _endpointAddresses(
-            endpoint,
-            DesktopProxy._nodeSettings(catalog, node),
-            mapping: mappings[endpoint['host']] as Map?,
-          ).then<void>((_) {}, onError: (Object _) {}),
+          if (!failed.contains(endpoint['addressPath']))
+            _endpointAddresses(
+              endpoint,
+              DesktopProxy._nodeSettings(catalog, node),
+              mapping: mappings[endpoint['addressPath']],
+            ).then<void>((_) {}, onError: (Object _) {}),
         // A dead tunnel answers nothing; the restart must not wait for it.
       ]).timeout(const Duration(seconds: 3));
     } on Object {
@@ -442,7 +500,79 @@ extension _ProxyProbes on DesktopProxy {
     }
   }
 
-  Future<CatalogMap> _hostMappings(String config, List<CatalogMap> endpoints) {
+  // The tag of the outbound an endpoint of a config with [outbounds] is of.
+  static Object? _endpointOutbound(List outbounds, CatalogMap endpoint) {
+    final index = int.tryParse(
+      (endpoint['addressPath']! as String).split('/').elementAtOrNull(2) ?? '',
+    );
+    return index != null &&
+            index >= 0 &&
+            index < outbounds.length &&
+            outbounds[index] is Map
+        ? (outbounds[index] as Map)['tag']
+        : null;
+  }
+
+  // What the hosts of the DNS each of a tunnel's [endpoints] is found under
+  // say of its name, by the endpoint's address path. A server that stands in
+  // under a rule set (the "elarniRuleSets" of [config]) is found as its own
+  // tunnel finds it: by that rule set's DNS, whose hosts may give its name
+  // another address than the tunnel's own give the same name. A section whose
+  // endpoints are all [optional] (backups) is isolated: a matcher error (such
+  // as a missing geosite list) marks only those endpoints failed rather than
+  // aborting the primary's startup.
+  Future<({Map<String, Map> mappings, Set<String> failed})> _endpointMappings(
+    CatalogMap config,
+    List<CatalogMap> endpoints, {
+    CatalogMap assets = const {},
+    bool Function(CatalogMap endpoint)? optional,
+  }) async {
+    final outbounds = config['outbounds'] as List? ?? const [];
+    final sets = switch (config['elarniRuleSets']) {
+      {'sets': final List sets} => sets,
+      _ => const [],
+    };
+    // The endpoints under each DNS section.
+    final sections = <String, List<CatalogMap>>{};
+    for (final endpoint in endpoints) {
+      final tag = _endpointOutbound(outbounds, endpoint);
+      var dns = config['dns'];
+      for (final set in sets) {
+        if (set case {
+          'members': final List members,
+        } when tag != null && members.contains(tag))
+          dns = set['dns'];
+      }
+      (sections[jsonEncode({'dns': dns})] ??= []).add(endpoint);
+    }
+    final found = <String, Map>{};
+    final failed = <String>{};
+    await Future.wait([
+      for (final MapEntry(key: section, value: its) in sections.entries)
+        () async {
+          final allOptional = optional != null && its.every(optional);
+          try {
+            final mappings = await _hostMappings(section, its, assets: assets);
+            for (final endpoint in its) {
+              if (mappings[endpoint['host']] case final Map mapping)
+                found[endpoint['addressPath']! as String] = mapping;
+            }
+          } on Object {
+            if (!allOptional) rethrow;
+            for (final endpoint in its) {
+              failed.add(endpoint['addressPath']! as String);
+            }
+          }
+        }(),
+    ]);
+    return (mappings: found, failed: failed);
+  }
+
+  Future<CatalogMap> _hostMappings(
+    String config,
+    List<CatalogMap> endpoints, {
+    CatalogMap assets = const {},
+  }) {
     final hosts = endpoints
         .map((e) => e['host']! as String)
         .where((host) => InternetAddress.tryParse(host) == null)
@@ -453,6 +583,7 @@ extension _ProxyProbes on DesktopProxy {
         : _native('profileHostMappings', {
             'configJSON': config,
             'hosts': hosts,
+            ...assets,
           });
   }
 

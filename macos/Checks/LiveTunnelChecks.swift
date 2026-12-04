@@ -1,3 +1,4 @@
+import CryptoKit
 import Darwin
 import Foundation
 
@@ -20,6 +21,12 @@ struct LiveTunnelChecks {
   static func run() async throws {
     try await resolverCancellation()
     try await preparedReuse()
+    try await coreFailover()
+    try await coreFailoverUnderOwnRules()
+    try await backupOwnHosts()
+    try await backupWithDifferingProviderDNSCompilesAsRuleSet()
+    try await backupLimitPreservesUserOrderAcrossRuledAndShared()
+    try await backupDnsMatcherUsesSelectedAssetsAndIsolatesFailures()
     try require(elarni_packet_abi_version() == ELARNI_PACKET_ABI_VERSION, "packet bridge ABI")
     let hosts = try invoke("profileHostMappings", ["configJSON": "{\"dns\":{\"hosts\":{\"domain:provider.test\":\"192.0.2.8\"}}}", "hosts": ["edge.provider.test"]]) as! [String: Any]
     let host = hosts["edge.provider.test"] as? [String: Any]
@@ -71,6 +78,7 @@ struct LiveTunnelChecks {
       try packetRoundTrip(socksPort: socks.port, echo: echo, cycle: cycle)
       try await adapterRoundTrip(adapter, socksPort: socks.port, echo: echo, cycle: cycle)
       if cycle == 1 { try await coreSwitchDatagram(adapter, socksPort: socks.port, echo: echo, configJSON: configJSON) }
+      try await oneSocketTwoHosts(adapter, socksPort: socks.port, echo: echo, cycle: cycle)
       try await largeDatagramReplies(adapter, socksPort: socks.port, echo: echo)
       try await largeDatagramReplies(adapter, socksPort: socks.port, echo: echo6, ipv6: true)
       try await fragmentedDatagramRequests(adapter, socksPort: socks.port, echo: echo)
@@ -98,6 +106,7 @@ struct LiveTunnelChecks {
       while true {
         let peer = accept(target.fd, nil, nil)
         guard peer >= 0 else { return }
+        setSocketTimeouts(peer)
         var request = [UInt8](repeating: 0, count: 4096)
         _ = read(peer, &request, request.count)
         _ = reply.withUnsafeBytes { write(peer, $0.baseAddress, $0.count) }
@@ -306,6 +315,50 @@ struct LiveTunnelChecks {
     }
   }
 
+  // One app socket that sends to two hosts must reach both from one public port, as STUN and WebRTC
+  // need, and each reply must come back from the host that sent it to that socket.
+  static func oneSocketTwoHosts(_ bridge: NativePacketBridge, socksPort: UInt16,
+                                echo: (fd: Int32, port: UInt16), cycle: Int) async throws {
+    let attempt = ProviderBoundaryEvidence.reset()
+    defer { ProviderBoundaryEvidence.finish(attempt) }
+    let other = try boundSocket(SOCK_DGRAM)
+    defer { Darwin.close(other.fd) }
+    try await bridge.start(socksPort: socksPort, mtu: 1500, tcpMaxConnections: 8,
+      udpMaxConnections: 8, inboundCredentials: nil, attempt: attempt)
+    do {
+      let appPort: UInt16 = 53100
+      var senders: [UInt16] = []
+      for (index, host) in [echo, other].enumerated() {
+        let payload = Array("one-socket-\(cycle)-host-\(index)".utf8)
+        try bridge.submit(Data(udpPacket(port: host.port, payload: payload, sourcePort: appPort)))
+        senders.append(try echoDatagram(host.fd, expected: payload))
+        let deadline = ContinuousClock.now.advanced(by: .seconds(5))
+        var response = bridge.receive()
+        while response == nil && ContinuousClock.now < deadline {
+          try await Task.sleep(for: .milliseconds(5)); response = bridge.receive()
+        }
+        guard let packet = response.map(Array.init), packet.count >= 28 else {
+          throw Failure(message: "the reply from host \(index) did not reach the app socket")
+        }
+        let headerLength = Int(packet[0] & 15) * 4
+        try require(packet[0] >> 4 == 4 && packet[9] == 17 && packet.count >= headerLength + 8,
+          "reply from host \(index): IP/UDP header")
+        let word: (Int) -> UInt16 = { UInt16(packet[$0]) << 8 | UInt16(packet[$0 + 1]) }
+        try require(Array(packet[12..<20]) == [127, 0, 0, 1, 10, 0, 0, 2]
+          && word(headerLength) == host.port && word(headerLength + 2) == appPort,
+          "reply from host \(index) came from port \(word(headerLength)) to \(word(headerLength + 2)), expected \(host.port) to \(appPort)")
+        try require(Array(packet.dropFirst(headerLength + 8)) == payload, "reply from host \(index): payload")
+      }
+      try require(senders[0] == senders[1],
+        "one app socket reached two hosts from different ports: \(senders[0]) and \(senders[1])")
+      try await bridge.stop(deadline: .seconds(5))
+      print("PASS one app socket reaches two hosts from one port and gets each reply from its host \(cycle)")
+    } catch {
+      try await bridge.stop(deadline: .seconds(5))
+      throw error
+    }
+  }
+
   actor ResolverCompletion {
     var done = false
     var cancelled = false
@@ -320,7 +373,7 @@ struct LiveTunnelChecks {
     let host = "elarni-check-\(UUID().uuidString.lowercased()).local"
     let pending = Task.detached { () -> Result<[String], Error> in
       let result: Result<[String], Error>
-      do { result = .success(try await SystemEndpointResolver.resolve(host, preferredIP: "auto", attempt: attempt)) }
+      do { result = .success(try await SystemEndpointResolver.resolve(host, preferredIP: "auto")) }
       catch { result = .failure(error) }
       await completion.finish()
       return result
@@ -335,14 +388,14 @@ struct LiveTunnelChecks {
     guard case .failure(let error) = result, error is CancellationError else {
       throw Failure(message: "cancelled endpoint DNS did not report cancellation")
     }
-    let addresses = try await SystemEndpointResolver.resolve("localhost", preferredIP: "ipv4", attempt: attempt)
+    let addresses = try await SystemEndpointResolver.resolve("localhost", preferredIP: "ipv4")
     try require(addresses.contains("127.0.0.1") && addresses.allSatisfy { !$0.contains(":") },
       "resolver failed after cancellation or ignored IPv4 preference")
-    let ipv6 = try await SystemEndpointResolver.resolve("::1", preferredIP: "ipv6", attempt: attempt)
+    let ipv6 = try await SystemEndpointResolver.resolve("::1", preferredIP: "ipv6")
     try require(ipv6 == ["::1"], "resolver lost literal IPv6 or its family preference")
     let preCancelled = Task {
       withUnsafeCurrentTask { $0?.cancel() }
-      return try await SystemEndpointResolver.resolve("localhost", preferredIP: "ipv4", attempt: attempt)
+      return try await SystemEndpointResolver.resolve("localhost", preferredIP: "ipv4")
     }
     do { _ = try await preCancelled.value; throw Failure(message: "pre-cancelled DNS started work") }
     catch is CancellationError {}
@@ -411,6 +464,13 @@ struct LiveTunnelChecks {
       text.utf8.withContiguousStorageIfAvailable { UnsafeRawPointer($0.baseAddress) } ?? nil
     }
     let first = try await prepare(port: 9)
+    // The packet bridge relays each app socket's UDP over one association, which the core keeps on one
+    // public port only when the provider's own compile asks for it.
+    let inbounds = (try JSONSerialization.jsonObject(with: Data(first.config.utf8)) as? [String: Any])?["inbounds"]
+    let socksSettings = (inbounds as? [[String: Any]])?.first { $0["tag"] as? String == "elarni-socks" }?["settings"]
+    try require((socksSettings as? [String: Any])?["udpSocketFlows"] as? Bool == true,
+      "the provider compiled the packet bridge's SOCKS inbound without udpSocketFlows")
+    print("PASS the provider compiles the packet bridge's SOCKS inbound with one UDP flow table per app socket")
     try await core.start(first, attempt: attempt)
     do {
       let again = try await prepare(port: 9)
@@ -429,6 +489,500 @@ struct LiveTunnelChecks {
     try require(stopped.config == first.config && storage(stopped.config) != storage(first.config),
       "a stopped core's configuration was kept, or a compile after Stop differed from the first")
     print("PASS a restart with unchanged inputs reuses the running configuration and other inputs compile")
+  }
+
+  /// A VLESS server on this machine that hands every connection to `target`: a process of its own, so
+  /// that it can die under a running core.
+  static func serverProcess(target: UInt16) throws -> (process: Process, port: UInt16) {
+    guard CommandLine.arguments.count > 1 else { throw Failure(message: "the path of elarni-core is the first argument") }
+    let listener = try boundSocket(SOCK_STREAM)
+    Darwin.close(listener.fd)
+    let process = Process()
+    let input = Pipe(), output = Pipe()
+    process.executableURL = URL(fileURLWithPath: CommandLine.arguments[1])
+    process.standardInput = input
+    process.standardOutput = output
+    process.standardError = FileHandle.nullDevice
+    try process.run()
+    let config: [String: Any] = [
+      "log": ["loglevel": "none"],
+      "inbounds": [["listen": "127.0.0.1", "port": Int(listener.port), "protocol": "vless",
+                    "settings": ["clients": [["id": "00000000-0000-4000-8000-000000000001"]], "decryption": "none"]]],
+      "outbounds": [["protocol": "freedom", "settings": ["redirect": "127.0.0.1:\(target)",
+                     "finalRules": [["action": "allow", "ip": ["127.0.0.1/32"]]]]]],
+    ]
+    let request = try JSONSerialization.data(withJSONObject: ["apiVersion": 1, "method": "runXrayFromJson",
+      "payload": ["configJSON": String(decoding: try JSONSerialization.data(withJSONObject: config), as: UTF8.self)]])
+    input.fileHandleForWriting.write(request + Data([10]))
+    var line = Data()
+    while !line.contains(10) {
+      let chunk = output.fileHandleForReading.availableData
+      if chunk.isEmpty { break }
+      line.append(chunk)
+    }
+    guard (try? JSONSerialization.jsonObject(with: line) as? [String: Any])?["success"] as? Bool == true else {
+      process.terminate()
+      throw Failure(message: "a fixture server did not start")
+    }
+    return (process, listener.port)
+  }
+
+  // The core keeps the plan's backup servers as outbounds and moves to one by itself when the plan's own
+  // dies: the same core runs on, and its status names each server by its keychain entry.
+  static func coreFailover() async throws {
+    let attempt = ProviderBoundaryEvidence.reset()
+    defer { ProviderBoundaryEvidence.finish(attempt) }
+    let target = try boundSocket(SOCK_STREAM)
+    defer { Darwin.close(target.fd) }
+    try require(listen(target.fd, 16) == 0, "HTTP target listen")
+    Thread.detachNewThread {
+      let reply = Array("HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".utf8)
+      while true {
+        let peer = accept(target.fd, nil, nil)
+        guard peer >= 0 else { return }
+        setSocketTimeouts(peer)
+        var request = [UInt8](repeating: 0, count: 4096)
+        _ = read(peer, &request, request.count)
+        _ = reply.withUnsafeBytes { write(peer, $0.baseAddress, $0.count) }
+        Darwin.close(peer)
+      }
+    }
+    let first = try serverProcess(target: target.port)
+    defer { if first.process.isRunning { first.process.terminate() } }
+    let second = try serverProcess(target: target.port)
+    defer { if second.process.isRunning { second.process.terminate() } }
+    func profile(_ port: UInt16, host: String = "127.0.0.1") throws -> SecretValue {
+      let outbound: [String: Any] = ["protocol": "vless", "streamSettings": ["network": "tcp", "security": "none"],
+        "settings": ["vnext": [["address": host, "port": Int(port),
+                                "users": [["id": "00000000-0000-4000-8000-000000000001", "encryption": "none"]]]]]]
+      return SecretValue(bytes: try JSONSerialization.data(withJSONObject: ["outbounds": [outbound]], options: [.sortedKeys]))
+    }
+    let socks = try boundSocket(SOCK_STREAM)
+    Darwin.close(socks.fd)
+    let page = "http://127.0.0.1:\(target.port)/"
+    // The entry of a backup that is gone from the keychain is passed over, and so is a backup whose name
+    // has no address.
+    let plan = TunnelPlan(schemaVersion: 1, secretRef: "failover-a", socksPort: socks.port, mtu: 1500,
+      dnsServers: ["192.0.2.53"], controlledRoutes: [], staticHosts: [:], outboundFormat: .xrayProfile,
+      fallbackAction: nil, routingRevision: nil, routingDigest: nil, assetRevision: nil,
+      backend: .nativeTun2Proxy, settings: nil,
+      failover: TunnelFailover(servers: ["failover-gone", "failover-nameless", "failover-b"], targets: [page]))
+    try plan.validate()
+    // The selector's transfer checks fetch public pages.
+    let transfers = ProviderTransferCheck.targets
+    ProviderTransferCheck.targets = []
+    defer { ProviderTransferCheck.targets = transfers }
+    // The two names without an address get that answer here, and not from the Mac's resolver, which may
+    // make one up or take its whole limit to say so.
+    let nameless: @Sendable (String, String) async throws -> [String] = { name, preferredIP in
+      if name.hasSuffix(".invalid") { throw NativeAdapterError.resolutionFailed }
+      return try await SystemEndpointResolver.resolve(name, preferredIP: preferredIP)
+    }
+    let core = NativeXrayCore()
+    core.lookup = nameless
+    func prepare() async throws -> PreparedXray {
+      var endpoint = try profile(first.port)
+      defer { endpoint.clear() }
+      return try await core.prepare(plan: plan, endpoint: &endpoint,
+        servers: ["failover-b": try profile(second.port), "failover-nameless": try profile(second.port, host: "backup.invalid")],
+        inboundCredentials: nil, attempt: attempt)
+    }
+    let prepared = try await prepare()
+    // The tunnel starts without that backup: its lookup is no failure of the start, whose first failure
+    // is the one reported.
+    try require(!ProviderBoundaryEvidence.failed(attempt), "a backup without an address left a failure in the start's evidence")
+    do {
+      // The name of the plan's own server without an address is that failure, as it was: no tunnel
+      // starts on a backup alone.
+      let own = ProviderBoundaryEvidence.reset()
+      defer { ProviderBoundaryEvidence.finish(own) }
+      var unnamed = try profile(first.port, host: "own.invalid")
+      defer { unnamed.clear() }
+      let other = NativeXrayCore()
+      other.lookup = nameless
+      let started = try? await other.prepare(plan: plan, endpoint: &unnamed,
+        servers: ["failover-b": try profile(second.port)], inboundCredentials: nil, attempt: own)
+      try require(started == nil && ProviderBoundaryEvidence.failed(own),
+        "the own server's name without an address: prepared \(started != nil), failure \(ProviderBoundaryEvidence.failed(own))")
+    }
+    guard let failover = prepared.failover else { throw Failure(message: "a plan with a backup server compiled without one") }
+    try require(failover.members.count == 2 && failover.servers[failover.members[0]] == "failover-a" &&
+      failover.servers[failover.members[1]] == "failover-b" && failover.targets == [page] && failover.transfers.isEmpty,
+      "the core's failover request: \(failover)")
+    let single = TunnelPlan(schemaVersion: 1, secretRef: "failover-a", socksPort: socks.port, mtu: 1500,
+      dnsServers: ["192.0.2.53"], controlledRoutes: [], staticHosts: [:], outboundFormat: .xrayProfile,
+      fallbackAction: nil, routingRevision: nil, routingDigest: nil, assetRevision: nil, backend: .nativeTun2Proxy, settings: nil)
+    var alone = try profile(first.port)
+    defer { alone.clear() }
+    let lone = try await core.prepare(plan: single, endpoint: &alone, servers: [:], inboundCredentials: nil, attempt: attempt)
+    try require(lone.failover == nil, "a plan without backup servers got a failover request")
+    let idle = await core.failover()
+    try require(idle == nil, "a core that does not run has a selector")
+    try await core.start(prepared, attempt: attempt)
+    do {
+      var status = await core.failover()
+      try require(status?.active == "failover-a" && status?.switches == 0 && status?.exhausted == false &&
+        status?.members.map(\.server) == ["failover-a", "failover-b"], "the selector at the start: \(String(describing: status))")
+      let carries = await core.passesTraffic(url: page, timeout: 3)
+      try require(carries, "the plan's own server passes no traffic")
+      let again = try await prepare()
+      try require(again.source == prepared.source && again.failover == prepared.failover,
+        "the running configuration handed back lost its failover request")
+      first.process.terminate()
+      first.process.waitUntilExit()
+      let deadline = Date().addingTimeInterval(30)
+      var passed = false
+      while !passed, Date() < deadline {
+        passed = await core.passesTraffic(url: page, timeout: 3)
+        if !passed { try await Task.sleep(for: .milliseconds(200)) }
+      }
+      try require(passed, "no traffic passed after the plan's own server died")
+      status = await core.failover()
+      let running = await core.isRunning()
+      try require(running && status?.active == "failover-b" && status?.switches == 1 && status?.exhausted == false &&
+        status?.members.first?.state == "failed", "the selector after the server died: \(String(describing: status))")
+      try await core.stop()
+      status = await core.failover()
+      try require(status == nil, "a stopped core kept its selector")
+    } catch {
+      try? await core.stop()
+      throw error
+    }
+    print("PASS the core moves to the plan's backup server when its own dies, without starting again")
+  }
+
+  // A backup under another routing profile is held as its own tunnel: when the core moves to it, the rules change
+  // with the server, and nothing starts again.
+  static func coreFailoverUnderOwnRules() async throws {
+    let attempt = ProviderBoundaryEvidence.reset()
+    defer { ProviderBoundaryEvidence.finish(attempt) }
+    let target = try boundSocket(SOCK_STREAM)
+    defer { Darwin.close(target.fd) }
+    try require(listen(target.fd, 16) == 0, "HTTP target listen")
+    Thread.detachNewThread {
+      let reply = Array("HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".utf8)
+      while true {
+        let peer = accept(target.fd, nil, nil)
+        guard peer >= 0 else { return }
+        setSocketTimeouts(peer)
+        var request = [UInt8](repeating: 0, count: 4096)
+        _ = read(peer, &request, request.count)
+        _ = reply.withUnsafeBytes { write(peer, $0.baseAddress, $0.count) }
+        Darwin.close(peer)
+      }
+    }
+    let first = try serverProcess(target: target.port)
+    defer { if first.process.isRunning { first.process.terminate() } }
+    let second = try serverProcess(target: target.port)
+    defer { if second.process.isRunning { second.process.terminate() } }
+    let third = try serverProcess(target: target.port)
+    defer { if third.process.isRunning { third.process.terminate() } }
+    func profile(_ port: UInt16) throws -> SecretValue {
+      let outbound: [String: Any] = ["protocol": "vless", "streamSettings": ["network": "tcp", "security": "none"],
+        "settings": ["vnext": [["address": "127.0.0.1", "port": Int(port),
+                                "users": [["id": "00000000-0000-4000-8000-000000000001", "encryption": "none"]]]]]]
+      return SecretValue(bytes: try JSONSerialization.data(withJSONObject: ["outbounds": [outbound]], options: [.sortedKeys]))
+    }
+    // Each server's profile blocks an address the other's sends to its server; the fixture servers hand every
+    // connection to the page, whatever address it was for.
+    let container = FileManager.default.temporaryDirectory.appendingPathComponent("elarni-core-rules-\(UUID())")
+    defer { try? FileManager.default.removeItem(at: container) }
+    let revisions = container.appendingPathComponent("Routing/Revisions")
+    try FileManager.default.createDirectory(at: revisions, withIntermediateDirectories: true)
+    func model(blocking address: String) throws -> (name: String, digest: String) {
+      let data = try JSONSerialization.data(withJSONObject: ["rules": [["action": "block", "domains": [], "ips": [address + "/32"]]],
+        "dnsServers": ["1.1.1.1"], "staticHosts": [:], "fallbackAction": "proxy"], options: [.sortedKeys])
+      let digest = SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+      try data.write(to: revisions.appendingPathComponent("route-model-\(digest).json"))
+      return ("route-model-\(digest).json", digest)
+    }
+    let own = try model(blocking: "198.51.100.8"), other = try model(blocking: "198.51.100.7")
+    let socks = try boundSocket(SOCK_STREAM)
+    Darwin.close(socks.fd)
+    let page = "http://127.0.0.1:\(target.port)/"
+    // An app's connection to the address, through the core's inbound and so by the rules in use; the core's own
+    // probes (passesTraffic) go through the server they check, past the rules.
+    func reached(_ address: String) -> Bool { fetched(socksPort: socks.port, address: address, port: target.port) }
+    // Written as the app writes it, so that this check also runs against an extension that does not know the rules.
+    let plan = try JSONDecoder().decode(TunnelPlan.self, from: JSONSerialization.data(withJSONObject: [
+      "schemaVersion": 1, "secretRef": "rules-a", "socksPort": Int(socks.port), "mtu": 1500, "dnsServers": ["192.0.2.53"],
+      "controlledRoutes": [], "staticHosts": [:], "outboundFormat": "xrayProfile", "backend": "nativeTun2Proxy",
+      "routingRevision": own.name, "routingDigest": own.digest,
+      // The last backup runs under the plan's own rules: the compiler is given it without a copy of them, and names
+      // it before the one that has its own. The core still tries them in the plan's order.
+      "failover": ["servers": ["rules-b", "rules-c"], "targets": [page],
+                   "members": [["routingRevision": other.name, "routingDigest": other.digest, "sameGeofiles": true],
+                               ["routingRevision": own.name, "routingDigest": own.digest, "sameGeofiles": true]]]]))
+    try plan.validate()
+    let transfers = ProviderTransferCheck.targets
+    ProviderTransferCheck.targets = []
+    defer { ProviderTransferCheck.targets = transfers }
+    let core = NativeXrayCore()
+    core.routingContainer = { container }
+    var endpoint = try profile(first.port)
+    defer { endpoint.clear() }
+    let prepared = try await core.prepare(plan: plan, endpoint: &endpoint,
+      servers: ["rules-b": try profile(second.port), "rules-c": try profile(third.port)], inboundCredentials: nil, attempt: attempt)
+    guard let failover = prepared.failover else { throw Failure(message: "a backup under other rules was left out of the core") }
+    try require(failover.members.count == 3 && failover.servers[failover.members[1]] == "rules-b" &&
+      failover.servers[failover.members[2]] == "rules-c", "the core's failover request: \(failover)")
+    // Only the backup under other rules is a rule set of its own in the core.
+    let sets = ((try JSONSerialization.jsonObject(with: Data(prepared.config.utf8)) as? [String: Any])?["elarniRuleSets"] as? [String: Any])?["sets"] as? [[String: Any]]
+    try require(sets?.count == 1 && (sets?[0]["members"] as? [String]) == [failover.members[1]], "the rule sets of the core: \(String(describing: sets?.map { $0["members"] ?? "" }))")
+    try await core.start(prepared, attempt: attempt)
+    do {
+      var status = await core.failover()
+      try require(status?.active == "rules-a" && status?.switches == 0, "the selector at the start: \(String(describing: status))")
+      var passes = reached("198.51.100.7"), blocked = reached("198.51.100.8")
+      try require(passes && !blocked, "the plan's own rules: the address the backup blocks \(passes), its own blocked one \(blocked)")
+      first.process.terminate()
+      first.process.waitUntilExit()
+      let deadline = Date().addingTimeInterval(30)
+      var moved = false
+      while !moved, Date() < deadline {
+        moved = await core.passesTraffic(url: page, timeout: 3)
+        if !moved { try await Task.sleep(for: .milliseconds(200)) }
+      }
+      try require(moved, "no traffic passed after the first server died")
+      status = await core.failover()
+      let running = await core.isRunning()
+      try require(running && status?.active == "rules-b" && status?.switches == 1, "the selector after the server died: \(String(describing: status))")
+      passes = reached("198.51.100.8")
+      blocked = reached("198.51.100.7")
+      try require(passes && !blocked, "the backup's rules: the address the first server blocks \(passes), its own blocked one \(blocked)")
+      // The next server runs under the plan's own rules again.
+      second.process.terminate()
+      second.process.waitUntilExit()
+      let later = Date().addingTimeInterval(30)
+      moved = false
+      while !moved, Date() < later {
+        moved = await core.passesTraffic(url: page, timeout: 3)
+        if !moved { try await Task.sleep(for: .milliseconds(200)) }
+      }
+      try require(moved, "no traffic passed after the second server died")
+      status = await core.failover()
+      try require(status?.active == "rules-c" && status?.switches == 2, "the selector after the second server died: \(String(describing: status))")
+      passes = reached("198.51.100.7")
+      blocked = reached("198.51.100.8")
+      try require(passes && !blocked, "the plan's own rules on its last server: the address the backup blocks \(passes), its own blocked one \(blocked)")
+      try await core.stop()
+    } catch {
+      try? await core.stop()
+      throw error
+    }
+    print("PASS the core moves to a backup under another routing profile with that profile's rules, and on to one under the plan's own")
+  }
+
+  // A backup's own hosts give its server's name an address for that backup alone: the plan's own server of the
+  // same name is looked up as before, and the apps' DNS never has the backup's answer for it.
+  static func backupOwnHosts() async throws {
+    let attempt = ProviderBoundaryEvidence.reset()
+    defer { ProviderBoundaryEvidence.finish(attempt) }
+    func profile(_ port: Int, hosts: [String: Any]? = nil) throws -> SecretValue {
+      let outbound: [String: Any] = ["protocol": "vless", "streamSettings": ["network": "tcp", "security": "none"],
+        "settings": ["vnext": [["address": "bank.example", "port": port,
+                                "users": [["id": "00000000-0000-4000-8000-000000000001", "encryption": "none"]]]]]]
+      var profile: [String: Any] = ["outbounds": [outbound]]
+      if let hosts { profile["dns"] = ["hosts": hosts] }
+      return SecretValue(bytes: try JSONSerialization.data(withJSONObject: profile, options: [.sortedKeys]))
+    }
+    let plan = TunnelPlan(schemaVersion: 1, secretRef: "hosts-a", socksPort: 18081, mtu: 1500,
+      dnsServers: ["192.0.2.53"], controlledRoutes: [], staticHosts: [:], outboundFormat: .xrayProfile,
+      fallbackAction: nil, routingRevision: nil, routingDigest: nil, assetRevision: nil,
+      backend: .nativeTun2Proxy, settings: nil,
+      failover: TunnelFailover(servers: ["hosts-b"], targets: ["http://127.0.0.1:9/"]))
+    try plan.validate()
+    final class Asked: @unchecked Sendable {
+      private let lock = NSLock()
+      private var names: [String] = []
+      func add(_ name: String) { lock.withLock { names.append(name) } }
+      var all: [String] { lock.withLock { names } }
+    }
+    let asked = Asked()
+    let core = NativeXrayCore()
+    core.lookup = { name, _ in
+      asked.add(name)
+      return name == "bank.example" ? ["127.0.0.1"] : []
+    }
+    var endpoint = try profile(1)
+    defer { endpoint.clear() }
+    let prepared = try await core.prepare(plan: plan, endpoint: &endpoint,
+      servers: ["hosts-b": try profile(2, hosts: ["bank.example": "127.0.0.9"])], inboundCredentials: nil, attempt: attempt)
+    guard let failover = prepared.failover, failover.members.count == 2, failover.servers[failover.members[1]] == "hosts-b"
+    else { throw Failure(message: "the backup with its own hosts did not stand in: \(String(describing: prepared.failover))") }
+    let config = try JSONSerialization.jsonObject(with: Data(prepared.config.utf8)) as? [String: Any] ?? [:]
+    let outbounds = config["outbounds"] as? [[String: Any]] ?? []
+    func address(_ tag: String) -> String? {
+      let server = outbounds.first { $0["tag"] as? String == tag }
+      return (((server?["settings"] as? [String: Any])?["vnext"] as? [[String: Any]])?.first)?["address"] as? String
+    }
+    let hosts = (config["dns"] as? [String: Any])?["hosts"] as? [String: Any] ?? [:]
+    // The backup is reached by the address its own hosts give; the plan's own server by the lookup, not by that
+    // answer, which the DNS section of its endpoint does not have.
+    try require(address(failover.members[1]) == "127.0.0.9", "the backup's address: \(String(describing: address(failover.members[1])))")
+    try require(address(failover.members[0]) == "127.0.0.1" && asked.all == ["bank.example"],
+      "the plan's own server: \(String(describing: address(failover.members[0]))), names looked up \(asked.all)")
+    try require(!hosts.keys.contains { $0.lowercased().hasSuffix("bank.example") } && config["elarniFailoverHosts"] == nil,
+      "the backup's own hosts reached the core: \(hosts.keys.sorted())")
+    print("PASS a backup's own hosts give only its own address and never join the DNS the apps ask")
+  }
+
+  // With no routing profile and the same IP preference, a primary using app DNS and a backup supplying its own
+  // untagged provider DNS must compile the backup as a rule set instead of dropping it on the shared-only path.
+  static func backupWithDifferingProviderDNSCompilesAsRuleSet() async throws {
+    let attempt = ProviderBoundaryEvidence.reset()
+    defer { ProviderBoundaryEvidence.finish(attempt) }
+    func profile(_ port: Int, dns: [String: Any]? = nil) throws -> SecretValue {
+      let outbound: [String: Any] = ["protocol": "vless", "streamSettings": ["network": "tcp", "security": "none"],
+        "settings": ["vnext": [["address": "127.0.0.1", "port": port,
+                                "users": [["id": "00000000-0000-4000-8000-000000000001", "encryption": "none"]]]]]]
+      var object: [String: Any] = ["outbounds": [outbound]]
+      if let dns { object["dns"] = dns }
+      return SecretValue(bytes: try JSONSerialization.data(withJSONObject: object, options: [.sortedKeys]))
+    }
+    var settings = TunnelRuntimeSettings.defaults
+    settings.useDNSFromJSON = true
+    settings.profileDNSMode = "inherit"
+    let plan = TunnelPlan(schemaVersion: 1, secretRef: "dns-a", socksPort: 18082, mtu: 1500,
+      dnsServers: ["192.0.2.53"], controlledRoutes: [], staticHosts: [:], outboundFormat: .xrayProfile,
+      fallbackAction: nil, routingRevision: nil, routingDigest: nil, assetRevision: nil,
+      backend: .nativeTun2Proxy, settings: settings,
+      failover: TunnelFailover(servers: ["dns-b"], targets: ["http://127.0.0.1:9/"],
+        members: [TunnelFailover.Member(routingRevision: nil, routingDigest: nil, assetRevision: nil, preferredIP: nil, sameGeofiles: true)]))
+    try plan.validate()
+    let core = NativeXrayCore()
+    var endpoint = try profile(443)
+    defer { endpoint.clear() }
+    let prepared = try await core.prepare(plan: plan, endpoint: &endpoint,
+      servers: ["dns-b": try profile(444, dns: ["servers": ["9.9.9.9"]])],
+      inboundCredentials: nil, attempt: attempt)
+    guard let failover = prepared.failover, failover.members.count == 2, failover.servers[failover.members[1]] == "dns-b"
+    else { throw Failure(message: "backup with differing untagged provider DNS did not stand in: \(String(describing: prepared.failover))") }
+    let config = try JSONSerialization.jsonObject(with: Data(prepared.config.utf8)) as? [String: Any] ?? [:]
+    let sets = (config["elarniRuleSets"] as? [String: Any])?["sets"] as? [[String: Any]] ?? []
+    try require(sets.count == 1, "expected 1 rule set for differing provider DNS backup, got \(sets.count)")
+    print("PASS Apple backup with differing untagged provider DNS compiles as a rule set")
+  }
+
+  // When the first backup uses another routing profile and eight lower-priority backups share the primary's rules,
+  // the 8-backup limit must be applied in the user's configured order so the first backup keeps slot 1.
+  static func backupLimitPreservesUserOrderAcrossRuledAndShared() async throws {
+    let attempt = ProviderBoundaryEvidence.reset()
+    defer { ProviderBoundaryEvidence.finish(attempt) }
+    let container = FileManager.default.temporaryDirectory.appendingPathComponent("elarni-order-\(UUID().uuidString)", isDirectory: true)
+    let revisions = container.appendingPathComponent("Routing/Revisions", isDirectory: true)
+    try FileManager.default.createDirectory(at: revisions, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: container) }
+    let routeModel: [String: Any] = ["rules": [["action": "direct", "domains": ["full:other.example"], "ips": []]], "dnsServers": ["1.1.1.1"]]
+    let routeData = try JSONSerialization.data(withJSONObject: routeModel, options: [.sortedKeys])
+    let routeDigest = SHA256.hash(data: routeData).map { String(format: "%02x", $0) }.joined()
+    let routeName = "route-model-\(routeDigest).json"
+    try routeData.write(to: revisions.appendingPathComponent(routeName))
+    func profile(_ port: Int) throws -> SecretValue {
+      let outbound: [String: Any] = ["protocol": "vless", "streamSettings": ["network": "tcp", "security": "none"],
+        "settings": ["vnext": [["address": "127.0.0.1", "port": port,
+                                "users": [["id": "00000000-0000-4000-8000-000000000001", "encryption": "none"]]]]]]
+      return SecretValue(bytes: try JSONSerialization.data(withJSONObject: ["outbounds": [outbound]], options: [.sortedKeys]))
+    }
+    var refs = ["ruled-first"]
+    var members = [TunnelFailover.Member(routingRevision: routeName, routingDigest: routeDigest, assetRevision: nil, preferredIP: nil, sameGeofiles: true)]
+    var servers: [String: SecretValue] = ["ruled-first": try profile(1001)]
+    for i in 1...8 {
+      let ref = "shared-\(i)"
+      refs.append(ref)
+      members.append(TunnelFailover.Member(routingRevision: nil, routingDigest: nil, assetRevision: nil, preferredIP: nil, sameGeofiles: true))
+      servers[ref] = try profile(1001 + i)
+    }
+    let plan = TunnelPlan(schemaVersion: 1, secretRef: "primary", socksPort: 18083, mtu: 1500,
+      dnsServers: ["192.0.2.53"], controlledRoutes: [], staticHosts: [:], outboundFormat: .xrayProfile,
+      fallbackAction: nil, routingRevision: nil, routingDigest: nil, assetRevision: nil,
+      backend: .nativeTun2Proxy, settings: nil,
+      failover: TunnelFailover(servers: refs, targets: ["http://127.0.0.1:9/"], members: members))
+    try plan.validate()
+    let core = NativeXrayCore()
+    core.routingContainer = { container }
+    var endpoint = try profile(1000)
+    defer { endpoint.clear() }
+    let prepared = try await core.prepare(plan: plan, endpoint: &endpoint, servers: servers, inboundCredentials: nil, attempt: attempt)
+    guard let failover = prepared.failover else { throw Failure(message: "missing failover plan") }
+    let kept = failover.members.dropFirst().compactMap { failover.servers[$0] }
+    let expected = ["ruled-first", "shared-1", "shared-2", "shared-3", "shared-4", "shared-5", "shared-6", "shared-7"]
+    try require(kept == expected, "backup limit did not preserve configured order: got \(kept), expected \(expected)")
+    print("PASS Apple 8-backup limit preserves configured order across ruled and shared backups")
+  }
+
+  // Backup dns.hosts matchers must resolve against the selected routing assets, and a failing backup matcher
+  // must mark only that backup unavailable instead of aborting primary startup.
+  static func backupDnsMatcherUsesSelectedAssetsAndIsolatesFailures() async throws {
+    let attempt = ProviderBoundaryEvidence.reset()
+    defer { ProviderBoundaryEvidence.finish(attempt) }
+    func pbField(_ number: UInt8, _ bytes: Data) -> Data {
+      Data([number << 3 | 2, UInt8(bytes.count)]) + bytes
+    }
+    let geosite = pbField(1, pbField(1, Data("CUSTOM".utf8)) + pbField(2, Data([8, 3]) + pbField(2, Data("edge.custom.test".utf8))))
+    let container = FileManager.default.temporaryDirectory.appendingPathComponent("elarni-assets-\(UUID().uuidString)", isDirectory: true)
+    let assetRev = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    let assetDir = container.appendingPathComponent("Routing/Assets/\(assetRev)", isDirectory: true)
+    let revDir = container.appendingPathComponent("Routing/Revisions", isDirectory: true)
+    try FileManager.default.createDirectory(at: assetDir, withIntermediateDirectories: true)
+    try FileManager.default.createDirectory(at: revDir, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: container) }
+    try geosite.write(to: assetDir.appendingPathComponent("geosite.dat"))
+    let routeModel: [String: Any] = ["rules": [["action": "direct", "domains": ["full:example.com"], "ips": []]], "dnsServers": ["1.1.1.1"]]
+    let routeData = try JSONSerialization.data(withJSONObject: routeModel, options: [.sortedKeys])
+    let routeDigest = SHA256.hash(data: routeData).map { String(format: "%02x", $0) }.joined()
+    let routeName = "route-model-\(routeDigest).json"
+    try routeData.write(to: revDir.appendingPathComponent(routeName))
+    func profile(_ address: String, port: Int, hosts: [String: Any]? = nil, servers: [String]? = nil) throws -> SecretValue {
+      let outbound: [String: Any] = ["protocol": "vless", "streamSettings": ["network": "tcp", "security": "none"],
+        "settings": ["vnext": [["address": address, "port": port,
+                                "users": [["id": "00000000-0000-4000-8000-000000000001", "encryption": "none"]]]]]]
+      var object: [String: Any] = ["outbounds": [outbound]]
+      if hosts != nil || servers != nil {
+        var dns: [String: Any] = [:]
+        if let hosts { dns["hosts"] = hosts }
+        if let servers { dns["servers"] = servers }
+        object["dns"] = dns
+      }
+      return SecretValue(bytes: try JSONSerialization.data(withJSONObject: object, options: [.sortedKeys]))
+    }
+    var settings = TunnelRuntimeSettings.defaults
+    settings.useDNSFromJSON = true
+    settings.profileDNSMode = "inherit"
+    let plan = TunnelPlan(schemaVersion: 1, secretRef: "asset-primary", socksPort: 18084, mtu: 1500,
+      dnsServers: ["192.0.2.53"], controlledRoutes: [], staticHosts: [:], outboundFormat: .xrayProfile,
+      fallbackAction: nil, routingRevision: routeName, routingDigest: routeDigest, assetRevision: assetRev,
+      backend: .nativeTun2Proxy, settings: settings,
+      failover: TunnelFailover(servers: ["asset-good", "asset-bad"], targets: ["http://127.0.0.1:9/"],
+        members: [
+          TunnelFailover.Member(routingRevision: nil, routingDigest: nil, assetRevision: assetRev, preferredIP: nil, sameGeofiles: true),
+          TunnelFailover.Member(routingRevision: nil, routingDigest: nil, assetRevision: assetRev, preferredIP: nil, sameGeofiles: true),
+        ]))
+    try plan.validate()
+    let core = NativeXrayCore()
+    core.routingContainer = { container }
+    core.lookup = { name, _ in
+      if name == "127.0.0.1" { return ["127.0.0.1"] }
+      throw NativeAdapterError.resolutionFailed
+    }
+    var endpoint = try profile("127.0.0.1", port: 443)
+    defer { endpoint.clear() }
+    let prepared = try await core.prepare(plan: plan, endpoint: &endpoint,
+      servers: [
+        "asset-good": try profile("edge.custom.test", port: 444, hosts: ["geosite:custom": "127.0.0.8"], servers: ["9.9.9.9"]),
+        "asset-bad": try profile("edge.missing.test", port: 445, hosts: ["geosite:missing": "127.0.0.9"], servers: ["8.8.8.8"]),
+      ],
+      inboundCredentials: nil, attempt: attempt)
+    guard let failover = prepared.failover else { throw Failure(message: "primary startup lost failover after backup matcher failure") }
+    let kept = failover.members.dropFirst().compactMap { failover.servers[$0] }
+    try require(kept == ["asset-good"], "expected only asset-good to survive, got \(kept)")
+    let config = try JSONSerialization.jsonObject(with: Data(prepared.config.utf8)) as? [String: Any] ?? [:]
+    let outbounds = config["outbounds"] as? [[String: Any]] ?? []
+    let goodOutbound = outbounds.first { $0["tag"] as? String == failover.members[1] }
+    let goodVnext = (goodOutbound?["settings"] as? [String: Any])?["vnext"] as? [[String: Any]]
+    let goodAddr = goodVnext?.first?["address"] as? String
+    try require(goodAddr == "127.0.0.8", "geosite:custom backup resolved to \(String(describing: goodAddr)) instead of 127.0.0.8")
+    print("PASS backup DNS matcher uses selected routing assets and isolates failing backups from primary startup")
   }
 
   // Packet-flow readers must accept complete offloaded packets and IP fragments.
@@ -571,6 +1125,8 @@ struct LiveTunnelChecks {
       "schemaVersion": 1, "operation": "compileOutbound", "payload": [
         "outbound": outbound, "socksPort": Int(socksPort),
         "routes": ["rules": [], "dnsServers": ["192.0.2.53"], "fallbackAction": "proxy"],
+        // The packet bridge is this core's SOCKS client, as in the provider.
+        "runtime": ["udpSocketFlows": true],
       ],
     ])
     guard let handle = elarni_handle_new() else { throw Failure(message: "domain handle") }
@@ -702,6 +1258,45 @@ struct LiveTunnelChecks {
     var stoppedCounters = ElarniPacketCounters()
     try require(elarni_packet_bridge_counters(bridge, &stoppedCounters) == ELARNI_PACKET_STATUS_OK, "stopped counters")
     try require(stoppedCounters.active_tcp_sessions == 0 && stoppedCounters.active_udp_sessions == 0, "sessions survived stop")
+  }
+
+  static func setSocketTimeouts(_ fd: Int32, seconds: Int = 5) {
+    var on: Int32 = 1
+    setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &on, socklen_t(MemoryLayout<Int32>.size))
+    var tv = timeval(tv_sec: seconds, tv_usec: 0)
+    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
+    setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
+  }
+
+  /// One GET of an address's page through the SOCKS inbound, as an app's connection goes: whether the page answered.
+  static func fetched(socksPort: UInt16, address: String, port: UInt16) -> Bool {
+    guard let client = try? boundSocket(SOCK_STREAM) else { return false }
+    defer { Darwin.close(client.fd) }
+    // A refused connection is closed under the request: an answer here, not a signal.
+    // Bounded socket timeouts ensure a stalled loopback read cannot hang the suite watchdog.
+    setSocketTimeouts(client.fd)
+    var inbound = sockaddr_in()
+    inbound.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+    inbound.sin_family = sa_family_t(AF_INET)
+    inbound.sin_port = socksPort.bigEndian
+    inbound.sin_addr.s_addr = inet_addr("127.0.0.1")
+    let connected = withUnsafePointer(to: &inbound) {
+      $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+        Darwin.connect(client.fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+      }
+    }
+    let octets = address.split(separator: ".").compactMap { UInt8($0) }
+    guard connected == 0, octets.count == 4 else { return false }
+    do {
+      try writeAll(client.fd, [5, 1, 0])
+      guard try readExactly(client.fd, 2) == [5, 0] else { return false }
+      var request: [UInt8] = [5, 1, 0, 1] + octets
+      appendWord(port, to: &request)
+      try writeAll(client.fd, request)
+      guard try readExactly(client.fd, 10)[1] == 0 else { return false }
+      try writeAll(client.fd, Array("GET / HTTP/1.1\r\nHost: \(address)\r\nConnection: close\r\n\r\n".utf8))
+      return try readExactly(client.fd, 12) == Array("HTTP/1.1 204".utf8)
+    } catch { return false }
   }
 
   static func tcpRoundTrip(socksPort: UInt16) throws {
@@ -901,7 +1496,9 @@ struct LiveTunnelChecks {
     return ip + udp
   }
 
-  static func echoDatagram(_ fd: Int32, expected: [UInt8], reply: [UInt8]? = nil) throws {
+  // Returns the port the datagram came from: the core's public port for the app socket.
+  @discardableResult
+  static func echoDatagram(_ fd: Int32, expected: [UInt8], reply: [UInt8]? = nil) throws -> UInt16 {
     var payload = [UInt8](repeating: 0, count: 65535)
     var peer = sockaddr_storage()
     var peerLength = socklen_t(MemoryLayout<sockaddr_storage>.size)
@@ -919,5 +1516,11 @@ struct LiveTunnelChecks {
       }
     }
     try require(sent == response.count, "UDP echo response (bytes=\(response.count), sent=\(sent), errno=\(errno))")
+    return withUnsafePointer(to: &peer) {
+      if Int32($0.pointee.ss_family) == AF_INET6 {
+        return $0.withMemoryRebound(to: sockaddr_in6.self, capacity: 1) { UInt16(bigEndian: $0.pointee.sin6_port) }
+      }
+      return $0.withMemoryRebound(to: sockaddr_in.self, capacity: 1) { UInt16(bigEndian: $0.pointee.sin_port) }
+    }
   }
 }

@@ -22,14 +22,15 @@ import (
 	"github.com/xtls/xray-core/core"
 	featuredns "github.com/xtls/xray-core/features/dns"
 	"github.com/xtls/xray-core/features/routing"
+	routing_session "github.com/xtls/xray-core/features/routing/session"
 	"github.com/xtls/xray-core/proxy/blackhole"
 	"github.com/xtls/xray-core/proxy/freedom"
 	"github.com/xtls/xray-core/proxy/loopback"
 	"github.com/xtls/xray-core/transport/internet"
 )
 
-// otherLocalAddress returns a second IPv4 address of this host: the outbound restores a flow's first name
-// for every datagram from that name's address, so the other servers of the test need another address.
+// otherLocalAddress returns a second IPv4 address of this host, so that the tests that take it keep covering
+// servers on another address than the flow's first name.
 func otherLocalAddress(t *testing.T) string {
 	if conn, err := stdnet.ListenPacket("udp4", "127.0.0.2:0"); err == nil {
 		conn.Close()
@@ -81,10 +82,26 @@ type fakeNameCore struct {
 	dispatcher *dispatcher.DefaultDispatcher
 	replies    chan fakeNameReply
 	started    chan net.Destination // the first destination of each flow that started
+	instance   *core.Instance
+	move       func() // to the server of the second rule set, where the core has one (udp_moves_test.go)
 }
 
 // newFakeNameCore starts one; hosts are the names its DNS knows, rules the routing rules.
 func newFakeNameCore(t *testing.T, hosts map[string]string, rules ...*router.RoutingRule) *fakeNameCore {
+	return newFakeNameCoreConfig(t, internet.DomainStrategy_FORCE_IP4, hosts, &router.Config{Rule: rules})
+}
+
+func newFakeNameCoreWith(t *testing.T, hosts map[string]string, rules *router.Config) *fakeNameCore {
+	return newFakeNameCoreConfig(t, internet.DomainStrategy_FORCE_IP4, hosts, rules)
+}
+
+// newFakeNameCoreWithStrategy starts one whose direct outbounds take strategy, as the app's Preferred IP sets it:
+// ForceIPv4 or ForceIPv6 resolves names in the outbound handler, AsIs leaves them to freedom.
+func newFakeNameCoreWithStrategy(t *testing.T, strategy internet.DomainStrategy, hosts map[string]string, rules ...*router.RoutingRule) *fakeNameCore {
+	return newFakeNameCoreConfig(t, strategy, hosts, &router.Config{Rule: rules})
+}
+
+func newFakeNameCoreConfig(t *testing.T, strategy internet.DomainStrategy, hosts map[string]string, rules *router.Config) *fakeNameCore {
 	var records []*dnsapp.Config_HostMapping
 	for name, address := range hosts {
 		rule, err := geodata.ParseDomainRule(name, geodata.Domain_Full)
@@ -96,8 +113,8 @@ func newFakeNameCore(t *testing.T, hosts map[string]string, rules ...*router.Rou
 	direct := func(tag string) *core.OutboundHandlerConfig {
 		return &core.OutboundHandlerConfig{
 			Tag:            tag,
-			SenderSettings: serial.ToTypedMessage(&proxyman.SenderConfig{TargetStrategy: internet.DomainStrategy_FORCE_IP4}),
-			ProxySettings:  serial.ToTypedMessage(&freedom.Config{DomainStrategy: internet.DomainStrategy_FORCE_IP4}),
+			SenderSettings: serial.ToTypedMessage(&proxyman.SenderConfig{TargetStrategy: strategy}),
+			ProxySettings:  serial.ToTypedMessage(&freedom.Config{DomainStrategy: strategy}),
 		}
 	}
 	instance, err := core.New(&core.Config{
@@ -108,7 +125,7 @@ func newFakeNameCore(t *testing.T, hosts map[string]string, rules ...*router.Rou
 			serial.ToTypedMessage(&proxyman.OutboundConfig{}),
 			serial.ToTypedMessage(&dnsapp.Config{StaticHosts: records}),
 			serial.ToTypedMessage(&fakedns.FakeDnsPoolMulti{Pools: []*fakedns.FakeDnsPool{{IpPool: "198.18.0.0/15", LruSize: 65535}}}),
-			serial.ToTypedMessage(&router.Config{Rule: rules}),
+			serial.ToTypedMessage(rules),
 		},
 		Outbound: []*core.OutboundHandlerConfig{direct("direct"), direct("other"),
 			{Tag: "block", ProxySettings: serial.ToTypedMessage(&blackhole.Config{})},
@@ -129,7 +146,7 @@ func newFakeNameCore(t *testing.T, hosts map[string]string, rules ...*router.Rou
 	t.Cleanup(func() { handler.cancel() })
 	handler.sniffingRequest = session.SniffingRequest{Enabled: true, RouteOnly: true, OverrideDestinationForProtocol: []string{"fakedns", "http", "tls", "quic"}}
 
-	f := &fakeNameCore{replies: make(chan fakeNameReply, 8), started: make(chan net.Destination, 8)}
+	f := &fakeNameCore{replies: make(chan fakeNameReply, 8), started: make(chan net.Destination, 8), instance: instance}
 	f.dispatcher = instance.GetFeature(routing.DispatcherType()).(*dispatcher.DefaultDispatcher)
 	f.udp = newUdpConnectionHandler(func(conn net.Conn, dst net.Destination) {
 		f.started <- dst
@@ -138,7 +155,7 @@ func newFakeNameCore(t *testing.T, hosts map[string]string, rules ...*router.Rou
 		f.replies <- fakeNameReply{src, string(data)}
 		return nil
 	})
-	f.udp.fake, f.udp.real, f.udp.alike = handler.fakeAddress, handler.realAddress, handler.sharesRoute
+	handler.attach(f.udp)
 	t.Cleanup(f.udp.Close)
 	f.engine = instance.GetFeature((*featuredns.FakeDNSEngine)(nil)).(featuredns.FakeDNSEngine)
 	return f
@@ -298,5 +315,153 @@ func TestUDPFakeNamesOfASocketThatIsRoutedTwice(t *testing.T) {
 	}
 	if started := f.flowsStarted(); started[f.fake("first.test", first.Port)] != 1 || started[f.fake("blocked.test", blocked.Port)] != 1 || len(started) != 2 {
 		t.Errorf("flows started for %v", started)
+	}
+}
+
+// A call's servers often share one host: a STUN server and a relay at their own ports of one address, under
+// two names, and a peer the app knows by that address. One socket talks to all of them, whichever comes
+// first and also when the socket is routed twice, with names resolved by the outbound handler (ForceIPv4)
+// or by freedom (AsIs). Each answer must come from the address and port the app sent to, though the host's
+// address is the one the socket's first name stands for.
+func TestUDPAnswersKeepTheAddressTheAppSentToOnOneHost(t *testing.T) {
+	routedTwice := []*router.RoutingRule{
+		{TargetTag: &router.RoutingRule_Tag{Tag: "direct"}, InboundTag: []string{"again"}},
+		{TargetTag: &router.RoutingRule_Tag{Tag: "again"}, SourcePortList: &net.PortList{Range: []*net.PortRange{{From: 40001, To: 40001}}}},
+	}
+	for _, strategy := range []struct {
+		name     string
+		strategy internet.DomainStrategy
+	}{
+		{"ForceIPv4", internet.DomainStrategy_FORCE_IP4},
+		{"AsIs", internet.DomainStrategy_AS_IS},
+	} {
+		t.Run(strategy.name, func(t *testing.T) {
+			for _, test := range []struct {
+				name         string
+				port         net.Port // of the app's socket
+				literalFirst bool
+				rules        []*router.RoutingRule
+			}{
+				{name: "name first", port: 40000},
+				{name: "literal first", port: 40000, literalFirst: true},
+				{name: "routed twice", port: 40001, rules: routedTwice},
+			} {
+				t.Run(test.name, func(t *testing.T) {
+					a, _ := reflector(t, "127.0.0.1")
+					a2, _ := reflector(t, "127.0.0.1")
+					b, _ := reflector(t, "127.0.0.1")
+					peer, _ := reflector(t, "127.0.0.1")
+					f := newFakeNameCoreWithStrategy(t, strategy.strategy, map[string]string{"first.test": "127.0.0.1", "second.test": "127.0.0.1"}, test.rules...)
+					src := net.UDPDestination(net.ParseAddress("198.51.100.254"), test.port)
+					first, firstAgain, second := f.fake("first.test", a.Port), f.fake("first.test", a2.Port), f.fake("second.test", b.Port)
+					order := []net.Destination{first, firstAgain, second, peer, first, second, peer, firstAgain}
+					if test.literalFirst {
+						order = []net.Destination{peer, first, firstAgain, second, peer, first, second}
+					}
+					ports := map[string]bool{}
+					for _, dst := range order {
+						ports[f.ask(t, src, dst)] = true
+					}
+					if len(ports) != 1 {
+						t.Errorf("the servers and the peer saw the socket at ports %v, want one port", ports)
+					}
+					if n := len(f.started); n != 1 {
+						t.Errorf("%d flows for one socket, want 1", n)
+					}
+				})
+			}
+		})
+	}
+}
+
+// During ICE gathering an app often sends to a STUN server by FakeDNS name and immediately to a relay
+// on the same host by its literal IP, before the flow's outbound goroutine has dispatched or resolved
+// the first name. The literal peer must still be noted so its reply keeps the literal address instead
+// of being relabelled to the first name's fake IP.
+func TestUDPLiteralPeerBeforeFirstNameResolvesKeepsLiteralAddress(t *testing.T) {
+	for _, strategy := range []struct {
+		name     string
+		strategy internet.DomainStrategy
+	}{
+		{"ForceIPv4", internet.DomainStrategy_FORCE_IP4},
+		{"AsIs", internet.DomainStrategy_AS_IS},
+	} {
+		t.Run(strategy.name, func(t *testing.T) {
+			stun, _ := reflector(t, "127.0.0.1")
+			relay, _ := reflector(t, "127.0.0.1")
+			f := newFakeNameCoreWithStrategy(t, strategy.strategy, map[string]string{"stun.test": "127.0.0.1"})
+
+			// Hold flow dispatch until both datagrams have been submitted to HandlePacket,
+			// guaranteeing the literal peer is noted before FlowRoute.Resolve runs.
+			release := make(chan struct{})
+			origHandle := f.udp.handleConnection
+			f.udp.handleConnection = func(conn net.Conn, dst net.Destination) {
+				<-release
+				origHandle(conn, dst)
+			}
+
+			src := net.UDPDestination(net.ParseAddress("198.51.100.254"), 40002)
+			first := f.fake("stun.test", stun.Port)
+			f.udp.HandlePacket(src, first, buf.FromBytes([]byte("stun")))
+			f.udp.HandlePacket(src, relay, buf.FromBytes([]byte("relay")))
+			close(release)
+
+			seen := map[net.Destination]bool{}
+			ports := map[string]bool{}
+			for range 2 {
+				select {
+				case r := <-f.replies:
+					seen[r.from] = true
+					_, port, err := stdnet.SplitHostPort(r.reported)
+					if err != nil {
+						t.Fatalf("unexpected reply %q from %v", r.reported, r.from)
+					}
+					ports[port] = true
+				case <-time.After(5 * time.Second):
+					t.Fatalf("timed out waiting for replies; got %v", seen)
+				}
+			}
+			if !seen[first] || !seen[relay] {
+				t.Errorf("got replies from %v, want both %v and %v", seen, first, relay)
+			}
+			if len(ports) != 1 {
+				t.Errorf("servers saw ports %v, want one port", ports)
+			}
+			if n := len(f.started); n != 1 {
+				t.Errorf("%d flows started, want 1", n)
+			}
+		})
+	}
+}
+
+// Literal peers live in their own set, so filling names.fake up to fakeNameLimit must not prevent a
+// literal peer on the first name's host from keeping its literal reply address.
+func TestUDPLiteralPeerNotedWhenFakeNameTableFull(t *testing.T) {
+	fakeFirst := net.UDPDestination(net.ParseAddress("198.18.0.5"), 3478)
+	host := net.ParseAddress("203.0.113.7")
+	literalPeer := net.UDPDestination(host, 3479)
+
+	h := newUdpConnectionHandler(nil, nil)
+	h.fake = func(addr net.Address) bool { return addr == fakeFirst.Address }
+	c := &udpConn{
+		handler: h,
+		src:     net.UDPDestination(net.ParseAddress("198.51.100.254"), 40003),
+		dst:     fakeFirst,
+		route:   routing_session.NewFlowRoute(),
+	}
+	c.route.Resolve(host)
+
+	names := c.loadNames()
+	for i := range fakeNameLimit {
+		names.fake[udpPeer{net.ParseAddress("198.51.100.1"), net.Port(10000 + i)}] = net.ParseAddress("198.18.0.99")
+	}
+
+	c.noteLiteral(literalPeer)
+	if got := c.appPeer(literalPeer); got != literalPeer {
+		t.Errorf("appPeer(%v) = %v, want %v", literalPeer, got, literalPeer)
+	}
+	// First name's own port still maps back to the fake address.
+	if got := c.appPeer(net.UDPDestination(host, fakeFirst.Port)); got != fakeFirst {
+		t.Errorf("appPeer(first port) = %v, want %v", got, fakeFirst)
 	}
 }

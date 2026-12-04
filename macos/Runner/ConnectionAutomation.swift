@@ -102,7 +102,7 @@ enum ConnectionSupportSnapshot {
       "disconnecting", "reasserting", "reconnecting", "invalid", "failed", "unavailable"]
     var counters: [String: Any] = [:]
     for key in ["generation", "uptimeSeconds", "uplinkBytes", "downlinkBytes", "txBytes", "rxBytes",
-                "tcpConnections", "udpConnections", "memoryBytes", "metricsAvailable", "resourceRecoveryRequired"] {
+                "tcpConnections", "udpConnections", "memoryBytes", "metricsAvailable", "bridgeLost", "resourceRecoveryRequired"] {
       if let value = provider[key] as? NSNumber, value.doubleValue.isFinite { counters[key] = value }
     }
     if let source = provider["counters"] as? [String: Any] {
@@ -179,6 +179,16 @@ struct ProbeDiagnostic {
 
 // Pure policy. All scheduling uses monotonic seconds supplied by the owning app.
 struct AutomationPolicy {
+  /// A lowest-latency round times this many samples over one probe's connection, after a warm-up request.
+  static let roundSamples = 3
+  /// How long a probe of `samples` requests may take: its warm-up and each sample keep `timeout` seconds
+  /// each, as separate probes did.
+  static func probeSeconds(timeout: Int, samples: Int) -> Double { Double(timeout * (max(samples, 0) + 1)) }
+  /// Whether a probe of `timeout` and `samples` still fits before `deadline` at `now`.
+  static func probeFits(now: Double, deadline: Double?, timeout: Int, samples: Int) -> Bool {
+    deadline.map { now + probeSeconds(timeout: timeout, samples: samples) < $0 } ?? true
+  }
+
   struct Episode: Codable {
     var schemaVersion = 1
     var attempts = 0
@@ -191,8 +201,8 @@ struct AutomationPolicy {
     let epoch: UInt64
     let reference: String
     var median: Double? {
-      guard samples.count == 3, samples.allSatisfy({ $0.isFinite && $0 >= 0 }) else { return nil }
-      return samples.sorted()[1]
+      guard (1...3).contains(samples.count), samples.allSatisfy({ $0.isFinite && $0 >= 0 }) else { return nil }
+      return samples.sorted()[(samples.count - 1) / 2]
     }
   }
 
@@ -215,6 +225,8 @@ struct AutomationPolicy {
   private(set) var exhaustions = 0
   private(set) var unattendedRearmAt: Double?
   private var rotation = 0
+  // The first server a deadline left unmeasured: the next round starts with it.
+  private var resumeAt: String?
   // Mobile whitelists pass Russian addresses only: set when a Russian-entry
   // server passes after two foreign-entry ones failed, cleared by a foreign pass.
   private(set) var whitelist = false
@@ -245,6 +257,7 @@ struct AutomationPolicy {
       cooldown.removeAll()
       invalid.removeAll()
       rotation = 0
+      resumeAt = nil
       lastSwitch = nil
       lastOptimization = nil
     }
@@ -398,13 +411,19 @@ struct AutomationPolicy {
   mutating func round(nodes: [String], current: String?, now: Double) -> [String] {
     let eligible = nodes.filter { !invalid.contains($0) && (cooldown[$0] ?? 0) <= now }
     let rest = eligible.filter { $0 != current }
-    let offset = rest.isEmpty ? 0 : rotation % rest.count
+    let resume = resumeAt.flatMap { rest.firstIndex(of: $0) }
+    resumeAt = nil
+    let offset = rest.isEmpty ? 0 : resume ?? rotation % rest.count
     let ordered = Array(rest.dropFirst(offset)) + Array(rest.prefix(offset))
     let first = current.flatMap { eligible.contains($0) ? [$0] : nil } ?? []
     let result = Array((first + ordered).prefix(10))
     if !rest.isEmpty { rotation = (offset + max(0, result.count - first.count)) % rest.count }
     return result
   }
+
+  /// The last round ended before measuring `id`: the next starts with it, so servers after a
+  /// deadline's cut are not left out round after round.
+  mutating func roundStopped(_ id: String) { resumeAt = id }
 
   /// DPI cuts UDP transports and unusual ports first; TCP 443 looks like HTTPS.
   static func tcp443(_ outbound: [String: Any]) -> Bool {
@@ -470,6 +489,44 @@ struct AutomationPolicy {
     return best
   }
 
+  /// Whether the running core changes servers by itself and has one left to try, by the provider's
+  /// "failover" (nil for a core that has one server). It then leaves a failed server at once and without
+  /// a restart, and a failed health check only reports. Once every server it has failed, recovery is the
+  /// controller's again: a restart looks the servers' names up anew and reaches the servers the core was
+  /// not given.
+  static func coreSelects(_ failover: [String: Any]?) -> Bool {
+    failover != nil && failover?["exhausted"] as? Bool != true
+  }
+
+  /// Whether a failed check is left to a core that changes servers by itself (`failover`: the provider's
+  /// read of it), and only reports. `confirmed`: what `failedHealth` said of this failure, the third in a
+  /// row with no move of the core between (a move the selection follows starts the count over). That one
+  /// is recovery's: its check goes through the packet path, the core's own through each server, so
+  /// packets that do not reach a core whose servers all answer would otherwise never be repaired.
+  static func leftToCore(_ failure: AutomationFailure, confirmed: Bool, failover: [String: Any]?) -> Bool {
+    failure == .endpointFailure && !confirmed && coreSelects(failover)
+  }
+
+  /// Whether what goes through the tunnel now goes through `server`: a core that moved to another one by
+  /// itself (`failover`, its selector's state) carries a check through that one, whatever the selection is.
+  static func coreOn(_ failover: [String: Any]?, server: String) -> Bool {
+    (failover?["active"] as? String).map { $0 == server } ?? true
+  }
+
+  /// How many servers a plan may name for its core to move to (TunnelFailover.maxServers in the extension).
+  static let coreServerLimit = 16
+
+  /// The servers a core takes to move to, of `eligible` in the user's order: all of them, or with more
+  /// than `limit` the ones the saved plan of this tunnel names (`kept`) before the others. The plan of the
+  /// server the core moved to then names the servers of the plan that runs, which is what lets the
+  /// provider take it without a restart (TunnelPlan.adopts).
+  static func standIns(_ eligible: [String], kept: Set<String>, limit: Int) -> [String] {
+    guard eligible.count > limit else { return eligible }
+    var chosen = Set(eligible.filter(kept.contains).prefix(limit))
+    for server in eligible where chosen.count < limit { chosen.insert(server) }
+    return eligible.filter(chosen.contains)
+  }
+
   /// What the provider says of the running server's transfer checks, at each read of it: true when it newly
   /// confirmed a stall, which makes the health check due now, as desktop and Android do. A passing check,
   /// or another server running, ends the hold of `restartForStall`.
@@ -483,6 +540,13 @@ struct AutomationPolicy {
     stallSession = session
     if let healthAt, healthAt > now { self.healthAt = now }
     return true
+  }
+
+  /// The core moved its traffic to another server by itself: the round that follows it there is due now.
+  /// The time is kept here, as a newly confirmed stall's is, so that whatever asks for the next round after
+  /// this read finds the same one. A retry that waits keeps its own time.
+  mutating func coreMoved(now: Double) {
+    if let healthAt, healthAt > now { self.healthAt = now }
   }
 
   /// Whether recovery may restart `server` for its confirmed stall: once per stall episode.
@@ -505,21 +569,44 @@ struct AutomationPolicy {
     // Nested candidate measurements depend on the active node too.
     invalidate()
   }
+
+  /// The core moved to another server by itself and the selection followed it. The retries that waited were
+  /// the server's it left: none of them reconnects the one it runs on now, which is checked as a new
+  /// connection is.
+  mutating func followed(now: Double) {
+    switched(now: now)
+    rearm(now: now)
+  }
 }
 
-/// Restarts of a core that stopped by itself, which the app makes while recovery is off:
+/// Restarts of a core or packet bridge that stopped by itself:
 /// at most two in ten minutes, then the connection stays failed until the user acts.
 struct CoreRestartBudget: Equatable {
   static let limit = 2
   static let window = 600.0
+  static let bridgeRestartsKey = "ElarniBridgeRestartsV1"
   private(set) var restarts: [Double] = []
 
+  init(restarts: [Double] = []) {
+    self.restarts = restarts
+  }
+
+  init(defaults: UserDefaults, key: String = bridgeRestartsKey, now: Double = Date().timeIntervalSince1970) {
+    let saved = defaults.array(forKey: key) as? [Double] ?? []
+    self.restarts = Array(saved.filter { $0.isFinite && $0 <= now && now - $0 < Self.window }.suffix(Self.limit))
+  }
+
+  func save(to defaults: UserDefaults, key: String = bridgeRestartsKey, now: Double) {
+    let active = restarts.filter { $0.isFinite && $0 <= now && now - $0 < Self.window }
+    defaults.set(active, forKey: key)
+  }
+
   func allows(now: Double) -> Bool {
-    restarts.filter { now - $0 < Self.window }.count < Self.limit
+    restarts.filter { $0.isFinite && $0 <= now && now - $0 < Self.window }.count < Self.limit
   }
 
   mutating func take(now: Double) -> Bool {
-    restarts.removeAll { now - $0 >= Self.window }
+    restarts.removeAll { !$0.isFinite || $0 > now || now - $0 >= Self.window }
     guard restarts.count < Self.limit else { return false }
     restarts.append(now)
     return true
@@ -529,6 +616,14 @@ struct CoreRestartBudget: Equatable {
   /// leaks, but carries no traffic until a restart. The iPhone app reads it the same way.
   static func coreFailed(_ provider: [String: Any]) -> Bool {
     ["protectedFailure", "quarantinedFailClosed"].contains(provider["state"] as? String ?? "")
+      || provider["bridgeLost"] as? Bool == true
       || provider["resourceRecoveryRequired"] as? Bool == true
+  }
+
+  /// The provider's packet bridge stopped on its own and cleanup was not quarantined: a live core
+  /// switch cannot replace the bridge, so only stopping and starting the provider recovers it.
+  static func bridgeLost(_ provider: [String: Any]) -> Bool {
+    provider["state"] as? String != "quarantinedFailClosed"
+      && provider["bridgeLost"] as? Bool == true
   }
 }

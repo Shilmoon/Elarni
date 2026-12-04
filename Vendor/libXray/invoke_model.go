@@ -25,6 +25,7 @@ const (
 	LibXrayMethodReleaseProbe                LibXrayMethod = "releaseProbe"
 	LibXrayMethodFetchSubscription           LibXrayMethod = "fetchSubscription"
 	LibXrayMethodFetchResource               LibXrayMethod = "fetchResource"
+	LibXrayMethodSubscriptionAccountInfo     LibXrayMethod = "subscriptionAccountInfo"
 	LibXrayMethodDownloadUpdate              LibXrayMethod = "downloadUpdate"
 	LibXrayMethodPrepareFetch                LibXrayMethod = "prepareFetch"
 	LibXrayMethodCancelFetch                 LibXrayMethod = "cancelFetch"
@@ -40,6 +41,7 @@ const (
 	LibXrayMethodReadConnections             LibXrayMethod = "readConnections"
 	LibXrayMethodMoveOpenedConnections       LibXrayMethod = "moveOpenedConnections"
 	LibXrayMethodSocketPathChanged           LibXrayMethod = "socketPathChanged"
+	LibXrayMethodReadFailover                LibXrayMethod = "readFailover"
 )
 
 type LibXrayInvokeRequest struct {
@@ -96,6 +98,9 @@ type ClientImportRequest struct {
 	Text             string            `json:"text"`
 	SourceURL        string            `json:"sourceURL,omitempty"`
 	MigrationHeaders map[string]string `json:"migrationHeaders,omitempty"`
+	// Headers are the feed's headers as fetchSubscription returned them; the reply then reads what
+	// the provider said (provider) and takes the move hints from them when migrationHeaders is absent.
+	Headers map[string]string `json:"headers,omitempty"`
 }
 
 type ConvertXrayJsonToShareLinksRequest struct {
@@ -133,6 +138,9 @@ type PingRequest struct {
 	// send nothing once the answer started.
 	Transfer       bool `json:"transfer,omitempty"`
 	TransferIdleMs int  `json:"transferIdleMs,omitempty"`
+	// Samples, from 1 to 5, times that many requests over one connection after a warm-up
+	// request instead of measuring as Mode does: one handshake to the server for them all.
+	Samples int `json:"samples,omitempty"`
 }
 
 type PingResponse struct {
@@ -142,10 +150,20 @@ type PingResponse struct {
 	// A transfer check's verdict (ok, stalled or inconclusive) and the body bytes it received.
 	Verdict       string `json:"verdict,omitempty"`
 	TransferBytes int64  `json:"transferBytes,omitempty"`
+	// Delays are the samples available on the one connection; Delay is their median.
+	Delays []int64 `json:"delays,omitempty"`
 }
 
 type RunXrayFromJSONRequest struct {
 	ConfigJSON string `json:"configJSON,omitempty"`
+	// The servers the core changes between by itself (xray/failover.go); none without it.
+	Failover *xray.FailoverSpec `json:"failover,omitempty"`
+}
+
+// ReadFailoverResponse is the selector of the running core; Running is false without one.
+type ReadFailoverResponse struct {
+	Running bool                 `json:"running"`
+	Status  *xray.FailoverStatus `json:"status,omitempty"`
 }
 
 type XrayVersionResponse struct {

@@ -204,6 +204,27 @@ fn new_bridge(
     max_packet_bytes: usize,
     udp_timeout: u64,
 ) -> *mut ElarniPacketBridge {
+    create_bridge(
+        proxy,
+        mtu,
+        tcp_max_sessions,
+        udp_max_sessions,
+        queue_packets,
+        max_packet_bytes,
+        udp_timeout,
+    )
+    .map_or(ptr::null_mut(), Box::into_raw)
+}
+
+fn create_bridge(
+    proxy: ArgProxy,
+    mtu: u16,
+    tcp_max_sessions: usize,
+    udp_max_sessions: usize,
+    queue_packets: usize,
+    max_packet_bytes: usize,
+    udp_timeout: u64,
+) -> Option<Box<ElarniPacketBridge>> {
     if proxy.addr.port() == 0
         || !(1..=600).contains(&udp_timeout)
         || usize::from(mtu) < MIN_PACKET_BYTES
@@ -215,7 +236,7 @@ fn new_bridge(
         || queue_packets > MAX_QUEUE_PACKETS
         || !(MIN_PACKET_BYTES..=MAX_PACKET_BYTES).contains(&max_packet_bytes)
     {
-        return ptr::null_mut();
+        return None;
     }
 
     let (sender, receiver) = mpsc::channel(queue_packets);
@@ -236,6 +257,8 @@ fn new_bridge(
     );
     let thread_cancellation = cancellation.clone();
     let thread_state = state.clone();
+    let thread_output = output.clone();
+    let thread_output_ready = output_ready.clone();
     let session_metrics = Arc::new(tun2proxy::SessionMetrics::default());
     let args = Args {
         proxy,
@@ -277,12 +300,16 @@ fn new_bridge(
             let _ = thread_state.fetch_update(Ordering::AcqRel, Ordering::Acquire, |current| {
                 (current != ElarniPacketState::Failed as u8).then_some(final_state as u8)
             });
+            // A worker that ends on its own must wake a reader sleeping on an empty queue, as stop
+            // does; taking the lock orders this wake after the reader's last look at the state.
+            drop(thread_output.lock());
+            thread_output_ready.notify_all();
         });
     let Ok(worker) = worker else {
-        return ptr::null_mut();
+        return None;
     };
 
-    Box::into_raw(Box::new(ElarniPacketBridge {
+    Some(Box::new(ElarniPacketBridge {
         input: sender,
         input_room,
         submit_wait: SUBMIT_WAIT,
@@ -443,15 +470,31 @@ pub unsafe extern "C" fn elarni_packet_bridge_wait(
     let Some(bridge) = (unsafe { bridge.as_ref() }) else {
         return ElarniPacketStatus::InvalidArgument;
     };
+    wait_for_output(bridge, Duration::from_millis(timeout_ms.into()), || {})
+}
+
+/// The wait behind `elarni_packet_bridge_wait`. `sleeping` runs each time the waiter has found no
+/// packet on a running bridge and is about to sleep, with the output lock still held: no wake can
+/// come between it and the sleep.
+fn wait_for_output(
+    bridge: &ElarniPacketBridge,
+    timeout: Duration,
+    mut sleeping: impl FnMut(),
+) -> ElarniPacketStatus {
     let running = || bridge.state.load(Ordering::Acquire) == ElarniPacketState::Running as u8;
     let Ok(queue) = bridge.output.lock() else {
         return ElarniPacketStatus::InternalError;
     };
-    let Ok((queue, _)) = bridge.output_ready.wait_timeout_while(
-        queue,
-        Duration::from_millis(timeout_ms.into()),
-        |queue| queue.front().is_none() && running(),
-    ) else {
+    let Ok((queue, _)) = bridge
+        .output_ready
+        .wait_timeout_while(queue, timeout, |queue| {
+            let sleep = queue.front().is_none() && running();
+            if sleep {
+                sleeping();
+            }
+            sleep
+        })
+    else {
         return ElarniPacketStatus::InternalError;
     };
     if queue.front().is_some() {
@@ -501,6 +544,10 @@ pub unsafe extern "C" fn elarni_packet_bridge_state(
     let Some(bridge) = (unsafe { bridge.as_ref() }) else {
         return ElarniPacketState::Failed;
     };
+    bridge_state(bridge)
+}
+
+fn bridge_state(bridge: &ElarniPacketBridge) -> ElarniPacketState {
     match bridge.state.load(Ordering::Acquire) {
         0 => ElarniPacketState::Starting,
         1 => ElarniPacketState::Running,
@@ -519,6 +566,10 @@ pub unsafe extern "C" fn elarni_packet_bridge_stop(
     let Some(bridge) = (unsafe { bridge.as_ref() }) else {
         return ElarniPacketStatus::InvalidArgument;
     };
+    stop_bridge(bridge)
+}
+
+fn stop_bridge(bridge: &ElarniPacketBridge) -> ElarniPacketStatus {
     let current = bridge.state.load(Ordering::Acquire);
     if current != ElarniPacketState::Failed as u8 && current != ElarniPacketState::Stopped as u8 {
         bridge

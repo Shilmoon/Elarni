@@ -209,6 +209,9 @@ class _ConnectionRecoveryDialogState extends State<ConnectionRecoveryDialog> {
           if (widget.snapshot['policySupported'] == false) ...[
             const SizedBox(height: 12),
             Text(ConnectionIssue.forCode('unsupportedPolicy').description),
+          ] else if (widget.snapshot['checksSupported'] == false) ...[
+            const SizedBox(height: 12),
+            Text(l10n.recoveryBackupsWithoutChecks),
           ],
           if (_mode == 'orderedFallback' || _mode == 'lowestLatency') ...[
             const SizedBox(height: 16),

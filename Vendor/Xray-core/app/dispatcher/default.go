@@ -309,11 +309,22 @@ func (d *DefaultDispatcher) resumedQUIC(ctx context.Context, ob *session.Outboun
 	return destination
 }
 
+// pinned returns ctx for a flow that enters here (Elarni): the server in use, its rules and its
+// DNS are the flow's from now, before its first bytes are waited for, and stay its own when an
+// outbound sends it back in (routing.Pinner).
+func (d *DefaultDispatcher) pinned(ctx context.Context) context.Context {
+	if pinner, ok := d.router.(routing.Pinner); ok {
+		return pinner.Pin(ctx)
+	}
+	return ctx
+}
+
 // Dispatch implements routing.Dispatcher.
 func (d *DefaultDispatcher) Dispatch(ctx context.Context, destination net.Destination) (*transport.Link, error) {
 	if !destination.IsValid() {
 		panic("Dispatcher: Invalid destination.")
 	}
+	ctx = d.pinned(ctx)
 	outbounds := session.OutboundsFromContext(ctx)
 	if len(outbounds) == 0 {
 		outbounds = []*session.Outbound{{}}
@@ -376,6 +387,7 @@ func (d *DefaultDispatcher) DispatchLink(ctx context.Context, destination net.De
 	if !destination.IsValid() {
 		return errors.New("Dispatcher: Invalid destination.")
 	}
+	ctx = d.pinned(ctx)
 	outbounds := session.OutboundsFromContext(ctx)
 	if len(outbounds) == 0 {
 		outbounds = []*session.Outbound{{}}

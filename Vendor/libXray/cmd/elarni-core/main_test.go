@@ -68,7 +68,7 @@ func TestPersistedProfilesCannotEnableLocalFileSideEffects(t *testing.T) {
 	if _, err, handled := dataRequest("validateConfig", payload); !handled || err == nil {
 		t.Error("preflight accepted persisted key logging")
 	}
-	_, _, err := xray.PingJSONWithPreparation(context.Background(), config, 1, "http://127.0.0.1:1", "", "GET", "default", "baseline", nil)
+	_, _, _, err := xray.PingJSONWithPreparation(context.Background(), config, 1, "http://127.0.0.1:1", "", "GET", "default", "baseline", 0, nil)
 	if err == nil || !strings.Contains(err.Error(), "key logging") {
 		t.Errorf("probe did not reject persisted key logging before startup: %v", err)
 	}
@@ -684,5 +684,131 @@ func TestCoreStreamsItsNewRedactedLogLines(t *testing.T) {
 		<-done
 		_ = input.Close()
 		_ = child.Close()
+	}
+}
+
+// readPathEvent reads the core's lines up to its next path report and returns the generation in it.
+func readPathEvent(t *testing.T, reader *bufio.Reader) uint64 {
+	t.Helper()
+	lines := make(chan string, 1)
+	for {
+		go func() {
+			line, err := reader.ReadString('\n')
+			if err != nil {
+				line = ""
+			}
+			lines <- line
+		}()
+		var line string
+		select {
+		case line = <-lines:
+		case <-time.After(5 * time.Second):
+			t.Fatal("no path report")
+		}
+		var event struct {
+			Event string `json:"event"`
+			Data  struct {
+				Generation *uint64 `json:"generation"`
+			} `json:"data"`
+		}
+		if line == "" || json.Unmarshal([]byte(line), &event) != nil {
+			t.Fatalf("the core wrote %q", line)
+		}
+		if event.Event == "path" {
+			if event.Data.Generation == nil {
+				t.Fatalf("a path report without its generation: %q", line)
+			}
+			return *event.Data.Generation
+		}
+	}
+}
+
+// R11: the live proxy core (System proxy, or SOCKS and HTTP without the VPN) has no tunnel helper to tell it
+// about a network change. It watches the path itself from its start until it stops, and the app hears of
+// each change it reported to its connections (R10), first the generation it started on.
+func TestProxyCoreHearsAPathChangeUntilItStops(t *testing.T) {
+	path := &fakePath{current: testRoute{2, "192.0.2.1", "192.0.2.10"}}
+	var watching, stopped atomic.Bool
+	previous := proxyPathWatch
+	proxyPathWatch = func(moved func()) func() {
+		watching.Store(true)
+		stop := observePath(pathSource[testRoute]{read: path.read, subscriptions: []pathSubscribe{path.subscription}}, testPathTiming, moved)
+		return func() { stop(); stopped.Store(true) }
+	}
+	defer func() { proxyPathWatch = previous }()
+	input, parent := io.Pipe()
+	output, child := io.Pipe()
+	defer input.Close()
+	defer parent.Close()
+	defer output.Close()
+	defer child.Close()
+	done := make(chan int, 1)
+	go func() {
+		done <- serve(input, child, func(string) response {
+			return response{text: `{"success":true}`, run: true}
+		}, func() error { return nil }, func() bool { return true }, nil)
+	}()
+	_, _ = io.WriteString(parent, `{"apiVersion":1,"method":"runXrayFromJson","payload":{"streamMetrics":true}}`+"\n")
+	reader := bufio.NewReader(output)
+	if line, err := reader.ReadString('\n'); err != nil || line != "{\"success\":true}\n" {
+		t.Fatal("missing readiness response", line, err)
+	}
+	first := readPathEvent(t, reader)
+	if !watching.Load() {
+		t.Fatal("the proxy core watches no path")
+	}
+	waitSubscribed(t, path)
+	path.set(testRoute{2, "192.0.2.254", "192.0.2.10"})
+	path.event(false)
+	if next := readPathEvent(t, reader); next <= first {
+		t.Fatalf("a gateway change left the path generation at %d (started on %d)", next, first)
+	}
+	_ = parent.Close()
+	select {
+	case <-done:
+	case <-time.After(3 * time.Second):
+		t.Fatal("the core survived its owner")
+	}
+	if !stopped.Load() {
+		t.Fatal("the path observer outlived the core")
+	}
+}
+
+// R10: in VPN mode the tunnel's helper watches the path; the session passes its generation on to the app.
+func TestVPNSessionReportsTheTunnelsPathGeneration(t *testing.T) {
+	var generation atomic.Uint64
+	generation.Store(7)
+	previous := platformPath
+	platformPath = func() (uint64, bool) { return generation.Load(), true }
+	defer func() { platformPath = previous }()
+	input, parent := io.Pipe()
+	output, child := io.Pipe()
+	defer input.Close()
+	defer parent.Close()
+	defer output.Close()
+	defer child.Close()
+	done := make(chan int, 1)
+	go func() {
+		done <- serve(input, child, func(raw string) response {
+			return response{text: `{"success":true}`, run: true, session: true}
+		}, func() error { return nil }, func() bool { return true }, func() bool { return true })
+	}()
+	_, _ = io.WriteString(parent, `{"apiVersion":1,"method":"runVPN","payload":{"reuseSession":true,"streamMetrics":true}}`+"\n")
+	reader := bufio.NewReader(output)
+	if line, err := reader.ReadString('\n'); err != nil || line != "{\"success\":true}\n" {
+		t.Fatal("missing start response", line, err)
+	}
+	if got := readPathEvent(t, reader); got != 7 {
+		t.Fatalf("the session reported generation %d, want 7", got)
+	}
+	generation.Store(8)
+	if got := readPathEvent(t, reader); got != 8 {
+		t.Fatalf("the session reported generation %d, want 8", got)
+	}
+	_ = parent.Close()
+	select {
+	case <-done:
+	case <-time.After(3 * time.Second):
+		t.Fatal("the session survived its owner")
 	}
 }

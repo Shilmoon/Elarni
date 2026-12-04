@@ -4,6 +4,8 @@ import (
 	"context"
 	"reflect"
 	"sync"
+	"sync/atomic"
+	"weak"
 
 	"github.com/xtls/xray-core/common"
 	"github.com/xtls/xray-core/common/errors"
@@ -85,10 +87,21 @@ type Instance struct {
 	pendingResolutions         []resolution
 	pendingOptionalResolutions []resolution
 	running                    bool
-	resolveLock                sync.Mutex
+	// inboundFailed is set when an inbound of this instance ended by itself, see ReportInboundFailure (Elarni)
+	inboundFailed atomic.Bool
+	resolveLock   sync.Mutex
 
 	ctx context.Context
 }
+
+// ReportInboundFailure says that an inbound of this instance ended by itself and carries nothing any more, as a
+// tun that is gone does. It is the instance's that started the inbound: a late report of one that was stopped
+// leaves the instance that replaced it as it is (Elarni)
+func (server *Instance) ReportInboundFailure() { server.inboundFailed.Store(true) }
+
+// IsHealthy tells whether the instance runs with none of its inbounds ended by itself: what its owner is told
+// as running. An instance that is not healthy still has to be closed (Elarni)
+func (server *Instance) IsHealthy() bool { return server.IsRunning() && !server.inboundFailed.Load() }
 
 // Instance state
 func (server *Instance) IsRunning() bool {
@@ -229,7 +242,9 @@ func initInstanceWithConfig(config *Config, server *Instance) (bool, error) {
 		}
 	}
 
-	internet.InitSystemDialer(
+	// Elarni: by a weak pointer, which names the core and does not keep it (ForgetSystemDialer).
+	internet.InitSystemDialerOf(
+		weak.Make(server),
 		server.GetFeature(dns.ClientType()).(dns.Client),
 		func() outbound.Manager {
 			obm, _ := server.GetFeature(outbound.ManagerType()).(outbound.Manager)
@@ -277,6 +292,12 @@ func (s *Instance) Close() error {
 	}
 
 	return nil
+}
+
+// ForgetSystemDialer takes this core's DNS and outbounds off the system dialer, when they are still
+// what it holds (Elarni): they keep the core's rules in memory until the next core is made.
+func (s *Instance) ForgetSystemDialer() {
+	internet.ForgetSystemDialerOf(weak.Make(s))
 }
 
 // RequireFeatures registers a callback, which will be called when all dependent features are registered.

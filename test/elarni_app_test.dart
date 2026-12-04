@@ -127,11 +127,48 @@ Future<void> selectCategory(
   await tester.pumpAndSettle();
 }
 
-Future<void> openPerAppRouting(WidgetTester tester) async {
+/// Opens the Routing page on its path, with the profile picker and the
+/// shown profile's menu; Routing opens on the view it was left on, so a view
+/// open already is left first.
+Future<void> openRoutingOverview(WidgetTester tester) async {
   await openRouting(tester);
-  await tester.tap(find.widgetWithText(Tab, 'Per-app routing'));
+  if (find.byKey(const Key('routing-back')).evaluate().isNotEmpty) {
+    await tester.tap(find.byKey(const Key('routing-back')));
+    await tester.pumpAndSettle();
+  }
+}
+
+/// Opens the Routing page on the profile named [name], picked in its picker
+/// unless the page shows it already.
+Future<void> showRoutingProfile(WidgetTester tester, String name) async {
+  await openRoutingOverview(tester);
+  final picker = find.byKey(const Key('routing-profile-picker'));
+  if (find
+      .descendant(of: picker, matching: find.text(name))
+      .evaluate()
+      .isNotEmpty) {
+    return;
+  }
+  await tester.tap(picker);
+  await tester.pumpAndSettle();
+  await tester.tap(find.text(name).last);
   await tester.pumpAndSettle();
 }
+
+/// Opens a step's page from the Routing page's overview.
+Future<void> _openRoutingView(WidgetTester tester, String key) async {
+  await openRoutingOverview(tester);
+  await tester.ensureVisible(find.byKey(Key(key)));
+  await tester.pumpAndSettle();
+  await tester.tap(find.byKey(Key(key)));
+  await tester.pumpAndSettle();
+}
+
+Future<void> openPerAppRouting(WidgetTester tester) =>
+    _openRoutingView(tester, 'routing-edit-apps');
+
+Future<void> openNetworkRoutes(WidgetTester tester) =>
+    _openRoutingView(tester, 'routing-edit-network');
 
 /// Answers the desktop host as the per-app editor and the preferences use it:
 /// no apps to list, and preferences kept in memory. Returns them as stored.
@@ -799,7 +836,74 @@ void main() {
     );
 
     testWidgets(
-      'bulk ping runs at most two probes per SNI at once on ${platform.name}',
+      'a test batch waits out the spacing of the batch before it on ${platform.name}',
+      (tester) async {
+        // Test all starts its own batch right after the load batch; its first
+        // test shares a server with the test the load batch just started.
+        final calls = <String>[];
+        SubscriptionNode server(String id) => SubscriptionNode(
+          id: id,
+          name: 'Node $id',
+          protocol: 'VLESS',
+          transport: 'tcp',
+          security: 'reality',
+          selected: false,
+          probeKeys: {'sni-$id.example', 'shared.example'},
+        );
+        final control = FakeTunnelControl()
+          ..snapshot = SubscriptionSnapshot(
+            subscriptions: [
+              SubscriptionGroup(
+                id: 'group',
+                name: 'Fixture',
+                status: 'ready',
+                nodes: [server('a0'), server('b0')],
+              ),
+            ],
+          )
+          ..onPing = (id) {
+            calls.add(id);
+            return Future.value(
+              PingResult(
+                nodeId: id,
+                status: 'success',
+                latencyMs: 10,
+                timestamp: DateTime.now().millisecondsSinceEpoch / 1000,
+              ),
+            );
+          };
+        // Tall enough that Test all is built and shown without scrolling.
+        await tester.binding.setSurfaceSize(const Size(1200, 3000));
+        addTearDown(() => tester.binding.setSurfaceSize(null));
+        await tester.pumpWidget(
+          ElarniApp(
+            tunnelControl: control,
+            windows: platform == TargetPlatform.windows,
+          ),
+        );
+        await tester.pump(const Duration(milliseconds: 10));
+        expect(calls, ['a0']);
+        for (var i = 0; i < 100 && calls.length < 2; i++) {
+          await tester.pump(const Duration(milliseconds: 10));
+        }
+        expect(calls, ['a0', 'b0']);
+        await tester.tap(find.byKey(const Key('ping-all')));
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 300));
+        expect(calls, [
+          'a0',
+          'b0',
+        ], reason: 'the next batch started within 500 ms of b0');
+        await tester.pump(const Duration(milliseconds: 250));
+        expect(calls, ['a0', 'b0', 'a0']);
+        await tester.pumpWidget(const SizedBox());
+        await tester.pump(const Duration(seconds: 1));
+      },
+      variant: TargetPlatformVariant.only(platform),
+    );
+
+    testWidgets(
+      'bulk ping spaces shared endpoints and caps concurrent probes on ${platform.name}',
       (tester) async {
         // TSPU freezes an SNI after more than 3 near-simultaneous handshakes.
         final pending = List.generate(8, (_) => Completer<PingResult>());
@@ -820,7 +924,10 @@ void main() {
                       transport: 'tcp',
                       security: 'reality',
                       selected: false,
-                      probeKey: i < 6 ? 'shared.example' : 'other.example',
+                      probeKeys: {
+                        'sni-$i.example',
+                        i < 6 ? 'shared.example' : 'other.example',
+                      },
                     ),
                 ],
               ),
@@ -835,6 +942,11 @@ void main() {
           ),
         );
         await tester.pumpAndSettle();
+        // The first open group is tested on load and also follows the spacing.
+        for (var i = 0; i < 8; i++) {
+          await tester.pump(const Duration(milliseconds: 500));
+        }
+        await tester.pumpAndSettle();
         control.onPing = (id) {
           calls.add(int.parse(id));
           return pending[int.parse(id)].future;
@@ -848,6 +960,12 @@ void main() {
         await reveal(tester, find.byKey(const Key('ping-all')));
         await tester.tap(find.byKey(const Key('ping-all')));
         await tester.pump();
+        expect(calls.toSet(), {0, 6});
+        await tester.pump(const Duration(milliseconds: 499));
+        expect(calls.toSet(), {0, 6});
+        await tester.pump(const Duration(milliseconds: 1));
+        expect(calls.toSet(), {0, 1, 6, 7});
+        await tester.pump(const Duration(milliseconds: 500));
         expect(calls.toSet(), {0, 1, 6, 7});
         pending[0].complete(passed(0));
         await tester.pump();
@@ -856,7 +974,7 @@ void main() {
         for (var i = 1; i < 8; i++) {
           if (!pending[i].isCompleted) pending[i].complete(passed(i));
           await tester.pump();
-          await tester.pump(const Duration(milliseconds: 16));
+          await tester.pump(const Duration(milliseconds: 500));
         }
         await tester.pumpAndSettle();
         expect(calls.toSet(), {0, 1, 2, 3, 4, 5, 6, 7});
@@ -885,7 +1003,7 @@ void main() {
                       transport: 'tcp',
                       security: 'reality',
                       selected: false,
-                      probeKey: 'shared.example',
+                      probeKeys: const {'shared.example'},
                     ),
                 ],
               ),
@@ -899,6 +1017,10 @@ void main() {
             windows: platform == TargetPlatform.windows,
           ),
         );
+        await tester.pumpAndSettle();
+        for (var i = 0; i < 6; i++) {
+          await tester.pump(const Duration(milliseconds: 500));
+        }
         await tester.pumpAndSettle();
         control.pingCalls.clear();
         control.onPing = (id) => pending[int.parse(id)].future;
@@ -914,6 +1036,7 @@ void main() {
         await reveal(tester, find.byKey(const Key('ping-all')));
         await tester.tap(find.byKey(const Key('ping-all')));
         await tester.pump();
+        await tester.pump(const Duration(milliseconds: 500));
         // Two probes share the SNI; the rest wait for them.
         expect(called(), ['0', '1']);
         expect(find.text('Testing…'), findsWidgets);
@@ -946,6 +1069,10 @@ void main() {
           pending[i].complete(passed(i));
         }
         await tester.tap(find.byKey(const Key('ping-all')));
+        await tester.pumpAndSettle();
+        for (var i = 0; i < 6; i++) {
+          await tester.pump(const Duration(milliseconds: 500));
+        }
         await tester.pumpAndSettle();
         expect(called().toSet(), {'0', '1', '2', '3', '4', '5'});
         expect(find.text('41 ms'), findsWidgets);
@@ -2301,6 +2428,36 @@ void main() {
     expect(find.text('Approve unsafe subscription?'), findsNothing);
   });
 
+  // On macOS a provider's update or removal changes its routing records too.
+  testWidgets('updating or deleting a subscription reads routing again', (
+    tester,
+  ) async {
+    final deleted = <String>[];
+    final control = _DeletingControl(deleted);
+    await tester.binding.setSurfaceSize(const Size(1200, 900));
+    addTearDown(() => tester.binding.setSurfaceSize(null));
+    await tester.pumpWidget(ElarniApp(tunnelControl: control, windows: true));
+    await tester.pumpAndSettle();
+    final reads = control.routingReads;
+    await openSubscriptions(tester);
+    await tester.tap(find.byKey(const ValueKey('refresh-subscription:group')));
+    await tester.pumpAndSettle();
+    expect(control.routingReads, reads + 1);
+    await tester.tap(find.byKey(const ValueKey('subscription-actions:group')));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Delete').last);
+    await tester.pumpAndSettle();
+    await tester.tap(
+      find.descendant(
+        of: find.byType(AlertDialog),
+        matching: find.widgetWithText(FilledButton, 'Delete'),
+      ),
+    );
+    await tester.pumpAndSettle();
+    expect(deleted, ['group']);
+    expect(control.routingReads, reads + 2);
+  });
+
   // macOS words the server a refresh replaced in the refresh's result.
   testWidgets('a refresh result notice is shown once', (tester) async {
     const notice = 'Node A is gone from Fixture. Connected to Node B.';
@@ -2725,7 +2882,7 @@ void main() {
       },
     );
 
-  testWidgets('route toggle keeps per-app edits made since the last rebuild', (
+  testWidgets('a route checkbox saved while per-app edits are open keeps both', (
     tester,
   ) async {
     const desktop = MethodChannel('com.elarni/desktop');
@@ -2746,18 +2903,28 @@ void main() {
       );
     await pumpApp(tester, control);
     await openPerAppRouting(tester);
-    await reveal(tester, find.text('Advanced network routes'));
-    await tester.tap(find.text('Advanced network routes'));
+    // The narrowed routes note opens the tab where they are set.
+    await reveal(tester, find.byKey(const Key('per-app-open-network-routes')));
+    await tester.tap(find.byKey(const Key('per-app-open-network-routes')));
     await tester.pumpAndSettle();
-    // The mode change rebuilds only the editor, not the route toggles.
+    expect(find.byKey(const Key('per-app-routing-mode')), findsNothing);
+    await reveal(tester, find.text('Enforce tunnel routes'));
+    await tester.tap(find.text('Enforce tunnel routes'));
+    await tester.pump();
+    // Back on per-app routing within the pause, the mode changes unsaved
+    // while the checkbox saves itself.
+    await tester.tap(find.byKey(const Key('routing-back')));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const Key('routing-edit-apps')));
+    await tester.pumpAndSettle();
     await reveal(tester, find.byKey(const Key('per-app-routing-mode')));
     await tester.tap(find.byKey(const Key('per-app-routing-mode')));
     await tester.pumpAndSettle();
     await tester.tap(find.widgetWithText(MenuItemButton, 'Only selected'));
+    await tester.pump(settingsAutoApplyDelay);
     await tester.pumpAndSettle();
-    await reveal(tester, find.text('Enforce tunnel routes'));
-    await tester.tap(find.text('Enforce tunnel routes'));
-    await tester.pumpAndSettle();
+    expect(control.settings.enforceRoutes, isTrue);
+    expect(control.settings.perAppMode, 'bypass');
     await reveal(tester, find.text('Save changes'));
     await tester.tap(find.text('Save changes'));
     await tester.pumpAndSettle();
@@ -2765,6 +2932,53 @@ void main() {
     expect(control.settings.perAppProcesses, ['curl']);
     expect(control.settings.enforceRoutes, isTrue);
   });
+
+  testWidgets(
+    'a route checkbox saved later keeps a kill switch turned on meanwhile',
+    (tester) async {
+      const desktop = MethodChannel('com.elarni/desktop');
+      final messenger =
+          TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+      messenger.setMockMethodCallHandler(
+        desktop,
+        (call) async => call.method == 'routingApplications' ? [] : null,
+      );
+      addTearDown(() => messenger.setMockMethodCallHandler(desktop, null));
+      final control = FakeTunnelControl()
+        ..settings = const TunnelSettings(
+          xrayTunEnabled: true,
+          includedRoutes: ['10.0.0.0/8'],
+        );
+      await pumpApp(tester, control);
+      // Settings opens on Connection later, without waiting through the pause.
+      await openSettings(tester);
+      await selectCategory(tester, SettingsCategory.connection);
+      await openNetworkRoutes(tester);
+      await reveal(tester, find.text('Enforce tunnel routes'));
+      await tester.tap(find.text('Enforce tunnel routes'));
+      await tester.pump();
+      // Within the pause, the kill switch (Include all networks on macOS) is
+      // turned on in Settings.
+      await tester.tap(find.byKey(const Key('nav-settings')));
+      for (var frame = 0; frame < 5; frame++) {
+        await tester.pump(const Duration(milliseconds: 20));
+      }
+      await tester.ensureVisible(find.text('Kill switch'));
+      await tester.pump();
+      await tester.tap(find.text('Kill switch'));
+      for (var frame = 0; frame < 5; frame++) {
+        await tester.pump(const Duration(milliseconds: 20));
+      }
+      expect(control.settings.includeAllNetworks, isTrue);
+      expect(control.settings.enforceRoutes, isFalse);
+      // The flipped checkbox then meets the kill switch: enforcement cannot go
+      // with it, so it is not saved, and the kill switch stays on.
+      await tester.pump(settingsAutoApplyDelay);
+      await tester.pumpAndSettle();
+      expect(control.settings.includeAllNetworks, isTrue);
+      expect(control.settings.enforceRoutes, isFalse);
+    },
+  );
 
   testWidgets('trusted Wi-Fi networks are edited one name per line', (
     tester,
@@ -4117,38 +4331,83 @@ void main() {
     },
   );
 
-  testWidgets('Routing keeps profiles and per-app routing on their own tabs', (
-    tester,
-  ) async {
-    const desktop = MethodChannel('com.elarni/desktop');
-    final messenger =
-        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
-    messenger.setMockMethodCallHandler(
-      desktop,
-      (call) async => call.method == 'routingApplications' ? [] : null,
-    );
-    addTearDown(() => messenger.setMockMethodCallHandler(desktop, null));
-    await pumpApp(tester, FakeTunnelControl());
-    await openRouting(tester);
-    expect(find.text('No routing profiles'), findsOneWidget);
-    expect(find.byTooltip('Refresh profiles'), findsOneWidget);
-    expect(find.byKey(const Key('per-app-routing-mode')), findsNothing);
-    await tester.tap(find.widgetWithText(Tab, 'Per-app routing'));
-    await tester.pumpAndSettle();
-    expect(find.byKey(const Key('per-app-routing-mode')), findsOneWidget);
-    expect(
-      find.text(
-        'Choose which apps use the VPN. Applies to every subscription.',
-      ),
-      findsOneWidget,
-    );
-    expect(find.text('No routing profiles'), findsNothing);
-    expect(find.byTooltip('Refresh profiles'), findsNothing);
-    // The page comes back on the tab it was left on.
-    await openSubscriptions(tester);
-    await openRouting(tester);
-    expect(find.byKey(const Key('per-app-routing-mode')), findsOneWidget);
-  });
+  testWidgets(
+    'Routing opens on the path, with each step on a page of its own',
+    (tester) async {
+      const desktop = MethodChannel('com.elarni/desktop');
+      final messenger =
+          TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+      messenger.setMockMethodCallHandler(
+        desktop,
+        (call) async => call.method == 'routingApplications' ? [] : null,
+      );
+      addTearDown(() => messenger.setMockMethodCallHandler(desktop, null));
+      await pumpApp(tester, FakeTunnelControl());
+      await openRouting(tester);
+      // The checks a connection passes, in their order, and no editor yet.
+      final steps = [
+        'routing-step-network',
+        'routing-step-apps',
+        'routing-step-rules',
+        'routing-step-other',
+      ];
+      for (final (index, step) in steps.indexed.skip(1)) {
+        expect(
+          tester.getTopLeft(find.byKey(Key(step))).dy,
+          greaterThan(tester.getTopLeft(find.byKey(Key(steps[index - 1]))).dy),
+          reason: step,
+        );
+      }
+      // The profiles are on the path: none yet says where they come from.
+      expect(find.text('No routing profiles'), findsOneWidget);
+      expect(find.byTooltip('Refresh profiles'), findsOneWidget);
+      expect(find.byKey(const Key('routing-profile-picker')), findsNothing);
+      expect(find.byKey(const Key('per-app-routing-mode')), findsNothing);
+      expect(find.text('Enforce tunnel routes'), findsNothing);
+      expect(find.byKey(const Key('routing-back')), findsNothing);
+
+      await openPerAppRouting(tester);
+      expect(find.byKey(const Key('per-app-routing-mode')), findsOneWidget);
+      // What an app's target can be is in the heading's help, not on the page.
+      const targetsHelp =
+          'Each app can connect directly, follow your routing rules, be '
+          'blocked, use a server from any subscription, or use a local SOCKS5 '
+          'or HTTP proxy such as ByeByeDPI. VPN traffic only; DNS and local '
+          'proxy rules are unchanged.';
+      expect(
+        find.byWidgetPredicate(
+          (widget) =>
+              widget is Tooltip &&
+              widget.message ==
+                  'All apps follow your routing rules. Your app selections '
+                      'are kept.\n\n$targetsHelp',
+        ),
+        findsOneWidget,
+      );
+      expect(
+        find.textContaining('Each app can connect directly'),
+        findsNothing,
+      );
+      expect(find.text('No routing profiles'), findsNothing);
+      // The network routes, which act on every app, are a step of their own.
+      expect(find.text('Included routes'), findsNothing);
+      expect(find.text('Enforce tunnel routes'), findsNothing);
+
+      await openNetworkRoutes(tester);
+      expect(find.text('Included routes'), findsOneWidget);
+      expect(find.text('Enforce tunnel routes'), findsOneWidget);
+      expect(find.byKey(const Key('per-app-routing-mode')), findsNothing);
+      expect(find.text('Save changes'), findsNothing);
+      // The page comes back on the view it was left on; Routing again goes
+      // back to the path.
+      await openSubscriptions(tester);
+      await openRouting(tester);
+      expect(find.text('Enforce tunnel routes'), findsOneWidget);
+      await openRouting(tester);
+      expect(find.text('Enforce tunnel routes'), findsNothing);
+      expect(find.byKey(const Key('routing-step-network')), findsOneWidget);
+    },
+  );
 
   testWidgets('a narrow window has its navigation at the bottom', (
     tester,
@@ -4206,11 +4465,7 @@ void main() {
     for (final (width, editor) in [(400.0, 368.0), (1200.0, 832.0)]) {
       await tester.binding.setSurfaceSize(Size(width, 900));
       await tester.pumpAndSettle();
-      await openRouting(tester);
-      // The test font is wider than a real one: the second tab starts off screen.
-      await tester.ensureVisible(find.widgetWithText(Tab, 'Per-app routing'));
-      await tester.tap(find.widgetWithText(Tab, 'Per-app routing'));
-      await tester.pumpAndSettle();
+      await openPerAppRouting(tester);
       expect(
         tester.getSize(find.byKey(const Key('per-app-routing-mode'))).width,
         editor,

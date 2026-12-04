@@ -14,9 +14,15 @@
 #include <winrt/Windows.Storage.h>
 #include <winrt/Windows.Storage.Streams.h>
 #include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <deque>
 #include <map>
+#include <mutex>
 #include <set>
 #include <stdexcept>
+#include <system_error>
+#include <thread>
 #include <vector>
 
 namespace {
@@ -206,8 +212,8 @@ flutter::EncodableMap RoutingApplication(const std::wstring& path, bool running,
   if (name.empty()) name = PackageAppName(process);
   flutter::EncodableMap app = {{EncodableValue("name"), EncodableValue(RoutingUTF8(name.c_str()))},
       {EncodableValue("process"), EncodableValue(RoutingUTF8(process.c_str()))}};
-  auto icon = running && LocalApplicationPath(path) ? ApplicationIcon(path) : std::vector<uint8_t>{};
-  if (!icon.empty()) app[EncodableValue("iconPng")] = EncodableValue(std::move(icon));
+  // The icon is read later, only when a row asks for it.
+  if (running && LocalApplicationPath(path)) app[EncodableValue(kRoutingIconSource)] = EncodableValue(RoutingUTF8(path.c_str()));
   return app;
 }
 
@@ -424,25 +430,270 @@ flutter::EncodableList PackagedApplications(std::set<std::wstring>& seen) {
   return apps;
 }
 
+namespace {
+// Keeps the MTA alive through a coroutine's foreground handoff. Unlike CoUninitialize,
+// this cookie can be released on the window thread when the coroutine ends.
+struct MtaUsage {
+  CO_MTA_USAGE_COOKIE cookie = nullptr;
+  HRESULT status = CoIncrementMTAUsage(&cookie);
+  ~MtaUsage() { if (SUCCEEDED(status)) CoDecrementMTAUsage(cookie); }
+};
+
+// PNGs kept by the icon reader, about 1.3 KB each.
+constexpr size_t kIconCacheBytes = 8 << 20;
+// Cap on abandoned reader threads whose shell icon handler has not returned.
+constexpr int kMaxStuckIconReaders = 4;
+}
+
+// Shared across replacement RoutingIconReader threads so giving up a stuck thread keeps cached
+// icons and tracks how many retired threads have not exited yet.
+struct RoutingIconCache {
+  std::mutex mutex;
+  std::map<std::wstring, std::vector<uint8_t>> pngs;
+  size_t bytes = 0;
+  std::atomic<int> stuck_readers{0};
+
+  bool Find(const std::wstring& key, std::vector<uint8_t>& out) {
+    std::lock_guard lock(mutex);
+    const auto found = pngs.find(key);
+    if (found == pngs.end()) return false;
+    out = found->second;
+    return true;
+  }
+
+  void Put(const std::wstring& key, const std::vector<uint8_t>& png) {
+    std::lock_guard lock(mutex);
+    if (bytes + png.size() > kIconCacheBytes) {
+      pngs.clear();
+      bytes = 0;
+    }
+    bytes += png.size();
+    pngs.emplace(key, png);
+  }
+};
+
+// Reads icons on one thread of its own: a single-threaded apartment that pumps messages while it
+// waits, as SHGetFileInfo and the shell's icon handlers expect. It keeps the PNGs it made in the
+// shared cache by file, size and change time, so an app list opened again—or a fresh reader started
+// after a hung icon handler—gets them without reading the files again.
+class RoutingIconReader {
+ public:
+  explicit RoutingIconReader(std::shared_ptr<RoutingIconCache> cache) : cache_(std::move(cache)) {}
+
+  struct Job {
+    std::vector<std::pair<int64_t, std::wstring>> files;
+    winrt::handle done{CreateEventW(nullptr, TRUE, FALSE, nullptr)};
+    struct Taken {
+      std::vector<std::pair<int64_t, std::vector<uint8_t>>> pngs;
+      // The ids whose files the reader had not begun when the request stopped waiting.
+      std::vector<int64_t> unread;
+    };
+    // The PNGs read so far, plus any ids the reader never began (because the request timed out or
+    // the reader stopped before reaching them). Marks the job abandoned so the reader skips the rest.
+    Taken Take() {
+      std::lock_guard lock(mutex);
+      abandoned = true;
+      Taken taken{std::move(pngs), {}};
+      for (size_t index = started; index < files.size(); ++index) taken.unread.push_back(files[index].first);
+      return taken;
+    }
+    std::mutex mutex;
+    std::vector<std::pair<int64_t, std::vector<uint8_t>>> pngs;
+    size_t started = 0;  // the files the reader has begun
+    bool abandoned = false;
+  };
+
+  static std::shared_ptr<RoutingIconReader> Start(std::shared_ptr<RoutingIconCache> cache) {
+    auto reader = std::make_shared<RoutingIconReader>(std::move(cache));
+    if (!reader->wake_) return nullptr;
+    // The thread owns the reader until it stops; closing the window never waits for an icon.
+    try {
+      std::thread([reader] { reader->Run(); }).detach();
+    } catch (const std::system_error&) {
+      return nullptr;  // caller reports a host error so Dart retries after a delay
+    }
+    return reader;
+  }
+
+  // A job the reader no longer takes is done at once, without icons.
+  void Submit(const std::shared_ptr<Job>& job) {
+    {
+      std::lock_guard lock(mutex_);
+      if (!stopping_) {
+        jobs_.push_back(job);
+        SetEvent(wake_.get());
+        return;
+      }
+    }
+    SetEvent(job->done.get());
+  }
+
+  // A job whose request stopped waiting leaves the queue, so a stalled icon does not pile them up.
+  void Withdraw(const std::shared_ptr<Job>& job) {
+    std::lock_guard lock(mutex_);
+    std::erase(jobs_, job);
+  }
+
+  // Jobs still queued are done at once, without icons; the one being read ends after its icon.
+  void Stop() {
+    std::deque<std::shared_ptr<Job>> left;
+    {
+      std::lock_guard lock(mutex_);
+      stopping_ = true;
+      left.swap(jobs_);
+      SetEvent(wake_.get());
+    }
+    for (const auto& job : left) SetEvent(job->done.get());
+  }
+
+  // Stops accepting work and accounts for a thread that may remain hung in a shell icon handler.
+  void Retire() {
+    std::deque<std::shared_ptr<Job>> left;
+    {
+      std::lock_guard lock(mutex_);
+      if (!retired_ && !exited_) {
+        retired_ = true;
+        ++cache_->stuck_readers;
+      }
+      stopping_ = true;
+      left.swap(jobs_);
+      SetEvent(wake_.get());
+    }
+    for (const auto& job : left) SetEvent(job->done.get());
+  }
+
+ private:
+  void Run() {
+    const HRESULT apartment = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+    if (FAILED(apartment)) {
+      // No icon is read outside the apartment the shell asks for; every job ends without icons.
+      std::lock_guard lock(mutex_);
+      stopping_ = true;
+    }
+    for (;;) {
+      std::shared_ptr<Job> job;
+      {
+        std::lock_guard lock(mutex_);
+        if (stopping_) break;
+        if (!jobs_.empty()) {
+          job = std::move(jobs_.front());
+          jobs_.pop_front();
+        }
+      }
+      if (!job) {
+        const HANDLE wake = wake_.get();
+        MsgWaitForMultipleObjectsEx(1, &wake, INFINITE, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
+        Pump();
+        continue;
+      }
+      for (size_t index = 0; index < job->files.size(); ++index) {
+        {
+          std::lock_guard lock(mutex_);
+          if (stopping_) break;
+        }
+        {
+          std::lock_guard lock(job->mutex);
+          if (job->abandoned) break;
+          job->started = index + 1;
+        }
+        const auto& [id, file] = job->files[index];
+        try {
+          auto png = Icon(file);
+          std::lock_guard lock(job->mutex);
+          if (!png.empty() && !job->abandoned) job->pngs.emplace_back(id, std::move(png));
+        } catch (...) {}  // that row keeps its placeholder
+        // The apartment's own messages are not held back by a long batch.
+        Pump();
+      }
+      SetEvent(job->done.get());
+    }
+    std::deque<std::shared_ptr<Job>> left;
+    bool was_retired = false;
+    {
+      std::lock_guard lock(mutex_);
+      left.swap(jobs_);
+      exited_ = true;
+      was_retired = retired_;
+    }
+    for (const auto& job : left) SetEvent(job->done.get());
+    if (was_retired) --cache_->stuck_readers;
+    if (SUCCEEDED(apartment)) CoUninitialize();
+  }
+
+  static void Pump() {
+    MSG message{};
+    while (PeekMessageW(&message, nullptr, 0, 0, PM_REMOVE)) {
+      TranslateMessage(&message);
+      DispatchMessageW(&message);
+    }
+  }
+
+  std::vector<uint8_t> Icon(const std::wstring& file) {
+    WIN32_FILE_ATTRIBUTE_DATA data{};
+    if (!LocalApplicationPath(file) || !GetFileAttributesExW(file.c_str(), GetFileExInfoStandard, &data)) return {};
+    const auto size = (static_cast<uint64_t>(data.nFileSizeHigh) << 32) | data.nFileSizeLow;
+    const auto changed = (static_cast<uint64_t>(data.ftLastWriteTime.dwHighDateTime) << 32) |
+        data.ftLastWriteTime.dwLowDateTime;
+    const auto key = Lowered(file) + L"|" + std::to_wstring(size) + L"|" + std::to_wstring(changed);
+    std::vector<uint8_t> cached;
+    if (cache_->Find(key, cached)) return cached;
+    auto png = ApplicationIcon(file);
+    if (png.empty()) return png;
+    cache_->Put(key, png);
+    return png;
+  }
+
+  std::shared_ptr<RoutingIconCache> cache_;
+  std::mutex mutex_;
+  std::deque<std::shared_ptr<Job>> jobs_;
+  bool stopping_ = false;
+  bool retired_ = false;
+  bool exited_ = false;
+  winrt::handle wake_{CreateEventW(nullptr, FALSE, FALSE, nullptr)};
+};
+
+RoutingApplicationLookup::~RoutingApplicationLookup() {
+  if (reader_) reader_->Stop();
+}
+
+std::shared_ptr<RoutingApplicationLookup::OpenReply> RoutingApplicationLookup::Hold(Result result) {
+  std::erase_if(open_, [](const auto& reply) { return reply.expired(); });
+  auto reply = std::make_shared<OpenReply>(std::move(result));
+  open_.push_back(reply);
+  return reply;
+}
+
+void RoutingApplicationLookup::Stop() {
+  shutdown_ = true;
+  // An unanswered Flutter result leaks its engine reply: answer each one now, while the engine
+  // is still there. Their coroutines then find nothing to answer.
+  for (const auto& weak : open_) {
+    if (const auto reply = weak.lock(); reply && reply->result) {
+      reply->result->Error("closed", "The window closed.");
+      reply->result.reset();
+    }
+  }
+  open_.clear();
+  if (reader_) reader_->Stop();
+}
+
 winrt::fire_and_forget RoutingApplicationLookup::Load(flutter::EncodableList selected,
     std::unique_ptr<flutter::MethodResult<flutter::EncodableValue>> result) {
   const auto lifetime = shared_from_this();
   if (shutdown_) co_return;
   if (busy_) { result->Error("busy", "Applications are still loading."); co_return; }
   busy_ = true;
+  // Lists are made one at a time, so this list's icons are numbered from here.
+  const int64_t first_icon = next_icon_;
+  std::vector<std::wstring> icon_files;
   winrt::apartment_context foreground;
-  // Keep the MTA alive through the foreground handoff. Unlike CoUninitialize,
-  // this cookie can be released on the window thread when the coroutine ends.
-  struct Apartment {
-    CO_MTA_USAGE_COOKIE cookie = nullptr;
-    HRESULT status = CoIncrementMTAUsage(&cookie);
-    ~Apartment() { if (SUCCEEDED(status)) CoDecrementMTAUsage(cookie); }
-  } apartment;
+  MtaUsage apartment;
   if (FAILED(apartment.status)) {
     busy_ = false;
     result->Error("applications_unavailable", "Applications could not be loaded.");
     co_return;
   }
+  const auto reply = Hold(std::move(result));
   flutter::EncodableList apps;
   bool failed = false;
   try {
@@ -484,12 +735,123 @@ winrt::fire_and_forget RoutingApplicationLookup::Load(flutter::EncodableList sel
       if (!suggested.empty()) app[EncodableValue("suggested")] = EncodableValue(RoutingUTF8(suggested.c_str()));
       apps.emplace_back(std::move(app));
     }
+    // Each listed program's icon file gets an id; Icons reads the files that rows ask for.
+    for (auto& app : apps) {
+      auto& map = std::get<flutter::EncodableMap>(app);
+      const auto source = map.find(EncodableValue(kRoutingIconSource));
+      if (source == map.end()) continue;
+      icon_files.emplace_back(winrt::to_hstring(std::get<std::string>(source->second)));
+      map.erase(source);
+      map[EncodableValue("iconId")] = EncodableValue(first_icon + static_cast<int64_t>(icon_files.size()) - 1);
+    }
   } catch (...) { failed = true; }
   // The result and lookup outlive the window, but no reply may use a destroyed
   // Flutter engine. Shutdown and completion both execute on this apartment.
   try { co_await foreground; } catch (...) { co_return; }
   busy_ = false;
+  if (shutdown_ || !reply->result) co_return;
+  if (failed) {
+    reply->result->Error("applications_unavailable", "Applications could not be loaded.");
+    co_return;
+  }
+  // The previous list's ids stay valid too: a row of it may still ask while the new list travels.
+  icon_files_[1] = std::move(icon_files_[0]);
+  icon_files_[0] = {first_icon, std::move(icon_files)};
+  next_icon_ = first_icon + static_cast<int64_t>(icon_files_[0].second.size());
+  reply->result->Success(flutter::EncodableValue(std::move(apps)));
+}
+
+winrt::fire_and_forget RoutingApplicationLookup::Icons(flutter::EncodableList ids,
+    std::unique_ptr<flutter::MethodResult<flutter::EncodableValue>> result) {
+  using flutter::EncodableValue;
+  const auto lifetime = shared_from_this();
   if (shutdown_) co_return;
-  if (failed) result->Error("applications_unavailable", "Applications could not be loaded.");
-  else result->Success(flutter::EncodableValue(std::move(apps)));
+  auto job = std::make_shared<RoutingIconReader::Job>();
+  std::set<int64_t> asked;
+  for (const auto& value : ids) {
+    // Dart sends an id below 2^31 as a 32-bit integer.
+    const auto* id32 = std::get_if<int32_t>(&value);
+    const auto* id64 = std::get_if<int64_t>(&value);
+    if (!id32 && !id64) continue;
+    const int64_t id = id32 ? *id32 : *id64;
+    if (!asked.insert(id).second) continue;
+    for (const auto& [first, files] : icon_files_) {
+      if (id >= first && id - first < static_cast<int64_t>(files.size())) {
+        job->files.emplace_back(id, files[static_cast<size_t>(id - first)]);
+        break;
+      }
+    }
+  }
+  if (job->files.empty()) {
+    result->Success(EncodableValue(flutter::EncodableMap{}));
+    co_return;
+  }
+  if (!icon_cache_) icon_cache_ = std::make_shared<RoutingIconCache>();
+  if (!reader_) {
+    if (icon_cache_->stuck_readers.load() >= kMaxStuckIconReaders) {
+      // Too many icon-handler threads are already stuck; stop accepting work so Dart stops retrying.
+      result->Success(EncodableValue(flutter::EncodableMap{}));
+      co_return;
+    }
+    reader_ = RoutingIconReader::Start(icon_cache_);
+  }
+  if (!job->done || !reader_) {
+    result->Error("icons_unavailable", "Icons could not be read.");
+    co_return;
+  }
+  winrt::apartment_context foreground;
+  MtaUsage apartment;
+  if (FAILED(apartment.status)) {
+    result->Error("icons_unavailable", "Icons could not be read.");
+    co_return;
+  }
+  const auto reply = Hold(std::move(result));
+  const auto reader = reader_;
+  reader->Submit(job);
+  // An icon that does not come in time leaves its row's placeholder; the reply carries the icons
+  // read by then and, as "unread", the ids the reader did not begin, which Dart may ask for again.
+  bool signaled = true;
+  try {
+    signaled = co_await winrt::resume_on_signal(job->done.get(), icon_wait_);
+  } catch (...) {}
+  auto taken = job->Take();
+  if (!signaled) reader->Withdraw(job);
+  try { co_await foreground; } catch (...) { co_return; }
+  if (shutdown_ || !reply->result) co_return;
+  if (!signaled && reader_ == reader) {
+    // Give up the timed-out reader thread so a hung shell icon handler does not strand later icons.
+    reader_->Retire();
+    reader_.reset();
+  }
+  flutter::EncodableMap pngs;
+  for (auto& [id, png] : taken.pngs) pngs[EncodableValue(id)] = EncodableValue(std::move(png));
+  if (!taken.unread.empty()) {
+    flutter::EncodableList unread;
+    for (const auto id : taken.unread) unread.emplace_back(id);
+    pngs[EncodableValue(kRoutingIconsUnread)] = EncodableValue(std::move(unread));
+  }
+  reply->result->Success(EncodableValue(std::move(pngs)));
+}
+
+winrt::fire_and_forget RoutingApplicationLookup::Rule(std::wstring path,
+    std::unique_ptr<flutter::MethodResult<flutter::EncodableValue>> result) {
+  const auto lifetime = shared_from_this();
+  if (shutdown_) co_return;
+  winrt::apartment_context foreground;
+  MtaUsage apartment;
+  if (FAILED(apartment.status)) {
+    result->Success();
+    co_return;
+  }
+  const auto reply = Hold(std::move(result));
+  std::wstring suggested;
+  try {
+    co_await winrt::resume_background();
+    // A local rule's folders are read to offer one that survives updates; no file is opened.
+    suggested = UpdateProofRule(path);
+  } catch (...) {}
+  try { co_await foreground; } catch (...) { co_return; }
+  if (shutdown_ || !reply->result) co_return;
+  if (suggested.empty()) reply->result->Success();
+  else reply->result->Success(flutter::EncodableValue(RoutingUTF8(suggested.c_str())));
 }

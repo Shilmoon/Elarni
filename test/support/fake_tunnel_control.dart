@@ -79,6 +79,16 @@ class FakeTunnelControl implements TunnelControl {
   bool deviceIDFails = false;
   int deviceIDLookups = 0;
 
+  Map<String, Object?>? accountInfo;
+  bool accountInfoFails = false;
+  final accountInfoLookups = <String>[];
+  @override
+  Future<Map<String, Object?>?> subscriptionAccountInfo(String id) async {
+    accountInfoLookups.add(id);
+    if (accountInfoFails) throw StateError('account info fixture');
+    return accountInfo;
+  }
+
   final checkedRules = <List<String>>[];
   ProcessRuleChecks ruleChecks = const ProcessRuleChecks({});
   @override
@@ -337,6 +347,18 @@ class FakeTunnelControl implements TunnelControl {
   @override
   Future<RoutingSnapshot> routingProfiles() async {
     routingReads++;
+    return routingSnapshot;
+  }
+
+  @override
+  Future<RoutingSnapshot> assignRoutingProfile(
+    String subscriptionId,
+    String? profileId, {
+    bool enable = false,
+  }) async {
+    routingActions.add(
+      'assign:$subscriptionId:$profileId${enable ? ':enable' : ''}',
+    );
     return routingSnapshot;
   }
 

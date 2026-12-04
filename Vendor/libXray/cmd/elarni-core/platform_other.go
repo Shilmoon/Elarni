@@ -21,6 +21,15 @@ func platformMetrics() (xray.RuntimeMetrics, error) {
 	return xray.RuntimeMetrics{}, errors.New("not_running")
 }
 
+// The Linux and Windows hosts watch a local proxy's network path (proxy_path_linux.go,
+// platform_windows.go): there the app asks the core to change servers by itself.
+func watchLocalProxyPath() {}
+
+// No tunnel helper here reports a path, and the proxy core watches none: macOS keeps its own.
+func platformPathGeneration() (uint64, bool) { return 0, false }
+
+var proxyPathWatch func(moved func()) (stop func())
+
 func platformRequest(method string, payload json.RawMessage) (any, error, bool) {
 	return nil, nil, false
 }

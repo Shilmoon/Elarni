@@ -22,6 +22,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode"
 	"unicode/utf8"
 
 	"golang.org/x/net/dns/dnsmessage"
@@ -51,6 +52,19 @@ type SubscriptionFetchRequest struct {
 	// Proxy is the running core's loopback SOCKS inbound. Android excludes the
 	// app's own sockets from its VPN, so fetches use it to stay in the tunnel.
 	Proxy string `json:"proxy,omitempty"`
+	// FollowAccountPage takes a 3x-ui account page to the feed it names (followAccountPage). An app
+	// that reads the page itself (Apple until it moves onto the shared code) leaves it unset.
+	FollowAccountPage bool `json:"followAccountPage,omitempty"`
+	// Set by followAccountPage for the feed a page names: the URL whose device ID and connect
+	// overrides the subscription's own origins keep (the subscription's URL), and the destinations
+	// the page's approvals named, so that a warning names every hop of its chain.
+	identity     string
+	destinations []string
+	// reportDestinations returns the approved hops' destinations with a successful fetch.
+	reportDestinations bool
+	// Set by subscriptionAccountInfo: the subscription's own URL whose first-hop approval covers
+	// the same-origin ?format=info request with identical risks and connection overrides.
+	approvedOriginURL string
 }
 
 var privateNetworks = func() []netip.Prefix {
@@ -197,8 +211,18 @@ func SubscriptionDeviceID(request SubscriptionFetchRequest) (string, error) {
 // appVersion mirrors pubspec.yaml; cmd/elarni-core's fetch test fails when they differ.
 const appVersion = "0.6.6"
 
+// FetchSubscription fetches a subscription's feed, and when asked the feed a 3x-ui account page
+// names in its place (followAccountPage), within one 30-second limit.
 func FetchSubscription(ctx context.Context, request SubscriptionFetchRequest) (any, error) {
-	return FetchResource(ctx, request, 4*1024*1024, 30*time.Second, false)
+	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	fetch := func(request SubscriptionFetchRequest) (any, error) {
+		return FetchResource(ctx, request, 4*1024*1024, 30*time.Second, false)
+	}
+	if !request.FollowAccountPage {
+		return fetch(request)
+	}
+	return followAccountPage(request, fetch)
 }
 
 func FetchResource(ctx context.Context, request SubscriptionFetchRequest, limit int64, timeout time.Duration, binaryBody bool) (any, error) {
@@ -497,7 +521,11 @@ func fetchResourceUsing(parent context.Context, request SubscriptionFetchRequest
 	}
 	chain := append([]string{}, request.EncounteredChain...)
 	// What a review shows for the fingerprints this fetch added to the chain.
-	destinations := []string{}
+	destinations := append([]string{}, request.destinations...)
+	identity := targets[0]
+	if request.identity != "" {
+		identity = request.identity
+	}
 	local := &localDials{}
 	var result any
 	var err error
@@ -509,7 +537,7 @@ func fetchResourceUsing(parent context.Context, request SubscriptionFetchRequest
 			deadline, _ := ctx.Deadline()
 			attempt, stop = context.WithTimeout(ctx, min(fallbackAttemptLimit, time.Until(deadline)/time.Duration(len(targets)-index)))
 		}
-		result, err = fetchResourceAttempt(attempt, request, targets[0], resolve, newTransport, limit, binaryBody, destination, &chain, &destinations, local)
+		result, err = fetchResourceAttempt(attempt, request, identity, resolve, newTransport, limit, binaryBody, destination, &chain, &destinations, local)
 		if stop != nil {
 			stop()
 		}
@@ -574,11 +602,21 @@ func fetchResourceAttempt(ctx context.Context, request SubscriptionFetchRequest,
 				return nil, errors.New("invalid_target")
 			}
 			target := u.String()
+			overrideSuffix := ""
 			if override && (request.ConnectAddress != "" || request.HTTPHost != "") {
-				target += "\nconnect=" + request.ConnectAddress + "\nhost=" + request.HTTPHost
+				overrideSuffix = "\nconnect=" + request.ConnectAddress + "\nhost=" + request.HTTPHost
+				target += overrideSuffix
 			}
 			fingerprint := approvalFingerprint(target, risks)
 			position := len(chain)
+			approved := position < len(request.ApprovedChain) && request.ApprovedChain[position] == fingerprint
+			if !approved && redirects == 0 && request.approvedOriginURL != "" && position < len(request.ApprovedChain) {
+				if base, err := feedTarget(request.approvedOriginURL); err == nil &&
+					base.Scheme+"://"+base.Host == u.Scheme+"://"+u.Host &&
+					request.ApprovedChain[position] == approvalFingerprint(base.String()+overrideSuffix, risks) {
+					approved = true
+				}
+			}
 			chain = append(chain, fingerprint)
 			named := u.Scheme + "://" + u.Host
 			if dialHost != u.Hostname() {
@@ -586,7 +624,7 @@ func fetchResourceAttempt(ctx context.Context, request SubscriptionFetchRequest,
 				named += " → " + dialHost
 			}
 			*destinations = append(*destinations, named)
-			if position >= len(request.ApprovedChain) || request.ApprovedChain[position] != fingerprint {
+			if !approved {
 				// The chain is fingerprints, which name nothing to the user: destinations does.
 				return map[string]any{"warning": map[string]any{"riskCodes": risks, "chain": chain, "destinations": *destinations}}, nil
 			}
@@ -770,19 +808,46 @@ func fetchResourceAttempt(ctx context.Context, request SubscriptionFetchRequest,
 			return nil, errors.New("invalid_feed")
 		}
 		headers := map[string]string{}
-		if _, present := response.Header["Hide-Url"]; present {
-			headers["hide-url"] = response.Header.Get("Hide-Url")
+		if values, present := response.Header["Hide-Url"]; present {
+			// A repeated field asks to hide the URL when any of its values does.
+			headers["hide-url"] = values[0]
+			for _, value := range values {
+				switch strings.ToLower(strings.TrimSpace(value)) {
+				case "1", "true", "yes":
+					headers["hide-url"] = value
+				}
+			}
+		}
+		// Repeated fields of the counters are one list, so a key given in two of them stays unknown.
+		userinfo := response.Header.Values("Subscription-Userinfo")
+		if joined := strings.Join(userinfo, ";"); len(userinfo) > 1 && len(joined) <= 16*1024 {
+			headers["subscription-userinfo"] = joined
 		}
 		for _, key := range []string{"Subscription-Userinfo", "Profile-Title", "Profile-Update-Interval", "Announce", "Routing", "Routing-Enable", "Hide-Settings", "X-Hwid-Active", "Support-Url", "Profile-Web-Page-Url", "Banner-Text", "Banner-Button-Text", "Banner-Button-Url", "Premium-Url", "New-Url", "New-Domain", "Fallback-Url"} {
+			if key == "Subscription-Userinfo" && len(userinfo) > 1 {
+				continue
+			}
 			if value := response.Header.Get(key); len(value) > 0 && len(value) <= 16*1024 {
 				headers[strings.ToLower(key)] = value
 			}
 		}
-		var content any = string(body)
+		var bodyText string
+		var content any
 		if binaryBody {
 			content = body
+		} else {
+			bodyText = string(body)
+			content = bodyText
 		}
 		result := map[string]any{"body": content, "url": u.String(), "headers": headers, "approvedChain": chain, "usedOverrides": custom}
+		if !binaryBody {
+			if filled := applySubscriptionBodyMetadata(headers, response.Header, bodyText); len(filled) > 0 {
+				result["bodyMetadata"] = filled
+			}
+		}
+		if request.reportDestinations {
+			result["destinations"] = append([]string{}, *destinations...)
+		}
 		if destination != "" {
 			delete(result, "body")
 			result["bytes"] = size
@@ -795,6 +860,71 @@ func fetchResourceAttempt(ctx context.Context, request SubscriptionFetchRequest,
 		return result, nil
 	}
 	return nil, errors.New("fetch_failed")
+}
+
+// All subscription clients consume this same response. Fill absent metadata headers from
+// the feed's own lines and return their keys, sorted, so a client can tell them from headers
+// the provider sent (Apple asks only the latter for account info, and lets that info win over
+// them). Display text and links still go through the clients' normal decoding and validation.
+// Only unindented lines count: an indented one may be part of a YAML value, such as a Clash
+// server name. A base64 feed has no '#', so it is decoded once; plain text is read as it is.
+func applySubscriptionBodyMetadata(headers map[string]string, response http.Header, body string) []string {
+	text := strings.TrimPrefix(body, "\ufeff")
+	if !strings.Contains(text, "#") {
+		if !looksLikeBase64(text) {
+			return nil
+		}
+		decoded, err := decodeBase64Text(text)
+		if err != nil || !strings.Contains(decoded, "#") || !utf8.ValidString(decoded) {
+			return nil
+		}
+		text = strings.TrimPrefix(decoded, "\ufeff")
+	}
+	var filled []string
+	for line := range strings.SplitSeq(text, "\n") {
+		comment, ok := strings.CutPrefix(strings.TrimRight(line, " \t\r"), "#")
+		if !ok {
+			continue
+		}
+		rawKey, rawValue, ok := strings.Cut(comment, ":")
+		if !ok {
+			continue
+		}
+		key := strings.ToLower(strings.TrimRight(rawKey, " \t"))
+		switch key {
+		case "profile-title", "profile-update-interval", "subscription-userinfo", "support-url", "announce":
+		default:
+			continue
+		}
+		if _, supplied := response[http.CanonicalHeaderKey(key)]; supplied {
+			continue
+		}
+		value := strings.TrimSpace(rawValue)
+		if len(value) > 0 && len(value) <= 16*1024 && strings.IndexFunc(value, unicode.IsControl) == -1 {
+			if _, present := headers[key]; !present {
+				headers[key] = value
+				filled = append(filled, key)
+			}
+		}
+	}
+	slices.Sort(filled)
+	return filled
+}
+
+func looksLikeBase64(text string) bool {
+	text = strings.TrimSpace(text)
+	if text == "" {
+		return false
+	}
+	for i := 0; i < len(text); i++ {
+		c := text[i]
+		if (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') ||
+			c == '+' || c == '/' || c == '-' || c == '_' || c == '=' || c == '\r' || c == '\n' {
+			continue
+		}
+		return false
+	}
+	return true
 }
 
 // happEncrypted reports a feed that Happ decrypts: an Encrypt-Tag header and a key parameter in

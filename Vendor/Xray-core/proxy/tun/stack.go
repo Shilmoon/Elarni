@@ -40,6 +40,9 @@ type StackOptions struct {
 	Tun         Tun
 	MTU         uint32
 	IdleTimeout time.Duration
+	// OnReadFailure, if set, is called once when the tun ends the reading by itself because it is closed or
+	// gone, not when the stack was closed first (Elarni)
+	OnReadFailure func()
 	// Addresses are what the stack opens connections from
 	Addresses []netip.Addr
 	// Remote is set if the tun is a tunnel to another system and not the tun of this one: what comes through it
@@ -92,6 +95,8 @@ type stack struct {
 	// start, and readWarnings how often it warns of that; read alone uses them (Elarni)
 	readRetry    retry.Backoff
 	readWarnings warnings
+	// onReadFailure is StackOptions.OnReadFailure (Elarni)
+	onReadFailure func()
 	// opening is how many of conns wait for the answer to their SYN or SYN-ACK
 	opening atomic.Int32
 	// fragments are the packets that are larger than a link on their way and come in parts.
@@ -116,6 +121,8 @@ func NewStack(ctx context.Context, options StackOptions, handler ConnectionHandl
 		sockets:   make(map[netip.AddrPort]*udpSocket),
 		closing:   make(chan struct{}),
 		readRetry: retry.Backoff{Min: readRetryMin, Max: readRetryMax},
+		// Elarni
+		onReadFailure: options.OnReadFailure,
 	}
 	if t, ok := options.Tun.(segmenter); ok && t.Segments() {
 		s.segmenter = t
@@ -134,7 +141,7 @@ func NewStack(ctx context.Context, options StackOptions, handler ConnectionHandl
 		}
 		s.udp = newUdpConnectionHandler(s.handle, s.writeUDP)
 		if h, ok := handler.(*Handler); ok {
-			s.udp.fake, s.udp.real, s.udp.alike = h.fakeAddress, h.realAddress, h.sharesRoute
+			h.attach(s.udp)
 		}
 	}
 	return s, nil
@@ -246,6 +253,10 @@ func (s *stack) readOn(err error, backoff *retry.Backoff) bool {
 	}
 	if tunGone(err) {
 		errors.LogErrorInner(s.ctx, err, "[tun] failed to read a packet, no more are read")
+		// Elarni: the tunnel carries nothing from now on, which its owner has to know of to end it
+		if s.onReadFailure != nil {
+			s.onReadFailure()
+		}
 		return false
 	}
 	if log, held := s.readWarnings.pass(time.Now(), readWarnEvery); log && held > 0 {

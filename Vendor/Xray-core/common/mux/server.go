@@ -15,6 +15,7 @@ import (
 	"github.com/xtls/xray-core/common/signal/done"
 	"github.com/xtls/xray-core/core"
 	"github.com/xtls/xray-core/features/routing"
+	routing_session "github.com/xtls/xray-core/features/routing/session"
 	"github.com/xtls/xray-core/transport"
 	"github.com/xtls/xray-core/transport/pipe"
 )
@@ -72,6 +73,43 @@ func (s *Server) DispatchLink(ctx context.Context, dest net.Destination, link *t
 	case <-worker.done.Wait():
 	}
 	return nil
+}
+
+// Elarni: an inbound is handed this Server as its dispatcher (app/proxyman/inbound). What the
+// core's dispatcher tells of the tunnel's moves beside dispatching (app/dispatcher/flow_route.go)
+// is asked through it: the UDP association of a proxy inbound (transport/internet/udp/moves.go)
+// asks whatever it was given as its dispatcher, and of the Server alone it heard of no move, so
+// every new destination of an open socket stayed on the server the tunnel had left.
+type movingRules interface {
+	Moves() uint64
+	InUse(ctx context.Context) (context.Context, uint64)
+	SharesOutbound(ctx context.Context, flow *routing_session.FlowRoute, original, target net.Destination) bool
+}
+
+// Moves is the number of the tunnel's last move, 0 for a dispatcher that tells of none.
+func (s *Server) Moves() uint64 {
+	if rules, ok := s.dispatcher.(movingRules); ok {
+		return rules.Moves()
+	}
+	return 0
+}
+
+// InUse returns ctx with what a flow that entered now would be routed by, and that move's number.
+func (s *Server) InUse(ctx context.Context) (context.Context, uint64) {
+	if rules, ok := s.dispatcher.(movingRules); ok {
+		return rules.InUse(ctx)
+	}
+	return ctx, 0
+}
+
+// SharesOutbound reports whether the rules ctx is pinned to send target to the outbound the
+// connection kept in flow ended at. A dispatcher that tells of no move is not asked: its
+// connections take what comes.
+func (s *Server) SharesOutbound(ctx context.Context, flow *routing_session.FlowRoute, original, target net.Destination) bool {
+	if rules, ok := s.dispatcher.(movingRules); ok {
+		return rules.SharesOutbound(ctx, flow, original, target)
+	}
+	return true
 }
 
 // Start implements common.Runnable.

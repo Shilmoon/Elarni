@@ -83,6 +83,25 @@ stack reading its input, which the bridge then dropped. While that write waits, 
 ICMP packets beyond 1024 queued are dropped like a full TUN queue drops them,
 since their senders never wait and a tunnel that stopped reading grew the queue
 without bound; TCP packets stay queued, bounded by each connection's window.
+A device read that reaches EOF or fails ends the stack, so `accept` returns
+`AcceptError` and its user learns the device is gone; EOF used to be parsed as an
+empty packet on every turn of the loop, and a read error only skipped reads until
+another event woke it. An interrupted read (`ErrorKind::Interrupted`) is retried.
+A read shorter than the packet-information prefix is skipped instead of slicing
+past its end.
+
+`IpStackUdpStream::replier` (`src/stream/udp.rs`, tests there) hands out an
+`IpStackUdpReplier` (exported), whose `send_from` sends a datagram to the
+stream's local socket from a given sender instead of the stream's peer, also
+after the stream is dropped: tun2proxy relays every destination of an app socket
+over one SOCKS5 association and delivers each relayed reply through the replier,
+from the host the relay names, also after the stream of the socket's first
+destination has ended. A sender of the other address family is an error; the
+packet builder had `unreachable!()` there. The replier holds the local address,
+the packet sender and the MTU; the stream's writes go through the replier's
+packet builder, so there is one builder. `IpStackUdpStream::recv_datagram`
+returns `Ok(Some(0))` for zero-length UDP datagrams and `Ok(None)` only when
+the stream closes, so empty keepalives are relayed instead of ending the stream.
 
 `TcpConfig.close_wait_timeout` is removed: nothing read it.
 

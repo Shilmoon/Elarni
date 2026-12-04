@@ -88,7 +88,7 @@ func TestANameSharesAFlowOnlyWhenTheRulesSendItTheSameWay(t *testing.T) {
 		{50003, "blocked.test", false},
 		{50003, "server.test", false},
 	} {
-		if got := f.d.SharesOutbound(f.openFlow(t, c.port), fake, name(c.name)); got != c.shares {
+		if got := f.d.SharesOutbound(context.Background(), f.openFlow(t, c.port), fake, name(c.name)); got != c.shares {
 			t.Errorf("%s from the socket at port %d shares its flow: %v, want %v", c.name, c.port, got, c.shares)
 		}
 	}
@@ -102,7 +102,7 @@ func TestANameWaitsForItsFlowToBeRouted(t *testing.T) {
 	flow := routing_session.NewFlowRoute()
 	answered := make(chan bool, 1)
 	go func() {
-		answered <- f.d.SharesOutbound(flow, net.UDPDestination(net.ParseAddress("198.18.0.9"), 3478), net.UDPDestination(net.DomainAddress("plain.test"), 3478))
+		answered <- f.d.SharesOutbound(context.Background(), flow, net.UDPDestination(net.ParseAddress("198.18.0.9"), 3478), net.UDPDestination(net.DomainAddress("plain.test"), 3478))
 	}()
 	select {
 	case <-answered:

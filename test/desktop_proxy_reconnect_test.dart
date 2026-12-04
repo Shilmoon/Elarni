@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:convert';
 import 'dart:io';
 
 import 'package:flutter/services.dart';
@@ -242,4 +243,152 @@ void main() {
     await expectLater(refresh, throwsA(anything));
     for (final connect in connects) await expectLater(connect, pastTheGate);
   });
+
+  // Closing Details and starting a catalog mutation while subscriptionAccountInfo
+  // is in flight must not drop a provider's hideURL restriction or format links.
+  test(
+    'subscriptionAccountInfo queues behind a busy catalog mutation and persists hideURL',
+    () async {
+      final catalog = DesktopCatalog(
+        DesktopCatalog.empty(),
+        (_, _) async => {},
+        (_, _) => {},
+      );
+      catalog.putSource({
+        'id': 'source',
+        'name': 'Provider',
+        'url': 'https://provider.example/sub',
+        'format': 'source',
+        'status': 'ready',
+        'nodes': const <Object?>[],
+        'links': {'source': 'https://provider.example/sub'},
+        'metadata': <String, Object?>{'hideURL': false},
+      });
+      CatalogMap stored = {'version': 1, 'committed': copyCatalog(catalog.data)};
+      final firstSaveEntered = Completer<void>();
+      final releaseFirstSave = Completer<void>();
+      var saveCount = 0;
+      final proxy = DesktopProxy(
+        corePath: 'unused-core',
+        domainPath: 'unused-domain',
+        startProcess: (_) async => _FakeCoreProcess((request) {
+          if (request['method'] == 'subscriptionAccountInfo') {
+            return {
+              'success': true,
+              'data': {
+                'enabled': true,
+                'online': true,
+                'hideURL': true,
+                'formatLinks': {'raw': 'https://provider.example/raw'},
+              },
+            };
+          }
+          return {'success': false, 'error': 'unsupported_operation'};
+        }),
+        catalogIO: (method, payload) async {
+          if (method == 'loadCatalog') {
+            return {'revision': '1', 'catalog': copyCatalog(stored)};
+          }
+          if (method == 'saveCatalog') {
+            saveCount++;
+            if (saveCount == 1 && !firstSaveEntered.isCompleted) {
+              firstSaveEntered.complete();
+              await releaseFirstSave.future;
+            }
+            stored = copyCatalog(catalogMap(payload['catalog']));
+            return {'revision': '${saveCount + 1}'};
+          }
+          return {};
+        },
+        platformIO: (_, _) async => {},
+      );
+      addTearDown(proxy.dispose);
+      await proxy.request('state');
+
+      // Hold _operation with a catalog edit paused inside saveCatalog.
+      final edit = proxy.request('updateTunnelSettings', {
+        ...catalog.settings.toMap(),
+        'socksPort': 10809,
+      });
+      await firstSaveEntered.future;
+
+      // Account info arrives while _operation is busy: must wait and persist.
+      final accountInfo = proxy.request('subscriptionAccountInfo', {
+        'id': 'source',
+      });
+      // Let subscriptionAccountInfo complete its fake native call and queue up.
+      await Future<void>.delayed(const Duration(milliseconds: 20));
+      releaseFirstSave.complete();
+
+      await edit;
+      final reply = await accountInfo;
+      expect(catalogMap(reply['info'])['hideURL'], isTrue);
+      final savedSource = catalogList(
+        catalogMap(stored['committed'])['subscriptions'],
+      ).single;
+      expect(
+        catalogMap(catalogMap(stored['committed'])['settings'])['socksPort'],
+        10809,
+      );
+      expect(catalogMap(savedSource['metadata'])['hideURL'], isTrue);
+      expect(
+        catalogMap(savedSource['links'])['raw'],
+        'https://provider.example/raw',
+      );
+    },
+  );
+}
+
+class _FakeCoreProcess implements Process {
+  _FakeCoreProcess(this._handle) {
+    final buffer = StringBuffer();
+    var answered = false;
+    _stdinController.stream.listen((chunk) {
+      if (answered) return;
+      buffer.write(utf8.decode(chunk));
+      final text = buffer.toString();
+      final newline = text.indexOf('\n');
+      if (newline < 0) return;
+      answered = true;
+      final line = text.substring(0, newline).trim();
+      final request = line.isEmpty
+          ? <String, Object?>{}
+          : jsonDecode(line) as Map<String, Object?>;
+      final response = _handle(request);
+      _stdoutController.add(utf8.encode('${jsonEncode(response)}\n'));
+      _stdoutController.close();
+      _stderrController.close();
+      if (!_exit.isCompleted) _exit.complete(0);
+    });
+  }
+
+  final Map<String, Object?> Function(Map<String, Object?>) _handle;
+  final _stdinController = StreamController<List<int>>();
+  final _stdoutController = StreamController<List<int>>();
+  final _stderrController = StreamController<List<int>>();
+  final _exit = Completer<int>();
+  late final IOSink _stdin = IOSink(_stdinController.sink);
+
+  @override
+  IOSink get stdin => _stdin;
+
+  @override
+  Stream<List<int>> get stdout => _stdoutController.stream;
+
+  @override
+  Stream<List<int>> get stderr => _stderrController.stream;
+
+  @override
+  Future<int> get exitCode => _exit.future;
+
+  @override
+  int get pid => 1;
+
+  @override
+  bool kill([ProcessSignal signal = ProcessSignal.sigterm]) {
+    if (!_stdoutController.isClosed) _stdoutController.close();
+    if (!_stderrController.isClosed) _stderrController.close();
+    if (!_exit.isCompleted) _exit.complete(0);
+    return true;
+  }
 }

@@ -43,10 +43,9 @@ type physicalNetworkCache struct {
 	snapshot   atomic.Pointer[physicalNetworkSnapshot]
 	dirty      atomic.Bool
 	refreshing atomic.Bool
-	resumed    atomic.Bool
-	changes    atomic.Uint64 // route and adapter notifications so far
+	pathEvents // route, adapter and address notifications
 	load       func() (*physicalNetworkSnapshot, error)
-	wake       chan struct{}
+	readPath   func(indexes *[2]uint32) windowsPath // readWindowsPath unless a test reads its own
 }
 
 var physicalNetwork physicalNetworkCache
@@ -124,6 +123,7 @@ func bindPhysicalRoutes() error {
 	}
 	physicalBindingsOnce.Do(func() {
 		internet.RequiredSocketController = physicalNetwork.bind
+		internet.MovePacketSocket = physicalNetwork.move
 		net.DefaultResolver = &net.Resolver{PreferGo: true, Dial: func(ctx context.Context, network, address string) (net.Conn, error) {
 			s, err := physicalNetwork.get(false)
 			if err != nil {
@@ -132,33 +132,84 @@ func bindPhysicalRoutes() error {
 			return s.dns.Dial(ctx, network, address)
 		}}
 		xnet.DefaultResolver = net.DefaultResolver
-		physicalNetwork.wake = make(chan struct{}, 1)
-		go physicalNetwork.watchDefaults(physicalNetwork.defaults(), time.Second, internet.SocketPathChanged)
-		// Notifications only invalidate; no enumeration, socket work or unregister
-		// inside callbacks. Both registrations belong to this helper process.
-		_, routeErr := winipcfg.RegisterRouteChangeCallback(func(winipcfg.MibNotificationType, *winipcfg.MibIPforwardRow2) { physicalNetwork.invalidate() })
-		_, ifaceErr := winipcfg.RegisterInterfaceChangeCallback(func(winipcfg.MibNotificationType, *winipcfg.MibIPInterfaceRow) { physicalNetwork.invalidate() })
-		physicalNetwork.dirty.Store(true)
-		if flightrecorder.Enabled() {
-			flightrecorder.Record(flightrecorder.Event{Name: "windows_network_watch", Code: probe.Code(errors.Join(routeErr, ifaceErr))})
-		}
 	})
+	watchPhysicalRoutes()
 	return nil
 }
 
-func (c *physicalNetworkCache) invalidate() {
-	c.changes.Add(1)
-	c.dirty.Store(true)
-	select {
-	case c.wake <- struct{}{}:
-	default:
+var physicalWatchOnce sync.Once
+
+// watchPhysicalRoutes starts this process's one watch of the network its sockets leave by: a
+// default route that moved to another interface, and a resume, reach the core's long-lived sockets
+// through internet.SocketPathChanged. It binds no socket: bindPhysicalRoutes does, for a tunnel.
+func watchPhysicalRoutes() {
+	physicalWatchOnce.Do(func() {
+		physicalNetwork.wake = make(chan struct{}, 1)
+		physicalNetwork.watch(nil, windowsPathSubscriptions(), defaultPathTiming, internet.SocketPathChanged, newWindowsWatchRecorder(&physicalNetwork.down))
+		physicalNetwork.dirty.Store(true)
+	})
+}
+
+// newWindowsWatchRecorder records windows_network_watch once when all registrations first succeed
+// and once per change of state between healthy and failing, instead of repeating on every backoff.
+func newWindowsWatchRecorder(down *atomic.Int32) func(error) {
+	return newWatchStateFilter(down, func(err error) {
+		if flightrecorder.Enabled() {
+			flightrecorder.Record(flightrecorder.Event{Name: "windows_network_watch", Code: probe.Code(err)})
+		}
+	})
+}
+
+func newWatchStateFilter(down *atomic.Int32, record func(error)) func(error) {
+	var mu sync.Mutex
+	var reported, failed bool
+	return func(err error) {
+		mu.Lock()
+		defer mu.Unlock()
+		if err == nil {
+			if down.Load() != 0 || (reported && !failed) {
+				return
+			}
+			reported, failed = true, false
+		} else {
+			if reported && failed {
+				return
+			}
+			reported, failed = true, true
+		}
+		record(err)
 	}
 }
 
+// watch starts the watcher of the helper's default paths and keeps its registrations up until stop
+// closes (nil: for the life of the process); wait returns once each loop it started has ended.
+// Notifications only invalidate and record; no enumeration, socket work or unregister inside
+// callbacks. Each registration that fails is retried on its own while the watcher polls: they
+// count as down before the watcher starts, so it polls from its first wait. The first sample is
+// taken before subscribing; each registration reconciles it once it is up.
+func (c *physicalNetworkCache) watch(stop <-chan struct{}, subscriptions []pathSubscribe, timing pathTiming, moved func(), status func(error)) (wait func()) {
+	c.down.Add(int32(len(subscriptions)))
+	var loops sync.WaitGroup
+	start := c.defaultPath()
+	loops.Go(func() { watchPath(&c.pathEvents, stop, start, timing.settle, timing.poll, c.defaultPath, moved) })
+	for _, subscribe := range subscriptions {
+		loops.Go(func() { keepSubscribed(&c.pathEvents, stop, subscribe, c.changed, timing.backoff, status) })
+	}
+	return loops.Wait
+}
+
+// changed records a notification: a loss when it took away a default route or an address.
+func (c *physicalNetworkCache) changed(change pathChange) {
+	c.dirty.Store(true)
+	c.record(change)
+}
+
+func (c *physicalNetworkCache) invalidate() { c.changed(pathChange{}) }
+
 // resume reopens long-lived sockets after a sleep even when the routes look the same.
 func (c *physicalNetworkCache) resume() {
-	c.resumed.Store(true)
-	c.invalidate()
+	c.dirty.Store(true)
+	c.pathEvents.resume()
 }
 
 // The interfaces of the IPv4 and IPv6 default routes, read now.
@@ -172,10 +223,24 @@ func (c *physicalNetworkCache) defaults() (indexes [2]uint32) {
 	return indexes
 }
 
+// The IPv4 and IPv6 default paths, read now: each one's physical interface, next hop and that
+// interface's addresses. The snapshot is refreshed on the way, and the interfaces published for the
+// notifications that follow.
+func (c *physicalNetworkCache) defaultPath() windowsPath {
+	indexes := c.defaults()
+	read := c.readPath
+	if read == nil {
+		read = readWindowsPath
+	}
+	path := read(&indexes)
+	c.publish(windowsPathScope(path))
+	return path
+}
+
 // Sockets keep the interface they were bound to, so long-lived ones reopen or
-// verify themselves through moved when a default route changes interface.
-func (c *physicalNetworkCache) watchDefaults(last [2]uint32, settle time.Duration, moved func()) {
-	watchSocketPath(c.wake, &c.resumed, last, settle, c.defaults, moved)
+// verify themselves through moved when a default path changes or was lost meanwhile.
+func (c *physicalNetworkCache) watchDefaults(last windowsPath, settle time.Duration, moved func()) {
+	watchPath(&c.pathEvents, nil, last, settle, defaultPathTiming.poll, c.defaultPath, moved)
 }
 
 var queryUnbiasedInterruptTime = windows.NewLazySystemDLL("kernel32.dll").NewProc("QueryUnbiasedInterruptTime")
@@ -206,6 +271,37 @@ func selectPhysicalRoute(routes []physicalRoute, address netip.Addr) *physicalRo
 	return best
 }
 
+func bindSocketToSnapshot(s *physicalNetworkSnapshot, ip netip.Addr, conn syscall.RawConn) (selected uint32, retry bool, err error) {
+	route := selectPhysicalRoute(s.routes, ip)
+	if route == nil {
+		return 0, false, internet.ErrRouteUnavailable
+	}
+	selected = route.index
+	// Interface indices can be reused after another VPN removes its adapter.
+	// Validate the stable LUID, not just the index accepted by setsockopt.
+	iface, err := route.luid.Interface()
+	if err != nil || iface.InterfaceIndex != selected || iface.OperStatus != winipcfg.IfOperStatusUp {
+		return selected, true, internet.ErrRouteUnavailable
+	}
+	var socketError error
+	err = conn.Control(func(fd uintptr) {
+		if ip.Unmap().Is6() {
+			socketError = windows.SetsockoptInt(windows.Handle(fd), windows.IPPROTO_IPV6, 31, int(selected))
+		} else {
+			var index [4]byte
+			binary.BigEndian.PutUint32(index[:], selected)
+			socketError = windows.SetsockoptInt(windows.Handle(fd), windows.IPPROTO_IP, 31, int(binary.NativeEndian.Uint32(index[:])))
+		}
+	})
+	if err != nil {
+		return selected, false, err
+	}
+	if errors.Is(socketError, windows.WSAEINVAL) || errors.Is(socketError, windows.WSAEADDRNOTAVAIL) {
+		return selected, true, socketError
+	}
+	return selected, false, socketError
+}
+
 func (c *physicalNetworkCache) bind(network, address string, conn syscall.RawConn) (bindErr error) {
 	var selected uint32
 	var family int64
@@ -218,7 +314,7 @@ func (c *physicalNetworkCache) bind(network, address string, conn syscall.RawCon
 	}
 	target, err := netip.ParseAddrPort(address)
 	if err != nil {
-		return errors.New("route_unavailable")
+		return &net.AddrError{Err: err.Error(), Addr: address} // not a missing route
 	}
 	ip := target.Addr().Unmap()
 	family = 4
@@ -233,39 +329,80 @@ func (c *physicalNetworkCache) bind(network, address string, conn syscall.RawCon
 		if err != nil {
 			return err
 		}
-		route := selectPhysicalRoute(s.routes, ip)
-		if route == nil {
-			return errors.New("route_unavailable")
-		}
-		selected = route.index
-		// Interface indices can be reused after another VPN removes its adapter.
-		// Validate the stable LUID, not just the index accepted by setsockopt.
-		iface, err := route.luid.Interface()
-		if err != nil || iface.InterfaceIndex != selected || iface.OperStatus != winipcfg.IfOperStatusUp {
-			if attempt == 0 {
-				continue
-			}
-			return errors.New("route_unavailable")
-		}
-		var socketError error
-		err = conn.Control(func(fd uintptr) {
-			if ip.Is6() {
-				socketError = windows.SetsockoptInt(windows.Handle(fd), windows.IPPROTO_IPV6, 31, int(selected))
-			} else {
-				var index [4]byte
-				binary.BigEndian.PutUint32(index[:], selected)
-				socketError = windows.SetsockoptInt(windows.Handle(fd), windows.IPPROTO_IP, 31, int(binary.NativeEndian.Uint32(index[:])))
-			}
-		})
-		if err != nil {
-			return err
-		}
-		if attempt == 0 && (errors.Is(socketError, windows.WSAEINVAL) || errors.Is(socketError, windows.WSAEADDRNOTAVAIL)) {
+		var retry bool
+		selected, retry, err = bindSocketToSnapshot(s, ip, conn)
+		if attempt == 0 && retry {
 			continue
 		}
-		return socketError
+		return err
 	}
-	return errors.New("route_unavailable")
+	return internet.ErrRouteUnavailable
+}
+
+// move is internet.MovePacketSocket (Elarni): after a network change, a UDP socket bind put on an adapter
+// that no longer has any route to dest is bound anew where the snapshot the watcher just read sends dest,
+// when movable, and reported lost when not. A socket whose adapter still has a route to dest stays, also
+// when another adapter is preferred now: a move never abandons a path that may still work (the QUIC
+// connection's own check tells). One bind left unbound (loopback) stays too. No enumeration runs here.
+func (c *physicalNetworkCache) move(dest *net.UDPAddr, conn syscall.RawConn, movable bool) (moved, lost bool) {
+	ip := dest.AddrPort().Addr()
+	if !ip.IsValid() || ip.Unmap().IsLoopback() {
+		return false, false
+	}
+	s := c.snapshot.Load()
+	if s == nil || s.err != nil {
+		return false, false // the routes are unknown: nothing tells the adapter is lost
+	}
+	bound, ok := boundInterface(conn, ip.Unmap().Is6())
+	if !ok || bound == 0 {
+		return false, false
+	}
+	if routesOn(s.routes, bound, ip) {
+		return false, false
+	}
+	if !movable {
+		return false, true
+	}
+	// Without a route anywhere the socket stays where it is: a QUIC connection waits out the gap.
+	// Rebind directly from the already-loaded snapshot without enumerating routes inline.
+	_, _, err := bindSocketToSnapshot(s, ip, conn)
+	return err == nil, false
+}
+
+// getsockoptInt reads a socket option; a test replaces it to return an interface index its machine does not have.
+var getsockoptInt = windows.GetsockoptInt
+
+// boundInterface reads the interface bind set on a socket for a destination of the family; 0: none.
+func boundInterface(conn syscall.RawConn, ipv6 bool) (index uint32, ok bool) {
+	var value int
+	var readErr error
+	if err := conn.Control(func(fd uintptr) {
+		if ipv6 {
+			value, readErr = getsockoptInt(windows.Handle(fd), windows.IPPROTO_IPV6, 31)
+		} else {
+			value, readErr = getsockoptInt(windows.Handle(fd), windows.IPPROTO_IP, 31)
+		}
+	}); err != nil || readErr != nil {
+		return 0, false
+	}
+	// Windows takes the IPv4 index in network byte order, as bind sets it, but returns it in host byte order
+	// (the IPPROTO_IP option documentation; build 20348 does so).
+	return uint32(value), true
+}
+
+// routesOn tells whether some route of the interface contains the address (the same zone rule as
+// selectPhysicalRoute).
+func routesOn(routes []physicalRoute, index uint32, address netip.Addr) bool {
+	if zone := address.Zone(); zone != "" && zone != strconv.Itoa(int(index)) {
+		return false
+	}
+	ip := address.Unmap().WithZone("")
+	for _, r := range routes {
+		if r.index == index && r.prefix.Contains(ip) {
+			return true
+		}
+	}
+	return false
 }
 
 // Exclude our capture adapters on every refresh, including after TUN startup.

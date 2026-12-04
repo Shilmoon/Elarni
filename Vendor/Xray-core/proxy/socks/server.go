@@ -9,6 +9,7 @@ import (
 
 	"github.com/xtls/xray-core/common"
 	"github.com/xtls/xray-core/common/buf"
+	c "github.com/xtls/xray-core/common/ctx"
 	"github.com/xtls/xray-core/common/errors"
 	"github.com/xtls/xray-core/common/log"
 	"github.com/xtls/xray-core/common/net"
@@ -20,6 +21,7 @@ import (
 	"github.com/xtls/xray-core/features/routing"
 	"github.com/xtls/xray-core/proxy"
 	"github.com/xtls/xray-core/proxy/http"
+	"github.com/xtls/xray-core/proxy/tun"
 	"github.com/xtls/xray-core/transport"
 	"github.com/xtls/xray-core/transport/internet/stat"
 	"github.com/xtls/xray-core/transport/internet/udp"
@@ -31,6 +33,8 @@ type Server struct {
 	policyManager policy.Manager
 	cone          bool
 	httpServer    *http.Server
+	// Elarni: with udpSocketFlows, each UDP association is one app socket, served as the TUN serves one
+	socketFlows *tun.SocketFlows
 }
 
 // NewServer creates a new Server object.
@@ -40,6 +44,9 @@ func NewServer(ctx context.Context, config *ServerConfig) (*Server, error) {
 		config:        config,
 		policyManager: v.GetFeature(policy.ManagerType()).(policy.Manager),
 		cone:          ctx.Value("cone").(bool),
+	}
+	if config.UdpSocketFlows {
+		s.socketFlows = tun.NewSocketFlows(ctx)
 	}
 	httpConfig := &http.ServerConfig{
 		UserLevel: config.UserLevel,
@@ -154,12 +161,18 @@ func (s *Server) processTCP(ctx context.Context, conn stat.Connection, dispatche
 		if inbound.CanSpliceCopy == 2 {
 			inbound.CanSpliceCopy = 1
 		}
-		if err := dispatcher.DispatchLink(
+		w := proxy.NewReplyWriter(conn) // Elarni: an interrupted reply ends with a RST, a finished one with a FIN
+		err := dispatcher.DispatchLink(
 			ctx, dest, &transport.Link{
 				Reader: reader,
-				Writer: buf.NewWriter(conn),
+				Writer: w,
 			},
-		); err != nil {
+		)
+		// Elarni: when the reply ended cleanly (FIN already sent via CloseWrite), briefly drain
+		// unread upload bytes so the worker's conn.Close() does not emit a kernel RST before the
+		// peer (tun2proxy) reads the FIN.
+		proxy.DrainFinishedReply(w, conn)
+		if err != nil {
 			return errors.New("failed to dispatch request").Base(err)
 		}
 		return nil
@@ -193,6 +206,9 @@ func (s *Server) processTCP(ctx context.Context, conn stat.Connection, dispatche
 }
 
 func (s *Server) handleUDPPayload(ctx context.Context, conn stat.Connection, dispatcher routing.Dispatcher) error {
+	if s.socketFlows != nil {
+		return s.handleUDPSocket(ctx, conn, dispatcher)
+	}
 	udpServer := udp.NewDispatcher(dispatcher, func(ctx context.Context, packet *udp_proto.Packet) {
 		payload := packet.Payload
 		errors.LogDebug(ctx, "writing back UDP response with ", payload.Len(), " bytes")
@@ -285,6 +301,75 @@ func (s *Server) handleUDPPayload(ctx context.Context, conn stat.Connection, dis
 
 			currentPacketCtx = protocol.ContextWithRequestHeader(currentPacketCtx, request)
 			udpServer.Dispatch(currentPacketCtx, *dest, payload)
+		}
+	}
+}
+
+// handleUDPSocket serves a UDP association as one app socket (Elarni): the Apple packet bridge opens one per
+// app socket and sends all of that socket's destinations through it. The socket's flows, as the TUN keeps
+// them, end with the association.
+func (s *Server) handleUDPSocket(ctx context.Context, conn stat.Connection, dispatcher routing.Dispatcher) error {
+	reader := buf.NewPacketReader(conn)
+	if counted, ok := conn.(*stat.CounterConnection); ok {
+		// Read through TempUDPConn's own ReadMultiBuffer, which keeps no 64 KiB buffer per association.
+		reader = &buf.TimeoutWrapperReader{Reader: buf.NewPacketReader(counted.Connection), Counter: counted.ReadCounter}
+	}
+	mpayload, err := reader.ReadMultiBuffer()
+	if err != nil {
+		return err
+	}
+	// The client's address is known once its first datagram is read.
+	source := net.DestinationFromAddr(conn.RemoteAddr())
+	if inbound := session.InboundFromContext(ctx); inbound != nil {
+		newInbound := *inbound
+		newInbound.Source = source
+		newInbound.Local = net.DestinationFromAddr(conn.LocalAddr())
+		ctx = session.ContextWithInbound(ctx, &newInbound)
+		errors.LogInfo(ctx, "client UDP connection from ", source)
+	}
+	serve := func(ctx context.Context, destination net.Destination, link *transport.Link) {
+		ctx = c.ContextWithID(ctx, session.NewID())
+		// each flow is routed on its own: fresh outbounds and content, which DispatchLink writes
+		ctx = session.SubContextFromMuxInbound(ctx)
+		ctx = log.ContextWithAccessMessage(ctx, &log.AccessMessage{
+			From:   source,
+			To:     destination,
+			Status: log.AccessAccepted,
+			Reason: "",
+		})
+		if err := dispatcher.DispatchLink(ctx, destination, link); err != nil {
+			errors.LogInfoInner(ctx, err, "failed to dispatch UDP to ", destination)
+		}
+	}
+	reply := func(payload []byte, sender net.Destination) {
+		message, err := EncodeUDPPacket(&protocol.RequestHeader{Address: sender.Address, Port: sender.Port}, payload)
+		if err != nil {
+			errors.LogInfoInner(ctx, err, "failed to write UDP response")
+			return
+		}
+		if _, err := conn.Write(message.Bytes()); err != nil {
+			errors.LogDebugInner(ctx, err, "failed to write UDP response")
+		}
+		message.Release()
+	}
+	flow := s.socketFlows.Open(ctx, source, serve, reply)
+	defer flow.Close()
+	for {
+		for _, payload := range mpayload {
+			request, err := DecodeUDPPacket(payload)
+			if err != nil {
+				errors.LogInfoInner(ctx, err, "failed to parse UDP request")
+				payload.Release()
+				continue
+			}
+			if payload.IsEmpty() {
+				payload.Release()
+				continue
+			}
+			flow.Send(request.Destination(), payload)
+		}
+		if mpayload, err = reader.ReadMultiBuffer(); err != nil {
+			return err
 		}
 	}
 }

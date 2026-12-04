@@ -101,6 +101,7 @@ import kotlinx.coroutines.withContext
                 "more" -> { listOf(5f, 12f, 19f).forEach { drawCircle(color, 1.7f, Offset(12f, it)) } }
                 "star" -> { val path = Path(); for (i in 0..9) { val a = Math.PI * (i / 5.0 - 0.5); val radius = if (i % 2 == 0) 10.0 else 4.5; val x = 12 + kotlin.math.cos(a) * radius; val y = 12 + kotlin.math.sin(a) * radius; if (i == 0) path.moveTo(x.toFloat(), y.toFloat()) else path.lineTo(x.toFloat(), y.toFloat()) }; path.close(); drawPath(path, color, style = stroke) }
                 "check" -> { line(4f, 12f, 9f, 17f); line(9f, 17f, 20f, 6f) }
+                "block" -> { drawCircle(color, 8.5f, Offset(12f, 12f), style = stroke); line(6f, 6f, 18f, 18f) }
                 "refresh" -> { drawArc(color, 35f, 290f, false, Offset(4f, 4f), Size(16f, 16f), style = stroke); line(20f, 3f, 20f, 9f); line(20f, 9f, 14f, 9f) }
                 "pull" -> { line(12f, 4f, 12f, 19f); line(6f, 13f, 12f, 19f); line(18f, 13f, 12f, 19f) }
                 "search" -> { drawCircle(color, 6.5f, Offset(10f, 10f), style = stroke); line(15f, 15f, 21f, 21f) }
@@ -162,7 +163,7 @@ private data class Confirmation(val title: String, val text: String, val action:
 // Counts taps on the current tab while it shows its own list.
 private val LocalReselect = compositionLocalOf { 0 }
 /** A tab's list state, which scrolls to the top when its tab is tapped again. */
-@Composable private fun tabListState(): androidx.compose.foundation.lazy.LazyListState {
+@Composable internal fun tabListState(): androidx.compose.foundation.lazy.LazyListState {
     val list = androidx.compose.foundation.lazy.rememberLazyListState()
     val reselect = LocalReselect.current
     // A list that appears after earlier taps starts where it was left.
@@ -228,6 +229,8 @@ private val LocalReselect = compositionLocalOf { 0 }
     var id by rememberSaveable { mutableStateOf("") }
     var history by rememberSaveable { mutableStateOf(emptyList<String>()) }
     var tabs by rememberSaveable { mutableStateOf(emptyMap<String, String>()) }
+    // The routing profile the Routing tab shows when it is not the one in use; empty shows that one.
+    var routingViewed by rememberSaveable { mutableStateOf("") }
     var reselect by remember { mutableIntStateOf(0) }
     val screenStates = rememberSaveableStateHolder()
     var confirmation by remember { mutableStateOf<Confirmation?>(null) }
@@ -348,7 +351,7 @@ private val LocalReselect = compositionLocalOf { 0 }
                 val expanded = maxWidth >= 600.dp
                 val splitHome = maxWidth >= 840.dp || expanded && maxHeight < 480.dp
                 val destinations = listOf("home" to tr(R.string.home), "sources" to tr(R.string.subscriptions), "routing" to tr(R.string.routing), "settings" to tr(R.string.settings))
-                val title = when (detail) { "scanQR" -> tr(R.string.scan_qr_code); "backupSupport" -> tr(R.string.backup_and_repair); "source" -> catalog.sources.firstOrNull { it.string("id") == id }?.string("name") ?: tr(R.string.subscription); "node" -> tr(R.string.server_details); "nodeConfig" -> tr(R.string.configuration); "route", "routeDNS" -> if (id.isEmpty()) tr(R.string.new_routing_profile) else tr(R.string.edit_routing); "routeJSON" -> tr(R.string.routing_json); "routeDetail" -> catalog.routes.firstOrNull { it.string("id") == id }?.string("name") ?: tr(R.string.routing); "shortcuts" -> tr(R.string.shortcuts); "perApp" -> tr(R.string.per_app_routing); "automation" -> tr(R.string.connection_recovery); "trustedWiFi" -> tr(R.string.trusted_wi_fi_networks); "settingsEditor" -> Settings.sectionTitle(id); "credentials" -> tr(R.string.proxy_login); "backup" -> tr(R.string.export_encrypted_backup); "restore" -> tr(R.string.restore_backup); "ping" -> if (id.isEmpty()) tr(R.string.test_all_servers) else tr(R.string.test_this_server); "sourcePing" -> tr(R.string.test_subscription_servers); "sourceNodes" -> catalog.sources.firstOrNull { it.string("id") == id }?.string("name") ?: tr(R.string.subscription_servers); "sourceOptions" -> tr(R.string.download_options); "diagnostics" -> tr(R.string.troubleshooting); "logs" -> tr(R.string.logs); "systemInfo" -> tr(R.string.system_info); "routeTable" -> tr(R.string.route_table); "notices" -> tr(R.string.open_source_notices); else -> destinations.first { it.first == page }.second }
+                val title = when (detail) { "scanQR" -> tr(R.string.scan_qr_code); "backupSupport" -> tr(R.string.backup_and_repair); "source" -> catalog.sources.firstOrNull { it.string("id") == id }?.string("name") ?: tr(R.string.subscription); "node" -> tr(R.string.server_details); "nodeConfig" -> tr(R.string.configuration); "route", "routeDNS" -> if (id.isEmpty()) tr(R.string.new_routing_profile) else catalog.routes.firstOrNull { it.string("id") == id }?.string("name") ?: tr(R.string.edit_routing); "routeJSON" -> tr(R.string.routing_json); "routeDetail" -> catalog.routes.firstOrNull { it.string("id") == id }?.string("name") ?: tr(R.string.routing); "shortcuts" -> tr(R.string.shortcuts); "perApp" -> tr(R.string.per_app_routing); "automation" -> tr(R.string.connection_recovery); "trustedWiFi" -> tr(R.string.trusted_wi_fi_networks); "settingsEditor" -> Settings.sectionTitle(id); "credentials" -> tr(R.string.proxy_login); "backup" -> tr(R.string.export_encrypted_backup); "restore" -> tr(R.string.restore_backup); "ping" -> if (id.isEmpty()) tr(R.string.test_all_servers) else tr(R.string.test_this_server); "sourcePing" -> tr(R.string.test_subscription_servers); "sourceNodes" -> catalog.sources.firstOrNull { it.string("id") == id }?.string("name") ?: tr(R.string.subscription_servers); "sourceOptions" -> tr(R.string.download_options); "diagnostics" -> tr(R.string.troubleshooting); "logs" -> tr(R.string.logs); "systemInfo" -> tr(R.string.system_info); "routeTable" -> tr(R.string.route_table); "notices" -> tr(R.string.open_source_notices); else -> destinations.first { it.first == page }.second }
                 Row(Modifier.fillMaxSize()) {
                     if (expanded) NavigationRail(Modifier.width(112.dp).fillMaxHeight().statusBarsPadding().verticalScroll(rememberScrollState()), containerColor = MaterialTheme.colorScheme.surfaceContainerLow) {
                         Image(painterResource(R.drawable.elarni_icon), null, Modifier.padding(16.dp).size(36.dp).clip(MaterialTheme.shapes.small))
@@ -364,8 +367,14 @@ private val LocalReselect = compositionLocalOf { 0 }
                                         style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.onSurfaceVariant)
                                 }
                                 if (detail.isEmpty() && page == "home") ImportMenu(activity, !state.loading && !state.busy) { navigate("scanQR") }
-                                if (detail.isEmpty() && page == "routing") TextButton({ navigate("route", "") }, enabled = !state.loading && !state.busy, modifier = Modifier.heightIn(min = 48.dp)) { RouteIcon("add", color = MaterialTheme.colorScheme.primary); Spacer(Modifier.width(8.dp)); Text(tr(R.string.new_profile)) }
+                                if (detail.isEmpty() && page == "routing" && !state.loading) {
+                                    ImportMenu(activity, !state.busy) { navigate("scanQR") }
+                                    RoutingActions(catalog, routingViewed, { routingViewed = it }, state.busy, activity, ::navigate) { titleText, text, button, action -> confirmation = Confirmation(titleText, text, action, button) }
+                                }
                                 if (detail == "scanQR") IconButton({ activity.pick("qr") }, enabled = !state.busy) { RouteIcon("image", tr(R.string.choose_qr_image), MaterialTheme.colorScheme.primary) }
+                                // The routing editor saves from the top bar, as its pages scroll under it.
+                                if (detail == "route" || detail == "routeDNS") TextButton({ activity.interaction.editorSave?.invoke() }, enabled = !state.busy,
+                                    modifier = Modifier.testTag("routing-editor-save")) { Text(tr(R.string.save), fontWeight = FontWeight.SemiBold) }
                             }) },
                         bottomBar = { if (!expanded && detail != "scanQR") NavigationBar(containerColor = MaterialTheme.colorScheme.surfaceContainerLow, tonalElevation = 0.dp) {
                             destinations.forEach { (key, label) -> NavigationBarItem(page == key, { tab(key) }, { RouteIcon(key) }, label = {
@@ -384,9 +393,9 @@ private val LocalReselect = compositionLocalOf { 0 }
                                 "source" -> SourceScreen(catalog, id, activity, state.busy, state.pings, ::navigate) { titleText, text, button, action -> confirmation = Confirmation(titleText, text, action, button) }
                                 "node" -> NodeScreen(catalog, id, activity, state, ::navigate, ::back) { titleText, text, button, action -> confirmation = Confirmation(titleText, text, action, button) }
                                 "nodeConfig" -> NodeConfigEditor(catalog, id, state.busy, activity) { back() }
-                                "route" -> RoutingEditor(catalog.routes.firstOrNull { it.string("id") == id }, state.busy, activity) { back() }
-                                "routeDNS" -> RoutingEditor(catalog.routes.firstOrNull { it.string("id") == id }, state.busy, activity, initialSection = "dns") { back() }
-                                "routeJSON" -> RoutingEditor(catalog.routes.firstOrNull { it.string("id") == id }, state.busy, activity, initialSection = "json") { back() }
+                                "route" -> RoutingRulesEditor(catalog, catalog.routes.firstOrNull { it.string("id") == id }, state.busy, activity)
+                                "routeDNS" -> RoutingRulesEditor(catalog, catalog.routes.firstOrNull { it.string("id") == id }, state.busy, activity, initialSection = "dns")
+                                "routeJSON" -> RoutingJsonEditor(catalog.routes.firstOrNull { it.string("id") == id }, state.busy, activity) { back() }
                                 "routeDetail" -> RoutingDetailScreen(catalog, id, state.busy, activity, ::navigate) { titleText, text, action -> confirmation = Confirmation(titleText, text, action) }
                                 // Each server with its subscription's name, read once per catalog (Catalog.targetServerList).
                                 "perApp" -> PerAppEditor(catalog.settings, catalog.targetServerList, state.busy, activity) { back() }
@@ -414,7 +423,17 @@ private val LocalReselect = compositionLocalOf { 0 }
                                 else -> CompositionLocalProvider(LocalReselect provides reselect) { when (page) {
                                     "home" -> HomeScreen(catalog, state, splitHome, activity, ::navigate)
                                     "sources" -> SourcesScreen(catalog, state.busy, state.refreshing, activity, ::navigate)
-                                    "routing" -> RoutingScreen(catalog, state.busy, activity, ::navigate)
+                                    "routing" -> RoutingScreen(
+                                        catalog,
+                                        state.busy,
+                                        activity,
+                                        routingViewed,
+                                        { routingViewed = it },
+                                        ::navigate,
+                                        tunnelOpen = state.tunnelOpen,
+                                        tunnelKeepDiscovery = state.keepDiscovery,
+                                        lockdown = state.lockdown,
+                                    )
                                     "settings" -> SettingsScreen(catalog, activity, ::navigate)
                                 } }
                             } }
@@ -457,6 +476,13 @@ private val LocalReselect = compositionLocalOf { 0 }
     Column(Modifier.fillMaxWidth().padding(start = 24.dp, end = 24.dp, top = 8.dp, bottom = 12.dp), verticalArrangement = Arrangement.spacedBy(8.dp), horizontalAlignment = Alignment.CenterHorizontally) {
         freshness()
         val prefs = remember { activity.getSharedPreferences("ui", android.content.Context.MODE_PRIVATE) }
+        // Strict Private DNS sends apps' lookups to its provider over TLS, past the tunnel's DNS; hidden per provider.
+        var hiddenPrivateDns by remember { mutableStateOf(prefs.getStringSet("hiddenPrivateDns", emptySet()).orEmpty().toSet()) }
+        privateDnsNotice(state.connection, catalog.settings.optBoolean("xrayTunEnabled"), state.privateDnsHost, hiddenPrivateDns)?.let { host ->
+            HomeNotice(tr(R.string.private_dns_on, host), tr(R.string.private_dns_rule_notice),
+                tr(R.string.private_dns_open_settings) to { activity.networkSettings() },
+                tr(R.string.hide_2) to { hiddenPrivateDns = hiddenPrivateDns + host; prefs.edit().putStringSet("hiddenPrivateDns", hiddenPrivateDns).apply() })
+        }
         var loginNoticeHidden by remember { mutableStateOf(prefs.getBoolean("loginWarningDismissed", false)) }
         // With System VPN on, the proxy always needs a login; only local proxy mode can be open.
         if (!catalog.settings.optBoolean("xrayTunEnabled") && !catalog.settings.optBoolean("inboundAuthEnabled") && !loginNoticeHidden)
@@ -987,6 +1013,16 @@ private fun protocolParts(node: JSONObject): List<String> {
     }
 }
 
+// Display-only fallback: fill missing traffic/expiry counters from the live account page without persisting them.
+internal fun metadataWithAccountUsage(metadata: JSONObject, account: JSONObject?): JSONObject {
+    val liveUsage = account?.optJSONObject("usage") ?: return metadata
+    return metadata.copy().apply {
+        listOf("upload", "download", "total", "expire").forEach { key ->
+            if (!has(key) && !liveUsage.isNull(key)) put(key, liveUsage.get(key))
+        }
+    }
+}
+
 // Time left, data left and the remaining fraction, as the provider reports them.
 private fun quota(metadata: JSONObject): Triple<String, String, Float?> {
     val total = metadata.optLong("total", -1)
@@ -1031,13 +1067,20 @@ private fun quota(metadata: JSONObject): Triple<String, String, Float?> {
     val metadata = source.mapObject("metadata")
     val remote = source.has("url")
     val nodes = source.objects("nodes")
+    // D-4: whether the account is enabled and online is asked live from the provider's 3x-ui page each time the details
+    // show, after each refresh too; nothing shows while it loads or when the provider has no such page.
+    val account by produceState<JSONObject?>(null, id, remote, source.optDouble("lastSuccessfulFetch", 0.0)) {
+        value = if (remote) activity.repository.accountInfo(id) else null
+    }
     LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 4.dp, bottom = 24.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
         item { Column(Modifier.padding(bottom = 6.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
         val muted = MaterialTheme.colorScheme.onSurfaceVariant
         SettingsGroup {
             SettingsTile(tr(R.string.status), (if (!remote) tr(R.string.local_group_2) else sourceAttention(source)?.first ?: if (source.string("status") == "pending") tr(R.string.not_updated_yet) else tr(R.string.up_to_date)) +
                 if (source.has("lastSuccessfulFetch")) " · " + tr(R.string.updated_on, date(source.optDouble("lastSuccessfulFetch"))) else "")
-            if (!source.isNull("nextRefreshAt")) SettingsTile(tr(R.string.next_refresh), date(source.optDouble("nextRefreshAt")))
+            // The time the shared schedule refreshes at, which a changed interval moves from the last update, not the stored one.
+            val nextRefresh = remember(catalog, source) { if (source.isNull("nextRefreshAt")) null else runCatching { catalog.nextRefresh(source) }.getOrNull() }
+            if (nextRefresh != null) SettingsTile(tr(R.string.next_refresh), date(nextRefresh))
             if (remote) refreshes(source, catalog).let { (value, caption) ->
                 SettingsTile(tr(R.string.refreshes), value, below = { Text(caption, style = MaterialTheme.typography.bodySmall, color = muted) },
                     trailing = { TextButton({ navigate("sourceOptions", id) }, enabled = !busy) { Text(tr(R.string.change)) } })
@@ -1050,16 +1093,16 @@ private fun quota(metadata: JSONObject): Triple<String, String, Float?> {
             }
         }
         val notices = listOf("announcement" to tr(R.string.notice), "directiveNotice" to tr(R.string.configuration_notice), "skippedServers" to tr(R.string.servers_not_added), "dnsNotice" to "DNS", "bannerText" to tr(R.string.message)).filter { metadata.string(it.first).isNotEmpty() }
-        val facts = listOf("enabled" to tr(R.string.account_enabled), "online" to tr(R.string.online)).filter { metadata.has(it.first) }
+        val facts = listOf("enabled" to tr(R.string.account_enabled), "online" to tr(R.string.online)).mapNotNull { (key, title) -> (account?.opt(key) as? Boolean)?.let { title to it } }
         val links = source.mapObject("links").let { links -> listOf("support" to tr(R.string.support), "account" to tr(R.string.account), "banner" to metadata.string("bannerButtonText", tr(R.string.open_provider_page))).filter { links.string(it.first).isNotEmpty() }.map { (key, title) -> title to links.getString(key) } }
         if (remote || notices.isNotEmpty() || facts.isNotEmpty()) SettingsGroup(tr(R.string.provider)) {
             if (remote) {
-                val (time, data, fraction) = quota(metadata)
+                val (time, data, fraction) = quota(metadataWithAccountUsage(metadata, account))
                 SettingsTile(tr(R.string.time), time)
                 SettingsTile(tr(R.string.data), data, below = if (fraction == null) null else {{ LinearProgressIndicator(progress = { fraction }, modifier = Modifier.fillMaxWidth().padding(top = 8.dp).semantics { contentDescription = tr(R.string.data_remaining) }) }})
             }
             notices.forEach { (key, title) -> SettingsTile(title, when (key) { "directiveNotice" -> tr(R.string.unsupported_provider_directives); "skippedServers" -> tr(R.string.servers_not_added_text, metadata.string(key), metadata.string("skippedKinds")); "dnsNotice" -> tr(R.string.provider_dns_notice); else -> metadata.string(key) }) }
-            facts.forEach { (key, title) -> SettingsTile(title, if (metadata.optBoolean(key)) tr(R.string.yes) else tr(R.string.no)) }
+            facts.forEach { (title, value) -> SettingsTile(title, if (value) tr(R.string.yes) else tr(R.string.no)) }
             if (metadata.has("routingEnabled") && !metadata.optBoolean("routingEnabled")) SettingsTile(tr(R.string.provider_routing_is_disabled))
         }
         if (remote) {
@@ -1255,28 +1298,6 @@ private fun quota(metadata: JSONObject): Triple<String, String, Float?> {
                 if (remote) confirm(tr(R.string.hide_server), routedApps(tr(R.string.stays_hidden_after_refreshes_show_it, node.string("name")), catalog, listOf(id)), tr(R.string.hide_2)) { activity.run("deleteNode", obj("id" to id)) { navigate("", "") } }
                 else confirm(tr(R.string.delete_server), routedApps(tr(R.string.delete_2, node.string("name")), catalog, listOf(id)), tr(R.string.delete)) { activity.run("deleteNode", obj("id" to id)) { navigate("", "") } }
             }
-        }
-    }
-}
-
-@Composable private fun RoutingScreen(catalog: Catalog, busy: Boolean, activity: MainActivity, navigate: (String, String) -> Unit) {
-    LazyColumn(state = tabListState(), contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 8.dp, bottom = 24.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-        if (catalog.routes.isEmpty()) item { Column(Modifier.fillMaxWidth().padding(24.dp), verticalArrangement = Arrangement.spacedBy(12.dp), horizontalAlignment = Alignment.CenterHorizontally) {
-            RouteIcon("routing", color = MaterialTheme.colorScheme.onSurfaceVariant)
-            Text(tr(R.string.your_routing_your_choice), style = MaterialTheme.typography.titleLarge)
-            Text(tr(R.string.create_rules_for_direct_proxy_and), color = MaterialTheme.colorScheme.onSurfaceVariant, textAlign = TextAlign.Center)
-        } }
-        itemsIndexed(catalog.routes, key = { _, route -> route.string("id") }) { index, route ->
-            val assigned = catalog.sources.count { catalog.assignments.string(it.string("id")) == route.string("id") }
-            val assignment = if (assigned == 0) tr(R.string.not_assigned) else trPlural(R.plurals.assigned_subscriptions, assigned)
-            ListItem(headlineContent = { Text(route.string("name"), style = MaterialTheme.typography.titleMedium) }, supportingContent = {
-                Text(listOf(if (route.optBoolean("enabled", true)) tr(R.string.enabled) else tr(R.string.disabled), if (route.string("providerSubscriptionId").isEmpty()) tr(R.string.manual) else tr(R.string.provider), if (route.optBoolean("edited")) tr(R.string.edited) else "", assignment).filter(String::isNotEmpty).joinToString(" · "))
-            }, leadingContent = { RouteIcon("routing", color = MaterialTheme.colorScheme.onSurfaceVariant) }, trailingContent = { RouteIcon("forward", color = MaterialTheme.colorScheme.onSurfaceVariant) },
-                colors = ListItemDefaults.colors(containerColor = MaterialTheme.colorScheme.surfaceContainerHigh),
-                modifier = Modifier.clip(segmentShape(index, catalog.routes.size)).testTag("routing-${route.string("id")}").clickable { navigate("routeDetail", route.string("id")) })
-        }
-        if (catalog.sources.isNotEmpty()) item {
-            Box(Modifier.padding(top = 6.dp)) { SettingsGroup(tr(R.string.assignments)) { catalog.sources.forEach { RoutingAssignment(catalog, it.string("id"), busy, activity, it.string("name")) } } }
         }
     }
 }

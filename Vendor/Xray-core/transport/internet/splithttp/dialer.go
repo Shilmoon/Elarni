@@ -64,7 +64,6 @@ func getHTTPClient(ctx context.Context, dest net.Destination, streamSettings *in
 	}
 
 	globalDialerAccess.Lock()
-	defer globalDialerAccess.Unlock()
 
 	if globalDialerMap == nil {
 		globalDialerMap = make(map[dialerConf]xmuxDialer)
@@ -93,8 +92,19 @@ func getHTTPClient(ctx context.Context, dest net.Destination, streamSettings *in
 		globalDialerMap[key] = dialer
 	}
 
-	xmuxClient := dialer.holdXmuxClient(ctx)
+	xmuxClient, removed := dialer.holdXmuxClient(ctx)
+	globalDialerAccess.Unlock()
+	closeUnused(removed)
 	return xmuxClient.XmuxConn.(DialerClient), xmuxClient
+}
+
+// closeUnused closes the connections of clients XMUX took out of use that carry nothing. Elarni: never
+// with globalDialerAccess held: closing an HTTP/3 transport waits for its dial in flight, which must not
+// be held up by anything that waits for globalDialerAccess (a path change's pass over the dialers).
+func closeUnused(clients []*XmuxClient) {
+	for _, xmuxClient := range clients {
+		xmuxClient.maybeClose()
+	}
 }
 
 // releaseDialers closes every connection dialed for streamSettings, including
@@ -103,15 +113,25 @@ func getHTTPClient(ctx context.Context, dest net.Destination, streamSettings *in
 // lives until the idle timeout as before; remember released configs if that
 // shows up on devices.
 func releaseDialers(streamSettings *internet.MemoryStreamConfig) {
+	type released struct {
+		release context.CancelFunc
+		clients []*XmuxClient
+	}
+	var all []released
 	globalDialerAccess.Lock()
-	defer globalDialerAccess.Unlock()
 	for key, dialer := range globalDialerMap {
 		if key.MemoryStreamConfig != streamSettings && key.MemoryStreamConfig != streamSettings.DownloadSettings {
 			continue
 		}
 		delete(globalDialerMap, key)
+		all = append(all, released{dialer.release, dialer.xmuxClients})
+		dialer.xmuxClients = nil
+	}
+	globalDialerAccess.Unlock()
+	// Elarni: closed once out of the map, without globalDialerAccess (see closeUnused).
+	for _, dialer := range all {
 		dialer.release()
-		for _, xmuxClient := range dialer.xmuxClients {
+		for _, xmuxClient := range dialer.clients {
 			common.Close(xmuxClient.XmuxConn) // HTTP/3 transports
 		}
 	}
@@ -124,11 +144,19 @@ const h3SessionLimit = 50
 
 // After the device's network changes, a connection that does not answer within
 // pathCheckBound is closed; changes within pathChangeWindow of a handled one are handled
-// once at its end, so a burst of them does not redial every time.
+// once at its end, so a burst of them does not redial every time. Elarni: atomics, which a
+// registering connection reads without pathChange: a path change holds that while it waits
+// for globalDialerAccess, which a teardown holds while it waits for the registering dial.
 var (
-	pathCheckBound   = 5 * time.Second
-	pathChangeWindow = 2 * time.Second
+	pathCheckBound   = durationOf(5 * time.Second)
+	pathChangeWindow = durationOf(2 * time.Second)
 )
+
+func durationOf(d time.Duration) *atomic.Int64 {
+	v := new(atomic.Int64)
+	v.Store(int64(d))
+	return v
+}
 
 var pathChange struct {
 	sync.Mutex
@@ -146,7 +174,7 @@ func socketPathChanged() {
 		return
 	}
 	retireForNewPath()
-	pathChange.timer = time.AfterFunc(pathChangeWindow, func() {
+	pathChange.timer = time.AfterFunc(time.Duration(pathChangeWindow.Load()), func() {
 		pathChange.Lock()
 		defer pathChange.Unlock()
 		if !pathChange.again {
@@ -155,36 +183,54 @@ func socketPathChanged() {
 		}
 		pathChange.again = false
 		retireForNewPath()
-		pathChange.timer.Reset(pathChangeWindow)
+		pathChange.timer.Reset(time.Duration(pathChangeWindow.Load()))
 	})
 }
 
 func retireForNewPath() {
+	var retired []*XmuxClient
 	globalDialerAccess.Lock()
 	for _, dialer := range globalDialerMap {
-		dialer.retire()
+		retired = append(retired, dialer.retire()...)
 	}
 	globalDialerAccess.Unlock()
+	closeUnused(retired)
 	// Connections retired earlier still carry sessions, so they are checked again.
-	livePaths.check(pathCheckBound)
+	livePaths.check(time.Duration(pathCheckBound.Load()))
 }
 
 // livePaths holds every open XHTTP/2 and XHTTP/3 connection.
 var livePaths pathConns
 
-// pathConns are HTTP/2 and HTTP/3 connections, each with how to check it.
+// beforePathRegister, when set by a test, runs in an HTTP/3 dial just before its connection registers.
+var beforePathRegister atomic.Pointer[func()]
+
+// pathConns are HTTP/2 and HTTP/3 connections, each with its check.
 type pathConns struct {
 	mu  sync.Mutex
-	all map[any]func(bound time.Duration)
+	all map[any]*pathConn
 }
 
-func (p *pathConns) add(conn any, check func(bound time.Duration)) {
+// pathConn is a connection's check after network changes (see internet.CarrierWatch).
+type pathConn struct {
+	probe internet.CarrierProbe
+	watch internet.CarrierWatch
+}
+
+// register adds conn, whose socket was dialed at path generation generation (internet.PathGeneration
+// before the dial). Elarni: a change since came while it was set up, and that change's pass over the
+// connections missed it, so its check runs now, as the socket registry does for TCP sockets.
+func (p *pathConns) register(conn any, probe internet.CarrierProbe, generation uint64) {
+	path := &pathConn{probe: probe}
 	p.mu.Lock()
-	defer p.mu.Unlock()
 	if p.all == nil {
-		p.all = map[any]func(time.Duration){}
+		p.all = map[any]*pathConn{}
 	}
-	p.all[conn] = check
+	p.all[conn] = path
+	p.mu.Unlock()
+	if internet.PathGeneration() != generation {
+		path.watch.Check(probe, time.Duration(pathCheckBound.Load()))
+	}
 }
 
 func (p *pathConns) remove(conn any) {
@@ -193,18 +239,20 @@ func (p *pathConns) remove(conn any) {
 	delete(p.all, conn)
 }
 
-// check closes the connections that receive nothing in the last four fifths of bound. The
-// first fifth passes unchecked: what the old path had delivered is still being read when the
-// change is reported, and counted as an answer it kept a dead connection until its timeout.
+// check checks every connection after the latest network change: one that receives nothing
+// within bound of its probe going out, past the window's first fifth (what the old path had
+// delivered is still being read when the change is reported), is closed; one without any route
+// waits for a network.
 func (p *pathConns) check(bound time.Duration) {
-	settle := bound / 5
-	time.AfterFunc(settle, func() {
-		p.mu.Lock()
-		defer p.mu.Unlock()
-		for _, check := range p.all {
-			check(bound - settle)
-		}
-	})
+	p.mu.Lock()
+	conns := make([]*pathConn, 0, len(p.all))
+	for _, conn := range p.all {
+		conns = append(conns, conn)
+	}
+	p.mu.Unlock()
+	for _, conn := range conns {
+		conn.watch.Check(conn.probe, bound)
+	}
 }
 
 // releasableConn is closed when its dialer is released.
@@ -279,6 +327,9 @@ func createHTTPClient(releaseCtx context.Context, dest net.Destination, streamSe
 	}
 
 	dialContext := func(ctxInner context.Context) (net.Conn, error) {
+		// Elarni: pooled XHTTP sockets outlive the session that opened them; do not pin that
+		// session's path-loss callback (and its conn) to the shared socket for the pool's life.
+		ctxInner = internet.ContextWithPathLoss(ctxInner, nil)
 		ctxInner, cancel := context.WithTimeout(ctxInner, setupTimeout)
 		defer cancel()
 		// net/http detaches connection dials from the request's cancellation. A dial for
@@ -422,17 +473,21 @@ func createHTTPClient(releaseCtx context.Context, dest net.Destination, streamSe
 
 		// dialAddress opens the QUIC connection to one address of the server.
 		dialAddress := func(ctx context.Context, dest net.Destination, tlsCfg *gotls.Config, cfg *quic.Config) (*quic.Conn, error) {
+			generation := internet.PathGeneration()
 			var pktConn net.PacketConn
 			var udpAddr net.Addr
+			route := func() internet.RouteState { return internet.RouteUnknown } // a final mask may go elsewhere
+			// Elarni: QUIC carries on from another interface: after a network change the socket may move there.
+			socketCtx := internet.ContextWithMovableSocket(ctx)
 			if streamSettings.FinalMask != nil {
-				conn, err := streamSettings.FinalMask.DialUDP(ctx, dest)
+				conn, err := streamSettings.FinalMask.DialUDP(socketCtx, dest)
 				if err != nil {
 					return nil, errors.New("failed to dial to dest").Base(err)
 				}
 				pktConn = conn.(*net.PacketConnWrapper).PacketConn
 				udpAddr = conn.RemoteAddr()
 			} else {
-				conn, err := internet.DialSystem(ctx, dest, streamSettings.SocketSettings)
+				conn, err := internet.DialSystem(socketCtx, dest, streamSettings.SocketSettings)
 				if err != nil {
 					return nil, errors.New("failed to dial to dest").Base(err)
 				}
@@ -440,6 +495,7 @@ func createHTTPClient(releaseCtx context.Context, dest net.Destination, streamSe
 				case *net.PacketConnWrapper:
 					pktConn = c.PacketConn
 					udpAddr = c.RemoteAddr()
+					route = internet.PacketRouteState(ctx, dest, streamSettings.SocketSettings, udpAddr)
 				case *cnc.Connection:
 					pktConn = &internet.FakePacketConn{Conn: c}
 					udpAddr = &net.UDPAddr{IP: []byte{0, 0, 0, 0}}
@@ -463,15 +519,20 @@ func createHTTPClient(releaseCtx context.Context, dest net.Destination, streamSe
 				return nil, err
 			}
 			open.Add(1)
-			livePaths.add(conn, func(bound time.Duration) {
-				received := conn.ConnectionStats().PacketsReceived
-				conn.Ping()
-				time.AfterFunc(bound, func() {
-					if conn.ConnectionStats().PacketsReceived == received {
-						conn.CloseWithError(0, "")
-					}
-				})
-			})
+			// Elarni: in a gap without any network, sends that fail past quic-go's grace no longer
+			// close the connection; its idle timeout still does if no network comes.
+			conn.SetNetworkGapHold(func() bool { return route() == internet.RouteMissing })
+			if hook := beforePathRegister.Load(); hook != nil {
+				(*hook)()
+			}
+			livePaths.register(conn, internet.CarrierProbe{
+				Probe:      func() bool { return pingSent(conn) },
+				Received:   func() uint64 { return conn.ConnectionStats().PacketsReceived },
+				Route:      route,
+				Done:       conn.Context().Done(),
+				Fail:       func() { conn.CloseWithError(0, "") },
+				StallFails: true,
+			}, generation)
 			context.AfterFunc(conn.Context(), func() { open.Add(-1); livePaths.remove(conn); pktConn.Close(); tr.Close() })
 
 			switch quicParams.Congestion {
@@ -556,6 +617,17 @@ func createHTTPClient(releaseCtx context.Context, dest net.Destination, streamSe
 	return client
 }
 
+// pingSent sends a PING on conn and reports whether it went out. Elarni: the check's answer window starts
+// then, not when the PING was queued, behind sends that may not drain for a while.
+func pingSent(conn *quic.Conn) bool {
+	select {
+	case <-conn.PingSent():
+		return conn.Context().Err() == nil
+	case <-conn.Context().Done():
+		return false
+	}
+}
+
 // Packet-up keeps posting on a connection past its XMUX request limit while the
 // next one does its handshake, by at most this many requests across sessions.
 // The default limit ends at 900, so this stays under nginx's keepalive_requests of 1000.
@@ -574,25 +646,19 @@ func h2Transport(dial func(context.Context) (net.Conn, error), keepAlivePeriod t
 	transport, err := http2.ConfigureTransports(&http.Transport{HTTP2: &http.HTTP2Config{MaxReceiveBufferPerStream: h2StreamWindow(runtime.GOOS)}})
 	common.Must(err)
 	transport.DialTLSContext = func(ctxInner context.Context, network string, addr string, cfg *gotls.Config) (net.Conn, error) {
+		generation := internet.PathGeneration()
 		conn, err := dial(ctxInner)
 		if err != nil {
 			return nil, err
 		}
-		clamped := &maxFrameClamp{Conn: conn, open: open}
+		if early, ok := conn.(*earlyConn); ok {
+			conn, generation = early.Conn, early.generation
+		}
+		clamped := &maxFrameClamp{Conn: conn, open: open, gone: make(chan struct{}), route: internet.StreamRouteState(conn)}
 		if open != nil {
 			open.Add(1)
 		}
-		livePaths.add(clamped, func(bound time.Duration) {
-			// The PING draws an answer from an idle connection; on a slow busy link the
-			// answer queues behind data, which arriving shows the path works as well.
-			received := clamped.received.Load()
-			go clamped.writePing()
-			time.AfterFunc(bound, func() {
-				if clamped.received.Load() == received {
-					clamped.Close()
-				}
-			})
-		})
+		livePaths.register(clamped, clamped.carrier(), generation)
 		return clamped, nil
 	}
 	transport.IdleConnTimeout = net.ConnIdleTimeout
@@ -636,6 +702,18 @@ type maxFrameClamp struct {
 	wframes bool    // the SETTINGS frame that must follow the preface was written
 	wblock  bool    // inside a header block, which CONTINUATION frames must finish
 	pingDue bool
+	pinged  chan struct{} // closed when the due PING is written
+	gone    chan struct{} // closed with the connection
+	// route reads the route state of the TCP socket under the connection (Elarni): in a gap without any
+	// route to the server the check waits, as the socket does, and judges it once one is back. Nil: unknown.
+	route func() internet.RouteState
+}
+
+func (c *maxFrameClamp) routeState() internet.RouteState {
+	if c.route == nil {
+		return internet.RouteUnknown
+	}
+	return c.route()
 }
 
 func (c *maxFrameClamp) Close() error {
@@ -644,18 +722,55 @@ func (c *maxFrameClamp) Close() error {
 		if c.open != nil {
 			c.open.Add(-1)
 		}
+		if c.gone != nil {
+			close(c.gone)
+		}
 	}
 	return c.Conn.Close()
 }
 
-// writePing writes the PING now if the client is between frames, or else after its frame.
-func (c *maxFrameClamp) writePing() {
+// carrier is what the connection's check after a network change needs. The PING draws an answer
+// from an idle connection; on a slow busy link the answer queues behind data, which arriving shows
+// the path works as well. The window starts once the PING is written; a write that stays blocked
+// for the whole window (the socket's buffer full on a dead path) fails the check.
+func (c *maxFrameClamp) carrier() internet.CarrierProbe {
+	return internet.CarrierProbe{
+		Probe:      c.ping,
+		Received:   func() uint64 { return uint64(c.received.Load()) },
+		Route:      c.routeState,
+		Done:       c.gone,
+		Fail:       func() { c.Close() },
+		StallFails: true,
+	}
+}
+
+// requestPing writes the PING now if the client is between frames, or else marks it due after
+// its frame and returns a channel closed once it is written.
+func (c *maxFrameClamp) requestPing() (written <-chan struct{}, err error) {
 	c.wmu.Lock()
 	defer c.wmu.Unlock()
 	if c.betweenFrames() {
-		c.sendPing()
-	} else {
-		c.pingDue = true
+		return nil, c.sendPing()
+	}
+	c.pingDue = true
+	if c.pinged == nil {
+		c.pinged = make(chan struct{})
+	}
+	return c.pinged, nil
+}
+
+// ping writes a PING and reports whether it went out; a PING due after a frame is waited for,
+// until the connection closes.
+func (c *maxFrameClamp) ping() bool {
+	written, err := c.requestPing()
+	if written == nil {
+		return err == nil
+	}
+	select {
+	case <-written:
+		return !c.closed.Load()
+	case <-c.gone:
+		return false
 	}
 }
 
@@ -666,6 +781,9 @@ func (c *maxFrameClamp) betweenFrames() bool {
 // sendPing needs wmu.
 func (c *maxFrameClamp) sendPing() error {
 	c.pingDue = false
+	if c.pinged != nil {
+		defer func() { close(c.pinged); c.pinged = nil }()
+	}
 	frame := make([]byte, 9+8)
 	frame[2], frame[3] = 8, 0x6 // length, PING
 	rand.Read(frame[9:])
@@ -753,6 +871,12 @@ func (c *maxFrameClamp) Read(p []byte) (int, error) {
 	return n, err
 }
 
+// earlyConn is a connection preconnect dialed ahead, with the path generation from before its dial.
+type earlyConn struct {
+	net.Conn
+	generation uint64
+}
+
 type preconnect struct {
 	dial func(context.Context) (net.Conn, error)
 	mu   sync.Mutex
@@ -768,9 +892,10 @@ func (p *preconnect) start(ctx context.Context) *done.Instance {
 		ready := done.New()
 		p.done = ready
 		go func() {
+			generation := internet.PathGeneration()
 			if conn, err := p.dial(ctx); err == nil {
 				p.mu.Lock()
-				p.conn = conn
+				p.conn = &earlyConn{Conn: conn, generation: generation}
 				p.mu.Unlock()
 				time.AfterFunc(preconnectTTL, func() {
 					if conn := p.take(); conn != nil {

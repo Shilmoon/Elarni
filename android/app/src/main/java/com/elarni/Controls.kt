@@ -159,6 +159,34 @@ data class TrafficRate(val down: Long, val up: Long) {
     }
 }
 
+/** Tracks the last traffic counter sample across lock-free 2 s ticks and connection transitions.
+ *  A [reset] advances the session generation so an in-flight reading taken before a stop, restart
+ *  or server switch is dropped instead of poisoning the baseline or publishing a stale speed.
+ *  Not thread-safe: callers serialize. */
+internal class TrafficSampler {
+    private var previous: LongArray? = null
+    private var generation = 0L
+
+    fun begin(): Long = generation
+
+    fun reset() {
+        previous = null
+        generation++
+    }
+
+    /** Records [sample] if [token] is still the current session and [sample] is strictly newer than
+     *  the previous baseline. Returns whether [sample] was accepted and the computed rate (null on
+     *  the first sample of a session). */
+    fun commit(token: Long, sample: LongArray): Pair<Boolean, TrafficRate?> {
+        if (token != generation) return false to null
+        val prior = previous
+        if (prior != null && sample[0] <= prior[0]) return false to null
+        val rate = prior?.let { TrafficRate.between(it, sample) }
+        previous = sample
+        return true to rate
+    }
+}
+
 object Widgets {
     private var sample: LongArray? = null
     private var speed: String? = null
@@ -169,6 +197,7 @@ object Widgets {
     fun shown(context: Context) = (present ?: ids(context).isNotEmpty().also { present = it }) &&
         context.getSystemService(PowerManager::class.java).isInteractive
     @Synchronized fun traffic(app: ElarniApplication, metrics: JSONObject, state: AppState) {
+        if (state.connection != "connected") { refresh(app, state); return }
         val now = TrafficRate.sample(metrics)
         sample?.let { last -> TrafficRate.between(last, now)?.let { speed = tr(R.string.traffic_rates, bytes(it.down), bytes(it.up)) } }
         sample = now

@@ -1,9 +1,12 @@
 package tun
 
 import (
+	"context"
 	"errors"
+	"fmt"
 	"net/netip"
 	"os"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -129,6 +132,38 @@ func TestStackStopsReadingATunWhoseDeviceIsGone(t *testing.T) {
 				l.errs <- &os.PathError{Op: "read", Path: "/dev/tun", Err: gone}
 				ends(t, reading(s), 5*time.Second, "after its device was gone")
 			})
+		}
+	}
+}
+
+// A tun that is gone ended the reading while the core still said it ran, so the apps kept showing a tunnel that
+// carried nothing. Such an end tells the owner of the stack, once; one that keeps failing for a while does not,
+// and neither does a tun that ends because the stack was closed.
+func TestTerminalReadSignalsOwnerUnlessClosed(t *testing.T) {
+	for _, segments := range []bool{false, true} {
+		for _, stop := range []bool{false, true} {
+			l := newLink()
+			l.segments, l.errs = segments, make(chan error)
+			var failures atomic.Int32
+			made, _ := NewStack(context.Background(), StackOptions{Tun: l, MTU: testMTU, OnReadFailure: func() { failures.Add(1) }}, nil)
+			s := made.(*stack)
+			s.readRetry = retry.Backoff{Min: time.Millisecond, Max: 10 * time.Millisecond}
+			ended := reading(s)
+			// the send returns when a read has taken the error, which is not one of a tun that is gone
+			select {
+			case l.errs <- errTunHiccup:
+			case <-time.After(5 * time.Second):
+				t.Fatal("the stack did not read")
+			}
+			if stop {
+				_ = s.Close()
+			}
+			_ = l.Close()
+			ends(t, ended, 5*time.Second, fmt.Sprintf("segments=%v stop=%v: after the tun was closed", segments, stop))
+			if got, want := failures.Load(), map[bool]int32{false: 1, true: 0}[stop]; got != want {
+				t.Fatalf("segments=%v stop=%v: the owner was told of %d failures, want %d", segments, stop, got, want)
+			}
+			_ = s.Close()
 		}
 	}
 }

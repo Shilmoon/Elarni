@@ -1,13 +1,135 @@
 part of 'desktop_proxy.dart';
 
 extension _ProxyCatalog on DesktopProxy {
+  // A probe core's config: one server, and no failover.
+  Future<String> _prepareConfig(
+    DesktopCatalog catalog,
+    CatalogMap node,
+  ) async => (await _prepare(catalog, node)).config;
+
+  // The servers the selected one's core may move to by itself; none where
+  // the core is not asked to.
+  List<String> _coreBackups(DesktopCatalog catalog) => _coreFailover
+      ? DesktopAutomation.coreBackups(
+          catalogMap(catalog.data['automation'] ?? const {}),
+          catalog,
+        )
+      : const [];
+
+  // Whether a tunnel started from [candidate] would give its core other
+  // servers than one started from [before], or other pages to tell a working
+  // server by: then the tunnel starts again. A backup whose config a refresh
+  // changed stays as the core has it until then: one that no longer answers
+  // is passed over, and a restart for it would cut every connection.
+  Future<bool> _coreInputsChanged(
+    DesktopCatalog before,
+    DesktopCatalog candidate,
+  ) async {
+    final was = _coreBackups(before), now = _coreBackups(candidate);
+    if (was.isEmpty && now.isEmpty) return false;
+    List<Object?> pages(DesktopCatalog catalog) => [
+      for (final target in catalogList(
+        catalogMap(catalog.data['automation'] ?? const {})['targets'],
+      ))
+        target['url'],
+    ];
+    if (jsonEncode(pages(before)) != jsonEncode(pages(candidate))) return true;
+    if (jsonEncode(was) == jsonEncode(now)) return false;
+    // The compiler takes the first eight of the backups whose tunnel can
+    // share a core with the server's: the others, and their order, are not
+    // the core's.
+    try {
+      return jsonEncode(await _coreServers(before, was)) !=
+          jsonEncode(await _coreServers(candidate, now));
+    } on Object {
+      // The start says what is wrong with the config.
+      return true;
+    }
+  }
+
+  // Whether the running core has a server that [candidate]'s recovery may no
+  // longer use, or one the user gave another config ([edited]; a refresh's
+  // waits for the next start, as above). What a start from either catalog
+  // would take does not say: the selection may have followed the core since
+  // the start, and the core keeps the servers it has.
+  bool _coreServersChanged(
+    DesktopCatalog before,
+    DesktopCatalog candidate, {
+    required bool edited,
+  }) {
+    if (_coreNodes.isEmpty) return false;
+    Map<String, String> configs(DesktopCatalog catalog) => {
+      for (final source in catalog.sources)
+        for (final node in catalogList(source['nodes']))
+          if (_coreNodes.containsValue(node['id']))
+            node['id']! as String: jsonEncode(node['config']),
+    };
+    late final was = configs(before), now = configs(candidate);
+    return DesktopAutomation.coreServersChanged(
+      _coreNodes.values,
+      catalogMap(candidate.data['automation'] ?? const {}),
+      candidate,
+      revised: (id) => edited && was[id] != now[id],
+    );
+  }
+
+  // The geofiles of the running tunnel as [catalog] names them. Its core
+  // holds those of the server it was started with, which the selection has
+  // left once the core moved to a backup under another routing profile.
+  CatalogMap _heldAssets(DesktopCatalog catalog) {
+    final server = _coreLayout?.server;
+    final known =
+        server != null &&
+        catalog.sources.any(
+          (source) =>
+              catalogList(source['nodes']).any((node) => node['id'] == server),
+        );
+    return DesktopProxy._runtimeAssets(catalog, nodeId: known ? server : null);
+  }
+
+  // The backups a tunnel started from [catalog] would give its core, in its
+  // order.
+  Future<List<String>> _coreServers(
+    DesktopCatalog catalog,
+    List<String> backups,
+  ) async {
+    if (backups.isEmpty) return const [];
+    final compiled = await _compileTunnel(
+      catalog,
+      catalog.node(catalog.selected!),
+      backups,
+    );
+    return DesktopAutomation.coreServers(
+      compiled.failover,
+      backups,
+    ).values.toList();
+  }
+
+  // The selected server's config as its tunnel runs it: with those servers
+  // behind it, and what the core is asked to change among them by. A running
+  // tunnel is asked ([reload]) as the tunnel of the server it started with:
+  // the selection has left that one when its core moved to a backup.
+  Future<_Prepared> _prepareTunnel(
+    DesktopCatalog catalog, {
+    bool reload = false,
+  }) {
+    final layout = reload ? _coreLayout : null;
+    return _prepare(
+      catalog,
+      catalog.node(layout?.server ?? catalog.selected!),
+      reload: reload,
+      backups: layout?.backups ?? _coreBackups(catalog),
+    );
+  }
+
   // reload prepares a configuration for the running tunnel to take as it is:
   // with the login and the server addresses the tunnel started with, since
   // another login or address would differ from it in more than routing rules.
-  Future<String> _prepareConfig(
+  Future<_Prepared> _prepare(
     DesktopCatalog catalog,
     CatalogMap node, {
     bool reload = false,
+    List<String> backups = const [],
   }) async {
     if (catalog.settings.xrayTunEnabled &&
         !catalog.settings.inboundAuthEnabled) {
@@ -28,53 +150,115 @@ extension _ProxyCatalog on DesktopProxy {
           ? _vpnLogin
           : {'username': token(), 'password': token()};
     }
-    final raw = await _compile(catalog, node);
+    final compiled = await _compileTunnel(catalog, node, backups);
+    final raw = compiled.raw;
     final config = catalogMap(jsonDecode(raw));
     final endpoints = catalogList(
-      (await DesktopProxy._domainOff(domainPath, 'profileEndpoints', {
+      (await _domainOffCall('profileEndpoints', {
         'config': config,
       }))['endpoints'],
     );
+    // The outbounds of the backups, and the server each is of.
+    final standby = DesktopAutomation.coreServers(compiled.failover, backups);
+    final outbounds = config['outbounds'] as List? ?? const [];
+    final ruleSetOwners = <Object?, String>{};
+    if (config['elarniRuleSets'] case {'sets': final List sets}) {
+      for (final set in sets) {
+        if (set case {'members': final List members}) {
+          final owner = members.map((m) => standby[m]).nonNulls.firstOrNull;
+          if (owner != null) {
+            for (final member in members) {
+              ruleSetOwners[member] = owner;
+            }
+          }
+        }
+      }
+    }
+    // The backup an endpoint is of; null for the server's own.
+    String? backup(CatalogMap endpoint) {
+      final tag = _ProxyProbes._endpointOutbound(outbounds, endpoint);
+      return standby[tag] ?? ruleSetOwners[tag];
+    }
+
     final resolved = <String, Object?>{}, unavailable = <String>[];
     // A start begins anew: only what this tunnel resolved may be given to its
     // reloads, never an address an earlier tunnel had for the host.
     final addresses = <String, String>{if (reload) ..._tunnelAddresses};
-    final mappings = await _hostMappings(
-      raw,
-      endpoints.where((e) => e['physical'] == true).toList(),
+    final physical = endpoints.where((e) => e['physical'] == true).toList();
+    // Each endpoint's name as the hosts of the DNS it is found under give it:
+    // a backup under a rule set has that rule set's.
+    final (:mappings, failed: failedMappings) = await _endpointMappings(
+      config,
+      physical,
+      assets: DesktopProxy._runtimeAssets(
+        catalog,
+        nodeId: node['id'] as String?,
+      ),
+      optional: (endpoint) => backup(endpoint) != null,
     );
-    for (final endpoint in endpoints.where((e) => e['physical'] == true)) {
+    // A backup's endpoint is optional, and reached as that server's own
+    // settings say: the address family the user chose for the server in
+    // front of it says nothing of this one.
+    Future<void> resolve(CatalogMap endpoint) async {
+      final owner = backup(endpoint), optional = owner != null;
       final path = endpoint['addressPath']! as String;
-      final host = endpoint['host']! as String;
+      if (failedMappings.contains(path)) {
+        unavailable.add(path);
+        return;
+      }
       // The endpoint as a whole, not only its host: its own address hints
       // and mapping choose among the host's addresses.
       final key = jsonEncode([
         {...endpoint}..remove('addressPath'),
-        mappings[host],
+        mappings[path],
       ]);
       try {
         addresses[key] = resolved[path] =
             (reload ? addresses[key] : null) ??
             (await _endpointAddresses(
               endpoint,
-              DesktopProxy._nodeSettings(catalog, node),
-              mapping: mappings[host] as Map?,
+              DesktopProxy._nodeSettings(
+                catalog,
+                optional ? catalog.node(owner) : node,
+              ),
+              mapping: mappings[path],
+              optional: optional,
             )).first.address;
       } on Object catch (error) {
         // A declined clear of a crashed helper's kill switch is its own error.
-        if (error is PlatformException && error.code == 'vpn_guard_stale')
+        if (!optional &&
+            error is PlatformException &&
+            error.code == 'vpn_guard_stale')
           rethrow;
         unavailable.add(path);
       }
     }
+
+    // The backups' names are looked up together, beside the server's own: a
+    // resolver that answers none of them delays the start by one wait, not by
+    // one for each.
+    final beside = Future.wait([
+      for (final endpoint in physical)
+        if (backup(endpoint) != null) resolve(endpoint),
+    ]);
+    try {
+      for (final endpoint in physical.where((e) => backup(e) == null)) {
+        await resolve(endpoint);
+      }
+    } finally {
+      await beside;
+    }
     final CatalogMap prepared;
     try {
-      prepared = await DesktopProxy._domainOff(domainPath, 'prepareConfig', {
+      prepared = await _domainOffCall('prepareConfig', {
         'config': config,
         'resolved': resolved,
         'unavailable': unavailable,
         'pin': catalog.settings.resolveServer,
-        'pinHosts': mappings.keys.toList(),
+        'pinHosts': {
+          for (final endpoint in physical)
+            if (mappings.containsKey(endpoint['addressPath'])) endpoint['host'],
+        }.toList(),
       });
     } on PlatformException catch (error) {
       // Without the servers that did not resolve, nothing is left to connect
@@ -89,15 +273,31 @@ extension _ProxyCatalog on DesktopProxy {
     if (catalog.settings.xrayTunEnabled) {
       _tunnelAddresses = addresses;
       _tunnelNames = {
-        for (final endpoint in endpoints.where((e) => e['physical'] == true))
-          if ((mappings[endpoint['host']] as Map?)?['alias'] as String? ??
+        for (final endpoint in physical)
+          if (mappings[endpoint['addressPath']]?['alias'] as String? ??
                   endpoint['host']! as String
               case final name)
             if (_hostAddresses[name] case final found?)
               name: [for (final address in found) address.address],
       };
     }
-    return jsonEncode(prepared['config']);
+    return (
+      config: jsonEncode(prepared['config']),
+      server: node['id']! as String,
+      backups: backups,
+      failover: backups.isEmpty
+          ? null
+          : DesktopAutomation.corePlan(
+              prepared: catalogMap(prepared['config']),
+              compiled: compiled.failover,
+              selected: node['id']! as String,
+              backups: backups,
+              targets: catalogList(
+                catalogMap(catalog.data['automation'])['targets'],
+              ),
+              transfers: _transferTargets,
+            ),
+    );
   }
 
   Future<String> _importContent(String source, Object? text) async {
@@ -220,48 +420,33 @@ extension _ProxyCatalog on DesktopProxy {
     });
   }
 
-  // Xray reads a leading ! on an IP rule like one before the code.
-  static final _geodataSelector = RegExp(
-    r'^!*(geoip:|geosite:|ext:|ext-ip:|ext-site:|ext-domain:)',
-  );
-
   // Direct and Block rules and domestic DNS domains may name codes the geofiles
   // lack, which the core then skips; Proxy rules and servers need their codes.
   CatalogMap _assetSelectors(DesktopCatalog catalog, CatalogMap route) {
-    final selectors = <String>{}, optional = <String>{};
-    void collect(Object? value, Set<String> into) {
-      if (value is Map) {
-        for (final item in value.values) collect(item, into);
-      }
-      if (value is List) {
-        for (final item in value) collect(item, into);
-      }
-      if (value is String && _geodataSelector.hasMatch(value)) into.add(value);
-    }
-
-    final model = catalogMap(route['routeModel'] ?? <String, Object?>{});
-    final dns = catalogMap(model['dnsPolicy'] ?? <String, Object?>{});
-    for (final rule in catalogList(model['rules'])) {
-      collect(
-        rule,
-        {'direct', 'block'}.contains(rule['action']) ? optional : selectors,
-      );
-    }
-    collect(dns['domesticDomains'], optional);
-    collect({
-      ...model,
-      'rules': null,
-      'dnsPolicy': {...dns, 'domesticDomains': null},
-    }, selectors);
-    for (final source in catalog.sources) {
-      if (catalog.assignments[source['id']] == route['id']) {
-        for (final node in catalogList(source['nodes'])) {
-          collect(node['config'], selectors);
-        }
+    final (:needed, :skipped) = DesktopAutomation.geodataNames(catalog, route);
+    final optional = {...skipped};
+    // The core of a server under this profile may hold servers of other
+    // profiles behind it, each with its own rules
+    // (DesktopAutomation.coreCandidates), and reads this profile's files for
+    // them when theirs come from the same links. Their codes stay in the
+    // files. None of them is needed here, and each is asked for by its name
+    // alone: the preparation refuses files that lack a code a rule negates,
+    // and this profile's must not fail for another's rule. The profile whose
+    // rule it is fails its own, and its servers then do not stand in.
+    final links = jsonEncode(DesktopAutomation.geofileLinks(route));
+    for (final other in catalog.routes) {
+      if (route['enabled'] != true ||
+          other['enabled'] != true ||
+          other['id'] == route['id'] ||
+          jsonEncode(DesktopAutomation.geofileLinks(other)) != links)
+        continue;
+      final theirs = DesktopAutomation.geodataNames(catalog, other);
+      for (final name in [...theirs.needed, ...theirs.skipped]) {
+        optional.add(DesktopAutomation.geodataList(name) ?? name);
       }
     }
     return {
-      'selectors': selectors.toList()..sort(),
+      'selectors': needed.toList()..sort(),
       'optional': optional.toList()..sort(),
     };
   }
@@ -276,6 +461,13 @@ extension _ProxyCatalog on DesktopProxy {
     // Failover: the server to start instead of one that failed to start or
     // verify, or null to roll back.
     String? Function(Object error)? next,
+    // Runs before each attempt to start a selected server, the first and
+    // each [next] one; its failure ends the change.
+    Future<void> Function(DesktopCatalog)? beforeAttempt,
+    // An automatic change: the automation epoch its check ran in. A path
+    // change or sleep since then moves it, and the change then stops before
+    // it touches the running core.
+    int? automationEpoch,
   }) async {
     _checkGeneration(await _interruptManualProbes());
     if (_operation != null || {'connecting', 'disconnecting'}.contains(_state))
@@ -347,8 +539,23 @@ extension _ProxyCatalog on DesktopProxy {
       checkpoint = true;
       _checkGeneration(generation);
       final sameAssets =
-          jsonEncode(DesktopProxy._runtimeAssets(candidate)) ==
-          jsonEncode(DesktopProxy._runtimeAssets(before));
+          jsonEncode(_heldAssets(candidate)) == jsonEncode(_heldAssets(before));
+      final coreLeft = _coreServersChanged(
+        before,
+        candidate,
+        edited: !subscriptionRefresh,
+      );
+      // A server the core holds beside the selected one whose own tunnel the
+      // user gave other rules or another DNS: the core has them as they were,
+      // in its rule set, and would run the server under them.
+      final heldChanged =
+          !subscriptionRefresh &&
+          _coreNodes.values.any(
+            (id) =>
+                id != candidate.selected &&
+                beforeSemantics[id]?.compiled !=
+                    candidateSemantics[id]?.compiled,
+          );
       var restart =
           (wasConnected || forceRestart) &&
           (forceRestart ||
@@ -361,7 +568,10 @@ extension _ProxyCatalog on DesktopProxy {
                 beforeSemantics[before.selected!]!,
                 candidate,
                 candidateSemantics[candidate.selected!]!,
-              ));
+              ) ||
+              await _coreInputsChanged(before, candidate) ||
+              coreLeft ||
+              heldChanged);
       // A server an app is routed through can leave with a refresh. That fails
       // the next Connect, which names the app's rule; it must not fail the
       // refresh, so the running tunnel then stays as it is, as on Android.
@@ -384,6 +594,7 @@ extension _ProxyCatalog on DesktopProxy {
       // running tunnel, which keeps its connections; a restart cuts them all.
       if (restart &&
           !forceRestart &&
+          !coreLeft &&
           sameAssets &&
           verifyRuntime == null &&
           await _reloadTunnel(before, candidate, generation)) {
@@ -406,6 +617,11 @@ extension _ProxyCatalog on DesktopProxy {
         final hold =
             candidate.selected != null && candidate.settings.xrayTunEnabled;
         Future<void> stop() async {
+          // The configuration work and the journal save above yield: a check
+          // that a path change has since made stale must not stop a core
+          // that may work on the new path.
+          if (!runtimeChanged && automationEpoch != null)
+            _checkAutomation(automationEpoch, failover: false);
           runtimeChanged = true;
           // The exit of a deliberately stopped core is not a connection failure.
           if (_state == 'connected') _state = 'connecting';
@@ -415,6 +631,7 @@ extension _ProxyCatalog on DesktopProxy {
 
         // Semantics do not depend on the selection, so they hold for each try.
         for (;;) {
+          if (candidate.selected != null) await beforeAttempt?.call(candidate);
           try {
             // A running VPN captures this app's lookups too, so the
             // replacement's servers would resolve through the old tunnel,
@@ -430,14 +647,11 @@ extension _ProxyCatalog on DesktopProxy {
               }
               await stop();
             }
-            String? prepared;
+            _Prepared? prepared;
             if (candidate.selected != null) {
-              prepared = await _prepareConfig(
-                candidate,
-                candidate.node(candidate.selected!),
-              );
+              prepared = await _prepareTunnel(candidate);
               final validation = await _native('validateConfig', {
-                'configJSON': prepared,
+                'configJSON': prepared.config,
                 ...DesktopProxy._runtimeAssets(candidate),
               });
               if (validation['valid'] != true)
@@ -446,7 +660,7 @@ extension _ProxyCatalog on DesktopProxy {
             }
             if (!tunnel) await stop();
             if (candidate.selected != null)
-              await _start(candidate, generation, preparedConfig: prepared);
+              await _start(candidate, generation, prepared: prepared);
             else {
               _state = 'disconnected';
             }
@@ -579,11 +793,14 @@ extension _ProxyCatalog on DesktopProxy {
       if (known == null) missing.add(id);
     }
     if (missing.isNotEmpty) {
-      final digests = await DesktopProxy._digestsOff(
-        domainPath,
-        catalog.data,
-        missing,
-      );
+      final digests = _domainIO != null
+          ? Map<String, String>.from(
+              await _domainIO('digests', {
+                'catalog': catalog.data,
+                'nodeIds': missing.toList(),
+              }),
+            )
+          : await DesktopProxy._digestsOff(domainPath, catalog.data, missing);
       for (final MapEntry(key: id, value: digest) in digests.entries) {
         final node = nodes[id]!..compiled = digest;
         (_compiledMemo[node.shared] ??= {})[node.key] = _Compiled(digest, pass);
@@ -698,6 +915,47 @@ extension _ProxyCatalog on DesktopProxy {
     return DesktopProxy._requestWith(_domain!, operation, payload);
   }
 
-  Future<String> _compile(DesktopCatalog catalog, CatalogMap node) =>
-      DesktopProxy._compileOff(domainPath, catalog.data, node['id']! as String);
+  Future<CatalogMap> _domainOffCall(String operation, CatalogMap payload) =>
+      _domainIO != null
+      ? _domainIO(operation, payload)
+      : DesktopProxy._domainOff(domainPath, operation, payload);
+
+  Future<String> _compile(DesktopCatalog catalog, CatalogMap node) async {
+    if (_domainIO case final io?) {
+      final reply = await io('compileProfile', {
+        'nodeId': node['id']! as String,
+        'catalog': catalog.data,
+      });
+      return reply['configUtf8']! as String;
+    }
+    return DesktopProxy._compileOff(
+      domainPath,
+      catalog.data,
+      node['id']! as String,
+    );
+  }
+
+  // A tunnel's config: with [backups] behind the server, and what the
+  // compiler made of them.
+  Future<({String raw, Object? failover})> _compileTunnel(
+    DesktopCatalog catalog,
+    CatalogMap node,
+    List<String> backups,
+  ) async {
+    if (backups.isEmpty)
+      return (raw: await _compile(catalog, node), failover: null);
+    final reply = _domainIO != null
+        ? await _domainIO('compileTunnel', {
+            'nodeId': node['id']! as String,
+            'backups': backups,
+            'catalog': catalog.data,
+          })
+        : await DesktopProxy._compileTunnelOff(
+            domainPath,
+            catalog.data,
+            node['id']! as String,
+            backups,
+          );
+    return (raw: reply['configUtf8']! as String, failover: reply['failover']);
+  }
 }

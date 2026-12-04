@@ -6,54 +6,12 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class CatalogTest {
-    private fun read(vararg headers: Pair<String, String>): Pair<JSONObject, JSONObject> {
-        val metadata = JSONObject(); val links = JSONObject()
-        Catalog.readHeaders(obj(*headers), metadata, links)
-        return metadata to links
-    }
-
-    @Test fun subscriptionUserinfoKeepsOnlyUnambiguousCounters() {
-        val (metadata, _) = read("subscription-userinfo" to "upload=1; download = 2;total=30000000000; expire=1700000000; plan=9")
-        assertEquals(1L, metadata.getLong("upload"))
-        assertEquals(2L, metadata.getLong("download"))
-        assertEquals("Counters beyond 32 bits", 30000000000L, metadata.getLong("total"))
-        assertEquals(1700000000L, metadata.getLong("expire"))
-        assertFalse(metadata.has("plan"))
-        val (odd, _) = read("subscription-userinfo" to "upload=5; upload=6; download=-1; total=many; expire=1=2")
-        assertFalse("A repeated field is ambiguous", odd.has("upload"))
-        assertFalse(odd.has("download"))
-        assertFalse(odd.has("total"))
-        assertFalse(odd.has("expire"))
-        assertEquals(0, read().first.length())
-    }
-
-    @Test fun providerTextDropsControlCharactersAndBlanks() {
-        val (metadata, _) = read("announce" to "  Maintenance\u0007 tonight\n ", "banner-text" to " \t ", "banner-button-text" to "Renew")
-        assertEquals("Maintenance tonight", metadata.getString("announcement"))
-        assertFalse(metadata.has("bannerText"))
-        assertEquals("Renew", metadata.getString("bannerButtonText"))
+    // A provider's reply (headers, title, links, flags, interval) is read by the core: Vendor/libXray/share/testdata/provider_reply_cases.json.
+    // display() stays for routing profile names.
+    @Test fun displayTextDropsBlanksAndOversizedText() {
         assertNull(Catalog.display("x".repeat(16385)))
+        assertNull(Catalog.display(" \t "))
         assertEquals("Plain title", Catalog.display(" Plain title "))
-    }
-
-    @Test fun providerLinksMustBePlainWebAddresses() {
-        val (_, links) = read("support-url" to "https://support.example/help", "profile-web-page-url" to "javascript:alert(1)", "banner-button-url" to "https://a.example/old")
-        assertEquals("https://support.example/help", links.getString("support"))
-        assertFalse(links.has("account"))
-        assertEquals("https://a.example/old", links.getString("banner"))
-        assertEquals("https://b.example/premium", read("banner-button-url" to "https://a.example/old", "premium-url" to "https://b.example/premium").second.getString("banner"))
-        for (unsafe in listOf("intent://scan/#Intent;scheme=zxing;end", "tg://resolve?domain=x", "file:///sdcard/a", "https://user:pass@example.com/", "https://example.com/#top", "https:///path", ""))
-            assertFalse(unsafe, read("support-url" to unsafe).second.has("support"))
-    }
-
-    @Test fun flagsAndUpdateIntervalAcceptOnlyClearValues() {
-        val (metadata, _) = read("routing-enable" to "0", "hide-settings" to "TRUE", "x-hwid-active" to "maybe", "profile-update-interval" to " 12 ")
-        assertEquals(false, metadata.get("routingEnabled"))
-        assertEquals(true, metadata.get("hideSettings"))
-        assertFalse(metadata.has("deviceRegistered"))
-        assertEquals(12, metadata.getInt("updateIntervalHours"))
-        assertEquals("A week at most", 168, read("profile-update-interval" to "500").first.getInt("updateIntervalHours"))
-        for (ignored in listOf("0", "1.5", "-3", "1234567", "twelve")) assertFalse(ignored, read("profile-update-interval" to ignored).first.has("updateIntervalHours"))
     }
 
     @Test fun safeURLAdmitsOnlyHttpAndHttpsWithAHost() {
@@ -62,6 +20,37 @@ class CatalogTest {
         for (unsafe in listOf("", "ftp://example.com/", "javascript:alert(1)", "data:text/html,x", "https://", "https://u@example.com/",
             "https://example.com/#f", "https://example.com/\u0000", "https://example.com/ a", "https://example.com/" + "a".repeat(16384)))
             assertNull(unsafe.take(40), Catalog.safeURL(unsafe))
+        // A provider's support, account or banner link only opens, so it may have a fragment (D-9c); the other rules hold.
+        assertEquals("https://provider.example/#/support", Catalog.safeURL("https://provider.example/#/support", fragment = true))
+        assertNull(Catalog.safeURL("https://u@provider.example/#/support", fragment = true))
+        assertNull(Catalog.safeURL("javascript:alert(1)#x", fragment = true))
+    }
+
+    // D-4: what an account page says of the subscription is stored; the account's own state is not.
+    @Test fun anAccountPageStoresItsFormatsAndSharingRestrictionOnly() {
+        fun catalog() = Catalog(obj("subscriptions" to JSONArray(listOf(obj("id" to "s", "url" to "https://provider.example/sub/a", "format" to "json",
+            "links" to obj("source" to "https://provider.example/sub/a", "raw" to "https://provider.example/raw/a", "json" to "https://provider.example/json/a"),
+            "metadata" to obj("hideURL" to false))))))
+        val answer = obj("enabled" to true, "online" to false, "lastOnline" to 1700000000, "usage" to obj("upload" to 1, "download" to 2, "total" to 3, "expire" to 4),
+            "formatLinks" to obj("raw" to "https://provider.example/raw/b", "clash" to "https://provider.example/clash/b"), "hideURL" to true)
+        val learned = catalog()
+        assertTrue(learned.learnAccount("s", "https://provider.example/sub/a", answer))
+        val source = learned.source("s")
+        // The named formats replace the stored ones (N-1), but the link of the format in use stays until a refresh in another one.
+        assertEquals(Catalog.canonical(obj("source" to "https://provider.example/sub/a", "raw" to "https://provider.example/raw/b", "json" to "https://provider.example/json/a",
+            "clash" to "https://provider.example/clash/b")), Catalog.canonical(source.mapObject("links")))
+        assertTrue(source.mapObject("metadata").getBoolean("hideURL"))
+        for (key in listOf("enabled", "online", "lastOnline", "usage", "upload", "download", "total", "expire"))
+            assertFalse(key, source.has(key) || source.mapObject("metadata").has(key))
+        // The same answer again changes nothing; a page asked at a link the subscription no longer has stores nothing.
+        assertFalse(learned.learnAccount("s", "https://provider.example/sub/a", answer))
+        val moved = catalog()
+        assertFalse(moved.learnAccount("s", "https://provider.example/sub/old", answer))
+        assertFalse(moved.learnAccount("gone", "https://provider.example/sub/a", answer))
+        assertEquals(Catalog.canonical(catalog().data), Catalog.canonical(moved.data))
+        // A page that names no format and no restriction leaves the subscription as it is; none lifts a restriction.
+        assertFalse(learned.learnAccount("s", "https://provider.example/sub/a", obj("enabled" to true, "formatLinks" to JSONObject())))
+        assertTrue(learned.source("s").mapObject("metadata").getBoolean("hideURL"))
     }
 
     @Test fun elarniRoutingLinksWinOverOtherApps() {
@@ -93,53 +82,60 @@ class CatalogTest {
         assertFalse("Nothing was selected before", catalog("b", "b").replacedSelection(""))
     }
 
-    // A refresh's servers still unmatched after the exact identity pair with the stored ones by the
-    // identity without the REALITY values 3x-ui rotates, when it occurs as often on both sides.
-    @Test fun stableIdentityPairsOnlyEqualCountsInFeedOrder() {
-        fun fresh(vararg items: Triple<Int, String, String>) = items.map { Catalog.Pairing(it.first, it.second, it.third) }
-        fun stale(vararg items: Triple<String, String, String>) = items.mapIndexed { order, it -> Catalog.Pairing(it.first, it.second, it.third, order) }
-        assertEquals("A unique identity on both sides", mapOf(0 to "a", 2 to "c"),
-            Catalog.pairByStableIdentity(fresh(Triple(0, "A", "a"), Triple(2, "C", "c")), stale(Triple("a", "A", "a"), Triple("c", "C", "c"))))
-        assertEquals("One host listed three times pairs in order", mapOf(1 to "x1", 3 to "x2", 4 to "x3"),
-            Catalog.pairByStableIdentity(fresh(Triple(1, "X", "X 9GB"), Triple(3, "X", "X 9GB"), Triple(4, "X", "X 9GB")),
-                stale(Triple("x1", "X", "X 8GB"), Triple("x2", "X", "X 8GB"), Triple("x3", "X", "X 8GB"))))
-        assertEquals("Fewer in the refresh is left to the name stages", emptyMap<Int, String>(),
-            Catalog.pairByStableIdentity(fresh(Triple(0, "X", "X")), stale(Triple("x1", "X", "X"), Triple("x2", "X", "X"))))
-        assertEquals("More in the refresh too; other identities still pair", mapOf(3 to "b"),
-            Catalog.pairByStableIdentity(fresh(Triple(0, "X", "X"), Triple(1, "X", "X"), Triple(2, "X", "X"), Triple(3, "B", "B")),
-                stale(Triple("x1", "X", "X"), Triple("x2", "X", "X"), Triple("b", "B", "B"))))
-        assertEquals("A key on one side only", emptyMap<Int, String>(),
-            Catalog.pairByStableIdentity(fresh(Triple(0, "xrayProfile\nX", "X")), stale(Triple("t", "telegram\nX", "X"))))
-        assertEquals(emptyMap<Int, String>(), Catalog.pairByStableIdentity(emptyList(), stale(Triple("a", "A", "A"))))
-    }
+    // Pairing a refresh's servers with the stored ones is the shared merge: native/elarni-domain/tests/fixtures/subscription_merge.json.
 
-    // A provider lists one inbound twice, names the copies apart and swaps them (156.2); the user hid one DE-1 and
-    // favorited the other, so the stored lists hold them out of feed order (156.1).
-    @Test fun stableIdentityPairsANameOnceOnEachSideFirstAndTheRestInThePreviousFeedOrder() {
-        fun pairing(value: String, key: String, name: String, order: Int) = Catalog.Pairing(value, key, name, order)
-        assertEquals("Swapped servers with their own names pair by name", mapOf(0 to "wa", 1 to "yt"),
-            Catalog.pairByStableIdentity(listOf(Catalog.Pairing(0, "X", "WhatsApp"), Catalog.Pairing(1, "X", "YouTube")),
-                listOf(pairing("yt", "X", "YouTube", 0), pairing("wa", "X", "WhatsApp", 1))))
-        assertEquals("A repeated name is no name to pair by; the rest keep their order", mapOf(0 to "d1", 1 to "d2", 2 to "solo"),
-            Catalog.pairByStableIdentity(listOf(Catalog.Pairing(0, "X", "DE"), Catalog.Pairing(1, "X", "DE"), Catalog.Pairing(2, "X", "Solo")),
-                listOf(pairing("solo", "X", "Solo", 0), pairing("d1", "X", "DE", 1), pairing("d2", "X", "DE", 2))))
-        assertEquals("Stored servers pair in the order of their feed", mapOf(0 to "id0", 1 to "id1", 2 to "nl"),
-            Catalog.pairByStableIdentity(listOf(Catalog.Pairing(0, "X", "DE-1"), Catalog.Pairing(1, "X", "DE-1"), Catalog.Pairing(2, "N", "NL-1")),
-                listOf(pairing("id1", "X", "DE-1", 1), pairing("nl", "N", "NL-1", 2), pairing("id0", "X", "DE-1", 0))))
-        assertEquals("The same place keeps the list order", mapOf(0 to "second", 1 to "first"),
-            Catalog.pairByStableIdentity(listOf(Catalog.Pairing(0, "X", "A"), Catalog.Pairing(1, "X", "A")),
-                listOf(pairing("second", "X", "A", 5), pairing("first", "X", "A", 5))))
-    }
+    // profileEndpoints, as the Rust domain answers it: one endpoint per client outbound (physical when nothing but a
+    // direct outbound dials it) and one per WireGuard peer.
+    private fun endpoint(index: Int, host: String, physical: Boolean = true, streamPath: String? = "/outbounds/$index/streamSettings", addresses: List<String> = emptyList()) =
+        obj("host" to host, "port" to 443, "addressPath" to "/outbounds/$index/settings/address", "physical" to physical, "addresses" to JSONArray(addresses)).apply {
+            if (streamPath != null) put("streamPath", streamPath)
+        }
+    private fun keys(outbounds: List<JSONObject>, vararg endpoints: JSONObject) =
+        Catalog.probeKeys(obj("config" to obj("outbounds" to JSONArray(outbounds)))) { endpoints.toList() }
 
-    @Test fun probeKeyNamesTheHandshakeSNI() {
-        fun node(security: String, serverName: String? = null, address: String = "1.2.3.4") = obj("config" to obj("outbounds" to JSONArray(listOf(obj(
+    @Test fun probeKeysNameTheHandshakeSNIAndTheDialedHost() {
+        fun outbound(security: String, serverName: String? = null, address: String = "1.2.3.4") = obj(
             "protocol" to "vless", "settings" to obj("vnext" to JSONArray(listOf(obj("address" to address, "port" to 443)))),
-            "streamSettings" to obj("security" to security, "realitySettings" to serverName?.let { obj("serverName" to it) }))))))
-        assertEquals("www.example.com", Catalog.probeKey(node("reality", "WWW.Example.com")))
-        assertEquals("TLS without a name sends the address", "edge.example", Catalog.probeKey(node("tls", address = "Edge.Example")))
-        assertNull("A plain server sends no SNI", Catalog.probeKey(node("none")))
-        assertEquals("ShadowQUIC keeps its name in its own settings", "cover.example", Catalog.probeKey(obj("config" to obj("outbounds" to JSONArray(listOf(obj(
-            "protocol" to "shadowquic", "settings" to obj("address" to "1.2.3.4", "port" to 443, "serverName" to "Cover.Example"))))))))
+            "streamSettings" to obj("security" to security, "realitySettings" to serverName?.let { obj("serverName" to it) }))
+        assertEquals(setOf("www.example.com", "1.2.3.4"), keys(listOf(outbound("reality", "WWW.Example.com")), endpoint(0, "1.2.3.4")))
+        assertEquals("TLS without a name sends the address", setOf("edge.example"),
+            keys(listOf(outbound("tls", address = "Edge.Example")), endpoint(0, "Edge.Example")))
+        assertEquals("A plain server sends no SNI", setOf("1.2.3.4"), keys(listOf(outbound("none")), endpoint(0, "1.2.3.4")))
+        assertEquals("ShadowQUIC keeps its name in its own settings", setOf("cover.example", "1.2.3.4"), keys(listOf(obj(
+            "protocol" to "shadowquic", "settings" to obj("address" to "1.2.3.4", "port" to 443, "serverName" to "Cover.Example"))),
+            endpoint(0, "1.2.3.4", streamPath = null)))
+        assertEquals("A profile the domain rejects has no lanes", emptySet<String>(),
+            Catalog.probeKeys(obj("config" to obj("outbounds" to JSONArray()))) { throw AppFailure("invalid_input") })
+    }
+
+    @Test fun probeKeysNameAChainsFirstHopAndEachWireGuardPeer() {
+        val inner = obj("tag" to "proxy", "protocol" to "vless", "settings" to obj("address" to "inner.example", "port" to 443),
+            "streamSettings" to obj("security" to "reality", "realitySettings" to obj("serverName" to "inner-sni.example"),
+                "sockopt" to obj("dialerProxy" to "hop")))
+        val hop = obj("tag" to "hop", "protocol" to "trojan", "settings" to obj("servers" to JSONArray(listOf(obj("address" to "Hop.Example", "port" to 443)))),
+            "streamSettings" to obj("security" to "tls", "tlsSettings" to obj("serverName" to "Hop-SNI.example")))
+        assertEquals("The proxy's own name and address travel inside the hop's connection", setOf("hop-sni.example", "hop.example"),
+            keys(listOf(inner, hop), endpoint(0, "inner.example", physical = false), endpoint(1, "Hop.Example")))
+        val wireguard = obj("protocol" to "wireguard", "settings" to obj("address" to JSONArray(listOf("10.0.0.2/32")),
+            "peers" to JSONArray(listOf(obj("endpoint" to "[2001:DB8::1]:51820"), obj("endpoint" to "Peer.Example:443")))))
+        assertEquals("Each peer, never the interface address", setOf("2001:db8::1", "peer.example"),
+            keys(listOf(wireguard), endpoint(0, "2001:DB8::1", streamPath = null), endpoint(0, "Peer.Example", streamPath = null)))
+    }
+
+    @Test fun probeKeysReadXhttpDownloadStreamAndStaticAddresses() {
+        val xhttp = obj("protocol" to "vless", "settings" to obj("address" to "up.example", "port" to 443),
+            "streamSettings" to obj("network" to "xhttp", "security" to "reality", "realitySettings" to obj("serverName" to "Up-SNI.example"),
+                "xhttpSettings" to obj("extra" to obj("downloadSettings" to obj(
+                    "address" to "down.example", "port" to 443, "security" to "tls",
+                    "tlsSettings" to obj("serverName" to "Down-SNI.example"))))))
+        assertEquals(
+            setOf("up.example", "up-sni.example", "192.0.2.10", "2001:db8::10", "down.example", "down-sni.example", "192.0.2.20"),
+            keys(
+                listOf(xhttp),
+                endpoint(0, "up.example", streamPath = "/outbounds/0/streamSettings", addresses = listOf("192.0.2.10", "2001:DB8::10")),
+                endpoint(0, "down.example", streamPath = "/outbounds/0/streamSettings/xhttpSettings/extra/downloadSettings", addresses = listOf("192.0.2.20")),
+            ),
+        )
     }
 
     @Test fun perAppModesKeepAppsThatNeedNoTunnelOutOfIt() {
@@ -373,43 +369,7 @@ class CatalogTest {
         assertEquals(null to 0, Catalog.freshness(emptyList()))
     }
 
-    // A provider that wants this device registered, or has too many, is asked again at the regular interval: the
-    // user may free a slot on its site or reset the device ID. Ordinary failures keep their short retries.
-    @Test fun deviceReplyIsAskedAgainOneIntervalLater() {
-        val catalog = Catalog(obj("subscriptions" to JSONArray()))
-        for (code in listOf("hwid_required", "hwid_limit")) {
-            catalog.putSource(obj("id" to "s", "url" to "https://provider.example/feed", "status" to "ready",
-                "fetchOptions" to obj("refreshHours" to "6"), "nextRefreshAt" to 1.0))
-            for (attempt in 1..3) {
-                val before = now()
-                catalog.refreshFailed("s", code)
-                val after = now()
-                val source = catalog.source("s")
-                assertEquals(code, source.getString("refreshError"))
-                assertEquals(attempt, source.getInt("failures"))
-                val at = source.getDouble("nextRefreshAt")
-                assertTrue("$code, attempt $attempt", at >= before + 6 * 3600 && at <= after + 6 * 3600)
-                assertEquals(at, catalog.nextRefresh(source)!!, 0.0)
-            }
-        }
-        val before = now()
-        catalog.refreshFailed("s", "fetch_failed")
-        assertTrue("Other failures keep the short retries", catalog.source("s").getDouble("nextRefreshAt") in before + 1800..now() + 1800)
-    }
-
-    @Test fun deviceReplySavedWithNoTimeByAnOlderVersionIsDue() {
-        val catalog = Catalog(JSONObject())
-        fun parked(code: String) = obj("id" to "s", "url" to "https://provider.example/feed", "status" to "failed", "refreshError" to code,
-            "failures" to 1, "fetchOptions" to obj("refreshHours" to "6"), "nextRefreshAt" to JSONObject.NULL)
-        for (code in listOf("hwid_required", "hwid_limit")) {
-            val time = now()
-            assertTrue("$code, never refreshed", catalog.nextRefresh(parked(code))!! <= now())
-            assertTrue(catalog.nextRefresh(parked(code))!! >= time)
-            assertEquals("An interval after the last success", time - 3600 + 6 * 3600,
-                catalog.nextRefresh(parked(code).put("lastSuccessfulFetch", time - 3600))!!, 0.0)
-        }
-        assertNull("Only the device replies were saved with no time", catalog.nextRefresh(parked("fetch_failed")))
-    }
+    // A subscription's refresh schedule is shared: native/elarni-domain/tests/fixtures/subscription_schedule.json.
 
     private fun backupNode(id: String, address: String, hideURL: Boolean = false) = obj("id" to id, "name" to id, "format" to "xrayProfile",
         "config" to obj("outbounds" to JSONArray(listOf(obj("protocol" to "vless", "settings" to obj("address" to address, "port" to 443)))))).apply { if (hideURL) put("hideURL", true) }

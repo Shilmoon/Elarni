@@ -1,9 +1,14 @@
 import 'dart:convert';
 import 'dart:math';
 
-import 'package:flutter/cupertino.dart' show CupertinoIcons;
+import 'package:flutter/cupertino.dart' show CupertinoIcons, CupertinoSwitch;
 import 'package:flutter/material.dart';
 import 'elarni_widgets.dart';
+import 'geodata.dart';
+import 'profile_lists.dart';
+import 'routing_overview.dart';
+import 'routing_rules_editor.dart';
+import 'rule_check.dart';
 import 'strings.dart';
 
 /// Russian national zones and the other domains these services use (v2fly
@@ -49,31 +54,63 @@ const russianSitesPreset = <String>[
   'domain:alfabank.st',
 ];
 
+/// What the app asks an open editor before it leaves it.
+final class RoutingEditorDraft {
+  /// Whether Save would change the profile.
+  bool dirty = false;
+}
+
+/// A routing profile's editor, as a page of the Routing page: the rules, DNS
+/// and advanced settings, with a site check and what Save will change.
 class RoutingEditor extends StatefulWidget {
   const RoutingEditor({
     super.key,
     required this.json,
     this.onSave,
+    this.onClose,
     this.initialSection = 0,
+    this.geofiles = const [],
+    this.geodata = const GeodataFiles(),
+    this.draft,
+    this.serverCarriesUdp = true,
   });
   final String json;
   final Future<bool> Function(String)? onSave;
+
+  /// Called with the saved profile, or null on Cancel; without it the editor
+  /// closes its route.
+  final void Function(String? saved)? onClose;
   final int initialSection;
+
+  /// The profile's geofiles as its state reports them, to read their lists.
+  final List<Map<String, Object?>> geofiles;
+  final GeodataSource geodata;
+  final RoutingEditorDraft? draft;
+
+  /// Whether the chosen server carries UDP; an HTTP server does not.
+  final bool serverCarriesUdp;
 
   @override
   State<RoutingEditor> createState() => _RoutingEditorState();
 }
 
 class _RoutingEditorState extends State<RoutingEditor> {
-  late final Map<String, dynamic> _profile;
+  late Map<String, dynamic> _profile;
   final _fields = <String, TextEditingController>{};
   late bool _explicitDNS;
   String? _error;
   bool _saving = false;
   late int _section;
-  // Which sections are open; it also restores them when a tab is rebuilt. The tiles carry no
-  // PageStorageKey: the text fields inside would read the tile's stored bool as their scroll offset.
-  final _expanded = <String>{'Direct', 'Remote'};
+
+  /// What the direct resolver's site field holds before it is added.
+  final _dnsAdd = TextEditingController();
+  late final _entries = ListEntries(widget.geodata, () {
+    if (mounted) setState(() {});
+  });
+
+  // The overlaps last found, with the rules and lists they were found in.
+  ({String key, Map<RuleHit, Overlap> found})? _overlapCache;
+
   String _dnsName(String role) =>
       role == 'Remote' ? l10n.remoteDns : l10n.domesticDns;
 
@@ -98,6 +135,8 @@ class _RoutingEditorState extends State<RoutingEditor> {
   // back only when edited, so an untouched profile saves as it came.
   final _geofileFields = <String, TextEditingController>{};
   final _geofileTexts = <String, String>{};
+  // The geofile keys and aliases as the profile came, absent ones left out.
+  final _geofileSaved = <String, Object?>{};
   final _sources =
       <({Map<String, dynamic> source, TextEditingController url})>[];
   final _hosts =
@@ -110,13 +149,29 @@ class _RoutingEditorState extends State<RoutingEditor> {
   void initState() {
     super.initState();
     _section = widget.initialSection;
-    _profile = Map<String, dynamic>.from(jsonDecode(widget.json) as Map);
+    final profile = Map<String, dynamic>.from(jsonDecode(widget.json) as Map);
     for (final MapEntry(key: key, value: alias) in _geofiles.entries) {
-      final text = '${_profile[key] ?? _profile[alias] ?? ''}';
-      _geofileTexts[key] = text;
-      _geofileFields[key] = TextEditingController(text: text);
+      _geofileTexts[key] = '${profile[key] ?? profile[alias] ?? ''}';
+      for (final name in [key, alias]) {
+        if (profile.containsKey(name)) _geofileSaved[name] = profile[name];
+      }
     }
-    if (_profile['ManagedSources'] case final List sources) {
+    _load(profile);
+    _baseline = _compose();
+  }
+
+  /// Shows [profile] in the fields: as it opened, or as an undo leaves it.
+  void _load(Map<String, dynamic> profile) {
+    _profile = profile;
+    for (final MapEntry(key: key, value: alias) in _geofiles.entries) {
+      (_geofileFields[key] ??= TextEditingController()).text =
+          '${profile[key] ?? profile[alias] ?? ''}';
+    }
+    for (final row in _sources) {
+      _removed.add(row.url);
+    }
+    _sources.clear();
+    if (profile['ManagedSources'] case final List sources) {
       for (final source in sources) {
         if (source is Map) {
           _sources.add((
@@ -126,7 +181,11 @@ class _RoutingEditorState extends State<RoutingEditor> {
         }
       }
     }
-    if (_profile['DnsHosts'] case final Map hosts) {
+    for (final row in _hosts) {
+      _removed.addAll([row.host, row.address]);
+    }
+    _hosts.clear();
+    if (profile['DnsHosts'] case final Map hosts) {
       for (final MapEntry(:key, :value) in hosts.entries) {
         _hosts.add((
           host: TextEditingController(text: '$key'),
@@ -134,7 +193,6 @@ class _RoutingEditorState extends State<RoutingEditor> {
         ));
       }
     }
-    if (_hosts.isNotEmpty) _expanded.add('hosts');
     _profile['FakeDNS'] ??= _profile['FakeDns'] ?? 'false';
     // As the native decoder does: geofiles are reduced unless the profile opts out.
     _profile['UseChunkFiles'] ??= 'true';
@@ -154,14 +212,47 @@ class _RoutingEditorState extends State<RoutingEditor> {
       if (key == 'DomesticDNSIP' && (value == null || value == '')) {
         value = _profile['DomesticDNSIp'] ?? _profile['DomesticDns'];
       }
-      _fields[key] = TextEditingController(
-        text: value is List ? value.join('\n') : value?.toString() ?? '',
-      );
+      (_fields[key] ??= TextEditingController()).text = value is List
+          ? value.join('\n')
+          : value?.toString() ?? '';
     }
   }
 
+  void _undo(ChangeLine change) => setState(() => _load(change.revert()));
+
+  /// What groups checked earlier take of each rule of [rules]; found again
+  /// only when the rules or the lists change.
+  Map<RuleHit, Overlap> _overlaps(RoutingRules? rules, ProfileLists lists) {
+    if (rules == null) return const {};
+    final key = jsonEncode([
+      identityHashCode(lists.sites),
+      identityHashCode(lists.networks),
+      for (final group in rules.groups)
+        [group.action.name, group.sites, group.ips],
+    ]);
+    if (_overlapCache case (
+      key: final cached,
+      :final found,
+    ) when cached == key) {
+      return found;
+    }
+    final found = findOverlaps(
+      rules,
+      (kind, code) => _entries.lookup(lists, kind, code),
+    );
+    if (found == null) return const {};
+    _overlapCache = (key: key, found: found);
+    return found;
+  }
+
+  /// The profile as it opened, written as Save writes it, so only edits
+  /// count as changes.
+  late final Map<String, dynamic> _baseline;
+
   @override
   void dispose() {
+    _entries.close();
+    _dnsAdd.dispose();
     for (final field in [
       ..._fields.values,
       ..._geofileFields.values,
@@ -176,102 +267,50 @@ class _RoutingEditorState extends State<RoutingEditor> {
 
   bool _enabled(String key) => _profile[key] == true || _profile[key] == 'true';
 
-  // Mirrors the per-target checks of native decode_routing: routing.rs
-  // validation and the IP rule check in compiler.rs (native/elarni-domain).
-  static bool _validIpTarget(String text) {
-    // Rust char::is_whitespace; RegExp \s differs at U+0085 and U+FEFF.
-    if (RegExp(
-          r'[\t-\r \u0085\u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000]',
-        ).hasMatch(text) ||
-        utf8.encode(text).length > 512) {
-      return false;
-    }
-    final target = text.replaceFirst(RegExp('^!+'), '');
-    if (RegExp('^(geoip|ext|ext-ip):').hasMatch(target)) return true;
-    final slash = target.indexOf('/');
-    final address = slash < 0 ? target : target.substring(0, slash);
-    final List<int> bytes;
-    try {
-      // Unlike InternetAddress.tryParse, these match Rust's IpAddr grammar on
-      // every platform: no scope IDs and no leading zeros.
-      bytes = address.contains(':')
-          ? Uri.parseIPv6Address(address)
-          : Uri.parseIPv4Address(address);
-    } on Object {
-      // Some malformed input such as 1:2:3:4:5:6:7::8 throws IndexError.
-      return false;
-    }
-    if (slash < 0) return true;
-    final prefix = target.substring(slash + 1);
-    // Rust u8 parsing: an optional + and decimal digits.
-    final bits = RegExp(r'^\+?[0-9]+$').hasMatch(prefix)
-        ? int.tryParse(prefix)
-        : null;
-    return bits != null && bits <= bytes.length * 8;
-  }
-
-  Widget _text(String key, String label, {String? hint, bool enabled = true}) =>
-      Padding(
-        padding: const EdgeInsets.symmetric(vertical: 8),
-        child: TextField(
-          key: ValueKey('routing-field:$key'),
-          controller: _fields[key],
-          enabled: enabled,
-          minLines: _lists.contains(key) ? 2 : 1,
-          maxLines: _lists.contains(key) ? 5 : 1,
-          decoration: InputDecoration(
-            labelText: label,
-            helperText: hint,
-            helperMaxLines: 3,
-          ),
+  /// A one-line field of the profile, as tall as the buttons beside it.
+  /// A field whose label sits outside it; [name] is what a screen reader
+  /// says for it, as the hint is gone once the field holds text.
+  Widget _field(
+    String key, {
+    required String name,
+    String? hint,
+    TextEditingController? controller,
+    ValueChanged<String>? onSubmitted,
+    Key? fieldKey,
+  }) => Semantics(
+    label: name,
+    child: TextField(
+      key: fieldKey ?? ValueKey('routing-field:$key'),
+      controller: controller ?? _fields[key],
+      decoration: InputDecoration(
+        isDense: true,
+        contentPadding: const EdgeInsets.symmetric(
+          horizontal: 14,
+          vertical: 10,
         ),
-      );
-
-  Widget _choice(
-    String key,
-    String label,
-    List<String> choices, {
-    Map<String, String> labels = const {},
-  }) => ElarniSelectTile(
-    contentPadding: EdgeInsets.zero,
-    title: Text(label),
-    trailing: ElarniSelect<String>(
-      value: choices.contains(_profile[key]) ? _profile[key] as String : null,
-      hint: Text(l10n.select),
-      items: choices
-          .map(
-            (value) => DropdownMenuItem(
-              value: value,
-              child: Text(labels[value] ?? value),
-            ),
-          )
-          .toList(),
-      onChanged: (value) => setState(() => _profile[key] = value),
+        hintText: hint,
+      ),
+      onSubmitted: onSubmitted,
     ),
   );
 
-  Future<void> _save() async {
-    if (_saving) return;
+  /// The profile as Save writes it, before its checks.
+  Map<String, dynamic> _compose() {
+    final profile = Map<String, dynamic>.from(_profile);
     for (final entry in _fields.entries) {
       final text = entry.value.text.trim();
       if (_lists.contains(entry.key)) {
-        _profile[entry.key] = text
+        profile[entry.key] = text
             .split(RegExp(r'[\r\n]+'))
             .map((item) => item.trim())
             .where((item) => item.isNotEmpty)
             .toSet()
             .toList();
       } else {
-        _profile[entry.key] = entry.key == 'Name' && text.isEmpty ? null : text;
+        profile[entry.key] = entry.key == 'Name' && text.isEmpty ? null : text;
       }
     }
-    if (!_explicitDNS) _profile.remove('DomesticDNSDomains');
-    for (final key in ['DirectIp', 'ProxyIp', 'BlockIp']) {
-      if (!(_profile[key] as List).cast<String>().every(_validIpTarget)) {
-        setState(() => _error = l10n.routingIpTargetsInvalid(key));
-        return;
-      }
-    }
+    if (!_explicitDNS) profile.remove('DomesticDNSDomains');
     for (final alias in [
       'RemoteDNSIp',
       'RemoteDns',
@@ -279,15 +318,58 @@ class _RoutingEditorState extends State<RoutingEditor> {
       'DomesticDns',
       'FakeDns',
     ]) {
-      _profile.remove(alias);
+      profile.remove(alias);
+    }
+    for (final MapEntry(key: key, value: alias) in _geofiles.entries) {
+      final text = _geofileFields[key]!.text.trim();
+      if (text == _geofileTexts[key]!.trim()) {
+        // As it came, even after an undo loaded an edited link.
+        for (final name in [key, alias]) {
+          if (_geofileSaved.containsKey(name)) {
+            profile[name] = _geofileSaved[name];
+          } else {
+            profile.remove(name);
+          }
+        }
+        continue;
+      }
+      profile[key] = text;
+      profile.remove(alias);
+    }
+    // A profile without lists or hosts gets no empty ones.
+    void edited(String key, Object value, {required bool empty}) {
+      if ((!empty || profile.containsKey(key)) &&
+          jsonEncode(value) != jsonEncode(profile[key]))
+        profile[key] = value;
+    }
+
+    final sources = [
+      for (final row in _sources) {...row.source, 'url': row.url.text.trim()},
+    ];
+    edited('ManagedSources', sources, empty: sources.isEmpty);
+    final hosts = <String, String>{
+      for (final row in _hosts) row.host.text.trim(): row.address.text.trim(),
+    };
+    edited('DnsHosts', hosts, empty: hosts.isEmpty);
+    return profile;
+  }
+
+  Future<void> _save() async {
+    if (_saving) return;
+    final profile = _compose();
+    for (final key in ['DirectIp', 'ProxyIp', 'BlockIp']) {
+      if (!(profile[key] as List).cast<String>().every(validIpTarget)) {
+        setState(() => _error = l10n.routingIpTargetsInvalid(key));
+        return;
+      }
     }
     for (final role in ['Remote', 'Domestic']) {
       final ip = _fields['${role}DNSIP']!.text.trim();
-      final type = _profile['${role}DNSType'];
+      final type = profile['${role}DNSType'];
       // DoH needs no bootstrap IP; any IP is a plain address, as the compiler reads it.
       final validIp = ip.isEmpty
           ? type == 'DoH'
-          : RegExp(r'^[0-9A-Fa-f:.]+$').hasMatch(ip) && _validIpTarget(ip);
+          : RegExp(r'^[0-9A-Fa-f:.]+$').hasMatch(ip) && validIpTarget(ip);
       if (!validIp || !const ['DoH', 'DoU'].contains(type)) {
         setState(() => _error = l10n.routingDnsNeedsResolver(_dnsName(role)));
         return;
@@ -306,38 +388,18 @@ class _RoutingEditorState extends State<RoutingEditor> {
     }
     // As Android and iOS check them: a hostname once, ignoring case, and an
     // address the decoder reads as an IP.
-    final hosts = <String, String>{};
     final hostnames = <String>{};
     for (final row in _hosts) {
       final host = row.host.text.trim(), address = row.address.text.trim();
       if (host.isEmpty ||
           !hostnames.add(host.toLowerCase()) ||
           !RegExp(r'^[0-9A-Fa-f:.]+$').hasMatch(address) ||
-          !_validIpTarget(address)) {
+          !validIpTarget(address)) {
         setState(() => _error = l10n.dnsHostsInvalid);
         return;
       }
-      hosts[host] = address;
     }
-    for (final MapEntry(key: key, value: alias) in _geofiles.entries) {
-      final text = _geofileFields[key]!.text.trim();
-      if (text == _geofileTexts[key]!.trim()) continue;
-      _profile[key] = text;
-      _profile.remove(alias);
-    }
-    // A profile without lists or hosts gets no empty ones.
-    void edited(String key, Object value, {required bool empty}) {
-      if ((!empty || _profile.containsKey(key)) &&
-          jsonEncode(value) != jsonEncode(_profile[key]))
-        _profile[key] = value;
-    }
-
-    final sources = [
-      for (final row in _sources) {...row.source, 'url': row.url.text.trim()},
-    ];
-    edited('ManagedSources', sources, empty: sources.isEmpty);
-    edited('DnsHosts', hosts, empty: hosts.isEmpty);
-    final content = jsonEncode(_profile);
+    final content = jsonEncode(profile);
     final route = ModalRoute.of(context);
     setState(() => _saving = true);
     try {
@@ -345,11 +407,43 @@ class _RoutingEditorState extends State<RoutingEditor> {
         if (mounted) setState(() => _error = l10n.routingChangeFailed);
         return;
       }
-      if (mounted && route?.isCurrent == true) Navigator.pop(context, content);
+      if (!mounted) return;
+      widget.draft?.dirty = false;
+      if (widget.onClose case final close?) {
+        close(content);
+      } else if (route?.isCurrent == true) {
+        Navigator.pop(context, content);
+      }
     } finally {
       if (mounted) setState(() => _saving = false);
     }
   }
+
+  void _cancel() {
+    widget.draft?.dirty = false;
+    if (widget.onClose case final close?) {
+      close(null);
+    } else {
+      Navigator.maybePop(context);
+    }
+  }
+
+  /// The groups in the order the profile checks them.
+  List<RuleAction> get _order => routeOrder(_profile);
+
+  /// The geofiles whose link is as saved: an edited link's file is not
+  /// downloaded yet.
+  List<Map<String, Object?>> get _savedGeofiles => [
+    for (final file in widget.geofiles)
+      if (switch (file['name']) {
+            'geosite' => 'Geositeurl',
+            'geoip' => 'Geoipurl',
+            _ => null,
+          }
+          case final key?
+          when _geofileFields[key]!.text.trim() == _geofileTexts[key]!.trim())
+        file,
+  ];
 
   // Keeps the user's lines first and adds each preset entry once.
   void _addSites(String key, List<String> sites) {
@@ -365,204 +459,447 @@ class _RoutingEditorState extends State<RoutingEditor> {
     ].join('\n');
   }
 
-  Widget _rules() => Column(
-    crossAxisAlignment: CrossAxisAlignment.stretch,
-    children: [
-      ElarniSelectTile(
-        contentPadding: EdgeInsets.zero,
-        title: Text(l10n.unmatchedTraffic),
-        trailing: ElarniSelect<bool>(
-          value: _enabled('GlobalProxy'),
-          items: [
-            DropdownMenuItem(value: true, child: Text(l10n.useProxy)),
-            DropdownMenuItem(value: false, child: Text(l10n.connectDirectly)),
-          ],
-          onChanged: (value) =>
-              setState(() => _profile['GlobalProxy'] = value.toString()),
+  Widget _rules(
+    ProfileLists lists,
+    Map<RuleHit, Overlap> overlaps,
+  ) => RuleLanes(
+    overlaps: overlaps,
+    fields: _fields,
+    order: _order,
+    onOrder: (order) => setState(
+      () =>
+          _profile['RouteOrder'] = order.map((action) => action.name).join('-'),
+    ),
+    // The decoder sends what no rule takes to the server unless told not to.
+    proxyFallback: _profile['GlobalProxy'] == null || _enabled('GlobalProxy'),
+    onFallback: (value) =>
+        setState(() => _profile['GlobalProxy'] = value.toString()),
+    sources: _sources,
+    onAddSource: (url, action) {
+      if (_sources.length >= _maxSources) return false;
+      setState(
+        () => _sources.add((
+          source: {..._newSource(), 'destination': action.name},
+          url: TextEditingController(text: url),
+        )),
+      );
+      return true;
+    },
+    onSource: (row, to) => setState(() {
+      if (to == null) {
+        _sources.remove(row);
+        _removed.add(row.url);
+      } else {
+        row.source['destination'] = to.name;
+      }
+    }),
+    lists: lists,
+    extras: {
+      RuleAction.direct: MenuAnchor(
+        menuChildren: [
+          MenuItemButton(
+            onPressed: () => _addSites('DirectSites', russianSitesPreset),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Text(l10n.russianSitesDirect),
+                Text(
+                  l10n.russianSitesPresetHelp,
+                  style: Theme.of(context).textTheme.bodySmall,
+                ),
+              ],
+            ),
+          ),
+        ],
+        builder: (context, controller, child) => TextButton.icon(
+          key: const Key('routing-preset:Direct'),
+          onPressed: () =>
+              controller.isOpen ? controller.close() : controller.open(),
+          icon: const Icon(Icons.add, size: 18),
+          label: Text(l10n.addPreset),
         ),
       ),
-      for (final action in ['Direct', 'Proxy', 'Block'])
-        ExpansionTile(
-          key: ValueKey('routing-rules:$action'),
-          title: Text(switch (action) {
-            'Direct' => l10n.directRules,
-            'Proxy' => l10n.proxyRules,
-            _ => l10n.blockRules,
-          }),
-          tilePadding: EdgeInsets.zero,
-          initiallyExpanded: _expanded.contains(action),
-          onExpansionChanged: (open) =>
-              open ? _expanded.add(action) : _expanded.remove(action),
-          children: [
-            if (action == 'Direct')
-              Align(
-                alignment: Alignment.centerRight,
-                child: MenuAnchor(
-                  menuChildren: [
-                    MenuItemButton(
-                      onPressed: () =>
-                          _addSites('DirectSites', russianSitesPreset),
-                      child: Column(
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        mainAxisSize: MainAxisSize.min,
-                        children: [
-                          Text(l10n.russianSitesDirect),
-                          Text(
-                            l10n.russianSitesPresetHelp,
-                            style: Theme.of(context).textTheme.bodySmall,
-                          ),
-                        ],
-                      ),
-                    ),
-                  ],
-                  builder: (context, controller, child) => TextButton.icon(
-                    key: Key('routing-preset:$action'),
-                    onPressed: () => controller.isOpen
-                        ? controller.close()
-                        : controller.open(),
-                    icon: const Icon(Icons.add, size: 18),
-                    label: Text(l10n.addPreset),
-                  ),
-                ),
-              ),
-            _text('${action}Sites', l10n.domains, hint: l10n.domainRulesHint),
-            _text(
-              '${action}Ip',
-              l10n.ipAddressesAndNetworks,
-              hint: l10n.ipRulesHint,
-            ),
-          ],
-        ),
-    ],
+    },
   );
 
-  Widget _dns() => Column(
-    crossAxisAlignment: CrossAxisAlignment.stretch,
-    children: [
+  /// The DNS tab: the resolvers in the order they are asked, each with
+  /// where its own lookups go; the addresses answered without a lookup; and
+  /// Fake DNS.
+  Widget _dns(ProfileLists lists, RoutingRules? rules) {
+    final scheme = Theme.of(context).colorScheme;
+    final subtle = TextStyle(color: scheme.onSurfaceVariant, fontSize: 12.5);
+    RuleAction? route(String role) {
+      final resolver = role == 'Remote' ? rules?.remoteDns : rules?.domesticDns;
+      if (rules == null || resolver == null) return null;
+      return resolverRoute(
+        rules,
+        role == 'Remote' || rules.remoteDns == null ? 0 : 1,
+        resolver,
+        serverCarriesUdp: widget.serverCarriesUdp,
+        entries: (kind, code) => _entries.lookup(lists, kind, code),
+      );
+    }
+
+    Widget resolver(
+      int number,
+      String role,
+      String caption, {
+      List<Widget> more = const [],
+    }) {
+      final type = _profile['${role}DNSType'];
+      final doh = type == 'DoH';
+      final goes = route(role);
+      return Row(
+        key: ValueKey('routing-dns:$role'),
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Container(
+            width: 22,
+            height: 22,
+            margin: const EdgeInsets.only(top: 9),
+            alignment: Alignment.center,
+            decoration: BoxDecoration(
+              color: scheme.surfaceContainerHighest,
+              shape: BoxShape.circle,
+            ),
+            child: Text(
+              '$number',
+              style: const TextStyle(
+                fontSize: 11.5,
+                fontWeight: FontWeight.w700,
+              ),
+            ),
+          ),
+          const SizedBox(width: 10),
+          Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                ConstrainedBox(
+                  constraints: const BoxConstraints(minHeight: 40),
+                  child: Align(
+                    alignment: AlignmentDirectional.centerStart,
+                    child: Wrap(
+                      spacing: 8,
+                      runSpacing: 4,
+                      crossAxisAlignment: WrapCrossAlignment.center,
+                      children: [
+                        Text(caption),
+                        if (goes != null)
+                          Row(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              Text(l10n.dnsLookupsGo, style: subtle),
+                              const SizedBox(width: 6),
+                              RuleOutcome(goes, compact: true),
+                            ],
+                          ),
+                      ],
+                    ),
+                  ),
+                ),
+                Row(
+                  children: [
+                    SegmentSwitch<String?>(
+                      keyPrefix: 'routing-dns-type:$role',
+                      segments: [
+                        (value: 'DoH', label: l10n.dnsTypeDoh),
+                        (value: 'DoU', label: l10n.dnsTypeUdp),
+                      ],
+                      selected: type is String ? type : null,
+                      onSelected: (value) =>
+                          setState(() => _profile['${role}DNSType'] = value),
+                    ),
+                    const SizedBox(width: 8),
+                    Expanded(
+                      child: doh
+                          ? _field(
+                              '${role}DNSDomain',
+                              name: '$caption, ${l10n.httpsUrl}',
+                              hint: l10n.httpsUrl,
+                            )
+                          : _field(
+                              '${role}DNSIP',
+                              name: '$caption, ${l10n.resolverIp}',
+                              hint: l10n.resolverIp,
+                            ),
+                    ),
+                  ],
+                ),
+                if (doh)
+                  Padding(
+                    padding: const EdgeInsets.only(top: 8),
+                    child: Row(
+                      children: [
+                        SizedBox(
+                          width: 120,
+                          child: Text(l10n.bootstrapIp, style: subtle),
+                        ),
+                        Flexible(
+                          child: ConstrainedBox(
+                            constraints: const BoxConstraints(maxWidth: 220),
+                            child: _field(
+                              '${role}DNSIP',
+                              name: '$caption, ${l10n.bootstrapIp}',
+                            ),
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                ...more,
+              ],
+            ),
+          ),
+        ],
+      );
+    }
+
+    final sites = _fields['DomesticDNSDomains']!.text
+        .split(RegExp(r'[\r\n]+'))
+        .map((line) => line.trim())
+        .where((line) => line.isNotEmpty)
+        .toSet()
+        .toList();
+    void writeSites(List<String> lines) =>
+        _fields['DomesticDNSDomains']!.text = lines.join('\n');
+    // Downloaded lists whose sites go to this resolver.
+    final dnsLists = [
+      for (final row in _sources)
+        if (row.source['destination'] == 'dns' && row.url.text.trim() != '')
+          l10n.routingManagedList(
+            Uri.tryParse(row.url.text.trim())?.host ?? row.url.text.trim(),
+          ),
+    ];
+    void addSites(String text) {
+      final added = text.split(RegExp(r'\s+')).where((item) => item.isNotEmpty);
+      writeSites([...sites, ...added.where((item) => !sites.contains(item))]);
+      _dnsAdd.clear();
+    }
+
+    final explicit = [
       ElarniCheckboxTile(
+        key: const Key('routing-dns-explicit'),
         contentPadding: EdgeInsets.zero,
         title: ElarniHelpLabel(
-          l10n.keepDomainIdentity,
-          help: l10n.keepDomainIdentityHelp,
+          l10n.dnsOnlySomeSites,
+          help: l10n.dnsOnlySomeSitesHelp,
         ),
-        value: _enabled('FakeDNS'),
-        onChanged: (value) => setState(() {
-          _profile.remove('FakeDns');
-          _profile['FakeDNS'] = value.toString();
-        }),
+        value: _explicitDNS,
+        onChanged: (value) => setState(() => _explicitDNS = value),
       ),
-      for (final role in ['Remote', 'Domestic'])
-        ExpansionTile(
-          key: ValueKey('routing-dns:$role'),
-          title: Text(role == 'Remote' ? l10n.remoteDns : l10n.directDns),
-          tilePadding: EdgeInsets.zero,
-          initiallyExpanded: _expanded.contains(role),
-          onExpansionChanged: (open) =>
-              open ? _expanded.add(role) : _expanded.remove(role),
-          children: [
-            _choice(
-              '${role}DNSType',
-              l10n.resolverType,
-              ['DoH', 'DoU'],
-              labels: const {'DoH': 'DNS over HTTPS', 'DoU': 'UDP'},
+      if (_explicitDNS) ...[
+        if (sites.isNotEmpty)
+          Padding(
+            padding: const EdgeInsets.only(bottom: 8),
+            child: Wrap(
+              spacing: 6,
+              runSpacing: 6,
+              children: [
+                for (final site in sites)
+                  switch (ruleText(site, lists.counts)) {
+                    (:final name, :final size) => RuleChip(
+                      key: ValueKey('routing-dns-site:$site'),
+                      label: name,
+                      detail: size,
+                      tooltip: site,
+                      onRemove: () => writeSites([...sites]..remove(site)),
+                      removeKey: ValueKey('routing-dns-remove:$site'),
+                    ),
+                  },
+              ],
             ),
-            if (_profile['${role}DNSType'] == 'DoH')
-              _text('${role}DNSDomain', l10n.httpsUrl),
-            _text(
-              '${role}DNSIP',
-              _profile['${role}DNSType'] == 'DoH'
-                  ? l10n.bootstrapIp
-                  : l10n.resolverIp,
+          ),
+        LayoutBuilder(
+          builder: (context, constraints) {
+            final field = _field(
+              'DomesticDNSDomains:add',
+              name: l10n.dnsAddSiteHint,
+              controller: _dnsAdd,
+              hint: l10n.dnsAddSiteHint,
+              onSubmitted: addSites,
+            );
+            final add = FilledButton.tonal(
+              key: const Key('routing-dns-add'),
+              onPressed: () => addSites(_dnsAdd.text),
+              child: Text(l10n.addRule),
+            );
+            final list = OutlinedButton(
+              key: const Key('routing-dns-add-list'),
+              onPressed: () async {
+                final rule = await pickList(
+                  context,
+                  title: l10n.addList,
+                  lists: lists,
+                  kinds: const {ListKind.sites},
+                );
+                if (rule != null && mounted) addSites(rule);
+              },
+              child: Text(l10n.addList),
+            );
+            if (constraints.maxWidth >= 380) {
+              return Row(
+                children: [
+                  Expanded(child: field),
+                  const SizedBox(width: 8),
+                  add,
+                  const SizedBox(width: 8),
+                  list,
+                ],
+              );
+            }
+            return Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                field,
+                const SizedBox(height: 8),
+                Wrap(
+                  alignment: WrapAlignment.end,
+                  spacing: 8,
+                  runSpacing: 6,
+                  children: [add, list],
+                ),
+              ],
+            );
+          },
+        ),
+      ],
+    ];
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        _Section(
+          title: Text(l10n.routingDnsLookups),
+          hint: l10n.dnsLookupsHint,
+          children: [
+            resolver(1, 'Remote', l10n.dnsAskedFirst),
+            const Divider(height: 24),
+            resolver(2, 'Domestic', switch ((_explicitDNS, dnsLists)) {
+              // The core gives it the sites of its lists too.
+              (false, []) => l10n.routingDnsSecond,
+              (false, final lists) => l10n.routingDnsFor(lists.join(', ')),
+              (true, []) when sites.isEmpty => l10n.routingDnsNoSites,
+              (true, _) => l10n.dnsAskedForSites,
+            }, more: explicit),
+          ],
+        ),
+        _Section(
+          key: const Key('routing-dns-hosts-section'),
+          title: Text(l10n.dnsFixedAddresses),
+          hint: l10n.dnsFixedHint,
+          children: [
+            if (_hosts.isNotEmpty)
+              Padding(
+                padding: const EdgeInsets.only(bottom: 4),
+                child: Row(
+                  children: [
+                    Expanded(child: Text(l10n.dnsHostSite, style: subtle)),
+                    const SizedBox(width: 10),
+                    Expanded(child: Text(l10n.dnsHostAddress, style: subtle)),
+                    const SizedBox(width: 36),
+                  ],
+                ),
+              ),
+            for (final (index, row) in _hosts.indexed)
+              Padding(
+                // Records have no identity; the row's field has.
+                key: ObjectKey(row.host),
+                padding: const EdgeInsets.only(bottom: 6),
+                child: Row(
+                  children: [
+                    Expanded(
+                      child: Semantics(
+                        label: l10n.dnsHostSite,
+                        child: TextField(
+                          key: ValueKey('routing-host:$index'),
+                          controller: row.host,
+                          decoration: InputDecoration(
+                            isDense: true,
+                            contentPadding: const EdgeInsets.symmetric(
+                              horizontal: 12,
+                              vertical: 10,
+                            ),
+                            hintText: l10n.hostname,
+                          ),
+                        ),
+                      ),
+                    ),
+                    const SizedBox(width: 10),
+                    Expanded(
+                      child: Semantics(
+                        label: l10n.dnsHostAddress,
+                        child: TextField(
+                          key: ValueKey('routing-host-address:$index'),
+                          controller: row.address,
+                          decoration: InputDecoration(
+                            isDense: true,
+                            contentPadding: const EdgeInsets.symmetric(
+                              horizontal: 12,
+                              vertical: 10,
+                            ),
+                            hintText: l10n.ipv4OrIpv6Address,
+                          ),
+                        ),
+                      ),
+                    ),
+                    const SizedBox(width: 4),
+                    IconButton(
+                      key: ValueKey('routing-host-remove:$index'),
+                      tooltip: l10n.removeHost,
+                      iconSize: 16,
+                      onPressed: () => setState(() {
+                        _hosts.remove(row);
+                        _removed.addAll([row.host, row.address]);
+                      }),
+                      icon: Icon(CupertinoIcons.xmark, color: scheme.outline),
+                    ),
+                  ],
+                ),
+              ),
+            Align(
+              alignment: AlignmentDirectional.centerStart,
+              child: TextButton.icon(
+                key: const Key('routing-host-add'),
+                onPressed: () => setState(
+                  () => _hosts.add((
+                    host: TextEditingController(),
+                    address: TextEditingController(),
+                  )),
+                ),
+                icon: const Icon(Icons.add, size: 18),
+                label: Text(l10n.addDnsHost),
+              ),
             ),
           ],
         ),
-      ExpansionTile(
-        key: const ValueKey('routing-dns:domains'),
-        title: Text(l10n.chooseDnsByDomain),
-        tilePadding: EdgeInsets.zero,
-        initiallyExpanded: _expanded.contains('domains'),
-        onExpansionChanged: (open) =>
-            open ? _expanded.add('domains') : _expanded.remove('domains'),
-        children: [
-          ElarniCheckboxTile(
-            contentPadding: EdgeInsets.zero,
-            title: ElarniHelpLabel(
-              l10n.useExplicitDomainRules,
-              help: l10n.explicitDomainRulesHelp,
+        _Section(
+          title: Text(l10n.routingDnsFake),
+          trailing: Semantics(
+            label: l10n.routingDnsFake,
+            child: CupertinoSwitch(
+              key: const Key('routing-fake-dns'),
+              value: _enabled('FakeDNS'),
+              activeTrackColor: Theme.of(context).colorScheme.primary,
+              onChanged: (value) => setState(() {
+                _profile.remove('FakeDns');
+                _profile['FakeDNS'] = value.toString();
+              }),
             ),
-            value: _explicitDNS,
-            onChanged: (value) => setState(() => _explicitDNS = value),
           ),
-          _text(
-            'DomesticDNSDomains',
-            l10n.domainsUsingDirectDns,
-            hint: l10n.directDnsDomainsHint,
-            enabled: _explicitDNS,
-          ),
-        ],
-      ),
-      ExpansionTile(
-        key: const ValueKey('routing-dns:hosts'),
-        title: Text(l10n.staticDnsHosts),
-        tilePadding: EdgeInsets.zero,
-        initiallyExpanded: _expanded.contains('hosts'),
-        onExpansionChanged: (open) =>
-            open ? _expanded.add('hosts') : _expanded.remove('hosts'),
-        children: [
-          for (final (index, row) in _hosts.indexed)
-            Padding(
-              // Records have no identity; the row's field has.
-              key: ObjectKey(row.host),
-              padding: const EdgeInsets.symmetric(vertical: 8),
-              child: Row(
-                children: [
-                  Expanded(
-                    child: TextField(
-                      key: ValueKey('routing-host:$index'),
-                      controller: row.host,
-                      decoration: InputDecoration(labelText: l10n.hostname),
-                    ),
-                  ),
-                  const SizedBox(width: 12),
-                  Expanded(
-                    child: TextField(
-                      key: ValueKey('routing-host-address:$index'),
-                      controller: row.address,
-                      decoration: InputDecoration(
-                        labelText: l10n.ipv4OrIpv6Address,
-                      ),
-                    ),
-                  ),
-                  IconButton(
-                    key: ValueKey('routing-host-remove:$index'),
-                    tooltip: l10n.removeHost,
-                    onPressed: () => setState(() {
-                      _hosts.remove(row);
-                      _removed.addAll([row.host, row.address]);
-                    }),
-                    icon: const Icon(CupertinoIcons.minus_circle),
-                  ),
-                ],
+          children: [
+            DefaultTextStyle.merge(
+              style: subtle,
+              child: ElarniHelpLabel(
+                l10n.fakeDnsHelp,
+                help: l10n.keepDomainIdentityHelp,
               ),
             ),
-          Align(
-            alignment: AlignmentDirectional.centerStart,
-            child: TextButton.icon(
-              key: const Key('routing-host-add'),
-              onPressed: () => setState(
-                () => _hosts.add((
-                  host: TextEditingController(),
-                  address: TextEditingController(),
-                )),
-              ),
-              icon: const Icon(Icons.add, size: 18),
-              label: Text(l10n.addDnsHost),
-            ),
-          ),
-        ],
-      ),
-    ],
-  );
+          ],
+        ),
+      ],
+    );
+  }
 
   /// A new managed domain list as Android adds one.
   Map<String, dynamic> _newSource() => {
@@ -575,238 +912,437 @@ class _RoutingEditorState extends State<RoutingEditor> {
     'matchMode': 'subdomains',
   };
 
-  Widget _sourceChoice(
-    int index,
-    Map<String, dynamic> source,
-    String key,
-    String label,
-    Map<String, String> choices,
-  ) => ElarniSelectTile(
-    contentPadding: EdgeInsets.zero,
-    title: Text(label),
-    trailing: ElarniSelect<String>(
-      key: ValueKey('routing-source-$key:$index'),
-      value: choices.containsKey(source[key]) ? source[key] as String : null,
-      hint: Text(l10n.select),
-      items: [
-        for (final MapEntry(key: choice, value: text) in choices.entries)
-          DropdownMenuItem(value: choice, child: Text(text)),
-      ],
-      onChanged: (value) => setState(() => source[key] = value),
-    ),
-  );
-
-  Widget _managedSources() => Column(
-    crossAxisAlignment: CrossAxisAlignment.stretch,
-    children: [
-      const Divider(height: 32),
-      Text(
-        l10n.managedDomainLists,
-        style: Theme.of(context).textTheme.titleSmall,
+  /// The Advanced tab: the name, when network lists see a site's address,
+  /// the list files, and the downloaded lists.
+  Widget _advanced() {
+    final subtle = TextStyle(
+      color: Theme.of(context).colorScheme.onSurfaceVariant,
+      fontSize: 12.5,
+    );
+    Widget labelled(String label, Widget field) => Padding(
+      padding: const EdgeInsets.only(bottom: 8),
+      child: Row(
+        children: [
+          SizedBox(width: 110, child: Text(label)),
+          Expanded(child: field),
+        ],
       ),
-      for (final (index, row) in _sources.indexed)
-        Column(
-          // Records have no identity; the row's field has.
-          key: ObjectKey(row.url),
-          crossAxisAlignment: CrossAxisAlignment.stretch,
+    );
+    // The core resolves a name when no rule matches it unless told otherwise.
+    final strategy = switch (_profile['DomainStrategy']) {
+      final String value when const ['AsIs', 'IPOnDemand'].contains(value) =>
+        value,
+      _ => 'IPIfNonMatch',
+    };
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        _Section(
           children: [
-            Padding(
-              padding: const EdgeInsets.symmetric(vertical: 8),
-              child: TextField(
-                key: ValueKey('routing-source-url:$index'),
-                controller: row.url,
-                decoration: InputDecoration(labelText: l10n.listUrl),
-              ),
-            ),
-            _sourceChoice(
-              index,
-              row.source,
-              'destination',
-              l10n.useDomainsFor,
-              {
-                'block': l10n.ruleGroupBlock,
-                'direct': l10n.ruleGroupDirect,
-                'proxy': l10n.ruleGroupProxy,
-                'dns': l10n.directDns,
-              },
-            ),
-            _sourceChoice(index, row.source, 'matchMode', l10n.managedMatch, {
-              'exact': l10n.exactDomains,
-              'subdomains': l10n.includeSubdomains,
-            }),
-            Align(
-              alignment: AlignmentDirectional.centerEnd,
-              child: TextButton(
-                key: ValueKey('routing-source-remove:$index'),
-                onPressed: () => setState(() {
-                  _sources.remove(row);
-                  _removed.add(row.url);
-                }),
-                child: Text(
-                  l10n.removeList,
-                  style: TextStyle(color: Theme.of(context).colorScheme.error),
-                ),
-              ),
-            ),
-            const Divider(),
+            labelled(l10n.profileName, _field('Name', name: l10n.profileName)),
           ],
         ),
-      Align(
-        alignment: AlignmentDirectional.centerStart,
-        child: TextButton.icon(
-          key: const Key('routing-source-add'),
-          onPressed: _sources.length >= _maxSources
-              ? null
-              : () => setState(
-                  () => _sources.add((
-                    source: _newSource(),
-                    url: TextEditingController(),
-                  )),
-                ),
-          icon: const Icon(Icons.add, size: 18),
-          label: Text(l10n.addDomainList),
-        ),
-      ),
-      Text(
-        l10n.managedDomainListsHelp,
-        style: Theme.of(context).textTheme.bodySmall?.copyWith(
-          color: Theme.of(context).colorScheme.onSurfaceVariant,
-        ),
-      ),
-    ],
-  );
-
-  Widget _advanced() => Column(
-    crossAxisAlignment: CrossAxisAlignment.stretch,
-    children: [
-      _text('Name', l10n.profileName),
-      _choice(
-        'RouteOrder',
-        l10n.ruleGroupOrder,
-        [
-          'block-direct-proxy',
-          'block-proxy-direct',
-          'direct-block-proxy',
-          'direct-proxy-block',
-          'proxy-block-direct',
-          'proxy-direct-block',
-        ],
-        labels: {
-          for (final order in const [
-            'block-direct-proxy',
-            'block-proxy-direct',
-            'direct-block-proxy',
-            'direct-proxy-block',
-            'proxy-block-direct',
-            'proxy-direct-block',
-          ])
-            order: order
-                .split('-')
-                .map(
-                  (group) => switch (group) {
-                    'block' => l10n.ruleGroupBlock,
-                    'direct' => l10n.ruleGroupDirect,
-                    _ => l10n.ruleGroupProxy,
-                  },
-                )
-                .join(' → '),
-        },
-      ),
-      _choice(
-        'DomainStrategy',
-        l10n.resolveDomainsForRouting,
-        ['AsIs', 'IPIfNonMatch', 'IPOnDemand'],
-        labels: {
-          'AsIs': l10n.keepDomainNames,
-          'IPIfNonMatch': l10n.resolveIfNoRuleMatches,
-          'IPOnDemand': l10n.resolveWhenNeeded,
-        },
-      ),
-      ElarniCheckboxTile(
-        contentPadding: EdgeInsets.zero,
-        title: ElarniHelpLabel(
-          l10n.reduceRoutingDataSize,
-          help: l10n.reduceRoutingDataHelp,
-        ),
-        value: _enabled('UseChunkFiles'),
-        onChanged: (value) => setState(() => _profile['UseChunkFiles'] = value),
-      ),
-      for (final (key, label) in [
-        ('Geoipurl', l10n.geoipUrl),
-        ('Geositeurl', l10n.geositeUrl),
-      ])
-        Padding(
-          padding: const EdgeInsets.symmetric(vertical: 8),
-          child: TextField(
-            key: ValueKey('routing-field:$key'),
-            controller: _geofileFields[key],
-            decoration: InputDecoration(labelText: label),
+        _Section(
+          title: ElarniHelpLabel(
+            l10n.networkListsTitle,
+            help: l10n.networkListsHelp,
           ),
+          children: [
+            RadioGroup<String>(
+              groupValue: strategy,
+              onChanged: (value) {
+                if (value != null) {
+                  setState(() => _profile['DomainStrategy'] = value);
+                }
+              },
+              child: Column(
+                children: [
+                  for (final (value, label, note) in [
+                    ('AsIs', l10n.strategyAsIs, null),
+                    (
+                      'IPIfNonMatch',
+                      l10n.strategyIfNoMatch,
+                      l10n.strategyIfNoMatchNote,
+                    ),
+                    ('IPOnDemand', l10n.strategyOnDemand, null),
+                  ])
+                    RadioListTile<String>(
+                      key: ValueKey('routing-strategy:$value'),
+                      value: value,
+                      dense: true,
+                      contentPadding: EdgeInsets.zero,
+                      visualDensity: VisualDensity.compact,
+                      title: Text(label, style: const TextStyle(fontSize: 14)),
+                      subtitle: note == null ? null : Text(note, style: subtle),
+                    ),
+                ],
+              ),
+            ),
+          ],
         ),
-      _managedSources(),
-    ],
-  );
+        _Section(
+          title: Text(l10n.listFilesTitle),
+          children: [
+            for (final (key, label) in [
+              ('Geositeurl', l10n.listSectionSites),
+              ('Geoipurl', l10n.listSectionNetworks),
+            ])
+              labelled(
+                label,
+                _field(
+                  key,
+                  name: label,
+                  controller: _geofileFields[key],
+                  hint: l10n.listUrl,
+                ),
+              ),
+            ElarniCheckboxTile(
+              contentPadding: EdgeInsets.zero,
+              title: ElarniHelpLabel(
+                l10n.reduceRoutingDataSize,
+                help: l10n.reduceRoutingDataHelp,
+              ),
+              value: _enabled('UseChunkFiles'),
+              onChanged: (value) =>
+                  setState(() => _profile['UseChunkFiles'] = value),
+            ),
+          ],
+        ),
+        _Section(
+          title: ElarniHelpLabel(
+            l10n.downloadedLists,
+            help: l10n.managedDomainListsHelp,
+          ),
+          trailing: TextButton.icon(
+            key: const Key('routing-source-add'),
+            onPressed: _sources.length >= _maxSources
+                ? null
+                : () => setState(
+                    () => _sources.add((
+                      source: _newSource(),
+                      url: TextEditingController(),
+                    )),
+                  ),
+            icon: const Icon(Icons.add, size: 18),
+            label: Text(l10n.addList),
+          ),
+          children: [
+            if (_sources.isEmpty) Text(l10n.downloadedListsNone, style: subtle),
+            for (final (index, row) in _sources.indexed)
+              Padding(
+                // Records have no identity; the row's field has.
+                key: ObjectKey(row.url),
+                padding: EdgeInsets.only(top: index == 0 ? 0 : 12),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
+                    Row(
+                      children: [
+                        Expanded(
+                          child: _field(
+                            'source-url',
+                            name: l10n.listUrl,
+                            fieldKey: ValueKey('routing-source-url:$index'),
+                            controller: row.url,
+                            hint: l10n.listUrl,
+                          ),
+                        ),
+                        const SizedBox(width: 4),
+                        IconButton(
+                          key: ValueKey('routing-source-remove:$index'),
+                          tooltip: l10n.removeList,
+                          iconSize: 16,
+                          onPressed: () => setState(() {
+                            _sources.remove(row);
+                            _removed.add(row.url);
+                          }),
+                          icon: Icon(
+                            CupertinoIcons.xmark,
+                            color: Theme.of(context).colorScheme.outline,
+                          ),
+                        ),
+                      ],
+                    ),
+                    const SizedBox(height: 8),
+                    Wrap(
+                      spacing: 8,
+                      runSpacing: 6,
+                      crossAxisAlignment: WrapCrossAlignment.center,
+                      children: [
+                        Text(l10n.sitesGoTo, style: subtle),
+                        SegmentSwitch<String?>(
+                          keyPrefix: 'routing-source-destination:$index',
+                          segments: [
+                            for (final action in RuleAction.values)
+                              (value: action.name, label: actionName(action)),
+                            (value: 'dns', label: l10n.directDns),
+                          ],
+                          selected: row.source['destination'] as String?,
+                          onSelected: (value) =>
+                              setState(() => row.source['destination'] = value),
+                        ),
+                        SegmentSwitch<String?>(
+                          keyPrefix: 'routing-source-matchMode:$index',
+                          segments: [
+                            (value: 'exact', label: l10n.exactDomains),
+                            (
+                              value: 'subdomains',
+                              label: l10n.includeSubdomains,
+                            ),
+                          ],
+                          selected: row.source['matchMode'] as String?,
+                          onSelected: (value) =>
+                              setState(() => row.source['matchMode'] = value),
+                        ),
+                      ],
+                    ),
+                  ],
+                ),
+              ),
+          ],
+        ),
+      ],
+    );
+  }
 
   @override
   Widget build(BuildContext context) => DefaultTabController(
     length: 3,
     initialIndex: widget.initialSection,
-    child: AlertDialog(
-      title: Text(_profile['Name']?.toString() ?? l10n.routingAndDns),
-      content: SizedBox(
-        width: 620,
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          crossAxisAlignment: CrossAxisAlignment.stretch,
-          children: [
-            TabBar(
-              isScrollable: true,
-              tabAlignment: TabAlignment.start,
-              onTap: (index) => setState(() => _section = index),
-              tabs: [
-                Tab(text: l10n.rulesTab),
-                Tab(text: 'DNS'),
-                Tab(text: l10n.settingsAdvanced),
-              ],
-            ),
-            if (_error != null)
-              Padding(
-                padding: const EdgeInsets.only(top: 12),
-                child: Semantics(
-                  liveRegion: true,
-                  child: Text(
-                    _error!,
-                    style: TextStyle(
-                      color: Theme.of(context).colorScheme.error,
-                    ),
-                  ),
-                ),
-              ),
-            const SizedBox(height: 16),
-            Flexible(
-              child: SingleChildScrollView(
-                key: ValueKey('routing-section:$_section'),
-                child: switch (_section) {
-                  0 => _rules(),
-                  1 => _dns(),
-                  _ => _advanced(),
-                },
-              ),
-            ),
-          ],
-        ),
+    child: ListenableBuilder(
+      // Each edit updates the check and the changes.
+      listenable: Listenable.merge([
+        ..._fields.values,
+        ..._geofileFields.values,
+        for (final row in _sources) row.url,
+        for (final row in _hosts) ...[row.host, row.address],
+      ]),
+      builder: (context, _) => ProfileListsLoader(
+        geofiles: _savedGeofiles,
+        source: widget.geodata,
+        builder: _page,
       ),
-      actions: [
-        TextButton(
-          // Cancel cannot hide a save that is still being applied.
-          onPressed: _saving ? null : () => Navigator.pop(context),
-          child: Text(l10n.cancel),
-        ),
-        FilledButton(
-          onPressed: _saving ? null : _save,
-          child: Text(l10n.validateAndSave),
-        ),
-      ],
     ),
   );
+
+  Widget _page(BuildContext context, ProfileLists lists) {
+    final draft = _compose();
+    final changes = describeChanges(_baseline, draft, lists.counts);
+    // What Save would write, whether or not the change list names it.
+    widget.draft?.dirty = changes.isNotEmpty || !_sameJson(draft, _baseline);
+    final rules = RoutingRules.tryParse(jsonEncode(draft));
+    final side = Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        RuleCheckPanel(
+          key: const Key('routing-check-panel'),
+          rules: rules,
+          lists: lists,
+          source: widget.geodata,
+        ),
+        ChangesPanel(changes: changes, onUndo: _undo),
+      ],
+    );
+    final content = KeyedSubtree(
+      key: ValueKey('routing-section:$_section'),
+      child: switch (_section) {
+        0 => _rules(lists, _overlaps(rules, lists)),
+        1 => _dns(lists, rules),
+        _ => _advanced(),
+      },
+    );
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        LayoutBuilder(
+          builder: (context, constraints) {
+            final title = Semantics(
+              header: true,
+              child: Text(
+                _profile['Name']?.toString() ?? l10n.routingAndDns,
+                style: const TextStyle(
+                  fontSize: 18,
+                  fontWeight: FontWeight.w600,
+                ),
+              ),
+            );
+            final actions = [
+              TextButton(
+                // Cancel cannot hide a save that is still being applied.
+                onPressed: _saving ? null : _cancel,
+                child: Text(l10n.cancel),
+              ),
+              const SizedBox(width: 8),
+              FilledButton(
+                onPressed: _saving ? null : _save,
+                child: Text(l10n.validateAndSave),
+              ),
+            ];
+            // Narrow, the buttons go under the name.
+            if (constraints.maxWidth >= 560) {
+              return Row(
+                children: [
+                  Expanded(child: title),
+                  ...actions,
+                ],
+              );
+            }
+            return Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                title,
+                const SizedBox(height: 6),
+                Wrap(
+                  alignment: WrapAlignment.end,
+                  runSpacing: 6,
+                  children: actions,
+                ),
+              ],
+            );
+          },
+        ),
+        const SizedBox(height: 4),
+        TabBar(
+          isScrollable: true,
+          tabAlignment: TabAlignment.start,
+          onTap: (index) => setState(() => _section = index),
+          tabs: [
+            Tab(text: l10n.rulesTab),
+            Tab(text: SettingsCategory.dns.label),
+            Tab(text: l10n.settingsAdvanced),
+          ],
+        ),
+        if (_error != null)
+          Padding(
+            padding: const EdgeInsets.only(top: 12),
+            child: Semantics(
+              liveRegion: true,
+              child: Text(
+                _error!,
+                style: TextStyle(color: Theme.of(context).colorScheme.error),
+              ),
+            ),
+          ),
+        const SizedBox(height: 12),
+        // The name, Save and the tabs stay in view; the section scrolls, and
+        // beside a wide one the check and the changes scroll on their own.
+        Expanded(
+          child: LayoutBuilder(
+            builder: (context, constraints) => constraints.maxWidth >= 820
+                ? Row(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Expanded(
+                        child: SingleChildScrollView(
+                          padding: const EdgeInsetsDirectional.only(
+                            end: 4,
+                            bottom: 24,
+                          ),
+                          child: content,
+                        ),
+                      ),
+                      const SizedBox(width: 16),
+                      SizedBox(
+                        width: 280,
+                        child: SingleChildScrollView(child: side),
+                      ),
+                    ],
+                  )
+                : SingleChildScrollView(
+                    padding: const EdgeInsets.only(bottom: 24),
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.stretch,
+                      children: [content, const SizedBox(height: 16), side],
+                    ),
+                  ),
+          ),
+        ),
+      ],
+    );
+  }
 }
+
+/// A part of a tab in a box: a title with a note or a control beside it.
+class _Section extends StatelessWidget {
+  const _Section({
+    super.key,
+    required this.children,
+    this.title,
+    this.hint,
+    this.trailing,
+  });
+
+  final Widget? title;
+  final String? hint;
+  final Widget? trailing;
+  final List<Widget> children;
+
+  @override
+  Widget build(BuildContext context) {
+    final scheme = Theme.of(context).colorScheme;
+    return Container(
+      margin: const EdgeInsets.only(bottom: 12),
+      padding: const EdgeInsets.fromLTRB(14, 10, 14, 12),
+      decoration: BoxDecoration(
+        border: Border.all(color: scheme.outlineVariant),
+        borderRadius: BorderRadius.circular(10),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          if (title != null || trailing != null)
+            ConstrainedBox(
+              constraints: const BoxConstraints(minHeight: 32),
+              child: Row(
+                children: [
+                  // A narrow section puts its hint under the title.
+                  Expanded(
+                    child: Wrap(
+                      spacing: 10,
+                      crossAxisAlignment: WrapCrossAlignment.center,
+                      children: [
+                        if (title case final title?)
+                          Semantics(
+                            header: true,
+                            child: DefaultTextStyle.merge(
+                              style: const TextStyle(
+                                fontWeight: FontWeight.w600,
+                                fontSize: 14.5,
+                              ),
+                              child: title,
+                            ),
+                          ),
+                        if (hint != null)
+                          Text(
+                            hint!,
+                            style: TextStyle(
+                              color: scheme.onSurfaceVariant,
+                              fontSize: 12.5,
+                            ),
+                          ),
+                      ],
+                    ),
+                  ),
+                  ?trailing,
+                ],
+              ),
+            ),
+          if (title != null || trailing != null) const SizedBox(height: 6),
+          ...children,
+        ],
+      ),
+    );
+  }
+}
+
+/// Whether [a] and [b] hold the same JSON values, whatever the order of
+/// their keys.
+bool _sameJson(Object? a, Object? b) => switch ((a, b)) {
+  (final Map a, final Map b) =>
+    a.length == b.length &&
+        a.keys.every((key) => b.containsKey(key) && _sameJson(a[key], b[key])),
+  (final List a, final List b) =>
+    a.length == b.length &&
+        Iterable<int>.generate(a.length).every((i) => _sameJson(a[i], b[i])),
+  _ => a == b,
+};

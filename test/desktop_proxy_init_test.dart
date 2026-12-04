@@ -42,15 +42,22 @@ final class _FakeCore implements Process {
   _FakeCore(
     FutureOr<String?> Function(Map request) answer, {
     bool oneShot = false,
+    bool Function(Map request)? closeAfter,
   }) {
     stdin = _Requests((line) async {
-      final reply = await answer(jsonDecode(line) as Map);
+      final decoded = jsonDecode(line) as Map;
+      final reply = await answer(decoded);
       if (reply != null && !_exit.isCompleted)
         _output.add(utf8.encode('$reply\n'));
-      if (oneShot) kill();
+      if (oneShot || (closeAfter?.call(decoded) ?? false)) kill();
     }, kill);
   }
   final _output = StreamController<List<int>>();
+  void emit(Map<String, Object?> event) {
+    if (!_exit.isCompleted) {
+      _output.add(utf8.encode('${jsonEncode(event)}\n'));
+    }
+  }
   final _exit = Completer<int>();
   @override
   late final IOSink stdin;
@@ -929,6 +936,418 @@ void main() {
         proxy.control.shareLinks('local', ['remote']),
         refused('invalid_profile'),
       );
+    },
+  );
+
+  test(
+    'duplicateRoutingProfile returns duplicatedId and assignRoutingProfile(enable: true) is atomic',
+    () async {
+      Map<String, Object?> stored = {
+        'version': 1,
+        'committed': DesktopCatalog.empty()
+          ..['subscriptions'] = [
+            {
+              'id': 'sub-1',
+              'name': 'Provider',
+              'status': 'ready',
+              'format': 'source',
+              'nodes': const <Object?>[],
+            },
+          ]
+          ..['profiles'] = [
+            {
+              'id': 'route-1',
+              'name': 'Disabled route',
+              'source': 'custom',
+              'edited': false,
+              'enabled': false,
+              'geofileStatus': 'ready',
+              'profile': {
+                'Name': 'Disabled route',
+                'RouteOrder': 'block-direct-proxy',
+                'RemoteDNSType': 'DoU',
+                'RemoteDNSIP': '1.1.1.1',
+                'DomesticDNSType': 'DoU',
+                'DomesticDNSIP': '8.8.8.8',
+              },
+              'routeModel': <String, Object?>{},
+            },
+          ],
+      };
+      var rev = 1;
+      final proxy = DesktopProxy(
+        corePath: 'unused-core',
+        domainPath: 'unused-domain',
+        catalogIO: (method, payload) async {
+          if (method == 'loadCatalog') {
+            return {'revision': 'r$rev', 'catalog': jsonDecode(jsonEncode(stored))};
+          }
+          if (method == 'saveCatalog') {
+            stored = jsonDecode(jsonEncode(payload['catalog'])) as Map<String, Object?>;
+            rev++;
+            return {'revision': 'r$rev'};
+          }
+          return {};
+        },
+        platformIO: (_, _) async => {},
+      );
+      addTearDown(proxy.dispose);
+
+      // Public duplicateRoutingProfile response must preserve duplicatedId.
+      final dup = await proxy.control.duplicateRoutingProfile('route-1');
+      expect(dup.duplicatedId, isNotNull);
+      expect(dup.duplicatedId, isNot('route-1'));
+      expect(dup.profiles.map((p) => p.id), contains(dup.duplicatedId));
+
+      // Failing to assign with enable: true must NOT leave the profile enabled.
+      await expectLater(
+        proxy.control.assignRoutingProfile('missing-sub', 'route-1', enable: true),
+        throwsA(isA<PlatformException>()),
+      );
+      final afterFail = await proxy.control.routingProfiles();
+      expect(
+        afterFail.profiles.firstWhere((p) => p.id == 'route-1').enabled,
+        isFalse,
+      );
+      expect(afterFail.assignments, isEmpty);
+
+      // Succeeding with enable: true enables and assigns in one transaction.
+      final assigned = await proxy.control.assignRoutingProfile(
+        'sub-1',
+        'route-1',
+        enable: true,
+      );
+      expect(
+        assigned.profiles.firstWhere((p) => p.id == 'route-1').enabled,
+        isTrue,
+      );
+      expect(assigned.assignments['sub-1'], 'route-1');
+    },
+  );
+
+  test(
+    'reload after core failover resolves host mappings with the started node assets, not the selected backup assets',
+    () async {
+      final probe = await ServerSocket.bind(InternetAddress.loopbackIPv4, 0);
+      final socksPort = probe.port;
+      await probe.close();
+      ServerSocket? socksServer;
+      addTearDown(() async => socksServer?.close());
+      final mappingAssets = <Object?>[];
+      final methods = <String>[];
+      _FakeCore? vpnCore;
+      var committed = <String, Object?>{
+        ...DesktopCatalog.empty(),
+        'selectedNodeId': 'node-a',
+        'settings': {
+          ...DesktopCatalog.empty()['settings']! as Map<String, Object?>,
+          'xrayTunEnabled': true,
+          'httpInboundEnabled': false,
+          'socksPort': socksPort,
+          'perAppMode': 'off',
+        },
+        'profiles': [
+          {
+            'id': 'route-p1',
+            'name': 'Profile P1',
+            'enabled': true,
+            'assetRevision': 'rev-p1',
+            'profile': <String, Object?>{},
+            'routeModel': {
+              'rules': <Object?>[],
+              'dnsServers': ['1.1.1.1'],
+              'staticHosts': <String, Object?>{},
+              'fallbackAction': 'proxy',
+            },
+          },
+          {
+            'id': 'route-p2',
+            'name': 'Profile P2',
+            'enabled': true,
+            'assetRevision': 'rev-p2',
+            'profile': <String, Object?>{},
+            'routeModel': {
+              'rules': <Object?>[],
+              'dnsServers': ['1.1.1.1'],
+              'staticHosts': <String, Object?>{},
+              'fallbackAction': 'proxy',
+            },
+          },
+        ],
+        'assignments': {'sub-a': 'route-p1', 'sub-b': 'route-p2'},
+        'automation': {
+          'schemaVersion': 1,
+          'enabled': true,
+          'policy': 'orderedFallback',
+          'subscriptionID': 'sub-a',
+          'nodeIDs': ['node-a', 'node-b'],
+          'targets': [
+            {
+              'id': 't1',
+              'url': 'http://127.0.0.1/204',
+              'expectedStatus': 204,
+              'expectedBody': '',
+            },
+          ],
+        },
+        'subscriptions': [
+          {
+            'id': 'sub-a',
+            'name': 'Sub A',
+            'status': 'ready',
+            'format': 'source',
+            'nodes': [
+              {
+                'id': 'node-a',
+                'name': 'Server A',
+                'protocol': 'SOCKS',
+                'transport': 'tcp',
+                'security': 'none',
+                'format': 'xrayProfile',
+                'configurationRevision': 'cfg-a',
+                'config': {
+                  'outbounds': [
+                    {
+                      'tag': 'proxy',
+                      'protocol': 'socks',
+                      'settings': {
+                        'servers': [
+                          {'address': 'edge-a.example', 'port': 1080},
+                        ],
+                      },
+                    },
+                  ],
+                  'dns': {
+                    'hosts': {'geosite:p1-only': '192.0.2.10'},
+                  },
+                },
+              },
+            ],
+          },
+          {
+            'id': 'sub-b',
+            'name': 'Sub B',
+            'status': 'ready',
+            'format': 'source',
+            'nodes': [
+              {
+                'id': 'node-b',
+                'name': 'Server B',
+                'protocol': 'SOCKS',
+                'transport': 'tcp',
+                'security': 'none',
+                'format': 'xrayProfile',
+                'configurationRevision': 'cfg-b',
+                'config': {
+                  'outbounds': [
+                    {
+                      'tag': 'proxy',
+                      'protocol': 'socks',
+                      'settings': {
+                        'servers': [
+                          {'address': '127.0.0.1', 'port': 1081},
+                        ],
+                      },
+                    },
+                  ],
+                },
+              },
+            ],
+          },
+        ],
+      };
+
+      final compiledConfig = {
+        'outbounds': [
+          {
+            'tag': 'proxy',
+            'protocol': 'socks',
+            'settings': {
+              'servers': [
+                {'address': 'edge-a.example', 'port': 1080},
+              ],
+            },
+          },
+          {
+            'tag': 'elarni-failover-b',
+            'protocol': 'socks',
+            'settings': {
+              'servers': [
+                {'address': '127.0.0.1', 'port': 1081},
+              ],
+            },
+          },
+        ],
+        'dns': {
+          'hosts': {'geosite:p1-only': '192.0.2.10'},
+        },
+        'routing': {
+          'balancers': [
+            {
+              'tag': 'elarni-failover',
+              'selector': ['elarni-exact:proxy'],
+            },
+          ],
+          'rules': [
+            {
+              'type': 'field',
+              'network': 'tcp,udp',
+              'balancerTag': 'elarni-failover',
+            },
+          ],
+        },
+      };
+
+      var revision = 1;
+      final proxy = DesktopProxy(
+        corePath: 'unused-core',
+        domainPath: 'unused-domain',
+        coreFailover: true,
+        replyTimeout: const Duration(seconds: 2),
+        helperExitGrace: const Duration(milliseconds: 50),
+        catalogIO: (method, payload) async {
+          if (method == 'loadCatalog') {
+            return {
+              'revision': '$revision',
+              'catalog': {'version': 1, 'committed': committed},
+            };
+          }
+          if (method == 'saveCatalog') {
+            committed = catalogMap(
+              (payload['catalog'] as Map)['committed'] as Map,
+            );
+            revision++;
+            return {'revision': '$revision'};
+          }
+          return {'revision': '$revision'};
+        },
+        platformIO: (_, _) async => {},
+        domainIO: (operation, payload) async {
+          if (operation == 'compileTunnel') {
+            return {
+              'configUtf8': jsonEncode(compiledConfig),
+              'failover': {
+                'balancer': 'elarni-failover',
+                'members': [
+                  {'tag': 'proxy'},
+                  {'tag': 'elarni-failover-b', 'candidate': 0},
+                ],
+              },
+            };
+          }
+          if (operation == 'profileEndpoints') {
+            return {
+              'endpoints': [
+                {
+                  'addressPath': '/outbounds/0/settings/servers/0/address',
+                  'host': 'edge-a.example',
+                  'port': 1080,
+                  'physical': true,
+                  'addresses': <String>[],
+                  'domainStrategy': 'AsIs',
+                },
+              ],
+            };
+          }
+          if (operation == 'digests') {
+            final ids = (payload['nodeIds'] as List).cast<String>();
+            final perApp =
+                ((payload['catalog'] as Map)['settings'] as Map)['perAppMode'];
+            return {for (final id in ids) id: '$id-$perApp'};
+          }
+          if (operation == 'prepareConfig') {
+            return {'config': payload['config']};
+          }
+          throw StateError('unexpected domain op: $operation');
+        },
+        startProcess: (_) async {
+          late final _FakeCore core;
+          core = _FakeCore(
+            (request) async {
+              final method = request['method'] as String;
+              final payload = request['payload'] as Map? ?? const {};
+              methods.add(method);
+              if (method == 'profileHostMappings') {
+                mappingAssets.add(payload['assetRevision']);
+                // P1 has geosite:p1-only; P2 lacks it and would fail the mapping.
+                if (payload['assetRevision'] != 'rev-p1') {
+                  return jsonEncode({
+                    'success': false,
+                    'error': 'missing_geosite_p1',
+                  });
+                }
+                return jsonEncode({
+                  'success': true,
+                  'data': {
+                    'edge-a.example': {
+                      'addresses': ['192.0.2.10'],
+                    },
+                  },
+                });
+              }
+              if (method == 'runVPN') {
+                vpnCore = core;
+                socksServer ??= await ServerSocket.bind(
+                  InternetAddress.loopbackIPv4,
+                  socksPort,
+                );
+                return jsonEncode({'success': true, 'data': {}});
+              }
+              if (method == 'reloadVPN') {
+                return jsonEncode({'success': true, 'data': {}});
+              }
+              if (method == 'stopVPN') {
+                await socksServer?.close();
+                socksServer = null;
+                return jsonEncode({'success': true, 'data': {}});
+              }
+              return jsonEncode({'success': true, 'data': {}});
+            },
+            closeAfter: (request) => !{
+              'runVPN',
+              'reloadVPN',
+              'stopVPN',
+            }.contains(request['method']),
+          );
+          return core;
+        },
+      );
+      addTearDown(proxy.dispose);
+
+      // 1. Connect on node-a (P1 -> rev-p1).
+      await proxy.request('connect');
+      expect(mappingAssets, ['rev-p1']);
+      expect(vpnCore, isNotNull);
+
+      // 2. Core fails over to backup node-b (P2 -> rev-p2); selection follows to node-b.
+      vpnCore!.emit({
+        'event': 'failover',
+        'data': {
+          'seq': 1,
+          'active': 'elarni-failover-b',
+          'switches': 1,
+          'exhausted': false,
+          'members': [
+            {'tag': 'proxy', 'state': 'failed', 'reason': 'dial'},
+            {'tag': 'elarni-failover-b', 'state': 'active'},
+          ],
+        },
+      });
+      await pumpEventQueue();
+      expect(committed['selectedNodeId'], 'node-b');
+
+      // 3. Per-app rule edit reloads the tunnel: must resolve node-a's host mappings
+      // with node-a's assets (rev-p1), NOT node-b's (rev-p2), and call reloadVPN (not runVPN).
+      mappingAssets.clear();
+      methods.clear();
+      await proxy.control.updateTunnelSettings(
+        TunnelSettings.fromMap(
+          catalogMap(committed['settings']! as Map),
+        ).copyWith(perAppMode: 'bypass', perAppProcesses: ['app.exe']),
+      );
+      expect(mappingAssets, ['rev-p1']);
+      expect(methods, contains('reloadVPN'));
+      expect(methods, isNot(contains('runVPN')));
     },
   );
 }

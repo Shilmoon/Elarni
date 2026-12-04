@@ -333,6 +333,59 @@ fn wait_in_thread(bridge: *mut ElarniPacketBridge) -> JoinHandle<(ElarniPacketSt
     })
 }
 
+fn started_boxed_bridge(port: u16) -> Box<ElarniPacketBridge> {
+    let bridge = create_bridge(
+        ArgProxy {
+            addr: ([127, 0, 0, 1], port).into(),
+            credentials: None,
+        },
+        1500,
+        4,
+        4,
+        8,
+        1500,
+        UDP_TIMEOUT_SECONDS,
+    )
+    .expect("bridge creation failed");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while bridge_state(&bridge) == ElarniPacketState::Starting && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(1));
+    }
+    bridge
+}
+
+// A worker that ends on its own (here: cancelled without a stop call) must wake an idle reader at
+// once; otherwise the reader sleeps through its whole timeout and the exit goes unnoticed.
+#[test]
+fn worker_exit_wakes_an_idle_reader_without_a_stop_call() {
+    let bridge = started_boxed_bridge(10809);
+    let (sleeping, waiter_sleeping) = std::sync::mpsc::channel();
+    let (status, waited) = thread::scope(|scope| {
+        let waiting = scope.spawn(|| {
+            let started = Instant::now();
+            let status = wait_for_output(&bridge, Duration::from_secs(10), || {
+                let _ = sleeping.send(());
+            });
+            (status, started.elapsed())
+        });
+        // The waiter signals once it found nothing on a running bridge, with the output lock held,
+        // and lets go of the lock only inside the condvar wait. The worker's wake takes that lock
+        // first, so it comes after the waiter sleeps: only the wake, not a late look at the state,
+        // ends the wait.
+        waiter_sleeping
+            .recv_timeout(Duration::from_secs(5))
+            .expect("the reader never went to sleep on the running bridge");
+        bridge.cancellation.cancel();
+        waiting.join().unwrap()
+    });
+    let _ = stop_bridge(&bridge);
+    assert_eq!(status, ElarniPacketStatus::Stopped);
+    assert!(
+        waited < Duration::from_secs(5),
+        "reader slept through worker exit"
+    );
+}
+
 // A caller waiting for output sleeps until the stack has a packet for it, instead of polling
 // receive, and a stop wakes it.
 #[test]
@@ -1045,6 +1098,822 @@ fn large_udp_relay_replies_arrive_whole() {
             reply.len()
         );
     }
+}
+
+/// What the fake SOCKS5 server of the UDP association tests saw.
+#[derive(Debug)]
+enum SocksEvent {
+    /// Control connection `id` (numbered from 0 in accept order) asked for `command` (1 CONNECT,
+    /// 3 UDP ASSOCIATE) at `target`.
+    Request {
+        id: usize,
+        command: u8,
+        target: String,
+    },
+    Datagram(Relayed),
+    /// Control connection `id` ended: the bridge closed it, or the test did.
+    ControlEnded {
+        id: usize,
+        at: Instant,
+    },
+}
+
+/// A datagram the relay of association `id` received from the bridge's `client` socket, for the
+/// `destination` its SOCKS header names.
+#[derive(Clone, Debug)]
+struct Relayed {
+    id: usize,
+    client: std::net::SocketAddr,
+    destination: String,
+    payload: String,
+}
+
+struct FakeControl {
+    control: std::net::TcpStream,
+    relay: Option<std::net::UdpSocket>,
+}
+
+struct FakeSocksState {
+    events: std::sync::mpsc::Sender<SocksEvent>,
+    connections: Mutex<Vec<FakeControl>>,
+    stop: std::sync::atomic::AtomicBool,
+}
+
+impl FakeSocksState {
+    // A test that failed while holding the lock leaves it poisoned; the server goes on.
+    fn connections(&self) -> std::sync::MutexGuard<'_, Vec<FakeControl>> {
+        self.connections
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+}
+
+/// A SOCKS5 server on loopback that answers CONNECT and UDP ASSOCIATE, each association with a
+/// relay socket of its own, and reports what it sees. The test sends replies from a relay and
+/// closes control connections through it.
+struct FakeSocks {
+    port: u16,
+    events: std::sync::mpsc::Receiver<SocksEvent>,
+    state: Arc<FakeSocksState>,
+}
+
+impl FakeSocks {
+    fn start() -> Self {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (events, receiver) = std::sync::mpsc::channel();
+        let state = Arc::new(FakeSocksState {
+            events,
+            connections: Mutex::default(),
+            stop: Default::default(),
+        });
+        let shared = state.clone();
+        thread::spawn(move || {
+            while !shared.stop.load(Ordering::SeqCst) {
+                let Ok((control, _)) = listener.accept() else {
+                    thread::sleep(Duration::from_millis(2));
+                    continue;
+                };
+                let Ok(copy) = control.try_clone() else {
+                    continue;
+                };
+                let id = {
+                    let mut connections = shared.connections();
+                    connections.push(FakeControl {
+                        control: copy,
+                        relay: None,
+                    });
+                    connections.len() - 1
+                };
+                let shared = shared.clone();
+                thread::spawn(move || {
+                    let _ = serve_socks_control(id, control, &shared);
+                    let at = Instant::now();
+                    let _ = shared.events.send(SocksEvent::ControlEnded { id, at });
+                });
+            }
+        });
+        FakeSocks {
+            port,
+            events: receiver,
+            state,
+        }
+    }
+
+    /// Collects events until `done` holds for them or `limit` passes.
+    fn events_until(
+        &self,
+        limit: Duration,
+        done: impl Fn(&[SocksEvent]) -> bool,
+    ) -> Vec<SocksEvent> {
+        let deadline = Instant::now() + limit;
+        let mut events = Vec::new();
+        while !done(&events) {
+            let left = deadline.saturating_duration_since(Instant::now());
+            match self.events.recv_timeout(left) {
+                Ok(event) => events.push(event),
+                Err(_) => break,
+            }
+        }
+        events
+    }
+
+    /// The events reported so far and not yet collected.
+    fn drain(&self) -> Vec<SocksEvent> {
+        self.events.try_iter().collect()
+    }
+
+    /// Sends `payload` from the relay of association `id` to `client`, naming `sender` as the host
+    /// that sent it.
+    fn reply(&self, id: usize, client: std::net::SocketAddr, sender: &str, payload: &[u8]) {
+        let datagram = [socks_udp_header(sender), payload.to_vec()].concat();
+        self.send_raw(id, client, &datagram);
+    }
+
+    /// Sends `datagram` as it is, without adding a SOCKS UDP header, from the relay of association
+    /// `id` to `client`.
+    fn send_raw(&self, id: usize, client: std::net::SocketAddr, datagram: &[u8]) {
+        let relay = self.state.connections().get(id).and_then(|connection| {
+            let relay = connection.relay.as_ref()?;
+            relay.try_clone().ok()
+        });
+        let relay = relay.unwrap_or_else(|| panic!("control connection {id} has no relay"));
+        relay.send_to(datagram, client).unwrap();
+    }
+
+    /// Closes control connection `id` from the server's side, as a proxy that ends the association.
+    fn close(&self, id: usize) {
+        if let Some(connection) = self.state.connections().get(id) {
+            let _ = connection.control.shutdown(std::net::Shutdown::Both);
+        }
+    }
+}
+
+impl Drop for FakeSocks {
+    fn drop(&mut self) {
+        self.state.stop.store(true, Ordering::SeqCst);
+        for connection in self.state.connections().iter() {
+            let _ = connection.control.shutdown(std::net::Shutdown::Both);
+        }
+    }
+}
+
+// Answers one control connection: the greeting, then CONNECT or UDP ASSOCIATE. It lasts until
+// either side closes it.
+fn serve_socks_control(
+    id: usize,
+    mut control: std::net::TcpStream,
+    state: &Arc<FakeSocksState>,
+) -> std::io::Result<()> {
+    use std::io::{Read, Write};
+    control.set_nonblocking(false)?;
+    let mut greeting = [0; 2];
+    control.read_exact(&mut greeting)?;
+    control.read_exact(&mut vec![0; usize::from(greeting[1])])?;
+    control.write_all(&[5, 0])?;
+    // The version, the command, a reserved byte, the address type and the address's first byte.
+    let mut request = [0; 5];
+    control.read_exact(&mut request)?;
+    let rest = match request[3] {
+        1 => 5,
+        4 => 17,
+        3 => usize::from(request[4]) + 2,
+        _ => return Err(ErrorKind::InvalidData.into()),
+    };
+    let mut address = request[3..].to_vec();
+    address.resize(2 + rest, 0);
+    control.read_exact(&mut address[2..])?;
+    let target = socks_address(&address)
+        .map(|(target, _)| target)
+        .unwrap_or_default();
+    let command = request[1];
+    let reply = if command == 3 {
+        let relay = std::net::UdpSocket::bind("127.0.0.1:0")?;
+        relay.set_read_timeout(Some(Duration::from_millis(50)))?;
+        let port = relay.local_addr()?.port().to_be_bytes();
+        state.connections()[id].relay = Some(relay.try_clone()?);
+        let state = state.clone();
+        thread::spawn(move || relay_datagrams(id, &relay, &state));
+        [5, 0, 0, 1, 127, 0, 0, 1, port[0], port[1]]
+    } else {
+        [5, 0, 0, 1, 0, 0, 0, 0, 0, 0]
+    };
+    let _ = state.events.send(SocksEvent::Request {
+        id,
+        command,
+        target,
+    });
+    control.write_all(&reply)?;
+    std::io::copy(&mut control, &mut std::io::sink())?;
+    Ok(())
+}
+
+// Reports each datagram the relay of association `id` receives.
+fn relay_datagrams(id: usize, relay: &std::net::UdpSocket, state: &FakeSocksState) {
+    let mut datagram = vec![0; 65_535];
+    while !state.stop.load(Ordering::SeqCst) {
+        let (size, client) = match relay.recv_from(&mut datagram) {
+            Ok(received) => received,
+            // The read timeout, or (Windows) the report that an earlier send found no socket.
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    ErrorKind::WouldBlock | ErrorKind::TimedOut | ErrorKind::ConnectionReset
+                ) =>
+            {
+                continue;
+            }
+            Err(_) => return,
+        };
+        // Two reserved bytes and the fragment number, then the destination.
+        let Some((destination, length)) = datagram.get(3..size).and_then(socks_address) else {
+            continue;
+        };
+        let payload = String::from_utf8_lossy(&datagram[3 + length..size]).into_owned();
+        let _ = state.events.send(SocksEvent::Datagram(Relayed {
+            id,
+            client,
+            destination,
+            payload,
+        }));
+    }
+}
+
+// The address a SOCKS5 request or UDP header names in `bytes`, which start with its type, and the
+// number of bytes it takes.
+fn socks_address(bytes: &[u8]) -> Option<(String, usize)> {
+    let (host, length) = match *bytes.first()? {
+        1 => {
+            let octets: [u8; 4] = bytes.get(1..5)?.try_into().ok()?;
+            (std::net::Ipv4Addr::from(octets).to_string(), 5)
+        }
+        4 => {
+            let octets: [u8; 16] = bytes.get(1..17)?.try_into().ok()?;
+            (format!("[{}]", std::net::Ipv6Addr::from(octets)), 17)
+        }
+        3 => {
+            let end = 2 + usize::from(*bytes.get(1)?);
+            (
+                String::from_utf8_lossy(bytes.get(2..end)?).into_owned(),
+                end,
+            )
+        }
+        _ => return None,
+    };
+    let port = u16::from_be_bytes(bytes.get(length..length + 2)?.try_into().ok()?);
+    Some((format!("{host}:{port}"), length + 2))
+}
+
+// The SOCKS5 UDP header of a relayed datagram whose sender is `address`: an IP socket address, or a
+// domain and a port.
+fn socks_udp_header(address: &str) -> Vec<u8> {
+    let mut header = vec![0, 0, 0];
+    match address.parse::<std::net::SocketAddr>() {
+        Ok(std::net::SocketAddr::V4(sender)) => {
+            header.push(1);
+            header.extend_from_slice(&sender.ip().octets());
+            header.extend_from_slice(&sender.port().to_be_bytes());
+        }
+        Ok(std::net::SocketAddr::V6(sender)) => {
+            header.push(4);
+            header.extend_from_slice(&sender.ip().octets());
+            header.extend_from_slice(&sender.port().to_be_bytes());
+        }
+        Err(_) => {
+            let (host, port) = address.rsplit_once(':').unwrap();
+            header.extend_from_slice(&[3, host.len() as u8]);
+            header.extend_from_slice(host.as_bytes());
+            header.extend_from_slice(&port.parse::<u16>().unwrap().to_be_bytes());
+        }
+    }
+    header
+}
+
+// The UDP ASSOCIATE requests among `events`, by control connection.
+fn associations(events: &[SocksEvent]) -> Vec<usize> {
+    requests(events)
+        .into_iter()
+        .filter(|(_, command, _)| *command == 3)
+        .map(|(id, _, _)| id)
+        .collect()
+}
+
+// Every request among `events`: its control connection, command and target.
+fn requests(events: &[SocksEvent]) -> Vec<(usize, u8, String)> {
+    events
+        .iter()
+        .filter_map(|event| match event {
+            SocksEvent::Request {
+                id,
+                command,
+                target,
+            } => Some((*id, *command, target.clone())),
+            _ => None,
+        })
+        .collect()
+}
+
+fn datagrams(events: &[SocksEvent]) -> Vec<Relayed> {
+    events
+        .iter()
+        .filter_map(|event| match event {
+            SocksEvent::Datagram(relayed) => Some(relayed.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+// The relayed datagrams among `events` as "#association to destination: payload".
+fn relayed(events: &[SocksEvent]) -> Vec<String> {
+    datagrams(events)
+        .iter()
+        .map(|relayed| {
+            let Relayed {
+                id,
+                destination,
+                payload,
+                ..
+            } = relayed;
+            format!("#{id} to {destination}: {payload}")
+        })
+        .collect()
+}
+
+// When control connection `id` ended, if it did among `events`.
+fn control_ended(events: &[SocksEvent], id: usize) -> Option<Instant> {
+    events.iter().find_map(|event| match event {
+        SocksEvent::ControlEnded { id: ended, at } if *ended == id => Some(*at),
+        _ => None,
+    })
+}
+
+// A running bridge to the SOCKS server at `port` whose UDP flows end after `udp_timeout` seconds
+// without a datagram.
+fn udp_bridge(port: u16, udp_timeout: u64) -> *mut ElarniPacketBridge {
+    let bridge = elarni_packet_bridge_new_with_udp_timeout(port, 1500, 4, 8, 64, 1500, udp_timeout);
+    assert!(!bridge.is_null());
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while unsafe { elarni_packet_bridge_state(bridge) } == ElarniPacketState::Starting
+        && Instant::now() < deadline
+    {
+        thread::sleep(Duration::from_millis(1));
+    }
+    bridge
+}
+
+// Hands the stack one datagram from the app socket 10.0.0.2:`source_port` to `destination`.
+fn send_from_app(
+    bridge: *mut ElarniPacketBridge,
+    source_port: u16,
+    destination: &str,
+    payload: &[u8],
+) {
+    let destination: std::net::SocketAddrV4 = destination.parse().unwrap();
+    let datagram = udp_datagram_with(
+        [10, 0, 0, 2],
+        destination.ip().octets(),
+        source_port,
+        destination.port(),
+        payload,
+    );
+    let status = unsafe { elarni_packet_bridge_submit(bridge, datagram.as_ptr(), datagram.len()) };
+    assert_eq!(status, ElarniPacketStatus::Ok);
+}
+
+fn active_udp_sessions(bridge: *mut ElarniPacketBridge) -> u64 {
+    let mut counters = ElarniPacketCounters::default();
+    unsafe { elarni_packet_bridge_counters(bridge, &mut counters) };
+    counters.active_udp_sessions
+}
+
+fn sleep_until(instant: Instant) {
+    thread::sleep(instant.saturating_duration_since(Instant::now()));
+}
+
+// Waits for one unfragmented IPv4 UDP datagram from the stack: its source, destination and payload.
+fn receive_udp_reply(
+    bridge: *mut ElarniPacketBridge,
+    timeout: Duration,
+) -> Option<(std::net::SocketAddrV4, std::net::SocketAddrV4, Vec<u8>)> {
+    let deadline = Instant::now() + timeout;
+    let mut packet = vec![0; 1500];
+    while Instant::now() < deadline {
+        let mut written = 0;
+        let status = unsafe {
+            elarni_packet_bridge_receive(bridge, packet.as_mut_ptr(), packet.len(), &mut written)
+        };
+        if status != ElarniPacketStatus::Ok || packet[9] != 17 {
+            thread::sleep(Duration::from_millis(1));
+            continue;
+        }
+        let header = usize::from(packet[0] & 15) * 4;
+        let address = |at: usize| {
+            std::net::Ipv4Addr::new(packet[at], packet[at + 1], packet[at + 2], packet[at + 3])
+        };
+        let port = |at: usize| u16::from_be_bytes([packet[at], packet[at + 1]]);
+        let source = std::net::SocketAddrV4::new(address(12), port(header));
+        let destination = std::net::SocketAddrV4::new(address(16), port(header + 2));
+        return Some((source, destination, packet[header + 8..written].to_vec()));
+    }
+    None
+}
+
+// The next `count` UDP datagrams the stack hands the app, as "source -> destination: payload".
+fn app_datagrams(bridge: *mut ElarniPacketBridge, count: usize, timeout: Duration) -> Vec<String> {
+    let deadline = Instant::now() + timeout;
+    let mut seen = Vec::new();
+    while seen.len() < count {
+        let left = deadline.saturating_duration_since(Instant::now());
+        let Some((source, destination, payload)) = receive_udp_reply(bridge, left) else {
+            break;
+        };
+        let payload = String::from_utf8_lossy(&payload);
+        seen.push(format!("{source} -> {destination}: {payload}"));
+    }
+    seen
+}
+
+// Each destination of an app socket had its own SOCKS association, so its own outbound socket and
+// public port: a peer that answered the port a STUN server had reported reached nobody, and calls
+// and games could not connect peer to peer. An app socket now has one association for every
+// destination, another socket one of its own; each destination still counts as a UDP session.
+#[test]
+fn an_app_socket_shares_one_udp_association_across_destinations() {
+    let socks = FakeSocks::start();
+    let bridge = udp_bridge(socks.port, 30);
+    send_from_app(bridge, 40_000, "192.0.2.10:39001", b"to A");
+    send_from_app(bridge, 40_000, "192.0.2.20:5000", b"to B");
+    let mut first = socks.events_until(Duration::from_secs(5), |events| {
+        datagrams(events).len() == 2
+    });
+    // A second association for the socket would show up right after.
+    thread::sleep(Duration::from_millis(200));
+    first.extend(socks.drain());
+    let sessions = active_udp_sessions(bridge);
+    send_from_app(bridge, 40_001, "192.0.2.10:39001", b"from another socket");
+    let second = socks.events_until(Duration::from_secs(5), |events| {
+        !datagrams(events).is_empty()
+    });
+    unsafe { elarni_packet_bridge_free(bridge) };
+
+    assert_eq!(associations(&first), [0], "one app socket: {first:?}");
+    let mut seen = relayed(&first);
+    seen.sort();
+    assert_eq!(
+        seen,
+        [
+            "#0 to 192.0.2.10:39001: to A",
+            "#0 to 192.0.2.20:5000: to B"
+        ]
+    );
+    let clients: Vec<_> = datagrams(&first)
+        .iter()
+        .map(|relayed| relayed.client)
+        .collect();
+    assert_eq!(
+        clients[0], clients[1],
+        "the destinations left from different sockets"
+    );
+    assert_eq!(sessions, 2, "the UDP sessions of two destinations");
+    assert_eq!(associations(&second), [1], "another app socket: {second:?}");
+    assert_eq!(
+        relayed(&second),
+        ["#1 to 192.0.2.10:39001: from another socket"]
+    );
+    assert_ne!(
+        datagrams(&second)[0].client,
+        clients[0],
+        "two app sockets shared one relay client"
+    );
+}
+
+// The relay of an app socket's association hands over what any host sent to the socket's public
+// port and names that host, and the app sees each datagram from it: a peer that answers the address
+// a STUN server reported is not the STUN server.
+#[test]
+fn replies_on_an_app_sockets_association_come_from_the_host_the_relay_names() {
+    let socks = FakeSocks::start();
+    let bridge = udp_bridge(socks.port, 30);
+    send_from_app(bridge, 40_000, "192.0.2.10:39001", b"to A");
+    send_from_app(bridge, 40_000, "192.0.2.20:5000", b"to B");
+    let events = socks.events_until(Duration::from_secs(5), |events| {
+        datagrams(events).len() == 2
+    });
+    let shared = match datagrams(&events).as_slice() {
+        [a, b] if (a.id, a.client) == (b.id, b.client) => Some((a.id, a.client)),
+        _ => None,
+    };
+    let seen = shared.map(|(id, client)| {
+        socks.reply(id, client, "192.0.2.20:5000", b"from B");
+        socks.reply(id, client, "203.0.113.9:6000", b"from a host never sent to");
+        app_datagrams(bridge, 2, Duration::from_secs(5))
+    });
+    unsafe { elarni_packet_bridge_free(bridge) };
+
+    let seen = seen.unwrap_or_else(|| panic!("the destinations shared no association: {events:?}"));
+    assert_eq!(
+        seen,
+        [
+            "192.0.2.20:5000 -> 10.0.0.2:40000: from B",
+            "203.0.113.9:6000 -> 10.0.0.2:40000: from a host never sent to",
+        ]
+    );
+}
+
+// A relay's reply names the host that sent it, and the app gets the datagram from that host. A name
+// that cannot be the source of a packet to the socket (a domain, zeros, port 0, the other address
+// family) drops the datagram: delivered as coming from the address the app had sent to, it let
+// anyone pass as the app's server. The core names a FakeDNS host by the address the app knows, so a
+// reply for a FakeDNS destination comes from whatever usable sender the relay names. A datagram that
+// is no SOCKS UDP packet is dropped alone: the association carries every destination of the socket,
+// and ending it for one bad datagram cut them all off.
+#[test]
+fn udp_replies_come_from_the_sender_the_relay_reports() {
+    let socks = FakeSocks::start();
+    let bridge = udp_bridge(socks.port, 30);
+    send_from_app(bridge, 40_000, "198.18.5.5:39001", b"to a FakeDNS address");
+    let events = socks.events_until(Duration::from_secs(5), |events| {
+        !datagrams(events).is_empty()
+    });
+    let seen = datagrams(&events).first().map(|relayed| {
+        // Reserved bytes set, a header cut short, an unknown address type, nothing.
+        let invalid: [&[u8]; 4] = [
+            b"no SOCKS header",
+            &[0, 0, 0, 1, 192, 0],
+            &[0, 0, 0, 9, 1, 2, 3],
+            &[],
+        ];
+        for datagram in invalid {
+            socks.send_raw(relayed.id, relayed.client, datagram);
+        }
+        for (sender, payload) in [
+            ("example.com:5000", "named by a domain"),
+            ("0.0.0.0:5000", "from zeros"),
+            ("192.0.2.77:0", "from port 0"),
+            ("[2001:db8::77]:5000", "from IPv6"),
+            ("[::ffff:192.0.2.77]:5000", "from an IPv4-mapped address"),
+            ("198.18.5.5:39001", "from the FakeDNS address"),
+            ("192.0.2.10:39001", "from the host behind it"),
+        ] {
+            socks.reply(relayed.id, relayed.client, sender, payload.as_bytes());
+        }
+        let replies = app_datagrams(bridge, 3, Duration::from_secs(5));
+        send_from_app(bridge, 40_000, "198.18.5.5:39001", b"after the replies");
+        (relayed.id, replies)
+    });
+    let later = socks.events_until(Duration::from_secs(5), |events| {
+        !datagrams(events).is_empty()
+    });
+    unsafe { elarni_packet_bridge_free(bridge) };
+
+    let (id, seen) = seen.unwrap_or_else(|| panic!("the datagram was not relayed: {events:?}"));
+    assert_eq!(
+        seen,
+        [
+            "192.0.2.77:5000 -> 10.0.0.2:40000: from an IPv4-mapped address",
+            "198.18.5.5:39001 -> 10.0.0.2:40000: from the FakeDNS address",
+            "192.0.2.10:39001 -> 10.0.0.2:40000: from the host behind it",
+        ]
+    );
+    assert_eq!(
+        relayed(&later),
+        [format!("#{id} to 198.18.5.5:39001: after the replies")],
+        "{later:?}"
+    );
+}
+
+// DNS keeps its own path: a query from a socket that also sends elsewhere goes over TCP to the DNS
+// server as before, not into the socket's association.
+#[test]
+fn dns_from_an_app_socket_stays_off_its_udp_association() {
+    let socks = FakeSocks::start();
+    let bridge = udp_bridge(socks.port, 30);
+    send_from_app(bridge, 40_000, "192.0.2.10:39001", b"to A");
+    let first = socks.events_until(Duration::from_secs(5), |events| {
+        !datagrams(events).is_empty()
+    });
+    send_from_app(bridge, 40_000, "192.0.2.53:53", &dns_message(7, 0x0100));
+    let mut dns = socks.events_until(Duration::from_secs(5), |events| {
+        !requests(events).is_empty()
+    });
+    // A query sent into the association would reach its relay right after.
+    thread::sleep(Duration::from_millis(200));
+    dns.extend(socks.drain());
+    unsafe { elarni_packet_bridge_free(bridge) };
+
+    assert_eq!(associations(&first), [0], "{first:?}");
+    assert_eq!(relayed(&first), ["#0 to 192.0.2.10:39001: to A"]);
+    assert_eq!(
+        requests(&dns),
+        [(1, 1, "192.0.2.53:53".to_owned())],
+        "the DNS query's connection: {dns:?}"
+    );
+    assert!(
+        datagrams(&dns).is_empty(),
+        "the DNS query went into the socket's association: {dns:?}"
+    );
+}
+
+// An app socket's association ends once no datagram passed either way for the UDP timeout (2 s
+// here). What the app sends keeps it, and so do replies alone, for longer than the timeout: a call
+// or game that only receives for a while keeps its public port.
+#[test]
+fn a_udp_association_ends_once_no_datagram_passed_for_the_timeout() {
+    let socks = FakeSocks::start();
+    let bridge = udp_bridge(socks.port, 2);
+    send_from_app(bridge, 40_000, "192.0.2.10:39001", b"first");
+    let mut events = socks.events_until(Duration::from_secs(5), |events| {
+        !datagrams(events).is_empty()
+    });
+    let mut last = None;
+    if let Some(Relayed { id, client, .. }) = datagrams(&events).first().cloned() {
+        let started = Instant::now();
+        let step = |count: u32| started + Duration::from_millis(300) * count;
+        // The app sends every 300 ms for 1.5 s and nothing comes back,
+        for count in 1..=5 {
+            sleep_until(step(count));
+            let payload = format!("send {count}");
+            send_from_app(bridge, 40_000, "192.0.2.10:39001", payload.as_bytes());
+        }
+        // then only the relay sends, every 300 ms for 3 s.
+        for count in 6..=15 {
+            sleep_until(step(count));
+            let payload = format!("reply {count}");
+            socks.reply(id, client, "192.0.2.10:39001", payload.as_bytes());
+        }
+        last = Some(Instant::now());
+        events.extend(socks.events_until(Duration::from_secs(8), |batch| {
+            control_ended(batch, id).is_some()
+        }));
+        events.extend(socks.drain());
+    }
+    let replies = app_datagrams(bridge, 10, Duration::from_secs(2));
+    unsafe { elarni_packet_bridge_free(bridge) };
+
+    let last = last.unwrap_or_else(|| panic!("the first datagram was not relayed: {events:?}"));
+    assert_eq!(
+        associations(&events),
+        [0],
+        "a pause ended the association: {events:?}"
+    );
+    assert_eq!(
+        datagrams(&events).len(),
+        6,
+        "the app's datagrams: {events:?}"
+    );
+    let ended = control_ended(&events, 0).expect("the association outlived the UDP timeout");
+    assert!(
+        ended > last,
+        "the association ended while the relay still sent"
+    );
+    let idle = ended - last;
+    assert!(
+        idle >= Duration::from_millis(1800) && idle < Duration::from_secs(5),
+        "the association ended {idle:?} after the last datagram"
+    );
+    let expected: Vec<_> = (6..=15)
+        .map(|count| format!("192.0.2.10:39001 -> 10.0.0.2:40000: reply {count}"))
+        .collect();
+    assert_eq!(replies, expected);
+}
+
+// When the proxy ends an association (the core restarted or dropped it), the socket's streams end
+// with it, and the socket's next datagram opens a new association instead of going nowhere.
+#[test]
+fn the_next_datagram_replaces_an_association_the_proxy_ended() {
+    let socks = FakeSocks::start();
+    let bridge = udp_bridge(socks.port, 30);
+    send_from_app(bridge, 40_000, "192.0.2.10:39001", b"first");
+    let first = socks.events_until(Duration::from_secs(5), |events| {
+        !datagrams(events).is_empty()
+    });
+    socks.close(0);
+    // Long before the 30 s UDP timeout.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while active_udp_sessions(bridge) > 0 && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(5));
+    }
+    let streams_ended = active_udp_sessions(bridge) == 0;
+    send_from_app(bridge, 40_000, "192.0.2.10:39001", b"second");
+    let second = socks.events_until(Duration::from_secs(5), |events| {
+        !datagrams(events).is_empty()
+    });
+    unsafe { elarni_packet_bridge_free(bridge) };
+
+    assert_eq!(
+        relayed(&first),
+        ["#0 to 192.0.2.10:39001: first"],
+        "{first:?}"
+    );
+    assert!(
+        streams_ended,
+        "the socket's stream outlived its association"
+    );
+    assert_eq!(associations(&second), [1], "{second:?}");
+    assert_eq!(relayed(&second), ["#1 to 192.0.2.10:39001: second"]);
+}
+
+// A receive-only socket whose outgoing stream timed out still holds an open SOCKS association;
+// it must stay counted against `udp_max_sessions` until the association itself ends, so new
+// sockets cannot pile up unbounded associations past the cap.
+#[test]
+fn a_receive_only_udp_association_stays_counted_against_the_session_cap() {
+    let socks = FakeSocks::start();
+    // udp_max_sessions = 1, udp_timeout = 1 s
+    let bridge = elarni_packet_bridge_new_with_udp_timeout(socks.port, 1500, 4, 1, 64, 1500, 1);
+    assert!(!bridge.is_null());
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while unsafe { elarni_packet_bridge_state(bridge) } == ElarniPacketState::Starting
+        && Instant::now() < deadline
+    {
+        thread::sleep(Duration::from_millis(1));
+    }
+
+    send_from_app(bridge, 40_000, "192.0.2.10:39001", b"subscribe");
+    let events = socks.events_until(Duration::from_secs(5), |events| {
+        !datagrams(events).is_empty()
+    });
+    let Relayed { id, client, .. } = datagrams(&events)
+        .first()
+        .cloned()
+        .expect("initial datagram was not relayed");
+
+    // Keep sending replies for > udp_timeout (1 s) with no outgoing datagrams so the stream times
+    // out while the association remains alive.
+    let started = Instant::now();
+    for step in 1..=8 {
+        sleep_until(started + Duration::from_millis(200) * step);
+        socks.reply(id, client, "192.0.2.10:39001", b"push");
+    }
+
+    // Stream 1 has expired (> 1 s without uplink), yet the association is still alive and counted.
+    let active_while_receiving = active_udp_sessions(bridge);
+
+    // A second socket must be refused while socket 1's receive-only association is alive.
+    send_from_app(bridge, 40_001, "192.0.2.20:5000", b"second-socket");
+    let mut counters = ElarniPacketCounters::default();
+    let refuse_deadline = Instant::now() + Duration::from_secs(2);
+    while counters.dropped_udp_sessions == 0 && Instant::now() < refuse_deadline {
+        thread::sleep(Duration::from_millis(5));
+        unsafe { elarni_packet_bridge_counters(bridge, &mut counters) };
+    }
+    let dropped_second = counters.dropped_udp_sessions;
+
+    // Once replies stop, the association expires after udp_timeout and releases the session slot.
+    let _ = socks.events_until(Duration::from_secs(5), |batch| {
+        control_ended(batch, id).is_some()
+    });
+    let release_deadline = Instant::now() + Duration::from_secs(2);
+    while active_udp_sessions(bridge) > 0 && Instant::now() < release_deadline {
+        thread::sleep(Duration::from_millis(5));
+    }
+    let active_after_end = active_udp_sessions(bridge);
+    unsafe { elarni_packet_bridge_free(bridge) };
+
+    assert_eq!(
+        active_while_receiving, 1,
+        "receive-only association dropped its session count before ending"
+    );
+    assert_eq!(
+        dropped_second, 1,
+        "a second socket bypassed udp_max_sessions while a receive-only association lived"
+    );
+    assert_eq!(
+        active_after_end, 0,
+        "session count remained non-zero after the association ended"
+    );
+}
+
+// A zero-length UDP datagram (NAT keepalive) must be relayed without closing the stream, both as
+// the first datagram of a stream and on an already-open stream.
+#[test]
+fn a_zero_length_udp_keepalive_is_relayed_without_ending_the_stream() {
+    let socks = FakeSocks::start();
+    let bridge = udp_bridge(socks.port, 30);
+    // Empty first payload, empty follow-up keepalive, then a non-empty payload on the same stream.
+    send_from_app(bridge, 40_000, "192.0.2.10:39001", b"");
+    let first = socks.events_until(Duration::from_secs(5), |events| {
+        !datagrams(events).is_empty()
+    });
+    let sessions_after_empty = active_udp_sessions(bridge);
+    send_from_app(bridge, 40_000, "192.0.2.10:39001", b"");
+    send_from_app(bridge, 40_000, "192.0.2.10:39001", b"after");
+    let rest = socks.events_until(Duration::from_secs(5), |events| {
+        datagrams(events).len() == 2
+    });
+    unsafe { elarni_packet_bridge_free(bridge) };
+
+    assert_eq!(
+        sessions_after_empty, 1,
+        "empty UDP keepalive ended the stream"
+    );
+    assert_eq!(associations(&first), [0], "{first:?}");
+    assert_eq!(relayed(&first), ["#0 to 192.0.2.10:39001: "]);
+    assert_eq!(
+        relayed(&rest),
+        ["#0 to 192.0.2.10:39001: ", "#0 to 192.0.2.10:39001: after"]
+    );
 }
 
 /// A running bridge whose input queue the test holds instead of a native worker.

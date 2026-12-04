@@ -9,7 +9,7 @@ import 'package:elarni/desktop_integration.dart';
 import 'package:elarni/elarni_app.dart';
 import 'package:elarni/elarni_widgets.dart';
 import 'package:elarni/strings.dart' show appLocale;
-import 'elarni_app_test.dart' show openPerAppRouting, selectCategory, reveal;
+import 'elarni_app_test.dart' show openNetworkRoutes, selectCategory, reveal;
 import 'package:elarni/tunnel_channel.dart';
 import 'support/fake_tunnel_control.dart';
 import 'support/subscriptions_page.dart';
@@ -134,9 +134,8 @@ void main() {
         expect(control.settings.blockWithoutVPN, windows);
         expect(control.settings.includeAllNetworks, !windows);
         if (!windows) {
-          await openPerAppRouting(tester);
-          await tester.tap(find.text('Advanced network routes'));
-          await tester.pumpAndSettle();
+          await openNetworkRoutes(tester);
+          expect(find.text('Enforce tunnel routes'), findsOneWidget);
           expect(find.text('Include all networks'), findsNothing);
         }
         await tester.tap(find.byKey(const Key('nav-home')));

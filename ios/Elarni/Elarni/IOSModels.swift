@@ -2,6 +2,9 @@ import Foundation
 import Darwin
 
 struct ServerNode: Identifiable {
+  var probeKeys: Set<String> {
+    Set(raw["probeKeys"] as? [String] ?? [])
+  }
   let raw: [String: Any]
   let subscriptionID: String
   var id: String { raw["id"] as? String ?? "" }
@@ -10,6 +13,7 @@ struct ServerNode: Identifiable {
   var transport: String { raw["transport"] as? String ?? "" }
   var security: String { raw["security"] as? String ?? "" }
   var format: String { raw["format"] as? String ?? "xrayProfile" }
+  var serverRouting: Bool { raw["serverRouting"] as? Bool ?? false }
   var favorite: Bool { raw["favorite"] as? Bool == true }
   var revision: String { raw["configurationRevision"] as? String ?? "" }
   var ipPreference: String { raw["ipPreference"] as? String ?? "inherit" }

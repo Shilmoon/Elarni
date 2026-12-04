@@ -6,6 +6,8 @@ import (
 	goerrors "errors"
 	"io"
 	"math/big"
+	"sync/atomic"
+	"time"
 
 	"github.com/xtls/xray-core/common/dice"
 
@@ -22,6 +24,7 @@ import (
 	"github.com/xtls/xray-core/core"
 	"github.com/xtls/xray-core/features/outbound"
 	"github.com/xtls/xray-core/features/policy"
+	routing_session "github.com/xtls/xray-core/features/routing/session"
 	"github.com/xtls/xray-core/features/stats"
 	"github.com/xtls/xray-core/proxy"
 	"github.com/xtls/xray-core/transport"
@@ -68,6 +71,17 @@ type Handler struct {
 	remote          bool
 	uplinkCounter   stats.Counter
 	downlinkCounter stats.Counter
+	// Elarni: what the handler's connections say about its server, once someone asked (health.go).
+	health atomic.Pointer[Health]
+}
+
+// Health is the handler's account of its server, kept from the first call on (Elarni).
+func (h *Handler) Health() *Health {
+	if health := h.health.Load(); health != nil {
+		return health
+	}
+	h.health.CompareAndSwap(nil, &Health{})
+	return h.health.Load()
 }
 
 // Outbounds that connect or answer on this device rather than hand the target to a server.
@@ -192,6 +206,14 @@ func (h *Handler) Tag() string {
 
 // Dispatch implements proxy.Outbound.Dispatch.
 func (h *Handler) Dispatch(ctx context.Context, link *transport.Link) {
+	// Elarni: a connection given to the server is use of it, whatever its proxy dials with. TUIC,
+	// WireGuard, ShadowQUIC and Hysteria open their own carriers: the account sees no bytes of
+	// theirs, and would take a server that carries everything for one nobody uses.
+	if health := h.health.Load(); health != nil {
+		if !session.IsProbe(ctx) {
+			health.used.Store(time.Now().UnixNano())
+		}
+	}
 	outbounds := session.OutboundsFromContext(ctx)
 	ob := outbounds[len(outbounds)-1]
 	content := session.ContentFromContext(ctx)
@@ -237,7 +259,12 @@ func (h *Handler) Dispatch(ctx context.Context, link *transport.Link) {
 	}
 	if ob.Target.Network == net.Network_UDP && ob.OriginalTarget.Address != nil && ob.OriginalTarget.Address != ob.Target.Address {
 		link.Reader = &buf.EndpointOverrideReader{Reader: link.Reader, Dest: ob.Target.Address, OriginalDest: ob.OriginalTarget.Address}
-		link.Writer = &buf.EndpointOverrideWriter{Writer: link.Writer, Dest: ob.Target.Address, OriginalDest: ob.OriginalTarget.Address}
+		// Elarni: an inbound that notes its flow's route also maps replies back itself. Replies keep
+		// their real address so that it can give each one the address the app sent to at its port: a
+		// relabel by address alone would hide which port's service on that host answered.
+		if flow := routing_session.FlowRouteFromContext(ctx); flow == nil || !ob.Target.Address.Family().IsIP() || !flow.Resolve(ob.Target.Address) {
+			link.Writer = &buf.EndpointOverrideWriter{Writer: link.Writer, Dest: ob.Target.Address, OriginalDest: ob.OriginalTarget.Address}
+		}
 	}
 	if _, large := h.proxy.(proxy.LargePacketCarrier); ob.Target.Network == net.Network_UDP && (!large || h.mux != nil) {
 		// Standard peers accept datagrams up to buf.Size; larger ones would be
@@ -318,7 +345,32 @@ func (h *Handler) Dial(ctx context.Context, dest net.Destination) (stat.Connecti
 		h.SetOutboundGateway(ctx, ob)
 	}
 
+	// Elarni: a watched handler notes each dial and counts the connection's bytes into its account.
+	health := h.health.Load()
+	probe := session.IsProbe(ctx)
+	var dial uint64
+	if health != nil {
+		dial = health.dialBegan(probe)
+	}
 	conn, err := internet.Dial(ctx, dest, h.streamSettings)
+	if health != nil {
+		// A dial that ended because its own connection did says nothing about the server.
+		health.dialEnded(dial, err == nil || ctx.Err() == nil, err == nil)
+		if err == nil {
+			return health.watch(ctx, conn, h.downlinkCounter, h.uplinkCounter, probe), nil
+		}
+	}
+	if err == nil && probe {
+		raw := conn
+		release := context.AfterFunc(ctx, func() { _ = raw.Close() })
+		conn = &stat.CounterConnection{
+			Connection:   raw,
+			ReadCounter:  h.downlinkCounter,
+			WriteCounter: h.uplinkCounter,
+			Closed:       func() { release() },
+		}
+		return conn, nil
+	}
 	conn = h.getStatCouterConnection(conn)
 	return conn, err
 }

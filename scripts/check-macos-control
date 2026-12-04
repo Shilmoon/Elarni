@@ -20,7 +20,7 @@ swiftc -swift-version 5 -D DEBUG -D ELARNI_CONTROL_CHECKS -parse-as-library \
   -I .build/libxray-macos-arm64 -F "$framework" -framework FlutterMacOS \
   -Xlinker -rpath -Xlinker "$framework" \
   -Xlinker -sectcreate -Xlinker __TEXT -Xlinker __info_plist -Xlinker macos/Checks/NativeControlInfo.plist \
-  macos/Runner/AppDelegate.swift macos/Runner/TunnelMethodChannel.swift \
+  macos/Runner/AppDelegate.swift macos/Runner/MainFlutterWindow.swift macos/Runner/TunnelMethodChannel.swift \
   macos/Runner/TunnelMethodChannel+Manager.swift macos/Runner/TunnelMethodChannel+Probes.swift \
   macos/Runner/TunnelMethodChannel+Settings.swift macos/Runner/TunnelMethodChannel+Automation.swift \
   macos/Runner/TunnelCommandCoordinator.swift macos/Runner/ConnectionAutomation.swift \

@@ -6,15 +6,21 @@ import (
 	"fmt"
 	"net"
 	"net/http"
+	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/xtls/libxray/share"
 	"github.com/xtls/libxray/xray"
 	"github.com/xtls/xray-core/common/errors"
+	"github.com/xtls/xray-core/common/geodata"
+	"github.com/xtls/xray-core/common/platform"
 	"github.com/xtls/xray-core/transport/internet"
+	"google.golang.org/protobuf/proto"
 )
 
 // A single successful probe cannot catch serial admission or one temporary
@@ -406,5 +412,188 @@ func TestSocketPathChangedThroughInvoke(t *testing.T) {
 	reply := Invoke(`{"apiVersion":1,"method":"socketPathChanged"}`)
 	if reply != `{"success":true,"data":{},"error":""}` || signals != 1 {
 		t.Fatalf("reply %s, %d signals", reply, signals)
+	}
+}
+
+// With the feed's headers the import says what the provider said, and takes the move hints from
+// them; without them the reply is as before.
+func TestImportReadsTheProviderReplyFromHeaders(t *testing.T) {
+	link := "vless://11111111-1111-4111-8111-111111111111@a1.example:443?encryption=none&security=tls&sni=a1.example&type=tcp#US"
+	for _, headers := range []map[string]string{nil, {"profile-title": "base64:UHJvdmlkZXI=", "new-url": "https://next.example/sub", "routing-enable": "0"}} {
+		payload := map[string]any{"text": link, "sourceURL": "https://feed.example/sub"}
+		if headers != nil {
+			payload["headers"] = headers
+		}
+		request, err := json.Marshal(map[string]any{"apiVersion": 1, "method": "importClientProfiles", "payload": payload})
+		if err != nil {
+			t.Fatal(err)
+		}
+		var response struct {
+			Success bool `json:"success"`
+			Data    struct {
+				NewSourceURL string          `json:"newSourceURL"`
+				Provider     json.RawMessage `json:"provider"`
+			} `json:"data"`
+		}
+		if err := json.Unmarshal([]byte(Invoke(string(request))), &response); err != nil || !response.Success {
+			t.Fatal(err, response)
+		}
+		if headers == nil {
+			if response.Data.Provider != nil || response.Data.NewSourceURL != "" {
+				t.Fatalf("without headers: %+v", response.Data)
+			}
+			continue
+		}
+		var provider struct {
+			Title          string   `json:"title"`
+			RoutingEnabled *bool    `json:"routingEnabled"`
+			Routing        []string `json:"routing"`
+		}
+		if err := json.Unmarshal(response.Data.Provider, &provider); err != nil || provider.Title != "Provider" ||
+			provider.RoutingEnabled == nil || *provider.RoutingEnabled || provider.Routing == nil || response.Data.NewSourceURL != "https://next.example/sub" {
+			t.Fatalf("with headers: %s %+v %v", response.Data.Provider, response.Data, err)
+		}
+	}
+}
+
+// The Apple tunnels give the core the servers it changes between together with its configuration,
+// and read what the selector did, through Invoke (xray/failover.go).
+func TestFailoverThroughInvoke(t *testing.T) {
+	call := func(method string, payload any) (bool, map[string]any) {
+		body, _ := json.Marshal(map[string]any{"apiVersion": 1, "method": method, "payload": payload})
+		var response struct {
+			Success bool           `json:"success"`
+			Data    map[string]any `json:"data"`
+		}
+		if err := json.Unmarshal([]byte(Invoke(string(body))), &response); err != nil {
+			t.Fatal(err)
+		}
+		return response.Success, response.Data
+	}
+	const config = `{"outbounds":[{"tag":"a","protocol":"freedom"},{"tag":"b","protocol":"freedom"}],` +
+		`"routing":{"balancers":[{"tag":"elarni-failover","selector":["elarni-exact:a"]}],` +
+		`"rules":[{"type":"field","network":"tcp,udp","balancerTag":"elarni-failover"}]}}`
+	spec := func(members ...string) map[string]any {
+		return map[string]any{"balancer": "elarni-failover", "members": members,
+			"targets": []map[string]string{{"url": "http://probe.test/"}}}
+	}
+	t.Cleanup(func() { _ = xray.StopXray() })
+	if ok, data := call("readFailover", nil); !ok || data["running"] != false || data["status"] != nil {
+		t.Fatalf("without a core: %v %v", ok, data)
+	}
+	if ok, _ := call("runXrayFromJson", map[string]any{"configJSON": config, "failover": spec("a", "b")}); !ok {
+		t.Fatal("the core did not start with its failover servers")
+	}
+	ok, data := call("readFailover", nil)
+	status, _ := data["status"].(map[string]any)
+	members, _ := status["members"].([]any)
+	if !ok || data["running"] != true || status["active"] != "a" || len(members) != 2 ||
+		members[1].(map[string]any)["tag"] != "b" || members[1].(map[string]any)["state"] != "standby" {
+		t.Fatalf("the selector's status: %v %v", ok, data)
+	}
+	if err := xray.StopXray(); err != nil {
+		t.Fatal(err)
+	}
+	// Servers the core cannot change between cost the failover, not the tunnel.
+	if ok, _ := call("runXrayFromJson", map[string]any{"configJSON": config, "failover": spec("a", "gone")}); !ok || !xray.GetXrayState() {
+		t.Fatal("a failover the core cannot take stopped the tunnel")
+	}
+	if ok, data := call("readFailover", nil); !ok || data["running"] != false {
+		t.Fatalf("a refused failover runs: %v %v", ok, data)
+	}
+	if err := xray.StopXray(); err != nil {
+		t.Fatal(err)
+	}
+	// A core started without servers to change between has no selector.
+	if ok, _ := call("runXrayFromJson", map[string]any{"configJSON": config}); !ok {
+		t.Fatal("the core did not start")
+	}
+	if ok, data := call("readFailover", nil); !ok || data["running"] != false {
+		t.Fatalf("a selector nobody asked for: %v %v", ok, data)
+	}
+}
+
+func TestProfileHostMappingsUsesAssetDirectory(t *testing.T) {
+	dir := t.TempDir()
+	raw, err := proto.Marshal(&geodata.GeoSiteList{Entry: []*geodata.GeoSite{{
+		Code:   "CUSTOM",
+		Domain: []*geodata.Domain{{Value: "edge.custom.test", Type: geodata.Domain_Full}},
+	}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "geosite.dat"), raw, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	call := func(assetDir *string) (bool, map[string]any) {
+		payload := map[string]any{
+			"configJSON": `{"dns":{"hosts":{"geosite:custom":"192.0.2.9"}}}`,
+			"hosts":      []string{"edge.custom.test"},
+		}
+		if assetDir != nil {
+			payload["assetDirectory"] = *assetDir
+		}
+		req, _ := json.Marshal(map[string]any{
+			"apiVersion": 1,
+			"method":     LibXrayMethodProfileHostMappings,
+			"payload":    payload,
+		})
+		var response struct {
+			Success bool           `json:"success"`
+			Data    map[string]any `json:"data"`
+		}
+		if err := json.Unmarshal([]byte(Invoke(string(req))), &response); err != nil {
+			t.Fatal(err)
+		}
+		return response.Success, response.Data
+	}
+	ok, data := call(&dir)
+	if !ok {
+		t.Fatalf("expected geosite:custom to resolve from assetDirectory %q", dir)
+	}
+	entry, _ := data["edge.custom.test"].(map[string]any)
+	addrs, _ := entry["addresses"].([]any)
+	if len(addrs) != 1 || addrs[0] != "192.0.2.9" {
+		t.Fatalf("unexpected mapping from assetDirectory: %#v", data)
+	}
+	// An explicit empty assetDirectory must not inherit a stale xray.location.asset env var.
+	t.Setenv(platform.AssetLocation, dir)
+	empty := ""
+	if ok, data := call(&empty); ok {
+		t.Fatalf("empty assetDirectory leaked stale env assets: %#v", data)
+	}
+
+	// Profiles whose dns.hosts carry no geodata/ext keys need no asset swap at all.
+	if share.ProfileHostMappingsNeedsAssets(`{"dns":{"hosts":{"edge.test":"192.0.2.1","domain:example.com":"192.0.2.2"}}}`) {
+		t.Fatal("plain/domain hosts should not require geodata assets")
+	}
+	for _, key := range []string{"geosite:custom", "geoip:private", "ext:custom.dat:foo", "ext-site:custom.dat:foo", "ext-domain:custom.dat:foo"} {
+		if !share.ProfileHostMappingsNeedsAssets(`{"dns":{"hosts":{"` + key + `":"192.0.2.1"}}}`) {
+			t.Fatalf("expected key %q to require geodata assets", key)
+		}
+	}
+	plainReq, _ := json.Marshal(map[string]any{
+		"apiVersion": 1,
+		"method":     LibXrayMethodProfileHostMappings,
+		"payload": map[string]any{
+			"configJSON":     `{"dns":{"hosts":{"edge.plain.test":"192.0.2.5"}}}`,
+			"hosts":          []string{"edge.plain.test"},
+			"assetDirectory": filepath.Join(t.TempDir(), "nonexistent"),
+		},
+	})
+	var plainResp struct {
+		Success bool           `json:"success"`
+		Data    map[string]any `json:"data"`
+	}
+	if err := json.Unmarshal([]byte(Invoke(string(plainReq))), &plainResp); err != nil {
+		t.Fatal(err)
+	}
+	if !plainResp.Success {
+		t.Fatalf("plain profileHostMappings failed: %#v", plainResp)
+	}
+	plainEntry, _ := plainResp.Data["edge.plain.test"].(map[string]any)
+	plainAddrs, _ := plainEntry["addresses"].([]any)
+	if len(plainAddrs) != 1 || plainAddrs[0] != "192.0.2.5" {
+		t.Fatalf("unexpected plain mapping: %#v", plainResp.Data)
 	}
 }

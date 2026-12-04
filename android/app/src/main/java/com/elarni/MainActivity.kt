@@ -54,6 +54,8 @@ class InteractionModel : ViewModel() {
     var reviewingEditor = false
     /** Set while the open editor has unsaved edits: saves them for the move the user asked for. */
     var leaveSave: ((String) -> Unit)? = null
+    /** The open routing editor's Save, which the top bar's Save calls. */
+    var editorSave: (() -> Unit)? = null
     /** The move a draft save was started for ("back", "top", "tab <page>", "open <detail> <id>"); AppUI runs it once the draft is stored. */
     var leaveAfterSave: String? = null
     var leave by mutableStateOf<String?>(null)
@@ -356,7 +358,8 @@ class MainActivity : ComponentActivity() {
     }
     fun openURL(url: String, telegram: Boolean = false) {
         try {
-            if (Catalog.safeURL(url) == null && !(telegram && url.startsWith("tg://proxy?"))) throw AppFailure("invalid_target")
+            // A link that only opens, a provider's support page say, may have a fragment (D-9c).
+            if (Catalog.safeURL(url, fragment = true) == null && !(telegram && url.startsWith("tg://proxy?"))) throw AppFailure("invalid_target")
             startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)))
         } catch (_: Exception) { repository.report(AppFailure("link_unavailable")) }
     }
@@ -365,6 +368,7 @@ class MainActivity : ComponentActivity() {
         try { startActivity(intent) } catch (_: ActivityNotFoundException) { repository.report(AppFailure("system_screen_unavailable")) }
     }
     fun vpnSettings() = systemScreen(Intent(AndroidSettings.ACTION_VPN_SETTINGS))
+    fun networkSettings() = systemScreen(Intent(AndroidSettings.ACTION_WIRELESS_SETTINGS))
     fun appSettings() = systemScreen(Intent(AndroidSettings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:$packageName")))
     /** Xiaomi's and Honor's systems show an app no other installed apps until their own permission allows it, which the
      *  app's page in Android's settings grants; other systems have no such permission. */

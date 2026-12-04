@@ -29,6 +29,7 @@ const (
 	mitmServerNameKey         ctx.SessionKey = 12 // used by TLS dialer
 
 	streamSettingsKey ctx.SessionKey = 13
+	probeKey          ctx.SessionKey = 14 // Elarni: failover probe marker
 )
 
 func ContextWithInbound(ctx context.Context, inbound *Inbound) context.Context {
@@ -213,4 +214,15 @@ func ContextWithStreamSettings(ctx context.Context, streamSettings any) context.
 
 func StreamSettingsFromContext(ctx context.Context) any {
 	return ctx.Value(streamSettingsKey)
+}
+
+// ContextWithProbe marks what is dialed with ctx as a failover probe of the server.
+func ContextWithProbe(ctx context.Context) context.Context {
+	return context.WithValue(ctx, probeKey, true)
+}
+
+// IsProbe reports whether ctx carries the failover probe marker set by ContextWithProbe.
+func IsProbe(ctx context.Context) bool {
+	val, _ := ctx.Value(probeKey).(bool)
+	return val
 }

@@ -19,8 +19,8 @@ struct ProviderMetadata: Codable {
   var download: Int64?
   var total: Int64?
   var expire: Int64?
-  var enabled: Bool?
-  var online: Bool?
+  // Older versions also stored the account's enabled and online status, which decoding now passes over: it is
+  // asked live (SubscriptionStore.accountPage, D-4), since it changes by the minute.
   var announcement: String?
   var bannerText: String?
   var bannerButtonText: String?
@@ -35,65 +35,38 @@ struct ProviderMetadata: Codable {
   var skippedKinds: String?
   var updateIntervalHours: Int?
 
+  static let unsupportedDirectives = "This provider included Incy directives that Elarni cannot apply. Ask for Xray JSON with the intended routing and DNS settings."
+  static let refusedRouting = "This provider sent routing rules that Elarni cannot apply. Its servers were added without them."
+  static let systemResolverDNS = "The provider's DNS asks this device's resolver, outside the tunnel. Elarni uses its own DNS for these servers."
+
   init() {}
 
-  init?(response: HTTPURLResponse) {
-    let userinfo = response.value(forHTTPHeaderField: "Subscription-Userinfo")
-    let announce = response.value(forHTTPHeaderField: "Announce")
-    guard userinfo != nil || announce != nil || ["X-Hwid-Active", "Routing-Enable", "Hide-Settings", "Hide-Url", "Banner-Text", "Profile-Update-Interval"].contains(where: { response.value(forHTTPHeaderField: $0) != nil }) else { return nil }
-    var fields: [String: Int64] = [:]
-    var seen = Set<String>()
-    for item in (userinfo ?? "").split(separator: ";") {
-      let pieces = item.split(separator: "=", maxSplits: 1).map { $0.trimmingCharacters(in: .whitespaces) }
-      guard pieces.count == 2, ["upload", "download", "total", "expire"].contains(pieces[0]) else { continue }
-      if !seen.insert(pieces[0]).inserted { fields.removeValue(forKey: pieces[0]); continue }
-      if pieces[1].utf8.allSatisfy({ (48...57).contains($0) }), let value = Int64(pieces[1]), value >= 0 { fields[pieces[0]] = value }
+  /// What the provider said beside its servers, as the core read it for every app (importClientProfiles'
+  /// `provider`): its counters, texts, flags and the notices it calls for. Its links are ProviderLinks'.
+  init(provider: [String: Any]) {
+    let usage = provider["usage"] as? [String: Any] ?? [:]
+    func count(_ key: String) -> Int64? {
+      guard let number = usage[key] as? NSNumber, CFGetTypeID(number) != CFBooleanGetTypeID(),
+            number.int64Value >= 0 else { return nil }
+      return number.int64Value
     }
-    upload = fields["upload"]; download = fields["download"]; total = fields["total"]; expire = fields["expire"]
-    announcement = Self.display(announce)
-    bannerText = Self.display(response.value(forHTTPHeaderField: "Banner-Text"))
-    bannerButtonText = Self.display(response.value(forHTTPHeaderField: "Banner-Button-Text"))
-    routingEnabled = Self.flag(response.value(forHTTPHeaderField: "Routing-Enable"))
-    hideSettings = Self.flag(response.value(forHTTPHeaderField: "Hide-Settings"))
-    hideURL = response.value(forHTTPHeaderField: "Hide-Url").map { ["1", "true", "yes"].contains($0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()) }
-    deviceRegistered = Self.flag(response.value(forHTTPHeaderField: "X-Hwid-Active"))
-    // 3x-ui's Profile-Update-Interval is a whole number of hours.
-    if let value = response.value(forHTTPHeaderField: "Profile-Update-Interval")?.trimmingCharacters(in: .whitespaces),
-       (1...6).contains(value.utf8.count), value.utf8.allSatisfy({ (48...57).contains($0) }), let hours = Int(value), hours > 0 {
-      updateIntervalHours = min(hours, 168)
-    }
-  }
-
-  mutating func apply(info: [String: Any]) {
-    if info["hide_url"] as? Bool == true { hideURL = true }
-    enabled = info["enabled"] as? Bool
-    online = info["isOnline"] as? Bool
-    if announcement == nil { announcement = Self.display(info["announce"] as? String) }
-    func bytes(_ key: String) -> Int64? {
-      guard let number = info[key] as? NSNumber, CFGetTypeID(number) != CFBooleanGetTypeID(),
-            let value = Int64(number.stringValue), value >= 0 else { return nil }
-      return value
-    }
-    upload = upload ?? bytes("uploadByte"); download = download ?? bytes("downloadByte"); total = total ?? bytes("totalByte")
-  }
-
-  static func display(_ text: String?) -> String? {
-    guard var text, text.utf8.count <= 16 * 1024 else { return nil }
-    if text.lowercased().hasPrefix("base64:") {
-      guard let decoded = decodedBase64Text(String(text.dropFirst(7))) else { return nil }
-      text = decoded
-    }
-    guard !text.isEmpty, !text.unicodeScalars.contains(where: { CharacterSet.controlCharacters.contains($0) && $0 != "\n" && $0 != "\t" }) else { return nil }
-    return text
-  }
-
-  static func flag(_ text: String?) -> Bool? {
-    switch text?.lowercased() { case "1", "true": true; case "0", "false": false; default: nil }
+    upload = count("upload"); download = count("download"); total = count("total"); expire = count("expire")
+    if let hours = provider["updateIntervalHours"] as? Int, hours > 0 { updateIntervalHours = hours }
+    announcement = provider["announcement"] as? String
+    bannerText = provider["bannerText"] as? String
+    bannerButtonText = provider["bannerButtonText"] as? String
+    routingEnabled = provider["routingEnabled"] as? Bool
+    hideSettings = provider["hideSettings"] as? Bool
+    deviceRegistered = provider["deviceRegistered"] as? Bool
+    hideURL = provider["hideURL"] as? Bool ?? false
+    let notices = provider["notices"] as? [String] ?? []
+    if notices.contains("unsupported_directives") { directiveNotice = Self.unsupportedDirectives }
+    if notices.contains("system_resolver_dns") { dnsNotice = Self.systemResolverDNS }
   }
 
   var channelMap: [String: Any] {
     ["upload": upload ?? NSNull(), "download": download ?? NSNull(), "total": total ?? NSNull(),
-     "expire": expire ?? NSNull(), "enabled": enabled ?? NSNull(), "online": online ?? NSNull(),
+     "expire": expire ?? NSNull(),
      "announcement": announcement ?? NSNull(), "routingEnabled": routingEnabled ?? NSNull(),
      "bannerText": bannerText ?? NSNull(), "bannerButtonText": bannerButtonText ?? NSNull(),
      "hideSettings": hideSettings ?? NSNull(), "hideURL": hideURL ?? NSNull(), "deviceRegistered": deviceRegistered ?? NSNull(),
@@ -107,18 +80,6 @@ struct ProviderMetadata: Codable {
 struct ProviderLinks: Codable {
   var urls: [String: String] = [:]
   init() {}
-  init(response: HTTPURLResponse) {
-    for (name, header) in [("support", "Support-Url"), ("account", "Profile-Web-Page-Url"), ("banner", "Banner-Button-Url")] {
-      if let value = response.value(forHTTPHeaderField: header), Self.safeURL(value) != nil { urls[name] = value }
-    }
-    if let value = response.value(forHTTPHeaderField: "Premium-Url"), Self.safeURL(value) != nil { urls["banner"] = value }
-    if let url = response.url { urls["source"] = url.absoluteString }
-  }
-  mutating func merge(info: [String: Any]) {
-    for (name, key) in [("raw", "subUrl"), ("json", "subJsonUrl"), ("clash", "subClashUrl"), ("support", "subSupportUrl")] {
-      if let value = info[key] as? String, Self.safeURL(value) != nil { urls[name] = value }
-    }
-  }
   static func safeURL(_ text: String) -> URL? {
     guard text.utf8.count <= 16 * 1024, !text.unicodeScalars.contains(where: CharacterSet.controlCharacters.contains),
           let url = URL(string: text), ["https", "http"].contains(url.scheme?.lowercased()),
@@ -128,19 +89,14 @@ struct ProviderLinks: Codable {
   var actions: [String] { urls.keys.filter { ["support", "account", "banner", "raw", "json", "clash"].contains($0) }.sorted() }
 }
 struct FeedResponse {
-  var migrationHeaders: [String: String] = [:]
   let data: Data
   let finalURL: URL
-  let profileTitle: String?
-  let routingHeader: String?
   var unsafeTargetChain: [String]
-  var metadata: ProviderMetadata? = nil
-  var links = ProviderLinks()
-  var transportOptions: [String: String] = [:]
-
-  func downloadOptions(for url: URL) -> [String: String] {
-    url.scheme == finalURL.scheme && url.host == finalURL.host && url.port == finalURL.port ? transportOptions : [:]
-  }
+  /// The response's headers as fetchSubscription returned them, lowercased; importClientProfiles reads what the
+  /// provider said from them, its move hints included.
+  var headers: [String: String] = [:]
+  /// The feed links (raw, json, clash) of a 3x-ui account page the core followed to this feed (D-4).
+  var formatLinks: [String: String] = [:]
 }
 enum SubscriptionFeedFetcher {
   static func invoke(_ method: String, _ payload: [String: Any]) throws -> [String: Any] {
@@ -156,7 +112,8 @@ enum SubscriptionFeedFetcher {
       case "hwid_limit": throw SubscriptionError.hwidLimit
       case "hwid_required": throw SubscriptionError.hwidRequired
       case "invalid_target", "invalid_fetch_options": throw SubscriptionError.invalidURL
-      case "invalid_feed", "input_too_large": throw SubscriptionError.invalidFeed
+      case "input_too_large": throw SubscriptionError.feedTooLarge
+      case "invalid_feed": throw SubscriptionError.invalidFeed
       case "fetch_cancelled": throw CancellationError()
       case let code? where ["dns_failed", "provider_unreachable", "provider_error", "rate_limited",
                             "subscription_denied", "subscription_unavailable", "encrypted_feed"].contains(code):
@@ -169,14 +126,44 @@ enum SubscriptionFeedFetcher {
   }
 
   static func fetch(_ url: URL, maxBytes: Int, approvedChain: [String], installationID: String? = nil,
-                    deviceSalt: String? = nil, encounteredChain: [String] = [], fallbackHosts: [String] = [], fallbackURL: String? = nil,
+                    deviceSalt: String? = nil, fallbackHosts: [String] = [], fallbackURL: String? = nil,
                     options: [String: String] = [:]) async throws -> FeedResponse {
-    let id = UUID().uuidString.lowercased()
-    _ = try invoke("prepareFetch", ["operationId": id])
-    defer { _ = try? invoke("releaseFetch", ["operationId": id]) }
+    var request = request(url, approvedChain: approvedChain, installationID: installationID, deviceSalt: deviceSalt,
+      fallbackHosts: fallbackHosts, fallbackURL: fallbackURL, options: options)
+    // A 3x-ui account page leads the core to the feed it names (D-4).
+    request["followAccountPage"] = true
+    let result = try await run("fetchSubscription", request)
+    if let warning = result["warning"] as? [String: Any],
+       let codes = warning["riskCodes"] as? [String], let chain = warning["chain"] as? [String] {
+      throw SubscriptionApprovalRequirement(riskCodes: codes.compactMap(SubscriptionRiskCode.init(rawValue:)), candidateChain: chain,
+        destinations: warning["destinations"] as? [String] ?? [])
+    }
+    guard let body = result["body"] as? String, !body.isEmpty, body.utf8.count <= maxBytes,
+          let finalText = result["url"] as? String, let finalURL = URL(string: finalText),
+          let headers = result["headers"] as? [String: String], let chain = result["approvedChain"] as? [String] else { throw SubscriptionError.invalidFeed }
+    return FeedResponse(data: Data(body.utf8), finalURL: finalURL, unsafeTargetChain: chain, headers: headers,
+      formatLinks: result["formatLinks"] as? [String: String] ?? [:])
+  }
+
+  /// A 3x-ui subscription's account page, asked live (D-4): `{enabled, online?, lastOnline?, usage, formatLinks,
+  /// hideURL?}`. Nil when the answer needs the user's approval, which the next refresh asks for, or when the
+  /// provider has no account page.
+  static func accountInfo(_ url: URL, approvedChain: [String], installationID: String?, deviceSalt: String?,
+                          fallbackHosts: [String], fallbackURL: String?, options: [String: String]) async throws -> [String: Any]? {
+    let request = request(url, approvedChain: approvedChain, installationID: installationID, deviceSalt: deviceSalt,
+      fallbackHosts: fallbackHosts, fallbackURL: fallbackURL, options: options)
+    do {
+      let result = try await run("subscriptionAccountInfo", request)
+      return result["warning"] == nil ? result : nil
+    } catch SubscriptionError.invalidFeed { return nil }
+  }
+
+  /// What every subscription request sends: the URL, its approvals, the device and the subscription's options.
+  private static func request(_ url: URL, approvedChain: [String], installationID: String?, deviceSalt: String?,
+                              fallbackHosts: [String], fallbackURL: String?, options: [String: String]) -> [String: Any] {
     var request: [String: Any] = options
-    request.merge(["operationId": id, "url": url.absoluteString, "approvedChain": approvedChain,
-      "encounteredChain": encounteredChain, "fallbackHosts": fallbackHosts, "installationId": installationID ?? "",
+    request.merge(["url": url.absoluteString, "approvedChain": approvedChain,
+      "fallbackHosts": fallbackHosts, "installationId": installationID ?? "",
       "deviceOS": SubscriptionDeviceIdentity.operatingSystem, "deviceModel": SubscriptionDeviceIdentity.model,
       "deviceVersion": ProcessInfo.processInfo.operatingSystemVersionString,
       "userAgent": SubscriptionDeviceIdentity.userAgent]) { _, new in new }
@@ -184,25 +171,22 @@ enum SubscriptionFeedFetcher {
     if let agent = options["userAgent"], !agent.isEmpty { request["userAgent"] = agent }
     if let fallbackURL { request["fallbackURL"] = fallbackURL }
     if let deviceSalt { request["deviceSalt"] = deviceSalt }
-    let arguments = request
+    return request
+  }
+
+  /// Runs one fetch method under its own operation, which a cancelled task cancels in the core.
+  private static func run(_ method: String, _ request: [String: Any]) async throws -> [String: Any] {
+    let id = UUID().uuidString.lowercased()
+    _ = try invoke("prepareFetch", ["operationId": id])
+    defer { _ = try? invoke("releaseFetch", ["operationId": id]) }
+    var arguments = request
+    arguments["operationId"] = id
+    let payload = arguments
     return try await withTaskCancellationHandler {
       try Task.checkCancellation()
-      let result = try await Task.detached { try invoke("fetchSubscription", arguments) }.value
+      let result = try await Task.detached { try invoke(method, payload) }.value
       try Task.checkCancellation()
-      if let warning = result["warning"] as? [String: Any],
-         let codes = warning["riskCodes"] as? [String], let chain = warning["chain"] as? [String] {
-        throw SubscriptionApprovalRequirement(riskCodes: codes.compactMap(SubscriptionRiskCode.init(rawValue:)), candidateChain: chain,
-          destinations: warning["destinations"] as? [String] ?? [])
-      }
-      guard let body = result["body"] as? String, !body.isEmpty, body.utf8.count <= maxBytes,
-            let finalText = result["url"] as? String, let finalURL = URL(string: finalText),
-            let headers = result["headers"] as? [String: String], let chain = result["approvedChain"] as? [String],
-            let response = HTTPURLResponse(url: finalURL, statusCode: 200, httpVersion: nil, headerFields: headers) else { throw SubscriptionError.invalidFeed }
-      return FeedResponse(migrationHeaders: headers.filter { ["new-url", "new-domain", "fallback-url"].contains($0.key) },
-        data: Data(body.utf8), finalURL: finalURL, profileTitle: response.value(forHTTPHeaderField: "Profile-Title"),
-        routingHeader: response.value(forHTTPHeaderField: "Routing"), unsafeTargetChain: chain,
-        metadata: ProviderMetadata(response: response), links: ProviderLinks(response: response),
-        transportOptions: result["usedOverrides"] as? Bool == true ? options : options.filter { $0.key == "userAgent" })
+      return result
     } onCancel: {
       _ = try? invoke("cancelFetch", ["operationId": id])
     }

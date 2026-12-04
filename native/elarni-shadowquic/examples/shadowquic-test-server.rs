@@ -32,10 +32,7 @@ async fn main() {
         }
         None => Arc::new(DirectOut::default()),
     };
-    let address: SocketAddr = std::net::UdpSocket::bind(listen.as_str())
-        .and_then(|socket| socket.local_addr())
-        .expect("no free port");
-    let server = ShadowQuicServer::new(ShadowQuicServerCfg {
+    let config = |address: SocketAddr| ShadowQuicServerCfg {
         tag: "inbound".into(),
         bind_addr: address,
         users: vec![AuthUser {
@@ -50,9 +47,27 @@ async fn main() {
         zero_rtt: true,
         congestion_control: CongestionControl::Bbr,
         ..Default::default()
-    })
-    .await
-    .expect("cannot create the server");
+    };
+    // The server binds its address itself: a port found free here is bound again there, and
+    // another test can take it in between (AddrInUse under load). Pick another one then.
+    let attempts = if listen.ends_with(":0") { 20 } else { 1 };
+    let mut created = None;
+    for attempt in 1..=attempts {
+        let address: SocketAddr = std::net::UdpSocket::bind(listen.as_str())
+            .and_then(|socket| socket.local_addr())
+            .expect("no free port");
+        match ShadowQuicServer::new(config(address)).await {
+            Ok(server) => {
+                created = Some((server, address));
+                break;
+            }
+            Err(error) if attempt < attempts => {
+                eprintln!("cannot create the server on {address}: {error:?}; picking another port")
+            }
+            Err(error) => panic!("cannot create the server: {error:?}"),
+        }
+    }
+    let (server, address) = created.expect("no attempt made");
     let manager = Manager::single(Box::new(server), outbound);
     let serving = tokio::spawn(manager.run_until(async {
         let _ = tokio::task::spawn_blocking(|| {

@@ -12,6 +12,8 @@ from urllib.parse import parse_qs, urlsplit
 
 class Handler(BaseHTTPRequestHandler):
     mode = "baseline"
+    # Requests for a 3x-ui account page ("?format=info"), which only the details view asks for (D-4).
+    info_requests = 0
 
     def log_message(self, *_):
         pass
@@ -21,12 +23,31 @@ class Handler(BaseHTTPRequestHandler):
         if target.path == "/mode":
             Handler.mode = parse_qs(target.query)["value"][0]
             body = b"ok"
+        elif target.path == "/info-requests":
+            body = str(Handler.info_requests).encode()
         elif target.path == "/binary-resource":
             body = bytes([0, 255, 128, 7]) * 1024
-        elif target.path == "/redirect" or target.path.startswith("/long/"):
+        elif target.path == "/redirect" or target.path.startswith(("/long/", "/longpage/")):
+            # /longpage/ ends at a 3x-ui account page, whose feed is one more target to approve.
+            raw_prefix, _, tail = target.path.rpartition("/")
+            if raw_prefix == "/long":
+                prefix = "/long"
+                end = "/feed"
+                step = int(tail)
+            elif raw_prefix == "/longpage":
+                prefix = "/longpage"
+                end = "/feed?format=info"
+                step = int(tail)
+            else:
+                prefix = ""
+                end = "/feed"
+                step = 4
+            location = f"{prefix}/{step + 1}" if step < 4 else end
+            if "\r" in location or "\n" in location:
+                self.send_error(400)
+                return
             self.send_response(302)
-            step = int(target.path.rsplit("/", 1)[-1]) if target.path.startswith("/long/") else 4
-            self.send_header("Location", f"/long/{step + 1}" if step < 4 else "/feed")
+            self.send_header("Location", location)
             self.send_header("Content-Length", "0")
             self.end_headers()
             return
@@ -62,18 +83,32 @@ class Handler(BaseHTTPRequestHandler):
                 self.send_header("Content-Length", str(4 * 1024 * 1024 + 1))
                 self.end_headers()
                 return
-            if parse_qs(target.query).get("format") == ["info"]:
+            asks_info = parse_qs(target.query).get("format") == ["info"]
+            if asks_info:
+                Handler.info_requests += 1
+            if asks_info and version != "no_account_page":
                 base = "http://" + self.headers["Host"]
-                body = json.dumps({"sId": "fixture", "enabled": True, "isOnline": False,
-                                   "uploadByte": 1024, "downloadByte": 2048, "totalByte": 8192,
-                                   "subUrl": base + "/feed", "subJsonUrl": base + "/feed?kind=json",
-                                   "subClashUrl": base + "/feed?kind=clash", "announce": "Fixture announcement"}).encode()
+                page = {"sId": "fixture", "enabled": True, "isOnline": False,
+                        "uploadByte": 1024, "downloadByte": 2048, "totalByte": 8192,
+                        "subUrl": base + "/feed", "subJsonUrl": base + "/feed?kind=json",
+                        "subClashUrl": base + "/feed?kind=clash", "announce": "Fixture announcement"}
+                if version == "page_update":
+                    # The page names a format link the last refresh did not see and asks to hide the URL.
+                    page.update({"subJsonUrl": base + "/feed?kind=json&page=2", "hide_url": True})
+                elif version == "page_raw_only":
+                    page.pop("subJsonUrl", None)
+                    page.pop("subClashUrl", None)
+                body = json.dumps(page).encode()
             elif version == "malformed":
                 body = b"vless://malformed"
             elif version == "three_servers":
                 body = "".join(f"vless://00000000-0000-4000-8000-000000000001@192.0.2.1:{443 + i}"
                                f"?encryption=none&security=tls&sni=example.com&type=tcp#{name}\n"
                                for i, name in enumerate(["First", "Second", "Third"])).encode()
+            elif version == "duplicate_servers":
+                line = ("vless://00000000-0000-4000-8000-000000000001@192.0.2.1:443"
+                        "?encryption=none&security=tls&sni=example.com&type=tcp#Test\n")
+                body = (line + line).encode()
             elif version.startswith("reality_"):
                 # 3x-ui sends one of the server's shortIds and serverNames per fetch; reality_fp changes the fingerprint.
                 sid, sni, fp = {"reality_c2d3": ("c2d3", "www.example.com", "chrome"),
@@ -101,8 +136,10 @@ class Handler(BaseHTTPRequestHandler):
                         "socks://192.0.2.1:1#Device limit reached\n"
                         "trojan://fixture@nl.example:443?security=tls&sni=nl.example#NL-1\n"
                         "trojan://1@1.1.1.1#✖ Package Ended\n").encode()
-            elif version in ("full_profile", "system_dns"):
-                body = json.dumps({"remarks": "Test", **({"dns": {"servers": ["localhost"]}} if version == "system_dns" else {}), "outbounds": [{
+            elif version in ("full_profile", "full_profile_meta", "system_dns"):
+                # full_profile_meta changes only a top-level key the compiler drops.
+                body = json.dumps({"remarks": "Test", **({"dns": {"servers": ["localhost"]}} if version == "system_dns" else {}),
+                                   **({"meta": {"revision": 2}} if version == "full_profile_meta" else {}), "outbounds": [{
                     "tag": "proxy", "protocol": "vless",
                     "settings": {"vnext": [{"address": "192.0.2.1", "port": 9443,
                         "users": [{"id": "00000000-0000-4000-8000-000000000001", "encryption": "none"}]}]},

@@ -40,6 +40,42 @@
     "%@ %@" : {
       "shouldTranslate" : false
     },
+    "%@ and %lld more" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%1$@ and %2$lld more"
+          }
+        },
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%1$@ и ещё %2$lld"
+          }
+        }
+      }
+    },
+    "%@ and its subdomains." : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%@ и его поддомены."
+          }
+        }
+      }
+    },
+    "%@ changed" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Изменено: %@"
+          }
+        }
+      }
+    },
     "%@ details" : {
       "localizations" : {
         "ru" : {
@@ -60,6 +96,22 @@
         }
       }
     },
+    "%@ in %@ also has it, but %@ is checked first." : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%1$@ in %2$@ also has it, but %3$@ is checked first."
+          }
+        },
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%1$@ в «%2$@» тоже его выбирает, но «%3$@» проверяется раньше."
+          }
+        }
+      }
+    },
     "%@ is gone from %@. Connected to %@." : {
       "localizations" : {
         "ru" : {
@@ -76,6 +128,26 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Провайдер «%@» ограничивает запросы. Elarni повторит позже; подождите, прежде чем обновлять снова."
+          }
+        }
+      }
+    },
+    "%@ is not an address, a network or a geoip: list." : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%@ — не адрес, не сеть и не список geoip:."
+          }
+        }
+      }
+    },
+    "%@ is turned off, so its rules don’t apply." : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Профиль «%@» выключен, его правила не действуют."
           }
         }
       }
@@ -153,12 +225,60 @@
         }
       }
     },
+    "%@, from %@" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%1$@, from %2$@"
+          }
+        },
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%1$@, из «%2$@»"
+          }
+        }
+      }
+    },
+    "%@, in %@" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%1$@, in %2$@"
+          }
+        },
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%1$@, в «%2$@»"
+          }
+        }
+      }
+    },
     "%@, prefix length %@" : {
       "localizations" : {
         "ru" : {
           "stringUnit" : {
             "state" : "translated",
             "value" : "%1$@, длина префикса %2$@"
+          }
+        }
+      }
+    },
+    "%@: %@ to %@" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%1$@: %2$@ to %3$@"
+          }
+        },
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%1$@: из «%2$@» в «%3$@»"
           }
         }
       }
@@ -202,6 +322,110 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "%lld (%@). Elarni не поддерживает эти серверы; остальные добавлены."
+          }
+        }
+      }
+    },
+    "%lld changes" : {
+      "localizations" : {
+        "en" : {
+          "variations" : {
+            "plural" : {
+              "one" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "%lld change"
+                }
+              },
+              "other" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "%lld changes"
+                }
+              }
+            }
+          }
+        },
+        "ru" : {
+          "variations" : {
+            "plural" : {
+              "few" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "%lld изменения"
+                }
+              },
+              "many" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "%lld изменений"
+                }
+              },
+              "one" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "%lld изменение"
+                }
+              },
+              "other" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "%lld изменения"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "%lld go elsewhere first" : {
+      "localizations" : {
+        "en" : {
+          "variations" : {
+            "plural" : {
+              "one" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "%lld goes elsewhere first"
+                }
+              },
+              "other" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "%lld go elsewhere first"
+                }
+              }
+            }
+          }
+        },
+        "ru" : {
+          "variations" : {
+            "plural" : {
+              "few" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "%lld раньше уходят в другую группу"
+                }
+              },
+              "many" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "%lld раньше уходят в другую группу"
+                }
+              },
+              "one" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "%lld раньше уходит в другую группу"
+                }
+              },
+              "other" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "%lld раньше уходят в другую группу"
+                }
+              }
+            }
           }
         }
       }
@@ -258,12 +482,272 @@
         }
       }
     },
+    "%lld more" : {
+      "localizations" : {
+        "en" : {
+          "variations" : {
+            "plural" : {
+              "one" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "%lld more"
+                }
+              },
+              "other" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "%lld more"
+                }
+              }
+            }
+          }
+        },
+        "ru" : {
+          "variations" : {
+            "plural" : {
+              "few" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "ещё %lld"
+                }
+              },
+              "many" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "ещё %lld"
+                }
+              },
+              "one" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "ещё %lld"
+                }
+              },
+              "other" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "ещё %lld"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "%lld more names" : {
+      "localizations" : {
+        "en" : {
+          "variations" : {
+            "plural" : {
+              "one" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "%lld more name"
+                }
+              },
+              "other" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "%lld more names"
+                }
+              }
+            }
+          }
+        },
+        "ru" : {
+          "variations" : {
+            "plural" : {
+              "few" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "ещё %lld имени"
+                }
+              },
+              "many" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "ещё %lld имён"
+                }
+              },
+              "one" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "ещё %lld имя"
+                }
+              },
+              "other" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "ещё %lld имени"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "%lld ms" : {
       "localizations" : {
         "ru" : {
           "stringUnit" : {
             "state" : "translated",
             "value" : "%lld мс"
+          }
+        }
+      }
+    },
+    "%lld networks" : {
+      "localizations" : {
+        "en" : {
+          "variations" : {
+            "plural" : {
+              "one" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "%lld network"
+                }
+              },
+              "other" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "%lld networks"
+                }
+              }
+            }
+          }
+        },
+        "ru" : {
+          "variations" : {
+            "plural" : {
+              "few" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "%lld сети"
+                }
+              },
+              "many" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "%lld сетей"
+                }
+              },
+              "one" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "%lld сеть"
+                }
+              },
+              "other" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "%lld сети"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "%lld networks go elsewhere first:" : {
+      "localizations" : {
+        "en" : {
+          "variations" : {
+            "plural" : {
+              "one" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "%lld network goes elsewhere first:"
+                }
+              },
+              "other" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "%lld networks go elsewhere first:"
+                }
+              }
+            }
+          }
+        },
+        "ru" : {
+          "variations" : {
+            "plural" : {
+              "few" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "%lld сети раньше уходят в другую группу:"
+                }
+              },
+              "many" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "%lld сетей раньше уходят в другую группу:"
+                }
+              },
+              "one" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "%lld сеть раньше уходит в другую группу:"
+                }
+              },
+              "other" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "%lld сети раньше уходят в другую группу:"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "%lld rules" : {
+      "localizations" : {
+        "en" : {
+          "variations" : {
+            "plural" : {
+              "one" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "%lld rule"
+                }
+              },
+              "other" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "%lld rules"
+                }
+              }
+            }
+          }
+        },
+        "ru" : {
+          "variations" : {
+            "plural" : {
+              "few" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "%lld правила"
+                }
+              },
+              "many" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "%lld правил"
+                }
+              },
+              "one" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "%lld правило"
+                }
+              },
+              "other" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "%lld правила"
+                }
+              }
+            }
           }
         }
       }
@@ -340,6 +824,110 @@
         }
       }
     },
+    "%lld sites" : {
+      "localizations" : {
+        "en" : {
+          "variations" : {
+            "plural" : {
+              "one" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "%lld site"
+                }
+              },
+              "other" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "%lld sites"
+                }
+              }
+            }
+          }
+        },
+        "ru" : {
+          "variations" : {
+            "plural" : {
+              "few" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "%lld сайта"
+                }
+              },
+              "many" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "%lld сайтов"
+                }
+              },
+              "one" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "%lld сайт"
+                }
+              },
+              "other" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "%lld сайта"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "%lld sites go elsewhere first:" : {
+      "localizations" : {
+        "en" : {
+          "variations" : {
+            "plural" : {
+              "one" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "%lld site goes elsewhere first:"
+                }
+              },
+              "other" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "%lld sites go elsewhere first:"
+                }
+              }
+            }
+          }
+        },
+        "ru" : {
+          "variations" : {
+            "plural" : {
+              "few" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "%lld сайта раньше уходят в другую группу:"
+                }
+              },
+              "many" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "%lld сайтов раньше уходят в другую группу:"
+                }
+              },
+              "one" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "%lld сайт раньше уходит в другую группу:"
+                }
+              },
+              "other" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "%lld сайта раньше уходят в другую группу:"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     ".ru, .рф, .su and these services' other domains" : {
       "localizations" : {
         "ru" : {
@@ -352,6 +940,16 @@
     },
     "1.1.1.1" : {
       "shouldTranslate" : false
+    },
+    "1.1.1.1, chosen in Settings → DNS." : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "1.1.1.1, выбран в Настройки → DNS."
+          }
+        }
+      }
     },
     "A geofile is over 64 MB, which the core cannot load whole. Turn on Reduce routing-data size for this profile or use a smaller geofile." : {
       "localizations" : {
@@ -379,6 +977,104 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Ссылка или файл хочет добавить профили в Elarni."
+          }
+        }
+      }
+    },
+    "A list downloaded from %@ (%@)." : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "A list downloaded from %1$@ (%2$@)."
+          }
+        },
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Список, загружаемый с %1$@ (%2$@)."
+          }
+        }
+      }
+    },
+    "A list from the file %@." : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Список из файла %@."
+          }
+        }
+      }
+    },
+    "A list in the profile’s network file, which is not downloaded yet." : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Список из файла сетей профиля; файл ещё не загружен."
+          }
+        }
+      }
+    },
+    "A list in the profile’s network file: %@, such as %@." : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "A list in the profile’s network file: %1$@, such as %2$@."
+          }
+        },
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Список из файла сетей профиля: %1$@, например %2$@."
+          }
+        }
+      }
+    },
+    "A list in the profile’s network file: %@." : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Список из файла сетей профиля: %@."
+          }
+        }
+      }
+    },
+    "A list in the profile’s site file, which is not downloaded yet." : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Список из файла сайтов профиля; файл ещё не загружен."
+          }
+        }
+      }
+    },
+    "A list in the profile’s site file: %@, such as %@." : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "A list in the profile’s site file: %1$@, such as %2$@."
+          }
+        },
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Список из файла сайтов профиля: %1$@, например %2$@."
+          }
+        }
+      }
+    },
+    "A list in the profile’s site file: %@." : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Список из файла сайтов профиля: %@."
           }
         }
       }
@@ -433,6 +1129,16 @@
         }
       }
     },
+    "Actions for %@" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Действия для %@"
+          }
+        }
+      }
+    },
     "Active CPUs" : {
       "localizations" : {
         "ru" : {
@@ -469,6 +1175,36 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Добавить DNS-хост"
+          }
+        }
+      }
+    },
+    "Add a list" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Добавить список"
+          }
+        }
+      }
+    },
+    "Add a site or a list…" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Добавьте сайт или список…"
+          }
+        }
+      }
+    },
+    "Add a site, an address or a list…" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Добавьте сайт, адрес или список…"
           }
         }
       }
@@ -523,6 +1259,16 @@
         }
       }
     },
+    "Addresses in %@." : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Адреса из сети %@."
+          }
+        }
+      }
+    },
     "Advanced" : {
       "localizations" : {
         "ru" : {
@@ -549,6 +1295,36 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Все"
+          }
+        }
+      }
+    },
+    "All .%@ sites" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Все сайты .%@"
+          }
+        }
+      }
+    },
+    "All addresses" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Все адреса"
+          }
+        }
+      }
+    },
+    "All addresses go into the VPN." : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Все адреса идут в VPN."
           }
         }
       }
@@ -665,6 +1441,16 @@
         }
       }
     },
+    "Also match a site's address when no rule matches its name" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Ещё и адрес сайта, если ни одно правило не сработало по имени"
+          }
+        }
+      }
+    },
     "Any" : {
       "localizations" : {
         "ru" : {
@@ -706,6 +1492,16 @@
         }
       }
     },
+    "Applied when routing data refreshes. Keeps complete matching records and preserves originals; falls back to full files on failure." : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Применяется при обновлении данных маршрутизации. Сохраняет полные подходящие записи и оригиналы; при сбое используются полные файлы."
+          }
+        }
+      }
+    },
     "Apps & routes" : {
       "comment" : "Shown at run time through LocalizedStringKey; keep it although Xcode marks it stale.",
       "localizations" : {
@@ -713,6 +1509,36 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Приложения и маршруты"
+          }
+        }
+      }
+    },
+    "Apps get stand-in addresses, so the rules always see the site's name." : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Приложения получают подставные адреса, поэтому правила всегда видят имя сайта."
+          }
+        }
+      }
+    },
+    "Asked first" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Опрашивается первым"
+          }
+        }
+      }
+    },
+    "Asked for these sites only" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Опрашивается только для этих сайтов"
           }
         }
       }
@@ -783,6 +1609,16 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Доступно"
+          }
+        }
+      }
+    },
+    "Back to current" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Вернуться к текущему"
           }
         }
       }
@@ -971,12 +1807,32 @@
         }
       }
     },
+    "Bootstrap IP" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "IP-адрес сервера DoH"
+          }
+        }
+      }
+    },
     "By country" : {
       "localizations" : {
         "ru" : {
           "stringUnit" : {
             "state" : "translated",
             "value" : "По странам"
+          }
+        }
+      }
+    },
+    "By the server configuration’s rules" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "По правилам конфигурации сервера"
           }
         }
       }
@@ -1007,6 +1863,36 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Отменить проверки"
+          }
+        }
+      }
+    },
+    "Changes to %@ are not saved yet." : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Изменения в «%@» ещё не сохранены."
+          }
+        }
+      }
+    },
+    "Check a site" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Проверить сайт"
+          }
+        }
+      }
+    },
+    "Check a site or an address" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Проверить сайт или адрес"
           }
         }
       }
@@ -1051,6 +1937,16 @@
         }
       }
     },
+    "Checked from the top; the first group that matches decides." : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Проверяются сверху вниз; решает первая подходящая группа."
+          }
+        }
+      }
+    },
     "Checking VPN status" : {
       "localizations" : {
         "ru" : {
@@ -1071,12 +1967,32 @@
         }
       }
     },
+    "Choose a profile to see its rules" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Выберите профиль, чтобы увидеть его правила"
+          }
+        }
+      }
+    },
     "Choose a server before connecting." : {
       "localizations" : {
         "ru" : {
           "stringUnit" : {
             "state" : "translated",
             "value" : "Выберите сервер перед подключением."
+          }
+        }
+      }
+    },
+    "Choose a server to see the rules it uses." : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Выберите сервер, чтобы увидеть, какие правила он использует."
           }
         }
       }
@@ -1117,6 +2033,16 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Выберите основной и разрешённые серверы из одной подписки. Для автовыбора нужны как минимум два сервера и цели проверки с разными именами хостов."
+          }
+        }
+      }
+    },
+    "Close" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Закрыть"
           }
         }
       }
@@ -1237,6 +2163,16 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "При подключении сравнивается до 10 разрешённых серверов не дольше минуты по медиане трёх проверок через прокси. Рабочее подключение сохраняется, а разрешённые резервные серверы используются после подтверждённого сбоя. Перед новым сравнением отключитесь."
+          }
+        }
+      }
+    },
+    "Connect directly" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Подключаться напрямую"
           }
         }
       }
@@ -1845,6 +2781,26 @@
         }
       }
     },
+    "Discard" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Не сохранять"
+          }
+        }
+      }
+    },
+    "Discard changes?" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Не сохранять изменения?"
+          }
+        }
+      }
+    },
     "Disconnect" : {
       "localizations" : {
         "ru" : {
@@ -1965,6 +2921,9 @@
         }
       }
     },
+    "DoH" : {
+      "shouldTranslate" : false
+    },
     "Domain list" : {
       "localizations" : {
         "ru" : {
@@ -2055,6 +3014,16 @@
         }
       }
     },
+    "Download needs attention" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Загрузка требует внимания"
+          }
+        }
+      }
+    },
     "Download options" : {
       "localizations" : {
         "ru" : {
@@ -2071,6 +3040,26 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Загружено"
+          }
+        }
+      }
+    },
+    "Downloaded domain lists" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Скачиваемые списки доменов"
+          }
+        }
+      }
+    },
+    "Downloaded lists — checked after the rules above, in this order" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Скачиваемые списки — после правил выше, по порядку"
           }
         }
       }
@@ -2105,6 +3094,26 @@
         }
       }
     },
+    "Earlier rules take all of it." : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Правила выше перехватывают его полностью."
+          }
+        }
+      }
+    },
+    "Earlier rules take some of it." : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Правила выше перехватывают часть адресов."
+          }
+        }
+      }
+    },
     "Edit DNS: %@" : {
       "localizations" : {
         "ru" : {
@@ -2125,12 +3134,32 @@
         }
       }
     },
+    "Edit as text" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Изменить текстом"
+          }
+        }
+      }
+    },
     "Edit routing" : {
       "localizations" : {
         "ru" : {
           "stringUnit" : {
             "state" : "translated",
             "value" : "Изменить маршрутизацию"
+          }
+        }
+      }
+    },
+    "Edit routing and DNS" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Изменить маршрутизацию и DNS"
           }
         }
       }
@@ -2291,6 +3320,16 @@
         }
       }
     },
+    "Enter a site name or an address." : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Введите имя сайта или адрес."
+          }
+        }
+      }
+    },
     "Error" : {
       "localizations" : {
         "ru" : {
@@ -2393,6 +3432,56 @@
                 }
               }
             }
+          }
+        }
+      }
+    },
+    "Every address outside %@." : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Все адреса вне %@."
+          }
+        }
+      }
+    },
+    "Every address outside this list." : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Все адреса вне этого списка."
+          }
+        }
+      }
+    },
+    "Every name that ends in .%@." : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Все имена, оканчивающиеся на .%@."
+          }
+        }
+      }
+    },
+    "Everything else" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Всё остальное"
+          }
+        }
+      }
+    },
+    "Everything else: %@" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Всё остальное: %@"
           }
         }
       }
@@ -2539,6 +3628,9 @@
         }
       }
     },
+    "Fake DNS" : {
+      "shouldTranslate" : false
+    },
     "Fallback hosts" : {
       "localizations" : {
         "ru" : {
@@ -2589,6 +3681,26 @@
         }
       }
     },
+    "Fixed" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Хосты"
+          }
+        }
+      }
+    },
+    "Fixed addresses" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Постоянные адреса"
+          }
+        }
+      }
+    },
     "Follow system" : {
       "localizations" : {
         "ru" : {
@@ -2599,12 +3711,32 @@
         }
       }
     },
+    "For %@" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Для «%@»"
+          }
+        }
+      }
+    },
     "For a network that is not connected now" : {
       "localizations" : {
         "ru" : {
           "stringUnit" : {
             "state" : "translated",
             "value" : "Для сети, к которой вы сейчас не подключены"
+          }
+        }
+      }
+    },
+    "For the site and its subdomains only, use domain:%@." : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Чтобы выбрать только сайт и его поддомены, используйте domain:%@."
           }
         }
       }
@@ -2635,6 +3767,16 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Как у сервера"
+          }
+        }
+      }
+    },
+    "From the server’s configuration, else 1.1.1.1." : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Из конфигурации сервера, иначе 1.1.1.1."
           }
         }
       }
@@ -3083,6 +4225,16 @@
         }
       }
     },
+    "In use" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Используется"
+          }
+        }
+      }
+    },
     "Inbound credentials" : {
       "localizations" : {
         "ru" : {
@@ -3210,6 +4362,16 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "При входе в доверенную сеть VPN остаётся как есть."
+          }
+        }
+      }
+    },
+    "Keep domain identity for routing" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Сохранять домены для маршрутизации"
           }
         }
       }
@@ -3397,6 +4559,26 @@
         }
       }
     },
+    "List files" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Файлы списков"
+          }
+        }
+      }
+    },
+    "List from %@" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Список с %@"
+          }
+        }
+      }
+    },
     "Listener credentials" : {
       "localizations" : {
         "ru" : {
@@ -3457,6 +4639,16 @@
         }
       }
     },
+    "Local network" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Локальная сеть"
+          }
+        }
+      }
+    },
     "Local proxy" : {
       "localizations" : {
         "ru" : {
@@ -3483,6 +4675,26 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Журнал"
+          }
+        }
+      }
+    },
+    "Looks up the address of each such site" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Ищет адрес каждого такого сайта"
+          }
+        }
+      }
+    },
+    "Lookups" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Запросы"
           }
         }
       }
@@ -3579,6 +4791,16 @@
         }
       }
     },
+    "Managed lists need attention" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Управляемые списки требуют внимания"
+          }
+        }
+      }
+    },
     "Manual" : {
       "localizations" : {
         "ru" : {
@@ -3609,12 +4831,62 @@
         }
       }
     },
+    "Match a site's address, looked up when a network list is checked" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Адрес сайта, найденный, когда очередь доходит до сетевого списка"
+          }
+        }
+      }
+    },
+    "Match only connections made to an address" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Только соединения по адресу"
+          }
+        }
+      }
+    },
     "Matching domains use direct DNS; the others use remote DNS. Off preserves ordered fallback." : {
       "localizations" : {
         "ru" : {
           "stringUnit" : {
             "state" : "translated",
             "value" : "Подходящие домены используют прямой DNS, остальные — удалённый. Если выключено, остаётся порядок с запасным вариантом."
+          }
+        }
+      }
+    },
+    "Matching rule in step %lld:" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Подходящее правило на шаге %lld:"
+          }
+        }
+      }
+    },
+    "May be" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Возможно:"
+          }
+        }
+      }
+    },
+    "May stop at step %lld:" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Может остановиться на шаге %lld:"
           }
         }
       }
@@ -3649,12 +4921,78 @@
         }
       }
     },
+    "Move down" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Ниже"
+          }
+        }
+      }
+    },
+    "Move up" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Выше"
+          }
+        }
+      }
+    },
     "Name" : {
       "localizations" : {
         "ru" : {
           "stringUnit" : {
             "state" : "translated",
             "value" : "Название"
+          }
+        }
+      }
+    },
+    "Names that contain “%@”, such as www.%@, and also %@.example.net." : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Names that contain “%1$@”, such as www.%1$@, and also %1$@.example.net."
+          }
+        },
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Имена, в которых есть «%1$@»: например, www.%1$@, но и %1$@.example.net."
+          }
+        }
+      }
+    },
+    "Names that contain “%@”." : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Имена, в которых есть «%@»."
+          }
+        }
+      }
+    },
+    "Names that match the pattern %@." : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Имена, подходящие под шаблон %@."
+          }
+        }
+      }
+    },
+    "Names without a dot that contain “%@”." : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Имена без точки, в которых есть «%@»."
           }
         }
       }
@@ -3679,6 +5017,56 @@
         }
       }
     },
+    "Network lists" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Сетевые списки"
+          }
+        }
+      }
+    },
+    "Network lists (geoip: lists, addresses and networks) see a connection's address. A site's name has none until it is looked up; this says when that happens." : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Сетевые списки (списки geoip:, адреса и сети) проверяют адрес соединения. У имени сайта адреса нет, пока его не найдут; здесь задаётся, когда это происходит."
+          }
+        }
+      }
+    },
+    "Network lists also match a site's address when no rule matches its name" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Если ни одно правило не сработало по имени сайта, его адрес проверяется по сетевым спискам"
+          }
+        }
+      }
+    },
+    "Network lists match a site's address, looked up when they are checked" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Адрес сайта ищется, когда очередь доходит до сетевого списка"
+          }
+        }
+      }
+    },
+    "Network lists match only connections made to an address" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Сетевые списки срабатывают только для соединений по адресу"
+          }
+        }
+      }
+    },
     "Network name" : {
       "localizations" : {
         "ru" : {
@@ -3689,12 +5077,52 @@
         }
       }
     },
+    "Network routes" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Сетевые маршруты"
+          }
+        }
+      }
+    },
+    "Network rules above are checked against its address first. Enter the address to check them." : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Правила сетей выше сначала проверяются по его адресу. Введите адрес, чтобы проверить их."
+          }
+        }
+      }
+    },
+    "Networks" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Сети"
+          }
+        }
+      }
+    },
     "Never" : {
       "localizations" : {
         "ru" : {
           "stringUnit" : {
             "state" : "translated",
             "value" : "Никогда"
+          }
+        }
+      }
+    },
+    "Never applies: a group above takes all of it." : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Не действует: группа выше забирает всё."
           }
         }
       }
@@ -3749,6 +5177,16 @@
         }
       }
     },
+    "No custom routing" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Без своей маршрутизации"
+          }
+        }
+      }
+    },
     "No enabled routing profiles. Enable a profile in Routing." : {
       "localizations" : {
         "ru" : {
@@ -3789,12 +5227,82 @@
         }
       }
     },
+    "No more downloaded lists fit in this profile." : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "В профиль больше не помещаются загружаемые списки."
+          }
+        }
+      }
+    },
+    "No routing profile: all traffic goes to the server, unless the server’s own configuration has rules." : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Нет профиля маршрутизации: весь трафик идёт на сервер, если в конфигурации самого сервера нет правил."
+          }
+        }
+      }
+    },
+    "No rule has “%@” in its name." : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Ни в одном правиле нет «%@» в имени."
+          }
+        }
+      }
+    },
+    "No rule takes it, so it goes where everything else goes." : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Ни одно правило его не выбирает, поэтому он идёт туда же, куда всё остальное."
+          }
+        }
+      }
+    },
+    "No rules" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Нет правил"
+          }
+        }
+      }
+    },
+    "No rules: every connection goes on to step %lld." : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Правил нет: все соединения идут дальше, на шаг %lld."
+          }
+        }
+      }
+    },
     "No server selected" : {
       "localizations" : {
         "ru" : {
           "stringUnit" : {
             "state" : "translated",
             "value" : "Сервер не выбран"
+          }
+        }
+      }
+    },
+    "No site rule takes it, so Xray checks its address against the network rules next. Enter the address to check that." : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Ни одно правило сайтов его не выбирает, поэтому дальше Xray проверяет его адрес по правилам сетей. Введите адрес, чтобы проверить это."
           }
         }
       }
@@ -3829,12 +5337,32 @@
         }
       }
     },
+    "None. A list from a URL adds its sites to a group." : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Нет. Список по ссылке добавляет свои сайты в группу."
+          }
+        }
+      }
+    },
     "None. Every Wi-Fi network connects." : {
       "localizations" : {
         "ru" : {
           "stringUnit" : {
             "state" : "translated",
             "value" : "Нет. Подключение в любой сети Wi-Fi."
+          }
+        }
+      }
+    },
+    "Not checked, their contents are not read: %@" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Не проверены, их содержимое не прочитано: %@"
           }
         }
       }
@@ -3969,6 +5497,36 @@
         }
       }
     },
+    "On: it answers only these sites, and the first answers the rest. Off: it is asked when the first fails or takes over 2 s." : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Вкл.: он отвечает только для этих сайтов, остальные — первый. Выкл.: он опрашивается, если первый не ответил или отвечает дольше 2 с."
+          }
+        }
+      }
+    },
+    "One IPv4/IPv6 address, CIDR, or geoip: target per line." : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Один адрес IPv4/IPv6, CIDR или цель geoip: на строку."
+          }
+        }
+      }
+    },
+    "One domain, full:, domain:, regexp:, or geosite: target per line." : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Один домен или цель full:, domain:, regexp: или geosite: на строку."
+          }
+        }
+      }
+    },
     "One hostname per line, up to 8. Your subscription token will also be sent to these hosts. Add only hosts you trust." : {
       "localizations" : {
         "ru" : {
@@ -3995,6 +5553,16 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "В сети"
+          }
+        }
+      }
+    },
+    "Only %@, not its subdomains." : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Только %@, без поддоменов."
           }
         }
       }
@@ -4069,6 +5637,16 @@
         }
       }
     },
+    "Order: %@" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Порядок: %@"
+          }
+        }
+      }
+    },
     "Ordered fallback" : {
       "localizations" : {
         "ru" : {
@@ -4095,6 +5673,16 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Другие местоположения"
+          }
+        }
+      }
+    },
+    "Other profiles" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Другие профили"
           }
         }
       }
@@ -4266,6 +5854,16 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Проблема отмечена в %@. Когда закончите, экспортируйте запись в разделе «Диагностика»."
+          }
+        }
+      }
+    },
+    "Profile details" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Сведения о профиле"
           }
         }
       }
@@ -4610,22 +6208,22 @@
         }
       }
     },
-    "Recovery requires the kill switch and no bypass or provider routing rules." : {
+    "Recovery requires the kill switch and no bypass routes." : {
       "localizations" : {
         "ru" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Для восстановления нужны «Kill switch» и отсутствие правил обхода и маршрутизации провайдера."
+            "value" : "Для восстановления нужны «Kill switch» и отсутствие правил обхода."
           }
         }
       }
     },
-    "Recovery runs while the app is open, with at most 6 attempts over 2 minutes. Verified traffic checks and fallback require Include all networks, both default routes, and no bypass or provider routing rules. Keep selected server can reconnect with custom routes without claiming verified traffic. On Demand in General settings controls iOS background reconnects." : {
+    "Recovery runs while the app is open, with at most 6 attempts over 2 minutes. Backups require Include all networks and both default routes with no bypass. With routing rules the app does not check traffic itself; the tunnel still moves to a backup server that has the same rules. Keep selected server can reconnect with custom routes without claiming verified traffic. On Demand in General settings controls iOS background reconnects." : {
       "localizations" : {
         "ru" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Восстановление работает, пока приложение открыто: не более 6 попыток за 2 минуты. Проверке трафика и переходу на резервные серверы нужны «Включать все сети», оба маршрута по умолчанию и отсутствие правил обхода и маршрутизации провайдера. «Оставлять выбранный сервер» может переподключаться с пользовательскими маршрутами, не подтверждая трафик. Фоновым переподключением iOS управляет «По требованию» в общих настройках."
+            "value" : "Восстановление работает, пока приложение открыто: не более 6 попыток за 2 минуты. Резервным серверам нужны «Включать все сети» и оба маршрута по умолчанию без правил обхода. С правилами маршрутизации приложение само не проверяет трафик; туннель всё равно переходит на резервный сервер с теми же правилами. «Оставлять выбранный сервер» может переподключаться с пользовательскими маршрутами, не подтверждая трафик. Фоновым переподключением iOS управляет «По требованию» в общих настройках."
           }
         }
       }
@@ -4726,6 +6324,16 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Обновить список"
+          }
+        }
+      }
+    },
+    "Refresh routing data" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Обновить данные маршрутизации"
           }
         }
       }
@@ -5020,6 +6628,16 @@
         }
       }
     },
+    "Reset to subscription version" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Вернуть версию из подписки"
+          }
+        }
+      }
+    },
     "Resolve domains for routing" : {
       "localizations" : {
         "ru" : {
@@ -5046,6 +6664,16 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Эти имена хостов разрешаются в указанные вами адреса. Имена хостов не должны повторяться."
+          }
+        }
+      }
+    },
+    "Resolver IP" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "IP-адрес резолвера"
           }
         }
       }
@@ -5400,6 +7028,16 @@
         }
       }
     },
+    "Server not answering; moving to a backup" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Сервер не отвечает; переход на запасной"
+          }
+        }
+      }
+    },
     "Server order" : {
       "localizations" : {
         "ru" : {
@@ -5635,6 +7273,26 @@
         }
       }
     },
+    "Sites" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Сайты"
+          }
+        }
+      }
+    },
+    "Sites go to" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Сайты идут в"
+          }
+        }
+      }
+    },
     "Size reduction" : {
       "localizations" : {
         "ru" : {
@@ -5691,6 +7349,16 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Остановлено"
+          }
+        }
+      }
+    },
+    "Stops at step %lld:" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Останавливается на шаге %lld:"
           }
         }
       }
@@ -5985,6 +7653,16 @@
         }
       }
     },
+    "The address %@." : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Адрес %@."
+          }
+        }
+      }
+    },
     "The address could not be looked up. Check this device’s network and DNS, then retry." : {
       "localizations" : {
         "ru" : {
@@ -6125,6 +7803,26 @@
         }
       }
     },
+    "The profile’s file has no list named %@, so this rule matches nothing." : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "В файле профиля нет списка %@, поэтому это правило ничего не выбирает."
+          }
+        }
+      }
+    },
+    "The profile’s list files are not downloaded yet. Type a list as geosite:name or geoip:name." : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Файлы списков профиля ещё не загружены. Введите список как geosite:имя или geoip:имя."
+          }
+        }
+      }
+    },
     "The provider" : {
       "localizations" : {
         "ru" : {
@@ -6231,6 +7929,16 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Не удалось обновить запись. Проверьте свободное место и повторите."
+          }
+        }
+      }
+    },
+    "The rules as edited can’t be read, so the check can’t run." : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Правила в этом виде не удаётся прочитать, поэтому проверка не выполняется."
           }
         }
       }
@@ -6411,6 +8119,16 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Этот экспорт может содержать секретные учётные данные серверов. Делитесь им только с теми, кому доверяете."
+          }
+        }
+      }
+    },
+    "This profile can’t be read, so its rules aren’t shown." : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Этот профиль не удаётся прочитать, поэтому его правила не показаны."
           }
         }
       }
@@ -6675,6 +8393,26 @@
         }
       }
     },
+    "Turn on and use for %@" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Включить и использовать для «%@»"
+          }
+        }
+      }
+    },
+    "Type a site to see where it goes." : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Чтобы узнать, куда пойдёт сайт, введите его имя."
+          }
+        }
+      }
+    },
     "UDP" : {
       "shouldTranslate" : false
     },
@@ -6724,6 +8462,16 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Недоступный сервер"
+          }
+        }
+      }
+    },
+    "Undo" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Отменить"
           }
         }
       }
@@ -6778,6 +8526,16 @@
         }
       }
     },
+    "Use %@" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Использовать %@"
+          }
+        }
+      }
+    },
     "Use a different hostname. Only repeated classified timeouts at both targets permit cycling through your allowed servers." : {
       "localizations" : {
         "ru" : {
@@ -6828,6 +8586,26 @@
         }
       }
     },
+    "Use for %@" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Использовать для «%@»"
+          }
+        }
+      }
+    },
+    "Use it only for some sites" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Только для некоторых сайтов"
+          }
+        }
+      }
+    },
     "Use last successful server" : {
       "localizations" : {
         "ru" : {
@@ -6844,6 +8622,16 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Как в профиле"
+          }
+        }
+      }
+    },
+    "Use proxy" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Использовать прокси"
           }
         }
       }
@@ -6868,6 +8656,26 @@
         }
       }
     },
+    "Used for no site: its site list is empty" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Ни для каких сайтов: список сайтов для него пуст"
+          }
+        }
+      }
+    },
+    "Used when the first fails or takes over 2 s" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Если первый не ответил или отвечает дольше 2 с"
+          }
+        }
+      }
+    },
     "User agent" : {
       "localizations" : {
         "ru" : {
@@ -6884,6 +8692,16 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Имя пользователя"
+          }
+        }
+      }
+    },
+    "Uses Fake DNS. With real DNS, domain rules depend on supported HTTP/TLS/QUIC sniffing; encrypted hostnames and other protocols may require IP rules." : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Использует Fake DNS. С обычным DNS правила по доменам зависят от поддерживаемого распознавания HTTP/TLS/QUIC; для зашифрованных имён и других протоколов могут понадобиться правила по IP."
           }
         }
       }
@@ -7048,6 +8866,54 @@
         }
       }
     },
+    "You are looking at “%@”. %@ has no routing profile now." : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "You are looking at “%1$@”. %2$@ has no routing profile now."
+          }
+        },
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Вы смотрите «%1$@». У «%2$@» сейчас нет своей маршрутизации."
+          }
+        }
+      }
+    },
+    "You are looking at “%@”. %@ has “%@”, which is turned off." : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "You are looking at “%1$@”. %2$@ has “%3$@”, which is turned off."
+          }
+        },
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Вы смотрите «%1$@». Для «%2$@» выбран «%3$@», но он выключен."
+          }
+        }
+      }
+    },
+    "You are looking at “%@”. %@ runs “%@” now." : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "You are looking at “%1$@”. %2$@ runs “%3$@” now."
+          }
+        },
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Вы смотрите «%1$@». Для «%2$@» сейчас работает «%3$@»."
+          }
+        }
+      }
+    },
     "Your override" : {
       "localizations" : {
         "ru" : {
@@ -7074,6 +8940,76 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Ваша маршрутизация, ваш выбор"
+          }
+        }
+      }
+    },
+    "and %lld more" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "и ещё %lld"
+          }
+        }
+      }
+    },
+    "answered without a lookup" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "отвечаются без запроса"
+          }
+        }
+      }
+    },
+    "asked in this order" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "опрашиваются по порядку"
+          }
+        }
+      }
+    },
+    "by %@" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "по правилу %@"
+          }
+        }
+      }
+    },
+    "contains" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "содержит"
+          }
+        }
+      }
+    },
+    "downloaded list" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "загружаемый список"
+          }
+        }
+      }
+    },
+    "for %@" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "для %@"
           }
         }
       }
@@ -7141,6 +9077,26 @@
         }
       }
     },
+    "in %@" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "в «%@»"
+          }
+        }
+      }
+    },
+    "its lookups go" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "его запросы идут"
+          }
+        }
+      }
+    },
     "its subscription" : {
       "localizations" : {
         "ru" : {
@@ -7151,12 +9107,232 @@
         }
       }
     },
+    "networks" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "сети"
+          }
+        }
+      }
+    },
+    "never applies" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "не действует"
+          }
+        }
+      }
+    },
     "no network was available" : {
       "localizations" : {
         "ru" : {
           "stringUnit" : {
             "state" : "translated",
             "value" : "сеть была недоступна"
+          }
+        }
+      }
+    },
+    "no rule takes it." : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "ни одно правило его не выбирает."
+          }
+        }
+      }
+    },
+    "no rules" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "без правил"
+          }
+        }
+      }
+    },
+    "not used" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "нигде не используется"
+          }
+        }
+      }
+    },
+    "routing.dns.for %@" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "For %@"
+          }
+        },
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Для: %@"
+          }
+        }
+      }
+    },
+    "routing.group.block" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Block"
+          }
+        },
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Блокировка"
+          }
+        }
+      }
+    },
+    "routing.group.direct" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Direct"
+          }
+        },
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Напрямую"
+          }
+        }
+      }
+    },
+    "routing.group.proxy" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Proxy"
+          }
+        },
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Прокси"
+          }
+        }
+      }
+    },
+    "routing.profile.edited" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Edited"
+          }
+        },
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Изменён"
+          }
+        }
+      }
+    },
+    "routing.profile.off" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Off"
+          }
+        },
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Выключен"
+          }
+        }
+      }
+    },
+    "routing.profile.on" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "On"
+          }
+        },
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Включён"
+          }
+        }
+      }
+    },
+    "routing.remove" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Remove"
+          }
+        },
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Удалить"
+          }
+        }
+      }
+    },
+    "routing.source.custom" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Custom"
+          }
+        },
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Свой"
+          }
+        }
+      }
+    },
+    "routing.source.subscription" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Subscription"
+          }
+        },
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Из подписки"
+          }
+        }
+      }
+    },
+    "sites" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "сайты"
           }
         }
       }
@@ -7191,12 +9367,32 @@
         }
       }
     },
+    "this address does not go into the VPN." : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "этот адрес не идёт в VPN."
+          }
+        }
+      }
+    },
     "this group" : {
       "localizations" : {
         "ru" : {
           "stringUnit" : {
             "state" : "translated",
             "value" : "этой группы"
+          }
+        }
+      }
+    },
+    "turned off" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "выключен"
           }
         }
       }

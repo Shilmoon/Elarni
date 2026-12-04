@@ -54,9 +54,14 @@ func OnSocketPathChange(f func()) (remove func()) {
 }
 
 // SocketPathChanged runs the functions registered with OnSocketPathChange, after forgetting
-// which address of each UDP server name answered last.
+// which address of each UDP server name answered last, asking for the check that ends the TCP
+// sockets left on a gone path, which runs on its own, and moving the UDP sockets whose interface
+// no longer reaches their server where an embedder moves them (Elarni).
 func SocketPathChanged() {
+	pathGeneration.Add(1)
 	forgetUDPWorking()
+	requestPathCheck(nil)
+	movePacketSockets()
 	socketPathListeners.Lock()
 	listeners := make([]func(), 0, len(socketPathListeners.all))
 	for _, f := range socketPathListeners.all {
@@ -65,6 +70,42 @@ func SocketPathChanged() {
 	socketPathListeners.Unlock()
 	for _, f := range listeners {
 		f()
+	}
+}
+
+// udpControl is the control of the system dialer's UDP sockets to destAddr: the external controllers, the
+// outbound's socket options and the required controller, which need the destination (ListenPacket supplies
+// a local address). Nil when there is nothing to apply. Elarni: shared with RouteStateOf, whose probe must
+// take the path a socket of the same dial takes.
+func udpControl(ctx context.Context, destAddr *net.UDPAddr, sockopt *SocketConfig) func(network, address string, c syscall.RawConn) error {
+	if sockopt == nil && len(Controllers) == 0 && RequiredSocketController == nil {
+		return nil
+	}
+	return func(network, _ string, c syscall.RawConn) error {
+		// ListenPacket supplies a local address; dialer controllers need the destination.
+		for _, ctl := range Controllers {
+			if err := ctl(network, destAddr.String(), c); err != nil {
+				return errors.New("failed to apply external controller").Base(err)
+			}
+		}
+		if sockopt != nil {
+			var sockErr, controlErr error
+			controlErr = c.Control(func(fd uintptr) {
+				if sockErr = applyOutboundSocketOptions(network, destAddr.String(), fd, sockopt); sockErr != nil {
+					errors.LogInfoInner(ctx, sockErr, "failed to apply socket options")
+				}
+			})
+			if _, ok := sockErr.(*BindError); ok {
+				return sockErr
+			}
+			if controlErr != nil {
+				return controlErr
+			}
+		}
+		if RequiredSocketController != nil {
+			return RequiredSocketController(network, destAddr.String(), c)
+		}
+		return nil
 	}
 }
 
@@ -126,34 +167,8 @@ func (d *DefaultSystemDialer) Dial(ctx context.Context, src net.Address, dest ne
 			}
 		}
 		var lc net.ListenConfig
-		if sockopt != nil || len(Controllers) > 0 || RequiredSocketController != nil {
-			lc.Control = func(network, _ string, c syscall.RawConn) error {
-				// ListenPacket supplies a local address; dialer controllers need the destination.
-				for _, ctl := range Controllers {
-					if err := ctl(network, destAddr.String(), c); err != nil {
-						return errors.New("failed to apply external controller").Base(err)
-					}
-				}
-				if sockopt != nil {
-					var sockErr, controlErr error
-					controlErr = c.Control(func(fd uintptr) {
-						if sockErr = applyOutboundSocketOptions(network, destAddr.String(), fd, sockopt); sockErr != nil {
-							errors.LogInfoInner(ctx, sockErr, "failed to apply socket options")
-						}
-					})
-					if _, ok := sockErr.(*BindError); ok {
-						return sockErr
-					}
-					if controlErr != nil {
-						return controlErr
-					}
-				}
-				if RequiredSocketController != nil {
-					return RequiredSocketController(network, destAddr.String(), c)
-				}
-				return nil
-			}
-		}
+		lc.Control = udpControl(ctx, destAddr, sockopt)
+		generation := pathGeneration.Load()
 		packetConn, err := lc.ListenPacket(ctx, srcAddr.Network(), srcAddr.String())
 		var bindErr *BindError
 		if err != nil && runtime.GOOS == "windows" && goerrors.As(err, &bindErr) {
@@ -167,6 +182,10 @@ func (d *DefaultSystemDialer) Dial(ctx context.Context, src net.Address, dest ne
 		}
 		packetConn, err = ensureUDPSendCapacity(packetConn, err)
 		if err != nil {
+			return nil, err
+		}
+		// Elarni: an embedder that binds sockets to an interface moves them after a network change.
+		if err := trackPacketSocket(ctx, packetConn, destAddr, src, sockopt, generation); err != nil {
 			return nil, err
 		}
 		return &net.PacketConnWrapper{
@@ -235,7 +254,12 @@ func (d *DefaultSystemDialer) Dial(ctx context.Context, src net.Address, dest ne
 		}
 	}
 
-	return dialer.DialContext(ctx, dest.Network.SystemString(), dest.NetAddr())
+	generation := pathGeneration.Load()
+	conn, err := dialer.DialContext(ctx, dest.Network.SystemString(), dest.NetAddr())
+	if err == nil {
+		trackPathSocket(ctx, conn, dialer, sockopt, generation)
+	}
+	return conn, err
 }
 
 func (d *DefaultSystemDialer) DestIpAddress() net.IP {

@@ -527,3 +527,92 @@ fn fuzz_profile_compiler() {
         accepted
     });
 }
+
+/// The shared subscription cases as request payloads: (operation, payload).
+fn subscription_seeds() -> Vec<(String, Value)> {
+    let schedule: Value =
+        serde_json::from_str(include_str!("../tests/fixtures/subscription_schedule.json"))
+            .expect("schedule fixture");
+    let merge: Value =
+        serde_json::from_str(include_str!("../tests/fixtures/subscription_merge.json"))
+            .expect("merge fixture");
+    let mut seeds = Vec::new();
+    for case in schedule["cases"].as_array().into_iter().flatten() {
+        let mut payload = json!({"op": case["op"], "now": schedule["now"], "hours": case["hours"]});
+        for key in ["state", "jitter", "code", "manual", "at"] {
+            if let Some(value) = case.get(key) {
+                payload[key] = value.clone();
+            }
+        }
+        seeds.push(("subscriptionSchedule".to_owned(), payload));
+    }
+    let resolve = |nodes: &Value| {
+        let mut nodes = nodes.clone();
+        for node in nodes.as_array_mut().into_iter().flatten() {
+            if let Some(name) = node["config"].as_str() {
+                node["config"] = merge["configs"][name].clone();
+            }
+        }
+        nodes
+    };
+    for case in merge["cases"].as_array().into_iter().flatten() {
+        let mut payload = json!({"previous": resolve(&case["previous"]), "imported": resolve(&case["imported"]), "now": merge["now"]});
+        for key in ["selected", "automation", "explicitImport", "importSkipped"] {
+            if let Some(value) = case.get(key) {
+                payload[key] = value.clone();
+            }
+        }
+        seeds.push(("subscriptionMerge".to_owned(), payload));
+    }
+    seeds
+}
+
+#[test]
+fn fuzz_subscription_schedule_and_merge() {
+    use crate::subscription::{MergeRequest, ScheduleRequest, merge, schedule};
+    let seeds = subscription_seeds();
+    let donors: Vec<Value> = seeds.iter().map(|(_, payload)| payload.clone()).collect();
+    let mut keys = BTreeSet::new();
+    donors.iter().for_each(|donor| keys_of(donor, &mut keys));
+    let keys: Vec<String> = keys.into_iter().collect();
+    let mutate = |fuzzer: &mut Fuzzer, seed: &(String, Value), _: &[(String, Value)]| {
+        (seed.0.clone(), mutate_json(fuzzer, &seed.1, &donors, &keys))
+    };
+    Fuzzer::new().run("subscription", seeds, mutate, |(operation, payload)| {
+        if operation == "subscriptionSchedule" {
+            let Ok(request) = serde_json::from_value::<ScheduleRequest>(payload.clone()) else {
+                return false;
+            };
+            let (op, now) = (request.op.clone(), request.now);
+            let Ok(reply) = schedule(request) else {
+                return false;
+            };
+            if op == "success" {
+                let next = reply["state"]["nextRefreshAt"].as_f64().expect("next time");
+                assert!((now + 900.0..=now + 604_800.0).contains(&next), "{reply}");
+            }
+            return true;
+        }
+        let Ok(request) = serde_json::from_value::<MergeRequest>(payload.clone()) else {
+            return false;
+        };
+        let accepted = request.imported.iter().filter(|node| !node.refused).count();
+        let Ok(reply) = merge(request) else {
+            return false;
+        };
+        assert_eq!(reply.nodes.len(), accepted);
+        let mut ids = BTreeSet::new();
+        for node in &reply.nodes {
+            if let Some(id) = &node.previous_id {
+                assert!(ids.insert(id.clone()), "{id} continued twice");
+            }
+        }
+        for candidate in &reply.selection.candidates {
+            if let crate::subscription::Candidate::Here { position } = candidate {
+                assert!(*position < reply.nodes.len());
+            }
+        }
+        assert!(reply.skipped.kinds.len() <= 5);
+        true
+    });
+}

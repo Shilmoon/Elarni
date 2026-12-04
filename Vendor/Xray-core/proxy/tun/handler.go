@@ -54,14 +54,43 @@ type Handler struct {
 
 // fakeAddress reports an address FakeDNS gave out for a name.
 func (t *Handler) fakeAddress(address net.Address) bool {
-	engine := t.fakeDNS.Load()
+	return fakeDNSAddress(t.fakeDNS.Load(), address)
+}
+
+// fakeDNSAddress reports an address FakeDNS gave out for a name; engine is the instance's FakeDNS pool, nil
+// without one. The TUN and SocketFlows share it and the two below (Elarni).
+func fakeDNSAddress(engine *dns.FakeDNSEngineRev0, address net.Address) bool {
 	return engine != nil && address.Family().IsIP() && (*engine).IsIPInIPPool(address)
 }
 
+// flowRules is what the dispatcher (app/dispatcher) tells of a UDP socket's flow and of the tunnel's moves.
+type flowRules interface {
+	SharesOutbound(ctx context.Context, flow *routing_session.FlowRoute, original, target net.Destination) bool
+	Moves() uint64
+	InUse(ctx context.Context) (context.Context, uint64)
+}
+
+// attach gives the UDP flows of a stack what this handler knows of FakeDNS, the rules and the tunnel's moves.
+func (t *Handler) attach(u *udpConnectionHandler) {
+	u.fake, u.real, u.alike = t.fakeAddress, t.realAddress, t.sharesRoute
+	// Without a dispatcher that tells of moves the names are looked up by this core's DNS, as they were.
+	u.inUse = func() (context.Context, uint64) { return t.ctx, 0 }
+	if rules, ok := t.dispatcher.(flowRules); ok {
+		u.moves = rules.Moves
+		u.inUse = func() (context.Context, uint64) { return rules.InUse(t.ctx) }
+	}
+}
+
 // realAddress looks up the address of the name a FakeDNS address stands for, in that address's family, by
-// this core's DNS: the lookup the app would have made itself without FakeDNS.
-func (t *Handler) realAddress(fake net.Address) (net.Address, error) {
-	engine := t.fakeDNS.Load()
+// this core's DNS: the lookup the app would have made itself without FakeDNS. The DNS is the one ctx is
+// pinned to (Elarni: the one in use when the app first sent to the name, udp_fullcone.go).
+func (t *Handler) realAddress(ctx context.Context, fake net.Address) (net.Address, error) {
+	return fakeDNSRealAddress(ctx, t.fakeDNS.Load(), fake)
+}
+
+// fakeDNSRealAddress looks up the address of the name a FakeDNS address stands for, in that address's
+// family, by the DNS of the core in ctx: the lookup the app would have made itself without FakeDNS.
+func fakeDNSRealAddress(ctx context.Context, engine *dns.FakeDNSEngineRev0, fake net.Address) (net.Address, error) {
 	if engine == nil {
 		return nil, errors.New("no FakeDNS")
 	}
@@ -73,29 +102,39 @@ func (t *Handler) realAddress(fake net.Address) (net.Address, error) {
 	if fake.Family().IsIPv6() {
 		strategy = internet.DomainStrategy_FORCE_IP6
 	}
-	ips, err := internet.LookupForIPContext(t.ctx, name, strategy, nil)
+	ips, err := internet.LookupForIPContext(ctx, name, strategy, nil)
 	if err != nil {
 		return nil, errors.New("failed to look up ", name).Base(err)
 	}
 	return net.IPAddress(ips[0]), nil
 }
 
-// sharesRoute reports whether the rules send what a socket sends to the FakeDNS address fake to the outbound
-// that the socket's flow, whose route the dispatcher noted in flow, went to. It waits until that flow is
-// routed. A dispatcher that cannot tell leaves every name in the socket's flow.
-func (t *Handler) sharesRoute(flow *routing_session.FlowRoute, fake net.Destination) bool {
-	rules, ok := t.dispatcher.(interface {
-		SharesOutbound(flow *routing_session.FlowRoute, original, target net.Destination) bool
-	}) // app/dispatcher
-	engine := t.fakeDNS.Load()
-	if !ok || engine == nil {
+// sharesRoute reports whether the rules ctx is pinned to send what a socket sends to dst, by its name when
+// dst is a FakeDNS address, to the outbound that the socket's flow, whose route the dispatcher noted in
+// flow, went to. It waits until that flow is routed. A dispatcher that cannot tell leaves every peer in the
+// socket's flow.
+func (t *Handler) sharesRoute(ctx context.Context, flow *routing_session.FlowRoute, dst net.Destination) bool {
+	return destinationSharesRoute(ctx, t.dispatcher, t.fakeDNS.Load(), flow, dst)
+}
+
+// destinationSharesRoute reports whether the rules ctx is pinned to send what a socket sends to dst (a
+// FakeDNS address, a literal IP, or a domain name) to the outbound that the socket's flow, whose route
+// dispatcher noted in flow, went to. It waits until that flow is routed. A dispatcher that cannot
+// tell leaves every destination in the socket's flow.
+func destinationSharesRoute(ctx context.Context, dispatcher routing.Dispatcher, engine *dns.FakeDNSEngineRev0, flow *routing_session.FlowRoute, dst net.Destination) bool {
+	rules, ok := dispatcher.(flowRules)
+	if !ok {
 		return true
 	}
-	name := (*engine).GetDomainFromFakeDNS(fake.Address)
-	if name == "" {
-		return true // realAddress says so
+	target := dst
+	if fakeDNSAddress(engine, dst.Address) {
+		name := (*engine).GetDomainFromFakeDNS(dst.Address)
+		if name == "" {
+			return true // fakeDNSRealAddress says so
+		}
+		target = net.UDPDestination(net.DomainAddress(name), dst.Port)
 	}
-	return rules.SharesOutbound(flow, fake, net.UDPDestination(net.DomainAddress(name), fake.Port))
+	return rules.SharesOutbound(ctx, flow, dst, target)
 }
 
 type tunUDPStatsWriter struct {
@@ -125,6 +164,8 @@ type TCPWriter struct {
 	Counter stats.Counter
 	// CloseWrite, if set, ends what the app receives (Elarni)
 	CloseWrite func() error
+	// Reset, if set, ends the app's connection with a RST (Elarni)
+	Reset func()
 }
 
 // Close sends the app a FIN once the response has ended (Elarni): otherwise the app sees it only when the
@@ -134,6 +175,17 @@ func (w *TCPWriter) Close() error {
 		return nil
 	}
 	return w.CloseWrite()
+}
+
+// Interrupt ends a response the outbound could not finish with a RST (Elarni): its socket failed (timed
+// out on a path that is gone, reset), or the mux carrier under it ended. A FIN would pass the cut for the
+// end of a reply without a length. A reply that already ended keeps its FIN.
+func (w *TCPWriter) Interrupt() {
+	if w.Reset != nil {
+		w.Reset()
+		return
+	}
+	w.Close()
 }
 
 func (w *TCPWriter) WriteMultiBuffer(mb buf.MultiBuffer) error {
@@ -253,6 +305,8 @@ func (t *Handler) Start() error {
 		Tun:         tunInterface,
 		MTU:         t.config.MTU,
 		IdleTimeout: t.policyManager.ForLevel(t.config.UserLevel).Timeouts.ConnectionIdle,
+		// Elarni: a tun that is gone marks the instance that started this inbound, not whichever runs by then
+		OnReadFailure: core.MustFromContext(t.ctx).ReportInboundFailure,
 	}
 	tunStack, err := NewStack(t.ctx, tunStackOptions, t)
 	if err != nil {
@@ -367,6 +421,11 @@ func (t *Handler) serve(conn net.Conn, destination net.Destination, admitted *ad
 		// An app that resets its connection cancels the outbound, which reads nothing from it while it
 		// dials (Elarni). Not a FIN: the app may still await the reply.
 		stream.whenReset(cancel)
+		// A network change that leaves the outbound's socket on a gone path resets the app's connection.
+		ctx = internet.ContextWithPathLoss(ctx, stream.Reset)
+	} else if flow != nil {
+		// and ends a UDP flow, so the app's next datagram opens one on the new path (Elarni)
+		ctx = internet.ContextWithPathLoss(ctx, func() { cancel(); closeConn() })
 	}
 	if destination.Network == net.Network_UDP {
 		idle := t.udpIdle
@@ -423,7 +482,7 @@ func (t *Handler) serve(conn net.Conn, destination net.Destination, admitted *ad
 	if destination.Network != net.Network_UDP {
 		tcpWriter := &TCPWriter{Writer: writer, Counter: t.downlinkCounter}
 		if stream != nil {
-			tcpWriter.CloseWrite = stream.CloseWrite
+			tcpWriter.CloseWrite, tcpWriter.Reset = stream.CloseWrite, stream.Reset
 		}
 		writer = tcpWriter
 	} else if t.downlinkCounter != nil {

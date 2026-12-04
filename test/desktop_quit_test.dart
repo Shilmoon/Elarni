@@ -4,7 +4,8 @@ import 'dart:ui' show AppExitResponse;
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:elarni/desktop_integration.dart';
-import 'package:elarni/main.dart' show askBeforeQuit, quitDesktop;
+import 'package:elarni/elarni_app.dart' show QuitGate;
+import 'package:elarni/main.dart' show askBeforeQuit, quitDesktop, showWindowForQuit;
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
@@ -143,6 +144,42 @@ void main() {
     },
   );
 
+  test(
+    'a discard confirmation dialog is never treated as permission to quit on timeout',
+    () async {
+      for (final allow in [false, true]) {
+        final calls = <String>[];
+        final asked = Completer<bool>();
+        var confirming = true;
+        var finished = false;
+        final response =
+            quitDesktop(
+              () async => calls.add('release'),
+              () async => calls.add('close'),
+              beforeQuit: () {
+                calls.add('ask');
+                return asked.future;
+              },
+              isConfirming: () => confirming,
+              timeout: const Duration(milliseconds: 20),
+            ).then((value) {
+              finished = true;
+              return value;
+            });
+        await Future<void>.delayed(const Duration(milliseconds: 60));
+        expect(finished, isFalse);
+        expect(calls, ['ask']);
+        confirming = false;
+        asked.complete(allow);
+        expect(
+          await response,
+          allow ? AppExitResponse.exit : AppExitResponse.cancel,
+        );
+        expect(calls, allow ? ['ask', 'release', 'close'] : ['ask']);
+      }
+    },
+  );
+
   group('a quit the window cancels', () {
     late List<String> shown;
     setUp(() {
@@ -198,5 +235,93 @@ void main() {
       expect(await askBeforeQuit(() async => false), isFalse);
       expect(shown, ['quitCancelled']);
     });
+
+    test(
+      'a hidden tray window is shown before waiting on a discard confirmation dialog',
+      () async {
+        for (final discard in [false, true]) {
+          shown.clear();
+          final calls = <String>[];
+          final dialog = Completer<bool>();
+          final quitGate = QuitGate(onConfirming: showWindowForQuit);
+          final response = quitDesktop(
+            () async => calls.add('release'),
+            () async => calls.add('close'),
+            beforeQuit: () => askBeforeQuit(() async {
+              await quitGate.beginConfirming();
+              try {
+                return await dialog.future;
+              } finally {
+                quitGate.confirming = false;
+              }
+            }),
+            isConfirming: () => quitGate.confirming,
+            timeout: const Duration(milliseconds: 20),
+          );
+          await Future<void>.delayed(const Duration(milliseconds: 60));
+          // Window was presented BEFORE the user answered and BEFORE timeout.
+          expect(shown, ['showWindow']);
+          expect(calls, isEmpty);
+          dialog.complete(discard);
+          expect(
+            await response,
+            discard ? AppExitResponse.exit : AppExitResponse.cancel,
+          );
+          expect(
+            shown,
+            discard ? ['showWindow'] : ['showWindow', 'quitCancelled'],
+          );
+          expect(calls, discard ? ['release', 'close'] : isEmpty);
+        }
+      },
+    );
+
+    test(
+      'a slow save before confirmation keeps deciding true so quitDesktop waits instead of exiting',
+      () async {
+        final calls = <String>[];
+        final save = Completer<void>();
+        final dialog = Completer<bool>();
+        final quitGate = QuitGate(onConfirming: showWindowForQuit);
+        var finished = false;
+        final response =
+            quitDesktop(
+              () async => calls.add('release'),
+              () async => calls.add('close'),
+              beforeQuit: () => askBeforeQuit(() async {
+                quitGate.deciding = true;
+                try {
+                  await save.future;
+                  await quitGate.beginConfirming();
+                  try {
+                    return await dialog.future;
+                  } finally {
+                    quitGate.confirming = false;
+                  }
+                } finally {
+                  quitGate.deciding = false;
+                }
+              }),
+              isConfirming: () => quitGate.confirming || quitGate.deciding,
+              timeout: const Duration(milliseconds: 20),
+            ).then((value) {
+              finished = true;
+              return value;
+            });
+        await Future<void>.delayed(const Duration(milliseconds: 60));
+        expect(finished, isFalse);
+        expect(quitGate.deciding, isTrue);
+        expect(calls, isEmpty);
+        save.complete();
+        await Future<void>.delayed(const Duration(milliseconds: 30));
+        expect(finished, isFalse);
+        expect(shown, ['showWindow']);
+        dialog.complete(false);
+        expect(await response, AppExitResponse.cancel);
+        expect(quitGate.deciding, isFalse);
+        expect(quitGate.confirming, isFalse);
+        expect(calls, isEmpty);
+      },
+    );
   });
 }

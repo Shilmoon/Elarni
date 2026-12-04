@@ -54,6 +54,9 @@ func New(ctx context.Context, config *Config) (*Handler, error) {
 	}, nil
 }
 
+// responseDelay lets a configured response flush before Process returns. A var so tests can shorten it.
+var responseDelay = time.Second
+
 // Process implements OutboundHandler.Dispatch().
 func (h *Handler) Process(ctx context.Context, link *transport.Link, dialer internet.Dialer) error {
 	outbounds := session.OutboundsFromContext(ctx)
@@ -65,9 +68,13 @@ func (h *Handler) Process(ctx context.Context, link *transport.Link, dialer inte
 		common.Must2(mbc.Write(h.response))
 		link.Writer.WriteMultiBuffer(mbc.MultiBuffer)
 		// Sleep a little here to make sure the response is sent to client.
-		time.Sleep(time.Second)
+		if responseDelay > 0 {
+			time.Sleep(responseDelay)
+		}
 	}
-	defer common.Interrupt(link.Writer)
+	// Elarni: blackhole ends the reply on purpose, not because a carrier broke; closing preserves its
+	// FIN (and any configured HTTP/custom response) instead of resetting a CONNECT or SOCKS tunnel.
+	defer common.Close(link.Writer)
 	defer common.Interrupt(link.Reader)
 	// wait to drain all the possible incoming UDP data
 	if ob.Target.Network == net.Network_UDP {

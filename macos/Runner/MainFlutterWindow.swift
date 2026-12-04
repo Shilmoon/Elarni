@@ -45,7 +45,9 @@ class MainFlutterWindow: NSWindow, UNUserNotificationCenterDelegate {
     // A close only hides the window; the Dock and the menu bar item show it again.
     isReleasedWhenClosed = false
 
+#if !ELARNI_CONTROL_CHECKS
     RegisterGeneratedPlugins(registry: flutterViewController)
+#endif
     tunnelChannel = TunnelMethodChannel(messenger: flutterViewController.engine.binaryMessenger)
     TunnelMethodChannel.shared = tunnelChannel
     installDesktop(messenger: flutterViewController.engine.binaryMessenger)
@@ -109,8 +111,6 @@ class MainFlutterWindow: NSWindow, UNUserNotificationCenterDelegate {
 #endif
 
   private func installDesktop(messenger: FlutterBinaryMessenger) {
-    let channel = FlutterMethodChannel(name: "com.elarni/desktop", binaryMessenger: messenger)
-    desktopChannel = channel
     UNUserNotificationCenter.current().delegate = self
     let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
     statusItem = item
@@ -133,6 +133,12 @@ class MainFlutterWindow: NSWindow, UNUserNotificationCenterDelegate {
     let quit = NSMenuItem(title: String(localized: "Quit Elarni"), action: #selector(NSApplication.terminate(_:)), keyEquivalent: "")
     quit.target = NSApp; menu.addItem(quit)
     item.menu = menu
+    installDesktopChannel(messenger: messenger)
+  }
+
+  func installDesktopChannel(messenger: FlutterBinaryMessenger) {
+    let channel = FlutterMethodChannel(name: "com.elarni/desktop", binaryMessenger: messenger)
+    desktopChannel = channel
     channel.setMethodCallHandler { [weak self] call, result in
       guard let self else { return result(FlutterError(code: "unavailable", message: "Desktop unavailable.", details: nil)) }
       let arguments = call.arguments as? [String: Any] ?? [:]
@@ -146,6 +152,14 @@ class MainFlutterWindow: NSWindow, UNUserNotificationCenterDelegate {
         DispatchQueue.global(qos: .userInitiated).async {
           let applications = RoutingApplications.list(running: running, selected: selected)
           DispatchQueue.main.async { result(applications) }
+        }
+      case "routingApplicationRule":
+        // The rule the app list gives one program's path when it is another, such as its folder of
+        // versions: "Add to list" saves it. It may list a folder, so it is read off the main thread.
+        guard let path = arguments["path"] as? String, path.hasPrefix("/"), path.utf8.count <= 1024 else { return result(nil) }
+        DispatchQueue.global(qos: .userInitiated).async {
+          let suggested = RoutingApplicationRule.suggestion(forSaved: path)
+          DispatchQueue.main.async { result(suggested) }
         }
       case "pickRoutingApplications":
         let panel = NSOpenPanel()
@@ -182,8 +196,8 @@ class MainFlutterWindow: NSWindow, UNUserNotificationCenterDelegate {
         UNUserNotificationCenter.current().requestAuthorization(options: [.alert]) { allowed, _ in
           DispatchQueue.main.async { result(allowed) }
         }
-      case "quitCancelled":
-        // Dart kept the app for edits it could not save: the window, maybe closed, shows why.
+      case "showWindow", "quitCancelled":
+        // Dart kept the app for edits it could not save, or needs a discard confirmation in view.
         self.desktopShow()
         result(nil)
       case "showExpiryReminder":

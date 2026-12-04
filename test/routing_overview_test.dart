@@ -1,0 +1,1706 @@
+import 'dart:convert';
+
+import 'package:elarni/geodata.dart';
+import 'package:elarni/profile_lists.dart';
+import 'package:elarni/routing_overview.dart';
+import 'package:elarni/strings.dart';
+import 'package:elarni/tunnel_channel.dart';
+import 'package:flutter/material.dart';
+import 'package:flutter/rendering.dart' show RenderParagraph;
+import 'package:flutter/services.dart';
+import 'package:flutter_test/flutter_test.dart';
+
+// The profile a user sent: roscomvpn lists, block first, the rest to the VPN.
+final _roscom = jsonEncode({
+  'Name': 'roscomVPN + NL',
+  'RouteOrder': 'block-direct-proxy',
+  'GlobalProxy': 'true',
+  'BlockSites': ['geosite:win-spy', 'geosite:torrent', 'geosite:category-ads'],
+  'BlockIp': <String>[],
+  'DirectSites': [
+    'lkfl2.nalog.ru',
+    'lknpd.nalog.ru',
+    'domain:ru',
+    'geosite:category-ru',
+    'geosite:whitelist',
+    'geosite:private',
+  ],
+  'DirectIp': ['203.0.113.7', 'geoip:private', 'geoip:direct'],
+  'ProxySites': [
+    'geosite:youtube',
+    'geosite:telegram',
+    'tiktok.com',
+    'tiktokv.com',
+    'tiktokcdn.com',
+    'musical.ly',
+  ],
+  'ProxyIp': <String>[],
+  'DnsHosts': {'lkfl2.nalog.ru': '198.51.100.5'},
+  'RemoteDNSType': 'DoH',
+  'RemoteDNSDomain': 'https://8.8.8.8/dns-query',
+  'RemoteDNSIP': '8.8.8.8',
+  'DomesticDNSType': 'DoH',
+  'DomesticDNSDomain': 'https://77.88.8.8/dns-query',
+  'DomesticDNSIP': '77.88.8.8',
+  'FakeDNS': 'true',
+  'DomainStrategy': 'AsIs',
+  'Geositeurl':
+      'https://cdn.jsdelivr.net/gh/hydraponique/roscomvpn-geosite/release/geosite.dat',
+  'Geoipurl':
+      'https://cdn.jsdelivr.net/gh/hydraponique/roscomvpn-geoip/release/geoip.dat',
+});
+
+RoutingProfile _profile({
+  String json = '',
+  bool enabled = true,
+  String id = 'roscom',
+  String name = 'roscomVPN + NL',
+  String source = 'subscription',
+  String? owner,
+  bool edited = false,
+  String? geofileError,
+  String? managedError,
+}) => RoutingProfile(
+  id: id,
+  name: name,
+  source: source,
+  providerSubscriptionId: owner,
+  edited: edited,
+  enabled: enabled,
+  geofileStatus: 'ready',
+  geofileError: geofileError,
+  managedError: managedError,
+  json: json.isEmpty ? _roscom : json,
+);
+
+const _vpn = TunnelSettings(xrayTunEnabled: true);
+
+/// Read lists of the sizes [counts] gives ("geoip:direct": 36529).
+ProfileLists _lists(Map<String, int> counts) {
+  Map<String, GeoListInfo> of(String prefix) => {
+    for (final MapEntry(:key, :value) in counts.entries)
+      if (key.startsWith(prefix))
+        key.substring(prefix.length): (
+          code: key.substring(prefix.length),
+          count: value,
+          examples: const [],
+          offset: 0,
+          length: 0,
+        ),
+  };
+  return ProfileLists(
+    sites: GeoIndex('geosite.dat', ListKind.sites, of('geosite:')),
+    networks: GeoIndex('geoip.dat', ListKind.networks, of('geoip:')),
+  );
+}
+
+/// geoip:direct holds Yandex's 77.88.0.0/18; geosite:youtube holds
+/// youtube.com and youtube.ru; other lists are empty.
+final class _Entries implements GeodataSource {
+  const _Entries();
+
+  @override
+  Future<GeoIndex?> index(String path, ListKind kind) async => null;
+
+  @override
+  Future<GeoEntries?> entries(GeoIndex index, String code) async =>
+      index.kind == ListKind.sites
+      ? GeoEntries.sites([
+          if (code == 'youtube')
+            for (final name in ['youtube.com', 'youtube.ru'])
+              (match: SiteMatch.domain, value: name, attributes: const []),
+        ])
+      : GeoEntries.networks([
+          if (code == 'direct')
+            (address: Uint8List.fromList([77, 88, 0, 0]), prefix: 18),
+        ]);
+}
+
+void main() {
+  Future<void> pump(
+    WidgetTester tester, {
+    TunnelSettings settings = _vpn,
+    List<RoutingProfile>? profiles,
+    String? assignedId = 'roscom',
+    String? subscriptionName = 'My provider',
+    Map<String, int> counts = const {},
+    bool desktopCore = true,
+    bool serverCarriesUdp = true,
+    bool serverRouting = false,
+    double textScale = 1,
+    Size size = const Size(1300, 1400),
+    ValueChanged<String?>? onAssign,
+    String? viewedId,
+    ValueChanged<String?>? onView,
+    Map<String, List<String>> usedBy = const {},
+    Map<String, String> subscriptions = const {},
+    void Function(RoutingProfile, ProfileAction)? onProfileAction,
+  }) async {
+    await tester.binding.setSurfaceSize(size);
+    addTearDown(() => tester.binding.setSurfaceSize(null));
+    await tester.pumpWidget(
+      MaterialApp(
+        localizationsDelegates: AppLocalizations.localizationsDelegates,
+        supportedLocales: AppLocalizations.supportedLocales,
+        builder: (context, child) => MediaQuery(
+          data: MediaQuery.of(
+            context,
+          ).copyWith(textScaler: TextScaler.linear(textScale)),
+          child: child!,
+        ),
+        home: Scaffold(
+          body: SingleChildScrollView(
+            child: RoutingOverview(
+              settings: settings,
+              desktopCore: desktopCore,
+              profiles: profiles ?? [_profile()],
+              assignedId: assignedId,
+              subscriptionName: subscriptionName,
+              servers: const [('de', 'DE-1', 'My provider', 'vless')],
+              enabled: true,
+              onEditNetworkRoutes: () {},
+              onEditApps: () {},
+              onEditProfile: (_, {section = 0}) {},
+              onAssign: onAssign ?? (_) {},
+              viewedId: viewedId,
+              onView: onView ?? (_) {},
+              usedBy: usedBy,
+              subscriptions: subscriptions,
+              onProfileAction: onProfileAction ?? (_, _) {},
+              lists: _lists(counts),
+              geodata: const _Entries(),
+              serverCarriesUdp: serverCarriesUdp,
+              serverRouting: serverRouting,
+            ),
+          ),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+  }
+
+  Finder lane(String action) => find.byKey(Key('routing-lane-$action'));
+  Finder chip(String rule) =>
+      find.byKey(ValueKey('routing-overview-chip:$rule'));
+
+  Finder inLane(String action, String text) =>
+      find.descendant(of: lane(action), matching: find.textContaining(text));
+
+  testWidgets('rule groups run in the profile order, each list by name', (
+    tester,
+  ) async {
+    await pump(
+      tester,
+      counts: const {'geosite:whitelist': 465, 'geoip:direct': 36529},
+    );
+    final top = [
+      for (final action in ['block', 'direct', 'proxy'])
+        tester.getTopLeft(lane(action)).dy,
+    ];
+    expect(top, orderedEquals([...top]..sort()));
+    // A list shows its own name, what it holds and its size when known; only
+    // the rule's form, the local network and service names are worded.
+    expect(inLane('block', 'win-spy · sites'), findsOneWidget);
+    expect(inLane('block', 'torrent · sites'), findsOneWidget);
+    expect(inLane('block', 'category-ads · sites'), findsOneWidget);
+    expect(inLane('direct', 'All .ru sites'), findsOneWidget);
+    expect(inLane('direct', 'whitelist · 465 sites'), findsOneWidget);
+    expect(inLane('direct', 'category-ru · sites'), findsOneWidget);
+    expect(inLane('direct', 'Local network · sites'), findsOneWidget);
+    expect(inLane('direct', 'Local network · networks'), findsOneWidget);
+    expect(inLane('direct', 'direct · 36,529 networks'), findsOneWidget);
+    expect(inLane('proxy', 'YouTube · sites'), findsOneWidget);
+    expect(inLane('proxy', 'Telegram · sites'), findsOneWidget);
+    // Up to three single sites each show; more share one chip.
+    expect(inLane('direct', 'lkfl2.nalog.ru'), findsOneWidget);
+    expect(inLane('direct', 'lknpd.nalog.ru'), findsOneWidget);
+    expect(inLane('direct', '203.0.113.7'), findsOneWidget);
+    expect(inLane('proxy', 'tiktok.com and 3 more'), findsOneWidget);
+    expect(inLane('proxy', 'musical.ly'), findsNothing);
+    // Unmatched traffic goes to the server.
+    expect(
+      find.descendant(
+        of: find.byKey(const Key('routing-step-other')),
+        matching: find.text('Proxy'),
+      ),
+      findsOneWidget,
+    );
+    // Network lists here match only connections made to an address.
+    expect(
+      find.descendant(
+        of: find.byKey(const Key('routing-step-rules')),
+        matching: find.text(
+          'Network lists match only connections made to an address',
+        ),
+      ),
+      findsOneWidget,
+    );
+    // The profile's DNS, in the order it is asked, and where each resolver's
+    // lookups go under the rules: 8.8.8.8 is in no list, 77.88.8.8 is in
+    // geoip:direct.
+    final dns = find.byKey(const Key('routing-dns-panel'));
+    Finder server(int index, String text) => find.descendant(
+      of: find.byKey(Key('routing-dns-server-$index')),
+      matching: find.text(text),
+    );
+    expect(server(0, '8.8.8.8 · DoH'), findsOneWidget);
+    expect(server(0, 'Proxy'), findsOneWidget);
+    expect(server(1, '77.88.8.8 · DoH'), findsOneWidget);
+    expect(server(1, 'Direct'), findsOneWidget);
+    expect(
+      tester.getTopLeft(server(0, '8.8.8.8 · DoH')).dy,
+      lessThan(tester.getTopLeft(server(1, '77.88.8.8 · DoH')).dy),
+    );
+    expect(
+      find.descendant(
+        of: dns,
+        matching: find.text('Used when the first fails or takes over 2 s'),
+      ),
+      findsOneWidget,
+    );
+    // The fixed addresses open from their count.
+    expect(find.text('198.51.100.5'), findsNothing);
+    await tester.tap(find.byKey(const Key('routing-dns-hosts')));
+    await tester.pumpAndSettle();
+    expect(
+      find.descendant(of: dns, matching: find.text('lkfl2.nalog.ru')),
+      findsOneWidget,
+    );
+    expect(
+      find.descendant(of: dns, matching: find.text('198.51.100.5')),
+      findsOneWidget,
+    );
+    expect(
+      find.descendant(
+        of: find.byKey(const Key('routing-dns-fake')),
+        matching: find.text('On'),
+      ),
+      findsOneWidget,
+    );
+  });
+
+  testWidgets('step numbers and group tags line up with their rows', (
+    tester,
+  ) async {
+    // Small text, so a tag stretched to its column would show: the test font
+    // draws each letter a full square wide.
+    await pump(tester, textScale: 0.5);
+    for (final (step, number, title) in [
+      ('network', '1', 'Network routes'),
+      ('apps', '2', 'Apps'),
+      ('rules', '3', 'Rules'),
+      ('other', '4', 'Everything else'),
+    ]) {
+      Finder inStep(String text) => find.descendant(
+        of: find.byKey(Key('routing-step-$step')),
+        matching: find.text(text),
+      );
+      expect(
+        tester.getCenter(inStep(number)).dy,
+        moreOrLessEquals(tester.getCenter(inStep(title)).dy, epsilon: 1.5),
+        reason: step,
+      );
+    }
+    // A tag is as wide as its word, centred on the first row of lists.
+    for (final (action, first) in [
+      ('block', 'win-spy'),
+      ('direct', 'All .ru sites'),
+      ('proxy', 'YouTube'),
+    ]) {
+      final tag = find.descendant(
+        of: lane(action),
+        matching: find.byType(RuleOutcome),
+      );
+      final word = find.descendant(of: tag, matching: find.byType(Row));
+      // Its word and icon, and the padding around them (7 + 8).
+      expect(
+        tester.getSize(tag).width,
+        moreOrLessEquals(tester.getSize(word).width + 15, epsilon: 0.5),
+        reason: action,
+      );
+      expect(
+        tester.getCenter(tag).dy,
+        moreOrLessEquals(
+          tester.getCenter(inLane(action, first)).dy,
+          epsilon: 1,
+        ),
+        reason: action,
+      );
+    }
+  });
+
+  testWidgets('the DNS card says where each resolver’s lookups go', (
+    tester,
+  ) async {
+    Future<void> show(Map<String, Object> dns, {bool udp = true}) => pump(
+      tester,
+      serverCarriesUdp: udp,
+      counts: const {'geoip:direct': 1},
+      profiles: [
+        _profile(
+          json: jsonEncode({
+            'DirectIp': ['geoip:direct'],
+            'GlobalProxy': 'false',
+            ...dns,
+          }),
+        ),
+      ],
+    );
+    String? route(int index) {
+      final tag = find.descendant(
+        of: find.byKey(Key('routing-dns-server-$index')),
+        matching: find.byType(RuleOutcome),
+      );
+      return tag.evaluate().isEmpty
+          ? null
+          : tester.widget<RuleOutcome>(tag).action.name;
+    }
+
+    // A first resolver over UDP always takes the server; the second follows
+    // the rules, and here no rule takes 8.8.4.4 and the rest goes direct.
+    await show({
+      'RemoteDNSType': 'DoU',
+      'RemoteDNSIP': '1.1.1.1',
+      'DomesticDNSType': 'DoU',
+      'DomesticDNSIP': '8.8.4.4',
+    });
+    expect(find.text('1.1.1.1 · UDP'), findsOneWidget);
+    expect((route(0), route(1)), ('proxy', 'direct'));
+    // An HTTP server carries no UDP: the first follows the rules too.
+    await show({'RemoteDNSType': 'DoU', 'RemoteDNSIP': '1.1.1.1'}, udp: false);
+    expect(route(0), 'direct');
+    // A resolver named by its host is reached through the server.
+    await show({
+      'RemoteDNSType': 'DoH',
+      'RemoteDNSDomain': 'https://dns.google/dns-query',
+      'DomesticDNSType': 'DoH',
+      'DomesticDNSDomain': 'https://77.88.8.8/dns-query',
+      'DomesticDNSDomains': ['domain:ru'],
+      'FakeDNS': 'false',
+    });
+    expect(find.text('dns.google · DoH'), findsOneWidget);
+    expect((route(0), route(1)), ('proxy', 'direct'));
+    // The second answers its own names instead of standing in for the first.
+    expect(find.text('For All .ru sites'), findsOneWidget);
+    expect(
+      find.text('Used when the first fails or takes over 2 s'),
+      findsNothing,
+    );
+    // A site list set but empty leaves the second no site at all.
+    await show({
+      'RemoteDNSType': 'DoU',
+      'RemoteDNSIP': '1.1.1.1',
+      'DomesticDNSType': 'DoU',
+      'DomesticDNSIP': '77.88.8.8',
+      'DomesticDNSDomains': <String>[],
+    });
+    expect(
+      find.text('Used for no site: its site list is empty'),
+      findsOneWidget,
+    );
+    expect(
+      find.text('Used when the first fails or takes over 2 s'),
+      findsNothing,
+    );
+    expect(
+      find.descendant(
+        of: find.byKey(const Key('routing-dns-fake')),
+        matching: find.text('Off'),
+      ),
+      findsOneWidget,
+    );
+    // Without network rules, how names meet them is not said.
+    expect(find.byKey(const Key('routing-network-matching')), findsOneWidget);
+    await show({
+      'DirectIp': <String>[],
+      'DirectSites': ['domain:ru'],
+    });
+    expect(find.byKey(const Key('routing-network-matching')), findsNothing);
+  });
+
+  testWidgets('country codes name their country, other lists their code', (
+    tester,
+  ) async {
+    final other = jsonEncode({
+      'DirectSites': ['geosite:twitch', 'geosite:my-list'],
+      'DirectIp': ['geoip:ng', 'geoip:RU', 'geoip:direct', 'geoip:zz'],
+      'GlobalProxy': 'false',
+    });
+    await pump(tester, profiles: [_profile(json: other)]);
+    expect(inLane('direct', 'Twitch · sites'), findsOneWidget);
+    expect(inLane('direct', 'my-list · sites'), findsOneWidget);
+    expect(inLane('direct', 'Nigeria · networks'), findsOneWidget);
+    expect(inLane('direct', 'Russia · networks'), findsOneWidget);
+    expect(inLane('direct', 'direct · networks'), findsOneWidget);
+    // Two letters that are no country stay as written.
+    expect(inLane('direct', 'zz · networks'), findsOneWidget);
+    // Without GlobalProxy unmatched traffic connects directly.
+    expect(
+      find.descendant(
+        of: find.byKey(const Key('routing-step-other')),
+        matching: find.text('Direct'),
+      ),
+      findsOneWidget,
+    );
+  });
+
+  test('list sizes and country names follow the app language', () {
+    addTearDown(() => appLocale = const Locale('en'));
+    const counts = {'geosite:one': 1, 'geosite:few': 2, 'geoip:many': 5};
+    expect(ruleText('geosite:one', counts), (name: 'one', size: '1 site'));
+    appLocale = const Locale('ru');
+    expect(ruleText('geosite:one', counts).size, '1 сайт');
+    expect(ruleText('geosite:few', counts).size, '2 сайта');
+    expect(ruleText('geoip:many', counts).size, '5 сетей');
+    expect(ruleText('geoip:ng'), (name: 'Нигерия', size: 'сети'));
+    expect(ruleText('domain:ru'), (name: 'Все сайты .ru', size: null));
+  });
+
+  test('a profile without a route order runs block, proxy, direct', () {
+    final rules = RoutingRules.tryParse(
+      jsonEncode({
+        'DirectSites': ['domain:ru'],
+        'ProxySites': ['geosite:youtube'],
+        'BlockSites': ['geosite:category-ads'],
+      }),
+    )!;
+    expect(
+      [for (final group in rules.groups) group.action],
+      [RuleAction.block, RuleAction.proxy, RuleAction.direct],
+    );
+    expect(rules.proxyFallback, isTrue);
+    expect(RoutingRules.tryParse('not json'), isNull);
+  });
+
+  testWidgets('the rules step says when no rules apply', (tester) async {
+    await pump(tester, subscriptionName: null, assignedId: null);
+    expect(
+      find.text('Choose a server to see the rules it uses.'),
+      findsOneWidget,
+    );
+    // Without a server a profile can still be looked at; none is in use.
+    expect(
+      find.descendant(
+        of: find.byKey(const Key('routing-profile-picker')),
+        matching: find.text('Choose a profile to see its rules'),
+      ),
+      findsOneWidget,
+    );
+
+    await pump(tester, assignedId: null);
+    expect(find.textContaining('No routing profile'), findsOneWidget);
+    expect(lane('block'), findsNothing);
+    expect(find.byKey(const Key('routing-edit-rules')), findsNothing);
+
+    // An assigned profile that is off does nothing for the server.
+    await pump(tester, profiles: [_profile(enabled: false)]);
+    expect(
+      find.text('roscomVPN + NL is turned off, so its rules don’t apply.'),
+      findsOneWidget,
+    );
+    expect(lane('block'), findsNothing);
+    expect(
+      find.descendant(
+        of: find.byKey(const Key('routing-dns-panel')),
+        matching: find.text('From the server’s configuration, else 1.1.1.1.'),
+      ),
+      findsOneWidget,
+    );
+  });
+
+  testWidgets('a narrow page gives the profile picker its own row', (
+    tester,
+  ) async {
+    final picker = find.byKey(const Key('routing-profile-picker'));
+    final toggle = find.byKey(const Key('routing-profile-enabled'));
+    await pump(tester, size: const Size(600, 1400), textScale: 1.5);
+    expect(
+      tester.getBottomLeft(picker).dy,
+      lessThanOrEqualTo(tester.getTopLeft(toggle).dy),
+    );
+    // The name is shown whole.
+    final name = find
+        .descendant(of: picker, matching: find.text('roscomVPN + NL'))
+        .first;
+    expect(
+      tester.renderObject<RenderParagraph>(name).didExceedMaxLines,
+      isFalse,
+    );
+    expect(tester.takeException(), isNull);
+    // Wide, they share one row.
+    await pump(tester);
+    expect(
+      tester.getTopLeft(toggle).dy,
+      lessThan(tester.getBottomLeft(picker).dy),
+    );
+  });
+
+  testWidgets(
+    'a full server configuration decides step 4 when no profile runs',
+    (tester) async {
+      final step4 = find.byKey(const Key('routing-step-other'));
+      Finder inStep4(Finder finder) =>
+          find.descendant(of: step4, matching: finder);
+      await pump(tester, assignedId: null, serverRouting: true);
+      expect(
+        inStep4(find.text("By the server configuration's rules")),
+        findsOneWidget,
+      );
+      expect(inStep4(find.byType(RuleOutcome)), findsNothing);
+      await tester.enterText(
+        find.byKey(const Key('routing-check')),
+        'example.org',
+      );
+      await tester.pumpAndSettle();
+      expect(find.textContaining('Stops at step 4:'), findsOneWidget);
+      expect(
+        find.descendant(
+          of: find.byKey(const Key('routing-check-box')),
+          matching: find.text("By the server configuration's rules"),
+        ),
+        findsOneWidget,
+      );
+      // A turned-off profile runs for no one either.
+      await pump(
+        tester,
+        profiles: [_profile(enabled: false)],
+        serverRouting: true,
+      );
+      expect(
+        inStep4(find.byKey(const Key('routing-server-rules'))),
+        findsOneWidget,
+      );
+      // A profile whose fallback is Proxy still hands that traffic to the
+      // server configuration's routing graph; a Direct fallback stays Direct.
+      await pump(tester, serverRouting: true);
+      expect(
+        inStep4(find.byKey(const Key('routing-server-rules'))),
+        findsOneWidget,
+      );
+      final directFallback = _profile(
+        json: jsonEncode({
+          'Name': 'Direct rest',
+          'RouteOrder': 'block-direct-proxy',
+          'GlobalProxy': 'false',
+        }),
+      );
+      await pump(tester, profiles: [directFallback], serverRouting: true);
+      expect(
+        inStep4(find.byKey(const Key('routing-server-rules'))),
+        findsNothing,
+      );
+      expect(inStep4(find.byType(RuleOutcome)), findsOneWidget);
+    },
+  );
+
+  testWidgets('the picker shows a profile; Use gives it to the subscription', (
+    tester,
+  ) async {
+    final assigned = <String?>[];
+    final viewed = <String?>[];
+    final profiles = [
+      _profile(),
+      _profile(
+        id: 'ru',
+        name: 'Russian sites direct',
+        source: 'custom',
+        json: jsonEncode({
+          'DirectSites': ['domain:ru'],
+        }),
+      ),
+    ];
+    const usedBy = {
+      'roscom': ['My provider'],
+    };
+    final picker = find.byKey(const Key('routing-profile-picker'));
+    Finder inPicker(String text) =>
+        find.descendant(of: picker, matching: find.text(text));
+    await pump(
+      tester,
+      profiles: profiles,
+      usedBy: usedBy,
+      onAssign: assigned.add,
+      onView: viewed.add,
+    );
+    // The profile the subscription runs: where it is from, its rules and
+    // where it is used, marked In use.
+    expect(inPicker('roscomVPN + NL'), findsOneWidget);
+    // In use stands for the subscription's name.
+    expect(inPicker('Subscription · 18 rules'), findsOneWidget);
+    expect(inPicker('In use'), findsOneWidget);
+    expect(find.byKey(const Key('routing-viewing')), findsNothing);
+    expect(find.text('For My provider'), findsOneWidget);
+
+    // Picking another one only shows it: nothing is assigned.
+    await tester.tap(picker);
+    await tester.pumpAndSettle();
+    expect(
+      find.widgetWithText(MenuItemButton, 'No custom routing'),
+      findsNothing,
+    );
+    expect(find.text('Custom · 1 rule · not used'), findsOneWidget);
+    await tester.tap(
+      find.widgetWithText(MenuItemButton, 'Russian sites direct'),
+    );
+    await tester.pumpAndSettle();
+    expect(viewed, ['ru']);
+    expect(assigned, isEmpty);
+
+    // The page shows its rules, and says which profile runs.
+    await pump(
+      tester,
+      profiles: profiles,
+      usedBy: usedBy,
+      viewedId: 'ru',
+      onAssign: assigned.add,
+    );
+    expect(inPicker('Russian sites direct'), findsOneWidget);
+    expect(inPicker('In use'), findsNothing);
+    expect(
+      find.text(
+        'You are looking at “Russian sites direct”. My provider runs '
+        '“roscomVPN + NL” now.',
+      ),
+      findsOneWidget,
+    );
+    expect(lane('direct'), findsOneWidget);
+    expect(lane('proxy'), findsNothing);
+    expect(find.text('For My provider'), findsNothing);
+    expect(
+      find.text('No rules: every connection goes on to step 4.'),
+      findsNothing,
+    );
+    await tester.tap(find.byKey(const Key('routing-use-profile')));
+    expect(assigned, ['ru']);
+    // Back to current shows what the subscription runs again.
+    await pump(tester, profiles: profiles, viewedId: 'ru', onView: viewed.add);
+    await tester.tap(find.byKey(const Key('routing-view-current')));
+    expect(viewed, ['ru', null]);
+
+    // A turned-off profile runs for no one: the assigned one is tagged Off,
+    // not In use, and using another off one turns it on.
+    final off = [
+      _profile(enabled: false),
+      _profile(
+        id: 'old',
+        name: 'Old rules',
+        source: 'custom',
+        json: '{}',
+        enabled: false,
+      ),
+    ];
+    await pump(tester, profiles: off);
+    expect(inPicker('In use'), findsNothing);
+    expect(
+      find.descendant(
+        of: picker,
+        matching: find.byKey(const Key('routing-profile-off-tag')),
+      ),
+      findsOneWidget,
+    );
+    expect(inPicker('Off'), findsOneWidget);
+    expect(inPicker('Subscription · 18 rules'), findsOneWidget);
+    await pump(tester, profiles: off, viewedId: 'old');
+    expect(
+      find.text(
+        'You are looking at “Old rules”. My provider has “roscomVPN + NL”, '
+        'which is turned off.',
+      ),
+      findsOneWidget,
+    );
+    expect(find.text('Turn on and use for My provider'), findsOneWidget);
+    expect(find.text('Use for My provider'), findsNothing);
+
+    // A profile read before is read again when its JSON changes.
+    await pump(tester, profiles: profiles);
+    expect(inPicker('Subscription · 18 rules'), findsOneWidget);
+    await pump(
+      tester,
+      profiles: [
+        _profile(
+          json: jsonEncode({
+            'DirectSites': ['domain:ru'],
+          }),
+        ),
+      ],
+    );
+    expect(inPicker('Subscription · 1 rule'), findsOneWidget);
+
+    // A profile without rules says so.
+    await pump(
+      tester,
+      profiles: [
+        ...profiles,
+        _profile(id: 'empty', name: 'Empty', json: '{}'),
+      ],
+      viewedId: 'empty',
+    );
+    expect(
+      find.text('No rules: every connection goes on to step 4.'),
+      findsOneWidget,
+    );
+
+    // A subscription with no profile.
+    await pump(tester, profiles: profiles, assignedId: null, viewedId: 'ru');
+    expect(
+      find.text(
+        'You are looking at “Russian sites direct”. My provider has no '
+        'routing profile now.',
+      ),
+      findsOneWidget,
+    );
+
+    // Without a server a profile is shown, and none is in use.
+    await pump(
+      tester,
+      profiles: profiles,
+      subscriptionName: null,
+      assignedId: null,
+      viewedId: 'ru',
+    );
+    expect(lane('direct'), findsOneWidget);
+    expect(find.byKey(const Key('routing-viewing')), findsNothing);
+    expect(find.text('In use'), findsNothing);
+  });
+
+  testWidgets('the profile menu and refresh act on the profile shown', (
+    tester,
+  ) async {
+    final acted = <String>[];
+    Future<void> show(List<RoutingProfile> profiles, {String? viewedId}) =>
+        pump(
+          tester,
+          profiles: profiles,
+          viewedId: viewedId,
+          onProfileAction: (profile, action) =>
+              acted.add('${action.name}:${profile.id}'),
+        );
+    final custom = _profile(id: 'ru', name: 'Russian sites', source: 'custom');
+    await show([_profile(), custom]);
+    await tester.tap(find.byKey(const Key('routing-refresh-profile')));
+    await tester.pumpAndSettle();
+    // Turning off is a switch of its own, not in the menu.
+    final toggle = find.byKey(const Key('routing-profile-enabled'));
+    expect(
+      find.descendant(of: toggle, matching: find.text('On')),
+      findsOneWidget,
+    );
+    await tester.tap(toggle);
+    await tester.pumpAndSettle();
+    final labels = {
+      'Edit routing and DNS': 'edit',
+      'Edit JSON': 'json',
+      'Profile details': 'details',
+      'Share routing profile': 'share',
+      'Export JSON…': 'export',
+      'Duplicate': 'duplicate',
+      'Reset to subscription version': 'reset',
+      'Delete': 'delete',
+    };
+    for (final label in labels.keys) {
+      await tester.tap(find.byKey(const ValueKey('routing-actions:roscom')));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text(label));
+      await tester.pumpAndSettle();
+    }
+    expect(acted, [
+      'refresh:roscom',
+      'disable:roscom',
+      for (final action in labels.values) '$action:roscom',
+    ]);
+
+    // The menu is the shown profile's: a custom one has no subscription
+    // version; the switch turns a turned-off one on.
+    await show([
+      _profile(),
+      _profile(
+        id: 'ru',
+        name: 'Russian sites',
+        source: 'custom',
+        enabled: false,
+      ),
+    ], viewedId: 'ru');
+    expect(find.byKey(const ValueKey('routing-actions:roscom')), findsNothing);
+    await tester.tap(find.byKey(const ValueKey('routing-actions:ru')));
+    await tester.pumpAndSettle();
+    expect(find.text('Reset to subscription version'), findsNothing);
+    expect(find.text('Turn off profile'), findsNothing);
+    expect(find.text('Turn on profile'), findsNothing);
+    await tester.sendKeyEvent(LogicalKeyboardKey.escape);
+    await tester.pumpAndSettle();
+    expect(
+      find.descendant(of: toggle, matching: find.text('Off')),
+      findsOneWidget,
+    );
+    await tester.tap(toggle);
+    await tester.pumpAndSettle();
+    expect(acted.last, 'enable:ru');
+  });
+
+  testWidgets('a profile whose lists failed says so under the picker', (
+    tester,
+  ) async {
+    final acted = <String>[];
+    await pump(
+      tester,
+      profiles: [
+        _profile(geofileError: 'HTTP 404'),
+        _profile(id: 'ru', name: 'Russian sites', managedError: 'refused'),
+      ],
+      onProfileAction: (profile, action) =>
+          acted.add('${action.name}:${profile.id}'),
+    );
+    final note = find.byKey(const Key('routing-profile-problem'));
+    // Said once: the closed picker keeps the profile's own line.
+    expect(find.text('Download needs attention'), findsOneWidget);
+    expect(
+      find.descendant(
+        of: note,
+        matching: find.text('Download needs attention'),
+      ),
+      findsOneWidget,
+    );
+    for (final label in ['Refresh routing data', 'Profile details']) {
+      await tester.tap(find.descendant(of: note, matching: find.text(label)));
+      await tester.pumpAndSettle();
+    }
+    expect(acted, ['refresh:roscom', 'details:roscom']);
+    // The menu says it of every profile.
+    await tester.tap(find.byKey(const Key('routing-profile-picker')));
+    await tester.pumpAndSettle();
+    expect(find.text('Managed lists need attention'), findsOneWidget);
+    await tester.tap(find.text('Russian sites'));
+    await tester.pumpAndSettle();
+
+    // Managed lists are refreshed from the details.
+    await pump(
+      tester,
+      profiles: [_profile(managedError: 'refused')],
+      onProfileAction: (profile, action) => acted.add(action.name),
+    );
+    expect(
+      find.descendant(of: note, matching: find.text('Refresh routing data')),
+      findsNothing,
+    );
+    expect(
+      find.descendant(of: note, matching: find.text('Profile details')),
+      findsOneWidget,
+    );
+
+    await pump(tester);
+    expect(note, findsNothing);
+  });
+
+  testWidgets('the picker groups profiles by subscription, then the others', (
+    tester,
+  ) async {
+    final profiles = [
+      _profile(id: 'mine', name: 'Mine', source: 'custom'),
+      _profile(owner: 'one', edited: true),
+      _profile(id: 'gone', name: 'From a deleted one', owner: 'deleted'),
+    ];
+    await pump(
+      tester,
+      profiles: profiles,
+      subscriptions: const {'one': 'My provider', 'two': 'Second'},
+    );
+    await tester.tap(find.byKey(const Key('routing-profile-picker')));
+    await tester.pumpAndSettle();
+    double top(String text) => tester.getTopLeft(find.text(text).last).dy;
+    expect(find.text('Second'), findsNothing);
+    expect(top('My provider'), lessThan(top('roscomVPN + NL')));
+    expect(top('roscomVPN + NL'), lessThan(top('Other profiles')));
+    expect(top('Other profiles'), lessThan(top('Mine')));
+    expect(top('Mine'), lessThan(top('From a deleted one')));
+    expect(find.textContaining('Subscription · Edited · '), findsWidgets);
+    await tester.sendKeyEvent(LogicalKeyboardKey.escape);
+    await tester.pumpAndSettle();
+
+    // One list needs no heading.
+    await pump(tester, profiles: [profiles[1]], subscriptions: const {});
+    await tester.tap(find.byKey(const Key('routing-profile-picker')));
+    await tester.pumpAndSettle();
+    expect(find.text('Other profiles'), findsNothing);
+  });
+
+  testWidgets('without profiles the page says where they come from', (
+    tester,
+  ) async {
+    await pump(tester, profiles: const []);
+    expect(find.text('No routing profiles'), findsOneWidget);
+    expect(
+      find.text('Use Import to add a routing file, link, or QR code.'),
+      findsOneWidget,
+    );
+    expect(find.byKey(const Key('routing-profile-picker')), findsNothing);
+    expect(find.byKey(const Key('routing-refresh-profile')), findsNothing);
+  });
+
+  testWidgets('DNS chosen in Settings replaces the profile’s', (tester) async {
+    await pump(tester, settings: _vpn.copyWith(useDNSFromJSON: false));
+    final dns = find.byKey(const Key('routing-dns-panel'));
+    expect(
+      find.descendant(
+        of: dns,
+        matching: find.text('1.1.1.1, chosen in Settings → DNS.'),
+      ),
+      findsOneWidget,
+    );
+    expect(
+      find.descendant(of: dns, matching: find.textContaining('8.8.8.8')),
+      findsNothing,
+    );
+  });
+
+  testWidgets('the apps step lists each app with where it goes', (
+    tester,
+  ) async {
+    await pump(
+      tester,
+      settings: _vpn.copyWith(
+        perAppMode: 'bypass',
+        perAppProcesses: [r'C:\Games\Steam\steam.exe', 'discord.exe'],
+        perAppTargets: {'discord.exe': 'node:de'},
+      ),
+    );
+    final apps = find.byKey(const Key('routing-step-apps'));
+    Finder chip(String text) => find.descendant(
+      of: apps,
+      matching: find.text(text, findRichText: true),
+    );
+    // The mode is a tag; each app a chip with where it goes.
+    expect(chip('Bypass selected'), findsOneWidget);
+    expect(chip('steam.exe · Direct'), findsOneWidget);
+    expect(chip('discord.exe · DE-1'), findsOneWidget);
+    expect(chip('Other apps · Follow routing rules'), findsOneWidget);
+
+    await pump(tester, settings: _vpn);
+    expect(find.text('All apps follow the rules below.'), findsOneWidget);
+
+    // Outside VPN mode neither apps nor network routes apply.
+    await pump(tester, settings: const TunnelSettings());
+    expect(
+      find.textContaining('Per-app routing works only in'),
+      findsOneWidget,
+    );
+    expect(
+      find.textContaining('Used only in the System-wide VPN'),
+      findsOneWidget,
+    );
+  });
+
+  testWidgets('the network routes step names what stays outside', (
+    tester,
+  ) async {
+    await pump(tester);
+    expect(find.text('All addresses go into the VPN.'), findsOneWidget);
+    await pump(
+      tester,
+      settings: _vpn.copyWith(excludedRoutes: ['192.168.0.0/16']),
+    );
+    expect(find.text('Included routes: All addresses'), findsOneWidget);
+    expect(find.text('Excluded routes: 192.168.0.0/16'), findsOneWidget);
+  });
+
+  // The lists of the profile, read: what a check and the overlaps look in.
+  const roscomLists = {
+    'geosite:youtube': 177,
+    'geosite:telegram': 26,
+    'geosite:whitelist': 465,
+    'geosite:category-ru': 60,
+    'geosite:private': 130,
+    'geosite:win-spy': 323,
+    'geosite:torrent': 418,
+    'geosite:category-ads': 2,
+    'geoip:private': 27,
+    'geoip:direct': 36529,
+  };
+
+  testWidgets('a list whose sites a group above takes is marked', (
+    tester,
+  ) async {
+    await pump(tester, counts: roscomLists);
+    // Direct is checked before Proxy: All .ru sites takes youtube.ru.
+    final youtube = chip('geosite:youtube');
+    expect(
+      find.descendant(of: youtube, matching: find.byType(OverlapBadge)),
+      findsOneWidget,
+    );
+    expect(find.byType(OverlapBadge), findsOneWidget);
+    final tooltip = tester.widget<Tooltip>(
+      find.descendant(of: youtube, matching: find.byType(Tooltip)),
+    );
+    expect(
+      tooltip.message,
+      'geosite:youtube\n\n1 site goes elsewhere first:\n'
+      'youtube.ru → Direct, by All .ru sites',
+    );
+  });
+
+  testWidgets('a checked site lights up where the path stops', (tester) async {
+    await pump(
+      tester,
+      counts: roscomLists,
+      settings: _vpn.copyWith(
+        perAppMode: 'bypass',
+        perAppProcesses: ['steam.exe', 'discord.exe'],
+        perAppTargets: {'discord.exe': 'routing'},
+      ),
+    );
+    double faded(String step) => tester
+        .widget<AnimatedOpacity>(
+          find
+              .descendant(
+                of: find.byKey(Key('routing-step-$step')),
+                matching: find.byType(AnimatedOpacity),
+              )
+              .first,
+        )
+        .opacity;
+    double laneFaded(String action) => tester
+        .widget<AnimatedOpacity>(
+          find.descendant(
+            of: lane(action),
+            matching: find.byType(AnimatedOpacity),
+          ),
+        )
+        .opacity;
+    double border(String rule) =>
+        ((tester
+                            .widget<Container>(
+                              find
+                                  .descendant(
+                                    of: chip(rule),
+                                    matching: find.byType(Container),
+                                  )
+                                  .first,
+                            )
+                            .decoration!
+                        as BoxDecoration)
+                    .border!
+                as Border)
+            .top
+            .width;
+    Finder result(String text) => find.descendant(
+      of: find.byKey(const Key('routing-check-result')),
+      matching: find.textContaining(text),
+      matchRoot: true,
+    );
+
+    await tester.enterText(
+      find.byKey(const Key('routing-check')),
+      'youtube.ru',
+    );
+    await tester.pumpAndSettle();
+    expect(result('Stops at step 3:'), findsOneWidget);
+    expect(result('by All .ru sites.'), findsOneWidget);
+    expect(
+      find.descendant(
+        of: find.byKey(const Key('routing-check-result')),
+        matching: find.byType(RuleOutcome),
+      ),
+      findsOneWidget,
+    );
+    // One answer with one tag: neither the group checked later nor the apps
+    // with a route of their own are named under it.
+    expect(
+      find.descendant(
+        of: find.byKey(const Key('routing-check-box')),
+        matching: find.byType(RuleOutcome),
+      ),
+      findsOneWidget,
+    );
+    expect(find.textContaining('also has it'), findsNothing);
+    expect(find.textContaining('skip the rules'), findsNothing);
+    expect(border('domain:ru'), 2);
+    expect(border('geosite:youtube'), 1);
+    expect(faded('network'), lessThan(1));
+    expect(faded('apps'), lessThan(1));
+    expect(faded('rules'), 1);
+    expect(faded('other'), lessThan(1));
+    expect(laneFaded('direct'), 1);
+    expect(laneFaded('proxy'), lessThan(1));
+    // A faded step's Edit still works and stays readable.
+    final edit = find.byKey(const Key('routing-edit-apps'));
+    expect(
+      tester
+          .widgetList<AnimatedOpacity>(
+            find.ancestor(of: edit, matching: find.byType(AnimatedOpacity)),
+          )
+          .map((fade) => fade.opacity),
+      everyElement(1),
+    );
+    expect(tester.widget<OutlinedButton>(edit).onPressed, isNotNull);
+
+    // A name no rule takes goes where everything else goes (_roscom uses AsIs).
+    await tester.enterText(
+      find.byKey(const Key('routing-check')),
+      'example.org',
+    );
+    await tester.pumpAndSettle();
+    expect(result('Stops at step 4:'), findsOneWidget);
+    expect(result('no rule takes it.'), findsOneWidget);
+    expect(faded('rules'), lessThan(1));
+    expect(faded('other'), 1);
+
+    // Esc puts the path back as it was.
+    await tester.sendKeyEvent(LogicalKeyboardKey.escape);
+    await tester.pumpAndSettle();
+    expect(find.byKey(const Key('routing-check-result')), findsNothing);
+    expect(faded('network'), 1);
+    expect(faded('other'), 1);
+  });
+
+  testWidgets('a checked single site keeps its own chip out of the fold', (
+    tester,
+  ) async {
+    await pump(tester, counts: roscomLists);
+    double border(Finder finder) =>
+        ((tester
+                            .widget<Container>(
+                              find
+                                  .descendant(
+                                    of: finder,
+                                    matching: find.byType(Container),
+                                  )
+                                  .first,
+                            )
+                            .decoration!
+                        as BoxDecoration)
+                    .border!
+                as Border)
+            .top
+            .width;
+    expect(chip('musical.ly'), findsNothing);
+    await tester.enterText(
+      find.byKey(const Key('routing-check')),
+      'musical.ly',
+    );
+    await tester.pumpAndSettle();
+    // The ring is on the rule the answer names, and the rest stay folded.
+    expect(border(chip('musical.ly')), 2);
+    expect(inLane('proxy', 'tiktok.com and 2 more'), findsOneWidget);
+    expect(
+      border(find.byKey(const ValueKey('routing-overview-more:proxy'))),
+      1,
+    );
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('an address the network routes leave out stops at step 1', (
+    tester,
+  ) async {
+    await pump(
+      tester,
+      counts: roscomLists,
+      settings: _vpn.copyWith(excludedRoutes: ['192.168.0.0/16']),
+    );
+    await tester.enterText(
+      find.byKey(const Key('routing-check')),
+      '192.168.1.10',
+    );
+    await tester.pumpAndSettle();
+    expect(
+      find.textContaining(
+        'Stops at step 1: this address does not go into the VPN.',
+      ),
+      findsOneWidget,
+    );
+    // The same address written as IPv4-mapped IPv6 travels as IPv4.
+    await tester.enterText(
+      find.byKey(const Key('routing-check')),
+      '[::ffff:192.168.1.10]',
+    );
+    await tester.pumpAndSettle();
+    expect(find.textContaining('Stops at step 1:'), findsOneWidget);
+    // An address inside the VPN goes on to the rules: geoip:direct has it.
+    await tester.enterText(find.byKey(const Key('routing-check')), '77.88.8.8');
+    await tester.pumpAndSettle();
+    expect(find.textContaining('Stops at step 3:'), findsOneWidget);
+    await tester.tap(find.byKey(const Key('routing-check-clear')));
+    await tester.pumpAndSettle();
+    expect(find.textContaining('Stops at step 3:'), findsNothing);
+    // Text that names no site or address says so.
+    await tester.enterText(
+      find.byKey(const Key('routing-check')),
+      'bad site.com',
+    );
+    await tester.pumpAndSettle();
+    expect(find.text('Enter a site name or an address.'), findsOneWidget);
+  });
+
+  testWidgets('a checked app shows where the Apps list sends it', (
+    tester,
+  ) async {
+    const apps = _vpn;
+    final settings = apps.copyWith(
+      perAppMode: 'bypass',
+      perAppProcesses: [
+        '/Applications/iTerm.app/',
+        '/Applications/Telegram.app/',
+        'Discord.exe',
+      ],
+      perAppTargets: {
+        '/Applications/Telegram.app/': 'routing',
+        'Discord.exe': 'node:de',
+      },
+    );
+    await pump(tester, counts: roscomLists, settings: settings);
+    double faded(String step) => tester
+        .widget<AnimatedOpacity>(
+          find
+              .descendant(
+                of: find.byKey(Key('routing-step-$step')),
+                matching: find.byType(AnimatedOpacity),
+              )
+              .first,
+        )
+        .opacity;
+    double border(String rule) =>
+        ((tester
+                            .widget<Container>(
+                              find
+                                  .descendant(
+                                    of: find.byKey(
+                                      ValueKey('routing-overview-app:$rule'),
+                                    ),
+                                    matching: find.byType(Container),
+                                  )
+                                  .first,
+                            )
+                            .decoration!
+                        as BoxDecoration)
+                    .border!
+                as Border)
+            .top
+            .width;
+    Finder answer(String text) => find.descendant(
+      of: find.byKey(const Key('routing-check-result')),
+      matching: find.textContaining(text),
+      matchRoot: true,
+    );
+    Finder inBox(Finder finder) => find.descendant(
+      of: find.byKey(const Key('routing-check-box')),
+      matching: finder,
+    );
+    Future<void> check(String text) async {
+      await tester.enterText(find.byKey(const Key('routing-check')), text);
+      await tester.pumpAndSettle();
+    }
+
+    expect(find.text('Check a site, an address or an app'), findsOneWidget);
+    // An app with a route of its own stops the path at step 2; the word is
+    // not checked as a site.
+    await check('iterm');
+    expect(answer('Stops at step 2:'), findsOneWidget);
+    expect(answer('iTerm is in the Apps list.'), findsOneWidget);
+    expect(
+      tester.widget<RuleOutcome>(inBox(find.byType(RuleOutcome))).action,
+      RuleAction.direct,
+    );
+    expect(find.textContaining('The rules do not see'), findsNothing);
+    expect(border('/Applications/iTerm.app/'), 2);
+    expect(border('/Applications/Telegram.app/'), 1);
+    expect(faded('apps'), 1);
+    for (final step in ['network', 'rules', 'other']) {
+      expect(faded(step), lessThan(1), reason: step);
+    }
+
+    // Several listed apps match: the first one answers, with one tag.
+    await check('r');
+    expect(answer('iTerm is in the Apps list.'), findsOneWidget);
+    expect(inBox(find.byType(RuleOutcome)), findsOneWidget);
+    expect(inBox(find.textContaining('Telegram')), findsNothing);
+    expect(inBox(find.textContaining('Discord')), findsNothing);
+
+    // An app that follows the rules surfaces the rule named like it.
+    await check('TELEGRAM');
+    expect(answer('Matching rule in step 3:'), findsOneWidget);
+    expect(answer('Telegram · 26 sites.'), findsOneWidget);
+    expect(find.textContaining('follows the rules'), findsNothing);
+    expect(find.text('Type a site to see where it goes.'), findsNothing);
+    expect(border('/Applications/Telegram.app/'), 2);
+    expect(faded('apps'), 1);
+    expect(faded('rules'), 1);
+    expect(faded('network'), lessThan(1));
+
+    // A name with a dot is an app and a site: the app's own route comes
+    // first, so the site is not checked.
+    await check('discord.exe');
+    expect(answer('Stops at step 2:'), findsOneWidget);
+    expect(answer('DE-1'), findsOneWidget);
+    expect(answer('Discord.exe is in the Apps list.'), findsOneWidget);
+    expect(inBox(find.byType(RuleOutcome)), findsNothing);
+    expect(find.textContaining('Stops at step 4:'), findsNothing);
+    expect(faded('apps'), 1);
+    expect(faded('other'), lessThan(1));
+
+    // A path finds the app it holds.
+    await check('/Applications/iTerm');
+    expect(answer('iTerm is in the Apps list.'), findsOneWidget);
+
+    // A word neither the Apps list nor a rule has gets no tag: which sites
+    // the app opens is not known.
+    await check('zoom');
+    expect(
+      answer('Neither the Apps list nor the rules have “zoom”.'),
+      findsOneWidget,
+    );
+    expect(find.text('Type a site to see where it goes.'), findsOneWidget);
+    expect(inBox(find.byType(RuleOutcome)), findsNothing);
+    for (final step in ['network', 'apps', 'rules', 'other']) {
+      expect(faded(step), 1, reason: step);
+    }
+    await check('bad site.com');
+    expect(
+      find.text('Enter a site, an address or an app from the Apps list.'),
+      findsOneWidget,
+    );
+
+    // Outside the VPN mode the list does not apply.
+    await pump(
+      tester,
+      counts: roscomLists,
+      settings: settings.copyWith(xrayTunEnabled: false),
+    );
+    await check('iterm');
+    expect(
+      find.text(
+        'iTerm is in the Apps list, but per-app routing works only in the '
+        'System-wide VPN connection mode.',
+      ),
+      findsOneWidget,
+    );
+    expect(faded('apps'), 1);
+    expect(faded('rules'), 1);
+  });
+
+  // A user typed "telegram" and read "Direct, by Local network": the word
+  // was checked as a host, which the private list's dotless names take.
+  testWidgets('an app missing from the Apps list is not checked as a host', (
+    tester,
+  ) async {
+    final settings = _vpn.copyWith(
+      perAppMode: 'bypass',
+      perAppProcesses: ['/Applications/iTerm.app/'],
+    );
+    await pump(tester, counts: roscomLists, settings: settings);
+    double laneFaded(String action) => tester
+        .widget<AnimatedOpacity>(
+          find.descendant(
+            of: lane(action),
+            matching: find.byType(AnimatedOpacity),
+          ),
+        )
+        .opacity;
+    double border(Finder chip) =>
+        ((tester
+                            .widget<Container>(
+                              find
+                                  .descendant(
+                                    of: chip,
+                                    matching: find.byType(Container),
+                                  )
+                                  .first,
+                            )
+                            .decoration!
+                        as BoxDecoration)
+                    .border!
+                as Border)
+            .top
+            .width;
+    await tester.enterText(find.byKey(const Key('routing-check')), 'telegram');
+    await tester.pumpAndSettle();
+    expect(
+      find.descendant(
+        of: find.byKey(const Key('routing-check-box')),
+        matching: find.textContaining('Local network'),
+      ),
+      findsNothing,
+    );
+    Finder answer(Finder finder) => find.descendant(
+      of: find.byKey(const Key('routing-check-result')),
+      matching: finder,
+      matchRoot: true,
+    );
+    Finder inBox(Finder finder) => find.descendant(
+      of: find.byKey(const Key('routing-check-box')),
+      matching: finder,
+    );
+    // A rule is named like it: presented as a matching rule, not a definitive
+    // stop, without "not in the Apps list" or where what no rule takes goes.
+    expect(answer(find.textContaining('Matching rule in step 3:')), findsOneWidget);
+    expect(
+      answer(find.textContaining('Telegram · 26 sites.')),
+      findsOneWidget,
+    );
+    expect(
+      tester.widget<RuleOutcome>(inBox(find.byType(RuleOutcome))).action,
+      RuleAction.proxy,
+    );
+    expect(find.textContaining('is not in the Apps list'), findsNothing);
+    expect(find.textContaining('What no rule takes'), findsNothing);
+    expect(border(chip('geosite:telegram')), 2);
+    expect(border(find.byKey(const Key('routing-overview-other-apps'))), 1);
+    expect(laneFaded('proxy'), 1);
+    expect(laneFaded('direct'), lessThan(1));
+    expect(laneFaded('block'), lessThan(1));
+
+    // With only listed apps in the VPN, a word named by a rule is still the
+    // rule's answer, with what the mode does to other apps under it.
+    await pump(
+      tester,
+      counts: roscomLists,
+      settings: settings.copyWith(perAppMode: 'proxyOnly'),
+    );
+    await tester.enterText(find.byKey(const Key('routing-check')), 'telegram');
+    await tester.pumpAndSettle();
+    expect(find.textContaining('Matching rule in step 3:'), findsOneWidget);
+    expect(answer(find.textContaining('Telegram')), findsOneWidget);
+    expect(find.textContaining('is not in the Apps list'), findsNothing);
+    expect(
+      find.text(
+        'Only the apps in the list reach the rules; other apps go directly.',
+      ),
+      findsOneWidget,
+    );
+    expect(inBox(find.byType(RuleOutcome)), findsOneWidget);
+    expect(border(chip('geosite:telegram')), 2);
+    // A word no rule names is an app the list leaves out: direct at step 2.
+    await tester.enterText(find.byKey(const Key('routing-check')), 'zzqx');
+    await tester.pumpAndSettle();
+    expect(find.textContaining('Stops at step 2:'), findsOneWidget);
+    expect(
+      find.textContaining(
+        '“zzqx” is not in the Apps list, and other apps go this way.',
+      ),
+      findsOneWidget,
+    );
+    expect(inBox(find.byType(RuleOutcome)), findsOneWidget);
+    expect(border(find.byKey(const Key('routing-overview-other-apps'))), 2);
+
+    // Without an Apps list, the word still finds the rule named like it.
+    await pump(tester, counts: roscomLists);
+    await tester.enterText(find.byKey(const Key('routing-check')), 'tiktok');
+    await tester.pumpAndSettle();
+    expect(find.textContaining('is not in the Apps list'), findsNothing);
+    expect(answer(find.textContaining('tiktok.com')), findsOneWidget);
+
+    // Rules in two groups are named like it: the group checked first
+    // answers (Block, by the torrent list), and the other is not named.
+    await tester.enterText(find.byKey(const Key('routing-check')), 'to');
+    await tester.pumpAndSettle();
+    expect(
+      tester.widget<RuleOutcome>(inBox(find.byType(RuleOutcome))).action,
+      RuleAction.block,
+    );
+    expect(border(chip('geosite:torrent')), 2);
+    expect(laneFaded('proxy'), lessThan(1));
+  });
+
+  test('inverted geoip selectors keep country names, local network and counts', () {
+    addTearDown(() => appLocale = const Locale('en'));
+    const counts = {'geoip:ru': 100, 'geoip:private': 14};
+    expect(ruleLabel('geoip:!ru'), (
+      label: 'Not Russia',
+      kind: ListKind.networks,
+      code: 'geoip:ru',
+    ));
+    expect(ruleLabel('!geoip:ru'), (
+      label: 'Not Russia',
+      kind: ListKind.networks,
+      code: 'geoip:ru',
+    ));
+    expect(ruleName('!geoip:ru', counts), 'Not Russia · 100 networks');
+    expect(ruleName('geoip:!private', counts), 'Not Local network · 14 networks');
+    // Double negation restores the positive label.
+    expect(ruleLabel('!geoip:!ru').label, 'Russia');
+
+    appLocale = const Locale('ru');
+    expect(ruleLabel('!geoip:ru').label, 'Кроме: Россия');
+    expect(ruleLabel('geoip:!private').label, 'Кроме: Локальная сеть');
+  });
+
+  testWidgets('an unread earlier rule with another action qualifies the check answer', (
+    tester,
+  ) async {
+    final unreadEarlier = _profile(
+      json: jsonEncode({
+        'Name': 'Unread earlier',
+        'RouteOrder': 'block-direct-proxy',
+        'BlockSites': ['ext:custom.dat:ads'],
+        'DirectSites': ['domain:ru'],
+      }),
+    );
+    await pump(tester, profiles: [unreadEarlier]);
+    await tester.enterText(find.byKey(const Key('routing-check')), 'bob.ru');
+    await tester.pumpAndSettle();
+    expect(
+      find.descendant(
+        of: find.byKey(const Key('routing-check-result')),
+        matching: find.textContaining('May stop at step 3:'),
+        matchRoot: true,
+      ),
+      findsOneWidget,
+    );
+    expect(find.textContaining('Stops at step 3:'), findsNothing);
+
+    // Unread rule in the same matching group does not qualify the answer.
+    final unreadSame = _profile(
+      json: jsonEncode({
+        'Name': 'Unread same',
+        'RouteOrder': 'block-direct-proxy',
+        'BlockSites': ['ext:custom.dat:ads', 'domain:ru'],
+      }),
+    );
+    await pump(tester, profiles: [unreadSame]);
+    await tester.enterText(find.byKey(const Key('routing-check')), 'bob.ru');
+    await tester.pumpAndSettle();
+    expect(
+      find.descendant(
+        of: find.byKey(const Key('routing-check-result')),
+        matching: find.textContaining('Stops at step 3:'),
+        matchRoot: true,
+      ),
+      findsOneWidget,
+    );
+    expect(find.textContaining('Not checked'), findsNothing);
+  });
+
+  testWidgets(
+    'a full Xray profile shows provider routing for Proxy outcomes while keeping Direct and Block',
+    (tester) async {
+      await pump(tester, counts: roscomLists, serverRouting: true);
+      Finder inResult(String text) => find.descendant(
+        of: find.byKey(const Key('routing-check-result')),
+        matching: find.textContaining(text),
+        matchRoot: true,
+      );
+      // Step 4 fallback shows provider-controlled routing instead of plain Proxy.
+      expect(
+        find.descendant(
+          of: find.byKey(const Key('routing-step-other')),
+          matching: find.textContaining('server configuration'),
+        ),
+        findsOneWidget,
+      );
+      // A Proxy rule hit hands traffic to the provider's graph.
+      await tester.enterText(
+        find.byKey(const Key('routing-check')),
+        'youtube.com',
+      );
+      await tester.pumpAndSettle();
+      expect(inResult('server configuration'), findsOneWidget);
+      // Direct and Block hits still show Direct and Block.
+      await tester.enterText(
+        find.byKey(const Key('routing-check')),
+        'youtube.ru',
+      );
+      await tester.pumpAndSettle();
+      expect(inResult('server configuration'), findsNothing);
+      expect(
+        tester
+            .widget<RuleOutcome>(
+              find.descendant(
+                of: find.byKey(const Key('routing-check-result')),
+                matching: find.byType(RuleOutcome),
+              ),
+            )
+            .action,
+        RuleAction.direct,
+      );
+    },
+  );
+
+  testWidgets(
+    'step 1 checks effective tunnel routes including discovery exclusions and FakeDNS pools',
+    (tester) async {
+      // Default Windows/Linux routes exclude discovery multicast unless kill switch is on.
+      await pump(
+        tester,
+        counts: roscomLists,
+        desktopCore: true,
+        settings: _vpn.copyWith(blockWithoutVPN: false),
+      );
+      await tester.enterText(
+        find.byKey(const Key('routing-check')),
+        '224.0.0.251',
+      );
+      await tester.pumpAndSettle();
+      expect(find.textContaining('Stops at step 1:'), findsOneWidget);
+
+      await pump(
+        tester,
+        counts: roscomLists,
+        desktopCore: true,
+        settings: _vpn.copyWith(blockWithoutVPN: true),
+      );
+      await tester.enterText(
+        find.byKey(const Key('routing-check')),
+        '224.0.0.251',
+      );
+      await tester.pumpAndSettle();
+      expect(find.textContaining('Stops at step 1:'), findsNothing);
+
+      // Narrow included routes still carry the required FakeDNS pool inside the VPN.
+      await pump(
+        tester,
+        counts: roscomLists,
+        desktopCore: true,
+        settings: _vpn.copyWith(includedRoutes: ['10.0.0.0/8']),
+      );
+      await tester.enterText(
+        find.byKey(const Key('routing-check')),
+        '198.18.0.5',
+      );
+      await tester.pumpAndSettle();
+      expect(find.textContaining('Stops at step 1:'), findsNothing);
+    },
+  );
+
+  testWidgets(
+    'rule-name search warns when earlier rules override the matched rule',
+    (tester) async {
+      final overridden = _profile(
+        json: jsonEncode({
+          'Name': 'Overridden',
+          'RouteOrder': 'block-direct-proxy',
+          'BlockSites': ['domain:com'],
+          'DirectSites': ['domain:youtube.com'],
+        }),
+      );
+      await pump(tester, profiles: [overridden], counts: roscomLists);
+      await tester.enterText(
+        find.byKey(const Key('routing-check')),
+        'youtube',
+      );
+      await tester.pumpAndSettle();
+      expect(find.textContaining('Matching rule in step 3:'), findsOneWidget);
+      expect(find.textContaining('Stops at step 3:'), findsNothing);
+      expect(find.text('Earlier rules take all of it.'), findsOneWidget);
+    },
+  );
+
+  testWidgets(
+    'IPIfNonMatch fallback qualifies step 4 when a network rule has another action',
+    (tester) async {
+      final ipNext = _profile(
+        json: jsonEncode({
+          'Name': 'IP next',
+          'RouteOrder': 'block-direct-proxy',
+          'DomainStrategy': 'IPIfNonMatch',
+          'GlobalProxy': 'true',
+          'BlockIp': ['192.0.2.0/24'],
+        }),
+      );
+      await pump(tester, profiles: [ipNext]);
+      await tester.enterText(
+        find.byKey(const Key('routing-check')),
+        'example.org',
+      );
+      await tester.pumpAndSettle();
+      expect(find.textContaining('May stop at step 4:'), findsOneWidget);
+      expect(find.textContaining('Stops at step 4:'), findsNothing);
+    },
+  );
+}

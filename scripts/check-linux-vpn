@@ -64,8 +64,8 @@ def run(*args):
 
 
 class Core:
-    def __init__(self, core, user=None, group=None, env=None):
-        arguments = [str(core)]
+    def __init__(self, core, user=None, group=None, env=None, prefix=()):
+        arguments = [*prefix, str(core)]
         if os.environ.get('ELARNI_TRACE') == '1':
             fd, trace = tempfile.mkstemp(prefix='elarni-sockets-', dir='/run')
             os.close(fd)
@@ -119,13 +119,19 @@ class Core:
             raise AssertionError('Core survived its owner pipe closing')
 
 
-def dns_packet(kind):
-    labels = b''.join(bytes([len(label)]) + label.encode() for label in 'fixture.elarni.test'.split('.')) + b'\0'
+def dns_packet(kind, name='fixture.elarni.test'):
+    labels = b''.join(bytes([len(label)]) + label.encode() for label in name.split('.')) + b'\0'
     return struct.pack('!HHHHHH', 4123, 0x100, 1, 0, 0, 0) + labels + struct.pack('!HH', kind, 1)
 
 
 def peer_main(core, protocol='vless'):
     counts = {'directHTTP': 0, 'proxyHTTP': 0, 'directUDP': 0, 'proxyUDP': 0, 'physicalDNS': 0, 'profileDNS': 0}
+    # Who asked for what a test marks: the page /seen/<mark> and the name seen-<mark>.<domain>, by
+    # the address each request came from.
+    seen = {}
+    def note(mark, address):
+        seen.setdefault(mark, {})
+        seen[mark][address] = seen[mark].get(address, 0) + 1
     # The supervisor runs linuxProbeRuns (probe_linux.go) physical probes at once and queues
     # the rest, so the 32 probes pass in rounds that each hold this many open together.
     parallel_probes = threading.Barrier(8)
@@ -139,6 +145,7 @@ def peer_main(core, protocol='vless'):
                     return
             direct = self.client_address[0] in (CLIENT4, CLIENT6)
             counts['directHTTP' if direct else 'proxyHTTP'] += 1
+            if self.path.startswith('/seen/'): note(self.path.removeprefix('/seen/'), self.client_address[0])
             self.send_response(200)
             self.send_header('Content-Length', str(len(BODY)))
             self.send_header('X-Elarni-Path', 'direct' if direct else 'proxy')
@@ -154,7 +161,7 @@ def peer_main(core, protocol='vless'):
             self.socket.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 1)
             super().server_bind()
     servers = []
-    for cls, address in ((http.server.ThreadingHTTPServer, '0.0.0.0'), (V6HTTP, '::')):
+    for cls, address in ((http.server.ThreadingHTTPServer, TARGET4), (V6HTTP, TARGET6)):
         server = cls((address, 18081), Handler)
         servers.append(server)
         threading.Thread(target=server.serve_forever, daemon=True).start()
@@ -175,18 +182,22 @@ def peer_main(core, protocol='vless'):
                 address = ipaddress.ip_address(TARGET4 if kind == 1 else TARGET6).packed
                 if kind not in (1, 28): continue
                 counts['profileDNS' if profile else 'physicalDNS'] += 1
+                first = packet[13:13+packet[12]].decode('ascii', 'replace').lower()
+                if first.startswith('seen-'): note(first.removeprefix('seen-'), peer[0])
                 answer = b'\xc0\x0c' + struct.pack('!HHIH', kind, 1, 1, len(address)) + address
                 response = packet[:2] + struct.pack('!HHHHH', 0x8180, 1, 1, 0, 0) + packet[12:end+5] + answer
                 server.sendto(response, peer)
             except (IndexError, struct.error): continue
-    for family, address in ((socket.AF_INET, '0.0.0.0'), (socket.AF_INET6, '::')):
+    for family, address in ((socket.AF_INET, TARGET4), (socket.AF_INET6, TARGET6)):
         server = socket.socket(family, socket.SOCK_DGRAM)
         if family == socket.AF_INET6: server.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 1)
         server.bind((address, 18082))
         threading.Thread(target=udp, args=(server,), daemon=True).start()
-    for port, profile in ((53, False), (15353, True)):
-        server = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        server.bind(('0.0.0.0', port))
+    for family, address, port, profile in ((socket.AF_INET, PEER4, 53, False), (socket.AF_INET6, PEER6, 53, False),
+                                           (socket.AF_INET, PEER4, 15353, True)):
+        server = socket.socket(family, socket.SOCK_DGRAM)
+        if family == socket.AF_INET6: server.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 1)
+        server.bind((address, port))
         threading.Thread(target=dns, args=(server, profile), daemon=True).start()
     upstream = Core(core)
     upstream.request('runXrayFromJson', {'configJSON': json.dumps({
@@ -211,6 +222,7 @@ def peer_main(core, protocol='vless'):
             print(json.dumps({'ready': True, 'outbound': outbound}), flush=True)
             for line in sys.stdin:
                 if line.strip() == 'counts': print(json.dumps(counts), flush=True)
+                if line.strip() == 'seen': print(json.dumps(seen), flush=True)
     finally:
         upstream.close()
 
@@ -255,7 +267,12 @@ def watch_paths(address):
             time.sleep(.01)
     thread = threading.Thread(target=watch, daemon=True)
     thread.start()
-    def stop():
+    def stop(until=None, timeout=5):
+        # A request sent while the block held waits out its 1 s timeout: give the watcher time to
+        # see one answer through the new path before it stops.
+        deadline = time.monotonic() + timeout
+        while until and until not in paths and time.monotonic() < deadline:
+            time.sleep(.05)
         done.set(); thread.join(timeout=5)
         return paths
     return stop
@@ -283,13 +300,15 @@ def check_udp(address, expected='proxy'):
         assert client.recv(65536) == expected.encode()+b':elarni-udp-fixture', 'UDP used the wrong path'
 
 
-def check_dns(address, kind):
+def check_dns(address, kind, client=None, name='fixture.elarni.test'):
     family = socket.AF_INET if ':' not in address else socket.AF_INET6
-    packet = dns_packet(kind)
-    with socket.socket(family, socket.SOCK_DGRAM) as client:
-        client.settimeout(3)
-        client.sendto(packet, (address, 53))
-        answer = client.recv(65536)
+    if client is None:
+        with socket.socket(family, socket.SOCK_DGRAM) as client:
+            return check_dns(address, kind, client, name)
+    packet = dns_packet(kind, name)
+    client.settimeout(3)
+    client.sendto(packet, (address, 53))
+    answer = client.recv(65536)
     expected = ipaddress.ip_address(TARGET4 if kind == 1 else TARGET6).packed
     assert answer[:2] == packet[:2] and answer.endswith(expected), 'Wrong DNS response/family'
 
@@ -462,6 +481,63 @@ def isolated_main(core, selected, protocol='vless'):
             if case == 'startup-cancel':
                 owner.send('runVPN', options); owner.close(); wait_clean()
                 passed.append(case); print(case+': passed',flush=True); continue
+            if case == 'dns-kept-socket':
+                # A program that sends every lookup from one socket, beside a firewall that keeps
+                # conntrack on before Connect (ufw, firewalld, Docker). The DNS redirect is NAT, decided
+                # at a flow's first packet: the lookups kept the network's resolver after Connect, and
+                # the DNS port of a tunnel that was gone after a stop or reconnect.
+                subprocess.run(['nft','-f','-'],input='add table inet elarnifixturect\n'
+                               'add chain inet elarnifixturect out { type filter hook output priority 0; policy accept; }\n'
+                               'add rule inet elarnifixturect out ct state new accept\n',text=True,check=True)
+                try:
+                    with ExitStack() as sockets:
+                        def kept_sockets():
+                            pair = []
+                            for family, address in ((socket.AF_INET, CLIENT4), (socket.AF_INET6, CLIENT6)):
+                                kept = sockets.enter_context(socket.socket(family, socket.SOCK_DGRAM))
+                                kept.bind((address, 0)); pair.append(kept)
+                            return pair
+                        asked = iter(range(1000))
+                        def lookup(path, pair, retry=0):
+                            for kept, address, kind in zip(pair, (PEER4, PEER6), (1, 28)):
+                                # A name of its own: the tunnel's DNS answers one it was asked before
+                                # from its cache, without the profile resolver.
+                                name = 'kept%d.elarni.test' % next(asked)
+                                before=counts()
+                                deadline=time.monotonic()+retry
+                                while True:
+                                    # The guard drops a lookup the redirect has not taken yet (EPERM):
+                                    # in the moment between a restored table and the reset after it.
+                                    try: check_dns(address,kind,kept,name); break
+                                    except PermissionError:
+                                        if time.monotonic()>deadline: raise AssertionError('A lookup from a kept socket was dropped '+(path or 'while the table was missing')) from None
+                                        time.sleep(.05)
+                                    except TimeoutError: raise AssertionError('A lookup from a kept socket got no answer '+(path or 'while the table was missing')) from None
+                                after=counts()
+                                if path is None: continue
+                                used,unused=('profileDNS','physicalDNS') if path=='in the tunnel' else ('physicalDNS','profileDNS')
+                                assert after[used]==before[used]+1 and after[unused]==before[unused], \
+                                    'A lookup to '+address+' from a kept socket '+path+' used the wrong resolver: '+json.dumps(before)+' -> '+json.dumps(after)
+                        kept=kept_sockets()
+                        lookup('before Connect',kept)
+                        for _ in range(2):
+                            ready=owner.request('runVPN',options); lookup('in the tunnel',kept)
+                            # A firewall service deletes the table: sockets that first ask now go out
+                            # until the keeper puts it back, and the restore resets them. (A kept
+                            # socket's redirected entry is left alone: without a NAT chain the kernel
+                            # does not translate it, and the answer to the untranslated lookup is lost.)
+                            run('nft','delete','table','inet',ready['adapter'])
+                            late=kept_sockets(); lookup(None,late,retry=2)
+                            deadline=time.monotonic()+5
+                            while subprocess.run(['nft','list','table','inet',ready['adapter']],capture_output=True).returncode:
+                                assert time.monotonic()<deadline, 'The firewall was not put back'
+                                time.sleep(.05)
+                            lookup('in the tunnel',kept,retry=2); lookup('in the tunnel',late,retry=2)
+                            owner.request('stopVPN',{}); wait_clean(); lookup('after a stop',kept); lookup('after a stop',late)
+                finally:
+                    subprocess.run(['nft','delete','table','inet','elarnifixturect'],capture_output=True)
+                owner.close()
+                passed.append(case); print(case+': passed',flush=True); continue
             if case == 'per-app-only-kept':
                 # Connections opened before Connect: the listed program's, and this unlisted one's.
                 Path(LISTED_APP).parent.mkdir(exist_ok=True)
@@ -484,8 +560,8 @@ def isolated_main(core, selected, protocol='vless'):
                 check_http(address,expected); check_udp(address,expected)
             if case not in ('exclusions',):
                 before = counts()
-                # The peer's port 53 answers only over IPv4: a lookup to PEER6 is answered only if
-                # the tunnel takes it (the IPv6 side of the DNS redirect).
+                # A lookup to PEER6 that passed the tunnel by reaches the peer's port 53 and counts as
+                # physical (the IPv6 side of the DNS redirect).
                 for address in (STUB_DNS,PEER4,PEER6):
                     print(case+': testing DNS '+address,flush=True)
                     for kind in (1,28): check_dns(address,kind)
@@ -617,6 +693,13 @@ def isolated_main(core, selected, protocol='vless'):
                 assert owner.process.poll() is None, 'The owner exited with its worker'
                 if not case.startswith('block-'): wait_clean()
             elif case.endswith('-death'): owner.process.wait(timeout=15)
+            if case == 'block-launcher-death':
+                # The supervisor tears the tunnel down once it sees its launcher gone. Until then the
+                # tunnel still carries requests, through the proxy, which is not what this checks.
+                deadline = time.monotonic() + 15
+                while ready['adapter'] in resource_state()['links']:
+                    assert time.monotonic() < deadline, 'The dead tunnel was not torn down'
+                    time.sleep(.05)
             if case.startswith('block-'):
                 # The kill switch fails closed: nothing leaves outside the dead tunnel...
                 check_http(TARGET4, allowed=False); check_http(TARGET6, allowed=False)
@@ -632,7 +715,7 @@ def isolated_main(core, selected, protocol='vless'):
                     assert restarted['helperPid'] == ready['helperPid'], 'Reconnect after a worker death replaced the elevated supervisor'
                 check_http(TARGET4); check_http(TARGET6)
                 if paths:
-                    seen = paths()
+                    seen = paths('proxy')
                     assert 'direct' not in seen, f'{seen.count("direct")} of {len(seen)} requests left outside while the next tunnel started'
                     assert 'proxy' in seen, 'No request was watched through the next tunnel'
                 owner.request('stopVPN', {}); owner.close()
@@ -668,7 +751,7 @@ def isolated_main(core, selected, protocol='vless'):
 if __name__ == '__main__':
     from check_report import record_check
     record_check(ROOT)
-    cases=['graceful','reconnect','startup-cancel','include-all','enforcement','exclusions','per-app-path','per-app-name','per-app-folder','per-app-case','per-app-only-selected','per-app-only-other','per-app-only-kept','per-app-reload','session-limits','physical-probes','worker-death','supervisor-death','launcher-death','block-worker-death','block-launcher-death']
+    cases=['graceful','reconnect','dns-kept-socket','startup-cancel','include-all','enforcement','exclusions','per-app-path','per-app-name','per-app-folder','per-app-case','per-app-only-selected','per-app-only-other','per-app-only-kept','per-app-reload','session-limits','physical-probes','worker-death','supervisor-death','launcher-death','block-worker-death','block-launcher-death']
     parser=argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--core',type=Path,default=ROOT/'build/linux/x64/release/bundle/elarni-core')
     parser.add_argument('--case',choices=cases,action='append')

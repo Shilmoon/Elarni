@@ -36,6 +36,7 @@ var dohSetupTimeout = 16 * time.Second
 type DoHNameServer struct {
 	cacheController *CacheController
 	httpClient      atomic.Pointer[http.Client]
+	retired         retired
 	dohURL          string
 	clientIP        net.IP
 	newHTTPClient   func() *http.Client
@@ -128,11 +129,12 @@ func (s *DoHNameServer) retire(grace time.Duration) {
 	old := s.httpClient.Swap(s.newHTTPClient())
 	old.CloseIdleConnections()
 	// shortcut: a query still running at grace (only with timeoutMs above it) keeps its connection open until the idle timeout; track the connections if that matters.
-	time.AfterFunc(grace, old.CloseIdleConnections)
+	s.retired.after(grace, old.CloseIdleConnections)
 }
 
 // Close implements common.Closable.
 func (s *DoHNameServer) Close() error {
+	s.retired.closeNow()
 	s.httpClient.Load().CloseIdleConnections()
 	return nil
 }

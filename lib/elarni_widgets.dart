@@ -197,6 +197,7 @@ class ElarniSelect<T> extends StatefulWidget {
     required this.onChanged,
     this.label,
     this.hint,
+    this.selectedChild,
     this.isExpanded = false,
     super.key,
   });
@@ -206,6 +207,9 @@ class ElarniSelect<T> extends StatefulWidget {
   final ValueChanged<T?>? onChanged;
   final String? label;
   final Widget? hint;
+
+  /// Shown in the closed control in place of the chosen item's child.
+  final Widget? selectedChild;
   final bool isExpanded;
 
   @override
@@ -372,8 +376,9 @@ class _ElarniSelectState<T> extends State<ElarniSelect<T>> {
                 child: Row(
                   children: [
                     Expanded(
-                      child:
-                          selected?.child ?? widget.hint ?? Text(l10n.select),
+                      child: selected == null
+                          ? widget.hint ?? Text(l10n.select)
+                          : widget.selectedChild ?? selected.child,
                     ),
                     const SizedBox(width: 12),
                     Icon(
@@ -1159,10 +1164,12 @@ class SubscriptionUsage {
     final total = number('total');
     final upload = number('upload');
     final download = number('download');
+    if (upload != null && download != null) used = upload + download;
     if (total == 0) {
       data = l10n.unlimited;
       unlimitedData = true;
     } else if (total != null && upload != null && download != null) {
+      this.total = total;
       final remaining = (total - upload - download).clamp(0, total);
       data = remaining == 0
           ? l10n.dataExhausted
@@ -1175,9 +1182,11 @@ class SubscriptionUsage {
       time = l10n.noExpiry;
       noExpiry = true;
     } else if (expire != null && expire <= 253402300799) {
+      expiresAt = DateTime.fromMillisecondsSinceEpoch((expire * 1000).toInt());
       final remaining = expire - now.millisecondsSinceEpoch / 1000;
       expired = remaining <= 0;
       final days = (remaining / Duration.secondsPerDay).ceil();
+      expiringSoon = !expired && days <= 7;
       time = expired
           ? l10n.expired
           : remaining < Duration.secondsPerDay
@@ -1189,10 +1198,18 @@ class SubscriptionUsage {
   String time = l10n.notProvided;
   String data = l10n.notProvided;
   double? dataFraction;
+  // Bytes used, and the allowance when it is not unlimited.
+  num? used, total;
+  DateTime? expiresAt;
   bool unlimitedData = false;
   bool noExpiry = false;
   bool expired = false;
   bool exhausted = false;
+  bool expiringSoon = false;
+
+  /// At least 85% of the allowance used, but not all of it.
+  bool get nearlyUsed =>
+      !exhausted && dataFraction != null && dataFraction! <= .15;
 
   static String bytes(num count) {
     for (final (size, unit) in [
@@ -1253,21 +1270,14 @@ class LatencyBadge extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final dark = Theme.of(context).brightness == Brightness.dark;
-    final (foreground, background) = switch (latencyMs) {
-      < 100 =>
-        dark
-            ? (const Color(0xff86efac), const Color(0xff173b29))
-            : (const Color(0xff166534), const Color(0xffdcfce7)),
-      < 300 =>
-        dark
-            ? (const Color(0xfffde047), const Color(0xff453810))
-            : (const Color(0xff854d0e), const Color(0xfffef9c3)),
-      _ =>
-        dark
-            ? (const Color(0xfffca5a5), const Color(0xff492326))
-            : (const Color(0xff991b1b), const Color(0xfffee2e2)),
-    };
+    final (foreground, background) = statusToneColors(
+      context,
+      switch (latencyMs) {
+        < 100 => StatusTone.good,
+        < 300 => StatusTone.warning,
+        _ => StatusTone.bad,
+      },
+    );
     return DecoratedBox(
       decoration: ShapeDecoration(
         color: background,
@@ -1286,6 +1296,141 @@ class LatencyBadge extends StatelessWidget {
             fontWeight: FontWeight.w600,
             color: foreground,
           ),
+        ),
+      ),
+    );
+  }
+}
+
+enum StatusTone { good, warning, bad }
+
+/// The text and background colours of a state shown in colour: the latency
+/// badge's green, amber and red.
+(Color, Color) statusToneColors(BuildContext context, StatusTone tone) {
+  final dark = Theme.of(context).brightness == Brightness.dark;
+  return switch (tone) {
+    StatusTone.good =>
+      dark
+          ? (const Color(0xff86efac), const Color(0xff173b29))
+          : (const Color(0xff166534), const Color(0xffdcfce7)),
+    StatusTone.warning =>
+      dark
+          ? (const Color(0xfffde047), const Color(0xff453810))
+          : (const Color(0xff854d0e), const Color(0xfffef9c3)),
+    StatusTone.bad =>
+      dark
+          ? (const Color(0xfffca5a5), const Color(0xff492326))
+          : (const Color(0xff991b1b), const Color(0xfffee2e2)),
+  };
+}
+
+/// A state in a few words, with a dot in its colour.
+class StatusPill extends StatelessWidget {
+  const StatusPill(this.label, {required this.tone, super.key});
+
+  final String label;
+  final StatusTone tone;
+
+  @override
+  Widget build(BuildContext context) {
+    final (foreground, background) = statusToneColors(context, tone);
+    return DecoratedBox(
+      decoration: ShapeDecoration(
+        color: background,
+        shape: const StadiumBorder(),
+      ),
+      child: Padding(
+        padding: const EdgeInsets.fromLTRB(8, 3, 10, 3),
+        child: Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            DecoratedBox(
+              decoration: BoxDecoration(
+                color: foreground,
+                shape: BoxShape.circle,
+              ),
+              child: const SizedBox.square(dimension: 7),
+            ),
+            const SizedBox(width: 6),
+            Text(
+              label,
+              style: TextStyle(
+                fontSize: 12,
+                fontWeight: FontWeight.w600,
+                color: foreground,
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+/// One thing the subscription details have to say, with its icon: amber for
+/// a [warning], tinted with the accent otherwise.
+class DetailNotice extends StatelessWidget {
+  const DetailNotice({
+    required this.icon,
+    required this.title,
+    this.body,
+    this.warning = false,
+    super.key,
+  });
+
+  final IconData icon;
+  final String title;
+  final String? body;
+  final bool warning;
+
+  @override
+  Widget build(BuildContext context) {
+    final scheme = Theme.of(context).colorScheme;
+    final (foreground, background) = warning
+        ? statusToneColors(context, StatusTone.warning)
+        : (scheme.primary, scheme.primary.withValues(alpha: .08));
+    return DecoratedBox(
+      decoration: BoxDecoration(
+        color: background,
+        borderRadius: BorderRadius.circular(8),
+      ),
+      child: Padding(
+        padding: const EdgeInsets.fromLTRB(12, 10, 12, 10),
+        child: Row(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Padding(
+              padding: const EdgeInsets.only(top: 1),
+              child: Icon(icon, size: 16, color: foreground),
+            ),
+            const SizedBox(width: 10),
+            Expanded(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(
+                    title,
+                    style: TextStyle(
+                      fontSize: 13,
+                      fontWeight: FontWeight.w600,
+                      color: warning ? foreground : scheme.onSurface,
+                    ),
+                  ),
+                  if (body case final body?) ...[
+                    const SizedBox(height: 2),
+                    Text(
+                      body,
+                      style: TextStyle(
+                        fontSize: 13,
+                        height: 1.35,
+                        color: scheme.onSurfaceVariant,
+                      ),
+                    ),
+                  ],
+                ],
+              ),
+            ),
+          ],
         ),
       ),
     );
@@ -1343,8 +1488,16 @@ class _ProviderNoticeState extends State<ProviderNotice> {
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
           Material(
-            color: scheme.surfaceContainerLow,
-            borderRadius: BorderRadius.circular(10),
+            // Over the server table it is a card like the table, its edges on
+            // the table's edges.
+            color: widget.compact
+                ? Theme.of(context).cardTheme.color
+                : scheme.surfaceContainerLow,
+            shape: widget.compact
+                ? Theme.of(context).cardTheme.shape
+                : RoundedRectangleBorder(
+                    borderRadius: BorderRadius.circular(10),
+                  ),
             clipBehavior: Clip.antiAlias,
             child: ExpansionTile(
               key: ValueKey('provider-notice:${widget.group.id}'),
@@ -1354,11 +1507,15 @@ class _ProviderNoticeState extends State<ProviderNotice> {
               },
               shape: const Border(),
               collapsedShape: const Border(),
-              tilePadding: const EdgeInsets.symmetric(
-                horizontal: 14,
+              // In compact, the icon and the text stand where the table's
+              // flags and names start.
+              tilePadding: EdgeInsets.symmetric(
+                horizontal: widget.compact ? 24 : 14,
                 vertical: 4,
               ),
-              childrenPadding: const EdgeInsets.fromLTRB(16, 0, 16, 12),
+              childrenPadding: widget.compact
+                  ? const EdgeInsets.fromLTRB(24, 0, 24, 12)
+                  : const EdgeInsets.fromLTRB(16, 0, 16, 12),
               leading: widget.compact
                   ? Icon(
                       CupertinoIcons.chat_bubble,
@@ -1607,14 +1764,10 @@ class SubscriptionUsageIndicators extends StatelessWidget {
             warning: usage.exhausted,
             unlimited: usage.unlimitedData,
           ),
-          if (refreshFailed ||
-              group.status != 'ready' ||
-              group.metadata['enabled'] == false) ...[
+          if (refreshFailed || group.status != 'ready') ...[
             const SizedBox(height: 14),
             Text(
-              group.metadata['enabled'] == false
-                  ? l10n.accountDisabledByProvider
-                  : refreshFailed || group.status == 'refresh_failed'
+              refreshFailed || group.status == 'refresh_failed'
                   ? l10n.refreshFailedLastReported
                   : group.status == 'refreshing'
                   ? l10n.refreshingLastReported

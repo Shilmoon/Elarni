@@ -2,6 +2,8 @@ package main
 
 import (
 	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"os"
 	"path/filepath"
@@ -24,6 +26,11 @@ func TestAssetPublicationKeepsLastGoodRevision(t *testing.T) {
 		t.Fatal(err)
 	}
 	revision := value.(map[string]any)["assetRevision"].(string)
+	geofiles := value.(map[string]any)["geofiles"].([]map[string]any)
+	wantDigest := sha256.Sum256(original)
+	if len(geofiles) != 1 || geofiles[0]["originalSha256"] != hex.EncodeToString(wantDigest[:]) {
+		t.Fatalf("expected originalSha256 %x, got %#v", wantDigest, geofiles)
+	}
 	path := filepath.Join(root, revision, "geosite.dat")
 	good, err := os.ReadFile(path)
 	if err != nil {
@@ -65,6 +72,11 @@ func TestAssetPublicationKeepsLastGoodRevision(t *testing.T) {
 	newValue, err := prepareAssets(root, request, bodies(func(string) ([]byte, error) { return changed, nil }))
 	if err != nil {
 		t.Fatal(err)
+	}
+	newGeofiles := newValue.(map[string]any)["geofiles"].([]map[string]any)
+	newDigest := sha256.Sum256(changed)
+	if len(newGeofiles) != 1 || newGeofiles[0]["originalSha256"] != hex.EncodeToString(newDigest[:]) {
+		t.Fatalf("expected updated originalSha256 %x, got %#v", newDigest, newGeofiles)
 	}
 	newRevision := newValue.(map[string]any)["assetRevision"].(string)
 	unrelated := filepath.Join(root, "unrelated")
@@ -192,6 +204,12 @@ func TestIdenticalAssetRefreshRetainsRevision(t *testing.T) {
 		}
 		if value.(map[string]any)["assetRevision"] != revision {
 			t.Fatal("identical assets acquired a different runtime revision")
+		}
+		// The interface reads the whole original from the revision that is kept.
+		file := value.(map[string]any)["geofiles"].([]map[string]any)[0]
+		if body, err := os.ReadFile(file["original"].(string)); err != nil || !bytes.Equal(body, original) ||
+			file["original"] != filepath.Join(root, revision, "geosite.original.dat") {
+			t.Fatalf("original %v: %v", file["original"], err)
 		}
 	}
 	if fetches != 2 {

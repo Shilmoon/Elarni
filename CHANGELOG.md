@@ -6,6 +6,204 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
 
 ### Changed
 
+- The DTLS library that the core's STUN code brings along is updated to pion/dtls 3.1.14. All
+  platforms.
+- **Server tests make fewer connections to one server in a row.** Choosing the fastest server
+  opens one connection per server and times three requests over it instead of three separate
+  tests, and each request still gets the whole test timeout, so a slow server that answers is not
+  dropped. Testing all servers starts tests that share a server name or address at least 0.5 s
+  apart, at most two at a time, also across test batches and failover attempts; the spacing
+  follows the address the device dials (a chain's first hop, each WireGuard peer). Android tries
+  the second test address only when the first fails. A round of tests cut short by its time limit
+  starts the next round at the first server it left untested, and that server does not count as
+  failed.
+- On the desktop Subscriptions page, a line under the subscription's name shows what the provider
+  reports: data used of the allowance with a bar, days left or the expiry date, and when the
+  subscription last updated, in amber when the data or time runs low and in red when it has run
+  out. **Details** opens a side panel with the plan (including live online/disabled status for
+  3x-ui subscriptions), the provider's notices, the refresh interval and the device ID. The
+  details used to be plain rows under the server table, closed until opened. The server search is
+  now as tall as the buttons beside it, on Home too, and the provider's message, the routing
+  profile row and the Latency heading line up with the server table's edges.
+- For contributors: the core reads what a subscription's provider says beside its servers
+  (traffic, expiry, title, refresh hours, announcements, links, routing) when the app passes the
+  feed's headers to `importClientProfiles`; `fetchSubscription` with `followAccountPage` loads the
+  feed a 3x-ui account page names (JSON, then the plain list, then Clash) through the same safety
+  approvals; `subscriptionAccountInfo` asks a 3x-ui subscription's account page live.
+  `elarni-domain` gains `subscriptionSchedule` (when to refresh next) and `subscriptionMerge`
+  (which stored server each fetched one continues). Windows, Linux, Android, macOS and iOS use
+  them instead of their own copies, so a subscription behaves the same on every platform:
+- A refresh that removes the selected server picks the next one in one order everywhere: with
+  connection recovery on, its list first, then the subscription's own servers in feed order; with
+  none left, the selection is cleared and Elarni stops trying to connect. A refresh no longer
+  selects a server when none was selected; adding a subscription or importing a server does.
+- A refresh that fails for a passing reason (network, timeout, provider error) is retried after
+  1 and 5 minutes, then every 30 minutes until it succeeds. A subscription that is gone, denied,
+  encrypted or unreadable, and a device-limit answer, wait the regular interval. Updating it by
+  hand starts over.
+- A subscription whose answer waits for approval is asked again after two hours (or its refresh
+  interval, when shorter), also after a restart. On Android it no longer holds back the other
+  subscriptions' refreshes, and a subscription restored from a backup refreshes on its own instead
+  of waiting for a manual update.
+- Servers this app cannot use are left out before the refresh matches the rest, so they never
+  take over a stored server's place, health or favorite. A server whose provider only rewrites its
+  name or one of its REALITY values keeps its last successful check (Android).
+- Only the last provider routing Elarni can read applies; the subscription says when one was
+  refused. Links to a subscription's other formats stay until its provider names others.
+- A 3x-ui account page served as the subscription leads to its feed. macOS and iOS no longer ask
+  each provider a second time (`?format=info`) on every refresh; instead the subscription's
+  details ask the account page whether the account is on and online when they open, on every
+  platform. Only the links to other formats it names on the subscription's own address, and a
+  request to hide the subscription's URL, are kept: a 3x-ui behind a reverse proxy names its
+  internal port. A provider's request to hide the URL is never lifted by a later answer.
+- The desktop Routing page now opens on the path a connection takes, in the order Elarni checks
+  it: network routes, apps, the rules of the routing profile the chosen server's subscription uses
+  (block, direct and proxy groups in the profile's own order), then everything else, with the DNS
+  the profile sets beside it: each resolver and whether its own lookups go through the server or
+  directly under the rules, the fixed addresses behind their count, and Fake DNS. Each app with its
+  own route shows as a chip with where it goes. A list shows its own name, whether it holds sites or networks, and
+  its size when known; only names with a fixed meaning are worded (`domain:ru` is "All .ru sites",
+  `geoip:ng` is "Nigeria", `private` is "Local network", `youtube` is "YouTube"). Each step's Edit
+  opens its page, and the profile a subscription uses can be changed on the page.
+- The network routes (included and excluded routes, Enforce tunnel routes, Include all networks and
+  Compatibility route exclusions), which act on every app, have a page of their own instead of
+  "Advanced network routes" at the end of the per-app list. A route list now saves with its
+  dialog's Save instead of the per-app Save changes. A checkbox the routes cannot take, such as
+  Enforce tunnel routes with 0.0.0.0/0, stays off and the page says why.
+- On the desktop per-app routing page, what an app's target can be moved from under the app list
+  into the question-mark help beside the Per-app routing heading, and the line above it ("Choose
+  which apps use the VPN") is gone, as is the line under Other apps.
+- The desktop routing profile editor is a page of the Routing page instead of a dialog. Its Rules
+  tab shows the block, direct and proxy groups in the order the profile checks them (drag a group
+  to change it; the order is no longer on the Advanced tab), each rule as a chip with the list's
+  name and size. A click on a chip opens a small box over the page with examples from the list, a
+  Block | Direct | Proxy switch that moves the rule, and Remove; a rule without a prefix, which matches every name that contains it, is marked and
+  can become `domain:`. A typed rule is explained before it is added, Add a list picks from the
+  lists in the profile's downloaded files, and Edit as text keeps the one-rule-per-line box. Beside
+  the tabs, Check a site says which rule takes a name or an address under the rules as edited,
+  and Changes lists what Save will change; leaving with changes not saved asks first. The sizes
+  also show on the Routing page.
+- In the desktop rules editor and on the Routing page, a rule whose sites or networks a group
+  checked earlier already takes is marked with a count, and its box names a few of them and the
+  rule that takes them (`youtube.ru` → Direct, by All .ru sites); a rule all of whose entries go
+  elsewhere first is marked as never applying. Each line in Changes has an undo button that
+  reverts only that change.
+- The DNS tab of the desktop routing profile editor shows the two resolvers in the order they are
+  asked, each with a DoH | UDP switch and where its own lookups go; the sites the second one
+  answers are chips with Add and Add a list; fixed addresses are a site and address table; Fake
+  DNS has its own switch. The Advanced tab names the three network list modes in words, and a
+  downloaded list's destination and match mode are switches instead of menus.
+- The desktop Routing page picks its profile the way the Subscriptions page picks a subscription:
+  a picker under the title shows each profile with where it comes from, its rule count and the
+  subscriptions that use it, and marks the one the chosen server's subscription runs as In use.
+  Picking a profile only shows it; while it is not the one in use, a strip says which one runs and
+  Use for <subscription> assigns it. Before, the menu in the rules step assigned the profile at once.
+- The desktop Routing page no longer has a separate profile list behind Manage profiles: what it
+  did is on the page, laid out like the Subscriptions page. The profile count is under the title
+  and the refresh at the top right reloads the profiles; beside the picker, a switch turns the
+  shown profile on or off, a refresh downloads its routing data again and a menu edits it (routing
+  and DNS, or JSON), shows its details, shares, exports or duplicates it (the page then shows the
+  copy), resets it to the subscription version and deletes it. The picker lists each subscription's
+  profiles under its name, then the others, dims turned-off ones and marks edited ones; a profile
+  whose lists failed to download says so under the picker, with Refresh routing data.
+- The desktop Routing page has a field over the path: a site or an address typed there gets one
+  answer with one tag, the step where its connection stops and the rule that takes it, and the
+  path marks that rule and fades the steps and groups it passes by. The field also finds the apps
+  of the Apps list by name or path ("iterm"): an app with a route of its own stops the path at
+  step 2 with that route. A word without a dot ("telegram") is taken as an app or a service, not a
+  site: it stops at the first rule named like it, instead of being checked as a host name (which
+  the Local network list takes).
+- On the desktop Routing page and in the rules editor, downloaded lists are a section of their own
+  after the rules, in the order the core checks them. A profile a subscription is assigned but that
+  is turned off is marked Off, and its strip offers Turn on and use. With a server whose
+  configuration carries its own routing and no profile, the last step says that configuration's
+  rules decide. The second DNS server of a profile whose site list is empty says it is used for no
+  site. In the rules editor, a group can be moved with the arrow keys from its handle, and the
+  editor fits a 400-pixel window. Edit DNS in Settings returns to Settings. Check a site reads an
+  address with a port, a name in another script and inverted networks (`!192.0.2.0/24`,
+  `geoip:!ru`) as the core does, and a rule is marked as never applying only when earlier rules
+  take all of it. A list with attributes (`geosite:google@cn`) shows the size and examples of
+  those entries only.
+- On iOS and Android, the Routing tab opens on the path a connection takes, as on the desktop:
+  network routes, the apps step (Android), the rules of the shown routing profile in its own
+  order, then everything else, with the profile's DNS under them. A picker over the path chooses
+  the profile and marks the one in use, a switch turns it on or off, and its menu holds what the
+  profile list did (edit, JSON, details, share, duplicate, new profile, reset, delete). Check a
+  site (on Android also an app) gives one answer and marks the rule that takes it.
+- On iOS and Android, the routing profile editor has the desktop's Rules, DNS and Advanced tabs:
+  rules are chips in their groups in the order they are checked, a chip's sheet shows examples,
+  the rule in words, the rules checked earlier that take its entries, a group switch and Remove;
+  Add explains a typed rule and offers the profile's lists; a bar counts the changes Save will
+  make and lists them with an undo for each. Leaving with changes not saved asks first; on Android
+  the editor used to save them.
+- For contributors: what the phone apps show about a routing profile (the path, Check a site, the
+  lists, their examples, a rule in words and overlaps) comes from the Rust `elarni-domain`
+  operations `routingOverview`, `routingCheck`, `routingLists`, `routingEntries` and
+  `routingDescribe`, which read the profile's geosite and geoip files. The desktop keeps its Dart
+  code for now.
+- Failover to an allowed backup server no longer starts the tunnel again, on every platform and
+  in the Linux headless daemon. The core is started with up to 8 of the allowed backups beside the
+  selected server and moves new connections to the next one that answers. It learns of a failed
+  server from the traffic: a connection that cannot open, or that gets no answer for 3 seconds, is
+  checked by one request through that server, and a server that fails it is left. A server that
+  answers small requests while downloads hang is found by the transfer check, which the core now
+  makes itself. Connections that hang on the server that was left are closed, so apps open them
+  again through the new one; direct connections, DNS, the kill switch and the local listeners
+  stay as they are. A name that was asked while the server was failing is looked up again
+  through the new one instead of being answered as failed, an answer that macOS keeps for about
+  a minute. When the server the traffic moved to fails and no other answers, the core goes back
+  to one it left earlier, 10 seconds after that one's failure at the soonest. The selected
+  server follows the core, and `elarni-cli status` shows the
+  core's view under `automation.core`. Once every server the core has fails, or the app's own
+  check of the connection keeps failing while the core finds its server alive, recovery is the
+  app's again, by a restart as before. A backup stands in only when it runs under the selected
+  server's rules, and what the rules say decides, not which routing profile gives them: two
+  routing profiles with the same rules, DNS and geofile links are the same rules, a server's own
+  IP preference is the same as the one the settings give the others, and of a server's own Xray
+  profile only what the tunnel reads counts (its routing, the DNS and fake DNS pool when the
+  profile's DNS is in use, the tags its rules name). Others are reached by a restart. So is a
+  profile whose own rules choose among its servers, by a balancer or a rule to another of them. A change of the
+  allowed servers, or a deleted one, reaches a running tunnel at once: by a live switch on macOS
+  and iOS, by a new start elsewhere. On macOS and iOS this needs the default tunnel with Include
+  all networks on. Recovery with backups can be turned on there for a server whose routing
+  profile has rules, which was refused before ("Automatic checks unavailable for this routing
+  setup"): the app still checks no server and moves to none by itself under such rules, and the
+  core moves between the servers that share them.
+- On every platform, the headless daemon included, a backup under other rules
+  stands in without a restart too: a server under another routing profile, of another subscription, or
+  with another IP preference. The core is started with the routing rules and the DNS each such
+  server's own tunnel would have, and changes them together with the server. Connections open at
+  the move keep the route they were given. A backup is still reached by a restart when its
+  tunnel differs in what a running core has one of: fake DNS on or off or its address pool,
+  geofiles from other links, an observatory or a routing script, the listeners. A routing
+  profile's reduced geofiles now keep the lists of the other enabled profiles over the same
+  links; files made before this version get them at their next weekly refresh, and until then a
+  backup whose rules read those lists is reached by a restart. So is one whose rules name a list
+  that only one of the two profiles' files have. A change of a backup's routing profile starts
+  a running tunnel that holds that backup again; on macOS the tunnel takes it by a live switch. The backups are given to the core together
+  with their routing profiles, 8 MiB at most: one whose profile no longer fits beside the ones
+  before it is reached by a restart. Android reduces a profile's geofiles when a
+  tunnel under it starts: files made for other lists are reduced again then, from the download
+  they came with, and a backup whose own profile has no geofiles yet (no tunnel was started
+  under it, and they were not refreshed) is reached by a restart when its rules read them.
+  macOS does both the same way, at Connect and at a change of a routing profile. On iOS the
+  extension's memory sets the bound: the selected server's routing profile and those of the
+  backups under other rules take 768 KiB together at most, and a backup past that is reached by
+  a restart, as is one whose rules read a geofile list the selected server's files lack. Backups
+  under the selected server's own rules do not count toward it.
+- A backup whose subscription brings its own DNS, without a tag of its own, now stands in without
+  a restart for a server under Elarni's DNS, and the other way round; it needed a restart before.
+  A subscription DNS with its own tag still does.
+- A core that stopped is released at once. The process kept it until the next core had started,
+  and for ten seconds after a failover move: a change of server that restarts the core held both
+  while the new one was built. On iOS that was the peak of the extension's memory, now about a
+  quarter lower (simulator).
+- When the server the traffic moved to fails within 10 seconds of the one it left, the core asks
+  the server it left again as soon as that one's failure is 10 seconds old, not at its next
+  spaced retry, seconds later.
+- For contributors: release preparation reviews local branches and commits that never reached
+  `main` or GitHub beside the open pull requests, and AI-only agent configuration files
+  (`AGENTS.md`, `CLAUDE.md`, `.claude/settings.json`) are no longer tracked in the repository.
 - For contributors: the Go checks (`scripts/check-tests go` and `race`) build with `-trimpath`, so
   a new git worktree reuses the Go packages another worktree compiled instead of compiling all of
   `Vendor/` again. Go's build cache keyed each package on its directory before.
@@ -26,6 +224,206 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
 - For contributors: Rust tests and other development builds keep only line tables for debugging
   (`debug = "line-tables-only"`), so backtraces still give file and line. On the Mac a clean build
   of the test targets took 25 s instead of 32 s and `target/debug` was 1.8 GB instead of 2.4 GB.
+
+### Fixed
+
+- Server names from a provider lose control characters and text-direction overrides, and line
+  breaks and tabs in them become spaces. A server without a name, or with one over 256 characters, is named
+  after its protocol, transport and security ("VLESS · tcp · reality") on every platform, instead
+  of "Profile 1", its bare protocol or the overlong name; such a name no longer changes when the
+  provider reorders its list. macOS and iOS no longer replace a name that contains other invisible
+  formatting characters, such as those inside some emoji.
+- macOS and iOS: a server whose saved settings went missing from the Keychain no longer stops its
+  subscription from refreshing; the refresh keeps the server and saves its settings again.
+- macOS: manual subscription refreshes and imports now report device-limit, device-registration,
+  unsupported-feed, oversized-feed and invalid-URL errors accurately instead of a generic operation
+  failure.
+- A routing profile with FakeDNS, Android, Windows and Linux, traffic that leaves outside the
+  tunnel: when an app sent UDP from one socket to a name and to another port of the same host, by
+  a second name or by the host's address, the answer from that port reached the app as coming
+  from the first name's address, which the app had not sent to there, so it dropped the answer (a
+  STUN or media server that serves several names on one address). Each answer now comes from the
+  address the app sent to at that port.
+- iPhone and Mac (default backend): a UDP datagram that reached an app's socket from another
+  port or another host than the one the app sent to was delivered as coming from the address the
+  app sent to. A peer-to-peer app could not tell its peer from its server, and a datagram from
+  anyone who reached the socket's public port passed as the server's. It now arrives from the
+  sender the proxy reports. DNS answers and replies for a FakeDNS address keep the address the app
+  used.
+- iPhone and Mac (default backend): everything an app sends from one UDP socket now leaves from
+  one port, as on the other platforms. Each destination of a socket had a port of its own, so
+  the port a STUN server reported was not the one a peer saw, and peer-to-peer connections
+  (calls, games, screen sharing) failed or fell back to a relay. Destinations that the rules
+  route to another outbound or block (whether by name or by IP) still keep their own route.
+- DNS, all platforms: a lookup that is not for an address (SRV, TXT, MX and others) went to the
+  default resolver also for a name that the DNS settings give a resolver of its own (the resolver
+  for domestic domains, or a server with `domains` in the profile's own DNS section). Where only
+  that resolver knows the name, the lookup failed while the address lookups worked: a TeamSpeak
+  server joined by a name whose `_ts3._udp` record its own resolver holds was not found. Such a
+  lookup now goes to the name's resolver, like the address lookups; every other name keeps the
+  default resolver.
+- Linux, per-app routing: on a computer with no IPv4 default route (IPv6 only, or only routes to
+  some networks) the connections opened before Elarni started were moved into the tunnel too,
+  instead of keeping their network as everywhere else. Elarni took the missing route for a strict
+  reverse-path filter; it now reads the filter of the interfaces the computer's IPv4 routes use.
+- Linux: a program that sends its DNS lookups from one socket kept asking the network's resolver
+  after Connect, past the tunnel (also after a firewall service reloaded, or another VPN's device
+  went away), and after a reconnect or Disconnect it got no answers until it stopped asking for 30
+  seconds. Elarni now clears the system's record of these lookups whenever the redirect changes,
+  and blocks a lookup that still kept its old path instead of letting it out.
+- For contributors: tests that picked a free port and opened it later, the Linux supervisor tests,
+  two timing races in `scripts/check-linux-vpn`, and the stale path-loss step and busy-probe race
+  in `scripts/check-headless` no longer fail under load (found in a stress run of the suites).
+- On Windows the app list of Per-app routing comes without waiting for the apps' icons, which
+  follow it, the rows on screen first. On a PC with about 180 programs, Windows took 1.6 s to send
+  the list and now takes about 0.6 s; in the same test the first nine rows' icons took 0.05-0.1 s
+  more. Elarni keeps up to 8 MB of the icons it has read until it quits.
+- "Add to list" in Recent connections asks for the one program's rule instead of reading the
+  whole app list again. On Windows, while the list was still loading, it saved the program's
+  path of that one version, which an update replaces.
+- A subscription served as a plain file (GitHub, a CDN) can set its title, update interval,
+  traffic and expiry, support link and announcement with `#profile-title:`-style lines in the feed
+  itself; a header of the same name still wins.
+- **The app showed the tunnel connected after its network interface was gone**, and nothing went
+  through it, on Android, Windows, Linux and with the Xray TUN backend on macOS and iOS: when the
+  system deleted or revoked the interface, or Windows' Wintun ring broke, the core stopped reading
+  it but still reported itself running. It now reports itself stopped, so the app restarts or ends
+  the tunnel as for a core that stopped, and shows the log line that says why; on macOS and iOS
+  the core is also stopped then, so its local proxies no longer answer while the app shows the
+  failure.
+- iPhone and Mac: when the packet bridge stops on its own, the tunnel reports the failure at once and
+  both apps restart the tunnel in full (at most twice in ten minutes, with Recovery on or off, and
+  during interrupted server switches; when the kill switch is on, the tunnel stays blocking until
+  you reconnect) instead of pausing Recovery; before, the tunnel could show Connected with no
+  traffic passing, and network changes retried every minute in vain. Incoming packets also no longer
+  wait behind outgoing ones while the outgoing queue is full.
+- macOS: the window and `elarni-cli` no longer wait up to 15 seconds for the connection state while
+  connection recovery measures a server that does not answer. Reading the state, the servers, the
+  settings, the logs and the diagnostics used to wait for the whole background check; they now wait
+  only for a command that is running, such as Connect or a change of server. The check also stops
+  measuring a server at its first failed sample, as on Windows, Linux and iPhone, instead of taking
+  all three, 5 seconds each.
+- macOS: a switch to another server that fails, by hand or by connection recovery, no longer ends
+  with the VPN disconnected. While the app put the previous server back, any request to it, such as
+  the window's own state read, was taken for a switch that a crash had interrupted: the app stopped
+  the tunnel and remembered a Disconnect. Such a request now waits until the previous server is back.
+- Android: **System info** and **Route table** open at once while a refresh, a Connect or a
+  recovery check is running. They used to show "Loading…" until it ended, up to a minute.
+- **Android: the speed on Home and on the widget stood still while Elarni checked servers**,
+  switched to another one after a failure or ran a server test, for up to a minute. It now keeps
+  updating every 2 seconds meanwhile.
+- The desktop rules editor showed "Connect directly" for what no rule takes when a profile did not
+  set it, while the core sends that traffic through the server; it now shows Use proxy.
+- On the desktop, updating or deleting a subscription did not reload the routing profiles, so a
+  profile the update brought, changed or dropped showed as before until Elarni restarted.
+- On macOS, a downloaded list of a routing profile that failed to download was not reported in the
+  profile's details. On the desktop, after a failed Refresh routing data or another failed routing
+  change, the profile showed its state from before until the profiles were read again.
+- A backup server's own address for its server name (the hosts of its Xray profile) no longer
+  answers other apps' lookups of that name while the selected server runs: a backup from another
+  subscription that named its server after, say, a bank's site could send those apps to its own
+  address. The backup still connects to that address itself.
+- Geodata selectors in DNS `hosts` keys and mixed-case `geoip:`/`geosite:`/`ext:` prefixes are
+  now kept when reducing geofiles and checked when sharing geofiles with backup rule sets; on
+  Apple, a backup whose rules name an external geodata selector (`ext:`/`ext-ip:`/`ext-site:`/`ext-domain:`)
+  no longer shares reduced geofiles.
+- Core failover and backup rule sets:
+  - On macOS and iOS, backups with differing untagged provider DNS now compile as rule sets instead
+    of being dropped on the shared-only path, newly materialized rule sets are charged against the
+    platform rule-model memory budget (leaving truly shared-rule backups uncharged), and the
+    8-backup limit is applied in the user's configured order across shared and ruled backups.
+  - Expiring failover probes now cancel and close their underlying physical outbound socket without
+    sharing HTTP/2 proxy connections with application traffic, so stalled handshakes cannot leak
+    sockets/goroutines or reset live HTTP/2 streams.
+  - Geofiles fetched independently from the same URL are shared across different asset revisions
+    only when their downloaded source SHA-256 digests match (Desktop, Android, Apple).
+  - Backup DNS host-mapping lookups now resolve against the selected routing assets, isolate
+    matcher failures to the affected backup instead of aborting primary startup (Desktop, Android,
+    Apple), skip failed backup DNS sections during desktop restart pre-resolution, and preserve
+    each Android backup's own server owner/IP preference in a shared rule set.
+  - Standby backup DNS views no longer cause incoming queries from a local listener sharing a
+    standby nameserver tag to bypass the active DNS policy.
+  - Backup rule-set compilation now preserves DNS aliases and blocked answers (`#3`) on shared-route
+    backups, compares full effective DNS-host views (IPs, aliases, blocked answers, and pattern
+    keys) before reusing physical helper outbounds or deduplicating servers, and checks geodata
+    references inside DNS outbound rules when geofiles differ.
+- iPhone: when the phone wakes after sleeping 10 minutes or more on the same Wi-Fi, Elarni has the
+  core check its pooled connections at once, as on a Mac, so those that died during the sleep no
+  longer wait for up to two minutes of failed checks.
+- Android: starting or stopping the VPN no longer counts as a network change, which made each start
+  check the server once more and stop subscription downloads in progress.
+- Android 12+: while a VPN is the default network, the core now follows Android's own choice of
+  underlying network (including a Wi-Fi network you chose to stay on without internet validation,
+  or Android's Wi-Fi avoidance) instead of always preferring validated mobile data.
+- After a network change (Wi-Fi to mobile data, a cable unplugged) a call or game over UDP comes
+  back in about a second instead of two minutes, and a download that the change cut ends with an
+  error at once instead of hanging for minutes or looking finished. Connections that still work on
+  a network that stays up are kept; those on a network that stopped answering end within about
+  6 seconds.
+- Hysteria2 and TUIC: connections opened in the seconds between losing one network and getting the
+  next (Wi-Fi to mobile data) failed at once; they now wait and go through once the new network is
+  up, as ShadowQUIC's did. Connections that were open already moved to the new network before.
+- Hysteria2, TUIC and XHTTP over HTTP/3: a connection now lives through the seconds without any
+  network (Wi-Fi gone, mobile data not up yet) and goes on with the next network, instead of being
+  closed with every download and call on it. One whose network is up but no longer reaches the
+  server still ends within about 5 seconds, also after a later network change, and new connections
+  no longer wait on it.
+- Hysteria2 and TUIC: fewer connection attempts in a row to a server that does not answer. Each new
+  connection in an app tried the server again at once, and some networks block an address that
+  gets many attempts in a short time. After a failed attempt the next one now waits 0.5 s, then 1,
+  2, 4 and 8 s; connections opened meanwhile use the connection from before a network change if it
+  still works, else wait for that attempt. A working connection or a network change starts over at
+  once.
+- Windows (VPN mode): when the network adapter in use goes away (Wi-Fi off, cable unplugged),
+  Hysteria2, TUIC, XHTTP over HTTP/3 and WireGuard connections move to the adapter that now has the
+  network instead of sending into the lost one until they time out, and a direct UDP flow (a call,
+  a game) starts again on the new adapter with its next packet. A connection on an adapter that
+  still works stays where it is.
+- Windows and Linux: the connection now notices a new router or a new address on the same Wi-Fi or
+  cable, and a network that dropped and came back within a second, also with the system proxy
+  instead of the VPN; it used to notice only a move to another adapter, and with the system proxy
+  nothing at all. A check that failed while the network changed no longer counts toward restarting
+  the connection, so a network change cannot restart a working one, while a server that stopped
+  still does.
+- VLESS, Trojan and other TCP connections, and XHTTP over HTTP/2, now wait through the seconds
+  without any network and go on when the same network comes back, instead of being ended in the
+  gap. On Windows, Linux and Android, a connection that a network change left dead behind the same
+  address (a router that restarted, a provider that switched its public address) ends within
+  seconds instead of minutes; a working one is never cut, even when its server is slow to read.
+- ShadowQUIC: a network change that moved the way to the server (another adapter, a new server
+  address, IPv4 to IPv6) restarted the client and cut every download and call on it. Connections
+  that still work now go on until they end, while new ones go through a client on the new path;
+  on Windows, connections whose adapter no longer reaches the server end at once.
+- Android: with per-app routing set to only apps that are not installed, the app's own ShadowQUIC
+  connection to the server could enter its own VPN. It now always goes outside it, as the app's
+  other connections do.
+- A WireGuard or AmneziaWG server whose connection could not move to a new network at once comes
+  back with the next network change, and calls, games and downloads already going through it
+  continue. Before, they stayed dead until an app opened a new connection.
+- Windows (VPN mode): on a network change, a working WireGuard or AmneziaWG tunnel keeps its
+  socket on the current adapter while that adapter still routes the server instead of rebinding
+  onto a newly preferred adapter.
+- Android: going from Wi-Fi to mobile data no longer restarts the connection with "Reconnect
+  automatically" on, which cut every call, download and game in progress; they now go on over
+  mobile data. It restarts only when a server address cannot work on the new network, such as one
+  your Wi-Fi's own DNS gave, or when a server that could not be found at connect now can, also with
+  that setting off. A transfer stall seen on Wi-Fi no longer counts against the server on mobile data.
+- Android: the core's own DNS lookups, such as a server's name, now also ask your network's DNS
+  servers, in plain text outside the tunnel, and then 1.1.1.1, so a network that blocks 1.1.1.1 no
+  longer makes them fail. While Android's Private DNS is on they ask only the bootstrap server, as
+  before. At first any other bootstrap server you set is asked before the network's servers and the
+  default 1.1.1.1 after them; from then on the server that answered last is asked first. Home also
+  tells you when Android's Private DNS is set to a provider, which sends apps' lookups past Elarni's
+  DNS settings and rules.
+- The iPhone no longer restarts the connection when it moves between Wi-Fi and mobile data, which
+  cut every open connection: those that can go on over the new network are kept. On macOS and the
+  iPhone the app now reacts to a new network after 1 second instead of 6.
+- Apps that use the system proxy now see a connection that a network change cut as dropped, not as
+  finished, so a cut download ends with an error instead of looking complete. With multiplexing on,
+  a reply the server reports as failed also ends with an error.
+- With mux turned on for a server, new connections after a network change open a new server
+  connection instead of waiting on the old one, which the change may have left dead; connections
+  already open stay on the old one until they end.
 
 ## 0.6.6 - 2026-11-30
 

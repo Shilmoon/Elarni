@@ -82,7 +82,7 @@ func TestWireGuardRetriesFailedStart(t *testing.T) {
 					serverTun.Close()
 					t.Fatal(err)
 				}
-				serverBind := &bind{preserveHeader: amnezia, listenFunc: func() (net.PacketConn, error) { return serverSocket, nil }}
+				serverBind := &bind{preserveHeader: amnezia, listenFunc: func() (net.PacketConn, bool, error) { return serverSocket, false, nil }}
 				var server tunnelDevice
 				settings := map[string]string{}
 				if amnezia {
@@ -178,7 +178,7 @@ func TestWireGuardDeliversLargeUDPReplies(t *testing.T) {
 		serverTun.Close()
 		t.Fatal(err)
 	}
-	server := device.NewDevice(serverTun, &bind{listenFunc: func() (net.PacketConn, error) { return serverSocket, nil }}, &device.Logger{Verbosef: func(string, ...any) {}, Errorf: t.Logf})
+	server := device.NewDevice(serverTun, &bind{listenFunc: func() (net.PacketConn, bool, error) { return serverSocket, false, nil }}, &device.Logger{Verbosef: func(string, ...any) {}, Errorf: t.Logf})
 	defer serverSocket.Close()
 	defer server.Close()
 	if err := server.IpcSet("private_key=" + hex.EncodeToString(serverKey.Bytes()) + "\npublic_key=" + hex.EncodeToString(clientKey.PublicKey().Bytes()) + "\nallowed_ip=10.29.0.2/32\n"); err != nil {
@@ -262,7 +262,7 @@ func TestWireGuardRebindsWhenTheSocketPathChanges(t *testing.T) {
 		serverTun.Close()
 		t.Fatal(err)
 	}
-	server := device.NewDevice(serverTun, &bind{listenFunc: func() (net.PacketConn, error) { return serverSocket, nil }}, &device.Logger{Verbosef: func(string, ...any) {}, Errorf: t.Logf})
+	server := device.NewDevice(serverTun, &bind{listenFunc: func() (net.PacketConn, bool, error) { return serverSocket, false, nil }}, &device.Logger{Verbosef: func(string, ...any) {}, Errorf: t.Logf})
 	defer serverSocket.Close()
 	defer server.Close()
 	if err := server.IpcSet("private_key=" + hex.EncodeToString(serverKey.Bytes()) + "\npublic_key=" + hex.EncodeToString(clientKey.PublicKey().Bytes()) + "\nallowed_ip=10.29.0.2/32\n"); err != nil {

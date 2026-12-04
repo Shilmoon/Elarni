@@ -193,6 +193,24 @@ pub struct RuntimeOptions {
     pub use_dns_from_json: bool,
     #[serde(default)]
     pub profile_dns_mode: ProfileDnsMode,
+    /// The SOCKS inbound's UDP client is the Apple packet bridge, which opens one association per app
+    /// socket: the core serves each association as one socket with one public port for all its
+    /// destinations. Other SOCKS clients (proxy-only mode) keep the stock UDP handling.
+    #[serde(default)]
+    pub udp_socket_flows: bool,
+    /// The servers that stand in for a profile's first outbound when it fails, in the order they
+    /// are tried (profile.rs compiles them; libXray's failover.go moves the traffic).
+    #[serde(default)]
+    pub failover_servers: Vec<FailoverServer>,
+    /// The servers that stand in for it though their own tunnels run under other rules, in the
+    /// order they are tried, after `failover_servers` (rule_sets.rs compiles them; the core
+    /// changes the rules with the server, libXray's rule_sets.go).
+    #[serde(default)]
+    pub failover_candidates: Vec<FailoverCandidate>,
+    /// How large the tunnel may grow by `failover_candidates`; none for the limits of the
+    /// boundary every platform hands a config over (8 MiB, 1024 outbounds).
+    #[serde(default)]
+    pub failover_budget: Option<FailoverBudget>,
 }
 
 impl Default for RuntimeOptions {
@@ -216,8 +234,66 @@ impl Default for RuntimeOptions {
             inbound_auth: None,
             use_dns_from_json: true,
             profile_dns_mode: ProfileDnsMode::Inherit,
+            udp_socket_flows: false,
+            failover_servers: Vec::new(),
+            failover_candidates: Vec::new(),
+            failover_budget: None,
         }
     }
+}
+
+/// A server that stands in for a profile's first outbound: a node's outbound, or a profile whose
+/// first outbound carries it.
+#[derive(Clone, Deserialize)]
+#[serde(transparent)]
+pub struct FailoverServer(pub serde_json::Value);
+
+// It carries its credentials.
+impl std::fmt::Debug for FailoverServer {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("FailoverServer([REDACTED])")
+    }
+}
+
+/// A server that could stand in for the selected one, as the request its own tunnel would be
+/// compiled from: the server (a node's outbound, or a profile whose first outbound carries it),
+/// the routing profile it runs under and its IP preference. The rest of the request is the
+/// tunnel's.
+#[derive(Clone, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct FailoverCandidate {
+    pub server: serde_json::Value,
+    #[serde(default)]
+    pub routes: Option<RouteModel>,
+    /// When true, the candidate compiles with the tunnel's own `routes` (and `preferred_ip` if
+    /// unset), without duplicating a large route model in the request payload.
+    #[serde(default)]
+    pub same_routes: bool,
+    #[serde(default)]
+    pub preferred_ip: Option<PreferredIp>,
+    /// Whether the geodata files its rules read are the files the tunnel runs with. A rule
+    /// names a file's entry, not its content: without this its rules do not join the tunnel.
+    #[serde(default)]
+    pub same_geofiles: bool,
+}
+
+// It carries its credentials, and its routing profile the names the user routes.
+impl std::fmt::Debug for FailoverCandidate {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("FailoverCandidate([REDACTED])")
+    }
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct FailoverBudget {
+    /// The compiled config's size in bytes.
+    pub config_bytes: usize,
+    pub outbounds: usize,
+    /// Optional cap on total serialized bytes of newly materialized rule sets (leaves backups
+    /// that share the tunnel's own rules or an existing rule set uncharged).
+    #[serde(default)]
+    pub rule_set_bytes: Option<usize>,
 }
 
 /// `target` is direct, routing, block, server (with `server`: a node's outbound, or a

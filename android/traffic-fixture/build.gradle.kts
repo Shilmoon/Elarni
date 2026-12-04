@@ -2,7 +2,9 @@
 plugins { id("com.android.application") }
 android {
     namespace = "com.elarni.traffic"
-    compileSdk = 37
+    compileSdk {
+        version = release(37) { minorApiLevel = 1 }
+    }
     defaultConfig { applicationId = "com.elarni.traffic"; minSdk = 30; targetSdk = 36; versionCode = 1; versionName = "fixture" }
     flavorDimensions += "identity"
     productFlavors {

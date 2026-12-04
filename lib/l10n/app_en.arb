@@ -357,6 +357,175 @@
   "searchApps": "Search apps",
   "addApps": "Add apps",
   "saveChanges": "Save changes",
+  "networkRoutes": "Network routes",
+  "networkRoutesHelp": "Which addresses go into the VPN, for every app. Routing profiles and per-app targets act only on traffic that goes into it.",
+  "networkRoutesInMode": "Used only in the {mode} connection mode.",
+  "@networkRoutesInMode": {
+    "placeholders": {
+      "mode": {
+        "type": "String"
+      }
+    }
+  },
+  "routingStepApps": "Apps",
+  "routingStepRules": "Rules",
+  "routingStepOther": "Everything else",
+  "routingServerRules": "By the server configuration's rules",
+  "routingManagedSection": "Downloaded lists — checked after the rules above, in this order",
+  "@routingManagedSection": {"description": "Heading over a routing profile's downloaded lists: the core checks them after all of its own rules."},
+  "@routingServerRules": {"description": "Step 4 of the Routing page when the chosen server is a full Xray configuration and no profile runs: its own routing decides."},
+  "networkRoutesAll": "All addresses go into the VPN.",
+  "networkRoutesAllAddresses": "All addresses",
+  "perAppAllFollowRules": "All apps follow the rules below.",
+  "routingNoServer": "Choose a server to see the rules it uses.",
+  "routingNoProfile": "No routing profile: all traffic goes to the server, unless the server’s own configuration has rules.",
+  "routingProfileOff": "{name} is turned off, so its rules don’t apply.",
+  "@routingProfileOff": {
+    "placeholders": {
+      "name": {
+        "type": "String"
+      }
+    }
+  },
+  "routingForSubscription": "For {subscription}",
+  "@routingForSubscription": {
+    "placeholders": {
+      "subscription": {
+        "type": "String"
+      }
+    }
+  },
+  "profileInUse": "In use",
+  "@profileInUse": {"description": "On the routing profile the chosen server's subscription runs."},
+  "profileUsedFor": "for {names}",
+  "@profileUsedFor": {"description": "The subscriptions that use a routing profile.", "placeholders": {"names": {"type": "String"}}},
+  "profileNotUsed": "not used",
+  "@profileNotUsed": {"description": "No subscription uses this routing profile."},
+  "profileTurnedOff": "turned off",
+  "turnOffProfile": "Turn off profile",
+  "turnOnProfile": "Turn on profile",
+  "profileOn": "On",
+  "profileOff": "Off",
+  "profileRuleCount": "{count, plural, =0{no rules} =1{1 rule} other{{count} rules}}",
+  "@profileRuleCount": {"placeholders": {"count": {"type": "int"}}},
+  "routingViewing": "You are looking at “{viewed}”. {subscription} runs “{active}” now.",
+  "@routingViewing": {"placeholders": {"viewed": {"type": "String"}, "subscription": {"type": "String"}, "active": {"type": "String"}}},
+  "routingViewingNone": "You are looking at “{viewed}”. {subscription} has no routing profile now.",
+  "@routingViewingNone": {"placeholders": {"viewed": {"type": "String"}, "subscription": {"type": "String"}}},
+  "routingUseFor": "Use for {subscription}",
+  "@routingUseFor": {"placeholders": {"subscription": {"type": "String"}}},
+  "routingViewingOff": "You are looking at “{viewed}”. {subscription} has “{active}”, which is turned off.",
+  "@routingViewingOff": {"placeholders": {"viewed": {"type": "String"}, "subscription": {"type": "String"}, "active": {"type": "String"}}},
+  "routingTurnOnAndUseFor": "Turn on and use for {subscription}",
+  "@routingTurnOnAndUseFor": {"placeholders": {"subscription": {"type": "String"}}},
+  "routingBackToCurrent": "Back to current",
+  "@routingBackToCurrent": {"description": "Shows the routing the chosen server's subscription runs again, after looking at another profile."},
+  "routingViewProfileHint": "Choose a profile to see its rules",
+  "routingProfileEmpty": "No rules: every connection goes on to step 4.",
+  "@routingProfileEmpty": {"description": "The Routing page's rules step for a profile without rules."},
+  "routingMore": "{first} and {count} more",
+  "@routingMore": {
+    "placeholders": {
+      "first": {
+        "type": "String"
+      },
+      "count": {
+        "type": "int"
+      }
+    }
+  },
+  "routingMoreApps": "{count, plural, =1{1 more app} other{{count} more apps}}",
+  "@routingMoreApps": {
+    "placeholders": {
+      "count": {
+        "type": "int"
+      }
+    }
+  },
+  "routingMoreHosts": "{count, plural, =1{1 more name} other{{count} more names}}",
+  "@routingMoreHosts": {
+    "placeholders": {
+      "count": {
+        "type": "int"
+      }
+    }
+  },
+  "routingManagedList": "List from {host}",
+  "@routingManagedList": {
+    "placeholders": {
+      "host": {
+        "type": "String"
+      }
+    }
+  },
+  "routingEntryCount": "{count}",
+  "@routingEntryCount": {
+    "placeholders": {
+      "count": {
+        "type": "int",
+        "format": "decimalPattern"
+      }
+    }
+  },
+  "allTldSites": "All .{tld} sites",
+  "@allTldSites": {
+    "placeholders": {
+      "tld": {
+        "type": "String"
+      }
+    }
+  },
+  "routingDnsFromSettings": "1.1.1.1, chosen in Settings → DNS.",
+  "routingDnsNoProfile": "From the server’s configuration, else 1.1.1.1.",
+  "routingProfilesCount": "{count, plural, =1{1 profile} other{{count} profiles}}, {enabled} enabled",
+  "@routingProfilesCount": {
+    "placeholders": {
+      "count": {
+        "type": "int"
+      },
+      "enabled": {
+        "type": "int"
+      }
+    }
+  },
+  "localNetwork": "Local network",
+  "routingListLabel": "{name} · {size}",
+  "@routingListLabel": {
+    "placeholders": {
+      "name": {
+        "type": "String"
+      },
+      "size": {
+        "type": "String"
+      }
+    }
+  },
+  "routingSitesKind": "sites",
+  "routingNetworksKind": "networks",
+  "routingSitesCount": "{count, plural, =1{{formatted} site} other{{formatted} sites}}",
+  "@routingSitesCount": {
+    "placeholders": {
+      "count": {
+        "type": "int"
+      },
+      "formatted": {
+        "type": "String"
+      }
+    }
+  },
+  "routingNetworksCount": "{count, plural, =1{{formatted} network} other{{formatted} networks}}",
+  "@routingNetworksCount": {
+    "placeholders": {
+      "count": {
+        "type": "int"
+      },
+      "formatted": {
+        "type": "String"
+      }
+    }
+  },
+  "backToRouting": "Back to Routing",
+  "backToSettings": "Back to Settings",
   "perAppTargetsHelp": "Each app can connect directly, follow your routing rules, be blocked, use a server from any subscription, or use a local SOCKS5 or HTTP proxy such as ByeByeDPI. VPN traffic only; DNS and local proxy rules are unchanged.",
   "perAppRoutesNarrowed": "Your included or excluded routes keep some addresses outside the VPN. Block, server and local proxy targets act only on traffic that goes through the VPN. When the routing profile uses Fake DNS, connections by name go through it too.",
   "targetDirect": "Direct",
@@ -378,7 +547,6 @@
   "perAppOnlySelected": "Only selected",
   "perAppBypassSelected": "Bypass selected",
   "perAppRouting": "Per-app routing",
-  "perAppRoutingIntro": "Choose which apps use the VPN. Applies to every subscription.",
   "perAppOffHelp": "All apps follow your routing rules. Your app selections are kept.",
   "perAppNeedsVpnMode": "Per-app routing works only in the {mode} connection mode. What you set here is saved and starts to apply when you switch to it.",
   "@perAppNeedsVpnMode": {
@@ -983,7 +1151,6 @@
   "enforceRoutesMacHelp": "Enforcement requires specific included routes; default routes such as 0.0.0.0/0 and ::/0 are unsupported. For a full tunnel, turn enforcement off and use the kill switch in Connection settings. An included route that contains your local network takes its devices into the tunnel too.",
   "enforceRoutesDesktopHelp": "VPN routes apply in System VPN mode. Enforcement blocks physical bypass of specific included routes while connected.",
   "enforceTunnelRoutes": "Enforce tunnel routes",
-  "advancedNetworkRoutes": "Advanced network routes",
   "memoryLimitAutomatic": "automatic",
   "megabytesValue": "{value} MB",
   "@megabytesValue": {
@@ -1105,7 +1272,13 @@
   "serverColumn": "Server",
   "latencyColumn": "Latency",
   "subscriptionCount": "{count, plural, =1{1 subscription} other{{count} subscriptions}}",
-  "@subscriptionCount": {"placeholders": {"count": {"type": "int"}}},
+  "@subscriptionCount": {
+    "placeholders": {
+      "count": {
+        "type": "int"
+      }
+    }
+  },
   "noServersInSubscription": "No servers in this subscription",
   "delete": "Delete",
   "selectUnreachable": "Select unreachable",
@@ -1127,7 +1300,6 @@
       }
     }
   },
-  "accountDisabled": "Account disabled",
   "rename": "Rename",
   "shareLinksFormat": "Share links",
   "originalSubscription": "Original subscription",
@@ -1257,14 +1429,6 @@
       }
     }
   },
-  "enableProfile": "Enable {name}",
-  "@enableProfile": {
-    "placeholders": {
-      "name": {
-        "type": "Object"
-      }
-    }
-  },
   "managedListsNeedAttention": "Managed lists need attention",
   "downloadNeedsAttention": "Download needs attention",
   "otherProfiles": "Other profiles",
@@ -1287,6 +1451,8 @@
   "yourOverride": "Your override",
   "updated": "Updated",
   "providerNotice": "Provider notice",
+  "unsupportedProviderDirectives": "Unsupported provider directives",
+  "providerDnsNotice": "The provider's DNS asks this device's resolver, outside the tunnel. Elarni uses its own DNS for these servers.",
   "serversNotAdded": "Servers not added",
   "serversNotAddedText": "{count} ({kinds}). Elarni does not support these servers; the rest were added.",
   "@serversNotAddedText": {
@@ -1304,15 +1470,53 @@
   "providerRouting": "Provider routing",
   "providerRoutingDisabled": "Disabled",
   "expires": "Expires",
-  "quota": "Quota",
-  "dataUsed": "Data used",
   "online": "Online",
   "offline": "Offline",
   "providerStatus": "Provider status",
-  "detailAccount": "Account",
-  "accountDisabledValue": "Disabled",
-  "detailInformation": "Information",
-  "lastReportedProviderInfo": "Last reported provider information",
+  "updatedAgo": "Updated {when}",
+  "@updatedAgo": {
+    "placeholders": {
+      "when": {
+        "type": "String"
+      }
+    }
+  },
+  "ofTotal": "of {total}",
+  "@ofTotal": {
+    "placeholders": {
+      "total": {
+        "type": "String"
+      }
+    }
+  },
+  "amountUsed": "{amount} used",
+  "@amountUsed": {
+    "placeholders": {
+      "amount": {
+        "type": "String"
+      }
+    }
+  },
+  "expiredDate": "Expired {date}",
+  "@expiredDate": {
+    "placeholders": {
+      "date": {
+        "type": "String"
+      }
+    }
+  },
+  "valuesFrom": "These values are from {when}.",
+  "@valuesFrom": {
+    "placeholders": {
+      "when": {
+        "type": "String"
+      }
+    }
+  },
+  "detailsDns": "DNS",
+  "detailsPlan": "Plan",
+  "detailsNotices": "Notices",
+  "detailsUpdatesDevice": "Updates and this device",
   "statusReady": "Ready",
   "statusDeviceLimit": "Provider device limit reached",
   "statusDeviceRequired": "Provider requires device registration",
@@ -1337,6 +1541,7 @@
   "automaticCheckFailed": "Automatic connection check failed",
   "latestAutomaticCheckPassed": "Latest automatic check passed",
   "automaticTrafficChecksUnavailable": "Automatic traffic checks unavailable for this routing setup",
+  "recoveryBackupsWithoutChecks": "With routing rules the app does not check traffic itself. The tunnel still moves to a backup server that has the same rules.",
   "serverPassedNoTraffic": "The server passed no traffic at {time}. Checking again each minute.",
   "@serverPassedNoTraffic": {
     "placeholders": {
@@ -1403,6 +1608,22 @@
       }
     }
   },
+  "hoursAgo": "{hours}h ago",
+  "@hoursAgo": {
+    "placeholders": {
+      "hours": {
+        "type": "int"
+      }
+    }
+  },
+  "daysAgo": "{days}d ago",
+  "@daysAgo": {
+    "placeholders": {
+      "days": {
+        "type": "int"
+      }
+    }
+  },
   "stale": "stale",
   "connectedAt": "Connected {when}",
   "@connectedAt": {
@@ -1430,7 +1651,6 @@
       }
     }
   },
-  "exhausted": "Exhausted",
   "profileCount": "{count, plural, =1{1 profile} other{{count} profiles}}",
   "@profileCount": {
     "placeholders": {
@@ -1439,6 +1659,7 @@
       }
     }
   },
+  "exhausted": "Exhausted",
   "profileFromSubscription": "Subscription",
   "profileCustom": "Custom",
   "profileEdited": "Edited",
@@ -1570,6 +1791,14 @@
   },
   "failureDeviceLimitText": "{provider} reached this subscription’s device limit. Remove a device in your account with the provider, or contact the provider.",
   "@failureDeviceLimitText": {
+    "placeholders": {
+      "provider": {
+        "type": "String"
+      }
+    }
+  },
+  "failureDeviceRequiredText": "{provider} requires device registration. Open your account with the provider, or contact the provider.",
+  "@failureDeviceRequiredText": {
     "placeholders": {
       "provider": {
         "type": "String"
@@ -2112,5 +2341,507 @@
         "type": "Object"
       }
     }
-  }
+  },
+  "ruleSiteList": "A list in the profile’s site file: {size}, such as {examples}.",
+  "@ruleSiteList": {
+    "placeholders": {
+      "size": {
+        "type": "String"
+      },
+      "examples": {
+        "type": "String"
+      }
+    }
+  },
+  "ruleSiteListSize": "A list in the profile’s site file: {size}.",
+  "@ruleSiteListSize": {
+    "placeholders": {
+      "size": {
+        "type": "String"
+      }
+    }
+  },
+  "ruleNetworkList": "A list in the profile’s network file: {size}, such as {examples}.",
+  "@ruleNetworkList": {
+    "placeholders": {
+      "size": {
+        "type": "String"
+      },
+      "examples": {
+        "type": "String"
+      }
+    }
+  },
+  "ruleNetworkListSize": "A list in the profile’s network file: {size}.",
+  "@ruleNetworkListSize": {
+    "placeholders": {
+      "size": {
+        "type": "String"
+      }
+    }
+  },
+  "ruleListMissing": "The profile’s file has no list named {code}, so this rule matches nothing.",
+  "@ruleListMissing": {
+    "placeholders": {
+      "code": {
+        "type": "String"
+      }
+    }
+  },
+  "ruleSiteListNotRead": "A list in the profile’s site file, which is not downloaded yet.",
+  "ruleNetworkListNotRead": "A list in the profile’s network file, which is not downloaded yet.",
+  "ruleOutsideList": "Every address outside this list.",
+  "ruleExtFile": "A list from the file {file}.",
+  "@ruleExtFile": {
+    "placeholders": {
+      "file": {
+        "type": "String"
+      }
+    }
+  },
+  "ruleNotNetwork": "Every address outside {network}.",
+  "@ruleNotNetwork": {
+    "placeholders": {
+      "network": {
+        "type": "String"
+      }
+    }
+  },
+  "ruleNetwork": "Addresses in {network}.",
+  "@ruleNetwork": {
+    "placeholders": {
+      "network": {
+        "type": "String"
+      }
+    }
+  },
+  "ruleAddress": "The address {address}.",
+  "@ruleAddress": {
+    "placeholders": {
+      "address": {
+        "type": "String"
+      }
+    }
+  },
+  "ruleRegexp": "Names that match the pattern {pattern}.",
+  "@ruleRegexp": {
+    "placeholders": {
+      "pattern": {
+        "type": "String"
+      }
+    }
+  },
+  "ruleTld": "Every name that ends in .{tld}.",
+  "@ruleTld": {
+    "placeholders": {
+      "tld": {
+        "type": "String"
+      }
+    }
+  },
+  "ruleDomain": "{domain} and its subdomains.",
+  "@ruleDomain": {
+    "placeholders": {
+      "domain": {
+        "type": "String"
+      }
+    }
+  },
+  "ruleFull": "Only {domain}, not its subdomains.",
+  "@ruleFull": {
+    "placeholders": {
+      "domain": {
+        "type": "String"
+      }
+    }
+  },
+  "ruleKeyword": "Names that contain “{text}”.",
+  "@ruleKeyword": {
+    "placeholders": {
+      "text": {
+        "type": "String"
+      }
+    }
+  },
+  "ruleDotless": "Names without a dot that contain “{text}”.",
+  "@ruleDotless": {
+    "placeholders": {
+      "text": {
+        "type": "String"
+      }
+    }
+  },
+  "rulePlain": "Names that contain “{text}”, such as www.{text}, and also {text}.example.net.",
+  "@rulePlain": {
+    "placeholders": {
+      "text": {
+        "type": "String"
+      }
+    }
+  },
+  "rulePlainHint": "For the site and its subdomains only, use domain:{text}.",
+  "@rulePlainHint": {
+    "placeholders": {
+      "text": {
+        "type": "String"
+      }
+    }
+  },
+  "ruleInvalidAddress": "{rule} is not an address, a network or a geoip: list.",
+  "@ruleInvalidAddress": {
+    "placeholders": {
+      "rule": {
+        "type": "String"
+      }
+    }
+  },
+  "routingListLimit": "No more downloaded lists fit in this profile.",
+  "routingLanesHint": "Checked from the top; the first group that matches decides. Drag a group to change the order.",
+  "dragToReorder": "Drag, or focus and press ↑ ↓, to change the order",
+  "moveGroupUp": "Move up",
+  "moveGroupDown": "Move down",
+  "routingRuleCount": "{count, plural, =0{No rules} =1{1 rule} other{{count} rules}}",
+  "@routingRuleCount": {
+    "placeholders": {
+      "count": {
+        "type": "int"
+      }
+    }
+  },
+  "showRules": "Show as rules",
+  "editAsText": "Edit as text",
+  "routingContains": "contains",
+  "routingDownloadedList": "downloaded list",
+  "routingMoreRules": "{count, plural, =1{1 more} other{{count} more}}",
+  "@routingMoreRules": {
+    "placeholders": {
+      "count": {
+        "type": "int"
+      }
+    }
+  },
+  "ruleManaged": "A list downloaded from {url} ({match}).",
+  "@ruleManaged": {
+    "placeholders": {
+      "url": {
+        "type": "String"
+      },
+      "match": {
+        "type": "String"
+      }
+    }
+  },
+  "useRule": "Use {rule}",
+  "@useRule": {
+    "placeholders": {
+      "rule": {
+        "type": "String"
+      }
+    }
+  },
+  "addRuleHint": "Add a site, an address or a list…",
+  "addRule": "Add",
+  "addList": "Add a list",
+  "addListTo": "Add a list to {group}",
+  "@addListTo": {
+    "placeholders": {
+      "group": {
+        "type": "String"
+      }
+    }
+  },
+  "listSectionSites": "Sites",
+  "listSectionNetworks": "Networks",
+  "inGroup": "in {group}",
+  "@inGroup": {
+    "placeholders": {
+      "group": {
+        "type": "String"
+      }
+    }
+  },
+  "searchLists": "Search lists",
+  "listsNotRead": "The profile’s list files are not downloaded yet. Type a list as geosite:name or geoip:name.",
+  "removeRule": "Remove {rule}",
+  "@removeRule": {
+    "placeholders": {
+      "rule": {
+        "type": "String"
+      }
+    }
+  },
+  "checkASite": "Check a site",
+  "checkHint": "A site or an address",
+  "checkNoRule": "No rule takes it, so it goes where everything else goes.",
+  "checkBy": "by {rule}",
+  "@checkBy": {
+    "placeholders": {
+      "rule": {
+        "type": "String"
+      }
+    }
+  },
+  "checkAlso": "{rule} in {group} also has it, but {winner} is checked first.",
+  "@checkAlso": {
+    "placeholders": {
+      "rule": {
+        "type": "String"
+      },
+      "group": {
+        "type": "String"
+      },
+      "winner": {
+        "type": "String"
+      }
+    }
+  },
+  "checkAddressNext": "No site rule takes it, so Xray checks its address against the network rules next. Enter the address to check that.",
+  "checkAddressFirst": "Network rules above are checked against its address first. Enter the address to check them.",
+  "checkReading": "Reading lists…",
+  "checkUnchecked": "Not checked, their contents are not read: {rules}",
+  "@checkUnchecked": {
+    "placeholders": {
+      "rules": {
+        "type": "String"
+      }
+    }
+  },
+  "checkInvalid": "Enter a site name or an address.",
+  "routingCheckHintApps": "Check a site, an address or an app",
+  "checkInvalidApps": "Enter a site, an address or an app from the Apps list.",
+  "checkAppListed": "{app} is in the Apps list.",
+  "@checkAppListed": {"placeholders": {"app": {"type": "String"}}},
+  "checkAppFollows": "{app} is in the Apps list and follows the rules: its connections go on to step 3.",
+  "@checkAppFollows": {"placeholders": {"app": {"type": "String"}}},
+  "checkAppTypeSite": "Type a site to see where it goes.",
+  "checkNotListedOwn": "“{name}” is not in the Apps list, and other apps go this way.",
+  "@checkNotListedOwn": {"placeholders": {"name": {"type": "String"}}},
+  "checkNoNamedRules": "No rule has “{name}” in its name.",
+  "@checkNoNamedRules": {"placeholders": {"name": {"type": "String"}}},
+  "checkNothingNamed": "Neither the Apps list nor the rules have “{name}”.",
+  "@checkNothingNamed": {"description": "A word typed in the check field names no listed app and no rule.", "placeholders": {"name": {"type": "String"}}},
+  "checkAppOff": "{app} is in the Apps list, but per-app routing works only in the {mode} connection mode.",
+  "@checkAppOff": {"placeholders": {"app": {"type": "String"}, "mode": {"type": "String"}}},
+  "changeAdded": "{rule}, in {group}",
+  "@changeAdded": {
+    "placeholders": {
+      "rule": {
+        "type": "String"
+      },
+      "group": {
+        "type": "String"
+      }
+    }
+  },
+  "changeMoved": "{rule}: {from} to {to}",
+  "@changeMoved": {
+    "placeholders": {
+      "rule": {
+        "type": "String"
+      },
+      "from": {
+        "type": "String"
+      },
+      "to": {
+        "type": "String"
+      }
+    }
+  },
+  "changeRemoved": "{rule}, from {group}",
+  "@changeRemoved": {
+    "placeholders": {
+      "rule": {
+        "type": "String"
+      },
+      "group": {
+        "type": "String"
+      }
+    }
+  },
+  "changeSetting": "{setting} changed",
+  "@changeSetting": {
+    "placeholders": {
+      "setting": {
+        "type": "String"
+      }
+    }
+  },
+  "changeOrder": "Order: {order}",
+  "@changeOrder": {
+    "placeholders": {
+      "order": {
+        "type": "String"
+      }
+    }
+  },
+  "changeFallback": "Everything else: {choice}",
+  "@changeFallback": {
+    "placeholders": {
+      "choice": {
+        "type": "String"
+      }
+    }
+  },
+  "routingChanges": "{count, plural, =0{No changes} =1{1 change} other{{count} changes}}",
+  "@routingChanges": {
+    "placeholders": {
+      "count": {
+        "type": "int"
+      }
+    }
+  },
+  "discardRoutingChanges": "Discard changes?",
+  "discardRoutingChangesMessage": "Changes to {name} are not saved yet.",
+  "@discardRoutingChangesMessage": {
+    "placeholders": {
+      "name": {
+        "type": "String"
+      }
+    }
+  },
+  "discard": "Discard",
+  "routingDnsLookups": "Lookups",
+  "routingDnsSecond": "Used when the first fails or takes over 2 s",
+  "routingDnsNoSites": "Used for no site: its site list is empty",
+  "@routingDnsNoSites": {"description": "The second DNS server of a routing profile whose list of sites is set but empty: the core never asks it."},
+  "routingDnsFor": "For {names}",
+  "@routingDnsFor": {
+    "placeholders": {
+      "names": {
+        "type": "String"
+      }
+    }
+  },
+  "routingDnsFixed": "Fixed",
+  "routingDnsFake": "Fake DNS",
+  "fakeDnsHelp": "Apps get stand-in addresses, so the rules always see the site's name.",
+  "switchOn": "On",
+  "remove": "Remove",
+  "routingNetworkAsIs": "Network lists match only connections made to an address",
+  "routingNetworkIfNoMatch": "Network lists also match a site's address when no rule matches its name",
+  "routingNetworkOnDemand": "Network lists match a site's address, looked up when they are checked",
+  "routingNetworkHelp": "Set by “{setting}” on the profile's {tab} tab.",
+  "@routingNetworkHelp": {
+    "placeholders": {
+      "setting": {
+        "type": "String"
+      },
+      "tab": {
+        "type": "String"
+      }
+    }
+  },
+  "overlapSites": "{count, plural, =1{1 site goes elsewhere first:} other{{count} sites go elsewhere first:}}",
+  "@overlapSites": {
+    "placeholders": {
+      "count": {
+        "type": "int"
+      }
+    }
+  },
+  "overlapNetworks": "{count, plural, =1{1 network goes elsewhere first:} other{{count} networks go elsewhere first:}}",
+  "@overlapNetworks": {
+    "placeholders": {
+      "count": {
+        "type": "int"
+      }
+    }
+  },
+  "overlapNever": "Never applies: a group above takes all of it.",
+  "overlapNeverShort": "never applies",
+  "overlapMore": "and {count} more",
+  "@overlapMore": {
+    "placeholders": {
+      "count": {
+        "type": "int"
+      }
+    }
+  },
+  "overlapExample": "{item} → {group}, by {rule}",
+  "@overlapExample": {
+    "placeholders": {
+      "item": {
+        "type": "String"
+      },
+      "group": {
+        "type": "String"
+      },
+      "rule": {
+        "type": "String"
+      }
+    }
+  },
+  "overlapLabel": "{count, plural, =1{1 goes elsewhere first} other{{count} go elsewhere first}}",
+  "@overlapLabel": {
+    "placeholders": {
+      "count": {
+        "type": "int"
+      }
+    }
+  },
+  "undoChange": "Undo",
+  "dnsLookupsHint": "asked in this order",
+  "dnsAskedFirst": "Asked first",
+  "dnsAskedForSites": "Asked for these sites only",
+  "dnsTypeDoh": "DoH",
+  "@dnsTypeDoh": {"description": "DNS over HTTPS, as a short switch label."},
+  "dnsTypeUdp": "UDP",
+  "@dnsTypeUdp": {"description": "Plain DNS over UDP, as a short switch label."},
+  "dnsLookupsGo": "its lookups go",
+  "dnsOnlySomeSites": "Use it only for some sites",
+  "dnsOnlySomeSitesHelp": "On: it answers only these sites, and the first answers the rest. Off: it is asked when the first fails or takes over 2 s.",
+  "dnsAddSiteHint": "Add a site or a list…",
+  "dnsFixedAddresses": "Fixed addresses",
+  "dnsFixedHint": "answered without a lookup",
+  "dnsHostSite": "Site",
+  "dnsHostAddress": "Address",
+  "networkListsTitle": "Network lists",
+  "networkListsHelp": "Network lists (geoip: lists, addresses and networks) see a connection's address. A site's name has none until it is looked up; this says when that happens.",
+  "strategyAsIs": "Match only connections made to an address",
+  "strategyIfNoMatch": "Also match a site's address when no rule matches its name",
+  "strategyIfNoMatchNote": "Looks up the address of each such site",
+  "strategyOnDemand": "Match a site's address, looked up when a network list is checked",
+  "listFilesTitle": "List files",
+  "downloadedLists": "Downloaded domain lists",
+  "downloadedListsNone": "None. A list from a URL adds its sites to a group.",
+  "sitesGoTo": "Sites go to",
+  "checkStopsAt": "Stops at step {step}:",
+  "@checkStopsAt": {
+    "placeholders": {
+      "step": {
+        "type": "int"
+      }
+    }
+  },
+  "checkMayStopAt": "May stop at step {step}:",
+  "@checkMayStopAt": {
+    "placeholders": {
+      "step": {
+        "type": "int"
+      }
+    }
+  },
+  "checkMayBe": "May be",
+  "checkNamedRule": "Matching rule in step {step}:",
+  "@checkNamedRule": {
+    "placeholders": {
+      "step": {
+        "type": "int"
+      }
+    }
+  },
+  "checkNamedRuleOverridden": "Earlier rules take all of it.",
+  "checkNamedRulePartial": "Earlier rules take some of it.",
+  "routingOutside": "Not {name}",
+  "@routingOutside": {
+    "placeholders": {
+      "name": {
+        "type": "String"
+      }
+    }
+  },
+  "checkOutsideVpn": "this address does not go into the VPN.",
+  "checkStopsNoRule": "no rule takes it.",
+  "checkOnlyListedApps": "Only the apps in the list reach the rules; other apps go directly.",
+  "clearCheck": "Clear"
 }

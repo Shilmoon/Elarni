@@ -23,10 +23,18 @@ Future<void> openEditor(
       home: Scaffold(
         body: Builder(
           builder: (context) => TextButton(
+            // The app shows the editor as a page; Save and Cancel close it.
             onPressed: () async => saved(
-              await showDialog<String>(
-                context: context,
-                builder: (_) => RoutingEditor(json: jsonEncode(value)),
+              await Navigator.push<String>(
+                context,
+                MaterialPageRoute(
+                  builder: (_) => Scaffold(
+                    body: Padding(
+                      padding: const EdgeInsets.all(16),
+                      child: RoutingEditor(json: jsonEncode(value)),
+                    ),
+                  ),
+                ),
               ),
             ),
             child: const Text('Open editor'),
@@ -94,6 +102,10 @@ void main() {
         'domain:xn--p1ai',
         'domain:su',
       ]);
+      // The preset's rules join the Direct group, in its text as well.
+      expect(find.text('All .ru sites'), findsOneWidget);
+      await tester.tap(find.byKey(const ValueKey('routing-text:direct')));
+      await tester.pumpAndSettle();
       final field = tester.widget<TextField>(
         find.byKey(const ValueKey('routing-field:DirectSites')),
       );
@@ -273,10 +285,10 @@ void main() {
     });
   }
 
-  // An expanded section stored its open state under its PageStorageKey, which the text fields inside
-  // also resolved to: their scroll position read the bool as an offset and each field became a grey
-  // error box (Direct DNS on Windows, 2026-11-08). Collapsed sections must open with working fields.
-  testWidgets('sections opened or reopened keep their text fields', (
+  // An expanded section once stored its open state under its PageStorageKey, which the text fields
+  // inside also resolved to: each field became a grey error box (Direct DNS on Windows, 2026-11-08).
+  // The DNS tab shows both resolvers' fields at once, and they work after a tab switch.
+  testWidgets('both resolvers show their fields, and keep them across tabs', (
     tester,
   ) async {
     await openEditor(
@@ -291,25 +303,29 @@ void main() {
       }),
       (_) {},
     );
-    Future<void> toggle(String title) async {
-      await tester.ensureVisible(find.text(title));
-      await tester.tap(find.text(title));
+    // A group's rules show as chips, and as text when asked.
+    expect(find.text('YouTube · sites'), findsOneWidget);
+    for (final group in ['proxy', 'block']) {
+      await tester.tap(find.byKey(ValueKey('routing-text:$group')));
       await tester.pumpAndSettle();
-    }
-
-    for (final title in ['Proxy rules', 'Block rules']) {
-      await toggle(title);
     }
     expect(find.text('geosite:youtube'), findsOneWidget);
     expect(find.text('geosite:category-ads'), findsOneWidget);
-    await tester.tap(find.text('DNS'));
-    await tester.pumpAndSettle();
-    await toggle('Direct DNS');
-    await toggle('Choose DNS by domain');
-    await toggle('Remote DNS'); // collapse and reopen one that started open
-    await toggle('Remote DNS');
+    for (final tab in ['DNS', 'Advanced', 'DNS']) {
+      await tester.tap(find.widgetWithText(Tab, tab));
+      await tester.pumpAndSettle();
+    }
     expect(find.text('https://77.88.8.8/dns-query'), findsOneWidget);
     expect(find.text('https://8.8.8.8/dns-query'), findsOneWidget);
+    // A resolver asked over UDP has its address beside the switch, and no
+    // bootstrap address.
+    await tester.tap(
+      find.byKey(const ValueKey('routing-dns-type:Domestic:DoU')),
+    );
+    await tester.pumpAndSettle();
+    expect(find.text('https://77.88.8.8/dns-query'), findsNothing);
+    expect(find.text('8.8.8.8'), findsOneWidget);
+    expect(find.text('Bootstrap IP'), findsOneWidget);
     expect(find.byType(ErrorWidget), findsNothing);
   });
 
@@ -325,12 +341,6 @@ void main() {
     await tester.pumpAndSettle();
   }
 
-  Future<void> choose(WidgetTester tester, String select, String label) async {
-    await tapShown(tester, find.byKey(ValueKey(select)));
-    await tester.tap(find.widgetWithText(MenuItemButton, label));
-    await tester.pumpAndSettle();
-  }
-
   Future<void> type(WidgetTester tester, String key, String text) async {
     final field = find.byKey(ValueKey(key));
     await tester.ensureVisible(field);
@@ -338,6 +348,45 @@ void main() {
     await tester.enterText(field, text);
     await tester.pumpAndSettle();
   }
+
+  testWidgets('a link typed back as it came saves as it came after an undo', (
+    tester,
+  ) async {
+    String? saved;
+    await openEditor(
+      tester,
+      profile()..['GeositeUrl'] = 'https://a.example/geosite.dat',
+      (result) => saved = result,
+    );
+    await section(tester, 'Advanced');
+    await type(tester, 'routing-field:Geositeurl', 'https://b.example/s.dat');
+    await type(tester, 'routing-field:Name', 'Renamed');
+    // Undoing the name keeps the edited link in the profile the fields show.
+    await section(tester, 'Rules');
+    final undo = find.descendant(
+      of: find
+          .ancestor(
+            of: find.text('~ Profile name changed'),
+            matching: find.byType(Row),
+          )
+          .first,
+      matching: find.byType(IconButton),
+    );
+    await tapShown(tester, undo);
+    expect(find.text('Renamed'), findsNothing);
+    await section(tester, 'Advanced');
+    expect(find.text('https://b.example/s.dat'), findsOneWidget);
+    await type(
+      tester,
+      'routing-field:Geositeurl',
+      'https://a.example/geosite.dat',
+    );
+    await tester.tap(find.text('Validate and save'));
+    await tester.pumpAndSettle();
+    final result = jsonDecode(saved!) as Map;
+    expect(result['GeositeUrl'], 'https://a.example/geosite.dat');
+    expect(result.containsKey('Geositeurl'), isFalse);
+  });
 
   testWidgets(
     'geofile URLs, managed domain lists and DNS hosts round-trip through a save',
@@ -378,7 +427,10 @@ void main() {
         'routing-field:Geositeurl',
         ' https://new.example/geosite.dat ',
       );
-      await choose(tester, 'routing-source-destination:0', 'Proxy');
+      await tapShown(
+        tester,
+        find.byKey(const ValueKey('routing-source-destination:0:proxy')),
+      );
       await tapShown(
         tester,
         find.byKey(const ValueKey('routing-source-remove:1')),
@@ -386,7 +438,10 @@ void main() {
       expect(find.text('https://lists.example/old.txt'), findsNothing);
       await tapShown(tester, find.byKey(const Key('routing-source-add')));
       await type(tester, 'routing-source-url:1', 'https://lists.example/b.txt');
-      await choose(tester, 'routing-source-matchMode:1', 'Exact domains');
+      await tapShown(
+        tester,
+        find.byKey(const ValueKey('routing-source-matchMode:1:exact')),
+      );
       await section(tester, 'DNS');
       // A profile with hosts opens with them shown.
       await type(tester, 'routing-host-address:0', '192.0.2.10');

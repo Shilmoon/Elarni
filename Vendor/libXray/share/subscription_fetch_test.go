@@ -24,6 +24,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"strconv"
 	"strings"
@@ -689,6 +690,127 @@ func TestSubscriptionFallbackKeepsTokenAndRequiresOrderedApproval(t *testing.T) 
 	result, err := FetchSubscription(context.Background(), request)
 	if err != nil || result.(map[string]any)["body"] != "fixture" || requests != 1 {
 		t.Fatal("approved fallback failed", err)
+	}
+}
+
+func TestSubscriptionMetadataFallsBackToBodyComments(t *testing.T) {
+	for _, encoded := range []bool{false, true} {
+		t.Run(strconv.FormatBool(encoded), func(t *testing.T) {
+			body := "\ufeff#profile-title: base64:VGl0bGU=\r\n" +
+				"#profile-update-interval: 12\r\n#subscription-userinfo: upload=1; total=3\r\n" +
+				"#support-url: https://support.example.test/\r\n#announce: Body announcement\r\n" +
+				"#routing: extra\r\n#new-url: https://other.example.test/\r\n"
+			if encoded {
+				body = base64.StdEncoding.EncodeToString([]byte(body))
+			}
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.Header().Set("Announce", "Header announcement")
+				w.Header().Set("Support-Url", "")
+				_, _ = io.WriteString(w, body)
+			}))
+			defer server.Close()
+			value, err := FetchSubscription(context.Background(), SubscriptionFetchRequest{
+				URL: server.URL, ApprovedChain: []string{approvalFingerprint(server.URL, []string{"cleartext_http", "loopback_target"})},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			response := value.(map[string]any)
+			headers, ok := response["headers"].(map[string]string)
+			if !ok || response["body"] != body {
+				t.Fatalf("unexpected response: %v", response)
+			}
+			for key, want := range map[string]string{
+				"announce": "Header announcement", "profile-title": "base64:VGl0bGU=",
+				"profile-update-interval": "12", "subscription-userinfo": "upload=1; total=3",
+				"support-url": "", "routing": "", "new-url": "",
+			} {
+				if got := headers[key]; got != want {
+					t.Errorf("%s = %q, want %q", key, got, want)
+				}
+			}
+			// Apple asks a provider that sent metadata headers for its account info; a static
+			// file's own lines must not start that request, so the reply names them.
+			if got, want := response["bodyMetadata"], []string{"profile-title", "profile-update-interval", "subscription-userinfo"}; !reflect.DeepEqual(got, want) {
+				t.Errorf("bodyMetadata = %v, want %v", got, want)
+			}
+		})
+	}
+}
+
+func TestSubscriptionBodyMetadataReadsOnlyFeedLevelComments(t *testing.T) {
+	// A Clash server named by a block scalar whose text looks like a feed comment.
+	body := "proxies:\n  - name: |-\n      #profile-title: Server A\n    type: ss\n" +
+		"#announce: News\n"
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = io.WriteString(w, body)
+	}))
+	defer server.Close()
+	value, err := FetchSubscription(context.Background(), SubscriptionFetchRequest{
+		URL: server.URL, ApprovedChain: []string{approvalFingerprint(server.URL, []string{"cleartext_http", "loopback_target"})},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	response := value.(map[string]any)
+	headers := response["headers"].(map[string]string)
+	if _, present := headers["profile-title"]; present || headers["announce"] != "News" {
+		t.Fatalf("headers = %v, want only the unindented announce", headers)
+	}
+	if got := response["bodyMetadata"]; !reflect.DeepEqual(got, []string{"announce"}) {
+		t.Fatalf("bodyMetadata = %v", got)
+	}
+}
+
+func TestSubscriptionWithoutBodyMetadataNamesNone(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Announce", "Header announcement")
+		_, _ = io.WriteString(w, "vless://00000000-0000-0000-0000-000000000000@127.0.0.1:1?security=none#A\n")
+	}))
+	defer server.Close()
+	value, err := FetchSubscription(context.Background(), SubscriptionFetchRequest{
+		URL: server.URL, ApprovedChain: []string{approvalFingerprint(server.URL, []string{"cleartext_http", "loopback_target"})},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, present := value.(map[string]any)["bodyMetadata"]; present {
+		t.Fatalf("bodyMetadata = %v, want none", got)
+	}
+}
+
+func TestSubscriptionBodyMetadataRequiresColonSeparator(t *testing.T) {
+	headers := map[string]string{}
+	body := "#announce new servers next week\n" +
+		"#profile-title of the free list\n" +
+		"#profile-update-interval\t12\n" +
+		"#announce new servers: next week\n" +
+		"# profile-title: Indented after hash\n"
+	if filled := applySubscriptionBodyMetadata(headers, http.Header{}, body); len(filled) != 0 || len(headers) != 0 {
+		t.Fatalf("filled = %v, headers = %v, want empty", filled, headers)
+	}
+}
+
+func TestSubscriptionBodyMetadataSkipsNonBase64Decode(t *testing.T) {
+	largeJSON := `{"outbounds":[{"tag":"` + strings.Repeat("a", 64*1024) + `"}]}`
+	largeArray := `[{"tag":"` + strings.Repeat("b", 64*1024) + `"}]`
+	largeYAML := "proxies:\n  - name: " + strings.Repeat("c", 64*1024) + "\n    type: ss\n"
+	for name, body := range map[string]string{"jsonObject": largeJSON, "jsonArray": largeArray, "yaml": largeYAML} {
+		t.Run(name, func(t *testing.T) {
+			if looksLikeBase64(body) {
+				t.Fatalf("looksLikeBase64(%s) = true, want false", name)
+			}
+			headers := map[string]string{}
+			response := http.Header{}
+			allocs := testing.AllocsPerRun(5, func() {
+				if filled := applySubscriptionBodyMetadata(headers, response, body); len(filled) != 0 {
+					t.Fatalf("filled = %v, want empty", filled)
+				}
+			})
+			if allocs != 0 {
+				t.Fatalf("applySubscriptionBodyMetadata allocated %.1f times for %s, want 0", allocs, name)
+			}
+		})
 	}
 }
 

@@ -56,6 +56,16 @@ class AutomationTest {
         assertTrue("A cooldown ends at its time", "s1" in automation.round(listOf("current", "s1", "s2", "s3"), "current", 60.0))
     }
 
+    @Test fun aRoundCutShortStartsTheNextAtItsFirstUnmeasuredServer() {
+        val automation = ready()
+        val order = (0..11).map { "n$it" }
+        assertEquals(order.take(10), automation.round(order, "n0", 0.0))
+        // The deadline left n4 and the servers after it unmeasured.
+        automation.roundStopped("n4")
+        assertEquals(listOf("n0") + (4..11).map { "n$it" } + "n1", automation.round(order, "n0", 0.0))
+        assertEquals("A round that measured everything moves past it", "n2", automation.round(order, "n0", 0.0)[1])
+    }
+
     @Test fun retriesBackOffThenExhaustTheEpisode() {
         val automation = ready()
         val retries = mutableListOf<Double>()
@@ -228,28 +238,28 @@ class AutomationTest {
         val check = TransferCheck()
         check.started(0.0, "a:1")
         assertTrue(check.due(1.0) { 0L })
-        val pending = check.begin()
+        val pending = check.begin(0L)
         val release = java.util.concurrent.CountDownLatch(1)
         val runner = Thread { release.await(); pending.finish(TransferCheck.STALLED) }.apply { start() }
         var ticks = 0
         for (time in generateSequence(3.0) { it + 2.0 }.takeWhile { it <= 41.0 }) {
-            assertNull("No verdict while the check runs", check.takeVerdict())
+            assertNull("No verdict while the check runs", check.takeVerdict(0L))
             assertFalse("No second check while one runs", check.due(time) { ticks.toLong() })
             if (time == 21.0) check.noTraffic()
             ticks++
         }
         assertEquals("Twenty ticks went by while the check ran", 20, ticks)
         release.countDown(); runner.join(5000)
-        assertEquals("The next tick reads the verdict", TransferCheck.STALLED, check.takeVerdict())
-        assertNull("Once", check.takeVerdict())
+        assertEquals("The next tick reads the verdict", TransferCheck.STALLED, check.takeVerdict(0L))
+        assertNull("Once", check.takeVerdict(0L))
         assertFalse(check.record(TransferCheck.STALLED, 43.0, 0L))
         assertTrue("Its recheck follows as usual", check.due(45.0) { 0L })
         // A check that outlives its core says nothing about the next one, and the next waits for it to end.
-        val old = check.begin()
+        val old = check.begin(0L)
         check.stopped(); check.started(50.0, "a:1")
         assertFalse(check.due(52.0) { 0L })
         old.finish(TransferCheck.STALLED)
-        assertNull("Its verdict is dropped", check.takeVerdict())
+        assertNull("Its verdict is dropped", check.takeVerdict(0L))
         assertEquals(0, check.stalls)
         assertTrue("The new core's check starts", check.due(52.0) { 0L })
     }
@@ -273,6 +283,79 @@ class AutomationTest {
         assertTrue("A changed server is another server", check.mayRestart("a:1"))
         check.restarting("a:1"); check.pathChanged()
         assertTrue("The network path changed", check.mayRestart("a:1"))
+    }
+
+    // A stall seen on the old network path says nothing about the new one: Wi-Fi to mobile data must not leave a server
+    // marked as stalled, or failing its health check, for what Wi-Fi did.
+    @Test fun aNetworkPathChangeClearsTheStallsSeenOnTheOldPath() = shortTransferTimings {
+        val check = TransferCheck()
+        check.started(0.0, "a:1")
+        check.record(TransferCheck.STALLED, 1.0, 0L); check.record(TransferCheck.STALLED, 3.0, 0L)
+        assertTrue(check.confirmed)
+        check.pathChanged()
+        assertFalse("A stall confirmed on the old path is none on the new one", check.confirmed)
+        assertEquals(0, check.stalls)
+        check.record(TransferCheck.STALLED, 40.0, 0L)
+        check.pathChanged()
+        check.record(TransferCheck.STALLED, 50.0, 0L)
+        assertFalse("One stall on each path is no run of two", check.confirmed)
+        assertEquals(1, check.stalls)
+    }
+
+    // A check that began on the old path ends after the change: its verdict belongs to that path's generation and is dropped,
+    // so it neither confirms a stall on the new path nor stands in for a check of it.
+    @Test fun aCheckThatBeganBeforeAPathChangeIsDropped() = shortTransferTimings {
+        val check = TransferCheck()
+        check.started(0.0, "a:1")
+        check.record(TransferCheck.STALLED, 1.0, 0L)
+        assertTrue(check.due(3.0) { 0L })
+        val old = check.begin(0L)
+        check.pathChanged()
+        old.finish(TransferCheck.STALLED)
+        assertNull("The old path's verdict is dropped", check.takeVerdict(0L))
+        assertEquals(0, check.stalls)
+        assertTrue("A check of the new path starts", check.due(4.0) { 0L })
+        val fresh = check.begin(0L)
+        fresh.finish(TransferCheck.STALLED)
+        assertEquals("The new path's verdict counts", TransferCheck.STALLED, check.takeVerdict(0L))
+        assertFalse(check.record(TransferCheck.STALLED, 5.0, 0L))
+        // A change while no check runs drops nothing the next check says.
+        check.pathChanged()
+        assertTrue(check.due(6.0) { 0L })
+        check.begin(0L).finish(TransferCheck.OK)
+        assertEquals(TransferCheck.OK, check.takeVerdict(0L))
+    }
+
+    // Review-2 finding 14: the transfer check's path is the one the network callback tells the core about, the selected
+    // network and its link. A gateway that changed on it is a new route, where a stall seen before counts for nothing; a
+    // standby network that came changes nothing the core's sockets take, and the stall evidence stays.
+    @Test fun theTransferCheckFollowsTheSelectedPathTheCoreIsToldAbout() = shortTransferTimings {
+        fun stallPending(): Triple<NetworkWatch, TransferCheck, TransferCheck.Pending> {
+            val watch = NetworkWatch()
+            watch.available(1); watch.capabilities(1, "wifi:true"); watch.link(1, "wlan0 10.0.0.5/24 0.0.0.0/0>10.0.0.1@wlan0:1")
+            assertFalse("The first reading tells the core nothing", watch.changed(used = 1, selected = 1))
+            val check = TransferCheck(); check.path(watch.generation)
+            check.started(0.0, "a:1"); check.record(TransferCheck.STALLED, 1.0, 0L)
+            assertTrue(check.due(3.0) { 0L })
+            return Triple(watch, check, check.begin(watch.generation))
+        }
+        val (watch, check, pending) = stallPending()
+        assertTrue(watch.link(1, "wlan0 10.0.0.5/24 0.0.0.0/0>10.0.0.254@wlan0:1"))
+        assertTrue("A gateway-only change on the selected network tells the core", watch.changed(link = 1, used = 1, selected = 1))
+        check.path(watch.generation)
+        pending.finish(TransferCheck.STALLED)
+        assertNull("The stall measured on the old route is dropped", check.takeVerdict(watch.generation))
+        assertFalse(check.confirmed)
+        assertEquals("The old route's stall counts for nothing on the new one", 0, check.stalls)
+
+        val (standby, kept, running) = stallPending()
+        assertTrue(standby.available(2)); standby.capabilities(2, "cellular:true"); standby.link(2, "rmnet0 100.64.0.9/30 0.0.0.0/0>100.64.0.10@rmnet0:1")
+        assertFalse("A standby network tells the core nothing", standby.changed(used = 1, selected = 1))
+        kept.path(standby.generation)
+        running.finish(TransferCheck.STALLED)
+        assertEquals("The stall on the unchanged path counts", TransferCheck.STALLED, kept.takeVerdict(standby.generation))
+        assertTrue("The second stall in a row confirms", kept.record(TransferCheck.STALLED, 5.0, 0L))
+        assertTrue(kept.confirmed)
     }
 
     @Test fun oneTargetThatPassesWinsAndOnlyAnsweringTargetsCount() {
@@ -392,6 +475,236 @@ class AutomationTest {
         assertFalse("A blocked host mapping", Engine.lookupFailed(AppFailure("connection_failed")))
     }
 
+    // Review-2 finding 11: the tick holds the repository's lock while it probes. A move to working network B reaches the core
+    // at once, as the callback advances the path generation before it waits for that lock, but reaches the repository only
+    // after the probe. The probe's failure, measured on A, must not be the second one in a row that restarts the core.
+    @Test fun aLivenessFailureMeasuredOnTheOldNetworkDoesNotRestartTheCore() {
+        val server = "a:1"
+        var path = 0L
+        val check = LivenessCheck()
+        check.path(path)
+        assertFalse(check.checked(server, true, 0.0))
+        assertFalse("One failure on A", check.checked(server, false, 60.0))
+        assertEquals(60.0, check.at)
+        val begun = path
+        path++
+        check.path(path)
+        assertFalse("The second failure, measured on A while the core moved to B, is dropped", check.counts(begun))
+        assertNull("B is checked afresh at the next tick", check.at)
+        assertTrue(check.counts(path))
+        assertFalse("B works: no restart", check.checked(server, true, 62.0))
+
+        // A move the repository processed drops the old path's failures: one on A and one on B are no run of two.
+        val moved = LivenessCheck()
+        moved.path(0)
+        moved.checked(server, true, 0.0)
+        assertFalse(moved.checked(server, false, 60.0))
+        moved.path(1)
+        assertFalse("One failure on B after one on A", moved.checked(server, false, 62.0))
+        assertTrue("A second on B restarts", moved.checked(server, false, 122.0))
+        moved.path(1)
+        moved.reset()
+        assertNull("A new core is checked at once", moved.at)
+    }
+
+    /** Wi-Fi (network 1), which the core uses and the system selects, with mobile data (2) standing by. */
+    private fun wifiWithMobileStandby() = NetworkWatch().apply {
+        available(1); capabilities(1, "wifi:true"); link(1, "wlan0 10.0.0.5/24 0.0.0.0/0>10.0.0.1@wlan0:1")
+        available(2); capabilities(2, "cellular:true"); link(2, "rmnet0 100.64.0.9/30 0.0.0.0/0>100.64.0.10@rmnet0:1")
+        assertFalse(changed(used = 1, selected = 1))
+        defaultAvailable(1)
+    }
+
+    // Review-3 finding 35 (a): the default network's move is published as the callback accepts it, not by a coroutine it
+    // launches, so a check that the repository runs meanwhile knows its result came from the old path.
+    @Test fun theDefaultNetworkMovingPublishesThePathChangeAsTheCallbackAcceptsIt() {
+        val watch = wifiWithMobileStandby()
+        val before = watch.generation
+        assertTrue(watch.defaultAvailable(2))
+        assertEquals("Published by the callback itself", before + 1, watch.generation)
+        assertFalse(watch.defaultAvailable(2))
+        assertFalse(watch.defaultLost(1))
+        assertEquals("A repeat, or the old default's loss after the move, changes nothing", before + 1, watch.generation)
+        assertTrue(watch.defaultLost(2))
+        assertEquals("No default network", before + 2, watch.generation)
+    }
+
+    // Review-3 finding 35 (b): liveness decides a restart on Wi-Fi (A); the path moves to mobile data (B), where the core
+    // works, while the restart's preparation looks the server up. The decision goes with the start to its first change of
+    // the runtime, the stop of the running core (Engine.start), and is dropped there: zero stops, the core runs on. The same
+    // for a failover round, which probes candidates for up to 60 s before it switches.
+    @Test fun aRestartOrSwitchDecidedOnTheOldPathIsDroppedBeforeItStopsTheCore() {
+        val watch = wifiWithMobileStandby()
+        val server = "a:1"
+        val liveness = LivenessCheck(); liveness.path(watch.generation)
+        assertFalse(liveness.checked(server, true, 0.0))
+        assertFalse(liveness.checked(server, false, 60.0))
+        val begun = watch.generation
+        assertTrue(liveness.counts(begun))
+        assertTrue("The second failure on A decides a restart", liveness.checked(server, false, 120.0))
+        val restart = PathDecision(watch, begun)
+        val stops = java.util.concurrent.atomic.AtomicInteger()
+        val dropped = java.util.concurrent.atomic.AtomicReference<Exception?>()
+        val preparing = java.util.concurrent.CountDownLatch(1); val release = java.util.concurrent.CountDownLatch(1)
+        // A start in Engine.start's order: the decision holds as it begins; its preparation (DNS) waits here; then the
+        // decision is checked once more, and only then is the running core stopped.
+        val start = Thread {
+            try {
+                restart.check()
+                preparing.countDown(); release.await()
+                restart.check(); stops.incrementAndGet()
+            } catch (error: Exception) { dropped.set(error) }
+        }.apply { start() }
+        assertTrue(preparing.await(5, java.util.concurrent.TimeUnit.SECONDS))
+        // B: the default moves, and A leaves; each callback publishes its change while the restart holds the lock.
+        assertTrue(watch.defaultAvailable(2))
+        assertTrue(watch.changed(left = 1, used = 1, selected = 2))
+        release.countDown(); start.join(5000)
+        assertEquals("Zero stops: the core still runs", 0, stops.get())
+        assertEquals(PathDecision.MOVED, (dropped.get() as? AppFailure)?.code)
+
+        // On B, failover's health check fails three times and its candidate round begins; B's gateway changes meanwhile.
+        val automation = ready()
+        val decided = PathDecision(watch, watch.generation)
+        assertEquals(listOf("a", "b"), automation.round(listOf("a", "b"), "a", 200.0))
+        assertTrue(watch.link(2, "rmnet0 100.64.0.9/30 0.0.0.0/0>100.64.0.11@rmnet0:1"))
+        assertTrue(watch.changed(link = 2, used = 2, selected = 2))
+        assertEquals("b", automation.choose("orderedFallback", listOf("a", "b"), "a", mapOf("b" to 40.0), healthy = false, time = 260.0))
+        assertFalse("The round's winner does not replace the server", decided.current)
+        assertEquals(PathDecision.MOVED, runCatching { decided.check() }.exceptionOrNull().let { (it as? AppFailure)?.code })
+        // A decision on the path as it still is holds.
+        val held = PathDecision(watch, watch.generation)
+        held.check()
+        assertTrue(held.current)
+    }
+
+    // Review-3 finding 36: three failed health checks on A left a retry due. Only the gateway changes (the same network
+    // handle, so the automation's path signature stays), and B passes liveness. The retry, scheduled on A's evidence, must
+    // not restart the core that works on B.
+    @Test fun aRetryScheduledOnTheOldPathDoesNotRestartTheCoreThatWorksOnTheNewOne() {
+        val watch = wifiWithMobileStandby()
+        val automation = ready()
+        automation.path("1:1,2", true, 0.0)
+        automation.healthy(0.0)
+        val checks = PathChecks(LivenessCheck(), TransferCheck())
+        checks.follow(watch.generation, automation, running = true, time = 0.0)
+        assertFalse(checks.liveness.checked("a:1", true, 1.0))
+        repeat(3) { automation.failures++ }
+        automation.schedule(90.0)
+        assertEquals("A's failures left a retry due", 91.0, automation.retryAt!!, 0.0)
+        assertTrue(watch.link(1, "wlan0 10.0.0.5/24 0.0.0.0/0>10.0.0.254@wlan0:1"))
+        assertTrue("A gateway-only change on the selected network moves the path", watch.changed(link = 1, used = 1, selected = 1))
+        automation.path("1:1,2", true, 90.5)
+        assertTrue("The repository processes the move", checks.follow(watch.generation, automation, running = true, time = 90.5))
+        assertFalse("B passes liveness", checks.liveness.checked("a:1", true, 90.6))
+        assertFalse("No restart of the working core", automation.begin(91.0))
+        assertNull(automation.retryAt)
+        assertEquals("A's failures say nothing about B", 0, automation.failures)
+        assertEquals("B's health is checked at once", 90.5, automation.healthAt!!, 0.0)
+        assertFalse("Processed once", checks.follow(watch.generation, automation, running = true, time = 92.0))
+
+        // A core that is not running keeps its retry: there is no working core to keep, and only a start brings one back.
+        val failed = ready()
+        failed.path("1:1,2", true, 0.0)
+        failed.schedule(10.0)
+        assertTrue(watch.link(1, "wlan0 10.0.0.5/24 0.0.0.0/0>10.0.0.1@wlan0:1"))
+        assertTrue(watch.changed(link = 1, used = 1, selected = 1))
+        assertTrue(checks.follow(watch.generation, failed, running = false, time = 10.5))
+        assertTrue("The start is retried", failed.begin(11.0))
+    }
+
+    @Test fun pathMovedKeepsARunningEpisodesBudgetWhileClearingFailuresAndRetry() {
+        // Unspent episode (attempts == 0): pathMoved resets episodeStarted and retryAt as path() does.
+        val unspent = ready()
+        unspent.path("1:1", true, 0.0)
+        unspent.schedule(10.0)
+        assertEquals(10.0, unspent.episodeStarted!!, 0.0)
+        assertNotNull(unspent.retryAt)
+        unspent.pathMoved(10.5)
+        assertNull(unspent.episodeStarted)
+        assertNull(unspent.retryAt)
+        assertEquals(0, unspent.failures)
+        assertEquals(10.5, unspent.healthAt!!, 0.0)
+
+        // Running episode (attempts > 0): flapping path moves keep attempts and episodeStarted so recovery still exhausts.
+        val running = ready()
+        running.path("1:1", true, 0.0)
+        running.schedule(0.0)
+        assertTrue(running.begin(1.0))
+        assertEquals(1, running.attempts)
+        assertEquals(0.0, running.episodeStarted!!, 0.0)
+        repeat(3) { running.failures++ }
+        running.schedule(10.0)
+        assertEquals(12.0, running.retryAt!!, 0.0)
+        running.pathMoved(11.0)
+        assertEquals("Old-path failures cleared", 0, running.failures)
+        assertNull("Old-path retry cleared so working new path is checked first", running.retryAt)
+        assertEquals("New path checked at once", 11.0, running.healthAt!!, 0.0)
+        assertEquals("Attempt count preserved across path moves", 1, running.attempts)
+        assertEquals("Episode start preserved across path moves", 0.0, running.episodeStarted!!, 0.0)
+        // Even with another move at 100 s, scheduling at 119 s exceeds the 120 s window (119 + 2 >= 120) and exhausts.
+        running.pathMoved(100.0)
+        running.schedule(119.0)
+        assertTrue("Episode still exhausts within its original 120 s budget", running.exhausted)
+    }
+
+    @Test fun aTransferCheckDroppedByGenerationMakesTheNewPathsCheckDueAtOnce() = shortTransferTimings {
+        val watch = wifiWithMobileStandby()
+        val checks = PathChecks(LivenessCheck(), TransferCheck())
+        val transfer = checks.transfer
+        val automation = ready()
+        checks.follow(watch.generation, automation, running = true, time = 0.0)
+        transfer.started(0.0, "a:1")
+        // After a passing check (stalls == 0, uplink == 100L), start a scheduled check once the interval elapses.
+        assertFalse(transfer.record(TransferCheck.OK, 2.0, 100L))
+        assertTrue(transfer.due(32.0) { 200L })
+        val onOld = transfer.begin(checks.seen)
+        onOld.finish(TransferCheck.STALLED)
+        // Path moves to 2 and takeVerdict runs BEFORE followPath processes generation 2.
+        assertTrue(watch.defaultAvailable(2))
+        assertTrue(watch.changed(left = 1, used = 1, selected = 2))
+        assertNull("Old-path verdict is dropped", transfer.takeVerdict(watch.generation))
+        // Now followPath processes generation 2 with inFlight already null and stalls == 0:
+        // with unchanged uplink (100L), due(32.5) is true ONLY because takeVerdict armed now = true.
+        assertTrue(checks.follow(watch.generation, automation, running = true, time = 32.5))
+        assertTrue("New path check is due at once after a generation drop", transfer.due(32.5) { 100L })
+        // Beginning with the processed generation (checks.seen) keeps a check that runs entirely on path 2.
+        val onNew = transfer.begin(checks.seen)
+        onNew.finish(TransferCheck.STALLED)
+        assertFalse(checks.follow(watch.generation, automation, running = true, time = 33.0))
+        assertEquals("Check begun on processed path 2 counts", TransferCheck.STALLED, transfer.takeVerdict(watch.generation))
+    }
+
+    // Review-3 finding 37: a tick processed A's path, then paused in its metrics while A's second stalled transfer check had
+    // ended and B was published. Resumed, it must not take A's stall as one of B: B gets a fresh probe, no cooldown, and no
+    // recovery for a stall it never showed.
+    @Test fun aStallMeasuredOnTheOldPathIsNotRecordedOnceTheNewPathIsPublished() = shortTransferTimings {
+        val watch = wifiWithMobileStandby()
+        val checks = PathChecks(LivenessCheck(), TransferCheck())
+        val transfer = checks.transfer
+        val automation = ready()
+        checks.follow(watch.generation, automation, running = true, time = 0.0)
+        transfer.started(0.0, "a:1")
+        assertFalse(transfer.record(TransferCheck.STALLED, 1.0, 0L))
+        assertTrue(transfer.due(3.0) { 0L })
+        val pending = transfer.begin(watch.generation)
+        pending.finish(TransferCheck.STALLED)
+        // The tick's own follow of A's path is done; it pauses in metrics, and B is published.
+        assertTrue(watch.defaultAvailable(2))
+        assertTrue(watch.changed(left = 1, used = 1, selected = 2))
+        assertNull("A's stall is dropped before it is recorded", transfer.takeVerdict(watch.generation))
+        assertFalse("No stall confirmed: the health check probes B afresh", transfer.confirmed)
+        assertEquals(1, transfer.stalls)
+        // The health check processes the published path before it reads the stall evidence, and B starts from nothing.
+        assertTrue(checks.follow(watch.generation, automation, running = true, time = 4.0))
+        assertFalse(transfer.confirmed)
+        assertEquals(0, transfer.stalls)
+        assertTrue("B's own transfer check comes at once", transfer.due(4.0) { 0L })
+        // A check that began on B counts on B.
+        transfer.begin(watch.generation).finish(TransferCheck.STALLED)
+        assertEquals(TransferCheck.STALLED, transfer.takeVerdict(watch.generation))
+    }
+
     @Test fun aServerThatPassedTrafficRestartsItsCoreAfterTwoFailedChecksInARow() {
         val server = "a:1"
         fun checks(vararg results: Boolean) = DeadCore().let { core -> results.map { core.checked(server, it) } }
@@ -474,5 +787,352 @@ class AutomationTest {
             val error = runCatching { Automation.validate(value, catalog) }.exceptionOrNull()
             assertEquals(reason, "invalid_automation", (error as? AppFailure)?.code)
         }
+    }
+
+    // The core changes servers by itself among the ones it was started with (Vendor/libXray/xray/failover.go).
+
+    @Test fun theCoreMayMoveToTheAllowedServersInTheUsersOrder() {
+        fun config(vararg pairs: Pair<String, Any?>) = obj("enabled" to true, "policy" to "orderedFallback", "nodeIDs" to JSONArray(listOf("a", "b", "c", "d")),
+            "targets" to JSONArray(listOf(obj("id" to "one", "url" to "https://one.example/")))).apply { pairs.forEach { (key, value) -> put(key, value) } }
+        val stands = setOf("a", "b", "d")
+        assertEquals("Not the selected one, nor one no core runs", listOf("a", "d"), Automation.coreBackups(config(), "b", stands::contains))
+        assertEquals(listOf("a", "d"), Automation.coreBackups(config("policy" to "lowestLatency"), "b", stands::contains))
+        assertEquals("A fixed server is not left", emptyList<String>(), Automation.coreBackups(config("policy" to "fixed"), "b", stands::contains))
+        assertEquals(emptyList<String>(), Automation.coreBackups(config("enabled" to false), "b", stands::contains))
+        assertEquals("Recovery does not cover the selected server", emptyList<String>(), Automation.coreBackups(config(), "z", stands::contains))
+        val many = (1..40).map { "n$it" }
+        var asked = 0
+        val taken = Automation.coreBackups(config("nodeIDs" to JSONArray(listOf("b") + many)), "b", { asked++; true })
+        assertEquals(many.take(Automation.CORE_SERVERS), taken)
+        assertEquals("The servers past the ones a core takes are not looked at", Automation.CORE_SERVERS, asked)
+
+        // A tunnel starts again for another set of them, another order, or other pages to tell a server that answers by.
+        fun inputs(value: JSONObject, selected: String = "b") = Automation.coreInputs(value, Automation.coreBackups(value, selected, stands::contains))
+        assertEquals(inputs(config()), inputs(config("nodeIDs" to JSONArray(listOf("a", "c", "b", "d")), "policy" to "lowestLatency", "russianEntryNodeIDs" to JSONArray(listOf("a")))))
+        assertNotEquals(inputs(config()), inputs(config("nodeIDs" to JSONArray(listOf("d", "b", "a")))))
+        assertNotEquals(inputs(config()), inputs(config("nodeIDs" to JSONArray(listOf("b", "a")))))
+        assertNotEquals(inputs(config()), inputs(config("targets" to JSONArray(listOf(obj("id" to "one", "url" to "https://two.example/"))))))
+        assertNotEquals(inputs(config()), inputs(config("enabled" to false)))
+        assertEquals("Without a server to move to, the pages are nobody's", inputs(config("enabled" to false)), inputs(config("policy" to "fixed", "targets" to JSONArray())))
+    }
+
+    // The core keeps the servers it was started with, whatever the selection has followed it to since. A tunnel starts again
+    // for one of them that recovery may no longer use, or that the user changed: the core would still move to it as it was.
+    @Test fun aRunningCoreStartsAgainForAServerItMayNoLongerMoveTo() {
+        val ids = (1..18).map { "s$it" }
+        fun config(vararg pairs: Pair<String, Any?>) = obj("enabled" to true, "policy" to "orderedFallback", "nodeIDs" to JSONArray(ids)).apply { pairs.forEach { (key, value) -> put(key, value) } }
+        // Started on the last of eighteen with the first sixteen behind it; the core moved to the first, and the selection followed.
+        val running = listOf("s18") + ids.take(Automation.CORE_SERVERS)
+        fun changed(value: JSONObject, selected: String = "s1", stands: (String) -> Boolean = { true }, revised: (String) -> Boolean = { false }) =
+            Automation.coreServersChanged(running, value, selected, stands, revised)
+        assertFalse("The selection that followed the core is no change", changed(config()))
+        assertEquals("The servers a new start would take leave out the one this core started on", ids.drop(1).take(Automation.CORE_SERVERS), Automation.coreBackups(config(), "s1", { true }))
+        assertTrue("The server the core started on is no longer allowed", changed(config("nodeIDs" to JSONArray(ids - "s18"))))
+        assertTrue(changed(config("nodeIDs" to JSONArray(ids - "s7"))))
+        assertTrue("It is no longer a server a core runs", changed(config(), stands = { it != "s18" }))
+        assertTrue("The user changed it", changed(config(), revised = { it == "s5" }))
+        assertFalse("The selected server's own change is the tunnel's, compared as such", changed(config(), revised = { it == "s1" }))
+        assertTrue(changed(config("enabled" to false)))
+        assertTrue(changed(config("policy" to "fixed")))
+        assertTrue("Recovery no longer covers the selected server", changed(config("nodeIDs" to JSONArray(ids - "s1"))))
+        assertFalse("A core with its own server alone has none to leave", Automation.coreServersChanged(listOf("s1"), config("enabled" to false), "s1", { true }, { false }))
+    }
+
+    // Each of them is written into the compiler's request with its config and its routing profile, which managed lists make
+    // megabytes: the ones that fit the request together are given.
+    @Test fun theCoreIsGivenTheServersThatFitItsRequestTogether() {
+        val config = obj("enabled" to true, "policy" to "orderedFallback", "nodeIDs" to JSONArray(listOf("s", "a", "b", "c", "d")))
+        val weights = mapOf("a" to 5L, "b" to 10L, "c" to 4L, "d" to 2L)
+        fun backups(budget: Long) = Automation.coreBackups(config, "s", { true }, weights::getValue, budget)
+        assertEquals(listOf("a", "b", "c", "d"), backups(21))
+        assertEquals("One that does not fit is passed over, not the ones after it", listOf("a", "c"), backups(10))
+        assertEquals(listOf("a", "d"), backups(7))
+        assertEquals(emptyList<String>(), backups(1))
+        assertEquals(8L * 1024 * 1024, Automation.CORE_SERVERS_BYTES)
+    }
+
+    // A backup is given to the compiler as the tunnel its own start would compile: its server, the routing profile that is
+    // on for it and its IP preference. One whose tunnel has other rules brings them as a rule set, which the core changes to
+    // with the server (native/elarni-domain/src/rule_sets.rs).
+    @Test fun aServerUnderOtherRulesStandsBehindTheSelectedOneAsItsOwnTunnel() {
+        val lists = "https://fixture.invalid/geosite.dat"
+        fun model(site: String) = obj("rules" to JSONArray(listOf(obj("action" to "direct", "domains" to JSONArray(listOf(site))))), "dnsServers" to JSONArray(listOf("1.1.1.1")))
+        fun node(id: String, preference: String? = null, format: String = "xrayProfile") =
+            obj("id" to id, "format" to format, "config" to obj("outbounds" to JSONArray(listOf(obj("tag" to id))))).apply { preference?.let { put("ipPreference", it) } }
+        fun source(id: String, vararg nodes: JSONObject) = obj("id" to id, "nodes" to JSONArray(nodes.toList()))
+        val sources = listOf(source("one", node("a"), node("v4", "ipv4"), node("link", format = "telegram")), source("three", node("c")), source("four", node("d")),
+            source("five", node("e")), source("six", node("f")), source("none", node("g")))
+        val assignments = obj("one" to "r1", "three" to "r3", "four" to "r4", "five" to "r5", "six" to "off")
+        val sites = mapOf("r1" to "full:example.com", "r3" to "full:example.org", "r4" to "full:example.com", "r5" to "full:example.net", "off" to "full:example.com")
+        // [unready] are the profiles whose geofiles are not there, each with the status it has.
+        fun routes(unready: Map<String, String> = emptyMap()) = sites.map { (id, site) -> obj("id" to id, "enabled" to (id != "off"),
+            "profile" to obj("Geositeurl" to if (id in setOf("r4", "r5")) lists else ""), "geofileStatus" to (unready[id] ?: "ready"),
+            "geofiles" to JSONArray(if (id in setOf("r4", "r5")) listOf(obj("name" to "geosite", "originalSha256" to "digest-v1")) else emptyList<Any>()),
+            "routeModel" to model(site)) }
+        val ids = listOf("a", "v4", "link", "c", "d", "e", "f", "g")
+        val config = obj("enabled" to true, "policy" to "orderedFallback", "nodeIDs" to JSONArray(ids))
+        fun candidates(selected: String, settings: JSONObject = JSONObject(), unready: Map<String, String> = emptyMap()): Map<String, JSONObject> {
+            val runs = Automation.coreRunnable(sources, routes(unready), assignments)
+            val backups = Automation.coreBackups(config, selected, runs::containsKey)
+            assertEquals("Every allowed server a core runs but the selected one, in the user's order", ids - selected - "link", backups)
+            val given = Automation.coreCandidates(sources, routes(unready), assignments, settings, selected, backups)
+            assertEquals(backups.size, given.size)
+            return backups.zip(given).toMap()
+        }
+        fun same(expected: JSONObject, value: JSONObject) = assertEquals(Catalog.canonical(expected), Catalog.canonical(value))
+        val behind = candidates("a")
+        // Its own server, the routing profile that is on for it, the IP preference it has by itself.
+        same(obj("server" to node("v4").get("config"), "routes" to model(sites.getValue("r1")), "preferredIp" to "ipv4", "sameGeofiles" to true), behind.getValue("v4"))
+        same(obj("server" to node("c").get("config"), "routes" to model(sites.getValue("r3")), "sameGeofiles" to true), behind.getValue("c"))
+        // A routing profile that is off is none, as for a subscription without one.
+        listOf("f", "g").forEach { same(obj("server" to node(it).get("config"), "sameGeofiles" to true), behind.getValue(it)) }
+        // The core reads the geofiles of the selected server's profile. Rules that name lists of other links would read other lists there.
+        same(model(sites.getValue("r4")), behind.getValue("d").getJSONObject("routes"))
+        assertFalse(behind.getValue("d").getBoolean("sameGeofiles"))
+        assertFalse(candidates("d").getValue("a").getBoolean("sameGeofiles"))
+        assertFalse(candidates("d").getValue("g").getBoolean("sameGeofiles"))
+        // Another profile over the same links reads the same lists.
+        same(obj("server" to node("e").get("config"), "routes" to model(sites.getValue("r5")), "sameGeofiles" to true), candidates("d").getValue("e"))
+        // The files the core holds keep that profile's lists once its own preparation found them all
+        // (Automation.assetSelectors). Until then its rules would read lists that may be empty there.
+        listOf("failed", "pending").forEach { assertFalse(it, candidates("d", unready = mapOf("r5" to it)).getValue("e").getBoolean("sameGeofiles")) }
+        // The selected server's own profile is the one whose files the core has, as they are: for the servers under it, and for
+        // another whose own preparation was complete.
+        assertTrue(candidates("a", unready = mapOf("r1" to "failed")).getValue("v4").getBoolean("sameGeofiles"))
+        assertTrue(candidates("d", unready = mapOf("r4" to "failed")).getValue("e").getBoolean("sameGeofiles"))
+        // The preference the settings give the servers that have none of their own.
+        val settled = candidates("a", settings = obj("profilePreferredIP" to "ipv6", "preferredIP" to "ipv4"))
+        assertEquals("ipv6", settled.getValue("c").getString("preferredIp"))
+        assertEquals("ipv4", settled.getValue("v4").getString("preferredIp"))
+        assertFalse("Left to each profile", candidates("a", settings = obj("profilePreferredIP" to "inherit")).getValue("c").has("preferredIp"))
+        assertFalse("No core runs it, so none has servers behind it", "link" in Automation.coreRunnable(sources, routes(), assignments))
+    }
+
+    // The core reads the selected server's files for a backup's rules too. A list those files lack is an empty one in them, where
+    // a rule matches nothing and a negated one everything; the preparation of each profile's files says which ("skippedGeodata").
+    @Test fun aBackupWhoseRulesNameAListOnlyOneProfilesFilesHaveDoesNotReadTheSameLists() {
+        fun same(held: List<String> = emptyList(), own: List<String> = emptyList(), ips: List<String> = emptyList(), domains: List<String> = emptyList(), config: JSONObject = JSONObject(),
+                 heldDigest: String? = "geoip-v1", ownDigest: String? = "geoip-v1"): Boolean {
+            fun route(id: String, rule: JSONObject, empty: List<String>, digest: String?) = obj("id" to id, "enabled" to true, "profile" to obj("Geoipurl" to "https://fixture.invalid/geoip.dat"),
+                "geofileStatus" to "ready", "skippedGeodata" to JSONArray(empty),
+                "geofiles" to JSONArray(if (digest != null) listOf(obj("name" to "geoip", "originalSha256" to digest)) else emptyList<Any>()),
+                "routeModel" to obj("rules" to JSONArray(listOf(rule))))
+            val routes = listOf(route("r1", obj("action" to "direct", "domains" to JSONArray(), "ips" to JSONArray(listOf("geoip:us"))), held, heldDigest),
+                route("r2", obj("action" to "direct", "domains" to JSONArray(domains), "ips" to JSONArray(ips)), own, ownDigest))
+            val sources = listOf(obj("id" to "one", "nodes" to JSONArray(listOf(obj("id" to "a", "format" to "xrayProfile", "config" to JSONObject())))),
+                obj("id" to "two", "nodes" to JSONArray(listOf(obj("id" to "b", "format" to "xrayProfile", "config" to config)))))
+            return Automation.coreCandidates(sources, routes, obj("one" to "r1", "two" to "r2"), JSONObject(), "a", listOf("b")).single().getBoolean("sameGeofiles")
+        }
+        assertTrue(same(ips = listOf("geoip:ru")))
+        // Independently refreshed files from the same link with different contents (or missing digests across revisions) must not be shared.
+        assertFalse(same(ips = listOf("geoip:ru"), heldDigest = "geoip-v1", ownDigest = "geoip-v2"))
+        assertFalse(same(ips = listOf("geoip:ru"), heldDigest = "geoip-v1", ownDigest = null))
+        assertFalse(same(ips = listOf("geoip:ru"), heldDigest = null, ownDigest = "geoip-v1"))
+        // Empty in the files the core holds, the list itself in its own: however its rule writes the name.
+        listOf("geoip:ru", "!geoip:RU", "geoip:!ru").forEach { assertFalse(it, same(held = listOf("geoip:ru"), ips = listOf(it))) }
+        assertFalse(same(held = listOf("geosite:test"), domains = listOf("geosite:TEST@ads")))
+        // And a list its own server's profile names, in a rule or a DNS hosts key.
+        assertFalse(same(held = listOf("geoip:ru"), config = obj("routing" to obj("rules" to JSONArray(listOf(obj("ip" to JSONArray(listOf("geoip:ru")), "outboundTag" to "proxy")))))))
+        assertFalse(same(held = listOf("geosite:ads"), config = obj("dns" to obj("hosts" to obj("GeoSite:ads" to "127.0.0.1")))))
+        // The list itself in the files the core holds, empty in its own.
+        assertFalse(same(own = listOf("geoip:ru"), ips = listOf("geoip:ru")))
+        // Empty in both, as its own tunnel reads it.
+        assertTrue(same(held = listOf("geoip:ru"), own = listOf("geoip:ru"), ips = listOf("geoip:ru")))
+        // A list its rules do not name, and a file they name whole.
+        assertTrue(same(held = listOf("geoip:ru"), ips = listOf("geoip:us")))
+        assertTrue(same(held = listOf("geoip:ru"), ips = listOf("ext:geoip.dat:ru")))
+    }
+
+    // The core of a server under a profile may hold servers of other profiles behind it, and reads this profile's reduced files
+    // for their rules when theirs come from the same links: their lists stay in the files, each by its name alone, and none of
+    // them is needed here, so this profile's preparation does not fail for another's rule.
+    @Test fun aProfilesReducedFilesKeepTheListsOfTheOtherProfilesOverTheSameLinks() {
+        val links = obj("Geoipurl" to "https://fixture.invalid/geoip.dat", "Geositeurl" to "https://fixture.invalid/geosite.dat")
+        fun route(id: String, rules: List<JSONObject>, profile: JSONObject = links, enabled: Boolean = true, domestic: List<String> = emptyList()) = obj("id" to id, "enabled" to enabled,
+            "profile" to profile, "routeModel" to obj("rules" to JSONArray(rules), "dnsPolicy" to obj("domesticDomains" to JSONArray(domestic))))
+        fun rule(action: String, vararg names: String) = obj("action" to action, "ips" to JSONArray(names.toList()))
+        fun node(id: String, vararg names: String, format: String = "xrayProfile") = obj("id" to id, "format" to format,
+            "config" to obj("routing" to obj("rules" to JSONArray(listOf(obj("ip" to JSONArray(names.toList())))))))
+        val sources = listOf(obj("id" to "one", "nodes" to JSONArray(listOf(node("a", "geoip:private"), node("link", "geoip:link", format = "telegram")))),
+            obj("id" to "two", "nodes" to JSONArray(listOf(node("b", "geoip:cn")))), obj("id" to "three", "nodes" to JSONArray(listOf(node("c", "geoip:other")))))
+        val assignments = obj("one" to "r1", "two" to "r2", "three" to "r3")
+        fun selectors(id: String, second: Boolean = true, first: Boolean = true) = Automation.assetSelectors(sources, listOf(
+            route("r1", listOf(rule("proxy", "geoip:work"), rule("direct", "geoip:us")), enabled = first, domestic = listOf("geosite:home")),
+            route("r2", listOf(rule("proxy", "!geoip:RU", "ext:geoip.dat:xx"), rule("block", "geosite:TEST@ads")), enabled = second),
+            route("r3", listOf(rule("proxy", "geoip:far")), profile = obj("Geoipurl" to "https://other.invalid/geoip.dat")),
+            route("r4", listOf(rule("proxy", "geoip:off")), enabled = false)), assignments, id)
+        // Its own: what its Proxy rules and its servers name is needed, what its Direct and Block rules and domestic domains name may be missing.
+        val (needed, optional) = selectors("r1")
+        assertEquals(setOf("geoip:work", "geoip:private"), needed)
+        assertEquals(setOf("geoip:us", "geosite:home", "geoip:ru", "ext:geoip.dat:xx", "geosite:test", "geoip:cn"), optional)
+        assertEquals(setOf("!geoip:RU", "ext:geoip.dat:xx", "geoip:cn") to setOf("geosite:TEST@ads", "geoip:work", "geoip:us", "geosite:home", "geoip:private"), selectors("r2"))
+        assertEquals("Lists of other links are other lists", setOf("geoip:far", "geoip:other") to emptySet<String>(), selectors("r3"))
+        assertEquals("A profile that is off stands behind nobody", setOf("geoip:us", "geosite:home"), selectors("r1", second = false).second)
+        assertEquals("Nor does one hold another's lists", setOf("geoip:us", "geosite:home"), selectors("r1", first = false).second)
+    }
+
+    // A profile's files are reduced when a tunnel under it starts. Another profile over the same links that came since is not
+    // in them, so the core could not take that profile's rules: the next start reduces them again.
+    @Test fun filesReducedForOtherListsAreReducedAgain() {
+        val links = obj("Geoipurl" to "https://fixture.invalid/geoip.dat")
+        fun route(id: String, name: String, profile: JSONObject = links) = obj("id" to id, "enabled" to true, "profile" to profile,
+            "routeModel" to obj("rules" to JSONArray(listOf(obj("action" to "proxy", "ips" to JSONArray(listOf(name)))))))
+        fun stale(routes: List<JSONObject>) = Automation.assetsStale(emptyList(), routes, JSONObject(), "r1")
+        val own = route("r1", "geoip:us")
+        val alone = listOf(own); val both = listOf(own, route("r2", "geoip:ru"))
+        assertFalse("Files from before the lists were kept with them were made for its own", stale(alone))
+        assertTrue(stale(both))
+        own.put("assetLists", Automation.assetLists(Automation.assetSelectors(emptyList(), both, JSONObject(), "r1")))
+        assertFalse(stale(both))
+        assertTrue("The other profile went", stale(alone))
+        assertTrue("It names another list", stale(listOf(own, route("r2", "geoip:cn"))))
+        assertFalse("A profile over other links", stale(both + route("r3", "geoip:far", obj("Geoipurl" to "https://other.invalid/geoip.dat"))))
+        assertFalse("Without links there are no files", stale(listOf(route("r1", "geoip:us", JSONObject()).put("assetLists", "other"))))
+    }
+
+    // The core holds each of its servers as the tunnel its own start compiled then: a change of the routing profile or the IP
+    // preference of one of them, or of which files its rules read, is a change of the running tunnel.
+    @Test fun aRunningCoreStartsAgainWhenTheRulesOfAServerItHoldsChange() {
+        fun model(site: String) = obj("rules" to JSONArray(listOf(obj("action" to "direct", "domains" to JSONArray(listOf(site))))))
+        fun rules(edit: (sources: MutableMap<String, MutableList<JSONObject>>, routes: MutableMap<String, JSONObject>, assignments: JSONObject, settings: JSONObject) -> Unit = { _, _, _, _ -> }): String {
+            fun node(id: String) = obj("id" to id, "format" to "xrayProfile", "config" to obj("outbounds" to JSONArray(listOf(obj("tag" to id)))))
+            val sources = mutableMapOf("one" to mutableListOf(node("a")), "two" to mutableListOf(node("b"), node("c")), "three" to mutableListOf(node("d")))
+            val routes = listOf("r1" to "full:example.com", "r2" to "full:example.org", "r3" to "full:example.net").associate { (id, site) ->
+                id to obj("id" to id, "enabled" to true, "profile" to JSONObject(), "geofileStatus" to "ready", "routeModel" to model(site)) }.toMutableMap()
+            val assignments = obj("one" to "r1", "two" to "r2", "three" to "r3"); val settings = obj("profilePreferredIP" to "inherit", "preferredIP" to "ipv4")
+            edit(sources, routes, assignments, settings)
+            return Automation.coreRules(sources.map { (id, nodes) -> obj("id" to id, "nodes" to JSONArray(nodes)) }, routes.values.toList(), assignments, settings, "a", listOf("a", "b", "c"))
+        }
+        val held = rules()
+        assertNotEquals("", held)
+        assertNotEquals("A backup's routing profile", held, rules { _, routes, _, _ -> routes.getValue("r2").put("routeModel", model("full:other.example")) })
+        assertNotEquals("The profile of the server it started with, which the selection may have left", held, rules { _, routes, _, _ -> routes.getValue("r1").put("routeModel", model("full:other.example")) })
+        assertNotEquals("Another profile is on for it", held, rules { _, _, assignments, _ -> assignments.put("two", "r3") })
+        assertNotEquals(held, rules { _, routes, _, _ -> routes.getValue("r2").put("enabled", false) })
+        assertNotEquals("Its own IP preference", held, rules { sources, _, _, _ -> sources.getValue("two")[1].put("ipPreference", "ipv6") })
+        assertNotEquals("The one the settings give it", held, rules { _, _, _, settings -> settings.put("profilePreferredIP", "ipv6") })
+        assertNotEquals("The geofiles its rules read", held, rules { _, routes, _, _ -> routes.getValue("r2").put("profile", obj("Geoipurl" to "https://fixture.invalid/geoip.dat")) })
+        // What the core does not hold, and what it keeps as it was started (Automation.coreServersChanged says when that restarts).
+        assertEquals("A server it does not hold", held, rules { _, routes, _, _ -> routes.getValue("r3").put("routeModel", model("full:other.example")) })
+        assertEquals("A config a refresh brought waits for the next start", held, rules { sources, _, _, _ -> sources.getValue("two")[0].put("config", obj("outbounds" to JSONArray())) })
+        assertEquals(held, rules { sources, _, _, _ -> sources.getValue("three").add(obj("id" to "e", "format" to "xrayProfile", "config" to JSONObject())) })
+    }
+
+    // Each of a tunnel's servers is found as its own tunnel finds it: an endpoint of a server that stands in under a rule set
+    // ("elarniRuleSets") by that rule set's DNS, whose hosts may give its name another address than the tunnel's own give it.
+    @Test fun anEndpointIsLookedUpUnderTheDnsOfItsServersRuleSet() {
+        val own = obj("hosts" to obj("node.example" to "192.0.2.1")); val other = obj("hosts" to obj("node.example" to "192.0.2.2"))
+        val config = obj("dns" to own, "outbounds" to JSONArray(listOf("proxy", "f-1", "f-2", "direct").map { obj("tag" to it) }),
+            "elarniRuleSets" to obj("sets" to JSONArray(listOf(obj("name" to "s1", "members" to JSONArray(listOf("f-1")), "dns" to other)))))
+        fun endpoint(path: String) = obj("host" to "node.example", "addressPath" to path)
+        val endpoints = listOf(endpoint("/outbounds/0/settings/vnext/0/address"), endpoint("/outbounds/1/settings/vnext/0/address"),
+            endpoint("/outbounds/2/settings/vnext/0/address"), endpoint("/outbounds/9/settings/address"), endpoint("/inbounds/0/listen"))
+        val sections = Automation.endpointSections(config, endpoints)
+        assertEquals(mapOf(Catalog.canonical(obj("dns" to own)) to listOf(0, 2, 3, 4), Catalog.canonical(obj("dns" to other)) to listOf(1)),
+            sections.entries.associate { (section, its) -> Catalog.canonical(JSONObject(section)) to its.map(endpoints::indexOf) })
+        assertEquals("A tunnel without rule sets has one DNS", 1, Automation.endpointSections(obj("dns" to own, "outbounds" to config.getJSONArray("outbounds")), endpoints).size)
+        // The backup an endpoint is of, by its outbound: its own IP preference chooses among its addresses.
+        val compiled = obj("balancer" to "elarni-failover", "members" to JSONArray(listOf(obj("tag" to "proxy"), obj("tag" to "f-1", "candidate" to 1), obj("tag" to "f-2", "candidate" to 7))))
+        assertEquals(mapOf("f-1" to "y"), Automation.coreServers(compiled, listOf("x", "y")))
+        assertEquals(listOf("proxy", "f-1", "f-2", null, null), endpoints.map { Automation.endpointOutbound(config, it) })
+    }
+
+    @Test fun theCoreIsToldTheServersTheCompilerKeptAndThatHaveAnAddress() {
+        val compiled = obj("balancer" to "elarni-failover", "members" to JSONArray(listOf(obj("tag" to "proxy"),
+            obj("tag" to "f-1", "candidate" to 0), obj("tag" to "f-2", "candidate" to 2), obj("tag" to "f-3", "candidate" to 9))))
+        fun prepared(vararg closed: String, balancer: String = "elarni-failover") = obj(
+            "routing" to obj("balancers" to JSONArray(listOf(obj("tag" to balancer)))),
+            "outbounds" to JSONArray(listOf("proxy", "f-1", "f-2", "f-3", "direct").map { obj("tag" to it, "protocol" to if (it in closed) "blackhole" else "vless") }))
+        val targets = listOf(obj("id" to "one", "url" to "https://one.example/", "expectedStatus" to 204))
+        val transfers = listOf(obj("id" to "big", "url" to "https://big.example/file"))
+        fun plan(config: JSONObject, reply: JSONObject? = compiled, pages: List<JSONObject> = targets) =
+            Automation.corePlan(config, reply, "own", listOf("x", "y", "z"), pages, transfers)
+        val plan = plan(prepared("f-1"))!!
+        // The third backup is the second the compiler kept; the first has no address, and nothing is the tenth.
+        assertEquals(mapOf("proxy" to "own", "f-2" to "z"), plan.nodes)
+        assertEquals(listOf("proxy", "f-2"), plan.nodes.keys.toList())
+        assertEquals("""{"balancer":"elarni-failover","members":["proxy","f-2"],"targets":[{"url":"https://one.example/"}],"transfers":[{"url":"https://big.example/file"}]}""",
+            Catalog.canonical(plan.spec))
+        assertEquals(setOf("f-1", "f-2", "f-3"), Automation.standInTags(compiled))
+        assertEquals(emptySet<String>(), Automation.standInTags(null))
+        assertNull("The tunnel does not start without its own server", plan(prepared("proxy")))
+        assertNull("Nothing to move to", plan(prepared("f-1", "f-2")))
+        assertNull("Nothing to tell a server that answers by", plan(prepared(), pages = emptyList()))
+        assertNull(plan(prepared(), reply = null))
+        assertNull("The rules do not go through the balancer", plan(prepared(balancer = "other")))
+        assertFalse(Automation.corePlan(prepared(), compiled, "own", listOf("x", "y", "z"), targets, emptyList())!!.spec.has("transfers"))
+    }
+
+    @Test fun theSelectionFollowsTheServerTheCoreUses() {
+        val nodes = mapOf("proxy" to "own", "f-2" to "z")
+        fun reply(active: String, exhausted: Boolean = false, running: Boolean = true) =
+            obj("running" to running, "status" to obj("seq" to 4, "active" to active, "switches" to 1, "exhausted" to exhausted))
+        assertEquals(CoreState("z", selects = true), Automation.coreState(reply("f-2"), nodes))
+        assertEquals(CoreState("own", selects = true), Automation.coreState(reply("proxy"), nodes))
+        // With no server left that answers the core stays where it is, and recovery is this app's again.
+        assertEquals(CoreState("z", selects = false), Automation.coreState(reply("f-2", exhausted = true), nodes))
+        assertNull("Another tunnel's outbound", Automation.coreState(reply("f-9"), nodes))
+        assertNull(Automation.coreState(reply("f-2", running = false), nodes))
+        assertNull(Automation.coreState(obj("running" to true), nodes))
+    }
+
+    @Test fun backupDnsMatcherFailureDoesNotAbortPrimaryStartup() {
+        val ownDns = obj("hosts" to obj("primary.example" to "192.0.2.1"))
+        val badBackupDns = obj("hosts" to obj("geosite:missing" to "192.0.2.9"))
+        val goodBackupDns = obj("hosts" to obj("good.example" to "192.0.2.2"))
+        val config = obj(
+            "dns" to ownDns,
+            "outbounds" to JSONArray(listOf("proxy", "f-bad", "f-bad-helper", "f-good").map { obj("tag" to it) }),
+            "elarniRuleSets" to obj("sets" to JSONArray(listOf(
+                obj("name" to "s-bad", "members" to JSONArray(listOf("f-bad", "f-bad-helper")), "dns" to badBackupDns),
+                obj("name" to "s-good", "members" to JSONArray(listOf("f-good")), "dns" to goodBackupDns),
+            ))),
+        )
+        val compiled = obj("balancer" to "elarni-failover", "members" to JSONArray(listOf(
+            obj("tag" to "proxy"),
+            obj("tag" to "f-bad", "candidate" to 0),
+            obj("tag" to "f-good", "candidate" to 1),
+        )))
+        val owners = Automation.ruleSetOwners(config, Automation.coreServers(compiled, listOf("b-bad", "b-good")))
+        assertEquals("b-bad", owners["f-bad-helper"])
+        // Two backups sharing one rule set must each retain their own server owner (and IP preference).
+        val sharedConfig = obj(
+            "elarniRuleSets" to obj("sets" to JSONArray(listOf(
+                obj("name" to "s-shared", "members" to JSONArray(listOf("f-v4", "f-v6", "f-helper"))),
+            ))),
+        )
+        val sharedOwners = Automation.ruleSetOwners(sharedConfig, mapOf("f-v4" to "b-v4", "f-v6" to "b-v6"))
+        assertEquals("b-v4", sharedOwners["f-v4"])
+        assertEquals("b-v6", sharedOwners["f-v6"])
+        assertEquals("b-v4", sharedOwners["f-helper"])
+        val endpoints = listOf(
+            obj("host" to "primary.example", "addressPath" to "/outbounds/0/settings/vnext/0/address"),
+            obj("host" to "bad.example", "addressPath" to "/outbounds/1/settings/vnext/0/address"),
+            obj("host" to "helper.example", "addressPath" to "/outbounds/2/settings/address"),
+            obj("host" to "good.example", "addressPath" to "/outbounds/3/settings/vnext/0/address"),
+        )
+        val (mappings, failed) = Automation.resolveEndpointMappings(
+            config,
+            endpoints,
+            optional = { Automation.endpointOutbound(config, it) in owners },
+        ) { section, _ ->
+            if (section.contains("geosite:missing")) throw AppFailure("invalid_profile")
+            if (section.contains("primary.example")) obj("primary.example" to obj("addresses" to JSONArray(listOf("192.0.2.1"))))
+            else obj("good.example" to obj("addresses" to JSONArray(listOf("192.0.2.2"))))
+        }
+        assertEquals(setOf("/outbounds/1/settings/vnext/0/address", "/outbounds/2/settings/address"), failed)
+        assertEquals(listOf("192.0.2.1"), mappings.getValue("/outbounds/0/settings/vnext/0/address").strings("addresses"))
+        assertEquals(listOf("192.0.2.2"), mappings.getValue("/outbounds/3/settings/vnext/0/address").strings("addresses"))
+        // A matcher failure on the primary's own section must still fail startup.
+        var threw = false
+        try {
+            Automation.resolveEndpointMappings(config, endpoints, optional = { Automation.endpointOutbound(config, it) in owners }) { section, _ ->
+                if (section.contains("primary.example")) throw AppFailure("invalid_profile")
+                JSONObject()
+            }
+        } catch (_: AppFailure) {
+            threw = true
+        }
+        assertTrue("Primary DNS matcher failure must propagate", threw)
     }
 }

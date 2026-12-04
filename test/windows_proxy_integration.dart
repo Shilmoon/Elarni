@@ -17,11 +17,59 @@ import 'package:elarni/wifi_network.dart';
 const userID = '00000000-0000-4000-8000-000000000001';
 const body = 'elarni-windows-loopback-fixture';
 
+// scripts/check-windows runs at most 8 shards, each a process of its own.
+const _shard = int.fromEnvironment('ELARNI_TEST_SHARD') % 8;
+final _ports = [for (var i = 0; i < 1000; i++) 12000 + _shard * 1000 + i]
+  ..shuffle();
+
+/// A loopback port, free for TCP and UDP, that no test of this run was given. It is not one the
+/// system hands out by itself (Linux from 32768, macOS and Windows from 49152): such a port, freed
+/// here, could go to another suite's outgoing connection before the core binds it, which then
+/// fails with listener_unavailable "taken" (seen under load, 6 of 119 runs). Nor is it one another
+/// process of the run picks: the Go traffic tests beside this suite take 20000-31999, and each
+/// shard has its own thousand of 12000-19999 (one shared range still failed 1 of 102 runs).
 Future<int> freePort() async {
-  final socket = await ServerSocket.bind(InternetAddress.loopbackIPv4, 0);
-  final port = socket.port;
-  await socket.close();
-  return port;
+  while (_ports.isNotEmpty) {
+    final port = _ports.removeLast();
+    try {
+      final tcp = await ServerSocket.bind(InternetAddress.loopbackIPv4, port);
+      await tcp.close();
+      // Without address reuse: a socket that shares the port would bind beside its holder.
+      final udp = await RawDatagramSocket.bind(
+        InternetAddress.loopbackIPv4,
+        port,
+        reuseAddress: false,
+      );
+      udp.close();
+      return port;
+    } on SocketException {
+      // Taken, or reserved (Windows excludes port ranges for Hyper-V): try another.
+    }
+  }
+  // All of them taken or reserved: fall back to a system-assigned port, verifying both TCP and
+  // UDP, and log the exhaustion so any intermittent port-collision flake is diagnosable.
+  stderr.writeln(
+    'warning: shard $_shard port range (${12000 + _shard * 1000}..${12999 + _shard * 1000}) exhausted; falling back to ephemeral port',
+  );
+  for (var attempt = 0; attempt < 32; attempt++) {
+    final tcp = await ServerSocket.bind(InternetAddress.loopbackIPv4, 0);
+    final port = tcp.port;
+    await tcp.close();
+    try {
+      final udp = await RawDatagramSocket.bind(
+        InternetAddress.loopbackIPv4,
+        port,
+        reuseAddress: false,
+      );
+      udp.close();
+      return port;
+    } on SocketException {
+      // UDP side was taken; try another ephemeral port.
+    }
+  }
+  throw StateError(
+    'No free TCP+UDP loopback port available for shard $_shard',
+  );
 }
 
 // The core retires every asset revision its catalog does not name, so a test
@@ -242,6 +290,55 @@ final class _RecordedSink implements IOSink {
   void writeCharCode(int charCode) => _sink.writeCharCode(charCode);
 }
 
+// A core whose network path the test moves: its output carries the core's
+// own lines and, between them, the path reports the test adds, as the core's
+// path watcher sends them. started hears the method each launch runs.
+final class PathProcess implements Process {
+  PathProcess(this._process, this._started) {
+    _process.stdout
+        .transform(utf8.decoder)
+        .transform(const LineSplitter())
+        .listen(
+          (line) => _output.add(utf8.encode('$line\n')),
+          onError: _output.addError,
+          onDone: _output.close,
+        );
+  }
+  final Process _process;
+  final void Function(PathProcess, String) _started;
+  final _output = StreamController<List<int>>();
+  String? method;
+
+  void reportPath(int generation) {
+    if (_output.isClosed) return;
+    _output.add(
+      utf8.encode(
+        '${jsonEncode({
+          'event': 'path',
+          'data': {'generation': generation},
+        })}\n',
+      ),
+    );
+  }
+
+  @override
+  late final IOSink stdin = _RecordedSink(_process.stdin, (line) {
+    if (method != null) return;
+    _started(this, method = (jsonDecode(line) as Map)['method'] as String);
+  });
+  @override
+  int get pid => _process.pid;
+  @override
+  Future<int> get exitCode => _process.exitCode;
+  @override
+  Stream<List<int>> get stdout => _output.stream;
+  @override
+  Stream<List<int>> get stderr => _process.stderr;
+  @override
+  bool kill([ProcessSignal signal = ProcessSignal.sigterm]) =>
+      _process.kill(signal);
+}
+
 void main() {
   final corePath = Platform.environment['ELARNI_TEST_CORE']!;
   final domainPath = Platform.environment['ELARNI_TEST_DOMAIN']!;
@@ -258,9 +355,14 @@ void main() {
   Completer<void>? launchGate;
   Completer<void>? launchEntered;
   var targetRequests = 0;
+  // By the Host each one named.
+  final targetHosts = <String, int>{};
   var launches = 0;
   // The methods cores were asked to run, while a test sets this.
   List<String>? coreMethods;
+  // Hears each core launch and the method it runs, while a test sets this;
+  // the test can then report path changes for it.
+  void Function(PathProcess, String)? pathCores;
   // Each saved catalog document, while a test sets this.
   List<CatalogMap>? savedDocuments;
   CatalogMap? storedCatalog;
@@ -268,6 +370,9 @@ void main() {
   var rejectNextCommit = false;
   Completer<void>? commitGate;
   Completer<void>? commitEntered;
+  // Holds the next journal marker (a pending save) once it is stored.
+  Completer<void>? journalGate;
+  Completer<void>? journalEntered;
   String? pickedPath;
   // The Wi-Fi network the backend reads; the real one is left alone.
   WiFiReading wifi = (name: null, denied: false);
@@ -306,6 +411,12 @@ void main() {
       commitGate = null;
       await gate.future;
     }
+    if (document['pending'] == true && journalGate != null) {
+      journalEntered!.complete();
+      final gate = journalGate!;
+      journalGate = null;
+      await gate.future;
+    }
     return {'revision': '$storageRevision'};
   }
 
@@ -321,13 +432,17 @@ void main() {
     target = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
     target.listen((request) async {
       targetRequests++;
-      request.response.persistentConnection = false;
+      // Keep the connection open when the client asks for keep-alive (sampled
+      // probes time their samples over one connection); clients that send
+      // Connection: close still close it.
+      final named = request.headers.host ?? '';
+      targetHosts[named] = (targetHosts[named] ?? 0) + 1;
       // As Cloudflare's trace, which Check exit reads.
-      request.response.write(
-        request.uri.path == '/cdn-cgi/trace'
-            ? 'fl=29f\nh=cp.cloudflare.com\nip=203.0.113.7\ncolo=FRA\nloc=DE\n'
-            : body,
-      );
+      final text = request.uri.path == '/cdn-cgi/trace'
+          ? 'fl=29f\nh=cp.cloudflare.com\nip=203.0.113.7\ncolo=FRA\nloc=DE\n'
+          : body;
+      request.response.contentLength = utf8.encode(text).length;
+      request.response.write(text);
       await request.response.close();
     });
     final port = await freePort();
@@ -423,9 +538,13 @@ void main() {
     DateTime Function()? clock,
     Duration? refreshInterval,
     SystemProxySession? systemProxy,
+    // Most of these tests describe a change of servers by a restart; a test of
+    // the core's own failover asks for it.
+    bool coreFailover = false,
   }) {
     final created = DesktopProxy(
       corePath: corePath,
+      coreFailover: coreFailover,
       domainPath: domainPath,
       catalogIO: storage,
       replyTimeout: replyTimeout,
@@ -483,7 +602,8 @@ void main() {
         final process = await (stub == null
             ? startCore(path)
             : Process.start(python, [stub!], environment: coreEnvironment));
-        final methods = coreMethods;
+        final methods = coreMethods, paths = pathCores;
+        if (paths != null) return lastProcess = PathProcess(process, paths);
         return lastProcess = methods == null
             ? process
             : RecordedProcess(
@@ -511,10 +631,13 @@ void main() {
     storedCatalog = null;
     savedDocuments = null;
     coreMethods = null;
+    pathCores = null;
     storageRevision = 0;
     rejectNextCommit = false;
     commitGate = null;
     commitEntered = null;
+    journalGate = null;
+    journalEntered = null;
     stub = null;
     launchGate = null;
     launchEntered = null;
@@ -863,9 +986,28 @@ rules:
   );
 
   test('export refuses a catalog that restore would reject', () async {
-    await backend.control.importClientProfiles(
-      content: profile.replaceFirst('#Fixture', '#${'n' * 1025}'),
-    );
+    await backend.control.importClientProfiles(content: profile);
+    // The importer keeps 256 characters of a name now; an older version
+    // stored a longer one, which restore refuses.
+    final committed = catalogMap(storedCatalog!['committed']);
+    final source = catalogList(committed['subscriptions']).single;
+    final node = catalogList(source['nodes']).single;
+    storedCatalog = {
+      ...storedCatalog!,
+      'committed': {
+        ...committed,
+        'subscriptions': [
+          {
+            ...source,
+            'nodes': [
+              {...node, 'name': 'n' * 1025},
+            ],
+          },
+        ],
+      },
+    };
+    await backend.dispose();
+    backend = createBackend();
     await expectLater(
       backend.control.exportCatalogBackup('synthetic backup password'),
       throwsA(
@@ -5770,6 +5912,9 @@ if tunnel: note('closed')
         (await backend.control.tunnelSettings()).socksPort,
       );
       peers.add(client);
+      // The core resets it when the session ends before a reply (the
+      // restart, the disconnect): no test failure.
+      unawaited(client.done.catchError((Object _) => client));
       client.add([
         5,
         1,
@@ -5859,6 +6004,8 @@ if tunnel: note('closed')
         (await backend.control.tunnelSettings()).socksPort,
       );
       peers.add(client);
+      // The restart resets it: its session ends before a reply.
+      unawaited(client.done.catchError((Object _) => client));
       client.add([
         5,
         1,
@@ -5894,14 +6041,312 @@ if tunnel: note('closed')
     }
   });
 
-  // TSPU freezes an SNI after more than 3 near-simultaneous handshakes; count
-  // what one Connect opens to its server (all candidates share one here).
-  for (final lowestLatency in [false, true])
-    test('a connect handshakes with its server a bounded number of times '
-        '(lowest latency: $lowestLatency)', () async {
+  // Decision D1 across network changes (R10): the core reports its path
+  // generation, and only liveness failures measured on the path it runs on
+  // now count toward the restart. A dead server still restarts the tunnel.
+  group('a server that stopped while the core path changes', () {
+    late ServerSocket relay;
+    final peers = <Socket>{};
+    var reachable = false;
+    PathProcess? core;
+    var cores = 0, generation = 1000;
+    // Liveness probes started since the server stopped, and how many had
+    // started when the tunnel was started again.
+    var probes = 0;
+    int? probesBeforeRestart;
+    void Function(PathProcess)? probeStarted;
+    late CatalogMap first;
+
+    Future<CatalogMap> metrics(bool Function(CatalogMap) done) async {
+      for (var i = 0; i < 240; i++) {
+        final value = await backend.control.runtimeMetrics();
+        if (done(value)) return value;
+        await Future<void>.delayed(const Duration(milliseconds: 250));
+      }
+      return backend.control.runtimeMetrics();
+    }
+
+    setUp(() async {
+      reachable = false;
+      peers.clear();
+      core = null;
+      cores = probes = 0;
+      generation = 1000;
+      probesBeforeRestart = null;
+      probeStarted = null;
+      pathCores = (process, method) {
+        if (method == 'runXrayFromJson') {
+          if (cores++ > 0) probesBeforeRestart ??= probes;
+          core = process;
+        } else if (method == 'ping') {
+          probes++;
+          probeStarted?.call(process);
+        }
+      };
       await backend.dispose();
       backend = createBackend(
         automationProbeSeconds: 2,
+        // Longer than the restart takes after the second failure, so no
+        // probe of the dead tunnel starts meanwhile and the counts are exact.
+        livenessInterval: const Duration(seconds: 5),
+        livenessTargets: [
+          {
+            'id': 'fixture',
+            'url': 'http://127.0.0.1:${target.port}/fixture',
+            'expectedStatus': 200,
+            'expectedBody': body,
+          },
+        ],
+      );
+      relay = await ServerSocket.bind(InternetAddress.loopbackIPv4, 0);
+      relay.listen((client) async {
+        peers.add(client);
+        if (!reachable) return;
+        final server = await Socket.connect(
+          '127.0.0.1',
+          Uri.parse(profile).port,
+        );
+        peers.add(server);
+        unawaited(
+          client
+              .cast<List<int>>()
+              .pipe(server)
+              .catchError((Object _) => server),
+        );
+        unawaited(
+          server
+              .cast<List<int>>()
+              .pipe(client)
+              .catchError((Object _) => client),
+        );
+      });
+      final imported = await backend.control.importClientProfiles(
+        content: Uri.parse(profile).replace(port: relay.port).toString(),
+      );
+      await backend.control.selectNode(
+        imported.snapshot.subscriptions.single.nodes.single.id,
+      );
+      reachable = true;
+      expect(await backend.control.connect(), 'connected');
+      // The path the core starts on.
+      core!.reportPath(generation);
+      first = await metrics((m) => m['liveness'] == 'ok');
+      expect(first['liveness'], 'ok');
+      // The server stops while traffic still leaves, so liveness checks again.
+      reachable = false;
+      for (final peer in peers) peer.destroy();
+      probes = 0;
+      final client = await Socket.connect(
+        InternetAddress.loopbackIPv4,
+        (await backend.control.tunnelSettings()).socksPort,
+      );
+      peers.add(client);
+      // The restart resets it: its session ends before a reply.
+      unawaited(client.done.catchError((Object _) => client));
+      client.add([
+        5,
+        1,
+        0,
+        5,
+        1,
+        0,
+        1,
+        127,
+        0,
+        0,
+        1,
+        target.port >> 8,
+        target.port & 255,
+        ...List.filled(4096, 0x16),
+      ]);
+    });
+
+    tearDown(() async {
+      pathCores = null;
+      for (final peer in peers) peer.destroy();
+      await relay.close();
+    });
+
+    Future<void> expectRestart() async {
+      final restarted = await metrics(
+        (m) =>
+            m['connectedSince'] != null &&
+            m['connectedSince'] != first['connectedSince'],
+      );
+      expect(restarted['connectedSince'], isNot(first['connectedSince']));
+      expect(restarted['state'], 'connected');
+    }
+
+    test(
+      'a failure measured before the path changed does not count',
+      () async {
+        // The second check starts on the old path and ends after the core
+        // reported a new one: its failure says nothing about the new path.
+        probeStarted = (_) {
+          if (probes != 2) return;
+          Future<void>.delayed(
+            const Duration(milliseconds: 300),
+            () => core!.reportPath(++generation),
+          );
+        };
+        await expectRestart();
+        // The first failure was cleared by the change, the second dropped:
+        // two more on the new path restart the dead server's tunnel.
+        expect(probesBeforeRestart, 4);
+      },
+      timeout: const Timeout(Duration(seconds: 120)),
+    );
+
+    test(
+      'a path change while a failure waits for its confirmation clears it',
+      () async {
+        // The first failure counts; the path changes before the next check.
+        probeStarted = (probe) {
+          if (probes != 1) return;
+          unawaited(
+            probe.exitCode.then(
+              (_) => Future<void>.delayed(
+                const Duration(milliseconds: 500),
+                () => core!.reportPath(++generation),
+              ),
+            ),
+          );
+        };
+        await expectRestart();
+        // Two failures on the new path, not one on each side of the change.
+        expect(probesBeforeRestart, 3);
+      },
+      timeout: const Timeout(Duration(seconds: 120)),
+    );
+
+    test(
+      'a path that holds still restarts a dead server after two failures',
+      () async {
+        await expectRestart();
+        expect(probesBeforeRestart, 2);
+      },
+      timeout: const Timeout(Duration(seconds: 120)),
+    );
+  });
+
+  // A health check begun on one path that ends after the core reported
+  // another says nothing about the new one: a pass is not the new path's
+  // verified result, and neither it nor a failure postpones the check the
+  // path change asked for at once.
+  for (final passes in [true, false])
+    test(
+      'a health check that ends on a newer path publishes nothing '
+      '(${passes ? 'pass' : 'invalid target'})',
+      () async {
+        await backend.dispose();
+        backend = createBackend(
+          automationProbeSeconds: 5,
+          livenessInterval: const Duration(minutes: 5),
+          livenessTargets: [
+            {
+              'id': 'fixture',
+              'url': 'http://127.0.0.1:${target.port}/fixture',
+              'expectedStatus': 200,
+              'expectedBody': body,
+            },
+          ],
+        );
+        PathProcess? core;
+        pathCores = (process, method) {
+          if (method == 'runXrayFromJson') core = process;
+        };
+        // The health target: each request waits for the test's answer, a
+        // pass or a status the check does not expect.
+        final health = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+        final answers = <Completer<bool>>[];
+        final requests = StreamController<Completer<bool>>();
+        final arrivals = StreamIterator(requests.stream);
+        health.listen((request) async {
+          final answer = Completer<bool>();
+          answers.add(answer);
+          requests.add(answer);
+          final ok = await answer.future;
+          request.response.persistentConnection = false;
+          request.response.statusCode = ok ? 200 : 404;
+          request.response.write(body);
+          await request.response.close();
+        });
+        try {
+          final imported = await backend.control.importClientProfiles(
+            content: profile,
+          );
+          final group = imported.snapshot.subscriptions.single;
+          final node = group.nodes.single.id;
+          await backend.control.selectNode(node);
+          await backend.control.configureAutomation(
+            AutomationConfiguration(
+              enabled: true,
+              policy: AutomationSelectionPolicy.fixed,
+              subscriptionId: group.id,
+              nodeIds: [node],
+              targets: [
+                AutomationTarget(
+                  id: 'health',
+                  url: 'http://127.0.0.1:${health.port}/health',
+                  expectedStatus: 200,
+                  expectedBody: body,
+                ),
+              ],
+            ),
+          );
+          expect(await backend.control.connect(), 'connected');
+          // The path the core starts on (A).
+          core!.reportPath(1000);
+          // The first check runs on A and waits for its answer.
+          expect(
+            await arrivals.moveNext().timeout(const Duration(seconds: 20)),
+            isTrue,
+          );
+          final first = arrivals.current;
+          // The core moves to B while that check runs; then it ends.
+          core!.reportPath(1001);
+          await Future<void>.delayed(const Duration(milliseconds: 300));
+          first.complete(passes);
+          // B is checked at once, not 30 s later.
+          final checked = await arrivals.moveNext().timeout(
+            const Duration(seconds: 8),
+            onTimeout: () => false,
+          );
+          // While B's check runs, nothing has verified B.
+          final status = await backend.control.automationStatus();
+          expect(
+            status['healthNodeID'],
+            isNull,
+            reason: 'a pass measured on A was published for B',
+          );
+          expect(
+            checked,
+            isTrue,
+            reason: 'the check B asked for at once was postponed',
+          );
+        } finally {
+          for (final answer in answers) {
+            if (!answer.isCompleted) answer.complete(true);
+          }
+          await backend.control.disconnect();
+          await health.close(force: true);
+          // A held value pauses the iterator; closing would wait for it.
+          await arrivals.cancel();
+          await requests.close();
+        }
+      },
+      timeout: const Timeout(Duration(seconds: 90)),
+    );
+
+  // Review 3, finding 43: a check begun on one path whose first target fails
+  // after the core reported another ends there, cancelled: it does not hold
+  // the checker for another target's timeout before the new path's check.
+  test(
+    'a health check whose target fails on a newer path tries no further target',
+    () async {
+      await backend.dispose();
+      backend = createBackend(
+        automationProbeSeconds: 5,
         livenessInterval: const Duration(minutes: 5),
         livenessTargets: [
           {
@@ -5912,87 +6357,320 @@ if tunnel: note('closed')
           },
         ],
       );
-      final clock = Stopwatch()..start();
-      final handshakes = <int>[];
-      final peers = <Socket>{};
-      final relays = [
-        for (var i = 0; i < 3; i++)
-          await ServerSocket.bind(InternetAddress.loopbackIPv4, 0),
-      ];
-      for (final relay in relays) {
-        relay.listen((client) async {
-          handshakes.add(clock.elapsedMilliseconds);
-          peers.add(client);
-          final server = await Socket.connect(
-            '127.0.0.1',
-            Uri.parse(profile).port,
+      PathProcess? core;
+      pathCores = (process, method) {
+        if (method == 'runXrayFromJson') core = process;
+      };
+      // The two health targets: each request waits for the test's answer, a
+      // pass or a status the check does not expect.
+      final health = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+      final answers = <Completer<bool>>[];
+      final requests =
+          StreamController<({String path, Completer<bool> answer})>();
+      final arrivals = StreamIterator(requests.stream);
+      health.listen((request) async {
+        final answer = Completer<bool>();
+        answers.add(answer);
+        requests.add((path: request.uri.path, answer: answer));
+        final ok = await answer.future;
+        request.response.persistentConnection = false;
+        request.response.statusCode = ok ? 200 : 404;
+        request.response.write(body);
+        await request.response.close();
+      });
+      // Two targets need two host names; an IPv4-mapped literal reaches the
+      // same IPv4 listener without a lookup.
+      AutomationTarget healthTarget(String name, String host) =>
+          AutomationTarget(
+            id: name,
+            url: 'http://$host:${health.port}/$name',
+            expectedStatus: 200,
+            expectedBody: body,
           );
-          peers.add(server);
-          unawaited(
-            client
-                .cast<List<int>>()
-                .pipe(server)
-                .catchError((Object _) => server),
-          );
-          unawaited(
-            server
-                .cast<List<int>>()
-                .pipe(client)
-                .catchError((Object _) => client),
-          );
-        });
-      }
       try {
         final imported = await backend.control.importClientProfiles(
-          content: [
-            for (final (i, relay) in relays.indexed)
-              Uri.parse(
-                profile,
-              ).replace(port: relay.port, fragment: 'Server $i').toString(),
-          ].join('\n'),
+          content: profile,
         );
         final group = imported.snapshot.subscriptions.single;
-        await backend.control.selectNode(group.nodes.first.id);
-        if (lowestLatency)
-          await backend.control.configureAutomation(
-            AutomationConfiguration(
-              enabled: true,
-              policy: AutomationSelectionPolicy.lowestLatency,
-              subscriptionId: group.id,
-              nodeIds: [for (final node in group.nodes) node.id],
-              targets: [
-                AutomationTarget(
-                  id: 'fixture',
-                  url: 'http://127.0.0.1:${target.port}/fixture',
-                  expectedStatus: 200,
-                  expectedBody: body,
-                ),
-              ],
-            ),
-          );
-        expect(await backend.control.connect(), 'connected');
-        for (var i = 0; i < 60; i++) {
-          if ((await backend.control.runtimeMetrics())['liveness'] != null)
-            break;
-          await Future<void>.delayed(const Duration(milliseconds: 250));
-        }
-        expect((await backend.control.runtimeMetrics())['liveness'], 'ok');
-        await Future<void>.delayed(const Duration(seconds: 1));
-        // The connection itself opens only when traffic passes; automation adds a
-        // health check and three sequential samples per candidate.
-        expect(
-          handshakes,
-          hasLength(lessThanOrEqualTo(lowestLatency ? 2 + 3 * 3 : 1)),
+        final node = group.nodes.single.id;
+        await backend.control.selectNode(node);
+        await backend.control.configureAutomation(
+          AutomationConfiguration(
+            enabled: true,
+            policy: AutomationSelectionPolicy.fixed,
+            subscriptionId: group.id,
+            nodeIds: [node],
+            targets: [
+              healthTarget('first', '127.0.0.1'),
+              healthTarget('second', '[::ffff:127.0.0.1]'),
+            ],
+          ),
         );
-        // TSPU counts handshakes under ~50 ms apart; never three in one window.
-        for (var i = 2; i < handshakes.length; i++)
-          expect(handshakes[i] - handshakes[i - 2], greaterThanOrEqualTo(50));
-        await backend.control.disconnect();
+        expect(await backend.control.connect(), 'connected');
+        // The path the core starts on (A).
+        core!.reportPath(1000);
+        // A's check asks its first target and waits for the answer.
+        expect(
+          await arrivals.moveNext().timeout(const Duration(seconds: 20)),
+          isTrue,
+        );
+        expect(arrivals.current.path, '/first');
+        final first = arrivals.current.answer;
+        // The core moves to B while that request runs; then it fails.
+        core!.reportPath(1001);
+        await Future<void>.delayed(const Duration(milliseconds: 300));
+        first.complete(false);
+        // The next request is B's check, at its first target.
+        expect(
+          await arrivals.moveNext().timeout(
+            const Duration(seconds: 8),
+            onTimeout: () => false,
+          ),
+          isTrue,
+          reason: 'no request followed the failed one',
+        );
+        expect(
+          arrivals.current.path,
+          '/first',
+          reason: "A's stale check went on to its second target",
+        );
+        // B's first request stays unanswered, so B asks nothing more: any
+        // request now would be A's second target.
+        expect(
+          await arrivals.moveNext().timeout(
+            const Duration(seconds: 1),
+            onTimeout: () => false,
+          ),
+          isFalse,
+          reason: "A's stale check asked its second target",
+        );
       } finally {
-        for (final peer in peers) peer.destroy();
-        for (final relay in relays) await relay.close();
+        for (final answer in answers) {
+          if (!answer.isCompleted) answer.complete(true);
+        }
+        await backend.control.disconnect();
+        await health.close(force: true);
+        // A held value pauses the iterator; closing would wait for it. Not
+        // awaited: an iterator that never listened leaves it pending.
+        await arrivals.cancel();
+        unawaited(requests.close());
       }
-    });
+    },
+    timeout: const Timeout(Duration(seconds: 90)),
+  );
+
+  // A failover whose failed check ran before a path change must not stop the
+  // core: the journal save yields before the restart, and the core may work
+  // on the new path.
+  test(
+    'failover that a path change overtook leaves the core running',
+    () async {
+      await backend.dispose();
+      final check = {
+        'id': 'fixture',
+        'url': 'http://127.0.0.1:${target.port}/fixture',
+        'expectedStatus': 200,
+        'expectedBody': body,
+      };
+      backend = createBackend(
+        automationProbeSeconds: 2,
+        automationRetrySeconds: 1,
+        livenessInterval: const Duration(minutes: 5),
+        livenessTargets: [check],
+      );
+      PathProcess? core;
+      var starts = 0;
+      pathCores = (process, method) {
+        if (method != 'runXrayFromJson') return;
+        core = process;
+        starts++;
+      };
+      // The primary accepts connections and passes nothing.
+      final relay = await ServerSocket.bind(InternetAddress.loopbackIPv4, 0);
+      final peers = <Socket>{};
+      relay.listen(peers.add);
+      // The journal gate this test holds, released on the way out at the latest.
+      Completer<void>? held;
+      try {
+        String server(int port, String name) =>
+            Uri.parse(profile).replace(port: port, fragment: name).toString();
+        final imported = await backend.control.importClientProfiles(
+          content: [server(relay.port, 'Primary'), profile].join('\n'),
+        );
+        final group = imported.snapshot.subscriptions.single;
+        String id(String name) =>
+            group.nodes.singleWhere((node) => node.name == name).id;
+        await backend.control.selectNode(id('Primary'));
+        await backend.control.configureAutomation(
+          AutomationConfiguration(
+            enabled: true,
+            policy: AutomationSelectionPolicy.orderedFallback,
+            subscriptionId: group.id,
+            nodeIds: [id('Primary'), id('Fixture')],
+            targets: [
+              AutomationTarget(
+                id: 'fixture',
+                url: check['url']! as String,
+                expectedStatus: 200,
+                expectedBody: body,
+              ),
+            ],
+          ),
+        );
+        expect(await backend.control.connect(), 'connected');
+        final primary = core!;
+        primary.reportPath(1000);
+        var exited = false;
+        unawaited(primary.exitCode.then((_) => exited = true));
+        // The failed checks start failover, whose journal marker waits.
+        savedDocuments = [];
+        final entered = journalEntered = Completer<void>();
+        final gate = held = journalGate = Completer<void>();
+        await entered.future.timeout(const Duration(seconds: 60));
+        final startsBefore = starts;
+        // Saved before it: the failed checks' episode.
+        final marker = savedDocuments!.length;
+        expect(savedDocuments!.last['pending'], isTrue);
+        // The core moves to a new path meanwhile; then the save completes.
+        primary.reportPath(1001);
+        await Future<void>.delayed(const Duration(milliseconds: 300));
+        gate.complete();
+        // The round ends with its next save: the rollback of the marker, or
+        // the commit of a switch.
+        bool ended() =>
+            savedDocuments!.skip(marker).any((saved) => saved['pending'] == null);
+        for (var i = 0; i < 300 && !ended(); i++) {
+          await Future<void>.delayed(const Duration(milliseconds: 100));
+        }
+        expect(ended(), isTrue, reason: 'the failover round did not end');
+        expect(starts - startsBefore, 0, reason: 'a core was started');
+        expect(exited, isFalse, reason: 'the running core was stopped');
+        expect(await backend.control.state(), 'connected');
+        expect(
+          catalogMap(storedCatalog!['committed'])['selectedNodeId'],
+          id('Primary'),
+        );
+      } finally {
+        journalGate = null;
+        if (held?.isCompleted == false) held!.complete();
+        await backend.control.disconnect();
+        await relay.close();
+        for (final peer in peers) {
+          peer.destroy();
+        }
+      }
+    },
+    timeout: const Timeout(Duration(seconds: 120)),
+  );
+
+  // TSPU freezes an SNI after more than 3 near-simultaneous handshakes; count
+  // what one Connect opens to its server (all candidates share one here).
+  for (final (lowestLatency, coreFailover) in [
+    (false, false),
+    (true, false),
+    // The core, given the backups, opens no connection of its own at a start.
+    (true, true),
+  ])
+    test(
+      'a connect handshakes with its server a bounded number of times '
+      '(lowest latency: $lowestLatency${coreFailover ? ', failover in the core' : ''})',
+      () async {
+        await backend.dispose();
+        backend = createBackend(
+          coreFailover: coreFailover,
+          automationProbeSeconds: 2,
+          livenessInterval: const Duration(minutes: 5),
+          livenessTargets: [
+            {
+              'id': 'fixture',
+              'url': 'http://127.0.0.1:${target.port}/fixture',
+              'expectedStatus': 200,
+              'expectedBody': body,
+            },
+          ],
+        );
+        final clock = Stopwatch()..start();
+        final handshakes = <int>[];
+        final peers = <Socket>{};
+        final relays = [
+          for (var i = 0; i < 3; i++)
+            await ServerSocket.bind(InternetAddress.loopbackIPv4, 0),
+        ];
+        for (final relay in relays) {
+          relay.listen((client) async {
+            handshakes.add(clock.elapsedMilliseconds);
+            peers.add(client);
+            final server = await Socket.connect(
+              '127.0.0.1',
+              Uri.parse(profile).port,
+            );
+            peers.add(server);
+            unawaited(
+              client
+                  .cast<List<int>>()
+                  .pipe(server)
+                  .catchError((Object _) => server),
+            );
+            unawaited(
+              server
+                  .cast<List<int>>()
+                  .pipe(client)
+                  .catchError((Object _) => client),
+            );
+          });
+        }
+        try {
+          final imported = await backend.control.importClientProfiles(
+            content: [
+              for (final (i, relay) in relays.indexed)
+                Uri.parse(
+                  profile,
+                ).replace(port: relay.port, fragment: 'Server $i').toString(),
+            ].join('\n'),
+          );
+          final group = imported.snapshot.subscriptions.single;
+          await backend.control.selectNode(group.nodes.first.id);
+          if (lowestLatency)
+            await backend.control.configureAutomation(
+              AutomationConfiguration(
+                enabled: true,
+                policy: AutomationSelectionPolicy.lowestLatency,
+                subscriptionId: group.id,
+                nodeIds: [for (final node in group.nodes) node.id],
+                targets: [
+                  AutomationTarget(
+                    id: 'fixture',
+                    url: 'http://127.0.0.1:${target.port}/fixture',
+                    expectedStatus: 200,
+                    expectedBody: body,
+                  ),
+                ],
+              ),
+            );
+          expect(await backend.control.connect(), 'connected');
+          for (var i = 0; i < 60; i++) {
+            if ((await backend.control.runtimeMetrics())['liveness'] != null)
+              break;
+            await Future<void>.delayed(const Duration(milliseconds: 250));
+          }
+          expect((await backend.control.runtimeMetrics())['liveness'], 'ok');
+          await Future<void>.delayed(const Duration(seconds: 1));
+          // The connection itself opens only when traffic passes; automation adds a
+          // health check and one connection carrying three samples per candidate.
+          expect(
+            handshakes,
+            hasLength(lessThanOrEqualTo(lowestLatency ? 2 + 3 : 1)),
+          );
+          // TSPU counts handshakes under ~50 ms apart; never three in one window.
+          for (var i = 2; i < handshakes.length; i++)
+            expect(handshakes[i] - handshakes[i - 2], greaterThanOrEqualTo(50));
+          await backend.control.disconnect();
+        } finally {
+          for (final peer in peers) peer.destroy();
+          for (final relay in relays) await relay.close();
+        }
+      },
+    );
 
   for (final (warmCache, across) in [
     (true, false),
@@ -6359,6 +7037,1310 @@ if tunnel: note('closed')
     },
     timeout: const Timeout(Duration(seconds: 90)),
   );
+
+  // Where the core holds the backups and moves by itself, the same round
+  // costs no start of a core, and the selection follows the core.
+  test(
+    'failover in the core passes the dead backups without starting again',
+    () async {
+      await backend.dispose();
+      final check = {
+        'id': 'fixture',
+        'url': 'http://127.0.0.1:${target.port}/fixture',
+        'expectedStatus': 200,
+        'expectedBody': body,
+      };
+      backend = createBackend(
+        coreFailover: true,
+        automationProbeSeconds: 2,
+        automationRetrySeconds: 1,
+        livenessInterval: const Duration(minutes: 5),
+        livenessTargets: [check],
+      );
+      // The primary accepts connections and passes nothing.
+      final relay = await ServerSocket.bind(InternetAddress.loopbackIPv4, 0);
+      final peers = <Socket>{};
+      relay.listen(peers.add);
+      try {
+        String server(int port, String name) =>
+            Uri.parse(profile).replace(port: port, fragment: name).toString();
+        // Nothing listens on ports 1 and 2.
+        final imported = await backend.control.importClientProfiles(
+          content: [
+            server(relay.port, 'Primary'),
+            server(1, 'Dead 1'),
+            server(2, 'Dead 2'),
+            profile,
+          ].join('\n'),
+        );
+        final group = imported.snapshot.subscriptions.single;
+        String id(String name) =>
+            group.nodes.singleWhere((node) => node.name == name).id;
+        const names = ['Primary', 'Dead 1', 'Dead 2', 'Fixture'];
+        await backend.control.selectNode(id('Primary'));
+        await backend.control.configureAutomation(
+          AutomationConfiguration(
+            enabled: true,
+            policy: AutomationSelectionPolicy.orderedFallback,
+            subscriptionId: group.id,
+            nodeIds: [for (final name in names) id(name)],
+            targets: [
+              AutomationTarget(
+                id: 'fixture',
+                url: check['url']! as String,
+                expectedStatus: 200,
+                expectedBody: body,
+              ),
+            ],
+          ),
+        );
+        expect(await backend.control.connect(), 'connected');
+        final since = (await backend.control
+            .runtimeMetrics())['connectedSince'];
+        expect(since, isNotNull);
+        // The core reports the server it uses a moment after its start.
+        for (var i = 0; i < 100; i++) {
+          if ((await backend.control.automationStatus())['core'] != null) break;
+          await Future<void>.delayed(const Duration(milliseconds: 100));
+        }
+        expect(catalogMap((await backend.control.automationStatus())['core']), {
+          'activeNodeID': id('Primary'),
+          'switches': 0,
+          'exhausted': false,
+          'members': [
+            {'nodeID': id('Primary'), 'state': 'active'},
+            for (final name in names.skip(1))
+              {'nodeID': id(name), 'state': 'standby'},
+          ],
+        });
+        coreMethods = [];
+        savedDocuments = [];
+        // The app's own check of the server is the traffic that waits for it.
+        for (var i = 0; i < 600; i++) {
+          if ((await backend.control.subscriptions()).selectedNodeId ==
+              id('Fixture'))
+            break;
+          await Future<void>.delayed(const Duration(milliseconds: 100));
+        }
+        expect(
+          (await backend.control.subscriptions()).selectedNodeId,
+          id('Fixture'),
+        );
+        final metrics = await backend.control.runtimeMetrics();
+        expect(metrics['state'], 'connected');
+        expect(metrics['connectedSince'], since);
+        // Each check of the app runs a core of its own; none starts a tunnel.
+        expect(
+          coreMethods!.where((method) => method == 'runXrayFromJson'),
+          isEmpty,
+          reason: 'the core that runs moved to the backup',
+        );
+        expect(
+          [for (final saved in savedDocuments!) saved['pending'] == true],
+          everyElement(isFalse),
+          reason: 'nothing starts, so no start is marked as under way',
+        );
+        expect(
+          catalogMap(storedCatalog!['committed'])['selectedNodeId'],
+          id('Fixture'),
+        );
+        final core = catalogMap(
+          (await backend.control.automationStatus())['core'],
+        );
+        expect(core['activeNodeID'], id('Fixture'));
+        expect(core['switches'], 1);
+        expect(core['exhausted'], false);
+        final members = [
+          for (final member in catalogList(core['members'])) catalogMap(member),
+        ];
+        expect(
+          [for (final member in members) member['state']],
+          ['failed', 'failed', 'failed', 'active'],
+        );
+        // The check the app gave up was the evidence. Without it the core
+        // would learn of the server half a minute later, from its own probe
+        // of a server nothing was heard from.
+        expect(members.first['reason'], 'silent');
+        await checkSocks(
+          (await backend.control.tunnelSettings()).socksPort,
+          target.port,
+        );
+      } finally {
+        await backend.control.disconnect();
+        await relay.close();
+        for (final peer in peers) {
+          peer.destroy();
+        }
+      }
+    },
+    timeout: const Timeout(Duration(seconds: 90)),
+  );
+
+  // The tunnel a core changes servers in runs on through what changes none of
+  // its servers. The helper here is a stand-in that says what it was asked and
+  // reports the server its "core" uses, as the test tells it to.
+  test(
+    'a tunnel whose core changes servers restarts only for another set of them',
+    () async {
+      await backend.dispose();
+      backend = createBackend(
+        coreFailover: true,
+        // The stand-in's listeners pass no traffic, and it never exits.
+        livenessTargets: const [],
+        helperExitGrace: const Duration(milliseconds: 500),
+      );
+      String server(int number, {String? host, int user = 0}) {
+        final link = Uri.parse(
+          profile.replaceFirst(
+            userID,
+            '00000000-0000-4000-8000-0000000001'
+            '${(user * 16 + number).toRadixString(16).padLeft(2, '0')}',
+          ),
+        );
+        return (host == null ? link : link.replace(host: host))
+            .replace(fragment: 'S$number')
+            .toString();
+      }
+
+      // The last server has an IPv6 address only, and is set to use it.
+      var changed = 0;
+      final feed = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+      addTearDown(() => feed.close(force: true));
+      feed.listen((request) async {
+        request.response.write(
+          [
+            profile,
+            server(1),
+            server(2),
+            server(3, user: changed),
+            for (var number = 4; number <= 10; number++) server(number),
+            server(11, host: '::1'),
+          ].join('\n'),
+        );
+        await request.response.close();
+      });
+      final added = await backend.control.addSubscription(
+        'http://127.0.0.1:${feed.port}/feed',
+      );
+      final group = added.snapshot.subscriptions.single.id;
+      final nodes = (await backend.control.refreshSubscription(
+        group,
+        challenge: added.warning!.challenge,
+      )).snapshot.subscriptions.single.nodes;
+      String id(String name) =>
+          nodes.singleWhere((node) => node.name == name).id;
+      final order = [
+        id('Fixture'),
+        for (var number = 1; number <= 10; number++) id('S$number'),
+      ];
+      await backend.control.selectNode(id('Fixture'));
+      // The selected server uses IPv4, as the settings say. A server with
+      // another IP preference stands behind it as the tunnel its own start
+      // compiles: under a rule set of its own.
+      final other = id('S11');
+      await backend.control.setNodeIPPreference(other, 'ipv6');
+      final settings = (await backend.control.tunnelSettings()).copyWith(
+        xrayTunEnabled: true,
+        blockWithoutVPN: true,
+        enforceRoutes: false,
+      );
+      await backend.control.updateTunnelSettings(settings);
+      Future<void> automate(List<String> ids) =>
+          backend.control.configureAutomation(
+            AutomationConfiguration(
+              enabled: true,
+              policy: AutomationSelectionPolicy.orderedFallback,
+              subscriptionId: group,
+              nodeIds: ids,
+              targets: [
+                AutomationTarget(
+                  id: 'fixture',
+                  url: 'http://127.0.0.1:${target.port}/fixture',
+                  expectedStatus: 200,
+                  expectedBody: body,
+                ),
+              ],
+            ),
+          );
+      await automate([order[0], other, ...order.skip(1)]);
+      final events = File.fromUri(temporary.uri.resolve('vpn-core-events'));
+      final move = File.fromUri(temporary.uri.resolve('vpn-core-move'));
+      await useStub('''
+import json, os, socket, subprocess, sys, threading, time
+listeners = []
+running = None
+members = []
+output = threading.Lock()
+def say(value):
+    with output: print(json.dumps(value), flush=True)
+def note(entry):
+    with open(${jsonEncode(events.path)}, 'a') as events: print(entry, file=events)
+# What a reload may not change: the request but its configuration, and the
+# configuration but its routing rules, those of its rule sets, and its
+# outbounds after the first.
+def frame(payload):
+    config = json.loads(payload['configJSON'])
+    rules = config.get('routing', {}).pop('rules', [])
+    for item in config.get('elarniRuleSets', {}).get('sets', []): item['routing'].pop('rules')
+    outbounds = config.pop('outbounds')
+    rest = {key: value for key, value in payload.items() if key not in ('configJSON', 'reuseSession')}
+    return json.dumps([rest, config, outbounds[0]], sort_keys=True), len(rules), len(outbounds)
+# The "core" moves to the member the test names, and says so.
+def watch():
+    seq = 0
+    while True:
+        time.sleep(0.02)
+        try:
+            with open(${jsonEncode(move.path)}) as file: active = int(file.read())
+            os.remove(${jsonEncode(move.path)})
+        except (OSError, ValueError):
+            continue
+        seq += 1
+        say({'event': 'failover', 'data': {'seq': seq, 'active': members[active], 'since': 1000 + seq,
+            'switches': seq - 1, 'checks': 0, 'transfers': 0, 'exhausted': False,
+            'members': [{'tag': tag, 'state': 'active' if index == active else 'standby'} for index, tag in enumerate(members)]}})
+threading.Thread(target=watch, daemon=True).start()
+for line in sys.stdin:
+    request = json.loads(line)
+    method = request['method']
+    if method == 'runVPN':
+        members = request['payload'].get('failover', {}).get('members', [])
+        sets = json.loads(request['payload']['configJSON']).get('elarniRuleSets', {}).get('sets', [])
+        note('runVPN with %d servers, %d of them under rules of their own' % (len(members), sum(len(item['members']) for item in sets)))
+        running = frame(request['payload'])
+        config = json.loads(request['payload']['configJSON'])
+        for inbound in config['inbounds']:
+            if inbound['protocol'] in ('socks', 'http'):
+                listener = socket.socket()
+                listener.bind(('127.0.0.1', inbound['port']))
+                listener.listen(32)
+                listeners.append(listener)
+        say({'success': True, 'data': {}})
+    elif method == 'reloadVPN':
+        asked = frame(request['payload'])
+        note('reloadVPN ' + ('same' if asked[0] == running[0] else 'other') + ' rules %+d outbounds %+d' % (asked[1] - running[1], asked[2] - running[2]))
+        running = asked
+        say({'success': True, 'data': {}})
+    elif method == 'stopVPN':
+        note('stopVPN hold' if request['payload'].get('hold') else method)
+        for listener in listeners: listener.close()
+        listeners.clear()
+        say({'success': True, 'data': {}})
+    else:
+        child = subprocess.Popen([${jsonEncode(corePath)}], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+        child.stdin.write(line)
+        child.stdin.flush()
+        with output: print(child.stdout.readline(), end='', flush=True)
+        child.stdin.close()
+        child.wait(timeout=10)
+        break
+''');
+      // The stand-in's core moves to its member [index]; the app follows.
+      Future<void> moved(int index, String name) async {
+        await move.writeAsString('$index');
+        for (var i = 0; i < 200; i++) {
+          final core = (await backend.control.automationStatus())['core'];
+          if (catalogMap(core ?? const {})['activeNodeID'] == id(name) &&
+              (await backend.control.subscriptions()).selectedNodeId ==
+                  id(name))
+            return;
+          await Future<void>.delayed(const Duration(milliseconds: 50));
+        }
+        fail('the app did not follow the core to $name');
+      }
+
+      Future<bool> verified(String name) async =>
+          (await backend.control.subscriptions()).subscriptions
+              .expand((source) => source.nodes)
+              .singleWhere((node) => node.id == id(name))
+              .lastSuccessCurrent;
+      try {
+        expect(await backend.control.connect(), 'connected');
+        // The server and the first eight of its backups: the one under
+        // another IP preference among them, where the user has it.
+        expect(await events.readAsLines(), [
+          'runVPN with 9 servers, 1 of them under rules of their own',
+        ]);
+        await moved(0, 'Fixture');
+        expect(
+          [
+            for (final member in catalogList(
+              catalogMap(
+                (await backend.control.automationStatus())['core'],
+              )['members'],
+            ))
+              member['nodeID'],
+          ],
+          [order[0], other, ...order.skip(1).take(7)],
+        );
+
+        // The core moves to a backup, and the selection follows it. A change
+        // of per-app routing then still reaches the tunnel as it runs: it is
+        // the tunnel of the server it started with, and is asked as that one.
+        await moved(2, 'S1');
+        expect(await verified('S1'), true);
+        await backend.control.updateTunnelSettings(
+          settings.copyWith(
+            perAppMode: 'bypass',
+            perAppProcesses: ['fixture.exe'],
+          ),
+        );
+        expect(await backend.control.state(), 'connected');
+        // The rules send the program direct: beside the outbound that carries
+        // the other programs' traffic, the direct one of the server under
+        // another IP preference, which its rule set names.
+        expect((await events.readAsLines()).skip(1), [
+          'reloadVPN same rules +3 outbounds +2',
+        ]);
+
+        // A refresh changes a backup. The tunnel keeps the one it has, and a
+        // move to it proves nothing of the new one.
+        changed = 1;
+        await backend.control.refreshSubscription(group);
+        expect((await events.readAsLines()).length, 2);
+        await moved(4, 'S3');
+        expect(await verified('S3'), false);
+
+        // The core has the first eight backups; the order of the others is
+        // not its business, and no reason to start again.
+        await automate([
+          order[0],
+          other,
+          ...order.skip(1).take(8),
+          order[10],
+          order[9],
+        ]);
+        expect(await backend.control.state(), 'connected');
+        expect((await events.readAsLines()).length, 2);
+        // Another order of the ones it has is.
+        await automate([
+          order[0],
+          other,
+          order[2],
+          order[1],
+          ...order.skip(3).take(6),
+          order[10],
+          order[9],
+        ]);
+        expect(await backend.control.state(), 'connected');
+        final restarted = (await events.readAsLines()).skip(2).toList();
+        expect(restarted, isNot(contains(startsWith('reloadVPN'))));
+        expect(restarted.last, startsWith('runVPN with '));
+      } finally {
+        await backend.control.disconnect();
+      }
+    },
+    timeout: const Timeout(Duration(seconds: 120)),
+  );
+
+  // A backup under another routing profile stands behind the server as the
+  // tunnel its own start would be: the core changes the rules and the DNS with
+  // the server (the config's "elarniRuleSets"), and each server is found by
+  // the hosts of its own tunnel.
+  test('failover in the core moves to a backup under another routing profile, '
+      'with its rules', () async {
+    await backend.dispose();
+    final check = {
+      'id': 'fixture',
+      'url': 'http://127.0.0.1:${target.port}/fixture',
+      'expectedStatus': 200,
+      'expectedBody': body,
+    };
+    backend = createBackend(
+      coreFailover: true,
+      automationProbeSeconds: 2,
+      automationRetrySeconds: 1,
+      livenessInterval: const Duration(minutes: 5),
+      livenessTargets: [check],
+    );
+    // The direct outbound then asks the tunnel's DNS, whose hosts name the
+    // sites of this test.
+    await backend.control.updateTunnelSettings(
+      (await backend.control.tunnelSettings()).copyWith(
+        profilePreferredIP: 'ipv4',
+      ),
+    );
+    // The two servers have one name, and each one's own profile says where
+    // it is: nothing answers at the first address, the fixture at the second.
+    String server(String name, int port, String address) => jsonEncode({
+      'remarks': name,
+      'dns': {
+        'hosts': {'domain:backup.test': address},
+      },
+      'outbounds': [
+        {
+          'tag': 'proxy',
+          'protocol': 'vless',
+          'settings': {
+            'vnext': [
+              {
+                'address': 'node.backup.test',
+                'port': port,
+                'users': [
+                  {'id': userID, 'encryption': 'none'},
+                ],
+              },
+            ],
+          },
+        },
+      ],
+    });
+    final feed = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+    addTearDown(() => feed.close(force: true));
+    feed.listen((request) async {
+      request.response.write(
+        server('Fixture', Uri.parse(profile).port, '127.0.0.1'),
+      );
+      await request.response.close();
+    });
+    final local = (await backend.control.importClientProfiles(
+      content: server('Primary', await freePort(), '127.0.0.2'),
+    )).snapshot.subscriptions.single;
+    final added = await backend.control.addSubscription(
+      'http://127.0.0.1:${feed.port}/feed',
+    );
+    final provider = added.snapshot.subscriptions
+        .singleWhere((source) => source.id != local.id)
+        .id;
+    final primary = local.nodes.single.id;
+    final fixture =
+        (await backend.control.refreshSubscription(
+              provider,
+              challenge: added.warning!.challenge,
+            )).snapshot.subscriptions
+            .singleWhere((source) => source.id == provider)
+            .nodes
+            .single
+            .id;
+    // Each profile sends one site direct, to the address its own hosts give
+    // it, and blocks the other profile's.
+    Future<String> route(
+      String name, {
+      required String direct,
+      required String blocked,
+    }) async => (await backend.control.importRouting(
+      jsonEncode({
+        'Name': name,
+        'RemoteDNSType': 'DoU',
+        'RemoteDNSIP': '1.1.1.1',
+        'DomesticDNSType': 'DoU',
+        'DomesticDNSIP': '8.8.8.8',
+        'DnsHosts': {direct: '127.0.0.1'},
+        'DirectSites': ['full:$direct'],
+        'BlockSites': ['full:$blocked'],
+      }),
+    )).profiles.singleWhere((profile) => profile.name == name).id;
+    await backend.control.assignRoutingProfile(
+      local.id,
+      await route('Primary route', direct: 'stays.test', blocked: 'moves.test'),
+    );
+    await backend.control.assignRoutingProfile(
+      provider,
+      await route('Backup route', direct: 'moves.test', blocked: 'stays.test'),
+    );
+    await backend.control.selectNode(primary);
+    await backend.control.configureAutomation(
+      AutomationConfiguration(
+        enabled: true,
+        policy: AutomationSelectionPolicy.orderedFallback,
+        subscriptionId: local.id,
+        nodeIds: [primary, fixture],
+        targets: [
+          AutomationTarget(
+            id: 'fixture',
+            url: check['url']! as String,
+            expectedStatus: 200,
+            expectedBody: body,
+          ),
+        ],
+      ),
+    );
+    try {
+      targetHosts.clear();
+      expect(await backend.control.connect(), 'connected');
+      final ports = await backend.control.tunnelSettings();
+      final since = (await backend.control.runtimeMetrics())['connectedSince'];
+      // On the server it started with, the tunnel runs under that server's
+      // profile.
+      await checkSocks(
+        ports.socksPort,
+        target.port,
+        host: 'stays.test',
+        targetDomain: 'stays.test',
+      );
+      for (var i = 0; i < 100; i++) {
+        if ((await backend.control.automationStatus())['core'] != null) break;
+        await Future<void>.delayed(const Duration(milliseconds: 100));
+      }
+      final held = (await backend.control.automationStatus())['core'];
+      expect(held, isNotNull, reason: 'the core holds no backup');
+      expect(
+        [
+          for (final member in catalogList(catalogMap(held)['members']))
+            member['nodeID'],
+        ],
+        [primary, fixture],
+      );
+      coreMethods = [];
+      for (var i = 0; i < 600; i++) {
+        if ((await backend.control.subscriptions()).selectedNodeId == fixture)
+          break;
+        await Future<void>.delayed(const Duration(milliseconds: 100));
+      }
+      expect((await backend.control.subscriptions()).selectedNodeId, fixture);
+      final metrics = await backend.control.runtimeMetrics();
+      expect(metrics['state'], 'connected');
+      expect(metrics['connectedSince'], since);
+      expect(
+        coreMethods!.where((method) => method == 'runXrayFromJson'),
+        isEmpty,
+        reason: 'the core that runs moved to the backup',
+      );
+      // The tunnel is under the backup's profile now: its rules send the
+      // site direct, and its hosts say where the site is.
+      await checkSocks(
+        ports.socksPort,
+        target.port,
+        host: 'moves.test',
+        targetDomain: 'moves.test',
+      );
+      // And blocks what the profile of the server it left sent direct.
+      await expectLater(
+        checkSocks(
+          ports.socksPort,
+          target.port,
+          host: 'stays.test',
+          targetDomain: 'stays.test',
+        ),
+        throwsA(anything),
+      );
+      expect(targetHosts['moves.test'], 1);
+      expect(
+        targetHosts['stays.test'],
+        1,
+        reason: 'only the request made before the move reached the site',
+      );
+    } finally {
+      await backend.control.disconnect();
+    }
+  }, timeout: const Timeout(Duration(seconds: 90)));
+
+  // The stand-in helper again: what the app asks of a tunnel whose core holds
+  // backups under another routing profile.
+  test(
+    'a tunnel holds the backups under another routing profile with their rule '
+    'set',
+    () async {
+      await backend.dispose();
+      backend = createBackend(
+        coreFailover: true,
+        // The stand-in's listeners pass no traffic, and it never exits.
+        livenessTargets: const [],
+        helperExitGrace: const Duration(milliseconds: 500),
+      );
+      final assets = '${coreEnvironment['LOCALAPPDATA']}/Elarni/assets';
+      final events = File.fromUri(temporary.uri.resolve('rule-set-events'));
+      final move = File.fromUri(temporary.uri.resolve('rule-set-move'));
+      await useStub('''
+import json, os, socket, subprocess, sys, threading, time, uuid
+listeners = []
+running = None
+members = []
+output = threading.Lock()
+def say(value):
+    with output: print(json.dumps(value), flush=True)
+def note(entry):
+    with open(${jsonEncode(events.path)}, 'a') as events: print(json.dumps(entry), file=events)
+# What a reload may not change: the request but its configuration, and the
+# configuration but its routing rules, those of its rule sets, and its
+# outbounds after the first.
+def frame(payload):
+    config = json.loads(payload['configJSON'])
+    config.get('routing', {}).pop('rules', None)
+    sets = config.get('elarniRuleSets', {}).get('sets', [])
+    told = [[len(item['members']), len(item['routing'].pop('rules'))] for item in sets]
+    outbounds = config.pop('outbounds')
+    rest = {key: value for key, value in payload.items() if key not in ('configJSON', 'reuseSession')}
+    return json.dumps([rest, config, outbounds[0]], sort_keys=True), told
+# The "core" moves to the member the test names, and says so.
+def watch():
+    seq = 0
+    while True:
+        time.sleep(0.02)
+        try:
+            with open(${jsonEncode(move.path)}) as file: active = int(file.read())
+            os.remove(${jsonEncode(move.path)})
+        except (OSError, ValueError):
+            continue
+        seq += 1
+        say({'event': 'failover', 'data': {'seq': seq, 'active': members[active], 'since': 1000 + seq,
+            'switches': seq - 1, 'checks': 0, 'transfers': 0, 'exhausted': False,
+            'members': [{'tag': tag, 'state': 'active' if index == active else 'standby'} for index, tag in enumerate(members)]}})
+threading.Thread(target=watch, daemon=True).start()
+for line in sys.stdin:
+    request = json.loads(line)
+    method = request['method']
+    if method == 'runVPN':
+        members = request['payload'].get('failover', {}).get('members', [])
+        running = frame(request['payload'])
+        note({'method': method, 'servers': len(members), 'sets': running[1], 'assets': request['payload'].get('assetRevision')})
+        config = json.loads(request['payload']['configJSON'])
+        for inbound in config['inbounds']:
+            if inbound['protocol'] in ('socks', 'http'):
+                listener = socket.socket()
+                listener.bind(('127.0.0.1', inbound['port']))
+                listener.listen(32)
+                listeners.append(listener)
+        say({'success': True, 'data': {}})
+    elif method == 'reloadVPN':
+        asked = frame(request['payload'])
+        note({'method': method, 'same': asked[0] == running[0], 'sets': asked[1], 'assets': request['payload'].get('assetRevision')})
+        running = asked
+        say({'success': True, 'data': {}})
+    elif method == 'stopVPN':
+        for listener in listeners: listener.close()
+        listeners.clear()
+        say({'success': True, 'data': {}})
+    elif method == 'prepareRoutingAssets':
+        # Each profile gets files of its own; the core runs only a profile whose directory exists.
+        revision = uuid.uuid4().hex + uuid.uuid4().hex
+        os.makedirs(os.path.join(${jsonEncode(assets)}, revision))
+        say({'success': True, 'data': {'assetRevision': revision, 'geofileStatus': 'ready', 'reductionStatus': 'ready', 'geofiles': []}})
+        break
+    else:
+        child = subprocess.Popen([${jsonEncode(corePath)}], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+        child.stdin.write(line)
+        child.stdin.flush()
+        with output: print(child.stdout.readline(), end='', flush=True)
+        child.stdin.close()
+        child.wait(timeout=10)
+        break
+''');
+      String server(int number) => Uri.parse(
+        profile.replaceFirst(
+          userID,
+          '00000000-0000-4000-8000-0000000001'
+          '${number.toRadixString(16).padLeft(2, '0')}',
+        ),
+      ).replace(fragment: 'S$number').toString();
+      final feed = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+      addTearDown(() => feed.close(force: true));
+      feed.listen((request) async {
+        request.response.write([server(1), server(2)].join('\n'));
+        await request.response.close();
+      });
+      await prepare();
+      final local =
+          (await backend.control.subscriptions()).subscriptions.single;
+      final added = await backend.control.addSubscription(
+        'http://127.0.0.1:${feed.port}/feed',
+      );
+      final provider = added.snapshot.subscriptions
+          .singleWhere((source) => source.id != local.id)
+          .id;
+      final nodes = [
+        ...local.nodes,
+        ...(await backend.control.refreshSubscription(
+              provider,
+              challenge: added.warning!.challenge,
+            )).snapshot.subscriptions
+            .singleWhere((source) => source.id == provider)
+            .nodes,
+      ];
+      String id(String name) =>
+          nodes.singleWhere((node) => node.name == name).id;
+      // Two profiles with other rules, each over geofiles of its own links.
+      CatalogMap profileOf(String name, String site) => {
+        'Name': name,
+        'RemoteDNSType': 'DoU',
+        'RemoteDNSIP': '1.1.1.1',
+        'DomesticDNSType': 'DoU',
+        'DomesticDNSIP': '8.8.8.8',
+        'DirectSites': ['full:$site'],
+        'Geositeurl': 'https://fixture.invalid/$name/geosite.dat',
+        'UseChunkFiles': 'true',
+      };
+      Future<String> route(String name, String site) async =>
+          (await backend.control.importRouting(
+            jsonEncode(profileOf(name, site)),
+          )).profiles.singleWhere((profile) => profile.name == name).id;
+      final first = await route('first', 'one.example');
+      final second = await route('second', 'two.example');
+      await backend.control.assignRoutingProfile(local.id, first);
+      await backend.control.assignRoutingProfile(provider, second);
+      Object? files(String route) => catalogList(
+        catalogMap(storedCatalog!['committed'])['profiles'],
+      ).singleWhere((profile) => profile['id'] == route)['assetRevision'];
+      expect(files(first), isNotNull);
+      expect(files(second), isNot(files(first)));
+      final settings = (await backend.control.tunnelSettings()).copyWith(
+        xrayTunEnabled: true,
+        blockWithoutVPN: true,
+        enforceRoutes: false,
+      );
+      await backend.control.updateTunnelSettings(settings);
+      await backend.control.configureAutomation(
+        AutomationConfiguration(
+          enabled: true,
+          policy: AutomationSelectionPolicy.orderedFallback,
+          subscriptionId: local.id,
+          nodeIds: [id('Fixture'), id('S1'), id('S2')],
+          targets: [
+            AutomationTarget(
+              id: 'fixture',
+              url: 'http://127.0.0.1:${target.port}/fixture',
+              expectedStatus: 200,
+              expectedBody: body,
+            ),
+          ],
+        ),
+      );
+      Future<List<CatalogMap>> told() async => [
+        for (final line in await events.readAsLines())
+          catalogMap(jsonDecode(line)),
+      ];
+      // The rule sets a request had: the servers and the rules of each.
+      List<Object?> sets(CatalogMap entry) => entry['sets']! as List;
+      // The stand-in's core moves to its member [index]; the app follows.
+      Future<void> moved(int index, String name) async {
+        await move.writeAsString('$index');
+        for (var i = 0; i < 200; i++) {
+          final core = (await backend.control.automationStatus())['core'];
+          if (catalogMap(core ?? const {})['activeNodeID'] == id(name) &&
+              (await backend.control.subscriptions()).selectedNodeId ==
+                  id(name))
+            return;
+          await Future<void>.delayed(const Duration(milliseconds: 50));
+        }
+        fail('the app did not follow the core to $name');
+      }
+
+      try {
+        expect(await backend.control.connect(), 'connected');
+        // The server, and both backups behind it under one rule set: the
+        // rules of their own profile. The core has the first profile's files.
+        var asked = await told();
+        expect(asked, hasLength(1));
+        expect(asked.single['method'], 'runVPN');
+        expect(asked.single['servers'], 3);
+        expect(asked.single['assets'], files(first));
+        final rules = (sets(asked.single).single! as List)[1] as int;
+        expect(sets(asked.single), [
+          [2, rules],
+        ]);
+        await moved(0, 'Fixture');
+
+        // A change of per-app routing reaches the tunnel as it runs, in the
+        // rules of its rule set too.
+        await backend.control.updateTunnelSettings(
+          settings.copyWith(
+            perAppMode: 'bypass',
+            perAppProcesses: ['fixture.exe'],
+          ),
+        );
+        expect(await backend.control.state(), 'connected');
+        asked = await told();
+        expect(asked, hasLength(2));
+        expect(asked.last['method'], 'reloadVPN');
+        expect(asked.last['same'], true);
+        final grown = (sets(asked.last).single! as List)[1] as int;
+        expect(grown, greaterThan(rules));
+        expect(sets(asked.last), [
+          [2, grown],
+        ]);
+
+        // The core moves to a backup, and the selection follows it to a
+        // server under the other profile. The tunnel is still the one that
+        // was started, with the files it holds: a change of per-app routing
+        // is asked of it as that tunnel.
+        await moved(1, 'S1');
+        await backend.control.updateTunnelSettings(
+          settings.copyWith(
+            perAppMode: 'bypass',
+            perAppProcesses: ['fixture.exe', 'other.exe'],
+          ),
+        );
+        expect(await backend.control.state(), 'connected');
+        asked = await told();
+        expect(asked, hasLength(3));
+        expect(asked.last['method'], 'reloadVPN');
+        expect(asked.last['same'], true);
+        expect(asked.last['assets'], files(first));
+
+        // The user gives the first profile other rules. The selected server
+        // is not under it, but the core holds one that is, with the rules as
+        // they were: the tunnel starts again, from the selected server, with
+        // the first one behind it under a rule set.
+        await backend.control.updateRoutingProfile(
+          first,
+          jsonEncode(profileOf('first', 'changed.example')),
+        );
+        expect(await backend.control.state(), 'connected');
+        asked = await told();
+        expect(asked.length, greaterThan(3));
+        expect(asked.skip(3).map((entry) => entry['method']), ['runVPN']);
+        expect(asked.last['servers'], 3);
+        expect(asked.last['assets'], files(second));
+        expect((sets(asked.last).single! as List)[0], 1);
+      } finally {
+        await backend.control.disconnect();
+      }
+    },
+    timeout: const Timeout(Duration(seconds: 120)),
+  );
+
+  // The core of a server reads the geofiles of that server's profile for the
+  // rules of the backups it holds too, so a profile's files keep the codes of
+  // the other profiles over the same links.
+  test('a profile\'s geofiles keep the codes of the other profiles over the '
+      'same links', () async {
+    final requests = File.fromUri(temporary.uri.resolve('shared-codes'));
+    await useStub('''
+import json, sys, uuid
+request = json.loads(sys.stdin.readline())
+if request['method'] == 'prepareRoutingAssets':
+    with open(${jsonEncode(requests.path)}, 'a') as log: print(json.dumps(request['payload']), file=log)
+    print(json.dumps({'success': True, 'data': {'assetRevision': uuid.uuid4().hex + uuid.uuid4().hex, 'geofileStatus': 'ready', 'reductionStatus': 'ready', 'geofiles': []}}), flush=True)
+else:
+    print(json.dumps({'success': False, 'error': 'unexpected'}), flush=True)
+''');
+    Future<String> route(
+      String name,
+      String link, {
+      List<String> proxy = const [],
+      List<String> direct = const [],
+      List<String> block = const [],
+      List<String> directIPs = const [],
+    }) async => (await backend.control.importRouting(
+      jsonEncode({
+        'Name': name,
+        'RemoteDNSType': 'DoU',
+        'RemoteDNSIP': '1.1.1.1',
+        'DomesticDNSType': 'DoU',
+        'DomesticDNSIP': '8.8.8.8',
+        'ProxySites': proxy,
+        'DirectSites': direct,
+        'BlockSites': block,
+        'DirectIp': directIPs,
+        'Geoipurl': 'https://fixture.invalid/$link/geoip.dat',
+        'Geositeurl': 'https://fixture.invalid/$link/geosite.dat',
+        'UseChunkFiles': 'true',
+      }),
+    )).profiles.singleWhere((profile) => profile.name == name).id;
+    // What the last preparation of the profile that needs [code] asked for.
+    void asked(String code, List<String> needed, List<String> skipped) {
+      final request = [
+        for (final line in requests.readAsLinesSync())
+          catalogMap(jsonDecode(line)),
+      ].lastWhere((request) => (request['selectors']! as List).contains(code));
+      expect(request['selectors'], needed, reason: 'needed with $code');
+      expect(request['optional'], skipped, reason: 'kept with $code');
+    }
+
+    await route(
+      'one',
+      'shared',
+      proxy: ['geosite:one'],
+      direct: ['geosite:mine'],
+    );
+    asked('geosite:one', ['geosite:one'], ['geosite:mine']);
+    final second = await route(
+      'two',
+      'shared',
+      proxy: ['geosite:two'],
+      block: ['geosite:theirs'],
+      directIPs: ['!geoip:ru'],
+    );
+    await route('three', 'other', proxy: ['geosite:three']);
+    // The codes of the other profile over the same links stay in the files.
+    // None of them is needed here, not the one the other profile's rule
+    // negates either, which that profile's own files may not lack: the
+    // profile that needs a code the files lack says so at its own preparation.
+    asked(
+      'geosite:one',
+      ['geosite:one'],
+      ['geoip:ru', 'geosite:mine', 'geosite:theirs', 'geosite:two'],
+    );
+    asked(
+      'geosite:two',
+      ['geosite:two'],
+      ['geoip:!ru', 'geosite:mine', 'geosite:one', 'geosite:theirs'],
+    );
+    asked('geosite:three', ['geosite:three'], []);
+    // A profile that is off runs no server.
+    await backend.control.setRoutingProfileEnabled(second, false);
+    asked('geosite:one', ['geosite:one'], ['geosite:mine']);
+  });
+
+  // A backup whose dns.hosts matcher fails (for instance, a missing geosite
+  // list) must be isolated and dropped rather than aborting primary startup,
+  // and profileHostMappings must receive the selected routing asset revision.
+  test('backup DNS matcher failure isolates only the backup and passes '
+      'selected asset revision', () async {
+    await backend.dispose();
+    backend = createBackend(coreFailover: true);
+    final requests = File.fromUri(temporary.uri.resolve('host-map-requests'));
+    final started = File.fromUri(temporary.uri.resolve('host-map-started'));
+    const assetRev =
+        '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef';
+    final settings = (await backend.control.tunnelSettings()).copyWith(
+      xrayTunEnabled: false,
+      useDNSFromJSON: true,
+    );
+    await backend.control.updateTunnelSettings(settings);
+    const userID = '00000000-0000-4000-8000-000000000001';
+    final primaryProfile = jsonEncode({
+      'remarks': 'Primary',
+      'dns': {
+        'hosts': {'primary.elarni.test': '127.0.0.1'},
+      },
+      'outbounds': [
+        {
+          'tag': 'proxy',
+          'protocol': 'vless',
+          'streamSettings': {'network': 'tcp', 'security': 'none'},
+          'settings': {
+            'vnext': [
+              {
+                'address': '127.0.0.1',
+                'port': 443,
+                'users': [
+                  {'id': userID, 'encryption': 'none'},
+                ],
+              },
+            ],
+          },
+        },
+      ],
+    });
+    final badBackupProfile = jsonEncode({
+      'remarks': 'BadBackup',
+      'dns': {
+        'hosts': {'geosite:missing': '127.0.0.9'},
+        'servers': ['9.9.9.9'],
+      },
+      'outbounds': [
+        {
+          'tag': 'proxy',
+          'protocol': 'vless',
+          'streamSettings': {'network': 'tcp', 'security': 'none'},
+          'settings': {
+            'vnext': [
+              {
+                'address': 'bad-backup.elarni.test',
+                'port': 444,
+                'users': [
+                  {'id': userID, 'encryption': 'none'},
+                ],
+              },
+            ],
+          },
+        },
+      ],
+    });
+    final goodBackupProfile = jsonEncode({
+      'remarks': 'GoodBackup',
+      'outbounds': [
+        {
+          'tag': 'proxy',
+          'protocol': 'vless',
+          'streamSettings': {'network': 'tcp', 'security': 'none'},
+          'settings': {
+            'vnext': [
+              {
+                'address': '127.0.0.2',
+                'port': 445,
+                'users': [
+                  {'id': userID, 'encryption': 'none'},
+                ],
+              },
+            ],
+          },
+        },
+      ],
+    });
+    final sub = (await backend.control.importClientProfiles(
+      content: jsonEncode([
+        jsonDecode(primaryProfile),
+        jsonDecode(badBackupProfile),
+        jsonDecode(goodBackupProfile),
+      ]),
+    )).snapshot.subscriptions.single;
+    String nodeId(String name) =>
+        sub.nodes.singleWhere((n) => n.name == name).id;
+    final primaryId = nodeId('Primary');
+    final badBackupId = nodeId('BadBackup');
+    final goodBackupId = nodeId('GoodBackup');
+    await useStub('''
+import json, socket, sys
+listeners = []
+for line in sys.stdin:
+    request = json.loads(line)
+    method = request['method']
+    payload = request.get('payload', {})
+    if method == 'prepareRoutingAssets':
+        print(json.dumps({'success': True, 'data': {
+            'assetRevision': ${jsonEncode(assetRev)},
+            'geofileStatus': 'ready',
+            'reductionStatus': 'ready',
+            'geofiles': [{'name': 'geosite', 'originalSha256': 'sha-v1'}],
+        }}), flush=True)
+    elif method == 'profileHostMappings':
+        with open(${jsonEncode(requests.path)}, 'a') as log:
+            print(json.dumps(payload), file=log)
+        if 'geosite:missing' in payload.get('configJSON', ''):
+            print(json.dumps({'success': False, 'error': 'invalid_profile'}), flush=True)
+        else:
+            print(json.dumps({'success': True, 'data': {
+                'primary.elarni.test': {'addresses': ['127.0.0.1']},
+            }}), flush=True)
+    elif method == 'runXrayFromJson':
+        config = json.loads(payload['configJSON'])
+        with open(${jsonEncode(started.path)}, 'w') as out:
+            json.dump(payload, out)
+        for inbound in config['inbounds']:
+            if inbound['protocol'] in ('socks', 'http'):
+                listener = socket.socket()
+                listener.bind(('127.0.0.1', inbound['port']))
+                listener.listen(32)
+                listeners.append(listener)
+        print(json.dumps({'success': True, 'data': {}}), flush=True)
+        continue
+    elif method == 'getXrayState':
+        print(json.dumps({'success': True, 'data': {'running': bool(listeners)}}), flush=True)
+    elif method == 'stopXray':
+        for listener in listeners: listener.close()
+        listeners.clear()
+        print(json.dumps({'success': True, 'data': {}}), flush=True)
+    else:
+        print(json.dumps({'success': True, 'data': {}}), flush=True)
+    break
+''');
+    final routing = await backend.control.importRouting(
+      jsonEncode({
+        'Name': 'Primary Route',
+        'RemoteDNSType': 'DoU',
+        'RemoteDNSIP': '1.1.1.1',
+        'DomesticDNSType': 'DoU',
+        'DomesticDNSIP': '8.8.8.8',
+        'DirectSites': ['full:example.com'],
+        'Geositeurl': 'https://fixture.invalid/geosite.dat',
+        'UseChunkFiles': 'true',
+      }),
+    );
+    final routeId = routing.profiles.single.id;
+    await backend.control.assignRoutingProfile(sub.id, routeId);
+    await backend.control.selectNode(primaryId);
+    await backend.control.configureAutomation(
+      AutomationConfiguration(
+        enabled: true,
+        policy: AutomationSelectionPolicy.orderedFallback,
+        subscriptionId: sub.id,
+        nodeIds: [primaryId, badBackupId, goodBackupId],
+        targets: const [
+          AutomationTarget(
+            id: 'probe',
+            url: 'http://127.0.0.1:9/',
+            expectedStatus: 204,
+            expectedBody: '',
+          ),
+        ],
+      ),
+    );
+    await backend.control.connect();
+    expect(await backend.control.state(), 'connected');
+    final mapRequests = [
+      for (final line in await requests.readAsLines())
+        catalogMap(jsonDecode(line)),
+    ];
+    expect(mapRequests, isNotEmpty);
+    for (final req in mapRequests) {
+      expect(req['assetRevision'], assetRev);
+    }
+    expect(
+      mapRequests.any(
+        (req) => (req['configJSON'] as String).contains('geosite:missing'),
+      ),
+      isTrue,
+    );
+    final runPayload = catalogMap(jsonDecode(await started.readAsString()));
+    final failoverMembers =
+        ((runPayload['failover'] as Map)['members'] as List).cast<String>();
+    // Primary + GoodBackup remain; BadBackup was isolated and turned into blackhole.
+    expect(failoverMembers, hasLength(2));
+    final runConfig = catalogMap(jsonDecode(runPayload['configJSON']! as String));
+    final outbounds = catalogList(runConfig['outbounds']);
+    expect(
+      outbounds.where((o) => o['protocol'] == 'blackhole'),
+      isNotEmpty,
+    );
+    await backend.control.disconnect();
+  });
+
+  // Re-review P1 #7: During a kill-switch-preserving restart, _rememberAddresses
+  // must skip backup endpoints whose DNS host-mapping section failed so it never
+  // sends an unmapped system DNS lookup for a hostname that should be aliased or blocked.
+  test('restart pre-resolution skips failed backup DNS sections', () async {
+    await backend.dispose();
+    backend = createBackend(coreFailover: true);
+    final lookups = File.fromUri(temporary.uri.resolve('remember-lookups'));
+    const userID = '00000000-0000-4000-8000-000000000001';
+    final primaryProfile = jsonEncode({
+      'remarks': 'Primary',
+      'outbounds': [
+        {
+          'tag': 'proxy',
+          'protocol': 'vless',
+          'streamSettings': {'network': 'tcp', 'security': 'none'},
+          'settings': {
+            'vnext': [
+              {
+                'address': '127.0.0.1',
+                'port': 443,
+                'users': [
+                  {'id': userID, 'encryption': 'none'},
+                ],
+              },
+            ],
+          },
+        },
+      ],
+    });
+    final badBackupProfile = jsonEncode({
+      'remarks': 'BadBackup',
+      'dns': {
+        'hosts': {'geosite:missing': '127.0.0.9'},
+        'servers': ['9.9.9.9'],
+      },
+      'outbounds': [
+        {
+          'tag': 'proxy',
+          'protocol': 'vless',
+          'streamSettings': {'network': 'tcp', 'security': 'none'},
+          'settings': {
+            'vnext': [
+              {
+                'address': 'never-lookup-failed-backup.elarni.test',
+                'port': 444,
+                'users': [
+                  {'id': userID, 'encryption': 'none'},
+                ],
+              },
+            ],
+          },
+        },
+      ],
+    });
+    final goodBackupProfile = jsonEncode({
+      'remarks': 'GoodBackup',
+      'outbounds': [
+        {
+          'tag': 'proxy',
+          'protocol': 'vless',
+          'streamSettings': {'network': 'tcp', 'security': 'none'},
+          'settings': {
+            'vnext': [
+              {
+                'address': 'good-backup.elarni.test',
+                'port': 445,
+                'users': [
+                  {'id': userID, 'encryption': 'none'},
+                ],
+              },
+            ],
+          },
+        },
+      ],
+    });
+    final sub = (await backend.control.importClientProfiles(
+      content: jsonEncode([
+        jsonDecode(primaryProfile),
+        jsonDecode(badBackupProfile),
+        jsonDecode(goodBackupProfile),
+      ]),
+    )).snapshot.subscriptions.single;
+    String nodeId(String name) =>
+        sub.nodes.singleWhere((n) => n.name == name).id;
+    final primaryId = nodeId('Primary');
+    final badBackupId = nodeId('BadBackup');
+    final goodBackupId = nodeId('GoodBackup');
+    await useStub('''
+import json, socket, sys
+listeners = []
+for line in sys.stdin:
+    request = json.loads(line)
+    method = request['method']
+    payload = request.get('payload', {})
+    if method == 'profileHostMappings':
+        if 'geosite:missing' in payload.get('configJSON', ''):
+            print(json.dumps({'success': False, 'error': 'invalid_profile'}), flush=True)
+        else:
+            print(json.dumps({'success': True, 'data': {}}), flush=True)
+        break
+    elif method == 'lookupHost':
+        with open(${jsonEncode(lookups.path)}, 'a') as log:
+            print(payload.get('host', ''), file=log)
+        print(json.dumps({'success': True, 'data': {'addresses': ['127.0.0.1']}}), flush=True)
+        break
+    elif method == 'validateConfig':
+        print(json.dumps({'success': True, 'data': {'valid': True}}), flush=True)
+        break
+    elif method == 'runVPN':
+        config = json.loads(payload['configJSON'])
+        for inbound in config['inbounds']:
+            if inbound['protocol'] in ('socks', 'http'):
+                listener = socket.socket()
+                listener.bind(('127.0.0.1', inbound['port']))
+                listener.listen(32)
+                listeners.append(listener)
+        print(json.dumps({'success': True, 'data': {}}), flush=True)
+        continue
+    elif method == 'stopVPN':
+        for listener in listeners: listener.close()
+        listeners.clear()
+        print(json.dumps({'success': True, 'data': {}}), flush=True)
+        continue
+    else:
+        print(json.dumps({'success': True, 'data': {}}), flush=True)
+        break
+''');
+    await backend.control.selectNode(primaryId);
+    final settings = (await backend.control.tunnelSettings()).copyWith(
+      xrayTunEnabled: true,
+      blockWithoutVPN: true,
+      enforceRoutes: false,
+      useDNSFromJSON: true,
+    );
+    await backend.control.updateTunnelSettings(settings);
+    await backend.control.configureAutomation(
+      AutomationConfiguration(
+        enabled: true,
+        policy: AutomationSelectionPolicy.orderedFallback,
+        subscriptionId: sub.id,
+        nodeIds: [primaryId, badBackupId, goodBackupId],
+        targets: const [
+          AutomationTarget(
+            id: 'probe',
+            url: 'http://127.0.0.1:9/',
+            expectedStatus: 204,
+            expectedBody: '',
+          ),
+        ],
+      ),
+    );
+    await backend.control.connect();
+    expect(await backend.control.state(), 'connected');
+    // Trigger a kill-switch-preserving restart (e.g. toggling sniffing) so
+    // _rememberAddresses runs while connected.
+    await backend.control.updateTunnelSettings(
+      settings.copyWith(sniffingEnabled: !settings.sniffingEnabled),
+    );
+    expect(await backend.control.state(), 'connected');
+    final asked = lookups.existsSync() ? await lookups.readAsLines() : const [];
+    expect(asked, contains('good-backup.elarni.test'));
+    expect(asked, isNot(contains('never-lookup-failed-backup.elarni.test')));
+    await backend.control.disconnect();
+  });
 
   // When every backup fails, the round ends where it began: the primary is
   // selected, saved and running again, started once rather than per backup.
@@ -7584,6 +9566,346 @@ if tunnel: note('closed')
     },
   );
 
+  // Review #2 (N-7): a server the feed pairs with one the user hid is checked
+  // by the compiler like the rest. With every server refused the refresh
+  // fails, and the feed published last stays.
+  test('a refused server paired with a hidden one fails the refresh', () async {
+    const other = '00000000-0000-4000-8000-000000000002';
+    CatalogMap server(String name, String user, {bool refused = false}) => {
+      'remarks': name,
+      'outbounds': [
+        {
+          'tag': 'proxy',
+          'protocol': 'vless',
+          'settings': {
+            'vnext': [
+              {
+                'address': '127.0.0.1',
+                'port': Uri.parse(profile).port,
+                'users': [
+                  {'id': user, 'encryption': 'none'},
+                ],
+              },
+            ],
+          },
+        },
+        // Two outbounds with one tag: the importer reads each, the compiler
+        // refuses the pair.
+        if (refused) {'tag': 'proxy', 'protocol': 'freedom'},
+      ],
+    };
+    var served = jsonEncode([server('A', userID), server('B', other)]);
+    final feed = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+    feed.listen((request) async {
+      request.response.write(served);
+      await request.response.close();
+    });
+    try {
+      final added = await backend.control.addSubscription(
+        'http://127.0.0.1:${feed.port}/hidden',
+      );
+      final id = added.snapshot.subscriptions.single.id;
+      final nodes = (await backend.control.refreshSubscription(
+        id,
+        challenge: added.warning!.challenge,
+      )).snapshot.subscriptions.single.nodes;
+      expect([for (final node in nodes) node.name], ['A', 'B']);
+      await backend.control.selectNode(nodes.last.id);
+      await backend.control.deleteNode(nodes.first.id);
+      served = jsonEncode([server('A', userID, refused: true)]);
+      await expectLater(
+        backend.control.refreshSubscription(id),
+        throwsA(
+          isA<PlatformException>().having(
+            (e) => e.code,
+            'code',
+            'unsupported_profile',
+          ),
+        ),
+      );
+      final kept = await backend.control.subscriptions();
+      expect(kept.selectedNodeId, nodes.last.id);
+      expect(
+        [for (final node in kept.subscriptions.single.nodes) node.name],
+        ['B'],
+      );
+      expect(kept.subscriptions.single.status, 'refresh_failed');
+      final stored = catalogList(
+        catalogMap(storedCatalog!['committed'])['subscriptions'],
+      ).single;
+      expect(stored['refreshError'], 'unsupported_profile');
+      final hidden = catalogList(stored['hiddenNodes']).single;
+      expect(hidden['id'], nodes.first.id);
+      expect(
+        catalogList(catalogMap(hidden['config'])['outbounds']),
+        hasLength(1),
+      );
+    } finally {
+      await feed.close(force: true);
+    }
+  });
+
+  // D-9f (review #5): a feed that compiled but whose publication failed (here
+  // its save) leaves the old catalog, and the failure is recorded on the
+  // subscription like any other, so its retry schedule outlives a relaunch.
+  test('a refresh whose publication fails is recorded on it', () async {
+    var served = profile;
+    final feed = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+    feed.listen((request) async {
+      request.response.write(served);
+      await request.response.close();
+    });
+    try {
+      final added = await backend.control.addSubscription(
+        'http://127.0.0.1:${feed.port}/published',
+      );
+      final id = added.snapshot.subscriptions.single.id;
+      await backend.control.refreshSubscription(
+        id,
+        challenge: added.warning!.challenge,
+      );
+      served = profile.replaceFirst('#Fixture', '#Renamed');
+      rejectNextCommit = true;
+      await expectLater(
+        backend.control.refreshSubscription(id),
+        throwsA(
+          isA<PlatformException>().having(
+            (e) => e.code,
+            'code',
+            'storage_unavailable',
+          ),
+        ),
+      );
+      final stored = catalogList(
+        catalogMap(storedCatalog!['committed'])['subscriptions'],
+      ).single;
+      expect(stored['refreshError'], 'storage_unavailable');
+      expect(stored['status'], 'failed');
+      expect(stored['nextRefreshAt'], isA<num>());
+      expect(catalogList(stored['nodes']).single['name'], 'Fixture');
+      // The next refresh publishes and clears it.
+      await backend.control.refreshSubscription(id);
+      final published = catalogList(
+        catalogMap(storedCatalog!['committed'])['subscriptions'],
+      ).single;
+      expect(published['refreshError'], isNull);
+      expect(catalogList(published['nodes']).single['name'], 'Renamed');
+    } finally {
+      await feed.close(force: true);
+    }
+  });
+
+  // D-5 (review #4): a refresh that removes the selected server and leaves
+  // none to take its place ends the connection intent with its publication,
+  // so a later selection connects nothing the user did not ask for.
+  test(
+    'a refresh that leaves no server to select ends the connection intent',
+    () async {
+      // A server never connected to, and the fixture.
+      final hiddenServer =
+          'vless://$userID@127.0.0.1:1?encryption=none&security=none&type=tcp#A';
+      var served = '$hiddenServer\n${profile.replaceFirst('#Fixture', '#B')}';
+      final feed = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+      feed.listen((request) async {
+        request.response.write(served);
+        await request.response.close();
+      });
+      try {
+        final added = await backend.control.addSubscription(
+          'http://127.0.0.1:${feed.port}/intent',
+        );
+        final id = added.snapshot.subscriptions.single.id;
+        final nodes = (await backend.control.refreshSubscription(
+          id,
+          challenge: added.warning!.challenge,
+        )).snapshot.subscriptions.single.nodes;
+        expect([for (final node in nodes) node.name], ['A', 'B']);
+        await backend.control.selectNode(nodes.last.id);
+        await backend.control.deleteNode(nodes.first.id);
+        expect(await backend.control.connect(), 'connected');
+        expect(
+          catalogMap(storedCatalog!['committed'])['connectionIntent'],
+          true,
+        );
+        // Only the server the user hid is left.
+        served = hiddenServer;
+        final refreshed = await backend.control.refreshSubscription(id);
+        expect(refreshed.snapshot.selectedNodeId, isNull);
+        expect(refreshed.snapshot.subscriptions.single.nodes, isEmpty);
+        expect(await backend.control.state(), 'disconnected');
+        expect(
+          catalogMap(storedCatalog!['committed'])['connectionIntent'],
+          false,
+        );
+        // A relaunch has nothing to return to either.
+        await backend.dispose();
+        backend = createBackend();
+        expect(await backend.control.state(), 'disconnected');
+        expect(
+          catalogMap(storedCatalog!['committed'])['connectionIntent'],
+          false,
+        );
+      } finally {
+        await feed.close(force: true);
+      }
+    },
+  );
+
+  // Review #15: an approval finishes what the refresh that warned was. The
+  // add's approval selects its first server (D-6); a refresh of a restored
+  // subscription, which has no last success, selects nothing once approved.
+  test('an approval finishes the refresh that asked for it', () async {
+    final feed = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+    feed.listen((request) async {
+      request.response.write(profile);
+      await request.response.close();
+    });
+    try {
+      final added = await backend.control.addSubscription(
+        'http://127.0.0.1:${feed.port}/approval',
+      );
+      final id = added.snapshot.subscriptions.single.id;
+      final approved = await backend.control.refreshSubscription(
+        id,
+        challenge: added.warning!.challenge,
+      );
+      expect(
+        approved.snapshot.selectedNodeId,
+        approved.snapshot.subscriptions.single.nodes.single.id,
+      );
+      // As a restore leaves it: nothing selected, no approval, no success.
+      await backend.dispose();
+      final committed = catalogMap(storedCatalog!['committed']);
+      storedCatalog = {
+        ...storedCatalog!,
+        'committed': {
+          ...committed,
+          'selectedNodeId': null,
+          'subscriptions': [
+            for (final source in catalogList(committed['subscriptions']))
+              {
+                ...source,
+                'approvedChain': <Object?>[],
+                'status': 'needsApproval',
+              }..remove('lastSuccessfulFetch'),
+          ],
+        },
+      };
+      backend = createBackend();
+      final warned = await backend.control.refreshSubscription(id);
+      expect(warned.warning, isNotNull);
+      final refreshed = await backend.control.refreshSubscription(
+        id,
+        challenge: warned.warning!.challenge,
+      );
+      expect(refreshed.snapshot.subscriptions.single.nodes, hasLength(1));
+      expect(refreshed.snapshot.selectedNodeId, isNull);
+    } finally {
+      await feed.close(force: true);
+    }
+  });
+
+  // D-6 (review #16): pasting a server into a catalog with nothing selected
+  // is the user's import: it selects the server, ready to connect.
+  test('a pasted server is selected when nothing is', () async {
+    final imported = await backend.control.importClientProfiles(
+      content: profile,
+    );
+    final node = imported.snapshot.subscriptions.single.nodes.single;
+    expect(imported.snapshot.selectedNodeId, node.id);
+    expect(await backend.control.state(), 'prepared');
+    // A selection stays.
+    final more = await backend.control.importClientProfiles(
+      content:
+          'vless://$userID@127.0.0.1:1?encryption=none&security=none&type=tcp#Other',
+    );
+    expect(more.snapshot.subscriptions.single.nodes, hasLength(2));
+    expect(more.snapshot.selectedNodeId, node.id);
+  });
+
+  // Review #18: the shared merge tells a request this app built wrong
+  // (status 1: a hidden server repeating a shown one's ID) from a feed whose
+  // every server was refused (status 7); only the latter is the provider's.
+  test('the shared merge tells an invalid request from refused servers', () {
+    final library = ElarniDomainFfi.openLibrary(domainPath);
+    addTearDown(library.dispose);
+    final failures = <Object>[];
+    final catalog = DesktopCatalog(
+      DesktopCatalog.empty(),
+      (method, _) async => throw StateError(method),
+      (operation, payload) {
+        try {
+          return library.request({
+            'schemaVersion': 1,
+            'operation': operation,
+            'payload': payload,
+          });
+        } on Object catch (error) {
+          failures.add(error);
+          // As the backend reads a failed request (DesktopProxy._requestWith).
+          throw desktopError(domainFailureCode(operation, error));
+        }
+      },
+    );
+    CatalogMap server(String name, String user) => {
+      'format': 'xrayProfile',
+      'name': name,
+      'config': {
+        'outbounds': [
+          {
+            'protocol': 'vless',
+            'settings': {
+              'vnext': [
+                {
+                  'address': '127.0.0.1',
+                  'port': 1,
+                  'users': [
+                    {'id': user, 'encryption': 'none'},
+                  ],
+                },
+              ],
+            },
+          },
+        ],
+      },
+    };
+    Matcher fails(String code) =>
+        throwsA(isA<PlatformException>().having((e) => e.code, 'code', code));
+    final shown = {...server('A', userID), 'id': 'same'};
+    final hidden = {
+      ...server('B', '00000000-0000-4000-8000-000000000002'),
+      'id': 'same',
+    };
+    expect(
+      () => catalog.mergeNodes(
+        {
+          'profiles': [server('A', userID)],
+        },
+        [shown, hidden],
+        hidden: {'same'},
+      ),
+      fails('invalid_profile'),
+    );
+    expect(
+      failures.last,
+      isA<ElarniDomainFailure>().having((e) => e.status, 'status', 1),
+    );
+    expect(
+      () => catalog.mergeNodes(
+        {
+          'profiles': [server('A', userID)],
+        },
+        [shown],
+        refused: {0},
+      ),
+      fails('unsupported_profile'),
+    );
+    expect(
+      failures.last,
+      isA<ElarniDomainFailure>().having((e) => e.status, 'status', 7),
+    );
+  });
+
   // A pasted list is as lenient as a download: a server the compiler refuses
   // is left out and counted, and the servers already there stay.
   test('a local import leaves out a server the compiler refuses', () async {
@@ -8131,7 +10453,11 @@ if tunnel: note('closed')
           'payload': payload,
         }),
       );
-      expect(await catalog.refresh(catalog.addSource(url)), isNull);
+      // As the user adds it: the import selects its first server (D-6).
+      expect(
+        await catalog.refresh(catalog.addSource(url), explicitImport: true),
+        isNull,
+      );
       return catalog;
     }
 
@@ -8218,6 +10544,69 @@ if tunnel: note('closed')
         await feed.close(force: true);
       }
     });
+  });
+
+  // D-4: the details ask a subscription's account page live and store
+  // nothing. Approvals name exact URLs, so a provider on this device whose
+  // feed the user approved needs its own approval for the page: the details
+  // show nothing rather than ask (the page itself is tested in
+  // Vendor/libXray/share).
+  test('a subscription\'s account page is asked live', () async {
+    final feed = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+    final queries = <String>[];
+    var serveAccountPage = false;
+    feed.listen((request) async {
+      queries.add(request.uri.query);
+      if (serveAccountPage && request.uri.queryParameters['format'] == 'info') {
+        request.response.write(
+          jsonEncode({
+            'sId': 'fixture',
+            'enabled': true,
+            'isOnline': true,
+            'uploadByte': 512,
+            'downloadByte': 1024,
+            'totalByte': 4096,
+          }),
+        );
+      } else {
+        request.response.write('socks://127.0.0.1:1080#First\n');
+      }
+      await request.response.close();
+    });
+    try {
+      var result = await backend.control.addSubscription(
+        'http://127.0.0.1:${feed.port}/sub/fixture-token?lang=en',
+      );
+      final id = result.snapshot.subscriptions.single.id;
+      for (var attempt = 0; result.warning != null && attempt < 4; attempt++) {
+        result = await backend.control.refreshSubscription(
+          id,
+          challenge: result.warning!.challenge,
+        );
+      }
+      expect(result.snapshot.subscriptions.single.nodes, hasLength(1));
+      final before = jsonEncode(storedCatalog);
+      final refreshes = queries.length;
+      // Same-origin approval covers ?format=info; a plain feed answer maps to null without altering the catalog.
+      expect(await backend.control.subscriptionAccountInfo(id), isNull);
+      expect(queries, hasLength(refreshes + 1));
+      expect(queries.last, 'lang=en&format=info');
+      expect(jsonEncode(storedCatalog), before);
+      // When the same approved origin serves a 3x-ui account page, live details are returned without storing status.
+      serveAccountPage = true;
+      final info = await backend.control.subscriptionAccountInfo(id);
+      expect(info?['enabled'], isTrue);
+      expect(info?['online'], isTrue);
+      expect(queries, hasLength(refreshes + 2));
+      expect(jsonEncode(storedCatalog), before);
+      // A subscription that is not there is refused.
+      await expectLater(
+        backend.control.subscriptionAccountInfo('missing'),
+        throwsA(isA<PlatformException>()),
+      );
+    } finally {
+      await feed.close(force: true);
+    }
   });
 
   test('a renamed server keeps its name and a deleted one is gone', () async {
@@ -9467,6 +11856,11 @@ else:
           'Banner-Button-Url',
           'https://provider.example/banner?token=synthetic',
         );
+        // A support page that routes by fragment opens as it is (D-9c).
+        request.response.headers.set(
+          'Support-Url',
+          'https://provider.example/#/support',
+        );
         request.response.headers.set('Banner-Bg-Color', '#102030');
         request.response.headers.set('Banner-Button-Color', 'red');
         request.response.headers.set(
@@ -9518,6 +11912,8 @@ else:
         expect(group.metadata.toString(), isNot(contains('token=synthetic')));
         await backend.control.openProviderLink(id, 'banner');
         expect(openedURL, 'https://provider.example/banner?token=synthetic');
+        await backend.control.openProviderLink(id, 'support');
+        expect(openedURL, 'https://provider.example/#/support');
         final nodeID = group.nodes.single.id;
         await backend.control.selectNode(nodeID);
         await backend.control.connect();

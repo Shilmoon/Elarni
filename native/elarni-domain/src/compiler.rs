@@ -964,6 +964,12 @@ pub(crate) fn compile_owned_config(
         socks_settings["accounts"] = accounts.clone();
         http_settings["accounts"] = accounts;
     }
+    // Only the Apple packet bridge asks for this: it sends every destination of an app socket through
+    // one UDP association, and the core keeps such an association as one socket with one public port,
+    // as its TUN does. Other SOCKS clients (proxy-only mode) keep the stock UDP handling.
+    if runtime.udp_socket_flows {
+        socks_settings["udpSocketFlows"] = json!(true);
+    }
     let socks_inbound = json!({
             "tag": "elarni-socks",
             "listen": listen,
@@ -1693,7 +1699,7 @@ fn target_strategy(preferred_ip: PreferredIp) -> &'static str {
 
 // Xray refuses to load a geodata reference without its file, code or an attribute after '@',
 // and a dotless rule with a dot (common/geodata/rule_parser.go); a negation may stand on either side.
-fn unreadable_geodata(target: &str) -> bool {
+pub(crate) fn unreadable_geodata(target: &str) -> bool {
     let target = target.trim_start_matches('!');
     if let Some(substring) = target.strip_prefix("dotless:") {
         return substring.contains('.');

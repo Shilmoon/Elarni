@@ -17,7 +17,7 @@ import tempfile
 ROOT = Path(__file__).resolve().parent.parent
 TOOLS = 'https://dl.google.com/android/repository/commandlinetools-linux-15859902_latest.zip'
 TOOLS_SHA256 = '4e4c464f145a7512b57d088ac6c278c03c9eea610886b35a5e0804e74eedf583'
-PACKAGES = ['platforms;android-37.0', 'build-tools;36.0.0', 'platform-tools', 'ndk;28.2.13676358']
+PACKAGES = ['platforms;android-37.1', 'build-tools;36.0.0', 'platform-tools', 'ndk;28.2.13676358']
 MOBILE = 'v0.0.0-20260709172247-6129f5bee9d5'  # golang.org/x/mobile in Vendor/libXray/go.mod
 # x86_64 twins of the Mac's arm64 AVDs (medium_phone, 4 cores) and their RAM. With 2 GB the API 36 16 KB-page guest's
 # low-memory killer took the foreground app under test right after boot.

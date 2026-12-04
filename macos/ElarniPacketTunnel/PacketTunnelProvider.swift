@@ -7,7 +7,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
   private let secretStore: KeychainSecretStore = SystemKeychainSecretStore()
   private let xray: XrayCore = NativeXrayCore()
   private let bridge: PacketBridge = NativePacketBridge()
-  private let lifecycle = ProviderLifecycleCoordinator()
+  private let lifecycle: ProviderLifecycleCoordinator
   private let runtime = ProviderLifecycleRuntime()
   private let switchCancellation = ProviderSwitchCancellation()
   private let backendLock = NSLock()
@@ -19,37 +19,33 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
   private var activePlanDigest: Data?
   private let instanceID = UUID().uuidString
   private var sleeping = false
-  private var bridgeFailure: ProviderLifecycleGeneration?
+  private var sleepClock = ProviderSleepClock()
   // The monitor's latest verdict, for the generation it watched.
   private var liveness: (generation: UInt64, state: String?)?
   // The monitor's transfer checks, for the generation it watched: whether they stalled twice in a row,
   // and whether the last one that answered passed.
   private var transferStalled: (generation: UInt64, confirmed: Bool, passed: Bool)?
 #if os(iOS)
-  private var alertArmedAt = -Double.infinity
+  private let alerts: ProviderAlertPublisher
 #endif
-  // Pooled outbound connections stay on a path that is gone after a handoff, and the app
-  // may not be running to notice; the extension tells the core or restarts it itself.
+  // Outbound connections stay on a path that is gone after a handoff, and the app may not be
+  // running to notice; the extension tells the core (see ProviderPathCheck).
   private let pathMonitor = NWPathMonitor()
   private var pathMonitorStarted = false
-  private var latestPath: (signature: String, satisfied: Bool)?
-  // The path the core last opened its connections on, and whether the primary path left it since.
-  private var corePath: String?
-  private var pathMoved = false
+  private var pathTracker = ProviderPathTracker()
   // The core failed its liveness checks; the next path check restarts it on the same path.
   private var coreStalled = false
   // Stall restarts since a check last passed; each one doubles the failed checks the next needs.
   private var stallRestarts = 0
   private var pathSettle: Task<Void, Never>?
-  // A handoff often flaps for a few seconds; restart once it has held.
-  private static let pathSettleTime = Duration.seconds(6)
-  // Checks after a restart that could not run or failed before the core stopped; reset when the core moves.
-  private var pathRetries = 0
   // The path restart in flight, and the one a user switch made give way.
   private var pathRestart: ProviderLifecycleGeneration?
   private var pathRestartYielded: ProviderLifecycleGeneration?
   // The switch past its point of no return: the old core's monitor is paused and the core stops next.
   private var switchCommitted: ProviderLifecycleGeneration?
+  // Counts the switches that stopped the core. A path restart keeps the plan, its digest and the lifecycle
+  // generation, so only this tells a core from the one that ran before it (adopt).
+  private var coreStops: UInt64 = 0
 #if DEBUG
   private let debugFaults = ProviderDebugFaults(save: ProviderDebugFaults.save)
   private var debugSaveStop: (ProviderDebugFaults.StopReceipt) throws -> Void = ProviderDebugFaults.saveStop
@@ -60,6 +56,25 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
     let build = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? ""
     return build.isEmpty ? short : "\(short)+\(build)"
   }()
+
+  override init() {
+    let lifecycle = ProviderLifecycleCoordinator()
+    self.lifecycle = lifecycle
+#if os(iOS)
+    self.alerts = ProviderAlertPublisher(
+      lifecycle: lifecycle,
+      refreshSeconds: IOSConnectionAlerts.refreshSeconds,
+      actions: .init(
+        connected: { IOSConnectionAlerts.connected() },
+        arm: { IOSConnectionAlerts.arm() },
+        disarm: { IOSConnectionAlerts.disarm() },
+        failed: { IOSConnectionAlerts.failed() },
+        stopped: { IOSConnectionAlerts.stopped($0) }
+      )
+    )
+#endif
+    super.init()
+  }
 
   override func startTunnel(
     options: [String: NSObject]?,
@@ -109,8 +124,9 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
     if reason == .userInitiated { IOSOnDemandRestart.userStopped(); IOSConnectionAlerts.userStopped() }
     // Alert after cleanup has joined the monitor, so a late refresh cannot re-arm it.
     let cause = Self.unexpectedStopCause(reason)
+    let stoppedGeneration = lifecycle.state.generation.map(ProviderLifecycleGeneration.init(rawValue:))
     let completion = {
-      if let cause { IOSConnectionAlerts.stopped(cause) } else { IOSConnectionAlerts.disarm() }
+      self.alerts.stopped(stoppedGeneration, cause: cause)
       DiagnosticLog.stop()
       completionHandler()
     }
@@ -211,14 +227,18 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
       }
       guard messageData.count <= 96 * 1024,
             let request = try? JSONDecoder().decode(ProviderSwitchRequest.self, from: messageData),
-            request.schemaVersion == 1, ["switch", "refreshPath"].contains(request.operation),
+            request.schemaVersion == 1, ["switch", "refreshPath", "adopt"].contains(request.operation),
             let plan = try? request.envelope.validatedPlan() else {
         completionHandler?(Self.switchResponse("rejected"))
         return
       }
+      if request.operation == "adopt" {
+        adopt(plan, digest: request.envelope.digest, completionHandler: completionHandler)
+        return
+      }
       let id = request.operationID ?? UUID()
-      let failedGeneration = backendLock.withLock { bridgeFailure }
-      guard failedGeneration == nil || failedGeneration?.rawValue != lifecycle.state.generation else {
+      // A lost packet bridge is not replaced in place: only a new start of the tunnel recovers it.
+      guard !lifecycle.currentBridgeLost else {
         completionHandler?(Self.switchResponse("quarantined"))
         return
       }
@@ -242,11 +262,16 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
         }
       }
 #endif
-      guard let generation = lifecycle.beginSwitch(requiringRunning: debugGeneration != nil) else {
+      let admission = lifecycle.beginSwitch(requiringRunning: debugGeneration != nil)
+      guard case let .admitted(generation) = admission else {
 #if DEBUG
         if let debugGeneration { debugFaults.finish("cancelled", generation: debugGeneration, requestID: id) }
 #endif
         switchCancellation.finish(id)
+        if admission == .bridgeLost || admission == .quarantined {
+          completionHandler?(Self.switchResponse("quarantined"))
+          return
+        }
         // A path restart in flight gives way, or, past its commit, finishes first: this switch
         // restarts the core on the new path too.
         if debugGeneration == nil, let pending = backendLock.withLock({ () -> (restart: ProviderLifecycleGeneration, committed: Bool)? in
@@ -262,7 +287,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
           }
           return
         }
-        completionHandler?(Self.switchResponse(lifecycle.state.label == "quarantinedFailClosed" ? "quarantined" : "rejected"))
+        completionHandler?(Self.switchResponse("rejected"))
         return
       }
       let launched = runtime.launchStartup(generation: generation) { [weak self] in
@@ -276,14 +301,21 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
           onDeadline: { self.switchCancellation.cancel(id) }, cancelled: { self.switchCancellation.isCancelled(id) })
         if code == "switched" { self.backendLock.withLock { self.activePlanDigest = request.envelope.digest } }
 #if os(iOS)
-        if ["protectedFailure", "quarantinedFailClosed"].contains(self.lifecycle.state.label) { IOSConnectionAlerts.failed() }
-        else if code == "switched" { IOSConnectionAlerts.connected() }
+        let current = self.lifecycle.state
+        if current == .protectedFailure(generation) || current == .quarantinedFailClosed(generation) {
+          self.alerts.failed(generation)
+        } else if code == "switched" {
+          self.alerts.connected(generation, now: ProcessInfo.processInfo.systemUptime)
+        }
 #endif
 #if DEBUG
         if request.debugFault != nil { self.debugFaults.finish(code, generation: generation.rawValue, requestID: id) }
 #endif
         self.runtime.startupFinished(generation)
         self.switchCancellation.finish(id)
+        self.backendLock.withLock {
+          if self.pathTracker.moved || self.coreStalled { self.schedulePathCheck() }
+        }
         completionHandler?(Self.switchResponse(code, digest: request.envelope.digest))
       }
       if !launched {
@@ -292,6 +324,9 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
 #endif
         lifecycle.finishSwitch(generation, restored: true)
         switchCancellation.finish(id)
+        backendLock.withLock {
+          if pathTracker.moved || coreStalled { schedulePathCheck() }
+        }
         completionHandler?(Self.switchResponse("rejected"))
       }
       return
@@ -306,21 +341,28 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
       }
       let backend = currentBackend
       let counters = backend == .xrayTun ? await xray.metrics() : bridge.counters
-      let (checked, transferStalled, transferPassed) = backendLock.withLock {
+      let (checked, ownStalled, transferPassed) = backendLock.withLock {
         let transfer = self.transferStalled.flatMap { $0.generation == lifecycleState.generation ? $0 : nil }
         return (self.liveness.flatMap { $0.generation == lifecycleState.generation ? $0.state : nil },
                 transfer?.confirmed ?? false, transfer?.passed ?? false)
       }
+      // The core's own selector, when it has other servers to move to: its transfer checks stand in for
+      // the provider's, and report a stall only once no server is left to move to.
+      let failover = await xray.failover()
+      // The provider's last verdict is from before the selector had a server to move to again.
+      let transferStalled = failover.map { $0.exhausted && (ownStalled || $0.stalled) } ?? ownStalled
       // What the apps show: no traffic first, then transfers cut off, as on desktop and Android.
       let liveness = checked != "noTraffic" && transferStalled ? "stalled" : checked
-      let response: [String: Any] = [
+      let bridgeLost = lifecycleState.generation.map {
+        lifecycle.bridgeLost(ProviderLifecycleGeneration(rawValue: $0))
+      } ?? false
+      var response: [String: Any] = [
         "schemaVersion": 1,
         "state": lifecycleState.label,
         "instanceID": instanceID,
         "sleeping": backendLock.withLock { sleeping },
-        "resourceRecoveryRequired": backendLock.withLock {
-          bridgeFailure.map { $0.rawValue == lifecycleState.generation } ?? false
-        },
+        "bridgeLost": bridgeLost,
+        "resourceRecoveryRequired": bridgeLost,
         "configurationDigest": backendLock.withLock { activePlanDigest?.base64EncodedString() ?? "" },
         "generation": lifecycleState.generation ?? 0,
         "counters": counters,
@@ -337,6 +379,8 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
         "extensionMemoryBytes": Self.memoryFootprint(),
         "extensionVersion": Self.version,
       ]
+      // Where the core stands among its servers; the app follows it (TunnelMethodChannel.followCore).
+      if let failover { response["failover"] = failover.map }
       completionHandler?(try? JSONSerialization.data(withJSONObject: response))
     }
   }
@@ -345,24 +389,33 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
     DiagnosticLog.record("sleep")
     backendLock.withLock {
       sleeping = true
-#if os(iOS)
-      // A sleeping extension cannot push the pending alert back; the monitor re-arms after wake.
-      IOSConnectionAlerts.disarm()
-      alertArmedAt = -.infinity
-#endif
+      sleepClock.sleep(at: .now)
     }
+#if os(iOS)
+    // A sleeping extension cannot push the pending alert back; the monitor re-arms after wake.
+    alerts.sleep()
+#endif
     completionHandler()
   }
   override func wake() {
-    backendLock.withLock { sleeping = false }
-    DiagnosticLog.record("wake")
-    backendLock.withLock {
-#if os(macOS)
-      // A Mac's network sleeps with it: its pooled connections may be gone on the same path.
-      pathMoved = true
+    let asleep: Duration? = backendLock.withLock {
+      sleeping = false
+      return sleepClock.wake(at: .now)
+    }
+#if os(iOS)
+    alerts.wake()
 #endif
-      // A handoff during sleep is acted on now.
-      schedulePathCheck()
+    DiagnosticLog.record("wake", ["asleep_s": asleep.map { $0.components.seconds } ?? -1])
+#if os(macOS)
+    let mac = true
+#else
+    let mac = false
+#endif
+    backendLock.withLock {
+      // Pooled connections may be gone on the same path (ProviderPathCheck.movedOnWake).
+      if ProviderPathCheck.movedOnWake(mac: mac, asleep: asleep) { pathTracker.markMoved() }
+      // Give Wi-Fi time to reconnect after wake before acting on the pre-sleep path signature.
+      schedulePathCheck(after: ProviderPathCheck.wakeSettle)
     }
   }
 
@@ -393,9 +446,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
     DiagnosticLog.record("network_path", ["available": satisfied ? 1 : 0, "interfaces": Int64(interfaces.count),
       "ipv4": path.supportsIPv4 ? 1 : 0, "ipv6": path.supportsIPv6 ? 1 : 0, "expensive": path.isExpensive ? 1 : 0])
     backendLock.withLock {
-      latestPath = (signature, satisfied)
-      if corePath == nil, activeConfiguration != nil { corePath = signature }
-      if let corePath, signature != corePath { pathMoved = true }
+      pathTracker.pathChanged(signature: signature, satisfied: satisfied, running: activeConfiguration != nil)
       schedulePathCheck()
     }
   }
@@ -417,7 +468,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
   }
 
   /// Call with backendLock held.
-  private func schedulePathCheck(after delay: Duration = pathSettleTime) {
+  private func schedulePathCheck(after delay: Duration = ProviderPathCheck.settle) {
     pathSettle?.cancel()
     pathSettle = Task { [weak self] in
       do { try await Task.sleep(for: delay) } catch { return }
@@ -427,37 +478,40 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
 
   /// Call with backendLock held. Waits 12, 24, 48, then 60 s.
   private func retryPathCheck() {
-    pathRetries = min(pathRetries + 1, 4)
-    schedulePathCheck(after: .seconds(min(6 << pathRetries, 60)))
+    schedulePathCheck(after: pathTracker.nextRetryDelay())
   }
 
   private func restartIfPathMoved() {
+    // A lost packet bridge ends path restarts: a switch cannot replace it, and each retry would
+    // report the same failure again. The app restarts the whole tunnel instead.
+    guard !lifecycle.currentBridgeLost else { return }
     let work: (plan: TunnelPlan, refreshOnly: Bool)? = backendLock.withLock {
-      guard !sleeping, pathMoved || coreStalled, latestPath?.satisfied == true,
-            let plan = activeConfiguration?.0 else { return nil }
-#if os(iOS)
-      // Connections on a primary path that is gone die with it, and a restart closes them at once.
-      // Back on the core's own path, telling the core keeps the ones that still work.
-      let restart = coreStalled || latestPath?.signature != corePath
-#else
-      // A Mac keeps the connections on its other interfaces: tell the core, unless its server
-      // addresses or DNS moved, which the refresh restarts it for.
-      let restart = coreStalled
-#endif
-      return (plan, !restart)
+      let plan = activeConfiguration?.0
+      let check = ProviderPathCheck(sleeping: sleeping, moved: pathTracker.moved, stalled: coreStalled,
+                                    satisfied: pathTracker.satisfied, running: plan != nil)
+      guard let plan, check.action != .none else { return nil }
+      return (plan, check.action == .tell)
     }
     guard let work else { return }
     // runSwitch restarts only the native tun2proxy backend in place; Xray's own TUN can only be told.
     guard work.plan.effectiveBackend == .nativeTun2Proxy else {
+      let token = backendLock.withLock { pathTracker.token() }
       Task { [weak self] in
-        if await self?.xray.socketPathChanged() == true { self?.noteCorePath() }
+        if await self?.xray.socketPathChanged() == true { self?.noteCorePath(token, clearStalled: false) }
       }
       return
     }
     let plan = work.plan
-    guard let generation = lifecycle.beginSwitch() else {
-      // A switch or refresh is running; its core may have started on the old path.
-      backendLock.withLock { retryPathCheck() }
+    let admission = lifecycle.beginSwitch()
+    guard case let .admitted(generation) = admission else {
+      // A switch or refresh is running; wait for it to finish instead of counting a retry.
+      // A lost bridge or quarantine cannot be recovered by a path restart.
+      if admission == .rejected {
+        let state = lifecycle.state
+        backendLock.withLock {
+          if let delay = pathTracker.delayWhenBusy(state: state) { schedulePathCheck(after: delay) }
+        }
+      }
       return
     }
     backendLock.withLock { pathRestart = generation }
@@ -478,15 +532,22 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
 
   private func finishPathRestart(_ generation: ProviderLifecycleGeneration, code: String) {
 #if os(iOS)
-    if ["protectedFailure", "quarantinedFailClosed"].contains(lifecycle.state.label) { IOSConnectionAlerts.failed() }
-    else if code == "switched" { IOSConnectionAlerts.connected() }
+    let current = lifecycle.state
+    if current == .protectedFailure(generation) || current == .quarantinedFailClosed(generation) {
+      alerts.failed(generation)
+    } else if code == "switched" {
+      alerts.connected(generation, now: ProcessInfo.processInfo.systemUptime)
+    }
 #endif
     DiagnosticLog.record("path_restart_done", ["switched": code == "switched" ? 1 : 0])
     runtime.startupFinished(generation)
     backendLock.withLock {
       pathRestart = nil
-      // Failed before the core stopped (DNS or the Keychain not ready on the new path), or gave way.
-      if pathMoved || coreStalled, code != "cancelled" || pathRestartYielded != generation { retryPathCheck() }
+      if !lifecycle.bridgeLost(generation),
+         let delay = pathTracker.delayAfterRefresh(code: code, stalled: coreStalled,
+                                                   yielded: pathRestartYielded == generation) {
+        schedulePathCheck(after: delay)
+      }
     }
   }
 
@@ -608,8 +669,9 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
         throw ProviderDebugFaults.Failure.injected
       }
 #endif
+      let startPath = backendLock.withLock { pathTracker.token() }
       try await xray.start(prepared, attempt: attempt)
-      noteCorePath()
+      noteCorePath(startPath)
       guard lifecycle.isActive(generation), !Task.isCancelled else {
         try? await xray.stop()
         throw ProviderError.startCancelled
@@ -633,15 +695,8 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
 
       if backend == .nativeTun2Proxy {
         ProviderBoundaryEvidence.begin(.packetPump, attempt: attempt)
-        let packetPump = PacketFlowPump(flow: packetFlow, bridge: bridge) { [weak self] error in
-          guard let self, self.lifecycle.isActive(generation) else { return }
-          ProviderBoundaryEvidence.failure(
-            .packetPump,
-            code: .packetPumpRuntimeFailed,
-            attempt: attempt
-          )
-          ProviderBoundaryEvidence.finalFailure(attempt: attempt)
-          self.handlePacketBridgeFailure(generation)
+        let packetPump = PacketFlowPump(flow: packetFlow, bridge: bridge) { [weak self] _ in
+          self?.handlePacketBridgeFailure(generation, attempt: attempt)
         }
         guard runtime.installAndStartPump(packetPump, generation: generation) else {
           packetPump.stop()
@@ -663,7 +718,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
       ProviderBoundaryEvidence.success(.providerLifecycle, attempt: attempt)
       runtime.startupFinished(generation)
 #if os(iOS)
-      IOSConnectionAlerts.connected()
+      alerts.connected(generation, now: ProcessInfo.processInfo.systemUptime)
       // On Demand has undone a stop from the iOS VPN switch; only the app can turn it off.
       if IOSOnDemandRestart.restarted() { IOSOnDemandRestart.notify() }
 #endif
@@ -723,11 +778,17 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
       if committed { lifecycle.protectFailure(generation) }
       code = "cancelled"
     }
+    // The bridge was lost during the switch: finishSwitch ended it in a protected failure, whatever
+    // the core did, and the app restarts the tunnel.
+    if lifecycle.bridgeLost(generation), lifecycle.state == .protectedFailure(generation) {
+      reasserting = true
+      code = "quarantined"
+    }
     return code
   }
 
   private func runSwitch(plan: TunnelPlan, generation: ProviderLifecycleGeneration, refreshOnly: Bool = false, operationID: UUID? = nil) async -> String {
-    guard backendLock.withLock({ bridgeFailure != generation }) else {
+    guard !lifecycle.bridgeLost(generation) else {
       lifecycle.finishSwitch(generation, restored: false)
       return "quarantined"
     }
@@ -744,6 +805,11 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
       lifecycle.finishSwitch(generation, restored: true)
       return "rejected"
     }
+    // The core resets the connections a network change left on a dead path and keeps the rest at once;
+    // the lookups below can take a while on a network that just came up, or fail on it.
+    let toldPath = refreshOnly ? backendLock.withLock { pathTracker.token() } : nil
+    let told = refreshOnly ? await xray.socketPathChanged() : false
+    if told, let toldPath { noteCorePath(toldPath, clearStalled: false) }
     var coreStopped = false
     var settingsAttempted = false
     do {
@@ -777,13 +843,15 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
       try requireActive(generation)
       let settingsChanged = plan.dnsServers != oldPlan.dnsServers ||
         candidate.addresses.sorted() != oldCore.addresses.sorted()
-      // The core keeps its connections and checks its pooled ones; one that cannot be told restarts.
-      if refreshOnly, plan.secretRef == oldPlan.secretRef, !settingsChanged, await xray.socketPathChanged() {
+      // The core keeps its connections; one that cannot be told restarts.
+      if refreshOnly, told, plan.secretRef == oldPlan.secretRef, !settingsChanged {
         guard lifecycle.finishSwitch(generation, restored: true) else { return "cancelled" }
-        noteCorePath()
         return "unchanged"
       }
-      backendLock.withLock { switchCommitted = generation }
+      backendLock.withLock {
+        switchCommitted = generation
+        coreStops &+= 1
+      }
       await runtime.pauseMonitor(generation)
       try requireActive(generation)
       reasserting = true
@@ -804,8 +872,9 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
         throw ProviderDebugFaults.Failure.injected
       }
 #endif
+      let startPath = backendLock.withLock { pathTracker.token() }
       try await xray.start(candidate, attempt: attempt)
-      noteCorePath()
+      noteCorePath(startPath)
       try requireActive(generation)
       backendLock.withLock { activeConfiguration = (plan, candidate) }
       guard lifecycle.finishSwitch(generation, restored: true, started: true) else { return "cancelled" }
@@ -836,8 +905,9 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
             throw ProviderDebugFaults.Failure.injected
           }
 #endif
+          let restorePath = backendLock.withLock { pathTracker.token() }
           try await xray.start(oldCore, attempt: attempt)
-          noteCorePath()
+          noteCorePath(restorePath)
           try requireActive(generation)
         } catch {
           guard lifecycle.isActive(generation), !Task.isCancelled else { return "cancelled" }
@@ -855,6 +925,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
         }
       }
       if !coreStopped {
+        if refreshOnly, told, plan.secretRef == oldPlan.secretRef { return "unchanged" }
         if error is KeychainError { return "missing_credentials" }
         if case NativeAdapterError.resolutionFailed = error { return "resolution_failed" }
         return "invalid_configuration"
@@ -893,6 +964,8 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
         tracker.record(passed: passed, uplink: await xray.metrics()["uplinkBytes"] ?? 0,
                        at: ProcessInfo.processInfo.systemUptime)
         let state = tracker.state, failures = tracker.failures
+        // A core that moves to another server by itself is not restarted for the one that fails.
+        let selects = passed ? false : await coreSelects()
         let stalled = backendLock.withLock { () -> Bool in
           liveness = (generation.rawValue, state)
           if passed {
@@ -902,13 +975,22 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
           }
           // Two failed checks in a row restart the core as a path change does; after each restart
           // that did not help, twice as many, up to 16 (checks run a minute apart, while traffic leaves).
-          guard !coreStalled, failures >= 2 << min(stallRestarts, 3) else { return false }
+          guard !selects, !coreStalled, failures >= 2 << min(stallRestarts, 3) else { return false }
           coreStalled = true
           stallRestarts += 1
           schedulePathCheck(after: .zero)
           return true
         }
         if stalled { DiagnosticLog.record("core_stalled", ["failures": Int64(failures)]) }
+      }
+      // A core that changes servers by itself checks their transfers itself. What this loop found of the
+      // server that was in use says nothing of the one the core is on once it has none left to move to:
+      // the checks start over, and one still running is not waited for.
+      let selects = await coreSelects()
+      if selects {
+        transferTask?.cancel()
+        transfer.started(at: now)
+        backendLock.withLock { transferStalled = (generation.rawValue, false, false) }
       }
       // A transfer check runs beside this loop (see ProviderTransferCheck); this pass takes the verdict of
       // one that ended since the last.
@@ -920,7 +1002,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
       }
       // About 100 KB, so none starts in a round that ran a liveness check.
       if !probed, !ProviderTransferCheck.targets.isEmpty, transfer.due(at: now), !backendLock.withLock({ sleeping }),
-         transfer.needsCheck(uplink: await xray.metrics()["uplinkBytes"] ?? 0, at: now) {
+         !selects, transfer.needsCheck(uplink: await xray.metrics()["uplinkBytes"] ?? 0, at: now) {
         let pending = transfer.begin(), xray = self.xray
         transferTask = Task {
           var verdicts: [String] = []
@@ -940,50 +1022,54 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
         DiagnosticLog.record("runtime_metrics", diagnostic)
       }
 #if os(iOS)
-      backendLock.withLock {
-        let now = ProcessInfo.processInfo.systemUptime
-        guard !sleeping, now - alertArmedAt >= IOSConnectionAlerts.refreshSeconds,
-              lifecycle.state == .running(generation) else { return }
-        IOSConnectionAlerts.arm()
-        alertArmedAt = now
-      }
+      alerts.refreshIfDue(generation, now: ProcessInfo.processInfo.systemUptime)
 #endif
       // A sleeping tunnel is not asked; an exit while asleep shows at the first check after wake.
-      if !backendLock.withLock({ sleeping }), !(await xray.isRunning()) {
-        guard !Task.isCancelled, lifecycle.isActive(generation) else { return }
-        ProviderBoundaryEvidence.failure(
-          .libXrayState,
-          code: .libXrayNotRunning,
-          attempt: attempt
-        )
-        ProviderBoundaryEvidence.finalFailure(attempt: attempt)
-        // Retain routes and packet ownership until recovery or explicit stop.
-        if lifecycle.protectFailure(generation) {
+      if !backendLock.withLock({ sleeping }) {
+        // The generation fails first, then its core is stopped when it explicitly reported stopped, as one
+        // whose TUN failed still serves its proxies; routes and packet ownership are retained until recovery
+        // or explicit stop.
+        let keepMonitoring = await ProviderCoreLoss.checkPass(
+          core: xray,
+          lifecycle: lifecycle,
+          generation: generation
+        ) {
+          ProviderBoundaryEvidence.failure(
+            .libXrayState,
+            code: .libXrayNotRunning,
+            attempt: attempt
+          )
+          ProviderBoundaryEvidence.finalFailure(attempt: attempt)
           reasserting = true
 #if os(iOS)
-          IOSConnectionAlerts.failed()
+          alerts.failed(generation)
 #endif
 #if DEBUG
           debugFaults.finish("coreExited", generation: generation.rawValue)
 #endif
         }
-        return
+        if !keepMonitoring { return }
       }
     }
   }
 
-  private func handlePacketBridgeFailure(_ generation: ProviderLifecycleGeneration) {
-    guard lifecycle.isActive(generation) else { return }
-    backendLock.withLock {
-      if (bridgeFailure?.rawValue ?? 0) <= generation.rawValue { bridgeFailure = generation }
-    }
+  /// The pump saw this generation's packet bridge stop. The loss is latched while the generation
+  /// still owns the bridge, also in a protected failure (see `recordBridgeLoss`); a stop or a later
+  /// generation ignores it.
+  private func handlePacketBridgeFailure(_ generation: ProviderLifecycleGeneration, attempt: ProviderBoundaryAttempt) {
+    guard let found = lifecycle.recordBridgeLoss(generation, onAccepted: { _ in
+      // Record before startup can see the latch fail markRunning and finalize the attempt.
+      ProviderBoundaryEvidence.failure(.packetPump, code: .packetPumpRuntimeFailed, attempt: attempt)
+    }) else { return }
+    ProviderBoundaryEvidence.finalFailure(attempt: attempt)
+    // A startup in flight then fails at markRunning, and a switch ends in a protected failure that
+    // boundedSwitch reports; cancelling ends either without waiting for its next step.
     runtime.cancelStartup(generation)
-    if lifecycle.protectFailure(generation) {
-      reasserting = true
+    guard found == .running(generation) else { return }
+    reasserting = true
 #if os(iOS)
-      IOSConnectionAlerts.failed()
+    alerts.failed(generation)
 #endif
-    }
   }
 
   private func prepareStop(_ message: Data, completionHandler: ((Data?) -> Void)?) {
@@ -1087,8 +1173,8 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
         self.setActiveBackend(nil)
         self.backendLock.withLock {
           self.activeConfiguration = nil
-          self.corePath = nil
-          self.pathMoved = false
+          self.pathTracker.reset()
+          self.sleepClock = ProviderSleepClock()
           self.coreStalled = false
           self.stallRestarts = 0
           self.sessionCredentials?.clear()
@@ -1104,13 +1190,12 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
     )
   }
 
-  /// The core just opened its connections on the latest path, or was told about it.
-  private func noteCorePath() {
+  /// The core just opened its connections on `token`, or was told about it.
+  private func noteCorePath(_ token: ProviderPathTracker.Token, clearStalled: Bool = true) {
     backendLock.withLock {
-      corePath = latestPath?.signature
-      pathMoved = false
-      coreStalled = false
-      pathRetries = 0
+      pathTracker.noteCore(token)
+      sleepClock.reset()
+      if clearStalled { coreStalled = false }
     }
   }
 
@@ -1120,7 +1205,9 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
     }
   }
 
-  /// The configurations of the plan's per-app server targets, from the keychain.
+  /// The configurations of the plan's per-app server targets and of the servers its core may move
+  /// to, from the keychain. The tunnel does not start without the first; a server to move to that
+  /// is gone from the keychain is passed over.
   private func resolvePerAppServers(_ plan: TunnelPlan, attempt: ProviderBoundaryAttempt) async throws -> [String: SecretValue] {
     var servers: [String: SecretValue] = [:]
     do {
@@ -1129,11 +1216,51 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
           try self.secretStore.resolve(secretRef: ref, attempt: attempt)
         }
       }
+      for ref in plan.failover?.servers ?? [] where servers[ref] == nil {
+        servers[ref] = try await ProviderLifecycleRuntime.runBlocking { self.secretStore.find(secretRef: ref) }
+      }
     } catch {
       for ref in Array(servers.keys) { servers[ref]?.clear() }
       throw error
     }
     return servers
+  }
+
+  /// Whether the core changes servers by itself now: its selector runs and has a server that answers.
+  /// The provider's restart of a core that passes no traffic and its own transfer checks wait meanwhile.
+  private func coreSelects() async -> Bool {
+    await xray.failover().map { !$0.exhausted } ?? false
+  }
+
+  /// The app's plan for the server the core moved to by itself becomes the running plan, with
+  /// nothing restarted: the core that runs is that plan's too (TunnelPlan.adopts). Refused unless
+  /// the core's selector is on that plan's server now.
+  private func adopt(_ plan: TunnelPlan, digest: Data, completionHandler: ((Data?) -> Void)?) {
+    // No switch: the core runs on, and its monitor with it, which reports a failure only of a tunnel
+    // that runs. The plan is replaced only while what was read still stands.
+    guard case .running(let generation) = lifecycle.state else {
+      completionHandler?(Self.switchResponse("rejected"))
+      return
+    }
+    Task {
+      var adopted = false
+      let read = backendLock.withLock { (activeConfiguration, activePlanDigest, coreStops) }
+      if let (running, core) = read.0, plan.adopts(running), await xray.failover()?.active == plan.secretRef {
+        adopted = backendLock.withLock {
+          // Not beside a switch, a path restart or a Stop, nor after one that came between: a core started
+          // since the selector was read begins on its plan's own server, whatever that reading said.
+          guard lifecycle.state == .running(generation), activePlanDigest == read.1, coreStops == read.2 else { return false }
+          // Started again, as after a switch that failed, this core begins on the server it is now the plan of.
+          var core = core
+          core.failover = core.failover?.starting(on: plan.secretRef)
+          activeConfiguration = (plan, core)
+          activePlanDigest = digest
+          return true
+        }
+      }
+      if adopted { DiagnosticLog.record("core_server_adopted", ["generation": Int64(generation.rawValue)]) }
+      completionHandler?(Self.switchResponse(adopted ? "adopted" : "rejected", digest: digest))
+    }
   }
 
   private func loadPlan() throws -> TunnelPlan {

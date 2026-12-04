@@ -77,10 +77,21 @@ extension _ProxyAutomation on DesktopProxy {
       if (error is PlatformException &&
           {'busy', 'cancelled'}.contains(error.code))
         return;
-      // Failures after the fetch (validation, compiling, saving) discard the
-      // candidate and its backoff; without one this item would starve the rest.
-      // It follows the catalog's retry schedule, so it never delays a retry
-      // that the catalog recorded.
+      // A subscription's failure is recorded on it, also one whose
+      // publication rolled back, and follows its schedule (D-9f). Only one
+      // whose record could not be saved waits here, on the same retry steps;
+      // without that this item would starve the rest.
+      final kept = _catalog;
+      final source = kept?.sources
+          .where((source) => source['id'] == due?['id'])
+          .firstOrNull;
+      if (due != null &&
+          source != null &&
+          !kept!.subscriptionRefreshDue(source)) {
+        _refreshBackoff.remove(key);
+        _listener?.call('scheduled_refresh_failed');
+        return;
+      }
       final failures = (_refreshBackoff[key]?.failures ?? 0) + 1;
       _refreshBackoff[key] = (
         until: now.add(Duration(seconds: DesktopCatalog.retryDelay(failures))),
@@ -213,11 +224,109 @@ extension _ProxyAutomation on DesktopProxy {
     'candidateFailures': Map<String, Object?>.from(_candidateFailures),
     'diagnostics': [],
     'whitelistMode': _automation.whitelist,
+    // The core's own failover, while it runs: the server it sends new
+    // connections to and what it found of the others.
+    if (_state == 'connected')
+      if (_coreStatus case final status?)
+        'core': ?DesktopAutomation.coreStatus(status, _coreNodes),
     // The local port the last start could not use and why, which the window
     // names; gone while the next start runs, and after Disconnect.
     if (_listenerFailure case final failure?)
       'listener': {'port': failure.port, 'reason': failure.reason},
   };
+
+  // Whether the running core changes servers by itself and still has one to
+  // try. Then it is the one that leaves a failed server, at once and without
+  // a restart, and the checks here only report. Once every server it has
+  // failed, recovery is this controller's again: a restart looks the servers'
+  // names up anew and reaches the servers the core was not given.
+  bool get _coreSelecting =>
+      _state == 'connected' &&
+      _coreStatus != null &&
+      _coreStatus!['exhausted'] != true;
+
+  // The core's failover status, each time it changes.
+  void _coreChanged(CatalogMap status) {
+    if (DesktopAutomation.coreStatus(status, _coreNodes) == null) return;
+    _coreStatus = status;
+    for (final member in status['members'] as List? ?? const []) {
+      if (member is! Map) continue;
+      final node = _coreNodes[member['tag']];
+      if (node == null) continue;
+      if (member['state'] == 'failed') {
+        _candidateFailures[node] = member['reason'] == 'stalled'
+            ? 'stalled'
+            : 'endpointFailure';
+      } else {
+        _candidateFailures.remove(node);
+      }
+    }
+    unawaited(_followCore());
+  }
+
+  // The selection follows the core: the server it moved new connections to
+  // becomes the selected one, as after a failover by restart, so the next
+  // start begins from a server that works. Nothing restarts: the core runs
+  // the tunnel it was started with. A busy controller is followed up by the
+  // next tick.
+  Future<void> _followCore() async {
+    final node = _coreNodes[_coreStatus?['active']];
+    final catalog = _catalog;
+    if (node == null ||
+        catalog == null ||
+        _followingCore ||
+        _disposed ||
+        _storageLost ||
+        _state != 'connected' ||
+        _operation != null ||
+        _disconnecting != null ||
+        node == catalog.selected)
+      return;
+    _followingCore = true;
+    final done = _operation = Completer<void>();
+    final generation = _generation, runtime = _connectedAt;
+    try {
+      final previous = catalog.selected, candidate = catalog.copy();
+      candidate.data['selectedNodeId'] = node;
+      candidate.validate();
+      // The core proved the config it has, which a refresh may have replaced
+      // in the catalog since.
+      _recordConnection(
+        candidate,
+        proven:
+            _coreRevisions[node] ==
+            (candidate.node(node)['configurationRevision'] ?? node),
+      );
+      await _save({'version': 1, 'committed': candidate.data});
+      // What was saved is the catalog, also when a Stop arrived meanwhile: it
+      // waits for this save, and its own then starts from the same catalog.
+      _catalog = candidate;
+      if (_disposed || generation != _generation || _connectedAt != runtime)
+        return;
+      if (previous != null) {
+        _automation.observe(previous, false, _russianEntry(previous));
+        _automation.cooldown[previous] = _now + 60;
+      }
+      _automation.observe(node, true, _russianEntry(node));
+      _automation.lastSwitch = _now;
+      _automation.invalidate();
+      _automation.healthy(_now);
+      _verifiedHealth = (node: node, at: _now, epoch: _automation.epoch);
+      _automation.status = 'selected';
+      // The checks of the server that was left say nothing of this one.
+      _liveness = _livenessAt = null;
+      _livenessFailures = 0;
+      _transferStalls = 0;
+      _stallRestart = null;
+      _listener?.call(null);
+    } on Object {
+      // The next status, or the next tick, tries again.
+    } finally {
+      _operation = null;
+      done.complete();
+      _followingCore = false;
+    }
+  }
 
   static String _serverRevision(DesktopCatalog catalog) {
     final node = catalog.node(catalog.selected!);
@@ -315,7 +424,7 @@ extension _ProxyAutomation on DesktopProxy {
     var qualifying = 0;
     var invalidTarget = false;
     final targets = catalogList(_automationConfig['targets']);
-    final runtime = _connectedAt;
+    final runtime = _connectedAt, path = _pathEpoch;
     // A server whose check passed before: when its requests are now refused,
     // reset or closed, its service or route has gone. One that never passed
     // may be rejecting the credentials, or its exit the check targets, which
@@ -341,6 +450,9 @@ extension _ProxyAutomation on DesktopProxy {
             )
             .isNotEmpty;
     for (final target in targets) {
+      // A check the core's path left ends at once, cancelled: its next target
+      // would hold the checker the new path's check waits for.
+      _checkPath(path);
       try {
         await _ping(
           {
@@ -355,6 +467,9 @@ extension _ProxyAutomation on DesktopProxy {
           usingCatalog: catalog,
           automatic: true,
         );
+        // A pass measured on a path the core has since left says nothing
+        // about the new one, which the path change asked to check at once.
+        _checkPath(path);
         _automation.observe(
           catalog.selected!,
           true,
@@ -375,6 +490,8 @@ extension _ProxyAutomation on DesktopProxy {
         }
         return;
       } on PlatformException catch (error) {
+        // Nor does its failure count on the new path.
+        _checkPath(path);
         final details = error.details is Map
             ? catalogMap(error.details)
             : <String, Object?>{};
@@ -396,6 +513,8 @@ extension _ProxyAutomation on DesktopProxy {
         if (error.code == 'cancelled') rethrow;
       }
     }
+    // Nor does a failure, which would count or postpone that check.
+    _checkPath(path);
     final code = invalidTarget
         ? 'invalidTarget'
         // Switching servers needs both targets to fail, when there are two.
@@ -412,6 +531,12 @@ extension _ProxyAutomation on DesktopProxy {
         _russianEntry(catalog.selected!),
       );
     throw desktopError(code);
+  }
+
+  // A check begun on an earlier path ends as cancelled: it publishes no
+  // result and changes no schedule.
+  void _checkPath(int path) {
+    if (path != _pathEpoch) throw desktopError('cancelled');
   }
 
   Future<void> _recoverAllowed(int epoch) async {
@@ -445,6 +570,21 @@ extension _ProxyAutomation on DesktopProxy {
       },
       forceRestart: true,
       refreshAssets: false,
+      // Each attempt, the first and every backup after a failed one, waits
+      // out 500 ms since the last probe toward its SNI or server (the failed
+      // server's check included); its own check records its start.
+      beforeAttempt: (candidate) async {
+        _checkAutomation(epoch);
+        final keys = candidate.probeLanes(candidate.node(candidate.selected!));
+        final now = _clock.elapsedMilliseconds;
+        final start = _probeSpacing.earliestStart(keys, now);
+        if (start > now) {
+          await Future<void>.delayed(Duration(milliseconds: start - now));
+        }
+        _checkAutomation(epoch);
+        if (_now + 10 > deadline) throw desktopError('deadline');
+      },
+      automationEpoch: epoch,
       verifyRuntime: (candidate) async {
         await _automaticHealth(candidate);
         _checkAutomation(epoch);
@@ -517,6 +657,7 @@ extension _ProxyAutomation on DesktopProxy {
     }
     _livenessBusy = true;
     final generation = _generation, catalog = _catalog!, runtime = _connectedAt;
+    final path = _pathEpoch;
     var result = 'noTraffic';
     try {
       for (final target in _livenessTargets) {
@@ -543,10 +684,13 @@ extension _ProxyAutomation on DesktopProxy {
     } finally {
       _livenessBusy = false;
     }
-    // A restart during the check reset liveness for the new core.
+    // A restart during the check reset liveness for the new core. A result
+    // measured on a path the core has since left says nothing about this one:
+    // the next tick checks again.
     if (generation != _generation ||
         _state != 'connected' ||
-        _connectedAt != runtime)
+        _connectedAt != runtime ||
+        path != _pathEpoch)
       return;
     _liveness = result;
     _livenessFailures = result == 'ok' ? 0 : _livenessFailures + 1;
@@ -597,6 +741,8 @@ extension _ProxyAutomation on DesktopProxy {
   // a row make the connection 'stalled', which the health check counts as a
   // failure.
   Future<void> _transferTick() async {
+    // A core that changes servers by itself checks their transfers itself.
+    if (_coreSelecting) return;
     if (_transferBusy ||
         _disposed ||
         _state != 'connected' ||
@@ -628,6 +774,7 @@ extension _ProxyAutomation on DesktopProxy {
     _automationBusy = true;
     final done = _operation = Completer<void>();
     final generation = _generation, catalog = _catalog!, runtime = _connectedAt;
+    final path = _pathEpoch;
     String verdict;
     try {
       verdict = await _transferCheck(catalog, catalog.selected!, generation);
@@ -639,11 +786,16 @@ extension _ProxyAutomation on DesktopProxy {
       _automationBusy = false;
       _transferBusy = false;
     }
-    // A restart during the check starts the schedule over for the new core.
+    // A restart during the check starts the schedule over for the new core;
+    // a path change, with a check on the new path.
     if (generation != _generation ||
         _state != 'connected' ||
         _connectedAt != runtime)
       return;
+    if (path != _pathEpoch) {
+      _transferNow = true;
+      return;
+    }
     // An inconclusive check neither counts as a stall nor ends a run of them.
     if (verdict == 'ok') {
       _transferStalls = 0;
@@ -665,6 +817,8 @@ extension _ProxyAutomation on DesktopProxy {
   }
 
   Future<void> _automationTick() async {
+    // A change of server the core made while the controller was busy.
+    await _followCore();
     if (_disposed ||
         _disconnecting != null ||
         _automationBusy ||
@@ -685,12 +839,16 @@ extension _ProxyAutomation on DesktopProxy {
       return;
     }
     // The core runs, but a server that passed traffic failed two liveness
-    // checks in a row. One that never passed (its exit may refuse the check
-    // targets) is only reported, so it cannot restart forever.
-    final dead =
+    // checks in a row, on the path it runs on now. One that never passed (its
+    // exit may refuse the check targets) is only reported, so it cannot
+    // restart forever.
+    // A core that changes servers by itself leaves this one without it.
+    bool deadNow() =>
         _state == 'connected' &&
+        !_coreSelecting &&
         _livenessFailures >= 2 &&
         _trafficServer == _serverRevision(_catalog!);
+    final dead = deadNow();
     // A plain session that is up needs no path reads or saves; one that
     // passes traffic again ends its episode.
     if (!enabled &&
@@ -755,6 +913,8 @@ extension _ProxyAutomation on DesktopProxy {
         // Liveness, or the health check, ends the episode once traffic passes.
         if (!enabled) return;
       } else if (dead) {
+        // A path change since the tick began cleared the failures.
+        if (!deadNow()) return;
         await _restart();
         _automation.healthAt = _now;
         return;
@@ -769,9 +929,20 @@ extension _ProxyAutomation on DesktopProxy {
         _automation.healthy(_now);
       } on PlatformException catch (error) {
         if (error.code != 'endpointFailure') rethrow;
+        // A failure measured on a path the core has since left neither counts
+        // nor restarts anything; the path change asked for a new check.
+        _checkAutomation(epoch, failover: false);
+        // The core has seen the same traffic fail and is moving, or has found
+        // the server alive by its own probe: this check only reports, for as
+        // long as DesktopAutomation.leftToCore says. After that it fails over
+        // as a retry's does.
+        final selecting = _coreSelecting;
+        if (selecting &&
+            _automation.leftToCore(_now, recheck: _automationRetrySeconds))
+          return;
         if (!_automation.checkFailed(
           _now,
-          retrying: retry,
+          retrying: retry || selecting,
           recheck: _automationRetrySeconds,
         ))
           return;
@@ -795,6 +966,8 @@ extension _ProxyAutomation on DesktopProxy {
         final order = (_automationConfig['nodeIDs']! as List).cast<String>();
         final scores = <String, double>{};
         final deadline = _now + 60;
+        // The first server the deadline left unmeasured opens the next round.
+        String? unmeasured;
         for (final id in _automation.round(order, current, _now)) {
           _checkAutomation(epoch);
           // A measurement holds for the config it was taken with.
@@ -805,43 +978,57 @@ extension _ProxyAutomation on DesktopProxy {
             scores[id] = cached;
             continue;
           }
-          if (_now + 5 >= deadline) continue;
+          // The probe's warm-up and samples each keep their timeout; one that
+          // cannot end by the deadline does not start.
+          if (!DesktopAutomation.sampledProbeFits(
+            _now,
+            deadline,
+            _automationProbeSeconds,
+          )) {
+            unmeasured ??= id;
+            continue;
+          }
           // The last measurement yielded; a user change may now own the slot.
           if (_operation != null) return;
           final done = _operation = Completer<void>();
           try {
-            final samples = <int>[];
-            for (var i = 0; i < 3; i++) {
-              _checkAutomation(epoch);
-              if (_now + 5 >= deadline) throw desktopError('deadline');
-              final result = await _ping(
-                {
-                  ...catalogList(_automationConfig['targets']).first,
-                  'nodeId': id,
-                  'protocol': 'proxy',
-                  'method': 'GET',
-                  'mode': 'default',
-                  'timeout': _automationProbeSeconds,
-                },
-                _generation,
-                automatic: true,
-              );
-              samples.add(result['latencyMs']! as int);
-            }
-            samples.sort();
-            _automation.observe(id, true, _russianEntry(id));
-            scores[id] = samples[1].toDouble();
-            _automation.measurements[id] = (
-              score: scores[id]!,
-              at: _now,
-              epoch: epoch,
-              reference: reference,
+            final result = await _ping(
+              {
+                ...catalogList(_automationConfig['targets']).first,
+                'nodeId': id,
+                'protocol': 'proxy',
+                'method': 'GET',
+                'mode': 'default',
+                'samples': DesktopAutomation.roundSamples,
+                'timeout': _automationProbeSeconds,
+              },
+              _generation,
+              automatic: true,
+              deadline: deadline,
             );
+            _checkAutomation(epoch);
+            _automation.observe(id, true, _russianEntry(id));
             _candidateFailures.remove(id);
+            // Warm-up-only replies omit `delays` because they include the handshake
+            // and are not comparable to post-warm-up request samples.
+            final delays = result['delays'];
+            if (delays is List && delays.isNotEmpty) {
+              scores[id] = (result['latencyMs']! as int).toDouble();
+              _automation.measurements[id] = (
+                score: scores[id]!,
+                at: _now,
+                epoch: epoch,
+                reference: reference,
+              );
+            }
           } on PlatformException catch (error) {
             _checkAutomation(epoch);
-            if (error.code != 'deadline')
-              _automation.observe(id, false, _russianEntry(id));
+            // Waiting its turn took the time it needed: it is not a failure.
+            if (error.code == 'deadline') {
+              unmeasured ??= id;
+              continue;
+            }
+            _automation.observe(id, false, _russianEntry(id));
             _automation.cooldown[id] = _now + 60;
             _candidateFailures[id] = error.code;
           } finally {
@@ -849,6 +1036,7 @@ extension _ProxyAutomation on DesktopProxy {
             done.complete();
           }
         }
+        if (unmeasured != null) _automation.roundStopped(unmeasured);
         _checkAutomation(epoch);
         chosen = _automation.choose(
           policy,
@@ -913,6 +1101,7 @@ extension _ProxyAutomation on DesktopProxy {
             return {};
           },
           forceRestart: !healthy,
+          automationEpoch: epoch,
           verifyRuntime: (candidate) async {
             await _automaticHealth(candidate);
             _checkAutomation(epoch, failover: switching);

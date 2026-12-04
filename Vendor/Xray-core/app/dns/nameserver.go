@@ -4,6 +4,8 @@ import (
 	"context"
 	go_errors "errors"
 	"net/url"
+	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -56,6 +58,66 @@ func onSocketPathChange(retire func(grace time.Duration)) (remove func()) {
 	})
 }
 
+// retired is what a name server's retire left open for its grace (Elarni). The name server's Close
+// closes it at once: until then it holds the connection, and through it the whole core, for the
+// grace after the core closed, beside the core started next.
+type retired struct {
+	sync.Mutex
+	waiting []*retiring
+	closed  bool
+}
+
+// retiring is one thing left open, and all that its timer's function holds: the runtime keeps a
+// stopped timer's function until the timer's deadline, so stopping the timer lets nothing go.
+type retiring struct {
+	sync.Mutex
+	close func()
+	timer *time.Timer
+}
+
+// run closes it, once.
+func (e *retiring) run() {
+	e.Lock()
+	close := e.close
+	e.close = nil
+	e.Unlock()
+	if close != nil {
+		close()
+	}
+}
+
+func (e *retiring) done() bool {
+	e.Lock()
+	defer e.Unlock()
+	return e.close == nil
+}
+
+// after runs close once grace has passed, or when the name server closes.
+func (r *retired) after(grace time.Duration, close func()) {
+	r.Lock()
+	defer r.Unlock()
+	if r.closed {
+		close()
+		return
+	}
+	r.waiting = slices.DeleteFunc(r.waiting, (*retiring).done)
+	entry := &retiring{close: close}
+	entry.timer = time.AfterFunc(grace, entry.run)
+	r.waiting = append(r.waiting, entry)
+}
+
+// closeNow runs what still waits, and what is retired later at once.
+func (r *retired) closeNow() {
+	r.Lock()
+	waiting := r.waiting
+	r.waiting, r.closed = nil, true
+	r.Unlock()
+	for _, entry := range waiting {
+		entry.timer.Stop()
+		entry.run()
+	}
+}
+
 // Server is the interface for Name Server.
 type Server interface {
 	// Name of the Client.
@@ -82,6 +144,8 @@ type Client struct {
 	ipOption      *dns.IPOption
 	checkSystem   bool
 	policyID      uint32
+	// Elarni: where the server answers plain DNS, the zero Destination when it does not; see plainEndpoint.
+	endpoint net.Destination
 }
 
 // NewServer creates a name server object according to the network destination url.
@@ -126,6 +190,44 @@ func NewServer(ctx context.Context, dest net.Destination, dispatcher routing.Dis
 		return NewClassicNameServer(dest, dispatcher, disableCache, serveStale, serveExpiredTTL, clientIP), nil
 	}
 	return nil, errors.New("No available name server could be created from ", dest)
+}
+
+// plainEndpoint is where the name server at dest answers plain DNS when reached along the DNS
+// outbound's own route: an IP address on its port (53 when it has none), or the IP host of a
+// tcp:// URL on the URL's port (53 when it has none) over TCP. It is the zero Destination for
+// every other server: localhost, FakeDNS, DoH/DoQ (which would otherwise be downgraded to
+// clear-text port 53), +local servers (which dial directly rather than through the DNS outbound),
+// and any URL with a host name. A Network of Network_Unknown keeps each query's own.
+func plainEndpoint(dest net.Destination) net.Destination {
+	if dest.Address == nil {
+		return net.Destination{}
+	}
+	if dest.Address.Family().IsIP() {
+		port := dest.Port
+		if port == 0 {
+			port = 53
+		}
+		return net.Destination{Address: dest.Address, Port: port}
+	}
+	if !strings.Contains(dest.Address.Domain(), "://") {
+		return net.Destination{}
+	}
+	u, err := url.Parse(dest.Address.Domain())
+	if err != nil {
+		return net.Destination{}
+	}
+	if !strings.EqualFold(u.Scheme, "tcp") {
+		return net.Destination{}
+	}
+	ip := net.ParseIP(u.Hostname())
+	if ip == nil {
+		return net.Destination{}
+	}
+	endpoint := net.Destination{Network: net.Network_TCP, Address: net.IPAddress(ip), Port: 53}
+	if port, err := strconv.Atoi(u.Port()); err == nil && port >= 1 && port <= 65535 {
+		endpoint.Port = net.Port(port)
+	}
+	return endpoint
 }
 
 // NewClient creates a DNS client managing a name server with client IP, domain rules and expected IPs.
@@ -195,6 +297,7 @@ func NewClient(
 		client.ipOption = &ipOption
 		client.checkSystem = checkSystem
 		client.policyID = ns.PolicyID
+		client.endpoint = plainEndpoint(ns.Address.AsDestination())
 		return nil
 	})
 	return client, err

@@ -14,6 +14,16 @@ type CounterConnection struct {
 	Connection
 	ReadCounter  stats.Counter
 	WriteCounter stats.Counter
+	// Elarni: called when the connection is closed through this value, each time it is (the
+	// outbound's health.go keeps an account of its open connections).
+	Closed func()
+}
+
+func (c *CounterConnection) Close() error {
+	if c.Closed != nil {
+		c.Closed()
+	}
+	return c.Connection.Close()
 }
 
 func (c *CounterConnection) Read(b []byte) (int, error) {

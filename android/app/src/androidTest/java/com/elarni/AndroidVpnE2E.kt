@@ -143,6 +143,24 @@ class AndroidVpnE2E {
             shell("appops set $other ACTIVATE_VPN default")
         }
     }
+    /** The tunnel's own network is no change of the network path. Android may report it to this app's default-network
+     *  callback although the VPN leaves the app out; each start then told the core of a network change (a probe of the
+     *  server in use, downloads stopped, a check measured just before counted as old). Found on a OnePlus 12, Android 16.
+     *  The waits give late callbacks time to come: what is asserted is that none counts. */
+    @Test fun theTunnelsOwnNetworkIsNoNetworkChange() {
+        SocksFixture().use { upstream ->
+            call("import", obj("text" to "socks://127.0.0.1:${upstream.port}#Own%20network%20fixture"))
+            call("select", obj("id" to snapshot().nodes.single().getString("id")))
+            val before = repo.watch.generation
+            connect()
+            assertEquals("connected", repo.state.value.connection)
+            Thread.sleep(3000)
+            assertEquals("Connecting counted as a network change", before, repo.watch.generation)
+            repo.requestStop(); ui.waitUntil(10_000) { repo.state.value.connection == "disconnected" }
+            Thread.sleep(3000)
+            assertEquals("Disconnecting counted as a network change", before, repo.watch.generation)
+        }
+    }
     @Test fun assignedRoutingControlsVpnTrafficAndBrandedActivation() {
         SocksFixture().use { upstream ->
             call("import", obj("text" to "socks://127.0.0.1:${upstream.port}#Routing%20fixture"))
@@ -901,6 +919,107 @@ class AndroidVpnE2E {
         } } } finally { Automation.healthInterval = 30.0 }
     }
 
+    // The tunnel's core has recovery's other servers and leaves a dead one by itself: no new start, and the selection follows.
+    @Test fun coreLeavesADeadServerWithoutANewStart() {
+        SocksFixture().use { first -> SocksFixture().use { second ->
+            call("import", obj("text" to "socks://127.0.0.1:${first.port}#Primary\nsocks://127.0.0.1:${second.port}#Fallback"))
+            val catalog = snapshot()
+            val primary = catalog.nodes.first { it.string("name") == "Primary" }.getString("id")
+            val fallback = catalog.nodes.first { it.string("name") == "Fallback" }.getString("id")
+            call("select", obj("id" to primary))
+            call("automation", obj("configuration" to obj("schemaVersion" to 1, "enabled" to true, "policy" to "orderedFallback",
+                "subscriptionID" to catalog.sources.single().getString("id"), "nodeIDs" to JSONArray(listOf(primary, fallback)),
+                "targets" to JSONArray(listOf(obj("id" to "fixture", "url" to "http://10.0.2.2:$httpPort/health", "expectedStatus" to 200, "expectedBody" to "proxy:elarni-synthetic"))))))
+            connect()
+            repeat(8) { assertTrue(traffic("a", "tcp", httpPort).contains("proxy:elarni-synthetic")) }
+            assertEquals("The server in use carries the traffic", 0, second.requests)
+            assertEquals(0, Native.call("readFailover").getJSONObject("status").getInt("switches"))
+            first.close()
+            // An app's connection that finds the server gone is what the core goes by. This app's own checks are 30 s apart
+            // and take three to move, so within the wait only the core can.
+            traffic("a", "tcp", httpPort, expectReply = false)
+            ui.waitUntil(20_000) { repo.state.value.catalog.string("selectedNodeId") == fallback }
+            assertEquals("connected", repo.state.value.connection)
+            // A core that starts has moved nowhere yet: the one that ran is the one that moved.
+            val moved = Native.call("readFailover")
+            assertTrue("The tunnel started again: $moved", moved.optBoolean("running") && moved.getJSONObject("status").getInt("switches") == 1)
+            assertTrue(traffic("a", "tcp", httpPort).contains("proxy:elarni-synthetic"))
+            assertTrue(second.requests > 0)
+            // Recovery turned off takes the other server out of the tunnel, which starts again for it.
+            call("automation", obj("configuration" to Automation.defaults()))
+            assertEquals("connected", repo.state.value.connection)
+            assertEquals(fallback, snapshot().selected)
+            assertFalse("The tunnel kept a server recovery may not use", Native.call("readFailover").optBoolean("running"))
+        } }
+    }
+
+    // The core has the servers under other routing profiles too, each as the tunnel its own start would compile: its rules, its
+    // DNS and its lists of the geofiles come into use with it, and no tunnel starts for the move.
+    @Test fun coreMovesToAServerUnderAnotherRoutingProfileWithItsRules() {
+        // The backup answers at its own address only: under the first server's pin of the name they share, nothing would.
+        SocksFixture().use { first -> SocksFixture(address = "127.0.0.2").use { second -> HTTPFixture().use { feed -> HTTPFixture().use { lists ->
+            // The two addresses the traffic fixture sends to, a list each.
+            lists.binary = ip("AA", 10, 0, 2) + ip("BB", 198, 18, 0)
+            // Each profile blocks a list the other carries, both from one link. The first one's files are reduced before the
+            // second profile is there. A rule reads the address a connection goes to, not one its name would be looked up as.
+            fun profile(name: String, vararg blocked: String) = obj("Name" to name, "DomainStrategy" to "AsIs", "RemoteDNSType" to "DoU", "RemoteDNSIP" to "1.1.1.1",
+                "DomesticDNSType" to "DoU", "DomesticDNSIP" to "8.8.8.8", "Geoipurl" to lists.url, "UseChunkFiles" to "true", "BlockIp" to JSONArray(blocked.toList())).toString()
+            fun route(name: String, blocked: String): String {
+                call("saveRouting", obj("text" to profile(name, blocked)))
+                val id = snapshot().routes.single { it.string("name") == name }.getString("id")
+                var result = call("refreshGeofiles", obj("id" to id))
+                while (result.has("warning")) result = call("approveResource", obj("token" to result.getJSONObject("warning").getString("token")))
+                assertEquals("ready", snapshot().route(id).getString("geofileStatus"))
+                return id
+            }
+            val own = route("Primary route", "geoip:bb")
+            val reduced = snapshot().route(own).getString("assetRevision")
+            val other = route("Backup route", "geoip:aa")
+            fun server(name: String, port: Int, address: String) = obj("remarks" to name, "dns" to obj("hosts" to obj("node.backup.test" to address)),
+                "outbounds" to JSONArray(listOf(obj("tag" to "proxy", "protocol" to "socks", "settings" to obj("servers" to JSONArray(listOf(obj("address" to "node.backup.test", "port" to port))))))))
+            call("import", obj("text" to server("Primary", first.port, "127.0.0.1").toString()))
+            feed.body = JSONArray(listOf(server("Backup", second.port, "127.0.0.2"))).toString()
+            call("approveSource", obj("token" to call("import", obj("text" to feed.url)).getJSONObject("warning").getString("token")))
+            val catalog = snapshot()
+            val local = catalog.sources.single { it.string("url") != feed.url }; val provider = catalog.sources.single { it.string("url") == feed.url }
+            val primary = local.objects("nodes").single().getString("id"); val backup = provider.objects("nodes").single().getString("id")
+            call("assignRouting", obj("id" to local.getString("id"), "routeId" to own))
+            call("assignRouting", obj("id" to provider.getString("id"), "routeId" to other))
+            call("select", obj("id" to primary))
+            // The page a server is checked by is in neither list: each profile sends it through its server.
+            call("automation", obj("configuration" to obj("schemaVersion" to 1, "enabled" to true, "policy" to "orderedFallback",
+                "subscriptionID" to local.getString("id"), "nodeIDs" to JSONArray(listOf(primary, backup)),
+                "targets" to JSONArray(listOf(obj("id" to "fixture", "url" to "http://198.18.77.2:$httpPort/health", "expectedStatus" to 200, "expectedBody" to "proxy:elarni-synthetic"))))))
+            connect()
+            assertEquals("The core holds no server under other rules", listOf(primary, backup), repo.engine.coreNodes?.values?.toList())
+            assertNotEquals("The files still lack the other profile's list", reduced, snapshot().route(own).getString("assetRevision"))
+            assertTrue(traffic("a", "tcp", httpPort).contains("proxy:elarni-synthetic"))
+            assertEquals("The server in use carries the traffic", 0, second.requests)
+            // The first server's rules: the list the second blocks passes, its own is blocked.
+            assertEquals("proxy:elarni-udp-fixture", traffic("b", "udp", udpPort))
+            assertEquals("", traffic("b", "udp", udpPort, "198.18.0.81", expectReply = false))
+            assertEquals(0, Native.call("readFailover").getJSONObject("status").getInt("switches"))
+            first.close()
+            traffic("a", "tcp", httpPort, expectReply = false)
+            ui.waitUntil(20_000) { repo.state.value.catalog.string("selectedNodeId") == backup }
+            assertEquals("connected", repo.state.value.connection)
+            val moved = Native.call("readFailover")
+            assertTrue("The tunnel started again: $moved", moved.optBoolean("running") && moved.getJSONObject("status").getInt("switches") == 1)
+            // Its rules came with it.
+            assertTrue(traffic("a", "tcp", httpPort, "198.18.0.81").contains("proxy:elarni-synthetic"))
+            assertTrue(second.requests > 0)
+            assertEquals("proxy:elarni-udp-fixture", traffic("b", "udp", udpPort, "198.18.0.81"))
+            assertEquals("", traffic("b", "udp", udpPort, expectReply = false))
+            // The core still holds the first server as its own tunnel, and reads that one's geofiles: an edit of its rules is
+            // one of the tunnel, wherever the selection is. Its files wait for a start under it, so it stands behind nobody.
+            call("saveRouting", obj("id" to own, "text" to profile("Primary route", "geoip:bb", "198.18.99.0/24")))
+            assertEquals("connected", repo.state.value.connection)
+            assertEquals(backup, snapshot().selected)
+            assertFalse("The tunnel kept rules its first server no longer has", Native.call("readFailover").optBoolean("running"))
+            assertEquals("", traffic("b", "udp", udpPort, expectReply = false))
+        } } } }
+    }
+
     @Test fun healthNeedsOnlyOnePassingTarget() {
         Automation.healthInterval = 1.0
         try { SocksFixture().use { first -> SocksFixture().use { second ->
@@ -1033,6 +1152,86 @@ class AndroidVpnE2E {
                 host.deleteHost()
                 ui.runOnUiThread { host.stopListening() }
             }
+        }
+    }
+
+    /** Sends [size] bytes up through the running core's SOCKS listener to the server, as an app's upload does. */
+    private fun upload(size: Int) {
+        val proxy = URI(Engine.fetchProxy!!)
+        val (user, password) = proxy.userInfo.split(":").map { it.toByteArray() }
+        Socket(proxy.host, proxy.port).use { socket ->
+            socket.soTimeout = 5000
+            val input = DataInputStream(socket.getInputStream()); val output = socket.getOutputStream()
+            fun read(count: Int) = ByteArray(count).also(input::readFully)
+            output.write(byteArrayOf(5, 1, 2)); assertEquals("SOCKS method", 2, read(2)[1].toInt())
+            output.write(byteArrayOf(1, user.size.toByte()) + user + byteArrayOf(password.size.toByte()) + password)
+            assertEquals("SOCKS login", 0, read(2)[1].toInt())
+            output.write(byteArrayOf(5, 1, 0, 1, 10, 0, 2, 2, (httpPort ushr 8).toByte(), httpPort.toByte()))
+            val reply = read(4); assertEquals("SOCKS connect", 0, reply[1].toInt())
+            read(when (reply[3].toInt()) { 1 -> 4; 4 -> 16; else -> input.readUnsignedByte() } + 2)
+            // SocksFixture reads the request's lines before it answers and closes.
+            output.write("GET / HTTP/1.1\r\nX-Fill: ${"x".repeat(size)}\r\n\r\n".toByteArray())
+            while (input.read() != -1) { }
+        }
+    }
+
+    // A recovery round holds the repository lock for up to a minute (inside the service tick itself), and a server test
+    // holds it for its timeout. Traffic sampling runs on its own 2 s job so Home's and the widget's speed keep updating
+    // in both cases.
+    @Test fun speedKeepsUpdatingWhileACommandHoldsTheLock() {
+        Automation.healthInterval = 1.0
+        Automation.roundProbeTimeout = 2
+        try { SocksFixture().use { upstream -> ServerSocket(0, 4, InetAddress.getByName("127.0.0.1")).use { silent ->
+            call("import", obj("text" to "socks://127.0.0.1:${upstream.port}#Primary\nsocks://127.0.0.1:${silent.localPort}#Silent1\nsocks://127.0.0.1:${silent.localPort}#Silent2\nsocks://127.0.0.1:${silent.localPort}#Silent3"))
+            val catalog = snapshot()
+            val nodes = catalog.nodes
+            val primary = nodes.first { it.string("name") == "Primary" }.getString("id")
+            val silents = nodes.filter { it.string("name").startsWith("Silent") }.map { it.getString("id") }
+            call("select", obj("id" to primary))
+            connect()
+            // Monitoring stays off: Home in front is reason enough to read the counters.
+            assertFalse(snapshot().settings.optBoolean("monitoringEnabled"))
+            val fast = 100_000L
+            ui.waitUntil(10_000) { repo.state.value.rate.let { it != null && it.up < fast } }
+            // 1. A command holding the repository lock (injected wait, as in e_systemPagesAnswerWhileACommandHoldsTheLock).
+            val held = java.util.concurrent.CountDownLatch(1)
+            val release = java.util.concurrent.CountDownLatch(1)
+            val executor = Executors.newSingleThreadExecutor()
+            val holder = executor.submit {
+                runCatching { runBlocking { repo.execute("read", unless = { held.countDown(); release.await(); true }) } }
+            }
+            try {
+                assertTrue("The command never took the lock", held.await(10, java.util.concurrent.TimeUnit.SECONDS))
+                try { ui.waitUntil(10_000) { upload(256 * 1024); repo.state.value.rate.let { it != null && it.up >= fast } } }
+                catch (_: androidx.compose.ui.test.ComposeTimeoutException) { }
+                val rate = repo.state.value.rate
+                assertTrue("The speed stood still while the command held the lock: $rate", rate != null && rate.up >= fast)
+                assertTrue("The speed moved only once the command ended", !holder.isDone)
+            } finally {
+                release.countDown()
+                holder.get(10, java.util.concurrent.TimeUnit.SECONDS)
+                executor.shutdown()
+            }
+            // 2. The service's own monitor tick probes 3 silent candidates (short injected 2 s timeout each) while holding the lock.
+            ui.waitUntil(10_000) { repo.state.value.rate.let { it != null && it.up < fast } }
+            call("automation", obj("configuration" to obj("schemaVersion" to 1, "enabled" to true, "policy" to "lowestLatency",
+                "subscriptionID" to catalog.sources.single().getString("id"), "nodeIDs" to JSONArray(listOf(primary) + silents),
+                "targets" to JSONArray(listOf(obj("id" to "fixture", "url" to "http://10.0.2.2:$httpPort/health", "expectedStatus" to 200, "expectedBody" to "proxy:elarni-synthetic"))))))
+            // Any uplink makes the health check due on the service's own tick, which then enters the optimization round.
+            fun tickHoldsLock() = !repo.state.value.working &&
+                runBlocking { kotlinx.coroutines.withTimeoutOrNull(150) { repo.execute("read") } } == null
+            ui.waitUntil(15_000) { upload(1024); tickHoldsLock() }
+            try { ui.waitUntil(10_000) { upload(256 * 1024); repo.state.value.rate.let { it != null && it.up >= fast } } }
+            catch (_: androidx.compose.ui.test.ComposeTimeoutException) { }
+            val roundRate = repo.state.value.rate
+            assertTrue("The speed stood still while the service tick probed candidates: $roundRate", roundRate != null && roundRate.up >= fast)
+            assertTrue("The speed moved only once the service tick's round ended", tickHoldsLock())
+        } } } finally {
+            // Cancel any in-flight round and wait for disconnect so it never holds the lock into the next test.
+            repo.requestStop()
+            ui.waitUntil(10_000) { repo.state.value.connection == "disconnected" }
+            Automation.healthInterval = 30.0
+            Automation.roundProbeTimeout = 5
         }
     }
 
@@ -1400,6 +1599,81 @@ class AndroidVpnE2E {
         }
     }
 
+    /** A request held open through the running core's SOCKS listener, which this app may use although the VPN leaves it out:
+     *  its session credentials are those of [Engine.fetchProxy]. The TUIC peer sends each TCP flow to the host's HTTP
+     *  fixture, which answers once the request is complete. */
+    private class HeldStream(proxy: String, port: Int) : AutoCloseable {
+        private val socket = Socket()
+        init {
+            val uri = URI(proxy)
+            val (user, password) = uri.userInfo.split(":", limit = 2).map { it.toByteArray(Charsets.US_ASCII) }
+            socket.soTimeout = 20_000
+            socket.connect(InetSocketAddress(uri.host, uri.port), 5000)
+            val output = socket.getOutputStream(); val input = DataInputStream(socket.getInputStream())
+            output.write(byteArrayOf(5, 1, 2))
+            assertEquals("SOCKS version", 5, input.readUnsignedByte()); assertEquals("SOCKS login method", 2, input.readUnsignedByte())
+            output.write(byteArrayOf(1, user.size.toByte()) + user + byteArrayOf(password.size.toByte()) + password)
+            assertEquals(1, input.readUnsignedByte()); assertEquals("SOCKS login", 0, input.readUnsignedByte())
+            output.write(byteArrayOf(5, 1, 0, 1) + InetAddress.getByName("198.18.0.81").address + byteArrayOf((port shr 8).toByte(), port.toByte()))
+            assertEquals(5, input.readUnsignedByte()); assertEquals("SOCKS connect", 0, input.readUnsignedByte())
+            input.readUnsignedByte()
+            val length = when (input.readUnsignedByte()) { 1 -> 4; 4 -> 16; else -> input.readUnsignedByte() }
+            input.readFully(ByteArray(length + 2))
+        }
+        fun send(text: String) { socket.getOutputStream().write(text.toByteArray(Charsets.US_ASCII)); socket.getOutputStream().flush() }
+        fun reply(): String = socket.getInputStream().readBytes().toString(Charsets.UTF_8)
+        override fun close() = socket.close()
+    }
+
+    /** The network the core started on leaving no longer restarts it (PLAN-2 PR-8): a TUIC stream opened on Wi-Fi carries the
+     *  rest of its request and the whole reply after Wi-Fi went, the core now on mobile data is the same one, and a fresh
+     *  request through the tunnel works there. The same with "Reconnect automatically" off and on. */
+    @Test fun heldTuicStreamContinuesFromWiFiToMobileData() {
+        call("import", obj("text" to tuicFixtureProfile("Held stream fixture", "native").toString()))
+        call("select", obj("id" to snapshot().nodes.single().getString("id")))
+        val connectivity = ui.activity.getSystemService(android.net.ConnectivityManager::class.java)
+        fun on(network: android.net.Network?, transport: Int) = connectivity.getNetworkCapabilities(network)?.hasTransport(transport) == true
+        val wifi = android.net.NetworkCapabilities.TRANSPORT_WIFI; val cellular = android.net.NetworkCapabilities.TRANSPORT_CELLULAR
+        fun ssid() = Regex("connected to \"(.+?)\"").find(shell("cmd wifi status"))?.groupValues?.get(1)
+        val ssid = joinedWiFi()
+        try {
+            val results = mutableListOf<String>()
+            for (reconnect in listOf(false, true)) {
+                call("settings", obj("settings" to obj("onDemandEnabled" to reconnect)))
+                // Each round's core starts on Wi-Fi: a core that followed mobile data stays there when Wi-Fi returns.
+                repo.requestStop(); ui.waitUntil(10_000) { repo.state.value.connection == "disconnected" }
+                ui.waitUntil(30_000) { on(repo.engine.physical(), wifi) }
+                connect()
+                recoveryMillis { on(repo.engine.physical(), wifi) && on(repo.engine.network, wifi) }
+                val core = repo.engine.endpoints
+                assertNotNull("A running core keeps the endpoints its start applied", core)
+                HeldStream(Engine.fetchProxy!!, httpPort).use { stream ->
+                    stream.send("GET /fixture HTTP/1.1\r\nHost: fixture.elarni.test\r\n")
+                    val left = android.os.SystemClock.elapsedRealtime()
+                    shell("cmd wifi set-wifi-enabled disabled")
+                    ui.waitUntil(30_000) { on(repo.engine.physical(), cellular) }
+                    // The repository has followed the move: the core it runs uses mobile data now.
+                    ui.waitUntil(30_000) { on(repo.engine.network, cellular) }
+                    assertSame("Reconnect $reconnect: the move restarted the core", core, repo.engine.endpoints)
+                    assertEquals("connected", repo.state.value.connection)
+                    stream.send("Connection: close\r\n\r\n")
+                    val reply = stream.reply()
+                    results += "reconnect ${if (reconnect) "on" else "off"}: held stream answered ${android.os.SystemClock.elapsedRealtime() - left} ms after Wi-Fi went"
+                    assertTrue("Reconnect $reconnect: the held stream's reply after the move: $reply", reply.contains("proxy:elarni-synthetic"))
+                }
+                val fresh = recoveryMillis { on(repo.engine.physical(), cellular) }
+                assertTrue("Reconnect $reconnect: a fresh request on mobile data took $fresh ms", fresh < 30_000)
+                assertSame("Reconnect $reconnect: no restart after the move either", core, repo.engine.endpoints)
+                shell("cmd wifi set-wifi-enabled enabled"); shell("cmd wifi connect-network $ssid open")
+                ui.waitUntil(30_000) { ssid() != null }
+            }
+            measured("held TUIC stream (API ${android.os.Build.VERSION.SDK_INT}) " + results.joinToString("; "))
+        } finally {
+            // Later tests need Wi-Fi joined; the test's own failure, if any, stays the one reported.
+            runCatching { shell("cmd wifi set-wifi-enabled enabled"); shell("cmd wifi connect-network $ssid open"); ui.waitUntil(30_000) { ssid() != null } }
+        }
+    }
+
     /** A phone left on a table: screen off and Doze with the VPN up for sleepMinutes (10 unless the runner
      *  passes another; fractions allowed), then the time from waking to a proxied reply. The VPN must not go down meanwhile. */
     @Test fun screenOffInDozeThenWakeCarriesTraffic() {
@@ -1619,8 +1893,8 @@ private fun testDestination(target: ByteArray): Boolean {
 }
 
 /** Synthetic SOCKS peer never opens an outbound connection; it answers only local test payloads. */
-private class SocksFixture(private val status: Int = 200, port: Int = 0) : AutoCloseable {
-    private val listener = ServerSocket(port, 32, InetAddress.getByName("127.0.0.1"))
+private class SocksFixture(private val status: Int = 200, port: Int = 0, address: String = "127.0.0.1") : AutoCloseable {
+    private val listener = ServerSocket(port, 32, InetAddress.getByName(address))
     private val executor = Executors.newCachedThreadPool()
     private val sockets = java.util.concurrent.ConcurrentLinkedQueue<AutoCloseable>()
     @Volatile var requests = 0

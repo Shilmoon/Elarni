@@ -6,6 +6,7 @@ import (
 	"io"
 	"net"
 	"os"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -24,10 +25,51 @@ func TestMain(m *testing.M) {
 	os.Exit(m.Run())
 }
 
-// relay stands in for the network between a client and a server until it is cut.
+// relay stands in for the network between a client and a server until it is cut. offline stands for no
+// network at all: no route to the server, and the client's sends fail.
 type relay struct {
 	net.PacketConn
-	cut atomic.Bool
+	cut     atomic.Bool
+	offline atomic.Bool
+	held    atomic.Pointer[chan struct{}] // closed when the client's held sends may go
+}
+
+// holdSends makes the client's sends wait, as behind a send queue that does not drain, until release.
+func (r *relay) holdSends(t *testing.T) (release func()) {
+	gate := make(chan struct{})
+	r.held.Store(&gate)
+	release = sync.OnceFunc(func() { r.held.Store(nil); close(gate) })
+	t.Cleanup(release)
+	return release
+}
+
+// gap starts or ends a time without any network.
+func (r *relay) gap(on bool) {
+	r.offline.Store(on)
+	r.cut.Store(on)
+}
+
+func (r *relay) route() internet.RouteState {
+	if r.offline.Load() {
+		return internet.RouteMissing
+	}
+	return internet.RouteAvailable
+}
+
+// gapSocket is a client socket whose sends fail as without a network while its relay is offline.
+type gapSocket struct {
+	net.PacketConn
+	r *relay
+}
+
+func (s *gapSocket) WriteTo(p []byte, addr net.Addr) (int, error) {
+	if gate := s.r.held.Load(); gate != nil {
+		<-*gate
+	}
+	if s.r.offline.Load() {
+		return 0, &net.OpError{Op: "write", Net: "udp", Err: os.NewSyscallError("sendto", errNetworkUnreachable)}
+	}
+	return s.PacketConn.WriteTo(p, addr)
 }
 
 func newRelay(t *testing.T, server net.Addr) *relay {
@@ -99,20 +141,38 @@ func echoServer(t *testing.T) *quic.Listener {
 
 // pooledClient is a client in the pool whose connection reaches the server through r.
 func pooledClient(t *testing.T, r *relay) *client {
+	return pooledClientWith(t, r, &internet.QuicParams{DisableChromeParrot: true})
+}
+
+func pooledClientWith(t *testing.T, r *relay, params *internet.QuicParams) *client {
 	socket, err := net.ListenPacket("udp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
 	}
-	tr := &quic.Transport{Conn: socket}
+	tr := &quic.Transport{Conn: &gapSocket{PacketConn: socket, r: r}}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	conn, err := tr.Dial(ctx, r.LocalAddr(), &gotls.Config{InsecureSkipVerify: true, NextProtos: []string{"h3"}}, newQuicConfig(&internet.QuicParams{DisableChromeParrot: true}))
+	conn, err := tr.Dial(ctx, r.LocalAddr(), &gotls.Config{InsecureSkipVerify: true, NextProtos: []string{"h3"}}, newQuicConfig(params))
 	if err != nil {
 		t.Fatal(err)
 	}
-	c := &client{lock: make(chan struct{}, 1), current: &connection{Conn: conn, tr: tr, pktConn: socket}}
+	// The dial returns before the server has the client's Finished: a cut right after it would leave the
+	// server unable to read anything the client sends. An answer to a 1-RTT PING shows it has the keys.
+	received := conn.ConnectionStats().PacketsReceived
+	for conn.ConnectionStats().PacketsReceived == received {
+		if ctx.Err() != nil {
+			t.Fatal("the server did not confirm the handshake")
+		}
+		conn.Ping()
+		time.Sleep(10 * time.Millisecond)
+	}
+	conn.SetNetworkGapHold(func() bool { return r.route() == internet.RouteMissing })
+	c := &client{lock: make(chan struct{}, 1), current: &connection{Conn: conn, tr: tr, pktConn: socket, route: r.route}}
 	key := dialerConf{xnet.DestinationFromAddr(socket.LocalAddr()), &internet.MemoryStreamConfig{}}
 	initmanager.Do(manager.start)
+	for manager.watchPathPending() {
+		time.Sleep(5 * time.Millisecond)
+	}
 	manager.Lock()
 	manager.m[key] = c
 	manager.Unlock()
@@ -143,6 +203,9 @@ func echoes(conn stat.Connection) error {
 // retired waits until the socket path signal moved c off its connection, and returns that connection.
 func retired(t *testing.T, c *client) *connection {
 	old, _, _ := c.state()
+	if old == nil {
+		t.Fatal("connection was already retired before retired() ran")
+	}
 	internet.SocketPathChanged()
 	for deadline := time.Now().Add(2 * time.Second); ; time.Sleep(10 * time.Millisecond) {
 		if current, n, _ := c.state(); current == nil && n == 1 {
@@ -202,6 +265,97 @@ func TestPathChangeClosesAConnectionThatStoppedAnswering(t *testing.T) {
 	}
 	if err := echoes(stream); err == nil {
 		t.Fatal("a stream on a closed connection still echoed")
+	}
+}
+
+// A path change hands new streams to a fresh dial. In a handoff's gap, before the new network is
+// up, that dial fails at once, and every new flow failed for those seconds, although the old
+// connection, whose socket follows the route, went on once the network was back.
+func TestNewStreamsUseTheRetiredConnectionWhileAFreshDialFails(t *testing.T) {
+	defer func(d time.Duration) { dialTimeout = d }(dialTimeout)
+	dialTimeout = 150 * time.Millisecond
+	failingDials := func(r *relay) *client { return failingDialsClient(t, r) }
+	c := failingDials(newRelay(t, echoServer(t).Addr()))
+	old := retired(t, c)
+	for deadline := time.Now().Add(2*probeBound + time.Second); !old.watch.Proven(); time.Sleep(10 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatal("retired connection did not answer after the move")
+		}
+	}
+	stream, err := c.tcp(context.Background())
+	if err != nil {
+		t.Fatalf("a new stream failed while the old connection still answered: %v", err)
+	}
+	defer stream.Close()
+	if err := echoes(stream); err != nil {
+		t.Fatalf("a new stream on the old connection broke: %v", err)
+	}
+	if old.streams.Load() != 1 {
+		t.Fatalf("the new stream is not on the old connection (%d streams there)", old.streams.Load())
+	}
+	// A connection that stopped answering is closed, and new streams do not wait on it.
+	r := newRelay(t, echoServer(t).Addr())
+	c = failingDials(r)
+	r.cut.Store(true)
+	old = retired(t, c)
+	select {
+	case <-old.Context().Done():
+	case <-time.After(probeBound + time.Second):
+		t.Fatal("a connection on a dead path stayed open")
+	}
+	started := time.Now()
+	if late, err := c.tcp(context.Background()); err == nil {
+		late.Close()
+		t.Fatal("a new stream opened on a closed connection")
+	}
+	if elapsed := time.Since(started); elapsed > dialTimeout+time.Second {
+		t.Errorf("a new stream took %v to fail, dial bound %v", elapsed, dialTimeout)
+	}
+}
+
+// A dead retired connection must not take fallback streams before its check closes it, and a
+// server-side TLS/auth rejection on a fresh dial must not silently ride the retired connection.
+func TestFallbackRefusesUnprovenOrAuthRejectedDials(t *testing.T) {
+	defer func(d time.Duration) { dialTimeout = d }(dialTimeout)
+	dialTimeout = 150 * time.Millisecond
+
+	silent, err := net.ListenPacket("udp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer silent.Close()
+
+	// Case 1: old connection's path died and check is still running (unanswered).
+	r := newRelay(t, echoServer(t).Addr())
+	c := pooledClient(t, r)
+	c.dest, c.config, c.tlsConfig = xnet.DestinationFromAddr(silent.LocalAddr()), &Config{}, &gotls.Config{InsecureSkipVerify: true}
+	r.cut.Store(true)
+	old := retired(t, c)
+	started := time.Now()
+	if late, err := c.tcp(context.Background()); err == nil {
+		late.Close()
+		t.Fatal("a new stream fell back to an unproven dead retired connection")
+	}
+	if elapsed := time.Since(started); elapsed > dialTimeout+time.Second {
+		t.Fatalf("stream waited %v instead of failing right after dialTimeout (%v)", elapsed, dialTimeout)
+	}
+	old.close()
+
+	// Case 2: old connection answered, but fresh dial fails TLS verification against the server.
+	r2 := newRelay(t, echoServer(t).Addr())
+	c2 := pooledClient(t, r2)
+	c2.dest = xnet.DestinationFromAddr(r2.LocalAddr())
+	c2.config = &Config{}
+	c2.tlsConfig = &gotls.Config{ServerName: "localhost", NextProtos: []string{"h3"}}
+	old2 := retired(t, c2)
+	for deadline := time.Now().Add(2*probeBound + time.Second); !old2.watch.Proven(); time.Sleep(10 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatal("healthy retired connection did not answer")
+		}
+	}
+	if bad, err := c2.tcp(context.Background()); err == nil {
+		bad.Close()
+		t.Fatal("a server TLS verification failure silently fell back to the retired connection")
 	}
 }
 
@@ -292,4 +446,16 @@ func TestConcurrentDialsShareOneBoundedDial(t *testing.T) {
 	if len(seen) != 1 {
 		t.Errorf("5 concurrent flows dialed from %d sockets, want 1", len(seen))
 	}
+}
+
+// failingDialsClient is a pooled client through r whose fresh dials go where nothing answers.
+func failingDialsClient(t *testing.T, r *relay) *client {
+	silent, err := net.ListenPacket("udp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { silent.Close() })
+	c := pooledClient(t, r)
+	c.dest, c.config, c.tlsConfig = xnet.DestinationFromAddr(silent.LocalAddr()), &Config{}, &gotls.Config{InsecureSkipVerify: true}
+	return c
 }

@@ -29,6 +29,7 @@ import (
 	"github.com/xtls/xray-core/common/log"
 	"github.com/xtls/xray-core/common/platform/filesystem"
 	"github.com/xtls/xray-core/proxy/tun"
+	"github.com/xtls/xray-core/transport/internet"
 	"golang.org/x/sys/windows"
 	"golang.zx2c4.com/wireguard/windows/tunnel/winipcfg"
 )
@@ -43,6 +44,7 @@ var vpnBroker struct {
 	up      bool   // the child's tunnel started and was neither stopped nor lost, in pipe order
 	assets  string // the revision of the child's last started tunnel, whose files it may still hold
 	metrics *xray.RuntimeMetrics
+	path    *uint64 // the child's path generation, once its running tunnel reported it
 	replies chan vpnReply
 }
 
@@ -57,6 +59,8 @@ type vpnRequest struct {
 	UDPMaxConnections int                       `json:"udpMaxConnections"`
 	RoutePolicy       *share.WindowsRoutePolicy `json:"routePolicy"`
 	RecordDiagnostics bool                      `json:"recordDiagnostics"`
+	// The servers the core changes between by itself (failover.go); none without it.
+	Failover *xray.FailoverSpec `json:"failover"`
 }
 type vpnHandshake struct {
 	Version           int                       `json:"version"`
@@ -74,6 +78,7 @@ type vpnHandshake struct {
 	UDPMaxConnections int                       `json:"udpMaxConnections"`
 	RoutePolicy       *share.WindowsRoutePolicy `json:"routePolicy"`
 	RecordDiagnostics bool                      `json:"recordDiagnostics"`
+	Failover          *xray.FailoverSpec        `json:"failover,omitempty"`
 }
 
 type vpnReply struct {
@@ -85,6 +90,10 @@ type vpnReply struct {
 	// The connections view's entries that changed since the last frame.
 	Connections *xray.ConnectionsResult `json:"connections,omitempty"`
 	Lost        bool                    `json:"lost,omitempty"` // the tunnel ended without a stop; the child waits
+	// The failover's status, when it changed.
+	Failover *xray.FailoverStatus `json:"failover,omitempty"`
+	// The child's path generation (SocketPathChanged calls), sent when it changed and first by each tunnel.
+	PathGeneration *uint64 `json:"pathGeneration,omitempty"`
 }
 
 // SHELLEXECUTEINFOW is pointer-aligned by Go on the supported Windows x64 build.
@@ -209,11 +218,14 @@ func startVPN(payload json.RawMessage) (any, error) {
 	vpnBroker.Lock()
 	pipe, process, replies := vpnBroker.pipe, vpnBroker.process, vpnBroker.replies
 	vpnBroker.metrics = nil
+	vpnBroker.path = nil
 	vpnBroker.assets = "" // until the child confirms this start
 	vpnBroker.Unlock()
 	if pipe == nil {
 		return nil, errors.New("cancelled")
 	}
+	// The last tunnel's selector went with it.
+	relayFailover(nil)
 	handshake := request.handshake("")
 	handshake.ReuseAssets = reuse
 	reply, ok, err := sendVPNStart(pipe, replies, handshake, assets)
@@ -276,7 +288,7 @@ func sendVPNStart(pipe io.Writer, replies <-chan vpnReply, handshake vpnHandshak
 func (request vpnRequest) handshake(action string) vpnHandshake {
 	return vpnHandshake{Version: 1, Action: action, Config: request.Config, AssetRevision: request.AssetRevision, MemoryLimitMB: request.MemoryLimitMB,
 		LogLevel: request.LogLevel, StreamMetrics: request.StreamMetrics, TCPMaxConnections: request.TCPMaxConnections, UDPMaxConnections: request.UDPMaxConnections,
-		RoutePolicy: request.RoutePolicy, RecordDiagnostics: request.RecordDiagnostics}
+		RoutePolicy: request.RoutePolicy, RecordDiagnostics: request.RecordDiagnostics, Failover: request.Failover}
 }
 
 // reloadVPN hands the running tunnel another configuration. vpn_reload_restart says the tunnel
@@ -320,6 +332,7 @@ func stopVPN(payload json.RawMessage) (any, error) {
 	vpnBroker.Lock()
 	pipe, replies := vpnBroker.pipe, vpnBroker.replies
 	vpnBroker.metrics = nil
+	vpnBroker.path = nil
 	vpnBroker.Unlock()
 	if pipe == nil {
 		return nil, errors.New("vpn_failed")
@@ -374,6 +387,7 @@ func connectVPN() error {
 	vpnBroker.up = false
 	vpnBroker.assets = ""
 	vpnBroker.metrics = nil
+	vpnBroker.path = nil
 	vpnBroker.Unlock()
 	connected := make(chan error, 1)
 	go func() {
@@ -435,39 +449,51 @@ func connectVPN() error {
 	vpnBroker.Lock()
 	vpnBroker.replies = replies
 	vpnBroker.Unlock()
-	go func() {
-		defer close(replies)
-		for {
-			var reply vpnReply
-			if readFrame(pipe, &reply) != nil {
-				return
+	go readVPNReplies(pipe, replies)
+	return nil
+}
+
+// readVPNReplies reads what the child writes until its pipe ends: the answers to commands go to
+// replies, and what the child says by itself is kept for the app's session.
+func readVPNReplies(pipe *os.File, replies chan<- vpnReply) {
+	defer close(replies)
+	for {
+		var reply vpnReply
+		if readFrame(pipe, &reply) != nil {
+			return
+		}
+		// Metrics, log lines, connections, the failover's status, the path generation and a tunnel loss are events, not replies.
+		event := reply.Metrics != nil || len(reply.Logs) > 0 || reply.Connections != nil || reply.Failover != nil || reply.Lost || reply.PathGeneration != nil
+		vpnBroker.Lock()
+		if vpnBroker.pipe == pipe && !vpnBroker.closed {
+			if reply.Metrics != nil || reply.Lost {
+				vpnBroker.metrics = reply.Metrics
 			}
-			// Metrics, log lines, connections and a tunnel loss are events, not replies.
-			event := reply.Metrics != nil || len(reply.Logs) > 0 || reply.Connections != nil || reply.Lost
-			vpnBroker.Lock()
-			if vpnBroker.pipe == pipe && !vpnBroker.closed {
-				if reply.Metrics != nil || reply.Lost {
-					vpnBroker.metrics = reply.Metrics
-				}
-				xray.AppendLogs(reply.Logs)
-				relayedConnections.add(reply.Connections)
-				if reply.Lost {
-					vpnBroker.up = false
-				} else if !event {
-					vpnBroker.up = reply.Ready && reply.Adapter != ""
-				}
+			if reply.PathGeneration != nil {
+				vpnBroker.path = reply.PathGeneration
+			} else if reply.Lost {
+				vpnBroker.path = nil
 			}
-			vpnBroker.Unlock()
-			if !event {
-				select {
-				case replies <- reply:
-				default:
-					return
-				}
+			xray.AppendLogs(reply.Logs)
+			relayedConnections.add(reply.Connections)
+			if reply.Failover != nil || reply.Lost {
+				relayFailover(reply.Failover)
+			}
+			if reply.Lost {
+				vpnBroker.up = false
+			} else if !event {
+				vpnBroker.up = reply.Ready && reply.Adapter != ""
 			}
 		}
-	}()
-	return nil
+		vpnBroker.Unlock()
+		if !event {
+			select {
+			case replies <- reply:
+			default:
+				return
+			}
+		}
+	}
 }
 
 func platformMetrics() (xray.RuntimeMetrics, error) {
@@ -477,6 +503,15 @@ func platformMetrics() (xray.RuntimeMetrics, error) {
 		return xray.RuntimeMetrics{}, errors.New("not_running")
 	}
 	return *vpnBroker.metrics, nil
+}
+
+func platformPathGeneration() (uint64, bool) {
+	vpnBroker.Lock()
+	defer vpnBroker.Unlock()
+	if vpnBroker.closed || vpnBroker.path == nil {
+		return 0, false
+	}
+	return *vpnBroker.path, true
 }
 
 func platformTunnelUp() bool {
@@ -508,7 +543,9 @@ func platformStop() error {
 	vpnBroker.process = 0
 	vpnBroker.up = false
 	vpnBroker.metrics = nil
+	vpnBroker.path = nil
 	vpnBroker.Unlock()
+	relayFailover(nil)
 	if pipe != nil {
 		windows.CancelIoEx(windows.Handle(pipe.Fd()), nil)
 		windows.DisconnectNamedPipe(windows.Handle(pipe.Fd()))
@@ -1040,6 +1077,9 @@ func runVPNTunnel(pipe io.Writer, parent windows.Handle, request vpnCommand, com
 	if writeFrame(pipe, map[string]any{"ready": true, "adapter": iface.Alias()}) != nil {
 		return 1, true, true
 	}
+	// Its probes leave by the servers' outbounds, whose sockets are bound to the physical network as
+	// the tunnel's are. It stops with the core.
+	startFailover(request.Failover)
 	// Windows keeps a connection on the network it was opened on: one opened before this tunnel
 	// would run outside it for as long as it lives, and a listed app that was already running
 	// would skip per-app routing until it reconnects.
@@ -1049,6 +1089,10 @@ func runVPNTunnel(pipe io.Writer, parent windows.Handle, request vpnCommand, com
 	defer ticker.Stop()
 	var gate metricsGate
 	var connections connectionsCursor
+	var failover failoverCursor
+	// The path generation last sent to the broker, which passes it on to the app.
+	var pathSent bool
+	var pathLast uint64
 	for {
 		select {
 		case <-closed:
@@ -1078,11 +1122,20 @@ func runVPNTunnel(pipe io.Writer, parent windows.Handle, request vpnCommand, com
 			if state, err := windows.WaitForSingleObject(parent, 0); err != nil || state != uint32(windows.WAIT_TIMEOUT) {
 				return 1, true, true
 			}
+			// The tunnel ends when its core stopped or lost its TUN, or when its adapter is gone; the
+			// lines that say why go out first.
+			lastLogs := func() {
+				if logs := xray.ReadLogs(logCursor).Entries; len(logs) > 0 {
+					_ = writeFrame(pipe, vpnReply{Logs: logs})
+				}
+			}
 			if !xray.GetXrayState() {
+				lastLogs()
 				return 1, true, false
 			}
 			// A disabled or removed adapter carries nothing while the core keeps running.
 			if current, err := iface.InterfaceLUID.Interface(); err != nil || current.OperStatus != winipcfg.IfOperStatusUp {
+				lastLogs()
 				return 1, true, false
 			}
 			if sleep.resumed() {
@@ -1102,7 +1155,11 @@ func runVPNTunnel(pipe io.Writer, parent windows.Handle, request vpnCommand, com
 				}
 				reply.Connections = connections.read()
 			}
-			if (reply.Metrics != nil || reply.Logs != nil || reply.Connections != nil) && writeFrame(pipe, reply) != nil {
+			reply.Failover = failover.read()
+			if generation := internet.PathGeneration(); !pathSent || generation != pathLast {
+				reply.PathGeneration, pathSent, pathLast = &generation, true, generation
+			}
+			if (reply.Metrics != nil || reply.Logs != nil || reply.Connections != nil || reply.Failover != nil || reply.PathGeneration != nil) && writeFrame(pipe, reply) != nil {
 				return 1, true, true
 			}
 		}

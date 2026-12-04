@@ -78,6 +78,92 @@ func TestHijackedQueriesAlwaysGetAnAnswer(t *testing.T) {
 	}
 }
 
+// failingFirst fails its first lookups and answers the ones after: the resolver behind a server
+// that went silent, then behind the one the traffic moved to.
+type failingFirst struct {
+	staticClient
+	failures, lookups *int
+}
+
+func (c failingFirst) LookupIP(string, dns.IPOption) ([]net.IP, uint32, error) {
+	if *c.lookups++; *c.lookups <= *c.failures {
+		return nil, 0, errors.New("returning nil for domain example.test").Base(errors.New("record not found"))
+	}
+	return c.ips, 60, nil
+}
+
+// Elarni: a lookup fails while the server in use is failing, seconds before the core moves the traffic
+// to another one. Its SERVFAIL was the last word on the name for about a minute: macOS keeps a failed
+// answer that long, so the name stayed dead after everything else worked again. What OnFailedLookup
+// set says whether the traffic moved; the lookup is then made once more and its answer sent.
+func TestALookupThatFailedIsMadeAgainOnceTheTrafficMoved(t *testing.T) {
+	answer := func(client dns.Client) dnsmessage.Message {
+		t.Helper()
+		messages := make(capturedMessages, 1)
+		timer := signal.CancelAfterInactivity(context.Background(), func() {}, time.Minute)
+		(&Handler{client: client}).handleIPQuery(7, dnsmessage.TypeA, "example.test.", "", dnsAsker{}, messages, timer, 512)
+		timer.SetTimeout(0)
+		var msg dnsmessage.Message
+		select {
+		case b := <-messages:
+			common.Must(msg.Unpack(b.Bytes()))
+		default:
+			t.Fatal("no answer")
+		}
+		return msg
+	}
+	address := staticClient{ips: []net.IP{net.ParseIP("192.0.2.1")}}
+	for _, c := range []struct {
+		name     string
+		moved    bool
+		failures int
+		rCode    dnsmessage.RCode
+		lookups  int
+	}{
+		{"the traffic moved", true, 1, dnsmessage.RCodeSuccess, 2},
+		{"the traffic stayed", false, 1, dnsmessage.RCodeServerFailure, 1},
+		// One more try, not a loop: the server it moved to may fail the lookup too.
+		{"the traffic moved and the lookup fails again", true, 2, dnsmessage.RCodeServerFailure, 2},
+	} {
+		lookups, asked, before := 0, time.Time{}, time.Now()
+		forget := OnFailedLookup(func(at time.Time) bool {
+			asked = at
+			return c.moved
+		})
+		msg := answer(failingFirst{address, &c.failures, &lookups})
+		forget()
+		if msg.RCode != c.rCode || lookups != c.lookups || len(msg.Answers) != map[bool]int{true: 1}[c.rCode == dnsmessage.RCodeSuccess] {
+			t.Errorf("%s: rcode %v with %d answers after %d lookups, want %v after %d", c.name, msg.RCode, len(msg.Answers), lookups, c.rCode, c.lookups)
+		}
+		if asked.Before(before) || asked.After(time.Now()) {
+			t.Errorf("%s: asked about a lookup made at %v, not at its own time", c.name, asked)
+		}
+	}
+	// An answer, an empty one and a name that does not exist are not failures: nothing is asked.
+	forget := OnFailedLookup(func(time.Time) bool {
+		t.Error("asked about a lookup that did not fail")
+		return true
+	})
+	for _, client := range []staticClient{address, {err: dns.ErrEmptyResponse},
+		{err: errors.New("returning nil for domain example.test").Base(dns.RCodeError(dnsmessage.RCodeNameError))}} {
+		answer(client)
+	}
+	forget()
+	// Taken off, it is asked no more; an older one's forget leaves a newer one in place.
+	failures, lookups := 1, 0
+	if msg := answer(failingFirst{address, &failures, &lookups}); msg.RCode != dnsmessage.RCodeServerFailure || lookups != 1 {
+		t.Errorf("with nothing set: rcode %v after %d lookups", msg.RCode, lookups)
+	}
+	older := OnFailedLookup(func(time.Time) bool { return false })
+	newer := OnFailedLookup(func(time.Time) bool { return true })
+	older()
+	lookups = 0
+	if msg := answer(failingFirst{address, &failures, &lookups}); msg.RCode != dnsmessage.RCodeSuccess {
+		t.Errorf("an older selector's end took the newer one's off: rcode %v", msg.RCode)
+	}
+	newer()
+}
+
 type udpDialer struct{ upstream *net.UDPAddr }
 
 func (d udpDialer) Dial(context.Context, net.Destination) (stat.Connection, error) {
@@ -125,12 +211,354 @@ func TestQueriesSentUpstreamGetTheUpstreamReply(t *testing.T) {
 }
 
 func testQuery() []byte {
-	builder := dnsmessage.NewBuilder(nil, dnsmessage.Header{ID: 1, RecursionDesired: true})
+	return namedQuery(1, "example.test.", dnsmessage.TypeA)
+}
+
+func namedQuery(id uint16, name string, qType dnsmessage.Type) []byte {
+	builder := dnsmessage.NewBuilder(nil, dnsmessage.Header{ID: id, RecursionDesired: true})
 	common.Must(builder.StartQuestions())
-	common.Must(builder.Question(dnsmessage.Question{Name: dnsmessage.MustNewName("example.test."), Type: dnsmessage.TypeA, Class: dnsmessage.ClassINET}))
+	common.Must(builder.Question(dnsmessage.Question{Name: dnsmessage.MustNewName(name), Type: qType, Class: dnsmessage.ClassINET}))
 	query, err := builder.Finish()
 	common.Must(err)
 	return query
+}
+
+// scopedClient is a DNS client whose domain rules give voice.test the server scoped.
+type scopedClient struct {
+	staticClient
+	scoped net.Destination
+}
+
+func (c scopedClient) ServerFor(domain string) (net.Destination, bool) {
+	return c.scoped, domain == "voice.test."
+}
+
+// failingDialer fails every dial to unreachable, and reports it, and dials the others as udpDialer.
+type failingDialer struct {
+	udpDialer
+	unreachable net.Destination
+	failed      chan net.Destination
+}
+
+func (d failingDialer) Dial(ctx context.Context, dest net.Destination) (stat.Connection, error) {
+	if dest == d.unreachable {
+		d.failed <- dest
+		return nil, errors.New("unreachable")
+	}
+	return d.udpDialer.Dial(ctx, dest)
+}
+
+// Elarni: a query for a name that the domain rules give a server of its own goes to that server; when
+// it cannot be reached the query is lost, as it would be on the way there, but the asker's other
+// queries on the same flow still get their answers, and the next one for that server tries again.
+func TestAScopedServerThatCannotBeDialedLeavesTheFlowOpen(t *testing.T) {
+	upstream, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.ParseIP("127.0.0.1")})
+	common.Must(err)
+	defer upstream.Close()
+	go func() {
+		packet := make([]byte, 512)
+		for {
+			n, from, err := upstream.ReadFromUDP(packet)
+			if err != nil {
+				return
+			}
+			upstream.WriteToUDP(append([]byte("reply:"), packet[:n]...), from)
+		}
+	}()
+	scoped := net.UDPDestination(net.ParseAddress("192.0.2.70"), 53)
+	h := &Handler{client: scopedClient{scoped: scoped}, timeout: time.Minute, rules: []*DNSRule{{action: RuleAction_Direct}}}
+	reader, writer := pipe.New(pipe.WithoutSizeLimit())
+	replies := make(capturedWrites, 4)
+	dialer := failingDialer{udpDialer{upstream.LocalAddr().(*net.UDPAddr)}, scoped, make(chan net.Destination, 4)}
+	ctx := session.ContextWithOutbounds(context.Background(), []*session.Outbound{{Target: net.UDPDestination(net.ParseAddress("192.0.2.53"), 53)}})
+	done := make(chan error, 1)
+	go func() { done <- h.Process(ctx, &transport.Link{Reader: reader, Writer: replies}, dialer) }()
+	dialFails := func(what string) {
+		t.Helper()
+		select {
+		case <-dialer.failed:
+		case err := <-done:
+			t.Fatalf("%s: the flow ended: %v", what, err)
+		case <-time.After(5 * time.Second):
+			t.Fatalf("%s: the scoped server was never dialed", what)
+		}
+	}
+
+	common.Must(writer.WriteMultiBuffer(buf.MergeBytes(nil, namedQuery(1, "voice.test.", dnsmessage.TypeSRV))))
+	dialFails("first query for the scoped server")
+	query := namedQuery(2, "example.test.", dnsmessage.TypeSRV)
+	common.Must(writer.WriteMultiBuffer(buf.MergeBytes(nil, query)))
+	select {
+	case mb := <-replies:
+		if got := mb.String(); got != "reply:"+string(query) {
+			t.Fatalf("reply %q, want the default upstream's", got)
+		}
+		buf.ReleaseMulti(mb)
+	case err := <-done:
+		t.Fatalf("the flow ended: %v", err)
+	case <-time.After(5 * time.Second):
+		t.Fatal("no reply from the default upstream")
+	}
+	common.Must(writer.WriteMultiBuffer(buf.MergeBytes(nil, namedQuery(3, "voice.test.", dnsmessage.TypeSRV))))
+	dialFails("next query for the scoped server")
+
+	writer.Close()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the flow did not end with its asker")
+	}
+}
+
+// hangingScopedDialer blocks every dial to hanging until ctx is canceled, and dials everything else via udpDialer.
+type hangingScopedDialer struct {
+	udpDialer
+	hanging  net.Destination
+	started  chan struct{}
+	canceled chan struct{}
+}
+
+func (d hangingScopedDialer) Dial(ctx context.Context, dest net.Destination) (stat.Connection, error) {
+	if dest == d.hanging {
+		d.started <- struct{}{}
+		<-ctx.Done()
+		d.canceled <- struct{}{}
+		return nil, ctx.Err()
+	}
+	return d.udpDialer.Dial(ctx, dest)
+}
+
+// Elarni: a scoped server whose dial hangs must not block the request loop from reading and
+// answering hijacked A/AAAA or default-upstream queries on the same flow.
+func TestHangingScopedDialDoesNotBlockOtherQueriesOnSameFlow(t *testing.T) {
+	upstream, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.ParseIP("127.0.0.1")})
+	common.Must(err)
+	defer upstream.Close()
+	go func() {
+		packet := make([]byte, 512)
+		for {
+			n, from, err := upstream.ReadFromUDP(packet)
+			if err != nil {
+				return
+			}
+			upstream.WriteToUDP(append([]byte("reply:"), packet[:n]...), from)
+		}
+	}()
+
+	scoped := net.TCPDestination(net.ParseAddress("192.0.2.70"), 5300)
+	h := &Handler{
+		client:  scopedClient{staticClient: staticClient{ips: []net.IP{net.ParseIP("192.0.2.99")}}, scoped: scoped},
+		timeout: time.Minute,
+		rules: []*DNSRule{
+			{action: RuleAction_Hijack, qTypes: []uint16{uint16(dnsmessage.TypeA)}},
+			{action: RuleAction_Direct},
+		},
+	}
+	reader, writer := pipe.New(pipe.WithoutSizeLimit())
+	replies := make(capturedWrites, 4)
+	dialer := hangingScopedDialer{
+		udpDialer: udpDialer{upstream.LocalAddr().(*net.UDPAddr)},
+		hanging:   scoped,
+		started:   make(chan struct{}, 1),
+		canceled:  make(chan struct{}, 1),
+	}
+	ctx := session.ContextWithOutbounds(context.Background(), []*session.Outbound{{Target: net.UDPDestination(net.ParseAddress("192.0.2.53"), 53)}})
+	done := make(chan error, 1)
+	go func() { done <- h.Process(ctx, &transport.Link{Reader: reader, Writer: replies}, dialer) }()
+
+	common.Must(writer.WriteMultiBuffer(buf.MergeBytes(nil, namedQuery(1, "voice.test.", dnsmessage.TypeSRV))))
+	select {
+	case <-dialer.started:
+	case <-time.After(5 * time.Second):
+		t.Fatal("scoped dial never started")
+	}
+
+	// While the scoped dial hangs, send a hijacked A query and a default-upstream SRV query.
+	common.Must(writer.WriteMultiBuffer(buf.MergeBytes(nil, namedQuery(2, "example.test.", dnsmessage.TypeA))))
+	select {
+	case mb := <-replies:
+		var msg dnsmessage.Message
+		common.Must(msg.Unpack([]byte(mb.String())))
+		buf.ReleaseMulti(mb)
+		if msg.ID != 2 || len(msg.Answers) != 1 {
+			t.Fatalf("hijacked A reply: id %d answers %d, want id 2 with 1 answer", msg.ID, len(msg.Answers))
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("hijacked A query was blocked by hanging scoped dial")
+	}
+
+	defaultQuery := namedQuery(3, "other.test.", dnsmessage.TypeSRV)
+	common.Must(writer.WriteMultiBuffer(buf.MergeBytes(nil, defaultQuery)))
+	select {
+	case mb := <-replies:
+		got := mb.String()
+		buf.ReleaseMulti(mb)
+		if got != "reply:"+string(defaultQuery) {
+			t.Fatalf("default reply %q, want upstream's", got)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("default-upstream query was blocked by hanging scoped dial")
+	}
+
+	writer.Close()
+	select {
+	case <-dialer.canceled:
+	case <-time.After(5 * time.Second):
+		t.Fatal("hanging scoped dial was not canceled when flow closed")
+	}
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("flow did not finish after writer closed")
+	}
+}
+
+type tcpScopedDialer struct {
+	target net.Destination
+	addr   string
+}
+
+func (d tcpScopedDialer) Dial(_ context.Context, dest net.Destination) (stat.Connection, error) {
+	if dest != d.target {
+		return nil, errors.New("unexpected dest: ", dest)
+	}
+	return net.Dial("tcp", d.addr)
+}
+func (tcpScopedDialer) DestIpAddress() net.IP                                 { return nil }
+func (tcpScopedDialer) SetOutboundGateway(context.Context, *session.Outbound) {}
+
+// Elarni: when a UDP asker's query is forwarded to a tcp:// scoped server and the TCP answer
+// exceeds the asker's UDP limit (512 or EDNS, capped at 1232), the handler replies with TC=1 so
+// the stub retries over TCP instead of dropping an oversized UDP datagram.
+func TestUDPTCPScopedOversizedAnswerIsTruncated(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	common.Must(err)
+	defer ln.Close()
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func(conn net.Conn) {
+				defer conn.Close()
+				for {
+					var size uint16
+					if binary.Read(conn, binary.BigEndian, &size) != nil {
+						return
+					}
+					raw := make([]byte, size)
+					if _, err := io.ReadFull(conn, raw); err != nil {
+						return
+					}
+					var q dnsmessage.Message
+					if q.Unpack(raw) != nil || len(q.Questions) != 1 {
+						return
+					}
+					var answers []dnsmessage.Resource
+					if q.Questions[0].Type == dnsmessage.TypeTXT {
+						chunk := string(bytes.Repeat([]byte("a"), 200))
+						count := 15 // ~3000 bytes
+						if q.ID == 10 {
+							count = 1 // small answer that fits in 512 bytes
+						}
+						for range count {
+							answers = append(answers, dnsmessage.Resource{
+								Header: dnsmessage.ResourceHeader{Name: q.Questions[0].Name, Type: dnsmessage.TypeTXT, Class: dnsmessage.ClassINET, TTL: 60},
+								Body:   &dnsmessage.TXTResource{TXT: []string{chunk}},
+							})
+						}
+					}
+					reply, err := (&dnsmessage.Message{
+						Header:    dnsmessage.Header{ID: q.ID, Response: true, RecursionDesired: true, RecursionAvailable: true},
+						Questions: q.Questions,
+						Answers:   answers,
+					}).Pack()
+					if err != nil {
+						return
+					}
+					conn.Write(append(binary.BigEndian.AppendUint16(nil, uint16(len(reply))), reply...))
+				}
+			}(c)
+		}
+	}()
+
+	scoped := net.TCPDestination(net.ParseAddress("192.0.2.71"), 5300)
+	h := &Handler{
+		client:  scopedClient{scoped: scoped},
+		timeout: time.Minute,
+		rules:   []*DNSRule{{action: RuleAction_Direct}},
+	}
+	dialer := tcpScopedDialer{target: scoped, addr: ln.Addr().String()}
+
+	makeTXTQuery := func(id uint16, ednsSize int) []byte {
+		b := dnsmessage.NewBuilder(nil, dnsmessage.Header{ID: id, RecursionDesired: true})
+		common.Must(b.StartQuestions())
+		common.Must(b.Question(dnsmessage.Question{Name: dnsmessage.MustNewName("voice.test."), Type: dnsmessage.TypeTXT, Class: dnsmessage.ClassINET}))
+		if ednsSize > 0 {
+			common.Must(b.StartAdditionals())
+			var opt dnsmessage.ResourceHeader
+			common.Must(opt.SetEDNS0(ednsSize, dnsmessage.RCodeSuccess, false))
+			common.Must(b.OPTResource(opt, dnsmessage.OPTResource{}))
+		}
+		out, err := b.Finish()
+		common.Must(err)
+		return out
+	}
+
+	exchange := func(network net.Network, query []byte) []byte {
+		t.Helper()
+		target := net.UDPDestination(net.ParseAddress("192.0.2.53"), 53)
+		if network == net.Network_TCP {
+			target = net.TCPDestination(net.ParseAddress("192.0.2.53"), 53)
+			query = append(binary.BigEndian.AppendUint16(nil, uint16(len(query))), query...)
+		}
+		reader, writer := pipe.New(pipe.WithoutSizeLimit())
+		defer writer.Close()
+		replies := make(capturedWrites, 1)
+		ctx := session.ContextWithOutbounds(context.Background(), []*session.Outbound{{Target: target}})
+		go h.Process(ctx, &transport.Link{Reader: reader, Writer: replies}, dialer)
+		common.Must(writer.WriteMultiBuffer(buf.MergeBytes(nil, query)))
+		select {
+		case mb := <-replies:
+			raw := []byte(mb.String())
+			buf.ReleaseMulti(mb)
+			if network == net.Network_TCP {
+				if len(raw) < 2 || int(binary.BigEndian.Uint16(raw)) != len(raw)-2 {
+					t.Fatalf("TCP answer length mismatch: %d bytes", len(raw))
+				}
+				raw = raw[2:]
+			}
+			return raw
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed out waiting for reply")
+			return nil
+		}
+	}
+
+	// Oversized TCP answer to UDP asker with EDNS 1232 -> TC=1 within 1232 bytes.
+	gotUDP := exchange(net.Network_UDP, makeTXTQuery(11, 1232))
+	var msgUDP dnsmessage.Message
+	common.Must(msgUDP.Unpack(gotUDP))
+	if !msgUDP.Truncated || msgUDP.ID != 11 || len(gotUDP) > 1232 || len(msgUDP.Questions) != 1 {
+		t.Fatalf("oversized UDP reply: len=%d truncated=%t id=%d questions=%d, want TC=1 within 1232 bytes", len(gotUDP), msgUDP.Truncated, msgUDP.ID, len(msgUDP.Questions))
+	}
+
+	// Small TCP answer to UDP asker -> delivered whole, TC=0.
+	gotSmall := exchange(net.Network_UDP, makeTXTQuery(10, 0))
+	var msgSmall dnsmessage.Message
+	common.Must(msgSmall.Unpack(gotSmall))
+	if msgSmall.Truncated || msgSmall.ID != 10 || len(msgSmall.Answers) != 1 {
+		t.Fatalf("small UDP reply: truncated=%t id=%d answers=%d, want TC=0 with 1 answer", msgSmall.Truncated, msgSmall.ID, len(msgSmall.Answers))
+	}
+
+	// Oversized TCP answer to TCP asker -> delivered whole, TC=0.
+	gotTCP := exchange(net.Network_TCP, makeTXTQuery(12, 1232))
+	var msgTCP dnsmessage.Message
+	common.Must(msgTCP.Unpack(gotTCP))
+	if msgTCP.Truncated || msgTCP.ID != 12 || len(msgTCP.Answers) != 15 {
+		t.Fatalf("TCP reply: truncated=%t id=%d answers=%d, want TC=0 with 15 answers", msgTCP.Truncated, msgTCP.ID, len(msgTCP.Answers))
+	}
 }
 
 type oneQueryReader struct{ query []byte }

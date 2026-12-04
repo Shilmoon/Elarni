@@ -13,6 +13,7 @@ import (
 
 	libxray "github.com/xtls/libxray"
 	"github.com/xtls/libxray/xray"
+	"github.com/xtls/xray-core/transport/internet"
 )
 
 const maxMessage = 16 * 1024 * 1024
@@ -64,6 +65,7 @@ func dispatch(raw string) (result response) {
 		return
 	}
 	var code string
+	var failover *xray.FailoverSpec
 	switch request.Method {
 	case libxray.LibXrayMethodImportClientProfiles, libxray.LibXrayMethodNormalizeClientInput:
 		code = "unsupported_profile"
@@ -82,13 +84,15 @@ func dispatch(raw string) (result response) {
 	case libxray.LibXrayMethodRunXrayFromJson:
 		code = "connection_failed"
 		var limits struct {
-			MemoryLimitMB int    `json:"memoryLimitMB"`
-			LogLevel      string `json:"logLevel"`
+			MemoryLimitMB int                `json:"memoryLimitMB"`
+			LogLevel      string             `json:"logLevel"`
+			Failover      *xray.FailoverSpec `json:"failover"`
 		}
 		if json.Unmarshal(request.Payload, &limits) != nil || limits.MemoryLimitMB < 0 || limits.MemoryLimitMB > 4096 ||
 			limits.LogLevel != "" && xray.SetLogLevel(limits.LogLevel) != nil {
 			return
 		}
+		failover = limits.Failover
 		if limits.MemoryLimitMB > 0 {
 			xray.SetMemoryLimit(int64(limits.MemoryLimitMB) * 1024 * 1024)
 		}
@@ -124,6 +128,11 @@ func dispatch(raw string) (result response) {
 	result.run = request.Method == libxray.LibXrayMethodRunXrayFromJson
 	if result.run && !xray.GetXrayState() {
 		return response{text: `{"success":false,"error":"connection_failed"}`}
+	}
+	if result.run && failover != nil && proxyPathWatch == nil {
+		// The request started the selector with the core (libXray's invoke). No tunnel worker
+		// watches the network of a core this process runs itself.
+		watchLocalProxyPath()
 	}
 	return
 }
@@ -222,14 +231,44 @@ func serve(input io.Reader, output io.Writer, invoke func(string) response, stop
 	if !result.run {
 		return 0
 	}
+	// Elarni: the live proxy core hears network changes itself, until it stops (with the VPN, its
+	// helper does). The app hears each path generation, first the one it starts on, so a check
+	// measured on an older path counts for nothing.
+	var pathChanged chan struct{}
+	if proxyPathWatch != nil {
+		pathChanged = make(chan struct{}, 1)
+		pathChanged <- struct{}{}
+		defer internet.OnSocketPathChange(func() {
+			select {
+			case pathChanged <- struct{}{}:
+			default:
+			}
+		})()
+		defer proxyPathWatch(internet.SocketPathChanged)()
+	}
 	ticker := time.NewTicker(time.Second)
 	defer ticker.Stop()
 	var gate metricsGate
 	var connections connectionsCursor
+	var failover failoverCursor
 	for {
 		select {
 		case <-closed:
 			return 0
+		case <-pathChanged:
+			if !request.Payload.StreamMetrics {
+				continue
+			}
+			event := pathEvent(internet.PathGeneration())
+			go func() { written <- json.NewEncoder(output).Encode(event) }()
+			select {
+			case err := <-written:
+				if err != nil {
+					return 1
+				}
+			case <-closed:
+				return 0
+			}
 		case now := <-ticker.C:
 			if result.run && !running() {
 				return 1
@@ -253,6 +292,9 @@ func serve(input io.Reader, output io.Writer, invoke func(string) response, stop
 					events = append(events, event)
 				}
 			}
+			if event := failoverEvent(&failover); result.run && event != nil {
+				events = append(events, event)
+			}
 			for _, event := range events {
 				go func() { written <- json.NewEncoder(output).Encode(event) }()
 				select {
@@ -268,15 +310,22 @@ func serve(input io.Reader, output io.Writer, invoke func(string) response, stop
 	}
 }
 
+// sessionTick is how often a tunnel session looks for events to send; a test shortens it.
+var sessionTick = time.Second
+
 // A session only accepts tunnel start/stop operations. All other native methods
 // keep their one-shot lifetime, including probes with independent Xray globals.
 // Its elevated owner outlives a tunnel that failed or ended by itself, so the next
 // connect needs no new consent: running reports the owner, up its tunnel.
 func serveVPNSession(requests <-chan string, closed <-chan struct{}, output io.Writer, invoke func(string) response, running, up func() bool, active, streamMetrics bool, logCursor int64) int {
-	ticker := time.NewTicker(time.Second)
+	ticker := time.NewTicker(sessionTick)
 	defer ticker.Stop()
 	var gate metricsGate
 	var connections connectionsCursor
+	var failover failoverCursor
+	// The path generation of the running tunnel last reported to the app.
+	var pathReported bool
+	var pathLast uint64
 	write := func(value any) bool {
 		done := make(chan error, 1)
 		go func() { done <- json.NewEncoder(output).Encode(value) }()
@@ -335,6 +384,7 @@ func serveVPNSession(requests <-chan string, closed <-chan struct{}, output io.W
 				active = result.run
 				streamMetrics = request.Payload.StreamMetrics
 				gate = metricsGate{} // a new tunnel reports at once
+				pathReported = false
 			case <-closed:
 				return 0
 			}
@@ -354,6 +404,17 @@ func serveVPNSession(requests <-chan string, closed <-chan struct{}, output io.W
 			}
 			if active && streamMetrics {
 				if event := connectionsEvent(&connections); event != nil && !write(event) {
+					return 1
+				}
+				if generation, known := platformPath(); known && (!pathReported || generation != pathLast) {
+					if !write(pathEvent(generation)) {
+						return 1
+					}
+					pathReported, pathLast = true, generation
+				}
+			}
+			if active {
+				if event := failoverEvent(&failover); event != nil && !write(event) {
 					return 1
 				}
 			}
@@ -392,6 +453,14 @@ func (gate *metricsGate) due(metrics xray.RuntimeMetrics, logs bool, now time.Ti
 	}
 	gate.last, gate.at, gate.sent = metrics, now, true
 	return true
+}
+
+// platformPath is the path generation of the running tunnel's helper, which watches the network.
+var platformPath = platformPathGeneration
+
+// pathEvent reports the core's path generation: SocketPathChanged calls so far.
+func pathEvent(generation uint64) any {
+	return map[string]any{"event": "path", "data": map[string]any{"generation": generation}}
 }
 
 // logEvent carries the lines recorded after the cursor and moves it past them.

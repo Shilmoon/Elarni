@@ -185,7 +185,7 @@ fun segmentShape(index: Int, count: Int): Shape {
     }
 }
 private fun lines(value: String) = value.lines().map(String::trim).filter(String::isNotEmpty).distinct()
-@Composable private fun rememberDraft(activity: MainActivity, key: String, initial: () -> String) = remember(activity.interaction, key) { activity.interaction.draft(key, initial) }
+@Composable internal fun rememberDraft(activity: MainActivity, key: String, initial: () -> String) = remember(activity.interaction, key) { activity.interaction.draft(key, initial) }
 
 /** How long a flipped switch waits before it saves, so several flipped in a row make one save. Instrumentation shortens it. */
 @Volatile var autoApplyMillis = 1000L
@@ -199,13 +199,13 @@ private fun lines(value: String) = value.lines().map(String::trim).filter(String
     }
 }
 /** Returns what a switch calls when flipped: [apply] runs once the switches have been left alone for [autoApplyMillis]. */
-@Composable private fun rememberAutoApply(activity: MainActivity, apply: () -> Unit): () -> Unit {
+@Composable internal fun rememberAutoApply(activity: MainActivity, apply: () -> Unit): () -> Unit {
     var flips by rememberSaveable { mutableIntStateOf(0) }
     val latest by rememberUpdatedState(apply)
     LaunchedEffect(flips) { if (flips > 0) { delay(autoApplyMillis); latest() } }
     return { flips++; activity.interaction.saveStatus = "saving" }
 }
-private fun canonical(json: String) = JSONObject(json).let { value -> value.keys().asSequence().sorted().joinToString("\u0000") { "$it\u0001${value.get(it)}" } }
+internal fun canonical(json: String) = JSONObject(json).let { value -> value.keys().asSequence().sorted().joinToString("\u0000") { "$it\u0001${value.get(it)}" } }
 
 @Composable fun SettingsEditor(catalog: Catalog, section: String, busy: Boolean, activity: MainActivity,
     navigate: (String, String) -> Unit, openServers: () -> Unit, done: () -> Unit) {
@@ -868,148 +868,20 @@ fun withSites(text: String, sites: List<String>): String {
     return (current + sites.filter { it !in current }).joinToString("\n")
 }
 
-@Composable fun RoutingEditor(record: JSONObject?, busy: Boolean, activity: MainActivity, initialSection: String = "", done: () -> Unit) {
-    val original = record?.mapObject("profile") ?: obj("Name" to "My routing", "GlobalProxy" to "true", "RouteOrder" to "block-direct-proxy", "DomainStrategy" to "AsIs", "RemoteDNSType" to "DoU", "RemoteDNSIP" to "1.1.1.1", "DomesticDNSType" to "DoU", "DomesticDNSIP" to "1.1.1.1", "UseChunkFiles" to "true")
+/** The routing profile's JSON, as on the desktop; Rules, DNS and Advanced are in [RoutingRulesEditor]. */
+@Composable fun RoutingJsonEditor(record: JSONObject?, busy: Boolean, activity: MainActivity, done: () -> Unit) {
+    val original = record?.mapObject("profile") ?: RoutingDraft.DEFAULTS
     val id = record?.string("id") ?: ""
-    // The compiler falls back to a legacy RemoteDns/DomesticDns IP, which would bring back one cleared here; the form keeps only the current key.
-    var encoded by rememberDraft(activity, "routing-$id") { original.copy().apply {
-        for (prefix in listOf("Remote", "Domestic")) {
-            val legacy = string("${prefix}Dns"); remove("${prefix}Dns")
-            if (string("${prefix}DNSIP").isEmpty() && legacy.isNotEmpty()) put("${prefix}DNSIP", legacy)
-        }
-    }.toString() }
-    val draft = remember(encoded) { JSONObject(encoded) }
-    fun set(key: String, value: Any) { encoded = draft.copy().put(key, value).toString() }
-    val listKeys = listOf("DirectSites", "DirectIp", "ProxySites", "ProxyIp", "BlockSites", "BlockIp", "DomesticDNSDomains")
-    val inputs = remember(id, activity.interaction) { activity.interaction.fields("routing-fields-$id") { buildMap {
-        listKeys.forEach { put(it, original.strings(it).joinToString("\n")) }
-        put("DnsHosts", original.mapObject("DnsHosts").let { map -> map.keys().asSequence().sorted().joinToString("\n") { "$it=${map.getString(it)}" } })
-    } } }
     var raw by rememberDraft(activity, "routing-json-$id") { original.toString(2) }
-    var section by rememberDraft(activity, "routing-section-$id") { if (initialSection == "dns") "dns" else "rules" }
-    var error by remember { mutableStateOf<String?>(null) }
-    val jsonEditor = initialSection == "json"
-    // What the draft started from, moved along by each switch that saved itself: leaving saves only when the two differ.
-    var openedForm by rememberDraft(activity, "routing-opened-$id") { encoded }
-    val openedText = rememberDraft(activity, "routing-opened-text-$id") { if (jsonEditor) raw else inputs.toSortedMap().toString() }.value
-    val dirty = if (jsonEditor) raw != openedText else canonical(encoded) != canonical(openedForm) || inputs.toSortedMap().toString() != openedText
-    // A saved profile's switch saves itself onto the stored profile; what is typed here waits for Save changes or for leaving.
-    var flippedKeys by rememberSaveable { mutableStateOf(emptyList<String>()) }
-    fun carry(key: String, from: JSONObject, to: JSONObject) = to.apply { if (from.has(key)) put(key, from.get(key)) else remove(key) }
-    val flipped = rememberAutoApply(activity) {
-        val keys = flippedKeys; flippedKeys = emptyList()
-        val stored = keys.fold(original.copy()) { value, key -> carry(key, draft, value) }
-        if (keys.isEmpty() || canonical(stored.toString()) == canonical(original.toString())) { if (activity.interaction.saveStatus == "saving") activity.interaction.saveStatus = "" }
-        else activity.runShown("saveRouting", obj("id" to id, "text" to stored.toString()), failed = {
-            // A refused switch goes back to what is stored.
-            encoded = keys.fold(JSONObject(encoded)) { value, key -> carry(key, original, value) }.toString()
-        }) { openedForm = keys.fold(JSONObject(openedForm)) { value, key -> carry(key, stored, value) }.toString() }
-    }
-    fun flip(key: String, change: JSONObject.() -> Unit) {
-        encoded = draft.copy().apply(change).toString()
-        if (id.isNotEmpty()) { flippedKeys = flippedKeys + key; flipped() }
-    }
-    val hostRows = inputs["DnsHosts"].orEmpty().let { if (it.isEmpty()) emptyList() else it.lines().map { row -> row.split('=', limit = 2) } }
-    fun updateHost(index: Int, part: Int, text: String) {
-        inputs["DnsHosts"] = hostRows.mapIndexed { at, row -> if (at == index) {
-            val values = mutableListOf(row.getOrElse(0) { "" }, row.getOrElse(1) { "" }); values[part] = text; values.joinToString("=")
-        } else row.joinToString("=") }.joinToString("\n")
-    }
-    fun formContent(): String {
-        val value = draft.copy()
-        listKeys.filter { it != "DomesticDNSDomains" || draft.has(it) }.forEach { value.put(it, JSONArray(lines(inputs[it] ?: ""))) }
-        val hosts = JSONObject(); val seen = mutableSetOf<String>()
-        hostRows.forEach { row ->
-            if (row.size != 2 || row.any { it.isBlank() } || !seen.add(row[0].trim().lowercase())) throw AppFailure("invalid_input")
-            hosts.put(row[0].trim(), row[1].trim())
-        }
-        return value.put("DnsHosts", hosts).toString()
-    }
+    val openedText = rememberDraft(activity, "routing-opened-text-$id") { raw }.value
     Column(Modifier.fillMaxSize()) {
         FormColumn(Modifier.weight(1f), bottomPadding = 24.dp) {
-            if (jsonEditor) TextField(tr(R.string.routing_json), raw, 10) { raw = it }
-            else {
-                SingleChoiceSegmentedButtonRow(Modifier.fillMaxWidth().heightIn(min = 48.dp)) {
-                    listOf("rules" to tr(R.string.rules), "dns" to "DNS", "advanced" to tr(R.string.advanced)).forEachIndexed { index, (key, label) ->
-                        SegmentedButton(selected = section == key, onClick = { section = key }, enabled = !busy, shape = SegmentedButtonDefaults.itemShape(index, 3)) { Text(label) }
-                    }
-                }
-                when (section) {
-                    "rules" -> {
-                        ToggleField(tr(R.string.proxy_unmatched_traffic), draft.string("GlobalProxy", "true") == "true", enabled = !busy) { flip("GlobalProxy") { put("GlobalProxy", it.toString()) } }
-                        // The lists are keyed by the English action; a translated title found none of them.
-                        listOf("Direct" to tr(R.string.direct), "Proxy" to tr(R.string.proxy), "Block" to tr(R.string.block)).forEach { (action, title) ->
-                            HorizontalDivider()
-                            Text(title, style = MaterialTheme.typography.titleMedium)
-                            if (action == "Direct") {
-                                Row(verticalAlignment = Alignment.CenterVertically) {
-                                    Text(tr(R.string.presets), Modifier.weight(1f), color = MaterialTheme.colorScheme.onSurfaceVariant)
-                                    AssistChip({ inputs["DirectSites"] = withSites(inputs["DirectSites"] ?: "", RUSSIAN_SITES) }, { Text(tr(R.string.russian_sites_direct)) }, enabled = !busy)
-                                }
-                                Text(tr(R.string.russian_sites_preset_help), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                            }
-                            TextField(tr(R.string.domains), inputs[action + "Sites"] ?: "", 3) { inputs[action + "Sites"] = it }
-                            TextField(tr(R.string.ip_addresses_and_networks), inputs[action + "Ip"] ?: "", 3) { inputs[action + "Ip"] = it }
-                            Text(tr(R.string.one_target_per_line_domains_support), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                        }
-                    }
-                    "dns" -> {
-                        ToggleField(tr(R.string.keep_domain_identity_with_fake_dns), draft.string("FakeDNS") == "true", enabled = !busy) { flip("FakeDNS") { put("FakeDNS", it.toString()) } }
-                        for (prefix in listOf("Remote", "Domestic")) {
-                            HorizontalDivider()
-                            Text(if (prefix == "Remote") tr(R.string.remote_dns) else tr(R.string.direct_dns), style = MaterialTheme.typography.titleMedium)
-                            ChoiceField(tr(R.string.resolver_type), draft.string("${prefix}DNSType", "DoU"), listOf("DoH", "DoU"), listOf(tr(R.string.dns_over_https), "UDP"), enabled = !busy) { set("${prefix}DNSType", it) }
-                            if (draft.string("${prefix}DNSType") == "DoH") TextField(tr(R.string.https_url), draft.string("${prefix}DNSDomain")) { set("${prefix}DNSDomain", it) }
-                            TextField(tr(R.string.resolver_or_bootstrap_ip), draft.string("${prefix}DNSIP")) { set("${prefix}DNSIP", it) }
-                        }
-                        HorizontalDivider()
-                        ToggleField(tr(R.string.choose_direct_dns_by_domain), draft.has("DomesticDNSDomains"), enabled = !busy) { explicit ->
-                            flip("DomesticDNSDomains") { if (explicit) put("DomesticDNSDomains", JSONArray()) else remove("DomesticDNSDomains") }
-                        }
-                        if (draft.has("DomesticDNSDomains")) TextField(tr(R.string.domains_using_direct_dns), inputs["DomesticDNSDomains"] ?: "", 3) { inputs["DomesticDNSDomains"] = it }
-                        HorizontalDivider()
-                        Text(tr(R.string.static_dns_hosts), style = MaterialTheme.typography.titleMedium)
-                        hostRows.forEachIndexed { index, row ->
-                            TextField(tr(R.string.hostname), row.getOrElse(0) { "" }) { updateHost(index, 0, it) }
-                            TextField(tr(R.string.ipv4_or_ipv6_address), row.getOrElse(1) { "" }) { updateHost(index, 1, it) }
-                            TextButton({ inputs["DnsHosts"] = hostRows.filterIndexed { at, _ -> at != index }.joinToString("\n") { it.joinToString("=") } }, enabled = !busy) { Text(tr(R.string.remove_host), color = MaterialTheme.colorScheme.error) }
-                        }
-                        TextButton({ inputs["DnsHosts"] = (hostRows.map { it.joinToString("=") } + "=").joinToString("\n") }, enabled = !busy, modifier = Modifier.heightIn(min = 48.dp)) { RouteIcon("add", color = MaterialTheme.colorScheme.primary); Spacer(Modifier.width(8.dp)); Text(tr(R.string.add_dns_host)) }
-                    }
-                    else -> {
-                        TextField(tr(R.string.profile_name), draft.string("Name")) { set("Name", it) }
-                        val orders = listOf("block-direct-proxy", "block-proxy-direct", "direct-block-proxy", "direct-proxy-block", "proxy-block-direct", "proxy-direct-block")
-                        ChoiceField(tr(R.string.rule_order), draft.string("RouteOrder", "block-direct-proxy"), orders, orders.map { it.split('-').joinToString(" → ") { word -> word.replaceFirstChar { letter -> letter.uppercase() } } }, enabled = !busy) { set("RouteOrder", it) }
-                        ChoiceField(tr(R.string.resolve_domains_for_routing), draft.string("DomainStrategy", "AsIs"), listOf("AsIs", "IPIfNonMatch", "IPOnDemand"), listOf(tr(R.string.keep_names), tr(R.string.if_no_match), tr(R.string.when_needed)), enabled = !busy) { set("DomainStrategy", it) }
-                        ToggleField(tr(R.string.reduce_routing_data_size), draft.string("UseChunkFiles") == "true", enabled = !busy) { flip("UseChunkFiles") { put("UseChunkFiles", it.toString()) } }
-                        TextField(tr(R.string.geoip_url), draft.string("Geoipurl")) { set("Geoipurl", it) }
-                        TextField(tr(R.string.geosite_url), draft.string("Geositeurl")) { set("Geositeurl", it) }
-                        HorizontalDivider()
-                        Text(tr(R.string.managed_domain_lists), style = MaterialTheme.typography.titleMedium)
-                        val sources = draft.objects("ManagedSources")
-                        sources.forEachIndexed { index, source ->
-                            key(source.string("id")) {
-                                fun update(key: String, value: String) { val items = sources.map { it.copy() }; items[index].put(key, value); set("ManagedSources", JSONArray(items)) }
-                                TextField(tr(R.string.list_url), source.string("url")) { update("url", it) }
-                                ChoiceField(tr(R.string.use_domains_for), source.string("destination"), listOf("block", "direct", "proxy", "dns"), listOf(tr(R.string.block), tr(R.string.direct), tr(R.string.proxy), tr(R.string.direct_dns)), enabled = !busy) { update("destination", it) }
-                                ChoiceField(tr(R.string.match), source.string("matchMode"), listOf("exact", "subdomains"), listOf(tr(R.string.exact_domains), tr(R.string.include_subdomains)), enabled = !busy) { update("matchMode", it) }
-                                TextButton({ set("ManagedSources", JSONArray(sources.filterIndexed { at, _ -> at != index })) }, enabled = !busy) { Text(tr(R.string.remove_list), color = MaterialTheme.colorScheme.error) }
-                                HorizontalDivider()
-                            }
-                        }
-                        TextButton({ set("ManagedSources", JSONArray(sources + obj("id" to newId(), "url" to "", "destination" to "block", "matchMode" to "subdomains"))) }, enabled = !busy && sources.size < 125, modifier = Modifier.heightIn(min = 48.dp)) { RouteIcon("add", color = MaterialTheme.colorScheme.primary); Spacer(Modifier.width(8.dp)); Text(tr(R.string.add_domain_list)) }
-                        Text(tr(R.string.use_a_trusted_public_https_source), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                    }
-                }
-            }
-            error?.let { Text(it, color = MaterialTheme.colorScheme.error) }
+            TextField(tr(R.string.routing_json), raw, 10) { raw = it }
         }
         Surface {
             Column(Modifier.fillMaxWidth().padding(horizontal = 24.dp, vertical = 12.dp)) {
-                fun save(move: String? = null): Boolean =
-                    try { activity.saveReviewed("saveRouting", obj("id" to id, "text" to if (jsonEditor) raw else formContent()), move); true }
-                    catch (_: Exception) { error = tr(R.string.enter_a_unique_hostname_and_an); if (move != null) activity.interaction.notice = error; false }
-                SaveOnLeave(activity, dirty) { move -> save(move) }
+                fun save(move: String? = null) = activity.saveReviewed("saveRouting", obj("id" to id, "text" to raw), move)
+                SaveOnLeave(activity, raw != openedText) { move -> save(move) }
                 EditorActions(busy, done, { save() })
             }
         }
