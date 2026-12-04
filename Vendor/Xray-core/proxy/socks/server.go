@@ -155,12 +155,20 @@ func (s *Server) processTCP(ctx context.Context, conn stat.Connection, dispatche
 		if inbound.CanSpliceCopy == 2 {
 			inbound.CanSpliceCopy = 1
 		}
-		if err := dispatcher.DispatchLink(
+		w := &connWriter{Writer: buf.NewWriter(conn), conn: conn}
+		err := dispatcher.DispatchLink(
 			ctx, dest, &transport.Link{
 				Reader: reader,
-				Writer: &connWriter{Writer: buf.NewWriter(conn), conn: conn},
+				Writer: w,
 			},
-		); err != nil {
+		)
+		if w.ended.Load() {
+			// Elarni: the reply ended cleanly (FIN already sent via CloseWrite); briefly drain unread
+			// upload bytes so the worker's conn.Close() does not emit a kernel RST before the peer
+			// (tun2proxy) reads the FIN.
+			drainFinishedUpload(conn)
+		}
+		if err != nil {
 			return errors.New("failed to dispatch request").Base(err)
 		}
 		return nil
@@ -203,9 +211,30 @@ type connWriter struct {
 	ended atomic.Bool
 }
 
+// replyLingerTimeout bounds how long a SOCKS connection whose reply finished cleanly drains unread
+// upload bytes so the subsequent Close() does not send a kernel RST before the peer reads the FIN.
+var replyLingerTimeout = 100 * time.Millisecond
+
+func drainFinishedUpload(conn net.Conn) {
+	if replyLingerTimeout <= 0 {
+		return
+	}
+	_ = conn.SetReadDeadline(time.Now().Add(replyLingerTimeout))
+	var discard [4096]byte
+	for {
+		if _, err := conn.Read(discard[:]); err != nil {
+			return
+		}
+	}
+}
+
 func (w *connWriter) Close() error {
 	w.ended.Store(true)
-	return common.Close(w.Writer)
+	err := common.Close(w.Writer)
+	if tcp, ok := stat.TryUnwrapStatsConn(w.conn).(interface{ CloseWrite() error }); ok {
+		_ = tcp.CloseWrite()
+	}
+	return err
 }
 
 func (w *connWriter) Interrupt() {

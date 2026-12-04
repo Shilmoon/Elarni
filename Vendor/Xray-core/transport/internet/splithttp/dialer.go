@@ -279,6 +279,9 @@ func createHTTPClient(releaseCtx context.Context, dest net.Destination, streamSe
 	}
 
 	dialContext := func(ctxInner context.Context) (net.Conn, error) {
+		// Elarni: pooled XHTTP sockets outlive the session that opened them; do not pin that
+		// session's path-loss callback (and its conn) to the shared socket for the pool's life.
+		ctxInner = internet.ContextWithPathLoss(ctxInner, nil)
 		ctxInner, cancel := context.WithTimeout(ctxInner, setupTimeout)
 		defer cancel()
 		// net/http detaches connection dials from the request's cancellation. A dial for

@@ -7,6 +7,8 @@ import (
 	goerrors "errors"
 	"io"
 	stdnet "net"
+	"sync"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -504,5 +506,64 @@ func TestSilentPeer(t *testing.T) {
 		if got := silentPeer(c.retransmits, c.probes, c.sinceAck, 6*time.Second); got != c.dead {
 			t.Errorf("%s: dead %v, want %v", c.name, got, c.dead)
 		}
+	}
+}
+
+// Concurrent cut calls (for example a dead-peer check and a second network change racing on the
+// same socket) must invoke the socket's loss callback at most once.
+func TestCutRunsLossOnlyOnce(t *testing.T) {
+	f := newPathFixture(t)
+	var calls atomic.Int32
+	ctx := ContextWithPathLoss(context.Background(), func() { calls.Add(1) })
+	conn, _ := f.dial(t, ctx)
+	tcpConn := conn.(*stdnet.TCPConn)
+
+	pathSockets.Lock()
+	var tracked *pathSocket
+	for s := range pathSockets.all {
+		if s.open() == tcpConn {
+			tracked = s
+			break
+		}
+	}
+	pathSockets.Unlock()
+	if tracked == nil {
+		t.Fatal("dialed socket was not tracked")
+	}
+
+	var won atomic.Int32
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	for range 8 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-start
+			if tracked.cut(tcpConn) {
+				won.Add(1)
+			}
+		}()
+	}
+	close(start)
+	wg.Wait()
+
+	if got := calls.Load(); got != 1 {
+		t.Fatalf("loss callback ran %d times, want 1", got)
+	}
+	if got := won.Load(); got != 1 {
+		t.Fatalf("cut succeeded %d times, want 1", got)
+	}
+}
+
+// Passing nil to ContextWithPathLoss clears any parent session loss callback, so pooled transport
+// sockets do not retain an individual session's closure.
+func TestContextWithNilPathLossClearsParent(t *testing.T) {
+	parent := ContextWithPathLoss(context.Background(), func() {})
+	if PathLossFromContext(parent) == nil {
+		t.Fatal("parent loss function missing")
+	}
+	cleared := ContextWithPathLoss(parent, nil)
+	if PathLossFromContext(cleared) != nil {
+		t.Fatal("ContextWithPathLoss(parent, nil) did not clear parent loss function")
 	}
 }

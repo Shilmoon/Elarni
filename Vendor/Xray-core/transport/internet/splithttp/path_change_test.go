@@ -461,3 +461,45 @@ func TestXHTTP3CanceledFirstFlowKeepsTheSharedDial(t *testing.T) {
 		t.Fatal("the canceled flow retired the shared connection")
 	}
 }
+
+type pathLossSpyDialer struct {
+	base    internet.SystemDialer
+	sawLoss atomic.Bool
+	dials   atomic.Int32
+}
+
+func (d *pathLossSpyDialer) Dial(ctx context.Context, source net.Address, destination net.Destination, sockopt *internet.SocketConfig) (gonet.Conn, error) {
+	d.dials.Add(1)
+	if internet.PathLossFromContext(ctx) != nil {
+		d.sawLoss.Store(true)
+	}
+	return d.base.Dial(ctx, source, destination, sockopt)
+}
+
+func (d *pathLossSpyDialer) DestIpAddress() net.IP {
+	return d.base.DestIpAddress()
+}
+
+// A pooled XHTTP/h2 transport socket outlives the session that opened it and must not capture that
+// session's path-loss callback.
+func TestXHTTP2PooledDialDropsSessionPathLoss(t *testing.T) {
+	addr := echoServer(t, false, nil)
+	client := xhttpClient(t, false, `{"path":"/x","mode":"stream-one","xmux":{"maxConnections":1}}`)
+	dest := destination(t, addr)
+
+	spy := &pathLossSpyDialer{base: &internet.DefaultSystemDialer{}}
+	internet.UseAlternativeSystemDialer(spy)
+	t.Cleanup(func() { internet.UseAlternativeSystemDialer(nil) })
+
+	ctx := internet.ContextWithPathLoss(context.Background(), func() {})
+	conn := dialXHTTP(t, ctx, dest, client)
+	if err := echo(conn, 'a'); err != nil {
+		t.Fatal(err)
+	}
+	if spy.dials.Load() == 0 {
+		t.Fatal("spy system dialer was not called")
+	}
+	if spy.sawLoss.Load() {
+		t.Fatal("pooled XHTTP/h2 dial retained session's path-loss callback")
+	}
+}
