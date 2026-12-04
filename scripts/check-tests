@@ -42,7 +42,7 @@ case "${1:-}" in
     ;;
   race)
     go test -race -count=1 -tags=elarni_recording ./Vendor/Xray-core/common/flightrecorder ./Vendor/libXray/cmd/elarni-core
-    exec go test -race -count=1 ./Vendor/Xray-core/common/flightrecorder ./Vendor/Xray-core/common/buf ./Vendor/Xray-core/common/signal ./Vendor/Xray-core/common/mux ./Vendor/Xray-core/app/proxyman/inbound ./Vendor/Xray-core/app/proxyman/outbound ./Vendor/Xray-core/transport/internet/hysteria ./Vendor/Xray-core/transport/internet/splithttp ./Vendor/Xray-core/transport/internet/grpc ./Vendor/Xray-core/proxy/tun ./Vendor/Xray-core/transport/internet/udp ./Vendor/Xray-core/proxy/socks ./Vendor/Xray-core/app/dns ./Vendor/libXray/dns ./Vendor/libXray/memory ./Vendor/libXray/nodep ./Vendor/libXray/cmd/elarni-core
+    exec go test -race -count=1 ./Vendor/Xray-core/common/flightrecorder ./Vendor/Xray-core/common/buf ./Vendor/Xray-core/common/signal ./Vendor/Xray-core/common/mux ./Vendor/Xray-core/app/proxyman/inbound ./Vendor/Xray-core/app/proxyman/outbound ./Vendor/Xray-core/app/router ./Vendor/Xray-core/app/dispatcher ./Vendor/Xray-core/transport/internet/hysteria ./Vendor/Xray-core/transport/internet/splithttp ./Vendor/Xray-core/transport/internet/grpc ./Vendor/Xray-core/proxy/tun ./Vendor/Xray-core/transport/internet/udp ./Vendor/Xray-core/proxy/socks ./Vendor/Xray-core/app/dns ./Vendor/Xray-core/proxy/dns ./Vendor/libXray/dns ./Vendor/libXray/memory ./Vendor/libXray/nodep ./Vendor/libXray/xray ./Vendor/libXray/cmd/elarni-core
     ;;
   swift)
     sh scripts/check-core

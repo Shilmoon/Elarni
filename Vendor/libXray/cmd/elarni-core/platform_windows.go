@@ -15,6 +15,7 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
+	"sync"
 	"time"
 	"unsafe"
 
@@ -37,6 +38,26 @@ func deviceVersion() string {
 
 // The VPN child records apart from this profile (recording_windows.go), so export reads both.
 func recordingDirectories() []string { return windowsRecordingDirectories() }
+
+var localProxyPath sync.Once
+
+// watchLocalProxyPath tells the core in this process, a local proxy, that the network it dials
+// through moved or the PC woke: no tunnel's owner watches it, and the core's failover would go on
+// counting failures of a network that is gone. Its sockets stay as they are, on the system's
+// routes; only a tunnel's are bound to the physical network (bindPhysicalRoutes).
+func watchLocalProxyPath() {
+	localProxyPath.Do(func() {
+		watchPhysicalRoutes()
+		go func() {
+			sleep := newResumeClock(windowsSuspended)
+			for range time.Tick(time.Second) {
+				if sleep.resumed() {
+					physicalNetwork.resume()
+				}
+			}
+		}()
+	})
+}
 
 func platformRequest(method string, payload json.RawMessage) (any, error, bool) {
 	switch method {
@@ -104,7 +125,7 @@ func platformRequest(method string, payload json.RawMessage) (any, error, bool) 
 		delay := time.Since(started).Milliseconds()
 		conn.Close()
 		return map[string]any{"delay": delay}, nil, true
-	case "runXrayFromJson", "ping", "validateConfig":
+	case "runXrayFromJson", "ping", "validateConfig", "profileHostMappings":
 		var request struct {
 			AssetRevision string `json:"assetRevision"`
 			PacketPath    bool   `json:"packetPath"`

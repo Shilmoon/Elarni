@@ -141,7 +141,7 @@ func NewStack(ctx context.Context, options StackOptions, handler ConnectionHandl
 		}
 		s.udp = newUdpConnectionHandler(s.handle, s.writeUDP)
 		if h, ok := handler.(*Handler); ok {
-			s.udp.fake, s.udp.real, s.udp.alike = h.fakeAddress, h.realAddress, h.sharesRoute
+			h.attach(s.udp)
 		}
 	}
 	return s, nil

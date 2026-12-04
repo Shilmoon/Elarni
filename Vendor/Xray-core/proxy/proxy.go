@@ -750,6 +750,11 @@ func CopyRawConnIfExist(ctx context.Context, readerConn net.Conn, writerConn net
 	if !ok || readerConn == nil || writerConn == nil {
 		return readV(ctx, reader, writer, timer, readCounter)
 	}
+	// Elarni: a counter that has to see each read as it comes (the outbound's health account)
+	// rules out splice, which counts a connection's bytes only when it ends.
+	if _, each := readCounter.(interface{ EachRead() }); each {
+		return readV(ctx, reader, writer, timer, readCounter)
+	}
 	inbound := session.InboundFromContext(ctx)
 	if inbound == nil || inbound.CanSpliceCopy == 3 {
 		return readV(ctx, reader, writer, timer, readCounter)

@@ -613,6 +613,305 @@ struct CoreChecks {
       try plan(settings: perApp.merging(["perAppTargets": ["/Applications/A.app/": "server:subscription.s.node.n"]]) { $1 }).validate()
     }
 
+    try check("a plan's failover servers are bounded and belong to a profile tunnel on tun2proxy") {
+      let failover: [String: Any] = ["servers": ["fixture.backup"], "targets": ["https://probe.invalid/"]]
+      let base: [String: Any] = ["outboundFormat": "xrayProfile", "failover": failover]
+      let valid = try plan(base)
+      try valid.validate()
+      try expect(valid.failover?.servers == ["fixture.backup"] && valid.failover?.targets == ["https://probe.invalid/"],
+        "failover servers decoded")
+      try expect(try plan().failover == nil, "a plan without failover servers")
+      try rejects { try plan(["failover": failover]).validate() }
+      for changes: [String: Any] in [["outboundFormat": "xrayOutbound"], ["backend": "xrayTun"]] {
+        try rejects { try plan(base.merging(changes) { $1 }).validate() }
+      }
+      for bad: [String: Any] in [
+        ["servers": [String]()], ["servers": ["fixture.auth"]], ["servers": ["one", "one"]], ["servers": ["../secret"]],
+        ["servers": (0..<17).map { "server\($0)" }], ["targets": [String]()], ["targets": ["ftp://probe.invalid/"]],
+        ["targets": ["probe"]], ["targets": (0..<9).map { "https://probe.invalid/\($0)" }],
+      ] {
+        try rejects { try plan(["outboundFormat": "xrayProfile", "failover": failover.merging(bad) { $1 }]).validate() }
+      }
+    }
+
+    try check("a failed check is left to a core that changes servers only twice in a row") {
+      // The app's check goes through the packet path, the core's own through each server: packets that do
+      // not reach a core whose servers all answer are recovery's to repair.
+      let selecting: [String: Any] = ["active": "ref.a", "switches": 0, "exhausted": false]
+      var policy = AutomationPolicy()
+      _ = policy.pathChanged("path", available: true, now: 0)
+      var left: [Bool] = []
+      for _ in 0..<3 {
+        left.append(AutomationPolicy.leftToCore(.endpointFailure, confirmed: policy.failedHealth(.endpointFailure), failover: selecting))
+      }
+      try expect(left == [true, true, false], "the checks left to the core: \(left)")
+      // The core moved and the selection followed it: the count starts over.
+      policy.switched(now: 1)
+      try expect(AutomationPolicy.leftToCore(.endpointFailure, confirmed: policy.failedHealth(.endpointFailure), failover: selecting),
+        "a first failed check after the core moved")
+      try expect(!AutomationPolicy.leftToCore(.endpointFailure, confirmed: false, failover: nil) &&
+        !AutomationPolicy.leftToCore(.endpointFailure, confirmed: false, failover: ["active": "ref.a", "exhausted": true]) &&
+        !AutomationPolicy.leftToCore(.providerFailure, confirmed: false, failover: selecting),
+        "a failure that is not the core's to answer")
+    }
+
+    try check("the retry that waited for the server the core left is not the next one's") {
+      var policy = AutomationPolicy()
+      _ = policy.pathChanged("path", available: true, now: 0)
+      guard let due = policy.scheduleRetry(now: 5, jitter: 0) else { throw Failure(message: "no retry of the failed server") }
+      // The core found a backup before that retry came: the selection followed, and nothing reconnects it.
+      policy.followed(now: due)
+      try expect(policy.retryAt == nil && !policy.beginRetry(now: due) && policy.episode.attempts == 0,
+        "the failed server's retry was kept for the server the core moved to")
+      try expect(policy.healthAt == due, "the server the core moved to is checked now: \(String(describing: policy.healthAt))")
+    }
+
+    try check("a core that moved by itself is followed now, not at the next health check") {
+      var policy = AutomationPolicy()
+      _ = policy.pathChanged("path", available: true, now: 0)
+      policy.healthy(now: 0, jitter: 0)
+      policy.coreMoved(now: 4)
+      try expect(policy.healthAt == 4, "the round that follows the core: \(String(describing: policy.healthAt))")
+      // A later read of the same move brings nothing forward, and a retry that waits keeps its time.
+      policy.coreMoved(now: 6)
+      try expect(policy.healthAt == 4, "a second read moved the round: \(String(describing: policy.healthAt))")
+      guard let due = policy.scheduleRetry(now: 7, jitter: 0) else { throw Failure(message: "no retry") }
+      policy.coreMoved(now: 7.5)
+      try expect(policy.retryAt == due && policy.healthAt == nil, "a core's move changed the retry that waits")
+    }
+
+    try check("a check through a core that moved to another server is not the selected server's") {
+      try expect(AutomationPolicy.coreOn(nil, server: "ref.a") && AutomationPolicy.coreOn(["exhausted": true], server: "ref.a") &&
+        AutomationPolicy.coreOn(["active": "ref.a", "exhausted": false], server: "ref.a"), "a core on the selected server, or with one server")
+      try expect(!AutomationPolicy.coreOn(["active": "ref.b", "exhausted": false], server: "ref.a"), "a core on its backup")
+    }
+
+    try check("more servers than a core takes: the plan of the one it moved to names the servers of the plan that runs") {
+      try expect(AutomationPolicy.coreServerLimit == TunnelFailover.maxServers, "the app's limit is the plan's")
+      let all = (1...18).map { "s\($0)" }
+      func others(_ own: String) -> [String] { all.filter { $0 != own } }
+      // The 18th is selected, no plan is saved: the first 16 others.
+      let first = AutomationPolicy.standIns(others("s18"), kept: [], limit: 16)
+      try expect(first == Array(all.prefix(16)), "the first plan: \(first)")
+      // The core moved to the first: its plan keeps the 18th, which a fresh choice would drop for the 17th.
+      let moved = AutomationPolicy.standIns(others("s1"), kept: Set(first + ["s18"]), limit: 16)
+      try expect(Set(moved + ["s1"]) == Set(first + ["s18"]) && moved == others("s1").filter { $0 != "s17" }, "the plan after the move: \(moved)")
+      // A kept server that is gone gives its place to the next in order; fewer than the limit are all taken.
+      try expect(AutomationPolicy.standIns(others("s1"), kept: ["s18", "gone"], limit: 16) == Array(others("s1").prefix(15)) + ["s18"] &&
+        AutomationPolicy.standIns(["s2", "s3"], kept: ["s9"], limit: 16) == ["s2", "s3"], "places that are free")
+    }
+
+    try check("recovery leaves a failed server to a core that still has one to move to") {
+      try expect(!AutomationPolicy.coreSelects(nil), "a core without servers to move to")
+      try expect(AutomationPolicy.coreSelects(["active": "a", "exhausted": false]), "a core with a server left")
+      try expect(!AutomationPolicy.coreSelects(["active": "a", "exhausted": true]), "a core whose servers all failed")
+    }
+
+    try check("a plan adopts a running one only as the same tunnel with its servers in other roles") {
+      func tunnel(_ own: String, _ backups: [String], _ changes: [String: Any] = [:]) throws -> TunnelPlan {
+        let base: [String: Any] = ["outboundFormat": "xrayProfile", "secretRef": own,
+          "failover": ["servers": backups, "targets": ["https://probe.invalid/"]]]
+        return try plan(base.merging(changes) { $1 })
+      }
+      let running = try tunnel("a", ["b", "c"])
+      try expect(try tunnel("b", ["a", "c"]).adopts(running), "the plan of the backup the core moved to")
+      try expect(try tunnel("c", ["b", "a"]).adopts(running), "the backups in another order")
+      try expect(!(try tunnel("b", ["a"]).adopts(running)), "a plan with fewer servers was adopted")
+      try expect(!(try tunnel("d", ["a", "b", "c"]).adopts(running)), "a server the core does not have was adopted")
+      try expect(!(try tunnel("b", ["a", "c"], ["mtu": 1400]).adopts(running)), "another tunnel was adopted")
+      try expect(!(try tunnel("b", ["a", "c"], ["failover": ["servers": ["a", "c"], "targets": ["https://other.invalid/"]]])
+        .adopts(running)), "other probe pages were adopted")
+      try expect(!(try plan(["secretRef": "b"]).adopts(running)), "a plan without failover servers was adopted")
+      try expect(!(try tunnel("b", ["a", "c"]).adopts(try plan(["secretRef": "a"]))), "a tunnel without failover servers gave its core away")
+      // Each routing profile downloads its own copy of the geofiles: two profiles that say the same differ in it alone.
+      func ruled(_ own: String, _ backups: [String], assets: String?, rules: Character = "a") throws -> TunnelPlan {
+        let digest = String(repeating: rules, count: 64)
+        var routing: [String: Any] = ["routingRevision": "route-model-\(digest).json", "routingDigest": digest]
+        routing["assetRevision"] = assets
+        return try tunnel(own, backups, routing)
+      }
+      try expect(try ruled("b", ["a", "c"], assets: "two").adopts(try ruled("a", ["b", "c"], assets: "one")),
+        "the same rules over another profile's copy of the geofiles")
+      try expect(!(try ruled("b", ["a", "c"], assets: "one", rules: "b").adopts(try ruled("a", ["b", "c"], assets: "one"))),
+        "other rules were adopted")
+      try expect(!(try ruled("b", ["a", "c"], assets: nil).adopts(try ruled("a", ["b", "c"], assets: "one"))),
+        "a plan without the geofiles its rules read was adopted")
+    }
+
+    try check("a plan names the rules each backup runs under, and adopts a running one whose servers run under the same") {
+      func digest(_ rules: Character) -> String { String(repeating: rules, count: 64) }
+      /// A server's rules as a plan names them: its routing profile's model and copy of the geofiles, and its IP preference.
+      func rules(_ model: Character?, assets: String? = nil, ip: String? = nil, same: Bool = true) -> [String: Any] {
+        var member: [String: Any] = ["sameGeofiles": same]
+        if let model { member["routingRevision"] = "route-model-\(digest(model)).json"; member["routingDigest"] = digest(model) }
+        member["assetRevision"] = assets
+        member["preferredIP"] = ip
+        return member
+      }
+      func tunnel(_ own: String, _ its: [String: Any], _ backups: [(String, [String: Any])], _ changes: [String: Any] = [:]) throws -> TunnelPlan {
+        var base: [String: Any] = ["outboundFormat": "xrayProfile", "secretRef": own,
+          "failover": ["servers": backups.map(\.0), "targets": ["https://probe.invalid/"], "members": backups.map(\.1)]]
+        for key in ["routingRevision", "routingDigest", "assetRevision"] { base[key] = its[key] }
+        return try plan(base.merging(changes) { $1 }, settings: (its["preferredIP"] as? String).map { ["profilePreferredIP": $0, "preferredIP": $0] } ?? [:])
+      }
+      let a = rules("a", assets: "one"), b = rules("b", assets: "two", ip: "ipv6"), c = rules(nil)
+      let running = try tunnel("a", a, [("b", b), ("c", c)])
+      try running.validate()
+      // Read as the plan is written, so that this check also runs against a plan that does not know the rules.
+      func written(_ plan: TunnelPlan) throws -> [[String: Any]]? {
+        ((try JSONSerialization.jsonObject(with: JSONEncoder().encode(plan)) as? [String: Any])?["failover"] as? [String: Any])?["members"] as? [[String: Any]]
+      }
+      try expect(try written(running) as NSArray? == [b, c] as NSArray, "the backups' rules decoded: \(String(describing: running.failover))")
+      // A plan of an app that names no rules is one whose backups run under the plan's own.
+      try expect(try written(plan(["outboundFormat": "xrayProfile", "failover": ["servers": ["b"], "targets": ["https://probe.invalid/"]]])) == nil,
+        "a plan without the backups' rules")
+      for bad: [[String: Any]] in [[b], [b, c, c], [b, ["sameGeofiles": true, "routingRevision": "route-model-\(digest("b")).json"]],
+        [b, ["sameGeofiles": true, "routingRevision": "../x", "routingDigest": digest("b")]], [b, rules("b", assets: "../x")], [b, rules("b", ip: "fastest")]] {
+        try rejects { try tunnel("a", a, [("b", bad[0])], ["failover": ["servers": ["b", "c"], "targets": ["https://probe.invalid/"], "members": bad]]).validate() }
+      }
+      // The plan of the backup the core moved to: every server under the rules it had, the roles changed. Whether a
+      // backup reads the same lists is told relative to the plan's own server, and follows from the rules named.
+      try expect(try tunnel("b", b, [("a", rules("a", assets: "one", same: false)), ("c", c)]).adopts(running), "the plan of the backup the core moved to")
+      try expect(try tunnel("c", c, [("b", b), ("a", a)]).adopts(running), "the backups in another order")
+      try expect(!(try tunnel("b", b, [("a", rules("c", assets: "one")), ("c", c)]).adopts(running)), "a server under other rules was adopted")
+      try expect(!(try tunnel("b", rules("b", assets: "two"), [("a", a), ("c", c)]).adopts(running)), "a server under another IP preference was adopted")
+      try expect(!(try tunnel("b", rules("b", assets: "three", ip: "ipv6"), [("a", a), ("c", c)]).adopts(running)),
+        "a server whose geofiles were made again was adopted")
+      try expect(!(try tunnel("b", b, [("a", a), ("c", rules("a", assets: "one"))]).adopts(running)), "a backup given rules was adopted")
+      try expect(!(try tunnel("b", b, [("a", a)]).adopts(running)), "a plan with fewer servers was adopted")
+      try expect(!(try tunnel("b", b, [("a", a), ("c", c)], ["mtu": 1400]).adopts(running)), "another tunnel was adopted")
+      // A plan that names no rules and one that does are two tunnels: the first one's backups share its rules.
+      let plain = try plan(["outboundFormat": "xrayProfile", "secretRef": "b", "failover": ["servers": ["a", "c"], "targets": ["https://probe.invalid/"]]])
+      try expect(!plain.adopts(running) && !(try tunnel("a", c, [("b", c), ("c", c)]).adopts(try plan(["outboundFormat": "xrayProfile",
+        "secretRef": "b", "failover": ["servers": ["a", "c"], "targets": ["https://probe.invalid/"]]]))), "a plan of the other kind was adopted")
+    }
+
+    try check("the core's failover request reads the servers a compile kept of the candidates it was given") {
+      let compiled: [String: Any] = ["balancer": "elarni-failover", "members": [
+        ["tag": "proxy"], ["tag": "elarni-failover-1", "candidate": 1, "set": "elarni-rules-1"], ["tag": "elarni-failover-2", "candidate": 2]]]
+      let config: [String: Any] = ["routing": ["balancers": [["tag": "elarni-failover"]]],
+        "outbounds": ["proxy", "elarni-failover-1", "elarni-failover-2"].map { ["tag": $0, "protocol": "vless"] }]
+      let request = PreparedFailover(compiled: compiled, config: config, selected: "ref.a", backups: [], candidates: ["ref.left", "ref.b", "ref.c"],
+        targets: ["https://probe.invalid/"], transfers: [])
+      try expect(request?.servers == ["proxy": "ref.a", "elarni-failover-1": "ref.b", "elarni-failover-2": "ref.c"],
+        "the servers of a compile with candidates: \(String(describing: request))")
+      // A compile given both kinds of backup names each by its place in its own list, the ones under the tunnel's
+      // rules first; the core tries them in the plan's order.
+      let both: [String: Any] = ["balancer": "elarni-failover", "members": [["tag": "proxy"],
+        ["tag": "elarni-failover-1", "server": 0], ["tag": "elarni-failover-2", "server": 1],
+        ["tag": "elarni-failover-3", "candidate": 0, "set": "elarni-rules-1"], ["tag": "elarni-failover-4", "candidate": 1]]]
+      let outbounds: [String: Any] = ["routing": ["balancers": [["tag": "elarni-failover"]]],
+        "outbounds": ["proxy", "elarni-failover-1", "elarni-failover-2", "elarni-failover-3", "elarni-failover-4"].map { ["tag": $0, "protocol": "vless"] }]
+      let mixed = PreparedFailover(compiled: both, config: outbounds, selected: "ref.a", backups: ["ref.c", "ref.e"],
+        candidates: ["ref.b", "ref.d"], order: ["ref.b", "ref.c", "ref.d", "ref.e"], targets: ["https://probe.invalid/"], transfers: [])
+      try expect(mixed?.servers == ["proxy": "ref.a", "elarni-failover-1": "ref.c", "elarni-failover-2": "ref.e",
+        "elarni-failover-3": "ref.b", "elarni-failover-4": "ref.d"], "the servers of a compile with both kinds: \(String(describing: mixed?.servers))")
+      try expect(mixed?.members == ["proxy", "elarni-failover-3", "elarni-failover-1", "elarni-failover-4", "elarni-failover-2"],
+        "the order the core tries them in: \(String(describing: mixed?.members))")
+    }
+
+    try check("a backup under the plan's own rules costs the compiler no copy of them, and the others fit a budget with the plan's own") {
+      func digest(_ rules: Character) -> String { String(repeating: rules, count: 64) }
+      func name(_ rules: Character) -> String { "route-model-\(digest(rules)).json" }
+      func rules(_ model: Character?, assets: String? = nil, ip: String? = nil) -> [String: Any] {
+        var member: [String: Any] = ["sameGeofiles": true]
+        if let model { member["routingRevision"] = name(model); member["routingDigest"] = digest(model) }
+        member["assetRevision"] = assets
+        member["preferredIP"] = ip
+        return member
+      }
+      let own = rules("a", assets: "one", ip: "ipv4")
+      let backups: [(String, [String: Any])] = [("same", own), ("b", rules("b", assets: "two")), ("big", rules("c")), ("plain", rules(nil)),
+        ("gone", own), ("d", rules("d")), ("other-ip", rules("a", assets: "one", ip: "ipv6")), ("other-files", rules("a", assets: "two", ip: "ipv4"))]
+      var base: [String: Any] = ["outboundFormat": "xrayProfile", "secretRef": "a",
+        "failover": ["servers": backups.map(\.0), "targets": ["https://probe.invalid/"], "members": backups.map(\.1)]]
+      for key in ["routingRevision", "routingDigest", "assetRevision"] { base[key] = own[key] }
+      let tunnel = try plan(base, settings: ["profilePreferredIP": "ipv4", "preferredIP": "ipv4"])
+      try tunnel.validate()
+      // Every configuration is 100 bytes; the one of "gone" cannot be read.
+      let servers = Dictionary(uniqueKeysWithValues: backups.map(\.0).filter { $0 != "gone" }.map { ($0, 100) })
+      let models = [name("a"): 600, name("b"): 200, name("c"): 500, name("d"): 100]
+      func asked(_ budget: Int, models: [String: Int] = models) -> String {
+        let requests = tunnel.backupRequests(own: 100, servers: servers, model: { models[$0] }, budget: budget)
+        return requests.shared.joined(separator: ",") + " | " + requests.ruled.map(\.ref).joined(separator: ",")
+      }
+      // The plan's own server and model take 700 of 1200. Then "b" is 300, "big" 600, "plain" 100, "d" 200, and the
+      // two that share the model but not its tunnel 700 each.
+      try expect(asked(1200) == "same | b,plain", "what fits beside the plan's own: \(asked(1200))")
+      try expect(asked(1 << 20) == "same | b,big,plain,d,other-ip,other-files", "with room for all: \(asked(1 << 20))")
+      // The plan's own model alone is past the budget: the backups under it are held as they ever were.
+      try expect(asked(500) == "same | ", "an own model past the budget: \(asked(500))")
+      try expect(asked(1 << 20, models: models.filter { $0.key != name("b") }) == "same | big,plain,d,other-ip,other-files",
+        "a backup whose model is gone: \(asked(1 << 20, models: models.filter { $0.key != name("b") }))")
+      let member = tunnel.backupRequests(own: 100, servers: servers, model: { models[$0] }, budget: 1200).ruled.first?.member
+      try expect(member?.routingDigest == digest("b") && member?.assetRevision == "two", "the rules of a backup under its own")
+      // A plan that names no rules of its backups: all under its own, whatever their number.
+      let plain = try plan(["outboundFormat": "xrayProfile", "secretRef": "a",
+        "failover": ["servers": ["same", "gone", "b"], "targets": ["https://probe.invalid/"]]])
+      let layer = plain.backupRequests(own: 100, servers: servers, model: { _ in nil }, budget: 0)
+      try expect(layer.shared == ["same", "b"] && layer.ruled.isEmpty, "a plan without the backups' rules: \(layer)")
+      // A profile compiled without an IP preference is compiled as "automatic": the same tunnel either way.
+      var free = base
+      free["failover"] = ["servers": ["unset", "automatic", "ipv4"], "targets": ["https://probe.invalid/"],
+        "members": [rules("a", assets: "one"), rules("a", assets: "one", ip: "automatic"), own]]
+      let either = try plan(free).backupRequests(own: 100, servers: ["unset": 100, "automatic": 100, "ipv4": 100], model: { models[$0] }, budget: 1 << 20)
+      try expect(either.shared == ["unset", "automatic"] && either.ruled.map(\.ref) == ["ipv4"],
+        "a plan without an IP preference: \(either.shared) | \(either.ruled.map(\.ref))")
+#if os(iOS)
+      try expect(TunnelFailover.maxBytes == 768 * 1024, "the iPhone's budget")
+#else
+      try expect(TunnelFailover.maxBytes == 8 * 1024 * 1024, "the Mac's budget")
+#endif
+    }
+
+    try check("the core's failover request names the servers that have an address, and its status reads by server") {
+      let compiled: [String: Any] = ["balancer": "elarni-failover", "members": [
+        ["tag": "proxy"], ["tag": "elarni-failover-1", "server": 0], ["tag": "elarni-failover-2", "server": 2]]]
+      func config(closed: Set<String> = []) -> [String: Any] {
+        ["routing": ["balancers": [["tag": "elarni-failover"]]],
+         "outbounds": ["proxy", "elarni-failover-1", "elarni-failover-2"].map {
+           ["tag": $0, "protocol": closed.contains($0) ? "blackhole" : "vless"]
+         }]
+      }
+      func make(_ config: [String: Any], targets: [String] = ["https://probe.invalid/"], compiled: Any? = compiled) -> PreparedFailover? {
+        PreparedFailover(compiled: compiled, config: config, selected: "ref.a", backups: ["ref.b", "ref.skipped", "ref.c"],
+          targets: targets, transfers: ["https://big.invalid/"])
+      }
+      guard let all = make(config()) else { throw Failure(message: "no failover request for a profile with backups") }
+      try expect(all.members == ["proxy", "elarni-failover-1", "elarni-failover-2"] &&
+        all.servers == ["proxy": "ref.a", "elarni-failover-1": "ref.b", "elarni-failover-2": "ref.c"], "members and their servers")
+      try expect(all.spec as NSDictionary == ["balancer": "elarni-failover",
+        "members": ["proxy", "elarni-failover-1", "elarni-failover-2"], "targets": [["url": "https://probe.invalid/"]],
+        "transfers": [["url": "https://big.invalid/"]]] as NSDictionary, "the request's failover")
+      // A backup that has no address is a closed outbound: the core is not told of it.
+      try expect(make(config(closed: ["elarni-failover-1"]))?.members == ["proxy", "elarni-failover-2"], "a closed backup stayed")
+      try expect(make(config(closed: ["elarni-failover-1", "elarni-failover-2"])) == nil, "nothing to move to")
+      try expect(make(config(closed: ["proxy"])) == nil, "the tunnel's own server is closed")
+      try expect(make(config(), targets: []) == nil, "no page to probe by")
+      try expect(make(["outbounds": config()["outbounds"]!]) == nil, "a configuration without the balancer")
+      try expect(make(config(), compiled: nil) == nil, "a compile that named no failover")
+
+      let moved = all.status(["seq": 4, "active": "elarni-failover-2", "switches": 1, "exhausted": false, "members": [
+        ["tag": "proxy", "state": "failed", "reason": "silent"], ["tag": "elarni-failover-1", "state": "standby"],
+        ["tag": "elarni-failover-2", "state": "active"]]])
+      try expect(moved?.active == "ref.c" && moved?.switches == 1 && moved?.exhausted == false && moved?.stalled == false,
+        "the status by server")
+      try expect(moved?.map as NSDictionary? == ["active": "ref.c", "switches": 1, "exhausted": false, "members": [
+        ["server": "ref.a", "state": "failed", "reason": "silent"], ["server": "ref.b", "state": "standby"],
+        ["server": "ref.c", "state": "active"]]] as NSDictionary, "the status as the app reads it")
+      try expect(all.status(["active": "other", "members": [[String: Any]]()]) == nil, "a status of another tunnel")
+      // The core that runs became another server's (the provider's "adopt"): started again, as a failed
+      // switch starts the old core again, it begins on that server and not on the one it left.
+      let adopted = all.starting(on: "ref.c")
+      try expect(adopted.members == ["elarni-failover-2", "proxy", "elarni-failover-1"] && adopted.servers == all.servers &&
+        (adopted.spec["members"] as? [String]) == adopted.members && adopted.targets == all.targets, "the order after an adoption")
+      try expect(all.starting(on: "ref.a") == all && all.starting(on: "ref.unknown") == all, "an order that needs no change")
+      // No server answers and the one in use hangs its transfers: what the provider's own check reported before.
+      let spent = all.status(["active": "proxy", "switches": 0, "exhausted": true, "members": [
+        ["tag": "proxy", "state": "active", "reason": "stalled"], ["tag": "elarni-failover-1", "state": "failed", "reason": "probe"]]])
+      try expect(spent?.exhausted == true && spent?.stalled == true, "an exhausted selector on a stalled server")
+    }
+
     try check("per-app targets reach the compiler with each server's configuration") {
       let processes = ["/Applications/A.app/", "/Applications/B.app/", "/Applications/C.app/"]
       let targets = [processes[0]: "server:subscription.s.node.n", processes[1]: "proxy:socks5://127.0.0.1:1080", processes[2]: "block"]

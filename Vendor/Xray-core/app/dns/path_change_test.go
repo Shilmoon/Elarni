@@ -311,6 +311,41 @@ func TestUDPPathChangeMovesNewQueriesAndKeepsInFlightAnswers(t *testing.T) {
 	}
 }
 
+// Elarni: a lookup joins the query already under way for its name. When the core's failover moved the
+// traffic to another server, that query had been sent through the one that failed: the lookup asked
+// after the move waited for it and failed with it, seconds after everything else worked again.
+func TestALookupAskedAfterAskAnewDoesNotJoinAQuerySentBefore(t *testing.T) {
+	var dead atomic.Bool
+	dead.Store(true)
+	sent := make(chan struct{}, 8)
+	flows := &udpFlows{ended: make(chan int, 8), answer: func(_ int, query []byte) []byte {
+		sent <- struct{}{}
+		if dead.Load() {
+			return nil
+		}
+		return answerA(query)
+	}}
+	s := NewClassicNameServer(net.UDPDestination(net.ParseAddress("192.0.2.53"), 53), flows, true, false, 0, nil)
+	s.resendAfter = time.Hour
+	defer s.Close()
+	ctx := udpTestContext(t)
+	before := make(chan error, 1)
+	go func() { before <- queryAWith(ctx, s, "moved.test", time.Second) }()
+	<-sent
+	dead.Store(false)
+	AskAnew()
+	if err := queryAWith(ctx, s, "moved.test", time.Second); err != nil {
+		t.Fatalf("a lookup asked after the move waited for the query sent before it: %v", err)
+	}
+	// The answer reaches the lookup that waited since before the move too.
+	if err := <-before; err != nil {
+		t.Fatalf("the lookup asked before the move: %v", err)
+	}
+	if n := len(sent) + 1; n != 2 {
+		t.Fatalf("%d queries sent, want the one before the move and the one after", n)
+	}
+}
+
 // dohLinks is a routing.Dispatcher that hands each dial's far end to serve, as a proxy outbound would.
 type dohLinks struct {
 	dials atomic.Int32

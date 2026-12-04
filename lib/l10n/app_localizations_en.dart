@@ -2891,6 +2891,10 @@ class AppLocalizationsEn extends AppLocalizations {
       'Automatic traffic checks unavailable for this routing setup';
 
   @override
+  String get recoveryBackupsWithoutChecks =>
+      'With routing rules the app does not check traffic itself. The tunnel still moves to a backup server that has the same rules.';
+
+  @override
   String serverPassedNoTraffic(Object time) {
     return 'The server passed no traffic at $time. Checking again each minute.';
   }

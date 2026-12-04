@@ -16,8 +16,129 @@ enum NativeAdapterError: Error {
 private struct CompiledEndpoint: Sendable {
   let config: String
   let endpoints: [NativeProfileEndpoint]
+  /// The compile's "failover" (the balancer and the outbounds of the servers that stand in for the
+  /// plan's own) as JSON, and the keychain entries of the servers it was given, in their order.
+  var failover: Data? = nil
+  var backups: [String] = []
+  /// The keychain entries of the servers it was given as tunnels of their own (the compile's "candidate"), in their order.
+  var candidates: [String] = []
 
-  func prepared(resolved: [String: String], unavailable: [String], pin: Bool, pinHosts: [String]) throws -> Self {
+  /// The names only servers that stand in for the plan's own are reached by: the tunnel starts without
+  /// one of them, as a closed outbound.
+  var standInHosts: Set<String> {
+    guard let failover, let named = (try? JSONSerialization.jsonObject(with: failover) as? [String: Any])?["members"] as? [[String: Any]],
+          let data = config.data(using: .utf8),
+          let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+          let outbounds = object["outbounds"] as? [[String: Any]]
+    else { return [] }
+    var standIns = Set(named.dropFirst().compactMap { $0["tag"] as? String })
+    for set in (object["elarniRuleSets"] as? [String: Any])?["sets"] as? [[String: Any]] ?? [] {
+      standIns.formUnion(set["members"] as? [String] ?? [])
+    }
+    var hosts: Set<String> = [], needed: Set<String> = []
+    for endpoint in endpoints where endpoint.physical {
+      // "/outbounds/<index>/…"
+      let index = endpoint.addressPath.split(separator: "/").dropFirst().first.flatMap { Int($0) }
+      let tag = index.flatMap { outbounds.indices.contains($0) ? outbounds[$0]["tag"] as? String : nil }
+      if let tag, standIns.contains(tag) { hosts.insert(endpoint.host) } else { needed.insert(endpoint.host) }
+    }
+    return hosts.subtracting(needed)
+  }
+
+  /// The outbound an endpoint's address is in ("/outbounds/<index>/…"), by the endpoint's address path.
+  private func outboundTags(_ object: [String: Any]) -> [String: String] {
+    let outbounds = object["outbounds"] as? [[String: Any]] ?? []
+    var tags: [String: String] = [:]
+    for endpoint in endpoints {
+      let parts = endpoint.addressPath.split(separator: "/")
+      guard parts.first == "outbounds", let index = parts.dropFirst().first.flatMap({ Int($0) }), outbounds.indices.contains(index),
+            let tag = outbounds[index]["tag"] as? String, !tag.isEmpty else { continue }
+      tags[endpoint.addressPath] = tag
+    }
+    return tags
+  }
+
+  /// The tunnel's DNS with a backup's own addresses of its server's names that the tunnel's hosts do not name (a key
+  /// equal to the name in any case, with or without "full:"). A backup's own hosts give only its own address and never
+  /// join the DNS the apps ask: this section only finds that backup's endpoints.
+  private static func joined(_ dns: Any, backup: [String: Any]) -> Any {
+    var dns = dns as? [String: Any] ?? [:]
+    if dns["hosts"] == nil || dns["hosts"] is NSNull { dns["hosts"] = [String: Any]() }
+    guard var hosts = dns["hosts"] as? [String: Any] else { return dns }
+    func name(_ key: String) -> String { (key.hasPrefix("full:") ? String(key.dropFirst(5)) : key).lowercased() }
+    let named = Set(hosts.keys.map(name))
+    for (key, addresses) in backup where !named.contains(name(key)) { hosts[key] = addresses }
+    dns["hosts"] = hosts
+    return dns
+  }
+
+  /// How the physical endpoints are found, by address path: what the hosts of the DNS each is found under say of its
+  /// name, and the IP preference of the backup it belongs to. A server that stands in under a rule set of its own (the
+  /// config's "elarniRuleSets") is found as its own tunnel finds it: by that set's DNS, whose hosts may give its name
+  /// another address than the tunnel's own give the same name, and by its own IP preference. A backup under the tunnel's
+  /// own rules is found by the tunnel's DNS and by its own addresses of its server's names (the config's
+  /// "elarniFailoverHosts"), for the names the tunnel's hosts do not give.
+  func lookups(plan: TunnelPlan, mappings: (_ section: String, _ hosts: [String]) throws -> [String: Any])
+    throws -> (mappings: [String: [String: Any]], preferences: [String: String], failed: Set<String>) {
+    guard let data = config.data(using: .utf8), let object = try JSONSerialization.jsonObject(with: data) as? [String: Any]
+    else { throw NativeAdapterError.invalidResponse }
+    let tags = outboundTags(object)
+    let sets = (object["elarniRuleSets"] as? [String: Any])?["sets"] as? [[String: Any]] ?? []
+    let backups = object["elarniFailoverHosts"] as? [String: Any] ?? [:]
+    var optionalTags = Set<String>()
+    if let failover,
+       let named = (try? JSONSerialization.jsonObject(with: failover) as? [String: Any])?["members"] as? [[String: Any]] {
+      optionalTags.formUnion(named.dropFirst().compactMap { $0["tag"] as? String })
+    }
+    for set in sets {
+      optionalTags.formUnion(set["members"] as? [String] ?? [])
+    }
+    var sections: [String: [NativeProfileEndpoint]] = [:]
+    for endpoint in endpoints where endpoint.physical {
+      let tag = tags[endpoint.addressPath]
+      let own = sets.last { set in
+        guard let tag else { return false }
+        return (set["members"] as? [String] ?? []).contains(tag)
+      }
+      var dns = own?["dns"] ?? object["dns"] ?? NSNull()
+      if own == nil, let tag, let hosts = backups[tag] as? [String: Any] { dns = Self.joined(dns, backup: hosts) }
+      let section = try JSONSerialization.data(withJSONObject: ["dns": dns], options: [.sortedKeys])
+      sections[String(decoding: section, as: UTF8.self), default: []].append(endpoint)
+    }
+    var found: [String: [String: Any]] = [:]
+    var failed: Set<String> = []
+    for (section, its) in sections {
+      let allOptional = its.allSatisfy { endpoint in
+        guard let tag = tags[endpoint.addressPath] else { return false }
+        return optionalTags.contains(tag)
+      }
+      do {
+        let answered = try mappings(section, Set(its.map(\.host)).sorted())
+        for endpoint in its { if let mapping = answered[endpoint.host] as? [String: Any] { found[endpoint.addressPath] = mapping } }
+      } catch {
+        if !allOptional { throw error }
+        for endpoint in its { failed.insert(endpoint.addressPath) }
+      }
+    }
+    // A backup's place among the candidates the compiler was given names its rules in the plan.
+    var preferences: [String: String] = [:]
+    if let members = plan.failover?.members, let servers = plan.failover?.servers, let failover,
+       let named = (try? JSONSerialization.jsonObject(with: failover) as? [String: Any])?["members"] as? [[String: Any]] {
+      var byTag: [String: String] = [:]
+      for member in named.dropFirst() {
+        guard let tag = member["tag"] as? String, let candidate = member["candidate"] as? Int, candidates.indices.contains(candidate),
+              let place = servers.firstIndex(of: candidates[candidate]), members.indices.contains(place) else { continue }
+        byTag[tag] = members[place].preferredIP ?? "automatic"
+      }
+      for (path, tag) in tags { if let preference = byTag[tag] { preferences[path] = preference } }
+    }
+    return (found, preferences, failed)
+  }
+
+  /// The configuration with its addresses resolved, and what its core changes servers by: a
+  /// server that has no address is a closed outbound there, and the core is not told of it.
+  func prepared(plan: TunnelPlan, resolved: [String: String], unavailable: [String], pin: Bool,
+                pinHosts: [String]) throws -> (config: String, failover: PreparedFailover?) {
     guard let data = config.data(using: .utf8),
           let object = try JSONSerialization.jsonObject(with: data) as? [String: Any]
     else { throw NativeAdapterError.invalidResponse }
@@ -25,7 +146,12 @@ private struct CompiledEndpoint: Sendable {
       "resolved": resolved, "unavailable": unavailable, "pin": pin, "pinHosts": pinHosts])
     guard let config = result["config"] as? [String: Any] else { throw NativeAdapterError.invalidResponse }
     let rewritten = try JSONSerialization.data(withJSONObject: config, options: [.sortedKeys])
-    return Self(config: String(decoding: rewritten, as: UTF8.self), endpoints: endpoints)
+    let selector = plan.failover.flatMap { asked in
+      PreparedFailover(compiled: failover.flatMap { try? JSONSerialization.jsonObject(with: $0) }, config: config,
+        selected: plan.secretRef, backups: backups, candidates: candidates, order: asked.servers, targets: asked.targets,
+        transfers: ProviderTransferCheck.targets)
+    }
+    return (String(decoding: rewritten, as: UTF8.self), selector)
   }
 }
 
@@ -44,12 +170,13 @@ private enum ElarniDomainCompiler {
     endpoint: inout SecretValue,
     servers: [String: SecretValue],
     inboundCredentials: InboundCredentials?,
+    routing: URL?,
     attempt: ProviderBoundaryAttempt
   ) throws -> CompiledEndpoint {
     ProviderBoundaryEvidence.begin(.domainCompile, attempt: attempt)
     do {
       let result = try compileUnchecked(plan: plan, endpoint: &endpoint, servers: servers,
-        inboundCredentials: inboundCredentials)
+        inboundCredentials: inboundCredentials, routing: routing)
       ProviderBoundaryEvidence.success(.domainCompile, attempt: attempt)
       return result
     } catch NativeAdapterError.abiMismatch {
@@ -80,7 +207,8 @@ private enum ElarniDomainCompiler {
     plan: TunnelPlan,
     endpoint: inout SecretValue,
     servers: [String: SecretValue],
-    inboundCredentials: InboundCredentials?
+    inboundCredentials: InboundCredentials?,
+    routing: URL?
   ) throws -> CompiledEndpoint {
     guard elarni_abi_version() == ELARNI_ABI_VERSION else {
       throw NativeAdapterError.abiMismatch
@@ -97,19 +225,63 @@ private enum ElarniDomainCompiler {
       throw NativeAdapterError.invalidResponse
     }
     var operationPayload: [String: Any]
-    var routes: [String: Any]
-    if let runtimeRoutes = try plan.runtimeRouteModel() {
-      routes = runtimeRoutes
-    } else {
-      routes = [
-        "rules": plan.controlledRoutes.map {
-          ["action": $0.action.rawValue, "domains": $0.domains, "ips": $0.ipRanges]
-        },
-        "dnsServers": ["1.1.1.1"],
-        "staticHosts": plan.staticHosts,
-      ]
-      if let fallbackAction = plan.fallbackAction {
-        routes["fallbackAction"] = fallbackAction.rawValue
+    // What a server without a routing profile is compiled with, where the plan asks for routes at all.
+    var plain: [String: Any] = [
+      "rules": plan.controlledRoutes.map {
+        ["action": $0.action.rawValue, "domains": $0.domains, "ips": $0.ipRanges]
+      },
+      "dnsServers": ["1.1.1.1"],
+      "staticHosts": plan.staticHosts,
+    ]
+    if let fallbackAction = plan.fallbackAction {
+      plain["fallbackAction"] = fallbackAction.rawValue
+    }
+    let plainRoutes = !plan.controlledRoutes.isEmpty || plan.fallbackAction != nil
+    let routes = try plan.runtimeRouteModel(containerURL: { routing }) ?? plain
+    // The servers the core may move to, in the user's configured order; one whose keychain entry is gone or
+    // unreadable is passed over. Backups that share the plan's routing profile and IP preference use `sameRoutes`
+    // (avoiding duplicating large route models in the request) while still compiling as rule sets when their own
+    // provider DNS or rules differ, and competing for the 8-backup limit in the user's configured order.
+    let backups: [String] = []
+    var ruled: [String] = [], candidates: [[String: Any]] = []
+    var ruleSetBudget: Int?
+    if plan.outboundFormat == .xrayProfile, let failover = plan.failover {
+      // Sizes are read before anything of a backup is: the request repeats a route model for each server under it.
+      let modelBytes: (String) -> Int? = { revision in
+        routing.flatMap { (try? TunnelPlan.routeModelURL(revision: revision, container: $0).resourceValues(forKeys: [.fileSizeKey]))?.fileSize }
+      }
+      let asked = plan.backupRequests(own: endpoint.bytes.count, servers: servers.mapValues(\.bytes.count), model: modelBytes)
+      // Charge every newly materialized rule set (including `sameRoutes` backups whose provider DNS differs)
+      // against the platform's rule-model memory budget, leaving truly shared-rule backups uncharged.
+      let ownModelBytes = plan.routingRevision.flatMap(modelBytes) ?? 0
+      ruleSetBudget = max(0, TunnelFailover.maxBytes - endpoint.bytes.count - ownModelBytes)
+      let shared = Set(asked.shared)
+      let ruledByRef = Dictionary(uniqueKeysWithValues: asked.ruled.map { ($0.ref, $0.member) })
+      for ref in failover.servers {
+        guard let secret = servers[ref], let server = try? JSONSerialization.jsonObject(with: secret.bytes) as? [String: Any] else { continue }
+        if shared.contains(ref) {
+          var candidate: [String: Any] = ["server": server, "sameRoutes": true, "sameGeofiles": true]
+          if let preference = plan.runtimeSettings.profilePreferredIP { candidate["preferredIp"] = preference }
+          ruled.append(ref)
+          candidates.append(candidate)
+        } else if let member = ruledByRef[ref] {
+          var candidate: [String: Any] = ["server": server, "sameGeofiles": member.sameGeofiles]
+          if let revision = member.routingRevision, let digest = member.routingDigest {
+            guard let routing, let its = try? TunnelPlan.routeModel(revision: revision, digest: digest, container: routing) else { continue }
+            candidate["routes"] = its
+          } else if plainRoutes {
+            candidate["routes"] = plain
+          }
+          if let preference = member.preferredIP { candidate["preferredIp"] = preference }
+          ruled.append(ref)
+          candidates.append(candidate)
+        }
+      }
+    }
+    if !candidates.isEmpty {
+      runtime["failoverCandidates"] = candidates
+      if let ruleSetBudget {
+        runtime["failoverBudget"] = ["configBytes": 8 << 20, "outbounds": 1024, "ruleSetBytes": ruleSetBudget]
       }
     }
     if plan.outboundFormat == .xrayProfile {
@@ -157,7 +329,7 @@ private enum ElarniDomainCompiler {
     let endpoints = try JSONDecoder().decode([NativeProfileEndpoint].self,
       from: JSONSerialization.data(withJSONObject: manifest["endpoints"] ?? []))
     var config = compiledConfig
-    let assetDirectory = try plan.assetDirectory()
+    let assetDirectory = try plan.assetDirectory(containerURL: { routing })
     if assetDirectory != nil || plan.effectiveBackend == .xrayTun {
       guard let configData = config.data(using: .utf8),
             var configObject = try JSONSerialization.jsonObject(with: configData) as? [String: Any]
@@ -176,7 +348,8 @@ private enum ElarniDomainCompiler {
       }
       config = rewritten
     }
-    return CompiledEndpoint(config: config, endpoints: endpoints)
+    let failover = try response["failover"].map { try JSONSerialization.data(withJSONObject: $0) }
+    return CompiledEndpoint(config: config, endpoints: endpoints, failover: failover, backups: backups, candidates: ruled)
   }
 
   static func request(_ operation: String, payload: [String: Any]) throws -> [String: Any] {
@@ -219,33 +392,21 @@ private enum ElarniDomainCompiler {
 }
 
 enum SystemEndpointResolver {
-  static func resolve(
-    _ host: String,
-    preferredIP: String,
-    attempt: ProviderBoundaryAttempt
-  ) async throws -> [String] {
-    ProviderBoundaryEvidence.begin(.endpointResolver, attempt: attempt)
-    do {
-      let lookup = Lookup(host: host, preferredIP: preferredIP)
-      let result = try await withTaskCancellationHandler {
-        try Task.checkCancellation()
-        return try await withCheckedThrowingContinuation { continuation in
-          DispatchQueue.main.async { lookup.start(continuation) }
-        }
-      } onCancel: {
-        DispatchQueue.main.async { lookup.finish(.failure(CancellationError())) }
-      }
+  /// The addresses of one name. It records no evidence of the start: a tunnel starts without a name that
+  /// has no address when only a stand-in server is reached by it, which the caller knows
+  /// (NativeXrayCore.prepare).
+  static func resolve(_ host: String, preferredIP: String) async throws -> [String] {
+    let lookup = Lookup(host: host, preferredIP: preferredIP)
+    let result = try await withTaskCancellationHandler {
       try Task.checkCancellation()
-      ProviderBoundaryEvidence.success(.endpointResolver, attempt: attempt)
-      return result
-    } catch {
-      ProviderBoundaryEvidence.failure(
-        .endpointResolver,
-        code: .endpointResolutionFailed,
-        attempt: attempt
-      )
-      throw error
+      return try await withCheckedThrowingContinuation { continuation in
+        DispatchQueue.main.async { lookup.start(continuation) }
+      }
+    } onCancel: {
+      DispatchQueue.main.async { lookup.finish(.failure(CancellationError())) }
     }
+    try Task.checkCancellation()
+    return result
   }
 
   // Endpoint route exclusions require addresses before the core can connect.
@@ -339,10 +500,18 @@ final class NativeXrayCore: XrayCore, @unchecked Sendable {
   private var running = false
   // The compile's endpoints and host mappings, keyed by its inputs: small, and all a restart needs
   // to resolve again. The compiled configuration itself is not kept.
-  private var manifest: (inputs: Data, endpoints: [NativeProfileEndpoint], mappings: [String: [String: Any]])?
+  private var manifest: (inputs: Data, endpoints: [NativeProfileEndpoint], mappings: [String: [String: Any]], standInHosts: Set<String>,
+                         preferences: [String: String], failed: Set<String>)?
   // The configuration the core runs. A restart with the same inputs and the same resolved addresses
   // gets it back without compiling while the old core still holds its memory.
   private var started: PreparedXray?
+  /// The addresses of a server's name. A check gives its own answers for names that must have none: the
+  /// system's resolver may make one up, or take its whole limit to say so.
+  var lookup: @Sendable (_ name: String, _ preferredIP: String) async throws -> [String] = {
+    try await SystemEndpointResolver.resolve($0, preferredIP: $1)
+  }
+  /// Where the route models a plan names are kept (`TunnelPlan.routingContainer`).
+  var routingContainer: @Sendable () -> URL? = { TunnelPlan.routingContainer }
 
   func prepare(
     plan: TunnelPlan,
@@ -352,6 +521,7 @@ final class NativeXrayCore: XrayCore, @unchecked Sendable {
     attempt: ProviderBoundaryAttempt
   ) async throws -> PreparedXray {
     let endpointValue = endpoint
+    let container = routingContainer()
     func compile() async throws -> CompiledEndpoint {
       let compiled = try await ProviderLifecycleRuntime.runBlocking {
         var endpointCopy = endpointValue
@@ -360,6 +530,7 @@ final class NativeXrayCore: XrayCore, @unchecked Sendable {
           endpoint: &endpointCopy,
           servers: servers,
           inboundCredentials: inboundCredentials,
+          routing: container,
           attempt: attempt
         )
       }
@@ -370,57 +541,91 @@ final class NativeXrayCore: XrayCore, @unchecked Sendable {
     let inputs = plan.effectiveBackend == .xrayTun ? nil :
       try Self.inputDigest(plan: plan, endpoint: endpoint, servers: servers, credentials: inboundCredentials)
     var compiled: CompiledEndpoint?
-    let manifest: (endpoints: [NativeProfileEndpoint], mappings: [String: [String: Any]])
+    let manifest: (endpoints: [NativeProfileEndpoint], mappings: [String: [String: Any]], standInHosts: Set<String>,
+                   preferences: [String: String], failed: Set<String>)
     if let inputs, let saved = lock.withLock({ self.manifest?.inputs == inputs ? self.manifest : nil }) {
-      manifest = (saved.endpoints, saved.mappings)
+      manifest = (saved.endpoints, saved.mappings, saved.standInHosts, saved.preferences, saved.failed)
     } else {
       let fresh = try await compile()
       compiled = fresh
       let endpoints = fresh.endpoints.filter(\.physical)
-      let hosts = Set(endpoints.map(\.host)).sorted()
-      let mappings = try Self.invokeObject(method: "profileHostMappings", payload: ["configJSON": fresh.config, "hosts": hosts])
-      manifest = (endpoints, mappings.compactMapValues { $0 as? [String: Any] })
-      if let inputs { lock.withLock { self.manifest = (inputs, manifest.endpoints, manifest.mappings) } }
+      let assetDirectory = try plan.assetDirectory(containerURL: { container })
+      let found = try fresh.lookups(plan: plan) { section, hosts in
+        try Self.invokeObject(method: "profileHostMappings", payload: [
+          "configJSON": section,
+          "hosts": hosts,
+          "assetDirectory": assetDirectory ?? "",
+        ])
+      }
+      manifest = (endpoints, found.mappings, fresh.standInHosts, found.preferences, found.failed)
+      if let inputs {
+        lock.withLock { self.manifest = (inputs, manifest.endpoints, manifest.mappings, manifest.standInHosts, manifest.preferences, manifest.failed) }
+      }
     }
     var addresses = Set<String>()
     var resolved: [String: String] = [:]
     var unavailable: [String] = []
     let endpoints = manifest.endpoints
-    let hosts = Set(endpoints.map(\.host)).sorted()
-    var pinHosts: [String] = []
-    var candidatesByHost: [String: [String]] = [:]
+    var pinHosts: Set<String> = []
     // The hosts resolve at the same time. One after another, each with its 10 s limit, a profile with several
     // servers on a network whose DNS does not answer outlasted the 15 s a switch has.
     try Task.checkCancellation()
-    let preferredIP = plan.effectivePreferredIP
-    let lookups = hosts.compactMap { host -> (host: String, name: String)? in
-      let mapping = manifest.mappings[host]
-      guard mapping?["blocked"] as? Bool != true, mapping?["addresses"] as? [String] == nil else { return nil }
-      return (host, mapping?["alias"] as? String ?? host)
+    /// The IP preference an endpoint is reached by: its backup's own, or the plan's.
+    func preference(_ endpoint: NativeProfileEndpoint) -> String { manifest.preferences[endpoint.addressPath] ?? plan.effectivePreferredIP }
+    /// A name asked under an IP preference: a lookup's answer is that preference's.
+    func asked(_ name: String, _ preferredIP: String) -> String { preferredIP + " " + name }
+    var lookups: [(host: String, name: String, preferredIP: String)] = []
+    var queued: Set<String> = []
+    for endpoint in endpoints where !manifest.failed.contains(endpoint.addressPath) {
+      let mapping = manifest.mappings[endpoint.addressPath]
+      guard mapping?["blocked"] as? Bool != true, mapping?["addresses"] as? [String] == nil else { continue }
+      let name = mapping?["alias"] as? String ?? endpoint.host
+      if queued.insert(asked(name, preference(endpoint))).inserted { lookups.append((endpoint.host, name, preference(endpoint))) }
     }
-    let found = try await withThrowingTaskGroup(of: (host: String, candidates: [String]?).self) { group -> [String: [String]] in
-      for lookup in lookups {
-        group.addTask {
-          do {
-            let candidates = try await SystemEndpointResolver.resolve(lookup.name, preferredIP: preferredIP, attempt: attempt)
-            return (lookup.host, candidates)
-          } catch NativeAdapterError.resolutionFailed { return (lookup.host, nil) }
+    // The lookups have one verdict in the start's evidence, whose first failure is the one reported: a
+    // stand-in's name without an address is none, the tunnel starts without that server.
+    if !lookups.isEmpty { ProviderBoundaryEvidence.begin(.endpointResolver, attempt: attempt) }
+    func unanswered() { ProviderBoundaryEvidence.failure(.endpointResolver, code: .endpointResolutionFailed, attempt: attempt) }
+    let found: [String: [String]]
+    let resolve = lookup
+    do {
+      found = try await withThrowingTaskGroup(of: (asked: String, candidates: [String]?).self) { group -> [String: [String]] in
+        for lookup in lookups {
+          let key = asked(lookup.name, lookup.preferredIP), name = lookup.name, preferredIP = lookup.preferredIP
+          group.addTask {
+            do {
+              let candidates = try await resolve(name, preferredIP)
+              return (key, candidates)
+            } catch NativeAdapterError.resolutionFailed { return (key, nil) }
+          }
         }
+        var found: [String: [String]] = [:]
+        for try await result in group { if let candidates = result.candidates { found[result.asked] = candidates } }
+        return found
       }
-      var found: [String: [String]] = [:]
-      for try await result in group { if let candidates = result.candidates { found[result.host] = candidates } }
-      return found
+    } catch {
+      unanswered()
+      throw error
     }
-    for host in hosts {
-      let mapping = manifest.mappings[host]
-      // A blocked host and one that did not resolve have no address.
-      guard mapping?["blocked"] as? Bool != true,
-            let candidates = mapping?["addresses"] as? [String] ?? found[host] else { candidatesByHost[host] = []; continue }
-      candidatesByHost[host] = candidates
-      if mapping != nil { pinHosts.append(host) }
+    if lookups.contains(where: { found[asked($0.name, $0.preferredIP)] == nil && !manifest.standInHosts.contains($0.host) }) {
+      unanswered()
+    } else if !lookups.isEmpty {
+      ProviderBoundaryEvidence.success(.endpointResolver, attempt: attempt)
     }
     for endpoint in endpoints {
-      let candidates = TunnelSettingsFactory.endpointAddresses(candidatesByHost[endpoint.host] ?? [], strategy: endpoint.domainStrategy, preferredIP: plan.effectivePreferredIP)
+      if manifest.failed.contains(endpoint.addressPath) {
+        unavailable.append(endpoint.addressPath)
+        continue
+      }
+      let mapping = manifest.mappings[endpoint.addressPath]
+      // A blocked host and one that did not resolve have no address.
+      var known: [String] = []
+      if mapping?["blocked"] as? Bool != true,
+         let answer = mapping?["addresses"] as? [String] ?? found[asked(mapping?["alias"] as? String ?? endpoint.host, preference(endpoint))] {
+        known = answer
+        if mapping != nil { pinHosts.insert(endpoint.host) }
+      }
+      let candidates = TunnelSettingsFactory.endpointAddresses(known, strategy: endpoint.domainStrategy, preferredIP: preference(endpoint))
       guard let first = candidates.first else { unavailable.append(endpoint.addressPath); continue }
       resolved[endpoint.addressPath] = first
       addresses.formUnion(candidates)
@@ -431,20 +636,20 @@ final class NativeXrayCore: XrayCore, @unchecked Sendable {
       var digest = SHA256()
       digest.update(data: inputs)
       digest.update(data: try JSONSerialization.data(withJSONObject: ["resolved": resolved, "unavailable": unavailable,
-        "pin": pin, "pinHosts": pinHosts], options: [.sortedKeys]))
+        "pin": pin, "pinHosts": pinHosts.sorted()], options: [.sortedKeys]))
       return Data(digest.finalize())
     }
     if let source, let current = lock.withLock({ started }), current.source == source {
       return PreparedXray(config: current.config, addresses: addresses.sorted(),
-                          memoryLimitBytes: plan.runtimeSettings.memoryLimitBytes, source: source)
+                          memoryLimitBytes: plan.runtimeSettings.memoryLimitBytes, source: source, failover: current.failover)
     }
     // The same inputs resolved to other addresses: compile again, as a first start does.
     let base: CompiledEndpoint
     if let compiled { base = compiled } else { base = try await compile() }
-    let prepared = try base.prepared(resolved: resolved, unavailable: unavailable, pin: pin, pinHosts: pinHosts)
+    let prepared = try base.prepared(plan: plan, resolved: resolved, unavailable: unavailable, pin: pin, pinHosts: pinHosts.sorted())
     return PreparedXray(
       config: prepared.config, addresses: addresses.sorted(),
-      memoryLimitBytes: plan.runtimeSettings.memoryLimitBytes, source: source
+      memoryLimitBytes: plan.runtimeSettings.memoryLimitBytes, source: source, failover: prepared.failover
     )
   }
 
@@ -475,7 +680,10 @@ final class NativeXrayCore: XrayCore, @unchecked Sendable {
           method: "setMemoryLimit",
           payload: ["bytes": prepared.memoryLimitBytes]
         )
-        return try self.invoke(method: "runXrayFromJson", payload: ["configJSON": prepared.config])
+        // With the servers it may move to by itself; a core that cannot take them runs without.
+        var request: [String: Any] = ["configJSON": prepared.config]
+        if let failover = prepared.failover { request["failover"] = failover.spec }
+        return try self.invoke(method: "runXrayFromJson", payload: request)
       }
     } catch NativeAdapterError.xrayFailure(let reason, let path) {
       ProviderBoundaryEvidence.failure(
@@ -584,6 +792,15 @@ final class NativeXrayCore: XrayCore, @unchecked Sendable {
       return ProviderTransferCheck.inconclusive
     }
     return verdict
+  }
+
+  func failover() async -> ProviderFailoverStatus? {
+    guard let asked = lock.withLock({ running ? started?.failover : nil }) else { return nil }
+    return try? await ProviderLifecycleRuntime.runBlocking { () -> ProviderFailoverStatus? in
+      let read = try Self.invokeObject(method: "readFailover", payload: [:])
+      guard read["running"] as? Bool == true, let status = read["status"] as? [String: Any] else { return nil }
+      return asked.status(status)
+    }
   }
 
   func socketPathChanged() async -> Bool {

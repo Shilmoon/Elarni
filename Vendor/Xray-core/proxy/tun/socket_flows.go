@@ -92,9 +92,16 @@ func (f *SocketFlows) Open(ctx context.Context, source net.Destination,
 	}
 	udp := newUdpConnectionHandler(handle, write)
 	udp.fake = func(address net.Address) bool { return fakeDNSAddress(f.fakeDNS.Load(), address) }
-	udp.real = func(fake net.Address) (net.Address, error) { return fakeDNSRealAddress(f.ctx, f.fakeDNS.Load(), fake) }
-	udp.alike = func(route *routing_session.FlowRoute, dst net.Destination) bool {
-		return destinationSharesRoute(f.rules(), f.fakeDNS.Load(), route, dst)
+	udp.real = func(ctx context.Context, fake net.Address) (net.Address, error) {
+		return fakeDNSRealAddress(ctx, f.fakeDNS.Load(), fake)
+	}
+	udp.alike = func(ctx context.Context, route *routing_session.FlowRoute, dst net.Destination) bool {
+		return destinationSharesRoute(ctx, f.rules(), f.fakeDNS.Load(), route, dst)
+	}
+	udp.inUse = func() (context.Context, uint64) { return f.ctx, 0 }
+	if rules, ok := f.rules().(flowRules); ok {
+		udp.moves = rules.Moves
+		udp.inUse = func() (context.Context, uint64) { return rules.InUse(f.ctx) }
 	}
 	return &SocketFlow{udp: udp, source: source, stop: context.AfterFunc(ctx, udp.Close)}
 }

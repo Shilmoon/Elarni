@@ -605,13 +605,21 @@ fn execute(request: &[u8]) -> (ElarniStatus, Value) {
                 &payload.runtime,
                 payload.preferred_ip,
             ) {
-                Ok(result) => (
-                    ELARNI_STATUS_OK,
-                    json!({
+                Ok(result) => {
+                    let mut response = json!({
                         "schemaVersion": 1, "configUtf8": String::from_utf8_lossy(&result.config),
                         "endpoints": result.endpoints,
-                    }),
-                ),
+                    });
+                    if let Some(failover) = result.failover {
+                        response["failover"] = json!(failover);
+                    }
+                    // Present whenever candidates were given, so the apps tell "all stand in"
+                    // from a compile that does not read candidates.
+                    if !payload.runtime.failover_candidates.is_empty() {
+                        response["failoverLeftOut"] = json!(result.left_out);
+                    }
+                    (ELARNI_STATUS_OK, response)
+                }
                 Err(error) => (
                     compile_error_status(&error),
                     json!({"error": error.to_string()}),

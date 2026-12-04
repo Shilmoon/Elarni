@@ -69,6 +69,20 @@ func (w *BufferToBytesWriter) WriteMultiBuffer(mb MultiBuffer) error {
 	return nil
 }
 
+// Write implements io.Writer. A BufferedWriter over this one flushes its first buffer, and writes
+// once it buffers no more, this way: past the traffic count, as upstream has it. Elarni: a counter
+// that has to know of every write to its connection (the outbound's health account) is told of
+// these too.
+func (w *BufferToBytesWriter) Write(b []byte) (int, error) {
+	n, err := w.Writer.Write(b)
+	if n > 0 {
+		if uncounted, ok := w.counter.(interface{ Uncounted(bytes int64) }); ok {
+			uncounted.Uncounted(int64(n))
+		}
+	}
+	return n, err
+}
+
 // ReadFrom implements io.ReaderFrom.
 func (w *BufferToBytesWriter) ReadFrom(reader io.Reader) (int64, error) {
 	var sc SizeCounter

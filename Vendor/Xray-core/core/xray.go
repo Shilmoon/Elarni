@@ -5,6 +5,7 @@ import (
 	"reflect"
 	"sync"
 	"sync/atomic"
+	"weak"
 
 	"github.com/xtls/xray-core/common"
 	"github.com/xtls/xray-core/common/errors"
@@ -241,7 +242,9 @@ func initInstanceWithConfig(config *Config, server *Instance) (bool, error) {
 		}
 	}
 
-	internet.InitSystemDialer(
+	// Elarni: by a weak pointer, which names the core and does not keep it (ForgetSystemDialer).
+	internet.InitSystemDialerOf(
+		weak.Make(server),
 		server.GetFeature(dns.ClientType()).(dns.Client),
 		func() outbound.Manager {
 			obm, _ := server.GetFeature(outbound.ManagerType()).(outbound.Manager)
@@ -289,6 +292,12 @@ func (s *Instance) Close() error {
 	}
 
 	return nil
+}
+
+// ForgetSystemDialer takes this core's DNS and outbounds off the system dialer, when they are still
+// what it holds (Elarni): they keep the core's rules in memory until the next core is made.
+func (s *Instance) ForgetSystemDialer() {
+	internet.ForgetSystemDialerOf(weak.Make(s))
 }
 
 // RequireFeatures registers a callback, which will be called when all dependent features are registered.

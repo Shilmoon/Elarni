@@ -16,6 +16,7 @@ import (
 	"github.com/xtls/xray-core/common/signal"
 	"github.com/xtls/xray-core/common/signal/done"
 	"github.com/xtls/xray-core/features/routing"
+	routing_session "github.com/xtls/xray-core/features/routing/session"
 	"github.com/xtls/xray-core/transport"
 )
 
@@ -30,6 +31,13 @@ type connEntry struct {
 	cancel context.CancelFunc
 	// Elarni: written by the timer's goroutine, read under the dispatcher's lock.
 	closed atomic.Bool
+	// Elarni (moves.go): where the core notes the link's routing; the tunnel's move the link was
+	// routed under, or was last found to go the way of; the destinations it was sent; and the
+	// association's link before it. All but route under the dispatcher's lock.
+	route  *routing_session.FlowRoute
+	move   uint64
+	peers  map[net.Destination]struct{}
+	former *connEntry
 }
 
 func (c *connEntry) Close() error {
@@ -44,6 +52,9 @@ func (c *connEntry) terminate() {
 	c.cancel()
 	common.Interrupt(c.link.Reader)
 	common.Interrupt(c.link.Writer)
+	if c.route != nil {
+		c.route.End()
+	}
 }
 
 type Dispatcher struct {
@@ -55,14 +66,20 @@ type Dispatcher struct {
 	closed     bool
 	// Elarni: see KeptByReplies.
 	repliesOnly bool
+	// Elarni: the tunnel's moves, where the dispatcher tells of them (moves.go).
+	rules movingRules
 }
 
 func NewDispatcher(dispatcher routing.Dispatcher, callback ResponseCallback) *Dispatcher {
+	rules, _ := dispatcher.(movingRules)
 	return &Dispatcher{
 		dispatcher: dispatcher,
 		callback:   callback,
+		rules:      rules,
 	}
 }
+
+func errClosed() error { return errors.New("dispatcher is closed") }
 
 // KeptByReplies makes only replies keep the flow, for a caller whose every datagram asks for an
 // answer (Elarni). Its flow that gets none for the idle time is ended and the next datagram
@@ -77,30 +94,44 @@ func (v *Dispatcher) RemoveRay() {
 	v.Lock()
 	defer v.Unlock()
 	v.closed = true
-	if v.conn != nil {
-		v.conn.Close()
-		v.conn = nil
+	// Elarni: with the links before the newest (moves.go).
+	for link := v.conn; link != nil; link = link.former {
+		link.Close()
 	}
+	v.conn = nil
 }
 
-func (v *Dispatcher) getInboundRay(ctx context.Context, dest net.Destination) (*connEntry, error) {
-	v.Lock()
-	defer v.Unlock()
-
-	if v.closed {
-		return nil, errors.New("dispatcher is closed")
-	}
-
-	if v.conn != nil {
-		if v.conn.closed.Load() {
-			v.conn = nil
-		} else {
-			return v.conn, nil
+// getInboundRay is the link the datagram to peer goes by; dest is what its caller routes a new
+// link by. Elarni: one link was the association's for good (moves.go).
+func (v *Dispatcher) getInboundRay(ctx context.Context, dest, peer net.Destination) (*connEntry, error) {
+	// A move while the rules are asked has them asked again; a tunnel that moves on and on does
+	// not hold the datagram for it.
+	for range 3 {
+		link, asked, err := v.linkOf(ctx, dest, peer)
+		if err != nil || !asked {
+			return link, err
+		}
+		if err := v.settle(ctx, link, peer); err != nil {
+			return nil, err
 		}
 	}
+	link, _, err := v.linkOf(ctx, dest, peer)
+	return link, err
+}
 
+// open starts the association's newest link, routed as a connection to dest, with former the
+// one before it. Holds the lock.
+func (v *Dispatcher) open(ctx context.Context, dest net.Destination, former *connEntry) (*connEntry, error) {
 	errors.LogInfo(ctx, "establishing new connection for ", dest)
 
+	entry := &connEntry{former: former}
+	if v.rules != nil {
+		// Read before the link is routed: a move in between has it asked about once more, not
+		// taken for one routed under that move.
+		entry.move = v.rules.Moves()
+		entry.route = routing_session.NewFlowRoute()
+		ctx = routing_session.ContextWithFlowRoute(ctx, entry.route)
+	}
 	ctx, cancel := context.WithCancel(ctx)
 
 	link, err := v.dispatcher.Dispatch(ctx, dest)
@@ -108,23 +139,45 @@ func (v *Dispatcher) getInboundRay(ctx context.Context, dest net.Destination) (*
 		cancel()
 		return nil, errors.New("failed to dispatch request to ", dest).Base(err)
 	}
-
-	entry := &connEntry{
-		link:   link,
-		cancel: cancel,
-	}
+	entry.link, entry.cancel = link, cancel
 
 	entry.timer = signal.CancelAfterInactivity(ctx, entry.terminate, idleTimeout)
-	v.conn = entry
-	go handleInput(ctx, entry, dest, v.callback, v.callClose)
+	v.conn = kept(entry)
+	go handleInput(ctx, entry, dest, v.callback, v.over(entry))
 	return entry, nil
+}
+
+// over is what the end of a link's input calls: the caller's callClose, when no other link of
+// the association is open.
+func (v *Dispatcher) over(ended *connEntry) func() error {
+	if v.callClose == nil {
+		return nil
+	}
+	return func() error {
+		v.Lock()
+		others := false
+		for link := v.conn; link != nil; link = link.former {
+			others = others || link != ended && !link.closed.Load()
+		}
+		v.Unlock()
+		if others {
+			return nil
+		}
+		return v.callClose()
+	}
 }
 
 func (v *Dispatcher) Dispatch(ctx context.Context, destination net.Destination, payload *buf.Buffer) {
 	// TODO: Add user to destString
 	errors.LogDebug(ctx, "dispatch request to: ", destination)
 
-	conn, err := v.getInboundRay(ctx, destination)
+	// Elarni: a full cone caller hands every datagram over with the first destination of its
+	// socket; the datagram's own is the one the socket sends to.
+	peer := destination
+	if payload.UDP != nil {
+		peer = *payload.UDP
+	}
+	conn, err := v.getInboundRay(ctx, destination, peer)
 	if err != nil {
 		errors.LogInfoInner(ctx, err, "failed to get inbound")
 		return
@@ -201,6 +254,7 @@ func DialDispatcher(ctx context.Context, dispatcher routing.Dispatcher) (net.Pac
 		callback:   c.callback,
 		callClose:  c.Close,
 	}
+	d.rules, _ = dispatcher.(movingRules)
 	c.dispatcher = d
 	return c, nil
 }

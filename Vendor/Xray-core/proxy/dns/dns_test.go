@@ -78,6 +78,92 @@ func TestHijackedQueriesAlwaysGetAnAnswer(t *testing.T) {
 	}
 }
 
+// failingFirst fails its first lookups and answers the ones after: the resolver behind a server
+// that went silent, then behind the one the traffic moved to.
+type failingFirst struct {
+	staticClient
+	failures, lookups *int
+}
+
+func (c failingFirst) LookupIP(string, dns.IPOption) ([]net.IP, uint32, error) {
+	if *c.lookups++; *c.lookups <= *c.failures {
+		return nil, 0, errors.New("returning nil for domain example.test").Base(errors.New("record not found"))
+	}
+	return c.ips, 60, nil
+}
+
+// Elarni: a lookup fails while the server in use is failing, seconds before the core moves the traffic
+// to another one. Its SERVFAIL was the last word on the name for about a minute: macOS keeps a failed
+// answer that long, so the name stayed dead after everything else worked again. What OnFailedLookup
+// set says whether the traffic moved; the lookup is then made once more and its answer sent.
+func TestALookupThatFailedIsMadeAgainOnceTheTrafficMoved(t *testing.T) {
+	answer := func(client dns.Client) dnsmessage.Message {
+		t.Helper()
+		messages := make(capturedMessages, 1)
+		timer := signal.CancelAfterInactivity(context.Background(), func() {}, time.Minute)
+		(&Handler{client: client}).handleIPQuery(7, dnsmessage.TypeA, "example.test.", "", dnsAsker{}, messages, timer, 512)
+		timer.SetTimeout(0)
+		var msg dnsmessage.Message
+		select {
+		case b := <-messages:
+			common.Must(msg.Unpack(b.Bytes()))
+		default:
+			t.Fatal("no answer")
+		}
+		return msg
+	}
+	address := staticClient{ips: []net.IP{net.ParseIP("192.0.2.1")}}
+	for _, c := range []struct {
+		name     string
+		moved    bool
+		failures int
+		rCode    dnsmessage.RCode
+		lookups  int
+	}{
+		{"the traffic moved", true, 1, dnsmessage.RCodeSuccess, 2},
+		{"the traffic stayed", false, 1, dnsmessage.RCodeServerFailure, 1},
+		// One more try, not a loop: the server it moved to may fail the lookup too.
+		{"the traffic moved and the lookup fails again", true, 2, dnsmessage.RCodeServerFailure, 2},
+	} {
+		lookups, asked, before := 0, time.Time{}, time.Now()
+		forget := OnFailedLookup(func(at time.Time) bool {
+			asked = at
+			return c.moved
+		})
+		msg := answer(failingFirst{address, &c.failures, &lookups})
+		forget()
+		if msg.RCode != c.rCode || lookups != c.lookups || len(msg.Answers) != map[bool]int{true: 1}[c.rCode == dnsmessage.RCodeSuccess] {
+			t.Errorf("%s: rcode %v with %d answers after %d lookups, want %v after %d", c.name, msg.RCode, len(msg.Answers), lookups, c.rCode, c.lookups)
+		}
+		if asked.Before(before) || asked.After(time.Now()) {
+			t.Errorf("%s: asked about a lookup made at %v, not at its own time", c.name, asked)
+		}
+	}
+	// An answer, an empty one and a name that does not exist are not failures: nothing is asked.
+	forget := OnFailedLookup(func(time.Time) bool {
+		t.Error("asked about a lookup that did not fail")
+		return true
+	})
+	for _, client := range []staticClient{address, {err: dns.ErrEmptyResponse},
+		{err: errors.New("returning nil for domain example.test").Base(dns.RCodeError(dnsmessage.RCodeNameError))}} {
+		answer(client)
+	}
+	forget()
+	// Taken off, it is asked no more; an older one's forget leaves a newer one in place.
+	failures, lookups := 1, 0
+	if msg := answer(failingFirst{address, &failures, &lookups}); msg.RCode != dnsmessage.RCodeServerFailure || lookups != 1 {
+		t.Errorf("with nothing set: rcode %v after %d lookups", msg.RCode, lookups)
+	}
+	older := OnFailedLookup(func(time.Time) bool { return false })
+	newer := OnFailedLookup(func(time.Time) bool { return true })
+	older()
+	lookups = 0
+	if msg := answer(failingFirst{address, &failures, &lookups}); msg.RCode != dnsmessage.RCodeSuccess {
+		t.Errorf("an older selector's end took the newer one's off: rcode %v", msg.RCode)
+	}
+	newer()
+}
+
 type udpDialer struct{ upstream *net.UDPAddr }
 
 func (d udpDialer) Dial(context.Context, net.Destination) (stat.Connection, error) {

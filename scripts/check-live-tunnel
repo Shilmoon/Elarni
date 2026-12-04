@@ -38,4 +38,5 @@ swiftc -swift-version 5 -parse-as-library \
   .build/rust-macos/current/libelarni_packet_bridge.a \
   .build/rust-macos/current/libelarni_shadowquic.a \
   -framework SystemConfiguration -lresolv -o .build/checks/live-tunnel
-.build/checks/live-tunnel
+# The core failover check runs its servers as processes of the desktop core.
+.build/checks/live-tunnel .build/libxray-macos-arm64/elarni-core

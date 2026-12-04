@@ -126,7 +126,9 @@ func fakeFlows(t *testing.T, real func(net.Address) (net.Address, error), write 
 		ip := address.IP()
 		return len(ip) == 4 && ip[0] == 198 && ip[1]&0xfe == 18
 	}
-	handler.real = real
+	if real != nil {
+		handler.real = func(_ context.Context, fake net.Address) (net.Address, error) { return real(fake) }
+	}
 	t.Cleanup(handler.Close)
 	return handler, started
 }
@@ -323,7 +325,7 @@ func TestUDPToAFakeNameWithAnotherRouteStartsItsOwnFlow(t *testing.T) {
 	}, nil)
 	asked := make(chan net.Destination, fakeNameLimit+4)
 	answers := make(chan bool)
-	handler.alike = func(_ *routing_session.FlowRoute, dst net.Destination) bool {
+	handler.alike = func(_ context.Context, _ *routing_session.FlowRoute, dst net.Destination) bool {
 		asked <- dst
 		return <-answers
 	}
@@ -389,7 +391,7 @@ func TestUDPFakeNameOfAFlowThatWasNeverRoutedStartsItsOwnFlow(t *testing.T) {
 		return net.ParseAddress("203.0.113.6"), nil
 	}, nil)
 	// As the dispatcher answers: once the flow is routed or over.
-	handler.alike = func(flow *routing_session.FlowRoute, _ net.Destination) bool {
+	handler.alike = func(_ context.Context, flow *routing_session.FlowRoute, _ net.Destination) bool {
 		_, _, routed := flow.Wait()
 		return routed
 	}

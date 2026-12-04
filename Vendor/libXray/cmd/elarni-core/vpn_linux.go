@@ -49,6 +49,8 @@ type vpnRequest struct {
 	UDPMaxConnections int                       `json:"udpMaxConnections"`
 	RoutePolicy       *share.WindowsRoutePolicy `json:"routePolicy"`
 	RecordDiagnostics bool                      `json:"recordDiagnostics"`
+	// The servers the core changes between by itself (failover.go); none without it.
+	Failover *xray.FailoverSpec `json:"failover,omitempty"`
 }
 type linuxCommand struct {
 	// start, stop and reload come from the broker; pause goes only from the supervisor to its
@@ -102,7 +104,9 @@ type linuxReply struct {
 	Logs    []xray.LogEntry      `json:"logs,omitempty"`
 	// The connections view's entries that changed since the last frame.
 	Connections *xray.ConnectionsResult `json:"connections,omitempty"`
-	Lost        bool                    `json:"lost,omitempty"` // the tunnel ended without a stop; its supervisor waits
+	// The failover's status, when it changed.
+	Failover *xray.FailoverStatus `json:"failover,omitempty"`
+	Lost     bool                 `json:"lost,omitempty"` // the tunnel ended without a stop; its supervisor waits
 }
 type linuxChild struct {
 	command *exec.Cmd
@@ -238,8 +242,9 @@ func startLinuxChild(command *exec.Cmd, events func(linuxReply)) (*linuxChild, e
 			if linuxReadFrame(output, &reply) != nil {
 				break
 			}
-			// Metrics, log lines, connections and a tunnel loss are events, not replies.
-			if reply.Metrics != nil || len(reply.Logs) > 0 || reply.Connections != nil || reply.Lost {
+			// Metrics, log lines, connections, the failover's status and a tunnel loss are events,
+			// not replies.
+			if reply.Metrics != nil || len(reply.Logs) > 0 || reply.Connections != nil || reply.Failover != nil || reply.Lost {
 				if reply.Lost {
 					child.up.Store(false)
 				}
@@ -380,6 +385,9 @@ func startVPN(payload json.RawMessage) (any, error) {
 				}
 				xray.AppendLogs(reply.Logs)
 				relayedConnections.add(reply.Connections)
+				if reply.Failover != nil || reply.Lost {
+					relayFailover(reply.Failover)
+				}
 			}
 		})
 		if err != nil {
@@ -390,6 +398,8 @@ func startVPN(payload json.RawMessage) (any, error) {
 	}
 	linuxBroker.metrics = nil
 	linuxBroker.Unlock()
+	// The last tunnel's selector went with it.
+	relayFailover(nil)
 	reply, err := child.request(linuxCommand{Action: "start", Request: request, assets: assets}, 110*time.Second)
 	if err != nil {
 		// A supervisor that answered failed only this tunnel and waits for the next connect.
@@ -511,6 +521,7 @@ func platformStop() error {
 	linuxBroker.closed = true
 	linuxBroker.metrics = nil
 	linuxBroker.Unlock()
+	relayFailover(nil)
 	if child != nil {
 		return child.stop()
 	}
@@ -999,6 +1010,8 @@ func linuxWorker(ctx context.Context, input io.Reader, output io.Writer) (code i
 	case <-time.After(30 * time.Second):
 		return 1
 	}
+	// Its probes leave by the servers' outbounds, whose sockets carry the mark as the tunnel's do.
+	startFailover(command.Request.Failover)
 	// With a per-app gate the connections opened before the tunnel that the mover leaves outside it
 	// keep their network, as on Windows, and the mover resets those of the programs the tunnel
 	// takes. Where it cannot reset them, a listed app's would go on outside the tunnel, so they all go
@@ -1074,6 +1087,7 @@ func linuxWorker(ctx context.Context, input io.Reader, output io.Writer) (code i
 	defer ticker.Stop()
 	var gate metricsGate
 	var connections connectionsCursor
+	var failover failoverCursor
 	// A reload keeps the route policy (sameSession), so the firewall it put back is the same.
 	firewall := firewallKeeper{check: network.firewallCheck(command.Request.RoutePolicy),
 		restore: func() error { return network.restoreFirewall(command.Request.RoutePolicy, dns) }}
@@ -1161,7 +1175,8 @@ func linuxWorker(ctx context.Context, input io.Reader, output io.Writer) (code i
 				}
 				reply.Connections = connections.read()
 			}
-			if (reply.Metrics != nil || reply.Logs != nil || reply.Connections != nil) && linuxWriteFrame(output, reply) != nil {
+			reply.Failover = failover.read()
+			if (reply.Metrics != nil || reply.Logs != nil || reply.Connections != nil || reply.Failover != nil) && linuxWriteFrame(output, reply) != nil {
 				return 1
 			}
 		}

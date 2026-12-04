@@ -18,7 +18,7 @@ func prepareProbeAssets(directory *string) (func(), error) {
 	androidAssets.RLock()
 	previous, previousDirectory := androidAssets.files, androidAssets.directory
 	androidAssets.RUnlock()
-	if err := UseAndroidAssets(*directory); err != nil {
+	if err := useAndroidAssetsLocked(*directory); err != nil {
 		return nil, err
 	}
 	return func() {

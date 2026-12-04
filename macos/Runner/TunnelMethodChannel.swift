@@ -43,6 +43,15 @@ final class TunnelMethodChannel {
   var automationPaused = false
   var automationRefreshPath = false
   var automationFailover = false
+  /// Where the running core's own selector stands (the provider's "failover"), at the last read of the
+  /// provider; nil for a core that has one server.
+  var coreFailover: [String: Any]?
+  /// The move of the core a recovery round was last asked for, so that a refused one is asked for once.
+  var coreMoveSeen: String?
+  /// The tunnel did not take the plan its servers' change asked for (reconcileCorePlan): offered again.
+  var corePlanStale = false
+  /// A plan the provider took while the system kept the saved one, and that it could not be taken back from.
+  var corePlanUnsaved: Data?
   var automationTimer: Task<Void, Never>?
   // What the pending timers wait for: a call that changes nothing, such as a status poll, keeps the timer it found.
   var automationTimerDue: (at: Double, epoch: UInt64)?
@@ -365,15 +374,23 @@ final class TunnelMethodChannel {
             case "deleteNode":
               let arguments = try Self.arguments(call)
               guard let id = arguments["nodeId"] as? String else { throw SubscriptionError.invalidState }
-              result(try self.subscriptionStore().deleteNode(id: id))
+              let snapshot = try self.subscriptionStore().deleteNode(id: id)
+              // A server the tunnel's core may move to leaves the tunnel with it. The deletion is saved by
+              // now: a tunnel that does not take its plan is offered it again, and the call does not fail.
+              await self.reconcileCorePlanLater()
+              result(snapshot)
             case "deleteNodes":
               let arguments = try Self.arguments(call)
               guard let ids = arguments["nodeIds"] as? [String] else { throw SubscriptionError.invalidState }
-              result(try self.subscriptionStore().deleteNodes(ids: ids))
+              let snapshot = try self.subscriptionStore().deleteNodes(ids: ids)
+              await self.reconcileCorePlanLater()
+              result(snapshot)
             case "showNode":
               let arguments = try Self.arguments(call)
               guard let id = arguments["nodeId"] as? String else { throw SubscriptionError.invalidState }
-              result(try self.subscriptionStore().showNode(id: id))
+              let snapshot = try self.subscriptionStore().showNode(id: id)
+              await self.reconcileCorePlanLater()
+              result(snapshot)
             case "subscriptionDeviceID":
               let arguments = try Self.arguments(call)
               guard let id = arguments["id"] as? String else { throw SubscriptionError.invalidState }
@@ -600,6 +617,10 @@ final class TunnelMethodChannel {
                       store.routing.snapshot()
                     }
                     synchronized = true
+                  } else {
+                    // Its servers leave the tunnel whose core may move to them: deleting a keychain entry
+                    // does not take a server from a core that already has it.
+                    try await self.reconcileCorePlan()
                   }
                 }
               } catch {
@@ -627,10 +648,8 @@ final class TunnelMethodChannel {
               let selection = try await self.selectNode(id: id)
               // The picked server becomes the primary; the allowed backups stay.
               if self.automationConfiguration.enabled {
-                var next = self.automationConfiguration
-                next.nodeIDs = [id] + (next.policy == .fixed ? [] : next.nodeIDs.filter { $0 != id }.prefix(999))
-                next.russianEntryNodeIDs = next.russianEntryNodeIDs?.filter(next.nodeIDs.contains)
-                next.subscriptionID = try self.subscriptionStore().subscriptionID(nodeID: id)
+                let next = Self.afterManualChoice(self.automationConfiguration, node: id,
+                  subscriptionID: try self.subscriptionStore().subscriptionID(nodeID: id))
                 self.automationConfiguration = next
                 self.automationDefaults.set(try JSONEncoder().encode(next), forKey: Self.automationKey)
               }
@@ -682,6 +701,7 @@ final class TunnelMethodChannel {
                 state = self.stateName(selected.connection.status)
                 if state == "connected" { self.bridgeRestartFailed = false }
                 if ["connected", "reasserting"].contains(state) { metrics = try? await self.runtimeMetrics() }
+                else { self.coreFailover = nil }
                 // The provider keeps its routes when its core stops by itself, and the system then
                 // says reasserting, as during a server switch; the provider tells the two apart.
                 if state == "reasserting", let metrics, CoreRestartBudget.coreFailed(metrics) {
@@ -1047,8 +1067,10 @@ final class TunnelMethodChannel {
           [.connected, .reasserting].contains(selected.connection.status),
           let response = try await sendProviderMessage(Data("state".utf8), session: session),
           let object = try JSONSerialization.jsonObject(with: response) as? [String: Any] else {
+      coreFailover = nil
       return [:]
     }
+    coreFailover = object["state"] as? String == "connected" ? object["failover"] as? [String: Any] : nil
     // A stale build that registered its own extension can run instead of this app's.
     if let instance = object["instanceID"] as? String, instance != versionCheckedInstance {
       versionCheckedInstance = instance
@@ -1079,6 +1101,7 @@ final class TunnelMethodChannel {
           recordedSession = session
         } catch { /* A failed history write must not change the connection; the next poll tries again. */ }
       }
+      coreRead(selected: node, session: "\(instance):\(generation)", store: store)
       // A newly confirmed stall makes the health check due now, as on desktop and Android; the app's
       // state poll reads the provider every second. Only drop verdicts whose non-empty digest names
       // a rolled-back candidate plan that differs from the selected server's plan; keep applying them
@@ -1233,6 +1256,10 @@ final class TunnelMethodChannel {
               plan["assetRevision"] == nil || plan["assetRevision"] is String else { return }
         if let name = plan["routingRevision"] as? String { routes.insert(name) }
         if let revision = plan["assetRevision"] as? String { assets.insert(revision) }
+        // The plan's backups under rules of their own are compiled from their route models at each start.
+        for member in (plan["failover"] as? [String: Any])?["members"] as? [[String: Any]] ?? [] {
+          if let name = member["routingRevision"] as? String { routes.insert(name) }
+        }
       }
       try store.routing.reclaimUnusedFiles(routeNames: routes, assetRevisions: assets)
     } catch { /* Retain files when the live/durable references cannot be established. */ }

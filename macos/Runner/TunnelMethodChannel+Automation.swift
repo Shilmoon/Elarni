@@ -20,11 +20,36 @@ extension TunnelMethodChannel {
 
   @MainActor
   func automationSnapshot() -> [String: Any] {
-    var policySupported = true
+    // Recovery may be set up where the tunnel's settings admit it (`policySupported`). The app's own
+    // traffic checks need more: no routing rules to take them elsewhere (`checksSupported`).
+    var checksSupported = true
     if let id = try? subscriptionStore().selectedNodeID(),
        let subscriptionID = try? subscriptionStore().subscriptionID(nodeID: id) {
-      policySupported = (try? requireProbePolicy(subscriptionID: subscriptionID)) != nil
+      checksSupported = (try? requireProbePolicy(subscriptionID: subscriptionID)) != nil
     }
+    var snapshot = automationSnapshotBase(policySupported: checksSupported || recoverySettingsHold)
+    snapshot["checksSupported"] = checksSupported
+    if let core = coreSnapshot() { snapshot["core"] = core }
+    return snapshot
+  }
+
+  /// The core's own selector by server ID, as the desktop apps report it (DesktopAutomation.coreStatus).
+  @MainActor
+  private func coreSnapshot() -> [String: Any]? {
+    guard let status = coreFailover, let store = try? subscriptionStore(),
+          let active = (status["active"] as? String).flatMap({ try? store.nodeID(secretRef: $0) }) else { return nil }
+    return ["activeNodeID": active, "switches": status["switches"] as? Int ?? 0,
+      "exhausted": status["exhausted"] as? Bool == true,
+      "members": (status["members"] as? [[String: Any]] ?? []).compactMap { member -> [String: Any]? in
+        guard let node = (member["server"] as? String).flatMap({ try? store.nodeID(secretRef: $0) }) else { return nil }
+        var entry: [String: Any] = ["nodeID": node, "state": member["state"] as? String ?? ""]
+        if let reason = member["reason"] as? String { entry["reason"] = reason }
+        return entry
+      }]
+  }
+
+  @MainActor
+  private func automationSnapshotBase(policySupported: Bool) -> [String: Any] {
     return ["schemaVersion": 1, "enabled": automationConfiguration.enabled,
      "policy": automationConfiguration.policy.rawValue, "status": automationStatus,
      "policySupported": policySupported,
@@ -64,17 +89,18 @@ extension TunnelMethodChannel {
     try configuration.validate()
     if configuration.enabled {
       let store = try subscriptionStore()
-      // Allowed servers may come from any subscription; each one's routing must permit checks.
-      // shortcut: an automatic switch does not prepare a backup's routing geofiles; the probe
-      // policy admits no routing rules, which are what need them.
-      let subscriptions = Set(try configuration.nodeIDs.map(store.subscriptionID(nodeID:)))
+      // Allowed servers may come from any subscription. Under routing rules the app checks and moves to
+      // none of them (requireProbePolicy, where it would); the tunnel's core still moves between those
+      // that share the rules (coreFailover), so only the tunnel's own settings decide here.
+      _ = try configuration.nodeIDs.map(store.subscriptionID(nodeID:))
       guard let current = store.selectedNodeID(), configuration.nodeIDs.contains(current) else {
         throw AutomationFailure.invalidConfiguration
       }
-      if configuration.policy != .fixed {
-        for subscription in subscriptions { try requireProbePolicy(subscriptionID: subscription) }
-      }
+      if configuration.policy != .fixed, !recoverySettingsHold { throw AutomationFailure.unsupportedPolicy }
     }
+    // The tunnel's plan first: recovery that is off, or that may use other servers, must not leave the core
+    // the ones it had. A tunnel that does not take the plan keeps recovery as it was.
+    try await reconcileCorePlan(for: configuration)
     if configuration != automationConfiguration {
       invalidateAutomation(configuration: true)
       automationConfiguration = configuration
@@ -103,6 +129,166 @@ extension TunnelMethodChannel {
       throw RunnerTunnelError.onDemandSuspensionFailed
     }
     return automationSnapshot()
+  }
+
+  /// The servers a tunnel's core moves between by itself are in its plan ("failover"), and what recovery
+  /// may use decides them. When they change (recovery's configuration, a server deleted or shown
+  /// again) the tunnel takes its new plan before the change is reported done: a connected one by a live
+  /// switch, as a change of server is, and the saved plan of one that does not run is replaced, which a
+  /// start by the system reads. `configuration`: recovery's, when it is not the current one yet. An
+  /// error leaves the plan that was, and is the caller's to report.
+  @MainActor
+  func reconcileCorePlan(for configuration: AutomationConfiguration? = nil) async throws {
+    do { try await takeCorePlan(for: configuration) }
+    catch {
+      // What the catalog or recovery says and what the tunnel has may differ now: a recovery round takes
+      // the plan up again (runAutomationCycle), as the next call here does.
+      corePlanStale = true
+      throw error
+    }
+    corePlanStale = false
+  }
+
+  /// A change of the servers that is saved already (one deleted, or shown again) is not undone by a tunnel
+  /// that does not take its plan now: the change stands, and the plan is offered again by the recovery
+  /// rounds until the tunnel has it.
+  @MainActor
+  func reconcileCorePlanLater() async {
+    do { try await reconcileCorePlan() }
+    catch { if automationWork == nil { scheduleAutomation() } }
+  }
+
+  @MainActor
+  private func takeCorePlan(for configuration: AutomationConfiguration?) async throws {
+    func failover(_ plan: [String: Any]?) -> NSDictionary? { plan?["failover"] as? NSDictionary }
+    let selected: NETunnelProviderManager
+    do { selected = try await loadManager() }
+    catch RunnerTunnelError.notPrepared { return }
+    let store = try subscriptionStore()
+    // A saved plan of another server than the selected one is a change of server's to replace.
+    guard let saved = (selected.protocolConfiguration as? NETunnelProviderProtocol)?.providerConfiguration?["planPayload"] as? Data,
+          let running = try? JSONSerialization.jsonObject(with: saved) as? [String: Any],
+          let node = store.selectedNodeID(), let reference = try? store.outboundRef(nodeID: node),
+          running["secretRef"] as? String == reference else { return }
+    let status = selected.connection.status
+    let active = commands.intent == .connected && [.connected, .reasserting].contains(status)
+    let revision = try store.routing.runtimeRevision(subscriptionID: store.subscriptionID(nodeID: node))
+    guard let plan = try planUnlessTargetMissing(secretRef: reference, routingRevision: revision, active: active,
+                                                automation: configuration),
+          let next = try JSONSerialization.jsonObject(with: plan) as? [String: Any] else { return }
+    // A plan the provider took and the system did not save (below) is the one that runs.
+    let runs = corePlanUnsaved.flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] } ?? running
+    guard failover(next) != failover(runs) || failover(next) != failover(running) else { return }
+    // A tunnel on its way up or down has read the saved plan, or is about to.
+    guard active || [.disconnected, .invalid].contains(status) else { throw RunnerTunnelError.busy }
+    guard active else {
+      try await persistPlan(plan)
+      corePlanUnsaved = nil
+      return
+    }
+    // In a task of its own, which a cancelled command does not cut short, and with no stop between the two
+    // steps: a provider that took the plan must not be left with it while the system keeps the old one and
+    // the caller, told of a failure, keeps recovery as it was. When the system does not save the plan the
+    // provider goes back to the saved one.
+    try await Task { @MainActor in
+      try await self.switchProvider(plan: plan, selected: selected)
+      do { try await self.persistPlan(plan) }
+      catch {
+        do {
+          try await self.switchProvider(plan: saved, selected: selected)
+          self.corePlanUnsaved = nil
+        } catch { self.corePlanUnsaved = plan }
+        throw error
+      }
+      self.corePlanUnsaved = nil
+    }.value
+  }
+
+  /// A read of the provider that shows the core on another server than the selected one makes the next
+  /// recovery round due now, which follows it (followCore); once for each such move. A round that runs
+  /// may have begun before the move: the first read after it asks.
+  @MainActor
+  func coreRead(selected node: String, session: String, store: SubscriptionStore) {
+    guard let active = coreFailover?["active"] as? String, active != (try? store.outboundRef(nodeID: node)) else {
+      coreMoveSeen = nil
+      return
+    }
+    let move = "\(session) \(active)"
+    guard coreMoveSeen != move, automationWork == nil else { return }
+    coreMoveSeen = move
+    // Due in the policy, not only in this call's timer: the channel call this read is part of asks for the
+    // next round as it ends, at the policy's time, and that replaced a round asked for here.
+    automation.coreMoved(now: automationNow())
+    scheduleAutomation()
+  }
+
+  /// The selection follows the core: the server it moved new connections to becomes the selected one,
+  /// as after a failover by restart, so that the next start begins from a server that works. Nothing
+  /// restarts: the provider takes that server's plan for the core it runs (its "adopt"). True when the
+  /// selection changed; a provider that refuses keeps the selection and the plan as they were.
+  @MainActor
+  func followCore() async throws -> Bool {
+    guard automationConfiguration.enabled, automationConfiguration.policy != .fixed, commands.intent == .connected,
+          let store = try? subscriptionStore(), let current = store.selectedNodeID(),
+          let selected = try? await loadManager(), selected.connection.status == .connected,
+          let session = selected.connection as? NETunnelProviderSession else { return false }
+    let state = try await runtimeMetrics()
+    guard state["state"] as? String == "connected",
+          let active = (state["failover"] as? [String: Any])?["active"] as? String,
+          active != (try? store.outboundRef(nodeID: current)),
+          let node = try? store.nodeID(secretRef: active), automationConfiguration.nodeIDs.contains(node) else { return false }
+    let candidate = try automationContext(nodeID: node)
+    let digest = Data(SHA256.hash(data: candidate.plan)).base64EncodedString()
+    let request = try JSONSerialization.data(withJSONObject: ["schemaVersion": 1, "operation": "adopt",
+      "envelope": ["payload": candidate.plan.base64EncodedString(), "digest": digest]])
+    let saved = (selected.protocolConfiguration as? NETunnelProviderProtocol)?.providerConfiguration?["planPayload"] as? Data
+    try store.beginSelectionPublication()
+    // In a task of its own, which a cancelled round does not cut short: a provider that took the plan
+    // must not be left with a selection and a saved plan that did not follow. Each step has its limit.
+    let settled: Result<Bool, Error> = await Task { @MainActor in
+      // Whether the provider runs the candidate's plan (true) or the one it had (false); nil while unknown.
+      var adopted: Bool?
+      var failure: Error = RunnerTunnelError.invalidState
+      do {
+        let reply = try await self.sendProviderMessage(request, session: session)
+        let response = try reply.flatMap { try JSONSerialization.jsonObject(with: $0) as? [String: String] }
+        if let code = response?["code"] {
+          if code != "adopted" { adopted = false } else if response?["digest"] == digest { adopted = true }
+        }
+      } catch { failure = error }
+      // No answer is no refusal: the plan the provider runs tells.
+      if adopted == nil, let runs = (try? await self.runtimeMetrics())?["configurationDigest"] as? String {
+        if runs == digest { adopted = true }
+        else if runs == saved.map({ Data(SHA256.hash(data: $0)).base64EncodedString() }) { adopted = false }
+      }
+      do {
+        switch adopted {
+        case true?:
+          try await self.persistPlan(candidate.plan)
+          try store.finishSelectionPublication(nodeID: node)
+          return .success(true)
+        case false?:
+          // The core runs on under the plan it has, which is the saved one: nothing is left to reconcile.
+          try store.rollbackPublication(recoveringAfterInterruption: true)
+          try store.finishRuntimeReconciliation()
+          return .success(false)
+        case nil:
+          throw failure
+        }
+      } catch {
+        // Which plan runs, or is saved, is not known: the next command reconciles.
+        try? store.rollbackPublication(recoveringAfterInterruption: true)
+        return .failure(error)
+      }
+    }.value
+    try Task.checkCancellation()
+    guard try settled.get() else { return false }
+    // The retries that waited were the old server's (AutomationPolicy.followed).
+    automation.followed(now: automationNow())
+    saveEpisode()
+    automationStatus = "selected"
+    channel.invokeMethod("subscriptionsChanged", arguments: nil)
+    return true
   }
 
   @MainActor
@@ -243,6 +429,7 @@ extension TunnelMethodChannel {
     // An intentional provider restart expects `.disconnected` between stop and connect;
     // do not cancel it here (explicit Stop still cancels through automationCommandReceived).
     if [.disconnected, .invalid].contains(connection.status), self.providerRestartDepth == 0 {
+      self.coreFailover = nil
       self.invalidateAutomation()
     }
     // A core or bridge that stops by itself leaves the provider reasserting behind its routes.
@@ -511,17 +698,25 @@ extension TunnelMethodChannel {
 
   @MainActor
   func requireProbePolicy(subscriptionID: String) throws {
+    guard try probePolicyHolds(subscriptionID: subscriptionID) else { throw AutomationFailure.unsupportedPolicy }
+  }
+
+  /// The tunnel's own part of the probe policy: it carries all traffic over the backend whose core
+  /// holds the servers to move to. Recovery other than a pinned server needs it.
+  var recoverySettingsHold: Bool {
+    let settings = settingsStore.current
+    return settings.includeAllNetworks && !settings.xrayTunEnabled && settings.excludedRoutes.isEmpty &&
+      Set(settings.includedRoutes) == Set(["0.0.0.0/0", "::/0"])
+  }
+
+  /// Whether the app itself may check a server of `subscriptionID`, and so move to one. Routing rules
+  /// would take its check elsewhere; the core's own probes go through the server they check, which is
+  /// why its moves need only `recoverySettingsHold`.
+  func probePolicyHolds(subscriptionID: String) throws -> Bool {
     // D06: nested probes use covered app traffic. No endpoint exclusions or
     // route overrides are added to make a candidate reachable.
-    let settings = settingsStore.current
-    guard settings.includeAllNetworks, !settings.xrayTunEnabled,
-          settings.excludedRoutes.isEmpty,
-          Set(settings.includedRoutes) == Set(["0.0.0.0/0", "::/0"]) else {
-      throw AutomationFailure.unsupportedPolicy
-    }
-    guard try subscriptionStore().routing.runtimeProbeProxiesAll(subscriptionID: subscriptionID) != false else {
-      throw AutomationFailure.unsupportedPolicy
-    }
+    guard recoverySettingsHold else { return false }
+    return try subscriptionStore().routing.runtimeProbeProxiesAll(subscriptionID: subscriptionID) != false
   }
 
   typealias NativeProbeResult = (delay: Double, delays: [Double], diagnostics: [String: Any])
@@ -626,6 +821,10 @@ extension TunnelMethodChannel {
           before["configurationDigest"] as? String == Data(SHA256.hash(data: context.plan)).base64EncodedString(),
           let generation = before["generation"] as? UInt64,
           let instance = before["instanceID"] as? String, !instance.isEmpty else { throw AutomationFailure.providerFailure }
+    // A core that moved to another server, which was not followed (yet), carries the probes through that
+    // one: their answers say nothing of this server.
+    let reference = try subscriptionStore().outboundRef(nodeID: context.nodeID)
+    guard AutomationPolicy.coreOn(before["failover"] as? [String: Any], server: reference) else { throw AutomationFailure.staleContext }
     var qualifyingFailures = 0, verifiedFailures = 0
     var invalidTarget = false
     healthFailureUnverified = false
@@ -676,7 +875,8 @@ extension TunnelMethodChannel {
               after["state"] as? String == "connected",
               after["bridgeLost"] as? Bool != true,
               after["resourceRecoveryRequired"] as? Bool != true,
-              after["configurationDigest"] as? String == before["configurationDigest"] as? String else {
+              after["configurationDigest"] as? String == before["configurationDigest"] as? String,
+              AutomationPolicy.coreOn(after["failover"] as? [String: Any], server: reference) else {
           throw AutomationFailure.staleContext
         }
         diagnostic.outcomes[.providerBridge] = .passed
@@ -732,11 +932,24 @@ extension TunnelMethodChannel {
   }
 
   @MainActor
-  private func runAutomationCycle() async throws {
+  func runAutomationCycle() async throws {
+    // A plan the tunnel did not take when the servers changed is offered again first.
+    if corePlanStale {
+      do { try await reconcileCorePlan() }
+      catch is CancellationError { throw CancellationError() }
+      catch { /* The next round offers it again. */ }
+    }
+    // First the server the core moved to by itself, if any: the round is that server's then.
+    do { _ = try await followCore() }
+    catch is CancellationError { throw CancellationError() }
+    catch { /* The selection stays; the next round follows. */ }
     let store = try subscriptionStore()
     guard let current = store.selectedNodeID() else { throw AutomationFailure.exhaustedCandidates }
     let probeSupported = (try? requireProbePolicy(subscriptionID: store.subscriptionID(nodeID: current))) != nil
-    if !probeSupported && automationConfiguration.policy != .fixed { throw AutomationFailure.unsupportedPolicy }
+    // Under routing rules the round checks nothing (below); the core selects among the plan's servers.
+    if !probeSupported && automationConfiguration.policy != .fixed && !recoverySettingsHold {
+      throw AutomationFailure.unsupportedPolicy
+    }
     let context = try automationContext(nodeID: current)
     let selected = try await loadManager()
     let restartingOffline = !automation.online && canRestartProviderWithoutPath()
@@ -842,6 +1055,14 @@ extension TunnelMethodChannel {
         throw failure
       }
       let failover = automation.failedHealth(failure)
+      // The core leaves a failed server by itself while it has one to move to (the check read the
+      // provider just now): this round only reports, and restarts nothing. Not a third in a row
+      // (AutomationPolicy.leftToCore), which is recovery's as without such a core.
+      if AutomationPolicy.leftToCore(failure, confirmed: failover, failover: coreFailover) {
+        automationStatus = "healthFailure"
+        automation.scheduleHealth(now: self.automationNow(), jitter: self.automationJitter())
+        return
+      }
       if failover { automationFailover = true }
       // Read now: checking a backup below sets it for that backup.
       let unverified = failure == .endpointFailure && healthFailureUnverified

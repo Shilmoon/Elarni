@@ -4,6 +4,7 @@ import (
 	"context"
 	go_errors "errors"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -55,6 +56,66 @@ func onSocketPathChange(retire func(grace time.Duration)) (remove func()) {
 		retire(grace)
 		time.AfterFunc(settle, settled)
 	})
+}
+
+// retired is what a name server's retire left open for its grace (Elarni). The name server's Close
+// closes it at once: until then it holds the connection, and through it the whole core, for the
+// grace after the core closed, beside the core started next.
+type retired struct {
+	sync.Mutex
+	waiting []*retiring
+	closed  bool
+}
+
+// retiring is one thing left open, and all that its timer's function holds: the runtime keeps a
+// stopped timer's function until the timer's deadline, so stopping the timer lets nothing go.
+type retiring struct {
+	sync.Mutex
+	close func()
+	timer *time.Timer
+}
+
+// run closes it, once.
+func (e *retiring) run() {
+	e.Lock()
+	close := e.close
+	e.close = nil
+	e.Unlock()
+	if close != nil {
+		close()
+	}
+}
+
+func (e *retiring) done() bool {
+	e.Lock()
+	defer e.Unlock()
+	return e.close == nil
+}
+
+// after runs close once grace has passed, or when the name server closes.
+func (r *retired) after(grace time.Duration, close func()) {
+	r.Lock()
+	defer r.Unlock()
+	if r.closed {
+		close()
+		return
+	}
+	r.waiting = slices.DeleteFunc(r.waiting, (*retiring).done)
+	entry := &retiring{close: close}
+	entry.timer = time.AfterFunc(grace, entry.run)
+	r.waiting = append(r.waiting, entry)
+}
+
+// closeNow runs what still waits, and what is retired later at once.
+func (r *retired) closeNow() {
+	r.Lock()
+	waiting := r.waiting
+	r.waiting, r.closed = nil, true
+	r.Unlock()
+	for _, entry := range waiting {
+		entry.timer.Stop()
+		entry.run()
+	}
 }
 
 // Server is the interface for Name Server.

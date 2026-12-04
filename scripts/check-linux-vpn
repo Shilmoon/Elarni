@@ -64,8 +64,8 @@ def run(*args):
 
 
 class Core:
-    def __init__(self, core, user=None, group=None, env=None):
-        arguments = [str(core)]
+    def __init__(self, core, user=None, group=None, env=None, prefix=()):
+        arguments = [*prefix, str(core)]
         if os.environ.get('ELARNI_TRACE') == '1':
             fd, trace = tempfile.mkstemp(prefix='elarni-sockets-', dir='/run')
             os.close(fd)
@@ -126,6 +126,12 @@ def dns_packet(kind, name='fixture.elarni.test'):
 
 def peer_main(core, protocol='vless'):
     counts = {'directHTTP': 0, 'proxyHTTP': 0, 'directUDP': 0, 'proxyUDP': 0, 'physicalDNS': 0, 'profileDNS': 0}
+    # Who asked for what a test marks: the page /seen/<mark> and the name seen-<mark>.<domain>, by
+    # the address each request came from.
+    seen = {}
+    def note(mark, address):
+        seen.setdefault(mark, {})
+        seen[mark][address] = seen[mark].get(address, 0) + 1
     # The supervisor runs linuxProbeRuns (probe_linux.go) physical probes at once and queues
     # the rest, so the 32 probes pass in rounds that each hold this many open together.
     parallel_probes = threading.Barrier(8)
@@ -139,6 +145,7 @@ def peer_main(core, protocol='vless'):
                     return
             direct = self.client_address[0] in (CLIENT4, CLIENT6)
             counts['directHTTP' if direct else 'proxyHTTP'] += 1
+            if self.path.startswith('/seen/'): note(self.path.removeprefix('/seen/'), self.client_address[0])
             self.send_response(200)
             self.send_header('Content-Length', str(len(BODY)))
             self.send_header('X-Elarni-Path', 'direct' if direct else 'proxy')
@@ -175,6 +182,8 @@ def peer_main(core, protocol='vless'):
                 address = ipaddress.ip_address(TARGET4 if kind == 1 else TARGET6).packed
                 if kind not in (1, 28): continue
                 counts['profileDNS' if profile else 'physicalDNS'] += 1
+                first = packet[13:13+packet[12]].decode('ascii', 'replace').lower()
+                if first.startswith('seen-'): note(first.removeprefix('seen-'), peer[0])
                 answer = b'\xc0\x0c' + struct.pack('!HHIH', kind, 1, 1, len(address)) + address
                 response = packet[:2] + struct.pack('!HHHHH', 0x8180, 1, 1, 0, 0) + packet[12:end+5] + answer
                 server.sendto(response, peer)
@@ -213,6 +222,7 @@ def peer_main(core, protocol='vless'):
             print(json.dumps({'ready': True, 'outbound': outbound}), flush=True)
             for line in sys.stdin:
                 if line.strip() == 'counts': print(json.dumps(counts), flush=True)
+                if line.strip() == 'seen': print(json.dumps(seen), flush=True)
     finally:
         upstream.close()
 

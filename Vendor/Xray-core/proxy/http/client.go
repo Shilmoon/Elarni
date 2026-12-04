@@ -271,9 +271,10 @@ func setUpHTTPTunnel(ctx context.Context, dest net.Destination, target string, u
 		return rawConn, nil
 	}
 
-	connectHTTP2 := func(rawConn net.Conn, h2clientConn *http2.ClientConn) (net.Conn, error) {
+	connectHTTP2 := func(rawConn net.Conn, h2clientConn *http2.ClientConn, closeRaw bool) (net.Conn, error) {
 		pr, pw := io.Pipe()
-		req.Body = pr
+		reqWithCtx := req.WithContext(ctx)
+		reqWithCtx.Body = pr
 
 		var pErr error
 		var wg sync.WaitGroup
@@ -284,38 +285,52 @@ func setUpHTTPTunnel(ctx context.Context, dest net.Destination, target string, u
 			wg.Done()
 		}()
 
-		resp, err := h2clientConn.RoundTrip(req)
+		resp, err := h2clientConn.RoundTrip(reqWithCtx)
 		if err != nil {
-			rawConn.Close()
+			_ = pr.Close()
+			_ = pw.Close()
+			wg.Wait()
+			if closeRaw {
+				rawConn.Close()
+			}
 			return nil, err
 		}
 
 		wg.Wait()
 		if pErr != nil {
-			rawConn.Close()
+			_ = resp.Body.Close()
+			if closeRaw {
+				rawConn.Close()
+			}
 			return nil, pErr
 		}
 
 		if resp.StatusCode != http.StatusOK {
-			rawConn.Close()
+			_ = resp.Body.Close()
+			if closeRaw {
+				rawConn.Close()
+			}
 			return nil, errors.New("Proxy responded with non 200 code: " + resp.Status)
 		}
-		return newHTTP2Conn(rawConn, pw, resp.Body), nil
+		return newHTTP2Conn(rawConn, pw, resp.Body, closeRaw), nil
 	}
 
-	cachedH2Mutex.Lock()
-	cachedConn, cachedConnFound := cachedH2Conns[dest]
-	cachedH2Mutex.Unlock()
+	probe := session.IsProbe(ctx)
+	if !probe {
+		cachedH2Mutex.Lock()
+		cachedConn, cachedConnFound := cachedH2Conns[dest]
+		cachedH2Mutex.Unlock()
 
-	if cachedConnFound {
-		rc, cc := cachedConn.rawConn, cachedConn.h2Conn
-		if cc.CanTakeNewRequest() {
-			proxyConn, err := connectHTTP2(rc, cc)
-			if err != nil {
-				return nil, err
+		if cachedConnFound {
+			rc, cc := cachedConn.rawConn, cachedConn.h2Conn
+			if cc.CanTakeNewRequest() {
+				proxyConn, err := connectHTTP2(rc, cc, false)
+				if err != nil {
+					return nil, err
+				}
+
+				return proxyConn, nil
 			}
-
-			return proxyConn, nil
 		}
 	}
 
@@ -352,22 +367,26 @@ func setUpHTTPTunnel(ctx context.Context, dest net.Destination, target string, u
 			return nil, err
 		}
 
-		proxyConn, err := connectHTTP2(rawConn, h2clientConn)
+		proxyConn, err := connectHTTP2(rawConn, h2clientConn, probe)
 		if err != nil {
 			rawConn.Close()
 			return nil, err
 		}
 
-		cachedH2Mutex.Lock()
-		if cachedH2Conns == nil {
-			cachedH2Conns = make(map[net.Destination]h2Conn)
-		}
+		// Probes use dedicated, unshared physical connections so probe cancellation never closes
+		// a shared HTTP/2 connection carrying application streams.
+		if !probe {
+			cachedH2Mutex.Lock()
+			if cachedH2Conns == nil {
+				cachedH2Conns = make(map[net.Destination]h2Conn)
+			}
 
-		cachedH2Conns[dest] = h2Conn{
-			rawConn: rawConn,
-			h2Conn:  h2clientConn,
+			cachedH2Conns[dest] = h2Conn{
+				rawConn: rawConn,
+				h2Conn:  h2clientConn,
+			}
+			cachedH2Mutex.Unlock()
 		}
-		cachedH2Mutex.Unlock()
 
 		return proxyConn, err
 	default:
@@ -375,14 +394,15 @@ func setUpHTTPTunnel(ctx context.Context, dest net.Destination, target string, u
 	}
 }
 
-func newHTTP2Conn(c net.Conn, pipedReqBody *io.PipeWriter, respBody io.ReadCloser) net.Conn {
-	return &http2Conn{Conn: c, in: pipedReqBody, out: respBody}
+func newHTTP2Conn(c net.Conn, pipedReqBody *io.PipeWriter, respBody io.ReadCloser, closeRaw bool) net.Conn {
+	return &http2Conn{Conn: c, in: pipedReqBody, out: respBody, closeRaw: closeRaw}
 }
 
 type http2Conn struct {
 	net.Conn
-	in  *io.PipeWriter
-	out io.ReadCloser
+	in       *io.PipeWriter
+	out      io.ReadCloser
+	closeRaw bool
 }
 
 func (h *http2Conn) Read(p []byte) (n int, err error) {
@@ -395,7 +415,11 @@ func (h *http2Conn) Write(p []byte) (n int, err error) {
 
 func (h *http2Conn) Close() error {
 	h.in.Close()
-	return h.out.Close()
+	err := h.out.Close()
+	if h.closeRaw {
+		_ = h.Conn.Close()
+	}
+	return err
 }
 
 // earlyDataConn returns the bytes read ahead together with the CONNECT response before reading from Conn.

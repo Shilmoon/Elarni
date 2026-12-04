@@ -19,6 +19,7 @@ import (
 	"github.com/makiuchi-d/gozxing"
 	"github.com/makiuchi-d/gozxing/qrcode"
 	"github.com/xtls/libxray/geo"
+	"github.com/xtls/libxray/xray"
 	"github.com/xtls/xray-core/common/platform/filesystem"
 )
 
@@ -93,7 +94,14 @@ var androidAssets struct {
 
 // Called by the serialized Android native owner before config compilation or
 // startup. Readers retain immutable bytes; no config can name arbitrary files.
+// Serializes against probe and profileHostMappings asset scopes via xray.WithAssetScope.
 func UseAndroidAssets(directory string) error {
+	return xray.WithAssetScope(nil, func() error {
+		return useAndroidAssetsLocked(directory)
+	})
+}
+
+func useAndroidAssetsLocked(directory string) error {
 	androidAssets.RLock()
 	loaded := directory != "" && directory == androidAssets.directory
 	androidAssets.RUnlock()

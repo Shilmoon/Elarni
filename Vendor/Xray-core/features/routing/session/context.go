@@ -14,6 +14,8 @@ type Context struct {
 	Inbound  *session.Inbound
 	Outbound *session.Outbound
 	Content  *session.Content
+	// Elarni: what the flow is routed by, where its router fixed that (routing.Pinner).
+	Pinned any
 
 	process processLookup
 }
@@ -51,6 +53,9 @@ func (ctx *Context) NoteProcessAncestor(path string) { ctx.process.ancestor = pa
 
 // ProcessAncestor returns the program that NoteProcessAncestor recorded, or "".
 func (ctx *Context) ProcessAncestor() string { return ctx.process.ancestor }
+
+// GetPinned returns what the flow is routed by, or nil (Elarni).
+func (ctx *Context) GetPinned() any { return ctx.Pinned }
 
 // GetInboundTag implements routing.Context.
 func (ctx *Context) GetInboundTag() string {
@@ -196,5 +201,6 @@ func AsRoutingContext(ctx context.Context) routing.Context {
 		Inbound:  session.InboundFromContext(ctx),
 		Outbound: ob,
 		Content:  session.ContentFromContext(ctx),
+		Pinned:   routing.PinnedFromContext(ctx),
 	}
 }

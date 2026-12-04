@@ -82,16 +82,26 @@ type fakeNameCore struct {
 	dispatcher *dispatcher.DefaultDispatcher
 	replies    chan fakeNameReply
 	started    chan net.Destination // the first destination of each flow that started
+	instance   *core.Instance
+	move       func() // to the server of the second rule set, where the core has one (udp_moves_test.go)
 }
 
 // newFakeNameCore starts one; hosts are the names its DNS knows, rules the routing rules.
 func newFakeNameCore(t *testing.T, hosts map[string]string, rules ...*router.RoutingRule) *fakeNameCore {
-	return newFakeNameCoreWith(t, internet.DomainStrategy_FORCE_IP4, hosts, rules...)
+	return newFakeNameCoreConfig(t, internet.DomainStrategy_FORCE_IP4, hosts, &router.Config{Rule: rules})
 }
 
-// newFakeNameCoreWith starts one whose direct outbounds take strategy, as the app's Preferred IP sets it:
+func newFakeNameCoreWith(t *testing.T, hosts map[string]string, rules *router.Config) *fakeNameCore {
+	return newFakeNameCoreConfig(t, internet.DomainStrategy_FORCE_IP4, hosts, rules)
+}
+
+// newFakeNameCoreWithStrategy starts one whose direct outbounds take strategy, as the app's Preferred IP sets it:
 // ForceIPv4 or ForceIPv6 resolves names in the outbound handler, AsIs leaves them to freedom.
-func newFakeNameCoreWith(t *testing.T, strategy internet.DomainStrategy, hosts map[string]string, rules ...*router.RoutingRule) *fakeNameCore {
+func newFakeNameCoreWithStrategy(t *testing.T, strategy internet.DomainStrategy, hosts map[string]string, rules ...*router.RoutingRule) *fakeNameCore {
+	return newFakeNameCoreConfig(t, strategy, hosts, &router.Config{Rule: rules})
+}
+
+func newFakeNameCoreConfig(t *testing.T, strategy internet.DomainStrategy, hosts map[string]string, rules *router.Config) *fakeNameCore {
 	var records []*dnsapp.Config_HostMapping
 	for name, address := range hosts {
 		rule, err := geodata.ParseDomainRule(name, geodata.Domain_Full)
@@ -115,7 +125,7 @@ func newFakeNameCoreWith(t *testing.T, strategy internet.DomainStrategy, hosts m
 			serial.ToTypedMessage(&proxyman.OutboundConfig{}),
 			serial.ToTypedMessage(&dnsapp.Config{StaticHosts: records}),
 			serial.ToTypedMessage(&fakedns.FakeDnsPoolMulti{Pools: []*fakedns.FakeDnsPool{{IpPool: "198.18.0.0/15", LruSize: 65535}}}),
-			serial.ToTypedMessage(&router.Config{Rule: rules}),
+			serial.ToTypedMessage(rules),
 		},
 		Outbound: []*core.OutboundHandlerConfig{direct("direct"), direct("other"),
 			{Tag: "block", ProxySettings: serial.ToTypedMessage(&blackhole.Config{})},
@@ -136,7 +146,7 @@ func newFakeNameCoreWith(t *testing.T, strategy internet.DomainStrategy, hosts m
 	t.Cleanup(func() { handler.cancel() })
 	handler.sniffingRequest = session.SniffingRequest{Enabled: true, RouteOnly: true, OverrideDestinationForProtocol: []string{"fakedns", "http", "tls", "quic"}}
 
-	f := &fakeNameCore{replies: make(chan fakeNameReply, 8), started: make(chan net.Destination, 8)}
+	f := &fakeNameCore{replies: make(chan fakeNameReply, 8), started: make(chan net.Destination, 8), instance: instance}
 	f.dispatcher = instance.GetFeature(routing.DispatcherType()).(*dispatcher.DefaultDispatcher)
 	f.udp = newUdpConnectionHandler(func(conn net.Conn, dst net.Destination) {
 		f.started <- dst
@@ -145,7 +155,7 @@ func newFakeNameCoreWith(t *testing.T, strategy internet.DomainStrategy, hosts m
 		f.replies <- fakeNameReply{src, string(data)}
 		return nil
 	})
-	f.udp.fake, f.udp.real, f.udp.alike = handler.fakeAddress, handler.realAddress, handler.sharesRoute
+	handler.attach(f.udp)
 	t.Cleanup(f.udp.Close)
 	f.engine = instance.GetFeature((*featuredns.FakeDNSEngine)(nil)).(featuredns.FakeDNSEngine)
 	return f
@@ -341,7 +351,7 @@ func TestUDPAnswersKeepTheAddressTheAppSentToOnOneHost(t *testing.T) {
 					a2, _ := reflector(t, "127.0.0.1")
 					b, _ := reflector(t, "127.0.0.1")
 					peer, _ := reflector(t, "127.0.0.1")
-					f := newFakeNameCoreWith(t, strategy.strategy, map[string]string{"first.test": "127.0.0.1", "second.test": "127.0.0.1"}, test.rules...)
+					f := newFakeNameCoreWithStrategy(t, strategy.strategy, map[string]string{"first.test": "127.0.0.1", "second.test": "127.0.0.1"}, test.rules...)
 					src := net.UDPDestination(net.ParseAddress("198.51.100.254"), test.port)
 					first, firstAgain, second := f.fake("first.test", a.Port), f.fake("first.test", a2.Port), f.fake("second.test", b.Port)
 					order := []net.Destination{first, firstAgain, second, peer, first, second, peer, firstAgain}
@@ -379,7 +389,7 @@ func TestUDPLiteralPeerBeforeFirstNameResolvesKeepsLiteralAddress(t *testing.T) 
 		t.Run(strategy.name, func(t *testing.T) {
 			stun, _ := reflector(t, "127.0.0.1")
 			relay, _ := reflector(t, "127.0.0.1")
-			f := newFakeNameCoreWith(t, strategy.strategy, map[string]string{"stun.test": "127.0.0.1"})
+			f := newFakeNameCoreWithStrategy(t, strategy.strategy, map[string]string{"stun.test": "127.0.0.1"})
 
 			// Hold flow dispatch until both datagrams have been submitted to HandlePacket,
 			// guaranteeing the literal peer is noted before FlowRoute.Resolve runs.

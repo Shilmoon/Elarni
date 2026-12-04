@@ -236,8 +236,10 @@ extension _ProxyRuntime on DesktopProxy {
 
   // A connection that is up: the server's success, and under the Kill switch
   // setting what [_settleLeftGuard] needs to return to it.
-  void _recordConnection(DesktopCatalog candidate) {
-    candidate.recordSuccess(candidate.selected!);
+  // [proven] is false for a server the running core moved to whose config is
+  // no longer the one that core has.
+  void _recordConnection(DesktopCatalog candidate, {bool proven = true}) {
+    if (proven) candidate.recordSuccess(candidate.selected!);
     final settings = candidate.settings;
     if (settings.xrayTunEnabled &&
         settings.blockWithoutVPN &&
@@ -292,14 +294,14 @@ extension _ProxyRuntime on DesktopProxy {
   Future<void> _start(
     DesktopCatalog catalog,
     int generation, {
-    String? preparedConfig,
+    _Prepared? prepared,
   }) async {
     _listenerFailure = null;
     if (catalog.selected == null) throw desktopError('invalid_profile');
     _state = 'connecting';
-    final config =
-        preparedConfig ??
-        await _prepareConfig(catalog, catalog.node(catalog.selected!));
+    _coreStatus = null;
+    _coreRuns(catalog, null);
+    final ready = prepared ?? await _prepareTunnel(catalog);
     _checkGeneration(generation);
     final listeners = catalog.settings.listeners;
     // The core reports a taken port like any start failure, which would blame
@@ -358,11 +360,14 @@ extension _ProxyRuntime on DesktopProxy {
     }
     _listenerLogged = null;
     final tunnel = catalog.settings.xrayTunEnabled;
+    // The core's first status can come with its reply.
+    _coreRuns(catalog, ready);
     try {
-      await _startCore(catalog, config);
+      await _startCore(catalog, ready);
       // The new tunnel's kill switch replaced any kept one.
       if (tunnel) _guardKept = _guardHeld = false;
     } on Object {
+      _coreRuns(catalog, null);
       // A start that fails leaves the kill switch its request asks for, as a
       // lost tunnel does. _guardHeld stays: the start may not have reached the
       // helper, and a plain stop to an idle one lifts only what a restart kept.
@@ -396,14 +401,37 @@ extension _ProxyRuntime on DesktopProxy {
       _stallRestart = null;
   }
 
-  Future<void> _startCore(DesktopCatalog catalog, String config) => _native(
+  // What the app keeps of the servers a core changes between by itself:
+  // [ready] is what a core was started with, or took as the one it runs, from
+  // [catalog]; null when none runs.
+  void _coreRuns(DesktopCatalog catalog, _Prepared? ready) {
+    final failover = ready?.failover;
+    _coreNodes = failover?.nodes ?? const {};
+    _coreLayout = failover == null
+        ? null
+        : (server: ready!.server, backups: ready.backups);
+    _coreRevisions = {
+      for (final id in _coreNodes.values)
+        id: catalog.node(id)['configurationRevision'] ?? id,
+    };
+  }
+
+  Future<void> _startCore(DesktopCatalog catalog, _Prepared ready) => _native(
     catalog.settings.xrayTunEnabled ? 'runVPN' : 'runXrayFromJson',
-    _corePayload(catalog, config),
+    _corePayload(catalog, ready.config, failover: ready.failover?.spec),
   );
 
-  // What a core is started with.
-  CatalogMap _corePayload(DesktopCatalog catalog, String config) => {
+  // What a core is started with. [failover] names the servers it changes
+  // between by itself; a tunnel takes a reload only with the one it has, and
+  // with the geofiles it holds ([running]).
+  CatalogMap _corePayload(
+    DesktopCatalog catalog,
+    String config, {
+    CatalogMap? failover,
+    bool running = false,
+  }) => {
     'configJSON': config,
+    'failover': ?failover,
     'memoryLimitMB': catalog.settings.memoryLimitMB,
     'logLevel': catalog.settings.logLevel,
     'streamMetrics': true,
@@ -421,7 +449,7 @@ extension _ProxyRuntime on DesktopProxy {
         'answerInbound': catalog.settings.answerInbound,
       },
     },
-    ...DesktopProxy._runtimeAssets(catalog),
+    ...running ? _heldAssets(catalog) : DesktopProxy._runtimeAssets(catalog),
   };
 
   // Whether the running tunnel took the candidate's configuration as it is.
@@ -447,8 +475,8 @@ extension _ProxyRuntime on DesktopProxy {
         !candidate.settings.xrayTunEnabled ||
         candidate.selected == null ||
         candidate.selected != before.selected ||
-        jsonEncode(_corePayload(candidate, '')) !=
-            jsonEncode(_corePayload(before, '')) ||
+        jsonEncode(_corePayload(candidate, '', running: true)) !=
+            jsonEncode(_corePayload(before, '', running: true)) ||
         // Of the settings only per-app routing compiles to rules alone; any
         // other would be prepared here and then again for its restart.
         jsonEncode(perAppLess(candidate.settings)) !=
@@ -459,14 +487,21 @@ extension _ProxyRuntime on DesktopProxy {
             jsonEncode(_runtimeSettings(before.settings)))
       return false;
     try {
-      final config = await _prepareConfig(
-        candidate,
-        candidate.node(candidate.selected!),
-        reload: true,
-      );
+      final ready = await _prepareTunnel(candidate, reload: true);
       _checkGeneration(generation);
       if (_process != launch || _state != 'connected') return false;
-      await _native('reloadVPN', _corePayload(candidate, config));
+      await _native(
+        'reloadVPN',
+        _corePayload(
+          candidate,
+          ready.config,
+          failover: ready.failover?.spec,
+          running: true,
+        ),
+      );
+      // The same outbounds, which the candidate may know by other servers
+      // and revisions.
+      _coreRuns(candidate, ready);
       return true;
     } on Object {
       _checkGeneration(generation);
@@ -717,6 +752,7 @@ extension _ProxyRuntime on DesktopProxy {
             if (event != 'metrics' &&
                 event != 'logs' &&
                 event != 'connections' &&
+                event != 'failover' &&
                 event != 'stopped' &&
                 session) {
               final pending = _vpnReply;
@@ -744,6 +780,9 @@ extension _ProxyRuntime on DesktopProxy {
             } else if (event == 'connections' && value['data'] is Map) {
               if (_metricsProcess == process)
                 _appendConnections(catalogMap(value['data']));
+            } else if (event == 'failover' && value['data'] is Map) {
+              if (_metricsProcess == process)
+                _coreChanged(catalogMap(value['data']));
             } else {
               if (event != 'metrics' || value['data'] is! Map)
                 throw const FormatException();
@@ -852,6 +891,7 @@ extension _ProxyRuntime on DesktopProxy {
     }
     if (_process == launch) _process = null;
     _metricsProcess = null;
+    _coreStatus = null;
     _connections.clear();
   }().whenComplete(() => _stopping = null);
 

@@ -12,6 +12,10 @@ enum ProviderBoundaryEvidence {
         gate.reset()
     }
 
+    static func failed(_ attempt: ProviderBoundaryAttempt) -> Bool {
+        gate.failed(attempt: attempt)
+    }
+
     static func begin(
         _ stage: ProviderBoundaryStage,
         attempt: ProviderBoundaryAttempt

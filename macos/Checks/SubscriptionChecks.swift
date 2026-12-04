@@ -35,6 +35,7 @@ struct SubscriptionChecks {
     let feed = "# provider comment\n\(vless)\nincy://settings/ignored-provider-metadata\n\(hy2)\n"
     var passed = 0
     passed += try routingRefreshChecks(directory: directory.appendingPathComponent("routing-refresh"))
+    passed += try await backupRulesChecks(directory: directory.appendingPathComponent("routing-backup-rules"))
     passed += try await routingAssetChecks(directory: directory.appendingPathComponent("routing-assets"))
     passed += try await missingGeodataChecks(directory: directory.appendingPathComponent("routing-missing-geodata"))
     passed += try await externalGeodataChecks(directory: directory.appendingPathComponent("routing-external-geodata"))
@@ -1073,6 +1074,81 @@ struct SubscriptionChecks {
     return 3
   }
 
+  // A core's backup under other rules is compiled into the selected server's tunnel as a tunnel of its own.
+  static func backupRulesChecks(directory: URL) async throws -> Int {
+    let routes = try RoutingStore(directory: directory.appendingPathComponent("routing"))
+    func content(_ name: String, site: String = "full:example.com", geosite: String = "https://fixture.invalid/geosite.dat") -> String {
+      #"{"Name":"\#(name)","RemoteDNSType":"DoU","RemoteDNSIP":"1.1.1.1","DomesticDNSType":"DoU","DomesticDNSIP":"8.8.8.8","DirectSites":["\#(site)"],"Geositeurl":"\#(geosite)"}"#
+    }
+    try routes.importProvider(content("First"), subscriptionID: "one")
+    try routes.importProvider(content("Second"), subscriptionID: "two")
+    try routes.importProvider(content("Other rules", site: "full:example.org"), subscriptionID: "three")
+    try routes.importProvider(content("Other files", geosite: "https://fixture.invalid/other.dat"), subscriptionID: "four")
+    try routes.importProvider(content("Not downloaded"), subscriptionID: "five")
+    // Each profile's geofiles are its own download.
+    var checkpoint = try JSONSerialization.jsonObject(with: routes.checkpoint()) as! [String: Any]
+    var profiles = checkpoint["profiles"] as! [[String: Any]]
+    for index in profiles.indices where profiles[index]["providerSubscriptionID"] as? String != "five" {
+      profiles[index]["assetRevision"] = "assets-\(index)"
+      profiles[index]["originalGeofileDigests"] = ["geosite": "digest-v1"]
+      profiles[index]["geofileStatus"] = "ready"
+      profiles[index]["lastGeoRefresh"] = Date().timeIntervalSinceReferenceDate
+    }
+    checkpoint["profiles"] = profiles
+    try routes.restore(JSONSerialization.data(withJSONObject: checkpoint))
+    // A backup under other rules is held as its own tunnel, and the core reads the selected server's geofiles for it:
+    // its rules must find there what they find in its own profile's.
+    try routes.importProvider(content("Names a list", site: "geosite:missing"), subscriptionID: "six")
+    try routes.importProvider(content("Names it too", site: "geosite:missing\",\"full:example.net"), subscriptionID: "seven")
+    checkpoint = try JSONSerialization.jsonObject(with: routes.checkpoint()) as! [String: Any]
+    profiles = checkpoint["profiles"] as! [[String: Any]]
+    for index in profiles.indices where ["six", "seven"].contains(profiles[index]["providerSubscriptionID"] as? String) {
+      profiles[index]["assetRevision"] = "assets-\(index)"
+      profiles[index]["originalGeofileDigests"] = ["geosite": "digest-v1"]
+      profiles[index]["geofileStatus"] = "ready"
+      profiles[index]["skippedGeodata"] = ["geosite:missing"]
+    }
+    checkpoint["profiles"] = profiles
+    try routes.restore(JSONSerialization.data(withJSONObject: checkpoint))
+    func reads(_ subscription: String, as own: String = "one") -> Bool { routes.sameLists(subscriptionID: subscription, as: own) }
+    try expect(reads("one") && reads("two") && reads("three"), "a profile over the same links does not read the same lists")
+    try expect(!reads("four"), "a profile over other links reads the same lists")
+    try expect(!reads("five"), "a profile whose geofiles are not there yet reads the same lists")
+    try expect(!reads("none") && reads("none", as: "nothing") && !reads("one", as: "none"), "no profile reads a profile's lists, or not none's")
+    try expect(!reads("six"), "a list only one profile's files have is read the same")
+    try expect(reads("one", as: "six"), "a profile that does not name the other's empty list does not read the same lists")
+    try expect(reads("seven", as: "six"), "a list both profiles' files lack is not read the same")
+    // Two profiles over the same link with different source-file digests (independently refreshed) must not share files.
+    checkpoint = try JSONSerialization.jsonObject(with: routes.checkpoint()) as! [String: Any]
+    profiles = checkpoint["profiles"] as! [[String: Any]]
+    for index in profiles.indices where profiles[index]["providerSubscriptionID"] as? String == "seven" {
+      profiles[index]["originalGeofileDigests"] = ["geosite": "digest-v2"]
+    }
+    checkpoint["profiles"] = profiles
+    try routes.restore(JSONSerialization.data(withJSONObject: checkpoint))
+    try expect(!reads("seven", as: "six"), "a profile whose source geofile digest differs shared the primary's files")
+    print("PASS a backup's rules read the selected server's geofiles only where they hold its lists")
+
+    let secrets = MemorySecrets()
+    let store = try SubscriptionStore(directory: directory, routing: routes, secretAccess: secrets.access())
+    store.publishRefresh = { [weak store] candidate in
+      guard let store else { throw SubscriptionError.invalidState }
+      _ = try store.beginPublication(candidate)
+      try store.finishPublication(candidate)
+    }
+    let id = try store.registerProfiles("socks://127.0.0.1:1080#First\nsocks://127.0.0.1:1081#Second")
+    _ = try await store.refresh(id: id)
+    let nodes = ((store.snapshot()["subscriptions"] as! [[String: Any]])[0]["nodes"] as! [[String: Any]]).map { $0["id"] as! String }
+    _ = try await store.setNodeIPPreference(nodeID: nodes[0], preference: "ipv4")
+    // A core holds a backup under its own IP preference: each of them is one, with the preference it has.
+    _ = try await store.setNodeIPPreference(nodeID: nodes[1], preference: "ipv6")
+    let backups = store.backups(for: nodes[0], among: nodes + nodes)
+    try expect(backups.count == 1 && backups.first?.ipPreference == "ipv6" && backups.first?.subscriptionID == id &&
+      store.backups(for: nodes[1], among: nodes).first?.ipPreference == "ipv4", "the backups of a server: \(backups)")
+    print("PASS a server under another IP preference is a backup with its own")
+    return 2
+  }
+
   static func missingGeodataChecks(directory: URL) async throws -> Int {
     func field(_ number: UInt8, _ bytes: Data) -> Data {
       precondition(bytes.count < 128)
@@ -1116,7 +1192,77 @@ struct SubscriptionChecks {
       "Proxy rules and servers need codes the geofiles lack: geosite:missing. Fix the profile or its geofile links.",
       "a Proxy rule's missing code did not name the code")
     print("PASS a Proxy rule's missing geodata code fails and names the code")
-    return 2
+
+    // A core under one profile may hold servers of another behind it, each under its own rules, and reads the first
+    // one's files for them: those keep the lists the other profiles over the same links name.
+    let both = complete + field(1, field(1, Data("OTHER".utf8)) + field(2, Data([8, 3]) + field(2, Data("example.org".utf8))))
+    let shared = try RoutingStore(directory: directory.appendingPathComponent("shared"))
+    shared.fetchGeofile = { _, _, file in try both.write(to: file); return (true, nil) }
+    shared.publishManaged = { try shared.publish($0) }
+    func named(_ name: String, _ rules: String) -> String { profile(rules, chunked: true).replacingOccurrences(of: "Missing codes", with: name) }
+    try shared.importProvider(named("One", #""ProxySites":["geosite:test"]"#), subscriptionID: "one")
+    try shared.importProvider(named("Two", #""ProxySites":["geosite:other"],"DirectSites":["geosite:gone"]"#), subscriptionID: "two")
+    func files(_ subscription: String) throws -> Data {
+      try Data(contentsOf: directory.appendingPathComponent("shared/Assets/\(try shared.runtimeRevision(subscriptionID: subscription)!.assetRevision!)/geosite.dat"))
+    }
+    func skipped(_ name: String) -> [String]? {
+      (shared.snapshot()["profiles"] as! [[String: Any]]).first { $0["name"] as? String == name }?["skippedGeodata"] as? [String]
+    }
+    try await shared.prepareAssets(subscriptionID: "one")
+    try expect(try files("one") == both + field(1, field(1, Data("GONE".utf8))) && skipped("One") == ["geosite:gone"],
+      "a profile's files lack the lists of the other profile over the same links: \(String(describing: skipped("One")))")
+    // The other profile's rules changed: the files are made again for the lists it names now.
+    try shared.importProvider(named("Two", #""ProxySites":["geosite:test"]"#), subscriptionID: "two")
+    try await shared.prepareAssets(subscriptionID: "one")
+    try expect(try files("one") == complete && skipped("One") == [], "files made for the other profile's former lists were kept")
+    // A core reads these files for a server of the other profile only when they were made with the lists that
+    // server's rules name now: its profile's, and its servers' own.
+    try await shared.prepareAssets(subscriptionID: "two")
+    try expect(shared.sameLists(subscriptionID: "two", as: "one"), "files made with the other profile's lists are not read for its servers")
+    try shared.importProvider(named("Two", #""ProxySites":["geosite:other"]"#), subscriptionID: "two")
+    try await shared.prepareAssets(subscriptionID: "two")
+    try expect(!shared.sameLists(subscriptionID: "two", as: "one"), "files made before the other profile named a list are read for its servers")
+    try await shared.prepareAssets(subscriptionID: "one")
+    try expect(try files("one") == both && shared.sameLists(subscriptionID: "two", as: "one"), "files made again with the other profile's list are not read for its servers")
+    var own: [Any] = []
+    var ownRef = "server"
+    shared.serverRefs = { ids in ids == ["two"] && !own.isEmpty ? [ownRef] : [] }
+    shared.serverConfigs = { ids in ids == ["two"] ? own : [] }
+    own = [["routing": ["rules": [["domain": ["geosite:gone"], "outboundTag": "direct"]]]]]
+    try expect(!shared.sameLists(subscriptionID: "two", as: "one"), "files made before a server of the other profile named a list are read for it")
+    // A list named as a DNS hosts key (and with mixed case) is collected like a rule value.
+    own = [["dns": ["hosts": ["GeoSite:other": "127.0.0.1"]]]]
+    ownRef = "server-hosts-other"
+    try await shared.prepareAssets(subscriptionID: "two")
+    try expect(shared.sameLists(subscriptionID: "two", as: "one"), "a DNS hosts key in a server config was not matched against the shared files")
+    own = [["dns": ["hosts": ["GeoSite:gone": "127.0.0.1"]]]]
+    ownRef = "server-hosts-gone"
+    try expect(!shared.sameLists(subscriptionID: "two", as: "one"), "a DNS hosts key missing from the held reduced files was treated as present")
+    // A profile whose rules name an external geodata selector keeps complete files and must not share reduced files.
+    own = []
+    try shared.importProvider(named("Two", #""ProxySites":["ext:geosite.dat:other"]"#), subscriptionID: "two")
+    try await shared.prepareAssets(subscriptionID: "two")
+    try expect(!shared.sameLists(subscriptionID: "two", as: "one"), "a backup with an external selector shared reduced geofiles")
+    try shared.importProvider(profile(#""ProxySites":["geosite:test"]"#, chunked: false).replacingOccurrences(of: "Missing codes", with: "One"), subscriptionID: "one")
+    try await shared.prepareAssets(subscriptionID: "one")
+    try expect(shared.sameLists(subscriptionID: "two", as: "one"), "a backup with an external selector did not share complete geofiles")
+    try shared.importProvider(named("One", #""ProxySites":["geosite:test"]"#), subscriptionID: "one")
+    // When two profiles fetch the same URL at different times and receive different contents, sameLists must reject sharing.
+    let updatedBoth = complete + field(1, field(1, Data("OTHER".utf8)) + field(2, Data([8, 3]) + field(2, Data("updated.example.org".utf8))))
+    try shared.importProvider(named("Two", #""ProxySites":["geosite:other"]"#), subscriptionID: "two")
+    shared.fetchGeofile = { _, _, file in try both.write(to: file); return (true, nil) }
+    try await shared.prepareAssets(subscriptionID: "one")
+    shared.fetchGeofile = { _, _, file in try updatedBoth.write(to: file); return (true, nil) }
+    let twoProfileID = (shared.snapshot()["profiles"] as! [[String: Any]]).first { $0["name"] as? String == "Two" }!["id"] as! String
+    _ = try await shared.refreshGeofiles(id: twoProfileID, force: true)
+    try expect(!shared.sameLists(subscriptionID: "two", as: "one"), "independently refreshed geofiles with different contents were shared")
+    shared.fetchGeofile = { _, _, file in try both.write(to: file); return (true, nil) }
+    // A profile over other links, and one that is off, name nothing these files keep.
+    try shared.importProvider(named("Two", #""ProxySites":["geosite:other"]"#).replacingOccurrences(of: "geosite.dat", with: "other.dat"), subscriptionID: "two")
+    try await shared.prepareAssets(subscriptionID: "one")
+    try expect(try files("one") == complete, "the lists of a profile over other links were kept")
+    print("PASS a profile's geofiles keep the lists of the other profiles over the same links")
+    return 3
   }
 
   // The core loads a geofile whole: one over 64 MB is trimmed from disk, and refused when it would serve complete.

@@ -45,24 +45,9 @@ class RoutingAssets(context: Context) {
         if (sources.isEmpty()) { route.remove("assetRevision"); route.put("geofileStatus", "ready").put("skippedGeodata", JSONArray()); return }
         // After a rule edit the route keeps only the earlier download, to reduce again.
         val previous = route.string("assetRevision").ifEmpty { route.string("originalAssetRevision") }.takeIf { runCatching { directory(it) }.isSuccess }.orEmpty()
-        // Direct and Block rules and domestic DNS domains may name codes the geofiles lack,
-        // which the core then skips; Proxy rules and servers need their codes.
-        val selectors = mutableSetOf<String>(); val optional = mutableSetOf<String>()
-        fun collect(value: Any?, into: MutableSet<String> = selectors) {
-            when (value) {
-                // Xray reads a leading ! on an IP rule like one before the code.
-                is String -> if (listOf("geoip:", "geosite:", "ext:", "ext-ip:", "ext-site:", "ext-domain:").any { value.trimStart('!').startsWith(it) }) into.add(value)
-                is JSONObject -> value.keys().forEach { collect(value.get(it), into) }
-                is JSONArray -> (0 until value.length()).forEach { collect(value.get(it), into) }
-            }
-        }
-        val model = route.getJSONObject("routeModel").copy()
-        model.objects("rules").forEach { collect(it, if (it.string("action") in setOf("direct", "block")) optional else selectors) }
-        model.remove("rules")
-        collect(model.optJSONObject("dnsPolicy")?.remove("domesticDomains"), optional)
-        collect(model)
-        // The servers' own configurations; compiling them would also add this route's rules, Direct and Block ones included.
-        catalog.nodes.filter { catalog.routeFor(it.string("id"))?.string("id") == id && it.string("format") == "xrayProfile" }.forEach { collect(it.getJSONObject("config")) }
+        // Direct and Block rules and domestic DNS domains may name codes the geofiles lack, which the core then skips; Proxy
+        // rules and servers need their codes. The lists of the other profiles over the same links stay in the files too.
+        val lists = catalog.assetSelectors(id); val (selectors, optional) = lists
         val revision = newId(); val stage = File(root, revision)
         if (!stage.mkdir()) throw AppFailure("assets_unavailable")
         var committed = false
@@ -95,7 +80,7 @@ class RoutingAssets(context: Context) {
                 if (source.string("etag").isNotEmpty() || source.string("lastModified").isNotEmpty())
                     FileOutputStream(File(stage, "$name.source.json")).use { it.write(source.toString().toByteArray()); it.fd.sync() }
                 Native.call("countGeoData", obj("name" to name, "geoType" to if (name == "geoip") "ip" else "domain", "datDir" to stage.absolutePath))
-                files.put(obj("name" to name, "source" to url, "bytes" to reduced.length(), "originalBytes" to input.length(), "updatedAt" to now()))
+                files.put(obj("name" to name, "source" to url, "bytes" to reduced.length(), "originalBytes" to input.length(), "originalSha256" to sha256(input), "updatedAt" to now()))
             }
             if (missing.isNotEmpty()) throw AppFailure("missing_geodata:" + missing.joinToString(","))
             val same = previous.isNotEmpty() && listOf("geoip.dat", "geoip.original.dat", "geosite.dat", "geosite.original.dat").all { name ->
@@ -110,7 +95,7 @@ class RoutingAssets(context: Context) {
             }
             route.put("assetRevision", if (same) previous else revision).put("geofiles", files)
                 .put("geofileStatus", "ready").put("geofileError", JSONObject.NULL).put("reductionStatus", status).put("skippedGeodata", JSONArray(skipped))
-                .put("nextGeoRefreshAt", now() + 7 * 86400).put("geoFailures", 0)
+                .put("nextGeoRefreshAt", now() + 7 * 86400).put("geoFailures", 0).put("assetLists", Automation.assetLists(lists))
             route.remove("originalAssetRevision")
             committed = !same
         } catch (_: OutOfMemoryError) {
@@ -119,6 +104,18 @@ class RoutingAssets(context: Context) {
         } finally { if (!committed) stage.deleteRecursively() }
     }
     /** Compares two files a chunk at a time; an original may be far larger than the app heap allows reading whole. */
+    private fun sha256(file: File): String {
+        val digest = java.security.MessageDigest.getInstance("SHA-256")
+        file.inputStream().use { input ->
+            val buffer = ByteArray(65536)
+            while (true) {
+                val read = input.read(buffer)
+                if (read < 0) break
+                digest.update(buffer, 0, read)
+            }
+        }
+        return digest.digest().joinToString("") { "%02x".format(it) }
+    }
     private fun sameContent(a: File, b: File): Boolean {
         if (a.length() != b.length()) return false
         fun java.io.InputStream.fill(buffer: ByteArray): Int {

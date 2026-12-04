@@ -677,6 +677,81 @@ void main() {
     expect(saves.single.toMap()['russianEntryNodeIDs'], ['relay', 'chain']);
   });
 
+  // macOS: under routing rules the app checks no server itself, but the tunnel's
+  // core still moves between the servers that share the rules. The dialog saves
+  // backups then, and says which part does not work.
+  testWidgets('routing rules leave backups to the tunnel and say so', (
+    tester,
+  ) async {
+    await tester.binding.setSurfaceSize(const Size(800, 900));
+    addTearDown(() => tester.binding.setSurfaceSize(null));
+    final saves = <AutomationConfiguration>[];
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Builder(
+          builder: (context) => TextButton(
+            onPressed: () => showDialog<void>(
+              context: context,
+              builder: (context) => ConnectionRecoveryDialog(
+                groups: fixtureSubscriptions.subscriptions,
+                selectedId: 'a',
+                snapshot: const {
+                  'policySupported': true,
+                  'checksSupported': false,
+                },
+                save: (configuration) async => saves.add(configuration),
+              ),
+            ),
+            child: const Text('Open'),
+          ),
+        ),
+      ),
+    );
+    await tester.tap(find.text('Open'));
+    await tester.pumpAndSettle();
+    expect(
+      find.text(
+        'With routing rules the app does not check traffic itself. The tunnel '
+        'still moves to a backup server that has the same rules.',
+      ),
+      findsOneWidget,
+    );
+    await tester.tap(find.byKey(const Key('recovery-mode')));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Use allowed backups').last);
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const ValueKey('backup:b')));
+    await tester.pumpAndSettle();
+    await tester.enterText(
+      find.byKey(const ValueKey('recovery-url:1')),
+      'https://cp.cloudflare.com/generate_204',
+    );
+    await tester.ensureVisible(find.text('Save'));
+    await tester.tap(find.text('Save'));
+    await tester.pumpAndSettle();
+    expect(saves.single.policy, AutomationSelectionPolicy.orderedFallback);
+    expect(saves.single.nodeIds, ['a', 'b']);
+  });
+
+  testWidgets('a connection the app cannot check under routing rules says so', (
+    tester,
+  ) async {
+    final control = FakeTunnelControl()
+      ..phase = 'connected'
+      ..automation = {
+        'enabled': true,
+        'policy': 'orderedFallback',
+        'policySupported': true,
+        'checksSupported': false,
+        'status': 'connectedUnchecked',
+      };
+    await start(tester, control, false);
+    expect(
+      find.text('Automatic traffic checks unavailable for this routing setup'),
+      findsOneWidget,
+    );
+  });
+
   testWidgets('whitelist mode shows under the automatic check', (tester) async {
     final control = FakeTunnelControl()
       ..phase = 'connected'

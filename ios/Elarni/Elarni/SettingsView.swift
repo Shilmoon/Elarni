@@ -476,7 +476,7 @@ struct RecoveryEditor: View {
       Section {
         Toggle("Automatic recovery", isOn: $value.enabled)
         Picker("Policy", selection: $value.policy) { Text("Keep selected server").tag(AutomationConfiguration.Policy.fixed); Text("Ordered fallback").tag(AutomationConfiguration.Policy.orderedFallback); Text("Lowest latency on Connect").tag(AutomationConfiguration.Policy.lowestLatency) }.accessibilityIdentifier("recoveryPolicy")
-      } footer: { Text("Recovery runs while the app is open, with at most 6 attempts over 2 minutes. Verified traffic checks and fallback require Include all networks, both default routes, and no bypass or provider routing rules. Keep selected server can reconnect with custom routes without claiming verified traffic. On Demand in General settings controls iOS background reconnects.") }
+      } footer: { Text("Recovery runs while the app is open, with at most 6 attempts over 2 minutes. Backups require Include all networks and both default routes with no bypass. With routing rules the app does not check traffic itself; the tunnel still moves to a backup server that has the same rules. Keep selected server can reconnect with custom routes without claiming verified traffic. On Demand in General settings controls iOS background reconnects.") }
       if value.policy == .lowestLatency { Section { Text("Connect compares up to 10 allowed servers for at most one minute, using the median of three proxy tests. It keeps a healthy connection and uses allowed backups after a confirmed outage. Disconnect before comparing again.").font(.footnote).foregroundStyle(AppPalette.secondary) } }
       Section {
         ForEach(value.nodeIDs, id: \.self) { id in

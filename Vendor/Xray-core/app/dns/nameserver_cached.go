@@ -3,6 +3,8 @@ package dns
 import (
 	"context"
 	go_errors "errors"
+	"strconv"
+	"sync/atomic"
 	"time"
 
 	"github.com/xtls/xray-core/common/errors"
@@ -54,6 +56,16 @@ func pull(ctx context.Context, s CachedNameserver, fqdn string, option dns.IPOpt
 	fetch(nctx, s, fqdn, option)
 }
 
+// Elarni: a lookup joins the query already under way for its name. Once the core's failover moved
+// the traffic to another server, that query is one sent through the server that failed: the lookup
+// that joined it failed with it, seconds after everything else worked again. asks counts the moves,
+// and a lookup joins only a query of its own count.
+var asks atomic.Uint64
+
+// AskAnew is told when the traffic moved to another server: the lookups asked from now on send
+// their own queries instead of waiting for those sent before.
+func AskAnew() { asks.Add(1) }
+
 func fetch(ctx context.Context, s CachedNameserver, fqdn string, option dns.IPOption) ([]net.IP, uint32, error) {
 	key := fqdn
 	switch {
@@ -64,6 +76,8 @@ func fetch(ctx context.Context, s CachedNameserver, fqdn string, option dns.IPOp
 	case option.IPv6Enable:
 		key = key + "6"
 	}
+
+	key += "#" + strconv.FormatUint(asks.Load(), 10)
 
 	v, _, _ := s.getCacheController().requestGroup.Do(key, func() (any, error) {
 		return doFetch(ctx, s, fqdn, option), nil

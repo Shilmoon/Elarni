@@ -141,6 +141,66 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
   operations `routingOverview`, `routingCheck`, `routingLists`, `routingEntries` and
   `routingDescribe`, which read the profile's geosite and geoip files. The desktop keeps its Dart
   code for now.
+- Failover to an allowed backup server no longer starts the tunnel again, on every platform and
+  in the Linux headless daemon. The core is started with up to 8 of the allowed backups beside the
+  selected server and moves new connections to the next one that answers. It learns of a failed
+  server from the traffic: a connection that cannot open, or that gets no answer for 3 seconds, is
+  checked by one request through that server, and a server that fails it is left. A server that
+  answers small requests while downloads hang is found by the transfer check, which the core now
+  makes itself. Connections that hang on the server that was left are closed, so apps open them
+  again through the new one; direct connections, DNS, the kill switch and the local listeners
+  stay as they are. A name that was asked while the server was failing is looked up again
+  through the new one instead of being answered as failed, an answer that macOS keeps for about
+  a minute. When the server the traffic moved to fails and no other answers, the core goes back
+  to one it left earlier, 10 seconds after that one's failure at the soonest. The selected
+  server follows the core, and `elarni-cli status` shows the
+  core's view under `automation.core`. Once every server the core has fails, or the app's own
+  check of the connection keeps failing while the core finds its server alive, recovery is the
+  app's again, by a restart as before. A backup stands in only when it runs under the selected
+  server's rules, and what the rules say decides, not which routing profile gives them: two
+  routing profiles with the same rules, DNS and geofile links are the same rules, a server's own
+  IP preference is the same as the one the settings give the others, and of a server's own Xray
+  profile only what the tunnel reads counts (its routing, the DNS and fake DNS pool when the
+  profile's DNS is in use, the tags its rules name). Others are reached by a restart. So is a
+  profile whose own rules choose among its servers, by a balancer or a rule to another of them. A change of the
+  allowed servers, or a deleted one, reaches a running tunnel at once: by a live switch on macOS
+  and iOS, by a new start elsewhere. On macOS and iOS this needs the default tunnel with Include
+  all networks on. Recovery with backups can be turned on there for a server whose routing
+  profile has rules, which was refused before ("Automatic checks unavailable for this routing
+  setup"): the app still checks no server and moves to none by itself under such rules, and the
+  core moves between the servers that share them.
+- On every platform, the headless daemon included, a backup under other rules
+  stands in without a restart too: a server under another routing profile, of another subscription, or
+  with another IP preference. The core is started with the routing rules and the DNS each such
+  server's own tunnel would have, and changes them together with the server. Connections open at
+  the move keep the route they were given. A backup is still reached by a restart when its
+  tunnel differs in what a running core has one of: fake DNS on or off or its address pool,
+  geofiles from other links, an observatory or a routing script, the listeners. A routing
+  profile's reduced geofiles now keep the lists of the other enabled profiles over the same
+  links; files made before this version get them at their next weekly refresh, and until then a
+  backup whose rules read those lists is reached by a restart. So is one whose rules name a list
+  that only one of the two profiles' files have. A change of a backup's routing profile starts
+  a running tunnel that holds that backup again; on macOS the tunnel takes it by a live switch. The backups are given to the core together
+  with their routing profiles, 8 MiB at most: one whose profile no longer fits beside the ones
+  before it is reached by a restart. Android reduces a profile's geofiles when a
+  tunnel under it starts: files made for other lists are reduced again then, from the download
+  they came with, and a backup whose own profile has no geofiles yet (no tunnel was started
+  under it, and they were not refreshed) is reached by a restart when its rules read them.
+  macOS does both the same way, at Connect and at a change of a routing profile. On iOS the
+  extension's memory sets the bound: the selected server's routing profile and those of the
+  backups under other rules take 768 KiB together at most, and a backup past that is reached by
+  a restart, as is one whose rules read a geofile list the selected server's files lack. Backups
+  under the selected server's own rules do not count toward it.
+- A backup whose subscription brings its own DNS, without a tag of its own, now stands in without
+  a restart for a server under Elarni's DNS, and the other way round; it needed a restart before.
+  A subscription DNS with its own tag still does.
+- A core that stopped is released at once. The process kept it until the next core had started,
+  and for ten seconds after a failover move: a change of server that restarts the core held both
+  while the new one was built. On iOS that was the peak of the extension's memory, now about a
+  quarter lower (simulator).
+- When the server the traffic moved to fails within 10 seconds of the one it left, the core asks
+  the server it left again as soon as that one's failure is 10 seconds old, not at its next
+  spaced retry, seconds later.
 - For contributors: the Go checks (`scripts/check-tests go` and `race`) build with `-trimpath`, so
   a new git worktree reuses the Go packages another worktree compiled instead of compiling all of
   `Vendor/` again. Go's build cache keyed each package on its directory before.
@@ -256,6 +316,34 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
 - On macOS, a downloaded list of a routing profile that failed to download was not reported in the
   profile's details. On the desktop, after a failed Refresh routing data or another failed routing
   change, the profile showed its state from before until the profiles were read again.
+- A backup server's own address for its server name (the hosts of its Xray profile) no longer
+  answers other apps' lookups of that name while the selected server runs: a backup from another
+  subscription that named its server after, say, a bank's site could send those apps to its own
+  address. The backup still connects to that address itself.
+- Geodata selectors in DNS `hosts` keys and mixed-case `geoip:`/`geosite:`/`ext:` prefixes are
+  now kept when reducing geofiles and checked when sharing geofiles with backup rule sets; on
+  Apple, a backup whose rules name an external geodata selector (`ext:`/`ext-ip:`/`ext-site:`/`ext-domain:`)
+  no longer shares reduced geofiles.
+- Core failover and backup rule sets:
+  - On macOS and iOS, backups with differing untagged provider DNS now compile as rule sets instead
+    of being dropped on the shared-only path, newly materialized rule sets are charged against the
+    platform rule-model memory budget (leaving truly shared-rule backups uncharged), and the
+    8-backup limit is applied in the user's configured order across shared and ruled backups.
+  - Expiring failover probes now cancel and close their underlying physical outbound socket without
+    sharing HTTP/2 proxy connections with application traffic, so stalled handshakes cannot leak
+    sockets/goroutines or reset live HTTP/2 streams.
+  - Geofiles fetched independently from the same URL are shared across different asset revisions
+    only when their downloaded source SHA-256 digests match (Desktop, Android, Apple).
+  - Backup DNS host-mapping lookups now resolve against the selected routing assets, isolate
+    matcher failures to the affected backup instead of aborting primary startup (Desktop, Android,
+    Apple), skip failed backup DNS sections during desktop restart pre-resolution, and preserve
+    each Android backup's own server owner/IP preference in a shared rule set.
+  - Standby backup DNS views no longer cause incoming queries from a local listener sharing a
+    standby nameserver tag to bypass the active DNS policy.
+  - Backup rule-set compilation now preserves DNS aliases and blocked answers (`#3`) on shared-route
+    backups, compares full effective DNS-host views (IPs, aliases, blocked answers, and pattern
+    keys) before reusing physical helper outbounds or deduplicating servers, and checks geodata
+    references inside DNS outbound rules when geofiles differ.
 
 ## 0.6.6 - 2026-11-30
 

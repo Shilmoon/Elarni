@@ -774,3 +774,215 @@ func TestWindowsTunnelDNSChecksIPv6LikeTheCompiledDNS(t *testing.T) {
 		}
 	}
 }
+
+// A tunnel with rule sets for its backup servers (xray/rule_sets.go) keeps them through the
+// elevation boundary, and each gets what the boundary adds to the tunnel's own sections: under
+// every rule set the TUN's DNS goes to elarni-windows-dns, with the settings that outbound has
+// in the tunnel a server of that rule set starts by itself.
+func TestWindowsTunnelCarriesTheRuleSetsOfItsBackups(t *testing.T) {
+	var fixtures struct {
+		RuleSets struct {
+			Combined json.RawMessage `json:"combined"`
+			Failover struct {
+				Members []struct{ Tag, Set string } `json:"members"`
+			} `json:"failover"`
+			Alone []json.RawMessage `json:"alone"`
+		} `json:"rule-sets"`
+	}
+	if err := json.Unmarshal(compiledRoutingJSON, &fixtures); err != nil {
+		t.Fatal(err)
+	}
+	fixture := fixtures.RuleSets
+	convert := func(raw []byte) map[string]any {
+		t.Helper()
+		converted, err := WindowsTunnelConfig(raw, "Elarni")
+		if err != nil {
+			t.Fatal(err)
+		}
+		var config map[string]any
+		if err := json.Unmarshal(converted, &config); err != nil {
+			t.Fatal(err)
+		}
+		return config
+	}
+	sets := func(config map[string]any) []any {
+		return config["elarniRuleSets"].(map[string]any)["sets"].([]any)
+	}
+	rules := func(routing any) []any { return routing.(map[string]any)["rules"].([]any) }
+	// The settings of the outbound that answers the TUN's DNS: the last one.
+	tunDNS := func(config map[string]any) any {
+		outbounds := config["outbounds"].([]any)
+		last := outbounds[len(outbounds)-1].(map[string]any)
+		if last["tag"] != "elarni-windows-dns" {
+			t.Fatalf("last outbound %v", last["tag"])
+		}
+		return last["settings"]
+	}
+	var given map[string]any
+	if err := json.Unmarshal(fixture.Combined, &given); err != nil {
+		t.Fatal(err)
+	}
+	// The server a restored tunnel starts on passes through as it is.
+	start := map[string]any{"balancer": "elarni-failover", "member": fixture.Failover.Members[2].Tag, "set": fixture.Failover.Members[2].Set}
+	given["elarniRuleSets"].(map[string]any)["start"] = start
+	raw, err := json.Marshal(given)
+	if err != nil {
+		t.Fatal(err)
+	}
+	converted := convert(raw)
+	if !reflect.DeepEqual(converted["elarniRuleSets"].(map[string]any)["start"], start) {
+		t.Errorf("start %v, want %v", converted["elarniRuleSets"].(map[string]any)["start"], start)
+	}
+	own := rules(converted["routing"])[0]
+	if own.(map[string]any)["outboundTag"] != "elarni-windows-dns" {
+		t.Fatalf("the tunnel's first rule %v", own)
+	}
+	before, after := sets(given), sets(converted)
+	if len(after) != len(before) || len(after) < 2 {
+		t.Fatalf("%d rule sets of %d", len(after), len(before))
+	}
+	differ := false
+	for index := range after {
+		was, set := before[index].(map[string]any), after[index].(map[string]any)
+		name := set["name"].(string)
+		if !reflect.DeepEqual(rules(set["routing"])[0], own) || !reflect.DeepEqual(rules(set["routing"])[1:], rules(was["routing"])) {
+			t.Errorf("%s: its rules are not its own behind the rule for the TUN's DNS", name)
+		}
+		for _, key := range []string{"name", "members", "dns"} {
+			if !reflect.DeepEqual(set[key], was[key]) {
+				t.Errorf("%s: %s changed to %v", name, key, set[key])
+			}
+		}
+		member := slices.IndexFunc(fixture.Failover.Members, func(member struct{ Tag, Set string }) bool { return member.Set == name })
+		if member < 0 {
+			t.Fatalf("no server has the rule set %s", name)
+		}
+		its := set["dnsOutbounds"].(map[string]any)
+		want := tunDNS(convert(fixture.Alone[member]))
+		if !reflect.DeepEqual(its["elarni-windows-dns"], want) {
+			t.Errorf("%s: the TUN's DNS is answered with %v, in its own tunnel with %v", name, its["elarni-windows-dns"], want)
+		}
+		differ = differ || !reflect.DeepEqual(want, tunDNS(converted))
+		for tag, settings := range was["dnsOutbounds"].(map[string]any) {
+			if !reflect.DeepEqual(its[tag], settings) {
+				t.Errorf("%s: the settings of %s changed to %v", name, tag, its[tag])
+			}
+		}
+	}
+	if !differ {
+		t.Error("every rule set answers the TUN's DNS as the tunnel's own rules do: the fixture tells nothing")
+	}
+}
+
+// What the boundary does to the tunnel's own sections it does to a rule set's, and what it
+// refuses there it refuses in a rule set.
+func TestWindowsTunnelOwnsTheRuleSetsItCarries(t *testing.T) {
+	dnsOut := func(checkIPv6 bool) map[string]any {
+		settings := map[string]any{"address": "192.0.2.53"}
+		if checkIPv6 {
+			settings["checkIPv6"] = true
+		}
+		return settings
+	}
+	fixture := func(change func(config, set map[string]any)) []byte {
+		set := map[string]any{"name": "other", "members": []any{"backup"},
+			"routing": map[string]any{"rules": []any{map[string]any{"type": "field", "network": "tcp,udp", "outboundTag": "backup"}}},
+			"dns":     map[string]any{"tag": "dns-in", "servers": []any{"192.0.2.63"}}}
+		config := map[string]any{
+			"inbounds": []any{map[string]any{"protocol": "tun"}, map[string]any{"protocol": "socks", "listen": "127.0.0.1", "port": float64(10890)}},
+			"outbounds": []any{map[string]any{"protocol": "vless", "tag": "proxy", "settings": map[string]any{}},
+				map[string]any{"protocol": "vless", "tag": "backup", "settings": map[string]any{}},
+				map[string]any{"protocol": "dns", "tag": "dns-out", "settings": dnsOut(false)}},
+			"dns":            map[string]any{"tag": "dns-in", "servers": []any{"192.0.2.53"}},
+			"routing":        map[string]any{"rules": []any{map[string]any{"type": "field", "network": "tcp,udp", "outboundTag": "proxy"}}},
+			"elarniRuleSets": map[string]any{"sets": []any{set}},
+		}
+		if change != nil {
+			change(config, set)
+		}
+		raw, err := json.Marshal(config)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return raw
+	}
+	settings := func(raw []byte) (own, set map[string]any) {
+		t.Helper()
+		converted, err := WindowsTunnelConfig(raw, "elarni-fixture")
+		if err != nil {
+			t.Fatal(err)
+		}
+		var config struct {
+			Outbounds []struct {
+				Tag      string
+				Settings map[string]any
+			}
+			Sets struct {
+				Sets []struct {
+					DNSOutbounds map[string]map[string]any `json:"dnsOutbounds"`
+				}
+			} `json:"elarniRuleSets"`
+		}
+		if err := json.Unmarshal(converted, &config); err != nil {
+			t.Fatal(err)
+		}
+		return config.Outbounds[len(config.Outbounds)-1].Settings, config.Sets.Sets[0].DNSOutbounds["elarni-windows-dns"]
+	}
+	own, set := settings(fixture(nil))
+	if own["address"] != "192.0.2.53" || set["address"] != "192.0.2.63" || own["checkIPv6"] != nil || set["checkIPv6"] != nil {
+		t.Fatalf("the tunnel answers the TUN's DNS with %v, its rule set with %v", own, set)
+	}
+	// The TUN's DNS checks IPv6 where the compiled DNS outbound does, under each rule set by
+	// the settings that rule set gives it.
+	own, set = settings(fixture(func(_, set map[string]any) {
+		set["dnsOutbounds"] = map[string]any{"dns-out": dnsOut(true)}
+	}))
+	if own["checkIPv6"] != nil || set["checkIPv6"] != true {
+		t.Errorf("the rule set alone checks IPv6: the tunnel %v, the rule set %v", own, set)
+	}
+	own, set = settings(fixture(func(config, set map[string]any) {
+		config["outbounds"].([]any)[2].(map[string]any)["settings"] = dnsOut(true)
+		set["dnsOutbounds"] = map[string]any{"dns-out": dnsOut(false)}
+	}))
+	if own["checkIPv6"] != true || set["checkIPv6"] != nil {
+		t.Errorf("the tunnel alone checks IPv6: the tunnel %v, the rule set %v", own, set)
+	}
+	// A rule set that keeps the tunnel's settings of the outbound checks as the tunnel does.
+	own, set = settings(fixture(func(config, _ map[string]any) {
+		config["outbounds"].([]any)[2].(map[string]any)["settings"] = dnsOut(true)
+	}))
+	if own["checkIPv6"] != true || set["checkIPv6"] != true {
+		t.Errorf("both check IPv6: the tunnel %v, the rule set %v", own, set)
+	}
+
+	for name, change := range map[string]func(config, set map[string]any){
+		"the section is a list":     func(config, _ map[string]any) { config["elarniRuleSets"] = []any{} },
+		"the rule sets are no list": func(config, _ map[string]any) { config["elarniRuleSets"] = map[string]any{"sets": map[string]any{}} },
+		"a rule set is no object":   func(config, _ map[string]any) { config["elarniRuleSets"] = map[string]any{"sets": []any{"other"}} },
+		"no routing":                func(_, set map[string]any) { delete(set, "routing") },
+		"routing is no object":      func(_, set map[string]any) { set["routing"] = []any{} },
+		"the rules are no list":     func(_, set map[string]any) { set["routing"] = map[string]any{"rules": "all"} },
+		"the DNS is no object":      func(_, set map[string]any) { set["dns"] = "192.0.2.63" },
+		"no object under an untagged DNS": func(config, set map[string]any) {
+			delete(config["dns"].(map[string]any), "tag")
+			set["dns"] = "192.0.2.63"
+		},
+		"a DNS of another tag":        func(_, set map[string]any) { set["dns"].(map[string]any)["tag"] = "dns-other" },
+		"a DNS without the tag":       func(_, set map[string]any) { delete(set["dns"].(map[string]any), "tag") },
+		"no DNS under a tagged one":   func(_, set map[string]any) { delete(set, "dns") },
+		"DNS outbounds are no object": func(_, set map[string]any) { set["dnsOutbounds"] = []any{} },
+		"settings for the boundary's": func(_, set map[string]any) { set["dnsOutbounds"] = map[string]any{"elarni-windows-dns": dnsOut(false)} },
+		"settings for the forwarder": func(_, set map[string]any) {
+			set["dnsOutbounds"] = map[string]any{"elarni-windows-dns-forward": dnsOut(false)}
+		},
+		"external geodata in its rules": func(_, set map[string]any) {
+			set["routing"].(map[string]any)["rules"].([]any)[0].(map[string]any)["domain"] = []any{"ext:custom.dat:tag"}
+		},
+		"the system's hosts in its DNS": func(_, set map[string]any) { set["dns"].(map[string]any)["useSystemHosts"] = true },
+		"an unknown section beside it":  func(config, _ map[string]any) { config["elarniRuleSet"] = map[string]any{} },
+	} {
+		if _, err := WindowsTunnelConfig(fixture(change), "elarni-fixture"); err == nil || err.Error() != "invalid_vpn_config" {
+			t.Errorf("%s: %v, want invalid_vpn_config", name, err)
+		}
+	}
+}

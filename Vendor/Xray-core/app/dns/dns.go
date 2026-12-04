@@ -17,9 +17,9 @@ import (
 	"github.com/xtls/xray-core/common/geodata"
 	"github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/probe"
-	"github.com/xtls/xray-core/common/session"
 	"github.com/xtls/xray-core/common/utils"
 	"github.com/xtls/xray-core/features/dns"
+	"github.com/xtls/xray-core/features/routing"
 )
 
 // DNS is a DNS rely server.
@@ -38,6 +38,12 @@ type DNS struct {
 	checkSystem            bool
 	script                 *scriptEngine
 	stopRetiring           func()
+	// Elarni: the DNS of the other rule sets by name, held by the DNS of the tunnel's own rules,
+	// which is their parent (views.go). Under the mutex, with started and closed.
+	views   map[string]*DNS
+	parent  *DNS
+	started bool
+	closed  bool
 }
 
 // DomainMatcherInfo contains information attached to index returned by Server.domainMatcher.
@@ -48,6 +54,11 @@ type DomainMatcherInfo struct {
 
 // New creates a new DNS server with given configuration.
 func New(ctx context.Context, config *Config) (*DNS, error) {
+	// Elarni: what this DNS sends is routed by its own rule set also while another is in use;
+	// made without one it is the DNS of the tunnel's own rules (views.go).
+	if unbound(ctx) {
+		ctx = routing.ContextWithRuleSet(ctx, "")
+	}
 	var clientIP net.IP
 	switch len(config.ClientIp) {
 	case 0, net.IPv4len, net.IPv6len:
@@ -183,7 +194,10 @@ func New(ctx context.Context, config *Config) (*DNS, error) {
 		}
 	}
 
-	return &DNS{
+	// Elarni: marks queries originated by this DNS instance (or one of its rule-set views) so
+	// IsOwnLink identifies internal DNS traffic by context origin instead of matching inbound tags
+	// across standby views.
+	server := &DNS{
 		hosts:                  hosts,
 		ipOption:               &ipOption,
 		clients:                clients,
@@ -196,7 +210,9 @@ func New(ctx context.Context, config *Config) (*DNS, error) {
 		enableParallelQuery:    config.EnableParallelQuery,
 		checkSystem:            checkSystem,
 		script:                 script,
-	}, nil
+	}
+	server.ctx = context.WithValue(ctx, ownLinkKey{}, server)
+	return server, nil
 }
 
 // Type implements common.HasType.
@@ -219,11 +235,28 @@ func (s *DNS) Start() error {
 			}
 		}
 	})
+	// Elarni: and the DNS of every other rule set, each with its own connections to retire.
+	s.Lock()
+	defer s.Unlock()
+	s.started = true
+	for _, view := range s.views {
+		if err := view.Start(); err != nil {
+			return err
+		}
+	}
 	return nil
 }
 
 // Close implements common.Closable.
 func (s *DNS) Close() error {
+	// Elarni: with the DNS of every other rule set.
+	s.Lock()
+	views := s.views
+	s.views, s.closed = nil, true
+	s.Unlock()
+	for _, view := range views {
+		view.Close()
+	}
 	if s.stopRetiring != nil {
 		s.stopRetiring()
 	}
@@ -236,16 +269,15 @@ func (s *DNS) Close() error {
 	return nil
 }
 
+// ownLinkKey identifies a query originated by a DNS instance (or one of its rule-set views).
+type ownLinkKey struct{}
+
 // IsOwnLink implements proxy.dns.ownLinkVerifier
 func (s *DNS) IsOwnLink(ctx context.Context) bool {
-	inbound := session.InboundFromContext(ctx)
-	if inbound == nil {
-		return false
-	}
-	for _, client := range s.clients {
-		if client.tag == inbound.Tag {
-			return true
-		}
+	// Elarni: identify internal DNS traffic by the originating DNS instance in ctx, never by
+	// matching an inbound tag against standby views (whose tag could collide with a real listener).
+	if origin, ok := ctx.Value(ownLinkKey{}).(*DNS); ok && origin != nil {
+		return slices.Contains(s.every(), origin)
 	}
 	return false
 }
@@ -261,19 +293,27 @@ func (s *DNS) IsOwnLink(ctx context.Context) bool {
 // single local one makes some query reach the system resolver even when
 // independent upstreams are configured alongside it.
 func (s *DNS) MayUseSystemResolver() bool {
-	if len(s.clients) == 0 {
-		return true
-	}
-	for _, client := range s.clients {
-		if _, isLocal := client.server.(*LocalNameServer); isLocal {
+	// Elarni: the DNS of any rule set: the tunnel may move to it.
+	for _, view := range s.every() {
+		if len(view.clients) == 0 {
 			return true
+		}
+		for _, client := range view.clients {
+			if _, isLocal := client.server.(*LocalNameServer); isLocal {
+				return true
+			}
 		}
 	}
 	return false
 }
 
 // LookupIP implements dns.Client.
-func (s *DNS) LookupIP(domain string, option dns.IPOption) (result []net.IP, ttl uint32, lookupErr error) {
+func (s *DNS) LookupIP(domain string, option dns.IPOption) ([]net.IP, uint32, error) {
+	return s.lookupIP(domain, option, true)
+}
+
+// lookupIP is LookupIP; an answer that no app is given is not recorded as one (Elarni: Standby).
+func (s *DNS) lookupIP(domain string, option dns.IPOption, record bool) (result []net.IP, ttl uint32, lookupErr error) {
 	if flightrecorder.Enabled() {
 		id, started := flightrecorder.NextID(), time.Now()
 		flightrecorder.Record(flightrecorder.Event{Name: "dns_start", Connection: id})
@@ -285,7 +325,7 @@ func (s *DNS) LookupIP(domain string, option dns.IPOption) (result []net.IP, ttl
 	domain = strings.TrimSuffix(domain, ".")
 	// Elarni: under the name as asked, also when the hosts replace it with another name.
 	defer func(asked string) {
-		if lookupErr == nil {
+		if lookupErr == nil && record {
 			given.record(asked, result, ttl)
 		}
 	}(domain)

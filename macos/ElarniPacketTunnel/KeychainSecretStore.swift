@@ -16,6 +16,9 @@ protocol KeychainSecretStore: Sendable {
     secretRef: String,
     attempt: ProviderBoundaryAttempt
   ) throws -> SecretValue
+  /// An entry the tunnel starts without: nil when it is gone or unusable, and no evidence of the
+  /// lookup, which a failed one would end the attempt's with.
+  func find(secretRef: String) -> SecretValue?
 }
 
 struct SystemKeychainSecretStore: KeychainSecretStore {
@@ -43,20 +46,8 @@ struct SystemKeychainSecretStore: KeychainSecretStore {
       )
       throw error
     }
-    let authenticationContext = LAContext()
-    authenticationContext.interactionNotAllowed = true
-    let query: [CFString: Any] = [
-      kSecClass: kSecClassGenericPassword,
-      kSecAttrService: service,
-      kSecAttrAccount: secretRef,
-      kSecAttrAccessGroup: accessGroup,
-      kSecUseDataProtectionKeychain: true,
-      kSecUseAuthenticationContext: authenticationContext,
-      kSecReturnData: true,
-      kSecMatchLimit: kSecMatchLimitOne,
-    ]
     var result: CFTypeRef?
-    let status = SecItemCopyMatching(query as CFDictionary, &result)
+    let status = SecItemCopyMatching(query(secretRef: secretRef, accessGroup: accessGroup) as CFDictionary, &result)
     guard status == errSecSuccess, let data = result as? Data else {
       ProviderBoundaryEvidence.failure(
         .keychainLookup,
@@ -77,6 +68,29 @@ struct SystemKeychainSecretStore: KeychainSecretStore {
     }
     ProviderBoundaryEvidence.success(.keychainLookup, attempt: attempt)
     return SecretValue(bytes: data)
+  }
+
+  func find(secretRef: String) -> SecretValue? {
+    var result: CFTypeRef?
+    guard let accessGroup = try? effectiveAccessGroup(),
+          SecItemCopyMatching(query(secretRef: secretRef, accessGroup: accessGroup) as CFDictionary, &result) == errSecSuccess,
+          let data = result as? Data, !data.isEmpty, data.count <= 4 * 1024 * 1024 else { return nil }
+    return SecretValue(bytes: data)
+  }
+
+  private func query(secretRef: String, accessGroup: String) -> [CFString: Any] {
+    let authenticationContext = LAContext()
+    authenticationContext.interactionNotAllowed = true
+    return [
+      kSecClass: kSecClassGenericPassword,
+      kSecAttrService: service,
+      kSecAttrAccount: secretRef,
+      kSecAttrAccessGroup: accessGroup,
+      kSecUseDataProtectionKeychain: true,
+      kSecUseAuthenticationContext: authenticationContext,
+      kSecReturnData: true,
+      kSecMatchLimit: kSecMatchLimitOne,
+    ]
   }
 
   private func effectiveAccessGroup() throws -> String {

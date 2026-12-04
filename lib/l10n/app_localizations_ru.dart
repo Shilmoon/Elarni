@@ -2935,6 +2935,10 @@ class AppLocalizationsRu extends AppLocalizations {
       'Автоматические проверки трафика недоступны для этой настройки маршрутизации';
 
   @override
+  String get recoveryBackupsWithoutChecks =>
+      'С правилами маршрутизации приложение само не проверяет трафик. Туннель всё равно переходит на резервный сервер с теми же правилами.';
+
+  @override
   String serverPassedNoTraffic(Object time) {
     return 'Сервер не передавал трафик в $time. Повторная проверка каждую минуту.';
   }

@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net"
 	"net/netip"
+	"os"
 	"sync"
 	"time"
 
@@ -15,6 +16,8 @@ import (
 	"github.com/xtls/libxray/share"
 	"github.com/xtls/libxray/xray"
 	"github.com/xtls/xray-core/common/flightrecorder"
+	"github.com/xtls/xray-core/common/log"
+	"github.com/xtls/xray-core/common/platform"
 	"github.com/xtls/xray-core/common/probe"
 	"github.com/xtls/xray-core/transport/internet"
 )
@@ -101,13 +104,60 @@ func InvokeRequest(request LibXrayInvokeRequest) string {
 		return encodeInvokeResponse(result, err)
 	case LibXrayMethodProfileHostMappings:
 		payload, err := decodePayload[struct {
-			ConfigJSON string   `json:"configJSON"`
-			Hosts      []string `json:"hosts"`
+			ConfigJSON            string   `json:"configJSON"`
+			Hosts                 []string `json:"hosts"`
+			AndroidAssetDirectory *string  `json:"androidAssetDirectory,omitempty"`
+			AssetDirectory        *string  `json:"assetDirectory,omitempty"`
 		}](request.Payload)
-		if err != nil {
+		if err != nil || (payload.AndroidAssetDirectory != nil && payload.AssetDirectory != nil) {
 			return encodeInvokeResponse(nil, errors.New("invalid profile hosts payload"))
 		}
-		result, err := share.ProfileHostMappings(payload.ConfigJSON, payload.Hosts)
+		if !share.ProfileHostMappingsNeedsAssets(payload.ConfigJSON) {
+			result, err := share.ProfileHostMappings(payload.ConfigJSON, payload.Hosts)
+			return encodeInvokeResponse(result, err)
+		}
+		var result map[string]any
+		err = xray.WithAssetScope(func() (func(), error) {
+			if payload.AndroidAssetDirectory != nil {
+				return prepareProbeAssets(payload.AndroidAssetDirectory)
+			}
+			if payload.AssetDirectory != nil {
+				alt := platform.NormalizeEnvName(platform.AssetLocation)
+				prev, hadPrev := os.LookupEnv(platform.AssetLocation)
+				prevAlt, hadAlt := os.LookupEnv(alt)
+				restore := func() {
+					if hadPrev {
+						_ = os.Setenv(platform.AssetLocation, prev)
+					} else {
+						_ = os.Unsetenv(platform.AssetLocation)
+					}
+					if hadAlt {
+						_ = os.Setenv(alt, prevAlt)
+					} else {
+						_ = os.Unsetenv(alt)
+					}
+				}
+				if *payload.AssetDirectory == "" {
+					if err := os.Unsetenv(platform.AssetLocation); err != nil {
+						restore()
+						return nil, err
+					}
+					if err := os.Unsetenv(alt); err != nil {
+						restore()
+						return nil, err
+					}
+				} else if err := os.Setenv(platform.AssetLocation, *payload.AssetDirectory); err != nil {
+					restore()
+					return nil, err
+				}
+				return restore, nil
+			}
+			return nil, nil
+		}, func() error {
+			var callErr error
+			result, callErr = share.ProfileHostMappings(payload.ConfigJSON, payload.Hosts)
+			return callErr
+		})
 		return encodeInvokeResponse(result, err)
 	case LibXrayMethodConvertXrayJsonToShareLinks:
 		return invokeConvertXrayJsonToShareLinks(request.Payload)
@@ -211,6 +261,12 @@ func InvokeRequest(request LibXrayInvokeRequest) string {
 		// The Apple path monitor: sockets would now leave through another interface.
 		internet.SocketPathChanged()
 		return encodeInvokeNoDataResponse(nil)
+	case LibXrayMethodReadFailover:
+		response := &ReadFailoverResponse{}
+		if status, running := xray.ReadFailover(); running {
+			response.Running, response.Status = true, &status
+		}
+		return encodeInvokeResponse(response, nil)
 	default:
 		return encodeInvokeResponse(nil, errors.New("unknown method"))
 	}
@@ -537,5 +593,13 @@ func invokeRunXrayFromJSON(payload json.RawMessage) string {
 		return encodeInvokeNoDataResponse(err)
 	}
 	err = xray.RunXrayFromJSON(request.ConfigJSON)
+	if err == nil && request.Failover != nil {
+		// A selector the core cannot take costs the tunnel nothing but the failover: a line says
+		// why, and the app, which then reads no status, changes servers as it did before.
+		if refused := xray.StartFailover(*request.Failover); refused != nil {
+			log.Record(&log.GeneralMessage{Severity: log.Severity_Warning,
+				Content: "The core does not change servers by itself: " + refused.Error()})
+		}
+	}
 	return encodeInvokeNoDataResponse(err)
 }

@@ -129,12 +129,15 @@ func SystemDialerFeatures(ctx context.Context) func() (dns.Client, outbound.Mana
 func systemDialerFeatures(ctx context.Context) (dns.Client, outbound.Manager) {
 	if ctx != nil {
 		if features, ok := ctx.Value(systemFeaturesKey{}).(func() (dns.Client, outbound.Manager)); ok {
-			return features()
+			client, manager := features()
+			// Elarni: a flow asks the DNS it began with, also when its outbound dials after the
+			// tunnel has moved to a server with another (features/dns/flow.go).
+			return dns.FlowClient(ctx, client), manager
 		}
 	}
 	systemFeaturesMu.RLock()
 	defer systemFeaturesMu.RUnlock()
-	return dnsClient, obm
+	return dns.FlowClient(ctx, dnsClient), obm
 }
 
 func LookupForIPContext(ctx context.Context, domain string, strategy DomainStrategy, localAddr net.Address) ([]net.IP, error) {
@@ -376,8 +379,31 @@ func DialSystem(ctx context.Context, dest net.Destination, sockopt *SocketConfig
 }
 
 func InitSystemDialer(dc dns.Client, om outbound.Manager) {
+	InitSystemDialerOf(nil, dc, om)
+}
+
+// systemFeaturesOwner names the core whose features the system dialer holds (Elarni): a value
+// to compare, which must not keep the core (the core gives a weak pointer to itself).
+var systemFeaturesOwner any
+
+// InitSystemDialerOf is InitSystemDialer by the core the features are of.
+func InitSystemDialerOf(owner any, dc dns.Client, om outbound.Manager) {
 	systemFeaturesMu.Lock()
 	defer systemFeaturesMu.Unlock()
+	systemFeaturesOwner = owner
 	dnsClient = dc
 	obm = om
+}
+
+// ForgetSystemDialerOf takes the features of a core that closed off the system dialer, unless
+// another core's took their place (Elarni). They hold the whole core, its rules too: the process
+// kept them until the next core started, beside that core's own while it was built, which on the
+// iPhone was the peak of a change of server. The tunnel's core is taken off when it stops
+// (libXray); a core made for a probe leaves what it set, as it ever did.
+func ForgetSystemDialerOf(owner any) {
+	systemFeaturesMu.Lock()
+	defer systemFeaturesMu.Unlock()
+	if owner != nil && systemFeaturesOwner == owner {
+		systemFeaturesOwner, dnsClient, obm = nil, nil, nil
+	}
 }

@@ -50,9 +50,58 @@ func canonical(raw json.RawMessage) string {
 	return string(text)
 }
 
-// routingDiff compares two configurations. Everything but the routing rules and the list of
-// outbounds must be the same; an outbound both have must be the same, and so must the first,
-// which takes what no rule matches.
+// routingRest is a routing section without its rules, as canonical JSON; ok is false when it
+// cannot be read.
+func routingRest(raw json.RawMessage) (string, bool) {
+	var routing map[string]json.RawMessage
+	if len(raw) == 0 {
+		return "{}", true
+	}
+	if json.Unmarshal(raw, &routing) != nil {
+		return "", false
+	}
+	delete(routing, "rules")
+	text, err := json.Marshal(routing)
+	if err != nil {
+		return "", false
+	}
+	return canonical(text), true
+}
+
+// ruleSetsRest is what the rule sets of a configuration (rule_sets.go) are beside their routing
+// rules, each as canonical JSON in their order; ok is false when they cannot be read. The server
+// a core would start on is left out: a running core is on its server.
+func ruleSetsRest(raw json.RawMessage) (rest []string, ok bool) {
+	var section struct {
+		Sets []json.RawMessage `json:"sets"`
+	}
+	if len(raw) != 0 && json.Unmarshal(raw, &section) != nil {
+		return nil, false
+	}
+	for _, raw := range section.Sets {
+		var set map[string]json.RawMessage
+		// What is no rule set, and was left out, is itself.
+		if json.Unmarshal(raw, &set) != nil {
+			rest = append(rest, canonical(raw))
+			continue
+		}
+		routing, read := routingRest(set["routing"])
+		if !read {
+			return nil, false
+		}
+		set["routing"] = json.RawMessage(routing)
+		text, err := json.Marshal(set)
+		if err != nil {
+			return nil, false
+		}
+		rest = append(rest, canonical(text))
+	}
+	return rest, true
+}
+
+// routingDiff compares two configurations. Everything but the routing rules, of the tunnel's own
+// and of each rule set, and the list of outbounds must be the same; an outbound both have must
+// be the same, and so must the first, which takes what no rule matches.
 func routingDiff(running, next string) (routingChange, error) {
 	var change routingChange
 	var before, after map[string]json.RawMessage
@@ -67,25 +116,18 @@ func routingDiff(running, next string) (routingChange, error) {
 		keys[key] = true
 	}
 	for key := range keys {
+		if key == ruleSetsKey {
+			setsBefore, okBefore := ruleSetsRest(before[key])
+			setsAfter, okAfter := ruleSetsRest(after[key])
+			if !okBefore || !okAfter || !slices.Equal(setsBefore, setsAfter) {
+				return change, ErrRestartNeeded
+			}
+			continue
+		}
 		// One side without the key compares as different.
 		if key != "routing" && key != "outbounds" && canonical(before[key]) != canonical(after[key]) {
 			return change, ErrRestartNeeded
 		}
-	}
-	routingRest := func(raw json.RawMessage) (string, bool) {
-		var routing map[string]json.RawMessage
-		if len(raw) == 0 {
-			return "{}", true
-		}
-		if json.Unmarshal(raw, &routing) != nil {
-			return "", false
-		}
-		delete(routing, "rules")
-		text, err := json.Marshal(routing)
-		if err != nil {
-			return "", false
-		}
-		return canonical(text), true
 	}
 	restBefore, okBefore := routingRest(before["routing"])
 	restAfter, okAfter := routingRest(after["routing"])
@@ -136,28 +178,79 @@ func routingDiff(running, next string) (routingChange, error) {
 }
 
 // perAppRules returns the per-app rules of a configuration in their order, each as canonical
-// JSON; ok is false when its rules cannot be read.
+// JSON, the tunnel's own and then those of each rule set under its place among them; ok is false
+// when its rules cannot be read.
 func perAppRules(configJSON string) (rules []string, ok bool) {
+	type routing struct {
+		Rules []json.RawMessage `json:"rules"`
+	}
 	var config struct {
-		Routing struct {
-			Rules []json.RawMessage `json:"rules"`
-		} `json:"routing"`
+		Routing routing `json:"routing"`
+		Sets    struct {
+			Sets []json.RawMessage `json:"sets"`
+		} `json:"elarniRuleSets"`
 	}
 	if json.Unmarshal([]byte(configJSON), &config) != nil {
 		return nil, false
 	}
-	for _, raw := range config.Routing.Rules {
-		var rule struct {
-			RuleTag string `json:"ruleTag"`
+	perApp := func(of routing, set string) bool {
+		for _, raw := range of.Rules {
+			var rule struct {
+				RuleTag string `json:"ruleTag"`
+			}
+			if json.Unmarshal(raw, &rule) != nil {
+				return false
+			}
+			if strings.HasPrefix(rule.RuleTag, "elarni-per-app-") {
+				rules = append(rules, set+canonical(raw))
+			}
 		}
-		if json.Unmarshal(raw, &rule) != nil {
+		return true
+	}
+	if !perApp(config.Routing, "") {
+		return nil, false
+	}
+	for i, raw := range config.Sets.Sets {
+		var set struct {
+			Routing routing `json:"routing"`
+		}
+		// What is no rule set has no rules.
+		if json.Unmarshal(raw, &set) == nil && !perApp(set.Routing, fmt.Sprintf("rule set %d: ", i)) {
 			return nil, false
-		}
-		if strings.HasPrefix(rule.RuleTag, "elarni-per-app-") {
-			rules = append(rules, canonical(raw))
 		}
 	}
 	return rules, true
+}
+
+// ruleSetRules builds the routing rules a configuration has for each rule set the running core
+// holds, by its name.
+func ruleSetRules(configJSON string, held *ruleSets) (map[string]*router.Config, error) {
+	if held == nil || len(held.installed) == 0 {
+		return nil, nil
+	}
+	section, err := readRuleSets(configJSON)
+	if err != nil {
+		return nil, err
+	}
+	sets := map[string]*router.Config{}
+	for i, name := range held.installed {
+		var set ruleSetConfig
+		// The rule set is the one at the place the core installed it from: another of its name
+		// may have been left out.
+		at := held.places[i]
+		if section == nil || at >= len(section.Sets) || json.Unmarshal(section.Sets[at], &set) != nil ||
+			set.Name != name || set.Routing == nil {
+			return nil, ErrRestartNeeded
+		}
+		// A core has one per-app gate (opened.go): the next one leaves this rule set out.
+		if !keepsPerAppGate(configJSON, section.Sets[at]) {
+			return nil, ErrRestartNeeded
+		}
+		if sets[name], err = set.Routing.Build(); err != nil {
+			return nil, err
+		}
+	}
+	return sets, nil
 }
 
 // perAppRulesChanged reports whether next has other per-app rules than running, or either one's
@@ -169,17 +262,19 @@ func perAppRulesChanged(running, next string) bool {
 	return !okBefore || !okAfter || !slices.Equal(before, after)
 }
 
-// ReloadRouting gives the running core the routing rules of configJSON, with the outbounds they
-// newly name, and takes away the outbounds it no longer has. New connections follow the new
-// rules. When the per-app rules change, an open connection is ended when the new rules give it
-// another route and a per-app rule gave it the old one or gives it the new one, so its app
-// reconnects by the new rule; other open connections keep the route they were given, unless it
-// led through an outbound that is taken away and kept them in a session of its own.
+// ReloadRouting gives the running core the routing rules of configJSON, the tunnel's own and
+// those of every rule set it holds in one step, with the outbounds they newly name, and takes
+// away the outbounds it no longer has. The server in use stays in use. New connections follow
+// the new rules. When the per-app rules change, an open connection is ended when the new rules
+// of the rule set it was routed by give it another route and a per-app rule gave it the old one
+// or gives it the new one, so its app reconnects by the new rule; other open connections keep
+// the route they were given, unless it led through an outbound that is taken away and kept them
+// in a session of its own.
 // ErrRestartNeeded says the configuration differs in more than that, and nothing was changed; a
 // reload that fails ends no connection.
 func ReloadRouting(configJSON string) error {
 	coreServerMu.Lock()
-	running, alive := runningConfig, coreServer != nil && coreServer.IsHealthy()
+	running, held, alive := runningConfig, coreRuleSets, coreServer != nil && coreServer.IsHealthy()
 	coreServerMu.Unlock()
 	if !alive {
 		return errors.New("xray is not running")
@@ -193,9 +288,25 @@ func ReloadRouting(configJSON string) error {
 	if err := share.ValidateClientFileAccess([]byte(configJSON)); err != nil {
 		return fmt.Errorf("xray_config_invalid: %w", err)
 	}
-	config, err := core.LoadConfig("json", bytes.NewReader([]byte(configJSON)))
-	if err != nil {
-		return fmt.Errorf("xray_config_invalid: %w", err)
+	var (
+		config *core.Config
+		sets   map[string]*router.Config
+	)
+	if err := WithAssetScope(nil, func() error {
+		var loadErr error
+		config, loadErr = core.LoadConfig("json", bytes.NewReader([]byte(configJSON)))
+		if loadErr != nil {
+			return fmt.Errorf("xray_config_invalid: %w", loadErr)
+		}
+		sets, loadErr = ruleSetRules(configJSON, held)
+		if errors.Is(loadErr, ErrRestartNeeded) {
+			return loadErr
+		} else if loadErr != nil {
+			return fmt.Errorf("xray_config_invalid: %w", loadErr)
+		}
+		return nil
+	}); err != nil {
+		return err
 	}
 	// The router's own configuration, as the core would start with it. Without one the new
 	// configuration has no rules, which a running router cannot be told.
@@ -213,7 +324,7 @@ func ReloadRouting(configJSON string) error {
 		return errors.New("xray is not running")
 	}
 	// Another core, or another reload, came in between: the comparison was with what no longer runs.
-	if runningConfig != running {
+	if runningConfig != running || coreRuleSets != held {
 		return ErrRestartNeeded
 	}
 	routes, ok := coreServer.GetFeature(routing.RouterType()).(*router.Router)
@@ -250,8 +361,16 @@ func ReloadRouting(configJSON string) error {
 			}
 		}
 	}
-	// Rules first, outbounds last: no rule may name an outbound that is gone.
-	if err := routes.ReloadRules(rules, false); err != nil {
+	// Rules first, outbounds last: no rule may name an outbound that is gone. With rule sets, all
+	// of them or none. Reloading builds geodata matchers from the process asset reader/env, so it
+	// must serialize with WithAssetScope (e.g. concurrent profileHostMappings or probe startups).
+	err = WithAssetScope(nil, func() error {
+		if sets != nil {
+			return routes.ReloadRuleSets(rules, sets)
+		}
+		return routes.ReloadRules(rules, false)
+	})
+	if err != nil {
 		undo()
 		return fmt.Errorf("xray_reload_failed: %w", err)
 	}

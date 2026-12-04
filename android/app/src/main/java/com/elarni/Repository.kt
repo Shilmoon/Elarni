@@ -387,6 +387,22 @@ class Repository(private val app: ElarniApplication) {
         publish()
         return dead
     }
+    /** The running core moved to another of the servers it was started with ([Engine.coreNodes]): the selection follows it
+     *  without a start, as recovery's own move does with one, so the next start begins from the server that works. A review
+     *  that waits was built on the server that was left, and lapses as it does when recovery moves. */
+    private fun followCore(id: String, time: Double) {
+        if (catalog.nodeOrNull(id)?.string("format") != "xrayProfile") return
+        val candidate = catalog.copy(); candidate.data.put("selectedNodeId", id)
+        // The tunnel runs on that server either way; a failed save leaves the next start to the server that was left.
+        runCatching { persist(candidate) }.onFailure { if (it is Exception) report(it) }
+        catalog = candidate; revision++; approval = null
+        automation.lastSwitch = time; automation.healthy(time)
+        // The checks of the server that was left say nothing of this one.
+        livenessAt = null; deadCore.reset(); transfer.started(Automation.clock(), runningServer())
+        mutable.update { value -> value.copy(liveness = null, noTrafficSince = null, stalled = false,
+            pings = value.pings.filter { (_, result) -> result.string("protocol") != "activeProxy" }, exits = value.exits.filter { (_, result) -> result.string("protocol") != "activeProxy" }) }
+        publish()
+    }
     /** The selected server and its revision: a restart for a stall counts per server. */
     private fun runningServer() = catalog.selected + ":" + catalog.nodeOrNull(catalog.selected)?.string("configurationRevision", catalog.selected)
     /** Records the verdict of the running core's transfer check that ended since the last tick and shows a confirmed stall,
@@ -584,7 +600,9 @@ class Repository(private val app: ElarniApplication) {
         val route = value.routeFor(value.selected)
         if (route != null) {
             if (route.mapObject("profile").objects("ManagedSources").any { !route.mapObject("lists").has(it.string("id")) }) { value.refreshManaged(route.getString("id")); edits++ }
-            if (route.string("assetRevision").isEmpty()) { assets.prepare(value, route.getString("id")); edits++ }
+            // The files also keep the lists of the other profiles over the same links, whose servers the core may move to with
+            // their own rules; files made for other lists are reduced again, from the download they came with.
+            if (route.string("assetRevision").isEmpty() || value.assetsStale(route.getString("id"))) { assets.prepare(value, route.getString("id")); edits++ }
         }
         check(generation)
         engine.start(value, keepTunnel, answers) { check(generation) }
@@ -614,10 +632,24 @@ class Repository(private val app: ElarniApplication) {
         val next by lazy { runtime(candidate) }
         // The targets a delete or hide moved count only as the compiled tunnel above holds them.
         fun runtimeSettings(catalog: Catalog) = Catalog.canonical(Settings.runtime(catalog.settings).apply { if (targetsMoved) remove("perAppTargets") })
+        // The servers the tunnel's core moves to by itself are part of the tunnel: one that was deleted, or that recovery may
+        // no longer use, leaves it only with a new start, and one that was added enters it so.
+        fun coreInputs(catalog: Catalog) = Automation.coreInputs(catalog.data.mapObject("automation"), catalog.coreBackups())
+        // The running core keeps the servers it was started with, whatever the selection has followed it to: what a start from
+        // either catalog would take says nothing of those. A config a refresh brought waits for the next start, as on
+        // desktop: a restart for it would cut every connection, and a server that no longer answers is passed over.
+        fun revision(catalog: Catalog, id: String) = catalog.nodeOrNull(id)?.string("configurationRevision", id)
+        fun coreLeft() = engine.coreNodes?.values?.let { running ->
+            candidate.coreServersChanged(running) { !refresh && revision(before, it) != revision(candidate, it) } } == true
+        // The core holds each of its servers as the tunnel its own start compiled: its routing profile and IP preference too.
+        fun coreRules(catalog: Catalog) = engine.coreNodes?.values?.let { catalog.coreRules(it.first(), it) }
+        // And reads the geofiles of the server it was started with, wherever the selection has followed it since.
+        fun heldAssets(catalog: Catalog) = (engine.coreNodes?.values?.firstOrNull()?.takeIf { catalog.nodeOrNull(it) != null } ?: catalog.selected)
+            .takeIf(String::isNotEmpty)?.let { catalog.routeFor(it)?.string("assetRevision") }
         val runtimeChanged = wasRunning && !(refresh && candidate.selected.isNotEmpty() && next == null) &&
             (before.selected != candidate.selected || candidate.selected.isEmpty() || next.let { it != null && runtime(before) != it } ||
-            runtimeSettings(before) != runtimeSettings(candidate) ||
-            before.routeFor(before.selected)?.string("assetRevision") != candidate.routeFor(candidate.selected)?.string("assetRevision"))
+            runtimeSettings(before) != runtimeSettings(candidate) || coreInputs(before) != coreInputs(candidate) || coreLeft() ||
+            coreRules(before) != coreRules(candidate) || heldAssets(before) != heldAssets(candidate))
         // A failed start keeps its interface only for recovery to retry; without a server or recovery it just drops traffic.
         val release = !wasRunning && engine.service?.holdsTunnel == true && (candidate.selected.isEmpty() || !wantsRecovery(candidate))
         if (release && candidate.selected.isEmpty()) candidate.data.put("connectionIntent", false)
@@ -1285,6 +1317,9 @@ class Repository(private val app: ElarniApplication) {
             }
             val config = catalog.data.optJSONObject("automation") ?: Automation.defaults()
             var probed = false
+            // The core leaves a server that stops answering by itself while it has one to move to. Then it runs its own
+            // transfer checks of the server in use, and this app's would only repeat them.
+            var coreSelects = false
             if (engine.running) {
                 if (!Native.call("getXrayState").optBoolean("running")) {
                     // Without recovery, a core that stopped by itself starts again at once inside its interface, so nothing
@@ -1294,12 +1329,23 @@ class Repository(private val app: ElarniApplication) {
                         restartInTunnel(generation)
                     } else try { engine.stop(releaseTunnel = !wantsRecovery()) } finally { state("failed") }
                 }
+                if (engine.running && mutable.value.connection == "connected") engine.coreNodes?.let { nodes ->
+                    val core = runCatching { Automation.coreState(Native.call("readFailover"), nodes) }.getOrNull() ?: return@let
+                    coreSelects = core.selects
+                    if (core.active != catalog.selected) followCore(core.active, time)
+                    // What this app's transfer checks said while the core had no server to move to lapses once it selects
+                    // again, with a check in flight: none of this app's runs meanwhile to take a stall back.
+                    else if (coreSelects) {
+                        transfer.started(Automation.clock(), runningServer())
+                        if (mutable.value.stalled) { mutable.update { it.copy(stalled = false) }; publish() }
+                    }
+                }
                 // With failover on, its health check stands in for liveness after the first check: one probe a tick, none offline.
                 if (engine.running && mutable.value.connection == "connected" && automation.online && (livenessAt == null || !config.optBoolean("enabled")))
                     probed = liveness(catalog, generation)
                 // About 100 KB, so none starts in a tick that probed.
                 if (engine.running && mutable.value.connection == "connected" && TransferCheck.targets.length() > 0)
-                    transferCheck(time, start = !probed && automation.online)
+                    transferCheck(time, start = !probed && automation.online && !coreSelects)
             }
             if (automation.intent && !automation.sleeping && (wantsRecovery() || mutable.value.connection == "paused")) {
                 automation.unattended(time)
@@ -1307,7 +1353,10 @@ class Repository(private val app: ElarniApplication) {
                 var healthy = engine.running
                 if (config.optBoolean("enabled") && engine.running && automation.online && !probed &&
                     automation.healthDue(time, mutable.value.liveness == "ok") { uplinkGrew() }) {
-                    // A server whose transfers stalled twice in a row fails the check whatever its small probes do.
+                    // A server whose transfers stalled twice in a row fails the check whatever its small probes do. A core that
+                    // changes servers by itself does not hold this check back: it leaves a server within seconds, and the
+                    // selection follows, which starts the count of failed checks over. Three in a row with the core where it was
+                    // mean it finds alive a server this check, which comes in through the tunnel, cannot use.
                     val stalled = transfer.confirmed
                     // As on desktop and macOS, one passing target keeps the server; route through probeStarts so an
                     // immediately following round probe waits out the 500 ms gap on the selected server's lanes.

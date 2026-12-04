@@ -204,6 +204,13 @@ final class ProviderBoundaryGate: @unchecked Sendable {
         return true
     }
 
+    /// Whether a failure was recorded in the attempt, which is then the one it reports.
+    func failed(attempt: ProviderBoundaryAttempt) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return attempt.generation == generation && firstFailure != nil
+    }
+
     @discardableResult
     func finalFailure(attempt: ProviderBoundaryAttempt) -> Bool {
         lock.lock()

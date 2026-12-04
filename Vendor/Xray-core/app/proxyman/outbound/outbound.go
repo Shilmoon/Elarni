@@ -6,6 +6,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 
 	"github.com/xtls/xray-core/app/proxyman"
 	"github.com/xtls/xray-core/common"
@@ -21,15 +22,17 @@ type Manager struct {
 	taggedHandler    map[string]outbound.Handler
 	untaggedHandlers []outbound.Handler
 	running          bool
-	tagsCache        *sync.Map
+	// Elarni: Select reads the cache outside the lock that AddHandler and RemoveHandler replace
+	// it under, for every connection a balancer routes.
+	tagsCache atomic.Pointer[sync.Map]
 }
 
 // New creates a new Manager.
 func New(ctx context.Context, config *proxyman.OutboundConfig) (*Manager, error) {
 	m := &Manager{
 		taggedHandler: make(map[string]outbound.Handler),
-		tagsCache:     &sync.Map{},
 	}
+	m.tagsCache.Store(&sync.Map{})
 	return m, nil
 }
 
@@ -105,7 +108,7 @@ func (m *Manager) AddHandler(ctx context.Context, handler outbound.Handler) erro
 	m.access.Lock()
 	defer m.access.Unlock()
 
-	m.tagsCache = &sync.Map{}
+	m.tagsCache.Store(&sync.Map{})
 
 	if m.defaultHandler == nil {
 		m.defaultHandler = handler
@@ -136,7 +139,7 @@ func (m *Manager) RemoveHandler(ctx context.Context, tag string) error {
 	m.access.Lock()
 	defer m.access.Unlock()
 
-	m.tagsCache = &sync.Map{}
+	m.tagsCache.Store(&sync.Map{})
 
 	delete(m.taggedHandler, tag)
 	if m.defaultHandler != nil && m.defaultHandler.Tag() == tag {
@@ -165,7 +168,7 @@ func (m *Manager) ListHandlers(ctx context.Context) []outbound.Handler {
 func (m *Manager) Select(selectors []string) []string {
 	encoded, _ := json.Marshal(selectors)
 	key := string(encoded)
-	if cache, ok := m.tagsCache.Load(key); ok {
+	if cache, ok := m.tagsCache.Load().Load(key); ok {
 		return cache.([]string)
 	}
 
@@ -185,7 +188,7 @@ func (m *Manager) Select(selectors []string) []string {
 	}
 
 	sort.Strings(tags)
-	m.tagsCache.Store(key, tags)
+	m.tagsCache.Load().Store(key, tags)
 
 	return tags
 }

@@ -261,6 +261,23 @@ func linuxTunnelConfig(raw []byte, network linuxNetwork, policy *share.WindowsRo
 	dnsRule := rules[0].(map[string]any)
 	dnsRule["outboundTag"] = "elarni-linux-dns"
 	dnsRule["inboundTag"] = dnsTags
+	// Under a backup's rule set (xray/rule_sets.go) the DNS is captured as under the tunnel's
+	// own rules; the validation above gave every rule set that rule and the outbound's settings.
+	if section, _ := config["elarniRuleSets"].(map[string]any); section != nil {
+		sets, _ := section["sets"].([]any)
+		for _, entry := range sets {
+			set := entry.(map[string]any)
+			its := set["dnsOutbounds"].(map[string]any)
+			if _, taken := its["elarni-linux-dns"]; taken {
+				return nil, errors.New("invalid_vpn_config")
+			}
+			its["elarni-linux-dns"] = its["elarni-windows-dns"]
+			delete(its, "elarni-windows-dns")
+			setRule := set["routing"].(map[string]any)["rules"].([]any)[0].(map[string]any)
+			setRule["outboundTag"] = "elarni-linux-dns"
+			setRule["inboundTag"] = dnsTags
+		}
+	}
 	return json.Marshal(config)
 }
 

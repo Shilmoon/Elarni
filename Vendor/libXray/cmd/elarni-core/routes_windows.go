@@ -132,8 +132,22 @@ func bindPhysicalRoutes() error {
 			return s.dns.Dial(ctx, network, address)
 		}}
 		xnet.DefaultResolver = net.DefaultResolver
-		physicalNetwork.wake = make(chan struct{}, 1)
-		go physicalNetwork.watchDefaults(physicalNetwork.defaults(), time.Second, internet.SocketPathChanged)
+	})
+	watchPhysicalRoutes()
+	return nil
+}
+
+var physicalWatchOnce sync.Once
+
+// physicalSettle is how long the watch lets a burst of route notifications settle.
+const physicalSettle = time.Second
+
+// watchPhysicalRoutes starts this process's one watch of the network its sockets leave by: a
+// default route that moved to another interface, and a resume, reach the core's long-lived sockets
+// through internet.SocketPathChanged. It binds no socket: bindPhysicalRoutes does, for a tunnel.
+func watchPhysicalRoutes() {
+	physicalWatchOnce.Do(func() {
+		physicalNetwork.watch(physicalSettle, internet.SocketPathChanged)
 		// Notifications only invalidate; no enumeration, socket work or unregister
 		// inside callbacks. Both registrations belong to this helper process.
 		_, routeErr := winipcfg.RegisterRouteChangeCallback(func(winipcfg.MibNotificationType, *winipcfg.MibIPforwardRow2) { physicalNetwork.invalidate() })
@@ -143,7 +157,14 @@ func bindPhysicalRoutes() error {
 			flightrecorder.Record(flightrecorder.Event{Name: "windows_network_watch", Code: probe.Code(errors.Join(routeErr, ifaceErr))})
 		}
 	})
-	return nil
+}
+
+// watch starts the cache's one reader of its notifications: after each burst of them it tells
+// moved when a default route is on another interface than before, or the PC woke. Before the
+// first invalidate.
+func (c *physicalNetworkCache) watch(settle time.Duration, moved func()) {
+	c.wake = make(chan struct{}, 1)
+	go c.watchDefaults(c.defaults(), settle, moved)
 }
 
 func (c *physicalNetworkCache) invalidate() {

@@ -64,6 +64,7 @@ func dispatch(raw string) (result response) {
 		return
 	}
 	var code string
+	var failover *xray.FailoverSpec
 	switch request.Method {
 	case libxray.LibXrayMethodImportClientProfiles, libxray.LibXrayMethodNormalizeClientInput:
 		code = "unsupported_profile"
@@ -82,13 +83,15 @@ func dispatch(raw string) (result response) {
 	case libxray.LibXrayMethodRunXrayFromJson:
 		code = "connection_failed"
 		var limits struct {
-			MemoryLimitMB int    `json:"memoryLimitMB"`
-			LogLevel      string `json:"logLevel"`
+			MemoryLimitMB int                `json:"memoryLimitMB"`
+			LogLevel      string             `json:"logLevel"`
+			Failover      *xray.FailoverSpec `json:"failover"`
 		}
 		if json.Unmarshal(request.Payload, &limits) != nil || limits.MemoryLimitMB < 0 || limits.MemoryLimitMB > 4096 ||
 			limits.LogLevel != "" && xray.SetLogLevel(limits.LogLevel) != nil {
 			return
 		}
+		failover = limits.Failover
 		if limits.MemoryLimitMB > 0 {
 			xray.SetMemoryLimit(int64(limits.MemoryLimitMB) * 1024 * 1024)
 		}
@@ -124,6 +127,11 @@ func dispatch(raw string) (result response) {
 	result.run = request.Method == libxray.LibXrayMethodRunXrayFromJson
 	if result.run && !xray.GetXrayState() {
 		return response{text: `{"success":false,"error":"connection_failed"}`}
+	}
+	if result.run && failover != nil {
+		// The request started the selector with the core (libXray's invoke). No tunnel worker
+		// watches the network of a core this process runs itself.
+		watchLocalProxyPath()
 	}
 	return
 }
@@ -226,6 +234,7 @@ func serve(input io.Reader, output io.Writer, invoke func(string) response, stop
 	defer ticker.Stop()
 	var gate metricsGate
 	var connections connectionsCursor
+	var failover failoverCursor
 	for {
 		select {
 		case <-closed:
@@ -253,6 +262,9 @@ func serve(input io.Reader, output io.Writer, invoke func(string) response, stop
 					events = append(events, event)
 				}
 			}
+			if event := failoverEvent(&failover); result.run && event != nil {
+				events = append(events, event)
+			}
 			for _, event := range events {
 				go func() { written <- json.NewEncoder(output).Encode(event) }()
 				select {
@@ -268,15 +280,19 @@ func serve(input io.Reader, output io.Writer, invoke func(string) response, stop
 	}
 }
 
+// sessionTick is how often a tunnel session looks for events to send; a test shortens it.
+var sessionTick = time.Second
+
 // A session only accepts tunnel start/stop operations. All other native methods
 // keep their one-shot lifetime, including probes with independent Xray globals.
 // Its elevated owner outlives a tunnel that failed or ended by itself, so the next
 // connect needs no new consent: running reports the owner, up its tunnel.
 func serveVPNSession(requests <-chan string, closed <-chan struct{}, output io.Writer, invoke func(string) response, running, up func() bool, active, streamMetrics bool, logCursor int64) int {
-	ticker := time.NewTicker(time.Second)
+	ticker := time.NewTicker(sessionTick)
 	defer ticker.Stop()
 	var gate metricsGate
 	var connections connectionsCursor
+	var failover failoverCursor
 	write := func(value any) bool {
 		done := make(chan error, 1)
 		go func() { done <- json.NewEncoder(output).Encode(value) }()
@@ -354,6 +370,11 @@ func serveVPNSession(requests <-chan string, closed <-chan struct{}, output io.W
 			}
 			if active && streamMetrics {
 				if event := connectionsEvent(&connections); event != nil && !write(event) {
+					return 1
+				}
+			}
+			if active {
+				if event := failoverEvent(&failover); event != nil && !write(event) {
 					return 1
 				}
 			}

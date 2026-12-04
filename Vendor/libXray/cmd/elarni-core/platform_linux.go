@@ -136,7 +136,7 @@ func platformRequest(method string, payload json.RawMessage) (any, error, bool) 
 		}
 		// The interface names originals of revisions prepared before it read them.
 		return map[string]any{"root": root}, retireAssets(root, request.Keep), true
-	case "runXrayFromJson", "ping", "validateConfig":
+	case "runXrayFromJson", "ping", "validateConfig", "profileHostMappings":
 		var request struct {
 			AssetRevision string `json:"assetRevision"`
 			PacketPath    bool   `json:"packetPath"`

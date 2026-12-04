@@ -1611,6 +1611,78 @@ fn ffi_compile_profile_reports_a_chained_per_app_server_by_its_own_status() {
     assert_eq!(status, ELARNI_STATUS_OK, "{response:?}");
 }
 
+// The apps start the core's failover with what the compile says of it: the balancer, and the
+// members with the place each has in the servers they gave. Without failover the key is absent.
+#[test]
+fn ffi_compile_profile_reports_the_failover_it_compiled() {
+    let handle = FfiHandle::new();
+    let node = crate::profile_tests::node;
+    let compile = |runtime: Value| {
+        let request = json!({"schemaVersion": 1, "operation": "compileProfile", "payload": {
+            "profile": {"outbounds": [node("proxy", "edge.example.com")]},
+            "socksPort": 10890, "packetBackend": "xrayTun", "runtime": runtime}});
+        let (status, response) = handle.request(&serde_json::to_vec(&request).unwrap());
+        assert_eq!(status, ELARNI_STATUS_OK, "{response:?}");
+        response.unwrap()
+    };
+    let response = compile(json!({"failoverServers": [
+        {"outbounds": []}, {"outbounds": [node("backup", "nl.example.com")]}]}));
+    let failover = &response["failover"];
+    assert_eq!(failover["balancer"], "elarni-failover");
+    let members = failover["members"].as_array().unwrap();
+    assert_eq!(members.len(), 2);
+    assert_eq!(members[0], json!({"tag": "proxy"}));
+    assert_eq!(members[1]["server"], 1);
+    let config: Value = serde_json::from_str(response["configUtf8"].as_str().unwrap()).unwrap();
+    assert_eq!(
+        tagged(&config, "outbounds", members[1]["tag"].as_str().unwrap())["settings"]["address"],
+        "nl.example.com"
+    );
+    assert!(compile(json!({})).get("failover").is_none());
+    assert!(
+        compile(json!({"failoverServers": []}))
+            .get("failover")
+            .is_none()
+    );
+    assert!(response.get("failoverLeftOut").is_none());
+    // Servers under rules of their own: each member says where it was in the candidates and the
+    // rule set it runs under, and each candidate that does not stand in says why.
+    let response = compile(
+        json!({"failoverBudget": {"configBytes": 1 << 20, "outbounds": 64},
+        "failoverCandidates": [
+            {"server": node("same", "edge.example.com")},
+            {"server": node("backup", "nl.example.com"), "preferredIp": "ipv4", "sameGeofiles": true,
+                "routes": {"rules": [], "dnsServers": ["192.0.2.53"], "fallbackAction": "proxy"}}]}),
+    );
+    let members = response["failover"]["members"].as_array().unwrap();
+    assert_eq!(members.len(), 2);
+    assert_eq!(members[1]["candidate"], 1);
+    assert_eq!(members[1]["set"], "elarni-rules-1");
+    assert_eq!(
+        response["failoverLeftOut"],
+        json!([{"candidate": 0, "reason": "sameServer"}])
+    );
+    let config: Value = serde_json::from_str(response["configUtf8"].as_str().unwrap()).unwrap();
+    assert_eq!(
+        config["elarniRuleSets"]["sets"][0]["members"],
+        json!([members[1]["tag"]])
+    );
+    assert!(
+        response["endpoints"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|endpoint| endpoint["host"] == "nl.example.com")
+    );
+    let all =
+        compile(json!({"failoverCandidates": [{"server": node("backup", "nl.example.com")}]}));
+    assert_eq!(all["failoverLeftOut"], json!([]));
+    assert_eq!(
+        all["failover"]["members"][1],
+        json!({"tag": all["failover"]["members"][1]["tag"], "candidate": 0})
+    );
+}
+
 // Fragmentation is best effort for a single server too (the Apple apps compile bare outbounds
 // and Hysteria2 links one by one): one that cannot carry fragments connects without them.
 #[test]

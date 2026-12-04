@@ -10,6 +10,8 @@ use crate::compiler::{
 };
 use crate::model::{PacketBackend, PreferredIp, ProfileDnsMode, RouteModel, RuntimeOptions};
 
+pub use crate::rule_sets::FailoverLeftOut;
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct ProfileEndpoint {
@@ -27,6 +29,516 @@ pub struct ProfileEndpoint {
 pub struct CompiledProfile {
     pub config: Vec<u8>,
     pub endpoints: Vec<ProfileEndpoint>,
+    /// Set when servers stand in for the first outbound (RuntimeOptions::failover_servers and
+    /// failover_candidates).
+    pub failover: Option<ProfileFailover>,
+    /// The failover candidates that do not stand in, each with the reason.
+    pub left_out: Vec<FailoverLeftOut>,
+}
+
+/// A server's identity for failover deduplication: its tag-stripped standing outbound plus the
+/// Canonical effective DNS-host view for a physical outbound: captures exact-key entries
+/// (including literal IPs, domain aliases, and blocked answers like `#3` or `[]`) along the
+/// alias chain starting from the outbound's hostnames, plus all pattern-based host keys
+/// (`domain:`, `regexp:`, `keyword:`, `geosite:`, `ext:`, ...) whenever the outbound dials a
+/// hostname. Empty for IP-literal outbounds.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub(crate) struct OutboundDnsView {
+    pub(crate) exact: BTreeMap<String, Vec<Value>>,
+    pub(crate) patterns: BTreeMap<String, Value>,
+}
+
+/// Server identity for failover deduplication: the standing outbound (without tag) paired with
+/// its effective DNS-host resolution view (exact IPs, aliases, blocked answers, and pattern keys).
+pub(crate) type ServerIdentity = (Value, OutboundDnsView);
+
+/// Returns the normalized exact hostname if `key` is a bare domain or `full:` key; returns `None`
+/// for pattern/matcher keys (`domain:`, `regexp:`, `geosite:`, `keyword:`, `dotless:`, `ext:`, ...).
+/// Preserves trailing dots because Xray's `FullMatcherGroup` matches configured keys verbatim
+/// (case-insensitively) without stripping trailing dots.
+pub(crate) fn exact_host_key(key: &str) -> Option<String> {
+    let bare = key.strip_prefix("full:").unwrap_or(key);
+    if bare.contains(':') {
+        return None;
+    }
+    Some(bare.to_ascii_lowercase())
+}
+
+fn normalize_host_entry(entry: &str) -> String {
+    if let Ok(ip) = entry.parse::<std::net::IpAddr>() {
+        ip.to_string()
+    } else {
+        entry.to_ascii_lowercase()
+    }
+}
+
+fn normalize_host_value(value: &Value) -> Value {
+    match value {
+        Value::String(s) => Value::Array(vec![Value::String(normalize_host_entry(s))]),
+        Value::Array(items) => Value::Array(
+            items
+                .iter()
+                .map(|item| match item {
+                    Value::String(s) => Value::String(normalize_host_entry(s)),
+                    other => other.clone(),
+                })
+                .collect(),
+        ),
+        other => other.clone(),
+    }
+}
+
+fn enqueue_alias_targets(value: &Value, queue: &mut Vec<String>) {
+    if let Value::Array(items) = value {
+        for item in items {
+            if let Some(target) = item.as_str()
+                && !target.is_empty()
+                && !target.starts_with('#')
+                && target.parse::<std::net::IpAddr>().is_err()
+            {
+                queue.push(target.to_owned());
+            }
+        }
+    }
+}
+
+/// Computes the effective DNS-host view affecting physical endpoints of outbound `index`.
+pub(crate) fn outbound_dns_view(
+    endpoints: &[ProfileEndpoint],
+    index: usize,
+    dns_hosts: &Value,
+) -> OutboundDnsView {
+    let base = format!("/outbounds/{index}/");
+    let mut queue: Vec<String> = endpoints
+        .iter()
+        .filter(|endpoint| endpoint.physical && endpoint.address_path.starts_with(&base))
+        .map(|endpoint| endpoint.host.trim_end_matches('.').to_ascii_lowercase())
+        .filter(|host| !host.is_empty() && host.parse::<std::net::IpAddr>().is_err())
+        .collect();
+    if queue.is_empty() {
+        return OutboundDnsView::default();
+    }
+    let Some(map) = dns_hosts.as_object() else {
+        return OutboundDnsView::default();
+    };
+    let mut patterns = BTreeMap::new();
+    for (key, value) in map {
+        if exact_host_key(key).is_none() {
+            let normalized = normalize_host_value(value);
+            enqueue_alias_targets(&normalized, &mut queue);
+            // Preserve pattern key casing verbatim (e.g. `regexp:^edge\d` vs `regexp:^edge\D`).
+            patterns.insert(key.clone(), normalized);
+        }
+    }
+    let mut exact = BTreeMap::new();
+    let mut visited = BTreeSet::new();
+    while let Some(name) = queue.pop() {
+        if !visited.insert(name.clone()) {
+            continue;
+        }
+        let mut matched: Vec<Value> = map
+            .iter()
+            .filter(|(key, _)| exact_host_key(key).as_deref() == Some(name.as_str()))
+            .map(|(_, value)| normalize_host_value(value))
+            .collect();
+        if matched.is_empty() {
+            continue;
+        }
+        matched.sort_by_cached_key(Value::to_string);
+        for value in &matched {
+            enqueue_alias_targets(value, &mut queue);
+        }
+        exact.insert(name, matched);
+    }
+    OutboundDnsView { exact, patterns }
+}
+
+/// A tunnel as one profile compiles to, before the servers of other rules join it (rule_sets.rs).
+pub(crate) struct Tunnel {
+    pub(crate) config: Value,
+    pub(crate) failover: Option<ProfileFailover>,
+    /// The tag of its first outbound, and the prefix of the tags that are Elarni's in it.
+    pub(crate) first: String,
+    pub(crate) prefix: String,
+    /// Whether a server can stand in for its first outbound: that is a server, and the
+    /// profile's rules do not choose among its servers.
+    pub(crate) led: bool,
+    /// Its servers as their profiles give them (without tags) together with their effective
+    /// bootstrap addresses: the first outbound's and those of `failover`.
+    pub(crate) servers: Vec<ServerIdentity>,
+    /// What the primary profile says beyond its first server, for fast-path sharing on
+    /// `same_routes` candidates.
+    pub(crate) own_rules: OwnRules,
+    pub(crate) preferred_ip: Option<PreferredIp>,
+}
+
+/// What the core's failover (libXray's failover.go) is started with: the balancer that holds the
+/// server in use, and the servers' outbounds in the order they are tried, the profile's first
+/// outbound first.
+#[derive(Clone, Debug, Serialize)]
+pub struct ProfileFailover {
+    pub balancer: String,
+    pub members: Vec<ProfileFailoverMember>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct ProfileFailoverMember {
+    pub tag: String,
+    /// The server's place in RuntimeOptions::failover_servers, or in failover_candidates; neither
+    /// for the first outbound.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub server: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub candidate: Option<usize>,
+    /// The rule set the tunnel runs under on this server (the config's "elarniRuleSets"); none
+    /// for the tunnel's own rules.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub set: Option<String>,
+}
+
+/// How many servers stand in for the first outbound; the rest of the list is not compiled. Each
+/// is an outbound whose address is resolved before the start.
+pub(crate) const FAILOVER_SERVERS: usize = 8;
+
+/// Whether the profile's own rules choose among its servers: one sends its traffic to a balancer,
+/// or to a server that is not the first outbound. The core's failover moves only what goes to the
+/// first outbound: it would report a backup such a rule's traffic never reaches, and the app,
+/// which leaves a failed server to a core that selects, would stay on it. The app changes the
+/// servers of such a profile itself.
+pub(crate) fn chooses_among_servers(profile: &Value, outbounds: &[Value]) -> bool {
+    let servers: BTreeSet<&str> = outbounds
+        .iter()
+        .skip(1)
+        .filter(|outbound| {
+            outbound["protocol"]
+                .as_str()
+                .is_some_and(is_client_protocol)
+        })
+        .filter_map(|outbound| outbound["tag"].as_str())
+        .collect();
+    profile
+        .pointer("/routing/rules")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .any(|rule| {
+            rule.get("balancerTag")
+                .is_some_and(|tag| !tag.is_null() && tag != "")
+                || rule["outboundTag"]
+                    .as_str()
+                    .is_some_and(|tag| servers.contains(tag))
+        })
+}
+
+/// What a profile says beyond its first server: its DNS, its rules, the outbounds those rules
+/// lead to and the other sections the compile reads. The tunnel that runs is the first
+/// outbound's, so a server stands in for it only when its own profile says the same of these
+/// (`same`): behind that tunnel it would otherwise run under rules that are not its own, and the
+/// app, whose selection follows the core to it, would name a tunnel that the next start changes.
+/// What it says counts as far as the tunnel reads it: two profiles that differ in what the
+/// compile drops are the same tunnel.
+pub(crate) struct OwnRules {
+    /// The sections as the tunnel reads them, without the hosts of its DNS.
+    rules: Value,
+    /// Whether the tunnel takes a profile's own DNS (`reads_profile_dns`).
+    pub(crate) reads_dns: bool,
+    /// The hosts of its DNS: they answer the apps, and they hold its server's address.
+    hosts: serde_json::Map<String, Value>,
+    /// The names its first outbound connects to and the names its hosts lead those through.
+    names: BTreeSet<String>,
+}
+
+impl OwnRules {
+    /// Whether two profiles say the same. Their hosts may differ only in what they say of the two
+    /// servers' own names: a failover server's address is kept for it (`failover_outbound`).
+    pub(crate) fn same(&self, other: &Self) -> bool {
+        let rest = |own: &Self| -> BTreeMap<String, Value> {
+            own.hosts
+                .iter()
+                .filter(|(key, _)| {
+                    let name = host_key(key);
+                    !self.names.contains(&name) && !other.names.contains(&name)
+                })
+                .map(|(key, value)| (key.clone(), value.clone()))
+                .collect()
+        };
+        self.rules == other.rules && rest(self) == rest(other)
+    }
+}
+
+/// The name a hosts key answers by itself, as `profile_endpoints` reads it.
+pub(crate) fn host_key(key: &str) -> String {
+    key.strip_prefix("full:")
+        .unwrap_or(key)
+        .to_ascii_lowercase()
+}
+
+/// Whether the tunnel takes a profile's own DNS, its resolvers and its fake DNS pool: not with
+/// the app's resolvers in force, and not under a routing profile's own DNS, which outranks the
+/// provider's, as in Happ.
+fn reads_profile_dns(runtime: &RuntimeOptions, routes: Option<&RouteModel>) -> bool {
+    runtime.profile_dns_mode == ProfileDnsMode::Inherit
+        && runtime.use_dns_from_json
+        && routes.is_none_or(|routes| routes.dns_policy.is_none())
+}
+
+pub(crate) fn own_rules(profile: &Value, reads_dns: bool) -> OwnRules {
+    let mut rules = serde_json::Map::new();
+    let mut hosts = serde_json::Map::new();
+    for key in [
+        "inbounds",
+        "dns",
+        "routing",
+        "observatory",
+        "burstObservatory",
+        "policy",
+        "stats",
+        "fakeDns",
+        "fakedns",
+    ] {
+        let Some(mut value) = profile.get(key).filter(|value| !value.is_null()).cloned() else {
+            continue;
+        };
+        if key == "dns"
+            && let Some(Value::Object(own)) = value.get_mut("hosts").map(Value::take)
+        {
+            hosts = own;
+            value.as_object_mut().unwrap().remove("hosts");
+        }
+        // The rest of its DNS is the tunnel's only where the compile takes it: with resolvers
+        // of its own left, and not under the app's or a routing profile's.
+        if key == "dns" && value.is_object() {
+            value = without_system_resolver(&value);
+            if !reads_dns
+                || value["servers"]
+                    .as_array()
+                    .is_none_or(|servers| servers.is_empty())
+            {
+                continue;
+            }
+        }
+        if matches!(key, "fakeDns" | "fakedns") && !reads_dns {
+            continue;
+        }
+        // Elarni's listeners replace a profile's own: of those the compile reads the tags, and
+        // only for rules that name a listener.
+        if key == "inbounds" {
+            let named = profile
+                .pointer("/routing/rules")
+                .and_then(Value::as_array)
+                .is_some_and(|rules| rules.iter().any(|rule| rule.get("inboundTag").is_some()));
+            if !named {
+                continue;
+            }
+            let tags: BTreeSet<&str> = value
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|item| item["tag"].as_str())
+                .collect();
+            value = json!(tags);
+        }
+        if value.as_object().is_some_and(serde_json::Map::is_empty)
+            || value.as_array().is_some_and(Vec::is_empty)
+        {
+            continue;
+        }
+        rules.insert(key.to_ascii_lowercase(), value);
+    }
+    let outbounds = profile["outbounds"]
+        .as_array()
+        .map_or(&[][..], Vec::as_slice);
+    // What the rules name, where the profile has something that names outbounds: the other
+    // outbounds as they are, and the first one's tag.
+    if ["routing", "observatory", "burstobservatory"]
+        .iter()
+        .any(|key| rules.contains_key(*key))
+    {
+        if outbounds.len() > 1 {
+            rules.insert("outbounds".into(), json!(outbounds[1..]));
+        }
+        if let Some(tag) = outbounds
+            .first()
+            .and_then(|first| first["tag"].as_str())
+            .filter(|tag| !tag.is_empty())
+        {
+            rules.insert("first".into(), json!(tag));
+        }
+    }
+    let mut names = BTreeSet::new();
+    if !hosts.is_empty()
+        && let Some(first) = outbounds.first()
+    {
+        let mut own = json!({"outbounds": [first]});
+        let read = normalize_legacy_reality_names(&mut own).is_ok()
+            && migrate_removed_keys(&mut own).is_ok();
+        names = led_names(
+            read.then(|| profile_endpoints(&own).ok())
+                .flatten()
+                .into_iter()
+                .flatten()
+                .map(|endpoint| endpoint.host.to_ascii_lowercase())
+                .collect(),
+            &hosts,
+        );
+    }
+    OwnRules {
+        rules: Value::Object(rules),
+        reads_dns,
+        hosts,
+        names,
+    }
+}
+
+/// The names a server connects to (`next`) and the names the hosts lead those through.
+pub(crate) fn led_names(
+    mut next: Vec<String>,
+    hosts: &serde_json::Map<String, Value>,
+) -> BTreeSet<String> {
+    let mut names = BTreeSet::new();
+    while let Some(name) = next.pop() {
+        if name.parse::<std::net::IpAddr>().is_ok()
+            || names.len() >= 64
+            || !names.insert(name.clone())
+        {
+            continue;
+        }
+        // First matching key wins, as `profile_endpoints` reads the hosts.
+        let Some((_, value)) = hosts.iter().find(|(key, _)| host_key(key) == name) else {
+            continue;
+        };
+        match value {
+            Value::String(value) => next.push(value.to_ascii_lowercase()),
+            Value::Array(values) => next.extend(
+                values
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_ascii_lowercase),
+            ),
+            _ => {}
+        }
+    }
+    names
+}
+
+/// A name a failover server connects to and the addresses its profile's own hosts give it.
+pub(crate) type FailoverHost = (String, Vec<String>);
+
+/// A server as a profile: a node's outbound is a profile of one.
+pub(crate) fn server_profile(server: &Value) -> Value {
+    if server.get("outbounds").is_some() {
+        server.clone()
+    } else {
+        json!({"outbounds": [server]})
+    }
+}
+
+/// A profile's first outbound without its tag, taken out of the profile and read as a profile's
+/// own outbounds are. None for what cannot stand in for another server: no client, one that
+/// names no server, or one that dials through another outbound, which is not copied with it.
+pub(crate) fn standing_outbound(profile: &mut Value) -> Option<Value> {
+    let first = profile["outbounds"].get_mut(0)?.take();
+    let mut profile = json!({"outbounds": [first]});
+    normalize_legacy_reality_names(&mut profile).ok()?;
+    migrate_removed_keys(&mut profile).ok()?;
+    let mut outbound = profile["outbounds"][0].take();
+    crate::compiler::strip_vless_reverse(&mut outbound);
+    let object = outbound.as_object_mut()?;
+    object.remove("tag");
+    if !object
+        .get("protocol")
+        .and_then(Value::as_str)
+        .is_some_and(is_client_protocol)
+        || !object.get("settings").is_some_and(Value::is_object)
+        || !outbound_dependencies(&outbound).is_empty()
+    {
+        return None;
+    }
+    Some(outbound)
+}
+
+/// The names of a tunnel's servers that its hosts give addresses, with those addresses: the
+/// endpoints of the outbound at `index`, as `profile_endpoints` read them.
+pub(crate) fn own_hosts(endpoints: &[ProfileEndpoint], index: usize) -> Vec<FailoverHost> {
+    let base = format!("/outbounds/{index}/");
+    endpoints
+        .iter()
+        .filter(|endpoint| {
+            endpoint.address_path.starts_with(&base)
+                && !endpoint.addresses.is_empty()
+                && endpoint.host.parse::<std::net::IpAddr>().is_err()
+        })
+        .map(|endpoint| {
+            (
+                endpoint.host.to_ascii_lowercase(),
+                endpoint.addresses.clone(),
+            )
+        })
+        .collect()
+}
+
+/// The key of the addresses the backups of `RuntimeOptions::failover_servers` have of their own
+/// servers, by the backup's outbound tag: `{tag: {name: [address]}}`. A backup's own hosts may hold
+/// the only address of its server, as the first outbound's do; they stay out of the tunnel's DNS,
+/// where they would answer that name for every app before any move, and a backup of another
+/// subscription would choose where the apps' lookups of, say, a bank lead. `profile_endpoints`
+/// reads them for that backup's endpoints alone, and `prepare_config` takes the key out: the core
+/// never sees it.
+pub(crate) const FAILOVER_HOSTS_KEY: &str = "elarniFailoverHosts";
+
+/// What went to the first outbound goes to a balancer that selects only it; the core's failover
+/// overrides that selection with a server that stands in. A provider's balancer may have the name.
+pub(crate) fn lead_to_balancer(
+    rules: &mut [Value],
+    routing: &mut serde_json::Map<String, Value>,
+    first: &str,
+    prefix: &str,
+) -> Result<String, CompileError> {
+    let balancers = routing.entry("balancers").or_insert_with(|| json!([]));
+    if balancers.is_null() {
+        *balancers = json!([]);
+    }
+    let balancers = balancers.as_array_mut().ok_or(CompileError::InvalidRoute)?;
+    let mut balancer = format!("{prefix}failover");
+    while balancers
+        .iter()
+        .any(|item| item["tag"] == balancer.as_str())
+    {
+        balancer.push('-');
+    }
+    for rule in rules.iter_mut() {
+        if rule["outboundTag"] == first
+            && let Some(rule) = rule.as_object_mut()
+        {
+            rule.remove("outboundTag");
+            rule.insert("balancerTag".into(), json!(balancer));
+        }
+    }
+    balancers.push(json!({"tag": balancer, "selector": [format!("elarni-exact:{first}")]}));
+    Ok(balancer)
+}
+
+/// A failover server's outbound without its tag, read as a profile's own outbounds are: a node's
+/// outbound, or its profile's first one after the user's group choices; and the addresses its
+/// profile's own hosts give the names it connects to. None for what cannot stand in: no client,
+/// one that names no server, one that dials through another outbound, which is not copied
+/// with it, or one whose profile says otherwise than `rules`, the first outbound's `own_rules`.
+fn failover_outbound(server: &Value, rules: &OwnRules) -> Option<(Value, Vec<FailoverHost>)> {
+    let mut profile = server_profile(server);
+    crate::compiler::reject_ambiguous_keys(&profile).ok()?;
+    apply_group_selections(&mut profile).ok()?;
+    if !own_rules(&profile, rules.reads_dns).same(rules) {
+        return None;
+    }
+    let outbound = standing_outbound(&mut profile)?;
+    // Read as the compiled config's endpoints are: a backup they cannot be read of would fail the
+    // compile of the server it stands behind.
+    let endpoints = profile_endpoints(
+        &json!({"outbounds": [outbound], "dns": {"hosts": server.pointer("/dns/hosts")}}),
+    )
+    .ok()?;
+    let hosts = own_hosts(&endpoints, 0);
+    Some((outbound, hosts))
 }
 
 // Xray's "localhost" server asks the system resolver, and its "+local" schemes dial outside
@@ -81,7 +593,7 @@ pub(crate) fn ignored_top_level_key(key: &str) -> bool {
 }
 
 pub fn compile_profile(
-    mut profile: Value,
+    profile: Value,
     routes: Option<&RouteModel>,
     socks_port: u16,
     backend: PacketBackend,
@@ -89,8 +601,82 @@ pub fn compile_profile(
     runtime: &RuntimeOptions,
     preferred_ip: Option<PreferredIp>,
 ) -> Result<CompiledProfile, CompileError> {
+    let (config, failover, left_out) = if runtime.failover_candidates.is_empty() {
+        let tunnel = compile_tunnel(
+            profile,
+            routes,
+            socks_port,
+            backend,
+            mtu,
+            runtime,
+            preferred_ip,
+        )?;
+        (tunnel.config, tunnel.failover, Vec::new())
+    } else {
+        // A candidate's own tunnel is compiled as the tunnel is, by itself: the request its
+        // server would be started with has no servers behind it.
+        let mut own = runtime.clone();
+        let candidates = std::mem::take(&mut own.failover_candidates);
+        let budget = own.failover_budget.take();
+        let tunnel = compile_tunnel(
+            profile,
+            routes,
+            socks_port,
+            backend,
+            mtu,
+            &own,
+            preferred_ip,
+        )?;
+        own.failover_servers.clear();
+        crate::rule_sets::stand_in(
+            tunnel,
+            &candidates,
+            budget,
+            |server, candidate_routes, same_routes, candidate_preferred_ip| {
+                compile_tunnel(
+                    server,
+                    if same_routes {
+                        routes
+                    } else {
+                        candidate_routes
+                    },
+                    socks_port,
+                    backend,
+                    mtu,
+                    &own,
+                    if same_routes && candidate_preferred_ip.is_none() {
+                        preferred_ip
+                    } else {
+                        candidate_preferred_ip
+                    },
+                )
+            },
+        )
+    };
+    let endpoints = profile_endpoints(&config)?;
+    Ok(CompiledProfile {
+        config: serde_json::to_vec(&config).map_err(|_| CompileError::InvalidOutbound)?,
+        endpoints,
+        failover,
+        left_out,
+    })
+}
+
+/// One profile's tunnel, with the servers of `RuntimeOptions::failover_servers` behind its first
+/// outbound; `failover_candidates` are not read here.
+pub(crate) fn compile_tunnel(
+    mut profile: Value,
+    routes: Option<&RouteModel>,
+    socks_port: u16,
+    backend: PacketBackend,
+    mtu: u16,
+    runtime: &RuntimeOptions,
+    preferred_ip: Option<PreferredIp>,
+) -> Result<Tunnel, CompileError> {
     crate::compiler::reject_ambiguous_keys(&profile)?;
     apply_group_selections(&mut profile)?;
+    let inherit_dns_settings = reads_profile_dns(runtime, routes);
+    let profile_own_rules = own_rules(&profile, inherit_dns_settings);
     let root = profile
         .as_object_mut()
         .ok_or(CompileError::InvalidOutbound)?;
@@ -163,6 +749,123 @@ pub fn compile_profile(
         })
         .find(|prefix| tags.iter().all(|tag| !tag.starts_with(prefix)))
         .unwrap();
+    // The servers that stand in for the first outbound join the outbounds here, so each connects
+    // as the first does: the same hello, fragments and mux. They are no provider members: the
+    // provider's selectors and rules do not see them.
+    let mut failover_members = Vec::new();
+    // Each backup's own server names with their addresses, by its tag (`FAILOVER_HOSTS_KEY`).
+    let mut failover_hosts = serde_json::Map::new();
+    let led = outbounds[0]["protocol"]
+        .as_str()
+        .is_some_and(is_client_protocol)
+        && !chooses_among_servers(&profile, &outbounds);
+    let mut known: Vec<ServerIdentity> = Vec::new();
+    // Effective tunnel DNS hosts for server-identity bootstrap resolution: app/routing static hosts
+    // win when the tunnel does not inherit the provider's DNS; provider hosts fill the rest.
+    let tunnel_dns_hosts: serde_json::Map<String, Value> = {
+        let mut hosts = serde_json::Map::new();
+        let provider_servers_present = profile
+            .get("dns")
+            .filter(|value| !value.is_null())
+            .map(without_system_resolver)
+            .is_some_and(|dns| {
+                dns["servers"]
+                    .as_array()
+                    .is_some_and(|servers| !servers.is_empty())
+            });
+        let will_inherit = inherit_dns_settings && provider_servers_present;
+        if !will_inherit && let Some(routes) = routes {
+            for (name, address) in &routes.static_hosts {
+                hosts.insert(name.clone(), json!(address));
+            }
+        }
+        if let Some(provider_hosts) = profile.pointer("/dns/hosts").and_then(Value::as_object) {
+            for (name, address) in provider_hosts {
+                hosts.entry(name.clone()).or_insert_with(|| address.clone());
+            }
+        }
+        hosts
+    };
+    if led {
+        let mut first = outbounds[0].clone();
+        first.as_object_mut().unwrap().remove("tag");
+        let first_endpoints = profile_endpoints(&json!({
+            "outbounds": [&outbounds[0]],
+            "dns": {"hosts": &tunnel_dns_hosts},
+        }))
+        .unwrap_or_default();
+        known.push((
+            first,
+            outbound_dns_view(
+                &first_endpoints,
+                0,
+                &Value::Object(tunnel_dns_hosts.clone()),
+            ),
+        ));
+        for (index, server) in runtime.failover_servers.iter().enumerate() {
+            if failover_members.len() == FAILOVER_SERVERS {
+                break;
+            }
+            let Some((mut outbound, hosts)) = failover_outbound(&server.0, &profile_own_rules)
+            else {
+                continue;
+            };
+            // Effective bootstrap addresses for this backup as `profile_endpoints` resolves it
+            // (tunnel hosts first, then the backup's own hosts for names the tunnel does not give).
+            let mut merged = tunnel_dns_hosts.clone();
+            for (name, addresses) in &hosts {
+                if !merged.keys().any(|key| host_key(key) == *name) {
+                    merged.insert(name.clone(), json!(addresses));
+                }
+            }
+            let merged_value = Value::Object(merged);
+            let backup_endpoints = profile_endpoints(&json!({
+                "outbounds": [&outbound],
+                "dns": {"hosts": &merged_value},
+            }))
+            .unwrap_or_default();
+            let identity = (
+                outbound.clone(),
+                outbound_dns_view(&backup_endpoints, 0, &merged_value),
+            );
+            if known.contains(&identity) {
+                continue;
+            }
+            // Named after its settings without their secrets, as a per-app server is: the running
+            // tunnel takes a routing change only while every outbound keeps its tag and settings.
+            let named = format!(
+                "{prefix}failover-{:016x}",
+                crate::compiler::fnv1a_64(
+                    crate::compiler::per_app_name_settings(&outbound)
+                        .to_string()
+                        .as_bytes()
+                )
+            );
+            let tag = std::iter::once(named.clone())
+                .chain((1..).map(|suffix| format!("{named}-{suffix}")))
+                .find(|tag| {
+                    failover_members
+                        .iter()
+                        .all(|member: &ProfileFailoverMember| &member.tag != tag)
+                })
+                .unwrap();
+            known.push(identity);
+            if !hosts.is_empty() {
+                let hosts = hosts
+                    .into_iter()
+                    .map(|(name, addresses)| (name, json!(addresses)));
+                failover_hosts.insert(tag.clone(), Value::Object(hosts.collect()));
+            }
+            outbound["tag"] = json!(tag);
+            outbounds.push(outbound);
+            failover_members.push(ProfileFailoverMember {
+                tag,
+                server: Some(index),
+                candidate: None,
+                set: None,
+            });
+        }
+    }
     let mut outbound_runtime = runtime.clone();
     outbound_runtime.preferred_ip = preferred_ip.unwrap_or(PreferredIp::Automatic);
     for outbound in outbounds.iter_mut() {
@@ -216,11 +919,6 @@ pub fn compile_profile(
         .filter(|value| !value.is_null())
         .map(without_system_resolver);
     let provider_dns = provider_dns.as_ref();
-    let inherit_mode =
-        runtime.profile_dns_mode == ProfileDnsMode::Inherit && runtime.use_dns_from_json;
-    // An enabled routing profile's DNS outranks the provider's, as in Happ.
-    let routing_dns = inherit_mode && routes.is_some_and(|routes| routes.dns_policy.is_some());
-    let inherit_dns_settings = inherit_mode && !routing_dns;
     // With no server left, Xray falls back to the system resolver too.
     let inherit_dns = inherit_dns_settings
         && provider_dns.is_some_and(|dns| {
@@ -418,7 +1116,26 @@ pub fn compile_profile(
     rules.extend(provider_rules);
     // An explicit rule preserves Xray's original first-outbound fallback even
     // after generated helpers are appended, including after loopback re-entry.
-    rules.push(fallback_rule(first_tag));
+    rules.push(fallback_rule(first_tag.clone()));
+    let failover = if failover_members.is_empty() {
+        None
+    } else {
+        let first = first_tag.as_str().unwrap().to_owned();
+        let balancer = lead_to_balancer(&mut rules, routing_object, &first, &prefix)?;
+        failover_members.insert(
+            0,
+            ProfileFailoverMember {
+                tag: first,
+                server: None,
+                candidate: None,
+                set: None,
+            },
+        );
+        Some(ProfileFailover {
+            balancer,
+            members: failover_members,
+        })
+    };
     routing_object.insert("rules".into(), json!(rules));
 
     for helper in owned["outbounds"].as_array().unwrap().iter().skip(1) {
@@ -437,6 +1154,14 @@ pub fn compile_profile(
             return Err(CompileError::InvalidDns);
         }
         owned["dns"] = dns.clone();
+        // A provider DNS without a tag takes the tag of Elarni's compiled DNS client: the two
+        // then forward their lookups alike, so a server under either stands in for one under
+        // the other without a restart. No rule of an inheriting tunnel names that tag. A
+        // provider's own tag stays, as its rules may name it.
+        if nonempty_tag(dns.get("tag")).is_none() {
+            owned["dns"]["tag"] = json!("elarni-dns-client");
+        }
+        let dns_tag = owned["dns"]["tag"].clone();
         // Lookups other than A and AAAA follow the inherited resolvers too.
         let (forwarder, forward) = (format!("{prefix}dns"), format!("{prefix}dns-forward"));
         for outbound in owned["outbounds"].as_array_mut().unwrap() {
@@ -446,11 +1171,7 @@ pub fn compile_profile(
                     owned_runtime.preferred_ip,
                 );
             } else if outbound["tag"] == forward.as_str() {
-                outbound["settings"]["inboundTag"] = dns
-                    .get("tag")
-                    .filter(|tag| tag.is_string())
-                    .cloned()
-                    .unwrap_or(json!(""));
+                outbound["settings"]["inboundTag"] = dns_tag.clone();
             }
         }
     } else if let Some(dns) = provider_dns {
@@ -471,6 +1192,9 @@ pub fn compile_profile(
                     .or_insert_with(|| address.clone());
             }
         }
+    }
+    if !failover_hosts.is_empty() {
+        owned[FAILOVER_HOSTS_KEY] = Value::Object(failover_hosts);
     }
     for section in [
         "observatory",
@@ -539,7 +1263,29 @@ pub fn compile_profile(
             );
         }
     }
-    // Xray picks FakeDNS by name as Go's EqualFold matches it, so "FakeDNS" counts too.
+    if uses_fake_dns(&owned["dns"]) {
+        for inbound in owned["inbounds"].as_array_mut().unwrap() {
+            inbound["sniffing"] = fake_dns_sniffing();
+        }
+    }
+    crate::compiler::close_with_app(&mut owned);
+    crate::compiler::apply_per_app_routing(&mut owned, runtime, &prefix)?;
+    crate::compiler::block_tun_own_subnets(&mut owned, &format!("{prefix}block"), backend);
+    Ok(Tunnel {
+        config: owned,
+        failover,
+        first: first_tag.as_str().unwrap().to_owned(),
+        prefix,
+        led,
+        servers: known,
+        own_rules: profile_own_rules,
+        preferred_ip,
+    })
+}
+
+/// Whether a DNS section has the FakeDNS server. Xray picks it by name as Go's EqualFold
+/// matches it, so "FakeDNS" counts too.
+pub(crate) fn uses_fake_dns(dns: &Value) -> bool {
     let fake_dns = |name: Option<&str>| {
         name.is_some_and(|name| {
             name.chars()
@@ -548,22 +1294,10 @@ pub fn compile_profile(
                 .eq("fakedns".chars())
         })
     };
-    if owned["dns"]["servers"].as_array().is_some_and(|servers| {
+    dns["servers"].as_array().is_some_and(|servers| {
         servers
             .iter()
             .any(|server| fake_dns(server.as_str()) || fake_dns(server["address"].as_str()))
-    }) {
-        for inbound in owned["inbounds"].as_array_mut().unwrap() {
-            inbound["sniffing"] = fake_dns_sniffing();
-        }
-    }
-    crate::compiler::close_with_app(&mut owned);
-    crate::compiler::apply_per_app_routing(&mut owned, runtime, &prefix)?;
-    crate::compiler::block_tun_own_subnets(&mut owned, &format!("{prefix}block"), backend);
-    let endpoints = profile_endpoints(&owned)?;
-    Ok(CompiledProfile {
-        config: serde_json::to_vec(&owned).map_err(|_| CompileError::InvalidOutbound)?,
-        endpoints,
     })
 }
 
@@ -575,7 +1309,7 @@ pub(crate) fn fake_dns_sniffing() -> Value {
 
 // Clash select groups remain user choices. Resolve aliases against an immutable
 // copy so choosing a nested group cannot overwrite another group's source.
-fn apply_group_selections(profile: &mut Value) -> Result<(), CompileError> {
+pub(crate) fn apply_group_selections(profile: &mut Value) -> Result<(), CompileError> {
     let Some(groups) = profile
         .as_object_mut()
         .ok_or(CompileError::InvalidOutbound)?
@@ -826,7 +1560,7 @@ fn nonempty_tag(value: Option<&Value>) -> Option<&str> {
     value.and_then(Value::as_str).filter(|tag| !tag.is_empty())
 }
 
-fn outbound_dependencies(outbound: &Value) -> Vec<&str> {
+pub(crate) fn outbound_dependencies(outbound: &Value) -> Vec<&str> {
     let mut result = Vec::new();
     if let Some(tag) = nonempty_tag(outbound.pointer("/streamSettings/sockopt/dialerProxy")) {
         result.push(tag);
@@ -869,9 +1603,11 @@ fn is_physical_dependency(
             .all(|tag| is_physical_dependency(Some(tag), outbounds, visited))
 }
 
-pub fn profile_endpoints(config: &Value) -> Result<Vec<ProfileEndpoint>, CompileError> {
+pub fn profile_endpoints<'a>(config: &'a Value) -> Result<Vec<ProfileEndpoint>, CompileError> {
     // The migration rewrites outbounds only, so the routing rules are not copied.
     let dns_hosts = &config["dns"]["hosts"];
+    let rule_sets = &config[crate::rule_sets::RULE_SETS_KEY]["sets"];
+    let failover_hosts = &config[FAILOVER_HOSTS_KEY];
     let mut migrated = json!({"outbounds": config["outbounds"]});
     migrate_removed_keys(&mut migrated)?;
     let config = &migrated;
@@ -1023,18 +1759,37 @@ pub fn profile_endpoints(config: &Value) -> Result<Vec<ProfileEndpoint>, Compile
         }
     }
     // First matching key wins, as in a linear search; built once for all endpoints.
-    let mut hosts = BTreeMap::new();
-    for (key, value) in dns_hosts.as_object().into_iter().flatten() {
+    let by_name = |dns_hosts: &'a Value| {
+        let mut hosts = BTreeMap::new();
+        for (key, value) in dns_hosts.as_object().into_iter().flatten() {
+            hosts.entry(host_key(key)).or_insert(value);
+        }
         hosts
-            .entry(
-                key.strip_prefix("full:")
-                    .unwrap_or(key)
-                    .to_ascii_lowercase(),
-            )
-            .or_insert(value);
-    }
+    };
+    let hosts = by_name(dns_hosts);
+    // A server that stands in under a rule set of its own is resolved as its own tunnel would
+    // resolve it: by the hosts of that rule set's DNS, not the tunnel's.
+    let set_hosts: Vec<(&Value, BTreeMap<String, &Value>)> = rule_sets
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|set| (&set["members"], by_name(&set["dns"]["hosts"])))
+        .collect();
+    // A backup of the tunnel's own rules is resolved by the tunnel's hosts, and by its own for
+    // its server's names those do not give (`FAILOVER_HOSTS_KEY`).
+    let failover_hosts: BTreeMap<&str, BTreeMap<String, &Value>> = failover_hosts
+        .as_object()
+        .into_iter()
+        .flatten()
+        .map(|(tag, own)| {
+            let mut joined = hosts.clone();
+            for (name, addresses) in by_name(own) {
+                joined.entry(name).or_insert(addresses);
+            }
+            (tag.as_str(), joined)
+        })
+        .collect();
     for endpoint in &mut endpoints {
-        endpoint.addresses = bootstrap_addresses(&hosts, &endpoint.host, &mut BTreeSet::new());
         let index = endpoint
             .address_path
             .split('/')
@@ -1042,6 +1797,21 @@ pub fn profile_endpoints(config: &Value) -> Result<Vec<ProfileEndpoint>, Compile
             .and_then(|value| value.parse::<usize>().ok())
             .ok_or(CompileError::InvalidOutbound)?;
         let outbound = &outbounds[index];
+        let hosts = set_hosts
+            .iter()
+            .find(|(members, _)| {
+                members
+                    .as_array()
+                    .is_some_and(|members| members.contains(&outbound["tag"]))
+            })
+            .map(|(_, hosts)| hosts)
+            .or_else(|| {
+                outbound["tag"]
+                    .as_str()
+                    .and_then(|tag| failover_hosts.get(tag))
+            })
+            .unwrap_or(&hosts);
+        endpoint.addresses = bootstrap_addresses(hosts, &endpoint.host, &mut BTreeSet::new());
         let stream = endpoint
             .stream_path
             .as_ref()
@@ -1498,8 +2268,8 @@ pub fn prepare_config(
             return Err(CompileError::InvalidOutbound);
         }
     }
-    if pin {
-        pin_config(config, resolved)
+    let mut config = if pin {
+        pin_config(config, resolved)?
     } else {
         let static_hosts = endpoints
             .iter()
@@ -1507,8 +2277,13 @@ pub fn prepare_config(
             .map(|endpoint| endpoint.host.clone())
             .chain(pin_hosts.iter().cloned())
             .collect();
-        pin_selected_config(config, resolved, Some(&static_hosts))
+        pin_selected_config(config, resolved, Some(&static_hosts))?
+    };
+    // The backups' own addresses were read with the endpoints; the core is not handed them.
+    if let Some(root) = config.as_object_mut() {
+        root.remove(FAILOVER_HOSTS_KEY);
     }
+    Ok(config)
 }
 
 fn append_endpoint(

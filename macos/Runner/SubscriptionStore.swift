@@ -912,6 +912,22 @@ final class SubscriptionStore {
     persistedPacingKeys(nodeID: nodeID) ?? probeKeys(outbound: outbound)
   }
 
+  /// The servers of `allowed`, in that order, that the core of `nodeID`'s tunnel can hold behind it, each as its own
+  /// tunnel: the others of the same kind of configuration, with their subscription, whose routing profile gives a
+  /// server its rules, and the IP preference of their own.
+  func backups(for nodeID: String, among allowed: [String]) -> [(ref: String, subscriptionID: String, ipPreference: String?)] {
+    var nodes: [String: (node: SubscriptionNode, subscription: String)] = [:]
+    for record in catalog.subscriptions {
+      for node in record.nodes { nodes[node.id] = (node, record.id) }
+    }
+    guard let own = nodes[nodeID]?.node, own.format == "xrayProfile" else { return [] }
+    var seen: Set<String> = [own.outboundRef]
+    return allowed.compactMap { id in
+      guard let entry = nodes[id], entry.node.format == "xrayProfile", seen.insert(entry.node.outboundRef).inserted else { return nil }
+      return (entry.node.outboundRef, entry.subscription, entry.node.ipPreference)
+    }
+  }
+
   func beginSelectionPublication() throws {
     guard transaction == nil, !publicationRecoveryRequired, !runtimeReconciliationRequired else {
       throw SubscriptionError.invalidState

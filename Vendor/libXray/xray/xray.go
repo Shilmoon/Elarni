@@ -85,9 +85,15 @@ func GetRuntimeMetrics() (RuntimeMetrics, error) {
 	return result, nil
 }
 
-func StartXrayFromJSON(configJSON string) (_ *core.Instance, startErr error) {
+func StartXrayFromJSON(configJSON string) (*core.Instance, error) {
+	server, _, err := startCore(configJSON)
+	return server, err
+}
+
+// startCore starts a core, with the rule sets its configuration holds for its backup servers.
+func startCore(configJSON string) (_ *core.Instance, _ *ruleSets, startErr error) {
 	if err := share.ValidateClientFileAccess([]byte(configJSON)); err != nil {
-		return nil, fmt.Errorf("xray_config_invalid: %w", err)
+		return nil, nil, fmt.Errorf("xray_config_invalid: %w", err)
 	}
 	if flightrecorder.Enabled() {
 		started := time.Now()
@@ -96,19 +102,34 @@ func StartXrayFromJSON(configJSON string) (_ *core.Instance, startErr error) {
 			flightrecorder.Record(flightrecorder.Event{Name: "core_start_done", Code: probe.Code(startErr), Values: map[string]int64{"elapsed_ms": time.Since(started).Milliseconds()}})
 		}()
 	}
-	config, err := core.LoadConfig("json", bytes.NewReader([]byte(configJSON)))
-	if err != nil {
-		return nil, fmt.Errorf("xray_config_invalid: %w", err)
-	}
-	server, err := core.New(config)
-	if err != nil {
-		return nil, fmt.Errorf("xray_initialization_failed: %w", err)
+	var (
+		server *core.Instance
+		sets   *ruleSets
+	)
+	if err := WithAssetScope(nil, func() error {
+		config, err := core.LoadConfig("json", bytes.NewReader([]byte(configJSON)))
+		if err != nil {
+			return fmt.Errorf("xray_config_invalid: %w", err)
+		}
+		section, err := readRuleSets(configJSON)
+		if err != nil {
+			return fmt.Errorf("xray_config_invalid: %w", err)
+		}
+		server, err = core.New(config)
+		if err != nil {
+			return fmt.Errorf("xray_initialization_failed: %w", err)
+		}
+		// Before the listeners serve: the first connection is routed by the server the core starts on.
+		sets = installRuleSets(server, configJSON, section)
+		return nil
+	}); err != nil {
+		return nil, nil, err
 	}
 	if err := server.Start(); err != nil {
 		_ = server.Close()
-		return nil, fmt.Errorf("xray_start_failed: %w", err)
+		return nil, nil, fmt.Errorf("xray_start_failed: %w", err)
 	}
-	return server, nil
+	return server, sets, nil
 }
 
 // Run Xray instance with JSON configuration string.
@@ -121,11 +142,11 @@ func RunXrayFromJSON(configJSON string) (err error) {
 	}
 
 	memory.InitForceFree()
-	server, err := StartXrayFromJSON(configJSON)
+	server, sets, err := startCore(configJSON)
 	if err != nil {
 		return
 	}
-	coreServer = server
+	coreServer, coreRuleSets = server, sets
 	runningConfig = configJSON
 	tunnelRules, tunnelRest = perAppGate(configJSON)
 	keptOpened = nil
@@ -147,8 +168,17 @@ func StopXray() error {
 	coreServerMu.Lock()
 	defer coreServerMu.Unlock()
 	if coreServer != nil {
+		// The selector's loop takes no lock of this file, so it is waited for here.
+		selector := coreFailover
+		coreFailover = nil
+		selector.stop()
 		err := coreServer.Close()
-		coreServer, tunnelRules, keptOpened, runningConfig = nil, nil, nil, ""
+		// What the core held is given back now: a change of server that is a restart builds the next
+		// core in this process, and on the iPhone the two together were the peak of the change. The
+		// system dialer held the core until the next one started.
+		coreServer.ForgetSystemDialer()
+		coreServer, coreRuleSets, tunnelRules, keptOpened, runningConfig, replacedGate = nil, nil, nil, nil, "", nil
+		debug.FreeOSMemory()
 		if err != nil {
 			return err
 		}

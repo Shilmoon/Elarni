@@ -1,0 +1,1521 @@
+package xray
+
+import (
+	"bufio"
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/xtls/libxray/nodep"
+	"github.com/xtls/xray-core/app/dispatcher"
+	appdns "github.com/xtls/xray-core/app/dns"
+	proxyman "github.com/xtls/xray-core/app/proxyman/outbound"
+	"github.com/xtls/xray-core/app/router"
+	"github.com/xtls/xray-core/common/buf"
+	xnet "github.com/xtls/xray-core/common/net"
+	"github.com/xtls/xray-core/core"
+	featuredns "github.com/xtls/xray-core/features/dns"
+	"github.com/xtls/xray-core/features/outbound"
+	"github.com/xtls/xray-core/features/routing"
+	"github.com/xtls/xray-core/infra/conf"
+	proxydns "github.com/xtls/xray-core/proxy/dns"
+	"github.com/xtls/xray-core/transport"
+	"github.com/xtls/xray-core/transport/internet"
+	"github.com/xtls/xray-core/transport/pipe"
+	"golang.org/x/net/proxy"
+)
+
+// failoverServer stands for a server and the internet behind it: the outbound that names it sends
+// every connection here. A connection that begins with "HOLD" stays open and echoes each line
+// but "nop", which it takes without an answer, as an upload is taken, and "big", which it answers
+// with a long line; any other is one HTTP request, answered with the server's name, or at "/big"
+// with a body a transfer check passes on, or at "/drop" with the end of the connection. A
+// connection that begins with a TLS hello is taken and never answered.
+type failoverServer struct {
+	name    string
+	address string
+	// silent: it takes connections and sends nothing, on the open ones too.
+	silent atomic.Bool
+	// frozen is how many bytes a connection gets before nothing more comes on it, as on a path
+	// that lets the first packets of each connection through and drops the rest; 0 for no limit.
+	frozen atomic.Int64
+	// slow is how long "/slow" waits before its answer.
+	slow time.Duration
+	// unavailable: "/big" is answered with a 503, which says nothing about a transfer.
+	unavailable atomic.Bool
+
+	// accepted counts the connections it took, and left those of them that began with a TLS hello
+	// and were closed from the other end.
+	accepted atomic.Int64
+	left     atomic.Int64
+
+	mu       sync.Mutex
+	listener net.Listener
+	open     []net.Conn
+	// When each connection came.
+	arrivals []time.Time
+}
+
+func (s *failoverServer) arrived() []time.Time {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return append([]time.Time(nil), s.arrivals...)
+}
+
+func newFailoverServer(t *testing.T, name string) *failoverServer {
+	t.Helper()
+	server := &failoverServer{name: name}
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	server.address = listener.Addr().String()
+	server.serve(listener)
+	t.Cleanup(server.stop)
+	return server
+}
+
+func (s *failoverServer) serve(listener net.Listener) {
+	s.mu.Lock()
+	s.listener = listener
+	s.mu.Unlock()
+	go func() {
+		for {
+			connection, err := listener.Accept()
+			if err != nil {
+				return
+			}
+			s.accepted.Add(1)
+			s.mu.Lock()
+			s.arrivals = append(s.arrivals, time.Now())
+			s.open = append(s.open, connection)
+			s.mu.Unlock()
+			go s.answer(connection)
+		}
+	}()
+}
+
+// refuse closes the listener: a new connection is refused, the open ones stay.
+func (s *failoverServer) refuse() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	_ = s.listener.Close()
+}
+
+// accept listens again at the same address.
+func (s *failoverServer) accept(t *testing.T) {
+	t.Helper()
+	listener, err := net.Listen("tcp", s.address)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.serve(listener)
+}
+
+func (s *failoverServer) stop() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	_ = s.listener.Close()
+	for _, connection := range s.open {
+		_ = connection.Close()
+	}
+}
+
+// failoverBody is the size of "/big": above what the tests' transfer checks pass on.
+const failoverBody = 32000
+
+func (s *failoverServer) answer(connection net.Conn) {
+	// send writes what the connection may still get and reports whether that was all of it.
+	sent := int64(0)
+	send := func(data string) bool {
+		if s.silent.Load() {
+			return false
+		}
+		whole := true
+		if limit := s.frozen.Load(); limit > 0 && sent+int64(len(data)) > limit {
+			data, whole = data[:max(limit-sent, 0)], false
+		}
+		sent += int64(len(data))
+		_, _ = connection.Write([]byte(data))
+		return whole
+	}
+	reader := bufio.NewReader(connection)
+	first, err := reader.Peek(4)
+	if err != nil {
+		return
+	}
+	if first[0] == 0x16 {
+		_, _ = io.Copy(io.Discard, reader)
+		s.left.Add(1)
+		return
+	}
+	if string(first) == "HOLD" {
+		_, _ = reader.ReadString('\n')
+		if !send("ready " + s.name + "\n") {
+			return
+		}
+		for {
+			line, err := reader.ReadString('\n')
+			if err != nil {
+				return
+			}
+			switch line {
+			case "nop\n":
+			case "big\n":
+				send(strings.Repeat("x", 1000) + "\n")
+			default:
+				send(line)
+			}
+		}
+	}
+	request, err := http.ReadRequest(reader)
+	if err != nil {
+		return
+	}
+	if request.URL.Path == "/slow" {
+		time.Sleep(s.slow)
+	}
+	if request.URL.Path == "/drop" {
+		_ = connection.Close()
+		return
+	}
+	body := s.name
+	if request.URL.Path == "/big" {
+		if s.unavailable.Load() {
+			send("HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+			_ = connection.Close()
+			return
+		}
+		body = strings.Repeat("x", failoverBody)
+	}
+	// A connection that did not get all of its answer stays open, and silent.
+	if send(fmt.Sprintf("HTTP/1.1 200 OK\r\nContent-Length: %d\r\nConnection: close\r\n\r\n%s", len(body), body)) {
+		_ = connection.Close()
+	}
+}
+
+// failoverCore is a running core whose SOCKS listener sends "direct.test" to its own outbound,
+// "looped.test" through a loopback outbound back to the router, as the app's routing profiles do,
+// and everything else to the failover balancer, whose first member is the server a.
+type failoverCore struct {
+	t          *testing.T
+	port       int
+	a, b, side *failoverServer
+}
+
+func (c *failoverCore) config(extraRule string) string {
+	outbound := func(tag string, server *failoverServer) any {
+		return map[string]any{"tag": tag, "protocol": "freedom", "settings": map[string]any{"redirect": server.address}}
+	}
+	rules := []any{
+		map[string]any{"type": "field", "inboundTag": []string{"in"}, "domain": []string{"full:direct.test"}, "outboundTag": "direct"},
+		map[string]any{"type": "field", "inboundTag": []string{"in"}, "domain": []string{"full:looped.test"}, "outboundTag": "elarni-proxy"},
+	}
+	if extraRule != "" {
+		rules = append(rules, map[string]any{"type": "field", "inboundTag": []string{"in"}, "domain": []string{"full:" + extraRule},
+			"outboundTag": "direct", "ruleTag": "elarni-per-app-listed-0"})
+	}
+	rules = append(rules, map[string]any{"type": "field", "network": "tcp,udp", "balancerTag": "elarni-failover"})
+	raw, err := json.Marshal(map[string]any{
+		"log": map[string]any{"loglevel": "none"},
+		// As the app's configurations have it: a connection ends with its app.
+		"policy": map[string]any{"levels": map[string]any{"0": map[string]any{"downlinkOnly": 0}}},
+		"inbounds": []any{map[string]any{"tag": "in", "listen": "127.0.0.1", "port": c.port, "protocol": "socks",
+			"settings": map[string]any{"auth": "noauth"}}},
+		"outbounds": []any{outbound("a", c.a), outbound("b", c.b), outbound("direct", c.side),
+			map[string]any{"tag": "elarni-proxy", "protocol": "loopback", "settings": map[string]any{"inboundTag": "elarni-provider"}}},
+		"routing": map[string]any{"domainStrategy": "AsIs", "rules": rules,
+			"balancers": []any{map[string]any{"tag": "elarni-failover", "selector": []string{"elarni-exact:a"}}}},
+	})
+	if err != nil {
+		c.t.Fatal(err)
+	}
+	return string(raw)
+}
+
+// testFailoverTimings are the selector's timings for a test: the production ones are seconds.
+// idle and the scheduled transfer checks are far off unless the test is about them.
+func testFailoverTimings() failoverTimings {
+	return failoverTimings{
+		tick:            10 * time.Millisecond,
+		stall:           300 * time.Millisecond,
+		probe:           300 * time.Millisecond,
+		hedge:           100 * time.Millisecond,
+		idle:            time.Hour,
+		gap:             50 * time.Millisecond,
+		cooldown:        400 * time.Millisecond,
+		revisit:         time.Hour,
+		lookupWait:      50 * time.Millisecond,
+		lookupHold:      time.Second,
+		retries:         []time.Duration{50 * time.Millisecond, 100 * time.Millisecond},
+		transferDelay:   time.Hour,
+		transferEvery:   time.Hour,
+		transferRecheck: 50 * time.Millisecond,
+		suspect:         200 * time.Millisecond,
+		transfer:        nodep.TransferLimits{Total: time.Second, Idle: 150 * time.Millisecond, Pass: failoverBody / 2},
+	}
+}
+
+// newFailoverCore starts the core and its servers; start then starts the selector.
+func newFailoverCore(t *testing.T) *failoverCore {
+	t.Helper()
+	c := &failoverCore{t: t, port: freePort(t), a: newFailoverServer(t, "a"), b: newFailoverServer(t, "b"), side: newFailoverServer(t, "side")}
+	if err := RunXrayFromJSON(c.config("")); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = StopXray() })
+	return c
+}
+
+// start starts the selector, with transfer checks when transfers is set. It probes with pages,
+// or with one page when none is named.
+func (c *failoverCore) start(timings failoverTimings, transfers bool, pages ...string) {
+	c.t.Helper()
+	spec := FailoverSpec{Balancer: "elarni-failover", Members: []string{"a", "b"}, Targets: []FailoverTarget{{URL: "http://probe.test/"}}}
+	if len(pages) != 0 {
+		spec.Targets = nil
+		for _, page := range pages {
+			spec.Targets = append(spec.Targets, FailoverTarget{URL: page})
+		}
+	}
+	if transfers {
+		spec.Transfers = []FailoverTarget{{URL: "http://probe.test/big"}}
+	}
+	if err := startFailover(spec, timings); err != nil {
+		c.t.Fatal(err)
+	}
+}
+
+func startFailoverCore(t *testing.T, timings failoverTimings) *failoverCore {
+	t.Helper()
+	c := newFailoverCore(t)
+	c.start(timings, false)
+	return c
+}
+
+func (c *failoverCore) dial(host string) (net.Conn, error) {
+	dialer, err := proxy.SOCKS5("tcp", fmt.Sprintf("127.0.0.1:%d", c.port), nil, &net.Dialer{Timeout: 5 * time.Second})
+	if err != nil {
+		c.t.Fatal(err)
+	}
+	return dialer.Dial("tcp", host+":80")
+}
+
+// fetch is the name of the server that answered a request for host, or the error's text.
+func (c *failoverCore) fetch(host, path string, timeout time.Duration) string {
+	connection, err := c.dial(host)
+	if err != nil {
+		return "dial: " + err.Error()
+	}
+	defer connection.Close()
+	_ = connection.SetDeadline(time.Now().Add(timeout))
+	if _, err := fmt.Fprintf(connection, "GET %s HTTP/1.1\r\nHost: %s\r\n\r\n", path, host); err != nil {
+		return "write: " + err.Error()
+	}
+	response, err := http.ReadResponse(bufio.NewReader(connection), nil)
+	if err != nil {
+		return "read: " + err.Error()
+	}
+	defer response.Body.Close()
+	body, _ := io.ReadAll(response.Body)
+	return string(body)
+}
+
+// held is a connection that stays open through the core and echoes lines.
+type held struct {
+	t          *testing.T
+	connection net.Conn
+	reader     *bufio.Reader
+	server     string
+}
+
+func (c *failoverCore) hold(host string) *held {
+	c.t.Helper()
+	connection, err := c.dial(host)
+	if err != nil {
+		c.t.Fatal(err)
+	}
+	c.t.Cleanup(func() { _ = connection.Close() })
+	h := &held{t: c.t, connection: connection, reader: bufio.NewReader(connection)}
+	_ = connection.SetDeadline(time.Now().Add(5 * time.Second))
+	if _, err := connection.Write([]byte("HOLD\n")); err != nil {
+		c.t.Fatal(err)
+	}
+	line, err := h.reader.ReadString('\n')
+	if err != nil {
+		c.t.Fatalf("held connection to %s: %v", host, err)
+	}
+	h.server = strings.TrimSpace(strings.TrimPrefix(line, "ready "))
+	return h
+}
+
+// echoes reports whether the connection still carries data both ways.
+func (h *held) echoes() bool {
+	_ = h.connection.SetDeadline(time.Now().Add(5 * time.Second))
+	if _, err := h.connection.Write([]byte("ping\n")); err != nil {
+		return false
+	}
+	line, err := h.reader.ReadString('\n')
+	return err == nil && line == "ping\n"
+}
+
+// uploads sends lines the server takes without an answer, until stop is closed.
+func (h *held) uploads(stop <-chan struct{}) {
+	for {
+		select {
+		case <-stop:
+			return
+		case <-time.After(10 * time.Millisecond):
+			_ = h.connection.SetDeadline(time.Now().Add(5 * time.Second))
+			if _, err := h.connection.Write([]byte("nop\n")); err != nil {
+				return
+			}
+		}
+	}
+}
+
+// ended waits for the core to end the connection, long before the deadline of the read would.
+func (h *held) ended() {
+	h.t.Helper()
+	_ = h.connection.SetDeadline(time.Now().Add(10 * time.Second))
+	started := time.Now()
+	if _, err := h.reader.ReadString('\n'); err == nil {
+		h.t.Fatal("the held connection got data instead of its end")
+	} else if time.Since(started) > 8*time.Second {
+		h.t.Fatalf("the held connection was not ended: %v", err)
+	}
+}
+
+func waitFailover(t *testing.T, what string, reached func(FailoverStatus) bool) FailoverStatus {
+	t.Helper()
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		status, running := ReadFailover()
+		if running && reached(status) {
+			return status
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("%s: failover is %+v", what, status)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+}
+
+func runningCore() any {
+	coreServerMu.Lock()
+	defer coreServerMu.Unlock()
+	return coreServer
+}
+
+// A server that stops answering is left for the next one that answers, by the traffic that waits
+// for it: the core, its listener and the connections that go elsewhere stay as they are, the
+// connections that waited for the silent server end, and new ones go through the next server.
+func TestFailoverLeavesAServerThatStoppedAnswering(t *testing.T) {
+	c := startFailoverCore(t, testFailoverTimings())
+	core := runningCore()
+	if answer := c.fetch("site.test", "/", 5*time.Second); answer != "a" {
+		t.Fatalf("before the fault: %q", answer)
+	}
+	direct, through, looped := c.hold("direct.test"), c.hold("site.test"), c.hold("looped.test")
+	if direct.server != "side" || through.server != "a" || looped.server != "a" {
+		t.Fatalf("held connections go through %q, %q and %q", direct.server, through.server, looped.server)
+	}
+
+	c.a.silent.Store(true)
+	started := time.Now()
+	// The request that meets the silent server is the evidence; it is lost with the server.
+	go c.fetch("site.test", "/", 2*time.Second)
+	status := waitFailover(t, "after the server went silent", func(status FailoverStatus) bool { return status.Active == "b" })
+	if took := time.Since(started); took > 5*time.Second {
+		t.Fatalf("the switch took %v", took)
+	}
+	if status.Switches != 1 {
+		t.Fatalf("switches: %d", status.Switches)
+	}
+	if answer := c.fetch("site.test", "/", 5*time.Second); answer != "b" {
+		t.Fatalf("after the switch: %q", answer)
+	}
+	if answer := c.fetch("looped.test", "/", 5*time.Second); answer != "b" {
+		t.Fatalf("through the loopback after the switch: %q", answer)
+	}
+	through.ended()
+	looped.ended()
+	if !direct.echoes() {
+		t.Fatal("the switch ended a connection that did not go through the server")
+	}
+	if runningCore() != core {
+		t.Fatal("the core was started again")
+	}
+}
+
+// An app that gives up on its requests sooner than a wait counts leaves no connection that waits;
+// the wait it gave up is the evidence.
+func TestFailoverLeavesAServerWhoseRequestsWereGivenUp(t *testing.T) {
+	timings := testFailoverTimings()
+	c := startFailoverCore(t, timings)
+	c.a.silent.Store(true)
+	if answer := c.fetch("site.test", "/", timings.stall*2/3); answer == "a" || answer == "b" {
+		t.Fatalf("the request to the silent server was answered by %q", answer)
+	}
+	waitFailover(t, "after the request was given up", func(status FailoverStatus) bool { return status.Active == "b" })
+}
+
+// A connection that closes right after its last bytes, as every connection does when its app is
+// done with it, waited for nothing: no probe follows.
+func TestFailoverTakesAClosedConnectionForNoEvidence(t *testing.T) {
+	timings := testFailoverTimings()
+	c := startFailoverCore(t, timings)
+	through := c.hold("site.test")
+	if _, err := through.connection.Write([]byte("nop\n")); err != nil {
+		t.Fatal(err)
+	}
+	_ = through.connection.Close()
+	time.Sleep(3 * timings.stall)
+	if status, _ := ReadFailover(); status.Checks != 0 || status.Active != "a" {
+		t.Fatalf("after a connection closed: %+v", status)
+	}
+}
+
+// A server that refuses new connections is left at once, and the connections it still carries
+// stay: only a server that sends nothing at all has its connections ended.
+func TestFailoverLeavesAServerThatRefusesAndKeepsItsWorkingConnections(t *testing.T) {
+	c := startFailoverCore(t, testFailoverTimings())
+	through := c.hold("site.test")
+	// Traffic on the open connection, as an app's download would be.
+	stop, stopped := make(chan struct{}), make(chan bool, 1)
+	go func() {
+		for {
+			select {
+			case <-stop:
+				stopped <- true
+				return
+			default:
+			}
+			if !through.echoes() {
+				stopped <- false
+				return
+			}
+			time.Sleep(20 * time.Millisecond)
+		}
+	}()
+
+	c.a.refuse()
+	if answer := c.fetch("site.test", "/", 2*time.Second); answer == "a" || answer == "b" {
+		t.Fatalf("the refused request was answered by %q", answer)
+	}
+	waitFailover(t, "after the server refused", func(status FailoverStatus) bool { return status.Active == "b" })
+	if answer := c.fetch("site.test", "/", 5*time.Second); answer != "b" {
+		t.Fatalf("after the switch: %q", answer)
+	}
+	// Past the switch, with the selector's next rounds behind.
+	time.Sleep(200 * time.Millisecond)
+	close(stop)
+	if !<-stopped {
+		t.Fatal("the switch ended a connection the server still carried")
+	}
+}
+
+// A server that refuses new connections says nothing against the ones it has: one that is idle
+// when the server is left, as an SSH session or a connection that waits for a push is, stays.
+func TestFailoverKeepsTheIdleConnectionsOfAServerThatRefuses(t *testing.T) {
+	timings := testFailoverTimings()
+	c := startFailoverCore(t, timings)
+	idle := c.hold("site.test")
+	c.a.refuse()
+	if answer := c.fetch("site.test", "/", 2*time.Second); answer == "a" || answer == "b" {
+		t.Fatalf("the refused request was answered by %q", answer)
+	}
+	waitFailover(t, "after the server refused", func(status FailoverStatus) bool { return status.Active == "b" })
+	// Past the time a server that went silent has everything through it ended after.
+	time.Sleep(3 * timings.stall)
+	if !idle.echoes() {
+		t.Fatal("the switch ended an idle connection the server still carried")
+	}
+}
+
+// A site that is slow to answer behind a server that works is no fault of the server: its probe
+// passes, the server stays, and the slow request gets its answer.
+func TestFailoverKeepsAServerWhoseSiteIsSlow(t *testing.T) {
+	timings := testFailoverTimings()
+	c := startFailoverCore(t, timings)
+	c.a.slow = 3 * timings.stall
+	if answer := c.fetch("site.test", "/slow", 5*time.Second); answer != "a" {
+		t.Fatalf("the slow request: %q", answer)
+	}
+	status, _ := ReadFailover()
+	if status.Active != "a" || status.Switches != 0 {
+		t.Fatalf("after a slow site: %+v", status)
+	}
+}
+
+// A connection that waits long for its answer behind a server that works is probed for once: its
+// probe passed, and its wait says nothing new. An upload is such a connection for as long as it
+// lasts. With transfer checks the probe that passed is followed by one of them, which passes too.
+func TestFailoverProbesOnceForAConnectionThatWaitsLong(t *testing.T) {
+	timings := testFailoverTimings()
+	timings.stall = 50 * time.Millisecond
+	c := newFailoverCore(t)
+	c.start(timings, true)
+	through := c.hold("site.test")
+	stop, done := make(chan struct{}), make(chan struct{})
+	go func() {
+		through.uploads(stop)
+		close(done)
+	}()
+	time.Sleep(600 * time.Millisecond)
+	status, _ := ReadFailover()
+	if status.Active != "a" || status.Switches != 0 || status.Checks != 1 || status.Transfers != 1 {
+		t.Fatalf("during the upload: %+v", status)
+	}
+	if !through.echoes() {
+		t.Fatal("the upload's connection was ended")
+	}
+	c.a.silent.Store(true)
+	waitFailover(t, "after the server went silent", func(status FailoverStatus) bool { return status.Active == "b" })
+	close(stop)
+	<-done
+}
+
+// Connections that wait one after another, while the server answers others, are each a reason to
+// probe; the probes that pass come further and further apart, since each is a new connection to
+// the server, and so do the transfer checks that follow them.
+func TestFailoverProbesLessWhileConnectionsKeepWaiting(t *testing.T) {
+	timings := testFailoverTimings()
+	timings.stall, timings.gap = 50*time.Millisecond, 100*time.Millisecond
+	c := newFailoverCore(t)
+	c.start(timings, true)
+	stop := make(chan struct{})
+	defer close(stop)
+	// Each of them hears the server at its start, and then waits.
+	deadline := time.Now().Add(1200 * time.Millisecond)
+	for time.Now().Before(deadline) {
+		go c.hold("site.test").uploads(stop)
+		time.Sleep(30 * time.Millisecond)
+	}
+	// Probes 100 ms apart would be about eleven by now; 100, 200, 400 ms apart they are four.
+	// Transfer checks 200, 400 ms apart are three.
+	status, _ := ReadFailover()
+	if status.Active != "a" || status.Switches != 0 || status.Checks < 2 || status.Checks > 6 ||
+		status.Transfers < 1 || status.Transfers > 4 {
+		t.Fatalf("while connections kept waiting: %+v", status)
+	}
+}
+
+// A server that is not in use and has not failed keeps the connections it carries, also one that
+// waits long for its answer: nothing was held against the server.
+func TestFailoverKeepsTheConnectionsOfAServerThatDidNotFail(t *testing.T) {
+	timings := testFailoverTimings()
+	c := startFailoverCore(t, timings)
+	through := c.hold("site.test")
+	c.a.refuse()
+	_ = c.fetch("site.test", "/", 2*time.Second)
+	waitFailover(t, "after the server refused", func(status FailoverStatus) bool { return status.Active == "b" })
+	c.a.accept(t)
+	// The network changed: what the server failed before is forgotten.
+	FailoverNetworkChanged()
+	waitFailover(t, "after the network changed", func(status FailoverStatus) bool {
+		return status.Active == "b" && status.Members[0].State == "standby"
+	})
+	stop, done := make(chan struct{}), make(chan struct{})
+	go func() {
+		through.uploads(stop)
+		close(done)
+	}()
+	time.Sleep(3 * timings.stall)
+	close(stop)
+	<-done
+	if !through.echoes() {
+		t.Fatal("a connection through a server that did not fail was ended")
+	}
+}
+
+// A server that failed and then goes silent on the connections it kept has them ended.
+func TestFailoverEndsTheKeptConnectionsOfAFailedServerThatGoesSilent(t *testing.T) {
+	c := startFailoverCore(t, testFailoverTimings())
+	through := c.hold("site.test")
+	c.a.refuse()
+	_ = c.fetch("site.test", "/", 2*time.Second)
+	waitFailover(t, "after the server refused", func(status FailoverStatus) bool { return status.Active == "b" })
+	if !through.echoes() {
+		t.Fatal("the switch ended a connection the server still carried")
+	}
+	c.a.silent.Store(true)
+	stop := make(chan struct{})
+	defer close(stop)
+	go through.uploads(stop)
+	through.ended()
+}
+
+// A path that lets the first packets of each connection through and drops the rest answers every
+// small probe. A connection that waits on such a server is the reason to check a transfer through
+// it, and a transfer that stalls too is the server's failure: the next server takes the traffic,
+// and the connections that hang end.
+func TestFailoverLeavesAServerWhoseConnectionsFreeze(t *testing.T) {
+	c := newFailoverCore(t)
+	c.start(testFailoverTimings(), true)
+	c.a.frozen.Store(200)
+	frozen, idle := c.hold("site.test"), c.hold("site.test")
+	// The long line ends inside the connection's budget; the app then asks again, in vain.
+	if _, err := frozen.connection.Write([]byte("big\n")); err != nil {
+		t.Fatal(err)
+	}
+	stop := make(chan struct{})
+	defer close(stop)
+	go frozen.uploads(stop)
+	status := waitFailover(t, "after the server's connections froze", func(status FailoverStatus) bool { return status.Active == "b" })
+	if status.Members[0].State != "failed" || status.Members[0].Reason != "stalled" || status.Transfers == 0 {
+		t.Fatalf("after the switch: %+v", status)
+	}
+	if answer := c.fetch("site.test", "/", 5*time.Second); answer != "b" {
+		t.Fatalf("after the switch: %q", answer)
+	}
+	frozen.ended()
+	// A server that freezes its connections keeps only the ones that still get bytes.
+	idle.ended()
+}
+
+// The first transfer check comes soon after the start, with or without traffic, and one that
+// stalls is checked again before the server is left.
+func TestFailoverChecksTransfersSoonAfterTheStart(t *testing.T) {
+	timings := testFailoverTimings()
+	timings.transferDelay = 50 * time.Millisecond
+	c := newFailoverCore(t)
+	c.a.frozen.Store(200)
+	c.start(timings, true)
+	status := waitFailover(t, "after two transfers stalled", func(status FailoverStatus) bool { return status.Active == "b" })
+	if status.Members[0].Reason != "stalled" || status.Transfers != 2 {
+		t.Fatalf("after the switch: %+v", status)
+	}
+}
+
+// The scheduled transfer checks go on only while the server is used: a download nobody needs is
+// not made for a server that carries nothing.
+func TestFailoverChecksTransfersAgainOnlyWhileTheServerIsUsed(t *testing.T) {
+	timings := testFailoverTimings()
+	timings.transferDelay, timings.transferEvery = 20*time.Millisecond, 100*time.Millisecond
+	c := newFailoverCore(t)
+	c.start(timings, true)
+	waitFailover(t, "after the first transfer check", func(status FailoverStatus) bool { return status.Transfers == 1 })
+	time.Sleep(400 * time.Millisecond)
+	if status, _ := ReadFailover(); status.Transfers != 1 {
+		t.Fatalf("with no traffic: %+v", status)
+	}
+	if answer := c.fetch("site.test", "/", 5*time.Second); answer != "a" {
+		t.Fatalf("the request: %q", answer)
+	}
+	waitFailover(t, "after traffic", func(status FailoverStatus) bool { return status.Transfers == 2 })
+}
+
+// A backup must pass a transfer check too before it takes the traffic; one that freezes is
+// skipped like one that does not answer.
+func TestFailoverSkipsABackupWhoseTransfersFreeze(t *testing.T) {
+	c := newFailoverCore(t)
+	c.b.frozen.Store(200)
+	c.start(testFailoverTimings(), true)
+	c.a.refuse()
+	_ = c.fetch("site.test", "/", 2*time.Second)
+	status := waitFailover(t, "with a backup that freezes", func(status FailoverStatus) bool { return status.Exhausted })
+	if status.Active != "a" || status.Members[1].Reason != "stalled" {
+		t.Fatalf("with a backup that freezes: %+v", status)
+	}
+	c.b.frozen.Store(0)
+	waitFailover(t, "after the backup stopped freezing", func(status FailoverStatus) bool {
+		return status.Active == "b" && !status.Exhausted
+	})
+}
+
+// With no other server, one that froze is kept, and it counts as working again only when a
+// transfer passes: its small probes passed all along.
+func TestFailoverKeepsAFrozenServerFailedUntilATransferPasses(t *testing.T) {
+	timings := testFailoverTimings()
+	timings.transferDelay = 50 * time.Millisecond
+	c := newFailoverCore(t)
+	c.a.frozen.Store(200)
+	c.b.silent.Store(true)
+	c.start(timings, true)
+	waitFailover(t, "with no server left", func(status FailoverStatus) bool { return status.Exhausted })
+	// Past several rounds, each with a small probe that passes.
+	time.Sleep(500 * time.Millisecond)
+	if status, _ := ReadFailover(); !status.Exhausted || status.Active != "a" || status.Members[0].Reason != "stalled" {
+		t.Fatalf("while the server still freezes: %+v", status)
+	}
+	// A transfer check that says nothing (its page is out of order) is no transfer that passed.
+	c.a.unavailable.Store(true)
+	c.a.frozen.Store(0)
+	time.Sleep(500 * time.Millisecond)
+	if status, _ := ReadFailover(); !status.Exhausted || status.Members[0].Reason != "stalled" {
+		t.Fatalf("with a transfer check that says nothing: %+v", status)
+	}
+	c.a.unavailable.Store(false)
+	status := waitFailover(t, "after the server stopped freezing", func(status FailoverStatus) bool { return !status.Exhausted })
+	if status.Active != "a" || status.Members[0].State != "active" || status.Switches != 0 {
+		t.Fatalf("after the server stopped freezing: %+v", status)
+	}
+}
+
+// A probe's connection ends with the probe, also one whose TLS handshake still waits for the
+// server: the HTTP client dials apart from its request, and would keep it.
+func TestFailoverEndsAProbesConnectionWithTheProbe(t *testing.T) {
+	timings := testFailoverTimings()
+	timings.idle = 100 * time.Millisecond
+	c := newFailoverCore(t)
+	c.start(timings, false, "https://probe.test/")
+	waitFailover(t, "the probe of the idle server", func(status FailoverStatus) bool { return status.Checks >= 1 && c.a.accepted.Load() >= 1 })
+	deadline := time.Now().Add(2 * time.Second)
+	for c.a.left.Load() == 0 {
+		if time.Now().After(deadline) {
+			t.Fatalf("no probe's connection was closed: %d taken", c.a.accepted.Load())
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+// The connections the selector opens to one server keep apart, whatever they are for: the next
+// page of a probe whose first one failed at once, and the transfer check after the probe. A
+// censor freezes a name that gets a burst of handshakes.
+func TestFailoverSpacesTheConnectionsItOpens(t *testing.T) {
+	timings := testFailoverTimings()
+	timings.spacing = 100 * time.Millisecond
+	c := newFailoverCore(t)
+	c.start(timings, true, "http://probe.test/drop", "http://probe.test/")
+	c.a.refuse()
+	_ = c.fetch("site.test", "/", 2*time.Second)
+	waitFailover(t, "after the server refused", func(status FailoverStatus) bool { return status.Active == "b" })
+	arrivals := c.b.arrived()
+	if len(arrivals) < 3 {
+		t.Fatalf("the backup took %d connections; two pages and a transfer were asked of it", len(arrivals))
+	}
+	for i := 1; i < len(arrivals); i++ {
+		if gap := arrivals[i].Sub(arrivals[i-1]); gap < timings.spacing/2 {
+			t.Fatalf("connections %d and %d came %v apart", i, i+1, gap)
+		}
+	}
+}
+
+// A round that began before the network changed decides nothing: what its servers did on the old
+// path says nothing about the new one, where the server in use is asked first.
+func TestFailoverDropsARoundTheNetworkChangedUnder(t *testing.T) {
+	timings := testFailoverTimings()
+	c := newFailoverCore(t)
+	c.b.slow = 200 * time.Millisecond
+	c.start(timings, false, "http://probe.test/slow")
+	c.a.silent.Store(true)
+	if answer := c.fetch("site.test", "/", timings.stall*2/3); answer == "a" || answer == "b" {
+		t.Fatalf("the request to the silent server was answered by %q", answer)
+	}
+	// The backup's probe is under way.
+	deadline := time.Now().Add(10 * time.Second)
+	for c.b.accepted.Load() == 0 {
+		if time.Now().After(deadline) {
+			t.Fatal("the backup was not probed")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	c.a.silent.Store(false)
+	internet.SocketPathChanged()
+	status := waitFailover(t, "after the network changed", func(status FailoverStatus) bool {
+		return status.Checks >= 2 && status.Members[0].State == "active" && status.Members[1].State == "standby"
+	})
+	if status.Active != "a" || status.Switches != 0 {
+		t.Fatalf("after the network changed: %+v", status)
+	}
+	// Past the old round's answer.
+	time.Sleep(c.b.slow + 100*time.Millisecond)
+	if status, _ := ReadFailover(); status.Active != "a" || status.Switches != 0 {
+		t.Fatalf("the round from before the change moved the traffic: %+v", status)
+	}
+	if answer := c.fetch("site.test", "/", 5*time.Second); answer != "a" {
+		t.Fatalf("after the network changed: %q", answer)
+	}
+}
+
+// The selector opens no connection to a server as it starts: the app has checked the server it
+// connects with, and every probe is one more handshake for a censor to count. A server that was
+// neither heard nor probed for a while is probed then.
+func TestFailoverProbesNoServerAtTheStart(t *testing.T) {
+	timings := testFailoverTimings()
+	timings.idle = 400 * time.Millisecond
+	c := startFailoverCore(t, timings)
+	time.Sleep(200 * time.Millisecond)
+	if status, _ := ReadFailover(); status.Checks != 0 || c.a.accepted.Load() != 0 || c.b.accepted.Load() != 0 {
+		t.Fatalf("soon after the start: %+v, %d and %d connections", status, c.a.accepted.Load(), c.b.accepted.Load())
+	}
+	waitFailover(t, "after a while with no traffic", func(status FailoverStatus) bool { return status.Checks == 1 })
+	if c.a.accepted.Load() != 1 || c.b.accepted.Load() != 0 {
+		t.Fatalf("the probe opened %d and %d connections", c.a.accepted.Load(), c.b.accepted.Load())
+	}
+}
+
+// A probe asks its pages one at a time, each being a new connection to the server: the next page
+// is asked when the one before it failed or has not answered for a while, and none once one
+// answered.
+func TestFailoverProbeAsksOnePageAtATime(t *testing.T) {
+	for name, test := range map[string]struct {
+		slow        time.Duration
+		connections int64
+	}{
+		"the first page answers":      {0, 1},
+		"the first page keeps silent": {250 * time.Millisecond, 2},
+	} {
+		t.Run(name, func(t *testing.T) {
+			c := newFailoverCore(t)
+			c.a.slow = test.slow
+			c.start(testFailoverTimings(), false, "http://probe.test/slow", "http://probe.test/")
+			// The one probe the selector makes with no traffic and no idle time behind it.
+			internet.SocketPathChanged()
+			waitFailover(t, "after the probe", func(status FailoverStatus) bool { return status.Checks == 1 })
+			time.Sleep(100 * time.Millisecond)
+			status, _ := ReadFailover()
+			if status.Checks != 1 || status.Active != "a" || c.a.accepted.Load() != test.connections {
+				t.Fatalf("after the probe: %+v, %d connections", status, c.a.accepted.Load())
+			}
+		})
+	}
+}
+
+// A server nobody uses is probed now and then, and left after two probes in a row failed.
+func TestFailoverChecksAServerNobodyUses(t *testing.T) {
+	timings := testFailoverTimings()
+	timings.idle = 100 * time.Millisecond
+	c := startFailoverCore(t, timings)
+	waitFailover(t, "at the start", func(status FailoverStatus) bool { return status.Checks > 0 && status.Active == "a" })
+	c.a.silent.Store(true)
+	waitFailover(t, "after the idle server went silent", func(status FailoverStatus) bool { return status.Active == "b" })
+	if answer := c.fetch("site.test", "/", 5*time.Second); answer != "b" {
+		t.Fatalf("after the switch: %q", answer)
+	}
+}
+
+// With no server that answers the selector stays where it is and says so; the first one that
+// answers again takes the traffic.
+func TestFailoverWaitsWhileNoServerAnswers(t *testing.T) {
+	c := startFailoverCore(t, testFailoverTimings())
+	c.a.silent.Store(true)
+	c.b.silent.Store(true)
+	go c.fetch("site.test", "/", time.Second)
+	status := waitFailover(t, "with no server left", func(status FailoverStatus) bool { return status.Exhausted })
+	if status.Active != "a" || status.Switches != 0 {
+		t.Fatalf("with no server left: %+v", status)
+	}
+	c.b.silent.Store(false)
+	waitFailover(t, "after the second server came back", func(status FailoverStatus) bool {
+		return status.Active == "b" && !status.Exhausted
+	})
+	if answer := c.fetch("site.test", "/", 5*time.Second); answer != "b" {
+		t.Fatalf("after the switch: %q", answer)
+	}
+}
+
+// Two servers: the one the traffic left is the only one to go back to. When the second fails before
+// the first one's cooldown is over, the first is asked again, and takes the traffic if it answers.
+// Found on a Mac: the traffic stayed on the dead second server until the app started the core again.
+func TestFailoverGoesBackToAServerItLeftWhenNoOtherAnswers(t *testing.T) {
+	timings := testFailoverTimings()
+	timings.cooldown, timings.revisit = time.Hour, 100*time.Millisecond
+	c := startFailoverCore(t, timings)
+	core := runningCore()
+	c.a.silent.Store(true)
+	go c.fetch("site.test", "/", time.Second)
+	waitFailover(t, "after the first server went silent", func(status FailoverStatus) bool { return status.Active == "b" })
+	c.a.silent.Store(false)
+	time.Sleep(2 * timings.revisit)
+	c.b.silent.Store(true)
+	go c.fetch("site.test", "/", time.Second)
+	status := waitFailover(t, "after the second server went silent", func(status FailoverStatus) bool {
+		return status.Active == "a" && !status.Exhausted
+	})
+	if status.Switches != 2 || status.Members[0].State != "active" || status.Members[1].State != "failed" {
+		t.Fatalf("back on the first server: %+v", status)
+	}
+	if answer := c.fetch("site.test", "/", 5*time.Second); answer != "a" {
+		t.Fatalf("after the way back: %q", answer)
+	}
+	if runningCore() != core {
+		t.Fatal("the core was started again")
+	}
+}
+
+// When the second server fails before the failure of the one the traffic left is revisit old, the
+// first is asked again as soon as it is, not at the next retry step. Found on a phone: the way back
+// took the 8 s retry step after the second server's fault instead of the 5 s left of the revisit.
+func TestFailoverGoesBackWhenTheServerItLeftMayBeAskedAgain(t *testing.T) {
+	timings := testFailoverTimings()
+	// revisit is longer than the second server's failure takes to be seen (stall, then a probe).
+	timings.cooldown, timings.revisit = time.Hour, time.Second
+	timings.retries = []time.Duration{5 * time.Second}
+	c := startFailoverCore(t, timings)
+	core := runningCore()
+	c.a.silent.Store(true)
+	go c.fetch("site.test", "/", time.Second)
+	waitFailover(t, "after the first server went silent", func(status FailoverStatus) bool { return status.Active == "b" })
+	left := time.Now()
+	c.a.silent.Store(false)
+	c.b.silent.Store(true)
+	go c.fetch("site.test", "/", time.Second)
+	status := waitFailover(t, "after the second server went silent", func(status FailoverStatus) bool {
+		return status.Active == "a" && !status.Exhausted
+	})
+	if took := time.Since(left); took >= 2*time.Second {
+		t.Fatalf("the way back took %v, revisit is %v", took, timings.revisit)
+	}
+	if status.Switches != 2 {
+		t.Fatalf("back on the first server: %+v", status)
+	}
+	if runningCore() != core {
+		t.Fatal("the core was started again")
+	}
+}
+
+// The way back is as quick to a server the traffic left because its transfers stalled: it failed
+// while it carried the traffic, however its failure was found.
+func TestFailoverGoesBackSoonToAServerWhoseTransfersStalled(t *testing.T) {
+	timings := testFailoverTimings()
+	timings.cooldown, timings.revisit = time.Hour, time.Second
+	timings.retries = []time.Duration{5 * time.Second}
+	timings.transferDelay = 50 * time.Millisecond
+	c := newFailoverCore(t)
+	c.a.frozen.Store(200)
+	c.start(timings, true)
+	status := waitFailover(t, "after two transfers stalled", func(status FailoverStatus) bool { return status.Active == "b" })
+	if status.Members[0].Reason != "stalled" {
+		t.Fatalf("after the switch: %+v", status)
+	}
+	left := time.Now()
+	c.a.frozen.Store(0)
+	c.b.silent.Store(true)
+	go c.fetch("site.test", "/", time.Second)
+	status = waitFailover(t, "after the second server went silent", func(status FailoverStatus) bool {
+		return status.Active == "a" && !status.Exhausted
+	})
+	if took := time.Since(left); took >= 2*time.Second {
+		t.Fatalf("the way back took %v, revisit is %v", took, timings.revisit)
+	}
+	if status.Switches != 2 {
+		t.Fatalf("back on the first server: %+v", status)
+	}
+}
+
+// A server that a round asked and that failed keeps the spacing of the retries: only the one the
+// traffic left is asked at its revisit.
+func TestFailoverKeepsTheRetrySpacingForServersItAsked(t *testing.T) {
+	timings := testFailoverTimings()
+	timings.cooldown, timings.revisit = time.Hour, 100*time.Millisecond
+	timings.retries = []time.Duration{50 * time.Millisecond, 1500 * time.Millisecond}
+	c := startFailoverCore(t, timings)
+	c.a.silent.Store(true)
+	c.b.silent.Store(true)
+	go c.fetch("site.test", "/", time.Second)
+	waitFailover(t, "with no server left", func(status FailoverStatus) bool { return status.Exhausted })
+	// The first round asks b, the second one 50 ms after it; the next one waits 1.5 s.
+	deadline := time.Now().Add(10 * time.Second)
+	for c.b.accepted.Load() < 2 {
+		if time.Now().After(deadline) {
+			t.Fatalf("the second round did not ask the second server: %d connections", c.b.accepted.Load())
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	asked := c.b.accepted.Load()
+	time.Sleep(time.Second)
+	if again := c.b.accepted.Load() - asked; again != 0 {
+		t.Fatalf("the second server was asked %d more times within 1 s of a 1.5 s retry step", again)
+	}
+	if status, _ := ReadFailover(); !status.Exhausted || status.Active != "a" {
+		t.Fatalf("with no server left: %+v", status)
+	}
+}
+
+// A server that failed a moment ago is not asked again at once, whatever else fails: two servers
+// that fail in turn must not pass the traffic to and fro with a handshake each time.
+func TestFailoverLeavesAServerThatJustFailedAlone(t *testing.T) {
+	timings := testFailoverTimings()
+	timings.cooldown, timings.revisit = time.Hour, time.Hour
+	c := startFailoverCore(t, timings)
+	c.a.silent.Store(true)
+	go c.fetch("site.test", "/", time.Second)
+	waitFailover(t, "after the first server went silent", func(status FailoverStatus) bool { return status.Active == "b" })
+	c.a.silent.Store(false)
+	c.b.silent.Store(true)
+	go c.fetch("site.test", "/", time.Second)
+	waitFailover(t, "with no server left", func(status FailoverStatus) bool { return status.Exhausted })
+	// Several rounds go by.
+	time.Sleep(300 * time.Millisecond)
+	if status, _ := ReadFailover(); !status.Exhausted || status.Active != "b" || status.Switches != 1 {
+		t.Fatalf("a server that just failed took the traffic back: %+v", status)
+	}
+}
+
+// lostQueries is the path of a DNS client whose queries get no answer; ids are those of the
+// queries it was given, each counted once however often it was sent.
+type lostQueries struct {
+	mu  sync.Mutex
+	ids map[uint16]bool
+}
+
+func (*lostQueries) Type() interface{} { return nil }
+func (*lostQueries) Start() error      { return nil }
+func (*lostQueries) Close() error      { return nil }
+func (*lostQueries) DispatchLink(context.Context, xnet.Destination, *transport.Link) error {
+	return nil
+}
+
+func (q *lostQueries) Dispatch(context.Context, xnet.Destination) (*transport.Link, error) {
+	answers, _ := pipe.New(pipe.WithoutSizeLimit())
+	return &transport.Link{Reader: answers, Writer: q}, nil
+}
+
+func (q *lostQueries) WriteMultiBuffer(mb buf.MultiBuffer) error {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	for _, b := range mb {
+		if b.Len() >= 2 {
+			q.ids[uint16(b.Byte(0))<<8|uint16(b.Byte(1))] = true
+		}
+	}
+	buf.ReleaseMulti(mb)
+	return nil
+}
+
+func (q *lostQueries) wait(t *testing.T, want int, what string) {
+	t.Helper()
+	for deadline := time.Now().Add(2 * time.Second); ; time.Sleep(5 * time.Millisecond) {
+		q.mu.Lock()
+		n := len(q.ids)
+		q.mu.Unlock()
+		if n == want {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("%s: %d queries sent, want %d", what, n, want)
+		}
+	}
+}
+
+// A name is asked while the server in use goes silent: its lookup fails seconds before the traffic
+// moves. The DNS handler asks the selector about it (proxy/dns OnFailedLookup), which holds the
+// answer until the move, so that the lookup is made again through the server that works. Found on
+// a Mac, where the failed answer kept the name dead for a minute after the move.
+func TestFailoverHasAFailedLookupMadeAgainAfterTheMove(t *testing.T) {
+	timings := testFailoverTimings()
+	timings.lookupWait, timings.lookupHold = time.Second, 10*time.Second
+	c := startFailoverCore(t, timings)
+	// The core's DNS client has a query for the name under way, sent through the server about to fail.
+	queries := &lostQueries{ids: map[uint16]bool{}}
+	names := appdns.NewClassicNameServer(xnet.UDPDestination(xnet.ParseAddress("192.0.2.53"), 53), queries, true, false, 0, nil)
+	defer names.Close()
+	ctx, cancel := context.WithCancel(context.WithValue(context.Background(), core.XrayKey(1), coreServer))
+	defer cancel()
+	lookup := func() { go names.QueryIP(ctx, "site.test", featuredns.IPOption{IPv4Enable: true}) }
+	lookup()
+	queries.wait(t, 1, "the lookup before the move")
+	c.a.silent.Store(true)
+	// The lookup is asked as the silence begins and has failed before the selector saw a thing.
+	asked := time.Now()
+	go c.fetch("site.test", "/", time.Second)
+	if !proxydns.RetryFailedLookup(asked) {
+		status, _ := ReadFailover()
+		t.Fatalf("a lookup that failed as the server went silent is not made again: %+v", status)
+	}
+	if status, _ := ReadFailover(); status.Active != "b" || status.Switches != 1 {
+		t.Fatalf("the lookup was let go before the traffic moved: %+v", status)
+	}
+	// Made again, it sends a query of its own: the one under way went to the server that failed, and
+	// on the Mac the lookup that joined it failed with it, 2.5 s after the move.
+	lookup()
+	queries.wait(t, 2, "the lookup made again after the move")
+	// One that was asked after the move and fails is the new server's own.
+	asked = time.Now()
+	began := time.Now()
+	if proxydns.RetryFailedLookup(asked) {
+		t.Fatal("a lookup asked after the move is made again for that move")
+	}
+	if took := time.Since(began); took > 3*time.Second {
+		t.Fatalf("a failed lookup on a server that works was held for %v", took)
+	}
+	StopFailover()
+	if proxydns.RetryFailedLookup(time.Now().Add(-time.Hour)) {
+		t.Fatal("a selector that stopped still answers for failed lookups")
+	}
+}
+
+// With no sign of a failing server a failed lookup is the resolver's or the name's: it is answered
+// as failed, after the short time a sign would take to show and not after the long one a move may take.
+// With no server left it is answered at once.
+func TestFailoverLetsALookupFailWhenNoMoveIsComing(t *testing.T) {
+	timings := testFailoverTimings()
+	timings.lookupWait, timings.lookupHold = 200*time.Millisecond, time.Hour
+	c := startFailoverCore(t, timings)
+	began := time.Now()
+	if proxydns.RetryFailedLookup(began) {
+		t.Fatal("a failed lookup on a server that works is made again")
+	}
+	if took := time.Since(began); took < timings.lookupWait || took > 3*time.Second {
+		t.Fatalf("a failed lookup on a server that works was held for %v", took)
+	}
+	c.a.silent.Store(true)
+	c.b.silent.Store(true)
+	go c.fetch("site.test", "/", time.Second)
+	waitFailover(t, "with no server left", func(status FailoverStatus) bool { return status.Exhausted })
+	began = time.Now()
+	if proxydns.RetryFailedLookup(began.Add(-timings.lookupWait)) {
+		t.Fatal("a failed lookup with no server left is made again")
+	}
+	if took := time.Since(began); took > 3*time.Second {
+		t.Fatalf("a failed lookup with no server left was held for %v", took)
+	}
+}
+
+// The host reports a network change or a wake to the core's sockets (internet.SocketPathChanged),
+// on every platform, and the selector hears it there: what the servers failed on the old path says
+// nothing about the new one, so each may be tried at once.
+func TestFailoverTriesEveryServerAgainWhenTheSocketPathChanges(t *testing.T) {
+	timings := testFailoverTimings()
+	timings.cooldown, timings.retries = time.Hour, []time.Duration{time.Hour}
+	c := startFailoverCore(t, timings)
+	c.a.silent.Store(true)
+	c.b.silent.Store(true)
+	go c.fetch("site.test", "/", time.Second)
+	waitFailover(t, "with no server left", func(status FailoverStatus) bool { return status.Exhausted })
+	c.b.silent.Store(false)
+	time.Sleep(300 * time.Millisecond)
+	if status, _ := ReadFailover(); !status.Exhausted || status.Active != "a" {
+		t.Fatalf("a round ran before its time: %+v", status)
+	}
+	internet.SocketPathChanged()
+	status := waitFailover(t, "after the path changed", func(status FailoverStatus) bool {
+		return status.Active == "b" && !status.Exhausted
+	})
+	if status.Members[1].State != "active" || status.Switches != 1 {
+		t.Fatalf("after the path changed: %+v", status)
+	}
+	// A selector that stopped hears no more of it.
+	StopFailover()
+	internet.SocketPathChanged()
+}
+
+// A probe that nothing asked for, as the one after a network change, says nothing of what fails
+// after it: the first failure is confirmed at once. Android reports a network change at every
+// tunnel start, and a server that failed in the first seconds was left only a gap later.
+func TestFailoverConfirmsAFailureRightAfterAProbeNothingAskedFor(t *testing.T) {
+	timings := testFailoverTimings()
+	timings.gap = time.Hour
+	c := startFailoverCore(t, timings)
+	internet.SocketPathChanged()
+	waitFailover(t, "after the path changed", func(status FailoverStatus) bool { return status.Checks == 1 })
+	c.a.refuse()
+	go c.fetch("site.test", "/", time.Second)
+	waitFailover(t, "after the server refused", func(status FailoverStatus) bool { return status.Active == "b" })
+}
+
+// A change of per-app routing replaces the router's rules and its balancers; the server the
+// selector moved to stays selected.
+func TestFailoverKeepsItsServerAcrossARoutingReload(t *testing.T) {
+	c := startFailoverCore(t, testFailoverTimings())
+	c.a.refuse()
+	_ = c.fetch("site.test", "/", 2*time.Second)
+	waitFailover(t, "after the server refused", func(status FailoverStatus) bool { return status.Active == "b" })
+	c.a.accept(t)
+	if err := ReloadRouting(c.config("listed.test")); err != nil {
+		t.Fatal(err)
+	}
+	if answer := c.fetch("listed.test", "/", 5*time.Second); answer != "side" {
+		t.Fatalf("the new rule: %q", answer)
+	}
+	for range 5 {
+		if answer := c.fetch("site.test", "/", 5*time.Second); answer != "b" {
+			t.Fatalf("after the reload: %q", answer)
+		}
+	}
+}
+
+// The selector takes only what the running core has.
+func TestFailoverRefusesWhatTheCoreLacks(t *testing.T) {
+	c := startFailoverCore(t, testFailoverTimings())
+	_ = c
+	StopFailover()
+	for name, spec := range map[string]FailoverSpec{
+		"no balancer":    {Balancer: "missing", Members: []string{"a", "b"}, Targets: []FailoverTarget{{URL: "http://probe.test/"}}},
+		"no member":      {Balancer: "elarni-failover", Members: []string{"a", "gone"}, Targets: []FailoverTarget{{URL: "http://probe.test/"}}},
+		"one member":     {Balancer: "elarni-failover", Members: []string{"a"}, Targets: []FailoverTarget{{URL: "http://probe.test/"}}},
+		"repeated":       {Balancer: "elarni-failover", Members: []string{"a", "a"}, Targets: []FailoverTarget{{URL: "http://probe.test/"}}},
+		"no target":      {Balancer: "elarni-failover", Members: []string{"a", "b"}},
+		"not a web page": {Balancer: "elarni-failover", Members: []string{"a", "b"}, Targets: []FailoverTarget{{URL: "ftp://probe.test/"}}},
+		"too many pages": {Balancer: "elarni-failover", Members: []string{"a", "b"}, Targets: make([]FailoverTarget, 9)},
+		"a download that is no web page": {Balancer: "elarni-failover", Members: []string{"a", "b"}, Targets: []FailoverTarget{{URL: "http://probe.test/"}},
+			Transfers: []FailoverTarget{{URL: "probe.test/big"}}},
+	} {
+		if err := StartFailover(spec); err == nil {
+			StopFailover()
+			t.Fatalf("%s: accepted", name)
+		}
+	}
+	if _, running := ReadFailover(); running {
+		t.Fatal("a refused selector runs")
+	}
+}
+
+// A probe whose HTTP/1.1 proxy accepts CONNECT and never replies must close the physical outbound
+// socket when the probe expires, not leave the outbound blocked in http.ReadResponse.
+func TestFailoverProbeExpirationClosesStalledHTTPProxySocket(t *testing.T) {
+	silentProxy, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer silentProxy.Close()
+
+	accepted := make(chan struct{}, 4)
+	closed := make(chan struct{}, 4)
+	go func() {
+		for {
+			conn, err := silentProxy.Accept()
+			if err != nil {
+				return
+			}
+			accepted <- struct{}{}
+			go func(c net.Conn) {
+				defer func() {
+					_ = c.Close()
+					closed <- struct{}{}
+				}()
+				// Read the CONNECT request and then stay completely silent until the client closes.
+				buf := make([]byte, 1024)
+				for {
+					if _, err := c.Read(buf); err != nil {
+						return
+					}
+				}
+			}(conn)
+		}
+	}()
+
+	proxyAddr := silentProxy.Addr().(*net.TCPAddr)
+	config := fmt.Sprintf(`{
+		"log": {"loglevel": "none"},
+		"outbounds": [
+			{"tag": "a", "protocol": "http", "settings": {"servers": [{"address": "127.0.0.1", "port": %d}]}},
+			{"tag": "b", "protocol": "http", "settings": {"servers": [{"address": "127.0.0.1", "port": %d}]}}
+		],
+		"routing": {
+			"balancers": [{"tag": "elarni-failover", "selector": ["elarni-exact:a"]}],
+			"rules": [{"type": "field", "network": "tcp,udp", "balancerTag": "elarni-failover"}]
+		}
+	}`, proxyAddr.Port, proxyAddr.Port)
+	if err := RunXrayFromJSON(config); err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		StopFailover()
+		_ = StopXray()
+	}()
+	timings := testFailoverTimings()
+	timings.probe = 120 * time.Millisecond
+	timings.hedge = 200 * time.Millisecond
+	timings.spacing = 0
+	if err := startFailover(FailoverSpec{
+		Balancer: "elarni-failover",
+		Members:  []string{"a", "b"},
+		Targets:  []FailoverTarget{{URL: "http://probe.test/"}},
+	}, timings); err != nil {
+		t.Fatal(err)
+	}
+	FailoverNetworkChanged()
+	select {
+	case <-accepted:
+	case <-time.After(2 * time.Second):
+		t.Fatal("silent proxy never received the probe connection")
+	}
+	select {
+	case <-closed:
+	case <-time.After(2 * time.Second):
+		t.Fatal("physical probe socket stayed open after probe expired")
+	}
+}
+
+// A passing backup that routes.Select refuses (e.g. a live ReloadRuleSets left its rule set
+// without the failover balancer while its probe ran) must be marked failed with reason "select"
+// and skipped so failover tries the next candidate or falls through to exhausted/retryAt when
+// none remain.
+func TestFailoverRefusedSelectSkipsCandidateAndExhausts(t *testing.T) {
+	sa := newFailoverServer(t, "a")
+	sc := newFailoverServer(t, "c")
+
+	var onProbeB func()
+	var probeBMu sync.Mutex
+	listenerB, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = listenerB.Close() })
+	go func() {
+		for {
+			conn, err := listenerB.Accept()
+			if err != nil {
+				return
+			}
+			go func(c net.Conn) {
+				defer c.Close()
+				reader := bufio.NewReader(c)
+				if _, err := http.ReadRequest(reader); err != nil {
+					return
+				}
+				probeBMu.Lock()
+				hook := onProbeB
+				probeBMu.Unlock()
+				if hook != nil {
+					hook()
+				}
+				_, _ = c.Write([]byte("HTTP/1.1 200 OK\r\nContent-Length: 1\r\nConnection: close\r\n\r\nb"))
+			}(conn)
+		}
+	}()
+
+	buildRouter := func(withBalancer bool) *router.Config {
+		t.Helper()
+		raw := `{"domainStrategy":"AsIs","rules":[{"type":"field","network":"tcp,udp","outboundTag":"b"}]}`
+		if withBalancer {
+			raw = `{"domainStrategy":"AsIs","rules":[{"type":"field","network":"tcp,udp","balancerTag":"elarni-failover"}],"balancers":[{"tag":"elarni-failover","selector":["elarni-exact:a"]}]}`
+		}
+		var cfg conf.RouterConfig
+		if err := json.Unmarshal([]byte(raw), &cfg); err != nil {
+			t.Fatal(err)
+		}
+		built, err := cfg.Build()
+		if err != nil {
+			t.Fatal(err)
+		}
+		return built
+	}
+
+	raw, err := json.Marshal(map[string]any{
+		"log": map[string]any{"loglevel": "none"},
+		"dns": map[string]any{},
+		"outbounds": []any{
+			map[string]any{"tag": "a", "protocol": "freedom", "settings": map[string]any{"redirect": sa.address}},
+			map[string]any{"tag": "b", "protocol": "freedom", "settings": map[string]any{"redirect": listenerB.Addr().String()}},
+			map[string]any{"tag": "c", "protocol": "freedom", "settings": map[string]any{"redirect": sc.address}},
+		},
+		"routing": map[string]any{
+			"domainStrategy": "AsIs",
+			"rules":          []any{map[string]any{"type": "field", "network": "tcp,udp", "balancerTag": "elarni-failover"}},
+			"balancers":      []any{map[string]any{"tag": "elarni-failover", "selector": []string{"elarni-exact:a"}}},
+		},
+		"elarniRuleSets": map[string]any{
+			"sets": []any{
+				map[string]any{
+					"name":    "set-b",
+					"members": []string{"b"},
+					"routing": map[string]any{
+						"domainStrategy": "AsIs",
+						"rules":          []any{map[string]any{"type": "field", "network": "tcp,udp", "balancerTag": "elarni-failover"}},
+						"balancers":      []any{map[string]any{"tag": "elarni-failover", "selector": []string{"elarni-exact:b"}}},
+					},
+				},
+			},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	server, err := StartXrayFromJSON(string(raw))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = server.Close() }()
+
+	routes := server.GetFeature(routing.RouterType()).(*router.Router)
+	manager := server.GetFeature(outbound.ManagerType()).(outbound.Manager)
+	open := server.GetFeature(routing.DispatcherType()).(*dispatcher.DefaultDispatcher)
+	healthOf := func(tag string) *proxyman.Health {
+		return manager.GetHandler(tag).(*proxyman.Handler).Health()
+	}
+	timings := testFailoverTimings()
+
+	// While b's probe is in flight (after PinTo succeeded), reload set-b without the balancer so
+	// b's probe passes but routes.Select refuses b.
+	dropBalancerFromSetB := func() {
+		if err := routes.ReloadRuleSets(buildRouter(true), map[string]*router.Config{"set-b": buildRouter(false)}); err != nil {
+			t.Errorf("ReloadRuleSets failed: %v", err)
+		}
+	}
+	restoreBalancerOnSetB := func() {
+		if err := routes.ReloadRuleSets(buildRouter(true), map[string]*router.Config{"set-b": buildRouter(true)}); err != nil {
+			t.Fatalf("restore ReloadRuleSets failed: %v", err)
+		}
+	}
+
+	// Case 1: candidate b passes probe, Select refuses b -> marked "select", failover continues
+	// to c and switches to c.
+	probeBMu.Lock()
+	onProbeB = dropBalancerFromSetB
+	probeBMu.Unlock()
+	f := &failover{
+		spec: FailoverSpec{
+			Balancer: "elarni-failover",
+			Members:  []string{"a", "b", "c"},
+			Targets:  []FailoverTarget{{URL: "http://probe.test/"}},
+		},
+		timings: timings,
+		server:  server,
+		routes:  routes,
+		open:    open,
+		done:    make(chan struct{}),
+		turn:    make(chan struct{}),
+		members: []*failoverMember{
+			{tag: "a", health: healthOf("a")},
+			{tag: "b", set: "set-b", health: healthOf("b")},
+			{tag: "c", health: healthOf("c")},
+		},
+	}
+	f.round(context.Background(), "dial", time.Time{})
+	if f.active != 2 || f.switches != 1 || f.exhausted {
+		t.Fatalf("expected failover to skip refused b and select c: active=%d switches=%d exhausted=%v", f.active, f.switches, f.exhausted)
+	}
+	if f.members[1].reason != "select" || f.members[1].failedAt.IsZero() {
+		t.Fatalf("expected refused candidate b to be marked failed with reason 'select': %+v", f.members[1])
+	}
+
+	// Case 2: only remaining candidate b passes probe and is refused by Select -> marked "select"
+	// and round falls through to exhausted + retryAt + rounds++.
+	restoreBalancerOnSetB()
+	probeBMu.Lock()
+	onProbeB = dropBalancerFromSetB
+	probeBMu.Unlock()
+	f2 := &failover{
+		spec: FailoverSpec{
+			Balancer: "elarni-failover",
+			Members:  []string{"a", "b"},
+			Targets:  []FailoverTarget{{URL: "http://probe.test/"}},
+		},
+		timings: timings,
+		server:  server,
+		routes:  routes,
+		open:    open,
+		done:    make(chan struct{}),
+		turn:    make(chan struct{}),
+		members: []*failoverMember{
+			{tag: "a", health: healthOf("a")},
+			{tag: "b", set: "set-b", health: healthOf("b")},
+		},
+	}
+	f2.round(context.Background(), "dial", time.Time{})
+	if f2.active != 0 || !f2.exhausted || f2.retryAt.IsZero() || f2.rounds != 1 {
+		t.Fatalf("expected exhausted round with retryAt set: active=%d exhausted=%v retryAt=%v rounds=%d",
+			f2.active, f2.exhausted, f2.retryAt, f2.rounds)
+	}
+	if f2.members[1].reason != "select" || f2.members[1].failedAt.IsZero() {
+		t.Fatalf("expected refused candidate b to be marked failed with reason 'select': %+v", f2.members[1])
+	}
+	f2.mu.Lock()
+	status := f2.status
+	f2.mu.Unlock()
+	if !status.Exhausted || status.Members[1].State != "failed" || status.Members[1].Reason != "select" {
+		t.Fatalf("unexpected published status after refused Select: %+v", status)
+	}
+}

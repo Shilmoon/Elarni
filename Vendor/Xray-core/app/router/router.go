@@ -34,11 +34,21 @@ type Router struct {
 	ownerPrefetch bool
 	// Elarni: the programs that serve the loopback proxies process rules send programs to.
 	ownProxies *proxyGuard
+	// Elarni: the rules of other tunnels, by name, under mu, and the server in use with the rule
+	// set it is used under (rule_sets.go). Nil before the first move: the router's own rules, and
+	// each balancer's own choice.
+	sets    map[string]*ruleSet
+	current atomic.Pointer[selection]
+	// Elarni: the last move that named the router's own rules.
+	ownLatest atomic.Pointer[selection]
+	// Elarni: a rule of some set matches processes.
+	processRules atomic.Bool
 }
 
 // holdOwnerPrefetch keeps the socket-owner prefetch on while rules match processes. Holds r.mu.
 func (r *Router) holdOwnerPrefetch(rules []*Rule) {
 	want := slices.ContainsFunc(rules, func(rule *Rule) bool { return rule.matchesProcess })
+	r.processRules.Store(want)
 	if want != r.ownerPrefetch {
 		r.ownerPrefetch = want
 		if want {
@@ -62,8 +72,7 @@ type Route struct {
 // HasProcessRules reports whether a rule matches the process that owns a connection's socket
 // (Elarni: the DNS outbound's IPv6 check looks up the owner of a query's socket only then).
 func (r *Router) HasProcessRules() bool {
-	rules := r.rules.Load()
-	return rules != nil && slices.ContainsFunc(*rules, func(rule *Rule) bool { return rule.matchesProcess })
+	return r.processRules.Load()
 }
 
 // Init initializes the Router.
@@ -118,11 +127,17 @@ func (r *Router) matchRoute(ctx routing.Context) (routing.Route, *Rule, error) {
 		return route, nil, err
 	}
 
-	rule, ctx, err := r.pickRouteInternal(ctx)
+	// Elarni: the server, the rules and the DNS of the flow, or for one that has none those in
+	// use, read once, here.
+	chosen := r.pinnedOf(ctx)
+	if decisionPinned != nil {
+		decisionPinned()
+	}
+	rule, ctx, err := r.pickRouteInternal(ctx, chosen)
 	if err != nil {
 		return nil, nil, err
 	}
-	tag, err := rule.GetTag()
+	tag, err := chosen.tag(rule)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -141,13 +156,37 @@ func (r *Router) AddRule(config *serial.TypedMessage, shouldAppend bool) error {
 	return errors.New("AddRule: config type error")
 }
 
+// Elarni: a test waits here, inside a reload that has copied the overrides and not yet put the
+// new balancers in place (override_reload_test.go). Nil outside that test.
+var reloadRulesCopied func()
+
 func (r *Router) ReloadRules(config *Config, shouldAppend bool) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	// Elarni: a rule added to one of several rule sets would be missing from the others.
+	if shouldAppend && len(r.sets) != 0 {
+		return errors.New("rules are not added to one of several rule sets")
+	}
 
 	oldRules := *r.rules.Load()
-	oldBalancers := *r.balancers.Load()
+	newRules, newBalancers, err := r.build(config, oldRules, *r.balancers.Load(), shouldAppend)
+	if err != nil {
+		return err
+	}
 
+	r.balancers.Store(&newBalancers)
+	r.rules.Store(&newRules)
+	r.holdOwnerPrefetch(r.everyRule())
+	if !shouldAppend {
+		closeWebhooks(oldRules)
+	}
+	return nil
+}
+
+// build makes the rules and the balancers of config (Elarni: for the router's own rules and for
+// each rule set). A balancer that takes the place of one of oldBalancers keeps its override; with
+// shouldAppend the new rules follow oldRules, beside oldBalancers. Holds r.mu.
+func (r *Router) build(config *Config, oldRules []*Rule, oldBalancers map[string]*Balancer, shouldAppend bool) ([]*Rule, map[string]*Balancer, error) {
 	var newRules []*Rule
 	newBalancers := make(map[string]*Balancer)
 	existTags := make(map[string]bool, len(oldRules)+len(config.Rule))
@@ -158,23 +197,38 @@ func (r *Router) ReloadRules(config *Config, shouldAppend bool) error {
 			existTags[rule.RuleTag] = true
 		}
 	}
+	// Elarni: what a build that fails has made is closed, not left to run.
+	made := len(newRules)
+	failed := func(err error) ([]*Rule, map[string]*Balancer, error) {
+		closeWebhooks(newRules[made:])
+		return nil, nil, err
+	}
 
 	for _, rule := range config.BalancingRule {
 		if _, found := newBalancers[rule.Tag]; found {
-			return errors.New("duplicate balancer tag")
+			return failed(errors.New("duplicate balancer tag"))
 		}
 		balancer, err := rule.Build(r.ohm, r.dispatcher)
 		if err != nil {
-			return err
+			return failed(err)
 		}
+		balancer.tag = rule.Tag
 		balancer.InjectContext(r.ctx)
+		// Elarni: a balancer that stays keeps the outbound it was told to use. Failover in the core
+		// selects its server that way, and a change of the per-app rules replaces every balancer.
+		if old, kept := oldBalancers[rule.Tag]; kept {
+			balancer.override.Put(old.override.Get())
+		}
 		newBalancers[rule.Tag] = balancer
+	}
+	if reloadRulesCopied != nil {
+		reloadRulesCopied()
 	}
 
 	for _, rule := range config.Rule {
 		cond, err := rule.BuildCondition()
 		if err != nil {
-			return err
+			return failed(err)
 		}
 		rr := &Rule{
 			Condition:      cond,
@@ -185,20 +239,22 @@ func (r *Router) ReloadRules(config *Config, shouldAppend bool) error {
 			fallback:       rule.GetFallback(),
 		}
 		if rr.RuleTag != "" && existTags[rr.RuleTag] {
-			return errors.New("duplicate ruleTag ", rr.RuleTag)
+			return failed(errors.New("duplicate ruleTag ", rr.RuleTag))
 		}
 		existTags[rr.RuleTag] = true
 		if wh := rule.GetWebhook(); wh != nil {
 			notifier, err := NewWebhookNotifier(wh)
 			if err != nil {
-				return err
+				return failed(err)
 			}
 			rr.Webhook = notifier
 		}
+		// Appended before the checks below, so that a failure closes its webhook too.
+		newRules = append(newRules, rr)
 		if btag := rule.GetBalancingTag(); len(btag) > 0 {
 			brule, found := newBalancers[btag]
 			if !found {
-				return errors.New("balancer ", btag, " not found")
+				return failed(errors.New("balancer ", btag, " not found"))
 			}
 			rr.Balancer = brule
 		}
@@ -206,16 +262,8 @@ func (r *Router) ReloadRules(config *Config, shouldAppend bool) error {
 		if r.ownProxies != nil {
 			r.ownProxies.guard(rr)
 		}
-		newRules = append(newRules, rr)
 	}
-
-	r.balancers.Store(&newBalancers)
-	r.rules.Store(&newRules)
-	r.holdOwnerPrefetch(newRules)
-	if !shouldAppend {
-		closeWebhooks(oldRules)
-	}
-	return nil
+	return newRules, newBalancers, nil
 }
 
 // RemoveRule implements routing.Router.
@@ -226,6 +274,10 @@ func (r *Router) RemoveRule(tag string) error {
 
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	// Elarni: a rule taken from one of several rule sets would stay in the others.
+	if len(r.sets) != 0 {
+		return errors.New("rules are not taken from one of several rule sets")
+	}
 
 	oldRules := *r.rules.Load()
 	newRules := make([]*Rule, 0, len(oldRules))
@@ -256,7 +308,11 @@ func (r *Router) ListRule() []routing.Route {
 	return ruleList
 }
 
-func (r *Router) pickRouteInternal(ctx routing.Context) (*Rule, routing.Context, error) {
+func (r *Router) pickRouteInternal(ctx routing.Context, chosen *selection) (*Rule, routing.Context, error) {
+	// Elarni: the rules, the way names are resolved and the DNS of the server this decision began
+	// under (rule_sets.go).
+	rules, domainStrategy, client := r.content(chosen)
+
 	// SkipDNSResolve is set from DNS module.
 	// the DOH remote server maybe a domain name,
 	// this prevents cycle resolving dead loop
@@ -264,15 +320,13 @@ func (r *Router) pickRouteInternal(ctx routing.Context) (*Rule, routing.Context,
 
 	// Elarni: a connection that already has its real IP (TUN) is routed by it without a lookup. The
 	// dispatcher replaces a FakeDNS target with its domain, so such a target still resolves here.
-	if r.domainStrategy == Config_IpOnDemand && !skipDNSResolve && len(ctx.GetTargetIPs()) == 0 {
-		ctx = routing_dns.ContextWithDNSClient(ctx, r.dns)
+	if domainStrategy == Config_IpOnDemand && !skipDNSResolve && len(ctx.GetTargetIPs()) == 0 {
+		ctx = routing_dns.ContextWithDNSClient(ctx, client)
 	}
 
-	rules := *r.rules.Load()
-
-	secondPass := r.domainStrategy == Config_IpIfNonMatch && len(ctx.GetTargetDomain()) != 0 && !skipDNSResolve
+	secondPass := domainStrategy == Config_IpIfNonMatch && len(ctx.GetTargetDomain()) != 0 && !skipDNSResolve
 	first := ctx
-	second := func() routing.Context { return routing_dns.ContextWithDNSClient(ctx, r.dns) }
+	second := func() routing.Context { return routing_dns.ContextWithDNSClient(ctx, client) }
 
 	// Elarni: a connection from the TUN has the address the app dialed and, after sniffing, a name
 	// that is used for routing only. IPIfNonMatch means "by name first, by address if no name
@@ -287,7 +341,7 @@ func (r *Router) pickRouteInternal(ctx routing.Context) (*Rule, routing.Context,
 	nameFirst := false
 	if dialed := ctx.GetTargetIPs(); len(dialed) != 0 {
 		secondPass = false
-		if r.domainStrategy == Config_IpIfNonMatch && len(ctx.GetTargetDomain()) != 0 && routedByNameFirst(dialed) {
+		if domainStrategy == Config_IpIfNonMatch && len(ctx.GetTargetDomain()) != 0 && routedByNameFirst(dialed) {
 			secondPass = true
 			nameFirst = true
 			first = nameOnlyContext{ctx}
@@ -357,20 +411,30 @@ func (r *Router) guardOwnProxies() {
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	old := *r.rules.Load()
-	if !slices.ContainsFunc(old, func(rule *Rule) bool { return rule.matchesProcess }) {
-		return
-	}
-	rules := make([]*Rule, len(old))
-	for i, rule := range old {
-		if rule.matchesProcess {
-			guarded := *rule
-			r.ownProxies.guard(&guarded)
-			rule = &guarded
+	guarded := func(old []*Rule) ([]*Rule, bool) {
+		if !slices.ContainsFunc(old, func(rule *Rule) bool { return rule.matchesProcess }) {
+			return nil, false
 		}
-		rules[i] = rule
+		rules := make([]*Rule, len(old))
+		for i, rule := range old {
+			if rule.matchesProcess {
+				guarded := *rule
+				r.ownProxies.guard(&guarded)
+				rule = &guarded
+			}
+			rules[i] = rule
+		}
+		return rules, true
 	}
-	r.rules.Store(&rules)
+	if rules, changed := guarded(*r.rules.Load()); changed {
+		r.rules.Store(&rules)
+	}
+	// Elarni: and of every rule set, in use or not.
+	for _, set := range r.sets {
+		if rules, changed := guarded(*set.rules.Load()); changed {
+			set.rules.Store(&rules)
+		}
+	}
 }
 
 // Start implements common.Runnable.
@@ -402,7 +466,7 @@ func (r *Router) Close() error {
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	closeWebhooks(*r.rules.Load())
+	closeWebhooks(r.everyRule())
 	r.holdOwnerPrefetch(nil)
 	return nil
 }

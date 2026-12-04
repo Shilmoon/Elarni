@@ -118,6 +118,7 @@ func TestLinuxWorkerFixture(t *testing.T) {
 	}
 	if mode == "events" {
 		_ = linuxWriteFrame(os.Stdout, linuxReply{Logs: []xray.LogEntry{{Seq: 1, Level: "info", Text: "fixture"}}})
+		_ = linuxWriteFrame(os.Stdout, linuxReply{Failover: &xray.FailoverStatus{Seq: 1, Active: "a"}})
 		_ = linuxWriteFrame(os.Stdout, linuxReply{Lost: true})
 	}
 	// Until the owner closes the input. A reload is answered as the worker does: still running,
@@ -805,10 +806,11 @@ func TestLinuxBrokerTellsEventsFromReplies(t *testing.T) {
 	if err != nil || !reply.Ready {
 		t.Fatal("start failed", err)
 	}
-	for _, want := range []string{"logs", "lost"} {
+	for _, want := range []string{"logs", "failover", "lost"} {
 		select {
 		case event := <-events:
-			if want == "logs" && len(event.Logs) != 1 || want == "lost" && !event.Lost {
+			if want == "logs" && len(event.Logs) != 1 || want == "lost" && !event.Lost ||
+				want == "failover" && (event.Failover == nil || event.Failover.Active != "a") {
 				t.Fatalf("event %+v, want %s", event, want)
 			}
 		case <-time.After(10 * time.Second):

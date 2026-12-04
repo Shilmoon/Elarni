@@ -1,6 +1,7 @@
 import 'dart:convert';
 import 'dart:math';
 import 'desktop_catalog.dart';
+import 'tunnel_channel.dart';
 
 // Monotonic policy state; the owning backend serializes I/O and persists episodes.
 final class DesktopAutomation {
@@ -104,6 +105,394 @@ final class DesktopAutomation {
     }
   }
 
+  // The core changes servers by itself, without a restart, among the servers
+  // it was started with (Vendor/libXray/xray/failover.go). These say which
+  // ones, what it is told about them, and what its status tells the app.
+
+  /// The servers a core runs, by their IDs, each with the routing profile
+  /// that is on for it.
+  static Map<String, ({CatalogMap node, CatalogMap? route})> _coreRunnable(
+    DesktopCatalog catalog,
+  ) {
+    final on = {
+      for (final route in catalog.routes)
+        if (route['enabled'] == true) route['id']: route,
+    };
+    final assignments = catalog.data['assignments'];
+    return {
+      for (final source in catalog.sources)
+        for (final node in catalogList(source['nodes']))
+          if (node case {'format': 'xrayProfile', 'id': final String id})
+            id: (
+              node: node,
+              route: assignments is Map ? on[assignments[source['id']]] : null,
+            ),
+    };
+  }
+
+  /// The links a routing profile takes its geofiles from; a server without a
+  /// profile that is on has none.
+  static List<Object?> geofileLinks(CatalogMap? route) => [
+    for (final key in ['Geoipurl', 'Geositeurl'])
+      (route?['profile'] is Map ? (route!['profile']! as Map)[key] : null) ??
+          '',
+  ];
+
+  // Xray reads a leading ! on an IP rule like one before the code.
+  static final _geodataSelector = RegExp(
+    r'^!*(geoip:|geosite:|ext:|ext-ip:|ext-site:|ext-domain:)',
+    caseSensitive: false,
+  );
+
+  /// The lists of the geofiles that a routing profile and the servers under
+  /// it name, as their rules write them: [needed] by its Proxy rules and its
+  /// servers, [skipped] when the files lack them, which Direct and Block
+  /// rules and domestic DNS domains may name and the core then reads as empty
+  /// ones.
+  static ({Set<String> needed, Set<String> skipped}) geodataNames(
+    DesktopCatalog catalog,
+    CatalogMap route,
+  ) {
+    final needed = <String>{}, skipped = <String>{};
+    void collect(Object? value, Set<String> into) {
+      if (value is Map) {
+        for (final entry in value.entries) {
+          collect(entry.key, into);
+          collect(entry.value, into);
+        }
+      }
+      if (value is List) {
+        for (final item in value) collect(item, into);
+      }
+      if (value is String && _geodataSelector.hasMatch(value)) into.add(value);
+    }
+
+    final model = catalogMap(route['routeModel'] ?? <String, Object?>{});
+    final dns = catalogMap(model['dnsPolicy'] ?? <String, Object?>{});
+    for (final rule in catalogList(model['rules'])) {
+      collect(
+        rule,
+        {'direct', 'block'}.contains(rule['action']) ? skipped : needed,
+      );
+    }
+    collect(dns['domesticDomains'], skipped);
+    collect({
+      ...model,
+      'rules': null,
+      'dnsPolicy': {...dns, 'domesticDomains': null},
+    }, needed);
+    final assignments = catalog.data['assignments'];
+    for (final source in catalog.sources) {
+      if (assignments is Map && assignments[source['id']] == route['id']) {
+        for (final node in catalogList(source['nodes'])) {
+          collect(node['config'], needed);
+        }
+      }
+    }
+    return (needed: needed, skipped: skipped);
+  }
+
+  /// The list of a geofile that a rule's [selector] names, as the files'
+  /// preparation reports one it left empty ("geoip:ru" in a profile's
+  /// "skippedGeodata"); null for a selector that names a file whole.
+  static String? geodataList(String selector) {
+    final negation = RegExp('^!+');
+    final bare = selector.toLowerCase().replaceFirst(negation, '');
+    for (final file in const ['geoip:', 'geosite:']) {
+      if (!bare.startsWith(file)) continue;
+      final code = bare
+          .substring(file.length)
+          .replaceFirst(negation, '')
+          .split('@')
+          .first;
+      return code.isEmpty ? null : '$file$code';
+    }
+    return null;
+  }
+
+  /// The most the servers a core is given besides the selected one may weigh
+  /// together, as the compiler's request writes them ([coreCandidates]). A
+  /// routing profile with managed lists is megabytes, and the request writes
+  /// it again for each server under it; the compiler reads 64 MiB at most.
+  static const coreServersBytes = 8 * 1024 * 1024;
+
+  /// The servers the core may move to when the selected one fails: the
+  /// allowed ones, in the user's order. Each is compiled as its own tunnel
+  /// ([coreCandidates]), and the compiler takes the first eight whose tunnel
+  /// can share a core with the selected server's. One whose config and
+  /// routing profile do not fit [budget] beside the ones before it is passed
+  /// over: recovery reaches it by a restart.
+  static List<String> coreBackups(
+    CatalogMap config,
+    DesktopCatalog catalog, {
+    int budget = coreServersBytes,
+  }) {
+    final selected = catalog.selected, ids = config['nodeIDs'];
+    if (config['enabled'] != true ||
+        config['policy'] == 'fixed' ||
+        selected == null ||
+        ids is! List ||
+        !ids.contains(selected))
+      return const [];
+    final runnable = _coreRunnable(catalog);
+    if (!runnable.containsKey(selected)) return const [];
+    // A profile is encoded once, whichever of the servers run under it.
+    final sizes = Map<Object, int>.identity();
+    int size(Object? value) =>
+        value == null ? 0 : sizes[value] ??= jsonEncode(value).length;
+    final backups = <String>[];
+    var left = budget;
+    for (final id in ids.whereType<String>()) {
+      final server = runnable[id];
+      if (id == selected || server == null) continue;
+      final weight =
+          size(server.node['config']) + size(server.route?['routeModel']);
+      if (weight > left) continue;
+      left -= weight;
+      backups.add(id);
+      if (backups.length == 16) break;
+    }
+    return backups;
+  }
+
+  /// The SHA-256 digests of the original downloaded geofiles for each link
+  /// configured on [route] (`geoip`, `geosite`); null if any configured link
+  /// has no recorded digest (so its contents cannot be verified equal across
+  /// different asset revisions).
+  static Map<String, String>? geofileDigests(CatalogMap? route) {
+    final links = geofileLinks(route);
+    final names = const ['geoip', 'geosite'];
+    final wanted = <String>[
+      for (var i = 0; i < names.length; i++)
+        if (links[i] is String && (links[i]! as String).isNotEmpty) names[i],
+    ];
+    if (wanted.isEmpty) return const {};
+    final byName = <String, String>{};
+    for (final file in catalogList(route?['geofiles'])) {
+      if (file case {'name': final String name, 'originalSha256': final String digest}
+          when digest.isNotEmpty) {
+        byName[name] = digest;
+      }
+    }
+    final result = <String, String>{};
+    for (final name in wanted) {
+      final digest = byName[name];
+      if (digest == null) return null;
+      result[name] = digest;
+    }
+    return result;
+  }
+
+  /// What the compiler is given of each of [backups], its request's
+  /// "failoverCandidates": the server, and what its own start would compile
+  /// it under, the routing profile that is on for it and its IP preference.
+  /// A backup whose tunnel has other rules or another DNS than the selected
+  /// server's brings them as a rule set, which the core changes to with the
+  /// server (native/elarni-domain/src/rule_sets.rs). The core holds the
+  /// geofiles of the selected server's profile: "sameGeofiles" says that the
+  /// backup's own tunnel reads the same lists there. Those are the lists of
+  /// its own profile when both take them from the same links with matching
+  /// downloaded file digests, its own preparation found the ones it needs, and
+  /// each list its rules name is in both profiles' files or in neither: the
+  /// held files keep its lists (DesktopProxy._assetSelectors), with an empty
+  /// one for a list the link's file lacked, where a rule matches nothing and a
+  /// negated one everything.
+  static List<CatalogMap> coreCandidates(
+    DesktopCatalog catalog,
+    List<String> backups,
+  ) {
+    final runnable = _coreRunnable(catalog);
+    final inherited = TunnelSettings.fromMap(
+      catalogMap(catalog.data['settings'] ?? const <String, Object?>{}),
+    ).profilePreferredIP;
+    final own = runnable[catalog.selected]?.route;
+    final held = jsonEncode(geofileLinks(own));
+    final ownDigests = geofileDigests(own);
+    Set<Object?> empty(CatalogMap? route) => {
+      ...?(route?['skippedGeodata'] as List?),
+    };
+    bool sameLists(CatalogMap? route) {
+      if (route?['id'] == own?['id']) return true;
+      if (jsonEncode(geofileLinks(route)) != held) return false;
+      if (route == null) return true;
+      if (route['geofileStatus'] != 'ready') return false;
+      // Verify downloaded source-file contents match across different asset
+      // revisions: two profiles over the same URL may have refreshed at
+      // different times with different list contents.
+      final sameRevision =
+          own?['assetRevision'] is String &&
+          (own!['assetRevision']! as String).isNotEmpty &&
+          own['assetRevision'] == route['assetRevision'];
+      if (!sameRevision) {
+        final itsDigests = geofileDigests(route);
+        if (ownDigests == null ||
+            itsDigests == null ||
+            jsonEncode(ownDigests) != jsonEncode(itsDigests)) {
+          return false;
+        }
+      }
+      // The lists only one of the two profiles' files have; without any, its
+      // rules are not read, which a profile may have megabytes of.
+      final there = empty(own), its = empty(route);
+      final apart = {...there.difference(its), ...its.difference(there)};
+      if (apart.isEmpty) return true;
+      final names = geodataNames(catalog, route);
+      return ![
+        ...names.needed,
+        ...names.skipped,
+      ].map(geodataList).any(apart.contains);
+    }
+
+    return [
+      for (final id in backups)
+        if (runnable[id] ?? (throw desktopError('invalid_automation')) case (
+          :final node,
+          :final route,
+        ))
+          {
+            'server': node['config'],
+            'routes': route?['routeModel'],
+            if (node['ipPreference'] ?? inherited case final String preference
+                when preference != 'inherit')
+              'preferredIp': preference,
+            'sameGeofiles': sameLists(route),
+          },
+    ];
+  }
+
+  /// Whether a tunnel whose core changes between the servers [running] starts
+  /// again under [config] and [catalog]: the core keeps the servers it was
+  /// started with, so one that recovery may no longer use from the selected
+  /// one, or that was [revised] since, stays its server as it was until a new
+  /// start. The selected one is among them once the selection followed the
+  /// core, and what a new start would take need not name them all.
+  static bool coreServersChanged(
+    Iterable<String> running,
+    CatalogMap config,
+    DesktopCatalog catalog, {
+    required bool Function(String id) revised,
+  }) {
+    final selected = catalog.selected, ids = config['nodeIDs'];
+    final others = [
+      for (final id in running)
+        if (id != selected) id,
+    ];
+    if (others.isEmpty) return false;
+    if (config['enabled'] != true ||
+        config['policy'] == 'fixed' ||
+        selected == null ||
+        ids is! List ||
+        !ids.contains(selected))
+      return true;
+    final runnable = _coreRunnable(catalog);
+    return !runnable.containsKey(selected) ||
+        others.any(
+          (id) => !ids.contains(id) || !runnable.containsKey(id) || revised(id),
+        );
+  }
+
+  /// The backup each outbound of compileProfile's "failover" ([compiled],
+  /// for the [backups] it was given as candidates) is of, in the core's order.
+  static Map<String, String> coreServers(
+    Object? compiled,
+    List<String> backups,
+  ) => {
+    if (compiled case {'members': final List members})
+      for (final member in members.skip(1))
+        if (member case {
+          'tag': final String tag,
+          'candidate': final int candidate,
+        } when candidate >= 0 && candidate < backups.length)
+          tag: backups[candidate],
+  };
+
+  /// What the core is asked to change servers by: [spec], its request's
+  /// "failover", and the server each of the outbounds it names is. [compiled]
+  /// is compileProfile's "failover" for the [backups] it was given as
+  /// candidates, and
+  /// [prepared] that config once its addresses are resolved, where a server
+  /// that has none is a closed outbound. Null when there is nothing to move
+  /// to, or nothing to tell a server that answers by.
+  static ({CatalogMap spec, Map<String, String> nodes})? corePlan({
+    required CatalogMap prepared,
+    required Object? compiled,
+    required String selected,
+    required List<String> backups,
+    required List<CatalogMap> targets,
+    required List<CatalogMap> transfers,
+  }) {
+    if (compiled is! Map) return null;
+    final balancer = compiled['balancer'], members = compiled['members'];
+    final routing = prepared['routing'], outbounds = prepared['outbounds'];
+    final balancers = routing is Map ? routing['balancers'] : null;
+    if (balancer is! String ||
+        members is! List ||
+        outbounds is! List ||
+        balancers is! List ||
+        !balancers.any((item) => item is Map && item['tag'] == balancer))
+      return null;
+    final open = {
+      for (final outbound in outbounds)
+        if (outbound is Map && outbound['protocol'] != 'blackhole')
+          outbound['tag'],
+    };
+    final nodes = <String, String>{};
+    for (final (index, member) in members.indexed) {
+      if (member is! Map) return null;
+      final tag = member['tag'], server = member['candidate'];
+      if (tag is! String) return null;
+      // The first is the selected server's own outbound; the tunnel does not
+      // start without it.
+      if (index == 0) {
+        if (!open.contains(tag)) return null;
+        nodes[tag] = selected;
+      } else if (server is int &&
+          server >= 0 &&
+          server < backups.length &&
+          open.contains(tag)) {
+        nodes[tag] = backups[server];
+      }
+    }
+    List<CatalogMap> pages(List<CatalogMap> from) => [
+      for (final page in from.take(8))
+        if (page['url'] case final String url) {'url': url},
+    ];
+    final asked = pages(targets), fetched = pages(transfers);
+    if (nodes.length < 2 || asked.isEmpty) return null;
+    return (
+      spec: {
+        'balancer': balancer,
+        'members': nodes.keys.toList(),
+        'targets': asked,
+        if (fetched.isNotEmpty) 'transfers': fetched,
+      },
+      nodes: nodes,
+    );
+  }
+
+  /// The core's failover status as the app reports it: by server, since an
+  /// outbound's name is the tunnel's own. Null for a status that names none
+  /// of [nodes], the servers of the running tunnel.
+  static CatalogMap? coreStatus(CatalogMap status, Map<String, String> nodes) {
+    final active = nodes[status['active']];
+    if (active == null) return null;
+    return {
+      'activeNodeID': active,
+      'switches': status['switches'] is int ? status['switches'] : 0,
+      'exhausted': status['exhausted'] == true,
+      'members': [
+        for (final member in status['members'] as List? ?? const [])
+          if (member is Map)
+            if (nodes[member['tag']] case final node?)
+              {
+                'nodeID': node,
+                'state': member['state'],
+                if (member['reason'] is String) 'reason': member['reason'],
+              },
+      ],
+    };
+  }
+
   CatalogMap get episode => {
     'attempts': attempts,
     'exhausted': exhausted,
@@ -118,6 +507,7 @@ final class DesktopAutomation {
     lastOptimization = null;
     healthAt = null;
     failures = 0;
+    _coreWaitFrom = null;
   }
 
   void rearm(double now) {
@@ -189,6 +579,7 @@ final class DesktopAutomation {
     attempts = failures = exhaustions = 0;
     exhausted = false;
     episodeStarted = retryAt = null;
+    _coreWaitFrom = null;
     healthAt = now + 30;
     status = 'healthy';
   }
@@ -208,6 +599,26 @@ final class DesktopAutomation {
   /// by [deadline].
   static bool sampledProbeFits(double now, double deadline, int timeout) =>
       now + probeSeconds(timeout, roundSamples) <= deadline;
+
+  // How long failed checks are left to a core that changes servers by
+  // itself, from the first one in a row.
+  static const coreWaitSeconds = 60;
+  double? _coreWaitFrom;
+
+  // Whether this failed check is left to the core that changes servers by
+  // itself, and only reports: the core has seen the same traffic fail and is
+  // moving, or found the server alive by its own probe. That probe goes out
+  // through the server, while this check comes in through the tunnel, so a
+  // minute of failed checks with the core where it was (a pass, or a move the
+  // selection followed, starts the wait over) is this controller's to repair.
+  bool leftToCore(double now, {int? recheck}) {
+    _coreWaitFrom ??= now;
+    if (now - _coreWaitFrom! >= coreWaitSeconds) return false;
+    failures = 0;
+    healthAt = now + (recheck ?? recheckSeconds);
+    status = 'healthFailure';
+    return true;
+  }
 
   // True when this failed check fails over: the third in a row, or a retry's.
   // The next check comes sooner than after a pass, so a dead server is left
