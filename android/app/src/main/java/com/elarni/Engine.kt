@@ -130,6 +130,42 @@ class Engine(private val app: ElarniApplication, private val assets: RoutingAsse
             }
         }?.first
     }
+    /** The default network when it is physical and this app is outside its own VPN; null when offline or inside a VPN,
+     *  where Android hides the underlying network and [physical] can only guess it. */
+    private fun defaultPhysical(): Network? {
+        if (service?.selfOnly == true) return null
+        val connectivity = connectivity
+        return connectivity.activeNetwork?.takeIf { isPhysical(connectivity.getNetworkCapabilities(it)) }
+    }
+    /** Serializes the core's resolver under its own short lock (outside [Native.runtimeLock] and the repository's mutex). */
+    private val resolver = ResolverState(
+        currentNetwork = ::defaultPhysical,
+        readLink = { network -> connectivity.getLinkProperties(network)?.let { ResolverLink(it.dnsServers, it.isPrivateDnsActive, it.privateDnsServerName) } },
+        apply = { servers -> LibXray.setDNS(app.socketController, servers) },
+        clear = { LibXray.resetDNS() },
+    )
+    /** The strict Private DNS provider of the identified physical network the running core's resolver follows, which apps
+     *  ask instead of the tunnel's DNS; null otherwise. Read by the repository's publish. */
+    val privateDnsHost: String? get() = resolver.privateDnsHost
+    /** The configured bootstrap DNS address and whether it is the default ([Settings.DEFAULT_BOOTSTRAP_DNS], 1.1.1.1),
+     *  which is always asked after the network's DNS servers; any other address is asked before them. */
+    private fun bootstrap(settings: JSONObject): Pair<InetAddress, Boolean> {
+        val address = Settings.numericAddress(settings.getString("bootstrapDNS"))
+        return address to (address.hostAddress == Settings.DEFAULT_BOOTSTRAP_DNS)
+    }
+    /** Whether the installed resolver currently follows [network]. */
+    fun followsResolver(network: Network) = resolver.follows(network)
+    /** The physical network or its DNS servers changed: the running core's lookups follow the current identified physical
+     *  network with the bootstrap settings it started with, without a restart. A core that does not run takes the network
+     *  as it starts. A list the core refuses keeps the one it has. */
+    fun updateResolver() = resolver.update()
+    /** The default network moved or went: re-apply the installed resolver now, outside the repository's and runtime locks,
+     *  so lookups do not keep asking or reading the cache of the old network while another task holds those locks. */
+    fun resolverNetworkChanged() = resolver.networkChanged()
+    /** [network]'s DNS servers or Private DNS changed. When the installed resolver follows it, re-apply it now, outside the
+     *  repository's and runtime locks, with the bootstrap server it was applied with. Returns whether the resolver or
+     *  Private DNS host changed. */
+    fun resolverLinkChanged(network: Network): Boolean = resolver.linkChanged(network)
     fun attach(owner: ElarniVpnService) { service = owner }
     fun detach(owner: ElarniVpnService) { if (service === owner) service = null }
     /** [answers]: names looked up before, by [lookUp]; another name is looked up now. */
@@ -229,12 +265,12 @@ class Engine(private val app: ElarniApplication, private val assets: RoutingAsse
             app.vpnOwner = if (vpn) owner else null
             app.requiresProtection = vpn
             LibXray.useAndroidAssets(directory)
-            val dnsAddress = Settings.numericAddress(setting.getString("bootstrapDNS")).hostAddress!!
-            LibXray.setDNS(app.socketController, if (dnsAddress.contains(':')) "[$dnsAddress]:53" else "$dnsAddress:53")
             LibXray.setAndroidSessionLimits(setting.getInt("tcpMaxConnections").toLong(), setting.getInt("udpMaxConnections").toLong())
             val limit = setting.getInt("memoryLimitMB").let { if (it == 0) 192 else it }
             Native.call("setMemoryLimit", obj("bytes" to limit.toLong() * 1024 * 1024))
             if (vpn) LibXray.setTunFD(owner.establishTunnel(setting).toLong())
+            // After establishTunnel, so service.selfOnly is known before deciding whether a physical network's DNS may be used.
+            bootstrap(setting).let { (server, useDefault) -> resolver.install(server, useDefault) }
             valid()
             Native.call("runXrayFromJson", obj("configJSON" to config.toString()))
             LibXray.setTunFD(-1)
@@ -257,8 +293,8 @@ class Engine(private val app: ElarniApplication, private val assets: RoutingAsse
         finally {
             running = false; activeAssets = ""; fetchProxy = null; sessionAuth = null; listedUids = null; endpoints = null
             runCatching { LibXray.setTunFD(-1) }
+            resolver.reset()
             if (releaseTunnel) service?.closeTunnel()
-            LibXray.resetDNS()
             app.requiresProtection = false; app.vpnOwner = null
             runCatching { LibXray.useAndroidAssets("") }
         }

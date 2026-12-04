@@ -97,16 +97,22 @@ class ElarniApplication : Application() {
             val physical = engine.physical()
             val moved = synchronized(watch) { watch.changed(left?.networkHandle, link?.networkHandle, engine.network?.networkHandle, physical?.networkHandle, engine.service?.selfOnly == true) }
             repository.scope.launch {
-                if (moved) LibXray.socketPathChanged()
+                if (moved) { repository.engine.resolverNetworkChanged(); LibXray.socketPathChanged() }
                 repository.networkChanged()
             }
         }
         // The default network moved or went, which its callback published already ([NetworkWatch.defaultAvailable]): new
-        // sockets already leave through the new one. The core's pooled connections move as well, and downloads still on the
-        // old path stop, rather than hold the repository lock until they time out; server checks keep running, as a
-        // cancelled one would count as a failure.
+        // sockets already leave through the new one. The core's resolver switches to the new network at once (outside the
+        // repository's and runtime locks), its pooled connections move as well, and downloads still on the old path stop,
+        // rather than hold the repository lock until they time out; server checks keep running, as a cancelled one would
+        // count as a failure.
         fun moved() {
-            repository.scope.launch { Native.cancelOperations("Fetch"); LibXray.socketPathChanged(); repository.networkChanged() }
+            repository.scope.launch {
+                repository.engine.resolverNetworkChanged()
+                Native.cancelOperations("Fetch")
+                LibXray.socketPathChanged()
+                repository.networkChanged()
+            }
         }
         // Registering replays each network's state, and capability updates such as signal strength change nothing read here:
         // the watch passes on only what changed. The physical network the app would choose ranks networks by validation and
@@ -126,7 +132,17 @@ class ElarniApplication : Application() {
                 if (synchronized(watch) { watch.capabilities(network.networkHandle, capabilitySignature(capabilities)) }) changed()
             }
             override fun onLinkPropertiesChanged(network: Network, properties: LinkProperties) {
-                if (synchronized(watch) { watch.link(network.networkHandle, linkSignature(properties)) }) changed(link = network)
+                val dns = dnsSignature(properties.dnsServers, properties.isPrivateDnsActive, properties.privateDnsServerName)
+                val (path, resolver) = synchronized(watch) { watch.link(network.networkHandle, linkSignature(properties)) to watch.dns(network.networkHandle, dns) }
+                // DNS changed (or the followed network delivered its first link properties after a move): the core's
+                // resolver takes the network's new servers, or the bootstrap server alone once Private DNS is on, right
+                // away, outside the repository's and runtime locks ([Engine.resolverLinkChanged]). Only DNS changed:
+                // the path stays, and the repository's pass updates Home's Private DNS notice.
+                if (resolver || repository.engine.followsResolver(network)) repository.scope.launch {
+                    val updated = repository.engine.resolverLinkChanged(network)
+                    if (!path && (resolver || updated)) repository.networkChanged()
+                }
+                if (path) changed(link = network)
             }
             override fun onLost(network: Network) { if (synchronized(watch) { watch.lost(network.networkHandle) }) changed(left = network) }
         })

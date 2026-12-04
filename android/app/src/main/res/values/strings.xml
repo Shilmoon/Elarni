@@ -600,7 +600,10 @@
     <string name="tls_fragmentation">TLS fragmentation</string>
     <string name="traffic_sniffing">Traffic sniffing</string>
     <string name="bootstrap_dns_server">Bootstrap DNS server</string>
-    <string name="numeric_ipv4_or_ipv6_address_used">Numeric IPv4 or IPv6 address used outside the tunnel to resolve upstream servers.</string>
+    <string name="numeric_ipv4_or_ipv6_address_used">Numeric IPv4 or IPv6 address for lookups outside the tunnel. The core’s own lookups also ask your network’s DNS servers, in plain text outside the tunnel, but not while Android’s Private DNS is on. At first any other address you set is asked before them and the default 1.1.1.1 after them; from then on the server that answered last is asked first.</string>
+    <string name="private_dns_on">Private DNS is on (%1$s)</string>
+    <string name="private_dns_rule_notice">Apps use that DNS provider instead of Elarni for lookups. Elarni’s DNS settings and DNS-based rules do not apply to those lookups.</string>
+    <string name="private_dns_open_settings">Open settings</string>
     <string name="dns_override">DNS override</string>
     <string name="let_other_apps_control_the_connection">Let other apps control the connection</string>
     <string name="automation_apps_such_as_tasker_can">Automation apps such as Tasker can connect and disconnect with the control key. Shortcuts lists what they send.</string>

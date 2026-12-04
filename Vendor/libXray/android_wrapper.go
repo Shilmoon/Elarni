@@ -70,8 +70,8 @@ func SetAndroidProtectDirectory(directory string) {
 	shadowquic.SetProtectDirectory(directory)
 }
 
-// SetDNS installs an Android VPN-aware process resolver. server must be an IP
-// endpoint such as 8.8.8.8:53 or [2001:4860:4860::8888]:53.
+// SetDNS installs or updates the Android VPN-aware process resolver. server
+// lists comma-separated numeric IPv4 or bracketed IPv6 endpoints with ports.
 func SetDNS(controller DialerController, server string) error {
 	if controller == nil {
 		return errors.New("dns dialer controller is nil")

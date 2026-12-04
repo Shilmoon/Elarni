@@ -77,6 +77,13 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
   mobile data. It restarts only when a server address cannot work on the new network, such as one
   your Wi-Fi's own DNS gave, or when a server that could not be found at connect now can, also with
   that setting off. A transfer stall seen on Wi-Fi no longer counts against the server on mobile data.
+- Android: the core's own DNS lookups, such as a server's name, now also ask your network's DNS
+  servers, in plain text outside the tunnel, and then 1.1.1.1, so a network that blocks 1.1.1.1 no
+  longer makes them fail. While Android's Private DNS is on they ask only the bootstrap server, as
+  before. At first any other bootstrap server you set is asked before the network's servers and the
+  default 1.1.1.1 after them; from then on the server that answered last is asked first. Home also
+  tells you when Android's Private DNS is set to a provider, which sends apps' lookups past Elarni's
+  DNS settings and rules.
 - The iPhone no longer restarts the connection when it moves between Wi-Fi and mobile data, which
   cut every open connection: those that can go on over the new network are kept. On macOS and the
   iPhone the app now reacts to a new network after 1 second instead of 6.
