@@ -13,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	xnet "github.com/xtls/xray-core/common/net"
 	"golang.org/x/net/dns/dnsmessage"
 )
 
@@ -795,6 +796,60 @@ func TestResolverDialsWhileTheGlobalResolverIsSwapped(t *testing.T) {
 	for i := range 20 {
 		lookupA(t, resolver, 2*time.Second, fmt.Sprintf("r%d.ok.test.", i))
 	}
+	close(done)
+	<-swapped
+}
+
+// Elarni (2.3): concurrent live lookups through net.DefaultResolver and xnet.DefaultResolver while
+// setDNS updates the server list and resetDNS clears it must be completely race-free (-race).
+func TestConcurrentDefaultResolverReadsAndSwapsAreRaceFree(t *testing.T) {
+	first := startFakeDNSWith(t, func(s *fakeDNS) { s.a = [4]byte{198, 51, 100, 11} })
+	second := startFakeDNSWith(t, func(s *fakeDNS) { s.a = [4]byte{198, 51, 100, 12} })
+	t.Cleanup(resetDNS)
+	if err := setDNS(first.address(), nil, time.Millisecond); err != nil {
+		t.Fatal(err)
+	}
+
+	done := make(chan struct{})
+	swapped := make(chan struct{})
+	go func() {
+		defer close(swapped)
+		for i := 0; ; i++ {
+			select {
+			case <-done:
+				return
+			default:
+			}
+			target := first.address()
+			if i%2 == 1 {
+				target = second.address()
+			}
+			if err := setDNS(target, nil, time.Millisecond); err != nil {
+				panic(err)
+			}
+			if i%5 == 4 {
+				resetDNS()
+			}
+		}
+	}()
+
+	var wg sync.WaitGroup
+	for g := range 4 {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			for i := range 25 {
+				ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+				if (id+i)%2 == 0 {
+					_, _ = net.DefaultResolver.LookupIPAddr(ctx, fmt.Sprintf("live-%d-%d.ok.test.", id, i))
+				} else {
+					_, _ = xnet.DefaultResolver.LookupNetIP(ctx, "ip4", fmt.Sprintf("live-%d-%d.ok.test.", id, i))
+				}
+				cancel()
+			}
+		}(g)
+	}
+	wg.Wait()
 	close(done)
 	<-swapped
 }

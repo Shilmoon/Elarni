@@ -36,6 +36,14 @@ type Client struct {
 	server        *protocol.ServerSpec
 	policyManager policy.Manager
 	header        []*Header
+
+	// Elarni: H2 proxy connections belong to this outbound Client, not a process-wide map, so
+	// credentials and TLS configs are never shared across outbounds or cores.
+	cachedH2Mutex sync.Mutex
+	cachedH2Conns map[net.Destination]h2Conn
+	retiredH2     map[*http2.ClientConn]net.Conn
+	stopPathWatch func()
+	closed        bool
 }
 
 type h2Conn struct {
@@ -43,10 +51,127 @@ type h2Conn struct {
 	h2Conn  *http2.ClientConn
 }
 
-var (
-	cachedH2Mutex sync.Mutex
-	cachedH2Conns map[net.Destination]h2Conn
-)
+// Close releases cached and retired HTTP/2 proxy connections and stops path-change notifications (Elarni).
+func (c *Client) Close() error {
+	c.cachedH2Mutex.Lock()
+	c.closed = true
+	stop := c.stopPathWatch
+	c.stopPathWatch = nil
+	conns := c.cachedH2Conns
+	c.cachedH2Conns = nil
+	retired := c.retiredH2
+	c.retiredH2 = nil
+	c.cachedH2Mutex.Unlock()
+
+	if stop != nil {
+		stop()
+	}
+	for _, cached := range conns {
+		_ = cached.h2Conn.Close()
+		_ = cached.rawConn.Close()
+	}
+	for cc, rc := range retired {
+		_ = cc.Close()
+		_ = rc.Close()
+	}
+	return nil
+}
+
+func (c *Client) retireCachedH2() {
+	c.cachedH2Mutex.Lock()
+	conns := c.cachedH2Conns
+	c.cachedH2Conns = nil
+	if len(conns) > 0 && !c.closed {
+		if c.retiredH2 == nil {
+			c.retiredH2 = make(map[*http2.ClientConn]net.Conn)
+		}
+		for _, cached := range conns {
+			c.retiredH2[cached.h2Conn] = cached.rawConn
+		}
+	}
+	closed := c.closed
+	c.cachedH2Mutex.Unlock()
+
+	for _, cached := range conns {
+		if closed {
+			_ = cached.h2Conn.Close()
+			_ = cached.rawConn.Close()
+			continue
+		}
+		c.shutdownRetiredH2(cached)
+	}
+}
+
+func (c *Client) shutdownRetiredH2(cached h2Conn) {
+	go func() {
+		_ = cached.h2Conn.Shutdown(context.Background())
+		_ = cached.h2Conn.Close()
+		_ = cached.rawConn.Close()
+		c.cachedH2Mutex.Lock()
+		delete(c.retiredH2, cached.h2Conn)
+		c.cachedH2Mutex.Unlock()
+	}()
+}
+
+func (c *Client) evictH2Conn(dest net.Destination, cc *http2.ClientConn) {
+	c.cachedH2Mutex.Lock()
+	cached, ok := c.cachedH2Conns[dest]
+	if !ok || cached.h2Conn != cc {
+		c.cachedH2Mutex.Unlock()
+		return
+	}
+	delete(c.cachedH2Conns, dest)
+	closed := c.closed
+	if !closed {
+		if c.retiredH2 == nil {
+			c.retiredH2 = make(map[*http2.ClientConn]net.Conn)
+		}
+		c.retiredH2[cached.h2Conn] = cached.rawConn
+	}
+	c.cachedH2Mutex.Unlock()
+
+	if closed {
+		_ = cached.h2Conn.Close()
+		_ = cached.rawConn.Close()
+		return
+	}
+	c.shutdownRetiredH2(cached)
+}
+
+func (c *Client) cacheH2Conn(dest net.Destination, rawConn net.Conn, cc *http2.ClientConn) {
+	c.cachedH2Mutex.Lock()
+	if c.closed {
+		c.cachedH2Mutex.Unlock()
+		go func() {
+			_ = cc.Shutdown(context.Background())
+			_ = cc.Close()
+			_ = rawConn.Close()
+		}()
+		return
+	}
+	if c.stopPathWatch == nil {
+		c.stopPathWatch = internet.OnSocketPathChange(c.retireCachedH2)
+	}
+	if c.cachedH2Conns == nil {
+		c.cachedH2Conns = make(map[net.Destination]h2Conn)
+	}
+	prev, hadPrev := c.cachedH2Conns[dest]
+	c.cachedH2Conns[dest] = h2Conn{
+		rawConn: rawConn,
+		h2Conn:  cc,
+	}
+	if hadPrev && prev.h2Conn != cc {
+		if c.retiredH2 == nil {
+			c.retiredH2 = make(map[*http2.ClientConn]net.Conn)
+		}
+		c.retiredH2[prev.h2Conn] = prev.rawConn
+	}
+	c.cachedH2Mutex.Unlock()
+
+	if hadPrev && prev.h2Conn != cc {
+		c.shutdownRetiredH2(prev)
+	}
+}
 
 // NewClient create a new http client based on the given config.
 func NewClient(ctx context.Context, config *ClientConfig) (*Client, error) {
@@ -118,7 +243,7 @@ func (c *Client) Process(ctx context.Context, link *transport.Link, dialer inter
 	}
 
 	if err := retry.ExponentialBackoff(5, 100).On(func() error {
-		netConn, err := setUpHTTPTunnel(ctx, dest, targetAddr, user, dialer, header, firstPayload)
+		netConn, err := c.setUpHTTPTunnel(ctx, dest, targetAddr, user, dialer, header, firstPayload)
 		if netConn != nil {
 			if _, ok := netConn.(*http2Conn); !ok {
 				if _, err := netConn.Write(firstPayload); err != nil {
@@ -223,7 +348,7 @@ func fillRequestHeader(ctx context.Context, header []*Header) ([]*Header, error)
 }
 
 // setUpHTTPTunnel will create a socket tunnel via HTTP CONNECT method
-func setUpHTTPTunnel(ctx context.Context, dest net.Destination, target string, user *protocol.MemoryUser, dialer internet.Dialer, header []*Header, firstPayload []byte) (net.Conn, error) {
+func (c *Client) setUpHTTPTunnel(ctx context.Context, dest net.Destination, target string, user *protocol.MemoryUser, dialer internet.Dialer, header []*Header, firstPayload []byte) (net.Conn, error) {
 	req := &http.Request{
 		Method: http.MethodConnect,
 		URL:    &url.URL{Host: target},
@@ -317,20 +442,22 @@ func setUpHTTPTunnel(ctx context.Context, dest net.Destination, target string, u
 
 	probe := session.IsProbe(ctx)
 	if !probe {
-		cachedH2Mutex.Lock()
-		cachedConn, cachedConnFound := cachedH2Conns[dest]
-		cachedH2Mutex.Unlock()
+		c.cachedH2Mutex.Lock()
+		cachedConn, cachedConnFound := c.cachedH2Conns[dest]
+		c.cachedH2Mutex.Unlock()
 
 		if cachedConnFound {
 			rc, cc := cachedConn.rawConn, cachedConn.h2Conn
 			if cc.CanTakeNewRequest() {
 				proxyConn, err := connectHTTP2(rc, cc, false)
 				if err != nil {
+					c.evictH2Conn(dest, cc)
 					return nil, err
 				}
 
 				return proxyConn, nil
 			}
+			c.evictH2Conn(dest, cc)
 		}
 	}
 
@@ -360,7 +487,9 @@ func setUpHTTPTunnel(ctx context.Context, dest net.Destination, target string, u
 	case "", "http/1.1":
 		return connectHTTP1(rawConn)
 	case "h2":
-		t := http2.Transport{}
+		t := http2.Transport{
+			ReadIdleTimeout: net.ChromeH2KeepAlivePeriod,
+		}
 		h2clientConn, err := t.NewClientConn(rawConn)
 		if err != nil {
 			rawConn.Close()
@@ -376,20 +505,12 @@ func setUpHTTPTunnel(ctx context.Context, dest net.Destination, target string, u
 		// Probes use dedicated, unshared physical connections so probe cancellation never closes
 		// a shared HTTP/2 connection carrying application streams.
 		if !probe {
-			cachedH2Mutex.Lock()
-			if cachedH2Conns == nil {
-				cachedH2Conns = make(map[net.Destination]h2Conn)
-			}
-
-			cachedH2Conns[dest] = h2Conn{
-				rawConn: rawConn,
-				h2Conn:  h2clientConn,
-			}
-			cachedH2Mutex.Unlock()
+			c.cacheH2Conn(dest, rawConn, h2clientConn)
 		}
 
 		return proxyConn, err
 	default:
+		rawConn.Close()
 		return nil, errors.New("negotiated unsupported application layer protocol: " + nextProto)
 	}
 }

@@ -63,7 +63,11 @@ func (c *H1Conn) post(request []byte) (<-chan error, error) {
 			c.pending = c.pending[:n-1]
 		}
 		c.closed = true
+		empty := len(c.pending) == 0
 		c.mu.Unlock()
+		if empty {
+			c.Conn.Close()
+		}
 		if r.first {
 			return nil, err
 		}

@@ -214,3 +214,26 @@ func TestBurstOfPathChangesRetiresOnceMore(t *testing.T) {
 		t.Fatalf("a burst of %d signals ran %d passes, want 1 or 2", signals, n)
 	}
 }
+
+// Elarni (1.5): releaseClients (core Stop) must also close gRPC connections that were retired
+// by a prior socket path change while still carrying active streams.
+func TestReleaseClientsClosesRetiredConnections(t *testing.T) {
+	r := newRelay(t, echoServer(t))
+	streamSettings := &internet.MemoryStreamConfig{ProtocolName: protocolName, ProtocolSettings: &Config{ServiceName: "svc"}}
+	old := dialFlow(t, r, streamSettings)
+	if err := echoes(old); err != nil {
+		t.Fatal(err)
+	}
+
+	signalMove(t, streamSettings)
+	time.Sleep(3 * probeBound)
+	if old.pooled.GetState() != connectivity.Ready {
+		t.Fatalf("expected healthy retired connection to stay Ready while stream is open, got %v", old.pooled.GetState())
+	}
+
+	// Simulate core Stop while the retired connection still has an open stream.
+	internet.ReleaseTransport(streamSettings)
+	if !waitFor(old.pooled, connectivity.Shutdown, time.Second) {
+		t.Fatalf("retired gRPC connection was not closed by releaseClients; state=%v", old.pooled.GetState())
+	}
+}

@@ -15,6 +15,7 @@ import (
 	"github.com/xtls/xray-core/common/signal/done"
 	"github.com/xtls/xray-core/transport/internet"
 	"github.com/xtls/xray-core/transport/internet/stat"
+	"github.com/xtls/xray-core/transport/internet/tls"
 )
 
 type openConn struct{}
@@ -326,5 +327,112 @@ func TestPathChangeBurstsCoalesce(t *testing.T) {
 	time.Sleep(500 * time.Millisecond) // two more windows
 	if third.NotUsed.Load() {
 		t.Fatal("the burst retired the pool a third time")
+	}
+}
+
+type closableXmuxConn struct {
+	closed atomic.Bool
+}
+
+func (c *closableXmuxConn) IsClosed() bool { return c.closed.Load() }
+func (c *closableXmuxConn) Close() error {
+	c.closed.Store(true)
+	return nil
+}
+
+// Elarni (1.5): retired/rotated XmuxClients still draining active sessions remain tracked so
+// releaseDialers (core Stop) closes them immediately instead of leaking them past core Stop.
+func TestReleaseDialersClosesRetiredXmuxClients(t *testing.T) {
+	conn := &closableXmuxConn{}
+	m := NewXmuxManager(&XmuxConfig{MaxConnections: &RangeConfig{From: 1, To: 1}}, func() XmuxConn { return conn })
+	streamSettings := &internet.MemoryStreamConfig{}
+	key := dialerConf{MemoryStreamConfig: streamSettings}
+	released := atomic.Bool{}
+	globalDialerAccess.Lock()
+	if globalDialerMap == nil {
+		globalDialerMap = map[dialerConf]xmuxDialer{}
+	}
+	globalDialerMap[key] = xmuxDialer{m, func() { released.Store(true) }}
+	globalDialerAccess.Unlock()
+
+	client := m.GetXmuxClient(context.Background())
+	client.AddRunning()
+
+	// Retire the client while it still has an active session (Running == 1).
+	retired := m.retire()
+	closeUnused(retired)
+	if conn.closed.Load() {
+		t.Fatal("retired client closed while still carrying an active session")
+	}
+
+	// Core Stop releases dialers: retired client must now be closed immediately.
+	releaseDialers(streamSettings)
+	if !released.Load() {
+		t.Fatal("dialer releaseCtx was not canceled")
+	}
+	if !conn.closed.Load() {
+		t.Fatal("retired XmuxClient was not closed by releaseDialers")
+	}
+}
+
+// Elarni (1.5): canceling releaseCtx on core Stop (releaseDialers) must abort a pending HTTP/3
+// dial immediately instead of waiting out setupTimeout.
+func TestReleaseDialersAbortsPendingH3Dial(t *testing.T) {
+	silent, err := gonet.ListenPacket("udp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer silent.Close()
+	addr := silent.LocalAddr().(*gonet.UDPAddr)
+	dest := net.UDPDestination(net.IPAddress(addr.IP), net.Port(addr.Port))
+
+	streamSettings := &internet.MemoryStreamConfig{
+		ProtocolName:     "splithttp",
+		ProtocolSettings: &Config{Path: "/x"},
+		SecurityType:     "tls",
+		SecuritySettings: &tls.Config{
+			AllowInsecure: true,
+			NextProtocol:  []string{"h3"},
+			ServerName:    "127.0.0.1",
+		},
+	}
+
+	dialDone := make(chan error, 1)
+	go func() {
+		conn, err := Dial(context.Background(), dest, streamSettings)
+		if conn != nil {
+			_ = conn.Close()
+		}
+		dialDone <- err
+	}()
+
+	// Wait briefly until the H3 dialer entry is registered, then release it.
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		globalDialerAccess.Lock()
+		_, exists := globalDialerMap[dialerConf{dest, streamSettings}]
+		globalDialerAccess.Unlock()
+		if exists {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("H3 dialer was never registered")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+
+	start := time.Now()
+	releaseDialers(streamSettings)
+
+	select {
+	case err := <-dialDone:
+		if err == nil {
+			t.Fatal("expected H3 dial to silent UDP endpoint to fail")
+		}
+		if elapsed := time.Since(start); elapsed > 2*time.Second {
+			t.Fatalf("pending H3 dial took %v after releaseDialers, want immediate abort", elapsed)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("pending H3 dial did not abort when releaseDialers canceled releaseCtx")
 	}
 }

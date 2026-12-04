@@ -871,3 +871,103 @@ type stubClient struct {
 func (s *stubClient) Port() uint16  { return s.port }
 func (s *stubClient) Running() bool { return !s.stopped.Load() }
 func (s *stubClient) Stop()         { s.stopped.Store(true) }
+
+// Elarni (1.2): Client.Close() cancels in-flight locate and keepsServer lookups via closeCtx
+// instead of hanging indefinitely on a stalled resolver.
+func TestCloseCancelsHangingLocateAndKeepsServer(t *testing.T) {
+	t.Run("locate", func(t *testing.T) {
+		origLocate := locateServer
+		t.Cleanup(func() { locateServer = origLocate })
+
+		started := make(chan struct{})
+		locateServer = func(_ *Client, ctx context.Context) (netip.AddrPort, binding, error) {
+			close(started)
+			<-ctx.Done()
+			return netip.AddrPort{}, binding{}, ctx.Err()
+		}
+
+		c := &Client{config: &ClientConfig{
+			Address:    xnet.NewIPOrDomain(xnet.DomainAddress("server.example.test")),
+			Port:       4433,
+			ServerName: "server.example.test",
+			Username:   "u",
+			Password:   "p",
+		}}
+
+		pickDone := make(chan error, 1)
+		go func() {
+			_, _, err := c.pick(context.Background())
+			pickDone <- err
+		}()
+
+		select {
+		case <-started:
+		case <-time.After(2 * time.Second):
+			t.Fatal("locate did not start")
+		}
+
+		closeDone := make(chan error, 1)
+		go func() { closeDone <- c.Close() }()
+
+		select {
+		case err := <-closeDone:
+			if err != nil {
+				t.Fatalf("Close returned error: %v", err)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("Client.Close() hung waiting on locate")
+		}
+
+		select {
+		case <-pickDone:
+		case <-time.After(2 * time.Second):
+			t.Fatal("pick did not return after Close")
+		}
+	})
+
+	t.Run("keepsServer", func(t *testing.T) {
+		origLookup := lookupServerAddrs
+		t.Cleanup(func() { lookupServerAddrs = origLookup })
+
+		started := make(chan struct{})
+		lookupServerAddrs = func(ctx context.Context, _ string) ([]netip.Addr, error) {
+			close(started)
+			<-ctx.Done()
+			return nil, ctx.Err()
+		}
+
+		c := &Client{config: &ClientConfig{
+			Address:    xnet.NewIPOrDomain(xnet.DomainAddress("server.example.test")),
+			Port:       4433,
+			ServerName: "server.example.test",
+			Username:   "u",
+			Password:   "p",
+		}}
+
+		done := make(chan bool, 1)
+		go func() {
+			cur := netip.MustParseAddrPort("192.0.2.1:4433")
+			next := netip.MustParseAddrPort("192.0.2.2:4433")
+			done <- c.keepsServer(context.Background(), cur, next)
+		}()
+
+		select {
+		case <-started:
+		case <-time.After(2 * time.Second):
+			t.Fatal("lookupServerAddrs did not start")
+		}
+
+		if err := c.Close(); err != nil {
+			t.Fatalf("Close returned error: %v", err)
+		}
+
+		select {
+		case kept := <-done:
+			if kept {
+				t.Fatal("keepsServer returned true after Close cancellation")
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("keepsServer hung after Client.Close()")
+		}
+	})
+}

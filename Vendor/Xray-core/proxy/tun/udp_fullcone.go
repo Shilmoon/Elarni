@@ -406,6 +406,9 @@ func (c *udpConn) settle(names *fakeNames, dst net.Destination, isFake bool) {
 		// Under the table's lock no datagram to dst passes the ones that waited on its way to their flow.
 		c.handler.Lock()
 		defer c.handler.Unlock()
+		// Elarni (1.3): re-check stale under the table lock so a concurrent peer that just
+		// confirmed c for this move is not evicted by a peer that sampled stale before alike().
+		stale = c.route != nil && c.handler.inUse != nil && move != c.confirmed.Load()
 		names.Lock()
 		held := names.waiting[peer]
 		delete(names.waiting, peer)

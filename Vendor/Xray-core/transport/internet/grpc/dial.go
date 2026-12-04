@@ -50,12 +50,14 @@ type dialerConf struct {
 // client is a pooled gRPC connection.
 type client struct {
 	*grpc.ClientConn
-	streams atomic.Int32 // flows on it
-	retired atomic.Bool  // set after a socket path change: it closes once its flows end
+	streamSettings *internet.MemoryStreamConfig
+	streams        atomic.Int32 // flows on it
+	retired        atomic.Bool  // set after a socket path change: it closes once its flows end
 }
 
 var (
 	globalDialerMap    map[dialerConf]*client
+	retiredClients     map[*client]struct{}
 	globalDialerAccess sync.Mutex
 	watchPathOnce      sync.Once
 )
@@ -63,9 +65,16 @@ var (
 // probeBound is how long a connection kept after a socket path change may take to answer.
 var probeBound = 5 * time.Second
 
+func (c *client) closeAndForget() {
+	globalDialerAccess.Lock()
+	delete(retiredClients, c)
+	globalDialerAccess.Unlock()
+	c.Close()
+}
+
 func (c *client) release() {
 	if c.streams.Add(-1) == 0 && c.retired.Load() {
-		c.Close()
+		c.closeAndForget()
 	}
 }
 
@@ -83,17 +92,21 @@ func (c *client) answers(bound time.Duration) bool {
 // new path, and an old connection closes once its flows end, or at once if it stopped answering.
 func moved() {
 	globalDialerAccess.Lock()
+	if retiredClients == nil {
+		retiredClients = make(map[*client]struct{})
+	}
 	retired := make([]*client, 0, len(globalDialerMap))
 	for key, c := range globalDialerMap {
 		delete(globalDialerMap, key)
 		c.retired.Store(true)
+		retiredClients[c] = struct{}{}
 		retired = append(retired, c)
 	}
 	globalDialerAccess.Unlock()
 	for _, c := range retired {
 		go func() {
 			if c.streams.Load() == 0 || !c.answers(probeBound) {
-				c.Close()
+				c.closeAndForget()
 			}
 		}()
 	}
@@ -125,13 +138,23 @@ func coalesce(moves <-chan struct{}, pass func()) {
 // stays in the map as before; remember released configs if that shows up on
 // devices.
 func releaseClients(streamSettings *internet.MemoryStreamConfig) {
+	var toClose []*client
 	globalDialerAccess.Lock()
-	defer globalDialerAccess.Unlock()
 	for key, conn := range globalDialerMap {
 		if key.MemoryStreamConfig == streamSettings {
 			delete(globalDialerMap, key)
-			conn.Close()
+			toClose = append(toClose, conn)
 		}
+	}
+	for conn := range retiredClients {
+		if conn.streamSettings == streamSettings {
+			delete(retiredClients, conn)
+			toClose = append(toClose, conn)
+		}
+	}
+	globalDialerAccess.Unlock()
+	for _, conn := range toClose {
+		conn.Close()
 	}
 }
 
@@ -306,7 +329,7 @@ func getGrpcClient(ctx context.Context, dest net.Destination, streamSettings *in
 	}
 	setUserAgent(conn, userAgent)
 	conn.Connect()
-	pooled := &client{ClientConn: conn}
+	pooled := &client{ClientConn: conn, streamSettings: streamSettings}
 	pooled.streams.Add(1)
 	globalDialerMap[dialerConf{dest, streamSettings}] = pooled
 	return pooled, nil

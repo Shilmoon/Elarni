@@ -298,13 +298,13 @@ func (h *Handler) Process(ctx context.Context, link *transport.Link, d internet.
 	// sendLoop forwards queued queries to u off the request loop, so a slow or hanging scoped dial
 	// never stalls reading other queries (such as hijacked A/AAAA or default-upstream ones) on the
 	// same flow.
-	sendLoop := func(server net.Destination, u *scopedUpstream) {
-		defer scoped.drop(server, u)
+	sendLoop := func(key scopedKey, u *scopedUpstream) {
+		defer scoped.drop(key, u)
 		for q := range u.send {
 			if err := u.writer.WriteMessage(q.msg); err != nil {
 				// The writer released q.msg. The link goes on, and the next query for server dials again.
-				errors.LogInfoInner(ctx, err, "failed to forward a DNS query for ", q.domain, " to ", server)
-				scoped.drop(server, u)
+				errors.LogInfoInner(ctx, err, "failed to forward a DNS query for ", q.domain, " to ", key.server)
+				scoped.drop(key, u)
 				for rest := range u.send {
 					rest.msg.Release()
 				}
@@ -312,14 +312,14 @@ func (h *Handler) Process(ctx context.Context, link *transport.Link, d internet.
 			}
 		}
 	}
-	// pump hands the answers of u, the upstream for server, to the asker until u ends, and then drops
+	// pump hands the answers of u, the upstream for key, to the asker until u ends, and then drops
 	// it, so that the next query for server dials again.
-	pump := func(server net.Destination, u *scopedUpstream) {
-		defer scoped.drop(server, u)
+	pump := func(key scopedKey, u *scopedUpstream) {
+		defer scoped.drop(key, u)
 		if _, open := <-u.conn.connReady; !open {
 			return
 		}
-		truncateForUDP := srcNetwork != net.Network_TCP && server.Network == net.Network_TCP
+		truncateForUDP := srcNetwork != net.Network_TCP && key.server.Network == net.Network_TCP
 		for {
 			b, err := u.reader.ReadMessage()
 			if err != nil {
@@ -345,15 +345,17 @@ func (h *Handler) Process(ctx context.Context, link *transport.Link, d internet.
 			}
 		}
 	}
-	// scopedFor returns the upstream for a query for domain, and its server, or nil for the default upstream.
-	scopedFor := func(now context.Context, set *settings, domain string) (net.Destination, *scopedUpstream) {
+	// scopedFor returns the upstream for a query for domain, its server, and whether domain matched
+	// a scoped resolver distinct from the default upstream. When matched is true, the caller must
+	// never fall back to the default upstream even if the scoped pool has closed.
+	scopedFor := func(now context.Context, set *settings, domain string) (net.Destination, *scopedUpstream, bool) {
 		lookup, ok := h.resolver(now).(dns.ServerLookup)
 		if !ok {
-			return net.Destination{}, nil
+			return net.Destination{}, nil, false
 		}
 		server, ok := lookup.ServerFor(domain)
 		if !ok {
-			return net.Destination{}, nil
+			return net.Destination{}, nil, false
 		}
 		if server.Network == net.Network_Unknown {
 			server.Network = srcNetwork
@@ -369,9 +371,10 @@ func (h *Handler) Process(ctx context.Context, link *transport.Link, d internet.
 			dest.Port = set.rewriteServer.Port
 		}
 		if server == dest {
-			return net.Destination{}, nil
+			return net.Destination{}, nil, false
 		}
-		u, made := scoped.get(server, func() *scopedUpstream {
+		key := scopedKey{pinned: routing.PinnedFromContext(now), server: server}
+		u, made := scoped.get(key, func() *scopedUpstream {
 			upstream := &scopedUpstream{
 				conn: &outboundConn{
 					dialer: func() (stat.Connection, error) {
@@ -386,10 +389,10 @@ func (h *Handler) Process(ctx context.Context, link *transport.Link, d internet.
 		})
 		if made {
 			errors.LogInfo(ctx, "handling DNS traffic for ", domain, " to ", server)
-			go sendLoop(server, u)
-			go pump(server, u)
+			go sendLoop(key, u)
+			go pump(key, u)
 		}
-		return server, u
+		return server, u, true
 	}
 
 	request := func() error {
@@ -452,14 +455,18 @@ func (h *Handler) Process(ctx context.Context, link *transport.Link, d internet.
 					go h.answerIPQuery(flow, now, id, qType, domain, inboundTag, asker, writer, timer, limit)
 				}
 			case RuleAction_Direct:
-				if server, upstream := scopedFor(now, set, domain); upstream != nil {
+				if server, upstream, matched := scopedFor(now, set, domain); matched {
+					if upstream == nil {
+						b.Release()
+						continue
+					}
 					limit := 0
 					if srcNetwork != net.Network_TCP && server.Network == net.Network_TCP {
 						limit = udpAnswerLimit(ednsSize)
 					}
 					q := scopedQuery{msg: b, domain: domain, id: id, limit: limit}
 					if !upstream.enqueue(q) {
-						if server, upstream = scopedFor(now, set, domain); upstream != nil {
+						if server, upstream, matched = scopedFor(now, set, domain); matched && upstream != nil {
 							if !upstream.enqueue(q) {
 								b.Release()
 							}
@@ -728,8 +735,9 @@ func upstreamMessages(conn *outboundConn, network net.Network) (dns_proto.Messag
 	return &dns_proto.UDPReader{Reader: buf.NewPacketReader(conn)}, &dns_proto.UDPWriter{Writer: buf.NewWriter(conn)}
 }
 
-// maxScopedUpstreams is how many upstreams a link opens besides its default one (Elarni); a query
-// for a server beyond them takes the default upstream.
+// maxScopedUpstreams is how many upstreams a link keeps open besides its default one (Elarni);
+// opening another evicts the least-recently-used scoped upstream rather than falling back to the
+// default resolver.
 const maxScopedUpstreams = 4
 
 // scopedSendQueueSize is how many queries wait for a scoped upstream's writer before newer ones
@@ -834,41 +842,80 @@ func truncateUDPResponse(raw []byte) (*buf.Buffer, bool) {
 	return b, true
 }
 
-// scopedUpstreams are the scoped upstreams of a link by server: its request loop adds them, and
-// the answer pump of each drops it when it ends.
+type scopedKey struct {
+	pinned any
+	server net.Destination
+}
+
+// scopedUpstreams are the scoped upstreams of a link keyed by routing pin and server: its request
+// loop adds them, and the answer pump of each drops it when it ends.
 type scopedUpstreams struct {
 	access   sync.Mutex
-	byServer map[net.Destination]*scopedUpstream
+	byServer map[scopedKey]*scopedUpstream
+	order    []scopedKey
 	closed   bool
 }
 
-// get returns the upstream for server, made with create when there is none yet and the link has
-// fewer than maxScopedUpstreams; nil when it has as many or has ended.
-func (s *scopedUpstreams) get(server net.Destination, create func() *scopedUpstream) (u *scopedUpstream, made bool) {
+func (s *scopedUpstreams) touchLocked(key scopedKey) {
+	for i, k := range s.order {
+		if k == key {
+			copy(s.order[i:], s.order[i+1:])
+			s.order[len(s.order)-1] = key
+			return
+		}
+	}
+	s.order = append(s.order, key)
+}
+
+func (s *scopedUpstreams) removeOrderLocked(key scopedKey) {
+	for i, k := range s.order {
+		if k == key {
+			s.order = append(s.order[:i], s.order[i+1:]...)
+			return
+		}
+	}
+}
+
+// get returns the upstream for key, made with create when there is none yet; if the pool is at
+// maxScopedUpstreams, it evicts and closes the least-recently-used entry instead of returning nil.
+// Returns nil only when the link has ended.
+func (s *scopedUpstreams) get(key scopedKey, create func() *scopedUpstream) (u *scopedUpstream, made bool) {
 	s.access.Lock()
-	defer s.access.Unlock()
 	if s.closed {
+		s.access.Unlock()
 		return nil, false
 	}
-	if existing := s.byServer[server]; existing != nil {
+	if existing := s.byServer[key]; existing != nil {
+		s.touchLocked(key)
+		s.access.Unlock()
 		return existing, false
 	}
-	if len(s.byServer) >= maxScopedUpstreams {
-		return nil, false
+	var evicted *scopedUpstream
+	if len(s.byServer) >= maxScopedUpstreams && len(s.order) > 0 {
+		oldest := s.order[0]
+		s.order = s.order[1:]
+		evicted = s.byServer[oldest]
+		delete(s.byServer, oldest)
 	}
 	if s.byServer == nil {
-		s.byServer = map[net.Destination]*scopedUpstream{}
+		s.byServer = map[scopedKey]*scopedUpstream{}
 	}
 	u = create()
-	s.byServer[server] = u
+	s.byServer[key] = u
+	s.order = append(s.order, key)
+	s.access.Unlock()
+	if evicted != nil {
+		evicted.close()
+	}
 	return u, true
 }
 
-// drop removes u, the upstream for server, unless another has taken its place, and closes it.
-func (s *scopedUpstreams) drop(server net.Destination, u *scopedUpstream) {
+// drop removes u, the upstream for key, unless another has taken its place, and closes it.
+func (s *scopedUpstreams) drop(key scopedKey, u *scopedUpstream) {
 	s.access.Lock()
-	if s.byServer[server] == u {
-		delete(s.byServer, server)
+	if s.byServer[key] == u {
+		delete(s.byServer, key)
+		s.removeOrderLocked(key)
 	}
 	s.access.Unlock()
 	u.close()
@@ -878,7 +925,7 @@ func (s *scopedUpstreams) drop(server net.Destination, u *scopedUpstream) {
 func (s *scopedUpstreams) closeAll() {
 	s.access.Lock()
 	all := s.byServer
-	s.byServer, s.closed = nil, true
+	s.byServer, s.order, s.closed = nil, nil, true
 	s.access.Unlock()
 	for _, u := range all {
 		u.close()

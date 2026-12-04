@@ -372,3 +372,140 @@ func TestTheSettingsOfARuleSetThatWasNotInstalledAreTakenBack(t *testing.T) {
 	}
 	h.RemoveRuleSet("missing")
 }
+
+type multiScopedClient struct {
+	staticClient
+	servers map[string]net.Destination
+}
+
+func (c multiScopedClient) ServerFor(domain string) (net.Destination, bool) {
+	dest, ok := c.servers[domain]
+	return dest, ok
+}
+
+type recordingPinnedDialer struct {
+	mu     sync.Mutex
+	pins   []any
+	dests  []net.Destination
+	target map[net.Destination]*net.UDPAddr
+}
+
+func (d *recordingPinnedDialer) Dial(ctx context.Context, dest net.Destination) (stat.Connection, error) {
+	d.mu.Lock()
+	d.pins = append(d.pins, routing.PinnedFromContext(ctx))
+	d.dests = append(d.dests, dest)
+	addr := d.target[dest]
+	d.mu.Unlock()
+	if addr == nil {
+		return nil, errors.New("unexpected destination: ", dest)
+	}
+	conn, err := net.DialUDP("udp", nil, addr)
+	if err != nil {
+		return nil, err
+	}
+	return stat.Connection(conn), nil
+}
+
+func (d *recordingPinnedDialer) DestIpAddress() net.IP                                     { return nil }
+func (d *recordingPinnedDialer) SetOutboundGateway(_ context.Context, _ *session.Outbound) {}
+
+// Elarni (2.5): scoped upstreams are keyed by both routing pin and server destination so a
+// failover / rule-set move does not keep forwarding queries over a stale-pinned upstream even
+// when both rule sets name the same scoped resolver.
+func TestScopedUpstreamReDialsAfterMoveWithNewPin(t *testing.T) {
+	defaultServer := newResolver(t)
+	scopedServer := newResolver(t)
+	scopedDest := scopedServer.destination()
+	client := multiScopedClient{servers: map[string]net.Destination{"corp.test.": scopedDest}}
+	tunnel := newTunnel(client, client)
+	h := &Handler{
+		client:  client,
+		timeout: time.Minute,
+		pinner:  tunnel,
+		rules:   []*DNSRule{{action: RuleAction_Direct}},
+	}
+	dialer := &recordingPinnedDialer{
+		target: map[net.Destination]*net.UDPAddr{
+			defaultServer.destination(): defaultServer.conn.LocalAddr().(*net.UDPAddr),
+			scopedDest:                  scopedServer.conn.LocalAddr().(*net.UDPAddr),
+		},
+	}
+
+	reader, writer := pipe.New(pipe.WithoutSizeLimit())
+	replies := make(capturedWrites, 4)
+	ctx := session.ContextWithOutbounds(context.Background(), []*session.Outbound{{Target: defaultServer.destination()}})
+	ctx = session.ContextWithInbound(ctx, &session.Inbound{Tag: "tun"})
+	done := make(chan error, 1)
+	go func() { done <- h.Process(tunnel.Pin(ctx), &transport.Link{Reader: reader, Writer: replies}, dialer) }()
+	t.Cleanup(func() {
+		writer.Close()
+		<-done
+	})
+
+	pin1 := tunnel.inUse
+	common.Must(writer.WriteMultiBuffer(buf.MergeBytes(nil, namedQuery(1, "corp.test.", dnsmessage.TypeTXT))))
+	scopedServer.query(t)
+
+	tunnel.moveTo("other")
+	pin2 := tunnel.inUse
+	common.Must(writer.WriteMultiBuffer(buf.MergeBytes(nil, namedQuery(2, "corp.test.", dnsmessage.TypeTXT))))
+	scopedServer.query(t)
+	defaultServer.silent(t)
+
+	dialer.mu.Lock()
+	defer dialer.mu.Unlock()
+	if len(dialer.pins) != 2 {
+		t.Fatalf("got %d scoped dials, want 2 (one per routing pin)", len(dialer.pins))
+	}
+	if dialer.pins[0] != any(pin1) || dialer.pins[1] != any(pin2) {
+		t.Fatalf("scoped dials used pins %v, want [%v, %v]", dialer.pins, pin1, pin2)
+	}
+}
+
+// Elarni (Astra P1): when a link queries more than maxScopedUpstreams distinct scoped resolvers,
+// the pool evicts an older scoped upstream rather than returning nil and leaking the domain-specific
+// query to the default resolver.
+func TestScopedUpstreamPoolFullEvictsInsteadOfFallingBackToDefault(t *testing.T) {
+	defaultServer := newResolver(t)
+	const totalScoped = maxScopedUpstreams + 2
+	scopedServers := make([]*resolver, totalScoped)
+	serverByDomain := make(map[string]net.Destination, totalScoped)
+	targets := map[net.Destination]*net.UDPAddr{
+		defaultServer.destination(): defaultServer.conn.LocalAddr().(*net.UDPAddr),
+	}
+	domains := make([]string, totalScoped)
+	for i := range totalScoped {
+		r := newResolver(t)
+		scopedServers[i] = r
+		domain := string(rune('a'+i)) + ".corp.test."
+		domains[i] = domain
+		dest := r.destination()
+		serverByDomain[domain] = dest
+		targets[dest] = r.conn.LocalAddr().(*net.UDPAddr)
+	}
+
+	client := multiScopedClient{servers: serverByDomain}
+	h := &Handler{
+		client:  client,
+		timeout: time.Minute,
+		rules:   []*DNSRule{{action: RuleAction_Direct}},
+	}
+	dialer := &recordingPinnedDialer{target: targets}
+
+	reader, writer := pipe.New(pipe.WithoutSizeLimit())
+	replies := make(capturedWrites, 8)
+	ctx := session.ContextWithOutbounds(context.Background(), []*session.Outbound{{Target: defaultServer.destination()}})
+	ctx = session.ContextWithInbound(ctx, &session.Inbound{Tag: "tun"})
+	done := make(chan error, 1)
+	go func() { done <- h.Process(ctx, &transport.Link{Reader: reader, Writer: replies}, dialer) }()
+	t.Cleanup(func() {
+		writer.Close()
+		<-done
+	})
+
+	for i, domain := range domains {
+		common.Must(writer.WriteMultiBuffer(buf.MergeBytes(nil, namedQuery(uint16(i+1), domain, dnsmessage.TypeTXT))))
+		scopedServers[i].query(t)
+	}
+	defaultServer.silent(t)
+}
