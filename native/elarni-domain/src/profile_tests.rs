@@ -5210,13 +5210,21 @@ fn probe_lanes_extract_single_outbound_hosts_and_sni() {
         vec!["192.0.2.4", "cover.example"]
     );
 
-    // ShadowQUIC without or with blank serverName yields only the address.
+    // ShadowQUIC without or with empty serverName yields only the address; a whitespace-only
+    // serverName preserves the legacy untrimmed lane so persisted Apple digests still overlap.
+    assert_eq!(
+        lanes(json!({"outbounds": [{
+            "protocol": "shadowquic",
+            "settings": {"address": "192.0.2.4", "port": 443, "serverName": ""}
+        }]})),
+        vec!["192.0.2.4"]
+    );
     assert_eq!(
         lanes(json!({"outbounds": [{
             "protocol": "shadowquic",
             "settings": {"address": "192.0.2.4", "port": 443, "serverName": "  \t "}
         }]})),
-        vec!["192.0.2.4"]
+        vec!["  \t ", "192.0.2.4"]
     );
 
     // realitySettings.serverName takes priority over tlsSettings.serverName when both exist.
@@ -5466,9 +5474,9 @@ fn probe_lanes_normalize_literals_case_whitespace_deduplicate_and_handle_empty_o
         vec!["2001:0db8:0000:0000:0000:0000:0000:0001", "2001:db8::1"]
     );
 
-    // Whitespace-only realitySettings.serverName falls back to tlsSettings.serverName (emitting
-    // both normalized and legacy untrimmed lowercase lanes when padded); duplicate lanes across
-    // multiple physical outbounds deduplicate in sorted order.
+    // Whitespace-only realitySettings.serverName preserves the legacy untrimmed lane ("   ")
+    // while still falling through to tlsSettings.serverName for the normalized lane; duplicate
+    // lanes across multiple physical outbounds deduplicate in sorted order.
     assert_eq!(
         lanes(json!({"outbounds": [
             {
@@ -5487,7 +5495,22 @@ fn probe_lanes_normalize_literals_case_whitespace_deduplicate_and_handle_empty_o
                 "settings": {"address": "192.0.2.1", "port": 443, "serverName": "SHARED.EXAMPLE"}
             }
         ]})),
-        vec![" shared.example ", "192.0.2.1", "shared.example"]
+        vec!["   ", "192.0.2.1", "shared.example"]
+    );
+
+    // TLS profile with a whitespace-only realitySettings.serverName and valid tlsSettings.serverName
+    // emits both the legacy untrimmed lane ("   ") and the normalized TLS SNI ("cover.example").
+    assert_eq!(
+        lanes(json!({"outbounds": [{
+            "protocol": "trojan",
+            "settings": {"servers": [{"address": "192.0.2.9", "port": 443}]},
+            "streamSettings": {
+                "security": "tls",
+                "realitySettings": {"serverName": "   "},
+                "tlsSettings": {"serverName": "cover.example"}
+            }
+        }]})),
+        vec!["   ", "192.0.2.9", "cover.example"]
     );
 
     // Empty outbounds, non-client outbounds, and non-physical cycles return no lanes.

@@ -200,6 +200,38 @@ struct SubscriptionChecks {
         "clean-SNI probe did not wait 500 ms behind padded-SNI probe")
       try expect(normalizedLanes.next(at: 40.5)?.item == "clean",
         "clean-SNI probe did not start after 500 ms")
+      // A whitespace-only realitySettings.serverName preceding a valid tlsSettings.serverName keeps
+      // both the legacy untrimmed digest ("   ") and the normalized TLS SNI ("cover.example").
+      let blankRealityKeys = try keys([
+        "protocol": "trojan",
+        "settings": ["servers": [["address": "192.0.2.12", "port": 443, "password": "x"]]],
+        "streamSettings": [
+          "security": "tls",
+          "realitySettings": ["serverName": "   "],
+          "tlsSettings": ["serverName": "cover.example"],
+        ],
+      ])
+      try expect(blankRealityKeys == hashed("192.0.2.12", "   ", "cover.example"),
+        "blank reality serverName with valid TLS serverName did not keep both legacy and normalized digests")
+      let legacyBlankPersisted: Set<String> = [probeFingerprint("192.0.2.11"), probeFingerprint("   ")]
+      var blankMigrationLanes = ProbeLanes(["persisted", "fresh"]) { $0 == "persisted" ? legacyBlankPersisted : blankRealityKeys }
+      try expect(blankMigrationLanes.next(at: 50.0)?.item == "persisted",
+        "persisted blank-reality server did not start")
+      try expect(blankMigrationLanes.next(at: 50.499) == nil && blankMigrationLanes.nextStart() == 50.5,
+        "fresh blank-reality+TLS probe did not wait 500 ms behind persisted pre-change digest")
+      try expect(blankMigrationLanes.next(at: 50.5)?.item == "fresh",
+        "fresh blank-reality+TLS probe did not start after 500 ms")
+      let cleanCoverKeys = try keys([
+        "protocol": "trojan",
+        "settings": ["servers": [["address": "192.0.2.13", "port": 443, "password": "x"]]],
+        "streamSettings": ["security": "tls", "tlsSettings": ["serverName": "cover.example"]],
+      ])
+      var coverLanes = ProbeLanes(["blankReality", "cleanCover"]) { $0 == "blankReality" ? blankRealityKeys : cleanCoverKeys }
+      try expect(coverLanes.next(at: 60.0)?.item == "blankReality", "blank-reality+TLS server did not start")
+      try expect(coverLanes.next(at: 60.499) == nil && coverLanes.nextStart() == 60.5,
+        "clean-TLS probe did not wait 500 ms behind blank-reality+TLS probe")
+      try expect(coverLanes.next(at: 60.5)?.item == "cleanCover",
+        "clean-TLS probe did not start after 500 ms")
     }
     // The core reads the provider's title and texts (D-1, D-7): provider_reply_cases.json "title: padded base64",
     // "announcement: undecodable base64 is absent", "announcement: base64 with CRLF and TAB keeps lines (D-1)".

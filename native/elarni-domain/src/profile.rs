@@ -1897,60 +1897,68 @@ fn normalize_probe_lane(value: &str) -> Option<String> {
     (!trimmed.is_empty()).then(|| trimmed.to_lowercase())
 }
 
-/// Inserts the normalized lane for `value`, plus its untrimmed lowercased form when
-/// leading/trailing whitespace was stripped, so freshly computed Apple `probeFingerprint`
-/// sets still overlap persisted pre-change digests that hashed untrimmed SNIs.
-fn push_sni_lanes(value: &str, lanes: &mut BTreeSet<String>) -> bool {
-    let Some(normalized) = normalize_probe_lane(value) else {
-        return false;
+/// Selects the SNI lane using `extract`: either raw `!is_empty()` lowercased (matching pre-change
+/// Swift/Dart/Kotlin `probeName` verbatim so fresh Apple fingerprints always overlap persisted
+/// digests) or trimmed non-blank lowercased (the normalized lane).
+fn select_probe_name(
+    outbound: Option<&Value>,
+    stream: Option<&serde_json::Map<String, Value>>,
+    host: &str,
+    extract: impl Fn(&str) -> Option<String>,
+) -> Option<String> {
+    let stream_name = |key: &str| {
+        stream
+            .and_then(|s| s.get(key))
+            .and_then(|settings| settings.get("serverName"))
+            .and_then(Value::as_str)
+            .and_then(&extract)
     };
-    let raw_lower = value.to_lowercase();
-    if raw_lower != normalized {
-        lanes.insert(raw_lower);
-    }
-    lanes.insert(normalized);
-    true
+    let shadowquic_name = || {
+        (outbound
+            .and_then(|o| o.get("protocol"))
+            .and_then(Value::as_str)
+            == Some("shadowquic"))
+        .then(|| {
+            outbound
+                .and_then(|o| o.get("settings"))
+                .and_then(|s| s.get("serverName"))
+                .and_then(Value::as_str)
+                .and_then(&extract)
+        })
+        .flatten()
+    };
+    let security_host = || {
+        stream
+            .and_then(|s| s.get("security"))
+            .and_then(Value::as_str)
+            .is_some_and(|security| {
+                security.eq_ignore_ascii_case("tls") || security.eq_ignore_ascii_case("reality")
+            })
+            .then(|| extract(host))
+            .flatten()
+    };
+    stream_name("realitySettings")
+        .or_else(|| stream_name("tlsSettings"))
+        .or_else(shadowquic_name)
+        .or_else(security_host)
 }
 
-/// Adds the SNI lane(s) a handshake on `stream` to `host` sends: TLS/REALITY without a name
-/// sends the address; ShadowQUIC keeps its name in its own settings.
+/// Adds the SNI lane(s) a handshake on `stream` to `host` sends: both the legacy untrimmed
+/// lowercase lane (`!is_empty()`, matching pre-change clients so persisted Apple fingerprints
+/// always overlap) and the trimmed normalized lane (deduplicated when equal).
 fn push_probe_name(
     outbound: Option<&Value>,
     stream: Option<&serde_json::Map<String, Value>>,
     host: &str,
     lanes: &mut BTreeSet<String>,
 ) {
-    for key in ["realitySettings", "tlsSettings"] {
-        if let Some(name) = stream
-            .and_then(|s| s.get(key))
-            .and_then(|settings| settings.get("serverName"))
-            .and_then(Value::as_str)
-            && push_sni_lanes(name, lanes)
-        {
-            return;
-        }
+    if let Some(legacy) = select_probe_name(outbound, stream, host, |s| {
+        (!s.is_empty()).then(|| s.to_lowercase())
+    }) {
+        lanes.insert(legacy);
     }
-    if outbound
-        .and_then(|o| o.get("protocol"))
-        .and_then(Value::as_str)
-        == Some("shadowquic")
-        && let Some(name) = outbound
-            .and_then(|o| o.get("settings"))
-            .and_then(|s| s.get("serverName"))
-            .and_then(Value::as_str)
-        && push_sni_lanes(name, lanes)
-    {
-        return;
-    }
-    if stream
-        .and_then(|s| s.get("security"))
-        .and_then(Value::as_str)
-        .is_some_and(|security| {
-            security.eq_ignore_ascii_case("tls") || security.eq_ignore_ascii_case("reality")
-        })
-        && let Some(lane) = normalize_probe_lane(host)
-    {
-        lanes.insert(lane);
+    if let Some(normalized) = select_probe_name(outbound, stream, host, normalize_probe_lane) {
+        lanes.insert(normalized);
     }
 }
 
