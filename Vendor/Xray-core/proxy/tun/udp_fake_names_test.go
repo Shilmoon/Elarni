@@ -22,6 +22,7 @@ import (
 	"github.com/xtls/xray-core/core"
 	featuredns "github.com/xtls/xray-core/features/dns"
 	"github.com/xtls/xray-core/features/routing"
+	routing_session "github.com/xtls/xray-core/features/routing/session"
 	"github.com/xtls/xray-core/proxy/blackhole"
 	"github.com/xtls/xray-core/proxy/freedom"
 	"github.com/xtls/xray-core/proxy/loopback"
@@ -360,5 +361,97 @@ func TestUDPAnswersKeepTheAddressTheAppSentToOnOneHost(t *testing.T) {
 				})
 			}
 		})
+	}
+}
+
+// During ICE gathering an app often sends to a STUN server by FakeDNS name and immediately to a relay
+// on the same host by its literal IP, before the flow's outbound goroutine has dispatched or resolved
+// the first name. The literal peer must still be noted so its reply keeps the literal address instead
+// of being relabelled to the first name's fake IP.
+func TestUDPLiteralPeerBeforeFirstNameResolvesKeepsLiteralAddress(t *testing.T) {
+	for _, strategy := range []struct {
+		name     string
+		strategy internet.DomainStrategy
+	}{
+		{"ForceIPv4", internet.DomainStrategy_FORCE_IP4},
+		{"AsIs", internet.DomainStrategy_AS_IS},
+	} {
+		t.Run(strategy.name, func(t *testing.T) {
+			stun, _ := reflector(t, "127.0.0.1")
+			relay, _ := reflector(t, "127.0.0.1")
+			f := newFakeNameCoreWith(t, strategy.strategy, map[string]string{"stun.test": "127.0.0.1"})
+
+			// Hold flow dispatch until both datagrams have been submitted to HandlePacket,
+			// guaranteeing the literal peer is noted before FlowRoute.Resolve runs.
+			release := make(chan struct{})
+			origHandle := f.udp.handleConnection
+			f.udp.handleConnection = func(conn net.Conn, dst net.Destination) {
+				<-release
+				origHandle(conn, dst)
+			}
+
+			src := net.UDPDestination(net.ParseAddress("198.51.100.254"), 40002)
+			first := f.fake("stun.test", stun.Port)
+			f.udp.HandlePacket(src, first, buf.FromBytes([]byte("stun")))
+			f.udp.HandlePacket(src, relay, buf.FromBytes([]byte("relay")))
+			close(release)
+
+			seen := map[net.Destination]bool{}
+			ports := map[string]bool{}
+			for range 2 {
+				select {
+				case r := <-f.replies:
+					seen[r.from] = true
+					_, port, err := stdnet.SplitHostPort(r.reported)
+					if err != nil {
+						t.Fatalf("unexpected reply %q from %v", r.reported, r.from)
+					}
+					ports[port] = true
+				case <-time.After(5 * time.Second):
+					t.Fatalf("timed out waiting for replies; got %v", seen)
+				}
+			}
+			if !seen[first] || !seen[relay] {
+				t.Errorf("got replies from %v, want both %v and %v", seen, first, relay)
+			}
+			if len(ports) != 1 {
+				t.Errorf("servers saw ports %v, want one port", ports)
+			}
+			if n := len(f.started); n != 1 {
+				t.Errorf("%d flows started, want 1", n)
+			}
+		})
+	}
+}
+
+// Literal peers live in their own set, so filling names.fake up to fakeNameLimit must not prevent a
+// literal peer on the first name's host from keeping its literal reply address.
+func TestUDPLiteralPeerNotedWhenFakeNameTableFull(t *testing.T) {
+	fakeFirst := net.UDPDestination(net.ParseAddress("198.18.0.5"), 3478)
+	host := net.ParseAddress("203.0.113.7")
+	literalPeer := net.UDPDestination(host, 3479)
+
+	h := newUdpConnectionHandler(nil, nil)
+	h.fake = func(addr net.Address) bool { return addr == fakeFirst.Address }
+	c := &udpConn{
+		handler: h,
+		src:     net.UDPDestination(net.ParseAddress("198.51.100.254"), 40003),
+		dst:     fakeFirst,
+		route:   routing_session.NewFlowRoute(),
+	}
+	c.route.Resolve(host)
+
+	names := c.loadNames()
+	for i := range fakeNameLimit {
+		names.fake[udpPeer{net.ParseAddress("198.51.100.1"), net.Port(10000 + i)}] = net.ParseAddress("198.18.0.99")
+	}
+
+	c.noteLiteral(literalPeer)
+	if got := c.appPeer(literalPeer); got != literalPeer {
+		t.Errorf("appPeer(%v) = %v, want %v", literalPeer, got, literalPeer)
+	}
+	// First name's own port still maps back to the fake address.
+	if got := c.appPeer(net.UDPDestination(host, fakeFirst.Port)); got != fakeFirst {
+		t.Errorf("appPeer(first port) = %v, want %v", got, fakeFirst)
 	}
 }

@@ -185,12 +185,13 @@ type udpConn struct {
 // send elsewhere keeps a flow of its own, with its own route: one socket cannot leave by two outbounds
 // from one port. An outbound that notes in the flow's route the address it resolved the first destination
 // to leaves replies from that address as they are, and appPeer gives them back the first destination's
-// address by port: another name or a literal peer of the app can live on that host too. So fake also
-// keeps, at that address, each port the app last sent to by the literal address, mapped to itself.
+// address by port: another name or a literal peer of the app can live on that host too. Literal peers
+// keep their own set so they are noted even before the first name resolves and outside the fake-name cap.
 type fakeNames struct {
 	sync.Mutex
 	real    map[net.Address]net.Address // fake address -> the address of its name
 	fake    map[udpPeer]net.Address     // that address and the port the app sent to -> the address it sent to
+	literal map[udpPeer]struct{}        // literal address and port the app last sent to
 	alike   map[udpPeer]bool            // fake address and port -> the rules send it this flow's way
 	waiting map[udpPeer][]*buf.Buffer   // datagrams held while that is found out and the name looked up
 }
@@ -251,27 +252,49 @@ func (c *udpConn) loadNames() *fakeNames {
 	c.names.CompareAndSwap(nil, &fakeNames{
 		real:    make(map[net.Address]net.Address),
 		fake:    make(map[udpPeer]net.Address),
+		literal: make(map[udpPeer]struct{}),
 		alike:   make(map[udpPeer]bool),
 		waiting: make(map[udpPeer][]*buf.Buffer),
 	})
 	return c.names.Load()
 }
 
-// noteLiteral remembers that the app last sent to dst, an address that is no FakeDNS one, by that address,
-// when dst is on the address the outbound resolved the flow's first name to: a reply from it then keeps it.
+// noteLiteral remembers that the app last sent to dst, an address that is no FakeDNS one, by that address.
+// When the flow's first destination is a FakeDNS address, the outbound may resolve it asynchronously after
+// the app has already sent to a literal peer on the same host, so literals are recorded even before
+// Resolved() is set and checked against it in appPeer.
 func (c *udpConn) noteLiteral(dst net.Destination) {
-	if c.route == nil {
-		return
+	peer := udpPeer{dst.Address, dst.Port}
+	var first net.Address
+	if c.route != nil {
+		first = c.route.Resolved()
 	}
-	if first := c.route.Resolved(); first == nil || dst.Address != first {
+	if c.route == nil || (first != nil && dst.Address != first) || (first == nil && !c.handler.fake(c.dst.Address)) {
+		if names := c.names.Load(); names != nil {
+			names.Lock()
+			delete(names.fake, peer)
+			names.Unlock()
+		}
 		return
 	}
 	names := c.loadNames()
-	peer := udpPeer{dst.Address, dst.Port}
 	names.Lock()
 	defer names.Unlock()
-	if _, known := names.fake[peer]; known || len(names.fake) < fakeNameLimit {
-		names.fake[peer] = dst.Address
+	delete(names.fake, peer)
+	if _, known := names.literal[peer]; known {
+		return
+	}
+	if first != nil && len(names.literal) >= fakeNameLimit {
+		for p := range names.literal {
+			if p.address != first {
+				delete(names.literal, p)
+			}
+		}
+	}
+	if len(names.literal) < fakeNameLimit {
+		names.literal[peer] = struct{}{}
+	} else {
+		errors.LogDebug(context.Background(), "udp literal peer limit reached for ", c.src.NetAddr(), ", not noting ", dst.NetAddr())
 	}
 }
 
@@ -333,7 +356,9 @@ func (c *udpConn) enqueueFor(names *fakeNames, fake net.Address, b *buf.Buffer) 
 		return c.enqueue(b)
 	}
 	sent := b.UDP
-	names.fake[udpPeer{real, sent.Port}] = fake
+	peer := udpPeer{real, sent.Port}
+	names.fake[peer] = fake
+	delete(names.literal, peer)
 	b.UDP = &net.Destination{Network: net.Network_UDP, Address: real, Port: sent.Port}
 	if queued, retired = c.enqueue(b); retired {
 		b.UDP = sent // the datagram starts a new flow
@@ -361,9 +386,15 @@ func (c *udpConn) appPeer(peer net.Destination) net.Destination {
 			peer.Address = c.dst.Address
 			return peer
 		}
-		if fake, ok := names.fake[udpPeer{peer.Address, peer.Port}]; ok {
+		p := udpPeer{peer.Address, peer.Port}
+		if fake, ok := names.fake[p]; ok {
 			peer.Address = fake
 			return peer
+		}
+		if atFirst {
+			if _, ok := names.literal[p]; ok {
+				return peer
+			}
 		}
 	}
 	if atFirst {
