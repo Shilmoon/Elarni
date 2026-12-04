@@ -2,6 +2,7 @@ package com.elarni
 
 import android.app.AlarmManager
 import android.app.Application
+import android.app.KeyguardManager
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
@@ -26,6 +27,7 @@ import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.os.ParcelFileDescriptor
+import android.os.PersistableBundle
 import android.os.SystemClock
 import android.service.quicksettings.Tile
 import android.service.quicksettings.TileService
@@ -33,11 +35,15 @@ import android.system.OsConstants
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import java.util.concurrent.ConcurrentHashMap
 import libXray.DialerController
 import libXray.LibXray
 import libXray.ProcessFinder
@@ -116,6 +122,7 @@ class ElarniApplication : Application() {
                 Native.cancelOperations("Fetch")
                 LibXray.socketPathChanged()
                 repository.networkChanged()
+                WiFiRule.defaultChanged(this@ElarniApplication)
             }
         }
         // Registering replays each network's state, and capability updates such as signal strength change nothing read here:
@@ -156,8 +163,8 @@ class ElarniApplication : Application() {
             // Tracks Android's own best-matching non-VPN internet network (respecting explicit user choices
             // such as staying on an unvalidated Wi-Fi) while our VPN shadows registerDefaultNetworkCallback.
             connectivity.registerBestMatchingNetworkCallback(physicalRequest, object : ConnectivityManager.NetworkCallback() {
-                override fun onAvailable(network: Network) { repository.engine.updateBestPhysical(network); changed() }
-                override fun onLost(network: Network) { repository.engine.clearBestPhysical(network); changed() }
+                override fun onAvailable(network: Network) { repository.engine.updateBestPhysical(network); changed(); WiFiRule.defaultChanged(this@ElarniApplication) }
+                override fun onLost(network: Network) { repository.engine.clearBestPhysical(network); changed(); WiFiRule.defaultChanged(this@ElarniApplication) }
             }, networkHandler)
         }
         connectivity.registerDefaultNetworkCallback(object : ConnectivityManager.NetworkCallback() {
@@ -279,7 +286,11 @@ class ElarniVpnService : VpnService() {
     }
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         lifecycle.onStart(startId)
-        if (intent?.action == DISCONNECT) { app.repository.requestStop(this@ElarniVpnService, startId); return START_NOT_STICKY }
+        if (intent?.action == DISCONNECT) {
+            val locked = getSystemService(KeyguardManager::class.java)?.isDeviceLocked == true
+            if (allowServiceDisconnect(locked)) app.repository.requestStop(this@ElarniVpnService, startId)
+            return START_NOT_STICKY
+        }
         val vpn = app.repository.state.value.catalog.mapObject("settings").optBoolean("xrayTunEnabled", true)
         // Android starts an always-on VPN with this action, before establish(), while isAlwaysOn() still reads false.
         val alwaysOn = isAlwaysOn || intent?.action == VpnService.SERVICE_INTERFACE
@@ -414,21 +425,27 @@ class ElarniVpnService : VpnService() {
         }
     }
     private fun notification(state: String): Notification {
-        val disconnect = PendingIntent.getService(this, 1, Intent(this, ElarniVpnService::class.java).setAction(DISCONNECT), PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
         val vpn = app.repository.state.value.catalog.mapObject("settings").optBoolean("xrayTunEnabled", true)
         val passes = when (app.repository.state.value.trafficState) {
             "noTraffic" -> tr(R.string.server_passes_no_traffic); "stalled" -> tr(R.string.server_cuts_transfers_off); else -> "" }
         val text = when (state) { "connected" -> (if (vpn) tr(R.string.vpn_connected) else tr(R.string.local_proxy_running)) + passes; "paused" -> tr(R.string.paused_while_screen_is_off); "failed" -> tr(R.string.connection_failed_open_to_review); "disconnecting" -> tr(R.string.disconnecting_2); "disconnected" -> tr(R.string.disconnected); else -> tr(R.string.connecting_2) }
-        val disconnectAction = Notification.Action.Builder(null, tr(R.string.disconnect), disconnect).apply {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) setAuthenticationRequired(true)
-        }.build()
         val publicNotification = Notification.Builder(this, ElarniApplication.CONNECTION_CHANNEL)
             .setSmallIcon(R.drawable.ic_elarni).setContentTitle("Elarni").setContentText(text)
             .setOngoing(true).setOnlyAlertOnce(true).setCategory(Notification.CATEGORY_SERVICE).build()
-        return Notification.Builder(this, ElarniApplication.CONNECTION_CHANNEL).setSmallIcon(R.drawable.ic_elarni).setContentTitle("Elarni").setContentText(text)
+        val builder = Notification.Builder(this, ElarniApplication.CONNECTION_CHANNEL).setSmallIcon(R.drawable.ic_elarni).setContentTitle("Elarni").setContentText(text)
             .setOngoing(true).setOnlyAlertOnce(true).setCategory(Notification.CATEGORY_SERVICE).setContentIntent(app.openApp())
             .setVisibility(Notification.VISIBILITY_PRIVATE).setPublicVersion(publicNotification)
-            .addAction(disconnectAction).build()
+        // Only attach the direct Disconnect action on API 31+, where setAuthenticationRequired(true) blocks lock-screen use
+        // even when the user enables private notification content on the lock screen. On API 30, tapping the notification
+        // opens MainActivity behind the keyguard.
+        if (allowNotificationDisconnectAction()) {
+            val disconnect = PendingIntent.getService(this, 1, Intent(this, ElarniVpnService::class.java).setAction(DISCONNECT), PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
+            val disconnectAction = Notification.Action.Builder(null, tr(R.string.disconnect), disconnect)
+                .setAuthenticationRequired(true)
+                .build()
+            builder.addAction(disconnectAction)
+        }
+        return builder.build()
     }
     fun updateNotification(state: String) { if (lifecycle.canNotify()) runCatching { getSystemService(NotificationManager::class.java).notify(1, notification(state)) } }
     fun finish(startId: Int? = null) {
@@ -465,6 +482,11 @@ class ElarniVpnService : VpnService() {
          *  after `establish()`: either app lists were attached or local discovery was excluded. */
         fun needsLockdownRebuild(apps: Any?, keepDiscovery: Boolean, lockdown: Boolean): Boolean =
             (apps != null || !keepDiscovery) && lockdown
+        /** Whether a direct notification Disconnect action is safe on this Android API level (requires API 31+ setAuthenticationRequired). */
+        internal fun allowNotificationDisconnectAction(sdkInt: Int = Build.VERSION.SDK_INT): Boolean =
+            sdkInt >= Build.VERSION_CODES.S
+        /** Direct DISCONNECT service intents must never stop the tunnel while a secure keyguard is locked. */
+        internal fun allowServiceDisconnect(deviceLocked: Boolean): Boolean = !deviceLocked
         // Each TUN packet costs the userspace stack one syscall; 9000 moves bulk TCP in about 6x fewer.
         const val MTU = 9000
         const val PACKAGES_SETTLE_MS = 2000L
@@ -507,26 +529,73 @@ internal class ServiceFinishState {
 
 class ElarniTileService : TileService() {
     private val app get() = application as ElarniApplication
-    // Paused for sleep, the tunnel is down: the tile shows off with a Paused subtitle, and a tap connects.
-    private val active = listOf("connected", "connecting")
     private var watch: Job? = null
-    // A listening tile ignores requestListeningState, so follow the state until listening stops.
+    private val lockedFlow = MutableStateFlow(true)
+    private var lockReceiver: BroadcastReceiver? = null
+    private fun registerLockReceiver() {
+        if (lockReceiver != null) return
+        val receiver = object : BroadcastReceiver() {
+            override fun onReceive(context: Context, intent: Intent) {
+                // Fail closed on screen-off before keyguard state settles; re-read actual lock state on wake/unlock.
+                lockedFlow.value = if (intent.action == Intent.ACTION_SCREEN_OFF) true else isLocked
+            }
+        }
+        val filter = IntentFilter(Intent.ACTION_SCREEN_OFF).apply {
+            addAction(Intent.ACTION_SCREEN_ON)
+            addAction(Intent.ACTION_USER_PRESENT)
+        }
+        if (Build.VERSION.SDK_INT >= 33) registerReceiver(receiver, filter, Context.RECEIVER_NOT_EXPORTED)
+        else registerReceiver(receiver, filter)
+        lockReceiver = receiver
+    }
+    private fun unregisterLockReceiver() {
+        val receiver = lockReceiver ?: return
+        lockReceiver = null
+        runCatching { unregisterReceiver(receiver) }
+    }
+    // A listening tile ignores requestListeningState, so follow state and lock transitions until listening stops.
     override fun onStartListening() {
         watch?.cancel()
+        val lockedNow = isLocked
+        lockedFlow.value = lockedNow
+        if (lockedNow) {
+            qsTile?.let { tile ->
+                if (tile.label != GENERIC_LABEL) {
+                    tile.label = GENERIC_LABEL
+                    tile.updateTile()
+                }
+            }
+        }
+        registerLockReceiver()
         watch = app.repository.scope.launch {
             app.repository.awaitReady()
-            app.repository.state.map { Triple(it.connection, it.trafficState, Catalog(it.catalog).selectedName) }.distinctUntilChanged().collect { (connection, liveness, server) ->
+            val inputs = app.repository.state.map { TileInput(it.connection, it.trafficState, Catalog(it.catalog).selectedName) }
+            tileDisplayFlow(inputs, lockedFlow).collect { display ->
                 qsTile?.let {
-                    val running = connection in active
-                    it.state = if (running) Tile.STATE_ACTIVE else Tile.STATE_INACTIVE
-                    // While unlocked and on, the tile names the server in use; redact on the lock screen.
-                    it.label = tileLabel(running = running, locked = isLocked, server = server)
-                    it.subtitle = statusLabel(connection, liveness); it.updateTile()
+                    it.state = if (display.active) Tile.STATE_ACTIVE else Tile.STATE_INACTIVE
+                    it.label = display.label
+                    it.subtitle = statusLabel(display.connection, display.liveness)
+                    it.updateTile()
                 }
             }
         }
     }
-    override fun onStopListening() { watch?.cancel(); watch = null }
+    override fun onStopListening() {
+        watch?.cancel(); watch = null
+        unregisterLockReceiver()
+        // Scrub the cached label to the generic app name so locking the device can never display a retained server name.
+        qsTile?.let { tile ->
+            if (tile.label != GENERIC_LABEL) {
+                tile.label = GENERIC_LABEL
+                tile.updateTile()
+            }
+        }
+    }
+    override fun onDestroy() {
+        watch?.cancel(); watch = null
+        unregisterLockReceiver()
+        super.onDestroy()
+    }
     override fun onClick() {
         super.onClick()
         val action = Runnable { handleClick() }
@@ -541,7 +610,7 @@ class ElarniTileService : TileService() {
             // A tap can start a cold process before the catalog has loaded.
             repository.awaitReady()
             val state = repository.state.value
-            if (state.connection in active) { repository.requestStop(); return@launch }
+            if (state.connection in activeStates) { repository.requestStop(); return@launch }
             // System VPN needs VPN consent; Local-Proxy mode connects in-place without VPN consent.
             if (connectsWithoutApp(this@ElarniTileService, Catalog(state.catalog))) {
                 try { repository.requestConnect() } catch (error: Exception) { if (error !is AppFailure || error.code != "cancelled") repository.report(error) }
@@ -555,9 +624,24 @@ class ElarniTileService : TileService() {
             }
         }
     }
+    internal data class TileInput(val connection: String, val liveness: String?, val server: String?)
+    internal data class TileDisplay(val active: Boolean, val label: String, val connection: String, val liveness: String?)
     companion object {
+        internal const val GENERIC_LABEL = "Elarni"
+        // Paused for sleep, the tunnel is down: the tile shows off with a Paused subtitle, and a tap connects.
+        internal val activeStates = setOf("connected", "connecting")
         internal fun tileLabel(running: Boolean, locked: Boolean, server: String?): String =
-            if (running && !locked && !server.isNullOrEmpty()) server else "Elarni"
+            if (running && !locked && !server.isNullOrEmpty()) server else GENERIC_LABEL
+        internal fun tileDisplayFlow(states: Flow<TileInput>, locked: Flow<Boolean>): Flow<TileDisplay> =
+            combine(states.distinctUntilChanged(), locked.distinctUntilChanged()) { input, isLocked ->
+                val running = input.connection in activeStates
+                TileDisplay(
+                    active = running,
+                    label = tileLabel(running = running, locked = isLocked, server = input.server),
+                    connection = input.connection,
+                    liveness = input.liveness
+                )
+            }.distinctUntilChanged()
     }
 }
 
@@ -573,13 +657,109 @@ class RefreshJobService : JobService() {
     override fun onStopJob(params: JobParameters): Boolean { work?.cancel(); return true }
 }
 
+/**
+ * Durable JobScheduler continuation for BroadcastReceiver work that cannot complete within a receiver's
+ * bounded `goAsync()` window (e.g. while `Repository.mutex` is held by an in-progress recovery round).
+ */
+class BroadcastWorkJobService : JobService() {
+    private val jobs = ConcurrentHashMap<Int, Job>()
+    override fun onStartJob(params: JobParameters): Boolean {
+        val app = application as ElarniApplication
+        val workKind = params.extras.getString(EXTRA_WORK) ?: run { jobFinished(params, false); return false }
+        val action = params.extras.getString(EXTRA_ACTION)
+        val check = params.extras.getInt(EXTRA_CHECK, 0) != 0
+        jobs[params.jobId]?.cancel()
+        val job = app.repository.scope.launch {
+            var reschedule = false
+            try {
+                when (workKind) {
+                    WORK_UPDATE_RECONNECT -> UpdateCheck.reconnectAfterUpdate(app)
+                    WORK_BOOT -> app.repository.boot()
+                    WORK_WATCH_IDLE -> { app.repository.awaitReady(); app.watchIdle() }
+                    WORK_WIFI_ARM -> WiFiRule.arm(app, check = check)
+                    WORK_CONTROL -> if (action != null) {
+                        if (!app.control(action)) {
+                            val selected = Catalog(app.repository.state.value.catalog).selected
+                            app.repository.report(AppFailure(if (selected.isEmpty()) "no_selection" else "vpn_consent_required"))
+                        }
+                    }
+                    WORK_WIDGET_TOGGLE -> {
+                        val target = action ?: ACTION_TOGGLE
+                        if (!app.control(target)) Widgets.refresh(app, app.repository.state.value)
+                    }
+                    WORK_WIDGET_UPDATE -> { app.repository.awaitReady(); Widgets.refresh(app, app.repository.state.value) }
+                }
+            } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                reschedule = true
+                throw cancelled
+            } finally {
+                jobs.remove(params.jobId)
+                jobFinished(params, reschedule)
+            }
+        }
+        jobs[params.jobId] = job
+        return true
+    }
+    override fun onStopJob(params: JobParameters): Boolean {
+        jobs.remove(params.jobId)?.cancel()
+        return true
+    }
+    companion object {
+        const val JOB_UPDATE_RECONNECT = 102
+        const val JOB_BOOT = 103
+        const val JOB_WATCH_IDLE = 104
+        const val JOB_WIFI_ARM = 105
+        const val JOB_CONTROL = 106
+        const val JOB_WIDGET_TOGGLE = 107
+        const val JOB_WIDGET_UPDATE = 108
+        const val WORK_UPDATE_RECONNECT = "update_reconnect"
+        const val WORK_BOOT = "boot"
+        const val WORK_WATCH_IDLE = "watch_idle"
+        const val WORK_WIFI_ARM = "wifi_arm"
+        const val WORK_CONTROL = "control"
+        const val WORK_WIDGET_TOGGLE = "widget_toggle"
+        const val WORK_WIDGET_UPDATE = "widget_update"
+        private const val EXTRA_WORK = "work"
+        private const val EXTRA_ACTION = "action"
+        private const val EXTRA_CHECK = "check"
+
+        fun schedule(context: Context, jobId: Int, work: String, extras: PersistableBundle.() -> Unit = {}): Boolean {
+            val scheduler = context.getSystemService(JobScheduler::class.java) ?: return false
+            val component = ComponentName(context, BroadcastWorkJobService::class.java)
+            val bundle = PersistableBundle().apply { putString(EXTRA_WORK, work); extras() }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                val expedited = runCatching {
+                    scheduler.schedule(JobInfo.Builder(jobId, component).setExpedited(true).setExtras(bundle).build())
+                }.getOrDefault(JobScheduler.RESULT_FAILURE)
+                if (expedited == JobScheduler.RESULT_SUCCESS) return true
+            }
+            return runCatching {
+                scheduler.schedule(JobInfo.Builder(jobId, component).setOverrideDeadline(0L).setExtras(bundle).build()) == JobScheduler.RESULT_SUCCESS
+            }.getOrDefault(false)
+        }
+        fun scheduleControl(context: Context, action: String) =
+            schedule(context, JOB_CONTROL, WORK_CONTROL) { putString(EXTRA_ACTION, action) }
+        fun scheduleWidgetToggle(context: Context, action: String) =
+            schedule(context, JOB_WIDGET_TOGGLE, WORK_WIDGET_TOGGLE) { putString(EXTRA_ACTION, action) }
+        fun scheduleWiFiArm(context: Context, check: Boolean) =
+            schedule(context, JOB_WIFI_ARM, WORK_WIFI_ARM) { putInt(EXTRA_CHECK, if (check) 1 else 0) }
+    }
+}
+
 class BootReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
         val app = context.applicationContext as ElarniApplication
+        val isBoot = intent.action == Intent.ACTION_BOOT_COMPLETED
         // The service watch alarms carry no action: starting the process is what they do, and a live one sets the next idle alarm.
         // The repository schedules the refresh job as the process starts.
-        dispatchAsync(app.repository.scope) {
-            if (intent.action == Intent.ACTION_BOOT_COMPLETED) app.repository.boot() else { app.repository.awaitReady(); app.watchIdle() }
+        dispatchAsync(app.repository.scope, handoff = {
+            BroadcastWorkJobService.schedule(
+                app,
+                if (isBoot) BroadcastWorkJobService.JOB_BOOT else BroadcastWorkJobService.JOB_WATCH_IDLE,
+                if (isBoot) BroadcastWorkJobService.WORK_BOOT else BroadcastWorkJobService.WORK_WATCH_IDLE
+            )
+        }) {
+            if (isBoot) app.repository.boot() else { app.repository.awaitReady(); app.watchIdle() }
         }
     }
 }

@@ -13,13 +13,22 @@ struct NativeControlChecks {
 
   // Selection checks record their failure; run() fails once at the end so each one reports.
   static var selectionFailures: [String] = []
-  static func record(_ body: () async throws -> Void) async {
+  static func record(_ name: String, _ body: () async throws -> Void) async {
+    currentCheck = name
     do { try await body() }
-    catch let failure as Failure { selectionFailures.append(failure.message) }
-    catch { selectionFailures.append("\(error)") }
+    catch let failure as Failure { selectionFailures.append("[\(name)] \(failure.message)") }
+    catch {
+      let ns = error as NSError
+      selectionFailures.append("[\(name)] \(type(of: error)) (\(ns.domain)#\(ns.code))")
+    }
   }
 
-  static var currentCheck = "startup"
+  private nonisolated static let checkLock = NSLock()
+  private nonisolated(unsafe) static var activeCheck = "startup"
+  nonisolated static var currentCheck: String {
+    get { checkLock.withLock { activeCheck } }
+    set { checkLock.withLock { activeCheck = newValue } }
+  }
 
   static func main() async {
     DispatchQueue.global().asyncAfter(deadline: .now() + 20) {
@@ -36,6 +45,7 @@ struct NativeControlChecks {
   }
 
   static func run() async throws {
+    currentCheck = "startup"
     let suite = "com.elarni.control-checks.\(UUID())"
     let defaults = UserDefaults(suiteName: suite)!
     defer { defaults.removePersistentDomain(forName: suite) }
@@ -100,6 +110,7 @@ struct NativeControlChecks {
     defaults.set(keptIntent, forKey: "ElarniConnectionIntentV1")
     print("PASS a Shortcuts Connect without a selected server fails instead of reporting success")
 
+    currentCheck = "startStopCancellation"
     let startingMessenger = ControlMessenger()
     var pendingLoad: CheckedContinuation<[NETunnelProviderManager], Error>?
     var pauseFirstLoad = true
@@ -210,40 +221,44 @@ struct NativeControlChecks {
       throw Failure(message: "unreadable intent prevented cleanup or lost durable recovery state")
     }
     print("PASS unreadable intent allows Stop cleanup and preserves unknown durable state")
+    currentCheck = "selectionChecks"
     try await selectionChecks(defaults: defaults)
+    currentCheck = "freshInstallLoginChecks"
     try await freshInstallLoginChecks()
-    await record { try await otherSubscriptionAssetsCheck(defaults: defaults) }
-    await record { try await crossSubscriptionRecoveryCheck(defaults: defaults) }
-    await record { try await coreFailoverCheck(defaults: defaults) }
-    await record { try await coreFailoverOrderCheck(defaults: defaults) }
-    await record { try await coreFailoverUnderRulesCheck(defaults: defaults) }
-    await record { try await perAppTargetCheck(defaults: defaults) }
-    await record { try await perAppTargetRestoreCheck(defaults: defaults) }
-    await record { try await perAppTargetRestoreFallbackCheck(defaults: defaults) }
-    await record { try await perAppTargetRestoreHiddenCheck(defaults: defaults) }
-    await record { try await perAppTargetRefreshCheck(defaults: defaults) }
-    await record { try await missingTargetSettingsCheck(defaults: defaults) }
-    await record { try await replacedTargetSettingsCheck(defaults: defaults) }
-    await record { try await reassertingSettingsCheck(defaults: defaults) }
-    await record { try await settlingSettingsCheck(defaults: defaults) }
-    await record { try await settlingOnDemandCheck(defaults: defaults) }
-    await record { try await perAppTargetStoreErrorCheck(defaults: defaults) }
-    await record { try await perAppTargetSelectionRefreshCheck(defaults: defaults) }
-    await record { try await probePolicyRefreshHandoverCheck(defaults: defaults) }
-    await record { try await perAppTargetRulesCheck(defaults: defaults) }
-    await record { try await perAppTargetChainedCheck(defaults: defaults) }
-    await record { try await perAppTargetChainedRefreshCheck(defaults: defaults) }
-    await record { try await perAppTargetChainedFallbackFailureCheck(defaults: defaults) }
-    await record { try await retiredSecretDeletionCheck(defaults: defaults) }
-    await record { try await failedDeletionCheck(defaults: defaults) }
-    await record { try await coreLogCheck(defaults: defaults) }
-    await record { try await nodeConfigCheck(defaults: defaults) }
-    await record { try await shareLinksCheck(defaults: defaults) }
-    await record { try await versionsFolderCheck() }
-    await record { try await unresponsivePrepareStopDisconnectAndRepairCheck(defaults: defaults) }
-    await record { try await duplicateManagersRepairAndInvalidCacheCheck(defaults: defaults) }
-    await record { try await icmpKillSwitchGuardAndSettingsRestartCheck(defaults: defaults) }
-    await record { try await oversizedPlanCapCheck(defaults: defaults) }
+    await record("otherSubscriptionAssetsCheck") { try await otherSubscriptionAssetsCheck(defaults: defaults) }
+    await record("crossSubscriptionRecoveryCheck") { try await crossSubscriptionRecoveryCheck(defaults: defaults) }
+    await record("coreFailoverCheck") { try await coreFailoverCheck(defaults: defaults) }
+    await record("coreFailoverOrderCheck") { try await coreFailoverOrderCheck(defaults: defaults) }
+    await record("coreFailoverUnderRulesCheck") { try await coreFailoverUnderRulesCheck(defaults: defaults) }
+    await record("perAppTargetCheck") { try await perAppTargetCheck(defaults: defaults) }
+    await record("perAppTargetRestoreCheck") { try await perAppTargetRestoreCheck(defaults: defaults) }
+    await record("perAppTargetRestoreFallbackCheck") { try await perAppTargetRestoreFallbackCheck(defaults: defaults) }
+    await record("perAppTargetRestoreHiddenCheck") { try await perAppTargetRestoreHiddenCheck(defaults: defaults) }
+    await record("perAppTargetRefreshCheck") { try await perAppTargetRefreshCheck(defaults: defaults) }
+    await record("missingTargetSettingsCheck") { try await missingTargetSettingsCheck(defaults: defaults) }
+    await record("replacedTargetSettingsCheck") { try await replacedTargetSettingsCheck(defaults: defaults) }
+    await record("reassertingSettingsCheck") { try await reassertingSettingsCheck(defaults: defaults) }
+    await record("settlingSettingsCheck") { try await settlingSettingsCheck(defaults: defaults) }
+    await record("settlingOnDemandCheck") { try await settlingOnDemandCheck(defaults: defaults) }
+    await record("perAppTargetStoreErrorCheck") { try await perAppTargetStoreErrorCheck(defaults: defaults) }
+    await record("perAppTargetSelectionRefreshCheck") { try await perAppTargetSelectionRefreshCheck(defaults: defaults) }
+    await record("probePolicyRefreshHandoverCheck") { try await probePolicyRefreshHandoverCheck(defaults: defaults) }
+    await record("perAppTargetRulesCheck") { try await perAppTargetRulesCheck(defaults: defaults) }
+    await record("perAppTargetChainedCheck") { try await perAppTargetChainedCheck(defaults: defaults) }
+    await record("perAppTargetChainedRefreshCheck") { try await perAppTargetChainedRefreshCheck(defaults: defaults) }
+    await record("perAppTargetChainedFallbackFailureCheck") { try await perAppTargetChainedFallbackFailureCheck(defaults: defaults) }
+    await record("retiredSecretDeletionCheck") { try await retiredSecretDeletionCheck(defaults: defaults) }
+    await record("failedDeletionCheck") { try await failedDeletionCheck(defaults: defaults) }
+    await record("coreLogCheck") { try await coreLogCheck(defaults: defaults) }
+    await record("nodeConfigCheck") { try await nodeConfigCheck(defaults: defaults) }
+    await record("shareLinksCheck") { try await shareLinksCheck(defaults: defaults) }
+    await record("versionsFolderCheck") { try await versionsFolderCheck() }
+    await record("unresponsivePrepareStopDisconnectAndRepairCheck") { try await unresponsivePrepareStopDisconnectAndRepairCheck(defaults: defaults) }
+    await record("duplicateManagersRepairAndInvalidCacheCheck") { try await duplicateManagersRepairAndInvalidCacheCheck(defaults: defaults) }
+    await record("icmpKillSwitchGuardAndSettingsRestartCheck") { try await icmpKillSwitchGuardAndSettingsRestartCheck(defaults: defaults) }
+    await record("oversizedPlanCapCheck") { try await oversizedPlanCapCheck(defaults: defaults) }
+
+    currentCheck = "icmpProbeChecks"
 
     // Call the actual socket probe without measureICMP, which requires an OS
     // VPN manager. Loopback exposes address-family selection without a tunnel.
@@ -900,8 +915,8 @@ struct NativeControlChecks {
     }
     defaults.set(savedSettings, forKey: "ElarniTunnelSettingsV1")
     print("PASS a settings change and an ICMP ping restart the provider themselves and keep On Demand")
-    await record { try await untrustedWiFiCheck(store: store, defaults: defaults, plan: candidate) }
-    await record { try await shortcutConnectionCheck(store: store, defaults: defaults, plan: candidate) }
+    await record("untrustedWiFiCheck") { try await untrustedWiFiCheck(store: store, defaults: defaults, plan: candidate) }
+    await record("shortcutConnectionCheck") { try await shortcutConnectionCheck(store: store, defaults: defaults, plan: candidate) }
     // Back on the second server's plan, clearing the first server's preference changes no running plan,
     // which this fixture could not validate without the core helper.
     try store.commitSelection(nodeID: second)
@@ -912,17 +927,18 @@ struct NativeControlChecks {
     defer { withExtendedLifetime(resettingController) {} }
     _ = try await resettingMessenger.call("state")
     _ = try await store.setNodeIPPreference(nodeID: first, preference: nil)
+    currentCheck = "pingChecks"
     try await pingChecks(store: store, defaults: defaults)
-    await record { try await fixedAutomationSelectionCheck(store: store, defaults: defaults, plan: candidate, pinned: second, other: first) }
-    await record { try await refusedAutomaticSwitchCheck(store: store, defaults: defaults, nodes: [first, second]) }
-    await record { try await failedSampleCheck(store: store, defaults: defaults, nodes: [first, second]) }
-    await record { try await restoringSwitchCheck(store: store, defaults: defaults, nodes: [first, second]) }
-    await record { try await restoringSwitchEdgeCasesCheck(store: store, defaults: defaults, nodes: [first, second]) }
-    await record { try await extensionVersionCheck(store: store, defaults: defaults, plan: candidate) }
-    await record { try await stateDuringAutomaticWorkCheck(store: store, defaults: defaults, plan: candidate) }
-    await record { try await stoppedCoreCheck(store: store, defaults: defaults, plan: candidate) }
-    await record { try await lostBridgeRecoveryCheck(store: store, defaults: defaults, plan: candidate) }
-    await record { try await bridgeLostSwitchCheck(store: store, defaults: defaults, nodes: [first, second]) }
+    await record("fixedAutomationSelectionCheck") { try await fixedAutomationSelectionCheck(store: store, defaults: defaults, plan: candidate, pinned: second, other: first) }
+    await record("refusedAutomaticSwitchCheck") { try await refusedAutomaticSwitchCheck(store: store, defaults: defaults, nodes: [first, second]) }
+    await record("failedSampleCheck") { try await failedSampleCheck(store: store, defaults: defaults, nodes: [first, second]) }
+    await record("restoringSwitchCheck") { try await restoringSwitchCheck(store: store, defaults: defaults, nodes: [first, second]) }
+    await record("restoringSwitchEdgeCasesCheck") { try await restoringSwitchEdgeCasesCheck(store: store, defaults: defaults, nodes: [first, second]) }
+    await record("extensionVersionCheck") { try await extensionVersionCheck(store: store, defaults: defaults, plan: candidate) }
+    await record("stateDuringAutomaticWorkCheck") { try await stateDuringAutomaticWorkCheck(store: store, defaults: defaults, plan: candidate) }
+    await record("stoppedCoreCheck") { try await stoppedCoreCheck(store: store, defaults: defaults, plan: candidate) }
+    await record("lostBridgeRecoveryCheck") { try await lostBridgeRecoveryCheck(store: store, defaults: defaults, plan: candidate) }
+    await record("bridgeLostSwitchCheck") { try await bridgeLostSwitchCheck(store: store, defaults: defaults, nodes: [first, second]) }
   }
 
   // A recovery round measures servers for up to a minute; the window reads its state every second.

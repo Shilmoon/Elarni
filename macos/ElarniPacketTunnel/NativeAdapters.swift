@@ -507,7 +507,9 @@ enum SystemEndpointResolver {
 
 final class NativeXrayCore: XrayCore, @unchecked Sendable {
   private let lock = NSLock()
-  private let moveOpenedQueue = DispatchQueue(label: "elarni.xray.move-opened", qos: .userInitiated)
+  private let moveOpened = MoveOpenedCoordinator {
+    _ = try? NativeXrayCore.invokeObject(method: "moveOpenedConnections", payload: ["tunnel": TunnelSettingsFactory.tunnelPrefixes])
+  }
   private var running = false
   // The compile's endpoints and host mappings, keyed by its inputs: small, and all a restart needs
   // to resolve again. The compiled configuration itself is not kept.
@@ -725,6 +727,7 @@ final class NativeXrayCore: XrayCore, @unchecked Sendable {
     }
     ProviderBoundaryEvidence.success(.libXrayRun, attempt: attempt)
     lock.withLock { running = true }
+    moveOpened.activate()
 
     ProviderBoundaryEvidence.begin(.libXrayState, attempt: attempt)
     let stateConfirmed: Bool
@@ -755,12 +758,15 @@ final class NativeXrayCore: XrayCore, @unchecked Sendable {
   }
 
   func stop() async throws {
-    _ = try await ProviderLifecycleRuntime.runBlocking {
-      try self.invoke(method: "stopXray", payload: [:])
-    }
+    // Fence and drain any queued or in-flight moveOpenedConnections pass before stopping the core
+    // so rapid stop/start cannot execute a stale pass against the next tunnel session.
     lock.withLock {
       running = false
       started = nil
+    }
+    await moveOpened.invalidateAndQuiesce()
+    _ = try await ProviderLifecycleRuntime.runBlocking {
+      try self.invoke(method: "stopXray", payload: [:])
     }
   }
 
@@ -829,15 +835,9 @@ final class NativeXrayCore: XrayCore, @unchecked Sendable {
     }) != nil
   }
 
-  func moveOpenedConnections() async {
+  func moveOpenedConnections(shouldRun: @escaping @Sendable () -> Bool) async {
     guard lock.withLock({ running }) else { return }
-    await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
-      moveOpenedQueue.async {
-        defer { continuation.resume() }
-        guard self.lock.withLock({ self.running }) else { return }
-        _ = try? Self.invokeObject(method: "moveOpenedConnections", payload: ["tunnel": TunnelSettingsFactory.tunnelPrefixes])
-      }
-    }
+    await moveOpened.run(shouldRun: shouldRun)
   }
 
   #if DEBUG

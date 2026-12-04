@@ -1579,7 +1579,59 @@ struct SubscriptionChecks {
       try expect(missing == ["geosite:absent"], "wrong missing server codes \(missing)")
     }
     print("PASS reduced geodata keeps the codes the assigned servers' own rules name")
-    return 7
+
+    // Restore recovery (B4): after an iOS backup restore, routing-v1.json survives while backup-excluded
+    // Assets/ and Revisions/ directories are absent. Re-opening RoutingStore must reconcile the profile
+    // back to pending (never leaving a dangling ready assetRevision), and prepareAssets() must rebuild
+    // fresh geofiles and route revisions before publishing a TunnelPlan.
+    let restoredDir = FileManager.default.temporaryDirectory.appendingPathComponent("elarni-restore-assets-\(UUID())")
+    defer { try? FileManager.default.removeItem(at: restoredDir) }
+    var restoreFetches = 0
+    let initialRoutes = try RoutingStore(directory: restoredDir)
+    initialRoutes.fetchGeofile = { _, _, file in
+      restoreFetches += 1
+      try data.write(to: file)
+      return (true, nil)
+    }
+    try initialRoutes.importProvider(
+      #"{"Name":"Restored routing","RemoteDNSType":"DoU","RemoteDNSIP":"1.1.1.1","DomesticDNSType":"DoU","DomesticDNSIP":"8.8.8.8","DirectSites":["geosite:ALPHA"],"Geositeurl":"https://fixture.invalid/geosite.dat","UseChunkFiles":"true"}"#,
+      subscriptionID: "source"
+    )
+    try await initialRoutes.prepareAssets(subscriptionID: "source")
+    let beforeRestore = try initialRoutes.runtimeRevision(subscriptionID: "source")!
+    try expect(beforeRestore.assetRevision != nil && restoreFetches == 1 && initialRoutes.dueGeofiles().isEmpty,
+      "initial restore fixture did not prepare ready geofiles")
+    // Simulate iOS backup restore: retain routing-v1.json, remove excluded Assets/ and Revisions/ directories.
+    try FileManager.default.removeItem(at: restoredDir.appendingPathComponent("Assets", isDirectory: true))
+    try FileManager.default.removeItem(at: restoredDir.appendingPathComponent("Revisions", isDirectory: true))
+    let reopened = try RoutingStore(directory: restoredDir)
+    reopened.fetchGeofile = { _, _, file in
+      restoreFetches += 1
+      try data.write(to: file)
+      return (true, nil)
+    }
+    let reconciledProfile = (reopened.snapshot()["profiles"] as! [[String: Any]]).first!
+    try expect(reconciledProfile["geofileStatus"] as? String == "pending" && reopened.dueGeofiles().count == 1,
+      "reopened store kept ready status with missing Assets/")
+    try expect(try reopened.runtimeRevision(subscriptionID: "source")?.assetRevision == nil,
+      "reopened store kept dangling assetRevision after Assets/ removal")
+    try await reopened.prepareAssets(subscriptionID: "source")
+    let rebuilt = try reopened.runtimeRevision(subscriptionID: "source")!
+    try expect(rebuilt.assetRevision != nil && restoreFetches == 2 && reopened.dueGeofiles().isEmpty,
+      "prepareAssets did not rebuild missing geofiles after restore")
+    try expect(FileManager.default.fileExists(atPath: restoredDir.appendingPathComponent("Revisions/\(rebuilt.name)").path),
+      "runtimeRevision did not recreate missing Revisions/ file")
+    try expect(FileManager.default.fileExists(atPath: restoredDir.appendingPathComponent("Assets/\(rebuilt.assetRevision!)/geosite.dat").path),
+      "rebuilt asset directory is missing geosite.dat")
+    // Also cover runtime disappearance of Assets/ while the store is already loaded in memory.
+    try FileManager.default.removeItem(at: restoredDir.appendingPathComponent("Assets/\(rebuilt.assetRevision!)", isDirectory: true))
+    try await reopened.prepareAssets(subscriptionID: "source")
+    let rebuiltRuntime = try reopened.runtimeRevision(subscriptionID: "source")!
+    try expect(rebuiltRuntime.assetRevision != nil &&
+      FileManager.default.fileExists(atPath: restoredDir.appendingPathComponent("Assets/\(rebuiltRuntime.assetRevision!)/geosite.dat").path),
+      "prepareAssets did not detect and rebuild runtime-missing asset directory")
+    print("PASS restored catalog with missing excluded Assets/ and Revisions/ reconciles to pending and rebuilds")
+    return 8
   }
 
   static func subscriptionNameChecks(fixture: URL) async throws -> Int {

@@ -95,7 +95,7 @@ struct ConnectionStatusView: View {
     switch entry.state {
     case .connected: .green
     case .connecting: .orange
-    case .disconnected: .gray
+    case .disconnected, .unknown: .gray
     }
   }
   private var intent: ConnectionControlIntent {

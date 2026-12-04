@@ -61,14 +61,16 @@ object UpdateCheck {
     /** Whether the app's screen shows. An update installs by itself only while it does not. */
     @Volatile var foreground = false
     private var checked: Triple<String, Long, Boolean>? = null
+    private var releaseFeed: String? = null
     private var assets = JSONArray()
     private var staged: File? = null
     private var refused = ""
     private var retryAt = 0L
     private val lock = Mutex()
     private val work = Mutex()
-    /** Tests may override staging directory and failed-version persistence without an Android Application. */
+    /** Tests may override staging directory, clock, and failed-version persistence without an Android Application. */
     @Volatile internal var directoryOverride: File? = null
+    @Volatile internal var clock: () -> Long = { System.currentTimeMillis() }
     @Volatile internal var readFailedVersion: () -> String = { prefs(ElarniApplication.instance).getString(FAILED, "") ?: "" }
     private val directory get() = directoryOverride ?: File(ElarniApplication.instance.filesDir, "update")
     // The release key decided, or the release has no APK: asking again gets the same answer.
@@ -79,10 +81,12 @@ object UpdateCheck {
         stage.value = "none"
         installable.value = false
         checked = null
+        releaseFeed = null
         assets = JSONArray()
         staged = null
         refused = ""
         retryAt = 0L
+        clock = { System.currentTimeMillis() }
     }
 
     internal fun setStagedForTest(file: File?) {
@@ -92,17 +96,35 @@ object UpdateCheck {
 
     // A debug build's name ends in -dev, which marks the build type, not a pre-release.
     suspend fun refresh(feed: String, version: String = BuildConfig.VERSION_NAME.substringBefore('-')) = lock.withLock {
-        if (feed.isEmpty()) { checked = null; show(null, JSONArray()); return@withLock }
-        val now = System.currentTimeMillis()
+        if (feed.isEmpty()) {
+            checked = null
+            releaseFeed = null
+            show(null, JSONArray())
+            withContext(Dispatchers.IO) { runCatching { directory.deleteRecursively() } }
+            return@withLock
+        }
+        val now = clock()
+        // Scope cached release & staged APK state strictly to the configured feed URL: switching feeds clears
+        // the prior feed's release immediately so a failed fetch from the new feed can never install the old feed's APK.
+        if (releaseFeed != null && releaseFeed != feed) {
+            releaseFeed = null
+            show(null, JSONArray())
+            withContext(Dispatchers.IO) { runCatching { directory.deleteRecursively() } }
+        }
         checked?.let { (url, at, read) -> if (url == feed && now - at < if (read) 86_400_000 else 3_600_000) return@withLock }
         val body = withContext(Dispatchers.IO) { runCatching { fetch(feed) }.getOrNull() }
         val release = body?.let(::parse)
         checked = Triple(feed, now, release != null)
-        // Preserve ready staged release state across transient feed fetch/parse failures.
+        // Preserve ready staged release state across transient feed fetch/parse failures on the SAME feed URL.
         if (release == null) return@withLock
         val newer = release.takeIf { (compare(it.first, version) ?: 0) > 0 }
         // The feed names nothing newer, so what an earlier build downloaded is this build or older.
-        if (newer == null) withContext(Dispatchers.IO) { runCatching { directory.deleteRecursively() } }
+        if (newer == null) {
+            releaseFeed = null
+            withContext(Dispatchers.IO) { runCatching { directory.deleteRecursively() } }
+        } else {
+            releaseFeed = feed
+        }
         show(newer, assets(body))
     }
 
@@ -250,7 +272,48 @@ object UpdateCheck {
     fun reconnects(context: Context): Boolean {
         val marked = prefs(context).getLong(RECONNECT, 0)
         prefs(context).edit().remove(RECONNECT).apply()
-        return System.currentTimeMillis() - marked in 0..600_000
+        return clock() - marked in 0..600_000
+    }
+
+    /** Non-consuming check for a fresh post-update reconnect marker; clears expired markers without dropping live ones. */
+    internal fun hasPendingReconnect(context: Context): Boolean {
+        val marked = prefs(context).getLong(RECONNECT, 0)
+        if (marked == 0L) return false
+        val valid = clock() - marked in 0..600_000
+        if (!valid) prefs(context).edit().remove(RECONNECT).apply()
+        return valid
+    }
+
+    internal fun consumeReconnect(context: Context) {
+        prefs(context).edit().remove(RECONNECT).apply()
+    }
+
+    /** Runs reconnect work and consumes the reconnect marker ONLY after connect handoff completes (never on cancellation). */
+    internal suspend fun reconnectPending(
+        hasMarker: () -> Boolean,
+        consumeMarker: () -> Unit,
+        connect: suspend () -> Unit,
+        onError: (Exception) -> Unit
+    ) {
+        if (!hasMarker()) return
+        try {
+            connect()
+            withContext(kotlinx.coroutines.NonCancellable) { consumeMarker() }
+        } catch (cancelled: kotlinx.coroutines.CancellationException) {
+            throw cancelled
+        } catch (error: Exception) {
+            withContext(kotlinx.coroutines.NonCancellable) { consumeMarker() }
+            onError(error)
+        }
+    }
+
+    internal suspend fun reconnectAfterUpdate(app: ElarniApplication) {
+        reconnectPending(
+            hasMarker = { hasPendingReconnect(app) },
+            consumeMarker = { consumeReconnect(app) },
+            connect = { app.repository.requestConnect(false) },
+            onError = { app.repository.report(it) }
+        )
     }
 
     private fun commit(context: Context, apk: File, quiet: Boolean) {
@@ -275,11 +338,14 @@ object UpdateCheck {
 class UpdateReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
         if (intent.action == Intent.ACTION_MY_PACKAGE_REPLACED) {
-            if (!UpdateCheck.reconnects(context)) return
+            // Check without consuming so a durable handoff via JobScheduler still sees the marker if goAsync() times out.
+            if (!UpdateCheck.hasPendingReconnect(context)) return
             val app = context.applicationContext as ElarniApplication
             // Android lets this broadcast start the VPN's foreground service from the background.
-            dispatchAsync(app.repository.scope) {
-                try { app.repository.requestConnect(false) } catch (error: Exception) { app.repository.report(error) }
+            dispatchAsync(app.repository.scope, handoff = {
+                BroadcastWorkJobService.schedule(app, BroadcastWorkJobService.JOB_UPDATE_RECONNECT, BroadcastWorkJobService.WORK_UPDATE_RECONNECT)
+            }) {
+                UpdateCheck.reconnectAfterUpdate(app)
             }
             return
         }

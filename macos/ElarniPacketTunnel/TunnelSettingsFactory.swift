@@ -63,9 +63,12 @@ enum TunnelSettingsFactory {
     func overlaps(_ other: CIDR) -> Bool {
       guard bytes.count == other.bytes.count else { return false }
       let shared = min(bits, other.bits)
-      return (0..<shared).allSatisfy { bit in
-        (bytes[bit / 8] ^ other.bytes[bit / 8]) & (0x80 >> UInt8(bit % 8)) == 0
+      for bit in 0..<shared {
+        let mask: UInt8 = 0x80 >> UInt8(bit % 8)
+        let diff: UInt8 = bytes[bit / 8] ^ other.bytes[bit / 8]
+        if (diff & mask) != 0 { return false }
       }
+      return true
     }
 
     func covers(_ inner: CIDR) -> Bool {
@@ -174,10 +177,12 @@ enum TunnelSettingsFactory {
     }
 
     // Only advertise DNS resolvers whose address family is actually routed into the tunnel.
+    // Never reinstate an unreachable resolver family when all configured servers are filtered out.
     let reachableDNS = plan.dnsServers.filter { server in
       server.contains(":") ? routesIPv6 : !ipv4Included.isEmpty
     }
-    let dns = NEDNSSettings(servers: reachableDNS.isEmpty ? plan.dnsServers : reachableDNS)
+    guard !reachableDNS.isEmpty else { throw SettingsError.noReachableDNS }
+    let dns = NEDNSSettings(servers: reachableDNS)
     dns.matchDomains = [""]
     settings.dnsSettings = dns
     return settings
@@ -218,4 +223,4 @@ enum TunnelSettingsFactory {
   }
 }
 
-enum SettingsError: Error { case missingEndpointExclusion }
+enum SettingsError: Error { case missingEndpointExclusion, noReachableDNS }

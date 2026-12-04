@@ -58,6 +58,7 @@ object WiFiRule {
     private val lock = Mutex()
     private var retry: Job? = null
     private var live: ConnectivityManager.NetworkCallback? = null
+    private var liveDefault: ConnectivityManager.NetworkCallback? = null
     private var held: Boolean? = null
     /** Who reports a change at once: this process's callback, and the watch service. Tests leave one out, or both to
      *  reach the reports a killed process gets. */
@@ -81,8 +82,13 @@ object WiFiRule {
         app.repository.scope.launch { arm(app) }
     }
 
+    /** Re-evaluates Wi-Fi trust when Android switches the default/best-matching physical network (e.g. Dual-STA promotion). */
+    fun defaultChanged(app: ElarniApplication) {
+        if (synced == true) app.repository.scope.launch { arm(app) }
+    }
+
     /** Handles the Wi-Fi network joined now, if any, and asks Android for the next change. */
-    suspend fun arm(app: ElarniApplication, attempt: Int = 0, check: Boolean = false, preferred: Network? = null): Unit = lock.withLock {
+    suspend fun arm(app: ElarniApplication, attempt: Int = 0, check: Boolean = false, callbackNetwork: Network? = null): Unit = lock.withLock {
         app.repository.awaitReady()
         // A retry runs this itself; any other call takes its place.
         val self = currentCoroutineContext()[Job]
@@ -94,12 +100,20 @@ object WiFiRule {
         // A broadcast may start this process and run this before the setting is published.
         val on = Catalog(app.repository.state.value.catalog).settings.optBoolean("connectOnUntrustedWiFi")
         synced = on
-        if (!on || "process" !in reports) { live?.let { runCatching { connectivity.unregisterNetworkCallback(it) } }; live = null }
-        else if (live == null) live = object : ConnectivityManager.NetworkCallback() {
-            // Registering reports the network joined now, which the code below handles anyway; that second look is harmless.
-            override fun onAvailable(network: Network) { app.repository.scope.launch { arm(app, preferred = network) } }
-            override fun onLost(network: Network) { app.repository.scope.launch { arm(app) } }
-        }.takeIf { runCatching { connectivity.registerNetworkCallback(wifi, it) }.isSuccess }
+        if (!on || "process" !in reports) {
+            live?.let { runCatching { connectivity.unregisterNetworkCallback(it) } }; live = null
+            liveDefault?.let { runCatching { connectivity.unregisterNetworkCallback(it) } }; liveDefault = null
+        } else {
+            if (live == null) live = object : ConnectivityManager.NetworkCallback() {
+                // Registering reports the network joined now, which the code below handles anyway; that second look is harmless.
+                override fun onAvailable(network: Network) { app.repository.scope.launch { arm(app, callbackNetwork = network) } }
+                override fun onLost(network: Network) { app.repository.scope.launch { arm(app) } }
+            }.takeIf { runCatching { connectivity.registerNetworkCallback(wifi, it) }.isSuccess }
+            if (liveDefault == null) liveDefault = object : ConnectivityManager.NetworkCallback() {
+                override fun onAvailable(network: Network) { app.repository.scope.launch { arm(app) } }
+                override fun onLost(network: Network) { app.repository.scope.launch { arm(app) } }
+            }.takeIf { runCatching { connectivity.registerDefaultNetworkCallback(it) }.isSuccess }
+        }
         hold(app, check)
         if (!on) {
             drop(JOIN); drop(LEAVE); alarms.cancel(wake(app, CHECK)); watching = null
@@ -115,7 +129,7 @@ object WiFiRule {
             }.thenByDescending { it.first.networkHandle })
             .map { it.first }
         val underlying = app.repository.engine.physical() ?: app.repository.engine.network
-        val joined = selectWiFi(wifiNetworks, preferred = preferred, active = connectivity.activeNetwork, underlying = underlying)
+        val joined = selectWiFi(wifiNetworks, active = connectivity.activeNetwork, underlying = underlying, callback = callbackNetwork)
         if (joined == null) {
             drop(LEAVE)
             watching = if (ask(JOIN, wifi)) "join" else null
@@ -134,12 +148,13 @@ object WiFiRule {
     /** Whether a join connects: a name Android hides ([name] null) counts as untrusted, and an empty list trusts nothing. */
     internal fun connects(name: String?, trusted: List<String>) = name == null || name !in trusted
 
-    /** Selects the active/relevant Wi-Fi network when multiple Wi-Fi networks overlap (Dual-STA / Make-Before-Break). */
-    internal fun <T> selectWiFi(candidates: List<T>, preferred: T? = null, active: T? = null, underlying: T? = null): T? =
+    /** Selects the primary Wi-Fi network when multiple Wi-Fi networks overlap (Dual-STA / Make-Before-Break):
+     *  prefer the actual active physical network or VPN underlay first, using a callback candidate only as fallback. */
+    internal fun <T> selectWiFi(candidates: List<T>, active: T? = null, underlying: T? = null, callback: T? = null): T? =
         when {
-            preferred != null && preferred in candidates -> preferred
             active != null && active in candidates -> active
             underlying != null && underlying in candidates -> underlying
+            callback != null && callback in candidates -> callback
             else -> candidates.firstOrNull()
         }
 
@@ -245,7 +260,17 @@ class WiFiWatchService : Service() {
         override fun onAvailable(network: Network) = report(network)
         override fun onLost(network: Network) = report(null)
     }
+    @Volatile private var lastDefault: Network? = null
+    private val defaultChanges = object : ConnectivityManager.NetworkCallback() {
+        override fun onAvailable(network: Network) {
+            if (lastDefault != network) { lastDefault = network; report(network) }
+        }
+        override fun onLost(network: Network) {
+            if (lastDefault == network) { lastDefault = null; report(null) }
+        }
+    }
     private var watching = false
+    private var watchingDefault = false
     private fun report(network: Network?) = sendBroadcast(Intent(this, WiFiWatch::class.java).setAction(WiFiRule.CHANGE).apply {
         if (network != null) putExtra(ConnectivityManager.EXTRA_NETWORK, network)
     })
@@ -263,11 +288,15 @@ class WiFiWatchService : Service() {
         catch (_: Exception) { stopSelf(startId); return START_NOT_STICKY }
         // Only the latest start may stop the service: stopping it under a later start would crash the process too.
         if (intent?.action == STOP) { stopForeground(STOP_FOREGROUND_REMOVE); stopSelf(startId); return START_NOT_STICKY }
-        if (!watching) watching = runCatching { getSystemService(ConnectivityManager::class.java).registerNetworkCallback(WiFiRule.wifi, changes) }.isSuccess
+        val connectivity = getSystemService(ConnectivityManager::class.java)
+        if (!watching) watching = runCatching { connectivity.registerNetworkCallback(WiFiRule.wifi, changes) }.isSuccess
+        if (!watchingDefault) watchingDefault = runCatching { connectivity.registerDefaultNetworkCallback(defaultChanges) }.isSuccess
         return START_STICKY
     }
     override fun onDestroy() {
-        if (watching) runCatching { getSystemService(ConnectivityManager::class.java).unregisterNetworkCallback(changes) }
+        val connectivity = getSystemService(ConnectivityManager::class.java)
+        if (watching) runCatching { connectivity.unregisterNetworkCallback(changes) }
+        if (watchingDefault) runCatching { connectivity.unregisterNetworkCallback(defaultChanges) }
         super.onDestroy()
     }
     companion object { const val STOP = "com.elarni.wifi.STOP"; const val CHANNEL = "wifi-watch" }
@@ -278,10 +307,13 @@ class WiFiWatchService : Service() {
 class WiFiWatch : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
         val app = context.applicationContext as ElarniApplication
-        val preferred = runCatching {
+        val isCheck = intent.action == WiFiRule.CHECK
+        val callbackNetwork = runCatching {
             if (Build.VERSION.SDK_INT >= 33) intent.getParcelableExtra(ConnectivityManager.EXTRA_NETWORK, Network::class.java)
             else @Suppress("DEPRECATION") intent.getParcelableExtra(ConnectivityManager.EXTRA_NETWORK)
         }.getOrNull()
-        dispatchAsync(app.repository.scope) { WiFiRule.arm(app, check = intent.action == WiFiRule.CHECK, preferred = preferred) }
+        dispatchAsync(app.repository.scope, handoff = {
+            BroadcastWorkJobService.scheduleWiFiArm(app, check = isCheck)
+        }) { WiFiRule.arm(app, check = isCheck, callbackNetwork = callbackNetwork) }
     }
 }

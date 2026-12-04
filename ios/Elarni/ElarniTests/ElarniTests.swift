@@ -921,7 +921,14 @@ final class ElarniTests: XCTestCase {
     defer { _ = try? NativeAPI.invoke("stopXray") }
     let model = IOSAppModel()
     await model.start()
-    let values = try await importLocal(model, upstreams.enumerated().map { "socks://127.0.0.1:\($1)#Germany%20Parallel%20\($0)" }.joined(separator: "\n")).nodes
+    // All 26 mock servers bind 127.0.0.1 on the simulator (the only unprivileged IPv4 loopback address);
+    // give each fixture node its own host pacing key so ProbeLanes treats them as 26 distinct upstream hosts.
+    let imported = try await importLocal(model, upstreams.enumerated().map { "socks://127.0.0.1:\($1)#Germany%20Parallel%20\($0)" }.joined(separator: "\n")).nodes
+    let values = imported.enumerated().map { index, node in
+      var raw = node.raw
+      raw["probeKeys"] = ["parallel-fixture-host-\(index)"]
+      return ServerNode(raw: raw, subscriptionID: node.subscriptionID)
+    }
     XCTAssertEqual(values.count, 26)
     let previous = model.preferences
     defer { model.cancelTests(); try? model.savePreferences(previous) }
@@ -3329,13 +3336,31 @@ final class ElarniTests: XCTestCase {
     let defaults = UserDefaults(suiteName: suite)!
     defer { defaults.removePersistentDomain(forName: suite) }
 
-    XCTAssertEqual(ConnectionWidgetStatus.state(in: defaults), .disconnected)
-    ConnectionWidgetStatus.publish(state: .connecting, in: defaults)
-    XCTAssertEqual(ConnectionWidgetStatus.state(in: defaults), .connecting)
-    ConnectionWidgetStatus.publish(state: .connected, in: defaults)
-    XCTAssertEqual(ConnectionWidgetStatus.state(in: defaults), .connected)
-    ConnectionWidgetStatus.publish(state: .disconnected, in: defaults)
-    XCTAssertEqual(ConnectionWidgetStatus.state(in: defaults), .disconnected)
+    let bootA = "boot-session-A"
+    let bootB = "boot-session-B"
+    XCTAssertEqual(ConnectionWidgetStatus.state(in: defaults, nowUptime: 100, bootID: bootA), .disconnected)
+
+    ConnectionWidgetStatus.publish(state: .connecting, in: defaults, nowUptime: 100, bootID: bootA, reload: false)
+    XCTAssertEqual(ConnectionWidgetStatus.state(in: defaults, nowUptime: 150, bootID: bootA), .connecting)
+    // Unrefreshed .connecting expires past connectingTTL.
+    XCTAssertEqual(ConnectionWidgetStatus.state(in: defaults, nowUptime: 100 + ConnectionWidgetStatus.connectingTTL + 1, bootID: bootA), .unknown)
+
+    ConnectionWidgetStatus.publish(state: .connected, in: defaults, nowUptime: 200, bootID: bootA, reload: false)
+    XCTAssertEqual(ConnectionWidgetStatus.state(in: defaults, nowUptime: 260, bootID: bootA), .connected)
+    // Heartbeat extends the connected lease without requiring a stop/start transition.
+    ConnectionWidgetStatus.heartbeat(state: .connected, in: defaults, nowUptime: 400, bootID: bootA)
+    XCTAssertEqual(ConnectionWidgetStatus.state(in: defaults, nowUptime: 400 + ConnectionWidgetStatus.connectedTTL - 10, bootID: bootA), .connected)
+    // Unclean provider exit without stop callback: lease expires to .unknown instead of staying Connected indefinitely.
+    XCTAssertEqual(ConnectionWidgetStatus.state(in: defaults, nowUptime: 400 + ConnectionWidgetStatus.connectedTTL + 1, bootID: bootA), .unknown)
+    // Device reboot (different boot session UUID) immediately invalidates a previously published .connected state.
+    XCTAssertEqual(ConnectionWidgetStatus.state(in: defaults, nowUptime: 410, bootID: bootB), .unknown)
+    // Unknown state presents an honest unavailable label and offers Connect.
+    XCTAssertEqual(ConnectionWidgetStatus.presentation(state: .unknown, server: "DE Berlin"),
+                   .init(status: String(localized: "Status unavailable"), server: "DE Berlin", action: String(localized: "Connect"), connects: true))
+
+    // Disconnected remains disconnected regardless of time elapsed or reboot.
+    ConnectionWidgetStatus.publish(state: .disconnected, in: defaults, nowUptime: 500, bootID: bootA, reload: false)
+    XCTAssertEqual(ConnectionWidgetStatus.state(in: defaults, nowUptime: 100_000, bootID: bootB), .disconnected)
   }
 
   func testBackupExclusionAndMissingInboundCredentialDetection() async throws {

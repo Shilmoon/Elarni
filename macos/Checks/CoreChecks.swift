@@ -134,7 +134,7 @@ private final class LostCore: XrayCore, @unchecked Sendable {
   func transfer(url: String, timeout: Int, idleMs: Int?) async -> String { "inconclusive" }
   func failover() async -> ProviderFailoverStatus? { nil }
   func socketPathChanged() async -> Bool { false }
-  func moveOpenedConnections() async {}
+  func moveOpenedConnections(shouldRun: @escaping @Sendable () -> Bool) async {}
   #if DEBUG
   func injectExit() {}
   #endif
@@ -194,6 +194,10 @@ struct CoreChecks {
     func check(_ name: String, _ body: () throws -> Void) throws {
       currentCheck = name
       try body(); passed += 1; print("PASS \(name)")
+    }
+    func checkAsync(_ name: String, _ body: () async throws -> Void) async throws {
+      currentCheck = name
+      try await body(); passed += 1; print("PASS \(name)")
     }
     try check("Xray failures retain safe configuration, initialization and resource categories") {
       let cases: [(String, ProviderBoundaryReason)] = [
@@ -1122,6 +1126,10 @@ struct CoreChecks {
       try expect(narrow.ipv4Settings?.includedRoutes?.map(\.destinationAddress) == ["10.0.0.0", "198.18.0.0"], "IPv4 list lost its DNS address and FakeDNS range")
       try expect(narrow.ipv4Settings?.includedRoutes?.last?.destinationSubnetMask == "255.254.0.0" && narrow.ipv6Settings == nil, "IPv4-only list must omit ipv6Settings")
       try expect(narrow.dnsSettings?.servers == ["198.18.0.1"], "IPv4-only list must not advertise unrouted IPv6 DNS server")
+      // All resolvers filtered out (IPv4-only routes with IPv6-only DNS) must be rejected, never reinstated.
+      let incompatible = try plan(["dnsServers": ["2001:2::1"]], settings: ["includedRoutes": ["10.0.0.0/8"]])
+      try rejects { try incompatible.validate() }
+      try rejects { _ = try TunnelSettingsFactory.make(plan: incompatible, excludedEndpointAddresses: ["203.0.113.1"]) }
       // User exclusions overlapping tunnel DNS or FakeDNS are subtracted so they cannot carve out required ranges.
       let carving = try TunnelSettingsFactory.make(
         plan: plan(["dnsServers": ["198.18.0.1", "2001:2::1"]], settings: [
@@ -1141,6 +1149,53 @@ struct CoreChecks {
         let one = try TunnelSettingsFactory.make(plan: plan(settings: ["preferredIP": family]), excludedEndpointAddresses: ["203.0.113.1", "2001:db8::1"])
         try expect(one.ipv4Settings != nil && one.ipv6Settings != nil, "preferred family still routes both families")
       }
+    }
+
+    try await checkAsync("moveOpenedConnections fences generations and quiesces across rapid stop/start") {
+      final class State: @unchecked Sendable {
+        let lock = NSLock()
+        var invocations = 0
+        var firstEntered = false
+        var firstCompleted = false
+        let releaseFirst = DispatchSemaphore(value: 0)
+      }
+      let state = State()
+      let coordinator = MoveOpenedCoordinator {
+        let index: Int = state.lock.withLock {
+          state.invocations += 1
+          return state.invocations
+        }
+        if index == 1 {
+          state.lock.withLock { state.firstEntered = true }
+          state.releaseFirst.wait()
+          state.lock.withLock { state.firstCompleted = true }
+        }
+      }
+      coordinator.activate()
+      let pass1 = Task { await coordinator.run() }
+      for _ in 0..<200 where !state.lock.withLock({ state.firstEntered }) {
+        try await Task.sleep(for: .milliseconds(10))
+      }
+      try expect(state.lock.withLock { state.firstEntered }, "first moveOpenedConnections pass did not start")
+      // Queue a second gen-1 pass while pass1 is executing on the serial queue.
+      let pass2 = Task { await coordinator.run() }
+      try await Task.sleep(for: .milliseconds(30))
+      // Begin teardown quiesce concurrently; it must wait for pass1 and skip queued pass2.
+      let quiesce = Task { await coordinator.invalidateAndQuiesce() }
+      try await Task.sleep(for: .milliseconds(30))
+      try expect(state.lock.withLock { state.firstEntered && !state.firstCompleted }, "quiesce returned before in-flight pass completed")
+      state.releaseFirst.signal()
+      await quiesce.value
+      await pass1.value
+      await pass2.value
+      try expect(state.lock.withLock { state.firstCompleted && state.invocations == 1 }, "queued gen-1 pass ran after stop invalidation")
+
+      // Rapid restart activates gen-2: stale caller predicate must be skipped, fresh gen-2 pass must run.
+      coordinator.activate()
+      await coordinator.run(shouldRun: { false })
+      try expect(state.lock.withLock { state.invocations == 1 }, "stale provider generation executed against gen-2")
+      await coordinator.run(shouldRun: { true })
+      try expect(state.lock.withLock { state.invocations == 2 }, "gen-2 moveOpenedConnections pass did not execute")
     }
 
     // elarni-cli accepts a single check target; its timeouts alone must count.

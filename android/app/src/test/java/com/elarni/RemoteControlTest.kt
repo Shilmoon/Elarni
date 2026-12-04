@@ -4,6 +4,8 @@ import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -11,9 +13,11 @@ import org.json.JSONArray
 import org.json.JSONObject
 import org.junit.Assert.*
 import org.junit.Test
+import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 
 class RemoteControlTest {
     @Test fun onlyTheStoredKeyIsAuthorized() {
@@ -98,11 +102,64 @@ class RemoteControlTest {
         assertNull(connectPreflightError(null, valid))
     }
 
+    @Test fun notificationDisconnectActionOmittedOnApi30AndServiceRefusesDisconnectWhileLocked() {
+        assertFalse("API 30 lacks setAuthenticationRequired and must omit direct Disconnect action",
+            ElarniVpnService.allowNotificationDisconnectAction(30))
+        assertTrue("API 31+ uses setAuthenticationRequired(true)",
+            ElarniVpnService.allowNotificationDisconnectAction(31))
+        assertTrue(ElarniVpnService.allowNotificationDisconnectAction(35))
+        assertFalse("Locked secure keyguard must refuse direct DISCONNECT intent",
+            ElarniVpnService.allowServiceDisconnect(deviceLocked = true))
+        assertTrue("Unlocked device permits DISCONNECT intent",
+            ElarniVpnService.allowServiceDisconnect(deviceLocked = false))
+    }
+
     @Test fun tileLabelRedactsServerNameWhenLocked() {
         assertEquals("Elarni", ElarniTileService.tileLabel(running = true, locked = true, server = "DE Berlin"))
         assertEquals("DE Berlin", ElarniTileService.tileLabel(running = true, locked = false, server = "DE Berlin"))
         assertEquals("Elarni", ElarniTileService.tileLabel(running = false, locked = false, server = "DE Berlin"))
         assertEquals("Elarni", ElarniTileService.tileLabel(running = true, locked = false, server = null))
+    }
+
+    @Test fun tileDisplayFlowRedactsLabelWhenDeviceLocksWithUnchangedConnectionAndServer() = runBlocking {
+        val inputs = MutableStateFlow(ElarniTileService.TileInput("connected", null, "DE Berlin"))
+        val locked = MutableStateFlow(false)
+        val observed = CopyOnWriteArrayList<String>()
+        val unlockedReady = CountDownLatch(1)
+        val lockedRedacted = CountDownLatch(1)
+        val unlockedAgain = CountDownLatch(1)
+        val collector = launch(Dispatchers.Default) {
+            ElarniTileService.tileDisplayFlow(inputs, locked).collect { display ->
+                observed.add(display.label)
+                when (observed.size) {
+                    1 -> unlockedReady.countDown()
+                    2 -> lockedRedacted.countDown()
+                    3 -> unlockedAgain.countDown()
+                }
+            }
+        }
+        try {
+            assertTrue(unlockedReady.await(2, TimeUnit.SECONDS))
+            assertEquals(listOf("DE Berlin"), observed)
+            // Lock the device without changing connection, liveness, or selected server.
+            locked.value = true
+            assertTrue("Tile must redact server name immediately upon lock", lockedRedacted.await(2, TimeUnit.SECONDS))
+            assertEquals(listOf("DE Berlin", "Elarni"), observed)
+            // Unlocking restores the server name.
+            locked.value = false
+            assertTrue(unlockedAgain.await(2, TimeUnit.SECONDS))
+            assertEquals(listOf("DE Berlin", "Elarni", "DE Berlin"), observed)
+        } finally {
+            collector.cancel()
+        }
+    }
+
+    @Test fun resolveControlActionTurnsToggleIntoIdempotentTarget() {
+        assertEquals(ACTION_DISCONNECT, resolveControlAction(ACTION_TOGGLE, "connected"))
+        assertEquals(ACTION_DISCONNECT, resolveControlAction(ACTION_TOGGLE, "connecting"))
+        assertEquals(ACTION_CONNECT, resolveControlAction(ACTION_TOGGLE, "disconnected"))
+        assertEquals(ACTION_CONNECT, resolveControlAction(ACTION_CONNECT, "connected"))
+        assertEquals(ACTION_DISCONNECT, resolveControlAction(ACTION_DISCONNECT, "disconnected"))
     }
 
     @Test fun connectsWithoutAppAllowsLocalProxyWithoutVpnConsent() {
@@ -120,28 +177,56 @@ class RemoteControlTest {
         assertEquals(MainActivity.ImportDestination.RESTORE, MainActivity.importDestination("restore", confirm = false))
     }
 
-    @Test fun broadcastDispatchFinishesPromptlyWhenMutexIsContendedWithoutCancellingWork() = runBlocking {
+    @Test fun broadcastDispatchHandsOffDurablyBeforeFinishingWhenContended() = runBlocking {
         val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
         val mutex = Mutex()
+        val fastHandoffs = AtomicInteger(0)
         val finishedFast = CountDownLatch(1)
         val fastRan = AtomicBoolean(false)
-        val fastJob = dispatchBounded(scope, maxWaitMs = 5_000L, finish = { finishedFast.countDown() }) {
+        val fastJob = dispatchBounded(scope, maxWaitMs = 5_000L, finish = { finishedFast.countDown() }, handoff = { fastHandoffs.incrementAndGet(); true }) {
             fastRan.set(true)
         }
         assertTrue("Fast work must finish PendingResult promptly", finishedFast.await(2, TimeUnit.SECONDS))
         fastJob.join()
         assertTrue(fastRan.get())
+        assertEquals("Fast work must not schedule unnecessary durable handoff", 0, fastHandoffs.get())
 
-        val finishedContended = CountDownLatch(1)
+        // Contended work with durable handoff: handoff executes BEFORE finish(), and inline job is cancelled.
+        val events = CopyOnWriteArrayList<String>()
+        val finishedHandedOff = CountDownLatch(1)
+        val inlineCompleted = AtomicBoolean(false)
+        mutex.lock()
+        val handedOffJob = dispatchBounded(
+            scope,
+            maxWaitMs = 150L,
+            finish = { events.add("finish"); finishedHandedOff.countDown() },
+            handoff = { events.add("handoff"); true }
+        ) {
+            mutex.withLock { inlineCompleted.set(true) }
+        }
+        assertTrue("Contended work must finish PendingResult within maxWaitMs", finishedHandedOff.await(2, TimeUnit.SECONDS))
+        assertEquals(listOf("handoff", "finish"), events)
+        handedOffJob.join()
+        assertTrue("Inline attempt must be cancelled once durable handoff succeeded", handedOffJob.isCancelled)
+        mutex.unlock()
+        assertFalse("Cancelled inline attempt must not duplicate durable work", inlineCompleted.get())
+
+        // Fallback when durable handoff fails: finish() still runs (no ANR) and inline work completes.
+        val finishedFallback = CountDownLatch(1)
         val workCompleted = CompletableDeferred<Boolean>()
         mutex.lock()
-        val contendedJob = dispatchBounded(scope, maxWaitMs = 150L, finish = { finishedContended.countDown() }) {
+        val fallbackJob = dispatchBounded(
+            scope,
+            maxWaitMs = 150L,
+            finish = { finishedFallback.countDown() },
+            handoff = { false }
+        ) {
             mutex.withLock { workCompleted.complete(true) }
         }
-        assertTrue("Contended work must finish PendingResult within maxWaitMs", finishedContended.await(2, TimeUnit.SECONDS))
+        assertTrue("Fallback must still finish PendingResult within maxWaitMs", finishedFallback.await(2, TimeUnit.SECONDS))
         assertFalse("Work must still be waiting on mutex after PendingResult finishes", workCompleted.isCompleted)
         mutex.unlock()
-        assertTrue("Work must still complete after PendingResult finished", workCompleted.await())
-        contendedJob.join()
+        assertTrue("Work must still complete when durable handoff failed", workCompleted.await())
+        fallbackJob.join()
     }
 }

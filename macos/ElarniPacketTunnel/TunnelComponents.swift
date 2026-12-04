@@ -26,7 +26,7 @@ protocol XrayCore: AnyObject, Sendable {
   func socketPathChanged() async -> Bool
   /// Lists the listed apps' connections that were open before the tunnel started and still run
   /// outside it, for the connections view; macOS lets no program reset another's connections.
-  func moveOpenedConnections() async
+  func moveOpenedConnections(shouldRun: @escaping @Sendable () -> Bool) async
   #if DEBUG
   func injectExit()
   #endif
@@ -41,6 +41,65 @@ enum CoreRunningState: Equatable, Sendable {
 extension XrayCore {
   func isRunning() async -> Bool { await runningState() == .running }
   func clearPreparedCache() {}
+  func moveOpenedConnections() async { await moveOpenedConnections(shouldRun: { true }) }
+}
+
+/// Serializes `moveOpenedConnections` passes and binds each queued pass to a monotonic core
+/// generation so rapid stop/start teardown quiesces in-flight work and stale passes can never
+/// operate on a subsequent tunnel session.
+final class MoveOpenedCoordinator: @unchecked Sendable {
+  private let lock = NSLock()
+  private let queue = DispatchQueue(label: "elarni.xray.move-opened", qos: .userInitiated)
+  private var active = false
+  private var generation: UInt64 = 0
+  private let invoke: @Sendable () -> Void
+
+  init(invoke: @escaping @Sendable () -> Void) {
+    self.invoke = invoke
+  }
+
+  /// Marks a tunnel core active under a fresh monotonic generation token.
+  @discardableResult
+  func activate() -> UInt64 {
+    lock.withLock {
+      generation &+= 1
+      active = true
+      return generation
+    }
+  }
+
+  /// Invalidates the active generation immediately so queued passes skip on wakeup, then awaits
+  /// completion of any pass already executing on the serial queue.
+  func invalidateAndQuiesce() async {
+    lock.withLock {
+      active = false
+      generation &+= 1
+    }
+    await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+      queue.async {
+        continuation.resume()
+      }
+    }
+  }
+
+  /// Enqueues a move pass pinned to the current monotonic generation and caller-supplied predicate.
+  func run(shouldRun: @escaping @Sendable () -> Bool = { true }) async {
+    let captured: UInt64? = lock.withLock {
+      guard active else { return nil }
+      return generation
+    }
+    guard let token = captured else { return }
+    await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+      queue.async {
+        defer { continuation.resume() }
+        let stillCurrent = self.lock.withLock {
+          self.active && self.generation == token
+        }
+        guard stillCurrent, shouldRun() else { return }
+        self.invoke()
+      }
+    }
+  }
 }
 
 /// What the provider's monitor does with a core that no longer reports itself running. The running generation
