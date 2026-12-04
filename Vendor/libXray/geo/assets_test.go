@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
@@ -613,5 +614,46 @@ func TestPrepareSyncFailureOnCountJSONRemovesStage(t *testing.T) {
 	}
 	if entries, _ := os.ReadDir(root); len(entries) != 0 {
 		t.Fatalf("sync failure left stage behind: %d entries", len(entries))
+	}
+}
+
+func TestPrepareRebuildsWhenPreviousCountJSONIsMissingOrTruncated(t *testing.T) {
+	root := t.TempDir()
+	original := testSite(testSiteEntry("TEST", "example.com"))
+	fetch := bodies(func(string) ([]byte, error) { return original, nil })
+	req := PrepareRequest{Files: map[string]string{"geosite": "https://example.invalid/geosite.dat"}, Selectors: []string{"geosite:test"}, Reduce: true}
+	first, err := Prepare(context.Background(), root, req, fetch)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantJSON, err := os.ReadFile(filepath.Join(root, first.AssetRevision, "geosite.json"))
+	if err != nil || !json.Valid(wantJSON) {
+		t.Fatalf("initial geosite.json invalid: %v", err)
+	}
+
+	// Missing geosite.json in previous revision must not be reused.
+	if err := os.Remove(filepath.Join(root, first.AssetRevision, "geosite.json")); err != nil {
+		t.Fatal(err)
+	}
+	req.Previous, req.Refresh = first.AssetRevision, false
+	second, err := Prepare(context.Background(), root, req, fetch)
+	if err != nil || second.AssetRevision == first.AssetRevision {
+		t.Fatalf("missing count index reused broken revision: %+v err=%v", second, err)
+	}
+	if got, err := os.ReadFile(filepath.Join(root, second.AssetRevision, "geosite.json")); err != nil || !bytes.Equal(got, wantJSON) {
+		t.Fatalf("rebuilt geosite.json after missing: %q err=%v", got, err)
+	}
+
+	// Truncated geosite.json in previous revision must not be reused.
+	if err := os.WriteFile(filepath.Join(root, second.AssetRevision, "geosite.json"), []byte("{"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	req.Previous = second.AssetRevision
+	third, err := Prepare(context.Background(), root, req, fetch)
+	if err != nil || third.AssetRevision == second.AssetRevision {
+		t.Fatalf("truncated count index reused broken revision: %+v err=%v", third, err)
+	}
+	if got, err := os.ReadFile(filepath.Join(root, third.AssetRevision, "geosite.json")); err != nil || !bytes.Equal(got, wantJSON) {
+		t.Fatalf("rebuilt geosite.json after truncation: %q err=%v", got, err)
 	}
 }

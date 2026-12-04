@@ -70,33 +70,6 @@ type Prepared struct {
 	SkippedGeodata  []string       `json:"skippedGeodata"`
 }
 
-func validateRoot(root string, create bool) error {
-	if root == "" || !filepath.IsAbs(root) || filepath.Clean(root) != root || strings.ContainsRune(root, 0) {
-		return errors.New("invalid_assets")
-	}
-	info, err := os.Lstat(root)
-	if err == nil {
-		if !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
-			return errors.New("invalid_assets")
-		}
-		return nil
-	}
-	if !errors.Is(err, os.ErrNotExist) {
-		return errors.New("assets_unavailable")
-	}
-	if !create {
-		return os.ErrNotExist
-	}
-	if os.MkdirAll(root, 0700) != nil {
-		return errors.New("assets_unavailable")
-	}
-	info, err = os.Lstat(root)
-	if err != nil || !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
-		return errors.New("invalid_assets")
-	}
-	return nil
-}
-
 func fetchError(err error) error {
 	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 		return errCanceled
@@ -119,41 +92,43 @@ func Prepare(ctx context.Context, root string, request PrepareRequest, fetch Fet
 			return nil, errors.New("invalid_assets")
 		}
 	}
-	if err := validateRoot(root, true); err != nil {
+	rootDir, err := openValidatedRoot(root, true)
+	if err != nil {
 		return nil, err
 	}
+	defer rootDir.Close()
 	if ctx.Err() != nil {
 		return nil, errCanceled
 	}
 	var previousDir string
 	if request.Previous != "" {
-		candidate := filepath.Join(root, request.Previous)
-		info, err := os.Lstat(candidate)
+		info, err := rootDir.Lstat(request.Previous)
 		if err == nil {
 			if !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
 				return nil, errors.New("invalid_assets")
 			}
-			previousDir = candidate
+			previousDir = filepath.Join(root, request.Previous)
 		} else if !errors.Is(err, os.ErrNotExist) {
-			return nil, errors.New("assets_unavailable")
+			return nil, errAssetsUnavailable
 		}
 	}
 	revision := request.Revision
 	if revision == "" {
 		var random [32]byte
 		if _, err := rand.Read(random[:]); err != nil {
-			return nil, errors.New("assets_unavailable")
+			return nil, errAssetsUnavailable
 		}
 		revision = hex.EncodeToString(random[:])
 	}
-	stage := filepath.Join(root, revision)
-	if os.Mkdir(stage, 0700) != nil {
-		return nil, errors.New("assets_unavailable")
+	stageName := revision
+	stage := filepath.Join(root, stageName)
+	if rootDir.Mkdir(stageName, 0700) != nil {
+		return nil, errAssetsUnavailable
 	}
 	complete := false
 	defer func() {
 		if !complete {
-			os.RemoveAll(stage)
+			_ = rootDir.RemoveAll(stageName)
 		}
 	}()
 	files := []PreparedFile{}
@@ -390,7 +365,7 @@ func readAssetSource(path, url string) Validators {
 }
 
 func sameAssetFiles(ctx context.Context, first, second string) (bool, error) {
-	for _, name := range []string{"geoip.dat", "geosite.dat", "geoip.original.dat", "geosite.original.dat"} {
+	for _, name := range []string{"geoip.dat", "geosite.dat", "geoip.original.dat", "geosite.original.dat", "geoip.json", "geosite.json"} {
 		if ctx.Err() != nil {
 			return false, errCanceled
 		}
@@ -535,15 +510,23 @@ func isRetirableRevision(name string, legacyUUID bool) bool {
 	return assetRevision.MatchString(name) || legacyUUID && legacyUUIDRevision.MatchString(name)
 }
 
-func openValidatedRoot(root string) (*os.Root, error) {
+func openValidatedRoot(root string, create bool) (*os.Root, error) {
 	if root == "" || !filepath.IsAbs(root) || filepath.Clean(root) != root || strings.ContainsRune(root, 0) {
 		return nil, errors.New("invalid_assets")
 	}
 	lstatBefore, err := os.Lstat(root)
 	if errors.Is(err, os.ErrNotExist) {
-		return nil, os.ErrNotExist
-	}
-	if err != nil {
+		if !create {
+			return nil, os.ErrNotExist
+		}
+		if os.MkdirAll(root, 0700) != nil {
+			return nil, errAssetsUnavailable
+		}
+		lstatBefore, err = os.Lstat(root)
+		if err != nil {
+			return nil, errAssetsUnavailable
+		}
+	} else if err != nil {
 		return nil, errAssetsUnavailable
 	}
 	if !lstatBefore.IsDir() || lstatBefore.Mode()&os.ModeSymlink != 0 {
@@ -551,7 +534,10 @@ func openValidatedRoot(root string) (*os.Root, error) {
 	}
 	dir, err := os.OpenRoot(root)
 	if errors.Is(err, os.ErrNotExist) {
-		return nil, os.ErrNotExist
+		if !create {
+			return nil, os.ErrNotExist
+		}
+		return nil, errAssetsUnavailable
 	}
 	if err != nil {
 		return nil, errAssetsUnavailable
@@ -577,7 +563,7 @@ func Retire(root string, keep []string, legacyUUID bool) error {
 		}
 		retained[revision] = true
 	}
-	dir, err := openValidatedRoot(root)
+	dir, err := openValidatedRoot(root, false)
 	if errors.Is(err, os.ErrNotExist) {
 		return nil
 	}

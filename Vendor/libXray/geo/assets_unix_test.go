@@ -121,3 +121,46 @@ func TestPrepareDoesNotHangOnCachedFIFO(t *testing.T) {
 		t.Fatal("Prepare hung on cached FIFO .original.dat")
 	}
 }
+
+// Replacing root with a symlink during a failing fetch must not make deferred cleanup delete outside root.
+func TestPrepareFailedCleanupDoesNotDeleteOutsideReplacedRoot(t *testing.T) {
+	base := t.TempDir()
+	root := filepath.Join(base, "assets")
+	outside := filepath.Join(base, "outside")
+	rev := strings.Repeat("f", 64)
+	if err := os.MkdirAll(root, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(outside, rev), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	sentinel := filepath.Join(outside, rev, "keep.txt")
+	if err := os.WriteFile(sentinel, []byte("untouched"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	moved := filepath.Join(base, "assets.moved")
+	req := PrepareRequest{
+		Revision:  rev,
+		Files:     map[string]string{"geosite": "https://example.invalid/geosite.dat"},
+		Selectors: []string{"geosite:test"},
+		Reduce:    true,
+	}
+	_, err := Prepare(context.Background(), root, req, func(_ context.Context, _, _ string, _ Validators, _ string) (bool, Validators, error) {
+		if err := os.Rename(root, moved); err != nil {
+			t.Errorf("rename root: %v", err)
+		}
+		if err := os.Symlink(outside, root); err != nil {
+			t.Errorf("symlink root: %v", err)
+		}
+		return false, Validators{}, errors.New("fetch_failed")
+	})
+	if err == nil || err.Error() != "fetch_failed" {
+		t.Fatalf("Prepare: got %v, want fetch_failed", err)
+	}
+	if data, err := os.ReadFile(sentinel); err != nil || string(data) != "untouched" {
+		t.Fatalf("replacement root revision was modified: data=%q err=%v", data, err)
+	}
+	if _, err := os.Stat(filepath.Join(moved, rev)); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("original stage directory was not cleaned up: %v", err)
+	}
+}
