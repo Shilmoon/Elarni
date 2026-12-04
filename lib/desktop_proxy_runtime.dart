@@ -1125,7 +1125,10 @@ extension _ProxyRuntime on DesktopProxy {
 
   // release: the user's Disconnect or quitting (see _stopProcess). Other
   // stops, such as a sleep's, are plain.
-  Future<void> _disconnect({bool release = false}) async {
+  Future<void> _disconnect({
+    bool release = false,
+    bool syncProxy = true,
+  }) async {
     _cancelCamera?.call();
     _linkStopGeneration++;
     _generation++;
@@ -1167,7 +1170,7 @@ extension _ProxyRuntime on DesktopProxy {
     // After the operation it waited for, which may have failed on a port.
     _listenerFailure = _listenerLogged = null;
     _state = 'disconnected';
-    await _syncSystemProxy(force: true);
+    if (syncProxy) await _syncSystemProxy(force: true);
   }
 }
 

@@ -71,15 +71,23 @@ type serviceChildSlot struct {
 	handle  windows.Handle
 }
 
+// serviceVPNExitWait bounds how long reserveVPN waits for a previous VPN helper
+// of the same SID that is still tearing down WFP filters/routes on reconnect.
+var serviceVPNExitWait = 2500 * time.Millisecond
+
 // serviceLimiter enforces per-SID active VPN child and global active update child caps.
 type serviceLimiter struct {
-	mu     sync.Mutex
-	vpn    map[string]*serviceChildSlot
-	update serviceChildSlot
+	mu          sync.Mutex
+	vpn         map[string]*serviceChildSlot
+	update      serviceChildSlot
+	vpnExitWait time.Duration
 }
 
 func newServiceLimiter() *serviceLimiter {
-	return &serviceLimiter{vpn: map[string]*serviceChildSlot{}}
+	return &serviceLimiter{
+		vpn:         map[string]*serviceChildSlot{},
+		vpnExitWait: serviceVPNExitWait,
+	}
 }
 
 func (l *serviceLimiter) reserveVPN(sid string) (func(windows.Handle) error, func(), bool) {
@@ -89,31 +97,63 @@ func (l *serviceLimiter) reserveVPN(sid string) (func(windows.Handle) error, fun
 		slot = &serviceChildSlot{}
 		l.vpn[sid] = slot
 	}
+	wait := l.vpnExitWait
 	l.mu.Unlock()
-	return l.reserve(slot)
+	return l.reserve(slot, wait)
 }
 
 func (l *serviceLimiter) reserveUpdate() (func(windows.Handle) error, func(), bool) {
-	return l.reserve(&l.update)
+	return l.reserve(&l.update, 0)
 }
 
-func (l *serviceLimiter) reserve(slot *serviceChildSlot) (func(windows.Handle) error, func(), bool) {
+func (l *serviceLimiter) reserve(slot *serviceChildSlot, exitWait time.Duration) (func(windows.Handle) error, func(), bool) {
 	l.mu.Lock()
-	defer l.mu.Unlock()
 	if slot.pending {
+		l.mu.Unlock()
 		return nil, nil, false
 	}
 	if slot.handle != 0 {
 		state, err := windows.WaitForSingleObject(slot.handle, 0)
 		if err == nil && state == uint32(windows.WAIT_TIMEOUT) {
-			return nil, nil, false
+			if exitWait <= 0 {
+				l.mu.Unlock()
+				return nil, nil, false
+			}
+			var watch windows.Handle
+			dupErr := windows.DuplicateHandle(windows.CurrentProcess(), slot.handle, windows.CurrentProcess(), &watch, windows.SYNCHRONIZE, false, 0)
+			l.mu.Unlock()
+			if dupErr != nil {
+				return nil, nil, false
+			}
+			waitMs := uint32(exitWait.Milliseconds())
+			if waitMs == 0 {
+				waitMs = 1
+			}
+			_, _ = windows.WaitForSingleObject(watch, waitMs)
+			windows.CloseHandle(watch)
+			l.mu.Lock()
+			if slot.pending {
+				l.mu.Unlock()
+				return nil, nil, false
+			}
+			if slot.handle != 0 {
+				state, err = windows.WaitForSingleObject(slot.handle, 0)
+				if err == nil && state == uint32(windows.WAIT_TIMEOUT) {
+					l.mu.Unlock()
+					return nil, nil, false
+				}
+				windows.CloseHandle(slot.handle)
+				slot.handle = 0
+			}
+		} else {
+			windows.CloseHandle(slot.handle)
+			slot.handle = 0
 		}
-		windows.CloseHandle(slot.handle)
-		slot.handle = 0
 	}
 	slot.token++
 	token := slot.token
 	slot.pending = true
+	l.mu.Unlock()
 	commit := func(child windows.Handle) error {
 		var watch windows.Handle
 		if err := windows.DuplicateHandle(windows.CurrentProcess(), child, windows.CurrentProcess(), &watch, windows.SYNCHRONIZE, false, 0); err != nil {
@@ -248,6 +288,7 @@ func serveVPNService(name string, users []string, hooks vpnServiceHooks, stop wi
 	limiter := newServiceLimiter()
 	defer limiter.close()
 	workers := make(chan struct{}, maxServiceWorkers)
+	busyReplies := make(chan struct{}, maxServiceWorkers)
 	var wg sync.WaitGroup
 	var pipesMu sync.Mutex
 	activePipes := map[*os.File]struct{}{}
@@ -301,7 +342,19 @@ func serveVPNService(name string, users []string, hooks vpnServiceHooks, stop wi
 				answerServiceClient(clientHandle, users, hooks, limiter, trackPipe)
 			}(handle)
 		default:
-			windows.CloseHandle(handle)
+			select {
+			case busyReplies <- struct{}{}:
+				wg.Add(1)
+				go func(clientHandle windows.Handle) {
+					defer func() {
+						<-busyReplies
+						wg.Done()
+					}()
+					rejectBusyServiceClient(clientHandle, trackPipe)
+				}(handle)
+			default:
+				windows.CloseHandle(handle)
+			}
 		}
 		handle = next
 	}
@@ -330,6 +383,34 @@ func awaitServiceClient(handle, event, stop windows.Handle) (bool, error) {
 	windows.CancelIoEx(handle, overlap)
 	windows.GetOverlappedResult(handle, overlap, &transferred, true)
 	return false, err
+}
+
+func rejectBusyServiceClient(handle windows.Handle, track func(*os.File) (func(), bool)) {
+	pipe := os.NewFile(uintptr(handle), "elarni-vpn-service")
+	defer pipe.Close()
+	if track != nil {
+		untrack, ok := track(pipe)
+		if !ok {
+			return
+		}
+		defer untrack()
+	}
+	if pipe.SetDeadline(time.Now().Add(500*time.Millisecond)) != nil {
+		return
+	}
+	if writeFrame(pipe, serviceReply{Error: "vpn_service_busy"}) != nil {
+		return
+	}
+	// Drain any small client request frame and wait briefly for client close so
+	// the broker reads vpn_service_busy instead of hitting broken-pipe UAC fallback.
+	var scratch [256]byte
+	for total := 0; total < 4096; {
+		n, err := pipe.Read(scratch[:])
+		total += n
+		if err != nil {
+			break
+		}
+	}
 }
 
 func answerServiceClient(handle windows.Handle, users []string, hooks vpnServiceHooks, limiter *serviceLimiter, track func(*os.File) (func(), bool)) {

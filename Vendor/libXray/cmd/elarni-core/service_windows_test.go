@@ -532,3 +532,82 @@ func TestElevatePropagatesVPNServiceBusyWithoutUACFallback(t *testing.T) {
 		t.Fatalf("fallback failed: handle=%v err=%v runAsCalls=%d", handle, err, runAsCalls)
 	}
 }
+
+func TestServiceLimiterWaitsBrieflyForExitingVPNChild(t *testing.T) {
+	limiter := newServiceLimiter()
+	limiter.vpnExitWait = 300 * time.Millisecond
+	defer limiter.close()
+
+	child1, err := windows.CreateEvent(nil, 1, 0, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer windows.CloseHandle(child1)
+	child2, err := windows.CreateEvent(nil, 1, 0, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer windows.CloseHandle(child2)
+
+	const sid = "S-1-5-21-1-2-3-1001"
+	commit1, release1, ok := limiter.reserveVPN(sid)
+	if !ok {
+		t.Fatal("first VPN reservation failed")
+	}
+	if err := commit1(child1); err != nil {
+		release1()
+		t.Fatal(err)
+	}
+
+	// Child 1 finishes teardown shortly after reconnect starts: reserveVPN must wait and succeed.
+	go func() {
+		time.Sleep(50 * time.Millisecond)
+		_ = windows.SetEvent(child1)
+	}()
+	commit2, release2, ok := limiter.reserveVPN(sid)
+	if !ok {
+		t.Fatal("reserveVPN returned busy while previous child exited within grace window")
+	}
+	if err := commit2(child2); err != nil {
+		release2()
+		t.Fatal(err)
+	}
+
+	// Child 2 stays alive past the grace window: reserveVPN must reject with busy cleanly.
+	started := time.Now()
+	if _, _, ok := limiter.reserveVPN(sid); ok {
+		t.Fatal("reserveVPN admitted a concurrent live VPN child")
+	}
+	if elapsed := time.Since(started); elapsed < 200*time.Millisecond || elapsed > 2*time.Second {
+		t.Fatalf("reserveVPN waited %v for live child, expected ~300ms", elapsed)
+	}
+	release2()
+}
+
+func TestVPNServiceWorkerPoolOverflowRepliesBusy(t *testing.T) {
+	fixture := startServiceFixture(t, []string{currentUserSID(t)}, ownDigest(t))
+	path, err := windows.UTF16PtrFromString(fixture.name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stalled := make([]windows.Handle, 0, maxServiceWorkers)
+	defer func() {
+		for _, h := range stalled {
+			windows.CloseHandle(h)
+		}
+	}()
+	for i := 0; i < maxServiceWorkers; i++ {
+		h, err := windows.CreateFile(path, windows.GENERIC_READ|windows.GENERIC_WRITE, 0, nil, windows.OPEN_EXISTING,
+			windows.FILE_FLAG_OVERLAPPED|windows.SECURITY_SQOS_PRESENT|windows.SECURITY_ANONYMOUS, 0)
+		if err != nil {
+			t.Fatalf("stalled client %d failed to connect: %v", i, err)
+		}
+		stalled = append(stalled, h)
+	}
+	// Allow the accept loop to dispatch all 8 stalled connections into workers.
+	time.Sleep(50 * time.Millisecond)
+	_, err = askServicePipe(fixture.name, windows.GetCurrentProcessId(), serviceRequest{Action: "start", Pipe: testVPNPipe})
+	if err == nil || err.Error() != "vpn_service_busy" {
+		t.Fatalf("overflow request returned %v, want vpn_service_busy", err)
+	}
+}

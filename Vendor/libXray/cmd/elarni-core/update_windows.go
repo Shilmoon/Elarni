@@ -152,6 +152,7 @@ func elevateUpdateWith(
 // account it serves, otherwise behind a consent prompt. Both paths pass the originating
 // broker PID so --install-update always opens source files under the caller's token.
 func elevateUpdate(directory string) error {
+	directory = resolveUpdateDirectory(directory)
 	executable, err := os.Executable()
 	if err != nil {
 		return err

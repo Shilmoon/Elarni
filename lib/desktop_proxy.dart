@@ -1074,7 +1074,7 @@ final class DesktopProxy {
   /// long, and the OS proxy must not outlive its listener.
   Future<void> releaseSystemProxy() {
     _proxyReleased = true;
-    return _proxyRelease ??= _syncSystemProxy(force: true);
+    return _proxyRelease ??= _syncSystemProxy(force: true, bypassDisposed: true);
   }
 
   // The OS proxy follows a running System proxy session, restarts included:
@@ -1086,7 +1086,13 @@ final class DesktopProxy {
   // session is down against the user's wish. Apps that follow the setting
   // then get no connection instead of a direct one, until a reconnect, a
   // disconnect or a quit.
-  Future<void> _syncSystemProxy({bool force = false}) async {
+  Future<void> _syncSystemProxy({
+    bool force = false,
+    bool bypassDisposed = false,
+  }) async {
+    // Once dispose has begun, releaseSystemProxy already owns proxy restoration;
+    // avoid chaining _disconnect or unwinding connect ops behind a hung queue.
+    if (_disposed && !bypassDisposed) return;
     final settings = _catalog?.settings;
     final wanted =
         !_disposed &&
@@ -1153,7 +1159,7 @@ final class DesktopProxy {
     // letting a hung OS proxy subprocess starve VPN/helper teardown.
     final proxyRelease = _proxyReleased ? null : releaseSystemProxy();
     try {
-      await _disconnect(release: !keepBlock);
+      await _disconnect(release: !keepBlock, syncProxy: false);
       try {
         await _initializing;
       } on Object {

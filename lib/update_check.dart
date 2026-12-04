@@ -134,9 +134,8 @@ Future<String> fetchUpdateFeed(
         : const Duration(seconds: 10);
   }
 
-  _configureFeedProxy(client, proxy, remaining);
-
   try {
+    _configureFeedProxy(client, proxy, remaining);
     var target = url;
     for (var redirects = 0; redirects <= 5; redirects++) {
       if (!isHttpsURL(target.toString()))

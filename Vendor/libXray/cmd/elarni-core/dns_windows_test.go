@@ -206,6 +206,172 @@ func TestUnreadableFallbackOwnerBlocksClaimAndRepair(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Run("locked marker", func(t *testing.T) {
+		squat, err := squatEvent(testGuardName(t), "O:"+user.User.Sid.String()+"D:(A;;GA;;;WD)")
+		if err != nil {
+			t.Fatal(err)
+		}
+		owner, err := claimGuard()
+		if errors.Is(err, windows.ERROR_INVALID_OWNER) {
+			windows.CloseHandle(squat)
+			t.Skip("only an elevated helper can own the DNS guard")
+		}
+		if err != nil {
+			windows.CloseHandle(squat)
+			t.Fatal(err)
+		}
+		// Release the squatted primary so the primary name is free again while the
+		// fallback owner event is still held.
+		windows.CloseHandle(squat)
+
+		markerPath, err := guardOwnerFile()
+		if err != nil {
+			windows.CloseHandle(owner)
+			t.Fatal(err)
+		}
+		markerPtr, err := windows.UTF16PtrFromString(markerPath)
+		if err != nil {
+			windows.CloseHandle(owner)
+			t.Fatal(err)
+		}
+		// Open exclusively (shareMode = 0) and take a mandatory byte-range lock so
+		// os.ReadFile hits ERROR_SHARING_VIOLATION / ERROR_LOCK_VIOLATION.
+		locked, err := windows.CreateFile(markerPtr, windows.GENERIC_READ|windows.GENERIC_WRITE, 0, nil, windows.OPEN_EXISTING, windows.FILE_ATTRIBUTE_NORMAL, 0)
+		if err != nil {
+			windows.CloseHandle(owner)
+			t.Fatal(err)
+		}
+		var lockOv windows.Overlapped
+		if err := windows.LockFileEx(locked, windows.LOCKFILE_EXCLUSIVE_LOCK|windows.LOCKFILE_FAIL_IMMEDIATELY, 0, ^uint32(0), ^uint32(0), &lockOv); err != nil {
+			windows.CloseHandle(locked)
+			windows.CloseHandle(owner)
+			t.Fatal(err)
+		}
+		unlockAndClose := func() {
+			var unlockOv windows.Overlapped
+			_ = windows.UnlockFileEx(locked, 0, ^uint32(0), ^uint32(0), &unlockOv)
+			windows.CloseHandle(locked)
+		}
+		if got, readErr := readGuardOwnerFallback(); readErr == nil {
+			unlockAndClose()
+			windows.CloseHandle(owner)
+			t.Fatalf("readGuardOwnerFallback unexpectedly succeeded while marker was locked: %q", got)
+		}
+		released := 0
+		release := func() error { released++; return nil }
+		if !liveGuard() {
+			unlockAndClose()
+			windows.CloseHandle(owner)
+			t.Fatal("elevated liveGuard returned false for unreadable fallback owner marker")
+		}
+		if second, claimErr := claimGuard(); claimErr == nil || errors.Is(claimErr, windows.ERROR_ALREADY_EXISTS) {
+			if second != 0 {
+				windows.CloseHandle(second)
+			}
+			unlockAndClose()
+			windows.CloseHandle(owner)
+			t.Fatalf("claimGuard with unreadable fallback owner marker = (%v, %v), want non-ALREADY_EXISTS error", second, claimErr)
+		}
+		if clearErr := clearStaleGuard(release); clearErr == nil || released != 0 {
+			unlockAndClose()
+			windows.CloseHandle(owner)
+			t.Fatalf("clearStaleGuard with unreadable fallback owner marker: err=%v released=%d", clearErr, released)
+		}
+		unlockAndClose()
+		windows.CloseHandle(owner)
+		if clearErr := clearStaleGuard(release); clearErr != nil || released != 1 {
+			t.Fatalf("clearStaleGuard failed after fallback owner closed and marker became readable: err=%v released=%d", clearErr, released)
+		}
+	})
+
+	t.Run("corrupt marker", func(t *testing.T) {
+		squat, err := squatEvent(testGuardName(t), "O:"+user.User.Sid.String()+"D:(A;;GA;;;WD)")
+		if err != nil {
+			t.Fatal(err)
+		}
+		owner, err := claimGuard()
+		if errors.Is(err, windows.ERROR_INVALID_OWNER) {
+			windows.CloseHandle(squat)
+			t.Skip("only an elevated helper can own the DNS guard")
+		}
+		if err != nil {
+			windows.CloseHandle(squat)
+			t.Fatal(err)
+		}
+		defer windows.CloseHandle(owner)
+		windows.CloseHandle(squat)
+
+		markerPath, err := guardOwnerFile()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(markerPath, []byte("corrupt-fallback\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if !liveGuard() {
+			t.Fatal("elevated liveGuard returned false for corrupt fallback owner marker")
+		}
+		if second, claimErr := claimGuard(); claimErr == nil || errors.Is(claimErr, windows.ERROR_ALREADY_EXISTS) {
+			if second != 0 {
+				windows.CloseHandle(second)
+			}
+			t.Fatalf("claimGuard with corrupt marker = (%v, %v), want non-ALREADY_EXISTS error", second, claimErr)
+		}
+		released := 0
+		if clearErr := clearStaleGuard(func() error { released++; return nil }); clearErr == nil || released != 0 {
+			t.Fatalf("clearStaleGuard with corrupt marker: err=%v released=%d", clearErr, released)
+		}
+	})
+}
+
+func TestReleaseGuardDoesNotDeleteFallbackOwnerWhenLockBusy(t *testing.T) {
+	if !windows.GetCurrentProcessToken().IsElevated() {
+		t.Skip("only an elevated helper manages the admin-only .guard folder")
+	}
+	testGuardName(t)
+	prevTimeout := guardLockTimeout
+	guardLockTimeout = 80 * time.Millisecond
+	t.Cleanup(func() { guardLockTimeout = prevTimeout })
+
+	guardDir, unlock, err := lockGuardOwner()
+	if err != nil {
+		t.Fatal(err)
+	}
+	fallback := guardOwnerName + "-" + strings.Repeat("b", 32)
+	if err := writeGuardOwnerFallback(guardDir, fallback); err != nil {
+		unlock()
+		t.Fatal(err)
+	}
+	markerPath, err := guardOwnerFile()
+	if err != nil {
+		unlock()
+		t.Fatal(err)
+	}
+	// While another helper holds .dns-guard-lock, releaseGuardWith must fail with
+	// errGuardLockTimeout and leave .guard\.dns-guard-owner untouched.
+	if err := releaseGuardWith(func() error { return nil }, func() error { return nil }); !errors.Is(err, errGuardLockTimeout) {
+		unlock()
+		t.Fatalf("releaseGuardWith while lock busy = %v, want %v", err, errGuardLockTimeout)
+	}
+	if _, statErr := os.Stat(markerPath); statErr != nil {
+		unlock()
+		t.Fatalf("fallback owner marker was deleted while lock was held: %v", statErr)
+	}
+	unlock()
+
+	if err := releaseGuardWith(func() error { return nil }, func() error { return nil }); err != nil {
+		t.Fatalf("releaseGuardWith failed after lock released: %v", err)
+	}
+	if _, statErr := os.Stat(markerPath); !os.IsNotExist(statErr) {
+		t.Fatalf("fallback owner marker remained after locked release: %v", statErr)
+	}
+}
+
+func TestUnelevatedLiveGuardDetectsLiveAndCrashedFallback(t *testing.T) {
+	user, err := windows.GetCurrentProcessToken().GetTokenUser()
+	if err != nil {
+		t.Fatal(err)
+	}
 	squat, err := squatEvent(testGuardName(t), "O:"+user.User.Sid.String()+"D:(A;;GA;;;WD)")
 	if err != nil {
 		t.Fatal(err)
@@ -219,10 +385,11 @@ func TestUnreadableFallbackOwnerBlocksClaimAndRepair(t *testing.T) {
 		windows.CloseHandle(squat)
 		t.Fatal(err)
 	}
-	// Release the squatted primary so the primary name is free again while the
-	// fallback owner event is still held.
 	windows.CloseHandle(squat)
 
+	// Make the admin-only .guard\.dns-guard-owner unreadable to simulate an
+	// unelevated caller that gets ERROR_ACCESS_DENIED on .guard, while leaving
+	// helperRoot\.dns-guard-owner-hint readable.
 	markerPath, err := guardOwnerFile()
 	if err != nil {
 		windows.CloseHandle(owner)
@@ -233,34 +400,38 @@ func TestUnreadableFallbackOwnerBlocksClaimAndRepair(t *testing.T) {
 		windows.CloseHandle(owner)
 		t.Fatal(err)
 	}
-	// Open with shareMode = 0 so os.ReadFile hits ERROR_SHARING_VIOLATION.
-	locked, err := windows.CreateFile(markerPtr, windows.GENERIC_READ, 0, nil, windows.OPEN_EXISTING, windows.FILE_ATTRIBUTE_NORMAL, 0)
+	locked, err := windows.CreateFile(markerPtr, windows.GENERIC_READ|windows.GENERIC_WRITE, 0, nil, windows.OPEN_EXISTING, windows.FILE_ATTRIBUTE_NORMAL, 0)
 	if err != nil {
 		windows.CloseHandle(owner)
 		t.Fatal(err)
 	}
-	released := 0
-	release := func() error { released++; return nil }
-	if !liveGuard() {
+	var lockOv windows.Overlapped
+	if err := windows.LockFileEx(locked, windows.LOCKFILE_EXCLUSIVE_LOCK|windows.LOCKFILE_FAIL_IMMEDIATELY, 0, ^uint32(0), ^uint32(0), &lockOv); err != nil {
 		windows.CloseHandle(locked)
 		windows.CloseHandle(owner)
-		t.Fatal("elevated liveGuard returned false for unreadable fallback owner marker")
+		t.Fatal(err)
 	}
-	if second, claimErr := claimGuard(); claimErr == nil {
-		windows.CloseHandle(second)
+	defer func() {
+		var unlockOv windows.Overlapped
+		_ = windows.UnlockFileEx(locked, 0, ^uint32(0), ^uint32(0), &unlockOv)
 		windows.CloseHandle(locked)
+	}()
+
+	if !liveGuardWith(false) {
 		windows.CloseHandle(owner)
-		t.Fatal("claimGuard granted a second claim while fallback owner marker was unreadable")
+		t.Fatal("unelevated liveGuardWith(false) missed live fallback guard via hint")
 	}
-	if clearErr := clearStaleGuard(release); clearErr == nil || released != 0 {
-		windows.CloseHandle(locked)
-		windows.CloseHandle(owner)
-		t.Fatalf("clearStaleGuard ran cleanup with unreadable fallback owner marker: err=%v released=%d", clearErr, released)
-	}
-	windows.CloseHandle(locked)
 	windows.CloseHandle(owner)
-	if clearErr := clearStaleGuard(release); clearErr != nil || released != 1 {
-		t.Fatalf("clearStaleGuard failed after fallback owner closed and marker became readable: err=%v released=%d", clearErr, released)
+	if liveGuardWith(false) {
+		t.Fatal("unelevated liveGuardWith(false) reported crashed fallback guard as live")
+	}
+	// When no fallback hint exists either (normal non-squatted crash), unelevated
+	// liveGuardWith(false) must report false so staleGuard triggers cleanup.
+	if hint, err := guardOwnerHintFile(); err == nil {
+		_ = os.Remove(hint)
+	}
+	if liveGuardWith(false) {
+		t.Fatal("unelevated liveGuardWith(false) reported live with no fallback hint")
 	}
 }
 

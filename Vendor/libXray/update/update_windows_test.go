@@ -6,6 +6,8 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+
+	"golang.org/x/sys/windows"
 )
 
 func TestValidLocalDirectoryRejectsUNCAndDevicePaths(t *testing.T) {
@@ -77,5 +79,18 @@ func TestStageRefusesSymlinkAndChecksDirectChildPathOnWindows(t *testing.T) {
 	target := filepath.Join(t.TempDir(), "protected")
 	if _, _, err := Stage(link, target, Deb, "0.6.1"); errorText(err) != "update_invalid" {
 		t.Fatalf("symlinked source directory returned %v, want update_invalid", err)
+	}
+}
+
+func TestIsLocalDriveTypeAllowsLocalVolumesAndRefusesRemote(t *testing.T) {
+	for _, allowed := range []uint32{windows.DRIVE_FIXED, windows.DRIVE_REMOVABLE, windows.DRIVE_RAMDISK} {
+		if !isLocalDriveType(allowed) {
+			t.Errorf("expected local drive type %d to be allowed", allowed)
+		}
+	}
+	for _, refused := range []uint32{windows.DRIVE_UNKNOWN, windows.DRIVE_NO_ROOT_DIR, windows.DRIVE_REMOTE, windows.DRIVE_CDROM} {
+		if isLocalDriveType(refused) {
+			t.Errorf("expected drive type %d to be refused", refused)
+		}
 	}
 }

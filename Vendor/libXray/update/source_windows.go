@@ -13,8 +13,17 @@ import (
 	"golang.org/x/sys/windows"
 )
 
-// ValidLocalDirectory admits only a plain drive-letter path on a fixed local
-// volume (no UNC, WebDAV, device, NT, relative, forward-slash or dot-dot paths).
+// isLocalDriveType admits local volumes (fixed, removable, and RAM disks) while
+// refusing network/SMB/WebDAV shares (DRIVE_REMOTE) and optical/unknown roots.
+func isLocalDriveType(driveType uint32) bool {
+	return driveType == windows.DRIVE_FIXED ||
+		driveType == windows.DRIVE_REMOVABLE ||
+		driveType == windows.DRIVE_RAMDISK
+}
+
+// ValidLocalDirectory admits only a plain drive-letter path on a local volume
+// (no UNC, WebDAV, mapped network drive, device, NT, relative, forward-slash or
+// dot-dot paths).
 func ValidLocalDirectory(directory string) bool {
 	if len(directory) < 4 || len(directory) > 1024 || strings.ContainsAny(directory, "\"\r\n\x00/") {
 		return false
@@ -30,7 +39,7 @@ func ValidLocalDirectory(directory string) bool {
 	if err != nil {
 		return false
 	}
-	return windows.GetDriveType(root) == windows.DRIVE_FIXED
+	return isLocalDriveType(windows.GetDriveType(root))
 }
 
 type sourceDir struct {
@@ -257,7 +266,7 @@ func isFixedLocalExtendedRoot(path string) bool {
 	if err != nil {
 		return false
 	}
-	return windows.GetDriveType(root) == windows.DRIVE_FIXED
+	return isLocalDriveType(windows.GetDriveType(root))
 }
 
 func isFixedLocalExtendedPath(path string) bool {

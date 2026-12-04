@@ -1120,11 +1120,15 @@ void main() {
 
       // Hang the OS proxy restore queue forever on quit.
       os.hangNextRead = true;
+      var disposeCompleted = false;
       final started = DateTime.now();
       final response = await quitDesktop(
         proxy.releaseSystemProxy,
-        proxy.dispose,
-        timeout: const Duration(milliseconds: 60),
+        () async {
+          await proxy.dispose();
+          disposeCompleted = true;
+        },
+        timeout: const Duration(milliseconds: 200),
       );
       expect(response, AppExitResponse.exit);
       expect(
@@ -1132,6 +1136,12 @@ void main() {
         isTrue,
         reason:
             'DesktopProxy.dispose must tear down the core even when releaseSystemProxy hung',
+      );
+      expect(
+        disposeCompleted,
+        isTrue,
+        reason:
+            'DesktopProxy.dispose must finish reaping instead of blocking on _syncSystemProxy behind a hung proxy queue',
       );
       expect(
         DateTime.now().difference(started),

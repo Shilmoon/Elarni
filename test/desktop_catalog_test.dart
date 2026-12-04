@@ -697,9 +697,22 @@ void main() {
     });
 
     test(
-      'chainedPerAppTargets ignores empty dialerProxy and detects echSockopt and downloadSettings chaining',
+      'chainedPerAppTargets matches compiler non-null dialerProxy and detects echSockopt and downloadSettings chaining',
       () {
         final targets = <CatalogMap>[
+          {
+            'process': 'null.exe',
+            'target': 'server',
+            'server': {
+              'outbounds': [
+                {
+                  'streamSettings': {
+                    'sockopt': {'dialerProxy': null},
+                  },
+                },
+              ],
+            },
+          },
           {
             'process': 'empty.exe',
             'target': 'server',
@@ -708,6 +721,19 @@ void main() {
                 {
                   'streamSettings': {
                     'sockopt': {'dialerProxy': ''},
+                  },
+                },
+              ],
+            },
+          },
+          {
+            'process': 'nonstring.exe',
+            'target': 'server',
+            'server': {
+              'outbounds': [
+                {
+                  'streamSettings': {
+                    'sockopt': {'dialerProxy': 1},
                   },
                 },
               ],
@@ -784,6 +810,8 @@ void main() {
           },
         ];
         expect(DesktopCatalog.chainedPerAppTargets(targets), [
+          'empty.exe',
+          'nonstring.exe',
           'direct-chain.exe',
           'ech-chain.exe',
           'xhttp-chain.exe',

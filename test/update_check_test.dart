@@ -1616,6 +1616,41 @@ void main() {
         expect(events, ['reserve', 'store_attempted', 'install', 'quit:false']);
       },
     );
+
+    test(
+      'fetchUpdateFeed cancels timeout timer and closes client when proxy scheme is unsupported',
+      () async {
+        final createdTimers = <Timer>[];
+        await runZoned(
+          () async {
+            await expectLater(
+              fetchUpdateFeed(
+                Uri.parse('https://updates.example/feed'),
+                proxy: 'ftp://127.0.0.1:8080',
+                timeout: const Duration(seconds: 30),
+              ),
+              throwsA(isA<FormatException>()),
+            );
+          },
+          zoneSpecification: ZoneSpecification(
+            createTimer: (self, parent, zone, duration, f) {
+              final timer = parent.createTimer(zone, duration, f);
+              createdTimers.add(timer);
+              return timer;
+            },
+          ),
+        );
+        expect(createdTimers, isNotEmpty);
+        for (final timer in createdTimers) {
+          expect(
+            timer.isActive,
+            isFalse,
+            reason:
+                'timeout killer timer must be cancelled in finally on invalid proxy',
+          );
+        }
+      },
+    );
   });
 }
 

@@ -560,10 +560,11 @@ final class DesktopCatalog {
         : null;
     final stream = outbound is Map ? outbound['streamSettings'] : null;
     if (stream is! Map) return false;
+    // Match native/elarni-domain/src/compiler.rs: any non-null dialerProxy
+    // value on sockopt, echSockopt, or xhttp/splithttp downloadSettings is
+    // refused by the compiler with PerAppTargetChained.
     bool hasDialer(Object? sockopt) =>
-        sockopt is Map &&
-        sockopt['dialerProxy'] is String &&
-        (sockopt['dialerProxy']! as String).isNotEmpty;
+        sockopt is Map && sockopt['dialerProxy'] != null;
     final sockopt = stream['sockopt'];
     if (hasDialer(sockopt)) return true;
     final tls = stream['tlsSettings'];

@@ -199,6 +199,19 @@ func guardOwnerFile() (string, error) {
 	return filepath.Join(root, windowsGuardFolder, ".dns-guard-owner"), nil
 }
 
+// guardOwnerHintFile is a non-authoritative, user-readable mirror of the
+// fallback event name under helperRoot (which grants BUILTIN\Users read-only
+// access) so unelevated liveGuard() can verify fallback event liveness without
+// opening the admin-only .guard folder. claimGuard() and releaseGuard() never
+// rely on or fail on this file.
+func guardOwnerHintFile() (string, error) {
+	root, err := guardOwnerDir()
+	if err != nil {
+		return "", err
+	}
+	return filepath.Join(root, ".dns-guard-owner-hint"), nil
+}
+
 // prepareGuardRoot creates or tightens the admin-only .guard coordination
 // directory under helperRoot with a protected SY/BA-only DACL (no BUILTIN\Users
 // read access, preventing non-admin LockFileEx DoS locks even after upgrade).
@@ -333,11 +346,16 @@ func releaseGuardWith(clearWFP, clearRoutes func() error) error {
 		// session or Repair does not treat this helper's claim as gone.
 		return err
 	}
-	if guardDir, unlock, err := lockGuardOwner(); err == nil {
-		_ = os.Remove(filepath.Join(guardDir, ".dns-guard-owner"))
-		unlock()
-	} else if path, pathErr := guardOwnerFile(); pathErr == nil {
-		_ = os.Remove(path)
+	guardDir, unlock, err := lockGuardOwner()
+	if err != nil {
+		// Never delete fallback owner metadata without holding the owner lock:
+		// a concurrent claimGuard may have just written a live helper's marker.
+		return err
+	}
+	defer unlock()
+	_ = os.Remove(filepath.Join(guardDir, ".dns-guard-owner"))
+	if hint, hintErr := guardOwnerHintFile(); hintErr == nil {
+		_ = os.Remove(hint)
 	}
 	return nil
 }
@@ -450,14 +468,7 @@ func isGuardFallbackName(name string) bool {
 	return true
 }
 
-// readGuardOwnerFallback returns ("", nil) only when the fallback owner marker
-// is genuinely absent. Any read error, sharing violation, or malformed content
-// returns a non-nil error so callers treat ownership as indeterminate.
-func readGuardOwnerFallback() (string, error) {
-	path, err := guardOwnerFile()
-	if err != nil {
-		return "", err
-	}
+func readGuardOwnerMarker(path string) (string, error) {
 	data, err := os.ReadFile(path)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) || errors.Is(err, windows.ERROR_FILE_NOT_FOUND) || errors.Is(err, windows.ERROR_PATH_NOT_FOUND) {
@@ -475,9 +486,18 @@ func readGuardOwnerFallback() (string, error) {
 	return name, nil
 }
 
-func writeGuardOwnerFallback(guardDir, eventName string) error {
-	tmp := filepath.Join(guardDir, ".dns-guard-owner.tmp")
-	target := filepath.Join(guardDir, ".dns-guard-owner")
+// readGuardOwnerFallback returns ("", nil) only when the fallback owner marker
+// is genuinely absent. Any read error, sharing violation, or malformed content
+// returns a non-nil error so callers treat ownership as indeterminate.
+func readGuardOwnerFallback() (string, error) {
+	path, err := guardOwnerFile()
+	if err != nil {
+		return "", err
+	}
+	return readGuardOwnerMarker(path)
+}
+
+func writeGuardOwnerFile(target, tmp, eventName string) error {
 	if err := os.WriteFile(tmp, []byte(eventName+"\n"), 0o600); err != nil {
 		return err
 	}
@@ -496,6 +516,22 @@ func writeGuardOwnerFallback(guardDir, eventName string) error {
 		return err
 	}
 	return nil
+}
+
+func writeGuardOwnerFallback(guardDir, eventName string) error {
+	return writeGuardOwnerFile(
+		filepath.Join(guardDir, ".dns-guard-owner"),
+		filepath.Join(guardDir, ".dns-guard-owner.tmp"),
+		eventName,
+	)
+}
+
+func writeGuardOwnerHint(eventName string) {
+	target, err := guardOwnerHintFile()
+	if err != nil {
+		return
+	}
+	_ = writeGuardOwnerFile(target, target+".tmp", eventName)
 }
 
 func lockGuardOwner() (string, func(), error) {
@@ -606,6 +642,9 @@ func claimGuard() (windows.Handle, error) {
 	switch {
 	case err == nil:
 		_ = os.Remove(filepath.Join(guardDir, ".dns-guard-owner"))
+		if hint, hintErr := guardOwnerHintFile(); hintErr == nil {
+			_ = os.Remove(hint)
+		}
 		return owner, nil
 	case errors.Is(err, windows.ERROR_ALREADY_EXISTS) && helperOwnsGuard(owner):
 		windows.CloseHandle(owner)
@@ -634,6 +673,8 @@ func claimGuard() (windows.Handle, error) {
 			windows.CloseHandle(fallbackOwner)
 			return 0, writeErr
 		}
+		// Best-effort non-authoritative hint for unelevated liveGuard().
+		writeGuardOwnerHint(fallback)
 		return fallbackOwner, nil
 	}
 	return 0, err
@@ -662,18 +703,35 @@ func staleGuard() bool {
 	return !liveGuard()
 }
 
-// liveGuard needs no elevation. When unelevated it cannot inspect the admin-only
-// .guard folder and defers fallback checks to elevated --clear-guard; when
-// elevated an indeterminate fallback marker is treated conservatively as live.
+// liveGuard needs no elevation. Elevated callers read the authoritative
+// admin-only .guard\.dns-guard-owner (treating read errors conservatively as
+// live). Unelevated callers cannot open .guard, so they fall back to the
+// read-only .dns-guard-owner-hint in helperRoot and verify Administrators or
+// SYSTEM ownership directly on the named kernel event.
 func liveGuard() bool {
+	return liveGuardWith(processElevated())
+}
+
+func liveGuardWith(elevated bool) bool {
 	if openLiveGuardEvent(guardOwnerName) {
 		return true
 	}
 	fallback, err := readGuardOwnerFallback()
-	if err != nil {
-		return processElevated()
+	if err == nil {
+		return fallback != "" && openLiveGuardEvent(fallback)
 	}
-	return fallback != "" && openLiveGuardEvent(fallback)
+	if elevated {
+		return true
+	}
+	hintPath, hintErr := guardOwnerHintFile()
+	if hintErr != nil {
+		return false
+	}
+	hint, hintErr := readGuardOwnerMarker(hintPath)
+	if hintErr != nil {
+		return false
+	}
+	return hint != "" && openLiveGuardEvent(hint)
 }
 
 // clearVPNGuard backs Repair and the first connect after a helper crash, and asks
