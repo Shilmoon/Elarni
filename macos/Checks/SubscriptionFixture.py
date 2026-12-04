@@ -11,6 +11,7 @@ from urllib.parse import parse_qs, urlsplit
 
 
 class Handler(BaseHTTPRequestHandler):
+    _lock = threading.Lock()
     mode = "baseline"
     # Requests for a 3x-ui account page ("?format=info"), which only the details view asks for (D-4).
     info_requests = 0
@@ -20,11 +21,15 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_GET(self):
         target = urlsplit(self.path)
+        version = None
         if target.path == "/mode":
-            Handler.mode = parse_qs(target.query)["value"][0]
+            with Handler._lock:
+                Handler.mode = parse_qs(target.query)["value"][0]
             body = b"ok"
         elif target.path == "/info-requests":
-            body = str(Handler.info_requests).encode()
+            with Handler._lock:
+                count = Handler.info_requests
+            body = str(count).encode()
         elif target.path == "/binary-resource":
             body = bytes([0, 255, 128, 7]) * 1024
         elif target.path == "/redirect" or target.path.startswith(("/long/", "/longpage/")):
@@ -55,7 +60,8 @@ class Handler(BaseHTTPRequestHandler):
             body = (b"vless://00000000-0000-4000-8000-000000000001@192.0.2.1:443"
                     b"?encryption=none&security=tls&sni=example.com&type=tcp#Backup\n")
         elif target.path == "/feed":
-            version = Handler.mode
+            with Handler._lock:
+                version = Handler.mode
             if version.startswith("status_"):
                 self.send_response(int(version[len("status_"):]))
                 self.send_header("Content-Length", "0")
@@ -85,7 +91,8 @@ class Handler(BaseHTTPRequestHandler):
                 return
             asks_info = parse_qs(target.query).get("format") == ["info"]
             if asks_info:
-                Handler.info_requests += 1
+                with Handler._lock:
+                    Handler.info_requests += 1
             if asks_info and version != "no_account_page":
                 base = "http://" + self.headers["Host"]
                 page = {"sId": "fixture", "enabled": True, "isOnline": False,
@@ -167,16 +174,16 @@ class Handler(BaseHTTPRequestHandler):
         self.send_response(200)
         self.send_header("Content-Length", str(len(body)))
         if target.path == "/feed":
-            profile = json.dumps({"Name": Handler.mode, "RemoteDNSType": "DoU", "RemoteDNSIP": "1.1.1.1",
+            profile = json.dumps({"Name": version, "RemoteDNSType": "DoU", "RemoteDNSIP": "1.1.1.1",
                                   "DomesticDNSType": "DoU", "DomesticDNSIP": "8.8.8.8"}, separators=(",", ":"))
-            if Handler.mode == "bad_header_routing":
+            if version == "bad_header_routing":
                 self.send_header("routing", "happ://routing/unsupported")
-            elif Handler.mode == "addressed_routing":
+            elif version == "addressed_routing":
                 self.send_header("routing", "elarni://routing/onadd/" + base64.b64encode(profile.encode()).decode())
-            elif Handler.mode != "body_routing":
+            elif version != "body_routing":
                 self.send_header("routing", "happ://routing/onadd/" + base64.b64encode(profile.encode()).decode())
-            if Handler.mode != "untitled":
-                self.send_header("Profile-Title", "Updated provider" if Handler.mode == "renamed" else "Fixture")
+            if version != "untitled":
+                self.send_header("Profile-Title", "Updated provider" if version == "renamed" else "Fixture")
             self.send_header("Subscription-Userinfo", "upload=1024; download=2048; total=8192; expire=2000000000")
             self.send_header("Announce", "base64:" + base64.b64encode("Fixture announcement".encode()).decode())
             self.send_header("Profile-Update-Interval", "6")
@@ -186,9 +193,9 @@ class Handler(BaseHTTPRequestHandler):
             self.send_header("Banner-Text", "Free provider notice")
             self.send_header("Banner-Button-Text", "View notice")
             self.send_header("Banner-Button-Url", "https://provider.example/notice?fixture=token")
-            if Handler.mode == "fallback":
+            if version == "fallback":
                 self.send_header("Fallback-Url", "http://" + self.headers["Host"] + "/backup?fallback=token")
-            if Handler.mode == "migration":
+            if version == "migration":
                 self.send_header("New-Url", "http://" + self.headers["Host"] + "/feed?migrated=token")
         self.end_headers()
         try:

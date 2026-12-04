@@ -12,14 +12,17 @@ struct SubscriptionChecks {
     if try !condition() { throw Failure(message: message) }
   }
 
+  static var currentCheck = "startup"
+
   static func main() async {
     do { try await run() }
     catch let failure as Failure {
-      fputs("FAIL \(failure.message)\n", stderr)
+      fputs("FAIL [\(currentCheck)] \(failure.message)\n", stderr)
       exit(1)
     } catch {
-      // Network and converter errors can include credentials. Never print them.
-      fputs("FAIL subscription check failed (details withheld)\n", stderr)
+      // Network and converter errors can include credentials. Never print descriptions or userInfo.
+      let ns = error as NSError
+      fputs("FAIL [\(currentCheck)] subscription check failed: \(type(of: error)) (\(ns.domain)#\(ns.code))\n", stderr)
       exit(1)
     }
   }
@@ -41,6 +44,7 @@ struct SubscriptionChecks {
     passed += try await externalGeodataChecks(directory: directory.appendingPathComponent("routing-external-geodata"))
     passed += try await largeGeofileChecks(directory: directory.appendingPathComponent("routing-large-geodata"))
     func check(_ name: String, _ body: () throws -> Void) throws {
+      currentCheck = name
       try body()
       passed += 1
       print("PASS \(name)")

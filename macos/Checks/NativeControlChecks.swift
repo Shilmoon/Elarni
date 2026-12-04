@@ -19,14 +19,20 @@ struct NativeControlChecks {
     catch { selectionFailures.append("\(error)") }
   }
 
+  static var currentCheck = "startup"
+
   static func main() async {
     DispatchQueue.global().asyncAfter(deadline: .now() + 20) {
-      fputs("FAIL native control checks timed out\n", stderr)
+      fputs("FAIL [\(currentCheck)] native control checks timed out\n", stderr)
       exit(1)
     }
     do { try await run() }
-    catch let failure as Failure { fputs("FAIL \(failure.message)\n", stderr); exit(1) }
-    catch { fputs("FAIL native control checks\n", stderr); exit(1) }
+    catch let failure as Failure { fputs("FAIL [\(currentCheck)] \(failure.message)\n", stderr); exit(1) }
+    catch {
+      let ns = error as NSError
+      fputs("FAIL [\(currentCheck)] unexpected native control error: \(type(of: error)) (\(ns.domain)#\(ns.code))\n", stderr)
+      exit(1)
+    }
   }
 
   static func run() async throws {
@@ -1216,10 +1222,9 @@ struct NativeControlChecks {
     guard currentDigest != candidateDigest else { throw Failure(message: "distinct digests fixture") }
     // Run an actual failed switch to `other` that rolls back to `current`.
     pubManager.saveError = NSError(domain: NEVPNErrorDomain, code: 5)
-    do {
-      _ = try await pubMessenger.call("selectNode", arguments: ["id": other])
-      throw Failure(message: "expected selectNode rollback fixture to fail")
-    } catch {}
+    var rollbackFixtureFailed = false
+    do { _ = try await pubMessenger.call("selectNode", arguments: ["id": other]) } catch { rollbackFixtureFailed = true }
+    guard rollbackFixtureFailed else { throw Failure(message: "expected selectNode rollback fixture to fail") }
     guard store.selectedNodeID() == current, !store.runtimeReconciliationRequired else {
       throw Failure(message: "rollback fixture did not restore selected node cleanly")
     }
@@ -1623,11 +1628,12 @@ struct NativeControlChecks {
     guard refreshController.takeAutoBridgeRestart() else { throw Failure(message: "first budget slot") }
     refreshManager.fixtureSession.switchBridgeLost = true
     refreshManager.fixtureSession.failNextStart = true
+    var refreshFailed = false
     do {
       try await refreshController.applyRefreshPlan(otherPlan, previous: currentPlan, selected: refreshManager,
                                                    health: nil, automatic: true)
-      throw Failure(message: "refresh with failed candidate start succeeded")
-    } catch {}
+    } catch { refreshFailed = true }
+    guard refreshFailed else { throw Failure(message: "refresh with failed candidate start succeeded") }
     let restoredSaved = (refreshManager.protocolConfiguration as! NETunnelProviderProtocol).providerConfiguration!["planPayload"] as? Data
     guard restoredSaved == currentPlan, refreshManager.fixtureSession.fixtureStatus == .connected,
           !refreshController.canAutoRestartBridge() else {
@@ -1789,12 +1795,13 @@ struct NativeControlChecks {
     pubManager.fixtureSession.bridgeLost = false
     pubManager.fixtureSession.providerState = "connected"
     pubManager.fixtureSession.switchBridgeLost = true
+    var routingKillSwitchBlocked = false
     do {
       _ = try await TunnelMethodChannel.$automaticPublication.withValue(true) {
         try await pubMessenger.call("assignRoutingProfile", arguments: ["subscriptionId": pubSubID, "profileId": pubProfileID])
       }
-      throw Failure(message: "automatic routing publication bypassed kill switch on bridgeLost")
-    } catch {}
+    } catch { routingKillSwitchBlocked = true }
+    guard routingKillSwitchBlocked else { throw Failure(message: "automatic routing publication bypassed kill switch on bridgeLost") }
     guard pubManager.fixtureSession.stops == 0, pubManager.fixtureSession.starts == 0,
           pubManager.fixtureSession.fixtureStatus == .reasserting,
           (pubStore.routing.snapshot()["assignments"] as? [String: String])?[pubSubID] == nil,
@@ -1840,10 +1847,11 @@ struct NativeControlChecks {
     pubManager.fixtureSession.providerState = "connected"
     pubManager.fixtureSession.switchBridgeLost = true
     pubManager.fixtureSession.failStarts = 2
+    var routingRestoreFailed = false
     do {
       _ = try await openMessenger.call("assignRoutingProfile", arguments: ["subscriptionId": pubSubID, "profileId": pubProfileID])
-      throw Failure(message: "routing mutation with failed restore succeeded")
-    } catch {}
+    } catch { routingRestoreFailed = true }
+    guard routingRestoreFailed else { throw Failure(message: "routing mutation with failed restore succeeded") }
     guard (pubStore.routing.snapshot()["assignments"] as? [String: String])?[pubSubID] == nil,
           pubStore.runtimeReconciliationRequired else {
       throw Failure(message: "performRoutingMutation did not keep runtimeReconciliationRequired pending on failed restore")
@@ -1896,10 +1904,11 @@ struct NativeControlChecks {
     pubManager.fixtureSession.switchBridgeLost = false
     pubManager.fixtureSession.providerState = "connected"
     pubManager.fixtureSession.switchCode = "restore_failed"
+    var liveRestoreFailed = false
     do {
       _ = try await liveMessenger.call("assignRoutingProfile", arguments: ["subscriptionId": pubSubID, "profileId": pubProfileID])
-      throw Failure(message: "routing mutation with live restore_failed succeeded")
-    } catch {}
+    } catch { liveRestoreFailed = true }
+    guard liveRestoreFailed else { throw Failure(message: "routing mutation with live restore_failed succeeded") }
     pubManager.fixtureSession.switchCode = "switched"
     guard (pubStore.routing.snapshot()["assignments"] as? [String: String])?[pubSubID] == nil,
           pubStore.runtimeReconciliationRequired else {
@@ -1975,7 +1984,9 @@ struct NativeControlChecks {
       throw Failure(message: "state poll cancelled in-progress rollback or stopped the tunnel")
     }
     pubManager.resumeSave()
-    do { _ = try await failingSwitch.value; throw Failure(message: "failed save selectNode succeeded") } catch {}
+    var failedSaveThrew = false
+    do { _ = try await failingSwitch.value } catch { failedSaveThrew = true }
+    guard failedSaveThrew else { throw Failure(message: "failed save selectNode succeeded") }
     let pollReply = try await statePoll.value
     guard pollReply["state"] as? String == "connected",
           pubManager.fixtureSession.stops == stopsBeforeRace,
@@ -4269,11 +4280,34 @@ struct NativeControlChecks {
         throw Failure(message: "a Shortcuts \(action) did not stop: \(reached())")
       }
     }
+    var confirmedActions: [String] = []
+    var allowLinkAction = false
+    controller.confirmLinkAction = { _, action in
+      confirmedActions.append(action)
+      return allowLinkAction
+    }
+    // Unconfirmed external links (connect / toggle) must not start the tunnel when declined.
+    try await controller.performConnectionAction("connect", confirm: true)
+    try await controller.performConnectionAction("toggle", confirm: true)
+    guard manager.fixtureSession.fixtureStatus == .disconnected, manager.fixtureSession.starts == 0,
+          confirmedActions == ["Connect", "Connect"] else {
+      throw Failure(message: "declined link Connect/Toggle started the tunnel or skipped confirmation: \(confirmedActions)")
+    }
+    allowLinkAction = true
     try await controller.performConnectionAction("connect", confirm: true)
     let link = reached()
-    guard manager.fixtureSession.fixtureStatus == .connected, manager.fixtureSession.starts == 1 else {
-      throw Failure(message: "a link's Connect did not start the tunnel: \(link)")
+    guard manager.fixtureSession.fixtureStatus == .connected, manager.fixtureSession.starts == 1,
+          confirmedActions == ["Connect", "Connect", "Connect"] else {
+      throw Failure(message: "confirmed link Connect did not start the tunnel: \(link)")
     }
+    // Declined link Disconnect leaves the tunnel connected.
+    allowLinkAction = false
+    try await controller.performConnectionAction("disconnect", confirm: true)
+    guard manager.fixtureSession.fixtureStatus == .connected, confirmedActions.last == "Disconnect" else {
+      throw Failure(message: "declined link Disconnect stopped the tunnel")
+    }
+    // Authenticated Shortcuts (confirm: false) bypass link confirmation prompts.
+    let promptsBeforeShortcuts = confirmedActions.count
     try await controller.performConnectionAction("disconnect", confirm: false)
     try stopped("Disconnect")
     try await controller.performConnectionAction("connect", confirm: false)
@@ -4282,7 +4316,19 @@ struct NativeControlChecks {
     }
     try await controller.performConnectionAction("toggle", confirm: false)
     try stopped("Toggle")
-    print("PASS a Shortcuts Connect reaches a link's state; its Disconnect and Toggle stop without the link's confirmation")
+    guard confirmedActions.count == promptsBeforeShortcuts else {
+      throw Failure(message: "Shortcuts actions triggered link confirmation")
+    }
+    // Bounded file read rejects oversized routing imports before reading past limit + 1.
+    let importFile = FileManager.default.temporaryDirectory.appendingPathComponent("elarni-import-limit-\(UUID()).txt")
+    defer { try? FileManager.default.removeItem(at: importFile) }
+    try Data(repeating: 0x61, count: 65).write(to: importFile)
+    var oversizedRejected = false
+    do { _ = try RoutingImportReader.readFile(at: importFile, limit: 64) } catch RoutingStoreError.invalidImport { oversizedRejected = true }
+    guard oversizedRejected, try RoutingImportReader.readFile(at: importFile, limit: 65).count == 65 else {
+      throw Failure(message: "RoutingImportReader.readFile did not enforce size limit")
+    }
+    print("PASS external links confirm Connect/Disconnect/Toggle; Shortcuts stay direct; import reads are bounded")
   }
 
   // A manual server choice while connected under a pinned automation server switches to it.

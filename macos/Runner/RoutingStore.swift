@@ -101,6 +101,13 @@ final class RoutingStore {
   // Their secret references, which change whenever a config does; reading them costs nothing.
   var serverRefs: ([String]) -> [String] = { _ in [] }
 
+  private static func excludeFromBackup(_ url: URL) {
+    var target = url
+    var values = URLResourceValues()
+    values.isExcludedFromBackup = true
+    try? target.setResourceValues(values)
+  }
+
   init(directory: URL? = nil) throws {
     let root: URL
     if let directory {
@@ -114,8 +121,10 @@ final class RoutingStore {
     try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
     revisionsURL = root.appendingPathComponent("Revisions", isDirectory: true)
     try FileManager.default.createDirectory(at: revisionsURL, withIntermediateDirectories: true)
+    Self.excludeFromBackup(revisionsURL)
     assetsURL = root.appendingPathComponent("Assets", isDirectory: true)
     try FileManager.default.createDirectory(at: assetsURL, withIntermediateDirectories: true)
+    Self.excludeFromBackup(assetsURL)
     catalogURL = root.appendingPathComponent("routing-v1.json")
     if FileManager.default.fileExists(atPath: catalogURL.path) {
       let data = try Data(contentsOf: catalogURL, options: [.mappedIfSafe])

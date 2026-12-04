@@ -263,7 +263,7 @@ struct RoutingNetworkRoutes: Hashable, Sendable {
     let effectiveIncluded = includeAll
       ? ["0.0.0.0/0", "::/0"]
       : included + Self.requiredV4 + (routesIPv6 ? Self.requiredV6 : [])
-    var effectiveExcluded = excluded
+    var effectiveExcluded = TunnelSettingsFactory.protectedExclusions(excluded, routesIPv6: includeAll || routesIPv6)
     if !includeAll { effectiveExcluded += Self.discoveryRoutes }
     if hideVPNIcon { effectiveExcluded += Self.hideVPNIconRoutes }
     return ["included": effectiveIncluded, "excluded": effectiveExcluded, "includeAll": includeAll]

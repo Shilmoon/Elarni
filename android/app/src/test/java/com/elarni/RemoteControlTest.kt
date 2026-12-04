@@ -1,9 +1,19 @@
 package com.elarni
 
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import org.json.JSONArray
 import org.json.JSONObject
 import org.junit.Assert.*
 import org.junit.Test
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 
 class RemoteControlTest {
     @Test fun onlyTheStoredKeyIsAuthorized() {
@@ -86,5 +96,52 @@ class RemoteControlTest {
             .put("subscriptions", JSONArray().put(JSONObject().put("id", "s1").put("nodes", JSONArray()
                 .put(JSONObject().put("id", "n1").put("format", "xrayProfile"))))))
         assertNull(connectPreflightError(null, valid))
+    }
+
+    @Test fun tileLabelRedactsServerNameWhenLocked() {
+        assertEquals("Elarni", ElarniTileService.tileLabel(running = true, locked = true, server = "DE Berlin"))
+        assertEquals("DE Berlin", ElarniTileService.tileLabel(running = true, locked = false, server = "DE Berlin"))
+        assertEquals("Elarni", ElarniTileService.tileLabel(running = false, locked = false, server = "DE Berlin"))
+        assertEquals("Elarni", ElarniTileService.tileLabel(running = true, locked = false, server = null))
+    }
+
+    @Test fun connectsWithoutAppAllowsLocalProxyWithoutVpnConsent() {
+        assertTrue(connectsWithoutApp(selected = "node-1", xrayTunEnabled = false, vpnConsented = false))
+        assertFalse(connectsWithoutApp(selected = "node-1", xrayTunEnabled = true, vpnConsented = false))
+        assertTrue(connectsWithoutApp(selected = "node-1", xrayTunEnabled = true, vpnConsented = true))
+        assertFalse(connectsWithoutApp(selected = "", xrayTunEnabled = false, vpnConsented = true))
+    }
+
+    @Test fun externalSendRequiresConfirmationWhileInAppReadsStayDirect() {
+        assertEquals(MainActivity.ImportDestination.CONFIRM, MainActivity.importDestination("import", confirm = true))
+        assertEquals(MainActivity.ImportDestination.CONFIRM, MainActivity.importDestination("qr", confirm = true))
+        assertEquals(MainActivity.ImportDestination.DIRECT, MainActivity.importDestination("import", confirm = false))
+        assertEquals(MainActivity.ImportDestination.DIRECT, MainActivity.importDestination("qr", confirm = false))
+        assertEquals(MainActivity.ImportDestination.RESTORE, MainActivity.importDestination("restore", confirm = false))
+    }
+
+    @Test fun broadcastDispatchFinishesPromptlyWhenMutexIsContendedWithoutCancellingWork() = runBlocking {
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        val mutex = Mutex()
+        val finishedFast = CountDownLatch(1)
+        val fastRan = AtomicBoolean(false)
+        val fastJob = dispatchBounded(scope, maxWaitMs = 5_000L, finish = { finishedFast.countDown() }) {
+            fastRan.set(true)
+        }
+        assertTrue("Fast work must finish PendingResult promptly", finishedFast.await(2, TimeUnit.SECONDS))
+        fastJob.join()
+        assertTrue(fastRan.get())
+
+        val finishedContended = CountDownLatch(1)
+        val workCompleted = CompletableDeferred<Boolean>()
+        mutex.lock()
+        val contendedJob = dispatchBounded(scope, maxWaitMs = 150L, finish = { finishedContended.countDown() }) {
+            mutex.withLock { workCompleted.complete(true) }
+        }
+        assertTrue("Contended work must finish PendingResult within maxWaitMs", finishedContended.await(2, TimeUnit.SECONDS))
+        assertFalse("Work must still be waiting on mutex after PendingResult finishes", workCompleted.isCompleted)
+        mutex.unlock()
+        assertTrue("Work must still complete after PendingResult finished", workCompleted.await())
+        contendedJob.join()
     }
 }

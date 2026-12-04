@@ -334,6 +334,7 @@ internal fun canonical(json: String) = JSONObject(json).let { value -> value.key
             if (section == "Connection") {
                 val login = catalog.data.optJSONObject("inboundCredentials")
                 var shown by rememberSaveable { mutableStateOf(false) }
+                if (shown) SecureWindow(activity)
                 SettingsTile(tr(R.string.proxy_login), login?.let { "${it.string("username")} · ${if (shown) it.string("password") else "••••••••••••"}" } ?: tr(R.string.not_configured),
                     trailing = login?.let { { Row {
                         TextButton({ shown = !shown }) { Text(if (shown) tr(R.string.hide_2) else tr(R.string.show)) }
@@ -377,7 +378,10 @@ internal fun canonical(json: String) = JSONObject(json).let { value -> value.key
             SettingsTile(tr(R.string.shortcuts)) { navigate("shortcuts", "") }
             fields.filter { it.key == "allowExternalControl" }.forEach { toggle(it) }
             catalog.data.string("externalControlKey").takeIf { saved.optBoolean("allowExternalControl") && it.isNotEmpty() }?.let { key ->
-                SettingsTile(tr(R.string.control_key), key, trailing = { Row {
+                var keyShown by rememberSaveable { mutableStateOf(false) }
+                if (keyShown) SecureWindow(activity)
+                SettingsTile(tr(R.string.control_key), if (keyShown) key else "••••••••••••", trailing = { Row {
+                    TextButton({ keyShown = !keyShown }) { Text(if (keyShown) tr(R.string.hide_2) else tr(R.string.show)) }
                     TextButton({ activity.copy(key, sensitive = true) }) { Text(tr(R.string.copy)) }
                     TextButton({ activity.run("newControlKey") }, enabled = !busy) { Text(tr(R.string.new_key)) }
                 } })
@@ -402,6 +406,7 @@ internal fun canonical(json: String) = JSONObject(json).let { value -> value.key
 }
 
 @Composable fun CredentialsEditor(busy: Boolean, activity: MainActivity, done: () -> Unit) {
+    SecureWindow(activity)
     var user by rememberDraft(activity, "proxy-user") { "" }; var password by rememberDraft(activity, "proxy-password") { "" }
     FormColumn {
         TextField(tr(R.string.username), user) { user = it }
@@ -890,6 +895,7 @@ fun withSites(text: String, sites: List<String>): String {
 
 /** A server's stored Xray JSON, as on the desktop; saving checks that it is still one server the compiler takes. */
 @Composable fun NodeConfigEditor(catalog: Catalog, id: String, busy: Boolean, activity: MainActivity, done: () -> Unit) {
+    SecureWindow(activity)
     // A refresh can take the server away, or its provider can start hiding it, while this is open.
     if (catalog.nodeOrNull(id) == null || catalog.configRefusal(id) != null) { EmptyDetail(); return }
     val original = remember(id) { catalog.node(id).getJSONObject("config").toString(2) }
@@ -919,6 +925,7 @@ fun backupLeftOut(excluded: List<JSONObject>): String? {
 }
 
 @Composable fun BackupEditor(restore: Boolean, busy: Boolean, activity: MainActivity, done: () -> Unit) {
+    SecureWindow(activity)
     var password by rememberDraft(activity, "backup-password") { "" }; var repeat by rememberDraft(activity, "backup-repeat") { "" }; var error by remember { mutableStateOf<String?>(null) }
     FormColumn {
         Text(if (restore) tr(R.string.restore_replaces_this_device_s_subscriptions) else tr(R.string.the_encrypted_backup_contains_subscriptions_servers))

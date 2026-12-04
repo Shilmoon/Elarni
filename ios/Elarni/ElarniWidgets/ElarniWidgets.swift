@@ -1,5 +1,4 @@
 import AppIntents
-import NetworkExtension
 import SwiftUI
 import WidgetKit
 
@@ -26,9 +25,10 @@ struct ConnectionControl: ControlWidget {
 
 struct ConnectionState: ControlValueProvider {
   var previewValue: Bool { false }
-  // The app reloads the control when the VPN changes; the extension reads the app's VPN configuration.
+  // The app and tunnel extension publish live state into the shared App Group; the widget
+  // extension cannot query the host app's NETunnelProviderManager configurations directly.
   func currentValue() async throws -> Bool {
-    try await NETunnelProviderManager.loadAllFromPreferences().contains { [.connected, .connecting, .reasserting].contains($0.connection.status) }
+    ConnectionWidgetStatus.isActive
   }
 }
 
@@ -59,12 +59,10 @@ struct ConnectionStatusTimeline: TimelineProvider {
   func getTimeline(in context: Context, completion: @escaping (Timeline<ConnectionStatusEntry>) -> Void) {
     current { completion(Timeline(entries: [$0], policy: .after(Date().addingTimeInterval(15 * 60)))) }
   }
-  // As the Control Center toggle: the extension reads the app's VPN configuration.
+  // As the Control Center toggle: the extension reads live state published in the shared App Group.
   private func current(_ completion: @escaping (ConnectionStatusEntry) -> Void) {
-    NETunnelProviderManager.loadAllFromPreferences { managers, _ in
-      completion(ConnectionStatusEntry(date: Date(), state: ConnectionWidgetStatus.state((managers ?? []).map(\.connection.status)),
-                                       server: ConnectionWidgetStatus.serverName))
-    }
+    completion(ConnectionStatusEntry(date: Date(), state: ConnectionWidgetStatus.currentState,
+                                     server: ConnectionWidgetStatus.serverName))
   }
 }
 

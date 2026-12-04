@@ -432,4 +432,21 @@ class CatalogTest {
         assertEquals(Catalog.canonical(JSONObject("""{"b":[1,{"y":2,"x":"s"}],"a":null}""")), Catalog.canonical(JSONObject("""{"a":null,"b":[1,{"x":"s","y":2}]}""")))
         assertNotEquals(Catalog.canonical(JSONArray("[1,2]")), Catalog.canonical(JSONArray("[2,1]")))
     }
+
+    @Test fun replaceNodeConfigEnforcesConfigRefusal() {
+        val unrefreshed = backupCatalog(
+            "fresh-1",
+            listOf(backupSource("fresh", "Never updated", listOf(backupNode("fresh-1", "fresh.example")), "https://fresh.example/sub")),
+        )
+        assertEquals("sharing_refresh_required", unrefreshed.configRefusal("fresh-1"))
+        val refreshErr = runCatching { unrefreshed.replaceNodeConfig("fresh-1", "{}") }.exceptionOrNull() as? AppFailure
+        assertEquals("sharing_refresh_required", refreshErr?.code)
+
+        val forbidden = backupCatalog(
+            "hidden-1",
+            listOf(backupSource("forbidden", "No sharing", listOf(backupNode("hidden-1", "hidden.example")), "https://forbidden.example/sub", hideURL = true)),
+        )
+        val disabledErr = runCatching { forbidden.replaceNodeConfig("hidden-1", "{}") }.exceptionOrNull() as? AppFailure
+        assertEquals("sharing_disabled", disabledErr?.code)
+    }
 }

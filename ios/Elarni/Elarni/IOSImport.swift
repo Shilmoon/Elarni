@@ -8,12 +8,20 @@ import Vision
 
 enum IOSImport {
   static func readText(_ url: URL, limit: Int = 4 * 1024 * 1024) throws -> String {
+    guard limit > 0 else { throw IOSAppError.invalidFile }
     let scoped = url.startAccessingSecurityScopedResource()
     defer { if scoped { url.stopAccessingSecurityScopedResource() } }
-    let size = try url.resourceValues(forKeys: [.fileSizeKey]).fileSize ?? 0
-    guard size <= limit else { throw IOSAppError.invalidFile }
-    let data = try Data(contentsOf: url, options: .mappedIfSafe)
-    guard data.count <= limit, let text = String(data: data, encoding: .utf8), !text.isEmpty else { throw IOSAppError.invalidFile }
+    if let size = (try? url.resourceValues(forKeys: [.fileSizeKey]))?.fileSize, size > limit {
+      throw IOSAppError.invalidFile
+    }
+    let file = try FileHandle(forReadingFrom: url)
+    defer { try? file.close() }
+    var data = Data()
+    while let chunk = try file.read(upToCount: min(64 * 1024, limit + 1 - data.count)), !chunk.isEmpty {
+      data.append(chunk)
+      guard data.count <= limit else { throw IOSAppError.invalidFile }
+    }
+    guard let text = String(data: data, encoding: .utf8), !text.isEmpty else { throw IOSAppError.invalidFile }
     return text
   }
 
@@ -42,17 +50,12 @@ enum IOSImport {
   }
 
   @MainActor static func qr(_ text: String) -> UIImage? {
-    if let last = lastQR, last.text == text { return last.image }
     let generator = CIFilter.qrCodeGenerator()
     generator.message = Data(text.utf8)
-    var result: UIImage?
-    if let output = generator.outputImage?.transformed(by: CGAffineTransform(scaleX: 8, y: 8)),
-       let image = CIContext().createCGImage(output, from: output.extent) { result = UIImage(cgImage: image) }
-    lastQR = (text, result)
-    return result
+    guard let output = generator.outputImage?.transformed(by: CGAffineTransform(scaleX: 8, y: 8)),
+          let image = CIContext().createCGImage(output, from: output.extent) else { return nil }
+    return UIImage(cgImage: image)
   }
-  // A view asks again on every pass over its body; the code of one text is drawn once.
-  @MainActor private static var lastQR: (text: String, image: UIImage?)?
 }
 
 struct TextFile: FileDocument {
@@ -86,16 +89,17 @@ struct ShareView: View {
   @Environment(\.dismiss) private var dismiss
   @State private var exporting = false
   @State private var copied = false
+  @State private var qr: UIImage?
+  @State private var qrLoaded = false
   var body: some View {
     NavigationStack {
-      let qr = IOSImport.qr(item.text)
       AppList {
         Section {
           if let image = qr {
             Image(uiImage: image).interpolation(.none).resizable().scaledToFit()
               .padding(16).background(.white).clipShape(.rect(cornerRadius: 12))
               .accessibilityLabel("QR code for \(item.title)")
-          } else { Text("This configuration is too large for a single QR code. Copy it or save it to Files.").foregroundStyle(AppPalette.secondary) }
+          } else if qrLoaded { Text("This configuration is too large for a single QR code. Copy it or save it to Files.").foregroundStyle(AppPalette.secondary) }
         } footer: { Text("This export may contain private server credentials. Share it only with people you trust.") }
         Section {
           Button(copied ? String(localized: "Copied") : String(localized: "Copy"), systemImage: "doc.on.doc") { UIPasteboard.general.setItems([[UIPasteboard.typeAutomatic: item.text]], options: [.localOnly: true, .expirationDate: Date().addingTimeInterval(120)]); copied = true }
@@ -112,6 +116,16 @@ struct ShareView: View {
       }
       .navigationTitle(item.title).navigationBarTitleDisplayMode(.inline)
       .toolbar { ToolbarItem(placement: .confirmationAction) { Button("Done") { dismiss() } } }
+      .onAppear {
+        if !qrLoaded {
+          qr = IOSImport.qr(item.text)
+          qrLoaded = true
+        }
+      }
+      .onDisappear {
+        qr = nil
+        qrLoaded = false
+      }
       .fileExporter(isPresented: $exporting, document: TextFile(item.text), contentType: .plainText, defaultFilename: "Elarni-export") { result in
         if case .failure(let error) = result { model.show(error) }
       }.appErrors()

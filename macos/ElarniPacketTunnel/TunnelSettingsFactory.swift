@@ -22,19 +22,117 @@ enum TunnelSettingsFactory {
     }
   }
 
-  private static func covers(_ outer: String, _ inner: String) -> Bool {
-    func parse(_ cidr: String) -> (bytes: [UInt8], bits: Int)? {
+  private struct CIDR: Equatable {
+    let bytes: [UInt8]
+    let bits: Int
+
+    init?(parsing cidr: String) {
       let parts = cidr.split(separator: "/")
       guard parts.count == 2, let bits = Int(parts[1]) else { return nil }
       let ipv6 = parts[0].contains(":")
-      var bytes = [UInt8](repeating: 0, count: ipv6 ? 16 : 4)
-      guard inet_pton(ipv6 ? AF_INET6 : AF_INET, String(parts[0]), &bytes) == 1, (0...bytes.count * 8).contains(bits) else { return nil }
-      return (bytes, bits)
+      var raw = [UInt8](repeating: 0, count: ipv6 ? 16 : 4)
+      guard inet_pton(ipv6 ? AF_INET6 : AF_INET, String(parts[0]), &raw) == 1,
+            (0...raw.count * 8).contains(bits) else { return nil }
+      // Zero host bits so comparisons and subtraction operate on canonical prefixes.
+      for bit in bits..<(raw.count * 8) {
+        raw[bit / 8] &= ~(0x80 >> UInt8(bit % 8))
+      }
+      self.bytes = raw
+      self.bits = bits
     }
-    guard let a = parse(outer), let b = parse(inner), a.bytes.count == b.bytes.count, a.bits <= b.bits else { return false }
-    return (0..<a.bits).allSatisfy { bit in
-      (a.bytes[bit / 8] ^ b.bytes[bit / 8]) & (0x80 >> UInt8(bit % 8)) == 0
+
+    init?(host address: String) {
+      let ipv6 = address.contains(":")
+      var raw = [UInt8](repeating: 0, count: ipv6 ? 16 : 4)
+      guard inet_pton(ipv6 ? AF_INET6 : AF_INET, address, &raw) == 1 else { return nil }
+      self.bytes = raw
+      self.bits = raw.count * 8
     }
+
+    var formatted: String? {
+      let family = bytes.count == 16 ? AF_INET6 : AF_INET
+      var buffer = [CChar](repeating: 0, count: Int(INET6_ADDRSTRLEN))
+      let ok = bytes.withUnsafeBytes { raw -> Bool in
+        guard let base = raw.baseAddress else { return false }
+        return inet_ntop(family, base, &buffer, socklen_t(buffer.count)) != nil
+      }
+      guard ok else { return nil }
+      return "\(String(cString: buffer))/\(bits)"
+    }
+
+    func overlaps(_ other: CIDR) -> Bool {
+      guard bytes.count == other.bytes.count else { return false }
+      let shared = min(bits, other.bits)
+      return (0..<shared).allSatisfy { bit in
+        (bytes[bit / 8] ^ other.bytes[bit / 8]) & (0x80 >> UInt8(bit % 8)) == 0
+      }
+    }
+
+    func covers(_ inner: CIDR) -> Bool {
+      bytes.count == inner.bytes.count && bits <= inner.bits && overlaps(inner)
+    }
+
+    /// Exact binary prefix difference `self \ removed`.
+    func subtracting(_ removed: CIDR) -> [CIDR] {
+      guard overlaps(removed) else { return [self] }
+      if removed.covers(self) { return [] }
+      var remainders: [CIDR] = []
+      remainders.reserveCapacity(removed.bits - bits)
+      for bit in bits..<removed.bits {
+        var sibling = [UInt8](repeating: 0, count: bytes.count)
+        for index in 0..<bit {
+          let mask: UInt8 = 0x80 >> UInt8(index % 8)
+          if (removed.bytes[index / 8] & mask) != 0 { sibling[index / 8] |= mask }
+        }
+        let flipMask: UInt8 = 0x80 >> UInt8(bit % 8)
+        if (removed.bytes[bit / 8] & flipMask) == 0 {
+          sibling[bit / 8] |= flipMask
+        }
+        remainders.append(CIDR(normalizedBytes: sibling, bits: bit + 1))
+      }
+      return remainders
+    }
+
+    private init(normalizedBytes: [UInt8], bits: Int) {
+      self.bytes = normalizedBytes
+      self.bits = bits
+    }
+  }
+
+  /// Subtracts required tunnel DNS and FakeDNS prefixes from user `excludedRoutes` so exclusions
+  /// (such as `fc00::/7` or `198.18.0.0/15`) cannot carve tunnel DNS or FakeDNS out of the VPN.
+  static func protectedExclusions(_ exclusions: [String], routesIPv6: Bool, dnsServers: [String] = []) -> [String] {
+    var protected: [CIDR] = requiredRoutes.compactMap { route in
+      guard routesIPv6 || !route.contains(":") else { return nil }
+      return CIDR(parsing: route)
+    }
+    for server in dnsServers {
+      guard routesIPv6 || !server.contains(":"), let host = CIDR(host: server) else { continue }
+      if !protected.contains(where: { $0.covers(host) }) { protected.append(host) }
+    }
+    var result: [String] = []
+    for entry in exclusions {
+      guard let parsed = CIDR(parsing: entry) else {
+        result.append(entry)
+        continue
+      }
+      guard protected.contains(where: { parsed.overlaps($0) }) else {
+        result.append(entry)
+        continue
+      }
+      var remaining = [parsed]
+      for keep in protected {
+        remaining = remaining.flatMap { $0.subtracting(keep) }
+        if remaining.isEmpty { break }
+      }
+      result.append(contentsOf: remaining.compactMap(\.formatted))
+    }
+    return result
+  }
+
+  private static func covers(_ outer: String, _ inner: String) -> Bool {
+    guard let a = CIDR(parsing: outer), let b = CIDR(parsing: inner) else { return false }
+    return a.covers(b)
   }
 
   static func make(plan: TunnelPlan, excludedEndpointAddresses: [String], keepDiscovery: Bool = false) throws -> NEPacketTunnelNetworkSettings {
@@ -44,10 +142,14 @@ enum TunnelSettingsFactory {
     let runtime = plan.runtimeSettings
     let discovery = keepDiscovery ? [] : discoveryRoutes
     let included = routed(runtime.includedRoutes)
+    let ipv4Included = included.compactMap(ipv4Route)
+    let ipv6Included = included.compactMap(ipv6Route)
+    let routesIPv6 = !ipv6Included.isEmpty
+    let userExcluded = protectedExclusions(runtime.excludedRoutes, routesIPv6: routesIPv6, dnsServers: plan.dnsServers)
 
     let ipv4 = NEIPv4Settings(addresses: ["192.0.2.2"], subnetMasks: ["255.255.255.252"])
-    ipv4.includedRoutes = included.compactMap(ipv4Route)
-    let ipv4Exclusions = excludedEndpointAddresses + runtime.excludedRoutes +
+    ipv4.includedRoutes = ipv4Included
+    let ipv4Exclusions = excludedEndpointAddresses + userExcluded +
       (runtime.hideVPNIcon ? ["0.0.0.0/8"] : []) + discovery
     ipv4.excludedRoutes = ipv4Exclusions.compactMap { address in
       if address.contains("/") { return ipv4Route(address) }
@@ -58,18 +160,24 @@ enum TunnelSettingsFactory {
     // keeps the other one from leaking around the tunnel.
     settings.ipv4Settings = ipv4
 
-    let ipv6 = NEIPv6Settings(addresses: ["2001:db8::2"], networkPrefixLengths: [126])
-    ipv6.includedRoutes = included.compactMap(ipv6Route)
-    let ipv6Exclusions = excludedEndpointAddresses + runtime.excludedRoutes +
-      (runtime.hideVPNIcon ? ["::/128"] : []) + discovery
-    ipv6.excludedRoutes = ipv6Exclusions.compactMap { address in
-      if address.contains("/") { return ipv6Route(address) }
-      guard address.contains(":") else { return nil }
-      return NEIPv6Route(destinationAddress: address, networkPrefixLength: 128)
+    if routesIPv6 {
+      let ipv6 = NEIPv6Settings(addresses: ["2001:db8::2"], networkPrefixLengths: [126])
+      ipv6.includedRoutes = ipv6Included
+      let ipv6Exclusions = excludedEndpointAddresses + userExcluded +
+        (runtime.hideVPNIcon ? ["::/128"] : []) + discovery
+      ipv6.excludedRoutes = ipv6Exclusions.compactMap { address in
+        if address.contains("/") { return ipv6Route(address) }
+        guard address.contains(":") else { return nil }
+        return NEIPv6Route(destinationAddress: address, networkPrefixLength: 128)
+      }
+      settings.ipv6Settings = ipv6
     }
-    settings.ipv6Settings = ipv6
 
-    let dns = NEDNSSettings(servers: plan.dnsServers)
+    // Only advertise DNS resolvers whose address family is actually routed into the tunnel.
+    let reachableDNS = plan.dnsServers.filter { server in
+      server.contains(":") ? routesIPv6 : !ipv4Included.isEmpty
+    }
+    let dns = NEDNSSettings(servers: reachableDNS.isEmpty ? plan.dnsServers : reachableDNS)
     dns.matchDomains = [""]
     settings.dnsSettings = dns
     return settings

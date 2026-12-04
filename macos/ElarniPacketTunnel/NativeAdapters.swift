@@ -507,6 +507,7 @@ enum SystemEndpointResolver {
 
 final class NativeXrayCore: XrayCore, @unchecked Sendable {
   private let lock = NSLock()
+  private let moveOpenedQueue = DispatchQueue(label: "elarni.xray.move-opened", qos: .userInitiated)
   private var running = false
   // The compile's endpoints and host mappings, keyed by its inputs: small, and all a restart needs
   // to resolve again. The compiled configuration itself is not kept.
@@ -830,8 +831,12 @@ final class NativeXrayCore: XrayCore, @unchecked Sendable {
 
   func moveOpenedConnections() async {
     guard lock.withLock({ running }) else { return }
-    _ = try? await ProviderLifecycleRuntime.runBlocking {
-      try Self.invokeObject(method: "moveOpenedConnections", payload: ["tunnel": TunnelSettingsFactory.tunnelPrefixes])
+    await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+      moveOpenedQueue.async {
+        defer { continuation.resume() }
+        guard self.lock.withLock({ self.running }) else { return }
+        _ = try? Self.invokeObject(method: "moveOpenedConnections", payload: ["tunnel": TunnelSettingsFactory.tunnelPrefixes])
+      }
     }
   }
 
@@ -902,6 +907,10 @@ enum CoreLog {
     guard let directory, let lines = try? read(after: 0),
           let data = try? JSONSerialization.data(withJSONObject: lines) else { return }
     try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+    var target = directory
+    var values = URLResourceValues()
+    values.isExcludedFromBackup = true
+    try? target.setResourceValues(values)
     try? data.write(to: directory.appendingPathComponent("last.json"), options: .atomic)
   }
 }

@@ -2265,6 +2265,14 @@ final class SubscriptionStore {
     return ["username": username, "password": password]
   }
 
+  /// Whether the inbound credential Keychain item for `ref` is definitively absent (`errSecItemNotFound`),
+  /// as on a device restored from backup without `ThisDeviceOnly` Keychain items.
+  /// Throws `SubscriptionError.keychainFailure` when the Keychain is temporarily locked or unavailable.
+  func inboundCredentialsMissing(ref: String) throws -> Bool {
+    guard ref.hasPrefix("inbound.") else { return true }
+    return try storedSecret(ref: ref) == nil
+  }
+
   func removeInboundCredentials(ref: String) {
     guard ref.hasPrefix("inbound.") else { return }
     deleteSecret(ref)

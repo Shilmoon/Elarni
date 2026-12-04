@@ -82,7 +82,7 @@ object WiFiRule {
     }
 
     /** Handles the Wi-Fi network joined now, if any, and asks Android for the next change. */
-    suspend fun arm(app: ElarniApplication, attempt: Int = 0, check: Boolean = false): Unit = lock.withLock {
+    suspend fun arm(app: ElarniApplication, attempt: Int = 0, check: Boolean = false, preferred: Network? = null): Unit = lock.withLock {
         app.repository.awaitReady()
         // A retry runs this itself; any other call takes its place.
         val self = currentCoroutineContext()[Job]
@@ -97,7 +97,7 @@ object WiFiRule {
         if (!on || "process" !in reports) { live?.let { runCatching { connectivity.unregisterNetworkCallback(it) } }; live = null }
         else if (live == null) live = object : ConnectivityManager.NetworkCallback() {
             // Registering reports the network joined now, which the code below handles anyway; that second look is harmless.
-            override fun onAvailable(network: Network) { app.repository.scope.launch { arm(app) } }
+            override fun onAvailable(network: Network) { app.repository.scope.launch { arm(app, preferred = network) } }
             override fun onLost(network: Network) { app.repository.scope.launch { arm(app) } }
         }.takeIf { runCatching { connectivity.registerNetworkCallback(wifi, it) }.isSuccess }
         hold(app, check)
@@ -109,7 +109,13 @@ object WiFiRule {
         alarms.setInexactRepeating(AlarmManager.ELAPSED_REALTIME, SystemClock.elapsedRealtime() + AlarmManager.INTERVAL_FIFTEEN_MINUTES,
             AlarmManager.INTERVAL_FIFTEEN_MINUTES, wake(app, CHECK))
         @Suppress("DEPRECATION") val networks = connectivity.allNetworks.mapNotNull { network -> connectivity.getNetworkCapabilities(network)?.let { network to it } }
-        val joined = networks.firstOrNull { wifi.canBeSatisfiedBy(it.second) }?.first
+        val wifiNetworks = networks.filter { wifi.canBeSatisfiedBy(it.second) }
+            .sortedWith(compareByDescending<Pair<Network, NetworkCapabilities>> {
+                it.second.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
+            }.thenByDescending { it.first.networkHandle })
+            .map { it.first }
+        val underlying = app.repository.engine.physical() ?: app.repository.engine.network
+        val joined = selectWiFi(wifiNetworks, preferred = preferred, active = connectivity.activeNetwork, underlying = underlying)
         if (joined == null) {
             drop(LEAVE)
             watching = if (ask(JOIN, wifi)) "join" else null
@@ -127,6 +133,15 @@ object WiFiRule {
 
     /** Whether a join connects: a name Android hides ([name] null) counts as untrusted, and an empty list trusts nothing. */
     internal fun connects(name: String?, trusted: List<String>) = name == null || name !in trusted
+
+    /** Selects the active/relevant Wi-Fi network when multiple Wi-Fi networks overlap (Dual-STA / Make-Before-Break). */
+    internal fun <T> selectWiFi(candidates: List<T>, preferred: T? = null, active: T? = null, underlying: T? = null): T? =
+        when {
+            preferred != null && preferred in candidates -> preferred
+            active != null && active in candidates -> active
+            underlying != null && underlying in candidates -> underlying
+            else -> candidates.firstOrNull()
+        }
 
     /** Starts or stops the watch service. The VPN service keeps this process and its callback while it runs. The
      *  rule needs no names to act (a hidden name counts as untrusted), so the service runs without them too. The
@@ -227,11 +242,13 @@ object WiFiRule {
 class WiFiWatchService : Service() {
     private val changes = object : ConnectivityManager.NetworkCallback() {
         // Registering reports the network joined now: a look the app's process takes anyway.
-        override fun onAvailable(network: Network) = report()
-        override fun onLost(network: Network) = report()
+        override fun onAvailable(network: Network) = report(network)
+        override fun onLost(network: Network) = report(null)
     }
     private var watching = false
-    private fun report() = sendBroadcast(Intent(this, WiFiWatch::class.java).setAction(WiFiRule.CHANGE))
+    private fun report(network: Network?) = sendBroadcast(Intent(this, WiFiWatch::class.java).setAction(WiFiRule.CHANGE).apply {
+        if (network != null) putExtra(ConnectivityManager.EXTRA_NETWORK, network)
+    })
     override fun onBind(intent: Intent?) = null
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         val manager = getSystemService(NotificationManager::class.java)
@@ -260,7 +277,11 @@ class WiFiWatchService : Service() {
  *  sends it for every Wi-Fi change. */
 class WiFiWatch : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
-        val result = goAsync(); val app = context.applicationContext as ElarniApplication
-        app.repository.scope.launch { try { WiFiRule.arm(app, check = intent.action == WiFiRule.CHECK) } finally { result.finish() } }
+        val app = context.applicationContext as ElarniApplication
+        val preferred = runCatching {
+            if (Build.VERSION.SDK_INT >= 33) intent.getParcelableExtra(ConnectivityManager.EXTRA_NETWORK, Network::class.java)
+            else @Suppress("DEPRECATION") intent.getParcelableExtra(ConnectivityManager.EXTRA_NETWORK)
+        }.getOrNull()
+        dispatchAsync(app.repository.scope) { WiFiRule.arm(app, check = intent.action == WiFiRule.CHECK, preferred = preferred) }
     }
 }

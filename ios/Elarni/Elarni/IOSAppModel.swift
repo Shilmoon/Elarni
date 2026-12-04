@@ -45,6 +45,7 @@ final class IOSAppModel {
   var approval: SubscriptionSafetyWarning?
   @ObservationIgnored private var approvalFormats: [String: String] = [:]
   var incomingText: String?
+  var linkConnectRequested = false
   var linkStopRequested = false
   var selectedTab = 0
   /// The routing profile the Routing tab shows instead of the one the selected subscription runs, while the app runs.
@@ -81,6 +82,9 @@ final class IOSAppModel {
   @ObservationIgnored var coreHold: (move: String, until: Double)?
   @ObservationIgnored private let pathMonitor = NWPathMonitor()
   @ObservationIgnored private var reminderSnapshot: String?
+  @ObservationIgnored private var reminderFailureSignature: String?
+  @ObservationIgnored private var reminderRetryAfter: Date?
+  @ObservationIgnored private var reminderBackoff: TimeInterval = 0
   @ObservationIgnored private var isolation: String?
   @ObservationIgnored private var tunnelChanges: [UUID: Task<Void, Error>] = [:]
   @ObservationIgnored private var backgroundTime = UIBackgroundTaskIdentifier.invalid
@@ -129,6 +133,11 @@ final class IOSAppModel {
 #endif
       try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
       directory = root
+      for name in ["Logs", "Diagnostics"] {
+        let subdir = root.appendingPathComponent(name, isDirectory: true)
+        try? FileManager.default.createDirectory(at: subdir, withIntermediateDirectories: true)
+        Self.excludeFromBackup(subdir)
+      }
       preferences = try read(IOSPreferences.self, name: "ios-preferences.json") ?? IOSPreferences()
       // "Current rules / active tunnel" is no longer a choice; it was a proxy test of the selected server.
       if preferences.probeMode == "activeProxy" { preferences.probeMode = "proxy" }
@@ -164,11 +173,22 @@ final class IOSAppModel {
       let catalog = try SubscriptionStore(directory: root, routing: routing, secretAccess: access)
       store = catalog
       // As on macOS: other local apps must not reach a fresh install's listeners without a login (v2rayNG #5457).
-      // Without a keychain the install keeps unauthenticated listeners rather than failing to open.
+      // Also recover devices restored from backup without ThisDeviceOnly Keychain items, while leaving temporary
+      // Keychain lock errors untouched.
+      let needsInboundCredentials: Bool
       if savedSettings == nil, settings.inboundCredentialRef == nil {
+        needsInboundCredentials = true
+      } else if let ref = settings.inboundCredentialRef,
+                (try? catalog.inboundCredentialsMissing(ref: ref)) == true {
+        needsInboundCredentials = true
+      } else {
+        needsInboundCredentials = false
+      }
+      if needsInboundCredentials {
         let token = { (0..<16).map { _ in String(format: "%02x", UInt8.random(in: 0...255)) }.joined() }
         if let reference = try? catalog.storeInboundCredentials(username: token(), password: token()) {
-          var next = settings; next.inboundCredentialRef = reference; next.inboundAuthEnabled = true
+          var next = settings; next.inboundCredentialRef = reference
+          if savedSettings == nil { next.inboundAuthEnabled = true }
           do { try write(next, name: "ios-settings.json"); settings = next } catch { catalog.removeInboundCredentials(ref: reference) }
         }
       }
@@ -947,8 +967,9 @@ final class IOSAppModel {
     // Compile before asking iOS to start the provider, including unsupported-rule checks.
     _ = try compile(try store.outbound(nodeID: nodeID), routes: try store.routing.previewRoutes(subscriptionID: source), preference: preference, port: settings.socksPort)
     let format = OutboundFormat(rawValue: try store.outboundFormat(secretRef: ref))
+    let routesIPv6 = settings.includedRoutes.contains { $0.contains(":") }
     let plan = TunnelPlan(schemaVersion: 1, secretRef: ref, socksPort: UInt16(settings.socksPort), mtu: 1500,
-      dnsServers: ["198.18.0.1", "2001:2::1"], controlledRoutes: [], staticHosts: [:],
+      dnsServers: routesIPv6 ? ["198.18.0.1", "2001:2::1"] : ["198.18.0.1"], controlledRoutes: [], staticHosts: [:],
       outboundFormat: format, fallbackAction: .proxy,
       routingRevision: routes?.name, routingDigest: routes?.digest, assetRevision: routes?.assetRevision,
       backend: .nativeTun2Proxy, settings: try settings.runtime(nodePreference: preference),
@@ -1106,30 +1127,55 @@ final class IOSAppModel {
       guard try await UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound]) else { throw IOSAppError.notificationPermission }
     }
     var next = preferences; next.expiryReminders = enabled; try savePreferences(next)
-    await refreshReminders()
+    await refreshReminders(force: true)
   }
 
-  private func refreshReminders() async {
+  private func refreshReminders(force: Bool = false) async {
     let center = UNUserNotificationCenter.current()
-    let signature = "\(preferences.expiryReminders)|\(Calendar.current.startOfDay(for: Date()))|" + subscriptions.map { "\($0.id):\($0.expireSeconds ?? 0)" }.sorted().joined(separator: "|")
+    let now = Date()
+    let signature = "\(preferences.expiryReminders)|\(Calendar.current.startOfDay(for: now))|" + subscriptions.map { "\($0.id):\($0.expireSeconds ?? 0)" }.sorted().joined(separator: "|")
     guard signature != reminderSnapshot else { return }
+    if !force, signature == reminderFailureSignature, let retryAfter = reminderRetryAfter, now < retryAfter {
+      return
+    }
+    if signature != reminderFailureSignature {
+      reminderBackoff = 0
+      reminderRetryAfter = nil
+    }
+    var saved: [String: Double] = [:]
+    var recorded: [String: Double]?
     do {
-      let saved = try read([String: Double].self, name: "ios-reminders.json") ?? [:]
-      let plan = IOSExpiryReminders.plan(sources: subscriptions, enabled: preferences.expiryReminders, recorded: saved, now: Date())
+      saved = try read([String: Double].self, name: "ios-reminders.json") ?? [:]
+      let plan = IOSExpiryReminders.plan(sources: subscriptions, enabled: preferences.expiryReminders, recorded: saved, now: now)
       let pending = await center.pendingNotificationRequests()
       let desired = Set((Array(plan.retained.keys) + plan.additions.map(\.id)).map { "elarni.expiry.\($0)" })
       center.removePendingNotificationRequests(withIdentifiers: pending.map(\.identifier).filter { $0.hasPrefix("elarni.expiry.") && !desired.contains($0) } + plan.removals.map { "elarni.expiry.\($0)" })
-      var recorded = plan.retained
+      var updated = plan.retained
+      recorded = updated
       for reminder in plan.additions {
         let content = UNMutableNotificationContent(); content.title = String(localized: "Subscription expiry")
         content.body = String(localized: "Check your subscription in Elarni before it expires."); content.sound = .default
         let trigger = UNTimeIntervalNotificationTrigger(timeInterval: reminder.delay, repeats: false)
         try await center.add(UNNotificationRequest(identifier: "elarni.expiry.\(reminder.id)", content: content, trigger: trigger))
-        recorded[reminder.id] = reminder.expiration
+        updated[reminder.id] = reminder.expiration
+        recorded = updated
       }
-      try write(recorded, name: "ios-reminders.json")
+      try write(updated, name: "ios-reminders.json")
       reminderSnapshot = signature
-    } catch { notice = String(localized: "Expiry reminders could not be updated. Check notification access in iPhone Settings.") }
+      reminderFailureSignature = nil
+      reminderRetryAfter = nil
+      reminderBackoff = 0
+    } catch {
+      if let recorded, recorded != saved {
+        try? write(recorded, name: "ios-reminders.json")
+      }
+      reminderBackoff = reminderBackoff == 0 ? 30 : min(reminderBackoff * 2, 1_800)
+      reminderRetryAfter = now.addingTimeInterval(reminderBackoff)
+      if force || reminderFailureSignature != signature {
+        notice = String(localized: "Expiry reminders could not be updated. Check notification access in iPhone Settings.")
+      }
+      reminderFailureSignature = signature
+    }
   }
 
   /// The sealed backup, and what to say once it is saved: the subscriptions it left out, or nil.
@@ -1192,9 +1238,17 @@ final class IOSAppModel {
     return level
   }
 
+  private static func excludeFromBackup(_ url: URL) {
+    var target = url
+    var values = URLResourceValues()
+    values.isExcludedFromBackup = true
+    try? target.setResourceValues(values)
+  }
+
   func setLogLevel(_ level: String) throws {
     guard Self.logLevels.contains(level), let directory = logsDirectory else { throw IOSAppError.invalidSettings }
     try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+    Self.excludeFromBackup(directory)
     try Data(level.utf8).write(to: directory.appendingPathComponent("level"), options: .atomic)
   }
 
@@ -1256,11 +1310,11 @@ final class IOSAppModel {
       await start()
       guard loaded else { return }
     if let action = TunnelCommandCoordinator.connectionAction(from: url.absoluteString) {
+        // Links come from web pages and other apps; ContentView confirms state changes and imports.
         switch action {
-        case "connect": await connect()
-        // Links come from web pages and other apps; ContentView confirms stops and imports.
+        case "connect": linkConnectRequested = true
         case "disconnect": linkStopRequested = true
-        case "toggle": if vpn.active { linkStopRequested = true } else { await connect() }
+        case "toggle": if vpn.active { linkStopRequested = true } else { linkConnectRequested = true }
         default: selectedTab = 0
         }
     } else if url.isFileURL {

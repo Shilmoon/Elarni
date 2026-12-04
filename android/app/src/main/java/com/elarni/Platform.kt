@@ -419,9 +419,16 @@ class ElarniVpnService : VpnService() {
         val passes = when (app.repository.state.value.trafficState) {
             "noTraffic" -> tr(R.string.server_passes_no_traffic); "stalled" -> tr(R.string.server_cuts_transfers_off); else -> "" }
         val text = when (state) { "connected" -> (if (vpn) tr(R.string.vpn_connected) else tr(R.string.local_proxy_running)) + passes; "paused" -> tr(R.string.paused_while_screen_is_off); "failed" -> tr(R.string.connection_failed_open_to_review); "disconnecting" -> tr(R.string.disconnecting_2); "disconnected" -> tr(R.string.disconnected); else -> tr(R.string.connecting_2) }
+        val disconnectAction = Notification.Action.Builder(null, tr(R.string.disconnect), disconnect).apply {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) setAuthenticationRequired(true)
+        }.build()
+        val publicNotification = Notification.Builder(this, ElarniApplication.CONNECTION_CHANNEL)
+            .setSmallIcon(R.drawable.ic_elarni).setContentTitle("Elarni").setContentText(text)
+            .setOngoing(true).setOnlyAlertOnce(true).setCategory(Notification.CATEGORY_SERVICE).build()
         return Notification.Builder(this, ElarniApplication.CONNECTION_CHANNEL).setSmallIcon(R.drawable.ic_elarni).setContentTitle("Elarni").setContentText(text)
             .setOngoing(true).setOnlyAlertOnce(true).setCategory(Notification.CATEGORY_SERVICE).setContentIntent(app.openApp())
-            .addAction(Notification.Action.Builder(null, tr(R.string.disconnect), disconnect).build()).build()
+            .setVisibility(Notification.VISIBILITY_PRIVATE).setPublicVersion(publicNotification)
+            .addAction(disconnectAction).build()
     }
     fun updateNotification(state: String) { if (lifecycle.canNotify()) runCatching { getSystemService(NotificationManager::class.java).notify(1, notification(state)) } }
     fun finish(startId: Int? = null) {
@@ -512,27 +519,31 @@ class ElarniTileService : TileService() {
                 qsTile?.let {
                     val running = connection in active
                     it.state = if (running) Tile.STATE_ACTIVE else Tile.STATE_INACTIVE
-                    // While on, the tile names the server in use.
-                    it.label = server?.takeIf { running } ?: "Elarni"
+                    // While unlocked and on, the tile names the server in use; redact on the lock screen.
+                    it.label = tileLabel(running = running, locked = isLocked, server = server)
                     it.subtitle = statusLabel(connection, liveness); it.updateTile()
                 }
             }
         }
     }
     override fun onStopListening() { watch?.cancel(); watch = null }
+    override fun onClick() {
+        super.onClick()
+        val action = Runnable { handleClick() }
+        if (isLocked) unlockAndRun(action) else action.run()
+    }
     // The PendingIntent overload was added in API 34. Lint does not account for
     // this guarded compatibility path; API 30–33 require the Intent overload.
     @android.annotation.SuppressLint("StartActivityAndCollapseDeprecated")
-    override fun onClick() {
-        super.onClick()
+    private fun handleClick() {
         val repository = app.repository
         repository.scope.launch {
             // A tap can start a cold process before the catalog has loaded.
             repository.awaitReady()
             val state = repository.state.value
             if (state.connection in active) { repository.requestStop(); return@launch }
-            // VPN consent exempts this foreground-service start from Android 14+ background limits.
-            if (Catalog(state.catalog).selected.isNotEmpty() && VpnService.prepare(this@ElarniTileService) == null) {
+            // System VPN needs VPN consent; Local-Proxy mode connects in-place without VPN consent.
+            if (connectsWithoutApp(this@ElarniTileService, Catalog(state.catalog))) {
                 try { repository.requestConnect() } catch (error: Exception) { if (error !is AppFailure || error.code != "cancelled") repository.report(error) }
                 return@launch
             }
@@ -543,6 +554,10 @@ class ElarniTileService : TileService() {
                 else @Suppress("DEPRECATION") startActivityAndCollapse(intent)
             }
         }
+    }
+    companion object {
+        internal fun tileLabel(running: Boolean, locked: Boolean, server: String?): String =
+            if (running && !locked && !server.isNullOrEmpty()) server else "Elarni"
     }
 }
 
@@ -560,12 +575,11 @@ class RefreshJobService : JobService() {
 
 class BootReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
-        val result = goAsync(); val app = context.applicationContext as ElarniApplication
+        val app = context.applicationContext as ElarniApplication
         // The service watch alarms carry no action: starting the process is what they do, and a live one sets the next idle alarm.
         // The repository schedules the refresh job as the process starts.
-        app.repository.scope.launch {
-            try { if (intent.action == Intent.ACTION_BOOT_COMPLETED) app.repository.boot() else { app.repository.awaitReady(); app.watchIdle() } }
-            finally { result.finish() }
+        dispatchAsync(app.repository.scope) {
+            if (intent.action == Intent.ACTION_BOOT_COMPLETED) app.repository.boot() else { app.repository.awaitReady(); app.watchIdle() }
         }
     }
 }

@@ -16,9 +16,12 @@ import android.os.PowerManager
 import android.os.SystemClock
 import android.view.View
 import android.widget.RemoteViews
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONObject
 
 // The widget, launcher shortcuts and automation apps connect without the app's screens.
@@ -94,7 +97,30 @@ fun connectPreflightError(storageFailure: String?, catalog: Catalog): String? {
 fun vpnConsented(context: Context) = runCatching { context.getSystemService(android.app.AppOpsManager::class.java)
     .unsafeCheckOpNoThrow("android:activate_vpn", android.os.Process.myUid(), context.packageName) == android.app.AppOpsManager.MODE_ALLOWED }.getOrDefault(false)
 /** Connecting outside the app needs a server and, for System VPN, the consent the app already holds. */
-fun connectsWithoutApp(context: Context, catalog: Catalog) = catalog.selected.isNotEmpty() && (!catalog.settings.optBoolean("xrayTunEnabled") || vpnConsented(context))
+internal fun connectsWithoutApp(selected: String, xrayTunEnabled: Boolean, vpnConsented: Boolean) =
+    selected.isNotEmpty() && (!xrayTunEnabled || vpnConsented)
+
+fun connectsWithoutApp(context: Context, catalog: Catalog) =
+    connectsWithoutApp(catalog.selected, catalog.settings.optBoolean("xrayTunEnabled", true), vpnConsented(context))
+
+/**
+ * Hands broadcast work off to [scope] so long-running repository operations (e.g., waiting on a 60 s recovery
+ * round holding `Repository.mutex`) cannot hold `PendingResult` past Android's broadcast ANR deadline.
+ * Fast operations complete and finish immediately; contended work keeps running on [scope] after [finish] runs.
+ */
+internal fun dispatchBounded(scope: CoroutineScope, maxWaitMs: Long, finish: () -> Unit, work: suspend () -> Unit): Job {
+    val job = scope.launch { work() }
+    scope.launch {
+        try { withTimeoutOrNull(maxWaitMs) { job.join() } }
+        finally { finish() }
+    }
+    return job
+}
+
+internal fun BroadcastReceiver.dispatchAsync(scope: CoroutineScope, maxWaitMs: Long = 5_000L, work: suspend () -> Unit) {
+    val result = goAsync()
+    dispatchBounded(scope, maxWaitMs, result::finish, work)
+}
 fun statusLabel(connection: String, liveness: String?) = when (connection) {
     "connected" -> when (liveness) { "noTraffic" -> tr(R.string.no_traffic); "stalled" -> tr(R.string.transfers_cut_off); else -> tr(R.string.connected) }
     "connecting" -> tr(R.string.connecting_2); "paused" -> tr(R.string.paused)
@@ -156,16 +182,14 @@ class RemoteControl : BroadcastReceiver() {
         val action = intent.action?.takeIf { it in listOf(ACTION_CONNECT, ACTION_DISCONNECT, ACTION_TOGGLE) } ?: return
         // Any app may send this; extras of a class this app lacks throw while they unparcel.
         val key = runCatching { intent.getStringExtra(EXTRA_KEY) }.getOrNull()
-        val result = goAsync(); val app = context.applicationContext as ElarniApplication
-        app.repository.scope.launch {
-            try {
-                app.repository.awaitReady()
-                val catalog = Catalog(app.repository.state.value.catalog)
-                if (!catalog.settings.optBoolean("allowExternalControl")) return@launch
-                // Not the user's failure: another app guessed or kept an old key.
-                if (!authorized(catalog.data.string("externalControlKey"), key)) { refused(); return@launch }
-                if (!app.control(action)) app.repository.report(AppFailure(if (catalog.selected.isEmpty()) "no_selection" else "vpn_consent_required"))
-            } finally { result.finish() }
+        val app = context.applicationContext as ElarniApplication
+        dispatchAsync(app.repository.scope) {
+            app.repository.awaitReady()
+            val catalog = Catalog(app.repository.state.value.catalog)
+            if (!catalog.settings.optBoolean("allowExternalControl")) return@dispatchAsync
+            // Not the user's failure: another app guessed or kept an old key.
+            if (!authorized(catalog.data.string("externalControlKey"), key)) { refused(); return@dispatchAsync }
+            if (!app.control(action)) app.repository.report(AppFailure(if (catalog.selected.isEmpty()) "no_selection" else "vpn_consent_required"))
         }
     }
     companion object {
@@ -186,9 +210,9 @@ class RemoteControl : BroadcastReceiver() {
 /** The home screen widget: state, server, speed while connected, and one button. */
 class ConnectionWidget : AppWidgetProvider() {
     override fun onUpdate(context: Context, manager: AppWidgetManager, ids: IntArray) {
-        val result = goAsync(); val app = context.applicationContext as ElarniApplication
+        val app = context.applicationContext as ElarniApplication
         Widgets.present = true
-        app.repository.scope.launch { try { app.repository.awaitReady(); Widgets.refresh(app, app.repository.state.value) } finally { result.finish() } }
+        dispatchAsync(app.repository.scope) { app.repository.awaitReady(); Widgets.refresh(app, app.repository.state.value) }
     }
     override fun onDeleted(context: Context, ids: IntArray) { Widgets.present = null }
     override fun onDisabled(context: Context) { Widgets.present = false }
@@ -197,11 +221,10 @@ class ConnectionWidget : AppWidgetProvider() {
 /** The widget's button; the widget opens the app itself when it knows connecting needs it. */
 class WidgetToggle : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
-        val result = goAsync(); val app = context.applicationContext as ElarniApplication
-        app.repository.scope.launch {
+        val app = context.applicationContext as ElarniApplication
+        dispatchAsync(app.repository.scope) {
             // Consent can be lost after the widget drew its button.
-            try { if (!app.control(ACTION_TOGGLE)) { app.startActivity(openConnect(app)); Widgets.refresh(app, app.repository.state.value) } }
-            finally { result.finish() }
+            if (!app.control(ACTION_TOGGLE)) { app.startActivity(openConnect(app)); Widgets.refresh(app, app.repository.state.value) }
         }
     }
 }

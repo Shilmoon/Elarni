@@ -34,6 +34,8 @@ object UpdateCheck {
     }
     /** Hands the APK to Android's installer. A quiet install is dropped, not shown, when Android wants its user to confirm it. */
     @Volatile var install: (Context, File, Boolean) -> Unit = ::commit
+    /** Test seam for exercising [start] without an Android Application instance. */
+    @Volatile internal var installRunner: (ElarniApplication?, File, Boolean) -> Unit = { app, apk, quiet -> install(app!!, apk, quiet) }
     /** Whether the user let Elarni install apps, which Android asks for on a settings page of its own. */
     @Volatile var allowed: (Context) -> Boolean = { it.packageManager.canRequestPackageInstalls() }
     /** Whether a network that is not the tunnel carries data its user does not pay for by the megabyte. The tunnel itself never counts as metered. */
@@ -65,9 +67,28 @@ object UpdateCheck {
     private var retryAt = 0L
     private val lock = Mutex()
     private val work = Mutex()
-    private val directory get() = File(ElarniApplication.instance.cacheDir, "update")
+    /** Tests may override staging directory and failed-version persistence without an Android Application. */
+    @Volatile internal var directoryOverride: File? = null
+    @Volatile internal var readFailedVersion: () -> String = { prefs(ElarniApplication.instance).getString(FAILED, "") ?: "" }
+    private val directory get() = directoryOverride ?: File(ElarniApplication.instance.filesDir, "update")
     // The release key decided, or the release has no APK: asking again gets the same answer.
     private val refusals = setOf("update_unsigned", "update_signature_invalid", "update_invalid", "update_package_missing", "update_not_newer", "update_checksum_mismatch")
+
+    internal fun resetForTest() {
+        available.value = null
+        stage.value = "none"
+        installable.value = false
+        checked = null
+        assets = JSONArray()
+        staged = null
+        refused = ""
+        retryAt = 0L
+    }
+
+    internal fun setStagedForTest(file: File?) {
+        staged = file
+        stage.value = if (file != null) "ready" else "none"
+    }
 
     // A debug build's name ends in -dev, which marks the build type, not a pre-release.
     suspend fun refresh(feed: String, version: String = BuildConfig.VERSION_NAME.substringBefore('-')) = lock.withLock {
@@ -77,10 +98,12 @@ object UpdateCheck {
         val body = withContext(Dispatchers.IO) { runCatching { fetch(feed) }.getOrNull() }
         val release = body?.let(::parse)
         checked = Triple(feed, now, release != null)
-        val newer = release?.takeIf { (compare(it.first, version) ?: 0) > 0 }
+        // Preserve ready staged release state across transient feed fetch/parse failures.
+        if (release == null) return@withLock
+        val newer = release.takeIf { (compare(it.first, version) ?: 0) > 0 }
         // The feed names nothing newer, so what an earlier build downloaded is this build or older.
-        if (release != null && newer == null) withContext(Dispatchers.IO) { runCatching { directory.deleteRecursively() } }
-        show(newer, body?.let(::assets) ?: JSONArray())
+        if (newer == null) withContext(Dispatchers.IO) { runCatching { directory.deleteRecursively() } }
+        show(newer, assets(body))
     }
 
     private fun show(release: Pair<String, String>?, files: JSONArray) {
@@ -89,7 +112,7 @@ object UpdateCheck {
         assets = files
         // A recording build stays the build its user was asked to record with.
         installable.value = release != null && files.length() > 0 && !BuildConfig.ELARNI_RECORDING && refused != release.first &&
-            prefs(ElarniApplication.instance).getString(FAILED, "") != release.first
+            readFailedVersion() != release.first
         available.value = release
     }
 
@@ -149,9 +172,20 @@ object UpdateCheck {
      * With automatic updates on, downloads the available release and installs it when that asks for nothing and interrupts
      * nothing: no screen of the app shows, no tunnel runs, and Android lets this app update itself without a confirmation.
      */
+    private suspend fun verifyStaged(): Boolean {
+        val apk = staged ?: return false
+        val present = withContext(Dispatchers.IO) { apk.isFile && apk.length() > 0 }
+        if (!present) {
+            staged = null
+            if (stage.value == "ready") stage.value = "none"
+        }
+        return present
+    }
+
     suspend fun prepare(app: ElarniApplication, automatic: Boolean) = work.withLock {
         val release = available.value ?: return@withLock
         if (!automatic || !installable.value) return@withLock
+        if (stage.value == "ready") verifyStaged()
         if (stage.value == "none" && System.currentTimeMillis() >= retryAt && unmetered(app)) fetchPackage(release.first)
         // Android 12 is the first to let an app with the user's permission to install apps update itself unasked.
         if (stage.value == "ready" && !foreground && Build.VERSION.SDK_INT >= 31 && allowed(app) && app.repository.state.value.connection == "disconnected")
@@ -162,6 +196,7 @@ object UpdateCheck {
     suspend fun installNow(app: ElarniApplication) = work.withLock {
         val release = available.value ?: return@withLock
         if (!installable.value) return@withLock
+        if (stage.value == "ready") verifyStaged()
         if (stage.value == "none") fetchPackage(release.first)
         if (stage.value == "ready") start(app, quiet = false, reconnect = app.repository.state.value.connection in setOf("connected", "connecting"))
     }
@@ -178,14 +213,26 @@ object UpdateCheck {
         else retryAt = System.currentTimeMillis() + 3_600_000
     }
 
-    private suspend fun start(app: ElarniApplication, quiet: Boolean, reconnect: Boolean) {
+    internal suspend fun start(app: ElarniApplication?, quiet: Boolean, reconnect: Boolean) {
         val apk = staged ?: return
+        if (!verifyStaged()) return
         stage.value = "installing"
         withContext(Dispatchers.IO) { runCatching {
             // Saved before the install ends this process. The time bounds the mark: an update installed some other way later is not this one.
-            if (reconnect) prefs(app).edit().putLong(RECONNECT, System.currentTimeMillis()).commit()
-            install(app, apk, quiet)
-        } }.onFailure { failed(app) }
+            if (reconnect && app != null) prefs(app).edit().putLong(RECONNECT, System.currentTimeMillis()).commit()
+            installRunner(app, apk, quiet)
+        } }.onFailure { error ->
+            if (error is java.io.FileNotFoundException) {
+                if (app != null) prefs(app).edit().remove(RECONNECT).apply()
+                staged = null
+                stage.value = "none"
+            } else if (app != null) {
+                failed(app)
+            } else {
+                installable.value = false
+                stage.value = "failed"
+            }
+        }
     }
 
     private fun prefs(context: Context) = context.getSharedPreferences("ui", Context.MODE_PRIVATE)
@@ -229,10 +276,10 @@ class UpdateReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
         if (intent.action == Intent.ACTION_MY_PACKAGE_REPLACED) {
             if (!UpdateCheck.reconnects(context)) return
-            val result = goAsync(); val app = context.applicationContext as ElarniApplication
+            val app = context.applicationContext as ElarniApplication
             // Android lets this broadcast start the VPN's foreground service from the background.
-            app.repository.scope.launch {
-                try { app.repository.requestConnect(false) } catch (error: Exception) { app.repository.report(error) } finally { result.finish() }
+            dispatchAsync(app.repository.scope) {
+                try { app.repository.requestConnect(false) } catch (error: Exception) { app.repository.report(error) }
             }
             return
         }
