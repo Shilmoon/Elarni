@@ -949,12 +949,15 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
       }
 #endif
       // A sleeping tunnel is not asked; an exit while asleep shows at the first check after wake.
-      if !backendLock.withLock({ sleeping }), !(await xray.isRunning()) {
-        guard !Task.isCancelled, lifecycle.isActive(generation) else { return }
-        // The generation fails first, then its core is stopped, as one whose TUN failed still serves its
-        // proxies; routes and packet ownership are retained until recovery or explicit stop.
-        switch await ProviderCoreLoss.protect(core: xray, lifecycle: lifecycle, generation: generation) {
-        case .protected:
+      if !backendLock.withLock({ sleeping }) {
+        // The generation fails first, then its core is stopped when it explicitly reported stopped, as one
+        // whose TUN failed still serves its proxies; routes and packet ownership are retained until recovery
+        // or explicit stop.
+        let keepMonitoring = await ProviderCoreLoss.checkPass(
+          core: xray,
+          lifecycle: lifecycle,
+          generation: generation
+        ) {
           ProviderBoundaryEvidence.failure(
             .libXrayState,
             code: .libXrayNotRunning,
@@ -968,14 +971,8 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
 #if DEBUG
           debugFaults.finish("coreExited", generation: generation.rawValue)
 #endif
-          return
-        case .keepMonitoring:
-          // A switch owns this generation for now: a committed switch cancels and joins this monitor,
-          // while a pre-commit failure restores `.running` so the next poll claims and stops the core.
-          continue
-        case .done:
-          return
         }
+        if !keepMonitoring { return }
       }
     }
   }

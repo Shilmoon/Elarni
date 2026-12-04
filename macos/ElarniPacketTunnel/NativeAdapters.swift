@@ -540,11 +540,17 @@ final class NativeXrayCore: XrayCore, @unchecked Sendable {
     }
   }
 
-  func isRunning() async -> Bool {
-    guard lock.withLock({ running }) else { return false }
-    return (try? await ProviderLifecycleRuntime.runBlocking {
-      try self.invoke(method: "getXrayState", payload: [:])
-    }) == true
+  func runningState() async -> CoreRunningState {
+    guard lock.withLock({ running }) else { return .stopped }
+    do {
+      let data = try await ProviderLifecycleRuntime.runBlocking {
+        try Self.invokeObject(method: "getXrayState", payload: [:])
+      }
+      guard let active = data["running"] as? Bool else { return .unknown }
+      return active ? .running : .stopped
+    } catch {
+      return .unknown
+    }
   }
 
   func metrics() async -> [String: UInt64] {

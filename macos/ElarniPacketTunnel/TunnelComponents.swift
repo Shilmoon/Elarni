@@ -11,7 +11,7 @@ protocol XrayCore: AnyObject, Sendable {
   ) async throws -> PreparedXray
   func start(_ prepared: PreparedXray, attempt: ProviderBoundaryAttempt) async throws
   func stop() async throws
-  func isRunning() async -> Bool
+  func runningState() async -> CoreRunningState
   func metrics() async -> [String: UInt64]
   // A request through the running core's routing, the way app traffic goes.
   func passesTraffic(url: String, timeout: Int) async -> Bool
@@ -28,11 +28,22 @@ protocol XrayCore: AnyObject, Sendable {
   #endif
 }
 
+enum CoreRunningState: Equatable, Sendable {
+  case running
+  case stopped
+  case unknown
+}
+
+extension XrayCore {
+  func isRunning() async -> Bool { await runningState() == .running }
+}
+
 /// What the provider's monitor does with a core that no longer reports itself running. The running generation
 /// enters the failure state first, in one step, which keeps the routes and the packets until recovery or Stop; a
-/// generation that a switch or Stop has taken over is left alone, as its core is theirs. Then the core is stopped:
-/// one whose TUN stopped reading says it no longer runs while it still serves its proxy listeners and the
-/// connections it has. Stopping one that ended changes nothing, and a stop that fails leaves the failure shown.
+/// generation that a switch or Stop has taken over is left alone, as its core is theirs. Then the core is stopped
+/// when it actually reported itself stopped (not when the state query itself failed): one whose TUN stopped
+/// reading says it no longer runs while it still serves its proxy listeners and the connections it has. Stopping
+/// one that ended changes nothing, and a stop that fails leaves the failure shown.
 /// A switch admitted during the stop begins in the failure, so one that fails before it commits restores the
 /// failure, not "connected" over the stopped core; one that commits waits for the monitor before it stops or starts
 /// a core, so this stop never meets the next core. When a switch won first, `.keepMonitoring` tells the monitor
@@ -46,12 +57,38 @@ enum ProviderCoreLoss {
   }
 
   static func protect(core: XrayCore, lifecycle: ProviderLifecycleCoordinator,
-                      generation: ProviderLifecycleGeneration) async -> Outcome {
+                      generation: ProviderLifecycleGeneration,
+                      stopCore: Bool = true) async -> Outcome {
     if lifecycle.protectFailure(generation) {
-      try? await core.stop()
+      if stopCore { try? await core.stop() }
       return .protected
     }
     return !Task.isCancelled && lifecycle.isActive(generation) ? .keepMonitoring : .done
+  }
+
+  /// One non-sleeping monitor pass for core health. Returns `true` when the monitor loop should keep
+  /// polling, and `false` when it should exit. `onProtected` runs only when this pass claims
+  /// `.protectedFailure` for `generation`. Only an explicit `.stopped` answer stops the core; a
+  /// failed state query (`.unknown`) still enters `.protectedFailure` without tearing down a core
+  /// that may still be serving.
+  static func checkPass(
+    core: XrayCore,
+    lifecycle: ProviderLifecycleCoordinator,
+    generation: ProviderLifecycleGeneration,
+    onProtected: () -> Void
+  ) async -> Bool {
+    let state = await core.runningState()
+    guard state != .running else { return true }
+    guard !Task.isCancelled, lifecycle.isActive(generation) else { return false }
+    switch await protect(core: core, lifecycle: lifecycle, generation: generation, stopCore: state == .stopped) {
+    case .protected:
+      onProtected()
+      return false
+    case .keepMonitoring:
+      return true
+    case .done:
+      return false
+    }
   }
 }
 
