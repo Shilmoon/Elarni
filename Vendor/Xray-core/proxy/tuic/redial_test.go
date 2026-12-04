@@ -499,7 +499,7 @@ func TestAFlowThatGaveUpStartsNoHandshake(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 	started := false
-	err := c.open(ctx, noGateway{}, func(*quic.Client) error { started = true; return nil })
+	err := c.open(ctx, noGateway{}, func(context.Context, *quic.Client) error { started = true; return nil })
 	if !errors.Is(err, context.Canceled) || started {
 		t.Fatalf("a flow that gave up gave %v and started a handshake: %v", err, started)
 	}
@@ -568,4 +568,111 @@ func (h *handshakes) lateResult(p *handshake, err error) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	h.settleLocked(p, err)
+}
+
+// switchableNames fails lookups while fail is set, and returns ip otherwise.
+type switchableNames struct {
+	fail  atomic.Bool
+	ip    net.IP
+	asked atomic.Int32
+}
+
+func (*switchableNames) Type() interface{} { return dns.ClientType() }
+func (*switchableNames) Start() error      { return nil }
+func (*switchableNames) Close() error      { return nil }
+func (n *switchableNames) LookupIP(string, dns.IPOption) ([]net.IP, uint32, error) {
+	n.asked.Add(1)
+	if n.fail.Load() {
+		return nil, 0, errors.New("no such name")
+	}
+	return []net.IP{n.ip}, 60, nil
+}
+
+// A path change can retire an upstream whose UDP socket is open while its QUIC handshake is
+// still pending; its watch can report Offline so fallback returns it even though sing-quic's
+// offer must still wait for that handshake. If the new upstream's first attempt failed at once,
+// a flow during its step must bound the retired DialConn/ListenPacket call by the step so it
+// starts the retry when the step ends.
+func TestStepEndInterruptsRetiredPendingHandshakeOffer(t *testing.T) {
+	for _, kind := range []string{"tcp", "udp"} {
+		t.Run(kind, func(t *testing.T) {
+			defer func(d time.Duration) { handshakeTimeout = d }(handshakeTimeout)
+			handshakeTimeout = 2 * time.Second
+			t.Cleanup(internet.SetRedialSteps(150 * time.Millisecond))
+
+			r := newRelay(t, startService(t, echo{}))
+			offline(t, r)
+			c := tuicClient(t, r)
+
+			pendingCtx, cancelPending := context.WithCancel(context.Background())
+			pendingDone := make(chan struct{})
+			go func() {
+				defer close(pendingDone)
+				conn, err := c.dialTCP(pendingCtx, noGateway{}, xnet.TCPDestination(xnet.LocalHostIP, 80))
+				if err == nil {
+					conn.Close()
+				}
+			}()
+			t.Cleanup(func() {
+				cancelPending()
+				c.Close()
+				<-pendingDone
+			})
+
+			var old *upstream
+			for deadline := time.Now().Add(time.Second); ; time.Sleep(5 * time.Millisecond) {
+				if u := c.currentUpstream(); u != nil && len(u.sockets.open()) > 0 {
+					old = u
+					break
+				}
+				if time.Now().After(deadline) {
+					t.Fatal("the initial upstream did not open its UDP socket")
+				}
+			}
+
+			// Retire old while its handshake is still pending; its watch marks it Offline.
+			signalMove(t, c)
+			for deadline := time.Now().Add(time.Second); !old.any((*internet.CarrierWatch).Offline); time.Sleep(5 * time.Millisecond) {
+				if time.Now().After(deadline) {
+					t.Fatal("the retired upstream did not report Offline")
+				}
+			}
+
+			// Point new upstreams at a domain whose first lookup fails immediately, then recovers.
+			log := newHandshakeLog(t, startService(t, echo{}))
+			names := &switchableNames{ip: net.IPv4(127, 0, 0, 1)}
+			names.fail.Store(true)
+			c.config.Address = xnet.NewIPOrDomain(xnet.DomainAddress("redial-recover.test"))
+			c.config.Port = uint32(log.LocalAddr().(*net.UDPAddr).Port)
+			c.stream.SocketSettings = &internet.SocketConfig{DomainStrategy: internet.DomainStrategy_FORCE_IP}
+			base := internet.ContextWithSystemDialerFeatures(context.Background(), func() (dns.Client, outbound.Manager) { return names, nil })
+
+			if err := nameFlowWithin(c, base, 50*time.Millisecond); err == nil {
+				t.Fatal("connected while lookup failed and the retired handshake was pending")
+			}
+
+			names.fail.Store(false) // the new path can now resolve and reach log
+			ctx, cancel := context.WithTimeout(base, 500*time.Millisecond)
+			defer cancel()
+			if kind == "tcp" {
+				conn, err := c.dialTCP(ctx, noGateway{}, xnet.TCPDestination(xnet.LocalHostIP, 80))
+				if err != nil {
+					t.Fatalf("TCP flow during the step did not fall through to the fresh upstream: %v", err)
+				}
+				defer conn.Close()
+				if err := echoes(conn); err != nil {
+					t.Fatalf("fresh TCP flow broke: %v", err)
+				}
+			} else {
+				conn, err := c.listenUDP(ctx, noGateway{})
+				if err != nil {
+					t.Fatalf("UDP flow during the step did not fall through to the fresh upstream: %v", err)
+				}
+				conn.Close()
+			}
+			if n := len(log.handshakes()); n != 1 {
+				t.Errorf("%d handshakes on the fresh upstream, want 1", n)
+			}
+		})
+	}
 }

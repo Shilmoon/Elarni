@@ -197,7 +197,7 @@ func (u *upstream) any(ok func(*internet.CarrierWatch) bool) bool {
 
 // dialTCP opens a TCP flow on the connection new flows take (see open).
 func (c *Client) dialTCP(ctx context.Context, dialer internet.Dialer, target xnet.Destination) (conn net.Conn, err error) {
-	err = c.open(ctx, dialer, func(client *quic.Client) (err error) {
+	err = c.open(ctx, dialer, func(ctx context.Context, client *quic.Client) (err error) {
 		conn, err = client.DialConn(ctx, M.ParseSocksaddr(target.NetAddr()))
 		return err
 	})
@@ -206,7 +206,7 @@ func (c *Client) dialTCP(ctx context.Context, dialer internet.Dialer, target xne
 
 // listenUDP opens a UDP flow on the connection new flows take (see open).
 func (c *Client) listenUDP(ctx context.Context, dialer internet.Dialer) (conn net.PacketConn, err error) {
-	err = c.open(ctx, dialer, func(client *quic.Client) (err error) {
+	err = c.open(ctx, dialer, func(ctx context.Context, client *quic.Client) (err error) {
 		conn, err = client.ListenPacket(ctx)
 		return err
 	})
@@ -219,7 +219,7 @@ func (c *Client) listenUDP(ctx context.Context, dialer internet.Dialer) (conn ne
 // but no longer than the step, else waits within its own deadline. The flows still waiting when
 // the step ends share sing-quic's one dial, whose handshake gets its whole timeout from then, and
 // each gets that handshake's result (see handshakes); a flow that gave up starts none.
-func (c *Client) open(ctx context.Context, dialer internet.Dialer, flow func(*quic.Client) error) error {
+func (c *Client) open(ctx context.Context, dialer internet.Dialer, flow func(context.Context, *quic.Client) error) error {
 	u, err := c.initialize(ctx, dialer)
 	if err != nil {
 		return err
@@ -227,10 +227,11 @@ func (c *Client) open(ctx context.Context, dialer internet.Dialer, flow func(*qu
 	if over, running := u.handshakes.Step(); running {
 		asking, stop := internet.ContextUntil(ctx, over)
 		retired := c.fallback(asking)
-		stop()
-		if retired != nil && flow(retired.Client) == nil {
+		if retired != nil && flow(asking, retired.Client) == nil {
+			stop()
 			return nil
 		}
+		stop()
 		select {
 		case <-over:
 		case <-ctx.Done():
@@ -246,13 +247,13 @@ func (c *Client) open(ctx context.Context, dialer internet.Dialer, flow func(*qu
 	if err := ctx.Err(); err != nil { // sing-quic would start a handshake that outlives the flow
 		return err
 	}
-	if err = flow(u.Client); err == nil {
+	if err = flow(ctx, u.Client); err == nil {
 		return nil
 	}
 	if goerrors.Is(err, errRedialWait) { // the handshake the flow came for failed meanwhile
 		err = u.handshakes.latest()
 	}
-	if retired := c.fallback(ctx); retired == nil || flow(retired.Client) != nil {
+	if retired := c.fallback(ctx); retired == nil || flow(ctx, retired.Client) != nil {
 		return err
 	}
 	return nil

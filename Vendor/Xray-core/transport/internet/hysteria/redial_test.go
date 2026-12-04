@@ -2,8 +2,10 @@ package hysteria
 
 import (
 	"context"
+	gotls "crypto/tls"
 	"encoding/binary"
 	"errors"
+	"io"
 	"net"
 	"slices"
 	"strings"
@@ -12,7 +14,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/apernet/quic-go"
+	"github.com/apernet/quic-go/quicvarint"
 	xnet "github.com/xtls/xray-core/common/net"
+	"github.com/xtls/xray-core/common/protocol/tls/cert"
 	"github.com/xtls/xray-core/features/dns"
 	"github.com/xtls/xray-core/features/outbound"
 	"github.com/xtls/xray-core/transport/internet"
@@ -497,5 +502,160 @@ func TestAFlowThatGaveUpStartsNoDial(t *testing.T) {
 	c.unlock()
 	if d != nil {
 		t.Fatal("a flow that gave up started a dial")
+	}
+}
+
+// Teardown resets the step so waiting flows leave at once, even while closing a retired
+// connection waits for a blocked send to drain. Holding the client lock across CloseWithError
+// trapped the awakened waiter on the lock past its own deadline.
+func TestTeardownWithBlockedSendsDoesNotBlockWaitingFlow(t *testing.T) {
+	defer func(d time.Duration) { dialTimeout = d }(dialTimeout)
+	dialTimeout = 100 * time.Millisecond
+	t.Cleanup(internet.SetRedialSteps(5 * time.Second))
+	r := newRelay(t, echoServer(t).Addr())
+	c := failingDialsClient(t, r)
+	release := r.holdSends(t)
+	r.cut.Store(true)
+	old := retired(t, c)
+	old.Ping() // queue a write that blocks in gapSocket.WriteTo so CloseWithError waits on it
+	first, cancel := context.WithTimeout(context.Background(), 150*time.Millisecond)
+	defer cancel()
+	if stream, err := c.tcp(first); err == nil { // its dial fails and starts the step
+		stream.Close()
+		t.Fatal("dialed a server that never answers")
+	}
+	waiting := make(chan error, 1)
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 150*time.Millisecond)
+		defer cancel()
+		stream, err := c.tcp(ctx)
+		if err == nil {
+			stream.Close()
+		}
+		waiting <- err
+	}()
+	for deadline := time.Now().Add(time.Second); ; time.Sleep(5 * time.Millisecond) {
+		c.lock <- struct{}{}
+		ready := c.dialing != nil && c.dialing.waiters == 1
+		c.unlock()
+		if ready {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("the flow did not register as a waiter for the step")
+		}
+	}
+	cleanDone := make(chan struct{})
+	go func() {
+		c.clean(true)
+		close(cleanDone)
+	}()
+	select {
+	case err := <-waiting:
+		if err == nil {
+			t.Fatal("a waiting flow succeeded after teardown")
+		}
+	case <-time.After(400 * time.Millisecond):
+		release()
+		<-cleanDone
+		t.Fatal("a waiting flow stayed blocked on the client lock while teardown closed a stalled connection")
+	}
+	release()
+	<-cleanDone
+}
+
+// limitedEchoServer is echoServer capped at maxStreams concurrent bidirectional streams.
+func limitedEchoServer(t *testing.T, maxStreams int64) *quic.Listener {
+	certificate, _ := cert.MustGenerate(nil, cert.DNSNames("localhost"))
+	certPEM, keyPEM := certificate.ToPEM()
+	pair, err := gotls.X509KeyPair(certPEM, keyPEM)
+	if err != nil {
+		t.Fatal(err)
+	}
+	listener, err := quic.ListenAddr("127.0.0.1:0", &gotls.Config{Certificates: []gotls.Certificate{pair}, NextProtos: []string{"h3"}}, &quic.Config{MaxIncomingStreams: maxStreams})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { listener.Close() })
+	go func() {
+		for {
+			conn, err := listener.Accept(context.Background())
+			if err != nil {
+				return
+			}
+			go func() {
+				for {
+					stream, err := conn.AcceptStream(context.Background())
+					if err != nil {
+						return
+					}
+					go func() {
+						if _, err := quicvarint.Read(quicvarint.NewReader(stream)); err == nil {
+							io.Copy(stream, stream)
+						}
+						stream.Close()
+					}()
+				}
+			}()
+		}
+	}()
+	return listener
+}
+
+// A retired connection can answer its PING while all of its bidirectional stream credit is in
+// use. Returning it before OpenStreamSync unregistered the waiters, so they stalled on the old
+// connection past the end of the step with nobody left to start the fresh dial.
+func TestFullRetiredConnectionDoesNotTrapWaitersPastTheStep(t *testing.T) {
+	defer func(d time.Duration) { dialTimeout = d }(dialTimeout)
+	dialTimeout = 100 * time.Millisecond
+	t.Cleanup(internet.SetRedialSteps(150 * time.Millisecond))
+	r := newRelay(t, limitedEchoServer(t, 1).Addr())
+	c := pooledClient(t, r)
+	held, err := c.tcp(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer held.Close()
+	if err := echoes(held); err != nil {
+		t.Fatal(err)
+	}
+	log := newDialLog(t, redialServer(t))
+	redirect(c, log.dest(), nil)
+	old := retired(t, c)
+	for deadline := time.Now().Add(2 * time.Second); !old.watch.Proven(); time.Sleep(10 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatal("the retired connection did not answer its probe")
+		}
+	}
+	log.cut.Store(true)
+	first, cancel := context.WithTimeout(context.Background(), 150*time.Millisecond)
+	defer cancel()
+	if stream, err := c.tcp(first); err == nil { // its dial fails and starts the step
+		stream.Close()
+		t.Fatal("opened a stream with the fresh server unreachable and the old one full")
+	}
+	log.cut.Store(false) // the fresh server is back; held keeps the old connection full
+	results := make(chan error, 2)
+	for range 2 {
+		go func() {
+			ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
+			defer cancel()
+			stream, err := c.tcp(ctx)
+			if err == nil {
+				stream.Close()
+			}
+			results <- err
+		}()
+	}
+	for range 2 {
+		if err := <-results; err != nil {
+			t.Fatalf("a flow during the wait did not join the fresh dial after the step: %v", err)
+		}
+	}
+	if n := old.streams.Load(); n != 1 {
+		t.Errorf("the old connection has %d streams, want only the held one", n)
+	}
+	if n := len(log.dials()); n != 2 {
+		t.Errorf("%d dials, want the failed one and one shared retry after the step", n)
 	}
 }
