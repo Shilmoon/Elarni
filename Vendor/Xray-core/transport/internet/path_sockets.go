@@ -281,6 +281,9 @@ var probeSource = func(s *pathSocket) (*stdnet.UDPAddr, error) {
 	return conn.LocalAddr().(*stdnet.UDPAddr), nil
 }
 
+// IsNoRoute reports an error indicating the host has no route to the destination.
+func IsNoRoute(err error) bool { return isNoRoute(err) }
+
 // sameSource reports whether a probe's source is the socket's.
 func sameSource(probe *stdnet.UDPAddr, local *stdnet.TCPAddr) bool {
 	return probe != nil && probe.IP.Equal(local.IP) && addressKey(probe.IP, probe.Zone) == addressKey(local.IP, local.Zone)

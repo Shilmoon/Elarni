@@ -4,6 +4,8 @@ package tuic
 import (
 	"context"
 	"crypto/tls"
+	"crypto/x509"
+	goerrors "errors"
 	"io"
 	"net"
 	"net/http"
@@ -66,6 +68,8 @@ var probeBound = 5 * time.Second
 
 // handshakeTimeout bounds the QUIC handshake, over all addresses of a server name together.
 var handshakeTimeout = 10 * time.Second
+
+var errRetired = goerrors.New("TUIC connection retired")
 
 func NewClient(ctx context.Context, config *ClientConfig) (*Client, error) {
 	if config.Address == nil || config.Port == 0 || config.Port > 65535 || len(config.Uuid) != 16 || config.Heartbeat <= 0 {
@@ -187,6 +191,56 @@ func (u *upstream) any(ok func(*internet.CarrierWatch) bool) bool {
 	return false
 }
 
+// liveAnswered reports whether u has an open QUIC connection proven alive since the move.
+func (u *upstream) liveAnswered() bool {
+	for _, socket := range u.sockets.open() {
+		if !socket.watch.Proven() {
+			continue
+		}
+		if conn := socket.quic.Load(); conn != nil && conn.Context().Err() == nil {
+			return true
+		}
+	}
+	return false
+}
+
+// canFallback reports whether a fresh dial failed because the new path could not reach the server,
+// rather than because the server rejected TLS/auth or the caller gave up.
+func canFallback(ctx context.Context, err error) bool {
+	if err == nil || ctx.Err() != nil {
+		return false
+	}
+	var te *quicgo.TransportError
+	if goerrors.As(err, &te) && (te.Remote || te.ErrorCode.IsCryptoError()) {
+		return false
+	}
+	var ae *quicgo.ApplicationError
+	if goerrors.As(err, &ae) {
+		return false
+	}
+	var alert tls.AlertError
+	if goerrors.As(err, &alert) {
+		return false
+	}
+	var certInvalid x509.CertificateInvalidError
+	var unknownAuth x509.UnknownAuthorityError
+	var hostErr x509.HostnameError
+	if goerrors.As(err, &certInvalid) || goerrors.As(err, &unknownAuth) || goerrors.As(err, &hostErr) {
+		return false
+	}
+	if internet.IsNoRoute(err) {
+		return true
+	}
+	var dnsErr *net.DNSError
+	if goerrors.As(err, &dnsErr) {
+		return true
+	}
+	if goerrors.Is(err, context.DeadlineExceeded) {
+		return true
+	}
+	var ne net.Error
+	return goerrors.As(err, &ne) && ne.Timeout()
+}
 // dialTCP opens a TCP flow on the connection new flows take (see open).
 func (c *Client) dialTCP(ctx context.Context, dialer internet.Dialer, target xnet.Destination) (conn net.Conn, err error) {
 	err = c.open(ctx, dialer, func(client *quic.Client) (err error) {
@@ -205,15 +259,29 @@ func (c *Client) listenUDP(ctx context.Context, dialer internet.Dialer) (conn ne
 	return conn, err
 }
 
-// open runs flow on the connection new flows take. While that one cannot dial, it runs it on a
-// retired connection (see fallback).
+// open runs flow on the connection new flows take. When a fresh dial fails because the new path
+// cannot reach the server, it falls back to a retired connection (see fallback). Retired dialers
+// refuse new sockets so a closing retired connection cannot open an unwatched one.
 func (c *Client) open(ctx context.Context, dialer internet.Dialer, flow func(*quic.Client) error) error {
 	client, err := c.initialize(ctx, dialer)
 	if err != nil {
 		return err
 	}
-	if err = flow(client); err == nil {
+	err = flow(client)
+	if err == nil {
 		return nil
+	}
+	if goerrors.Is(err, errRetired) {
+		client, err = c.initialize(ctx, dialer)
+		if err != nil {
+			return err
+		}
+		if err = flow(client); err == nil {
+			return nil
+		}
+	}
+	if !canFallback(ctx, err) {
+		return err
 	}
 	if retired := c.fallback(ctx); retired == nil || flow(retired.Client) != nil {
 		return err
@@ -385,8 +453,6 @@ type socketDialer struct {
 	sockets map[*ownedSocket]struct{}
 }
 
-var errRetired = errors.New("TUIC connection retired after a network change")
-
 // retire makes the dialer refuse new sockets.
 func (d *socketDialer) retire() {
 	d.mu.Lock()
@@ -460,13 +526,13 @@ func (d *socketDialer) dial(ctx context.Context, destination xnet.Destination) (
 	owned.done = func() { done(); d.mu.Lock(); delete(d.sockets, owned); d.mu.Unlock() }
 	d.mu.Lock()
 	if d.closed || d.retired {
-		retired := d.retired && !d.closed
+		err := os.ErrClosed
+		if !d.closed {
+			err = errRetired
+		}
 		d.mu.Unlock()
 		owned.Close()
-		if retired {
-			return nil, errRetired
-		}
-		return nil, os.ErrClosed
+		return nil, err
 	}
 	d.sockets[owned] = struct{}{}
 	d.mu.Unlock()

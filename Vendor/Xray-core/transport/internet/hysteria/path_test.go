@@ -266,10 +266,15 @@ func TestPathChangeClosesAConnectionThatStoppedAnswering(t *testing.T) {
 // connection, whose socket follows the route, went on once the network was back.
 func TestNewStreamsUseTheRetiredConnectionWhileAFreshDialFails(t *testing.T) {
 	defer func(d time.Duration) { dialTimeout = d }(dialTimeout)
-	dialTimeout = 300 * time.Millisecond
+	dialTimeout = 150 * time.Millisecond
 	failingDials := func(r *relay) *client { return failingDialsClient(t, r) }
 	c := failingDials(newRelay(t, echoServer(t).Addr()))
 	old := retired(t, c)
+	for deadline := time.Now().Add(2*probeBound + time.Second); !old.watch.Proven(); time.Sleep(10 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatal("retired connection did not answer after the move")
+		}
+	}
 	stream, err := c.tcp(context.Background())
 	if err != nil {
 		t.Fatalf("a new stream failed while the old connection still answered: %v", err)
@@ -298,6 +303,52 @@ func TestNewStreamsUseTheRetiredConnectionWhileAFreshDialFails(t *testing.T) {
 	}
 	if elapsed := time.Since(started); elapsed > dialTimeout+time.Second {
 		t.Errorf("a new stream took %v to fail, dial bound %v", elapsed, dialTimeout)
+	}
+}
+
+// A dead retired connection must not take fallback streams before its check closes it, and a
+// server-side TLS/auth rejection on a fresh dial must not silently ride the retired connection.
+func TestFallbackRefusesUnprovenOrAuthRejectedDials(t *testing.T) {
+	defer func(d time.Duration) { dialTimeout = d }(dialTimeout)
+	dialTimeout = 150 * time.Millisecond
+
+	silent, err := net.ListenPacket("udp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer silent.Close()
+
+	// Case 1: old connection's path died and check is still running (unanswered).
+	r := newRelay(t, echoServer(t).Addr())
+	c := pooledClient(t, r)
+	c.dest, c.config, c.tlsConfig = xnet.DestinationFromAddr(silent.LocalAddr()), &Config{}, &gotls.Config{InsecureSkipVerify: true}
+	r.cut.Store(true)
+	old := retired(t, c)
+	started := time.Now()
+	if late, err := c.tcp(context.Background()); err == nil {
+		late.Close()
+		t.Fatal("a new stream fell back to an unproven dead retired connection")
+	}
+	if elapsed := time.Since(started); elapsed > dialTimeout+time.Second {
+		t.Fatalf("stream waited %v instead of failing right after dialTimeout (%v)", elapsed, dialTimeout)
+	}
+	old.close()
+
+	// Case 2: old connection answered, but fresh dial fails TLS verification against the server.
+	r2 := newRelay(t, echoServer(t).Addr())
+	c2 := pooledClient(t, r2)
+	c2.dest = xnet.DestinationFromAddr(r2.LocalAddr())
+	c2.config = &Config{}
+	c2.tlsConfig = &gotls.Config{ServerName: "localhost", NextProtos: []string{"h3"}}
+	old2 := retired(t, c2)
+	for deadline := time.Now().Add(2*probeBound + time.Second); !old2.watch.Proven(); time.Sleep(10 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatal("healthy retired connection did not answer")
+		}
+	}
+	if bad, err := c2.tcp(context.Background()); err == nil {
+		bad.Close()
+		t.Fatal("a server TLS verification failure silently fell back to the retired connection")
 	}
 }
 
