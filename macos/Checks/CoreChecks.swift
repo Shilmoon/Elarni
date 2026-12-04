@@ -569,10 +569,113 @@ struct CoreChecks {
       try expect(cancellations.admit(active), "fresh switch rejected")
       try expect(!cancellations.admit(UUID()), "parallel switch admitted")
       try expect(cancellations.cancel(active) && cancellations.isCancelled(active), "active cancellation lost")
+      // Duplicate admit of the currently active cancelled switch must NOT clear its cancellation flag.
+      try expect(!cancellations.admit(active) && cancellations.isCancelled(active),
+                 "duplicate admit cleared active cancellation flag")
       cancellations.finish(active)
       try expect(!cancellations.admit(active), "duplicate revived finished cancellation")
-      for _ in 0..<62 { _ = cancellations.cancel(UUID()) }
+      // >64 pre-admission cancels whose arriving switches are rejected must move into the finished FIFO
+      // and never saturate `cancelled`.
+      for _ in 0..<70 {
+        let preCancelled = UUID()
+        try expect(!cancellations.cancel(preCancelled), "pre-admission cancel became active")
+        try expect(!cancellations.admit(preCancelled), "pre-cancelled switch admitted")
+        try expect(!cancellations.admit(preCancelled), "replayed pre-cancelled switch admitted")
+        try expect(!cancellations.cancel(preCancelled), "late cancel on rejected pre-cancelled switch became active")
+      }
+      try expect(!cancellations.saturated, "matched pre-admission cancels saturated cache")
+      // >64 cancelled-while-active switches in one session must never saturate `cancelled`.
+      for _ in 0..<70 {
+        let cancelledWhileActive = UUID()
+        try expect(cancellations.admit(cancelledWhileActive), "cancelled-while-active switch rejected before 64th")
+        try expect(cancellations.cancel(cancelledWhileActive) && cancellations.isCancelled(cancelledWhileActive),
+                   "active switch cancel failed")
+        cancellations.finish(cancelledWhileActive)
+        try expect(!cancellations.admit(cancelledWhileActive), "finished cancelled switch revived")
+      }
+      try expect(!cancellations.saturated, "cancelled-while-active switches saturated cache")
+      // 64 truly unmatched pre-admission cancels (switches never arrive) reach the 64-slot saturation bound.
+      for _ in 0..<64 { _ = cancellations.cancel(UUID()) }
       try expect(cancellations.saturated && !cancellations.admit(UUID()), "saturated cancellation cache forgot identity")
+      let epochBefore = cancellations.currentEpoch
+      cancellations.reset()
+      try expect(cancellations.currentEpoch != epochBefore && !cancellations.saturated, "reset did not clear saturation")
+      // Late cancels for already-finished switches must not saturate the cancellation cache.
+      for _ in 0..<80 {
+        let completed = UUID()
+        try expect(cancellations.admit(completed), "completed switch rejected before saturation")
+        cancellations.finish(completed)
+        try expect(!cancellations.cancel(completed), "late cancel on finished switch claimed active")
+      }
+      try expect(!cancellations.saturated && cancellations.admit(UUID()), "finished-switch cancels saturated cache")
+    }
+
+    try check("path restart yield identity resets per restart on the same lifecycle generation") {
+      let generation = ProviderLifecycleGeneration(rawValue: 1)
+      var restarts = ProviderPathRestartState()
+      var tracker = ProviderPathTracker()
+      tracker.pathChanged(signature: "wifi:1", satisfied: true, running: true)
+      tracker.noteCore(tracker.token())
+      tracker.pathChanged(signature: "cell:2", satisfied: true, running: true)
+
+      let firstID = restarts.begin(generation)
+      try expect(restarts.yield() == generation, "first path restart did not yield to user switch")
+      try expect(restarts.yield() == nil, "same path restart yielded twice")
+      try expect(restarts.finish(firstID), "first path restart forgot yield status")
+      try expect(tracker.delayAfterRefresh(code: "cancelled", stalled: false, yielded: true) == nil,
+                 "yielded restart scheduled duplicate retry")
+
+      // A later path restart on the same session generation must be fresh: both yieldable
+      // and able to retry when cancelled without yielding.
+      let secondID = restarts.begin(generation)
+      try expect(secondID != firstID, "path restart ID did not advance")
+      let secondYielded = restarts.finish(secondID)
+      try expect(!secondYielded, "later path restart inherited stale yielded flag")
+      try expect(tracker.delayAfterRefresh(code: "cancelled", stalled: false, yielded: secondYielded) != nil,
+                 "non-yielded cancelled path restart silently halted retries")
+
+      // Overlapping path restart B starting before yielded restart A finishes must not erase A's yield.
+      let overlapA = restarts.begin(generation)
+      try expect(restarts.yield() == generation, "overlap restart A did not yield")
+      let overlapB = restarts.begin(generation)
+      try expect(restarts.finish(overlapA), "beginning overlap B erased A's pending yield")
+      try expect(restarts.active?.id == overlapB, "finishing A cleared active overlap B")
+      try expect(!restarts.finish(overlapB), "non-yielded overlap B inherited A's yield")
+
+      let thirdID = restarts.begin(generation)
+      try expect(restarts.yield() == generation, "later path restart on same generation could not yield")
+      restarts.reset()
+      try expect(!restarts.finish(thirdID) && restarts.active == nil, "reset did not clear path restart state")
+    }
+
+    try check("runtime live-switch comparison, adopts, and effective plan ignore UI-only monitoringEnabled") {
+      var modified = TunnelRuntimeSettings.defaults
+      modified.monitoringEnabled = true
+      try expect(TunnelRuntimeSettings.defaults.matchesForLiveSwitch(modified),
+                 "monitoringEnabled toggle forced non-live restart")
+      let changed = try plan(settings: ["muxEnabled": true]).runtimeSettings
+      try expect(!TunnelRuntimeSettings.defaults.matchesForLiveSwitch(changed),
+                 "real runtime setting change passed live-switch match")
+
+      let encoder = JSONEncoder()
+      encoder.outputFormatting = [.sortedKeys]
+      let running = try plan(["outboundFormat": "xrayProfile", "secretRef": "fixture.a",
+        "failover": ["servers": ["fixture.b"], "targets": ["https://probe.invalid/"]]],
+        settings: ["monitoringEnabled": false])
+      let sameWithMonitoring = try plan(["outboundFormat": "xrayProfile", "secretRef": "fixture.a",
+        "failover": ["servers": ["fixture.b"], "targets": ["https://probe.invalid/"]]],
+        settings: ["monitoringEnabled": true])
+      let backupWithMonitoring = try plan(["outboundFormat": "xrayProfile", "secretRef": "fixture.b",
+        "failover": ["servers": ["fixture.a"], "targets": ["https://probe.invalid/"]]],
+        settings: ["monitoringEnabled": true])
+      try expect(backupWithMonitoring.adopts(running), "adopts refused plan differing only in monitoringEnabled")
+      try expect(TunnelPlan.sameEffectivePlan(try encoder.encode(running), try encoder.encode(sameWithMonitoring)),
+                 "sameEffectivePlan treated monitoringEnabled toggle as a plan change")
+      let realDiff = try plan(["outboundFormat": "xrayProfile", "secretRef": "fixture.a",
+        "failover": ["servers": ["fixture.b"], "targets": ["https://probe.invalid/"]]],
+        settings: ["muxEnabled": true])
+      try expect(!TunnelPlan.sameEffectivePlan(try encoder.encode(running), try encoder.encode(realDiff)),
+                 "sameEffectivePlan ignored real runtime change")
     }
 
     try check("runtime rejects stale reservations and late callbacks") {

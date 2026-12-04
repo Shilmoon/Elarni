@@ -26,23 +26,25 @@ private struct CompiledEndpoint: Sendable {
   /// The names only servers that stand in for the plan's own are reached by: the tunnel starts without
   /// one of them, as a closed outbound.
   var standInHosts: Set<String> {
-    guard let failover, let named = (try? JSONSerialization.jsonObject(with: failover) as? [String: Any])?["members"] as? [[String: Any]],
-          let data = config.data(using: .utf8),
-          let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-          let outbounds = object["outbounds"] as? [[String: Any]]
-    else { return [] }
-    var standIns = Set(named.dropFirst().compactMap { $0["tag"] as? String })
-    for set in (object["elarniRuleSets"] as? [String: Any])?["sets"] as? [[String: Any]] ?? [] {
-      standIns.formUnion(set["members"] as? [String] ?? [])
+    autoreleasepool {
+      guard let failover, let named = (try? JSONSerialization.jsonObject(with: failover) as? [String: Any])?["members"] as? [[String: Any]],
+            let data = config.data(using: .utf8),
+            let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+            let outbounds = object["outbounds"] as? [[String: Any]]
+      else { return [] }
+      var standIns = Set(named.dropFirst().compactMap { $0["tag"] as? String })
+      for set in (object["elarniRuleSets"] as? [String: Any])?["sets"] as? [[String: Any]] ?? [] {
+        standIns.formUnion(set["members"] as? [String] ?? [])
+      }
+      var hosts: Set<String> = [], needed: Set<String> = []
+      for endpoint in endpoints where endpoint.physical {
+        // "/outbounds/<index>/…"
+        let index = endpoint.addressPath.split(separator: "/").dropFirst().first.flatMap { Int($0) }
+        let tag = index.flatMap { outbounds.indices.contains($0) ? outbounds[$0]["tag"] as? String : nil }
+        if let tag, standIns.contains(tag) { hosts.insert(endpoint.host) } else { needed.insert(endpoint.host) }
+      }
+      return hosts.subtracting(needed)
     }
-    var hosts: Set<String> = [], needed: Set<String> = []
-    for endpoint in endpoints where endpoint.physical {
-      // "/outbounds/<index>/…"
-      let index = endpoint.addressPath.split(separator: "/").dropFirst().first.flatMap { Int($0) }
-      let tag = index.flatMap { outbounds.indices.contains($0) ? outbounds[$0]["tag"] as? String : nil }
-      if let tag, standIns.contains(tag) { hosts.insert(endpoint.host) } else { needed.insert(endpoint.host) }
-    }
-    return hosts.subtracting(needed)
   }
 
   /// The outbound an endpoint's address is in ("/outbounds/<index>/…"), by the endpoint's address path.
@@ -80,78 +82,82 @@ private struct CompiledEndpoint: Sendable {
   /// "elarniFailoverHosts"), for the names the tunnel's hosts do not give.
   func lookups(plan: TunnelPlan, mappings: (_ section: String, _ hosts: [String]) throws -> [String: Any])
     throws -> (mappings: [String: [String: Any]], preferences: [String: String], failed: Set<String>) {
-    guard let data = config.data(using: .utf8), let object = try JSONSerialization.jsonObject(with: data) as? [String: Any]
-    else { throw NativeAdapterError.invalidResponse }
-    let tags = outboundTags(object)
-    let sets = (object["elarniRuleSets"] as? [String: Any])?["sets"] as? [[String: Any]] ?? []
-    let backups = object["elarniFailoverHosts"] as? [String: Any] ?? [:]
-    var optionalTags = Set<String>()
-    if let failover,
-       let named = (try? JSONSerialization.jsonObject(with: failover) as? [String: Any])?["members"] as? [[String: Any]] {
-      optionalTags.formUnion(named.dropFirst().compactMap { $0["tag"] as? String })
-    }
-    for set in sets {
-      optionalTags.formUnion(set["members"] as? [String] ?? [])
-    }
-    var sections: [String: [NativeProfileEndpoint]] = [:]
-    for endpoint in endpoints where endpoint.physical {
-      let tag = tags[endpoint.addressPath]
-      let own = sets.last { set in
-        guard let tag else { return false }
-        return (set["members"] as? [String] ?? []).contains(tag)
+    try autoreleasepool {
+      guard let data = config.data(using: .utf8), let object = try JSONSerialization.jsonObject(with: data) as? [String: Any]
+      else { throw NativeAdapterError.invalidResponse }
+      let tags = outboundTags(object)
+      let sets = (object["elarniRuleSets"] as? [String: Any])?["sets"] as? [[String: Any]] ?? []
+      let backups = object["elarniFailoverHosts"] as? [String: Any] ?? [:]
+      var optionalTags = Set<String>()
+      if let failover,
+         let named = (try? JSONSerialization.jsonObject(with: failover) as? [String: Any])?["members"] as? [[String: Any]] {
+        optionalTags.formUnion(named.dropFirst().compactMap { $0["tag"] as? String })
       }
-      var dns = own?["dns"] ?? object["dns"] ?? NSNull()
-      if own == nil, let tag, let hosts = backups[tag] as? [String: Any] { dns = Self.joined(dns, backup: hosts) }
-      let section = try JSONSerialization.data(withJSONObject: ["dns": dns], options: [.sortedKeys])
-      sections[String(decoding: section, as: UTF8.self), default: []].append(endpoint)
-    }
-    var found: [String: [String: Any]] = [:]
-    var failed: Set<String> = []
-    for (section, its) in sections {
-      let allOptional = its.allSatisfy { endpoint in
-        guard let tag = tags[endpoint.addressPath] else { return false }
-        return optionalTags.contains(tag)
+      for set in sets {
+        optionalTags.formUnion(set["members"] as? [String] ?? [])
       }
-      do {
-        let answered = try mappings(section, Set(its.map(\.host)).sorted())
-        for endpoint in its { if let mapping = answered[endpoint.host] as? [String: Any] { found[endpoint.addressPath] = mapping } }
-      } catch {
-        if !allOptional { throw error }
-        for endpoint in its { failed.insert(endpoint.addressPath) }
+      var sections: [String: [NativeProfileEndpoint]] = [:]
+      for endpoint in endpoints where endpoint.physical {
+        let tag = tags[endpoint.addressPath]
+        let own = sets.last { set in
+          guard let tag else { return false }
+          return (set["members"] as? [String] ?? []).contains(tag)
+        }
+        var dns = own?["dns"] ?? object["dns"] ?? NSNull()
+        if own == nil, let tag, let hosts = backups[tag] as? [String: Any] { dns = Self.joined(dns, backup: hosts) }
+        let section = try JSONSerialization.data(withJSONObject: ["dns": dns], options: [.sortedKeys])
+        sections[String(decoding: section, as: UTF8.self), default: []].append(endpoint)
       }
-    }
-    // A backup's place among the candidates the compiler was given names its rules in the plan.
-    var preferences: [String: String] = [:]
-    if let members = plan.failover?.members, let servers = plan.failover?.servers, let failover,
-       let named = (try? JSONSerialization.jsonObject(with: failover) as? [String: Any])?["members"] as? [[String: Any]] {
-      var byTag: [String: String] = [:]
-      for member in named.dropFirst() {
-        guard let tag = member["tag"] as? String, let candidate = member["candidate"] as? Int, candidates.indices.contains(candidate),
-              let place = servers.firstIndex(of: candidates[candidate]), members.indices.contains(place) else { continue }
-        byTag[tag] = members[place].preferredIP ?? "automatic"
+      var found: [String: [String: Any]] = [:]
+      var failed: Set<String> = []
+      for (section, its) in sections {
+        let allOptional = its.allSatisfy { endpoint in
+          guard let tag = tags[endpoint.addressPath] else { return false }
+          return optionalTags.contains(tag)
+        }
+        do {
+          let answered = try mappings(section, Set(its.map(\.host)).sorted())
+          for endpoint in its { if let mapping = answered[endpoint.host] as? [String: Any] { found[endpoint.addressPath] = mapping } }
+        } catch {
+          if !allOptional { throw error }
+          for endpoint in its { failed.insert(endpoint.addressPath) }
+        }
       }
-      for (path, tag) in tags { if let preference = byTag[tag] { preferences[path] = preference } }
+      // A backup's place among the candidates the compiler was given names its rules in the plan.
+      var preferences: [String: String] = [:]
+      if let members = plan.failover?.members, let servers = plan.failover?.servers, let failover,
+         let named = (try? JSONSerialization.jsonObject(with: failover) as? [String: Any])?["members"] as? [[String: Any]] {
+        var byTag: [String: String] = [:]
+        for member in named.dropFirst() {
+          guard let tag = member["tag"] as? String, let candidate = member["candidate"] as? Int, candidates.indices.contains(candidate),
+                let place = servers.firstIndex(of: candidates[candidate]), members.indices.contains(place) else { continue }
+          byTag[tag] = members[place].preferredIP ?? "automatic"
+        }
+        for (path, tag) in tags { if let preference = byTag[tag] { preferences[path] = preference } }
+      }
+      return (found, preferences, failed)
     }
-    return (found, preferences, failed)
   }
 
   /// The configuration with its addresses resolved, and what its core changes servers by: a
   /// server that has no address is a closed outbound there, and the core is not told of it.
   func prepared(plan: TunnelPlan, resolved: [String: String], unavailable: [String], pin: Bool,
                 pinHosts: [String]) throws -> (config: String, failover: PreparedFailover?) {
-    guard let data = config.data(using: .utf8),
-          let object = try JSONSerialization.jsonObject(with: data) as? [String: Any]
-    else { throw NativeAdapterError.invalidResponse }
-    let result = try ElarniDomainCompiler.request("prepareConfig", payload: ["config": object,
-      "resolved": resolved, "unavailable": unavailable, "pin": pin, "pinHosts": pinHosts])
-    guard let config = result["config"] as? [String: Any] else { throw NativeAdapterError.invalidResponse }
-    let rewritten = try JSONSerialization.data(withJSONObject: config, options: [.sortedKeys])
-    let selector = plan.failover.flatMap { asked in
-      PreparedFailover(compiled: failover.flatMap { try? JSONSerialization.jsonObject(with: $0) }, config: config,
-        selected: plan.secretRef, backups: backups, candidates: candidates, order: asked.servers, targets: asked.targets,
-        transfers: ProviderTransferCheck.targets)
+    try autoreleasepool {
+      guard let data = config.data(using: .utf8),
+            let object = try JSONSerialization.jsonObject(with: data) as? [String: Any]
+      else { throw NativeAdapterError.invalidResponse }
+      let result = try ElarniDomainCompiler.request("prepareConfig", payload: ["config": object,
+        "resolved": resolved, "unavailable": unavailable, "pin": pin, "pinHosts": pinHosts])
+      guard let config = result["config"] as? [String: Any] else { throw NativeAdapterError.invalidResponse }
+      let rewritten = try JSONSerialization.data(withJSONObject: config, options: [.sortedKeys])
+      let selector = plan.failover.flatMap { asked in
+        PreparedFailover(compiled: failover.flatMap { try? JSONSerialization.jsonObject(with: $0) }, config: config,
+          selected: plan.secretRef, backups: backups, candidates: candidates, order: asked.servers, targets: asked.targets,
+          transfers: ProviderTransferCheck.targets)
+      }
+      return (String(decoding: rewritten, as: UTF8.self), selector)
     }
-    return (String(decoding: rewritten, as: UTF8.self), selector)
   }
 }
 
@@ -175,8 +181,10 @@ private enum ElarniDomainCompiler {
   ) throws -> CompiledEndpoint {
     ProviderBoundaryEvidence.begin(.domainCompile, attempt: attempt)
     do {
-      let result = try compileUnchecked(plan: plan, endpoint: &endpoint, servers: servers,
-        inboundCredentials: inboundCredentials, routing: routing)
+      let result = try autoreleasepool {
+        try compileUnchecked(plan: plan, endpoint: &endpoint, servers: servers,
+          inboundCredentials: inboundCredentials, routing: routing)
+      }
       ProviderBoundaryEvidence.success(.domainCompile, attempt: attempt)
       return result
     } catch NativeAdapterError.abiMismatch {
@@ -353,19 +361,21 @@ private enum ElarniDomainCompiler {
   }
 
   static func request(_ operation: String, payload: [String: Any]) throws -> [String: Any] {
-    let request = try JSONSerialization.data(withJSONObject: ["schemaVersion": TunnelPlan.schemaVersion,
-      "operation": operation, "payload": payload])
-    guard let handle = elarni_handle_new() else { throw NativeAdapterError.operationFailed }
-    defer { elarni_handle_free(handle) }
-    var output = ElarniBuffer(data: nil, len: 0, capacity: 0)
-    let status = request.withUnsafeBytes { bytes in
-      elarni_request(handle, bytes.bindMemory(to: UInt8.self).baseAddress, request.count, &output)
+    try autoreleasepool {
+      let request = try JSONSerialization.data(withJSONObject: ["schemaVersion": TunnelPlan.schemaVersion,
+        "operation": operation, "payload": payload])
+      guard let handle = elarni_handle_new() else { throw NativeAdapterError.operationFailed }
+      defer { elarni_handle_free(handle) }
+      var output = ElarniBuffer(data: nil, len: 0, capacity: 0)
+      let status = request.withUnsafeBytes { bytes in
+        elarni_request(handle, bytes.bindMemory(to: UInt8.self).baseAddress, request.count, &output)
+      }
+      defer { elarni_buffer_free(output) }
+      guard status == ELARNI_STATUS_OK, let bytes = output.data,
+            let result = try JSONSerialization.jsonObject(with: Data(bytes: bytes, count: output.len)) as? [String: Any]
+      else { throw NativeAdapterError.operationFailed }
+      return result
     }
-    defer { elarni_buffer_free(output) }
-    guard status == ELARNI_STATUS_OK, let bytes = output.data,
-          let result = try JSONSerialization.jsonObject(with: Data(bytes: bytes, count: output.len)) as? [String: Any]
-    else { throw NativeAdapterError.operationFailed }
-    return result
   }
 
   private static func compilerRuntime(_ settings: TunnelRuntimeSettings) -> [String: Any] {
@@ -560,6 +570,8 @@ final class NativeXrayCore: XrayCore, @unchecked Sendable {
       manifest = (endpoints, found.mappings, fresh.standInHosts, found.preferences, found.failed)
       if let inputs {
         lock.withLock { self.manifest = (inputs, manifest.endpoints, manifest.mappings, manifest.standInHosts, manifest.preferences, manifest.failed) }
+      } else {
+        lock.withLock { self.manifest = nil }
       }
     }
     var addresses = Set<String>()
@@ -748,6 +760,12 @@ final class NativeXrayCore: XrayCore, @unchecked Sendable {
     lock.withLock {
       running = false
       started = nil
+    }
+  }
+
+  func clearPreparedCache() {
+    lock.withLock {
+      manifest = nil
     }
   }
 

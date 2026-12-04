@@ -520,8 +520,7 @@ final class TunnelMethodChannel {
               await self.reclaimRoutingFiles()
               result(store.snapshot())
             case "repairTunnel":
-              try await self.stopForCatalogChange()
-              try await self.removeSavedPlan()
+              try await self.repairTunnel()
               result(["state": "disconnected"])
             case "renameSubscription":
               let arguments = try Self.arguments(call)

@@ -13,6 +13,9 @@ final class IOSVPNController {
   private(set) var noTrafficSince: Date?
   // Settable so unit tests can install a fixture tunnel; the simulator has no VPN.
   var manager: NETunnelProviderManager?
+  /// Latched when `load()` finds duplicate app-owned profiles so `persist()` refuses to save a
+  /// third profile until `removePlan()` (repair) clears the duplicates.
+  private(set) var duplicateManagers = false
 #if targetEnvironment(simulator)
   /// Test-only opt-in to exercise full connect/restart flows against an injected fixture manager.
   var allowSimulatorConnect = false
@@ -20,7 +23,12 @@ final class IOSVPNController {
   @ObservationIgnored private var observer: NSObjectProtocol?
   /// Whether Connect on untrusted Wi-Fi may install its rules now; the app model decides.
   @ObservationIgnored var untrustedWiFiArmed: () -> Bool = { false }
-  var active: Bool { [.connected, .connecting, .reasserting, .disconnecting].contains(status) }
+  /// Injectable preference loader so tests can exercise duplicate-manager load and repair without OS VPN preferences.
+  @ObservationIgnored var loadPreferences: (() async throws -> [NETunnelProviderManager])?
+  private static func isActive(_ status: NEVPNStatus) -> Bool {
+    [.connected, .connecting, .reasserting, .disconnecting].contains(status)
+  }
+  var active: Bool { Self.isActive(status) }
   var connected: Bool { [.connected, .reasserting].contains(status) }
   var providerReady: Bool {
     status == .connected && provider["state"] as? String == "connected"
@@ -69,18 +77,46 @@ final class IOSVPNController {
     }
   }
 
-  func load() async throws {
+  func ownedManagers() async throws -> [NETunnelProviderManager] {
+    let managers: [NETunnelProviderManager]
+    if let loadPreferences {
+      managers = try await loadPreferences()
+    } else {
 #if targetEnvironment(simulator)
-    status = .disconnected
+      managers = manager.map { [$0] } ?? []
 #else
-    let managers = try await NETunnelProviderManager.loadAllFromPreferences()
-    let matches = managers.filter { ($0.protocolConfiguration as? NETunnelProviderProtocol)?.providerBundleIdentifier == extensionID }
-    guard matches.count <= 1 else { throw IOSAppError.providerUnavailable }
+      managers = try await NETunnelProviderManager.loadAllFromPreferences()
+#endif
+    }
+    return managers.filter {
+      ($0.protocolConfiguration as? NETunnelProviderProtocol)?.providerBundleIdentifier == extensionID
+    }
+  }
+
+  func load() async throws {
+    if loadPreferences == nil {
+#if targetEnvironment(simulator)
+      status = .disconnected
+      return
+#endif
+    }
+    let matches = try await ownedManagers()
+    guard matches.count <= 1 else {
+      duplicateManagers = true
+      // Keep the previously loaded manager (or adopt an active duplicate if none is active) so
+      // status never misreports a connected tunnel as Disconnected while repair is pending.
+      if let activeMatch = matches.first(where: { Self.isActive($0.connection.status) }),
+         manager.map({ !Self.isActive($0.connection.status) }) ?? true {
+        manager = activeMatch
+      }
+      updateStatus()
+      throw IOSAppError.providerUnavailable
+    }
+    duplicateManagers = false
     manager = matches.first
     // Covers a configuration saved before this note existed, and On Demand changed in iOS Settings.
     IOSOnDemandRestart.setArmed(manager?.isOnDemandEnabled == true)
     updateStatus()
-#endif
   }
 
   private func updateStatus() {
@@ -98,6 +134,12 @@ final class IOSVPNController {
 
   func persist(_ data: Data, settings: IOSTunnelSettings, allowOnDemand: Bool) async throws {
     try Task.checkCancellation()
+    if duplicateManagers {
+      let matches = try await ownedManagers()
+      guard matches.count <= 1 else { throw IOSAppError.providerUnavailable }
+      duplicateManagers = false
+      if manager == nil { manager = matches.first }
+    }
     let selected = manager ?? NETunnelProviderManager()
     let previous = (configuration: selected.protocolConfiguration, rules: selected.onDemandRules,
                     onDemand: selected.isOnDemandEnabled, enabled: selected.isEnabled)
@@ -135,7 +177,7 @@ final class IOSVPNController {
     updateStatus()
   }
 
-  func connect(_ data: Data, settings: IOSTunnelSettings) async throws {
+  func connect(_ data: Data, settings: IOSTunnelSettings, preserveOnDemandOnFailure: Bool = false) async throws {
 #if targetEnvironment(simulator)
     guard allowSimulatorConnect, manager != nil else { throw IOSAppError.unavailableSimulator }
 #endif
@@ -164,6 +206,13 @@ final class IOSVPNController {
     }
     } catch {
       let failure = error
+      // On a failed automatic recovery connect under Include all networks (kill switch),
+      // keep On Demand armed instead of calling disconnect() so protection is not dropped
+      // between retries or after the retry limit. Explicit Stop (CancellationError) still cleans up.
+      if preserveOnDemandOnFailure && settings.includeAllNetworks && !(failure is CancellationError) {
+        updateStatus()
+        throw failure
+      }
       // Join cleanup even when Connect was cancelled. The serialized Stop
       // command must never inherit a late start or enabled on-demand rule.
       do { try await Task { @MainActor in try await self.disconnect() }.value }
@@ -200,12 +249,55 @@ final class IOSVPNController {
   }
 
   func removePlan() async throws {
-    guard let manager else { return }
     guard !active else { throw IOSAppError.busy }
-    try await manager.removeFromPreferences()
+    var targets = try await ownedManagers()
+    // On simulator without an injected loader, a fixture manager may omit providerBundleIdentifier;
+    // on device (or with loadPreferences), loadAllFromPreferences() returns fresh instances so
+    // never append the cached `manager` copy alongside them.
+    if loadPreferences == nil, targets.isEmpty, let current = manager {
+      targets = [current]
+    }
+    var firstError: Error?
+    for item in targets {
+      try Task.checkCancellation()
+      if item.isOnDemandEnabled || !(item.onDemandRules ?? []).isEmpty {
+        item.isOnDemandEnabled = false
+        item.onDemandRules = nil
+        do {
+          try await item.saveToPreferences()
+          try await item.loadFromPreferences()
+        } catch is CancellationError {
+          throw CancellationError()
+        } catch {
+          // Best-effort On-Demand disarm before stopping and removing the profile.
+        }
+      }
+      if Self.isActive(item.connection.status) {
+        item.connection.stopVPNTunnel()
+        let deadline = Date().addingTimeInterval(20)
+        while Self.isActive(item.connection.status) {
+          try Task.checkCancellation()
+          if Date() >= deadline {
+            if firstError == nil { firstError = IOSAppError.operationTimedOut }
+            break
+          }
+          try await Task.sleep(for: .milliseconds(150))
+        }
+      }
+      do {
+        try await item.removeFromPreferences()
+      } catch is CancellationError {
+        throw CancellationError()
+      } catch {
+        if firstError == nil { firstError = error }
+      }
+    }
     IOSOnDemandRestart.setArmed(false)
     self.manager = nil
     updateStatus()
+    let remaining = try await ownedManagers()
+    duplicateManagers = remaining.count > 1
+    guard remaining.isEmpty else { throw firstError ?? IOSAppError.providerUnavailable }
   }
 
   func clearSavedPlan() async throws {
@@ -244,7 +336,7 @@ final class IOSVPNController {
     guard let old, let previous = try? JSONDecoder().decode(TunnelPlan.self, from: old),
           let candidate = try? JSONDecoder().decode(TunnelPlan.self, from: next) else { return false }
     return previous.effectiveBackend == .nativeTun2Proxy && candidate.effectiveBackend == .nativeTun2Proxy &&
-      previous.runtimeSettings == candidate.runtimeSettings && previous.socksPort == candidate.socksPort && previous.mtu == candidate.mtu
+      previous.runtimeSettings.matchesForLiveSwitch(candidate.runtimeSettings) && previous.socksPort == candidate.socksPort && previous.mtu == candidate.mtu
   }
 
   func replacePlan(_ data: Data, settings: IOSTunnelSettings,
@@ -255,8 +347,11 @@ final class IOSVPNController {
         try await switchPlan(data)
         return
       } catch IOSAppError.bridgeLost {
-        // The packet bridge died before or during the live switch; fall through to a full restart.
-        guard allowBridgeRestart() else { throw IOSAppError.bridgeLost }
+        // The packet bridge died before or during the live switch; fall through to a full restart
+        // only when automatic teardown is allowed (never under kill switch).
+        guard (!automatic || allowsAutomaticProviderRestart(settings: settings)) && allowBridgeRestart() else {
+          throw IOSAppError.bridgeLost
+        }
       }
     } else {
       let previouslyLost = bridgeLost
@@ -277,12 +372,17 @@ final class IOSVPNController {
         }
       }
       if previouslyLost || bridgeLost {
-        guard allowBridgeRestart() else { throw IOSAppError.bridgeLost }
+        guard (!automatic || allowsAutomaticProviderRestart(settings: settings)) && allowBridgeRestart() else {
+          throw IOSAppError.bridgeLost
+        }
       }
+    }
+    if automatic && active && !allowsAutomaticProviderRestart(settings: settings) {
+      throw bridgeLost ? IOSAppError.bridgeLost : AutomationFailure.unsupportedPolicy
     }
     if active { try await disconnect() }
     try Task.checkCancellation()
-    try await connect(data, settings: settings)
+    try await connect(data, settings: settings, preserveOnDemandOnFailure: automatic && settings.includeAllNetworks)
   }
 
   func switchPlan(_ data: Data) async throws {

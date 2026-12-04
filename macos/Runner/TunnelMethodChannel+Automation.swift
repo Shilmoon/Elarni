@@ -426,11 +426,16 @@ extension TunnelMethodChannel {
     if connection.status == .connected {
       self.bridgeRestartFailed = false
     }
-    // An intentional provider restart expects `.disconnected` between stop and connect;
-    // do not cancel it here (explicit Stop still cancels through automationCommandReceived).
-    if [.disconnected, .invalid].contains(connection.status), self.providerRestartDepth == 0 {
+    // A stopped provider's core failover state is never valid for the next core; keep skipping
+    // automation invalidation only while an intentional restart owns the lifecycle transition.
+    if [.disconnected, .invalid].contains(connection.status) {
       self.coreFailover = nil
-      self.invalidateAutomation()
+      if self.providerRestartDepth == 0 {
+        self.invalidateAutomation()
+      }
+    }
+    if connection.status == .invalid {
+      self.manager = nil
     }
     // A core or bridge that stops by itself leaves the provider reasserting behind its routes.
     if connection.status == .reasserting, let selected = self.manager {
@@ -703,10 +708,13 @@ extension TunnelMethodChannel {
 
   /// The tunnel's own part of the probe policy: it carries all traffic over the backend whose core
   /// holds the servers to move to. Recovery other than a pinned server needs it.
-  var recoverySettingsHold: Bool {
-    let settings = settingsStore.current
-    return settings.includeAllNetworks && !settings.xrayTunEnabled && settings.excludedRoutes.isEmpty &&
+  func recoverySettingsHold(for settings: AppTunnelSettings) -> Bool {
+    settings.includeAllNetworks && !settings.xrayTunEnabled && settings.excludedRoutes.isEmpty &&
       Set(settings.includedRoutes) == Set(["0.0.0.0/0", "::/0"])
+  }
+
+  var recoverySettingsHold: Bool {
+    recoverySettingsHold(for: settingsStore.current)
   }
 
   /// Whether the app itself may check a server of `subscriptionID`, and so move to one. Routing rules

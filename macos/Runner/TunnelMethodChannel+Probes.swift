@@ -316,6 +316,25 @@ extension TunnelMethodChannel {
       throw RunnerTunnelError.invalidState
     }
     if reconnect && commands.intent != .connected { throw RunnerTunnelError.connectionIntentRequired }
+    // Never drop a kill-switch-protected tunnel for an ICMP probe; require explicit disconnect.
+    if reconnect && !allowsAutomaticProviderRestart(selected) {
+      throw RunnerTunnelError.disconnectToTest
+    }
+    if reconnect {
+      // Cancel any in-flight health check and drop stale core failover before stopping the tunnel
+      // for ICMP, then suppress spurious recovery during the probe and reschedule afterward.
+      coreFailover = nil
+      invalidateAutomation()
+      providerRestartDepth += 1
+    }
+    defer {
+      if reconnect {
+        providerRestartDepth -= 1
+        coreFailover = nil
+        invalidateAutomation()
+        if providerRestartDepth == 0 { scheduleAutomation(immediate: true) }
+      }
+    }
     if reconnect { try await stopForRestart(selected) }
     do {
       let delay = try await Task.detached {

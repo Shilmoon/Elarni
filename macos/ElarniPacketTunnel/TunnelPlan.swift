@@ -98,20 +98,40 @@ struct TunnelPlan: Codable, Sendable {
       object["secretRef"] = nil
       object["failover"] = nil
       object["assetRevision"] = nil
+      if var settings = object["settings"] as? [String: Any] {
+        // UI-only preference never read by the provider.
+        settings["monitoringEnabled"] = nil
+        if ruled {
+          // A profile is compiled and its addresses chosen by `profilePreferredIP` alone (effectivePreferredIP).
+          settings["preferredIP"] = nil
+          settings["profilePreferredIP"] = nil
+        }
+        object["settings"] = settings
+      }
       if ruled {
         object["routingRevision"] = nil
         object["routingDigest"] = nil
-        // A profile is compiled and its addresses chosen by `profilePreferredIP` alone (effectivePreferredIP).
-        if var settings = object["settings"] as? [String: Any] {
-          settings["preferredIP"] = nil
-          settings["profilePreferredIP"] = nil
-          object["settings"] = settings
-        }
       }
       return try? JSONSerialization.data(withJSONObject: object, options: [.sortedKeys])
     }
     guard let mine = rest(self), let its = rest(running) else { return false }
     return mine == its
+  }
+
+  /// Whether two serialized plans are identical for the provider (ignoring UI-only `monitoringEnabled`).
+  static func sameEffectivePlan(_ a: Data?, _ b: Data) -> Bool {
+    guard let a else { return false }
+    if a == b { return true }
+    func normalized(_ data: Data) -> Data? {
+      guard var object = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return nil }
+      if var settings = object["settings"] as? [String: Any] {
+        settings["monitoringEnabled"] = nil
+        object["settings"] = settings
+      }
+      return try? JSONSerialization.data(withJSONObject: object, options: [.sortedKeys])
+    }
+    guard let left = normalized(a), let right = normalized(b) else { return false }
+    return left == right
   }
 
   /// The rules each server of a plan that names them runs under, by server: the plan's own and its backups'.
@@ -177,7 +197,12 @@ struct TunnelPlan: Codable, Sendable {
 
   static func routeModel(revision: String, digest: String, container: URL) throws -> [String: Any] {
     let data = try Data(contentsOf: routeModelURL(revision: revision, container: container), options: [.mappedIfSafe])
-    guard data.count <= 8 * 1024 * 1024,
+#if os(iOS)
+    let maxBytes = 2 * 1024 * 1024
+#else
+    let maxBytes = 8 * 1024 * 1024
+#endif
+    guard data.count <= maxBytes,
           SHA256.hash(data: data).map({ String(format: "%02x", $0) }).joined() == digest,
           let model = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
       throw TunnelPlanError.invalidRoutingRevision
@@ -323,8 +348,18 @@ struct TunnelRuntimeSettings: Codable, Sendable, Equatable {
   let tcpMaxConnections: Int
   let udpMaxConnections: Int
   let sniffingEnabled: Bool
-  let monitoringEnabled: Bool
+  var monitoringEnabled: Bool
   let hideVPNIcon: Bool
+
+  /// Whether `other` can replace this plan's core in place without restarting the provider.
+  /// `monitoringEnabled` is a UI-only preference never read by the provider.
+  func matchesForLiveSwitch(_ other: TunnelRuntimeSettings) -> Bool {
+    var lhs = self
+    var rhs = other
+    lhs.monitoringEnabled = false
+    rhs.monitoringEnabled = false
+    return lhs == rhs
+  }
   let includedRoutes: [String]
   let excludedRoutes: [String]
 
@@ -458,11 +493,12 @@ struct ControlledRoute: Codable, Sendable {
 }
 
 struct TunnelPlanEnvelope: Codable, Sendable {
+  static let maxPayloadBytes = 64 * 1024
   let payload: Data
   let digest: Data
 
   func validatedPlan() throws -> TunnelPlan {
-    guard payload.count <= 64 * 1024, digest.count == SHA256.byteCount else {
+    guard payload.count <= Self.maxPayloadBytes, digest.count == SHA256.byteCount else {
       throw TunnelPlanError.invalidBounds
     }
     guard Data(SHA256.hash(data: payload)) == digest else { throw TunnelPlanError.digestMismatch }

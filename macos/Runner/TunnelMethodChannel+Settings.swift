@@ -45,8 +45,35 @@ extension TunnelMethodChannel {
     if settling && !policyOnly {
       throw status == .connecting ? RunnerTunnelError.settingsBusyConnecting : RunnerTunnelError.busy
     }
-    // Settings the new plan cannot carry, such as an app's deleted server, fail before the tunnel stops.
-    if reconnect { _ = try connectionPlanSettings(settings, store: subscriptionStore()) }
+    // Settings the new plan cannot carry (missing/chained per-app server, oversized plan, or
+    // newly chosen occupied listener port) fail before the tunnel stops.
+    if reconnect {
+      let store = try subscriptionStore()
+      _ = try connectionPlanSettings(settings, store: store)
+      if let selectedID = store.selectedNodeID(),
+         let secretRef = try? store.outboundRef(nodeID: selectedID) {
+        let revision = try? store.routing.runtimeRevision(subscriptionID: store.subscriptionID(nodeID: selectedID))
+        _ = try makePlan(secretRef: secretRef, routingRevision: revision, settings: settings)
+      }
+      var occupied: Set<Int> = [previous.socksPort]
+      if previous.httpInboundEnabled { occupied.insert(previous.httpPort) }
+      try settings.checkListenerPorts(excluding: occupied)
+    }
+    if reconnect, selected != nil {
+      // Cancel any in-flight health check and drop stale core failover before stopping the tunnel,
+      // then suppress spurious recovery while intentionally stopped and reschedule once back up.
+      coreFailover = nil
+      invalidateAutomation()
+      providerRestartDepth += 1
+    }
+    defer {
+      if reconnect, selected != nil {
+        providerRestartDepth -= 1
+        coreFailover = nil
+        invalidateAutomation()
+        if providerRestartDepth == 0 { scheduleAutomation(immediate: true) }
+      }
+    }
     if reconnect, let selected { try await stopForRestart(selected) }
     if settings.connectOnUntrustedWiFi && !previous.connectOnUntrustedWiFi { commands.armUntrustedWiFi() }
     do {
@@ -137,6 +164,9 @@ extension TunnelMethodChannel {
         plan["socksPort"] = settingsStore.current.socksPort
         plan["backend"] = settingsStore.current.xrayTunEnabled ? "xrayTun" : "nativeTun2Proxy"
         let updated = try JSONSerialization.data(withJSONObject: plan, options: [.sortedKeys])
+        guard updated.count <= AppTunnelSettings.maxPlanPayloadBytes else {
+          throw RunnerTunnelError.invalidSettings
+        }
         var configuration = provider.providerConfiguration ?? [:]
         configuration["planPayload"] = updated
         configuration["planDigest"] = Data(SHA256.hash(data: updated))
@@ -159,6 +189,10 @@ extension TunnelMethodChannel {
 
 struct AppTunnelSettings: Codable, Equatable {
   static let defaults = AppTunnelSettings()
+  /// Matches TunnelPlanEnvelope's 64 KiB cap in the packet tunnel provider.
+  static let maxPlanPayloadBytes = 64 * 1024
+  /// Leaves headroom for TunnelPlan wrapper fields and failover metadata inside the 64 KiB envelope.
+  static let maxSettingsPayloadBytes = 60 * 1024
 
   var schemaVersion = 1
   var fragmentationEnabled = false
@@ -295,6 +329,14 @@ struct AppTunnelSettings: Codable, Equatable {
             ref.allSatisfy({ $0.isASCII && ($0.isLetter || $0.isNumber || ".-_".contains($0)) })
       else { throw RunnerTunnelError.invalidSettings }
     }
+    var sizedSettings = connectionPlanMap
+    if (perAppMode ?? "off") != "off", !perAppTargets.isEmpty {
+      sizedSettings["perAppTargets"] = perAppTargets
+    }
+    guard let encodedSettings = try? JSONSerialization.data(withJSONObject: sizedSettings, options: [.sortedKeys]),
+          encodedSettings.count <= Self.maxSettingsPayloadBytes else {
+      throw RunnerTunnelError.invalidSettings
+    }
   }
 
   /// A per-app proxy: SOCKS5 or HTTP on this Mac without a login, and none of Elarni's own listeners.
@@ -322,7 +364,11 @@ struct AppTunnelSettings: Codable, Equatable {
     return result
   }
 
-  func checkListenerPorts() throws {
+  func checkListenerPorts(excluding occupied: Set<Int> = []) throws {
+    let listeners: [(Int, Int32)] = ([(socksPort, SOCK_STREAM), (socksPort, SOCK_DGRAM)]
+      + (httpInboundEnabled ? [(httpPort, SOCK_STREAM)] : []))
+      .filter { !occupied.contains($0.0) }
+    guard !listeners.isEmpty else { return }
     let primaryAddress = allowLAN ? INADDR_ANY : inet_addr("127.0.0.1")
     var addresses: Set<in_addr_t> = [primaryAddress, INADDR_ANY]
     if allowLAN {
@@ -343,8 +389,6 @@ struct AppTunnelSettings: Codable, Equatable {
     }
     var descriptors: [Int32] = []
     defer { for descriptor in descriptors { close(descriptor) } }
-    let listeners: [(Int, Int32)] = [(socksPort, SOCK_STREAM), (socksPort, SOCK_DGRAM)]
-      + (httpInboundEnabled ? [(httpPort, SOCK_STREAM)] : [])
     // Darwin permits wildcard/specific TCP sharing with SO_REUSEADDR. Probe
     // concrete addresses too, retaining reuse for connections in TIME_WAIT.
     let probes = listeners.flatMap { port, kind in
