@@ -1517,7 +1517,7 @@ class AndroidE2E {
             val catalog = snapshot()
             val id = catalog.routes.single().getString("id")
             val route = catalog.route(id)
-            // Seed a revision directory written by the pre-core layout: <hex>/{name.dat, name.original.dat, name.source.json}.
+            // Seed a revision directory in the exact pre-core Android layout: <hex>/{name.dat, name.original.dat, name.source.json, name.json}.
             val legacy = "1".repeat(64)
             val assets = RoutingAssets(ui.activity)
             val legacyDir = File(File(ui.activity.noBackupFilesDir, "routing-assets").apply { mkdirs() }, legacy).apply { mkdirs() }
@@ -1525,31 +1525,56 @@ class AndroidE2E {
                 legacyDir.resolve("geosite.dat").writeBytes(reduced)
                 legacyDir.resolve("geosite.original.dat").writeBytes(full)
                 legacyDir.resolve("geosite.source.json").writeText(obj("url" to feed.url, "etag" to "\"legacy-v1\"", "lastModified" to "").toString())
+                Native.call("countGeoData", obj("name" to "geosite", "geoType" to "domain", "datDir" to legacyDir.absolutePath))
                 route.put("assetRevision", legacy)
-                // Re-preparing without refresh reuses <legacy>/geosite.original.dat as previous with no download.
+                // Re-preparing without refresh reuses <legacy> in place with no download and keeps assetRevision == legacy.
                 assets.prepare(catalog, id, refresh = false)
                 assertEquals("legacy revision should be reused without downloading", 0, feed.requests.get())
                 assertEquals("ready", route.getString("geofileStatus"))
                 assertEquals("ready", route.getString("reductionStatus"))
-                val prepared = route.getString("assetRevision")
-                val preparedDir = File(assets.directory(prepared))
-                assertArrayEquals(reduced, preparedDir.resolve("geosite.dat").readBytes())
-                assertArrayEquals(full, preparedDir.resolve("geosite.original.dat").readBytes())
-                assertEquals(1, JSONObject(preparedDir.resolve("geosite.json").readText()).getInt("ruleCount"))
-                // Retiring the legacy directory keeps the new revision's original intact (even when hard-linked).
-                assets.retire(setOf(prepared))
-                assertFalse(legacyDir.exists())
-                assertArrayEquals(full, preparedDir.resolve("geosite.original.dat").readBytes())
-                // Refreshing conditionally sends the ETag carried over from the legacy .source.json and gets 304 Not Modified.
+                assertEquals("intact legacy revision should be kept in place", legacy, route.getString("assetRevision"))
+                assertArrayEquals(reduced, legacyDir.resolve("geosite.dat").readBytes())
+                assertArrayEquals(full, legacyDir.resolve("geosite.original.dat").readBytes())
+                assertEquals(1, JSONObject(legacyDir.resolve("geosite.json").readText()).getInt("ruleCount"))
+                // Refreshing conditionally sends the ETag read from the legacy .source.json and gets 304 Not Modified.
                 val review = try { assets.prepare(catalog, id, refresh = true); fail("Expected review"); null } catch (r: ResourceReview) { r }!!
                 assertEquals(feed.url, review.url)
                 route.put("approvedResources", route.mapObject("approvedResources").put(review.url, review.warning.getJSONArray("chain")))
                 assets.prepare(catalog, id, refresh = true)
                 assertEquals("legacy ETag was not sent", 1, feed.notModified.get())
-                assertEquals(prepared, route.getString("assetRevision"))
+                assertEquals(legacy, route.getString("assetRevision"))
             } finally {
                 assets.retire(emptySet())
             }
+        }
+    }
+    @Test fun e_undeletableObsoleteAssetDoesNotBlockSaveOrReopen() {
+        val root = File(ui.activity.noBackupFilesDir, "routing-assets").apply { mkdirs() }
+        val obsolete = File(root, "2".repeat(64)).apply { mkdirs() }
+        val child = obsolete.resolve("stuck.dat").apply { writeText("locked") }
+        assertTrue(obsolete.setWritable(false, false))
+        val assets = RoutingAssets(ui.activity)
+        try {
+            // Confirm our fixture genuinely causes retireRoutingAssets to fail with assets_unavailable.
+            assertEquals("assets_unavailable", expectFailure { assets.retire(emptySet()) })
+            val profile = obj("Name" to "Survives stuck cleanup", "RemoteDNSType" to "DoU", "RemoteDNSIP" to "1.1.1.1",
+                "DomesticDNSType" to "DoU", "DomesticDNSIP" to "8.8.8.8")
+            assertTrue(call("saveRouting", obj("text" to profile.toString())).optBoolean("saved"))
+            assertEquals("Survives stuck cleanup", snapshot().routes.single().string("name"))
+            assertNull(repo.catalogError)
+            // Reopening the saved catalog with the undeletable obsolete directory still present succeeds.
+            val reopened = Repository(ui.activity.application as ElarniApplication)
+            try {
+                val loaded = runBlocking { reopened.awaitReady(); Catalog(reopened.execute("read")) }
+                assertNull(reopened.catalogError)
+                assertEquals("Survives stuck cleanup", loaded.routes.single().string("name"))
+            } finally {
+                reopened.scope.cancel()
+            }
+        } finally {
+            obsolete.setWritable(true, false)
+            child.delete()
+            obsolete.deleteRecursively()
         }
     }
     @Test fun e_geofileOverTheCoreLimitIsReducedOrRefused() {
