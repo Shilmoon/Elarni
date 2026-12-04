@@ -6,6 +6,9 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
 
 ### Changed
 
+- For contributors: deleted retired Dart `lib/idna_nfc.dart` table, completing the desktop
+  routing explain migration to `elarni-domain` and removal of the retired Dart routing, geodata,
+  and IDNA modules (`rule_check.dart`, `geodata.dart`, `profile_lists.dart`, `idna_nfc.dart`).
 - For contributors: deleted retired Dart `lib/geodata.dart` and `lib/profile_lists.dart` modules
   now superseded by Rust `elarni-domain` geodata indexing and `RoutingExplainClient`.
 - For contributors: deleted retired Dart `lib/rule_check.dart` and legacy helpers in
