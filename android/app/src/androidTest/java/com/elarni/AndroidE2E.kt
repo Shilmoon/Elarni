@@ -1505,6 +1505,53 @@ class AndroidE2E {
             assertEquals("the new ETag was not stored", 2, feed.notModified.get())
         }
     }
+    @Test fun e_legacyAssetRevisionIsReusedWithoutDownload() {
+        HTTPFixture().use { feed ->
+            val full = site("TEST", "example.test") + site("OTHER", "unused.test")
+            val reduced = site("TEST", "example.test")
+            feed.binary = full; feed.etag = "\"legacy-v1\""
+            val profile = obj("Name" to "Legacy upgrade fixture", "RemoteDNSType" to "DoU", "RemoteDNSIP" to "1.1.1.1",
+                "DomesticDNSType" to "DoU", "DomesticDNSIP" to "8.8.8.8", "Geositeurl" to feed.url,
+                "UseChunkFiles" to "true", "BlockSites" to JSONArray(listOf("geosite:test")))
+            call("saveRouting", obj("text" to profile.toString()))
+            val catalog = snapshot()
+            val id = catalog.routes.single().getString("id")
+            val route = catalog.route(id)
+            // Seed a revision directory written by the pre-core layout: <hex>/{name.dat, name.original.dat, name.source.json}.
+            val legacy = "1".repeat(64)
+            val assets = RoutingAssets(ui.activity)
+            val legacyDir = File(File(ui.activity.noBackupFilesDir, "routing-assets").apply { mkdirs() }, legacy).apply { mkdirs() }
+            try {
+                legacyDir.resolve("geosite.dat").writeBytes(reduced)
+                legacyDir.resolve("geosite.original.dat").writeBytes(full)
+                legacyDir.resolve("geosite.source.json").writeText(obj("url" to feed.url, "etag" to "\"legacy-v1\"", "lastModified" to "").toString())
+                route.put("assetRevision", legacy)
+                // Re-preparing without refresh reuses <legacy>/geosite.original.dat as previous with no download.
+                assets.prepare(catalog, id, refresh = false)
+                assertEquals("legacy revision should be reused without downloading", 0, feed.requests.get())
+                assertEquals("ready", route.getString("geofileStatus"))
+                assertEquals("ready", route.getString("reductionStatus"))
+                val prepared = route.getString("assetRevision")
+                val preparedDir = File(assets.directory(prepared))
+                assertArrayEquals(reduced, preparedDir.resolve("geosite.dat").readBytes())
+                assertArrayEquals(full, preparedDir.resolve("geosite.original.dat").readBytes())
+                assertEquals(1, JSONObject(preparedDir.resolve("geosite.json").readText()).getInt("ruleCount"))
+                // Retiring the legacy directory keeps the new revision's original intact (even when hard-linked).
+                assets.retire(setOf(prepared))
+                assertFalse(legacyDir.exists())
+                assertArrayEquals(full, preparedDir.resolve("geosite.original.dat").readBytes())
+                // Refreshing conditionally sends the ETag carried over from the legacy .source.json and gets 304 Not Modified.
+                val review = try { assets.prepare(catalog, id, refresh = true); fail("Expected review"); null } catch (r: ResourceReview) { r }!!
+                assertEquals(feed.url, review.url)
+                route.put("approvedResources", route.mapObject("approvedResources").put(review.url, review.warning.getJSONArray("chain")))
+                assets.prepare(catalog, id, refresh = true)
+                assertEquals("legacy ETag was not sent", 1, feed.notModified.get())
+                assertEquals(prepared, route.getString("assetRevision"))
+            } finally {
+                assets.retire(emptySet())
+            }
+        }
+    }
     @Test fun e_geofileOverTheCoreLimitIsReducedOrRefused() {
         HTTPFixture().use { feed ->
             // A runetfreedom geosite.dat is 85 MB, most of it categories few profiles name; the app streams it to disk.
