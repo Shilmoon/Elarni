@@ -59,8 +59,21 @@ func (w *replyWriter) Interrupt() {
 	if w.ended.Load() {
 		return
 	}
-	if tcp, ok := stat.TryUnwrapStatsConn(w.conn).(interface{ SetLinger(int) error }); ok {
+	SuppressOuterCloseNotify(w.conn)
+	raw, _, _ := UnwrapRawConn(w.conn)
+	for {
+		if nc, ok := raw.(interface{ NetConn() net.Conn }); ok && nc.NetConn() != nil {
+			raw = nc.NetConn()
+			continue
+		}
+		break
+	}
+	if tcp, ok := raw.(interface{ SetLinger(int) error }); ok {
 		tcp.SetLinger(0)
+		// Close the underlying TCP socket first so a TLS wrapper cannot write close_notify before the RST.
+		if raw != w.conn {
+			raw.Close()
+		}
 	}
 	w.conn.Close()
 }
