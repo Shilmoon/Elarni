@@ -46,6 +46,9 @@ type udpConnectionHandler struct {
 	// address, to the outbound its flow went to; nil when nothing can tell, and every peer then stays in
 	// the socket's flow.
 	alike func(context.Context, *routing_session.FlowRoute, net.Destination) bool
+	// checkPeers asks alike for literal IP and domain peers too, not only FakeDNS names and stale
+	// flows after a move (SocketFlows on Apple SOCKS5 UDP associations).
+	checkPeers bool
 	// moves is the number of the tunnel's last move, and inUse a context for one decision by what is in
 	// use now, the server, its rules and its DNS, with that number (udp_moves.go); nil when the tunnel
 	// never moves.
@@ -249,7 +252,7 @@ func (c *udpConn) take(dst net.Destination, b *buf.Buffer) (queued, retired, apa
 		return queued, retired, false
 	}
 	isFake := c.handler.real != nil && c.handler.fake != nil && c.handler.fake(dst.Address)
-	if !isFake && (c.route == nil || c.handler.alike == nil) {
+	if !isFake && (c.route == nil || c.handler.alike == nil || (!c.handler.checkPeers && c.handler.moves == nil)) {
 		if dst.Address.Family().IsIP() {
 			c.noteLiteral(dst)
 		}
@@ -285,6 +288,15 @@ func (c *udpConn) take(dst net.Destination, b *buf.Buffer) (queued, retired, apa
 	}
 	held, settling := names.waiting[peer]
 	if !settling {
+		if !isFake && !c.handler.checkPeers && !c.stale() {
+			// A new peer of a flow that goes the way of what is in use: the flow's, as its first one is.
+			if len(names.peers) < peerLimit {
+				names.peers[peer] = struct{}{}
+			}
+			c.noteLiteralLocked(names, dst)
+			queued, retired = c.enqueue(b)
+			return queued, retired, false
+		}
 		if isFake && len(names.alike)+len(names.waiting) >= fakeNameLimit {
 			return false, false, true
 		}
@@ -390,7 +402,7 @@ func (c *udpConn) settle(names *fakeNames, dst net.Destination, isFake bool) {
 		ctx, move = c.handler.inUse()
 	}
 	stale := c.route != nil && c.handler.inUse != nil && move != c.confirmed.Load()
-	if c.route != nil && c.handler.alike != nil && !c.handler.alike(ctx, c.route, dst) {
+	if c.route != nil && c.handler.alike != nil && (isFake || stale || c.handler.checkPeers) && !c.handler.alike(ctx, c.route, dst) {
 		// Under the table's lock no datagram to dst passes the ones that waited on its way to their flow.
 		c.handler.Lock()
 		defer c.handler.Unlock()

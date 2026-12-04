@@ -57,16 +57,6 @@ func (t *Handler) fakeAddress(address net.Address) bool {
 	return fakeDNSAddress(t.fakeDNS.Load(), address)
 }
 
-// realAddress looks up the address of the name a FakeDNS address stands for (fakeDNSRealAddress).
-func (t *Handler) realAddress(fake net.Address) (net.Address, error) {
-	return fakeDNSRealAddress(t.ctx, t.fakeDNS.Load(), fake)
-}
-
-// sharesRoute reports whether a destination goes the way of the socket's flow (destinationSharesRoute).
-func (t *Handler) sharesRoute(flow *routing_session.FlowRoute, dst net.Destination) bool {
-	return destinationSharesRoute(t.dispatcher, t.fakeDNS.Load(), flow, dst)
-}
-
 // fakeDNSAddress reports an address FakeDNS gave out for a name; engine is the instance's FakeDNS pool, nil
 // without one. The TUN and SocketFlows share it and the two below (Elarni).
 func fakeDNSAddress(engine *dns.FakeDNSEngineRev0, address net.Address) bool {

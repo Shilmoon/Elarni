@@ -631,7 +631,10 @@ struct NativeControlChecks {
     _ = try await messenger.call("configureAutomation", arguments: ["schemaVersion": 1, "enabled": true,
       "policy": "lowestLatency", "subscriptionID": try store.subscriptionID(nodeID: current), "nodeIDs": [current, other],
       "targets": [["id": "one", "url": "https://one.invalid/", "expectedStatus": 204, "expectedBody": ""]]])
-    controller.automation.pathChanged("fixture", available: true, now: 0)
+    var clock = 0.0
+    controller.automationNow = { clock }
+    controller.automationSleep = { clock += $0 }
+    controller.automation.pathChanged("fixture", available: true, now: clock)
     var samples = 0
     controller.automationProbe = { _ in
       samples += 1

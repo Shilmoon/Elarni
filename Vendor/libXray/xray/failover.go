@@ -243,7 +243,7 @@ func StartFailover(spec FailoverSpec) error {
 func startFailover(spec FailoverSpec, timings failoverTimings) error {
 	coreServerMu.Lock()
 	defer coreServerMu.Unlock()
-	if coreServer == nil || !coreServer.IsRunning() {
+	if coreServer == nil || !coreServer.IsHealthy() {
 		return errors.New("xray is not running")
 	}
 	if coreFailover != nil {
@@ -818,7 +818,7 @@ func (f *failover) run(ctx context.Context) {
 			return
 		case <-ticker.C:
 		}
-		if !f.server.IsRunning() {
+		if !f.server.IsHealthy() {
 			return
 		}
 		now := time.Now()

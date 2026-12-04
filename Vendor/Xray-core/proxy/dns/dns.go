@@ -282,7 +282,10 @@ func (h *Handler) Process(ctx context.Context, link *transport.Link, d internet.
 		accessMessage = &snapshot
 	}
 	scopedDialContext := func(now context.Context) context.Context {
-		dialCtx := now
+		dialCtx := ctx
+		if pinned := routing.PinnedFromContext(now); pinned != nil {
+			dialCtx = routing.ContextWithPinned(dialCtx, pinned)
+		}
 		if accessMessage != nil {
 			own := *accessMessage
 			dialCtx = log.ContextWithAccessMessage(dialCtx, &own)

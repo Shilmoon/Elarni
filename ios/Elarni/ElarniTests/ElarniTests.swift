@@ -3074,7 +3074,6 @@ private final class FixtureSession: NETunnelProviderSession {
   var logReads: [Int] = []
   // Where the core's own selector stands, in the state answer; nil for a core with one server.
   var failover: [String: Any]?
-  var generation = 1
   // "adopted", a refusal's code, "lost" (takes the plan, then no answer) or "dropped" (no answer, nothing taken).
   var adoptReply = "adopted"
   var adopts = 0

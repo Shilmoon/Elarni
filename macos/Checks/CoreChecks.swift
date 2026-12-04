@@ -132,6 +132,7 @@ private final class LostCore: XrayCore, @unchecked Sendable {
   func metrics() async -> [String: UInt64] { [:] }
   func passesTraffic(url: String, timeout: Int) async -> Bool { false }
   func transfer(url: String, timeout: Int, idleMs: Int?) async -> String { "inconclusive" }
+  func failover() async -> ProviderFailoverStatus? { nil }
   func socketPathChanged() async -> Bool { false }
   func moveOpenedConnections() async {}
   #if DEBUG
