@@ -107,6 +107,8 @@ class Automation(saved: JSONObject) {
     companion object {
         /** Seconds between health probes; instrumentation shortens it instead of waiting out production timing. */
         @Volatile var healthInterval = 30.0
+        /** Timeout in seconds for each candidate probe in a recovery/optimization round; instrumentation shortens it. */
+        @Volatile var roundProbeTimeout = 5
         /** Seconds between liveness checks while traffic stalls or the last one failed; instrumentation shortens it. */
         @Volatile var livenessInterval = 60.0
         val defaultTargets: JSONArray get() = JSONArray(listOf(

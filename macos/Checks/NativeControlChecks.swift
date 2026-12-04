@@ -846,27 +846,54 @@ struct NativeControlChecks {
     }
     try store.rollbackPublication()
 
-    // 4. An in-flight metrics reply carrying a candidate's digest arriving AFTER rollback must not
-    //    apply transferPassed/transferStalled to the restored previous server.
+    // 4. An in-flight metrics reply carrying a rolled-back candidate's digest arriving AFTER rollback
+    //    must not apply transferPassed/transferStalled to the restored previous server, whereas a
+    //    reply from the restored server, a legitimately divergent kept plan, or an empty digest must.
     let candidatePlan = try pubController.makePlan(secretRef: store.outboundRef(nodeID: other),
       routingRevision: store.routing.runtimeRevision(subscriptionID: store.subscriptionID(nodeID: other)))
     let currentDigest = Data(SHA256.hash(data: running)).base64EncodedString()
     let candidateDigest = Data(SHA256.hash(data: candidatePlan)).base64EncodedString()
     guard currentDigest != candidateDigest else { throw Failure(message: "distinct digests fixture") }
+    // Run an actual failed switch to `other` that rolls back to `current`.
+    pubManager.saveError = NSError(domain: NEVPNErrorDomain, code: 5)
+    do {
+      _ = try await pubMessenger.call("selectNode", arguments: ["id": other])
+      throw Failure(message: "expected selectNode rollback fixture to fail")
+    } catch {}
+    guard store.selectedNodeID() == current, !store.runtimeReconciliationRequired else {
+      throw Failure(message: "rollback fixture did not restore selected node cleanly")
+    }
     let serverKey = pubController.stallServer(current)
     // Establish a stall hold on the current server (one restart already spent on this stall).
     _ = pubController.automation.transferRead(server: serverKey, session: "fixture:1", stalled: true, passed: false, now: 10)
     guard pubController.automation.restartForStall(server: serverKey) else { throw Failure(message: "first stall restart expected") }
     guard !pubController.automation.restartForStall(server: serverKey) else { throw Failure(message: "hold expected after first stall restart") }
-    // A late reply from candidate B with transferPassed=true arrives after rollback restored A.
+    // A late reply from rolled-back candidate B with transferPassed=true arrives after rollback restored A.
     pubManager.fixtureSession.transferStalled = false
     pubManager.fixtureSession.transferPassed = true
     pubManager.fixtureSession.configurationDigest = candidateDigest
     _ = try await pubMessenger.call("state")
     guard !pubController.automation.restartForStall(server: serverKey) else {
-      throw Failure(message: "a late reply from another plan cleared the restored server's stall hold")
+      throw Failure(message: "a late reply from a rolled-back candidate cleared the restored server's stall hold")
     }
-    // A matching reply from server A itself DOES clear the hold.
+    // A reply whose digest diverges for a legitimate reason (e.g. a kept plan after refresh or a moved
+    // routing revision, NOT a rolled-back candidate) MUST still apply transferRead.
+    pubManager.fixtureSession.configurationDigest = Data(SHA256.hash(data: Data("kept-running-plan".utf8))).base64EncodedString()
+    _ = try await pubMessenger.call("state")
+    guard pubController.automation.restartForStall(server: serverKey) else {
+      throw Failure(message: "a reply from a legitimately divergent kept plan did not clear the stall hold")
+    }
+    // Re-arm the stall hold and verify an omitted/empty configurationDigest still applies transferRead.
+    _ = pubController.automation.transferRead(server: serverKey, session: "fixture:1", stalled: true, passed: false, now: 20)
+    guard !pubController.automation.restartForStall(server: serverKey) else { throw Failure(message: "hold expected before empty-digest check") }
+    pubManager.fixtureSession.configurationDigest = nil
+    _ = try await pubMessenger.call("state")
+    guard pubController.automation.restartForStall(server: serverKey) else {
+      throw Failure(message: "a reply with no configurationDigest did not clear the stall hold")
+    }
+    // Re-arm and verify a matching reply from server A itself clears the hold as well.
+    _ = pubController.automation.transferRead(server: serverKey, session: "fixture:1", stalled: true, passed: false, now: 30)
+    guard !pubController.automation.restartForStall(server: serverKey) else { throw Failure(message: "hold expected before matching-digest check") }
     pubManager.fixtureSession.configurationDigest = currentDigest
     _ = try await pubMessenger.call("state")
     guard pubController.automation.restartForStall(server: serverKey) else {

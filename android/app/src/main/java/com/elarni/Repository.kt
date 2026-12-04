@@ -1248,15 +1248,16 @@ class Repository(private val app: ElarniApplication) {
                         val order = config.strings("nodeIDs").let { ids -> if (healthy) ids else automation.recoveryOrder(ids, catalog.selected,
                             ids.filter { id -> runCatching { Automation.tcp443(catalog.node(id).mapObject("config")) }.getOrDefault(false) }.toSet(), russian) }
                         // As on the other platforms the round ends 60 s after it began: it runs inside the tick, which holds the lock.
+                        val probeTimeout = Automation.roundProbeTimeout.coerceIn(1, 15)
                         val deadline = Automation.clock() + 60
                         for (id in automation.round(order, catalog.selected, time)) {
                             check(generation)
-                            if (Automation.clock() + 5 > deadline) break
+                            if (Automation.clock() + probeTimeout > deadline) break
                             // Like the health check, a candidate qualifies on the targets that answer.
                             var cut = false
                             val values = targets.mapNotNull { target ->
-                                if (cut || Automation.clock() + 5 > deadline) { cut = true; null }
-                                else runCatching { engine.probe(catalog, id, target.copy().put("protocol", "proxy").put("method", "GET").put("timeout", 5)).getDouble("latencyMs") }.getOrNull()
+                                if (cut || Automation.clock() + probeTimeout > deadline) { cut = true; null }
+                                else runCatching { engine.probe(catalog, id, target.copy().put("protocol", "proxy").put("method", "GET").put("timeout", probeTimeout)).getDouble("latencyMs") }.getOrNull()
                             }
                             // One the deadline left unmeasured waits out the cooldown without counting as a failure.
                             if (cut && values.isEmpty()) { automation.cooldown[id] = time + 60; continue }

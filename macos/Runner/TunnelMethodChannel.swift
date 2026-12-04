@@ -65,6 +65,9 @@ final class TunnelMethodChannel {
   // The connection whose success the state poll last recorded: node, revision, provider instance, generation and plan digest.
   private var recordedSession: String?
   private var recordedSessionMatched = false
+  // Digests of candidate plans rolled back during this connection, so a late metrics reply
+  // from a failed candidate cannot clear or trigger stall state on the restored server.
+  var rolledBackPlanDigests: Set<String> = []
   // The provider instance whose version the app last compared with its own.
   private var versionCheckedInstance: String?
   var automationNow: () -> Double = { ProcessInfo.processInfo.systemUptime }
@@ -1009,7 +1012,7 @@ final class TunnelMethodChannel {
         do {
           let routing = try store.routing.runtimeRevision(subscriptionID: store.subscriptionID(nodeID: node))
           let plan = try makePlan(secretRef: store.outboundRef(nodeID: node), routingRevision: routing)
-          let matched = !digest.isEmpty && digest == Data(SHA256.hash(data: plan)).base64EncodedString()
+          let matched = !digest.isEmpty && digest == Self.planDigest(plan)
           recordedSessionMatched = matched
           if matched {
             try store.recordSuccess(nodeID: node, revision: revision, session: "\(instance):\(generation)")
@@ -1018,9 +1021,12 @@ final class TunnelMethodChannel {
         } catch { /* A failed history write must not change the connection; the next poll tries again. */ }
       }
       // A newly confirmed stall makes the health check due now, as on desktop and Android; the app's
-      // state poll reads the provider every second. Only apply verdicts whose plan digest matches the
-      // currently selected server (an in-flight reply from a candidate can arrive after rollback).
-      if recordedSessionMatched,
+      // state poll reads the provider every second. Only drop verdicts whose non-empty digest names
+      // a rolled-back candidate plan that differs from the selected server's plan; keep applying them
+      // when the running plan legitimately diverges (for example a kept plan after refresh, a newer
+      // routing revision, or an omitted digest).
+      let staleCandidateReply = !digest.isEmpty && !recordedSessionMatched && rolledBackPlanDigests.contains(digest)
+      if !staleCandidateReply,
          automation.transferRead(server: stallServer(node), session: "\(instance):\(generation)",
                                  stalled: object["transferStalled"] as? Bool == true,
                                  passed: object["transferPassed"] as? Bool == true, now: automationNow()),
@@ -1029,6 +1035,20 @@ final class TunnelMethodChannel {
       }
     }
     return object
+  }
+
+  nonisolated static func planDigest(_ plan: Data) -> String {
+    Data(SHA256.hash(data: plan)).base64EncodedString()
+  }
+
+  func noteRolledBackPlan(_ candidate: Data, restored previous: Data?) {
+    let candidateDigest = Self.planDigest(candidate)
+    if let previous {
+      let previousDigest = Self.planDigest(previous)
+      rolledBackPlanDigests.remove(previousDigest)
+      guard candidateDigest != previousDigest else { return }
+    }
+    rolledBackPlanDigests.insert(candidateDigest)
   }
 
   /// The pubspec version, in the version+build form the desktop builds report.
@@ -1353,6 +1373,7 @@ final class TunnelMethodChannel {
     let removed = try store.beginPublication(candidate)
     var released = selected == nil || selected?.connection.status == .disconnected || selected?.connection.status == .invalid
     var applied = false
+    var appliedPlan: Data?
     var stopped = false
     var stoppedIntent = false
     var perAppTargetGone = false
@@ -1373,6 +1394,7 @@ final class TunnelMethodChannel {
               try requireProbePolicy(subscriptionID: store.subscriptionID(nodeID: node))
               try await applyRefreshPlan(context.plan, previous: previousPlan, selected: selected, health: context)
               applied = true
+              appliedPlan = context.plan
               try store.commitSelection(nodeID: node)
               replaced = true
               released = true
@@ -1398,6 +1420,7 @@ final class TunnelMethodChannel {
             if case .plan(let plan) = next {
               if let plan {
                 try await applyRefreshPlan(plan, previous: previousPlan, selected: active ? selected : nil, health: nil)
+                appliedPlan = plan
               }
               applied = true
             }
@@ -1429,6 +1452,7 @@ final class TunnelMethodChannel {
         case .plan(let plan):
           if let plan {
             try await applyRefreshPlan(plan, previous: previousPlan, selected: active ? selected : nil, health: nil)
+            appliedPlan = plan
           }
           applied = true
           released = true
@@ -1446,6 +1470,7 @@ final class TunnelMethodChannel {
     } catch {
       // Restore durable state even when Stop cancelled this operation. Stop owns the next transition.
       try store.rollbackPublication()
+      if active, let appliedPlan { noteRolledBackPlan(appliedPlan, restored: previousPlan) }
       if !Task.isCancelled, stoppedIntent { try commands.persist(.connected) }
       if !Task.isCancelled, active, applied || stopped, let selected, let previousPlan {
         if !stopped { try await switchProvider(plan: previousPlan, selected: selected) }
@@ -1515,6 +1540,7 @@ final class TunnelMethodChannel {
       try Task.checkCancellation()
       try await persistPlan(plan)
     } catch {
+      if selected != nil { noteRolledBackPlan(plan, restored: previous) }
       if activated, !Task.isCancelled, let selected, let previous {
         do {
           try await switchProvider(plan: previous, selected: selected)

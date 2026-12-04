@@ -959,6 +959,7 @@ extension TunnelMethodChannel {
       try requireAutomationContext(candidate)
       try store.finishSelectionPublication(nodeID: candidate.nodeID)
     } catch {
+      noteRolledBackPlan(candidate.plan, restored: previous.plan)
       try store.rollbackPublication(recoveringAfterInterruption: true)
       // The mark is this switch's own until the previous plan is back or the way back fails.
       beginPublicationRestoration()

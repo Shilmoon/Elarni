@@ -1061,6 +1061,7 @@ class AndroidVpnE2E {
     // in both cases.
     @Test fun speedKeepsUpdatingWhileACommandHoldsTheLock() {
         Automation.healthInterval = 1.0
+        Automation.roundProbeTimeout = 2
         try { SocksFixture().use { upstream -> ServerSocket(0, 4, InetAddress.getByName("127.0.0.1")).use { silent ->
             call("import", obj("text" to "socks://127.0.0.1:${upstream.port}#Primary\nsocks://127.0.0.1:${silent.localPort}#Silent1\nsocks://127.0.0.1:${silent.localPort}#Silent2\nsocks://127.0.0.1:${silent.localPort}#Silent3"))
             val catalog = snapshot()
@@ -1073,20 +1074,26 @@ class AndroidVpnE2E {
             assertFalse(snapshot().settings.optBoolean("monitoringEnabled"))
             val fast = 100_000L
             ui.waitUntil(10_000) { repo.state.value.rate.let { it != null && it.up < fast } }
-            // 1. A test of a server that never answers holds the lock for its whole timeout.
+            // 1. A command holding the repository lock (injected wait, as in e_systemPagesAnswerWhileACommandHoldsTheLock).
+            val held = java.util.concurrent.CountDownLatch(1)
+            val release = java.util.concurrent.CountDownLatch(1)
             val executor = Executors.newSingleThreadExecutor()
-            val probe = executor.submit {
-                runCatching { call("ping", obj("id" to silents.first(), "protocol" to "proxy", "url" to "http://10.0.2.2:$httpPort/", "timeout" to 15, "expectedStatus" to 200, "expectedBody" to "")) }
+            val holder = executor.submit {
+                runCatching { runBlocking { repo.execute("read", unless = { held.countDown(); release.await(); true }) } }
             }
             try {
-                ui.waitUntil(5_000) { repo.state.value.working }
+                assertTrue("The command never took the lock", held.await(10, java.util.concurrent.TimeUnit.SECONDS))
                 try { ui.waitUntil(10_000) { upload(256 * 1024); repo.state.value.rate.let { it != null && it.up >= fast } } }
                 catch (_: androidx.compose.ui.test.ComposeTimeoutException) { }
                 val rate = repo.state.value.rate
-                assertTrue("The speed stood still while the test held the lock: $rate", rate != null && rate.up >= fast)
-                assertTrue("The speed moved only once the test ended", repo.state.value.working)
-            } finally { probe.get(30, java.util.concurrent.TimeUnit.SECONDS); executor.shutdown() }
-            // 2. The service's own monitor tick probes 3 silent candidates (15 s total) while holding the lock.
+                assertTrue("The speed stood still while the command held the lock: $rate", rate != null && rate.up >= fast)
+                assertTrue("The speed moved only once the command ended", !holder.isDone)
+            } finally {
+                release.countDown()
+                holder.get(10, java.util.concurrent.TimeUnit.SECONDS)
+                executor.shutdown()
+            }
+            // 2. The service's own monitor tick probes 3 silent candidates (short injected 2 s timeout each) while holding the lock.
             ui.waitUntil(10_000) { repo.state.value.rate.let { it != null && it.up < fast } }
             call("automation", obj("configuration" to obj("schemaVersion" to 1, "enabled" to true, "policy" to "lowestLatency",
                 "subscriptionID" to catalog.sources.single().getString("id"), "nodeIDs" to JSONArray(listOf(primary) + silents),
@@ -1100,7 +1107,13 @@ class AndroidVpnE2E {
             val roundRate = repo.state.value.rate
             assertTrue("The speed stood still while the service tick probed candidates: $roundRate", roundRate != null && roundRate.up >= fast)
             assertTrue("The speed moved only once the service tick's round ended", tickHoldsLock())
-        } } } finally { Automation.healthInterval = 30.0 }
+        } } } finally {
+            // Cancel any in-flight round and wait for disconnect so it never holds the lock into the next test.
+            repo.requestStop()
+            ui.waitUntil(10_000) { repo.state.value.connection == "disconnected" }
+            Automation.healthInterval = 30.0
+            Automation.roundProbeTimeout = 5
+        }
     }
 
     @Test fun untrustedWiFiConnectsOncePerJoin() {

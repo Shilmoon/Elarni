@@ -133,6 +133,7 @@ extension TunnelMethodChannel {
       debugOSDisconnectedAtMs = completedAt
 #endif
       try commands.requireReadableIntent()
+      rolledBackPlanDigests.removeAll()
       return
     }
     try await prepareProviderStop(selected)
@@ -141,6 +142,7 @@ extension TunnelMethodChannel {
     catch is CancellationError { throw CancellationError() }
     catch { suspensionFailed = true }
     try await disconnectAndWait(since: stopRequestedAt)
+    rolledBackPlanDigests.removeAll()
     if suspensionFailed { throw RunnerTunnelError.onDemandSuspensionFailed }
     try commands.requireReadableIntent()
     try? subscriptions?.reclaimRetiredSecrets()
@@ -311,6 +313,7 @@ extension TunnelMethodChannel {
       } catch {
         // Even cancellation must retain a durable obligation to reconcile the
         // provider/OS plan. Stop owns the next transition after cancellation.
+        noteRolledBackPlan(candidate, restored: previousPlan)
         try store.rollbackPublication(recoveringAfterInterruption: true)
         // The mark is this switch's own until the previous plan is back or the way back fails.
         beginPublicationRestoration()
@@ -547,6 +550,7 @@ extension TunnelMethodChannel {
       retainingProtection: commands.intent == .connected && settingsStore.current.includeAllNetworks,
       configurationChanged: configurationChanged, untrustedWiFi: untrustedWiFiArmed)
     manager = selected
+    rolledBackPlanDigests.remove(Self.planDigest(plan))
   }
   @MainActor
   func disconnectAndWait(since stopRequestedAt: Date = Date()) async throws {
