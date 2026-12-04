@@ -2,6 +2,7 @@ package tuic
 
 import (
 	"context"
+	"crypto/tls"
 	"encoding/binary"
 	"errors"
 	"net"
@@ -12,7 +13,9 @@ import (
 	"testing"
 	"time"
 
+	quicgo "github.com/sagernet/quic-go"
 	quic "github.com/sagernet/sing-quic/tuic"
+	M "github.com/sagernet/sing/common/metadata"
 	xnet "github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/features/dns"
 	"github.com/xtls/xray-core/features/outbound"
@@ -674,5 +677,114 @@ func TestStepEndInterruptsRetiredPendingHandshakeOffer(t *testing.T) {
 				t.Errorf("%d handshakes on the fresh upstream, want 1", n)
 			}
 		})
+	}
+}
+
+// A caller context cancellation or short caller deadline during DialContext or tlsAdapter.dial
+// must not settle as a server failure (no backoff step, no h.err overwrite), and a refused flow
+// that sees a context error in latest() with no active step starts its own handshake.
+func TestCallerContextErrorDoesNotSettleAsServerFailure(t *testing.T) {
+	t.Cleanup(internet.SetRedialSteps(5 * time.Second))
+
+	// 1. DialContext with a canceled context releases admission without starting a step.
+	silent, err := net.ListenPacket("udp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer silent.Close()
+
+	h := &handshakes{}
+	sd := &socketDialer{sockets: make(map[*ownedSocket]struct{}), handshakes: h}
+	defer sd.Close()
+	canceled, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, err := sd.DialContext(canceled, "udp", M.SocksaddrFromNet(silent.LocalAddr())); !errors.Is(err, context.Canceled) {
+		t.Fatalf("DialContext with canceled ctx returned %v, want context.Canceled", err)
+	}
+	if _, running := h.Step(); running {
+		t.Fatal("canceled DialContext started a redial backoff step")
+	}
+	if got := h.latest(); !errors.Is(got, errRedialWait) {
+		t.Fatalf("canceled DialContext stored %v in handshakes.err", got)
+	}
+
+	// 2. tlsAdapter.Dial with a caller deadline shorter than handshakeTimeout releases admission
+	// without starting a step, so the next live flow is admitted immediately.
+	h2 := &handshakes{}
+	sd2 := &socketDialer{sockets: make(map[*ownedSocket]struct{}), handshakes: h2}
+	defer sd2.Close()
+	conn, err := sd2.DialContext(context.Background(), "udp", M.SocksaddrFromNet(silent.LocalAddr()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	adapter := &tlsAdapter{
+		config:     &tls.Config{ServerName: "localhost", InsecureSkipVerify: true, NextProtos: []string{"h3"}},
+		timeout:    5 * time.Second,
+		handshakes: h2,
+	}
+	shortCtx, cancelShort := context.WithTimeout(context.Background(), 30*time.Millisecond)
+	defer cancelShort()
+	if _, err := adapter.Dial(shortCtx, conn, &quicgo.Config{HandshakeIdleTimeout: 5 * time.Second}); err == nil {
+		t.Fatal("tlsAdapter.Dial succeeded against silent server")
+	}
+	conn.Close()
+	if _, running := h2.Step(); running {
+		t.Fatal("caller deadline in tlsAdapter.Dial started a redial backoff step")
+	}
+	if got := h2.latest(); !errors.Is(got, errRedialWait) {
+		t.Fatalf("caller deadline in tlsAdapter.Dial stored %v in handshakes.err", got)
+	}
+	if err := h2.admit(); err != nil {
+		t.Fatalf("next flow after caller deadline was not admitted: %v", err)
+	}
+	h2.release()
+
+	// 3. A real handshake timeout (caller ctx still alive) still counts as a server failure.
+	conn2, err := sd2.DialContext(context.Background(), "udp", M.SocksaddrFromNet(silent.LocalAddr()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := adapter.Dial(context.Background(), conn2, &quicgo.Config{HandshakeIdleTimeout: 30 * time.Millisecond}); err == nil {
+		t.Fatal("tlsAdapter.Dial succeeded against silent server")
+	}
+	conn2.Close()
+	if _, running := h2.Step(); !running {
+		t.Fatal("real server handshake timeout did not start a redial backoff step")
+	}
+
+	// 4. In open(), if a flow gets errRedialWait while latest() holds a context error and no step
+	// is running, it retries and starts its own handshake on the live server.
+	r := newRelay(t, startService(t, echo{}))
+	c := tuicClient(t, r)
+	u, err := c.initialize(context.Background(), noGateway{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	u.handshakes.mu.Lock()
+	u.handshakes.err = context.DeadlineExceeded
+	u.handshakes.mu.Unlock()
+
+	var attempts int
+	var gotConn net.Conn
+	ctx, cancelLive := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancelLive()
+	err = c.open(ctx, noGateway{}, func(ctx context.Context, client *quic.Client) error {
+		attempts++
+		if attempts == 1 {
+			return errRedialWait
+		}
+		var dialErr error
+		gotConn, dialErr = client.DialConn(ctx, M.ParseSocksaddr("127.0.0.1:80"))
+		return dialErr
+	})
+	if err != nil {
+		t.Fatalf("open did not retry when latest() was a context error: %v", err)
+	}
+	defer gotConn.Close()
+	if attempts != 2 {
+		t.Fatalf("open made %d attempts, want 2", attempts)
+	}
+	if err := echoes(gotConn); err != nil {
+		t.Fatalf("flow after retry broke: %v", err)
 	}
 }

@@ -255,12 +255,19 @@ func (c *Client) open(ctx context.Context, dialer internet.Dialer, flow func(con
 		if err = flow(ctx, u.Client); err == nil {
 			return nil
 		}
-		if !goerrors.Is(err, errRetired) {
-			break
+		if goerrors.Is(err, errRetired) {
+			continue
 		}
-	}
-	if goerrors.Is(err, errRedialWait) { // the handshake the flow came for failed meanwhile
-		err = u.handshakes.latest()
+		if goerrors.Is(err, errRedialWait) { // the handshake the flow came for failed meanwhile
+			latest := u.handshakes.latest()
+			if ctx.Err() == nil && (goerrors.Is(latest, context.Canceled) || goerrors.Is(latest, context.DeadlineExceeded)) {
+				if _, running := u.handshakes.Step(); !running {
+					continue
+				}
+			}
+			err = latest
+		}
+		break
 	}
 	if retired := c.fallback(ctx); retired == nil || flow(ctx, retired.Client) != nil {
 		return err
@@ -473,7 +480,11 @@ func (d *socketDialer) DialContext(ctx context.Context, network string, destinat
 	}
 	conn, err := d.dialServer(ctx, destination)
 	if err != nil {
-		d.handshakes.settle(err, nil, nil)
+		if isCallerContextErr(ctx, err) {
+			d.handshakes.release()
+		} else {
+			d.handshakes.settle(err, nil, nil)
+		}
 	}
 	return conn, err
 }
@@ -776,7 +787,11 @@ func (c *tlsAdapter) dial(ctx context.Context, conn net.Conn, config *quicgo.Con
 	quicConn, err := c.handshake(ctx, conn, config, dial)
 	if c.handshakes != nil {
 		if err != nil {
-			c.handshakes.settle(err, nil, nil)
+			if isCallerContextErr(ctx, err) {
+				c.handshakes.release()
+			} else {
+				c.handshakes.settle(err, nil, nil)
+			}
 		} else {
 			c.handshakes.settle(nil, quicConn.HandshakeComplete(), quicConn.Context().Done())
 		}
@@ -982,8 +997,25 @@ func (h *handshakes) settle(err error, answered, ended <-chan struct{}) {
 	}()
 }
 
+// isCallerContextErr reports whether err came from the caller/dial context ending rather than from
+// the server (distinguishing caller deadlines from handshakeTimeout when ctx.Err() == nil).
+func isCallerContextErr(ctx context.Context, err error) bool {
+	return ctx.Err() != nil || goerrors.Is(err, context.Canceled)
+}
+
+// release drops the admitted handshake without recording a server result or starting a back-off
+// step (for example when a caller's context ended mid-handshake).
+func (h *handshakes) release() {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if p := h.open; p != nil && !p.settled {
+		p.settled = true
+		h.open = nil
+	}
+}
+
 // settleLocked settles p with err, unless it was settled; an older handshake never overrides the
-// result of a newer one. A closed upstream or probe tells nothing of the server.
+// result of a newer one. A closed upstream, canceled context or probe tells nothing of the server.
 func (h *handshakes) settleLocked(p *handshake, err error) {
 	if p.settled {
 		return
@@ -993,6 +1025,9 @@ func (h *handshakes) settleLocked(p *handshake, err error) {
 		h.open = nil
 	}
 	if p.seq <= h.applied {
+		return
+	}
+	if goerrors.Is(err, context.Canceled) {
 		return
 	}
 	h.applied, h.err = p.seq, err
