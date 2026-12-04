@@ -224,6 +224,11 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
 - For contributors: Rust tests and other development builds keep only line tables for debugging
   (`debug = "line-tables-only"`), so backtraces still give file and line. On the Mac a clean build
   of the test targets took 25 s instead of 32 s and `target/debug` was 1.8 GB instead of 2.4 GB.
+- For contributors: `elarni-domain` now pins a golden routing-explain fixture
+  (`native/elarni-domain/tests/fixtures/routing_explain.json`, regenerable with
+  `ELARNI_UPDATE_FIXTURES=1`) covering all five explain operations, ports the remaining Dart
+  `rule_check_test` IDNA, trailing-dot, prefix-case and uncertainty cases to Rust, and aligns
+  `check_target` (`wire_name`) with `punycode_site`'s UTS #46 case folding.
 
 ### Fixed
 

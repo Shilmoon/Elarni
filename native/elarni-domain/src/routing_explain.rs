@@ -354,16 +354,14 @@ fn forbidden(c: char) -> bool {
 /// compiler's punycode_site writes a site rule (url::Host::parse) and TLS and DNS carry a name.
 /// None when it cannot be a host name.
 fn wire_name(name: &str) -> Option<String> {
-    // Full stops of other scripts, which IDNA reads as dots.
-    let lower = name.to_lowercase().replace(['。', '．', '｡'], ".");
-    if lower.chars().any(forbidden) {
+    if name.chars().any(forbidden) {
         return None;
     }
-    if lower.is_ascii() {
-        return Some(lower);
+    if name.is_ascii() {
+        return Some(name.to_ascii_lowercase());
     }
-    match url::Host::parse(&lower) {
-        Ok(url::Host::Domain(domain)) => Some(domain),
+    match url::Host::parse(name) {
+        Ok(url::Host::Domain(domain)) if !domain.is_empty() => Some(domain),
         _ => None,
     }
 }
@@ -1679,7 +1677,7 @@ const SITE_PREFIXES: [&str; 9] = [
 /// Whether [rule] stored in a site field has no recognized prefix, so Xray matches any name that
 /// contains it (even if the text looks like an IP address or starts with `!`).
 fn is_plain_site_rule(rule: &str) -> bool {
-    match rule.split_once(':') {
+    match rule.trim().split_once(':') {
         None => true,
         Some((prefix, _)) => !SITE_PREFIXES.contains(&prefix),
     }
