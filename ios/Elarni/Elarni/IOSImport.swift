@@ -106,8 +106,13 @@ enum IOSImport {
       } catch {
         visionError = error
       }
-      if values.isEmpty {
-        // Fall back to CPU Core Image whenever Vision throws or yields no codes (e.g. headless Simulator VMs).
+#if targetEnvironment(simulator)
+      let shouldTryCoreImage = values.isEmpty
+#else
+      let shouldTryCoreImage = visionError != nil
+#endif
+      if shouldTryCoreImage {
+        // Fall back to CPU Core Image when Vision throws (or yields no codes in Simulator VMs).
         values = decodeQRWithCoreImage(image)
       }
       guard !values.isEmpty else { throw visionError ?? IOSAppError.invalidFile }
