@@ -23,6 +23,8 @@ final class TunnelMethodChannel {
   static weak var shared: TunnelMethodChannel?
   var automation = AutomationPolicy()
   var automationConfiguration = AutomationConfiguration()
+  /// Test hook for standalone CLI checks without a bundled elarni-core executable.
+  var validatePlanOverride: ((Data) async throws -> Void)?
   var automationUnreadable = false
   var automationStatus = "disabled"
   var automationCandidateFailures: [String: String] = [:]
@@ -217,18 +219,31 @@ final class TunnelMethodChannel {
             }
             var id = ""
             try await self.commands.perform { id = try store.registerProfiles(content) }
-            result(self.refreshMap(try await store.refresh(id: id), id: id))
+            // What the user imports, a subscription or a local server, selects its first server when none is selected (D-6).
+            result(self.refreshMap(try await store.refresh(id: id, explicitImport: true), id: id))
             return
           }
           // Downloads must not occupy the connection command owner.
-          if ["refreshSubscription", "addSubscription", "refreshRoutingGeofiles", "refreshManagedLists"].contains(call.method) {
+          if ["refreshSubscription", "addSubscription", "refreshRoutingGeofiles", "refreshManagedLists",
+              "subscriptionAccountInfo"].contains(call.method) {
             let arguments = try Self.arguments(call)
             let store = try self.subscriptionStore()
-            if call.method == "addSubscription" {
+            if call.method == "subscriptionAccountInfo" {
+              // Asked when the subscription's details open (D-4). Only keeping what it taught (its format links, a
+              // hidden URL) waits for the command owner, and only when there is something to keep.
+              guard let id = arguments["id"] as? String else { throw SubscriptionError.invalidState }
+              let page = try await store.accountPage(subscriptionID: id)
+              if let page, store.learns(from: page) {
+                var learned = false
+                try await self.commands.perform { learned = try store.learn(from: page) }
+                if learned { self.channel.invokeMethod("subscriptionsChanged", arguments: nil) }
+              }
+              result(["info": page.map { $0.info as Any } ?? NSNull()])
+            } else if call.method == "addSubscription" {
               guard let url = arguments["url"] as? String else { throw SubscriptionError.invalidURL }
               var id = ""
               try await self.commands.perform { id = try store.register(urlText: url) }
-              result(self.refreshMap(try await store.refresh(id: id), id: id))
+              result(self.refreshMap(try await store.refresh(id: id, explicitImport: true), id: id))
             } else {
               guard let id = arguments["id"] as? String else { throw SubscriptionError.notFound }
               if call.method == "refreshSubscription" {
@@ -767,10 +782,20 @@ final class TunnelMethodChannel {
           result(Self.flutterError("save_failed"))
         } catch SubscriptionError.incompatibleProfile(let message) {
           result(FlutterError(code: "unsupported_profile", message: message, details: nil))
+        } catch SubscriptionError.noSupportedNodes {
+          result(FlutterError(code: "unsupported_profile", message: "No supported server configuration was found.", details: nil))
         } catch SubscriptionError.unencryptedServer {
           result(FlutterError(code: "unencrypted_server", message: "This server has no encryption: no TLS, REALITY or VLESS encryption. Elarni accepts such a server only on a private network.", details: nil))
         } catch SubscriptionError.invalidFeed {
           result(FlutterError(code: "invalid_profile", message: "The input is not a valid client profile or subscription.", details: nil))
+        } catch SubscriptionError.hwidRequired {
+          result(Self.flutterError("hwid_required"))
+        } catch SubscriptionError.hwidLimit {
+          result(Self.flutterError("hwid_limit"))
+        } catch SubscriptionError.feedTooLarge {
+          result(Self.flutterError("input_too_large"))
+        } catch SubscriptionError.invalidURL {
+          result(Self.flutterError("invalid_url"))
         } catch RunnerTunnelError.invalidState, RunnerTunnelError.bridgeLost, RunnerTunnelError.protectedRestartForbidden {
           result(Self.flutterError("connection_failed"))
         } catch RunnerTunnelError.notPrepared {
@@ -852,7 +877,7 @@ final class TunnelMethodChannel {
         } else {
           var id = ""
           try await commands.perform { id = try store.registerProfiles(value) }
-          _ = try await store.refresh(id: id)
+          _ = try await store.refresh(id: id, explicitImport: true)
           notice = refreshNotices.removeValue(forKey: id) ?? notice
         }
       } catch RoutingStoreError.noSelectedSubscription { failure = failure ?? Self.noSelectionMessage }
@@ -1257,6 +1282,10 @@ final class TunnelMethodChannel {
       return subscriptions
     }
     let store = try makeSubscriptions()
+    store.recovery = { [weak self] in
+      guard let self else { return (false, []) }
+      return (self.automationConfiguration.enabled, self.automationConfiguration.nodeIDs)
+    }
     store.autoUpdateInterval = { [weak self] in
       Double(self?.settingsStore.current.subscriptionAutoUpdateHours ?? 4) * 3600
     }
@@ -1449,7 +1478,6 @@ final class TunnelMethodChannel {
     // What the window called the selected server, which this publication may remove.
     let previousNode = store.selectedNodeID()
     let previousNames = previousNode.flatMap { store.names(nodeID: $0) }
-    let previousSubscription = previousNode.flatMap { try? store.subscriptionID(nodeID: $0) }
     let automatic = !candidate.interactive || Self.automaticPublication
     let removed = try store.beginPublication(candidate)
     var released = selected == nil || selected?.connection.status == .disconnected || selected?.connection.status == .invalid
@@ -1466,13 +1494,16 @@ final class TunnelMethodChannel {
       try await store.routing.prepareAssets(subscriptionID: store.selectedSubscriptionID())
       if removed {
         var replaced = false
-        if active, automationConfiguration.enabled, automationConfiguration.policy != .fixed {
-          let deadline = automationNow() + 60
-          let nodes = automation.round(nodes: automationConfiguration.nodeIDs, current: nil, now: automationNow())
-          for node in nodes {
-            try Task.checkCancellation()
-            guard automationNow() < deadline else { break }
-            guard let context = try? automationContext(nodeID: node) else { continue }
+        // As on the iPhone, another server takes over instead of a disconnect, in the shared merge's order (D-5):
+        // recovery's list first when it is on, then this subscription's servers. One bounded round tries them and
+        // keeps the first that works, which keeps the connection and its intent; a server of recovery's list is
+        // health-checked first when recovery may probe.
+        let probes = active && automationConfiguration.enabled && automationConfiguration.policy != .fixed
+        let deadline = automationNow() + 60
+        for node in store.refreshCandidates(candidate).prefix(10) {
+          try Task.checkCancellation()
+          guard automationNow() < deadline else { break }
+          if probes, let context = try? automationContext(nodeID: node) {
             do {
               try requireProbePolicy(subscriptionID: store.subscriptionID(nodeID: node))
               try await applyRefreshPlan(context.plan, previous: previousPlan, selected: selected, health: context,
@@ -1490,15 +1521,12 @@ final class TunnelMethodChannel {
             catch RunnerTunnelError.bridgeLost { throw RunnerTunnelError.bridgeLost }
             catch RunnerTunnelError.protectedRestartForbidden { throw RunnerTunnelError.protectedRestartForbidden }
             catch AutomationFailure.quarantine { throw AutomationFailure.quarantine }
-            catch { automationCandidateFailures[node] = "refreshReplacementFailed" }
+            catch AutomationFailure.unsupportedPolicy {
+              // Probing is forbidden under the active tunnel or routing policy (for example split routing added
+              // in this feed): fall through to normal handover without probing instead of disconnecting.
+            }
+            catch { automationCandidateFailures[node] = "refreshReplacementFailed"; continue }
           }
-        }
-        // As on the iPhone, another server takes over instead of a disconnect: recovery's first
-        // allowed server, else the removed one's subscription's first. It keeps the connection and its intent.
-        if !replaced, let previousSubscription,
-           let node = store.refreshFallback(allowed: automationConfiguration.nodeIDs,
-                                            automationEnabled: automationConfiguration.enabled,
-                                            removedFrom: previousSubscription) {
           do {
             let subscriptionID = try store.subscriptionID(nodeID: node)
             try await store.routing.prepareAssets(subscriptionID: subscriptionID)
@@ -1526,6 +1554,7 @@ final class TunnelMethodChannel {
             } else {
               released = true
             }
+            break
           } catch is CancellationError { throw CancellationError() }
           catch RunnerTunnelError.nodeSwitchRestoreFailed { throw RunnerTunnelError.nodeSwitchRestoreFailed }
           catch RunnerTunnelError.bridgeLost { throw RunnerTunnelError.bridgeLost }
@@ -1633,6 +1662,12 @@ final class TunnelMethodChannel {
       await reclaimRoutingFiles()
     }
     invalidateAutomation(configuration: true)
+    // Nothing took over the removed server, so the connection intent ended (D-5): so does recovery's episode,
+    // also when no tunnel ran.
+    if stopped {
+      automation.stop()
+      saveEpisode()
+    }
   }
 
   /// What a published refresh gives the provider for `node`: a plan, or none while nothing runs.
@@ -1751,6 +1786,7 @@ final class TunnelMethodChannel {
 
   @MainActor
   private func validateRefreshPlan(_ plan: Data) async throws {
+    if let validatePlanOverride { try await validatePlanOverride(plan); return }
     guard let object = try JSONSerialization.jsonObject(with: plan) as? [String: Any],
           let reference = object["secretRef"] as? String,
           let executable = Bundle.main.url(forAuxiliaryExecutable: "elarni-core") else {

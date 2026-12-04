@@ -987,6 +987,16 @@ private fun protocolParts(node: JSONObject): List<String> {
     }
 }
 
+// Display-only fallback: fill missing traffic/expiry counters from the live account page without persisting them.
+internal fun metadataWithAccountUsage(metadata: JSONObject, account: JSONObject?): JSONObject {
+    val liveUsage = account?.optJSONObject("usage") ?: return metadata
+    return metadata.copy().apply {
+        listOf("upload", "download", "total", "expire").forEach { key ->
+            if (!has(key) && !liveUsage.isNull(key)) put(key, liveUsage.get(key))
+        }
+    }
+}
+
 // Time left, data left and the remaining fraction, as the provider reports them.
 private fun quota(metadata: JSONObject): Triple<String, String, Float?> {
     val total = metadata.optLong("total", -1)
@@ -1031,13 +1041,20 @@ private fun quota(metadata: JSONObject): Triple<String, String, Float?> {
     val metadata = source.mapObject("metadata")
     val remote = source.has("url")
     val nodes = source.objects("nodes")
+    // D-4: whether the account is enabled and online is asked live from the provider's 3x-ui page each time the details
+    // show, after each refresh too; nothing shows while it loads or when the provider has no such page.
+    val account by produceState<JSONObject?>(null, id, remote, source.optDouble("lastSuccessfulFetch", 0.0)) {
+        value = if (remote) activity.repository.accountInfo(id) else null
+    }
     LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 4.dp, bottom = 24.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
         item { Column(Modifier.padding(bottom = 6.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
         val muted = MaterialTheme.colorScheme.onSurfaceVariant
         SettingsGroup {
             SettingsTile(tr(R.string.status), (if (!remote) tr(R.string.local_group_2) else sourceAttention(source)?.first ?: if (source.string("status") == "pending") tr(R.string.not_updated_yet) else tr(R.string.up_to_date)) +
                 if (source.has("lastSuccessfulFetch")) " · " + tr(R.string.updated_on, date(source.optDouble("lastSuccessfulFetch"))) else "")
-            if (!source.isNull("nextRefreshAt")) SettingsTile(tr(R.string.next_refresh), date(source.optDouble("nextRefreshAt")))
+            // The time the shared schedule refreshes at, which a changed interval moves from the last update, not the stored one.
+            val nextRefresh = remember(catalog, source) { if (source.isNull("nextRefreshAt")) null else runCatching { catalog.nextRefresh(source) }.getOrNull() }
+            if (nextRefresh != null) SettingsTile(tr(R.string.next_refresh), date(nextRefresh))
             if (remote) refreshes(source, catalog).let { (value, caption) ->
                 SettingsTile(tr(R.string.refreshes), value, below = { Text(caption, style = MaterialTheme.typography.bodySmall, color = muted) },
                     trailing = { TextButton({ navigate("sourceOptions", id) }, enabled = !busy) { Text(tr(R.string.change)) } })
@@ -1050,16 +1067,16 @@ private fun quota(metadata: JSONObject): Triple<String, String, Float?> {
             }
         }
         val notices = listOf("announcement" to tr(R.string.notice), "directiveNotice" to tr(R.string.configuration_notice), "skippedServers" to tr(R.string.servers_not_added), "dnsNotice" to "DNS", "bannerText" to tr(R.string.message)).filter { metadata.string(it.first).isNotEmpty() }
-        val facts = listOf("enabled" to tr(R.string.account_enabled), "online" to tr(R.string.online)).filter { metadata.has(it.first) }
+        val facts = listOf("enabled" to tr(R.string.account_enabled), "online" to tr(R.string.online)).mapNotNull { (key, title) -> (account?.opt(key) as? Boolean)?.let { title to it } }
         val links = source.mapObject("links").let { links -> listOf("support" to tr(R.string.support), "account" to tr(R.string.account), "banner" to metadata.string("bannerButtonText", tr(R.string.open_provider_page))).filter { links.string(it.first).isNotEmpty() }.map { (key, title) -> title to links.getString(key) } }
         if (remote || notices.isNotEmpty() || facts.isNotEmpty()) SettingsGroup(tr(R.string.provider)) {
             if (remote) {
-                val (time, data, fraction) = quota(metadata)
+                val (time, data, fraction) = quota(metadataWithAccountUsage(metadata, account))
                 SettingsTile(tr(R.string.time), time)
                 SettingsTile(tr(R.string.data), data, below = if (fraction == null) null else {{ LinearProgressIndicator(progress = { fraction }, modifier = Modifier.fillMaxWidth().padding(top = 8.dp).semantics { contentDescription = tr(R.string.data_remaining) }) }})
             }
             notices.forEach { (key, title) -> SettingsTile(title, when (key) { "directiveNotice" -> tr(R.string.unsupported_provider_directives); "skippedServers" -> tr(R.string.servers_not_added_text, metadata.string(key), metadata.string("skippedKinds")); "dnsNotice" -> tr(R.string.provider_dns_notice); else -> metadata.string(key) }) }
-            facts.forEach { (key, title) -> SettingsTile(title, if (metadata.optBoolean(key)) tr(R.string.yes) else tr(R.string.no)) }
+            facts.forEach { (title, value) -> SettingsTile(title, if (value) tr(R.string.yes) else tr(R.string.no)) }
             if (metadata.has("routingEnabled") && !metadata.optBoolean("routingEnabled")) SettingsTile(tr(R.string.provider_routing_is_disabled))
         }
         if (remote) {

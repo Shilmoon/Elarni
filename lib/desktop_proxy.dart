@@ -295,9 +295,17 @@ final class DesktopProxy {
   // Saved with a connection under the Kill switch setting: the start after
   // this app is killed, or quits for an update, can look nothing up.
   Map<String, List<String>> _tunnelNames = {};
+  // [explicitImport]: the warning came from the user's add or import, which
+  // its approval finishes (D-6); a missing last success does not say so.
   final Map<
     String,
-    ({String id, String format, List<String> chain, DateTime expires})
+    ({
+      String id,
+      String format,
+      List<String> chain,
+      DateTime expires,
+      bool explicitImport,
+    })
   >
   _challenges = {};
   Future<void> _links = Future<void>.value();
@@ -640,7 +648,10 @@ final class DesktopProxy {
   // Each server with what it compiles from besides its own config: the route
   // and settings it shares with other servers. A server that is not compiled
   // has neither; `error` is a per-app server that is gone, which fails the
-  // connect, not every catalog change.
+  // connect, not every catalog change. [checking]: the inputs that tell
+  // whether the compiler refuses a server (N-7): hidden servers too, and
+  // where a per-app server is gone, the context without per-app routing,
+  // which still refuses a server's own config.
   static Iterable<
     ({
       CatalogMap node,
@@ -649,7 +660,7 @@ final class DesktopProxy {
       String? error,
     })
   >
-  _compileInputs(DesktopCatalog catalog) sync* {
+  _compileInputs(DesktopCatalog catalog, {bool checking = false}) sync* {
     final settings = catalog.settings, assignments = catalog.assignments;
     final routes = {for (final route in catalog.routes) route['id']: route};
     final contexts = <String, ({CatalogMap? context, String? error})>{};
@@ -661,7 +672,10 @@ final class DesktopProxy {
       late final assetRevision = routing?['enabled'] == true
           ? routing!['assetRevision']
           : null;
-      for (final node in catalogList(source['nodes'])) {
+      for (final node in [
+        ...catalogList(source['nodes']),
+        if (checking) ...catalogList(source['hiddenNodes'] ?? const []),
+      ]) {
         final preference = node['ipPreference'] as String?;
         final shared = node['format'] != 'xrayProfile'
             ? (context: null, error: null)
@@ -677,6 +691,19 @@ final class DesktopProxy {
                   );
                 } on PlatformException catch (error) {
                   if (error.code != 'per_app_target_missing') rethrow;
+                  if (checking) {
+                    return (
+                      context: _compileContext(
+                        catalog,
+                        routing,
+                        _preferring(
+                          settings,
+                          preference,
+                        ).copyWith(perAppMode: 'off'),
+                      ),
+                      error: null,
+                    );
+                  }
                   return (context: null, error: error.code);
                 }
               }();
@@ -728,7 +755,8 @@ final class DesktopProxy {
     ),
   );
 
-  // The servers among [nodeIds] that the compiler refuses.
+  // The servers among [nodeIds] that the compiler refuses, hidden ones and
+  // those whose per-app server is gone included (see _compileInputs).
   static Future<Set<String>> _refusedOff(
     String path,
     CatalogMap data,
@@ -736,7 +764,10 @@ final class DesktopProxy {
   ) => Isolate.run(
     () => _withDomain(path, (request) {
       final refused = <String>{};
-      for (final input in _compileInputs(_workerCatalog(data, request))) {
+      for (final input in _compileInputs(
+        _workerCatalog(data, request),
+        checking: true,
+      )) {
         if (input.context == null || !nodeIds.contains(input.node['id']))
           continue;
         try {
@@ -799,12 +830,8 @@ final class DesktopProxy {
       });
     } on PerAppTargetChained {
       throw desktopError('per_app_target_chained');
-    } on Object {
-      throw desktopError(
-        operation == 'compileProfile'
-            ? 'unsupported_profile'
-            : 'invalid_routing',
-      );
+    } on Object catch (error) {
+      throw desktopError(domainFailureCode(operation, error));
     }
   }
 
@@ -1034,6 +1061,20 @@ final class DesktopProxy {
     _domain = null;
   }
 }
+
+/// The code a failed shared-code [operation] surfaces as. A feed whose every
+/// server the compiler refused fails like one refused server; any other failed
+/// merge is a request this app built wrong (duplicate IDs, say), which must not
+/// read as the provider's answer and wait its interval (review #18).
+String domainFailureCode(String operation, Object error) => switch (operation) {
+  'compileProfile' => 'unsupported_profile',
+  'subscriptionMerge' =>
+    error is ElarniDomainFailure && error.refusedInput
+        ? 'unsupported_profile'
+        : 'invalid_profile',
+  'subscriptionSchedule' => 'invalid_profile',
+  _ => 'invalid_routing',
+};
 
 final class _Compiled {
   _Compiled(this.digest, this.pass);

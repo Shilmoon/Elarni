@@ -1114,7 +1114,10 @@ extension _HomeController on _ElarniHomeState {
 
   Future<void> _navigate(DesktopPage page) async {
     if (page == _page || !await _leavePerApp() || !mounted) return;
-    _set(() => _page = page);
+    _set(() {
+      _page = page;
+      _detailsPanel = null;
+    });
   }
 
   Future<void> _openRoutingTab(int index) async {

@@ -531,7 +531,7 @@ func TestWireGuardLinkVariantsFromPanels(t *testing.T) {
 	}{
 		{link: "wireguard://" + key + "@example.com:51820/?" + peer + "#wg-slash", name: "wg-slash"},
 		{link: "wireguard://" + key + "@example.com:51820/?" + peer + "&presharedkey=obtmjnnvEuzlJqNw%2F%2By7Hu73jATWN9Qu0u%2Fj1V5c9OE%3D&privatekey=" + key + "&ifp=0-0#wg-hiddify-keys", name: "wg-hiddify-keys"},
-		{link: "wireguard://@example.com:51820?" + peer + "&privatekey=" + key + "&ifp=0", name: "Wireguard"},
+		{link: "wireguard://@example.com:51820?" + peer + "&privatekey=" + key + "&ifp=0", name: "WireGuard · UDP · encrypted"},
 		{link: "wireguard://" + key + "@example.com:51820?" + peer + fm(`{"udp":[{"type":"mkcp-legacy","settings":{"header":"wireguard"}}]}`) + "#wg-fm", name: "wg-fm", masks: 1},
 		{link: "wireguard://" + key + "@example.com:51820?" + peer + fm(`{}`) + "#DE-1?serverDescription=U3ViIHRpdGxl", name: "DE-1"},
 		{link: "wireguard://" + key + "@example.com:51820?" + peer + "&privatekey=" + other, err: "conflicting WireGuard private keys"},
@@ -875,7 +875,8 @@ func TestLegacyShadowsocksLinks(t *testing.T) {
 		settings := root.Outbounds[0].Settings
 		got := [4]string{fmt.Sprint(settings["method"]), fmt.Sprint(settings["password"]), fmt.Sprint(settings["address"]), result.Profiles[0].Name}
 		if want[3] == "" {
-			want[3] = "shadowsocks"
+			// An unnamed server is named by its protocol, transport and security (N-5).
+			want[3] = "Shadowsocks · raw · none"
 		}
 		if got != want || settings["port"] == nil {
 			t.Errorf("%s: %v, want %v", link, got, want)
@@ -1011,7 +1012,8 @@ func TestProviderMessageLinesAreMarkedAsNotices(t *testing.T) {
 		"trojan://pw@1.0.0.1:443?security=tls#Renew",
 		"trojan://pw@8.8.4.4:443?security=tls&sni=8.8.4.4#Renew",
 		"vless://" + id + "@1.1.1.1:443?encryption=none&security=tls&type=ws#Renew",
-		`{"outbounds":[{"protocol":"socks","settings":{"servers":[{"address":"::ffff:127.0.0.1","port":1080}]}}]}`,
+		// A message needs its text; an unnamed line is no message (and no longer "Profile 1").
+		`{"remarks":"Notice","outbounds":[{"protocol":"socks","settings":{"servers":[{"address":"::ffff:127.0.0.1","port":1080}]}}]}`,
 		// localhost is loopback in any case.
 		"socks://localhost:1080#📊 10GB left",
 		"socks://LocalHost:1080#📊 10GB left",

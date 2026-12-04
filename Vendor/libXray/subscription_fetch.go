@@ -55,7 +55,7 @@ func invokeFetch(method LibXrayMethod, payload json.RawMessage) string {
 		request.Destination != "" && !filepath.IsAbs(request.Destination)) {
 		return encodeInvokeResponse(nil, errors.New("invalid_fetch_options"))
 	}
-	fetching := method == LibXrayMethodFetchSubscription || method == LibXrayMethodFetchResource || method == LibXrayMethodDownloadUpdate
+	fetching := method == LibXrayMethodFetchSubscription || method == LibXrayMethodSubscriptionAccountInfo || method == LibXrayMethodFetchResource || method == LibXrayMethodDownloadUpdate
 	fetchOperations.Lock()
 	op := fetchOperations.items[request.OperationID]
 	if method == LibXrayMethodPrepareFetch {
@@ -105,6 +105,9 @@ func invokeFetch(method LibXrayMethod, payload json.RawMessage) string {
 	}
 	if method == LibXrayMethodFetchResource {
 		return encodeInvokeResponse(share.FetchResource(op.ctx, request.SubscriptionFetchRequest, limit, timeout, true))
+	}
+	if method == LibXrayMethodSubscriptionAccountInfo {
+		return encodeInvokeResponse(share.SubscriptionAccountInfo(op.ctx, request.SubscriptionFetchRequest))
 	}
 	result, err := share.FetchSubscription(op.ctx, request.SubscriptionFetchRequest)
 	return encodeInvokeResponse(result, err)

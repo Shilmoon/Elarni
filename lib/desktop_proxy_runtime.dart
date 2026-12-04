@@ -570,7 +570,8 @@ extension _ProxyRuntime on DesktopProxy {
             ? _readRuntimeResponse(process, session: session)
             : _readResponse(process),
         timeout ??
-            (method == 'fetchSubscription'
+            (method == 'fetchSubscription' ||
+                    method == 'subscriptionAccountInfo'
                 ? const Duration(seconds: 35)
                 : method == 'prepareRoutingAssets'
                 ? const Duration(seconds: 370)
@@ -604,7 +605,11 @@ extension _ProxyRuntime on DesktopProxy {
       ], eagerError: true);
       final reply = catalogMap(values.first);
       if (reply['success'] != true) {
-        final failure = desktopFailureCode(reply['error'], runtime: runtime);
+        final failure = desktopFailureCode(
+          reply['error'],
+          runtime: runtime,
+          method: method,
+        );
         // The helper answered, so its elevated owner lives on for the next
         // command; if it exits instead, its exit clears the session.
         if (session) retained = true;
@@ -865,11 +870,9 @@ extension _ProxyRuntime on DesktopProxy {
     if (!release || reachable) _guardKept = _guardHeld = false;
     if (!reachable) return;
     try {
-      await _native(
-        'stopVPN',
-        {if (release) 'release': true},
-        timeout: _disposed ? _helperExitGrace : null,
-      );
+      await _native('stopVPN', {
+        if (release) 'release': true,
+      }, timeout: _disposed ? _helperExitGrace : null);
     } on Object {
       await _reap(session);
       if (_vpnSession == session) _vpnSession = null;
@@ -897,10 +900,7 @@ extension _ProxyRuntime on DesktopProxy {
     // No helper took the stop: one that crashed or was reaped leaves its kill
     // switch until a helper clears it. Disconnect still ends when that fails,
     // and the notice points at Repair VPN setup. Quitting asks for no consent.
-    if (release &&
-        !_disposed &&
-        _vpnSession == null &&
-        (_guardKept || stale)) {
+    if (release && !_disposed && _vpnSession == null && (_guardKept || stale)) {
       try {
         await _clearStaleGuard();
         _guardKept = _guardHeld = false;
@@ -926,9 +926,18 @@ String listenerFailureReason(int? errorCode) => switch (errorCode) {
   _ => 'unavailable',
 };
 
-/// The code a core's failed reply surfaces as: the app words these codes itself;
-/// any other is the generic failure of a connection or of another operation.
-String desktopFailureCode(Object? code, {required bool runtime}) {
+/// The code a core's failed reply to [method] surfaces as: the app words these
+/// codes itself; any other is the generic failure of a connection or of
+/// another operation.
+String desktopFailureCode(
+  Object? code, {
+  required bool runtime,
+  String? method,
+}) {
+  // A provider without a 3x-ui account page answers `?format=info` with its
+  // feed: the details then show no account status (D-4, review #17).
+  if (method == 'subscriptionAccountInfo' && code == 'invalid_feed')
+    return 'invalid_feed';
   const safe = {
     'invalid_assets',
     'invalid_geodata',

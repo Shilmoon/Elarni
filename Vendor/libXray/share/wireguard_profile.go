@@ -172,9 +172,6 @@ func importWireGuard(text string, forceAmnezia bool, name string) (ClientProfile
 	if err != nil {
 		return ClientProfile{}, err
 	}
-	if name == "" {
-		name = strings.ToUpper(protocol[:1]) + protocol[1:]
-	}
 	return ClientProfile{Format: "xrayProfile", Name: name, Config: raw}, nil
 }
 

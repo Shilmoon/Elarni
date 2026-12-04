@@ -265,6 +265,45 @@ fn execute(request: &[u8]) -> (ElarniStatus, Value) {
                 )}),
             )
         }
+        "subscriptionSchedule" => {
+            let Ok(payload) =
+                serde_json::from_value::<crate::subscription::ScheduleRequest>(envelope.payload)
+            else {
+                return (
+                    ELARNI_STATUS_INVALID_ARGUMENT,
+                    json!({"error": "invalid subscription schedule payload"}),
+                );
+            };
+            match crate::subscription::schedule(payload) {
+                Ok(reply) => (ELARNI_STATUS_OK, reply),
+                Err(error) => (
+                    ELARNI_STATUS_INVALID_ARGUMENT,
+                    json!({"error": error.to_string()}),
+                ),
+            }
+        }
+        "subscriptionMerge" => {
+            let Ok(payload) =
+                serde_json::from_value::<crate::subscription::MergeRequest>(envelope.payload)
+            else {
+                return (
+                    ELARNI_STATUS_INVALID_ARGUMENT,
+                    json!({"error": "invalid subscription merge payload"}),
+                );
+            };
+            match crate::subscription::merge(payload) {
+                Ok(reply) => (ELARNI_STATUS_OK, json!(reply)),
+                // The app reports the refusals it found, as for any refused server.
+                Err(error @ crate::subscription::SubscriptionError::EveryServerRefused) => (
+                    ELARNI_STATUS_COMPILE_ERROR,
+                    json!({"error": error.to_string()}),
+                ),
+                Err(error) => (
+                    ELARNI_STATUS_INVALID_ARGUMENT,
+                    json!({"error": error.to_string()}),
+                ),
+            }
+        }
         "profileEndpoints" | "prepareConfig" => {
             #[derive(Deserialize)]
             #[serde(deny_unknown_fields)]

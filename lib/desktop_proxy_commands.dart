@@ -505,12 +505,37 @@ extension _ProxyCommands on DesktopProxy {
           'subscriptionDeviceID',
           _catalog!.deviceIdentity(args['id']! as String),
         );
+      // Asked when the subscription's details open (D-4): whether the
+      // account is on or online changes by the minute and is never stored.
+      case 'subscriptionAccountInfo':
+        final id = args['id']! as String;
+        final request = _catalog!.accountInfoRequest(id);
+        final CatalogMap reply;
+        try {
+          // Outside the catalog's lock: a slow provider holds nothing up.
+          reply = await _native('subscriptionAccountInfo', request);
+        } on PlatformException catch (error) {
+          // A provider without a 3x-ui account page answers with its feed.
+          if (error.code == 'invalid_feed') return {'info': null};
+          rethrow;
+        }
+        // An answer that needs the user's approval shows nothing here; the
+        // next refresh asks for it.
+        if (reply['warning'] != null) return {'info': null};
+        // The format links it names and a hide-url restriction last (D-4,
+        // D-9b): wait behind any active catalog operation and recheck the
+        // subscription ID and URL so a sharing restriction is never dropped.
+        final url = request['url']! as String;
+        await _persistAccountInfo(id, url, reply);
+        return {'info': reply};
       case 'openProviderLink':
         final source = _catalog!.source(args['id']! as String);
         if (!{'support', 'account', 'banner'}.contains(args['action']))
           throw desktopError('invalid_action');
+        // A provider's page may route by fragment (D-9c).
         final url = DesktopCatalog.safeURL(
           catalogMap(source['links'] ?? {})[args['action']],
+          display: true,
         );
         if (url == null) throw desktopError('invalid_url');
         return _platformRequest('openURL', {'url': url});
@@ -553,7 +578,11 @@ extension _ProxyCommands on DesktopProxy {
     }
     PlatformException? refreshError;
     String? selectedBeforeRefresh;
-    final result = await _mutate((candidate) async {
+    // The subscription whose fetched feed this publication carries, and
+    // whether it ended the connection intent.
+    String? published;
+    var intentEnded = false;
+    final publication = _mutate((candidate) async {
       CatalogMap? warning;
       String addSource(CatalogMap input) {
         final id = candidate.addSource(input['text']! as String);
@@ -571,9 +600,12 @@ extension _ProxyCommands on DesktopProxy {
         return id;
       }
 
-      Future<void> refresh(String id) async {
+      // [explicitImport]: the user's add or import, which selects a server
+      // when none is selected (D-6).
+      Future<void> refresh(String id, {bool explicitImport = false}) async {
         List<String>? approval;
         var format = args['format'] as String?;
+        var explicit = explicitImport;
         if (args['challenge'] != null) {
           final challenge = _challenges.remove(args['challenge']);
           if (challenge == null ||
@@ -583,42 +615,105 @@ extension _ProxyCommands on DesktopProxy {
             throw desktopError('invalid_challenge');
           approval = challenge.chain;
           format = challenge.format;
+          // Approving the answer to the user's add or import finishes it
+          // (D-6); the warning kept which it was.
+          explicit = explicit || challenge.explicitImport;
         }
         final beforeRefresh = copyCatalog(candidate.data);
         selectedBeforeRefresh = candidate.selected;
         try {
-          warning = await candidate.refresh(
+          final fetched = await candidate.fetchFeed(
             id,
             approval: approval,
             format: format,
           );
-          // Servers the compiler refuses fail this refresh, which records it,
-          // rather than the publication, which would record nothing. The
-          // publication reuses these compiles.
+          warning = fetched['warning'] as CatalogMap?;
           if (warning == null) {
+            var ended = candidate.applyFeed(
+              id,
+              fetched,
+              explicitImport: explicit,
+            );
+            // Servers the compiler refuses fail this refresh, which records
+            // it, rather than the publication, which would record nothing.
+            // The publication reuses these compiles. A refused server is left
+            // out, like a line the importer cannot read, and takes no stored
+            // server's place (N-7): the feed is applied again without it.
+            // With none left the refresh fails.
+            final source = candidate.source(id);
+            final nodes = [
+              ...catalogList(source['nodes']),
+              ...catalogList(source['hiddenNodes'] ?? const []),
+            ];
+            Set<String> refused;
             try {
-              await _semantics(candidate);
+              final semantics = await _semantics(candidate);
+              // The publication compiles neither hidden servers nor those
+              // whose per-app server is gone; they are checked here.
+              final visible = {
+                for (final node in catalogList(source['nodes'])) node['id'],
+              };
+              final unchecked = {
+                for (final node in nodes)
+                  if (!visible.contains(node['id']) ||
+                      semantics[node['id']]?.compiled ==
+                          'per_app_target_missing')
+                    node['id']! as String,
+              };
+              refused = unchecked.isEmpty
+                  ? const {}
+                  : await DesktopProxy._refusedOff(
+                      domainPath,
+                      candidate.data,
+                      unchecked,
+                    );
             } on PlatformException catch (error) {
-              // One refused server is left out, like a line the importer
-              // cannot read; with none left the refresh fails.
               if (error.code != 'unsupported_profile') rethrow;
-              final refused = await DesktopProxy._refusedOff(
+              refused = await DesktopProxy._refusedOff(
                 domainPath,
                 candidate.data,
-                {
-                  for (final node in catalogList(candidate.source(id)['nodes']))
-                    node['id']! as String,
-                },
+                {for (final node in nodes) node['id']! as String},
               );
-              if (!candidate.dropRefused(id, refused)) rethrow;
+              if (refused.isEmpty) rethrow;
+            }
+            if (refused.isNotEmpty) {
+              candidate.data
+                ..clear()
+                ..addAll(copyCatalog(beforeRefresh));
+              ended = candidate.applyFeed(
+                id,
+                fetched,
+                refused: {
+                  for (final node in nodes)
+                    if (refused.contains(node['id'])) node['feedIndex']! as int,
+                },
+                explicitImport: explicit,
+              );
               await _semantics(candidate);
             }
+            // No server is left to take the selected one's place: the
+            // connection intent ends with this publication (D-5), even with
+            // the tunnel already down, so a later selection connects nothing
+            // the user did not ask for.
+            if (ended) {
+              if (candidate.data.containsKey('connectionIntent') ||
+                  _automation.intent)
+                candidate.data['connectionIntent'] = false;
+              if (candidate.data.containsKey('automationEpisode') ||
+                  _automation.recovering)
+                candidate.data['automationEpisode'] = DesktopAutomation(
+                  const {},
+                ).episode;
+              candidate.data.remove('connectionAddresses');
+            }
+            intentEnded = ended;
+            published = id;
           }
         } on PlatformException catch (error) {
           candidate.data
             ..clear()
             ..addAll(beforeRefresh);
-          candidate.refreshFailed(id, error.code);
+          candidate.refreshFailed(id, error.code, manual: !automatic);
           refreshError = error;
         }
         final pending = warning;
@@ -633,6 +728,7 @@ extension _ProxyCommands on DesktopProxy {
             format: pending['format']! as String,
             chain: List<String>.from(pending['chain']! as List),
             expires: DateTime.now().add(const Duration(minutes: 5)),
+            explicitImport: explicit,
           );
           warning = {
             'subscriptionId': id,
@@ -658,19 +754,38 @@ extension _ProxyCommands on DesktopProxy {
             // The core tells a subscription from a proxy link, as on every
             // platform: an http(s) URL is an HTTP proxy at a root path
             // unless it is a panel's https://host/#Name.
-            await refresh(addSource({...input, 'text': content.trim()}));
+            await refresh(
+              addSource({...input, 'text': content.trim()}),
+              explicitImport: true,
+            );
           } else {
             final local = await candidate.importLocal(content);
+            final added = {
+              for (final node in local.added) node['id']! as String,
+            };
             try {
-              await _semantics(candidate);
+              final semantics = await _semantics(candidate);
+              // The publication does not compile a server whose per-app
+              // server is gone; it is checked here.
+              final unchecked = {
+                for (final id in added)
+                  if (semantics[id]?.compiled == 'per_app_target_missing') id,
+              };
+              if (unchecked.isNotEmpty) {
+                final refused = await DesktopProxy._refusedOff(
+                  domainPath,
+                  candidate.data,
+                  unchecked,
+                );
+                if (refused.isNotEmpty &&
+                    !candidate.dropRefused(local.id, refused, added: added))
+                  throw desktopError('unsupported_profile');
+              }
             } on PlatformException catch (error) {
               // As in a refresh, a server the compiler refuses is left out;
               // only those this import brought may go, and with none of them
               // left the import fails.
               if (error.code != 'unsupported_profile') rethrow;
-              final added = {
-                for (final node in local.added) node['id']! as String,
-              };
               final refused = await DesktopProxy._refusedOff(
                 domainPath,
                 candidate.data,
@@ -680,6 +795,8 @@ extension _ProxyCommands on DesktopProxy {
                 rethrow;
               await _semantics(candidate);
             }
+            // Pasting a server is the user's import (D-6).
+            candidate.selectImported(added);
           }
         case 'addSubscription':
         case 'refreshSubscription':
@@ -688,7 +805,7 @@ extension _ProxyCommands on DesktopProxy {
                   await _native('normalizeClientInput', {'text': args['url']}),
                 )
               : args['id']! as String;
-          await refresh(id);
+          await refresh(id, explicitImport: method == 'addSubscription');
         case 'selectNode':
           if (candidate.node(args['id']! as String)['format'] != 'xrayProfile')
             throw desktopError('unsupported_profile');
@@ -978,7 +1095,34 @@ extension _ProxyCommands on DesktopProxy {
         _ => candidate.routingSnapshot(),
       };
     }, subscriptionRefresh: method == 'refreshSubscription');
+    final CatalogMap result;
+    try {
+      result = await publication;
+    } on PlatformException catch (error) {
+      // The feed compiled, but its publication failed (the runtime refused
+      // it, a restart or the save failed) and the old catalog is back. The
+      // failure is recorded on the subscription as any other is (D-9f);
+      // only when that cannot be saved does a scheduled refresh wait on its
+      // own (_refreshDue).
+      if (published case final id?
+          when !{'busy', 'cancelled'}.contains(error.code)) {
+        try {
+          await _mutate((candidate) async {
+            if (candidate.sources.any((source) => source['id'] == id))
+              candidate.refreshFailed(id, error.code, manual: !automatic);
+            return {};
+          });
+        } on Object {
+          // The refresh's own failure is reported; unrecorded, a scheduled
+          // refresh waits on its own.
+        }
+      }
+      rethrow;
+    }
     if (refreshError != null) throw refreshError!;
+    // The publication ended the connection intent (D-5): this stops the
+    // recovery episode too.
+    if (intentEnded) _automation.manualStop();
     // The refresh removed the selected server and selected another; manual
     // and scheduled refreshes both say so, once.
     if (_catalog!.replacedSelection(selectedBeforeRefresh))
@@ -1043,6 +1187,44 @@ extension _ProxyCommands on DesktopProxy {
     }
     while (_connections.length > 500) {
       _connections.remove(_connections.keys.first);
+    }
+  }
+
+  /// Persists format links and a hide-url restriction from a live account
+  /// reply, waiting behind any in-flight catalog operation or state transition
+  /// and rechecking [id] and [url] on the latest catalog each time.
+  Future<void> _persistAccountInfo(
+    String id,
+    String url,
+    CatalogMap reply,
+  ) async {
+    while (!_disposed && !_storageLost) {
+      final catalog = _catalog;
+      if (catalog == null || !catalog.copy().learnAccountInfo(id, url, reply)) {
+        return;
+      }
+      if (_operation case final op?) {
+        await op.future;
+        continue;
+      }
+      if (_stopping case final stop?) {
+        await stop;
+        continue;
+      }
+      if ({'connecting', 'disconnecting'}.contains(_state)) {
+        await Future<void>.delayed(const Duration(milliseconds: 25));
+        continue;
+      }
+      try {
+        await _mutate((candidate) async {
+          candidate.learnAccountInfo(id, url, reply);
+          return {};
+        });
+        return;
+      } on PlatformException catch (error) {
+        if (error.code == 'busy' || error.code == 'cancelled') continue;
+        rethrow;
+      }
     }
   }
 

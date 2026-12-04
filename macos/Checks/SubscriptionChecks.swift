@@ -96,24 +96,9 @@ struct SubscriptionChecks {
       try expect(candidate.register(urlText: "https://example.org/added") == added, "a readable duplicate was added again")
     }
 
-    // A refresh that drops the selected server hands over instead of disconnecting, as on the iPhone.
-    try check("a refresh that removed the selected server picks an allowed server, then its subscription's") {
-      let nodes: [(id: String, subscriptionID: String, format: String?)] = [
-        ("other-1", "other", nil), ("proxy", "feed", "telegram"), ("feed-1", "feed", "xrayProfile"), ("feed-2", "feed", nil),
-      ]
-      func pick(_ allowed: [String], enabled: Bool, from subscription: String = "feed") -> String? {
-        SubscriptionStore.refreshFallback(allowed: allowed, automationEnabled: enabled, removedFrom: subscription, nodes: nodes)
-      }
-      try expect(pick(["gone", "other-1", "feed-2"], enabled: true) == "other-1",
-        "recovery's first allowed server that is still there did not come first")
-      try expect(pick(["other-1"], enabled: false) == "feed-1",
-        "allowed servers counted while recovery is off")
-      try expect(pick(["gone", "proxy"], enabled: true) == "feed-1",
-        "a removed allowed server or a Telegram proxy was picked")
-      try expect(pick([], enabled: false, from: "other") == "other-1", "the removed server's subscription was not used")
-      try expect(pick([], enabled: false, from: "empty") == nil, "a server of another subscription replaced the removed one")
-    }
-
+    // Which server takes over from a selected one a refresh removed is the shared merge's rule (D-5), pinned by
+    // subscription_merge.json ("the selected server is gone, recovery on: recovery list first, then this feed (D-5)",
+    // "... recovery off: this feed only", "... nothing usable is left: clear"); refreshChecks checks the store's use of it.
     try check("bulk tests run at most two probes per SNI or dialed host, keyed by what the handshake sends") {
       func keys(_ outbound: [String: Any]) throws -> Set<String> {
         probeKeys(outbound: try JSONSerialization.data(withJSONObject: outbound))
@@ -186,16 +171,8 @@ struct SubscriptionChecks {
                  "ProbeLanes advancing another lane erased concurrent laneA start")
       try expect(concurrent.next(at: 20.7)?.item == "x", "laneA did not start once shared spacing elapsed")
     }
-    try check("an undecodable base64 profile title is not shown") {
-      try expect(decodedProfileTitle("base64:%%%") == nil, "the raw base64 header became the provider name")
-      try expect(decodedProfileTitle(" base64:" + Data("Provider".utf8).base64EncodedString()) == "Provider", "an encoded title was lost")
-      try expect(decodedProfileTitle(" Plain title ") == "Plain title", "a plain title was lost")
-      // Unpadded base64url, which Happ-style panels also send.
-      let urlSafe = Data("Провайдер ✓?>!".utf8).base64EncodedString()
-        .replacingOccurrences(of: "+", with: "-").replacingOccurrences(of: "/", with: "_").replacingOccurrences(of: "=", with: "")
-      try expect(decodedProfileTitle("base64:" + urlSafe) == "Провайдер ✓?>!", "an unpadded base64url title was lost")
-      try expect(ProviderMetadata.display("base64:" + urlSafe) == "Провайдер ✓?>!", "an unpadded base64url announcement was lost")
-    }
+    // The core reads the provider's title and texts (D-1, D-7): provider_reply_cases.json "title: padded base64",
+    // "announcement: undecodable base64 is absent", "announcement: base64 with CRLF and TAB keeps lines (D-1)".
 
     try check("failed routing duplicate preserves memory, disk and retry") {
       let root = directory.appendingPathComponent("duplicate-failure")
@@ -493,7 +470,9 @@ struct SubscriptionChecks {
       try expect(alone.dueSubscriptions().isEmpty && alone.nextRefreshDate() == clockNow.addingTimeInterval(4 * 3600 * 1.1),
         "the longest jittered interval was not kept")
     }
-    try check("an approval requirement retries in two hours, a device reply an interval later, and neither pauses") {
+    // A device reply's wait is the shared schedule's (D-3): subscription_schedule.json "device limit waits the interval",
+    // "after a device reply a network error starts at 60 s".
+    try check("an approval requirement retries in two hours and does not pause") {
       let now = Date(timeIntervalSince1970: 1000)
       var approval = RefreshSchedule(nextRefreshAt: now.addingTimeInterval(600), retryIndex: 2)
       approval.failed(now: now, interval: 4 * 3600, category: "authorization", failure: .approval)
@@ -502,12 +481,6 @@ struct SubscriptionChecks {
       var short = RefreshSchedule.initial(last: nil, now: now, interval: 3600)
       short.failed(now: now, interval: 3600, category: "authorization", failure: .approval)
       try expect(short.due == now.addingTimeInterval(3600), "an approval retry waited longer than the interval")
-      var device = RefreshSchedule(nextRefreshAt: now.addingTimeInterval(600), retryIndex: 1, retryAt: now.addingTimeInterval(60))
-      device.failed(now: now, interval: 6 * 3600, category: "authorization", failure: .device)
-      try expect(device.due == now.addingTimeInterval(6 * 3600) && device.retryAt == nil && device.retryIndex == 0 && !device.paused,
-        "a device reply was not asked again an interval later")
-      device.failed(now: now.addingTimeInterval(6 * 3600), interval: 6 * 3600, category: "authorization", failure: .device)
-      try expect(device.due == now.addingTimeInterval(12 * 3600), "a repeated device reply took a short retry")
     }
     try check("an approval retry or an older version's pause written while the clock ran ahead is due now") {
       let approval = try scheduledSubscriptions("clock-ahead-approval", ["approval": persisted(clockAhead) {
@@ -583,81 +556,32 @@ struct SubscriptionChecks {
       _ = try routes.setEnabled(id: profileID, enabled: false)
       try expect(routes.missingManagedSources(subscriptionID: "managed").isEmpty, "a profile that is off has missing lists")
     }
-    try check("duplicate node matching retains the selected node first") {
-      try expect(prioritizingSelection(["first", "selected"], selected: "selected") == ["selected", "first"], "selected duplicate priority")
-      let key = SubscriptionNodeMatchKey(name: "Test", protocolName: "VLESS", transport: "tcp", security: "tls")
-      try expect(uniqueNodeIDs([(key, "a"), (key, "b")]).isEmpty, "ambiguous node identity")
-      try expect(uniqueNodeIDs([(key, "a")])[key] == "a", "unique node identity")
+    // Pairing a refresh's servers with the stored ones is the shared merge's (subscription_merge.json): "exact duplicates:
+    // the selected one first, then stored order (N-8)", "two incoming servers share the logical key: neither takes the
+    // old ID", "stable ties pair a name that occurs once on each side first, not feed order", "stable ties in feed order
+    // when the names do not tell them apart", "a stable key with unequal counts on the two sides does not pair",
+    // "a Telegram proxy and an Xray server of one name never match (D-9g)".
+    // The core reads the headers (provider_reply_cases.json "userinfo, all four counters (D-9a)", "userinfo: signs, a
+    // repeated key and an empty value are absent", "userinfo: a value past int64 is absent", "banner button text alone
+    // is read (Apple dropped it)"); this app maps its answer.
+    try check("provider metadata maps the core's answer: whole counters, notices, the hidden URL") {
+      let metadata = ProviderMetadata(provider: ["usage": ["upload": 1, "download": 2, "total": true, "expire": 2000000000],
+        "announcement": "News\nSecond line", "hideSettings": true, "hideURL": true, "updateIntervalHours": 6,
+        "notices": ["unsupported_directives", "system_resolver_dns"], "bannerButtonText": "Open account"])
+      try expect(metadata.upload == 1 && metadata.download == 2 && metadata.total == nil && metadata.expire == 2000000000,
+        "counters changed, or a boolean was read as one")
+      try expect(metadata.announcement == "News\nSecond line" && metadata.hideSettings == true && metadata.hideURL == true &&
+        metadata.updateIntervalHours == 6 && metadata.bannerButtonText == "Open account", "provider texts or flags lost")
+      try expect(metadata.directiveNotice == ProviderMetadata.unsupportedDirectives && metadata.dnsNotice == ProviderMetadata.systemResolverDNS,
+        "a notice the core named was not shown")
+      // D-4: the account status is asked live, and an older catalog's stored one is not shown.
+      let old = try JSONDecoder().decode(ProviderMetadata.self, from: Data(#"{"enabled":true,"online":false,"upload":5}"#.utf8))
+      try expect(old.upload == 5 && old.channelMap["enabled"] == nil && old.channelMap["online"] == nil,
+        "an older catalog's metadata did not decode, or showed a stored account status")
     }
-    try check("the stable identity pairs only counts equal on both sides, in feed order") {
-      try expect(pairedByStableIdentity(fresh: [(0, "A", "a"), (2, "C", "c")], stale: [("a", "A", "a", 0), ("c", "C", "c", 1)]) ==
-        [0: "a", 2: "c"], "a unique identity on both sides did not pair")
-      try expect(pairedByStableIdentity(fresh: [(1, "X", "X 9GB"), (3, "X", "X 9GB"), (4, "X", "X 9GB")],
-        stale: [("x1", "X", "X 8GB", 0), ("x2", "X", "X 8GB", 1), ("x3", "X", "X 8GB", 2)]) ==
-        [1: "x1", 3: "x2", 4: "x3"], "one host listed three times did not pair in feed order")
-      try expect(pairedByStableIdentity(fresh: [(0, "X", "X")], stale: [("x1", "X", "X", 0), ("x2", "X", "X", 1)]).isEmpty,
-        "fewer servers in the refresh were paired")
-      try expect(pairedByStableIdentity(fresh: [(0, "X", "X"), (1, "X", "X"), (2, "X", "X"), (3, "B", "B")],
-        stale: [("x1", "X", "X", 0), ("x2", "X", "X", 1), ("b", "B", "B", 2)]) ==
-        [3: "b"], "more servers in the refresh were paired, or stopped the other identities")
-      try expect(pairedByStableIdentity(fresh: [(0, "xrayProfile\nX", "X")], stale: [("t", "telegram\nX", "X", 0)]).isEmpty,
-        "different keys paired")
-    }
-    // A provider lists one inbound twice, names the copies apart and swaps them (156.2); the user hid one DE-1
-    // and favorited the other, so the stored lists hold them out of feed order (156.1).
-    try check("the stable identity pairs a name once on each side first, the rest in the previous feed's order") {
-      try expect(pairedByStableIdentity(fresh: [(0, "X", "WhatsApp"), (1, "X", "YouTube")],
-        stale: [("yt", "X", "YouTube", 0), ("wa", "X", "WhatsApp", 1)]) == [0: "wa", 1: "yt"],
-        "swapped servers with their own names paired by position")
-      try expect(pairedByStableIdentity(fresh: [(0, "X", "DE"), (1, "X", "DE"), (2, "X", "Solo")],
-        stale: [("solo", "X", "Solo", 0), ("d1", "X", "DE", 1), ("d2", "X", "DE", 2)]) == [0: "d1", 1: "d2", 2: "solo"],
-        "a repeated name was paired by name, or the rest lost their order")
-      try expect(pairedByStableIdentity(fresh: [(0, "X", "DE-1"), (1, "X", "DE-1"), (2, "N", "NL-1")],
-        stale: [("id1", "X", "DE-1", 1), ("nl", "N", "NL-1", 2), ("id0", "X", "DE-1", 0)]) == [0: "id0", 1: "id1", 2: "nl"],
-        "stored servers paired in the order of the visible and hidden lists")
-      try expect(pairedByStableIdentity(fresh: [(0, "X", "A"), (1, "X", "A")], stale: [("second", "X", "A", 5), ("first", "X", "A", 5)]) ==
-        [0: "second", 1: "first"], "the same place did not keep the list order")
-    }
-
-    try check("metadata handles byte counters Unix expiry and malformed fields") {
-      let response = HTTPURLResponse(url: URL(string: "https://provider.example/feed")!, statusCode: 200,
-        httpVersion: nil, headerFields: ["Subscription-Userinfo": "upload=1; download=2; total=0; expire=2000000000",
-          "Announce": "base64:" + Data("News\nSecond line".utf8).base64EncodedString(), "Hide-Settings": "1"])!
-      let metadata = ProviderMetadata(response: response)!
-      try expect(metadata.upload == 1 && metadata.download == 2 && metadata.total == 0 && metadata.expire == 2000000000, "counter units changed")
-      try expect(metadata.announcement == "News\nSecond line" && metadata.hideSettings == true, "encoded provider metadata lost")
-      let malformed = HTTPURLResponse(url: response.url!, statusCode: 200, httpVersion: nil,
-        headerFields: ["Subscription-Userinfo": "upload=-1; download=99999999999999999999999; total=1; total=2", "Announce": "base64:%%%"])!
-      let invalid = ProviderMetadata(response: malformed)!
-      try expect(invalid.upload == nil && invalid.download == nil && invalid.total == nil && invalid.announcement == nil, "invalid accounting was presented as valid")
-      let banner = ProviderMetadata(response: HTTPURLResponse(url: response.url!, statusCode: 200, httpVersion: nil,
-        headerFields: ["Banner-Text": "base64:" + Data("Free provider notice".utf8).base64EncodedString(),
-          "Banner-Button-Text": "Open account", "Banner-Bg-Color": "#102030", "Banner-Button-Color": "red"])!)!
-      try expect(banner.bannerText == "Free provider notice" && banner.bannerButtonText == "Open account", "public banner headers were lost")
-    }
-    try check("a feed's own metadata lines start no account-info request and fill only what is missing") {
-      let reply: [String: Any] = ["body": "vless://a", "url": "https://provider.example/feed", "approvedChain": [String](),
-        "headers": ["announce": "Body news", "subscription-userinfo": "upload=5; total=9", "profile-update-interval": "6",
-                    "profile-title": "Body title"],
-        "bodyMetadata": ["announce", "profile-title", "profile-update-interval", "subscription-userinfo"]]
-      let fromBody = try SubscriptionFeedFetcher.feedResponse(reply, maxBytes: 1024, options: [:])
-      // SubscriptionStore asks for "format=info" only when metadata came with the response's headers.
-      try expect(fromBody.metadata == nil, "a static feed's own lines made the provider look like one with account info")
-      try expect(fromBody.bodyMetadata?.announcement == "Body news" && fromBody.bodyMetadata?.upload == 5 &&
-        fromBody.bodyMetadata?.updateIntervalHours == 6 && fromBody.profileTitle == "Body title", "a feed's own metadata was lost")
-      var mixed = reply
-      mixed["headers"] = ["announce": "Header news", "subscription-userinfo": "upload=5; total=9"]
-      mixed["bodyMetadata"] = ["subscription-userinfo"]
-      let both = try SubscriptionFeedFetcher.feedResponse(mixed, maxBytes: 1024, options: [:])
-      try expect(both.metadata?.announcement == "Header news" && both.metadata?.upload == nil && both.bodyMetadata?.upload == 5,
-                 "header and feed metadata were not kept apart")
-      // Account info, then the feed's lines: info wins over them, they fill the rest.
-      var merged = ProviderMetadata()
-      merged.download = 7
-      merged.fill(from: fromBody.bodyMetadata!)
-      try expect(merged.download == 7 && merged.upload == 5 && merged.total == 9 && merged.announcement == "Body news" &&
-        merged.updateIntervalHours == 6, "the feed's lines did not fill only the missing values")
-    }
+    // Body metadata lines (#profile-title, #subscription-userinfo, etc.) are read by fetchSubscription into
+    // `headers` (pinned in Vendor/libXray/share/subscription_fetch_test.go) and parsed with the headers by
+    // importClientProfiles; the refresh never starts a `?format=info` request (D-4).
     try check("the device a feed request names is this platform") {
       let agent = SubscriptionDeviceIdentity.userAgent
       try expect(SubscriptionDeviceIdentity.operatingSystem == "macOS" && SubscriptionDeviceIdentity.model == "Mac" &&
@@ -705,6 +629,14 @@ struct SubscriptionChecks {
       let sharedTLS = (sharedOutbound["streamSettings"] as! [String: Any])["tlsSettings"] as! [String: Any]
       try expect(sharedTLS["serverName"] as? String == "fixture.example" && sharedTLS["alpn"] as? [String] == ["h3"], "TUIC sharing lost its TLS identity")
     }
+    tuicSecrets.values.removeValue(forKey: "true:\(tuicRef)")
+    _ = try await tuicStore.refresh(id: tuicID)
+    try check("a server whose Keychain secret is lost keeps its ID and gets a new secret at the next refresh") {
+      let node = ((tuicStore.snapshot()["subscriptions"] as! [[String: Any]])[0]["nodes"] as! [[String: Any]])[0]
+      let ref = try tuicStore.outboundRef(nodeID: tuicNodeID)
+      try expect(node["id"] as? String == tuicNodeID && tuicStore.selectedNodeID() == tuicNodeID, "a lost secret cost the server its ID")
+      try expect(ref != tuicRef && tuicSecrets.data(ref) != nil, "the refresh did not store a new secret")
+    }
     let telegram = "tg://proxy?server=proxy.example&port=443&secret=000102030405060708090a0b0c0d0e0f"
     try check("unified imports classify complete routing inputs with the shared parser") {
       let json = #"{"Name":"Import fixture","RemoteDNSType":"DoU","RemoteDNSIP":"1.1.1.1","DomesticDNSType":"DoU","DomesticDNSIP":"8.8.8.8","DirectSites":["full:example.com"]}"#
@@ -737,9 +669,6 @@ struct SubscriptionChecks {
       let shared = try localStore.sharingText(id: vpnID, subscription: false)
       try expect(try localStore.parseImport(Data(shared.utf8)).nodes.first?.name == "Test", "shared server cannot be imported")
       try expect(localStore.selectedNodeID() == vpnID, "Telegram action changed VPN selection")
-      // What a refresh that removed the selected server reads from the catalog.
-      try expect(localStore.refreshFallback(allowed: [telegramID], automationEnabled: true, removedFrom: localID) == vpnID,
-        "the catalog's fallback was not its first VPN server")
       let names = localStore.names(nodeID: vpnID)
       try expect(names?.server == "Test" && names?.subscription == group["name"] as? String && localStore.names(nodeID: "gone") == nil,
         "a server's name or its subscription's was not the one the window shows")
@@ -788,6 +717,45 @@ struct SubscriptionChecks {
       let group = (repeatStore.snapshot()["subscriptions"] as! [[String: Any]])[0]
       try expect((group["nodes"] as! [[String: Any]]).map { $0["name"] as! String } == ["One", "Two", "Three"], "the joined import lost a server")
       try expect((group["metadata"] as? [String: Any])?["skippedServers"] as? Int == 1, "the joined import lost its count of skipped lines")
+    }
+    // A name the core keeps, here an emoji family joined by U+200D, reads back from the joined group's container and
+    // from a backup. The user's local import selects its first server (D-6).
+    let joinerRoot = directory.appendingPathComponent("joiner")
+    let joinerStore = try SubscriptionStore(directory: joinerRoot,
+      routing: RoutingStore(directory: joinerRoot.appendingPathComponent("routing")), secretAccess: MemorySecrets().access())
+    joinerStore.publishRefresh = { candidate in
+      _ = try joinerStore.beginPublication(candidate)
+      try joinerStore.finishPublication(candidate)
+    }
+    let family = "\u{1F468}\u{200D}\u{1F469}\u{200D}\u{1F467} Family"
+    let familyLink = "socks://127.0.0.1:1090#" + family.addingPercentEncoding(withAllowedCharacters: .alphanumerics)!
+    func joinerNodes() -> [[String: Any]] { (joinerStore.snapshot()["subscriptions"] as! [[String: Any]])[0]["nodes"] as! [[String: Any]] }
+    let joinerID = try joinerStore.registerProfiles(familyLink)
+    _ = try await joinerStore.refresh(id: joinerID, explicitImport: true)
+    let firstSelected = joinerStore.selectedNodeID() == joinerNodes().first?["id"] as? String
+    let joinedID = try joinerStore.registerProfiles(familyLink + "\nsocks://127.0.0.1:1091#Second")
+    _ = try await joinerStore.refresh(id: joinedID, explicitImport: true)
+    let joinedNames = joinerNodes().map { $0["name"] as! String }
+    _ = try joinerStore.beginBackupRestore(joinerStore.backupCatalog().document)
+    try joinerStore.finishBackupRestore()
+    try check("a server name with a joiner survives a second local import and a backup's restore") {
+      try expect(firstSelected, "a first local import did not select its server")
+      try expect(joinedID == joinerID && joinedNames == [family, "Second"], "the joined group lost or renamed a server: \(joinedNames)")
+      try expect(joinerNodes().map { $0["name"] as! String } == [family, "Second"], "the restore lost or renamed a server")
+    }
+    // Older builds counted Characters (<= 256), so a backed-up name with > 256 unicode scalars
+    // (100 flag emoji + 100 ASCII chars = 200 Characters, 300 scalars, 900 UTF-8 bytes) must still restore cleanly.
+    let flags = String(repeating: "\u{1F1FA}\u{1F1F8}", count: 100) + String(repeating: "a", count: 100)
+    var legacyBackup = try joinerStore.backupCatalog().document
+    var legacySources = legacyBackup["subscriptions"] as! [[String: Any]]
+    var legacyNodes = legacySources[0]["nodes"] as! [[String: Any]]
+    legacyNodes[0]["name"] = flags
+    legacySources[0]["nodes"] = legacyNodes
+    legacyBackup["subscriptions"] = legacySources
+    _ = try joinerStore.beginBackupRestore(legacyBackup)
+    try joinerStore.finishBackupRestore()
+    try check("a backup with a multi-scalar emoji name up to 256 Characters restores cleanly") {
+      try expect(joinerNodes().first?["name"] as? String == flags, "multi-scalar backup name was rejected or altered")
     }
     try check("a local group shares its servers as links in group order") {
       let group = (localStore.snapshot()["subscriptions"] as! [[String: Any]]).first { $0["id"] as? String == localID }!
@@ -900,9 +868,77 @@ struct SubscriptionChecks {
     try check("subscription URLs from profile input follow advertised info formats") {
       let group = (infoStore.snapshot()["subscriptions"] as! [[String: Any]])[0]
       try expect(group["isLocal"] as? Bool == false && (group["nodes"] as! [[String: Any]]).count == 1, "info URL was stored as a local proxy")
-      try expect((group["metadata"] as! [String: Any])["enabled"] as? Bool == true, "info account status lost")
+      // D-4: the page's account status is asked live, not stored; the formats it names are.
+      try expect((group["metadata"] as! [String: Any])["enabled"] == nil, "a refresh stored the account status")
+      try expect(Set(group["actions"] as! [String]).isSuperset(of: ["raw", "json", "clash"]), "the page's formats were not kept")
       try expect(group["name"] as? String == "Fixture", "QR label overrode the provider title")
       try expect(infoSecrets.data("subscription.\(infoID).source") == Data(infoURL.utf8), "QR fragment reached stored download URL")
+    }
+    // D-4: the details ask the account page live, once, and nothing of it is stored; a provider without one answers nil.
+    func infoRequests() async throws -> Int {
+      Int(String(decoding: try await URLSession.shared.data(from: url.appendingPathComponent("info-requests")).0, as: UTF8.self)) ?? -1
+    }
+    func fixtureMode(_ value: String) async throws {
+      _ = try await URLSession.shared.data(from: url.appendingPathComponent("mode").appending(queryItems: [URLQueryItem(name: "value", value: value)]))
+    }
+    let catalogBefore = try Data(contentsOf: infoDirectory.appendingPathComponent("subscriptions-v1.json"))
+    var asked = try await infoRequests()
+    let page = try await infoStore.accountPage(subscriptionID: infoID)
+    let accountRequests = try await infoRequests() - asked
+    let account = page?.info
+    let learnedNothing = try page.map { try infoStore.learn(from: $0) }
+    try await fixtureMode("no_account_page")
+    asked = try await infoRequests()
+    let noPage = try await infoStore.accountPage(subscriptionID: infoID)
+    let noPageRequests = try await infoRequests() - asked
+    try await fixtureMode("baseline")
+    try check("the account page is asked live and never stored (D-4)") {
+      try expect(accountRequests == 1 && account?["enabled"] as? Bool == true && account?["online"] as? Bool == false &&
+        (account?["usage"] as? [String: Any])?["total"] as? Int == 8192, "the account page was not asked once, or was misread")
+      try expect(learnedNothing == false, "an account page that named nothing new changed the catalog")
+      try expect(noPageRequests == 1 && noPage == nil, "an answer that is not an account page was shown")
+      try expect(try Data(contentsOf: infoDirectory.appendingPathComponent("subscriptions-v1.json")) == catalogBefore,
+        "asking the account page changed the catalog")
+    }
+    // What the page teaches stays (D-4, D-9b): a format link the last refresh did not see, and a hidden URL, which a
+    // refresh in another format whose answer says nothing of it does not clear.
+    try await fixtureMode("page_update")
+    let update = try await infoStore.accountPage(subscriptionID: infoID)
+    try await fixtureMode("baseline")
+    let learned = try update.map { try infoStore.learn(from: $0) } == true
+    let learnedLink = infoSecrets.values.contains { $0.key.contains("subscription.\(infoID).final.") &&
+      String(decoding: $0.value, as: UTF8.self).contains("page=2") }
+    var rawAnswer = try await infoStore.refresh(id: infoID, format: "raw")
+    for _ in 0..<8 {
+      guard let challenge = rawAnswer.warning?.challenge else { break }
+      rawAnswer = try await infoStore.refresh(id: infoID, challenge: challenge, format: "raw")
+    }
+    try check("an account page's new format link and hidden URL are kept, and no later refresh clears the hidden URL") {
+      let group = (infoStore.snapshot()["subscriptions"] as! [[String: Any]])[0]
+      try expect(learned && learnedLink, "the account page's new format link was not kept")
+      try expect(rawAnswer.warning == nil && group["format"] as? String == "raw" && (group["metadata"] as! [String: Any])["hideURL"] as? Bool == true,
+        "a refresh in another format cleared the hidden URL")
+      let nodeID = (group["nodes"] as! [[String: Any]])[0]["id"] as! String
+      try rejects { _ = try infoStore.sharingText(id: infoID, subscription: true) }
+      try rejects { _ = try infoStore.sharingText(id: nodeID, subscription: false) }
+      try rejects { _ = try infoStore.backupCatalog() }
+    }
+    // Switching to json, then opening Details when the account page stops advertising json, must keep the
+    // active json link so subsequent refreshes do not fail with invalidURL.
+    var jsonAnswer = try await infoStore.refresh(id: infoID, format: "json")
+    for _ in 0..<8 {
+      guard let challenge = jsonAnswer.warning?.challenge else { break }
+      jsonAnswer = try await infoStore.refresh(id: infoID, challenge: challenge, format: "json")
+    }
+    try await fixtureMode("page_raw_only")
+    let rawOnlyPage = try await infoStore.accountPage(subscriptionID: infoID)
+    try await fixtureMode("baseline")
+    _ = try rawOnlyPage.map { try infoStore.learn(from: $0) }
+    let afterRawOnly = try await infoStore.refresh(id: infoID)
+    try check("learning new format links from the account page preserves the active format") {
+      let group = (infoStore.snapshot()["subscriptions"] as! [[String: Any]])[0]
+      try expect(jsonAnswer.warning == nil && afterRawOnly.warning == nil && group["format"] as? String == "json",
+        "learning raw-only links broke refreshes in the active json format")
     }
     let legacyURL = url.appendingPathComponent("feed").absoluteString + "#Legacy%20QR"
     let legacyID = try infoStore.registerProfiles(legacyURL)
@@ -914,9 +950,23 @@ struct SubscriptionChecks {
       legacyResult = try await infoStore.refresh(id: legacyID, challenge: challenge)
     }
     try check("previously stored labelled QR subscriptions can be refreshed") {
-      let group = (infoStore.snapshot()["subscriptions"] as! [[String: Any]])[1]
+      let group = (infoStore.snapshot()["subscriptions"] as! [[String: Any]]).first { $0["id"] as? String == legacyID }!
       try expect(legacyResult.warning == nil && group["status"] as? String == "ready" &&
         !(group["nodes"] as! [[String: Any]]).isEmpty, "legacy QR source still fails to refresh")
+    }
+    // A plain subscription link approved on a cleartext/loopback origin inherits that approval for ?format=info.
+    let plainID = try infoStore.register(urlText: url.appendingPathComponent("feed").absoluteString)
+    var plainRefresh = try await infoStore.refresh(id: plainID)
+    for _ in 0..<8 {
+      guard let challenge = plainRefresh.warning?.challenge else { break }
+      plainRefresh = try await infoStore.refresh(id: plainID, challenge: challenge)
+    }
+    let plainAsked = try await infoRequests()
+    let plainPage = try await infoStore.accountPage(subscriptionID: plainID)
+    let plainPageRequests = try await infoRequests() - plainAsked
+    try check("a plain approved subscription inherits its same-origin approval for ?format=info") {
+      try expect(plainRefresh.warning == nil && plainPageRequests == 1 && plainPage?.info["enabled"] as? Bool == true,
+        "plain approved subscription did not inherit same-origin approval for ?format=info")
     }
     passed += try await subscriptionNameChecks(fixture: url)
     passed += try await refreshChecks(fixture: url)
@@ -1402,6 +1452,23 @@ struct SubscriptionChecks {
     try expect(name(store) == "Hysteria2", "link fallback was lost after a provider title change")
     try await mode("baseline")
     print("PASS subscription link labels stay below provider titles and explicit renames across relaunch")
+    // Without a label, an answer without a title keeps the provider's last one, not the host (D-7).
+    let unlabelled = try store.register(urlText: fixture.appendingPathComponent("feed").absoluteString + "?unlabelled=1")
+    var titled = try await store.refresh(id: unlabelled)
+    for _ in 0..<8 {
+      guard let challenge = titled.warning?.challenge else { break }
+      titled = try await store.refresh(id: unlabelled, challenge: challenge)
+    }
+    func unlabelledName() -> String? {
+      (store.snapshot()["subscriptions"] as! [[String: Any]]).first { $0["id"] as? String == unlabelled }?["name"] as? String
+    }
+    let titledName = unlabelledName()
+    try await mode("untitled")
+    _ = try await store.refresh(id: unlabelled)
+    try await mode("baseline")
+    try expect(titled.warning == nil && titledName == "Fixture" && unlabelledName() == "Fixture",
+      "an answer without a title replaced the provider's last title")
+    print("PASS an answer without a title keeps the provider's last title")
     // A panel's https root named in its fragment is a subscription (probe N10-09); the core decides, as on every
     // platform. It is only registered here, not fetched.
     let root = try store.registerProfiles("https://127.0.0.1:\(fixture.port ?? 443)/#Root%20feed")
@@ -1417,7 +1484,7 @@ struct SubscriptionChecks {
       (proxyGroup?["nodes"] as? [[String: Any]] ?? []).map { $0["name"] as? String } == ["Office"],
       "an http root URL named in its fragment did not import as an HTTP proxy")
     print("PASS an http root URL named in its fragment stays an HTTP proxy")
-    return 3
+    return 4
   }
 
   static func refreshChecks(fixture: URL) async throws -> Int {
@@ -1524,6 +1591,14 @@ struct SubscriptionChecks {
       node(store)["lastSuccessCurrent"] as? Bool == false,
       "unique-name profile representation change lost selection/preferences or retained health")
     print("PASS a changed refresh publishes at once, keeps selection and preferences, and invalidates old success")
+    // The shared merge finds a server unchanged when only a key the compiler drops moved (a provider's "meta").
+    let profileRef = try store.outboundRef(nodeID: nodeID)
+    try store.recordSuccess(nodeID: nodeID, revision: store.configurationRevision(nodeID: nodeID))
+    try await mode("full_profile_meta")
+    _ = try await store.refresh(id: id)
+    try expect(store.outboundRef(nodeID: nodeID) == profileRef && node(store)["lastSuccessCurrent"] as? Bool == true,
+      "a refresh that changed only the profile's meta replaced the stored secret and its health")
+    print("PASS a refresh the shared merge finds unchanged keeps the stored secret and its health")
     // The tunnel plan names the outbound's secret, so a kept reference keeps the running tunnel.
     try await mode("reality_0a1b")
     _ = try await store.refresh(id: id)
@@ -1559,7 +1634,87 @@ struct SubscriptionChecks {
     store = try openStore()
     try expect(store.deviceID(subscriptionID: id) == resetID, "a changed refresh and a relaunch undid the device ID reset")
     print("PASS a device ID reset survives refreshes and a relaunch")
-    return 5
+    // D-4: a refresh makes one request; the account page is the details view's.
+    let infoBefore = try await URLSession.shared.data(from: fixture.appendingPathComponent("info-requests")).0
+    _ = try await store.refresh(id: id)
+    let infoAfter = try await URLSession.shared.data(from: fixture.appendingPathComponent("info-requests")).0
+    try expect(infoAfter == infoBefore, "a refresh asked for the account page")
+    print("PASS a refresh asks no account page")
+    // The shared merge decides the selection (D-5, D-6; subscription_merge.json pins its order): the user's import
+    // selects its first server, and one a refresh removed hands over to the merge's first candidate still there.
+    let handover = try SubscriptionStore(directory: directory.appendingPathComponent("handover"),
+      routing: RoutingStore(directory: directory.appendingPathComponent("handover-routing")), secretAccess: secrets.access())
+    var fallbacks: [String?] = []
+    // What the user does while a prepared refresh waits for the command owner.
+    var beforePublication: (() throws -> Void)?
+    handover.publishRefresh = { [weak handover] candidate in
+      guard let handover else { throw Failure(message: "handover store released") }
+      try beforePublication?()
+      beforePublication = nil
+      _ = try handover.beginPublication(candidate)
+      fallbacks.append(handover.refreshCandidates(candidate).first)
+      try handover.finishPublication(candidate)
+    }
+    func servers(_ id: String) -> [String] {
+      ((handover.snapshot()["subscriptions"] as! [[String: Any]]).first { $0["id"] as? String == id }!["nodes"] as! [[String: Any]])
+        .map { $0["id"] as! String }
+    }
+    func approving(_ id: String, _ first: SubscriptionOperationResult) async throws -> SubscriptionOperationResult {
+      var answer = first
+      for _ in 0..<8 {
+        guard let challenge = answer.warning?.challenge else { break }
+        answer = try await handover.refresh(id: id, challenge: challenge)
+      }
+      return answer
+    }
+    // The approval carries the action that asked for the fetch: an ordinary refresh of a source that never refreshed
+    // (a restored one) selects nothing once approved.
+    try await mode("baseline")
+    let otherID = try handover.register(urlText: url + "?handover=2")
+    let other = try await approving(otherID, handover.refresh(id: otherID))
+    try expect(other.warning == nil && servers(otherID).count == 1 && handover.selectedNodeID() == nil,
+      "approving an ordinary refresh selected a server")
+    print("PASS an approval carries the action that asked for the fetch: an ordinary refresh's selects nothing")
+    try await mode("three_servers")
+    let feedID = try handover.register(urlText: url + "?handover=1")
+    let answer = try await approving(feedID, handover.refresh(id: feedID, explicitImport: true))
+    let imported = servers(feedID)
+    try expect(answer.warning == nil && imported.count == 3 && handover.selectedNodeID() == imported[0] && fallbacks == [nil, nil],
+      "the user's import did not select its first server once approved")
+    try handover.commitSelection(nodeID: imported[1])
+    try await mode("baseline")
+    let removing = try await handover.refresh(id: feedID)
+    try expect(removing.removedSelection && servers(feedID).count == 1 && fallbacks.last == servers(feedID)[0] &&
+      handover.selectedNodeID() == nil, "a refresh that removed the selected server did not hand over to the feed's first server")
+    print("PASS an import selects its first server, and a removed selection hands over in the merge's order")
+    // The merge ran while another subscription's server was selected and kept it; before publication the user selected
+    // a server this refresh removes. The merge decides again for it, so this feed's first server takes over.
+    try await mode("three_servers")
+    _ = try await handover.refresh(id: feedID)
+    let restored = servers(feedID)
+    try handover.commitSelection(nodeID: servers(otherID)[0])
+    try await mode("baseline")
+    beforePublication = { try handover.commitSelection(nodeID: restored[1]) }
+    _ = try await handover.refresh(id: feedID)
+    try expect(restored.count == 3 && servers(feedID) == [restored[0]] && fallbacks.last == restored[0] && handover.selectedNodeID() == nil,
+      "a selection made after the merge was handed over by the merge's old decision")
+    print("PASS a selection made between a refresh's merge and its publication hands over by a new decision")
+    // Two stored servers have identical configs and the feed drops down to one copy: the merge keeps selected A.
+    // Selecting B before publication removes B, and the handover must recompute against the candidate's actual
+    // published node IDs ([A]) instead of re-running matching to say "keep" for B.
+    try await mode("duplicate_servers")
+    _ = try await handover.refresh(id: feedID)
+    let duplicates = servers(feedID)
+    try expect(duplicates.count == 2, "duplicate_servers fixture did not produce two servers")
+    try handover.commitSelection(nodeID: duplicates[0])
+    try await mode("baseline")
+    beforePublication = { try handover.commitSelection(nodeID: duplicates[1]) }
+    let duplicateRemoved = try await handover.refresh(id: feedID)
+    try expect(duplicateRemoved.removedSelection && servers(feedID) == [duplicates[0]] &&
+      fallbacks.last == duplicates[0] && handover.selectedNodeID() == nil,
+      "selecting an identical duplicate before publication lost the published replacement server")
+    print("PASS selecting an identical duplicate before publication hands over to the published node ID")
+    return 11
   }
 
   static func rejects(_ body: () throws -> Void) throws {
@@ -1710,8 +1865,12 @@ struct SubscriptionChecks {
     let requirement = SubscriptionApprovalRequirement(riskCodes: [.cleartextHTTP, .loopbackTarget], candidateChain: ["target"])
     let token = try vault.issue(subscriptionID: "a", requirement: requirement).challenge
     try rejects { _ = try vault.consume(token, subscriptionID: "b") }
-    try expect(try vault.consume(token, subscriptionID: "a") == ["target"], "wrong-subscription attempt consumed valid token")
+    let consumed = try vault.consume(token, subscriptionID: "a")
+    try expect(consumed.chain == ["target"] && !consumed.explicitImport, "wrong-subscription attempt consumed valid token")
     try rejects { _ = try vault.consume(token, subscriptionID: "a") }
+    // The approval of an import's fetch finishes that import (D-6).
+    let importing = try vault.issue(subscriptionID: "a", requirement: requirement, explicitImport: true).challenge
+    try expect(try vault.consume(importing, subscriptionID: "a").explicitImport, "an approval lost the import that asked for it")
     let expired = try vault.issue(subscriptionID: "a", requirement: requirement).challenge
     now = now.addingTimeInterval(300)
     try rejects { _ = try vault.consume(expired, subscriptionID: "a") }
@@ -1985,7 +2144,9 @@ struct SubscriptionChecks {
       let groups = store.snapshot()["subscriptions"] as! [[String: Any]]
       formats.append(groups[0]["format"] as! String)
     }
-    let id = try store.register(urlText: fixture.appendingPathComponent("feed").absoluteString)
+    // The feed formats come from a 3x-ui account page the refresh follows, not from an account-info request of
+    // its own (D-4), so this subscription is the page.
+    let id = try store.register(urlText: fixture.appendingPathComponent("feed").absoluteString + "?format=info")
     var result = try await store.refresh(id: id)
     for _ in 0..<8 {
       guard let challenge = result.warning?.challenge else { break }
@@ -2384,7 +2545,8 @@ struct SubscriptionChecks {
       try SubscriptionStore(directory: directory, routing: RoutingStore(directory: directory.appendingPathComponent("routing")), secretAccess: secrets.access())
     }
     let store = try open()
-    store.jitter = { 0 }
+    // The middle of the shared schedule's draw, which lands on the interval itself (D-9e).
+    store.jitter = { 0.5 }
     store.now = { Date(timeIntervalSince1970: 1_700_000_000) }
     var publications = 0
     store.publishRefresh = { candidate in
@@ -2405,9 +2567,8 @@ struct SubscriptionChecks {
     try expect(first.warning != nil && publications == 0 && nodes(store).isEmpty, "unsafe source fetched before approval")
     let second = try await store.refresh(id: id, challenge: first.warning!.challenge)
     try expect(second.warning != nil && publications == 0, "unsafe redirect bypassed approval")
-    let third = try await store.refresh(id: id, challenge: second.warning!.challenge)
-    try expect(third.warning != nil && publications == 0, "unsafe account-info request bypassed approval")
-    _ = try await store.refresh(id: id, challenge: third.warning!.challenge)
+    // A refresh makes one request, so no account-info approval follows the redirect's (D-4).
+    _ = try await store.refresh(id: id, challenge: second.warning!.challenge)
     try expect(publications == 1 && nodes(store).count == 1, "approved redirect did not publish")
     let selected = nodes(store)[0]["id"] as! String
     try store.commitSelection(nodeID: selected)
@@ -2438,14 +2599,15 @@ struct SubscriptionChecks {
     try expect(scheduledHours() == 6, "clearing the override did not restore the provider's interval")
     print("PASS a refresh follows the provider interval unless the user sets one")
     let metadata = group["metadata"] as! [String: Any]
-    try expect(metadata["upload"] as? Int64 == 1024 && metadata["expire"] as? Int64 == 2000000000 && metadata["enabled"] as? Bool == true, "provider metadata not published")
-    try expect(Set(group["actions"] as! [String]) == Set(["account", "support", "raw", "json", "clash", "banner"]), "advertised provider formats missing")
+    // D-4: no account page is asked for, so neither its status nor its formats are there.
+    try expect(metadata["upload"] as? Int64 == 1024 && metadata["expire"] as? Int64 == 2000000000 && metadata["enabled"] == nil, "provider metadata not published")
+    try expect(Set(group["actions"] as! [String]) == Set(["account", "support", "banner"]), "provider links missing")
     try expect(metadata["bannerText"] as? String == "Free provider notice" &&
       store.providerURL(subscriptionID: id, action: "banner").absoluteString == "https://provider.example/notice?fixture=token", "banner action missing")
     let serializedCatalog = try String(contentsOf: directory.appendingPathComponent("subscriptions-v1.json"), encoding: .utf8)
     try expect(!serializedCatalog.contains("fixture=token") && !serializedCatalog.contains("provider.example"), "provider action token leaked to catalog")
     try expect(try store.providerURL(subscriptionID: id, action: "support").host == "provider.example", "provider link not available through secret reference")
-    print("PASS approved source redirect and account-info publish metadata with secure provider links")
+    print("PASS an approved source redirect publishes metadata with secure provider links")
 
     _ = try await store.refresh(id: id)
     try expect(try store.outboundRef(nodeID: selected) == originalRef,
@@ -2521,15 +2683,35 @@ struct SubscriptionChecks {
 
     for value in ["malformed", "oversized", "device_limit"] {
       try await mode(value)
+      var caught: Error?
       do { _ = try await recovered.refresh(id: id); throw Failure(message: "invalid feed published") }
       catch is Failure { throw Failure(message: "invalid feed published") }
-      catch { }
+      catch { caught = error }
       try expect(recovered.selectedOutboundRef() == updatedRef && secrets.data(updatedRef) != nil, "invalid feed discarded last working node")
+      if value == "malformed" {
+        let group = (recovered.snapshot()["subscriptions"] as! [[String: Any]])[0]
+        let nextAt = group["nextRefreshAt"] as? Double ?? 0
+        try expect(nextAt - Date().timeIntervalSince1970 > 3600,
+          "unsupported feed did not wait the full interval on the shared schedule")
+      }
+      if value == "oversized" {
+        try expect(caught as? SubscriptionError == .feedTooLarge, "oversized feed did not map to feedTooLarge")
+      }
       if value == "device_limit" {
         let group = (recovered.snapshot()["subscriptions"] as! [[String: Any]])[0]
         try expect(group["status"] as? String == "device_limit", "HWID rejection reported as generic 404")
       }
     }
+    let noNodesCode = SubscriptionStore.failureCode(SubscriptionError.noSupportedNodes)
+    let noNodesSchedule = try RoutingDomainDecoder.request("subscriptionSchedule", payload: [
+      "op": "failure", "state": [:], "hours": ["provider": 6], "now": 0, "manual": true, "code": noNodesCode,
+    ])
+    try expect(noNodesCode == "unsupported_profile" &&
+      (noNodesSchedule["state"] as? [String: Any])?["nextRefreshAt"] as? Double == 6 * 3600 &&
+      SubscriptionStore.failureCode(SubscriptionError.invalidURL) == "invalid_url" &&
+      SubscriptionStore.failureCode(SubscriptionError.feedTooLarge) == "input_too_large" &&
+      SubscriptionStore.failureCode(SubscriptionError.unencryptedServer) == "unencrypted_server",
+      "SubscriptionStore.failureCode drifted from desktop/shared schedule codes")
     print("PASS malformed and oversized HTTP responses preserve working nodes")
 
     for (value, code) in [("status_404", "subscription_unavailable"), ("status_403", "subscription_denied"),
@@ -2690,16 +2872,18 @@ struct SubscriptionChecks {
     } catch { throw Failure(message: "the subscription's user agent was not sent") }
     try await mode("baseline")
     print("PASS a subscription's user agent replaces Elarni's")
-    let longID = try repaired.register(urlText: fixture.appendingPathComponent("long/0").absoluteString)
+    // Seven targets: five redirects, the account page they end at and the feed it names. A refresh makes no
+    // account-info request of its own any more (D-4), so the page stands in for it.
+    let longID = try repaired.register(urlText: fixture.appendingPathComponent("longpage/0").absoluteString)
     var longResult = try await repaired.refresh(id: longID)
     for _ in 0..<8 {
       guard let warning = longResult.warning else { break }
       longResult = try await repaired.refresh(id: longID, challenge: warning.challenge)
     }
-    try expect(longResult.warning == nil, "redirect and info approvals did not converge")
+    try expect(longResult.warning == nil, "redirect approvals did not converge")
     let reusedLong = try await repaired.refresh(id: longID)
     try expect(reusedLong.warning == nil, "more than six approvals could not be reloaded")
-    print("PASS redirect and companion-info approval chains persist beyond six targets")
+    print("PASS redirect approval chains persist beyond six targets")
     // Happ's fallback-url: the provider's backup URL serves the subscription while its main URL fails.
     let backupID = try repaired.register(urlText: fixture.appendingPathComponent("feed").absoluteString + "?provider=backup")
     for value in ["fallback", "status_503"] {

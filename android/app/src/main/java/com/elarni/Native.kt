@@ -63,9 +63,11 @@ object Native {
     fun domain(operation: String, request: ByteArray): JSONObject = try {
         JSONObject(String(NativeBindings.domain(request), Charsets.UTF_8))
     } catch (error: Exception) {
-        // A chained per-app target keeps its own code, which names what to change.
+        // A chained per-app target keeps its own code, which names what to change. A merge whose every server the compiler
+        // refused fails as the refused servers do (the JNI glue names the compile status unsupported_profile).
         throw AppFailure(if (error is IllegalArgumentException && error.message == "per_app_target_chained") "per_app_target_chained"
-            else if (operation == "compileProfile") "unsupported_profile" else "invalid_input")
+            else if (operation == "compileProfile" || operation == "subscriptionMerge" && error is IllegalArgumentException && error.message == "unsupported_profile") "unsupported_profile"
+            else "invalid_input")
     }
 
     // A download failure keeps its class, so the app can say whose fault it is.

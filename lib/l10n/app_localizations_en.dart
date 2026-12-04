@@ -2212,9 +2212,6 @@ class AppLocalizationsEn extends AppLocalizations {
   }
 
   @override
-  String get accountDisabled => 'Account disabled';
-
-  @override
   String get rename => 'Rename';
 
   @override
@@ -2541,6 +2538,13 @@ class AppLocalizationsEn extends AppLocalizations {
   String get providerNotice => 'Provider notice';
 
   @override
+  String get unsupportedProviderDirectives => 'Unsupported provider directives';
+
+  @override
+  String get providerDnsNotice =>
+      'The provider\'s DNS asks this device\'s resolver, outside the tunnel. Elarni uses its own DNS for these servers.';
+
+  @override
   String get serversNotAdded => 'Servers not added';
 
   @override
@@ -2562,12 +2566,6 @@ class AppLocalizationsEn extends AppLocalizations {
   String get expires => 'Expires';
 
   @override
-  String get quota => 'Quota';
-
-  @override
-  String get dataUsed => 'Data used';
-
-  @override
   String get online => 'Online';
 
   @override
@@ -2577,16 +2575,41 @@ class AppLocalizationsEn extends AppLocalizations {
   String get providerStatus => 'Provider status';
 
   @override
-  String get detailAccount => 'Account';
+  String updatedAgo(String when) {
+    return 'Updated $when';
+  }
 
   @override
-  String get accountDisabledValue => 'Disabled';
+  String ofTotal(String total) {
+    return 'of $total';
+  }
 
   @override
-  String get detailInformation => 'Information';
+  String amountUsed(String amount) {
+    return '$amount used';
+  }
 
   @override
-  String get lastReportedProviderInfo => 'Last reported provider information';
+  String expiredDate(String date) {
+    return 'Expired $date';
+  }
+
+  @override
+  String valuesFrom(String when) {
+    return 'These values are from $when.';
+  }
+
+  @override
+  String get detailsDns => 'DNS';
+
+  @override
+  String get detailsPlan => 'Plan';
+
+  @override
+  String get detailsNotices => 'Notices';
+
+  @override
+  String get detailsUpdatesDevice => 'Updates and this device';
 
   @override
   String get statusReady => 'Ready';
@@ -2715,6 +2738,16 @@ class AppLocalizationsEn extends AppLocalizations {
   }
 
   @override
+  String hoursAgo(int hours) {
+    return '${hours}h ago';
+  }
+
+  @override
+  String daysAgo(int days) {
+    return '${days}d ago';
+  }
+
+  @override
   String get stale => 'stale';
 
   @override
@@ -2737,9 +2770,6 @@ class AppLocalizationsEn extends AppLocalizations {
   String expiresOn(String date) {
     return 'expires $date';
   }
-
-  @override
-  String get exhausted => 'Exhausted';
 
   @override
   String profileCount(int count) {
@@ -2891,6 +2921,11 @@ class AppLocalizationsEn extends AppLocalizations {
   @override
   String failureDeviceLimitText(String provider) {
     return '$provider reached this subscription’s device limit. Remove a device in your account with the provider, or contact the provider.';
+  }
+
+  @override
+  String failureDeviceRequiredText(String provider) {
+    return '$provider requires device registration. Open your account with the provider, or contact the provider.';
   }
 
   @override

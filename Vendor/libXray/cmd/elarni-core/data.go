@@ -64,12 +64,12 @@ func dataRequest(method string, payload json.RawMessage) (any, error, bool) {
 			return nil, errors.New("dns_failed"), true
 		}
 		return map[string]any{"addresses": addresses}, nil, true
-	case "fetchSubscription":
+	case "fetchSubscription", "subscriptionAccountInfo":
 		var request fetchRequest
 		if json.Unmarshal(payload, &request) != nil {
 			return nil, errors.New("invalid_target"), true
 		}
-		data, err := fetchFeed(request)
+		data, err := fetchFeed(request, method == "subscriptionAccountInfo")
 		return data, err, true
 	}
 	return nil, nil, false

@@ -79,7 +79,7 @@ var shadowQUICLinks = []struct{ about, link, settings, name string }{
 	{"only what a link must say", "sq://user:pass@sq.example.com?sni=cdn.example.com#Minimal", withShadowQUICServer(`,"zeroRtt":false,"udpOverStream":true`), "Minimal"},
 	{"the long scheme", "shadowquic://user:pass@sq.example.com?sni=cdn.example.com#Long", withShadowQUICServer(`,"zeroRtt":false,"udpOverStream":true`), "Long"},
 	{"a slash before the query", "sq://user:pass@sq.example.com:443/?sni=cdn.example.com#Slash", withShadowQUICServer(`,"zeroRtt":false,"udpOverStream":true`), "Slash"},
-	{"no name", "sq://user:pass@sq.example.com?sni=cdn.example.com", withShadowQUICServer(`,"zeroRtt":false,"udpOverStream":true`), "shadowquic"},
+	{"no name", "sq://user:pass@sq.example.com?sni=cdn.example.com", withShadowQUICServer(`,"zeroRtt":false,"udpOverStream":true`), "ShadowQUIC · QUIC · TLS"},
 	{"UDP over datagrams", "sq://user:pass@sq.example.com?sni=cdn.example.com&udp_mode=datagram#D", withShadowQUICServer(`,"zeroRtt":false,"udpOverStream":false`), "D"},
 	{"0-RTT without a value", "sq://user:pass@sq.example.com?sni=cdn.example.com&zero_rtt#Z", withShadowQUICServer(`,"zeroRtt":false,"udpOverStream":true`), "Z"},
 	{"0-RTT with an empty value", "sq://user:pass@sq.example.com?sni=cdn.example.com&zero_rtt=#Z", withShadowQUICServer(`,"zeroRtt":false,"udpOverStream":true`), "Z"},

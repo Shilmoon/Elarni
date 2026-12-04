@@ -2039,8 +2039,11 @@ class AndroidUIE2E {
             click("Server tests")
             ui.runOnUiThread { ui.activity.run("import", obj("text" to feed.url)) }
             ui.waitUntil(10_000) { repo.state.value.approval != null }
-            // An applied change clears the review unanswered, as its expiry or a Disconnect would.
+            // D-2: an applied change no longer clears a subscription's review. It ends unanswered here by a reject from outside
+            // the screen, as its expiry or a Disconnect would end it.
             call("settings", obj("settings" to obj("probeMethod" to "HEAD")))
+            assertNotNull(repo.state.value.approval)
+            call("reject")
             ui.waitUntil(5000) { repo.state.value.approval == null }
             editSetting("Timeout in seconds · 1–15", "7")
             click("Save changes")

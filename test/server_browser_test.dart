@@ -419,25 +419,45 @@ void main() {
           ),
           findsNothing,
         );
-        expect(find.text('30.00 GiB'), findsNothing);
+        // The strip under the picker carries the figures; the panel the rest.
+        final strip = find.byKey(const ValueKey('subscription-strip:daily'));
+        for (final text in ['30 GiB of 100 GiB', 'No expiry']) {
+          expect(
+            find.descendant(of: strip, matching: find.text(text)),
+            findsOneWidget,
+            reason: text,
+          );
+        }
+        expect(find.text('Provider DNS fixture notice'), findsNothing);
         await tester.tap(
-          find.byKey(const PageStorageKey('subscription-details:daily')),
+          find.byKey(const ValueKey('subscription-details:daily')),
         );
         await tester.pumpAndSettle();
-        expect(find.text('Data used'), findsOneWidget);
-        expect(find.text('30.00 GiB'), findsOneWidget);
-        expect(find.text('Quota'), findsOneWidget);
-        expect(find.text('100.00 GiB'), findsOneWidget);
-        expect(find.text('Expires'), findsOneWidget);
-        expect(find.text('No expiry'), findsOneWidget);
-        expect(find.text('DNS'), findsOneWidget);
-        expect(find.text('Provider DNS fixture notice'), findsOneWidget);
-        expect(find.text('Refreshes'), findsOneWidget);
-        expect(find.text('Every 6 h'), findsOneWidget);
-        expect(find.text('Set by your provider'), findsOneWidget);
-        await tester.tap(
-          find.byKey(const PageStorageKey('subscription-details:daily')),
+        final panel = find.byKey(
+          const ValueKey('subscription-details-panel:daily'),
         );
+        // The stored notice is worded in the app's language (H-10).
+        expect(find.text('Provider DNS fixture notice'), findsNothing);
+        for (final text in [
+          '30 GiB',
+          'of 100 GiB',
+          '70 GiB left',
+          'Expires',
+          'No expiry',
+          'DNS',
+          "The provider's DNS asks this device's resolver, outside the "
+              'tunnel. Elarni uses its own DNS for these servers.',
+          'Refreshes',
+          'Every 6 h',
+          'Set by your provider',
+        ]) {
+          expect(
+            find.descendant(of: panel, matching: find.text(text)),
+            findsOneWidget,
+            reason: text,
+          );
+        }
+        await tester.tap(find.byKey(const Key('subscription-details-close')));
         await tester.pumpAndSettle();
         await tester.tap(find.text('No custom routing'));
         await tester.pumpAndSettle();

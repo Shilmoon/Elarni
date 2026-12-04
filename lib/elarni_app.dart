@@ -493,7 +493,8 @@ class _ElarniHomeState extends State<ElarniHome> {
   /// The subscription the Subscriptions page shows, once one was chosen.
   String? _shownSubscription;
   bool _subscriptionFavorites = false;
-  final _subscriptionDetailsTile = ExpansibleController();
+  // The subscription whose details panel is open, by ID.
+  String? _detailsPanel;
   final _subscriptionsScroll = ScrollController();
   final _subscriptionFooter = GlobalKey();
   SettingsCategory _settingsCategory = SettingsCategory.general;
@@ -585,7 +586,6 @@ class _ElarniHomeState extends State<ElarniHome> {
     _editorSaving.dispose();
     _nodeSearch.dispose();
     _settingsSearch.dispose();
-    _subscriptionDetailsTile.dispose();
     _subscriptionsScroll.dispose();
     widget.tunnelControl.setImportListener(null);
     _pingURL.dispose();
@@ -2083,6 +2083,8 @@ class _ElarniHomeState extends State<ElarniHome> {
                 },
               ),
             ),
+            if (_detailsPanelGroup case final group?)
+              Positioned.fill(child: _subscriptionDetailsOverlay(group)),
             if (_message != null)
               Positioned(
                 left: 16,

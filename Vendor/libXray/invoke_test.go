@@ -408,3 +408,44 @@ func TestSocketPathChangedThroughInvoke(t *testing.T) {
 		t.Fatalf("reply %s, %d signals", reply, signals)
 	}
 }
+
+// With the feed's headers the import says what the provider said, and takes the move hints from
+// them; without them the reply is as before.
+func TestImportReadsTheProviderReplyFromHeaders(t *testing.T) {
+	link := "vless://11111111-1111-4111-8111-111111111111@a1.example:443?encryption=none&security=tls&sni=a1.example&type=tcp#US"
+	for _, headers := range []map[string]string{nil, {"profile-title": "base64:UHJvdmlkZXI=", "new-url": "https://next.example/sub", "routing-enable": "0"}} {
+		payload := map[string]any{"text": link, "sourceURL": "https://feed.example/sub"}
+		if headers != nil {
+			payload["headers"] = headers
+		}
+		request, err := json.Marshal(map[string]any{"apiVersion": 1, "method": "importClientProfiles", "payload": payload})
+		if err != nil {
+			t.Fatal(err)
+		}
+		var response struct {
+			Success bool `json:"success"`
+			Data    struct {
+				NewSourceURL string          `json:"newSourceURL"`
+				Provider     json.RawMessage `json:"provider"`
+			} `json:"data"`
+		}
+		if err := json.Unmarshal([]byte(Invoke(string(request))), &response); err != nil || !response.Success {
+			t.Fatal(err, response)
+		}
+		if headers == nil {
+			if response.Data.Provider != nil || response.Data.NewSourceURL != "" {
+				t.Fatalf("without headers: %+v", response.Data)
+			}
+			continue
+		}
+		var provider struct {
+			Title          string   `json:"title"`
+			RoutingEnabled *bool    `json:"routingEnabled"`
+			Routing        []string `json:"routing"`
+		}
+		if err := json.Unmarshal(response.Data.Provider, &provider); err != nil || provider.Title != "Provider" ||
+			provider.RoutingEnabled == nil || *provider.RoutingEnabled || provider.Routing == nil || response.Data.NewSourceURL != "https://next.example/sub" {
+			t.Fatalf("with headers: %s %+v %v", response.Data.Provider, response.Data, err)
+		}
+	}
+}

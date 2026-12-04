@@ -913,9 +913,28 @@ rules:
   );
 
   test('export refuses a catalog that restore would reject', () async {
-    await backend.control.importClientProfiles(
-      content: profile.replaceFirst('#Fixture', '#${'n' * 1025}'),
-    );
+    await backend.control.importClientProfiles(content: profile);
+    // The importer keeps 256 characters of a name now; an older version
+    // stored a longer one, which restore refuses.
+    final committed = catalogMap(storedCatalog!['committed']);
+    final source = catalogList(committed['subscriptions']).single;
+    final node = catalogList(source['nodes']).single;
+    storedCatalog = {
+      ...storedCatalog!,
+      'committed': {
+        ...committed,
+        'subscriptions': [
+          {
+            ...source,
+            'nodes': [
+              {...node, 'name': 'n' * 1025},
+            ],
+          },
+        ],
+      },
+    };
+    await backend.dispose();
+    backend = createBackend();
     await expectLater(
       backend.control.exportCatalogBackup('synthetic backup password'),
       throwsA(
@@ -7634,6 +7653,346 @@ if tunnel: note('closed')
     },
   );
 
+  // Review #2 (N-7): a server the feed pairs with one the user hid is checked
+  // by the compiler like the rest. With every server refused the refresh
+  // fails, and the feed published last stays.
+  test('a refused server paired with a hidden one fails the refresh', () async {
+    const other = '00000000-0000-4000-8000-000000000002';
+    CatalogMap server(String name, String user, {bool refused = false}) => {
+      'remarks': name,
+      'outbounds': [
+        {
+          'tag': 'proxy',
+          'protocol': 'vless',
+          'settings': {
+            'vnext': [
+              {
+                'address': '127.0.0.1',
+                'port': Uri.parse(profile).port,
+                'users': [
+                  {'id': user, 'encryption': 'none'},
+                ],
+              },
+            ],
+          },
+        },
+        // Two outbounds with one tag: the importer reads each, the compiler
+        // refuses the pair.
+        if (refused) {'tag': 'proxy', 'protocol': 'freedom'},
+      ],
+    };
+    var served = jsonEncode([server('A', userID), server('B', other)]);
+    final feed = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+    feed.listen((request) async {
+      request.response.write(served);
+      await request.response.close();
+    });
+    try {
+      final added = await backend.control.addSubscription(
+        'http://127.0.0.1:${feed.port}/hidden',
+      );
+      final id = added.snapshot.subscriptions.single.id;
+      final nodes = (await backend.control.refreshSubscription(
+        id,
+        challenge: added.warning!.challenge,
+      )).snapshot.subscriptions.single.nodes;
+      expect([for (final node in nodes) node.name], ['A', 'B']);
+      await backend.control.selectNode(nodes.last.id);
+      await backend.control.deleteNode(nodes.first.id);
+      served = jsonEncode([server('A', userID, refused: true)]);
+      await expectLater(
+        backend.control.refreshSubscription(id),
+        throwsA(
+          isA<PlatformException>().having(
+            (e) => e.code,
+            'code',
+            'unsupported_profile',
+          ),
+        ),
+      );
+      final kept = await backend.control.subscriptions();
+      expect(kept.selectedNodeId, nodes.last.id);
+      expect(
+        [for (final node in kept.subscriptions.single.nodes) node.name],
+        ['B'],
+      );
+      expect(kept.subscriptions.single.status, 'refresh_failed');
+      final stored = catalogList(
+        catalogMap(storedCatalog!['committed'])['subscriptions'],
+      ).single;
+      expect(stored['refreshError'], 'unsupported_profile');
+      final hidden = catalogList(stored['hiddenNodes']).single;
+      expect(hidden['id'], nodes.first.id);
+      expect(
+        catalogList(catalogMap(hidden['config'])['outbounds']),
+        hasLength(1),
+      );
+    } finally {
+      await feed.close(force: true);
+    }
+  });
+
+  // D-9f (review #5): a feed that compiled but whose publication failed (here
+  // its save) leaves the old catalog, and the failure is recorded on the
+  // subscription like any other, so its retry schedule outlives a relaunch.
+  test('a refresh whose publication fails is recorded on it', () async {
+    var served = profile;
+    final feed = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+    feed.listen((request) async {
+      request.response.write(served);
+      await request.response.close();
+    });
+    try {
+      final added = await backend.control.addSubscription(
+        'http://127.0.0.1:${feed.port}/published',
+      );
+      final id = added.snapshot.subscriptions.single.id;
+      await backend.control.refreshSubscription(
+        id,
+        challenge: added.warning!.challenge,
+      );
+      served = profile.replaceFirst('#Fixture', '#Renamed');
+      rejectNextCommit = true;
+      await expectLater(
+        backend.control.refreshSubscription(id),
+        throwsA(
+          isA<PlatformException>().having(
+            (e) => e.code,
+            'code',
+            'storage_unavailable',
+          ),
+        ),
+      );
+      final stored = catalogList(
+        catalogMap(storedCatalog!['committed'])['subscriptions'],
+      ).single;
+      expect(stored['refreshError'], 'storage_unavailable');
+      expect(stored['status'], 'failed');
+      expect(stored['nextRefreshAt'], isA<num>());
+      expect(catalogList(stored['nodes']).single['name'], 'Fixture');
+      // The next refresh publishes and clears it.
+      await backend.control.refreshSubscription(id);
+      final published = catalogList(
+        catalogMap(storedCatalog!['committed'])['subscriptions'],
+      ).single;
+      expect(published['refreshError'], isNull);
+      expect(catalogList(published['nodes']).single['name'], 'Renamed');
+    } finally {
+      await feed.close(force: true);
+    }
+  });
+
+  // D-5 (review #4): a refresh that removes the selected server and leaves
+  // none to take its place ends the connection intent with its publication,
+  // so a later selection connects nothing the user did not ask for.
+  test(
+    'a refresh that leaves no server to select ends the connection intent',
+    () async {
+      // A server never connected to, and the fixture.
+      final hiddenServer =
+          'vless://$userID@127.0.0.1:1?encryption=none&security=none&type=tcp#A';
+      var served = '$hiddenServer\n${profile.replaceFirst('#Fixture', '#B')}';
+      final feed = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+      feed.listen((request) async {
+        request.response.write(served);
+        await request.response.close();
+      });
+      try {
+        final added = await backend.control.addSubscription(
+          'http://127.0.0.1:${feed.port}/intent',
+        );
+        final id = added.snapshot.subscriptions.single.id;
+        final nodes = (await backend.control.refreshSubscription(
+          id,
+          challenge: added.warning!.challenge,
+        )).snapshot.subscriptions.single.nodes;
+        expect([for (final node in nodes) node.name], ['A', 'B']);
+        await backend.control.selectNode(nodes.last.id);
+        await backend.control.deleteNode(nodes.first.id);
+        expect(await backend.control.connect(), 'connected');
+        expect(
+          catalogMap(storedCatalog!['committed'])['connectionIntent'],
+          true,
+        );
+        // Only the server the user hid is left.
+        served = hiddenServer;
+        final refreshed = await backend.control.refreshSubscription(id);
+        expect(refreshed.snapshot.selectedNodeId, isNull);
+        expect(refreshed.snapshot.subscriptions.single.nodes, isEmpty);
+        expect(await backend.control.state(), 'disconnected');
+        expect(
+          catalogMap(storedCatalog!['committed'])['connectionIntent'],
+          false,
+        );
+        // A relaunch has nothing to return to either.
+        await backend.dispose();
+        backend = createBackend();
+        expect(await backend.control.state(), 'disconnected');
+        expect(
+          catalogMap(storedCatalog!['committed'])['connectionIntent'],
+          false,
+        );
+      } finally {
+        await feed.close(force: true);
+      }
+    },
+  );
+
+  // Review #15: an approval finishes what the refresh that warned was. The
+  // add's approval selects its first server (D-6); a refresh of a restored
+  // subscription, which has no last success, selects nothing once approved.
+  test('an approval finishes the refresh that asked for it', () async {
+    final feed = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+    feed.listen((request) async {
+      request.response.write(profile);
+      await request.response.close();
+    });
+    try {
+      final added = await backend.control.addSubscription(
+        'http://127.0.0.1:${feed.port}/approval',
+      );
+      final id = added.snapshot.subscriptions.single.id;
+      final approved = await backend.control.refreshSubscription(
+        id,
+        challenge: added.warning!.challenge,
+      );
+      expect(
+        approved.snapshot.selectedNodeId,
+        approved.snapshot.subscriptions.single.nodes.single.id,
+      );
+      // As a restore leaves it: nothing selected, no approval, no success.
+      await backend.dispose();
+      final committed = catalogMap(storedCatalog!['committed']);
+      storedCatalog = {
+        ...storedCatalog!,
+        'committed': {
+          ...committed,
+          'selectedNodeId': null,
+          'subscriptions': [
+            for (final source in catalogList(committed['subscriptions']))
+              {
+                ...source,
+                'approvedChain': <Object?>[],
+                'status': 'needsApproval',
+              }..remove('lastSuccessfulFetch'),
+          ],
+        },
+      };
+      backend = createBackend();
+      final warned = await backend.control.refreshSubscription(id);
+      expect(warned.warning, isNotNull);
+      final refreshed = await backend.control.refreshSubscription(
+        id,
+        challenge: warned.warning!.challenge,
+      );
+      expect(refreshed.snapshot.subscriptions.single.nodes, hasLength(1));
+      expect(refreshed.snapshot.selectedNodeId, isNull);
+    } finally {
+      await feed.close(force: true);
+    }
+  });
+
+  // D-6 (review #16): pasting a server into a catalog with nothing selected
+  // is the user's import: it selects the server, ready to connect.
+  test('a pasted server is selected when nothing is', () async {
+    final imported = await backend.control.importClientProfiles(
+      content: profile,
+    );
+    final node = imported.snapshot.subscriptions.single.nodes.single;
+    expect(imported.snapshot.selectedNodeId, node.id);
+    expect(await backend.control.state(), 'prepared');
+    // A selection stays.
+    final more = await backend.control.importClientProfiles(
+      content:
+          'vless://$userID@127.0.0.1:1?encryption=none&security=none&type=tcp#Other',
+    );
+    expect(more.snapshot.subscriptions.single.nodes, hasLength(2));
+    expect(more.snapshot.selectedNodeId, node.id);
+  });
+
+  // Review #18: the shared merge tells a request this app built wrong
+  // (status 1: a hidden server repeating a shown one's ID) from a feed whose
+  // every server was refused (status 7); only the latter is the provider's.
+  test('the shared merge tells an invalid request from refused servers', () {
+    final library = ElarniDomainFfi.openLibrary(domainPath);
+    addTearDown(library.dispose);
+    final failures = <Object>[];
+    final catalog = DesktopCatalog(
+      DesktopCatalog.empty(),
+      (method, _) async => throw StateError(method),
+      (operation, payload) {
+        try {
+          return library.request({
+            'schemaVersion': 1,
+            'operation': operation,
+            'payload': payload,
+          });
+        } on Object catch (error) {
+          failures.add(error);
+          // As the backend reads a failed request (DesktopProxy._requestWith).
+          throw desktopError(domainFailureCode(operation, error));
+        }
+      },
+    );
+    CatalogMap server(String name, String user) => {
+      'format': 'xrayProfile',
+      'name': name,
+      'config': {
+        'outbounds': [
+          {
+            'protocol': 'vless',
+            'settings': {
+              'vnext': [
+                {
+                  'address': '127.0.0.1',
+                  'port': 1,
+                  'users': [
+                    {'id': user, 'encryption': 'none'},
+                  ],
+                },
+              ],
+            },
+          },
+        ],
+      },
+    };
+    Matcher fails(String code) =>
+        throwsA(isA<PlatformException>().having((e) => e.code, 'code', code));
+    final shown = {...server('A', userID), 'id': 'same'};
+    final hidden = {
+      ...server('B', '00000000-0000-4000-8000-000000000002'),
+      'id': 'same',
+    };
+    expect(
+      () => catalog.mergeNodes(
+        {
+          'profiles': [server('A', userID)],
+        },
+        [shown, hidden],
+        hidden: {'same'},
+      ),
+      fails('invalid_profile'),
+    );
+    expect(
+      failures.last,
+      isA<ElarniDomainFailure>().having((e) => e.status, 'status', 1),
+    );
+    expect(
+      () => catalog.mergeNodes(
+        {
+          'profiles': [server('A', userID)],
+        },
+        [shown],
+        refused: {0},
+      ),
+      fails('unsupported_profile'),
+    );
+    expect(
+      failures.last,
+      isA<ElarniDomainFailure>().having((e) => e.status, 'status', 7),
+    );
+  });
+
   // A pasted list is as lenient as a download: a server the compiler refuses
   // is left out and counted, and the servers already there stay.
   test('a local import leaves out a server the compiler refuses', () async {
@@ -8181,7 +8540,11 @@ if tunnel: note('closed')
           'payload': payload,
         }),
       );
-      expect(await catalog.refresh(catalog.addSource(url)), isNull);
+      // As the user adds it: the import selects its first server (D-6).
+      expect(
+        await catalog.refresh(catalog.addSource(url), explicitImport: true),
+        isNull,
+      );
       return catalog;
     }
 
@@ -8268,6 +8631,69 @@ if tunnel: note('closed')
         await feed.close(force: true);
       }
     });
+  });
+
+  // D-4: the details ask a subscription's account page live and store
+  // nothing. Approvals name exact URLs, so a provider on this device whose
+  // feed the user approved needs its own approval for the page: the details
+  // show nothing rather than ask (the page itself is tested in
+  // Vendor/libXray/share).
+  test('a subscription\'s account page is asked live', () async {
+    final feed = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+    final queries = <String>[];
+    var serveAccountPage = false;
+    feed.listen((request) async {
+      queries.add(request.uri.query);
+      if (serveAccountPage && request.uri.queryParameters['format'] == 'info') {
+        request.response.write(
+          jsonEncode({
+            'sId': 'fixture',
+            'enabled': true,
+            'isOnline': true,
+            'uploadByte': 512,
+            'downloadByte': 1024,
+            'totalByte': 4096,
+          }),
+        );
+      } else {
+        request.response.write('socks://127.0.0.1:1080#First\n');
+      }
+      await request.response.close();
+    });
+    try {
+      var result = await backend.control.addSubscription(
+        'http://127.0.0.1:${feed.port}/sub/fixture-token?lang=en',
+      );
+      final id = result.snapshot.subscriptions.single.id;
+      for (var attempt = 0; result.warning != null && attempt < 4; attempt++) {
+        result = await backend.control.refreshSubscription(
+          id,
+          challenge: result.warning!.challenge,
+        );
+      }
+      expect(result.snapshot.subscriptions.single.nodes, hasLength(1));
+      final before = jsonEncode(storedCatalog);
+      final refreshes = queries.length;
+      // Same-origin approval covers ?format=info; a plain feed answer maps to null without altering the catalog.
+      expect(await backend.control.subscriptionAccountInfo(id), isNull);
+      expect(queries, hasLength(refreshes + 1));
+      expect(queries.last, 'lang=en&format=info');
+      expect(jsonEncode(storedCatalog), before);
+      // When the same approved origin serves a 3x-ui account page, live details are returned without storing status.
+      serveAccountPage = true;
+      final info = await backend.control.subscriptionAccountInfo(id);
+      expect(info?['enabled'], isTrue);
+      expect(info?['online'], isTrue);
+      expect(queries, hasLength(refreshes + 2));
+      expect(jsonEncode(storedCatalog), before);
+      // A subscription that is not there is refused.
+      await expectLater(
+        backend.control.subscriptionAccountInfo('missing'),
+        throwsA(isA<PlatformException>()),
+      );
+    } finally {
+      await feed.close(force: true);
+    }
   });
 
   test('a renamed server keeps its name and a deleted one is gone', () async {
@@ -9517,6 +9943,11 @@ else:
           'Banner-Button-Url',
           'https://provider.example/banner?token=synthetic',
         );
+        // A support page that routes by fragment opens as it is (D-9c).
+        request.response.headers.set(
+          'Support-Url',
+          'https://provider.example/#/support',
+        );
         request.response.headers.set('Banner-Bg-Color', '#102030');
         request.response.headers.set('Banner-Button-Color', 'red');
         request.response.headers.set(
@@ -9568,6 +9999,8 @@ else:
         expect(group.metadata.toString(), isNot(contains('token=synthetic')));
         await backend.control.openProviderLink(id, 'banner');
         expect(openedURL, 'https://provider.example/banner?token=synthetic');
+        await backend.control.openProviderLink(id, 'support');
+        expect(openedURL, 'https://provider.example/#/support');
         final nodeID = group.nodes.single.id;
         await backend.control.selectNode(nodeID);
         await backend.control.connect();

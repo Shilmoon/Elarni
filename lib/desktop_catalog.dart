@@ -342,7 +342,7 @@ final class DesktopCatalog {
       ];
       final nodes = rawNodes.isEmpty
           ? <CatalogMap>[]
-          : parseNodes({'profiles': rawNodes}, []);
+          : freshNodes({'profiles': rawNodes});
       for (var index = 0; index < nodes.length; index++) {
         final raw = rawNodes[index], node = nodes[index];
         nodeIDs[raw['id']! as String] = node['id']! as String;
@@ -966,169 +966,143 @@ final class DesktopCatalog {
       '${node['format']}\n'
       '${domain('catalogIdentity', catalogMap(node['config']))['identity']! as String}';
 
-  List<CatalogMap> parseNodes(CatalogMap imported, List<CatalogMap> previous) {
-    final keys =
-        Map<CatalogMap, (Object?, Object?, Object?, Object?)>.identity();
-    (Object?, Object?, Object?, Object?) logicalKey(CatalogMap node) =>
-        keys[node] ??= () {
-          final display = _nodeDisplay(node);
-          return (
-            node['name'],
-            display['protocol'],
-            display['transport'],
-            display['security'],
-          );
-        }();
-    Map<Object?, int> counts(Iterable<Object?> values) {
-      final counts = <Object?, int>{};
-      for (final value in values) {
-        counts.update(value, (count) => count + 1, ifAbsent: () => 1);
-      }
-      return counts;
-    }
-
-    // Each node's identity is computed once, not once per candidate pair.
-    final identities = Map<CatalogMap, String>.identity();
-    String nodeIdentity(CatalogMap node) => identities[node] ??=
-        domain('catalogIdentity', catalogMap(node['config']))['identity']!
-            as String;
-    final parsed = catalogList(imported['profiles'])
-        .map(
-          (item) => item['format'] == 'telegram' && item['url'] is String
-              ? <String, Object?>{
-                  ...item,
-                  'config': {'url': item['url']},
-                }
-              : item,
-        )
-        .toList();
-    if (parsed.isEmpty) throw desktopError('unsupported_profile');
-    final available = [...previous]
-      ..sort(
-        (a, b) => a['id'] == selected
-            ? -1
-            : b['id'] == selected
-            ? 1
-            : 0,
-      );
-    // Reserve all exact matches before attempting a same-name replacement.
-    // Otherwise an earlier replacement can steal a later unchanged node's ID.
-    final matches = <int, CatalogMap>{};
-    for (var i = 0; i < parsed.length; i++) {
-      final index = available.indexWhere(
-        (old) =>
-            old['format'] == parsed[i]['format'] &&
-            nodeIdentity(old) == nodeIdentity(parsed[i]),
-      );
-      if (index >= 0) matches[i] = available.removeAt(index);
-    }
-    // 3x-ui picks a REALITY server's shortId and serverName per fetch and
-    // writes the traffic left into the remark, which defeats the stages before
-    // and after this one. Without those values a still unmatched identity that
-    // occurs as often on both sides pairs (see pairByStableIdentity); other
-    // counts are left to the name stages.
-    final unmatched = [
-      for (var i = 0; i < parsed.length; i++)
-        if (!matches.containsKey(i)) i,
+  /// [imported]'s servers as new ones, in its order: a local import or a
+  /// restore pairs nothing with stored servers.
+  List<CatalogMap> freshNodes(CatalogMap imported) {
+    final nodes = [
+      for (final (index, item) in catalogList(imported['profiles']).indexed)
+        <String, Object?>{
+          ...item,
+          'id': desktopID(),
+          'feedIndex': index,
+          'config': item['format'] == 'telegram' && item['url'] is String
+              ? {'url': item['url']}
+              : item['config'] is Map
+              ? catalogMap(item['config'])
+              : item['config'],
+          'favorite': false,
+          'configurationRevision': desktopID(),
+        },
     ];
-    if (unmatched.isNotEmpty && available.isNotEmpty) {
-      String stableKey(CatalogMap node) =>
-          '${node['format']}\n${domain('catalogStableIdentity', catalogMap(node['config']))['identity']}';
-      final left = Set<CatalogMap>.identity()..addAll(available);
-      final paired = pairByStableIdentity(
-        [
-          for (final i in unmatched)
-            (position: i, key: stableKey(parsed[i]), name: parsed[i]['name']),
-        ],
-        [
-          // A server stored before feedIndex keeps its place in the list.
-          for (final (index, old) in previous.indexed)
-            if (left.contains(old))
-              (
-                value: old,
-                key: stableKey(old),
-                name: old['name'],
-                order: old['feedIndex'] is int
-                    ? old['feedIndex']! as int
-                    : index,
-              ),
-        ],
-      );
-      matches.addAll(paired);
-      final taken = Set<CatalogMap>.identity()..addAll(paired.values);
-      available.removeWhere(taken.contains);
-    }
-    final parsedKeys = counts(parsed.map(logicalKey)),
-        parsedNames = counts(parsed.map((item) => item['name'])),
-        previousNames = counts(previous.map((item) => item['name']));
-    final result = <CatalogMap>[];
-    for (var i = 0; i < parsed.length; i++) {
-      final item = parsed[i];
+    if (nodes.isEmpty ||
+        nodes.any(
+          (node) =>
+              !{'xrayProfile', 'telegram'}.contains(node['format']) ||
+              node['config'] is! Map,
+        ))
+      throw desktopError('unsupported_profile');
+    return nodes;
+  }
+
+  /// The servers of [imported] as the stored [previous] ones continue them.
+  /// The shared domain code pairs them and picks the selection
+  /// (subscriptionMerge); this keeps each pair's user state. [refused] are the
+  /// positions of imported servers the compiler refuses: they take no ID and
+  /// count as skipped. Throws unsupported_profile when every server was.
+  ({
+    List<CatalogMap> nodes,
+    List<CatalogMap> hidden,
+    CatalogMap selection,
+    CatalogMap skipped,
+  })
+  mergeNodes(
+    CatalogMap imported,
+    List<CatalogMap> previous, {
+    Set<Object?> hidden = const {},
+    Set<int> refused = const {},
+    bool explicitImport = false,
+  }) {
+    final parsed = [
+      for (final item in catalogList(imported['profiles']))
+        item['format'] == 'telegram' && item['url'] is String
+            ? <String, Object?>{
+                ...item,
+                'config': {'url': item['url']},
+              }
+            : item,
+    ];
+    for (final item in parsed) {
       if (!{'xrayProfile', 'telegram'}.contains(item['format']) ||
           item['config'] is! Map)
         throw desktopError('unsupported_profile');
-      var old = matches[i];
-      if (old == null &&
-          parsedKeys[logicalKey(item)] == 1 &&
-          available
-                  .where(
-                    (old) =>
-                        logicalKey(old) == logicalKey(item) &&
-                        old['format'] == item['format'],
-                  )
-                  .length ==
-              1) {
-        old = available.removeAt(
-          available.indexWhere(
-            (old) =>
-                logicalKey(old) == logicalKey(item) &&
-                old['format'] == item['format'],
-          ),
-        );
-      }
-      // A unique provider name remains a stable identity when its transport or
-      // profile representation changes. The separate revision invalidates health.
-      if (old == null &&
-          parsedNames[item['name']] == 1 &&
-          previousNames[item['name']] == 1) {
-        final index = available.indexWhere(
-          (other) =>
-              other['name'] == item['name'] &&
-              other['format'] == item['format'],
-        );
-        if (index >= 0) old = available.removeAt(index);
-      }
-      var config = catalogMap(item['config']);
-      final groups = catalogList(config['elarniGroups']);
-      for (final group in groups) {
-        final choice = catalogMap(old?['groupOverrides'] ?? {})[group['name']];
-        if ((group['options'] as List).contains(choice))
-          group['selected'] = choice;
-      }
-      if (config.containsKey('elarniGroups')) config['elarniGroups'] = groups;
-      final oldIdentity = old == null ? null : identity(old['config']);
-      var unchanged = oldIdentity == identity(config);
-      // 3x-ui sends one of a server's REALITY shortIds and serverNames at
-      // random per fetch; that alone must not restart the running core.
-      if (old != null && !unchanged && old['lastSuccessAt'] != null) {
-        config = catalogMap(
-          domain('keepShortIds', {
-            'previous': old['config'],
-            'config': config,
-            'lastSuccessAt': old['lastSuccessAt'],
-            'now': now,
-          })['config'],
-        );
-        unchanged = oldIdentity == identity(config);
-      }
-      result.add({
+    }
+    final automation = catalogMap(data['automation'] ?? const {});
+    final listed = [
+      for (final id in automation['nodeIDs'] as List? ?? const [])
+        if (id is String) id,
+    ];
+    final own = {for (final node in previous) node['id']};
+    final elsewhere = {
+      for (final source in sources)
+        for (final node in catalogList(source['nodes']))
+          if (node['format'] == 'xrayProfile' && !own.contains(node['id']))
+            node['id'],
+    };
+    final reply = domain('subscriptionMerge', {
+      'previous': [
+        for (final node in previous)
+          {
+            'id': node['id'],
+            'format': node['format'],
+            'config': node['config'],
+            'name': node['name'] ?? '',
+            'hidden': hidden.contains(node['id']),
+            if (node['feedIndex'] is int) 'feedIndex': node['feedIndex'],
+            if (node['lastSuccessAt'] is num)
+              'lastSuccessAt': node['lastSuccessAt'],
+            'groupOverrides': {
+              for (final MapEntry(:key, :value) in catalogMap(
+                node['groupOverrides'] ?? const {},
+              ).entries)
+                if (value is String) key: value,
+            },
+          },
+      ],
+      'imported': [
+        for (final (index, item) in parsed.indexed)
+          {
+            'format': item['format'],
+            'config': item['config'],
+            'name': item['name'] is String ? item['name'] : '',
+            'refused': refused.contains(index),
+          },
+      ],
+      'importSkipped': {
+        'count': imported['skippedCount'] is int ? imported['skippedCount'] : 0,
+        'kinds': [
+          for (final item in imported['skipped'] as List? ?? const [])
+            if (item is Map && item['kind'] is String && item['kind'] != '')
+              item['kind'],
+        ],
+      },
+      'selected': selected,
+      'automation': {
+        'enabled': automation['enabled'] == true,
+        'nodeIDs': listed,
+        'eligibleElsewhere': listed.where(elsewhere.contains).toList(),
+      },
+      'explicitImport': explicitImport,
+      'now': now,
+    });
+    final accepted = [
+      for (final (index, item) in parsed.indexed)
+        if (!refused.contains(index)) item,
+    ];
+    final byID = {for (final node in previous) node['id']: node};
+    final nodes = <CatalogMap>[], hiddenNodes = <CatalogMap>[];
+    final positions = <int, Object?>{};
+    for (final merged in catalogList(reply['nodes'])) {
+      final position = merged['position']! as int;
+      final item = accepted[position];
+      final old = byID[merged['previousId']];
+      final node = <String, Object?>{
         ...item,
         'id': old?['id'] ?? desktopID(),
         // Its place in this feed, the order the next refresh pairs in.
-        'feedIndex': i,
-        'config': config,
+        'feedIndex': position,
+        'config': catalogMap(merged['config'] ?? item['config']),
         'favorite': old?['favorite'] == true,
-        'configurationRevision': old != null && unchanged
+        'configurationRevision': old != null && merged['unchanged'] == true
             ? old['configurationRevision'] ?? old['id']
             : desktopID(),
         if (old?['lastSuccessAt'] != null)
@@ -1139,74 +1113,25 @@ final class DesktopCatalog {
           'groupOverrides': old!['groupOverrides'],
         if (old != null) 'ipPreference': old['ipPreference'],
         if (old?['manualName'] != null) 'manualName': old!['manualName'],
-      });
-    }
-    return result;
-  }
-
-  /// Pairs a refresh's unmatched [fresh] positions with [stale] stored servers
-  /// by their stable identity key: a key that occurs as often on both sides
-  /// pairs, any other count is left to the later stages. Within a key, a name
-  /// that occurs once on each side pairs first: a provider that lists one
-  /// server twice, with two SNIs, names the copies apart and may swap them.
-  /// The rest pair in feed order, the stored servers in the order of the feed
-  /// they came from ([order]), not the order of the visible and hidden lists.
-  static Map<int, T> pairByStableIdentity<T>(
-    List<({int position, String key, Object? name})> fresh,
-    List<({T value, String key, Object? name, int order})> stale,
-  ) {
-    final ordered = [...stale.indexed]
-      ..sort(
-        (a, b) => a.$2.order != b.$2.order
-            ? a.$2.order.compareTo(b.$2.order)
-            : a.$1.compareTo(b.$1),
-      );
-    final olds = <String, List<({T value, Object? name})>>{};
-    for (final (_, old) in ordered) {
-      (olds[old.key] ??= []).add((value: old.value, name: old.name));
-    }
-    final news = <String, List<({int position, Object? name})>>{};
-    for (final item in fresh) {
-      (news[item.key] ??= []).add((position: item.position, name: item.name));
-    }
-    Map<Object?, int> counts(Iterable<Object?> names) {
-      final counts = <Object?, int>{};
-      for (final name in names) {
-        counts.update(name, (count) => count + 1, ifAbsent: () => 1);
-      }
-      return counts;
-    }
-
-    final matches = <int, T>{};
-    for (final MapEntry(:key, value: items) in news.entries) {
-      final same = olds[key];
-      if (same == null || same.length != items.length) continue;
-      final newNames = counts(items.map((item) => item.name)),
-          oldNames = counts(same.map((old) => old.name));
-      final byName = <Object?, int>{
-        for (var k = 0; k < same.length; k++)
-          if (oldNames[same[k].name] == 1) same[k].name: k,
       };
-      final taken = <int>{};
-      final rest = <int>[];
-      for (final item in items) {
-        final k = newNames[item.name] == 1 ? byName[item.name] : null;
-        if (k == null) {
-          rest.add(item.position);
-        } else {
-          matches[item.position] = same[k].value;
-          taken.add(k);
-        }
-      }
-      final left = [
-        for (var k = 0; k < same.length; k++)
-          if (!taken.contains(k)) same[k].value,
-      ];
-      for (var k = 0; k < rest.length; k++) {
-        matches[rest[k]] = left[k];
-      }
+      positions[position] = node['id'];
+      (merged['hidden'] == true ? hiddenNodes : nodes).add(node);
     }
-    return matches;
+    final selection = catalogMap(reply['selection']);
+    final first = catalogList(selection['candidates']).firstOrNull;
+    return (
+      nodes: nodes,
+      hidden: hiddenNodes,
+      selection: {
+        'action': selection['action'],
+        'id': switch (first) {
+          {'id': final String id} => id,
+          {'position': final int position} => positions[position],
+          _ => null,
+        },
+      },
+      skipped: catalogMap(reply['skipped']),
+    );
   }
 
   /// The selected server and a subscription's last one stay. A provider's
@@ -1351,7 +1276,7 @@ final class DesktopCatalog {
     final kept = catalogList(group?['nodes']);
     final known = {for (final node in kept) catalogIdentity(node): node};
     final added = <CatalogMap>[];
-    for (final node in parseNodes(imported, [])) {
+    for (final node in freshNodes(imported)) {
       known.putIfAbsent(catalogIdentity(node), () {
         added.add(node..['hideURL'] = imported['hideURL'] == true);
         return node;
@@ -1371,34 +1296,66 @@ final class DesktopCatalog {
           ..remove('skippedKinds')
           ..addAll(_skipped(imported)),
     });
-    importProviderRouting(
-      addressedRouting([
-        ...(imported['directives'] as List? ?? []).cast<String>().where(
-          isRoutingLink,
-        ),
-      ]),
-      id,
-    );
+    try {
+      importProviderRouting(
+        addressedRouting([
+          ...(imported['directives'] as List? ?? []).cast<String>().where(
+            isRoutingLink,
+          ),
+        ]),
+        id,
+      );
+    } on PlatformException catch (error) {
+      // A pasted list keeps its servers when its routing does not apply; a
+      // local group has no notice to show.
+      if (error.code != 'invalid_routing') rethrow;
+    }
     reconcileSelection();
     return (id: id, added: added);
   }
 
-  /// Imports [provider]'s routing links. One that Elarni refuses is left out
-  /// and costs none of the provider's servers; returns whether any was.
+  /// A local import is the user's explicit import (D-6): with nothing
+  /// selected, it selects the first of the tunnel servers it [added] that is
+  /// still there, after its refused and repeated servers left.
+  void selectImported(Iterable<String> added) {
+    if (selected != null) return;
+    final ids = added.toSet();
+    for (final source in sources) {
+      for (final node in catalogList(source['nodes'])) {
+        if (ids.contains(node['id']) && node['format'] == 'xrayProfile') {
+          data['selectedNodeId'] = node['id'];
+          return;
+        }
+      }
+    }
+  }
+
+  /// Imports the last of [provider]'s routing links that Elarni decodes, as
+  /// every platform does (N-4): applying each in turn could leave an earlier
+  /// one's assignment behind. Every link is decoded, and a refused one is
+  /// left out and costs none of the provider's servers; returns whether one
+  /// was. A failure to apply the last decoded one is not a refused link: it
+  /// fails the caller.
   bool importProviderRouting(List<String> directives, String provider) {
     var refused = false;
+    String? last;
     for (final directive in directives) {
       try {
-        importRouting(directive, provider: provider);
+        domain('decodeRouting', {'content': directive});
+        last = directive;
       } on PlatformException catch (error) {
         if (error.code != 'invalid_routing') rethrow;
         refused = true;
       }
     }
+    if (last != null) importRouting(last, provider: provider);
     return refused;
   }
 
-  static String? safeURL(Object? value) {
+  /// [value] when it is a link Elarni fetches or opens. A [display] link (a
+  /// provider's support, account or banner page) may have a fragment, such
+  /// as a page's `/#/support` route; a feed link may not (D-9c).
+  static String? safeURL(Object? value, {bool display = false}) {
     if (value is! String ||
         value.length > 16384 ||
         value.contains(RegExp(r'[\x00-\x20\x7f]')))
@@ -1408,7 +1365,7 @@ final class DesktopCatalog {
             {'http', 'https'}.contains(url.scheme) &&
             url.host.isNotEmpty &&
             url.userInfo.isEmpty &&
-            !url.hasFragment
+            (display || !url.hasFragment)
         ? value
         : null;
   }
@@ -1480,7 +1437,11 @@ final class DesktopCatalog {
     return id;
   }
 
-  Future<CatalogMap?> refresh(
+  /// Fetches [id]'s feed in [format] (its current one by default) and imports
+  /// it without changing the catalog: `{'warning': …}` when the answer needs
+  /// the user's approval (recorded here, retried on the schedule), else what
+  /// [applyFeed] takes.
+  Future<CatalogMap> fetchFeed(
     String id, {
     List<String>? approval,
     String? format,
@@ -1507,33 +1468,107 @@ final class DesktopCatalog {
           (targetFormat == current['format']
               ? current['approvedChain'] ?? []
               : []),
+      // A 3x-ui account page leads the core to the feed it names (D-4).
+      'followAccountPage': true,
     });
     if (feed['warning'] case final Map warning) {
       // A captive portal or a redirect may be gone in two hours; the scheduled
       // retry applies nothing over a chain the user did not approve.
       putSource({
         ...current,
-        'status': 'needsApproval',
+        ..._scheduled('approval', current),
         'riskCodes': warning['riskCodes'],
-        'nextRefreshAt':
-            now + min(7200, refreshHours(current).clamp(1, 168) * 3600),
       });
       return {
-        ...catalogMap(warning),
-        'subscriptionId': id,
-        'format': targetFormat,
+        'warning': {
+          ...catalogMap(warning),
+          'subscriptionId': id,
+          'format': targetFormat,
+        },
       };
     }
-    final body = feed['body']! as String;
-    final headers = catalogMap(feed['headers']);
     final imported = await native('importClientProfiles', {
-      'text': body,
+      'text': feed['body']! as String,
       'sourceURL': url,
-      'migrationHeaders': {
-        for (final key in ['new-url', 'new-domain', 'fallback-url'])
-          if (headers[key] is String) key: headers[key],
-      },
+      // The core reads what the provider said (headers, body directives).
+      'headers': catalogMap(feed['headers'] ?? {}),
     });
+    return {'feed': feed, 'imported': imported, 'format': targetFormat};
+  }
+
+  /// The request that asks [id]'s 3x-ui account page live (D-4): its own URL
+  /// with what a refresh of it sends (device ID, connect options, the chain
+  /// the user approved for it).
+  CatalogMap accountInfoRequest(String id) {
+    final current = source(id);
+    final url = current['url'];
+    if (url is! String) throw desktopError('invalid_profile');
+    return {
+      'url': url,
+      'installationID': data['installationID'],
+      if (current['deviceSalt'] is String) 'deviceSalt': current['deviceSalt'],
+      ...catalogMap(current['fetchOptions'] ?? {})..remove('refreshHours'),
+      'approvedChain': current['format'] == 'source'
+          ? current['approvedChain'] ?? []
+          : [],
+    };
+  }
+
+  /// Keeps what [id]'s live account page said that lasts (D-4): the format
+  /// links it names replace the stored ones, as a refresh's do (N-1), and a
+  /// hide-url restriction stays (D-9b). Whether the account is on or online,
+  /// and its usage, change by the minute and are not stored. Only while [id]
+  /// still fetches [url], the address asked. Returns whether this changed it.
+  bool learnAccountInfo(String id, String url, CatalogMap info) {
+    final current = sources.where((source) => source['id'] == id).firstOrNull;
+    if (current == null || current['url'] != url) return false;
+    final links = catalogMap(current['links'] ?? const {});
+    final metadata = catalogMap(current['metadata'] ?? const {});
+    final named = {
+      for (final format in ['raw', 'json', 'clash'])
+        if (catalogMap(info['formatLinks'] ?? const {})[format]
+            case final String link)
+          format: link,
+    };
+    final activeFormat = current['format'] as String? ?? 'source';
+    final newLinks = named.isEmpty
+        ? links
+        : {
+            for (final MapEntry(:key, :value) in links.entries)
+              // Keep the active format's stored link until the user refreshes in
+              // another format so fetchFeed cannot fail with invalid_format.
+              if (!const {'raw', 'json', 'clash'}.contains(key) ||
+                  key == activeFormat)
+                key: value,
+            ...named,
+          };
+    final hide = info['hideURL'] == true && metadata['hideURL'] != true;
+    if (!hide && jsonEncode(newLinks) == jsonEncode(links)) return false;
+    putSource({
+      ...current,
+      'links': newLinks,
+      if (hide) 'metadata': {...metadata, 'hideURL': true},
+    });
+    return true;
+  }
+
+  /// Applies a feed [fetchFeed] returned to [id]. [refused] are positions in
+  /// the feed's server list the compiler refuses (see mergeNodes);
+  /// [explicitImport] is the user's import, which selects a server when none
+  /// is selected. Returns whether the selection ended: this feed removed the
+  /// selected server and left none to take its place (D-5).
+  bool applyFeed(
+    String id,
+    CatalogMap fetched, {
+    Set<int> refused = const {},
+    bool explicitImport = false,
+  }) {
+    final current = source(id);
+    final feed = catalogMap(fetched['feed']);
+    final imported = catalogMap(fetched['imported']);
+    final targetFormat = fetched['format']! as String;
+    final links = catalogMap(current['links'] ?? {});
+    final provider = catalogMap(imported['provider'] ?? const {});
     final migratedURL = imported['newSourceURL'] as String?;
     // The core takes a public feed's message lines ("📊 10GB left", "Device
     // limit reached") out of its servers and returns the ones to show.
@@ -1542,136 +1577,67 @@ final class DesktopCatalog {
       for (final notice in imported['notices'] as List? ?? const [])
         if (notice is String) notice,
     ];
-    // Hidden servers match like the rest, and stay hidden while the provider lists them.
-    final hidden = {
-      for (final node in catalogList(current['hiddenNodes'] ?? [])) node['id'],
-    };
     // A feed of messages alone leaves the subscription without servers.
-    final merged = profiles.isEmpty && notices.isNotEmpty
-        ? <CatalogMap>[]
-        : parseNodes(imported, [
-            ...catalogList(current['nodes']),
-            ...catalogList(current['hiddenNodes'] ?? []),
-          ]);
-    final nodes = [
-      for (final node in merged)
-        if (!hidden.contains(node['id'])) node,
-    ];
-    final metadata = <String, Object?>{};
-    if ((imported['directives'] as List? ?? []).any(
-      (value) => !isRoutingLink(value as String),
-    ))
-      metadata['directiveNotice'] = 'Unsupported provider directives';
-    metadata.addAll(_skipped(imported));
-    if (imported['systemResolverDNS'] == true)
-      metadata['dnsNotice'] =
-          "The provider's DNS asks this device's resolver, outside the tunnel. "
-          'Elarni uses its own DNS for these servers.';
-    metadata['hideURL'] = headers.containsKey('hide-url')
-        ? {
-            '1',
-            'true',
-            'yes',
-          }.contains((headers['hide-url'] as String).trim().toLowerCase())
-        : imported['hideURL'] == true;
-    final seen = <String>{};
-    for (final part
-        in (headers['subscription-userinfo'] as String? ?? '').split(';')) {
-      final pair = part.split('=').map((item) => item.trim()).toList();
-      if (pair.length != 2 ||
-          !{'upload', 'download', 'total', 'expire'}.contains(pair.first))
-        continue;
-      if (!seen.add(pair.first)) {
-        metadata.remove(pair.first);
-        continue;
-      }
-      final number = RegExp(r'^\d+$').hasMatch(pair.last)
-          ? int.tryParse(pair.last)
-          : null;
-      if (number != null && number >= 0) metadata[pair.first] = number;
-    }
-    // 3x-ui's Profile-Update-Interval is a whole number of hours.
-    final providerHours = headers['profile-update-interval'] is String
-        ? RegExp(
-            r'^\s*(\d{1,6})\s*$',
-          ).firstMatch(headers['profile-update-interval']! as String)?.group(1)
-        : null;
-    if (providerHours != null && int.parse(providerHours) > 0)
-      metadata['updateIntervalHours'] = int.parse(providerHours).clamp(1, 168);
-    metadata['announcement'] = display(headers['announce']);
-    metadata['bannerText'] = display(headers['banner-text']);
-    metadata['bannerButtonText'] = display(headers['banner-button-text']);
-    for (final entry in {
-      'routingEnabled': 'routing-enable',
-      'hideSettings': 'hide-settings',
-      'deviceRegistered': 'x-hwid-active',
-    }.entries) {
-      metadata[entry.key] = switch ((headers[entry.value] as String?)
-          ?.toLowerCase()) {
-        '1' || 'true' => true,
-        '0' || 'false' => false,
-        _ => null,
-      };
-    }
-    final newLinks = <String, Object?>{'source': feed['url']};
-    for (final entry in {
-      'support': 'support-url',
-      'account': 'profile-web-page-url',
-      'banner': 'banner-button-url',
-    }.entries) {
-      final link = safeURL(headers[entry.value]);
-      if (link != null) newLinks[entry.key] = link;
-    }
-    final premiumURL = safeURL(headers['premium-url']);
-    if (premiumURL != null) newLinks['banner'] = premiumURL;
-    Object? jsonBody;
-    try {
-      jsonBody = jsonDecode(body);
-    } on Object {
-      /* Other supported feed formats. */
-    }
-    final info = jsonBody is Map && jsonBody['info'] is Map
-        ? catalogMap(jsonBody['info'])
-        : <String, Object?>{};
-    for (final entry in {'enabled': 'enabled', 'online': 'isOnline'}.entries) {
-      if (info[entry.value] is bool) metadata[entry.key] = info[entry.value];
-    }
-    metadata['announcement'] ??= display(info['announce']);
-    if (info['hide_url'] == true) metadata['hideURL'] = true;
-    for (final key in ['upload', 'download', 'total']) {
-      final number = info['${key}Byte'];
-      if (metadata[key] == null && number is int && number >= 0)
-        metadata[key] = number;
-    }
-    for (final entry in {
-      'raw': 'subUrl',
-      'json': 'subJsonUrl',
-      'clash': 'subClashUrl',
-      'support': 'subSupportUrl',
-    }.entries) {
-      final link = safeURL(info[entry.value]);
-      if (link != null) newLinks[entry.key] = link;
-    }
-    // Only the default format's response names the other formats; a refresh
-    // in one of them keeps the names it has.
-    if (targetFormat != 'source') {
-      for (final format in ['raw', 'json', 'clash']) {
-        newLinks[format] ??= links[format];
-      }
-      newLinks.removeWhere((_, link) => link == null);
-    }
-    final hours = refreshHours({...current, 'metadata': metadata});
-    final interval = _refreshSeconds(
-      hours,
-      0.9 + Random.secure().nextDouble() * 0.2,
+    if (profiles.isEmpty && notices.isEmpty)
+      throw desktopError('unsupported_profile');
+    // Hidden servers match like the rest, and stay hidden while the provider lists them.
+    final merged = mergeNodes(
+      imported,
+      [
+        ...catalogList(current['nodes']),
+        ...catalogList(current['hiddenNodes'] ?? []),
+      ],
+      hidden: {
+        for (final node in catalogList(current['hiddenNodes'] ?? []))
+          node['id'],
+      },
+      refused: refused,
+      explicitImport: explicitImport,
     );
-    if (migratedURL != null) {
-      for (final format in ['raw', 'json', 'clash']) {
-        newLinks.remove(format);
-      }
-    }
+    final usage = catalogMap(provider['usage'] ?? const {});
+    final providerNotices = {...?(provider['notices'] as List?)};
+    final skipped = merged.skipped;
+    final metadata = <String, Object?>{
+      for (final key in ['upload', 'download', 'total', 'expire'])
+        if (usage[key] is int) key: usage[key],
+      if (provider['updateIntervalHours'] is int)
+        'updateIntervalHours': provider['updateIntervalHours'],
+      for (final key in ['announcement', 'bannerText', 'bannerButtonText'])
+        key: provider[key],
+      for (final key in ['routingEnabled', 'hideSettings', 'deviceRegistered'])
+        key: provider[key],
+      // Nothing clears a known restriction (D-9b): a refresh in a format
+      // whose answer omits it, or one after the account page said so.
+      'hideURL':
+          provider['hideURL'] == true ||
+          catalogMap(current['metadata'] ?? const {})['hideURL'] == true,
+      if (providerNotices.contains('unsupported_directives'))
+        'directiveNotice': _directiveNotice,
+      if (providerNotices.contains('system_resolver_dns'))
+        'dnsNotice':
+            "The provider's DNS asks this device's resolver, outside the tunnel. "
+            'Elarni uses its own DNS for these servers.',
+      if (skipped['count'] case final int count when count > 0) ...{
+        'skippedServers': count,
+        'skippedKinds': (skipped['kinds'] as List? ?? const []).join(', '),
+      },
+    };
+    final providerLinks = catalogMap(provider['links'] ?? const {});
+    final formatLinks = catalogMap(feed['formatLinks'] ?? const {});
+    final newLinks = <String, Object?>{
+      'source': feed['url'],
+      for (final key in ['support', 'account', 'banner'])
+        if (providerLinks[key] is String) key: providerLinks[key],
+      // The formats an account page named stay until one names others (N-1);
+      // a moved subscription names its own again.
+      if (migratedURL == null)
+        for (final format in ['raw', 'json', 'clash'])
+          if ((formatLinks.isEmpty ? links : formatLinks)[format]
+              case final String link)
+            format: link,
+    };
     final providerName =
-        display(headers['profile-title']) ??
+        provider['title'] as String? ??
         current['importedName'] ??
         current['providerName'] ??
         Uri.parse(feed['url']! as String).host;
@@ -1686,77 +1652,75 @@ final class DesktopCatalog {
       },
       if (targetFormat == 'source' && imported['fallbackURL'] is String)
         'fallbackURL': imported['fallbackURL'],
-      'nodes': nodes,
-      'hiddenNodes': [
-        for (final node in merged)
-          if (hidden.contains(node['id'])) node,
-      ],
+      'nodes': merged.nodes,
+      'hiddenNodes': merged.hidden,
       'metadata': metadata,
       'links': newLinks,
       'providerName': providerName,
       'name': current['manualName'] ?? providerName,
-      'status': 'ready',
+      ..._scheduled(
+        'success',
+        {...current, 'metadata': metadata},
+        {'jitter': _secureRandom.nextDouble()},
+      ),
       'riskCodes': <Object?>[],
-      'refreshError': null,
-      'failures': 0,
       'format': migratedURL == null ? targetFormat : 'source',
       'approvedChain': migratedURL == null ? feed['approvedChain'] : <String>[],
-      'lastSuccessfulFetch': now,
-      'refreshInterval': hours * 3600,
-      'nextRefreshAt': now + interval,
     });
-    if (metadata['routingEnabled'] != false) {
-      final directives = addressedRouting([
-        if (headers['routing'] is String &&
-            (headers['routing']! as String).isNotEmpty)
-          headers['routing']! as String,
-        ...(imported['directives'] as List? ?? []).cast<String>().where(
-          isRoutingLink,
-        ),
-      ]);
-      if (importProviderRouting(directives, id))
-        putSource({
-          ...source(id),
-          'metadata': {
-            ...metadata,
-            'directiveNotice': 'Unsupported provider directives',
-          },
-        });
-    }
-    _selectAfterRefresh(nodes);
+    if (metadata['routingEnabled'] != false &&
+        importProviderRouting([
+          for (final link in provider['routing'] as List? ?? const [])
+            if (link is String) link,
+        ], id))
+      putSource({
+        ...source(id),
+        'metadata': {...metadata, 'directiveNotice': _directiveNotice},
+      });
+    // As on every platform, the shared rule picks the server that follows a
+    // removed selection (D-5) or the first one of an import (D-6).
+    if (merged.selection['action'] != 'keep')
+      data['selectedNodeId'] = merged.selection['id'];
+    reconcileSelection();
+    return merged.selection['action'] == 'replace' &&
+        merged.selection['id'] == null;
+  }
+
+  static const _directiveNotice = 'Unsupported provider directives';
+
+  /// Fetches and applies [id]'s feed; returns the approval warning, if any.
+  Future<CatalogMap?> refresh(
+    String id, {
+    List<String>? approval,
+    String? format,
+    bool explicitImport = false,
+  }) async {
+    final fetched = await fetchFeed(id, approval: approval, format: format);
+    if (fetched['warning'] case final Map warning) return catalogMap(warning);
+    applyFeed(id, fetched, explicitImport: explicitImport);
     return null;
   }
 
-  // As on Android, a running tunnel moves to this provider's first server,
-  // or to the next one automation checks so that it stays valid.
-  void _selectAfterRefresh(List<CatalogMap> nodes) {
-    reconcileSelection();
-    data['selectedNodeId'] ??=
-        switch (data['automation']) {
-          {'enabled': true, 'nodeIDs': [final next, ...]} => next,
-          _ => null,
-        } ??
-        nodes
-            .where((node) => node['format'] == 'xrayProfile')
-            .firstOrNull?['id'];
-  }
-
-  /// Takes the servers of [id] that the compiler refuses out of a refresh or
-  /// a local import and counts them with those the import passed over. A
-  /// local import names the servers it [added]: only those may go, and one of
-  /// them must stay. False when none is refused or none would be left: the
-  /// refresh or import then fails.
-  bool dropRefused(String id, Set<String> refused, {Set<String>? added}) {
+  /// Takes the servers of local group [id] that the compiler refuses out of a
+  /// local import and counts them with those the import passed over. Only the
+  /// servers the import [added] may go, and one of them must stay. False when
+  /// none is refused or none would be left: the import then fails. A refresh
+  /// leaves refused servers out before it pairs (applyFeed's `refused`).
+  bool dropRefused(
+    String id,
+    Set<String> refused, {
+    required Set<String> added,
+  }) {
     final current = source(id);
     final nodes = catalogList(current['nodes']);
-    bool mayDrop(CatalogMap node) => added?.contains(node['id']) ?? true;
     bool dropped(CatalogMap node) =>
-        mayDrop(node) && refused.contains(node['id']);
+        added.contains(node['id']) && refused.contains(node['id']);
     final kept = [
       for (final node in nodes)
         if (!dropped(node)) node,
     ];
-    if (!kept.any(mayDrop) || kept.length == nodes.length) return false;
+    if (!kept.any((node) => added.contains(node['id'])) ||
+        kept.length == nodes.length)
+      return false;
     final metadata = catalogMap(current['metadata'] ?? const {});
     final kinds = {
       if (metadata['skippedKinds'] case final String kinds)
@@ -1779,12 +1743,7 @@ final class DesktopCatalog {
         'skippedKinds': kinds.take(5).join(', '),
       },
     });
-    // A refresh moves to a server it kept; an import selects nothing.
-    if (added == null) {
-      _selectAfterRefresh(kept);
-    } else {
-      reconcileSelection();
-    }
+    reconcileSelection();
     return true;
   }
 
@@ -1809,68 +1768,78 @@ final class DesktopCatalog {
   bool refreshDue(Object? at, num longest) =>
       at is num && (at <= now || at > now + longest + 3600);
 
-  // A subscription is scheduled its interval ahead, give or take a tenth.
-  bool subscriptionRefreshDue(CatalogMap source) => refreshDue(
-    nextSubscriptionRefresh(source),
-    _refreshSeconds(refreshHours(source), 1.1),
-  );
+  // The shared schedule (subscriptionSchedule) owns a subscription's refresh
+  // times; this maps a stored source to its state and back.
+  CatalogMap _scheduled(
+    String op,
+    CatalogMap source, [
+    CatalogMap extra = const {},
+  ]) => catalogMap(_schedule(op, source, extra)['state']);
 
-  static num _refreshSeconds(int hours, double jitter) =>
-      (hours.clamp(1, 168) * 3600 * jitter).clamp(900, 604800);
-
-  num? nextSubscriptionRefresh(CatalogMap source) {
-    if (source['url'] == null) return null;
-    final scheduled = source['nextRefreshAt'] as num?;
-    // One waiting for approval is tried again; older versions saved no time
-    // for it and never tried.
-    if (source['status'] == 'needsApproval') return scheduled ?? now;
-    final last = source['lastSuccessfulFetch'] as num?;
-    // Failed refreshes retain their backoff. After a device reply older
-    // versions saved none; it waits an interval, as it does now.
-    if (source['refreshError'] != null ||
-        (source['failures'] as int? ?? 0) > 0) {
-      if (scheduled != null || !_deviceReplies.contains(source['refreshError']))
-        return scheduled;
-      return last == null
-          ? now
-          : last + refreshHours(source).clamp(1, 168) * 3600;
-    }
-    final interval = refreshHours(source) * 3600;
-    if (last != null && source['refreshInterval'] != interval)
-      return last + interval;
-    return scheduled;
+  CatalogMap _schedule(
+    String op,
+    CatalogMap source, [
+    CatalogMap extra = const {},
+  ]) {
+    final options = catalogMap(source['fetchOptions'] ?? const {});
+    final metadata = catalogMap(source['metadata'] ?? const {});
+    return domain('subscriptionSchedule', {
+      'op': op,
+      'state': {
+        // A status an older version or a backup wrote that the schedule
+        // does not know counts as none.
+        if (const {
+          'pending',
+          'ready',
+          'failed',
+          'needsApproval',
+        }.contains(source['status']))
+          'status': source['status'],
+        if (source['nextRefreshAt'] is num)
+          'nextRefreshAt': source['nextRefreshAt'],
+        if (source['failures'] case final int failures when failures >= 0)
+          'failures': failures,
+        if (source['refreshError'] is String)
+          'refreshError': source['refreshError'],
+        if (source['lastSuccessfulFetch'] is num)
+          'lastSuccessfulFetch': source['lastSuccessfulFetch'],
+        if (source['refreshInterval'] is num)
+          'refreshInterval': source['refreshInterval'],
+      },
+      'hours': {
+        if (options['refreshHours'] != null)
+          'override': options['refreshHours'],
+        if (metadata['updateIntervalHours'] is int)
+          'provider': metadata['updateIntervalHours'],
+        'setting': settings.subscriptionAutoUpdateHours,
+      },
+      'now': now,
+      ...extra,
+    });
   }
 
-  // The user's override, else the provider's Profile-Update-Interval, else the
-  // app setting.
-  int refreshHours(CatalogMap source) =>
-      int.tryParse(
-        catalogMap(source['fetchOptions'] ?? {})['refreshHours'] as String? ??
-            '',
-      ) ??
-      catalogMap(source['metadata'] ?? {})['updateIntervalHours'] as int? ??
-      settings.subscriptionAutoUpdateHours;
+  bool subscriptionRefreshDue(CatalogMap source) =>
+      source['url'] != null &&
+      _schedule('due', source, {
+            'at': _schedule('next', source)['at'],
+          })['due'] ==
+          true;
+
+  num? nextSubscriptionRefresh(CatalogMap source) =>
+      source['url'] == null ? null : _schedule('next', source)['at'] as num?;
 
   // Every failed refresh, scheduled or not, retries after this many seconds.
   static int retryDelay(int failures) =>
       const [60, 300, 1800][(failures - 1).clamp(0, 2)];
 
-  // A provider that wants this device registered, or has too many, answers the
-  // same until the user acts on its site: it is asked again at the regular
-  // interval, not after the short retries.
-  static const _deviceReplies = {'hwid_required', 'hwid_limit'};
-
-  void refreshFailed(String id, String code) {
+  /// Records a failed refresh of [id]: a short retry for a network error, the
+  /// regular interval for an answer that needs the user or the provider. A
+  /// [manual] attempt starts the short retries again.
+  void refreshFailed(String id, String code, {bool manual = false}) {
     final current = source(id);
-    final failures = (current['failures'] as int? ?? 0) + 1;
     putSource({
       ...current,
-      'status': 'failed',
-      'refreshError': code,
-      'failures': failures,
-      'nextRefreshAt': _deviceReplies.contains(code)
-          ? now + refreshHours(current).clamp(1, 168) * 3600
-          : now + retryDelay(failures),
+      ..._scheduled('failure', current, {'code': code, 'manual': manual}),
     });
   }
 

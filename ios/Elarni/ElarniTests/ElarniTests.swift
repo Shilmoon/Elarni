@@ -102,6 +102,34 @@ final class ElarniTests: XCTestCase {
     XCTAssertNil(IOSQuotaPresentation(metadata: ["total": Int64(100), "upload": Int64(-1), "download": Int64(20)]).remainingFraction)
   }
 
+  func testLiveAccountUsageFallbackFillsMissingCounters() {
+    let fallback: [String: Any] = [
+      "upload": 1024,
+      "download": 2048,
+      "total": 8192,
+      "expire": 0,
+    ]
+    let merged = IOSQuotaPresentation.mergedMetadata([:], fallbackUsage: fallback)
+    let presentation = IOSQuotaPresentation(metadata: merged)
+    XCTAssertEqual(presentation.remainingFraction ?? -1, 5120.0 / 8192.0, accuracy: 0.0001)
+    XCTAssertEqual(IOSQuotaPresentation.expireSeconds(merged), 0)
+    // ProviderMetadata.channelMap encodes omitted counters as NSNull; live fallback must fill them while keeping stored 0.
+    let fromChannelMap = IOSQuotaPresentation.mergedMetadata(
+      ["upload": Int64(0), "download": NSNull(), "total": NSNull(), "expire": NSNull()],
+      fallbackUsage: fallback
+    )
+    XCTAssertEqual(fromChannelMap["upload"] as? Int64, 0)
+    XCTAssertEqual(IOSQuotaPresentation(metadata: fromChannelMap).remainingFraction ?? -1, 6144.0 / 8192.0, accuracy: 0.0001)
+    XCTAssertEqual(IOSQuotaPresentation.expireSeconds(fromChannelMap), 0)
+    // Stored feed counters win over live account-page fallback.
+    let stored = IOSQuotaPresentation.mergedMetadata(
+      ["upload": Int64(10), "download": Int64(20), "total": Int64(100)],
+      fallbackUsage: fallback
+    )
+    XCTAssertEqual(IOSQuotaPresentation(metadata: stored).remainingFraction ?? -1, 0.70, accuracy: 0.0001)
+    XCTAssertEqual(IOSQuotaPresentation.expireSeconds(stored), 0)
+  }
+
   // An ordinary successful ping cannot expose a reply from another socket or
   // an unrelated sequence being misreported as this probe's round-trip time.
   func testICMPReplyCorrelationAndOddChecksum() {
@@ -2055,7 +2083,8 @@ final class ElarniTests: XCTestCase {
     let existing = Set(model.subscriptions.map(\.id))
     defer { model.approval = nil }
     try await model.importInput("http://127.0.0.1:\(feed.port)/meta")
-    // The feed and its info link each need approval once.
+    // "/meta" is a 3x-ui account page: it and the feed it names each need approval once. A refresh makes no
+    // "?format=info" request of its own (D-4).
     for _ in 0..<2 {
       let warning = try XCTUnwrap(model.approval)
       try await model.refresh(warning.subscriptionID, challenge: warning.challenge)
@@ -2241,8 +2270,8 @@ final class ElarniTests: XCTestCase {
     return try XCTUnwrap(model.subscriptions.first { !existing.contains($0.id) })
   }
 
-  // Loopback HTTP needs approval once per URL. A "/meta" feed advertises a raw-format
-  // link through its info response.
+  // Loopback HTTP needs approval once per URL. "/meta" is a 3x-ui account page that names
+  // a raw-format link, which the core follows (D-4).
   private func serveFeed() async throws -> (port: UInt16, stop: () -> Void, fail: () -> Void, hwid: (String) -> String?) {
     let queue = DispatchQueue(label: "ios-feed-fixture")
     let parameters = NWParameters.tcp
@@ -2268,10 +2297,8 @@ final class ElarniTests: XCTestCase {
           headers += "Profile-Title: Northwind\r\n"
         } else if request.contains("/shrink") {
           body = (connections.failing ? "" : "socks://127.0.0.1:1080#Shrink%20First\n") + "socks://127.0.0.1:1081#Shrink%20Second\n"
-        } else if request.contains("format=info") {
-          body = #"{"sId":"fixture","enabled":true,"subUrl":"http://127.0.0.1:\#(connections.port)/raw"}"#
         } else if request.contains("/meta") {
-          headers += "Subscription-Userinfo: upload=0; download=0; total=0; expire=0\r\n"
+          body = #"{"sId":"fixture","enabled":true,"subUrl":"http://127.0.0.1:\#(connections.port)/raw"}"#
         }
         peer.send(content: Data("HTTP/1.1 200 OK\r\n\(headers)Content-Length: \(body.utf8.count)\r\n\r\n\(body)".utf8),
           completion: .contentProcessed { _ in peer.cancel() })

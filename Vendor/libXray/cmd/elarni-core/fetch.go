@@ -9,7 +9,8 @@ import (
 
 type fetchRequest = share.SubscriptionFetchRequest
 
-func fetchFeed(request fetchRequest) (any, error) {
+// fetchFeed fetches a subscription's feed, or its 3x-ui account page when accountInfo is set.
+func fetchFeed(request fetchRequest, accountInfo bool) (any, error) {
 	request.DeviceOS, request.DeviceVersion, request.DeviceModel = runtime.GOOS, deviceVersion(), "PC"
 	switch runtime.GOOS {
 	case "windows":
@@ -18,6 +19,9 @@ func fetchFeed(request fetchRequest) (any, error) {
 		request.DeviceOS = "Linux"
 	case "darwin":
 		request.DeviceOS, request.DeviceModel = "macOS", "Mac"
+	}
+	if accountInfo {
+		return share.SubscriptionAccountInfo(context.Background(), request)
 	}
 	return share.FetchSubscription(context.Background(), request)
 }

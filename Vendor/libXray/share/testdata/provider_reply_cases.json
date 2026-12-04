@@ -1,0 +1,381 @@
+{
+ "about": "Provider reply cases for importClientProfiles `provider` (stage 1). Contract: .build/subscription-domain/MODEL.md; rules: DECISIONS.md (D-1, D-7, D-9a, D-9b, D-9c, H-4, H-6, H-9, H-10). `headers` are the lowercased map fetchSubscription returns; `bodyLines` are added to a body that otherwise holds one valid share link. `expect` lists only the keys a case pins: null = absent, {} = an empty object.",
+ "cases": [
+  {
+   "name": "userinfo, all four counters (D-9a)",
+   "headers": {
+    "subscription-userinfo": "upload=1; download=2; total=3; expire=1767225600"
+   },
+   "expect": {
+    "usage": {
+     "upload": 1,
+     "download": 2,
+     "total": 3,
+     "expire": 1767225600
+    }
+   }
+  },
+  {
+   "name": "userinfo: signs, a repeated key and an empty value are absent",
+   "headers": {
+    "subscription-userinfo": "upload=+5; download=-0; total=1=2; total=7; expire="
+   },
+   "expect": {
+    "usage": {}
+   }
+  },
+  {
+   "name": "userinfo: leading zeros are a number",
+   "headers": {
+    "subscription-userinfo": "upload=0005"
+   },
+   "expect": {
+    "usage": {
+     "upload": 5
+    }
+   }
+  },
+  {
+   "name": "userinfo: a value past int64 is absent",
+   "headers": {
+    "subscription-userinfo": "total=99999999999999999999; download=7"
+   },
+   "expect": {
+    "usage": {
+     "download": 7
+    }
+   }
+  },
+  {
+   "name": "userinfo: keys are case-sensitive",
+   "headers": {
+    "subscription-userinfo": "Upload=1; upload=2"
+   },
+   "expect": {
+    "usage": {
+     "upload": 2
+    }
+   }
+  },
+  {
+   "name": "announcement: base64 with CRLF and TAB keeps lines (D-1)",
+   "headers": {
+    "announce": "base64:TGluZSAxDQpMaW5lIDIJT0s="
+   },
+   "expect": {
+    "announcement": "Line 1\nLine 2\tOK"
+   }
+  },
+  {
+   "name": "announcement: a stray control character is removed, the text stays",
+   "headers": {
+    "announce": "a\u0007b"
+   },
+   "expect": {
+    "announcement": "ab"
+   }
+  },
+  {
+   "name": "announcement: NEL and LINE SEPARATOR become line breaks",
+   "headers": {
+    "announce": "base64:b25lwoV0d2/igKh0aHJlZQ=="
+   },
+   "expect": {
+    "announcement": "one\ntwo\nthree"
+   }
+  },
+  {
+   "name": "announcement: bidi override is removed",
+   "headers": {
+    "announce": "base64:4oCuZXZpbA=="
+   },
+   "expect": {
+    "announcement": "evil"
+   }
+  },
+  {
+   "name": "announcement: undecodable base64 is absent",
+   "headers": {
+    "announce": "base64:!!!"
+   },
+   "expect": {
+    "announcement": null
+   }
+  },
+  {
+   "name": "announcement: only whitespace is absent",
+   "headers": {
+    "announce": "  \t "
+   },
+   "expect": {
+    "announcement": null
+   }
+  },
+  {
+   "name": "announcement: the BASE64 prefix in any case",
+   "headers": {
+    "announce": "BASE64:aGk="
+   },
+   "expect": {
+    "announcement": "hi"
+   }
+  },
+  {
+   "name": "banner button text alone is read (Apple dropped it)",
+   "headers": {
+    "banner-button-text": "Renew"
+   },
+   "expect": {
+    "bannerButtonText": "Renew"
+   }
+  },
+  {
+   "name": "title: base64 with a trailing newline (D-7)",
+   "headers": {
+    "profile-title": "base64:TXkgVlBOCg=="
+   },
+   "expect": {
+    "title": "My VPN"
+   }
+  },
+  {
+   "name": "title: padded base64",
+   "headers": {
+    "profile-title": "  base64:ICBOYW1lICA=  "
+   },
+   "expect": {
+    "title": "Name"
+   }
+  },
+  {
+   "name": "title: an inner line break becomes a space",
+   "headers": {
+    "profile-title": "base64:TGluZTEKTGluZTI="
+   },
+   "expect": {
+    "title": "Line1 Line2"
+   }
+  },
+  {
+   "name": "title: 256 code points",
+   "headers": {
+    "profile-title": "base64:w6nDqcOpw6nDqcOpw6nDqcOpw6nDqcOpw6nDqcOpw6nDqcOpw6nDqcOpw6nDqcOpw6nDqcOpw6nDqcOpw6nDqcOpw6nDqcOpw6nDqcOpw6nDqcOpw6nDqcOpw6nDqcOpw6nDqcOpw6nDqcOpw6nDqcOpw6nDqcOpw6nDqcOpw6nDqcOpw6nDqcOpw6nDqcOpw6nDqcOpw6nDqcOpw6nDqcOpw6nDqcOpw6nDqcOpw6nDqcOpw6nDqcOpw6nDqcOpw6nDqcOpw6nDqcOpw6nDqcOpw6nDqcOpw6nDqcOpw6nDqcOpw6nDqcOpw6nDqcOpw6nDqcOpw6nDqcOpw6nDqcOpw6nDqcOpw6nDqcOpw6nDqcOpw6nDqcOpw6nDqcOpw6nDqcOpw6nDqcOpw6nDqcOpw6nDqcOpw6nDqcOpw6nDqcOpw6nDqcOpw6nDqcOpw6nDqcOpw6nDqcOpw6nDqcOpw6nDqcOpw6nDqcOpw6nDqcOpw6nDqcOpw6nDqcOpw6nDqcOpw6nDqcOpw6nDqcOpw6nDqcOpw6nDqcOpw6nDqcOpw6nDqcOpw6nDqcOpw6nDqcOpw6nDqcOpw6nDqcOpw6nDqcOpw6nDqcOpw6nDqcOpw6nDqcOpw6nDqcOpw6nDqcOpw6nDqcOpw6nDqcOpw6nDqcOpw6nDqcOpw6k="
+   },
+   "expect": {
+    "title": "éééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééé"
+   }
+  },
+  {
+   "name": "title: 257 code points is absent",
+   "headers": {
+    "profile-title": "base64:w6nDqcOpw6nDqcOpw6nDqcOpw6nDqcOpw6nDqcOpw6nDqcOpw6nDqcOpw6nDqcOpw6nDqcOpw6nDqcOpw6nDqcOpw6nDqcOpw6nDqcOpw6nDqcOpw6nDqcOpw6nDqcOpw6nDqcOpw6nDqcOpw6nDqcOpw6nDqcOpw6nDqcOpw6nDqcOpw6nDqcOpw6nDqcOpw6nDqcOpw6nDqcOpw6nDqcOpw6nDqcOpw6nDqcOpw6nDqcOpw6nDqcOpw6nDqcOpw6nDqcOpw6nDqcOpw6nDqcOpw6nDqcOpw6nDqcOpw6nDqcOpw6nDqcOpw6nDqcOpw6nDqcOpw6nDqcOpw6nDqcOpw6nDqcOpw6nDqcOpw6nDqcOpw6nDqcOpw6nDqcOpw6nDqcOpw6nDqcOpw6nDqcOpw6nDqcOpw6nDqcOpw6nDqcOpw6nDqcOpw6nDqcOpw6nDqcOpw6nDqcOpw6nDqcOpw6nDqcOpw6nDqcOpw6nDqcOpw6nDqcOpw6nDqcOpw6nDqcOpw6nDqcOpw6nDqcOpw6nDqcOpw6nDqcOpw6nDqcOpw6nDqcOpw6nDqcOpw6nDqcOpw6nDqcOpw6nDqcOpw6nDqcOpw6nDqcOpw6nDqcOpw6nDqcOpw6nDqcOpw6nDqcOpw6nDqcOpw6nDqcOpw6nDqcOpw6nDqcOpw6nDqQ=="
+   },
+   "expect": {
+    "title": null
+   }
+  },
+  {
+   "name": "title: undecodable is absent",
+   "headers": {
+    "profile-title": "base64:%%%"
+   },
+   "expect": {
+    "title": null
+   }
+  },
+  {
+   "name": "flags: case-folded, not trimmed (H-4)",
+   "headers": {
+    "routing-enable": "TRUE",
+    "hide-settings": " 1",
+    "x-hwid-active": "0"
+   },
+   "expect": {
+    "routingEnabled": true,
+    "hideSettings": null,
+    "deviceRegistered": false
+   }
+  },
+  {
+   "name": "interval: whole hours, trimmed (H-6)",
+   "headers": {
+    "profile-update-interval": " 12 "
+   },
+   "expect": {
+    "updateIntervalHours": 12
+   }
+  },
+  {
+   "name": "interval: capped at 168",
+   "headers": {
+    "profile-update-interval": "169"
+   },
+   "expect": {
+    "updateIntervalHours": 168
+   }
+  },
+  {
+   "name": "interval: 0 is absent",
+   "headers": {
+    "profile-update-interval": "0"
+   },
+   "expect": {
+    "updateIntervalHours": null
+   }
+  },
+  {
+   "name": "interval: seven digits is absent",
+   "headers": {
+    "profile-update-interval": "1234567"
+   },
+   "expect": {
+    "updateIntervalHours": null
+   }
+  },
+  {
+   "name": "interval: a fraction is absent",
+   "headers": {
+    "profile-update-interval": "1.5"
+   },
+   "expect": {
+    "updateIntervalHours": null
+   }
+  },
+  {
+   "name": "hide-url: header 0 with a body directive hides (D-9b)",
+   "headers": {
+    "hide-url": "0"
+   },
+   "bodyLines": [
+    "#hide-url: yes"
+   ],
+   "expect": {
+    "hideURL": true
+   }
+  },
+  {
+   "name": "hide-url: header with spaces and capitals",
+   "headers": {
+    "hide-url": " Yes "
+   },
+   "expect": {
+    "hideURL": true
+   }
+  },
+  {
+   "name": "hide-url: an empty header and no body directive",
+   "headers": {
+    "hide-url": ""
+   },
+   "expect": {
+    "hideURL": false
+   }
+  },
+  {
+   "name": "links: a support page with a hash route is kept (D-9c)",
+   "headers": {
+    "support-url": "https://example.com/#/support"
+   },
+   "expect": {
+    "links": {
+     "support": "https://example.com/#/support"
+    }
+   }
+  },
+  {
+   "name": "links: userinfo, raw space, bad port and other schemes are absent",
+   "headers": {
+    "profile-web-page-url": "https://user@example.com/",
+    "banner-button-url": "https://example.com/a b",
+    "support-url": "javascript:alert(1)"
+   },
+   "expect": {
+    "links": {}
+   }
+  },
+  {
+   "name": "links: a port out of range is absent",
+   "headers": {
+    "support-url": "https://example.com:99999/"
+   },
+   "expect": {
+    "links": {}
+   }
+  },
+  {
+   "name": "links: an escaped space and a query are kept unchanged",
+   "headers": {
+    "support-url": "https://example.com/a%20b?t=1"
+   },
+   "expect": {
+    "links": {
+     "support": "https://example.com/a%20b?t=1"
+    }
+   }
+  },
+  {
+   "name": "links: premium-url replaces the banner link",
+   "headers": {
+    "banner-button-url": "https://example.com/buy",
+    "premium-url": "https://example.com/premium"
+   },
+   "expect": {
+    "links": {
+     "banner": "https://example.com/premium"
+    }
+   }
+  },
+  {
+   "name": "routing: links addressed to Elarni win over other clients' (H-9)",
+   "headers": {
+    "routing": "happ://routing/onadd/AAAA"
+   },
+   "bodyLines": [
+    "elarni://routing/onadd/BBBB"
+   ],
+   "expect": {
+    "routing": [
+     "elarni://routing/onadd/BBBB"
+    ]
+   }
+  },
+  {
+   "name": "routing: header first, then body links, when none is addressed to Elarni",
+   "headers": {
+    "routing": "happ://routing/onadd/AAAA"
+   },
+   "bodyLines": [
+    "happ://routing/add/CCCC"
+   ],
+   "expect": {
+    "routing": [
+     "happ://routing/onadd/AAAA",
+     "happ://routing/add/CCCC"
+    ]
+   }
+  },
+  {
+   "name": "routing: routing-enable 0 gives no candidates",
+   "headers": {
+    "routing": "happ://routing/onadd/AAAA",
+    "routing-enable": "0"
+   },
+   "expect": {
+    "routing": [],
+    "routingEnabled": false
+   }
+  },
+  {
+   "name": "notices: a directive that is not routing is reported by code (H-10)",
+   "headers": {},
+   "bodyLines": [
+    "incy://unknown/thing"
+   ],
+   "expect": {
+    "notices": [
+     "unsupported_directives"
+    ]
+   }
+  }
+ ]
+}

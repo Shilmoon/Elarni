@@ -123,6 +123,11 @@ abstract interface class TunnelControl {
   /// The X-HWID this subscription's provider gets.
   Future<String> subscriptionDeviceID(String id);
 
+  /// What a 3x-ui subscription's account page says now (`enabled`, `online`,
+  /// `lastOnline`, `usage`), asked live and never stored; null when the
+  /// provider has no such page or its answer needs the user's approval.
+  Future<Map<String, Object?>?> subscriptionAccountInfo(String id);
+
   /// How many running programs each per-app rule matches, and why a rule may
   /// match nothing (desktop only).
   /// Checks per-app rules; [apps] are the app list's rules, and the answer
@@ -364,6 +369,14 @@ final class NativeTunnelControl implements TunnelControl {
   Future<String> subscriptionDeviceID(String id) async =>
       (await _mapResult('subscriptionDeviceID', {'id': id}))['deviceId']!
           as String;
+
+  @override
+  Future<Map<String, Object?>?> subscriptionAccountInfo(String id) async {
+    final info = (await _mapResult('subscriptionAccountInfo', {
+      'id': id,
+    }))['info'];
+    return info is Map ? info.cast<String, Object?>() : null;
+  }
 
   @override
   Future<SubscriptionSnapshot> resetSubscriptionDeviceID(String id) async =>
