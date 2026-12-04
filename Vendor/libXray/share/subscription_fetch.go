@@ -779,13 +779,17 @@ func fetchResourceAttempt(ctx context.Context, request SubscriptionFetchRequest,
 				headers[strings.ToLower(key)] = value
 			}
 		}
-		var content any = string(body)
+		var bodyText string
+		var content any
 		if binaryBody {
 			content = body
+		} else {
+			bodyText = string(body)
+			content = bodyText
 		}
 		result := map[string]any{"body": content, "url": u.String(), "headers": headers, "approvedChain": chain, "usedOverrides": custom}
 		if !binaryBody {
-			if filled := applySubscriptionBodyMetadata(headers, response.Header, string(body)); len(filled) > 0 {
+			if filled := applySubscriptionBodyMetadata(headers, response.Header, bodyText); len(filled) > 0 {
 				result["bodyMetadata"] = filled
 			}
 		}
@@ -812,6 +816,9 @@ func fetchResourceAttempt(ctx context.Context, request SubscriptionFetchRequest,
 func applySubscriptionBodyMetadata(headers map[string]string, response http.Header, body string) []string {
 	text := strings.TrimPrefix(body, "\ufeff")
 	if !strings.Contains(text, "#") {
+		if !looksLikeBase64(text) {
+			return nil
+		}
 		decoded, err := decodeBase64Text(text)
 		if err != nil || !strings.Contains(decoded, "#") || !utf8.ValidString(decoded) {
 			return nil
@@ -824,11 +831,11 @@ func applySubscriptionBodyMetadata(headers map[string]string, response http.Head
 		if !ok {
 			continue
 		}
-		split := strings.IndexAny(comment, ": \t")
-		if split < 0 {
+		rawKey, rawValue, ok := strings.Cut(comment, ":")
+		if !ok {
 			continue
 		}
-		key := strings.ToLower(comment[:split])
+		key := strings.ToLower(strings.TrimRight(rawKey, " \t"))
 		switch key {
 		case "profile-title", "profile-update-interval", "subscription-userinfo", "support-url", "announce":
 		default:
@@ -837,7 +844,7 @@ func applySubscriptionBodyMetadata(headers map[string]string, response http.Head
 		if _, supplied := response[http.CanonicalHeaderKey(key)]; supplied {
 			continue
 		}
-		value := strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(comment[split:]), ":"))
+		value := strings.TrimSpace(rawValue)
 		if len(value) > 0 && len(value) <= 16*1024 && strings.IndexFunc(value, unicode.IsControl) == -1 {
 			if _, present := headers[key]; !present {
 				headers[key] = value
@@ -847,6 +854,22 @@ func applySubscriptionBodyMetadata(headers map[string]string, response http.Head
 	}
 	slices.Sort(filled)
 	return filled
+}
+
+func looksLikeBase64(text string) bool {
+	text = strings.TrimSpace(text)
+	if text == "" {
+		return false
+	}
+	for i := 0; i < len(text); i++ {
+		c := text[i]
+		if (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') ||
+			c == '+' || c == '/' || c == '-' || c == '_' || c == '=' || c == '\r' || c == '\n' {
+			continue
+		}
+		return false
+	}
+	return true
 }
 
 // happEncrypted reports a feed that Happ decrypts: an Encrypt-Tag header and a key parameter in

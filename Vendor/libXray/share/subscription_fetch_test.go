@@ -697,7 +697,7 @@ func TestSubscriptionMetadataFallsBackToBodyComments(t *testing.T) {
 	for _, encoded := range []bool{false, true} {
 		t.Run(strconv.FormatBool(encoded), func(t *testing.T) {
 			body := "\ufeff#profile-title: base64:VGl0bGU=\r\n" +
-				"#profile-update-interval 12\r\n#subscription-userinfo: upload=1; total=3\r\n" +
+				"#profile-update-interval: 12\r\n#subscription-userinfo: upload=1; total=3\r\n" +
 				"#support-url: https://support.example.test/\r\n#announce: Body announcement\r\n" +
 				"#routing: extra\r\n#new-url: https://other.example.test/\r\n"
 			if encoded {
@@ -776,6 +776,41 @@ func TestSubscriptionWithoutBodyMetadataNamesNone(t *testing.T) {
 	}
 	if got, present := value.(map[string]any)["bodyMetadata"]; present {
 		t.Fatalf("bodyMetadata = %v, want none", got)
+	}
+}
+
+func TestSubscriptionBodyMetadataRequiresColonSeparator(t *testing.T) {
+	headers := map[string]string{}
+	body := "#announce new servers next week\n" +
+		"#profile-title of the free list\n" +
+		"#profile-update-interval\t12\n" +
+		"#announce new servers: next week\n" +
+		"# profile-title: Indented after hash\n"
+	if filled := applySubscriptionBodyMetadata(headers, http.Header{}, body); len(filled) != 0 || len(headers) != 0 {
+		t.Fatalf("filled = %v, headers = %v, want empty", filled, headers)
+	}
+}
+
+func TestSubscriptionBodyMetadataSkipsNonBase64Decode(t *testing.T) {
+	largeJSON := `{"outbounds":[{"tag":"` + strings.Repeat("a", 64*1024) + `"}]}`
+	largeArray := `[{"tag":"` + strings.Repeat("b", 64*1024) + `"}]`
+	largeYAML := "proxies:\n  - name: " + strings.Repeat("c", 64*1024) + "\n    type: ss\n"
+	for name, body := range map[string]string{"jsonObject": largeJSON, "jsonArray": largeArray, "yaml": largeYAML} {
+		t.Run(name, func(t *testing.T) {
+			if looksLikeBase64(body) {
+				t.Fatalf("looksLikeBase64(%s) = true, want false", name)
+			}
+			headers := map[string]string{}
+			response := http.Header{}
+			allocs := testing.AllocsPerRun(5, func() {
+				if filled := applySubscriptionBodyMetadata(headers, response, body); len(filled) != 0 {
+					t.Fatalf("filled = %v, want empty", filled)
+				}
+			})
+			if allocs != 0 {
+				t.Fatalf("applySubscriptionBodyMetadata allocated %.1f times for %s, want 0", allocs, name)
+			}
+		})
 	}
 }
 
