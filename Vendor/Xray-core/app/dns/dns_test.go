@@ -42,16 +42,32 @@ func TestServerForIsThePlainEndpointOfTheServerTheDomainRulesName(t *testing.T) 
 	instance, err := core.New(&core.Config{})
 	common.Must(err)
 	common.Must(instance.AddFeature(idleDispatcher{}))
-	d, err := New(context.WithValue(context.Background(), core.XrayKey(1), instance), &Config{NameServer: []*NameServer{
-		nameServer("192.0.2.10", 5353, "domain:voice.test"),
-		nameServer("tcp://192.0.2.11:5300", 0, "domain:tcp.test"),
-		nameServer("https://192.0.2.12/dns-query", 0, "domain:doh.test"),
-		nameServer("https://dns.example/dns-query", 0, "domain:named.test", "domain:both.test"),
-		nameServer("192.0.2.13", 0, "domain:both.test", "full:media.voice.test"),
-		nameServer("tcp+local://192.0.2.14", 0, "domain:local.test"),
-		nameServer("quic+local://192.0.2.15", 0, "domain:quic.test"),
-		nameServer("192.0.2.20", 53), // the fallback
-	}})
+	withTag := func(ns *NameServer, tag string) *NameServer {
+		ns.Tag = tag
+		return ns
+	}
+	withFinal := func(ns *NameServer) *NameServer {
+		ns.FinalQuery = true
+		return ns
+	}
+	d, err := New(context.WithValue(context.Background(), core.XrayKey(1), instance), &Config{
+		Tag: "dns-default",
+		NameServer: []*NameServer{
+			nameServer("192.0.2.10", 5353, "domain:voice.test"),
+			nameServer("tcp://192.0.2.11:5300", 0, "domain:tcp.test"),
+			nameServer("https://192.0.2.12/dns-query", 0, "domain:doh.test"),
+			nameServer("h2c://192.0.2.16/dns-query", 0, "domain:h2c.test"),
+			nameServer("https://dns.example/dns-query", 0, "domain:named.test", "domain:both.test"),
+			withFinal(nameServer("https://dns.corp.test/dns-query", 0, "domain:corp.test")),
+			withTag(nameServer("192.0.2.17", 53, "domain:tagged.test"), "dns-remote"),
+			withFinal(withTag(nameServer("192.0.2.18", 53, "domain:tagged-final.test"), "dns-remote")),
+			withTag(nameServer("192.0.2.19", 53, "domain:sametag.test"), "dns-default"),
+			nameServer("192.0.2.13", 0, "domain:both.test", "domain:corp.test", "domain:tagged-final.test", "full:media.voice.test"),
+			nameServer("tcp+local://192.0.2.14", 0, "domain:local.test"),
+			nameServer("quic+local://192.0.2.15", 0, "domain:quic.test"),
+			nameServer("192.0.2.20", 53), // the fallback
+		},
+	})
 	common.Must(err)
 	defer d.Close()
 	for _, c := range []struct {
@@ -61,11 +77,16 @@ func TestServerForIsThePlainEndpointOfTheServerTheDomainRulesName(t *testing.T) 
 	}{
 		{"an IP server on a port of its own", "voice.test", net.Destination{Address: net.ParseAddress("192.0.2.10"), Port: 5353}},
 		{"a tcp URL", "tcp.test", net.TCPDestination(net.ParseAddress("192.0.2.11"), 5300)},
-		{"a tcp+local URL without a port", "local.test", net.TCPDestination(net.ParseAddress("192.0.2.14"), 53)},
-		{"a DoH URL with an IP host", "doh.test", net.Destination{Address: net.ParseAddress("192.0.2.12"), Port: 53}},
-		{"a DoQ URL with an IP host", "quic.test", net.Destination{Address: net.ParseAddress("192.0.2.15"), Port: 53}},
+		{"a tcp+local URL is skipped", "local.test", net.Destination{}},
+		{"a DoH URL with an IP host is not downgraded", "doh.test", net.Destination{}},
+		{"an h2c URL with an IP host is not downgraded", "h2c.test", net.Destination{}},
+		{"a DoQ URL with an IP host is not downgraded", "quic.test", net.Destination{}},
 		{"only a DoH URL with a host name", "named.test", net.Destination{}},
 		{"a DoH URL with a host name, then an IP server", "both.test", net.Destination{Address: net.ParseAddress("192.0.2.13"), Port: 53}},
+		{"a finalQuery DoH server stops before a later IP server", "corp.test", net.Destination{}},
+		{"a server with a different tag is skipped", "tagged.test", net.Destination{}},
+		{"a finalQuery server with a different tag stops before a later IP server", "tagged-final.test", net.Destination{}},
+		{"a server with the DNS config's own tag is used", "sametag.test", net.Destination{Address: net.ParseAddress("192.0.2.19"), Port: 53}},
 		{"a name no rule names, though the fallback has an IP", "other.test", net.Destination{}},
 		{"two servers named, the first rule's", "media.voice.test", net.Destination{Address: net.ParseAddress("192.0.2.10"), Port: 5353}},
 		{"a query's FQDN in upper case", "VOICE.Test.", net.Destination{Address: net.ParseAddress("192.0.2.10"), Port: 5353}},

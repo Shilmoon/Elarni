@@ -2,6 +2,7 @@ package dns
 
 import (
 	"context"
+	"encoding/binary"
 	go_errors "errors"
 	"io"
 	"math"
@@ -304,6 +305,23 @@ func (h *Handler) Process(ctx context.Context, link *transport.Link, d internet.
 		}
 		return dialCtx
 	}
+	// sendLoop forwards queued queries to u off the request loop, so a slow or hanging scoped dial
+	// never stalls reading other queries (such as hijacked A/AAAA or default-upstream ones) on the
+	// same flow.
+	sendLoop := func(server net.Destination, u *scopedUpstream) {
+		defer scoped.drop(server, u)
+		for q := range u.send {
+			if err := u.writer.WriteMessage(q.msg); err != nil {
+				// The writer released q.msg. The link goes on, and the next query for server dials again.
+				errors.LogInfoInner(ctx, err, "failed to forward a DNS query for ", q.domain, " to ", server)
+				scoped.drop(server, u)
+				for rest := range u.send {
+					rest.msg.Release()
+				}
+				return
+			}
+		}
+	}
 	// pump hands the answers of u, the upstream for server, to the asker until u ends, and then drops
 	// it, so that the next query for server dials again.
 	pump := func(server net.Destination, u *scopedUpstream) {
@@ -311,12 +329,27 @@ func (h *Handler) Process(ctx context.Context, link *transport.Link, d internet.
 		if _, open := <-u.conn.connReady; !open {
 			return
 		}
+		truncateForUDP := srcNetwork != net.Network_TCP && server.Network == net.Network_TCP
 		for {
 			b, err := u.reader.ReadMessage()
 			if err != nil {
 				return
 			}
 			timer.Update()
+			if truncateForUDP {
+				limit := 512
+				if b.Len() >= 2 {
+					limit = u.takeLimit(binary.BigEndian.Uint16(b.Bytes()[:2]))
+				}
+				if int(b.Len()) > limit {
+					truncated, ok := truncateUDPResponse(b.Bytes())
+					b.Release()
+					if !ok {
+						continue
+					}
+					b = truncated
+				}
+			}
 			if err := writer.WriteMessage(b); err != nil {
 				return
 			}
@@ -339,17 +372,21 @@ func (h *Handler) Process(ctx context.Context, link *transport.Link, d internet.
 			return net.Destination{}, nil
 		}
 		u, made := scoped.get(server, func() *scopedUpstream {
-			upstream := &scopedUpstream{conn: &outboundConn{
-				dialer: func() (stat.Connection, error) {
-					return d.Dial(scopedDialContext(), server)
+			upstream := &scopedUpstream{
+				conn: &outboundConn{
+					dialer: func() (stat.Connection, error) {
+						return d.Dial(scopedDialContext(), server)
+					},
+					connReady: make(chan struct{}, 1),
 				},
-				connReady: make(chan struct{}, 1),
-			}}
+				send: make(chan scopedQuery, scopedSendQueueSize),
+			}
 			upstream.reader, upstream.writer = upstreamMessages(upstream.conn, server.Network)
 			return upstream
 		})
 		if made {
 			errors.LogInfo(ctx, "handling DNS traffic for ", domain, " to ", server)
+			go sendLoop(server, u)
 			go pump(server, u)
 		}
 		return server, u
@@ -408,10 +445,19 @@ func (h *Handler) Process(ctx context.Context, link *transport.Link, d internet.
 				}
 			case RuleAction_Direct:
 				if server, upstream := scopedFor(domain); upstream != nil {
-					if err := upstream.writer.WriteMessage(b); err != nil {
-						// The writer released b. The link goes on, and the next query for server dials again.
-						errors.LogInfoInner(ctx, err, "failed to forward a DNS query for ", domain, " to ", server)
-						scoped.drop(server, upstream)
+					limit := 0
+					if srcNetwork != net.Network_TCP && server.Network == net.Network_TCP {
+						limit = udpAnswerLimit(ednsSize)
+					}
+					q := scopedQuery{msg: b, domain: domain, id: id, limit: limit}
+					if !upstream.enqueue(q) {
+						if server, upstream = scopedFor(domain); upstream != nil {
+							if !upstream.enqueue(q) {
+								b.Release()
+							}
+						} else {
+							b.Release()
+						}
 					}
 				} else if err := connWriter.WriteMessage(b); err != nil {
 					return err
@@ -635,17 +681,106 @@ func upstreamMessages(conn *outboundConn, network net.Network) (dns_proto.Messag
 // for a server beyond them takes the default upstream.
 const maxScopedUpstreams = 4
 
+// scopedSendQueueSize is how many queries wait for a scoped upstream's writer before newer ones
+// are dropped so a stalled dial never stalls the request loop.
+const scopedSendQueueSize = 64
+
+type scopedQuery struct {
+	msg    *buf.Buffer
+	domain string
+	id     uint16
+	limit  int
+}
+
 // scopedUpstream carries a link's queries for the names that the DNS client's domain rules give a
 // server other than the default upstream's (Elarni).
 type scopedUpstream struct {
-	conn      *outboundConn
-	reader    dns_proto.MessageReader
-	writer    dns_proto.MessageWriter
-	closeOnce sync.Once
+	conn   *outboundConn
+	reader dns_proto.MessageReader
+	writer dns_proto.MessageWriter
+	mu     sync.Mutex
+	closed bool
+	send   chan scopedQuery
+	limits map[uint16]int
+}
+
+func (u *scopedUpstream) enqueue(q scopedQuery) bool {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	if u.closed {
+		return false
+	}
+	if q.limit > 0 {
+		if u.limits == nil || len(u.limits) >= 256 {
+			u.limits = map[uint16]int{}
+		}
+		u.limits[q.id] = q.limit
+	}
+	select {
+	case u.send <- q:
+		return true
+	default:
+		q.msg.Release()
+		return true
+	}
+}
+
+func (u *scopedUpstream) takeLimit(id uint16) int {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	if limit, ok := u.limits[id]; ok {
+		delete(u.limits, id)
+		return limit
+	}
+	return 512
 }
 
 func (u *scopedUpstream) close() {
-	u.closeOnce.Do(func() { u.conn.Close() })
+	u.mu.Lock()
+	if u.closed {
+		u.mu.Unlock()
+		return
+	}
+	u.closed = true
+	close(u.send)
+	u.mu.Unlock()
+	u.conn.Close()
+}
+
+// truncateUDPResponse builds a truncated (TC=1) header+question response from an oversized TCP
+// DNS answer so a UDP asker retries over TCP instead of dropping the oversized datagram.
+func truncateUDPResponse(raw []byte) (*buf.Buffer, bool) {
+	var parser dnsmessage.Parser
+	header, err := parser.Start(raw)
+	if err != nil {
+		return nil, false
+	}
+	questions, err := parser.AllQuestions()
+	if err != nil {
+		return nil, false
+	}
+	header.Truncated = true
+	b := buf.New()
+	rawBytes := b.Extend(buf.Size)
+	builder := dnsmessage.NewBuilder(rawBytes[:0], header)
+	builder.EnableCompression()
+	if err := builder.StartQuestions(); err != nil {
+		b.Release()
+		return nil, false
+	}
+	for _, q := range questions {
+		if err := builder.Question(q); err != nil {
+			b.Release()
+			return nil, false
+		}
+	}
+	msgBytes, err := builder.Finish()
+	if err != nil {
+		b.Release()
+		return nil, false
+	}
+	b.Resize(0, int32(len(msgBytes)))
+	return b, true
 }
 
 // scopedUpstreams are the scoped upstreams of a link by server: its request loop adds them, and

@@ -34,6 +34,7 @@ type DNS struct {
 	ctx                    context.Context
 	domainMatcher          geodata.DomainMatcher
 	matcherInfos           []*DomainMatcherInfo
+	tag                    string
 	checkSystem            bool
 	script                 *scriptEngine
 	stopRetiring           func()
@@ -189,6 +190,7 @@ func New(ctx context.Context, config *Config) (*DNS, error) {
 		ctx:                    ctx,
 		domainMatcher:          domainMatcher,
 		matcherInfos:           matcherInfos,
+		tag:                    defaultTag,
 		disableFallback:        config.DisableFallback,
 		disableFallbackIfMatch: config.DisableFallbackIfMatch,
 		enableParallelQuery:    config.EnableParallelQuery,
@@ -368,8 +370,9 @@ func (s *DNS) PinsHost(domain string) bool {
 }
 
 // ServerFor implements dns.ServerLookup: among the servers that the domain rules name for domain,
-// in the order sortClients asks them, the first with a plain DNS endpoint. The servers asked as a
-// fallback are not considered.
+// in the order sortClients asks them, the first with a plain DNS endpoint and the DNS config's own
+// tag. Stops at the first matched client with finalQuery set, as sortClients does. The servers
+// asked as a fallback are not considered.
 func (s *DNS) ServerFor(domain string) (net.Destination, bool) {
 	if s.domainMatcher == nil {
 		return net.Destination{}, false
@@ -377,8 +380,12 @@ func (s *DNS) ServerFor(domain string) (net.Destination, bool) {
 	matches := s.domainMatcher.Match(strings.TrimSuffix(strings.ToLower(domain), "."))
 	slices.Sort(matches)
 	for _, match := range matches {
-		if endpoint := s.clients[s.matcherInfos[match].clientIdx].endpoint; endpoint.Address != nil {
-			return endpoint, true
+		client := s.clients[s.matcherInfos[match].clientIdx]
+		if client.tag == s.tag && client.endpoint.Address != nil {
+			return client.endpoint, true
+		}
+		if client.finalQuery {
+			return net.Destination{}, false
 		}
 	}
 	return net.Destination{}, false
