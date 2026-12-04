@@ -639,6 +639,7 @@
         "Vendor/libXray/share/client_profile_traffic_test.go",
         "Vendor/libXray/share/client_profiles.go",
         "Vendor/libXray/share/client_qr.go",
+        "Vendor/libXray/share/client_qr_test.go",
         "Vendor/libXray/share/client_traffic_test.go",
         "Vendor/libXray/share/compiled_routing_test.go",
         "Vendor/libXray/share/elarni_integration_bridge.go",
